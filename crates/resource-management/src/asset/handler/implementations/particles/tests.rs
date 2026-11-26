@@ -1,6 +1,6 @@
 //! Bakes `.particles` assets and runs their generated kernels in the BESL VM and the platform shader compiler.
 
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, ResourceSlot, Value, WorkgroupState};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Value};
 
 use super::{ParticleSystemAssetHandler, generator, schema::ParticleSystemSource};
 use crate::{
@@ -168,20 +168,12 @@ struct FrameBuffers {
 impl FrameBuffers {
 	/// Creates buffers for a frame that writes `side` with no time passing.
 	fn new(simulate: &ExecutableProgram, side: u32) -> Self {
-		let layout = |slot| {
-			simulate
-				.buffer_layout(slot)
-				.expect("the generated simulation should declare this binding")
-				.clone()
-		};
-		let mut frame = Buffer::new(layout(FRAME_SLOT));
+		let mut frame = simulate.buffer(FRAME_SLOT);
 		frame.write("side", Value::U32(side)).expect("side");
 		frame.write("capacity", Value::U32(CAPACITY as u32)).expect("capacity");
 		frame
-			.write_indexed_field(
-				"emitters",
-				EMITTER_SLOT,
-				"model",
+			.write(
+				Place::from("emitters").at(EMITTER_SLOT).member("model"),
 				// Identity rotation, translated to the emitter position.
 				Value::Mat4x3F(bytemuck::cast([
 					[1.0f32, 0.0, 0.0],
@@ -193,8 +185,8 @@ impl FrameBuffers {
 			.expect("emitter model");
 		Self {
 			frame,
-			particles: Buffer::new_array(layout(PARTICLES_SLOT), CAPACITY * 2).expect("particle buffer"),
-			draws: Buffer::new(layout(DRAWS_SLOT)),
+			particles: simulate.array_buffer(PARTICLES_SLOT, CAPACITY * 2),
+			draws: simulate.buffer(DRAWS_SLOT),
 		}
 	}
 
@@ -203,7 +195,7 @@ impl FrameBuffers {
 		self.frame.write("spawn_total", Value::U32(count)).expect("spawn total");
 		self.frame.write("spawn_count", Value::U32(1)).expect("spawn count");
 		self.frame
-			.write_indexed_field("spawns", 0, "emitter", Value::U32(EMITTER_SLOT as u32))
+			.write(Place::from("spawns").at(0).member("emitter"), Value::U32(EMITTER_SLOT as u32))
 			.expect("spawn emitter");
 	}
 
@@ -217,49 +209,55 @@ impl FrameBuffers {
 				("life", Value::F32(*life)),
 			] {
 				self.particles
-					.write_array_member(element, member, value)
+					.write(Place::from(element).member(member), value)
 					.expect("particle member");
 			}
 			// Slot 3, losing one whole life per second.
 			self.particles
-				.write_array_member(element, "packed", Value::U32(EMITTER_SLOT as u32 | (1024 << 16)))
+				.write(
+					Place::from(element).member("packed"),
+					Value::U32(EMITTER_SLOT as u32 | (1024 << 16)),
+				)
 				.expect("particle packing");
 		}
 		self.draws
-			.write_array_element(previous * 4, Value::U32(lives.len() as u32 * 6))
+			.write(previous * 4, Value::U32(lives.len() as u32 * 6))
 			.expect("previous draw count");
 	}
 
 	/// Runs the first simulation workgroup.
 	fn simulate(&mut self, simulate: &ExecutableProgram) {
-		let configs: [ExecutionConfig; generator::SIMULATION_WORKGROUP_SIZE as usize] = std::array::from_fn(|lane| {
-			ExecutionConfig::new(INSTRUCTION_LIMIT)
-				.with_call_depth_limit(128)
-				.with_thread_idx(lane as u32)
-				.with_thread_id([lane as u32, 0])
+		let config = ExecutionConfig {
+			instruction_limit: INSTRUCTION_LIMIT,
+			call_depth_limit: 128,
+			..ExecutionConfig::default()
+		};
+		let lanes: [Lane; generator::SIMULATION_WORKGROUP_SIZE as usize] = std::array::from_fn(|lane| Lane {
+			thread_idx: lane as u32,
+			thread_id: [lane as u32, 0],
+			..Lane::default()
 		});
-		let mut workgroup = WorkgroupState::new();
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = simulate.bindings();
 		descriptors.bind_buffer(FRAME_SLOT, &mut self.frame);
 		descriptors.bind_buffer(PARTICLES_SLOT, &mut self.particles);
 		descriptors.bind_buffer(DRAWS_SLOT, &mut self.draws);
-		descriptors.bind_workgroup_state(&mut workgroup);
 		simulate
-			.run_workgroup(&mut descriptors, &configs)
+			.run_workgroup(&mut descriptors, &config, &lanes)
 			.expect("Failed to run the generated particle simulation in the BESL VM.");
 	}
 
 	fn vertex_count(&self, side: usize) -> u32 {
-		match self.draws.read_array_element(side * 4).expect("draw vertex count") {
-			Value::U32(count) => count,
-			value => panic!("Unexpected draw value: {value:?}."),
-		}
+		self.draws.read_as::<u32>(side * 4).expect("draw vertex count")
 	}
 
 	/// Returns the position, velocity, and life of the particle at `index` in `side`'s half.
 	fn particle(&self, side: usize, index: usize) -> ([f32; 3], [f32; 3], f32) {
 		let element = side * CAPACITY + index;
-		let read = |member| self.particles.read_array_member(element, member).expect("particle member");
+		let read = |member| {
+			self.particles
+				.read(Place::from(element).member(member))
+				.expect("particle member")
+		};
 		match (read("position"), read("velocity"), read("life")) {
 			(Value::Vec3F(position), Value::Vec3F(velocity), Value::F32(life)) => (position, velocity, life),
 			values => panic!("Unexpected particle values: {values:?}."),

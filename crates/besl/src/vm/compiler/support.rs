@@ -11,6 +11,14 @@ pub(super) struct ResolvedBufferAccess {
 	pub(super) value_type: ValueType,
 }
 
+/// The `ResolvedStageOutput` struct is one stage output a statement assigns: which one, the type of its elements,
+/// and how many it holds.
+pub(super) struct ResolvedStageOutput {
+	pub(super) output: StageValue,
+	pub(super) value_type: ValueType,
+	pub(super) count: usize,
+}
+
 pub(super) struct ResolvedTaskPayloadAccess {
 	pub(super) name: String,
 	pub(super) index_expression: NodeId,
@@ -330,17 +338,19 @@ pub(super) fn compile_buffer_layout(program: &Program, members: &[NodeId]) -> Re
 		size,
 		element: None,
 		element_count: None,
+		array_member: None,
 	})
 }
 
-/// Compiles the host-visible layout of one array-buffer element and the array's fixed count, if any.
+/// Compiles the host-visible layout of one array-buffer element and, for a `fixed` array, its count and the name of
+/// the member it was declared as.
 ///
 /// Struct elements keep one layout member per field. Scalar and vector elements have no members; hosts address them
-/// with [`crate::vm::Buffer::write_array_element`].
+/// by index, as in [`crate::vm::Place`].
 pub(super) fn compile_buffer_array_layout(
 	program: &Program,
 	element: &NodeId,
-	count: Option<std::num::NonZeroUsize>,
+	fixed: Option<&crate::lexer::FixedArray>,
 ) -> Result<(BufferLayout, ValueType), VmError> {
 	let unsupported = || VmError::UnsupportedBufferLayout {
 		message:
@@ -358,7 +368,8 @@ pub(super) fn compile_buffer_array_layout(
 	if layout.size() == 0 {
 		return Err(unsupported());
 	}
-	if let Some(count) = count {
+	if let Some(fixed) = fixed {
+		let count = fixed.count;
 		// Validating the total here lets `Buffer::new` allocate fixed arrays without a fallible size.
 		layout.size().checked_mul(count.get()).ok_or_else(|| {
 			VmError::UnsupportedBufferLayout {
@@ -367,6 +378,7 @@ pub(super) fn compile_buffer_array_layout(
 		}
 		})?;
 		layout.element_count = Some(count.get());
+		layout.array_member = Some(fixed.alias.clone());
 	}
 	Ok((layout, value_type))
 }

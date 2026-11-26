@@ -291,15 +291,12 @@ const _: () = assert!(std::mem::size_of::<DebugPushConstants>() == 80);
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Value, builtin_position_slot, input_slot, output_slot};
+	use besl::vm::Value;
 	use math::Point;
 	use maths_rs::Vec4f;
 
 	use super::*;
-	use crate::rendering::shader_vm_test::{
-		IDENTITY_MATRIX, builtin_position_buffer, compile, input_buffer, link_program, output_buffer, push_constant_buffer,
-		run_at,
-	};
+	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, compile, link_program, run_at};
 
 	const DEBUG_VERTEX_BESL: &str = include_str!("../../../assets/rendering/debug/vertex.besl");
 	const DEBUG_FRAGMENT_BESL: &str = include_str!("../../../assets/rendering/debug/fragment.besl");
@@ -376,52 +373,27 @@ mod tests {
 	fn debug_vertex_and_fragment_vm_preserve_position_and_color() {
 		let builtins = besl::Builtins::new();
 		let vertex = compile(&link_program(&builtins, DEBUG_VERTEX_BESL, "debug vertex shader"));
-		let mut push_constant = push_constant_buffer(&vertex);
-		let mut vertex_input = input_buffer(&vertex, 0);
-		let mut position = builtin_position_buffer(&vertex);
-		let mut vertex_color = output_buffer(&vertex, 0);
+		let mut push_constant = vertex.push_constant_buffer();
 		push_constant
 			.write("view_projection_model", Value::Mat4F(IDENTITY_MATRIX))
 			.expect("Failed to seed the debug transform. The most likely cause is a changed push-constant interface.");
 		push_constant
 			.write("color", Value::Vec4F([0.1, 0.2, 0.3, 0.4]))
 			.expect("Failed to seed the debug color. The most likely cause is a changed push-constant interface.");
-		vertex_input
-			.write("in_position", Value::Vec3F([1.0, 2.0, 3.0]))
-			.expect("Failed to seed the debug position. The most likely cause is a changed vertex interface.");
-		{
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_push_constant(&mut push_constant);
-			descriptors.bind_buffer(input_slot(0), &mut vertex_input);
-			descriptors.bind_buffer(builtin_position_slot(), &mut position);
-			descriptors.bind_buffer(output_slot(0), &mut vertex_color);
-			run_at(&vertex, &mut descriptors, [0, 0]);
-		}
-		assert_eq!(
-			position.read("_besl_interface_position"),
-			Ok(Value::Vec4F([1.0, 2.0, 3.0, 1.0]))
-		);
-		assert_eq!(
-			vertex_color.read("_besl_interface_color"),
-			Ok(Value::Vec4F([0.1, 0.2, 0.3, 0.4]))
-		);
+		let vertex_input = Value::Vec3F([1.0, 2.0, 3.0]);
+		let mut descriptors = vertex.bindings();
+		descriptors.bind_push_constant(&mut push_constant);
+		descriptors.set_input(0, vertex_input);
+		run_at(&vertex, &mut descriptors, [0, 0]);
+		assert_eq!(descriptors.position(), Some([1.0, 2.0, 3.0, 1.0]));
+		assert_eq!(descriptors.output(0), Some(Value::Vec4F([0.1, 0.2, 0.3, 0.4])));
 
 		let fragment = compile(&link_program(&builtins, DEBUG_FRAGMENT_BESL, "debug fragment shader"));
-		let mut fragment_color = input_buffer(&fragment, 0);
-		let mut output = output_buffer(&fragment, 0);
-		fragment_color
-			.write("_besl_interface_color", Value::Vec4F([0.1, 0.2, 0.3, 0.4]))
-			.expect("Failed to seed the fragment color. The most likely cause is a changed raster interface.");
-		{
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_buffer(input_slot(0), &mut fragment_color);
-			descriptors.bind_buffer(output_slot(0), &mut output);
-			run_at(&fragment, &mut descriptors, [0, 0]);
-		}
-		assert_eq!(
-			output.read("_besl_output_color_attachment"),
-			Ok(Value::Vec4F([0.1, 0.2, 0.3, 0.4]))
-		);
+		let fragment_color = Value::Vec4F([0.1, 0.2, 0.3, 0.4]);
+		let mut descriptors = fragment.bindings();
+		descriptors.set_input(0, fragment_color);
+		run_at(&fragment, &mut descriptors, [0, 0]);
+		assert_eq!(descriptors.output(0), Some(Value::Vec4F([0.1, 0.2, 0.3, 0.4])));
 	}
 }
 

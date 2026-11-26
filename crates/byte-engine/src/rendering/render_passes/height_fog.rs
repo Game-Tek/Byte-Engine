@@ -178,15 +178,13 @@ impl PixelStep<ExponentialHeightFogStep> for ExponentialHeightFogRenderPass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Value, output_slot};
+	use besl::vm::{Place, Texture, Value};
 	use math::{Point, UnitVector};
 	use maths_rs::Vec3f;
 
 	use crate::rendering::{
 		ExponentialHeightFog, FogLayer,
-		shader_vm_test::{
-			PIXEL_TILE, assert_rgba_close, buffer, compile_pixel_chain, empty_image, rgba, run_pixel, slot, texture_2d,
-		},
+		shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel},
 	};
 
 	/// The step shader, as a path under `assets/rendering`.
@@ -236,14 +234,13 @@ mod tests {
 		marched: [f32; 4],
 	) -> [f32; 4] {
 		let program = compile_pixel_chain(&[HEIGHT_FOG_BESL]);
-		let parameter_slot = slot(&program, "fog_parameters");
 		let data = super::fog_shader_data(
 			&fog,
 			Vec3f::new(sun_illuminance[0], sun_illuminance[1], sun_illuminance[2]),
 			sun_direction,
 			sink,
 		);
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("fog_parameters");
 		for (name, value) in [
 			(
 				"pixel_to_camera_offset",
@@ -265,30 +262,29 @@ mod tests {
 				("bounds_max", layer.bounds_max),
 			] {
 				parameters
-					.write_indexed_field("layers", index, field, Value::Vec4F(value))
+					.write(Place::from("layers").at(index).member(field), Value::Vec4F(value))
 					.expect("Failed to initialize fog layers. The most likely cause is a changed production buffer layout.");
 			}
 		}
 		// Every pixel holds the same depth and color, so only the view ray changes from pixel to pixel.
 		let (width, height) = (sink.extent().width(), sink.extent().height());
 		let texels = (width * height) as usize;
-		let mut depth_texture = texture_2d(width, height, &vec![[depth, 0.0, 0.0, 1.0]; texels]);
-		let mut scene = texture_2d(width, height, &vec![SCENE; texels]);
+		let mut depth_texture = Texture::from_texels(width, height, &vec![[depth, 0.0, 0.0, 1.0]; texels]);
+		let mut scene = Texture::from_texels(width, height, &vec![SCENE; texels]);
 		let march_extent = sink.extent().scaled_down(2);
-		let mut fog_light = texture_2d(
+		let mut fog_light = Texture::from_texels(
 			march_extent.width(),
 			march_extent.height(),
 			&vec![marched; (march_extent.width() * march_extent.height()) as usize],
 		);
 		let mut result = empty_image(width, height);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "depth_texture"), &mut depth_texture);
-		descriptors.bind_texture(slot(&program, "source"), &mut scene);
-		descriptors.bind_texture(slot(&program, "fog_light"), &mut fog_light);
-		descriptors.bind_image(output_slot(0), &mut result);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("depth_texture", &mut depth_texture);
+		descriptors.bind_texture("source", &mut scene);
+		descriptors.bind_texture("fog_light", &mut fog_light);
+		descriptors.bind_output_image(0, &mut result);
+		descriptors.bind_buffer("fog_parameters", &mut parameters);
 		run_pixel(&program, &mut descriptors, pixel, PIXEL_TILE, [width, height]);
-		drop(descriptors);
 		rgba(&result, pixel)
 	}
 

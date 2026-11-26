@@ -1,4 +1,4 @@
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Value, VmError};
+use besl::vm::{ExecutableProgram, ResourceSlot, Value, VmError};
 use besl::{BindingTypes, Expressions, Node, Nodes, Operators, Program, compile_to_besl};
 
 #[test]
@@ -65,23 +65,14 @@ fn dynamic_buffer_index_is_evaluated_once_during_expression_lowering() {
 	let values_slot = ResourceSlot::new(0);
 	let counter_slot = ResourceSlot::new(1);
 	let result_slot = ResourceSlot::new(2);
-	let mut values = Buffer::new(executable.buffer_layout(values_slot).expect("Expected values layout").clone());
-	let mut counter = Buffer::new(
-		executable
-			.buffer_layout(counter_slot)
-			.expect("Expected counter layout")
-			.clone(),
-	);
-	let mut result = Buffer::new(executable.buffer_layout(result_slot).expect("Expected result layout").clone());
-	values
-		.write_array_element(0, Value::U32(10))
-		.expect("Expected first value write");
-	values
-		.write_array_element(1, Value::U32(20))
-		.expect("Expected second value write");
+	let mut values = executable.buffer(values_slot);
+	let mut counter = executable.buffer(counter_slot);
+	let mut result = executable.buffer(result_slot);
+	values.write(0, Value::U32(10)).expect("Expected first value write");
+	values.write(1, Value::U32(20)).expect("Expected second value write");
 	counter.write("count", Value::U32(0)).expect("Expected counter write");
 
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(values_slot, &mut values);
 	descriptors.bind_buffer(counter_slot, &mut counter);
 	descriptors.bind_buffer(result_slot, &mut result);
@@ -119,8 +110,8 @@ fn non_void_function_fallthrough_reports_the_missing_return() {
 	let program = compile_to_besl(source, program).expect("Expected lexed program");
 	let executable = ExecutableProgram::compile(&program).expect("Expected executable program");
 	let result_slot = ResourceSlot::new(0);
-	let mut result = Buffer::new(executable.buffer_layout(result_slot).expect("Expected result layout").clone());
-	let mut descriptors = DescriptorBindings::new();
+	let mut result = executable.buffer(result_slot);
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(result_slot, &mut result);
 
 	let error = executable
@@ -160,10 +151,7 @@ fn function_arity_is_validated_before_arguments_are_lowered() {
 	let main_name = program.intern("main");
 	program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![call]));
 
-	let error = match ExecutableProgram::compile(&program) {
-		Ok(_) => panic!("Expected argument mismatch"),
-		Err(error) => error,
-	};
+	let error = ExecutableProgram::compile(&program).expect_err("Expected argument mismatch");
 
 	assert_eq!(error, VmError::CallArgumentMismatch { expected: 1, found: 2 });
 }
@@ -198,7 +186,7 @@ fn intrinsic_arity_is_validated_before_arguments_are_indexed_or_lowered() {
 		program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![assignment]));
 
 		// Lowering the first argument would report `continue` as an unsupported value expression.
-		compile_error(ExecutableProgram::compile(&program))
+		ExecutableProgram::compile(&program).expect_err("Expected VM compilation to fail")
 	};
 
 	assert_eq!(expression_error, VmError::CallArgumentMismatch { expected: 0, found: 2 });
@@ -218,7 +206,7 @@ fn intrinsic_arity_is_validated_before_arguments_are_indexed_or_lowered() {
 		program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![call]));
 
 		// The declared intrinsic takes no arguments, so the call is rejected before its image argument is read.
-		compile_error(ExecutableProgram::compile(&program))
+		ExecutableProgram::compile(&program).expect_err("Expected VM compilation to fail")
 	};
 
 	assert_eq!(statement_error, VmError::CallArgumentMismatch { expected: 0, found: 1 });
@@ -253,8 +241,8 @@ fn comparison_literals_inherit_the_typed_operand() {
 	.expect("Expected lexed comparison");
 	let executable = ExecutableProgram::compile(&program).expect("Expected typed comparison lowering");
 	let slot = ResourceSlot::new(0);
-	let mut result = Buffer::new(executable.buffer_layout(slot).expect("Expected result layout").clone());
-	let mut descriptors = DescriptorBindings::new();
+	let mut result = executable.buffer(slot);
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(slot, &mut result);
 	executable.run_main(&mut descriptors).expect("Expected comparison execution");
 
@@ -291,17 +279,10 @@ fn incompatible_typed_comparison_operands_fail_during_compilation() {
 	.expect("Expected lexed comparison");
 
 	assert_eq!(
-		compile_error(ExecutableProgram::compile(&program)),
+		ExecutableProgram::compile(&program).expect_err("Expected VM compilation to fail"),
 		VmError::TypeMismatch {
 			expected: "i32".to_string(),
 			found: "u32".to_string(),
 		}
 	);
-}
-
-fn compile_error(result: Result<ExecutableProgram, VmError>) -> VmError {
-	match result {
-		Ok(_) => panic!("Expected VM compilation to fail"),
-		Err(error) => error,
-	}
 }

@@ -2,7 +2,7 @@
 	clippy::disallowed_types,
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
-use besl::vm::{DescriptorBindings, Sampler, Texture, Value};
+use besl::vm::{Place, Sampler, Texture, Value};
 use resource_management::asset::handler::implementations::bema::{
 	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, ProgramGenerator,
 };
@@ -13,7 +13,7 @@ use super::super::tests::{
 	ssgi_contact_images, ssgi_floor_depth, ssgi_projection, ssgi_ray_at,
 };
 use super::*;
-use crate::rendering::shader_vm_test::{buffer, column_major, compile, run_at, slot, texture_2d, with_engine_modules};
+use crate::rendering::shader_vm_test::{column_major, compile, run_at, with_engine_modules};
 
 /// Reads a `.bemx` test graph.
 fn graph(source: &str) -> bemx::Graph {
@@ -202,7 +202,7 @@ fn members(r#type: &str, names: &[&'static str]) -> Vec<Node<'static>> {
 }
 
 fn read_f32(results: &besl::vm::Buffer, name: &str) -> f32 {
-	results.read_f32(name).expect("VM result")
+	results.read_as::<f32>(name).expect("VM result")
 }
 
 /// Runs `source` as `main` with the `helpers` functions it calls, `textures` bound by name, and a `results` buffer of
@@ -226,14 +226,13 @@ fn run_helper_test(
 		.collect::<Vec<_>>();
 	nodes.push(results_binding(members, 0));
 	let executable = compile_with(source, nodes);
-	let mut results = buffer(&executable, slot(&executable, "results"));
-	let mut descriptors = DescriptorBindings::new();
+	let mut results = executable.buffer("results");
+	let mut descriptors = executable.bindings();
 	for (name, _, texture) in textures.iter_mut() {
-		descriptors.bind_texture(slot(&executable, name), texture);
+		descriptors.bind_texture(*name, texture);
 	}
-	descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	drop(descriptors);
 	results
 }
 
@@ -267,21 +266,18 @@ fn octahedral_decoder_preserves_normal_directions_in_the_besl_vm() {
 		([32768, 65535], [0.0, 1.0, 0.0]),
 		([65535, 65535], [0.0, 0.0, -1.0]),
 	];
-	let mut inputs = buffer(&executable, slot(&executable, "inputs"));
-	let mut results = buffer(&executable, slot(&executable, "results"));
+	let mut inputs = executable.buffer("inputs");
+	let mut results = executable.buffer("results");
 	for (index, (encoded, _)) in cases.iter().enumerate() {
-		inputs
-			.write_array_element(index, Value::Vec2U16(*encoded))
-			.expect("octahedral input");
+		inputs.write(index, Value::Vec2U16(*encoded)).expect("octahedral input");
 	}
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&executable, "inputs"), &mut inputs);
-	descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("inputs", &mut inputs);
+	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	drop(descriptors);
 
 	for (index, (encoded, expected)) in cases.iter().enumerate() {
-		let Value::Vec3F(actual) = results.read_array_element(index).expect("decoded normal") else {
+		let Value::Vec3F(actual) = results.read(index).expect("decoded normal") else {
 			panic!("Unexpected decoded-normal type.");
 		};
 		assert!(
@@ -333,25 +329,29 @@ fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm() {
 		([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [32768, 65535], [0.25, 0.5]),
 		([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [65535, 32768], [0.0, 0.5]),
 	];
-	let mut inputs = buffer(&executable, slot(&executable, "inputs"));
-	let mut results = buffer(&executable, slot(&executable, "results"));
+	let mut inputs = executable.buffer("inputs");
+	let mut results = executable.buffer("results");
 	for (index, (emission_direction, axis, c0_tangent, _)) in cases.iter().enumerate() {
 		inputs
-			.write_indexed("emission_directions", index, Value::Vec3F(*emission_direction))
+			.write(
+				Place::from("emission_directions").at(index),
+				Value::Vec3F(*emission_direction),
+			)
 			.expect("IES emission direction");
-		inputs.write_indexed("axes", index, Value::Vec3F(*axis)).expect("IES axis");
 		inputs
-			.write_indexed("c0_tangents", index, Value::Vec2U16(*c0_tangent))
+			.write(Place::from("axes").at(index), Value::Vec3F(*axis))
+			.expect("IES axis");
+		inputs
+			.write(Place::from("c0_tangents").at(index), Value::Vec2U16(*c0_tangent))
 			.expect("IES C0 tangent");
 	}
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&executable, "inputs"), &mut inputs);
-	descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("inputs", &mut inputs);
+	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	drop(descriptors);
 
 	for (index, (_, _, _, expected)) in cases.iter().enumerate() {
-		let Value::Vec2F(actual) = results.read_array_element(index).expect("IES UV") else {
+		let Value::Vec2F(actual) = results.read(index).expect("IES UV") else {
 			panic!("Unexpected IES UV type.");
 		};
 		// C0 lies on the duplicated horizontal seam, so packed-vector rounding may wrap a value just below zero to one.
@@ -894,27 +894,25 @@ fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	// A vertical field of view of 90 degrees reaches one unit up per unit of depth, and an aspect ratio of two twice as
 	// far across, so the projection's scales are 0.5 and 1. These are the constants `screen_view_data` builds from them
 	// for a 4 by 2 pixel pyramid. The camera stands ten units along x.
-	let mut screen_view = buffer(&executable, slot(&executable, "half_resolution_view"));
+	let mut screen_view = executable.buffer("half_resolution_view");
 	screen_view.write("pixel_to_ray_mul", Value::Vec2F([1.0, -1.0])).unwrap();
 	screen_view.write("pixel_to_ray_add", Value::Vec2F([-1.5, 0.5])).unwrap();
 	screen_view.write("view_z_sign", Value::F32(1.0)).unwrap();
-	let mut views = buffer(&executable, slot(&executable, "views"));
+	let mut views = executable.buffer("views");
 	views
-		.write_array_member(
-			0,
-			"inverse_view",
+		.write(
+			Place::from(0).member("inverse_view"),
 			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]),
 		)
 		.unwrap();
-	let mut depth = texture_2d(2, 2, &[[4.0, 0.0, 0.0, 1.0]; 4]);
-	let mut results = buffer(&executable, slot(&executable, "results"));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&executable, "views"), &mut views);
-	descriptors.bind_buffer(slot(&executable, "half_resolution_view"), &mut screen_view);
-	descriptors.bind_texture(slot(&executable, "backdrop_depth"), &mut depth);
-	descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+	let mut depth = Texture::from_texels(2, 2, &[[4.0, 0.0, 0.0, 1.0]; 4]);
+	let mut results = executable.buffer("results");
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("views", &mut views);
+	descriptors.bind_buffer("half_resolution_view", &mut screen_view);
+	descriptors.bind_texture("backdrop_depth", &mut depth);
+	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	drop(descriptors);
 
 	for (name, expected) in [("centre", [10.0, 0.0, 4.0]), ("corner", [14.0, 2.0, 4.0])] {
 		let Value::Vec3F(actual) = results.read(name).expect("backdrop position") else {
@@ -1537,7 +1535,7 @@ fn directional_shadow_cascades_scale_fit_and_hold_receivers_in_the_besl_vm() {
 fn material_reflection_surface_normal_follows_the_triangle_in_the_besl_vm() {
 	let builtins = besl::Builtins::new();
 	let modules = embedded_modules();
-	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, push_constant_buffer};
+	use crate::rendering::shader_vm_test::IDENTITY_MATRIX;
 	let mut statements = material_evaluation_prefix_statements(MaterialReconstructionFeatures::default());
 	for source in [
 		MATERIAL_EVALUATION_DEFAULTS_SOURCE,
@@ -1599,50 +1597,50 @@ fn material_reflection_surface_normal_follows_the_triangle_in_the_besl_vm() {
 		"pixel_mapping",
 		"mesh_levels",
 	];
+	// The triangle supplies three entries in each runtime-sized vertex/index stream.
 	let mut inputs: Vec<_> = names
 		.iter()
-		.map(|name| buffer(&executable, slot(&executable, name)))
+		.enumerate()
+		.map(|(index, name)| match index {
+			2..=5 => executable.array_buffer(*name, 3),
+			_ => executable.buffer(*name),
+		})
 		.collect();
-	// The triangle supplies three entries in each runtime-sized vertex/index stream.
-	for index in [2, 3, 4, 5] {
-		inputs[index] = besl::vm::Buffer::new_array(inputs[index].layout().clone(), 3).unwrap();
-	}
 	let affine_identity = Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
 	inputs[0]
-		.write_array_member(0, "view_projection", Value::Mat4F(IDENTITY_MATRIX))
+		.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
 		.unwrap();
 	inputs[0]
-		.write_array_member(0, "inverse_view", affine_identity.clone())
+		.write(Place::from(0).member("inverse_view"), affine_identity.clone())
 		.unwrap();
-	inputs[1].write_array_member(0, "model", affine_identity).unwrap();
+	inputs[1].write(Place::from(0).member("model"), affine_identity).unwrap();
 	for (index, position) in [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0]].into_iter().enumerate() {
-		inputs[2].write_array_element(index, Value::Vec3F(position)).unwrap();
-		inputs[3].write_array_element(index, Value::Vec2U16([65535, 32768])).unwrap();
-		inputs[4].write_array_element(index, Value::U16(index as u16)).unwrap();
+		inputs[2].write(index, Value::Vec3F(position)).unwrap();
+		inputs[3].write(index, Value::Vec2U16([65535, 32768])).unwrap();
+		inputs[4].write(index, Value::U16(index as u16)).unwrap();
 	}
-	inputs[7].write_array_element(0, Value::U32(1)).unwrap();
-	inputs[9].write_array_element(0, Value::Vec2U16([1, 1])).unwrap();
+	inputs[7].write(0, Value::U32(1)).unwrap();
+	inputs[9].write(0, Value::Vec2U16([1, 1])).unwrap();
 	let mut triangles = Texture::new(1, 1).unwrap();
 	let mut instances = Texture::new(1, 1).unwrap();
-	let mut push_constant = push_constant_buffer(&executable);
-	let mut results = buffer(&executable, slot(&executable, "results"));
+	let mut push_constant = executable.push_constant_buffer();
+	let mut results = executable.buffer("results");
 	// Reversing the winding must not move the ray origin into a visible double-sided surface.
 	let double_sided = super::super::shader_data::MESH_FLAG_DOUBLE_SIDED;
 	for (flags, indices) in [(0, [0, 1, 2]), (double_sided, [0, 1, 2]), (double_sided, [0, 2, 1])] {
-		inputs[1].write_array_member(0, "level", Value::U32(flags)).unwrap();
+		inputs[1].write(Place::from(0).member("level"), Value::U32(flags)).unwrap();
 		for (index, vertex) in indices.into_iter().enumerate() {
-			inputs[5].write_array_element(index, Value::U8(vertex)).unwrap();
+			inputs[5].write(index, Value::U8(vertex)).unwrap();
 		}
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		for (name, input) in names.into_iter().zip(&mut inputs) {
-			descriptors.bind_buffer(slot(&executable, name), input);
+			descriptors.bind_buffer(name, input);
 		}
-		descriptors.bind_image(slot(&executable, "primitive_index"), &mut triangles);
-		descriptors.bind_image(slot(&executable, "instance_index"), &mut instances);
+		descriptors.bind_image("primitive_index", &mut triangles);
+		descriptors.bind_image("instance_index", &mut instances);
 		descriptors.bind_push_constant(&mut push_constant);
-		descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+		descriptors.bind_buffer("results", &mut results);
 		run_at(&executable, &mut descriptors, [0, 0]);
-		drop(descriptors);
 		assert_eq!(results.read("surface").unwrap(), Value::Vec3F([0.0, 0.0, -1.0]));
 		assert!(
 			read_f32(&results, "into_surface") < 0.0,
@@ -1696,11 +1694,10 @@ fn tangent_frame_is_orthonormal_and_points_the_bitangent_toward_decreasing_v_in_
 			"#,
 			vec![results_binding(members("vec3f", &["tangent", "bitangent"]), 0)],
 		);
-		let mut results = buffer(&executable, slot(&executable, "results"));
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+		let mut results = executable.buffer("results");
+		let mut descriptors = executable.bindings();
+		descriptors.bind_buffer("results", &mut results);
 		run_at(&executable, &mut descriptors, [0, 0]);
-		drop(descriptors);
 
 		// The tangent is u's direction projected off the normal, and the bitangent, the normal crossed with it, stays on
 		// +y, up the image. T and B are half precision, so allow its rounding.
@@ -2232,7 +2229,7 @@ fn reflection_depth_pyramid(scene: ReflectionScene) -> Texture {
 		.map(|index| [scene.surface(ssgi_ray_at(index % half, index / half, half)).0, 0.0, 0.0, 1.0])
 		.collect();
 	// Mip zero holds half-resolution depth.
-	texture_2d(half, half, &depth)
+	Texture::from_texels(half, half, &depth)
 }
 
 /// Renders `scene` into the previous frame's full-resolution images: the lit image, light multiplied by `exposure`, and
@@ -2250,7 +2247,10 @@ fn reflection_previous_frame(scene: ReflectionScene, exposure: f32) -> (Texture,
 		.iter()
 		.map(|&(z, _)| [gtao_fixture_device_depth(z), 0.0, 0.0, 1.0])
 		.collect();
-	(texture_2d(extent, extent, &lit), texture_2d(extent, extent, &depth))
+	(
+		Texture::from_texels(extent, extent, &lit),
+		Texture::from_texels(extent, extent, &depth),
+	)
 }
 
 /// Returns the full-resolution floor pixel row in the center column whose floor point lies closest to `z`.
@@ -2308,7 +2308,7 @@ fn trace_floor_reflection(scene: ReflectionScene, previous_scene: Option<Reflect
 	let length = (position[0] * position[0] + 1.0 + z * z).sqrt();
 	// The floor's normal points up, so the mirror direction flips the view ray's vertical component.
 	let direction = [position[0] / length, 1.0 / length, z / length, 0.0];
-	let mut inputs = buffer(&executable, slot(&executable, "inputs"));
+	let mut inputs = executable.buffer("inputs");
 	for (member, value) in [
 		("view_projection", Value::Mat4F(column_major(ssgi_projection()))),
 		("position", Value::Vec4F([position[0], position[1], position[2], 1.0])),
@@ -2316,7 +2316,7 @@ fn trace_floor_reflection(scene: ReflectionScene, previous_scene: Option<Reflect
 	] {
 		inputs.write(member, value).expect("reflection inputs");
 	}
-	let mut parameters = buffer(&executable, slot(&executable, "reflection_parameters"));
+	let mut parameters = executable.buffer("reflection_parameters");
 	for (member, value) in [
 		("world_to_previous_clip", Value::Mat4F(column_major(ssgi_projection()))),
 		("previous_exposure", Value::F32(PREVIOUS_EXPOSURE)),
@@ -2328,21 +2328,17 @@ fn trace_floor_reflection(scene: ReflectionScene, previous_scene: Option<Reflect
 	}
 	let mut depth_pyramid = reflection_depth_pyramid(scene);
 	let (mut previous_lit, mut previous_depth) = reflection_previous_frame(previous_scene.unwrap_or(scene), PREVIOUS_EXPOSURE);
-	let mut results = buffer(&executable, slot(&executable, "results"));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&executable, "inputs"), &mut inputs);
-	descriptors.bind_buffer(slot(&executable, "reflection_parameters"), &mut parameters);
+	let mut results = executable.buffer("results");
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("inputs", &mut inputs);
+	descriptors.bind_buffer("reflection_parameters", &mut parameters);
 	// The engine binds the pyramid with a point sampler, which reflection steps read the texel under them with.
-	descriptors.bind_texture_with_sampler(slot(&executable, "depth_pyramid"), &mut depth_pyramid, Sampler::nearest());
-	descriptors.bind_texture(slot(&executable, "previous_lit"), &mut previous_lit);
-	descriptors.bind_texture(slot(&executable, "previous_depth"), &mut previous_depth);
-	descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+	descriptors.bind_texture_with_sampler("depth_pyramid", &mut depth_pyramid, Sampler::nearest());
+	descriptors.bind_texture("previous_lit", &mut previous_lit);
+	descriptors.bind_texture("previous_depth", &mut previous_depth);
+	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	drop(descriptors);
-	match results.read("reflection").expect("reflection result") {
-		Value::Vec4F(value) => value,
-		value => panic!("Unexpected reflection result type: {value:?}."),
-	}
+	results.read_as::<[f32; 4]>("reflection").expect("reflection result")
 }
 
 fn assert_reflects(reflection: [f32; 4], color: [f32; 3]) {
@@ -2448,7 +2444,7 @@ fn sample_indirect_diffuse(
 	);
 
 	let low_extent = full_extent / 2;
-	let mut inputs = buffer(&executable, slot(&executable, "inputs"));
+	let mut inputs = executable.buffer("inputs");
 	for (member, value) in [
 		("pixel", Value::Vec2U(pixel)),
 		("extent", Value::Vec2U([full_extent, full_extent])),
@@ -2460,7 +2456,7 @@ fn sample_indirect_diffuse(
 	// The camera constants of the half-resolution images, as `screen_view_data` builds them.
 	let projection = ssgi_projection();
 	let size = low_extent as f32;
-	let mut view = buffer(&executable, slot(&executable, "half_resolution_view"));
+	let mut view = executable.buffer("half_resolution_view");
 	for (member, value) in [
 		(
 			"pixel_to_ray_mul",
@@ -2473,23 +2469,21 @@ fn sample_indirect_diffuse(
 	] {
 		view.write(member, value).expect("SSGI view");
 	}
-	let mut depth = texture_2d(low_extent, low_extent, low_depth);
-	let mut normals = texture_2d(low_extent, low_extent, low_normals);
-	let mut history = texture_2d(low_extent, low_extent, history);
-	let mut results = buffer(&executable, slot(&executable, "results"));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&executable, "inputs"), &mut inputs);
-	descriptors.bind_buffer(slot(&executable, "half_resolution_view"), &mut view);
-	descriptors.bind_texture(slot(&executable, "depth_pyramid"), &mut depth);
-	descriptors.bind_texture(slot(&executable, "indirect_diffuse_normals"), &mut normals);
-	descriptors.bind_texture(slot(&executable, "indirect_diffuse_history"), &mut history);
-	descriptors.bind_buffer(slot(&executable, "results"), &mut results);
+	let mut depth = Texture::from_texels(low_extent, low_extent, low_depth);
+	let mut normals = Texture::from_texels(low_extent, low_extent, low_normals);
+	let mut history = Texture::from_texels(low_extent, low_extent, history);
+	let mut results = executable.buffer("results");
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("inputs", &mut inputs);
+	descriptors.bind_buffer("half_resolution_view", &mut view);
+	descriptors.bind_texture("depth_pyramid", &mut depth);
+	descriptors.bind_texture("indirect_diffuse_normals", &mut normals);
+	descriptors.bind_texture("indirect_diffuse_history", &mut history);
+	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	drop(descriptors);
-	match results.read("indirect_diffuse").expect("indirect diffuse result") {
-		Value::Vec4F(value) => value,
-		value => panic!("Unexpected indirect diffuse result type: {value:?}."),
-	}
+	results
+		.read_as::<[f32; 4]>("indirect_diffuse")
+		.expect("indirect diffuse result")
 }
 
 /// Verifies that an uber shader's `sample_screen_space_indirect_diffuse`, which reads its tile's workgroup window,
@@ -2566,40 +2560,39 @@ fn tile_indirect_diffuse_reads_what_the_images_hold() {
 
 			// Only the window fill reads the push constant, so the per-material helpers' program has none.
 			let mut push_constant = uber.then(|| {
-				let mut push_constant = crate::rendering::shader_vm_test::push_constant_buffer(&executable);
+				let mut push_constant = executable.push_constant_buffer();
 				push_constant
 					.write("indirect_diffuse", Value::U32(1))
 					.expect("indirect diffuse source");
 				push_constant
 			});
-			let mut view = buffer(&executable, slot(&executable, "half_resolution_view"));
+			let mut view = executable.buffer("half_resolution_view");
 			view.write("pixel_to_ray_mul", Value::Vec2F([0.1, -0.1])).expect("SSGI view");
 			view.write("pixel_to_ray_add", Value::Vec2F([-0.4, 0.4])).expect("SSGI view");
 			let mut lit = crate::rendering::shader_vm_test::empty_image(full, full);
-			let mut depth = texture_2d(low, low, &depth);
-			let mut normals = texture_2d(low, low, &normals);
-			let mut history = texture_2d(low, low, &history);
-			let mut results = buffer(&executable, slot(&executable, "results"));
+			let mut depth = Texture::from_texels(low, low, &depth);
+			let mut normals = Texture::from_texels(low, low, &normals);
+			let mut history = Texture::from_texels(low, low, &history);
+			let mut results = executable.buffer("results");
 			for position in crate::rendering::shader_vm_test::tiles(tile, [full, full]) {
-				let lanes = crate::rendering::shader_vm_test::tile_lanes(position, tile, tile, [full, full]);
-				let mut workgroup = besl::vm::WorkgroupState::new();
-				let mut descriptors = DescriptorBindings::new();
+				let lanes = crate::rendering::shader_vm_test::tile_lanes(position, tile);
+				let config = crate::rendering::shader_vm_test::tile_config(position, tile, [full, full]);
+				let mut descriptors = executable.bindings();
 				if let Some(push_constant) = &mut push_constant {
 					descriptors.bind_push_constant(push_constant);
 				}
-				descriptors.bind_buffer(slot(&executable, "half_resolution_view"), &mut view);
-				descriptors.bind_image(slot(&executable, "lit_map"), &mut lit);
-				descriptors.bind_texture(slot(&executable, "depth_pyramid"), &mut depth);
-				descriptors.bind_texture(slot(&executable, "indirect_diffuse_normals"), &mut normals);
-				descriptors.bind_texture(slot(&executable, "indirect_diffuse_history"), &mut history);
-				descriptors.bind_buffer(slot(&executable, "results"), &mut results);
-				descriptors.bind_workgroup_state(&mut workgroup);
+				descriptors.bind_buffer("half_resolution_view", &mut view);
+				descriptors.bind_image("lit_map", &mut lit);
+				descriptors.bind_texture("depth_pyramid", &mut depth);
+				descriptors.bind_texture("indirect_diffuse_normals", &mut normals);
+				descriptors.bind_texture("indirect_diffuse_history", &mut history);
+				descriptors.bind_buffer("results", &mut results);
 				executable
-					.run_workgroup(&mut descriptors, &lanes)
+					.run_workgroup(&mut descriptors, &config, &lanes)
 					.expect("The indirect diffuse helpers should run in the VM.");
 			}
 			(0..(full * full) as usize)
-				.map(|index| match results.read_array_element(index) {
+				.map(|index| match results.read(index) {
 					Ok(Value::Vec4F(value)) => value,
 					value => panic!("Unexpected indirect diffuse result: {value:?}."),
 				})

@@ -646,9 +646,8 @@ mod tests {
 	/// Runs the layer's `blur_diameter` on each circle of confusion with `limits` and returns the blur diameters.
 	fn shader_blur_diameters(circles: &[f32], limits: [f32; 2]) -> Vec<f32> {
 		let builtins = besl::Builtins::new();
-		use besl::vm::{DescriptorBindings, Value};
 
-		use crate::rendering::shader_vm_test::{buffer, compile, run_at, slot, with_engine_modules};
+		use crate::rendering::shader_vm_test::{compile, run_at, with_engine_modules};
 
 		let fields: String = (0..circles.len()).map(|index| format!("\tb{index}: f32,\n")).collect();
 		let calls: String = circles
@@ -666,19 +665,16 @@ mod tests {
 		);
 		let program =
 			compile(&besl::lex(&builtins, with_engine_modules(stand_in.leak())).expect("The blur diameter stand-in links."));
-		let slot = slot(&program, "results");
-		let mut results = buffer(&program, slot);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot, &mut results);
+		let mut results = program.buffer("results");
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer("results", &mut results);
 		run_at(&program, &mut descriptors, [0, 0]);
-		drop(descriptors);
 		(0..circles.len())
-			.map(
-				|index| match results.read(&format!("b{index}")).expect("Every result is written.") {
-					Value::F32(value) => value,
-					value => panic!("b{index} is {value:?}, not an f32"),
-				},
-			)
+			.map(|index| {
+				results
+					.read_as::<f32>(format!("b{index}").as_str())
+					.expect("Every result is written.")
+			})
 			.collect()
 	}
 
@@ -785,13 +781,12 @@ mod tests {
 	#[test]
 	fn prepare_averages_each_level_from_the_one_before() {
 		let builtins = besl::Builtins::new();
-		use besl::vm::{DescriptorBindings, Value, WorkgroupState};
+		use besl::vm::{Lane, Texture, Value};
 
-		use crate::rendering::shader_vm_test::{binding_slot, buffer, compile, empty_image, lane_config, rgba, texture_2d};
+		use crate::rendering::shader_vm_test::{compile, config, empty_image, rgba};
 
 		let [width, height] = [40u32, 24u32];
 		let linked = simple_compute::compile_test_program(&builtins, &asset_source("depth_of_field/prepare.besl"));
-		let slot = |name| binding_slot(&linked, name);
 		let program = compile(&linked);
 		// Colors and depths that vary per pixel, so blur diameters cover sharp, mid, and wide, on both sides.
 		let texel = |x: u32, y: u32| {
@@ -805,9 +800,9 @@ mod tests {
 		let depth = |x: u32, y: u32| [((x * 13 + y * 29) % 31) as f32 / 30.0, 0.0, 0.0, 1.0];
 		let colors: Vec<_> = (0..height).flat_map(|y| (0..width).map(move |x| texel(x, y))).collect();
 		let depths: Vec<_> = (0..height).flat_map(|y| (0..width).map(move |x| depth(x, y))).collect();
-		let mut scene = texture_2d(width, height, &colors);
-		let mut depth_texture = texture_2d(width, height, &depths);
-		let mut parameters = buffer(&program, slot("parameters"));
+		let mut scene = Texture::from_texels(width, height, &colors);
+		let mut depth_texture = Texture::from_texels(width, height, &depths);
+		let mut parameters = program.buffer("parameters");
 		for (member, value) in [
 			("circle_of_confusion", Value::Vec2F([-24.0, 48.0])),
 			("blur_limits", Value::Vec2F([0.0, 64.0])),
@@ -817,35 +812,35 @@ mod tests {
 				.write(member, value)
 				.expect("The prepare parameters hold the member.");
 		}
-		let mut reaches = buffer(&program, slot("tile_reaches"));
+		let mut reaches = program.buffer("tile_reaches");
 		let mut source = empty_image(width, height);
 		let mut levels = [1u32, 2, 3].map(|level| empty_image(width >> level, height >> level));
 		let mut debug_target = empty_image(width, height);
 		for tile_y in 0..height.div_ceil(TILE_WIDTH) {
 			for tile_x in 0..width.div_ceil(TILE_WIDTH) {
-				let configs: Vec<_> = (0..TILE_WIDTH * TILE_WIDTH)
-					.map(|lane| {
-						lane_config(lane).with_thread_id([
+				let lanes: Vec<_> = (0..TILE_WIDTH * TILE_WIDTH)
+					.map(|lane| Lane {
+						thread_idx: lane,
+						thread_id: [
 							tile_x * TILE_WIDTH + lane % TILE_WIDTH,
 							tile_y * TILE_WIDTH + lane / TILE_WIDTH,
-						])
+						],
+						..Lane::default()
 					})
 					.collect();
-				let mut workgroup = WorkgroupState::new();
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_texture(slot("scene_texture"), &mut scene);
-				descriptors.bind_texture(slot("depth_texture"), &mut depth_texture);
-				descriptors.bind_buffer(slot("parameters"), &mut parameters);
-				descriptors.bind_image(slot("source"), &mut source);
-				descriptors.bind_buffer(slot("tile_reaches"), &mut reaches);
-				descriptors.bind_image(slot("debug_view_targets"), &mut debug_target);
+				let mut descriptors = program.bindings();
+				descriptors.bind_texture("scene_texture", &mut scene);
+				descriptors.bind_texture("depth_texture", &mut depth_texture);
+				descriptors.bind_buffer("parameters", &mut parameters);
+				descriptors.bind_image("source", &mut source);
+				descriptors.bind_buffer("tile_reaches", &mut reaches);
+				descriptors.bind_image("debug_view_targets", &mut debug_target);
 				let [level_1, level_2, level_3] = &mut levels;
-				descriptors.bind_image(slot("level_1"), level_1);
-				descriptors.bind_image(slot("level_2"), level_2);
-				descriptors.bind_image(slot("level_3"), level_3);
-				descriptors.bind_workgroup_state(&mut workgroup);
+				descriptors.bind_image("level_1", level_1);
+				descriptors.bind_image("level_2", level_2);
+				descriptors.bind_image("level_3", level_3);
 				program
-					.run_workgroup(&mut descriptors, &configs)
+					.run_workgroup(&mut descriptors, &config(), &lanes)
 					.expect("The prepare workgroup runs in the VM.");
 			}
 		}
@@ -891,18 +886,17 @@ mod tests {
 	/// Runs the filter shader on a 3 × 3 gathered image, each texel's color and ring share, and returns the center
 	/// pixel it writes.
 	fn filter_center(gathered: [[f32; 4]; 9]) -> [f32; 4] {
-		use besl::vm::DescriptorBindings;
+		use besl::vm::Texture;
 
-		use crate::rendering::shader_vm_test::{compile_source, empty_image, rgba, run_at, slot, texture_2d};
+		use crate::rendering::shader_vm_test::{compile_source, empty_image, rgba, run_at};
 
 		let program = compile_source(&asset_source("depth_of_field/filter.besl"));
-		let mut gathered = texture_2d(3, 3, &gathered);
+		let mut gathered = Texture::from_texels(3, 3, &gathered);
 		let mut result = empty_image(3, 3);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "gathered"), &mut gathered);
-		descriptors.bind_image(slot(&program, "result"), &mut result);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("gathered", &mut gathered);
+		descriptors.bind_image("result", &mut result);
 		run_at(&program, &mut descriptors, [1, 1]);
-		drop(descriptors);
 		rgba(&result, [1, 1])
 	}
 
@@ -964,30 +958,26 @@ mod tests {
 	/// Runs the reference shader on one pixel whose scene is `scene` and whose mean holds `mean`, giving the frame
 	/// `weight` of the mean, and returns the new mean and the pixel it writes to `main`.
 	fn accumulate(scene: [f32; 4], mean: [f32; 3], weight: f32) -> ([f32; 3], [f32; 4]) {
-		use besl::vm::{DescriptorBindings, Value, output_slot};
+		use besl::vm::{Texture, Value};
 
-		use crate::rendering::shader_vm_test::{
-			PIXEL_TILE, buffer, compile_source, empty_image, rgba, run_pixel, slot, texture_2d,
-		};
+		use crate::rendering::shader_vm_test::{PIXEL_TILE, compile_source, empty_image, rgba, run_pixel};
 
 		let program = compile_source(REFERENCE_BESL);
-		let parameter_slot = slot(&program, "parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("parameters");
 		parameters
 			.write("weight", Value::F32(weight))
 			.expect("Failed to initialize reference parameters. The most likely cause is a changed production buffer layout.");
-		let mut scene_texture = texture_2d(1, 1, &[scene]);
-		let mut channels = mean.map(|value| texture_2d(1, 1, &[[value, 0.0, 0.0, 1.0]]));
+		let mut scene_texture = Texture::from_texels(1, 1, &[scene]);
+		let mut channels = mean.map(|value| Texture::from_texels(1, 1, &[[value, 0.0, 0.0, 1.0]]));
 		let mut result = empty_image(1, 1);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "scene_texture"), &mut scene_texture);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("scene_texture", &mut scene_texture);
 		for (name, channel) in ["mean_red", "mean_green", "mean_blue"].into_iter().zip(channels.iter_mut()) {
-			descriptors.bind_image(slot(&program, name), channel);
+			descriptors.bind_image(name, channel);
 		}
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
-		descriptors.bind_image(output_slot(0), &mut result);
+		descriptors.bind_buffer("parameters", &mut parameters);
+		descriptors.bind_output_image(0, &mut result);
 		run_pixel(&program, &mut descriptors, [0, 0], PIXEL_TILE, [1, 1]);
-		drop(descriptors);
 		(channels.map(|channel| rgba(&channel, [0, 0])[0]), rgba(&result, [0, 0]))
 	}
 

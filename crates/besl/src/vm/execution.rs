@@ -41,10 +41,10 @@ enum WorkgroupLaneStatus {
 }
 
 /// Groups configured VM lanes by their workgroup-local subgroup index.
-fn subgroup_lane_groups(configs: &[ExecutionConfig], subgroup_size: u32) -> Vec<Vec<usize>> {
+fn subgroup_lane_groups(lanes: &[Lane], subgroup_size: u32) -> Vec<Vec<usize>> {
 	let mut groups: Vec<(u32, Vec<usize>)> = Vec::new();
-	for (lane_index, config) in configs.iter().enumerate() {
-		let subgroup_index = config.thread_idx() / subgroup_size;
+	for (lane_index, lane) in lanes.iter().enumerate() {
+		let subgroup_index = lane.thread_idx / subgroup_size;
 		if let Some((_, lanes)) = groups.iter_mut().find(|(index, _)| *index == subgroup_index) {
 			lanes.push(lane_index);
 		} else {
@@ -98,21 +98,30 @@ fn buffer_address<'d>(
 }
 
 impl ExecutableProgram {
-	/// Executes the compiled `main` function using the currently bound descriptor resources.
+	/// Runs `main` once as the first invocation of a dispatch, with the default limits.
+	///
+	/// Bind the program's resources to `descriptors` first. To choose the invocation's coordinates or limits, call
+	/// [`Self::run_lane`]; to run invocations that wait for each other, call [`Self::run_workgroup`].
 	pub fn run_main(&self, descriptors: &mut DescriptorBindings<'_>) -> Result<(), VmError> {
-		self.run_main_with_config(descriptors, &ExecutionConfig::default())
+		self.run_lane(descriptors, &ExecutionConfig::default(), Lane::default())
 	}
 
-	/// Executes `main` with explicit execution limits and shader invocation coordinates.
+	/// Runs `main` once as the invocation `lane`, within the limits of `config`.
 	///
-	/// Each call represents one invocation. Workgroup and subgroup collectives
-	/// preserve local instruction order but do not schedule or wait for peers.
-	pub fn run_main_with_config(
+	/// The invocation is a workgroup of its own: its workgroup storage starts empty, and its workgroup and subgroup
+	/// collectives keep their place in the instruction order but wait for no peers.
+	pub fn run_lane(
 		&self,
 		descriptors: &mut DescriptorBindings<'_>,
 		config: &ExecutionConfig,
+		lane: Lane,
 	) -> Result<(), VmError> {
-		self.run_entry(descriptors, &mut ExecutionState::new(config), CollectiveBehavior::Ignore)
+		descriptors.workgroup_state.begin_workgroup();
+		self.run_entry(
+			descriptors,
+			&mut ExecutionState::new(config, lane),
+			CollectiveBehavior::Ignore,
+		)
 	}
 
 	/// Runs `main` as one ray generation invocation of a trace. Its `invoke` calls run the trace's hit groups.
@@ -122,7 +131,7 @@ impl ExecutableProgram {
 		config: &ExecutionConfig,
 		trace: TraceContext<'_>,
 	) -> Result<(), VmError> {
-		let mut state = ExecutionState::new(config);
+		let mut state = ExecutionState::new(config, Lane::default());
 		state.trace = Some(trace);
 		// A ray generation invocation has no peers, so collectives are errors instead of no-ops.
 		self.run_entry(descriptors, &mut state, CollectiveBehavior::Reject)
@@ -159,47 +168,44 @@ impl ExecutableProgram {
 		}
 	}
 
-	/// Executes every invocation in one task or compute workgroup with synchronized collectives and shared bound state.
+	/// Runs one task or compute workgroup: `main` once for each of `lanes`, within the limits of `config`, with
+	/// synchronized collectives and shared workgroup storage.
 	///
-	/// Configurations run in slice order between collectives. This ordering makes
-	/// atomic compaction deterministic for VM assertions. The scheduler rejects
-	/// collectives in nested helper functions because only the `main` frame participates
-	/// in the rendezvous. Bind shared storage with
-	/// [`DescriptorBindings::bind_workgroup_state`] before calling this method.
-	pub fn run_workgroup(&self, descriptors: &mut DescriptorBindings<'_>, configs: &[ExecutionConfig]) -> Result<(), VmError> {
-		if configs.is_empty() {
+	/// Lanes run in slice order between collectives, which makes atomic compaction deterministic. Only the `main`
+	/// frame takes part in a rendezvous, so a collective in a helper function is an error.
+	pub fn run_workgroup(
+		&self,
+		descriptors: &mut DescriptorBindings<'_>,
+		config: &ExecutionConfig,
+		lanes: &[Lane],
+	) -> Result<(), VmError> {
+		if lanes.is_empty() {
 			return Ok(());
 		}
 		self.reject_closest_hit_entry()?;
-		let subgroup_size = configs[0].subgroup_size();
+		let subgroup_size = config.subgroup_size;
 		if subgroup_size == 0 || subgroup_size > 128 {
 			return Err(VmError::InvalidSubgroupSize { size: subgroup_size });
 		}
-		if let Some(config) = configs.iter().find(|config| config.subgroup_size() != subgroup_size) {
-			return Err(VmError::MismatchedSubgroupSize {
-				expected: subgroup_size,
-				found: config.subgroup_size(),
-			});
-		}
-		let subgroups = subgroup_lane_groups(configs, subgroup_size);
+		let subgroups = subgroup_lane_groups(lanes, subgroup_size);
 
 		descriptors.begin_workgroup();
-		let mut lanes: Vec<WorkgroupLane<'_>> = Vec::with_capacity(configs.len());
-		for config in configs {
+		let mut running: Vec<WorkgroupLane<'_>> = Vec::with_capacity(lanes.len());
+		for lane in lanes {
 			// `main` takes no arguments, so its frame never fails to reset.
-			lanes.push(WorkgroupLane {
+			running.push(WorkgroupLane {
 				frame: self.create_frame(descriptors, self.main_function, &[], &[])?,
-				state: ExecutionState::new(config),
+				state: ExecutionState::new(config, *lane),
 				status: WorkgroupLaneStatus::Running,
 			});
 		}
 
 		let result = (|| {
-			for lane in &mut lanes {
+			for lane in &mut running {
 				lane.state.enter_call()?;
 			}
 			loop {
-				for lane in &mut lanes {
+				for lane in &mut running {
 					if lane.status != WorkgroupLaneStatus::Running {
 						continue;
 					}
@@ -214,13 +220,13 @@ impl ExecutableProgram {
 					}
 				}
 
-				if self.resume_ready_subgroups(&mut lanes, &subgroups, subgroup_size)? {
+				if self.resume_ready_subgroups(&mut running, &subgroups, subgroup_size)? {
 					continue;
 				}
-				if self.resume_workgroup_barrier(&mut lanes)? {
+				if self.resume_workgroup_barrier(&mut running)? {
 					continue;
 				}
-				if lanes.iter().all(|lane| lane.status == WorkgroupLaneStatus::Complete) {
+				if running.iter().all(|lane| lane.status == WorkgroupLaneStatus::Complete) {
 					return Ok(());
 				}
 
@@ -229,7 +235,7 @@ impl ExecutableProgram {
 				});
 			}
 		})();
-		for lane in lanes {
+		for lane in running {
 			descriptors.release_execution_frame(lane.frame);
 		}
 		result
@@ -310,7 +316,7 @@ impl ExecutableProgram {
 				for lane_index in subgroup {
 					let predicate = expect_bool(register_ref(&lanes[*lane_index].frame.registers, *predicate)?)?;
 					if predicate {
-						let local_lane = lanes[*lane_index].state.config.thread_idx() % subgroup_size;
+						let local_lane = lanes[*lane_index].state.lane.thread_idx % subgroup_size;
 						mask[(local_lane / 32) as usize] |= 1 << (local_lane % 32);
 					}
 				}
@@ -339,7 +345,7 @@ impl ExecutableProgram {
 				let source = subgroup
 					.iter()
 					.copied()
-					.find(|lane_index| lanes[*lane_index].state.config.thread_idx() % subgroup_size == expected_source_lane)
+					.find(|lane_index| lanes[*lane_index].state.lane.thread_idx % subgroup_size == expected_source_lane)
 					.ok_or(VmError::SubgroupBroadcastLaneOutOfRange {
 						source_lane: expected_source_lane,
 						subgroup_size,
@@ -365,11 +371,11 @@ impl ExecutableProgram {
 				// Lowering gives the result a register of its own, so writing one lane's result never changes the value
 				// a later lane reads.
 				for lane_index in subgroup {
-					let source_lane = (lanes[*lane_index].state.config.thread_idx() % subgroup_size) ^ expected_mask;
+					let source_lane = (lanes[*lane_index].state.lane.thread_idx % subgroup_size) ^ expected_mask;
 					let source = subgroup
 						.iter()
 						.copied()
-						.find(|candidate| lanes[*candidate].state.config.thread_idx() % subgroup_size == source_lane)
+						.find(|candidate| lanes[*candidate].state.lane.thread_idx % subgroup_size == source_lane)
 						.ok_or(VmError::SubgroupShuffleSourceInactive {
 							lane: *lane_index,
 							source_lane,
@@ -533,9 +539,10 @@ impl ExecutableProgram {
 				Self::execute_workgroup_instruction(instruction, registers, descriptors, state.config)?
 			}
 			Instruction::MeshOutput(instruction) => {
-				Self::execute_mesh_output_instruction(instruction, registers, descriptors, state.config)?
+				Self::execute_mesh_output_instruction(instruction, registers, descriptors, state)?
 			}
 			Instruction::Buffer(instruction) => Self::execute_buffer_instruction(instruction, registers, descriptors)?,
+			Instruction::Stage(instruction) => Self::execute_stage_instruction(instruction, registers, descriptors)?,
 			Instruction::Texture(instruction) => Self::execute_texture_instruction(instruction, registers, descriptors)?,
 			Instruction::Image(instruction) => {
 				return Self::execute_image_instruction(instruction, registers, descriptors, state.config);
@@ -851,7 +858,7 @@ impl ExecutableProgram {
 				count,
 			} => {
 				let index = optional_index(registers, *index)?;
-				registers[*register] = Some(descriptors.workgroup_state_mut()?.load(name, index, *count)?);
+				registers[*register] = Some(descriptors.workgroup_state.load(name, index, *count)?);
 			}
 			WorkgroupInstruction::StoreWorkgroup {
 				name,
@@ -861,7 +868,7 @@ impl ExecutableProgram {
 			} => {
 				let index = optional_index(registers, *index)?;
 				let value = register_ref(registers, *value)?.clone();
-				descriptors.workgroup_state_mut()?.store(name, index, *count, value)?;
+				descriptors.workgroup_state.store(name, index, *count, value)?;
 			}
 			WorkgroupInstruction::AtomicWorkgroup {
 				register,
@@ -874,7 +881,7 @@ impl ExecutableProgram {
 				let index = optional_index(registers, *index)?;
 				let value = register_ref(registers, *value)?;
 				let previous = descriptors
-					.workgroup_state_mut()?
+					.workgroup_state
 					.atomic_apply(name, index, *count, *operation, value)?;
 				registers[*register] = Some(previous);
 			}
@@ -890,19 +897,50 @@ impl ExecutableProgram {
 				let expected = register_ref(registers, *expected)?;
 				let desired = register_ref(registers, *desired)?;
 				let previous = descriptors
-					.workgroup_state_mut()?
+					.workgroup_state
 					.atomic_compare_exchange(name, index, *count, expected, desired)?;
 				registers[*register] = Some(previous);
 			}
 			WorkgroupInstruction::SetTaskMeshOutputCount { count } => {
 				let count = expect_u32(register_ref(registers, *count)?)?;
-				if count > config.max_task_mesh_output_count() {
+				if count > config.max_task_mesh_output_count {
 					return Err(VmError::TaskMeshOutputCountLimitExceeded {
 						requested: count,
-						limit: config.max_task_mesh_output_count(),
+						limit: config.max_task_mesh_output_count,
 					});
 				}
 				descriptors.task_outputs_mut()?.set_mesh_output_count(count);
+			}
+		}
+		Ok(())
+	}
+
+	/// Executes reads of the stage inputs the host set and writes of the stage outputs it reads back.
+	fn execute_stage_instruction(
+		instruction: &StageInstruction,
+		registers: &mut [Option<Value>],
+		descriptors: &mut DescriptorBindings<'_>,
+	) -> Result<(), VmError> {
+		match instruction {
+			StageInstruction::LoadInput {
+				register,
+				input,
+				value_type,
+			} => {
+				let value = descriptors.stage_input(*input)?;
+				if !value.matches_type(value_type) {
+					return Err(type_mismatch(value_type, &value.value_type()));
+				}
+				store(&mut registers[*register], value);
+			}
+			StageInstruction::StoreOutput {
+				output,
+				index,
+				count,
+				value,
+			} => {
+				let index = optional_index(registers, *index)?;
+				descriptors.store_stage_output(*output, index, *count, register_ref(registers, *value)?)?;
 			}
 		}
 		Ok(())
@@ -913,7 +951,7 @@ impl ExecutableProgram {
 		instruction: &MeshOutputInstruction,
 		registers: &mut [Option<Value>],
 		descriptors: &mut DescriptorBindings<'_>,
-		config: &ExecutionConfig,
+		state: &ExecutionState<'_>,
 	) -> Result<(), VmError> {
 		match instruction {
 			MeshOutputInstruction::Counts {
@@ -925,9 +963,9 @@ impl ExecutableProgram {
 				descriptors.mesh_outputs_mut()?.set_counts(
 					vertex_count,
 					primitive_count,
-					config.max_mesh_vertex_count(),
-					config.max_mesh_primitive_count(),
-					config.thread_idx() == 0,
+					state.config.max_mesh_vertex_count,
+					state.config.max_mesh_primitive_count,
+					state.lane.thread_idx == 0,
 				)?;
 			}
 			MeshOutputInstruction::VertexPosition { index, position } => {
@@ -1123,12 +1161,12 @@ impl ExecutableProgram {
 			ImageInstruction::LoadImage { register, slot, coord } => {
 				let coord = expect_vec2u(register_ref(registers, *coord)?)?;
 				let slot = resolve_resource_slot(*slot, registers)?;
-				registers[*register] = Some(descriptors.image_mut(slot)?.fetch(coord)?);
+				registers[*register] = Some(Value::Vec4F(descriptors.image_mut(slot)?.fetch(coord)?));
 			}
 			ImageInstruction::LoadImageU32 { register, slot, coord } => {
 				let coord = expect_vec2u(register_ref(registers, *coord)?)?;
 				let slot = resolve_resource_slot(*slot, registers)?;
-				registers[*register] = Some(descriptors.image_mut(slot)?.fetch_u32(coord)?);
+				registers[*register] = Some(Value::U32(descriptors.image_mut(slot)?.fetch_u32(coord)?));
 			}
 			ImageInstruction::GuardImageBounds { slot, coord } => {
 				let coord = expect_vec2u(register_ref(registers, *coord)?)?;
@@ -1164,7 +1202,7 @@ impl ExecutableProgram {
 			}
 			ImageInstruction::WriteTileOutput { slot, coord, value } => {
 				let coord = expect_vec2u(register_ref(registers, *coord)?)?;
-				let tile = config.tile().ok_or(VmError::TileInputUnavailable { name: "write" })?;
+				let tile = config.tile.ok_or(VmError::TileInputUnavailable { name: "write" })?;
 				// A tile function holds only its own tile, so a write anywhere else is a shader bug, not a no-op.
 				let origin = [tile.position[0] * tile.size, tile.position[1] * tile.size];
 				if (0..2).any(|axis| coord[axis] < origin[axis] || coord[axis] - origin[axis] >= tile.size) {
@@ -1335,23 +1373,23 @@ impl ExecutableProgram {
 }
 
 impl InvocationBuiltin {
-	/// Reads this builtin from the invocation coordinates of the state's config, or from the launch point or hit of a
+	/// Reads this builtin from the coordinates of the state's lane, or from the launch point or hit of a
 	/// ray tracing invocation. Launch values exist only in ray generation invocations, and hit values only in the
 	/// closest hits they invoke.
 	fn value(self, state: &ExecutionState<'_>) -> Result<Value, VmError> {
-		let config = state.config;
+		let (config, lane) = (state.config, state.lane);
 		let unavailable = || VmError::RayTracingInputUnavailable { name: self.name() };
 		let launch = || state.trace.filter(|_| state.hit.is_none()).ok_or_else(unavailable);
 		let hit = || state.hit.ok_or_else(unavailable);
 		let tile_unavailable = || VmError::TileInputUnavailable { name: self.name() };
 		Ok(match self {
-			InvocationBuiltin::ThreadIdx => Value::U32(config.thread_idx()),
-			InvocationBuiltin::ThreadPosition => Value::U32(config.thread_position()),
-			InvocationBuiltin::ThreadId => Value::Vec2U(config.thread_id()),
-			InvocationBuiltin::ThreadLayer => Value::U32(config.thread_layer()),
-			InvocationBuiltin::ThreadgroupPosition => Value::U32(config.threadgroup_position()),
-			InvocationBuiltin::SubgroupLaneIndex => Value::U32(config.thread_idx() % config.subgroup_size()),
-			InvocationBuiltin::OutputExtent => Value::Vec2U(config.tile().ok_or_else(tile_unavailable)?.extent),
+			InvocationBuiltin::ThreadIdx => Value::U32(lane.thread_idx),
+			InvocationBuiltin::ThreadPosition => Value::U32(lane.thread_position),
+			InvocationBuiltin::ThreadId => Value::Vec2U(lane.thread_id),
+			InvocationBuiltin::ThreadLayer => Value::U32(lane.thread_layer),
+			InvocationBuiltin::ThreadgroupPosition => Value::U32(lane.threadgroup_position),
+			InvocationBuiltin::SubgroupLaneIndex => Value::U32(lane.thread_idx % config.subgroup_size),
+			InvocationBuiltin::OutputExtent => Value::Vec2U(config.tile.ok_or_else(tile_unavailable)?.extent),
 			InvocationBuiltin::LaunchIndex => Value::Vec3U(launch()?.launch_index),
 			InvocationBuiltin::LaunchSize => Value::Vec3U(launch()?.launch_size),
 			InvocationBuiltin::HitDistance => Value::F32(hit()?.distance),

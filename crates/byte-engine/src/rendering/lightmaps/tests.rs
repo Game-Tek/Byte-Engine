@@ -2,13 +2,10 @@
 //! small image.
 
 use besl::vm::{
-	AccelerationStructure, BottomLevelStructure, Buffer, DescriptorBindings, ExecutableProgram, Instance, RayTracingPipeline,
-	Texture, Value,
+	AccelerationStructure, BottomLevelStructure, Buffer, ExecutableProgram, Instance, Place, RayTracingPipeline, Texture, Value,
 };
 
-use crate::rendering::shader_vm_test::{
-	array_buffer, asset_source, buffer, compile, run_at, slot, texture_2d, with_engine_modules,
-};
+use crate::rendering::shader_vm_test::{asset_source, compile, run_at, with_engine_modules};
 
 /// The paths each fixture texel traces.
 const SAMPLES: u32 = 64;
@@ -89,7 +86,7 @@ fn trace_texel(
 ) -> ([f32; 4], f32) {
 	let (pipeline, trace) = (kernel("lightmap-trace.besl"), kernel("lightmap-trace.besl"));
 	let pipeline = RayTracingPipeline::new(pipeline, vec![hit]).expect("the fixture hit should run in the trace");
-	let mut parameters = buffer(&trace, slot(&trace, "lightmap_parameters"));
+	let mut parameters = trace.buffer("lightmap_parameters");
 	for (member, value) in [
 		("texel_count", Value::U32(1)),
 		("samples", Value::U32(samples)),
@@ -102,32 +99,32 @@ fn trace_texel(
 	] {
 		parameters.write(member, value).expect("bake parameters");
 	}
-	let mut texels = array_buffer(&trace, slot(&trace, "lightmap_texels"), 1);
+	let mut texels = trace.array_buffer("lightmap_texels", 1);
 	for (member, value) in [
 		("position", Value::Vec3F([0.0; 3])),
 		("pixel", Value::U32(0)),
 		("normal", Value::Vec3F([0.0, 1.0, 0.0])),
 		("offset", Value::F32(0.01)),
 	] {
-		texels.write_array_member(0, member, value).expect("texel");
+		texels.write(Place::from(0).member(member), value).expect("texel");
 	}
-	let mut accumulation = array_buffer(&trace, slot(&trace, "lightmap_accumulation"), 1);
-	let mut escapes = array_buffer(&trace, slot(&trace, "lightmap_escapes"), 1);
-	let mut lights = buffer(&trace, slot(&trace, "lighting_data"));
+	let mut accumulation = trace.array_buffer("lightmap_accumulation", 1);
+	let mut escapes = trace.array_buffer("lightmap_escapes", 1);
+	let mut lights = trace.buffer("lighting_data");
 	lights.write("light_count", Value::U32(0)).expect("light count");
-	let mut environment: Texture = texture_2d(1, 1, &[[sky, sky, sky, 1.0]]);
+	let mut environment: Texture = Texture::from_texels(1, 1, &[[sky, sky, sky, 1.0]]);
 	// The texel is its own guide group.
-	let mut groups = array_buffer(&trace, slot(&trace, "lightmap_groups"), 1);
-	groups.write_array_member(0, "first", Value::U32(0)).expect("group");
-	groups.write_array_member(0, "count", Value::U32(1)).expect("group");
-	groups.write_array_member(0, "axis", Value::U32(0)).expect("group");
-	let mut group_texels = array_buffer(&trace, slot(&trace, "lightmap_group_texels"), 1);
-	let mut texel_groups = array_buffer(&trace, slot(&trace, "lightmap_texel_groups"), 1);
+	let mut groups = trace.array_buffer("lightmap_groups", 1);
+	groups.write(Place::from(0).member("first"), Value::U32(0)).expect("group");
+	groups.write(Place::from(0).member("count"), Value::U32(1)).expect("group");
+	groups.write(Place::from(0).member("axis"), Value::U32(0)).expect("group");
+	let mut group_texels = trace.array_buffer("lightmap_group_texels", 1);
+	let mut texel_groups = trace.array_buffer("lightmap_texel_groups", 1);
 	for buffer in [&mut group_texels, &mut texel_groups] {
-		buffer.write_array_element(0, Value::U32(0)).expect("group index");
+		buffer.write(0, Value::U32(0)).expect("group index");
 	}
-	let mut cells = array_buffer(&trace, slot(&trace, "lightmap_guide_cells"), 64);
-	let mut guides = array_buffer(&trace, slot(&trace, "lightmap_guides"), 72);
+	let mut cells = trace.array_buffer("lightmap_guide_cells", 64);
+	let mut guides = trace.array_buffer("lightmap_guides", 72);
 
 	// The learning batch, then the guided one, as the bake launches them.
 	for (offset, count) in [(0, learning), (learning, samples - learning)] {
@@ -136,34 +133,31 @@ fn trace_texel(
 		}
 		parameters.write("sample_offset", Value::U32(offset)).expect("sample offset");
 		parameters.write("samples_per_batch", Value::U32(count)).expect("batch");
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&trace, "lightmap_parameters"), &mut parameters);
-		descriptors.bind_buffer(slot(&trace, "lightmap_texels"), &mut texels);
-		descriptors.bind_buffer(slot(&trace, "lightmap_accumulation"), &mut accumulation);
-		descriptors.bind_buffer(slot(&trace, "lightmap_escapes"), &mut escapes);
-		descriptors.bind_buffer(slot(&trace, "lightmap_groups"), &mut groups);
-		descriptors.bind_buffer(slot(&trace, "lightmap_group_texels"), &mut group_texels);
-		descriptors.bind_buffer(slot(&trace, "lightmap_texel_groups"), &mut texel_groups);
-		descriptors.bind_buffer(slot(&trace, "lightmap_guide_cells"), &mut cells);
-		descriptors.bind_buffer(slot(&trace, "lightmap_guides"), &mut guides);
-		descriptors.bind_buffer(slot(&trace, "lighting_data"), &mut lights);
-		descriptors.bind_texture(slot(&trace, "lightmap_environment_specular"), &mut environment);
-		descriptors.bind_acceleration_structure(slot(&trace, "scene_structure"), scene);
+		let mut descriptors = pipeline.bindings();
+		descriptors.bind_buffer("lightmap_parameters", &mut parameters);
+		descriptors.bind_buffer("lightmap_texels", &mut texels);
+		descriptors.bind_buffer("lightmap_accumulation", &mut accumulation);
+		descriptors.bind_buffer("lightmap_escapes", &mut escapes);
+		descriptors.bind_buffer("lightmap_groups", &mut groups);
+		descriptors.bind_buffer("lightmap_group_texels", &mut group_texels);
+		descriptors.bind_buffer("lightmap_texel_groups", &mut texel_groups);
+		descriptors.bind_buffer("lightmap_guide_cells", &mut cells);
+		descriptors.bind_buffer("lightmap_guides", &mut guides);
+		descriptors.bind_buffer("lighting_data", &mut lights);
+		descriptors.bind_texture("lightmap_environment_specular", &mut environment);
+		descriptors.bind_acceleration_structure("scene_structure", scene);
 		pipeline
 			.trace_rays(&mut descriptors, &[0], [1, 1, 1])
 			.expect("the trace should run in the VM");
 	}
-	let Value::F32(escaped) = escapes.read_array_element(0).expect("escapes") else {
+	let Value::F32(escaped) = escapes.read(0).expect("escapes") else {
 		panic!("Expected the texel's escapes as an f32.");
 	};
 	(read_vec4(&accumulation, 0), escaped)
 }
 
 fn read_vec4(buffer: &Buffer, index: usize) -> [f32; 4] {
-	match buffer.read_array_element(index).expect("vec4 element") {
-		Value::Vec4F(value) => value,
-		other => panic!("Expected a vec4f, found {other:?}."),
-	}
+	buffer.read_as::<[f32; 4]>(index).expect("vec4 element")
 }
 
 /// Verifies the furnace case: under an open sky of uniform radiance, every path brings back the sky times the
@@ -228,42 +222,38 @@ fn guided_paths_under_a_half_covered_sky_hold_half_its_radiance() {
 fn the_resolve_averages_paths_and_dilation_fills_empty_texels_ring_by_ring() {
 	let dilate = kernel("lightmap-dilate.besl");
 	let extent = 4u32;
-	let mut parameters = buffer(&dilate, slot(&dilate, "lightmap_parameters"));
+	let mut parameters = dilate.buffer("lightmap_parameters");
 	parameters.write("extent", Value::U32(extent)).expect("extent");
 	parameters.write("samples", Value::U32(4)).expect("samples");
 	// Texel (1, 1) holds a lit traced texel, and (3, 0) one whose paths all hit back faces.
-	let mut indices = array_buffer(&dilate, slot(&dilate, "lightmap_texel_indices"), 16);
+	let mut indices = dilate.array_buffer("lightmap_texel_indices", 16);
 	for pixel in 0..16 {
 		let traced = match pixel {
 			5 => 0,
 			3 => 1,
 			_ => NO_TEXEL,
 		};
-		indices.write_array_element(pixel, Value::U32(traced)).expect("index");
+		indices.write(pixel, Value::U32(traced)).expect("index");
 	}
-	let mut accumulation = array_buffer(&dilate, slot(&dilate, "lightmap_accumulation"), 2);
-	accumulation
-		.write_array_element(0, Value::Vec4F([4.0, 8.0, 12.0, 0.0]))
-		.expect("sum");
-	accumulation
-		.write_array_element(1, Value::Vec4F([4.0, 4.0, 4.0, 4.0]))
-		.expect("sum");
+	let mut accumulation = dilate.array_buffer("lightmap_accumulation", 2);
+	accumulation.write(0, Value::Vec4F([4.0, 8.0, 12.0, 0.0])).expect("sum");
+	accumulation.write(1, Value::Vec4F([4.0, 4.0, 4.0, 4.0])).expect("sum");
 	// One of the lit texel's four paths reached the environment.
-	let mut escapes = array_buffer(&dilate, slot(&dilate, "lightmap_escapes"), 2);
-	escapes.write_array_element(0, Value::F32(1.0)).expect("escapes");
-	let mut light = array_buffer(&dilate, slot(&dilate, "lightmap_light"), 16);
-	let mut dilated = array_buffer(&dilate, slot(&dilate, "lightmap_dilated"), 16);
+	let mut escapes = dilate.array_buffer("lightmap_escapes", 2);
+	escapes.write(0, Value::F32(1.0)).expect("escapes");
+	let mut light = dilate.array_buffer("lightmap_light", 16);
+	let mut dilated = dilate.array_buffer("lightmap_dilated", 16);
 
 	for pass in 0..=2 {
 		parameters.write("pass", Value::U32(pass)).expect("pass");
 		for pixel in 0..extent * extent {
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_buffer(slot(&dilate, "lightmap_parameters"), &mut parameters);
-			descriptors.bind_buffer(slot(&dilate, "lightmap_texel_indices"), &mut indices);
-			descriptors.bind_buffer(slot(&dilate, "lightmap_accumulation"), &mut accumulation);
-			descriptors.bind_buffer(slot(&dilate, "lightmap_escapes"), &mut escapes);
-			descriptors.bind_buffer(slot(&dilate, "lightmap_light"), &mut light);
-			descriptors.bind_buffer(slot(&dilate, "lightmap_dilated"), &mut dilated);
+			let mut descriptors = dilate.bindings();
+			descriptors.bind_buffer("lightmap_parameters", &mut parameters);
+			descriptors.bind_buffer("lightmap_texel_indices", &mut indices);
+			descriptors.bind_buffer("lightmap_accumulation", &mut accumulation);
+			descriptors.bind_buffer("lightmap_escapes", &mut escapes);
+			descriptors.bind_buffer("lightmap_light", &mut light);
+			descriptors.bind_buffer("lightmap_dilated", &mut dilated);
 			run_at(&dilate, &mut descriptors, [pixel % extent, pixel / extent]);
 		}
 		match pass {

@@ -21,12 +21,7 @@ enum ResourceSlotKind {
 	Resource,
 	PushConstant,
 	DynamicResource,
-	BuiltinPosition,
-	BuiltinRenderTargetArrayIndex,
-	BuiltinVertexIndex,
-	BuiltinInstanceIndex,
-	BuiltinPrimitiveIndex,
-	Input,
+	/// The image a tile stage writes as its output at a location.
 	Output,
 }
 
@@ -46,7 +41,7 @@ impl ResourceSlot {
 	}
 
 	/// Names the first descriptor of a placed binding.
-	pub const fn placed(placement: crate::Placement) -> Self {
+	pub(super) const fn placed(placement: crate::Placement) -> Self {
 		Self::in_set(placement.set, placement.resource)
 	}
 
@@ -79,37 +74,41 @@ impl ResourceSlot {
 
 pub(super) const PUSH_CONSTANT_SLOT: ResourceSlot = ResourceSlot::virtual_slot(0, ResourceSlotKind::PushConstant);
 
-pub const fn input_slot(location: u8) -> ResourceSlot {
-	ResourceSlot::virtual_slot(location as u32, ResourceSlotKind::Input)
-}
-
-pub const fn output_slot(location: u8) -> ResourceSlot {
+/// Returns the slot a tile stage's output image at `location` is bound at.
+pub(super) const fn output_slot(location: u8) -> ResourceSlot {
 	ResourceSlot::virtual_slot(location as u32, ResourceSlotKind::Output)
 }
 
-/// Returns the interface slot reserved for the vertex position builtin.
-pub const fn builtin_position_slot() -> ResourceSlot {
-	ResourceSlot::virtual_slot(0, ResourceSlotKind::BuiltinPosition)
+/// The `StageValue` enum names one value of a stage's interface: an input the host sets before a run, or an output
+/// the run writes. [`DescriptorBindings`](super::DescriptorBindings) keeps their values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageValue {
+	/// The input at a location.
+	Input(u8),
+	/// The output at a location.
+	Output(u8),
+	VertexIndex,
+	InstanceIndex,
+	PrimitiveIndex,
+	/// The position a vertex stage returns.
+	Position,
+	/// The render target array layer a vertex stage returns.
+	RenderTargetArrayIndex,
 }
 
-/// Returns the interface slot reserved for the vertex `render_target_array_index` builtin.
-pub const fn builtin_render_target_array_index_slot() -> ResourceSlot {
-	ResourceSlot::virtual_slot(0, ResourceSlotKind::BuiltinRenderTargetArrayIndex)
-}
-
-/// Returns the VM slot that supplies the implicit fragment `primitive_index` value.
-pub const fn builtin_primitive_index_slot() -> ResourceSlot {
-	ResourceSlot::virtual_slot(0, ResourceSlotKind::BuiltinPrimitiveIndex)
-}
-
-/// Returns the VM slot that supplies the implicit `vertex_index` value.
-pub const fn builtin_vertex_index_slot() -> ResourceSlot {
-	ResourceSlot::virtual_slot(0, ResourceSlotKind::BuiltinVertexIndex)
-}
-
-/// Returns the VM slot that supplies the implicit `instance_index` value.
-pub const fn builtin_instance_index_slot() -> ResourceSlot {
-	ResourceSlot::virtual_slot(0, ResourceSlotKind::BuiltinInstanceIndex)
+impl StageValue {
+	/// Describes the value in an error, as a test names it.
+	pub(super) fn describe(self) -> String {
+		match self {
+			StageValue::Input(location) => format!("input {location}"),
+			StageValue::Output(location) => format!("output {location}"),
+			StageValue::VertexIndex => "vertex_index".to_string(),
+			StageValue::InstanceIndex => "instance_index".to_string(),
+			StageValue::PrimitiveIndex => "primitive_index".to_string(),
+			StageValue::Position => "position".to_string(),
+			StageValue::RenderTargetArrayIndex => "render_target_array_index".to_string(),
+		}
+	}
 }
 
 pub(super) fn dynamic_resource_slot(register: usize) -> ResourceSlot {
@@ -330,6 +329,9 @@ pub struct BufferLayout {
 	/// Elements a fixed-size array buffer holds. [`super::Buffer::new`] allocates this many; runtime arrays use
 	/// [`super::Buffer::new_array`].
 	pub(super) element_count: Option<usize>,
+	/// The name of the lone fixed-array member a buffer declared before linking made it an array buffer, so
+	/// [`super::Place`] accepts the name the shader still uses.
+	pub(super) array_member: Option<String>,
 }
 
 impl BufferLayout {
@@ -340,6 +342,7 @@ impl BufferLayout {
 			size: value_type.size(),
 			element: Some(value_type),
 			element_count: None,
+			array_member: None,
 		}
 	}
 

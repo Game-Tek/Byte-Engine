@@ -594,14 +594,12 @@ fn taa_shader_data(
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Value, output_slot};
+	use besl::vm::{Texture, Value};
 	use math::{Degrees, Point, UnitVector};
 
 	use super::*;
 	use crate::rendering::View;
-	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, buffer, compile_source, empty_image, rgba, run_pixel, slot, texture_2d,
-	};
+	use crate::rendering::shader_vm_test::{PIXEL_TILE, compile_source, empty_image, rgba, run_pixel};
 
 	const RESOLVE_BESL: &str = include_str!("../../../assets/rendering/taa/resolve.besl");
 	const SIDE: u32 = 8;
@@ -692,7 +690,7 @@ mod tests {
 				history_exposure,
 				ShownDebugViews::default(),
 			);
-			let mut parameters = buffer(&program, slot(&program, "parameters"));
+			let mut parameters = program.buffer("parameters");
 			for (name, value) in [
 				("feedback_min", Value::F32(data.feedback_min)),
 				("feedback_max", Value::F32(data.feedback_max)),
@@ -707,9 +705,9 @@ mod tests {
 			] {
 				parameters.write(name, value).expect("TAA parameters");
 			}
-			let sized = |side: u32, texel: [f32; 4]| texture_2d(side, side, &vec![texel; (side * side) as usize]);
+			let sized = |side: u32, texel: [f32; 4]| Texture::from_texels(side, side, &vec![texel; (side * side) as usize]);
 			let uniform = |texel: [f32; 4]| sized(side, texel);
-			let mut scene = texture_2d(side, side, &self.current);
+			let mut scene = Texture::from_texels(side, side, &self.current);
 			let [vx, vy, vz] = self.velocity;
 			let mut velocity = uniform([vx, vy, vz, SURFACE_Z]);
 			let mut previous_velocity = uniform([0.0, 0.0, 0.0, self.previous_z]);
@@ -718,17 +716,16 @@ mod tests {
 			let mut history = sized(SIDE, [hr, hg, hb, frames as f32 / 255.0]);
 			let mut result = empty_image(SIDE, SIDE);
 			let mut history_output = empty_image(SIDE, SIDE);
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&program, "scene_texture"), &mut scene);
-			descriptors.bind_texture(slot(&program, "velocity"), &mut velocity);
-			descriptors.bind_texture(slot(&program, "previous_velocity"), &mut previous_velocity);
-			descriptors.bind_texture(slot(&program, "reactive"), &mut reactive);
-			descriptors.bind_texture(slot(&program, "history"), &mut history);
-			descriptors.bind_buffer(slot(&program, "parameters"), &mut parameters);
-			descriptors.bind_image(output_slot(0), &mut result);
-			descriptors.bind_image(output_slot(1), &mut history_output);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("scene_texture", &mut scene);
+			descriptors.bind_texture("velocity", &mut velocity);
+			descriptors.bind_texture("previous_velocity", &mut previous_velocity);
+			descriptors.bind_texture("reactive", &mut reactive);
+			descriptors.bind_texture("history", &mut history);
+			descriptors.bind_buffer("parameters", &mut parameters);
+			descriptors.bind_output_image(0, &mut result);
+			descriptors.bind_output_image(1, &mut history_output);
 			run_pixel(&program, &mut descriptors, PIXEL, PIXEL_TILE, [SIDE, SIDE]);
-			drop(descriptors);
 			(rgba(&result, PIXEL), rgba(&history_output, PIXEL))
 		}
 	}

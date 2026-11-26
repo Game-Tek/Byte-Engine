@@ -1,8 +1,6 @@
 //! Shared fixtures for executing production rendering shaders through the BESL VM.
 
-use besl::vm::{
-	Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, ResourceSlot, Texture, TileInvocation, Value, output_slot,
-};
+use besl::vm::{DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Texture, TileInvocation};
 
 const TEST_INSTRUCTION_LIMIT: usize = 4_000_000;
 const TEST_CALL_DEPTH_LIMIT: usize = 128;
@@ -13,36 +11,6 @@ pub(crate) const IDENTITY_MATRIX: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0
 /// Converts a row-major matrix to the column-major element order the BESL VM multiplies with.
 pub(crate) fn column_major(matrix: maths_rs::Mat4f) -> [f32; 16] {
 	std::array::from_fn(|index| matrix[(index % 4) * 4 + index / 4])
-}
-
-/// Creates a VM input buffer from a compiled shader interface.
-pub(crate) fn input_buffer(program: &ExecutableProgram, index: u8) -> Buffer {
-	Buffer::new(program.input_layout(index).expect("Missing VM input layout.").clone())
-}
-
-/// Creates a VM output buffer from a compiled shader interface.
-pub(crate) fn output_buffer(program: &ExecutableProgram, index: u8) -> Buffer {
-	Buffer::new(program.output_layout(index).expect("Missing VM output layout.").clone())
-}
-
-/// Creates the builtin-position output buffer from a compiled vertex shader.
-pub(crate) fn builtin_position_buffer(program: &ExecutableProgram) -> Buffer {
-	Buffer::new(
-		program
-			.builtin_position_layout()
-			.expect("Missing VM position output.")
-			.clone(),
-	)
-}
-
-/// Creates a push-constant buffer from a compiled shader interface.
-pub(crate) fn push_constant_buffer(program: &ExecutableProgram) -> Buffer {
-	Buffer::new(
-		program
-			.push_constant_layout()
-			.expect("Missing VM push-constant layout.")
-			.clone(),
-	)
 }
 
 /// Reads one checked-in rendering shader. `asset` is its path under `assets/rendering`, such as `bloom/extract.besl`.
@@ -153,118 +121,50 @@ pub(crate) fn compile_pixel_chain(steps: &[&str]) -> ExecutableProgram {
 	compile(&link_pixel_chain(&besl::Builtins::new(), steps))
 }
 
-/// Creates a tightly initialized two-dimensional texture without intermediate pixel storage.
-pub(crate) fn texture_2d(width: u32, height: u32, texels: &[[f32; 4]]) -> Texture {
-	assert_eq!(
-		texels.len(),
-		width as usize * height as usize,
-		"Invalid VM texture fixture. The most likely cause is a texel count that does not match its extent."
-	);
-	let mut texture = Texture::new(width, height)
-		.expect("Failed to create a VM texture. The most likely cause is a zero-sized test fixture.");
-	for (index, texel) in texels.iter().copied().enumerate() {
-		let index = index as u32;
-		texture
-			.write([index % width, index / width], texel)
-			.expect("Failed to initialize a VM texture. The most likely cause is an invalid fixture coordinate.");
-	}
-	texture
-}
-
 /// Creates a zero-initialized image used as a shader output target.
 pub(crate) fn empty_image(width: u32, height: u32) -> Texture {
 	Texture::new(width, height).expect("Failed to create a VM image. The most likely cause is a zero-sized test fixture.")
 }
 
-/// Creates a host buffer using the layout discovered while compiling the shader.
-/// Returns the slot of the descriptor a linked program declares as `name`, in the set linking placed it in, so tests
-/// bind resources by the name the shader gives them.
-pub(crate) fn binding_slot(program: &besl::Program, name: &str) -> ResourceSlot {
-	/// Finds the descriptor among the declarations of `scope` and of the scopes and layers nested in it. A struct
-	/// member or a local of the same name is not a declaration.
-	fn find(program: &besl::Program, scope: besl::NodeId, name: besl::Name) -> Option<Option<besl::Placement>> {
-		let (besl::Nodes::Scope { children, .. } | besl::Nodes::Layer { members: children, .. }) = program[scope].node() else {
-			return None;
-		};
-		children.iter().find_map(|child| match program[child].node() {
-			besl::Nodes::Binding {
-				name: declared,
-				placement,
-				..
-			} if *declared == name => Some(*placement),
-			besl::Nodes::Scope { .. } | besl::Nodes::Layer { .. } => find(program, *child, name),
-			_ => None,
-		})
-	}
-
-	// A name the program never interned can't belong to any of its descriptors.
-	let placement = program
-		.find_name(name)
-		.and_then(|interned| find(program, program.root(), interned))
-		.unwrap_or_else(|| panic!("Expected the program to declare a descriptor `{name}`"))
-		.unwrap_or_else(|| {
-			panic!("Expected descriptor `{name}` to belong to a set of the program, through a layer `main` takes")
-		});
-	ResourceSlot::placed(placement)
-}
-
-/// Returns the slot of the descriptor a compiled program names `name`, in the set it was placed in, so tests bind
-/// resources by the name the shader gives them. For an array, element `i` is at `slot(program, name).offset(i)`.
-pub(crate) fn slot(program: &ExecutableProgram, name: &str) -> ResourceSlot {
-	program.slot(name).unwrap_or_else(|| {
-		panic!(
-			"The program declares no descriptor named `{name}` in its sets. The most likely cause is a misspelled descriptor name or a layer `main` doesn't take. Use a name the shader or one of the layers its `main` takes declares."
-		)
-	})
-}
-
-pub(crate) fn buffer(program: &ExecutableProgram, slot: ResourceSlot) -> Buffer {
-	Buffer::new(buffer_layout(program, slot))
-}
-
-fn buffer_layout(program: &ExecutableProgram, slot: ResourceSlot) -> besl::vm::BufferLayout {
-	program
-		.buffer_layout(slot)
-		.expect(
-			"Missing VM buffer layout. The most likely cause is that the production shader did not retain the expected binding.",
-		)
-		.clone()
-}
-
-/// Creates `element_count` elements of a production runtime-array buffer, such as `vertex_positions: vec3f[]`.
-pub(crate) fn array_buffer(program: &ExecutableProgram, slot: ResourceSlot, element_count: usize) -> Buffer {
-	Buffer::new_array(buffer_layout(program, slot), element_count).expect(
-		"Failed to allocate a VM runtime-array buffer. The most likely cause is an element count that overflows memory.",
-	)
-}
-
-/// Returns the configuration of workgroup lane `thread_idx`, bounded so a runaway shader fails its test instead of
-/// hanging it.
+/// Returns the limits production shader fixtures run within, so a runaway shader fails its test instead of hanging
+/// it.
 ///
-/// Workgroup fixtures add the lane's coordinates and pass one per lane to [`ExecutableProgram::run_workgroup`].
-pub(crate) fn lane_config(thread_idx: u32) -> ExecutionConfig {
-	ExecutionConfig::new(TEST_INSTRUCTION_LIMIT)
-		.with_call_depth_limit(TEST_CALL_DEPTH_LIMIT)
-		.with_thread_idx(thread_idx)
+/// Pass it, with a [`Lane`] for each invocation, to [`ExecutableProgram::run_lane`] or
+/// [`ExecutableProgram::run_workgroup`]. For a tile shader, use [`tile_config`].
+pub(crate) fn config() -> ExecutionConfig {
+	ExecutionConfig {
+		instruction_limit: TEST_INSTRUCTION_LIMIT,
+		call_depth_limit: TEST_CALL_DEPTH_LIMIT,
+		..ExecutionConfig::default()
+	}
+}
+
+/// Returns the limits of [`config`] for a workgroup that runs tile `position` of a tile shader, `tile` pixels wide,
+/// over outputs of `extent`.
+///
+/// Bind each output image with [`DescriptorBindings::bind_output_image`], and run the lanes of [`tile_lanes`].
+pub(crate) fn tile_config(position: [u32; 2], tile: u32, extent: [u32; 2]) -> ExecutionConfig {
+	ExecutionConfig {
+		tile: Some(TileInvocation {
+			size: tile,
+			position,
+			extent,
+		}),
+		..config()
+	}
 }
 
 /// The tile of the production tile shaders that run one lane per pixel, as their `.besl.bead` files declare it.
 pub(crate) const PIXEL_TILE: u32 = 16;
 
-/// Returns the configurations of the `width` x `width` lanes of tile shader tile `position`, `tile` pixels wide, over
-/// outputs of `extent`, in row-major lane order, for [`ExecutableProgram::run_workgroup`].
-///
-/// Bind each output image at [`besl::vm::output_slot`] of its location.
-pub(crate) fn tile_lanes(position: [u32; 2], tile: u32, width: u32, extent: [u32; 2]) -> Vec<ExecutionConfig> {
+/// Returns the `width` x `width` lanes of tile shader tile `position`, in row-major order, for
+/// [`ExecutableProgram::run_workgroup`] with the tile's [`tile_config`].
+pub(crate) fn tile_lanes(position: [u32; 2], width: u32) -> Vec<Lane> {
 	(0..width * width)
-		.map(|lane| {
-			lane_config(lane)
-				.with_thread_id([position[0] * width + lane % width, position[1] * width + lane / width])
-				.with_tile(TileInvocation {
-					size: tile,
-					position,
-					extent,
-				})
+		.map(|lane| Lane {
+			thread_idx: lane,
+			thread_id: [position[0] * width + lane % width, position[1] * width + lane / width],
+			..Lane::default()
 		})
 		.collect()
 }
@@ -283,34 +183,33 @@ pub(crate) fn run_pixel(
 	tile: u32,
 	extent: [u32; 2],
 ) {
-	let config = lane_config((pixel[1] % tile) * tile + pixel[0] % tile)
-		.with_thread_id(pixel)
-		.with_tile(TileInvocation {
-			size: tile,
-			position: [pixel[0] / tile, pixel[1] / tile],
-			extent,
-		});
-	program.run_main_with_config(descriptors, &config).expect(
+	let lane = Lane {
+		thread_idx: (pixel[1] % tile) * tile + pixel[0] % tile,
+		thread_id: pixel,
+		..Lane::default()
+	};
+	let config = tile_config([pixel[0] / tile, pixel[1] / tile], tile, extent);
+	program.run_lane(descriptors, &config, lane).expect(
 		"Failed to execute a production tile shader with the BESL VM. The most likely cause is missing runtime support or an invalid fixture binding.",
 	);
 }
 
 /// Executes one bounded shader invocation at the requested two-dimensional thread coordinate.
 pub(crate) fn run_at(program: &ExecutableProgram, descriptors: &mut DescriptorBindings<'_>, thread_id: [u32; 2]) {
-	program.run_main_with_config(descriptors, &lane_config(0).with_thread_id(thread_id)).expect(
+	let lane = Lane {
+		thread_id,
+		..Lane::default()
+	};
+	program.run_lane(descriptors, &config(), lane).expect(
 		"Failed to execute a production shader with the BESL VM. The most likely cause is missing runtime support or an invalid fixture binding.",
 	);
 }
 
 /// Reads one float RGBA texel from a VM texture.
 pub(crate) fn rgba(texture: &Texture, coordinate: [u32; 2]) -> [f32; 4] {
-	match texture
-		.fetch(coordinate)
-		.expect("Failed to read a VM texel. The most likely cause is an out-of-bounds assertion coordinate.")
-	{
-		Value::Vec4F(value) => value,
-		_ => panic!("Unexpected VM texel type. The most likely cause is reading an integer image as float RGBA."),
-	}
+	texture.fetch(coordinate).expect(
+		"Failed to read a VM texel. The most likely cause is an out-of-bounds assertion coordinate or an integer image read as float RGBA.",
+	)
 }
 
 /// Compares finite RGBA values component by component with a caller-selected tolerance.
@@ -332,12 +231,11 @@ const IMAGE_TRANSFORM_TILE: u32 = 16;
 /// Image-transform steps share this: it binds a 1x1 `source` and a 1x1 result to output 0, then reads the single
 /// output texel back.
 pub(crate) fn run_image_transform_vm(program: &ExecutableProgram, source_color: [f32; 4]) -> [f32; 4] {
-	let mut source = texture_2d(1, 1, &[source_color]);
+	let mut source = Texture::from_texels(1, 1, &[source_color]);
 	let mut result = empty_image(1, 1);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_texture(slot(program, "source"), &mut source);
-	descriptors.bind_image(output_slot(0), &mut result);
+	let mut descriptors = program.bindings();
+	descriptors.bind_texture("source", &mut source);
+	descriptors.bind_output_image(0, &mut result);
 	run_pixel(program, &mut descriptors, [0, 0], IMAGE_TRANSFORM_TILE, [1, 1]);
-	drop(descriptors);
 	rgba(&result, [0, 0])
 }

@@ -310,12 +310,12 @@ impl RenderPass<FilmGrain> for FilmGrainPass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Texture, Value, WorkgroupState, output_slot};
+	use besl::vm::{Texture, Value};
 
 	use super::*;
 	use crate::rendering::{
 		render_pass::simple_compute,
-		shader_vm_test::{asset_source, binding_slot, buffer, compile, empty_image, rgba, texture_2d, tile_lanes, tiles},
+		shader_vm_test::{asset_source, compile, empty_image, rgba, tile_config, tile_lanes, tiles},
 	};
 
 	/// The tile and lanes per side of the grain pass, as `apply.besl.bead` declares them.
@@ -325,10 +325,8 @@ mod tests {
 	fn grain(size: u32, scene: &[[f32; 4]], data: &FilmGrainShaderData) -> Texture {
 		let builtins = besl::Builtins::new();
 		let linked = simple_compute::compile_test_program(&builtins, &asset_source("film_grain/apply.besl"));
-		let slot = binding_slot(&linked, "parameters");
-		let scene_slot = binding_slot(&linked, "scene_texture");
 		let program = compile(&linked);
-		let mut parameters = buffer(&program, slot);
+		let mut parameters = program.buffer("parameters");
 		for (name, value) in [
 			("zone_weights", Value::Vec4F(data.zone_weights)),
 			("white_weight", Value::F32(data.white_weight)),
@@ -346,17 +344,19 @@ mod tests {
 			);
 		}
 
-		let mut scene = texture_2d(size, size, scene);
+		let mut scene = Texture::from_texels(size, size, scene);
 		let mut result = empty_image(size, size);
 		for position in tiles(TILE, [size, size]) {
-			let mut workgroup = WorkgroupState::new();
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(scene_slot, &mut scene);
-			descriptors.bind_image(output_slot(0), &mut result);
-			descriptors.bind_buffer(slot, &mut parameters);
-			descriptors.bind_workgroup_state(&mut workgroup);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("scene_texture", &mut scene);
+			descriptors.bind_output_image(0, &mut result);
+			descriptors.bind_buffer("parameters", &mut parameters);
 			program
-				.run_workgroup(&mut descriptors, &tile_lanes(position, TILE, TILE, [size, size]))
+				.run_workgroup(
+					&mut descriptors,
+					&tile_config(position, TILE, [size, size]),
+					&tile_lanes(position, TILE),
+				)
 				.expect(
 					"Failed to execute a film grain tile with the BESL VM. The most likely cause is invalid workgroup memory synchronization.",
 				);

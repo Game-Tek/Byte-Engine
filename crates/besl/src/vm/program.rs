@@ -27,27 +27,32 @@ impl SpecializationValues {
 	}
 }
 
-/// The `ExecutionConfig` struct bounds a VM invocation and supplies its shader-visible thread coordinates.
+/// The `ExecutionConfig` struct bounds a VM run and describes what every lane of its workgroup shares.
+///
+/// Start from [`ExecutionConfig::default`] and set the fields a test cares about. Pass it with the [`Lane`] of each
+/// invocation to [`ExecutableProgram::run_lane`] or [`ExecutableProgram::run_workgroup`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionConfig {
-	instruction_limit: usize,
-	call_depth_limit: usize,
-	max_mesh_vertex_count: u32,
-	max_mesh_primitive_count: u32,
-	max_task_mesh_output_count: u32,
-	thread_id: [u32; 2],
-	/// The invocation's third grid coordinate, which `thread_layer` reads.
-	thread_layer: u32,
-	thread_idx: u32,
-	thread_position: u32,
-	threadgroup_position: u32,
-	subgroup_size: u32,
-	/// The invocation's tile, when it runs a tile stage; see [`ExecutionConfig::with_tile`].
-	tile: Option<TileInvocation>,
+	/// Instructions each lane's call tree may run, so a runaway shader fails instead of hanging.
+	pub instruction_limit: usize,
+	/// Nested BESL function calls each lane may make.
+	pub call_depth_limit: usize,
+	/// Vertices a mesh invocation may request.
+	pub max_mesh_vertex_count: u32,
+	/// Primitives a mesh invocation may request.
+	pub max_mesh_primitive_count: u32,
+	/// Mesh workgroups a task invocation may request.
+	pub max_task_mesh_output_count: u32,
+	/// Lanes that take part in one subgroup collective, from 1 to 128.
+	pub subgroup_size: u32,
+	/// The tile the lanes run in, when they run a tile stage.
+	///
+	/// `output_extent()` reads its outputs' extent, and a `write` to an output fails outside it.
+	pub tile: Option<TileInvocation>,
 }
 
-/// The `TileInvocation` struct places a tile-stage invocation in its tile, so the VM can check that the invocation
-/// writes its outputs only inside that tile, as a Metal tile function must.
+/// The `TileInvocation` struct places a tile-stage workgroup in its tile, so the VM can check that its lanes write
+/// their outputs only inside that tile, as a Metal tile function must.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileInvocation {
 	/// Pixels along each edge of a tile.
@@ -66,159 +71,34 @@ impl Default for ExecutionConfig {
 			max_mesh_vertex_count: 256,
 			max_mesh_primitive_count: 256,
 			max_task_mesh_output_count: 256,
-			thread_id: [0, 0],
-			thread_layer: 0,
-			thread_idx: 0,
-			thread_position: 0,
-			threadgroup_position: 0,
 			subgroup_size: 32,
 			tile: None,
 		}
 	}
 }
 
-impl ExecutionConfig {
-	/// Creates an invocation config with an explicit instruction budget and default coordinates.
-	pub fn new(instruction_limit: usize) -> Self {
-		Self {
-			instruction_limit,
-			..Self::default()
-		}
-	}
-
-	/// Returns the maximum number of instructions shared by the invocation's call tree.
-	pub const fn instruction_limit(&self) -> usize {
-		self.instruction_limit
-	}
-
-	/// Returns the maximum nested BESL function-call depth.
-	pub const fn call_depth_limit(&self) -> usize {
-		self.call_depth_limit
-	}
-
-	/// Returns the maximum vertex count a mesh invocation may request.
-	pub const fn max_mesh_vertex_count(&self) -> u32 {
-		self.max_mesh_vertex_count
-	}
-
-	/// Returns the maximum primitive count a mesh invocation may request.
-	pub const fn max_mesh_primitive_count(&self) -> u32 {
-		self.max_mesh_primitive_count
-	}
-
-	/// Returns the maximum mesh workgroup count a task invocation may request.
-	pub const fn max_task_mesh_output_count(&self) -> u32 {
-		self.max_task_mesh_output_count
-	}
-
-	/// Returns the two-dimensional compute invocation coordinate.
-	pub const fn thread_id(&self) -> [u32; 2] {
-		self.thread_id
-	}
-
-	/// Returns the mesh or workgroup-local invocation index.
-	pub const fn thread_idx(&self) -> u32 {
-		self.thread_idx
-	}
-
-	/// Returns the invocation's third coordinate in the dispatched grid, such as the cube face it fills.
-	pub const fn thread_layer(&self) -> u32 {
-		self.thread_layer
-	}
-
-	/// Returns the task invocation's scalar position in the dispatched grid.
-	pub const fn thread_position(&self) -> u32 {
-		self.thread_position
-	}
-
-	/// Returns the mesh workgroup position visible to the shader.
-	pub const fn threadgroup_position(&self) -> u32 {
-		self.threadgroup_position
-	}
-
-	/// Returns the number of active lanes that participate in this invocation's subgroup collectives.
-	pub const fn subgroup_size(&self) -> u32 {
-		self.subgroup_size
-	}
-
-	/// Returns the tile a tile-stage invocation runs in, or `None` for every other stage.
-	pub const fn tile(&self) -> Option<TileInvocation> {
-		self.tile
-	}
-
-	/// Selects an explicit nested function-call limit for this invocation.
-	pub fn with_call_depth_limit(mut self, limit: usize) -> Self {
-		self.call_depth_limit = limit;
-		self
-	}
-
-	/// Selects the maximum vertex count accepted from mesh output-count intrinsics.
-	pub fn with_max_mesh_vertex_count(mut self, limit: u32) -> Self {
-		self.max_mesh_vertex_count = limit;
-		self
-	}
-
-	/// Selects the maximum primitive count accepted from mesh output-count intrinsics.
-	pub fn with_max_mesh_primitive_count(mut self, limit: u32) -> Self {
-		self.max_mesh_primitive_count = limit;
-		self
-	}
-
-	/// Selects the maximum mesh workgroup count accepted from task output-count intrinsics.
-	pub fn with_max_task_mesh_output_count(mut self, limit: u32) -> Self {
-		self.max_task_mesh_output_count = limit;
-		self
-	}
-
-	/// Selects the two-dimensional compute invocation coordinate.
-	pub fn with_thread_id(mut self, thread_id: [u32; 2]) -> Self {
-		self.thread_id = thread_id;
-		self
-	}
-
-	/// Selects the mesh or workgroup-local invocation index.
-	pub fn with_thread_idx(mut self, thread_idx: u32) -> Self {
-		self.thread_idx = thread_idx;
-		self
-	}
-
-	/// Selects the invocation's third coordinate in the dispatched grid.
-	pub fn with_thread_layer(mut self, layer: u32) -> Self {
-		self.thread_layer = layer;
-		self
-	}
-
-	/// Selects the task invocation's scalar position in the dispatched grid.
-	pub fn with_thread_position(mut self, position: u32) -> Self {
-		self.thread_position = position;
-		self
-	}
-
-	/// Selects the mesh workgroup position visible to the shader.
-	pub fn with_threadgroup_position(mut self, position: u32) -> Self {
-		self.threadgroup_position = position;
-		self
-	}
-
-	/// Selects the subgroup width used by VM collective execution.
-	pub fn with_subgroup_size(mut self, subgroup_size: u32) -> Self {
-		self.subgroup_size = subgroup_size;
-		self
-	}
-
-	/// Runs the invocation as part of a tile stage, in `tile`.
-	///
-	/// `output_extent()` reads the tile's outputs' extent, and a `write` to an output fails outside the tile. Set
-	/// `thread_id` and `thread_idx` to the invocation's place in the tile as well.
-	pub fn with_tile(mut self, tile: TileInvocation) -> Self {
-		self.tile = Some(tile);
-		self
-	}
+/// The `Lane` struct gives one invocation the coordinates its shader reads, such as `thread_id()`.
+///
+/// Start from [`Lane::default`], the first invocation of a dispatch, and set the coordinates the shader reads. Pass
+/// one to [`ExecutableProgram::run_lane`], or one per invocation to [`ExecutableProgram::run_workgroup`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lane {
+	/// The invocation's two-dimensional coordinate in the dispatched grid, which `thread_id()` reads.
+	pub thread_id: [u32; 2],
+	/// The invocation's third grid coordinate, such as the cube face it fills, which `thread_layer()` reads.
+	pub thread_layer: u32,
+	/// The invocation's index in its workgroup, which `thread_idx()` reads. It also places the lane in its subgroup.
+	pub thread_idx: u32,
+	/// A task invocation's scalar position in the dispatched grid, which `thread_position()` reads.
+	pub thread_position: u32,
+	/// The position of a mesh invocation's workgroup, which `threadgroup_position()` reads.
+	pub threadgroup_position: u32,
 }
 
 /// The `ExecutionState` struct shares invocation limits and coordinates across nested VM calls.
 pub(super) struct ExecutionState<'a> {
 	pub(super) config: &'a ExecutionConfig,
+	pub(super) lane: Lane,
 	remaining_instructions: usize,
 	call_depth: usize,
 	pub(super) discarded: bool,
@@ -229,10 +109,11 @@ pub(super) struct ExecutionState<'a> {
 }
 
 impl<'a> ExecutionState<'a> {
-	pub(super) fn new(config: &'a ExecutionConfig) -> Self {
+	pub(super) fn new(config: &'a ExecutionConfig, lane: Lane) -> Self {
 		Self {
 			config,
-			remaining_instructions: config.instruction_limit(),
+			lane,
+			remaining_instructions: config.instruction_limit,
 			call_depth: 0,
 			discarded: false,
 			trace: None,
@@ -243,7 +124,7 @@ impl<'a> ExecutionState<'a> {
 	pub(super) fn consume_instruction(&mut self) -> Result<(), VmError> {
 		if self.remaining_instructions == 0 {
 			return Err(VmError::InstructionLimitExceeded {
-				limit: self.config.instruction_limit(),
+				limit: self.config.instruction_limit,
 			});
 		}
 		self.remaining_instructions -= 1;
@@ -251,9 +132,9 @@ impl<'a> ExecutionState<'a> {
 	}
 
 	pub(super) fn enter_call(&mut self) -> Result<(), VmError> {
-		if self.call_depth >= self.config.call_depth_limit() {
+		if self.call_depth >= self.config.call_depth_limit {
 			return Err(VmError::CallDepthLimitExceeded {
-				limit: self.config.call_depth_limit(),
+				limit: self.config.call_depth_limit,
 			});
 		}
 		self.call_depth += 1;
@@ -276,6 +157,16 @@ pub struct ExecutableProgram {
 	pub(super) closest_hit_payload: Option<ValueType>,
 	/// The payload that the program's `invoke` calls pass, if it calls `invoke`.
 	pub(super) invoke_payload: Option<ValueType>,
+}
+
+impl std::fmt::Debug for ExecutableProgram {
+	/// Summarizes the program, so `Result::expect_err` can report one that compiled when a test expected it not to.
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ExecutableProgram")
+			.field("functions", &self.functions.len())
+			.field("descriptor_slots", &self.descriptor_slots)
+			.finish_non_exhaustive()
+	}
 }
 
 /// The `ExecutableFunction` struct isolates one compiled BESL call target for bounded VM execution.
@@ -333,20 +224,78 @@ impl ExecutableProgram {
 		compiler::compile(program, specializations)
 	}
 
-	/// Returns the slot of the first descriptor of the binding the program names `name`, or `None` when the program
-	/// declares no such descriptor in its sets. Bind resources at it, and at the slots after it for an array.
-	pub fn slot(&self, name: &str) -> Option<ResourceSlot> {
-		self.descriptor_slots.get(name).copied()
+	/// Creates the empty bindings a run of this program reads its resources from.
+	///
+	/// Next, bind each resource by the name the shader gives its descriptor, with the `bind_*` methods of
+	/// [`DescriptorBindings`], and pass the bindings to [`Self::run_main`].
+	pub fn bindings(&self) -> DescriptorBindings<'_> {
+		DescriptorBindings::new(&self.descriptor_slots)
 	}
 
-	pub fn buffer_layout(&self, slot: ResourceSlot) -> Option<&BufferLayout> {
+	/// Returns the slot of `descriptor`, or `None` when the program declares no descriptor of that name in its sets.
+	/// For an array, a name alone is the slot of its first element.
+	pub fn slot<'d>(&self, descriptor: impl Into<Descriptor<'d>>) -> Option<ResourceSlot> {
+		descriptor.into().slot(&self.descriptor_slots).ok()
+	}
+
+	/// Allocates the zeroed buffer that the shader reads at `descriptor`, with every element of a fixed-size array.
+	///
+	/// Next, fill it with [`Buffer::write`] and bind it with [`DescriptorBindings::bind_buffer`].
+	///
+	/// # Panics
+	///
+	/// Panics when the program reads no buffer at `descriptor`.
+	pub fn buffer<'d>(&self, descriptor: impl Into<Descriptor<'d>>) -> Buffer {
+		Buffer::new(self.expect_buffer_layout(descriptor.into()).clone())
+	}
+
+	/// Allocates `element_count` zeroed elements of the runtime array the shader reads at `descriptor`, such as
+	/// `instances: Instance[]`.
+	///
+	/// # Panics
+	///
+	/// Panics when the program reads no buffer at `descriptor`, or when the elements don't fit in memory.
+	pub fn array_buffer<'d>(&self, descriptor: impl Into<Descriptor<'d>>, element_count: usize) -> Buffer {
+		let descriptor = descriptor.into();
+		Buffer::new_array(self.expect_buffer_layout(descriptor).clone(), element_count).unwrap_or_else(|error| {
+			panic!(
+				"Failed to allocate {element_count} elements for the buffer at {descriptor:?}: {error} Use an element count the test needs."
+			)
+		})
+	}
+
+	/// Allocates the zeroed push constant block the program reads.
+	///
+	/// Next, bind it with [`DescriptorBindings::bind_push_constant`].
+	///
+	/// # Panics
+	///
+	/// Panics when the program reads no push constant.
+	pub fn push_constant_buffer(&self) -> Buffer {
+		Buffer::new(
+			self.push_constant_layout()
+				.expect(
+					"The program has no push constant layout. The most likely cause is a shader that declares no push constant or never reads it. Bind a push constant only for a shader that reads one.",
+				)
+				.clone(),
+		)
+	}
+
+	fn expect_buffer_layout(&self, descriptor: Descriptor<'_>) -> &BufferLayout {
+		self.buffer_layout(descriptor).unwrap_or_else(|| {
+			panic!(
+				"The program has no buffer layout at {descriptor:?}. The most likely cause is a misspelled name, another kind of descriptor, or a buffer the shader never reads. Use the name of a buffer the shader reads."
+			)
+		})
+	}
+
+	/// Returns the layout of the buffer the shader reads at `descriptor`, or `None` when the program reads no buffer
+	/// there. Stage inputs and outputs are values of [`DescriptorBindings`], not buffers.
+	pub fn buffer_layout<'d>(&self, descriptor: impl Into<Descriptor<'d>>) -> Option<&BufferLayout> {
+		let slot = self.slot(descriptor)?;
 		match self.descriptor_layouts.get(&slot) {
 			Some(DescriptorLayout::Buffer(layout)) => Some(layout),
-			Some(DescriptorLayout::Texture) => None,
-			Some(DescriptorLayout::Image) => None,
-			Some(DescriptorLayout::PushConstant(_)) => None,
-			Some(DescriptorLayout::AccelerationStructure) => None,
-			None => None,
+			_ => None,
 		}
 	}
 
@@ -355,32 +304,5 @@ impl ExecutableProgram {
 			DescriptorLayout::PushConstant(layout) => Some(layout),
 			_ => None,
 		})
-	}
-
-	pub fn input_layout(&self, location: u8) -> Option<&BufferLayout> {
-		self.buffer_layout(input_slot(location))
-	}
-
-	pub fn output_layout(&self, location: u8) -> Option<&BufferLayout> {
-		self.buffer_layout(output_slot(location))
-	}
-
-	pub fn builtin_position_layout(&self) -> Option<&BufferLayout> {
-		self.buffer_layout(builtin_position_slot())
-	}
-
-	/// Returns the layout required to bind the implicit `vertex_index` value.
-	pub fn builtin_vertex_index_layout(&self) -> Option<&BufferLayout> {
-		self.buffer_layout(builtin_vertex_index_slot())
-	}
-
-	/// Returns the layout required to bind the implicit fragment `primitive_index` value.
-	pub fn builtin_primitive_index_layout(&self) -> Option<&BufferLayout> {
-		self.buffer_layout(builtin_primitive_index_slot())
-	}
-
-	/// Returns the layout of the vertex `render_target_array_index` output, which a test reads back after a run.
-	pub fn builtin_render_target_array_index_layout(&self) -> Option<&BufferLayout> {
-		self.buffer_layout(builtin_render_target_array_index_slot())
 	}
 }

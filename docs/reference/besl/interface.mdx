@@ -61,8 +61,7 @@ backend:
 | `render_target_array_index` | `gl_Layer` | `SV_RenderTargetArrayIndex` | `[[render_target_array_index]]` |
 
 Only a vertex stage returns `render_target_array_index`. On Vulkan, it needs the
-`shaderOutputLayer` device feature. In VM tests, read it through
-`builtin_render_target_array_index_slot()`.
+`shaderOutputLayer` device feature.
 
 An `output` record describes final fragment attachments. Declaration order sets
 the color attachment locations, starting at `0`.
@@ -279,10 +278,7 @@ BESL maps both indices to the matching system values on each backend:
 | `vertex_index` | `gl_VertexIndex` | `SV_VertexID` | `[[vertex_id]]` |
 | `instance_index` | `gl_InstanceIndex` | `SV_InstanceID` | `[[instance_id]]` |
 
-These values are available only in the vertex stage. In VM tests, bind them
-through `builtin_vertex_index_slot()` and `builtin_instance_index_slot()`, and
-write each one under the member name `VERTEX_INDEX_BUILTIN` or
-`INSTANCE_INDEX_BUILTIN` gives.
+These values are available only in the vertex stage.
 
 A `StageInput` field is reachable only through the parameter, so its name
 stays free: a shader can declare its own `vertex_index`, `instance_index`, or
@@ -302,9 +298,7 @@ main: fn (input: StageInput) -> output { primitive_id: u32 } {
 | --- | --- | --- | --- |
 | `primitive_index` | `gl_PrimitiveID` | `SV_PrimitiveID` | `[[primitive_id]]` |
 
-This value is available only in the fragment stage. In VM tests, bind it
-through `builtin_primitive_index_slot()` and write it under the member name
-`PRIMITIVE_INDEX_BUILTIN` gives.
+This value is available only in the fragment stage.
 
 Fragment shaders can also read `input.thread_id`, the `vec2u` pixel of the
 render target the fragment covers, counted from the top-left corner: the

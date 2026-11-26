@@ -92,10 +92,10 @@ impl ImageBypassPass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, output_slot};
+	use besl::vm::Texture;
 
 	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, run_at, run_pixel, slot, texture_2d,
+		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, run_at, run_pixel,
 	};
 
 	const IMAGE_BYPASS_SHADER: &str = include_str!("../../../assets/rendering/blit/image.besl");
@@ -113,17 +113,17 @@ mod tests {
 		];
 		for tile in [false, true] {
 			let program = compile_source(if tile { IMAGE_TILE_BYPASS_SHADER } else { IMAGE_BYPASS_SHADER });
-			let mut source = texture_2d(2, 2, &expected);
+			let mut source = Texture::from_texels(2, 2, &expected);
 			let mut result = empty_image(2, 2);
 			for y in 0..4 {
 				for x in 0..4 {
-					let mut descriptors = DescriptorBindings::new();
-					descriptors.bind_image(slot(&program, "source"), &mut source);
+					let mut descriptors = program.bindings();
+					descriptors.bind_image("source", &mut source);
 					if tile {
-						descriptors.bind_image(output_slot(0), &mut result);
+						descriptors.bind_output_image(0, &mut result);
 						run_pixel(&program, &mut descriptors, [x, y], PIXEL_TILE, [2, 2]);
 					} else {
-						descriptors.bind_image(slot(&program, "result"), &mut result);
+						descriptors.bind_image("result", &mut result);
 						run_at(&program, &mut descriptors, [x, y]);
 					}
 				}

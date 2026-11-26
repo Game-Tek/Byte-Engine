@@ -280,31 +280,34 @@ async fn bake_through(
 						.map_err(vm_failed)?;
 				}
 			}
-			let mut descriptors = DescriptorBindings::new();
+			let mut descriptors = program.bindings();
 			descriptors.bind_texture(source_slot, &mut source);
 			descriptors.bind_texture(texture_slot, &mut look_texture);
 			descriptors.bind_buffer(parameters_slot, &mut parameters);
 			descriptors.bind_push_constant(&mut mask);
-			descriptors.bind_image(output_slot(0), &mut result);
+			descriptors.bind_output_image(0, &mut result);
 			for green in 0..size {
 				for red in 0..size {
-					let config = ExecutionConfig::new(BAKE_INSTRUCTION_LIMIT)
-						.with_thread_idx((green % BAKE_TILE) * BAKE_TILE + red % BAKE_TILE)
-						.with_thread_id([red, green])
-						.with_tile(TileInvocation {
+					let config = ExecutionConfig {
+						instruction_limit: BAKE_INSTRUCTION_LIMIT,
+						tile: Some(TileInvocation {
 							size: BAKE_TILE,
 							position: [red / BAKE_TILE, green / BAKE_TILE],
 							extent: [size, size],
-						});
-					program.run_main_with_config(&mut descriptors, &config).map_err(vm_failed)?;
+						}),
+						..ExecutionConfig::default()
+					};
+					let lane = Lane {
+						thread_idx: (green % BAKE_TILE) * BAKE_TILE + red % BAKE_TILE,
+						thread_id: [red, green],
+						..Lane::default()
+					};
+					program.run_lane(&mut descriptors, &config, lane).map_err(vm_failed)?;
 				}
 			}
-			drop(descriptors);
 			for green in 0..size {
 				for red in 0..size {
-					let Value::Vec4F(color) = result.fetch([red, green]).map_err(vm_failed)? else {
-						return Err(could_not_link("The chain wrote something other than a color.".to_string()));
-					};
+					let color = result.fetch([red, green]).map_err(vm_failed)?;
 					entries.push([color[0], color[1], color[2]]);
 				}
 			}
@@ -597,9 +600,7 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, lut: Lut) -> vec4f {
 	}
 }
 
-use besl::vm::{
-	Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Texture, TileInvocation, Value, VmError, output_slot,
-};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Texture, TileInvocation, Value, VmError};
 
 use super::{
 	ResourceId,

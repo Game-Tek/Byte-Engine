@@ -1,6 +1,6 @@
 //! Private instruction and operator types shared by lowering and execution.
 
-use super::{ResourceSlot, Sampler, Value, ValueType};
+use super::{ResourceSlot, Sampler, StageValue, Value, ValueType};
 
 /// The `Instruction` enum is one VM operation. Lowering pushes it and execution dispatches it by group, so each
 /// group handler can match its own sub-enum exhaustively.
@@ -12,6 +12,7 @@ pub(super) enum Instruction {
 	Workgroup(WorkgroupInstruction),
 	MeshOutput(MeshOutputInstruction),
 	Buffer(BufferInstruction),
+	Stage(StageInstruction),
 	Texture(TextureInstruction),
 	Image(ImageInstruction),
 	Control(ControlInstruction),
@@ -37,6 +38,25 @@ pub(super) enum Instruction {
 	WorkgroupBarrier,
 }
 
+/// The `StageInstruction` enum reads a stage's inputs and writes its outputs, which
+/// [`DescriptorBindings`](super::DescriptorBindings) keeps as values.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum StageInstruction {
+	/// Loads the input the host set, which must hold a `value_type`.
+	LoadInput {
+		register: usize,
+		input: StageValue,
+		value_type: ValueType,
+	},
+	/// Stores `value` in element `index` of an output of `count` elements, or in the only element of a plain output.
+	StoreOutput {
+		output: StageValue,
+		index: Option<usize>,
+		count: usize,
+		value: usize,
+	},
+}
+
 /// Lets lowering emit any instruction group directly, through `impl Into<Instruction>`.
 macro_rules! instruction_groups {
 	($($group:ident => $variant:ident),+ $(,)?) => {
@@ -55,6 +75,7 @@ instruction_groups!(
 	WorkgroupInstruction => Workgroup,
 	MeshOutputInstruction => MeshOutput,
 	BufferInstruction => Buffer,
+	StageInstruction => Stage,
 	TextureInstruction => Texture,
 	ImageInstruction => Image,
 	ControlInstruction => Control,

@@ -2,7 +2,7 @@
 
 use besl::{
 	BindingTypes, Node, Program, compile_to_besl,
-	vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot},
+	vm::{Buffer, ExecutableProgram, ResourceSlot},
 };
 use divan::{Bencher, counter::ItemsCount};
 
@@ -51,17 +51,14 @@ fn setup(script: &str) -> (ExecutableProgram, Buffer) {
 
 	let program = compile_to_besl(script, program).expect("The benchmark shader must lex successfully");
 	let executable = ExecutableProgram::compile(&program).expect("The benchmark shader must compile for the VM");
-	let layout = executable
-		.buffer_layout(ResourceSlot::new(0))
-		.expect("The benchmark shader output buffer must have a VM layout")
-		.clone();
-	(executable, Buffer::new(layout))
+	let output = executable.buffer(ResourceSlot::new(0));
+	(executable, output)
 }
 
 /// Measures repeated main-frame execution after compilation, descriptor binding, and frame storage setup.
 fn benchmark(bencher: Bencher, script: &str) {
 	let (executable, mut output) = setup(script);
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut output);
 
 	bencher.counter(ItemsCount::new(1_usize)).bench_local(|| {

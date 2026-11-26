@@ -1,10 +1,7 @@
 //! Executes the checked-in visibility BESL assets in the BESL VM against small fixtures, and places meshes in the
 //! geometry streams.
 
-use besl::vm::{
-	Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, MeshOutputs, ResourceSlot, TaskOutputs, Texture, Value,
-	WorkgroupState, input_slot, output_slot,
-};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs, Place, TaskOutputs, Texture, Value};
 
 use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
 use super::layout::{MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
@@ -15,8 +12,7 @@ use super::render_pass::{
 };
 use super::shader_data::{MESH_FLAG_DOUBLE_SIDED, MESH_FLAG_SKINNED};
 use crate::rendering::shader_vm_test::{
-	IDENTITY_MATRIX, array_buffer, assert_rgba_close, buffer, column_major, compile, empty_image, input_buffer, lane_config,
-	output_buffer, push_constant_buffer, rgba, run_at, slot, texture_2d,
+	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at,
 };
 
 const VIEWS: &str = "views";
@@ -114,15 +110,9 @@ macro_rules! asset {
 	};
 }
 
-/// Runs one workgroup with one lane per entry of `configs` and fresh workgroup state.
-///
-/// Fixtures bind their resources to `descriptors` and hand them over, so their borrows end with the run.
-fn run_workgroup(program: &ExecutableProgram, descriptors: DescriptorBindings<'_>, configs: &[ExecutionConfig]) {
-	let mut workgroup = WorkgroupState::new();
-	// Rebinding shortens the bindings' lifetime to the local workgroup state's.
-	let mut descriptors = descriptors;
-	descriptors.bind_workgroup_state(&mut workgroup);
-	program.run_workgroup(&mut descriptors, configs).expect(
+/// Runs one workgroup with one lane per entry of `lanes`.
+fn run_workgroup(program: &ExecutableProgram, mut descriptors: DescriptorBindings<'_>, lanes: &[Lane]) {
+	program.run_workgroup(&mut descriptors, &config(), lanes).expect(
 		"Failed to run a visibility workgroup in the BESL VM. The most likely cause is a shader regression or a missing fixture binding.",
 	);
 }
@@ -137,74 +127,43 @@ fn run_workgroup_containing<const N: usize>(
 	pixel: [u32; 2],
 ) {
 	let base = [pixel[0] - pixel[0] % width, pixel[1] - pixel[1] % (N as u32 / width)];
-	let configs: [ExecutionConfig; N] = std::array::from_fn(|lane| {
+	let lanes: [Lane; N] = std::array::from_fn(|lane| {
 		let lane = lane as u32;
-		lane_config(lane).with_thread_id([base[0] + lane % width, base[1] + lane / width])
+		Lane {
+			thread_idx: lane,
+			thread_id: [base[0] + lane % width, base[1] + lane / width],
+			..Lane::default()
+		}
 	});
-	run_workgroup(program, descriptors, &configs);
+	run_workgroup(program, descriptors, &lanes);
 }
 
 fn read_u32(buffer: &besl::vm::Buffer, index: usize) -> u32 {
-	match buffer.read_array_element(index).expect("VM u32 array element") {
-		Value::U32(value) => value,
-		value => panic!("Unexpected visibility buffer value: {value:?}."),
-	}
+	buffer.read_as::<u32>(index).expect("VM u32 array element")
 }
 
 fn read_vec3u(buffer: &besl::vm::Buffer, index: usize) -> [u32; 3] {
-	match buffer.read_array_element(index).expect("VM vec3u array element") {
-		Value::Vec3U(value) => value,
-		value => panic!("Unexpected visibility dispatch value: {value:?}."),
-	}
-}
-
-fn read_vec4f(texture: &Texture, coord: [u32; 2]) -> [f32; 4] {
-	match texture.fetch(coord).expect("VM texel") {
-		Value::Vec4F(value) => value,
-		value => panic!("Unexpected texel value: {value:?}."),
-	}
+	buffer.read_as::<[u32; 3]>(index).expect("VM vec3u array element")
 }
 
 fn read_vec2u16(buffer: &besl::vm::Buffer, index: usize) -> [u16; 2] {
-	match buffer.read_array_element(index).expect("VM vec2u16 array element") {
-		Value::Vec2U16(value) => value,
-		value => panic!("Unexpected visibility pixel mapping value: {value:?}."),
-	}
+	buffer.read_as::<[u16; 2]>(index).expect("VM vec2u16 array element")
 }
 
 /// Verifies the visibility fragment preserves the mesh-stage identifiers consumed by later compute passes.
 #[test]
 fn visibility_fragment_main_forwards_primitive_and_instance_identifiers() {
 	let program = asset!("visibility-fragment.besl");
-	let mut instance_input = input_buffer(&program, 0);
-	let mut primitive_input = input_buffer(&program, 1);
-	let mut primitive_output = output_buffer(&program, 0);
-	let mut instance_output = output_buffer(&program, 1);
-	instance_input
-		.write("_besl_interface_instance_index", Value::U32(37))
-		.expect("instance input");
-	primitive_input
-		.write("_besl_interface_primitive_index", Value::U32(0x0102_03ab))
-		.expect("primitive input");
+	let instance_input = Value::U32(37);
+	let primitive_input = Value::U32(0x0102_03ab);
 
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(input_slot(0), &mut instance_input);
-	descriptors.bind_buffer(input_slot(1), &mut primitive_input);
-	descriptors.bind_buffer(output_slot(0), &mut primitive_output);
-	descriptors.bind_buffer(output_slot(1), &mut instance_output);
+	let mut descriptors = program.bindings();
+	descriptors.set_input(0, instance_input);
+	descriptors.set_input(1, primitive_input);
 	program.run_main(&mut descriptors).expect("visibility fragment execution");
-	drop(descriptors);
 
-	assert_eq!(
-		primitive_output
-			.read("_besl_output_primitive_index")
-			.expect("primitive output"),
-		Value::U32(0x0102_03ab)
-	);
-	assert_eq!(
-		instance_output.read("_besl_output_instance_index").expect("instance output"),
-		Value::U32(37)
-	);
+	assert_eq!(descriptors.output(0).expect("primitive output"), Value::U32(0x0102_03ab));
+	assert_eq!(descriptors.output(1).expect("instance output"), Value::U32(37));
 }
 
 /// A column-major affine identity matrix in the BESL VM representation.
@@ -311,13 +270,19 @@ fn run_meshlet_task_workgroup(
 		(1..=TASK_WORKGROUP_SIZE).contains(&meshlet_count),
 		"Task meshlet fixture must hold between one meshlet and one workgroup of meshlets."
 	);
-	let mut views = buffer(&program, slot(&program, VIEWS));
+	let mut views = program.buffer(VIEWS);
 	for (view_index, view_projection) in view_projections.iter().copied().enumerate() {
 		views
-			.write_array_member(view_index, "view_projection", Value::Mat4F(view_projection))
+			.write(
+				Place::from(view_index).member("view_projection"),
+				Value::Mat4F(view_projection),
+			)
 			.expect("task view");
 		views
-			.write_array_member(view_index, "inverse_view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX))
+			.write(
+				Place::from(view_index).member("inverse_view"),
+				Value::Mat4x3F(IDENTITY_AFFINE_MATRIX),
+			)
 			.expect("task inverse view");
 	}
 	if occlusion.is_some() {
@@ -328,12 +293,14 @@ fn run_meshlet_task_workgroup(
 			("near", Value::F32(camera.near())),
 			("far", Value::F32(camera.far())),
 		] {
-			views.write_array_member(0, member, value).expect("task occlusion camera");
+			views
+				.write(Place::from(0).member(member), value)
+				.expect("task occlusion camera");
 		}
 	}
-	let mut meshes = array_buffer(&program, slot(&program, MESH_DATA), FIXTURE_TABLE_LENGTH);
+	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
 	write_fixture_mesh(&mut meshes, mesh.flags, [0; 2]);
-	let mut mesh_levels = array_buffer(&program, slot(&program, MESH_LEVELS), FIXTURE_TABLE_LENGTH);
+	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
 	let caster_radius = mesh.caster_radius.unwrap_or(mesh.bounding_sphere[3]);
 	// The instance's own level, then each coarser one, linked from fine to coarse.
 	let record = |level: usize| match level {
@@ -367,11 +334,7 @@ fn run_meshlet_task_workgroup(
 			},
 		);
 	}
-	let mut meshlets = array_buffer(
-		&program,
-		slot(&program, MESHLETS),
-		coarser_level_meshlet(mesh.coarser_levels.len()),
-	);
+	let mut meshlets = program.array_buffer(MESHLETS, coarser_level_meshlet(mesh.coarser_levels.len()));
 	// Every level holds the same meshlets, a coarser one fewer of them.
 	let level_meshlets = std::iter::once((FIXTURE_MESHLET_INDEX, center_radii.len())).chain(
 		mesh.coarser_levels
@@ -400,7 +363,7 @@ fn run_meshlet_task_workgroup(
 		);
 		write_meshlet(&mut meshlets, first_meshlet, meshlet);
 	}
-	let mut push_constant = push_constant_buffer(&program);
+	let mut push_constant = program.push_constant_buffer();
 	for (member, value) in [
 		("work_range", 0),
 		("view_base", view_base),
@@ -423,16 +386,16 @@ fn run_meshlet_task_workgroup(
 		.write("view_texels", Value::F32(mesh.view_texels))
 		.expect("task view texels");
 	let work_length = WORK_HEADER + FIXTURE_TABLE_LENGTH;
-	let mut mesh_dispatch_work = array_buffer(&program, slot(&program, MESH_DISPATCH_WORK), work_length);
+	let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, work_length);
 	// The dispatch draws the first work range, whose items follow the ranges.
 	mesh_dispatch_work
-		.write_array_element(0, Value::U32(WORK_HEADER as u32))
+		.write(0, Value::U32(WORK_HEADER as u32))
 		.expect("first work range");
 	match mesh.lane_meshlets {
 		None => {
 			let packed_work = MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed;
 			mesh_dispatch_work
-				.write_array_element(WORK_HEADER + workgroup_index as usize, Value::U32(packed_work))
+				.write(WORK_HEADER + workgroup_index as usize, Value::U32(packed_work))
 				.expect("compact mesh dispatch work");
 		}
 		// Each lane's item, then empty items for the lanes without one.
@@ -442,7 +405,7 @@ fn run_meshlet_task_workgroup(
 					MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, meshlet)
 				});
 				mesh_dispatch_work
-					.write_array_element(
+					.write(
 						WORK_HEADER + (workgroup_index * TASK_WORKGROUP_SIZE) as usize + lane,
 						Value::U32(item.packed),
 					)
@@ -451,42 +414,46 @@ fn run_meshlet_task_workgroup(
 		}
 	}
 	// The record is keyed by the work item's position among the frame's items.
-	let mut occlusion_visibility = array_buffer(&program, slot(&program, OCCLUSION_VISIBILITY), FIXTURE_TABLE_LENGTH);
+	let mut occlusion_visibility = program.array_buffer(OCCLUSION_VISIBILITY, FIXTURE_TABLE_LENGTH);
 	if let Some(occlusion) = &occlusion {
 		occlusion_visibility
-			.write_array_element(workgroup_index as usize, Value::U32(*occlusion.record))
+			.write(workgroup_index as usize, Value::U32(*occlusion.record))
 			.expect("task occlusion record");
 	}
 
-	let mut frame = buffer(&program, slot(&program, FRAME));
+	let mut frame = program.buffer(FRAME);
 	frame
 		.write("counts_meshlets", Value::U32(u32::from(mesh.counts_meshlets)))
 		.expect("task frame");
 	frame
 		.write("shadow_level_error", Value::F32(mesh.shadow_level_error))
 		.expect("task frame");
-	let mut kept_meshlets = buffer(&program, slot(&program, KEPT_MESHLETS));
+	let mut kept_meshlets = program.buffer(KEPT_MESHLETS);
 
 	let mut task_outputs = TaskOutputs::new();
-	let configs = (0..TASK_WORKGROUP_SIZE)
-		.map(|lane| lane_config(lane).with_thread_position(workgroup_index * TASK_WORKGROUP_SIZE + lane))
+	let lanes = (0..TASK_WORKGROUP_SIZE)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			thread_position: workgroup_index * TASK_WORKGROUP_SIZE + lane,
+			..Lane::default()
+		})
 		.collect::<Vec<_>>();
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, VIEWS), &mut views);
-	descriptors.bind_buffer(slot(&program, FRAME), &mut frame);
-	descriptors.bind_buffer(slot(&program, KEPT_MESHLETS), &mut kept_meshlets);
-	descriptors.bind_buffer(slot(&program, MESH_DATA), &mut meshes);
-	descriptors.bind_buffer(slot(&program, MESH_LEVELS), &mut mesh_levels);
-	descriptors.bind_buffer(slot(&program, MESHLETS), &mut meshlets);
-	descriptors.bind_buffer(slot(&program, MESH_DISPATCH_WORK), &mut mesh_dispatch_work);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(VIEWS, &mut views);
+	descriptors.bind_buffer(FRAME, &mut frame);
+	descriptors.bind_buffer(KEPT_MESHLETS, &mut kept_meshlets);
+	descriptors.bind_buffer(MESH_DATA, &mut meshes);
+	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(MESHLETS, &mut meshlets);
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
 	let record = occlusion.map(|occlusion| {
-		descriptors.bind_texture(slot(&program, OCCLUSION_PYRAMID), occlusion.pyramid);
-		descriptors.bind_buffer(slot(&program, OCCLUSION_VISIBILITY), &mut occlusion_visibility);
+		descriptors.bind_texture(OCCLUSION_PYRAMID, occlusion.pyramid);
+		descriptors.bind_buffer(OCCLUSION_VISIBILITY, &mut occlusion_visibility);
 		occlusion.record
 	});
 	descriptors.bind_push_constant(&mut push_constant);
 	descriptors.bind_task_outputs(&mut task_outputs);
-	run_workgroup(&program, descriptors, &configs);
+	run_workgroup(&program, descriptors, &lanes);
 	if let Some(record) = record {
 		*record = read_u32(&occlusion_visibility, workgroup_index as usize);
 	}
@@ -509,7 +476,7 @@ fn write_fixture_mesh(meshes: &mut Buffer, flags: u32, surface: [u32; 2]) {
 		("surface", Value::Vec2U(surface)),
 	] {
 		meshes
-			.write_array_member(FIXTURE_INSTANCE_INDEX, member, value)
+			.write(Place::from(FIXTURE_INSTANCE_INDEX).member(member), value)
 			.expect("fixture mesh field");
 	}
 }
@@ -555,7 +522,7 @@ fn write_level(mesh_levels: &mut Buffer, index: usize, level: ShaderMeshLevel) {
 		("coarser", Value::U32(level.coarser)),
 	] {
 		mesh_levels
-			.write_array_member(index, member, value)
+			.write(Place::from(index).member(member), value)
 			.expect("fixture level field");
 	}
 }
@@ -570,7 +537,7 @@ fn write_meshlet(meshlets: &mut Buffer, index: usize, meshlet: ShaderMeshletData
 		("bounds", Value::Vec2U(meshlet.bounds)),
 	] {
 		meshlets
-			.write_array_member(index, member, value)
+			.write(Place::from(index).member(member), value)
 			.expect("fixture meshlet field");
 	}
 }
@@ -1004,7 +971,7 @@ fn occlusion_pyramid(depth: impl Fn(u32, u32) -> f32) -> Texture {
 		.map(|index| depth(index % MAX_DEPTH_PYRAMID_WIDTH, index / MAX_DEPTH_PYRAMID_WIDTH))
 		.collect();
 	let texels = |level: &[f32]| level.iter().map(|&depth| [depth, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
-	let mut pyramid = texture_2d(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT, &texels(&level));
+	let mut pyramid = Texture::from_texels(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT, &texels(&level));
 	for mip in 1..MAX_DEPTH_PYRAMID_MIP_COUNT {
 		let source_width = MAX_DEPTH_PYRAMID_WIDTH >> (mip - 1);
 		let [width, height] = [MAX_DEPTH_PYRAMID_WIDTH >> mip, MAX_DEPTH_PYRAMID_HEIGHT >> mip];
@@ -1015,7 +982,7 @@ fn occlusion_pyramid(depth: impl Fn(u32, u32) -> f32) -> Texture {
 				at(x, y).min(at(x + 1, y)).min(at(x, y + 1)).min(at(x + 1, y + 1))
 			})
 			.collect();
-		pyramid.add_mip(texture_2d(width, height, &texels(&level)));
+		pyramid.add_mip(Texture::from_texels(width, height, &texels(&level)));
 	}
 	pyramid
 }
@@ -1220,13 +1187,13 @@ fn run_hiz_base(width: u32, height: u32, depth: impl Fn(u32, u32) -> f32) -> [Ve
 	let texels = (0..width * height)
 		.map(|index| [depth(index % width, index / width), 0.0, 0.0, 1.0])
 		.collect::<Vec<_>>();
-	let mut source = texture_2d(width, height, &texels);
+	let mut source = Texture::from_texels(width, height, &texels);
 	let mut levels = [16, 8, 4, 2, 1].map(|size| empty_image(size, size));
 
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_texture(slot(&program, "source_depth"), &mut source);
+	let mut descriptors = program.bindings();
+	descriptors.bind_texture("source_depth", &mut source);
 	for (index, level) in levels.iter_mut().enumerate() {
-		descriptors.bind_image(slot(&program, &format!("level_{index}")), level);
+		descriptors.bind_image(format!("level_{index}").as_str(), level);
 	}
 	run_workgroup_containing::<HIZ_BASE_WORKGROUP_SIZE>(&program, descriptors, HIZ_BASE_WORKGROUP_WIDTH, [0, 0]);
 	std::array::from_fn(|level| channel(&levels[level], 16 >> level, 16 >> level))
@@ -1290,13 +1257,13 @@ fn occlusion_pyramid_tail_reduces_mip_four_to_the_top() {
 	let program = asset!("hiz-tail.besl");
 	let level_4: Vec<f32> = (0..32 * 16).map(|index| ((index * 11 % 37) as f32 + 1.0) / 40.0).collect();
 	let texels = level_4.iter().map(|&depth| [depth, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
-	let mut source = texture_2d(32, 16, &texels);
+	let mut source = Texture::from_texels(32, 16, &texels);
 	let mut levels = [[16, 8], [8, 4], [4, 2], [2, 1]].map(|[width, height]| empty_image(width, height));
 
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_image(slot(&program, "source_level"), &mut source);
+	let mut descriptors = program.bindings();
+	descriptors.bind_image("source_level", &mut source);
 	for (index, level) in levels.iter_mut().enumerate() {
-		descriptors.bind_image(slot(&program, &format!("level_{}", index + 5)), level);
+		descriptors.bind_image(format!("level_{}", index + 5).as_str(), level);
 	}
 	run_workgroup_containing::<HIZ_TAIL_WORKGROUP_SIZE>(&program, descriptors, HIZ_BASE_WORKGROUP_WIDTH, [0, 0]);
 
@@ -1417,16 +1384,19 @@ fn assert_triangle_mesh_program(
 	attributes: MeshAttributes,
 	local_vertices: bool,
 ) {
-	let mut views = buffer(&program, slot(&program, VIEWS));
-	let mut meshes = array_buffer(&program, slot(&program, MESH_DATA), FIXTURE_TABLE_LENGTH);
+	let mut views = program.buffer(VIEWS);
+	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
 	write_fixture_mesh(&mut meshes, 0, [0; 2]);
 	meshes
-		.write_array_member(FIXTURE_INSTANCE_INDEX, "model", Value::Mat4x3F(model))
+		.write(Place::from(FIXTURE_INSTANCE_INDEX).member("model"), Value::Mat4x3F(model))
 		.expect("fixture mesh model");
 	meshes
-		.write_array_member(FIXTURE_INSTANCE_INDEX, "material", Value::U32(FIXTURE_MATERIAL_WORD))
+		.write(
+			Place::from(FIXTURE_INSTANCE_INDEX).member("material"),
+			Value::U32(FIXTURE_MATERIAL_WORD),
+		)
 		.expect("fixture mesh material");
-	let mut mesh_levels = array_buffer(&program, slot(&program, MESH_LEVELS), FIXTURE_TABLE_LENGTH);
+	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
 	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names. The levels
 	// before it name the same meshlet over vertices that aren't the triangle's, within a sphere without extent.
 	let drawn_level = ShaderMeshLevel {
@@ -1456,55 +1426,49 @@ fn assert_triangle_mesh_program(
 	}
 	// The finer levels' vertices follow the triangle's and stay at the origin.
 	let vertex_count = base_vertex as usize + 6;
-	let mut positions = array_buffer(&program, slot(&program, VERTEX_POSITIONS), vertex_count);
+	let mut positions = program.array_buffer(VERTEX_POSITIONS, vertex_count);
 	const LEVEL_SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 2.0];
 	let corners = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
-	let mut meshlet_vertices =
-		local_vertices.then(|| array_buffer(&program, slot(&program, MESHLET_VERTICES), FIXTURE_TABLE_LENGTH));
+	let mut meshlet_vertices = local_vertices.then(|| program.array_buffer(MESHLET_VERTICES, FIXTURE_TABLE_LENGTH));
 	for (index, position) in corners.into_iter().enumerate() {
 		// The indexed vertices lie elsewhere when the meshlet keeps its own.
 		let indexed = if local_vertices { [9.0, 9.0, 9.0] } else { position };
 		positions
-			.write_array_element(base_vertex as usize + index, Value::Vec3F(indexed))
+			.write(base_vertex as usize + index, Value::Vec3F(indexed))
 			.expect("mesh vertex");
 		if let Some(meshlet_vertices) = &mut meshlet_vertices {
 			let vertex = ShaderMeshletVertex::new(position, LEVEL_SPHERE, [0; 4]);
 			meshlet_vertices
-				.write_array_member(index, "position", Value::Vec2U(vertex.position))
+				.write(Place::from(index).member("position"), Value::Vec2U(vertex.position))
 				.expect("meshlet vertex");
 		}
 	}
 	// A stage that passes no attributes reads no UVs, so its program keeps no UV binding.
-	let mut vertex_uvs = attributes
-		.has_uv()
-		.then(|| array_buffer(&program, slot(&program, VERTEX_UVS), vertex_count));
-	let mut vertex_indices = array_buffer(&program, slot(&program, VERTEX_INDICES), 3);
-	let mut primitive_indices = array_buffer(&program, slot(&program, PRIMITIVE_INDICES), 3);
+	let mut vertex_uvs = attributes.has_uv().then(|| program.array_buffer(VERTEX_UVS, vertex_count));
+	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 3);
+	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, 3);
 	for index in 0..3 {
 		if let Some(vertex_uvs) = &mut vertex_uvs {
 			vertex_uvs
-				.write_array_element(base_vertex as usize + index, Value::Vec2F16([besl::vm::f16::ZERO; 2]))
+				.write(base_vertex as usize + index, Value::Vec2F16([besl::vm::f16::ZERO; 2]))
 				.expect("mesh UV");
 		}
-		vertex_indices
-			.write_array_element(index, Value::U16(index as u16))
-			.expect("vertex index");
+		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 		primitive_indices
-			.write_array_element(index, Value::U8(index as u8))
+			.write(index, Value::U8(index as u8))
 			.expect("triangle index");
 	}
-	let mut meshlets = array_buffer(&program, slot(&program, MESHLETS), FIXTURE_MESHLET_INDEX + 1);
+	let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 1);
 	let mut meshlet = ShaderMeshletData::new(0, 0, [3, 1], [0.0; 4], LEVEL_SPHERE, [0.0, 0.0, 1.0], 2.0);
 	if local_vertices {
 		meshlet.counts |= MESHLET_LOCAL_VERTICES;
 	}
 	write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, meshlet);
-	let mut push_constant = push_constant_buffer(&program);
+	let mut push_constant = program.push_constant_buffer();
 	push_constant.write("work_range", Value::U32(0)).expect("mesh work range");
 	views
-		.write_array_member(
-			(view.view_base + view.view_offset) as usize,
-			"view_projection",
+		.write(
+			Place::from((view.view_base + view.view_offset) as usize).member("view_projection"),
 			Value::Mat4F(view.view_projection),
 		)
 		.expect("selected mesh view");
@@ -1517,51 +1481,53 @@ fn assert_triangle_mesh_program(
 	}
 	let payload = [group_entry(0, view.view_offset, [3, 1], true)];
 	// The workgroup's one work item names the fixture instance's first chunk of meshlets.
-	let mut mesh_dispatch_work = array_buffer(&program, slot(&program, MESH_DISPATCH_WORK), FIXTURE_TABLE_LENGTH);
+	let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
 	mesh_dispatch_work
-		.write_array_element(
+		.write(
 			0,
 			Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
 		)
 		.expect("mesh dispatch work");
 
-	// One buffer per attribute location the stage writes.
-	let mut out_attributes = (0..attributes.locations())
-		.map(|location| buffer(&program, output_slot(location)))
-		.collect::<Vec<_>>();
 	let mut mesh_outputs = MeshOutputs::new();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		let mut payload = mesh_task_payload(&payload, 0);
-		// Lane zero's level steps for the view.
-		payload[PAYLOAD_LEVELS_WORD] = Value::U32(view.level_steps << (view.view_offset * 3));
-		descriptors.bind_task_payload("meshlet_instances", payload);
-		descriptors.bind_buffer(slot(&program, MESH_DISPATCH_WORK), &mut mesh_dispatch_work);
-		descriptors.bind_buffer(slot(&program, VIEWS), &mut views);
-		descriptors.bind_buffer(slot(&program, MESH_DATA), &mut meshes);
-		descriptors.bind_buffer(slot(&program, MESH_LEVELS), &mut mesh_levels);
-		descriptors.bind_buffer(slot(&program, VERTEX_POSITIONS), &mut positions);
-		if let Some(meshlet_vertices) = &mut meshlet_vertices {
-			descriptors.bind_buffer(slot(&program, MESHLET_VERTICES), meshlet_vertices);
-		}
-		if let Some(vertex_uvs) = &mut vertex_uvs {
-			descriptors.bind_buffer(slot(&program, VERTEX_UVS), vertex_uvs);
-		}
-		descriptors.bind_buffer(slot(&program, VERTEX_INDICES), &mut vertex_indices);
-		descriptors.bind_buffer(slot(&program, PRIMITIVE_INDICES), &mut primitive_indices);
-		descriptors.bind_buffer(slot(&program, MESHLETS), &mut meshlets);
-		for (location, attribute) in out_attributes.iter_mut().enumerate() {
-			descriptors.bind_buffer(output_slot(location as u8), attribute);
-		}
-		descriptors.bind_push_constant(&mut push_constant);
-		descriptors.bind_mesh_outputs(&mut mesh_outputs);
-		// Mesh invocations share their capture just as lanes in one production mesh workgroup share output arrays.
-		for thread_idx in 0..3 {
-			program
-				.run_main_with_config(&mut descriptors, &lane_config(thread_idx).with_threadgroup_position(0))
-				.expect("production mesh shader execution");
-		}
+	let mut descriptors = program.bindings();
+	let mut payload = mesh_task_payload(&payload, 0);
+	// Lane zero's level steps for the view.
+	payload[PAYLOAD_LEVELS_WORD] = Value::U32(view.level_steps << (view.view_offset * 3));
+	descriptors.bind_task_payload("meshlet_instances", payload);
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+	descriptors.bind_buffer(VIEWS, &mut views);
+	descriptors.bind_buffer(MESH_DATA, &mut meshes);
+	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
+	if let Some(meshlet_vertices) = &mut meshlet_vertices {
+		descriptors.bind_buffer(MESHLET_VERTICES, meshlet_vertices);
 	}
+	if let Some(vertex_uvs) = &mut vertex_uvs {
+		descriptors.bind_buffer(VERTEX_UVS, vertex_uvs);
+	}
+	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
+	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
+	descriptors.bind_buffer(MESHLETS, &mut meshlets);
+	descriptors.bind_push_constant(&mut push_constant);
+	descriptors.bind_mesh_outputs(&mut mesh_outputs);
+	// Mesh invocations share their capture just as lanes in one production mesh workgroup share output arrays.
+	for thread_idx in 0..3 {
+		program
+			.run_lane(
+				&mut descriptors,
+				&config(),
+				Lane {
+					thread_idx,
+					..Lane::default()
+				},
+			)
+			.expect("production mesh shader execution");
+	}
+	// The first primitive's value at each attribute location the stage writes.
+	let out_attributes = (0..attributes.locations())
+		.map(|location| descriptors.output_element(location, 0))
+		.collect::<Vec<_>>();
 
 	assert_eq!(mesh_outputs.vertex_count(), 3);
 	assert_eq!(mesh_outputs.primitive_count(), 1);
@@ -1588,25 +1554,19 @@ fn assert_triangle_mesh_program(
 	}
 	if let Some(location) = attributes.instance_location() {
 		assert_eq!(
-			out_attributes[location]
-				.read_indexed("out_instance_index", 0)
-				.expect("mesh output"),
+			out_attributes[location].clone().expect("mesh output"),
 			Value::U32(FIXTURE_INSTANCE_INDEX as u32)
 		);
 	}
 	if let Some(location) = attributes.material_location() {
 		assert_eq!(
-			out_attributes[location]
-				.read_indexed("out_material_word", 0)
-				.expect("mesh output"),
+			out_attributes[location].clone().expect("mesh output"),
 			Value::U32(FIXTURE_MATERIAL_WORD)
 		);
 	}
 	if let Some(location) = attributes.primitive_location() {
 		assert_eq!(
-			out_attributes[location]
-				.read_indexed("out_primitive_index", 0)
-				.expect("mesh output"),
+			out_attributes[location].clone().expect("mesh output"),
 			Value::U32((FIXTURE_MESHLET_INDEX as u32) << 8)
 		);
 	}
@@ -1669,39 +1629,38 @@ fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
 
 /// Runs the masked visibility mesh stage over one group of two meshlets, the second beside the first, each over three
 /// vertices of its own, which hold `triangles[0]` and `triangles[1]` triangles naming those vertices. Runs the lanes
-/// `0..threads` and returns the mesh outputs and the attribute buffers.
-fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOutputs, Vec<besl::vm::Buffer>) {
+/// `0..threads` and returns the mesh outputs and, for each attribute location, the value the stage wrote for every
+/// primitive, or `None` for a primitive no lane that ran drew.
+fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOutputs, Vec<Vec<Option<Value>>>) {
 	let program = asset!("masked-visibility-mesh.besl");
 	let total = triangles[0] + triangles[1];
-	let mut views = buffer(&program, slot(&program, VIEWS));
+	let mut views = program.buffer(VIEWS);
 	views
-		.write_array_member(0, "view_projection", Value::Mat4F(IDENTITY_MATRIX))
+		.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
 		.expect("mesh view");
-	let mut meshes = array_buffer(&program, slot(&program, MESH_DATA), FIXTURE_TABLE_LENGTH);
+	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
 	write_fixture_mesh(&mut meshes, 0, [0; 2]);
-	let mut mesh_levels = array_buffer(&program, slot(&program, MESH_LEVELS), FIXTURE_TABLE_LENGTH);
+	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
 	write_fixture_level(&mut mesh_levels, [0.0, 0.0, 0.0, 2.0], 2, 0);
-	let mut positions = array_buffer(&program, slot(&program, VERTEX_POSITIONS), 6);
-	let mut vertex_uvs = array_buffer(&program, slot(&program, VERTEX_UVS), 6);
-	let mut vertex_indices = array_buffer(&program, slot(&program, VERTEX_INDICES), 6);
-	let mut primitive_indices = array_buffer(&program, slot(&program, PRIMITIVE_INDICES), total * 3);
+	let mut positions = program.array_buffer(VERTEX_POSITIONS, 6);
+	let mut vertex_uvs = program.array_buffer(VERTEX_UVS, 6);
+	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 6);
+	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, total * 3);
 	for (index, [x, y]) in GROUP_CORNERS.into_iter().cycle().take(6).enumerate() {
 		positions
-			.write_array_element(index, Value::Vec3F([x + 4.0 * (index / 3) as f32, y, 0.0]))
+			.write(index, Value::Vec3F([x + 4.0 * (index / 3) as f32, y, 0.0]))
 			.expect("mesh vertex");
 		vertex_uvs
-			.write_array_element(index, Value::Vec2F16([besl::vm::f16::ZERO; 2]))
+			.write(index, Value::Vec2F16([besl::vm::f16::ZERO; 2]))
 			.expect("mesh UV");
-		vertex_indices
-			.write_array_element(index, Value::U16(index as u16))
-			.expect("vertex index");
+		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 	}
 	for index in 0..total * 3 {
 		primitive_indices
-			.write_array_element(index, Value::U8((index % 3) as u8))
+			.write(index, Value::U8((index % 3) as u8))
 			.expect("triangle index");
 	}
-	let mut meshlets = array_buffer(&program, slot(&program, MESHLETS), FIXTURE_MESHLET_INDEX + 2);
+	let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 2);
 	for (meshlet, (first_triangle, count)) in [(0, triangles[0]), (triangles[0], triangles[1])].into_iter().enumerate() {
 		let record = ShaderMeshletData::new(
 			meshlet as u32 * 3,
@@ -1714,14 +1673,14 @@ fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOutputs, Vec<b
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + meshlet, record);
 	}
-	let mut mesh_dispatch_work = array_buffer(&program, slot(&program, MESH_DISPATCH_WORK), FIXTURE_TABLE_LENGTH);
+	let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
 	mesh_dispatch_work
-		.write_array_element(
+		.write(
 			0,
 			Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
 		)
 		.expect("mesh dispatch work");
-	let mut push_constant = push_constant_buffer(&program);
+	let mut push_constant = program.push_constant_buffer();
 	for member in ["work_range", "view_base", "layer_base"] {
 		push_constant.write(member, Value::U32(0)).expect("mesh push constant");
 	}
@@ -1732,32 +1691,39 @@ fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOutputs, Vec<b
 		group_entry(1, 0, [6, total as u32], true),
 	];
 
-	let mut out_attributes = (0..MeshAttributes::InstanceMaterialPrimitiveAndUv.locations())
-		.map(|location| buffer(&program, output_slot(location)))
-		.collect::<Vec<_>>();
 	let mut mesh_outputs = MeshOutputs::new();
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = program.bindings();
 	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, 0));
-	descriptors.bind_buffer(slot(&program, MESH_DISPATCH_WORK), &mut mesh_dispatch_work);
-	descriptors.bind_buffer(slot(&program, VIEWS), &mut views);
-	descriptors.bind_buffer(slot(&program, MESH_DATA), &mut meshes);
-	descriptors.bind_buffer(slot(&program, MESH_LEVELS), &mut mesh_levels);
-	descriptors.bind_buffer(slot(&program, VERTEX_POSITIONS), &mut positions);
-	descriptors.bind_buffer(slot(&program, VERTEX_UVS), &mut vertex_uvs);
-	descriptors.bind_buffer(slot(&program, VERTEX_INDICES), &mut vertex_indices);
-	descriptors.bind_buffer(slot(&program, PRIMITIVE_INDICES), &mut primitive_indices);
-	descriptors.bind_buffer(slot(&program, MESHLETS), &mut meshlets);
-	for (location, attribute) in out_attributes.iter_mut().enumerate() {
-		descriptors.bind_buffer(output_slot(location as u8), attribute);
-	}
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+	descriptors.bind_buffer(VIEWS, &mut views);
+	descriptors.bind_buffer(MESH_DATA, &mut meshes);
+	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
+	descriptors.bind_buffer(VERTEX_UVS, &mut vertex_uvs);
+	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
+	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
+	descriptors.bind_buffer(MESHLETS, &mut meshlets);
 	descriptors.bind_push_constant(&mut push_constant);
 	descriptors.bind_mesh_outputs(&mut mesh_outputs);
 	for thread_idx in 0..threads {
 		program
-			.run_main_with_config(&mut descriptors, &lane_config(thread_idx).with_threadgroup_position(0))
+			.run_lane(
+				&mut descriptors,
+				&config(),
+				Lane {
+					thread_idx,
+					..Lane::default()
+				},
+			)
 			.expect("production mesh shader execution");
 	}
-	drop(descriptors);
+	let out_attributes = (0..MeshAttributes::InstanceMaterialPrimitiveAndUv.locations())
+		.map(|location| {
+			(0..total)
+				.map(|element| descriptors.output_element(location, element))
+				.collect()
+		})
+		.collect();
 	(mesh_outputs, out_attributes)
 }
 
@@ -1783,18 +1749,11 @@ fn visibility_mesh_main_draws_every_triangle_of_its_group() {
 		[[0, 1, 2], [3, 4, 5]]
 	);
 	for triangle in 0..2 {
-		assert_eq!(
-			attributes[0]
-				.read_indexed("out_instance_index", triangle)
-				.expect("mesh output"),
-			Value::U32(FIXTURE_INSTANCE_INDEX as u32)
-		);
+		assert_eq!(attributes[0][triangle], Some(Value::U32(FIXTURE_INSTANCE_INDEX as u32)));
 		// Each triangle is the first of its own meshlet.
 		assert_eq!(
-			attributes[2]
-				.read_indexed("out_primitive_index", triangle)
-				.expect("mesh output"),
-			Value::U32((FIXTURE_MESHLET_INDEX as u32 + triangle as u32) << 8)
+			attributes[2][triangle],
+			Some(Value::U32((FIXTURE_MESHLET_INDEX as u32 + triangle as u32) << 8))
 		);
 	}
 
@@ -1810,10 +1769,10 @@ fn visibility_mesh_main_draws_every_triangle_of_its_group() {
 	for triangle in FULL + 2..TRIANGLES {
 		assert_eq!(mesh_outputs.triangle(triangle).expect("mesh triangle output"), [3, 4, 5]);
 		assert_eq!(
-			attributes[2]
-				.read_indexed("out_primitive_index", triangle)
-				.expect("mesh output"),
-			Value::U32(((FIXTURE_MESHLET_INDEX as u32 + 1) << 8) | (triangle - FULL) as u32)
+			attributes[2][triangle],
+			Some(Value::U32(
+				((FIXTURE_MESHLET_INDEX as u32 + 1) << 8) | (triangle - FULL) as u32
+			))
 		);
 	}
 }
@@ -1827,12 +1786,12 @@ fn run_material_count(
 	tables: &mut PrepassTables,
 	instance_indices: &mut Texture,
 ) -> besl::vm::Buffer {
-	let mut material_counts = buffer(program, slot(program, MATERIAL_COUNT));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(program, MESH_DATA), &mut tables.meshes);
-	descriptors.bind_buffer(slot(program, MATERIAL_EVALUATIONS), &mut tables.evaluations);
-	descriptors.bind_buffer(slot(program, MATERIAL_COUNT), &mut material_counts);
-	descriptors.bind_image(slot(program, INSTANCE_INDEX), instance_indices);
+	let mut material_counts = program.buffer(MATERIAL_COUNT);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
+	descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
+	descriptors.bind_buffer(MATERIAL_COUNT, &mut material_counts);
+	descriptors.bind_image(INSTANCE_INDEX, instance_indices);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, [0, 0]);
 	material_counts
 }
@@ -1852,8 +1811,8 @@ fn run_pixel_mapping(
 	width: u32,
 	phase: u32,
 ) -> (besl::vm::Buffer, [Texture; 3]) {
-	let mut pixel_mapping = buffer(program, slot(program, PIXEL_MAPPING));
-	let mut push_constant = push_constant_buffer(program);
+	let mut pixel_mapping = program.buffer(PIXEL_MAPPING);
+	let mut push_constant = program.push_constant_buffer();
 	push_constant.write("phase", Value::U32(phase)).expect("pixel mapping phase");
 	let mut images = std::array::from_fn(|_| {
 		let mut texture = Texture::new(width, width).expect("light fixture");
@@ -1863,15 +1822,15 @@ fn run_pixel_mapping(
 		texture
 	});
 	let [lit, diffuse_radiance, subsurface_albedo] = &mut images;
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(program, MESH_DATA), &mut tables.meshes);
-	descriptors.bind_buffer(slot(program, MATERIAL_EVALUATIONS), &mut tables.evaluations);
-	descriptors.bind_buffer(slot(program, MATERIAL_OFFSET_SCRATCH), material_offset_scratch);
-	descriptors.bind_buffer(slot(program, PIXEL_MAPPING), &mut pixel_mapping);
-	descriptors.bind_image(slot(program, INSTANCE_INDEX), instance_indices);
-	descriptors.bind_image(slot(program, LIT), lit);
-	descriptors.bind_image(slot(program, DIFFUSE_RADIANCE_HISTORY), diffuse_radiance);
-	descriptors.bind_image(slot(program, SUBSURFACE_ALBEDO), subsurface_albedo);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
+	descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
+	descriptors.bind_buffer(MATERIAL_OFFSET_SCRATCH, material_offset_scratch);
+	descriptors.bind_buffer(PIXEL_MAPPING, &mut pixel_mapping);
+	descriptors.bind_image(INSTANCE_INDEX, instance_indices);
+	descriptors.bind_image(LIT, lit);
+	descriptors.bind_image(DIFFUSE_RADIANCE_HISTORY, diffuse_radiance);
+	descriptors.bind_image(SUBSURFACE_ALBEDO, subsurface_albedo);
 	descriptors.bind_push_constant(&mut push_constant);
 	run_workgroup_containing::<PIXEL_MAPPING_WORKGROUP_SIZE>(program, descriptors, PIXEL_MAPPING_WORKGROUP_WIDTH, [0, 0]);
 	(pixel_mapping, images)
@@ -1896,14 +1855,14 @@ fn mesh_materials_in_evaluations(
 	materials: impl IntoIterator<Item = u32>,
 	evaluation: impl Fn(u32) -> u32,
 ) -> PrepassTables {
-	let mut meshes = array_buffer(program, slot(program, MESH_DATA), FIXTURE_TABLE_LENGTH);
-	let mut evaluations = buffer(program, slot(program, MATERIAL_EVALUATIONS));
+	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
+	let mut evaluations = program.buffer(MATERIAL_EVALUATIONS);
 	for (mesh_index, material_index) in materials.into_iter().enumerate() {
 		meshes
-			.write_array_member(mesh_index, "material", Value::U32(material_index))
+			.write(Place::from(mesh_index).member("material"), Value::U32(material_index))
 			.expect("VM mesh");
 		evaluations
-			.write_array_element(material_index as usize, Value::U32(evaluation(material_index)))
+			.write(material_index as usize, Value::U32(evaluation(material_index)))
 			.expect("VM material evaluation");
 	}
 	PrepassTables { meshes, evaluations }
@@ -1926,14 +1885,14 @@ fn run_material_offset(
 	program: &ExecutableProgram,
 	material_counts: &mut besl::vm::Buffer,
 ) -> (besl::vm::Buffer, besl::vm::Buffer, besl::vm::Buffer) {
-	let mut offsets = buffer(program, slot(program, MATERIAL_OFFSET));
-	let mut scratch = buffer(program, slot(program, MATERIAL_OFFSET_SCRATCH));
-	let mut dispatches = buffer(program, slot(program, MATERIAL_DISPATCH));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(program, MATERIAL_COUNT), material_counts);
-	descriptors.bind_buffer(slot(program, MATERIAL_OFFSET), &mut offsets);
-	descriptors.bind_buffer(slot(program, MATERIAL_OFFSET_SCRATCH), &mut scratch);
-	descriptors.bind_buffer(slot(program, MATERIAL_DISPATCH), &mut dispatches);
+	let mut offsets = program.buffer(MATERIAL_OFFSET);
+	let mut scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
+	let mut dispatches = program.buffer(MATERIAL_DISPATCH);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(MATERIAL_COUNT, material_counts);
+	descriptors.bind_buffer(MATERIAL_OFFSET, &mut offsets);
+	descriptors.bind_buffer(MATERIAL_OFFSET_SCRATCH, &mut scratch);
+	descriptors.bind_buffer(MATERIAL_DISPATCH, &mut dispatches);
 	run_workgroup_containing::<256>(program, descriptors, 256, [0, 0]);
 	(offsets, scratch, dispatches)
 }
@@ -1944,10 +1903,10 @@ fn run_material_offset(
 fn material_offset_scans_every_material_count() {
 	let program = asset!("material-offset.besl");
 	let count = |material: usize| (material * 37 % 300) as u32;
-	let mut material_counts = buffer(&program, slot(&program, MATERIAL_COUNT));
+	let mut material_counts = program.buffer(MATERIAL_COUNT);
 	for material in 0..super::layout::MAX_MATERIALS {
 		material_counts
-			.write_array_element(material, Value::U32(count(material)))
+			.write(material, Value::U32(count(material)))
 			.expect("material count");
 	}
 
@@ -2063,7 +2022,7 @@ fn materials_sharing_an_evaluation_slot_share_one_pixel_list() {
 fn pixel_mapping_load_fast_path_preserves_coherent_tile_mappings() {
 	let program = asset!("pixel-mapping.besl");
 	let mut tables = mesh_materials(&program, [7]);
-	let mut material_offset_scratch = buffer(&program, slot(&program, MATERIAL_OFFSET_SCRATCH));
+	let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
 	let mut instance_indices = instance_texture(PIXEL_MAPPING_WORKGROUP_WIDTH, |_| 0);
 
 	let (pixel_mapping, _) = run_pixel_mapping(
@@ -2108,7 +2067,7 @@ fn pixel_mapping_zeroes_uncovered_pixels_in_the_opaque_phase_only() {
 	let instances = [0, u32::MAX, u32::MAX, u32::MAX];
 
 	for (phase, uncovered_light) in [(0, [0.0; 4]), (1, STALE_LIGHT)] {
-		let mut material_offset_scratch = buffer(&program, slot(&program, MATERIAL_OFFSET_SCRATCH));
+		let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
 		let mut instance_indices = instance_texture(2, |texel| instances[texel]);
 
 		let (_, images) = run_pixel_mapping(
@@ -2122,12 +2081,12 @@ fn pixel_mapping_zeroes_uncovered_pixels_in_the_opaque_phase_only() {
 
 		for image in &images {
 			assert_eq!(
-				read_vec4f(image, [0, 0]),
+				rgba(image, [0, 0]),
 				STALE_LIGHT,
 				"Phase {phase} touched the covered pixel, which material evaluation writes."
 			);
 			for coord in [[1, 0], [0, 1], [1, 1]] {
-				assert_eq!(read_vec4f(image, coord), uncovered_light, "Phase {phase} at {coord:?}.");
+				assert_eq!(rgba(image, coord), uncovered_light, "Phase {phase} at {coord:?}.");
 			}
 		}
 	}
@@ -2138,10 +2097,10 @@ fn pixel_mapping_zeroes_uncovered_pixels_in_the_opaque_phase_only() {
 fn pixel_mapping_tile_reservation_preserves_overflowed_materials() {
 	let program = asset!("pixel-mapping.besl");
 	let mut tables = mesh_materials(&program, 0..33);
-	let mut material_offset_scratch = buffer(&program, slot(&program, MATERIAL_OFFSET_SCRATCH));
+	let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
 	for material_index in 0..33 {
 		material_offset_scratch
-			.write_array_element(material_index, Value::U32(material_index as u32))
+			.write(material_index, Value::U32(material_index as u32))
 			.expect("material mapping offset");
 	}
 	let mut instance_indices = instance_texture(
@@ -2185,10 +2144,10 @@ fn pixel_mapping_maps_shared_and_overflowed_materials_exactly_once() {
 	const RANGE: usize = 16;
 	let program = asset!("pixel-mapping.besl");
 	let mut tables = mesh_materials(&program, 0..MATERIALS as u32);
-	let mut material_offset_scratch = buffer(&program, slot(&program, MATERIAL_OFFSET_SCRATCH));
+	let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
 	for material_index in 0..MATERIALS {
 		material_offset_scratch
-			.write_array_element(material_index, Value::U32((material_index * RANGE) as u32))
+			.write(material_index, Value::U32((material_index * RANGE) as u32))
 			.expect("material mapping offset");
 	}
 	// Horizontal pairs of texels share a material, so one subgroup ranks several pixels of most materials.
@@ -2270,7 +2229,7 @@ pub(super) const GTAO_DEPTH_OFFSET: f32 = GTAO_NEAR / (GTAO_FAR - GTAO_NEAR);
 
 /// Creates compact camera data for one square GTAO shader fixture.
 fn half_resolution_view_data(program: &ExecutableProgram, width: u32, height: u32) -> besl::vm::Buffer {
-	screen_view_buffer(program, slot(program, HALF_RESOLUTION_VIEW), width, height)
+	screen_view_buffer(program, HALF_RESOLUTION_VIEW, width, height)
 }
 
 /// Returns the pixel-to-ray scale in xy and offset in zw of a `width` by `height` image seen through the fixture
@@ -2303,9 +2262,9 @@ fn fixture_screen_view(width: u32, height: u32) -> super::render_pass::ScreenVie
 
 /// Creates the screen-view constants of a `width` by `height` image seen through the fixture projection, for the
 /// `ScreenView` binding at `slot`.
-fn screen_view_buffer(program: &ExecutableProgram, slot: ResourceSlot, width: u32, height: u32) -> besl::vm::Buffer {
+fn screen_view_buffer(program: &ExecutableProgram, descriptor: &str, width: u32, height: u32) -> besl::vm::Buffer {
 	let constants = fixture_screen_view(width, height);
-	let mut view = buffer(program, slot);
+	let mut view = program.buffer(descriptor);
 	for (member, value) in [
 		("pixel_to_ray_mul", Value::Vec2F(constants.pixel_to_ray_mul)),
 		("pixel_to_ray_add", Value::Vec2F(constants.pixel_to_ray_add)),
@@ -2374,7 +2333,7 @@ fn run_gtao(
 	(radius, samples_per_ray, radial_rays): (f32, u32, u32),
 ) -> AmbientOcclusionOutput {
 	let mut view = half_resolution_view_data(program, width, height);
-	let mut parameters = buffer(program, slot(program, GTAO_PARAMETERS));
+	let mut parameters = program.buffer(GTAO_PARAMETERS);
 	for (member, value) in [
 		("radius", Value::F32(radius)),
 		("samples_per_ray", Value::U32(samples_per_ray)),
@@ -2382,20 +2341,24 @@ fn run_gtao(
 	] {
 		parameters.write(member, value).expect("GTAO runtime parameters");
 	}
-	let mut depth_pyramid = texture_2d(width, height, levels[0]);
+	let mut depth_pyramid = Texture::from_texels(width, height, levels[0]);
 	for (divisor, texels) in [(2, levels[1]), (4, levels[2])] {
-		depth_pyramid.add_mip(texture_2d((width / divisor).max(1), (height / divisor).max(1), texels));
+		depth_pyramid.add_mip(Texture::from_texels(
+			(width / divisor).max(1),
+			(height / divisor).max(1),
+			texels,
+		));
 	}
 	let mut output = empty_image(width, height);
 	let mut bent_normal = empty_image(width, height);
 	let mut blue_noise = blue_noise_texture();
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(program, HALF_RESOLUTION_VIEW), &mut view);
-	descriptors.bind_buffer(slot(program, GTAO_PARAMETERS), &mut parameters);
-	descriptors.bind_texture(slot(program, "depth_pyramid"), &mut depth_pyramid);
-	descriptors.bind_image(slot(program, "ao_output"), &mut output);
-	descriptors.bind_image(slot(program, "bent_normal_output"), &mut bent_normal);
-	descriptors.bind_texture(slot(program, "blue_noise"), &mut blue_noise);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
+	descriptors.bind_buffer(GTAO_PARAMETERS, &mut parameters);
+	descriptors.bind_texture("depth_pyramid", &mut depth_pyramid);
+	descriptors.bind_image("ao_output", &mut output);
+	descriptors.bind_image("bent_normal_output", &mut bent_normal);
+	descriptors.bind_texture("blue_noise", &mut blue_noise);
 	run_workgroup_containing::<GTAO_WORKGROUP_SIZE>(program, descriptors, GTAO_WORKGROUP_WIDTH, coordinate);
 	AmbientOcclusionOutput {
 		ao: rgba(&output, coordinate),
@@ -2531,21 +2494,21 @@ fn run_gtao_depth_pyramid(program: &ExecutableProgram, source: &mut Texture, wid
 	];
 	let mut view = half_resolution_view_data(program, width, height);
 	// Without a cascade fit, the pass leaves the bounds alone.
-	let mut bounds = buffer(program, slot(program, RECEIVER_BOUNDS));
-	let mut fit = buffer(program, slot(program, RECEIVER_FIT));
-	let mut push_constant = push_constant_buffer(program);
+	let mut bounds = program.buffer(RECEIVER_BOUNDS);
+	let mut fit = program.buffer(RECEIVER_FIT);
+	let mut push_constant = program.push_constant_buffer();
 	push_constant
 		.write("fitted_suns", Value::U32(0))
 		.expect("depth pyramid push constant");
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(program, HALF_RESOLUTION_VIEW), &mut view);
-	descriptors.bind_texture(slot(program, "source_depth"), source);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
+	descriptors.bind_texture("source_depth", source);
 	let [reduced_1, reduced_2, reduced_3] = &mut reduced;
-	descriptors.bind_image(slot(program, "reduced_depth_1"), reduced_1);
-	descriptors.bind_image(slot(program, "reduced_depth_2"), reduced_2);
-	descriptors.bind_image(slot(program, "reduced_depth_3"), reduced_3);
-	descriptors.bind_buffer(slot(program, RECEIVER_BOUNDS), &mut bounds);
-	descriptors.bind_buffer(slot(program, RECEIVER_FIT), &mut fit);
+	descriptors.bind_image("reduced_depth_1", reduced_1);
+	descriptors.bind_image("reduced_depth_2", reduced_2);
+	descriptors.bind_image("reduced_depth_3", reduced_3);
+	descriptors.bind_buffer(RECEIVER_BOUNDS, &mut bounds);
+	descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
 	descriptors.bind_push_constant(&mut push_constant);
 	run_workgroup_containing::<DEPTH_PYRAMID_WORKGROUP_SIZE>(program, descriptors, DEPTH_PYRAMID_WORKGROUP_WIDTH, [0, 0]);
 	reduced
@@ -2557,7 +2520,7 @@ fn run_gtao_depth_pyramid(program: &ExecutableProgram, source: &mut Texture, wid
 fn gtao_depth_pyramid_reduces_odd_extents_to_nearest_linear_depth() {
 	let program = asset!("depth-pyramid.besl");
 	let texels = [0.0, 0.2, 0.3, 0.4, 0.9, 0.5, 0.6, 0.7, 0.8].map(|depth| [depth, 0.0, 0.0, 1.0]);
-	let mut source = texture_2d(3, 3, &texels);
+	let mut source = Texture::from_texels(3, 3, &texels);
 
 	let reduced = run_gtao_depth_pyramid(&program, &mut source, 3, 3);
 
@@ -2569,7 +2532,7 @@ fn gtao_depth_pyramid_reduces_odd_extents_to_nearest_linear_depth() {
 		let texels: Vec<_> = (0..81)
 			.map(|index| [if [index % 9, index / 9][edge] == 8 { 0.9 } else { 0.1 }, 0.0, 0.0, 1.0])
 			.collect();
-		let reduced = run_gtao_depth_pyramid(&program, &mut texture_2d(9, 9, &texels), 9, 9);
+		let reduced = run_gtao_depth_pyramid(&program, &mut Texture::from_texels(9, 9, &texels), 9, 9);
 		assert_rgba_close(rgba(&reduced[0], [3, 3]), nearest, 0.00001);
 	}
 }
@@ -2592,7 +2555,7 @@ fn gtao_depth_pyramid_reduces_two_tiles_without_cross_tile_leakage() {
 			source_texels.push([depth, 0.0, 0.0, 1.0]);
 		}
 	}
-	let mut source = texture_2d(16, 8, &source_texels);
+	let mut source = Texture::from_texels(16, 8, &source_texels);
 
 	let [reduced_1, reduced_2, reduced_3] = run_gtao_depth_pyramid(&program, &mut source, 16, 8);
 
@@ -2657,10 +2620,10 @@ fn directional_shadow_depth_pyramid_combines_each_cells_four_blocks_in_every_cas
 	let mut reduced_min_depth = empty_image(cells_wide, cells_tall * layer_count);
 	for layer in 0..layer_count {
 		for workgroup_x in [0, PYRAMID_WORKGROUP_WIDTH] {
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&program, "source_depth"), &mut source);
-			descriptors.bind_image(slot(&program, "reduced_max_depth"), &mut reduced);
-			descriptors.bind_image(slot(&program, "reduced_min_depth"), &mut reduced_min_depth);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("source_depth", &mut source);
+			descriptors.bind_image("reduced_max_depth", &mut reduced);
+			descriptors.bind_image("reduced_min_depth", &mut reduced_min_depth);
 			run_workgroup_containing::<PYRAMID_WORKGROUP_SIZE>(
 				&program,
 				descriptors,
@@ -2696,15 +2659,15 @@ fn directional_shadow_depth_pyramid_level_reduces_each_2x2_block_of_both_pyramid
 	let cells = (0..width * height)
 		.map(|index| [depth(index % width, index / width), 0.0, 0.0, 1.0])
 		.collect::<Vec<_>>();
-	let mut source_max_depth = texture_2d(width, height, &cells);
-	let mut source_min_depth = texture_2d(width, height, &cells);
+	let mut source_max_depth = Texture::from_texels(width, height, &cells);
+	let mut source_min_depth = Texture::from_texels(width, height, &cells);
 	let mut reduced_max_depth = empty_image(width / 2, height / 2);
 	let mut reduced_min_depth = empty_image(width / 2, height / 2);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_image(slot(&program, "source_max_depth"), &mut source_max_depth);
-	descriptors.bind_image(slot(&program, "source_min_depth"), &mut source_min_depth);
-	descriptors.bind_image(slot(&program, "level_max_depth"), &mut reduced_max_depth);
-	descriptors.bind_image(slot(&program, "level_min_depth"), &mut reduced_min_depth);
+	let mut descriptors = program.bindings();
+	descriptors.bind_image("source_max_depth", &mut source_max_depth);
+	descriptors.bind_image("source_min_depth", &mut source_min_depth);
+	descriptors.bind_image("level_max_depth", &mut reduced_max_depth);
+	descriptors.bind_image("level_min_depth", &mut reduced_min_depth);
 	run_workgroup_containing::<64>(&program, descriptors, 8, [0, 0]);
 	for y in 0..height / 2 {
 		for x in 0..width / 2 {
@@ -2764,7 +2727,11 @@ fn gtao_floor_has_no_scale_dependent_normal_seam() {
 
 /// Runs GTAO at `coordinate` over a 64 by 64 image of positive linear depths, with the pyramid's coarser levels reduced
 /// from it, a radius of one world unit, 4 samples per ray, and 6 rays.
-fn run_gtao_linear_fixture(program: &ExecutableProgram, linear_depth: &[[f32; 4]], coordinate: [u32; 2]) -> AmbientOcclusionOutput {
+fn run_gtao_linear_fixture(
+	program: &ExecutableProgram,
+	linear_depth: &[[f32; 4]],
+	coordinate: [u32; 2],
+) -> AmbientOcclusionOutput {
 	const EXTENT: u32 = 64;
 	let (linear_depth_1, width_1, height_1) = reduce_nearest_nonzero_depth(linear_depth, EXTENT, EXTENT);
 	let (linear_depth_2, ..) = reduce_nearest_nonzero_depth(&linear_depth_1, width_1, height_1);
@@ -2834,17 +2801,17 @@ fn run_ambient_occlusion_blur_fixture(
 	bent_normal_texels: &[[f32; 4]],
 	coordinate: [u32; 2],
 ) -> AmbientOcclusionOutput {
-	let mut depth = texture_2d(width, height, depth_texels);
-	let mut ao = texture_2d(width, height, ao_texels);
-	let mut bent_normal = texture_2d(width, height, bent_normal_texels);
+	let mut depth = Texture::from_texels(width, height, depth_texels);
+	let mut ao = Texture::from_texels(width, height, ao_texels);
+	let mut bent_normal = Texture::from_texels(width, height, bent_normal_texels);
 	let mut output = empty_image(width, height);
 	let mut bent_normal_output = empty_image(width, height);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_texture(slot(program, "linear_depth"), &mut depth);
-	descriptors.bind_texture(slot(program, "ao_source"), &mut ao);
-	descriptors.bind_image(slot(program, "ao_output"), &mut output);
-	descriptors.bind_texture(slot(program, "bent_normal_source"), &mut bent_normal);
-	descriptors.bind_image(slot(program, "bent_normal_output"), &mut bent_normal_output);
+	let mut descriptors = program.bindings();
+	descriptors.bind_texture("linear_depth", &mut depth);
+	descriptors.bind_texture("ao_source", &mut ao);
+	descriptors.bind_image("ao_output", &mut output);
+	descriptors.bind_texture("bent_normal_source", &mut bent_normal);
+	descriptors.bind_image("bent_normal_output", &mut bent_normal_output);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, coordinate);
 	AmbientOcclusionOutput {
 		ao: rgba(&output, coordinate),
@@ -2866,16 +2833,16 @@ fn run_ambient_occlusion_upscale_fixture(
 	coordinate: [u32; 2],
 ) -> [f32; 4] {
 	let mut view = half_resolution_view_data(program, low_extent[0], low_extent[1]);
-	let mut device_depth = texture_2d(full_extent[0], full_extent[1], device_depth_texels);
-	let mut linear_depth = texture_2d(low_extent[0], low_extent[1], linear_depth_texels);
-	let mut ao = texture_2d(low_extent[0], low_extent[1], ao_texels);
+	let mut device_depth = Texture::from_texels(full_extent[0], full_extent[1], device_depth_texels);
+	let mut linear_depth = Texture::from_texels(low_extent[0], low_extent[1], linear_depth_texels);
+	let mut ao = Texture::from_texels(low_extent[0], low_extent[1], ao_texels);
 	let mut output = empty_image(full_extent[0], full_extent[1]);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(program, HALF_RESOLUTION_VIEW), &mut view);
-	descriptors.bind_texture(slot(program, "visibility_depth"), &mut device_depth);
-	descriptors.bind_texture(slot(program, "ao_source"), &mut ao);
-	descriptors.bind_image(slot(program, "ao_output"), &mut output);
-	descriptors.bind_texture(slot(program, "low_resolution_depth"), &mut linear_depth);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
+	descriptors.bind_texture("visibility_depth", &mut device_depth);
+	descriptors.bind_texture("ao_source", &mut ao);
+	descriptors.bind_image("ao_output", &mut output);
+	descriptors.bind_texture("low_resolution_depth", &mut linear_depth);
 	let quad = [coordinate[0] / 2, coordinate[1] / 2];
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, quad);
 	rgba(&output, coordinate)
@@ -2908,35 +2875,34 @@ fn run_screen_query(name: &str, instance: impl Fn(usize) -> u32, points: &[[u32;
 		"screen-query" => asset!("screen-query.besl"),
 		_ => asset!("screen-query-blended.besl"),
 	};
-	let mut point_buffer = buffer(&program, slot(&program, "points"));
+	let mut point_buffer = program.buffer("points");
 	for index in 0..16 {
 		let point = points.get(index).copied().unwrap_or([u32::MAX; 2]);
-		point_buffer
-			.write_array_element(index, Value::Vec2U(point))
-			.expect("screen query point");
+		point_buffer.write(index, Value::Vec2U(point)).expect("screen query point");
 	}
-	let mut instances = buffer(&program, slot(&program, "instances"));
+	let mut instances = program.buffer("instances");
 	for (index, value) in previous.into_iter().enumerate() {
-		instances
-			.write_array_element(index, Value::U32(value))
-			.expect("previous instance");
+		instances.write(index, Value::U32(value)).expect("previous instance");
 	}
 	let mut texture = instance_texture(4, instance);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "points"), &mut point_buffer);
-	descriptors.bind_buffer(slot(&program, "instances"), &mut instances);
-	descriptors.bind_image(slot(&program, INSTANCE_INDEX), &mut texture);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("points", &mut point_buffer);
+	descriptors.bind_buffer("instances", &mut instances);
+	descriptors.bind_image(INSTANCE_INDEX, &mut texture);
 	for lane in 0..16 {
 		program
-			.run_main_with_config(&mut descriptors, &lane_config(lane))
+			.run_lane(
+				&mut descriptors,
+				&config(),
+				Lane {
+					thread_idx: lane,
+					..Lane::default()
+				},
+			)
 			.expect("screen query lane");
 	}
-	drop(descriptors);
 	(0..16)
-		.map(|index| match instances.read_array_element(index).expect("instance") {
-			Value::U32(value) => value,
-			value => panic!("Expected a u32 instance, found {value:?}"),
-		})
+		.map(|index| instances.read_as::<u32>(index).expect("instance"))
 		.collect()
 }
 
@@ -2984,20 +2950,19 @@ fn backdrop_copies_light_and_linearizes_depth() {
 	];
 
 	let mut view = half_resolution_view_data(&program, 2, 1);
-	let mut source_lit = texture_2d(2, 1, &lit);
-	let mut source_depth = texture_2d(2, 1, &depth);
+	let mut source_lit = Texture::from_texels(2, 1, &lit);
+	let mut source_depth = Texture::from_texels(2, 1, &depth);
 	let mut color = empty_image(2, 1);
 	let mut linear_depth = empty_image(2, 1);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, HALF_RESOLUTION_VIEW), &mut view);
-	descriptors.bind_texture(slot(&program, "source_lit"), &mut source_lit);
-	descriptors.bind_texture(slot(&program, "source_depth"), &mut source_depth);
-	descriptors.bind_image(slot(&program, "color"), &mut color);
-	descriptors.bind_image(slot(&program, "depth"), &mut linear_depth);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
+	descriptors.bind_texture("source_lit", &mut source_lit);
+	descriptors.bind_texture("source_depth", &mut source_depth);
+	descriptors.bind_image("color", &mut color);
+	descriptors.bind_image("depth", &mut linear_depth);
 	for pixel in [[0, 0], [1, 0]] {
 		run_at(&program, &mut descriptors, pixel);
 	}
-	drop(descriptors);
 
 	for x in 0..2 {
 		assert_rgba_close(rgba(&color, [x, 0]), lit[x as usize], 0.00001);
@@ -3047,8 +3012,10 @@ fn ambient_occlusion_upscale_is_depth_aware_and_preserves_uniform_ao() {
 		]
 	});
 	let ao: [[f32; 4]; 16] = std::array::from_fn(|index| [if index % 4 < 2 { 0.2 } else { 0.8 }, 0.0, 0.0, 1.0]);
-	let left = run_ambient_occlusion_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [3, 3]);
-	let right = run_ambient_occlusion_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [4, 3]);
+	let left =
+		run_ambient_occlusion_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [3, 3]);
+	let right =
+		run_ambient_occlusion_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [4, 3]);
 	assert!(
 		left[0] < 0.3 && right[0] > 0.7,
 		"Expected reconstruction to preserve the AO edge, found left={left:?} and right={right:?}. The most likely cause is missing low-resolution depth rejection."
@@ -3070,7 +3037,7 @@ pub(super) fn ssgi_projection() -> maths_rs::Mat4f {
 
 /// Creates SSGI per-frame parameters. `previous_clip` is `None` when the frame has no usable history.
 fn ssgi_parameters(program: &ExecutableProgram, previous_clip: Option<maths_rs::Mat4f>, frame_index: u32) -> besl::vm::Buffer {
-	let mut parameters = buffer(program, slot(program, SSGI_PARAMETERS));
+	let mut parameters = program.buffer(SSGI_PARAMETERS);
 	for (member, value) in [
 		(
 			"current_view_to_previous_clip",
@@ -3100,7 +3067,7 @@ fn blue_noise_texture() -> Texture {
 		.chunks_exact(2)
 		.map(|texel| [texel[0] as f32 / 255.0, texel[1] as f32 / 255.0, 0.0, 1.0])
 		.collect();
-	texture_2d(BLUE_NOISE_SIDE, BLUE_NOISE_SIDE * BLUE_NOISE_SLICES, &texels)
+	Texture::from_texels(BLUE_NOISE_SIDE, BLUE_NOISE_SIDE * BLUE_NOISE_SLICES, &texels)
 }
 
 /// Returns the view-space ray `(x / z, y / z)` through the center of pixel `(x, y)` of a square fixture image
@@ -3165,14 +3132,14 @@ fn run_ssgi_trace_outputs(
 	pixels: &[[u32; 2]],
 	history_exposure_ratio: f32,
 ) -> Vec<([f32; 4], [f32; 4])> {
-	let mut view = screen_view_buffer(program, slot(program, SCREEN_VIEW), extent, extent);
+	let mut view = screen_view_buffer(program, SCREEN_VIEW, extent, extent);
 	// A static camera reprojects through the unchanged projection.
 	let mut parameters = ssgi_parameters(program, history.then(ssgi_projection), frame_index);
 	parameters
 		.write("history_exposure_ratio", Value::F32(history_exposure_ratio))
 		.unwrap();
-	let mut depth_pyramid = texture_2d(extent, extent, depth);
-	let mut previous_lit = texture_2d(extent * 2, extent * 2, radiance);
+	let mut depth_pyramid = Texture::from_texels(extent, extent, depth);
+	let mut previous_lit = Texture::from_texels(extent * 2, extent * 2, radiance);
 	let mut blue_noise = blue_noise_texture();
 	let mut output = empty_image(extent, extent);
 	let mut normals = empty_image(extent, extent);
@@ -3183,14 +3150,14 @@ fn run_ssgi_trace_outputs(
 	workgroups.sort_unstable();
 	workgroups.dedup();
 	for workgroup_base in workgroups {
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(program, SCREEN_VIEW), &mut view);
-		descriptors.bind_buffer(slot(program, SSGI_PARAMETERS), &mut parameters);
-		descriptors.bind_texture(slot(program, "depth_pyramid"), &mut depth_pyramid);
-		descriptors.bind_image(slot(program, "raw_output"), &mut output);
-		descriptors.bind_texture(slot(program, "previous_radiance_map"), &mut previous_lit);
-		descriptors.bind_image(slot(program, "normal_output"), &mut normals);
-		descriptors.bind_texture(slot(program, "blue_noise"), &mut blue_noise);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer(SCREEN_VIEW, &mut view);
+		descriptors.bind_buffer(SSGI_PARAMETERS, &mut parameters);
+		descriptors.bind_texture("depth_pyramid", &mut depth_pyramid);
+		descriptors.bind_image("raw_output", &mut output);
+		descriptors.bind_texture("previous_radiance_map", &mut previous_lit);
+		descriptors.bind_image("normal_output", &mut normals);
+		descriptors.bind_texture("blue_noise", &mut blue_noise);
 		run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, workgroup_base);
 	}
 	pixels
@@ -3338,7 +3305,7 @@ impl SsgiTemporalFixture {
 		let program = asset!("ssgi-temporal.besl");
 		let extent = self.extent;
 		let texel_count = (extent * extent) as usize;
-		let mut view = screen_view_buffer(&program, slot(&program, SCREEN_VIEW), extent, extent);
+		let mut view = screen_view_buffer(&program, SCREEN_VIEW, extent, extent);
 		let mut parameters = ssgi_parameters(
 			&program,
 			self.history.then(|| ssgi_projection() * self.current_to_previous_view),
@@ -3353,23 +3320,23 @@ impl SsgiTemporalFixture {
 		parameters
 			.write("history_exposure_ratio", Value::F32(self.history_exposure_ratio))
 			.unwrap();
-		let mut depth_pyramid = texture_2d(extent, extent, &self.depth);
-		let mut raw = texture_2d(extent, extent, &self.raw);
+		let mut depth_pyramid = Texture::from_texels(extent, extent, &self.depth);
+		let mut raw = Texture::from_texels(extent, extent, &self.raw);
 		let mut output = empty_image(extent, extent);
-		let mut previous_history = texture_2d(extent, extent, &vec![self.previous_history; texel_count]);
-		let mut previous_depth_pyramid = texture_2d(extent, extent, &self.previous_depth);
-		let mut normals = texture_2d(extent, extent, &self.normals);
-		let mut previous_normals = texture_2d(extent, extent, &self.previous_normals);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&program, SCREEN_VIEW), &mut view);
-		descriptors.bind_buffer(slot(&program, SSGI_PARAMETERS), &mut parameters);
-		descriptors.bind_texture(slot(&program, "depth_pyramid"), &mut depth_pyramid);
-		descriptors.bind_texture(slot(&program, "raw_radiance"), &mut raw);
-		descriptors.bind_image(slot(&program, "history_output"), &mut output);
-		descriptors.bind_texture(slot(&program, "previous_history"), &mut previous_history);
-		descriptors.bind_texture(slot(&program, "previous_depth_pyramid"), &mut previous_depth_pyramid);
-		descriptors.bind_texture(slot(&program, "surface_normals"), &mut normals);
-		descriptors.bind_texture(slot(&program, "previous_surface_normals"), &mut previous_normals);
+		let mut previous_history = Texture::from_texels(extent, extent, &vec![self.previous_history; texel_count]);
+		let mut previous_depth_pyramid = Texture::from_texels(extent, extent, &self.previous_depth);
+		let mut normals = Texture::from_texels(extent, extent, &self.normals);
+		let mut previous_normals = Texture::from_texels(extent, extent, &self.previous_normals);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer(SCREEN_VIEW, &mut view);
+		descriptors.bind_buffer(SSGI_PARAMETERS, &mut parameters);
+		descriptors.bind_texture("depth_pyramid", &mut depth_pyramid);
+		descriptors.bind_texture("raw_radiance", &mut raw);
+		descriptors.bind_image("history_output", &mut output);
+		descriptors.bind_texture("previous_history", &mut previous_history);
+		descriptors.bind_texture("previous_depth_pyramid", &mut previous_depth_pyramid);
+		descriptors.bind_texture("surface_normals", &mut normals);
+		descriptors.bind_texture("previous_surface_normals", &mut previous_normals);
 		run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
 		rgba(&output, pixel)
 	}
@@ -3636,11 +3603,14 @@ fn run_contact_shadow_program(
 	pixel: [u32; 2],
 ) -> [f32; 4] {
 	let extent = CONTACT_SHADOW_EXTENT;
-	let mut parameters = buffer(&program, slot(&program, "contact_shadow_parameters"));
+	let mut parameters = program.buffer("contact_shadow_parameters");
 	for (slot, [x, y, z]) in directions_to_light.iter().copied().enumerate() {
 		let length = (x * x + y * y + z * z).sqrt();
 		parameters
-			.write_indexed("suns", slot, Value::Vec4F([x / length, y / length, z / length, 0.0]))
+			.write(
+				Place::from("suns").at(slot),
+				Value::Vec4F([x / length, y / length, z / length, 0.0]),
+			)
 			.expect("contact shadow parameters");
 	}
 	parameters
@@ -3659,12 +3629,12 @@ fn run_contact_shadow_program(
 		.iter()
 		.map(|texel| [gtao_fixture_device_depth(texel[0]), 0.0, 0.0, 1.0])
 		.collect::<Vec<_>>();
-	let mut depth = texture_2d(extent, extent, &device_depth);
+	let mut depth = Texture::from_texels(extent, extent, &device_depth);
 	let mut output = empty_image(extent, extent);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "contact_shadow_parameters"), &mut parameters);
-	descriptors.bind_texture(slot(&program, "contact_shadow_depth"), &mut depth);
-	descriptors.bind_image(slot(&program, "contact_shadow_output"), &mut output);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("contact_shadow_parameters", &mut parameters);
+	descriptors.bind_texture("contact_shadow_depth", &mut depth);
+	descriptors.bind_image("contact_shadow_output", &mut output);
 	// The trace's lanes share the workgroup's depth tile, so the pixel runs with its whole workgroup.
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
 	rgba(&output, pixel)
@@ -3705,7 +3675,7 @@ fn sun_cascade_view() -> crate::rendering::View {
 /// Returns the directional shadow depth pyramid of `cells` per first-level cell, `width` cells wide, with a mip per level
 /// through the last, each cell reduced by `reduce` from the 2x2 cells under it, as the level pass builds them.
 fn shadow_depth_pyramid(width: u32, cells: &[[f32; 4]], reduce: fn(f32, f32) -> f32) -> Texture {
-	let mut pyramid = texture_2d(width, cells.len() as u32 / width, cells);
+	let mut pyramid = Texture::from_texels(width, cells.len() as u32 / width, cells);
 	let (mut level, mut level_width) = (cells.to_vec(), width);
 	for _ in DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL..DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL {
 		let (next_width, next_height) = (level_width / 2, level.len() as u32 / level_width / 2);
@@ -3721,7 +3691,7 @@ fn shadow_depth_pyramid(width: u32, cells: &[[f32; 4]], reduce: fn(f32, f32) -> 
 				]
 			})
 			.collect::<Vec<_>>();
-		pyramid.add_mip(texture_2d(next_width, next_height, &next));
+		pyramid.add_mip(Texture::from_texels(next_width, next_height, &next));
 		(level, level_width) = (next, next_width);
 	}
 	pyramid
@@ -3784,7 +3754,7 @@ fn sun_shadow_map(suns: u32) -> (Texture, Texture, Texture, Texture) {
 	}
 	(
 		shadow_map,
-		texture_2d(cells, cells * cascades, &pyramid),
+		Texture::from_texels(cells, cells * cascades, &pyramid),
 		shadow_depth_pyramid(cells, &pyramid, f32::max),
 		shadow_depth_pyramid(cells, &minimum_pyramid, f32::min),
 	)
@@ -3877,9 +3847,9 @@ impl SunVisibilityGeometry {
 	/// Builds the floor scene's geometry for `program`. Triangle zero lies on the floor and triangle one on the wall.
 	fn new(program: &ExecutableProgram) -> Self {
 		let extent = CONTACT_SHADOW_EXTENT;
-		let mut meshes = array_buffer(program, slot(program, MESH_DATA), FIXTURE_TABLE_LENGTH);
+		let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
 		meshes
-			.write_array_member(0, "model", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX))
+			.write(Place::from(0).member("model"), Value::Mat4x3F(IDENTITY_AFFINE_MATRIX))
 			.expect("mesh model matrix");
 		let floor_y = -CONTACT_SHADOW_CAMERA_HEIGHT;
 		let vertices = [
@@ -3890,25 +3860,21 @@ impl SunVisibilityGeometry {
 			[1.0, 0.0, CONTACT_SHADOW_WALL_Z],
 			[0.0, 1.0, CONTACT_SHADOW_WALL_Z],
 		];
-		let mut positions = array_buffer(program, slot(program, VERTEX_POSITIONS), vertices.len());
-		let mut vertex_indices = array_buffer(program, slot(program, VERTEX_INDICES), vertices.len());
-		let mut primitive_indices = array_buffer(program, slot(program, PRIMITIVE_INDICES), vertices.len());
+		let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
+		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
+		let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, vertices.len());
 		for (index, vertex) in vertices.into_iter().enumerate() {
-			positions
-				.write_array_element(index, Value::Vec3F(vertex))
-				.expect("scene vertex");
-			vertex_indices
-				.write_array_element(index, Value::U16(index as u16))
-				.expect("vertex index");
+			positions.write(index, Value::Vec3F(vertex)).expect("scene vertex");
+			vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 			primitive_indices
-				.write_array_element(index, Value::U8(index as u8))
+				.write(index, Value::U8(index as u8))
 				.expect("triangle index");
 		}
-		let mut meshlets = array_buffer(program, slot(program, MESHLETS), 1);
+		let mut meshlets = program.array_buffer(MESHLETS, 1);
 		let meshlet = ShaderMeshletData::new(0, 0, [6, 2], [0.0; 4], [0.0; 4], [0.0, 0.0, 1.0], 2.0);
 		write_meshlet(&mut meshlets, 0, meshlet);
 		// The instance draws level zero, whose vertices start at the first.
-		let mesh_levels = array_buffer(program, slot(program, MESH_LEVELS), 1);
+		let mesh_levels = program.array_buffer(MESH_LEVELS, 1);
 		let mut triangle_indices = Texture::new(extent, extent).expect("triangle index fixture");
 		let instance_indices = instance_texture(extent, |_| 0);
 		for y in 0..extent {
@@ -3932,15 +3898,15 @@ impl SunVisibilityGeometry {
 	}
 
 	/// Binds the geometry and the visibility buffer to the resolve's slots.
-	fn bind<'a>(&'a mut self, program: &ExecutableProgram, descriptors: &mut DescriptorBindings<'a>) {
-		descriptors.bind_buffer(slot(program, MESH_DATA), &mut self.meshes);
-		descriptors.bind_buffer(slot(program, MESHLETS), &mut self.meshlets);
-		descriptors.bind_buffer(slot(program, MESH_LEVELS), &mut self.mesh_levels);
-		descriptors.bind_buffer(slot(program, VERTEX_POSITIONS), &mut self.positions);
-		descriptors.bind_buffer(slot(program, VERTEX_INDICES), &mut self.vertex_indices);
-		descriptors.bind_buffer(slot(program, PRIMITIVE_INDICES), &mut self.primitive_indices);
-		descriptors.bind_image(slot(program, "primitive_index"), &mut self.triangle_indices);
-		descriptors.bind_image(slot(program, INSTANCE_INDEX), &mut self.instance_indices);
+	fn bind<'a>(&'a mut self, descriptors: &mut DescriptorBindings<'a>) {
+		descriptors.bind_buffer(MESH_DATA, &mut self.meshes);
+		descriptors.bind_buffer(MESHLETS, &mut self.meshlets);
+		descriptors.bind_buffer(MESH_LEVELS, &mut self.mesh_levels);
+		descriptors.bind_buffer(VERTEX_POSITIONS, &mut self.positions);
+		descriptors.bind_buffer(VERTEX_INDICES, &mut self.vertex_indices);
+		descriptors.bind_buffer(PRIMITIVE_INDICES, &mut self.primitive_indices);
+		descriptors.bind_image("primitive_index", &mut self.triangle_indices);
+		descriptors.bind_image(INSTANCE_INDEX, &mut self.instance_indices);
 	}
 }
 
@@ -4000,27 +3966,27 @@ fn run_sun_visibility_program(
 			empty_image(cells, cells * cascades as u32),
 		)
 	};
-	let mut views = buffer(&program, slot(&program, VIEWS));
+	let mut views = program.buffer(VIEWS);
 	for (member, value) in [
 		("view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 		("inverse_view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 	] {
-		views.write_array_member(0, member, value).expect("camera view");
+		views.write(Place::from(0).member(member), value).expect("camera view");
 	}
 	let cascade = column_major(sun_cascade_view().view_projection());
 	for view_index in 1..=cascades {
 		views
-			.write_array_member(view_index, "view_projection", Value::Mat4F(cascade))
+			.write(Place::from(view_index).member("view_projection"), Value::Mat4F(cascade))
 			.expect("cascade view");
 		views
-			.write_array_member(view_index, "far", Value::F32(GTAO_FAR))
+			.write(Place::from(view_index).member("far"), Value::F32(GTAO_FAR))
 			.expect("cascade far");
 	}
-	let mut parameters = buffer(&program, slot(&program, "sun_visibility_parameters"));
+	let mut parameters = program.buffer("sun_visibility_parameters");
 	let [x, y, z] = [0.0, 1.0, 1.0f32].map(|component| component / 2.0f32.sqrt());
 	for sun in 0..suns {
 		parameters
-			.write_indexed("suns", sun, Value::Vec4F([x, y, z, 0.0]))
+			.write(Place::from("suns").at(sun), Value::Vec4F([x, y, z, 0.0]))
 			.expect("sun visibility parameters");
 	}
 	for (member, value) in [
@@ -4034,27 +4000,21 @@ fn run_sun_visibility_program(
 	] {
 		parameters.write(member, value).expect("sun visibility parameters");
 	}
-	let mut depth = texture_2d(extent, extent, &device_depth);
-	let mut trace = texture_2d(extent, extent, &trace);
+	let mut depth = Texture::from_texels(extent, extent, &device_depth);
+	let mut trace = Texture::from_texels(extent, extent, &trace);
 	let mut output = empty_image(extent, extent);
 	let mut geometry = SunVisibilityGeometry::new(&program);
-	let mut descriptors = DescriptorBindings::new();
-	geometry.bind(&program, &mut descriptors);
-	descriptors.bind_buffer(slot(&program, VIEWS), &mut views);
-	descriptors.bind_texture(slot(&program, "visibility_depth"), &mut depth);
-	descriptors.bind_image(slot(&program, "sun_visibility_output"), &mut output);
-	descriptors.bind_texture(slot(&program, "contact_shadow_trace"), &mut trace);
-	descriptors.bind_buffer(slot(&program, "sun_visibility_parameters"), &mut parameters);
-	descriptors.bind_texture(slot(&program, "directional_shadow_map"), &mut shadow_map);
-	descriptors.bind_texture(
-		slot(&program, "directional_shadow_min_depth_pyramid"),
-		&mut shadow_minimum_pyramid,
-	);
-	descriptors.bind_texture(slot(&program, "directional_shadow_max_depth_pyramid"), &mut shadow_cells);
-	descriptors.bind_texture(
-		slot(&program, "directional_shadow_max_depth_pyramid_reduced"),
-		&mut shadow_maximum_pyramid,
-	);
+	let mut descriptors = program.bindings();
+	geometry.bind(&mut descriptors);
+	descriptors.bind_buffer(VIEWS, &mut views);
+	descriptors.bind_texture("visibility_depth", &mut depth);
+	descriptors.bind_image("sun_visibility_output", &mut output);
+	descriptors.bind_texture("contact_shadow_trace", &mut trace);
+	descriptors.bind_buffer("sun_visibility_parameters", &mut parameters);
+	descriptors.bind_texture("directional_shadow_map", &mut shadow_map);
+	descriptors.bind_texture("directional_shadow_min_depth_pyramid", &mut shadow_minimum_pyramid);
+	descriptors.bind_texture("directional_shadow_max_depth_pyramid", &mut shadow_cells);
+	descriptors.bind_texture("directional_shadow_max_depth_pyramid_reduced", &mut shadow_maximum_pyramid);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
 	rgba(&output, pixel)
 }
@@ -4486,7 +4446,7 @@ fn light_cluster_fixture_light(cone: bool) -> crate::rendering::lights::Lights {
 fn run_light_clusters(lights: &[super::shader_data::LightData], exposure: f32, cluster: u32) -> [u32; 2] {
 	let program = asset!("light-clusters.besl");
 	let parameters = super::shader_data::LightClusterParameters::from(fixture_camera(1.0));
-	let mut cluster_parameters = buffer(&program, slot(&program, "light_cluster_parameters"));
+	let mut cluster_parameters = program.buffer("light_cluster_parameters");
 	for (field, value) in [
 		("view", Value::Mat4x3F(bytemuck::cast(parameters.view))),
 		("edge_slopes", Value::Vec2F(parameters.edge_slopes)),
@@ -4496,14 +4456,17 @@ fn run_light_clusters(lights: &[super::shader_data::LightData], exposure: f32, c
 		cluster_parameters.write(field, value).expect("light cluster parameter");
 	}
 	let mut lighting = light_table(&program, lights, exposure);
-	let mut masks = buffer(&program, slot(&program, "light_cluster_masks"));
-	let configs: [ExecutionConfig; 32] =
-		std::array::from_fn(|lane| lane_config(lane as u32).with_threadgroup_position(cluster));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "lighting_data"), &mut lighting);
-	descriptors.bind_buffer(slot(&program, "light_cluster_parameters"), &mut cluster_parameters);
-	descriptors.bind_buffer(slot(&program, "light_cluster_masks"), &mut masks);
-	run_workgroup(&program, descriptors, &configs);
+	let mut masks = program.buffer("light_cluster_masks");
+	let lanes: [Lane; 32] = std::array::from_fn(|lane| Lane {
+		thread_idx: lane as u32,
+		threadgroup_position: cluster,
+		..Lane::default()
+	});
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("lighting_data", &mut lighting);
+	descriptors.bind_buffer("light_cluster_parameters", &mut cluster_parameters);
+	descriptors.bind_buffer("light_cluster_masks", &mut masks);
+	run_workgroup(&program, descriptors, &lanes);
 	let base = cluster as usize * super::layout::LIGHT_CLUSTER_MASK_WORDS;
 	[read_u32(&masks, base), read_u32(&masks, base + 1)]
 }
@@ -4662,16 +4625,16 @@ fn receiver_fit_scene() -> ReceiverFitScene {
 
 fn receiver_fit_buffer(
 	program: &ExecutableProgram,
-	slot: ResourceSlot,
+	descriptor: &str,
 	data: &super::render_pass::ReceiverFitShaderData,
 ) -> besl::vm::Buffer {
-	let mut fit = buffer(program, slot);
+	let mut fit = program.buffer(descriptor);
 	for (index, row) in data.view_to_cascade_rows.iter().enumerate() {
-		fit.write_indexed("view_to_cascade_rows", index, Value::Vec4F(*row))
+		fit.write(Place::from("view_to_cascade_rows").at(index), Value::Vec4F(*row))
 			.expect("receiver fit rows");
 	}
 	for (index, frame) in data.cascade_frames.iter().enumerate() {
-		fit.write_indexed("cascade_frames", index, Value::Vec4F(*frame))
+		fit.write(Place::from("cascade_frames").at(index), Value::Vec4F(*frame))
 			.expect("receiver fit frames");
 	}
 	for (member, value) in [
@@ -4692,16 +4655,16 @@ fn receiver_fit_buffer(
 fn run_receiver_bounds(scene: &ReceiverFitScene) -> besl::vm::Buffer {
 	let program = asset!("depth-pyramid.besl");
 	let half_extent = RECEIVER_FIT_EXTENT / 2;
-	let mut depth = texture_2d(RECEIVER_FIT_EXTENT, RECEIVER_FIT_EXTENT, &scene.device_depth);
+	let mut depth = Texture::from_texels(RECEIVER_FIT_EXTENT, RECEIVER_FIT_EXTENT, &scene.device_depth);
 	let mut view = half_resolution_view_data(&program, half_extent, half_extent);
 	let mut reduced = [
 		empty_image(half_extent, half_extent),
 		empty_image(half_extent / 2, half_extent / 2),
 		empty_image(half_extent / 4, half_extent / 4),
 	];
-	let mut fit = receiver_fit_buffer(&program, slot(&program, RECEIVER_FIT), &scene.shader_data);
-	let mut bounds = buffer(&program, slot(&program, RECEIVER_BOUNDS));
-	let mut push_constant = push_constant_buffer(&program);
+	let mut fit = receiver_fit_buffer(&program, RECEIVER_FIT, &scene.shader_data);
+	let mut bounds = program.buffer(RECEIVER_BOUNDS);
+	let mut push_constant = program.push_constant_buffer();
 	push_constant
 		.write("fitted_suns", Value::U32(scene.suns.len() as u32))
 		.expect("depth pyramid push constant");
@@ -4712,14 +4675,14 @@ fn run_receiver_bounds(scene: &ReceiverFitScene) -> besl::vm::Buffer {
 			tile / tiles * DEPTH_PYRAMID_WORKGROUP_HEIGHT,
 		];
 		let [reduced_1, reduced_2, reduced_3] = &mut reduced;
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&program, HALF_RESOLUTION_VIEW), &mut view);
-		descriptors.bind_texture(slot(&program, "source_depth"), &mut depth);
-		descriptors.bind_image(slot(&program, "reduced_depth_1"), reduced_1);
-		descriptors.bind_image(slot(&program, "reduced_depth_2"), reduced_2);
-		descriptors.bind_image(slot(&program, "reduced_depth_3"), reduced_3);
-		descriptors.bind_buffer(slot(&program, RECEIVER_BOUNDS), &mut bounds);
-		descriptors.bind_buffer(slot(&program, RECEIVER_FIT), &mut fit);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
+		descriptors.bind_texture("source_depth", &mut depth);
+		descriptors.bind_image("reduced_depth_1", reduced_1);
+		descriptors.bind_image("reduced_depth_2", reduced_2);
+		descriptors.bind_image("reduced_depth_3", reduced_3);
+		descriptors.bind_buffer(RECEIVER_BOUNDS, &mut bounds);
+		descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
 		descriptors.bind_push_constant(&mut push_constant);
 		run_workgroup_containing::<DEPTH_PYRAMID_WORKGROUP_SIZE>(&program, descriptors, DEPTH_PYRAMID_WORKGROUP_WIDTH, base);
 	}
@@ -4737,7 +4700,7 @@ fn run_cascade_fit(
 	size_steps: &mut besl::vm::Buffer,
 	drawn_views: &mut besl::vm::Buffer,
 ) -> besl::vm::Buffer {
-	let mut views = buffer(program, slot(program, VIEWS));
+	let mut views = program.buffer(VIEWS);
 	for (cascade, frame) in scene.suns.iter().flatten().enumerate() {
 		let view = frame.view.view();
 		for (field, value) in [
@@ -4749,25 +4712,27 @@ fn run_cascade_fit(
 			),
 			("far", Value::F32(frame.slice_far)),
 		] {
-			views.write_array_member(1 + cascade, field, value).expect("cascade view");
+			views
+				.write(Place::from(1 + cascade).member(field), value)
+				.expect("cascade view");
 		}
 	}
-	let mut fit = receiver_fit_buffer(program, slot(program, RECEIVER_FIT), shader_data);
+	let mut fit = receiver_fit_buffer(program, RECEIVER_FIT, shader_data);
 	// One workgroup fits each sun, one lane per cascade.
 	for sun in 0..scene.suns.len() as u32 {
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(program, VIEWS), &mut views);
-		descriptors.bind_buffer(slot(program, RECEIVER_BOUNDS), bounds);
-		descriptors.bind_buffer(slot(program, RECEIVER_FIT), &mut fit);
-		descriptors.bind_buffer(slot(program, CASCADE_SIZE_STEPS), size_steps);
-		descriptors.bind_buffer(slot(program, DRAWN_CASCADE_VIEWS), drawn_views);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer(VIEWS, &mut views);
+		descriptors.bind_buffer(RECEIVER_BOUNDS, bounds);
+		descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
+		descriptors.bind_buffer(CASCADE_SIZE_STEPS, size_steps);
+		descriptors.bind_buffer(DRAWN_CASCADE_VIEWS, drawn_views);
 		run_workgroup_containing::<4>(program, descriptors, 4, [4 * sun, 0]);
 	}
 	views
 }
 
 fn read_matrix(views: &besl::vm::Buffer, view_index: usize, field: &str) -> Vec<f32> {
-	match views.read_array_member(view_index, field).expect("fitted view") {
+	match views.read(Place::from(view_index).member(field)).expect("fitted view") {
 		Value::Mat4F(matrix) => matrix.to_vec(),
 		Value::Mat4x3F(matrix) => matrix.to_vec(),
 		value => panic!("Unexpected view matrix value: {value:?}."),
@@ -4796,8 +4761,8 @@ fn cascades_fit_the_receivers_the_camera_sees_in_the_besl_vm() {
 	let scene = receiver_fit_scene();
 	let mut bounds = run_receiver_bounds(&scene);
 	let program = asset!("directional-shadow-cascade-fit.besl");
-	let mut size_steps = buffer(&program, slot(&program, CASCADE_SIZE_STEPS));
-	let mut drawn_views = buffer(&program, slot(&program, DRAWN_CASCADE_VIEWS));
+	let mut size_steps = program.buffer(CASCADE_SIZE_STEPS);
+	let mut drawn_views = program.buffer(DRAWN_CASCADE_VIEWS);
 	let views = run_cascade_fit(
 		&program,
 		&scene,
@@ -4811,7 +4776,7 @@ fn cascades_fit_the_receivers_the_camera_sees_in_the_besl_vm() {
 	// The fit resets the bounds it read, so the next frame's depth pyramid pass merges into empty boxes.
 	for bound in 0..24 * scene.suns.len() {
 		assert_eq!(
-			bounds.read_array_element(bound).expect("receiver bound"),
+			bounds.read(bound).expect("receiver bound"),
 			Value::U32(0),
 			"Bound {bound} was not reset after the fit. The most likely cause is that the fit skipped the store."
 		);
@@ -4902,8 +4867,8 @@ fn cascades_fit_the_receivers_the_camera_sees_in_the_besl_vm() {
 fn cascades_that_do_not_draw_keep_their_drawn_view_in_the_besl_vm() {
 	let scene = receiver_fit_scene();
 	let program = asset!("directional-shadow-cascade-fit.besl");
-	let mut size_steps = buffer(&program, slot(&program, CASCADE_SIZE_STEPS));
-	let mut drawn_views = buffer(&program, slot(&program, DRAWN_CASCADE_VIEWS));
+	let mut size_steps = program.buffer(CASCADE_SIZE_STEPS);
+	let mut drawn_views = program.buffer(DRAWN_CASCADE_VIEWS);
 
 	// The first frame draws every cascade from the receivers the camera sees.
 	let drawn = run_cascade_fit(
@@ -4922,7 +4887,7 @@ fn cascades_that_do_not_draw_keep_their_drawn_view_in_the_besl_vm() {
 	};
 	let mut bounds = box_bounds(&program, 0.25);
 	for first in [6, 12] {
-		bounds.write_array_element(first, Value::U32(1)).expect("receiver bounds");
+		bounds.write(first, Value::U32(1)).expect("receiver bounds");
 	}
 	let views = run_cascade_fit(&program, &scene, &masks, &mut bounds, &mut size_steps, &mut drawn_views);
 
@@ -4947,7 +4912,7 @@ fn cascades_that_do_not_draw_keep_their_drawn_view_in_the_besl_vm() {
 	);
 	for bound in 6..18 {
 		assert_eq!(
-			bounds.read_array_element(bound).expect("receiver bound"),
+			bounds.read(bound).expect("receiver bound"),
 			Value::U32(0),
 			"Bound {bound} of a cascade that doesn't draw was not dropped."
 		);
@@ -4960,7 +4925,7 @@ fn box_bounds(program: &ExecutableProgram, half_size: f32) -> besl::vm::Buffer {
 	const OFFSET: f32 = 8_388_608.0;
 	let lower = |coordinate: f32| 16_777_216 - ((coordinate * STEPS_PER_UNIT).floor() + OFFSET) as u32;
 	let upper = |coordinate: f32| ((coordinate * STEPS_PER_UNIT).ceil() + OFFSET) as u32;
-	let mut bounds = buffer(program, slot(program, RECEIVER_BOUNDS));
+	let mut bounds = program.buffer(RECEIVER_BOUNDS);
 	for (index, code) in [
 		lower(-half_size),
 		lower(-half_size),
@@ -4972,7 +4937,7 @@ fn box_bounds(program: &ExecutableProgram, half_size: f32) -> besl::vm::Buffer {
 	.into_iter()
 	.enumerate()
 	{
-		bounds.write_array_element(index, Value::U32(code)).expect("receiver bounds");
+		bounds.write(index, Value::U32(code)).expect("receiver bounds");
 	}
 	bounds
 }
@@ -4983,8 +4948,8 @@ fn box_bounds(program: &ExecutableProgram, half_size: f32) -> besl::vm::Buffer {
 fn cascade_fit_shrinks_only_by_two_size_steps_in_the_besl_vm() {
 	let scene = receiver_fit_scene();
 	let program = asset!("directional-shadow-cascade-fit.besl");
-	let mut size_steps = buffer(&program, slot(&program, CASCADE_SIZE_STEPS));
-	let mut drawn_views = buffer(&program, slot(&program, DRAWN_CASCADE_VIEWS));
+	let mut size_steps = program.buffer(CASCADE_SIZE_STEPS);
+	let mut drawn_views = program.buffer(DRAWN_CASCADE_VIEWS);
 	let mut fit = |half_size: f32| {
 		let mut bounds = box_bounds(&program, half_size);
 		let views = run_cascade_fit(
@@ -5073,15 +5038,19 @@ main: fn (input: StageInput) -> void {{
 			// The trace's rescaled direction channel in this frame's slice.
 			let slice_texel = frame * (BLUE_NOISE_SIDE * BLUE_NOISE_SIDE) as usize + texel;
 			let value = (BLUE_NOISE[slice_texel * 2] as f32 + 0.5) / 256.0;
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_image(slot(&program, "probe_output"), &mut output);
+			let mut descriptors = program.bindings();
+			descriptors.bind_image("probe_output", &mut output);
 			program
-				.run_main_with_config(
+				.run_lane(
 					&mut descriptors,
-					&lane_config((value * VALUE_STEPS) as u32).with_thread_id(pixel),
+					&config(),
+					Lane {
+						thread_idx: (value * VALUE_STEPS) as u32,
+						thread_id: pixel,
+						..Lane::default()
+					},
 				)
 				.unwrap();
-			drop(descriptors);
 			let sample = rgba(&output, pixel);
 			quadrant_counts[(sample[0] >= 0.5) as usize + 2 * (sample[1] >= 0.5) as usize] += 1;
 			moments[0] += sample[0] / frames as f32;
@@ -5183,7 +5152,7 @@ fn fog_light_parameters(
 	program: &ExecutableProgram,
 	parameters: &super::render_pass::FogLightShaderParameters,
 ) -> besl::vm::Buffer {
-	let mut buffer = buffer(program, slot(program, FOG_LIGHT_PARAMETERS));
+	let mut buffer = program.buffer(FOG_LIGHT_PARAMETERS);
 	for (field, value) in [
 		(
 			"pixel_to_camera_offset",
@@ -5207,13 +5176,13 @@ fn fog_light_parameters(
 			("bounds_max", layer.bounds_max),
 		] {
 			buffer
-				.write_indexed_field("layers", index, field, Value::Vec4F(value))
+				.write(Place::from("layers").at(index).member(field), Value::Vec4F(value))
 				.expect("fog light layer");
 		}
 		let volume = parameters.volumes[index];
 		for (field, value) in [("min", volume.min), ("max", volume.max)] {
 			buffer
-				.write_indexed_field("volumes", index, field, Value::Vec4F(value))
+				.write(Place::from("volumes").at(index).member(field), Value::Vec4F(value))
 				.expect("fog light volume");
 		}
 	}
@@ -5222,7 +5191,7 @@ fn fog_light_parameters(
 
 /// Uploads `lights` into the light table at `exposure`, as the light cluster and fog light passes bind it.
 fn light_table(program: &ExecutableProgram, lights: &[super::shader_data::LightData], exposure: f32) -> besl::vm::Buffer {
-	let mut lighting = buffer(program, slot(program, FOG_LIGHT_LIGHTING));
+	let mut lighting = program.buffer(FOG_LIGHT_LIGHTING);
 	lighting
 		.write("light_count", Value::U32(lights.len() as u32))
 		.expect("light count");
@@ -5241,7 +5210,7 @@ fn light_table(program: &ExecutableProgram, lights: &[super::shader_data::LightD
 			("blinds", Value::U8(light.blinds)),
 		] {
 			lighting
-				.write_indexed_field("lights", index, field, value)
+				.write(Place::from("lights").at(index).member(field), value)
 				.expect("light field");
 		}
 	}
@@ -5260,14 +5229,18 @@ fn run_fog_light_tiles(
 	let program = asset!("fog-light-tiles.besl");
 	let mut parameters = fog_light_parameters(&program, &super::render_pass::fog_light_shader_parameters(fog, sink, 0));
 	let mut lighting = light_table(&program, lights, exposure);
-	let mut masks = buffer(&program, slot(&program, FOG_LIGHT_TILE_MASKS));
+	let mut masks = program.buffer(FOG_LIGHT_TILE_MASKS);
 	let tile = row * FOG_LIGHT_TILE_COLUMNS + column;
-	let configs: [ExecutionConfig; 32] = std::array::from_fn(|lane| lane_config(lane as u32).with_threadgroup_position(tile));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, FOG_LIGHT_LIGHTING), &mut lighting);
-	descriptors.bind_buffer(slot(&program, FOG_LIGHT_PARAMETERS), &mut parameters);
-	descriptors.bind_buffer(slot(&program, FOG_LIGHT_TILE_MASKS), &mut masks);
-	run_workgroup(&program, descriptors, &configs);
+	let lanes: [Lane; 32] = std::array::from_fn(|lane| Lane {
+		thread_idx: lane as u32,
+		threadgroup_position: tile,
+		..Lane::default()
+	});
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(FOG_LIGHT_LIGHTING, &mut lighting);
+	descriptors.bind_buffer(FOG_LIGHT_PARAMETERS, &mut parameters);
+	descriptors.bind_buffer(FOG_LIGHT_TILE_MASKS, &mut masks);
+	run_workgroup(&program, descriptors, &lanes);
 	read_u32(&masks, tile as usize * 32)
 }
 
@@ -5314,22 +5287,25 @@ fn run_fog_light(
 	let mut lighting = light_table(&program, lights, 1.0);
 	// The sink's one march pixel lies in the first tile, which holds every light. The tile pass's own tests cover which
 	// lights a tile holds.
-	let mut masks = buffer(&program, slot(&program, FOG_LIGHT_TILE_MASKS));
+	let mut masks = program.buffer(FOG_LIGHT_TILE_MASKS);
 	masks
-		.write_array_element(0, Value::U32((1u32 << lights.len()) - 1))
+		.write(0, Value::U32((1u32 << lights.len()) - 1))
 		.expect("fog light tile mask");
-	let mut depth_texture = texture_2d(2, 2, &[[depth, 0.0, 0.0, 1.0]; 4]);
+	let mut depth_texture = Texture::from_texels(2, 2, &[[depth, 0.0, 0.0, 1.0]; 4]);
 	// The middle of the noise's range places every sample in the middle of its step.
-	let mut blue_noise = texture_2d(1, 1, &[[0.5, 0.5, 0.0, 1.0]]);
-	let mut views = buffer(&program, slot(&program, VIEWS));
+	let mut blue_noise = Texture::from_texels(1, 1, &[[0.5, 0.5, 0.0, 1.0]]);
+	let mut views = program.buffer(VIEWS);
 	let mut shadow_map = Texture::new_3d(4, 4, 4).expect("shadow map");
 	if let Some(shadows) = &shadows {
 		for cascade in 0..4 {
 			views
-				.write_array_member(1 + cascade, "view_projection", Value::Mat4F(shadows.view_projection))
+				.write(
+					Place::from(1 + cascade).member("view_projection"),
+					Value::Mat4F(shadows.view_projection),
+				)
 				.expect("cascade view");
 			views
-				.write_array_member(1 + cascade, "far", Value::F32(1000.0))
+				.write(Place::from(1 + cascade).member("far"), Value::F32(1000.0))
 				.expect("cascade far");
 			for texel in 0..16 {
 				shadow_map
@@ -5339,17 +5315,16 @@ fn run_fog_light(
 		}
 	}
 	let mut output = empty_image(1, 1);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, VIEWS), &mut views);
-	descriptors.bind_buffer(slot(&program, FOG_LIGHT_LIGHTING), &mut lighting);
-	descriptors.bind_buffer(slot(&program, FOG_LIGHT_PARAMETERS), &mut parameters);
-	descriptors.bind_buffer(slot(&program, FOG_LIGHT_TILE_MASKS), &mut masks);
-	descriptors.bind_texture(slot(&program, FOG_LIGHT_DEPTH), &mut depth_texture);
-	descriptors.bind_texture(slot(&program, FOG_LIGHT_BLUE_NOISE), &mut blue_noise);
-	descriptors.bind_texture(slot(&program, FOG_LIGHT_DIRECTIONAL_SHADOW), &mut shadow_map);
-	descriptors.bind_image(slot(&program, FOG_LIGHT_OUTPUT), &mut output);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(VIEWS, &mut views);
+	descriptors.bind_buffer(FOG_LIGHT_LIGHTING, &mut lighting);
+	descriptors.bind_buffer(FOG_LIGHT_PARAMETERS, &mut parameters);
+	descriptors.bind_buffer(FOG_LIGHT_TILE_MASKS, &mut masks);
+	descriptors.bind_texture(FOG_LIGHT_DEPTH, &mut depth_texture);
+	descriptors.bind_texture(FOG_LIGHT_BLUE_NOISE, &mut blue_noise);
+	descriptors.bind_texture(FOG_LIGHT_DIRECTIONAL_SHADOW, &mut shadow_map);
+	descriptors.bind_image(FOG_LIGHT_OUTPUT, &mut output);
 	run_at(&program, &mut descriptors, [0, 0]);
-	drop(descriptors);
 	rgba(&output, [0, 0])
 }
 
@@ -5619,8 +5594,8 @@ fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec
 	let scatter = asset!("work-scatter.besl");
 
 	let instances = phases.iter().map(|phase| phase.len()).sum::<usize>();
-	let mut meshes = array_buffer(&count, slot(&count, MESH_DATA), instances.max(1));
-	let mut mesh_levels = array_buffer(&count, slot(&count, MESH_LEVELS), instances.max(1));
+	let mut meshes = count.array_buffer(MESH_DATA, instances.max(1));
+	let mut mesh_levels = count.array_buffer(MESH_LEVELS, instances.max(1));
 	// Each phase's entries, padded to whole groups with empty ones.
 	let mut list = Vec::new();
 	let mut phase_ends = [0; 5];
@@ -5630,10 +5605,13 @@ fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec
 			// Every instance draws a level of its own, which holds its meshlets.
 			let flags = if meshlets.is_some() { 0 } else { MESH_FLAG_HIDDEN };
 			meshes
-				.write_array_member(instance, "level", Value::U32(instance as u32 | flags))
+				.write(Place::from(instance).member("level"), Value::U32(instance as u32 | flags))
 				.expect("listed mesh level");
 			mesh_levels
-				.write_array_member(instance, "meshlet_count", Value::U32(meshlets.unwrap_or(77)))
+				.write(
+					Place::from(instance).member("meshlet_count"),
+					Value::U32(meshlets.unwrap_or(77)),
+				)
 				.expect("listed level meshlets");
 			list.push(instance as u32);
 		}
@@ -5641,37 +5619,39 @@ fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec
 		phase_ends[phase] = (list.len() / GROUP) as u32;
 	}
 	let groups = list.len() / GROUP;
-	let mut instance_list = array_buffer(&count, slot(&count, "instance_list"), list.len().max(1));
+	let mut instance_list = count.array_buffer("instance_list", list.len().max(1));
 	for (entry, &instance) in list.iter().enumerate() {
-		instance_list
-			.write_array_element(entry, Value::U32(instance))
-			.expect("instance list entry");
+		instance_list.write(entry, Value::U32(instance)).expect("instance list entry");
 	}
-	let mut entry_items = array_buffer(&count, slot(&count, "entry_items"), list.len().max(1));
-	let mut group_items = array_buffer(&count, slot(&count, "group_items"), groups.max(1));
+	let mut entry_items = count.array_buffer("entry_items", list.len().max(1));
+	let mut group_items = count.array_buffer("group_items", groups.max(1));
 	let capacity = capacity + WORK_HEADER as u32;
-	let mut work_items = array_buffer(&ranges, slot(&ranges, "work_items"), capacity as usize);
-	let mut work_dispatches = array_buffer(&ranges, slot(&ranges, "work_dispatches"), 30);
-	let group_lanes = |group: usize| -> [ExecutionConfig; GROUP] {
-		std::array::from_fn(|lane| lane_config(lane as u32).with_threadgroup_position(group as u32))
+	let mut work_items = ranges.array_buffer("work_items", capacity as usize);
+	let mut work_dispatches = ranges.array_buffer("work_dispatches", 30);
+	let group_lanes = |group: usize| -> [Lane; GROUP] {
+		std::array::from_fn(|lane| Lane {
+			thread_idx: lane as u32,
+			threadgroup_position: group as u32,
+			..Lane::default()
+		})
 	};
 
-	let mut push_constant = push_constant_buffer(&count);
+	let mut push_constant = count.push_constant_buffer();
 	push_constant
 		.write("entry_count", Value::U32(list.len() as u32))
 		.expect("count entries");
 	for group in 0..groups {
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&count, MESH_DATA), &mut meshes);
-		descriptors.bind_buffer(slot(&count, MESH_LEVELS), &mut mesh_levels);
-		descriptors.bind_buffer(slot(&count, "instance_list"), &mut instance_list);
-		descriptors.bind_buffer(slot(&count, "entry_items"), &mut entry_items);
-		descriptors.bind_buffer(slot(&count, "group_items"), &mut group_items);
+		let mut descriptors = count.bindings();
+		descriptors.bind_buffer(MESH_DATA, &mut meshes);
+		descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+		descriptors.bind_buffer("instance_list", &mut instance_list);
+		descriptors.bind_buffer("entry_items", &mut entry_items);
+		descriptors.bind_buffer("group_items", &mut group_items);
 		descriptors.bind_push_constant(&mut push_constant);
 		run_workgroup(&count, descriptors, &group_lanes(group));
 	}
 
-	let mut push_constant = push_constant_buffer(&ranges);
+	let mut push_constant = ranges.push_constant_buffer();
 	let ends = [
 		"opaque_end",
 		"masked_end",
@@ -5685,15 +5665,18 @@ fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec
 	push_constant
 		.write("capacity", Value::U32(capacity))
 		.expect("ranges capacity");
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&ranges, "group_items"), &mut group_items);
-	descriptors.bind_buffer(slot(&ranges, "work_items"), &mut work_items);
-	descriptors.bind_buffer(slot(&ranges, "work_dispatches"), &mut work_dispatches);
+	let mut descriptors = ranges.bindings();
+	descriptors.bind_buffer("group_items", &mut group_items);
+	descriptors.bind_buffer("work_items", &mut work_items);
+	descriptors.bind_buffer("work_dispatches", &mut work_dispatches);
 	descriptors.bind_push_constant(&mut push_constant);
-	let range_lanes: [_; RANGE_LANES as usize] = std::array::from_fn(|lane| lane_config(lane as u32));
+	let range_lanes: [_; RANGE_LANES as usize] = std::array::from_fn(|lane| Lane {
+		thread_idx: lane as u32,
+		..Lane::default()
+	});
 	run_workgroup(&ranges, descriptors, &range_lanes);
 
-	let mut push_constant = push_constant_buffer(&scatter);
+	let mut push_constant = scatter.push_constant_buffer();
 	push_constant
 		.write("entry_count", Value::U32(list.len() as u32))
 		.expect("scatter entries");
@@ -5701,11 +5684,11 @@ fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec
 		.write("capacity", Value::U32(capacity))
 		.expect("scatter capacity");
 	for group in 0..groups {
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&scatter, "instance_list"), &mut instance_list);
-		descriptors.bind_buffer(slot(&scatter, "entry_items"), &mut entry_items);
-		descriptors.bind_buffer(slot(&scatter, "group_items"), &mut group_items);
-		descriptors.bind_buffer(slot(&scatter, "work_items"), &mut work_items);
+		let mut descriptors = scatter.bindings();
+		descriptors.bind_buffer("instance_list", &mut instance_list);
+		descriptors.bind_buffer("entry_items", &mut entry_items);
+		descriptors.bind_buffer("group_items", &mut group_items);
+		descriptors.bind_buffer("work_items", &mut work_items);
 		descriptors.bind_push_constant(&mut push_constant);
 		run_workgroup(&scatter, descriptors, &group_lanes(group));
 	}
@@ -5842,13 +5825,13 @@ impl SubsurfaceFixture {
 			.iter()
 			.map(|([r, g, b], scatters)| [*r, *g, *b, if *scatters { 1.0 } else { 0.0 }])
 			.collect::<Vec<_>>();
-		let mut view = screen_view_buffer(program, slot(program, "view"), side, side);
-		let mut depth = texture_2d(side, side, &device_depth);
-		let mut diffuse = texture_2d(side, side, &texels(&self.diffuse, 1.0));
-		let mut scale = texture_2d(side, side, &texels(&self.scale, 0.0));
-		let mut albedo = texture_2d(side, side, &albedo_root);
-		let mut lit = texture_2d(side, side, &texels(&self.lit, 1.0));
-		let mut parameters = buffer(program, slot(program, "parameters"));
+		let mut view = screen_view_buffer(program, "view", side, side);
+		let mut depth = Texture::from_texels(side, side, &device_depth);
+		let mut diffuse = Texture::from_texels(side, side, &texels(&self.diffuse, 1.0));
+		let mut scale = Texture::from_texels(side, side, &texels(&self.scale, 0.0));
+		let mut albedo = Texture::from_texels(side, side, &albedo_root);
+		let mut lit = Texture::from_texels(side, side, &texels(&self.lit, 1.0));
+		let mut parameters = program.buffer("parameters");
 		parameters
 			.write("noise_slice", Value::U32(self.turn_slice.unwrap_or(0)))
 			.expect("subsurface parameters");
@@ -5856,15 +5839,15 @@ impl SubsurfaceFixture {
 			.write("rotates", Value::U32(self.turn_slice.is_some() as u32))
 			.expect("subsurface parameters");
 		let mut blue_noise = blue_noise_texture();
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(program, "view"), &mut view);
-		descriptors.bind_texture(slot(program, "depth"), &mut depth);
-		descriptors.bind_texture(slot(program, "diffuse_light"), &mut diffuse);
-		descriptors.bind_texture(slot(program, "profile_scale"), &mut scale);
-		descriptors.bind_texture(slot(program, "albedo_root"), &mut albedo);
-		descriptors.bind_image(slot(program, "lit_map"), &mut lit);
-		descriptors.bind_buffer(slot(program, "parameters"), &mut parameters);
-		descriptors.bind_texture(slot(program, "blue_noise"), &mut blue_noise);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer("view", &mut view);
+		descriptors.bind_texture("depth", &mut depth);
+		descriptors.bind_texture("diffuse_light", &mut diffuse);
+		descriptors.bind_texture("profile_scale", &mut scale);
+		descriptors.bind_texture("albedo_root", &mut albedo);
+		descriptors.bind_image("lit_map", &mut lit);
+		descriptors.bind_buffer("parameters", &mut parameters);
+		descriptors.bind_texture("blue_noise", &mut blue_noise);
 		run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, coordinate);
 		let [r, g, b, _] = rgba(&lit, coordinate);
 		[r, g, b]
@@ -5994,7 +5977,7 @@ impl CortaoFixture {
 			prepass: asset!("cortao-prepass.besl"),
 			trace: asset!("cortao.besl"),
 			occluders,
-			bent_normals: texture_2d(256, 256, &bent_normals),
+			bent_normals: Texture::from_texels(256, 256, &bent_normals),
 		}
 	}
 
@@ -6028,19 +6011,15 @@ impl CortaoFixture {
 		let mut parameters = cortao_parameters_buffer(program, extent, settings, seed);
 		let mut output = empty_image(CORTAO_EXTENT, CORTAO_EXTENT);
 		let mut bent_normal = empty_image(CORTAO_EXTENT, CORTAO_EXTENT);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(program, "parameters"), &mut parameters);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer("parameters", &mut parameters);
 		// The pass binds the packed image through a point sampler that reads zero past the screen's edges.
-		descriptors.bind_texture_with_sampler(
-			slot(program, "packed"),
-			&mut scene.packed,
-			besl::vm::Sampler::nearest_border(),
-		);
-		descriptors.bind_texture(slot(program, "normals"), &mut scene.normals);
-		descriptors.bind_texture(slot(program, "occluders"), &mut self.occluders);
-		descriptors.bind_texture(slot(program, "bent_normals"), &mut self.bent_normals);
-		descriptors.bind_image(slot(program, "ao_output"), &mut output);
-		descriptors.bind_image(slot(program, "bent_normal_output"), &mut bent_normal);
+		descriptors.bind_texture_with_sampler("packed", &mut scene.packed, besl::vm::Sampler::nearest_border());
+		descriptors.bind_texture("normals", &mut scene.normals);
+		descriptors.bind_texture("occluders", &mut self.occluders);
+		descriptors.bind_texture("bent_normals", &mut self.bent_normals);
+		descriptors.bind_image("ao_output", &mut output);
+		descriptors.bind_image("bent_normal_output", &mut bent_normal);
 		run_at(program, &mut descriptors, coordinate);
 		AmbientOcclusionOutput {
 			ao: rgba(&output, coordinate),
@@ -6091,7 +6070,7 @@ fn cortao_parameters_buffer(
 	let view = fixture_screen_view(width, height);
 	let host = cortao_shader_parameters(view, utils::Extent::rectangle(width, height), settings, seed);
 
-	let mut parameters = buffer(program, slot(program, "parameters"));
+	let mut parameters = program.buffer("parameters");
 	for (member, value) in [
 		("unproject", Value::Vec4F(host.unproject)),
 		("project", Value::Vec4F(host.project)),
@@ -6106,7 +6085,7 @@ fn cortao_parameters_buffer(
 	}
 	for (index, entry) in host.samples.iter().flatten().enumerate() {
 		parameters
-			.write_indexed("samples", index, Value::Vec4F(*entry))
+			.write(Place::from("samples").at(index), Value::Vec4F(*entry))
 			.expect("a CORTAO sample table entry");
 	}
 	parameters
@@ -6120,27 +6099,25 @@ fn run_cortao_prepass(
 	linear_depth: &[[f32; 4]],
 	seed: u32,
 ) -> (Vec<Texture>, Texture) {
-	let mut view = screen_view_buffer(program, slot(program, SCREEN_VIEW), width, height);
+	let mut view = screen_view_buffer(program, SCREEN_VIEW, width, height);
 	let mut parameters =
 		cortao_parameters_buffer(program, [width, height], super::render_pass::CortaoSettings::new(true), seed);
-	let mut depth_pyramid = texture_2d(width, height, linear_depth);
+	let mut depth_pyramid = Texture::from_texels(width, height, linear_depth);
 	let mut levels: Vec<Texture> = (0..5)
 		.map(|level| empty_image((width >> level).max(1), (height >> level).max(1)))
 		.collect();
 	let mut normals = empty_image(width, height);
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(program, SCREEN_VIEW), &mut view);
-		descriptors.bind_texture(slot(program, "depth_pyramid"), &mut depth_pyramid);
-		descriptors.bind_buffer(slot(program, "parameters"), &mut parameters);
-		for (level, image) in levels.iter_mut().enumerate() {
-			descriptors.bind_image(slot(program, &format!("level_{level}")), image);
-		}
-		descriptors.bind_image(slot(program, "normal_output"), &mut normals);
-		for y in 0..height {
-			for x in 0..width {
-				run_at(program, &mut descriptors, [x, y]);
-			}
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(SCREEN_VIEW, &mut view);
+	descriptors.bind_texture("depth_pyramid", &mut depth_pyramid);
+	descriptors.bind_buffer("parameters", &mut parameters);
+	for (level, image) in levels.iter_mut().enumerate() {
+		descriptors.bind_image(format!("level_{level}").as_str(), image);
+	}
+	descriptors.bind_image("normal_output", &mut normals);
+	for y in 0..height {
+		for x in 0..width {
+			run_at(program, &mut descriptors, [x, y]);
 		}
 	}
 	(levels, normals)
@@ -6241,7 +6218,11 @@ fn cortao_occludes_a_plane_beside_a_wall_and_bends_its_normal_away() {
 		"Expected the wall to occlude part of the plane's hemisphere, found a visibility of {visibility}."
 	);
 	let leans: Vec<[f32; 3]> = (0..8)
-		.map(|frame| fixture.trace(&mut walled, [32, 32], settings, frame * 977 + 13).decoded_bent_normal())
+		.map(|frame| {
+			fixture
+				.trace(&mut walled, [32, 32], settings, frame * 977 + 13)
+				.decoded_bent_normal()
+		})
 		.collect();
 	let mean_x = leans.iter().map(|normal| normal[0]).sum::<f32>() / leans.len() as f32;
 	assert!(
@@ -6313,12 +6294,16 @@ fn cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level() {
 	let program = asset!("cortao-prepass.besl");
 	// A plane tilted both ways, so every texel holds another depth.
 	let linear_depth: Vec<[f32; 4]> = (0..EXTENT * EXTENT)
-		.map(|index| [2.0 + 0.01 * (index % EXTENT) as f32 + 0.013 * (index / EXTENT) as f32, 0.0, 0.0, 1.0])
+		.map(|index| {
+			[
+				2.0 + 0.01 * (index % EXTENT) as f32 + 0.013 * (index / EXTENT) as f32,
+				0.0,
+				0.0,
+				1.0,
+			]
+		})
 		.collect();
-	let texel = |level: &Texture, x: u32, y: u32| match level.fetch_u32([x, y]).expect("a packed texel") {
-		Value::U32(packed) => packed,
-		value => panic!("Unexpected packed texel: {value:?}."),
-	};
+	let texel = |level: &Texture, x: u32, y: u32| level.fetch_u32([x, y]).expect("a packed texel");
 
 	let (levels, _) = run_cortao_prepass(&program, [EXTENT, EXTENT], &linear_depth, 0x1234_5678);
 
@@ -6326,7 +6311,10 @@ fn cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level() {
 		for x in 0..EXTENT {
 			let depth = linear_depth[(y * EXTENT + x) as usize][0];
 			let unpacked = f32::from_bits(texel(&levels[0], x, y));
-			assert!((unpacked - depth).abs() < depth / 8000.0, "({x}, {y}) holds {unpacked} for {depth}");
+			assert!(
+				(unpacked - depth).abs() < depth / 8000.0,
+				"({x}, {y}) holds {unpacked} for {depth}"
+			);
 		}
 	}
 	for (level, pair) in levels.windows(2).enumerate() {
@@ -6350,6 +6338,8 @@ fn cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level() {
 	let changed = (0..side * side)
 		.filter(|index| texel(&levels[1], index % side, index / side) != texel(&other_levels[1], index % side, index / side))
 		.count();
-	assert!(changed > 0, "Expected another random word to keep other texels in the first coarser level.");
+	assert!(
+		changed > 0,
+		"Expected another random word to keep other texels in the first coarser level."
+	);
 }
-

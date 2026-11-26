@@ -367,23 +367,19 @@ impl PixelStep<ColorCorrection> for ColorCorrectionPass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Value, output_slot};
+	use besl::vm::{Texture, Value};
 
 	use super::*;
-	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, binding_slot, buffer, compile, empty_image, link_pixel_chain, rgba, run_pixel, texture_2d,
-	};
+	use crate::rendering::shader_vm_test::{PIXEL_TILE, compile, empty_image, link_pixel_chain, rgba, run_pixel};
 
 	/// Runs the correction shader on one pixel of `color` with `settings`, as `ColorCorrectionPass` records it.
 	fn correct(settings: ColorCorrectionPassSettings, color: [f32; 3]) -> [f32; 3] {
 		let builtins = besl::Builtins::new();
 		validate(&settings);
 		let linked = link_pixel_chain(&builtins, &["color-correction/correct.besl"]);
-		let slot = binding_slot(&linked, "correction_parameters");
-		let source_slot = binding_slot(&linked, "source");
 		let program = compile(&linked);
 		let data = color_correction_shader_data(&settings);
-		let mut parameters = buffer(&program, slot);
+		let mut parameters = program.buffer("correction_parameters");
 		let fields = [
 			("to_working_x", data.to_working[0]),
 			("to_working_y", data.to_working[1]),
@@ -401,14 +397,13 @@ mod tests {
 			);
 		}
 
-		let mut source = texture_2d(1, 1, &[[color[0], color[1], color[2], 0.5]]);
+		let mut source = Texture::from_texels(1, 1, &[[color[0], color[1], color[2], 0.5]]);
 		let mut result = empty_image(1, 1);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(source_slot, &mut source);
-		descriptors.bind_buffer(slot, &mut parameters);
-		descriptors.bind_image(output_slot(0), &mut result);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source", &mut source);
+		descriptors.bind_buffer("correction_parameters", &mut parameters);
+		descriptors.bind_output_image(0, &mut result);
 		run_pixel(&program, &mut descriptors, [0, 0], PIXEL_TILE, [1, 1]);
-		drop(descriptors);
 		let [r, g, b, a] = rgba(&result, [0, 0]);
 		assert_eq!(a, 0.5, "Color correction changed alpha.");
 		[r, g, b]

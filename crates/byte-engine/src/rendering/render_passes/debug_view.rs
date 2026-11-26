@@ -93,37 +93,32 @@ mod tests {
 	#[test]
 	fn present_besl_vm_tiles_the_taken_slots_in_slot_order() {
 		let builtins = besl::Builtins::new();
-		use besl::vm::{DescriptorBindings, Value};
+		use besl::vm::{Texture, Value};
 
-		use crate::rendering::shader_vm_test::{
-			assert_rgba_close, buffer, compile, empty_image, rgba, run_at, slot, texture_2d,
-		};
+		use crate::rendering::shader_vm_test::{assert_rgba_close, compile, empty_image, rgba, run_at};
 
 		let program = compile(&simple_compute::compile_test_program(&builtins, PRESENT_SHADER));
-		let result_slot = slot(&program, "result");
-		let parameter_slot = slot(&program, "parameters");
-		let pool_slot = |index: u32| slot(&program, "debug_view_targets").offset(index);
 		// Slots 0 and 1 are taken; slot 0 is red and slot 1 fades from black to white along x.
 		let data = present_shader_data(0b11);
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("parameters");
 		for (name, value) in [("count", Value::U32(data.count)), ("side", Value::U32(data.side))] {
 			parameters.write(name, value).expect("present parameters");
 		}
-		let mut red = texture_2d(4, 4, &[[1.0, 0.0, 0.0, 1.0]; 16]);
+		let mut red = Texture::from_texels(4, 4, &[[1.0, 0.0, 0.0, 1.0]; 16]);
 		let ramp = (0..16).map(|index| [(index % 4) as f32 / 3.0; 4]).collect::<Vec<_>>();
-		let mut ramp = texture_2d(4, 4, &ramp);
+		let mut ramp = Texture::from_texels(4, 4, &ramp);
 		let (mut unused_first, mut unused_second) = (empty_image(4, 4), empty_image(4, 4));
 		let mut result = empty_image(4, 4);
 
 		for y in 0..4 {
 			for x in 0..4 {
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_image(result_slot, &mut result);
-				descriptors.bind_buffer(parameter_slot, &mut parameters);
-				descriptors.bind_image(pool_slot(0), &mut red);
-				descriptors.bind_image(pool_slot(1), &mut ramp);
-				descriptors.bind_image(pool_slot(2), &mut unused_first);
-				descriptors.bind_image(pool_slot(3), &mut unused_second);
+				let mut descriptors = program.bindings();
+				descriptors.bind_image("result", &mut result);
+				descriptors.bind_buffer("parameters", &mut parameters);
+				descriptors.bind_image(("debug_view_targets", 0), &mut red);
+				descriptors.bind_image(("debug_view_targets", 1), &mut ramp);
+				descriptors.bind_image(("debug_view_targets", 2), &mut unused_first);
+				descriptors.bind_image(("debug_view_targets", 3), &mut unused_second);
 				run_at(&program, &mut descriptors, [x, y]);
 			}
 		}

@@ -187,22 +187,27 @@ impl RenderPass<Smaa> for SmaaPass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Texture, WorkgroupState, output_slot};
+	use besl::vm::{DescriptorBindings, Texture};
 
 	use super::*;
 	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, slot, texture_2d, tile_lanes,
+		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, tile_config, tile_lanes,
 	};
 
 	const EDGE_SHADER: &str = include_str!("../../../assets/rendering/smaa/edge-detection.besl");
 	const RESOLVE_SHADER: &str = include_str!("../../../assets/rendering/smaa/blend-weights.besl");
-	/// Builds every lane of the SMAA tile whose top-left pixel is `origin`, over outputs of `extent`.
-	fn tile_configs(origin: [u32; 2], extent: [u32; 2]) -> Vec<besl::vm::ExecutionConfig> {
-		tile_lanes(
-			[origin[0] / PIXEL_TILE, origin[1] / PIXEL_TILE],
-			PIXEL_TILE,
-			PIXEL_TILE,
-			extent,
+	/// Runs every lane of the SMAA tile whose top-left pixel is `origin`, over outputs of `extent`.
+	fn run_tile(
+		program: &besl::vm::ExecutableProgram,
+		descriptors: &mut DescriptorBindings<'_>,
+		origin: [u32; 2],
+		extent: [u32; 2],
+	) -> Result<(), besl::vm::VmError> {
+		let position = [origin[0] / PIXEL_TILE, origin[1] / PIXEL_TILE];
+		program.run_workgroup(
+			descriptors,
+			&tile_config(position, PIXEL_TILE, extent),
+			&tile_lanes(position, PIXEL_TILE),
 		)
 	}
 
@@ -210,30 +215,25 @@ mod tests {
 	/// when there is one, as a sink with a `depth` target runs it, and returns the edges.
 	fn edges(texels: &[[f32; 4]], width: u32, depth: Option<&[[f32; 4]]>) -> Texture {
 		let height = texels.len() as u32 / width;
-		let mut source = texture_2d(width, height, texels);
+		let mut source = Texture::from_texels(width, height, texels);
 		let mut result = empty_image(width, height);
 		let program = compile_source(EDGE_SHADER);
-		let configs = tile_configs([0, 0], [width, height]);
-		let mut workgroup = WorkgroupState::new();
-		let mut push_constant = crate::rendering::shader_vm_test::push_constant_buffer(&program);
+		let mut push_constant = program.push_constant_buffer();
 		push_constant
 			.write("predicated", besl::vm::Value::U32(u32::from(depth.is_some())))
 			.expect("SMAA edge push constant");
 		// A sink without depth binds another image in depth's place, which the shader never reads.
 		let mut depth = match depth {
-			Some(depth) => texture_2d(width, height, depth),
-			None => texture_2d(1, 1, &[[0.0; 4]]),
+			Some(depth) => Texture::from_texels(width, height, depth),
+			None => Texture::from_texels(1, 1, &[[0.0; 4]]),
 		};
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "source"), &mut source);
-		descriptors.bind_texture(slot(&program, "depth"), &mut depth);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source", &mut source);
+		descriptors.bind_texture("depth", &mut depth);
 		descriptors.bind_push_constant(&mut push_constant);
-		descriptors.bind_image(output_slot(0), &mut result);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		program
-			.run_workgroup(&mut descriptors, &configs)
+		descriptors.bind_output_image(0, &mut result);
+		run_tile(&program, &mut descriptors, [0, 0], [width, height])
 			.expect("Failed to execute the SMAA edge tile. The most likely cause is invalid shared-cache synchronization.");
-		drop(descriptors);
 		result
 	}
 
@@ -248,17 +248,13 @@ mod tests {
 		extent: [u32; 2],
 	) {
 		let program = compile_source(RESOLVE_SHADER);
-		let configs = tile_configs(origin, extent);
-		let mut workgroup = WorkgroupState::new();
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "source"), source);
-		descriptors.bind_texture(slot(&program, "edges"), edges);
-		descriptors.bind_texture(slot(&program, "area_texture"), area);
-		descriptors.bind_texture(slot(&program, "search_texture"), search);
-		descriptors.bind_image(output_slot(0), result);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		program
-			.run_workgroup(&mut descriptors, &configs)
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source", source);
+		descriptors.bind_texture("edges", edges);
+		descriptors.bind_texture("area_texture", area);
+		descriptors.bind_texture("search_texture", search);
+		descriptors.bind_output_image(0, result);
+		run_tile(&program, &mut descriptors, origin, extent)
 			.expect("Failed to execute the fused SMAA tile. The most likely cause is invalid shared-cache synchronization.");
 	}
 
@@ -288,8 +284,8 @@ mod tests {
 	fn resolve_with_reference_lookups(extent: u32, source_texels: &[[f32; 4]], edge_texels: &[[f32; 4]]) -> Texture {
 		let area_bytes = decode_lookup_texture(AREA_TEXTURE, AREA_TEXTURE_BYTE_COUNT, "area texture");
 		let search_bytes = decode_lookup_texture(SEARCH_TEXTURE, SEARCH_TEXTURE_BYTE_COUNT, "search texture");
-		let mut source = texture_2d(extent, extent, source_texels);
-		let mut edges = texture_2d(extent, extent, edge_texels);
+		let mut source = Texture::from_texels(extent, extent, source_texels);
+		let mut edges = Texture::from_texels(extent, extent, edge_texels);
 		let mut area = vm_lookup_texture(&area_bytes, AREA_TEXTURE_WIDTH, AREA_TEXTURE_HEIGHT, 2);
 		let mut search = vm_lookup_texture(&search_bytes, SEARCH_TEXTURE_WIDTH, SEARCH_TEXTURE_HEIGHT, 1);
 		let mut result = empty_image(extent, extent);
@@ -400,10 +396,10 @@ mod tests {
 				source_texels[y * 17 + x] = [x as f32 / 16.0, y as f32 / 8.0, (x + y) as f32 / 24.0, 1.0];
 			}
 		}
-		let mut source = texture_2d(17, 9, &source_texels);
+		let mut source = Texture::from_texels(17, 9, &source_texels);
 		let mut edges = empty_image(17, 9);
-		let mut area = texture_2d(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
-		let mut search = texture_2d(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
+		let mut area = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
+		let mut search = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
 		let mut result = empty_image(17, 9);
 		// The second tile holds only the last column, so both partial tiles run.
 		for origin in [[0, 0], [16, 0]] {

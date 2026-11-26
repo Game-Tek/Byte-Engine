@@ -30,6 +30,52 @@ impl DescriptorBinding<'_> {
 	}
 }
 
+/// The `Descriptor` enum says which descriptor a resource is bound at, so a test names it as the shader does.
+///
+/// A name converts, and so does a name with an index for one element of a descriptor array: `"views"` and
+/// `("textures", 2)`. A [`ResourceSlot`] converts too, for a slot the host already looked up. Pass one to the `bind_*`
+/// methods of [`DescriptorBindings`] or to [`ExecutableProgram::buffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Descriptor<'a> {
+	/// The descriptor at this slot.
+	Slot(ResourceSlot),
+	/// The descriptor the program declares under this name, or the first element of a descriptor array.
+	Name(&'a str),
+	/// Element `1` of the descriptor array the program declares under name `0`.
+	Element(&'a str, u32),
+}
+
+impl<'a> Descriptor<'a> {
+	/// Returns the descriptor's slot among `slots`, the slots of the descriptors a program declares by name, or the
+	/// name `slots` doesn't hold.
+	pub(super) fn slot(self, slots: &HashMap<String, ResourceSlot>) -> Result<ResourceSlot, &'a str> {
+		let named = |name| slots.get(name).copied().ok_or(name);
+		match self {
+			Descriptor::Slot(slot) => Ok(slot),
+			Descriptor::Name(name) => named(name),
+			Descriptor::Element(name, index) => Ok(named(name)?.offset(index)),
+		}
+	}
+}
+
+impl From<ResourceSlot> for Descriptor<'_> {
+	fn from(slot: ResourceSlot) -> Self {
+		Descriptor::Slot(slot)
+	}
+}
+
+impl<'a> From<&'a str> for Descriptor<'a> {
+	fn from(name: &'a str) -> Self {
+		Descriptor::Name(name)
+	}
+}
+
+impl<'a> From<(&'a str, u32)> for Descriptor<'a> {
+	fn from((name, index): (&'a str, u32)) -> Self {
+		Descriptor::Element(name, index)
+	}
+}
+
 /// The `MeshOutputs` struct captures mesh-stage rasterization outputs for VM assertions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshOutputs {
@@ -179,18 +225,16 @@ impl TaskOutputs {
 	}
 }
 
-/// The `WorkgroupState` struct provides task and compute invocations with explicitly shared workgroup storage.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WorkgroupState {
+/// The `WorkgroupState` struct holds the `workgroup` variables the lanes of one workgroup share.
+///
+/// [`DescriptorBindings`] owns one and clears it when a run starts, so a workgroup never reads what an earlier one
+/// stored.
+#[derive(Default)]
+pub(super) struct WorkgroupState {
 	values: HashMap<String, Vec<Option<Value>>>,
 }
 
 impl WorkgroupState {
-	/// Creates empty workgroup storage for one VM workgroup fixture.
-	pub fn new() -> Self {
-		Self::default()
-	}
-
 	/// Clears values from the previous workgroup while retaining its names and allocated map storage.
 	pub(super) fn begin_workgroup(&mut self) {
 		for values in self.values.values_mut() {
@@ -228,7 +272,7 @@ impl WorkgroupState {
 			.ok_or_else(|| VmError::UninitializedWorkgroupValue { name: name.to_string() })
 	}
 
-	/// Loads one value initialized by an earlier instruction in the bound workgroup state.
+	/// Loads one value initialized by an earlier instruction of the running workgroup.
 	pub(super) fn load(&mut self, name: &str, index: usize, count: usize) -> Result<Value, VmError> {
 		self.initialized(name, index, count).cloned()
 	}
@@ -274,65 +318,94 @@ impl WorkgroupState {
 
 /// The `DescriptorBindings` struct provides invocation-scoped host resources and reusable execution storage to a compiled BESL program.
 ///
-/// Bind the resources required by [`ExecutableProgram::run_main`] or
-/// [`ExecutableProgram::run_workgroup`]. Reuse one binding set for sequential
-/// invocations to retain the VM's register and local storage.
+/// Create one with [`ExecutableProgram::bindings`], or [`RayTracingPipeline::bindings`] for a pipeline, and bind
+/// each resource at the [`Descriptor`] the shader reads it from, by the name the shader gives it. Then run the
+/// program with [`ExecutableProgram::run_main`] or [`ExecutableProgram::run_workgroup`]. Reuse one binding set for
+/// sequential invocations to retain the VM's register and local storage.
+///
+/// The bindings borrow each resource only until the last run that uses them, so read a buffer or texture back right
+/// after the run; there's no need to drop the bindings or scope them first.
 pub struct DescriptorBindings<'a> {
+	/// The slot of every descriptor the bindings' program, or pipeline, declares by name.
+	slots: &'a HashMap<String, ResourceSlot>,
 	// VM fixtures bind only a few resources, then query them for every instruction. Sorted dense storage avoids hashes and bounds lookups for larger binding sets.
 	bindings: Vec<(ResourceSlot, DescriptorBinding<'a>)>,
 	push_constant: Option<&'a mut Buffer>,
 	mesh_outputs: Option<&'a mut MeshOutputs>,
 	task_outputs: Option<&'a mut TaskOutputs>,
-	workgroup_state: Option<&'a mut WorkgroupState>,
+	/// The `workgroup` variables the lanes of the running workgroup share, emptied when a run starts.
+	pub(super) workgroup_state: WorkgroupState,
 	task_payloads: HashMap<String, Vec<Value>>,
+	/// The elements of each stage input the host set and each stage output a run wrote. A stage has a handful, so a
+	/// scan finds one. Outputs keep what earlier runs wrote, so the lanes of a mesh stage fill one set between them.
+	stage_values: Vec<(StageValue, Vec<Option<Value>>)>,
 	// Frames belong to one mutable binding set, so sequential invocations can reuse their register and local storage safely.
 	execution_frames: Vec<ExecutionFrame>,
 }
 
-impl<'a> Default for DescriptorBindings<'a> {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 impl<'a> DescriptorBindings<'a> {
-	pub fn new() -> Self {
+	/// Creates empty bindings that resolve descriptor names with `slots`.
+	pub(super) fn new(slots: &'a HashMap<String, ResourceSlot>) -> Self {
 		Self {
+			slots,
 			bindings: Vec::new(),
 			push_constant: None,
 			mesh_outputs: None,
 			task_outputs: None,
-			workgroup_state: None,
+			workgroup_state: WorkgroupState::default(),
 			task_payloads: HashMap::new(),
+			stage_values: Vec::new(),
 			execution_frames: Vec::new(),
 		}
 	}
 
-	pub fn bind_buffer(&mut self, slot: ResourceSlot, buffer: &'a mut Buffer) {
-		self.bind_descriptor(slot, DescriptorBinding::Buffer(buffer));
+	/// Binds the buffer the shader reads at `descriptor`. Allocate it with [`ExecutableProgram::buffer`].
+	///
+	/// # Panics
+	///
+	/// Panics when the program declares no descriptor of that name, as every `bind_*` method does.
+	#[track_caller]
+	pub fn bind_buffer<'d>(&mut self, descriptor: impl Into<Descriptor<'d>>, buffer: &'a mut Buffer) {
+		self.bind_descriptor(descriptor.into(), DescriptorBinding::Buffer(buffer));
 	}
 
 	/// Binds a sampled texture before calling [`ExecutableProgram::run_main`].
 	///
-	/// A descriptor array reserves consecutive slots: bind element `index` at
-	/// `ResourceSlot::new(binding + index)`, where `binding` is its declared slot.
-	pub fn bind_texture(&mut self, slot: ResourceSlot, texture: &'a mut Texture) {
-		self.bind_texture_with_sampler(slot, texture, Sampler::default());
+	/// Bind element `index` of a descriptor array at `(name, index)`.
+	#[track_caller]
+	pub fn bind_texture<'d>(&mut self, descriptor: impl Into<Descriptor<'d>>, texture: &'a mut Texture) {
+		self.bind_texture_with_sampler(descriptor, texture, Sampler::default());
 	}
 
 	/// Binds one combined texture and sampler for deterministic sampling behavior.
-	pub fn bind_texture_with_sampler(&mut self, slot: ResourceSlot, texture: &'a mut Texture, sampler: Sampler) {
-		self.bind_descriptor(slot, DescriptorBinding::Texture { texture, sampler });
+	#[track_caller]
+	pub fn bind_texture_with_sampler<'d>(
+		&mut self,
+		descriptor: impl Into<Descriptor<'d>>,
+		texture: &'a mut Texture,
+		sampler: Sampler,
+	) {
+		self.bind_descriptor(descriptor.into(), DescriptorBinding::Texture { texture, sampler });
 	}
 
-	pub fn bind_image(&mut self, slot: ResourceSlot, image: &'a mut Texture) {
-		self.bind_descriptor(slot, DescriptorBinding::Image(image));
+	/// Binds the storage image the shader reads or writes at `descriptor`.
+	#[track_caller]
+	pub fn bind_image<'d>(&mut self, descriptor: impl Into<Descriptor<'d>>, image: &'a mut Texture) {
+		self.bind_descriptor(descriptor.into(), DescriptorBinding::Image(image));
+	}
+
+	/// Binds the image a tile stage writes as its output at `location`.
+	///
+	/// The outputs of the other stages are values: read them with [`Self::output`] after the run.
+	pub fn bind_output_image(&mut self, location: u8, image: &'a mut Texture) {
+		self.bind_descriptor(Descriptor::Slot(output_slot(location)), DescriptorBinding::Image(image));
 	}
 
 	/// Binds the scene that `intersect` and `trace_occlusion` test rays against, at an `AccelerationStructure`
-	/// descriptor's slot.
-	pub fn bind_acceleration_structure(&mut self, slot: ResourceSlot, scene: &'a AccelerationStructure) {
-		self.bind_descriptor(slot, DescriptorBinding::AccelerationStructure(scene));
+	/// descriptor.
+	#[track_caller]
+	pub fn bind_acceleration_structure<'d>(&mut self, descriptor: impl Into<Descriptor<'d>>, scene: &'a AccelerationStructure) {
+		self.bind_descriptor(descriptor.into(), DescriptorBinding::AccelerationStructure(scene));
 	}
 
 	pub fn bind_push_constant(&mut self, push_constant: &'a mut Buffer) {
@@ -349,11 +422,6 @@ impl<'a> DescriptorBindings<'a> {
 		self.task_outputs = Some(task_outputs);
 	}
 
-	/// Binds shared storage for task fixtures executed through the workgroup scheduler.
-	pub fn bind_workgroup_state(&mut self, workgroup_state: &'a mut WorkgroupState) {
-		self.workgroup_state = Some(workgroup_state);
-	}
-
 	/// Binds the authored values produced for one named task-payload array before a mesh-stage invocation.
 	///
 	/// Values are copied into invocation-owned storage so callers may use arrays and other temporary iterators.
@@ -361,10 +429,110 @@ impl<'a> DescriptorBindings<'a> {
 		self.task_payloads.insert(name.into(), values.into_iter().collect());
 	}
 
-	fn bind_descriptor(&mut self, slot: ResourceSlot, descriptor: DescriptorBinding<'a>) {
+	/// Supplies the value the shader reads from the stage input at `location`, for every run until it's set again.
+	///
+	/// A run fails if it reads an input that wasn't set, or one set to a value of another type. It ignores an input
+	/// the shader never reads.
+	pub fn set_input(&mut self, location: u8, value: Value) {
+		self.set_stage_input(StageValue::Input(location), value);
+	}
+
+	/// Supplies the `vertex_index` the shader reads from its stage input.
+	pub fn set_vertex_index(&mut self, index: u32) {
+		self.set_stage_input(StageValue::VertexIndex, Value::U32(index));
+	}
+
+	/// Supplies the `instance_index` the shader reads from its stage input.
+	pub fn set_instance_index(&mut self, index: u32) {
+		self.set_stage_input(StageValue::InstanceIndex, Value::U32(index));
+	}
+
+	/// Supplies the `primitive_index` a fragment shader reads from its stage input.
+	pub fn set_primitive_index(&mut self, index: u32) {
+		self.set_stage_input(StageValue::PrimitiveIndex, Value::U32(index));
+	}
+
+	/// Returns the value a run wrote to the stage output at `location`, or `None` when no run wrote it.
+	///
+	/// For an output array, such as a mesh stage's per-primitive output, call [`Self::output_element`].
+	pub fn output(&self, location: u8) -> Option<Value> {
+		self.output_element(location, 0)
+	}
+
+	/// Returns element `index` of the output array at `location`, or `None` when no run wrote that element.
+	pub fn output_element(&self, location: u8, index: usize) -> Option<Value> {
+		self.stage_value(StageValue::Output(location), index).cloned()
+	}
+
+	/// Returns the position a run of a vertex shader returned, or `None` when no run returned one.
+	pub fn position(&self) -> Option<[f32; 4]> {
+		self.stage_value(StageValue::Position, 0)?.try_into().ok()
+	}
+
+	/// Returns the `render_target_array_index` a run of a vertex shader returned, or `None` when no run returned one.
+	pub fn render_target_array_index(&self) -> Option<u32> {
+		self.stage_value(StageValue::RenderTargetArrayIndex, 0)?.try_into().ok()
+	}
+
+	fn set_stage_input(&mut self, input: StageValue, value: Value) {
+		*self.stage_elements(input, 1) = vec![Some(value)];
+	}
+
+	fn stage_value(&self, value: StageValue, index: usize) -> Option<&Value> {
+		let (_, elements) = self.stage_values.iter().find(|(held, _)| *held == value)?;
+		elements.get(index)?.as_ref()
+	}
+
+	/// Returns the `count` elements kept for `value`, starting them unwritten when the stage value is new or held
+	/// another number of elements.
+	fn stage_elements(&mut self, value: StageValue, count: usize) -> &mut Vec<Option<Value>> {
+		let position = match self.stage_values.iter().position(|(held, _)| *held == value) {
+			Some(position) => position,
+			None => {
+				self.stage_values.push((value, Vec::new()));
+				self.stage_values.len() - 1
+			}
+		};
+		let elements = &mut self.stage_values[position].1;
+		if elements.len() != count {
+			elements.clear();
+			elements.resize(count, None);
+		}
+		elements
+	}
+
+	/// Returns the stage input the host set, for a shader that reads it.
+	pub(super) fn stage_input(&self, input: StageValue) -> Result<&Value, VmError> {
+		self.stage_value(input, 0)
+			.ok_or_else(|| VmError::MissingStageInput { input: input.describe() })
+	}
+
+	/// Stores `value` in element `index` of a stage output of `count` elements, keeping the other elements earlier
+	/// lanes and runs wrote.
+	pub(super) fn store_stage_output(
+		&mut self,
+		output: StageValue,
+		index: usize,
+		count: usize,
+		value: &Value,
+	) -> Result<(), VmError> {
+		if index >= count {
+			return Err(VmError::BufferArrayIndexOutOfBounds { index, count });
+		}
+		store(&mut self.stage_elements(output, count)[index], value);
+		Ok(())
+	}
+
+	#[track_caller]
+	fn bind_descriptor(&mut self, descriptor: Descriptor<'_>, binding: DescriptorBinding<'a>) {
+		let slot = descriptor.slot(self.slots).unwrap_or_else(|name| {
+			panic!(
+				"The program declares no descriptor named `{name}` in its sets. The most likely cause is a misspelled descriptor name or a layer `main` doesn't take. Bind at a name the shader, or one of the layers its `main` takes, declares."
+			)
+		});
 		match self.bindings.binary_search_by_key(&slot, |(bound_slot, _)| *bound_slot) {
-			Ok(index) => self.bindings[index].1 = descriptor,
-			Err(index) => self.bindings.insert(index, (slot, descriptor)),
+			Ok(index) => self.bindings[index].1 = binding,
+			Err(index) => self.bindings.insert(index, (slot, binding)),
 		}
 	}
 
@@ -432,18 +600,12 @@ impl<'a> DescriptorBindings<'a> {
 		self.task_outputs.as_deref_mut().ok_or(VmError::MissingTaskOutputs)
 	}
 
-	pub(super) fn workgroup_state_mut(&mut self) -> Result<&mut WorkgroupState, VmError> {
-		self.workgroup_state.as_deref_mut().ok_or(VmError::MissingWorkgroupState)
-	}
-
 	/// Starts a fresh task or compute workgroup without reallocating reusable capture storage.
 	pub(super) fn begin_workgroup(&mut self) {
 		if let Some(task_outputs) = self.task_outputs.as_deref_mut() {
 			task_outputs.begin_workgroup();
 		}
-		if let Some(workgroup_state) = self.workgroup_state.as_deref_mut() {
-			workgroup_state.begin_workgroup();
-		}
+		self.workgroup_state.begin_workgroup();
 	}
 
 	/// Borrows one cached frame or creates an empty one for a newly reached call depth.

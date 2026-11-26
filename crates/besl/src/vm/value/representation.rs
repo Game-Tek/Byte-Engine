@@ -142,6 +142,57 @@ impl Value {
 	}
 }
 
+/// Reads each value as the Rust type that holds it, such as `[u32; 2]` for a `vec2u`, or reports the type it holds
+/// instead. Instructions read their operands through it, and [`Buffer::read_as`] its result.
+macro_rules! impl_try_from_value {
+	($($variant:ident => $type:ty),* $(,)?) => {
+		$(
+			impl TryFrom<&Value> for $type {
+				type Error = VmError;
+
+				fn try_from(value: &Value) -> Result<Self, VmError> {
+					match value {
+						&Value::$variant(value) => Ok(value),
+						value => Err(type_mismatch(&ValueType::$variant, &value.value_type())),
+					}
+				}
+			}
+
+			impl TryFrom<Value> for $type {
+				type Error = VmError;
+
+				fn try_from(value: Value) -> Result<Self, VmError> {
+					Self::try_from(&value)
+				}
+			}
+		)*
+	};
+}
+
+impl_try_from_value!(
+	Bool => bool,
+	U8 => u8,
+	U16 => u16,
+	U32 => u32,
+	I32 => i32,
+	F16 => f16,
+	F32 => f32,
+	Vec2U16 => [u16; 2],
+	Vec4U16 => [u16; 4],
+	Vec2I => [i32; 2],
+	Vec2U => [u32; 2],
+	Vec3U => [u32; 3],
+	Vec4U => [u32; 4],
+	Vec2F16 => [f16; 2],
+	Vec3F16 => [f16; 3],
+	Vec4F16 => [f16; 4],
+	Vec2F => [f32; 2],
+	Vec3F => [f32; 3],
+	Vec4F => [f32; 4],
+	Mat4F => [f32; 16],
+	Mat4x3F => [f32; 12],
+);
+
 #[cfg(test)]
 mod tests {
 	use super::*;

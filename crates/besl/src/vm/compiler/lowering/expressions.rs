@@ -103,19 +103,13 @@ impl<'a> Compiler<'a> {
 
 					Ok(self.emit_to(|register| LocalInstruction::LoadLocal { register, local }))
 				} else if matches!(self.program[source].node(), Nodes::Input { .. }) {
-					let target = self.resolve_input_access(expression)?;
-					require_type(expected_type, &target.value_type)?;
+					let (input, value_type) = self.resolve_input_access(expression)?;
+					require_type(expected_type, &value_type)?;
 
-					Ok(self.emit_to(|register| BufferInstruction::Load {
+					Ok(self.emit_to(|register| StageInstruction::LoadInput {
 						register,
-						access: BufferAccess {
-							slot: target.slot,
-							offset: target.offset,
-							stride: 0,
-							count: None,
-							index: None,
-							value_type: target.value_type,
-						},
+						input,
+						value_type,
 					}))
 				} else if is_resource_type(expected_type) && matches!(self.program[source].node(), Nodes::Binding { .. }) {
 					let (slot, layout) = {
@@ -410,7 +404,7 @@ impl<'a> Compiler<'a> {
 						.cloned()
 						.ok_or(VmError::UninitializedLocal { local })
 				} else if matches!(self.program[source].node(), Nodes::Input { .. }) {
-					Ok(self.resolve_input_access(expression)?.value_type)
+					Ok(self.resolve_input_access(expression)?.1)
 				} else {
 					resolve_referenced_value_type(self.program, &source)
 				}

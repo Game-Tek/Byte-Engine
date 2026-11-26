@@ -476,12 +476,11 @@ fn bloom_extent(extent: Extent, level: usize) -> Extent {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, ExecutableProgram, Texture, Value, WorkgroupState, output_slot};
+	use besl::vm::{DescriptorBindings, ExecutableProgram, Place, Texture, Value};
 
 	use super::*;
 	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, assert_rgba_close, buffer, compile_source, empty_image, rgba, run_at, run_pixel, slot, texture_2d,
-		tile_lanes, tiles,
+		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, run_at, run_pixel, tile_config, tile_lanes, tiles,
 	};
 
 	const BLOOM_EXTRACT_PIXELS_BESL: &str = include_str!("../../../assets/rendering/bloom/extract-pixels.besl");
@@ -511,7 +510,7 @@ mod tests {
 		(tile, width): (u32, u32),
 		extent: [u32; 2],
 	) {
-		program.run_workgroup(descriptors, &tile_lanes(position, tile, width, extent)).expect(
+		program.run_workgroup(descriptors, &tile_config(position, tile, extent), &tile_lanes(position, width)).expect(
 			"Failed to execute a bloom tile with the BESL VM. The most likely cause is missing runtime support or invalid workgroup memory synchronization.",
 		);
 	}
@@ -519,21 +518,20 @@ mod tests {
 	/// Runs the prefilter that weighs each pixel over a 2x2 source into one texel.
 	fn extract(source_texels: &[[f32; 4]; 4], threshold: f32, soft_knee: f32, max_brightness: f32) -> [f32; 4] {
 		let program = compile_source(BLOOM_EXTRACT_PIXELS_BESL);
-		let parameter_slot = slot(&program, "bloom_parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("bloom_parameters");
 		parameters
-			.write_indexed("prefilter", 0, Value::Vec4F([threshold, soft_knee, 0.0, max_brightness]))
+			.write(
+				Place::from("prefilter").at(0),
+				Value::Vec4F([threshold, soft_knee, 0.0, max_brightness]),
+			)
 			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
-		let mut source = texture_2d(2, 2, source_texels);
+		let mut source = Texture::from_texels(2, 2, source_texels);
 		let mut result = empty_image(1, 1);
-		let mut workgroup = WorkgroupState::new();
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "source_texture"), &mut source);
-		descriptors.bind_image(output_slot(0), &mut result);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
-		descriptors.bind_workgroup_state(&mut workgroup);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source_texture", &mut source);
+		descriptors.bind_output_image(0, &mut result);
+		descriptors.bind_buffer("bloom_parameters", &mut parameters);
 		run_tile(&program, &mut descriptors, [0, 0], EXTRACT_TILE, [1, 1]);
-		drop(descriptors);
 		rgba(&result, [0, 0])
 	}
 
@@ -546,21 +544,18 @@ mod tests {
 		} else {
 			BLOOM_EXTRACT_BESL
 		});
-		let parameter_slot = slot(&program, "bloom_parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("bloom_parameters");
 		parameters
-			.write_indexed("prefilter", 0, Value::Vec4F([0.0, 0.0, 0.0, NO_CEILING]))
+			.write(Place::from("prefilter").at(0), Value::Vec4F([0.0, 0.0, 0.0, NO_CEILING]))
 			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
-		let mut source = texture_2d(size, size, source_texels);
+		let mut source = Texture::from_texels(size, size, source_texels);
 		let mut result = empty_image(size / 2, size / 2);
 		let extent = [size / 2, size / 2];
 		for position in tiles(EXTRACT_TILE.0, extent) {
-			let mut workgroup = WorkgroupState::new();
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&program, "source_texture"), &mut source);
-			descriptors.bind_image(output_slot(0), &mut result);
-			descriptors.bind_buffer(parameter_slot, &mut parameters);
-			descriptors.bind_workgroup_state(&mut workgroup);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("source_texture", &mut source);
+			descriptors.bind_output_image(0, &mut result);
+			descriptors.bind_buffer("bloom_parameters", &mut parameters);
 			run_tile(&program, &mut descriptors, position, EXTRACT_TILE, extent);
 		}
 		result
@@ -705,26 +700,25 @@ mod tests {
 		(same_weight, low_weight): ([f32; 3], [f32; 3]),
 	) -> Vec<[f32; 4]> {
 		let program = compile_source(BLOOM_UPSAMPLE_BESL);
-		let parameter_slot = slot(&program, "bloom_parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("bloom_parameters");
 		parameters
-			.write_indexed("filter", 0, Value::Vec4F([radius, 0.0, 0.0, 0.0]))
+			.write(Place::from("filter").at(0), Value::Vec4F([radius, 0.0, 0.0, 0.0]))
 			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
 		for (field, weight) in [("same_weight", same_weight), ("low_weight", low_weight)] {
 			parameters
-				.write_indexed(field, 0, Value::Vec4F([weight[0], weight[1], weight[2], 0.0]))
+				.write(Place::from(field).at(0), Value::Vec4F([weight[0], weight[1], weight[2], 0.0]))
 				.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
 		}
-		let mut low = texture_2d(low_size, low_size, low_texels);
-		let mut high = texture_2d(high_size, high_size, high_texels);
+		let mut low = Texture::from_texels(low_size, low_size, low_texels);
+		let mut high = Texture::from_texels(high_size, high_size, high_texels);
 		let mut result = empty_image(high_size, high_size);
 		for y in 0..high_size {
 			for x in 0..high_size {
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_texture(slot(&program, "low_resolution_texture"), &mut low);
-				descriptors.bind_texture(slot(&program, "high_resolution_texture"), &mut high);
-				descriptors.bind_image(slot(&program, "result_texture"), &mut result);
-				descriptors.bind_buffer(parameter_slot, &mut parameters);
+				let mut descriptors = program.bindings();
+				descriptors.bind_texture("low_resolution_texture", &mut low);
+				descriptors.bind_texture("high_resolution_texture", &mut high);
+				descriptors.bind_image("result_texture", &mut result);
+				descriptors.bind_buffer("bloom_parameters", &mut parameters);
 				run_at(&program, &mut descriptors, [x, y]);
 			}
 		}
@@ -799,21 +793,19 @@ mod tests {
 	/// Runs the composite over 1x1 inputs with the given intensity.
 	fn composite(scene_color: [f32; 4], bloom_color: [f32; 4], intensity: f32) -> [f32; 4] {
 		let program = compile_source(BLOOM_COMPOSITE_BESL);
-		let parameter_slot = slot(&program, "bloom_parameters");
-		let mut scene = texture_2d(1, 1, &[scene_color]);
-		let mut bloom = texture_2d(1, 1, &[bloom_color]);
+		let mut scene = Texture::from_texels(1, 1, &[scene_color]);
+		let mut bloom = Texture::from_texels(1, 1, &[bloom_color]);
 		let mut result = empty_image(1, 1);
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("bloom_parameters");
 		parameters
-			.write_indexed("prefilter", 0, Value::Vec4F([0.0, 0.0, intensity, 0.0]))
+			.write(Place::from("prefilter").at(0), Value::Vec4F([0.0, 0.0, intensity, 0.0]))
 			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "scene_texture"), &mut scene);
-		descriptors.bind_texture(slot(&program, "bloom_texture"), &mut bloom);
-		descriptors.bind_image(output_slot(0), &mut result);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("scene_texture", &mut scene);
+		descriptors.bind_texture("bloom_texture", &mut bloom);
+		descriptors.bind_output_image(0, &mut result);
+		descriptors.bind_buffer("bloom_parameters", &mut parameters);
 		run_pixel(&program, &mut descriptors, [0, 0], PIXEL_TILE, [1, 1]);
-		drop(descriptors);
 		rgba(&result, [0, 0])
 	}
 
@@ -849,8 +841,7 @@ mod tests {
 		data: BloomShaderData,
 	) -> Texture {
 		let program = compile_source(BLOOM_UPSAMPLE_COMPOSITE_BESL);
-		let parameter_slot = slot(&program, "bloom_parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("bloom_parameters");
 		for (field, value) in [
 			("prefilter", data.prefilter),
 			("filter", data.filter),
@@ -859,22 +850,20 @@ mod tests {
 			("scatter", data.scatter),
 		] {
 			parameters
-				.write_indexed(field, 0, Value::Vec4F(value))
+				.write(Place::from(field).at(0), Value::Vec4F(value))
 				.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
 		}
-		let mut scene = texture_2d(size, size, scene_texels);
-		let mut low = texture_2d(size / 4, size / 4, low_texels);
-		let mut high = texture_2d(size / 2, size / 2, high_texels);
+		let mut scene = Texture::from_texels(size, size, scene_texels);
+		let mut low = Texture::from_texels(size / 4, size / 4, low_texels);
+		let mut high = Texture::from_texels(size / 2, size / 2, high_texels);
 		let mut result = empty_image(size, size);
 		for position in tiles(UPSAMPLE_COMPOSITE_TILE.0, [size, size]) {
-			let mut workgroup = WorkgroupState::new();
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&program, "low_resolution_texture"), &mut low);
-			descriptors.bind_texture(slot(&program, "high_resolution_texture"), &mut high);
-			descriptors.bind_texture(slot(&program, "scene_texture"), &mut scene);
-			descriptors.bind_image(output_slot(0), &mut result);
-			descriptors.bind_buffer(parameter_slot, &mut parameters);
-			descriptors.bind_workgroup_state(&mut workgroup);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("low_resolution_texture", &mut low);
+			descriptors.bind_texture("high_resolution_texture", &mut high);
+			descriptors.bind_texture("scene_texture", &mut scene);
+			descriptors.bind_output_image(0, &mut result);
+			descriptors.bind_buffer("bloom_parameters", &mut parameters);
 			run_tile(&program, &mut descriptors, position, UPSAMPLE_COMPOSITE_TILE, [size, size]);
 		}
 		result
@@ -1030,13 +1019,13 @@ mod tests {
 	/// Runs the pyramid downsample over a whole `size` by `size` level into one half its size.
 	fn downsample_image(size: u32, texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
 		let program = compile_source(BLOOM_DOWNSAMPLE_BESL);
-		let mut source = texture_2d(size, size, texels);
+		let mut source = Texture::from_texels(size, size, texels);
 		let half = size / 2;
 		let mut result = empty_image(half, half);
 		for index in 0..half * half {
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&program, "source_texture"), &mut source);
-			descriptors.bind_image(slot(&program, "result_texture"), &mut result);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("source_texture", &mut source);
+			descriptors.bind_image("result_texture", &mut result);
 			run_at(&program, &mut descriptors, [index % half, index / half]);
 		}
 		(0..half * half)

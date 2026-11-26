@@ -1,12 +1,12 @@
 //! Damage regions, damage-filtered primitives, and the compute shader that composites the layer.
 
-use besl::vm::{Buffer, DescriptorBindings, Value};
+use besl::vm::{Texture, Value};
 use utils::Extent;
 
 use super::*;
 use crate::rendering::{
 	render_pass::simple_compute,
-	shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at, slot, texture_2d},
+	shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at},
 };
 use crate::ui::components::image::ImageSource;
 use crate::ui::{Size, flow::Location3, layout::Geometry, style::LayerKind};
@@ -217,7 +217,7 @@ fn run_composite(
 ) {
 	let builtins = besl::Builtins::new();
 	let program = compile_shader_vm(&simple_compute::compile_test_program(&builtins, source));
-	let mut push_constant = Buffer::new(program.push_constant_layout().expect("region push constants").clone());
+	let mut push_constant = program.push_constant_buffer();
 	push_constant.write("origin", Value::Vec2U(region.origin)).unwrap();
 	push_constant.write("extent", Value::Vec2U(region.push_extent())).unwrap();
 	if let Some(target) = target {
@@ -225,9 +225,9 @@ fn run_composite(
 	}
 	// Dispatch rounding produces excess threads; the extent guard must make them no-ops.
 	for x in 0..threads {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = program.bindings();
 		for (name, image) in images.iter_mut() {
-			descriptors.bind_image(slot(&program, name), image);
+			descriptors.bind_image(*name, image);
 		}
 		descriptors.bind_push_constant(&mut push_constant);
 		run_at(&program, &mut descriptors, [x, 0]);
@@ -237,11 +237,11 @@ fn run_composite(
 #[test]
 fn composite_besl_vm_places_the_premultiplied_layer_inside_the_region() {
 	// Premultiplied half-covered green, fully transparent, then a pixel outside the region.
-	let layer = || texture_2d(3, 1, &[[0.0, 0.5, 0.0, 0.5], [0.0, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.5]]);
-	let unwritten = || texture_2d(3, 1, &[[9.0; 4], [9.0; 4], [9.0; 4]]);
+	let layer = || Texture::from_texels(3, 1, &[[0.0, 0.5, 0.0, 0.5], [0.0, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.5]]);
+	let unwritten = || Texture::from_texels(3, 1, &[[9.0; 4], [9.0; 4], [9.0; 4]]);
 
 	// Over the scene.
-	let mut scene = texture_2d(3, 1, &[[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
+	let mut scene = Texture::from_texels(3, 1, &[[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
 	let (mut over, mut result) = (layer(), unwritten());
 	let mut images = [("scene", &mut scene), ("layer", &mut over), ("result", &mut result)];
 	run_composite(UI_COMPOSITE_BESL, &mut images, region(0, 0, 2, 1), None, 3);
@@ -260,14 +260,14 @@ fn composite_besl_vm_places_the_premultiplied_layer_inside_the_region() {
 
 #[test]
 fn composite_besl_vm_writes_a_blur_backdrop_where_its_window_starts() {
-	let mut scene = texture_2d(4, 1, &[[1.0, 0.0, 0.0, 1.0]; 4]);
-	let mut layer = texture_2d(
+	let mut scene = Texture::from_texels(4, 1, &[[1.0, 0.0, 0.0, 1.0]; 4]);
+	let mut layer = Texture::from_texels(
 		4,
 		1,
 		&[[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.5], [0.0; 4]],
 	);
 	// The backdrop image holds the screen from pixel 2 on.
-	let mut result = texture_2d(2, 1, &[[9.0; 4], [9.0; 4]]);
+	let mut result = Texture::from_texels(2, 1, &[[9.0; 4], [9.0; 4]]);
 	let mut images = [("scene", &mut scene), ("layer", &mut layer), ("result", &mut result)];
 	run_composite(UI_COMPOSITE_BESL, &mut images, region(2, 0, 2, 1), Some([2, 0]), 2);
 	assert_rgba_close(rgba(&result, [0, 0]), [0.5, 0.5, 0.0, 1.0], 0.0001);

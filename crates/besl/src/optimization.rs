@@ -445,7 +445,7 @@ mod tests {
 	use super::{OptimizationReport, optimize};
 	use crate::{
 		BindingTypes, Expressions, Node, NodeId, Nodes, Program, compile_to_besl,
-		vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Value},
+		vm::{ExecutableProgram, ResourceSlot, Value},
 	};
 
 	/// Returns the linked program with its `main` function.
@@ -612,18 +612,13 @@ mod tests {
 		let executable = ExecutableProgram::compile(&program).expect("Expected optimized fixture to compile for the VM");
 		let counter_slot = ResourceSlot::new(0);
 		let result_slot = ResourceSlot::new(1);
-		let mut counter = Buffer::new(
-			executable
-				.buffer_layout(counter_slot)
-				.expect("Expected counter layout")
-				.clone(),
-		);
-		let mut result = Buffer::new(executable.buffer_layout(result_slot).expect("Expected result layout").clone());
+		let mut counter = executable.buffer(counter_slot);
+		let mut result = executable.buffer(result_slot);
 		counter
 			.write("count", Value::U32(0))
 			.expect("Expected counter initialization");
 
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_buffer(counter_slot, &mut counter);
 		descriptors.bind_buffer(result_slot, &mut result);
 		executable.run_main(&mut descriptors).expect("Expected VM execution");

@@ -195,10 +195,10 @@ impl ProgramTransform for CommonShaderGenerator {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Value};
+	use besl::vm::Value;
 
 	use super::common_shader_module;
-	use crate::rendering::shader_vm_test::{buffer, compile, run_at, slot};
+	use crate::rendering::shader_vm_test::{compile, run_at};
 
 	/// Every standalone visibility shader still links when any one feature is left out, so taking out a feature's
 	/// statements never leaves a statement reading something they declared.
@@ -301,11 +301,10 @@ mod tests {
 		let program = compile(&besl::lex(&builtins, root).expect(
 			"Failed to lex a common shader VM test. The most likely cause is an unresolved portable helper or test binding.",
 		));
-		let mut results = buffer(&program, slot(&program, "results"));
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot(&program, "results"), &mut results);
+		let mut results = program.buffer("results");
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer("results", &mut results);
 		run_at(&program, &mut descriptors, [0, 0]);
-		drop(descriptors);
 
 		let read = |name: &str| -> Vec<f32> {
 			match results.read(name).expect("Missing common shader result.") {

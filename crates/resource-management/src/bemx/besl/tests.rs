@@ -1,7 +1,7 @@
 //! Runs lowered BEMX graphs in the BESL VM and checks the values they compute.
 
 use besl::parser::Node;
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Texture, Value, output_slot};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Texture, Value};
 
 use super::{Backdrop, Coordinates, Input, LowerError, Lowering, ScreenAxis, Stage};
 use crate::bemx::{self, NodeId, Type};
@@ -139,37 +139,20 @@ fn evaluate(source: &str) -> ([f32; 3], f32) {
 		besl::lex(&builtins, program).expect("Failed to link a lowered graph. The most likely cause is invalid lowered BESL.");
 	let executable = ExecutableProgram::compile(&program)
 		.expect("Failed to compile a lowered graph for the VM. The most likely cause is missing VM intrinsic support.");
-	let mut outputs: [Buffer; 2] = std::array::from_fn(|location| {
-		Buffer::new(
-			executable
-				.output_layout(location as u8)
-				.expect("Every output is assigned.")
-				.clone(),
-		)
-	});
 	let mut albedo = Texture::new(1, 1).expect("A one-texel texture is valid.");
 	albedo.write([0, 0], ALBEDO).expect("The texel is inside the texture.");
 
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(ResourceSlot::new(0), &mut albedo);
+	let mut descriptors = executable.bindings();
+	descriptors.bind_texture(ResourceSlot::new(0), &mut albedo);
 
-		for (location, output) in outputs.iter_mut().enumerate() {
-			descriptors.bind_buffer(output_slot(location as u8), output);
-		}
+	executable
+		.run_main(&mut descriptors)
+		.expect("Failed to run a lowered graph. The most likely cause is incomplete BESL VM support.");
 
-		executable
-			.run_main(&mut descriptors)
-			.expect("Failed to run a lowered graph. The most likely cause is incomplete BESL VM support.");
-	}
-
-	let Value::Vec3F(base_color) = outputs[0].read("base_color").expect("The base colour is an output.") else {
-		panic!("The base colour output is a vec3f.");
-	};
-
+	let output = |location: u8| descriptors.output(location).expect("Every output is assigned.");
 	(
-		base_color,
-		outputs[1].read_f32("roughness").expect("The roughness is an output."),
+		output(0).try_into().expect("The base colour output is a vec3f."),
+		output(1).try_into().expect("The roughness output is an f32."),
 	)
 }
 

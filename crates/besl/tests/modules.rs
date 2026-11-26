@@ -1,5 +1,5 @@
 use besl::lexer::LexError;
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Value};
+use besl::vm::{ExecutableProgram, ResourceSlot, Value};
 use besl::{CompilationError, LoadedModule, ModuleLoader, ModuleQuery, Program, attach_modules, lex, parse};
 
 /// Finds the module files `root` needs in `files`, given as path and source pairs relative to the root's directory,
@@ -64,17 +64,11 @@ fn run(program: Program) -> Value {
 fn run_in_set(program: Program, set: u32) -> Value {
 	let slot = ResourceSlot::in_set(set, 0);
 	let executable = ExecutableProgram::compile(&program).expect("Expected the program to compile");
-	let layout = executable
-		.buffer_layout(slot)
-		.expect("Expected a result buffer layout")
-		.clone();
-	let mut results = Buffer::new_array(layout, 1).expect("Expected buffer storage");
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot, &mut results);
-		executable.run_main(&mut descriptors).expect("Expected main to run");
-	}
-	results.read_array_element(0).expect("Expected a result")
+	let mut results = executable.array_buffer(slot, 1);
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(slot, &mut results);
+	executable.run_main(&mut descriptors).expect("Expected main to run");
+	results.read(0).expect("Expected a result")
 }
 
 /// Expands to the declaration of the result buffer [`run`] reads, for use in `concat!`.

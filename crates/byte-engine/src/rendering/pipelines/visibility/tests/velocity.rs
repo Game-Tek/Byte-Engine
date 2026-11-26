@@ -1,7 +1,7 @@
 //! The velocity stage's contract: each pixel's motion since the previous frame, without jitter, in pixels, and the
 //! surface's previous linear depth. See the `Velocity` target in the rendering reference.
 
-use besl::vm::{DescriptorBindings, Texture, Value};
+use besl::vm::{Place, Texture, Value};
 use math::{Degrees, Point, UnitVector};
 use utils::Extent;
 
@@ -12,7 +12,7 @@ use super::{
 	TILE_WORKGROUP_WIDTH, VERTEX_INDICES, VERTEX_POSITIONS, asset_program, instance_texture, run_workgroup_containing,
 	write_meshlet,
 };
-use crate::rendering::shader_vm_test::{array_buffer, asset_source, buffer, compile, empty_image, rgba, slot, texture_2d};
+use crate::rendering::shader_vm_test::{asset_source, compile, empty_image, rgba};
 use crate::rendering::{Sink, View};
 
 const EXTENT: u32 = 8;
@@ -72,7 +72,7 @@ fn run_velocity_after(
 	let program = compile(&asset_program(&builtins, &asset_source("visibility/velocity.besl")));
 	let parameters: VelocityShaderParameters =
 		velocity_shader_parameters(sink, previous, FIXTURE_TABLE_LENGTH as u32, previous_models_valid);
-	let mut parameter_buffer = buffer(&program, slot(&program, "parameters"));
+	let mut parameter_buffer = program.buffer("parameters");
 	for (member, value) in [
 		("clip_to_world", matrix(parameters.clip_to_world)),
 		("current_view_projection", matrix(parameters.current_view_projection)),
@@ -88,38 +88,34 @@ fn run_velocity_after(
 
 	// One triangle, far wider than the view, on the plane z = WALL_Z in object space.
 	let vertices = [[-50.0, -50.0, WALL_Z], [50.0, -50.0, WALL_Z], [0.0, 50.0, WALL_Z]];
-	let mut positions = array_buffer(&program, slot(&program, VERTEX_POSITIONS), vertices.len());
-	let mut vertex_indices = array_buffer(&program, slot(&program, VERTEX_INDICES), vertices.len());
-	let mut primitive_indices = array_buffer(&program, slot(&program, PRIMITIVE_INDICES), vertices.len());
+	let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
+	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
+	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, vertices.len());
 	for (index, vertex) in vertices.into_iter().enumerate() {
-		positions
-			.write_array_element(index, Value::Vec3F(vertex))
-			.expect("wall vertex");
-		vertex_indices
-			.write_array_element(index, Value::U16(index as u16))
-			.expect("vertex index");
+		positions.write(index, Value::Vec3F(vertex)).expect("wall vertex");
+		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 		primitive_indices
-			.write_array_element(index, Value::U8(index as u8))
+			.write(index, Value::U8(index as u8))
 			.expect("triangle index");
 	}
-	let mut meshlets = array_buffer(&program, slot(&program, MESHLETS), 1);
+	let mut meshlets = program.array_buffer(MESHLETS, 1);
 	write_meshlet(
 		&mut meshlets,
 		0,
 		ShaderMeshletData::new(0, 0, [3, 1], [0.0; 4], [0.0; 4], [0.0, 0.0, -1.0], 2.0),
 	);
-	let mut mesh_levels = array_buffer(&program, slot(&program, MESH_LEVELS), 1);
-	let mut meshes = array_buffer(&program, slot(&program, MESH_DATA), FIXTURE_TABLE_LENGTH);
+	let mut mesh_levels = program.array_buffer(MESH_LEVELS, 1);
+	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
 	meshes
-		.write_array_member(0, "model", Value::Mat4x3F(translated(model_offset)))
+		.write(Place::from(0).member("model"), Value::Mat4x3F(translated(model_offset)))
 		.expect("mesh model matrix");
-	let mut previous_models = array_buffer(&program, slot(&program, "previous_models"), FIXTURE_TABLE_LENGTH);
+	let mut previous_models = program.array_buffer("previous_models", FIXTURE_TABLE_LENGTH);
 	if let Some(offset) = previous_offset {
 		previous_models
-			.write_array_element(0, Value::Mat4x3F(translated(offset)))
+			.write(0, Value::Mat4x3F(translated(offset)))
 			.expect("previous model");
 	}
-	let mut previous_positions = array_buffer(&program, slot(&program, "previous_vertex_positions"), vertices.len());
+	let mut previous_positions = program.array_buffer("previous_vertex_positions", vertices.len());
 
 	// The wall moves along x and y only, so its depth stays WALL_Z, and the jittered view gives every pixel the same
 	// device depth.
@@ -127,7 +123,7 @@ fn run_velocity_after(
 		let clip = sink.jittered_view().view_projection() * maths_rs::Vec4f::new(0.0, 0.0, depth_z, 1.0);
 		clip.z / clip.w
 	};
-	let mut depth = texture_2d(
+	let mut depth = Texture::from_texels(
 		EXTENT,
 		EXTENT,
 		&vec![[device_depth, 0.0, 0.0, 1.0]; (EXTENT * EXTENT) as usize],
@@ -137,21 +133,21 @@ fn run_velocity_after(
 	let mut output = empty_image(EXTENT, EXTENT);
 	let mut reactive = empty_image(EXTENT, EXTENT);
 
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "parameters"), &mut parameter_buffer);
-	descriptors.bind_buffer(slot(&program, MESH_DATA), &mut meshes);
-	descriptors.bind_buffer(slot(&program, MESHLETS), &mut meshlets);
-	descriptors.bind_buffer(slot(&program, MESH_LEVELS), &mut mesh_levels);
-	descriptors.bind_buffer(slot(&program, VERTEX_POSITIONS), &mut positions);
-	descriptors.bind_buffer(slot(&program, VERTEX_INDICES), &mut vertex_indices);
-	descriptors.bind_buffer(slot(&program, PRIMITIVE_INDICES), &mut primitive_indices);
-	descriptors.bind_buffer(slot(&program, "previous_models"), &mut previous_models);
-	descriptors.bind_buffer(slot(&program, "previous_vertex_positions"), &mut previous_positions);
-	descriptors.bind_texture(slot(&program, "depth"), &mut depth);
-	descriptors.bind_image(slot(&program, "primitive_index"), &mut triangle_indices);
-	descriptors.bind_image(slot(&program, "instance_index"), &mut instance_indices);
-	descriptors.bind_image(slot(&program, "velocity_output"), &mut output);
-	descriptors.bind_image(slot(&program, "reactive_output"), &mut reactive);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("parameters", &mut parameter_buffer);
+	descriptors.bind_buffer(MESH_DATA, &mut meshes);
+	descriptors.bind_buffer(MESHLETS, &mut meshlets);
+	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
+	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
+	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
+	descriptors.bind_buffer("previous_models", &mut previous_models);
+	descriptors.bind_buffer("previous_vertex_positions", &mut previous_positions);
+	descriptors.bind_texture("depth", &mut depth);
+	descriptors.bind_image("primitive_index", &mut triangle_indices);
+	descriptors.bind_image("instance_index", &mut instance_indices);
+	descriptors.bind_image("velocity_output", &mut output);
+	descriptors.bind_image("reactive_output", &mut reactive);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
 	rgba(&output, pixel)
 }

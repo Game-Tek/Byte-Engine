@@ -273,13 +273,10 @@ impl PreparedLut {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Texture, Value, output_slot};
+	use besl::vm::{Texture, Value};
 	use resource_management::resources::lut::{Lut, LutKind};
 
-	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, assert_rgba_close, buffer, compile_pixel_chain, empty_image, push_constant_buffer, rgba, run_pixel, slot,
-		texture_2d,
-	};
+	use crate::rendering::shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel};
 
 	// The step shaders, as paths under `assets/rendering`.
 	const LUT_SHADER: &str = "lut/apply.besl";
@@ -314,8 +311,7 @@ mod tests {
 				.expect("Expected a valid test LUT coordinate");
 		}
 		let shader_parameters = lut.parameters(strength);
-		let parameter_slot = slot(&program, "lut_parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("lut_parameters");
 		for (name, value) in [
 			("domain_min", shader_parameters.domain_min),
 			("domain_scale", shader_parameters.domain_scale),
@@ -327,7 +323,7 @@ mod tests {
 		}
 		// A fused chain applies the steps its mask sets; a lone step takes no mask.
 		let mut mask = (steps.len() > 1).then(|| {
-			let mut mask = push_constant_buffer(&program);
+			let mut mask = program.push_constant_buffer();
 			mask.write("steps", Value::U32((1 << steps.len()) - 1))
 				.expect("Expected a fused chain's step mask");
 			mask
@@ -335,18 +331,17 @@ mod tests {
 		colors
 			.iter()
 			.map(|color| {
-				let mut source = texture_2d(1, 1, &[*color]);
+				let mut source = Texture::from_texels(1, 1, &[*color]);
 				let mut result = empty_image(1, 1);
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_texture(slot(&program, "source"), &mut source);
-				descriptors.bind_texture(slot(&program, "lut_texture"), &mut table);
-				descriptors.bind_buffer(parameter_slot, &mut parameters);
+				let mut descriptors = program.bindings();
+				descriptors.bind_texture("source", &mut source);
+				descriptors.bind_texture("lut_texture", &mut table);
+				descriptors.bind_buffer("lut_parameters", &mut parameters);
 				if let Some(mask) = &mut mask {
 					descriptors.bind_push_constant(mask);
 				}
-				descriptors.bind_image(output_slot(0), &mut result);
+				descriptors.bind_output_image(0, &mut result);
 				run_pixel(&program, &mut descriptors, [0, 0], PIXEL_TILE, [1, 1]);
-				drop(descriptors);
 				rgba(&result, [0, 0])
 			})
 			.collect()

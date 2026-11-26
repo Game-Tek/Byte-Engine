@@ -61,23 +61,24 @@ pub(crate) fn online_docs_url(path: &str) -> String {
 
 /// Names the symbol a vertex shader's `input.vertex_index` lowers to: the current invocation's vertex index.
 ///
-/// Each graphics backend binds it to its native vertex system value, and the VM to
-/// [`builtin_vertex_index_slot`](crate::vm::builtin_vertex_index_slot). The `_besl_stage_` prefix, shared by every
-/// stage-input symbol, keeps the field's own name free for the shader's variables, so a `let vertex_index` can't
-/// collide with it after lowering.
+/// Each graphics backend binds it to its native vertex system value, and the VM to the value
+/// [`DescriptorBindings::set_vertex_index`](crate::vm::DescriptorBindings::set_vertex_index) sets. The `_besl_stage_`
+/// prefix, shared by every stage-input symbol, keeps the field's own name free for the shader's variables, so a
+/// `let vertex_index` can't collide with it after lowering.
 pub const VERTEX_INDEX_BUILTIN: &str = "_besl_stage_vertex_index";
 
 /// Names the symbol a vertex shader's `input.instance_index` lowers to: the current invocation's instance index.
 ///
-/// Each graphics backend binds it to its native instance system value, and the VM to
-/// [`builtin_instance_index_slot`](crate::vm::builtin_instance_index_slot).
+/// Each graphics backend binds it to its native instance system value, and the VM to the value
+/// [`DescriptorBindings::set_instance_index`](crate::vm::DescriptorBindings::set_instance_index) sets.
 pub const INSTANCE_INDEX_BUILTIN: &str = "_besl_stage_instance_index";
 
 /// Names the symbol a fragment shader's `input.primitive_index` lowers to: the index of the primitive that produced
 /// the current fragment.
 ///
 /// It counts the primitives of one draw from zero. Each graphics backend binds it to its native primitive ID, and the
-/// VM to [`builtin_primitive_index_slot`](crate::vm::builtin_primitive_index_slot).
+/// VM to the value [`DescriptorBindings::set_primitive_index`](crate::vm::DescriptorBindings::set_primitive_index)
+/// sets.
 pub const PRIMITIVE_INDEX_BUILTIN: &str = "_besl_stage_primitive_index";
 
 /// Names the collision-free semantic output used for a structural vertex `position` field.

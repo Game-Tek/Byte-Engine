@@ -367,13 +367,12 @@ fn motion_blur_shader_data(
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, ExecutableProgram, Value, WorkgroupState, output_slot};
+	use besl::vm::{ExecutableProgram, Lane, Texture, Value};
 
 	use super::*;
 	use crate::configuration::{ConfigurationValue, apply_setting};
 	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, assert_rgba_close, asset_source, binding_slot, buffer, compile, empty_image, lane_config, rgba, run_at,
-		run_pixel, slot, texture_2d,
+		PIXEL_TILE, assert_rgba_close, asset_source, compile, config, empty_image, rgba, run_at, run_pixel,
 	};
 
 	/// The shader declares one `bool` member per debug view, consecutive and in the order the Rust list declares them.
@@ -482,80 +481,72 @@ mod tests {
 	}
 
 	/// Links a checked-in motion blur shader.
-	fn program<'b>(builtins: &'b besl::Builtins, asset: &str) -> (besl::Program<'b>, ExecutableProgram) {
-		let linked = simple_compute::compile_test_program(builtins, &asset_source(asset));
-		let program = compile(&linked);
-		(linked, program)
+	fn program(asset: &str) -> ExecutableProgram {
+		compile(&simple_compute::compile_test_program(
+			&besl::Builtins::new(),
+			&asset_source(asset),
+		))
 	}
 
 	/// Runs the tile max over a `Velocity` image whose every row is `columns`, and returns each tile's longest blur.
 	fn tile_max(velocity: &mut besl::vm::Texture, fraction: f32) -> Vec<[f32; 2]> {
-		let builtins = besl::Builtins::new();
-		let (linked, program) = program(&builtins, "motion_blur/tile-max.besl");
-		let slot = |name| binding_slot(&linked, name);
-		let mut parameters = buffer(&program, slot("parameters"));
+		let program = program("motion_blur/tile-max.besl");
+		let mut parameters = program.buffer("parameters");
 		write_parameters(&mut parameters, fraction);
-		let mut tile_max = buffer(&program, slot("tile_max"));
+		let mut tile_max = program.buffer("tile_max");
 		let tiles = [WIDTH.div_ceil(TILE_WIDTH), HEIGHT.div_ceil(TILE_WIDTH)];
 		for tile_y in 0..tiles[1] {
 			for tile_x in 0..tiles[0] {
 				let width = TILE_MAX_WORKGROUP_WIDTH;
-				let configs: Vec<_> = (0..width * width)
-					.map(|lane| {
-						lane_config(lane).with_thread_id([tile_x * width + lane % width, tile_y * width + lane / width])
+				let lanes: Vec<_> = (0..width * width)
+					.map(|lane| Lane {
+						thread_idx: lane,
+						thread_id: [tile_x * width + lane % width, tile_y * width + lane / width],
+						..Lane::default()
 					})
 					.collect();
-				let mut workgroup = WorkgroupState::new();
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_texture(slot("velocity_texture"), velocity);
-				descriptors.bind_buffer(slot("parameters"), &mut parameters);
-				descriptors.bind_buffer(slot("tile_max"), &mut tile_max);
-				descriptors.bind_workgroup_state(&mut workgroup);
+				let mut descriptors = program.bindings();
+				descriptors.bind_texture("velocity_texture", velocity);
+				descriptors.bind_buffer("parameters", &mut parameters);
+				descriptors.bind_buffer("tile_max", &mut tile_max);
 				program
-					.run_workgroup(&mut descriptors, &configs)
+					.run_workgroup(&mut descriptors, &config(), &lanes)
 					.expect("The tile max workgroup runs in the VM.");
 			}
 		}
 		(0..(tiles[0] * tiles[1]) as usize)
-			.map(|index| match tile_max.read_array_element(index).expect("A tile max value") {
-				Value::Vec2F(value) => value,
-				value => panic!("Unexpected tile max value: {value:?}."),
-			})
+			.map(|index| tile_max.read_as::<[f32; 2]>(index).expect("A tile max value"))
 			.collect()
 	}
 
 	/// Blurs every pixel of an image whose every row is `columns`, through the three production stages, for a frame
 	/// whose shutter covers `fraction` of the motion.
 	fn blur(columns: &[Column], fraction: f32) -> Vec<[f32; 4]> {
-		let builtins = besl::Builtins::new();
 		assert_eq!(columns.len(), WIDTH as usize);
 		let row = |texel: &dyn Fn(&Column) -> [f32; 4]| -> Vec<[f32; 4]> {
 			(0..HEIGHT).flat_map(|_| columns.iter().map(texel)).collect()
 		};
-		let mut scene = texture_2d(WIDTH, HEIGHT, &row(&|column| column.color));
-		let mut velocity = texture_2d(
+		let mut scene = Texture::from_texels(WIDTH, HEIGHT, &row(&|column| column.color));
+		let mut velocity = Texture::from_texels(
 			WIDTH,
 			HEIGHT,
 			&row(&|column| [column.motion[0], column.motion[1], column.depth, column.depth]),
 		);
 		let tiles = tile_max(&mut velocity, fraction);
 
-		let (linked, neighbor_program) = program(&builtins, "motion_blur/neighbor-max.besl");
-		let neighbor_slot = |name| binding_slot(&linked, name);
-		let mut parameters = buffer(&neighbor_program, neighbor_slot("parameters"));
+		let neighbor_program = program("motion_blur/neighbor-max.besl");
+		let mut parameters = neighbor_program.buffer("parameters");
 		write_parameters(&mut parameters, fraction);
-		let mut tile_max = buffer(&neighbor_program, neighbor_slot("tile_max"));
+		let mut tile_max = neighbor_program.buffer("tile_max");
 		for (index, value) in tiles.iter().enumerate() {
-			tile_max
-				.write_array_element(index, Value::Vec2F(*value))
-				.expect("A tile max value");
+			tile_max.write(index, Value::Vec2F(*value)).expect("A tile max value");
 		}
-		let mut neighbor_max = buffer(&neighbor_program, neighbor_slot("neighbor_max"));
+		let mut neighbor_max = neighbor_program.buffer("neighbor_max");
 		for tile in 0..tiles.len() as u32 {
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_buffer(neighbor_slot("parameters"), &mut parameters);
-			descriptors.bind_buffer(neighbor_slot("tile_max"), &mut tile_max);
-			descriptors.bind_buffer(neighbor_slot("neighbor_max"), &mut neighbor_max);
+			let mut descriptors = neighbor_program.bindings();
+			descriptors.bind_buffer("parameters", &mut parameters);
+			descriptors.bind_buffer("tile_max", &mut tile_max);
+			descriptors.bind_buffer("neighbor_max", &mut neighbor_max);
 			run_at(
 				&neighbor_program,
 				&mut descriptors,
@@ -563,27 +554,25 @@ mod tests {
 			);
 		}
 
-		let (_, gather) = program(&builtins, "motion_blur/gather.besl");
-		let mut gather_parameters = buffer(&gather, slot(&gather, "parameters"));
+		let gather = program("motion_blur/gather.besl");
+		let mut gather_parameters = gather.buffer("parameters");
 		write_parameters(&mut gather_parameters, fraction);
-		let mut gather_neighbors = buffer(&gather, slot(&gather, "neighbor_max"));
+		let mut gather_neighbors = gather.buffer("neighbor_max");
 		for index in 0..tiles.len() {
-			let value = neighbor_max.read_array_element(index).expect("A neighbor max value");
-			gather_neighbors
-				.write_array_element(index, value)
-				.expect("A neighbor max value");
+			let value = neighbor_max.read(index).expect("A neighbor max value");
+			gather_neighbors.write(index, value).expect("A neighbor max value");
 		}
 		let mut result = empty_image(WIDTH, HEIGHT);
 		let mut debug_targets = empty_image(WIDTH, HEIGHT);
 		for y in 0..HEIGHT {
 			for x in 0..WIDTH {
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_texture(slot(&gather, "scene_texture"), &mut scene);
-				descriptors.bind_texture(slot(&gather, "velocity_texture"), &mut velocity);
-				descriptors.bind_buffer(slot(&gather, "parameters"), &mut gather_parameters);
-				descriptors.bind_buffer(slot(&gather, "neighbor_max"), &mut gather_neighbors);
-				descriptors.bind_image(slot(&gather, "debug_view_targets"), &mut debug_targets);
-				descriptors.bind_image(output_slot(0), &mut result);
+				let mut descriptors = gather.bindings();
+				descriptors.bind_texture("scene_texture", &mut scene);
+				descriptors.bind_texture("velocity_texture", &mut velocity);
+				descriptors.bind_buffer("parameters", &mut gather_parameters);
+				descriptors.bind_buffer("neighbor_max", &mut gather_neighbors);
+				descriptors.bind_image("debug_view_targets", &mut debug_targets);
+				descriptors.bind_output_image(0, &mut result);
 				run_pixel(&gather, &mut descriptors, [x, y], PIXEL_TILE, [WIDTH, HEIGHT]);
 			}
 		}
@@ -671,7 +660,7 @@ mod tests {
 		let row: Vec<_> = (0..HEIGHT)
 			.flat_map(|_| columns.iter().map(|column| [column.motion[0], column.motion[1], 1.0, 1.0]))
 			.collect();
-		let mut velocity = texture_2d(WIDTH, HEIGHT, &row);
+		let mut velocity = Texture::from_texels(WIDTH, HEIGHT, &row);
 		let tiles = tile_max(&mut velocity, 0.5);
 		let close = |actual: [f32; 2], expected: [f32; 2]| {
 			(actual[0] - expected[0]).abs() < 1e-4 && (actual[1] - expected[1]).abs() < 1e-4

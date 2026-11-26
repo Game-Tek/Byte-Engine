@@ -193,6 +193,25 @@ impl Texture {
 		})
 	}
 
+	/// Creates a `width` by `height` texture that holds the float `texels`, row by row from the top.
+	///
+	/// # Panics
+	///
+	/// Panics when `texels` doesn't hold exactly `width * height` texels, or when either extent is zero.
+	pub fn from_texels(width: u32, height: u32, texels: &[[f32; 4]]) -> Self {
+		assert_eq!(
+			texels.len(),
+			width as usize * height as usize,
+			"Invalid VM texture texels. The most likely cause is a texel list that doesn't match the {width}x{height} extent. Pass one texel for every pixel, row by row."
+		);
+		let mut texture = Self::new(width, height)
+			.unwrap_or_else(|error| panic!("Invalid VM texture extent: {error} Give the texture at least one texel."));
+		for (texel, value) in texture.texels.iter_mut().zip(texels) {
+			*texel = Texel::Float(*value);
+		}
+		texture
+	}
+
 	/// Adds the next explicit mip level used by CPU shader fixtures.
 	pub fn add_mip(&mut self, mip: Texture) {
 		self.mips.push(mip);
@@ -225,9 +244,9 @@ impl Texture {
 		Ok(())
 	}
 
-	/// Fetches one texel of mip zero without interpolation.
-	pub fn fetch(&self, coord: [u32; 2]) -> Result<Value, VmError> {
-		self.fetch_layer(coord, 0)
+	/// Fetches one float texel of mip zero without interpolation.
+	pub fn fetch(&self, coord: [u32; 2]) -> Result<[f32; 4], VmError> {
+		self.fetch_texel([coord[0], coord[1], 0])
 	}
 
 	/// Fetches one texel from a two-dimensional array layer without interpolation.
@@ -236,8 +255,8 @@ impl Texture {
 	}
 
 	/// Fetches one unsigned integer texel without interpolation.
-	pub fn fetch_u32(&self, coord: [u32; 2]) -> Result<Value, VmError> {
-		Ok(Value::U32(self.unsigned_texel([coord[0], coord[1], 0])?))
+	pub fn fetch_u32(&self, coord: [u32; 2]) -> Result<u32, VmError> {
+		self.unsigned_texel([coord[0], coord[1], 0])
 	}
 
 	/// Fetches one texel of mip zero of an integer texture, as the `vec4u` its reads return: the texel in `x`.
@@ -266,7 +285,11 @@ impl Texture {
 			return Ok(Value::Vec4U([0; 4]));
 		}
 		// A nearest mip filter rounds the level, with halves going to the coarser one.
-		let level = if lod.is_finite() { (lod + 0.5).floor().max(0.0) as usize } else { 0 };
+		let level = if lod.is_finite() {
+			(lod + 0.5).floor().max(0.0) as usize
+		} else {
+			0
+		};
 		let texture = match level {
 			0 => self,
 			level => self.mips.get(level - 1).unwrap_or_else(|| self.mips.last().unwrap_or(self)),

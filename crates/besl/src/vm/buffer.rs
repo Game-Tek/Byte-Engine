@@ -2,6 +2,74 @@
 
 use super::*;
 
+/// The most steps a [`Place`] holds: an element, a member, an element of it, and the fields of nested structs.
+const MAX_PLACE_STEPS: usize = 8;
+
+/// One step of a [`Place`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step<'a> {
+	Member(&'a str),
+	Element(usize),
+}
+
+/// The `Place` struct names one value inside a [`Buffer`], the way a shader expression names it after the binding, so
+/// a test reads and writes the value the shader does.
+///
+/// Start from a member name or an element index and chain the rest. For the shader's `result.count`, the place is
+/// `"count"`; for `items.items[1].value`, `Place::from("items").at(1).member("value")`; and for element 3 of a
+/// runtime array `instances[3].sprite_id`, `Place::from(3).member("sprite_id")`. A member name or an index alone
+/// converts, so the first two steps need no `Place`.
+///
+/// Next, pass the place to [`Buffer::read`], [`Buffer::read_as`], or [`Buffer::write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place<'a> {
+	steps: [Step<'a>; MAX_PLACE_STEPS],
+	/// The steps taken, which exceeds `MAX_PLACE_STEPS` for a place too deep to hold.
+	len: usize,
+}
+
+impl<'a> Place<'a> {
+	const fn start(step: Step<'a>) -> Self {
+		Self {
+			steps: [step; MAX_PLACE_STEPS],
+			len: 1,
+		}
+	}
+
+	/// Steps into member or struct field `name` of the place.
+	pub const fn member(self, name: &'a str) -> Self {
+		self.step(Step::Member(name))
+	}
+
+	/// Steps into element `index` of the place, an array member.
+	pub const fn at(self, index: usize) -> Self {
+		self.step(Step::Element(index))
+	}
+
+	const fn step(mut self, step: Step<'a>) -> Self {
+		if self.len < MAX_PLACE_STEPS {
+			self.steps[self.len] = step;
+		}
+		// Counting a step that didn't fit lets `Buffer` report the place instead of reading a shorter one.
+		self.len += 1;
+		self
+	}
+}
+
+impl<'a> From<&'a str> for Place<'a> {
+	/// Names member `name` of a buffer.
+	fn from(name: &'a str) -> Self {
+		Self::start(Step::Member(name))
+	}
+}
+
+impl From<usize> for Place<'_> {
+	/// Names element `index` of an array buffer.
+	fn from(index: usize) -> Self {
+		Self::start(Step::Element(index))
+	}
+}
+
 /// The `Buffer` struct provides mutable CPU storage for binding structured host data to a VM invocation.
 #[derive(Debug)]
 pub struct Buffer {
@@ -19,8 +87,8 @@ impl Buffer {
 
 	/// Allocates contiguous storage for `element_count` instances of one runtime buffer element layout.
 	///
-	/// Next, initialize fields with [`Self::write_array_member`] before binding the buffer.
-	pub fn new_array(layout: BufferLayout, element_count: usize) -> Result<Self, VmError> {
+	/// Next, initialize its elements with [`Self::write`] before binding the buffer.
+	pub(super) fn new_array(layout: BufferLayout, element_count: usize) -> Result<Self, VmError> {
 		let byte_count = layout
 			.size()
 			.checked_mul(element_count)
@@ -34,164 +102,105 @@ impl Buffer {
 		})
 	}
 
-	pub fn layout(&self) -> &BufferLayout {
-		&self.layout
-	}
-
 	pub fn bytes(&self) -> &[u8] {
 		&self.data
 	}
 
-	/// Writes one named member in an array-buffer element.
-	pub fn write_array_member(&mut self, index: usize, member_name: &str, value: Value) -> Result<(), VmError> {
-		let (offset, value_type) = self.array_member_slot(index, member_name)?;
+	/// Reads the value at `place`.
+	///
+	/// To get the value as a Rust type, such as `u32` or `[f32; 4]`, call [`Self::read_as`].
+	pub fn read<'p>(&self, place: impl Into<Place<'p>>) -> Result<Value, VmError> {
+		let (offset, value_type) = self.resolve(&place.into())?;
+		self.read_value(offset, value_type)
+	}
+
+	/// Reads the value at `place` as `T`, the Rust type of its BESL type: a scalar, or an array of scalars for a
+	/// vector or matrix.
+	pub fn read_as<'p, T: TryFrom<Value, Error = VmError>>(&self, place: impl Into<Place<'p>>) -> Result<T, VmError> {
+		self.read(place)?.try_into()
+	}
+
+	/// Writes `value` at `place`. The value must have the type the layout gives the place.
+	pub fn write<'p>(&mut self, place: impl Into<Place<'p>>, value: Value) -> Result<(), VmError> {
+		let (offset, value_type) = self.resolve(&place.into())?;
 		let value_type = value_type.clone();
 		self.write_value(offset, &value_type, &value)
 	}
 
-	/// Reads one named member of an array-buffer element.
-	pub fn read_array_member(&self, index: usize, member_name: &str) -> Result<Value, VmError> {
-		let (offset, value_type) = self.array_member_slot(index, member_name)?;
-		self.read_value(offset, value_type)
-	}
-
-	/// Returns the byte offset and type of one scalar member inside array element `index`.
-	fn array_member_slot(&self, index: usize, member_name: &str) -> Result<(usize, &ValueType), VmError> {
-		let member = self.member_layout(member_name)?;
-		if member.count() != 1 {
-			return Err(VmError::UnsupportedBufferLayout {
-				message: format!("Array member `{member_name}` requires a nested element index"),
-			});
+	/// Returns the byte offset and type of the value `place` names, walking the layout one step at a time.
+	fn resolve(&self, place: &Place<'_>) -> Result<(usize, &ValueType), VmError> {
+		let invalid = |message: String| VmError::UnsupportedBufferLayout { message };
+		if place.len > MAX_PLACE_STEPS {
+			return Err(invalid(format!(
+				"A place of {} steps is deeper than the {MAX_PLACE_STEPS} a buffer layout can nest",
+				place.len
+			)));
 		}
-		Ok((self.array_element_offset(index)? + member.offset(), member.value_type()))
-	}
+		let mut steps = place.steps[..place.len].iter().copied().peekable();
 
-	/// Writes one whole element of a runtime-sized buffer whose element is a scalar or vector, such as `u16[]`.
-	pub fn write_array_element(&mut self, index: usize, value: Value) -> Result<(), VmError> {
-		let value_type = self.scalar_element_type()?.clone();
-		let offset = self.array_element_offset(index)?;
-		self.write_value(offset, &value_type, &value)
-	}
-
-	/// Reads one whole element of a runtime-sized buffer whose element is a scalar or vector.
-	pub fn read_array_element(&self, index: usize) -> Result<Value, VmError> {
-		let offset = self.array_element_offset(index)?;
-		self.read_value(offset, self.scalar_element_type()?)
-	}
-
-	/// Reads a VM value from the buffer layout by member name.
-	pub fn read(&self, member_name: &str) -> Result<Value, VmError> {
-		let member = self.member_layout(member_name)?;
-		if member.count() != 1 {
-			return Err(VmError::UnsupportedBufferLayout {
-				message: format!("Array member `{}` requires an element index", member_name),
-			});
+		// A buffer whose only member is a fixed array is an array buffer. The shader still names that member, so
+		// a place may too.
+		if let (Some(alias), Some(Step::Member(name))) = (self.layout.array_member.as_deref(), steps.peek())
+			&& alias == *name
+		{
+			steps.next();
 		}
 
-		self.read_value(member.offset, &member.value_type)
-	}
-
-	/// Reads one array element from a VM buffer member.
-	pub fn read_indexed(&self, member_name: &str, index: usize) -> Result<Value, VmError> {
-		let member = self.member_layout(member_name)?;
-		let offset = member.element_offset(index)?;
-		self.read_value(offset, member.value_type())
-	}
-
-	/// Reads one field from a struct-valued VM buffer member.
-	pub fn read_field(&self, member_name: &str, field_name: &str) -> Result<Value, VmError> {
-		let member = self.member_layout(member_name)?;
-		if member.count() != 1 {
-			return Err(VmError::UnsupportedBufferLayout {
-				message: format!("Array member `{}` requires an element index", member_name),
-			});
-		}
-		self.read_indexed_field(member_name, 0, field_name)
-	}
-
-	/// Reads one field from a struct array element in a VM buffer member.
-	pub fn read_indexed_field(&self, member_name: &str, index: usize, field_name: &str) -> Result<Value, VmError> {
-		let member = self.member_layout(member_name)?;
-		let field = member
-			.value_type()
-			.field(field_name)
-			.ok_or_else(|| VmError::UnknownBufferMember {
-				member: format!("{}.{}", member_name, field_name),
-			})?;
-		let offset = member.element_offset(index)? + field.offset();
-		self.read_value(offset, field.value_type())
-	}
-
-	/// Writes a VM value into the buffer layout by member name.
-	pub fn write(&mut self, member_name: &str, value: Value) -> Result<(), VmError> {
-		let (offset, value_type) = {
-			let member = self.member_layout(member_name)?;
-			if member.count() != 1 {
-				return Err(VmError::UnsupportedBufferLayout {
-					message: format!("Array member `{}` requires an element index", member_name),
-				});
+		// The element of an array buffer. A buffer that isn't an array holds its members at offset zero.
+		let element = match steps.peek() {
+			Some(Step::Element(index)) => {
+				let offset = self.array_element_offset(*index)?;
+				steps.next();
+				Some(offset)
 			}
-			(member.offset, member.value_type.clone())
+			_ => None,
+		};
+		let mut offset = element.unwrap_or(0);
+		let mut value_type = match &self.layout.element {
+			// A scalar or vector element is a value by itself, and nothing but its index names it.
+			Some(value_type) if element.is_some() => value_type,
+			Some(_) => {
+				return Err(invalid(
+					"An array of scalars or vectors requires an element index".to_string(),
+				));
+			}
+			None => {
+				let Some(Step::Member(name)) = steps.next() else {
+					return Err(invalid(
+						"The place stops at a whole struct or steps into an element that isn't an array. Name one of its members"
+							.to_string(),
+					));
+				};
+				let member = self.member_layout(name)?;
+				match steps.peek() {
+					Some(Step::Element(index)) => {
+						offset += member.element_offset(*index)?;
+						steps.next();
+					}
+					_ if member.count() != 1 => {
+						return Err(invalid(format!("Array member `{name}` requires an element index")));
+					}
+					_ => offset += member.offset(),
+				}
+				member.value_type()
+			}
 		};
 
-		self.write_value(offset, &value_type, &value)
-	}
-
-	/// Writes one array element in a VM buffer member.
-	pub fn write_indexed(&mut self, member_name: &str, index: usize, value: Value) -> Result<(), VmError> {
-		let (offset, value_type) = {
-			let member = self.member_layout(member_name)?;
-			(member.element_offset(index)?, member.value_type().clone())
-		};
-		self.write_value(offset, &value_type, &value)
-	}
-
-	/// Writes one field in a struct-valued VM buffer member.
-	pub fn write_field(&mut self, member_name: &str, field_name: &str, value: Value) -> Result<(), VmError> {
-		let member = self.member_layout(member_name)?;
-		if member.count() != 1 {
-			return Err(VmError::UnsupportedBufferLayout {
-				message: format!("Array member `{}` requires an element index", member_name),
-			});
+		// The fields of nested structs. A struct field is never an array, so only member steps remain.
+		for step in steps {
+			let Step::Member(name) = step else {
+				return Err(invalid(format!(
+					"A `{}` has no elements to index. Index only array members and array buffers",
+					value_type.name()
+				)));
+			};
+			let field = value_type.field(name).ok_or_else(|| VmError::UnknownBufferMember {
+				member: format!("{}.{name}", value_type.name()),
+			})?;
+			offset += field.offset();
+			value_type = field.value_type();
 		}
-		self.write_indexed_field(member_name, 0, field_name, value)
-	}
-
-	/// Writes one field in a struct array element in a VM buffer member.
-	pub fn write_indexed_field(
-		&mut self,
-		member_name: &str,
-		index: usize,
-		field_name: &str,
-		value: Value,
-	) -> Result<(), VmError> {
-		let (offset, value_type) = {
-			let member = self.member_layout(member_name)?;
-			let field = member
-				.value_type()
-				.field(field_name)
-				.ok_or_else(|| VmError::UnknownBufferMember {
-					member: format!("{}.{}", member_name, field_name),
-				})?;
-			(member.element_offset(index)? + field.offset(), field.value_type().clone())
-		};
-		self.write_value(offset, &value_type, &value)
-	}
-
-	/// Reads an `f32` member from the buffer layout by name.
-	pub fn read_f32(&self, member_name: &str) -> Result<f32, VmError> {
-		match self.read(member_name)? {
-			Value::F32(value) => Ok(value),
-			value => Err(VmError::mismatch("f32", value.value_type().name())),
-		}
-	}
-
-	/// Reads an `f16` member from the buffer layout by name.
-	pub fn read_f16(&self, member_name: &str) -> Result<f16, VmError> {
-		match self.read(member_name)? {
-			Value::F16(value) => Ok(value),
-			value => Err(VmError::mismatch("f16", value.value_type().name())),
-		}
+		Ok((offset, value_type))
 	}
 
 	pub(super) fn read_value(&self, offset: usize, value_type: &ValueType) -> Result<Value, VmError> {
@@ -323,13 +332,6 @@ impl Buffer {
 	fn member_layout(&self, member_name: &str) -> Result<&BufferMemberLayout, VmError> {
 		self.layout.member(member_name).ok_or_else(|| VmError::UnknownBufferMember {
 			member: member_name.to_string(),
-		})
-	}
-
-	/// Returns the element type of a scalar or vector runtime array.
-	fn scalar_element_type(&self) -> Result<&ValueType, VmError> {
-		self.layout.element.as_ref().ok_or_else(|| VmError::UnsupportedBufferLayout {
-			message: "Whole-element access needs a scalar or vector runtime array. The most likely cause is a struct element, which is written by member with write_array_member.".to_string(),
 		})
 	}
 

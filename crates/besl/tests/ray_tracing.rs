@@ -2,8 +2,8 @@
 
 use besl::lexer::LexError;
 use besl::vm::{
-	AccelerationStructure, BottomLevelStructure, Buffer, DescriptorBindings, ExecutableProgram, Instance, RayTracingPipeline,
-	ResourceSlot, Value, VmError,
+	AccelerationStructure, BottomLevelStructure, Buffer, ExecutableProgram, Instance, Place, RayTracingPipeline, ResourceSlot,
+	Value, VmError,
 };
 use besl::{CompilationError, compile_to_besl};
 
@@ -85,15 +85,9 @@ fn compile(source: &str) -> ExecutableProgram {
 	ExecutableProgram::compile(&program).expect("Expected the shader to compile")
 }
 
-/// Allocates `count` elements of the results array that `executable` declares.
-fn results(executable: &ExecutableProgram, count: usize) -> Buffer {
-	let layout = executable.buffer_layout(RESULTS).expect("Expected a results buffer").clone();
-	Buffer::new_array(layout, count).expect("Expected results storage")
-}
-
 /// Runs `executable` as a compute shader against `scene`, writing to `results`.
 fn run(executable: &ExecutableProgram, scene: &AccelerationStructure, results: &mut Buffer) -> Result<(), VmError> {
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	descriptors.bind_acceleration_structure(SCENE, scene);
 	descriptors.bind_buffer(RESULTS, results);
 	executable.run_main(&mut descriptors)
@@ -107,9 +101,10 @@ fn trace(
 	width: u32,
 	surfaces: &mut Buffer,
 ) -> Result<(), VmError> {
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_acceleration_structure(SCENE, scene);
-	descriptors.bind_buffer(RESULTS, surfaces);
+	// The pipeline's bindings resolve the names its ray generation shader declares.
+	let mut descriptors = pipeline.bindings();
+	descriptors.bind_acceleration_structure("scene", scene);
+	descriptors.bind_buffer("surfaces", surfaces);
 	pipeline.trace_rays(&mut descriptors, records, [width, 1, 1])
 }
 
@@ -148,11 +143,11 @@ fn intersect_reports_the_nearest_triangle_and_its_record() {
 		],
 		vec![instance(IDENTITY, 7, 0, 0), instance(lowered, 9, 4, 1)],
 	);
-	let mut hits = results(&executable, 1);
+	let mut hits = executable.array_buffer(RESULTS, 1);
 
 	run(&executable, &scene, &mut hits).expect("Expected the query to run");
 
-	let member = |name| hits.read_array_member(0, name).expect("Expected a hit member");
+	let member = |name| hits.read(Place::from(0).member(name)).expect("Expected a hit member");
 	// The record is the instance's hit group offset plus the geometry index.
 	assert_eq!(member("record"), Value::U32(5));
 	assert_eq!(member("distance"), Value::F32(4.0));
@@ -199,14 +194,14 @@ fn ray_queries_skip_instances_whose_mask_shares_no_bit() {
 			},
 		],
 	);
-	let mut distances = results(&executable, 3);
+	let mut distances = executable.array_buffer(RESULTS, 3);
 
 	run(&executable, &scene, &mut distances).expect("Expected the queries to run");
 
 	// A query tests only the low 8 bits of its mask, and a miss reports a distance of -1.
-	assert_eq!(distances.read_array_element(0), Ok(Value::F32(5.0)));
-	assert_eq!(distances.read_array_element(1), Ok(Value::F32(-1.0)));
-	assert_eq!(distances.read_array_element(2), Ok(Value::F32(3.0)));
+	assert_eq!(distances.read(0), Ok(Value::F32(5.0)));
+	assert_eq!(distances.read(1), Ok(Value::F32(-1.0)));
+	assert_eq!(distances.read(2), Ok(Value::F32(3.0)));
 }
 
 #[test]
@@ -235,13 +230,13 @@ fn trace_occlusion_reports_hits_within_the_interval() {
 		"#,
 	);
 	let scene = single(vec![vec![triangle_ahead_of(0.0, 5.0)]]);
-	let mut occluded = results(&executable, 4);
+	let mut occluded = executable.array_buffer(RESULTS, 4);
 
 	run(&executable, &scene, &mut occluded).expect("Expected the queries to run");
 
 	// The triangle lies at distance 5, and both ends of an interval belong to it.
 	let occluded = (0..4)
-		.map(|index| occluded.read_array_element(index).expect("Expected a result"))
+		.map(|index| occluded.read(index).expect("Expected a result"))
 		.collect::<Vec<_>>();
 	assert_eq!(occluded, [Value::U32(0), Value::U32(1), Value::U32(1), Value::U32(0)]);
 }
@@ -261,7 +256,7 @@ fn ray_queries_reject_an_interval_the_gpu_leaves_undefined() {
 		"#,
 	);
 	let scene = AccelerationStructure::new(Vec::new(), Vec::new());
-	let mut occluded = results(&executable, 1);
+	let mut occluded = executable.array_buffer(RESULTS, 1);
 
 	assert_eq!(
 		run(&executable, &scene, &mut occluded),
@@ -275,7 +270,7 @@ fn ray_queries_reject_an_interval_the_gpu_leaves_undefined() {
 #[test]
 fn invoke_runs_the_closest_hit_of_the_hit_record() {
 	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = results(&ray_generation, 2);
+	let mut surfaces = ray_generation.array_buffer(RESULTS, 2);
 	let pipeline = RayTracingPipeline::new(
 		ray_generation,
 		vec![
@@ -290,24 +285,33 @@ fn invoke_runs_the_closest_hit_of_the_hit_record() {
 	// Record 0 runs hit group 1, and record 1 runs hit group 0.
 	trace(&pipeline, &scene, &[1, 0], 2, &mut surfaces).expect("Expected the trace to run");
 
-	assert_eq!(surfaces.read_array_member(0, "albedo"), Ok(Value::Vec3F([0.0, 1.0, 0.0])));
-	assert_eq!(surfaces.read_array_member(0, "distance"), Ok(Value::F32(5.0)));
-	assert_eq!(surfaces.read_array_member(1, "albedo"), Ok(Value::Vec3F([1.0, 0.0, 0.0])));
-	assert_eq!(surfaces.read_array_member(1, "distance"), Ok(Value::F32(3.0)));
+	assert_eq!(
+		surfaces.read(Place::from(0).member("albedo")),
+		Ok(Value::Vec3F([0.0, 1.0, 0.0]))
+	);
+	assert_eq!(surfaces.read(Place::from(0).member("distance")), Ok(Value::F32(5.0)));
+	assert_eq!(
+		surfaces.read(Place::from(1).member("albedo")),
+		Ok(Value::Vec3F([1.0, 0.0, 0.0]))
+	);
+	assert_eq!(surfaces.read(Place::from(1).member("distance")), Ok(Value::F32(3.0)));
 }
 
 #[test]
 fn invoke_leaves_the_payload_of_a_miss_unchanged() {
 	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = results(&ray_generation, 1);
+	let mut surfaces = ray_generation.array_buffer(RESULTS, 1);
 	let pipeline = RayTracingPipeline::new(ray_generation, vec![compile(&closest_hit("vec3f(1.0, 0.0, 0.0)"))])
 		.expect("Expected a valid pipeline");
 	let scene = single(vec![vec![TRIANGLE_ASIDE]]);
 
 	trace(&pipeline, &scene, &[0], 1, &mut surfaces).expect("Expected the trace to run");
 
-	assert_eq!(surfaces.read_array_member(0, "albedo"), Ok(Value::Vec3F([0.25, 0.5, 0.75])));
-	assert_eq!(surfaces.read_array_member(0, "distance"), Ok(Value::F32(-1.0)));
+	assert_eq!(
+		surfaces.read(Place::from(0).member("albedo")),
+		Ok(Value::Vec3F([0.25, 0.5, 0.75]))
+	);
+	assert_eq!(surfaces.read(Place::from(0).member("distance")), Ok(Value::F32(-1.0)));
 }
 
 #[test]
@@ -353,7 +357,7 @@ fn invoke_outside_ray_generation_is_rejected() {
 		}
 		"#,
 	);
-	let mut surfaces = results(&compute, 1);
+	let mut surfaces = compute.array_buffer(RESULTS, 1);
 
 	assert_eq!(
 		run(&compute, &AccelerationStructure::new(Vec::new(), Vec::new()), &mut surfaces),
@@ -410,7 +414,7 @@ fn closest_hits_that_trace_rays_are_rejected() {
 #[test]
 fn discard_is_an_error_in_ray_tracing_shaders() {
 	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = results(&ray_generation, 1);
+	let mut surfaces = ray_generation.array_buffer(RESULTS, 1);
 	let discarding = compile(
 		r#"
 		SurfaceHit: struct {
@@ -437,7 +441,7 @@ fn discard_is_an_error_in_ray_tracing_shaders() {
 fn ray_tracing_inputs_are_available_only_in_their_stage() {
 	// Run as a compute shader, the ray generation shader has no launch grid to read its launch index from.
 	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = results(&ray_generation, 1);
+	let mut surfaces = ray_generation.array_buffer(RESULTS, 1);
 
 	assert_eq!(
 		run(
@@ -529,5 +533,33 @@ fn acceleration_structure_descriptors_are_read_only_and_single() {
 	assert!(
 		message.starts_with("Acceleration structure descriptor `scenes` declares a count."),
 		"{message}"
+	);
+}
+
+#[test]
+fn pipelines_reject_programs_that_place_one_descriptor_at_different_slots() {
+	// One set of bound resources serves every program, so a name has to mean one slot in all of them.
+	let relocating = compile(
+		r#"
+		SurfaceHit: struct {
+			albedo: vec3f,
+			distance: f32,
+		}
+
+		surfaces: descriptor<{ type: SurfaceHit[], binding: 0, access: read }>;
+
+		main: fn (input: StageInput, payload: SurfaceHit) -> SurfaceHit {
+			let surface: SurfaceHit = payload;
+			surface.distance = input.hit_distance + surfaces[0].distance;
+			return surface;
+		}
+		"#,
+	);
+
+	assert_eq!(
+		RayTracingPipeline::new(compile(RAY_GENERATION), vec![relocating]).err(),
+		Some(VmError::ConflictingDescriptorSlots {
+			name: "surfaces".to_string()
+		})
 	);
 }

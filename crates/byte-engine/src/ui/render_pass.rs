@@ -1834,10 +1834,7 @@ impl UiRenderPass {
 mod tests {
 	use std::mem::{align_of, offset_of, size_of};
 
-	use besl::vm::{
-		Buffer, DescriptorBindings, ExecutableProgram, Texture, Value, builtin_position_slot, builtin_vertex_index_slot,
-		input_slot, output_slot,
-	};
+	use besl::vm::{Buffer, ExecutableProgram, Place, Texture, Value};
 	use utils::{Extent, RGBA};
 
 	use super::Rotation;
@@ -1856,10 +1853,7 @@ mod tests {
 	};
 	use crate::rendering::{
 		render_pass::simple_compute,
-		shader_vm_test::{
-			array_buffer, assert_rgba_close, compile as compile_shader_vm, empty_image, link_program, rgba, run_at, slot,
-			texture_2d,
-		},
+		shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, empty_image, link_program, rgba, run_at},
 	};
 	use crate::ui::components::image::ImageSource;
 	use crate::ui::{
@@ -1923,7 +1917,7 @@ mod tests {
 				("rotation", mask.rotation),
 			] {
 				mask_buffer
-					.write_array_member(index, name, Value::Vec4F(value))
+					.write(Place::from(index).member(name), Value::Vec4F(value))
 					.expect("Failed to write a clip mask. The most likely cause is a changed clip mask layout.");
 			}
 		}
@@ -1938,7 +1932,7 @@ mod tests {
 
 	/// Allocates at least one element so an empty upload still binds a valid VM buffer, as the render pass does.
 	fn vm_array(executable: &ExecutableProgram, name: &str, count: usize) -> Buffer {
-		array_buffer(executable, slot(executable, name), count.max(1))
+		executable.array_buffer(name, count.max(1))
 	}
 
 	/// Converts four halves to the `half` crate's type, which the VM holds them as, with the same bits.
@@ -1960,7 +1954,7 @@ mod tests {
 				("data0", Value::U32(primitive.data0)),
 			] {
 				buffer
-					.write_array_member(index, name, value)
+					.write(Place::from(index).member(name), value)
 					.expect("Failed to write a primitive. The most likely cause is a changed primitive record layout.");
 			}
 		}
@@ -1977,7 +1971,7 @@ mod tests {
 				("unused", Value::Vec4F16(vm_half(paint.unused))),
 			] {
 				buffer
-					.write_array_member(index, name, value)
+					.write(Place::from(index).member(name), value)
 					.expect("Failed to write a paint. The most likely cause is a changed paint entry layout.");
 			}
 		}
@@ -2019,13 +2013,13 @@ mod tests {
 			let mut glyph_curves = vm_array(&executable, "glyph_curves", curves.len());
 			for (index, points) in curves.iter().enumerate() {
 				glyph_curves
-					.write_array_member(index, "points", Value::Vec4F(*points))
+					.write(Place::from(index).member("points"), Value::Vec4F(*points))
 					.expect("Failed to write a glyph curve. The most likely cause is a changed curve element layout.");
 			}
 			let mut glyph_bands = vm_array(&executable, "glyph_bands", bands.len());
 			for (index, value) in bands.iter().enumerate() {
 				glyph_bands
-					.write_array_member(index, "value", Value::U32(*value))
+					.write(Place::from(index).member("value"), Value::U32(*value))
 					.expect("Failed to write a glyph band. The most likely cause is a changed band element layout.");
 			}
 			Self {
@@ -2057,62 +2051,35 @@ mod tests {
 		/// Shades one fragment. `textures` pairs a texture descriptor name and array element with the texture bound there.
 		fn run(&mut self, varyings: UiVaryings, textures: &mut [(&str, u32, &mut Texture)]) -> [f32; 4] {
 			// Interface fields take their locations in name order.
-			let mut inputs = [
-				(
-					"_besl_interface_backdrop_position",
-					Value::Vec2F(varyings.backdrop_position.unwrap_or(varyings.pixel_position)),
-				),
-				("_besl_interface_curve_from", Value::Vec4F(varyings.curve_from)),
-				("_besl_interface_curve_to", Value::Vec2F(varyings.curve_to)),
-				("_besl_interface_pixel_position", Value::Vec2F(varyings.pixel_position)),
-				("_besl_interface_primitive", Value::U32(varyings.primitive)),
-				("_besl_interface_uv", Value::Vec2F(varyings.uv)),
-			]
-			.into_iter()
-			.enumerate()
-			// A stage that never reads an input, such as the moving stage's interpolated texture coordinate, has no
-			// layout for it.
-			.filter_map(|(location, (name, value))| {
-				let mut input = Buffer::new(self.executable.input_layout(location as u8)?.clone());
-				input
-					.write(name, value)
-					.expect("Failed to seed a UI fragment VM input. The most likely cause is an interface type mismatch.");
-				Some((location, input))
-			})
-			.collect::<Vec<_>>();
-			let mut output = Buffer::new(
-				self.executable
-					.output_layout(0)
-					.expect("Missing UI fragment output layout. The most likely cause is an unresolved shader output.")
-					.clone(),
-			);
-			{
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_buffer(slot(&self.executable, "primitives"), &mut self.primitives);
-				descriptors.bind_buffer(slot(&self.executable, "masks"), &mut self.masks);
-				descriptors.bind_buffer(slot(&self.executable, "paints"), &mut self.paints);
-				descriptors.bind_buffer(slot(&self.executable, "glyph_curves"), &mut self.glyph_curves);
-				descriptors.bind_buffer(slot(&self.executable, "glyph_bands"), &mut self.glyph_bands);
-				for (name, element, texture) in textures.iter_mut() {
-					descriptors.bind_texture(slot(&self.executable, name).offset(*element), texture);
-				}
-				for (location, input) in inputs.iter_mut() {
-					descriptors.bind_buffer(input_slot(*location as u8), input);
-				}
-				descriptors.bind_buffer(output_slot(0), &mut output);
-				self.executable
-					.run_main(&mut descriptors)
-					.expect("Failed to execute the UI fragment shader. The most likely cause is incomplete BESL VM support.");
+			let inputs = [
+				Value::Vec2F(varyings.backdrop_position.unwrap_or(varyings.pixel_position)),
+				Value::Vec4F(varyings.curve_from),
+				Value::Vec2F(varyings.curve_to),
+				Value::Vec2F(varyings.pixel_position),
+				Value::U32(varyings.primitive),
+				Value::Vec2F(varyings.uv),
+			];
+			let mut descriptors = self.executable.bindings();
+			descriptors.bind_buffer("primitives", &mut self.primitives);
+			descriptors.bind_buffer("masks", &mut self.masks);
+			descriptors.bind_buffer("paints", &mut self.paints);
+			descriptors.bind_buffer("glyph_curves", &mut self.glyph_curves);
+			descriptors.bind_buffer("glyph_bands", &mut self.glyph_bands);
+			for (name, element, texture) in textures.iter_mut() {
+				descriptors.bind_texture((*name, *element), texture);
 			}
-			match output
-				.read("_besl_output_color_attachment")
-				.expect("Failed to read UI fragment output. The most likely cause is an interface layout mismatch.")
-			{
-				Value::Vec4F(color) => color,
-				value => panic!(
-					"Invalid UI fragment output type `{value:?}`. The most likely cause is a BESL VM interface type mismatch."
-				),
+			// A run ignores an input its stage never reads, such as the moving stage's interpolated texture coordinate.
+			for (location, input) in inputs.into_iter().enumerate() {
+				descriptors.set_input(location as u8, input);
 			}
+			self.executable
+				.run_main(&mut descriptors)
+				.expect("Failed to execute the UI fragment shader. The most likely cause is incomplete BESL VM support.");
+			descriptors
+				.output(0)
+				.expect("Missing UI fragment output. The most likely cause is an unresolved shader output.")
+				.try_into()
+				.expect("Invalid UI fragment output type. The most likely cause is a BESL VM interface type mismatch.")
 		}
 	}
 
@@ -2140,55 +2107,48 @@ mod tests {
 
 		/// Returns the clip space position and the varyings of one vertex of a draw that starts at record `first`.
 		fn run(&mut self, first: u32, vertex_index: u32) -> ([f32; 4], UiVaryings) {
-			let mut push_constant = Buffer::new(
-				self.executable
-					.push_constant_layout()
-					.expect("Missing UI draw push constants. The most likely cause is a changed vertex shader interface.")
-					.clone(),
-			);
+			let mut push_constant = self.executable.push_constant_buffer();
 			push_constant.write("viewport", Value::Vec2F(self.viewport)).unwrap();
 			push_constant.write("first", Value::U32(first)).unwrap();
-			let mut vertex = Buffer::new(self.executable.builtin_vertex_index_layout().unwrap().clone());
-			vertex.write(besl::VERTEX_INDEX_BUILTIN, Value::U32(vertex_index)).unwrap();
-			let mut position = Buffer::new(self.executable.builtin_position_layout().unwrap().clone());
-			let mut outputs: Vec<_> = (0..6)
-				.map(|index| Buffer::new(self.executable.output_layout(index).unwrap().clone()))
-				.collect();
-			{
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_buffer(slot(&self.executable, "primitives"), &mut self.primitives);
-				descriptors.bind_buffer(slot(&self.executable, "masks"), &mut self.masks);
-				descriptors.bind_push_constant(&mut push_constant);
-				descriptors.bind_buffer(builtin_vertex_index_slot(), &mut vertex);
-				descriptors.bind_buffer(builtin_position_slot(), &mut position);
-				for (index, output) in outputs.iter_mut().enumerate() {
-					descriptors.bind_buffer(output_slot(index as u8), output);
-				}
-				self.executable
-					.run_main(&mut descriptors)
-					.expect("Failed to execute the UI vertex shader. The most likely cause is incomplete BESL VM support.");
-			}
-			let vec2 = |buffer: &Buffer, name: &str| match buffer.read(name) {
-				Ok(Value::Vec2F(value)) => value,
-				value => panic!("Invalid UI vertex output `{name}`: {value:?}."),
+			let mut descriptors = self.executable.bindings();
+			descriptors.bind_buffer("primitives", &mut self.primitives);
+			descriptors.bind_buffer("masks", &mut self.masks);
+			descriptors.bind_push_constant(&mut push_constant);
+			descriptors.set_vertex_index(vertex_index);
+			self.executable
+				.run_main(&mut descriptors)
+				.expect("Failed to execute the UI vertex shader. The most likely cause is incomplete BESL VM support.");
+			let output = |location: u8| {
+				descriptors.output(location).unwrap_or_else(|| {
+					panic!("Missing UI vertex output {location}. The most likely cause is a changed vertex shader interface.")
+				})
 			};
-			let vec4 = |buffer: &Buffer, name: &str| match buffer.read(name) {
-				Ok(Value::Vec4F(value)) => value,
-				value => panic!("Invalid UI vertex output `{name}`: {value:?}."),
+			let vec2 = |location: u8| -> [f32; 2] {
+				output(location)
+					.try_into()
+					.unwrap_or_else(|error| panic!("Invalid UI vertex output {location}: {error}"))
 			};
-			let Ok(Value::U32(primitive)) = outputs[4].read("_besl_interface_primitive") else {
-				panic!("Invalid UI vertex primitive output. The most likely cause is a changed vertex shader interface.");
+			let vec4 = |location: u8| -> [f32; 4] {
+				output(location)
+					.try_into()
+					.unwrap_or_else(|error| panic!("Invalid UI vertex output {location}: {error}"))
 			};
+			let primitive: u32 = output(4)
+				.try_into()
+				.expect("Invalid UI vertex primitive output. The most likely cause is a changed vertex shader interface.");
 			(
-				vec4(&position, "_besl_interface_position"),
-				// Interface fields take their locations in name order.
+				descriptors
+					.position()
+					.expect("Missing UI vertex position. The most likely cause is a changed vertex shader interface."),
+				// Interface fields take their locations in name order: backdrop_position, curve_from, curve_to,
+				// pixel_position, primitive, uv.
 				UiVaryings {
 					primitive,
-					pixel_position: vec2(&outputs[3], "_besl_interface_pixel_position"),
-					uv: vec2(&outputs[5], "_besl_interface_uv"),
-					backdrop_position: Some(vec2(&outputs[0], "_besl_interface_backdrop_position")),
-					curve_from: vec4(&outputs[1], "_besl_interface_curve_from"),
-					curve_to: vec2(&outputs[2], "_besl_interface_curve_to"),
+					pixel_position: vec2(3),
+					uv: vec2(5),
+					backdrop_position: Some(vec2(0)),
+					curve_from: vec4(1),
+					curve_to: vec2(2),
 				},
 			)
 		}
@@ -2232,12 +2192,7 @@ mod tests {
 
 	// Initializes the shared origin/extent contract used by regional compute stages.
 	fn blur_region_push_constant(executable: &ExecutableProgram, origin: [u32; 2], extent: [u32; 2]) -> Buffer {
-		let mut push_constant = Buffer::new(
-			executable
-				.push_constant_layout()
-				.expect("Missing blur region push constants. The most likely cause is a changed production shader interface.")
-				.clone(),
-		);
+		let mut push_constant = executable.push_constant_buffer();
 		push_constant
 			.write("origin", Value::Vec2U(origin))
 			.expect("Failed to initialize the blur region origin. The most likely cause is a changed push constant type.");
@@ -2250,12 +2205,7 @@ mod tests {
 	// Mirrors the aligned host record through named VM fields so production
 	// shader tests validate both the coefficients and the reflected interface.
 	fn blur_filter_push_constant(executable: &ExecutableProgram, push: UiBlurFilterPush) -> Buffer {
-		let mut push_constant = Buffer::new(
-			executable
-				.push_constant_layout()
-				.expect("Missing blur filter push constants. The most likely cause is a changed production shader interface.")
-				.clone(),
-		);
+		let mut push_constant = executable.push_constant_buffer();
 		for (name, value) in [
 			("filter_data", Value::Vec4F(push.filter_data)),
 			("origin", Value::Vec2U(push.origin)),
@@ -2325,8 +2275,8 @@ mod tests {
 		resolution_mix: f32,
 		feather_edges: [f32; 4],
 	) -> [f32; 4] {
-		let mut full_blurred = texture_2d(full_extent[0], full_extent[1], full_texels);
-		let mut half_blurred = texture_2d(half_extent[0], half_extent[1], half_texels);
+		let mut full_blurred = Texture::from_texels(full_extent[0], full_extent[1], full_texels);
+		let mut half_blurred = Texture::from_texels(half_extent[0], half_extent[1], half_texels);
 		run_blur_composite_window_vm(
 			&mut blur_composite_vm(),
 			&mut full_blurred,
@@ -2351,15 +2301,14 @@ mod tests {
 		composite
 			.primitives
 			// A rectangle blur paints no color, so the color's alpha carries its resolution mix, at half precision.
-			.write_array_member(
-				0,
-				"color",
+			.write(
+				Place::from(0).member("color"),
 				Value::Vec4F16([0.0, 0.0, 0.0, resolution_mix].map(half::f16::from_f32)),
 			)
 			.expect("Failed to set the blur resolution mix. The most likely cause is a changed primitive record layout.");
 		composite
 			.masks
-			.write_array_member(1, "edges", Value::Vec4F(feather_edges))
+			.write(Place::from(1).member("edges"), Value::Vec4F(feather_edges))
 			.expect("Failed to set the feather edges. The most likely cause is a changed clip mask layout.");
 		composite.run(
 			UiVaryings {
@@ -2383,9 +2332,9 @@ mod tests {
 		region: UiPixelRegion,
 	) {
 		let mut push_constant = blur_region_push_constant(executable, region.origin, region.push_extent());
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(executable, "source_texture"), source);
-		descriptors.bind_image(slot(executable, "result_texture"), result);
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture("source_texture", source);
+		descriptors.bind_image("result_texture", result);
 		descriptors.bind_push_constant(&mut push_constant);
 		for y in 0..region.extent.height() {
 			for x in 0..region.extent.width() {
@@ -2405,9 +2354,9 @@ mod tests {
 		region: UiPixelRegion,
 	) {
 		let mut push_constant = blur_filter_push_constant(executable, kernel.push(direction, region));
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(executable, "source_texture"), source);
-		descriptors.bind_image(slot(executable, "result_texture"), result);
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture("source_texture", source);
+		descriptors.bind_image("result_texture", result);
 		descriptors.bind_push_constant(&mut push_constant);
 		for y in 0..region.extent.height() {
 			for x in 0..region.extent.width() {
@@ -2482,7 +2431,7 @@ mod tests {
 		};
 		let (mut full_output, mut half_output) = run_blur_chain_vm(
 			[downsample, filter],
-			&mut texture_2d(width, height, texels),
+			&mut Texture::from_texels(width, height, texels),
 			blur_uses_full_resolution(resolution_mix).then(|| (UiBlurKernel::gaussian(sigma), whole(extent))),
 			blur_uses_half_resolution(resolution_mix).then(|| (UiBlurKernel::gaussian(blur_half_sigma(sigma)), half_regions)),
 			[extent, half_extent],
@@ -2541,16 +2490,15 @@ mod tests {
 		texels[2] = [0.0, 1.0, 0.0, 0.0];
 		texels[3] = [0.0, 0.0, 1.0, 0.0];
 		texels[4] = [0.0, 0.0, 0.0, 1.0];
-		let mut source = texture_2d(6, 1, &texels);
+		let mut source = Texture::from_texels(6, 1, &texels);
 		let mut result = empty_image(3, 1);
 		let mut push_constant = blur_region_push_constant(&executable, [1, 0], [1, 1]);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&executable, "source_texture"), &mut source);
-		descriptors.bind_image(slot(&executable, "result_texture"), &mut result);
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture("source_texture", &mut source);
+		descriptors.bind_image("result_texture", &mut result);
 		descriptors.bind_push_constant(&mut push_constant);
 		run_at(&executable, &mut descriptors, [0, 0]);
 		run_at(&executable, &mut descriptors, [1, 0]);
-		drop(descriptors);
 
 		assert_rgba_close(rgba(&result, [1, 0]), [0.125, 0.375, 0.375, 0.125], 1e-6);
 		assert_rgba_close(rgba(&result, [0, 0]), [0.0; 4], 1e-6);
@@ -2594,16 +2542,14 @@ mod tests {
 		};
 		let mut push_constant = blur_filter_push_constant(&executable, UiBlurKernel::gaussian(5.0).push([1.0, 0.0], region));
 		let constant = [0.25, 0.5, 0.75, 1.0];
-		let mut source = texture_2d(5, 5, &[constant; 25]);
+		let mut source = Texture::from_texels(5, 5, &[constant; 25]);
 		let mut result = empty_image(5, 5);
-		{
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&executable, "source_texture"), &mut source);
-			descriptors.bind_image(slot(&executable, "result_texture"), &mut result);
-			descriptors.bind_push_constant(&mut push_constant);
-			run_at(&executable, &mut descriptors, [0, 0]);
-			run_at(&executable, &mut descriptors, [1, 0]);
-		}
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture("source_texture", &mut source);
+		descriptors.bind_image("result_texture", &mut result);
+		descriptors.bind_push_constant(&mut push_constant);
+		run_at(&executable, &mut descriptors, [0, 0]);
+		run_at(&executable, &mut descriptors, [1, 0]);
 		assert_rgba_close(rgba(&result, [1, 1]), constant, 1e-5);
 		assert_rgba_close(rgba(&result, [2, 1]), [0.0; 4], 1e-5);
 
@@ -2611,21 +2557,19 @@ mod tests {
 		let center = width / 2;
 		let mut impulse = vec![[0.0; 4]; width as usize * 3];
 		impulse[(width + center) as usize] = [1.0; 4];
-		let mut source = texture_2d(width, 3, &impulse);
+		let mut source = Texture::from_texels(width, 3, &impulse);
 		let mut result = empty_image(width, 3);
 		let region = UiPixelRegion {
 			origin: [0, 0],
 			extent: Extent::rectangle(width, 3),
 		};
 		let mut push_constant = blur_filter_push_constant(&executable, UiBlurKernel::gaussian(5.0).push([1.0, 0.0], region));
-		{
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&executable, "source_texture"), &mut source);
-			descriptors.bind_image(slot(&executable, "result_texture"), &mut result);
-			descriptors.bind_push_constant(&mut push_constant);
-			run_at(&executable, &mut descriptors, [center - 1, 1]);
-			run_at(&executable, &mut descriptors, [center, 0]);
-		}
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture("source_texture", &mut source);
+		descriptors.bind_image("result_texture", &mut result);
+		descriptors.bind_push_constant(&mut push_constant);
+		run_at(&executable, &mut descriptors, [center - 1, 1]);
+		run_at(&executable, &mut descriptors, [center, 0]);
 
 		assert!(rgba(&result, [center - 1, 1])[0] > 0.0);
 		assert_eq!(rgba(&result, [center, 0])[0], 0.0);
@@ -2646,16 +2590,14 @@ mod tests {
 		let mut push_constant = blur_filter_push_constant(&executable, kernel.push([1.0, 0.0], region));
 		let mut impulse = vec![[0.0; 4]; width as usize];
 		impulse[center as usize] = [1.0; 4];
-		let mut source = texture_2d(width, 1, &impulse);
+		let mut source = Texture::from_texels(width, 1, &impulse);
 		let mut result = empty_image(width, 1);
-		{
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&executable, "source_texture"), &mut source);
-			descriptors.bind_image(slot(&executable, "result_texture"), &mut result);
-			descriptors.bind_push_constant(&mut push_constant);
-			for x in 0..width {
-				run_at(&executable, &mut descriptors, [x, 0]);
-			}
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture("source_texture", &mut source);
+		descriptors.bind_image("result_texture", &mut result);
+		descriptors.bind_push_constant(&mut push_constant);
+		for x in 0..width {
+			run_at(&executable, &mut descriptors, [x, 0]);
 		}
 
 		let profile = (0..width).map(|x| rgba(&result, [x, 0])[0]).collect::<Vec<_>>();
@@ -2938,7 +2880,7 @@ mod tests {
 				}
 				let stale = |extent: Extent| {
 					let texels = vec![[f32::NAN; 4]; (extent.width() * extent.height()) as usize];
-					texture_2d(extent.width(), extent.height(), &texels)
+					Texture::from_texels(extent.width(), extent.height(), &texels)
 				};
 				let half = UiBlurHalfPathRegions {
 					downsample: half_regions.downsample.relative_to(half_window),
@@ -2946,7 +2888,7 @@ mod tests {
 				};
 				let (mut full_output, mut half_output) = run_blur_chain_vm(
 					[&downsample, &filter],
-					&mut texture_2d(size.width(), size.height(), &texels),
+					&mut Texture::from_texels(size.width(), size.height(), &texels),
 					Some((full_kernel, full_regions.relative_to(window))),
 					Some((half_kernel, half)),
 					[size, half_size],
@@ -3694,21 +3636,24 @@ mod tests {
 		};
 
 		// The atlas is the first element of the texture array.
-		let mut atlas = texture_2d(2, 2, &[[0.5, 0.0, 0.0, 1.0]; 4]);
+		let mut atlas = Texture::from_texels(2, 2, &[[0.5, 0.0, 0.0, 1.0]; 4]);
 		let glyph = shade(
 			quad(UI_KIND_ATLAS_GLYPH, [0.2, 0.4, 0.6, 0.8], 0),
 			&mut [("textures", UI_ATLAS_TEXTURE_SLOT, &mut atlas)],
 		);
 		assert_vec4_close(glyph, [0.2, 0.4, 0.6, 0.4]);
 
-		let (mut full, mut half) = (texture_2d(4, 4, &[[0.25; 4]; 16]), texture_2d(2, 2, &[[0.0; 4]; 4]));
+		let (mut full, mut half) = (
+			Texture::from_texels(4, 4, &[[0.25; 4]; 16]),
+			Texture::from_texels(2, 2, &[[0.0; 4]; 4]),
+		);
 		let shadow = shade(
 			quad(UI_KIND_SAMPLED_SHADOW, [0.1, 0.2, 0.3, 0.8], 0),
 			&mut [("full_blurred_texture", 0, &mut full), ("half_blurred_texture", 0, &mut half)],
 		);
 		assert_vec4_close(shadow, [0.1, 0.2, 0.3, 0.2]);
 
-		let mut texture = texture_2d(1, 1, &[[0.1, 0.2, 0.3, 0.8]]);
+		let mut texture = Texture::from_texels(1, 1, &[[0.1, 0.2, 0.3, 0.8]]);
 		let image = shade(
 			quad(UI_KIND_IMAGE, [1.0, 1.0, 1.0, 0.5], 7),
 			&mut [("textures", 7, &mut texture)],

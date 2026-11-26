@@ -1,9 +1,8 @@
 //! Focused regressions for the VM's private instruction and numeric semantics.
 
 use super::{
-	Buffer, BufferLayout, DescriptorBindings, ExecutableProgram, ExecutionConfig, MeshOutputs, ResourceSlot, Sampler,
-	SpecializationValues, TaskOutputs, Texture, Value, VmError, WorkgroupState, builtin_instance_index_slot,
-	builtin_vertex_index_slot, f16, input_slot, output_slot,
+	Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, MeshOutputs, Place, ResourceSlot, Sampler,
+	SpecializationValues, TaskOutputs, Texture, Value, VmError, f16,
 };
 use crate::sampler::Reduction;
 use crate::{BindingTypes, Expressions, Node, Operators, Program, compile_to_besl};
@@ -35,19 +34,8 @@ fn compile_test_program(script: &str, program: Program<'_>) -> ExecutableProgram
 	ExecutableProgram::compile(&program).expect("Expected runnable program")
 }
 
-fn buffer_for_slot(executable: &ExecutableProgram, slot: ResourceSlot) -> Buffer {
-	let layout = executable.buffer_layout(slot).expect("Expected buffer layout").clone();
-	Buffer::new(layout)
-}
-
-/// Allocates the stage-interface buffer that `layout`, from [`ExecutableProgram::input_layout`] or
-/// [`ExecutableProgram::output_layout`], describes.
-fn interface_buffer(layout: Option<&BufferLayout>) -> Buffer {
-	Buffer::new(layout.expect("Expected interface layout").clone())
-}
-
 fn run_with_buffer(executable: &ExecutableProgram, slot: ResourceSlot, buffer: &mut Buffer) {
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(slot, buffer);
 	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 }
@@ -71,7 +59,7 @@ fn buffer_root<'b>(builtins: &'b crate::Builtins, name: &str, slot: u32, members
 /// Runs `main` with a fresh buffer bound at `slot` and returns that buffer.
 fn run_slot(executable: &ExecutableProgram, slot: u32) -> Buffer {
 	let slot = ResourceSlot::new(slot);
-	let mut buffer = buffer_for_slot(executable, slot);
+	let mut buffer = executable.buffer(slot);
 	run_with_buffer(executable, slot, &mut buffer);
 	buffer
 }
@@ -104,7 +92,7 @@ fn discard_terminates_the_current_invocation_across_function_calls() {
 	let executable = compile_test_program(script, program);
 	let buffer = run_slot(&executable, 0);
 
-	assert_eq!(buffer.read_f32("value").expect("Expected f32 member"), 1.0);
+	assert_eq!(buffer.read_as::<f32>("value").expect("Expected f32 member"), 1.0);
 }
 
 #[test]
@@ -127,7 +115,7 @@ fn executable_program_round_trips_vec4u16_construction_arithmetic_and_member_acc
 
 	assert_eq!(layout.member("value").unwrap().value_type().size(), 8);
 	assert_eq!(layout.member("last").unwrap().offset(), 8);
-	let mut buffer = Buffer::new(layout.clone());
+	let mut buffer = executable.buffer(slot);
 	run_with_buffer(&executable, slot, &mut buffer);
 
 	assert_eq!(buffer.read("value").unwrap(), Value::Vec4U16([5, 5, 5, 5]));
@@ -175,7 +163,7 @@ fn executable_program_round_trips_f16_arithmetic_casts_and_packed_buffer_values(
 	assert_eq!(layout.member("value").unwrap().value_type().size(), 4);
 	assert_eq!(layout.member("component").unwrap().value_type().size(), 2);
 	assert_eq!(layout.member("component").unwrap().offset(), 16);
-	let mut buffer = Buffer::new(layout.clone());
+	let mut buffer = executable.buffer(slot);
 
 	run_with_buffer(&executable, slot, &mut buffer);
 
@@ -184,10 +172,10 @@ fn executable_program_round_trips_f16_arithmetic_casts_and_packed_buffer_values(
 	assert_eq!(buffer.read("value").unwrap(), Value::Vec2F16([half(2.25), half(2.5)]));
 	assert_eq!(buffer.read("narrowed").unwrap(), Value::Vec2F16([half(3.5), half(4.25)]));
 	assert_eq!(buffer.read("widened").unwrap(), Value::Vec2F([3.5, 4.25]));
-	assert_eq!(buffer.read_f16("component").unwrap(), half(2.5));
-	assert_eq!(buffer.read_f32("as_f32").unwrap(), 2.5);
+	assert_eq!(buffer.read_as::<f16>("component").unwrap(), half(2.5));
+	assert_eq!(buffer.read_as::<f32>("as_f32").unwrap(), 2.5);
 	assert_eq!(buffer.read("as_u32").unwrap(), Value::U32(7));
-	assert_eq!(buffer.read_f16("literal").unwrap(), half(0.25));
+	assert_eq!(buffer.read_as::<f16>("literal").unwrap(), half(0.25));
 	assert_eq!(
 		u16::from_ne_bytes(buffer.bytes()[16..18].try_into().expect("Expected f16 component bytes")),
 		half(2.5).to_bits()
@@ -215,7 +203,7 @@ fn executable_program_reads_and_writes_vector_components_by_runtime_index() {
 	);
 	let executable = compile_test_program(script, program);
 	let slot = ResourceSlot::new(0);
-	let mut result = buffer_for_slot(&executable, slot);
+	let mut result = executable.buffer(slot);
 	result
 		.write("index", Value::U32(1))
 		.expect("Failed to write the component index. The most likely cause is a mismatched result layout.");
@@ -231,7 +219,7 @@ fn executable_program_reads_and_writes_vector_components_by_runtime_index() {
 	result
 		.write("index", Value::U32(3))
 		.expect("Failed to write the component index. The most likely cause is a mismatched result layout.");
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(slot, &mut result);
 	assert!(matches!(
 		executable.run_main(&mut descriptors),
@@ -257,17 +245,16 @@ fn executable_program_calls_function_with_parameters_and_return_value() {
 	let executable = compile_test_program(script, program);
 
 	let slot = ResourceSlot::new(0);
-	let mut buffer = buffer_for_slot(&executable, slot);
-	let mut descriptors = DescriptorBindings::new();
+	let mut buffer = executable.buffer(slot);
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(slot, &mut buffer);
 	for _ in 0..2 {
 		executable
 			.run_main(&mut descriptors)
 			.expect("Expected repeated function-call execution to succeed");
 	}
-	drop(descriptors);
 
-	assert_eq!(buffer.read_f32("value").expect("Expected f32 member"), 7.5);
+	assert_eq!(buffer.read_as::<f32>("value").expect("Expected f32 member"), 7.5);
 }
 
 /// Verifies that texture reads through a combined texture and sampler filter, reduce, and clamp like a GPU sampler,
@@ -335,12 +322,11 @@ fn combined_texture_reads_use_the_bound_sampler() {
 			&mut texture,
 			&[[0, 0], [1, 0], [0, 1], [1, 1]].into_iter().zip(texels).collect::<Vec<_>>(),
 		);
-		let mut buffer = buffer_for_slot(&executable, ResourceSlot::new(1));
-		let mut descriptors = DescriptorBindings::new();
+		let mut buffer = executable.buffer(ResourceSlot::new(1));
+		let mut descriptors = executable.bindings();
 		descriptors.bind_texture_with_sampler(ResourceSlot::new(0), &mut texture, sampler);
 		descriptors.bind_buffer(ResourceSlot::new(1), &mut buffer);
 		executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-		drop(descriptors);
 
 		assert_eq!(read_f32s(&buffer, 4), expected, "{expression} with {sampler:?}");
 	}
@@ -372,8 +358,8 @@ fn declared_samplers_replace_the_sampler_the_application_binds() {
 	let mut point = Texture::new(2, 2).expect("Expected texture allocation");
 	write_texture(&mut reduced, &texels);
 	write_texture(&mut point, &texels);
-	let mut buffer = buffer_for_slot(&executable, buffer_slot);
-	let mut descriptors = DescriptorBindings::new();
+	let mut buffer = executable.buffer(buffer_slot);
+	let mut descriptors = executable.bindings();
 	// The bound samplers would average both reads; the declared ones take the minimum and the texel under the coordinate.
 	descriptors.bind_texture_with_sampler(ResourceSlot::new(0), &mut reduced, Sampler::new(Reduction::Average));
 	descriptors.bind_texture_with_sampler(ResourceSlot::new(1), &mut point, Sampler::new(Reduction::Average));
@@ -421,8 +407,8 @@ fn declared_sampler_addresses_resolve_coordinates_outside_the_image() {
 	for texture in &mut textures {
 		write_texture(texture, &texels);
 	}
-	let mut buffer = buffer_for_slot(&executable, buffer_slot);
-	let mut descriptors = DescriptorBindings::new();
+	let mut buffer = executable.buffer(buffer_slot);
+	let mut descriptors = executable.bindings();
 	for (slot, texture) in textures.iter_mut().enumerate() {
 		descriptors.bind_texture_with_sampler(ResourceSlot::new(slot as u32), texture, Sampler::nearest());
 	}
@@ -495,8 +481,8 @@ fn gather_returns_the_texel_quad_in_platform_order() {
 	array
 		.write_3d([0, 1, 1], [9.0, 0.0, 0.0, 1.0])
 		.expect("Expected array texel write");
-	let mut buffer = buffer_for_slot(&executable, ResourceSlot::new(2));
-	let mut descriptors = DescriptorBindings::new();
+	let mut buffer = executable.buffer(ResourceSlot::new(2));
+	let mut descriptors = executable.bindings();
 	descriptors.bind_texture(ResourceSlot::new(1), &mut texture);
 	descriptors.bind_texture(ResourceSlot::new(0), &mut array);
 	descriptors.bind_buffer(ResourceSlot::new(2), &mut buffer);
@@ -528,18 +514,16 @@ fn image_atomics_keep_the_maximum_and_return_the_previous_texel() {
 	for (x, value) in [(0, 4), (1, 0), (2, 8), (3, 0)] {
 		depths.write_u32([x, 0], value).expect("Expected texel write");
 	}
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_image(ResourceSlot::new(0), &mut depths);
-		executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_image(ResourceSlot::new(0), &mut depths);
+	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 
 	// The texel keeps the largest value, a smaller one leaves it, and each atomic returns the texel it replaced.
 	let texel = |x| depths.fetch_u32([x, 0]).expect("Expected texel fetch");
-	assert_eq!(texel(0), Value::U32(5));
-	assert_eq!(texel(1), Value::U32(4));
-	assert_eq!(texel(2), Value::U32(8 | 5));
-	assert_eq!(texel(3), Value::U32(6));
+	assert_eq!(texel(0), 5);
+	assert_eq!(texel(1), 4);
+	assert_eq!(texel(2), 8 | 5);
+	assert_eq!(texel(3), 6);
 }
 
 #[test]
@@ -574,22 +558,14 @@ fn executable_program_writes_through_an_indexed_storage_image_array() {
 		Texture::new(1, 1).expect("Expected texture allocation"),
 	];
 
-	{
-		let mut descriptors = DescriptorBindings::new();
-		for (element, image) in images.iter_mut().enumerate() {
-			descriptors.bind_image(ResourceSlot::new(0 + element as u32), image);
-		}
-		executable.run_main(&mut descriptors).expect("Expected execution to succeed");
+	let mut descriptors = executable.bindings();
+	for (element, image) in images.iter_mut().enumerate() {
+		descriptors.bind_image(ResourceSlot::new(0 + element as u32), image);
 	}
+	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 
-	assert_eq!(
-		images[2].fetch([0, 0]).expect("Expected image fetch"),
-		Value::Vec4F([0.25, 0.5, 0.75, 1.0])
-	);
-	assert_ne!(
-		images[0].fetch([0, 0]).expect("Expected image fetch"),
-		Value::Vec4F([0.25, 0.5, 0.75, 1.0])
-	);
+	assert_eq!(images[2].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
+	assert_ne!(images[0].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
 }
 
 #[test]
@@ -619,24 +595,23 @@ fn thread_layer_reads_the_invocation_third_grid_coordinate() {
 		Texture::new(1, 1).expect("Expected texture allocation"),
 		Texture::new(1, 1).expect("Expected texture allocation"),
 	];
-	{
-		let mut descriptors = DescriptorBindings::new();
-		for (element, image) in images.iter_mut().enumerate() {
-			descriptors.bind_image(ResourceSlot::new(element as u32), image);
-		}
-		executable
-			.run_main_with_config(&mut descriptors, &ExecutionConfig::default().with_thread_layer(1))
-			.expect("Expected execution to succeed");
+	let mut descriptors = executable.bindings();
+	for (element, image) in images.iter_mut().enumerate() {
+		descriptors.bind_image(ResourceSlot::new(element as u32), image);
 	}
+	executable
+		.run_lane(
+			&mut descriptors,
+			&ExecutionConfig::default(),
+			Lane {
+				thread_layer: 1,
+				..Lane::default()
+			},
+		)
+		.expect("Expected execution to succeed");
 
-	assert_eq!(
-		images[1].fetch([0, 0]).expect("Expected image fetch"),
-		Value::Vec4F([0.25, 0.5, 0.75, 1.0])
-	);
-	assert_ne!(
-		images[0].fetch([0, 0]).expect("Expected image fetch"),
-		Value::Vec4F([0.25, 0.5, 0.75, 1.0])
-	);
+	assert_eq!(images[1].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
+	assert_ne!(images[0].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
 }
 
 #[test]
@@ -666,16 +641,11 @@ fn executable_program_writes_a_pixel_to_a_bound_image() {
 	let image_slot = ResourceSlot::new(0);
 	let mut image = Texture::new(2, 2).expect("Expected texture allocation");
 
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_image(image_slot, &mut image);
-		executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_image(image_slot, &mut image);
+	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 
-	assert_eq!(
-		image.fetch([1, 0]).expect("Expected image fetch"),
-		Value::Vec4F([0.25, 0.5, 0.75, 1.0])
-	);
+	assert_eq!(image.fetch([1, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
 }
 
 #[test]
@@ -710,15 +680,9 @@ fn executable_program_reads_and_writes_buffer_array_elements() {
 	let executable = compile_test_program(script, program);
 
 	let slot = ResourceSlot::new(0);
-	let layout = executable.buffer_layout(slot).expect("Expected buffer layout").clone();
-	let mut buffer = Buffer::new(layout.clone());
-	let values_member = layout.member("values").expect("Expected values member");
+	let mut buffer = executable.buffer(slot);
 	buffer
-		.write_value(
-			values_member.offset() + values_member.value_type().size(),
-			values_member.value_type(),
-			&Value::F32(2.5),
-		)
+		.write(Place::from("values").at(1), Value::F32(2.5))
 		.expect("Expected array element write to succeed");
 
 	run_with_buffer(&executable, slot, &mut buffer);
@@ -763,19 +727,17 @@ fn executable_program_reads_and_writes_same_named_buffer_members() {
 
 	let input_slot = ResourceSlot::new(0);
 	let output_slot = ResourceSlot::new(1);
-	let mut input = buffer_for_slot(&executable, input_slot);
+	let mut input = executable.buffer(input_slot);
 	input
-		.write_array_element(1, Value::U32(42))
+		.write(1, Value::U32(42))
 		.expect("Expected array element write to succeed");
 
-	let mut output = buffer_for_slot(&executable, output_slot);
+	let mut output = executable.buffer(output_slot);
 
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(input_slot, &mut input);
-		descriptors.bind_buffer(output_slot, &mut output);
-		executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(input_slot, &mut input);
+	descriptors.bind_buffer(output_slot, &mut output);
+	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 
 	assert_eq!(read_u32s(&output, 2), vec![42, 0]);
 }
@@ -798,10 +760,10 @@ fn executable_program_requires_bound_push_constant() {
 	let executable = compile_test_program(script, program);
 
 	let slot = ResourceSlot::new(0);
-	let mut buffer = buffer_for_slot(&executable, slot);
+	let mut buffer = executable.buffer(slot);
 
 	let error = {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_buffer(slot, &mut buffer);
 		executable
 			.run_main(&mut descriptors)
@@ -824,28 +786,13 @@ fn executable_program_reads_implicit_vertex_invocation_indices() {
 	"#;
 
 	let executable = compile_test_program(script, crate::Program::new(&builtins));
-	let mut vertex_index = buffer_for_slot(&executable, builtin_vertex_index_slot());
-	let mut instance_index = buffer_for_slot(&executable, builtin_instance_index_slot());
-	let mut out_vertex_index = interface_buffer(executable.output_layout(0));
-	let mut out_instance_index = interface_buffer(executable.output_layout(1));
-	vertex_index
-		.write(crate::VERTEX_INDEX_BUILTIN, Value::U32(17))
-		.expect("Expected vertex index write to succeed");
-	instance_index
-		.write(crate::INSTANCE_INDEX_BUILTIN, Value::U32(23))
-		.expect("Expected instance index write to succeed");
+	let mut descriptors = executable.bindings();
+	descriptors.set_vertex_index(17);
+	descriptors.set_instance_index(23);
+	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(builtin_vertex_index_slot(), &mut vertex_index);
-		descriptors.bind_buffer(builtin_instance_index_slot(), &mut instance_index);
-		descriptors.bind_buffer(output_slot(0), &mut out_vertex_index);
-		descriptors.bind_buffer(output_slot(1), &mut out_instance_index);
-		executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-	}
-
-	assert_eq!(out_vertex_index.read("out_vertex_index"), Ok(Value::U32(17)));
-	assert_eq!(out_instance_index.read("out_instance_index"), Ok(Value::U32(23)));
+	assert_eq!(descriptors.output(0), Some(Value::U32(17)));
+	assert_eq!(descriptors.output(1), Some(Value::U32(23)));
 }
 
 #[test]
@@ -863,10 +810,7 @@ fn executable_program_rejects_writing_to_input_interfaces() {
 	program.add_to_root(Node::input(in_color_name, vec4f_type, 0));
 
 	let program = compile_to_besl(script, program).expect("Expected lexed program");
-	let error = match ExecutableProgram::compile(&program) {
-		Err(error) => error,
-		Ok(_) => panic!("Expected input write rejection"),
-	};
+	let error = ExecutableProgram::compile(&program).expect_err("Expected input write rejection");
 
 	assert!(matches!(
 		error,
@@ -889,10 +833,7 @@ fn executable_program_rejects_reading_from_output_interfaces() {
 	program.add_to_root(Node::output(out_color_name, vec4f_type, 0));
 
 	let program = compile_to_besl(script, program).expect("Expected lexed program");
-	let error = match ExecutableProgram::compile(&program) {
-		Err(error) => error,
-		Ok(_) => panic!("Expected output read rejection"),
-	};
+	let error = ExecutableProgram::compile(&program).expect_err("Expected output read rejection");
 
 	assert!(matches!(error, VmError::UnsupportedExpression { .. }));
 }
@@ -932,36 +873,20 @@ fn executable_program_supports_vertex_to_fragment_interface_workflows() {
 	let vertex_executable = compile_test_program(vertex_script, vertex_program);
 	let fragment_executable = compile_test_program(fragment_script, fragment_program);
 
-	let mut vertex_input = interface_buffer(vertex_executable.input_layout(0));
-	let mut vertex_output = interface_buffer(vertex_executable.output_layout(0));
-	let mut fragment_output = interface_buffer(fragment_executable.output_layout(0));
+	let mut vertex = vertex_executable.bindings();
+	vertex.set_input(0, Value::Vec4F([0.8, 0.4, 0.2, 1.0]));
+	vertex_executable
+		.run_main(&mut vertex)
+		.expect("Expected vertex execution to succeed");
 
-	vertex_input
-		.write("in_color", Value::Vec4F([0.8, 0.4, 0.2, 1.0]))
-		.expect("Expected vertex input write");
+	// The fragment stage reads what the vertex stage wrote at the same location.
+	let mut fragment = fragment_executable.bindings();
+	fragment.set_input(0, vertex.output(0).expect("Expected vertex output"));
+	fragment_executable
+		.run_main(&mut fragment)
+		.expect("Expected fragment execution to succeed");
 
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(input_slot(0), &mut vertex_input);
-		descriptors.bind_buffer(output_slot(0), &mut vertex_output);
-		vertex_executable
-			.run_main(&mut descriptors)
-			.expect("Expected vertex execution to succeed");
-	}
-
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(input_slot(0), &mut vertex_output);
-		descriptors.bind_buffer(output_slot(0), &mut fragment_output);
-		fragment_executable
-			.run_main(&mut descriptors)
-			.expect("Expected fragment execution to succeed");
-	}
-
-	assert_eq!(
-		fragment_output.read("out_color").expect("Expected fragment output"),
-		Value::Vec4F([0.65, 0.2, 0.1, 0.5])
-	);
+	assert_eq!(fragment.output(0), Some(Value::Vec4F([0.65, 0.2, 0.1, 0.5])));
 }
 
 /// Verifies half FMA rounds the exact product and sum directly to binary16.
@@ -990,7 +915,7 @@ fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
 		crate::Program::new(&builtins),
 	);
 	let slot = ResourceSlot::new(0);
-	let mut buffer = buffer_for_slot(&executable, slot);
+	let mut buffer = executable.buffer(slot);
 	buffer
 		.write("first", Value::F16(f16::from_bits(0x852b)))
 		.expect("Expected first half input to fit the buffer");
@@ -1013,7 +938,7 @@ fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
 	run_with_buffer(&executable, slot, &mut buffer);
 
 	assert_eq!(
-		buffer.read_f16("result").expect("Expected half FMA result").to_bits(),
+		buffer.read_as::<f16>("result").expect("Expected half FMA result").to_bits(),
 		0xbfc5,
 		"FMA must round once to binary16 instead of first rounding to binary32"
 	);
@@ -1099,7 +1024,7 @@ fn assert_results(declarations: &str, prelude: &str, cases: &[(&str, &str, Value
 	let script = format!("{declarations}\nmain: fn () -> void {{\n{prelude}\n{stores}}}");
 	let buffer = run_slot(&compile_test_program(&script, buffer_root(&builtins, "buff", 0, &members)), 0);
 	for (name, (_, expression, expected)) in names.iter().zip(cases) {
-		match (buffer.read(name).expect("Expected a result member"), expected) {
+		match (buffer.read(name.as_str()).expect("Expected a result member"), expected) {
 			(Value::F32(found), Value::F32(expected)) => assert!(
 				(found - expected).abs() <= 1e-5 || found.is_nan() && expected.is_nan(),
 				"`{expression}` gave {found}, not {expected}"
@@ -1393,9 +1318,16 @@ fn execution_limit_stops_an_infinite_loop() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	let error = executable
-		.run_main_with_config(&mut descriptors, &ExecutionConfig::new(32))
+		.run_lane(
+			&mut descriptors,
+			&ExecutionConfig {
+				instruction_limit: 32,
+				..ExecutionConfig::default()
+			},
+			Lane::default(),
+		)
 		.expect_err("An infinite loop must exhaust its explicit instruction budget");
 
 	assert_eq!(error, VmError::InstructionLimitExceeded { limit: 32 });
@@ -1428,15 +1360,13 @@ fn texture_descriptor_handles_flow_through_function_parameters() {
 	let executable = compile_test_program(script, program);
 	let mut texture = Texture::new(1, 1).expect("Expected texture");
 	texture.write([0, 0], [0.25, 0.5, 0.75, 1.0]).expect("Expected texel write");
-	let mut result = buffer_for_slot(&executable, ResourceSlot::new(1));
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(ResourceSlot::new(0), &mut texture);
-		descriptors.bind_buffer(ResourceSlot::new(1), &mut result);
-		executable
-			.run_main(&mut descriptors)
-			.expect("Expected descriptor-handle execution");
-	}
+	let mut result = executable.buffer(ResourceSlot::new(1));
+	let mut descriptors = executable.bindings();
+	descriptors.bind_texture(ResourceSlot::new(0), &mut texture);
+	descriptors.bind_buffer(ResourceSlot::new(1), &mut result);
+	executable
+		.run_main(&mut descriptors)
+		.expect("Expected descriptor-handle execution");
 
 	assert_eq!(
 		result.read("color").expect("Expected color"),
@@ -1462,31 +1392,16 @@ fn parsed_texture_descriptor_arrays_select_runtime_resources() {
 		texture.write([0, 0], color).expect("Expected texel write");
 		texture
 	});
-	let mut index_input = interface_buffer(executable.input_layout(0));
-	let mut uv_input = interface_buffer(executable.input_layout(1));
-	let mut output = interface_buffer(executable.output_layout(0));
-	uv_input
-		.write("_besl_interface_uv", Value::Vec2F([0.5, 0.5]))
-		.expect("Expected UV input");
 	for index in [2, 0, 1] {
-		index_input
-			.write("_besl_interface_index", Value::U32(index))
-			.expect("Expected texture index");
-		{
-			let mut descriptors = DescriptorBindings::new();
-			// Inactive array elements need no host texture for this invocation.
-			descriptors.bind_texture(ResourceSlot::new(index), &mut textures[index as usize]);
-			descriptors.bind_buffer(input_slot(0), &mut index_input);
-			descriptors.bind_buffer(input_slot(1), &mut uv_input);
-			descriptors.bind_buffer(output_slot(0), &mut output);
-			executable
-				.run_main(&mut descriptors)
-				.expect("Expected indexed texture sampling");
-		}
-		assert_eq!(
-			output.read("_besl_output_color").expect("Expected sampled color"),
-			Value::Vec4F(colors[index as usize])
-		);
+		let mut descriptors = executable.bindings();
+		// Inactive array elements need no host texture for this invocation.
+		descriptors.bind_texture(ResourceSlot::new(index), &mut textures[index as usize]);
+		descriptors.set_input(0, Value::U32(index));
+		descriptors.set_input(1, Value::Vec2F([0.5, 0.5]));
+		executable
+			.run_main(&mut descriptors)
+			.expect("Expected indexed texture sampling");
+		assert_eq!(descriptors.output(0), Some(Value::Vec4F(colors[index as usize])));
 	}
 }
 
@@ -1494,22 +1409,12 @@ fn parsed_texture_descriptor_arrays_select_runtime_resources() {
 fn texture_descriptor_array_indices_stay_inside_the_declared_range() {
 	let builtins = crate::Builtins::new();
 	let executable = compile_test_program(TEXTURE_DESCRIPTOR_ARRAY_SHADER, crate::Program::new(&builtins));
-	let mut index_input = interface_buffer(executable.input_layout(0));
-	let mut uv_input = interface_buffer(executable.input_layout(1));
-	let mut output = interface_buffer(executable.output_layout(0));
 	let mut adjacent_texture = Texture::new(1, 1).expect("Expected texture allocation");
-	index_input
-		.write("_besl_interface_index", Value::U32(3))
-		.expect("Expected texture index");
-	uv_input
-		.write("_besl_interface_uv", Value::Vec2F([0.5, 0.5]))
-		.expect("Expected UV input");
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	// A bound resource after the array must remain inaccessible through its index.
 	descriptors.bind_texture(ResourceSlot::new(3), &mut adjacent_texture);
-	descriptors.bind_buffer(input_slot(0), &mut index_input);
-	descriptors.bind_buffer(input_slot(1), &mut uv_input);
-	descriptors.bind_buffer(output_slot(0), &mut output);
+	descriptors.set_input(0, Value::U32(3));
+	descriptors.set_input(1, Value::Vec2F([0.5, 0.5]));
 	assert_eq!(
 		executable.run_main(&mut descriptors),
 		Err(VmError::DescriptorArrayIndexOutOfBounds {
@@ -1560,26 +1465,20 @@ fn mesh_intrinsics_capture_geometry_and_indexed_outputs() {
 		false,
 	));
 	let executable = compile_test_program(script, program);
-	let mut output = interface_buffer(executable.output_layout(0));
 	let mut mesh_outputs = MeshOutputs::new();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(output_slot(0), &mut output);
-		descriptors.bind_mesh_outputs(&mut mesh_outputs);
-		executable
-			.run_main(&mut descriptors)
-			.expect("Expected mesh capture execution");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_mesh_outputs(&mut mesh_outputs);
+	executable
+		.run_main(&mut descriptors)
+		.expect("Expected mesh capture execution");
+	let out_index = descriptors.output_element(0, 0);
 
 	assert_eq!(mesh_outputs.vertex_count(), 1);
 	assert_eq!(mesh_outputs.primitive_count(), 1);
 	assert_eq!(mesh_outputs.vertex_position(0), Some([1.0, 2.0, 3.0, 1.0]));
 	assert_eq!(mesh_outputs.triangle(0), Some([0, 0, 0]));
 	assert_eq!(mesh_outputs.render_target_array_index(0), Some(3));
-	assert_eq!(
-		output.read_indexed("out_index", 0).expect("Expected indexed output"),
-		Value::U32(17)
-	);
+	assert_eq!(out_index, Some(Value::U32(17)));
 }
 
 #[test]
@@ -1599,8 +1498,8 @@ fn authored_mesh_shader_reads_bound_task_payload_elements() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut result = buffer_for_slot(&executable, ResourceSlot::new(0));
-	let mut descriptors = DescriptorBindings::new();
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	descriptors.bind_task_payload("visible_meshlets", [Value::U32(5)]);
 	executable
@@ -1637,22 +1536,28 @@ fn task_stage_intrinsics_capture_payload_and_mesh_output_count() {
 		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
-	let mut workgroup = WorkgroupState::new();
-	let configs = [
-		ExecutionConfig::new(128).with_thread_idx(0).with_thread_position(7),
-		ExecutionConfig::new(128).with_thread_idx(1).with_thread_position(8),
-		ExecutionConfig::new(128).with_thread_idx(2).with_thread_position(9),
+	let lanes = [
+		Lane {
+			thread_position: 7,
+			..Lane::default()
+		},
+		Lane {
+			thread_idx: 1,
+			thread_position: 8,
+			..Lane::default()
+		},
+		Lane {
+			thread_idx: 2,
+			thread_position: 9,
+			..Lane::default()
+		},
 	];
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_task_outputs(&mut outputs);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		executable
-			.run_workgroup(&mut descriptors, &configs)
-			.expect("Task workgroup execution failed. The most likely cause is broken barrier or shared-atomic scheduling.");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_task_outputs(&mut outputs);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect("Task workgroup execution failed. The most likely cause is broken barrier or shared-atomic scheduling.");
 
-	assert_eq!(configs[0].thread_position(), 7);
 	assert_eq!(outputs.mesh_output_count(), Some(3));
 	assert_eq!(outputs.payload_value("visible_meshlets", 0), Some(&Value::U32(7)));
 	assert_eq!(outputs.payload_value("visible_meshlets", 1), Some(&Value::U32(8)));
@@ -1685,15 +1590,16 @@ fn task_workgroup_reuse_clears_stale_payload_values() {
 		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
-	let mut workgroup = WorkgroupState::new();
 
 	for (position, expected_count) in [(7, 1), (8, 0)] {
-		let config = ExecutionConfig::new(128).with_thread_idx(0).with_thread_position(position);
-		let mut descriptors = DescriptorBindings::new();
+		let lane = Lane {
+			thread_position: position,
+			..Lane::default()
+		};
+		let mut descriptors = executable.bindings();
 		descriptors.bind_task_outputs(&mut outputs);
-		descriptors.bind_workgroup_state(&mut workgroup);
 		executable
-			.run_workgroup(&mut descriptors, &[config])
+			.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &[lane])
 			.expect("Task capture reuse failed. The most likely cause is stale workgroup or task-output state.");
 
 		assert_eq!(outputs.mesh_output_count(), Some(expected_count));
@@ -1714,12 +1620,15 @@ fn task_mesh_output_counts_respect_execution_limits() {
 		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
-	let config = ExecutionConfig::new(32).with_max_task_mesh_output_count(1);
+	let config = ExecutionConfig {
+		max_task_mesh_output_count: 1,
+		..ExecutionConfig::default()
+	};
 	let error = {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_task_outputs(&mut outputs);
 		executable
-			.run_workgroup(&mut descriptors, &[config])
+			.run_workgroup(&mut descriptors, &config, &[Lane::default()])
 			.expect_err("Task output limit was ignored. The most likely cause is missing task-count validation.")
 	};
 
@@ -1739,13 +1648,16 @@ fn task_workgroup_rejects_barrier_divergence() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let configs = [
-		ExecutionConfig::new(32).with_thread_idx(0),
-		ExecutionConfig::new(32).with_thread_idx(1),
+	let lanes = [
+		Lane::default(),
+		Lane {
+			thread_idx: 1,
+			..Lane::default()
+		},
 	];
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	let error = executable
-		.run_workgroup(&mut descriptors, &configs)
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
 		.expect_err("Barrier divergence was accepted. The most likely cause is a broken task rendezvous check.");
 
 	assert!(matches!(
@@ -1774,13 +1686,16 @@ fn task_workgroup_rejects_different_static_barriers_in_one_phase() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let configs = [
-		ExecutionConfig::new(32).with_thread_idx(0),
-		ExecutionConfig::new(32).with_thread_idx(1),
+	let lanes = [
+		Lane::default(),
+		Lane {
+			thread_idx: 1,
+			..Lane::default()
+		},
 	];
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	let error = executable
-		.run_workgroup(&mut descriptors, &configs)
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
 		.expect_err("Static barrier divergence was accepted. The most likely cause is a broken rendezvous phase check.");
 
 	assert!(matches!(
@@ -1823,33 +1738,41 @@ fn compute_subgroup_collectives_partition_two_subgroups_and_preserve_masks() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut result = buffer_for_slot(&executable, ResourceSlot::new(0));
-	let configs = (0..64)
-		.map(|lane| ExecutionConfig::new(512).with_thread_idx(lane).with_subgroup_size(32))
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let lanes = (0..64)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			..Lane::default()
+		})
 		.collect::<Vec<_>>();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
-		executable
-			.run_workgroup(&mut descriptors, &configs)
-			.expect("Subgroup mask execution failed. The most likely cause is broken per-subgroup collective scheduling.");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect("Subgroup mask execution failed. The most likely cause is broken per-subgroup collective scheduling.");
 
 	for lane in 0..32 {
 		assert_eq!(
-			result.read_indexed("values", lane).expect("Expected first subgroup result"),
+			result
+				.read(Place::from("values").at(lane))
+				.expect("Expected first subgroup result"),
 			Value::U32(21)
 		);
-		assert_eq!(result.read_indexed("floats", lane), Ok(Value::F32(0.5)));
-		assert_eq!(result.read_indexed("lane_indices", lane), Ok(Value::U32(lane as u32)));
+		assert_eq!(result.read(Place::from("floats").at(lane)), Ok(Value::F32(0.5)));
+		assert_eq!(result.read(Place::from("lane_indices").at(lane)), Ok(Value::U32(lane as u32)));
 	}
 	for lane in 32..64 {
 		assert_eq!(
-			result.read_indexed("values", lane).expect("Expected second subgroup result"),
+			result
+				.read(Place::from("values").at(lane))
+				.expect("Expected second subgroup result"),
 			Value::U32(53)
 		);
-		assert_eq!(result.read_indexed("floats", lane), Ok(Value::F32(16.5)));
-		assert_eq!(result.read_indexed("lane_indices", lane), Ok(Value::U32((lane - 32) as u32)));
+		assert_eq!(result.read(Place::from("floats").at(lane)), Ok(Value::F32(16.5)));
+		assert_eq!(
+			result.read(Place::from("lane_indices").at(lane)),
+			Ok(Value::U32((lane - 32) as u32))
+		);
 	}
 }
 
@@ -1867,14 +1790,19 @@ fn compute_subgroup_collectives_reject_divergent_lanes() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let configs = [
-		ExecutionConfig::new(32).with_thread_idx(0).with_subgroup_size(32),
-		ExecutionConfig::new(32).with_thread_idx(1).with_subgroup_size(32),
+	let lanes = [
+		Lane::default(),
+		Lane {
+			thread_idx: 1,
+			..Lane::default()
+		},
 	];
-	let mut descriptors = DescriptorBindings::new();
-	let error = executable.run_workgroup(&mut descriptors, &configs).expect_err(
-		"Divergent subgroup collective was accepted. The most likely cause is missing subgroup rendezvous validation.",
-	);
+	let mut descriptors = executable.bindings();
+	let error = executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect_err(
+			"Divergent subgroup collective was accepted. The most likely cause is missing subgroup rendezvous validation.",
+		);
 
 	assert!(matches!(
 		error,
@@ -1906,22 +1834,26 @@ fn compute_subgroup_shuffle_xor_reads_the_masked_lane_of_each_subgroup() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut result = buffer_for_slot(&executable, ResourceSlot::new(0));
-	let configs = (0..64)
-		.map(|lane| ExecutionConfig::new(512).with_thread_idx(lane).with_subgroup_size(32))
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let lanes = (0..64)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			..Lane::default()
+		})
 		.collect::<Vec<_>>();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
-		executable
-			.run_workgroup(&mut descriptors, &configs)
-			.expect("Subgroup shuffle execution failed. The most likely cause is broken per-subgroup collective scheduling.");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect("Subgroup shuffle execution failed. The most likely cause is broken per-subgroup collective scheduling.");
 
 	// Lane indices restart in the second subgroup, so a mask never crosses into the other subgroup.
 	for lane in 0..64usize {
-		assert_eq!(result.read_indexed("near", lane), Ok(Value::F32((lane ^ 1) as f32)));
-		assert_eq!(result.read_indexed("far", lane), Ok(Value::F32((lane ^ 18) as f32 * 0.5)));
+		assert_eq!(result.read(Place::from("near").at(lane)), Ok(Value::F32((lane ^ 1) as f32)));
+		assert_eq!(
+			result.read(Place::from("far").at(lane)),
+			Ok(Value::F32((lane ^ 18) as f32 * 0.5))
+		);
 	}
 }
 
@@ -1935,11 +1867,14 @@ fn compute_subgroup_shuffle_xor_rejects_divergent_masks_and_inactive_sources() {
 			&format!("main: fn () -> void {{ let shuffled: f32 = subgroup_shuffle_xor_f32(1.0, {mask}); shuffled; }}"),
 			crate::Program::new(&builtins),
 		);
-		let configs = (0..4)
-			.map(|lane| ExecutionConfig::new(64).with_thread_idx(lane).with_subgroup_size(32))
+		let lanes = (0..4)
+			.map(|lane| Lane {
+				thread_idx: lane,
+				..Lane::default()
+			})
 			.collect::<Vec<_>>();
-		let mut descriptors = DescriptorBindings::new();
-		executable.run_workgroup(&mut descriptors, &configs)
+		let mut descriptors = executable.bindings();
+		executable.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
 	};
 
 	// Lanes 0 and 1 pass mask 1, lanes 2 and 3 pass mask 2.
@@ -1974,24 +1909,33 @@ fn task_workgroup_reuse_clears_shared_storage() {
 		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
-	let mut workgroup = WorkgroupState::new();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_task_outputs(&mut outputs);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		executable
-			.run_workgroup(&mut descriptors, &[ExecutionConfig::new(32).with_thread_position(0)])
-			.expect("Initial workgroup execution failed. The most likely cause is broken workgroup storage initialization.");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_task_outputs(&mut outputs);
+	executable
+		.run_workgroup(
+			&mut descriptors,
+			&ExecutionConfig::default(),
+			&[Lane {
+				thread_position: 0,
+				..Lane::default()
+			}],
+		)
+		.expect("Initial workgroup execution failed. The most likely cause is broken workgroup storage initialization.");
 
 	assert_eq!(outputs.mesh_output_count(), Some(1));
 
 	let error = {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_task_outputs(&mut outputs);
-		descriptors.bind_workgroup_state(&mut workgroup);
 		executable
-			.run_workgroup(&mut descriptors, &[ExecutionConfig::new(32).with_thread_position(1)])
+			.run_workgroup(
+				&mut descriptors,
+				&ExecutionConfig::default(),
+				&[Lane {
+					thread_position: 1,
+					..Lane::default()
+				}],
+			)
 			.expect_err(
 				"Stale workgroup storage was visible. The most likely cause is that scheduler reuse did not clear shared values.",
 			)
@@ -2025,29 +1969,24 @@ fn compute_workgroup_array_shares_values_across_a_barrier() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut result = buffer_for_slot(&executable, ResourceSlot::new(0));
-	let mut workgroup = WorkgroupState::new();
-	let configs = [
-		ExecutionConfig::new(32).with_thread_idx(0),
-		ExecutionConfig::new(32).with_thread_idx(1),
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let lanes = [
+		Lane::default(),
+		Lane {
+			thread_idx: 1,
+			..Lane::default()
+		},
 	];
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		executable.run_workgroup(&mut descriptors, &configs).expect(
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect(
 			"Compute workgroup exchange failed. The most likely cause is broken indexed shared storage or barrier scheduling.",
 		);
-	}
 
-	assert_eq!(
-		result.read_array_element(0).expect("Expected lane zero result"),
-		Value::U32(11)
-	);
-	assert_eq!(
-		result.read_array_element(1).expect("Expected lane one result"),
-		Value::U32(10)
-	);
+	assert_eq!(result.read(0).expect("Expected lane zero result"), Value::U32(11));
+	assert_eq!(result.read(1).expect("Expected lane one result"), Value::U32(10));
 }
 
 #[test]
@@ -2074,37 +2013,44 @@ fn atomic_compare_exchange_returns_previous_value_on_success_and_failure() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut result = buffer_for_slot(&executable, ResourceSlot::new(0));
-	let mut workgroup = WorkgroupState::new();
-	let configs = [
-		ExecutionConfig::new(64).with_thread_idx(0),
-		ExecutionConfig::new(64).with_thread_idx(1),
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let lanes = [
+		Lane::default(),
+		Lane {
+			thread_idx: 1,
+			..Lane::default()
+		},
 	];
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		executable.run_workgroup(&mut descriptors, &configs).expect(
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect(
 			"Compare exchange failed. The most likely cause is broken shared-atomic scheduling or previous-value handling.",
 		);
-	}
 
 	assert_eq!(
 		result
-			.read_indexed("previous", 0)
+			.read(Place::from("previous").at(0))
 			.expect("Expected successful previous value"),
 		Value::U32(5)
 	);
 	assert_eq!(
-		result.read_indexed("previous", 1).expect("Expected failed previous value"),
+		result
+			.read(Place::from("previous").at(1))
+			.expect("Expected failed previous value"),
 		Value::U32(9)
 	);
 	assert_eq!(
-		result.read_indexed("observed", 0).expect("Expected lane zero observation"),
+		result
+			.read(Place::from("observed").at(0))
+			.expect("Expected lane zero observation"),
 		Value::U32(9)
 	);
 	assert_eq!(
-		result.read_indexed("observed", 1).expect("Expected lane one observation"),
+		result
+			.read(Place::from("observed").at(1))
+			.expect("Expected lane one observation"),
 		Value::U32(9)
 	);
 }
@@ -2165,22 +2111,18 @@ fn relaxed_integer_atomics_return_previous_values_for_signed_and_unsigned_storag
 		crate::Program::new(&builtins),
 	);
 	let slot = ResourceSlot::new(0);
-	let mut result = buffer_for_slot(&executable, slot);
-	let mut workgroup = WorkgroupState::new();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(slot, &mut result);
-		descriptors.bind_workgroup_state(&mut workgroup);
-		executable
-			.run_workgroup(&mut descriptors, &[ExecutionConfig::new(512)])
-			.expect("Relaxed integer atomic execution should succeed");
-	}
+	let mut result = executable.buffer(slot);
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(slot, &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &[Lane::default()])
+		.expect("Relaxed integer atomic execution should succeed");
 
 	let expected_unsigned = [10, 10, 20, 25, 22, 22, 40, 8, 11, 10];
 	for (index, expected) in expected_unsigned.into_iter().enumerate() {
 		assert_eq!(
 			result
-				.read_indexed("unsigned_previous", index)
+				.read(Place::from("unsigned_previous").at(index))
 				.expect("Expected unsigned previous value"),
 			Value::U32(expected)
 		);
@@ -2189,7 +2131,7 @@ fn relaxed_integer_atomics_return_previous_values_for_signed_and_unsigned_storag
 	for (index, expected) in expected_signed.into_iter().enumerate() {
 		assert_eq!(
 			result
-				.read_indexed("signed_previous", index)
+				.read(Place::from("signed_previous").at(index))
 				.expect("Expected signed previous value"),
 			Value::I32(expected)
 		);
@@ -2251,7 +2193,7 @@ fn relaxed_integer_atomics_update_signed_and_unsigned_buffer_members() {
 	for (index, expected) in [10, 20, 25, 22, 22, 40, 8, 11, 10].into_iter().enumerate() {
 		assert_eq!(
 			state
-				.read_indexed("unsigned_previous", index)
+				.read(Place::from("unsigned_previous").at(index))
 				.expect("Expected unsigned buffer atomic result"),
 			Value::U32(expected)
 		);
@@ -2259,7 +2201,7 @@ fn relaxed_integer_atomics_update_signed_and_unsigned_buffer_members() {
 	for (index, expected) in [-10, 20, 15, 12, -2, 4, 4, 12, 15].into_iter().enumerate() {
 		assert_eq!(
 			state
-				.read_indexed("signed_previous", index)
+				.read(Place::from("signed_previous").at(index))
 				.expect("Expected signed buffer atomic result"),
 			Value::I32(expected)
 		);
@@ -2280,11 +2222,9 @@ fn compute_workgroup_array_rejects_out_of_bounds_indices() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut workgroup = WorkgroupState::new();
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_workgroup_state(&mut workgroup);
+	let mut descriptors = executable.bindings();
 	let error = executable
-		.run_workgroup(&mut descriptors, &[ExecutionConfig::new(32)])
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &[Lane::default()])
 		.expect_err("Out-of-bounds workgroup storage access should fail");
 
 	assert_eq!(
@@ -2312,7 +2252,7 @@ fn single_invocation_execution_preserves_barriers_in_called_functions() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut descriptors = DescriptorBindings::new();
+	let mut descriptors = executable.bindings();
 	executable.run_main(&mut descriptors).expect(
 		"Single-invocation helper barrier failed. The most likely cause is that ordinary VM execution attempted task rendezvous.",
 	);
@@ -2333,7 +2273,7 @@ fn task_payload_writes_respect_the_declared_count() {
 	);
 	let mut outputs = TaskOutputs::new();
 	let error = {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_task_outputs(&mut outputs);
 		executable.run_main(&mut descriptors).expect_err(
 			"Out-of-bounds task payload write was accepted. The most likely cause is missing payload declaration bounds checking.",
@@ -2365,13 +2305,11 @@ fn a_task_shader_reads_back_the_payload_elements_it_wrote() {
 		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_task_outputs(&mut outputs);
-		executable
-			.run_main(&mut descriptors)
-			.expect("a task shader should read the payload element it wrote");
-	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_task_outputs(&mut outputs);
+	executable
+		.run_main(&mut descriptors)
+		.expect("a task shader should read the payload element it wrote");
 
 	assert_eq!(outputs.payload_value("visible_meshlets", 1), Some(&Value::U32(21)));
 }
@@ -2406,18 +2344,17 @@ fn mesh_output_counts_respect_execution_limits_before_resizing() {
 	outputs.set_counts(1, 1, 1, 1, false).expect("Expected initial capture");
 	outputs.vertex_positions[0] = [1.0, 2.0, 3.0, 1.0];
 	outputs.triangles[0] = [7, 8, 9];
-	let config = ExecutionConfig::new(32)
-		.with_max_mesh_vertex_count(1)
-		.with_max_mesh_primitive_count(3);
-
-	assert_eq!(config.max_mesh_vertex_count(), 1);
-	assert_eq!(config.max_mesh_primitive_count(), 3);
+	let config = ExecutionConfig {
+		max_mesh_vertex_count: 1,
+		max_mesh_primitive_count: 3,
+		..ExecutionConfig::default()
+	};
 
 	let error = {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_mesh_outputs(&mut outputs);
 		executable
-			.run_main_with_config(&mut descriptors, &config)
+			.run_lane(&mut descriptors, &config, Lane::default())
 			.expect_err("Shader-controlled mesh counts must be bounded")
 	};
 
@@ -2434,14 +2371,16 @@ fn mesh_output_counts_respect_execution_limits_before_resizing() {
 	assert_eq!(outputs.vertex_position(0), Some([1.0, 2.0, 3.0, 1.0]));
 	assert_eq!(outputs.triangle(0), Some([7, 8, 9]));
 
-	let primitive_config = ExecutionConfig::new(32)
-		.with_max_mesh_vertex_count(2)
-		.with_max_mesh_primitive_count(2);
+	let primitive_config = ExecutionConfig {
+		max_mesh_vertex_count: 2,
+		max_mesh_primitive_count: 2,
+		..ExecutionConfig::default()
+	};
 	let primitive_error = {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = executable.bindings();
 		descriptors.bind_mesh_outputs(&mut outputs);
 		executable
-			.run_main_with_config(&mut descriptors, &primitive_config)
+			.run_lane(&mut descriptors, &primitive_config, Lane::default())
 			.expect_err("Primitive counts must use their independent limit")
 	};
 
@@ -2459,7 +2398,9 @@ fn mesh_output_counts_respect_execution_limits_before_resizing() {
 fn descriptor_binding_errors_report_resource_kinds_consistently() {
 	let slot = ResourceSlot::new(2);
 	let mut texture = Texture::new(1, 1).expect("Expected texture");
-	let mut descriptors = DescriptorBindings::new();
+	// No program declares these slots, so the bindings resolve no names.
+	let slots = std::collections::HashMap::new();
+	let mut descriptors = DescriptorBindings::new(&slots);
 	descriptors.bind_texture(slot, &mut texture);
 
 	assert_eq!(
@@ -2482,24 +2423,21 @@ fn rebinding_a_descriptor_slot_replaces_its_previous_resource() {
 	let slot = ResourceSlot::new(2);
 	let mut previous = Texture::new(1, 1).expect("Expected previous texture");
 	let mut replacement = Texture::new(1, 1).expect("Expected replacement texture");
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_image(slot, &mut previous);
-		descriptors.bind_image(slot, &mut replacement);
-		descriptors
-			.image_mut(slot)
-			.expect("Expected replacement image binding")
-			.write([0, 0], [1.0, 2.0, 3.0, 4.0])
-			.expect("Expected replacement image write");
-	}
+	// No program declares these slots, so the bindings resolve no names.
+	let slots = std::collections::HashMap::new();
+	let mut descriptors = DescriptorBindings::new(&slots);
+	descriptors.bind_image(slot, &mut previous);
+	descriptors.bind_image(slot, &mut replacement);
+	descriptors
+		.image_mut(slot)
+		.expect("Expected replacement image binding")
+		.write([0, 0], [1.0, 2.0, 3.0, 4.0])
+		.expect("Expected replacement image write");
 
-	assert_eq!(
-		previous.fetch([0, 0]).expect("Expected previous image texel"),
-		Value::Vec4F([0.0; 4])
-	);
+	assert_eq!(previous.fetch([0, 0]).expect("Expected previous image texel"), [0.0; 4]);
 	assert_eq!(
 		replacement.fetch([0, 0]).expect("Expected replacement image texel"),
-		Value::Vec4F([1.0, 2.0, 3.0, 4.0])
+		[1.0, 2.0, 3.0, 4.0]
 	);
 }
 
@@ -2809,13 +2747,12 @@ fn bool_members_pack_into_bits_in_declaration_order() {
 		"#,
 		crate::Program::new(&builtins),
 	);
-	let mut flags = buffer_for_slot(&executable, ResourceSlot::new(0));
-	let mut many = buffer_for_slot(&executable, ResourceSlot::new(1));
-	let mut descriptors = DescriptorBindings::new();
+	let mut flags = executable.buffer(ResourceSlot::new(0));
+	let mut many = executable.buffer(ResourceSlot::new(1));
+	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut flags);
 	descriptors.bind_buffer(ResourceSlot::new(1), &mut many);
 	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-	drop(descriptors);
 
 	// `a` and `b` share byte 0, `value` starts on its 4-byte alignment, and `c` starts a new byte after it. The struct
 	// rounds up to its 4-byte alignment.

@@ -41,16 +41,23 @@ pub enum VmError {
 		expected: &'static str,
 		found: &'static str,
 	},
+	/// The shader read a stage input, named as a test names it, that the host never set.
+	MissingStageInput {
+		input: String,
+	},
 	UnknownBufferMember {
 		member: String,
 	},
 	UnboundDescriptor {
 		slot: ResourceSlot,
 	},
+	/// Two programs of a ray tracing pipeline declare a descriptor of one name at different slots.
+	ConflictingDescriptorSlots {
+		name: String,
+	},
 	MissingPushConstant,
 	MissingMeshOutputs,
 	MissingTaskOutputs,
-	MissingWorkgroupState,
 	UninitializedWorkgroupValue {
 		name: String,
 	},
@@ -93,10 +100,6 @@ pub enum VmError {
 	},
 	InvalidSubgroupSize {
 		size: u32,
-	},
-	MismatchedSubgroupSize {
-		expected: u32,
-		found: u32,
 	},
 	DivergentSubgroupCollective {
 		lane: usize,
@@ -299,6 +302,10 @@ impl std::fmt::Display for VmError {
 				expected,
 				found
 			),
+			VmError::MissingStageInput { input } => write!(
+				f,
+				"The shader read stage value `{input}`, which was never set. The most likely cause is a test that sets fewer inputs than the stage reads. Set it with `DescriptorBindings::set_input`, or the `set_*_index` method of a builtin, before the run."
+			),
 			VmError::UnknownBufferMember { member } => write!(
 				f,
 				"Unknown buffer member `{}`. The most likely cause is that the BESL accessor does not match the bound buffer layout.",
@@ -308,6 +315,10 @@ impl std::fmt::Display for VmError {
 				f,
 				"Unbound resource at slot {}. The most likely cause is that no resource was bound into the slot before execution.",
 				slot.slot()
+			),
+			VmError::ConflictingDescriptorSlots { name } => write!(
+				f,
+				"The pipeline's programs place descriptor `{name}` at different slots. The most likely cause is hit shaders that don't share the ray generation shader's layers. Declare the descriptor in a layer every program of the pipeline takes."
 			),
 			VmError::MissingPushConstant => write!(
 				f,
@@ -320,10 +331,6 @@ impl std::fmt::Display for VmError {
 			VmError::MissingTaskOutputs => write!(
 				f,
 				"Missing task output capture. The most likely cause is that the BESL task shader ran without binding `TaskOutputs`."
-			),
-			VmError::MissingWorkgroupState => write!(
-				f,
-				"Missing workgroup state. The most likely cause is that a BESL task or compute shader accessed workgroup storage without binding `WorkgroupState`."
 			),
 			VmError::UninitializedWorkgroupValue { name } => write!(
 				f,
@@ -373,11 +380,7 @@ impl std::fmt::Display for VmError {
 			},
 			VmError::InvalidSubgroupSize { size } => write!(
 				f,
-				"Invalid subgroup size {size}. The most likely cause is that the VM configuration requested zero or more than 128 subgroup lanes."
-			),
-			VmError::MismatchedSubgroupSize { expected, found } => write!(
-				f,
-				"Mismatched subgroup size {found}; expected {expected}. The most likely cause is that workgroup invocations were configured with different subgroup widths."
+				"Invalid subgroup size {size}. The most likely cause is that `ExecutionConfig::subgroup_size` is zero or more than 128 subgroup lanes."
 			),
 			VmError::DivergentSubgroupCollective {
 				lane,
@@ -540,7 +543,7 @@ impl std::fmt::Display for VmError {
 			),
 			VmError::TileInputUnavailable { name } => write!(
 				f,
-				"`{name}` has no value in this invocation. The most likely cause is a test that runs a tile shader without a tile. Run each invocation with `ExecutionConfig::with_tile`."
+				"`{name}` has no value in this invocation. The most likely cause is a test that runs a tile shader without a tile. Set `ExecutionConfig::tile` for the run."
 			),
 			VmError::TileWriteOutsideTile { pixel, tile, size } => write!(
 				f,

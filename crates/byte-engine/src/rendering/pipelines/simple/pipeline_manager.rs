@@ -376,12 +376,9 @@ mod tests {
 		assert_eq!((batches[2].index_count, batches[2].base_instance), (30, 4));
 	}
 
-	use besl::vm::{DescriptorBindings, Value, builtin_instance_index_slot, builtin_position_slot, input_slot, output_slot};
+	use besl::vm::{Place, Value};
 
-	use crate::rendering::shader_vm_test::{
-		IDENTITY_MATRIX, asset_source, binding_slot, buffer, builtin_position_buffer, compile, input_buffer, link_program,
-		output_buffer, run_at,
-	};
+	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, asset_source, compile, link_program, run_at};
 
 	const SIMPLE_FRAGMENT_BESL: &str =
 		include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rendering/simple/fragment.besl"));
@@ -397,33 +394,19 @@ mod tests {
 		let builtins = besl::Builtins::new();
 		let program = compile(&link_program(&builtins, SIMPLE_FRAGMENT_BESL, "Simple fragment shader"));
 
-		let mut instance = input_buffer(&program, 0);
+		let instance = Value::U32(instance_index);
 
-		let mut position = input_buffer(&program, 1);
+		let position = Value::Vec3F(local_position);
 
-		let mut output = output_buffer(&program, 0);
+		let mut descriptors = program.bindings();
 
-		instance
-			.write("_besl_interface_instance_index", Value::U32(instance_index))
-			.expect("Failed to seed the instance index. The most likely cause is a simple fragment interface type mismatch.");
+		descriptors.set_input(0, instance);
 
-		position
-			.write("_besl_interface_local_position", Value::Vec3F(local_position))
-			.expect("Failed to seed the local position. The most likely cause is a simple fragment interface type mismatch.");
+		descriptors.set_input(1, position);
 
-		{
-			let mut descriptors = DescriptorBindings::new();
+		run_at(&program, &mut descriptors, [0, 0]);
 
-			descriptors.bind_buffer(input_slot(0), &mut instance);
-
-			descriptors.bind_buffer(input_slot(1), &mut position);
-
-			descriptors.bind_buffer(output_slot(0), &mut output);
-
-			run_at(&program, &mut descriptors, [0, 0]);
-		}
-
-		let Ok(Value::Vec4F(color)) = output.read("_besl_output_albedo") else {
+		let Some(Value::Vec4F(color)) = descriptors.output(0) else {
 			panic!("Expected vec4 fragment output")
 		};
 
@@ -435,71 +418,42 @@ mod tests {
 	fn simple_vertex_besl_vm_transforms_and_forwards_inputs() {
 		let builtins = besl::Builtins::new();
 		let linked = link_program(&builtins, &asset_source("simple/vertex.besl"), "Simple vertex shader");
-		let [cameras_slot, instances_slot] = ["cameras", "instances"].map(|name| binding_slot(&linked, name));
 		let program = compile(&linked);
 
-		let mut cameras = buffer(&program, cameras_slot);
+		let mut cameras = program.buffer("cameras");
 
-		let mut instances = buffer(&program, instances_slot);
-
-		let mut input_position = input_buffer(&program, 0);
-
-		let mut input_instance = buffer(&program, builtin_instance_index_slot());
-
-		let mut output_position = builtin_position_buffer(&program);
-
-		let mut output_instance = output_buffer(&program, 0);
-
-		let mut output_local = output_buffer(&program, 1);
+		let mut instances = program.buffer("instances");
 
 		cameras
-			.write_array_member(0, "view_projection", Value::Mat4F(IDENTITY_MATRIX))
+			.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
 			.expect("Failed to seed camera matrix. The most likely cause is a struct buffer layout mismatch.");
 
 		instances
-			.write_array_element(
+			.write(
 				3,
 				Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0]),
 			)
 			.expect("Failed to seed instance transform. The most likely cause is a compact transform buffer layout mismatch.");
 
-		input_position
-			.write("in_position", Value::Vec3F([1.0, 2.0, 3.0]))
-			.expect("Failed to seed vertex position. The most likely cause is an interface type mismatch.");
+		let input_position = Value::Vec3F([1.0, 2.0, 3.0]);
 
-		input_instance
-			.write(besl::INSTANCE_INDEX_BUILTIN, Value::U32(3))
-			.expect("Failed to seed instance ID. The most likely cause is an interface type mismatch.");
+		let input_instance = 3;
 
-		{
-			let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = program.bindings();
 
-			descriptors.bind_buffer(cameras_slot, &mut cameras);
+		descriptors.bind_buffer("cameras", &mut cameras);
 
-			descriptors.bind_buffer(instances_slot, &mut instances);
+		descriptors.bind_buffer("instances", &mut instances);
 
-			descriptors.bind_buffer(input_slot(0), &mut input_position);
+		descriptors.set_input(0, input_position);
 
-			descriptors.bind_buffer(builtin_instance_index_slot(), &mut input_instance);
+		descriptors.set_instance_index(input_instance);
 
-			descriptors.bind_buffer(builtin_position_slot(), &mut output_position);
+		run_at(&program, &mut descriptors, [0, 0]);
 
-			descriptors.bind_buffer(output_slot(0), &mut output_instance);
-
-			descriptors.bind_buffer(output_slot(1), &mut output_local);
-
-			run_at(&program, &mut descriptors, [0, 0]);
-		}
-
-		assert_eq!(
-			output_position.read("_besl_interface_position"),
-			Ok(Value::Vec4F([11.0, 22.0, 33.0, 1.0]))
-		);
-		assert_eq!(output_instance.read("_besl_interface_instance_index"), Ok(Value::U32(3)));
-		assert_eq!(
-			output_local.read("_besl_interface_local_position"),
-			Ok(Value::Vec3F([1.0, 2.0, 3.0]))
-		);
+		assert_eq!(descriptors.position(), Some([11.0, 22.0, 33.0, 1.0]));
+		assert_eq!(descriptors.output(0), Some(Value::U32(3)));
+		assert_eq!(descriptors.output(1), Some(Value::Vec3F([1.0, 2.0, 3.0])));
 	}
 
 	/// Verifies palette selection, grid blending, and wrapped instance indices in the VM.

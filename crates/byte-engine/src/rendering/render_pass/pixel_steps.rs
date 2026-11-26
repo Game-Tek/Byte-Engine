@@ -310,12 +310,10 @@ impl PixelRun {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Texture, Value, output_slot};
+	use besl::vm::{Buffer, ExecutableProgram, Texture, Value};
 
 	use super::{Fusion, Planned, plan};
-	use crate::rendering::shader_vm_test::{
-		PIXEL_TILE, buffer, compile, empty_image, link_pixel_chain, push_constant_buffer, rgba, run_pixel, slot, texture_2d,
-	};
+	use crate::rendering::shader_vm_test::{PIXEL_TILE, compile, empty_image, link_pixel_chain, rgba, run_pixel};
 
 	const CORRECTION: &str = "color-correction/correct.besl";
 	const LUT: &str = "lut/apply.besl";
@@ -341,7 +339,7 @@ mod tests {
 	/// Creates `layer`'s resources for `program`: color correction's parameters, or a LUT that inverts each channel at
 	/// 70% strength. Any values do, as long as the fused and the separate runs get the same ones.
 	fn step(program: &ExecutableProgram, layer: &'static str) -> Step {
-		let mut parameters = buffer(program, slot(program, parameters_name(layer)));
+		let mut parameters = program.buffer(parameters_name(layer));
 		let fields: &[(&str, [f32; 4])] = match layer {
 			"ColorCorrection" => &[
 				("to_working_x", [0.9, 0.1, 0.0, 0.0]),
@@ -362,7 +360,7 @@ mod tests {
 		};
 		for (name, value) in fields {
 			parameters
-				.write(name, Value::Vec4F(*value))
+				.write(*name, Value::Vec4F(*value))
 				.expect("Expected the step's parameters to match its shader");
 		}
 		let lut = (layer == "Lut").then(|| {
@@ -393,28 +391,27 @@ mod tests {
 			.filter_map(|(_, layer)| layer.map(|layer| step(&program, layer)))
 			.collect::<Vec<_>>();
 		let mut push_constant = (steps.len() > 1).then(|| {
-			let mut push_constant = push_constant_buffer(&program);
+			let mut push_constant = program.push_constant_buffer();
 			push_constant
 				.write("steps", Value::U32(mask))
 				.expect("Expected a fused chain's step mask");
 			push_constant
 		});
-		let mut source = texture_2d(1, 1, &[color]);
+		let mut source = Texture::from_texels(1, 1, &[color]);
 		let mut result = empty_image(1, 1);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "source"), &mut source);
-		descriptors.bind_image(output_slot(0), &mut result);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source", &mut source);
+		descriptors.bind_output_image(0, &mut result);
 		for resource in &mut resources {
-			descriptors.bind_buffer(slot(&program, parameters_name(resource.layer)), &mut resource.parameters);
+			descriptors.bind_buffer(parameters_name(resource.layer), &mut resource.parameters);
 			if let Some(lut) = &mut resource.lut {
-				descriptors.bind_texture(slot(&program, "lut_texture"), lut);
+				descriptors.bind_texture("lut_texture", lut);
 			}
 		}
 		if let Some(push_constant) = &mut push_constant {
 			descriptors.bind_push_constant(push_constant);
 		}
 		run_pixel(&program, &mut descriptors, [0, 0], PIXEL_TILE, [1, 1]);
-		drop(descriptors);
 		rgba(&result, [0, 0])
 	}
 

@@ -318,9 +318,9 @@ impl RenderPass<LensFlare> for LensFlarePass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, Value};
+	use besl::vm::{Place, Texture, Value};
 
-	use crate::rendering::shader_vm_test::{buffer, compile_source, empty_image, rgba, run_at, slot, texture_2d};
+	use crate::rendering::shader_vm_test::{compile_source, empty_image, rgba, run_at};
 
 	const LENS_FLARE_FEATURES_BESL: &str = include_str!("../../../assets/rendering/lens-flare/features.besl");
 
@@ -358,8 +358,7 @@ mod tests {
 	/// Runs the features shader over a `width` by `height` source, returning every result texel in row-major order.
 	fn features(width: u32, height: u32, source_texels: &[[f32; 4]], controls: Features) -> Vec<[f32; 4]> {
 		let program = compile_source(LENS_FLARE_FEATURES_BESL);
-		let parameter_slot = slot(&program, "lens_flare_parameters");
-		let mut parameters = buffer(&program, parameter_slot);
+		let mut parameters = program.buffer("lens_flare_parameters");
 		let Features {
 			ghost_count,
 			ghost_spacing,
@@ -374,18 +373,18 @@ mod tests {
 			("tint", [r, g, b, distortion]),
 			("anamorphic", [squeeze, 0.0, 0.0, 0.0]),
 		] {
-			parameters.write_indexed(name, 0, Value::Vec4F(value)).expect(
+			parameters.write(Place::from(name).at(0), Value::Vec4F(value)).expect(
 				"Failed to initialize lens flare parameters. The most likely cause is a changed production buffer layout.",
 			);
 		}
-		let mut source = texture_2d(width, height, source_texels);
+		let mut source = Texture::from_texels(width, height, source_texels);
 		let mut result = empty_image(width, height);
 		for y in 0..height {
 			for x in 0..width {
-				let mut descriptors = DescriptorBindings::new();
-				descriptors.bind_texture(slot(&program, "source_texture"), &mut source);
-				descriptors.bind_image(slot(&program, "result_texture"), &mut result);
-				descriptors.bind_buffer(parameter_slot, &mut parameters);
+				let mut descriptors = program.bindings();
+				descriptors.bind_texture("source_texture", &mut source);
+				descriptors.bind_image("result_texture", &mut result);
+				descriptors.bind_buffer("lens_flare_parameters", &mut parameters);
 				run_at(&program, &mut descriptors, [x, y]);
 			}
 		}

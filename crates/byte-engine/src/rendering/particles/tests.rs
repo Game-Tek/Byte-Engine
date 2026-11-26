@@ -2,10 +2,10 @@
 //!
 //! Resource management tests the kernels it generates from `.particles` assets.
 
-use besl::vm::{DescriptorBindings, ExecutableProgram, ResourceSlot, Value};
+use besl::vm::{ExecutableProgram, Value};
 
 use crate::rendering::render_pass::simple_compute::compile_test_program;
-use crate::rendering::shader_vm_test::{binding_slot, buffer, compile, run_at};
+use crate::rendering::shader_vm_test::{compile, run_at};
 
 const CAPACITY: u32 = 4096;
 
@@ -18,10 +18,8 @@ fn prepare_program<'b>(builtins: &'b besl::Builtins) -> besl::Program<'b> {
 fn prepare(previous_vertex_count: u32, spawn_total: u32, reset: bool) -> ([u32; 3], [u32; 4]) {
 	let builtins = besl::Builtins::new();
 	let linked = prepare_program(&builtins);
-	let [frame_slot, draws_slot, dispatch_slot]: [ResourceSlot; 3] =
-		["frame", "draws", "dispatch"].map(|name| binding_slot(&linked, name));
 	let program: ExecutableProgram = compile(&linked);
-	let mut frame = buffer(&program, frame_slot);
+	let mut frame = program.buffer("frame");
 	for (field, value) in [
 		("side", 0),
 		("capacity", CAPACITY),
@@ -30,29 +28,22 @@ fn prepare(previous_vertex_count: u32, spawn_total: u32, reset: bool) -> ([u32; 
 	] {
 		frame.write(field, Value::U32(value)).expect("frame field");
 	}
-	let mut draws = buffer(&program, draws_slot);
+	let mut draws = program.buffer("draws");
 	draws
-		.write_array_element(4, Value::U32(previous_vertex_count))
+		.write(4, Value::U32(previous_vertex_count))
 		.expect("previous draw count");
 	// Leftovers from an older frame that the pass must reset.
-	draws.write_array_element(0, Value::U32(600)).expect("stale draw count");
-	let mut dispatch = buffer(&program, dispatch_slot);
+	draws.write(0, Value::U32(600)).expect("stale draw count");
+	let mut dispatch = program.buffer("dispatch");
 
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(frame_slot, &mut frame);
-	descriptors.bind_buffer(draws_slot, &mut draws);
-	descriptors.bind_buffer(dispatch_slot, &mut dispatch);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("frame", &mut frame);
+	descriptors.bind_buffer("draws", &mut draws);
+	descriptors.bind_buffer("dispatch", &mut dispatch);
 	run_at(&program, &mut descriptors, [0, 0]);
-	drop(descriptors);
 
-	let group_count = match dispatch.read("group_count").expect("group count") {
-		Value::Vec3U(group_count) => group_count,
-		value => panic!("Unexpected dispatch value: {value:?}."),
-	};
-	let record = std::array::from_fn(|index| match draws.read_array_element(index).expect("draw record") {
-		Value::U32(value) => value,
-		value => panic!("Unexpected draw value: {value:?}."),
-	});
+	let group_count = dispatch.read_as::<[u32; 3]>("group_count").expect("group count");
+	let record = std::array::from_fn(|index| draws.read_as::<u32>(index).expect("draw record"));
 	(group_count, record)
 }
 

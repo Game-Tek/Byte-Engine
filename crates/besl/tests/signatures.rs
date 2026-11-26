@@ -1,5 +1,5 @@
 use besl::lexer::LexError;
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Value};
+use besl::vm::{ExecutableProgram, ResourceSlot, Value};
 use besl::{CompilationError, Nodes, Program, compile_to_besl};
 
 /// A layer whose one buffer the tests write their result to, and the signature of a compute shader that takes it.
@@ -27,17 +27,11 @@ fn violation(result: Result<Program, CompilationError>) -> String {
 /// Runs `program`'s `main` and returns the first element of the result buffer at binding 0.
 fn run(program: Program) -> Value {
 	let executable = ExecutableProgram::compile(&program).expect("Expected the program to compile");
-	let layout = executable
-		.buffer_layout(ResourceSlot::new(0))
-		.expect("Expected a result buffer layout")
-		.clone();
-	let mut results = Buffer::new_array(layout, 1).expect("Expected buffer storage");
-	{
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_buffer(ResourceSlot::new(0), &mut results);
-		executable.run_main(&mut descriptors).expect("Expected main to run");
-	}
-	results.read_array_element(0).expect("Expected a result")
+	let mut results = executable.array_buffer(ResourceSlot::new(0), 1);
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut results);
+	executable.run_main(&mut descriptors).expect("Expected main to run");
+	results.read(0).expect("Expected a result")
 }
 
 /// Returns the parameter names of the function `name` in `program`.

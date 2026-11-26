@@ -726,14 +726,12 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyEnvironment {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{Buffer, DescriptorBindings, ResourceSlot, Value};
+	use besl::vm::{Buffer, DescriptorBindings, Lane, Texture, Value};
 	use math::{Point, UnitVector, Vector};
 	use maths_rs::Vec3f;
 
 	use crate::configuration::{ConfigurationValue, apply_setting};
-	use crate::rendering::shader_vm_test::{
-		assert_rgba_close, buffer, compile_source, empty_image, rgba, run_at, slot, texture_2d,
-	};
+	use crate::rendering::shader_vm_test::{assert_rgba_close, compile_source, empty_image, rgba, run_at};
 
 	const SKY_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky.besl");
 	const SKY_VIEW_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky-view.besl");
@@ -763,18 +761,18 @@ mod tests {
 	/// so every shader test reads exactly what the pass writes.
 	fn sky_parameters(
 		program: &besl::vm::ExecutableProgram,
-		parameter_slot: ResourceSlot,
+		descriptor: &str,
 		settings: &super::AtmosphereSkyRenderPassSettings,
 		sun: crate::rendering::Sun,
 		exposure_scale: f32,
 	) -> Buffer {
-		sky_parameters_looking(program, parameter_slot, settings, sun, exposure_scale, UnitVector::z_axis())
+		sky_parameters_looking(program, descriptor, settings, sun, exposure_scale, UnitVector::z_axis())
 	}
 
 	/// Uploads the sky constants as [`sky_parameters`] does, for a camera at the origin looking along `looking`.
 	fn sky_parameters_looking(
 		program: &besl::vm::ExecutableProgram,
-		parameter_slot: ResourceSlot,
+		descriptor: &str,
 		settings: &super::AtmosphereSkyRenderPassSettings,
 		sun: crate::rendering::Sun,
 		exposure_scale: f32,
@@ -783,7 +781,7 @@ mod tests {
 		let view = crate::rendering::View::new_perspective(math::Degrees::new(60.0), 1.0, 0.1, 100.0, Point::origin(), looking);
 		let sink = crate::rendering::Sink::new(view, utils::Extent::square(1), 0).with_exposure_scale(exposure_scale);
 		let data = super::sky_shader_data(settings, &sun, &sink);
-		let mut parameters = buffer(program, parameter_slot);
+		let mut parameters = program.buffer(descriptor);
 		for (name, value) in [
 			(
 				"inverse_view_projection",
@@ -814,20 +812,18 @@ mod tests {
 		higher_orders: [f32; 4],
 	) -> [f32; 4] {
 		let program = compile_source(SKY_VIEW_SHADER_BESL);
-		let parameter_slot = slot(&program, "parameters");
 		let sun = test_sun(TEST_SUN_ILLUMINANCE, sun_direction);
-		let mut parameters = sky_parameters(&program, parameter_slot, settings, sun, 1.0);
+		let mut parameters = sky_parameters(&program, "parameters", settings, sun, 1.0);
 		let [r, g, b] = sun_transmittance;
-		let mut transmittance = texture_2d(1, 1, &[[r, g, b, 1.0]]);
-		let mut multiple_scattering = texture_2d(1, 1, &[higher_orders]);
+		let mut transmittance = Texture::from_texels(1, 1, &[[r, g, b, 1.0]]);
+		let mut multiple_scattering = Texture::from_texels(1, 1, &[higher_orders]);
 		let mut output = empty_image(1, 1);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "transmittance_lut"), &mut transmittance);
-		descriptors.bind_image(slot(&program, "sky_view_lut"), &mut output);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
-		descriptors.bind_texture(slot(&program, "multiple_scattering_lut"), &mut multiple_scattering);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("transmittance_lut", &mut transmittance);
+		descriptors.bind_image("sky_view_lut", &mut output);
+		descriptors.bind_buffer("parameters", &mut parameters);
+		descriptors.bind_texture("multiple_scattering_lut", &mut multiple_scattering);
 		run_at(&program, &mut descriptors, [0, 0]);
-		drop(descriptors);
 		rgba(&output, [0, 0])
 	}
 
@@ -855,23 +851,21 @@ mod tests {
 	/// Builds the transmittance LUT texel for a sun nearly overhead, seen from the table's lowest altitude.
 	fn overhead_sun_transmittance(haze: f32, mie_anisotropy: f32) -> [f32; 4] {
 		let program = compile_source(SKY_TRANSMITTANCE_SHADER_BESL);
-		let parameter_slot = slot(&program, "parameters");
 		let settings = super::AtmosphereSkyRenderPassSettings {
 			haze,
 			mie_anisotropy,
 			..Default::default()
 		};
 		let sun = test_sun(TEST_SUN_ILLUMINANCE, test_sun_direction());
-		let mut parameters = sky_parameters(&program, parameter_slot, &settings, sun, 1.0);
+		let mut parameters = sky_parameters(&program, "parameters", &settings, sun, 1.0);
 		let extent = super::TRANSMITTANCE_LUT_EXTENT;
 		let mut output = empty_image(extent.width(), extent.height());
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_image(slot(&program, "transmittance_lut"), &mut output);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
+		let mut descriptors = program.bindings();
+		descriptors.bind_image("transmittance_lut", &mut output);
+		descriptors.bind_buffer("parameters", &mut parameters);
 		// The last column is the highest sun and the first row the lowest altitude.
 		let texel = [extent.width() - 1, 0];
 		run_at(&program, &mut descriptors, texel);
-		drop(descriptors);
 		rgba(&output, texel)
 	}
 
@@ -922,23 +916,21 @@ mod tests {
 	/// Builds the multiple-scattering LUT texel for a sun straight overhead at ground level, under full transmittance.
 	fn overhead_sun_multiple_scattering(ground_albedo: f32) -> [f32; 4] {
 		let program = compile_source(SKY_MULTIPLE_SCATTERING_SHADER_BESL);
-		let parameter_slot = slot(&program, "parameters");
 		let settings = super::AtmosphereSkyRenderPassSettings {
 			ground_albedo,
 			..super::AtmosphereSkyRenderPassSettings::default()
 		};
 		let sun = test_sun(TEST_SUN_ILLUMINANCE, test_sun_direction());
-		let mut parameters = sky_parameters(&program, parameter_slot, &settings, sun, 1.0);
-		let mut transmittance = texture_2d(1, 1, &[[1.0, 1.0, 1.0, 1.0]]);
+		let mut parameters = sky_parameters(&program, "parameters", &settings, sun, 1.0);
+		let mut transmittance = Texture::from_texels(1, 1, &[[1.0, 1.0, 1.0, 1.0]]);
 		let size = super::MULTIPLE_SCATTERING_LUT_EXTENT.width();
 		let mut output = empty_image(size, size);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "transmittance_lut"), &mut transmittance);
-		descriptors.bind_image(slot(&program, "multiple_scattering_lut"), &mut output);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("transmittance_lut", &mut transmittance);
+		descriptors.bind_image("multiple_scattering_lut", &mut output);
+		descriptors.bind_buffer("parameters", &mut parameters);
 		// The last column is a sun zenith cosine of 1 and the first row is ground level.
 		run_at(&program, &mut descriptors, [size - 1, 0]);
-		drop(descriptors);
 		rgba(&output, [size - 1, 0])
 	}
 
@@ -973,11 +965,11 @@ mod tests {
 	fn sky_besl_vm_preserves_surfaces_and_writes_exposed_sky() {
 		let program = compile_source(SKY_SHADER_BESL);
 		let sentinel = [0.2, 0.3, 0.4, 0.5];
-		let mut surface_depth = texture_2d(1, 1, &[[0.5, 0.0, 0.0, 1.0]]);
-		let mut surface_color = texture_2d(1, 1, &[sentinel]);
-		let mut surface_descriptors = DescriptorBindings::new();
-		surface_descriptors.bind_texture(slot(&program, "depth_texture"), &mut surface_depth);
-		surface_descriptors.bind_image(slot(&program, "result"), &mut surface_color);
+		let mut surface_depth = Texture::from_texels(1, 1, &[[0.5, 0.0, 0.0, 1.0]]);
+		let mut surface_color = Texture::from_texels(1, 1, &[sentinel]);
+		let mut surface_descriptors = program.bindings();
+		surface_descriptors.bind_texture("depth_texture", &mut surface_depth);
+		surface_descriptors.bind_image("result", &mut surface_color);
 		run_at(&program, &mut surface_descriptors, [0, 0]);
 		drop(surface_descriptors);
 		assert_rgba_close(rgba(&surface_color, [0, 0]), sentinel, 0.0);
@@ -1028,7 +1020,7 @@ mod tests {
 		exposure_scale: f32,
 	) -> [f32; 4] {
 		let sun = test_sun(sun_illuminance, sun_direction);
-		let sky_view = texture_2d(1, 1, &[sky_scattering]);
+		let sky_view = Texture::from_texels(1, 1, &[sky_scattering]);
 		composite_looking(
 			settings,
 			sun,
@@ -1050,20 +1042,18 @@ mod tests {
 		looking: UnitVector,
 	) -> [f32; 4] {
 		let program = compile_source(SKY_SHADER_BESL);
-		let parameter_slot = slot(&program, "parameters");
-		let mut parameters = sky_parameters_looking(&program, parameter_slot, settings, sun, exposure_scale, looking);
+		let mut parameters = sky_parameters_looking(&program, "parameters", settings, sun, exposure_scale, looking);
 		let [r, g, b] = sun_transmittance;
-		let mut transmittance = texture_2d(1, 1, &[[r, g, b, 1.0]]);
-		let mut depth = texture_2d(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
+		let mut transmittance = Texture::from_texels(1, 1, &[[r, g, b, 1.0]]);
+		let mut depth = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
 		let mut result = empty_image(1, 1);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "depth_texture"), &mut depth);
-		descriptors.bind_image(slot(&program, "result"), &mut result);
-		descriptors.bind_texture(slot(&program, "sky_view_lut"), &mut sky_view);
-		descriptors.bind_texture(slot(&program, "transmittance_lut"), &mut transmittance);
-		descriptors.bind_buffer(parameter_slot, &mut parameters);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("depth_texture", &mut depth);
+		descriptors.bind_image("result", &mut result);
+		descriptors.bind_texture("sky_view_lut", &mut sky_view);
+		descriptors.bind_texture("transmittance_lut", &mut transmittance);
+		descriptors.bind_buffer("parameters", &mut parameters);
 		run_at(&program, &mut descriptors, [0, 0]);
-		drop(descriptors);
 		rgba(&result, [0, 0])
 	}
 
@@ -1076,7 +1066,7 @@ mod tests {
 		let sun = test_sun(TEST_SUN_ILLUMINANCE, test_sun_direction());
 		let shown = |settings: &super::AtmosphereSkyRenderPassSettings, looking: Vector| {
 			let looking = looking.normalized().unwrap();
-			composite_looking(settings, sun, texture_2d(8, 8, &texels), [1.0; 3], 1.0, looking)
+			composite_looking(settings, sun, Texture::from_texels(8, 8, &texels), [1.0; 3], 1.0, looking)
 		};
 		let full = super::AtmosphereSkyRenderPassSettings::default();
 		let horizon = shown(&full, Vector::new(0.0, 0.0, 1.0));
@@ -1174,19 +1164,17 @@ mod tests {
 	#[test]
 	fn sky_environment_holds_the_sky_view_light_and_the_horizon_below_it() {
 		let program = compile_source(SKY_ENVIRONMENT_SHADER_BESL);
-		let parameter_slot = slot(&program, "parameters");
 		// The center texel of a three-texel face looks straight along the face's axis.
 		let center = |settings: &super::AtmosphereSkyRenderPassSettings, sun: [f32; 3], texels: &[[f32; 4]], face: u32| {
-			let mut parameters = sky_parameters(&program, parameter_slot, settings, test_sun(sun, test_sun_direction()), 1.0);
+			let mut parameters = sky_parameters(&program, "parameters", settings, test_sun(sun, test_sun_direction()), 1.0);
 			let size = texels.len().isqrt() as u32;
-			let mut sky_view = texture_2d(size, size, texels);
+			let mut sky_view = Texture::from_texels(size, size, texels);
 			let mut result = empty_image(3, 3);
-			let mut descriptors = DescriptorBindings::new();
-			descriptors.bind_texture(slot(&program, "sky_view_lut"), &mut sky_view);
-			descriptors.bind_buffer(parameter_slot, &mut parameters);
-			descriptors.bind_image(slot(&program, "result").offset(face), &mut result);
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("sky_view_lut", &mut sky_view);
+			descriptors.bind_buffer("parameters", &mut parameters);
+			descriptors.bind_image(("result", face), &mut result);
 			run_on_face(&program, &mut descriptors, [1, 1], face);
-			drop(descriptors);
 			rgba(&result, [1, 1])
 		};
 		let full = super::AtmosphereSkyRenderPassSettings::default();
@@ -1219,11 +1207,13 @@ mod tests {
 		texel: [u32; 2],
 		face: u32,
 	) {
-		let config = crate::rendering::shader_vm_test::lane_config(0)
-			.with_thread_id(texel)
-			.with_thread_layer(face);
+		let lane = Lane {
+			thread_id: texel,
+			thread_layer: face,
+			..Lane::default()
+		};
 		program
-			.run_main_with_config(descriptors, &config)
+			.run_lane(descriptors, &crate::rendering::shader_vm_test::config(), lane)
 			.expect("Failed to run an environment shader in the BESL VM. The most likely cause is an unbound face.");
 	}
 
@@ -1231,7 +1221,7 @@ mod tests {
 	#[test]
 	fn environment_downsample_averages_each_two_by_two_block() {
 		let program = compile_source(ENVIRONMENT_DOWNSAMPLE_SHADER_BESL);
-		let mut source = texture_2d(
+		let mut source = Texture::from_texels(
 			2,
 			2,
 			&[
@@ -1242,11 +1232,10 @@ mod tests {
 			],
 		);
 		let mut result = empty_image(1, 1);
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_image(slot(&program, "source").offset(3), &mut source);
-		descriptors.bind_image(slot(&program, "result").offset(3), &mut result);
+		let mut descriptors = program.bindings();
+		descriptors.bind_image(("source", 3), &mut source);
+		descriptors.bind_image(("result", 3), &mut result);
 		run_on_face(&program, &mut descriptors, [0, 0], 3);
-		drop(descriptors);
 
 		assert_rgba_close(rgba(&result, [0, 0]), [2.0, 3.0, 3.0, 1.0], 1e-6);
 	}
@@ -1259,18 +1248,17 @@ mod tests {
 		let mut environment = besl::vm::Texture::new_3d(1, 1, 1).expect("uniform environment");
 		environment.write_3d([0, 0, 0], radiance).expect("uniform environment texel");
 		let mut result = empty_image(4, 4);
-		let mut push_constant = crate::rendering::shader_vm_test::push_constant_buffer(&program);
+		let mut push_constant = program.push_constant_buffer();
 		for (member, value) in [("level", level), ("mode", mode), ("sample_count", sample_count)] {
 			push_constant
 				.write(member, Value::U32(value))
 				.expect("prefilter push constant");
 		}
-		let mut descriptors = DescriptorBindings::new();
-		descriptors.bind_texture(slot(&program, "radiance"), &mut environment);
-		descriptors.bind_image(slot(&program, "result").offset(2), &mut result);
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("radiance", &mut environment);
+		descriptors.bind_image(("result", 2), &mut result);
 		descriptors.bind_push_constant(&mut push_constant);
 		run_on_face(&program, &mut descriptors, [1, 2], 2);
-		drop(descriptors);
 		rgba(&result, [1, 2])
 	}
 

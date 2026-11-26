@@ -189,10 +189,10 @@ fn dual_quaternion_from_rigid_transform(matrix: &AffineMatrix) -> DualQuaternion
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{Buffer, DescriptorBindings, Value};
+	use besl::vm::{Buffer, Place, Value};
 
 	use super::*;
-	use crate::rendering::shader_vm_test::{array_buffer, buffer, compile, link_program, push_constant_buffer, run_at, slot};
+	use crate::rendering::shader_vm_test::{compile, link_program, run_at};
 
 	/// The exact checked-in shader consumed by the runtime resource path.
 	const SKINNING_BESL: &str = include_str!("../../../../assets/rendering/visibility/skinning.besl");
@@ -212,9 +212,9 @@ mod tests {
 
 	/// Binds every skinning descriptor and runs one lane at the origin.
 	fn run_skinning(program: &besl::vm::ExecutableProgram, buffers: &mut [Buffer; 9], push_constant: &mut Buffer) {
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = program.bindings();
 		for (name, buffer) in DESCRIPTORS.into_iter().zip(buffers.iter_mut()) {
-			descriptors.bind_buffer(slot(program, name), buffer);
+			descriptors.bind_buffer(name, buffer);
 		}
 		descriptors.bind_push_constant(push_constant);
 		run_at(program, &mut descriptors, [0, 0]);
@@ -241,17 +241,14 @@ mod tests {
 	const PREVIOUS_POSITIONS: usize = 8;
 
 	fn read_position(buffers: &[Buffer; 9], index: usize) -> [f32; 3] {
-		match buffers[POSITIONS]
-			.read_array_element(index)
-			.expect("Missing skinned position.")
-		{
+		match buffers[POSITIONS].read(index).expect("Missing skinned position.") {
 			Value::Vec3F(value) => value,
 			_ => panic!("Skinning wrote a non-vector position."),
 		}
 	}
 
 	fn read_normal(buffers: &[Buffer; 9], index: usize) -> [u16; 2] {
-		match buffers[NORMALS].read_array_element(index).expect("Missing skinned normal.") {
+		match buffers[NORMALS].read(index).expect("Missing skinned normal.") {
 			Value::Vec2U16(value) => value,
 			_ => panic!("Skinning wrote a non-octahedral normal."),
 		}
@@ -331,11 +328,10 @@ mod tests {
 	fn skinning_buffers(program: &besl::vm::ExecutableProgram) -> [Buffer; 9] {
 		const VERTEX_COUNT: usize = 4;
 		std::array::from_fn(|index| {
-			let resource_slot = slot(program, DESCRIPTORS[index]);
 			if index < 4 || index == POSITIONS || index == NORMALS || index == PREVIOUS_POSITIONS {
-				array_buffer(program, resource_slot, VERTEX_COUNT)
+				program.array_buffer(DESCRIPTORS[index], VERTEX_COUNT)
 			} else {
-				buffer(program, resource_slot)
+				program.buffer(DESCRIPTORS[index])
 			}
 		})
 	}
@@ -346,20 +342,12 @@ mod tests {
 		let builtins = besl::Builtins::new();
 		let program = compile(&link_program(&builtins, SKINNING_BESL, "visibility skinning shader"));
 		let mut buffers = skinning_buffers(&program);
-		let mut push_constant = push_constant_buffer(&program);
+		let mut push_constant = program.push_constant_buffer();
 		let [positions, normals, joints, weights, palette, ..] = &mut buffers;
-		positions
-			.write_array_element(1, Value::Vec3F([1.0, 1.0, 1.0]))
-			.expect("source position");
-		normals
-			.write_array_element(1, Value::Vec3F([0.0, 0.0, 1.0]))
-			.expect("source normal");
-		joints
-			.write_array_element(1, Value::Vec4U16([0, 1, 0, 0]))
-			.expect("source joints");
-		weights
-			.write_array_element(1, Value::Vec4F([0.5, 0.5, 0.0, 0.0]))
-			.expect("source weights");
+		positions.write(1, Value::Vec3F([1.0, 1.0, 1.0])).expect("source position");
+		normals.write(1, Value::Vec3F([0.0, 0.0, 1.0])).expect("source normal");
+		joints.write(1, Value::Vec4U16([0, 1, 0, 0])).expect("source joints");
+		weights.write(1, Value::Vec4F([0.5, 0.5, 0.0, 0.0])).expect("source weights");
 		write_translation_matrix(palette, 1, [2.0, 0.0, 0.0]);
 		write_translation_matrix(palette, 2, [0.0, 4.0, 0.0]);
 		write_dispatch(
@@ -383,17 +371,14 @@ mod tests {
 		write_translation_matrix(&mut buffers[4], 2, [0.0, 6.0, 0.0]);
 		run_skinning(&program, &mut buffers, &mut push_constant);
 		assert_eq!(read_position(&buffers, 2), [2.0, 4.0, 1.0]);
-		match buffers[PREVIOUS_POSITIONS]
-			.read_array_element(2)
-			.expect("Missing previous position.")
-		{
+		match buffers[PREVIOUS_POSITIONS].read(2).expect("Missing previous position.") {
 			Value::Vec3F(previous) => assert_eq!(previous, [2.0, 3.0, 1.0]),
 			_ => panic!("Skinning kept a non-vector previous position."),
 		}
 
 		// A malformed legacy joint must produce legal bind-pose output without indexing beyond the palette.
 		buffers[2]
-			.write_array_element(1, Value::Vec4U16([2, 0, 0, 0]))
+			.write(1, Value::Vec4U16([2, 0, 0, 0]))
 			.expect("out-of-range source joint");
 		push_constant
 			.write("destination_vertex_base", Value::U32(3))
@@ -409,20 +394,16 @@ mod tests {
 		let builtins = besl::Builtins::new();
 		let program = compile(&link_program(&builtins, SKINNING_BESL, "visibility skinning shader"));
 		let mut buffers = skinning_buffers(&program);
-		let mut push_constant = push_constant_buffer(&program);
+		let mut push_constant = program.push_constant_buffer();
 		let [positions, normals, joints, weights, _, _, dual_quaternion_palette, _, _] = &mut buffers;
 		positions
-			.write_array_element(0, Value::Vec3F([0.0, 1.0, 0.0]))
+			.write(0, Value::Vec3F([0.0, 1.0, 0.0]))
 			.expect("twist source position");
-		normals
-			.write_array_element(0, Value::Vec3F([0.0, 1.0, 0.0]))
-			.expect("twist source normal");
+		normals.write(0, Value::Vec3F([0.0, 1.0, 0.0])).expect("twist source normal");
 		joints
-			.write_array_element(0, Value::Vec4U16([0, 1, u16::MAX, u16::MAX]))
+			.write(0, Value::Vec4U16([0, 1, u16::MAX, u16::MAX]))
 			.expect("twist joints");
-		weights
-			.write_array_element(0, Value::Vec4F([2.0, 2.0, 0.0, 0.0]))
-			.expect("twist weights");
+		weights.write(0, Value::Vec4F([2.0, 2.0, 0.0, 0.0])).expect("twist weights");
 		let sine = 3.0_f32.sqrt() * 0.5;
 		let cosine = 0.5;
 		let positive = dual_quaternion_from_rigid_transform(&AffineMatrix::from_columns([
@@ -469,16 +450,16 @@ mod tests {
 	fn write_translation_matrix(palette: &mut Buffer, index: usize, translation: [f32; 3]) {
 		let [x, y, z] = translation;
 		palette
-			.write_array_element(index, Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, y, z]))
+			.write(index, Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, y, z]))
 			.expect("Failed to write skinning matrix.");
 	}
 
 	fn write_dual_quaternion(palette: &mut Buffer, index: usize, real: [f32; 4], dual: [f32; 4]) {
 		palette
-			.write_array_member(index, "real", Value::Vec4F(real))
+			.write(Place::from(index).member("real"), Value::Vec4F(real))
 			.expect("Failed to write skinning dual-quaternion real part.");
 		palette
-			.write_array_member(index, "dual", Value::Vec4F(dual))
+			.write(Place::from(index).member("dual"), Value::Vec4F(dual))
 			.expect("Failed to write skinning dual-quaternion dual part.");
 	}
 }

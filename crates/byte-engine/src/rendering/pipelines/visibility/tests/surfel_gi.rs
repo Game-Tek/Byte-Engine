@@ -6,8 +6,8 @@
 //! directly.
 
 use besl::vm::{
-	AccelerationStructure, BottomLevelStructure, Buffer, DescriptorBindings, ExecutableProgram, Instance, RayTracingPipeline,
-	Texture, Value,
+	AccelerationStructure, BottomLevelStructure, Buffer, DescriptorBindings, ExecutableProgram, Instance, Lane, Place,
+	RayTracingPipeline, Texture, Value,
 };
 use half::f16;
 
@@ -16,8 +16,7 @@ use super::{
 	run_workgroup_containing, screen_view_buffer, ssgi_projection, ssgi_ray_at,
 };
 use crate::rendering::shader_vm_test::{
-	IDENTITY_MATRIX, array_buffer, assert_rgba_close, asset_source, buffer, column_major, compile, empty_image, lane_config,
-	rgba, slot, texture_2d, with_engine_modules,
+	IDENTITY_MATRIX, assert_rgba_close, asset_source, column_major, compile, empty_image, rgba, with_engine_modules,
 };
 
 /// Each surfel's guide cells and radial depth cells.
@@ -94,27 +93,23 @@ fn reconstruct_covered_face(normal: [f32; 3], geometric: [f32; 3], stored: [f32;
 		normal[0], normal[1], normal[2], geometric[0], geometric[1], geometric[2],
 	);
 	let program = compile(&besl::lex(&builtins, with_engine_modules(source.leak())).expect("reconstruction shader"));
-	let mut view = buffer(&program, slot(&program, "half_resolution_view"));
+	let mut view = program.buffer("half_resolution_view");
 	view.write("pixel_to_ray_mul", Value::Vec2F([0.01, -0.01]))
 		.expect("view scale");
 	view.write("pixel_to_ray_add", Value::Vec2F([-0.075, 0.075]))
 		.expect("view offset");
-	let mut depth = texture_2d(16, 16, &[[1.0, 0.0, 0.0, 1.0]; 256]);
-	let mut normals = texture_2d(16, 16, &[stored; 256]);
-	let mut history = texture_2d(16, 16, &[[0.3125, 0.15625, 0.0625, 1.0]; 256]);
-	let mut result = buffer(&program, slot(&program, "results"));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "half_resolution_view"), &mut view);
-	descriptors.bind_texture(slot(&program, "depth_pyramid"), &mut depth);
-	descriptors.bind_texture(slot(&program, "indirect_diffuse_normals"), &mut normals);
-	descriptors.bind_texture(slot(&program, "indirect_diffuse_history"), &mut history);
-	descriptors.bind_buffer(slot(&program, "results"), &mut result);
+	let mut depth = Texture::from_texels(16, 16, &[[1.0, 0.0, 0.0, 1.0]; 256]);
+	let mut normals = Texture::from_texels(16, 16, &[stored; 256]);
+	let mut history = Texture::from_texels(16, 16, &[[0.3125, 0.15625, 0.0625, 1.0]; 256]);
+	let mut result = program.buffer("results");
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("half_resolution_view", &mut view);
+	descriptors.bind_texture("depth_pyramid", &mut depth);
+	descriptors.bind_texture("indirect_diffuse_normals", &mut normals);
+	descriptors.bind_texture("indirect_diffuse_history", &mut history);
+	descriptors.bind_buffer("results", &mut result);
 	crate::rendering::shader_vm_test::run_at(&program, &mut descriptors, [0, 0]);
-	drop(descriptors);
-	match result.read("light").expect("reconstructed light") {
-		Value::Vec4F(value) => value,
-		value => panic!("Unexpected reconstructed light: {value:?}."),
-	}
+	result.read_as::<[f32; 4]>("light").expect("reconstructed light")
 }
 
 /// Verifies a covered surface keeps its GI and occlusion:
@@ -185,13 +180,17 @@ impl SurfelPasses {
 		set.parameters
 			.write("frame_index", Value::U32(frame_index))
 			.expect("frame index");
-		let configs: Vec<_> = (0..WORKGROUP_SIZE)
-			.map(|lane| lane_config(lane).with_thread_id([lane, 0]))
+		let lanes: Vec<_> = (0..WORKGROUP_SIZE)
+			.map(|lane| Lane {
+				thread_idx: lane,
+				thread_id: [lane, 0],
+				..Lane::default()
+			})
 			.collect();
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = self.validate.bindings();
 		set.bind(&self.validate, &mut descriptors);
-		descriptors.bind_acceleration_structure(slot(&self.validate, "scene_structure"), scene);
-		run_workgroup(&self.validate, descriptors, &configs);
+		descriptors.bind_acceleration_structure("scene_structure", scene);
+		run_workgroup(&self.validate, descriptors, &lanes);
 	}
 }
 
@@ -205,16 +204,17 @@ fn scan_group_count() -> u32 {
 /// one-dimensional surfel passes.
 fn dispatch(program: &ExecutableProgram, set: &mut SurfelSet, threads: u32) {
 	for group in 0..threads.div_ceil(WORKGROUP_SIZE) {
-		let configs: Vec<_> = (0..WORKGROUP_SIZE)
-			.map(|lane| {
-				lane_config(lane)
-					.with_thread_id([group * WORKGROUP_SIZE + lane, 0])
-					.with_threadgroup_position(group)
+		let lanes: Vec<_> = (0..WORKGROUP_SIZE)
+			.map(|lane| Lane {
+				thread_idx: lane,
+				thread_id: [group * WORKGROUP_SIZE + lane, 0],
+				threadgroup_position: group,
+				..Lane::default()
 			})
 			.collect();
-		let mut descriptors = DescriptorBindings::new();
+		let mut descriptors = program.bindings();
 		set.bind(program, &mut descriptors);
-		run_workgroup(program, descriptors, &configs);
+		run_workgroup(program, descriptors, &lanes);
 	}
 }
 
@@ -249,10 +249,8 @@ impl SurfelSet {
 	fn new(passes: &SurfelPasses) -> Self {
 		let capacity = CAPACITY as usize;
 		let groups = scan_group_count() as usize;
-		let array = |program: &ExecutableProgram, name: &str, element_count: usize| {
-			array_buffer(program, slot(program, name), element_count)
-		};
-		let mut parameters = buffer(&passes.count, slot(&passes.count, "surfel_parameters"));
+		let array = |program: &ExecutableProgram, name: &str, element_count: usize| program.array_buffer(name, element_count);
+		let mut parameters = passes.count.buffer("surfel_parameters");
 		for (member, value) in [
 			("grid_origin", Value::Vec3F([0.0; 3])),
 			("surfel_capacity", Value::U32(CAPACITY)),
@@ -269,8 +267,8 @@ impl SurfelSet {
 			records: array(&passes.count, "surfel_records", capacity),
 			states: array(&passes.count, "surfel_states", capacity),
 			free: array(&passes.count, "surfel_free", capacity),
-			pool: buffer(&passes.count, slot(&passes.count, "surfel_pool")),
-			cells: buffer(&passes.count, slot(&passes.count, "surfel_cells")),
+			pool: passes.count.buffer("surfel_pool"),
+			cells: passes.count.buffer("surfel_cells"),
 			// The group pass writes whole groups, so the scan holds every element of its last group.
 			scan: array(&passes.count, "surfel_scan", groups * SCAN_GROUP_ELEMENTS as usize),
 			partials: array(&passes.scan_groups, "surfel_scan_partials", groups),
@@ -281,13 +279,13 @@ impl SurfelSet {
 			rays: array(&passes.scatter, "surfel_rays", RAY_BUDGET as usize),
 			ray_results: array(&passes.integrate, "surfel_ray_results", RAY_BUDGET as usize),
 			hit_keys: array(&passes.sort_scatter, "ray_hit_keys", RAY_BUDGET as usize),
-			hit_sort: buffer(&passes.sort_scan, slot(&passes.sort_scan, "ray_hit_sort")),
+			hit_sort: passes.sort_scan.buffer("ray_hit_sort"),
 			sorted_hits: array(&passes.sort_scatter, "ray_sorted_hits", RAY_BUDGET as usize),
 			guides: array(&passes.integrate, "surfel_guides", capacity * GUIDE_CELLS),
 			depths: array(&passes.integrate, "surfel_depths", capacity * DEPTH_CELLS),
 			clearances: array(&passes.integrate, "surfel_clearances", capacity),
 			hit_spawns: array(&passes.allocate_hits, "surfel_hit_spawns", MAX_HIT_SPAWNS),
-			environment_radiance: texture_2d(1, 1, &[[0.0; 4]]),
+			environment_radiance: Texture::from_texels(1, 1, &[[0.0; 4]]),
 		}
 	}
 
@@ -328,12 +326,10 @@ impl SurfelSet {
 	/// Returns the guide cells of `slot`.
 	fn guide(&self, slot: u32) -> Vec<f32> {
 		(0..GUIDE_CELLS)
-			.map(
-				|cell| match self.guides.read_array_element(slot as usize * GUIDE_CELLS + cell) {
-					Ok(Value::F16(value)) => value.to_f32(),
-					value => panic!("Unexpected guide cell: {value:?}."),
-				},
-			)
+			.map(|cell| match self.guides.read(slot as usize * GUIDE_CELLS + cell) {
+				Ok(Value::F16(value)) => value.to_f32(),
+				value => panic!("Unexpected guide cell: {value:?}."),
+			})
 			.collect()
 	}
 
@@ -341,7 +337,7 @@ impl SurfelSet {
 	fn depth(&self, slot: u32, cell: usize) -> [f32; 4] {
 		vec4(
 			self.depths
-				.read_array_element(slot as usize * DEPTH_CELLS + cell)
+				.read(slot as usize * DEPTH_CELLS + cell)
 				.expect("radial depth cell"),
 		)
 	}
@@ -350,7 +346,7 @@ impl SurfelSet {
 	fn set_depths(&mut self, slot: u32, distance: f32) {
 		for cell in 0..DEPTH_CELLS {
 			self.depths
-				.write_array_element(slot as usize * DEPTH_CELLS + cell, Value::Vec4F(moments(distance)))
+				.write(slot as usize * DEPTH_CELLS + cell, Value::Vec4F(moments(distance)))
 				.expect("radial depth cell");
 		}
 	}
@@ -366,7 +362,7 @@ impl SurfelSet {
 			("irradiance", Value::Vec4F16([f16::ZERO; 4])),
 		] {
 			self.records
-				.write_array_member(slot as usize, member, value)
+				.write(Place::from(slot as usize).member(member), value)
 				.expect("surfel record");
 		}
 		for (member, value) in [("life", 1), ("touched", 0), ("cell", NO_SURFEL)] {
@@ -386,44 +382,47 @@ impl SurfelSet {
 
 	fn set_estimate(&mut self, slot: u32, member: &str, value: Value) {
 		self.irradiance
-			.write_array_member(slot as usize, member, value)
+			.write(Place::from(slot as usize).member(member), value)
 			.expect("surfel estimate");
 	}
 
 	fn estimate(&self, slot: u32, member: &str) -> Value {
 		self.irradiance
-			.read_array_member(slot as usize, member)
+			.read(Place::from(slot as usize).member(member))
 			.expect("surfel estimate")
 	}
 
 	fn set_record(&mut self, slot: u32, member: &str, value: Value) {
 		self.records
-			.write_array_member(slot as usize, member, value)
+			.write(Place::from(slot as usize).member(member), value)
 			.expect("surfel record");
 	}
 
 	fn set_state(&mut self, slot: u32, member: &str, value: u32) {
 		self.states
-			.write_array_member(slot as usize, member, Value::U32(value))
+			.write(Place::from(slot as usize).member(member), Value::U32(value))
 			.expect("surfel state");
 	}
 
 	fn state(&self, slot: u32, member: &str) -> u32 {
-		match self.states.read_array_member(slot as usize, member).expect("surfel state") {
+		match self
+			.states
+			.read(Place::from(slot as usize).member(member))
+			.expect("surfel state")
+		{
 			Value::U32(value) => value,
 			value => panic!("Unexpected surfel state value: {value:?}."),
 		}
 	}
 
 	fn record(&self, slot: u32, member: &str) -> Value {
-		self.records.read_array_member(slot as usize, member).expect("surfel record")
+		self.records
+			.read(Place::from(slot as usize).member(member))
+			.expect("surfel record")
 	}
 
 	fn pool_count(&self, member: &str) -> u32 {
-		match self.pool.read(member).expect("surfel pool count") {
-			Value::U32(value) => value,
-			value => panic!("Unexpected surfel pool value: {value:?}."),
-		}
+		self.pool.read_as::<u32>(member).expect("surfel pool count")
 	}
 
 	fn set_pool_count(&mut self, member: &str, value: u32) {
@@ -451,7 +450,11 @@ impl SurfelSet {
 	}
 
 	fn cell_count(&self, cell: u32) -> u32 {
-		match self.cells.read_indexed("counts", cell as usize).expect("surfel cell count") {
+		match self
+			.cells
+			.read(Place::from("counts").at(cell as usize))
+			.expect("surfel cell count")
+		{
 			Value::U32(value) => value,
 			value => panic!("Unexpected surfel cell count: {value:?}."),
 		}
@@ -824,11 +827,11 @@ fn ray_hit_sort_orders_hits_by_material() {
 			counts[material as usize] += 1;
 			(material << HIT_RANK_BITS) | rank
 		});
-		set.hit_keys.write_array_element(ray, Value::U32(key)).expect("hit key");
+		set.hit_keys.write(ray, Value::U32(key)).expect("hit key");
 	}
 	for (material, count) in counts.iter().enumerate() {
 		set.hit_sort
-			.write_indexed("counts", material, Value::U32(*count))
+			.write(Place::from("counts").at(material), Value::U32(*count))
 			.expect("hit count");
 	}
 	set.hit_sort.write("rays", Value::U32(hits.len() as u32)).expect("ray count");
@@ -841,7 +844,7 @@ fn ray_hit_sort_orders_hits_by_material() {
 	assert_eq!(sorted, [4, 1, 5, 0, 2, 6]);
 	for material in 0..1024 {
 		assert_eq!(
-			set.hit_sort.read_indexed("counts", material).expect("hit count"),
+			set.hit_sort.read(Place::from("counts").at(material)).expect("hit count"),
 			Value::U32(0),
 			"material {material} should end the sort with a zero count"
 		);
@@ -967,7 +970,9 @@ fn integrate_drawn_rays(
 			("weight", Value::F32(drawn.weight)),
 			("flags", Value::U32(flags)),
 		] {
-			set.ray_results.write_array_member(ray, member, value).expect("ray result");
+			set.ray_results
+				.write(Place::from(ray).member(member), value)
+				.expect("ray result");
 		}
 	}
 	dispatch(&passes.integrate, set, CAPACITY);
@@ -987,7 +992,7 @@ fn vec4(value: Value) -> [f32; 4] {
 fn surfel_integrate_estimates_bounce_and_occluded_fraction() {
 	let passes = SurfelPasses::new();
 	let mut set = SurfelSet::new(&passes);
-	set.environment_radiance = texture_2d(1, 1, &[[0.5, 1.0, 1.5, 1.0]]);
+	set.environment_radiance = Texture::from_texels(1, 1, &[[0.5, 1.0, 1.5, 1.0]]);
 	let rays = settle_surfel(&passes, &mut set, 0.0, 0.0, 2.0);
 	integrate_rays(&passes, &mut set, &rays, SETTLED_RESULTS, SETTLED_POINTS);
 
@@ -1149,7 +1154,7 @@ fn surfel_guide_stays_normalized_after_an_update() {
 	let mut set = SurfelSet::new(&passes);
 	integrate_settled_surfel(&passes, &mut set, 160.0, 1.0, SETTLED_RESULTS);
 	// The sky turns on for the second frame, so only the rays that missed then learn it.
-	set.environment_radiance = texture_2d(1, 1, &[[0.5; 4]]);
+	set.environment_radiance = Texture::from_texels(1, 1, &[[0.5; 4]]);
 	integrate_settled_surfel(&passes, &mut set, 164.0, 1.0, SETTLED_RESULTS);
 
 	let guide = set.guide(0);
@@ -1213,7 +1218,7 @@ fn surfel_radial_depth_blends_nearer_hits_faster() {
 fn surfel_clearance_stops_short_of_the_nearest_wall() {
 	let passes = SurfelPasses::new();
 	let reach = 2.0 * surfel_radius([0.5, 0.05, 0.5]);
-	let clearance = |set: &SurfelSet| match set.clearances.read_array_element(0) {
+	let clearance = |set: &SurfelSet| match set.clearances.read(0) {
 		Ok(Value::F32(clearance)) => clearance,
 		value => panic!("Unexpected clearance: {value:?}."),
 	};
@@ -1276,10 +1281,10 @@ main: fn () -> void {
 ";
 	let program =
 		compile(&besl::lex(&builtins, with_engine_modules(MAP_STAND_IN)).expect("the hemisphere map stand-in should link"));
-	let mut results = buffer(&program, slot(&program, "results"));
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "results"), &mut results);
-	run_workgroup(&program, descriptors, &[lane_config(0)]);
+	let mut results = program.buffer("results");
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("results", &mut results);
+	run_workgroup(&program, descriptors, &[Lane::default()]);
 
 	let read = |member: &str| results.read(member).expect("map result");
 	let Value::F32(round_trip) = read("round_trip_error") else {
@@ -1314,7 +1319,7 @@ struct WallSink {
 impl WallSink {
 	fn new() -> Self {
 		let program = asset!("surfel-resolve.besl");
-		let mut parameters = buffer(&program, slot(&program, "surfel_resolve_parameters"));
+		let mut parameters = program.buffer("surfel_resolve_parameters");
 		for (member, value) in [
 			("view_to_world", Value::Mat4F(IDENTITY_MATRIX)),
 			("debug_view_first_slot", Value::U32(0)),
@@ -1327,9 +1332,9 @@ impl WallSink {
 		}
 		let texels = vec![[WALL_DEPTH, 0.0, 0.0, 1.0]; (RESOLVE_EXTENT * RESOLVE_EXTENT) as usize];
 		Self {
-			view: screen_view_buffer(&program, slot(&program, "screen_view"), RESOLVE_EXTENT, RESOLVE_EXTENT),
-			spawns: array_buffer(&program, slot(&program, "surfel_spawns"), 1),
-			depth: texture_2d(RESOLVE_EXTENT, RESOLVE_EXTENT, &texels),
+			view: screen_view_buffer(&program, "screen_view", RESOLVE_EXTENT, RESOLVE_EXTENT),
+			spawns: program.array_buffer("surfel_spawns", 1),
+			depth: Texture::from_texels(RESOLVE_EXTENT, RESOLVE_EXTENT, &texels),
 			normals: empty_image(RESOLVE_EXTENT, RESOLVE_EXTENT),
 			history: empty_image(RESOLVE_EXTENT, RESOLVE_EXTENT),
 			weights: empty_image(RESOLVE_EXTENT, RESOLVE_EXTENT),
@@ -1346,16 +1351,16 @@ impl WallSink {
 
 	/// Runs the resolve over the whole image, which is one workgroup.
 	fn resolve(&mut self, set: &mut SurfelSet) {
-		let mut descriptors = DescriptorBindings::new();
 		let program = &self.program;
+		let mut descriptors = program.bindings();
 		set.bind(program, &mut descriptors);
-		descriptors.bind_buffer(slot(program, "screen_view"), &mut self.view);
-		descriptors.bind_buffer(slot(program, "surfel_resolve_parameters"), &mut self.parameters);
-		descriptors.bind_buffer(slot(program, "surfel_spawns"), &mut self.spawns);
-		descriptors.bind_texture(slot(program, "depth_pyramid"), &mut self.depth);
-		descriptors.bind_image(slot(program, "normal_output"), &mut self.normals);
-		descriptors.bind_image(slot(program, "surfel_history_output"), &mut self.history);
-		descriptors.bind_image(slot(program, "surfel_weights_output"), &mut self.weights);
+		descriptors.bind_buffer("screen_view", &mut self.view);
+		descriptors.bind_buffer("surfel_resolve_parameters", &mut self.parameters);
+		descriptors.bind_buffer("surfel_spawns", &mut self.spawns);
+		descriptors.bind_texture("depth_pyramid", &mut self.depth);
+		descriptors.bind_image("normal_output", &mut self.normals);
+		descriptors.bind_image("surfel_history_output", &mut self.history);
+		descriptors.bind_image("surfel_weights_output", &mut self.weights);
 		run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&self.program, descriptors, TILE_WORKGROUP_WIDTH, [0, 0]);
 	}
 
@@ -1371,7 +1376,7 @@ impl WallSink {
 			self.parameters.write(member, value).expect("surfel resolve parameters");
 		}
 		let texels = |value: [f32; 4]| {
-			texture_2d(
+			Texture::from_texels(
 				RESOLVE_EXTENT,
 				RESOLVE_EXTENT,
 				&vec![value; (RESOLVE_EXTENT * RESOLVE_EXTENT) as usize],
@@ -1381,25 +1386,25 @@ impl WallSink {
 		let mut previous_weights = texels([confidence, 0.0, 0.0, 0.0]);
 		let mut previous_depth = texels([WALL_DEPTH, 0.0, 0.0, 1.0]);
 		let mut previous_normals = texels(SSGI_WALL_NORMAL);
-		let mut descriptors = DescriptorBindings::new();
 		let program = &self.program;
+		let mut descriptors = program.bindings();
 		set.bind(program, &mut descriptors);
-		descriptors.bind_buffer(slot(program, "screen_view"), &mut self.view);
-		descriptors.bind_buffer(slot(program, "surfel_resolve_parameters"), &mut self.parameters);
-		descriptors.bind_buffer(slot(program, "surfel_spawns"), &mut self.spawns);
-		descriptors.bind_texture(slot(program, "depth_pyramid"), &mut self.depth);
-		descriptors.bind_texture(slot(program, "surfel_previous_history"), &mut previous_history);
-		descriptors.bind_texture(slot(program, "surfel_previous_weights"), &mut previous_weights);
-		descriptors.bind_texture(slot(program, "surfel_previous_depth"), &mut previous_depth);
-		descriptors.bind_texture(slot(program, "surfel_previous_normals"), &mut previous_normals);
-		descriptors.bind_image(slot(program, "normal_output"), &mut self.normals);
-		descriptors.bind_image(slot(program, "surfel_history_output"), &mut self.history);
-		descriptors.bind_image(slot(program, "surfel_weights_output"), &mut self.weights);
+		descriptors.bind_buffer("screen_view", &mut self.view);
+		descriptors.bind_buffer("surfel_resolve_parameters", &mut self.parameters);
+		descriptors.bind_buffer("surfel_spawns", &mut self.spawns);
+		descriptors.bind_texture("depth_pyramid", &mut self.depth);
+		descriptors.bind_texture("surfel_previous_history", &mut previous_history);
+		descriptors.bind_texture("surfel_previous_weights", &mut previous_weights);
+		descriptors.bind_texture("surfel_previous_depth", &mut previous_depth);
+		descriptors.bind_texture("surfel_previous_normals", &mut previous_normals);
+		descriptors.bind_image("normal_output", &mut self.normals);
+		descriptors.bind_image("surfel_history_output", &mut self.history);
+		descriptors.bind_image("surfel_weights_output", &mut self.weights);
 		run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&self.program, descriptors, TILE_WORKGROUP_WIDTH, [0, 0]);
 	}
 
 	fn spawn(&self, member: &str) -> Value {
-		self.spawns.read_array_member(0, member).expect("surfel spawn request")
+		self.spawns.read(Place::from(0).member(member)).expect("surfel spawn request")
 	}
 
 	/// Returns the light the resolve accumulated at `pixel`, which is its estimate on a first frame.
@@ -1536,8 +1541,8 @@ impl WhiteShade {
 		)
 		.expect("the white hit should take the material hit layers");
 		let white_hit = compile(&besl::lex(&builtins, white_hit).expect("the white hit should link"));
-		let hits = array_buffer(&shade, slot(&shade, "ray_hits"), RAY_BUDGET as usize);
-		let lights = buffer(&shade, slot(&shade, "surfel_lighting_data"));
+		let hits = shade.array_buffer("ray_hits", RAY_BUDGET as usize);
+		let lights = shade.buffer("surfel_lighting_data");
 		let pipeline = RayTracingPipeline::new(pass, vec![white_hit]).expect("the white hit should run in the shade pass");
 		Self {
 			pipeline,
@@ -1562,22 +1567,20 @@ impl WhiteShade {
 				("direction", Value::Vec3F(*direction)),
 				("record", Value::U32(0)),
 			] {
-				self.hits.write_array_member(ray, member, value).expect("surfel hit");
+				self.hits.write(Place::from(ray).member(member), value).expect("surfel hit");
 			}
 			// The sort lists the hits in ray order.
-			set.sorted_hits
-				.write_array_element(ray, Value::U32(ray as u32))
-				.expect("sorted hit");
+			set.sorted_hits.write(ray, Value::U32(ray as u32)).expect("sorted hit");
 		}
 		set.hit_sort
 			.write("hit_count", Value::U32(rays.len() as u32))
 			.expect("surfel hit count");
-		let mut descriptors = DescriptorBindings::new();
 		let shade = &self.shade;
+		let mut descriptors = shade.bindings();
 		set.bind(shade, &mut descriptors);
-		descriptors.bind_buffer(slot(shade, "ray_hits"), &mut self.hits);
-		descriptors.bind_buffer(slot(shade, "surfel_lighting_data"), &mut self.lights);
-		descriptors.bind_acceleration_structure(slot(shade, "scene_structure"), scene);
+		descriptors.bind_buffer("ray_hits", &mut self.hits);
+		descriptors.bind_buffer("surfel_lighting_data", &mut self.lights);
+		descriptors.bind_acceleration_structure("scene_structure", scene);
 		self.pipeline
 			.trace_rays(&mut descriptors, &[0], [rays.len() as u32, 1, 1])
 			.expect("the shade pass should shade the hits");
@@ -1604,7 +1607,7 @@ fn surfel_shade_occlusion_hides_a_surfel_behind_a_wall() {
 	shade.shade(&mut set, &[([0.0; 3], [0.0, 0.0, 1.0], WALL_DEPTH)]);
 
 	// The white surface reflects the clear surfel's light alone; the walled one's would brighten it about tenfold.
-	let Value::Vec3F(radiance) = set.ray_results.read_array_member(0, "radiance").expect("ray radiance") else {
+	let Value::Vec3F(radiance) = set.ray_results.read(Place::from(0).member("radiance")).expect("ray radiance") else {
 		panic!("Expected the ray's radiance.");
 	};
 	assert_rgba_close([radiance[0], radiance[1], radiance[2], 0.0], [0.5, 0.25, 0.125, 0.0], 0.0001);
@@ -1632,10 +1635,13 @@ fn surfel_shade_lights_a_hit_with_the_scenes_lights_unless_something_hides_them(
 			("type", Value::U32(light_type)),
 			("reach", Value::F32(10.0)),
 		] {
-			shade.lights.write_indexed_field("lights", 0, field, value).expect("light");
+			shade
+				.lights
+				.write(Place::from("lights").at(0).member(field), value)
+				.expect("light");
 		}
 	};
-	let radiance = |set: &SurfelSet| match set.ray_results.read_array_member(0, "radiance") {
+	let radiance = |set: &SurfelSet| match set.ray_results.read(Place::from(0).member("radiance")) {
 		Ok(Value::Vec3F(radiance)) => radiance,
 		value => panic!("Unexpected ray radiance: {value:?}."),
 	};
@@ -1689,13 +1695,13 @@ fn surfel_shade_asks_for_a_surfel_where_an_uncovered_hit_lands_once_per_cell() {
 		(origin, offset.map(|coordinate| coordinate / length), length)
 	});
 	for (ray, caster) in [0, 0, 0, 1].into_iter().enumerate() {
-		set.rays.write_array_element(ray, Value::U32(caster)).expect("ray record");
+		set.rays.write(ray, Value::U32(caster)).expect("ray record");
 	}
 	shade.shade(&mut set, &rays);
 
 	assert_eq!(set.pool_count("hit_spawns"), 2);
 	let requests: Vec<[f32; 3]> = (0..2)
-		.map(|request| match set.hit_spawns.read_array_member(request, "position") {
+		.map(|request| match set.hit_spawns.read(Place::from(request).member("position")) {
 			Ok(Value::Vec3F(position)) => position,
 			value => panic!("Unexpected spawn request: {value:?}."),
 		})
@@ -1738,7 +1744,7 @@ fn surfel_allocate_hits_spawns_bounced_surfels_while_the_pool_has_room() {
 				("normal", Value::U32(encode_normal(WALL_NORMAL))),
 			] {
 				set.hit_spawns
-					.write_array_member(request, member, value)
+					.write(Place::from(request).member(member), value)
 					.expect("hit spawn request");
 			}
 		}
@@ -1992,16 +1998,16 @@ fn surfel_allocate_spawns_from_the_free_stack_until_it_is_empty() {
 		}
 		set.set_record(0, "irradiance", Value::Vec4F16(parent_light));
 		for (index, slot) in free.iter().enumerate() {
-			set.free.write_array_element(index, Value::U32(*slot)).expect("free slot");
+			set.free.write(index, Value::U32(*slot)).expect("free slot");
 		}
 		set.set_pool_count("free_count", free.len() as u32);
 		set.set_pool_count("high_water", high_water);
 
-		let mut parameters = buffer(&program, slot(&program, "surfel_resolve_parameters"));
+		let mut parameters = program.buffer("surfel_resolve_parameters");
 		parameters
 			.write("spawn_tile_count", Value::U32(requests.len() as u32 + 1))
 			.expect("spawn tile count");
-		let mut spawns = array_buffer(&program, slot(&program, "surfel_spawns"), requests.len() + 1);
+		let mut spawns = program.array_buffer("surfel_spawns", requests.len() + 1);
 		for (tile, position) in requests.iter().enumerate() {
 			for (member, value) in [
 				("position", Value::Vec3F(*position)),
@@ -2009,16 +2015,22 @@ fn surfel_allocate_spawns_from_the_free_stack_until_it_is_empty() {
 				("parent", Value::U32(if tile == 0 { 0 } else { NO_SURFEL })),
 				("requested", Value::U32(1)),
 			] {
-				spawns.write_array_member(tile, member, value).expect("spawn request");
+				spawns.write(Place::from(tile).member(member), value).expect("spawn request");
 			}
 		}
 
-		let configs: Vec<_> = (0..64).map(|lane| lane_config(lane).with_thread_id([lane, 0])).collect();
-		let mut descriptors = DescriptorBindings::new();
+		let lanes: Vec<_> = (0..64)
+			.map(|lane| Lane {
+				thread_idx: lane,
+				thread_id: [lane, 0],
+				..Lane::default()
+			})
+			.collect();
+		let mut descriptors = program.bindings();
 		set.bind(&program, &mut descriptors);
-		descriptors.bind_buffer(slot(&program, "surfel_resolve_parameters"), &mut parameters);
-		descriptors.bind_buffer(slot(&program, "surfel_spawns"), &mut spawns);
-		run_workgroup(&program, descriptors, &configs);
+		descriptors.bind_buffer("surfel_resolve_parameters", &mut parameters);
+		descriptors.bind_buffer("surfel_spawns", &mut spawns);
+		run_workgroup(&program, descriptors, &lanes);
 
 		let spawned: Vec<u32> = (0..4).filter(|&slot| set.state(slot, "life") == 1).collect();
 		assert_eq!(spawned, expected, "high water {high_water}");
@@ -2112,9 +2124,9 @@ fn run_temporal(estimate: [f32; 4], confidence: f32, history: Option<History>) -
 	let program =
 		compile(&besl::lex(&builtins, with_engine_modules(TEMPORAL_STAND_IN)).expect("the temporal stand-in should link"));
 	let extent = TEMPORAL_EXTENT;
-	let texels = |value: [f32; 4]| texture_2d(extent, extent, &vec![value; (extent * extent) as usize]);
-	let mut view = screen_view_buffer(&program, slot(&program, "screen_view"), extent, extent);
-	let mut parameters = buffer(&program, slot(&program, "surfel_resolve_parameters"));
+	let texels = |value: [f32; 4]| Texture::from_texels(extent, extent, &vec![value; (extent * extent) as usize]);
+	let mut view = screen_view_buffer(&program, "screen_view", extent, extent);
+	let mut parameters = program.buffer("surfel_resolve_parameters");
 	for (member, value) in [
 		("current_view_to_previous_clip", Value::Mat4F(column_major(ssgi_projection()))),
 		("current_view_to_previous_view", Value::Mat4F(IDENTITY_MATRIX)),
@@ -2139,19 +2151,19 @@ fn run_temporal(estimate: [f32; 4], confidence: f32, history: Option<History>) -
 	let mut previous_normals = texels(SSGI_WALL_NORMAL);
 	let mut history_output = empty_image(extent, extent);
 	let mut weights_output = empty_image(extent, extent);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "screen_view"), &mut view);
-	descriptors.bind_buffer(slot(&program, "surfel_resolve_parameters"), &mut parameters);
-	descriptors.bind_texture(slot(&program, "depth_pyramid"), &mut depth);
-	descriptors.bind_texture(slot(&program, "temporal_estimate"), &mut raw);
-	descriptors.bind_texture(slot(&program, "temporal_confidence"), &mut confidences);
-	descriptors.bind_texture(slot(&program, "surfel_previous_history"), &mut previous_history);
-	descriptors.bind_texture(slot(&program, "surfel_previous_weights"), &mut previous_weights);
-	descriptors.bind_texture(slot(&program, "surfel_previous_depth"), &mut previous_depth);
-	descriptors.bind_texture(slot(&program, "temporal_normals"), &mut normals);
-	descriptors.bind_texture(slot(&program, "surfel_previous_normals"), &mut previous_normals);
-	descriptors.bind_image(slot(&program, "surfel_history_output"), &mut history_output);
-	descriptors.bind_image(slot(&program, "surfel_weights_output"), &mut weights_output);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("screen_view", &mut view);
+	descriptors.bind_buffer("surfel_resolve_parameters", &mut parameters);
+	descriptors.bind_texture("depth_pyramid", &mut depth);
+	descriptors.bind_texture("temporal_estimate", &mut raw);
+	descriptors.bind_texture("temporal_confidence", &mut confidences);
+	descriptors.bind_texture("surfel_previous_history", &mut previous_history);
+	descriptors.bind_texture("surfel_previous_weights", &mut previous_weights);
+	descriptors.bind_texture("surfel_previous_depth", &mut previous_depth);
+	descriptors.bind_texture("temporal_normals", &mut normals);
+	descriptors.bind_texture("surfel_previous_normals", &mut previous_normals);
+	descriptors.bind_image("surfel_history_output", &mut history_output);
+	descriptors.bind_image("surfel_weights_output", &mut weights_output);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, [4, 4]);
 	(rgba(&history_output, [4, 4]), rgba(&weights_output, [4, 4]))
 }
@@ -2224,21 +2236,21 @@ fn run_spatial(texel: impl Fn([u32; 2]) -> (f32, [f32; 4], f32), pixel: [u32; 2]
 		let texels: Vec<[f32; 4]> = (0..extent * extent)
 			.map(|index| value(texel([index % extent, index / extent])))
 			.collect();
-		texture_2d(extent, extent, &texels)
+		Texture::from_texels(extent, extent, &texels)
 	};
-	let mut view = screen_view_buffer(&program, slot(&program, "screen_view"), extent, extent);
+	let mut view = screen_view_buffer(&program, "screen_view", extent, extent);
 	let mut depth = image(&|(depth, ..)| [depth, 0.0, 0.0, 1.0]);
 	let mut history = image(&|(_, light, _)| light);
 	let mut weights = image(&|(.., confidence)| [confidence, 0.0, 0.0, 0.0]);
 	let mut normals = image(&|_| SSGI_WALL_NORMAL);
 	let mut output = empty_image(extent, extent);
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "screen_view"), &mut view);
-	descriptors.bind_texture(slot(&program, "depth_pyramid"), &mut depth);
-	descriptors.bind_texture(slot(&program, "surfel_temporal_history"), &mut history);
-	descriptors.bind_texture(slot(&program, "surfel_temporal_weights"), &mut weights);
-	descriptors.bind_texture(slot(&program, "surfel_spatial_normals"), &mut normals);
-	descriptors.bind_image(slot(&program, "surfel_output"), &mut output);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("screen_view", &mut view);
+	descriptors.bind_texture("depth_pyramid", &mut depth);
+	descriptors.bind_texture("surfel_temporal_history", &mut history);
+	descriptors.bind_texture("surfel_temporal_weights", &mut weights);
+	descriptors.bind_texture("surfel_spatial_normals", &mut normals);
+	descriptors.bind_image("surfel_output", &mut output);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
 	rgba(&output, pixel)
 }

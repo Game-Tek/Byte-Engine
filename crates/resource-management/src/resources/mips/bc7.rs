@@ -13,7 +13,7 @@ pub(crate) const BC7_ENCODER: &str = include_str!("bc7.besl");
 
 #[cfg(test)]
 pub(crate) mod tests {
-	use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, ResourceSlot, Texture, Value};
+	use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, ResourceSlot, Texture, Value};
 
 	use super::BC7_ENCODER;
 
@@ -36,17 +36,8 @@ pub(crate) mod tests {
 		}
 
 		let (blocks_x, blocks_y) = (width.div_ceil(4), height.div_ceil(4));
-		let layout = executable
-			.buffer_layout(ResourceSlot::new(1))
-			.expect("The kernel should declare its block output at slot 1")
-			.clone();
-		let mut blocks = Buffer::new_array(layout, (blocks_x * blocks_y) as usize).expect("The block buffer should fit");
-		let mut push_constant = Buffer::new(
-			executable
-				.push_constant_layout()
-				.expect("The kernel should declare a push constant")
-				.clone(),
-		);
+		let mut blocks = executable.array_buffer(ResourceSlot::new(1), (blocks_x * blocks_y) as usize);
+		let mut push_constant = executable.push_constant_buffer();
 		for (name, value) in [
 			("width", width),
 			("height", height),
@@ -61,19 +52,26 @@ pub(crate) mod tests {
 
 		for block_y in 0..blocks_y {
 			for block_x in 0..blocks_x {
-				let mut descriptors = DescriptorBindings::new();
+				let mut descriptors = executable.bindings();
 				descriptors.bind_texture(ResourceSlot::new(0), &mut texture);
 				descriptors.bind_buffer(ResourceSlot::new(1), &mut blocks);
 				descriptors.bind_push_constant(&mut push_constant);
-				let config = ExecutionConfig::new(INSTRUCTION_LIMIT).with_thread_id([block_x, block_y]);
+				let config = ExecutionConfig {
+					instruction_limit: INSTRUCTION_LIMIT,
+					..ExecutionConfig::default()
+				};
+				let lane = Lane {
+					thread_id: [block_x, block_y],
+					..Lane::default()
+				};
 				executable
-					.run_main_with_config(&mut descriptors, &config)
+					.run_lane(&mut descriptors, &config, lane)
 					.expect("The BC7 kernel should encode the block");
 			}
 		}
 
 		(0..(blocks_x * blocks_y) as usize)
-			.map(|index| match blocks.read_array_element(index) {
+			.map(|index| match blocks.read(index) {
 				Ok(Value::Vec4U(words)) => {
 					let mut bytes = [0; 16];
 					for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {

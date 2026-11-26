@@ -275,9 +275,13 @@ impl<'a> Compiler<'a> {
 					Ok(())
 				} else {
 					let target = self.resolve_output_access(&left)?;
-					let target = self.lower_buffer_access(target)?;
-					let register = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit_buffer_store(target, register);
+					let value = self.compile_value_expression(&right, &target.value_type)?;
+					self.emit(StageInstruction::StoreOutput {
+						output: target.output,
+						index: None,
+						count: target.count,
+						value,
+					});
 					Ok(())
 				}
 			}
@@ -308,11 +312,20 @@ impl<'a> Compiler<'a> {
 					return Ok(());
 				}
 
-				let target = if accessor_references_output(self.program, &left) {
-					self.resolve_output_array_access(&left)?
-				} else {
-					self.resolve_memory_access(&left, RequiredAccess::Write)?
-				};
+				if accessor_references_output(self.program, &left) {
+					let (target, index) = self.resolve_output_array_access(&left)?;
+					// The index runs before the value, as it does for every other indexed store.
+					let index = self.compile_index(Some(&index))?;
+					let value = self.compile_value_expression(&right, &target.value_type)?;
+					self.emit(StageInstruction::StoreOutput {
+						output: target.output,
+						index,
+						count: target.count,
+						value,
+					});
+					return Ok(());
+				}
+				let target = self.resolve_memory_access(&left, RequiredAccess::Write)?;
 				let target = self.lower_buffer_access(target)?;
 				let register = self.compile_value_expression(&right, &target.value_type)?;
 				self.emit_buffer_store(target, register);

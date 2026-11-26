@@ -21,8 +21,7 @@ impl<'a> Compiler<'a> {
 			node => match accessible_binding(self.program, node, access)? {
 				(slot, BindingTypes::Buffer { members }) => (slot, compile_buffer_layout(self.program, members)?, None),
 				(slot, BindingTypes::BufferArray { element, fixed }) => {
-					let count = fixed.as_ref().map(|fixed| fixed.count);
-					let (layout, element_type) = compile_buffer_array_layout(self.program, element, count)?;
+					let (layout, element_type) = compile_buffer_array_layout(self.program, element, fixed.as_ref())?;
 					(slot, layout, Some(element_type))
 				}
 				(slot, _) => {
@@ -170,7 +169,7 @@ impl<'a> Compiler<'a> {
 		Ok(slot)
 	}
 
-	pub(super) fn resolve_output_access(&mut self, expression: &NodeId) -> Result<ResolvedBufferAccess, VmError> {
+	pub(super) fn resolve_output_access(&mut self, expression: &NodeId) -> Result<ResolvedStageOutput, VmError> {
 		let (source, output_name) = match self.program[expression].node() {
 			Nodes::Expression(Expressions::Member { source, name }) => (*source, *name),
 			node => {
@@ -180,7 +179,7 @@ impl<'a> Compiler<'a> {
 			}
 		};
 
-		let (slot, value_type, count) = match self.program[source].node() {
+		match self.program[source].node() {
 			// The VM stores per-vertex and per-primitive mesh outputs alike, as plain arrays tests read back.
 			Nodes::Output {
 				name,
@@ -198,31 +197,30 @@ impl<'a> Compiler<'a> {
 					});
 				}
 				let output_name = self.program.text(output_name);
-				let slot = if crate::is_position_output(output_name) {
-					builtin_position_slot()
+				let output = if crate::is_position_output(output_name) {
+					StageValue::Position
 				} else if crate::is_render_target_array_index_output(output_name) {
-					builtin_render_target_array_index_slot()
+					StageValue::RenderTargetArrayIndex
 				} else {
-					output_slot(*location)
+					StageValue::Output(*location)
 				};
-				(
-					slot,
-					resolve_value_type(self.program, format)?,
-					count.map_or(1, std::num::NonZeroUsize::get),
-				)
+				Ok(ResolvedStageOutput {
+					output,
+					value_type: resolve_value_type(self.program, format)?,
+					count: count.map_or(1, std::num::NonZeroUsize::get),
+				})
 			}
-			node => {
-				return Err(VmError::UnsupportedExpression {
-					message: format!("Expected an output interface, but found {}", describe_node(node)),
-				});
-			}
-		};
-
-		self.interface_access(slot, self.program.text(output_name).to_string(), value_type, count)
+			node => Err(VmError::UnsupportedExpression {
+				message: format!("Expected an output interface, but found {}", describe_node(node)),
+			}),
+		}
 	}
 
-	/// Resolves one dynamically indexed mesh output-array write.
-	pub(super) fn resolve_output_array_access(&mut self, expression: &NodeId) -> Result<ResolvedBufferAccess, VmError> {
+	/// Resolves one dynamically indexed mesh output-array write to the output and the expression of its index.
+	pub(super) fn resolve_output_array_access(
+		&mut self,
+		expression: &NodeId,
+	) -> Result<(ResolvedStageOutput, NodeId), VmError> {
 		let (left, index_expression) = {
 			let borrowed = &self.program[expression];
 			let Nodes::Expression(Expressions::Accessor { left, right }) = borrowed.node() else {
@@ -232,12 +230,11 @@ impl<'a> Compiler<'a> {
 			};
 			(*left, *right)
 		};
-		let mut target = self.resolve_output_access(&left)?;
-		target.index_expression = Some(index_expression);
-		Ok(target)
+		Ok((self.resolve_output_access(&left)?, index_expression))
 	}
 
-	pub(super) fn resolve_input_access(&mut self, expression: &NodeId) -> Result<ResolvedBufferAccess, VmError> {
+	/// Resolves a read of a stage input to the input and its type.
+	pub(super) fn resolve_input_access(&mut self, expression: &NodeId) -> Result<(StageValue, ValueType), VmError> {
 		let (source, input_name) = match self.program[expression].node() {
 			Nodes::Expression(Expressions::Member { source, name }) => (*source, *name),
 			node => {
@@ -247,7 +244,7 @@ impl<'a> Compiler<'a> {
 			}
 		};
 
-		let (slot, value_type) = match self.program[source].node() {
+		match self.program[source].node() {
 			Nodes::Input {
 				name, format, location, ..
 			} => {
@@ -260,55 +257,18 @@ impl<'a> Compiler<'a> {
 					});
 				}
 
-				let value_type = resolve_value_type(self.program, format)?;
-				let slot = match self.program.text(*name) {
-					crate::VERTEX_INDEX_BUILTIN => builtin_vertex_index_slot(),
-					crate::INSTANCE_INDEX_BUILTIN => builtin_instance_index_slot(),
-					crate::PRIMITIVE_INDEX_BUILTIN => builtin_primitive_index_slot(),
-					_ => input_slot(*location),
+				let input = match self.program.text(*name) {
+					crate::VERTEX_INDEX_BUILTIN => StageValue::VertexIndex,
+					crate::INSTANCE_INDEX_BUILTIN => StageValue::InstanceIndex,
+					crate::PRIMITIVE_INDEX_BUILTIN => StageValue::PrimitiveIndex,
+					_ => StageValue::Input(*location),
 				};
-				(slot, value_type)
+				Ok((input, resolve_value_type(self.program, format)?))
 			}
-			node => {
-				return Err(VmError::UnsupportedExpression {
-					message: format!("Expected an input interface, but found {}", describe_node(node)),
-				});
-			}
-		};
-
-		self.interface_access(slot, self.program.text(input_name).to_string(), value_type, 1)
-	}
-
-	/// Declares the one-member buffer the VM keeps for an input or output interface at `slot` and returns its access.
-	fn interface_access(
-		&mut self,
-		slot: ResourceSlot,
-		name: String,
-		value_type: ValueType,
-		count: usize,
-	) -> Result<ResolvedBufferAccess, VmError> {
-		let stride = value_type.size();
-		let layout = BufferLayout {
-			members: vec![BufferMemberLayout {
-				name,
-				offset: 0,
-				value_type: value_type.clone(),
-				count,
-			}],
-			size: stride * count,
-			element: None,
-			element_count: None,
-		};
-		self.claim_descriptor_layout(slot, DescriptorLayout::Buffer(layout), "layout")?;
-
-		Ok(ResolvedBufferAccess {
-			slot,
-			offset: 0,
-			stride,
-			count: Some(count),
-			index_expression: None,
-			value_type,
-		})
+			node => Err(VmError::UnsupportedExpression {
+				message: format!("Expected an input interface, but found {}", describe_node(node)),
+			}),
+		}
 	}
 
 	/// Records `layout` for `slot`, or rejects it when an earlier access gave the slot a different layout, so every

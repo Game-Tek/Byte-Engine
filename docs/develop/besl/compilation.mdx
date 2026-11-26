@@ -639,7 +639,7 @@ The VM supports:
 - scalar, vector, matrix, struct, array, function, expression, and control-flow
   semantics;
 - descriptor buffers, sampled textures and samplers, storage images, push
-  constants, and stage input and output layouts;
+  constants, and stage inputs and outputs;
 - texture mips, explicit level of detail, texel fetches, array layers, image
   operations, and
   atomics;
@@ -653,12 +653,42 @@ The VM supports:
 Buffer layouts place each member on its scalar alignment and round a struct up
 to its largest alignment, as reflection does for the GPU backends.
 
-Compile a linked graph with `ExecutableProgram`, bind its resources through
-`DescriptorBindings`, and call `run_main`, `run_main_with_config`, or
-`run_workgroup`. A resource's key is its set's position and its descriptor's
-offset in the set; `ExecutableProgram::slot` returns it for a descriptor name, so
-tests bind by the names shaders give their resources. `ExecutionConfig` sets instruction and call-depth limits,
-invocation coordinates, subgroup size, and task or mesh output limits.
+Compile a linked graph with `ExecutableProgram`, create its
+`DescriptorBindings` with `ExecutableProgram::bindings`, bind its resources, and
+call `run_main`, `run_lane`, or `run_workgroup`. Bind each resource by the name
+the shader gives its descriptor, such as `"views"`, and element `i` of a
+descriptor array at `("textures", i)`. Binding at a name the program doesn't
+declare panics. A resource's key is still a slot, its set's position and its
+descriptor's offset in the set: `ExecutableProgram::slot` returns it for a name,
+and the bindings take a slot wherever they take a name.
+
+A test gives the VM its data and reads the results back in three ways:
+
+- **Buffers.** `ExecutableProgram::buffer` and `array_buffer` allocate the
+  buffer a descriptor reads. `Buffer::read` and `Buffer::write` take a `Place`,
+  which names a value the way the shader names it after the binding: `"count"`
+  for `result.count`, `Place::from("items").at(1).member("value")` for
+  `items.items[1].value`, and `Place::from(3).member("sprite_id")` for
+  `instances[3].sprite_id`. `Buffer::read_as` returns the value as its Rust
+  type, such as `u32` or `[f32; 4]`.
+- **Stage values.** Stage inputs, outputs, and builtins are values that the
+  bindings keep. Set inputs with `DescriptorBindings::set_input`,
+  `set_vertex_index`, `set_instance_index`, and `set_primitive_index`; a run
+  fails if it reads one that wasn't set. After the run, read `output`,
+  `output_element`, `position`, and `render_target_array_index`. A tile stage
+  writes images instead: bind each with `bind_output_image`.
+- **Textures.** `Texture::from_texels` fills a texture, and `fetch` and
+  `fetch_u32` read one texel back.
+
+`ExecutionConfig` holds what the invocations of a run share: instruction and
+call-depth limits, the subgroup size, task and mesh output limits, and the tile
+of a tile stage. A `Lane` holds one invocation's coordinates. `run_lane` runs
+one lane, and `run_workgroup` runs several that wait for each other at
+collectives and share `workgroup` storage. The bindings keep that storage and
+empty it when a run starts.
+
+The bindings borrow a resource only until the last run that uses them, so read
+a buffer or texture right after the run.
 
 ### Trace rays in the VM
 
@@ -669,9 +699,10 @@ the scene
 with `DescriptorBindings::bind_acceleration_structure`. A compute program then
 runs its ray queries through `run_main`. For a pipeline, pass a ray generation
 program and one closest-hit program per hit group to `RayTracingPipeline::new`,
-and call `trace_rays` with the shader binding table's records and the launch
-size. Record `i` runs hit group `records[i]`, as `write_shader_binding_table`
-records do on the GPU.
+bind the resources of all of them to the pipeline's
+`RayTracingPipeline::bindings`, and call `trace_rays` with the shader binding
+table's records and the launch size. Record `i` runs hit group `records[i]`, as
+`write_shader_binding_table` records do on the GPU.
 
 The VM trades speed for results you can predict. A change must keep these rules,
 which `crates/besl/tests/ray_tracing.rs` guards:
@@ -696,9 +727,11 @@ which `crates/besl/tests/ray_tracing.rs` guards:
   the closest hit it invokes. Ray tracing invocations have no peers, so
   workgroup barriers and subgroup collectives are errors in them, and so is
   `discard`, which only fragment shaders run.
-- A closest hit reads the descriptor bindings of the ray generation program that
-  invokes it. The VM doesn't model descriptor sets, so it doesn't check that a
-  closest hit's sets are the first sets of the ray generation shader.
+- Every program of a pipeline reads the pipeline's one set of bindings. The VM
+  doesn't model descriptor sets, so it doesn't check that a closest hit's sets
+  are the first sets of the ray generation shader. `RayTracingPipeline::new`
+  does reject programs that place a descriptor of one name at different slots,
+  because a resource bound at that name could reach only one of them.
 
 ## Rust API
 

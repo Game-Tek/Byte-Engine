@@ -124,9 +124,10 @@ pub(crate) fn construct_value(value_type: &ValueType, components: &[Value]) -> R
 	}
 }
 
-/// The `Lane` trait lets one generic reader, writer, and constructor handle every scalar lane type a VM vector stores.
+/// The `Scalar` trait lets one generic reader, writer, and constructor handle every scalar type a VM vector stores,
+/// one per lane.
 /// Implement it for a scalar type before adding a vector value built from that scalar.
-pub(crate) trait Lane: Copy + Default {
+pub(crate) trait Scalar: Copy + Default {
 	/// The number of bytes one lane occupies in packed VM memory.
 	const SIZE: usize;
 	/// The BESL type name that constructor errors report.
@@ -138,10 +139,10 @@ pub(crate) trait Lane: Copy + Default {
 	fn to_ne(self, bytes: &mut [u8]);
 }
 
-/// Implements [`Lane`] for primitive types whose byte conversion is `from_ne_bytes`/`to_ne_bytes`.
-macro_rules! primitive_lane {
+/// Implements [`Scalar`] for primitive types whose byte conversion is `from_ne_bytes`/`to_ne_bytes`.
+macro_rules! primitive_scalar {
 	($($type:ty),*) => {$(
-		impl Lane for $type {
+		impl Scalar for $type {
 			const SIZE: usize = size_of::<$type>();
 			const NAME: &'static str = stringify!($type);
 
@@ -156,9 +157,9 @@ macro_rules! primitive_lane {
 	)*};
 }
 
-primitive_lane!(u8, u16, u32, i32, f32);
+primitive_scalar!(u8, u16, u32, i32, f32);
 
-impl Lane for f16 {
+impl Scalar for f16 {
 	const SIZE: usize = 2;
 	const NAME: &'static str = "f16";
 
@@ -172,13 +173,13 @@ impl Lane for f16 {
 }
 
 /// Decodes `N` packed lanes. Callers slice exactly `N * T::SIZE` bytes from a buffer, as [`Buffer`] reads do.
-pub(crate) fn read_lanes<T: Lane, const N: usize>(bytes: &[u8]) -> [T; N] {
+pub(crate) fn read_lanes<T: Scalar, const N: usize>(bytes: &[u8]) -> [T; N] {
 	debug_assert_eq!(bytes.len(), N * T::SIZE, "Lane reads must receive exactly one value's bytes");
 	std::array::from_fn(|index| T::from_ne(&bytes[index * T::SIZE..(index + 1) * T::SIZE]))
 }
 
 /// Encodes packed lanes at `offset` after checking the whole destination range once.
-pub(crate) fn write_lanes<T: Lane>(buffer: &mut Buffer, offset: usize, values: &[T]) -> Result<(), VmError> {
+pub(crate) fn write_lanes<T: Scalar>(buffer: &mut Buffer, offset: usize, values: &[T]) -> Result<(), VmError> {
 	let bytes = buffer.bytes_mut(offset, values.len() * T::SIZE)?;
 	for (chunk, value) in bytes.chunks_exact_mut(T::SIZE).zip(values) {
 		value.to_ne(chunk);
@@ -201,7 +202,7 @@ const MAX_COMPONENT_LANES: usize = 16;
 ///
 /// `lanes` writes one accepted component's lanes into scratch storage and returns their count. It returns `None` to
 /// reject the component's type, which reports `expected` as the accepted types.
-fn extract_components<T: Lane, const N: usize>(
+fn extract_components<T: Scalar, const N: usize>(
 	components: &[Value],
 	expected: &str,
 	lanes: impl Fn(&Value, &mut [T; MAX_COMPONENT_LANES]) -> Option<usize>,

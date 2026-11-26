@@ -2,11 +2,11 @@
 //! pick coarser levels as they recede, scrolling frees the pages that entered a level's window, allocation takes free
 //! pages before unneeded ones and leaves the rest waiting, and the page hierarchy ORs dirty pages up to its root.
 
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Texture, Value};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, Place, Texture, Value};
 
 use super::super::virtual_shadows::{VIRTUAL_SHADOW_LEVELS, VIRTUAL_SHADOW_ORIGIN_BIAS, VIRTUAL_SHADOW_PAGES};
 use super::{asset_program, read_u32, run_workgroup};
-use crate::rendering::shader_vm_test::{array_buffer, asset_source, buffer, compile, empty_image, lane_config, slot};
+use crate::rendering::shader_vm_test::{asset_source, compile, empty_image};
 
 const PAGES: u32 = VIRTUAL_SHADOW_PAGES;
 const LEVEL_SLOTS: u32 = PAGES * PAGES;
@@ -52,13 +52,10 @@ impl Pages {
 		let buffers = BUFFERS
 			.iter()
 			.filter_map(|&(name, elements)| {
-				let program = programs
-					.iter()
-					.find(|program| program.slot(name).is_some_and(|slot| program.buffer_layout(slot).is_some()))?;
-				let slot = slot(program, name);
+				let program = programs.iter().find(|program| program.buffer_layout(name).is_some())?;
 				let buffer = match elements {
-					Some(count) => array_buffer(program, slot, count),
-					None => buffer(program, slot),
+					Some(count) => program.array_buffer(name, count),
+					None => program.buffer(name),
 				};
 				Some((name, buffer))
 			})
@@ -70,7 +67,7 @@ impl Pages {
 		let frame = pages.get_mut("page_frame");
 		for level in 0..16 {
 			frame
-				.write_indexed("origin_pages", level, Value::Vec4U([ORIGIN_BIAS; 4]))
+				.write(Place::from("origin_pages").at(level), Value::Vec4U([ORIGIN_BIAS; 4]))
 				.expect("level origin");
 		}
 		frame
@@ -107,7 +104,7 @@ impl Pages {
 	fn set_entry(&mut self, slot: u32, value: u32) {
 		// A buffer of one array member lays out as that array.
 		self.get_mut("page_table")
-			.write_array_element(slot as usize, Value::U32(value))
+			.write(slot as usize, Value::U32(value))
 			.expect("page table entry");
 	}
 
@@ -117,30 +114,31 @@ impl Pages {
 
 	fn set_owner(&mut self, physical: u32, value: u32) {
 		self.get_mut("page_owners")
-			.write_array_element(physical as usize, Value::U32(value))
+			.write(physical as usize, Value::U32(value))
 			.expect("page owner");
 	}
 
 	/// Runs `program` over `threads` threads in workgroups of `width` lanes, one thread per `input.thread_id.x`.
 	fn run_lines(&mut self, program: &ExecutableProgram, threads: u32, width: u32) {
 		for group in 0..threads.div_ceil(width) {
-			let configs: Vec<_> = (0..width)
-				.map(|lane| {
-					lane_config(lane)
-						.with_thread_id([group * width + lane, 0])
-						.with_threadgroup_position(group)
+			let lanes: Vec<_> = (0..width)
+				.map(|lane| Lane {
+					thread_idx: lane,
+					thread_id: [group * width + lane, 0],
+					threadgroup_position: group,
+					..Lane::default()
 				})
 				.collect();
-			run_workgroup(program, self.bind(program), &configs);
+			run_workgroup(program, self.bind(program), &lanes);
 		}
 	}
 
 	/// Binds the buffers `program` keeps, and the pool when it reads it.
-	fn bind(&mut self, program: &ExecutableProgram) -> DescriptorBindings<'_> {
-		let mut descriptors = DescriptorBindings::new();
+	fn bind<'a>(&'a mut self, program: &'a ExecutableProgram) -> DescriptorBindings<'a> {
+		let mut descriptors = program.bindings();
 		for (name, buffer) in &mut self.buffers {
-			if let Some(slot) = program.slot(name).filter(|slot| program.buffer_layout(*slot).is_some()) {
-				descriptors.bind_buffer(slot, buffer);
+			if program.buffer_layout(*name).is_some() {
+				descriptors.bind_buffer(*name, buffer);
 			}
 		}
 		if let Some(slot) = program.slot("pool") {
@@ -180,18 +178,21 @@ main: fn (input: StageInput) -> void {
 		((100.0, 2.0), 7),
 		((1.0e9, 1.0), VIRTUAL_SHADOW_LEVELS as u32 - 1),
 	];
-	let mut cases = array_buffer(&program, slot(&program, "cases"), expected.len());
+	let mut cases = program.array_buffer("cases", expected.len());
 	for (index, ((distance, bias), _)) in expected.iter().enumerate() {
-		cases
-			.write_array_element(index, Value::Vec2F([*distance, *bias]))
-			.expect("receiver case");
+		cases.write(index, Value::Vec2F([*distance, *bias])).expect("receiver case");
 	}
-	let mut levels = array_buffer(&program, slot(&program, "levels"), expected.len());
-	let mut descriptors = DescriptorBindings::new();
-	descriptors.bind_buffer(slot(&program, "cases"), &mut cases);
-	descriptors.bind_buffer(slot(&program, "levels"), &mut levels);
-	let configs: Vec<_> = (0..expected.len() as u32).map(lane_config).collect();
-	run_workgroup(&program, descriptors, &configs);
+	let mut levels = program.array_buffer("levels", expected.len());
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("cases", &mut cases);
+	descriptors.bind_buffer("levels", &mut levels);
+	let lanes: Vec<_> = (0..expected.len() as u32)
+		.map(|thread_idx| Lane {
+			thread_idx,
+			..Lane::default()
+		})
+		.collect();
+	run_workgroup(&program, descriptors, &lanes);
 	for (index, (case, level)) in expected.iter().enumerate() {
 		assert_eq!(read_u32(&levels, index), *level, "{case:?}");
 	}
@@ -205,9 +206,8 @@ fn scrolling_frees_only_the_pages_that_entered_the_window() {
 	let mut pages = Pages::new(&[&free]);
 	pages
 		.get_mut("page_frame")
-		.write_indexed(
-			"origin_pages",
-			0,
+		.write(
+			Place::from("origin_pages").at(0),
 			Value::Vec4U([ORIGIN_BIAS + 1, ORIGIN_BIAS, ORIGIN_BIAS, ORIGIN_BIAS]),
 		)
 		.expect("scrolled origin");
@@ -256,7 +256,7 @@ fn allocation_takes_free_pages_then_unneeded_ones_then_fails() {
 		pages.set_entry(slot, PAGE_REQUESTED | PAGE_VISITED);
 		pages
 			.get_mut("requests")
-			.write_indexed("slots", index, Value::U32(slot))
+			.write(Place::from("slots").at(index), Value::U32(slot))
 			.expect("request slot");
 	}
 	pages
@@ -302,9 +302,8 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 	// Level one's window starts three pages right of its grid's slot zero, so page (5, 7) lives in slot column 8.
 	pages
 		.get_mut("page_frame")
-		.write_indexed(
-			"origin_pages",
-			1,
+		.write(
+			Place::from("origin_pages").at(1),
 			Value::Vec4U([ORIGIN_BIAS + 3, ORIGIN_BIAS, ORIGIN_BIAS + 3, ORIGIN_BIAS]),
 		)
 		.expect("level origin");
@@ -314,10 +313,14 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 	pages.set_entry(LEVEL_SLOTS + 25 * PAGES + 25, PAGE_DIRTY);
 
 	for level in 0..16 {
-		let configs: Vec<_> = (0..256)
-			.map(|lane| lane_config(lane).with_threadgroup_position(level))
+		let lanes: Vec<_> = (0..256)
+			.map(|lane| Lane {
+				thread_idx: lane,
+				threadgroup_position: level,
+				..Lane::default()
+			})
 			.collect();
-		run_workgroup(&hierarchy, pages.bind(&hierarchy), &configs);
+		run_workgroup(&hierarchy, pages.bind(&hierarchy), &lanes);
 	}
 
 	let base = HIERARCHY_ENTRIES;

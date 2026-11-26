@@ -4,6 +4,8 @@
 //! every instance, in order. Results match the GPU except where the BESL reference leaves them open, such as which of
 //! two equally near triangles a ray reports.
 
+use std::collections::HashMap;
+
 use super::*;
 
 /// The `BottomLevelStructure` struct holds the triangle geometries that VM ray queries test, in the object space of the
@@ -248,11 +250,13 @@ impl RayHit {
 /// The `RayTracingPipeline` struct pairs a ray generation program with the closest-hit programs of its hit groups, so
 /// host code can run ray tracing shaders the way a GHI ray tracing pipeline runs them.
 ///
-/// Build one with [`RayTracingPipeline::new`], bind the resources its shaders read, and call
-/// [`RayTracingPipeline::trace_rays`].
+/// Build one with [`RayTracingPipeline::new`], bind the resources its shaders read to its
+/// [`RayTracingPipeline::bindings`], and call [`RayTracingPipeline::trace_rays`].
 pub struct RayTracingPipeline {
 	pub(super) ray_generation: ExecutableProgram,
 	pub(super) hit_groups: Vec<ExecutableProgram>,
+	/// The slot of every descriptor any of the pipeline's programs declares, by name.
+	descriptor_slots: HashMap<String, ResourceSlot>,
 }
 
 impl RayTracingPipeline {
@@ -260,8 +264,8 @@ impl RayTracingPipeline {
 	/// order.
 	///
 	/// It rejects what the GPU wouldn't catch: a hit group that isn't a closest hit, a closest hit that calls `invoke`
-	/// or a ray query, and a closest hit whose payload differs from the payload the ray generation program passes to
-	/// `invoke`.
+	/// or a ray query, a closest hit whose payload differs from the payload the ray generation program passes to
+	/// `invoke`, and programs that place a descriptor of one name at different slots.
 	pub fn new(ray_generation: ExecutableProgram, hit_groups: Vec<ExecutableProgram>) -> Result<Self, VmError> {
 		if ray_generation.closest_hit_payload.is_some() {
 			return Err(VmError::NotARayGenerationShader);
@@ -288,10 +292,30 @@ impl RayTracingPipeline {
 				});
 			}
 		}
+		// The programs read one set of bound resources, so a name has to mean one slot in all of them.
+		let mut descriptor_slots = ray_generation.descriptor_slots.clone();
+		for (name, slot) in hit_groups.iter().flat_map(|program| &program.descriptor_slots) {
+			match descriptor_slots.get(name) {
+				Some(placed) if placed != slot => return Err(VmError::ConflictingDescriptorSlots { name: name.clone() }),
+				Some(_) => {}
+				None => {
+					descriptor_slots.insert(name.clone(), *slot);
+				}
+			}
+		}
 		Ok(Self {
 			ray_generation,
 			hit_groups,
+			descriptor_slots,
 		})
+	}
+
+	/// Creates the empty bindings every program of the pipeline reads its resources from.
+	///
+	/// Next, bind each resource by the name a shader of the pipeline gives its descriptor, and pass the bindings to
+	/// [`Self::trace_rays`].
+	pub fn bindings(&self) -> DescriptorBindings<'_> {
+		DescriptorBindings::new(&self.descriptor_slots)
 	}
 
 	/// Runs the ray generation program once for each point of `launch_size`, with `records` as the shader binding

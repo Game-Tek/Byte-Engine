@@ -612,7 +612,7 @@ mod tests {
 	/// each against the CPU baker, which computes the same integrals.
 	#[test]
 	fn environment_kernel_bakes_what_the_cpu_baker_bakes() {
-		use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, ResourceSlot, Texture, Value};
+		use besl::vm::{DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, ResourceSlot, Texture, Value};
 
 		// A gradient with a checker of bright squares, so every filter averages different radiance.
 		let (width, height) = (32_u32, 16_u32);
@@ -664,7 +664,7 @@ mod tests {
 
 		let program = link();
 		let executable = ExecutableProgram::compile(&program).unwrap();
-		let mut push_constant = Buffer::new(executable.push_constant_layout().unwrap().clone());
+		let mut push_constant = executable.push_constant_buffer();
 		let ranges = (0..IBL_PREFILTERED_SPECULAR_MIP_COUNT as usize)
 			.map(|level| layout.specular_range(level))
 			.chain([layout.diffuse_range()]);
@@ -684,25 +684,30 @@ mod tests {
 			}
 			for (index, offsets) in dispatch.source_level_y_offsets.into_iter().enumerate() {
 				push_constant
-					.write(&format!("source_level_y_offsets{index}"), Value::Vec4U(offsets))
+					.write(format!("source_level_y_offsets{index}").as_str(), Value::Vec4U(offsets))
 					.unwrap();
 			}
 
 			let face_size = dispatch.output_face_size;
 			let texel_count = face_size * face_size * CUBE_FACE_COUNT as u32;
 			for output_index in (0..texel_count).step_by((texel_count / 9).max(1) as usize) {
-				let mut descriptors = DescriptorBindings::new();
+				let mut descriptors = executable.bindings();
 				descriptors.bind_texture(ResourceSlot::new(0), &mut source_atlas);
 				descriptors.bind_image(ResourceSlot::new(1), &mut output_atlas);
 				descriptors.bind_push_constant(&mut push_constant);
-				let config = ExecutionConfig::new(100_000_000).with_thread_id([output_index, 0]);
-				executable.run_main_with_config(&mut descriptors, &config).unwrap();
+				let config = ExecutionConfig {
+					instruction_limit: 100_000_000,
+					..ExecutionConfig::default()
+				};
+				let lane = Lane {
+					thread_id: [output_index, 0],
+					..Lane::default()
+				};
+				executable.run_lane(&mut descriptors, &config, lane).unwrap();
 
 				// Faces stack vertically in both the output atlas and the CPU stream.
 				let coordinate = [output_index % face_size, dispatch.output_y_offset + output_index / face_size];
-				let Value::Vec4F(baked) = output_atlas.fetch(coordinate).unwrap() else {
-					panic!("The output atlas holds float texels");
-				};
+				let baked = output_atlas.fetch(coordinate).unwrap();
 				let offset = range.start + output_index as usize * BYTES_PER_RGBA16F_PIXEL;
 				for channel in 0..3 {
 					let bytes = &expected.data[offset + channel * 2..][..2];

@@ -159,7 +159,7 @@ have no resource. Deleting a resource deletes its record.
 
 | Rule | Value |
 | --- | --- |
-| Properties | Every resource exposes `name`, equal to its ID. A variant also exposes `render-model`, its parent material's render model name, and `render-pass`. A pipeline also exposes `kind`: `compute`, `raster`, `tile`, or `fused`. |
+| Properties | Every resource exposes `name`, equal to its ID. A variant also exposes `domain`, its parent material's domain, and `alpha_mode`, its own alpha mode after inheritance: `Opaque`, `Mask`, or `Blend`. A pipeline also exposes `kind`: `compute`, `raster`, `tile`, or `fused`. |
 | Query | A class, zero or more property-equals-value predicates, a limit, and an optional cursor. |
 | Matching | The class and every predicate must match exactly, case-sensitively. |
 | Index | The first predicate drives an index scan; later predicates filter the results. Without a predicate the class index is scanned. |

@@ -289,7 +289,11 @@ impl crate::Model for VariantModel {
 
 	fn queryable_properties(&self, id: &str) -> Vec<crate::QueryableProperty> {
 		let material = crate::from_slice::<MaterialModel>(&self.material.resource).ok();
-		variant_queryable_properties(id, material.as_ref().map(|material| material.domain.as_str()))
+		variant_queryable_properties(
+			id,
+			material.as_ref().map(|material| material.domain.as_str()),
+			self.alpha_mode,
+		)
 	}
 
 	/// Lists the variant's material, then the images its variables name.
@@ -300,13 +304,14 @@ impl crate::Model for VariantModel {
 	}
 }
 
-/// Indexes a variant by name and by the domain of its material, so each renderer can query its own materials.
-fn variant_queryable_properties(id: &str, domain: Option<&str>) -> Vec<crate::QueryableProperty> {
+/// Indexes a variant by name, by the domain of its material, so each renderer can query its own materials, and by its
+/// own alpha mode, so an assembled shader that evaluates one mode depends only on the variants of that mode.
+fn variant_queryable_properties(id: &str, domain: Option<&str>, alpha_mode: AlphaMode) -> Vec<crate::QueryableProperty> {
 	let property = |name: &str, value: &str| crate::QueryableProperty {
 		name: name.to_string(),
 		value: crate::QueryableValue::String(value.to_string()),
 	};
-	let mut properties = vec![property("name", id)];
+	let mut properties = vec![property("name", id), property("alpha_mode", alpha_mode.query_value())];
 	if let Some(domain) = domain {
 		properties.push(property("domain", domain));
 	}

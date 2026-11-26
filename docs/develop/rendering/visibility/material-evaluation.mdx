@@ -46,10 +46,15 @@ The uber shaders are resources with no asset behind them. Their IDs are
 `UBER_MATERIAL_SHADERS` in `visibility/features.rs`. The material handler bakes
 an ID that ends in `.uber` without reading a source file:
 
-1. It lists every `Variant` in the store and bakes each one as a dependency.
+1. It queries the `Variant` resources whose `domain` is the generator's, adds
+   the predicates `ProgramGenerator::assembled_query` gives for that shader,
+   and bakes each match as a dependency. A transparent shader asks for
+   `alpha_mode` `Blend` and a coverage shader for `Mask`; the opaque shaders
+   take opaque and masked variants, so they ask for nothing more. A variant the
+   query leaves out is not an input of the shader, so editing it rebakes
+   nothing.
 2. It asks the generator for each variant's arm key in that shader. The
-   generator leaves out other render models, the other phase, and the other
-   kind.
+   generator leaves out the other phase and the other kind.
 3. It keeps one material per key, and the generator builds the program with one
    arm per key, in key order.
 4. It stores the compiled shader under an ID derived from its platform source,
@@ -96,7 +101,8 @@ masked raster passes can't run one pipeline per material, so the bake
 assembles two coverage shaders the same way it assembles the uber shaders,
 in both modes. Their IDs are `COVERAGE_SHADERS` in `visibility/features.rs`:
 one fragment for the masked visibility pass and one for the masked shadow
-passes.
+passes. Both query only masked variants, by their indexed `alpha_mode`, so an
+opaque material never reaches either shader's inputs.
 
 `coverage_program` in `visibility/shader_generator.rs` splices a `match` on the
 material table entry's `coverage_arm` into the fragment sources in

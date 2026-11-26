@@ -17,6 +17,7 @@ use resource_management::asset::handler::implementations::bema::{
 	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules,
 };
 use resource_management::bemx;
+use resource_management::resource::storage_backend::Query;
 use resource_management::resources::material::{SpecializationConstant, SpecializationValue};
 use resource_management::shader::generator::ShaderGenerationSettings;
 use resource_management::types::{AlphaMode, ShaderTypes};
@@ -560,6 +561,18 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		variable_values: &[Option<&[f32]>],
 	) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
 		material_specializations(alpha_mode, variable_values).into()
+	}
+
+	/// Asks the transparent uber shaders for blended variants and the coverage shaders for masked ones. The opaque uber
+	/// shaders evaluate opaque and masked variants alike, so they take every variant of the domain.
+	fn assembled_query(&self, id: &str, query: Query) -> Result<Query, String> {
+		let alpha_mode = match AssembledShader::of(id)? {
+			AssembledShader::Evaluation(variant) if variant.transparent => AlphaMode::Blend,
+			AssembledShader::Evaluation(_) => return Ok(query),
+			// The query value leaves out the cutoff, so any cutoff names every masked variant.
+			AssembledShader::Coverage(_) => AlphaMode::Mask(0.0),
+		};
+		Ok(query.eq("alpha_mode", alpha_mode.query_value()))
 	}
 
 	/// Keeps a material in the uber shader of its phase and kind, under the key [`uber_arm_key`] gives it, and a masked material in

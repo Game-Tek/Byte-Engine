@@ -931,7 +931,7 @@ fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 /// Verifies only masked materials take arms in the coverage shaders, under the same key in both.
 #[test]
 fn coverage_shaders_keep_only_masked_materials() {
-	use resource_management::types::AlphaMode;
+	use resource_management::{resource::storage_backend::QueryPredicate, types::AlphaMode};
 
 	let generator = material_generator();
 	let graph = graph(MASKED_GRAPH);
@@ -954,6 +954,31 @@ fn coverage_shaders_keep_only_masked_materials() {
 		assert_eq!(key(id, AlphaMode::Mask(0.25)), Some(coverage_arm_key(3, [0.5])));
 		assert_eq!(key(id, AlphaMode::Opaque), None);
 		assert_eq!(key(id, AlphaMode::Blend), None);
+	}
+
+	// The bake reads only the variants the query matches, so every alpha mode a shader keeps must pass its query, and a
+	// coverage shader's query must leave opaque variants out of its inputs.
+	let queried = |id: &str, alpha_mode: AlphaMode| {
+		let query = generator
+			.assembled_query(id, Query::new("Variant"))
+			.expect("an assembled shader ID");
+		let mode = Query::new("Variant").eq("alpha_mode", alpha_mode.query_value());
+		query.predicates.iter().all(|predicate| match predicate {
+			QueryPredicate::Eq { property, .. } => property != "alpha_mode" || mode.predicates.contains(predicate),
+		})
+	};
+	for id in UBER_MATERIAL_SHADERS.into_iter().chain(COVERAGE_SHADERS) {
+		for alpha_mode in [AlphaMode::Opaque, AlphaMode::Mask(0.25), AlphaMode::Blend] {
+			if key(id, alpha_mode).is_some() {
+				assert!(
+					queried(id, alpha_mode),
+					"{id} keeps {alpha_mode:?} variants its query leaves out"
+				);
+			}
+		}
+	}
+	for id in COVERAGE_SHADERS {
+		assert!(!queried(id, AlphaMode::Opaque), "{id} queries opaque variants");
 	}
 }
 

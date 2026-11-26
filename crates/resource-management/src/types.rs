@@ -31,6 +31,18 @@ pub enum AlphaMode {
 	Blend,
 }
 
+impl AlphaMode {
+	/// Returns the value a variant's `alpha_mode` query property holds for this mode, without a mask's cutoff, so a bake
+	/// can query the variants of one mode, as the masked coverage shaders do.
+	pub const fn query_value(self) -> &'static str {
+		match self {
+			Self::Opaque => "Opaque",
+			Self::Mask(_) => "Mask",
+			Self::Blend => "Blend",
+		}
+	}
+}
+
 /// The `ShaderTypes` enum identifies the stage for a shader resource.
 #[derive(
 	Clone, Copy, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq, Eq,

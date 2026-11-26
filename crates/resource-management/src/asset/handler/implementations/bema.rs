@@ -61,6 +61,17 @@ pub trait ProgramGenerator: Send + Sync {
 		false
 	}
 
+	/// Narrows `query`, which already asks for the `Variant` resources of this generator's domain, to the variants the
+	/// assembled shader `id` can evaluate, by their indexed properties such as `alpha_mode`.
+	///
+	/// The bake depends on every variant the query matches, so a narrower query keeps edits to variants the shader
+	/// never evaluates from rebaking it. It must match every variant [`Self::assembled_key`] keeps. A generator that
+	/// assembles no shaders, or whose shaders can evaluate any variant of the domain, keeps the default.
+	fn assembled_query(&self, id: &str, query: Query) -> Result<Query, String> {
+		let _ = id;
+		Ok(query)
+	}
+
 	/// Returns the key of the arm that evaluates `material`, a material of this generator's domain, in the assembled
 	/// shader `id`, a `.uber` resource ID the renderer names, or `None` when that shader leaves the material out.
 	///
@@ -467,9 +478,12 @@ impl BEMAAssetHandler {
 			LoadErrors::FailedToProcess
 		};
 		let (domain, generator) = context.assembling_generator(url.as_ref())?;
-		let mut ids = context
-			.query_resources(crate::resource::storage_backend::Query::new("Variant"))
-			.await?;
+		// Only the materials of the generator's own domain can be arms of its shader, and the generator narrows them
+		// further, so a variant the shader can't evaluate is not an input of its bake.
+		let query = generator
+			.assembled_query(url.as_ref(), Query::new("Variant").eq("domain", domain))
+			.map_err(fail)?;
+		let mut ids = context.query_resources(query).await?;
 		ids.sort_unstable();
 		let variants = context.bake_dependencies::<VariantModel>(&ids, 8).await?;
 
@@ -483,10 +497,6 @@ impl BEMAAssetHandler {
 			};
 			let variant: VariantModel = crate::from_slice(&variant.resource).map_err(read_error)?;
 			let material: MaterialModel = crate::from_slice(&variant.material.resource).map_err(read_error)?;
-			// Only the materials of the generator's own domain can be arms of its shader.
-			if material.domain != domain {
-				continue;
-			}
 			let program = material.program;
 			let static_values = variant.static_values().map(<[f32]>::to_vec).collect::<Vec<_>>();
 			programs.push((
@@ -563,9 +573,7 @@ impl BEMAAssetHandler {
 				url.as_ref()
 			)));
 		}
-		let mut ids = context
-			.query_resources(crate::resource::storage_backend::Query::new("Variant"))
-			.await?;
+		let mut ids = context.query_resources(Query::new("Variant")).await?;
 		ids.sort_unstable();
 		let variants = context.bake_dependencies::<VariantModel>(&ids, 8).await?;
 
@@ -1905,8 +1913,12 @@ pub mod tests {
 
 	/// The `AssemblingTestGenerator` struct assembles one shader from every material in the store, keyed by each
 	/// material's program and static values, or by one key for all of them when `colliding` is set.
+	///
+	/// With `masked_only` set it queries masked variants only, as the coverage shaders do, and fails on any other, so a
+	/// test sees whether the bake's query left the others out.
 	struct AssemblingTestGenerator {
 		colliding: bool,
+		masked_only: bool,
 	}
 
 	impl ProgramGenerator for AssemblingTestGenerator {
@@ -1927,7 +1939,21 @@ pub mod tests {
 			id == "shaders.uber"
 		}
 
+		fn assembled_query(&self, _: &str, query: super::Query) -> Result<super::Query, String> {
+			Ok(if self.masked_only {
+				query.eq("alpha_mode", AlphaMode::Mask(0.0).query_value())
+			} else {
+				query
+			})
+		}
+
 		fn assembled_key(&self, _: &str, material: &super::AssembledMaterial<'_>) -> Result<Option<u32>, String> {
+			if self.masked_only && !matches!(material.alpha_mode, AlphaMode::Mask(_)) {
+				return Err(format!(
+					"The bake passed a {:?} variant to a masked-only shader.",
+					material.alpha_mode
+				));
+			}
 			if self.colliding {
 				return Ok(Some(7));
 			}
@@ -1984,7 +2010,13 @@ pub mod tests {
 		}
 		let resource_storage_backend = MemoryStorageBackend::new();
 		let mut asset_manager = AssetManager::new(asset_storage_backend, resource_storage_backend);
-		asset_manager.set_program_generator("World", AssemblingTestGenerator { colliding });
+		asset_manager.set_program_generator(
+			"World",
+			AssemblingTestGenerator {
+				colliding,
+				masked_only: false,
+			},
+		);
 		asset_manager.set_shader_compiler(TestShaderCompiler);
 		asset_manager.add_asset_handler(BEMAAssetHandler);
 		asset_manager
@@ -2081,7 +2113,13 @@ pub mod tests {
 		);
 		let resource_storage_backend = MemoryStorageBackend::new();
 		let mut asset_manager = AssetManager::new(asset_storage_backend, resource_storage_backend);
-		asset_manager.set_program_generator("World", AssemblingTestGenerator { colliding: false });
+		asset_manager.set_program_generator(
+			"World",
+			AssemblingTestGenerator {
+				colliding: false,
+				masked_only: false,
+			},
+		);
 		asset_manager.set_shader_compiler(TestShaderCompiler);
 		asset_manager.add_asset_handler(BEMAAssetHandler);
 		let _: ReferenceModel<VariantModel> = asset_manager
@@ -2200,6 +2238,37 @@ pub mod tests {
 				"variant {name}"
 			);
 		}
+	}
+
+	/// An assembled shader whose generator narrows the query by alpha mode depends only on the variants of that mode, so
+	/// an opaque variant never reaches a masked-only shader's bake.
+	#[r#async::test]
+	async fn assembled_shaders_query_only_the_variants_their_generator_asks_for() {
+		let mut asset_manager = coverage_asset_manager(
+			COVERAGE_GRAPH,
+			r#""alpha_mode": "Mask","#,
+			&[("masked", ""), ("solid", r#", "alpha_mode": "Opaque""#)],
+		);
+		asset_manager.set_program_generator(
+			"World",
+			AssemblingTestGenerator {
+				colliding: false,
+				masked_only: true,
+			},
+		);
+		let resource_storage_backend = asset_manager.memory_storage();
+		for id in ["masked.bema", "solid.bema"] {
+			let _: ReferenceModel<VariantModel> = asset_manager
+				.bake_if_not_exists(id)
+				.await
+				.unwrap_or_else(|error| panic!("Failed to bake variant {id}: {error:?}"));
+		}
+
+		asset_manager
+			.bake("shaders.uber")
+			.await
+			.expect("Failed to bake the masked-only shader; the query likely matched the opaque variant");
+		assert_eq!(assembled_keys(&resource_storage_backend).len(), 1);
 	}
 
 	/// A root material without the fields is opaque and one-sided, and a masked one without a cutoff tests against 0.5.
@@ -2370,6 +2439,7 @@ use super::{
 use crate::asset::handler::PrimaryStored;
 use crate::asset::handler::implementations::besl::{PreparedBeslShader, shader_compilation_error_message};
 use crate::bemx::{self, import::ImportedMaterial, material_texture_parameter_name, material_texture_slot};
+use crate::resource::storage_backend::Query;
 use crate::resources::image::Image;
 use crate::{
 	ProcessedAsset, ReferenceModel, asset,

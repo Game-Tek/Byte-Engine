@@ -3,7 +3,7 @@
 //! Actions decouple gameplay concepts from physical controls. Create an
 //! [`Action`] with bindings such as `Keyboard.W` or `Gamepad.LeftStick`, then
 //! submit it through
-//! [`GraphicsApplication::world`](crate::application::graphics::GraphicsApplication::world).
+//! `GraphicsApplication::world`.
 //! The standard trigger names are defined by [`crate::input::utils`].
 
 #[derive(Clone)]
@@ -16,30 +16,6 @@ pub struct Action {
 	pub(crate) r#type: Types,
 	pub(crate) tick_policy: TickPolicy,
 }
-
-/// The [`InputValue`] trait marks typed values supported by the input runtime.
-///
-/// It is primarily used with [`crate::input::trigger::TriggerDescription`]
-/// and should only be implemented when a matching [`Value`] representation
-/// exists.
-pub trait InputValue: Default + Clone + Copy + 'static {
-	/// Returns the representation used by this input's [`Value`] conversion.
-	fn get_type() -> Types
-	where
-		Self: Into<Value>,
-	{
-		Self::default().into().into()
-	}
-}
-
-impl InputValue for bool {}
-impl InputValue for i32 {}
-impl InputValue for char {}
-impl InputValue for f32 {}
-impl InputValue for Axis2 {}
-impl InputValue for Axis3 {}
-impl InputValue for Quaternion {}
-impl InputValue for RGBA {}
 
 impl Action {
 	/// Creates an action from its name, its default trigger bindings, and its output type.
@@ -152,9 +128,7 @@ input_handle! {
 
 use std::borrow::Cow;
 
-use math::Quaternion;
 use smallvec::SmallVec;
-use utils::RGBA;
 
-use super::{Axis2, Axis3, TickPolicy, TriggerReference, Types, Value};
+use super::{TickPolicy, TriggerReference, Types};
 use crate::input::ValueMapping;

@@ -1,16 +1,14 @@
 mod configuration;
 mod core;
-mod targets;
 
 pub use core::Renderer;
 pub(crate) use core::RendererScreenshotError;
+pub use core::ScreenshotCapture;
 #[cfg(test)]
 use std::collections::VecDeque;
 
 #[cfg(test)]
 use configuration::{apply_render_pass_configuration, set_render_pass_state};
-pub(crate) use targets::RenderNode;
-pub use targets::{Placement, RenderTargets, TargetId, TargetSet};
 
 #[cfg(test)]
 use crate::{
@@ -27,6 +25,7 @@ use crate::{
 pub(crate) mod tests {
 	use super::*;
 	use crate::configuration::ConfigurationUpdateState;
+	use crate::rendering::render_targets::{Placement, RenderTargets};
 
 	/// Creates an opaque nonzero image handle for render-target bookkeeping tests.
 	pub(crate) fn image_handle(value: u64) -> ghi::BaseImageHandle {

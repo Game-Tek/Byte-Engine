@@ -49,7 +49,6 @@ pub mod icons;
 mod input;
 mod layers;
 mod palette;
-mod panels;
 mod preview;
 mod scene;
 mod shell;
@@ -62,20 +61,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use icons::Icons;
-pub use panels::{Button, Label, Panel};
 pub use shell::Shell;
+pub use shell::{Button, Label, Panel};
 
 use crate::accessibility::MotionPreference;
 use crate::application::graphics::GraphicsApplication;
 use crate::configuration::{ConfigurationEventId, ConfigurationUpdateState, ConfigurationValue};
 use crate::core::Creator as _;
 use crate::core::channel::{Channel as _, DefaultChannel};
-use crate::core::factory::{CreateMessage, Factory, Handle};
 use crate::core::listener::{DefaultListener, Listener as _};
+use crate::core::{
+	factory::{CreateMessage, Factory},
+	handle::Handle,
+};
 use crate::editor::layers::Layer;
-use crate::gameplay::Transform;
 use crate::gameplay::level::level_entity_handle_from_root;
-use crate::gameplay::transform::TransformationUpdate;
 use crate::ghi::window::{Event, Events};
 use crate::input::{ActionPhase, ResolvedAction, SeatHandle, Value};
 use crate::inspector::{CAMERA_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, InspectedEntity, TRANSFORMATION_UPDATE_MESSAGE_TYPE};
@@ -85,6 +85,8 @@ use crate::rendering::{
 	Camera, CloseWindow, Features, ScreenSceneHit, ScreenSceneQuery, SetWindowCamera, SetWindowFeatures, SetWindowPointer,
 	Window,
 };
+use crate::space::Transform;
+use crate::space::transform::TransformationUpdate;
 use crate::ui::layout::engine::Engine;
 use crate::ui::{Fonts, Key, Render, RenderRevision, Size, UiPoint, UiVector};
 
@@ -220,7 +222,7 @@ fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 /// Installs the editor over `app` and returns it, so the game can step it with [`Editor::frame`].
 ///
 /// Call it during setup, after the game's own render passes, before the first window, and before
-/// [`crate::application::graphics::defaults::launch_deferred_tasks_thread`]: render passes register before the first
+/// `crate::application::graphics::defaults::launch_deferred_tasks_thread`: render passes register before the first
 /// window, the editor's pass must come last to draw over everything else, the game's own UI included, and the pipeline
 /// previews draw with loads on the loading thread. The game must use the default input, from `setup_default_input`.
 /// `viewport` is the window size the editor lays out at until the first resize. The editor starts closed.
@@ -277,7 +279,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 		settings: Vec::new(),
 		rays: app.world().factory::<RayQueryResponse>().listener(),
 		// What was logged before the editor existed isn't news.
-		log_seen: crate::application::log_capture::revision(),
+		log_seen: crate::core::log_capture::revision(),
 		resources: Vec::new(),
 		close_windows: app.messages().channel(),
 		camera: None,
@@ -339,11 +341,11 @@ impl Editor {
 	/// order they're registered.
 	pub fn panel<T: 'static>(&mut self, title: &'static str, panel: impl AsyncFn(&mut Panel<'_>) + 'static) {
 		let panel = Rc::new(panel);
-		let mount: panels::Mount = Rc::new(move |ctx, entity| {
+		let mount: shell::Mount = Rc::new(move |ctx, entity| {
 			let panel = Rc::clone(&panel);
 			Box::pin(async move { panel(&mut Panel::new(ctx, entity)).await })
 		});
-		self.engine.ctx_mut().panels.push(panels::Registration {
+		self.engine.ctx_mut().panels.push(shell::Registration {
 			component: std::any::type_name::<T>(),
 			title,
 			mount,
@@ -1111,6 +1113,16 @@ impl Editor {
 		}
 	}
 
+	/// Asks the shell to save the open graph on its next frame, as the Save binding does.
+	fn request_graph_save(&mut self) {
+		self.engine.ctx_mut().save_graph = true;
+	}
+
+	/// Asks the shell to focus the scene search on its next frame, as the search binding does.
+	fn request_scene_search(&mut self) {
+		self.engine.ctx_mut().search_scene = true;
+	}
+
 	/// Selects the entity `step` rows from the selected one in the scene list, turning around past the first and the
 	/// last, or the first or the last row while nothing the list shows is selected.
 	fn step_selection(&mut self, step: isize) {
@@ -1793,7 +1805,7 @@ impl Editor {
 	/// Shows the warnings and errors logged since the last frame as toasts, while the editor is open. Those logged
 	/// while it's closed are passed over.
 	fn toast_log(&mut self) {
-		use crate::application::log_capture::{self, LineKind};
+		use crate::core::log_capture::{self, LineKind};
 		let open = self.layer.borrow().open;
 		// The shell is written only when a toast is posted.
 		let engine = &mut self.engine;

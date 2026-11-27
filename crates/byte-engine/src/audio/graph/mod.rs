@@ -13,7 +13,8 @@ use smallvec::SmallVec;
 
 use crate::core::{
 	Entity,
-	factory::{CreateMessage, Factory, Handle},
+	factory::{CreateMessage, Factory},
+	handle::Handle,
 	listener::DefaultListener,
 };
 
@@ -25,6 +26,7 @@ mod nodes;
 mod optimization;
 mod pitch_shift;
 mod plan;
+mod publish;
 mod time;
 
 const INLINE_AUDIO_NODE_CAPACITY: usize = 8;
@@ -38,7 +40,7 @@ pub(super) type SelectorCommits = SmallVec<[SelectorCommit; MAX_AUDIO_GRAPH_NODE
 pub(super) type RuntimeCustomFunction = Box<dyn FnMut(AudioGraphTime, &mut [f32]) + Send>;
 
 pub use asset::AudioGraphAsset;
-pub use authoring::{AudioGraph, AudioGraphFactory};
+pub use authoring::AudioGraph;
 pub(crate) use nodes::{
 	AudioNode, AudioNodeId, CustomAudioFunction, NodeProperties, RandomNode, RoundRobinNode, SelectorCommit,
 };
@@ -46,6 +48,7 @@ pub(crate) use plan::{
 	AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, CompiledAudioGraph, PlaybackRate, PreparedAudioGraphRenderPlan,
 	RuntimeAudioProcessor, SamplePlaybackMode,
 };
+pub use publish::AudioGraphFactory;
 pub use time::AudioGraphTime;
 
 #[cfg(test)]

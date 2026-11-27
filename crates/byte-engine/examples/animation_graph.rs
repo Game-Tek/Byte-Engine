@@ -20,8 +20,8 @@ use byte_engine::{
 		},
 	},
 	core::{Creator as _, channel::Channel as _},
-	gameplay::{Transform, TransformationUpdate},
 	rendering::{Camera, RenderableMesh, UpdatePose, window::Window},
+	space::{Transform, TransformationUpdate},
 };
 use math::{Orientation, Point, Scale, Vector};
 use utils::Extent;
@@ -132,7 +132,7 @@ fn main() {
 }
 
 /// Creates the renderer-facing objects that receive root-motion and pose updates.
-fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::factory::Handle {
+fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::handle::Handle {
 	let camera = Camera::new();
 	let camera = app
 		.world()
@@ -142,7 +142,7 @@ fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::factory::Ha
 			Scale::identity(),
 			Orientation::identity(),
 		))
-		.into();
+		.handle();
 
 	let mut window = Window::new("Animation Graph", Extent::rectangle(1280, 720));
 	window.attach(camera);
@@ -151,5 +151,5 @@ fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::factory::Ha
 	app.world()
 		.create(RenderableMesh::resource(MODEL_RESOURCE))
 		.with(Transform::from_position(Point::origin()))
-		.into()
+		.handle()
 }

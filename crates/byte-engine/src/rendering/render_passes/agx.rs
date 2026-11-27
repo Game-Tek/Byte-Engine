@@ -1,6 +1,6 @@
 use super::image_transform::Configuration;
 
-/// The AgX tone mapper, installed by [`crate::application::graphics::setup_agx_tonemap_render_pass`].
+/// The AgX tone mapper, installed by `crate::application::graphics::setup_agx_tonemap_render_pass`.
 pub const TONE_MAPPING: Configuration = Configuration {
 	name: "agx",
 	pipeline_id: "byte_engine/rendering/agx/tone-mapping.pipeline",

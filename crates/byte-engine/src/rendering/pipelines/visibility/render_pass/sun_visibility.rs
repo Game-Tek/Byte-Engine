@@ -25,6 +25,7 @@ use super::shadows::ShadowMaps;
 use super::{ComputeStage, Pipelines};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::lookup_textures::blue_noise_slice;
+use crate::rendering::pipelines::visibility::features::CONTACT_SHADOW_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
@@ -79,9 +80,6 @@ pub(crate) const SUN_VISIBILITY_TARGET: &str = "Sun Visibility";
 /// The render-graph name of the unfiltered contact-shadow trace, which the resolve reads. Capture it to debug the trace
 /// alone.
 pub(crate) const CONTACT_SHADOW_TRACE_TARGET: &str = "Contact Shadow Trace";
-
-/// The trace pipeline, named as [`Pipelines::request`] takes it. Only contact shadows use it.
-pub(in super::super) const CONTACT_SHADOW_PIPELINES: [&str; 1] = ["contact-shadows"];
 
 /// The `SunVisibilityTargets` struct holds the image the contact-shadow trace writes and the image the resolve writes,
 /// so the visibility pass can hand them to [`SunVisibilityPass::new`] and bind the result in material evaluation.

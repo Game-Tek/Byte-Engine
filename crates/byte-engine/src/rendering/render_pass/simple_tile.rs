@@ -11,8 +11,9 @@ use ghi::command_buffer::{
 };
 use utils::Extent;
 
-use super::{Adoption, RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use super::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::Sink;
+use crate::rendering::adoption::Adoption;
 use crate::rendering::pipeline_compilation::{NativeTile, TilePipelineRequest};
 pub use crate::rendering::set_layout::Resource;
 use crate::rendering::set_layout::{PipelineSets, create_sets};

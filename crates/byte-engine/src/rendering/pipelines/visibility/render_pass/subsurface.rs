@@ -12,11 +12,9 @@ use utils::Extent;
 use super::min_depth_pyramid::{ScreenViewData, screen_view_data};
 use super::{ComputeStage, Pipelines};
 use crate::rendering::lookup_textures::blue_noise_slice;
+use crate::rendering::pipelines::visibility::features::SUBSURFACE_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink};
-
-/// The spreading pipeline, named as [`Pipelines::request`] takes it.
-pub(in super::super) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];
 
 /// The `SubsurfaceTargets` struct holds the full-size images opaque material evaluation leaves for the subsurface pass.
 ///

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use resource_management::bemx;
 
-use crate::core::{factory::Handle, message::Message};
+use crate::core::{handle::Handle, message::Message};
 
 /// The `SetMaterialParameter` struct lets gameplay code animate a material parameter its `.bema` file declares
 /// `Dynamic`, on one entity or on every entity drawn with a material.

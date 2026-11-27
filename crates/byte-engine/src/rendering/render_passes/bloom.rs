@@ -14,7 +14,7 @@ const MAX_BLOOM_LEVELS: u32 = 6;
 
 /// The `BloomPassSettings` struct defines the intent and shaping controls for a reusable HDR bloom stage.
 ///
-/// Pass it to [`crate::application::graphics::setup_bloom_render_pass`] or [`Bloom::new`].
+/// Pass it to `crate::application::graphics::setup_bloom_render_pass` or [`Bloom::new`].
 #[derive(Clone, Copy, Debug)]
 pub struct BloomPassSettings {
 	/// Share of each pixel's light that moves into the glow's tail, from `0.0`, which passes the scene through, to
@@ -84,8 +84,8 @@ impl BloomPassSettings {
 /// of every window at once.
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives bloom, and
-/// register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_bloom_render_pass`].
+/// register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::application::graphics::setup_bloom_render_pass`.
 pub struct Bloom {
 	settings: BloomPassSettings,
 	configuration: ConfigurationPort,

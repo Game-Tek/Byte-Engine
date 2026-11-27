@@ -14,9 +14,9 @@ use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
 use super::{CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, Shell, TEXT, block, hairline, hex, solid, top_highlight};
 use crate::ui::flow;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
+use crate::ui::{ContainerContext, Context, ElementContext};
 
 /// The height of one line of a primitive's card: its title, or two of its counts.
 const CARD_LINE: f32 = 16.0;

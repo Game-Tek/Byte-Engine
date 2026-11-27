@@ -1,9 +1,9 @@
 //! Audio playback and procedural synthesis.
 //!
 //! Headed applications normally install [`audio_system::DefaultAudioSystem`]
-//! through [`crate::application::graphics::setup_default_audio`]. Implement
+//! through `crate::application::graphics::setup_default_audio`. Implement
 //! [`generator::Generator`] for procedural or streamed audio and publish it through
-//! [`crate::application::graphics::GraphicsApplication::generator_factory`].
+//! `crate::application::graphics::GraphicsApplication::generator_factory`.
 //! Build an [`graph::AudioGraph`] and publish it through the world scope's
 //! audio graph factory when playback starts from a baked PCM resource.
 

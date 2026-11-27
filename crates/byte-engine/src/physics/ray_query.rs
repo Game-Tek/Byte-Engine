@@ -1,6 +1,6 @@
 use math::{NormalizationError, Point, Ray, UnitVector};
 
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 
 /// The `RayQuery` struct asks the physics world which body a ray or a segment meets first, for gameplay that needs
 /// to know what lies along a line, such as the ground under a character or what a shot hits.

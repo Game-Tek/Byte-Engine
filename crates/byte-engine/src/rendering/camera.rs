@@ -88,7 +88,7 @@ impl Camera {
 	/// more: `1.8` gives a portrait lens's shallow focus, `8.0` keeps most of a scene sharp, and `f32::INFINITY`, the
 	/// default, is a pinhole that keeps every depth in focus. Numbers below about `0.7` have no real lens, but they
 	/// give a scene the shallow focus of a miniature. The depth-of-field pass, installed with
-	/// [`crate::application::graphics::setup_depth_of_field_render_pass`], reads it.
+	/// `crate::application::graphics::setup_depth_of_field_render_pass`, reads it.
 	pub fn set_f_number(&mut self, f_number: f32) {
 		debug_assert!(
 			f_number > 0.0 && !f_number.is_nan(),
@@ -174,7 +174,7 @@ impl Camera {
 	/// uses `-(e + log2(1.2))` stops, so a sunny day at EV100 15 is about `-15.26`.
 	///
 	/// The PBR visibility pipeline, set up by
-	/// [`crate::application::graphics::setup_pbr_visibility_shading_render_pipeline`], and the atmosphere sky apply it
+	/// `crate::application::graphics::setup_pbr_visibility_shading_render_pipeline`, and the atmosphere sky apply it
 	/// as they write scene light. Storing light already exposed keeps real-world intensities within the half-float
 	/// range of the scene color target. Scenes drawn with other pipelines ignore it.
 	pub fn set_exposure(&mut self, stops: f32) {

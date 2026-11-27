@@ -27,20 +27,10 @@ use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
 use super::{ComputeStage, IndirectDiffuseTargets, Pipelines};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::debug_views::DEBUG_VIEW_TARGETS_BINDING;
+use crate::rendering::pipelines::visibility::features::PROBE_GI_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
-/// The probe GI compute pipelines, named as [`Pipelines::request`] takes them: the schedule, the trace, and the update,
-/// in recording order, then each sink's resolve. The hit sort comes from [`RayHits`], and the shade pass's ray tracing
-/// pipeline from [`super::super::ray_tracing::HitShading`].
-pub(in super::super) const PROBE_GI_PIPELINES: [&str; 6] = [
-	"probe-schedule",
-	"probe-select",
-	"probe-gather",
-	"probe-trace",
-	"probe-update",
-	"probe-resolve",
-];
 /// The probes of one cascade along each axis, and the cascades. Match `PROBE_GRID_X`, `PROBE_GRID_Y`, `PROBE_GRID_Z`, and
 /// `PROBE_CASCADES` in `layouts/probe_volume.besl`.
 const PROBE_GRID: [u32; 3] = [24, 12, 24];
@@ -569,8 +559,14 @@ impl ProbeGiSettings {
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.built_in),
 			apply: |settings, read| {
-				super::keep_built_in(read, settings.built_in, ["Probe GI", "probe GI"], "render.gi.technique", "render.probe-gi.enabled")
-					.map(|()| settings)
+				super::keep_built_in(
+					read,
+					settings.built_in,
+					["Probe GI", "probe GI"],
+					"render.gi.technique",
+					"render.probe-gi.enabled",
+				)
+				.map(|()| settings)
 			},
 		},
 		Setting {

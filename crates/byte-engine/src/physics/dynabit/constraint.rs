@@ -14,7 +14,7 @@ use math::{Orientation, Point, Radians, UnitVector, Vector};
 use utils::hash::HashMap;
 
 use crate::{
-	core::factory::Handle,
+	core::handle::Handle,
 	physics::{
 		LocalSpace,
 		constraint::{Constraint, Kind, Resistance},

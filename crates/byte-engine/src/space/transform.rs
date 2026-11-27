@@ -316,7 +316,8 @@ use maths_rs::mat::{MatScale as _, MatTranslate as _};
 use crate::{
 	core::{
 		channel::{Channel as _, DefaultChannel},
-		factory::{CreateMessage, Handle},
+		factory::CreateMessage,
+		handle::Handle,
 	},
 	space::{Orientable, Positionable},
 };

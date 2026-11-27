@@ -1,7 +1,7 @@
 //! Color correction of the scene-linear picture: exposure, white balance, a tone curve, a split tone, and saturation.
 //!
 //! Exposure and white balance are linear, so they fold into one matrix built here, and the split tone's direction is
-//! computed here once; the tone curve, split tone, and saturation run in the shader, in ACEScct. Install it with [`crate::application::graphics::setup_color_correction_render_pass`].
+//! computed here once; the tone curve, split tone, and saturation run in the shader, in ACEScct. Install it with `crate::application::graphics::setup_color_correction_render_pass`.
 
 use ghi::context::ContextCreate as _;
 
@@ -14,7 +14,7 @@ use crate::{
 /// bright, which light reads as white, how its shadows, highlights, and contrast fall, which hues its highlights and
 /// shadows lean toward, and how strong and how dense its color is.
 ///
-/// Pass it to [`crate::application::graphics::setup_color_correction_render_pass`]. The defaults leave the picture
+/// Pass it to `crate::application::graphics::setup_color_correction_render_pass`. The defaults leave the picture
 /// unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorCorrectionPassSettings {
@@ -303,7 +303,7 @@ fn validate(settings: &ColorCorrectionPassSettings) {
 /// The `ColorCorrectionPass` struct lets an application set a scene's exposure, white balance, tone curve, split tone,
 /// and saturation before tone mapping, so a LUT or tone mapper receives a balanced picture with the look it needs.
 ///
-/// It is a pixel step: install it with [`crate::application::graphics::setup_color_correction_render_pass`] after every
+/// It is a pixel step: install it with `crate::application::graphics::setup_color_correction_render_pass` after every
 /// pass that writes scene light, such as bloom, and before a LUT or tone mapper, which it fuses with. Toggle it at
 /// runtime with `render.pass.color-correction`.
 pub struct ColorCorrectionPass {
@@ -315,8 +315,8 @@ impl Entity for ColorCorrectionPass {}
 /// The `ColorCorrection` struct registers color correction with the settings every sink's [`ColorCorrectionPass`]
 /// corrects with.
 ///
-/// Register it with [`crate::rendering::Renderer::add_pixel_step`] and [`ColorCorrectionPass::PIPELINE`], or with
-/// [`crate::application::graphics::setup_color_correction_render_pass`].
+/// Register it with `crate::rendering::Renderer::add_pixel_step` and [`ColorCorrectionPass::PIPELINE`], or with
+/// `crate::application::graphics::setup_color_correction_render_pass`.
 pub struct ColorCorrection {
 	pub settings: ColorCorrectionPassSettings,
 }

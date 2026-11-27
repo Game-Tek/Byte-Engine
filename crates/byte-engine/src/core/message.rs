@@ -1,4 +1,4 @@
-use crate::core::{factory::Handle, targeted_message::TargetedMessage};
+use crate::core::handle::Handle;
 
 /// The `Message` trait marks values that engine publishers can send.
 pub trait Message {}
@@ -28,12 +28,3 @@ impl DeleteMessage {
 }
 
 impl Message for DeleteMessage {}
-
-impl TargetedMessage for DeleteMessage {
-	type Payload = ();
-	const ENDS_TARGET_LIFECYCLE: bool = true;
-
-	fn from_handle_and_payload(handle: Handle, (): Self::Payload) -> Self {
-		Self::new(handle)
-	}
-}

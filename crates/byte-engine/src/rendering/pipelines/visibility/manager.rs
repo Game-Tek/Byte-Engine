@@ -16,6 +16,7 @@ use std::sync::Arc;
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::frame::Frame as _;
 use log::{error, warn};
+use resource_management::parameters::Parameters;
 use resource_management::resources::skeleton::SkinBinding;
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
@@ -35,8 +36,8 @@ use super::instance_rebuild::{
 };
 use super::layout::{
 	CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
-	MAX_BINDLESS_TEXTURES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS, NO_EVALUATION,
-	POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, VERTEX_UV_BUFFER_STRIDE,
+	MAX_BINDLESS_TEXTURES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS,
+	NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
@@ -48,18 +49,18 @@ use super::material_parameters::MaterialParameters;
 use super::mesh_dispatch::MeshWork;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
 use super::render_pass::{
-	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings,
-	CortaoTables, DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
+	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
+	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
 	DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, FrameWork, GiSettings, GtaoSettings, IndirectDiffuseSource, MAX_SURFEL_RAY_BUDGET,
 	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing,
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
-	SurfelGiSettings, SurfelLight, SurfelPool, VisibilityRenderPass, create_ambient_occlusion_targets,
-	create_backdrop_targets, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
-	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
+	SurfelGiSettings, SurfelLight, SurfelPool, VisibilityRenderPass, create_ambient_occlusion_targets, create_backdrop_targets,
+	create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets, create_subsurface_targets,
+	create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
 };
 use super::residency::MeshResidencies;
 use super::scene::{
-	InstanceCapacity, MaterialEvaluation, PosedVertices, RenderEntity, RenderInfo, RenderSkin, SinkState, VisibilityScene,
+	InstanceCapacity, MaterialEvaluation, PosedVertices, RenderEntity, RenderInfo, RenderSkin, VisibilityScene,
 };
 use super::screen_queries::ScreenQueries;
 use super::set_layouts;
@@ -79,14 +80,15 @@ use super::virtual_shadows::{
 	DirectionalShadowTechnique, ShaderVirtualShadowFrame, VirtualShadowLevels, VirtualShadowSettings,
 	place_virtual_shadow_levels, range_union,
 };
-use crate::application::parameters::Parameters;
 use crate::configuration::{ConfigurationPort, Setting};
 use crate::core::alley::Alley;
-use crate::core::factory::{CreateMessage, Factory, Handle};
 use crate::core::listener::{DefaultListener, Listener as _};
 use crate::core::message::DeleteMessage;
 use crate::core::message_bus::MessageScope;
-use crate::gameplay::Transform;
+use crate::core::{
+	factory::{CreateMessage, Factory},
+	handle::Handle,
+};
 use crate::rendering::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
@@ -97,6 +99,7 @@ use crate::rendering::{
 	Environment, Lightmap, PipelineManagerClient, RenderableMesh, RenderableTerrain, Resource, SetBinder, SetMaterialParameter,
 	ShownTransforms, Sink, UpdatePose, View,
 };
+use crate::space::Transform;
 
 /// The startup parameter, inside the `render` subtree, that sets the shadow-map memory every light shares, in
 /// mebibytes. It must not be zero, which would leave every light without shadows.
@@ -663,6 +666,12 @@ fn indirect_diffuse_source(gi: GiSettings, features: VisibilityFeatures, ray_tra
 	technique.built_in(features).then_some(technique)
 }
 
+/// The `SinkState` struct pairs one sink with the visibility render pass that draws it.
+struct SinkState {
+	id: usize,
+	render_pass: VisibilityRenderPass,
+}
+
 /// The `VisibilityPipelineManager` struct provides the visibility-buffer implementation of the world render domain.
 ///
 /// Register it through [`crate::rendering::Renderer::add_pipeline_manager`]. Scene changes arrive through the
@@ -829,6 +838,8 @@ pub struct VisibilityPipelineManager {
 	/// Whether the light-count and shadow-budget warnings were reported while their limit stays exceeded.
 	reported_limits: [bool; 3],
 	pub(crate) scene: VisibilityScene,
+	/// Each sink's visibility render pass, by sink id.
+	sink_states: Vec<SinkState>,
 	/// The blue noise every sink's screen-space passes draw their per-pixel random numbers from.
 	blue_noise: ghi::ImageHandle,
 	/// The lookup tables every sink's CORTAO trace reads. Absent when the project left CORTAO out of its shaders.
@@ -1106,8 +1117,8 @@ impl VisibilityPipelineManager {
 				meshes_buffer,
 				lighting_data,
 				render_info: Default::default(),
-				sink_states: Vec::new(),
 			},
+			sink_states: Vec::new(),
 		}
 	}
 
@@ -1329,9 +1340,9 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::TextureReady(texture) => materials_changed |= self.adopt_texture(frame, texture),
 				VisibilityLoaderEvent::LightmapReady(lightmap) => {
-					let slots =
-						self.lightmaps
-							.adopt(&lightmap.id, lightmap.holder, &lightmap.instances, lightmap.pages.len());
+					let slots = self
+						.lightmaps
+						.adopt(&lightmap.id, lightmap.holder, &lightmap.instances, lightmap.pages.len());
 					match slots {
 						Some(slots) => {
 							for (&slot, page) in slots.iter().zip(lightmap.pages) {
@@ -1411,7 +1422,7 @@ impl VisibilityPipelineManager {
 		}
 		if self.environment.descriptors_dirty {
 			self.environment.descriptors_dirty = false;
-			for sink_state in &self.scene.sink_states {
+			for sink_state in &self.sink_states {
 				frame.write(
 					&self
 						.environment
@@ -1927,7 +1938,7 @@ impl VisibilityPipelineManager {
 	fn adopt_screen_queries(&mut self, frame: &ghi::implementation::Frame, sequence: usize, sinks: &[Sink]) {
 		let hits = &self.screen_query_hits;
 		if self.screen_queries.has_recorded(sequence) {
-			let sink_states = &self.scene.sink_states;
+			let sink_states = &self.sink_states;
 			self.screen_queries.complete(
 				sequence,
 				|sink| {
@@ -1947,7 +1958,7 @@ impl VisibilityPipelineManager {
 		if created {
 			let shown = sinks
 				.iter()
-				.filter(|sink| self.scene.sink_states.iter().any(|state| state.id == sink.index()))
+				.filter(|sink| self.sink_states.iter().any(|state| state.id == sink.index()))
 				.filter_map(Sink::camera)
 				.collect::<SmallVec<[Handle; 16]>>();
 			self.screen_queries.answer_unshown(&shown, |hit| {
@@ -2677,7 +2688,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let commands = sinks
 			.iter()
 			.filter_map(|sink| {
-				let state = self.scene.sink_states.iter().find(|state| state.id == sink.index())?;
+				let state = self.sink_states.iter().find(|state| state.id == sink.index())?;
 				Some((sink, &state.render_pass))
 			})
 			.enumerate()
@@ -2865,7 +2876,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			self.settings.instance_capacity.instances,
 		);
 		context.write(&self.environment.bound.descriptor_writes(render_pass.material_evaluation()));
-		self.scene.sink_states.push(SinkState {
+		self.sink_states.push(SinkState {
 			id: sink_id,
 			render_pass,
 		});
@@ -2981,7 +2992,7 @@ mod tests {
 	/// rejected past them with the value and the rule it breaks.
 	#[test]
 	fn gi_sizes_are_read_from_the_render_parameters_and_kept_in_range() {
-		use crate::application::Parameter;
+		use resource_management::parameters::Parameter;
 
 		let settings = VisibilityPipelineSettings::from_parameters(
 			&[

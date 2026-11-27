@@ -1,7 +1,7 @@
 //! Circular occluder ray-traced ambient occlusion (CORTAO) and its bent normal, evaluated at half resolution from the
 //! linear depth pyramid.
 //!
-//! It is one of the techniques [`super::ambient_occlusion`] runs; the shared denoise and upscale read what it writes.
+//! It is one of the techniques [`super`] runs; the shared denoise and upscale read what it writes.
 //! A prepass packs each pixel's depth and normal into one integer image with a mip chain, and the trace turns a few
 //! samples of it into circular occluders, looks up which of 16 hemisphere rays each one blocks, and counts the rays
 //! left open. Select it with `render.ambient-occlusion.technique`, and build it into a project's shaders with
@@ -15,16 +15,14 @@ use ghi::context::ContextCreate as _;
 use ghi::frame::Frame as _;
 use utils::Extent;
 
-use super::ambient_occlusion::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
-use super::min_depth_pyramid::{MinDepthPyramidPass, ScreenViewData, screen_view_data};
-use super::{ComputeStage, Pipelines};
+use super::super::min_depth_pyramid::{MinDepthPyramidPass, ScreenViewData, screen_view_data};
+use super::super::{ComputeStage, Pipelines};
+use super::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::lookup_textures::create_lookup_texture;
+use crate::rendering::pipelines::visibility::features::CORTAO_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink};
-
-/// The prepass and trace pipelines, named as [`Pipelines::request`] takes them.
-pub(in super::super) const CORTAO_PIPELINES: [&str; 2] = ["cortao-prepass", "cortao"];
 
 /// The hemisphere rays the trace counts, one bit each in a texel of the occluder table.
 const RAY_COUNT: usize = 16;
@@ -92,7 +90,7 @@ impl CortaoSettings {
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.built_in),
 			apply: |settings, read| {
-				super::keep_built_in(
+				super::super::keep_built_in(
 					read,
 					settings.built_in,
 					["CORTAO", "CORTAO"],
@@ -371,13 +369,13 @@ impl CortaoTables {
 
 /// The `CortaoPass` struct evaluates ambient occlusion and its bent normal by tracing hemisphere rays against circular
 /// occluders, as one of the techniques the ambient occlusion denoise reads.
-pub(super) struct CortaoPass {
+pub(in super::super) struct CortaoPass {
 	/// The set that holds the screen view constants and the depth pyramid, which the prepass rebuilds normals from.
 	screen_trace_descriptor_set: ghi::DescriptorSetHandle,
 	prepass_descriptor_set: ghi::DescriptorSetHandle,
 	trace_descriptor_set: ghi::DescriptorSetHandle,
 	/// The prepass and trace pipelines.
-	pub(super) pipelines: Pipelines<2>,
+	pub(in super::super) pipelines: Pipelines<2>,
 	parameters: ghi::BufferHandle<CortaoShaderParameters>,
 	/// Each pixel's depth with its normal in the low bits, and coarser levels that each keep one pixel in four.
 	packed: ghi::ImageHandle,
@@ -387,17 +385,17 @@ pub(super) struct CortaoPass {
 
 impl CortaoPass {
 	/// Creates the packed and normal images, and wires the two stages to write `targets`' raw occlusion and bent
-	/// normal, which [`super::ambient_occlusion::create_ambient_occlusion_targets`] creates.
+	/// normal, which [`super::create_ambient_occlusion_targets`] creates.
 	///
 	/// `min_depth_pyramid` must run first. Next, call [`Self::prepare`] each frame CORTAO is the selected technique.
-	pub(super) fn new(
+	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		min_depth_pyramid: &MinDepthPyramidPass,
 		targets: AmbientOcclusionTargets,
 		tables: CortaoTables,
 	) -> Self {
-		let parameters = context.build_buffer(super::frame_buffer("CORTAO Parameters"));
+		let parameters = context.build_buffer(super::super::frame_buffer("CORTAO Parameters"));
 		// The initial extent keeps every declared level valid before the first sink resize.
 		let packed = context.build_image(
 			ghi::image::Builder::new(ghi::Formats::U32, ghi::Uses::Storage | ghi::Uses::Image)
@@ -413,11 +411,11 @@ impl CortaoPass {
 		// A sample past a screen edge reads zero, the packed image's sky, which the trace culls like any sample outside
 		// its hemisphere. Integer texels are read unfiltered, from the level nearest the one a sample asks for.
 		let packed_sampler = context.build_sampler(
-			super::point_sampler()
+			super::super::point_sampler()
 				.addressing_mode(ghi::SamplerAddressingModes::Border { integer: true })
 				.max_lod((PACKED_MIP_COUNT - 1) as f32),
 		);
-		let point_sampler = context.build_sampler(super::point_sampler());
+		let point_sampler = context.build_sampler(super::super::point_sampler());
 
 		let prepass_descriptor_set =
 			set_layouts::create_set(context, set_layouts::CORTAO_PREPASS, "CORTAO Prepass Descriptor Set", |set| {
@@ -456,7 +454,7 @@ impl CortaoPass {
 
 	/// Uploads this frame's constants for `settings`, resizes the images to `sink`, and returns the two-stage
 	/// recording.
-	pub(super) fn prepare(
+	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
@@ -493,11 +491,11 @@ impl CortaoPass {
 /// The `CortaoStages` struct holds one frame's two CORTAO dispatches in order, so the visibility pass can record them
 /// before the shared denoise.
 #[derive(Clone, Copy)]
-pub(super) struct CortaoStages {
+pub(in super::super) struct CortaoStages {
 	/// Packs the depth pyramid's first level and the normals rebuilt from it; it reads only the pyramid.
-	pub(super) prepass: ComputeStage<2>,
+	pub(in super::super) prepass: ComputeStage<2>,
 	/// Evaluates occlusion and the bent normal from the packed image.
-	pub(super) trace: ComputeStage<1>,
+	pub(in super::super) trace: ComputeStage<1>,
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 
 use std::f32::consts::PI;
 
-use super::gesture::TriggerMapping;
+use super::mapping::TriggerMapping;
 use super::queue::Record;
 use super::{AnalogDefaults, Axis2, Axis3, DeadZone, Function, Invert, Types, Value};
 

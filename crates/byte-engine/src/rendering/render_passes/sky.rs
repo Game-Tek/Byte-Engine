@@ -114,8 +114,8 @@ impl AtmosphereSkyRenderPassSettings {
 /// the sky of every window, and the light it gives every scene, at once.
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives the sky,
-/// and set it with [`crate::rendering::Renderer::set_scene_background`], or with
-/// [`crate::application::graphics::setup_atmosphere_sky_render_pass`].
+/// and set it with `crate::rendering::Renderer::set_scene_background`, or with
+/// `crate::application::graphics::setup_atmosphere_sky_render_pass`.
 pub struct AtmosphereSky {
 	settings: AtmosphereSkyRenderPassSettings,
 	configuration: ConfigurationPort,
@@ -515,7 +515,7 @@ use crate::rendering::set_layout::CUBE_FACES;
 /// specular levels the visibility pipeline reads, one per roughness step of 1/7.
 const SKY_ENVIRONMENT_FACE_SIZE: u32 = 128;
 /// The specular cube's levels, and the radiance cube's, which the prefilter reads: as many as a baked environment has.
-const SKY_ENVIRONMENT_LEVELS: u32 = crate::rendering::pipelines::visibility::loader::IBL_SPECULAR_LEVEL_COUNT as u32;
+const SKY_ENVIRONMENT_LEVELS: u32 = resource_management::resources::image::IBL_PREFILTERED_SPECULAR_MIP_COUNT as u32;
 /// The face size of the irradiance cube, as the offline bake makes it.
 const SKY_ENVIRONMENT_IRRADIANCE_FACE_SIZE: u32 = 8;
 /// The Hammersley samples each specular texel takes, and each irradiance texel. The offline bake takes 1,024; filtered

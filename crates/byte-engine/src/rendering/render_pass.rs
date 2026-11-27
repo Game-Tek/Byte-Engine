@@ -5,12 +5,14 @@
 //! [render features and passes](/docs/develop/rendering/render-features). Construct resources through
 //! [`RenderPassBuilder`] so the renderer
 //! can track access policies and named render targets. Existing implementations
-//! live in [`crate::rendering::render_passes`].
+//! live in `crate::rendering::render_passes`.
 //! Replace the color flowing through the graph with
 //! [`RenderPassBuilder::create_main_render_target`]. The builder supplies an
 //! intermediate image or the sink's final target, a window's swapchain or a render image, without exposing graph
 //! position to the pass.
 
+// Copies one image into another, so the `main` chain flows past a pass that records nothing this frame.
+pub(crate) mod bypass;
 pub mod pixel_steps;
 pub mod simple_compute;
 pub mod simple_tile;
@@ -21,8 +23,8 @@ use smallvec::SmallVec;
 use crate::rendering::{
 	Sink,
 	debug_views::{DebugViewSettings, DebugViews, MAX_VIEWS_PER_PASS},
-	render_passes::blit::ImageBypassPass,
-	renderer::{Placement, RenderTargets},
+	render_pass::bypass::ImageBypassPass,
+	render_targets::{Placement, RenderTargets},
 };
 
 pub trait RenderPassFunction = Fn(&mut ghi::implementation::CommandBufferRecording);
@@ -46,80 +48,15 @@ pub fn allocate_render_command<'a>(
 	frame_allocator.alloc(command)
 }
 
-/// The `Adoption` struct holds what a simple pass builds from its published pipeline, such as its descriptor sets,
-/// and builds it again each time the pipeline is rebuilt.
-///
-/// A pass whose pipeline or adoption failed logs the failure once and stays idle until the pipeline is rebuilt.
-#[derive(Clone, Copy)]
-pub(crate) struct Adoption<T: Copy> {
-	/// The pipeline revision that `ready`, or the failure, belongs to.
-	revision: u64,
-	ready: Option<T>,
-	failed: bool,
-}
-
-impl<T: Copy> Default for Adoption<T> {
-	fn default() -> Self {
-		Self {
-			revision: 0,
-			ready: None,
-			failed: false,
-		}
-	}
-}
-
-impl<T: Copy> Adoption<T> {
-	/// Returns what `adopt` built from `pipeline`, calling it once the pipeline is published and again after each
-	/// rebuild. Returns `None` while the pipeline is pending, or when it or `adopt` failed. `label` names the pass in
-	/// the logged errors.
-	pub(crate) fn get(
-		&mut self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
-		pipeline: crate::rendering::PipelineRef,
-		label: &str,
-		adopt: impl FnOnce() -> Result<T, String>,
-	) -> Option<T> {
-		let revision = pipeline_manager.revision(pipeline);
-		if self.revision != revision {
-			*self = Self {
-				revision,
-				..Self::default()
-			};
-		}
-		if self.ready.is_some() || self.failed {
-			return self.ready;
-		}
-		match pipeline_manager.get(pipeline) {
-			crate::rendering::PipelineState::Pending => return None,
-			crate::rendering::PipelineState::Failed => {
-				log::error!(
-					"The pipeline of pass `{label}` is unavailable. The most likely cause is that its pipeline asset or shader dependency failed to bake or compile."
-				);
-				self.failed = true;
-				return None;
-			}
-			crate::rendering::PipelineState::Ready(_) => {}
-		}
-		match adopt() {
-			Ok(ready) => self.ready = Some(ready),
-			Err(error) => {
-				log::error!("Pass `{label}` could not adopt its pipeline: {error}");
-				self.failed = true;
-			}
-		}
-		self.ready
-	}
-}
-
 /// The `RenderFeature` trait holds what every sink's [`RenderPass`] of one registration shares, such as settings that
 /// arrive on a configuration port, a listener for submitted UI, or state the application drives, like the editor
 /// gizmo's.
 ///
-/// Register a feature with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::rendering::Renderer::add_pixel_step`] when its pass is a [`pixel_steps::PixelStep`]. The renderer owns the
+/// Register a feature with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::rendering::Renderer::add_pixel_step` when its pass is a [`pixel_steps::PixelStep`]. The renderer owns the
 /// feature, builds one pass per sink the registration reaches with [`Self::create_pass`], and lends the feature to that
 /// pass on every call, so state that exists once lives in one place. Reach it from application code with
-/// [`crate::rendering::Renderer::render_feature_mut`]. A pass with nothing to share uses a feature with no fields.
+/// `crate::rendering::Renderer::render_feature_mut`. A pass with nothing to share uses a feature with no fields.
 /// See [render features and passes](/docs/develop/rendering/render-features).
 pub trait RenderFeature: Sized + 'static {
 	/// The pass every sink the registration reaches gets, a [`RenderPass`] or a [`pixel_steps::PixelStep`].
@@ -269,11 +206,11 @@ pub enum SinkScope {
 	Windows,
 	/// The one window created with this handle, which must have no camera, such as a tool's own window that shows only
 	/// its interface.
-	Window(crate::core::factory::Handle),
+	Window(crate::core::handle::Handle),
 }
 
 /// The `RenderFeatureId` struct names one registration of the feature `F`, so application code can reach that
-/// feature's state with [`crate::rendering::Renderer::render_feature_mut`].
+/// feature's state with `crate::rendering::Renderer::render_feature_mut`.
 pub struct RenderFeatureId<F> {
 	pub(crate) index: usize,
 	feature: std::marker::PhantomData<fn() -> F>,
@@ -312,7 +249,7 @@ pub(crate) trait InstalledFeature {
 	fn update(&mut self);
 	/// Asks the feature and then every pass whether they need a frame, so each adopts its inputs.
 	fn needs_frame(&mut self) -> bool;
-	/// Returns the feature for [`crate::rendering::Renderer::render_feature_mut`] to downcast.
+	/// Returns the feature for `crate::rendering::Renderer::render_feature_mut` to downcast.
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
@@ -445,7 +382,7 @@ where
 /// scene pipeline records after opaque surfaces and before transparent ones, and which may also generate the
 /// environment the scene lights with.
 ///
-/// Register it with [`crate::rendering::Renderer::set_scene_background`]. The renderer builds one
+/// Register it with `crate::rendering::Renderer::set_scene_background`. The renderer builds one
 /// [`RenderFeature::Pass`] per sink and scene pipeline that calls [`RenderPassBuilder::create_scene_background`], with
 /// that scene pipeline's builder, where [`RenderPassBuilder::scene_background_targets`] names the targets to fill. It
 /// builds one [`Self::Environment`] per scene with [`Self::create_environment`]. Both borrow the one feature, so
@@ -506,7 +443,7 @@ pub struct EnvironmentMaps {
 /// The `SceneBackgroundFrame` struct lends one scene pipeline the scene background for one frame, so the pipeline
 /// prepares each sink's background and its scene's environment at the point of its own preparation it chooses.
 ///
-/// [`crate::rendering::PipelineManager::prepare`] receives it. Prepare a sink's background after everything that may
+/// `crate::rendering::PipelineManager::prepare` receives it. Prepare a sink's background after everything that may
 /// make the pipeline give up on the sink's frame, since the background may record one-time work, such as building its
 /// lookup tables, that a dropped command would lose; record it after opaque surfaces and before transparent ones.
 /// Prepare the environment once per frame, the same way, and record it before any work that reads it, such as global
@@ -744,7 +681,7 @@ pub struct RenderPassBuilder<'a> {
 	/// Where the sink's graph ends: the window's swapchain or the render image, which the terminal pass writes.
 	final_target: MainRenderTarget,
 	/// The step of the sink's frame this builder's pass records as.
-	node: crate::rendering::renderer::RenderNode,
+	node: crate::rendering::render_targets::RenderNode,
 	place: MainPlace,
 	final_output_written: bool,
 	/// Every render-target image this pass reads or writes, by index, so the renderer knows when each one is used.
@@ -779,7 +716,7 @@ impl<'a> RenderPassBuilder<'a> {
 		sink_id: usize,
 		final_target: MainRenderTarget,
 		pipeline_manager: crate::rendering::PipelineManagerClient,
-		node: crate::rendering::renderer::RenderNode,
+		node: crate::rendering::render_targets::RenderNode,
 		place: MainPlace,
 		debug_view_settings: DebugViewSettings,
 	) -> Self {
@@ -879,7 +816,7 @@ impl<'a> RenderPassBuilder<'a> {
 	///
 	/// Scene pipelines call this once per sink. When the application set a scene background, the renderer builds its
 	/// pass for this sink and scene pipeline with this builder, and lends it to
-	/// [`crate::rendering::PipelineManager::prepare`] through [`SceneBackgroundFrame::prepare_background`]. Record it
+	/// `crate::rendering::PipelineManager::prepare` through [`SceneBackgroundFrame::prepare_background`]. Record it
 	/// after opaque surfaces and before transparent ones.
 	pub fn create_scene_background(&mut self, targets: SceneBackgroundTargets) {
 		self.scene_background = Some(targets);

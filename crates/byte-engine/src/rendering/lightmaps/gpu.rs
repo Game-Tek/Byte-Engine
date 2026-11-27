@@ -18,10 +18,10 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::frame::Frame as _;
 use ghi::queue::{FrameRequest, Queue as _, QueueExecution as _};
 use resource_management::Reference;
+use resource_management::parameters::Parameter;
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
-	image::Image as ResourceImage, lightmap::LightmapInstance, material::Variant as ResourceVariant,
-	mesh::Mesh as ResourceMesh,
+	image::Image as ResourceImage, lightmap::LightmapInstance, material::Variant as ResourceVariant, mesh::Mesh as ResourceMesh,
 };
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
@@ -32,9 +32,8 @@ use super::atlas::{self, Atlas};
 use super::guides::{GuideGroups, group_texels};
 use super::scene::LevelScene;
 use super::texels::{LightmapTexel, NO_LIGHTMAP_TEXEL, TexelRaster, TexelSurface};
-use crate::application::Parameter;
 use crate::core::EntityHandle;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::rendering::loading::{Event, LoadError, LoadPipeline, Loader, LoaderLane, spawn};
 use crate::rendering::pipeline_compilation::{PipelineManager, PipelineState};
 use crate::rendering::pipelines::visibility::{
@@ -141,6 +140,7 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 			Parameter::new("ghi.features.mesh-shading", "false"),
 		]
 		.as_slice(),
+		true,
 	)?;
 	let mut render = device.create_context();
 	if !render.supports_ray_tracing() {
@@ -718,7 +718,7 @@ fn rasterize_page(layout: &BakeLayout, loaded: &LoadedScene, page: u32, settings
 }
 
 /// Returns the three rows of a transform's matrix, as an acceleration structure instance takes them.
-fn model_rows(transform: &crate::gameplay::Transform) -> [[f32; 4]; 3] {
+fn model_rows(transform: &crate::space::Transform) -> [[f32; 4]; 3] {
 	crate::rendering::pipelines::visibility::acceleration_structures::instance_transform(transform.get_matrix().into())
 }
 
@@ -1195,11 +1195,7 @@ impl Bake {
 				samples,
 				..LightmapBakeParameters::default()
 			};
-			self.run_frame(
-				render,
-				parameters,
-				FrameWork::Dilate { pipeline, extent },
-			);
+			self.run_frame(render, parameters, FrameWork::Dilate { pipeline, extent });
 		}
 		// SAFETY: `run_frame` waited for the GPU after the last dilation, so no submitted command uses the buffer.
 		#[allow(unsafe_code)]

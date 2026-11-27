@@ -19,7 +19,6 @@ use super::layout::{
 };
 use super::loader::CoveragePipelines;
 use super::lod::MeshLods;
-use super::render_pass::VisibilityRenderPass;
 use super::renderables::Renderables;
 use super::residency::ResidencySlot;
 use super::shader_data::{
@@ -28,10 +27,10 @@ use super::shader_data::{
 };
 use super::shadow_selection::{LightShadow, sun_cascade_view};
 use super::skinning::SkinningDispatch;
-use crate::core::factory::Handle;
-use crate::gameplay::transform::Transform;
+use crate::core::handle::Handle;
 use crate::rendering::lights::Lights;
 use crate::rendering::renderable::mesh::MeshKey;
+use crate::space::transform::Transform;
 use crate::space::{Orientable as _, Positionable as _};
 
 /// The `Instance` struct identifies one dense shader mesh a raster phase lists.
@@ -194,11 +193,6 @@ impl InstanceCapacity {
 	}
 }
 
-pub struct SinkState {
-	pub(crate) id: usize,
-	pub(crate) render_pass: VisibilityRenderPass,
-}
-
 /// The `VisibilityScene` struct owns everything the renderer retains between frames for one visibility world.
 pub struct VisibilityScene {
 	pub(crate) render_entities: StableVec<RenderEntity>,
@@ -220,7 +214,6 @@ pub struct VisibilityScene {
 	pub(crate) meshes_buffer: ghi::BufferHandle<[ShaderMesh]>,
 	pub(crate) lighting_data: ghi::BufferHandle<LightingData>,
 	pub(crate) render_info: RenderInfo,
-	pub(crate) sink_states: Vec<SinkState>,
 }
 
 impl VisibilityScene {

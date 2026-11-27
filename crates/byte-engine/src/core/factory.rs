@@ -17,10 +17,6 @@ pub struct Factory<T: Clone + Send + Sync + 'static> {
 	observation: Option<(MessageObserver, ObservedType)>,
 }
 
-// ALLOW: The counter stays process-wide for now: entity handles from every world share one identity space, and no single
-// owner creates every factory and message-backed component yet. Moving it into that owner is listed in todo.md.
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
 /// The `Creator` trait provides fluent creation through an owning API boundary.
 ///
 /// Use [`Self::create`] for the first representation of an entity, then chain
@@ -42,8 +38,8 @@ pub trait Creator<T> {
 
 /// The `Creation` struct keeps one stable handle while an owner creates multiple entity representations.
 ///
-/// Chain [`Self::with`] to publish another representation, then convert the
-/// result into [`Handle`] when another API needs the entity identity.
+/// Chain [`Self::with`] to publish another representation, then call [`Self::handle`] when another API needs the
+/// entity identity.
 pub struct Creation<'creator, C: ?Sized> {
 	creator: &'creator C,
 	handle: Handle,
@@ -62,12 +58,6 @@ impl<C: ?Sized> Creation<'_, C> {
 	/// Returns the stable handle shared by every representation in this chain.
 	pub fn handle(&self) -> Handle {
 		self.handle
-	}
-}
-
-impl<C: ?Sized> From<Creation<'_, C>> for Handle {
-	fn from(creation: Creation<'_, C>) -> Self {
-		creation.handle
 	}
 }
 
@@ -191,57 +181,26 @@ impl<T: Clone> TargetedMessage for CreateMessage<T> {
 	}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-/// The `Handle` struct identifies one creation stream entry across consuming
-/// systems.
-///
-/// Get one from [`Factory::create`], then use [`Factory::derive`] to share its identity across representations.
-/// Allocation terminates the process if the nonzero 32-bit identity space is exhausted.
-#[repr(transparent)]
-pub struct Handle(std::num::NonZeroU32);
-
-const _: () = assert!(size_of::<Option<Handle>>() == size_of::<u32>());
-
-impl Handle {
-	/// Allocates an identity shared by factory creations and message-backed components.
-	pub(crate) fn new() -> Self {
-		// Identity exhaustion is terminal: issuing another identity could reuse a live entity's ID.
-		let id = std::num::NonZeroU32::new(COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
-			.unwrap_or_else(|| Self::exhausted());
-		Self(id)
+// A scope hands out factories over its routes. The accessor lives with the factory so the bus stays below it.
+impl MessageScope {
+	/// Acquires the canonical creation factory for `T` in this scope.
+	///
+	/// The factory registers `CreateMessage<T>` only when this method is first
+	/// called, so application-defined types require no startup declaration.
+	pub fn factory<T>(&self) -> Factory<T>
+	where
+		T: Clone + Send + Sync + 'static,
+	{
+		Factory::from_channel(self.channel())
 	}
+}
 
-	/// Allocates `count` consecutive identities and returns the first, so each of the others is the first plus its
-	/// offset. `count` must be at least one.
-	pub(crate) fn run(count: u32) -> Self {
-		debug_assert!(count > 0, "A handle run must hold at least one handle.");
-		let previous = COUNTER.fetch_add(count, Ordering::Relaxed);
-		// The run's last identity, `previous + count`, must fit, or it would wrap onto identities already handed out.
-		if previous.checked_add(count).is_none() {
-			Self::exhausted();
-		}
-		Self::from_id(previous + 1)
-	}
-
-	/// Stops the process when no unique identity remains.
-	#[cold]
-	fn exhausted() -> ! {
-		eprintln!("Factory identity allocation failed. The process exhausted its 32-bit identities. Restart the application.");
-		std::process::abort();
-	}
-
-	/// Returns the process-local numeric identity used by inspection and diagnostics.
-	pub fn id(self) -> u32 {
-		self.0.get()
-	}
-
-	/// Restores an identity supplied by a trusted engine protocol adapter.
-	pub(crate) fn from_id(id: u32) -> Self {
-		Self(
-			std::num::NonZeroU32::new(id).expect(
-				"Entity identity is invalid. Zero is reserved for absent entities. Use an identity returned by a factory.",
-			),
-		)
+impl<T> Creator<T> for MessageScope
+where
+	T: Clone + Send + Sync + 'static,
+{
+	fn publish(&self, handle: Handle, value: T) {
+		self.factory::<T>().derive(handle, value);
 	}
 }
 
@@ -300,12 +259,12 @@ mod tests {
 	}
 }
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use crate::core::{
 	channel::{Channel as _, DefaultChannel},
+	handle::Handle,
 	listener::DefaultListener,
 	message::Message,
+	message_bus::MessageScope,
 	message_observer::{MessageObserver, ObservedType},
 	targeted_message::TargetedMessage,
 };

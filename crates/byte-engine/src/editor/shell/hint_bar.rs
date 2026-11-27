@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use super::{CORNER, MARGIN, SQUIRCLE, Shell, TEXT, TOOLBAR_MUTED, panel, raised, solid};
 use crate::editor::bindings::{self, Binding, Held, Situation};
-use crate::ui::layout::context::{Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Sizing, flow};
+use crate::ui::{Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// How long an action left partway, a gizmo held still or a modifier held without a second key, waits before the bar

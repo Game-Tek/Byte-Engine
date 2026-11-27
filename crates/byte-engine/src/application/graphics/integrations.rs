@@ -13,16 +13,18 @@ use std::{
 #[cfg(feature = "dmx")]
 use artnet_protocol::{ArtCommand, ArtTalkToMe, Output, Poll};
 #[cfg(feature = "dmx")]
+use resource_management::parameters::{Parameter, Parameters as _};
+#[cfg(feature = "dmx")]
 use utils::RGBA;
 
 #[cfg(feature = "dmx")]
 use super::GraphicsApplication;
-use crate::input;
 #[cfg(feature = "dmx")]
-use crate::{
-	application::{Events, Parameter, parameters::Parameters as _, thread::Thread},
-	core::listener::{DefaultListener, Listener as _},
+use crate::core::{
+	listener::{DefaultListener, Listener as _},
+	thread::{Events, Thread},
 };
+use crate::input;
 
 /// Starts an Art-Net worker that publishes received [`RGBA`] values as DMX
 /// output.
@@ -110,7 +112,7 @@ impl crate::core::message::Message for ghi::window::Event {}
 pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 	collector: &mut input::InputCollector<A>,
 	event: ghi::window::Events,
-	window: Option<crate::core::factory::Handle>,
+	window: Option<crate::core::handle::Handle>,
 ) -> bool {
 	let seat = input::SeatHandle::stub();
 	if let Some((device, trigger, value)) = translate(collector, event) {

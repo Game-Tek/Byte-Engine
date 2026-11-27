@@ -8,7 +8,7 @@ use std::{
 
 use utils::r#async::FusedFuture;
 
-use crate::ui::layout::engine::UiPoll;
+use super::UiPoll;
 
 /// The `WaitFuture` struct lets a mounted UI component pause until a deadline.
 ///

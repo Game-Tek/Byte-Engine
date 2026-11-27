@@ -8,8 +8,6 @@
 
 use std::fmt::Write as _;
 
-use smallvec::SmallVec;
-
 use super::*;
 use crate::ui::{
 	components::{
@@ -19,7 +17,7 @@ use crate::ui::{
 		path::{FillRule, Path},
 	},
 	flow::{FlowFunction, FlowInput, FlowOutput},
-	layout::{Position, Sizing},
+	geometry::{Position, Sizing},
 	style::{Color, ConcreteLayer, LayerKind},
 };
 
@@ -115,87 +113,6 @@ pub trait Setup<K>: for<'s> FnOnce(Properties<'s, K>) -> Properties<'s, K> {}
 
 impl<K, F: for<'s> FnOnce(Properties<'s, K>) -> Properties<'s, K>> Setup<K> for F {}
 
-/// The `Spares` struct keeps the heap buffers of removed elements so the next elements reuse them instead of
-/// allocating.
-///
-/// A screen that closes and opens again, such as a menu or a leaderboard, then builds its elements without
-/// allocating. The retained tree fills one as it removes elements, and the render lists keep their own for the
-/// entries they drop.
-#[derive(Default)]
-pub(crate) struct Spares {
-	/// Emptied text contents.
-	strings: Vec<String>,
-	/// Emptied style layer lists that outgrew their inline storage.
-	layers: Vec<SmallVec<[ConcreteLayer; 1]>>,
-	/// Emptied curve and path segment lists.
-	segments: Vec<Vec<CurveSegment>>,
-}
-
-impl Spares {
-	/// Returns an empty string, reusing spare storage when there is some.
-	pub(crate) fn string(&mut self) -> String {
-		self.strings.pop().unwrap_or_default()
-	}
-
-	/// Formats `content` into a string that reuses spare storage when there is some.
-	pub(crate) fn format(&mut self, content: impl std::fmt::Display) -> String {
-		let mut string = self.string();
-		// Writing to a string fails only when `content`'s own formatting fails, which leaves what it wrote.
-		let _ = write!(string, "{content}");
-		string
-	}
-
-	/// Returns an empty segment list, reusing spare storage when there is some.
-	pub(crate) fn segments(&mut self) -> Vec<CurveSegment> {
-		self.segments.pop().unwrap_or_default()
-	}
-
-	/// Moves `layers` into spare storage when its inline storage cannot hold `count` layers, keeping the layers it
-	/// holds, so filling it up to `count` does not allocate.
-	pub(crate) fn fit_layers(&mut self, layers: &mut SmallVec<[ConcreteLayer; 1]>, count: usize) {
-		if count > layers.inline_size()
-			&& !layers.spilled()
-			&& let Some(mut spare) = self.layers.pop()
-		{
-			spare.extend(layers.drain(..));
-			*layers = spare;
-		}
-	}
-
-	pub(crate) fn keep_string(&mut self, mut string: String) {
-		if string.capacity() > 0 {
-			string.clear();
-			self.strings.push(string);
-		}
-	}
-
-	pub(crate) fn keep_segments(&mut self, mut segments: Vec<CurveSegment>) {
-		if segments.capacity() > 0 {
-			segments.clear();
-			self.segments.push(segments);
-		}
-	}
-
-	/// Keeps a layer list only when it outgrew its inline storage; an inline list owns no heap buffer.
-	pub(crate) fn keep_layers(&mut self, mut layers: SmallVec<[ConcreteLayer; 1]>) {
-		if layers.spilled() {
-			layers.clear();
-			self.layers.push(layers);
-		}
-	}
-
-	/// Takes the heap buffers of an element the tree is removing.
-	pub(crate) fn recycle(&mut self, element: &mut IdedElement) {
-		self.keep_layers(std::mem::take(&mut element.style.layers));
-		match &mut element.primitive {
-			Primitives::Text(text) => self.keep_string(std::mem::take(&mut text.content)),
-			Primitives::Curve(curve) => self.keep_segments(std::mem::take(&mut curve.path.segments)),
-			Primitives::Path(path) => self.keep_segments(std::mem::take(&mut path.path.segments)),
-			Primitives::Container(_) | Primitives::Image(_) => {}
-		}
-	}
-}
-
 /// Lends `element` to setup as the properties of a `K` element, or returns `None` when it is of another kind.
 pub(super) fn properties<'a, K: ElementKind>(
 	element: &'a mut IdedElement,
@@ -214,41 +131,6 @@ pub(super) fn properties<'a, K: ElementKind>(
 		transform,
 		opacity,
 		spares,
-	})
-}
-
-/// Returns a future that declares the element `slot` names. Its first poll creates the element with `create` when the
-/// tree does not hold it yet, then runs `setup` on it in place, and resolves to the element's context.
-pub(super) fn declare<C: 'static, K: ElementKind>(
-	slot: ElementSlot<'_, C>,
-	create: impl FnOnce(u64, &mut Spares) -> Primitives,
-	setup: impl Setup<K>,
-) -> impl Future<Output = EvaluationContext<C>> {
-	let EvaluationContext { parent, path, owner, .. } = *slot.parent;
-	let id = crate::ui::layout::context::slot_path(path, slot.key);
-	direct(move |poll: &mut UiPoll<C>| {
-		if let Some((element, spares)) = poll.tree.add_element(parent, path, id, create) {
-			let _ = setup(properties(element, spares).expect("a new element has its declared kind"));
-		}
-		EvaluationContext::new(id, Some(id), id.get(), owner)
-	})
-}
-
-/// Returns a future that edits element `id` with `setup` on its first poll. The tree compares the element before and
-/// after the whole edit, so writing values it already has changes nothing.
-pub(super) fn update<C: 'static, K: ElementKind>(id: Id, setup: impl Setup<K>) -> impl Future<Output = ()> {
-	direct(move |poll: &mut UiPoll<C>| {
-		let updated = poll
-			.tree
-			.update_element(id, |element, spares| properties(element, spares).map(setup).is_some());
-		match updated {
-			Some(true) => {}
-			Some(false) => log::error!(
-				"A UI element update was skipped because the element is of another kind. The most likely cause is calling an `update_*` method that does not match the element the context declared."
-			),
-			// A component awaited from outside a removed element keeps running and may still edit its elements.
-			None => log::debug!("A UI element update was skipped because the element was removed."),
-		}
 	})
 }
 

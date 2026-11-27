@@ -4,7 +4,7 @@
 )]
 use std::sync::Arc;
 
-use crate::ui::layout::Sizing;
+use crate::ui::geometry::Sizing;
 
 /// The `ImageSource` enum names where an image's texels come from, so the UI can show both bitmaps the application
 /// holds and pictures the GPU draws, such as a [`crate::rendering::RenderImage`].

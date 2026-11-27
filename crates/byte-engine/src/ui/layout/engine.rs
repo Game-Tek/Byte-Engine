@@ -173,20 +173,24 @@ mod evaluation_context;
 mod futures;
 #[cfg(test)]
 mod invalidation_tests;
+mod poll;
 pub(super) mod properties;
+pub mod reactive;
 mod runtime;
+pub mod timer;
 
 use animations::tick_animations;
-pub use animations::{AnimationFrame, AnimationHandle, AnimationWait};
-pub(super) use clipping::first_layer_feather;
+pub use animations::{AnimationHandle, AnimationWait};
 use clipping::*;
 use commands::UiCommand;
 use commands::apply;
 pub use evaluation_context::*;
 pub use futures::*;
-use properties::Spares;
+use poll::*;
 pub use properties::{ElementKind, Properties, Setup};
 pub use runtime::*;
+
+use super::retained_tree::Spares;
 
 impl Default for Engine<()> {
 	fn default() -> Self {
@@ -313,7 +317,7 @@ impl<C: 'static> Engine<C> {
 	/// animation handle reaches its target in the next frame it moves; callbacks still run, so components need no
 	/// change.
 	///
-	/// Pass [`GraphicsApplication::motion`](crate::application::graphics::GraphicsApplication::motion) each frame
+	/// Pass `GraphicsApplication::motion` each frame
 	/// before [`Self::evaluate`], as you pass its layout size. See [Reduced motion](/docs/reference/gui#reduced-motion).
 	pub fn set_motion(&mut self, motion: crate::accessibility::MotionPreference) {
 		self.core.runtime.motion = motion;
@@ -322,7 +326,7 @@ impl<C: 'static> Engine<C> {
 	/// Sets the factor every text's font size is multiplied by, from the player's preference, so text reads larger
 	/// without the rest of the UI growing. A new scale measures and draws every text again in the next evaluation.
 	///
-	/// Pass [`GraphicsApplication::text_scale`](crate::application::graphics::GraphicsApplication::text_scale) each
+	/// Pass `GraphicsApplication::text_scale` each
 	/// frame before [`Self::evaluate`], as you pass its layout size. See [Text scale](/docs/reference/gui#text-scale).
 	pub fn set_text_scale(&mut self, text_scale: f32) {
 		if self.text_scale != text_scale {
@@ -1274,7 +1278,7 @@ impl<C: 'static> Engine<C> {
 
 	/// Presses a held key again for the focused element, as a platform key repeat does, without letting it go first.
 	///
-	/// Its [`on_key`](crate::ui::layout::context::ElementContext::on_key) future resolves once per repeat. See
+	/// Its [`on_key`](crate::ui::ContainerContext::on_key) future resolves once per repeat. See
 	/// [Key repeat](/docs/reference/input#key-repeat).
 	pub fn repeat_key(&mut self, key: Key) {
 		debug_assert!(
@@ -1786,13 +1790,9 @@ mod tests {
 
 	use super::*;
 	use crate::ui::{
-		Anchor, Depth, Position,
+		Anchor, ContainerContext, Context, Depth, ElementContext, Geometry, Position, Sizing,
 		components::curve::CurveSegment,
 		flow::{self, Location3},
-		layout::{
-			Geometry, Sizing,
-			context::{ContainerContext, Context, ElementContext},
-		},
 		primitive::TextEdit,
 		style::{ConcreteLayer, ConcreteStyle, EdgeFeather},
 	};
@@ -4532,13 +4532,13 @@ use smallvec::SmallVec;
 use utils::{RGBA, StableVec, StableVecHandle, r#async::FusedFuture, sync::Mutex};
 
 use super::{
-	ClipMask, ElementGeometry, Geometry, IdedElement, LayoutElement, LayoutExtent, RenderCurveElement, RenderElement,
-	RenderImageElement, RenderPathElement, RenderPlacement, RenderTextElement,
-	context::{Context, ElementContext, ElementKey, ElementSlot, slot_path},
+	ClipMask, ElementGeometry, ElementKey, Geometry, IdedElement, LayoutElement, LayoutExtent, RenderCurveElement,
+	RenderElement, RenderImageElement, RenderPathElement, RenderPlacement, RenderTextElement,
 	element::Id,
 	flow::{Location, Location3, Size},
 	layout_elements,
 	retained_tree::{ROOT_PATH, RetainedTree, TreeRevisions},
+	slot_path,
 	snapshot::Snapshot,
 	visual_transform::Affine2,
 };
@@ -4548,7 +4548,7 @@ use crate::ui::{
 	components::{curve::Curve, image::Image},
 	drag::{Drag, DragCapture, DragDrop},
 	font::TextSystem,
-	intersection::{HitCurve, MouseClickAcceleration},
+	layout::intersection::{HitCurve, MouseClickAcceleration},
 	point::normalized_to_layout,
 	primitive::{Events, Key, Primitives, TextEdit},
 	style::{Color, ConcreteStyle, EdgeFeather, LayerKind},

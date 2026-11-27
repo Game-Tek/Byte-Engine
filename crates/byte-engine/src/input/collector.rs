@@ -6,35 +6,16 @@
 //! every sink has pulled past it.
 
 use std::alloc::{Allocator, Global};
-use std::num::NonZeroU32;
 
 use log::warn;
 
 use super::device::DeviceClassHandle;
-use super::gesture::TriggerMapping;
+use super::mapping::TriggerMapping;
 use super::queue::Queue;
+use super::queue::SinkHandle;
 use super::registry::Registry;
 use super::trigger::{TriggerDescription, TriggerReference};
 use super::{ActionBindingDescription, AnalogDefaults, DeadZone, DeviceHandle, InputValue, SeatHandle, TriggerHandle, Value};
-
-/// The `SinkHandle` struct identifies one sink pulling from a collector.
-///
-/// Take one per sink from [`InputCollector::add_sink`] and give it to that
-/// sink's [`InputSink`](super::InputSink). The order sinks pull in decides
-/// their priority.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SinkHandle(NonZeroU32);
-
-impl SinkHandle {
-	/// Wraps a sink's index; the niche keeps a record's optional owner at four bytes.
-	pub(super) fn new(index: u32) -> Self {
-		Self(NonZeroU32::new(index + 1).expect("Sink handle space is exhausted."))
-	}
-
-	pub(super) fn index(self) -> usize {
-		self.0.get() as usize - 1
-	}
-}
 
 /// The `SourceEvent` struct provides a serializable control sample for remote input replay.
 ///
@@ -180,7 +161,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		device: DeviceHandle,
 		reference: TriggerReference,
 		value: Value,
-		window: Option<crate::core::factory::Handle>,
+		window: Option<crate::core::handle::Handle>,
 	) {
 		self.push(seat, device, reference, value, window, false);
 	}
@@ -194,7 +175,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		seat: SeatHandle,
 		device: DeviceHandle,
 		reference: TriggerReference,
-		window: Option<crate::core::factory::Handle>,
+		window: Option<crate::core::handle::Handle>,
 	) {
 		self.push(seat, device, reference, Value::Bool(true), window, true);
 	}
@@ -206,7 +187,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		device: DeviceHandle,
 		reference: TriggerReference,
 		value: Value,
-		window: Option<crate::core::factory::Handle>,
+		window: Option<crate::core::handle::Handle>,
 		repeat: bool,
 	) {
 		let Some((trigger_index, trigger)) = self.registry.resolve(&reference) else {

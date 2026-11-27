@@ -2675,6 +2675,7 @@ mod tests {
 }
 
 mod batches;
+mod pair_batches;
 mod split;
 
 use std::{
@@ -2690,7 +2691,8 @@ use std::{
 	thread::yield_now,
 };
 
-pub use batches::{BatchOwned, Claim, PairBatches};
+pub use batches::BatchOwned;
+pub use pair_batches::{Claim, PairBatches};
 pub use split::{AlleyId, LaneCells, LaneOwned, LaneRanges, Owned, RangeOwned, SplitByRange};
 
 use crate::core::threadpool::LanePool;

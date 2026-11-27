@@ -138,8 +138,8 @@ impl SmaaPass {
 
 /// The `Smaa` struct registers subpixel morphological antialiasing, which every sink runs as its own [`SmaaPass`].
 ///
-/// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_smaa_render_pass`].
+/// Register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::application::graphics::setup_smaa_render_pass`.
 pub struct Smaa;
 
 impl RenderFeature for Smaa {

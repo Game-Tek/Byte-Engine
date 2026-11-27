@@ -187,7 +187,7 @@ impl PipelineManagerClient {
 	/// format the pipeline lists.
 	///
 	/// Use it for a pass that draws onto an image whose format is known only when its sink is built, such as the
-	/// target [`crate::rendering::RenderPassBuilder::draw_over_main`] returns. Equal requests return the same
+	/// target `crate::rendering::RenderPassBuilder::draw_over_main` returns. Equal requests return the same
 	/// [`PipelineRef`] and compile once.
 	pub(crate) fn request_pipeline_for_target(&self, id: &str, target: ghi::Formats) -> PipelineRef {
 		self.request(PipelineRequestKind::Resource {
@@ -290,7 +290,7 @@ impl PipelineManagerClient {
 	/// Returns the descriptor set layouts a published pipeline's shaders declare, or `None` while it is unavailable.
 	///
 	/// A pipeline of several stages reports each layout once, with the bindings any stage reaches marked as used. Next,
-	/// create the pipeline's sets with [`crate::rendering::set_layout::create_sets`].
+	/// create the pipeline's sets with `crate::rendering::set_layout::create_sets`.
 	pub fn sets(&self, pipeline: PipelineRef) -> Option<Arc<[SetLayout]>> {
 		self.shared.entries.read().get(&pipeline).and_then(|entry| entry.sets.clone())
 	}

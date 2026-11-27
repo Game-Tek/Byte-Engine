@@ -16,11 +16,8 @@ use std::{
 
 use smallvec::SmallVec;
 
-use super::{
-	client::LoaderClient,
-	loader::{BufferRegion, ImageUpload, Loader, NativeImageUpload, StagedUpload, UploadRequest},
-};
-use crate::rendering::resource_loading::{StagingLease, UploadStagingArena};
+use super::loader::{BufferRegion, ImageUpload, NativeImageUpload, StagedUpload, UploadRequest};
+use super::upload_staging::{StagingLease, UploadStagingArena};
 
 /// The `LoadError` struct reports why one resource could not be made resident.
 #[derive(Debug)]
@@ -35,7 +32,7 @@ impl std::fmt::Display for LoadError {
 /// The `Priority` enum ranks a request, so lanes start the loads that keep something from drawing before the loads
 /// that only refine it.
 ///
-/// [`LoadPipeline::priority`] ranks every request, including the dependencies a lane requests. See [`spawn`] for how
+/// [`LoadPipeline::priority`] ranks every request, including the dependencies a lane requests. See `spawn` for how
 /// lanes split between the two ranks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
@@ -55,7 +52,7 @@ pub enum Priority {
 /// The returned future is deliberately not `Send`: resource reads are driven by a per-thread runtime, so a
 /// lane's future never migrates between threads once it starts.
 ///
-/// Next, pass the implementation to [`spawn`] with the lane split its [`Priority`] ranks need.
+/// Next, pass the implementation to `spawn` with the lane split its [`Priority`] ranks need.
 pub trait LoadPipeline: Send + Sync + 'static {
 	/// Stable logical identity used to coalesce duplicate requests.
 	type Key: Clone + Eq + Hash + Send + 'static;
@@ -102,7 +99,7 @@ pub(super) struct Submission<P: LoadPipeline + ?Sized> {
 /// The `Queues` struct is the sending side of one pipeline's request queues, so the client and every lane submit
 /// through the same path.
 ///
-/// [`spawn`] creates it with its [`Inbox`]. The [`LoaderClient`] submits the render thread's requests through it, and
+/// `spawn` creates it with its [`Inbox`]. The `LoaderClient` submits the render thread's requests through it, and
 /// [`LoaderLane::request`] submits dependencies.
 pub(super) struct Queues<P: LoadPipeline + ?Sized> {
 	needed: kanal::AsyncSender<Submission<P>>,
@@ -112,7 +109,7 @@ pub(super) struct Queues<P: LoadPipeline + ?Sized> {
 	doorbell: kanal::AsyncSender<()>,
 }
 
-/// The `Inbox` struct is the receiving side of one pipeline's request queues, which [`spawn`] hands out to lanes.
+/// The `Inbox` struct is the receiving side of one pipeline's request queues, which `spawn` hands out to lanes.
 pub(super) struct Inbox<P: LoadPipeline + ?Sized> {
 	pub(super) needed: kanal::AsyncReceiver<Submission<P>>,
 	pub(super) background: kanal::AsyncReceiver<Submission<P>>,
@@ -174,11 +171,11 @@ impl<P: LoadPipeline + ?Sized> Clone for Queues<P> {
 	}
 }
 
-/// The `LoaderLane` struct is one sequential worker that prepares uploads for the [`Loader`].
+/// The `LoaderLane` struct is one sequential worker that prepares uploads for the [`Loader`](super::loader::Loader).
 ///
 /// Run each lane on its own async task on the loading thread. Lanes compete for the same request queues, so lane
 /// count is how many resources read and decode at once. A needed lane takes only [`Priority::Needed`] requests. A
-/// general lane takes those first and [`Priority::Background`] requests when no needed one waits; see [`spawn`]. The
+/// general lane takes those first and [`Priority::Background`] requests when no needed one waits; see `spawn`. The
 /// GPU work of every lane goes through the one loader.
 pub struct LoaderLane<P: LoadPipeline + ?Sized> {
 	pipeline: Arc<P>,
@@ -222,7 +219,7 @@ impl<P: LoadPipeline> LoaderLane<P> {
 	/// Creates images from staged mips, copies staged bytes into render buffers, and waits until the loader
 	/// finished every copy.
 	///
-	/// Every buffer destination is a handle from [`Loader::import_buffer`]. Write only ranges no frame reads yet.
+	/// Every buffer destination is a handle from [`Loader::import_buffer`](super::loader::Loader::import_buffer). Write only ranges no frame reads yet.
 	/// The loader returns `staging` to the arena once the copies finished. The images come back detached, in upload
 	/// order, ready for the render thread to intern.
 	pub async fn upload<const N: usize>(
@@ -335,54 +332,25 @@ impl<P: LoadPipeline> LoaderLane<P> {
 	}
 }
 
-/// Creates the single client and lane pool for one rendering pipeline.
+/// Creates the `lane_count` lanes of one pipeline around the loader's staging arena, upload stream, and busy-lane
+/// count, giving the last `background_lane_count` of them the background queue and the doorbell.
 ///
-/// `lane_count` lanes load at once. The last `background_lane_count` of them are general lanes, which take
-/// [`Priority::Needed`] requests first and [`Priority::Background`] requests when no needed one waits. The others are
-/// needed lanes, which take needed requests only. So a needed request never queues behind a background one and can
-/// use every lane that isn't already loading background work, while at most `background_lane_count` background loads
-/// run at once. With one lane, that lane is a general lane. A pipeline that ranks every request needed can pass 1,
-/// because every lane then takes every request. `queue_capacity` bounds the results that wait for [`LoaderClient::poll`]; while it is full, lanes
-/// wait to send theirs.
-///
-/// Keep the client on the render thread and move every lane to a task on the loading thread, where
-/// [`Loader::run`] runs too.
-///
-/// # Panics
-///
-/// Panics when `lane_count` is zero, or when `background_lane_count` leaves no general lane or, with more than one
-/// lane, no needed lane.
-pub fn spawn<P: LoadPipeline>(
-	loader: &Loader,
-	pipeline: P,
-	lane_count: usize,
-	background_lane_count: usize,
-	queue_capacity: usize,
-) -> (LoaderClient<P>, Vec<LoaderLane<P>>) {
-	spawn_lanes(
-		&loader.batcher.staging,
-		&loader.uploads,
-		&loader.batcher.busy_lanes,
-		pipeline,
-		lane_count,
-		background_lane_count,
-		queue_capacity,
-	)
-}
-
-/// Creates the client and lanes of [`spawn`] around the loader's staging arena, upload stream, and busy-lane count.
-///
-/// Checks the lane split, creates the request queues and the result queue, and gives the last
-/// `background_lane_count` lanes the background queue and the doorbell.
-fn spawn_lanes<P: LoadPipeline>(
+/// The client side of `spawn` creates `queues`, `inbox`, and `results`, so lanes and client share them.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "Each argument is one shared half of the couple's queues or loader state."
+)]
+pub(super) fn spawn_lanes<P: LoadPipeline>(
 	staging: &Arc<UploadStagingArena>,
 	uploads: &kanal::AsyncSender<UploadRequest>,
 	busy_lanes: &Arc<AtomicUsize>,
 	pipeline: P,
 	lane_count: usize,
 	background_lane_count: usize,
-	queue_capacity: usize,
-) -> (LoaderClient<P>, Vec<LoaderLane<P>>) {
+	queues: &Queues<P>,
+	inbox: Inbox<P>,
+	results: kanal::AsyncSender<(P::Key, Result<P::Resident, LoadError>)>,
+) -> Vec<LoaderLane<P>> {
 	assert!(
 		lane_count > 0,
 		"A loader lane pool was created without lanes. The most likely cause is a lane count of zero. Pass a `lane_count` of at least 1 to `spawn`."
@@ -397,10 +365,8 @@ fn spawn_lanes<P: LoadPipeline>(
 
 	let pipeline = Arc::new(pipeline);
 	let registry = Arc::new(Mutex::new(HashSet::new()));
-	let (queues, inbox) = Queues::<P>::new();
-	let (result_sender, result_receiver) = kanal::bounded_async(queue_capacity);
 
-	let lanes = (0..lane_count)
+	(0..lane_count)
 		.map(|index| LoaderLane {
 			pipeline: pipeline.clone(),
 			staging: staging.clone(),
@@ -410,11 +376,9 @@ fn spawn_lanes<P: LoadPipeline>(
 			dependencies: queues.clone(),
 			needed: inbox.needed.clone(),
 			general: (index >= needed_lane_count).then(|| (inbox.background.clone(), inbox.doorbell.clone())),
-			results: result_sender.clone(),
+			results: results.clone(),
 		})
-		.collect();
-
-	(LoaderClient::new(queues, result_receiver), lanes)
+		.collect()
 }
 
 #[cfg(test)]
@@ -422,7 +386,10 @@ mod tests {
 	use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 	use super::*;
-	use crate::{core::async_runtime::yield_now, rendering::loading::Event};
+	use crate::{
+		core::async_runtime::yield_now,
+		rendering::loading::{Event, LoaderClient},
+	};
 
 	/// How many runtime turns the helpers give the lanes. Every test step needs only a few.
 	const TURNS: usize = 256;
@@ -483,15 +450,20 @@ mod tests {
 		// The lanes never stage bytes. Leaking the buffer keeps it alive for as long as any lane holds the arena.
 		let (staging, _worker) = UploadStagingArena::new_for_test(Box::leak(Box::new([0u8; 64])));
 		let (uploads, _) = kanal::unbounded_async();
-		spawn_lanes(
+		let (queues, inbox) = Queues::<GatedPipeline>::new();
+		let (results, result_receiver) = kanal::bounded_async(64);
+		let lanes = spawn_lanes(
 			&staging,
 			&uploads,
 			&Arc::new(AtomicUsize::new(0)),
 			pipeline,
 			lane_count,
 			background_lane_count,
-			64,
-		)
+			&queues,
+			inbox,
+			results,
+		);
+		(LoaderClient::new(queues, result_receiver), lanes)
 	}
 
 	/// Runs one test on a single-threaded runtime, the way the loading thread runs lanes.

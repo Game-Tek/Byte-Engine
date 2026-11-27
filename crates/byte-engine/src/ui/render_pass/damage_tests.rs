@@ -9,7 +9,7 @@ use crate::rendering::{
 	shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at},
 };
 use crate::ui::components::image::ImageSource;
-use crate::ui::{Size, flow::Location3, layout::Geometry, style::LayerKind};
+use crate::ui::{Size, flow::Location3, geometry::Geometry, style::LayerKind};
 
 const UI_COMPOSITE_BESL: &str = include_str!("../../../assets/rendering/ui/composite.besl");
 const UI_LAYER_COMPOSITE_BESL: &str = include_str!("../../../assets/rendering/ui/layer-composite.besl");

@@ -17,7 +17,7 @@ use std::{
 
 use utils::r#async::FusedFuture;
 
-use crate::ui::layout::engine::UiPoll;
+use super::UiPoll;
 
 /// The `Source` trait lets a UI component wait for a value that changes outside it.
 ///

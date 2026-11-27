@@ -1,8 +1,3 @@
-use resource_management::asset::handler::implementations::besl::ProgramTransform;
-
-use crate::application::parameters::Parameters;
-use crate::rendering::pipelines::visibility::VisibilityFeatures;
-
 // Keeping the shared helpers in portable BESL makes their VM tests exercise the
 // same implementation that every graphics backend lowers for production use.
 const COMMON_SHADER_SOURCE: &str = r#"
@@ -148,51 +143,6 @@ pub fn common_shader_module() -> [besl::parser::Node<'static>; 2] {
 	]
 }
 
-/// The `CommonShaderGenerator` struct prepares standalone shaders, such as the engine's render passes, for baking.
-///
-/// Install it on the standalone BESL handler. It gives every shader the common helper module and removes the code of
-/// the visibility features the project leaves out; see [`VisibilityFeatures`]. It parses the common module once when it
-/// is created, so repeated shader builds only clone the owned syntax tree.
-#[derive(Clone)]
-pub struct CommonShaderGenerator {
-	module: [besl::parser::Node<'static>; 2],
-	features: VisibilityFeatures,
-}
-
-impl CommonShaderGenerator {
-	/// Creates the generator for a project whose `render` parameters, such as `app.parameters().scope("render")`,
-	/// select the features it builds in; see [`VisibilityFeatures::from_parameters`].
-	///
-	/// Next, install it with [`AssetManager::set_program_transform`](resource_management::asset::manager::AssetManager::set_program_transform).
-	pub fn new(parameters: impl Parameters) -> Self {
-		Self::with_features(VisibilityFeatures::from_parameters(parameters))
-	}
-
-	/// Creates the generator for a project that builds in `features`.
-	pub fn with_features(features: VisibilityFeatures) -> Self {
-		Self {
-			module: common_shader_module(),
-			features,
-		}
-	}
-}
-
-impl ProgramTransform for CommonShaderGenerator {
-	fn identity(&self) -> u64 {
-		self.features.generator_identity()
-	}
-
-	fn transform<'a>(&self, mut root: besl::parser::Node<'a>) -> besl::parser::Node<'a> {
-		// A feature's code sits in `main`; helpers it alone calls drop out because backends emit only what `main` reaches.
-		if let Some(besl::parser::Nodes::Function { statements, .. }) = root.get_mut("main").map(|main| main.node_mut()) {
-			self.features.remove_left_out_code(statements);
-		}
-		root.add(self.module.to_vec());
-
-		root
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use besl::vm::Value;
@@ -247,7 +197,7 @@ mod tests {
 		for leave_out in left_out {
 			let mut features = all;
 			leave_out(&mut features);
-			let generator = super::CommonShaderGenerator::with_features(features);
+			let generator = crate::rendering::pipelines::visibility::CommonShaderGenerator::with_features(features);
 
 			for shader in &shaders {
 				let source = crate::rendering::shader_vm_test::asset_source(&format!("visibility/{shader}"));

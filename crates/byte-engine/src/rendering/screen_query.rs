@@ -3,7 +3,7 @@
 //! The rules a query and its answer follow are specified under
 //! [Screen scene queries](/docs/reference/rendering#screen-scene-queries).
 
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 
 /// The `ScreenSceneQuery` struct asks which entity a camera shows at one pixel, so tools and games can pick what the
 /// pointer is over, such as an editor selecting the mesh under a click.

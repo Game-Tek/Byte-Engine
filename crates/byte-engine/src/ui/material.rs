@@ -80,7 +80,7 @@ const UI_SURFACE_INPUTS: [&str; 2] = ["base_color", "opacity"];
 ///
 /// Install it for the `UI` domain with
 /// [`AssetManager::set_program_generator`](resource_management::asset::AssetManager::set_program_generator), as
-/// [`configure_default_baking`](crate::application::graphics::defaults::configure_default_baking) does. The UI render
+/// `configure_default_baking` does. The UI render
 /// pass then requests each material's shader as the fragment stage of the UI material pipeline.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UiShaderGenerator;
@@ -323,7 +323,7 @@ fn material_layout(
 /// The `UiMaterialLoader` struct reads the UI materials elements paint with on the loading thread, so the render
 /// thread never waits for a `.bema` to bake or load.
 ///
-/// [`setup_ui_render_pass`](crate::application::graphics::setup_ui_render_pass) spawns it once per application, on the
+/// `setup_ui_render_pass` spawns it once per application, on the
 /// same loader lanes as the scene's materials; every UI render pass reads it through [`UiMaterials`].
 pub(crate) struct UiMaterialLoader {
 	pub(crate) resources: crate::core::EntityHandle<resource_management::ResourceManager>,
@@ -370,7 +370,7 @@ pub(crate) enum UiMaterialRead {
 /// The `UiMaterials` struct is the render thread's view of the application's UI material loader, which every UI
 /// render pass shares, so a material is read once however many windows paint with it.
 ///
-/// [`GraphicsApplication`](crate::application::graphics::GraphicsApplication) makes it with the first UI render pass;
+/// `GraphicsApplication` makes it with the first UI render pass;
 /// clones share the same reads. [`Self::none`] reads nothing, for a pass that paints no materials.
 #[derive(Clone)]
 pub struct UiMaterials(Option<std::rc::Rc<std::cell::RefCell<UiMaterialCatalog>>>);

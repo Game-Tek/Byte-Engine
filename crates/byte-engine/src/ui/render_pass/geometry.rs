@@ -390,19 +390,6 @@ pub(super) fn build_ui_primitives_uncached<'a>(
 	build_ui_primitives(draw_list, viewport, arena, primitives, None, masks, paints, None, None, None)
 }
 
-/// Pixel bounds of an element for damage tests: its layout origin scaled, its pixel size, and a margin.
-#[inline]
-pub(super) fn element_bounds(position: [f32; 2], pixel_size: [f32; 2], sx: f32, sy: f32, margin: f32) -> [f32; 4] {
-	let x0 = position[0] * sx;
-	let y0 = position[1] * sy;
-	[
-		x0 - margin,
-		y0 - margin,
-		x0 + pixel_size[0] + margin,
-		y0 + pixel_size[1] + margin,
-	]
-}
-
 /// Trims pixel `bounds` to a layout-unit `clip`, snapped to whole pixels like every rectangle.
 fn clipped_bounds(bounds: [f32; 4], clip: Option<DrawClip>, sx: f32, sy: f32) -> [f32; 4] {
 	clip.map_or(bounds, |clip| {

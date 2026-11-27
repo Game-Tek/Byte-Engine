@@ -40,7 +40,7 @@ input_handle! {
 /// The `SetDeviceOutput` struct sets a value an application sends to a device, such as a controller's rumble or
 /// light color, so feedback reaches the player through the controller in their hands.
 ///
-/// Send it on the [`GraphicsApplication::messages`](crate::application::graphics::GraphicsApplication::messages)
+/// Send it on the `GraphicsApplication::messages`
 /// channel with a device from
 /// [`InputCollector::devices_by_class_name`](crate::input::InputCollector::devices_by_class_name). The device keeps
 /// the value until it's set again, and the last value set in a tick wins. Output names follow trigger names, such

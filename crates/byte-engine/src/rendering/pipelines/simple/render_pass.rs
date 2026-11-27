@@ -14,16 +14,28 @@ use crate::{
 	core::Entity,
 	rendering::{
 		SetLayout, Sink,
-		pipelines::simple::pipeline_manager::InstanceBatch,
-		pipelines::simple::{CameraShaderData, PipelineManager},
+		pipelines::simple::{
+			CameraShaderData,
+			resource_manager::{SIMPLE_INDEX_CAPACITY, SIMPLE_VERTEX_CAPACITY},
+		},
 		render_pass::RenderPassFunction,
 		set_layout::ENGINE_MODULES,
 	},
 };
 
+/// The `InstanceBatch` struct is one indexed draw over consecutive instance slots that share a mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstanceBatch {
+	pub(crate) base_index: usize,
+	pub(crate) base_vertex: usize,
+	pub(crate) instance_count: usize,
+	pub(crate) index_count: usize,
+	pub(crate) base_instance: usize,
+}
+
 /// The `RenderPass` struct keeps one sink's simple-pipeline draw state.
 ///
-/// [`PipelineManager`] creates one in `create_sink` and prepares it every frame the sink renders.
+/// The simple `PipelineManager` creates one in `create_sink` and prepares it every frame the sink renders.
 pub struct RenderPass {
 	pub(super) index: usize,
 	descriptor_set: ghi::DescriptorSetHandle,
@@ -81,23 +93,19 @@ impl RenderPass {
 		&'a self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
-		sm: &PipelineManager,
+		camera_data_buffer: ghi::BufferHandle<[CameraShaderData; 8]>,
+		vertex_buffer: ghi::BufferHandle<[[f32; 3]; SIMPLE_VERTEX_CAPACITY]>,
+		index_buffer: ghi::BufferHandle<[u16; SIMPLE_INDEX_CAPACITY]>,
 		pipeline: ghi::PipelineHandle,
 		instance_batches: &'a [InstanceBatch],
 		background: Option<crate::rendering::RenderPassReturn<'a>>,
 	) -> impl RenderPassFunction + 'a {
 		// The simple model has no transparent surfaces, so its background is drawn after every surface.
-		let camera_data_buffer = sm.camera_data_buffer;
-
 		let camera_data_buffer = frame.map(camera_data_buffer);
 
 		camera_data_buffer[sink.index()] = CameraShaderData {
 			vp: sink.view_projection().into(),
 		};
-
-		let vertex_buffer = sm.vertex_positions_buffer;
-
-		let index_buffer = sm.indices_buffer;
 
 		let descriptor_set = self.descriptor_set;
 

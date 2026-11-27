@@ -3,7 +3,7 @@ mod outline;
 pub(crate) use outline::path_outline;
 
 use super::curve::CurvePath;
-use crate::ui::layout::Sizing;
+use crate::ui::geometry::Sizing;
 
 /// How a point's winding number decides whether it lies inside a [`Path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

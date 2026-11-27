@@ -17,9 +17,9 @@ use super::layout::{
 	local_shadow_map_resolution,
 };
 use super::virtual_shadows::DirectionalShadowTechnique;
-use crate::gameplay::Transform;
 use crate::rendering::lights::{ConeLight, Lights, LocalEmission, PointLight};
 use crate::rendering::{Sink, View};
+use crate::space::Transform;
 use crate::space::{Orientable as _, Positionable as _};
 
 /// The minimum distance from a local light covered by an automatic shadow view.

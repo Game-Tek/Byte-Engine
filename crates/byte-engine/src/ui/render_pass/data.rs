@@ -1322,7 +1322,7 @@ pub(super) enum UiStep {
 
 /// The `UiPrimitives` struct carries one frame's primitives in painter order and the steps that draw them.
 ///
-/// The primitive records live in the storage the caller passed to [`build_ui_primitives`], so the render pass can keep
+/// The primitive records live in the storage the caller passed to `build_ui_primitives`, so the render pass can keep
 /// them across frames without another copy. The steps and images live in the frame arena.
 #[derive(Debug)]
 pub(super) struct UiPrimitives<'a> {
@@ -1950,6 +1950,19 @@ fn push_draw_motion(
 ) -> u32 {
 	motions.push(UiDrawMotion::between(previous, placement));
 	motions.len() as u32
+}
+
+/// Pixel bounds of an element for damage tests: its layout origin scaled, its pixel size, and a margin.
+#[inline]
+pub(super) fn element_bounds(position: [f32; 2], pixel_size: [f32; 2], sx: f32, sy: f32, margin: f32) -> [f32; 4] {
+	let x0 = position[0] * sx;
+	let y0 = position[1] * sy;
+	[
+		x0 - margin,
+		y0 - margin,
+		x0 + pixel_size[0] + margin,
+		y0 + pixel_size[1] + margin,
+	]
 }
 
 /// Moves unrotated pixel bounds to where an element's turn draws them, for damage tests.

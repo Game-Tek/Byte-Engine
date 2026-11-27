@@ -7,8 +7,8 @@ use math::{AffineMatrix, Orientation, Quaternion, Vector};
 use resource_management::resources::ModelSpace;
 use utils::Extent;
 
+use super::builders::frame_buffer;
 use super::geometry::GeometryHandles;
-use super::render_pass::frame_buffer;
 use crate::rendering::PipelineManagerClient;
 use crate::rendering::pipelines::visibility::set_layouts;
 

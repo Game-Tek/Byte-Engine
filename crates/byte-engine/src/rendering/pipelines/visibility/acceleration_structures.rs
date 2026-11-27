@@ -21,7 +21,7 @@ use utils::hash::HashMap;
 
 use super::geometry::{GeometryHandles, MeshData};
 use super::set_layouts;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::rendering::renderable::mesh::MeshKey;
 
 /// The triangles of bottom-level builds one frame records. Meshes past it wait for later frames, but a frame always
@@ -268,7 +268,7 @@ impl SceneAccelerationStructures {
 		let flat_triangle_indices = geometry.flat_triangle_indices?;
 		let top_level = context.create_top_level_acceleration_structure(Some("Scene Top Level"), instances);
 		let geometry_records =
-			context.build_buffer(super::render_pass::frame_buffer("Ray Tracing Geometry Records").length(instances as usize));
+			context.build_buffer(super::builders::frame_buffer("Ray Tracing Geometry Records").length(instances as usize));
 		let descriptor_set = set_layouts::create_set(context, set_layouts::RAY_TRACED_SCENE, "Ray-Traced Scene", |set| {
 			[
 				ghi::DescriptorWrite::acceleration_structure(set.set(), set.slot("scene_structure"), top_level),

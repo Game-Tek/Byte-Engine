@@ -23,7 +23,7 @@
 //! transfer layout your renderer needs. Keep GPU placement inside the loader
 //! integration and publish only values whose transfers have completed. Wire the
 //! resulting manager during application startup as shown by
-//! [`crate::application::graphics::setup_simple_render_pipeline`].
+//! `crate::application::graphics::setup_simple_render_pipeline`.
 
 #![expect(
 	clippy::disallowed_types,
@@ -48,9 +48,9 @@ use crate::{
 	core::EntityHandle,
 	rendering::{
 		loading::{BufferRegion, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, spawn},
+		loading::{StagingLease, UploadStagingArena},
 		mesh::generator::{GeneratedIndexError, MeshGenerator, validate_triangle_indices},
 		renderable::mesh::{MeshKey, MeshSource},
-		resource_loading::{StagingLease, UploadStagingArena},
 	},
 };
 

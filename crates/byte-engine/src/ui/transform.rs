@@ -1,4 +1,4 @@
-use super::{Location3, Size, UiPoint, layout::Geometry};
+use super::{Location3, Size, UiPoint, geometry::Geometry};
 
 /// The `Transform` struct supports visual placement, scaling, and rotation after layout.
 ///

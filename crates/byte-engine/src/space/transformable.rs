@@ -1,7 +1,7 @@
 use math::{Orientation, Point, Scale};
 
 use crate::{
-	gameplay::Transform,
+	space::Transform,
 	space::{Orientable, Positionable, Scalable},
 };
 

@@ -10,11 +10,11 @@
 use serde::Deserialize as _;
 use serde_json::Value;
 
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::editor::fly::Fly;
-use crate::gameplay::Transform;
 use crate::inspector::Spawned;
 use crate::math::{Point, Scale, Vector, orientation_from_direction};
+use crate::space::Transform;
 
 /// The share of the window's width and height left around the gym's panel, on each side.
 const MARGIN: f32 = 0.1;

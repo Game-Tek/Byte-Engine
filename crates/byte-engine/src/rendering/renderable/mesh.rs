@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use maths_rs::Vec3f;
 
-use crate::rendering::mesh::generator::{BoxMeshGenerator, MeshGenerator, SphereMeshGenerator};
+use crate::rendering::mesh::generator::{BoxMeshGenerator, CapsuleMeshGenerator, MeshGenerator, SphereMeshGenerator};
 
 /// The `RenderableMesh` struct carries geometry source data from gameplay to rendering.
 #[derive(Clone)]
@@ -78,6 +78,24 @@ pub enum MeshSource {
 	// each keep it in long-lived maps. A numeric key cannot replace the string, since debug builds bake from it on demand.
 	Resource(Arc<str>),
 	Generated(Box<dyn MeshGenerator>),
+}
+
+impl From<BoxMeshGenerator> for MeshSource {
+	fn from(value: BoxMeshGenerator) -> Self {
+		MeshSource::Generated(Box::new(value))
+	}
+}
+
+impl From<SphereMeshGenerator> for MeshSource {
+	fn from(value: SphereMeshGenerator) -> Self {
+		MeshSource::Generated(Box::new(value))
+	}
+}
+
+impl From<CapsuleMeshGenerator> for MeshSource {
+	fn from(value: CapsuleMeshGenerator) -> Self {
+		MeshSource::Generated(Box::new(value))
+	}
 }
 
 /// The `MeshKey` enum identifies one geometry source independently of renderer storage or scene instances.

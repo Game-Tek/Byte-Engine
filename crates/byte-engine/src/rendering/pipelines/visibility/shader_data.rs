@@ -434,6 +434,46 @@ const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, history_v
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_numerator) == 72);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_denominator_offset) == 76);
 
+/// The `MaterialEvaluationPushConstant` struct mirrors the push constant of the material evaluation shaders, which
+/// `shader_generator.rs` declares: what one dispatch shades and which lighting and debug views it uses.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct MaterialEvaluationPushConstant {
+	evaluation_index: u32,
+	ambient_occlusion: u32,
+	ssgi: u32,
+	indirect_diffuse: u32,
+	/// The pool slot the first shown debug view writes.
+	debug_view_first_slot: u32,
+	/// The shader's `bool` members, one bit per view of `MATERIAL_DEBUG_VIEWS`.
+	debug_views: u8,
+	_padding: [u8; 3],
+}
+
+impl MaterialEvaluationPushConstant {
+	/// Describes one evaluation dispatch: its slot, which of ambient occlusion, SSGI, and indirect diffuse it reads,
+	/// and the debug views it shows from the pool slot `debug_view_first_slot` on.
+	pub(crate) fn new(
+		evaluation_index: u32,
+		[ambient_occlusion, ssgi, indirect_diffuse]: [u32; 3],
+		debug_view_first_slot: u32,
+		debug_views: u8,
+	) -> Self {
+		Self {
+			evaluation_index,
+			ambient_occlusion,
+			ssgi,
+			indirect_diffuse,
+			debug_view_first_slot,
+			debug_views,
+			_padding: [0; 3],
+		}
+	}
+}
+
+/// The size of the push constant every material evaluation pipeline declares.
+pub(crate) const MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE: u32 = size_of::<MaterialEvaluationPushConstant>() as u32;
+
 #[cfg(test)]
 mod tests {
 	use super::*;

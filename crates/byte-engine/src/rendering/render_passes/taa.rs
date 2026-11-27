@@ -3,7 +3,7 @@
 //!
 //! [`TaaPass`] asks its sink for [jitter](crate::rendering::Sink::with_jitter), which makes the visibility pipeline
 //! write the `Velocity` and `Reactive` targets the pass reads. Install it with
-//! [`crate::application::graphics::setup_taa_render_pass`] in place of SMAA. See the temporal antialiasing design note.
+//! `crate::application::graphics::setup_taa_render_pass` in place of SMAA. See the temporal antialiasing design note.
 //!
 //! The pass blends with one [`TemporalTechnique`]: the engine's own resolve shader, or a vendor temporal upscaler, such
 //! as MetalFX. Both can render the scene below the window's resolution and upscale it; see the
@@ -47,7 +47,7 @@ impl TemporalTechnique {
 
 /// The `TaaPassSettings` struct defines how strongly the history weighs against each new frame.
 ///
-/// Pass it to [`crate::application::graphics::setup_taa_render_pass`]. The `render.taa.` parameters change it at
+/// Pass it to `crate::application::graphics::setup_taa_render_pass`. The `render.taa.` parameters change it at
 /// runtime.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaaPassSettings {
@@ -170,7 +170,7 @@ impl TaaPassSettings {
 /// antialiasing of every window at once.
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for `render.taa.`, and register it with
-/// [`crate::rendering::Renderer::add_render_pass`], or with [`crate::application::graphics::setup_taa_render_pass`].
+/// `crate::rendering::Renderer::add_render_pass`, or with `crate::application::graphics::setup_taa_render_pass`.
 pub struct Taa {
 	settings: TaaPassSettings,
 	configuration: ConfigurationPort,

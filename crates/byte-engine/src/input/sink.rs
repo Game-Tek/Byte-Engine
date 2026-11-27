@@ -12,15 +12,16 @@ use std::borrow::Cow;
 
 use log::warn;
 
-use super::collector::{InputCollector, SinkHandle};
-use super::gesture::{self, Mode, TriggerMapping};
+use super::gesture::{self, Mode};
+use super::mapping::TriggerMapping;
 use super::{
 	Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Binding, Bindings, DeviceHandle, SeatHandle,
 	TickPolicy, Types, Value,
 };
+use super::{collector::InputCollector, queue::SinkHandle};
 use crate::core::channel::{Channel as _, DefaultChannel};
-use crate::core::factory::{CreateMessage, Handle};
 use crate::core::listener::{DefaultListener, Listener};
+use crate::core::{factory::CreateMessage, handle::Handle};
 
 /// The `ResolvedAction` struct lets a sink's consumer decide whether to capture an action.
 ///

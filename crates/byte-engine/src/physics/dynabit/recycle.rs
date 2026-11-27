@@ -15,7 +15,7 @@ use math::{Orientation, Point, UnitVector, Vector};
 use utils::hash::HashMap;
 
 use crate::{
-	core::factory::Handle,
+	core::handle::Handle,
 	physics::dynabit::{
 		body::{PhysicsBody, half_turn_squared},
 		contact::{Contact, Side},

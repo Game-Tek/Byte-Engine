@@ -23,11 +23,12 @@ use resource_management::{
 
 use super::DefaultInspector;
 use crate::{
-	core::{EntityHandle, factory::Handle, message_bus::MessageScope},
+	core::{EntityHandle, handle::Handle, message_bus::MessageScope},
 	gameplay::{
-		Spawner, Transform,
+		Spawner,
 		level::{Loaded, Placement},
 	},
+	space::Transform,
 };
 
 /// The `Spawned` struct is a level [`DefaultInspector::spawn_level_in`] spawned, kept so a tool can trace the

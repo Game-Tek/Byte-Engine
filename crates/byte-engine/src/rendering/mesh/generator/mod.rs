@@ -60,7 +60,7 @@ pub trait MeshGenerator: Send + Sync {
 
 	/// Copies this generator into a new single-owner box.
 	///
-	/// [`MeshSource`](crate::rendering::renderable::mesh::MeshSource) uses this to stay
+	/// `MeshSource` uses this to stay
 	/// cloneable, because message channels hand each listener its own copy.
 	fn clone_box(&self) -> Box<dyn MeshGenerator>;
 }

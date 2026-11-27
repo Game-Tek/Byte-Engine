@@ -23,7 +23,6 @@
 )]
 
 use byte_engine::{
-	application::Time,
 	core::{
 		alley::Alley,
 		channel::{Channel as _, DefaultChannel},
@@ -32,9 +31,10 @@ use byte_engine::{
 		message::DeleteMessage,
 		message_bus::{MessageBus, MessageBusConfig},
 	},
-	gameplay::transform::{Transform, TransformationUpdate},
 	physics::{Body, BodyTypes, Constraint, ConvexHull, DynabitWorld, LocalSpace, RayQuery, Shapes, build_convex_hull},
+	space::transform::{Transform, TransformationUpdate},
 	time::MediaTime,
+	time::Time,
 };
 use divan::{Bencher, counter::ItemsCount};
 use math::{Point, Vector};

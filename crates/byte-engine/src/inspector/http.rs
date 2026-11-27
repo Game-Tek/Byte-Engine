@@ -15,17 +15,17 @@ use oxhttp::{
 	ListeningServer, Server,
 	model::{Body, Method, Request, Response, StatusCode},
 };
+use resource_management::parameters::Parameters;
 use serde::{Deserialize, Serialize};
 
-use crate::application::parameters::Parameters;
 use crate::{
-	application::LoopWaker,
 	configuration::ConfigurationValue,
-	core::{EntityHandle, factory::Handle},
+	core::{EntityHandle, handle::Handle, waker::LoopWaker},
 	inspector::{
-		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotCapture,
-		ScreenshotError, ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
+		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotError,
+		ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
 	},
+	rendering::renderer::ScreenshotCapture,
 };
 
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,11 +46,11 @@ const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `POST /messages` accepts message types registered through
 /// [`DefaultInspector::register_message`]. To move an entity, send a JSON object with
 /// `type: "TransformationUpdate"`, its numeric `target` handle, and the complete
-/// reflected [`Transform`](crate::gameplay::Transform) payload. To remove an
+/// reflected [`Transform`](crate::space::Transform) payload. To remove an
 /// entity, send `type: "Delete"` or `type: "Destroy"` with its target and a
 /// reflected unit payload represented by JSON `null`.
 /// To drive a named action created through
-/// [`GraphicsApplication::world`](crate::application::graphics::GraphicsApplication::world),
+/// `GraphicsApplication::world`,
 /// resolve its target with `GET /entities?name=<action>` and send `type:
 /// "TriggerAction"` with a reflected [`Value`](crate::input::Value).
 ///
@@ -911,25 +911,28 @@ mod tests {
 	};
 
 	use math::Point;
+	use resource_management::parameters::Parameter;
 
 	use super::HttpInspectorServer;
+	use crate::rendering::renderer::ScreenshotCapture;
 	use crate::{
-		application::{Events, Parameter},
 		configuration::Configuration,
 		core::{
 			Creator as _, EntityHandle,
 			channel::{Channel as _, DefaultChannel},
-			factory::Handle,
+			handle::Handle,
 			listener::{DefaultListener, Listener as _},
 			message::DeleteMessage,
 			message_bus::MessageBus,
+			thread::Events,
 		},
-		gameplay::{Name, Transform, TransformationUpdate},
+		gameplay::Name,
 		inspector::{
-			DESTROY_MESSAGE_TYPE, DefaultInspector, ScreenshotCapture, ScreenshotError, ScreenshotFormat, ScreenshotSelection,
-			Screenshots, TRANSFORMATION_UPDATE_MESSAGE_TYPE, screenshot::ScreenshotBroker,
+			DESTROY_MESSAGE_TYPE, DefaultInspector, ScreenshotError, ScreenshotFormat, ScreenshotSelection, Screenshots,
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE, screenshot::ScreenshotBroker,
 		},
 		metrics::{MetricKind, Metrics, TickClock},
+		space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector with live future-only control and transform listeners.
@@ -1046,7 +1049,7 @@ mod tests {
 			Arc::new(Metrics::new()),
 		));
 		// TEMPORARY PATCH: the entity query lists only entities with a transform; see `DefaultInspector::entities`.
-		let entity: Handle = messages.create("crate".to_string()).with(Transform::identity()).into();
+		let entity: Handle = messages.create("crate".to_string()).with(Transform::identity()).handle();
 		let generic_messages = messages.channel::<Option<u32>>();
 		let _generic_listener = generic_messages.listener();
 		generic_messages.send(Some(7));

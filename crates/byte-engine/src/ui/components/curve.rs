@@ -1,6 +1,6 @@
 use std::alloc::Allocator;
 
-use crate::ui::layout::Sizing;
+use crate::ui::geometry::Sizing;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurvePoint {

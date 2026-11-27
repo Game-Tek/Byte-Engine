@@ -19,15 +19,13 @@ use ghi::{
 	context::{Context as _, ContextCreate as _},
 	io::{ResourceIoContext as _, ResourceIoQueue as _, ResourceIoTicket as _},
 };
+use resource_management::parameters::Parameters;
 use smallvec::SmallVec;
 use utils::Extent;
 
-use crate::{
-	application::parameters::Parameters,
-	rendering::{
-		GraphicsDevice,
-		resource_loading::{StagingLease, UploadStagingArena, UploadStagingWorker},
-	},
+use crate::rendering::{
+	GraphicsDevice,
+	loading::{StagingLease, UploadStagingArena, UploadStagingWorker},
 };
 
 /// How long a batch collects uploads before the loader submits it, unless staging runs out first.

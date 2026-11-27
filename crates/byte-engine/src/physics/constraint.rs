@@ -2,7 +2,7 @@ use std::{f32::consts::PI, ops::RangeInclusive};
 
 use math::{Point, Radians, UnitVector};
 
-use crate::{core::factory::Handle, physics::LocalSpace};
+use crate::{core::handle::Handle, physics::LocalSpace};
 
 /// The `Constraint` struct describes a limit on how two physics bodies may move relative to each other, such as a rod
 /// between them or a joint that connects them.

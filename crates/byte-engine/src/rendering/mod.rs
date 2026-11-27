@@ -2,7 +2,7 @@
 //!
 //! [`renderer::Renderer`] owns GHI resources and executes [`RenderPass`] values
 //! for each [`Sink`]. Applications normally configure it through the setup
-//! functions in [`crate::application::graphics`]. Implement
+//! functions in `crate::application::graphics`. Implement
 //! [`pipeline_manager::PipelineManager`] for scene rendering strategies and
 //! [`RenderPass`] for sink-local post-processing.
 //!
@@ -46,8 +46,11 @@ pub mod pipeline_manager;
 mod pose;
 mod resource;
 pub mod screen_query;
+// What passes build from published pipelines, rebuilt with them.
+pub mod adoption;
 pub mod set_layout;
 
+pub(crate) mod render_targets;
 pub mod renderer;
 
 pub mod debug_views;
@@ -92,8 +95,9 @@ pub use render_pass::{
 	EnvironmentMaps, MainRenderTarget, PassHints, ReadFromResult, RenderFeature, RenderFeatureId, RenderPass,
 	RenderPassBuilder, RenderPassReturn, RenderPassState, RenderToResult, SceneBackground, SceneBackgroundFrame, SinkScope,
 };
+pub use render_targets::{Placement, RenderTargets, TargetId, TargetSet};
 pub use renderable::{mesh::RenderableMesh, terrain::RenderableTerrain};
-pub use renderer::{RenderTargets, Renderer, TargetId, TargetSet};
+pub use renderer::Renderer;
 pub use resource::{Query, Resource};
 pub use scene::SceneId;
 pub use screen_query::{ScreenSceneHit, ScreenSceneQuery};

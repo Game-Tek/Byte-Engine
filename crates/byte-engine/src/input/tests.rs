@@ -11,7 +11,8 @@ use utils::RGBA;
 use crate::{
 	core::{
 		channel::DefaultChannel,
-		factory::{Factory, Handle},
+		factory::Factory,
+		handle::Handle,
 		listener::{DefaultListener, Listener as _},
 	},
 	input::{

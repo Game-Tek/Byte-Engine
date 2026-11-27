@@ -7,11 +7,9 @@
 //! [`VisibilityRenderPass::prepare`] turns the frame's [`RenderInfo`] into one ordered recording, timing each stage
 //! with the sink's [`StageCounters`] so the inspector reports where the pass's GPU time goes.
 
+mod ambient_occlusion;
 mod backdrop;
 mod fog_light;
-mod ambient_occlusion;
-mod cortao;
-mod gtao;
 mod light_clusters;
 mod materials;
 mod min_depth_pyramid;
@@ -32,45 +30,8 @@ mod visibility;
 use ghi::context::{Context as _, ContextCreate as _};
 use utils::Extent;
 
-/// Returns the builder of a storage buffer the CPU writes every frame, one copy per frame in flight, such as a pass's
-/// parameters.
-pub(super) fn frame_buffer(name: &str) -> ghi::buffer::Builder<'_> {
-	ghi::buffer::Builder::new(ghi::Uses::Storage)
-		.name(name)
-		.host_access(ghi::HostAccess::Write)
-		.copies(ghi::Copies::PerFrame)
-}
-
-/// Returns the builder of a storage buffer of `length` elements that only the GPU reads and writes, which starts
-/// zeroed.
-pub(super) fn device_buffer(name: &str, length: u32) -> ghi::buffer::Builder<'_> {
-	ghi::buffer::Builder::new(ghi::Uses::Storage)
-		.name(name)
-		.length(length as usize)
-}
-
-/// Returns the builder of a buffer each frame copies GPU results into, one copy per frame in flight, so the CPU reads a
-/// completed frame's copy while later frames run.
-pub(super) fn readback_buffer(name: &str) -> ghi::buffer::Builder<'_> {
-	ghi::buffer::Builder::new(ghi::Uses::TransferDestination)
-		.name(name)
-		.host_access(ghi::HostAccess::Read)
-		.copies(ghi::Copies::PerFrame)
-}
-
-/// Returns the builder of a sampler that reads the texel nearest a coordinate in the nearest mip, for passes that fetch
-/// or gather texels instead of filtering them.
-pub(super) fn point_sampler() -> ghi::sampler::Builder {
-	ghi::sampler::Builder::new()
-		.filtering_mode(ghi::FilteringModes::Closest)
-		.mip_map_mode(ghi::FilteringModes::Closest)
-}
-
-/// Returns [`point_sampler`] with a border outside the image, so lookups past an edge, such as a shadow map's, read no
-/// texel of the image.
-pub(super) fn border_sampler() -> ghi::sampler::Builder {
-	point_sampler().addressing_mode(ghi::SamplerAddressingModes::Border { integer: false })
-}
+// The passes build their buffers and samplers with the shared builders.
+use super::builders::{border_sampler, device_buffer, frame_buffer, point_sampler, readback_buffer};
 
 /// The `ComputeStage` struct is one dispatch of a visibility compute subpass, so every subpass records the same way
 /// through [`record_compute_stages`].
@@ -227,31 +188,27 @@ pub(super) fn record_meshlet_dispatches(
 	}
 }
 
+use self::ambient_occlusion::AmbientOcclusionDenoisePass;
+use self::ambient_occlusion::cortao::CortaoPass;
+pub(crate) use self::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
+// Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
+#[cfg(test)]
+pub(crate) use self::ambient_occlusion::cortao::{
+	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
+};
+use self::ambient_occlusion::gtao::GtaoPass;
+pub(crate) use self::ambient_occlusion::gtao::GtaoSettings;
+pub(crate) use self::ambient_occlusion::{
+	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
+	create_ambient_occlusion_targets,
+};
 use self::backdrop::BackdropPass;
 pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
 use self::fog_light::FogLightPass;
 pub(crate) use self::fog_light::create_fog_light_target;
 #[cfg(test)]
 pub(crate) use self::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
-pub(super) use self::ambient_occlusion::AMBIENT_OCCLUSION_PIPELINES;
-use self::ambient_occlusion::AmbientOcclusionDenoisePass;
-pub(crate) use self::ambient_occlusion::{
-	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
-	create_ambient_occlusion_targets,
-};
-pub(super) use self::cortao::CORTAO_PIPELINES;
-use self::cortao::CortaoPass;
-pub(crate) use self::cortao::{CortaoSettings, CortaoTables};
-// Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
-#[cfg(test)]
-pub(crate) use self::cortao::{
-	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
-};
-pub(super) use self::gtao::GTAO_PIPELINES;
-use self::gtao::GtaoPass;
-pub(crate) use self::gtao::GtaoSettings;
 use self::light_clusters::LightClusterPass;
-pub(super) use self::materials::{MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE, MATERIAL_PREPASS_PIPELINES};
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};
 use self::min_depth_pyramid::MinDepthPyramidPass;
 // Only the layout tests compare the record with the stride its layer reflects.
@@ -259,13 +216,11 @@ use self::min_depth_pyramid::MinDepthPyramidPass;
 pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
-pub(super) use self::probe_gi::PROBE_GI_PIPELINES;
 use self::probe_gi::ProbeResolvePass;
 pub(crate) use self::probe_gi::{
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeFrame,
 	ProbeGiSettings, ProbeSchedule, ProbeVolume,
 };
-pub(super) use self::ray_hits::RAY_HIT_PIPELINES;
 pub(crate) use self::ray_hits::{RayHits, RayTracing};
 use self::reflections::ScreenSpaceReflections;
 use self::screen_query::ScreenQueryPass;
@@ -275,16 +230,12 @@ pub(crate) use self::shadows::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
 	ShadowMaps, ShadowWork, SunCascades,
 };
-pub(super) use self::ssgi::SSGI_PIPELINES;
 use self::ssgi::SsgiPass;
 pub(crate) use self::ssgi::{IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets};
-pub(super) use self::subsurface::SUBSURFACE_PIPELINES;
 use self::subsurface::SubsurfacePass;
 pub(crate) use self::subsurface::{SubsurfaceTargets, create_subsurface_targets};
-pub(super) use self::sun_visibility::CONTACT_SHADOW_PIPELINES;
 use self::sun_visibility::SunVisibilityPass;
 pub(crate) use self::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
-pub(super) use self::surfel_gi::SURFEL_GI_PIPELINES;
 use self::surfel_gi::SurfelResolvePass;
 pub(crate) use self::surfel_gi::{
 	DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET, MAX_SURFEL_RAY_BUDGET, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP,
@@ -811,7 +762,11 @@ impl VisibilityRenderPass {
 			evaluation.image("lit_map", targets.lit),
 			evaluation.buffer("lighting_data", lighting_data),
 			evaluation.sampled("ao", targets.ambient_occlusion.ambient_occlusion, linear_sampler),
-			evaluation.sampled("ambient_occlusion_bent_normal", targets.ambient_occlusion.bent_normal, linear_sampler),
+			evaluation.sampled(
+				"ambient_occlusion_bent_normal",
+				targets.ambient_occlusion.bent_normal,
+				linear_sampler,
+			),
 			// Material evaluation upsamples the half-resolution SSGI result itself. It fetches texels at edges, and filters the
 			// history in one read where all four texels lie on the pixel's plane.
 			evaluation.sampled("indirect_diffuse_history", targets.indirect_diffuse.history, linear_sampler),
@@ -880,7 +835,13 @@ impl VisibilityRenderPass {
 				)
 			}),
 			cortao: cortao_tables.map(|tables| {
-				CortaoPass::new(context, &pipeline_manager, &min_depth_pyramid, targets.ambient_occlusion, tables)
+				CortaoPass::new(
+					context,
+					&pipeline_manager,
+					&min_depth_pyramid,
+					targets.ambient_occlusion,
+					tables,
+				)
 			}),
 			ambient_occlusion_denoise: (features.gtao || features.cortao).then(|| {
 				AmbientOcclusionDenoisePass::new(
@@ -1097,10 +1058,8 @@ impl VisibilityRenderPass {
 			.filter(|_| gtao.is_some() || cortao.is_some());
 		let gtao_pipelines = Pipelines::optional(gtao.map(|(gtao, _)| &gtao.pipelines), pipeline_manager)?;
 		let cortao_pipelines = Pipelines::optional(cortao.map(|(cortao, _)| &cortao.pipelines), pipeline_manager)?;
-		let ambient_occlusion_denoise_pipelines = Pipelines::optional(
-			ambient_occlusion_denoise.map(|denoise| &denoise.pipelines),
-			pipeline_manager,
-		)?;
+		let ambient_occlusion_denoise_pipelines =
+			Pipelines::optional(ambient_occlusion_denoise.map(|denoise| &denoise.pipelines), pipeline_manager)?;
 		let subsurface_pipelines = Pipelines::optional(
 			self.subsurface.as_ref().map(|subsurface| &subsurface.pipelines),
 			pipeline_manager,

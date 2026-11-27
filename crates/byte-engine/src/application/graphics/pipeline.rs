@@ -39,11 +39,13 @@ pub fn setup_debug_mesh_render_pass(application: &mut GraphicsApplication) -> Fa
 /// to turn it on or off at runtime.
 ///
 /// Next, move the entity by sending a [`TransformationUpdate`] for `handle`.
-pub fn setup_debug_overlay_render_pass(application: &mut GraphicsApplication, handle: crate::core::factory::Handle) {
+pub fn setup_debug_overlay_render_pass(application: &mut GraphicsApplication, handle: crate::core::handle::Handle) {
 	UiRenderPass::request_pipelines(&application.renderer.pipeline_manager_client());
 	// One listener for every sink, created now so the transform published with the entity isn't missed.
-	let source =
-		rendering::debug::DebugOverlaySource::new(handle, application.world().channel::<TransformationUpdate>().listener());
+	let source = crate::ui::debug_overlay::DebugOverlaySource::new(
+		handle,
+		application.world().channel::<TransformationUpdate>().listener(),
+	);
 	// The text belongs to the window, so render images leave it out.
 	application.renderer.add_render_pass(source, rendering::SinkScope::Windows);
 }
@@ -190,7 +192,7 @@ pub fn setup_pbr_visibility_shading_render_pipeline(application: &mut GraphicsAp
 /// emitter. A system costs nothing on frames without live particles.
 ///
 /// The particles belong to `scene`, [`SceneId::WORLD`] or a scene from [`GraphicsApplication::create_scene`]. Next,
-/// create a [`rendering::ParticleEmitter`] naming a `.particles` asset, with a [`crate::gameplay::Transform`], through
+/// create a [`rendering::ParticleEmitter`] naming a `.particles` asset, with a [`crate::space::Transform`], through
 /// [`Creator::create`](crate::core::factory::Creator::create) on that scene's scope.
 pub fn setup_particles(application: &mut GraphicsApplication, scene: SceneId) {
 	let scope = application.scene_messages(scene).clone();
@@ -238,7 +240,7 @@ fn run_on_loading_thread<F: Future<Output = ()> + 'static>(
 /// off; see [Motion blur](/docs/reference/gui#motion-blur).
 pub fn setup_ui_render_pass(
 	application: &mut GraphicsApplication,
-	window: Option<crate::core::factory::Handle>,
+	window: Option<crate::core::handle::Handle>,
 	name: &'static str,
 	ui: &Factory<Render>,
 	fonts: crate::ui::Fonts<'_>,

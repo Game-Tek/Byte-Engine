@@ -1,9 +1,54 @@
+//! The render targets each sink's graph creates, which render pass builders write and the renderer records.
+
 use std::ops::RangeInclusive;
 
 use ghi::context::ContextCreate as _;
 use smallvec::SmallVec;
 use utils::Extent;
 use utils::RGBA;
+
+/// The most render targets one sink may hold, which sizes [`TargetSet`].
+pub(crate) const MAX_TARGETS_PER_SINK: usize = 256;
+
+/// The `TargetId` struct names one render target among its sink's, so a scene pipeline can ask its sink whether an
+/// enabled pass reads what it writes.
+///
+/// Get one from `crate::rendering::RenderPassBuilder::target_id` when the pipeline creates the target, and test it
+/// with `crate::rendering::Sink::reads` each frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetId(u8);
+
+impl TargetId {
+	/// Names the target that is `ordinal`-th among its sink's, which is below [`MAX_TARGETS_PER_SINK`].
+	pub(crate) fn new(ordinal: usize) -> Self {
+		Self(ordinal as u8)
+	}
+}
+
+/// The `TargetSet` struct holds a set of one sink's render targets, such as the ones its enabled passes read this frame.
+///
+/// The renderer builds one per sink and frame and hands it to `crate::rendering::Sink::with_read_targets`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetSet([u64; MAX_TARGETS_PER_SINK / 64]);
+
+impl TargetSet {
+	/// Adds `target` to the set.
+	pub(crate) fn insert(&mut self, target: TargetId) {
+		let bit = target.0 as usize;
+		self.0[bit / 64] |= 1 << (bit % 64);
+	}
+
+	/// Returns whether the set holds `target`.
+	pub fn contains(&self, target: TargetId) -> bool {
+		let bit = target.0 as usize;
+		self.0[bit / 64] & (1 << (bit % 64)) != 0
+	}
+
+	/// Returns the targets either set holds.
+	pub(crate) fn union(self, other: Self) -> Self {
+		Self(std::array::from_fn(|word| self.0[word] | other.0[word]))
+	}
+}
 
 /// The `RenderNode` enum identifies one step of a sink's frame, so render targets can tell when each image is used.
 ///
@@ -19,9 +64,9 @@ pub(crate) enum RenderNode {
 	/// The copy that presents scene color when no post-scene pass writes the swapchain.
 	Presentation,
 	/// A post-scene overlay that draws over the sink's final target, by registration index; see
-	/// [`crate::rendering::RenderFeature::draws_over`].
+	/// `crate::rendering::RenderFeature::draws_over`.
 	Over(usize),
-	/// The pass that tiles the shown debug views over the presented image; see [`crate::rendering::debug_views`].
+	/// The pass that tiles the shown debug views over the presented image; see `crate::rendering::debug_views`.
 	DebugView,
 }
 
@@ -69,42 +114,6 @@ pub enum Placement {
 	PerFrame(ghi::ImageHandle),
 }
 
-/// The most render targets one sink may hold, which sizes [`TargetSet`].
-const MAX_TARGETS_PER_SINK: usize = 256;
-
-/// The `TargetId` struct names one render target among its sink's, so a scene pipeline can ask its sink whether an
-/// enabled pass reads what it writes.
-///
-/// Get one from [`crate::rendering::RenderPassBuilder::target_id`] when the pipeline creates the target, and test it
-/// with [`crate::rendering::Sink::reads`] each frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetId(u8);
-
-/// The `TargetSet` struct holds a set of one sink's render targets, such as the ones its enabled passes read this frame.
-///
-/// The renderer builds one per sink and frame and hands it to [`crate::rendering::Sink::with_read_targets`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TargetSet([u64; MAX_TARGETS_PER_SINK / 64]);
-
-impl TargetSet {
-	/// Adds `target` to the set.
-	pub(crate) fn insert(&mut self, target: TargetId) {
-		let bit = target.0 as usize;
-		self.0[bit / 64] |= 1 << (bit % 64);
-	}
-
-	/// Returns whether the set holds `target`.
-	pub fn contains(&self, target: TargetId) -> bool {
-		let bit = target.0 as usize;
-		self.0[bit / 64] & (1 << (bit % 64)) != 0
-	}
-
-	/// Returns the targets either set holds.
-	pub(crate) fn union(self, other: Self) -> Self {
-		Self(std::array::from_fn(|word| self.0[word] | other.0[word]))
-	}
-}
-
 /// The `Target` struct describes one render-target image a sink's graph created.
 struct Target {
 	image: ghi::BaseImageHandle,
@@ -131,7 +140,7 @@ struct Target {
 
 /// The `RenderTargets` struct tracks sink-scoped render images, their names, and the graph nodes that use them.
 ///
-/// Render passes reach it through [`crate::rendering::RenderPassBuilder`], which registers every target a pass
+/// Render passes reach it through `crate::rendering::RenderPassBuilder`, which registers every target a pass
 /// creates or uses, and the renderer asks it each frame how to size and place those targets.
 pub struct RenderTargets {
 	/// Every render-target image, indexed by the image index the other lists refer to.
@@ -186,7 +195,7 @@ impl RenderTargets {
 	}
 
 	/// Makes every target `sink_id` creates from now on follow its output extent instead of its render extent. The
-	/// upscaling pass calls it, through [`crate::rendering::RenderPassBuilder::create_output_main_render_target`],
+	/// upscaling pass calls it, through `crate::rendering::RenderPassBuilder::create_output_main_render_target`,
 	/// before it creates `main`; see the [render scale](/docs/reference/rendering#render-scale) specification.
 	///
 	/// # Panics
@@ -386,7 +395,7 @@ impl RenderTargets {
 		let sink = self.targets[index].sink;
 		// Targets are only ever added, so a target's position among its sink's never changes.
 		let ordinal = self.targets[..index].iter().filter(|target| target.sink == sink).count();
-		TargetId(ordinal as u8)
+		TargetId::new(ordinal)
 	}
 
 	/// Returns the image and format stored at `index`.

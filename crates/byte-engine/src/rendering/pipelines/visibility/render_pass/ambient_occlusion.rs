@@ -1,7 +1,7 @@
 //! Ambient occlusion and its bent normal, computed at half resolution by one of the built-in techniques, then denoised,
 //! and the occlusion upscaled.
 //!
-//! [`super::gtao::GtaoPass`] and [`super::cortao::CortaoPass`] each write the same two half-resolution images, the
+//! [`gtao::GtaoPass`] and [`cortao::CortaoPass`] each write the same two half-resolution images, the
 //! occlusion and the bent normal, from the min depth pyramid. [`AmbientOcclusionDenoisePass`] then filters both and
 //! upscales the occlusion, whichever technique wrote them.
 //!
@@ -13,17 +13,20 @@
 use ghi::context::ContextCreate as _;
 use utils::Extent;
 
-use super::cortao::CortaoSettings;
-use super::gtao::GtaoSettings;
+use crate::rendering::pipelines::visibility::features::AMBIENT_OCCLUSION_PIPELINES;
+
+// The two techniques write the targets this module creates, then its denoise and upscale read them.
+pub(super) mod cortao;
+pub(super) mod gtao;
+
+use self::cortao::CortaoSettings;
+use self::gtao::GtaoSettings;
 use super::min_depth_pyramid::MIN_DEPTH_PYRAMID_MIP_COUNT;
 use super::{ComputeStage, Pipelines};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::pipelines::visibility::features::{CORTAO_ENABLED_PARAMETER, GTAO_ENABLED_PARAMETER};
 use crate::rendering::pipelines::visibility::{VisibilityFeatures, set_layouts};
 use crate::rendering::{PipelineManagerClient, Sink};
-
-/// The blur and upscale pipelines every technique shares, named as [`Pipelines::request`] takes them.
-pub(in super::super) const AMBIENT_OCCLUSION_PIPELINES: [&str; 2] = ["ambient-occlusion-blur-x", "ambient-occlusion-upscale"];
 
 /// Every technique evaluates, and the denoise filters, at half the sink resolution.
 pub(super) const AMBIENT_OCCLUSION_RESOLUTION_DIVISOR: u32 = 2;

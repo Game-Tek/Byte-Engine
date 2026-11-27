@@ -104,8 +104,9 @@ pub fn setup_default_resource_and_asset_management(
 ) {
 	#[cfg(debug_assertions)]
 	{
-		use crate::application::application::resolve_application_path;
-		use crate::application::parameters::Parameters as _;
+		use resource_management::parameters::Parameters as _;
+
+		use crate::configuration::resolve_application_path;
 
 		// The asset manager's own options live in the `assets` scope; asset handlers still read the whole set.
 		let options = application.parameters().scope("assets");
@@ -189,7 +190,7 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	asset_manager.add_asset_handler(crate::animation::matching::MotionDatabaseAssetHandler);
 	// Only a project that builds baked GI in traces lightmaps, which needs a GPU that traces rays.
 	if features.baked_gi {
-		asset_manager.add_asset_handler(crate::rendering::lightmaps::LightmapAssetHandler);
+		asset_manager.add_asset_handler(crate::gameplay::level::lightmap::LightmapAssetHandler);
 	}
 }
 
@@ -336,7 +337,7 @@ pub fn setup_default_audio(application: &mut GraphicsApplication) {
 /// Call before starting the loading thread and creating animators. Next, register graphs with
 /// [`AnimationSystem::register`](crate::animation::system::AnimationSystem::register) and step the system each frame.
 pub fn setup_animation_system(application: &mut GraphicsApplication) -> crate::animation::system::AnimationSystem {
-	use crate::application::parameters::Parameters as _;
+	use resource_management::parameters::Parameters as _;
 
 	let (system, worker) = crate::animation::system::AnimationSystem::new(
 		application.world(),
@@ -373,6 +374,8 @@ use std::num::NonZeroUsize;
 
 #[cfg(debug_assertions)]
 use resource_management::asset::FileStorageBackend;
+use resource_management::parameters::Parameter;
+use resource_management::parameters::Parameters as _;
 use resource_management::{
 	asset::{
 		handler::implementations::{
@@ -409,18 +412,21 @@ use utils::Extent;
 
 use super::{GraphicsApplication, setup_particles, setup_pbr_visibility_shading_render_pipeline};
 use crate::rendering::SceneId;
-use crate::rendering::common_shader_generator::CommonShaderGenerator;
+use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 use crate::rendering::pipelines::visibility::{RENDER_PARAMETERS, VisibilityFeatures, VisibilityShaderGenerator};
 use crate::ui::material::{UI_DOMAIN, UiShaderGenerator};
 use crate::{
 	animation::graph::AnimationPool,
-	application::{Events, Parameter, parameters::Parameters as _, thread::Thread},
-	audio::graph::{AudioGraphAsset, AudioGraphFactory},
 	audio::{
 		audio_system::DefaultAudioSystem,
+		graph::{AudioGraphAsset, AudioGraphFactory},
 		sample_loader::{AudioLoadSource, AudioSampleLoader, AudioSamplePoolConfig},
 	},
-	core::{listener::Listener as _, message::DeleteMessage},
+	core::{
+		listener::Listener as _,
+		message::DeleteMessage,
+		thread::{Events, Thread},
+	},
 	input::utils::{
 		register_gamepad_device_class, register_keyboard_device_class, register_mouse_device_class,
 		register_pointer_device_class,

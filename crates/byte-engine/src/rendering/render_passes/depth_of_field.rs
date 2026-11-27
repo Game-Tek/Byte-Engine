@@ -57,7 +57,7 @@ struct DepthOfFieldShaderData {
 
 /// The `DepthOfFieldPassSettings` struct bounds how much the depth-of-field pass blurs, whatever the lens asks for.
 ///
-/// Pass it to [`crate::application::graphics::setup_depth_of_field_render_pass`]. Both bounds are blur diameters in
+/// Pass it to `crate::application::graphics::setup_depth_of_field_render_pass`. Both bounds are blur diameters in
 /// pixels, and both are unset by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DepthOfFieldPassSettings {
@@ -71,7 +71,7 @@ pub struct DepthOfFieldPassSettings {
 
 /// The `DepthOfFieldPass` struct blurs every sink by its camera's lens.
 ///
-/// Install it with [`crate::application::graphics::setup_depth_of_field_render_pass`] after the passes that write
+/// Install it with `crate::application::graphics::setup_depth_of_field_render_pass` after the passes that write
 /// scene light and the fog, and before motion blur, lens flare, bloom, and tone mapping. Set the lens on the camera
 /// with [`crate::rendering::Camera::set_f_number`] and [`crate::rendering::Camera::set_focus_distance`]; a pinhole, the
 /// default, leaves the scene unchanged. The pass reads the opaque scene depth, so transparent surfaces and particles
@@ -96,8 +96,8 @@ impl Entity for DepthOfFieldPass {}
 
 /// The `DepthOfField` struct registers depth of field with the bounds every sink's [`DepthOfFieldPass`] blurs within.
 ///
-/// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_depth_of_field_render_pass`].
+/// Register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::application::graphics::setup_depth_of_field_render_pass`.
 pub struct DepthOfField {
 	pub settings: DepthOfFieldPassSettings,
 }
@@ -339,7 +339,7 @@ struct DepthOfFieldReferenceShaderData {
 /// replaces `main` with the mean of the frames since the camera, its lens, or the sink's extent last changed. Past
 /// 1,024 frames the mean becomes an exponential average over about as many, so changes to the scene, such as meshes
 /// streaming in, fade in. The mean is only right for a still scene: moving objects smear. Install it with
-/// [`crate::application::graphics::setup_depth_of_field_reference_render_pass`], which leaves it bypassed, and enable
+/// `crate::application::graphics::setup_depth_of_field_reference_render_pass`, which leaves it bypassed, and enable
 /// it with `render.pass.depth-of-field-reference=enabled`. Bypass motion blur while it runs, since it blurs the moves.
 pub struct DepthOfFieldReferencePass {
 	parameters: ghi::BufferHandle<DepthOfFieldReferenceShaderData>,
@@ -354,8 +354,8 @@ impl Entity for DepthOfFieldReferencePass {}
 /// The `DepthOfFieldReference` struct registers the reference renderer of depth of field, which every sink runs as its
 /// own [`DepthOfFieldReferencePass`].
 ///
-/// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_depth_of_field_reference_render_pass`].
+/// Register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::application::graphics::setup_depth_of_field_reference_render_pass`.
 pub struct DepthOfFieldReference;
 
 impl RenderFeature for DepthOfFieldReference {

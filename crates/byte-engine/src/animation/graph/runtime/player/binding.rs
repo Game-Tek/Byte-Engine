@@ -10,7 +10,7 @@ use super::*;
 
 /// The `ClipBinding` struct keeps what playing one clip of a state needs once the clip is resident: how its tracks
 /// map onto the canonical skeleton, how long it lasts, and the frame rate its frame points count in.
-pub(in super::super) struct ClipBinding {
+pub(in super::super::super) struct ClipBinding {
 	pub(super) resource_id: Arc<str>,
 	pub(super) targets: TrackTargets,
 	pub(super) duration: f32,
@@ -23,14 +23,14 @@ pub(in super::super) struct ClipBinding {
 
 /// The `GroundBinding` struct names the motion database a matched state's clip belongs to and the clip's place in it,
 /// so sampling the clip places its pose relative to its ground root.
-pub(in super::super) struct GroundBinding {
+pub(in super::super::super) struct GroundBinding {
 	pub(super) database: Arc<str>,
 	pub(super) clip: usize,
 }
 
 /// The `GroundPlacement` struct holds the nodes that place a matched state's pose on its ground root, resolved once
 /// against the canonical skeleton: the database's root node and its ancestors.
-pub(in super::super) struct GroundPlacement {
+pub(in super::super::super) struct GroundPlacement {
 	pub(super) root: u32,
 	/// The root node's ancestors, nearest first, each with its rest transform.
 	pub(super) ancestors: Box<[(u32, LocalTransform)]>,
@@ -40,7 +40,7 @@ pub(in super::super) struct GroundPlacement {
 
 /// The `StateBinding` struct keeps one state's clips resolved against the canonical skeleton, and a matched state's
 /// database nodes.
-pub(in super::super) struct StateBinding {
+pub(in super::super::super) struct StateBinding {
 	/// The clips in [`StateMotion::clips`] order, or in its motion database's order for a matched state.
 	pub(super) clips: Box<[ClipBinding]>,
 	/// The canonical node of each of a matched state's database feature nodes, in the database's node order, or why
@@ -59,7 +59,7 @@ pub(in super::super) struct StateBinding {
 /// clip's skeleton, which outlives the clip's residency in the pool, and binds each state once all of its clips are
 /// resident. Players only read it. A binding outlives the pool's copy of its clips, so it assumes a resource ID names
 /// the same clip for as long as the graph lives: a clip that reloads with other tracks needs a new graph.
-pub(in super::super) struct GraphBinding {
+pub(in super::super::super) struct GraphBinding {
 	/// The canonical skeleton every clip of the graph maps onto.
 	pub(super) skeleton: Skeleton,
 	/// One slot per graph state, filled once the state's clips are resident.

@@ -15,14 +15,12 @@ use crate::constants::up;
 use crate::core::Creator as _;
 use crate::core::channel::{Channel as _, DefaultChannel};
 use crate::core::factory::CreateMessage;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::core::listener::{DefaultListener, Listener as _};
 use crate::core::message::DeleteMessage;
 use crate::core::message_bus::MessageScope;
-use crate::editor::fly::heading;
-use crate::gameplay::Transform;
+use crate::editor::fly::{FRAMING, heading};
 use crate::gameplay::level::Placement;
-use crate::gameplay::transform::TransformationUpdate;
 use crate::inspector::Spawned;
 use crate::math::{Orientation, Point, Scale, UnitVector, Vector, orientation_from_direction};
 use crate::rendering::mesh::generator::SphereMeshGenerator;
@@ -30,6 +28,8 @@ use crate::rendering::{
 	Camera, DirectionalLight, LightColor, PhotometricIntensity, RenderImage, RenderImageReady, RenderableMesh, SceneId,
 	ScreenSceneHit, ScreenSceneQuery, SetRenderImageExtent,
 };
+use crate::space::Transform;
+use crate::space::transform::TransformationUpdate;
 
 /// How far apart slots stand, in meters, so no preview's camera reaches another's subject.
 const SPACING: f32 = 10_000.0;
@@ -37,9 +37,6 @@ const SPACING: f32 = 10_000.0;
 const LEVEL_FAR: f32 = 2_000.0;
 /// The radius of the sphere a material is shown on, in meters.
 const SPHERE_RADIUS: f32 = 0.5;
-/// How many radii of its subject a camera stands from it when a preview opens, which fits the subject in the default
-/// field of view with a margin.
-pub(crate) const FRAMING: f32 = 3.0;
 /// The nearest and farthest a camera can come, in radii of its subject.
 const ZOOM_RANGE: [f32; 2] = [1.2, 20.0];
 /// How much one scroll step moves the camera closer, as a share of its distance.

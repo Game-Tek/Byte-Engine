@@ -9,7 +9,7 @@
 ///
 /// Implementors must also be [`Clone`], because the generator factory's
 /// message channel hands each listener its own copy. Publish a generator with
-/// [`crate::application::graphics::GraphicsApplication::generator_factory`].
+/// `crate::application::graphics::GraphicsApplication::generator_factory`.
 pub trait Generator: GeneratorClone + Send + Sync {
 	fn render<'a>(&self, settings: PlaybackSettings, state: PlaybackState, buffer: &'a mut [f32]) -> Option<&'a [f32]>;
 

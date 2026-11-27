@@ -15,7 +15,7 @@ use super::DefaultInspector;
 use super::shape::describe_json_shape;
 use crate::core::{
 	channel::{Channel, DefaultChannel},
-	factory::Handle,
+	handle::Handle,
 	targeted_message::TargetedMessage,
 };
 
@@ -61,7 +61,7 @@ impl DefaultInspector {
 	///
 	/// Create the channel's listeners before registration. The channel may belong to any scope on the shared message
 	/// bus. An application registers its own messages, such as a debug command for its NPCs, on the inspector it
-	/// shares, [`GraphicsApplication::inspector`](crate::application::graphics::GraphicsApplication::inspector); every
+	/// shares, `GraphicsApplication::inspector`; every
 	/// protocol adapter accepts them from then on.
 	///
 	/// # Panics
@@ -154,10 +154,10 @@ mod tests {
 			message_bus::MessageBus,
 			message_observer::MessageObserver,
 		},
-		gameplay::{Transform, TransformationUpdate},
 		input::{ActionEvent, SeatHandle, Value as InputValue},
 		inspector::DefaultInspector,
 		metrics::Metrics,
+		space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector whose transform route already has a listener.

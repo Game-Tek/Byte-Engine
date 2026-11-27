@@ -37,16 +37,18 @@ use ratatui::{
 	widgets::{Block, Clear, Paragraph},
 };
 use resource_management::asset::bake_state::BakeState;
+use resource_management::parameters::Parameters;
 
 use crate::{
-	application::{
-		Events, LoopWaker,
-		log_capture::{self, Entry, LineKind},
-		parameters::Parameters,
-		thread::Thread,
-	},
 	configuration::{ConfigurationEventId, ConfigurationUpdateState, ConfigurationValue, Parameter},
-	core::{EntityHandle, factory::Handle, listener::DefaultListener, listener::Listener as _},
+	core::{
+		EntityHandle,
+		handle::Handle,
+		listener::{DefaultListener, Listener as _},
+		log_capture::{self, Entry, LineKind},
+		thread::{Events, Thread},
+		waker::LoopWaker,
+	},
 	inspector::{DefaultInspector, InspectedEntity, RegisteredMessageType, find_entities},
 };
 
@@ -1170,7 +1172,7 @@ fn entity_rows<'a>(found: &[&'a InspectedEntity], total: usize, search: &str, he
 	for entity in shown {
 		let transform = entity
 			.property("transform")
-			.and_then(|transform| <crate::gameplay::Transform as serde::Deserialize>::deserialize(transform).ok());
+			.and_then(|transform| <crate::space::Transform as serde::Deserialize>::deserialize(transform).ok());
 		let position = match transform {
 			Some(transform) => {
 				let point = transform.get_position();
@@ -1743,7 +1745,7 @@ mod tests {
 			);
 			inspector.register_message(
 				crate::inspector::TRANSFORMATION_UPDATE_MESSAGE_TYPE,
-				scope.channel::<crate::gameplay::TransformationUpdate>(),
+				scope.channel::<crate::space::TransformationUpdate>(),
 			);
 			Self { inspector, scope }
 		}
@@ -1755,8 +1757,8 @@ mod tests {
 			self.scope
 				.create(String::from("model"))
 				.with(crate::gameplay::Name::new(name.to_string()))
-				.with(crate::gameplay::Transform::from_position(math::Point::new(x, y, z)))
-				.into()
+				.with(crate::space::Transform::from_position(math::Point::new(x, y, z)))
+				.handle()
 		}
 
 		/// Types `text` into `console`, presses Tab, completes from this world, and returns the command line.
@@ -1857,7 +1859,7 @@ mod tests {
 		let moved = world.inspector.entities(None, Some("shipping crate"));
 		assert_eq!(
 			moved[0].property("transform"),
-			Some(&serde_json::to_value(crate::gameplay::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
+			Some(&serde_json::to_value(crate::space::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
 		);
 	}
 

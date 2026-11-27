@@ -13,6 +13,8 @@
 //! kind, so a spawn takes one run of handles, decodes each kind in one pass, and publishes each kind as one batch.
 
 mod kinds;
+#[cfg(feature = "headed")]
+pub mod lightmap;
 mod tokens;
 
 use std::{
@@ -38,8 +40,9 @@ use serde::{Deserialize as _, de::DeserializeOwned};
 use tokens::{Argument, Arguments, TokenDeserializer};
 
 use crate::{
-	core::{factory::Handle, machine::performance_parallelism, message_bus::MessageScope},
-	gameplay::{Scene, SceneNode, Transform, transform::SerializableTransform},
+	core::{handle::Handle, machine::performance_parallelism, message_bus::MessageScope},
+	gameplay::{Scene, SceneNode},
+	space::{Transform, transform::SerializableTransform},
 };
 
 /// The field that turns a payload object into a reference to another entity of the level.
@@ -59,15 +62,6 @@ pub const MAX_NESTING: u32 = 16;
 /// and give a kind behavior with [`Runtime::attach`](crate::gameplay::Runtime::attach).
 pub struct Spawner {
 	kinds: HashMap<Cow<'static, str>, Box<dyn Kind>>,
-}
-
-/// Returns the handle a spawn gave entity `entity` of its level, from the handle `known` it gave entity `known_index`.
-///
-/// One spawn takes one run of handles, and each level or prefab it expands takes consecutive handles in baked order,
-/// so any entity's handle and spawn index find every other one's of the same level or prefab. Lightmaps use it to
-/// find the entities they light from the entity that holds their `lightmap` kind.
-pub fn level_entity_handle(known: Handle, known_index: u32, entity: u32) -> Handle {
-	Handle::from_id(known.id() - known_index + entity)
 }
 
 /// Returns the handle a spawn gave entity `entity` of the level or prefab it loaded, from the spawn's root, the

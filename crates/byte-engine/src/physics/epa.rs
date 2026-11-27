@@ -8,7 +8,7 @@ use math::{Point, Vector, WorldSpace, collision::Intersection};
 
 use super::{
 	convex_hull::{Face, GRID_BITS, GridPoint, HullFace, add_corner, cross, distance_squared, dot, offset},
-	gjk::{MinkowskiPoint, nearest_on_triangle},
+	minkowski::{MinkowskiPoint, nearest_on_triangle},
 };
 
 /// How near the surface of the Minkowski difference the solid has to get, in units, to count as having reached it.

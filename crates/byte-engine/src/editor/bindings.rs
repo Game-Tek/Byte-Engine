@@ -295,7 +295,7 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		&[Key::Cmd, Key::S],
 		"Save",
 		|s| s.layers.graph().is_some(),
-		|editor, _| editor.engine.ctx_mut().save_graph = true,
+		|editor, _| editor.request_graph_save(),
 	),
 	// The scene list, whose selection steps through its rows as the palette's highlight does.
 	&repeating(
@@ -314,7 +314,7 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		&[Key::Slash],
 		"Search the scene",
 		|s| s.on_scene() && !s.dragging,
-		|editor, _| editor.engine.ctx_mut().search_scene = true,
+		|editor, _| editor.request_scene_search(),
 	),
 	// The palette, and the setting it found.
 	&repeating(&[Key::Up], "Previous", chooses, |editor, _| editor.move_highlight(-1)),

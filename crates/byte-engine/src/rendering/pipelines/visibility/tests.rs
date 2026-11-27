@@ -3585,7 +3585,7 @@ fn run_contact_shadows_toward(wall: bool, directions_to_light: &[[f32; 3]], pixe
 fn baked_asset(source: &str, features: super::VisibilityFeatures) -> ExecutableProgram {
 	use resource_management::asset::handler::implementations::besl::ProgramTransform;
 
-	use crate::rendering::common_shader_generator::CommonShaderGenerator;
+	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
 	let builtins = besl::Builtins::new();
 	let root = crate::rendering::shader_vm_test::with_engine_modules(source);
@@ -3804,7 +3804,7 @@ fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 	let builtins = besl::Builtins::new();
 	use resource_management::asset::handler::implementations::besl::ProgramTransform;
 
-	use crate::rendering::common_shader_generator::CommonShaderGenerator;
+	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
 	let reaches_trace = |features| {
 		let source = crate::rendering::shader_vm_test::with_engine_modules(&asset_source!("sun-visibility.besl"));
@@ -4413,7 +4413,7 @@ fn uploaded_light(
 	position: math::Point,
 	direction: math::UnitVector,
 ) -> super::shader_data::LightData {
-	let transform = crate::gameplay::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
+	let transform = crate::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
 	super::scene::light_data(&light, &transform, super::shadow_selection::LightShadow::None, None)
 }
 
@@ -5348,7 +5348,7 @@ fn fog_light_sun(lux: f32, travel: math::UnitVector, shadowed: bool) -> super::s
 		super::shadow_selection::LightShadow::None
 	};
 	let transform =
-		crate::gameplay::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
+		crate::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
 	super::scene::light_data(&sun, &transform, shadow, None)
 }
 
@@ -5474,7 +5474,7 @@ fn fog_light_of_a_sun_follows_its_blinds() {
 			.expect("physical directional light"),
 		);
 		let transform =
-			crate::gameplay::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
+			crate::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
 		super::scene::light_data(&light, &transform, super::shadow_selection::LightShadow::None, None)
 	};
 	// Isotropic fog, so only the blinds depend on the angle. The camera looks along +Z.

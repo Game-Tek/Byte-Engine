@@ -1,11 +1,11 @@
 use math::{Radians, UnitVector};
 use maths_rs::Vec3f;
 
-use crate::{gameplay::Transform, rendering::DirectionalLight};
+use crate::{rendering::DirectionalLight, space::Transform};
 
 /// The `Sun` struct is the light that passes drawing sunlight in the air, such as
-/// [`super::render_passes::sky::AtmosphereSkyRenderPass`] and
-/// [`super::render_passes::height_fog::ExponentialHeightFogRenderPass`], read from [`super::Sink::sun`], so every pass
+/// `super::render_passes::sky::AtmosphereSkyRenderPass` and
+/// `super::render_passes::height_fog::ExponentialHeightFogRenderPass`, read from `super::Sink::sun`, so every pass
 /// of every window agrees on which light is the sun.
 ///
 /// The renderer takes the newest [`DirectionalLight`] as the sun, whenever it was created, and places it with the
@@ -37,8 +37,8 @@ mod tests {
 	use math::{UnitVector, Vector};
 
 	use crate::{
-		gameplay::Transform,
 		rendering::{DirectionalLight, LightColor, PhotometricIntensity},
+		space::Transform,
 	};
 
 	/// Verifies that the sun points toward the light, against the direction its rays travel, and takes the light's

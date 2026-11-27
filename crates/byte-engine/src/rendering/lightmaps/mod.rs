@@ -6,17 +6,10 @@
 //! through the [`Lightmap`](crate::rendering::Lightmap) component a level's `lightmap` kind publishes.
 
 mod atlas;
-mod bake;
-mod bead;
-mod gpu;
+pub(crate) mod bead;
+pub(crate) mod gpu;
 mod guides;
-mod scene;
+pub(crate) mod scene;
 #[cfg(test)]
 mod tests;
 mod texels;
-
-pub use bake::LightmapAssetHandler;
-
-/// The stems, under `byte_engine/rendering/lightmaps/`, of the shaders only the lightmap bake uses, which a bake without
-/// lightmaps leaves out.
-pub(crate) const LIGHTMAP_BAKE_SHADERS: [&str; 2] = ["lightmap-trace", "lightmap-dilate"];

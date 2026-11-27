@@ -8,9 +8,11 @@
 pub mod orientable;
 pub mod positionable;
 pub mod scalable;
+pub mod transform;
 pub mod transformable;
 
 pub use orientable::Orientable;
 pub use positionable::Positionable;
 pub use scalable::Scalable;
+pub use transform::{Transform, TransformationUpdate};
 pub use transformable::Transformable;

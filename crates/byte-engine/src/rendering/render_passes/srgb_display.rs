@@ -3,7 +3,7 @@
 use super::image_transform::Configuration;
 
 /// Converts scene-linear RGB into display-encoded sRGB, installed by
-/// [`crate::application::graphics::setup_srgb_display_render_pass`].
+/// `crate::application::graphics::setup_srgb_display_render_pass`.
 ///
 /// Install this as the final post-scene pass when the application needs SDR presentation without tone mapping.
 /// Bypassing the pass forwards the scene color unchanged.

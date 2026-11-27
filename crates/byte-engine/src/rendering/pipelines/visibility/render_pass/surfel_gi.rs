@@ -30,6 +30,7 @@ use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
 use super::{ComputeStage, IndirectDiffuseTargets, Pipelines, SinkHistory};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::debug_views::DEBUG_VIEW_TARGETS_BINDING;
+use crate::rendering::pipelines::visibility::features::SURFEL_GI_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
@@ -45,24 +46,6 @@ pub(crate) const MAX_SURFEL_RAY_BUDGET: u32 = 1 << 20;
 /// The ray budget of a renderer that doesn't set one.
 pub(crate) const DEFAULT_SURFEL_RAY_BUDGET: u32 = 16_384;
 
-/// The surfel GI compute pipelines, named as [`Pipelines::request`] takes them: the frame-wide grid stages, the trace,
-/// the support check, the estimate update, and the allocation of the hits' spawns, in recording order, then each sink's
-/// resolve, which also accumulates the pixels' history, allocation, and spatial pass. The hit sort comes from [`RayHits`], and the shade pass's ray
-/// tracing pipeline from [`super::super::ray_tracing::HitShading`].
-pub(in super::super) const SURFEL_GI_PIPELINES: [&str; 12] = [
-	"surfel-count",
-	"surfel-scan-groups",
-	"surfel-scan-partials",
-	"surfel-scan-add",
-	"surfel-scatter",
-	"surfel-trace",
-	"surfel-validate",
-	"surfel-integrate",
-	"surfel-allocate-hits",
-	"surfel-resolve",
-	"surfel-allocate",
-	"surfel-spatial",
-];
 /// The cells of the grid: 8 cascades of 32 × 32 × 32.
 const SURFEL_CELL_COUNT: u32 = 262_144;
 /// A cascade-zero cell's side in meters. The grid moves in whole cells of it.
@@ -769,8 +752,14 @@ impl SurfelGiSettings {
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.built_in),
 			apply: |settings, read| {
-				super::keep_built_in(read, settings.built_in, ["Surfel GI", "surfel GI"], "render.gi.technique", "render.surfel-gi.enabled")
-					.map(|()| settings)
+				super::keep_built_in(
+					read,
+					settings.built_in,
+					["Surfel GI", "surfel GI"],
+					"render.gi.technique",
+					"render.surfel-gi.enabled",
+				)
+				.map(|()| settings)
 			},
 		},
 		Setting {

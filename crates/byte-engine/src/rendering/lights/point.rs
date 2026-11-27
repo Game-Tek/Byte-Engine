@@ -2,7 +2,7 @@ use super::{LightColor, LocalEmission, PhotometricError, PhotometricIntensity, s
 
 /// The `PointLight` struct provides photometric settings for omnidirectional local emitters.
 ///
-/// Use the associated [`crate::gameplay::Transform`] to place the light and orient an optional IES profile. It keeps
+/// Use the associated [`crate::space::Transform`] to place the light and orient an optional IES profile. It keeps
 /// the color and intensity it was authored with, which facet and serde read and write as a level's
 /// [`point_light` kind](/docs/reference/levels#lights) and the inspector's `PointLightUpdate` payload. To change it
 /// later, create it again under its own handle.

@@ -1,7 +1,7 @@
-use super::{flow::Location, layout::LayoutElement};
+use super::LayoutElement;
 use crate::ui::{
 	components::container::Sector,
-	flow::{Location3, Size},
+	flow::{Location, Location3, Size},
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -332,8 +332,8 @@ fn polyline_distance(polyline: &[Location], point: Location) -> Option<f32> {
 mod tests {
 
 	use super::super::flow::{Location, Location3, Size};
+	use super::{MouseClickAcceleration, QueryElement};
 	use crate::ui::element::Id;
-	use crate::ui::intersection::{MouseClickAcceleration, QueryElement};
 	use crate::ui::layout::LayoutElement;
 	use crate::ui::{Context, ElementContext, Engine, Sector, UiPoint};
 
@@ -367,7 +367,7 @@ mod tests {
 			let mut dial = row
 				.element("dial")
 				.container(|c| {
-					c.depth(crate::ui::layout::Depth::absolute(3))
+					c.depth(crate::ui::Depth::absolute(3))
 						.absolute_position(2000, 2000)
 						.size(236.into())
 						.clip(false)

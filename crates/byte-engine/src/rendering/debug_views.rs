@@ -1,15 +1,13 @@
 //! Debug views: visualizations a render pass or scene pipeline can show on screen through a renderer-owned pool of
 //! debug targets.
 //!
-//! A pass declares its views once, while it is built, with [`RenderPassBuilder::debug_views`], and writes the shown
+//! A pass declares its views once, while it is built, with `RenderPassBuilder::debug_views`, and writes the shown
 //! ones from its shader behind one `bool` member per view. The renderer lends one pool slot to each view that
 //! `render.debug.view.<pass>.<view>=true` shows, refuses a view when the pool is full, and tiles the shown slots into
 //! each sink's output after everything else. Projects leave the feature out of release bakes through
-//! `render.debug-views.enabled`; see [`VisibilityFeatures`].
+//! `render.debug-views.enabled`; see [`DEBUG_VIEWS_ENABLED_PARAMETER`].
 //!
 //! See the debug views design note in the Contribute documentation for the whole mechanism.
-//!
-//! [`RenderPassBuilder::debug_views`]: crate::rendering::render_pass::RenderPassBuilder::debug_views
 
 #![expect(
 	clippy::disallowed_types,
@@ -25,7 +23,6 @@ use serde::Serialize;
 use smallvec::SmallVec;
 
 use crate::configuration::{Accepts, ConfigurationPort, ConfigurationUpdate, ConfigurationValue};
-use crate::rendering::pipelines::visibility::VisibilityFeatures;
 use crate::rendering::{PendingUpdates, apply_pending_updates};
 
 /// The most debug targets a sink's pool holds, as many as the shaders' `debug_view_targets` arrays declare.
@@ -37,25 +34,39 @@ pub const DEFAULT_DEBUG_TARGETS: u32 = 4;
 /// The name every view-writing shader declares the pool under, as an arrayed storage image.
 pub const DEBUG_VIEW_TARGETS_BINDING: &str = "debug_view_targets";
 
+/// The startup parameter, inside the `render` parameters, that builds debug views into the project. Absent, debug
+/// builds have them and release builds do not. See [`DebugViews`].
+pub const DEBUG_VIEWS_ENABLED_PARAMETER: &str = "debug-views.enabled";
+
 /// The `DebugViewSettings` struct carries the startup choices the renderer makes about debug views to every sink
 /// builder: whether the project built them in, and how large each sink's pool is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DebugViewSettings {
-	/// Whether the build has debug views; see [`VisibilityFeatures::debug_views`].
+	/// Whether the build has debug views; see [`DEBUG_VIEWS_ENABLED_PARAMETER`].
 	pub(crate) enabled: bool,
 	/// How many targets each sink's pool holds, from `1` to [`MAX_DEBUG_TARGETS`].
 	pub(crate) pool_size: u32,
 }
 
 impl DebugViewSettings {
-	/// Reads the settings from the `render` subtree of the startup parameters: `debug-views.enabled` through
-	/// [`VisibilityFeatures`] and `debug.targets`, a whole number from `1` to `15`, for the pool size.
+	/// Reads the settings from the `render` subtree of the startup parameters: [`DEBUG_VIEWS_ENABLED_PARAMETER`], as
+	/// the visibility feature set reads it, and `debug.targets`, a whole number from `1` to `15`, for the pool size.
 	///
 	/// # Panics
 	///
 	/// Panics when `debug.targets` is not a whole number in range.
-	pub(crate) fn from_parameters(parameters: impl crate::application::parameters::Parameters + Copy) -> Self {
-		let enabled = VisibilityFeatures::from_parameters(parameters).debug_views;
+	pub(crate) fn from_parameters(parameters: impl resource_management::parameters::Parameters + Copy) -> Self {
+		// Absent, debug builds have debug views and release builds do not, as the visibility feature set decides.
+		let enabled = parameters
+			.get_parameter(DEBUG_VIEWS_ENABLED_PARAMETER)
+			.map_or(cfg!(debug_assertions), |parameter| {
+				parameter.as_bool().unwrap_or_else(|| {
+					panic!(
+						"Parameter `render.{DEBUG_VIEWS_ENABLED_PARAMETER}` is invalid. The most likely cause is that `{}` is neither `true` nor `false`.",
+						parameter.value()
+					)
+				})
+			});
 		let pool_size = parameters.get_parameter("debug.targets").map_or(DEFAULT_DEBUG_TARGETS, |parameter| {
 			parameter
 				.parse::<u32>()
@@ -75,7 +86,7 @@ impl DebugViewSettings {
 /// The `DebugViews` struct hands a pass the debug target pool and tells it, each frame, which of its views to write
 /// and where.
 ///
-/// Get one from [`RenderPassBuilder::debug_views`](crate::rendering::render_pass::RenderPassBuilder::debug_views).
+/// Get one from `RenderPassBuilder::debug_views`.
 /// Bind [`Self::targets`] where the shader declares `debug_view_targets`, and write [`Self::shown`] to the shader's
 /// `debug_view_first_slot` member and the `bool` members after it, one per view, every frame. The renderer carries which
 /// views are shown on the [`Sink`](crate::rendering::Sink) it prepares the pass with.

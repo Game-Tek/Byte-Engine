@@ -14,19 +14,19 @@
 //! Typical headed applications call `setup_default_input`, let
 //! `GraphicsApplication` record window and gamepad events, and declare
 //! [`Action`] values through
-//! [`GraphicsApplication::world`](crate::application::graphics::GraphicsApplication::world).
+//! `GraphicsApplication::world`.
 //! Applications that layer input own the collector and its sinks; translate
 //! window events with `process_default_window_input`. Use [`utils`] to
 //! register the standard mouse, keyboard, or gamepad classes.
 //!
 //! [`Value`] is the erased value passed through the runtime; typed action
-//! declarations use [`action::InputValue`] to constrain supported value types.
+//! declarations use [`trigger::InputValue`] to constrain supported value types.
 //!
 //! See [Respond to input](/docs/use/input) for the action and sink workflow,
 //! and [Input](/docs/reference/input) for the device, trigger, and action model.
 
 use super::utils::RGBA;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 
 /// Declares an input identity: a 31-bit registration index behind [`HANDLE_TAG`], so no identity is zero.
 macro_rules! input_handle {
@@ -61,6 +61,7 @@ mod collector;
 #[cfg(feature = "headed")]
 pub(crate) mod gamepad;
 mod gesture;
+mod mapping;
 mod queue;
 mod registry;
 mod resolve;
@@ -78,14 +79,15 @@ pub use action::ActionHandle;
 pub use action::TriggerMode;
 pub use axis::{Axis2, Axis3};
 pub use bindings::{Binding, Bindings};
-pub use collector::{InputCollector, SinkHandle, SourceEvent};
+pub use collector::{InputCollector, SourceEvent};
 pub use device::{DeviceHandle, SetDeviceOutput};
 use math::Quaternion;
+pub use queue::SinkHandle;
 pub use seat::SeatHandle;
 pub use sink::{Capture, InputSink, ResolvedAction};
 pub use trigger::{TriggerHandle, TriggerReference};
 
-use self::action::InputValue;
+use self::trigger::InputValue;
 
 /// The [`Types`] enum identifies the value representation accepted by input
 /// triggers and actions.

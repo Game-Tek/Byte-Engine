@@ -389,8 +389,8 @@ fn radical_inverse(mut index: u64, base: u64) -> f32 {
 /// The [`Renderer`] struct owns graphics queues, render targets, scene pipelines,
 /// and per-sink render passes.
 ///
-/// [`crate::application::graphics::GraphicsApplication::new`] creates the renderer, connects its resource manager,
-/// and starts its pipeline compilation servers. Prefer the setup helpers in [`crate::application::graphics`] to
+/// `crate::application::graphics::GraphicsApplication::new` creates the renderer, connects its resource manager,
+/// and starts its pipeline compilation servers. Prefer the setup helpers in `crate::application::graphics` to
 /// compose it. For custom composition, add a [`PipelineManager`] and sink-local [`RenderPass`] values, then register
 /// windows and cameras.
 pub struct Renderer {
@@ -541,7 +541,7 @@ impl Renderer {
 	/// - `debug.targets`: How many debug targets each sink's pool holds, from 1 to 15, which is how many debug views
 	///   can be shown at once. Defaults to 4.
 	/// - `debug-views.enabled`: Whether this build can show debug views; see
-	///   [`crate::rendering::pipelines::visibility::VisibilityFeatures`]. Defaults to on in debug builds only.
+	///   `crate::rendering::pipelines::visibility::VisibilityFeatures`. Defaults to on in debug builds only.
 	/// - `pipeline-compilation.threads`: Sets how many threads compile pipelines. Defaults to half the
 	///   available cores, between one and four.
 	/// - `swapchain.images`: Sets how many swapchain images each window requests. Backends clamp it to what
@@ -728,7 +728,7 @@ impl Renderer {
 	///
 	/// When the first window opens, the renderer reads the fusions in the resource store from it. In debug builds it
 	/// also listens for replaced resources and recompiles the pipelines built from them. Call it in any order relative
-	/// to adding pipeline managers and render passes. [`crate::application::graphics::GraphicsApplication::new`] calls
+	/// to adding pipeline managers and render passes. `crate::application::graphics::GraphicsApplication::new` calls
 	/// it for you.
 	pub fn set_resource_manager(&mut self, resource_manager: &EntityHandle<ResourceManager>) {
 		self.resource_manager = Some(resource_manager.clone());
@@ -1339,7 +1339,7 @@ impl Renderer {
 	/// Windows created afterwards open in the background ([`ghi::window::Features::BACKGROUND`]) and present without
 	/// waiting for a display refresh, and every window renders each frame whether or not it can be seen. The caller
 	/// paces frames, as the `unattended` application parameter does in
-	/// [`crate::application::graphics::GraphicsApplication`].
+	/// `crate::application::graphics::GraphicsApplication`.
 	pub fn set_unattended(&mut self, unattended: bool) {
 		self.unattended = unattended;
 	}
@@ -1552,7 +1552,7 @@ impl Renderer {
 		transforms: &ShownTransforms,
 		frame_allocator: &bumpalo::Bump,
 		alley: &mut crate::core::alley::Alley,
-		screenshot_requests: &[(usize, &crate::inspector::screenshot::ScreenshotCapture)],
+		screenshot_requests: &[(usize, &ScreenshotCapture)],
 		time: crate::time::MediaTime,
 		frame_interval: crate::time::MediaTime,
 	) -> (u64, Vec<Result<ghi::TextureReadback, RendererScreenshotError>>) {
@@ -1948,9 +1948,8 @@ impl Renderer {
 	fn resolve_screenshot_capture(
 		&self,
 		sink: usize,
-		capture: &crate::inspector::screenshot::ScreenshotCapture,
+		capture: &ScreenshotCapture,
 	) -> Result<ResolvedScreenshotCapture, RendererScreenshotError> {
-		use crate::inspector::screenshot::ScreenshotCapture;
 		if self.sinks.get(sink).is_none_or(Option::is_none) {
 			return Err(RendererScreenshotError::SinkNotFound);
 		}
@@ -2399,6 +2398,30 @@ fn record_captures(
 	}
 }
 
+/// The `ScreenshotCapture` enum identifies where a screenshot is transferred from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScreenshotCapture {
+	FinalSwapchain,
+	AfterPass {
+		pass: String,
+		target: String,
+	},
+	/// A named render-graph target of a scene pipeline, such as an intermediate lighting buffer.
+	///
+	/// The renderer reads it after every scene pipeline has recorded its work for the frame, before post-processing.
+	SceneTarget {
+		target: String,
+	},
+	/// The copy of a history target that the previous frame wrote, which is what this frame's passes read as history.
+	///
+	/// Only targets created with
+	/// [`create_history_target`](crate::rendering::render_pass::RenderPassBuilder::create_history_target), such as
+	/// `Lit` and `Depth`, keep one. The copy holds no usable data on a sink's first frame or right after a resize.
+	PreviousSceneTarget {
+		target: String,
+	},
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RendererScreenshotError {
 	SinkNotFound,
@@ -2418,33 +2441,31 @@ use ghi::{
 	frame::Frame as _,
 	queue::{Queue as _, QueueExecution as _},
 };
+use resource_management::parameters::Parameters;
 use resource_management::resource::resource_manager::ResourceManager;
 use smallvec::SmallVec;
 use tracing::debug_span;
 use utils::{Box, Extent};
 
-use super::{
-	configuration::{apply_render_pass_configuration, declare_render_passes, set_render_pass_state},
-	targets::{FirstUse, RenderNode, RenderTargets, SinkExtents},
-};
+use super::configuration::{apply_render_pass_configuration, declare_render_passes, set_render_pass_state};
+use crate::rendering::render_targets::{FirstUse, RenderNode, RenderTargets, SinkExtents};
 use crate::rendering::{
 	PendingUpdates,
 	debug_views::{DebugViewCatalog, DebugViewRegistry, DebugViewSettings, PendingDebugView, apply_debug_view_configuration},
 	render_passes::debug_view::DebugViewPresentPass,
 };
 use crate::rendering::{
+	render_pass::bypass::ImageBypassPass,
 	render_pass::{
 		Installed, InstalledBackground, InstalledFeature, InstalledPasses, InstalledSceneBackground, MainPlace,
 		MainRenderTarget, PassHints, RenderFeature, RenderFeatureId, RenderPass, RenderPassBuilder, RenderPassState,
 		SceneBackground, SceneBackgroundFrame, SinkScope,
 		pixel_steps::{Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, load_fusions, plan},
 	},
-	render_passes::blit::ImageBypassPass,
 };
 use crate::{
-	application::parameters::Parameters,
 	configuration::ConfigurationPort,
-	core::{EntityHandle, factory::Handle},
+	core::{EntityHandle, handle::Handle},
 	metrics::{MetricId, MetricKind, Metrics},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, PipelineManagerServer, RenderImage, SceneId, ShownTransforms, Sink,

@@ -36,6 +36,30 @@ pub(super) struct Trigger<A: std::alloc::Allocator> {
 	pub(super) transient: bool,
 }
 
+/// The [`InputValue`] trait marks typed values supported by the input runtime.
+///
+/// It is primarily used with [`TriggerDescription`]
+/// and should only be implemented when a matching [`Value`] representation
+/// exists.
+pub trait InputValue: Default + Clone + Copy + 'static {
+	/// Returns the representation used by this input's [`Value`] conversion.
+	fn get_type() -> Types
+	where
+		Self: Into<Value>,
+	{
+		Self::default().into().into()
+	}
+}
+
+impl InputValue for bool {}
+impl InputValue for i32 {}
+impl InputValue for char {}
+impl InputValue for f32 {}
+impl InputValue for Axis2 {}
+impl InputValue for Axis3 {}
+impl InputValue for Quaternion {}
+impl InputValue for RGBA {}
+
 /// The `TriggerDescription` struct describes a control when it is registered with
 /// [`InputCollector::register_trigger`](crate::input::InputCollector::register_trigger).
 ///
@@ -128,4 +152,4 @@ input_handle! {
 use math::Quaternion;
 use utils::RGBA;
 
-use super::{Axis2, Axis3, Types, Value, action::InputValue, device::DeviceClassHandle};
+use super::{Axis2, Axis3, Types, Value, device::DeviceClassHandle};

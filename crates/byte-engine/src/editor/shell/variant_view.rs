@@ -9,9 +9,9 @@ use super::resource_panels::{Drawer, Side, base, hold};
 use super::{MUTED, Shell, block, labelled_line, read_typed, setting_style, solid, typing_style, value_well};
 use crate::editor::variant::{self, Kind};
 use crate::ui::flow;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// How much of a parameter's row its field takes; the name takes the rest.

@@ -2,7 +2,7 @@ use math::Orientation;
 
 /// The `Orientable` trait provides an orientation to cameras, lights, renderables, and physics systems.
 ///
-/// Types backed by [`crate::gameplay::Transform`] should implement
+/// Types backed by [`crate::space::Transform`] should implement
 /// [`crate::space::Transformable`] and use its blanket implementation.
 pub trait Orientable {
 	/// Returns the object's orientation.

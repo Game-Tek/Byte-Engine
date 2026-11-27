@@ -93,7 +93,7 @@ pub enum PhotometricIntensity {
 	/// Takes a point or cone light's calibrated intensity and angular distribution from a baked IES profile; see
 	/// [`super::IesProfile::new`].
 	///
-	/// The associated [`crate::gameplay::Transform`] maps local `+Z` to the emission axis, local `+X` to the IES C0
+	/// The associated [`crate::space::Transform`] maps local `+Z` to the emission axis, local `+X` to the IES C0
 	/// tangent, and local `+Y` to the C90 tangent. The light's color tints the profile with unit luminance. The
 	/// visibility pipeline resolves the profile asynchronously; until it reaches the GPU, the light uses its dimmed
 	/// unit-luminance color as a fallback.

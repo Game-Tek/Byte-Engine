@@ -49,10 +49,8 @@ use utils::{
 	sync::{Mutex, MutexGuard},
 };
 
-use crate::core::{
-	channel::DefaultChannel,
-	factory::{Creator, Factory, Handle},
-	message_observer::{MessageObservationError, MessageObserver, ObservedType},
+use crate::core::message_observer::{
+	ListenerSnapshot, MessageObservationError, MessageObserver, ObservedType, PoolSnapshot, TopicSnapshot,
 };
 
 /// Bytes in one pool chunk. A chunk holds whole slots of one message type, so
@@ -206,39 +204,6 @@ impl fmt::Display for MessageRouteError {
 
 impl std::error::Error for MessageRouteError {}
 
-/// The `ListenerSnapshot` struct reports how far one typed listener lags its route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ListenerSnapshot {
-	/// Messages published on the route that this listener has not read yet.
-	pub behind: u64,
-	/// Source location of the call that created the listener.
-	pub created_at: &'static Location<'static>,
-}
-
-/// The `TopicSnapshot` struct reports one typed route's current state for diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TopicSnapshot {
-	pub topic_id: usize,
-	pub scope_id: u64,
-	pub scope: Arc<str>,
-	pub message_type: &'static str,
-	pub active_listeners: usize,
-	/// Messages published on this route since the bus was created.
-	pub published: u64,
-	/// Pool chunks this route currently holds.
-	pub chunks: usize,
-	/// The listener furthest behind the route's latest message, if any listener exists.
-	pub slowest_listener: Option<ListenerSnapshot>,
-}
-
-/// The `PoolSnapshot` struct reports the shared chunk pool's state for diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolSnapshot {
-	pub chunks: usize,
-	/// Times a publisher had to wait for a chunk because the pool was exhausted.
-	pub waits: u64,
-}
-
 /// The `MessageBus` struct owns one shared chunk pool and the lazy route registry over it.
 #[derive(Clone)]
 pub struct MessageBus {
@@ -361,35 +326,6 @@ impl MessageScope {
 		&self.bus
 	}
 
-	/// Acquires the canonical typed channel in this scope, registering it on first use.
-	///
-	/// Next, create listeners before publishing messages that they must observe.
-	pub fn channel<M>(&self) -> DefaultChannel<M>
-	where
-		M: Clone + Send + Sync + 'static,
-	{
-		self.try_channel().unwrap_or_else(|error| panic!("{error}"))
-	}
-
-	/// Tries to acquire the canonical typed channel in this scope.
-	pub fn try_channel<M>(&self) -> Result<DefaultChannel<M>, MessageRouteError>
-	where
-		M: Clone + Send + Sync + 'static,
-	{
-		self.topic().map(DefaultChannel::from_topic)
-	}
-
-	/// Acquires the canonical creation factory for `T` in this scope.
-	///
-	/// The factory registers `CreateMessage<T>` only when this method is first
-	/// called, so application-defined types require no startup declaration.
-	pub fn factory<T>(&self) -> Factory<T>
-	where
-		T: Clone + Send + Sync + 'static,
-	{
-		Factory::from_channel(self.channel())
-	}
-
 	/// Returns this scope's diagnostic name.
 	pub fn name(&self) -> &str {
 		&self.name
@@ -474,15 +410,6 @@ impl MessageScope {
 /// A scope creates entities through its canonical factories, so `scope.create(a).with(b)` publishes every
 /// representation of one entity under one handle. A system that must observe the creation takes its listener
 /// through [`MessageScope::factory`] first.
-impl<T> Creator<T> for MessageScope
-where
-	T: Clone + Send + Sync + 'static,
-{
-	fn publish(&self, handle: Handle, value: T) {
-		self.factory::<T>().derive(handle, value);
-	}
-}
-
 impl fmt::Debug for MessageScope {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
@@ -1571,7 +1498,7 @@ where
 
 	/// Removes one terminally deleted handle from the optional entity catalog.
 	#[inline(always)]
-	pub(crate) fn forget_entity(&self, handle: crate::core::factory::Handle) {
+	pub(crate) fn forget_entity(&self, handle: crate::core::handle::Handle) {
 		if let Some(observer) = &self.core.observer {
 			observer.forget_entity(handle);
 		}

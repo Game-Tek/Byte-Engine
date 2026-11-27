@@ -24,6 +24,7 @@ use super::{
 	GeometryCounts, MeshPrimitive, MeshRanges, PrimitiveLevels, SKINNING_JOINTS_STRIDE, SKINNING_NORMAL_STRIDE,
 	SKINNING_POSITION_STRIDE, SKINNING_WEIGHTS_STRIDE,
 };
+use crate::rendering::loading::{StagingLease, UploadStagingArena};
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
 use crate::rendering::pipelines::visibility::layout::{
 	MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex,
@@ -31,7 +32,6 @@ use crate::rendering::pipelines::visibility::layout::{
 	level_sphere,
 };
 use crate::rendering::pipelines::visibility::lod::{MeshLod, MeshLods};
-use crate::rendering::resource_loading::{StagingLease, UploadStagingArena};
 
 /// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
 const RESOURCE_MESHLET_STRIDE: usize = 52;

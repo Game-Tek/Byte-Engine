@@ -12,16 +12,17 @@ use utils::hash::HashMap;
 use super::emitter::ParticleEmitter;
 use super::loader::ParticleSystemLoader;
 use super::shader_data::{MAX_EMITTERS, ParticleFrameData, ParticlePushConstants, ShaderParticle, ShaderSpawn};
-use crate::core::factory::{CreateMessage, Handle};
 use crate::core::listener::{DefaultListener, Listener as _};
 use crate::core::message::DeleteMessage;
 use crate::core::message_bus::MessageScope;
-use crate::gameplay::Transform;
+use crate::core::{factory::CreateMessage, handle::Handle};
+use crate::rendering::adoption::PublishedSets;
 use crate::rendering::loading::{Event, LoaderClient};
 use crate::rendering::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
-use crate::rendering::set_layout::{PipelineSets, PublishedSets, Resource};
+use crate::rendering::set_layout::{PipelineSets, Resource};
 use crate::rendering::{PipelineManagerClient, PipelineRef, ShownTransforms, Sink};
+use crate::space::Transform;
 use crate::time::MediaTime;
 
 /// The longest step one frame simulates, in seconds. A longer hitch slows particles down instead of scattering them.
@@ -31,7 +32,7 @@ const LONGEST_STEP: f32 = 0.1;
 /// system once, turns emitters into spawn requests, and records the GPU simulation and draw for every camera.
 ///
 /// Register it after the scene pipeline whose `main` color and `depth` it draws into, through
-/// [`crate::application::graphics::setup_particles`]. Emitters arrive as [`ParticleEmitter`] creations on the world
+/// `crate::application::graphics::setup_particles`. Emitters arrive as [`ParticleEmitter`] creations on the world
 /// it was built from.
 pub struct ParticleManager {
 	systems_loader: LoaderClient<ParticleSystemLoader>,

@@ -19,7 +19,7 @@ use resource_management::{
 use super::*;
 use crate::{
 	audio::graph::{AudioGraph, CompiledAudioGraph, PreparedAudioGraphRenderPlan},
-	core::{EntityHandle, async_runtime, factory::Handle},
+	core::{EntityHandle, async_runtime, handle::Handle},
 };
 
 #[derive(Debug)]

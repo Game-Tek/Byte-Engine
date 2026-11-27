@@ -3,9 +3,9 @@
 //!
 //! The application keeps each preference under the `accessibility.` settings, follows the operating system's
 //! [`ghi::window::Preferences`] where the player didn't choose, and hands the result to the systems it changes:
-//! [`crate::application::graphics::GraphicsApplication::motion`] gives a UI engine its [`MotionPreference`] through
+//! `crate::application::graphics::GraphicsApplication::motion` gives a UI engine its [`MotionPreference`] through
 //! [`crate::ui::layout::engine::Engine::set_motion`], and
-//! [`crate::application::graphics::GraphicsApplication::text_scale`] its text scale through
+//! `crate::application::graphics::GraphicsApplication::text_scale` its text scale through
 //! [`crate::ui::layout::engine::Engine::set_text_scale`].
 
 use crate::configuration::{Accepts, Read, Setting};
@@ -13,7 +13,7 @@ use crate::configuration::{Accepts, Read, Setting};
 /// The `MotionPreference` enum lets a player who gets sick from movement on screen ask for less of it.
 ///
 /// Under [`Self::Reduced`], UI animations jump to where they're headed and motion blur draws nothing. Read it from
-/// [`crate::application::graphics::GraphicsApplication::motion`] and pass it to
+/// `crate::application::graphics::GraphicsApplication::motion` and pass it to
 /// [`crate::ui::layout::engine::Engine::set_motion`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MotionPreference {

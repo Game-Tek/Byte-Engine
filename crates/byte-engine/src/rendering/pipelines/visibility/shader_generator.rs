@@ -17,6 +17,7 @@ use resource_management::asset::handler::implementations::bema::{
 	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules,
 };
 use resource_management::bemx;
+use resource_management::parameters::Parameters;
 use resource_management::resource::storage_backend::Query;
 use resource_management::resources::material::{SpecializationConstant, SpecializationValue};
 use resource_management::shader::generator::ShaderGenerationSettings;
@@ -27,8 +28,8 @@ pub(super) use sources::{
 	SSGI_SURFACE_WEIGHT_SOURCE, WEIGH_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE,
 };
 
+pub(crate) use self::ast::MATERIAL_DEBUG_VIEW_NAMES;
 use self::ast::*;
-pub(crate) use self::ast::{MATERIAL_DEBUG_VIEW_NAMES, remove_statements_reading};
 use self::sources::*;
 use super::VisibilityFeatures;
 use super::features::{COVERAGE_SHADERS, MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant};
@@ -38,7 +39,6 @@ use super::layout::{
 	MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES, MIN_LOCAL_SHADOW_MAP_RESOLUTION, TRANSPARENT_SPECIALIZATION_ID,
 	material_variable_specialization_id,
 };
-use crate::application::parameters::Parameters;
 use crate::rendering::common_shader_generator::common_shader_module;
 
 // The layer modules spell out their array sizes; these guards catch limit changes.
@@ -163,7 +163,7 @@ impl VisibilityShaderGenerator {
 	/// Creates a generator for a project whose `render` parameters, such as `app.parameters().scope("render")`,
 	/// select the features it builds in; see [`VisibilityFeatures::from_parameters`].
 	///
-	/// Next, pass it to [`crate::application::graphics::configure_default_baking`].
+	/// Next, pass it to `crate::application::graphics::configure_default_baking`.
 	pub fn new(parameters: impl Parameters) -> Self {
 		Self::with_features(VisibilityFeatures::from_parameters(parameters))
 	}

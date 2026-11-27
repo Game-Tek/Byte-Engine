@@ -7,6 +7,9 @@
 
 use super::*;
 
+mod binding;
+pub(in super::super) use binding::GraphBinding;
+use binding::{ClipBinding, GroundBinding, GroundPlacement, StateBinding, initial_clip};
 mod look;
 mod matched;
 mod stream;

@@ -149,7 +149,7 @@ impl MeshWork {
 		// Room for every instance, with each phase padded to whole groups.
 		let entries = (instances as usize).next_multiple_of(GROUP_ENTRIES) + PHASES * GROUP_ENTRIES;
 		let instance_list =
-			context.build_buffer(super::render_pass::frame_buffer("Visibility Mesh Work Instances").length(entries));
+			context.build_buffer(super::builders::frame_buffer("Visibility Mesh Work Instances").length(entries));
 		let entry_items =
 			context.build_buffer::<[u32]>(device("Visibility Mesh Work Entry Items", ghi::Uses::Storage, entries));
 		let group_items = context.build_buffer::<[[u32; 2]]>(device(

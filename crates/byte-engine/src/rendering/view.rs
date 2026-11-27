@@ -128,7 +128,7 @@ impl View {
 	/// `extent` pixels, with `x` growing right and `y` growing down. Depth is unchanged.
 	///
 	/// Temporal antialiasing renders each frame through a different sub-pixel offset; see
-	/// [`Sink::with_jitter`](crate::rendering::Sink::with_jitter).
+	/// `Sink::with_jitter`.
 	pub fn with_pixel_offset(&self, offset: [f32; 2], extent: utils::Extent) -> Self {
 		// A clip-space translation scaled by w moves every point by the same amount in normalized device coordinates,
 		// whose y grows up, while pixel rows grow down.

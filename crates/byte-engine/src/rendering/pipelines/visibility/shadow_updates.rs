@@ -463,9 +463,9 @@ mod tests {
 		schedule_updates(candidates, budget, false).to_vec()
 	}
 
-	use crate::gameplay::Transform;
 	use crate::rendering::lights::{ConeLight, LightColor, PhotometricIntensity};
 	use crate::rendering::pipelines::visibility::shadow_selection::{LocalShadow, SunShadow};
+	use crate::space::Transform;
 
 	fn cone() -> ConeLight {
 		ConeLight::new(

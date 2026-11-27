@@ -7,12 +7,12 @@
 
 use byte_engine::{
 	MediaTime,
-	application::Time,
 	core::{
 		channel::{Channel as _, DefaultChannel},
 		message_bus::MessageScope,
 	},
 	gameplay::Runtime,
+	time::Time,
 };
 use divan::{Bencher, counter::ItemsCount};
 

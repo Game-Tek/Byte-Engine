@@ -378,35 +378,6 @@ impl PipelineSets {
 	}
 }
 
-/// The `PublishedSets` struct holds the descriptor sets of one pipeline whose layouts are only known once it is
-/// published, and makes them again when the pipeline is rebuilt.
-///
-/// Keep one next to the pipeline's [`PipelineRef`](crate::rendering::PipelineRef) and call [`Self::get`] each
-/// frame before recording.
-#[derive(Clone, Copy, Default)]
-pub struct PublishedSets(crate::rendering::render_pass::Adoption<PipelineSets>);
-
-impl PublishedSets {
-	/// Returns the pipeline's sets, creating them with [`create_sets`] the first time the pipeline is available and
-	/// after each rebuild. Returns `None` while the pipeline is unavailable, or when `resources` do not match its
-	/// layouts, which is logged once per revision.
-	pub fn get(
-		&mut self,
-		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
-		pipeline: crate::rendering::PipelineRef,
-		name: &str,
-		resources: &[Resource],
-	) -> Option<PipelineSets> {
-		self.0.get(pipeline_manager, pipeline, name, || {
-			let layouts = pipeline_manager.sets(pipeline).expect(
-				"A published pipeline has no descriptor set layouts. The most likely cause is a publish that set the pipeline ready without its sets.",
-			);
-			create_sets(frame, name, &layouts, resources)
-		})
-	}
-}
-
 /// Creates the descriptor sets a published pipeline reads, one per layout its shaders use, and binds `resources` to
 /// them by BESL name.
 ///
@@ -518,7 +489,7 @@ impl Resource {
 	}
 
 	/// Binds the previous frame's copy of `image`, which needs a copy per frame in flight, such as a target from
-	/// [`crate::rendering::render_pass::RenderPassBuilder::create_history_target`], sampled through `sampler`. Temporal
+	/// `crate::rendering::render_pass::RenderPassBuilder::create_history_target`, sampled through `sampler`. Temporal
 	/// passes read what they or an earlier pass wrote one frame before.
 	pub fn previous_frame(name: &'static str, image: impl Into<ghi::BaseImageHandle>, sampler: ghi::SamplerHandle) -> Self {
 		Self::PreviousFrame(name, image.into(), sampler)

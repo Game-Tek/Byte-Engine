@@ -15,6 +15,7 @@ mod gym_view;
 mod hint_bar;
 mod level_slider;
 mod mesh_view;
+mod panels;
 mod preview_view;
 mod resource_panels;
 mod texture_view;
@@ -23,9 +24,11 @@ mod variant_view;
 
 use std::rc::Rc;
 
+pub use panels::{Button, Label, Panel};
+pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::editor::drawer;
 use crate::editor::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
 use crate::editor::gizmo::Tool;
@@ -34,13 +37,13 @@ use crate::editor::layers::{Layer, Layers};
 use crate::editor::palette;
 use crate::editor::scene::SceneEntity;
 use crate::ui::animation::Smoothing;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
 	Anchor, AnimationHandle, ConcreteLayer, LayoutExtent, LinearGradient, Position, Size, Sizing, Transform, UiPoint, Vector,
 	VectorView, draw_vector, flow,
 };
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
@@ -116,7 +119,7 @@ pub struct Shell {
 	/// Text a click asked to put on the clipboard, until the editor puts it there.
 	pub(crate) copy: Option<String>,
 	/// The panels the application registered for its component types, which the entity panel shows at its bottom.
-	pub(crate) panels: Vec<crate::editor::panels::Registration>,
+	pub(crate) panels: Vec<panels::Registration>,
 	/// The messages the application's panels posted, by entity and type, with their JSON payloads, until the editor
 	/// posts them through the inspector.
 	pub(crate) posts: Vec<(Handle, &'static str, String)>,
@@ -1215,7 +1218,7 @@ async fn panel_block(
 	entity: Handle,
 	index: usize,
 	title: &str,
-	mount: crate::editor::panels::Mount,
+	mount: panels::Mount,
 ) -> EvaluationContext<Shell> {
 	let key = format!("panel {index} {}", entity.id());
 	let (mut block, _) = block(blocks, &key, title).await;
@@ -1869,10 +1872,10 @@ mod tests {
 	fn an_entity_shows_the_panels_of_the_components_it_has() {
 		use std::rc::Rc;
 
+		use super::panels::Registration;
 		use crate::core::factory::Factory;
-		use crate::editor::panels::Registration;
 		use crate::editor::scene::SceneEntity;
-		use crate::gameplay::Transform;
+		use crate::space::Transform;
 
 		let registration = |component: &'static str| Registration {
 			component,

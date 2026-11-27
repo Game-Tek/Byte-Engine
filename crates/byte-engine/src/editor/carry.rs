@@ -4,10 +4,10 @@
 //! mesh or light spawns as, and where a pointer's ray lands when nothing physical is under it. Spawning, moving, and
 //! deleting are the editor's, through the inspector.
 
-use crate::core::factory::Handle;
-use crate::gameplay::Transform;
+use crate::core::handle::Handle;
 use crate::gameplay::level::level_entity_handle_from_root;
 use crate::math::{Orientation, Point, Ray, Vector};
+use crate::space::Transform;
 
 /// The `Light` struct is one kind of light the palette places, with the settings a new one starts with.
 #[derive(Debug, PartialEq)]

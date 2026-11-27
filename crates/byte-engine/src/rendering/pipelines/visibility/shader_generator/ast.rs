@@ -1,11 +1,10 @@
 //! The statements wrapped around a material body, and the parser-tree transforms applied to them.
 
-use std::borrow::Cow;
-
-use besl::parser::{ElseBranch, Expressions, Node, Nodes};
+use besl::parser::{Node, Nodes};
 
 use super::sources::*;
 use crate::rendering::pipelines::visibility::VisibilityFeatures;
+use crate::rendering::pipelines::visibility::features::remove_statements_reading;
 
 /// Parses one reusable BESL helper function from an isolated source scope.
 pub(super) fn parse_besl_function(source: &'static str) -> Node<'static> {
@@ -29,67 +28,6 @@ pub(super) fn parse_besl_statements(source: &'static str) -> Vec<Node<'static>> 
 	match parse_besl_function(source).node_mut() {
 		Nodes::Function { statements, .. } => std::mem::take(statements),
 		_ => panic!("Invalid helper `{source}`. The most likely cause is that its BESL source no longer defines a function."),
-	}
-}
-
-/// Visits every expression under a function body, parents before children.
-fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Expressions<'a>)) {
-	match node.node_mut() {
-		Nodes::Function { statements, .. } => statements.iter_mut().for_each(|statement| walk_expressions(statement, visit)),
-		Nodes::Conditional {
-			condition,
-			statements,
-			else_branch,
-		} => {
-			walk_expressions(condition, visit);
-			statements
-				.iter_mut()
-				.chain(else_branch.as_mut().map_or(&mut [][..], ElseBranch::statements_mut))
-				.for_each(|statement| walk_expressions(statement, visit));
-		}
-		Nodes::Match { scrutinee, arms } => {
-			walk_expressions(scrutinee, visit);
-			arms.iter_mut()
-				.flat_map(|arm| &mut arm.statements)
-				.for_each(|statement| walk_expressions(statement, visit));
-		}
-		Nodes::ForLoop {
-			initializer,
-			condition,
-			update,
-			statements,
-		} => {
-			walk_expressions(initializer, visit);
-			walk_expressions(condition, visit);
-			walk_expressions(update, visit);
-			statements.iter_mut().for_each(|statement| walk_expressions(statement, visit));
-		}
-		Nodes::Expression(expression) => {
-			visit(expression);
-			match expression {
-				Expressions::Call { parameters, .. } | Expressions::Expression(parameters) => {
-					parameters.iter_mut().for_each(|parameter| walk_expressions(parameter, visit));
-				}
-				Expressions::RecordLiteral { fields } => {
-					fields.iter_mut().for_each(|field| walk_expressions(&mut field.value, visit))
-				}
-				Expressions::Accessor { left, right } | Expressions::Operator { left, right, .. } => {
-					walk_expressions(left, visit);
-					walk_expressions(right, visit);
-				}
-				Expressions::Unary { operand, .. } => walk_expressions(operand, visit),
-				Expressions::Return { value: Some(value) } | Expressions::Yield { value } => walk_expressions(value, visit),
-				Expressions::Macro { body, .. } => walk_expressions(body, visit),
-				Expressions::Return { value: None }
-				| Expressions::Member { .. }
-				| Expressions::Literal { .. }
-				| Expressions::VariableDeclaration { .. }
-				| Expressions::Continue
-				| Expressions::Break
-				| Expressions::Discard => {}
-			}
-		}
-		_ => {}
 	}
 }
 
@@ -315,84 +253,3 @@ pub(crate) const MATERIAL_DEBUG_VIEW_NAMES: [&str; MATERIAL_DEBUG_VIEWS.len()] =
 	}
 	names
 };
-
-/// Removes every statement, at any depth, that reads the member `name`, or any member starting with `name` when it ends
-/// in `_`: a conditional whose condition reads it, with its whole block, and any other statement that reads it, such as
-/// a `let` or a `write`.
-///
-/// A removed `let` takes the statements after it that read its local with it, so a feature's code may keep a value
-/// in a local, as in `let slot: u32 = parameters.debug_view_first_slot; if (parameters.debug_view_normals) { ... }`.
-///
-/// A conditional or loop that does not read it keeps its block, minus the statements inside that do. Backends emit
-/// only what `main` reaches, so this also drops the bindings and helpers only the removed statements used.
-pub(crate) fn remove_statements_reading<'a>(statements: &mut Vec<Node<'a>>, name: &'a str) {
-	remove_statements_reading_any(statements, &mut vec![Cow::Borrowed(name)]);
-}
-
-/// Removes the statements that read any of `names`, adding the local of each removed `let` to `names` for the
-/// statements after it. A nested block's removed locals go out of scope when the block ends.
-fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut Vec<Cow<'a, str>>) {
-	let reads_any = |node: &mut Node<'a>, names: &[Cow<'a, str>]| {
-		let mut reads = false;
-		walk_expressions(node, &mut |expression| {
-			// A name ending in `_` is a prefix, which a feature uses to mark code that reads any of several members.
-			reads |= matches!(expression, Expressions::Member { name } if names.iter().any(|read| read == name || (read.ends_with('_') && name.starts_with(read.as_ref()))));
-		});
-		reads
-	};
-	// Runs `remove` on a nested block, then forgets the locals the block declared.
-	let in_scope = |names: &mut Vec<Cow<'a, str>>, statements: &mut Vec<Node<'a>>| {
-		let outer = names.len();
-		remove_statements_reading_any(statements, names);
-		names.truncate(outer);
-	};
-
-	statements.retain_mut(|statement| match statement.node_mut() {
-		Nodes::Conditional {
-			condition,
-			statements,
-			else_branch,
-		} => {
-			if reads_any(condition, names) {
-				return false;
-			}
-			in_scope(names, statements);
-			*else_branch = match else_branch.take() {
-				Some(ElseBranch::Block(mut statements)) => {
-					in_scope(names, &mut statements);
-					Some(ElseBranch::Block(statements))
-				}
-				Some(ElseBranch::If(conditional)) => {
-					// An `else if` is one conditional: dropping it drops the whole link, as a block would be.
-					let mut link = vec![*conditional];
-					in_scope(names, &mut link);
-					link.pop().map(|conditional| ElseBranch::If(Box::new(conditional)))
-				}
-				None => None,
-			};
-			true
-		}
-		Nodes::ForLoop { statements, .. } => {
-			in_scope(names, statements);
-			true
-		}
-		Nodes::Match { arms, .. } => {
-			for arm in arms {
-				in_scope(names, &mut arm.statements);
-			}
-			true
-		}
-		_ => {
-			if !reads_any(statement, names) {
-				return true;
-			}
-			// The statements after this one can't read a local it declared.
-			walk_expressions(statement, &mut |expression| {
-				if let Expressions::VariableDeclaration { name, .. } = expression {
-					names.push(name.clone());
-				}
-			});
-			false
-		}
-	});
-}

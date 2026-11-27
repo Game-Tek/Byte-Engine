@@ -15,8 +15,7 @@ use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 use maths_rs::{Quatf, Vec2f, Vec3f, Vec4f};
 
-use crate::core::factory::Handle;
-use crate::gameplay::Transform;
+use crate::core::handle::Handle;
 use crate::ghi;
 use crate::ghi::context::ContextCreate as _;
 use crate::ghi::frame::Frame as _;
@@ -25,6 +24,7 @@ use crate::rendering::render_pass::pixel_steps::PixelStep;
 use crate::rendering::render_pass::simple_tile::Resource;
 use crate::rendering::render_pass::{RenderFeature, RenderFeatureId, RenderPassBuilder};
 use crate::rendering::{Sink, View};
+use crate::space::Transform;
 use crate::utils::Extent;
 
 /// The gizmo's render pipeline, under the game's assets.

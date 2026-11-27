@@ -308,3 +308,28 @@ mod tests {
 		assert!(error <= std::time::Duration::from_nanos(18));
 	}
 }
+
+/// The [`Time`] struct provides frame timing to application systems without exposing
+/// the lifecycle clock owned by the application.
+#[derive(Debug, Clone, Copy)]
+pub struct Time {
+	elapsed: MediaTime,
+	delta: MediaTime,
+}
+
+impl Time {
+	/// Creates frame timing data for systems that run inside an application tick.
+	pub fn new(elapsed: MediaTime, delta: MediaTime) -> Self {
+		Self { elapsed, delta }
+	}
+
+	/// Returns the total time since the application started.
+	pub fn elapsed(&self) -> MediaTime {
+		self.elapsed
+	}
+
+	/// Returns the time since the previous application tick.
+	pub fn delta(&self) -> MediaTime {
+		self.delta
+	}
+}

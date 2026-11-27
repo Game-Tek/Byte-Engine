@@ -29,7 +29,7 @@ keyboard, or a gamepad.
    	},
    	constants::{forward, right, up},
    	core::{Creator as _, channel::Channel as _, factory::Handle, message::DeleteMessage},
-   	gameplay::transform::{Transform, TransformationUpdate},
+   	space::transform::{Transform, TransformationUpdate},
    	input::{Action, ActionBindingDescription, ActionEvent, Axis3, Extract, Function, Types, ValueMapping},
    	math::{Degrees, Orientation, Point, Radians, Scale, UnitVector, Vector, orientation_from_direction},
    	physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
@@ -240,6 +240,6 @@ You can hit targets, but nothing counts yet. [Keep score](/docs/use/sample-proje
 
 - [`Action`](/docs/api/latest/byte_engine/input/action/Action)
 - [`ActionEvent`](/docs/api/latest/byte_engine/input/ActionEvent)
-- [`TransformationUpdate`](/docs/api/latest/byte_engine/gameplay/transform/TransformationUpdate)
+- [`TransformationUpdate`](/docs/api/latest/byte_engine/space/transform/TransformationUpdate)
 - [`DeleteMessage`](/docs/api/latest/byte_engine/core/message/DeleteMessage)
 - [`Physics::flush_deletions`](/docs/api/latest/byte_engine/physics/Physics#method.flush_deletions)

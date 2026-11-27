@@ -8,10 +8,10 @@
 
 use super::{ACCENT, CORNER, MUTED, SQUIRCLE, Shell, TEXT, hairline, hex, panel, solid, top_highlight, vertical, well};
 use crate::editor::gym;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{ConcreteLayer, flow};
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// The Place button's width, enough for a picked asset's name.

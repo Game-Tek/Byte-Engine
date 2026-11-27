@@ -18,7 +18,7 @@ const QUARTER_RESOLUTION: u32 = 4;
 
 /// The `LensFlarePassSettings` struct defines the look of the screen-space lens flare stage.
 ///
-/// Pass it to [`crate::application::graphics::setup_lens_flare_render_pass`] or [`LensFlarePass::with_settings`].
+/// Pass it to `crate::application::graphics::setup_lens_flare_render_pass` or [`LensFlarePass::with_settings`].
 #[derive(Clone, Copy, Debug)]
 pub struct LensFlarePassSettings {
 	/// Scene-linear brightness, after exposure, above which light starts to flare. The prefilter averages each
@@ -110,8 +110,8 @@ impl Entity for LensFlarePass {}
 
 /// The `LensFlare` struct registers lens flare with the settings every sink's [`LensFlarePass`] draws with.
 ///
-/// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_lens_flare_render_pass`].
+/// Register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::application::graphics::setup_lens_flare_render_pass`.
 pub struct LensFlare {
 	pub settings: LensFlarePassSettings,
 }

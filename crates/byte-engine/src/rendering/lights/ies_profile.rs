@@ -4,7 +4,7 @@ use super::PhotometricError;
 ///
 /// Use it through [`super::ConeLight::new_ies`] or [`super::PointLight::new_ies`]. The visibility
 /// pipeline loads the named image asynchronously and applies its dimmed calibrated luminous-intensity
-/// map after the upload completes. The light entity's associated [`crate::gameplay::Transform`] controls
+/// map after the upload completes. The light entity's associated [`crate::space::Transform`] controls
 /// the profile orientation: local `+X` defines the C0 tangent, local `+Y` defines C90, and local `+Z`
 /// defines the emission axis.
 #[derive(Debug, Clone, PartialEq)]

@@ -20,11 +20,9 @@ use utils::Extent;
 use super::min_depth_pyramid::MinDepthPyramidPass;
 use super::{ComputeStage, Pipelines, SinkHistory};
 use crate::rendering::lookup_textures::BLUE_NOISE_SLICES;
+use crate::rendering::pipelines::visibility::features::SSGI_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink};
-
-/// The trace and temporal pipelines, named as [`Pipelines::request`] takes them.
-pub(in super::super) const SSGI_PIPELINES: [&str; 2] = ["ssgi-trace", "ssgi-temporal"];
 
 /// The render-graph name of the diffuse light leaving opaque surfaces, which rays sample one frame later.
 ///

@@ -14,6 +14,8 @@ use std::sync::{
 use ghi::Size as _;
 use utils::color::srgb_to_linear;
 
+use crate::rendering::renderer::ScreenshotCapture;
+
 const SCREENSHOT_QUEUE_CAPACITY: usize = 8;
 
 /// The maximum number of captures one request can select.
@@ -76,30 +78,6 @@ pub struct ScreenshotSelection {
 	pub sink: usize,
 	/// Where in the frame the image is read from.
 	pub capture: ScreenshotCapture,
-}
-
-/// The `ScreenshotCapture` enum identifies where a screenshot is transferred from.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ScreenshotCapture {
-	FinalSwapchain,
-	AfterPass {
-		pass: String,
-		target: String,
-	},
-	/// A named render-graph target of a scene pipeline, such as an intermediate lighting buffer.
-	///
-	/// The renderer reads it after every scene pipeline has recorded its work for the frame, before post-processing.
-	SceneTarget {
-		target: String,
-	},
-	/// The copy of a history target that the previous frame wrote, which is what this frame's passes read as history.
-	///
-	/// Only targets created with
-	/// [`create_history_target`](crate::rendering::render_pass::RenderPassBuilder::create_history_target), such as
-	/// `Lit` and `Depth`, keep one. The copy holds no usable data on a sink's first frame or right after a resize.
-	PreviousSceneTarget {
-		target: String,
-	},
 }
 
 /// The `ScreenshotRequest` struct carries the captures of one request and its one-shot completion channel.

@@ -14,7 +14,7 @@
 //! typing into changes of it, and acting on the chosen entry is the editor's job.
 
 use crate::configuration::{Accepts, Parameter};
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::editor::carry::Light;
 use crate::inspector::fuzzy_find;
 use crate::ui::Size;

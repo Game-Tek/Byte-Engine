@@ -11,10 +11,11 @@
 
 use byte_engine::{
 	core::{Creator, message_bus::MessageScope},
-	gameplay::{Loaded, Placement, Spawner, Transform},
+	gameplay::{Loaded, Placement, Spawner},
 	math::{Point, Vector},
 	physics::{Body, BodyTypes, LocalSpace, Shapes},
 	rendering::RenderableMesh,
+	space::Transform,
 };
 use divan::{Bencher, counter::ItemsCount};
 use resource_management::asset::handler::implementations::level::bake_level;

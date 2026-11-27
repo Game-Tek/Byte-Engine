@@ -7,7 +7,7 @@
 //! Keep this orchestration layer when adapting the example, but replace the
 //! loader and store with the future renderer's formats and resident tables.
 //! Application task and staging setup lives in
-//! [`crate::application::graphics::setup_simple_render_pipeline`].
+//! `crate::application::graphics::setup_simple_render_pipeline`.
 
 /// The `PipelineManager` struct coordinates Simple scene state with shared loading and renderer-owned storage.
 ///
@@ -42,16 +42,6 @@ const MAX_INSTANCES: usize = 1024;
 struct PendingRenderable {
 	handle: Handle,
 	key: MeshKey,
-}
-
-/// The `InstanceBatch` struct is one indexed draw over consecutive instance slots that share a mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InstanceBatch {
-	pub(crate) base_index: usize,
-	pub(crate) base_vertex: usize,
-	pub(crate) instance_count: usize,
-	pub(crate) index_count: usize,
-	pub(crate) base_instance: usize,
 }
 
 /// Groups live instances into frame-allocated draws in slot order.
@@ -279,7 +269,16 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 			.filter_map(|sink| {
 				let sink_state = self.sinks.iter().find(|sink_state| sink_state.index == sink.index())?;
 				let background = background.prepare_background(frame, sink, frame_allocator);
-				let command = sink_state.prepare(frame, sink, self, pipeline, instance_batches, background);
+				let command = sink_state.prepare(
+					frame,
+					sink,
+					self.camera_data_buffer,
+					self.vertex_positions_buffer,
+					self.indices_buffer,
+					pipeline,
+					instance_batches,
+					background,
+				);
 				Some((
 					sink.index(),
 					crate::rendering::render_pass::allocate_render_command(frame_allocator, command),
@@ -323,21 +322,23 @@ use utils::{StableVec, StableVecHandle, hash::HashMap};
 
 use crate::{
 	core::{
-		factory::{CreateMessage, Handle},
+		factory::CreateMessage,
+		handle::Handle,
 		listener::{DefaultListener, Listener as _},
 		message::DeleteMessage,
 		message_bus::MessageScope,
 	},
-	gameplay::Transform,
 	rendering::{
 		RenderableMesh, ShownTransforms, Sink,
 		pipelines::simple::{
 			CameraShaderData, RenderPass,
+			render_pass::InstanceBatch,
 			resource_manager::{ResidentSimpleMesh, SharedSimpleResourceStore, SimpleLoaderClient},
 		},
 		render_pass::{RenderPassBuilder, RenderPassReturn},
 		renderable::mesh::MeshKey,
 	},
+	space::Transform,
 };
 
 #[cfg(test)]

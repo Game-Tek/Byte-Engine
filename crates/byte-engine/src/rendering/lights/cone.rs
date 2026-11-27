@@ -2,7 +2,7 @@
 ///
 /// Use it for spotlights, flashlights, and other emitters that need a soft transition between a
 /// fully lit inner cone and an unlit outer cone. Cone angles are half angles measured in radians
-/// from the associated [`crate::gameplay::Transform`]'s forward direction. It keeps the color and intensity it was
+/// from the associated [`crate::space::Transform`]'s forward direction. It keeps the color and intensity it was
 /// authored with, which facet and serde read and write as a level's
 /// [`cone_light` kind](/docs/reference/levels#lights) and the inspector's `ConeLightUpdate` payload. To change it
 /// later, create it again under its own handle.

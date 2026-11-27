@@ -15,6 +15,16 @@ pub trait TargetedMessage: Message {
 		Self: Sized;
 }
 
+// Deleting an entity is the one targeted message that ends its target's lifecycle.
+impl TargetedMessage for DeleteMessage {
+	type Payload = ();
+	const ENDS_TARGET_LIFECYCLE: bool = true;
+
+	fn from_handle_and_payload(handle: Handle, (): Self::Payload) -> Self {
+		Self::new(handle)
+	}
+}
+
 /// The `TargetedMessagePublisher` trait provides the first step for publishing a payload to one handle.
 ///
 /// After calling [`TargetedMessagePublisher::set`], call [`MessageTargeter::on`] to select the
@@ -61,4 +71,8 @@ where
 
 use std::marker::PhantomData;
 
-use crate::core::{factory::Handle, message::Message, publisher::Publisher};
+use crate::core::{
+	handle::Handle,
+	message::{DeleteMessage, Message},
+	publisher::Publisher,
+};

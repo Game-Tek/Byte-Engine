@@ -3,7 +3,7 @@
 use smallvec::SmallVec;
 use utils::{StableVecHandle, hash::HashMap};
 
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::rendering::renderable::mesh::MeshKey;
 
 /// The `RenderableState` enum retains only the state an instance currently owns.

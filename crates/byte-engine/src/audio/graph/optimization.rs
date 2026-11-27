@@ -1,24 +1,29 @@
 //! Authoring-time audio graph optimization passes.
 
-use super::{AudioGraph, AudioNode, AudioNodeId};
+use smallbox::{SmallBox, space::S4};
+use smallvec::SmallVec;
 
-/// Applies each audio graph optimization pass in pipeline order.
-pub(super) fn optimize(graph: &mut AudioGraph) {
-	eliminate_identity_nodes(graph);
+use super::{AudioNode, AudioNodeId, INLINE_AUDIO_NODE_CAPACITY};
+
+/// The node list of an authored graph, which the passes rewrite in place.
+pub(super) type Nodes = SmallVec<[SmallBox<AudioNode, S4>; INLINE_AUDIO_NODE_CAPACITY]>;
+
+/// Applies each audio graph optimization pass in pipeline order to a graph's `nodes` and its `output` node.
+pub(super) fn optimize(nodes: &mut Nodes, output: &mut AudioNodeId) {
+	eliminate_identity_nodes(nodes, output);
 }
 
 /// Removes nodes whose output is identical to their input.
-fn eliminate_identity_nodes(graph: &mut AudioGraph) {
+fn eliminate_identity_nodes(nodes: &mut Nodes, output: &mut AudioNodeId) {
 	// Optimization runs once when an authored graph is built, not per frame, and a mix graph holds tens of nodes, so
 	// the rescan from index zero and the removal shift are cheap. A graph large enough to notice would need an index
 	// that a single authoring pass does not amortize.
-	while let Some((removed, replacement)) = graph.nodes.iter().enumerate().find_map(|(index, node)| {
+	while let Some((removed, replacement)) = nodes.iter().enumerate().find_map(|(index, node)| {
 		let replacement = match &**node {
 			AudioNode::RoundRobin(node) if node.inputs.len() == 1 => node.inputs[0],
 			AudioNode::Random(node) if node.inputs.len() == 1 => node.inputs[0],
 			AudioNode::Loop { input }
-				if graph
-					.nodes
+				if nodes
 					.get(input.0)
 					.is_some_and(|node| matches!(&**node, AudioNode::Loop { .. })) =>
 			{
@@ -32,12 +37,12 @@ fn eliminate_identity_nodes(graph: &mut AudioGraph) {
 		Some((AudioNodeId(index), replacement))
 	}) {
 		debug_assert_ne!(removed, replacement);
-		graph.nodes.remove(removed.0);
+		nodes.remove(removed.0);
 
-		for input in graph.nodes.iter_mut().flat_map(|node| node.inputs_mut()) {
+		for input in nodes.iter_mut().flat_map(|node| node.inputs_mut()) {
 			reconnect_id_after_removal(input, removed, replacement);
 		}
-		reconnect_id_after_removal(&mut graph.output, removed, replacement);
+		reconnect_id_after_removal(output, removed, replacement);
 	}
 }
 

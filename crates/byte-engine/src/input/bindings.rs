@@ -14,12 +14,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use math::Quaternion;
+use resource_management::parameters::Parameters;
 use serde_json::{Map, Value as Json};
 
 use super::{
 	ActionBindingDescription, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode, Value, ValueMapping,
 };
-use crate::application::{application::resolve_application_path, parameters::Parameters};
+use crate::configuration::resolve_application_path;
 
 /// The `Bindings` struct holds the bindings a player chose in place of actions' defaults.
 ///

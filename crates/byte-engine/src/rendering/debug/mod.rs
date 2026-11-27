@@ -1,18 +1,13 @@
 //! Retained wireframe geometry for renderer and gameplay diagnostics.
 //!
 //! Register the pass with
-//! [`crate::application::graphics::setup_debug_mesh_render_pass`], then create
+//! `crate::application::graphics::setup_debug_mesh_render_pass`, then create
 //! [`DebugMesh`] values through the returned factory. Derive a replacement under
 //! the same handle to update a mesh, or delete its handle through the world.
-//!
-//! To print an entity's transform on screen, register
-//! [`crate::application::graphics::setup_debug_overlay_render_pass`] with its handle.
 
-mod overlay;
 mod render_pass;
 mod scene_manager;
 
-pub(crate) use overlay::DebugOverlaySource;
 pub use render_pass::DebugMeshRenderPass;
 pub use scene_manager::DebugSceneManager;
 
@@ -49,7 +44,7 @@ pub enum DebugDepthMode {
 ///
 /// Create a message with [`Self::new`], optionally select [`Self::depth_mode`],
 /// then publish it through the factory returned by
-/// [`crate::application::graphics::setup_debug_mesh_render_pass`].
+/// `crate::application::graphics::setup_debug_mesh_render_pass`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DebugMesh {
 	shape: DebugShape,

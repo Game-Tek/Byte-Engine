@@ -33,7 +33,7 @@ impl Entity for ImageTransformStep {}
 /// The `ImageTransform` struct registers one image transform, such as a tone mapper, which every sink applies as its
 /// own [`ImageTransformStep`].
 ///
-/// Register it with [`crate::rendering::Renderer::add_pixel_step`] and its configuration's pipeline.
+/// Register it with `crate::rendering::Renderer::add_pixel_step` and its configuration's pipeline.
 pub struct ImageTransform {
 	pub configuration: &'static Configuration,
 }

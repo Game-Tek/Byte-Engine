@@ -36,4 +36,4 @@ impl TargetedMessage for UpdatePose {
 
 use math::AffineMatrix;
 
-use crate::core::{factory::Handle, message::Message, targeted_message::TargetedMessage};
+use crate::core::{handle::Handle, message::Message, targeted_message::TargetedMessage};

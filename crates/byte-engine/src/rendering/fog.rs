@@ -91,7 +91,7 @@ impl FogLayer {
 /// The `ExponentialHeightFog` struct describes the mist or haze that fills a scene and thins out with altitude.
 ///
 /// Use it for weather such as rain mist, an overcast day, or valley haze. Install the fog pass with
-/// [`crate::application::graphics::setup_exponential_height_fog_render_pass`], then create one fog through
+/// `crate::application::graphics::setup_exponential_height_fog_render_pass`, then create one fog through
 /// [`crate::core::message_bus::MessageScope::factory`]. The newest fog wins, and publishing a fog again on the same
 /// handle with [`crate::core::factory::Factory::derive`] changes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,7 +190,7 @@ impl ExponentialHeightFog {
 	/// More samples draw sharper light shafts with finer grain, and cost more GPU time per light that lights the fog.
 	/// The default is `16`. The samples sit at the same places every frame, so the grain doesn't flicker. Only the
 	/// visibility pipeline samples lights and their shadows in fog; see
-	/// [`crate::application::graphics::setup_exponential_height_fog_render_pass`].
+	/// `crate::application::graphics::setup_exponential_height_fog_render_pass`.
 	pub fn with_light_samples(mut self, samples: u32) -> Self {
 		debug_assert!(
 			(1..=64).contains(&samples),
@@ -269,11 +269,25 @@ impl FogLayerShaderData {
 	}
 }
 
+/// Returns the matrix that takes a pixel's integer coordinate to the normalized device coordinates of its center,
+/// whose y points up, for an image of `extent`. The z and w components pass through.
+fn pixel_to_ndc(extent: utils::Extent) -> math::Matrix {
+	use maths_rs::Vec4f;
+
+	let (width, height) = (extent.width() as f32, extent.height() as f32);
+	math::Matrix::from((
+		Vec4f::new(2.0 / width, 0.0, 0.0, 1.0 / width - 1.0),
+		Vec4f::new(0.0, -2.0 / height, 0.0, 1.0 - 1.0 / height),
+		Vec4f::new(0.0, 0.0, 1.0, 0.0),
+		Vec4f::new(0.0, 0.0, 0.0, 1.0),
+	))
+}
+
 /// Returns the matrix that takes a pixel's integer coordinate and reverse-Z depth to its offset from the camera, in
 /// world axes, before the division by w.
 pub(crate) fn pixel_to_camera_offset(view: crate::rendering::View, extent: utils::Extent) -> math::Matrix {
 	// Without the view's translation, the inverse lands relative to the camera instead of the world origin.
 	let mut rotation = view.view();
 	rotation.set_column(3, maths_rs::Vec4f::new(0.0, 0.0, 0.0, 1.0));
-	math::inverse(view.projection() * rotation) * super::render_passes::pixel_to_ndc(extent)
+	math::inverse(view.projection() * rotation) * pixel_to_ndc(extent)
 }

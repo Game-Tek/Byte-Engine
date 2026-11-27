@@ -2,7 +2,7 @@ use math::Matrix;
 use utils::Extent;
 
 use crate::{
-	core::factory::Handle,
+	core::handle::Handle,
 	rendering::{ExponentialHeightFog, SceneId, Sun, TargetId, TargetSet, view::View},
 	time::MediaTime,
 };
@@ -143,7 +143,7 @@ impl Sink {
 	}
 
 	/// Returns whether an enabled pass of the sink reads `target` this frame; see [`Self::with_read_targets`]. Scene
-	/// pipelines get `target` from [`crate::rendering::RenderPassBuilder::target_id`].
+	/// pipelines get `target` from `crate::rendering::RenderPassBuilder::target_id`.
 	pub fn reads(&self, target: TargetId) -> bool {
 		self.read_targets.contains(target)
 	}
@@ -201,7 +201,7 @@ impl Sink {
 
 	/// Sets which debug views the pass or scene pipeline that prepares with this sink shows, packed as the debug view
 	/// registry packs them. The renderer sets it for each node; passes read it through
-	/// [`crate::rendering::DebugViews::shown`].
+	/// `crate::rendering::DebugViews::shown`.
 	pub(crate) fn with_debug_views(mut self, packed: u32) -> Self {
 		self.debug_views = packed;
 		self
@@ -255,7 +255,7 @@ impl Sink {
 
 	/// Renders the scene at `scale` of the sink's output extent on each axis, rounded and at least one pixel, for the
 	/// frames an enabled pass upscales; see the [render scale](/docs/reference/rendering#render-scale) specification.
-	/// The renderer sets it from [`crate::rendering::render_pass::PassHints::render_scale`].
+	/// The renderer sets it from `crate::rendering::render_pass::PassHints::render_scale`.
 	pub fn with_render_scale(mut self, scale: f32) -> Self {
 		self.render_extent = render_extent(self.output_extent, scale);
 		self
@@ -304,7 +304,7 @@ impl Sink {
 	}
 
 	/// Returns the player's motion preference, which is full unless the renderer was told otherwise; see
-	/// [`crate::rendering::Renderer::set_motion`].
+	/// `crate::rendering::Renderer::set_motion`.
 	pub fn motion(&self) -> crate::accessibility::MotionPreference {
 		self.motion
 	}

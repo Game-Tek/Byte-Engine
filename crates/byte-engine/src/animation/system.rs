@@ -19,17 +19,18 @@ use crate::{
 			LookTarget, RootMotionSettings,
 		},
 	},
-	application::Time,
 	core::{
 		alley::Alley,
 		channel::{Channel, DefaultChannel},
-		factory::{CreateMessage, Handle},
+		factory::CreateMessage,
+		handle::Handle,
 		listener::{DefaultListener, Listener},
 		message::{DeleteMessage, Message},
 		message_bus::MessageScope,
 		publisher::Publisher,
 		targeted_message::TargetedMessagePublisher,
 	},
+	time::Time,
 };
 
 /// The `Animator` struct is the request to play one graph on one entity, created through the world under the handle
@@ -179,7 +180,7 @@ impl AnimationSystem {
 	pub fn new(
 		scope: &MessageScope,
 		resources: crate::core::EntityHandle<resource_management::resource::resource_manager::ResourceManager>,
-		parameters: impl crate::application::parameters::Parameters,
+		parameters: impl resource_management::parameters::Parameters,
 	) -> (Self, crate::animation::graph::AnimationLoadWorker) {
 		let budget = parameters
 			.get_parameter("pool-bytes")

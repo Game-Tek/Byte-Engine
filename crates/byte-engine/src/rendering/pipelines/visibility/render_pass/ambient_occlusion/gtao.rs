@@ -1,6 +1,6 @@
 //! Ground-truth ambient occlusion and its bent normal, evaluated at half resolution from the linear depth pyramid.
 //!
-//! It is one of the techniques [`super::ambient_occlusion`] runs; the shared denoise and upscale read what it writes.
+//! It is one of the techniques [`super`] runs; the shared denoise and upscale read what it writes.
 //! Select it with `render.ambient-occlusion.technique`, and leave it out of a project's shaders with
 //! `render.gtao.enabled`.
 
@@ -8,15 +8,14 @@ use ghi::context::ContextCreate as _;
 use ghi::frame::Frame as _;
 use utils::Extent;
 
-use super::ambient_occlusion::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
-use super::{ComputeStage, Pipelines};
+use super::super::{ComputeStage, Pipelines};
+use super::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::lookup_textures::blue_noise_slice;
+use crate::rendering::pipelines::visibility::features::GTAO_PIPELINES;
 use crate::rendering::pipelines::visibility::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
-/// The evaluate pipeline, named as [`Pipelines::request`] takes it.
-pub(in super::super) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 const MIN_SAMPLES_PER_RAY: u32 = 1;
 const MAX_SAMPLES_PER_RAY: u32 = 32;
 const MIN_RADIAL_RAYS: u32 = 2;
@@ -53,8 +52,14 @@ impl GtaoSettings {
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.built_in),
 			apply: |settings, read| {
-				super::keep_built_in(read, settings.built_in, ["GTAO", "GTAO"], "render.ambient-occlusion.technique", "render.gtao.enabled")
-					.map(|()| settings)
+				super::super::keep_built_in(
+					read,
+					settings.built_in,
+					["GTAO", "GTAO"],
+					"render.ambient-occlusion.technique",
+					"render.gtao.enabled",
+				)
+				.map(|()| settings)
 			},
 		},
 		Setting {
@@ -113,23 +118,23 @@ struct GtaoShaderParameters {
 
 /// The `GtaoPass` struct evaluates ambient occlusion and its bent normal by marching horizons through the depth
 /// pyramid, as one of the techniques the ambient occlusion denoise reads.
-pub(super) struct GtaoPass {
+pub(in super::super) struct GtaoPass {
 	/// The set that holds the screen view constants.
 	view_descriptor_set: ghi::DescriptorSetHandle,
 	gtao_descriptor_set: ghi::DescriptorSetHandle,
 	/// The evaluate pipeline.
-	pub(super) pipelines: Pipelines<1>,
+	pub(in super::super) pipelines: Pipelines<1>,
 	parameters: ghi::BufferHandle<GtaoShaderParameters>,
 }
 
 impl GtaoPass {
 	/// Wires the evaluation to write `targets`' raw occlusion and bent normal, which
-	/// [`super::ambient_occlusion::create_ambient_occlusion_targets`] creates.
+	/// [`super::create_ambient_occlusion_targets`] creates.
 	///
 	/// `min_depth_pyramid` and `view_descriptor_set`, the set that holds the screen view constants, come from
-	/// [`super::min_depth_pyramid::MinDepthPyramidPass`], which must run first. Next, call [`Self::prepare`] each
+	/// [`super::super::min_depth_pyramid::MinDepthPyramidPass`], which must run first. Next, call [`Self::prepare`] each
 	/// frame GTAO is the selected technique.
-	pub(super) fn new(
+	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		min_depth_pyramid: ghi::ImageHandle,
@@ -137,8 +142,8 @@ impl GtaoPass {
 		targets: AmbientOcclusionTargets,
 		blue_noise: ghi::ImageHandle,
 	) -> Self {
-		let parameters = context.build_buffer(super::frame_buffer("GTAO Parameters"));
-		let noise_sampler = context.build_sampler(super::border_sampler());
+		let parameters = context.build_buffer(super::super::frame_buffer("GTAO Parameters"));
+		let noise_sampler = context.build_sampler(super::super::border_sampler());
 		// The evaluation reads it texel by texel at the pixel modulo its side. GTAO keeps no history, so the slice changes
 		// only while the sink is jittered, when temporal antialiasing averages the frames; see [`blue_noise_slice`].
 		let gtao_descriptor_set = set_layouts::create_set(context, set_layouts::GTAO, "GTAO Descriptor Set", |set| {
@@ -160,7 +165,7 @@ impl GtaoPass {
 	}
 
 	/// Uploads this frame's `settings` and returns the half-resolution evaluation, which reads only the depth pyramid.
-	pub(super) fn prepare(
+	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,

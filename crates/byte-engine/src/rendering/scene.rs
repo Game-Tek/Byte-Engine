@@ -6,8 +6,8 @@
 /// which objects they belong to.
 ///
 /// [`Self::WORLD`] is the scene every window shows. Create another with
-/// [`crate::application::graphics::GraphicsApplication::create_scene`], then install its scene pipelines and create a
-/// [`crate::rendering::RenderImage`] that shows it.
+/// `crate::application::graphics::GraphicsApplication::create_scene`, then install its scene pipelines and create a
+/// `crate::rendering::RenderImage` that shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SceneId(u32);
 

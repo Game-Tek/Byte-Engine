@@ -1,6 +1,6 @@
 /// The `DirectionalLight` struct provides photometric settings for parallel scene lighting from a distant source.
 ///
-/// Use the associated [`crate::gameplay::Transform`] to orient sources such as the sun. It keeps the color and
+/// Use the associated [`crate::space::Transform`] to orient sources such as the sun. It keeps the color and
 /// intensity it was authored with, which facet and serde read and write as a level's
 /// [`directional_light` kind](/docs/reference/levels#lights) and the inspector's `DirectionalLightUpdate` payload. To
 /// change it later, create it again under its own handle.

@@ -382,7 +382,7 @@ pub struct LaneRanges<C> {
 	pub(super) taken: Vec<Padded<Cell<bool>>>,
 	/// The batches of the items that [`RangeSplit::Batches`] splits them by. They live here, beside the items they
 	/// name, so that a lane can only reach items through the batches of these items.
-	pub(super) batches: super::PairBatches,
+	pub(super) batches: super::pair_batches::PairBatches,
 }
 
 // SAFETY: Through a shared reference, the items are only reached by `own` and by `all`. `own` only gives a lane of
@@ -409,7 +409,7 @@ impl<C> LaneRanges<C> {
 			split: RangeSplit::Joined,
 			starts: Vec::new(),
 			taken: Vec::new(),
-			batches: super::PairBatches::default(),
+			batches: super::pair_batches::PairBatches::default(),
 		}
 	}
 

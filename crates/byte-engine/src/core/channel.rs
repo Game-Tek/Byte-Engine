@@ -2,7 +2,7 @@
 //!
 //! Create a [`DefaultChannel`], clone it for producers, and create one
 //! [`crate::core::listener::DefaultListener`] per consumer. Use
-//! [`crate::core::factory::Factory`] instead when messages represent entity
+//! `crate::core::factory::Factory` instead when messages represent entity
 //! creation and require stable handles. Application-owned channels should come
 //! from a shared [`crate::core::message_bus::MessageScope`].
 
@@ -14,9 +14,9 @@
 use std::{panic::Location, sync::Arc};
 
 use crate::core::{
-	factory::Handle,
+	handle::Handle,
 	listener::DefaultListener,
-	message_bus::{MessageBus, MessageBusConfig, Topic},
+	message_bus::{MessageBus, MessageBusConfig, MessageRouteError, MessageScope, Topic},
 };
 
 /// Pool size of a channel that owns its own bus instead of sharing an application bus.
@@ -41,7 +41,7 @@ pub trait Channel<M> {
 /// The `DefaultChannel` struct provides a cached typed route into shared message-bus storage.
 ///
 /// Create a [`Self::listener`] for each consumer before calling
-/// [`Channel::send`]. Use [`crate::core::factory::Factory`] instead when the
+/// [`Channel::send`]. Use `crate::core::factory::Factory` instead when the
 /// message must include a stable creation handle.
 pub struct DefaultChannel<M>
 where
@@ -134,5 +134,26 @@ where
 	/// between two runs.
 	fn send_many(&self, messages: impl ExactSizeIterator<Item = M>) {
 		self.topic.send_many(messages);
+	}
+}
+
+// A scope hands out channels over its routes. The accessors live with the channel so the bus stays below it.
+impl MessageScope {
+	/// Acquires the canonical typed channel in this scope, registering it on first use.
+	///
+	/// Next, create listeners before publishing messages that they must observe.
+	pub fn channel<M>(&self) -> DefaultChannel<M>
+	where
+		M: Clone + Send + Sync + 'static,
+	{
+		self.try_channel().unwrap_or_else(|error| panic!("{error}"))
+	}
+
+	/// Tries to acquire the canonical typed channel in this scope.
+	pub fn try_channel<M>(&self) -> Result<DefaultChannel<M>, MessageRouteError>
+	where
+		M: Clone + Send + Sync + 'static,
+	{
+		self.topic().map(DefaultChannel::from_topic)
 	}
 }

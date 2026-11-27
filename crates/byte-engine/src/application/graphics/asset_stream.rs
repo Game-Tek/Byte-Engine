@@ -17,7 +17,8 @@ use utils::sync::Mutex;
 
 use crate::{
 	core::{
-		factory::{CreateMessage, Creator as _, Handle},
+		factory::{CreateMessage, Creator as _},
+		handle::Handle,
 		listener::{DefaultListener, Listener as _},
 		message_bus::MessageScope,
 	},

@@ -6,9 +6,9 @@
 
 use std::ops::{Add, Neg};
 
-use crate::core::factory::Handle;
-use crate::gameplay::Transform;
+use crate::core::handle::Handle;
 use crate::math::{Orientation, Scale, Vector};
+use crate::space::Transform;
 
 /// The `Delta` struct is the difference between two transforms, which edits record and undo negates.
 ///

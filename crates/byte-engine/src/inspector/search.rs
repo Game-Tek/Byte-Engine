@@ -88,7 +88,7 @@ mod tests {
 	use super::*;
 	use crate::configuration::Configuration;
 	use crate::core::Creator as _;
-	use crate::core::factory::Handle;
+	use crate::core::handle::Handle;
 	use crate::core::message_bus::{MessageBus, MessageScope};
 	use crate::inspector::DefaultInspector;
 	use crate::metrics::Metrics;
@@ -111,8 +111,8 @@ mod tests {
 		scope
 			.create(String::from("model"))
 			.with(crate::gameplay::Name::new(name.to_string()))
-			.with(crate::gameplay::Transform::identity())
-			.into()
+			.with(crate::space::Transform::identity())
+			.handle()
 	}
 
 	fn names<'a>(found: &[&'a InspectedEntity]) -> Vec<&'a str> {

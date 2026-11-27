@@ -1,7 +1,7 @@
 pub use ghi::window::Pointer;
 use utils::Extent;
 
-use crate::core::{Entity, factory::Handle};
+use crate::core::{Entity, handle::Handle};
 
 #[derive(Clone)]
 /// The `Window` struct configures a named render surface and its attached camera.
@@ -59,7 +59,7 @@ impl Entity for Window {}
 /// The `SetWindowFeatures` struct changes the features of an open window, so an application can switch modes without
 /// opening another window, such as an editor freeing the cursor a game captures.
 ///
-/// Send it on the [`crate::application::graphics::GraphicsApplication::messages`] channel with the handle the window was
+/// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the window was
 /// created with. The renderer applies it before the next frame. Only [`Features::CAPTURE_CURSOR`] changes at runtime;
 /// see [window features](/docs/reference/rendering#windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl SetWindowFeatures {
 /// The `SetWindowPointer` struct changes the system pointer shape an open window shows, so an interface can tell the
 /// user what a press does where the pointer is, such as a two-headed arrow over a splitter.
 ///
-/// Send it on the [`crate::application::graphics::GraphicsApplication::messages`] channel with the handle the window was
+/// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the window was
 /// created with. The renderer applies it before the next frame. A UI host sends the shape
 /// [`crate::ui::Engine::take_pointer_change`] reports; see [pointer shapes](/docs/reference/rendering#pointer-shapes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +117,7 @@ impl SetWindowPointer {
 /// The `SetWindowCamera` struct changes the camera an open window shows, so an application can look through another
 /// camera without opening another window, such as an editor flying its own camera over the game's.
 ///
-/// Send it on the [`crate::application::graphics::GraphicsApplication::messages`] channel with the handle the window was
+/// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the window was
 /// created with. The renderer applies it before the next frame, to a window created with a camera; see
 /// [windows](/docs/reference/rendering#windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +145,7 @@ impl SetWindowCamera {
 
 /// The `CloseWindow` struct closes an open window from the application, such as a tool closing its own window.
 ///
-/// Send it on the [`crate::application::graphics::GraphicsApplication::messages`] channel with the handle the window was
+/// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the window was
 /// created with. Closing the main window, the first one opened, quits the application, as its close button does; any
 /// other window closes alone before the next frame. See [windows](/docs/reference/rendering#windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

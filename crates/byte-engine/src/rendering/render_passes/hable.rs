@@ -1,7 +1,7 @@
 use super::image_transform::Configuration;
 
 /// John Hable's filmic tone curve from Uncharted 2, installed by
-/// [`crate::application::graphics::setup_hable_tonemap_render_pass`].
+/// `crate::application::graphics::setup_hable_tonemap_render_pass`.
 pub const TONE_MAPPING: Configuration = Configuration {
 	name: "hable",
 	pipeline_id: "byte_engine/rendering/hable/tone-mapping.pipeline",

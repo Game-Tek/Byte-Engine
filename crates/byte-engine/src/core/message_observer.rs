@@ -22,6 +22,7 @@
 use std::{
 	any::{TypeId, type_name},
 	fmt,
+	panic::Location,
 	sync::Arc,
 	sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
@@ -29,7 +30,40 @@ use std::{
 use smallvec::SmallVec;
 use utils::{hash::HashMap, sync::Mutex};
 
-use crate::core::{factory::Handle, message_bus::TopicSnapshot};
+use crate::core::handle::Handle;
+
+/// The `ListenerSnapshot` struct reports how far one typed listener lags its route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenerSnapshot {
+	/// Messages published on the route that this listener has not read yet.
+	pub behind: u64,
+	/// Source location of the call that created the listener.
+	pub created_at: &'static Location<'static>,
+}
+
+/// The `TopicSnapshot` struct reports one typed route's current state for diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicSnapshot {
+	pub topic_id: usize,
+	pub scope_id: u64,
+	pub scope: Arc<str>,
+	pub message_type: &'static str,
+	pub active_listeners: usize,
+	/// Messages published on this route since the bus was created.
+	pub published: u64,
+	/// Pool chunks this route currently holds.
+	pub chunks: usize,
+	/// The listener furthest behind the route's latest message, if any listener exists.
+	pub slowest_listener: Option<ListenerSnapshot>,
+}
+
+/// The `PoolSnapshot` struct reports the shared chunk pool's state for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSnapshot {
+	pub chunks: usize,
+	/// Times a publisher had to wait for a chunk because the pool was exhausted.
+	pub waits: u64,
+}
 
 /// Entities per catalog chunk. Chunks are allocated as handles reach them.
 const ENTITIES_PER_CHUNK: usize = 1 << 14;
@@ -389,7 +423,7 @@ fn push_unique(types: &mut Vec<u16>, observed: ObservedType) {
 #[cfg(test)]
 mod tests {
 	use super::{INLINE_TYPES, MessageObserver};
-	use crate::core::factory::Handle;
+	use crate::core::handle::Handle;
 
 	/// Catalogs `count` distinct marker types under one handle through the crate-private hooks.
 	fn catalog_distinct_types(observer: &MessageObserver, handle: Handle, count: usize) {

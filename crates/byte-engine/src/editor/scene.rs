@@ -5,13 +5,13 @@
 
 use serde::Deserialize as _;
 
-use crate::core::factory::Handle;
-use crate::gameplay::Transform;
+use crate::core::handle::Handle;
 use crate::inspector::{
 	CONE_LIGHT_UPDATE_MESSAGE_TYPE, DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
 };
 use crate::inspector::{InspectedEntity, find_entities};
 use crate::rendering::{Camera, ConeLight, DirectionalLight, PointLight};
+use crate::space::Transform;
 
 /// The `SceneEntity` struct is one row of the scene overview and what the properties panel shows when it is selected.
 #[derive(Clone, Debug, PartialEq)]

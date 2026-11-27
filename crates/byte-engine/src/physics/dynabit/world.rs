@@ -4,15 +4,14 @@ use math::{AABB, Scale, Vector, collision::ray_aabb_intersection};
 use utils::{StableVec, StableVecHandle, hash::HashMap};
 
 use crate::{
-	application::Time,
 	core::{
 		alley::{Alley, ConcreteLane, Lane as _, LaneOwned, LaneRanges, Stage},
 		channel::Channel,
-		factory::{CreateMessage, Factory, Handle},
+		factory::{CreateMessage, Factory},
+		handle::Handle,
 		listener::{DefaultListener, Listener},
 		message::DeleteMessage,
 	},
-	gameplay::transform::{Transform, TransformationUpdate},
 	physics::{
 		RayHit, RayQuery, RayQueryResponse,
 		body::{Body, BodyTypes},
@@ -30,7 +29,8 @@ use crate::{
 		epa::ContactScratch,
 		intersection::SweepBounds,
 	},
-	time::MediaTime,
+	space::transform::{Transform, TransformationUpdate},
+	time::{MediaTime, Time},
 };
 
 /// The fewest contacts a batch needs before [`World::update`] shares it between lanes.

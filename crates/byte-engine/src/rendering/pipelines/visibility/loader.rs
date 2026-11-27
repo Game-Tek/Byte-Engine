@@ -39,17 +39,18 @@ use super::geometry::{
 };
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
 use super::lod::MeshLods;
-use super::render_pass::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
+use super::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
 use super::shader_generator::{coverage_arm_key, material_specializations, uber_arm_key};
 use crate::core::EntityHandle;
+use crate::rendering::loading::UploadStagingArena;
 use crate::rendering::loading::{
 	Event as LoaderEvent, ImageDescription, ImageUpload, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, Priority,
 	spawn as spawn_lanes,
 };
 use crate::rendering::pipeline_compilation::{HitGroupShader, SpecializedComputePipelineRequest, specialization_entry};
 use crate::rendering::renderable::mesh::{MeshKey, MeshSource};
+use crate::rendering::resource_loading::load_texture;
 use crate::rendering::resource_loading::texture::{TextureUploadLayout, load_image_streams};
-use crate::rendering::resource_loading::{UploadStagingArena, load_texture};
 use crate::rendering::{PipelineManagerClient, PipelineRef, PipelineState};
 use crate::rendering::{Query, Resource};
 

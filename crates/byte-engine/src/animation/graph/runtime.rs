@@ -465,12 +465,10 @@ fn is_motion_database(resource_id: &str) -> bool {
 		.eq_ignore_ascii_case("motion.bead")
 }
 
-mod binding;
 mod player;
 
-pub(super) use binding::GraphBinding;
-use binding::{ClipBinding, GroundBinding, GroundPlacement, StateBinding, initial_clip};
-use player::{MissingClip, PoseScratch, bind_clips};
+pub(super) use player::GraphBinding;
+use player::PoseScratch;
 
 use crate::core::alley::LaneOwned;
 

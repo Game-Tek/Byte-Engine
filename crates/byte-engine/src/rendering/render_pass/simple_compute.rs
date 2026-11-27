@@ -3,8 +3,9 @@
 use ghi::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
 use utils::Extent;
 
-use super::{Adoption, RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use super::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::Sink;
+use crate::rendering::adoption::Adoption;
 #[cfg(test)]
 use crate::rendering::common_shader_generator::common_shader_module;
 pub use crate::rendering::set_layout::Resource;

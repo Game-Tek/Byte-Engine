@@ -1,6 +1,6 @@
 /// The `DebugMeshRenderPass` struct composites wireframe diagnostic meshes over one sink's current color image.
 ///
-/// Register it through [`crate::application::graphics::setup_debug_mesh_render_pass`].
+/// Register it through `crate::application::graphics::setup_debug_mesh_render_pass`.
 /// Register that setup after tone mapping, all other post-processing, and any
 /// overlay it should cover to keep debug colors unchanged and on top. The pass
 /// can also run before tone mapping when post-processed, scene-linear debug
@@ -414,6 +414,6 @@ use super::scene_manager::MeshKind;
 use crate::rendering::{
 	Sink,
 	debug::{DebugDepthMode, DebugSceneManager, DebugShape},
+	render_pass::bypass::ImageBypassPass,
 	render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, allocate_render_command},
-	render_passes::blit::ImageBypassPass,
 };

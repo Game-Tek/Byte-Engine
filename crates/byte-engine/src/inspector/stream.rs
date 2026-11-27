@@ -23,7 +23,8 @@ use serde::Serialize;
 use utils::{hash::HashMap, sync::Mutex};
 
 use crate::core::{
-	factory::{CreateMessage, Factory, Handle},
+	factory::{CreateMessage, Factory},
+	handle::Handle,
 	listener::{DefaultListener, Listener as _},
 	message::DeleteMessage,
 	message_bus::MessageScope,

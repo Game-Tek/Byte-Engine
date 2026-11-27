@@ -347,7 +347,7 @@ handles.
 
 ## Reactive values
 
-A component follows outside state through a `Reactive` in `ui/reactive.rs`: a
+A component follows outside state through a `Reactive` in `ui/layout/engine/reactive.rs`: a
 `Source` and the last value it handed out. `Reactive::next` asks the source to
 write the newest value into that slot and resolve when it changed. A
 `Subscriber` resolves on a watch version it hasn't seen and clones the value

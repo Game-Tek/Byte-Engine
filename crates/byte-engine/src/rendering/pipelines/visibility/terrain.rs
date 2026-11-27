@@ -17,7 +17,7 @@ use utils::hash::HashMap;
 
 use super::lod::LodSpace;
 use crate::{
-	core::factory::Handle,
+	core::handle::Handle,
 	rendering::renderable::mesh::{MeshKey, MeshSource},
 };
 
@@ -465,7 +465,7 @@ mod tests {
 
 	use super::{TERRAIN_RELEASE_FRAMES, TerrainChange, TerrainCuts, TerrainStreams};
 	use crate::{
-		core::factory::Handle,
+		core::handle::Handle,
 		rendering::{pipelines::visibility::lod::LodSpace, renderable::mesh::MeshSource},
 	};
 

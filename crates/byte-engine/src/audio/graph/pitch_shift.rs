@@ -3,8 +3,6 @@ use std::f32::consts::{PI, TAU};
 use realfft::{ComplexToReal, ComplexToRealEven, RealToComplex, RealToComplexEven};
 use rustfft::{FftPlanner, num_complex::Complex32};
 
-use super::{AudioGraphTime, AudioProcessContext, RuntimeAudioProcessor};
-
 const WINDOW_SIZE: usize = 1024;
 pub(super) const PITCH_SHIFT_LATENCY: usize = WINDOW_SIZE;
 const HOP_SIZE: usize = WINDOW_SIZE / 8;
@@ -15,7 +13,7 @@ const _: () = assert!(WINDOW_SIZE.is_power_of_two());
 /// worker reuse the same FFT plans and scratch storage.
 ///
 /// The audio worker owns one value inside its
-/// [`AudioProcessContext`](super::AudioProcessContext) and lends it to each
+/// `AudioProcessContext` and lends it to each
 /// [`PitchShiftProcessor`] while that processor runs.
 pub(crate) struct PitchShiftPlans {
 	// The window size is even, so the even-length plans are built directly instead of through `realfft`'s planner,
@@ -189,12 +187,6 @@ impl PitchShiftProcessor {
 			self.output[destination] += self.transform_buffer[index] * fft_scale * window;
 			self.normalization[destination] += window * window;
 		}
-	}
-}
-
-impl RuntimeAudioProcessor for PitchShiftProcessor {
-	fn process(&mut self, context: &mut AudioProcessContext, _time: AudioGraphTime, samples: &mut [f32]) {
-		PitchShiftProcessor::process(self, &mut context.pitch_shift, samples);
 	}
 }
 

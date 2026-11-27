@@ -23,7 +23,7 @@ use utils::hash::{FxHasher, HashMap, HashSet};
 
 use super::layout::MAX_MATERIAL_PARAMETERS;
 use super::loader::DynamicParameter;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::rendering::{MaterialParameterTarget, SetMaterialParameter};
 
 /// The `MaterialParameters` struct lets the visibility manager give every instance the parameter values it should

@@ -749,6 +749,36 @@ fn finish(state: &mut ConfigurationState, id: ConfigurationEventId, result: Conf
 	true
 }
 
+/// Resolves an explicit path as supplied, or `default_path` inside the application directory.
+///
+/// The application directory is the Cargo package of a development binary, or the executable's directory otherwise.
+pub(crate) fn resolve_application_path(
+	parameter: Option<&resource_management::parameters::Parameter>,
+	default_path: &str,
+) -> std::path::PathBuf {
+	parameter.map(|parameter| parameter.value().into()).unwrap_or_else(|| {
+		// Cargo provides the application manifest directory while running development binaries.
+		#[cfg(debug_assertions)]
+		if let Some(manifest_directory) = std::env::var_os("CARGO_MANIFEST_DIR") {
+			return std::path::Path::new(&manifest_directory).join(default_path);
+		}
+
+		let executable = std::env::current_exe().unwrap_or_else(|error| {
+			panic!(
+				"Application directory could not be resolved. The most likely cause is that the current executable path is unavailable: {error}"
+			)
+		});
+		executable
+			.parent()
+			.unwrap_or_else(|| {
+				panic!(
+					"Application directory could not be resolved. The most likely cause is that neither a Cargo manifest directory nor an executable parent is available."
+				)
+			})
+			.join(default_path)
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

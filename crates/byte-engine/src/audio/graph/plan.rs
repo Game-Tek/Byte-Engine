@@ -135,6 +135,13 @@ impl AudioProcessContext {
 	}
 }
 
+// The pitch shifter borrows the worker's shared FFT plans for each block.
+impl RuntimeAudioProcessor for pitch_shift::PitchShiftProcessor {
+	fn process(&mut self, context: &mut AudioProcessContext, _time: AudioGraphTime, samples: &mut [f32]) {
+		pitch_shift::PitchShiftProcessor::process(self, &mut context.pitch_shift, samples);
+	}
+}
+
 /// The `GainProcessor` struct keeps one multiplier inline in its runtime node
 /// box for block processing.
 struct GainProcessor(f32);

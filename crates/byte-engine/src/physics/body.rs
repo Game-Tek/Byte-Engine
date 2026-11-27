@@ -5,7 +5,7 @@ use crate::physics::{LocalSpace, collider::Shapes};
 /// The `Body` struct describes the non-spatial properties used to create a physics body.
 ///
 /// Send this payload through a physics body factory, then publish a
-/// [`crate::gameplay::transform::TransformationUpdate`] with the same handle to place it in the world.
+/// [`crate::space::transform::TransformationUpdate`] with the same handle to place it in the world.
 #[derive(Debug, Clone)]
 pub struct Body {
 	pub(crate) body_type: BodyTypes,

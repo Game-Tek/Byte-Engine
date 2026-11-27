@@ -1,19 +1,19 @@
 //! Images the renderer draws a camera into instead of a window.
 //!
 //! Create a [`RenderImage`] through a factory on the
-//! [`crate::application::graphics::GraphicsApplication::messages`] scope, wait for its [`RenderImageReady`], and show
+//! `crate::application::graphics::GraphicsApplication::messages` scope, wait for its [`RenderImageReady`], and show
 //! the image it names, for example in an editor panel. See [render images](/docs/reference/rendering#render-images).
 
 use utils::Extent;
 
-use crate::core::{Entity, factory::Handle};
+use crate::core::{Entity, handle::Handle};
 use crate::rendering::SceneId;
 
 /// The `RenderImage` struct asks the renderer for an image it draws a camera's view of a scene into, so an application
 /// can show a view inside its own interface, such as a preview of an isolated scene in an editor panel, instead of in
 /// a window of its own.
 ///
-/// Create it on the [`crate::application::graphics::GraphicsApplication::messages`] scope. The renderer opens it before
+/// Create it on the `crate::application::graphics::GraphicsApplication::messages` scope. The renderer opens it before
 /// the next frame and answers with a [`RenderImageReady`] naming the image. Resize it with [`SetRenderImageExtent`] and
 /// stop it with a [`crate::core::message::DeleteMessage`] on the same scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl Entity for RenderImage {}
 /// The `RenderImageReady` struct tells the application which image the renderer draws a [`RenderImage`] into, so its
 /// interface can show it.
 ///
-/// The renderer sends it on the [`crate::application::graphics::GraphicsApplication::messages`] channel once, when it
+/// The renderer sends it on the `crate::application::graphics::GraphicsApplication::messages` channel once, when it
 /// opens the render image. The image keeps its handle when [`SetRenderImageExtent`] resizes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderImageReady {
@@ -76,7 +76,7 @@ impl RenderImageReady {
 
 /// The `SetRenderImageExtent` struct resizes an open render image, such as when the panel that shows it changes size.
 ///
-/// Send it on the [`crate::application::graphics::GraphicsApplication::messages`] channel with the handle the render
+/// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the render
 /// image was created with. The image takes the new extent from the next frame on and keeps its handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetRenderImageExtent {

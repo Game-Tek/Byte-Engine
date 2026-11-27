@@ -13,7 +13,8 @@ use ghi::{
 use utils::{Extent, RGBA, hash::HashMap};
 
 use super::{
-	layout::{ClipMask, Geometry, engine},
+	geometry::Geometry,
+	layout::{ClipMask, engine},
 	style::{Color, EdgeFeather, LayerKind, SHADOW_EXTENT_SIGMAS, Shadow},
 	transform::Rotation,
 };
@@ -356,7 +357,7 @@ impl UiRenderPass {
 		// Sinks are created after this request, so whether one has a scene under the UI is not known yet.
 		let layer_composite_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/layer-composite.pipeline");
 		let layer_over_pipeline = pipeline_manager.request_pipeline(LAYER_OVER_PIPELINE);
-		crate::rendering::render_passes::blit::ImageBypassPass::request_pipeline(pipeline_manager);
+		crate::rendering::render_pass::bypass::ImageBypassPass::request_pipeline(pipeline_manager);
 		[
 			pipeline,
 			clear_pipeline,
@@ -1408,7 +1409,7 @@ fn record_present(
 /// created after it was published.
 ///
 /// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_ui_render_pass`]. Give it motion blur settings with
+/// `crate::application::graphics::setup_ui_render_pass`. Give it motion blur settings with
 /// [`Self::set_motion_blur`].
 pub struct UiOverlay {
 	name: &'static str,
@@ -1860,10 +1861,7 @@ mod tests {
 		components::curve::{CurvePoint, CurveSegment},
 		flow::Size,
 		font::TextSystem,
-		layout::{
-			context::{Context, ElementContext},
-			engine::Engine,
-		},
+		layout::engine::{Context, ElementContext, Engine},
 		style::{ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind},
 	};
 

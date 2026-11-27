@@ -12,8 +12,8 @@ use math::Degrees;
 
 use crate::constants::up;
 use crate::editor::drawer;
-use crate::gameplay::Transform;
 use crate::math::{Point, Scale, UnitVector, Vector, direction_from_orientation};
+use crate::space::Transform;
 use crate::ui::animation::Motion;
 
 /// How fast held keys speed the camera up, in meters per second squared.
@@ -35,6 +35,9 @@ const PITCH_LIMIT: f32 = FRAC_PI_2 - PITCH_MARGIN;
 /// How far the camera stands from an entity without a stored mesh's bounds, such as a light, in meters, for one of
 /// scale 1: far enough to see a person or a crate whole in the default field of view.
 const LOOK_DISTANCE: f32 = 4.0;
+/// How many radii of its subject a camera stands from it when it frames it, as a preview does when it opens, which fits the subject in the default
+/// field of view with a margin.
+pub(crate) const FRAMING: f32 = 3.0;
 
 /// The `Fly` struct is the editor camera's place and motion while it's flown, so each frame moves it on from the last.
 #[derive(Clone, Debug, PartialEq)]
@@ -187,7 +190,7 @@ pub(crate) fn subject(transform: &Transform, bounds: Option<([f32; 3], [f32; 3])
 		Some(([cx, cy, cz], [hx, hy, hz])) => {
 			let center = transform.compose(&Transform::from_position(Point::new(cx, cy, cz)));
 			let radius = (hx * hx + hy * hy + hz * hz).sqrt() * size;
-			(center.get_position(), radius * super::preview::FRAMING)
+			(center.get_position(), radius * FRAMING)
 		}
 		None => (transform.get_position(), LOOK_DISTANCE * size),
 	}
@@ -289,7 +292,7 @@ mod tests {
 			"its middle, scaled: {target:?}"
 		);
 		let radius = (0.5f32 * 0.5 + 1.0 + 0.5 * 0.5).sqrt() * 2.0;
-		assert!((distance - radius * super::super::preview::FRAMING).abs() < 1e-4);
+		assert!((distance - radius * FRAMING).abs() < 1e-4);
 		// Without a mesh, its origin, from farther for a larger entity.
 		let (origin, near) = subject(&placed, None);
 		assert_eq!(origin, placed.get_position());

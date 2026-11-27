@@ -5,13 +5,15 @@ use super::{EntityRef, Loaded, Placement, Spawner};
 use crate::{
 	core::{
 		channel::{Channel, DefaultChannel},
-		factory::{CreateMessage, Handle},
+		factory::CreateMessage,
+		handle::Handle,
 		listener::{DefaultListener, Listener},
 		message::DeleteMessage,
 		message_bus::MessageScope,
 	},
-	gameplay::{Name, Scene, SceneGraph, SceneNode, Transform},
+	gameplay::{Name, Scene, SceneGraph, SceneNode},
 	physics::{Body, BodyTypes, Constraint},
+	space::Transform,
 };
 
 /// The `Team` struct is an application kind published as it's authored.

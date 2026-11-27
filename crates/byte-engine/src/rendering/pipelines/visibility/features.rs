@@ -3,15 +3,80 @@
 //! The project's `config.json` selects them once, and both BELD and the running application read the same values: BELD
 //! generates shaders without the code of a left-out feature and skips its pipelines, and the application never creates
 //! its pass. Build the set with [`VisibilityFeatures::from_parameters`], then pass it to
-//! [`super::VisibilityShaderGenerator::new`], [`crate::application::graphics::configure_default_baking`], and
+//! [`super::VisibilityShaderGenerator::new`], `crate::application::graphics::configure_default_baking`, and
 //! [`super::VisibilityPipelineSettings::from_parameters`], which reads the same parameters.
 
-use besl::parser::Node;
+use std::borrow::Cow;
 
-use crate::application::parameters::Parameters;
+use besl::parser::{ElseBranch, Expressions, Node, Nodes};
+use resource_management::asset::handler::implementations::besl::ProgramTransform;
+use resource_management::parameters::Parameters;
+
+use crate::rendering::common_shader_generator::common_shader_module;
+use crate::rendering::debug_views::DEBUG_VIEWS_ENABLED_PARAMETER;
 
 /// The subtree of the parameters the features, and the rest of rendering, are read from.
 pub const RENDER_PARAMETERS: &str = "render";
+/// The blur and upscale pipelines every technique shares, named as `Pipelines::request` takes them.
+pub(crate) const AMBIENT_OCCLUSION_PIPELINES: [&str; 2] = ["ambient-occlusion-blur-x", "ambient-occlusion-upscale"];
+
+/// The trace pipeline, named as `Pipelines::request` takes it. Only contact shadows use it.
+pub(crate) const CONTACT_SHADOW_PIPELINES: [&str; 1] = ["contact-shadows"];
+
+/// The prepass and trace pipelines, named as `Pipelines::request` takes them.
+pub(crate) const CORTAO_PIPELINES: [&str; 2] = ["cortao-prepass", "cortao"];
+
+/// The evaluate pipeline, named as `Pipelines::request` takes it.
+pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
+
+/// The count, offset, and pixel-mapping pipelines, named as `Pipelines::request` takes them. Only the pipelines
+/// material evaluation mode runs them.
+pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
+
+/// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
+/// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
+/// pipeline from [`super::ray_tracing::HitShading`].
+pub(crate) const PROBE_GI_PIPELINES: [&str; 6] = [
+	"probe-schedule",
+	"probe-select",
+	"probe-gather",
+	"probe-trace",
+	"probe-update",
+	"probe-resolve",
+];
+
+/// The hit sort's compute pipelines, named as `Pipelines::request` takes them, in recording order.
+pub(crate) const RAY_HIT_PIPELINES: [&str; 2] = ["ray-hit-sort-scan", "ray-hit-sort-scatter"];
+
+/// The trace and temporal pipelines, named as `Pipelines::request` takes them.
+pub(crate) const SSGI_PIPELINES: [&str; 2] = ["ssgi-trace", "ssgi-temporal"];
+
+/// The spreading pipeline, named as `Pipelines::request` takes it.
+pub(crate) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];
+
+/// The surfel GI compute pipelines, named as `Pipelines::request` takes them: the frame-wide grid stages, the trace,
+/// the support check, the estimate update, and the allocation of the hits' spawns, in recording order, then each sink's
+/// resolve, which also accumulates the pixels' history, allocation, and spatial pass. The hit sort comes from `RayHits`, and the shade pass's ray
+/// tracing pipeline from [`super::ray_tracing::HitShading`].
+pub(crate) const SURFEL_GI_PIPELINES: [&str; 12] = [
+	"surfel-count",
+	"surfel-scan-groups",
+	"surfel-scan-partials",
+	"surfel-scan-add",
+	"surfel-scatter",
+	"surfel-trace",
+	"surfel-validate",
+	"surfel-integrate",
+	"surfel-allocate-hits",
+	"surfel-resolve",
+	"surfel-allocate",
+	"surfel-spatial",
+];
+
+/// The stems, under `byte_engine/rendering/lightmaps/`, of the shaders only the lightmap bake uses, which a bake without
+/// lightmaps leaves out.
+const LIGHTMAP_BAKE_SHADERS: [&str; 2] = ["lightmap-trace", "lightmap-dilate"];
+
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that builds GTAO into the project, so
 /// `ambient-occlusion.technique` can select it.
 pub const GTAO_ENABLED_PARAMETER: &str = "gtao.enabled";
@@ -40,9 +105,6 @@ pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many directional lights cast shadows, from 1
 /// through 4. Above 1, the project builds the code for the suns after the first into the sun visibility shaders.
 pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds debug views into the project. Absent, debug
-/// builds have them and release builds do not. See [`crate::rendering::DebugViews`].
-pub const DEBUG_VIEWS_ENABLED_PARAMETER: &str = "debug-views.enabled";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines` or
 /// `uber`. See [`MaterialEvaluationMode`].
 pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
@@ -207,7 +269,7 @@ impl VisibilityFeatures {
 	/// generators' code, and whether this is a debug build, which decides how shaders are generated and compiled.
 	///
 	/// [`VisibilityShaderGenerator`](super::VisibilityShaderGenerator) and
-	/// [`CommonShaderGenerator`](crate::rendering::common_shader_generator::CommonShaderGenerator) report it as their
+	/// [`CommonShaderGenerator`] report it as their
 	/// identity, so the asset manager bakes a shader again when any of the three changes.
 	pub(crate) fn generator_identity(&self) -> u64 {
 		use std::hash::{Hash as _, Hasher as _};
@@ -313,11 +375,6 @@ impl VisibilityFeatures {
 	/// its own.
 	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 18] {
 		use super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
-		use super::render_pass::{
-			AMBIENT_OCCLUSION_PIPELINES, CONTACT_SHADOW_PIPELINES, CORTAO_PIPELINES, GTAO_PIPELINES,
-			MATERIAL_PREPASS_PIPELINES, PROBE_GI_PIPELINES, RAY_HIT_PIPELINES, SSGI_PIPELINES, SUBSURFACE_PIPELINES,
-			SURFEL_GI_PIPELINES,
-		};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
 			("cortao", "visibility/", &CORTAO_PIPELINES, self.cortao),
@@ -354,12 +411,7 @@ impl VisibilityFeatures {
 			),
 			// Material evaluation samples `lightmaps` only in its lightmap branch, and BELD bakes them with the lightmap
 			// shaders.
-			(
-				"lightmaps",
-				"lightmaps/",
-				&crate::rendering::lightmaps::LIGHTMAP_BAKE_SHADERS,
-				self.baked_gi,
-			),
+			("lightmaps", "lightmaps/", &LIGHTMAP_BAKE_SHADERS, self.baked_gi),
 			(
 				"contact_shadows",
 				"visibility/",
@@ -410,7 +462,7 @@ impl VisibilityFeatures {
 	pub(crate) fn remove_left_out_code(&self, statements: &mut Vec<Node<'_>>) {
 		for (member, _, _, built_in) in self.table() {
 			if !built_in {
-				super::shader_generator::remove_statements_reading(statements, member);
+				remove_statements_reading(statements, member);
 			}
 		}
 	}
@@ -419,10 +471,198 @@ impl VisibilityFeatures {
 /// The engine assets only debug views use: the pass that tiles the shown views into the output.
 const DEBUG_VIEW_PIPELINES: [&str; 1] = ["present"];
 
+/// The `CommonShaderGenerator` struct prepares standalone shaders, such as the engine's render passes, for baking.
+///
+/// Install it on the standalone BESL handler. It gives every shader the common helper module and removes the code of
+/// the visibility features the project leaves out; see [`VisibilityFeatures`]. It parses the common module once when it
+/// is created, so repeated shader builds only clone the owned syntax tree.
+#[derive(Clone)]
+pub struct CommonShaderGenerator {
+	module: [besl::parser::Node<'static>; 2],
+	features: VisibilityFeatures,
+}
+
+impl CommonShaderGenerator {
+	/// Creates the generator for a project whose `render` parameters, such as `app.parameters().scope("render")`,
+	/// select the features it builds in; see [`VisibilityFeatures::from_parameters`].
+	///
+	/// Next, install it with [`AssetManager::set_program_transform`](resource_management::asset::manager::AssetManager::set_program_transform).
+	pub fn new(parameters: impl Parameters) -> Self {
+		Self::with_features(VisibilityFeatures::from_parameters(parameters))
+	}
+
+	/// Creates the generator for a project that builds in `features`.
+	pub fn with_features(features: VisibilityFeatures) -> Self {
+		Self {
+			module: common_shader_module(),
+			features,
+		}
+	}
+}
+
+impl ProgramTransform for CommonShaderGenerator {
+	fn identity(&self) -> u64 {
+		self.features.generator_identity()
+	}
+
+	fn transform<'a>(&self, mut root: besl::parser::Node<'a>) -> besl::parser::Node<'a> {
+		// A feature's code sits in `main`; helpers it alone calls drop out because backends emit only what `main` reaches.
+		if let Some(besl::parser::Nodes::Function { statements, .. }) = root.get_mut("main").map(|main| main.node_mut()) {
+			self.features.remove_left_out_code(statements);
+		}
+		root.add(self.module.to_vec());
+
+		root
+	}
+}
+
+/// Removes every statement, at any depth, that reads the member `name`, or any member starting with `name` when it ends
+/// in `_`: a conditional whose condition reads it, with its whole block, and any other statement that reads it, such as
+/// a `let` or a `write`.
+///
+/// A removed `let` takes the statements after it that read its local with it, so a feature's code may keep a value
+/// in a local, as in `let slot: u32 = parameters.debug_view_first_slot; if (parameters.debug_view_normals) { ... }`.
+///
+/// A conditional or loop that does not read it keeps its block, minus the statements inside that do. Backends emit
+/// only what `main` reaches, so this also drops the bindings and helpers only the removed statements used.
+pub(crate) fn remove_statements_reading<'a>(statements: &mut Vec<Node<'a>>, name: &'a str) {
+	remove_statements_reading_any(statements, &mut vec![Cow::Borrowed(name)]);
+}
+
+/// Removes the statements that read any of `names`, adding the local of each removed `let` to `names` for the
+/// statements after it. A nested block's removed locals go out of scope when the block ends.
+fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut Vec<Cow<'a, str>>) {
+	let reads_any = |node: &mut Node<'a>, names: &[Cow<'a, str>]| {
+		let mut reads = false;
+		walk_expressions(node, &mut |expression| {
+			// A name ending in `_` is a prefix, which a feature uses to mark code that reads any of several members.
+			reads |= matches!(expression, Expressions::Member { name } if names.iter().any(|read| read == name || (read.ends_with('_') && name.starts_with(read.as_ref()))));
+		});
+		reads
+	};
+	// Runs `remove` on a nested block, then forgets the locals the block declared.
+	let in_scope = |names: &mut Vec<Cow<'a, str>>, statements: &mut Vec<Node<'a>>| {
+		let outer = names.len();
+		remove_statements_reading_any(statements, names);
+		names.truncate(outer);
+	};
+
+	statements.retain_mut(|statement| match statement.node_mut() {
+		Nodes::Conditional {
+			condition,
+			statements,
+			else_branch,
+		} => {
+			if reads_any(condition, names) {
+				return false;
+			}
+			in_scope(names, statements);
+			*else_branch = match else_branch.take() {
+				Some(ElseBranch::Block(mut statements)) => {
+					in_scope(names, &mut statements);
+					Some(ElseBranch::Block(statements))
+				}
+				Some(ElseBranch::If(conditional)) => {
+					// An `else if` is one conditional: dropping it drops the whole link, as a block would be.
+					let mut link = vec![*conditional];
+					in_scope(names, &mut link);
+					link.pop().map(|conditional| ElseBranch::If(Box::new(conditional)))
+				}
+				None => None,
+			};
+			true
+		}
+		Nodes::ForLoop { statements, .. } => {
+			in_scope(names, statements);
+			true
+		}
+		Nodes::Match { arms, .. } => {
+			for arm in arms {
+				in_scope(names, &mut arm.statements);
+			}
+			true
+		}
+		_ => {
+			if !reads_any(statement, names) {
+				return true;
+			}
+			// The statements after this one can't read a local it declared.
+			walk_expressions(statement, &mut |expression| {
+				if let Expressions::VariableDeclaration { name, .. } = expression {
+					names.push(name.clone());
+				}
+			});
+			false
+		}
+	});
+}
+
+/// Visits every expression under a function body, parents before children.
+fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Expressions<'a>)) {
+	match node.node_mut() {
+		Nodes::Function { statements, .. } => statements.iter_mut().for_each(|statement| walk_expressions(statement, visit)),
+		Nodes::Conditional {
+			condition,
+			statements,
+			else_branch,
+		} => {
+			walk_expressions(condition, visit);
+			statements
+				.iter_mut()
+				.chain(else_branch.as_mut().map_or(&mut [][..], ElseBranch::statements_mut))
+				.for_each(|statement| walk_expressions(statement, visit));
+		}
+		Nodes::Match { scrutinee, arms } => {
+			walk_expressions(scrutinee, visit);
+			arms.iter_mut()
+				.flat_map(|arm| &mut arm.statements)
+				.for_each(|statement| walk_expressions(statement, visit));
+		}
+		Nodes::ForLoop {
+			initializer,
+			condition,
+			update,
+			statements,
+		} => {
+			walk_expressions(initializer, visit);
+			walk_expressions(condition, visit);
+			walk_expressions(update, visit);
+			statements.iter_mut().for_each(|statement| walk_expressions(statement, visit));
+		}
+		Nodes::Expression(expression) => {
+			visit(expression);
+			match expression {
+				Expressions::Call { parameters, .. } | Expressions::Expression(parameters) => {
+					parameters.iter_mut().for_each(|parameter| walk_expressions(parameter, visit));
+				}
+				Expressions::RecordLiteral { fields } => {
+					fields.iter_mut().for_each(|field| walk_expressions(&mut field.value, visit))
+				}
+				Expressions::Accessor { left, right } | Expressions::Operator { left, right, .. } => {
+					walk_expressions(left, visit);
+					walk_expressions(right, visit);
+				}
+				Expressions::Unary { operand, .. } => walk_expressions(operand, visit),
+				Expressions::Return { value: Some(value) } | Expressions::Yield { value } => walk_expressions(value, visit),
+				Expressions::Macro { body, .. } => walk_expressions(body, visit),
+				Expressions::Return { value: None }
+				| Expressions::Member { .. }
+				| Expressions::Literal { .. }
+				| Expressions::VariableDeclaration { .. }
+				| Expressions::Continue
+				| Expressions::Break
+				| Expressions::Discard => {}
+			}
+		}
+		_ => {}
+	}
+}
+
 #[cfg(test)]
 mod tests {
+	use resource_management::parameters::Parameter;
+
 	use super::*;
-	use crate::application::Parameter;
 
 	#[test]
 	fn each_parameter_leaves_out_its_feature_and_its_assets() {
@@ -479,7 +719,13 @@ mod tests {
 		assert!(!only_cortao.excludes(&asset("cortao")) && !only_cortao.excludes(&asset("ambient-occlusion-blur-x")));
 
 		let neither = features("false", "false");
-		for stem in ["gtao", "cortao", "cortao-prepass", "ambient-occlusion-blur-x", "ambient-occlusion-upscale"] {
+		for stem in [
+			"gtao",
+			"cortao",
+			"cortao-prepass",
+			"ambient-occlusion-blur-x",
+			"ambient-occlusion-upscale",
+		] {
 			assert!(neither.excludes(&asset(stem)), "{stem}");
 		}
 	}

@@ -3,8 +3,14 @@
 //! Use [`Thread`] for workers that must stop with the application. The standard
 //! headed workers show how to provide a listener from the application event bus.
 
-use crate::application::Events;
 use crate::core::listener::DefaultListener;
+
+/// The [`Events`] enum defines messages shared with application-owned worker threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Events {
+	/// Requests that the application close.
+	Close,
+}
 
 /// The [`Thread`] struct owns a worker that participates in application shutdown.
 pub struct Thread {

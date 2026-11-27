@@ -8,7 +8,7 @@ use math::{
 use smallvec::SmallVec;
 
 use crate::{
-	core::factory::Handle,
+	core::handle::Handle,
 	physics::{
 		LocalSpace,
 		body::BodyTypes,

@@ -19,12 +19,12 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::shell::{CONTENT_WIDTH, Shell, TEXT, TOOL_HEIGHT, raised, solid};
-use crate::core::factory::Handle;
+use super::{CONTENT_WIDTH, Shell, TEXT, TOOL_HEIGHT, raised, solid};
+use crate::core::handle::Handle;
 use crate::ui::flow;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::ui::{Polled, Reactive};
 use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
 

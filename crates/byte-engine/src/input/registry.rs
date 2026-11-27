@@ -8,7 +8,7 @@
 use std::alloc::Allocator;
 
 use super::device::{Device, DeviceClass, DeviceClassHandle};
-use super::gesture::{Gate, TriggerMapping};
+use super::mapping::{Gate, TriggerMapping};
 use super::trigger::{Trigger, TriggerDescription, TriggerReference};
 use super::{ActionBindingDescription, DeviceHandle, InputValue, TriggerHandle, TriggerMode, Types, Value};
 

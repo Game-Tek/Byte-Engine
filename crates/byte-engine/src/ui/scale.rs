@@ -2,7 +2,7 @@
 //! size on every display. See [Scale](/docs/reference/gui#scale).
 //!
 //! The application keeps each window's pixel size and display scale, and the `ui.scale` setting, and gives a UI its
-//! layout size through [`crate::application::graphics::GraphicsApplication::layout_size`].
+//! layout size through `crate::application::graphics::GraphicsApplication::layout_size`.
 
 use crate::configuration::{Accepts, Read, Setting};
 use crate::ui::Size;

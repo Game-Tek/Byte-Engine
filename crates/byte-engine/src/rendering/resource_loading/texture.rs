@@ -21,9 +21,9 @@ use resource_management::{
 use smallvec::SmallVec;
 use utils::Extent;
 
-use super::{StagingLease, UploadStagingArena};
 use crate::rendering::loading::{
 	ImageDescription, ImageRegion, ImageUpload, LoadError, LoadPipeline, LoaderLane, NativeImageRegion, NativeImageUpload,
+	StagingLease, UploadStagingArena,
 };
 
 /// Loads the mips of an image resource from `first_level` on through the loader and returns the finished image.

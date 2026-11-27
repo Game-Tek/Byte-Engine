@@ -37,7 +37,7 @@
 /// - `max-frame-rate`: Caps presentation at this many frames per second; frames land on even refreshes. The default is uncapped.
 /// - `simulation-rate`: Steps simulation this many times per second, independent of how often frames are presented. [`Self::tick_stepped_with`] paces its steps on it and defaults to `60`. [`Self::tick_with`] simulates once per frame and panics when this rate disagrees with the rate frames are presented at.
 /// - `unattended`: Runs the application for no one at the desktop, such as an agent debugging it through the inspector, at this many frames per second. Windows open without being shown or taking focus, every tick renders every window whether or not it can be seen, the loop paces itself to the rate, and the clock advances by exactly one frame period per tick, so runs repeat. The rate is required; `max-frame-rate` and `render-on-demand` are ignored. The default is `None`, an attended run.
-/// - `render-on-demand`: Renders only when something changed instead of on every tick. Window changes, UI renders, and screenshot requests ask for frames; call [`Renderer::request_redraw`] after changing the scene. Idle ticks keep running at the refresh rate of the fastest display showing a window, or the `max-frame-rate` pace when that is slower, so events are still handled. Once the frame is shown and no UI component waits for a frame, the loop waits in the window system until an event, a UI timer, or a [`crate::application::LoopWaker`] wakes it; call [`crate::application::LoopWaker::wake`] from threads that change state the loop must see. The default is `false`.
+/// - `render-on-demand`: Renders only when something changed instead of on every tick. Window changes, UI renders, and screenshot requests ask for frames; call [`Renderer::request_redraw`] after changing the scene. Idle ticks keep running at the refresh rate of the fastest display showing a window, or the `max-frame-rate` pace when that is slower, so events are still handled. Once the frame is shown and no UI component waits for a frame, the loop waits in the window system until an event, a UI timer, or a [`crate::core::waker::LoopWaker`] wakes it; call [`crate::core::waker::LoopWaker::wake`] from threads that change state the loop must see. The default is `false`.
 /// - `assets.path`: Selects the debug-build asset directory. Relative overrides use the current working directory. In development, the default is `assets` under `CARGO_MANIFEST_DIR` when available, then beside the executable.
 /// - `resources.path`: Selects the resource directory. Relative overrides use the current working directory. In development, the default uses `CARGO_MANIFEST_DIR` when available; otherwise, it is beside the executable.
 /// - `render.debug`: Enables validation layers. The default is `true` in debug builds.
@@ -411,7 +411,10 @@ impl GraphicsApplication {
 						window_events,
 					}
 				});
-				let graphics_device = rendering::GraphicsDevice::new(render_parameters);
+				let graphics_device = rendering::GraphicsDevice::new(
+					render_parameters,
+					rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters).traces_rays(),
+				);
 				let (renderer, servers) = rendering::renderer::Renderer::new(
 					&graphics_device,
 					render_parameters,
@@ -647,10 +650,7 @@ impl GraphicsApplication {
 		if let Some(period) = self.unattended {
 			let delta = MediaTime::from_std(period);
 			self.elapsed += delta;
-			return Time {
-				elapsed: self.elapsed,
-				delta,
-			};
+			return Time::new(self.elapsed, delta);
 		}
 		let now = std::time::Instant::now();
 		// A presented time from more than a frame before the previous tick shows a frame from before a stretch in which
@@ -672,15 +672,12 @@ impl GraphicsApplication {
 			self.last_present_time = present_time;
 			self.elapsed_at_last_present = self.elapsed;
 		}
-		Time {
-			elapsed: self.elapsed,
-			delta,
-		}
+		Time::new(self.elapsed, delta)
 	}
 
 	/// Closes the window created with `window`: the main window quits the application on the next tick, and any other
 	/// closes alone.
-	fn close_window(&mut self, window: crate::core::factory::Handle) {
+	fn close_window(&mut self, window: crate::core::handle::Handle) {
 		if self.renderer.main_window() == Some(window) {
 			self.application.events().send(Events::Close);
 		} else {
@@ -690,7 +687,7 @@ impl GraphicsApplication {
 
 	/// The native window id of the open window created with `window`, which [`ghi::window::Event::Window`] events on
 	/// the message channel name it by. `None` until the renderer opened the window, the tick after it's created.
-	pub fn window_id(&self, window: crate::core::factory::Handle) -> Option<ghi::window::WindowId> {
+	pub fn window_id(&self, window: crate::core::handle::Handle) -> Option<ghi::window::WindowId> {
 		self.renderer.window_id(window)
 	}
 
@@ -828,7 +825,7 @@ impl GraphicsApplication {
 	/// Chooses how long this tick may wait for window events, and marks the loop as waiting when it may.
 	///
 	/// Only an idle on-demand loop with a window system connection waits. Pair a waiting result with
-	/// [`crate::application::waker::end_wait`] once the wait returned.
+	/// [`crate::core::waker::end_wait`] once the wait returned.
 	fn event_wait(&mut self) -> ghi::window::Wait {
 		if self.kill_after.is_some() {
 			// Smoke runs count ticks, so they keep ticking while idle.
@@ -924,11 +921,7 @@ impl GraphicsApplication {
 	///
 	/// Every capture of every request is read from this one frame. Transports encode the readbacks on their own
 	/// threads, so encoding never delays the next frame.
-	fn render_frame(
-		&mut self,
-		requests: Vec<crate::inspector::screenshot::ScreenshotRequest>,
-		time: crate::application::Time,
-	) -> u64 {
+	fn render_frame(&mut self, requests: Vec<crate::inspector::screenshot::ScreenshotRequest>, time: crate::time::Time) -> u64 {
 		let _span = debug_span!("GraphicsApplication::render_frame").entered();
 		let captures = requests
 			.iter()
@@ -1069,7 +1062,7 @@ impl GraphicsApplication {
 		frame: F,
 	) -> Option<R> {
 		self.tick_internal(move |application, time| {
-			application.run_simulation_steps(time.delta, &mut simulate);
+			application.run_simulation_steps(time.delta(), &mut simulate);
 			let _span = debug_span!("GraphicsApplication::user_tick").entered();
 			frame(application, time)
 		})
@@ -1173,7 +1166,7 @@ impl GraphicsApplication {
 			tick: self.tick_count,
 			frame,
 			time: self.start_time.elapsed(),
-			delta: time.delta.to_std(),
+			delta: time.delta().to_std(),
 			presented,
 		};
 		self.tick_count += 1;
@@ -1752,7 +1745,7 @@ pub use pipeline::{
 	setup_srgb_display_render_pass, setup_taa_render_pass, setup_ui_render_pass,
 };
 
-use crate::application::LoopWaker;
+use crate::core::waker::LoopWaker;
 
 #[cfg(test)]
 mod tests {
@@ -1920,6 +1913,7 @@ fn write_metrics(
 
 use std::sync::Arc;
 
+use resource_management::parameters::Parameters;
 use resource_management::resource::{
 	ReDBStorageBackend, ResourceGpuCompressionPolicy, ResourceStorageMode, resource_manager::ResourceManager,
 };
@@ -1927,14 +1921,10 @@ use smallvec::SmallVec;
 use tracing::debug_span;
 use utils::Box;
 
-use super::{
-	Events, Parameter, Time,
-	application::{BaseApplication, resolve_application_path},
-};
+use super::{Parameter, application::BaseApplication};
 use crate::{
-	application::{parameters::Parameters, thread::Thread},
 	audio::generator::Generator,
-	configuration::Configuration,
+	configuration::{Configuration, resolve_application_path},
 	core::{
 		EntityHandle,
 		channel::{Channel, DefaultChannel},
@@ -1942,8 +1932,8 @@ use crate::{
 		listener::{DefaultListener, Listener},
 		message::DeleteMessage,
 		message_bus::{MessageBus, MessageScope},
+		thread::Thread,
 	},
-	gameplay::transform::TransformationUpdate,
 	input::Action,
 	inspector::{
 		CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
@@ -1964,14 +1954,16 @@ use crate::{
 			smaa::Smaa,
 		},
 	},
+	space::transform::TransformationUpdate,
 	time::MediaTime,
 	ui::{
 		layout::engine::Render,
 		render_pass::{UiOverlay, UiRenderPass},
 	},
 };
+use crate::{core::thread::Events, time::Time};
 impl Creator<Window> for GraphicsApplication {
-	fn publish(&self, handle: crate::core::factory::Handle, window: Window) {
+	fn publish(&self, handle: crate::core::handle::Handle, window: Window) {
 		self.window_factory.0.derive(handle, window);
 	}
 }

@@ -2,7 +2,7 @@
 //!
 //! A pixel step is a post-scene pass that only changes each pixel of `main` from that pixel's own color, such as a
 //! tone mapper. Implement [`PixelStep`] for one, with the [`RenderFeature`] that builds it, and register the feature
-//! with [`crate::rendering::renderer::Renderer::add_pixel_step`]. When the render graph closes, the renderer groups
+//! with `crate::rendering::renderer::Renderer::add_pixel_step`. When the render graph closes, the renderer groups
 //! registered steps into runs: each run takes the longest fusion in the resource store that matches its steps, and
 //! records as one tile pass that reads and writes `main` once. See
 //! [pixel steps and fusion](/docs/reference/rendering#pixel-steps-and-fusion).

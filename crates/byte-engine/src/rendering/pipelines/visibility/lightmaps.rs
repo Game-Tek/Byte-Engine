@@ -10,8 +10,7 @@ use utils::hash::HashMap;
 
 use super::layout::MAX_LIGHTMAPS;
 use super::shader_data::InstanceLightmap;
-use crate::core::factory::Handle;
-use crate::gameplay::level::level_entity_handle;
+use crate::core::handle::Handle;
 
 /// The `Lightmaps` struct keeps the one lightmap the world names resident, so instances read their rectangle from it.
 ///
@@ -57,13 +56,7 @@ impl Lightmaps {
 	///
 	/// `holder` is the spawn index of the entity that holds the `lightmap` kind, which leads every instance to its
 	/// entity's handle. Once the pages are bound, instances must read their rectangles again.
-	pub(crate) fn adopt(
-		&mut self,
-		id: &str,
-		holder: u32,
-		instances: &[LightmapInstance],
-		page_count: usize,
-	) -> Option<&[u32]> {
+	pub(crate) fn adopt(&mut self, id: &str, holder: u32, instances: &[LightmapInstance], page_count: usize) -> Option<&[u32]> {
 		let (holder_handle, _) = self.requested.as_ref().filter(|(_, requested)| requested == id)?;
 		// The resident lightmap still lights the scene while the new one loads, so its slots stay taken until now.
 		let taken = self.resident.as_ref().map_or(&[][..], |resident| &resident.pages);
@@ -112,6 +105,15 @@ impl Lightmaps {
 				InstanceLightmap::new(slot, scale_offset)
 			})
 	}
+}
+
+/// Returns the handle a spawn gave entity `entity` of its level, from the handle `known` it gave entity `known_index`.
+///
+/// One spawn takes one run of handles, and each level or prefab it expands takes consecutive handles in baked order,
+/// so any entity's handle and spawn index find every other one's of the same level or prefab. The lightmap
+/// finds the entities it lights from the entity that holds its `lightmap` kind.
+fn level_entity_handle(known: Handle, known_index: u32, entity: u32) -> Handle {
+	Handle::from_id(known.id() - known_index + entity)
 }
 
 #[cfg(test)]
@@ -194,7 +196,7 @@ mod tests {
 			let pages = lightmaps
 				.adopt(&id, 0, &[instance(0, 0, 0, 0.0)], page_count)
 				.expect("the slots of the lightmap before it came back")
-			.to_vec();
+				.to_vec();
 			assert!(
 				pages.iter().all(|slot| !previous.contains(slot)),
 				"the lightmap being replaced still binds its slots while the new one loads"

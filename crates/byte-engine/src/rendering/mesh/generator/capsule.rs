@@ -11,7 +11,7 @@ use std::{
 use maths_rs::{Vec3f, Vec4f, cross};
 use resource_management::processors::mesh::{LightmapUvSettings, inset_lightmap_uv};
 
-use crate::rendering::{mesh::generator::MeshGenerator, renderable::mesh::MeshSource};
+use crate::rendering::mesh::generator::MeshGenerator;
 
 /// The `CapsuleMeshGenerator` struct provides unbranded mesh-space streams for an upright capsule centred on the
 /// origin, shaped like [`crate::physics::Shapes::capsule`] so that a collider can be drawn where it is.
@@ -189,12 +189,6 @@ impl MeshGenerator for CapsuleMeshGenerator {
 impl From<CapsuleMeshGenerator> for Box<dyn MeshGenerator> {
 	fn from(value: CapsuleMeshGenerator) -> Self {
 		Box::new(value)
-	}
-}
-
-impl From<CapsuleMeshGenerator> for MeshSource {
-	fn from(value: CapsuleMeshGenerator) -> Self {
-		MeshSource::Generated(Box::new(value))
 	}
 }
 

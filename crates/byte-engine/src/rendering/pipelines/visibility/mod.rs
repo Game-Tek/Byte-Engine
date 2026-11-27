@@ -16,9 +16,10 @@
 //!   shaders.
 //! * `layout` and `shader_data`: the binding slots, limits, and GPU records everything above shares.
 //!
-//! Application wiring lives in [`crate::application::graphics::setup_pbr_visibility_shading_render_pipeline`].
+//! Application wiring lives in `crate::application::graphics::setup_pbr_visibility_shading_render_pipeline`.
 
 pub(crate) mod acceleration_structures;
+mod builders;
 mod features;
 pub(crate) mod geometry;
 mod instance_rebuild;
@@ -47,8 +48,8 @@ mod tests;
 pub(crate) mod virtual_shadows;
 
 pub use features::{
-	CORTAO_ENABLED_PARAMETER, GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER,
-	RENDER_PARAMETERS, SURFEL_GI_ENABLED_PARAMETER, VisibilityFeatures,
+	CORTAO_ENABLED_PARAMETER, CommonShaderGenerator, GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER,
+	MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER, RENDER_PARAMETERS, SURFEL_GI_ENABLED_PARAMETER, VisibilityFeatures,
 };
 pub use geometry::GeometryCapacity;
 pub(crate) use geometry::GeometryHandles;

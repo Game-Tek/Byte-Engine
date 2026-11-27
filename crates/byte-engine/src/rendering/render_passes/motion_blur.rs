@@ -32,7 +32,7 @@ const MAX_TILES: u32 = 16_384;
 
 /// The `MotionBlurPassSettings` struct defines how long the shutter stays open and how far the blur may reach.
 ///
-/// Pass it to [`crate::application::graphics::setup_motion_blur_render_pass`] or [`MotionBlur::new`].
+/// Pass it to `crate::application::graphics::setup_motion_blur_render_pass` or [`MotionBlur::new`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionBlurPassSettings {
 	/// How long the shutter stays open each frame. The blur covers that fraction of the camera's motion since the
@@ -79,8 +79,8 @@ impl MotionBlurPassSettings {
 /// changes the blur of every window at once.
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives motion
-/// blur, and register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// [`crate::application::graphics::setup_motion_blur_render_pass`]. The UI keeps one unregistered for the blur of its
+/// blur, and register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// `crate::application::graphics::setup_motion_blur_render_pass`. The UI keeps one unregistered for the blur of its
 /// moving elements.
 pub struct MotionBlur {
 	settings: MotionBlurPassSettings,

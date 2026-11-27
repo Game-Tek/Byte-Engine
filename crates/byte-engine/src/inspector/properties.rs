@@ -15,7 +15,7 @@ use serde::Serialize;
 use utils::sync::{Mutex, RwLock};
 
 use super::InspectedEntity;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 
 /// The `Table` trait is one property's latest values, by entity, read without knowing their type.
 trait Table: Send + Sync {

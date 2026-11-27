@@ -6,14 +6,14 @@
 
 use utils::hash::HashMap;
 
-use crate::application::Time;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::core::listener::{DefaultListener, Listener as _};
 use crate::core::message::DeleteMessage;
 use crate::core::message_bus::MessageScope;
-use crate::gameplay::Transform;
-use crate::gameplay::transform::TransformationUpdate;
+use crate::space::Transform;
+use crate::space::transform::TransformationUpdate;
 use crate::time::MediaTime;
+use crate::time::Time;
 
 /// The longest time one sample is shown moving toward. A source quieter than this rests between its samples.
 const SPAN_LIMIT: MediaTime = MediaTime::from_ticks(MediaTime::TICKS_PER_SECOND / 4);
@@ -22,8 +22,8 @@ const SPAN_LIMIT: MediaTime = MediaTime::from_ticks(MediaTime::TICKS_PER_SECOND 
 /// the samples its source published, so what one pipeline draws lines up with what the cameras and other pipelines
 /// show.
 ///
-/// The application keeps it and lends it to [`crate::rendering::PipelineManager::update`] and
-/// [`crate::rendering::PipelineManager::prepare`]. Read [`Self::changed`] in `prepare` to move what a manager
+/// The application keeps it and lends it to `crate::rendering::PipelineManager::update` and
+/// `crate::rendering::PipelineManager::prepare`. Read [`Self::changed`] in `prepare` to move what a manager
 /// already draws, and [`Self::get`] to place what it starts drawing.
 pub struct ShownTransforms {
 	/// The transform and deletion routes of every scene's scope. Handles are unique across scopes, so one timeline

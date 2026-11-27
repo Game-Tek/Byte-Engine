@@ -2,8 +2,9 @@
 
 use std::ops::{Deref, DerefMut};
 
+use resource_management::parameters::Parameters;
+
 use crate::{
-	application::{Time, parameters::Parameters},
 	core::{
 		alley::Alley,
 		channel::DefaultChannel,
@@ -11,8 +12,9 @@ use crate::{
 		message::DeleteMessage,
 		message_bus::MessageScope,
 	},
-	gameplay::transform::TransformationUpdate,
 	physics::dynabit,
+	space::transform::TransformationUpdate,
+	time::Time,
 };
 
 /// The `Physics` struct simulates the bodies of a world scope and publishes where they move on its transform route.
@@ -66,7 +68,7 @@ impl Physics {
 	///
 	/// The step runs on as many of `alley`'s lanes as its size pays for; see [`dynabit::World::update`]. No other
 	/// dispatch of `alley` may be running, so call it outside lane executions such as
-	/// [`GraphicsApplication::run_lanes`](crate::application::graphics::GraphicsApplication::run_lanes).
+	/// `GraphicsApplication::run_lanes`.
 	pub fn step(&mut self, time: Time, alley: &mut Alley) {
 		self.world.update(time, &mut self.authored, &self.transforms, alley);
 		// Physics results return on the shared transform route; drop them so the next step collects only
@@ -104,11 +106,12 @@ mod tests {
 	use crate::{
 		core::{
 			channel::Channel as _,
-			factory::{Creator as _, Handle},
+			factory::Creator as _,
+			handle::Handle,
 			message_bus::{MessageBus, MessageBusConfig},
 		},
-		gameplay::Transform,
 		physics::{Body, BodyTypes, RayQuery, RayQueryResponse, Shapes},
+		space::Transform,
 		time::MediaTime,
 	};
 
@@ -118,7 +121,7 @@ mod tests {
 		// steps.
 		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
 		let world = bus.new_scope("world");
-		let mut physics = Physics::new(&world, &[][..] as &[crate::application::Parameter]);
+		let mut physics = Physics::new(&world, &[][..] as &[resource_management::parameters::Parameter]);
 		let mut responses = world.factory::<RayQueryResponse>().listener();
 		let mut alley = Alley::with_parallelism(1);
 		let step = MediaTime::from_seconds_f32(1.0 / 60.0);
@@ -127,13 +130,13 @@ mod tests {
 		// The ground's top is at height one.
 		let ground: Handle = world
 			.create(Body::new(BodyTypes::Static, Shapes::cube(Vector::new(4.0, 1.0, 4.0))))
-			.into();
+			.handle();
 		world
 			.channel::<TransformationUpdate>()
 			.send(TransformationUpdate::new(ground, Transform::identity()));
 		let query: Handle = world
 			.create(RayQuery::segment(Point::new(0.0, 10.0, 0.0), Point::new(0.0, -10.0, 0.0)).expect("a segment"))
-			.into();
+			.handle();
 		physics.step(Time::new(step, step), &mut alley);
 		physics.flush_deletions();
 

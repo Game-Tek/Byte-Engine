@@ -11,7 +11,7 @@ use std::{
 use maths_rs::{Vec3f, Vec4f, cross, normalize};
 use resource_management::processors::mesh::{LightmapUvSettings, inset_lightmap_uv};
 
-use crate::rendering::{mesh::generator::MeshGenerator, renderable::mesh::MeshSource};
+use crate::rendering::mesh::generator::MeshGenerator;
 
 /// The `SphereMeshGenerator` struct provides unbranded mesh-space streams for a UV sphere.
 #[derive(Clone)]
@@ -202,12 +202,6 @@ impl MeshGenerator for SphereMeshGenerator {
 impl From<SphereMeshGenerator> for Box<dyn MeshGenerator> {
 	fn from(value: SphereMeshGenerator) -> Self {
 		Box::new(value)
-	}
-}
-
-impl From<SphereMeshGenerator> for MeshSource {
-	fn from(value: SphereMeshGenerator) -> Self {
-		MeshSource::Generated(Box::new(value))
 	}
 }
 

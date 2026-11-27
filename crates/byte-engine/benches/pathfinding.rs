@@ -295,11 +295,9 @@ fn crowd_navigation(bencher: Bencher) {
 			factory::Creator as _,
 			message_bus::{MessageBus, MessageBusConfig},
 		},
-		gameplay::{
-			Transform,
-			pathfinding::{Navigation, NavigationAgent, NavigationArea},
-		},
+		gameplay::pathfinding::{Navigation, NavigationAgent, NavigationArea},
 		math::{Orientation, Scale, Vector},
+		space::Transform,
 	};
 	let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).unwrap();
 	let world = bus.new_scope("benchmark");

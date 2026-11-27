@@ -503,7 +503,7 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::core::factory::Handle;
+	use crate::core::handle::Handle;
 	use crate::rendering::pipelines::visibility::lod::{MeshLod, MeshLods};
 	use crate::rendering::pipelines::visibility::shader_data::InstanceLightmap;
 	use crate::rendering::renderable::mesh::MeshKey;

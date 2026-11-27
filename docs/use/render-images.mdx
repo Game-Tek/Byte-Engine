@@ -35,7 +35,7 @@ Create a camera on the scene's scope, `app.world()` for the world, then create a
 camera. Keep the handle the creation returns:
 
 ```rust
-let camera: Handle = stage.create(Camera::new()).into();
+let camera: Handle = stage.create(Camera::new()).handle();
 let preview = app
     .render_image_factory()
     .create(RenderImage::new(preview_scene, Extent::rectangle(512, 512), camera));

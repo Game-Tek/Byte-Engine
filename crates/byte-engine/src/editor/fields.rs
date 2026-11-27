@@ -7,9 +7,9 @@
 use maths_rs::{Quatf, Vec3f};
 
 use crate::editor::scene::{SceneEntity, SceneLight};
-use crate::gameplay::Transform;
 use crate::math::{self, Orientation, Point, Scale};
 use crate::rendering::Camera;
+use crate::space::Transform;
 
 /// The `Change` enum is one edit of an entity, as the message that applies it in the game carries it.
 #[derive(Clone, Debug, PartialEq)]

@@ -10,9 +10,11 @@ use super::super::features::UberVariant;
 use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
 use super::super::scene::MaterialEvaluation;
 use super::super::set_layouts;
+use super::super::shader_data::MaterialEvaluationPushConstant;
 use super::super::shader_generator::UBER_WORKGROUP;
 use super::visibility::VisibilityPhase;
 use super::{IndirectDiffuseSource, Pipelines};
+use crate::rendering::pipelines::visibility::features::MATERIAL_PREPASS_PIPELINES;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout};
 
@@ -24,25 +26,6 @@ const _: () = assert!(
 	"Update the material offset scan in `material-offset.besl` when the material limit changes."
 );
 
-/// The `MaterialEvaluationPushConstant` struct mirrors the push constant of the material evaluation shaders, which
-/// `shader_generator.rs` declares: what one dispatch shades and which lighting and debug views it uses.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MaterialEvaluationPushConstant {
-	evaluation_index: u32,
-	ambient_occlusion: u32,
-	ssgi: u32,
-	indirect_diffuse: u32,
-	/// The pool slot the first shown debug view writes.
-	debug_view_first_slot: u32,
-	/// The shader's `bool` members, one bit per view of `MATERIAL_DEBUG_VIEWS`.
-	debug_views: u8,
-	_padding: [u8; 3],
-}
-
-/// The size of the push constant every material evaluation pipeline declares.
-pub(in super::super) const MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE: u32 = size_of::<MaterialEvaluationPushConstant>() as u32;
-
 /// Returns whether this frame contains geometry of the requested visibility phase whose material uses one evaluation slot.
 pub(super) fn evaluation_is_active(active_evaluations: &ActiveEvaluationMask, evaluation_index: u32) -> bool {
 	let evaluation_index = evaluation_index as usize;
@@ -50,10 +33,6 @@ pub(super) fn evaluation_is_active(active_evaluations: &ActiveEvaluationMask, ev
 		.get(evaluation_index / u64::BITS as usize)
 		.is_some_and(|word| word & (1u64 << (evaluation_index % u64::BITS as usize)) != 0)
 }
-
-/// The count, offset, and pixel-mapping pipelines, named as [`Pipelines::request`] takes them. Only the pipelines
-/// material evaluation mode runs them.
-pub(in super::super) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
 /// The `MaterialPrepasses` struct runs the three compute passes that turn the visibility buffer into one pixel list per
 /// evaluation slot.
@@ -267,15 +246,12 @@ impl MaterialEvaluationPass {
 					let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
 					c.write_push_constant(
 						0,
-						MaterialEvaluationPushConstant {
-							evaluation_index: evaluation.index,
-							ambient_occlusion,
-							ssgi,
-							indirect_diffuse,
-							debug_view_first_slot: shown.first_slot,
-							debug_views: shown.views,
-							_padding: [0; 3],
-						},
+						MaterialEvaluationPushConstant::new(
+							evaluation.index,
+							[ambient_occlusion, ssgi, indirect_diffuse],
+							shown.first_slot,
+							shown.views,
+						),
 					);
 					match pixel_lists {
 						Some(dispatches) => c.indirect_dispatch(dispatches, evaluation.index as usize),

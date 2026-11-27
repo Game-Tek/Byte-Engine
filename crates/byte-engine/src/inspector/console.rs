@@ -1313,7 +1313,7 @@ mod tests {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		DefaultInspector::new(
-			crate::core::messaging::channel::DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			configuration,
 			message_bus.new_scope("console-test-world"),
 			Arc::new(Metrics::new()),
@@ -1743,7 +1743,7 @@ mod tests {
 			message_bus.observe().expect("attach test message observer");
 			let scope = message_bus.new_scope("console-entities-test-world");
 			let inspector = DefaultInspector::new(
-				crate::core::messaging::channel::DefaultChannel::new(),
+				crate::core::standalone::channel(),
 				Configuration::new(),
 				scope.clone(),
 				Arc::new(Metrics::new()),

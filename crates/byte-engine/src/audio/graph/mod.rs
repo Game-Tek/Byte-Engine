@@ -93,7 +93,7 @@ mod tests {
 		});
 
 		assert_eq!(graph.nodes.len(), 3);
-		let factory = AudioGraphFactory::new();
+		let factory = AudioGraphFactory::from_factory(crate::core::standalone::factory());
 
 		factory.create(&mut graph);
 
@@ -141,7 +141,7 @@ mod tests {
 			]),
 			0.25,
 		);
-		let factory = AudioGraphFactory::new();
+		let factory = AudioGraphFactory::from_factory(crate::core::standalone::factory());
 		let mut listener = factory.listener();
 
 		let first_handle = factory.create(&mut graph);

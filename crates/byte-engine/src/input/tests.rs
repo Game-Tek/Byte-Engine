@@ -10,7 +10,6 @@ use utils::RGBA;
 
 use crate::{
 	core::{
-		messaging::channel::DefaultChannel,
 		factory::Factory,
 		handle::Handle,
 		messaging::listener::{DefaultListener, Listener as _},
@@ -60,8 +59,8 @@ impl Fixture {
 
 	/// Adds one sink, in the order the application will pull them.
 	fn sink(&mut self) -> Sink {
-		let actions = Factory::new();
-		let channel = DefaultChannel::new();
+		let actions = crate::core::standalone::factory();
+		let channel = crate::core::standalone::channel();
 		let events = channel.listener();
 		let sink = InputSink::new(self.collector.add_sink(), channel).with_declarations(actions.listener());
 
@@ -236,7 +235,7 @@ fn every_trigger_type_retains_its_last_value_and_rejects_other_types() {
 #[test]
 fn opposing_scalar_bindings_follow_the_most_recent_press() {
 	let mut fixture = Fixture::new();
-	let mut sink = InputSink::new(fixture.collector.add_sink(), DefaultChannel::new());
+	let mut sink = InputSink::new(fixture.collector.add_sink(), crate::core::standalone::channel());
 	let action = sink.create_action(
 		&fixture.collector,
 		"Action",
@@ -270,7 +269,7 @@ fn opposing_scalar_bindings_follow_the_most_recent_press() {
 #[test]
 fn directional_bindings_sum_and_normalize_the_active_keys() {
 	let mut fixture = Fixture::new();
-	let mut sink = InputSink::new(fixture.collector.add_sink(), DefaultChannel::new());
+	let mut sink = InputSink::new(fixture.collector.add_sink(), crate::core::standalone::channel());
 	let action = sink.create_action(
 		&fixture.collector,
 		"Action",
@@ -1119,7 +1118,7 @@ fn unknown_seats_cannot_alias_retained_controls() {
 		})
 		.collect();
 	let device = collector.create_device(&class);
-	let mut sink = InputSink::new(collector.add_sink(), DefaultChannel::new());
+	let mut sink = InputSink::new(collector.add_sink(), crate::core::standalone::channel());
 	collector.record(
 		SeatHandle::stub(),
 		device,
@@ -1142,7 +1141,7 @@ fn unknown_seats_cannot_alias_retained_controls() {
 #[test]
 fn repeated_actions_keep_the_registered_identity() {
 	let mut fixture = Fixture::new();
-	let mut sink = InputSink::new(fixture.collector.add_sink(), DefaultChannel::new());
+	let mut sink = InputSink::new(fixture.collector.add_sink(), crate::core::standalone::channel());
 	let action = sink.create_action(
 		&fixture.collector,
 		"Action",

@@ -147,7 +147,6 @@ mod tests {
 	use crate::{
 		configuration::Configuration,
 		core::{
-			messaging::channel::DefaultChannel,
 			factory::Factory,
 			messaging::listener::{DefaultListener, Listener},
 			messaging::message::{DeleteMessage, Message},
@@ -169,7 +168,7 @@ mod tests {
 		let listener = transforms.listener();
 
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -193,7 +192,7 @@ mod tests {
 		let listener = deletions.listener();
 		let entities = messages.factory::<String>();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -222,7 +221,7 @@ mod tests {
 	#[test]
 	fn malformed_transform_payloads_do_not_publish() {
 		let (inspector, mut transforms) = test_inspector();
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 		for (payload, expected_error) in [
 			(
 				json!({ "position": [1.0, 2.0, 3.0], "rotation": [0.0, 0.0, 0.0, 1.0] }),
@@ -248,7 +247,7 @@ mod tests {
 	#[test]
 	fn transform_payloads_take_the_identity_for_missing_fields() {
 		let (inspector, mut transforms) = test_inspector();
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 
 		inspector
 			.post_message(
@@ -296,7 +295,7 @@ mod tests {
 		let reflected_messages = destination_messages.channel::<ReflectedTestMessage>();
 		let mut listener = reflected_messages.listener();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			inspector_messages,
 			Arc::new(Metrics::new()),
@@ -326,7 +325,7 @@ mod tests {
 				"additional_fields": false
 			})
 		);
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 
 		inspector
 			.post_message(
@@ -356,13 +355,13 @@ mod tests {
 		let action_events = message_bus.new_scope("action-event-test").channel::<ActionEvent>();
 		let mut listener = action_events.listener();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			inspector_messages,
 			Arc::new(Metrics::new()),
 		);
 		inspector.register_message(TRIGGER_ACTION_MESSAGE_TYPE, action_events);
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 
 		inspector
 			.post_message(

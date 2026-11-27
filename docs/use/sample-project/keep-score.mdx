@@ -19,7 +19,7 @@ turn the camera. Your game listens to that channel.
    it reads:
 
    ```rust title="src/main.rs"
-   	core::{Creator as _, channel::Channel as _, factory::Handle, listener::Listener as _, message::DeleteMessage},
+   	core::{Creator as _, messaging::channel::Channel as _, factory::Handle, messaging::listener::Listener as _, messaging::message::DeleteMessage},
    ```
 
 2. After the line that creates the `fire` listener, create a listener for
@@ -118,8 +118,8 @@ Right after the code you just added, still before the
 					target.x -= 2.0 * half_width * row.speed.signum();
 					target.down = false;
 					let (carriage, disk) = target_poses(row, target.x);
-					TransformationUpdate::apply(&world.channel(), target.carriage, carriage);
-					TransformationUpdate::apply(&world.channel(), target.disk, disk);
+					world.channel().send(TransformationUpdate::new(target.carriage, carriage));
+					world.channel().send(TransformationUpdate::new(target.disk, disk));
 				}
 			}
 ```
@@ -366,8 +366,8 @@ fn main() {
 					target.x -= 2.0 * half_width * row.speed.signum();
 					target.down = false;
 					let (carriage, disk) = target_poses(row, target.x);
-					TransformationUpdate::apply(&world.channel(), target.carriage, carriage);
-					TransformationUpdate::apply(&world.channel(), target.disk, disk);
+					world.channel().send(TransformationUpdate::new(target.carriage, carriage));
+					world.channel().send(TransformationUpdate::new(target.disk, disk));
 				}
 			}
 

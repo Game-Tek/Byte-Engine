@@ -167,7 +167,7 @@ impl DepthOfFieldPass {
 				"byte_engine/rendering/depth_of_field/filter.pipeline",
 			),
 		]
-		.map(|(label, id)| simple_compute::Pipeline::compile(render_pass_builder, label, id));
+		.map(|(label, id)| render_pass_builder.compute_pipeline(label, id));
 		let debug_views = render_pass_builder.debug_views(&DEPTH_OF_FIELD_DEBUG_VIEWS);
 		let counters = ["depth-of-field-prepare", "depth-of-field-gather", "depth-of-field-filter"]
 			.map(|name| render_pass_builder.create_gpu_counter(name));
@@ -390,8 +390,7 @@ impl DepthOfFieldReferencePass {
 		let output = render_pass_builder.create_main_render_target(
 			ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Depth of Field Reference"),
 		);
-		let pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let pipeline = render_pass_builder.tile_pipeline(
 			"Depth of Field Reference",
 			"byte_engine/rendering/depth_of_field/reference.pipeline",
 			&[output.format()],

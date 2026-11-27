@@ -327,8 +327,7 @@ impl TaaPass {
 			1,
 		);
 
-		let pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let pipeline = render_pass_builder.tile_pipeline(
 			"TAA Resolve",
 			"byte_engine/rendering/taa/resolve.pipeline",
 			&[output.format(), HISTORY_FORMAT],

@@ -122,12 +122,12 @@ pub trait UiInput: Clone + 'static {
 	fn matches(&self, filter: Self::Filter) -> bool;
 }
 
-/// The `Routed` trait finds the [`Channel`] of an input kind in a task, so delivery code is written once.
+/// The `Routes` trait finds a task's [`Channel`] for one input kind, so delivery code is written once.
 ///
-/// [`Runtime::push_event`] delivers every kind through it. A new input kind implements [`UiInput`] and `Routed` and
-/// adds one [`Channel`] to [`UiTask`].
-pub(super) trait Routed: UiInput {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self>;
+/// [`Runtime::push_event`] delivers every kind through it. A new input kind implements [`UiInput`], adds one [`Channel`] to
+/// [`UiTask`], and implements `Routes` for the task.
+pub(super) trait Routes<E: UiInput> {
+	fn channel(&mut self) -> &mut Channel<E>;
 }
 
 impl UiInput for UiEvent {
@@ -142,9 +142,9 @@ impl UiInput for UiEvent {
 	}
 }
 
-impl Routed for UiEvent {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self> {
-		&mut task.events
+impl Routes<UiEvent> for UiTask {
+	fn channel(&mut self) -> &mut Channel<UiEvent> {
+		&mut self.events
 	}
 }
 
@@ -160,9 +160,9 @@ impl UiInput for UiKeyEvent {
 	}
 }
 
-impl Routed for UiKeyEvent {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self> {
-		&mut task.keys
+impl Routes<UiKeyEvent> for UiTask {
+	fn channel(&mut self) -> &mut Channel<UiKeyEvent> {
+		&mut self.keys
 	}
 }
 
@@ -179,9 +179,9 @@ impl UiInput for UiTextEditEvent {
 	}
 }
 
-impl Routed for UiTextEditEvent {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self> {
-		&mut task.text_edits
+impl Routes<UiTextEditEvent> for UiTask {
+	fn channel(&mut self) -> &mut Channel<UiTextEditEvent> {
+		&mut self.text_edits
 	}
 }
 
@@ -679,9 +679,12 @@ impl Runtime {
 	}
 
 	/// Registers the current poll of `task` as waiting for `E` inputs to `target` that `filter` selects.
-	pub(super) fn wait_for_event<E: Routed>(&mut self, task: TaskId, target: Id, filter: E::Filter, poll: u64) {
+	pub(super) fn wait_for_event<E: UiInput>(&mut self, task: TaskId, target: Id, filter: E::Filter, poll: u64)
+	where
+		UiTask: Routes<E>,
+	{
 		if let Some(task) = self.tasks.get_mut(task) {
-			E::channel(task).wait(target, filter, poll);
+			Routes::<E>::channel(task).wait(target, filter, poll);
 		}
 	}
 
@@ -738,17 +741,23 @@ impl Runtime {
 	/// Inputs that fire while nobody awaits them are discarded instead of queuing for a later wait. An input already
 	/// delivered to a task's inbox stays: several inputs can land in one frame, and a component reads them one wait
 	/// at a time.
-	pub(super) fn push_event<E: Routed>(&mut self, input: E) {
+	pub(super) fn push_event<E: UiInput>(&mut self, input: E)
+	where
+		UiTask: Routes<E>,
+	{
 		for task in self.tasks.iter_mut() {
-			if E::channel(task).deliver(&input) {
+			if Routes::<E>::channel(task).deliver(&input) {
 				task.wake();
 			}
 		}
 	}
 
 	/// Takes the oldest input `task` received for `target` that `filter` selects.
-	pub(super) fn take_event<E: Routed>(&mut self, task: TaskId, target: Id, filter: E::Filter) -> Option<E> {
-		E::channel(self.tasks.get_mut(task)?).take(target, filter)
+	pub(super) fn take_event<E: UiInput>(&mut self, task: TaskId, target: Id, filter: E::Filter) -> Option<E>
+	where
+		UiTask: Routes<E>,
+	{
+		Routes::<E>::channel(self.tasks.get_mut(task)?).take(target, filter)
 	}
 
 	/// Makes `target` the focused element of `layer`, the layer it's in, replacing the one before.

@@ -491,7 +491,7 @@ pub mod benchmarks {
 			graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
 			sample_loader::AudioSampleLease,
 		},
-		core::{factory::Factory, messaging::listener::Listener},
+		core::messaging::listener::Listener,
 	};
 
 	pub const PERIOD_SIZE: usize = 256;
@@ -541,7 +541,7 @@ pub mod benchmarks {
 				AudioGraphBenchmark::PitchShiftUp => (48_000, render_plan([AudioProcessor::PitchShift(1.5)])),
 				AudioGraphBenchmark::PitchShiftDown => (48_000, render_plan([AudioProcessor::PitchShift(0.5)])),
 			};
-			let factory = Factory::new();
+			let factory = crate::core::standalone::factory();
 			let mut listener = factory.listener();
 			let handle = factory.create(());
 			let _ = listener.read();
@@ -588,7 +588,7 @@ mod tests {
 			graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
 			sample_loader::AudioSampleLease,
 		},
-		core::{factory::Factory, messaging::listener::Listener},
+		core::messaging::listener::Listener,
 	};
 
 	#[derive(Clone)]
@@ -674,7 +674,7 @@ mod tests {
 		playback_rate: PlaybackRate,
 		processors: impl IntoIterator<Item = AudioProcessor>,
 	) -> AudioGraphPlayer {
-		let factory = Factory::new();
+		let factory = crate::core::standalone::factory();
 		let mut listener = factory.listener();
 		let handle = factory.create(());
 		let _ = listener.read();

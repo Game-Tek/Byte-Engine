@@ -72,7 +72,7 @@ impl<'p> Generator<'p> {
 	/// the shader fixes it, in which case every element reads through one `constexpr sampler`.
 	pub(crate) fn emit_sampler(&mut self, string: &mut String, texture: &besl::NodeId) {
 		let program = self.program;
-		if emit_fixed_sampler_name(program, string, texture) {
+		if Self::emit_fixed_sampler_name(program, string, texture) {
 			return;
 		}
 		let Some((kind, resource, index)) = resource_accessor(program, texture) else {
@@ -88,22 +88,22 @@ impl<'p> Generator<'p> {
 			string.push(']');
 		}
 	}
-}
 
-/// Writes the program-scope name of the `constexpr sampler` the shader fixes for a texture argument, through the index
-/// or layer the argument selects, and returns whether the texture has one. See [`Generator::emit_static_samplers`].
-pub(crate) fn emit_fixed_sampler_name(program: &besl::Program, string: &mut String, texture: &besl::NodeId) -> bool {
-	match program[texture].node() {
-		besl::Nodes::Binding {
-			name,
-			r#type: besl::BindingTypes::CombinedImageSampler { sampler: Some(_), .. },
-			..
-		} => {
-			Generator::emit_static_sampler_name(string, program.text(*name));
-			true
+	/// Writes the program-scope name of the `constexpr sampler` the shader fixes for a texture argument, through the index
+	/// or layer the argument selects, and returns whether the texture has one. See [`Self::emit_static_samplers`].
+	pub(crate) fn emit_fixed_sampler_name(program: &besl::Program, string: &mut String, texture: &besl::NodeId) -> bool {
+		match program[texture].node() {
+			besl::Nodes::Binding {
+				name,
+				r#type: besl::BindingTypes::CombinedImageSampler { sampler: Some(_), .. },
+				..
+			} => {
+				Self::emit_static_sampler_name(string, program.text(*name));
+				true
+			}
+			besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => Self::emit_fixed_sampler_name(program, string, source),
+			besl::Nodes::Expression(besl::Expressions::Accessor { left, .. }) => Self::emit_fixed_sampler_name(program, string, left),
+			_ => false,
 		}
-		besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => emit_fixed_sampler_name(program, string, source),
-		besl::Nodes::Expression(besl::Expressions::Accessor { left, .. }) => emit_fixed_sampler_name(program, string, left),
-		_ => false,
 	}
 }

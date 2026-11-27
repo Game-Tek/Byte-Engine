@@ -260,7 +260,7 @@ impl PixelRun {
 				ghi::Layouts::Read,
 			)])
 			.collect::<SmallVec<[_; 8]>>();
-		let pass = simple_tile::Pipeline::compile(builder, name, pipeline, &[output.format()]).bind(
+		let pass = builder.tile_pipeline(name, pipeline, &[output.format()]).bind(
 			name,
 			&resources,
 			&[simple_tile::Output::new("result", output)],

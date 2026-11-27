@@ -239,11 +239,6 @@ impl Orientable for Transform {
 pub type TransformationUpdate = CreateMessage<Transform>;
 
 impl CreateMessage<Transform> {
-	/// Publishes a transform update to `channel`.
-	pub fn apply(channel: &DefaultChannel<Self>, handle: Handle, transform: Transform) {
-		channel.send(Self::new(handle, transform));
-	}
-
 	/// Returns the transform payload.
 	pub fn transform(&self) -> &Transform {
 		self.data()
@@ -314,10 +309,6 @@ use math::{Matrix, Orientation, Point, Scale};
 use maths_rs::mat::{MatScale as _, MatTranslate as _};
 
 use crate::{
-	core::{
-		messaging::channel::{Channel as _, DefaultChannel},
-		factory::CreateMessage,
-		handle::Handle,
-	},
+	core::factory::CreateMessage,
 	simulation::space::{Orientable, Positionable},
 };

@@ -375,11 +375,11 @@ fn orientation_from_euler_degrees(degrees: [f32; 3]) -> Option<Orientation> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::core::factory::Factory;
+	
 
 	fn entity(transform: Transform, camera: Option<Camera>) -> SceneEntity {
 		SceneEntity {
-			handle: Factory::<u8>::new().create(0),
+			handle: crate::core::standalone::factory::<u8>().create(0),
 			name: String::new(),
 			kind: String::new(),
 			transform,

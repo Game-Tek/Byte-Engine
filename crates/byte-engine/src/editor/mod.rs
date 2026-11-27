@@ -223,7 +223,7 @@ fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, icons: Icons<'_>) -> Editor {
 	let fonts = typefaces(fonts);
 	let icons = views::icons::merged(icons);
-	let renders = Factory::new();
+	let renders = crate::core::standalone::factory();
 	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
 	app.setup_ui_render_pass(None, "editor", &renders, &fonts);
@@ -517,7 +517,7 @@ impl Editor {
 		let window = app
 			.window_factory()
 			.create(Window::new(id, extent).with_feature(Features::DECORATIONS));
-		let renders = Factory::new();
+		let renders = crate::core::standalone::factory();
 		app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.fonts);
 		// The window reports its size in pixels once it opens, which replaces this first guess.
 		let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.icons.clone());
@@ -2145,5 +2145,52 @@ fn textures(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>)
 				break;
 			}
 		}
+	}
+}
+
+/// The editor carries out what its key bindings ask; see [`interaction::bindings::BINDINGS`].
+impl interaction::bindings::EditorCommands for Editor {
+	fn pop(&mut self, app: &GraphicsApplication) {
+		Editor::pop(self, app);
+	}
+
+	fn toggle_palette(&mut self, app: &GraphicsApplication, scope: views::palette::Scope) {
+		Editor::toggle_palette(self, app, scope);
+	}
+
+	fn step_history(&mut self, app: &GraphicsApplication, redo: bool) {
+		Editor::step_history(self, app, redo);
+	}
+
+	fn request_graph_save(&mut self) {
+		Editor::request_graph_save(self);
+	}
+
+	fn step_selection(&mut self, step: isize) {
+		Editor::step_selection(self, step);
+	}
+
+	fn request_scene_search(&mut self) {
+		Editor::request_scene_search(self);
+	}
+
+	fn move_highlight(&mut self, delta: isize) {
+		Editor::move_highlight(self, delta);
+	}
+
+	fn pick_highlighted(&mut self, app: &mut GraphicsApplication) {
+		Editor::pick_highlighted(self, app);
+	}
+
+	fn set_setting(&mut self, app: &GraphicsApplication) {
+		Editor::set_setting(self, app);
+	}
+
+	fn place_from_gym(&mut self, app: &GraphicsApplication) {
+		Editor::place_from_gym(self, app);
+	}
+
+	fn leave_gym(&mut self, app: &GraphicsApplication) {
+		Editor::leave_gym(self, app);
 	}
 }

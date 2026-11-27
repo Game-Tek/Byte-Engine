@@ -1522,12 +1522,14 @@ fn write_entry<T: Placed>(
 }
 
 /// Drains `queue` into inputs `make` addresses to `target`, the focused element; without one they are dropped.
-fn route_focused<T, E: runtime::Routed>(
+fn route_focused<T, E: UiInput>(
 	queue: &mut VecDeque<T>,
 	runtime: &mut Runtime,
 	target: Option<Id>,
 	make: impl Fn(Id, T) -> E,
-) {
+) where
+	UiTask: runtime::Routes<E>,
+{
 	let Some(target) = target else {
 		queue.clear();
 		return;

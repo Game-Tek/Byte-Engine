@@ -128,7 +128,7 @@ impl GraphicsApplication {
 	/// [`crate::audio::graph::AudioGraphFactory`], or spawn a baked one by
 	/// publishing an [`AudioGraphAsset`] on the world.
 	pub fn setup_default_audio(&mut self) {
-		let mut audio_graphs_listener = AudioGraphFactory::in_scope(self.world()).listener();
+		let mut audio_graphs_listener = AudioGraphFactory::from_factory(self.world().factory()).listener();
 		let mut audio_graph_assets_listener = self.world().factory::<AudioGraphAsset>().listener();
 
 		let mut deletions_listener = self.world().channel::<DeleteMessage>().listener();

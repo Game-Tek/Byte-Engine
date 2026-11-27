@@ -3,7 +3,7 @@
 use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
 use utils::Extent;
 
-use super::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use super::{RenderPassReturn, allocate_render_command};
 use crate::rendering::Sink;
 use crate::rendering::scene::adoption::Adoption;
 #[cfg(test)]
@@ -38,8 +38,8 @@ pub struct Pipeline {
 impl Pipeline {
 	/// Requests the baked pipeline `pipeline_id`, whose commands record under `label`, and defers descriptor adoption
 	/// until compilation is published.
-	pub fn compile(render_pass_builder: &mut RenderPassBuilder<'_>, label: &'static str, pipeline_id: &str) -> Self {
-		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
+	pub fn compile(pipeline_manager: &crate::rendering::PipelineManagerClient, label: &'static str, pipeline_id: &str) -> Self {
+		let pipeline_manager = pipeline_manager.clone();
 		let reference = pipeline_manager.request_pipeline(pipeline_id);
 
 		Self {

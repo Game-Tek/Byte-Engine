@@ -302,17 +302,17 @@ impl<F: RenderFeature> Installed<F> {
 	}
 
 	/// Lets the feature adopt what changed since the last tick, before any of its passes prepare.
-	pub(crate) fn update_feature(&mut self) {
+	pub(super) fn update_feature(&mut self) {
 		self.feature.update();
 	}
 
 	/// Whether the feature itself needs a frame, whatever its passes answer.
-	pub(crate) fn feature_needs_frame(&mut self) -> bool {
+	pub(super) fn feature_needs_frame(&mut self) -> bool {
 		self.feature.needs_frame()
 	}
 
 	/// Returns the feature for the application to change, as the renderer hands it out by type.
-	pub(crate) fn feature_any(&mut self) -> &mut dyn std::any::Any {
+	pub(super) fn feature_any(&mut self) -> &mut dyn std::any::Any {
 		&mut self.feature
 	}
 
@@ -333,7 +333,7 @@ impl<F: RenderFeature> Installed<F> {
 	}
 
 	/// Returns the feature and the pass of `sink` together, so the pass can borrow the feature.
-	pub(crate) fn pass_mut(&mut self, sink: usize) -> Option<(&mut F, &mut F::Pass)> {
+	pub(super) fn pass_mut(&mut self, sink: usize) -> Option<(&mut F, &mut F::Pass)> {
 		let pass = self.passes.iter_mut().find_map(|(of, pass)| (*of == sink).then_some(pass))?;
 		Some((&mut self.feature, pass))
 	}
@@ -1072,7 +1072,7 @@ impl<'a> RenderPassBuilder<'a> {
 		// Where it can't be, the renderer copies the incoming `main` into the replacement instead.
 		self.main_copy = source
 			.filter(|_| !forwards)
-			.map(|source| ImageBypassPass::forwarding(self, source, main));
+			.map(|source| ImageBypassPass::forwarding(&self.pipeline_manager, source, main));
 		main
 	}
 
@@ -1167,6 +1167,28 @@ impl<'a> RenderPassBuilder<'a> {
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		)
+	}
+
+	/// Compiles the compute pipeline `pipeline_id` for this pass, ready to bind per sink with
+	/// [`simple_compute::Pipeline::bind`].
+	pub fn compute_pipeline(&self, label: &'static str, pipeline_id: &str) -> simple_compute::Pipeline {
+		simple_compute::Pipeline::compile(&self.pipeline_manager, label, pipeline_id)
+	}
+
+	/// Compiles the tile pipeline `pipeline_id` writing `outputs` for this pass, ready to bind per sink with
+	/// [`simple_tile::Pipeline::bind`].
+	pub fn tile_pipeline(&self, label: &'static str, pipeline_id: &str, outputs: &[ghi::Formats]) -> simple_tile::Pipeline {
+		simple_tile::Pipeline::compile(&self.pipeline_manager, label, pipeline_id, outputs)
+	}
+
+	/// Creates a compute copy from `source` to `destination`, for a pass that forwards its input when it records
+	/// nothing.
+	pub(crate) fn bypass_copy(
+		&self,
+		source: impl Into<ghi::BaseImageHandle>,
+		destination: impl Into<ghi::ImageOrSwapchain>,
+	) -> ImageBypassPass {
+		ImageBypassPass::new(&self.pipeline_manager, source, destination)
 	}
 
 	/// Returns a client for requesting pipelines shared by renderer dependants.

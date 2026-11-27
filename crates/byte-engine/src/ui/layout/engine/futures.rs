@@ -351,35 +351,35 @@ where
 	}
 }
 
-/// The `Followed` trait names what layout or focus decides about an element that a component can wait to change; see
-/// [`ChangeFuture`].
-pub trait Followed: Copy + PartialEq + 'static {
+/// The `Follows` trait names what layout or focus decides about an element that a component can wait to change, as the
+/// runtime that decides it answers for each kind of value; see [`ChangeFuture`].
+pub trait Follows<T: Copy + PartialEq + 'static> {
 	/// Returns the value for `target` now, or `None` while it has none, such as an element that isn't laid out.
 	#[doc(hidden)]
-	fn current(runtime: &Runtime, target: Id) -> Option<Self>;
+	fn current(&self, target: Id) -> Option<T>;
 
 	/// Registers `task` to be woken when the value for `target` may have moved from `known`.
 	#[doc(hidden)]
-	fn wait(runtime: &mut Runtime, task: TaskId, target: Id, known: Self, poll: u64);
+	fn wait(&mut self, task: TaskId, target: Id, known: T, poll: u64);
 }
 
-impl Followed for LayoutExtent {
-	fn current(runtime: &Runtime, target: Id) -> Option<Self> {
-		runtime.geometry.get(&target).map(|published| published.extent)
+impl Follows<LayoutExtent> for Runtime {
+	fn current(&self, target: Id) -> Option<LayoutExtent> {
+		self.geometry.get(&target).map(|published| published.extent)
 	}
 
-	fn wait(runtime: &mut Runtime, task: TaskId, target: Id, known: Self, poll: u64) {
-		runtime.wait_for_extent(task, target, known, poll);
+	fn wait(&mut self, task: TaskId, target: Id, known: LayoutExtent, poll: u64) {
+		self.wait_for_extent(task, target, known, poll);
 	}
 }
 
-impl Followed for bool {
-	fn current(runtime: &Runtime, target: Id) -> Option<Self> {
-		Some(runtime.holds_focus(target))
+impl Follows<bool> for Runtime {
+	fn current(&self, target: Id) -> Option<bool> {
+		Some(self.holds_focus(target))
 	}
 
-	fn wait(runtime: &mut Runtime, task: TaskId, _: Id, _: Self, poll: u64) {
-		runtime.wait_for_focus(task, poll);
+	fn wait(&mut self, task: TaskId, _: Id, _: bool, poll: u64) {
+		self.wait_for_focus(task, poll);
 	}
 }
 
@@ -421,7 +421,10 @@ impl<C, T> ChangeFuture<C, T> {
 
 impl<C, T> Unpin for ChangeFuture<C, T> {}
 
-impl<C: 'static, T: Followed> Future for ChangeFuture<C, T> {
+impl<C: 'static, T: Copy + PartialEq + 'static> Future for ChangeFuture<C, T>
+where
+	Runtime: Follows<T>,
+{
 	type Output = T;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -430,18 +433,21 @@ impl<C: 'static, T: Followed> Future for ChangeFuture<C, T> {
 		}
 		let access = UiPoll::<C>::from_context(cx);
 		let (task, poll) = access.current();
-		if let Some(current) = T::current(&access.runtime, self.target)
+		if let Some(current) = Follows::<T>::current(&access.runtime, self.target)
 			&& current != self.known
 		{
 			self.complete = true;
 			return Poll::Ready(current);
 		}
-		T::wait(&mut access.runtime, task, self.target, self.known, poll);
+		Follows::<T>::wait(&mut access.runtime, task, self.target, self.known, poll);
 		Poll::Pending
 	}
 }
 
-impl<C: 'static, T: Followed> FusedFuture for ChangeFuture<C, T> {
+impl<C: 'static, T: Copy + PartialEq + 'static> FusedFuture for ChangeFuture<C, T>
+where
+	Runtime: Follows<T>,
+{
 	fn is_terminated(&self) -> bool {
 		self.complete
 	}
@@ -485,7 +491,10 @@ impl<C, E: UiInput> InputFuture<C, E> {
 
 impl<C, E: UiInput> Unpin for InputFuture<C, E> {}
 
-impl<C: 'static, E: Routed> Future for InputFuture<C, E> {
+impl<C: 'static, E: UiInput> Future for InputFuture<C, E>
+where
+	UiTask: Routes<E>,
+{
 	type Output = E;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -503,7 +512,10 @@ impl<C: 'static, E: Routed> Future for InputFuture<C, E> {
 	}
 }
 
-impl<C: 'static, E: Routed> FusedFuture for InputFuture<C, E> {
+impl<C: 'static, E: UiInput> FusedFuture for InputFuture<C, E>
+where
+	UiTask: Routes<E>,
+{
 	fn is_terminated(&self) -> bool {
 		self.complete
 	}

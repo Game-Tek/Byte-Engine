@@ -1187,7 +1187,7 @@ impl Renderer {
 		if !terminal && scene_main {
 			let mut builder = self.sink_builder(sink_id, RenderNode::Presentation, MainPlace::Before);
 			let source = builder.read_from("main");
-			let copy = ImageBypassPass::new(&mut builder, source, final_target);
+			let copy = builder.bypass_copy(source, final_target);
 			builder.record_node();
 			self.sink_tails.push((sink_id, SinkTail::Presentation(copy)));
 		}

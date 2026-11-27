@@ -14,6 +14,7 @@ pub mod handle;
 pub(crate) mod log_capture;
 pub mod messaging;
 pub mod metrics;
+pub mod standalone;
 
 pub mod machine;
 

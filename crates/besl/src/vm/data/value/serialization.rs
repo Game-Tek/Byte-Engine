@@ -95,7 +95,7 @@ pub(crate) fn construct_into(
 	Ok(())
 }
 
-pub(crate) fn construct_value(value_type: &ValueType, components: &[Value]) -> Result<Value, VmError> {
+pub(in super::super) fn construct_value(value_type: &ValueType, components: &[Value]) -> Result<Value, VmError> {
 	match value_type {
 		ValueType::Vec2U16 => Ok(Value::Vec2U16(extract_u16_components::<2>(components)?)),
 		ValueType::Vec4U16 => Ok(Value::Vec4U16(extract_u16_components::<4>(components)?)),
@@ -173,7 +173,7 @@ impl Scalar for f16 {
 }
 
 /// Decodes `N` packed lanes. Callers slice exactly `N * T::SIZE` bytes from a buffer, as buffer reads do.
-pub(crate) fn read_lanes<T: Scalar, const N: usize>(bytes: &[u8]) -> [T; N] {
+pub(in super::super) fn read_lanes<T: Scalar, const N: usize>(bytes: &[u8]) -> [T; N] {
 	debug_assert_eq!(bytes.len(), N * T::SIZE, "Lane reads must receive exactly one value's bytes");
 	std::array::from_fn(|index| T::from_ne(&bytes[index * T::SIZE..(index + 1) * T::SIZE]))
 }
@@ -219,7 +219,7 @@ fn extract_components<T: Scalar, const N: usize>(
 	Ok(values)
 }
 
-pub(crate) fn extract_f32_components<const N: usize>(components: &[Value]) -> Result<[f32; N], VmError> {
+pub(in super::super) fn extract_f32_components<const N: usize>(components: &[Value]) -> Result<[f32; N], VmError> {
 	extract_components(components, "f16 or f32", |component, lanes| {
 		Some(match component {
 			Value::F16(value) => fill_lanes(lanes, std::slice::from_ref(value), f16::to_f32),
@@ -237,7 +237,7 @@ pub(crate) fn extract_f32_components<const N: usize>(components: &[Value]) -> Re
 	})
 }
 
-pub(crate) fn extract_f16_components<const N: usize>(components: &[Value]) -> Result<[f16; N], VmError> {
+pub(in super::super) fn extract_f16_components<const N: usize>(components: &[Value]) -> Result<[f16; N], VmError> {
 	extract_components(components, "f16 or f32", |component, lanes| {
 		Some(match component {
 			Value::F16(value) => fill_lanes(lanes, std::slice::from_ref(value), f16::from),
@@ -253,7 +253,7 @@ pub(crate) fn extract_f16_components<const N: usize>(components: &[Value]) -> Re
 	})
 }
 
-pub(crate) fn extract_u32_components<const N: usize>(components: &[Value]) -> Result<[u32; N], VmError> {
+pub(in super::super) fn extract_u32_components<const N: usize>(components: &[Value]) -> Result<[u32; N], VmError> {
 	extract_components(components, ValueType::U32.name(), |component, lanes| {
 		Some(match component {
 			Value::U32(value) => fill_lanes(lanes, std::slice::from_ref(value), u32::from),
@@ -265,7 +265,7 @@ pub(crate) fn extract_u32_components<const N: usize>(components: &[Value]) -> Re
 	})
 }
 
-pub(crate) fn extract_u16_components<const N: usize>(components: &[Value]) -> Result<[u16; N], VmError> {
+pub(in super::super) fn extract_u16_components<const N: usize>(components: &[Value]) -> Result<[u16; N], VmError> {
 	// `u32` components narrow to their low 16 bits, matching an `as u16` cast.
 	extract_components(components, "u16 or u32", |component, lanes| {
 		Some(match component {
@@ -281,7 +281,7 @@ pub(crate) fn extract_u16_components<const N: usize>(components: &[Value]) -> Re
 	})
 }
 
-pub(crate) fn extract_i32_components<const N: usize>(components: &[Value]) -> Result<[i32; N], VmError> {
+pub(in super::super) fn extract_i32_components<const N: usize>(components: &[Value]) -> Result<[i32; N], VmError> {
 	extract_components(components, ValueType::I32.name(), |component, lanes| {
 		Some(match component {
 			Value::I32(value) => fill_lanes(lanes, std::slice::from_ref(value), i32::from),

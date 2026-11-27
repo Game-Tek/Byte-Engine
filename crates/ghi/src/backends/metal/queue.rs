@@ -480,14 +480,8 @@ pub struct Execution<'a> {
 
 impl Drop for Execution<'_> {
 	fn drop(&mut self) {
-		let Some(frame) = self.frame.as_mut() else {
-			return;
-		};
-		for command_buffer in &mut self.command_buffers {
-			for &handle in &command_buffer.texture_readbacks {
-				frame.device().texture_readbacks.abandon_recorded(handle);
-			}
-			std::mem::take(&mut command_buffer.builds).abandon(&mut frame.device().acceleration_structures);
+		if let Some(frame) = self.frame.as_mut() {
+			frame.abandon_unsubmitted(&mut self.command_buffers);
 		}
 	}
 }

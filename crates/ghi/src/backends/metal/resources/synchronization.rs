@@ -439,11 +439,11 @@ impl Default for MetalBarrier {
 }
 
 impl MetalBarrier {
-	pub(crate) fn has_queue_dependency(self) -> bool {
+	pub(super) fn has_queue_dependency(self) -> bool {
 		!self.queue_after.is_empty()
 	}
 
-	pub(crate) fn has_encoder_dependency(self) -> bool {
+	pub(super) fn has_encoder_dependency(self) -> bool {
 		!self.encoder_after.is_empty()
 	}
 

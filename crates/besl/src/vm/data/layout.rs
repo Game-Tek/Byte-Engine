@@ -190,7 +190,7 @@ impl BufferMemberLayout {
 		self.count
 	}
 
-	pub(in super::super) fn element_offset(&self, index: usize) -> Result<usize, VmError> {
+	pub(super) fn element_offset(&self, index: usize) -> Result<usize, VmError> {
 		if index >= self.count {
 			return Err(VmError::BufferArrayIndexOutOfBounds {
 				index,

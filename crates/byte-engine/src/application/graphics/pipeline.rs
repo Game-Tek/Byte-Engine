@@ -584,7 +584,7 @@ mod ui_source_tests {
 
 	#[test]
 	fn only_the_newest_changed_render_is_adopted() {
-		let factory = Factory::new();
+		let factory = crate::core::standalone::factory();
 		let mut overlay = UiOverlay::new("ui", &[], factory.listener(), crate::ui::material::UiMaterials::none(), None);
 		let mut engine = rendering_engine();
 		let allocator = bumpalo::Bump::new();
@@ -612,7 +612,7 @@ mod ui_source_tests {
 
 	#[test]
 	fn adopted_ui_returns_render_buffers_to_the_engine() {
-		let factory = Factory::new();
+		let factory = crate::core::standalone::factory();
 		let mut overlay = UiOverlay::new("ui", &[], factory.listener(), crate::ui::material::UiMaterials::none(), None);
 		let mut engine = rendering_engine();
 		let allocator = bumpalo::Bump::new();

@@ -286,7 +286,7 @@ but doesn't choose a location for you.
 
    ```rust
    let (input, _) = app.actions_mut();
-   let mut watcher = InputSink::new(input.add_sink(), DefaultChannel::new());
+   let mut watcher = InputSink::new(input.add_sink(), byte_engine::core::standalone::channel());
 
    // In the tick callback:
    let (input, _) = app.actions_mut();

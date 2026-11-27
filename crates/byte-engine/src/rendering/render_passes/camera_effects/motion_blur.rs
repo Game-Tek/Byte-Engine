@@ -205,9 +205,8 @@ impl MotionBlurPass {
 				"byte_engine/rendering/motion_blur/neighbor-max.pipeline",
 			),
 		]
-		.map(|(label, id)| simple_compute::Pipeline::compile(render_pass_builder, label, id));
-		let gather = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		.map(|(label, id)| render_pass_builder.compute_pipeline(label, id));
+		let gather = render_pass_builder.tile_pipeline(
 			"Motion Blur",
 			"byte_engine/rendering/motion_blur/gather.pipeline",
 			&[output.format()],

@@ -89,9 +89,9 @@ tool that installs itself over the game. Each pass draws over everything
 registered before it, so register the one that goes on top last:
 
 ```rust
-let hud_renders = Factory::new();
+let hud_renders = byte_engine::core::standalone::factory();
 app.setup_ui_render_pass(None, "hud", &hud_renders, &[]);
-let editor_renders = Factory::new();
+let editor_renders = byte_engine::core::standalone::factory();
 app.setup_ui_render_pass(None, "editor", &editor_renders, &[]);
 ```
 
@@ -108,7 +108,7 @@ window alone, in the same tick:
 
 ```rust
 let tool = app.window_factory().create(Window::new("Tool", Extent::rectangle(800, 600)));
-let tool_renders = Factory::new();
+let tool_renders = byte_engine::core::standalone::factory();
 app.setup_ui_render_pass(Some(tool), "tool", &tool_renders, &[]);
 ```
 

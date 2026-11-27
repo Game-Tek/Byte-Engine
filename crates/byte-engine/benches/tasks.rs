@@ -8,7 +8,7 @@
 use byte_engine::{
 	MediaTime,
 	core::{
-		messaging::channel::{Channel as _, DefaultChannel},
+		messaging::channel::Channel as _,
 		messaging::message_bus::MessageScope,
 	},
 	gameplay::Runtime,
@@ -59,7 +59,7 @@ fn listener_waits(bencher: Bencher) {
 	let world = MessageScope::standalone("tasks");
 	// The runtime owns the total, which every task adds the received value to.
 	let mut runtime = Runtime::new(&world, 0u64);
-	let channel = DefaultChannel::<u64>::new();
+	let channel = byte_engine::core::standalone::channel::<u64>();
 	for _ in 0..TASK_COUNT {
 		let mut messages = channel.listener();
 		runtime.spawn(|tasks| async move {

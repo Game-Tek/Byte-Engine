@@ -15,7 +15,6 @@ use std::alloc::{Allocator, Global};
 
 use byte_engine::{
 	core::{
-		messaging::channel::DefaultChannel,
 		factory::Factory,
 		messaging::listener::{DefaultListener, Listener},
 	},
@@ -45,8 +44,8 @@ struct Consumer<A: Allocator + Clone> {
 
 impl<A: Allocator + Clone> Consumer<A> {
 	fn new(collector: &mut InputCollector<A>, allocator: A) -> Self {
-		let actions = Factory::new();
-		let channel = DefaultChannel::new();
+		let actions = byte_engine::core::standalone::factory();
+		let channel = byte_engine::core::standalone::channel();
 		let events = channel.listener();
 		let sink = InputSink::new_in(collector.add_sink(), channel, allocator).with_declarations(actions.listener());
 		Self { actions, sink, events }
@@ -174,7 +173,7 @@ fn held_directions_arena(bencher: divan::Bencher, action_count: usize) {
 fn held_directions_in<A: Allocator + Clone>(bencher: divan::Bencher, action_count: usize, allocator: A) {
 	let mut collector = InputCollector::new_in(allocator.clone());
 	let devices = window(&mut collector);
-	let mut sink = InputSink::new_in(collector.add_sink(), DefaultChannel::new(), allocator);
+	let mut sink = InputSink::new_in(collector.add_sink(), byte_engine::core::standalone::channel(), allocator);
 	for _ in 0..action_count {
 		sink.create_action(
 			&collector,
@@ -213,7 +212,7 @@ fn bound_keys(bencher: divan::Bencher) {
 		.map(|key| collector.register_trigger(&class, &format!("Key{key}"), TriggerDescription::<bool>::default()))
 		.collect();
 	let device = collector.create_device(&class);
-	let mut sink = InputSink::new(collector.add_sink(), DefaultChannel::new());
+	let mut sink = InputSink::new(collector.add_sink(), byte_engine::core::standalone::channel());
 	let names: Vec<String> = (0..32).map(|key| format!("Deck.Key{key}")).collect();
 	for name in &names {
 		let name: &'static str = Box::leak(name.clone().into_boxed_str());

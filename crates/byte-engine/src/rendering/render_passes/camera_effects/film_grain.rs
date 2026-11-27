@@ -258,8 +258,7 @@ impl FilmGrainPass {
 		let context = render_pass_builder.context();
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 
-		let apply_pass = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let apply_pass = render_pass_builder.tile_pipeline(
 			"Film Grain Apply",
 			"byte_engine/rendering/film_grain/apply.pipeline",
 			&[output.format()],

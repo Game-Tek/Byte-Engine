@@ -230,11 +230,11 @@ where
 #[cfg(test)]
 mod tests {
 	use super::Listener;
-	use crate::core::messaging::channel::{Channel, DefaultChannel};
+	use crate::core::messaging::channel::Channel;
 
 	#[test]
 	fn filtered_listener_drains_rejected_messages_and_preserves_match_order() {
-		let channel = DefaultChannel::new();
+		let channel = crate::core::standalone::channel();
 		let listener = channel.listener();
 		let mut even = listener.filtered(|value| value % 2 == 0);
 
@@ -265,7 +265,7 @@ mod tests {
 			}
 		}
 
-		let channel = DefaultChannel::new();
+		let channel = crate::core::standalone::channel();
 		let mut listener = channel.listener();
 		let count = Arc::new(Count(AtomicUsize::new(0)));
 		let waker = Waker::from(Arc::clone(&count));
@@ -302,7 +302,7 @@ mod tests {
 			}
 		}
 
-		let channel = DefaultChannel::<u32>::new();
+		let channel = crate::core::standalone::channel::<u32>();
 		let count = Arc::new(Count(AtomicUsize::new(0)));
 		let waker = Waker::from(Arc::clone(&count));
 		let mut context = Context::from_waker(&waker);
@@ -329,7 +329,7 @@ mod tests {
 
 	#[test]
 	fn listener_cloned_after_messages_starts_at_the_current_tail() {
-		let channel = DefaultChannel::new();
+		let channel = crate::core::standalone::channel();
 		let mut original = channel.listener();
 		channel.send(1);
 		let mut late = original.new_listener();

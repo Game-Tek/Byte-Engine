@@ -1860,7 +1860,7 @@ mod tests {
 		use std::rc::Rc;
 
 		use super::panels::Registration;
-		use crate::core::factory::Factory;
+		
 		use crate::editor::scene::SceneEntity;
 		use crate::simulation::space::Transform;
 
@@ -1876,7 +1876,7 @@ mod tests {
 			registration("game::Health"),
 		];
 		let npc = SceneEntity {
-			handle: Factory::<u8>::new().create(0),
+			handle: crate::core::standalone::factory::<u8>().create(0),
 			name: String::new(),
 			kind: String::new(),
 			transform: Transform::identity(),

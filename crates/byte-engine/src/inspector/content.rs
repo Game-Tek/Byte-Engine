@@ -296,7 +296,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("content-test-world");
 		let inspector = DefaultInspector::new(
-			crate::core::messaging::channel::DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),

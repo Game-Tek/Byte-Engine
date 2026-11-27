@@ -11,7 +11,7 @@ use ghi::submission::command_buffer::{
 };
 use utils::Extent;
 
-use super::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use super::{RenderPassReturn, allocate_render_command};
 use crate::rendering::Sink;
 use crate::rendering::scene::adoption::Adoption;
 use crate::rendering::pipelines::pipeline_compilation::{NativeTile, TilePipelineRequest};
@@ -64,12 +64,12 @@ impl Pipeline {
 	/// of `outputs` formats in the shader's location order, and defers descriptor adoption until compilation is
 	/// published.
 	pub fn compile(
-		render_pass_builder: &mut RenderPassBuilder<'_>,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		label: &'static str,
 		pipeline_id: &str,
 		outputs: &[ghi::Formats],
 	) -> Self {
-		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
+		let pipeline_manager = pipeline_manager.clone();
 		let reference = pipeline_manager.request_tile_pipeline(TilePipelineRequest::new(pipeline_id, outputs.to_vec()));
 
 		Self {

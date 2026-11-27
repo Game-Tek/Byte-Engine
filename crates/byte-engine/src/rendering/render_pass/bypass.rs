@@ -1,12 +1,12 @@
 use crate::rendering::{
 	Sink,
-	render_pass::{MainRenderTarget, RenderPassBuilder, RenderPassReturn, simple_compute, simple_tile},
+	render_pass::{MainRenderTarget, RenderPassReturn, simple_compute, simple_tile},
 };
 
 /// The `ImageBypassPass` struct copies one image into another so the `main` chain keeps flowing past a pass that
 /// does not write it.
 ///
-/// [`RenderPassBuilder::create_main_render_target`] builds one for a replacement that can't be the incoming `main`'s
+/// `RenderPassBuilder::create_main_render_target` builds one for a replacement that can't be the incoming `main`'s
 /// image, which the renderer records in a frame the pass records nothing. The renderer also builds one to present
 /// scene color when no post-scene pass replaces `main`.
 pub(crate) struct ImageBypassPass {
@@ -31,15 +31,15 @@ impl ImageBypassPass {
 
 	/// Creates a tile copy from the pass input to the replacement for `main` that downstream passes consume.
 	///
-	/// The replacement needs [`simple_tile::output_uses`], which [`RenderPassBuilder::create_main_render_target`]
+	/// The replacement needs [`simple_tile::output_uses`], which `RenderPassBuilder::create_main_render_target`
 	/// gives it.
 	pub(crate) fn forwarding(
-		render_pass_builder: &mut RenderPassBuilder<'_>,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		source: impl Into<ghi::BaseImageHandle>,
 		destination: MainRenderTarget,
 	) -> Self {
 		let pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+			pipeline_manager,
 			"Render Pass Bypass",
 			Self::TILE_PIPELINE,
 			&[destination.format()],
@@ -57,12 +57,12 @@ impl ImageBypassPass {
 
 	/// Creates a compute copy from the pass input to the output consumed by downstream passes.
 	pub(crate) fn new(
-		render_pass_builder: &mut RenderPassBuilder<'_>,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		source: impl Into<ghi::BaseImageHandle>,
 		destination: impl Into<ghi::ImageOrSwapchain>,
 	) -> Self {
 		let source = source.into();
-		let pipeline = simple_compute::Pipeline::compile(render_pass_builder, "Render Pass Bypass", Self::PIPELINE);
+		let pipeline = simple_compute::Pipeline::compile(pipeline_manager, "Render Pass Bypass", Self::PIPELINE);
 		let render_pass = pipeline.bind(
 			"Render Pass Bypass Descriptor Set",
 			&[

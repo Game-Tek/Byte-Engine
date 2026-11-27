@@ -211,10 +211,7 @@ mod tests {
 	use math::{Scale, WorldSpace};
 
 	use super::*;
-	use crate::{
-		core::factory::Factory,
-		simulation::physics::{BodyTypes, collider::Shapes, dynabit::body::intersect, epa::ContactScratch},
-	};
+	use crate::simulation::physics::{BodyTypes, collider::Shapes, dynabit::body::intersect, epa::ContactScratch};
 
 	/// Returns a one-meter box that rotates, with its middle at `position`, turned by `turned`.
 	fn turning_box(position: Point, turned: Orientation) -> PhysicsBody {
@@ -233,7 +230,7 @@ mod tests {
 			elasticity: 0.0,
 			friction: 0.5,
 			rotates: true,
-			handle: Factory::<()>::new().create(()),
+			handle: crate::core::standalone::factory::<()>().create(()),
 			rest: Default::default(),
 		}
 	}

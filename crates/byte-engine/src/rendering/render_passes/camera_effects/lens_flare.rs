@@ -181,24 +181,20 @@ impl LensFlarePass {
 
 		// The bloom prefilter, downsample, and composite shaders do exactly what the flare needs around its own
 		// feature shader, so the flare binds them to its own images and parameters.
-		let extract_pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let extract_pipeline = render_pass_builder.tile_pipeline(
 			"Lens Flare Extract",
 			"byte_engine/rendering/bloom/extract.pipeline",
 			&[crate::rendering::SCENE_COLOR_FORMAT],
 		);
-		let downsample_pipeline = simple_compute::Pipeline::compile(
-			render_pass_builder,
+		let downsample_pipeline = render_pass_builder.compute_pipeline(
 			"Lens Flare Downsample",
 			"byte_engine/rendering/bloom/downsample.pipeline",
 		);
-		let features_pipeline = simple_compute::Pipeline::compile(
-			render_pass_builder,
+		let features_pipeline = render_pass_builder.compute_pipeline(
 			"Lens Flare Features",
 			"byte_engine/rendering/lens-flare/features.pipeline",
 		);
-		let composite_pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let composite_pipeline = render_pass_builder.tile_pipeline(
 			"Lens Flare Composite",
 			"byte_engine/rendering/bloom/composite.pipeline",
 			&[output.format()],

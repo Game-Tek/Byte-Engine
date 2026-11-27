@@ -442,7 +442,7 @@ mod tests {
 		configuration::Configuration,
 		core::{
 			Creator as _,
-			messaging::channel::{Channel as _, DefaultChannel},
+			messaging::channel::Channel as _,
 			handle::Handle,
 			messaging::message::DeleteMessage,
 			messaging::message_bus::MessageBus,
@@ -459,7 +459,7 @@ mod tests {
 		message_bus.observe().unwrap();
 		let world = message_bus.new_scope("sparse-properties-test");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -498,7 +498,7 @@ mod tests {
 		let messages = message_bus.new_scope("inspected-entity-test-world");
 		let world = messages.clone();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -555,7 +555,7 @@ mod tests {
 		let world = message_bus.new_scope("inspected-application-test-world");
 		// Shared as the graphics application shares it, so registration needs no exclusive access.
 		let inspector = Arc::new(DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -589,7 +589,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("inspected-light-test-world");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -640,7 +640,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("inspected-camera-test-world");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -682,7 +682,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("inspected-mesh-test-world");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),

@@ -16,11 +16,9 @@ use std::{panic::Location, sync::Arc};
 use crate::core::{
 	handle::Handle,
 	messaging::listener::DefaultListener,
-	messaging::message_bus::{MessageBus, MessageBusConfig, MessageRouteError, MessageScope, Topic},
+	messaging::message_bus::{MessageRouteError, MessageScope, Topic},
 };
 
-/// Pool size of a channel that owns its own bus instead of sharing an application bus.
-const STANDALONE_CAPACITY: usize = 4 * 1024 * 1024;
 
 /// The `Channel` trait defines message publication independently of the underlying transport.
 pub trait Channel<M> {
@@ -61,35 +59,10 @@ where
 	}
 }
 
-impl<M> Default for DefaultChannel<M>
-where
-	M: Clone + Send + Sync + 'static,
-{
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 impl<M> DefaultChannel<M>
 where
 	M: Clone + Send + Sync + 'static,
 {
-	/// Creates an independent channel with its own 4 MiB message pool.
-	///
-	/// The private bus has no ticks, so its listeners are future-only.
-	/// Next, create each consumer with [`Self::listener`] before producers start
-	/// calling [`Channel::send`]. Use a shared message scope for application-owned
-	/// channels that should appear in unified diagnostics.
-	pub fn new() -> Self {
-		let bus = MessageBus::new(MessageBusConfig {
-			capacity: STANDALONE_CAPACITY,
-			ticks: false,
-			observed: false,
-		})
-		.unwrap_or_else(|error| panic!("{error}"));
-		bus.root_scope("standalone").channel()
-	}
-
 	/// Creates a listener that starts at the current tick's first message.
 	///
 	/// On an application bus this includes messages sent earlier in the same

@@ -281,7 +281,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		core::{messaging::channel::Channel as _, factory::Factory},
+		core::messaging::channel::Channel as _,
 		rendering::debug::DebugMesh,
 	};
 
@@ -369,8 +369,8 @@ mod tests {
 	/// last valid mesh, and deletion retires the mesh.
 	#[test]
 	fn retained_meshes_persist_until_their_handle_is_deleted() {
-		let factory = Factory::new();
-		let deletions = crate::core::messaging::channel::DefaultChannel::new();
+		let factory = crate::core::standalone::factory();
+		let deletions = crate::core::standalone::channel();
 		let mut meshes = DebugMeshStore::new(factory.listener(), deletions.listener());
 		let initial = DebugMesh::new(
 			DebugShape::Sphere {

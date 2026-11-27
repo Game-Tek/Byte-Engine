@@ -642,97 +642,91 @@ impl ExecutableProgram {
 
 	/// Executes arithmetic and scalar operations against frame registers.
 	fn execute_numeric_instruction(instruction: &NumericInstruction, registers: &mut [Option<Value>]) -> Result<(), VmError> {
-		match instruction {
+		// Each instruction reads its operands and names its result register; the value semantics live in `Numeric`.
+		let (register, operation) = match instruction {
 			NumericInstruction::Arithmetic {
 				register,
 				operator,
 				left,
 				right,
-			} => {
-				let left = register_ref(registers, *left)?;
-				let right = register_ref(registers, *right)?;
-				registers[*register] = Some(apply_arithmetic(*operator, left, right)?);
-			}
+			} => (
+				*register,
+				Numeric::Arithmetic(*operator, register_ref(registers, *left)?, register_ref(registers, *right)?),
+			),
 			NumericInstruction::Compare {
 				register,
 				operator,
 				left,
 				right,
-			} => {
-				let left = register_ref(registers, *left)?;
-				let right = register_ref(registers, *right)?;
-				registers[*register] = Some(apply_comparison(*operator, left, right)?);
-			}
-			NumericInstruction::DotProduct { register, left, right } => {
-				let left = register_ref(registers, *left)?;
-				let right = register_ref(registers, *right)?;
-				registers[*register] = Some(apply_dot_product(left, right)?);
-			}
-			NumericInstruction::CrossProduct { register, left, right } => {
-				let left = register_ref(registers, *left)?;
-				let right = register_ref(registers, *right)?;
-				registers[*register] = Some(apply_cross_product(left, right)?);
-			}
-			NumericInstruction::Length { register, value } => {
-				let value = register_ref(registers, *value)?;
-				registers[*register] = Some(apply_length(value)?);
-			}
+			} => (
+				*register,
+				Numeric::Compare(*operator, register_ref(registers, *left)?, register_ref(registers, *right)?),
+			),
+			NumericInstruction::DotProduct { register, left, right } => (
+				*register,
+				Numeric::DotProduct(register_ref(registers, *left)?, register_ref(registers, *right)?),
+			),
+			NumericInstruction::CrossProduct { register, left, right } => (
+				*register,
+				Numeric::CrossProduct(register_ref(registers, *left)?, register_ref(registers, *right)?),
+			),
+			NumericInstruction::Length { register, value } => (*register, Numeric::Length(register_ref(registers, *value)?)),
 			NumericInstruction::Normalize { register, value } => {
-				let value = register_ref(registers, *value)?;
-				registers[*register] = Some(apply_normalize(value)?);
+				(*register, Numeric::Normalize(register_ref(registers, *value)?))
 			}
 			NumericInstruction::Reflect {
 				register,
 				incident,
 				normal,
-			} => {
-				let incident = register_ref(registers, *incident)?;
-				let normal = register_ref(registers, *normal)?;
-				registers[*register] = Some(apply_reflect(incident, normal)?);
-			}
+			} => (
+				*register,
+				Numeric::Reflect {
+					incident: register_ref(registers, *incident)?,
+					normal: register_ref(registers, *normal)?,
+				},
+			),
 			NumericInstruction::UnaryScalar {
 				register,
 				operator,
 				value,
-			} => {
-				let value = register_ref(registers, *value)?;
-				registers[*register] = Some(apply_scalar_unary(*operator, value)?);
-			}
+			} => (*register, Numeric::UnaryScalar(*operator, register_ref(registers, *value)?)),
 			NumericInstruction::FloatPredicate {
 				register,
 				predicate,
 				value,
-			} => {
-				let value = register_ref(registers, *value)?;
-				registers[*register] = Some(apply_float_predicate(*predicate, value)?);
-			}
+			} => (*register, Numeric::FloatPredicate(*predicate, register_ref(registers, *value)?)),
 			NumericInstruction::RoundToVec2I { register, value } => {
 				let value = expect_vec2f(register_ref(registers, *value)?)?;
 				registers[*register] = Some(Value::Vec2I(value.map(|component| component.round() as i32)));
+				return Ok(());
 			}
 			NumericInstruction::BinaryScalar {
 				register,
 				operator,
 				left,
 				right,
-			} => {
-				let left = register_ref(registers, *left)?;
-				let right = register_ref(registers, *right)?;
-				registers[*register] = Some(apply_scalar_binary(*operator, left, right)?);
-			}
+			} => (
+				*register,
+				Numeric::BinaryScalar(*operator, register_ref(registers, *left)?, register_ref(registers, *right)?),
+			),
 			NumericInstruction::TernaryScalar {
 				register,
 				operator,
 				first,
 				second,
 				third,
-			} => {
-				let first = register_ref(registers, *first)?;
-				let second = register_ref(registers, *second)?;
-				let third = register_ref(registers, *third)?;
-				registers[*register] = Some(apply_scalar_ternary(*operator, first, second, third)?);
-			}
-		}
+			} => (
+				*register,
+				Numeric::TernaryScalar(
+					*operator,
+					register_ref(registers, *first)?,
+					register_ref(registers, *second)?,
+					register_ref(registers, *third)?,
+				),
+			),
+		};
+		let value = operation.evaluate()?;
+		registers[register] = Some(value);
 		Ok(())
 	}
 

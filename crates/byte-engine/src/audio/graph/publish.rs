@@ -7,7 +7,7 @@ use crate::core::{factory::Creator, messaging::message_bus::MessageScope};
 /// one the way it creates any other entity.
 impl Creator<&mut AudioGraph> for MessageScope {
 	fn publish(&self, handle: Handle, graph: &mut AudioGraph) {
-		AudioGraphFactory::in_scope(self).derive(handle, graph);
+		AudioGraphFactory::from_factory(self.factory()).derive(handle, graph);
 	}
 }
 
@@ -21,32 +21,15 @@ pub struct AudioGraphFactory {
 	compiled_graphs: Factory<CompiledAudioGraph>,
 }
 
-impl Default for AudioGraphFactory {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 impl AudioGraphFactory {
-	/// Creates a standalone empty graph factory.
-	///
-	/// Use this constructor for isolated tests. Applications normally use
-	/// [`Self::in_scope`] on their world scope instead.
-	pub fn new() -> Self {
-		Self {
-			compiled_graphs: Factory::new(),
-		}
-	}
-
-	/// Creates a graph factory that publishes through a shared message scope.
+	/// Creates a graph factory that publishes through `compiled_graphs`, such as the factory a world scope hands out
+	/// with `scope.factory()`, or [`crate::core::standalone::factory`] in an isolated test.
 	///
 	/// Use this during application setup so audio graph creation participates in
 	/// unified message diagnostics. Next, install the audio worker's listener
 	/// before calling [`Self::create`].
-	pub fn in_scope(scope: &MessageScope) -> Self {
-		Self {
-			compiled_graphs: scope.factory(),
-		}
+	pub(crate) fn from_factory(compiled_graphs: Factory<CompiledAudioGraph>) -> Self {
+		Self { compiled_graphs }
 	}
 
 	/// Compiles and publishes a graph with a new lifecycle handle.

@@ -61,25 +61,7 @@ impl<C: ?Sized> Creation<'_, C> {
 	}
 }
 
-impl<T: Clone + Send + Sync + 'static> Default for Factory<T> {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 impl<T: Clone + Send + Sync + 'static> Factory<T> {
-	/// Creates an empty creation stream.
-	///
-	/// Next, call [`Self::listener`] for each system that mirrors created values,
-	/// then publish values through [`Self::create`].
-	#[inline]
-	pub fn new() -> Self {
-		Self {
-			channel: DefaultChannel::new(),
-			observation: None,
-		}
-	}
-
 	/// Publishes a value with a new stable handle.
 	///
 	/// Consumers read the resulting [`CreateMessage`] from listeners created by
@@ -206,12 +188,12 @@ where
 
 #[cfg(test)]
 mod tests {
-	use super::Factory;
+	
 	use crate::core::{messaging::listener::Listener, messaging::message_bus::MessageBus};
 
 	#[test]
 	fn array_creation_preserves_message_order() {
-		let factory = Factory::new();
+		let factory = crate::core::standalone::factory();
 		let mut listener = factory.listener();
 		assert_eq!(factory.create_array([]), []);
 		let handles = factory.create_array([10, 20, 30]);
@@ -225,7 +207,7 @@ mod tests {
 
 	#[test]
 	fn create_assigns_distinct_handles_and_broadcasts_in_creation_order() {
-		let factory = Factory::new();
+		let factory = crate::core::standalone::factory();
 		let mut listener = factory.listener();
 
 		let first = factory.create("first");

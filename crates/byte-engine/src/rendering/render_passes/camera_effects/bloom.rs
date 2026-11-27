@@ -295,19 +295,16 @@ impl BloomPass {
 			("Bloom Extract Pixels", "byte_engine/rendering/bloom/extract-pixels.pipeline"),
 			("Bloom Extract", "byte_engine/rendering/bloom/extract.pipeline"),
 		]
-		.map(|(label, pipeline)| simple_tile::Pipeline::compile(render_pass_builder, label, pipeline, &pyramid_formats));
-		let downsample_pipeline = simple_compute::Pipeline::compile(
-			render_pass_builder,
+		.map(|(label, pipeline)| render_pass_builder.tile_pipeline(label, pipeline, &pyramid_formats));
+		let downsample_pipeline = render_pass_builder.compute_pipeline(
 			"Bloom Downsample",
 			"byte_engine/rendering/bloom/downsample.pipeline",
 		);
-		let upsample_pipeline = simple_compute::Pipeline::compile(
-			render_pass_builder,
+		let upsample_pipeline = render_pass_builder.compute_pipeline(
 			"Bloom Upsample",
 			"byte_engine/rendering/bloom/upsample.pipeline",
 		);
-		let composite_pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let composite_pipeline = render_pass_builder.tile_pipeline(
 			"Bloom Upsample Composite",
 			"byte_engine/rendering/bloom/upsample-composite.pipeline",
 			&[output.format()],

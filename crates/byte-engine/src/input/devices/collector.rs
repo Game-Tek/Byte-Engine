@@ -83,7 +83,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// let mut collector = InputCollector::new_in(&arena);
 	/// let keyboard = utils::register_keyboard_device_class(&mut collector);
 	/// let device = collector.create_device(&keyboard);
-	/// let mut sink = InputSink::new_in(collector.add_sink(), DefaultChannel::new(), &arena);
+	/// let mut sink = InputSink::new_in(collector.add_sink(), crate::core::standalone::channel(), &arena);
 	/// let action = sink.create_action(&collector, "Forward", Types::Boolean,
 	///     &[ActionBindingDescription::new("Keyboard.W")], TickPolicy::WhileActive);
 	/// collector.record(SeatHandle::stub(), device, TriggerReference::Name("Keyboard.W"), Value::Bool(true), None);

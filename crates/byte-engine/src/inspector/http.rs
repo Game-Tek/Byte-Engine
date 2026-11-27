@@ -919,7 +919,7 @@ mod tests {
 		configuration::Configuration,
 		core::{
 			Creator as _, EntityHandle,
-			messaging::channel::{Channel as _, DefaultChannel},
+			messaging::channel::Channel as _,
 			handle::Handle,
 			messaging::listener::{DefaultListener, Listener as _},
 			messaging::message::DeleteMessage,
@@ -943,7 +943,7 @@ mod tests {
 		DefaultListener<Events>,
 		DefaultListener<TransformationUpdate>,
 	) {
-		let events = DefaultChannel::new();
+		let events = crate::core::standalone::channel();
 		let event_listener = events.listener();
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
@@ -1043,7 +1043,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let messages = message_bus.new_scope("http-observation-test");
 		let inspector = EntityHandle::from(DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages.clone(),
 			Arc::new(Metrics::new()),
@@ -1084,7 +1084,7 @@ mod tests {
 		let names = messages.factory::<Name>();
 		let transforms = messages.factory::<Transform>();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -1660,7 +1660,7 @@ mod tests {
 		let mut deletions = deletion_messages.listener();
 		let entities = messages.factory::<String>();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),

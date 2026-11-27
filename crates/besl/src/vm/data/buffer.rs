@@ -1,6 +1,7 @@
 //! CPU buffer storage that implements VM packed-memory layouts.
 
 use super::super::*;
+use super::value::read_lanes;
 
 /// The most steps a [`Place`] holds: an element, a member, an element of it, and the fields of nested structs.
 const MAX_PLACE_STEPS: usize = 8;

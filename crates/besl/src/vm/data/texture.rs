@@ -1,6 +1,7 @@
 //! Deterministic CPU texture and sampler fixtures for VM resource operations.
 
 use super::super::*;
+use super::value::{lerp_rgba, normalized_linear_axis};
 use crate::sampler::{Address, Filter, Reduction, SamplerState};
 
 /// The `Texture` struct provides deterministic CPU texels for shader sampling, image access, and atomic assertions.

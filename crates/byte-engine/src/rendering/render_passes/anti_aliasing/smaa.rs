@@ -93,14 +93,12 @@ impl SmaaPass {
 		);
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 
-		let edge_pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let edge_pipeline = render_pass_builder.tile_pipeline(
 			"SMAA Edge Detection",
 			"byte_engine/rendering/smaa/edge-detection.pipeline",
 			&[ghi::Formats::RG8UNORM],
 		);
-		let resolve_pipeline = simple_tile::Pipeline::compile(
-			render_pass_builder,
+		let resolve_pipeline = render_pass_builder.tile_pipeline(
 			"SMAA Blend and Neighborhood",
 			"byte_engine/rendering/smaa/blend-weights.pipeline",
 			&[output.format()],

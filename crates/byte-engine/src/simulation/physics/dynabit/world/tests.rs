@@ -9,19 +9,19 @@ use crate::{
 };
 
 fn test_handle() -> Handle {
-	let factory = Factory::<()>::new();
+	let factory = crate::core::standalone::factory::<()>();
 	factory.create(())
 }
 
 fn make_world() -> World {
-	let body_factory = Factory::<Body>::new();
-	let delete_channel = DefaultChannel::new();
+	let body_factory = crate::core::standalone::factory::<Body>();
+	let delete_channel = crate::core::standalone::channel();
 	World::new(
 		body_factory.listener(),
-		Factory::<Constraint>::new().listener(),
+		crate::core::standalone::factory::<Constraint>().listener(),
 		delete_channel.listener(),
-		Factory::<RayQuery>::new().listener(),
-		Factory::new(),
+		crate::core::standalone::factory::<RayQuery>().listener(),
+		crate::core::standalone::factory(),
 	)
 }
 
@@ -69,7 +69,7 @@ fn make_dynamic_sphere_body(position: math::Point, linear_velocity: Vector, radi
 fn step(world: &mut World, dt: MediaTime, times: usize, transforms: &DefaultChannel<TransformationUpdate>) {
 	let mut alley = Alley::with_parallelism(1);
 	// Nothing authors transforms for the bodies of a test.
-	let mut authored = DefaultChannel::new().listener();
+	let mut authored = crate::core::standalone::channel().listener();
 	for _ in 0..times {
 		world.update(Time::new(dt, dt), &mut authored, transforms, &mut alley);
 	}
@@ -84,7 +84,7 @@ fn stepped(bodies: Vec<PhysicsBody>, seconds: f32) -> World {
 		&mut world,
 		MediaTime::from_seconds_f32(1.0 / 60.0),
 		steps,
-		&DefaultChannel::new(),
+		&crate::core::standalone::channel(),
 	);
 	world
 }
@@ -104,12 +104,12 @@ fn overlap(world: &World) -> f32 {
 
 #[test]
 fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
-	let (queries, responses) = (Factory::<RayQuery>::new(), Factory::<RayQueryResponse>::new());
+	let (queries, responses) = (crate::core::standalone::factory::<RayQuery>(), crate::core::standalone::factory::<RayQueryResponse>());
 	let mut listener = responses.listener();
 	let mut world = World::new(
-		Factory::<Body>::new().listener(),
-		Factory::<Constraint>::new().listener(),
-		DefaultChannel::new().listener(),
+		crate::core::standalone::factory::<Body>().listener(),
+		crate::core::standalone::factory::<Constraint>().listener(),
+		crate::core::standalone::channel().listener(),
 		queries.listener(),
 		responses,
 	);
@@ -130,7 +130,7 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 		queries.create(down_from(-2.0, 2.0)),
 	];
 	// Nothing moves in the step, which leaves the queries for after it.
-	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &DefaultChannel::new());
+	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &crate::core::standalone::channel());
 
 	let answers = listener.to_vec();
 	assert_eq!(answers.iter().map(|answer| answer.data().query()).collect::<Vec<_>>(), asked);
@@ -153,7 +153,7 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 	assert_eq!(hits[2], None, "the segment ends above the ground");
 
 	// Every query is answered once.
-	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &DefaultChannel::new());
+	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &crate::core::standalone::channel());
 	assert!(listener.read().is_none());
 }
 
@@ -275,7 +275,7 @@ fn published_transform_preserves_scale() {
 	let expected_scale = body.scale;
 	let handle = body.handle;
 	world.bodies.get_mut().push(body);
-	let transforms = DefaultChannel::new();
+	let transforms = crate::core::standalone::channel();
 	let mut transforms_rx = transforms.listener();
 
 	step(&mut world, MediaTime::ZERO, 1, &transforms);
@@ -311,7 +311,7 @@ fn bodies_outside_contacts_reach_the_end_of_the_step() {
 	]
 	.into_iter()
 	.collect();
-	step(&mut world, MediaTime::from_seconds_f32(0.5), 1, &DefaultChannel::new());
+	step(&mut world, MediaTime::from_seconds_f32(0.5), 1, &crate::core::standalone::channel());
 
 	let free_body = world.bodies.all().get_slot(2).expect("free test body");
 	assert!((free_body.position - math::Point::new(20.0, 0.0, 1.0)).length() <= 1e-4);
@@ -352,9 +352,9 @@ fn published_positions(
 ) -> Vec<(math::Point, Orientation)> {
 	let mut world = make_world();
 	*world.bodies.get_mut() = crowded_bodies().into_iter().collect();
-	let authored = DefaultChannel::new();
+	let authored = crate::core::standalone::channel();
 	let mut authored_rx = authored.listener();
-	let published = DefaultChannel::new();
+	let published = crate::core::standalone::channel();
 	let mut published_rx = published.listener();
 	let delta = MediaTime::from_seconds_f32(1.0 / 60.0);
 	let mut elapsed = MediaTime::ZERO;
@@ -402,7 +402,7 @@ fn fast_spheres_that_would_pass_through_each_other_meet_and_stop() {
 	]
 	.into_iter()
 	.collect();
-	let transforms = DefaultChannel::new();
+	let transforms = crate::core::standalone::channel();
 	let one_second = MediaTime::from_seconds_f32(1.0);
 
 	// The spheres would close their three-meter gap in under half the step and end it past each other. Their
@@ -460,7 +460,7 @@ fn fast_bodies_stop_at_a_thin_wall_that_they_would_pass_through() {
 			&mut world,
 			MediaTime::from_seconds_f32(1.0 / 60.0),
 			10,
-			&DefaultChannel::new(),
+			&crate::core::standalone::channel(),
 		);
 
 		let body = world.bodies.all().get_slot(1).expect("the fast body");
@@ -476,7 +476,7 @@ fn fast_bodies_stop_at_a_thin_wall_that_they_would_pass_through() {
 #[test]
 fn a_body_that_takes_over_a_slot_does_not_inherit_its_contacts() {
 	let mut world = make_world();
-	let transforms = DefaultChannel::new();
+	let transforms = crate::core::standalone::channel();
 	let sixtieth = MediaTime::from_seconds_f32(1.0 / 60.0);
 	// Boxes that do not rotate, so that the light one stands still under fifty times its weight within the
 	// thirty steps it gets.
@@ -518,7 +518,7 @@ fn overlapping_bodies_that_are_parting_are_left_to_part() {
 	.into_iter()
 	.collect();
 
-	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &DefaultChannel::new());
+	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &crate::core::standalone::channel());
 
 	// The contact pushes the spheres apart a little faster and never pulls them back together.
 	let (first, second) = (
@@ -1461,17 +1461,17 @@ impl Scene {
 	/// Returns a world without bodies, whose steps run on `lanes` lanes, whatever the machine running the test
 	/// would choose.
 	fn new(lanes: usize) -> Self {
-		let bodies = Factory::<Body>::new();
-		let constraints = Factory::<Constraint>::new();
-		let deletes = DefaultChannel::new();
-		let authoring = DefaultChannel::new();
-		let published = DefaultChannel::new();
+		let bodies = crate::core::standalone::factory::<Body>();
+		let constraints = crate::core::standalone::factory::<Constraint>();
+		let deletes = crate::core::standalone::channel();
+		let authoring = crate::core::standalone::channel();
+		let published = crate::core::standalone::channel();
 		let mut world = World::new(
 			bodies.listener(),
 			constraints.listener(),
 			deletes.listener(),
-			Factory::<RayQuery>::new().listener(),
-			Factory::new(),
+			crate::core::standalone::factory::<RayQuery>().listener(),
+			crate::core::standalone::factory(),
 		);
 		world.set_step_lanes(StepLanes::new([(0, lanes)]));
 		Self {
@@ -1887,9 +1887,9 @@ fn boxes_stacked_on_a_slope_that_friction_holds_them_on_stay_where_they_are() {
 	world.set_sleeping(false);
 	*world.bodies.get_mut() = std::iter::once(ground).chain(boxes).collect();
 	let dt = MediaTime::from_seconds_f32(1.0 / 60.0);
-	step(&mut world, dt, 120, &DefaultChannel::new());
+	step(&mut world, dt, 120, &crate::core::standalone::channel());
 	let settled: Vec<math::Point> = world.bodies.all().iter().map(|body| body.position).collect();
-	step(&mut world, dt, 600, &DefaultChannel::new());
+	step(&mut world, dt, 600, &crate::core::standalone::channel());
 
 	// The upper box is only held by friction that the lower one passes on to the ground. Friction that started
 	// every step from nothing let both slide more than ten centimeters in these ten seconds.

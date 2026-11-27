@@ -190,6 +190,139 @@ pub(crate) enum AmbientOcclusion {
 	Cortao(CortaoSettings),
 }
 
+/// The `AmbientOcclusionPasses` struct holds the passes that evaluate and denoise ambient occlusion, so the visibility
+/// pass builds them once and asks each frame for the selected technique's stages.
+///
+/// Create it with [`Self::new`]. Each frame, call [`Self::pipelines`] for the technique the sink selects, then
+/// [`Self::prepare`] with what it returned.
+pub(in super::super) struct AmbientOcclusionPasses {
+	gtao: Option<gtao::GtaoPass>,
+	cortao: Option<cortao::CortaoPass>,
+	denoise: Option<AmbientOcclusionDenoisePass>,
+}
+
+/// The `AmbientOcclusionPipelines` struct carries one frame's technique with its compiled pipelines and the denoise's,
+/// as [`AmbientOcclusionPasses::pipelines`] resolves them.
+pub(in super::super) struct AmbientOcclusionPipelines {
+	technique: TechniquePipelines,
+	denoise: [ghi::PipelineHandle; 2],
+}
+
+/// The technique a frame evaluates, with its tuning and compiled pipelines.
+enum TechniquePipelines {
+	Gtao(GtaoSettings, [ghi::PipelineHandle; 1]),
+	Cortao(CortaoSettings, [ghi::PipelineHandle; 2]),
+}
+
+/// The `AmbientOcclusionEvaluation` enum holds the stages the selected technique dispatches before the denoise.
+#[derive(Clone, Copy)]
+pub(in super::super) enum AmbientOcclusionEvaluation {
+	/// GTAO evaluates in one dispatch.
+	Gtao(ComputeStage<2>),
+	/// CORTAO packs depth, then traces it, in that order.
+	Cortao(cortao::CortaoStages),
+}
+
+/// The `AmbientOcclusionStages` struct holds one frame's ambient occlusion dispatches, so the visibility pass records
+/// each alongside the other screen-space passes' stage of the same rank: the evaluation first, then the denoise.
+#[derive(Clone, Copy)]
+pub(in super::super) struct AmbientOcclusionStages {
+	pub(in super::super) evaluation: AmbientOcclusionEvaluation,
+	pub(in super::super) denoise: AmbientOcclusionDenoiseStages,
+}
+
+impl AmbientOcclusionPasses {
+	/// Builds the passes the enabled features need: GTAO when `gtao` is set, CORTAO when `cortao_tables` are given, and
+	/// the shared denoise when either is.
+	///
+	/// `min_depth_pyramid` must run before these passes each frame; `targets` come from
+	/// [`create_ambient_occlusion_targets`].
+	#[expect(clippy::too_many_arguments, reason = "Each argument is a resource the passes bind once.")]
+	pub(in super::super) fn new(
+		context: &mut ghi::implementation::Context,
+		pipeline_manager: &PipelineManagerClient,
+		depth: ghi::BaseImageHandle,
+		min_depth_pyramid: &super::super::min_depth_pyramid::MinDepthPyramidPass,
+		targets: AmbientOcclusionTargets,
+		blue_noise: ghi::ImageHandle,
+		gtao: bool,
+		cortao_tables: Option<cortao::CortaoTables>,
+	) -> Self {
+		let denoised = gtao || cortao_tables.is_some();
+		Self {
+			gtao: gtao.then(|| {
+				gtao::GtaoPass::new(
+					context,
+					pipeline_manager,
+					min_depth_pyramid.min_depth_pyramid,
+					min_depth_pyramid.view_descriptor_set,
+					targets,
+					blue_noise,
+				)
+			}),
+			cortao: cortao_tables
+				.map(|tables| cortao::CortaoPass::new(context, pipeline_manager, min_depth_pyramid, targets, tables)),
+			denoise: denoised.then(|| {
+				AmbientOcclusionDenoisePass::new(
+					context,
+					pipeline_manager,
+					depth,
+					min_depth_pyramid.min_depth_pyramid,
+					min_depth_pyramid.view_descriptor_set,
+					targets,
+				)
+			}),
+		}
+	}
+
+	/// Resolves the pipelines `selected` needs. Returns `Some(None)` when no technique runs this frame, because none is
+	/// selected or its pass wasn't built, and `None` while a pipeline still compiles, which holds the frame back.
+	pub(in super::super) fn pipelines(
+		&self,
+		pipeline_manager: &PipelineManagerClient,
+		selected: Option<AmbientOcclusion>,
+	) -> Option<Option<AmbientOcclusionPipelines>> {
+		let technique = match (selected, &self.gtao, &self.cortao) {
+			(Some(AmbientOcclusion::Gtao(settings)), Some(gtao), _) => {
+				TechniquePipelines::Gtao(settings, gtao.pipelines(pipeline_manager)?)
+			}
+			(Some(AmbientOcclusion::Cortao(settings)), _, Some(cortao)) => {
+				TechniquePipelines::Cortao(settings, cortao.pipelines(pipeline_manager)?)
+			}
+			_ => return Some(None),
+		};
+		// Either technique's pass implies the denoise was built with it.
+		let denoise = self.denoise.as_ref()?.pipelines(pipeline_manager)?;
+		Some(Some(AmbientOcclusionPipelines { technique, denoise }))
+	}
+
+	/// Writes this frame's parameters for `sink` and returns the stages to record.
+	pub(in super::super) fn prepare(
+		&self,
+		frame: &mut ghi::implementation::Frame,
+		sink: &Sink,
+		pipelines: AmbientOcclusionPipelines,
+	) -> AmbientOcclusionStages {
+		let evaluation = match pipelines.technique {
+			TechniquePipelines::Gtao(settings, handles) => AmbientOcclusionEvaluation::Gtao(
+				self.gtao.as_ref().expect("GTAO pipelines resolve only with its pass").prepare(frame, sink, settings, handles),
+			),
+			TechniquePipelines::Cortao(settings, handles) => AmbientOcclusionEvaluation::Cortao(
+				self.cortao
+					.as_ref()
+					.expect("CORTAO pipelines resolve only with its pass")
+					.prepare(frame, sink, settings, handles),
+			),
+		};
+		let denoise = self
+			.denoise
+			.as_ref()
+			.expect("denoise pipelines resolve only with its pass")
+			.stages(sink, pipelines.denoise);
+		AmbientOcclusionStages { evaluation, denoise }
+	}
+}
+
 /// The `AmbientOcclusionDenoisePass` struct filters the occlusion and bent normal a technique evaluated and upscales
 /// the occlusion, so every technique shares one denoise and material evaluation reads one result.
 pub(in super::super) struct AmbientOcclusionDenoisePass {

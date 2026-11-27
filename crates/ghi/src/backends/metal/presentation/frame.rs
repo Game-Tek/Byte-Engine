@@ -338,6 +338,17 @@ impl<'a> crate::submission::frame::Frame<'a> for Frame<'a> {
 }
 
 impl Frame<'_> {
+	/// Releases what `command_buffers` recorded but never submitted: their texture readbacks and their acceleration
+	/// structure builds, so the context doesn't wait for work that will never run.
+	pub(crate) fn abandon_unsubmitted(&mut self, command_buffers: &mut [super::super::FinishedCommandBuffer]) {
+		for command_buffer in command_buffers {
+			for &handle in &command_buffer.texture_readbacks {
+				self.device.texture_readbacks.abandon_recorded(handle);
+			}
+			std::mem::take(&mut command_buffer.builds).abandon(&mut self.device.acceleration_structures);
+		}
+	}
+
 	/// Resizes the current image and schedules the other frame-local images for safe replacement.
 	///
 	/// `array_layers` replaces the layer count, or keeps it when `None`.

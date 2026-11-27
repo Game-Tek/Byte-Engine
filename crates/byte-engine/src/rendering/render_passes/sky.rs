@@ -225,7 +225,7 @@ impl AtmosphereTables {
 			),
 			("Sky View LUT", "byte_engine/rendering/sky-view.pipeline"),
 		]
-		.map(|(label, pipeline_id)| simple_compute::Pipeline::compile(render_pass_builder, label, pipeline_id));
+		.map(|(label, pipeline_id)| render_pass_builder.compute_pipeline(label, pipeline_id));
 		let counters = ["transmittance", "multiple-scattering", "view"]
 			.map(|name| render_pass_builder.create_gpu_counter(&format!("{counter_prefix}-{name}")));
 		let parameters = render_pass_builder.create_parameters(parameters_name);
@@ -379,7 +379,7 @@ impl AtmosphereSkyRenderPass {
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, targets: SceneBackgroundTargets) -> Self {
 		let SceneBackgroundTargets { color, depth } = targets;
 		let composite_pipeline =
-			simple_compute::Pipeline::compile(render_pass_builder, "Sky Composite", "byte_engine/rendering/sky.pipeline");
+			render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
 		let composite_counter = render_pass_builder.create_gpu_counter("sky-composite");
 		let tables = AtmosphereTables::new(render_pass_builder, "Sky Render Pass Parameters", "sky");
 		let (sampler, parameters) = (tables.sampler, tables.parameters);
@@ -575,7 +575,7 @@ impl AtmosphereSkyEnvironment {
 				"byte_engine/rendering/environment-prefilter.pipeline",
 			),
 		]
-		.map(|(label, pipeline_id)| simple_compute::Pipeline::compile(render_pass_builder, label, pipeline_id));
+		.map(|(label, pipeline_id)| render_pass_builder.compute_pipeline(label, pipeline_id));
 		let counters =
 			["sky-environment-capture", "sky-environment-prefilter"].map(|name| render_pass_builder.create_gpu_counter(name));
 		let context = render_pass_builder.context();

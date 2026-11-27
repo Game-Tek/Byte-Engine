@@ -34,7 +34,7 @@ impl DebugViewPresentPass {
 		pool: &[ghi::BaseImageHandle],
 		output: ghi::ImageOrSwapchain,
 	) -> Self {
-		let pipeline = simple_compute::Pipeline::compile(render_pass_builder, "Debug Views", Self::PIPELINE);
+		let pipeline = render_pass_builder.compute_pipeline("Debug Views", Self::PIPELINE);
 		let parameters = render_pass_builder.create_parameters("Debug View Present Parameters");
 		let pass = pipeline.bind(
 			"Debug View Present Descriptor Set",

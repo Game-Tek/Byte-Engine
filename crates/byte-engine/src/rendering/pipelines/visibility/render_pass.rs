@@ -178,15 +178,13 @@ pub(super) fn record_meshlet_dispatches(
 	}
 }
 
-use indirect::ambient_occlusion::AmbientOcclusionDenoisePass;
-use indirect::ambient_occlusion::cortao::CortaoPass;
+use indirect::ambient_occlusion::{AmbientOcclusionEvaluation, AmbientOcclusionPasses};
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
 #[cfg(test)]
 pub(crate) use self::indirect::ambient_occlusion::cortao::{
 	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
 };
-use indirect::ambient_occlusion::gtao::GtaoPass;
 pub(crate) use indirect::ambient_occlusion::gtao::GtaoSettings;
 pub(crate) use self::indirect::ambient_occlusion::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
@@ -608,11 +606,7 @@ pub(crate) struct VisibilityRenderPass {
 	min_depth_pyramid: MinDepthPyramidPass,
 	sun_visibility: SunVisibilityPass,
 	/// Absent when the project left GTAO out of its shaders.
-	gtao: Option<GtaoPass>,
-	/// Absent when the project left CORTAO out of its shaders.
-	cortao: Option<CortaoPass>,
-	/// The denoise and upscale every ambient occlusion technique shares. Absent when the project built none in.
-	ambient_occlusion_denoise: Option<AmbientOcclusionDenoisePass>,
+	ambient_occlusion: AmbientOcclusionPasses,
 	/// Absent when the project left SSGI out of its shaders.
 	ssgi: Option<SsgiPass>,
 	/// Absent when the frame has no surfel pool to light this sink from.
@@ -815,35 +809,16 @@ impl VisibilityRenderPass {
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
 			},
 			material_prepasses,
-			gtao: features.gtao.then(|| {
-				GtaoPass::new(
-					context,
-					&pipeline_manager,
-					min_depth_pyramid.min_depth_pyramid,
-					min_depth_pyramid.view_descriptor_set,
-					targets.ambient_occlusion,
-					blue_noise,
-				)
-			}),
-			cortao: cortao_tables.map(|tables| {
-				CortaoPass::new(
-					context,
-					&pipeline_manager,
-					&min_depth_pyramid,
-					targets.ambient_occlusion,
-					tables,
-				)
-			}),
-			ambient_occlusion_denoise: (features.gtao || features.cortao).then(|| {
-				AmbientOcclusionDenoisePass::new(
-					context,
-					&pipeline_manager,
-					depth,
-					min_depth_pyramid.min_depth_pyramid,
-					min_depth_pyramid.view_descriptor_set,
-					targets.ambient_occlusion,
-				)
-			}),
+			ambient_occlusion: AmbientOcclusionPasses::new(
+				context,
+				&pipeline_manager,
+				depth,
+				&min_depth_pyramid,
+				targets.ambient_occlusion,
+				blue_noise,
+				features.gtao,
+				cortao_tables,
+			),
 			sun_visibility,
 			fog_light: FogLightPass::new(
 				context,
@@ -1029,22 +1004,7 @@ impl VisibilityRenderPass {
 			.sun_visibility
 			.contact_shadow_pipeline(pipeline_manager, contact_shadow_settings.enabled)?;
 		// Only the selected technique's passes run, and the denoise only with one of them.
-		let gtao = self.gtao.as_ref().zip(match ambient_occlusion {
-			Some(AmbientOcclusion::Gtao(settings)) => Some(settings),
-			_ => None,
-		});
-		let cortao = self.cortao.as_ref().zip(match ambient_occlusion {
-			Some(AmbientOcclusion::Cortao(settings)) => Some(settings),
-			_ => None,
-		});
-		let ambient_occlusion_denoise = self
-			.ambient_occlusion_denoise
-			.as_ref()
-			.filter(|_| gtao.is_some() || cortao.is_some());
-		let gtao_pipelines = optional_pipelines(gtao, |(gtao, _)| gtao.pipelines(pipeline_manager))?;
-		let cortao_pipelines = optional_pipelines(cortao, |(cortao, _)| cortao.pipelines(pipeline_manager))?;
-		let ambient_occlusion_denoise_pipelines =
-			optional_pipelines(ambient_occlusion_denoise, |denoise| denoise.pipelines(pipeline_manager))?;
+		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(pipeline_manager, ambient_occlusion)?;
 		let subsurface_pipelines =
 			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
 		// Velocity runs only while an enabled pass reads it, so only then does its pipeline hold the frame back.
@@ -1067,15 +1027,8 @@ impl VisibilityRenderPass {
 			contact_shadow_pipeline,
 			sun_visibility_pipeline,
 		);
-		let gtao = gtao
-			.zip(gtao_pipelines)
-			.map(|((gtao, settings), pipelines)| gtao.prepare(frame, sink, settings, pipelines));
-		let cortao = cortao
-			.zip(cortao_pipelines)
-			.map(|((cortao, settings), pipelines)| cortao.prepare(frame, sink, settings, pipelines));
-		let ambient_occlusion_denoise = ambient_occlusion_denoise
-			.zip(ambient_occlusion_denoise_pipelines)
-			.map(|(denoise, pipelines)| denoise.stages(sink, pipelines));
+		let ambient_occlusion = ambient_occlusion_pipelines
+			.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
 		let subsurface = self
 			.subsurface
 			.as_ref()
@@ -1127,7 +1080,7 @@ impl VisibilityRenderPass {
 		// frame back.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
 		let screen_space_lighting = ScreenSpaceLighting {
-			ambient_occlusion: ambient_occlusion_denoise.is_some(),
+			ambient_occlusion: ambient_occlusion.is_some(),
 			ssgi: ssgi.is_some(),
 			// SSGI and the surfel and probe resolves write the same indirect diffuse images.
 			indirect_diffuse: match (&ssgi, &surfel_resolve, &probe_resolve) {
@@ -1303,13 +1256,16 @@ impl VisibilityRenderPass {
 				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
 					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
 				}
-				if let Some(evaluate) = &gtao {
-					c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[*evaluate]));
-				}
-				// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
-				if let Some(cortao) = &cortao {
-					c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
-					c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
+				match ambient_occlusion.map(|stages| stages.evaluation) {
+					Some(AmbientOcclusionEvaluation::Gtao(evaluate)) => {
+						c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[evaluate]));
+					}
+					// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
+					Some(AmbientOcclusionEvaluation::Cortao(cortao)) => {
+						c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
+						c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
+					}
+					None => {}
 				}
 				if let Some(ssgi) = &ssgi {
 					c.counter(counters.ssgi_trace, |c| record_compute_stages(c, None, &[ssgi.trace]));
@@ -1327,7 +1283,7 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[sun_visibility.resolve])
 					});
 				}
-				if let Some(denoise) = &ambient_occlusion_denoise {
+				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
 					c.counter(counters.ambient_occlusion_blur, |c| {
 						record_compute_stages(c, None, &[denoise.blur])
 					});
@@ -1344,7 +1300,7 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[surfels.spatial])
 					});
 				}
-				if let Some(denoise) = &ambient_occlusion_denoise {
+				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
 					c.counter(counters.ambient_occlusion_upscale, |c| {
 						record_compute_stages(c, None, &[denoise.upscale])
 					});

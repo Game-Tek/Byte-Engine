@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) fn lerp_rgba(left: [f32; 4], right: [f32; 4], factor: f32) -> [f32; 4] {
+pub(in super::super) fn lerp_rgba(left: [f32; 4], right: [f32; 4], factor: f32) -> [f32; 4] {
 	std::array::from_fn(|index| left[index] + (right[index] - left[index]) * factor)
 }
 
@@ -9,7 +9,7 @@ pub(crate) fn type_mismatch(expected: &ValueType, found: &ValueType) -> VmError 
 	VmError::mismatch(expected.name(), found.name())
 }
 
-pub(crate) fn normalized_linear_axis(uv: f32, size: u32) -> (u32, u32, f32) {
+pub(in super::super) fn normalized_linear_axis(uv: f32, size: u32) -> (u32, u32, f32) {
 	let coordinate = uv.clamp(0.0, 1.0) * size as f32 - 0.5;
 	let low = coordinate.floor();
 	let high = low + 1.0;
@@ -146,7 +146,7 @@ pub(crate) fn supports_scalar_broadcast(value_type: &ValueType) -> bool {
 	)
 }
 
-pub(crate) fn apply_arithmetic(operator: ArithmeticOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_arithmetic(operator: ArithmeticOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	if operator == ArithmeticOperator::Multiply {
 		match (left, right) {
 			(Value::Mat4F(matrix), Value::Vec4F(vector)) => {
@@ -262,7 +262,7 @@ pub(crate) fn apply_arithmetic(operator: ArithmeticOperator, left: &Value, right
 	}
 }
 
-pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_comparison(operator: ComparisonOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	/// Orders two scalars of one type, with IEEE semantics for floats.
 	fn compare<T: PartialOrd>(operator: ComparisonOperator, left: T, right: T) -> bool {
 		match operator {
@@ -291,7 +291,7 @@ pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right
 }
 
 /// Classifies one scalar floating-point value without changing its precision.
-pub(crate) fn apply_float_predicate(predicate: FloatPredicate, value: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_float_predicate(predicate: FloatPredicate, value: &Value) -> Result<Value, VmError> {
 	let result = match value {
 		Value::F16(value) => match predicate {
 			FloatPredicate::Nan => value.is_nan(),
@@ -448,7 +448,7 @@ fn apply_f16_arithmetic(left: f16, right: f16, operator: ArithmeticOperator) -> 
 	Ok(f16::from_f32(value))
 }
 
-pub(crate) fn apply_float_arithmetic(left: f32, right: f32, operator: ArithmeticOperator) -> Result<f32, VmError> {
+pub(in super::super) fn apply_float_arithmetic(left: f32, right: f32, operator: ArithmeticOperator) -> Result<f32, VmError> {
 	match operator {
 		ArithmeticOperator::Add => Ok(left + right),
 		ArithmeticOperator::Subtract => Ok(left - right),
@@ -463,7 +463,7 @@ pub(crate) fn apply_float_arithmetic(left: f32, right: f32, operator: Arithmetic
 	}
 }
 
-pub(crate) fn apply_dot_product(left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_dot_product(left: &Value, right: &Value) -> Result<Value, VmError> {
 	match (left, right) {
 		(Value::Vec2F(left), Value::Vec2F(right)) => Ok(Value::F32(dot_product(*left, *right))),
 		(Value::Vec3F(left), Value::Vec3F(right)) => Ok(Value::F32(dot_product(*left, *right))),
@@ -484,14 +484,14 @@ pub(crate) fn apply_dot_product(left: &Value, right: &Value) -> Result<Value, Vm
 	}
 }
 
-pub(crate) fn apply_cross_product(left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_cross_product(left: &Value, right: &Value) -> Result<Value, VmError> {
 	match (left, right) {
 		(Value::Vec3F(left), Value::Vec3F(right)) => Ok(Value::Vec3F(cross_product(*left, *right))),
 		(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
 	}
 }
 
-pub(crate) fn apply_length(value: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_length(value: &Value) -> Result<Value, VmError> {
 	match value {
 		Value::Vec2F(value) => Ok(Value::F32(dot_product(*value, *value).sqrt())),
 		Value::Vec3F(value) => Ok(Value::F32(dot_product(*value, *value).sqrt())),
@@ -509,7 +509,7 @@ pub(crate) fn apply_length(value: &Value) -> Result<Value, VmError> {
 	}
 }
 
-pub(crate) fn apply_normalize(value: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_normalize(value: &Value) -> Result<Value, VmError> {
 	match value {
 		Value::Vec2F(value) => normalize_vector(*value).map(Value::Vec2F),
 		Value::Vec3F(value) => normalize_vector(*value).map(Value::Vec3F),
@@ -521,7 +521,7 @@ pub(crate) fn apply_normalize(value: &Value) -> Result<Value, VmError> {
 	}
 }
 
-pub(crate) fn apply_reflect(incident: &Value, normal: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_reflect(incident: &Value, normal: &Value) -> Result<Value, VmError> {
 	match (incident, normal) {
 		(Value::Vec2F(incident), Value::Vec2F(normal)) => reflect_vector(*incident, *normal).map(Value::Vec2F),
 		(Value::Vec3F(incident), Value::Vec3F(normal)) => reflect_vector(*incident, *normal).map(Value::Vec3F),
@@ -530,7 +530,7 @@ pub(crate) fn apply_reflect(incident: &Value, normal: &Value) -> Result<Value, V
 	}
 }
 
-pub(crate) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -> Result<Value, VmError> {
 	use ScalarUnaryOperator as Unary;
 	// A conversion or a bit intrinsic reports the scalar type its operator reads when given any other value.
 	let mismatch = |expected: ValueType| Err(type_mismatch(&expected, &value.value_type()));
@@ -629,7 +629,7 @@ fn apply_sign_or_bit_flip(operator: ScalarUnaryOperator, value: &Value) -> Resul
 	}
 }
 
-pub(crate) fn map_float_value(value: &Value, map: impl Fn(f32) -> f32) -> Result<Value, VmError> {
+pub(in super::super) fn map_float_value(value: &Value, map: impl Fn(f32) -> f32) -> Result<Value, VmError> {
 	match value {
 		Value::F16(value) => Ok(Value::F16(f16::from_f32(map(value.to_f32())))),
 		Value::F32(value) => Ok(Value::F32(map(*value))),
@@ -643,7 +643,7 @@ pub(crate) fn map_float_value(value: &Value, map: impl Fn(f32) -> f32) -> Result
 	}
 }
 
-pub(crate) fn apply_scalar_binary(operator: ScalarBinaryOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(in super::super) fn apply_scalar_binary(operator: ScalarBinaryOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	fn apply(operator: ScalarBinaryOperator, left: f32, right: f32) -> f32 {
 		match operator {
 			ScalarBinaryOperator::Min => left.min(right),
@@ -702,7 +702,7 @@ pub(crate) fn apply_scalar_binary(operator: ScalarBinaryOperator, left: &Value, 
 	}
 }
 
-pub(crate) fn apply_scalar_ternary(
+pub(in super::super) fn apply_scalar_ternary(
 	operator: ScalarTernaryOperator,
 	first: &Value,
 	second: &Value,
@@ -895,7 +895,7 @@ pub(crate) fn struct_field<'a>(value: &'a Value, index: usize, expected_type: &V
 /// Replaces the member at `index` of `aggregate`, the inverse of [`extract_value`].
 ///
 /// A struct's field takes `member` with [`Clone::clone_from`], so it reuses the field's buffers.
-pub(crate) fn insert_value(aggregate: &mut Value, index: usize, member: &Value) -> Result<(), VmError> {
+pub(in super::super) fn insert_value(aggregate: &mut Value, index: usize, member: &Value) -> Result<(), VmError> {
 	/// Writes one element and reports whether `index` was in bounds.
 	fn set<T>(slots: &mut [T], index: usize, value: T) -> bool {
 		slots.get_mut(index).map(|slot| *slot = value).is_some()
@@ -947,11 +947,11 @@ pub(crate) fn vector_scalar_type(value_type: &ValueType) -> Option<ValueType> {
 	}
 }
 
-pub(crate) fn multiply_mat4_vec4(matrix: [f32; 16], vector: [f32; 4]) -> [f32; 4] {
+pub(in super::super) fn multiply_mat4_vec4(matrix: [f32; 16], vector: [f32; 4]) -> [f32; 4] {
 	std::array::from_fn(|row| (0..4).map(|column| matrix[column * 4 + row] * vector[column]).sum())
 }
 
-pub(crate) fn multiply_mat4(left: [f32; 16], right: [f32; 16]) -> [f32; 16] {
+pub(in super::super) fn multiply_mat4(left: [f32; 16], right: [f32; 16]) -> [f32; 16] {
 	let mut value = [0.0; 16];
 	for (product, column) in value.as_chunks_mut::<4>().0.iter_mut().zip(right.as_chunks::<4>().0) {
 		*product = multiply_mat4_vec4(left, *column);
@@ -959,7 +959,7 @@ pub(crate) fn multiply_mat4(left: [f32; 16], right: [f32; 16]) -> [f32; 16] {
 	value
 }
 
-pub(crate) fn multiply_mat4x3_vec4(matrix: [f32; 12], vector: [f32; 4]) -> [f32; 3] {
+pub(in super::super) fn multiply_mat4x3_vec4(matrix: [f32; 12], vector: [f32; 4]) -> [f32; 3] {
 	std::array::from_fn(|row| (0..4).map(|column| matrix[column * 3 + row] * vector[column]).sum())
 }
 
@@ -1001,7 +1001,7 @@ pub(crate) fn cross_product(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
 	]
 }
 
-pub(crate) fn normalize_vector<const N: usize>(value: [f32; N]) -> Result<[f32; N], VmError> {
+pub(in super::super) fn normalize_vector<const N: usize>(value: [f32; N]) -> Result<[f32; N], VmError> {
 	let length = dot_product(value, value).sqrt();
 	if length == 0.0 {
 		return Err(VmError::ArithmeticError {
@@ -1011,7 +1011,42 @@ pub(crate) fn normalize_vector<const N: usize>(value: [f32; N]) -> Result<[f32; 
 	Ok(value.map(|component| component / length))
 }
 
-pub(crate) fn reflect_vector<const N: usize>(incident: [f32; N], normal: [f32; N]) -> Result<[f32; N], VmError> {
+pub(in super::super) fn reflect_vector<const N: usize>(incident: [f32; N], normal: [f32; N]) -> Result<[f32; N], VmError> {
 	let scale = 2.0 * dot_product(incident, normal);
 	Ok(std::array::from_fn(|index| incident[index] - scale * normal[index]))
+}
+
+/// The `Numeric` enum is one numeric instruction's operation with the operand values it reads, so the executor reads
+/// the registers and [`Numeric::evaluate`] gives the result.
+pub(crate) enum Numeric<'a> {
+	Arithmetic(ArithmeticOperator, &'a Value, &'a Value),
+	Compare(ComparisonOperator, &'a Value, &'a Value),
+	DotProduct(&'a Value, &'a Value),
+	CrossProduct(&'a Value, &'a Value),
+	Length(&'a Value),
+	Normalize(&'a Value),
+	Reflect { incident: &'a Value, normal: &'a Value },
+	UnaryScalar(ScalarUnaryOperator, &'a Value),
+	FloatPredicate(FloatPredicate, &'a Value),
+	BinaryScalar(ScalarBinaryOperator, &'a Value, &'a Value),
+	TernaryScalar(ScalarTernaryOperator, &'a Value, &'a Value, &'a Value),
+}
+
+impl Numeric<'_> {
+	/// Computes the operation's result, or the error its operand types give.
+	pub(crate) fn evaluate(self) -> Result<Value, VmError> {
+		match self {
+			Numeric::Arithmetic(operator, left, right) => apply_arithmetic(operator, left, right),
+			Numeric::Compare(operator, left, right) => apply_comparison(operator, left, right),
+			Numeric::DotProduct(left, right) => apply_dot_product(left, right),
+			Numeric::CrossProduct(left, right) => apply_cross_product(left, right),
+			Numeric::Length(value) => apply_length(value),
+			Numeric::Normalize(value) => apply_normalize(value),
+			Numeric::Reflect { incident, normal } => apply_reflect(incident, normal),
+			Numeric::UnaryScalar(operator, value) => apply_scalar_unary(operator, value),
+			Numeric::FloatPredicate(predicate, value) => apply_float_predicate(predicate, value),
+			Numeric::BinaryScalar(operator, left, right) => apply_scalar_binary(operator, left, right),
+			Numeric::TernaryScalar(operator, first, second, third) => apply_scalar_ternary(operator, first, second, third),
+		}
+	}
 }

@@ -856,7 +856,7 @@ mod tests {
 			elasticity: 0.0,
 			friction: 1.0,
 			rotates: false,
-			handle: crate::core::factory::Factory::<()>::new().create(()),
+			handle: crate::core::standalone::factory::<()>().create(()),
 			rest: Rest::default(),
 		}
 	}

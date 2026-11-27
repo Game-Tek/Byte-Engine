@@ -6,7 +6,6 @@
 //! the user stops there. Adding a key is adding a row to [`BINDINGS`], and the hint bar offers it from then on.
 
 use crate::application::graphics::GraphicsApplication;
-use crate::editor::Editor;
 use crate::editor::interaction::gizmo::Tool;
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette::Scope;
@@ -178,8 +177,37 @@ impl Situation<'_> {
 	}
 }
 
+/// The `EditorCommands` trait is what a binding's press can ask of the editor, so the table names the commands and
+/// not the editor that carries them out.
+///
+/// The editor implements it; add a method here when a new row needs a command the editor doesn't offer yet.
+pub(crate) trait EditorCommands {
+	/// Pops the top layer and undoes what it left in the game, such as a carried mesh or light.
+	fn pop(&mut self, app: &GraphicsApplication);
+	/// Opens the palette on `scope`, closes it when it's already open on that scope, or switches it to that scope.
+	fn toggle_palette(&mut self, app: &GraphicsApplication, scope: Scope);
+	/// Undoes the last step, or redoes the last undone one when `redo` is set.
+	fn step_history(&mut self, app: &GraphicsApplication, redo: bool);
+	/// Asks the shell to save the open graph on its next frame.
+	fn request_graph_save(&mut self);
+	/// Selects the entity `step` rows from the selected one in the scene list.
+	fn step_selection(&mut self, step: isize);
+	/// Asks the shell to focus the scene search on its next frame.
+	fn request_scene_search(&mut self);
+	/// Moves the highlight of the palette, or of the setting it found, by `delta` rows.
+	fn move_highlight(&mut self, delta: isize);
+	/// Picks the palette's highlighted entry, as a click on it does.
+	fn pick_highlighted(&mut self, app: &mut GraphicsApplication);
+	/// Sets the setting being typed to the picked or typed value, and closes it with the palette that found it.
+	fn set_setting(&mut self, app: &GraphicsApplication);
+	/// Closes the gym and carries what was picked in it into the scene.
+	fn place_from_gym(&mut self, app: &GraphicsApplication);
+	/// Closes the gym and goes back to the levels to browse.
+	fn leave_gym(&mut self, app: &GraphicsApplication);
+}
+
 /// What a binding runs on the editor when pressed.
-type Run = fn(&mut Editor, &mut GraphicsApplication);
+type Run = fn(&mut dyn EditorCommands, &mut GraphicsApplication);
 
 /// The `Binding` struct is one row of [`BINDINGS`]: keys held together, what they do, when, and what a press runs.
 pub(crate) struct Binding {

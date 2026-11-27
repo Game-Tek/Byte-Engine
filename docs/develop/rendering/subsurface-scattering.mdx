@@ -110,7 +110,7 @@ and trades noise for faint structure at large radii.
 
 ## Tests that guard it
 
-The BESL VM tests in `pipelines/visibility/tests.rs` run `subsurface.besl` on
+The BESL VM tests in `pipelines/visibility/tests/subsurface.rs` run `subsurface.besl` on
 fixtures:
 
 - `subsurface_keeps_the_brightness_of_evenly_lit_skin`
@@ -119,6 +119,6 @@ fixtures:
 - `subsurface_with_a_zero_radius_keeps_the_pixel_light`
 
 `skin_material_writes_subsurface_images_only_when_built_in` and the
-platform-lowering tests in `shader_generator/tests.rs` check the generated
+platform-lowering tests in `shader_generator/tests/materials.rs` check the generated
 material shaders. `subsurface_inputs_make_subsurface_and_translucent_graphs` in
 `bemx/tests.rs` checks the inputs a graph accepts.

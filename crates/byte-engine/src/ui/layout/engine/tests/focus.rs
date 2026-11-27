@@ -1,0 +1,293 @@
+//! Tests of focus, held keys, layers, and modals.
+
+use super::*;
+
+/// Mounts `root`, which counts the Escape presses two elements hear, and presses Escape twice, releasing it between.
+pub(super) fn escape_presses(root: impl AsyncFnOnce(&mut EvaluationContext<(u32, u32)>) + 'static) -> (u32, u32) {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context((0, 0));
+	engine.mount(root);
+	for pressed in [false, true, false, true] {
+		let _ = engine.evaluate(Size::new(100, 100), &frame_allocator);
+		engine.update_key_state(Key::Escape, pressed);
+	}
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+	*engine.ctx()
+}
+
+/// A layer keeps one focused element, so a release leaves it without one; releasing a layer's focus gives keys to
+/// the layer under it; and keys go to the highest layer with focus whatever order the requests came in.
+#[test]
+pub(super) fn keys_reach_the_focused_element_of_the_highest_focused_layer() {
+	let one_per_layer = escape_presses(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		let mut first = frame.element("first").container(|c| c).await;
+		let mut second = frame.element("second").container(|c| c).await;
+		first.request_focus().await;
+		second.request_focus().await;
+		first.request_focus().await;
+		first.on_key(Key::Escape).await;
+		ctx.with(|(first_hits, _)| *first_hits += 1).await;
+		first.release_focus().await;
+		// The second element lost the focus to the first, so it hears nothing once the first lets it go.
+		second.on_key(Key::Escape).await;
+		ctx.with(|(_, second_hits)| *second_hits += 1).await;
+	});
+	assert_eq!(one_per_layer, (1, 0));
+
+	let released_layer = escape_presses(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		frame
+			.element("first")
+			.component(async move |ctx| {
+				let mut first = ctx.element("button").container(|c| c).await;
+				first.request_focus().await;
+				first.on_key(Key::Escape).await;
+				ctx.with(|(first_hits, _)| *first_hits += 1).await;
+			})
+			.await;
+		frame
+			.element("second")
+			.component(async move |ctx| {
+				let mut second = ctx.element("button").container(|c| c.depth(Depth::absolute(1))).await;
+				second.request_focus().await;
+				second.release_focus().await;
+				second.on_key(Key::Escape).await;
+				ctx.with(|(_, second_hits)| *second_hits += 1).await;
+			})
+			.await;
+	});
+	assert_eq!(released_layer, (1, 0));
+
+	let highest = escape_presses(async move |ctx| {
+		let mut modal = ctx.element("modal").container(|c| c.depth(Depth::absolute(1))).await;
+		let mut base = ctx.element("base").container(|c| c).await;
+		modal.request_focus().await;
+		// The base layer takes focus after the modal, but the modal paints above it and keeps the keys.
+		base.request_focus().await;
+		let mut modal_key = modal.on_key(Key::Escape);
+		let mut base_key = base.on_key(Key::Escape);
+		utils::r#async::select! {
+			_ = modal_key => ctx.with(|(modal_hits, _)| *modal_hits += 1).await,
+			_ = base_key => ctx.with(|(_, base_hits)| *base_hits += 1).await,
+		}
+	});
+	assert_eq!(highest, (1, 0));
+}
+
+/// A press elsewhere in a layer takes its focus and a press on the holder keeps it, and a press on another layer or on
+/// nothing takes only that layer's focus.
+#[test]
+pub(super) fn a_press_takes_only_its_own_layers_focus_unless_it_lands_on_the_holder() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<bool>::new());
+
+	engine.mount(async move |ctx| {
+		let mut well = ctx
+			.element("well")
+			.container(|c| c.size(Sizing::pixels(50)).hit_testable(true))
+			.await;
+		let _elsewhere = ctx
+			.element("elsewhere")
+			.container(|c| c.size(Sizing::pixels(40)).absolute_position(60, 60).hit_testable(true))
+			.await;
+		let mut input = well.element("input").text_field("", |t| t).await;
+		input.request_focus().await;
+		let mut known = true;
+		loop {
+			known = input.focus_change(known).await;
+			ctx.with(move |changes: &mut Vec<bool>| changes.push(known)).await;
+		}
+	});
+
+	let size = Size::new(100, 100);
+	let _ = engine.evaluate(size, &frame_allocator);
+	// Presses at layout units in the 100 by 100 window, which the cursor takes in normalized window coordinates.
+	let press = |engine: &mut Engine<Vec<bool>>, x: f32, y: f32| {
+		engine.pointer_pressed(UiPoint::new(x / 50.0 - 1.0, 1.0 - y / 50.0));
+		engine.pointer_released(UiPoint::new(x / 50.0 - 1.0, 1.0 - y / 50.0));
+		let _ = engine.evaluate(size, &frame_allocator);
+		let _ = engine.evaluate(size, &frame_allocator);
+	};
+
+	press(&mut engine, 40.0, 40.0);
+	assert!(
+		engine.ctx().is_empty(),
+		"a press on the well that holds the field keeps its focus"
+	);
+	press(&mut engine, 70.0, 70.0);
+	assert_eq!(*engine.ctx(), [false], "a press elsewhere in the layer takes it");
+
+	let mut engine = Engine::with_context((true, true));
+
+	engine.mount(async move |ctx| {
+		let mut base = ctx.element("base").container(|c| c.size(Sizing::pixels(10))).await;
+		let mut modal = ctx
+			.element("modal")
+			.container(|c| c.size(Sizing::pixels(50)).depth(Depth::absolute(1)))
+			.await;
+		let mut field = modal.element("field").container(|c| c.size(Sizing::pixels(10))).await;
+		let _button = modal
+			.element("button")
+			.container(|c| c.size(Sizing::pixels(20)).absolute_position(20, 20).hit_testable(true))
+			.await;
+		base.request_focus().await;
+		field.request_focus().await;
+		let mut base_kept = base.focus_change(true);
+		let mut field_kept = field.focus_change(true);
+		loop {
+			utils::r#async::select! {
+				_ = base_kept => ctx.with(|(base, _)| *base = false).await,
+				_ = field_kept => ctx.with(|(_, field)| *field = false).await,
+				complete => break,
+			}
+		}
+	});
+
+	let _ = engine.evaluate(size, &frame_allocator);
+	// The cursor takes normalized window coordinates: (30, 30) and (80, 80) in the 100 by 100 window.
+	engine.pointer_pressed(UiPoint::new(-0.4, 0.4));
+	engine.pointer_released(UiPoint::new(-0.4, 0.4));
+	let _ = engine.evaluate(size, &frame_allocator);
+	assert_eq!(
+		*engine.ctx(),
+		(true, false),
+		"a press on a button in the modal takes only the modal's focus"
+	);
+	let _ = engine.evaluate(size, &frame_allocator);
+	engine.pointer_pressed(UiPoint::new(0.6, -0.6));
+	engine.pointer_released(UiPoint::new(0.6, -0.6));
+	let _ = engine.evaluate(size, &frame_allocator);
+	assert_eq!(*engine.ctx(), (false, false), "a press on nothing takes the base layer's");
+}
+
+/// An awaited modal blocks its caller until its component returns a value, and removing a focused mounted modal gives
+/// the keys back to the element focused before it.
+#[test]
+pub(super) fn a_mounted_modal_blocks_its_caller_and_gives_focus_back_when_removed() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(None);
+
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		let value = frame
+			.element("modal")
+			.mount(async move |ctx| {
+				let mut button = ctx.element("button").container(|c| c.hit_testable(true)).await;
+				button.on(Events::Actuated).await;
+				42
+			})
+			.await;
+		let value = Some(value);
+		ctx.with(|result| *result = value).await;
+	});
+
+	let first = engine.evaluate(Size::new(100, 100), &frame_allocator);
+
+	assert_eq!(first.elements.len(), 2);
+	assert_eq!(*engine.ctx(), None);
+
+	engine.pointer_pressed(UiPoint::zero());
+	engine.pointer_released(UiPoint::zero());
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+
+	assert_eq!(*engine.ctx(), Some(42));
+
+	let mut engine = Engine::with_context(0);
+
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		frame
+			.element("background")
+			.component(async move |ctx| {
+				let mut background = ctx.element("button").container(|c| c).await;
+				background.request_focus().await;
+				background.on_key(Key::Escape).await;
+				ctx.with(|background_hits| *background_hits += 1).await;
+			})
+			.await;
+
+		let mut modal = frame.element("modal").mount(async move |ctx| {
+			let mut modal = ctx.element("window").container(|c| c.depth(Depth::absolute(1))).await;
+			modal.request_focus().await;
+			modal.on_key(Key::Escape).await;
+		});
+
+		utils::r#async::select! {
+			_ = modal => {}
+			_ = ctx.render() => {}
+		}
+	});
+
+	let first = engine.evaluate(Size::new(100, 100), &frame_allocator);
+
+	assert_eq!(first.elements.len(), 3);
+
+	let second = engine.evaluate(Size::new(100, 100), &frame_allocator);
+
+	assert_eq!(second.elements.len(), 2);
+
+	engine.update_key_state(Key::Escape, true);
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+
+	assert_eq!(*engine.ctx(), 1);
+}
+
+#[test]
+pub(super) fn render_orders_elements_by_resolved_depth() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::new();
+
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c.clip(false)).await;
+		let mut high = frame.element("high").container(|c| c.depth(10).size(20.into())).await;
+		high.element("text").text("high", |t| t).await;
+		let mut low = frame.element("low").container(|c| c.size(20.into())).await;
+		low.element("text").text("low", |t| t).await;
+		frame
+			.element("tie")
+			.container(|c| c.size(20.into()))
+			.await
+			.element("text")
+			.text("tie", |t| t)
+			.await;
+		ctx.render().await;
+		low.update_container(|c| c.opacity(0.5)).await;
+		ctx.render().await;
+		high.update_container(|c| c.depth(Depth::relative(0))).await;
+	});
+
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+	let render = engine.render();
+	let depths = render
+		.elements()
+		.map(|element| element.placement.position.z())
+		.collect::<Vec<_>>();
+
+	// Depth is the rank in the paint order, and each container is followed by its text.
+	assert_eq!(depths, vec![0, 1, 3, 5]);
+	let ids = render.elements().map(|element| element.placement.id).collect::<Vec<_>>();
+	assert_eq!(
+		render.texts().map(|element| element.content.as_str()).collect::<Vec<_>>(),
+		["low", "tie", "high"]
+	);
+
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+	let render = engine.render();
+	assert_eq!(render.elements().map(|element| element.placement.id).collect::<Vec<_>>(), ids);
+	assert_eq!(
+		render.texts().map(|element| element.content.as_str()).collect::<Vec<_>>(),
+		["low", "tie", "high"]
+	);
+
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+	let render = engine.render();
+	assert_eq!(
+		render.elements().map(|element| element.placement.id).collect::<Vec<_>>(),
+		[ids[0], ids[3], ids[1], ids[2]]
+	);
+	assert_eq!(
+		render.texts().map(|element| element.content.as_str()).collect::<Vec<_>>(),
+		["high", "low", "tie"]
+	);
+}

@@ -395,7 +395,7 @@ waits, woken tasks, and unread writes, it's now in two more cases:
 in `ui/watch.rs` guard watch versions, and the hint bar test in
 `editor/shell/hint_bar.rs` guards that a hesitation waits on one timer.
 `input_asks_for_a_tick_and_an_edit_made_for_it_for_one_more_to_lay_it_out` in
-`ui/layout/engine.rs` guards input and unlaid edits, and
+`ui/layout/engine/tests/rendering.rs` guards input and unlaid edits, and
 `the_editor_asks_for_frames_only_while_its_drawer_moves` in `editor/shell.rs`
 guards that the editor goes idle.
 
@@ -434,7 +434,8 @@ publishes to `Runtime::geometry`. It walks no tree and allocates nothing.
 `find_reaches_an_element_through_its_key_path_from_the_last_evaluated_frame`,
 `dropping_an_event_wait_discards_events_until_the_next_wait`, and
 `press_activates_after_the_threshold_and_release_yields_the_drop_once`, in
-`ui/layout/engine.rs`, guard these rules.
+`ui/layout/engine/tests/pointer_and_drag.rs` and
+`ui/layout/engine/tests/hover.rs`, guard these rules.
 
 ## Collections
 
@@ -470,7 +471,7 @@ removal drops the ranks of removed scopes.
 - Unranked children keep their slots when ranked ones reorder.
 
 `each_keeps_one_component_per_item_in_list_order` and
-`each_by_keeps_an_items_component_while_its_key_stays` in `ui/layout/engine.rs`
+`each_by_keeps_an_items_component_while_its_key_stays` in `ui/layout/engine/tests/pointer_and_drag.rs`
 guard these rules.
 
 ## Focus
@@ -498,7 +499,7 @@ changes are rare and the woken future checks its own element.
 - A press on nothing counts as a press on the base layer.
 - A focus wait never asks for a tick by itself.
 
-The focus tests in `ui/layout/engine.rs`, such as
+The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 `a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
 and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
 these rules.
@@ -552,7 +553,7 @@ Rules a change must keep:
 - Declare the members in the same order in both files, and the paint table's
   entry too. The shader tests write records by member name, so they don't
   catch a reordered member; the `ui_primitive_` layout test in
-  `ui/render_pass.rs` does.
+  `ui/render_pass/tests/records.rs` does.
 - Keep the header's and `data0`'s bit layouts the same in `data.rs` and
   `layouts/ui.besl`, and keep the header's mask and paint widths wide enough
   for `MAX_UI_MASKS` and `MAX_UI_PAINTS`. Compile-time assertions in `data.rs`
@@ -655,7 +656,7 @@ Rules a change must keep:
 `ui/material.rs` tests that the editor's grid graph lowers to a fragment shader
 for the platform, and that a scene-only input or surface input fails with the UI
 domain's message. `draws_split_into_still_and_moving_runs_in_record_order` in
-`ui/render_pass.rs` checks the run walk.
+`ui/render_pass/tests/motion.rs` checks the run walk.
 
 ### Corners and borders
 
@@ -871,10 +872,10 @@ stay under the width of an edge and no copies show.
 
 `visual_edits_report_where_the_element_was_and_layout_replays_draw_still` and
 `a_moving_render_asks_for_one_more_render_that_draws_still` in
-`ui/layout/engine.rs` guard the engine's rules.
+`ui/layout/engine/tests/damage.rs` guard the engine's rules.
 `ui_fragment_besl_vm_averages_a_moving_square_over_the_shutter` checks the shader
 against a finely integrated shutter, and the `motion_records_` tests in
-`ui/render_pass.rs` guard the records' shutter, radius, and turn.
+`ui/render_pass/tests/motion.rs` guard the records' shutter, radius, and turn.
 
 ## Text rendering
 
@@ -905,7 +906,7 @@ unchanged text.
 
 `wrapping_breaks_greedily_at_spaces_like_explicit_newlines` in `ui/font.rs` and
 `a_wrapping_text_takes_the_offered_width_and_grows_a_line_per_break` in
-`ui/layout/engine.rs` guard that measuring and drawing break alike.
+`ui/layout/engine/tests/pointer_and_drag.rs` guard that measuring and drawing break alike.
 
 The glyph buffers hold a few thousand glyphs. When they fill up, they're emptied
 to hold only the glyphs of the current frame. This advances the glyph generation,

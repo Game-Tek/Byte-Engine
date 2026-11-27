@@ -217,14 +217,14 @@ indexed vertices for a meshlet without the mark and for a posed instance.
 ## Tests
 
 - `mesh_work_lists_each_phases_chunks_then_its_shared_meshlets` and
-  `mesh_work_draws_what_fits_the_work_buffer`, in `visibility/tests.rs`, run
+  `mesh_work_draws_what_fits_the_work_buffer`, in `visibility/tests/mesh_stage.rs`, run
   the three build passes in the BESL VM: which instances share workgroups,
   the padding, hidden instances, and what's left out when the work is full.
 - `following_the_camera_leaves_what_a_rebuild_from_there_would` and
   `following_a_moved_entity_leaves_what_a_rebuild_would`, in
   `instance_rebuild.rs`, compare a followed instance table with a rebuilt
   one.
-- `visibility/tests.rs` runs the shaders in the BESL VM.
+- The `visibility/tests` modules run the shaders in the BESL VM.
   `a_shadow_view_with_coarse_texels_draws_a_coarser_levels_meshlets`,
   `a_shadow_view_with_fine_texels_draws_the_cameras_level`,
   `skinned_instances_forced_levels_and_camera_views_draw_the_instances_own_level`,

@@ -1,0 +1,824 @@
+//! Tests of material evaluation, uber programs, coverage shaders, and hit shaders.
+
+use super::*;
+
+/// Verifies the packed C0 tangent defines Type C horizontal angles without a world-axis singularity.
+#[test]
+pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm() {
+	let executable = compile_with(
+		r#"
+		main: fn () -> void {
+			for (let index: u32 = 0; index < 5; index = index + 1) {
+				results.values[index] = ies_profile_uv(
+					inputs.emission_directions[index],
+					inputs.axes[index],
+					inputs.c0_tangents[index]
+				);
+			}
+		}
+		"#,
+		vec![
+			parse_besl_function(DECODE_OCTAHEDRAL_NORMAL_SOURCE),
+			parse_besl_function(IES_PROFILE_UV_SOURCE),
+			Node::binding(
+				"inputs",
+				Node::buffer(vec![
+					Node::member("emission_directions", "vec3f[5]"),
+					Node::member("axes", "vec3f[5]"),
+					Node::member("c0_tangents", "vec2u16[5]"),
+				]),
+				0,
+				true,
+				false,
+			),
+			results_binding(vec![Node::member("values", "vec2f[5]")], 1),
+		],
+	);
+	let cases = [
+		([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [65535, 32768], [0.0, 0.5]),
+		([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [65535, 32768], [0.25, 0.5]),
+		([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [32768, 65535], [0.0, 0.5]),
+		([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [32768, 65535], [0.25, 0.5]),
+		([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [65535, 32768], [0.0, 0.5]),
+	];
+	let mut inputs = executable.buffer("inputs");
+	let mut results = executable.buffer("results");
+	for (index, (emission_direction, axis, c0_tangent, _)) in cases.iter().enumerate() {
+		inputs
+			.write(
+				Place::from("emission_directions").at(index),
+				Value::Vec3F(*emission_direction),
+			)
+			.expect("IES emission direction");
+		inputs
+			.write(Place::from("axes").at(index), Value::Vec3F(*axis))
+			.expect("IES axis");
+		inputs
+			.write(Place::from("c0_tangents").at(index), Value::Vec2U16(*c0_tangent))
+			.expect("IES C0 tangent");
+	}
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("inputs", &mut inputs);
+	descriptors.bind_buffer("results", &mut results);
+	run_at(&executable, &mut descriptors, [0, 0]);
+
+	for (index, (_, _, _, expected)) in cases.iter().enumerate() {
+		let Value::Vec2F(actual) = results.read(index).expect("IES UV") else {
+			panic!("Unexpected IES UV type.");
+		};
+		// C0 lies on the duplicated horizontal seam, so packed-vector rounding may wrap a value just below zero to one.
+		let horizontal_delta = (actual[0] - expected[0]).abs();
+		let horizontal_delta = horizontal_delta.min(1.0 - horizontal_delta);
+		assert!(
+			horizontal_delta <= 0.0001 && (actual[1] - expected[1]).abs() <= 0.0001,
+			"Unexpected IES UV {actual:?}. The most likely cause is incorrect C0-frame coordinate mapping."
+		);
+	}
+}
+
+/// Dynamic parameters read the instance's parameter block, at their position among the material's dynamic parameters,
+/// and never split pipelines through specialization constants.
+#[test]
+pub(super) fn dynamic_parameters_read_the_instance_parameter_block() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	let graph = graph(DYNAMIC_GRAPH);
+	let parameters = dynamic_parameters();
+
+	let shader = material_generator()
+		.generate(&graph, &parameters, &modules)
+		.expect("a graph reading dynamic parameters should generate")
+		.expect("the pipelines mode builds an evaluation shader")
+		.0;
+
+	let besl::parser::Nodes::Scope { children, .. } = shader.node() else {
+		panic!("Expected generated material root scope.");
+	};
+	for name in ["tint", "glow", "glow_color"] {
+		assert!(
+			children.iter().all(|child| child.name() != Some(name)),
+			"Dynamic parameter `{name}` should not be a specialization constant."
+		);
+	}
+	assert!(
+		children.iter().any(|child| matches!(
+			child.node(),
+			besl::parser::Nodes::Specialization { name: "roughness", r#type: "f32", id, .. }
+				if *id == material_variable_specialization_id(1)
+		)),
+		"Static parameter `roughness` should stay a specialization constant at its variable index."
+	);
+
+	let root = besl::lex(&builtins, shader).expect("generated dynamic-parameter program should link");
+	let main = root.get_main().expect("generated program should contain main");
+	assert!(
+		resource_management::shader::graph::dependency_order(&root, &main)
+			.iter()
+			.any(|node| root.name(*node) == Some("material_parameters")),
+		"Material evaluation should read `material_parameters`."
+	);
+}
+
+/// Verifies a graph that reads a parameter the material does not declare, or a dynamic one with another type, is
+/// reported by the parameter's name.
+#[test]
+pub(super) fn a_graph_reading_an_undeclared_or_mistyped_parameter_is_reported() {
+	let modules = embedded_modules();
+	let mut mistyped = dynamic_parameters();
+	mistyped[2] = parameter("glow", ParameterKind::Dynamic(bemx::Type::Vector3));
+	for (source, parameters, name) in [
+		(
+			TEXTURED_GRAPH,
+			vec![parameter("base_color", ParameterKind::Texture)],
+			"'tint'",
+		),
+		(DYNAMIC_GRAPH, mistyped, "'glow'"),
+	] {
+		let error = material_generator()
+			.generate(&graph(source), &parameters, &modules)
+			.expect_err("a graph reading a parameter the material does not declare that way should not generate");
+		assert!(error.contains(name), "{error}");
+	}
+}
+
+/// Verifies that a project without an ambient occlusion technique or SSGI bakes material shaders that never reach
+/// those features' images.
+#[test]
+pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	let graph = graph(r#"{ nodes: [{ name: "surface", node: "surface", base_color: [1.0, 1.0, 1.0] }] }"#);
+	let reaches = |features, binding: &str| {
+		let shader = material_generator_with(features)
+			.generate(&graph, &[], &modules)
+			.expect("constant graph should generate")
+			.expect("the pipelines mode builds an evaluation shader")
+			.0;
+		let root = besl::lex(&builtins, shader).expect("generated program should link");
+		let main = root.get_main().expect("generated program should contain main");
+		resource_management::shader::graph::dependency_order(&root, &main)
+			.iter()
+			.any(|node| root.name(*node) == Some(binding))
+	};
+	let cases = [
+		(
+			VisibilityFeatures {
+				gtao: false,
+				..Default::default()
+			},
+			"ao",
+		),
+		(
+			VisibilityFeatures {
+				ssgi: false,
+				..Default::default()
+			},
+			"indirect_diffuse_history",
+		),
+		(
+			VisibilityFeatures {
+				ssgi: false,
+				..Default::default()
+			},
+			"diffuse_radiance_map",
+		),
+		(
+			VisibilityFeatures {
+				debug_views: false,
+				..Default::default()
+			},
+			"debug_view_targets",
+		),
+		(
+			VisibilityFeatures {
+				subsurface: false,
+				..Default::default()
+			},
+			"subsurface_diffuse",
+		),
+	];
+	let every_feature = VisibilityFeatures {
+		gtao: true,
+		cortao: true,
+		ssgi: true,
+		surfel_gi: true,
+		probe_gi: true,
+		baked_gi: true,
+		contact_shadows: true,
+		subsurface: true,
+		shadowed_suns: 4,
+		debug_views: true,
+		material_evaluation: Default::default(),
+	};
+
+	for (features, binding) in cases {
+		assert!(
+			reaches(every_feature, binding),
+			"Material evaluation should reach `{binding}`."
+		);
+		assert!(
+			!reaches(features, binding),
+			"Material evaluation reached `{binding}` without its feature. The most likely cause is a read outside the material evaluation suffix block that reads the feature's push-constant member."
+		);
+	}
+
+	// Surfel GI writes the images material evaluation reads indirect diffuse light from, but no surfel ray reads the
+	// diffuse light material evaluation writes for SSGI's.
+	let surfels_alone = VisibilityFeatures {
+		ssgi: false,
+		..every_feature
+	};
+	assert!(
+		reaches(surfels_alone, "indirect_diffuse_history"),
+		"Material evaluation should read indirect diffuse light while surfel GI is built in."
+	);
+	assert!(
+		!reaches(surfels_alone, "diffuse_radiance_map"),
+		"Material evaluation wrote diffuse radiance without SSGI. The most likely cause is a write that reads `indirect_diffuse` instead of `ssgi`."
+	);
+}
+
+/// A skin material's shader writes the images the subsurface pass reads only when the project builds subsurface
+/// scattering in, and its thickness keeps the far-side lighting a translucent material has.
+#[test]
+pub(super) fn skin_material_writes_subsurface_images_only_when_built_in() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	let skin = graph(SKIN_GRAPH);
+	let parameters = textured_parameters();
+	let reaches = |subsurface, binding: &str| {
+		let shader = material_generator_with(VisibilityFeatures {
+			subsurface,
+			..Default::default()
+		})
+		.generate(&skin, &parameters, &modules)
+		.expect("the skin graph should generate")
+		.expect("the pipelines mode builds an evaluation shader")
+		.0;
+		let root = besl::lex(&builtins, shader).expect("generated program should link");
+		let main = root.get_main().expect("generated program should contain main");
+		resource_management::shader::graph::dependency_order(&root, &main)
+			.iter()
+			.any(|node| root.name(*node) == Some(binding))
+	};
+	for binding in ["subsurface_diffuse", "subsurface_shape", "subsurface_albedo"] {
+		assert!(reaches(true, binding), "a skin material should write `{binding}`");
+		assert!(
+			!reaches(false, binding),
+			"`{binding}` was written without subsurface scattering"
+		);
+	}
+	// The thickness weights the far side's light by the profile's transmittance.
+	assert!(reaches(true, "burley_transmittance"));
+}
+
+/// Verifies the generated material evaluation program lowers to the running platform's shader language.
+///
+/// Linking only proves the BESL is well formed. The generated program reaches the GPU through a platform
+/// backend, and defects that BESL accepts — an array local the backend must place in C position, or a local
+/// that shadows a binding of the same name — surface only when the platform compiler runs.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[compio::test]
+pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	use resource_management::shader::ShaderGenerationSettings;
+	use resource_management::shader::besl::backends::platform::{PlatformShaderCompiler, PlatformToolchain};
+
+	// The textured graph reaches every optional reconstruction: texture coordinates, the tangent frame, and samples.
+	// The world-mapped graph samples at computed coordinates. The dynamic graph reads the parameter buffer at every
+	// value width.
+	for (source, parameters) in [
+		(TEXTURED_GRAPH, textured_parameters()),
+		(WORLD_MAPPED_GRAPH, textured_parameters()),
+		(BACKDROP_GRAPH, textured_parameters()),
+		(TRANSLUCENT_GRAPH, textured_parameters()),
+		(SKIN_GRAPH, textured_parameters()),
+		(DYNAMIC_GRAPH, dynamic_parameters()),
+	] {
+		let graph = graph(source);
+		// Subsurface scattering is left out by default; build it in so its writes reach the platform compiler too.
+		let shader = material_generator_with(VisibilityFeatures {
+			subsurface: true,
+			..Default::default()
+		})
+		.generate(&graph, &parameters, &modules)
+		.expect("test graph should generate")
+		.expect("the pipelines mode builds an evaluation shader")
+		.0;
+		let mut root = besl::lex(&builtins, shader).expect("generated program should link");
+
+		let settings = ShaderGenerationSettings::compute(utils::Extent::line(128)).name("material_evaluation".to_string());
+
+		PlatformShaderCompiler::new()
+			.generate(&PlatformToolchain::new(), &settings, &mut root)
+			.await
+			.expect("generated material evaluation program should compile for the platform shader language");
+	}
+}
+
+/// Builds an uber generator's arms for the textured graph at two static tints, which declare the same static parameter
+/// in two arms, the dynamic graph, and the translucent graph, and runs `check` on each variant's program.
+pub(super) fn with_uber_programs(check: impl Fn(UberVariant, Node<'_>)) {
+	let modules = embedded_modules();
+	let generator = material_generator_with(VisibilityFeatures {
+		material_evaluation: MaterialEvaluationMode::Uber,
+		subsurface: true,
+		..Default::default()
+	});
+	let (textured, dynamic, translucent) = (graph(TEXTURED_GRAPH), graph(DYNAMIC_GRAPH), graph(TRANSLUCENT_GRAPH));
+	let (textured_parameters, dynamic_parameters) = (textured_parameters(), dynamic_parameters());
+	let tints = [vec![vec![1.0, 0.5, 0.25, 1.0]], vec![vec![-0.5, 0.0, 2.0, 0.5]]];
+	let roughness = [vec![0.75]];
+	let opaque = UberVariant::new(false, false);
+	let keys = [
+		uber_arm_key(1, tints[0].concat(), opaque).to_string(),
+		uber_arm_key(1, tints[1].concat(), opaque).to_string(),
+		uber_arm_key(2, roughness.concat(), opaque).to_string(),
+		uber_arm_key(3, tints[0].concat(), UberVariant::new(false, true)).to_string(),
+	];
+	let material = |graph, parameters, static_values| AssembledMaterial {
+		graph,
+		parameters,
+		identity: 0,
+		static_values,
+		alpha_mode: resource_management::types::AlphaMode::Opaque,
+	};
+	let materials = [
+		material(&textured, &textured_parameters, &tints[0]),
+		material(&textured, &textured_parameters, &tints[1]),
+		material(&dynamic, &dynamic_parameters, &roughness),
+		material(&translucent, &textured_parameters, &tints[0]),
+	];
+	let arms = [
+		AssembledArm {
+			key: &keys[0],
+			material: &materials[0],
+		},
+		AssembledArm {
+			key: &keys[1],
+			material: &materials[1],
+		},
+		AssembledArm {
+			key: &keys[2],
+			material: &materials[2],
+		},
+		AssembledArm {
+			key: &keys[3],
+			material: &materials[3],
+		},
+	];
+	for variant in UberVariant::ALL {
+		// A variant's shader holds the arms of its kind: the translucent arm, or the others.
+		let arms = if variant.translucent { &arms[3..] } else { &arms[..3] };
+		// A fresh development store holds no material yet, so its first bake assembles shaders without arms.
+		for arms in [arms, &[]] {
+			check(
+				variant,
+				generator
+					.uber_program(variant, arms, &modules)
+					.expect("the test arms should generate an uber program"),
+			);
+		}
+	}
+}
+
+/// Verifies an uber material evaluation program links for every variant, with arms that declare the same static
+/// parameter.
+#[test]
+pub(super) fn uber_material_evaluation_produces_valid_besl() {
+	let builtins = besl::Builtins::new();
+	with_uber_programs(|variant, program| {
+		besl::lex(&builtins, program).unwrap_or_else(|error| panic!("the uber program should link ({variant:?}): {error:?}"));
+	});
+}
+
+/// Verifies an uber material evaluation program lowers to the running platform's shader language and compiles there.
+#[cfg(target_os = "macos")]
+#[compio::test]
+pub(super) async fn uber_material_evaluation_lowers_to_the_platform_shader_language() {
+	let builtins = besl::Builtins::new();
+	use resource_management::shader::ShaderGenerationSettings;
+	use resource_management::shader::besl::backends::platform::{PlatformShaderCompiler, PlatformToolchain};
+
+	let programs = std::cell::RefCell::new(Vec::new());
+	with_uber_programs(|variant, program| {
+		programs
+			.borrow_mut()
+			.push((variant, besl::lex(&builtins, program).expect("the uber program should link")));
+	});
+	for (variant, mut root) in programs.into_inner() {
+		let settings = ShaderGenerationSettings::compute(utils::Extent::square(8)).name("uber_material_evaluation".to_string());
+		PlatformShaderCompiler::new()
+			.generate(&PlatformToolchain::new(), &settings, &mut root)
+			.await
+			.unwrap_or_else(|error| {
+				panic!("the uber program should compile for the platform shader language ({variant:?}): {error}")
+			});
+	}
+}
+
+/// A masked graph whose `opacity` multiplies a separate opacity texture by a static and a dynamic parameter, the way a
+/// foliage material reads its `_Opacity` map.
+pub(super) const MASKED_GRAPH: &str = r#"{
+	nodes: [
+		{ name: "albedo", node: "image", texture: "base_color", type: "vector3" },
+		{ name: "uv", node: "texcoord" },
+		{ name: "tiled", node: "multiply", in1: "uv", in2: 2.0 },
+		{ name: "time", node: "time" },
+		{ name: "scrolled", node: "add", in1: "tiled", in2: "time" },
+		{ name: "mask", node: "image", texture: "opacity", type: "float", texcoord: "scrolled" },
+		{ name: "strength", node: "parameter", parameter: "strength", type: "float" },
+		{ name: "fade", node: "parameter", parameter: "fade", type: "float" },
+		{ name: "scaled", node: "multiply", in1: "mask", in2: "strength" },
+		{ name: "faded", node: "multiply", in1: "scaled", in2: "fade" },
+		{ name: "surface", node: "surface", base_color: "albedo", opacity: "faded" },
+	],
+}"#;
+
+/// The parameters [`MASKED_GRAPH`] reads, in binding order.
+pub(super) fn masked_parameters() -> Vec<MaterialParameter> {
+	vec![
+		parameter("base_color", ParameterKind::Texture),
+		parameter("opacity", ParameterKind::Texture),
+		parameter("strength", ParameterKind::Value(bemx::Type::Float)),
+		parameter("fade", ParameterKind::Dynamic(bemx::Type::Float)),
+	]
+}
+
+/// Verifies both coverage shaders link with an arm that samples a separate opacity texture at tiled coordinates
+/// scrolled by the time and reads static and dynamic parameters, beside an arm whose graph leaves `opacity` out, and
+/// without arms.
+#[test]
+pub(super) fn coverage_shaders_produce_valid_besl() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	let generator = material_generator();
+	let (masked, plain) = (graph(MASKED_GRAPH), graph(DYNAMIC_GRAPH));
+	let (masked_parameters, plain_parameters) = (masked_parameters(), dynamic_parameters());
+	let static_values = [vec![vec![0.5]], vec![vec![0.75]]];
+	let keys = [
+		coverage_arm_key(1, static_values[0].concat()).to_string(),
+		coverage_arm_key(2, static_values[1].concat()).to_string(),
+	];
+	let material = |graph, parameters, static_values| AssembledMaterial {
+		graph,
+		parameters,
+		identity: 0,
+		static_values,
+		alpha_mode: resource_management::types::AlphaMode::Mask(0.5),
+	};
+	let materials = [
+		material(&masked, &masked_parameters, &static_values[0]),
+		material(&plain, &plain_parameters, &static_values[1]),
+	];
+	let arms = [
+		AssembledArm {
+			key: &keys[0],
+			material: &materials[0],
+		},
+		AssembledArm {
+			key: &keys[1],
+			material: &materials[1],
+		},
+	];
+	for arms in [&arms[..], &[]] {
+		for pass in [CoveragePass::Visibility, CoveragePass::Depth] {
+			let program = generator
+				.coverage_program(pass, arms, &modules)
+				.expect("the test arms should generate a coverage program");
+			besl::lex(&builtins, program)
+				.unwrap_or_else(|error| panic!("the {pass:?} coverage program should link: {error:?}"));
+		}
+	}
+}
+
+/// Verifies the masked cutoff keeps exactly the fragments whose opacity reaches the cutoff at the fixed threshold, at
+/// any opacity change across a pixel, and ramps over that change against a noise threshold.
+#[test]
+pub(super) fn masked_coverage_ramps_over_one_pixel_around_the_cutoff_in_the_besl_vm() {
+	let results = run_helper_test(
+		r#"
+		covered: fn (opacity: f32, cutoff: f32, opacity_width: f32, threshold: f32) -> f32 {
+			if (masked_coverage(opacity, cutoff, opacity_width, threshold)) {
+				return 1.0;
+			}
+			return 0.0;
+		}
+
+		main: fn () -> void {
+			results.below = covered(0.49, 0.5, 0.2, 0.5);
+			results.at = covered(0.5, 0.5, 0.2, 0.5);
+			results.flat_below = covered(0.4999, 0.5, 0.0, 0.5);
+			results.flat_at = covered(0.5, 0.5, 0.0, 0.5);
+			// A quarter of the pixel's change above the cutoff puts the fragment at 0.75 on the ramp.
+			results.ramp_low_noise = covered(0.55, 0.5, 0.2, 0.7);
+			results.ramp_high_noise = covered(0.55, 0.5, 0.2, 0.8);
+			// Past the ramp, any noise keeps or drops the fragment.
+			results.above_ramp = covered(0.61, 0.5, 0.2, 1.0);
+			results.below_ramp = covered(0.39, 0.5, 0.2, 0.0);
+		}
+		"#,
+		&mut [],
+		&[],
+		members(
+			"f32",
+			&[
+				"below",
+				"at",
+				"flat_below",
+				"flat_at",
+				"ramp_low_noise",
+				"ramp_high_noise",
+				"above_ramp",
+				"below_ramp",
+			],
+		),
+	);
+	for (name, kept) in [
+		("below", 0.0),
+		("at", 1.0),
+		("flat_below", 0.0),
+		("flat_at", 1.0),
+		("ramp_low_noise", 1.0),
+		("ramp_high_noise", 0.0),
+		("above_ramp", 1.0),
+		("below_ramp", 0.0),
+	] {
+		assert_eq!(read_f32(&results, name), kept, "{name}");
+	}
+}
+
+/// Verifies a masked material whose `opacity` reads what the masked passes lack fails to bake: the normal, because
+/// they carry only the vertex UV, and the scene behind the surface, because they draw before it exists.
+#[test]
+pub(super) fn coverage_shaders_reject_opacity_that_reads_unavailable_values() {
+	let modules = embedded_modules();
+	for (reads, expected) in [
+		(r#"{ name: "read", node: "normal" }"#, "Normal"),
+		(
+			r#"{ name: "uv", node: "texcoord" }, { name: "read", node: "scenecolor", texcoord: "uv" }"#,
+			"scene behind the surface",
+		),
+	] {
+		let graph = graph(&format!(
+			r#"{{ nodes: [
+				{reads},
+				{{ name: "first", node: "extract", in: "read", index: 0 }},
+				{{ name: "surface", node: "surface", opacity: "first" }},
+			] }}"#
+		));
+		let material = AssembledMaterial {
+			graph: &graph,
+			parameters: &[],
+			identity: 0,
+			static_values: &[],
+			alpha_mode: resource_management::types::AlphaMode::Mask(0.5),
+		};
+		let arms = [AssembledArm {
+			key: "1",
+			material: &material,
+		}];
+
+		let Err(error) = material_generator().coverage_program(CoveragePass::Depth, &arms, &modules) else {
+			panic!("a masked opacity that reads {reads} should fail to generate");
+		};
+		assert!(error.contains(expected), "{error}");
+	}
+}
+
+/// Verifies `sceneposition` rebuilds the world position of the backdrop from its linear depth through the screen view
+/// constants and the camera's inverse view, at the screen's middle and off it, and at a wide aspect ratio.
+#[test]
+pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
+	let executable = compile_with(
+		r#"
+		main: fn (input: StageInput, material_evaluation: MaterialEvaluation, scene: Scene) -> void {
+			results.centre = backdrop_position(material_evaluation, scene.views.views[0].inverse_view, vec2f(0.5, 0.5));
+			results.corner = backdrop_position(material_evaluation, scene.views.views[0].inverse_view, vec2f(0.75, 0.25));
+		}
+		"#,
+		vec![
+			parse_besl_function(BACKDROP_POSITION_SOURCE),
+			results_binding(members("vec3f", &["centre", "corner"]), 0),
+		],
+	);
+	// A vertical field of view of 90 degrees reaches one unit up per unit of depth, and an aspect ratio of two twice as
+	// far across, so the projection's scales are 0.5 and 1. These are the constants `screen_view_data` builds from them
+	// for a 4 by 2 pixel pyramid. The camera stands ten units along x.
+	let mut screen_view = executable.buffer("half_resolution_view");
+	screen_view.write("pixel_to_ray_mul", Value::Vec2F([1.0, -1.0])).unwrap();
+	screen_view.write("pixel_to_ray_add", Value::Vec2F([-1.5, 0.5])).unwrap();
+	screen_view.write("view_z_sign", Value::F32(1.0)).unwrap();
+	let mut views = executable.buffer("views");
+	views
+		.write(
+			Place::from(0).member("inverse_view"),
+			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]),
+		)
+		.unwrap();
+	let mut depth = Texture::from_texels(2, 2, &[[4.0, 0.0, 0.0, 1.0]; 4]);
+	let mut results = executable.buffer("results");
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("views", &mut views);
+	descriptors.bind_buffer("half_resolution_view", &mut screen_view);
+	descriptors.bind_texture("backdrop_depth", &mut depth);
+	descriptors.bind_buffer("results", &mut results);
+	run_at(&executable, &mut descriptors, [0, 0]);
+
+	for (name, expected) in [("centre", [10.0, 0.0, 4.0]), ("corner", [14.0, 2.0, 4.0])] {
+		let Value::Vec3F(actual) = results.read(name).expect("backdrop position") else {
+			panic!("Unexpected backdrop position type.");
+		};
+		assert!(
+			actual
+				.iter()
+				.zip(expected)
+				.all(|(actual, expected)| (actual - expected).abs() < 0.001),
+			"Expected the {name} backdrop at {expected:?}, found {actual:?}. The most likely cause is a view ray built from the wrong field of view or screen axis."
+		);
+	}
+}
+
+/// Verifies only masked materials take arms in the coverage shaders, under the same key in both.
+#[test]
+pub(super) fn coverage_shaders_keep_only_masked_materials() {
+	use resource_management::{resource::storage_backend::QueryPredicate, types::AlphaMode};
+
+	let generator = material_generator();
+	let graph = graph(MASKED_GRAPH);
+	let parameters = masked_parameters();
+	let static_values = [vec![0.5]];
+	let material = |alpha_mode| AssembledMaterial {
+		graph: &graph,
+		parameters: &parameters,
+		identity: 3,
+		static_values: &static_values,
+		alpha_mode,
+	};
+	let key = |id, alpha_mode| {
+		generator
+			.assembled_key(id, &material(alpha_mode))
+			.expect("a coverage shader ID")
+	};
+
+	for id in COVERAGE_SHADERS {
+		assert_eq!(key(id, AlphaMode::Mask(0.25)), Some(coverage_arm_key(3, [0.5])));
+		assert_eq!(key(id, AlphaMode::Opaque), None);
+		assert_eq!(key(id, AlphaMode::Blend), None);
+	}
+
+	// The bake reads only the variants the query matches, so every alpha mode a shader keeps must pass its query, and a
+	// coverage shader's query must leave opaque variants out of its inputs.
+	let queried = |id: &str, alpha_mode: AlphaMode| {
+		let query = generator
+			.assembled_query(id, Query::new("Variant"))
+			.expect("an assembled shader ID");
+		let mode = Query::new("Variant").eq("alpha_mode", alpha_mode.query_value());
+		query.predicates.iter().all(|predicate| match predicate {
+			QueryPredicate::Eq { property, .. } => property != "alpha_mode" || mode.predicates.contains(predicate),
+		})
+	};
+	for id in UBER_MATERIAL_SHADERS.into_iter().chain(COVERAGE_SHADERS) {
+		for alpha_mode in [AlphaMode::Opaque, AlphaMode::Mask(0.25), AlphaMode::Blend] {
+			if key(id, alpha_mode).is_some() {
+				assert!(
+					queried(id, alpha_mode),
+					"{id} keeps {alpha_mode:?} variants its query leaves out"
+				);
+			}
+		}
+	}
+	for id in COVERAGE_SHADERS {
+		assert!(!queried(id, AlphaMode::Opaque), "{id} queries opaque variants");
+	}
+}
+
+/// Builds the baking generator for a project that builds surfel GI in, which generates hit shaders.
+pub(super) fn hit_generator() -> VisibilityShaderGenerator {
+	material_generator_with(VisibilityFeatures {
+		surfel_gi: true,
+		..Default::default()
+	})
+}
+
+/// A project that leaves surfel GI out traces no rays, so its materials get no hit shaders.
+#[test]
+pub(super) fn materials_get_hit_shaders_only_with_surfel_gi() {
+	let modules = embedded_modules();
+	let graph = graph(TEXTURED_GRAPH);
+	let parameters = textured_parameters();
+	let without = material_generator_with(VisibilityFeatures {
+		surfel_gi: false,
+		..Default::default()
+	});
+
+	assert!(
+		without
+			.generate_hit(&graph, &parameters, &modules)
+			.expect("graph should generate")
+			.is_none()
+	);
+	assert!(
+		hit_generator()
+			.generate_hit(&graph, &parameters, &modules)
+			.expect("graph should generate")
+			.is_some()
+	);
+}
+
+/// Verifies a material's hit shader lowers to a closest hit in the running platform's shader language.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[compio::test]
+pub(super) async fn material_hit_shaders_lower_to_the_platform_shader_language() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	use resource_management::shader::ShaderGenerationSettings;
+	use resource_management::shader::besl::backends::platform::{PlatformShaderCompiler, PlatformToolchain};
+
+	// Textures sampled through ray cones, at the mesh's coordinates and at computed ones, a tangent frame, static and
+	// dynamic parameters, and emission.
+	for (source, parameters) in [
+		(TEXTURED_GRAPH, textured_parameters()),
+		(WORLD_MAPPED_GRAPH, textured_parameters()),
+		(BACKDROP_GRAPH, textured_parameters()),
+		(DYNAMIC_GRAPH, dynamic_parameters()),
+	] {
+		let graph = graph(source);
+		let shader = hit_generator()
+			.generate_hit(&graph, &parameters, &modules)
+			.expect("test graph should generate a hit shader")
+			.expect("a project with surfel GI should build hit shaders");
+		let mut root = besl::lex(&builtins, shader).expect("generated hit program should link");
+
+		let settings = ShaderGenerationSettings::closest_hit().name("material_hit".to_string());
+
+		PlatformShaderCompiler::new()
+			.generate(&PlatformToolchain::new(), &settings, &mut root)
+			.await
+			.expect("generated hit program should compile for the platform shader language");
+	}
+}
+
+/// Verifies cone PCF evaluates its receiver plane at each fetched shadow texel center.
+#[test]
+pub(super) fn cone_shadow_receiver_plane_depth_gradient_executes_in_the_besl_vm() {
+	let results = run_helper_test(
+		r#"
+		main: fn () -> void {
+			let identity: mat4f = mat4f(
+				vec4f(1.0, 0.0, 0.0, 0.0),
+				vec4f(0.0, 1.0, 0.0, 0.0),
+				vec4f(0.0, 0.0, 1.0, 0.0),
+				vec4f(0.0, 0.0, 0.0, 1.0)
+			);
+			let surface_light_clip_position: vec4f = vec4f(0.1, 0.0 - 0.2, 0.5, 1.0);
+			let surface_light_ndc_position: vec3f = vec3f(0.1, 0.0 - 0.2, 0.5);
+			let receiver_plane_depth_gradient: vec2f = shadow_receiver_plane_depth_gradient(
+				identity,
+				surface_light_clip_position,
+				surface_light_ndc_position,
+				vec3f(0.2, 0.0, 0.3),
+				vec3f(0.0, 0.0 - 0.4, 0.0 - 0.2)
+			);
+			results.gradient = receiver_plane_depth_gradient;
+			results.corrected_depth = 0.5 + dot(
+				receiver_plane_depth_gradient,
+				vec2f(0.6, 0.8) - vec2f(0.55, 0.6)
+			);
+			results.degenerate = shadow_receiver_plane_depth_gradient(
+				identity,
+				surface_light_clip_position,
+				surface_light_ndc_position,
+				vec3f(0.0, 0.0, 0.0),
+				vec3f(0.0, 0.0, 0.0)
+			);
+		}
+		"#,
+		&mut [],
+		&[SHADOW_RECEIVER_PLANE_SOURCE],
+		vec![
+			Node::member("gradient", "vec2f"),
+			Node::member("corrected_depth", "f32"),
+			Node::member("degenerate", "vec2f"),
+		],
+	);
+
+	let Value::Vec2F(gradient) = results.read("gradient").expect("receiver-plane gradient") else {
+		panic!("Unexpected receiver-plane gradient type.");
+	};
+	assert!(
+		(gradient[0] - 3.0).abs() <= 0.00001 && (gradient[1] + 1.0).abs() <= 0.00001,
+		"Unexpected cone receiver-plane gradient: {gradient:?}. The most likely cause is incorrect projected-depth derivative math."
+	);
+	let corrected_depth = read_f32(&results, "corrected_depth");
+	assert!(
+		(corrected_depth - 0.45).abs() <= 0.00001,
+		"Unexpected cone receiver depth at a shadow texel center: {corrected_depth}. The most likely cause is incorrect receiver-plane tap correction."
+	);
+	assert_eq!(
+		results.read("degenerate").expect("degenerate receiver-plane gradient"),
+		Value::Vec2F([0.0, 0.0]),
+		"A degenerate shadow projection must retain the base depth bias."
+	);
+}

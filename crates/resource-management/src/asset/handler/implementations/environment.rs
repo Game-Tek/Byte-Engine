@@ -54,8 +54,7 @@ impl AssetHandler for EnvironmentMapAssetHandler {
 
 		context
 			.image_processor()
-			.ibl()
-			.generate_and_store(context, url, extent, decoded.data())
+			.generate_and_store_ibl(context, url, extent, decoded.data())
 			.await
 	}
 }

@@ -107,6 +107,27 @@ struct CursorCapture {
 }
 
 impl CursorCapture {
+	/// Makes `window` capture the cursor while it has focus, or stop capturing it.
+	fn set_capturing(&mut self, window: WindowId, captures: bool) {
+		self.windows.retain(|capturing| *capturing != window);
+		if captures {
+			self.windows.push(window);
+		}
+	}
+
+	/// Returns whether `window` captures the cursor while it has focus.
+	fn captures(&self, window: WindowId) -> bool {
+		self.windows.contains(&window)
+	}
+
+	/// Records the shape `window` shows the free cursor in; the arrow needs no entry.
+	fn set_shape(&mut self, window: WindowId, pointer: Pointer) {
+		self.shapes.retain(|(shaped, _)| *shaped != window);
+		if pointer != Pointer::Default {
+			self.shapes.push((window, pointer));
+		}
+	}
+
 	/// Holds the cursor for `window` at `point`, or moves an existing hold there.
 	fn hold(&mut self, window: WindowId, point: NSPoint) {
 		let from = NSEvent::mouseLocation();
@@ -764,7 +785,7 @@ impl App {
 
 		// A background window never takes focus, so it would never hold the cursor anyway.
 		if features.contains(Features::CAPTURE_CURSOR) && !features.contains(Features::BACKGROUND) {
-			self.cursor.windows.push(id);
+			self.cursor.set_capturing(id, true);
 		}
 
 		self.windows.push(Window {
@@ -970,7 +991,7 @@ impl App {
 		let target = app
 			.keyWindow()
 			.filter(|window| app.isActive() && !window.isMiniaturized())
-			.filter(|window| self.cursor.windows.contains(&window_id(window)))
+			.filter(|window| self.cursor.captures(window_id(window)))
 			.and_then(|window| Some((window_id(&window), content_center(&window)?)));
 
 		match (self.cursor.held, target) {
@@ -1009,11 +1030,7 @@ impl App {
 		if self.window(id).is_none() {
 			return;
 		}
-		let windows = &mut self.cursor.windows;
-		windows.retain(|capturing| *capturing != id);
-		if captures {
-			windows.push(id);
-		}
+		self.cursor.set_capturing(id, captures);
 		if !captures && self.cursor.holds(id) {
 			self.cursor.release();
 		}
@@ -1029,11 +1046,7 @@ impl App {
 			&& window
 				.contentView()
 				.is_some_and(|view| contains(view.frame(), window.mouseLocationOutsideOfEventStream()));
-		let shapes = &mut self.cursor.shapes;
-		shapes.retain(|(shaped, _)| *shaped != id);
-		if pointer != Pointer::Default {
-			shapes.push((id, pointer));
-		}
+		self.cursor.set_shape(id, pointer);
 		if hovered && !self.cursor.holds(id) {
 			system_cursor(pointer).set();
 		}

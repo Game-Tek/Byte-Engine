@@ -457,7 +457,7 @@ impl<'a> BakeContext<'a> {
 	/// itself.
 	fn dependency_origin(&self) -> crate::asset::manager::BakeOrigin<'a> {
 		crate::asset::manager::BakeOrigin::Dependency {
-			memory: self.allocator.lease().cloned(),
+			memory: self.allocator.shared_lease(),
 			ancestors: self.ancestors.to_vec(),
 		}
 	}
@@ -865,6 +865,11 @@ impl<'a> BakeContext<'a> {
 		if interceptor.wants(&name) {
 			interceptor.receive(name, produce());
 		}
+	}
+
+	/// Links `program` against the manager's BESL built-ins without lowering it, for bakes that run it in the VM.
+	pub(crate) fn lex(&self, program: besl::parser::Node<'_>) -> Result<besl::Program<'a>, besl::CompilationError> {
+		besl::lex(&self.asset_manager.besl_builtins, program)
 	}
 
 	/// Links and lowers `program` without compiling it, for shaders whose resource ID hashes their lowered source.

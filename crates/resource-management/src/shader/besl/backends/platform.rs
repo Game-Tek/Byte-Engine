@@ -213,6 +213,18 @@ impl Default for PlatformToolchain {
 }
 
 impl PlatformToolchain {
+	/// Compiles the GLSL `source` of the shader `name` to SPIR-V with this toolchain's shaderc compiler.
+	#[cfg(target_os = "linux")]
+	fn compile_glsl(&self, source: &str, name: &str) -> Result<Box<[u8]>, String> {
+		self.spirv.compile(source, name)
+	}
+
+	/// Compiles the MSL `source` of the shader `name` to a Metal library with this toolchain's Metal compiler.
+	#[cfg(target_vendor = "apple")]
+	async fn compile_msl(&self, source: &str, name: &str) -> Result<Box<[u8]>, String> {
+		self.metal.compile(source, name).await
+	}
+
 	/// Creates a toolchain for the current platform. It queries the compiler only when first asked to.
 	pub fn new() -> Self {
 		Self {
@@ -272,9 +284,9 @@ impl LoweredPlatformShader {
 		let binary = match PlatformShaderLanguage::current_platform() {
 			// shaderc compiles on the calling thread with the toolchain's compiler, which a blocking worker can't borrow.
 			#[cfg(target_os = "linux")]
-			PlatformShaderLanguage::Glsl => toolchain.spirv.compile(&self.source, &self.name)?,
+			PlatformShaderLanguage::Glsl => toolchain.compile_glsl(&self.source, &self.name)?,
 			#[cfg(target_vendor = "apple")]
-			PlatformShaderLanguage::Msl => toolchain.metal.compile(&self.source, &self.name).await?,
+			PlatformShaderLanguage::Msl => toolchain.compile_msl(&self.source, &self.name).await?,
 			#[cfg(target_os = "windows")]
 			PlatformShaderLanguage::Hlsl => {
 				let _ = toolchain;

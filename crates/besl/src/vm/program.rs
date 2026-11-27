@@ -306,3 +306,54 @@ impl ExecutableProgram {
 		})
 	}
 }
+
+impl ExecutableProgram {
+	/// Fails unless this program can start a ray tracing pipeline: a closest-hit shader can't.
+	pub(super) fn check_ray_generation(&self) -> Result<(), VmError> {
+		if self.closest_hit_payload.is_some() {
+			return Err(VmError::NotARayGenerationShader);
+		}
+		Ok(())
+	}
+
+	/// Fails unless this program can be hit group `hit_group`'s closest hit under `ray_generation`: a closest-hit
+	/// shader that traces no rays and, when `ray_generation` invokes hits, receives the payload it passes.
+	pub(super) fn check_closest_hit(&self, hit_group: usize, ray_generation: &ExecutableProgram) -> Result<(), VmError> {
+		let Some(payload) = &self.closest_hit_payload else {
+			return Err(VmError::NotAClosestHitShader { hit_group });
+		};
+		let traces_rays = self
+			.functions
+			.iter()
+			.flat_map(|function| &function.instructions)
+			.any(|instruction| matches!(instruction, Instruction::RayTracing(_)));
+		if traces_rays {
+			return Err(VmError::RayTracingInClosestHit { hit_group });
+		}
+		if let Some(expected) = &ray_generation.invoke_payload
+			&& expected != payload
+		{
+			return Err(VmError::PayloadMismatch {
+				hit_group,
+				expected: expected.name().to_string(),
+				found: payload.name().to_string(),
+			});
+		}
+		Ok(())
+	}
+
+	/// Adds the slot of every descriptor this program declares to `slots`, or fails when a name already sits at another
+	/// slot, because the programs of one pipeline read one set of bound resources.
+	pub(super) fn place_descriptors_in(&self, slots: &mut HashMap<String, ResourceSlot>) -> Result<(), VmError> {
+		for (name, slot) in &self.descriptor_slots {
+			match slots.get(name) {
+				Some(placed) if placed != slot => return Err(VmError::ConflictingDescriptorSlots { name: name.clone() }),
+				Some(_) => {}
+				None => {
+					slots.insert(name.clone(), *slot);
+				}
+			}
+		}
+		Ok(())
+	}
+}

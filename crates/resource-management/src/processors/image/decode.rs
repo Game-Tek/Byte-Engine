@@ -252,6 +252,11 @@ struct DecodedExr<'a> {
 }
 
 impl<'a> DecodedExr<'a> {
+	/// Returns the extent of the decoded layer, or `None` when a block was missing or malformed.
+	fn valid_extent(&self) -> Option<Extent> {
+		self.extent.filter(|_| self.valid)
+	}
+
 	/// Allocates the half-float RGBA surface required by the decoded EXR layer, reserving at least `capacity` bytes.
 	fn new(
 		resolution: exr::prelude::Vec2<usize>,
@@ -351,10 +356,7 @@ fn decode_exr_in<'a>(
 		.from_buffered(Cursor::new(encoded))
 		.map_err(|_| ImageDecodeError::InvalidData)?;
 	let decoded = image.layer_data.channel_data.pixels;
-	let extent = decoded
-		.extent
-		.filter(|_| decoded.valid)
-		.ok_or(ImageDecodeError::InvalidData)?;
+	let extent = decoded.valid_extent().ok_or(ImageDecodeError::InvalidData)?;
 
 	if extent.width() == 0 || extent.height() == 0 {
 		return Err(ImageDecodeError::ZeroDimensions);

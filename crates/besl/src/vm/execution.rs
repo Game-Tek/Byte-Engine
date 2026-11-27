@@ -971,45 +971,17 @@ impl ExecutableProgram {
 			MeshOutputInstruction::VertexPosition { index, position } => {
 				let index = expect_u32(register_ref(registers, *index)?)? as usize;
 				let position = expect_vec4f(register_ref(registers, *position)?)?;
-				let outputs = descriptors.mesh_outputs_mut()?;
-				let count = outputs.vertex_positions.len();
-				let destination = outputs
-					.vertex_positions
-					.get_mut(index)
-					.ok_or(VmError::MeshOutputIndexOutOfBounds {
-						kind: "vertex",
-						index,
-						count,
-					})?;
-				*destination = position;
+				descriptors.mesh_outputs_mut()?.write_vertex_position(index, position)?;
 			}
 			MeshOutputInstruction::Triangle { index, triangle } => {
 				let index = expect_u32(register_ref(registers, *index)?)? as usize;
 				let triangle = expect_vec3u(register_ref(registers, *triangle)?)?;
-				let outputs = descriptors.mesh_outputs_mut()?;
-				let count = outputs.triangles.len();
-				let destination = outputs.triangles.get_mut(index).ok_or(VmError::MeshOutputIndexOutOfBounds {
-					kind: "primitive",
-					index,
-					count,
-				})?;
-				*destination = triangle;
+				descriptors.mesh_outputs_mut()?.write_triangle(index, triangle)?;
 			}
 			MeshOutputInstruction::PrimitiveRenderTargetArrayIndex { index, array_index } => {
 				let index = expect_u32(register_ref(registers, *index)?)? as usize;
 				let array_index = expect_u32(register_ref(registers, *array_index)?)?;
-				let outputs = descriptors.mesh_outputs_mut()?;
-				let count = outputs.render_target_array_indices.len();
-				let destination =
-					outputs
-						.render_target_array_indices
-						.get_mut(index)
-						.ok_or(VmError::MeshOutputIndexOutOfBounds {
-							kind: "primitive",
-							index,
-							count,
-						})?;
-				*destination = array_index;
+				descriptors.mesh_outputs_mut()?.write_render_target_array_index(index, array_index)?;
 			}
 		}
 		Ok(())

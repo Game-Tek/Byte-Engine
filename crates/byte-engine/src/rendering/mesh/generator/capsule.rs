@@ -186,12 +186,6 @@ impl MeshGenerator for CapsuleMeshGenerator {
 	}
 }
 
-impl From<CapsuleMeshGenerator> for Box<dyn MeshGenerator> {
-	fn from(value: CapsuleMeshGenerator) -> Self {
-		Box::new(value)
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use maths_rs::{Vec3f, length};

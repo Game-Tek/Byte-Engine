@@ -167,9 +167,16 @@ impl ImageProcessor {
 		Self { mips, ibl }
 	}
 
-	/// Returns the generator that bakes environment lighting from a decoded linear `RGBA16F` image.
-	pub fn ibl(&self) -> &IBLGenerator {
-		&self.ibl
+	/// Bakes the environment lighting of the decoded linear `RGBA16F` image `rgba16f` and stores it as `url`; see
+	/// [`IBLGenerator::generate_and_store`].
+	pub async fn generate_and_store_ibl(
+		&self,
+		context: crate::BakeContext<'_>,
+		url: ResourceId<'_>,
+		extent: Extent,
+		rgba16f: &[u8],
+	) -> Result<crate::asset::handler::PrimaryStored, LoadErrors> {
+		self.ibl.generate_and_store(context, url, extent, rgba16f).await
 	}
 
 	/// Processes decoded pixels into a stored image, using `allocator` for transient and output buffers.

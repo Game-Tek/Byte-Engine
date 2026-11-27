@@ -112,11 +112,7 @@ impl BakeTracker {
 		if let Some(reporter) = &self.reporter {
 			let started = Instant::now();
 			let mut tracked = self.tracked.lock();
-			run.number = tracked.next_run;
-			tracked.next_run += 1;
-			tracked
-				.baking
-				.push((run.number, id.to_string(), requested_by.to_vec(), started));
+			run.number = tracked.start(id, requested_by, started);
 			tracked.report(reporter.as_ref(), started);
 		}
 		run
@@ -127,29 +123,45 @@ impl BakeTracker {
 		let Some(reporter) = &self.reporter else { return };
 		let now = Instant::now();
 		let mut tracked = self.tracked.lock();
-		let Some(index) = tracked.baking.iter().position(|(run, ..)| *run == number) else {
-			return;
+		if tracked.end(number, succeeded, now) {
+			tracked.report(reporter.as_ref(), now);
+		}
+	}
+}
+
+impl Tracked {
+	/// Records that the bake of `id` started at `started` at the request of `requested_by`, and returns its run number.
+	fn start(&mut self, id: &str, requested_by: &[String], started: Instant) -> u64 {
+		let number = self.next_run;
+		self.next_run += 1;
+		self.baking.push((number, id.to_string(), requested_by.to_vec(), started));
+		number
+	}
+
+	/// Moves run `number` from the running bakes to the finished ones, newest first and at most [`FINISHED_KEPT`] of
+	/// them, and returns whether the run was running.
+	fn end(&mut self, number: u64, succeeded: bool, now: Instant) -> bool {
+		let Some(index) = self.baking.iter().position(|(run, ..)| *run == number) else {
+			return false;
 		};
-		let (_, id, requested_by, started) = tracked.baking.remove(index);
+		let (_, id, requested_by, started) = self.baking.remove(index);
 		if succeeded {
-			tracked.baked += 1;
+			self.baked += 1;
 		} else {
-			tracked.failed += 1;
+			self.failed += 1;
 		}
-		if tracked.finished.len() == FINISHED_KEPT {
-			tracked.finished.pop_back();
+		if self.finished.len() == FINISHED_KEPT {
+			self.finished.pop_back();
 		}
-		tracked.finished.push_front(FinishedBake {
+		self.finished.push_front(FinishedBake {
 			id,
 			requested_by,
 			ok: succeeded,
 			duration_ms: milliseconds(now - started),
 		});
-		tracked.report(reporter.as_ref(), now);
+		true
 	}
-}
 
-impl Tracked {
 	/// Builds the state as of `now` and hands it to `reporter`. The caller holds the lock, so reports keep their order.
 	fn report(&mut self, reporter: &dyn BakeReporter, now: Instant) {
 		let mut state = std::mem::take(&mut self.state);

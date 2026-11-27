@@ -116,14 +116,7 @@ pub fn read(document: &Json) -> Result<Graph, ParseError> {
 		reader.resolve(position)?;
 	}
 
-	let State::Read(surface_id) = reader.ids[surface] else {
-		unreachable!("Every entry was resolved above.");
-	};
-
-	reader.builder.finish(surface_id).map_err(|error| ParseError::Graph {
-		node: entries[surface].0.to_string(),
-		error,
-	})
+	reader.finish(surface)
 }
 
 /// The type each node of `document`, the JSON of a `.bemx` file, produces, in the order the file lists them, as an
@@ -136,7 +129,7 @@ pub fn types(document: &Json) -> Vec<Option<Type>> {
 	};
 	let mut reader = Reader::new(&entries, &positions);
 	(0..entries.len())
-		.map(|position| reader.resolve(position).ok().and_then(|id| reader.builder.r#type(id)))
+		.map(|position| reader.type_of(position))
 		.collect()
 }
 
@@ -316,6 +309,23 @@ impl<'d, 'e> Reader<'d, 'e> {
 			ids: vec![State::Unread; entries.len()],
 			builder: GraphBuilder::new(),
 		}
+	}
+
+	/// Returns the type the entry at `position` produces, or `None` when it produces none or doesn't read.
+	fn type_of(&mut self, position: usize) -> Option<Type> {
+		let id = self.resolve(position).ok()?;
+		self.builder.r#type(id)
+	}
+
+	/// Builds the graph whose surface is the entry at `surface`, once every entry has been resolved.
+	fn finish(self, surface: usize) -> Result<Graph, ParseError> {
+		let State::Read(surface_id) = self.ids[surface] else {
+			unreachable!("Every entry is resolved before the graph is built.");
+		};
+		self.builder.finish(surface_id).map_err(|error| ParseError::Graph {
+			node: self.entries[surface].0.to_string(),
+			error,
+		})
 	}
 
 	/// Returns the identifier of the entry at `position`, adding it and everything it reads on first use.

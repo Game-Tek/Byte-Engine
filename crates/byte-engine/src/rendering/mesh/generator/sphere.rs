@@ -199,12 +199,6 @@ impl MeshGenerator for SphereMeshGenerator {
 	}
 }
 
-impl From<SphereMeshGenerator> for Box<dyn MeshGenerator> {
-	fn from(value: SphereMeshGenerator) -> Self {
-		Box::new(value)
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use maths_rs::{Vec3f, length};

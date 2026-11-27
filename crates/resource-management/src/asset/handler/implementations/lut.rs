@@ -216,7 +216,7 @@ async fn bake_through(
 	// The table holds what BESL's own code computes, so a change of that code makes it stale.
 	context.setting(SHADER_CODE_SETTING);
 	let program =
-		besl::lex(&context.asset_manager.besl_builtins, program).map_err(|error| could_not_link(format!("{error:?}.")))?;
+		context.lex(program).map_err(|error| could_not_link(format!("{error:?}.")))?;
 	let program = ExecutableProgram::compile(&program).map_err(|error| could_not_link(format!("{error:?}.")))?;
 
 	let missing = |name: &str| could_not_link(format!("The chain declares no `{name}`."));

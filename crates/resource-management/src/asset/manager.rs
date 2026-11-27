@@ -1305,7 +1305,7 @@ impl<'s> AssetWorkers<'s> {
 	) -> Result<BakeOutcome, LoadMessages> {
 		let provenance = self.manager.read_provenance(id);
 		let origin = || BakeOrigin::Dependency {
-			memory: allocator.lease().cloned(),
+			memory: allocator.shared_lease(),
 			ancestors: ancestors.to_vec(),
 		};
 

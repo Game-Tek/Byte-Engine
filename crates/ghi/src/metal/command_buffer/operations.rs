@@ -461,7 +461,7 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 
 		let render_target_array_length =
 			graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(attachments);
-		let layered = attachments.first().is_some_and(|attachment| attachment.layer_count.is_some());
+		let layered = attachments.first().is_some_and(|attachment| attachment.is_layered());
 		let attachments = attachments
 			.iter()
 			.map(|attachment| {
@@ -474,7 +474,7 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 						surface.array_layers,
 					);
 				}
-				let layer_count = attachment.layer_count.map_or(1, std::num::NonZeroU32::get);
+				let layer_count = attachment.layer_count();
 				assert!(
 					attachment.first_layer + layer_count <= surface.array_layers,
 					"Render-pass attachment layer range is out of bounds. The most likely cause is that layered rendering requested layers the target image does not provide. first_layer={}, requested_layers={layer_count}, available_layers={}",

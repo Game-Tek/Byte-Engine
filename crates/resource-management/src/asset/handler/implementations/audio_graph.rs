@@ -135,6 +135,11 @@ impl Processor {
 }
 
 impl NodeSource {
+	/// Returns whether the node sets `$schema`, which only the output node may.
+	fn declares_schema(&self) -> bool {
+		self.schema.is_some()
+	}
+
 	/// Returns the node's one function, or the cause and fix when it has none, several, or a misplaced `input`.
 	fn function(&self, location: &str) -> Result<Function<'_>, String> {
 		// A processor without an `input` still counts as the node's function, so its own error can name it.
@@ -219,7 +224,7 @@ impl Baker<'_> {
 	/// A node that changes nothing, such as a gain of one or a selector with one input, isn't appended; its input
 	/// stands for it instead, as the engine's authoring functions do.
 	fn node(&mut self, source: &NodeSource, location: &str, path: Path) -> Result<u32, String> {
-		if source.schema.is_some() && location != "the output node" {
+		if source.declares_schema() && location != "the output node" {
 			return Err(format!(
 				"The most likely cause is that {location} sets `$schema`, which only the output node takes. Remove it."
 			));

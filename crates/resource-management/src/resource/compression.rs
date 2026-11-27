@@ -201,7 +201,7 @@ pub(crate) fn decompress_into(payload: &[u8], output: &mut [u8]) -> Result<(), (
 		block.decode_into(output.get_mut(block.decoded.clone()).ok_or(())?)?;
 		decoded_end = block.decoded.end;
 	}
-	if decoded_end != output.len() || !blocks.data.is_empty() {
+	if decoded_end != output.len() || blocks.has_undecoded_bytes() {
 		return Err(());
 	}
 	Ok(())
@@ -284,6 +284,11 @@ struct Blocks<'a> {
 }
 
 impl<'a> Blocks<'a> {
+	/// Returns whether block bytes remain that no block of the table decoded, which a well-formed payload never has.
+	fn has_undecoded_bytes(&self) -> bool {
+		!self.data.is_empty()
+	}
+
 	/// Splits a payload into its block table and block bytes.
 	fn parse(payload: &'a [u8]) -> Result<Self, ()> {
 		let (count, rest) = payload.split_first_chunk::<BLOCK_COUNT_SIZE>().ok_or(())?;

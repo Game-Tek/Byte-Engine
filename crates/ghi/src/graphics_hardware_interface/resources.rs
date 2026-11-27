@@ -273,6 +273,16 @@ impl AttachmentInformation {
 		}
 	}
 
+	/// Returns whether the raster shader selects among a range of the attachment's layers; see [`Self::layers`].
+	pub(crate) const fn is_layered(&self) -> bool {
+		self.layer_count.is_some()
+	}
+
+	/// Returns how many layers the attachment covers from its first layer: the layered range, or one.
+	pub(crate) fn layer_count(&self) -> u32 {
+		self.layer_count.map_or(1, std::num::NonZeroU32::get)
+	}
+
 	/// Returns the pass-wide layer count after checking that all attachments agree.
 	pub(crate) fn render_pass_layer_count(attachments: &[Self]) -> u32 {
 		let layer_count = attachments.first().and_then(|attachment| attachment.layer_count);

@@ -352,7 +352,7 @@ impl NodeGeometry {
 				let a = row * width + column;
 				let (b, c, d) = (a + 1, a + width + 1, a + width);
 				// Sources wind triangles the other way around from their front faces; mesh processing rewinds them.
-				self.surface.indices.extend([a, c, b, a, d, c]);
+				self.surface.push_triangles([a, c, b, a, d, c]);
 			}
 		}
 
@@ -369,13 +369,13 @@ impl NodeGeometry {
 			self.skirt.push_sample(field, space, span.step, column, row, 0.0);
 			self.skirt.push_sample(field, space, span.step, column, row, skirt_depth);
 		}
-		let corners = self.skirt.positions.len() as u32 / 2;
+		let corners = self.skirt.vertex_count() / 2;
 		for corner in 0..corners {
 			// Even vertices lie on the edge and odd ones below it; this pair and the next make a quad that faces outward
 			// once mesh processing rewinds it.
 			let (top, bottom) = (corner * 2, corner * 2 + 1);
 			let next = (corner + 1) % corners * 2;
-			self.skirt.indices.extend([top, next, next + 1, top, next + 1, bottom]);
+			self.skirt.push_triangles([top, next, next + 1, top, next + 1, bottom]);
 		}
 	}
 
@@ -397,6 +397,16 @@ struct GridPrimitive {
 }
 
 impl GridPrimitive {
+	/// Adds the two triangles of one quad, as six vertex indices.
+	fn push_triangles(&mut self, indices: [u32; 6]) {
+		self.indices.extend(indices);
+	}
+
+	/// Returns how many vertices the primitive holds.
+	fn vertex_count(&self) -> u32 {
+		self.positions.len() as u32
+	}
+
 	fn clear(&mut self) {
 		self.positions.clear();
 		self.normals.clear();

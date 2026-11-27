@@ -102,7 +102,7 @@ pub(super) fn pack(
 		maps.len()
 	];
 	for _ in 0..DENSITY_ROUNDS {
-		packer.occupied.reset(resolution, resolution);
+		packer.clear(resolution);
 		let fits = order.iter().all(|&chart| {
 			match packer.place(&maps[chart], extents[chart], &charts[chart].0, corner_locals, density, resolution) {
 				Some(placement) => {
@@ -132,6 +132,11 @@ fn extent(map: &ChartMap) -> [f64; 2] {
 }
 
 impl Packer {
+	/// Empties the square for another packing round of `resolution` texels per side.
+	fn clear(&mut self, resolution: usize) {
+		self.occupied.reset(resolution, resolution);
+	}
+
 	/// Places one chart at `density`, as is or turned, and marks its footprint taken, or returns `None` when it finds no
 	/// position.
 	fn place(

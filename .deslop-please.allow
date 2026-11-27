@@ -78,13 +78,64 @@ field-leak byte_engine::editor::variant::Variant::parameters
 # Impls on type aliases of SlugCurves, which deslop-please does not count as the type's own methods.
 field-leak byte_engine::ui::render_pass::slug::SlugCurves::packed
 
-# Types from resource-management, which that crate's own pass narrows.
+# Resource-management types the engine reads in place: the asset manager's assembled and excluded resources and its image processor,
+# a BEMX lowering's stage, a graph's nodes, and a pose map's rest pose.
 field-leak resource_management::asset::manager::AssetManager::assembled_resources
 field-leak resource_management::asset::manager::AssetManager::excluded
 field-leak resource_management::asset::manager::AssetManager::image_processor
 field-leak resource_management::bemx::besl::Lowering::stage
 field-leak resource_management::bemx::graph::Graph::nodes
 field-leak resource_management::resources::skeleton::SkeletonPoseMap::target_rest_pose
+
+# Parsed read models in resource-management: the MaterialX document the DAG builder walks, the particle schema the kernel generator reads, the
+# lightmap UV surface adjacency the chart and map passes query, a terrain layout's levels, and a stored reference's serialized bytes.
+field-leak resource_management::materialx::document::Document::implementations
+field-leak resource_management::materialx::document::Document::inputs
+field-leak resource_management::materialx::document::Document::node_defs
+field-leak resource_management::materialx::document::Document::node_graphs
+field-leak resource_management::materialx::document::Document::nodes
+field-leak resource_management::materialx::document::Document::outputs
+field-leak resource_management::materialx::document::Document::tokens
+field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::initialize
+field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::lifetime
+field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::render
+field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::update
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::corner_vertices
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::edge_lengths
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::edge_neighbors
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::face_areas
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::face_normals
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::face_regions
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::opposite
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::positions
+field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::regions
+field-leak resource_management::processors::terrain::TerrainLayout::levels
+field-leak resource_management::reference::ReferenceModel::resource
+
+# Builders and converters that lend their graph: material importers add nodes through an imported graph's builder, and MaterialX surface
+# conversion reads the DAG through the recursive converter.
+field-leak resource_management::bemx::import::ImportedGraphBuilder::builder
+field-leak resource_management::materialx::bemx::conversion::Converter::dag
+
+# The Metal backend's shared object state: frames, recordings, and the context read and update queues, descriptor sets, and acceleration
+# structures in place, the same object graph the Metal module cycles are allowed for.
+field-leak ghi::metal::acceleration_structures::AccelerationStructures::bottom_levels
+field-leak ghi::metal::acceleration_structures::AccelerationStructures::top_levels
+field-leak ghi::metal::queue::NativeCommand::tracked_recording
+field-leak ghi::metal::queue::StoredQueue::queue
+field-leak ghi::metal::queue::StoredQueue::residency
+field-leak ghi::metal::queue::StoredQueue::resource_tracker
+field-leak ghi::metal::state::DescriptorSet::argument_buffer
+field-leak ghi::metal::state::DescriptorSet::argument_buffer_reader
+field-leak ghi::metal::state::DescriptorSet::descriptors
+field-leak ghi::metal::state::DescriptorSet::layout
+field-leak ghi::metal::state::DescriptorSet::uses
+field-leak ghi::metal::state::DescriptorSet::version
+
+# Synchronization and binding entry points: the HID change signal a callback thread raises, and the VM bindings and task capture a run writes.
+field-leak ghi::hid::ChangeSignal::changed
+field-leak besl::vm::resources::DescriptorBindings::push_constant
+field-leak besl::vm::resources::TaskOutputs::mesh_output_count
 
 # Module cycles the workspace keeps on purpose, each group with the reason.
 

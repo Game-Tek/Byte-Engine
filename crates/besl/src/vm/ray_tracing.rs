@@ -267,41 +267,14 @@ impl RayTracingPipeline {
 	/// or a ray query, a closest hit whose payload differs from the payload the ray generation program passes to
 	/// `invoke`, and programs that place a descriptor of one name at different slots.
 	pub fn new(ray_generation: ExecutableProgram, hit_groups: Vec<ExecutableProgram>) -> Result<Self, VmError> {
-		if ray_generation.closest_hit_payload.is_some() {
-			return Err(VmError::NotARayGenerationShader);
-		}
+		ray_generation.check_ray_generation()?;
 		for (hit_group, program) in hit_groups.iter().enumerate() {
-			let Some(payload) = &program.closest_hit_payload else {
-				return Err(VmError::NotAClosestHitShader { hit_group });
-			};
-			let traces_rays = program
-				.functions
-				.iter()
-				.flat_map(|function| &function.instructions)
-				.any(|instruction| matches!(instruction, Instruction::RayTracing(_)));
-			if traces_rays {
-				return Err(VmError::RayTracingInClosestHit { hit_group });
-			}
-			if let Some(expected) = &ray_generation.invoke_payload
-				&& expected != payload
-			{
-				return Err(VmError::PayloadMismatch {
-					hit_group,
-					expected: expected.name().to_string(),
-					found: payload.name().to_string(),
-				});
-			}
+			program.check_closest_hit(hit_group, &ray_generation)?;
 		}
 		// The programs read one set of bound resources, so a name has to mean one slot in all of them.
-		let mut descriptor_slots = ray_generation.descriptor_slots.clone();
-		for (name, slot) in hit_groups.iter().flat_map(|program| &program.descriptor_slots) {
-			match descriptor_slots.get(name) {
-				Some(placed) if placed != slot => return Err(VmError::ConflictingDescriptorSlots { name: name.clone() }),
-				Some(_) => {}
-				None => {
-					descriptor_slots.insert(name.clone(), *slot);
-				}
-			}
+		let mut descriptor_slots = HashMap::new();
+		for program in std::iter::once(&ray_generation).chain(&hit_groups) {
+			program.place_descriptors_in(&mut descriptor_slots)?;
 		}
 		Ok(Self {
 			ray_generation,

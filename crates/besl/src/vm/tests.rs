@@ -2318,15 +2318,17 @@ fn a_task_shader_reads_back_the_payload_elements_it_wrote() {
 fn mesh_output_counts_clear_reused_capture_ranges() {
 	let mut outputs = MeshOutputs::new();
 	outputs.set_counts(2, 2, 2, 2, false).expect("Expected bounded mesh outputs");
-	outputs.vertex_positions[0] = [1.0, 2.0, 3.0, 1.0];
-	outputs.triangles[0] = [4, 5, 6];
-	outputs.render_target_array_indices[0] = 3;
+	outputs.write_vertex_position(0, [1.0, 2.0, 3.0, 1.0]).unwrap();
+	outputs.write_triangle(0, [4, 5, 6]).unwrap();
+	outputs.write_render_target_array_index(0, 3).unwrap();
 
 	outputs.set_counts(2, 2, 2, 2, true).expect("Expected capture reuse");
 
-	assert_eq!(outputs.vertex_positions, vec![[0.0; 4]; 2]);
-	assert_eq!(outputs.triangles, vec![[0; 3]; 2]);
-	assert_eq!(outputs.render_target_array_indices, vec![0; 2]);
+	for index in 0..2 {
+		assert_eq!(outputs.vertex_position(index), Some([0.0; 4]));
+		assert_eq!(outputs.triangle(index), Some([0; 3]));
+		assert_eq!(outputs.render_target_array_index(index), Some(0));
+	}
 }
 
 #[test]
@@ -2342,8 +2344,8 @@ fn mesh_output_counts_respect_execution_limits_before_resizing() {
 	);
 	let mut outputs = MeshOutputs::new();
 	outputs.set_counts(1, 1, 1, 1, false).expect("Expected initial capture");
-	outputs.vertex_positions[0] = [1.0, 2.0, 3.0, 1.0];
-	outputs.triangles[0] = [7, 8, 9];
+	outputs.write_vertex_position(0, [1.0, 2.0, 3.0, 1.0]).unwrap();
+	outputs.write_triangle(0, [7, 8, 9]).unwrap();
 	let config = ExecutionConfig {
 		max_mesh_vertex_count: 1,
 		max_mesh_primitive_count: 3,

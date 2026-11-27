@@ -199,12 +199,6 @@ impl MeshGenerator for BoxMeshGenerator {
 	}
 }
 
-impl From<BoxMeshGenerator> for Box<dyn MeshGenerator> {
-	fn from(value: BoxMeshGenerator) -> Self {
-		Box::new(value)
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use maths_rs::Vec3f;

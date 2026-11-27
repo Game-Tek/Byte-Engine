@@ -88,7 +88,7 @@ impl GraphicsApplication {
 			&resource_store,
 		);
 		self.renderer.add_pipeline_manager(scene, pipeline_manager);
-		run_on_loading_thread(self, simple_loader_lanes.into_iter().map(|lane| lane.run()));
+		self.run_on_loading_thread(simple_loader_lanes.into_iter().map(|lane| lane.run()));
 	}
 
 	/// Installs the visibility-buffer PBR scene pipeline and its loader lanes.
@@ -160,7 +160,7 @@ impl GraphicsApplication {
 			visibility_pipeline_settings.features().material_evaluation,
 		);
 
-		run_on_loading_thread(self, visibility_loader_lanes.into_iter().map(|lane| lane.run()));
+		self.run_on_loading_thread(visibility_loader_lanes.into_iter().map(|lane| lane.run()));
 
 		let graphics_queue = self.renderer.graphics_queue();
 		let visibility_pipeline_manager = VisibilityPipelineManager::new(
@@ -202,7 +202,7 @@ impl GraphicsApplication {
 		let (systems_loader, lanes) = loader.spawn(rendering::particles::ParticleSystemLoader { resources }, 1, 1, 16);
 		let particle_manager = rendering::particles::ParticleManager::new(&scope, pipeline_manager, systems_loader);
 		self.renderer.add_pipeline_manager(scene, particle_manager);
-		run_on_loading_thread(self, lanes.into_iter().map(|lane| lane.run()));
+		self.run_on_loading_thread(lanes.into_iter().map(|lane| lane.run()));
 	}
 
 	/// Installs a retained UI render pass fed by UI render messages from `ui`.
@@ -558,14 +558,11 @@ impl GraphicsApplication {
 		let sky = AtmosphereSky::new(settings, self.configure("render.sky."));
 		self.renderer.set_scene_background(sky);
 	}
-}
 
-/// Runs every loader lane as a task on the loading thread that [`GraphicsApplication::launch_deferred_tasks_thread`] starts.
-fn run_on_loading_thread<F: Future<Output = ()> + 'static>(
-	application: &mut GraphicsApplication,
-	lanes: impl IntoIterator<Item = F> + Send + 'static,
-) {
-	application.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane).detach()));
+	/// Runs every loader lane as a task on the loading thread that [`Self::launch_deferred_tasks_thread`] starts.
+	fn run_on_loading_thread<F: Future<Output = ()> + 'static>(&mut self, lanes: impl IntoIterator<Item = F> + Send + 'static) {
+		self.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane).detach()));
+	}
 }
 
 #[cfg(test)]

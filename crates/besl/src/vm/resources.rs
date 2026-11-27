@@ -81,9 +81,17 @@ impl<'a> From<(&'a str, u32)> for Descriptor<'a> {
 pub struct MeshOutputs {
 	vertex_count: u32,
 	primitive_count: u32,
-	pub(super) vertex_positions: Vec<[f32; 4]>,
-	pub(super) triangles: Vec<[u32; 3]>,
-	pub(super) render_target_array_indices: Vec<u32>,
+	vertex_positions: Vec<[f32; 4]>,
+	triangles: Vec<[u32; 3]>,
+	render_target_array_indices: Vec<u32>,
+}
+
+/// Writes `value` into the declared output slot `index` of `kind`, or fails when the shader declared fewer of them.
+fn write_slot<T>(slots: &mut [T], kind: &'static str, index: usize, value: T) -> Result<(), VmError> {
+	let count = slots.len();
+	let destination = slots.get_mut(index).ok_or(VmError::MeshOutputIndexOutOfBounds { kind, index, count })?;
+	*destination = value;
+	Ok(())
 }
 
 impl MeshOutputs {
@@ -115,6 +123,22 @@ impl MeshOutputs {
 	/// Returns the render-target array layer selected for one declared primitive.
 	pub fn render_target_array_index(&self, index: usize) -> Option<u32> {
 		self.render_target_array_indices.get(index).copied()
+	}
+
+	/// Writes the position of the declared vertex `index`, or fails when the shader declared fewer vertices.
+	pub(super) fn write_vertex_position(&mut self, index: usize, position: [f32; 4]) -> Result<(), VmError> {
+		write_slot(&mut self.vertex_positions, "vertex", index, position)
+	}
+
+	/// Writes the triangle of the declared primitive `index`, or fails when the shader declared fewer primitives.
+	pub(super) fn write_triangle(&mut self, index: usize, triangle: [u32; 3]) -> Result<(), VmError> {
+		write_slot(&mut self.triangles, "primitive", index, triangle)
+	}
+
+	/// Writes the render-target array layer of the declared primitive `index`, or fails when the shader declared fewer
+	/// primitives.
+	pub(super) fn write_render_target_array_index(&mut self, index: usize, array_index: u32) -> Result<(), VmError> {
+		write_slot(&mut self.render_target_array_indices, "primitive", index, array_index)
 	}
 
 	/// Prepares mesh output ranges after validating shader-controlled counts.

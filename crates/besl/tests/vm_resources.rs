@@ -405,8 +405,8 @@ fn texture_creation_rejects_overflowing_texel_counts() {
 	);
 }
 
-/// Runs `source`, whose `main` returns `value`, with a 2x2 integer texture and its 1x1 mip at binding 0 and a 2x2x2
-/// integer texture at binding 1, and returns `value`.
+/// Runs `source`, whose `main` returns `value`, with a 2x2 integer texture and its 1x1 mip bound as `packed` and a
+/// 2x2x2 integer texture bound as `masks`, the descriptors of [`INTEGER_TEXTURES`], and returns `value`.
 ///
 /// The 2D texture holds 1 and 2 in its first row and 3 and 4 in its second, and 9 in its mip; a read off its edges
 /// returns zero. The 3D texture holds 77 at texel (1, 0, 1) and zero elsewhere.
@@ -433,8 +433,8 @@ fn run_with_integer_textures(source: &str) -> Value {
 	}
 
 	let mut descriptors = executable.bindings();
-	descriptors.bind_texture_with_sampler(ResourceSlot::new(0), &mut packed, Sampler::nearest_border());
-	descriptors.bind_texture(ResourceSlot::new(1), &mut masks);
+	descriptors.bind_texture_with_sampler("packed", &mut packed, Sampler::nearest_border());
+	descriptors.bind_texture("masks", &mut masks);
 	executable
 		.run_main(&mut descriptors)
 		.expect("Expected integer texture source to execute");

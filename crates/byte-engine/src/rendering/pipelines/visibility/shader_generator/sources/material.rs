@@ -338,6 +338,17 @@ cone_specular_occlusion: fn (bent_normal: vec3f, reflection: vec3f, visibility: 
 }
 "#;
 
+/// Returns the share of a reflection's lobe that the open directions around a pixel let through, from how open they
+/// are alone: Lagarde and de Rousiers' fit, "Moving Frostbite to Physically Based Rendering" (2014), as Unity's HDRP
+/// writes it in `GetSpecularOcclusionFromAmbientOcclusion`. `visibility` is the cosine-weighted share of the hemisphere
+/// left open and `alpha` the roughness squared. Material evaluation uses it where the lobe is too wide for
+/// [`CONE_SPECULAR_OCCLUSION_SOURCE`]'s direction to matter.
+pub(crate) const LAGARDE_SPECULAR_OCCLUSION_SOURCE: &str = r#"
+lagarde_specular_occlusion: fn (NdotV: f32, visibility: f32, alpha: f32) -> f32 {
+	return clamp(pow(NdotV + visibility, exp2(-16.0 * alpha - 1.0)) - 1.0 + visibility, 0.0, 1.0);
+}
+"#;
+
 /// Returns Christensen and Burley's per-channel profile scale `d = ℓ / s` for the mean free path `radius`, in meters,
 /// and the multiple-scattering `albedo`, with their searchlight fit `s = 1.85 − A + 7·|A − 0.8|³`.
 ///
@@ -389,6 +400,33 @@ trowbridge_reitz: fn (normal: vec3f, half_vector: vec3f, alpha: f32) -> f32 {
 	let alpha_n_dot_h: f32 = max(dot(normal, half_vector), 0.0) * alpha;
 	let root: f32 = alpha / (dot(normal_cross_half, normal_cross_half) + alpha_n_dot_h * alpha_n_dot_h);
 	return root * root * 0.31830988618;
+}
+"#;
+
+/// Returns the direct specular response of the Cook-Torrance BRDF to one light from direction `L`, which multiplies
+/// the light's irradiance. Material evaluation's sun and local light loops share it, so both lobes stay one formula.
+///
+/// Schlick's Fresnel is written as `F0 (1 - f) + f`, so `1 - F0` is not kept live through the light loops.
+pub(crate) const DIRECT_SPECULAR_SOURCE: &str = r#"
+direct_specular: fn (
+	normal: vec3f16,
+	V: vec3f16,
+	L: vec3f16,
+	NdotV: f16,
+	NdotL: f16,
+	F0: vec3f16,
+	lobe_alpha: f32,
+	geometry_k: f16,
+	geometry_view: f16
+) -> vec3f {
+	let H: vec3f16 = normalize(V + L);
+	let fresnel_base: f16 = clamp(f16(1.0) - max(dot(H, V), f16(0.0)), f16(0.0), f16(1.0));
+	let fresnel_squared: f16 = fresnel_base * fresnel_base;
+	let fresnel_factor: f16 = fresnel_squared * fresnel_squared * fresnel_base;
+	let F: vec3f16 = F0 * (f16(1.0) - fresnel_factor) + vec3f16(fresnel_factor, fresnel_factor, fresnel_factor);
+	let NDF: f32 = trowbridge_reitz(vec3f(normal), vec3f(H), lobe_alpha);
+	let geometry_light: f16 = NdotL / (NdotL * (1.0 - geometry_k) + geometry_k);
+	return vec3f(F) * (NDF * f32(geometry_view * geometry_light) / (4.0 * f32(NdotV) * f32(NdotL) + 0.000001));
 }
 "#;
 
@@ -538,9 +576,6 @@ material_evaluation_suffix: fn () -> void {
 	let screen_space_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
 	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
 	let adds_environment_diffuse: bool = true;
-	// The mean direction of the open part of the hemisphere, which specular occlusion centers its visibility cone on.
-	// Without ambient occlusion, the shading normal stands in.
-	let bent_normal: vec3f = vec3f(normal);
 	if (!transparent) {
 		if (push_constant.indirect_diffuse == 3) {
 			// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
@@ -616,26 +651,6 @@ material_evaluation_suffix: fn () -> void {
 		}
 		if (push_constant.ambient_occlusion != 0) {
 			let ambient_visibility: f32 = fetch(material_evaluation.ao, pixel_coordinates).x;
-			// The half-resolution bent normal blends between texels. Its technique stores its two components across the
-			// view vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to world
-			// space, where the view's up axis and V rebuild it. The bent normal lies in the hemisphere around V, which
-			// gives its third component.
-			let encoded_bent_normal: vec4f = texture_lod(
-				material_evaluation.ambient_occlusion_bent_normal,
-				vec2f(
-					(f32(pixel_coordinates.x) + 0.5) / f32(image_extent.x),
-					(f32(pixel_coordinates.y) + 0.5) / f32(image_extent.y)
-				),
-				0.0
-			);
-			let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
-			let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
-			let view_up: vec3f = scene.views.views[0].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
-			let frame_t: vec3f = normalize(cross(view_up, V));
-			let frame_b: vec3f = cross(V, frame_t);
-			bent_normal = normalize(
-				frame_t * bent_x + frame_b * bent_y + V * sqrt(max(1.0 - bent_x * bent_x - bent_y * bent_y, 0.0))
-			);
 			// Surfel, probe, and lightmap light already holds the occlusion their rays found, and `environment_visibility`
 			// is still the share of them that reached the environment, so ambient occlusion adds only what it finds beyond that.
 			if (push_constant.indirect_diffuse == 2 || !adds_environment_diffuse) {
@@ -719,102 +734,145 @@ material_evaluation_suffix: fn () -> void {
 	}
 	let specular: vec3f = vec3f(0.0, 0.0, 0.0);
 	let light_count: u32 = material_evaluation.lighting_data.light_count;
+	// The light table lists its directional lights first. Every pixel visits all of them, so this loop is uniform
+	// across the dispatch and reads no cluster: a scene lit only by suns never runs the cluster lookup below.
+	let directional_light_count: u32 = material_evaluation.lighting_data.directional_light_count;
+	for (let light_index: u32 = 0; light_index < directional_light_count; light_index = light_index + 1) {
+		// A sun keeps the direction its light travels in `position`.
+		let L: vec3f = vec3f(0.0, 0.0, 0.0) - material_evaluation.lighting_data.lights[light_index].position;
+		// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
+		// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
+		let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
+		let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
+		if (blinds_weight <= 0.0) {
+			continue;
+		}
 
-	// Visit only the lights the light-cluster pass bucketed into this pixel's cluster: 16 columns, 8 rows, and 24
-	// depth slices that grow exponentially with view depth. Each cluster stores one bit per light.
-	let cluster_column: u32 = u32(min((f32(pixel_coordinates.x) + 0.5) * 16.0 / f32(image_extent.x), 15.0));
-	let cluster_row: u32 = u32(min((f32(pixel_coordinates.y) + 0.5) * 8.0 / f32(image_extent.y), 7.0));
-	let cluster_slice: u32 = u32(clamp(
-		floor(log2(perspective_w / material_evaluation.light_cluster_parameters.near) * material_evaluation.light_cluster_parameters.depth_slice_scale),
-		0.0,
-		23.0
-	));
-	let cluster_mask_base: u32 = ((cluster_slice * 8 + cluster_row) * 16 + cluster_column) * 32;
-	let cluster_mask_word_count: u32 = (light_count + 31) >> 5;
+		let L_material: vec3f16 = vec3f16(L);
+		// The cosine of the light on the side of the surface it lights. A negative cosine puts the light on the far
+		// side, where it lights only a surface that passes light.
+		let light_cosine: f16 = dot(normal, L_material);
+		let NdotL: f16 = max(light_cosine, f16(0.0));
+		if (passes_light && light_cosine < 0.0) {
+			NdotL = f16(0.0) - light_cosine;
+		}
+		if (NdotL <= 0.0) {
+			continue;
+		}
 
-	for (let mask_word: u32 = 0; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
-		// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
-		for (
-			let light_bits: u32 = material_evaluation.light_cluster_masks.words[cluster_mask_base + mask_word];
-			light_bits != 0;
-			light_bits = light_bits & (light_bits - 1)
-		) {
-			let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
-			let light_type: u32 = material_evaluation.lighting_data.lights[light_index].type;
-			let L: vec3f = vec3f(0.0, 0.0, 0.0);
-			let attenuation: f32 = 1.0;
-			let light_position: vec3f = material_evaluation.lighting_data.lights[light_index].position;
-			if (light_type == 68) {
-				L = vec3f(0.0, 0.0, 0.0) - light_position;
+		let occlusion_factor: f16 = 1.0;
+		let shadow_view0: u32 = material_evaluation.lighting_data.lights[light_index].shadow_views[0];
+		if (shadow_view0 != 0) {
+			if (!transparent) {
+				// The sun visibility pass resolved every sun's shadow map and contact shadows for every opaque
+				// pixel, sun slot `s` in channel `s`.
+				let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
+				let suns_visibility: vec4f = fetch(material_evaluation.sun_visibility, pixel_coordinates);
+				let sun_visibility_value: f32 = suns_visibility.x;
+				if (sun_slot == 1) {
+					sun_visibility_value = suns_visibility.y;
+				} else if (sun_slot == 2) {
+					sun_visibility_value = suns_visibility.z;
+				} else if (sun_slot == 3) {
+					sun_visibility_value = suns_visibility.w;
+				}
+				occlusion_factor = f16(sun_visibility_value);
 			} else {
+				// The first shadowed sun's visibility was resolved before the material body.
+				occlusion_factor = first_sun_visibility;
+				// The bake removes this block from a project that shadows one sun, so its shaders hold one resolve.
+				if (directional_shadows.sun_parameters.later_suns != 0) {
+					let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
+					if (sun_slot != 0) {
+						occlusion_factor = f16(resolve_blended_sun_shadow(
+							scene, directional_shadows, sun_slot,
+							world_space_vertex_position, perspective_w,
+							position_derivative_x, position_derivative_y, geometric_normal
+						));
+					}
+				}
+			}
+			if (occlusion_factor == 0.0) {
+				continue;
+			}
+		}
+		let attenuation: f32 = blinds_weight;
+
+		// Light that crossed the surface left its specular share on the far face, so it adds diffuse light only.
+		if (passes_light && light_cosine < 0.0) {
+			diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
+				* material_evaluation.lighting_data.lights[light_index].color
+				* (attenuation * f32(NdotL * occlusion_factor));
+			continue;
+		}
+
+		let local_specular: vec3f = direct_specular(
+			normal, V_material, L_material, NdotV, NdotL, F0, light_lobe_alpha, geometry_k, geometry_view
+		);
+		let local_diffuse: vec3f16 = direct_diffuse_albedo * diffuse_transmission(NdotL, roughness);
+		let light_color: vec3f = material_evaluation.lighting_data.lights[light_index].color;
+		let irradiance: vec3f = light_color * (attenuation * f32(NdotL * occlusion_factor));
+		diffuse = diffuse + vec3f(local_diffuse) * irradiance;
+		specular = specular + local_specular * irradiance;
+		// The irradiance view of `MATERIAL_DEBUG_VIEWS`.
+		if (push_constant.debug_view_irradiance) {
+			total_irradiance = total_irradiance + irradiance;
+		}
+	}
+
+	// Local lights come after the suns. Visit only the ones the light-cluster pass bucketed into this pixel's cluster:
+	// 16 columns, 8 rows, and 24 depth slices that grow exponentially with view depth. Each cluster stores one bit per
+	// light-table entry, and never a sun's.
+	if (light_count > directional_light_count) {
+		let cluster_column: u32 = u32(min((f32(pixel_coordinates.x) + 0.5) * 16.0 / f32(image_extent.x), 15.0));
+		let cluster_row: u32 = u32(min((f32(pixel_coordinates.y) + 0.5) * 8.0 / f32(image_extent.y), 7.0));
+		let cluster_slice: u32 = u32(clamp(
+			floor(log2(perspective_w / material_evaluation.light_cluster_parameters.near) * material_evaluation.light_cluster_parameters.depth_slice_scale),
+			0.0,
+			23.0
+		));
+		let cluster_mask_base: u32 = ((cluster_slice * 8 + cluster_row) * 16 + cluster_column) * 32;
+		let cluster_mask_word_count: u32 = (light_count + 31) >> 5;
+
+		for (let mask_word: u32 = directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
+			// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
+			for (
+				let light_bits: u32 = material_evaluation.light_cluster_masks.words[cluster_mask_base + mask_word];
+				light_bits != 0;
+				light_bits = light_bits & (light_bits - 1)
+			) {
+				let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
+				let light_type: u32 = material_evaluation.lighting_data.lights[light_index].type;
+				let light_position: vec3f = material_evaluation.lighting_data.lights[light_index].position;
 				let surface_to_light: vec3f = light_position - world_space_vertex_position;
 				let distance_squared: f32 = dot(surface_to_light, surface_to_light);
 				if (distance_squared <= 0.0) {
 					continue;
 				}
-				L = surface_to_light * inversesqrt(distance_squared);
-				attenuation = 1.0 / distance_squared;
-			}
+				let L: vec3f = surface_to_light * inversesqrt(distance_squared);
+				let attenuation: f32 = 1.0 / distance_squared;
 
-			// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
-			// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
-			let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
-			let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
-			if (blinds_weight <= 0.0) {
-				continue;
-			}
-
-			let L_material: vec3f16 = vec3f16(L);
-			// The cosine of the light on the side of the surface it lights. A negative cosine puts the light on the far
-			// side, where it lights only a surface that passes light.
-			let light_cosine: f16 = dot(normal, L_material);
-			let NdotL: f16 = max(light_cosine, f16(0.0));
-			if (passes_light && light_cosine < 0.0) {
-				NdotL = f16(0.0) - light_cosine;
-			}
-			if (NdotL <= 0.0) {
-				continue;
-			}
-
-			let occlusion_factor: f16 = 1.0;
-			if (light_type == 68) {
-				let shadow_view0: u32 = material_evaluation.lighting_data.lights[light_index].shadow_views[0];
-				if (shadow_view0 != 0) {
-					if (!transparent) {
-						// The sun visibility pass resolved every sun's shadow map and contact shadows for every opaque
-						// pixel, sun slot `s` in channel `s`.
-						let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-						let suns_visibility: vec4f = fetch(material_evaluation.sun_visibility, pixel_coordinates);
-						let sun_visibility_value: f32 = suns_visibility.x;
-						if (sun_slot == 1) {
-							sun_visibility_value = suns_visibility.y;
-						} else if (sun_slot == 2) {
-							sun_visibility_value = suns_visibility.z;
-						} else if (sun_slot == 3) {
-							sun_visibility_value = suns_visibility.w;
-						}
-						occlusion_factor = f16(sun_visibility_value);
-					} else {
-						// The first shadowed sun's visibility was resolved before the material body.
-						occlusion_factor = first_sun_visibility;
-						// The bake removes this block from a project that shadows one sun, so its shaders hold one resolve.
-						if (directional_shadows.sun_parameters.later_suns != 0) {
-							let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-							if (sun_slot != 0) {
-								occlusion_factor = f16(resolve_blended_sun_shadow(
-									scene, directional_shadows, sun_slot,
-									world_space_vertex_position, perspective_w,
-									position_derivative_x, position_derivative_y, geometric_normal
-								));
-							}
-						}
-					}
-					if (occlusion_factor == 0.0) {
-						continue;
-					}
+				// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
+				// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
+				let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
+				let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
+				if (blinds_weight <= 0.0) {
+					continue;
 				}
-				attenuation = 1.0;
-			} else {
+
+				let L_material: vec3f16 = vec3f16(L);
+				// The cosine of the light on the side of the surface it lights. A negative cosine puts the light on the far
+				// side, where it lights only a surface that passes light.
+				let light_cosine: f16 = dot(normal, L_material);
+				let NdotL: f16 = max(light_cosine, f16(0.0));
+				if (passes_light && light_cosine < 0.0) {
+					NdotL = f16(0.0) - light_cosine;
+				}
+				if (NdotL <= 0.0) {
+					continue;
+				}
+
+				let occlusion_factor: f16 = 1.0;
 				// The cheap factors come first: the cone's falloff, then the IES profile's one texel. Either can drop the
 				// light, and then the shadow filter, which reads eight or sixteen texels, never runs.
 				if (light_type == 1) {
@@ -877,37 +935,29 @@ material_evaluation_suffix: fn () -> void {
 						continue;
 					}
 				}
-			}
 
-			attenuation = attenuation * blinds_weight;
+				attenuation = attenuation * blinds_weight;
 
-			// Light that crossed the surface left its specular share on the far face, so it adds diffuse light only.
-			if (passes_light && light_cosine < 0.0) {
-				diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
-					* material_evaluation.lighting_data.lights[light_index].color
-					* (attenuation * f32(NdotL * occlusion_factor));
-				continue;
-			}
+				// Light that crossed the surface left its specular share on the far face, so it adds diffuse light only.
+				if (passes_light && light_cosine < 0.0) {
+					diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
+						* material_evaluation.lighting_data.lights[light_index].color
+						* (attenuation * f32(NdotL * occlusion_factor));
+					continue;
+				}
 
-			let H: vec3f16 = normalize(V_material + L_material);
-			let half_view_fresnel_base: f16 = clamp(f16(1.0) - max(dot(H, V_material), f16(0.0)), f16(0.0), f16(1.0));
-			let half_view_fresnel_squared: f16 = half_view_fresnel_base * half_view_fresnel_base;
-			let half_view_fresnel_factor: f16 = half_view_fresnel_squared * half_view_fresnel_squared * half_view_fresnel_base;
-			// Schlick's F0 + (1 - F0) f, written so that 1 - F0 is not kept live through the loop.
-			let F: vec3f16 = F0 * (f16(1.0) - half_view_fresnel_factor)
-				+ vec3f16(half_view_fresnel_factor, half_view_fresnel_factor, half_view_fresnel_factor);
-			let NDF: f32 = trowbridge_reitz(vec3f(normal), vec3f(H), light_lobe_alpha);
-			let geometry_light: f16 = NdotL / (NdotL * (1.0 - geometry_k) + geometry_k);
-			let local_specular: vec3f = vec3f(F)
-				* (NDF * f32(geometry_view * geometry_light) / (4.0 * f32(NdotV) * f32(NdotL) + 0.000001));
-			let local_diffuse: vec3f16 = direct_diffuse_albedo * diffuse_transmission(NdotL, roughness);
-			let light_color: vec3f = material_evaluation.lighting_data.lights[light_index].color;
-			let irradiance: vec3f = light_color * (attenuation * f32(NdotL * occlusion_factor));
-			diffuse = diffuse + vec3f(local_diffuse) * irradiance;
-			specular = specular + local_specular * irradiance;
-			// The irradiance view of `MATERIAL_DEBUG_VIEWS`.
-			if (push_constant.debug_view_irradiance) {
-				total_irradiance = total_irradiance + irradiance;
+				let local_specular: vec3f = direct_specular(
+					normal, V_material, L_material, NdotV, NdotL, F0, light_lobe_alpha, geometry_k, geometry_view
+				);
+				let local_diffuse: vec3f16 = direct_diffuse_albedo * diffuse_transmission(NdotL, roughness);
+				let light_color: vec3f = material_evaluation.lighting_data.lights[light_index].color;
+				let irradiance: vec3f = light_color * (attenuation * f32(NdotL * occlusion_factor));
+				diffuse = diffuse + vec3f(local_diffuse) * irradiance;
+				specular = specular + local_specular * irradiance;
+				// The irradiance view of `MATERIAL_DEBUG_VIEWS`.
+				if (push_constant.debug_view_irradiance) {
+					total_irradiance = total_irradiance + irradiance;
+				}
 			}
 		}
 	}
@@ -964,9 +1014,43 @@ material_evaluation_suffix: fn () -> void {
 		}
 	}
 	// Visibility covers the cosine-weighted hemisphere, but a reflection gathers light from a lobe around the mirror
-	// direction that narrows as roughness falls: keep the share of that lobe the open directions let through. See
-	// `cone_specular_occlusion`. Reflection rays stop at nearby geometry, so the light they find carries its own occlusion.
-	let specular_occlusion: f32 = cone_specular_occlusion(bent_normal, reflection_direction, environment_visibility, f32(roughness_alpha));
+	// direction that narrows as roughness falls: keep the share of that lobe the open directions let through.
+	// Reflection rays stop at nearby geometry, so the light they find carries its own occlusion.
+	//
+	// From roughness 0.4, where screen-space reflections end, the lobe is wide enough that Lagarde's fit, which needs
+	// no direction, stands in for the cone test. Below it, `cone_specular_occlusion` centers the open directions on the
+	// bent normal, which is read only here, after the light loop, so neither its fetch nor its frame stays live through
+	// the lights, and rough pixels never read it.
+	let specular_occlusion: f32 = 0.0;
+	if (f32(roughness) >= 0.4) {
+		specular_occlusion = lagarde_specular_occlusion(f32(NdotV), environment_visibility, f32(roughness_alpha));
+	} else {
+		// Without ambient occlusion, the shading normal stands in for the mean open direction.
+		let bent_normal: vec3f = vec3f(normal);
+		if (!transparent && push_constant.ambient_occlusion != 0) {
+			// The half-resolution bent normal blends between texels. Its technique stores its two components across
+			// the view vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to
+			// world space, where the view's up axis and V rebuild it. The bent normal lies in the hemisphere around V,
+			// which gives its third component.
+			let encoded_bent_normal: vec4f = texture_lod(
+				material_evaluation.ambient_occlusion_bent_normal,
+				vec2f(
+					(f32(pixel_coordinates.x) + 0.5) / f32(image_extent.x),
+					(f32(pixel_coordinates.y) + 0.5) / f32(image_extent.y)
+				),
+				0.0
+			);
+			let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
+			let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
+			let view_up: vec3f = scene.views.views[0].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
+			let frame_t: vec3f = normalize(cross(view_up, V));
+			let frame_b: vec3f = cross(V, frame_t);
+			bent_normal = normalize(
+				frame_t * bent_x + frame_b * bent_y + V * sqrt(max(1.0 - bent_x * bent_x - bent_y * bent_y, 0.0))
+			);
+		}
+		specular_occlusion = cone_specular_occlusion(bent_normal, reflection_direction, environment_visibility, f32(roughness_alpha));
+	}
 	let env_brdf: vec2f16 = environment_brdf(NdotV, roughness);
 	// The split-sum reflectance toward the viewer, and the weight of reflected light, with the material occlusion that
 	// applies to indirect light.

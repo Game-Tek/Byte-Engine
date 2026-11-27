@@ -1028,11 +1028,21 @@ occlusion. Two terms, multiplied together, dim the environment's reflection:
 
 | Term | Value |
 | --- | --- |
-| Specular occlusion | The fraction of the reflection's lobe that falls inside the visibility cone, Jimenez and others' cone-cone approximation. The visibility cone is centered on the pixel's bent normal and has a cosine of `√(1 − v)`, where `v` is the pixel's environment visibility, as [indirect diffuse light](#indirect-diffuse-light) defines it. The reflection's lobe is a cone around the mirror direction with a cosine of `2^(−3.32193·α²)`, where `α` is the roughness squared, at least 0.01. The fraction is the cones' intersection, by the smoothstep fit of their solid angles, divided by the lobe's solid angle. Without ambient occlusion, the bent normal is the shading normal. |
+| Specular occlusion | From a roughness of 0.4, Lagarde and de Rousiers' fit `clamp((N·V + v)^(2^(−16α − 1)) − 1 + v, 0, 1)`, where `v` is the pixel's environment visibility, as [indirect diffuse light](#indirect-diffuse-light) defines it, and `α` the roughness squared. Below 0.4, the fraction of the reflection's lobe that falls inside the visibility cone, Jimenez and others' cone-cone approximation. The visibility cone is centered on the pixel's bent normal and has a cosine of `√(1 − v)`. The reflection's lobe is a cone around the mirror direction with a cosine of `2^(−3.32193·α²)`, where `α` is the roughness squared, at least 0.01. The fraction is the cones' intersection, by the smoothstep fit of their solid angles, divided by the lobe's solid angle. Without ambient occlusion, the bent normal is the shading normal. |
 | Horizon occlusion | `clamp(1 + 1.3 · dot(R, Ng), 0, 1)²`, Russell's fit, where `R` is the mirror direction of the shading normal and `Ng` the geometric normal. A shading normal that tilts the mirror direction toward or below the surface, as a normal map does near creases and silhouettes, fades the reflection to nothing at 0.77 below the surface's plane. |
 
 A mirror direction that points below the geometric surface finds no
 screen-space reflection, only the faded environment.
+
+A screen-space reflection is one mirror ray per pixel, traced through this
+frame's half-resolution depth and lit by the previous frame's image:
+
+| Rule | Value |
+| --- | --- |
+| Reach | 32 world units, and half the screen's width or height past each of its edges, where the depth and light repeat mirrored. Hits fade out over the last quarter of the reach and the outer half of the mirrored band. |
+| Search | The ray walks the min depth pyramid's five mips, AMD FidelityFX SSSR's hierarchical march. A ray that needs more than 32 reads finds nothing. |
+| Thickness | A ray more than `0.05 + 0.02 · z` world units behind the depth it crosses, where `z` is that depth, passes behind the surface and keeps searching. |
+| History | A hit the previous frame did not see, or saw at a depth more than 5 % away, finds nothing. |
 
 ### Indirect diffuse light
 

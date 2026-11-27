@@ -336,14 +336,16 @@ impl VisibilityScene {
 	) {
 		let lighting_data = frame.map(self.lighting_data);
 		// Rewrite the header and every current light, so a recycled frame sequence cannot retain a stale count or
-		// light. Entries past the count are never read, so they are left as they are. The loop writes exactly `count`
-		// lights, so the count is written once instead of after each light.
-		lighting_data.count = self.lights.len().min(MAX_LIGHTS) as u32;
+		// light. Entries past the count are never read, so they are left as they are. Shadows and IES profiles stay
+		// keyed by scene light index; only the table reorders the lights, suns first.
 		lighting_data.exposure = exposure;
 		lighting_data.environment_intensity = environment_intensity;
-		for (index, (_, light, transform)) in self.lights.iter().take(MAX_LIGHTS).enumerate() {
-			lighting_data.lights[index] = light_data(light, transform, shadow_for(index), ies_profiles[index].1);
-		}
+		lighting_data.write_lights(|| {
+			self.lights
+				.iter()
+				.enumerate()
+				.map(|(index, (_, light, transform))| light_data(light, transform, shadow_for(index), ies_profiles[index].1))
+		});
 	}
 }
 
@@ -391,7 +393,7 @@ pub(crate) fn light_data(
 			return LightData {
 				position: shader_vec3(direction),
 				color: shader_vec3(light.illuminance),
-				light_type: 68,
+				light_type: LightData::DIRECTIONAL,
 				shadow_views,
 				shadow_layer,
 				virtual_shadow: u32::from(shadow == LightShadow::Virtual),

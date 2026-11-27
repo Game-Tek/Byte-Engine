@@ -1829,6 +1829,8 @@ fn coupled_diffuse_conserves_energy_and_lights_rough_surfaces_at_grazing_views_i
 ///   squared fit, and keeps none 0.77 or more below the surface's plane.
 /// - Cone-cone specular occlusion keeps a whole reflection the open directions hold, none of one they can't, and, for a
 ///   lobe wider than the open cone, the share of the lobe's solid angle the cone covers.
+/// - Lagarde's specular occlusion keeps a whole reflection of an open surface, none of a closed one seen edge on, and
+///   between them follows `clamp((N·V + v)^(2^(−16α − 1)) − 1 + v, 0, 1)`.
 /// - GTAO darkens a traced source's light only by the occlusion it finds beyond the source's own: not at all where it
 ///   finds less or where no ray reached the environment, and by the ratio of the two where it finds more.
 #[test]
@@ -1847,6 +1849,9 @@ fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 			results.smooth_inside = cone_specular_occlusion(up, up, 0.5, 0.1);
 			results.smooth_outside = cone_specular_occlusion(up, side, 0.5, 0.1);
 			results.rough_inside = cone_specular_occlusion(up, up, 0.5, 1.0);
+			results.lagarde_open = lagarde_specular_occlusion(0.7, 1.0, 0.5);
+			results.lagarde_closed = lagarde_specular_occlusion(0.0, 0.0, 0.5);
+			results.lagarde_half = lagarde_specular_occlusion(0.5, 0.5, 0.25);
 			results.same = traced_light_occlusion(0.5, 0.5);
 			results.gtao_sees_less = traced_light_occlusion(0.8, 0.5);
 			results.gtao_sees_more = traced_light_occlusion(0.4, 0.8);
@@ -1858,6 +1863,7 @@ fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 			HORIZON_OCCLUSION_SOURCE,
 			FAST_ACOS_SOURCE,
 			CONE_SPECULAR_OCCLUSION_SOURCE,
+			LAGARDE_SPECULAR_OCCLUSION_SOURCE,
 			TRACED_LIGHT_OCCLUSION_SOURCE,
 		],
 		members(
@@ -1872,6 +1878,9 @@ fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 				"smooth_inside",
 				"smooth_outside",
 				"rough_inside",
+				"lagarde_open",
+				"lagarde_closed",
+				"lagarde_half",
 				"same",
 				"gtao_sees_less",
 				"gtao_sees_more",
@@ -1883,6 +1892,8 @@ fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 	// A visibility of one half opens a cone whose cosine is √0.5. A lobe of α = 1 has a cosine of 0.1 and holds that
 	// whole cone, so it keeps the ratio of the two caps.
 	let rough_inside = (1.0 - 0.5f32.sqrt()) / (1.0 - 0.1);
+	// N·V + v = 1 at α = 0.25 raises one to 2^−5, which leaves the visibility itself.
+	let lagarde_half = 0.5;
 	for (name, expected) in [
 		("above", 1.0),
 		("along", 1.0),
@@ -1893,6 +1904,9 @@ fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 		("smooth_inside", 1.0),
 		("smooth_outside", 0.0),
 		("rough_inside", rough_inside),
+		("lagarde_open", 1.0),
+		("lagarde_closed", 0.0),
+		("lagarde_half", lagarde_half),
 		("same", 1.0),
 		("gtao_sees_less", 1.0),
 		("gtao_sees_more", 0.5),
@@ -2222,14 +2236,41 @@ impl ReflectionScene {
 	}
 }
 
-/// Renders `scene` into the half-resolution linear depth pyramid the rays march.
+/// Renders `scene` into the half-resolution min depth pyramid the rays walk: mip zero holds half-resolution linear
+/// depth, and each of the four mips after it keeps the nearest nonzero depth of each 2x2 block, as the pyramid pass
+/// reduces them.
 fn reflection_depth_pyramid(scene: ReflectionScene) -> Texture {
 	let half = REFLECTION_EXTENT / 2;
-	let depth: Vec<[f32; 4]> = (0..half * half)
-		.map(|index| [scene.surface(ssgi_ray_at(index % half, index / half, half)).0, 0.0, 0.0, 1.0])
+	let mut depth: Vec<f32> = (0..half * half)
+		.map(|index| scene.surface(ssgi_ray_at(index % half, index / half, half)).0)
 		.collect();
-	// Mip zero holds half-resolution depth.
-	Texture::from_texels(half, half, &depth)
+	let texels = |depth: &[f32]| depth.iter().map(|&z| [z, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
+	let mut pyramid = Texture::from_texels(half, half, &texels(&depth));
+	let mut side = half;
+	for _ in 1..5 {
+		let nearest_nonzero = |a: f32, b: f32| {
+			if a == 0.0 {
+				b
+			} else if b == 0.0 {
+				a
+			} else {
+				a.min(b)
+			}
+		};
+		side /= 2;
+		depth = (0..side * side)
+			.map(|index| {
+				let [x, y] = [index % side * 2, index / side * 2];
+				let at = |x: u32, y: u32| depth[(y * side * 2 + x) as usize];
+				nearest_nonzero(
+					nearest_nonzero(at(x, y), at(x + 1, y)),
+					nearest_nonzero(at(x, y + 1), at(x + 1, y + 1)),
+				)
+			})
+			.collect();
+		pyramid.add_mip(Texture::from_texels(side, side, &texels(&depth)));
+	}
+	pyramid
 }
 
 /// Renders `scene` into the previous frame's full-resolution images: the lit image, light multiplied by `exposure`, and
@@ -2332,7 +2373,7 @@ fn trace_floor_reflection(scene: ReflectionScene, previous_scene: Option<Reflect
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer("inputs", &mut inputs);
 	descriptors.bind_buffer("reflection_parameters", &mut parameters);
-	// The engine binds the pyramid with a point sampler, which reflection steps read the texel under them with.
+	// The engine binds the pyramid with a point sampler, which reflection rays read the texel under them with.
 	descriptors.bind_texture_with_sampler("depth_pyramid", &mut depth_pyramid, Sampler::nearest());
 	descriptors.bind_texture("previous_lit", &mut previous_lit);
 	descriptors.bind_texture("previous_depth", &mut previous_depth);

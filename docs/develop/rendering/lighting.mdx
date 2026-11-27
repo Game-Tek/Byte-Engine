@@ -149,6 +149,12 @@ reaches as far as its exposed illuminance stays above 1/1024 lux, so reach
 grows with the light's intensity and the camera exposure. The light list holds
 1,024 lights. The renderer logs a warning and leaves out the rest.
 
+Directional lights reach every pixel, so no cluster lists them. The light list
+puts them first, and material evaluation lights each pixel with all of them in
+a loop that is the same for every pixel of the dispatch, before it reads the
+pixel's cluster. A scene with only suns never computes a cluster or reads a
+cluster mask. The two loops share the specular lobe through `direct_specular`.
+
 ## Fog is lit by its own light tiles
 
 Height fog gathers light along each view ray, not at the surface a pixel shows,

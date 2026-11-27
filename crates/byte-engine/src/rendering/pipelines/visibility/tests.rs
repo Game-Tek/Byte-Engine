@@ -74,6 +74,14 @@ const PYRAMID_WORKGROUP_SIZE: usize = 32;
 const DEPTH_PYRAMID_WORKGROUP_WIDTH: u32 = 16;
 const DEPTH_PYRAMID_WORKGROUP_HEIGHT: u32 = 16;
 const DEPTH_PYRAMID_WORKGROUP_SIZE: usize = 256;
+/// The images the linear depth pyramid pass writes its five mips through, from half resolution down.
+const REDUCED_DEPTH_NAMES: [&str; 5] = [
+	"reduced_depth_1",
+	"reduced_depth_2",
+	"reduced_depth_3",
+	"reduced_depth_4",
+	"reduced_depth_5",
+];
 const PIXEL_MAPPING_WORKGROUP_WIDTH: u32 = 16;
 const PIXEL_MAPPING_WORKGROUP_SIZE: usize = 256;
 /// The 8x8 workgroup most visibility compute passes use, such as the material count, the occlusion pyramid, the GTAO
@@ -2517,13 +2525,12 @@ fn run_gtao_hierarchical_fixture(program: &ExecutableProgram, coarse_linear_dept
 	)
 }
 
-/// Runs the fused GTAO depth pyramid over `source` and returns the three reduced levels.
-fn run_gtao_depth_pyramid(program: &ExecutableProgram, source: &mut Texture, width: u32, height: u32) -> [Texture; 3] {
-	let mut reduced = [
-		empty_image((width / 2).max(1), (height / 2).max(1)),
-		empty_image((width / 4).max(1), (height / 4).max(1)),
-		empty_image((width / 8).max(1), (height / 8).max(1)),
-	];
+/// Runs the fused depth pyramid over `source` and returns the five reduced levels.
+fn run_gtao_depth_pyramid(program: &ExecutableProgram, source: &mut Texture, width: u32, height: u32) -> [Texture; 5] {
+	let mut reduced = std::array::from_fn(|level| {
+		let divisor = 2 << level;
+		empty_image((width / divisor).max(1), (height / divisor).max(1))
+	});
 	let mut view = half_resolution_view_data(program, width, height);
 	// Without a cascade fit, the pass leaves the bounds alone.
 	let mut bounds = program.buffer(RECEIVER_BOUNDS);
@@ -2535,10 +2542,9 @@ fn run_gtao_depth_pyramid(program: &ExecutableProgram, source: &mut Texture, wid
 	let mut descriptors = program.bindings();
 	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
 	descriptors.bind_texture("source_depth", source);
-	let [reduced_1, reduced_2, reduced_3] = &mut reduced;
-	descriptors.bind_image("reduced_depth_1", reduced_1);
-	descriptors.bind_image("reduced_depth_2", reduced_2);
-	descriptors.bind_image("reduced_depth_3", reduced_3);
+	for (name, image) in REDUCED_DEPTH_NAMES.into_iter().zip(&mut reduced) {
+		descriptors.bind_image(name, image);
+	}
 	descriptors.bind_buffer(RECEIVER_BOUNDS, &mut bounds);
 	descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
 	descriptors.bind_push_constant(&mut push_constant);
@@ -2589,7 +2595,7 @@ fn gtao_depth_pyramid_reduces_two_tiles_without_cross_tile_leakage() {
 	}
 	let mut source = Texture::from_texels(16, 8, &source_texels);
 
-	let [reduced_1, reduced_2, reduced_3] = run_gtao_depth_pyramid(&program, &mut source, 16, 8);
+	let [reduced_1, reduced_2, reduced_3, reduced_4, _] = run_gtao_depth_pyramid(&program, &mut source, 16, 8);
 
 	let expected_1: Vec<[f32; 4]> = (0..32u32)
 		.map(|block| {
@@ -2603,11 +2609,13 @@ fn gtao_depth_pyramid_reduces_two_tiles_without_cross_tile_leakage() {
 		.collect();
 	let (expected_2, ..) = reduce_nearest_nonzero_depth(&expected_1, 8, 4);
 	let (expected_3, ..) = reduce_nearest_nonzero_depth(&expected_2, 4, 2);
-	// The expected levels are 8x4, 4x2, and 2x1 texels.
+	let (expected_4, ..) = reduce_nearest_nonzero_depth(&expected_3, 2, 1);
+	// The expected levels are 8x4, 4x2, 2x1, and 1x1 texels. The last mip of a 1x1 mip above it keeps that texel.
 	for (level, expected, width) in [
 		(&reduced_1, &expected_1, 8),
 		(&reduced_2, &expected_2, 4),
 		(&reduced_3, &expected_3, 2),
+		(&reduced_4, &expected_4, 1),
 	] {
 		for (index, &texel) in (0..).zip(expected) {
 			assert_rgba_close(rgba(level, [index % width, index / width]), texel, 0.00001);
@@ -4510,7 +4518,8 @@ fn light_cluster_index(column: u32, row: u32, slice: u32) -> u32 {
 	(slice * LIGHT_CLUSTER_ROWS + row) * LIGHT_CLUSTER_COLUMNS + column
 }
 
-/// Verifies each cluster holds exactly the lights whose reach touches it, with one bit per light-table entry.
+/// Verifies each cluster holds exactly the local lights whose reach touches it, with one bit per light-table entry, and
+/// never a directional light, which material evaluation lights every pixel with before it reads its cluster.
 #[test]
 fn light_clusters_hold_the_lights_whose_reach_touches_them() {
 	use math::{Point, UnitVector};
@@ -4551,10 +4560,10 @@ fn light_clusters_hold_the_lights_whose_reach_touches_them() {
 	// At this exposure each light reaches 10 m.
 	let dim = 1.0 / 1024.0;
 
-	assert_eq!(run_light_clusters(&lights, dim, far_cluster), [0b101, 1 << 8]);
-	assert_eq!(run_light_clusters(&lights, dim, near_cluster), [0b10100, 0]);
+	assert_eq!(run_light_clusters(&lights, dim, far_cluster), [0b1, 1 << 8]);
+	assert_eq!(run_light_clusters(&lights, dim, near_cluster), [0b10000, 0]);
 	// At an exposure of one each light reaches 320 m, so only the cone facing away stays out of the view.
-	assert_eq!(run_light_clusters(&lights, 1.0, far_cluster), [0b10111, 1 << 8]);
+	assert_eq!(run_light_clusters(&lights, 1.0, far_cluster), [0b10011, 1 << 8]);
 }
 
 /* Directional shadow cascade fit */
@@ -4689,11 +4698,8 @@ fn run_receiver_bounds(scene: &ReceiverFitScene) -> besl::vm::Buffer {
 	let half_extent = RECEIVER_FIT_EXTENT / 2;
 	let mut depth = Texture::from_texels(RECEIVER_FIT_EXTENT, RECEIVER_FIT_EXTENT, &scene.device_depth);
 	let mut view = half_resolution_view_data(&program, half_extent, half_extent);
-	let mut reduced = [
-		empty_image(half_extent, half_extent),
-		empty_image(half_extent / 2, half_extent / 2),
-		empty_image(half_extent / 4, half_extent / 4),
-	];
+	let mut reduced: [Texture; 5] =
+		std::array::from_fn(|level| empty_image((half_extent >> level).max(1), (half_extent >> level).max(1)));
 	let mut fit = receiver_fit_buffer(&program, RECEIVER_FIT, &scene.shader_data);
 	let mut bounds = program.buffer(RECEIVER_BOUNDS);
 	let mut push_constant = program.push_constant_buffer();
@@ -4706,13 +4712,12 @@ fn run_receiver_bounds(scene: &ReceiverFitScene) -> besl::vm::Buffer {
 			tile % tiles * DEPTH_PYRAMID_WORKGROUP_WIDTH,
 			tile / tiles * DEPTH_PYRAMID_WORKGROUP_HEIGHT,
 		];
-		let [reduced_1, reduced_2, reduced_3] = &mut reduced;
 		let mut descriptors = program.bindings();
 		descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
 		descriptors.bind_texture("source_depth", &mut depth);
-		descriptors.bind_image("reduced_depth_1", reduced_1);
-		descriptors.bind_image("reduced_depth_2", reduced_2);
-		descriptors.bind_image("reduced_depth_3", reduced_3);
+		for (name, image) in REDUCED_DEPTH_NAMES.into_iter().zip(&mut reduced) {
+			descriptors.bind_image(name, image);
+		}
 		descriptors.bind_buffer(RECEIVER_BOUNDS, &mut bounds);
 		descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
 		descriptors.bind_push_constant(&mut push_constant);

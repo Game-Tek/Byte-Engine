@@ -43,6 +43,8 @@ Light: struct {
 
 LightingBuffer: struct {
 	light_count: u32,
+	// The table lists its directional lights first; this many of them.
+	directional_light_count: u32,
 	// The camera exposure as a linear factor.
 	exposure: f32,
 	// Scales the environment's light.

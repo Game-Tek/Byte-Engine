@@ -891,10 +891,12 @@ pub(super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2] {
 		HORIZON_OCCLUSION_SOURCE,
 		FAST_ACOS_SOURCE,
 		CONE_SPECULAR_OCCLUSION_SOURCE,
+		LAGARDE_SPECULAR_OCCLUSION_SOURCE,
 		TRACED_LIGHT_OCCLUSION_SOURCE,
 		BURLEY_DISTANCE_SOURCE,
 		BURLEY_TRANSMITTANCE_SOURCE,
 		TROWBRIDGE_REITZ_SOURCE,
+		DIRECT_SPECULAR_SOURCE,
 		IES_PROFILE_UV_SOURCE,
 		IES_PROFILE_SAMPLE_SOURCE,
 		SHADOW_RECEIVER_PLANE_SOURCE,
@@ -965,35 +967,20 @@ fn screen_space_indirect_diffuse_scope(tile: bool) -> Vec<Node<'static>> {
 		.collect()
 }
 
-/// Declares the screen-space reflection helpers from [`sources`], with the ray struct they share.
+/// Declares the screen-space reflection helpers from [`sources`].
 ///
-/// Material evaluation traces its reflection rays with them through `depth_pyramid`, and reads the light at their hits
-/// from the previous frame's lit image. They read `reflection_parameters`, `previous_lit`, and `previous_depth` of the
-/// material evaluation set.
+/// Material evaluation traces its reflection rays with them through the mips of `depth_pyramid`, and reads the light
+/// at their hits from the previous frame's lit image. They read `reflection_parameters`, `previous_lit`, and
+/// `previous_depth` of the material evaluation set.
 fn screen_space_reflection_scope() -> Vec<Node<'static>> {
-	let mut nodes = vec![
-		// One ray's screen-space path, in normalized image coordinates. Screen position and 1/z are both linear along a
-		// projected line.
-		Node::r#struct(
-			"ReflectionRay",
-			vec![
-				Node::member("start_uv", "vec2f"),
-				Node::member("end_uv", "vec2f"),
-				Node::member("inverse_start_z", "f32"),
-				Node::member("inverse_end_z", "f32"),
-			],
-		),
-	];
 	// Helpers follow the bindings they read, in dependency order.
-	nodes.extend(
-		[
-			REFLECTION_RAY_IS_BEHIND_SOURCE,
-			REFLECTION_WORLD_FRACTION_SOURCE,
-			REFLECTION_HISTORY_DEPTH_ERROR_SOURCE,
-			REFLECTION_HISTORY_RADIANCE_SOURCE,
-			TRACE_SCREEN_SPACE_REFLECTION_SOURCE,
-		]
-		.map(parse_besl_function),
-	);
-	nodes
+	[
+		REFLECTION_CELL_EXIT_SOURCE,
+		REFLECTION_WORLD_FRACTION_SOURCE,
+		REFLECTION_HISTORY_DEPTH_ERROR_SOURCE,
+		REFLECTION_HISTORY_RADIANCE_SOURCE,
+		TRACE_SCREEN_SPACE_REFLECTION_SOURCE,
+	]
+	.map(parse_besl_function)
+	.into()
 }

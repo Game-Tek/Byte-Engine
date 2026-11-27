@@ -270,6 +270,36 @@ pub struct LightData {
 	pub(crate) angular_radius_tangent: f32,
 }
 
+impl LightingData {
+	/// Writes the first [`MAX_LIGHTS`] of the lights `lights` yields into the table, directional lights first and each
+	/// kind in the order given, and sets both counts. `lights` is called twice, once to count the directional lights,
+	/// and must yield the same lights both times.
+	pub(crate) fn write_lights<I: Iterator<Item = LightData>>(&mut self, lights: impl Fn() -> I) {
+		let directional_count = lights().take(MAX_LIGHTS).filter(LightData::is_directional).count();
+		let (mut next_directional, mut next_local) = (0, directional_count);
+		for light in lights().take(MAX_LIGHTS) {
+			let slot = if light.is_directional() {
+				&mut next_directional
+			} else {
+				&mut next_local
+			};
+			self.lights[*slot] = light;
+			*slot += 1;
+		}
+		self.count = next_local as u32;
+		self.directional_count = directional_count as u32;
+	}
+}
+
+impl LightData {
+	/// The `light_type` shaders read for a directional light.
+	pub(crate) const DIRECTIONAL: u32 = 68;
+
+	fn is_directional(&self) -> bool {
+		self.light_type == Self::DIRECTIONAL
+	}
+}
+
 impl Default for LightData {
 	fn default() -> Self {
 		Self {
@@ -282,11 +312,14 @@ impl Default for LightData {
 
 /// The `LightingData` struct is the complete light table and per-frame lighting scales uploaded once per frame.
 ///
-/// Only the first `count` lights are current; shaders never read past them.
+/// Only the first `count` lights are current; shaders never read past them. The table lists its
+/// `directional_count` directional lights first, so material evaluation lights every pixel with them in one uniform
+/// loop and looks up light clusters only for the local lights after them. Fill it with [`Self::write_lights`].
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LightingData {
 	pub count: u32,
+	pub directional_count: u32,
 	/// The camera exposure as a linear factor. Material evaluation multiplies the light it writes by it, so scenes lit
 	/// with real-world intensities stay within the half-float range of the scene color target.
 	pub exposure: f32,
@@ -432,11 +465,12 @@ const _: () = assert!(std::mem::offset_of!(LightData, ies_c0_tangent) == 88);
 const _: () = assert!(std::mem::offset_of!(LightData, reach) == 92);
 const _: () = assert!(std::mem::offset_of!(LightData, angular_radius_tangent) == 96);
 
-const _: () = assert!(std::mem::size_of::<LightingData>() == 12 + 100 * MAX_LIGHTS);
+const _: () = assert!(std::mem::size_of::<LightingData>() == 16 + 100 * MAX_LIGHTS);
 const _: () = assert!(std::mem::offset_of!(LightingData, count) == 0);
-const _: () = assert!(std::mem::offset_of!(LightingData, exposure) == 4);
-const _: () = assert!(std::mem::offset_of!(LightingData, environment_intensity) == 8);
-const _: () = assert!(std::mem::offset_of!(LightingData, lights) == 12);
+const _: () = assert!(std::mem::offset_of!(LightingData, directional_count) == 4);
+const _: () = assert!(std::mem::offset_of!(LightingData, exposure) == 8);
+const _: () = assert!(std::mem::offset_of!(LightingData, environment_intensity) == 12);
+const _: () = assert!(std::mem::offset_of!(LightingData, lights) == 16);
 
 const _: () = assert!(std::mem::size_of::<LightClusterParameters>() == 64);
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, edge_slopes) == 48);
@@ -466,5 +500,30 @@ mod tests {
 		assert!(!material_data.set_textures([Some(3)]));
 		assert_eq!(material_data.textures[0], 3);
 		assert!(material_data.textures[1..].iter().all(|index| *index == u32::MAX));
+	}
+
+	/// Verifies the light table lists its directional lights first, each kind in scene order, and counts both, so
+	/// material evaluation's sun loop and cluster loop between them visit every light once.
+	#[test]
+	fn light_table_lists_directional_lights_first() {
+		// Point lights 0 and 2 and cone 3 around suns 1 and 4, told apart by their red channel.
+		let light = |light_type: u32, tag: f32| LightData {
+			light_type,
+			color: ghi::pod::Vec3f::new(tag, 0.0, 0.0),
+			..LightData::default()
+		};
+		let scene = [
+			light(0, 0.0),
+			light(LightData::DIRECTIONAL, 1.0),
+			light(0, 2.0),
+			light(1, 3.0),
+			light(LightData::DIRECTIONAL, 4.0),
+		];
+		let mut table: Box<LightingData> = bytemuck::allocation::zeroed_box();
+		table.write_lights(|| scene.iter().copied());
+
+		assert_eq!((table.count, table.directional_count), (5, 2));
+		let order: Vec<f32> = table.lights[..5].iter().map(|light| light.color.x).collect();
+		assert_eq!(order, [1.0, 4.0, 0.0, 2.0, 3.0]);
 	}
 }

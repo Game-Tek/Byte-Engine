@@ -1509,6 +1509,25 @@ fn a_response_curve_raises_the_magnitude_after_the_dead_zone_and_inversion_flips
 }
 
 #[test]
+fn a_quaternion_action_follows_its_quaternion_trigger_unchanged() {
+	let mut fixture = Fixture::new();
+	let headset_class = register_headset(&mut fixture.collector);
+	let headset = fixture.collector.create_device(&headset_class);
+	let mut sink = fixture.sink();
+	sink.actions.create(Action::new(
+		"View",
+		&[ActionBindingDescription::new("Headset.Orientation")],
+		Types::Quaternion,
+	));
+
+	let turned = Quaternion::from_euler_angles(0.2, -0.4, 0.1);
+	let resolved = gamepad(&mut fixture, &mut sink, headset, "Headset.Orientation", turned.into());
+	assert_eq!(resolved, [Value::Quaternion(turned)]);
+	let extracted: Quaternion = crate::input::Extract::extract(&resolved[0]);
+	assert_eq!(extracted, turned);
+}
+
+#[test]
 fn a_device_class_dead_zone_and_curve_apply_where_a_binding_sets_none() {
 	let mut fixture = Fixture::new();
 	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);

@@ -20,6 +20,8 @@ pub mod frame;
 pub mod image;
 pub mod instance;
 pub mod io;
+#[cfg(feature = "xr")]
+pub(crate) mod openxr;
 pub(crate) mod pipeline_binaries;
 pub mod queue;
 pub(crate) mod ray_tracing;

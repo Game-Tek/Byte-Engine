@@ -15,7 +15,6 @@ use crate::{
 	resources::image::{self as image_builder, ImageHandle},
 	resources::pipelines::raster as raster_pipeline,
 	resources::sampler::{self as sampler_builder, SamplerHandle},
-	platform::window,
 };
 
 /// The `TextureReadbackStorage` struct keeps one Metal transfer result alive for later CPU mapping.

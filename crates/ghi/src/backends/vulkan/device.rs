@@ -119,6 +119,9 @@ pub struct InnerDevice {
 	pub(super) queues: Vec<StoredQueue>,
 	/// Whether shaders can store to swapchain images, and their proxies, without declaring the format.
 	pub(super) swapchain_supports_formatless_storage_write: bool,
+	/// The XR runtime and the objects its session binds to, when the instance was created through one.
+	#[cfg(feature = "xr")]
+	pub(crate) xr: Option<(crate::backends::vulkan::openxr::Connection, crate::backends::vulkan::openxr::GraphicsBinding)>,
 }
 
 impl Drop for Device {

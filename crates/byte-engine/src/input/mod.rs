@@ -314,6 +314,24 @@ impl Extract<bool> for Value {
 	}
 }
 
+impl Extract<f32> for Value {
+	fn extract(&self) -> f32 {
+		match self {
+			Value::Float(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
+impl Extract<math::Quaternion> for Value {
+	fn extract(&self) -> math::Quaternion {
+		match self {
+			Value::Quaternion(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
 impl Extract<Axis2> for Value {
 	fn extract(&self) -> Axis2 {
 		match self {

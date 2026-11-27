@@ -30,6 +30,22 @@ impl Frame<'_> {
 			.map(|synchronizer| self.device.get_syncronizer_handles(synchronizer)[self.frame_key.sequence_index as usize]);
 		let command_buffer_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer.command_buffer)];
 
+		// XR views hand their images back to the runtime after the submission instead of presenting, so they wait on and
+		// signal no semaphore.
+		let xr_views = present_keys
+			.iter()
+			.filter_map(|present_key| self.device.swapchains[present_key.swapchain.index() as usize].xr_view)
+			.collect::<smallvec::SmallVec<[usize; 2]>>();
+		let window_keys = present_keys
+			.iter()
+			.filter(|present_key| {
+				self.device.swapchains[present_key.swapchain.index() as usize]
+					.xr_view
+					.is_none()
+			})
+			.copied()
+			.collect::<smallvec::SmallVec<[graphics_hardware_interface::PresentKey; 4]>>();
+		let present_keys = window_keys.as_slice();
 		let wait_semaphores = present_keys
 			.iter()
 			.map(|present_key| {
@@ -123,6 +139,20 @@ impl Frame<'_> {
 				),
 			}
 		}
+		// The runtime may use the queue while it takes the images back, and the lock is still held. The XR session is
+		// only created on the queue `vk_queue` locks, since the frame submits on the queue its command buffer names.
+		#[cfg(feature = "xr")]
+		if let Some(session) = self.device.xr.as_mut() {
+			debug_assert!(
+				xr_views.is_empty() || session.vk_queue_index == command_buffer.vk_queue_index,
+				"XR views must present from the queue the XR session was created on"
+			);
+			for &view in &xr_views {
+				session.release(view);
+			}
+		}
+		#[cfg(not(feature = "xr"))]
+		let _ = xr_views;
 		// The queue lock borrows the context, so release it before marking the fence as pending.
 		drop(vk_queue);
 		if let Some(handle) = synchronizer {

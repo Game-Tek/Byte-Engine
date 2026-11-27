@@ -66,6 +66,9 @@ pub(crate) struct Swapchain {
 	/// The window's size in pixels, which the swapchain takes when the surface reports none, as Wayland surfaces don't.
 	/// The renderer sets it through [`crate::context::Context::set_window_extent`] for each resize the window reports.
 	pub window_extent: vk::Extent2D,
+	/// The XR display view this swapchain shows, or `None` for a window's. A view's images belong to the XR runtime: it
+	/// has no surface or Vulkan swapchain, and no acquire or present semaphores.
+	pub xr_view: Option<usize>,
 }
 
 impl Swapchain {

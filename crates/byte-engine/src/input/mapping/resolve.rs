@@ -58,6 +58,10 @@ pub(in super::super) fn resolve_value<'records>(
 		Types::Float => resolve_float(mappings, mapping, record, read).map(Value::Float),
 		Types::Vector2 => resolve_vector2(mappings, record, read).map(Value::Vector2),
 		Types::Vector3 => resolve_vector3(mappings, mapping, record, read).map(Value::Vector3),
+		Types::Quaternion => match record.value {
+			Value::Quaternion(value) => Some(Value::Quaternion(value)),
+			_ => unsupported_conversion(),
+		},
 		_ => unsupported_conversion(),
 	}
 }

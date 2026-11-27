@@ -114,6 +114,13 @@ pub struct Context {
 	/// Behind a pointer, so the context state every command reads stays as compact as it is without ray tracing.
 	pub(crate) acceleration_structures: Box<crate::backends::vulkan::acceleration_structures::AccelerationStructures>,
 	pub(crate) shader_binding_tables: Vec<crate::backends::vulkan::ray_tracing::ShaderBindingTable>,
+
+	/// The running XR display, created on first use when the device was created through an XR runtime.
+	#[cfg(feature = "xr")]
+	pub(crate) xr: Option<crate::backends::vulkan::openxr::Session>,
+	/// Set once the XR session failed to start, so it isn't retried every frame.
+	#[cfg(feature = "xr")]
+	pub(crate) xr_failed: bool,
 }
 
 mod acceleration_structures;
@@ -126,3 +133,4 @@ pub(crate) use resources::unbacked_image;
 mod resources;
 mod runtime;
 mod traits;
+mod xr;

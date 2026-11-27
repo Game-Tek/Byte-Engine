@@ -78,6 +78,7 @@ pub use targets::sink::Sink;
 pub use lighting::sun::Sun;
 pub use targets::view::View;
 pub use targets::window::{CloseWindow, Features, Pointer, SetWindowCamera, SetWindowFeatures, SetWindowPointer, Window};
+pub use targets::xr_display::{SetXrCamera, XrDisplay};
 
 use crate::simulation::space::{Orientable, Positionable};
 
@@ -136,6 +137,24 @@ pub(crate) fn apply_pending_updates<T>(
 		}
 	}
 	applied
+}
+
+/// Builds the [`View`] the renderer draws one XR display view with: the camera's transform `po` places the tracking
+/// space in the world, and `pose` places the view in the tracking space and bounds its frustum.
+///
+/// The camera's near and far planes apply; its field of view doesn't. See [Views](/docs/reference/xr#views).
+pub fn make_xr_view_from_camera<T: Positionable + Orientable>(camera: &Camera, po: &T, pose: &ghi::platform::xr::ViewPose) -> View {
+	let rig = po.orientation();
+	let [x, y, z] = pose.position;
+	let position = po.position() + rig.rotate_vector(math::Vector::new(x, y, z));
+	let orientation = math::Orientation::try_from_maths(pose.orientation).unwrap_or_default();
+	View::new_asymmetric(
+		[pose.tan_left, pose.tan_right, pose.tan_up, pose.tan_down],
+		camera.near(),
+		camera.far(),
+		position,
+		rig.compose(orientation),
+	)
 }
 
 /// Builds the perspective [`View`] the renderer draws a camera with, placed and turned by `po`, for a render target

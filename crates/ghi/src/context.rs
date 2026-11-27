@@ -14,6 +14,25 @@ use crate::{
 	platform::window,
 };
 
+/// The `SwapchainTarget` enum names what a swapchain presents to, so windows and XR display views bind through one
+/// call, [`Context::bind`].
+pub enum SwapchainTarget<'a> {
+	/// A window's surface.
+	///
+	/// `desired_image_count` asks the presentation engine for that many images, clamped to what the backend and
+	/// surface support (Metal accepts only 2 or 3). `None` keeps the backend's default for `presentation_mode`.
+	/// `fallback_extent` is the window's size in pixels, from [`crate::platform::window::App::extent`], which a surface that
+	/// reports no size of its own takes; keep it current with [`Context::set_window_extent`].
+	Window {
+		handles: &'a window::Handles,
+		presentation_mode: PresentationModes,
+		desired_image_count: Option<u8>,
+		fallback_extent: Extent,
+	},
+	/// The view at this index of [`Context::xr_display`]. Its images have the view's recommended extent.
+	XrView(usize),
+}
+
 /// The `TextureReadback` struct owns the bytes and layout from one completed texture-transfer invocation.
 ///
 /// `bytes_per_row` and `bytes_per_image` describe the authoritative layout in `bytes`.
@@ -435,23 +454,40 @@ pub trait Context: ContextCreate {
 	/// Rendering only binds complete retained sets; resource overrides are not recorded per draw.
 	fn write(&mut self, descriptor_set_writes: &[descriptors::DescriptorWrite]);
 
-	/// Associates a swapchain with a window.
+	/// Creates a swapchain for a window or for one view of the XR display, and returns its handle.
 	///
-	/// `desired_image_count` asks the presentation engine for that many images, clamped to what the backend and
-	/// surface support (Metal accepts only 2 or 3). `None` keeps the backend's default for `presentation_mode`.
-	/// `fallback_extent` is the window's size in pixels, from [`crate::platform::window::App::extent`], which a surface that
-	/// reports no size of its own takes; keep it current with [`Self::set_window_extent`].
+	/// Acquire its images with [`Self::acquire_swapchain_image`] and present them through
+	/// [`crate::submission::queue::Queue::execute`] either way: an XR view's image is handed back to the runtime on present, and
+	/// once every view of the display has presented, the display's frame is sent. `uses` are the uses its images take.
 	///
-	/// Keep the window alive until the swapchain is destroyed, with [`Self::destroy_swapchain`] or when the context
-	/// drops: on some platforms, such as Wayland, destroying it still talks to the window.
-	fn bind_to_window(
-		&mut self,
-		window_os_handles: &window::Handles,
-		presentation_mode: PresentationModes,
-		desired_image_count: Option<u8>,
-		fallback_extent: Extent,
-		uses: Uses,
-	) -> SwapchainHandle;
+	/// For a window, keep it alive until the swapchain is destroyed, with [`Self::destroy_swapchain`] or when the
+	/// context drops: on some platforms, such as Wayland, destroying it still talks to the window.
+	///
+	/// # Panics
+	///
+	/// Panics for [`SwapchainTarget::XrView`] when [`Self::xr_display`] returns no display, or the view isn't one of it.
+	fn bind(&mut self, target: SwapchainTarget<'_>, uses: Uses) -> SwapchainHandle;
+
+	/// Returns the XR display this context can show, or `None` when the device has no XR runtime or no headset.
+	///
+	/// Bind one swapchain per view with [`SwapchainTarget::XrView`]. Backends without XR support return `None`. See
+	/// [XR](/docs/reference/xr).
+	fn xr_display(&mut self) -> Option<crate::platform::xr::Display> {
+		None
+	}
+
+	/// Returns every input control the XR display's tracked devices may report, so their triggers can be registered
+	/// before [`Self::poll_xr`] reports a value. Empty without an XR display.
+	fn xr_controls(&self) -> &[crate::platform::xr::Control] {
+		&[]
+	}
+
+	/// Appends what the XR display did since the last call to `events`: visibility and focus changes, the session's end,
+	/// and the controls that changed at the last acquired frame's display time.
+	///
+	/// Call it once per tick, after acquiring swapchain images, so input is sampled for the frame about to render. Does
+	/// nothing without an XR display.
+	fn poll_xr(&mut self, _events: &mut Vec<crate::platform::xr::Event>) {}
 
 	/// Acquires the swapchain image that `frame` will present.
 	///

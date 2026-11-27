@@ -151,8 +151,19 @@ pub struct GraphicsApplication {
 	render_images_ready: DefaultChannel<rendering::RenderImageReady>,
 	/// Size changes for open render images, which the renderer applies before each frame.
 	render_image_extents: DefaultListener<rendering::SetRenderImageExtent>,
-	/// Removals on the application's message scope, which stop the render images they name.
+	/// Removals on the application's message scope, which stop the render images and XR displays they name.
 	render_image_deletes: DefaultListener<DeleteMessage>,
+	/// XR displays the application creates, which the renderer opens before each frame.
+	xr_display_factory: (
+		Factory<rendering::XrDisplay>,
+		DefaultListener<CreateMessage<rendering::XrDisplay>>,
+	),
+	/// Camera changes for the open XR display, which the renderer applies before each frame.
+	xr_cameras: DefaultListener<rendering::SetXrCamera>,
+	/// The handle the open XR display was created with.
+	xr_display: Option<crate::core::handle::Handle>,
+	/// This tick's XR display events, kept between ticks so polling allocates nothing.
+	polled_xr_events: Vec<ghi::platform::xr::Event>,
 	/// This tick's window events, kept between ticks so polling allocates nothing.
 	polled_window_events: Vec<ghi::platform::window::Event>,
 	/// Each open window's size in pixels and display scale, as its last resize reported them, which
@@ -521,6 +532,9 @@ impl GraphicsApplication {
 		let render_images_ready = application.messages().channel();
 		let render_image_extents = application.messages().channel().listener();
 		let render_image_deletes = application.messages().channel().listener();
+		let xr_display_factory = application.messages().factory();
+		let xr_display_factory_listener = xr_display_factory.listener();
+		let xr_cameras = application.messages().channel().listener();
 
 		GraphicsApplication {
 			application,
@@ -542,6 +556,10 @@ impl GraphicsApplication {
 			render_images_ready,
 			render_image_extents,
 			render_image_deletes,
+			xr_display_factory: (xr_display_factory, xr_display_factory_listener),
+			xr_cameras,
+			xr_display: None,
+			polled_xr_events: Vec::new(),
 			polled_window_events: Vec::new(),
 			window_scales: Vec::new(),
 			ui_scale: (1.0, ui_scale),
@@ -872,6 +890,27 @@ impl GraphicsApplication {
 		self.gamepad_system.poll(&mut self.input, self.gamepad_device_class_handle);
 	}
 
+	/// Records the XR display's input and follows its focus and visibility, and returns whether its end should end the
+	/// run, which it does when no window remains.
+	fn process_xr_events(&mut self) -> bool {
+		let mut events = std::mem::take(&mut self.polled_xr_events);
+		self.renderer.poll_xr(&mut events);
+		let mut close = false;
+		for event in events.drain(..) {
+			if integrations::process_default_xr_input(&mut self.input, event) {
+				self.actions.cancel_seat(input::SeatHandle::stub());
+			}
+			if event == ghi::platform::xr::Event::Closed
+				&& let Some(display) = self.xr_display.take()
+			{
+				self.renderer.remove_xr_display(display);
+				close |= !self.renderer.has_windows();
+			}
+		}
+		self.polled_xr_events = events;
+		close
+	}
+
 	/// Adopts newly created windows, cameras, the cameras windows show, directional lights, and fogs before renderer
 	/// preparation.
 	fn prepare_renderer_state(&mut self) {
@@ -898,6 +937,21 @@ impl GraphicsApplication {
 		}
 		while let Some(delete) = self.render_image_deletes.read() {
 			self.renderer.remove_render_image(*delete.handle());
+			if self.xr_display == Some(*delete.handle()) {
+				self.renderer.remove_xr_display(*delete.handle());
+				self.xr_display = None;
+			}
+		}
+		while let Some(message) = self.xr_display_factory.1.read() {
+			let handle = message.handle();
+			if let Some(controls) = self.renderer.create_xr_display(handle, message.into_data()) {
+				// The display's devices exist from now on, so actions bound to them resolve.
+				integrations::register_xr_input(&mut self.input, controls);
+				self.xr_display = Some(handle);
+			}
+		}
+		while let Some(change) = self.xr_cameras.read() {
+			self.renderer.set_xr_camera(change.display(), change.camera());
 		}
 		for (index, scene) in self.scenes.iter_mut().enumerate() {
 			let id = SceneId::new(index);
@@ -1133,6 +1187,8 @@ impl GraphicsApplication {
 		}
 		let time = self.sample_frame_time(present_time, waited);
 
+		// Acquisition sampled the XR display's input for the frame it began, so it's recorded with the gamepads'.
+		close |= self.process_xr_events();
 		self.process_gamepad_events();
 
 		// Layers pull first, so the world's sink only resolves the input they passed. It pulls last and captures
@@ -1396,6 +1452,15 @@ impl GraphicsApplication {
 	/// into, then show it in the interface.
 	pub fn render_image_factory(&self) -> &Factory<rendering::RenderImage> {
 		&self.render_image_factory.0
+	}
+
+	/// Returns the factory used to request the [XR display](rendering::XrDisplay), which shows the world on the
+	/// connected headset from a camera.
+	///
+	/// The device must be created with `render.ghi.features.xr`. Next, bind actions to the `Headset`, `LeftHand`, and
+	/// `RightHand` device classes, and move the camera to move the player. See [XR](/docs/reference/xr).
+	pub fn xr_display_factory(&self) -> &Factory<rendering::XrDisplay> {
+		&self.xr_display_factory.0
 	}
 
 	/// Returns the application-owned namespace used by headed-runtime channels and factories.
@@ -1738,147 +1803,7 @@ mod pipeline;
 use crate::core::execution::waker::LoopWaker;
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn gamepad_analog_settings_keep_the_dead_zone_in_order_and_the_curve_above_zero() {
-		use crate::configuration::{ConfigurationValue, apply_setting};
-		let set = |analog, name, value: f64| {
-			apply_setting(
-				analog,
-				GAMEPAD_SETTINGS,
-				GAMEPAD_CONFIGURATION,
-				name,
-				&ConfigurationValue::Float(value),
-			)
-			.map(|(analog, _)| (analog.dead_zone.bounds(), analog.curve))
-		};
-		let narrow = GamepadAnalog {
-			dead_zone: input::DeadZone::new(0.1, 0.5).unwrap(),
-			curve: 1.0,
-		};
-
-		assert_eq!(set(GamepadAnalog::DEFAULT, "dead-zone.inner", 0.15), Ok(((0.15, 1.0), 1.0)));
-		assert_eq!(set(narrow, "dead-zone.outer", 0.9), Ok(((0.1, 0.9), 1.0)));
-		assert!(
-			set(narrow, "dead-zone.inner", 0.5).is_err(),
-			"an inner bound at the outer one"
-		);
-		assert!(
-			set(narrow, "dead-zone.outer", 0.05).is_err(),
-			"an outer bound below the inner one"
-		);
-		assert!(set(narrow, "dead-zone.outer", 1.5).is_err(), "an outer bound above 1");
-		assert_eq!(set(narrow, "response-curve", 2.0), Ok(((0.1, 0.5), 2.0)));
-		assert!(set(narrow, "response-curve", 0.0).is_err(), "an exponent of 0");
-	}
-
-	#[test]
-	fn idle_wait_runs_now_waits_for_the_earliest_deadline_or_waits_for_events() {
-		use ghi::platform::window::Wait;
-		let now = std::time::Instant::now();
-		let soon = now + std::time::Duration::from_millis(5);
-		let later = now + std::time::Duration::from_millis(50);
-		assert_eq!(idle_wait(true, None, None, now), Wait::Immediate);
-		assert_eq!(idle_wait(false, None, None, now), Wait::Forever);
-		assert_eq!(idle_wait(false, Some(now), None, now), Wait::Immediate);
-		assert_eq!(idle_wait(false, Some(later), None, now), Wait::Until(later));
-		assert_eq!(idle_wait(false, Some(later), Some(soon), now), Wait::Until(soon));
-		assert_eq!(idle_wait(false, None, Some(soon), now), Wait::Until(soon));
-	}
-
-	#[test]
-	fn unattended_period_is_one_frame_at_the_given_rate_and_a_missing_rate_stops_startup() {
-		assert_eq!(unattended_period(None), None);
-		assert_eq!(
-			unattended_period(Some(&Parameter::new("unattended", "50"))),
-			Some(std::time::Duration::from_millis(20))
-		);
-		for rate in ["", "0"] {
-			let stopped = std::panic::catch_unwind(|| unattended_period(Some(&Parameter::new("unattended", rate))));
-			assert!(stopped.is_err(), "{rate:?} is no rendering rate");
-		}
-	}
-
-	#[test]
-	fn next_frame_deadline_keeps_the_rate_and_moves_after_a_stall() {
-		let start = std::time::Instant::now();
-		let period = std::time::Duration::from_millis(20);
-		let overslept = start + std::time::Duration::from_millis(1);
-		let stalled = start + std::time::Duration::from_millis(100);
-
-		// Oversleeping a deadline does not push later deadlines back.
-		assert_eq!(next_frame_deadline(start, period, overslept), start + period);
-		// A stall restarts the schedule instead of owing the missed ticks.
-		assert_eq!(next_frame_deadline(start, period, stalled), stalled);
-	}
-
-	#[test]
-	fn frame_delta_passes_ordinary_intervals_and_caps_waits_and_stalls() {
-		let pace = MediaTime::from_micros(16_667);
-		let frame = MediaTime::from_micros(20_000);
-		let stall = MediaTime::from_seconds(1);
-
-		// A tick that neither waited nor stalled steps by what it measured.
-		assert_eq!(frame_delta(frame, pace, false), (frame, frame));
-		// A stall advances the clock in full but steps systems by at most four paces.
-		assert_eq!(frame_delta(stall, pace, false), (pace * STALL_FRAMES, stall));
-		// An idle wait steps by at most one pace, while the clock still advances by the whole wait.
-		assert_eq!(frame_delta(stall, pace, true), (pace, stall));
-		assert_eq!(frame_delta(frame, pace, true), (pace, frame));
-	}
-
-	#[test]
-	fn simulation_steps_accumulate_without_drift_and_drop_the_debt_past_the_frame_budget() {
-		let step = MediaTime::from_frames(1, 60).expect("expected test value");
-		let delta = MediaTime::from_frames(1, 144).expect("expected test value");
-		let mut pending = MediaTime::ZERO;
-		let mut simulated = MediaTime::ZERO;
-
-		for _ in 0..1_000 {
-			pending += delta;
-			let (steps, remainder) = simulation_steps(pending, step, 8);
-			pending = remainder;
-			simulated += step * i64::from(steps);
-		}
-
-		// Every frame's delta ends up either simulated or still pending, however the frame rate divides the step.
-		assert_eq!(simulated + pending, delta * 1_000);
-
-		// Debt past the frame budget is dropped.
-		assert_eq!(simulation_steps(step * 20 + step / 2, step, 8), (8, step / 2));
-	}
-
-	#[test]
-	fn rates_are_tied_within_a_small_reported_difference() {
-		let frame = |rate| MediaTime::from_frames(1, rate).expect("expected test value");
-
-		assert!(rates_are_tied(frame(60), frame(60)));
-		assert!(rates_are_tied(frame(60), MediaTime::from_seconds_f64(1.0 / 59.94)));
-		assert!(!rates_are_tied(frame(60), frame(30)));
-		assert!(!rates_are_tied(frame(60), frame(144)));
-	}
-
-	#[test]
-	fn startup_parameters_queue_only_configuration_under_the_prefix() {
-		let configuration = Configuration::new();
-		let port = configuration.register(RENDER_PASS_CONFIGURATION);
-		let parameters = [
-			Parameter::new("render.pass.bloom", "bypassed"),
-			Parameter::new("audio.master.gain", "0.5"),
-		];
-
-		queue_startup_parameters(&parameters, &configuration, RENDER_PASS_CONFIGURATION);
-
-		let update = port.read().expect("render-pass startup configuration");
-
-		assert_eq!(update.parameter(), "bloom");
-		assert_eq!(update.value(), &crate::configuration::ConfigurationValue::from("bypassed"));
-		assert!(port.read().is_none());
-		assert_eq!(configuration.events().len(), 1);
-	}
-}
+mod tests;
 
 /// Writes the metrics of a finished run to `path`: every retained tick as NDJSON when the extension is `ndjson`,
 /// otherwise the summary as JSON.
@@ -1970,3 +1895,4 @@ mod integrations;
 
 pub use defaults::{configure_default_baking, default_image_processor};
 pub use integrations::process_default_window_input;
+pub use integrations::{process_default_xr_input, register_xr_input};

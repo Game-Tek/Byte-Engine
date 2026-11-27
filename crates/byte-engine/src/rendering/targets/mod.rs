@@ -7,6 +7,7 @@ pub mod view;
 /// Per-output render target state passed to render passes.
 pub mod sink;
 pub mod window;
+pub mod xr_display;
 pub mod render_image;
 pub(crate) mod render_targets;
 pub mod screen_query;

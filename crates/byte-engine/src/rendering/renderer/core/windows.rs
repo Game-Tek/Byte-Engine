@@ -206,6 +206,7 @@ impl Renderer {
 
 		let frame = ghi::submission::queue::FrameRequest::new(self.started_frame_count, self.render_finished_synchronizer);
 		let mut present_time = None;
+		let mut xr_present_time = None;
 		let app = self.app.as_ref();
 
 		for (index, target) in self.sinks.iter_mut().enumerate() {
@@ -220,6 +221,28 @@ impl Renderer {
 				}
 				Some(SinkTarget::Image { image, extent, .. }) => {
 					self.acquisitions.1.push(SinkFrame::Image(*extent, *image));
+					continue;
+				}
+				// An XR view is acquired whenever its display shows frames, and the display paces the loop, so its display
+				// time wins over a window's. It has no image while the display is hidden or skips a frame, which isn't a
+				// problem worth reporting.
+				Some(SinkTarget::XrView { swapchain, .. }) => {
+					let sink_frame = match self.context.acquire_swapchain_image(frame, *swapchain) {
+						Some(acquisition) => {
+							xr_present_time = xr_present_time.or(acquisition.target_present_time());
+							SinkFrame::Acquired(
+								acquisition.present_key(),
+								acquisition.extent(),
+								*swapchain,
+								acquisition.view_pose(),
+							)
+						}
+						None => SinkFrame::Unusable,
+					};
+					match self.acquisitions.1.get_mut(index) {
+						Some(decided) => *decided = sink_frame,
+						None => self.acquisitions.1.push(sink_frame),
+					}
 					continue;
 				}
 				Some(SinkTarget::Window {
@@ -259,7 +282,7 @@ impl Renderer {
 			});
 
 			let sink_frame = match acquisition.filter(|_| problem.is_none()) {
-				Some(acquisition) => SinkFrame::Acquired(acquisition.present_key(), acquisition.extent(), *swapchain),
+				Some(acquisition) => SinkFrame::Acquired(acquisition.present_key(), acquisition.extent(), *swapchain, None),
 				None => SinkFrame::Unusable,
 			};
 			match self.acquisitions.1.get_mut(index) {
@@ -268,6 +291,6 @@ impl Renderer {
 			}
 		}
 
-		present_time
+		xr_present_time.or(present_time)
 	}
 }

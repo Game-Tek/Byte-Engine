@@ -41,6 +41,8 @@ impl GraphicsDevice {
 	/// - `display-link`: Makes each tick learn when its frame will be shown on Vulkan, through presentation timings.
 	///   Metal ignores it, since it paces every window by a display link and always reports that time. Defaults to
 	///   false.
+	/// - `ghi.features.xr`: Creates the device through the XR runtime, so an
+	///   [`XrDisplay`](crate::rendering::XrDisplay) can open. Defaults to false. See [XR](/docs/reference/xr).
 	pub fn new(parameters: impl Parameters, traces_rays: bool) -> Self {
 		Self::try_new(parameters, traces_rays).unwrap_or_else(|error| panic!("{error}"))
 	}
@@ -68,7 +70,8 @@ impl GraphicsDevice {
 			// A project that builds in no ray-traced technique doesn't ask the device for ray tracing.
 			.ray_tracing(flag("ghi.features.ray-tracing", traces_rays))
 			.pipeline_cache(parameters.get_parameter("pipeline-cache.path").is_some())
-			.display_link(flag("display-link", false));
+			.display_link(flag("display-link", false))
+			.xr(flag("ghi.features.xr", false));
 
 		let mut instance = match ghi::implementation::Instance::new(features) {
 			Ok(instance) => instance,

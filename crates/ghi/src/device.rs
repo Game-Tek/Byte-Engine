@@ -80,6 +80,8 @@ pub struct Features {
 	pub(crate) pipeline_cache: bool,
 	/// Whether Vulkan projects when the display shows each frame; see [`Self::display_link`].
 	pub(crate) display_link: bool,
+	/// Whether an XR runtime creates the device; see [`Self::xr`].
+	pub(crate) xr: bool,
 }
 
 impl Default for Features {
@@ -104,6 +106,7 @@ impl Features {
 			mesh_shading: true,
 			pipeline_cache: false,
 			display_link: false,
+			xr: false,
 		}
 	}
 
@@ -192,6 +195,17 @@ impl Features {
 	/// [`crate::PresentationModes::Inmediate`] ignore it, since nothing waits on the display.
 	pub fn display_link(mut self, display_link: bool) -> Self {
 		self.display_link = display_link;
+		self
+	}
+
+	/// Lets an XR runtime create the device, so the context can show an XR display. Off by default.
+	///
+	/// When no runtime is installed or no headset is connected, the device is created without one and a warning is
+	/// logged. Backends without XR support ignore it. Once the device exists, read the display with
+	/// [`crate::context::Context::xr_display`] and bind its views with [`crate::context::SwapchainTarget::XrView`].
+	/// See [XR](/docs/reference/xr).
+	pub fn xr(mut self, xr: bool) -> Self {
+		self.xr = xr;
 		self
 	}
 }

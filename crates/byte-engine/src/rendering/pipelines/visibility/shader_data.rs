@@ -427,6 +427,9 @@ pub(crate) struct ReflectionShaderParameters {
 	/// Turns the previous frame's device depth `d` into view depth as `numerator / (d + denominator_offset)`.
 	pub(crate) previous_depth_unproject_numerator: f32,
 	pub(crate) previous_depth_unproject_denominator_offset: f32,
+	/// One over each min depth pyramid mip's width and height in `x` and `y`, mip zero first. Each mip halves the one
+	/// above it and rounds down, so a mip's texel scale is not a power of two of mip zero's.
+	pub(crate) pyramid_inverse_extents: [[f32; 4]; 5],
 }
 
 /// The shader-facing structs must keep the exact layouts their GPU buffers are read with.
@@ -477,11 +480,12 @@ const _: () = assert!(std::mem::offset_of!(LightClusterParameters, edge_slopes) 
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, near) == 56);
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, depth_slice_scale) == 60);
 
-const _: () = assert!(std::mem::size_of::<ReflectionShaderParameters>() == 80);
+const _: () = assert!(std::mem::size_of::<ReflectionShaderParameters>() == 160);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_exposure) == 64);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, history_valid) == 68);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_numerator) == 72);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_denominator_offset) == 76);
+const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, pyramid_inverse_extents) == 80);
 
 #[cfg(test)]
 mod tests {

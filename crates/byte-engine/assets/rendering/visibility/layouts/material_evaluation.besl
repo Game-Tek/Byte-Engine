@@ -58,6 +58,9 @@ ReflectionParameters: struct {
 	history_valid: u32,
 	previous_depth_unproject_numerator: f32,
 	previous_depth_unproject_denominator_offset: f32,
+	// One over each min depth pyramid mip's extent in x and y, mip zero first, which turn a cell into the coordinate a
+	// reflection ray reads it at.
+	pyramid_inverse_extents: vec4f[5],
 }
 
 // The backdrop's light blends between pixels, so a refracted lookup moves smoothly. Its depth reads the pixel it falls

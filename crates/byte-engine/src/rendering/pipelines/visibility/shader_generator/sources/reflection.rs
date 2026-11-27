@@ -4,16 +4,16 @@
 // The helpers read the `reflection_parameters`, `previous_lit`, and `previous_depth` bindings that
 // `screen_space_reflection_scope` declares, and the shared `depth_pyramid` binding. Each helper only calls helpers declared above it.
 
-// Returns the ray parameter at which a ray leaves the pyramid cell of `cell_size` mip-zero texels that holds
-// `position`. The ray runs from `start` along a path whose reciprocal components are `inverse_delta`, both in mip-zero
-// texels. `boundary` picks the cell side the ray heads for, one where the path grows and zero where it shrinks, and
-// `nudge` puts the exit a hair inside the next cell, so the next read lands there. FidelityFX SSSR's
-// `FFX_SSSR_AdvanceRay` builds the same boundary planes.
+// Returns the ray parameter at which a ray leaves pyramid cell `cell`, `cell_size` mip-zero texels wide, along a path
+// whose reciprocal components are `inverse_delta`, in mip-zero texels. `boundary` picks the cell side the ray heads for
+// on each axis, one where the path grows and zero where it shrinks, and `exit_offset` is the hair past that side the
+// exit lies at, so the next read lands in the next cell, less the path's start. FidelityFX SSSR's
+// `FFX_SSSR_AdvanceRay` builds the same boundary planes. The march computes `boundary` and `exit_offset` once per ray
+// and finds each cell once, so a call divides by nothing.
 pub(crate) const REFLECTION_CELL_EXIT_SOURCE: &str = r#"
-reflection_cell_exit: fn (position: vec2f, cell_size: f32, boundary: vec2f, nudge: vec2f, start: vec2f, inverse_delta: vec2f) -> f32 {
-	let plane_x: f32 = (floor(position.x / cell_size) + boundary.x) * cell_size + nudge.x;
-	let plane_y: f32 = (floor(position.y / cell_size) + boundary.y) * cell_size + nudge.y;
-	return min((plane_x - start.x) * inverse_delta.x, (plane_y - start.y) * inverse_delta.y);
+reflection_cell_exit: fn (cell: vec2f, cell_size: f32, boundary: vec2f, exit_offset: vec2f, inverse_delta: vec2f) -> f32 {
+	let plane: vec2f = (cell + boundary) * cell_size + exit_offset;
+	return min(plane.x * inverse_delta.x, plane.y * inverse_delta.y);
 }
 "#;
 
@@ -164,10 +164,13 @@ trace_screen_space_reflection: fn (
 		end_clip = mix(start_clip, end_clip, kept_fraction);
 		ray_length = ray_length * kept_fraction;
 	}
+	// The path's two ends' inverse depths, which project them and interpolate depth along it, each taken once.
+	let inverse_start_z: f32 = 1.0 / start_clip.w;
+	let inverse_far_z: f32 = 1.0 / end_clip.w;
 
 	// The path is clipped in normalized image coordinates, which do not depend on the pyramid's resolution.
-	let origin_uv: vec2f = vec2f(0.5 + 0.5 * start_clip.x / start_clip.w, 0.5 - 0.5 * start_clip.y / start_clip.w);
-	let far_uv: vec2f = vec2f(0.5 + 0.5 * end_clip.x / end_clip.w, 0.5 - 0.5 * end_clip.y / end_clip.w);
+	let origin_uv: vec2f = vec2f(0.5 + 0.5 * start_clip.x * inverse_start_z, 0.5 - 0.5 * start_clip.y * inverse_start_z);
+	let far_uv: vec2f = vec2f(0.5 + 0.5 * end_clip.x * inverse_far_z, 0.5 - 0.5 * end_clip.y * inverse_far_z);
 	// Past the screen's edge the depth pyramid repeats mirrored, so a ray keeps marching into the mirrored copy instead
 	// of ending at the border. Mirrored depth is only a plausible stand-in for the unseen scene, so the path is cut this
 	// far past each edge, in image widths, and hits fade out on the way there. Every step lands where the mirrored copy
@@ -191,7 +194,7 @@ trace_screen_space_reflection: fn (
 	// Screen position and 1/z are both linear along the projected ray, so cutting both at the same fraction keeps the
 	// ray on its line.
 	ray_length = ray_length * reflection_world_fraction(exit_fraction, start_clip.w, end_clip.w);
-	let inverse_end_z: f32 = mix(1.0 / start_clip.w, 1.0 / end_clip.w, exit_fraction);
+	let inverse_end_z: f32 = mix(inverse_start_z, inverse_far_z, exit_fraction);
 	let end_z: f32 = 1.0 / inverse_end_z;
 
 	// Rays walk the min depth pyramid hierarchically, as AMD's FidelityFX SSSR (`FFX_SSSR_HierarchicalRaymarch`) does:
@@ -206,19 +209,26 @@ trace_screen_space_reflection: fn (
 	// block the pyramid reduces into it; texel coordinates past the image's edge read the mirrored copy.
 	let extent: vec2u = texture_size(material_evaluation.depth_pyramid);
 	let texel_extent: vec2f = vec2f(f32(extent.x), f32(extent.y));
+	// The extent does not stay live through the march: the hit's coordinate comes back through mip zero's texel scale.
 	let start: vec2f = origin_uv * texel_extent;
 	let delta: vec2f = (mix(origin_uv, far_uv, exit_fraction) - origin_uv) * texel_extent;
-	let inverse_start_z: f32 = 1.0 / start_clip.w;
 	let inverse_delta_z: f32 = inverse_end_z - inverse_start_z;
-	// A path that does not move along an axis never reaches that axis's cell planes.
+	// A path that does not move along an axis never reaches that axis's cell planes, and one whose depth stays put
+	// never meets a cell's nearest depth.
 	let inverse_delta: vec2f = vec2f(
 		if (delta.x != 0.0) { 1.0 / delta.x } else { 1000000000.0 },
 		if (delta.y != 0.0) { 1.0 / delta.y } else { 1000000000.0 }
 	);
+	let inverse_delta_z_reciprocal: f32 = if (inverse_delta_z != 0.0) { 1.0 / inverse_delta_z } else { 0.0 };
+	// Which side of a cell the ray leaves through, and the hair past it the exit lies at, less the start, are the same
+	// for every cell of the ray.
 	let boundary: vec2f = vec2f(if (delta.x >= 0.0) { 1.0 } else { 0.0 }, if (delta.y >= 0.0) { 1.0 } else { 0.0 });
-	let nudge: vec2f = vec2f(if (delta.x >= 0.0) { 0.005 } else { -0.005 }, if (delta.y >= 0.0) { 0.005 } else { -0.005 });
+	let exit_offset: vec2f = vec2f(
+		if (delta.x >= 0.0) { 0.005 } else { -0.005 },
+		if (delta.y >= 0.0) { 0.005 } else { -0.005 }
+	) - start;
 	// Start at the edge of the origin's texel, so the first read is not the ray's own pixel.
-	let t: f32 = reflection_cell_exit(start, 1.0, boundary, nudge, start, inverse_delta);
+	let t: f32 = reflection_cell_exit(vec2f(floor(start.x), floor(start.y)), 1.0, boundary, exit_offset, inverse_delta);
 	let level: u32 = 0;
 	// The half-resolution pyramid keeps the nearest depth of each 2x2 block, which can put the ray's own surface in
 	// front of its first texels. A texel the ray is behind only counts as a hit once the ray was seen in front of the
@@ -226,40 +236,48 @@ trace_screen_space_reflection: fn (
 	let was_in_front: bool = false;
 	let hit: bool = false;
 	// Rays that need more reads than this, long paths through cluttered depth, miss and keep the environment.
+	//
+	// Each step divides by nothing on its common paths: a mip's cell size and its inverse are powers of two built from
+	// their float bits, the cell is found once, the exit compares the ray's depth where it leaves the cell instead of
+	// solving for where it meets the cell's depth, and each mip's texel scale comes from `reflection_parameters`. Only a
+	// ray that meets a cell's depth divides, to move onto it.
 	for (let iteration: u32 = 0; iteration < 32; iteration = iteration + 1) {
 		if (t >= 1.0) {
 			break;
 		}
 		let position: vec2f = start + delta * t;
 		let inverse_z: f32 = inverse_start_z + inverse_delta_z * t;
-		let cell_size: f32 = f32(1 << level);
-		let cell: vec2f = vec2f(floor(position.x / cell_size), floor(position.y / cell_size));
-		// Each mip halves the one above it and rounds down, as the pyramid image is sized.
-		let level_extent: vec2f = vec2f(f32(max(extent.x >> level, 1)), f32(max(extent.y >> level, 1)));
-		let scene_z: f32 = texture_lod(material_evaluation.depth_pyramid, (cell + vec2f(0.5, 0.5)) / level_extent, f32(level)).x;
-		let exit_t: f32 = reflection_cell_exit(position, cell_size, boundary, nudge, start, inverse_delta);
+		let cell_size: f32 = uint_bits_to_float((127 + level) << 23);
+		let inverse_cell_size: f32 = uint_bits_to_float((127 - level) << 23);
+		let cell: vec2f = vec2f(floor(position.x * inverse_cell_size), floor(position.y * inverse_cell_size));
+		// Mip `level` is its own size, each mip half the one above it rounded down, so its texel scale is not the cell
+		// size over mip zero's extent.
+		let texel_scale: vec4f = material_evaluation.reflection_parameters.pyramid_inverse_extents[level];
+		let scene_z: f32 = texture_lod(
+			material_evaluation.depth_pyramid,
+			(cell + vec2f(0.5, 0.5)) * vec2f(texel_scale.x, texel_scale.y),
+			f32(level)
+		).x;
+		let exit_t: f32 = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
 		// Background holds zero depth and nothing to hit. Comparing inverse depths, `scene_z * inverse_z > 1`, needs
 		// no division.
 		if (scene_z == 0.0 || scene_z * inverse_z > 1.0) {
 			was_in_front = true;
-			// Only a ray heading away from the camera can reach the cell's nearest depth inside it.
-			let surface_t: f32 = if (inverse_delta_z < 0.0 && scene_z != 0.0) {
-				(1.0 / scene_z - inverse_start_z) / inverse_delta_z
-			} else {
-				2.0
-			};
-			if (surface_t < exit_t) {
-				t = surface_t;
-				if (level == 0) {
-					hit = true;
-					break;
-				}
-				level = level - 1;
+			// Still in front where it leaves the cell, the ray passes over it, and the next mip may hold open space.
+			// Depth is linear along the path, so between the two tests the ray stays in front too.
+			if (scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0) {
+				t = exit_t;
+				// Mip four is the pyramid's last.
+				level = min(level + 1, 4);
 				continue;
 			}
-			t = exit_t;
-			// Mip four is the pyramid's last.
-			level = min(level + 1, 4);
+			// The ray, heading away from the camera, meets the cell's nearest depth inside it: move onto it.
+			t = (1.0 / scene_z - inverse_start_z) * inverse_delta_z_reciprocal;
+			if (level == 0) {
+				hit = true;
+				break;
+			}
+			level = level - 1;
 			continue;
 		}
 		if (level > 0) {
@@ -278,7 +296,8 @@ trace_screen_space_reflection: fn (
 		return miss;
 	}
 
-	let hit_uv: vec2f = (start + delta * t) / texel_extent;
+	let mip_zero_scale: vec4f = material_evaluation.reflection_parameters.pyramid_inverse_extents[0];
+	let hit_uv: vec2f = (start + delta * t) * vec2f(mip_zero_scale.x, mip_zero_scale.y);
 	let hit_distance: f32 = ray_length * reflection_world_fraction(t, start_clip.w, end_z);
 	let radiance: vec4f = reflection_history_radiance(material_evaluation, origin + direction * hit_distance);
 	if (radiance.w == 0.0) {

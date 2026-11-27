@@ -2367,6 +2367,16 @@ fn trace_floor_reflection(scene: ReflectionScene, previous_scene: Option<Reflect
 	] {
 		parameters.write(member, value).expect("reflection parameters");
 	}
+	// The fixture's pyramid starts at half of `REFLECTION_EXTENT` and halves exactly down to its last mip.
+	for level in 0..5 {
+		let scale = ((REFLECTION_EXTENT / 2) >> level) as f32;
+		parameters
+			.write(
+				Place::from("pyramid_inverse_extents").at(level),
+				Value::Vec4F([1.0 / scale, 1.0 / scale, 0.0, 0.0]),
+			)
+			.expect("reflection pyramid scales");
+	}
 	let mut depth_pyramid = reflection_depth_pyramid(scene);
 	let (mut previous_lit, mut previous_depth) = reflection_previous_frame(previous_scene.unwrap_or(scene), PREVIOUS_EXPOSURE);
 	let mut results = executable.buffer("results");

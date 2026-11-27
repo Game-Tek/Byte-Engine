@@ -42,6 +42,19 @@ fn pyramid_extent(half_extent: Extent) -> Extent {
 	)
 }
 
+/// Returns one over the width and height of each mip of the pyramid a sink of `sink_extent` gets, mip zero first, in
+/// `x` and `y` of each entry.
+///
+/// Reflection rays read the pyramid's cells at these scales, since each mip rounds its halved extent down and its
+/// scale is not a power of two of mip zero's.
+pub(super) fn mip_inverse_extents(sink_extent: Extent) -> [[f32; 4]; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] {
+	let extent = pyramid_extent(sink_extent.scaled_down(2));
+	std::array::from_fn(|level| {
+		let mip = extent.mip(level as u32);
+		[1.0 / mip.width() as f32, 1.0 / mip.height() as f32, 0.0, 0.0]
+	})
+}
+
 /// The `ScreenViewData` struct gives half-resolution screen-space passes compact camera reconstruction constants.
 ///
 /// Shaders rebuild a view-space position from a pixel and its linear depth, and project a view-space position
@@ -231,6 +244,20 @@ mod tests {
 
 	use super::*;
 	use crate::rendering::View;
+
+	/// Verifies each mip's texel scale follows the extent the mip has, which rounds its halved size down, and not a
+	/// power of two of mip zero's.
+	#[test]
+	fn mip_inverse_extents_follow_each_rounded_down_mip() {
+		let scales = mip_inverse_extents(Extent::rectangle(3840, 2036));
+		// Half of 2036 is 1018, which halves to 509, 254, 127, and 63.
+		for (scale, [width, height]) in scales
+			.iter()
+			.zip([[1920, 1018], [960, 509], [480, 254], [240, 127], [120, 63]])
+		{
+			assert_eq!([scale[0], scale[1]], [1.0 / width as f32, 1.0 / height as f32]);
+		}
+	}
 
 	#[test]
 	fn screen_view_reconstructs_pixel_rays_and_reversed_depth() {

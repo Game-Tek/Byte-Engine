@@ -737,6 +737,12 @@ material_evaluation_suffix: fn () -> void {
 	// The light table lists its directional lights first. Every pixel visits all of them, so this loop is uniform
 	// across the dispatch and reads no cluster: a scene lit only by suns never runs the cluster lookup below.
 	let directional_light_count: u32 = material_evaluation.lighting_data.directional_light_count;
+	// The sun visibility pass resolved every sun's shadow map and contact shadows for every opaque pixel, sun slot `s`
+	// in channel `s`, so the pixel's texel is read once for all of its suns.
+	let suns_visibility: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
+	if (!transparent && directional_light_count != 0) {
+		suns_visibility = fetch(material_evaluation.sun_visibility, pixel_coordinates);
+	}
 	for (let light_index: u32 = 0; light_index < directional_light_count; light_index = light_index + 1) {
 		// A sun keeps the direction its light travels in `position`.
 		let L: vec3f = vec3f(0.0, 0.0, 0.0) - material_evaluation.lighting_data.lights[light_index].position;
@@ -764,10 +770,7 @@ material_evaluation_suffix: fn () -> void {
 		let shadow_view0: u32 = material_evaluation.lighting_data.lights[light_index].shadow_views[0];
 		if (shadow_view0 != 0) {
 			if (!transparent) {
-				// The sun visibility pass resolved every sun's shadow map and contact shadows for every opaque
-				// pixel, sun slot `s` in channel `s`.
 				let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-				let suns_visibility: vec4f = fetch(material_evaluation.sun_visibility, pixel_coordinates);
 				let sun_visibility_value: f32 = suns_visibility.x;
 				if (sun_slot == 1) {
 					sun_visibility_value = suns_visibility.y;

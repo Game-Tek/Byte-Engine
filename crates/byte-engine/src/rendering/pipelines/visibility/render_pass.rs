@@ -1188,7 +1188,7 @@ impl VisibilityRenderPass {
 		let acceleration_structures = frame_work
 			.and_then(|work| work.acceleration_structures)
 			.filter(|_| surfel_grid.is_some() || probe_updates.is_some());
-		self.reflections.prepare(frame, history);
+		self.reflections.prepare(frame, sink.extent(), history);
 		// The height fog pass lights the fog unshadowed while the march's pipelines compile, so they don't hold the
 		// frame back.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));

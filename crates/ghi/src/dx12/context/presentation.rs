@@ -246,6 +246,7 @@ impl Device {
 			extent,
 			present_time,
 			target_present_time,
+			view_pose: None,
 		})
 	}
 

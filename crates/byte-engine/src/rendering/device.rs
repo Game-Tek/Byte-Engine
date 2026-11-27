@@ -41,6 +41,8 @@ impl GraphicsDevice {
 	/// - `display-link`: Makes each tick learn when its frame will be shown on Vulkan, through presentation timings.
 	///   Metal ignores it, since it paces every window by a display link and always reports that time. Defaults to
 	///   false.
+	/// - `ghi.features.xr`: Creates the device through the XR runtime, so an
+	///   [`XrDisplay`](crate::rendering::XrDisplay) can open. Defaults to false. See [XR](/docs/reference/xr).
 	pub fn new(parameters: impl Parameters) -> Self {
 		Self::try_new(parameters).unwrap_or_else(|error| panic!("{error}"))
 	}
@@ -73,7 +75,8 @@ impl GraphicsDevice {
 					|| flag(crate::rendering::pipelines::visibility::PROBE_GI_ENABLED_PARAMETER, false),
 			))
 			.pipeline_cache(parameters.get_parameter("pipeline-cache.path").is_some())
-			.display_link(flag("display-link", false));
+			.display_link(flag("display-link", false))
+			.xr(flag("ghi.features.xr", false));
 
 		let mut instance = match ghi::implementation::Instance::new(features) {
 			Ok(instance) => instance,

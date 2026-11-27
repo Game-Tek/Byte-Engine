@@ -101,6 +101,90 @@ fn parse_artnet_ipv4_parameter(parameter: Option<&Parameter>, default: Ipv4Addr)
 
 impl crate::core::message::Message for ghi::window::Event {}
 
+/// Registers a device class for each tracked device of an XR display, with a trigger for each of its `controls`, and
+/// creates one device per class, so XR input can be bound like any other.
+///
+/// Call it once, when the renderer opens the display. Next, record the display's events with
+/// [`process_default_xr_input`]. See [Devices](/docs/reference/xr#devices).
+pub fn register_xr_input<A: std::alloc::Allocator + Clone>(
+	collector: &mut input::InputCollector<A>,
+	controls: &[ghi::xr::Control],
+) {
+	let mut classes = smallvec::SmallVec::<[(ghi::xr::Device, input::device::DeviceClassHandle); 3]>::new();
+	for control in controls {
+		let class = match classes.iter().find(|(device, _)| *device == control.device) {
+			Some((_, class)) => *class,
+			None => {
+				let class = collector.register_device_class(control.device.class_name());
+				classes.push((control.device, class));
+				class
+			}
+		};
+		// The trigger's name is the control's path without its class, such as `Trigger` for `LeftHand.Trigger`.
+		let name = control.name.rsplit_once('.').map_or(control.name, |(_, name)| name);
+		match control.default {
+			ghi::xr::ControlValue::Bool(value) => {
+				collector.register_trigger(&class, name, input::trigger::TriggerDescription::new(value));
+			}
+			ghi::xr::ControlValue::Float(value) => {
+				collector.register_trigger(&class, name, input::trigger::TriggerDescription::new(value));
+			}
+			ghi::xr::ControlValue::Vector2([x, y]) => {
+				collector.register_trigger(&class, name, input::trigger::TriggerDescription::new(input::Axis2::new(x, y)));
+			}
+			ghi::xr::ControlValue::Vector3([x, y, z]) => {
+				collector.register_trigger(
+					&class,
+					name,
+					input::trigger::TriggerDescription::new(input::Axis3::new(x, y, z)),
+				);
+			}
+			ghi::xr::ControlValue::Quaternion(value) => {
+				collector.register_trigger(&class, name, input::trigger::TriggerDescription::new(value));
+			}
+		}
+	}
+	for (_, class) in &classes {
+		collector.create_device(class);
+	}
+}
+
+/// Records one XR display event into the devices [`register_xr_input`] created.
+///
+/// When the display takes focus away or stops being shown, the seat's queued and retained records are discarded and the
+/// function returns `true`, as [`process_default_window_input`] does for a window that loses focus. Cancel your sinks'
+/// held actions when it does.
+pub fn process_default_xr_input<A: std::alloc::Allocator + Clone>(
+	collector: &mut input::InputCollector<A>,
+	event: ghi::xr::Event,
+) -> bool {
+	let seat = input::SeatHandle::stub();
+	match event {
+		ghi::xr::Event::Input { device, control, value } => {
+			let Some(device) = collector
+				.devices_by_class_name(device.class_name())
+				.and_then(|mut devices| devices.next())
+			else {
+				return false;
+			};
+			let value = match value {
+				ghi::xr::ControlValue::Bool(value) => input::Value::Bool(value),
+				ghi::xr::ControlValue::Float(value) => input::Value::Float(value),
+				ghi::xr::ControlValue::Vector2([x, y]) => input::Value::Vector2(input::Axis2::new(x, y)),
+				ghi::xr::ControlValue::Vector3([x, y, z]) => input::Value::Vector3(input::Axis3::new(x, y, z)),
+				ghi::xr::ControlValue::Quaternion(value) => input::Value::Quaternion(value),
+			};
+			collector.record(seat, device, input::TriggerReference::Name(control), value, None);
+			false
+		}
+		ghi::xr::Event::Unfocused | ghi::xr::Event::Hidden => {
+			collector.reset_seat(seat);
+			true
+		}
+		ghi::xr::Event::Visible | ghi::xr::Event::Focused | ghi::xr::Event::Closed => false,
+	}
+}
+
 /// Records a GHI window event into the standard pointer, mouse, and keyboard devices, as used in `window`, the handle
 /// of the window the event came from, which the actions it resolves report.
 ///

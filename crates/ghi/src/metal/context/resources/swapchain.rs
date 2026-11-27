@@ -63,6 +63,7 @@ impl Context {
 			extent,
 			present_time: swapchain.presented_instant.map(|(_, instant)| instant),
 			target_present_time,
+			view_pose: None,
 		})
 	}
 

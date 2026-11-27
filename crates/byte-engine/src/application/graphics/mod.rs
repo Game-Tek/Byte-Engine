@@ -151,8 +151,19 @@ pub struct GraphicsApplication {
 	render_images_ready: DefaultChannel<rendering::RenderImageReady>,
 	/// Size changes for open render images, which the renderer applies before each frame.
 	render_image_extents: DefaultListener<rendering::SetRenderImageExtent>,
-	/// Removals on the application's message scope, which stop the render images they name.
+	/// Removals on the application's message scope, which stop the render images and XR displays they name.
 	render_image_deletes: DefaultListener<DeleteMessage>,
+	/// XR displays the application creates, which the renderer opens before each frame.
+	xr_display_factory: (
+		Factory<rendering::XrDisplay>,
+		DefaultListener<CreateMessage<rendering::XrDisplay>>,
+	),
+	/// Camera changes for the open XR display, which the renderer applies before each frame.
+	xr_cameras: DefaultListener<rendering::SetXrCamera>,
+	/// The handle the open XR display was created with.
+	xr_display: Option<crate::core::factory::Handle>,
+	/// This tick's XR display events, kept between ticks so polling allocates nothing.
+	polled_xr_events: Vec<ghi::xr::Event>,
 	/// This tick's window events, kept between ticks so polling allocates nothing.
 	polled_window_events: Vec<ghi::window::Event>,
 	/// Each open window's size in pixels and display scale, as its last resize reported them, which
@@ -518,6 +529,9 @@ impl GraphicsApplication {
 		let render_images_ready = application.messages().channel();
 		let render_image_extents = application.messages().channel().listener();
 		let render_image_deletes = application.messages().channel().listener();
+		let xr_display_factory = application.messages().factory();
+		let xr_display_factory_listener = xr_display_factory.listener();
+		let xr_cameras = application.messages().channel().listener();
 
 		GraphicsApplication {
 			application,
@@ -539,6 +553,10 @@ impl GraphicsApplication {
 			render_images_ready,
 			render_image_extents,
 			render_image_deletes,
+			xr_display_factory: (xr_display_factory, xr_display_factory_listener),
+			xr_cameras,
+			xr_display: None,
+			polled_xr_events: Vec::new(),
 			polled_window_events: Vec::new(),
 			window_scales: Vec::new(),
 			ui_scale: (1.0, ui_scale),
@@ -875,6 +893,27 @@ impl GraphicsApplication {
 		self.gamepad_system.poll(&mut self.input, self.gamepad_device_class_handle);
 	}
 
+	/// Records the XR display's input and follows its focus and visibility, and returns whether its end should end the
+	/// run, which it does when no window remains.
+	fn process_xr_events(&mut self) -> bool {
+		let mut events = std::mem::take(&mut self.polled_xr_events);
+		self.renderer.poll_xr(&mut events);
+		let mut close = false;
+		for event in events.drain(..) {
+			if integrations::process_default_xr_input(&mut self.input, event) {
+				self.actions.cancel_seat(input::SeatHandle::stub());
+			}
+			if event == ghi::xr::Event::Closed
+				&& let Some(display) = self.xr_display.take()
+			{
+				self.renderer.remove_xr_display(display);
+				close |= !self.renderer.has_windows();
+			}
+		}
+		self.polled_xr_events = events;
+		close
+	}
+
 	/// Adopts newly created windows, cameras, the cameras windows show, directional lights, and fogs before renderer
 	/// preparation.
 	fn prepare_renderer_state(&mut self) {
@@ -901,6 +940,21 @@ impl GraphicsApplication {
 		}
 		while let Some(delete) = self.render_image_deletes.read() {
 			self.renderer.remove_render_image(*delete.handle());
+			if self.xr_display == Some(*delete.handle()) {
+				self.renderer.remove_xr_display(*delete.handle());
+				self.xr_display = None;
+			}
+		}
+		while let Some(message) = self.xr_display_factory.1.read() {
+			let handle = message.handle();
+			if let Some(controls) = self.renderer.create_xr_display(handle, message.into_data()) {
+				// The display's devices exist from now on, so actions bound to them resolve.
+				integrations::register_xr_input(&mut self.input, controls);
+				self.xr_display = Some(handle);
+			}
+		}
+		while let Some(change) = self.xr_cameras.read() {
+			self.renderer.set_xr_camera(change.display(), change.camera());
 		}
 		for (index, scene) in self.scenes.iter_mut().enumerate() {
 			let id = SceneId::new(index);
@@ -1140,6 +1194,8 @@ impl GraphicsApplication {
 		}
 		let time = self.sample_frame_time(present_time, waited);
 
+		// Acquisition sampled the XR display's input for the frame it began, so it's recorded with the gamepads'.
+		close |= self.process_xr_events();
 		self.process_gamepad_events();
 
 		// Layers pull first, so the world's sink only resolves the input they passed. It pulls last and captures
@@ -1403,6 +1459,15 @@ impl GraphicsApplication {
 	/// into, then show it in the interface.
 	pub fn render_image_factory(&self) -> &Factory<rendering::RenderImage> {
 		&self.render_image_factory.0
+	}
+
+	/// Returns the factory used to request the [XR display](rendering::XrDisplay), which shows the world on the
+	/// connected headset from a camera.
+	///
+	/// The device must be created with `render.ghi.features.xr`. Next, bind actions to the `Headset`, `LeftHand`, and
+	/// `RightHand` device classes, and move the camera to move the player. See [XR](/docs/reference/xr).
+	pub fn xr_display_factory(&self) -> &Factory<rendering::XrDisplay> {
+		&self.xr_display_factory.0
 	}
 
 	/// Returns the application-owned namespace used by headed-runtime channels and factories.
@@ -1993,3 +2058,4 @@ pub use defaults::{
 pub use integrations::process_default_window_input;
 #[cfg(feature = "dmx")]
 pub use integrations::setup_default_dmx;
+pub use integrations::{process_default_xr_input, register_xr_input};

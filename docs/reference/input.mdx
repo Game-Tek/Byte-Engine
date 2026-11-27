@@ -23,6 +23,9 @@ Each class has triggers:
 - `Keyboard.W`, `Keyboard.Space`, `Keyboard.Period`, `Keyboard.Backspace`, `Keyboard.Character`
 - `Gamepad.LeftStick`, `Gamepad.RightStick`, `Gamepad.X`, `Gamepad.RightTrigger`
 
+An open [XR display](/docs/reference/xr#devices) adds `Headset`, `LeftHand`,
+and `RightHand`, such as `Headset.Orientation` and `RightHand.Trigger`.
+
 Each device class declares its named inputs and the value type that each input
 produces.
 
@@ -145,7 +148,7 @@ following table lists the conversions that action bindings support:
 | Integer | None | Action bindings don't convert integer trigger values. |
 | Vector2 | Vector2, Vector3 | A Vector2 value passes through unchanged. A Vector3 action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
 | Vector3 | Vector2, Vector3 | Converting to Vector2 keeps `x` and `y` and drops `z`. A Vector3 value passes through unchanged. |
-| Quaternion | None | Action bindings don't convert quaternion trigger values. |
+| Quaternion | Quaternion | A Quaternion value passes through unchanged. Dead zones, response curves, and inversion don't apply to it. |
 | RGBA | None | Action bindings don't convert color trigger values. |
 
 These rules apply when a sink resolves device triggers through action

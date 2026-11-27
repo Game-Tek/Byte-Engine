@@ -42,9 +42,16 @@ impl InnerDevice {
 		let vk_entry = &instance.entry;
 		let vk_instance = &instance.instance;
 
+		// An XR runtime names the GPU its headset is connected to, and that GPU must still meet the requirements below.
+		#[cfg(feature = "xr")]
+		let xr_physical_device = instance.xr.as_ref().map(|xr| xr.physical_device(vk_instance)).transpose()?;
+		#[cfg(not(feature = "xr"))]
+		let xr_physical_device: Option<vk::PhysicalDevice> = None;
+
 		let physical_devices = unsafe { vk_instance.enumerate_physical_devices() }
 			.or(Err("Failed to enumerate physical devices"))?
 			.into_iter()
+			.filter(|&physical_device| xr_physical_device.is_none_or(|xr_device| xr_device == physical_device))
 			.filter(|&physical_device| {
 				settings.gpu.is_none_or(|gpu_name| {
 					let properties = unsafe { vk_instance.get_physical_device_properties(physical_device) };
@@ -328,6 +335,14 @@ impl InnerDevice {
 			device_create_info = device_create_info.push(&mut present_timing_features);
 		}
 
+		// An XR runtime adds the device extensions it needs to the ones above.
+		#[cfg(feature = "xr")]
+		let device = match &instance.xr {
+			Some(xr) => xr.create_device(vk_entry, vk_instance, physical_device, &device_create_info)?,
+			None => unsafe { vk_instance.create_device(physical_device, &device_create_info, None) }
+				.map_err(|result| crate::vulkan::instance::creation_error(result, "Failed to create a device"))?,
+		};
+		#[cfg(not(feature = "xr"))]
 		let device = unsafe { vk_instance.create_device(physical_device, &device_create_info, None) }
 			.map_err(|result| crate::vulkan::instance::creation_error(result, "Failed to create a device"))?;
 
@@ -348,7 +363,26 @@ impl InnerDevice {
 			.min()
 			.unwrap_or(0);
 
+		// The XR session submits on the first queue selection's queue, which renders.
+		#[cfg(feature = "xr")]
+		let xr = instance.xr.clone().zip(stored_queues.first()).map(|(connection, queue)| {
+			let (queue_family_index, queue_index) = vk_queue_keys[queue.vk_queue_index];
+			(
+				connection,
+				crate::vulkan::openxr::GraphicsBinding {
+					instance: vk_instance.handle(),
+					physical_device,
+					device: device.handle(),
+					queue_family_index,
+					queue_index,
+					vk_queue_index: queue.vk_queue_index,
+				},
+			)
+		});
+
 		Ok(InnerDevice {
+			#[cfg(feature = "xr")]
+			xr,
 			debug_utils: settings
 				.validation
 				.then(|| ash::ext::debug_utils::Device::load(vk_instance, &device)),

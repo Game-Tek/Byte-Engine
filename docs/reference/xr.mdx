@@ -1,0 +1,133 @@
+---
+title: XR
+description: Look up what an XR display is, how its views are posed, projected, sized, and timed, the events it reports, and the head and hand inputs it records.
+icon: Glasses
+---
+
+An XR display is a head-mounted display that the renderer draws a camera into,
+one sink per view, paced by the display rather than by a window. This page
+specifies XR displays, their views, their frame timing, their events, and the
+input devices they add. The engine reaches the display through an XR runtime,
+which an application never addresses directly.
+
+## Objects
+
+| Object | Role |
+| --- | --- |
+| XR runtime | The platform service that tracks the headset and controllers and shows the frames. The [backends](#backends) table lists the runtimes the engine drives. |
+| XR display | A headset the runtime reports, with one camera attached, showing the world. Each of its views becomes one sink, numbered with the windows and render images in creation order. |
+| View | One image the display shows per frame, such as one eye. A display has one or more views, in the order the runtime reports them; a stereo headset has two, left then right. |
+| View pose | The position and orientation a view is rendered from, and the four field-of-view tangents that bound it, all in the [tracking space](#tracking-space). Each frame gives every view a new pose. |
+| Rig | The camera attached to an XR display. Its transform places the tracking space in the world. |
+
+## Enabling
+
+| Rule | Behavior |
+| --- | --- |
+| Parameter | `render.ghi.features.xr`, `false` by default. While it's `true`, the device is created through the XR runtime. |
+| No runtime | When no runtime is installed or no headset is connected, the device is created without one, one warning is logged, and no XR display opens. |
+| Backends | Only the backends the [backends](#backends) table lists open XR displays. On the others, the parameter logs one warning and does nothing else. |
+| Windows | An application may open no window. It then runs while an XR display is open. |
+
+## XR displays
+
+| Rule | Behavior |
+| --- | --- |
+| Creation | An `XrDisplay` created on the application's message scope with a camera opens the runtime's first headset before the next frame, or once one connects. A second `XrDisplay` while one is open is logged and left out. |
+| Extent | Each view's sink extent is the runtime's recommended extent for that view, in pixels. The [render scale](/docs/reference/rendering#render-scale) applies to it as to a window. |
+| Render graph | Each view records its scene's pipelines and the passes registered for all sinks, but not those registered for windows. Its last pass writes the view's image. |
+| Camera changes | A `SetXrCamera` message on the application's message scope, naming the handle the display was created with and a camera, makes every view follow that camera from the next frame on. A message naming no open display is logged and left out. |
+| Removal | A `DeleteMessage` on the application's message scope naming the handle the display was created with stops rendering it before the next frame and drops its passes. |
+| Final target | `BGRAu8` as the last pass wrote it, the same display-encoded color a window stores. The runtime shows it as sRGB. |
+| Depth | Not sent to the runtime. |
+| Mirror | None. No window shows what the display shows. |
+
+## Views
+
+| Rule | Behavior |
+| --- | --- |
+| View matrix | The rig's world transform composed with the view pose: the view sits at the rig's transform of the pose's position, looks along the rig's rotation of the pose's orientation applied to +Z, and keeps that orientation's roll. |
+| Projection | Asymmetric, from the pose's tangents, with the rig camera's near and far distances and the reversed depth that [Coordinates and units](/docs/reference/conventions#camera-and-clip-space) defines. |
+| Projection bounds | A point at depth d along the view direction maps to clip x = −1 at d × tan left, 1 at d × tan right, y = −1 at d × tan down, and 1 at d × tan up. Tan left and tan down are negative. |
+| Equal tangents | When tan right = −tan left = t × a and tan up = −tan down = t, the projection equals that of a camera with vertical field 2 × atan t and aspect ratio a. |
+| Rig field of view | Not used. The tangents replace the camera's field of view and aspect ratio. |
+| Frame-wide work | Detail levels, shadow views, and exposure follow the display's first view, as they follow each scene's [first sink](/docs/reference/rendering#pipelines-and-passes). |
+
+## Tracking space
+
+| Rule | Behavior |
+| --- | --- |
+| Origin | The floor-level play area's center, with +Y up, when the runtime reports one. Otherwise the runtime's seated origin at the head's height when the session started. |
+| Axes | Those of [Coordinates and units](/docs/reference/conventions#axes): +X right, +Y up, +Z forward, left-handed, in meters. |
+| Conversion | A runtime whose space is right-handed with −Z forward converts a position (x, y, z) to (x, y, −z) and an orientation quaternion (x, y, z, w) to (−x, −y, z, w). |
+| Poses | Every view pose and every pose input is in the tracking space, before the rig's transform. |
+
+## Frame timing
+
+| Rule | Behavior |
+| --- | --- |
+| Pacing | While the display is visible, it paces the loop: the tick waits for the runtime's frame instead of a window's display, and neither the skipped-frame pace nor `max-frame-rate` applies. |
+| Display time | The tick's display time is the runtime's predicted time for showing the frame, and view poses and pose inputs are predicted for that time. See [Tick time](/docs/reference/time#tick-time). |
+| Not rendering | A frame the runtime marks as not shown renders nothing, and the runtime receives an empty frame. |
+| Frames in flight | The runtime's limit, at most the renderer's two. |
+| Hidden display | While the display is hidden, the loop paces as it would without one. |
+| Presenting | A frame reaches the runtime once every view of the display has finished recording, with the poses each view was rendered with. |
+
+## Events
+
+| Event | Cause | Effect |
+| --- | --- | --- |
+| `Visible` | The runtime shows the application's frames. | The display renders and paces the loop. |
+| `Focused` | The runtime also routes the controllers' input to the application. | Input from the display's devices is recorded. |
+| `Unfocused` | The runtime keeps showing frames but takes the input, such as for its own menu. | The seat resets and every action in progress is cancelled, as when a window loses focus. |
+| `Hidden` | The runtime stops showing the application's frames. | The seat resets and the display stops rendering. |
+| `Closed` | The runtime ends the application's session, or the headset is lost. | The display closes. The run ends when no window or other XR display remains. |
+
+## Devices
+
+An open XR display adds three [device classes](/docs/reference/input#device-classes),
+each with one device. A trigger exists only when the connected controller has
+the control; the runtime's controller layout decides which do.
+
+| Class | Device |
+| --- | --- |
+| `Headset` | The head. |
+| `LeftHand` | The controller in the left hand. |
+| `RightHand` | The controller in the right hand. |
+
+| Trigger | Classes | Type | Value |
+| --- | --- | --- | --- |
+| `Position` | All | Vector3 | The tracked point in the tracking space, in meters: the head's center, or the grip's center. |
+| `Orientation` | All | Quaternion | The rotation from the tracking space's axes to the head's, or to the grip's, with +Z out of the front of the fist. |
+| `AimPosition` | Hands | Vector3 | The origin of the ray the controller points along. |
+| `AimOrientation` | Hands | Quaternion | The rotation whose +Z is the ray the controller points along. |
+| `Trigger` | Hands | Float | How far the trigger is pulled, from 0 to 1. |
+| `TriggerClick` | Hands | Boolean | The trigger is pulled past its click. |
+| `Trackpad` | Hands | Vector2 | Where the thumb touches the trackpad, from −1 to 1 on each axis, with +X right and +Y forward. (0, 0) while it isn't touched. |
+| `TrackpadClick` | Hands | Boolean | The trackpad is pressed down. |
+| `TrackpadTouch` | Hands | Boolean | The thumb touches the trackpad. |
+| `Grip` | Hands | Boolean | The grip buttons are squeezed. |
+| `Menu` | Hands | Boolean | The menu button is pressed. |
+
+| Rule | Behavior |
+| --- | --- |
+| Recording | A value is recorded each tick it changes, at the tick's display time. Poses the runtime can't track that tick aren't recorded, so the last tracked pose stays. |
+| Focus | Values are recorded only while the display is `Focused`. |
+| Seat | Every device belongs to the stub seat. |
+
+## Backends
+
+| Backend | Runtime | Graphics |
+| --- | --- | --- |
+| Linux | Any OpenXR 1.0 runtime with Vulkan support, such as Monado or SteamVR. | Vulkan |
+| macOS | None | — |
+| Windows | None | — |
+
+| Runtime | Controller layouts |
+| --- | --- |
+| OpenXR | Vive controller, which has every hand trigger above. The Khronos simple controller, which has `Position`, `Orientation`, `AimPosition`, `AimOrientation`, `TriggerClick`, and `Menu`. |
+
+## Rust API
+
+- [`rendering` module](/docs/api/latest/byte_engine/rendering)
+- [`input` module](/docs/api/latest/byte_engine/input)

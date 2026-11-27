@@ -150,8 +150,8 @@ type PipelineManagerId = usize;
 /// How one sink takes part in the frame being prepared.
 #[derive(Clone, Copy)]
 enum SinkFrame {
-	/// The frame renders into this acquired swapchain image and presents it.
-	Acquired(ghi::PresentKey, Extent, ghi::SwapchainHandle),
+	/// The frame renders into this acquired swapchain image and presents it, from this pose when it's an XR view's.
+	Acquired(ghi::PresentKey, Extent, ghi::SwapchainHandle, Option<ghi::xr::ViewPose>),
 	/// No part of the window can be seen, so the frame skips it without acquiring, unless a screenshot captures it.
 	Hidden,
 	/// The window had no usable swapchain image, so the frame skips it.
@@ -196,20 +196,28 @@ enum SinkTarget {
 		/// The extent the image renders at, in pixels.
 		extent: Extent,
 	},
+	/// One view of the XR display, such as one eye. Every view of the display shares its handle.
+	XrView {
+		/// The handle the application created the XR display with.
+		handle: Handle,
+		/// The scene the display shows, which is always the world.
+		scene: SceneId,
+		swapchain: ghi::SwapchainHandle,
+	},
 }
 
 impl SinkTarget {
 	/// The handle the application created the window or render image with.
 	fn handle(&self) -> Handle {
 		match self {
-			SinkTarget::Window { handle, .. } | SinkTarget::Image { handle, .. } => *handle,
+			SinkTarget::Window { handle, .. } | SinkTarget::Image { handle, .. } | SinkTarget::XrView { handle, .. } => *handle,
 		}
 	}
 
 	/// The scene the sink shows.
 	fn scene(&self) -> SceneId {
 		match self {
-			SinkTarget::Window { scene, .. } | SinkTarget::Image { scene, .. } => *scene,
+			SinkTarget::Window { scene, .. } | SinkTarget::Image { scene, .. } | SinkTarget::XrView { scene, .. } => *scene,
 		}
 	}
 }
@@ -1408,6 +1416,7 @@ impl Renderer {
 
 		let frame = ghi::queue::FrameRequest::new(self.started_frame_count, self.render_finished_synchronizer);
 		let mut present_time = None;
+		let mut xr_present_time = None;
 		let app = self.app.as_ref();
 
 		for (index, target) in self.sinks.iter_mut().enumerate() {
@@ -1422,6 +1431,28 @@ impl Renderer {
 				}
 				Some(SinkTarget::Image { image, extent, .. }) => {
 					self.acquisitions.1.push(SinkFrame::Image(*extent, *image));
+					continue;
+				}
+				// An XR view is acquired whenever its display shows frames, and the display paces the loop, so its display
+				// time wins over a window's. It has no image while the display is hidden or skips a frame, which isn't a
+				// problem worth reporting.
+				Some(SinkTarget::XrView { swapchain, .. }) => {
+					let sink_frame = match self.context.acquire_swapchain_image(frame, *swapchain) {
+						Some(acquisition) => {
+							xr_present_time = xr_present_time.or(acquisition.target_present_time());
+							SinkFrame::Acquired(
+								acquisition.present_key(),
+								acquisition.extent(),
+								*swapchain,
+								acquisition.view_pose(),
+							)
+						}
+						None => SinkFrame::Unusable,
+					};
+					match self.acquisitions.1.get_mut(index) {
+						Some(decided) => *decided = sink_frame,
+						None => self.acquisitions.1.push(sink_frame),
+					}
 					continue;
 				}
 				Some(SinkTarget::Window {
@@ -1461,7 +1492,7 @@ impl Renderer {
 			});
 
 			let sink_frame = match acquisition.filter(|_| problem.is_none()) {
-				Some(acquisition) => SinkFrame::Acquired(acquisition.present_key(), acquisition.extent(), *swapchain),
+				Some(acquisition) => SinkFrame::Acquired(acquisition.present_key(), acquisition.extent(), *swapchain, None),
 				None => SinkFrame::Unusable,
 			};
 			match self.acquisitions.1.get_mut(index) {
@@ -1470,7 +1501,7 @@ impl Renderer {
 			}
 		}
 
-		present_time
+		xr_present_time.or(present_time)
 	}
 
 	/// Returns the player's motion preference, as [`Self::set_motion`] last set it.
@@ -1656,15 +1687,21 @@ impl Renderer {
 				{
 					let _span = debug_span!("Renderer::build_sinks", cameras = self.cameras.len()).entered();
 					for (sink_id, camera_handle) in self.sink_cameras.iter() {
-						let (SinkFrame::Acquired(_, extent, _) | SinkFrame::Image(extent, _)) = swapchains[*sink_id] else {
-							continue;
+						let (pose, extent) = match swapchains[*sink_id] {
+							SinkFrame::Acquired(_, extent, _, pose) => (pose, extent),
+							SinkFrame::Image(extent, _) => (None, extent),
+							_ => continue,
 						};
 						let Some((_, camera)) = self.cameras.iter().find(|(handle, _)| handle == camera_handle) else {
 							continue;
 						};
 
 						let shown = |handle: Handle| transforms.get(handle).cloned().unwrap_or_default();
-						let view = make_perspective_view_from_camera(camera, &shown(*camera_handle), extent);
+						// An XR view renders from the pose its image was acquired for, with the camera as the tracking space.
+						let view = match pose {
+							Some(pose) => crate::rendering::make_xr_view_from_camera(camera, &shown(*camera_handle), &pose),
+							None => make_perspective_view_from_camera(camera, &shown(*camera_handle), extent),
+						};
 						let scene = scene_of(&self.sinks, *sink_id);
 						let lighting = &self.scenes[scene.index()];
 						let sink = Sink::new(view, extent, *sink_id)
@@ -1700,7 +1737,7 @@ impl Renderer {
 					}
 					// A window with its own graph shows no scene, so its sink has no camera and an identity view.
 					for sink_id in &self.window_graphs {
-						let SinkFrame::Acquired(_present_key, extent, _swapchain) = swapchains[*sink_id] else {
+						let SinkFrame::Acquired(_present_key, extent, _swapchain, _) = swapchains[*sink_id] else {
 							continue;
 						};
 						sinks.push(
@@ -1963,7 +2000,7 @@ impl Renderer {
 			ScreenshotCapture::FinalSwapchain => {
 				// The frame's acquisitions are decided before captures resolve.
 				let target = match self.acquisitions.1[sink] {
-					SinkFrame::Acquired(_, _, swapchain) => ghi::ImageOrSwapchain::Swapchain(swapchain),
+					SinkFrame::Acquired(_, _, swapchain, _) => ghi::ImageOrSwapchain::Swapchain(swapchain),
 					SinkFrame::Image(_, image) => image.into(),
 					SinkFrame::Hidden | SinkFrame::Unusable | SinkFrame::Removed => {
 						return Err(RendererScreenshotError::SinkUnavailable);
@@ -2124,6 +2161,11 @@ impl Renderer {
 			.position(|target| target.as_ref().is_some_and(|target| target.handle() == handle))
 	}
 
+	/// Whether any window is open.
+	pub(crate) fn has_windows(&self) -> bool {
+		self.open_windows().next().is_some()
+	}
+
 	/// Every open window with its sink.
 	fn open_windows(&self) -> impl Iterator<Item = (SinkId, ghi::window::WindowId, Handle)> {
 		self.sinks
@@ -2131,15 +2173,15 @@ impl Renderer {
 			.enumerate()
 			.filter_map(|(sink_id, target)| match target.as_ref()? {
 				SinkTarget::Window { window, handle, .. } => Some((sink_id, *window, *handle)),
-				SinkTarget::Image { .. } => None,
+				SinkTarget::Image { .. } | SinkTarget::XrView { .. } => None,
 			})
 	}
 
-	/// The final target of the open sink `sink_id`, which its terminal pass writes: its window's swapchain or its render
-	/// image.
+	/// The final target of the open sink `sink_id`, which its terminal pass writes: its window's or XR view's swapchain,
+	/// or its render image.
 	fn final_target(&self, sink_id: SinkId) -> MainRenderTarget {
 		match self.sinks[sink_id].as_ref().expect("Only open sinks build passes.") {
-			SinkTarget::Window { swapchain, .. } => {
+			SinkTarget::Window { swapchain, .. } | SinkTarget::XrView { swapchain, .. } => {
 				MainRenderTarget::new(ghi::ImageOrSwapchain::Swapchain(*swapchain), self.context.swapchain_format())
 			}
 			SinkTarget::Image { image, .. } => MainRenderTarget::new((*image).into(), self.context.swapchain_format()),
@@ -2188,11 +2230,13 @@ impl Renderer {
 
 		match window {
 			Ok((window, handles, window_extent)) => {
-				let swapchain_handle = self.context.bind_to_window(
-					&handles,
-					presentation_mode,
-					self.swapchain_images,
-					window_extent,
+				let swapchain_handle = self.context.bind(
+					ghi::context::SwapchainTarget::Window {
+						handles: &handles,
+						presentation_mode,
+						desired_image_count: self.swapchain_images,
+						fallback_extent: window_extent,
+					},
 					ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource,
 				);
 				if self.present_interval.is_some() {
@@ -2259,6 +2303,90 @@ impl Renderer {
 		}));
 		self.open_scene_sink(sink_id, render_image.camera());
 		image
+	}
+
+	/// Opens the XR display the device shows, one sink per view, each showing the world from `display`'s camera, and
+	/// returns the controls its devices may report, so their input triggers can be registered.
+	///
+	/// Returns `None` and logs why when the device has no XR display or one is already open. Next, change its camera
+	/// with [`Self::set_xr_camera`], drain its events with [`Self::poll_xr`], and close it with
+	/// [`Self::remove_xr_display`]. See [XR displays](/docs/reference/xr#xr-displays).
+	pub fn create_xr_display(&mut self, handle: Handle, display: XrDisplay) -> Option<&[ghi::xr::Control]> {
+		if self
+			.sinks
+			.iter()
+			.flatten()
+			.any(|target| matches!(target, SinkTarget::XrView { .. }))
+		{
+			log::warn!(
+				"The XR display was not opened. The most likely cause is that one is already open. Change the open display's camera with `SetXrCamera` instead."
+			);
+			return None;
+		}
+		let Some(xr_display) = self.context.xr_display() else {
+			log::warn!(
+				"The XR display was not opened. The most likely cause is that the device has no XR runtime or headset. Set `render.ghi.features.xr` to `true`, start the runtime, and connect the headset."
+			);
+			return None;
+		};
+		for view in 0..xr_display.views.len() {
+			let swapchain = self.context.bind(
+				ghi::context::SwapchainTarget::XrView(view),
+				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource,
+			);
+			let sink_id = self.sinks.len();
+			self.sinks.push(Some(SinkTarget::XrView {
+				handle,
+				scene: SceneId::WORLD,
+				swapchain,
+			}));
+			self.open_scene_sink(sink_id, display.camera());
+		}
+		Some(self.context.xr_controls())
+	}
+
+	/// Makes every view of the XR display created with `handle` follow `camera` from the next frame on.
+	///
+	/// A handle that names no open XR display is logged and left out.
+	pub fn set_xr_camera(&mut self, handle: Handle, camera: Handle) {
+		let views = self
+			.sinks
+			.iter()
+			.enumerate()
+			.filter(|(_, target)| matches!(target, Some(SinkTarget::XrView { handle: view, .. }) if *view == handle))
+			.map(|(sink_id, _)| sink_id)
+			.collect::<SmallVec<[SinkId; 2]>>();
+		if views.is_empty() {
+			log::warn!(
+				"The XR display's camera was not changed. The most likely cause is a handle that names no open XR display. Send the change after the tick that created the display."
+			);
+			return;
+		}
+		for (sink, shown) in &mut self.sink_cameras {
+			if views.contains(sink) {
+				*shown = camera;
+			}
+		}
+		self.redraw_requested = true;
+	}
+
+	/// Stops rendering the XR display created with `handle`, destroying its view swapchains. Does nothing for any other
+	/// handle.
+	pub fn remove_xr_display(&mut self, handle: Handle) {
+		for sink_id in 0..self.sinks.len() {
+			let taken = self.sinks[sink_id]
+				.take_if(|target| matches!(target, SinkTarget::XrView { handle: view, .. } if *view == handle));
+			if let Some(SinkTarget::XrView { swapchain, .. }) = taken {
+				self.context.destroy_swapchain(swapchain);
+				self.forget_sink(sink_id);
+			}
+		}
+	}
+
+	/// Appends what the XR display did since the last call to `events`, sampled for the frame acquired last; see
+	/// [`ghi::context::Context::poll_xr`]. Call it after [`Self::acquire_swapchain_images`].
+	pub(crate) fn poll_xr(&mut self, events: &mut Vec<ghi::xr::Event>) {
+		self.context.poll_xr(events);
 	}
 
 	/// Shows `camera`'s scene on the new sink `sink_id` and closes the render graph, which the first sink does.
@@ -2448,7 +2576,7 @@ use crate::{
 	metrics::{MetricId, MetricKind, Metrics},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, PipelineManagerServer, RenderImage, SceneId, ShownTransforms, Sink,
-		Sun, View, make_perspective_view_from_camera,
+		Sun, View, XrDisplay, make_perspective_view_from_camera,
 		pipeline_manager::PipelineManager,
 		render_pass::RenderPassReturn,
 		window::{self, Window},

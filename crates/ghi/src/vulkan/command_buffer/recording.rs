@@ -877,6 +877,41 @@ impl CommandBufferRecording<'_> {
 		}
 	}
 
+	/// Copies `source`'s bytes into `destination`, an image of the same extent and of a format with the same texel
+	/// size, without converting them, as a blit into an sRGB image would.
+	fn record_copy(&mut self, source: ImageHandle, destination: ImageHandle, extent: vk::Extent2D) {
+		self.transition([
+			Consumption {
+				layout: crate::Layouts::Transfer,
+				..transfer_consumption(Handles::Image(source), crate::AccessPolicies::READ)
+			},
+			Consumption {
+				layout: crate::Layouts::Transfer,
+				..transfer_consumption(Handles::Image(destination), crate::AccessPolicies::WRITE)
+			},
+		]);
+		let (source, destination) = (self.get_image(source), self.get_image(destination));
+		let subresource = |image: &Image| {
+			vk::ImageSubresourceLayers::default()
+				.aspect_mask(image_aspect_mask(image.format))
+				.layer_count(1)
+		};
+		let regions = [vk::ImageCopy2::default()
+			.src_subresource(subresource(source))
+			.dst_subresource(subresource(destination))
+			.extent(vk::Extent3D::default().width(extent.width).height(extent.height).depth(1))];
+		let copy_info = vk::CopyImageInfo2::default()
+			.src_image(source.image)
+			.src_image_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+			.dst_image(destination.image)
+			.dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+			.regions(&regions);
+		unsafe {
+			self.device
+				.cmd_copy_image2(self.get_command_buffer().command_buffer, &copy_info);
+		}
+	}
+
 	pub fn handle_swapchain_proxies(&mut self, presentation_keys: &[graphics_hardware_interface::PresentKey]) {
 		// When the swapchain uses proxies, resolve each user-facing proxy image into
 		// the native presentable swapchain image before transitioning to present.
@@ -884,11 +919,17 @@ impl CommandBufferRecording<'_> {
 			let swapchain = self.get_swapchain(present_key.swapchain);
 			let proxy_image = swapchain.images[present_key.image_index as usize];
 			let native_image = swapchain.native_images[present_key.image_index as usize];
+			let (xr_view, extent) = (swapchain.xr_view, swapchain.extent);
 
 			if proxy_image != native_image {
 				// Acquisition resets the native image to an undefined, empty state, so its barrier here is chained to the
-				// acquire wait.
-				self.record_blit(proxy_image, crate::Layouts::Transfer, native_image, crate::Layouts::Transfer);
+				// acquire wait. An XR view's native image is sRGB and its proxy holds encoded bytes, so they're copied as
+				// they are.
+				if xr_view.is_some() {
+					self.record_copy(proxy_image, native_image, extent);
+				} else {
+					self.record_blit(proxy_image, crate::Layouts::Transfer, native_image, crate::Layouts::Transfer);
+				}
 				self.transition([Consumption {
 					layout: crate::Layouts::General,
 					..transfer_consumption(Handles::Image(proxy_image), crate::AccessPolicies::NONE)
@@ -897,11 +938,19 @@ impl CommandBufferRecording<'_> {
 		}
 
 		let transition_scratch = std::mem::take(&mut self.transition_updates);
-		let present_transitions = presentation_keys.iter().map(|present_key| Consumption {
-			handle: Handles::Image(self.get_swapchain(present_key.swapchain).native_images[present_key.image_index as usize]),
-			stages: crate::Stages::PRESENTATION,
-			access: crate::AccessPolicies::READ,
-			layout: crate::Layouts::Present,
+		let present_transitions = presentation_keys.iter().map(|present_key| {
+			let swapchain = self.get_swapchain(present_key.swapchain);
+			Consumption {
+				handle: Handles::Image(swapchain.native_images[present_key.image_index as usize]),
+				stages: crate::Stages::PRESENTATION,
+				access: crate::AccessPolicies::READ,
+				// An XR runtime takes its images back in the color attachment layout, as OpenXR requires.
+				layout: if swapchain.xr_view.is_some() {
+					crate::Layouts::RenderTarget
+				} else {
+					crate::Layouts::Present
+				},
+			}
 		});
 		self.consume_resources(transition_scratch, present_transitions).apply(self);
 	}

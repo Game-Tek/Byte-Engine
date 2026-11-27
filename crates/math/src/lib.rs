@@ -251,6 +251,35 @@ pub fn projection_matrix(fov: Degrees, aspect_ratio: f32, near_plane: f32, far_p
 	))
 }
 
+/// Returns a left-handed perspective projection matrix whose frustum is bounded by four field-of-view tangents.
+///
+/// Use it for views whose frustum isn't centered on the view direction, such as the eyes of an XR display. `tan_left`
+/// and `tan_down` are negative for a frustum that contains the view direction. A point at depth `d` maps to clip x of
+/// −1 at `d * tan_left` and 1 at `d * tan_right`, and to clip y of −1 at `d * tan_down` and 1 at `d * tan_up`. Depth
+/// is reversed as in [`projection_matrix`], which this function equals when the tangents are symmetric.
+pub fn asymmetric_projection_matrix(
+	tan_left: f32,
+	tan_right: f32,
+	tan_up: f32,
+	tan_down: f32,
+	near_plane: f32,
+	far_plane: f32,
+) -> Matrix {
+	let width = tan_right - tan_left;
+	let height = tan_up - tan_down;
+	let range = far_plane - near_plane;
+	let a = -near_plane / range;
+	let b = near_plane * far_plane / range;
+
+	// The w row copies z, so the z column shears the frustum's center off the view direction after the divide.
+	Matrix::from((
+		maths_rs::Vec4f::from((2.0 / width, 0.0, -(tan_right + tan_left) / width, 0.0)),
+		maths_rs::Vec4f::from((0.0, 2.0 / height, -(tan_up + tan_down) / height, 0.0)),
+		maths_rs::Vec4f::from((0.0, 0.0, a, b)),
+		maths_rs::Vec4f::from((0.0, 0.0, 1.0, 0.0)),
+	))
+}
+
 /// Returns an orthographic projection matrix for the supplied extents.
 pub fn orthographic_matrix(left: f32, right: f32, bottom: f32, top: f32, near_plane: f32, far_plane: f32) -> Matrix {
 	let range = far_plane - near_plane;
@@ -316,5 +345,47 @@ mod tests {
 		let resolved = direction_from_orientation(orientation_from_direction(direction));
 
 		crate::assert_geometry_near!(resolved, direction, "near-forward rotations must retain small input changes");
+	}
+
+	/// Projects a view-space point and returns its clip-space position after the perspective divide.
+	fn project(matrix: Matrix, point: [f32; 3]) -> [f32; 3] {
+		let clip = matrix * maths_rs::Vec4f::new(point[0], point[1], point[2], 1.0);
+		[clip.x / clip.w, clip.y / clip.w, clip.z / clip.w]
+	}
+
+	#[test]
+	fn asymmetric_projection_maps_each_tangent_edge_to_the_clip_edge() {
+		let (left, right, up, down) = (-1.05, 0.85, 0.95, -1.15);
+		let matrix = asymmetric_projection_matrix(left, right, up, down, 0.1, 100.0);
+
+		for depth in [0.5, 3.0, 40.0] {
+			crate::assert_float_eq_with_epsilon!(project(matrix, [depth * left, 0.0, depth])[0], -1.0, 0.0001);
+			crate::assert_float_eq_with_epsilon!(project(matrix, [depth * right, 0.0, depth])[0], 1.0, 0.0001);
+			crate::assert_float_eq_with_epsilon!(project(matrix, [0.0, depth * down, depth])[1], -1.0, 0.0001);
+			crate::assert_float_eq_with_epsilon!(project(matrix, [0.0, depth * up, depth])[1], 1.0, 0.0001);
+		}
+	}
+
+	#[test]
+	fn asymmetric_projection_reverses_depth() {
+		let matrix = asymmetric_projection_matrix(-1.0, 0.8, 0.9, -1.1, 0.1, 100.0);
+
+		crate::assert_float_eq_with_epsilon!(project(matrix, [0.0, 0.0, 0.1])[2], 1.0, 0.0001);
+		crate::assert_float_eq_with_epsilon!(project(matrix, [0.0, 0.0, 100.0])[2], 0.0, 0.0001);
+	}
+
+	#[test]
+	fn asymmetric_projection_with_symmetric_tangents_equals_the_field_of_view_projection() {
+		let fov = Degrees::new(70.0);
+		let aspect_ratio = 0.9;
+		let t = (fov.to_radians() * 0.5).tan();
+		let asymmetric = asymmetric_projection_matrix(-t * aspect_ratio, t * aspect_ratio, t, -t, 0.1, 100.0);
+		let symmetric = projection_matrix(fov, aspect_ratio, 0.1, 100.0);
+
+		for row in 0..4 {
+			for column in 0..4 {
+				crate::assert_float_eq_with_epsilon!(asymmetric.at(row, column), symmetric.at(row, column), 0.00001);
+			}
+		}
 	}
 }

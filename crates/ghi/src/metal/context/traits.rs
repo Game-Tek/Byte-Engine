@@ -103,14 +103,18 @@ impl crate::context::Context for Context {
 		}
 	}
 
-	fn bind_to_window(
-		&mut self,
-		window_os_handles: &window::Handles,
-		presentation_mode: graphics_hardware_interface::PresentationModes,
-		desired_image_count: Option<u8>,
-		_fallback_extent: Extent,
-		uses: crate::Uses,
-	) -> graphics_hardware_interface::SwapchainHandle {
+	fn bind(&mut self, target: crate::context::SwapchainTarget<'_>, uses: crate::Uses) -> crate::SwapchainHandle {
+		let crate::context::SwapchainTarget::Window {
+			handles: window_os_handles,
+			presentation_mode,
+			desired_image_count,
+			fallback_extent: _,
+		} = target
+		else {
+			panic!(
+				"Failed to bind an XR display view. The most likely cause is that this backend has no XR runtime. Bind XR views only when `xr_display` returns a display."
+			);
+		};
 		let layer = CAMetalLayer::new();
 
 		layer.setDevice(Some(&self.device));

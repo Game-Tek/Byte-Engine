@@ -159,14 +159,16 @@ impl crate::context::Context for Context {
 		self.write_descriptors(descriptor_set_writes);
 	}
 
-	fn bind_to_window(
-		&mut self,
-		window_os_handles: &window::Handles,
-		presentation_mode: graphics_hardware_interface::PresentationModes,
-		desired_image_count: Option<u8>,
-		fallback_extent: Extent,
-		uses: crate::Uses,
-	) -> graphics_hardware_interface::SwapchainHandle {
+	fn bind(&mut self, target: crate::context::SwapchainTarget<'_>, uses: crate::Uses) -> crate::SwapchainHandle {
+		let crate::context::SwapchainTarget::Window {
+			handles: window_os_handles,
+			presentation_mode,
+			desired_image_count,
+			fallback_extent,
+		} = target
+		else {
+			return self.bind_xr_view(target, uses);
+		};
 		let vk_surface = self.create_vulkan_surface(window_os_handles);
 		let vk_present_mode = self.surface_present_mode(vk_surface, presentation_mode);
 		let feedback = self.display_feedback(vk_surface, vk_present_mode);
@@ -226,6 +228,7 @@ impl crate::context::Context for Context {
 			window_extent: vk::Extent2D::default()
 				.width(fallback_extent.width())
 				.height(fallback_extent.height()),
+			xr_view: None,
 		});
 		self.recreate_swapchain(swapchain_handle, &capabilities);
 		swapchain_handle
@@ -244,7 +247,32 @@ impl crate::context::Context for Context {
 	) -> Option<crate::frame::SwapchainAcquisition> {
 		let sequence_index = (frame.index % u64::from(self.frames)) as u8;
 		self.wait_for_private_synchronizer(self.get_syncronizer_handles(frame.synchronizer)[sequence_index as usize]);
+		if let Some(view) = self.swapchains[swapchain_handle.index() as usize].xr_view {
+			return self.acquire_xr_view(frame.index, sequence_index, swapchain_handle, view);
+		}
 		self.acquire_swapchain_image_for_sequence(sequence_index, swapchain_handle)
+	}
+
+	fn xr_display(&mut self) -> Option<crate::xr::Display> {
+		#[cfg(feature = "xr")]
+		return self.xr_session().map(|session| session.display().clone());
+		#[cfg(not(feature = "xr"))]
+		None
+	}
+
+	fn xr_controls(&self) -> &[crate::xr::Control] {
+		#[cfg(feature = "xr")]
+		return self.xr.as_ref().map_or(&[], |session| session.controls());
+		#[cfg(not(feature = "xr"))]
+		&[]
+	}
+
+	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
+	fn poll_xr(&mut self, events: &mut Vec<crate::xr::Event>) {
+		#[cfg(feature = "xr")]
+		if let Some(session) = self.xr.as_mut() {
+			session.poll(events);
+		}
 	}
 
 	fn destroy_swapchain(&mut self, swapchain_handle: graphics_hardware_interface::SwapchainHandle) {
@@ -257,6 +285,18 @@ impl crate::context::Context for Context {
 		let Some(swapchain) = self.swapchains.remove(index) else {
 			return;
 		};
+		// An XR view's images belong to the runtime, which destroys them with the view's swapchain.
+		if let Some(view) = swapchain.xr_view {
+			#[cfg(feature = "xr")]
+			if let Some(session) = self.xr.as_mut() {
+				session.destroy_view_swapchain(view);
+			}
+			let _ = view;
+			for &image in &swapchain.native_images[..swapchain.max_image_count as usize] {
+				self.destroy_swapchain_image_views(image);
+			}
+			return;
+		}
 		// The native images belong to the swapchain; only their views are the context's to destroy.
 		for &native in &swapchain.native_images[..swapchain.max_image_count as usize] {
 			self.destroy_swapchain_image_views(native);

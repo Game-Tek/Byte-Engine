@@ -30,6 +30,7 @@ mod handle;
 
 pub mod hid;
 pub mod window;
+pub mod xr;
 
 pub mod frame_resources;
 mod graphics_hardware_interface;

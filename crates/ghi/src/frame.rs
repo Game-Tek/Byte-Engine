@@ -110,6 +110,8 @@ pub struct SwapchainAcquisition {
 	pub(crate) present_time: Option<Instant>,
 	/// The time the display will show the image acquired here, when the backend schedules frames ahead of the display.
 	pub(crate) target_present_time: Option<Instant>,
+	/// The pose and frustum an XR view's image must be rendered with; `None` for a window.
+	pub(crate) view_pose: Option<crate::xr::ViewPose>,
 }
 
 impl SwapchainAcquisition {
@@ -135,5 +137,14 @@ impl SwapchainAcquisition {
 	/// the frame is seen, and fall back to [`Self::present_time`] when it is missing.
 	pub fn target_present_time(&self) -> Option<Instant> {
 		self.target_present_time
+	}
+
+	/// Returns the pose and frustum to render an XR view's image with, predicted for
+	/// [`Self::target_present_time`]. Windows return `None`.
+	///
+	/// The display shows the image as seen from this pose, so render it from exactly this pose and frustum. See
+	/// [Views](/docs/reference/xr#views).
+	pub fn view_pose(&self) -> Option<crate::xr::ViewPose> {
+		self.view_pose
 	}
 }

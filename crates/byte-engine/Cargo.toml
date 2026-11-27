@@ -26,6 +26,8 @@ client = ["dep:betp"]
 dmx = ["dep:artnet_protocol"]
 tracy = ["dep:tracing-log", "dep:tracing-tracy"]
 ui-render-bench = ["headed"]
+# Shows XR displays through an XR runtime where the backend supports one. See /docs/reference/xr.
+xr = ["headed", "ghi/xr"]
 
 [[bench]]
 name = "alley"

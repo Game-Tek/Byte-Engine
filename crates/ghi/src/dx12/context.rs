@@ -1684,14 +1684,18 @@ impl crate::context::Context for Device {
 		}
 	}
 
-	fn bind_to_window(
-		&mut self,
-		window_os_handles: &window::Handles,
-		presentation_mode: PresentationModes,
-		desired_image_count: Option<u8>,
-		fallback_extent: Extent,
-		_uses: Uses,
-	) -> SwapchainHandle {
+	fn bind(&mut self, target: crate::context::SwapchainTarget<'_>, _uses: crate::Uses) -> crate::SwapchainHandle {
+		let crate::context::SwapchainTarget::Window {
+			handles: window_os_handles,
+			presentation_mode,
+			desired_image_count,
+			fallback_extent,
+		} = target
+		else {
+			panic!(
+				"Failed to bind an XR display view. The most likely cause is that this backend has no XR runtime. Bind XR views only when `xr_display` returns a display."
+			);
+		};
 		let extent = Self::query_window_extent(window_os_handles, fallback_extent);
 		let image_count = swapchain_image_count(self.frames, desired_image_count);
 

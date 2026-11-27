@@ -1,5 +1,6 @@
 use math::{
-	Degrees, Matrix, Plane, Point, Ray, UnitVector, Vector, WorldSpace, inverse, orthographic_matrix, projection_matrix,
+	Degrees, Matrix, Orientation, Plane, Point, Ray, UnitVector, Vector, WorldSpace, asymmetric_projection_matrix, inverse,
+	orthographic_matrix, projection_matrix,
 };
 use maths_rs::{Vec3f, Vec4f, mat::MatTranslate as _};
 
@@ -14,6 +15,9 @@ pub struct View {
 	far: f32,
 	y_fov: Degrees,
 	aspect_ratio: f32,
+	/// The left, right, up, and down field-of-view tangents of an asymmetric frustum, so new clipping planes keep it.
+	/// `None` for a frustum centered on the view direction.
+	tangents: Option<[f32; 4]>,
 }
 
 impl View {
@@ -50,6 +54,7 @@ impl View {
 			far,
 			y_fov: fov,
 			aspect_ratio,
+			tangents: None,
 		}
 	}
 
@@ -63,6 +68,7 @@ impl View {
 			far: 1.0,
 			y_fov: Degrees::new(0.0),
 			aspect_ratio: 1.0,
+			tangents: None,
 		}
 	}
 
@@ -84,11 +90,53 @@ impl View {
 			far,
 			y_fov: Degrees::new(0.0),
 			aspect_ratio: 0.0,
+			tangents: None,
+		}
+	}
+
+	/// Creates a perspective view whose frustum the four field-of-view tangents bound, placed at `position` and turned
+	/// by `orientation`, which keeps its roll.
+	///
+	/// Use it for a view whose frustum isn't centered on its view direction, such as one eye of an XR display, which
+	/// [`crate::rendering::make_xr_view_from_camera`] builds. The view looks along `orientation` applied to +Z. See
+	/// [Views](/docs/reference/xr#views).
+	pub fn new_asymmetric(
+		[tan_left, tan_right, tan_up, tan_down]: [f32; 4],
+		near: f32,
+		far: f32,
+		position: Point,
+		orientation: Orientation,
+	) -> Self {
+		let [right, up, forward] = orientation.axes::<WorldSpace>();
+		// The basis rows are the view's right, up, and forward axes, as for a view built from a direction.
+		let basis = Matrix::from((
+			Vec4f::from((right.into_maths(), 0.0)),
+			Vec4f::from((up.into_maths(), 0.0)),
+			Vec4f::from((forward.into_maths(), 0.0)),
+			Vec4f::new(0.0, 0.0, 0.0, 1.0),
+		));
+		Self {
+			projection: asymmetric_projection_matrix(tan_left, tan_right, tan_up, tan_down, near, far),
+			view: basis * Matrix::from_translation(-position.into_maths()),
+			near,
+			far,
+			// The equivalent symmetric frustum, for passes that only need its size, such as level-of-detail selection.
+			y_fov: Degrees::new((tan_up.atan() - tan_down.atan()).to_degrees()),
+			aspect_ratio: (tan_right - tan_left) / (tan_up - tan_down),
+			tangents: Some([tan_left, tan_right, tan_up, tan_down]),
 		}
 	}
 
 	/// Creates a perspective view with this view's settings and new clipping planes.
 	pub fn from_from_z_planes(&self, near: f32, far: f32) -> Self {
+		if let Some([tan_left, tan_right, tan_up, tan_down]) = self.tangents {
+			return Self {
+				projection: asymmetric_projection_matrix(tan_left, tan_right, tan_up, tan_down, near, far),
+				near,
+				far,
+				..*self
+			};
+		}
 		Self {
 			projection: projection_matrix(self.y_fov, self.aspect_ratio, near, far),
 			near,

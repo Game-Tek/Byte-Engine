@@ -64,6 +64,10 @@ impl Context {
 			image_group_heaps: Vec::new(),
 			acceleration_structures: Default::default(),
 			shader_binding_tables: Vec::new(),
+			#[cfg(feature = "xr")]
+			xr: None,
+			#[cfg(feature = "xr")]
+			xr_failed: false,
 
 			#[cfg(debug_assertions)]
 			names: HashMap::with_capacity_and_hasher(4096, Default::default()),
@@ -292,8 +296,9 @@ impl Context {
 			self.states.remove(&crate::vulkan::Handles::Image(native_images[index]));
 		}
 
-		// Surplus images from a larger previous swapchain are never indexed again, but their views must not leak.
-		for &native in &native_images[vk_images.len()..old_image_count] {
+		// Surplus images from a larger previous swapchain are never indexed again, but their views must not leak. A
+		// swapchain that grew, as a new one does from none, has no surplus.
+		for &native in &native_images[vk_images.len().min(old_image_count)..old_image_count] {
 			self.images[native.index() as usize].image = vk::Image::null();
 			self.destroy_swapchain_image_views(native);
 			self.states.remove(&crate::vulkan::Handles::Image(native));
@@ -491,6 +496,7 @@ impl Context {
 			extent,
 			present_time,
 			target_present_time,
+			view_pose: None,
 		})
 	}
 

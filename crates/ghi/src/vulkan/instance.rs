@@ -15,11 +15,24 @@ pub struct Instance {
 	pub(crate) debug_data: Box<DebugCallbackData>,
 
 	debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+
+	/// The XR runtime that created the instance, when [`crate::device::Features::xr`] asked for one and it was found.
+	/// Devices made from the instance are created through it too.
+	#[cfg(feature = "xr")]
+	pub(crate) xr: Option<crate::vulkan::openxr::Connection>,
 }
 
 impl Instance {
 	pub fn new(settings: crate::device::Features) -> Result<Instance, &'static str> {
 		let entry = ash::Entry::linked();
+		#[cfg(feature = "xr")]
+		let xr = settings.xr.then(crate::vulkan::openxr::Connection::new).flatten();
+		#[cfg(not(feature = "xr"))]
+		if settings.xr {
+			log::warn!(
+				"Failed to enable XR displays. The most likely cause is that the engine was built without its `xr` feature. Build `byte-engine-ghi` with the `xr` feature, or set `render.ghi.features.xr` to `false`."
+			);
+		}
 
 		let available_layers = unsafe { entry.enumerate_instance_layer_properties().unwrap() };
 		let available_extensions = unsafe { entry.enumerate_instance_extension_properties(None).unwrap() };
@@ -92,6 +105,14 @@ impl Instance {
 			instance_create_info = instance_create_info.push(&mut validation_features);
 		}
 
+		// An XR runtime adds the instance extensions it needs to the ones above.
+		#[cfg(feature = "xr")]
+		let instance = match &xr {
+			Some(xr) => xr.create_instance(&entry, &instance_create_info)?,
+			None => unsafe { entry.create_instance(&instance_create_info, None) }
+				.map_err(|result| creation_error(result, "Unknown error"))?,
+		};
+		#[cfg(not(feature = "xr"))]
 		let instance = unsafe { entry.create_instance(&instance_create_info, None) }
 			.map_err(|result| creation_error(result, "Unknown error"))?;
 
@@ -129,6 +150,8 @@ impl Instance {
 			entry,
 			debug_data,
 			debug_messenger,
+			#[cfg(feature = "xr")]
+			xr,
 		})
 	}
 

@@ -2683,6 +2683,7 @@ mod tests {
 		let material = MaterialModel {
 			double_sided: false,
 			alpha_mode: crate::types::AlphaMode::Opaque,
+			displacement_bound: 0.0,
 			shaders: Vec::new(),
 			domain: domain.to_string(),
 			parameters: Vec::new(),
@@ -2692,6 +2693,7 @@ mod tests {
 				identity: 0,
 				reads_backdrop: false,
 				translucent: false,
+				displaces: false,
 			},
 		};
 		VariantModel {
@@ -2699,6 +2701,7 @@ mod tests {
 			variables: Vec::new(),
 			alpha_mode: crate::types::AlphaMode::Opaque,
 			double_sided: false,
+			displacement_bound: 0.0,
 		}
 	}
 

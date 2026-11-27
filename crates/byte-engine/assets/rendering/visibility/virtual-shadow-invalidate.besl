@@ -44,15 +44,20 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 	// A record past the scene's last is gone, and has no bounds.
 	let new_bounds: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let new_level: u32 = 0;
+	// A deformed instance's vertices may move every frame without its record changing, so it empties the pages under
+	// it in each frame it's listed. Only an unbounded one, a posed skinned instance, may move anywhere; the pages under
+	// its level's bounds are the ones it most likely shadows.
+	let deformed: bool = false;
 	if (record < pages.page_frame.instance_count) {
 		let mesh: Mesh = scene.meshes[record];
 		let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
-		new_bounds = world_sphere(mesh.model, level.bounding_sphere);
+		new_bounds = grown_sphere(world_sphere(mesh.model, level.bounding_sphere), deformation_bound(mesh.level, mesh.surface));
 		new_level = mesh.level;
+		deformed = (mesh.level & MESH_FLAG_DEFORMED) != 0;
 	}
 	let moved: bool = old_bounds.x != new_bounds.x || old_bounds.y != new_bounds.y || old_bounds.z != new_bounds.z
 		|| old_bounds.w != new_bounds.w;
-	if (moved == false && old_level == new_level) {
+	if (moved == false && old_level == new_level && deformed == false) {
 		return;
 	}
 	if (old_bounds.w > 0.0) {

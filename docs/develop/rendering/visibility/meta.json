@@ -9,6 +9,7 @@
 		"meshlet-dispatch",
 		"shadow-maps",
 		"skinning",
+		"displacement",
 		"surfel-gi",
 		"transparent-phase",
 		"virtual-shadow-maps"

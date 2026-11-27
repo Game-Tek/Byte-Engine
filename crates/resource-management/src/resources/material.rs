@@ -11,6 +11,8 @@ use crate::{
 pub struct Material {
 	pub(crate) double_sided: bool,
 	pub(crate) alpha_mode: AlphaMode,
+	/// See [`Variant::displacement_bound`].
+	pub(crate) displacement_bound: f32,
 
 	pub shaders: Vec<Reference<Shader>>,
 
@@ -29,6 +31,8 @@ pub struct Material {
 pub struct MaterialModel {
 	pub(crate) double_sided: bool,
 	pub(crate) alpha_mode: AlphaMode,
+	/// See [`Variant::displacement_bound`].
+	pub(crate) displacement_bound: f32,
 
 	pub(crate) shaders: Vec<ReferenceModel<Shader>>,
 
@@ -62,6 +66,9 @@ pub struct MaterialProgram {
 	/// Whether the graph sets the surface's translucency, see [`crate::bemx::Graph::is_translucent`]. A renderer
 	/// evaluates such a material with code that lights its far side, apart from the materials that carry none.
 	pub translucent: bool,
+	/// Whether the graph sets the surface's displacement, see [`crate::bemx::Graph::displaces`]. A renderer moves the
+	/// vertices of such a material before it draws them.
+	pub displaces: bool,
 }
 
 /// The `ProgramParameter` struct declares one parameter of a [`MaterialProgram`], as a `.bema` variable declares it.
@@ -125,6 +132,7 @@ impl crate::StoredModel for MaterialModel {
 			let MaterialModel {
 				double_sided,
 				alpha_mode,
+				displacement_bound,
 				shaders,
 				domain,
 				parameters,
@@ -138,6 +146,7 @@ impl crate::StoredModel for MaterialModel {
 				gr,
 				Material {
 					double_sided,
+					displacement_bound,
 					alpha_mode,
 					shaders: resolved_shaders,
 					domain,
@@ -214,6 +223,10 @@ pub struct Variant {
 	pub alpha_mode: AlphaMode,
 	/// Whether both faces of the surface are drawn, which the variant may change from its material's.
 	pub double_sided: bool,
+	/// The longest offset, in meters, that the material's displacement moves a vertex by, or zero for a material that
+	/// doesn't displace. A renderer grows the bounds it culls the surface's instances by with it. The variant may
+	/// change it from its material's.
+	pub displacement_bound: f32,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -224,6 +237,8 @@ pub struct VariantModel {
 	pub alpha_mode: AlphaMode,
 	/// See [`Variant::double_sided`].
 	pub double_sided: bool,
+	/// See [`Variant::displacement_bound`].
+	pub displacement_bound: f32,
 }
 
 impl Variant {
@@ -332,6 +347,7 @@ impl crate::StoredModel for VariantModel {
 				variables,
 				alpha_mode,
 				double_sided,
+				displacement_bound,
 			} = crate::from_slice(&gr.resource).map_err(|e| SolveError::DeserializationFailed(e.to_string()))?;
 
 			let material = material.solve(storage_backend).await?;
@@ -344,6 +360,7 @@ impl crate::StoredModel for VariantModel {
 					variables: resolved_variables,
 					alpha_mode,
 					double_sided,
+					displacement_bound,
 				},
 				reader,
 			))

@@ -327,6 +327,7 @@ mod tests {
 			variables: Vec::new(),
 			alpha_mode: AlphaMode::Opaque,
 			double_sided: false,
+			displacement_bound: 0.0,
 		};
 		let material = ReferenceModel::new_serialized("quad.variant", 0, 0, crate::to_vec(&variant).unwrap(), None);
 		let processed = session.finish(&[material]);

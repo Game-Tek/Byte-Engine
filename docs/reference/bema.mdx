@@ -25,6 +25,7 @@ ignores any other, such as a material-level `type`:
 | `alpha_mode` | How the graph's `opacity` covers the surface: `"Opaque"`, `"Mask"`, or `"Blend"`. Default `"Opaque"`. See [Alpha modes](#alpha-modes). |
 | `alpha_cutoff` | A number from 0 to 1, read only when `alpha_mode` is `"Mask"`. Default 0.5. |
 | `double_sided` | `true` draws both faces of the surface; `false`, the default, draws only front faces. |
+| `displacement_bound` | The longest offset, in meters, that the graph's [`displacement`](/docs/reference/bemx#surface) moves a vertex by. Required when the graph sets `displacement`, and not allowed otherwise. The renderer grows each instance's bounds by it, so a vertex that moves further can be culled while it's on screen. |
 
 A variable's `type` says how its value reaches the shader:
 
@@ -41,7 +42,7 @@ Any other `type`, or a dynamic `Texture2D`, fails the bake.
 | --- | --- |
 | `parent` | Required. The asset ID of the material this variant specializes. |
 | `variables` | Required. One object with `name` and `value` for parameters of the parent material. A static parent parameter without a value fails the bake; a dynamic one keeps the parent's default. Each value resolves with the parent parameter's `data_type`, and keeps the parent's `type`. |
-| `alpha_mode`, `alpha_cutoff`, `double_sided` | Optional. Each replaces the parent material's value of the same field, with the values the material accepts. A field left out keeps the parent's value. |
+| `alpha_mode`, `alpha_cutoff`, `double_sided`, `displacement_bound` | Optional. Each replaces the parent material's value of the same field, with the values the material accepts. A field left out keeps the parent's value. |
 
 ## Alpha modes
 

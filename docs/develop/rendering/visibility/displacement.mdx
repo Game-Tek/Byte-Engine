@@ -1,0 +1,98 @@
+---
+title: Displacement
+description: Understand how the visibility pipeline moves displaced instances' vertices before it draws them, and what a change to the displacement pass must keep true.
+icon: Wind
+---
+
+Read this page before you change the displacement pass, the displacement
+shader, or how displaced instances are culled. What a material can displace by
+is specified in the [BEMX reference](/docs/reference/bemx#surface), and how
+displaced instances draw in
+[the visibility pipeline](/docs/reference/rendering#the-visibility-pipeline).
+
+## Displacement is a surface input, evaluated per vertex
+
+A graph's `displacement` is one more input of its `surface` node, as a masked
+material's `opacity` is, not a second graph or a second kind of `.bemx` file. A
+material keeps one graph, one parameter list, and one lowering. Each
+renderer's `Stage` decides what an input reads where it's evaluated:
+`DisplacementStage` in `shader_generator/material.rs` supplies a vertex's rest
+position and normal, its texture coordinates, the frame time, and the
+geometric property `Pobject`, its object-space rest position, and refuses
+the tangent frame, the view, and the screen, which a vertex doesn't have. A
+refused input fails the lowering with an error that names it, so the rule
+lives in one place.
+
+MaterialX keeps displacement in the same material too: a `surfacematerial`
+takes a `surfaceshader` and a `displacementshader`, and the converter turns a
+`displacement` node into the surface's `displacement`.
+
+## Vertices move in a pre-pass, like skinning
+
+The displacement pass is a compute pass that runs after skinning and before the
+mesh work build. It writes each displaced instance's moved positions, the rest
+normals, and the previous frame's positions into the instance's own range of
+the resident vertex streams, the range a skinned instance poses into; see
+[Skinning](/docs/develop/rendering/visibility/skinning). The instance record
+sets `MESH_FLAG_DEFORMED`, so every stage, the mesh shaders, material
+evaluation, velocity, and shadows, reads the moved vertices through
+`instance_vertex_base` without code of its own.
+
+A skinned instance whose material also displaces is moved in place after
+skinning poses it, so skinning keeps the previous positions. Any other
+displaced instance reads its rest vertices from its drawn level and keeps the
+positions its range held as the previous ones, or, in its first frame, the
+moved ones.
+
+The bake assembles one displacement shader, `displacement.uber`, with an arm per
+displacing material, keyed by `displacement_arm_key` as coverage shaders key
+masked materials. Each dispatch pushes the instance, its vertex ranges, and its
+material's arm. A displacing material becomes drawable only once the published
+shader holds its arm; a development build bakes the shader again when one
+arrives that it lacks.
+
+Moving vertices in a pre-pass costs a range of the vertex capacity per
+instance, but it keeps the five mesh shaders, the hit shaders, and the
+attribute reconstruction free of material code. Evaluating the displacement
+inline in the mesh shaders, as Unreal's World Position Offset does, would need
+no range, at the price of per-material arms in every stage that reads a
+vertex.
+
+## Culling grows bounds instead of keeping everything
+
+A posed skinned instance can go anywhere, so task shaders keep all its
+meshlets. A displaced instance's vertices stay within its material's
+`displacement_bound` of their rest positions, so `surface.y` of its record holds
+that bound in millimeters, rounded up, and the task shader grows every sphere
+it tests, the level's and each meshlet's, by it. Foliage is dense, and keeping
+every displaced instance would draw every blade of grass in every view. Normal
+cones describe the rest shape, so no deformed instance is culled by them.
+
+A deformed instance's range holds one level, the one the camera draws, so
+shadow views draw that level too. Virtual shadow pages under a deformed
+instance are emptied in every frame that lists it, since its vertices can move
+without its record changing.
+
+## Rules a change must keep
+
+- Keep the vertex stage's inputs in `DisplacementStage`. Never branch on the
+  stage inside the BEMX lowering.
+- Grow a displaced instance's spheres by its bound wherever they're tested
+  against a view or a page, and round the bound up when storing it.
+- Keep `UNBOUNDED_DEFORMATION` for posed skinned instances only; a displaced
+  one has a bound.
+- Write the previous positions in every frame that moves an instance, so the
+  velocity stage measures this frame's motion.
+- Leave displaced instances out of the ray-traced scene, whose acceleration
+  structures hold their rest shape.
+
+## Tests that guard it
+
+- The displacement tests in `shader_generator/tests.rs` check that the shader
+  links, compiles through the platform compiler, refuses inputs a vertex
+  lacks, keeps only displacing materials, and, in the BESL VM, moves a vertex
+  of a scaled, translated instance to the expected object-space position.
+- `task_main_culls_displaced_instances_by_bounds_grown_by_their_displacement_bound`
+  in `visibility/tests.rs` checks the grown culling.
+- The BEMA handler's `displacement_needs_a_bound` and the MaterialX
+  conversion's displacement tests check the bake.

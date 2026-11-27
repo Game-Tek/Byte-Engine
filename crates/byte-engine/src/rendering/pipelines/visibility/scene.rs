@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use utils::hash::HashMap;
 use utils::{AvailabilityHandle, StableVec, StableVecHandle};
 
+use super::displacement::DisplacementDispatch;
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
 	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, SHADOW_CASCADE_COUNT,
@@ -62,6 +63,11 @@ pub struct RenderEntity {
 	/// Where the primitive's wanted level is recorded each frame, when it has finer levels to load.
 	pub(crate) residency: Option<ResidencySlot>,
 	pub(crate) skinning: Option<RenderSkin>,
+	/// The instance's own vertices, which skinning poses and displacement moves, once it's first drawn deformed.
+	pub(crate) own_vertices: OwnVertices,
+	/// Whether displacement moved the instance's own vertices in the last frame that drew it, so they hold its previous
+	/// positions.
+	pub(crate) displaced: bool,
 	/// Where the primitive's light lies in the resident lightmap, or [`InstanceLightmap::NONE`].
 	pub(crate) lightmap: InstanceLightmap,
 }
@@ -74,18 +80,17 @@ pub(crate) struct RenderSkin {
 	pub(crate) source_vertex_offset: u32,
 	pub(crate) vertex_count: u32,
 	pub(crate) skeleton_node_count: u32,
-	/// The instance's own vertices, where skinning writes its pose, once the instance is first drawn posed.
-	pub(crate) posed_vertices: PosedVertices,
 }
 
-/// The `PosedVertices` enum follows a skinned instance's own range of the resident vertex streams.
+/// The `OwnVertices` enum follows a deformed instance's own range of the resident vertex streams: a skinned instance
+/// that receives a pose, or one whose material displaces its vertices.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PosedVertices {
-	/// Not drawn posed yet, so it holds no range.
+pub(crate) enum OwnVertices {
+	/// Not drawn deformed yet, so it holds no range.
 	Unallocated,
 	/// Holds this range until the instance is removed.
 	Allocated(std::ops::Range<u32>),
-	/// The vertex capacity couldn't hold its range when it was first posed, so it draws in its bind pose.
+	/// The vertex capacity couldn't hold its range when it was first deformed, so it draws in its rest pose.
 	Unavailable,
 }
 
@@ -122,8 +127,10 @@ pub struct RenderInfo {
 	pub(crate) double_sided_masked_instances: Vec<Instance>,
 	pub(crate) transparent_instances: Vec<Instance>,
 	pub(crate) skinning_dispatches: Vec<SkinningDispatch>,
-	/// Copies of new posed ranges' bind-pose UVs, which skinning doesn't write. They're recorded before the skinning
-	/// dispatches, and kept across frames until a frame records them.
+	/// One dispatch per displaced instance, which the displacement pass records after skinning.
+	pub(crate) displacement_dispatches: Vec<DisplacementDispatch>,
+	/// Copies of new deformed ranges' rest UVs, which neither skinning nor displacement writes. They're recorded before
+	/// the skinning dispatches, and kept across frames until a frame records them.
 	pub(crate) posed_uv_copies: Vec<ghi::BufferCopyDescriptor>,
 	pub(crate) opaque_evaluations: Vec<MaterialEvaluation>,
 	pub(crate) transparent_evaluations: Vec<MaterialEvaluation>,
@@ -133,6 +140,8 @@ pub struct RenderInfo {
 	pub(crate) transparent_evaluation_mask: ActiveEvaluationMask,
 	/// The masked raster pipelines, once the coverage shaders compiled. No masked instance is admitted before.
 	pub(crate) coverage_pipelines: Option<CoveragePipelines<ghi::PipelineHandle>>,
+	/// The displacement pipeline, once the displacement shader compiled. No displaced instance is admitted before.
+	pub(crate) displacement_pipeline: Option<ghi::PipelineHandle>,
 }
 
 impl RenderInfo {
@@ -144,6 +153,7 @@ impl RenderInfo {
 		self.double_sided_masked_instances.clear();
 		self.transparent_instances.clear();
 		self.skinning_dispatches.clear();
+		self.displacement_dispatches.clear();
 		self.opaque_evaluation_mask.fill(0);
 		self.transparent_evaluation_mask.fill(0);
 	}
@@ -281,7 +291,7 @@ impl VisibilityScene {
 		pose.extend_from_slice(global_matrices);
 	}
 
-	/// Removes all scene state owned by the renderable identified by `handle`, handing each posed instance's vertex
+	/// Removes all scene state owned by the renderable identified by `handle`, handing each deformed instance's vertex
 	/// range to `release`. A UV copy into the range that no frame recorded yet is dropped, so it can't overwrite the
 	/// range's next owner.
 	pub(crate) fn remove_renderable(&mut self, handle: Handle, mut release: impl FnMut(std::ops::Range<u32>)) -> bool {
@@ -290,11 +300,10 @@ impl VisibilityScene {
 		};
 		self.skinning_poses.remove(&handle);
 		for render_entity_handle in primitives {
-			if let Some(entity) = self.render_entities.remove(render_entity_handle)
-				&& let Some(RenderSkin {
-					posed_vertices: PosedVertices::Allocated(range),
-					..
-				}) = entity.skinning
+			if let Some(RenderEntity {
+				own_vertices: OwnVertices::Allocated(range),
+				..
+			}) = self.render_entities.remove(render_entity_handle)
 			{
 				let start = range.start as usize * super::layout::VERTEX_UV_BUFFER_STRIDE as usize;
 				self.render_info

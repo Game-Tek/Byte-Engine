@@ -4,9 +4,9 @@
 //! writes the records of its own range of slots, in one pass, without knowing what the other lanes admit. Slots of
 //! entities the frame doesn't draw keep stale records that no work item names. Each lane lists its instances per
 //! raster phase in slot order, and the lists join in lane order, so the output is the same for every lane count. Work
-//! that changes shared state, a skinned instance's vertices and palette or a parameter block that must be written,
-//! can't run on a lane: the lane writes the rest of the record and lists the instance in [`LaneScratch::deferred`]
-//! for the caller to finish in order.
+//! that changes shared state, a deformed instance's vertices and its skinning palette or displacement dispatch, or a
+//! parameter block that must be written, can't run on a lane: the lane writes the rest of the record and lists the
+//! instance in [`LaneScratch::deferred`] for the caller to finish in order.
 //!
 //! A rebuild reads the scene's entities, their loaded resources and materials, and the detail view. The visibility
 //! manager rebuilds only on a frame after one of those changed, once for each frame sequence's copy of the instance
@@ -20,6 +20,7 @@ use utils::StableVec;
 
 use super::acceleration_structures::TracedPrimitive;
 use super::layout::{ActiveEvaluationMask, MAX_MATERIALS};
+use super::loader::MaterialDisplacement;
 use super::lod::{Held, LodView, WorldSphere};
 use super::material_parameters::MaterialParameters;
 use super::residency::{MeshResidencies, ResidencySlot};
@@ -66,11 +67,13 @@ pub(super) fn rebuild_lanes(entities: usize, max_lanes: usize) -> usize {
 }
 
 /// The `Admission` struct is what the frame knows about an entity it draws: its phase and evaluation slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Admission {
 	pub(super) phase: usize,
 	pub(super) evaluation: u32,
 	pub(super) double_sided: bool,
+	/// How the material moves the instance's vertices, when it displaces them.
+	pub(super) displacement: Option<MaterialDisplacement>,
 }
 
 /// The `InstanceSources` struct holds what every lane reads while it rebuilds instances.
@@ -87,11 +90,16 @@ pub(super) struct InstanceSources<'a, A> {
 }
 
 /// The `Deferred` struct names an instance a lane couldn't finish, by its entity slot, which is also its index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Deferred {
 	pub(super) slot: u32,
-	/// The first vertex of the level the instance draws, which a newly posed instance copies its UVs from.
+	/// The first vertex of the level the instance draws, which a newly deformed instance copies its UVs from and
+	/// displacement reads its rest vertices from.
 	pub(super) vertex_base: u32,
+	/// How many vertices the level the instance draws has.
+	pub(super) vertex_count: u32,
+	/// How the material moves the instance's vertices, when it displaces them.
+	pub(super) displacement: Option<MaterialDisplacement>,
 }
 
 /// The `Kept` struct is what a rebuild remembers of one entity slot, so a later frame can follow the camera without
@@ -128,7 +136,7 @@ impl Kept {
 pub(super) struct LaneScratch {
 	phases: [Vec<Instance>; PHASES],
 	traced: Vec<TracedPrimitive>,
-	/// The instances whose skinning or parameter block the caller finishes, in slot order.
+	/// The instances whose deformation or parameter block the caller finishes, in slot order.
 	pub(super) deferred: Vec<Deferred>,
 	masks: [ActiveEvaluationMask; 2],
 	/// The slots whose records [`follow_instances`] changed, from the first to one past the last.
@@ -379,7 +387,7 @@ struct Picked {
 	/// The meshlets the instance draws: none when it isn't drawn.
 	meshlets: u32,
 	held: Held,
-	/// Set for an instance whose skinning or parameter block the caller finishes.
+	/// Set for an instance whose deformation or parameter block the caller finishes.
 	deferred: Option<Deferred>,
 	/// Whether rays hit the instance.
 	traced: bool,
@@ -414,7 +422,8 @@ fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &I
 	// replace it, so an object is hit once whichever of them is drawn. Such a primitive keeps its record while
 	// it's hidden. Only opaque primitives are listed: rays pass through the rest, so listing them would make the
 	// acceleration structures sort and look up instances they never place.
-	let traced = sources.traces_rays && !takes_over && rays_hit_phase(admission.phase);
+	// Rays pass through displaced primitives, whose acceleration structures hold their rest shape.
+	let traced = sources.traces_rays && !takes_over && rays_hit_phase(admission.phase) && admission.displacement.is_none();
 	// Naming another level's record is all a level switch takes. The camera's views then draw this level, and each
 	// shadow view this level or a coarser one that the task shader reaches from it, whichever its texels show.
 	let lod = (wanted.is_some() || traced)
@@ -436,15 +445,17 @@ fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &I
 	// The GPU counts the meshlets of every listed instance's level, so one that only rays hit is marked hidden.
 	let hidden = if wanted.is_some() { 0 } else { MESH_FLAG_HIDDEN };
 	shader_mesh.set_level(lod.level, sides | hidden);
-	// A posed skinned instance gives this up when the caller finishes it.
+	// A deformed instance gives this up when the caller finishes it.
 	shader_mesh.set_lightmap(entity.lightmap);
 	Picked {
 		record: shader_mesh,
 		meshlets: if wanted.is_some() { lod.meshlet_count } else { 0 },
 		held,
-		deferred: (entity.skinning.is_some() || block.is_none()).then_some(Deferred {
+		deferred: (entity.skinning.is_some() || admission.displacement.is_some() || block.is_none()).then_some(Deferred {
 			slot: slot as u32,
 			vertex_base: lod.vertex_base,
+			vertex_count: lod.vertex_count,
+			displacement: admission.displacement,
 		}),
 		traced,
 	}
@@ -505,6 +516,7 @@ mod tests {
 	use super::*;
 	use crate::core::factory::Handle;
 	use crate::rendering::pipelines::visibility::lod::{MeshLod, MeshLods};
+	use crate::rendering::pipelines::visibility::scene::OwnVertices;
 	use crate::rendering::pipelines::visibility::shader_data::InstanceLightmap;
 	use crate::rendering::renderable::mesh::MeshKey;
 
@@ -532,6 +544,8 @@ mod tests {
 				}]),
 				residency: None,
 				skinning: None,
+				own_vertices: OwnVertices::Unallocated,
+				displaced: false,
 				lightmap: InstanceLightmap::NONE,
 			});
 			if index % 7 == 3 {
@@ -551,6 +565,7 @@ mod tests {
 			phase: material as usize,
 			evaluation: material * 3,
 			double_sided: material >= 2,
+			displacement: None,
 		})
 	}
 
@@ -754,6 +769,8 @@ mod tests {
 					lods,
 					residency: residencies.slot(MeshKey::Generated(1), primitive as u32),
 					skinning: None,
+					own_vertices: OwnVertices::Unallocated,
+					displaced: false,
 					lightmap: InstanceLightmap::NONE,
 				});
 			}

@@ -704,7 +704,11 @@ mod tests {
 			]
 		);
 		let surface = node(&graph, "surface");
-		assert_eq!(surface.rows.len(), 11, "the surface shows every input it can read");
+		assert_eq!(
+			surface.rows.len(),
+			resource_management::bemx::Surface::default().inputs().len(),
+			"the surface shows every input it can read"
+		);
 		assert!(surface.rows.contains(&Row::Input {
 			name: "roughness".into(),
 			source: Source::Constant("0.5".into())

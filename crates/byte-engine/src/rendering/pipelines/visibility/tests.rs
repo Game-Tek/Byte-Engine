@@ -10,7 +10,7 @@ use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
 };
-use super::shader_data::{MESH_FLAG_DOUBLE_SIDED, MESH_FLAG_SKINNED};
+use super::shader_data::{MESH_FLAG_DEFORMED, MESH_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
 use crate::rendering::shader_vm_test::{
 	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at,
 };
@@ -179,8 +179,11 @@ const fn horizontally_translated_matrix(translation: f32) -> [f32; 16] {
 /// The `TaskMeshFixture` struct selects the instance and normal-cone inputs a task-culling test exercises.
 #[derive(Clone, Copy)]
 struct TaskMeshFixture {
-	/// The instance's `ShaderMesh` flags, such as [`MESH_FLAG_SKINNED`].
+	/// The instance's `ShaderMesh` flags, such as [`MESH_FLAG_DEFORMED`].
 	flags: u32,
+	/// How far a deformed instance's vertices may leave the level's bounds, in millimeters, or
+	/// [`UNBOUNDED_DEFORMATION`] for a posed skinned instance, as `ShaderMesh::set_own_vertices` stores it.
+	deformation_bound: u32,
 	/// Gives every meshlet a narrow normal cone facing straight away from the camera at the origin. Otherwise the
 	/// cone test is disabled, so the fixture isolates frustum and skinning behavior.
 	back_facing: bool,
@@ -209,6 +212,7 @@ impl Default for TaskMeshFixture {
 	fn default() -> Self {
 		Self {
 			flags: 0,
+			deformation_bound: UNBOUNDED_DEFORMATION,
 			back_facing: false,
 			// Wide enough to reach every fixture meshlet, so the instance test passes unless a test moves it.
 			bounding_sphere: [0.0, 0.0, 0.5, 8.0],
@@ -299,7 +303,7 @@ fn run_meshlet_task_workgroup(
 		}
 	}
 	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-	write_fixture_mesh(&mut meshes, mesh.flags, [0; 2]);
+	write_fixture_mesh(&mut meshes, mesh.flags, [0, mesh.deformation_bound]);
 	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
 	let caster_radius = mesh.caster_radius.unwrap_or(mesh.bounding_sphere[3]);
 	// The instance's own level, then each coarser one, linked from fine to coarse.
@@ -698,6 +702,34 @@ fn task_main_compacts_the_in_frustum_meshlets_in_lane_order() {
 	assert_eq!(payload(&[[0.0, 0.0, 0.5, 0.1]], 1), [batched_meshlet_instance(0, 0)]);
 }
 
+/// Verifies a displaced instance reaches a view exactly when its level's and meshlets' bounds, grown by its
+/// displacement bound, reach it: a sphere 3 units right of the view's edge-to-edge range, at x = 4, shows once it grows
+/// by more than 2.9 meters.
+#[test]
+fn task_main_culls_displaced_instances_by_bounds_grown_by_their_displacement_bound() {
+	let payload = |deformation_bound| {
+		let mesh = TaskMeshFixture {
+			flags: MESH_FLAG_DEFORMED,
+			deformation_bound,
+			bounding_sphere: [4.0, 0.0, 0.5, 0.1],
+			..Default::default()
+		};
+		task_payload(&run_meshlet_task_workgroup(
+			&[IDENTITY_MATRIX],
+			[0, 1],
+			0.0,
+			&[[4.0, 0.0, 0.5, 0.1]],
+			mesh,
+			0,
+			None,
+		))
+	};
+
+	assert_eq!(payload(0), []);
+	assert_eq!(payload(2_000), []);
+	assert_eq!(payload(3_000), [batched_meshlet_instance(0, 0)]);
+}
+
 /// Verifies the task emits nothing for an instance whose bounds no view reaches, even where its meshlet bounds would
 /// pass on their own, while posed geometry reaches every view of the batch, whatever its bind-pose bounds.
 #[test]
@@ -722,7 +754,7 @@ fn task_main_culls_instances_outside_every_view_unless_skinned() {
 
 	assert_eq!(payload(0), []);
 	assert_eq!(
-		payload(MESH_FLAG_SKINNED),
+		payload(MESH_FLAG_DEFORMED),
 		[batched_meshlet_instance(0, 0), batched_meshlet_instance(0, 1)]
 	);
 }
@@ -755,7 +787,7 @@ fn task_main_skips_casters_narrower_than_the_minimum_extent() {
 
 	assert_eq!(payload(0.2, 0, None), []);
 	assert_eq!(payload(0.25, 0, None), [batched_meshlet_instance(0, 0)]);
-	assert_eq!(payload(0.2, MESH_FLAG_SKINNED, None), [batched_meshlet_instance(0, 0)]);
+	assert_eq!(payload(0.2, MESH_FLAG_DEFORMED, None), [batched_meshlet_instance(0, 0)]);
 	// Two units across, well past the half unit the view asks for.
 	assert_eq!(payload(1.0, 0, Some(0.2)), []);
 	assert_eq!(payload(1.0, 0, Some(0.25)), [batched_meshlet_instance(0, 0)]);
@@ -869,7 +901,7 @@ fn shadow_views_draw_the_coarsest_level_their_texels_hide() {
 		),
 		(
 			TaskMeshFixture {
-				flags: MESH_FLAG_SKINNED,
+				flags: MESH_FLAG_DEFORMED,
 				..coarse
 			},
 			[5, 0],
@@ -1085,7 +1117,7 @@ fn task_main_keeps_meshlets_the_occlusion_pyramid_cannot_see_whole() {
 #[test]
 fn task_main_keeps_skinned_meshlets_behind_the_occlusion_pyramid() {
 	let skinned = TaskMeshFixture {
-		flags: MESH_FLAG_SKINNED,
+		flags: MESH_FLAG_DEFORMED,
 		..Default::default()
 	};
 

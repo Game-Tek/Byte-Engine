@@ -96,6 +96,12 @@ and before it's hashed.
 - **Keep the domain in the generator.** A node means the same in every
   domain; only a `Stage` decides what an input or a property reads. Never
   branch on the domain inside the lowering.
+- **Give each surface input one stage.** A surface input that a renderer
+  evaluates apart from the others, such as `opacity` in the masked raster
+  passes or `displacement` per vertex, reads only what its stage supplies; the
+  stage refuses the rest. Add a new output of that kind as a surface input,
+  never as a second graph. See
+  [Displacement](/docs/develop/rendering/visibility/displacement).
 - **Report what a stage can't supply.** A texture coordinate set or a
   transformed coordinate the material stage doesn't carry is an error that
   names the node, never an approximation that renders wrong.

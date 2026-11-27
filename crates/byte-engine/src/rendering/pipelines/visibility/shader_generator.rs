@@ -31,7 +31,7 @@ use self::ast::*;
 pub(crate) use self::ast::{MATERIAL_DEBUG_VIEW_NAMES, remove_statements_reading};
 use self::sources::*;
 use super::VisibilityFeatures;
-use super::features::{COVERAGE_SHADERS, MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant};
+use super::features::{COVERAGE_SHADERS, DISPLACEMENT_SHADER, MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant};
 use super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
 	LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES,
@@ -108,9 +108,29 @@ const COVERAGE_MODULES: [&str; 2] = [
 	"::byte_engine::rendering::visibility::layouts::scene",
 ];
 
+/// The layers the displacement shader's `main` takes: the scene set, which holds the instance, its material, and its
+/// textures, then the vertex streams it writes.
+const DISPLACEMENT_LAYERS: [(&str, &str); 2] = [("scene", "Scene"), ("vertices", "DisplacementVertices")];
+
+/// The modules the displacement shader brings in: the scene records, and the modules that declare
+/// [`DISPLACEMENT_LAYERS`].
+const DISPLACEMENT_MODULES: [&str; 3] = [
+	"::byte_engine::rendering::visibility::layouts::scene_records",
+	"::byte_engine::rendering::visibility::layouts::scene",
+	"::byte_engine::rendering::visibility::layouts::displacement",
+];
+
+/// The threads of a displacement shader workgroup, one vertex each.
+pub(crate) const DISPLACEMENT_WORKGROUP: u32 = 64;
+
 /// The module sets the generator's programs bring in, which a bake reads from the project's assets; see
 /// [`ProgramGenerator::module_sets`].
-const MODULE_SETS: [&[&str]; 3] = [&MATERIAL_EVALUATION_MODULES, &COVERAGE_MODULES, &MATERIAL_HIT_MODULES];
+const MODULE_SETS: [&[&str]; 4] = [
+	&MATERIAL_EVALUATION_MODULES,
+	&COVERAGE_MODULES,
+	&MATERIAL_HIT_MODULES,
+	&DISPLACEMENT_MODULES,
+];
 
 /// Loads the generator's module sets from the modules embedded for the runtime, for tests that generate programs
 /// without a bake to read the files.
@@ -342,6 +362,85 @@ impl VisibilityShaderGenerator {
 		root.add(self.common.to_vec());
 		Ok(root)
 	}
+
+	/// Builds the displacement shader: one compute program that moves each vertex of a displaced instance by its
+	/// material's `displacement`, with one arm per material of `arms`.
+	///
+	/// The arms compute only `displacement`, from the material's static values, its dynamic values, its textures, and
+	/// the vertex's rest position, normal, and UV. The render pass dispatches it once per displaced instance with a
+	/// [`super::displacement::DisplacementDispatch`] push constant. Compile it with [`DISPLACEMENT_WORKGROUP`]; the bake
+	/// does so through [`ProgramGenerator::generate_assembled`].
+	pub(crate) fn displacement_program<'a>(
+		&self,
+		arms: &'a [AssembledArm<'a>],
+		modules: &'a ProgramModules,
+	) -> Result<Node<'a>, String> {
+		let mut main = parse_besl_function(DISPLACEMENT_SOURCE);
+
+		let mut material_arms = Vec::with_capacity(arms.len() + 1);
+		for arm in arms {
+			let mut statements = static_value_declarations(arm)?;
+			statements.extend(
+				material::displacement_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
+			);
+			material_arms.push(MatchArm {
+				patterns: vec![MatchPattern::Literal {
+					value: arm.key,
+					negative: false,
+				}],
+				statements,
+			});
+		}
+		// The runtime moves an instance only once the published shader holds its material's arm, so no vertex reaches
+		// this one; it would keep the rest position.
+		material_arms.push(MatchArm {
+			patterns: vec![MatchPattern::Wildcard],
+			statements: Vec::new(),
+		});
+
+		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
+			unreachable!("The displacement source defines a function.");
+		};
+		*name = "main";
+		statements.insert(
+			DISPLACEMENT_ARMS_POSITION,
+			Node::r#match(
+				Node::accessor(
+					Node::member_expression("push_constant"),
+					Node::member_expression("displacement_arm"),
+				),
+				material_arms,
+			),
+		);
+		let mut root = layered_program(
+			main,
+			&DISPLACEMENT_LAYERS,
+			&DISPLACEMENT_MODULES,
+			modules.get(&DISPLACEMENT_MODULES),
+		)?;
+		// `DisplacementDispatch` mirrors this push constant.
+		let push_constant = Node::push_constant(
+			[
+				"source_vertex_base",
+				"destination_vertex_base",
+				"vertex_count",
+				"instance_index",
+				"displacement_arm",
+				"previous",
+			]
+			.into_iter()
+			.map(|member| Node::member(member, "u32"))
+			.collect(),
+		);
+		let mut children = vec![push_constant];
+		children.extend([DECODE_OCTAHEDRAL_NORMAL_SOURCE, OBJECT_OFFSET_SOURCE].map(parse_besl_function));
+		root.add(self.common.to_vec());
+		root.add(vec![
+			Node::scope("VisibilityDisplacement", children),
+			Node::r#use("VisibilityDisplacement", true),
+		]);
+		Ok(root)
+	}
 }
 
 /// The `CoveragePass` enum names the masked raster passes a coverage shader is the fragment of.
@@ -363,6 +462,8 @@ enum AssembledShader {
 	Evaluation(UberVariant),
 	/// The coverage shader of a masked raster pass; see [`COVERAGE_SHADERS`].
 	Coverage(CoveragePass),
+	/// The displacement shader; see [`DISPLACEMENT_SHADER`].
+	Displacement,
 }
 
 impl AssembledShader {
@@ -371,11 +472,14 @@ impl AssembledShader {
 		if let Some(variant) = UberVariant::ALL.into_iter().find(|variant| variant.shader() == id) {
 			return Ok(Self::Evaluation(variant));
 		}
+		if id == DISPLACEMENT_SHADER {
+			return Ok(Self::Displacement);
+		}
 		match COVERAGE_SHADERS.iter().position(|shader| *shader == id) {
 			Some(0) => Ok(Self::Coverage(CoveragePass::Visibility)),
 			Some(_) => Ok(Self::Coverage(CoveragePass::Depth)),
 			None => Err(format!(
-				"'{id}' names no assembled shader of the visibility renderer. The most likely cause is a bake request for a `.uber` resource the visibility renderer does not use. Bake {UBER_MATERIAL_SHADERS:?} or {COVERAGE_SHADERS:?} instead."
+				"'{id}' names no assembled shader of the visibility renderer. The most likely cause is a bake request for a `.uber` resource the visibility renderer does not use. Bake {UBER_MATERIAL_SHADERS:?}, {COVERAGE_SHADERS:?}, or {DISPLACEMENT_SHADER} instead."
 			)),
 		}
 	}
@@ -441,6 +545,16 @@ pub(crate) fn uber_arm_key(identity: u64, static_values: impl IntoIterator<Item 
 pub fn coverage_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
 	// The salt keeps coverage keys apart from both phases' evaluation keys, which use 0 and 1.
 	arm_key(identity, static_values, 2)
+}
+
+/// Returns the displacement shader arm key of a displacing material: the hash of its program's `identity` and the
+/// components of its static values.
+///
+/// The bake writes the key into the displacement shader, and the runtime into each of the material's displacement
+/// dispatches, so both must call this function. The key is never `u32::MAX`.
+pub fn displacement_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
+	// The salt keeps displacement keys apart from the evaluation keys, which use 0 and 1, and the coverage keys, 2.
+	arm_key(identity, static_values, 3)
 }
 
 /// Hashes a program's `identity`, its static values, and `salt`, which tells the assembled shaders apart, into an arm
@@ -576,6 +690,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Evaluation(_) => return Ok(query),
 			// The query value leaves out the cutoff, so any cutoff names every masked variant.
 			AssembledShader::Coverage(_) => AlphaMode::Mask(0.0),
+			// A material of any alpha mode can displace; the key leaves out the ones that don't.
+			AssembledShader::Displacement => return Ok(query),
 		};
 		Ok(query.eq("alpha_mode", alpha_mode.query_value()))
 	}
@@ -593,6 +709,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Coverage(_) => {
 				matches!(material.alpha_mode, AlphaMode::Mask(_)).then(|| coverage_arm_key(material.identity, static_values))
 			}
+			AssembledShader::Displacement => material
+				.graph
+				.displaces()
+				.then(|| displacement_arm_key(material.identity, static_values)),
 		})
 	}
 
@@ -626,6 +746,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					ShaderGenerationSettings::fragment().name(name.to_string()),
 				)
 			}
+			AssembledShader::Displacement => (
+				self.displacement_program(arms, modules)?,
+				ShaderGenerationSettings::compute(utils::Extent::line(DISPLACEMENT_WORKGROUP)).name("displacement".to_string()),
+			),
 		})
 	}
 

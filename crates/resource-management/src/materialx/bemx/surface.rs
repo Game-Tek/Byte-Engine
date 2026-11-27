@@ -4,7 +4,7 @@ use super::conversion::Converter;
 use super::error::ConvertError;
 use super::nodes::{cast, operand};
 use crate::bemx::{self, BinaryOperator, Node, Surface, Type};
-use crate::materialx::{NodeId, Source};
+use crate::materialx::{DataType, NodeId, Source};
 
 /// The `Property` struct names one input of a shading model and the value it falls back to.
 ///
@@ -179,6 +179,8 @@ pub(super) fn convert(
 		translucency: None,
 		subsurface_radius: None,
 		thickness: None,
+		// The material, not its surface shader, names the displacement; `convert_material` sets it.
+		displacement: None,
 	})
 }
 
@@ -251,4 +253,63 @@ fn shading_normal(
 	let normal = converter.port(frame, port)?;
 
 	cast(converter, name, normal, Type::Vector3).map(Some)
+}
+
+/// The input a material reads its displacement shader from.
+const DISPLACEMENT_SHADER_INPUT: &str = "displacementshader";
+
+/// Converts a material's displacement shader into the world-space offset a BEMX surface moves its vertices by, or
+/// `None` when the material has no displacement.
+///
+/// MaterialX's `displacement` node takes a `float` displacement along the normal, or a `vector3` one in the tangent
+/// frame, and a `scale`. The float form becomes `normal * displacement * scale`. The vector form is reported, because
+/// the stage that moves vertices carries no tangent frame.
+pub(super) fn displacement(
+	converter: &mut Converter<'_, '_>,
+	frame: usize,
+	material: NodeId,
+) -> Result<Option<bemx::NodeId>, ConvertError> {
+	let instance = converter.dag.node(material);
+	let Some(port) = instance.input(DISPLACEMENT_SHADER_INPUT) else {
+		return Ok(None);
+	};
+	let Some((frame, shader)) = converter.shader(frame, &port.source)? else {
+		return Ok(None);
+	};
+	let node = converter.dag.node(shader);
+	let name = node.name;
+	if node.category != "displacement" {
+		return Err(ConvertError::UnsupportedShader {
+			material: instance.name.to_string(),
+			category: node.category.to_string(),
+		});
+	}
+	// An unwritten displacement takes its default of zero, which moves nothing.
+	let Some(amount) = node.input("displacement") else {
+		return Ok(None);
+	};
+	if !matches!(amount.data_type, DataType::Float) {
+		return Err(ConvertError::VectorDisplacement { node: name.to_string() });
+	}
+	let amount = operand(converter, frame, shader, "displacement", 0.0, Type::Float)?;
+	let scale = operand(converter, frame, shader, "scale", 1.0, Type::Float)?;
+	let along = converter.add(
+		name,
+		Node::Binary {
+			operator: BinaryOperator::Multiply,
+			left: amount,
+			right: scale,
+		},
+	)?;
+	let normal = converter.add(name, Node::Normal)?;
+	converter
+		.add(
+			name,
+			Node::Binary {
+				operator: BinaryOperator::Multiply,
+				left: normal,
+				right: along,
+			},
+		)
+		.map(Some)
 }

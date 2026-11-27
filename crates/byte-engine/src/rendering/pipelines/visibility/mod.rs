@@ -19,6 +19,7 @@
 //! Application wiring lives in [`crate::application::graphics::setup_pbr_visibility_shading_render_pipeline`].
 
 pub(crate) mod acceleration_structures;
+mod displacement;
 mod features;
 pub(crate) mod geometry;
 mod instance_rebuild;

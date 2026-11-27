@@ -547,6 +547,7 @@ impl<'d, 'e> Reader<'d, 'e> {
 				translucency: self.input(field, "translucency")?,
 				subsurface_radius: self.input(field, "subsurface_radius")?,
 				thickness: self.input(field, "thickness")?,
+				displacement: self.input(field, "displacement")?,
 			}),
 			_ => {
 				return Err(ParseError::UnknownKind {

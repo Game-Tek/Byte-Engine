@@ -1,0 +1,133 @@
+---
+title: Animate vertices
+description: Make foliage sway, flags ripple, or any surface move its vertices over time with a material's displacement.
+icon: Wind
+---
+
+Use displacement when a surface should move without an animation rig, such as
+grass and leaves in the wind or a flag on a pole. The material's graph
+computes an offset for each vertex every frame, and everything that draws the
+surface, shadows included, sees the moved vertices. Every node this page uses
+is in the [BEMX graphs](/docs/reference/bemx) reference.
+
+You need a way to tell a vertex's base from its tip, so the graph can keep the
+base still: texture coordinates that run from base to tip, as this page uses,
+or the mesh's own height above its base, which the next section reads instead.
+
+## Sway along the wind
+
+Make a wave out of `time` and the world position, so neighboring plants sway
+out of step. Scale it by how far up the blade the vertex is, so the base stays
+planted and the tip moves the most. This graph, `materials/grass.bemx`, reads
+the height from texture coordinate v, which runs from 1 at the base to 0 at the
+tip:
+
+```json5
+{
+	nodes: [
+		{ name: "position", node: "position" },
+		{ name: "time", node: "time" },
+		{ name: "speed", node: "parameter", parameter: "wind_speed", type: "float" },
+		{ name: "phase_time", node: "multiply", in1: "time", in2: "speed" },
+		{ name: "along", node: "extract", in: "position", index: 0 },
+		{ name: "phase", node: "add", in1: "phase_time", in2: "along" },
+		{ name: "wave", node: "sin", in: "phase" },
+		{ name: "uv", node: "texcoord" },
+		{ name: "v", node: "extract", in: "uv", index: 1 },
+		{ name: "height", node: "invert", in: "v" },
+		{ name: "strength", node: "parameter", parameter: "wind_strength", type: "float" },
+		{ name: "sway", node: "multiply", in1: "wave", in2: "height" },
+		{ name: "amount", node: "multiply", in1: "sway", in2: "strength" },
+		{ name: "direction", node: "parameter", parameter: "wind_direction", type: "vector3" },
+		{ name: "offset", node: "multiply", in1: "direction", in2: "amount" },
+		{ name: "color", node: "image", texture: "base_color", type: "vector4" },
+		{ name: "albedo", node: "swizzle", in: "color", channels: "rgb" },
+		{ name: "alpha", node: "extract", in: "color", index: 3 },
+		{
+			name: "surface",
+			node: "surface",
+			base_color: "albedo",
+			opacity: "alpha",
+			displacement: "offset",
+		},
+	],
+}
+```
+
+The offset is in meters, in world space, so `wind_direction` is the same
+direction for every plant however it's rotated. Make it a unit vector and let
+`wind_strength` set how far the tips move.
+
+### Weight by the plant's own height
+
+A plant modeled standing on its origin, as scanned plants are, can weight the
+sway by its height in its own space instead of its texture coordinates. Read it
+with `geompropvalue` `Pobject`, the vertex's position before the plant is
+placed in the world, and divide by the plant's height so the crown gets a
+weight of 1:
+
+```json5
+{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" },
+{ name: "object_height", node: "extract", in: "object", index: 1 },
+{ name: "plant_height", node: "parameter", parameter: "plant_height", type: "float" },
+{ name: "share", node: "divide", in1: "object_height", in2: "plant_height" },
+{ name: "height", node: "clamp", in: "share" },
+```
+
+Only `displacement` can read `Pobject`. Multiply `height` by itself to keep the
+lower stems stiffer.
+
+## Say how far the vertices move
+
+Declare the material in `materials/grass.bema`. Set `displacement_bound` to the
+longest offset the graph computes: here `wind_strength` times the largest
+height, which is 1. The renderer grows each plant's bounds by it, so a plant
+whose tip sways into view isn't culled while it's on screen:
+
+```json5
+{
+	domain: "World",
+	type: "Surface",
+	graph: "materials/grass.bemx",
+	alpha_mode: "Mask",
+	double_sided: true,
+	displacement_bound: 0.15,
+	variables: [
+		{ name: "base_color", data_type: "Texture2D", type: "Static", value: "textures/grass.png" },
+		{ name: "wind_speed", data_type: "float", type: "Static", value: 1.5 },
+		{ name: "wind_strength", data_type: "float", type: "Dynamic", value: 0.15 },
+		{ name: "wind_direction", data_type: "vec3f", type: "Dynamic", value: [1.0, 0.0, 0.0] },
+	],
+}
+```
+
+A bound that's too small culls plants whose tips still show, and one that's too
+large costs culling time on plants that are out of view. A variant that blows
+harder sets a larger `displacement_bound` of its own.
+
+Making `wind_strength` and `wind_direction` dynamic lets your application turn
+the wind at runtime; see
+[Change a parameter at runtime](/docs/use/resources/author#change-a-parameter-at-runtime).
+
+## Keep the cost in mind
+
+Each displaced instance keeps its own copy of its vertices, taken from the
+geometry vertex capacity, and the renderer moves them every frame. Many
+instances of a dense mesh use a lot of that capacity. When it runs out, the
+remaining instances draw without moving, and the renderer logs an error.
+Raise the capacity with the `render.geometry` startup parameters, or use
+lighter meshes for distant plants.
+
+The offset moves vertices but not normals, so the surface shades as its rest
+shape does. A small sway looks right; for a large bend, compute a matching
+`normal` too. Displaced instances aren't lit by lightmaps, and the rays surfel
+GI and probe GI trace pass through them.
+
+## Related
+
+- [BEMX graphs: surface](/docs/reference/bemx#surface) lists what
+  `displacement` can read.
+- [Material files](/docs/reference/bema#material-files) specifies
+  `displacement_bound`.
+- [The visibility pipeline](/docs/reference/rendering#the-visibility-pipeline)
+  specifies how displaced instances are culled and shadowed.

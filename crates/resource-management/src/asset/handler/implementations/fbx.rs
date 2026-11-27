@@ -146,6 +146,7 @@ mod tests {
 							variables: Vec::new(),
 							alpha_mode: AlphaMode::Opaque,
 							double_sided: false,
+							displacement_bound: 0.0,
 						},
 					),
 					&[],
@@ -1226,6 +1227,7 @@ mod tests {
 				variables: Vec::new(),
 				alpha_mode: AlphaMode::Opaque,
 				double_sided: false,
+				displacement_bound: 0.0,
 			})
 			.expect("test material should serialize"),
 			None,

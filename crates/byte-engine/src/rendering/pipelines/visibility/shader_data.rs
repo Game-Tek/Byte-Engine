@@ -80,12 +80,16 @@ impl ShaderMesh {
 		self.surface = lightmap.rectangle;
 	}
 
-	/// Draws the instance from its own posed vertices, which start at `first_vertex`, instead of its level's. A posed
-	/// instance moved away from what a lightmap holds, so it loses its lightmap.
-	pub(crate) fn set_posed_vertices(&mut self, first_vertex: u32) {
+	/// Draws the instance from its own deformed vertices, which start at `first_vertex`, instead of its level's. A
+	/// deformed instance moved away from what a lightmap holds, so it loses its lightmap.
+	///
+	/// `bound` is how far, in meters, the vertices may leave the level's bounds: a displaced instance's
+	/// displacement bound, which the task shader grows its spheres by, or `None` for a skinned instance, whose pose can
+	/// move them anywhere, so no view culls it.
+	pub(crate) fn set_own_vertices(&mut self, first_vertex: u32, bound: Option<f32>) {
 		self.set_lightmap(InstanceLightmap::NONE);
-		self.level |= MESH_FLAG_SKINNED;
-		self.surface = [first_vertex, 0];
+		self.level |= MESH_FLAG_DEFORMED;
+		self.surface = [first_vertex, bound.map_or(UNBOUNDED_DEFORMATION, deformation_millimeters)];
 	}
 }
 
@@ -105,9 +109,20 @@ const _: () = assert!(
 /// [`ShaderMesh`] flag for a material with both faces visible. Task shaders keep its back-facing meshlets and material
 /// evaluation reverses the normal of its back-facing pixels.
 pub(crate) const MESH_FLAG_DOUBLE_SIDED: u32 = 1 << 24;
-/// [`ShaderMesh`] flag for an instance skinning posed this frame. Posed meshlets can leave their bind-pose bounds, so
-/// task shaders keep all of its meshlets in every view.
-pub(crate) const MESH_FLAG_SKINNED: u32 = 1 << 25;
+/// [`ShaderMesh`] flag for an instance that draws its own vertices, which skinning posed or displacement moved this
+/// frame. Its `surface` holds its first vertex and how far its vertices may leave the level's bounds; see
+/// [`ShaderMesh::set_own_vertices`].
+pub(crate) const MESH_FLAG_DEFORMED: u32 = 1 << 25;
+/// The bound of a deformed instance whose vertices may go anywhere, such as a posed skinned one: task shaders keep all
+/// of its meshlets in every view. The shaders spell it `UNBOUNDED_DEFORMATION`.
+pub(crate) const UNBOUNDED_DEFORMATION: u32 = u32::MAX;
+
+/// Returns a displacement bound in whole millimeters, rounded up so the grown bounds always hold the moved vertices,
+/// as the instance record stores it.
+fn deformation_millimeters(bound: f32) -> u32 {
+	// A bound past what the record holds can't be told from no bound, which culls nothing either.
+	(bound * 1000.0).ceil().clamp(0.0, (UNBOUNDED_DEFORMATION - 1) as f32) as u32
+}
 /// [`ShaderMesh`] flag for a listed instance that draws nothing from where the camera is, such as one out of its
 /// primitive's range or one only rays hit. The passes that build the frame's mesh work give it no work items.
 pub(crate) const MESH_FLAG_HIDDEN: u32 = 1 << 31;

@@ -23,8 +23,10 @@ pub(crate) struct MeshLod {
 	/// The level's [`super::layout::ShaderMeshLevel`] record, which names its meshlets and vertices.
 	pub(crate) level: u32,
 	pub(crate) meshlet_count: u32,
-	/// The level's first vertex, which a posed skinned instance copies its bind-pose UVs from.
+	/// The level's first vertex, which a newly deformed instance copies its rest UVs from.
 	pub(crate) vertex_base: u32,
+	/// How many vertices the level has, which a deformed instance's own range holds.
+	pub(crate) vertex_count: u32,
 	/// Estimated largest distance, in model-space units, between this level's surface and full detail.
 	pub(crate) error: f32,
 	/// Whether the level's geometry is in the buffers, so an instance can draw it.
@@ -50,15 +52,17 @@ pub(crate) struct MeshLods {
 
 impl Default for MeshLods {
 	fn default() -> Self {
-		Self::single(0)
+		Self::single(0, 0)
 	}
 }
 
 impl MeshLods {
-	/// Returns the table of a primitive that only has full detail.
-	pub(crate) fn single(meshlet_count: u32) -> Self {
+	/// Returns the table of a primitive that only has full detail, of `meshlet_count` meshlets and `vertex_count`
+	/// vertices.
+	pub(crate) fn single(meshlet_count: u32, vertex_count: u32) -> Self {
 		Self::new(&[MeshLod {
 			meshlet_count,
+			vertex_count,
 			resident: true,
 			..MeshLod::default()
 		}])

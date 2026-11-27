@@ -13,12 +13,14 @@ View: struct {
 }
 
 // One instance the frame draws. `level` holds the index of the instance's `MeshLevel` in bits 0-23 and flags in bits
-// 24-31: bit 24 marks a double-sided material, bit 25 a skinned instance posed this frame, and bits 26-30 hold one plus
-// the instance's lightmap slot, or zero when no lightmap lights it. `material` holds the material table index in bits
-// 0-15 and the first entry of the instance's dynamic material parameters in `material_parameters` in bits 16-31.
-// `surface` is a skinned instance's own first vertex in `x`, which replaces its level's `vertex_base`; for a lightmapped
-// instance it is the rectangle its lightmap UVs map into, as 0.16 fixed-point fractions of the lightmap: scale U and V
-// in the low and high halves of `x`, offset U and V in the low and high halves of `y`.
+// 24-31: bit 24 marks a double-sided material, bit 25 a deformed instance, which skinning posed or displacement moved
+// this frame, and bits 26-30 hold one plus the instance's lightmap slot, or zero when no lightmap lights it. `material`
+// holds the material table index in bits 0-15 and the first entry of the instance's dynamic material parameters in
+// `material_parameters` in bits 16-31. `surface` is a deformed instance's own first vertex in `x`, which replaces its
+// level's `vertex_base`, and in `y` how far its vertices may leave its level's bounds, in millimeters, or
+// `UNBOUNDED_DEFORMATION`. For a lightmapped instance it is the rectangle its lightmap UVs map into, as 0.16
+// fixed-point fractions of the lightmap: scale U and V in the low and high halves of `x`, offset U and V in the low
+// and high halves of `y`.
 Mesh: struct {
 	model: mat4x3f,
 	level: u32,
@@ -69,8 +71,12 @@ MESH_MATERIAL_MASK: const u32 = 65535;
 // `Mesh::level` flag of a double-sided material: task shaders keep its back-facing meshlets and material evaluation
 // reverses the normal of its back-facing pixels.
 MESH_FLAG_DOUBLE_SIDED: const u32 = 16777216;
-// `Mesh::level` flag of an instance skinning posed this frame: its vertices start at `Mesh::surface.x`.
-MESH_FLAG_SKINNED: const u32 = 33554432;
+// `Mesh::level` flag of a deformed instance, which skinning posed or displacement moved this frame: its vertices start
+// at `Mesh::surface.x`, and `Mesh::surface.y` bounds how far they left its level's bounds.
+MESH_FLAG_DEFORMED: const u32 = 33554432;
+// `Mesh::surface.y` of a deformed instance whose vertices may go anywhere, such as a posed skinned one, so every view
+// keeps it and all its meshlets.
+UNBOUNDED_DEFORMATION: const u32 = 4294967295;
 // `Mesh::level` flag of an instance that isn't drawn from where the camera is: another primitive of its mesh has
 // taken its place, or it hasn't taken over yet. It gets no work items. Rays still read its record.
 MESH_FLAG_HIDDEN: const u32 = 2147483648;
@@ -107,16 +113,16 @@ meshlet_vertex_position: fn (vertex: MeshletVertex, level: MeshLevel) -> vec3f {
 }
 
 // Returns whether an instance whose `Mesh::level` word is `mesh_level` draws a meshlet whose `Meshlet::counts` word is
-// `meshlet_counts` from the meshlet vertex buffer. A posed instance never does: its vertices are its own, which
-// skinning wrote this frame.
+// `meshlet_counts` from the meshlet vertex buffer. A deformed instance never does: its vertices are its own, which
+// skinning or displacement wrote this frame.
 draws_local_vertices: fn (mesh_level: u32, meshlet_counts: u32) -> bool {
-	return (meshlet_counts & MESHLET_LOCAL_VERTICES) != 0 && (mesh_level & MESH_FLAG_SKINNED) == 0;
+	return (meshlet_counts & MESHLET_LOCAL_VERTICES) != 0 && (mesh_level & MESH_FLAG_DEFORMED) == 0;
 }
 
-// Returns the first vertex of an instance whose `Mesh::level` word is `mesh_level`: its own posed range,
-// `posed_vertex_base`, when skinning posed it this frame, else its level's `level_vertex_base`.
+// Returns the first vertex of an instance whose `Mesh::level` word is `mesh_level`: its own deformed range,
+// `posed_vertex_base`, when it is deformed, else its level's `level_vertex_base`.
 instance_vertex_base: fn (mesh_level: u32, posed_vertex_base: u32, level_vertex_base: u32) -> u32 {
-	if ((mesh_level & MESH_FLAG_SKINNED) != 0) {
+	if ((mesh_level & MESH_FLAG_DEFORMED) != 0) {
 		return posed_vertex_base;
 	}
 	return level_vertex_base;
@@ -135,6 +141,27 @@ instance_triangle: fn (model: mat4x3f, triangle: vec3u) -> vec3u {
 // Returns the largest scale `model` gives any of its axes, which bounds how far it stretches a length.
 model_scale: fn(model: mat4x3f) -> f32 {
 	return sqrt(max(dot(model[0], model[0]), max(dot(model[1], model[1]), dot(model[2], model[2]))));
+}
+
+// Returns whether an instance whose record has `mesh_level` and `surface` is deformed without bound, as a posed skinned
+// one is, so no view can cull it by its level's bounds.
+deformation_is_unbounded: fn (mesh_level: u32, surface: vec2u) -> bool {
+	return (mesh_level & MESH_FLAG_DEFORMED) != 0 && surface.y == UNBOUNDED_DEFORMATION;
+}
+
+// Returns how far, in meters, the vertices of an instance whose record has `mesh_level` and `surface` may leave its
+// level's bounds: its displacement bound when displacement moved it, and zero otherwise. Test
+// `deformation_is_unbounded` first; an unbounded instance has no such distance.
+deformation_bound: fn (mesh_level: u32, surface: vec2u) -> f32 {
+	if ((mesh_level & MESH_FLAG_DEFORMED) == 0 || surface.y == UNBOUNDED_DEFORMATION) {
+		return 0.0;
+	}
+	return f32(surface.y) * 0.001;
+}
+
+// Returns a world-space `sphere` grown by `bound` meters, so it holds vertices that moved up to that far out of it.
+grown_sphere: fn (sphere: vec4f, bound: f32) -> vec4f {
+	return vec4f(sphere.x, sphere.y, sphere.z, sphere.w + bound);
 }
 
 // Places an object-space sphere in the world with `model`. The radius grows by the model's largest axis scale.

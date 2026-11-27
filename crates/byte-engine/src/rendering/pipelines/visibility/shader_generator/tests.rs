@@ -2720,3 +2720,294 @@ fn indirect_diffuse_centers_radiance_at_odd_extents() {
 		assert_indirect_diffuse(center, [0.5, 0.0, 0.0, 0.5], 0.00001);
 	}
 }
+
+/// A graph that sways its surface along world x by `amplitude * gust * sin(time + position.x) * height`, where `height`
+/// is the vertex's object-space y, `Pobject.y`, so the plant's base stays still. It's scaled by a gust texture sampled
+/// at its UV, and lifted along the normal by `lift`, as foliage is.
+const SWAY_GRAPH: &str = r#"{
+	nodes: [
+		{ name: "position", node: "position" },
+		{ name: "time", node: "time" },
+		{ name: "x", node: "extract", in: "position", index: 0 },
+		{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" },
+		{ name: "height", node: "extract", in: "object", index: 1 },
+		{ name: "phase", node: "add", in1: "time", in2: "x" },
+		{ name: "wave", node: "sin", in: "phase" },
+		{ name: "amplitude", node: "parameter", parameter: "amplitude", type: "float" },
+		{ name: "gust", node: "parameter", parameter: "gust", type: "float" },
+		{ name: "lift", node: "parameter", parameter: "lift", type: "float" },
+		{ name: "uv", node: "texcoord" },
+		{ name: "gust_texel", node: "image", texture: "gust_map", type: "float", texcoord: "uv" },
+		{ name: "weighted", node: "multiply", in1: "wave", in2: "height" },
+		{ name: "scaled", node: "multiply", in1: "weighted", in2: "amplitude" },
+		{ name: "gusted", node: "multiply", in1: "scaled", in2: "gust" },
+		{ name: "textured", node: "multiply", in1: "gusted", in2: "gust_texel" },
+		{ name: "normal", node: "normal" },
+		{ name: "lifted", node: "multiply", in1: "normal", in2: "lift" },
+		{ name: "sway", node: "combine", in1: "textured", in2: 0.0, in3: 0.0 },
+		{ name: "moved", node: "add", in1: "sway", in2: "lifted" },
+		{ name: "surface", node: "surface", displacement: "moved" },
+	],
+}"#;
+
+/// The parameters [`SWAY_GRAPH`] reads: a gust texture, a static amplitude, and a dynamic gust and lift.
+fn sway_parameters() -> Vec<MaterialParameter> {
+	vec![
+		parameter("gust_map", ParameterKind::Texture),
+		parameter("amplitude", ParameterKind::Value(bemx::Type::Float)),
+		parameter("gust", ParameterKind::Dynamic(bemx::Type::Float)),
+		parameter("lift", ParameterKind::Dynamic(bemx::Type::Float)),
+	]
+}
+
+/// Builds a displacement program with one arm for the sway graph `source`, such as [`SWAY_GRAPH`], under `key`, whose
+/// static amplitude is `amplitude`, and passes it to `check`.
+fn with_displacement_program<R>(source: &str, key: &str, amplitude: f32, check: impl FnOnce(Node<'_>) -> R) -> R {
+	let modules = embedded_modules();
+	let graph = graph(source);
+	let parameters = sway_parameters();
+	let static_values = [vec![amplitude]];
+	let material = AssembledMaterial {
+		graph: &graph,
+		parameters: &parameters,
+		identity: 0,
+		static_values: &static_values,
+		alpha_mode: resource_management::types::AlphaMode::Opaque,
+	};
+	let arms = [AssembledArm {
+		key,
+		material: &material,
+	}];
+	let program = material_generator()
+		.displacement_program(&arms, &modules)
+		.expect("the sway graph should generate a displacement program");
+	check(program)
+}
+
+/// Verifies the displacement shader links with an arm that reads every input a vertex carries, and without arms.
+#[test]
+fn displacement_shader_produces_valid_besl() {
+	let builtins = besl::Builtins::new();
+	with_displacement_program(SWAY_GRAPH, "7", 0.5, |program| {
+		besl::lex(&builtins, program).expect("the displacement program should link");
+	});
+	let modules = embedded_modules();
+	let program = material_generator()
+		.displacement_program(&[], &modules)
+		.expect("a displacement program without arms should generate");
+	besl::lex(&builtins, program).expect("the displacement program without arms should link");
+}
+
+/// Verifies the displacement shader lowers to the running platform's shader language, where defects BESL accepts
+/// surface.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[compio::test]
+async fn displacement_shader_lowers_to_the_platform_shader_language() {
+	use resource_management::shader::ShaderGenerationSettings;
+	use resource_management::shader::besl::backends::platform::{PlatformShaderCompiler, PlatformToolchain};
+
+	let builtins = besl::Builtins::new();
+	let mut root = with_displacement_program(SWAY_GRAPH, "7", 0.5, |program| {
+		besl::lex(&builtins, program).expect("the displacement program should link")
+	});
+	let settings =
+		ShaderGenerationSettings::compute(utils::Extent::line(DISPLACEMENT_WORKGROUP)).name("displacement".to_string());
+	PlatformShaderCompiler::new()
+		.generate(&PlatformToolchain::new(), &settings, &mut root)
+		.await
+		.expect("the displacement program should compile for the platform shader language");
+}
+
+/// Verifies a material whose `displacement` reads what a vertex doesn't carry fails to bake, naming the input.
+#[test]
+fn displacement_shader_rejects_inputs_a_vertex_lacks() {
+	let modules = embedded_modules();
+	for (reads, expected) in [
+		(r#"{ name: "read", node: "tangent" }"#, "Tangent"),
+		(r#"{ name: "read", node: "viewdirection" }"#, "View"),
+		(
+			r#"{ name: "read", node: "geompropvalue", geomprop: "Pnone", type: "vector3" }"#,
+			"Pnone",
+		),
+	] {
+		let graph = graph(&format!(
+			r#"{{ nodes: [
+				{reads},
+				{{ name: "surface", node: "surface", displacement: "read" }},
+			] }}"#
+		));
+		let material = AssembledMaterial {
+			graph: &graph,
+			parameters: &[],
+			identity: 0,
+			static_values: &[],
+			alpha_mode: resource_management::types::AlphaMode::Opaque,
+		};
+		let arms = [AssembledArm {
+			key: "1",
+			material: &material,
+		}];
+		let Err(error) = material_generator().displacement_program(&arms, &modules) else {
+			panic!("a displacement that reads {reads} should fail to generate");
+		};
+		assert!(error.contains(expected), "{error}");
+	}
+}
+
+/// Verifies a material whose surface reads `Pobject` outside `displacement` fails to bake, naming the property: only the
+/// displacement stage supplies it.
+#[test]
+fn object_positions_are_read_only_by_displacement() {
+	let modules = embedded_modules();
+	let graph = graph(
+		r#"{ nodes: [
+			{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" },
+			{ name: "surface", node: "surface", base_color: "object" },
+		] }"#,
+	);
+	let Err(error) = material_generator().generate(&graph, &[], &modules) else {
+		panic!("a base color that reads Pobject should fail to generate");
+	};
+	assert!(error.contains("Pobject"), "{error}");
+}
+
+/// Verifies only materials whose graph displaces take arms in the displacement shader, whatever their alpha mode, and
+/// that its query reads variants of every alpha mode.
+#[test]
+fn displacement_shader_keeps_only_displacing_materials() {
+	use resource_management::types::AlphaMode;
+
+	let generator = material_generator();
+	let (sway, plain) = (graph(SWAY_GRAPH), graph(DYNAMIC_GRAPH));
+	let (sway_parameters, plain_parameters) = (sway_parameters(), dynamic_parameters());
+	let static_values = [vec![0.5]];
+	for alpha_mode in [AlphaMode::Opaque, AlphaMode::Mask(0.5), AlphaMode::Blend] {
+		let key = |graph, parameters| {
+			generator
+				.assembled_key(
+					DISPLACEMENT_SHADER,
+					&AssembledMaterial {
+						graph,
+						parameters,
+						identity: 4,
+						static_values: &static_values,
+						alpha_mode,
+					},
+				)
+				.expect("the displacement shader ID")
+		};
+		assert_eq!(key(&sway, &sway_parameters), Some(displacement_arm_key(4, [0.5])));
+		assert_eq!(key(&plain, &plain_parameters), None);
+	}
+	let query = generator
+		.assembled_query(DISPLACEMENT_SHADER, Query::new("Variant"))
+		.expect("the displacement shader ID");
+	assert!(
+		query.predicates.is_empty(),
+		"the displacement shader must read variants of every alpha mode"
+	);
+}
+
+/// Runs the displacement shader of the [`SWAY_GRAPH`] material, without its gust texture, on one vertex of an instance
+/// placed twice its size at x = 10, and checks the moved object-space position, the previous position it keeps, and
+/// the rest normal it copies into the instance's range.
+///
+/// The material sways along world x by `amplitude * gust * sin(time + x) * height`, with the object-space height, and
+/// lifts along the world normal by `lift`, so the world offset turns back into object space through the model's scale
+/// of two.
+#[test]
+fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
+	let builtins = besl::Builtins::new();
+	// The VM lays out no array inside a buffer struct, so it can't read the material table's texture slots. This graph
+	// leaves the gust texture out; the link and platform compiler tests cover sampling.
+	let untextured = SWAY_GRAPH
+		.replace(
+			r#"{ name: "gust_texel", node: "image", texture: "gust_map", type: "float", texcoord: "uv" },"#,
+			"",
+		)
+		.replace(r#"in2: "gust_texel""#, "in2: 1.0");
+	let executable = with_displacement_program(&untextured, "7", 0.5, |program| {
+		compile(&besl::lex(&builtins, program).expect("the displacement program should link"))
+	});
+
+	const VERTICES: usize = 8;
+	let (source, destination) = (1u32, 5u32);
+	let rest = [1.0, 2.0, 0.0];
+	let normal = super::super::geometry::encode_octahedral_unit_vector((0.0, 0.0, 1.0));
+	let mut positions = executable.array_buffer("vertex_positions", VERTICES);
+	positions.write(source as usize, Value::Vec3F(rest)).unwrap();
+	// The position the last frame moved the vertex to, which the previous stream keeps.
+	positions.write(destination as usize, Value::Vec3F([7.0, 8.0, 9.0])).unwrap();
+	let mut normals = executable.array_buffer("vertex_normals", VERTICES);
+	normals.write(source as usize, Value::Vec2U16(normal)).unwrap();
+	let mut previous = executable.array_buffer("previous_vertex_positions", VERTICES);
+	let mut uvs = executable.array_buffer("vertex_uvs", VERTICES);
+	uvs.write(source as usize, Value::Vec2F16([half::f16::from_f32(0.5); 2]))
+		.unwrap();
+
+	// Twice the size, placed at x = 10, so the rest vertex is at 12, 4, 0 in the world.
+	let mut meshes = executable.array_buffer("meshes", 1);
+	meshes
+		.write(
+			Place::from(0).member("model"),
+			Value::Mat4x3F([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 10.0, 0.0, 0.0]),
+		)
+		.unwrap();
+	// Material 0, whose dynamic parameters start at entry 3: the gust, then the lift.
+	let block = 3u32;
+	meshes
+		.write(Place::from(0).member("material"), Value::U32(block << 16))
+		.unwrap();
+	let mut parameters = executable.array_buffer("material_parameters", 8);
+	let (gust, lift) = (2.0, 0.25);
+	parameters.write(block as usize, Value::Vec4F([gust, 0.0, 0.0, 0.0])).unwrap();
+	parameters
+		.write(block as usize + 1, Value::Vec4F([lift, 0.0, 0.0, 0.0]))
+		.unwrap();
+	let time = 0.5;
+	let mut frame = executable.buffer("frame");
+	frame.write("time", Value::F32(time)).unwrap();
+
+	let mut push_constant = executable.push_constant_buffer();
+	for (field, value) in [
+		("source_vertex_base", source),
+		("destination_vertex_base", destination),
+		("vertex_count", 1),
+		("instance_index", 0),
+		("displacement_arm", 7),
+		("previous", super::super::displacement::DisplacementPrevious::FromRange as u32),
+	] {
+		push_constant.write(field, Value::U32(value)).unwrap();
+	}
+
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer("vertex_positions", &mut positions);
+	descriptors.bind_buffer("vertex_normals", &mut normals);
+	descriptors.bind_buffer("previous_vertex_positions", &mut previous);
+	descriptors.bind_buffer("vertex_uvs", &mut uvs);
+	descriptors.bind_buffer("meshes", &mut meshes);
+	descriptors.bind_buffer("material_parameters", &mut parameters);
+	descriptors.bind_buffer("frame", &mut frame);
+	descriptors.bind_push_constant(&mut push_constant);
+	run_at(&executable, &mut descriptors, [0, 0]);
+
+	let world = [12.0f32, 4.0, 0.0];
+	// The height is the rest vertex's object-space y, not its world-space one.
+	let sway = 0.5 * gust * (time + world[0]).sin() * rest[1];
+	// The model scales every axis by two, so the object-space offset is half the world one.
+	let expected = [rest[0] + sway / 2.0, rest[1], rest[2] + lift / 2.0];
+	let read = |buffer: &besl::vm::Buffer, index: u32| match buffer.read(index as usize).unwrap() {
+		Value::Vec3F(value) => value,
+		other => panic!("Expected a position, found {other:?}."),
+	};
+	let moved = read(&positions, destination);
+	for (axis, (actual, expected)) in moved.into_iter().zip(expected).enumerate() {
+		assert!(
+			(actual - expected).abs() < 0.001,
+			"Axis {axis} of the moved vertex is {actual}, expected {expected}. The most likely cause is a world offset turned into object space with the wrong matrix."
+		);
+	}
+	assert_eq!(read(&previous, destination), [7.0, 8.0, 9.0]);
+	assert_eq!(normals.read(destination as usize).unwrap(), Value::Vec2U16(normal));
+	assert_eq!(read(&positions, source), rest, "the rest vertex stays put");
+}

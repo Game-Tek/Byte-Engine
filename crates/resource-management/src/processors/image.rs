@@ -636,7 +636,7 @@ mod tests {
 	};
 	use crate::resources::mips::{bc7::tests::decode_image, mip_extents};
 	use crate::{
-		asset::ResourceId,
+		ResourceId,
 		resources::image::Image,
 		types::{Formats, Gamma},
 	};
@@ -1098,9 +1098,10 @@ use std::alloc::Allocator;
 use utils::Extent;
 
 use crate::{
-	ProcessedAsset, StreamDescription,
-	asset::{ResourceId, handler::LoadErrors, resource_id::ResourceIdBase},
+	ProcessedAsset, ResourceId, StreamDescription,
+	asset::handler::LoadErrors,
 	ibl::IBLGenerator,
+	resource_id::ResourceIdBase,
 	resources::{
 		image::Image,
 		mips::{

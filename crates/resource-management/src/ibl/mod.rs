@@ -134,8 +134,8 @@ use utils::Extent;
 #[cfg(feature = "gpu-ibl")]
 use crate::gpu_worker::GpuWorker;
 use crate::{
-	BakeContext, ProcessedAsset,
-	asset::{ResourceId, handler::LoadErrors},
+	BakeContext, ProcessedAsset, ResourceId,
+	asset::handler::LoadErrors,
 	ibl::cpu::{BakedImageIBL, bake_image_ibl_in},
 	resources::image::Image,
 	types::{Formats, Gamma},

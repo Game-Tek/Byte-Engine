@@ -4,8 +4,7 @@ use crate::beld::commands::{
 	view::{Sort, view},
 };
 use crate::{
-	ProcessedAsset, SerializableResource,
-	asset::ResourceId,
+	ProcessedAsset, ResourceId, SerializableResource,
 	resource::{ResourcePayloadEncoding, StorageUsage},
 	resources::{audio::Audio, image::Image},
 	types::{BitDepths, Formats, Gamma},

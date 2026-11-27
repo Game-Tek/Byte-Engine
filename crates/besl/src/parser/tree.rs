@@ -1,4 +1,4 @@
-//! Parses BESL tokens into syntax nodes that preserve the source structure.
+//! The syntax tree the BESL parser builds: nodes that preserve the source structure.
 //!
 //! # Example shader
 //!
@@ -13,15 +13,12 @@
 //! }
 //! ```
 //!
-//! Use [`crate::parse`] as the entry point. The parser records cross-references by name.
+//! Build one with [`crate::parse`]. The tree records cross-references by name.
 //! The [`crate::lexer`] module resolves those names later.
 
-use super::expressions::{
-	execute_parsers, parse_const, parse_descriptor, parse_function, parse_implementation, parse_layer, parse_macro,
-	parse_member, parse_module, parse_push_constant, parse_sampler, parse_shader_interface_declaration, parse_signature,
-	parse_struct, parse_use,
-};
-use crate::lexer::BufferMemoryClass;
+use std::borrow::Cow;
+use std::num::{NonZeroU32, NonZeroUsize};
+
 use crate::sampler::SamplerState;
 
 /// The `ElseBranch` enum keeps `else if` chains distinct from plain `else` blocks,
@@ -134,65 +131,6 @@ impl std::fmt::Display for TypeName<'_> {
 		}
 	}
 }
-
-/// Parses a token stream into the root scope of its declarations.
-pub(crate) fn parse<'i, 'a: 'i>(tokens: &'i [&'a str]) -> Result<Node<'a>, ParsingFailReasons> {
-	let (children, _) = parse_declarations(tokens.iter(), false)?;
-
-	Ok(Node::root_with_children(children))
-}
-
-/// Parses the declarations of a module body. A file's body ends with its tokens. An inline module's body, `closed`,
-/// ends at its closing `}`, which this consumes.
-pub(super) fn parse_declarations<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
-	closed: bool,
-) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
-	let parsers = [
-		parse_push_constant,
-		parse_struct,
-		parse_layer,
-		// A signature must decline before a function claims `name: fn (...)`.
-		parse_signature,
-		parse_function,
-		parse_macro,
-		parse_const,
-		parse_descriptor,
-		parse_sampler,
-		parse_shader_interface_declaration,
-		parse_module,
-		parse_use,
-		parse_implementation,
-		parse_member,
-	];
-
-	let mut children: Vec<Node<'a>> = Vec::with_capacity(if closed { 8 } else { 64 });
-
-	loop {
-		if closed && iterator.clone().next() == Some(&"}") {
-			iterator.next();
-			break;
-		}
-
-		let (expression, iter) = execute_parsers(parsers.as_slice(), iterator)?;
-
-		children.push(expression);
-
-		iterator = iter;
-
-		if iterator.len() == 0 {
-			if closed {
-				return Err(ParsingFailReasons::StreamEndedPrematurely);
-			}
-			break;
-		}
-	}
-
-	Ok((children, iterator))
-}
-
-use std::borrow::Cow;
-use std::num::{NonZeroU32, NonZeroUsize};
 
 #[derive(Clone, Debug)]
 pub struct Node<'a> {
@@ -999,3 +937,23 @@ pub(super) type ExpressionParserResult<'i, 'a> = Result<std::slice::Iter<'i, &'a
 /// A function that tries to parse expression tokens, appending the atoms it reads to the accumulator.
 pub(super) type ExpressionParser<'i, 'a> =
 	fn(std::slice::Iter<'i, &'a str>, &mut Vec<Atoms<'a>>) -> ExpressionParserResult<'i, 'a>;
+
+/// The `BufferMemoryClass` enum selects the memory region that best matches a buffer's shader access pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BufferMemoryClass {
+	/// Use constant memory for small values shared by the dispatch or draw.
+	#[default]
+	Constant,
+	/// Use device memory for large data that varies between shader threads.
+	Device,
+}
+
+impl BufferMemoryClass {
+	/// Returns the value's source spelling, as the `memory` descriptor property writes it.
+	pub fn token(self) -> &'static str {
+		match self {
+			Self::Constant => "constant",
+			Self::Device => "device",
+		}
+	}
+}

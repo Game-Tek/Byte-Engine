@@ -177,10 +177,7 @@ mod tests {
 	use super::FusionAssetHandler;
 	use crate::{
 		asset::{
-			handler::implementations::{
-				PipelineAssetHandler,
-				besl::{BESLShaderAssetHandler, PreparedBeslShader, ShaderCompiler},
-			},
+			handler::implementations::{PipelineAssetHandler, besl::BESLShaderAssetHandler},
 			manager::AssetManager,
 			storage_backend::tests::TestStorageBackend as AssetTestStorageBackend,
 		},
@@ -193,6 +190,7 @@ mod tests {
 			material::{Shader, ShaderArtifact},
 			pipeline::{Pipeline, PipelineKind},
 		},
+		shader::program::{PreparedBeslShader, ShaderCompiler},
 	};
 
 	/// The `LinkingCompiler` struct stands in for the platform toolchain and keeps the interface reflection found, so

@@ -16,6 +16,9 @@ pub use repeat::{BakedPrimitive, Placement, RepeatedPrimitive};
 pub use source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin};
 pub use validation::MeshProcessingError;
 
+/// The most triangles one meshlet holds, which packing fills meshlets up to and level of detail sizes its last level by.
+const MESHLET_MAX_TRIANGLES: usize = 124;
+
 /// The `MeshSettings` struct gathers what an asset chooses about how mesh processing bakes its primitives.
 ///
 /// Pass it to [`MeshProcessorSession::new`]. The default suits most meshes and leaves lightmap UVs out; an asset

@@ -786,15 +786,14 @@ mod mesh_lod_settings_tests {
 	}
 }
 
-pub mod resource_id;
 pub mod storage_backend;
 
 pub use provenance::{BakeInput, Provenance};
-pub use resource_id::ResourceId;
 pub use storage_backend::{
 	AssetSource, AssetStorageBytes, AssetVersion, DynStorageBackend, FileStorageBackend, SourceError, StorageBackend,
 };
 
+use crate::ResourceId;
 use crate::r#async::read;
 use crate::resource::reader::MappedFileBacking;
 

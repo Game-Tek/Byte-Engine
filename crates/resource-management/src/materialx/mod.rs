@@ -96,9 +96,9 @@ use std::fmt::{Display, Formatter};
 
 pub use dag::{Dag, Declaration, DeclarationId, Graph, GraphId, Input, Node, NodeId, Port, PortIndex, Source};
 pub use document::{Document, Include};
-pub use error::{ParseError, ResolveError, TextPosition, ValueError};
-pub use types::{DataType, TypeSemantic, Value, Version};
-pub use xml::{Tree, XmlError};
+pub use error::{ParseError, ResolveError};
+pub use types::{DataType, TypeSemantic, Value, ValueError, Version};
+pub use xml::{TextPosition, Tree, XmlError};
 
 /// The allocator a parsed document and its resolved graph draw every collection from.
 ///

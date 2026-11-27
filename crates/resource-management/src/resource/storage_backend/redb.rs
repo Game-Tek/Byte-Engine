@@ -1,6 +1,6 @@
 //! Store resource metadata in Redb and binary payloads in companion files.
 //!
-//! The backend hashes resource URLs into [`ResourceId`](crate::asset::ResourceId)
+//! The backend hashes resource URLs into [`ResourceId`](crate::ResourceId)
 //! database keys and archives [`SerializableResource`]
 //! metadata with rkyv.
 
@@ -658,7 +658,7 @@ impl ReDBStorageBackend {
 	}
 
 	/// Removes one resource from the live store and returns its standalone payload path when one exists.
-	fn remove_resource_record(&self, id: asset::ResourceId<'_>) -> Result<Option<std::path::PathBuf>, String> {
+	fn remove_resource_record(&self, id: crate::ResourceId<'_>) -> Result<Option<std::path::PathBuf>, String> {
 		// Packed metadata changes and allocator transitions share this lock so a
 		// reader cannot lease a slot between its removal and retirement.
 		let packed_allocator = self.packed_allocator.as_ref();
@@ -903,7 +903,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 
 	fn read<'a>(
 		&'a self,
-		id: asset::ResourceId<'a>,
+		id: crate::ResourceId<'a>,
 	) -> impl std::future::Future<Output = Option<(SerializableResource, MultiResourceReader)>> + 'a {
 		self.read_resource(ResourceId::from(id.as_ref()))
 	}
@@ -953,7 +953,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 		})
 	}
 
-	fn read_provenance(&self, id: asset::ResourceId<'_>) -> Result<Option<Provenance>, String> {
+	fn read_provenance(&self, id: crate::ResourceId<'_>) -> Result<Option<Provenance>, String> {
 		let read = self.begin_read().map_err(|error| provenance_error("read", &error))?;
 		let table = match read.open_table(RESOURCE_PROVENANCE_TABLE) {
 			Ok(table) => table,
@@ -976,7 +976,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 	#[cfg(debug_assertions)]
 	fn read_trace<'a>(
 		&'a self,
-		id: asset::ResourceId<'a>,
+		id: crate::ResourceId<'a>,
 	) -> impl std::future::Future<Output = Result<Vec<ResourceTraceItem>, String>> + 'a {
 		r#async::future(async move {
 			let read = self
@@ -1023,7 +1023,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		Ok(())
 	}
 
-	async fn delete<'a>(&'a self, id: asset::ResourceId<'a>) -> Result<(), String> {
+	async fn delete<'a>(&'a self, id: crate::ResourceId<'a>) -> Result<(), String> {
 		// The delete commits durably, which also makes every deferred commit before it durable.
 		self.sync_payloads().await?;
 		if let Some(payload_path) = self.remove_resource_record(id)? {
@@ -1043,7 +1043,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 
 	fn begin_resource<'a>(
 		&'a self,
-		id: asset::ResourceId<'_>,
+		id: crate::ResourceId<'_>,
 		size: usize,
 	) -> impl Future<Output = Result<ResourceTransaction<'a>, ()>> + 'a {
 		let resource_id = ResourceId::from(id.as_ref());
@@ -1070,7 +1070,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		hasher.finish()
 	}
 
-	fn write_provenance(&self, id: asset::ResourceId<'_>, provenance: &Provenance) -> Result<(), String> {
+	fn write_provenance(&self, id: crate::ResourceId<'_>, provenance: &Provenance) -> Result<(), String> {
 		let mut write = match &self.db {
 			RedbDatabase::Writable(db) => db.begin_write().map_err(|error| provenance_error("write", &error))?,
 			RedbDatabase::ReadOnly(_) => {
@@ -1105,7 +1105,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 	}
 
 	#[cfg(debug_assertions)]
-	fn replace_trace(&self, id: asset::ResourceId<'_>, items: &[ResourceTraceItem]) -> Result<(), String> {
+	fn replace_trace(&self, id: crate::ResourceId<'_>, items: &[ResourceTraceItem]) -> Result<(), String> {
 		let mut write = match &self.db {
 			RedbDatabase::Writable(db) => db
 				.begin_write()
@@ -1966,7 +1966,7 @@ mod tests {
 	async fn clear_removes_all_resources_and_keeps_each_storage_mode_reusable() {
 		for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
 			let backend = backend_with_mode(storage_mode);
-			let first_id = crate::asset::ResourceId::new("materials/first");
+			let first_id = crate::ResourceId::new("materials/first");
 			let first = backend
 				.store(
 					ProcessedAsset::new(
@@ -2008,7 +2008,7 @@ mod tests {
 			#[cfg(debug_assertions)]
 			backend
 				.replace_trace(
-					crate::asset::ResourceId::new("failed.test"),
+					crate::ResourceId::new("failed.test"),
 					&[ResourceTraceItem::new(
 						ResourceTraceLevel::Error,
 						"Expected failure.".to_string(),
@@ -2030,7 +2030,7 @@ mod tests {
 			#[cfg(debug_assertions)]
 			assert!(
 				backend
-					.read_trace(crate::asset::ResourceId::new("failed.test"))
+					.read_trace(crate::ResourceId::new("failed.test"))
 					.await
 					.unwrap()
 					.is_empty()
@@ -2148,7 +2148,7 @@ mod tests {
 			crate::StreamDescription::new("mip[0]", 32 * 16 * 4, 0),
 			crate::StreamDescription::new("mip[1]", 16 * 8 * 4, 32 * 16 * 4),
 		];
-		let id = crate::asset::ResourceId::new("textures/stone.png");
+		let id = crate::ResourceId::new("textures/stone.png");
 		let stored = WriteStorageBackend::store(&backend, ProcessedAsset::new(id, image).with_streams(streams), &data)
 			.await
 			.expect("The DirectStorage store should accept a plain texture");
@@ -2183,8 +2183,8 @@ mod tests {
 	#[crate::r#async::test]
 	async fn packed_transactions_reserve_early_and_commit_out_of_order() {
 		let backend = backend_with_mode(ResourceStorageMode::Packed);
-		let first_id = crate::asset::ResourceId::new("first-reserved.test");
-		let second_id = crate::asset::ResourceId::new("second-reserved.test");
+		let first_id = crate::ResourceId::new("first-reserved.test");
+		let second_id = crate::ResourceId::new("second-reserved.test");
 		let mut first = WriteStorageBackend::begin_resource(&backend, first_id, 5).await.unwrap();
 
 		assert_eq!(
@@ -2234,7 +2234,7 @@ mod tests {
 	#[crate::r#async::test]
 	async fn resource_transaction_enforces_exact_size_before_publication() {
 		let backend = backend();
-		let id = crate::asset::ResourceId::new("exact-size.test");
+		let id = crate::ResourceId::new("exact-size.test");
 		let mut short = WriteStorageBackend::begin_resource(&backend, id, 4).await.unwrap();
 		short.write_all(b"abc").await.unwrap();
 
@@ -2262,8 +2262,8 @@ mod tests {
 	#[crate::r#async::test]
 	async fn file_resource_hash_is_independent_of_writer_chunk_boundaries() {
 		let backend = backend();
-		let contiguous_id = crate::asset::ResourceId::new("contiguous.test");
-		let chunked_id = crate::asset::ResourceId::new("chunked.test");
+		let contiguous_id = crate::ResourceId::new("contiguous.test");
+		let chunked_id = crate::ResourceId::new("chunked.test");
 		let contiguous = backend
 			.store(
 				ProcessedAsset::new(contiguous_id, MockShaderModel { stage: "one".into() }),
@@ -2294,7 +2294,7 @@ mod tests {
 	#[crate::r#async::test]
 	async fn mixed_borrowed_and_large_owned_writes_store_the_payload_in_order() {
 		let backend = backend_with_mode(ResourceStorageMode::Packed);
-		let id = crate::asset::ResourceId::new("direct-owned.test");
+		let id = crate::ResourceId::new("direct-owned.test");
 		let large = (0..(64 * 1024 + 1)).map(|index| index as u8).collect::<Vec<_>>();
 		let expected = [b"prefix".as_slice(), &large, b"tail"].concat();
 		let mut transaction = WriteStorageBackend::begin_resource(&backend, id, expected.len())
@@ -2323,7 +2323,7 @@ mod tests {
 	#[crate::r#async::test]
 	async fn packed_replacements_reuse_copy_on_write_slots() {
 		let backend = backend_with_mode(ResourceStorageMode::Packed);
-		let id = crate::asset::ResourceId::new("replacement.test");
+		let id = crate::ResourceId::new("replacement.test");
 		backend
 			.store(ProcessedAsset::new(id, MockShaderModel { stage: "first".into() }), b"old!")
 			.await
@@ -2370,7 +2370,7 @@ mod tests {
 		backend
 			.store(
 				ProcessedAsset::new(
-					crate::asset::ResourceId::new("after-delete.test"),
+					crate::ResourceId::new("after-delete.test"),
 					MockShaderModel { stage: "reused".into() },
 				),
 				b"free",
@@ -2389,7 +2389,7 @@ mod tests {
 	#[crate::r#async::test]
 	async fn packed_slots_wait_for_mapped_readers_before_reuse() {
 		let backend = backend_with_mode(ResourceStorageMode::Packed);
-		let id = crate::asset::ResourceId::new("mapped.test");
+		let id = crate::ResourceId::new("mapped.test");
 		backend
 			.store(ProcessedAsset::new(id, MockShaderModel { stage: "old".into() }), b"old!")
 			.await
@@ -2404,7 +2404,7 @@ mod tests {
 		backend
 			.store(
 				ProcessedAsset::new(
-					crate::asset::ResourceId::new("while-mapped.test"),
+					crate::ResourceId::new("while-mapped.test"),
 					MockShaderModel { stage: "held".into() },
 				),
 				b"held",
@@ -2424,7 +2424,7 @@ mod tests {
 		backend
 			.store(
 				ProcessedAsset::new(
-					crate::asset::ResourceId::new("after-map.test"),
+					crate::ResourceId::new("after-map.test"),
 					MockShaderModel { stage: "free".into() },
 				),
 				b"free",
@@ -2443,7 +2443,7 @@ mod tests {
 	#[crate::r#async::test]
 	async fn packed_query_readers_also_lease_their_slots() {
 		let backend = backend_with_mode(ResourceStorageMode::Packed);
-		let id = crate::asset::ResourceId::new("query-mapped.test");
+		let id = crate::ResourceId::new("query-mapped.test");
 		let material = || MockMaterialModel {
 			group: "opaque".into(),
 			tag: "held".into(),
@@ -2460,7 +2460,7 @@ mod tests {
 		backend
 			.store(
 				ProcessedAsset::new(
-					crate::asset::ResourceId::new("query-held.test"),
+					crate::ResourceId::new("query-held.test"),
 					MockShaderModel { stage: "held".into() },
 				),
 				b"held",
@@ -2482,11 +2482,11 @@ mod tests {
 	#[crate::r#async::test]
 	async fn abandoned_and_failed_packed_transactions_return_their_reservations() {
 		let backend = backend_with_mode(ResourceStorageMode::Packed);
-		let transaction = WriteStorageBackend::begin_resource(&backend, crate::asset::ResourceId::new("abandoned.test"), 4)
+		let transaction = WriteStorageBackend::begin_resource(&backend, crate::ResourceId::new("abandoned.test"), 4)
 			.await
 			.unwrap();
 		drop(transaction);
-		let failed_id = crate::asset::ResourceId::new("failed.test");
+		let failed_id = crate::ResourceId::new("failed.test");
 		let mut transaction = WriteStorageBackend::begin_resource(&backend, failed_id, 4).await.unwrap();
 		transaction.write_all(b"bad").await.unwrap();
 		assert!(
@@ -2502,7 +2502,7 @@ mod tests {
 		backend
 			.store(
 				ProcessedAsset::new(
-					crate::asset::ResourceId::new("after-failure.test"),
+					crate::ResourceId::new("after-failure.test"),
 					MockShaderModel { stage: "reused".into() },
 				),
 				b"good",
@@ -2539,7 +2539,7 @@ mod tests {
 	}
 
 	async fn store_mock<T: Model>(backend: &ReDBStorageBackend, id: &str, resource: T) {
-		let asset = ProcessedAsset::new(crate::asset::ResourceId::new(id), resource);
+		let asset = ProcessedAsset::new(crate::ResourceId::new(id), resource);
 		backend.store(asset, id.as_bytes()).await.unwrap();
 	}
 
@@ -2586,7 +2586,7 @@ mod tests {
 		store_mock(&backend, "materials/c", material("opaque", "prop")).await;
 		store_mock(&backend, "materials/c", material("opaque", "hero")).await;
 		store_mock(&backend, "materials/d", material("opaque", "hero")).await;
-		backend.delete(crate::asset::ResourceId::new("materials/d")).await.unwrap();
+		backend.delete(crate::ResourceId::new("materials/d")).await.unwrap();
 
 		let ids = async |query: Query| {
 			let mut ids = query_ids(&backend, query).await.0;
@@ -2758,7 +2758,7 @@ mod tests {
 		);
 
 		backend
-			.delete(crate::asset::ResourceId::new("pipelines/replaced.pipeline"))
+			.delete(crate::ResourceId::new("pipelines/replaced.pipeline"))
 			.await
 			.unwrap();
 		assert_eq!(backend.references().unwrap().len(), 2);
@@ -2786,7 +2786,7 @@ mod tests {
 	#[crate::r#async::test]
 	async fn trace_round_trips_without_creating_a_resource_and_delete_clears_it() {
 		let backend = backend();
-		let id = crate::asset::ResourceId::new("broken.asset");
+		let id = crate::ResourceId::new("broken.asset");
 		let items = vec![ResourceTraceItem::new(
 			ResourceTraceLevel::Error,
 			"Asset is malformed. The most likely cause is invalid fixture data.".to_string(),

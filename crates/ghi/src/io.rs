@@ -400,7 +400,7 @@ impl ResourceIoImageSourceLayout {
 			.filter(|(bytes_per_row, ..)| *bytes_per_row != 0)
 			.ok_or(ResourceIoError::InvalidImageLayout)?;
 		let (bytes_per_row, bytes_per_image) =
-			crate::types::aligned_copy_pitches(compact_bytes_per_row, row_count).ok_or(ResourceIoError::InvalidImageLayout)?;
+			crate::image::aligned_copy_pitches(compact_bytes_per_row, row_count).ok_or(ResourceIoError::InvalidImageLayout)?;
 		// The last row ends at its compact size, which is the byte count D3D12 reports for a single-subresource copy.
 		let total_bytes = bytes_per_row
 			.checked_mul(row_count - 1)

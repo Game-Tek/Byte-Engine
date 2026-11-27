@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use utils::Extent;
 
-use crate::shader::besl::graph::dependency_order;
+use crate::shader::graph::dependency_order;
 
 /// The `CompiledShader` struct provides compiled bytes and reflection metadata across compiler backends.
 pub struct CompiledShader {

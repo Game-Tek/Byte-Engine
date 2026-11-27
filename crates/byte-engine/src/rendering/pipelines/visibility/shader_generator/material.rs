@@ -2,11 +2,11 @@
 //! lighting suffix.
 
 use besl::parser::Node;
-use resource_management::asset::handler::implementations::bema::{MaterialParameter, ParameterKind};
 use resource_management::bemx::{
 	self,
 	besl::{Backdrop, Coordinates, Expression, Input, LowerError, Lowering, ScreenAxis, Stage, component, construct},
 };
+use resource_management::shader::program::{MaterialParameter, ParameterKind};
 
 use super::ast::MaterialReconstructionFeatures;
 

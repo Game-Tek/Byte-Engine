@@ -9,8 +9,8 @@
 use std::borrow::Cow;
 
 use besl::parser::{ElseBranch, Expressions, Node, Nodes};
-use resource_management::asset::handler::implementations::besl::ProgramTransform;
 use resource_management::parameters::Parameters;
+use resource_management::shader::program::ProgramTransform;
 
 use crate::rendering::common_shader_generator::common_shader_module;
 use crate::rendering::debug_views::DEBUG_VIEWS_ENABLED_PARAMETER;

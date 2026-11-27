@@ -365,7 +365,7 @@ impl AssetManager {
 
 	/// Returns whether a pattern set with [`Self::set_excluded_assets`] matches the asset ID.
 	pub fn is_excluded(&self, id: &str) -> bool {
-		let base = asset::resource_id::get_base(id).unwrap_or(id);
+		let base = crate::resource_id::get_base(id).unwrap_or(id);
 
 		self.excluded
 			.iter()
@@ -3254,12 +3254,7 @@ use crate::{
 		self, DynStorageBackend, ResourceId,
 		handler::{
 			DynAssetHandler, LoadErrors, PROGRAM_TRANSFORM_SETTING, SHADER_CODE_SETTING, SHADER_COMPILER_SETTING,
-			STORE_SETTING,
-			implementations::{
-				ProgramGenerator, ProgramTransform,
-				besl::{PlatformShaderCompilerAdapter, ShaderCompiler},
-			},
-			program_generator_setting,
+			STORE_SETTING, program_generator_setting,
 		},
 		intercept::BakeInterceptor,
 		provenance::{BakeInput, MISSING_RESOURCE, Provenance, resource_fingerprint, set_fingerprint},
@@ -3269,4 +3264,5 @@ use crate::{
 	online_docs_url,
 	processors::image::ImageProcessor,
 	resource::{self, DynStorageBackend as DynResourceStorageBackend, StorageBackend as ResourceStorageBackend},
+	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},
 };

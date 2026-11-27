@@ -34,7 +34,7 @@ use resource_management::resources::{
 use resource_management::{
 	ResourceManager,
 	asset::handler::implementations::prefab::encode_parameter_values,
-	resource::read_target::{ReadTargets, ReadTargetsMut},
+	resource::reader::read_target::{ReadTargets, ReadTargetsMut},
 };
 use serde::{Deserialize as _, de::DeserializeOwned};
 use tokens::{Argument, Arguments, TokenDeserializer};

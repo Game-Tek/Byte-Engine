@@ -133,7 +133,7 @@ fn is_builtin_function(name: &str) -> bool {
 /// `main` and `push_constant` are absent on purpose: BESL names the entry point and the push-constant block
 /// that way itself, and the backend emits them unchanged.
 fn is_backend_name(name: &str) -> bool {
-	use super::generator::{mesh_shading, ray_tracing};
+	use super::{mesh_shading, ray_tracing};
 	matches!(
 		name,
 		"PI" | "PushConstant"

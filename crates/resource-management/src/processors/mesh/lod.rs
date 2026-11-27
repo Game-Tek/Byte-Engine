@@ -347,7 +347,7 @@ const LOD_MIN_TRIANGLES: usize = 2 * MESHLET_MAX_TRIANGLES;
 /// Weight of each normal component against position error, which is measured relative to the mesh extent.
 const LOD_NORMAL_WEIGHT: f32 = 0.5;
 
-use super::packing::MESHLET_MAX_TRIANGLES;
+use super::MESHLET_MAX_TRIANGLES;
 use crate::resources::mesh::MAX_PRIMITIVE_LODS;
 
 #[cfg(test)]

@@ -43,9 +43,9 @@ const COMMON_FIELDS: [&str; 2] = ["name", "node"];
 /// Reads `.bemx` source text into a graph.
 ///
 /// Next, give the graph to a renderer's
-/// [`ProgramGenerator`](crate::asset::handler::implementations::bema::ProgramGenerator).
+/// [`ProgramGenerator`](crate::shader::program::ProgramGenerator).
 pub fn parse(source: &str) -> Result<Graph, ParseError> {
-	let document = crate::asset::parse_json(source).map_err(|error| ParseError::Syntax {
+	let document = json5::from_str::<serde_json::Value>(source).map_err(|error| ParseError::Syntax {
 		message: error.to_string(),
 	})?;
 

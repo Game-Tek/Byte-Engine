@@ -153,7 +153,7 @@ pub trait StorageBackend: Send + Sync {
 	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> impl Future<Output = Result<u64, SourceError>> + 'a {
 		async move {
 			let bytes = self.resolve(url, &Global).await?;
-			Ok(super::provenance::content_fingerprint(&bytes))
+			Ok(content_fingerprint(&bytes))
 		}
 	}
 
@@ -324,9 +324,15 @@ impl AssetFileVersion {
 		Self {
 			size: bytes.len() as u64,
 			modified: None,
-			content_hash: Some(super::provenance::content_fingerprint(bytes)),
+			content_hash: Some(content_fingerprint(bytes)),
 		}
 	}
+}
+
+/// Returns the fingerprint of source bytes, which a source's [`AssetVersion`] and its bake inputs keep beside the
+/// file's size and modification time.
+pub(crate) fn content_fingerprint(bytes: &[u8]) -> u64 {
+	crate::resource::compression::payload_hash(bytes)
 }
 
 /// The `AssetVersion` struct preserves one requested file's identity for freshness checks.
@@ -365,7 +371,7 @@ impl AssetVersion {
 		if let Some(source) = &mut self.source
 			&& source.content_hash.is_none()
 		{
-			source.content_hash = Some(super::provenance::content_fingerprint(bytes));
+			source.content_hash = Some(content_fingerprint(bytes));
 		}
 		self
 	}
@@ -710,7 +716,7 @@ pub mod tests {
 	};
 
 	use super::{AssetSource, AssetStorageBytes, AssetVersion, FileStorageBackend, ResolveResult, StorageBackend};
-	use crate::{asset::ResourceId, tests::ASSETS_PATH};
+	use crate::{ResourceId, tests::ASSETS_PATH};
 
 	/// The `TestStorageBackend` struct provides in-memory source files with an asset-directory fallback for tests.
 	///

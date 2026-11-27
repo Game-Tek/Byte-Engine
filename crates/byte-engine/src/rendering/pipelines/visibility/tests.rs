@@ -3583,7 +3583,7 @@ fn run_contact_shadows_toward(wall: bool, directions_to_light: &[[f32; 3]], pixe
 
 /// Compiles one visibility asset as a project with `features` bakes it, with the code of its left-out features removed.
 fn baked_asset(source: &str, features: super::VisibilityFeatures) -> ExecutableProgram {
-	use resource_management::asset::handler::implementations::besl::ProgramTransform;
+	use resource_management::shader::program::ProgramTransform;
 
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
@@ -3802,7 +3802,7 @@ fn a_project_that_shadows_one_sun_bakes_no_later_suns() {
 #[test]
 fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 	let builtins = besl::Builtins::new();
-	use resource_management::asset::handler::implementations::besl::ProgramTransform;
+	use resource_management::shader::program::ProgramTransform;
 
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
@@ -3811,7 +3811,7 @@ fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 		let root = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source))
 			.expect("sun visibility should link");
 		let main = root.get_main().expect("sun visibility should contain main");
-		resource_management::shader::besl::graph::dependency_order(&root, &main)
+		resource_management::shader::graph::dependency_order(&root, &main)
 			.iter()
 			.any(|node| root.name(*node) == Some("contact_shadow_trace"))
 	};

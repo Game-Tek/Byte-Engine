@@ -94,8 +94,7 @@ super::impl_direct_resource!(Image, "Image");
 mod tests {
 	use super::{Image, ImageIBL, ImageSubresource};
 	use crate::{
-		ProcessedAsset, ReferenceModel, Resource, Solver,
-		asset::ResourceId,
+		ProcessedAsset, ReferenceModel, Resource, ResourceId, Solver,
 		resource::{WriteStorageBackend, storage_backend::MemoryStorageBackend},
 		solver::SolveError,
 		types::{Formats, Gamma},

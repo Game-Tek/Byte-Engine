@@ -54,11 +54,7 @@ impl AssetHandler for OGGAssetHandler {
 
 #[cfg(test)]
 mod tests {
-	use crate::{
-		asset::{ResourceId, handler::implementations::ogg::OGGAssetHandler},
-		resources::audio::Audio,
-		types::BitDepths,
-	};
+	use crate::{ResourceId, asset::handler::implementations::ogg::OGGAssetHandler, resources::audio::Audio, types::BitDepths};
 
 	#[test]
 	fn decode_ogg_supports_configured_output_bit_depths() {

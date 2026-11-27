@@ -4,11 +4,7 @@ use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, L
 
 use super::{ParticleSystemAssetHandler, generator, schema::ParticleSystemSource};
 use crate::{
-	asset::{
-		handler::implementations::besl::{PreparedBeslShader, ShaderCompiler},
-		manager::AssetManager,
-		storage_backend::tests::TestStorageBackend as AssetTestStorageBackend,
-	},
+	asset::{manager::AssetManager, storage_backend::tests::TestStorageBackend as AssetTestStorageBackend},
 	r#async,
 	resource::{resource_manager::ResourceManager, storage_backend::MemoryStorageBackend},
 	resources::{
@@ -16,6 +12,7 @@ use crate::{
 		particle_system::ParticleSystem,
 		pipeline::{Pipeline, PipelineKind},
 	},
+	shader::program::{PreparedBeslShader, ShaderCompiler},
 };
 
 /// Sparks that leave a point emitter inside a cone whose half angle has a cosine of 0.9, with no forces.

@@ -1,80 +1,13 @@
 use std::fmt::{Display, Formatter};
 
-use super::{types::Version, xml::XmlError};
+use super::{
+	types::{ValueError, Version},
+	xml::{TextPosition, XmlError},
+};
 use crate::online_docs_url;
 
 /// The documentation page that explains how Byte-Engine consumes MaterialX documents.
 pub(crate) const MATERIALX_DOCS_PATH: &str = "develop/resource-management/materialx";
-
-/// The `TextPosition` struct points at a place in MaterialX source text so parse errors can be traced back to it.
-///
-/// Positions are produced by [`ParseError`] and are meant to be printed next to the document name.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TextPosition {
-	/// The one-based line number.
-	pub line: u32,
-	/// The one-based column number, counted in characters.
-	pub column: u32,
-}
-
-impl TextPosition {
-	/// Converts a byte offset into a one-based line and column.
-	///
-	/// Offsets past the end of `source` resolve to the end of the text.
-	pub fn from_offset(source: &str, offset: usize) -> Self {
-		let offset = offset.min(source.len());
-
-		let mut line = 1u32;
-		let mut line_start = 0usize;
-
-		for (index, byte) in source.as_bytes()[..offset].iter().enumerate() {
-			if *byte == b'\n' {
-				line += 1;
-				line_start = index + 1;
-			}
-		}
-
-		// Count characters rather than bytes so columns line up with what an editor shows.
-		let column = source[line_start..offset].chars().count() as u32 + 1;
-
-		TextPosition { line, column }
-	}
-}
-
-impl Display for TextPosition {
-	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-		write!(f, "{}:{}", self.line, self.column)
-	}
-}
-
-/// The `ValueError` enum identifies text that does not spell a value of the MaterialX type it was written for.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ValueError {
-	/// A number could not be read.
-	Number { text: String },
-	/// A boolean was written as something other than `true` or `false`.
-	Boolean { text: String },
-	/// A fixed-size type was given the wrong number of components.
-	ComponentCount { expected: usize, found: usize },
-	/// An array of vectors was given a length that is not a whole number of elements.
-	ArrayLength { stride: usize, found: usize },
-	/// A struct value was not enclosed in braces.
-	Struct { text: String },
-}
-
-impl Display for ValueError {
-	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-		match self {
-			ValueError::Number { text } => write!(f, "'{text}' is not a number"),
-			ValueError::Boolean { text } => write!(f, "'{text}' is not 'true' or 'false'"),
-			ValueError::ComponentCount { expected, found } => write!(f, "expected {expected} components, found {found}"),
-			ValueError::ArrayLength { stride, found } => {
-				write!(f, "expected a multiple of {stride} components, found {found}")
-			}
-			ValueError::Struct { text } => write!(f, "'{text}' is not a brace-enclosed struct value"),
-		}
-	}
-}
 
 /// The `ParseError` enum identifies MaterialX source text that cannot be read into a [`Document`](super::Document).
 ///

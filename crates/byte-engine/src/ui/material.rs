@@ -10,14 +10,12 @@
 )]
 
 use besl::parser::{Node, Nodes};
-use resource_management::asset::handler::implementations::bema::{
-	MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules,
-};
 use resource_management::bemx::{
 	self,
 	besl::{Coordinates, Input, LowerError, Lowering, Stage, component, construct},
 };
 use resource_management::shader::generator::ShaderGenerationSettings;
+use resource_management::shader::program::{MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules};
 
 /// The material domain the UI draws. A `.bema` material with `"domain": "UI"` bakes through [`UiShaderGenerator`].
 pub const UI_DOMAIN: &str = "UI";

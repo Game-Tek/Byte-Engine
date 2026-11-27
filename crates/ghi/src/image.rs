@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 
 use utils::Extent;
 
-use crate::{ClearValue, Copies, Formats, ImageGroupHandle, PrivateHandle, Uses};
+use crate::{BaseBufferHandle, ClearValue, Copies, Formats, ImageGroupHandle, PrivateHandle, Uses};
 
 /// The `Region` struct selects a rectangle in the base level of a 2D image, so a copy can update part of an image
 /// that GPU work already uses.
@@ -198,12 +198,173 @@ impl PrivateHandle for ImageHandle {
 mod tests {
 	use utils::Extent;
 
-	use super::mip_extent;
+	use super::{aligned_copy_pitches, mip_extent};
+
+	#[test]
+	fn aligned_copy_pitches_pad_rows_to_the_copy_alignment() {
+		assert_eq!(aligned_copy_pitches(20, 7), Some((256, 1792)));
+		assert_eq!(aligned_copy_pitches(256, 2), Some((256, 512)));
+		assert_eq!(aligned_copy_pitches(usize::MAX, 1), None);
+	}
 
 	#[test]
 	fn mip_extent_halves_non_power_of_two_dimensions_without_changing_dimensionality() {
 		assert_eq!(mip_extent(Extent::rectangle(17, 9), 0), Extent::rectangle(17, 9));
 		assert_eq!(mip_extent(Extent::rectangle(17, 9), 1), Extent::rectangle(8, 4));
 		assert_eq!(mip_extent(Extent::rectangle(17, 9), 4), Extent::rectangle(1, 1));
+	}
+}
+
+/// The row-pitch alignment of buffer-to-texture and texture-to-buffer copies.
+///
+/// Upload preparation pads each row of a staged texture to it, and backends read and write copy buffers with it.
+pub const TEXTURE_COPY_PITCH_ALIGNMENT: usize = 256;
+
+/// Returns the row and image pitches of a copy whose compact rows are padded to [`TEXTURE_COPY_PITCH_ALIGNMENT`].
+///
+/// Take `bytes_per_row` and `row_count` from [`Formats::copy_layout`]. Returns `None` when a pitch overflows.
+pub(crate) fn aligned_copy_pitches(bytes_per_row: usize, row_count: usize) -> Option<(usize, usize)> {
+	let aligned_bytes_per_row = bytes_per_row.checked_next_multiple_of(TEXTURE_COPY_PITCH_ALIGNMENT)?;
+	Some((aligned_bytes_per_row, aligned_bytes_per_row.checked_mul(row_count)?))
+}
+
+/// The `ImageCopyLayout` struct keeps the compact CPU rows of an image level and the padded rows a copy from a buffer
+/// reads in agreement, so every caller that stages pixels derives the same pitches.
+///
+/// Size a staging buffer with [`Self::padded_size`], fill it with [`Self::write_rows`], or expand rows already read
+/// into it with [`Self::pack_rows`]. Next, record [`Self::copy`] with
+/// [`crate::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageCopyLayout {
+	/// The bytes of one row without padding.
+	pub compact_bytes_per_row: usize,
+	/// The rows of one image, which are block rows for a compressed format.
+	pub row_count: usize,
+	/// The bytes of one image without padding.
+	pub compact_bytes_per_image: usize,
+	/// The bytes of every image without padding.
+	pub compact_size: usize,
+	/// The bytes from one staged row to the next, a multiple of [`TEXTURE_COPY_PITCH_ALIGNMENT`].
+	pub padded_bytes_per_row: usize,
+	/// The bytes from one staged image to the next.
+	pub padded_bytes_per_image: usize,
+	/// The staging bytes of every image.
+	pub padded_size: usize,
+}
+
+impl ImageCopyLayout {
+	/// Returns the layout of `image_count` images of `extent` in `format`, or `None` when a size overflows.
+	///
+	/// `image_count` counts every 2D image the copy writes: the array layers times the depth slices of a volume.
+	pub fn new(format: Formats, extent: utils::Extent, image_count: usize) -> Option<Self> {
+		let (compact_bytes_per_row, row_count, compact_bytes_per_image) = format.copy_layout(extent)?;
+		let (padded_bytes_per_row, padded_bytes_per_image) = aligned_copy_pitches(compact_bytes_per_row, row_count)?;
+		Some(Self {
+			compact_bytes_per_row,
+			row_count,
+			compact_bytes_per_image,
+			compact_size: compact_bytes_per_image.checked_mul(image_count)?,
+			padded_bytes_per_row,
+			padded_bytes_per_image,
+			padded_size: padded_bytes_per_image.checked_mul(image_count)?,
+		})
+	}
+
+	/// Copies every row of every image from `source` into the padded rows of `destination`.
+	///
+	/// Source rows start `source_bytes_per_row` apart, so `source` can be a rectangle inside a larger CPU image; pass
+	/// [`Self::compact_bytes_per_row`] for compact pixels. `destination` holds at least [`Self::padded_size`] bytes.
+	pub fn write_rows(&self, destination: &mut [u8], source: &[u8], source_bytes_per_row: usize) {
+		let rows = destination[..self.padded_size].chunks_exact_mut(self.padded_bytes_per_row);
+		// Images follow each other without padding between them, so every staged row follows the previous one.
+		for (destination, source) in rows.zip(source.chunks(source_bytes_per_row)) {
+			destination[..self.compact_bytes_per_row].copy_from_slice(&source[..self.compact_bytes_per_row]);
+		}
+	}
+
+	/// Expands compact rows at the start of `bytes` into their padded places in the same range.
+	///
+	/// Use it when pixels are read straight into staging. `bytes` holds exactly [`Self::padded_size`] bytes.
+	pub fn pack_rows(&self, bytes: &mut [u8]) {
+		assert_eq!(bytes.len(), self.padded_size);
+		// Compact rows already on the copy pitch sit where the GPU reads them, so every move would be onto itself.
+		if self.padded_bytes_per_row == self.compact_bytes_per_row {
+			return;
+		}
+		// Rows move toward the end, so walking backward never overwrites a row before it moved.
+		for row in (0..self.compact_size / self.compact_bytes_per_row).rev() {
+			let source = row * self.compact_bytes_per_row;
+			bytes.copy_within(source..source + self.compact_bytes_per_row, row * self.padded_bytes_per_row);
+		}
+	}
+
+	/// Returns the copy of the staged images at `source_offset` of `source_buffer` into a mip of `destination_image`.
+	pub fn copy(
+		&self,
+		source_buffer: BaseBufferHandle,
+		source_offset: usize,
+		destination_image: crate::BaseImageHandle,
+		destination_mip_level: u32,
+	) -> BufferImageCopyDescriptor {
+		BufferImageCopyDescriptor::new(
+			source_buffer,
+			source_offset,
+			self.padded_bytes_per_row,
+			self.padded_bytes_per_image,
+			destination_image,
+			destination_mip_level,
+		)
+	}
+}
+
+/// The `BufferImageCopyDescriptor` struct configures one copy from a buffer into a mip of an image, or into a region
+/// of its base level.
+///
+/// Pass it to [`crate::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`]. Build a whole-mip copy with
+/// [`ImageCopyLayout::copy`], which also pads each source row to [`TEXTURE_COPY_PITCH_ALIGNMENT`].
+#[derive(Clone, Copy, Debug)]
+pub struct BufferImageCopyDescriptor {
+	pub source_buffer: BaseBufferHandle,
+	pub source_offset: usize,
+	pub source_bytes_per_row: usize,
+	pub source_bytes_per_image: usize,
+	pub destination_image: crate::BaseImageHandle,
+	pub destination_mip_level: u32,
+	/// The rectangle of the base level the copy writes, or `None` for the whole mip.
+	pub destination_region: Option<crate::image::Region>,
+}
+
+impl BufferImageCopyDescriptor {
+	/// Creates a buffer-to-image copy descriptor from a source byte layout and destination image.
+	pub fn new(
+		source_buffer: BaseBufferHandle,
+		source_offset: usize,
+		source_bytes_per_row: usize,
+		source_bytes_per_image: usize,
+		destination_image: crate::BaseImageHandle,
+		destination_mip_level: u32,
+	) -> Self {
+		Self {
+			source_buffer,
+			source_offset,
+			source_bytes_per_row,
+			source_bytes_per_image,
+			destination_image,
+			destination_mip_level,
+			destination_region: None,
+		}
+	}
+
+	/// Restricts the copy to `region` of the base level, so it updates part of an image and keeps the rest.
+	///
+	/// The source then holds only the region's rows, and its pitches follow the region's width and height.
+	pub fn region(mut self, region: crate::image::Region) -> Self {
+		assert_eq!(
+			self.destination_mip_level, 0,
+			"Image region copy names mip {}. The most likely cause is a region copy into a mip other than the base level. Copy into mip 0, or copy the whole mip.",
+			self.destination_mip_level
+		);
+		self.destination_region = Some(region);
+		self
 	}
 }

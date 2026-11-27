@@ -1,6 +1,6 @@
 use crate::beld::commands::shared::{log_failure, offload_file_operation, open_read_only_storage};
 use crate::{
-	asset::ResourceId,
+	ResourceId,
 	resource::{ReDBStorageBackend, ReadStorageBackend, WriteStorageBackend},
 };
 

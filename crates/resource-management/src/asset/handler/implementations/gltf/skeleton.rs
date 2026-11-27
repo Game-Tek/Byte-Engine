@@ -1,5 +1,8 @@
 use super::*;
 
+/// The most joints one skin may have, because vertex joint indices are 16-bit.
+pub(crate) const MAX_SKIN_JOINTS: usize = u16::MAX as usize + 1;
+
 pub(crate) fn parse_gltf_json(source: &[u8]) -> Result<gltf::Gltf, LoadErrors> {
 	let source = std::str::from_utf8(source).map_err(|_| LoadErrors::FailedToProcess)?;
 

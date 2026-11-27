@@ -155,7 +155,7 @@ mod tests {
 	#[test]
 	fn every_visibility_shader_links_with_each_feature_left_out() {
 		let builtins = besl::Builtins::new();
-		use resource_management::asset::handler::implementations::besl::ProgramTransform;
+		use resource_management::shader::program::ProgramTransform;
 
 		use crate::rendering::pipelines::visibility::{MaterialEvaluationMode, VisibilityFeatures};
 

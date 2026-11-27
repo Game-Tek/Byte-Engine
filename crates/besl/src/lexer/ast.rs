@@ -3,9 +3,8 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::{Index, IndexMut};
 
-use super::lowering::Lexer;
 use super::resolution::{DescendantSearch, find_descendant};
-use crate::parser;
+use crate::parser::{BufferMemoryClass, Operators, UnaryOperators};
 
 /// The `NodeId` struct names one node of a linked [`Program`], so nodes can point at each other, such as a call at the
 /// function it calls, without owning one another.
@@ -515,55 +514,6 @@ impl std::fmt::Debug for Program<'_> {
 			.entries(self.root_declarations().iter().map(|id| (self.name(*id), self[id].node())))
 			.finish()
 	}
-}
-
-/// Links a parsed program under the root of `program`, which supplies the built-in registry from [`Program::new`] and
-/// any declarations the host added that the source may reference.
-pub(crate) fn lex_with_root<'b>(mut program: Program<'b>, mut node: parser::Node) -> Result<Program<'b>, LexError> {
-	crate::signatures::expand_signatures(&mut node)?;
-	crate::modules::order_root_modules(&mut node)?;
-	node.sort();
-
-	let root = program.root();
-
-	let parser::Nodes::Scope { name, .. } = &node.node else {
-		return Err(LexError::invalid(
-			"Invalid program root: the parsed node is not a scope. The most likely cause is that the node passed to the lexer is not the root that besl::parse returns.",
-		));
-	};
-	assert_eq!(*name, "root");
-
-	crate::modules::check_unique_names(&node)?;
-	let parser::Nodes::Scope { children, .. } = &mut node.node else {
-		unreachable!("The program root was checked to be a scope above");
-	};
-
-	// Each declaration links against the ones before it, so it can only use the declarations before it.
-	let mut lexer = Lexer::new(&mut program, root);
-	for index in 0..children.len() {
-		if let parser::Nodes::Sampler { name, state } = children[index].node() {
-			lexer.declare_sampler(name, *state);
-			continue;
-		}
-		for declaration in super::entry::normalize_entry(lexer.program_mut(), &mut children[index], &root)? {
-			lexer.program_mut().add_to_root(declaration);
-		}
-		let child = lexer
-			.lex(&children[index])
-			.map_err(|error| super::resolution::explain_declaration_order(error, &children[index..]))?;
-		lexer.program_mut()[root].add_child(child);
-	}
-	drop(lexer);
-
-	// Backends and the VM never see a layer parameter: they read the layers' members as plain declarations.
-	super::layers::record_entry_layers(&mut program, &root)?;
-	super::layers::place_descriptors(&mut program)?;
-	super::layers::erase_layer_parameters(&mut program, &root);
-
-	// Backends and the VM never see a `bool` member: they read the bytes that hold it.
-	super::bools::pack_bool_members(&mut program, &root)?;
-
-	Ok(program)
 }
 
 #[derive(Clone)]
@@ -1346,26 +1296,6 @@ pub enum BindingTypes {
 	AccelerationStructure,
 }
 
-/// The `BufferMemoryClass` enum selects the memory region that best matches a buffer's shader access pattern.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BufferMemoryClass {
-	/// Use constant memory for small values shared by the dispatch or draw.
-	#[default]
-	Constant,
-	/// Use device memory for large data that varies between shader threads.
-	Device,
-}
-
-impl BufferMemoryClass {
-	/// Returns the value's source spelling, as the `memory` descriptor property writes it.
-	pub fn token(self) -> &'static str {
-		match self {
-			Self::Constant => "constant",
-			Self::Device => "device",
-		}
-	}
-}
-
 /// The `ElseBranch` enum keeps `else if` chains distinct from plain `else` blocks,
 /// so backends can lower each form by structure. See [`Nodes::Conditional`].
 #[derive(Clone, Debug)]
@@ -1691,121 +1621,6 @@ impl Nodes {
 }
 
 /// Collects the names of `nodes` so Debug output lists children by name instead of printing whole subtrees.
-/// The `Operators` enum names every BESL binary operator. The parser reads it from source tokens with
-/// [`Operators::from_token`] and orders expressions by [`Operators::precedence`], and backends match it to emit
-/// operator syntax.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operators {
-	Plus,
-	Minus,
-	Multiply,
-	Divide,
-	Modulo,
-	ShiftLeft,
-	ShiftRight,
-	BitwiseAnd,
-	BitwiseOr,
-	BitwiseXor,
-	Assignment,
-	Equality,
-	LessThan,
-	Inequality,
-	GreaterThan,
-	LessThanOrEqual,
-	GreaterThanOrEqual,
-	LogicalAnd,
-	LogicalOr,
-}
-
-/// Pairs each operator with its source token and binding precedence. A lower precedence binds tighter. Member
-/// access binds tightest, at 1, then the prefix [`UnaryOperators`], at [`UNARY_PRECEDENCE`].
-const OPERATOR_TOKENS: [(&str, Operators, u8); 19] = [
-	("=", Operators::Assignment, 11),
-	("||", Operators::LogicalOr, 9),
-	("|", Operators::BitwiseOr, 9),
-	// XOR binds tighter than OR and looser than AND, matching C-family shading languages.
-	("^", Operators::BitwiseXor, 8),
-	("&&", Operators::LogicalAnd, 7),
-	("&", Operators::BitwiseAnd, 7),
-	("==", Operators::Equality, 6),
-	("!=", Operators::Inequality, 6),
-	("<", Operators::LessThan, 6),
-	(">", Operators::GreaterThan, 6),
-	("<=", Operators::LessThanOrEqual, 6),
-	(">=", Operators::GreaterThanOrEqual, 6),
-	("<<", Operators::ShiftLeft, 5),
-	(">>", Operators::ShiftRight, 5),
-	("+", Operators::Plus, 4),
-	("-", Operators::Minus, 4),
-	("*", Operators::Multiply, 3),
-	("/", Operators::Divide, 3),
-	("%", Operators::Modulo, 3),
-];
-
-/// How loosely the prefix [`UnaryOperators`] bind: tighter than every binary operator, so `-a * b` is `(-a) * b`, and
-/// looser than member access, so `-a.b` is `-(a.b)`. See [`Operators::precedence`] for the scale.
-pub(crate) const UNARY_PRECEDENCE: u8 = 2;
-
-impl Operators {
-	/// Reads the operator a source token spells, or returns `None` for any other token.
-	pub fn from_token(token: &str) -> Option<Self> {
-		OPERATOR_TOKENS
-			.iter()
-			.find(|(operator_token, ..)| *operator_token == token)
-			.map(|(_, operator, _)| *operator)
-	}
-
-	/// Returns the token that spells this operator in BESL source.
-	pub fn token(&self) -> &'static str {
-		OPERATOR_TOKENS
-			.iter()
-			.find(|(_, operator, _)| operator == self)
-			.map_or("", |(token, ..)| *token)
-	}
-
-	/// Returns how loosely this operator binds. The parser splits an expression at its loosest operator first.
-	pub fn precedence(&self) -> u8 {
-		OPERATOR_TOKENS
-			.iter()
-			.find(|(_, operator, _)| operator == self)
-			.map_or(0, |(.., precedence)| *precedence)
-	}
-}
-
-/// The `UnaryOperators` enum names the BESL prefix operators. The parser reads them from source tokens with
-/// [`UnaryOperators::from_token`], and backends write them back with [`UnaryOperators::token`], which every target
-/// shading language spells the same way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnaryOperators {
-	/// `-value` negates a float or integer scalar or vector. An unsigned value wraps, as in C-family shading languages.
-	Negate,
-	/// `!value` negates a `bool`.
-	LogicalNot,
-	/// `~value` flips every bit of an integer scalar or vector.
-	BitwiseNot,
-}
-
-impl UnaryOperators {
-	/// Reads the prefix operator a source token spells, or returns `None` for any other token.
-	pub fn from_token(token: &str) -> Option<Self> {
-		match token {
-			"-" => Some(Self::Negate),
-			"!" => Some(Self::LogicalNot),
-			"~" => Some(Self::BitwiseNot),
-			_ => None,
-		}
-	}
-
-	/// Returns the token that spells this operator in BESL and in every target shading language.
-	pub fn token(self) -> &'static str {
-		match self {
-			Self::Negate => "-",
-			Self::LogicalNot => "!",
-			Self::BitwiseNot => "~",
-		}
-	}
-}
-
 #[derive(Clone, Debug)]
 pub enum Expressions {
 	Return {
@@ -1865,31 +1680,6 @@ pub enum Expressions {
 		name: String,
 		body: NodeId,
 	},
-}
-
-/// The `LexError` enum reports why a parsed program could not be linked, so callers can show the cause to shader
-/// authors.
-#[derive(Debug, PartialEq, Eq)]
-pub enum LexError {
-	/// A program that does not follow a BESL rule. The message names the rule and its most likely cause.
-	Invalid {
-		message: String,
-	},
-	FunctionCallParametersDoNotMatchFunctionParameters,
-	/// A bare name or a call that no declaration before it declares.
-	UndeclaredName {
-		name: String,
-	},
-	ReferenceToUndefinedType {
-		type_name: String,
-	},
-}
-
-impl LexError {
-	/// Reports a rule violation. Write `message` as a succinct error followed by its most likely cause.
-	pub(crate) fn invalid(message: impl Into<String>) -> Self {
-		LexError::Invalid { message: message.into() }
-	}
 }
 
 pub(super) fn builtin_intrinsic(

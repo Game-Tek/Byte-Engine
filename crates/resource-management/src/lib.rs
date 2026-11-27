@@ -40,12 +40,12 @@
 
 use std::alloc::Allocator;
 
-use asset::ResourceId;
 pub(crate) use utils::online_docs_url;
 
 pub mod asset;
 pub mod bemx;
 pub mod resource;
+pub mod resource_id;
 
 pub mod model;
 pub mod reference;
@@ -86,6 +86,7 @@ pub use reference::Reference;
 pub use reference::ReferenceModel;
 pub use resource::Resource;
 pub use resource::resource_manager::{RequestError, ResourceManager};
+pub use resource_id::ResourceId;
 pub use solver::{Solver, StoredModel};
 pub use stream::Stream;
 

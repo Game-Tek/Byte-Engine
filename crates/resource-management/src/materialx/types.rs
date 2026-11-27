@@ -9,7 +9,36 @@ use std::{
 	fmt::{Display, Formatter},
 };
 
-use super::{Alloc, error::ValueError};
+use super::Alloc;
+
+/// The `ValueError` enum identifies text that does not spell a value of the MaterialX type it was written for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ValueError {
+	/// A number could not be read.
+	Number { text: String },
+	/// A boolean was written as something other than `true` or `false`.
+	Boolean { text: String },
+	/// A fixed-size type was given the wrong number of components.
+	ComponentCount { expected: usize, found: usize },
+	/// An array of vectors was given a length that is not a whole number of elements.
+	ArrayLength { stride: usize, found: usize },
+	/// A struct value was not enclosed in braces.
+	Struct { text: String },
+}
+
+impl Display for ValueError {
+	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+		match self {
+			ValueError::Number { text } => write!(f, "'{text}' is not a number"),
+			ValueError::Boolean { text } => write!(f, "'{text}' is not 'true' or 'false'"),
+			ValueError::ComponentCount { expected, found } => write!(f, "expected {expected} components, found {found}"),
+			ValueError::ArrayLength { stride, found } => {
+				write!(f, "expected a multiple of {stride} components, found {found}")
+			}
+			ValueError::Struct { text } => write!(f, "'{text}' is not a brace-enclosed struct value"),
+		}
+	}
+}
 
 /// The `Version` struct records which MaterialX specification a document was written against.
 ///
@@ -555,7 +584,7 @@ mod tests {
 	use std::{alloc::Global, borrow::Cow};
 
 	use super::{DataType, Value, Version};
-	use crate::materialx::error::ValueError;
+	use crate::materialx::types::ValueError;
 
 	/// Reads a value with the global allocator, which is all these tests need.
 	fn parse<'a>(data_type: &DataType<'_>, text: &'a str) -> Result<Value<'a>, ValueError> {

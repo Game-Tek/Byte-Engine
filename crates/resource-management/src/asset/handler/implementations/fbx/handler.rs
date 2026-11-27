@@ -1,7 +1,5 @@
 use super::*;
 
-pub(crate) const MAX_PRIMITIVE_VERTICES: usize = u16::MAX as usize + 1;
-
 /// Maps imported FBX skeleton indices into a compatible canonical skeleton by unique node name.
 pub(crate) fn canonical_animation_node_map(source: &SkeletonModel, target: &SkeletonModel) -> Result<Vec<u32>, String> {
 	let mut target_by_name = std::collections::HashMap::with_capacity(target.nodes.len());
@@ -147,7 +145,7 @@ async fn load_authored_levels(
 /// The `FBXAssetHandler` struct provides the authored-FBX import path used to bake meshes, skeletons, and animation clips.
 ///
 /// Generated materials target the asset manager's
-/// [`ProgramGenerator`](crate::asset::handler::implementations::ProgramGenerator).
+/// [`ProgramGenerator`](crate::shader::program::ProgramGenerator).
 #[derive(Default)]
 pub struct FBXAssetHandler {
 	lightmap_uvs: bool,

@@ -2,6 +2,7 @@ mod error;
 mod handler;
 mod material;
 mod mesh;
+mod scene;
 mod skeleton;
 
 pub(crate) use error::*;
@@ -9,6 +10,7 @@ pub use handler::FBXAssetHandler;
 pub(crate) use handler::*;
 pub(crate) use material::*;
 pub(crate) use mesh::*;
+pub(crate) use scene::*;
 pub(crate) use skeleton::*;
 
 #[cfg(test)]
@@ -1102,7 +1104,7 @@ mod tests {
 
 		let animation = asset_manager
 			.memory_storage()
-			.get_resource(crate::asset::ResourceId::new("animation_only.fbx"))
+			.get_resource(crate::ResourceId::new("animation_only.fbx"))
 			.expect("the bare FBX Animation resource should be stored");
 
 		assert_eq!(animation.class, "Animation");

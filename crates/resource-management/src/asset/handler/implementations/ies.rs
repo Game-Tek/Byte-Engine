@@ -665,7 +665,8 @@ mod tests {
 
 	use super::{IES_INTENSITY_MAP_HEIGHT, IES_INTENSITY_MAP_WIDTH, IESAssetHandler, parse_ies};
 	use crate::{
-		asset::{ResourceId, manager::AssetManager, storage_backend::tests::TestStorageBackend},
+		ResourceId,
+		asset::{manager::AssetManager, storage_backend::tests::TestStorageBackend},
 		r#async,
 		resource::{ReadStorageBackend as _, storage_backend::MemoryStorageBackend},
 		resources::image::Image,

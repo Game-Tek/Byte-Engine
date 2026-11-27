@@ -5,7 +5,8 @@
 //! packed member becomes bit arithmetic on its byte. Backends, reflection, and the VM then see ordinary `u8` members and
 //! agree on the bytes.
 
-use super::ast::{Expressions, LexError, Name, Node, NodeId, NodeMap, NodeSet, Nodes, Operators, Program};
+use super::ast::{Expressions, Name, Node, NodeId, NodeMap, NodeSet, Nodes, Program};
+use super::{LexError, Operators};
 
 const BOOL_MEMBERS_DOCS_PATH: &str = "reference/besl/language#bool-members";
 

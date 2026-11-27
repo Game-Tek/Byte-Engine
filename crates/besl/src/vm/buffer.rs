@@ -343,3 +343,12 @@ impl Buffer {
 		Ok(self.layout.size() * index)
 	}
 }
+
+/// Encodes packed lanes at `offset` after checking the whole destination range once.
+fn write_lanes<T: Scalar>(buffer: &mut Buffer, offset: usize, values: &[T]) -> Result<(), VmError> {
+	let bytes = buffer.bytes_mut(offset, values.len() * T::SIZE)?;
+	for (chunk, value) in bytes.chunks_exact_mut(T::SIZE).zip(values) {
+		value.to_ne(chunk);
+	}
+	Ok(())
+}

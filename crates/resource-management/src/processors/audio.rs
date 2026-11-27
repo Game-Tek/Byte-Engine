@@ -24,11 +24,7 @@ mod tests {
 	use std::borrow::Cow;
 
 	use super::{AudioDescription, process_audio};
-	use crate::{
-		asset::{ResourceId, handler::LoadErrors},
-		resources::audio::Audio,
-		types::BitDepths,
-	};
+	use crate::{ResourceId, asset::handler::LoadErrors, resources::audio::Audio, types::BitDepths};
 
 	fn description(bit_depth: BitDepths, channel_count: u16) -> AudioDescription {
 		AudioDescription {
@@ -162,7 +158,4 @@ mod tests {
 
 use std::borrow::Cow;
 
-use crate::{
-	ProcessedAsset,
-	asset::{ResourceId, handler::LoadErrors},
-};
+use crate::{ProcessedAsset, ResourceId, asset::handler::LoadErrors};

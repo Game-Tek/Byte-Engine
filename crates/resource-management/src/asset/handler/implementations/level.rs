@@ -23,7 +23,7 @@ use crate::{
 	processors::mesh::{
 		BakedPrimitive, MeshProcessorSession, Placement, RepeatedPrimitive, cluster_placements, copies_that_fit,
 	},
-	resource::read_target::ReadTargetsMut,
+	resource::reader::read_target::ReadTargetsMut,
 	resources::{
 		level::{Level, LevelInstance, LevelKind, NO_PARENT, NamedValue, RUN, Section, Token, TokenWriter},
 		mesh::{Mesh, MeshModel},
@@ -960,7 +960,7 @@ mod tests {
 	use crate::{
 		asset::{self, manager::AssetManager},
 		r#async, resource,
-		resource::{read_target::ReadTargetsMut, resource_manager::ResourceManager},
+		resource::{reader::read_target::ReadTargetsMut, resource_manager::ResourceManager},
 		resources::{
 			level::{Level, Token, Tokens},
 			mesh::Mesh,
@@ -1014,7 +1014,7 @@ mod tests {
 		async fn bake<'a>(
 			&'a self,
 			context: asset::handler::BakeContext<'a>,
-			id: asset::ResourceId<'a>,
+			id: crate::ResourceId<'a>,
 		) -> Result<asset::handler::PrimaryStored, asset::handler::LoadErrors> {
 			use crate::processors::mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
 			use crate::types::{VertexComponent, VertexSemantics};

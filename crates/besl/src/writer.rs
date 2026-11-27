@@ -84,7 +84,7 @@ impl Writer {
 					return;
 				}
 				// The modules from the asset root write as `::path: mod { ... }`, which parses back to the same place.
-				if *name == crate::modules::ROOT_MODULES {
+				if *name == crate::parser::ROOT_MODULES {
 					self.separated(children, "\n", |writer, module| writer.module(module, "::"));
 					return;
 				}

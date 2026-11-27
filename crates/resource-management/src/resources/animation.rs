@@ -406,8 +406,7 @@ mod tests {
 
 	use super::{AnimationModel, NodeTrack, RootMotionDelta, RotationCurve, ScaleCurve, TranslationCurve, root_displacement};
 	use crate::{
-		ProcessedAsset, ReferenceModel, Solver,
-		asset::ResourceId,
+		ProcessedAsset, ReferenceModel, ResourceId, Solver,
 		resource::{WriteStorageBackend, storage_backend::MemoryStorageBackend},
 		resources::{
 			ParentSpace,

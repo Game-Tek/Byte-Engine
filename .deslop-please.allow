@@ -1,5 +1,7 @@
-# Field leaks byte-engine keeps on purpose, each group with the reason. Fix an entry by removing it once
-# the leak is gone;  fails on any leak not listed here.
+# Architectural debt the workspace keeps on purpose, each group with the reason. Remove an entry once its
+# diagnostic is gone; `deslop-please --allow .deslop-please.allow` fails on any error not listed here.
+
+# Field leaks.
 
 # Read models: a type that one step builds and later steps read. Its readers own their work, so they borrow its data instead of moving into it.
 field-leak byte_engine::animation::matching::bead::MotionBead::loops
@@ -83,3 +85,33 @@ field-leak resource_management::asset::manager::AssetManager::image_processor
 field-leak resource_management::bemx::besl::Lowering::stage
 field-leak resource_management::bemx::graph::Graph::nodes
 field-leak resource_management::resources::skeleton::SkeletonPoseMap::target_rest_pose
+
+# Module cycles the workspace keeps on purpose, each group with the reason.
+
+# One type's methods split across sibling files that call each other. Code generators and compilers lower recursively
+# (an expression lowers its statements, which lower expressions), so the files can't be layered without hiding the
+# recursion behind indirection.
+module-cycle resource_management::shader::besl::backends::hlsl::analysis,resource_management::shader::besl::backends::hlsl::byte_windows,resource_management::shader::besl::backends::hlsl::emit,resource_management::shader::besl::backends::hlsl::facade,resource_management::shader::besl::backends::hlsl::generate,resource_management::shader::besl::backends::hlsl::node_emitter,resource_management::shader::besl::backends::hlsl::ray_tracing
+module-cycle resource_management::shader::besl::backends::msl::bindings,resource_management::shader::besl::backends::msl::emit,resource_management::shader::besl::backends::msl::generate,resource_management::shader::besl::backends::msl::raster,resource_management::shader::besl::backends::msl::ray_tracing
+module-cycle besl::vm::compiler::lowering::calls,besl::vm::compiler::lowering::expressions,besl::vm::compiler::lowering::intrinsics,besl::vm::compiler::lowering::resources,besl::vm::compiler::lowering::statements
+module-cycle ghi::metal::command_buffer::encoding,ghi::metal::command_buffer::operations,ghi::metal::command_buffer::recording
+module-cycle ghi::metal::context::recording,ghi::metal::context::resources,ghi::metal::context::traits
+
+# Recursive structures. MaterialX conversion converts a node's inputs through the same converter, and the VM runs ray
+# tracing shaders from inside the program that traces.
+module-cycle resource_management::materialx::bemx::conversion,resource_management::materialx::bemx::nodes,resource_management::materialx::bemx::surface
+module-cycle besl::vm::compiler,besl::vm::execution,besl::vm::program,besl::vm::ray_tracing,besl::vm::resources
+
+# Registries that hand their members a context pointing back at them: the asset manager owns the handlers and
+# workers that bake through it, and the resource manager can host an asset manager to bake on demand. Processors and
+# IBL report LoadErrors and store through BakeContext, which keeps resource-management's top level in one loop.
+module-cycle resource_management::asset::handler,resource_management::asset::manager,resource_management::asset::workers
+module-cycle resource_management::asset,resource_management::bemx,resource_management::gpu_worker,resource_management::ibl,resource_management::processors,resource_management::reference,resource_management::resource,resource_management::resources,resource_management::shader,resource_management::solver,resource_management::types
+
+# Trait families. The GHI traits name each other's types (a Context records CommandBuffers, a Device creates a
+# Context), and each backend implements the whole family with objects that refer to one another.
+module-cycle ghi::command_buffer,ghi::context,ghi::descriptors,ghi::device,ghi::frame,ghi::implementation,ghi::io,ghi::metal,ghi::queue,ghi::shader
+module-cycle ghi::metal::command_buffer,ghi::metal::context,ghi::metal::factory,ghi::metal::frame,ghi::metal::pipeline,ghi::metal::queue,ghi::metal::resources,ghi::metal::state,ghi::metal::synchronization
+
+# A debug-build assertion in Builtins::new checks built-ins with the resolver's lookup.
+module-cycle besl::lexer::ast,besl::lexer::resolution

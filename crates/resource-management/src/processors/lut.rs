@@ -75,7 +75,7 @@ fn encode_entries(entries: Vec<[f32; 3]>) -> Box<[u8]> {
 #[cfg(test)]
 mod tests {
 	use crate::{
-		asset::ResourceId,
+		ResourceId,
 		processors::lut::{LutDescription, process_lut},
 		resources::lut::LutKind,
 	};
@@ -100,7 +100,7 @@ mod tests {
 }
 
 use crate::{
-	ProcessedAsset,
-	asset::{ResourceId, handler::LoadErrors},
+	ProcessedAsset, ResourceId,
+	asset::handler::LoadErrors,
 	resources::lut::{Lut, LutKind},
 };

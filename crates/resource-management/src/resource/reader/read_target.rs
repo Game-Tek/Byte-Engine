@@ -1,6 +1,6 @@
 //! Select where a resource reader stores binary data and how clients access the result.
 
-use super::Resource;
+use super::super::Resource;
 use crate::{Reference, Stream, resource::reader::ResourceReaderBacking, stream::StreamMut};
 
 #[derive(Debug)]

@@ -1,3 +1,4 @@
+use super::tile;
 #[cfg(target_os = "linux")]
 use crate::shader::besl::backends::glsl::GLSLTranspiler;
 #[cfg(target_os = "windows")]
@@ -49,6 +50,24 @@ impl PlatformShaderLanguage {
 			Self::Hlsl => "besl_main",
 			Self::Msl => crate::shader::besl::backends::msl::MSL_ENTRY_POINT,
 		}
+	}
+
+	/// Returns the stage that this language runs a shader of `stage` as, after rewriting `program` for it.
+	///
+	/// Metal runs a `Tile` shader as a tile function, unchanged. Other platforms run it as a compute shader: the tile
+	/// stage's rules are checked while the program still has its outputs, and [`tile::lower_as_compute`] then rewrites
+	/// it. Every other stage runs as itself. `name` names the shader in errors. Call it after [`tile::reflect`] and
+	/// before evaluating the program's sets.
+	pub(crate) fn lower_stage(self, stage: Stages, name: &str, program: &mut besl::Program) -> Result<Stages, String> {
+		let Stages::Tile { local_size, .. } = stage else {
+			return Ok(stage);
+		};
+		if self.is_msl() {
+			return Ok(stage);
+		}
+		super::validate_stage(stage, name, program)?;
+		tile::lower_as_compute(program)?;
+		Ok(Stages::Compute { local_size })
 	}
 
 	pub const fn is_glsl(self) -> bool {

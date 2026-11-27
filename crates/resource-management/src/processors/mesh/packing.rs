@@ -1228,8 +1228,8 @@ fn stream_name(stream_type: Streams) -> &'static str {
 }
 
 const MESHLET_MAX_VERTICES: usize = 64;
+use super::MESHLET_MAX_TRIANGLES;
 use crate::resources::mesh::MAX_PRIMITIVE_VERTICES;
-pub(super) const MESHLET_MAX_TRIANGLES: usize = 124;
 const MESHLET_CONE_WEIGHT: f32 = 0.25;
 /// The byte size of one record in a mesh's `Meshlets` stream. [`crate::inspect`] decodes the same layout.
 pub(crate) const MESHLET_STREAM_STRIDE: usize = 52;

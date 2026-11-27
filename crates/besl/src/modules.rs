@@ -10,14 +10,8 @@
 //!
 //! The language rules are in the Modules section of the BESL language reference.
 
-use crate::parser::{Node, Nodes};
+use crate::parser::{MODULES_DOCS_PATH, Node, Nodes, ROOT_MODULES, check_module_declarations};
 use crate::{CompilationError, lexer::LexError};
-
-/// The documentation page of the module rules that errors point to.
-const MODULES_DOCS_PATH: &str = "reference/besl/language#modules";
-
-/// The name of the scope that holds a program's modules from the asset root.
-pub(crate) const ROOT_MODULES: &str = "::";
 
 /// The `ModuleRequest` enum describes a module a parsed file needs and doesn't hold, so a host can find its file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,20 +537,6 @@ fn name_of<'a>(declaration: &Node<'a>) -> &'a str {
 	declaration.name().expect("A module declaration always has a name")
 }
 
-/// Checks that the module `module` doesn't declare `main`, which only the shader file declares.
-pub(crate) fn check_module_declarations(module: &str, declarations: &[Node<'_>]) -> Result<(), String> {
-	if declarations
-		.iter()
-		.any(|declaration| matches!(declaration.node(), Nodes::Function { name: "main", .. }))
-	{
-		return Err(format!(
-			"Module `{module}` declares `main`. The most likely cause is a shader file declared as a module. Keep `main` in the shader file, and move only its helpers into the module. See {}.",
-			crate::online_docs_url(MODULES_DOCS_PATH)
-		));
-	}
-	Ok(())
-}
-
 /// Checks that no two modules of `program` declare the same struct or constant name, or the same function name with
 /// the same parameter types.
 ///
@@ -653,9 +633,4 @@ pub(crate) fn unattached_module(name: &str) -> LexError {
 		"Module `{name}` has no source. The most likely cause is that the program was compiled without loading its module files. Load them with `besl::pending_modules` and `besl::attach_module` before linking. See {}.",
 		crate::online_docs_url(MODULES_DOCS_PATH)
 	))
-}
-
-/// Reports whether `name` is reserved for a path root or the program root, so no module can take it.
-pub(crate) fn is_reserved_module_name(name: &str) -> bool {
-	matches!(name, "crate" | "super" | "self" | "root")
 }

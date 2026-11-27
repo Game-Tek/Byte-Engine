@@ -659,7 +659,7 @@ fn assembled_shader_references(shader: &AssembledShader) -> Vec<&str> {
 
 /// The `SpecializationValue` enum is the value a renderer gives one specialization constant of a shader.
 ///
-/// A [`crate::asset::handler::implementations::bema::ProgramGenerator`] returns these for each material variant, and
+/// A [`crate::shader::program::ProgramGenerator`] returns these for each material variant, and
 /// a renderer converts them to its graphics API's constants. Floats keep their bits, so two values are equal, ordered,
 /// and hashed by exactly what a shader would read.
 #[derive(
@@ -703,7 +703,7 @@ impl SpecializationValue {
 /// The `SpecializationConstant` struct gives one specialization constant of a shader, named by its ID, a value.
 ///
 /// A program generator lists the constants a material variant specializes each of its shaders with; see
-/// [`crate::asset::handler::implementations::bema::ProgramGenerator::specializations`].
+/// [`crate::shader::program::ProgramGenerator::specializations`].
 #[derive(
 	Clone,
 	Copy,

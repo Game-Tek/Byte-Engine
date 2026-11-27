@@ -12,7 +12,7 @@ use crate::beld::{
 	},
 };
 use crate::{
-	asset::ResourceId,
+	ResourceId,
 	inspect::{ResourceDocument, inspect_payload},
 	resource::{ReDBStorageBackend, ReadStorageBackend, ResourceId as ResourceUid, resource_handler::MultiResourceReader},
 };

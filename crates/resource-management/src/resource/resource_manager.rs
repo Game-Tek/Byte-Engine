@@ -437,7 +437,7 @@ impl ResourceManager {
 			};
 			for id in ids
 				.iter()
-				.filter(|id| crate::asset::ResourceId::new(id).get_asset_type() == asset_type)
+				.filter(|id| crate::ResourceId::new(id).get_asset_type() == asset_type)
 			{
 				if let Err(error) = workers.bake_if_stale(id).await {
 					log::error!(
@@ -700,9 +700,7 @@ mod tests {
 
 	use super::{RequestError, ResourceManager};
 	use crate::{
-		ProcessedAsset, ReferenceModel,
-		asset::ResourceId,
-		r#async,
+		ProcessedAsset, ReferenceModel, ResourceId, r#async,
 		resource::{
 			ReDBStorageBackend, ReadTargetsMut, ResourceStorageMode, WriteStorageBackend,
 			storage_backend::{MemoryStorageBackend, Query, QueryError},
@@ -801,9 +799,9 @@ mod debug_tests {
 
 	use super::ResourceManager;
 	use crate::{
-		ProcessedAsset,
+		ProcessedAsset, ResourceId,
 		asset::{
-			ResourceId, ResourceTraceLevel,
+			ResourceTraceLevel,
 			handler::{AssetHandler, BakeContext, LoadErrors, PrimaryStored},
 			manager::AssetManager,
 			storage_backend::{FileStorageBackend, tests::TestStorageBackend as AssetTestStorageBackend},
@@ -1107,6 +1105,6 @@ use crate::asset::{
 	workers::AssetWorkers,
 };
 use crate::{
-	Reference, Resource, SerializableResource, StoredModel, asset::ResourceId, r#async::BoxedFuture, online_docs_url,
+	Reference, Resource, ResourceId, SerializableResource, StoredModel, r#async::BoxedFuture, online_docs_url,
 	solver::SolveError,
 };

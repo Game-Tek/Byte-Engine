@@ -103,21 +103,21 @@ pub mod synchronizer;
 pub mod types;
 pub mod upscaler;
 
+pub use buffer::{BufferCopyDescriptor, BufferDescriptor, BufferStridedRange};
 pub use context::{Context, ContextCreate, TextureReadback, TextureTransferError};
 pub use counters::{CounterKind, PipelineStatistics};
 pub use descriptors::DescriptorWrite;
 pub use device::Device;
 pub use frame::Frame;
+pub use image::{BufferImageCopyDescriptor, ImageCopyLayout, TEXTURE_COPY_PITCH_ALIGNMENT};
 pub use image_group::ImageGroupMember;
 pub use pipelines::ShaderParameter;
 pub use queue::Queue;
 pub use shader::{DescriptorSetLayout, ResourceKind, ResourceSlot, ShaderDescriptorSet, ShaderResourceDescriptor};
 use smallvec::SmallVec;
 pub use types::{
-	AccessPolicies, BufferCopyDescriptor, BufferDescriptor, BufferImageCopyDescriptor, BufferStridedRange, ChannelBitSize,
-	ChannelLayout, Copies, DataTypes, Encodings, FilteringModes, Formats, HostAccess, ImageCopyLayout, Layouts,
-	SamplerAddressingModes, SamplingReductionModes, ShaderTypes, Size, Stages, TEXTURE_COPY_PITCH_ALIGNMENT, Uses,
-	WorkloadTypes,
+	AccessPolicies, ChannelBitSize, ChannelLayout, Copies, DataTypes, Encodings, FilteringModes, Formats, HostAccess, Layouts,
+	SamplerAddressingModes, SamplingReductionModes, ShaderTypes, Size, Stages, Uses, WorkloadTypes,
 };
 
 /// The most frames a context keeps in flight, and so the most copies a resource with a copy per frame has.

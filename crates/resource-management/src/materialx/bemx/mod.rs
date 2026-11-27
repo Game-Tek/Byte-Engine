@@ -105,7 +105,7 @@
 //! [`bemx::besl`], and map the category onto it here.
 //!
 //! Next, give [`Conversion::graph`] to a renderer's
-//! [`ProgramGenerator`](crate::asset::handler::implementations::bema::ProgramGenerator), or lower it
+//! [`ProgramGenerator`](crate::shader::program::ProgramGenerator), or lower it
 //! yourself with [`bemx::besl::Lowering`].
 
 mod conversion;

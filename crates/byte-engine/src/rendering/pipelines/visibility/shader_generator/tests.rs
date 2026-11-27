@@ -3,10 +3,10 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 use besl::vm::{Place, Sampler, Texture, Value};
-use resource_management::asset::handler::implementations::bema::{
+use resource_management::bemx;
+use resource_management::shader::program::{
 	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, ProgramGenerator,
 };
-use resource_management::bemx;
 
 use super::super::tests::{
 	GTAO_DEPTH_NUMERATOR, GTAO_DEPTH_OFFSET, SSGI_CONTACT_WALL_Z, SSGI_WALL_NORMAL, gtao_fixture_device_depth,
@@ -400,7 +400,7 @@ fn dynamic_parameters_read_the_instance_parameter_block() {
 	let root = besl::lex(&builtins, shader).expect("generated dynamic-parameter program should link");
 	let main = root.get_main().expect("generated program should contain main");
 	assert!(
-		resource_management::shader::besl::graph::dependency_order(&root, &main)
+		resource_management::shader::graph::dependency_order(&root, &main)
 			.iter()
 			.any(|node| root.name(*node) == Some("material_parameters")),
 		"Material evaluation should read `material_parameters`."
@@ -444,7 +444,7 @@ fn material_evaluation_without_a_feature_reaches_none_of_its_images() {
 			.0;
 		let root = besl::lex(&builtins, shader).expect("generated program should link");
 		let main = root.get_main().expect("generated program should contain main");
-		resource_management::shader::besl::graph::dependency_order(&root, &main)
+		resource_management::shader::graph::dependency_order(&root, &main)
 			.iter()
 			.any(|node| root.name(*node) == Some(binding))
 	};
@@ -545,7 +545,7 @@ fn skin_material_writes_subsurface_images_only_when_built_in() {
 		.0;
 		let root = besl::lex(&builtins, shader).expect("generated program should link");
 		let main = root.get_main().expect("generated program should contain main");
-		resource_management::shader::besl::graph::dependency_order(&root, &main)
+		resource_management::shader::graph::dependency_order(&root, &main)
 			.iter()
 			.any(|node| root.name(*node) == Some(binding))
 	};

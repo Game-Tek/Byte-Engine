@@ -1,11 +1,9 @@
 use super::*;
 
-pub(crate) const MAX_SKIN_JOINTS: usize = u16::MAX as usize + 1;
-
 /// The `GLTFAssetHandler` struct provides the glTF boundary used to bake renderable meshes, skeletal clips, materials, and images.
 ///
 /// Generated materials target the asset manager's
-/// [`ProgramGenerator`](crate::asset::handler::implementations::ProgramGenerator).
+/// [`ProgramGenerator`](crate::shader::program::ProgramGenerator).
 #[derive(Default)]
 pub struct GLTFAssetHandler {
 	lightmap_uvs: bool,

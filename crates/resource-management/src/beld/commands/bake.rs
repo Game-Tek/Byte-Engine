@@ -16,9 +16,9 @@ use crate::beld::{
 };
 use crate::parameters::{Parameter, Parameters as _};
 use crate::{
+	ResourceId,
 	asset::{
-		FileStorageBackend, ResourceId, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages,
-		workers::AssetWorkers,
+		FileStorageBackend, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages, workers::AssetWorkers,
 	},
 	inspect::{Base64View, ResourceDocument, inspect_payload, inspect_resource},
 	resource::{

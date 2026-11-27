@@ -17,7 +17,7 @@ use crate::{
 };
 // Resource traces exist only in debug builds.
 #[cfg(debug_assertions)]
-use crate::{ResourceTraceItem, asset::ResourceId};
+use crate::{ResourceId, ResourceTraceItem};
 
 /// Reads persisted development messages for one resource ID.
 #[cfg(debug_assertions)]

@@ -89,12 +89,12 @@ impl Monitor {
 }
 
 /// The `ChangeSignal` struct carries device notifications from the operating system's callback thread to the
-/// [`Monitor`] owner, and wakes the application loop that watches them.
+/// [`Monitor`] owner, and wakes the application loop that watches them through the callback that loop installed.
 #[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 pub(crate) struct ChangeSignal {
 	changed: std::sync::atomic::AtomicBool,
-	waker: std::sync::Mutex<Option<crate::window::AppWaker>>,
+	wake: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -102,8 +102,8 @@ impl ChangeSignal {
 	/// Records a change and wakes the watching application loop. Notification callbacks call it.
 	fn signal(&self) {
 		self.changed.store(true, std::sync::atomic::Ordering::Release);
-		if let Some(waker) = &*self.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-			waker.wake();
+		if let Some(wake) = &*self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+			wake();
 		}
 	}
 
@@ -111,9 +111,9 @@ impl ChangeSignal {
 		self.changed.swap(false, std::sync::atomic::Ordering::Acquire)
 	}
 
-	/// Makes later changes wake `waker`'s application loop.
-	pub(crate) fn set_waker(&self, waker: crate::window::AppWaker) {
-		*self.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+	/// Makes later changes call `wake`, which wakes the application loop that watches the monitor.
+	pub(crate) fn set_wake(&self, wake: impl Fn() + Send + 'static) {
+		*self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(wake));
 	}
 }
 

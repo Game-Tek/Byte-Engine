@@ -8,7 +8,7 @@
 //! - Authored materials are `.bemx` files, read with [`json::parse`] and referenced from a `.bema` material.
 //! - MaterialX documents convert with [`materialx::bemx::convert`](crate::materialx::bemx::convert).
 //! - glTF and FBX importers build graphs from the materials they import.
-//! - A renderer's [`ProgramGenerator`](crate::asset::handler::implementations::bema::ProgramGenerator) turns a graph
+//! - A renderer's [`ProgramGenerator`](crate::shader::program::ProgramGenerator) turns a graph
 //!   into its shader program, writing node values with [`besl::Lowering`].
 //!
 //! # Building a graph

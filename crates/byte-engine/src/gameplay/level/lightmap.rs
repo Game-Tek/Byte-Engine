@@ -1,8 +1,8 @@
 //! Baking `.lightmap.bead` files into lightmaps.
 
 use resource_management::{
-	AssetHandler, BakeContext, ProcessedAsset,
-	asset::{ResourceId, handler::LoadErrors},
+	AssetHandler, BakeContext, ProcessedAsset, ResourceId,
+	asset::handler::LoadErrors,
 	processors::{ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding},
 	resources::{
 		image::Image,
@@ -14,7 +14,7 @@ use resource_management::{
 	},
 	types::Gamma,
 };
-use resource_management::{Reference, resource::read_target::ReadTargetsMut};
+use resource_management::{Reference, resource::reader::read_target::ReadTargetsMut};
 use utils::Extent;
 
 use crate::core::{

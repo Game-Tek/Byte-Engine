@@ -612,7 +612,7 @@ impl Node {
 /// [`materialx::bemx::convert`](crate::materialx::bemx::convert).
 ///
 /// Next, give the graph to a renderer's
-/// [`ProgramGenerator`](crate::asset::handler::implementations::bema::ProgramGenerator), or lower it yourself
+/// [`ProgramGenerator`](crate::shader::program::ProgramGenerator), or lower it yourself
 /// with [`super::besl::Lowering`].
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "SerializedGraph")]

@@ -1,6 +1,6 @@
 use std::alloc::Layout;
 
-use crate::{Copies, HostAccess, PrivateHandle, Uses};
+use crate::{BaseBufferHandle, Copies, DataTypes, HostAccess, PrivateHandle, Uses};
 
 /// The `BufferContents` trait lets one typed buffer API cover both fixed-size values and runtime-length arrays.
 ///
@@ -268,5 +268,103 @@ mod tests {
 			<u32 as BufferContents>::from_raw_parts(storage.as_mut_ptr().cast(), std::mem::size_of::<u32>()),
 			Some(storage.as_mut_ptr())
 		);
+	}
+}
+
+/// The `BufferCopyDescriptor` struct configures one byte-range copy between buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct BufferCopyDescriptor {
+	pub source_buffer: BaseBufferHandle,
+	pub source_offset: usize,
+	pub destination_buffer: BaseBufferHandle,
+	pub destination_offset: usize,
+	pub size: usize,
+}
+
+impl BufferCopyDescriptor {
+	/// Creates a buffer copy descriptor from source and destination byte ranges.
+	pub fn new(
+		source_buffer: BaseBufferHandle,
+		source_offset: usize,
+		destination_buffer: BaseBufferHandle,
+		destination_offset: usize,
+		size: usize,
+	) -> Self {
+		Self {
+			source_buffer,
+			source_offset,
+			destination_buffer,
+			destination_offset,
+			size,
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+pub struct BufferDescriptor {
+	pub(super) buffer: BaseBufferHandle,
+	pub(super) offset: usize,
+	pub(super) index_type: Option<DataTypes>,
+}
+
+impl BufferDescriptor {
+	pub fn new<T: bytemuck::Pod, const N: usize>(buffer: crate::BufferHandle<[T; N]>) -> Self {
+		Self {
+			buffer: buffer.into(),
+			offset: 0,
+			index_type: None,
+		}
+	}
+
+	pub fn offset(mut self, offset: usize) -> Self {
+		self.offset = offset;
+		self
+	}
+
+	pub fn index_type(mut self, index_type: DataTypes) -> Self {
+		self.index_type = Some(index_type);
+		self
+	}
+}
+
+impl<T: ?Sized> From<crate::BufferHandle<T>> for BufferDescriptor {
+	fn from(val: crate::BufferHandle<T>) -> Self {
+		BufferDescriptor {
+			buffer: val.into(),
+			offset: 0,
+			index_type: None,
+		}
+	}
+}
+
+impl From<BaseBufferHandle> for BufferDescriptor {
+	/// Describes a whole buffer whose element type was erased, such as one chosen at runtime among differently typed buffers.
+	fn from(buffer: BaseBufferHandle) -> Self {
+		BufferDescriptor {
+			buffer,
+			offset: 0,
+			index_type: None,
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+pub struct BufferStridedRange {
+	pub(super) buffer_offset: BufferDescriptor,
+	pub(super) stride: usize,
+	pub(super) size: usize,
+}
+
+impl BufferStridedRange {
+	pub fn new(buffer: BaseBufferHandle, offset: usize, stride: usize, size: usize) -> Self {
+		Self {
+			buffer_offset: BufferDescriptor {
+				buffer,
+				offset,
+				index_type: None,
+			},
+			stride,
+			size,
+		}
 	}
 }

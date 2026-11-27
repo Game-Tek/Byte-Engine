@@ -10,7 +10,48 @@
 
 use std::fmt::{Display, Formatter};
 
-use super::{Alloc, error::TextPosition};
+use super::Alloc;
+
+/// The `TextPosition` struct points at a place in MaterialX source text so parse errors can be traced back to it.
+///
+/// The reader and the parse errors carry positions, which are meant to be printed next to the document name.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TextPosition {
+	/// The one-based line number.
+	pub line: u32,
+	/// The one-based column number, counted in characters.
+	pub column: u32,
+}
+
+impl TextPosition {
+	/// Converts a byte offset into a one-based line and column.
+	///
+	/// Offsets past the end of `source` resolve to the end of the text.
+	pub fn from_offset(source: &str, offset: usize) -> Self {
+		let offset = offset.min(source.len());
+
+		let mut line = 1u32;
+		let mut line_start = 0usize;
+
+		for (index, byte) in source.as_bytes()[..offset].iter().enumerate() {
+			if *byte == b'\n' {
+				line += 1;
+				line_start = index + 1;
+			}
+		}
+
+		// Count characters rather than bytes so columns line up with what an editor shows.
+		let column = source[line_start..offset].chars().count() as u32 + 1;
+
+		TextPosition { line, column }
+	}
+}
+
+impl Display for TextPosition {
+	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}:{}", self.line, self.column)
+	}
+}
 
 /// The deepest element nesting the reader accepts, which keeps hostile documents from exhausting memory.
 const DEPTH_LIMIT: usize = 256;

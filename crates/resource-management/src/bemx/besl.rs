@@ -1,6 +1,6 @@
 //! Lowers the values of a BEMX graph into the BESL statements that compute them.
 //!
-//! A renderer's [`ProgramGenerator`](crate::asset::handler::implementations::bema::ProgramGenerator) owns what a
+//! A renderer's [`ProgramGenerator`](crate::shader::program::ProgramGenerator) owns what a
 //! material program looks like: its entry point, its bindings, and how the surface reaches the BRDF. What every
 //! generator shares is how a node computes its value, which is what this module writes. The generator describes
 //! the values only it can supply, such as the shaded point's normal or how a texture is sampled, by implementing

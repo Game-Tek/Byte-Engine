@@ -1,6 +1,7 @@
 mod byte_windows;
 mod push_constant_layout;
 mod reflection;
+mod storage_layout;
 
 #[cfg(test)]
 use std::collections::HashSet;
@@ -8,7 +9,7 @@ use std::collections::HashSet;
 pub(crate) use byte_windows::{ByteWindow, byte_windows};
 pub use reflection::{BindingKind, BindingUsage, ProgramEvaluation, RayPayload, SetUsage, TextureView};
 pub use reflection::{FNV1A_OFFSET_BASIS, fnv1a};
-pub(crate) use reflection::{collect_bindings, collect_set_nodes};
+pub(crate) use reflection::{collect_bindings, collect_set_nodes, hlsl_narrow_element};
 
 /// Reflects the descriptor set the layer `layer` declares, such as `::byte_engine::layouts::scene::Scene`, without a
 /// shader that takes it.
@@ -47,9 +48,10 @@ pub fn reflect_layer(layer: &str, read: impl Fn(&str) -> Option<String>) -> Resu
 }
 
 #[cfg(test)]
-use reflection::{
-	StorageLayout, StorageLayoutTarget, checked_align_up, primitive_storage_layout, reflected_array_buffer_stride_for_target,
-	reflected_storage_buffer_stride_for_target, reflected_storage_type_layout,
+use reflection::{reflected_array_buffer_stride_for_target, reflected_storage_buffer_stride_for_target};
+#[cfg(test)]
+use storage_layout::{
+	StorageLayout, StorageLayoutTarget, checked_align_up, primitive_storage_layout, reflected_storage_type_layout,
 };
 
 #[cfg(test)]

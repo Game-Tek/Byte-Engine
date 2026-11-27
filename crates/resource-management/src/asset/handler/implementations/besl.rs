@@ -1,20 +1,3 @@
-/// The `ProgramTransform` trait lets a renderer adapt standalone BESL programs before they link, such as by adding
-/// the helper functions every one of its shaders may call.
-///
-/// Install one with [`AssetManager::set_program_transform`](crate::asset::manager::AssetManager::set_program_transform).
-/// Materials do not go through it: they are BEMX
-/// graphs that a [`ProgramGenerator`](super::bema::ProgramGenerator) turns into whole programs.
-pub trait ProgramTransform: Send + Sync {
-	/// Returns `program` adapted to the renderer, before it links.
-	fn transform<'a>(&self, program: besl::parser::Node<'a>) -> besl::parser::Node<'a>;
-
-	/// Returns a fingerprint of everything that decides what [`Self::transform`] returns for a program: the
-	/// transform's code and its configuration, such as the features it builds in.
-	///
-	/// The asset manager records it with every standalone shader it bakes, so a changed transform makes them stale.
-	fn identity(&self) -> u64;
-}
-
 /// The `BESLShaderAssetHandler` struct exists to bake standalone BESL programs into runtime shader resources.
 ///
 /// It applies the asset manager's [`ProgramTransform`] after a shader's modules attach and before it links.
@@ -138,59 +121,6 @@ pub(crate) fn chain_program<'a>(
 		Some(transform) => transform.transform(program),
 		None => program,
 	})
-}
-
-/// The `ShaderCompiler` trait lets every handler compile shaders through the platform toolchain in production and
-/// through a test double in handler tests.
-///
-/// It covers only the toolchain step: linking and lowering always run, in [`BakeContext::prepare_shader`]. The asset
-/// manager owns one, which handlers reach through [`BakeContext::compile_prepared`]. A new manager uses
-/// [`PlatformShaderCompilerAdapter`]; tests replace it with `AssetManager::set_shader_compiler`.
-pub(crate) trait ShaderCompiler: Send + Sync {
-	/// Compiles `shader`, already linked and lowered, into the shader `id`.
-	fn compile<'a>(
-		&'a self,
-		shader: PreparedBeslShader,
-		id: &'a str,
-	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>>;
-
-	/// Describes the toolchain, with its version and flags, so a shader compiled by another one is stale. A compiler
-	/// that runs no toolchain, such as a test double, keeps the default.
-	fn identity(&self) -> crate::r#async::BoxedFuture<'_, Result<String, String>> {
-		Box::pin(async { Ok("no toolchain".to_string()) })
-	}
-}
-
-/// The `PlatformShaderCompilerAdapter` struct keeps asset baking on the platform compiler selected by resource
-/// management.
-///
-/// It owns the [`PlatformToolchain`] every bake of its asset manager compiles with, so concurrent bakes share the
-/// toolchain's identity, headers, and in-flight compiles.
-pub(crate) struct PlatformShaderCompilerAdapter {
-	toolchain: PlatformToolchain,
-}
-
-impl PlatformShaderCompilerAdapter {
-	/// Creates an adapter with a fresh toolchain, which queries the platform compiler on first use.
-	pub(crate) fn new() -> Self {
-		Self {
-			toolchain: PlatformToolchain::new(),
-		}
-	}
-}
-
-impl ShaderCompiler for PlatformShaderCompilerAdapter {
-	fn identity(&self) -> crate::r#async::BoxedFuture<'_, Result<String, String>> {
-		Box::pin(self.toolchain.identity())
-	}
-
-	fn compile<'a>(
-		&'a self,
-		shader: PreparedBeslShader,
-		id: &'a str,
-	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
-		Box::pin(shader.compile(&self.toolchain, id))
-	}
 }
 
 /// Parses a standalone shader, attaches its module files, and applies the renderer's transform.
@@ -440,170 +370,6 @@ fn parse_workgroup_size(value: &BEADType) -> Result<Extent, String> {
 	})
 }
 
-/// Links a parsed shader and reflects its resource interface before platform lowering starts, and returns the stage the
-/// platform runs it as, which differs from `stage` only for a `Tile` shader on a platform without tile functions.
-///
-/// `name` names the layout of the descriptors the shader declares itself; layers name their own by their paths.
-fn prepare_shader<'b>(
-	builtins: &'b besl::Builtins,
-	parsed: besl::parser::Node<'_>,
-	name: &str,
-	stage: Stages,
-) -> Result<(besl::Program<'b>, ShaderInterface, Stages), String> {
-	let mut program = besl::lex(builtins, parsed).map_err(|error| {
-		format!("Failed to link BESL source ({error:?}). The most likely cause is an unresolved or invalid shader declaration.")
-	})?;
-
-	program.get_main().ok_or_else(|| {
-		"Missing BESL main function. The most likely cause is that the shader does not declare `main`.".to_string()
-	})?;
-
-	// A tile shader's outputs are reflected first. Platforms without tile functions then turn them into storage images,
-	// which the set evaluation below reflects as one more set.
-	let tile = match stage {
-		Stages::Tile { tile, .. } => Some(tile::reflect(tile, name, &program)?),
-		_ => None,
-	};
-	let stage = tile::lower_for(PlatformShaderLanguage::current_platform(), stage, name, &mut program)?;
-
-	let evaluation = ProgramEvaluation::from_program(&mut program)?;
-	let ray_payload = evaluation.ray_payload().cloned();
-	let sets = evaluation
-		.into_sets()
-		.into_iter()
-		.map(|set| SetInterface::new(set, name))
-		.collect();
-
-	Ok((
-		program,
-		ShaderInterface {
-			workgroup_size: stage.local_size().map(|local_size| local_size.as_tuple()),
-			sets,
-			ray_payload,
-			tile,
-		},
-		stage,
-	))
-}
-
-/// The `PreparedBeslShader` struct holds a linked and lowered BESL shader whose platform compilation has not run yet.
-///
-/// Generated material shaders use it to reuse a stored binary when [`Self::cache_key`] matches. Create it with
-/// [`prepare_besl_shader`], then call [`Self::compile`] when no stored binary matches.
-#[derive(Clone)]
-pub(crate) struct PreparedBeslShader {
-	stage: ShaderTypes,
-	interface: ShaderInterface,
-	lowered: LoweredPlatformShader,
-	/// The BESL source the shader was prepared from, kept only while a bake interceptor is installed.
-	pub(in crate::asset::handler) source: Option<String>,
-}
-
-/// Links a parsed shader, reflects its resource interface, and lowers it to platform source without compiling it.
-///
-/// Next, call [`PreparedBeslShader::compile`].
-pub(crate) fn prepare_besl_shader(
-	builtins: &besl::Builtins,
-	parsed: besl::parser::Node<'_>,
-	settings: &ShaderGenerationSettings,
-) -> Result<PreparedBeslShader, String> {
-	let (mut program, mut interface, stage) = prepare_shader(builtins, parsed, &settings.name, settings.stage)?;
-	let settings = ShaderGenerationSettings {
-		stage,
-		name: settings.name.clone(),
-	};
-	let mut lowered = PlatformShaderCompiler::new().lower(&settings, &mut program)?;
-	if let Some(tile) = &mut interface.tile {
-		tile.threadgroup_memory = std::mem::take(&mut lowered.threadgroup_memory);
-	}
-
-	Ok(PreparedBeslShader {
-		stage: stage.into(),
-		interface,
-		lowered,
-		source: None,
-	})
-}
-
-impl PreparedBeslShader {
-	/// Returns the platform source the shader lowered to, which the platform compiler compiles.
-	pub(crate) fn platform_source(&self) -> &str {
-		&self.lowered.source
-	}
-
-	/// Returns the stage the shader runs in, for test compilers that build their shader by hand.
-	#[cfg(test)]
-	pub(crate) fn stage(&self) -> ShaderTypes {
-		self.stage
-	}
-
-	/// Returns the resource interface semantic reflection found, for bakes that check it before compiling.
-	pub(crate) fn interface(&self) -> &ShaderInterface {
-		&self.interface
-	}
-
-	/// Returns a key that changes whenever compiling this shader could produce a different binary.
-	///
-	/// The key covers the lowered platform source, which already reflects the program generator or transform, the BESL backend,
-	/// and the generation settings, together with the stage, the compiler diagnostic name, and `compiler_identity`
-	/// from [`PlatformToolchain::identity`].
-	pub(crate) fn cache_key(&self, compiler_identity: &str) -> u64 {
-		use std::io::Write as _;
-
-		let mut context = md5::Context::new();
-		let platform = PlatformShaderLanguage::current_platform();
-		let (stage, name, source) = (self.stage, &self.lowered.name, &self.lowered.source);
-
-		// NUL separators keep adjacent fields from running together into an identical byte stream.
-		write!(context, "{platform:?}\0{stage:?}\0{compiler_identity}\0{name}\0{source}\0")
-			.expect("MD5 context writes should not fail");
-
-		// The low eight digest bytes form the key.
-		u128::from_le_bytes(context.finalize().0) as u64
-	}
-
-	/// Gives the specialization constants of this shader's HLSL the values of `constants`, for the DX12 variants a
-	/// bake compiles beside the shader; see [`crate::resources::material::ShaderVariants`].
-	///
-	/// DX12 has no specialization constants, so each variant compiles the HLSL with the constants defined ahead of it.
-	/// Compile the result as any other shader, so it gets the same DXC flags.
-	pub(crate) fn define_hlsl_specialization(&mut self, constants: &[crate::resources::material::SpecializationConstant]) {
-		let defines = crate::shader::besl::backends::hlsl::specialization_defines(constants);
-		self.lowered.source.insert_str(0, &defines);
-	}
-
-	/// Compiles this shader with the platform toolchain and returns its resource model and binary payload.
-	///
-	/// The compiled resource interface and workgroup must match semantic reflection, so a backend that drifts from
-	/// BESL fails the bake instead of producing a shader the renderer binds wrongly. Next, store the shader and its
-	/// payload with the handler's [`BakeContext`].
-	pub(crate) async fn compile(self, toolchain: &PlatformToolchain, id: &str) -> Result<(Shader, Box<[u8]>), String> {
-		let compiled = self.lowered.compile(toolchain).await?;
-
-		let compiled_workgroup = compiled.extent.map(|extent| extent.as_tuple());
-
-		if compiled_workgroup != self.interface.workgroup_size {
-			return Err(
-				"BESL shader workgroup mismatch. The most likely cause is that the active platform compiler did not preserve the configured compute, task, or mesh workgroup."
-					.to_string(),
-			);
-		}
-
-		let platform = PlatformShaderLanguage::current_platform();
-		let (artifact, bytes) = finalize_platform_shader_artifact(platform, self.stage, id, compiled.binary)?;
-
-		Ok((
-			Shader {
-				id: id.to_string(),
-				stage: self.stage,
-				interface: self.interface,
-				artifact,
-			},
-			bytes,
-		))
-	}
-}
-
 /// Checks that a tile shader's `tile` and `workgroup` follow the stage's rules.
 ///
 /// Tiles are square, 16 or 32 pixels, because those are the tile sizes Metal render passes take. The workgroup is one
@@ -674,11 +440,11 @@ pub(crate) fn shader_compilation_error_message(id: &str, error: &str) -> String 
 #[cfg(test)]
 mod tests {
 	use super::{
-		BESL_DOCS_PATH, BESLShaderAssetHandler, MACOS_SETUP_DOCS_PATH, PlatformShaderLanguage, PreparedBeslShader,
-		ProgramTransform, ShaderCompiler, WINDOWS_SETUP_DOCS_PATH, parse_shader_settings, parse_standalone_program,
-		parse_workgroup_size, prepare_besl_shader, prepare_shader, shader_compilation_docs_path,
-		shader_compilation_error_message, tile,
+		BESL_DOCS_PATH, BESLShaderAssetHandler, MACOS_SETUP_DOCS_PATH, PlatformShaderLanguage, ProgramTransform,
+		WINDOWS_SETUP_DOCS_PATH, parse_shader_settings, parse_standalone_program, parse_workgroup_size,
+		shader_compilation_docs_path, shader_compilation_error_message, tile,
 	};
+	use crate::shader::program::{PreparedBeslShader, ShaderCompiler, prepare_besl_shader, prepare_shader};
 	use crate::{
 		asset::{
 			handler::LoadErrors,
@@ -1339,6 +1105,7 @@ use super::{
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
 use crate::asset::handler::PrimaryStored;
+use crate::shader::program::ProgramTransform;
 use crate::{
 	ProcessedAsset,
 	r#async::spawn_cpu_task,

@@ -172,19 +172,10 @@ impl Scalar for f16 {
 	}
 }
 
-/// Decodes `N` packed lanes. Callers slice exactly `N * T::SIZE` bytes from a buffer, as [`Buffer`] reads do.
+/// Decodes `N` packed lanes. Callers slice exactly `N * T::SIZE` bytes from a buffer, as buffer reads do.
 pub(crate) fn read_lanes<T: Scalar, const N: usize>(bytes: &[u8]) -> [T; N] {
 	debug_assert_eq!(bytes.len(), N * T::SIZE, "Lane reads must receive exactly one value's bytes");
 	std::array::from_fn(|index| T::from_ne(&bytes[index * T::SIZE..(index + 1) * T::SIZE]))
-}
-
-/// Encodes packed lanes at `offset` after checking the whole destination range once.
-pub(crate) fn write_lanes<T: Scalar>(buffer: &mut Buffer, offset: usize, values: &[T]) -> Result<(), VmError> {
-	let bytes = buffer.bytes_mut(offset, values.len() * T::SIZE)?;
-	for (chunk, value) in bytes.chunks_exact_mut(T::SIZE).zip(values) {
-		value.to_ne(chunk);
-	}
-	Ok(())
 }
 
 /// Copies `source` lanes into the front of `lanes` through `convert` and returns how many it wrote.

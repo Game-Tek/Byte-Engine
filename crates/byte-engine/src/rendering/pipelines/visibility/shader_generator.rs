@@ -13,14 +13,14 @@ mod sources;
 mod tests;
 
 use besl::parser::{MatchArm, MatchPattern, Node};
-use resource_management::asset::handler::implementations::bema::{
-	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules,
-};
 use resource_management::bemx;
 use resource_management::parameters::Parameters;
 use resource_management::resource::storage_backend::Query;
 use resource_management::resources::material::{SpecializationConstant, SpecializationValue};
 use resource_management::shader::generator::ShaderGenerationSettings;
+use resource_management::shader::program::{
+	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules,
+};
 use resource_management::types::{AlphaMode, ShaderTypes};
 #[cfg(test)]
 pub(super) use sources::{

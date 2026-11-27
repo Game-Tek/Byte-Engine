@@ -74,7 +74,8 @@ mod tests {
 
 	use super::EXRAssetHandler;
 	use crate::{
-		asset::{ResourceId, manager::AssetManager, storage_backend::tests::TestStorageBackend},
+		ResourceId,
+		asset::{manager::AssetManager, storage_backend::tests::TestStorageBackend},
 		r#async,
 		resource::{ReadStorageBackend as _, storage_backend::MemoryStorageBackend},
 		resources::image::Image,

@@ -12,13 +12,11 @@ pub mod storage_backend;
 
 pub mod resource_id;
 
-pub mod read_target;
 pub mod reader;
 
 pub use compression::{ResourceCompressionPolicy, ResourcePayloadEncoding};
 pub use gpu_payload::{GpuPayloadBlock, GpuPayloadBlocks};
-pub use read_target::ReadTargets;
-pub use read_target::ReadTargetsMut;
+pub use reader::read_target::{ReadTargets, ReadTargetsMut};
 pub use reader::{ResourceGpuBacking, ResourceReaderBacking};
 pub use resource_id::ResourceId;
 #[cfg(debug_assertions)]

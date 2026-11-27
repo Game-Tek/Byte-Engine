@@ -1,8 +1,8 @@
 //! Baking `.motion.bead` files into motion databases.
 
 use resource_management::{
-	AssetHandler, BakeContext, ProcessedAsset,
-	asset::{ResourceId, handler::LoadErrors},
+	AssetHandler, BakeContext, ProcessedAsset, ResourceId,
+	asset::handler::LoadErrors,
 	resources::animation::{Animation, AnimationModel},
 };
 

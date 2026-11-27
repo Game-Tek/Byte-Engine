@@ -3,8 +3,7 @@ use std::hash::Hasher;
 use serde::{Serialize, ser::SerializeStruct};
 
 use crate::{
-	DataStorage, LoadResults, Model, Resource, StreamDescription,
-	asset::ResourceId,
+	DataStorage, LoadResults, Model, Resource, ResourceId, StreamDescription,
 	resource::{ReadTargets, ReadTargetsMut, resource_handler::MultiResourceReader},
 	to_vec,
 };

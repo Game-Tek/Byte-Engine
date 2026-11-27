@@ -1,8 +1,7 @@
 #![feature(allocator_api)]
 
 use resource_management::{
-	Model, ProcessedAsset,
-	asset::ResourceId,
+	Model, ProcessedAsset, ResourceId,
 	resource::{
 		self, ReDBStorageBackend, ReadStorageBackend as _, ResourceCompressionPolicy, ResourcePayloadEncoding,
 		ResourceStorageMode, ResourceStoreOpenError, WriteStorageBackend as _,

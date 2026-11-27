@@ -429,7 +429,8 @@ fn a_graph_reading_an_undeclared_or_mistyped_parameter_is_reported() {
 	}
 }
 
-/// Verifies that a project without GTAO or SSGI bakes material shaders that never reach those features' images.
+/// Verifies that a project without an ambient occlusion technique or SSGI bakes material shaders that never reach
+/// those features' images.
 #[test]
 fn material_evaluation_without_a_feature_reaches_none_of_its_images() {
 	let builtins = besl::Builtins::new();
@@ -486,6 +487,7 @@ fn material_evaluation_without_a_feature_reaches_none_of_its_images() {
 	];
 	let every_feature = VisibilityFeatures {
 		gtao: true,
+		cortao: true,
 		ssgi: true,
 		surfel_gi: true,
 		probe_gi: true,

@@ -151,7 +151,7 @@ running, plus the `baked` and `failed` totals.
 
 ## Change a setting while the app runs
 
-Runtime settings, such as `render.lod.*`, `render.gtao.*`, `render.gi.*`, `render.pass.<name>`, and
+Runtime settings, such as `render.lod.*`, `render.ambient-occlusion.*`, `render.gtao.*`, `render.gi.*`, `render.pass.<name>`, and
 `render.debug.view.<pass>.<view>`, change without a restart. Use this instead of restarting with a new
 `--name=value` when you compare settings on the same frame or camera.
 

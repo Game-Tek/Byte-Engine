@@ -1,0 +1,93 @@
+// The constants both CORTAO stages read, and the packing they share: how a pixel's depth and normal fit one unsigned
+// texel, and the hash that dithers them.
+//
+// CORTAO works in a view space whose z axis points at the camera, so a surface's depth is `-z` and a visible
+// surface's normal has a positive z, where the engine's view space looks down positive z. The stages flip z where
+// they cross between the two. Every operation here is a dot product, a length, or a sphere map, which a mirrored
+// space leaves unchanged.
+//
+// Ported from the CORTAO Reference Implementation v1.0.3, https://github.com/theagentd/CORTAO.
+//
+// MIT License
+//
+// Copyright (c) 2026 Daniel Isheden
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+CORTAO_TWO_PI: const f32 = 6.28318530718;
+// The low bits of a packed texel that hold the normal instead of the depth's own bits: five for each component of
+// its sphere map.
+CORTAO_NORMAL_MASK: const u32 = 1023;
+// The largest sphere-map component a five-bit two's complement value holds.
+CORTAO_NORMAL_SCALE: const f32 = 15.0;
+
+// The CPU uploads these as `CortaoShaderParameters`; see `render_pass/cortao.rs`.
+CortaoParameters: struct {
+	// Turns a texture coordinate into a view ray: `ray = uv * xy + zw`, for a position `(ray * depth, -depth)`.
+	unproject: vec4f,
+	// Turns a view position into a texture coordinate, as the truncated projection `cortao_project` applies.
+	project: vec4f,
+	// The world-space radius occluders are searched within.
+	radius: f32,
+	// The share of a pixel's depth its search radius can't exceed, which holds the screen radius under its limit.
+	max_radius_per_depth: f32,
+	// `log2` of the texels a unit of apparent radius spans, plus the level bias.
+	mip_bias: f32,
+	// The share of a pixel's depth its position moves along its normal, against occluding itself.
+	normal_bias: f32,
+	sample_count: u32,
+	// A new random word each frame the sink is jittered, and a constant otherwise.
+	random_seed: u32,
+	padding: vec2u,
+	// Two entries per sample of the spiral: the inner point in `xy` and the step to the outer point in `zw`, as shares
+	// of the search circle's radius, then the occluder scale in `x` and the level offset in `y`.
+	samples: vec4f[64],
+}
+
+// Returns a word that differs between neighboring pixels, which `cortao_hash` then scrambles.
+cortao_seed: fn (pixel: vec2u) -> u32 {
+	return (pixel.x * 1597334677) ^ (pixel.y * 3812015801);
+}
+
+cortao_hash: fn (value: u32) -> u32 {
+	return value * (value ^ (value >> 15));
+}
+
+// Packs `normal`, in CORTAO's view space, into the ten low bits of a texel as a sphere map, five bits for each
+// component in two's complement. `dither` in [0, 1) rounds each component up or down at random, so the coarse steps
+// average out across pixels.
+cortao_pack_normal: fn (normal: vec3f, dither: vec2f) -> u32 {
+	let scale: f32 = inversesqrt(normal.z * 2.0 + 2.0) * CORTAO_NORMAL_SCALE;
+	let x: f32 = floor(normal.x * scale + dither.x);
+	let y: f32 = floor(normal.y * scale + dither.y);
+	// Each component lies in -15..15, and adding 32 before the mask leaves its five-bit two's complement.
+	return (u32(x + 32.0) & 31) | ((u32(y + 32.0) & 31) << 5);
+}
+
+// Returns the normal `cortao_pack_normal` packed into a texel's low bits.
+cortao_unpack_normal: fn (packed: u32) -> vec3f {
+	let raw_x: u32 = packed & 31;
+	let raw_y: u32 = (packed >> 5) & 31;
+	// The top bit of each five-bit component is its sign.
+	let x: f32 = (f32(raw_x) - 32.0 * f32(raw_x >> 4)) / CORTAO_NORMAL_SCALE;
+	let y: f32 = (f32(raw_y) - 32.0 * f32(raw_y >> 4)) / CORTAO_NORMAL_SCALE;
+	let z: f32 = max(1.0 - x * x - y * y, 0.0);
+	let scale: f32 = 2.0 * sqrt(z);
+	return vec3f(x * scale, y * scale, z * 2.0 - 1.0);
+}

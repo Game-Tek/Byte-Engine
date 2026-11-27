@@ -971,21 +971,47 @@ surface a distance `r` from where it entered is:
 
 ### Ambient occlusion
 
-GTAO, Jimenez and others' ground-truth ambient occlusion, estimates two values
-for each opaque pixel from the depth around it: its visibility, the
-cosine-weighted fraction of the hemisphere around its normal that nearby
-geometry leaves open, and its bent normal, the mean direction of that open
-part.
+An ambient occlusion technique estimates two values for each opaque pixel from
+the depth around it: its visibility, the cosine-weighted fraction of the
+hemisphere around its normal that nearby geometry leaves open, and its bent
+normal, the mean direction of that open part.
 
 | Rule | Value |
 | --- | --- |
-| Resolution | GTAO evaluates and filters at half the sink's size. Material evaluation reads the visibility at full size, and the bent normal filtered from the half-size image. |
+| Technique | `render.ambient-occlusion.technique` names the technique: `gtao` or `cortao`, among those the project builds in. One technique runs each frame, or none while `render.ambient-occlusion.enabled` is `false`. |
+| Resolution | The technique evaluates at half the sink's size, and both values are filtered at that size. Material evaluation reads the visibility at full size, and the bent normal filtered from the half-size image. |
+| Bent normal range | The stored bent normal lies within a quarter turn of the view vector. A bent normal that leans farther away is mirrored across the plane that faces the view vector. |
+| Frames | Each pixel's random values change from frame to frame only while the sink is [jittered](#jitter). |
+| Sky | Pixels with no geometry have a visibility of 1, and the view vector as bent normal. |
+
+#### GTAO
+
+GTAO is Jimenez and others' ground-truth ambient occlusion. It finds the
+horizons around each pixel along slices through the view direction.
+
+| Rule | Value |
+| --- | --- |
 | Slices | `render.gtao.radial-rays` directions split into half as many slices. Each slice is the plane through the view direction and one screen direction. Each pixel turns its slices by its own angle, up to the spacing between them, and offsets its samples along each side by its own fraction of a step; both come from the [blue noise](#blue-noise) at the half-size image's pixel. |
 | Horizons | Each slice finds the highest horizon on either side of the pixel among `render.gtao.samples-per-ray` depth samples per side, within `render.gtao.radius` world units. A sample's horizon fades to the lowest one, the surface's own tangent, over the outer 61.5 % of the radius. A horizon never drops below the tangent. |
 | Visibility | The slices' horizon arcs, integrated against the cosine around the normal and averaged, weighted by the length of the normal's projection onto each slice. |
 | Bent normal | The slices' arcs integrated against their direction, summed with the same weights and normalized. It lies within a quarter turn of the view vector, since every slice's visible arc holds the view vector. At a pixel where GTAO finds no surface normal in the depth, the bent normal is the view vector. |
 | Small radius | As the radius shrinks below 4 half-size pixels, the occlusion and the bent normal's tilt away from the normal fade to none. |
-| Sky | Pixels with no geometry have a visibility of 1. |
+
+#### CORTAO
+
+CORTAO is Isheden's circular occluder ray-traced ambient occlusion. It turns
+the depth around each pixel into circular occluders and counts the rays of the
+pixel's hemisphere that they leave open.
+
+| Rule | Value |
+| --- | --- |
+| Rays | 16 directions around the pixel's normal, each of which stands for the same cosine-weighted share of the hemisphere. Each pixel turns them about its normal by its own angle. |
+| Search sphere | A sphere around the pixel of `render.cortao.radius` world units, or of the radius whose outline spans 0.2 of the sink's height on screen, whichever is smaller. |
+| Samples | `render.cortao.samples` depth samples on a spiral over the circle the search sphere's outline covers on screen. Sample `i` of `n`, counted from 0, lies between `(i / n)^1.75` and `((i + 1) / n)^1.75` of the circle's radius, at 2.4 radians times `i` around it. Each pixel turns the spiral by its own angle, runs it clockwise or counterclockwise, and places every sample at its own fraction between the two radii. |
+| Occluders | A sample inside the search sphere and above the plane of the pixel's surface is a circular occluder. Its radius is the search radius times the square root of the share of the circle's area its sample stands for, enlarged by `1 / √cos θ`, at most 2 times, where `θ` is the angle between the sample's normal and the view vector. An occluder whose surface faces the pixel is moved one radius into that surface. |
+| Visibility | The fraction of the 16 rays that lie within no occluder's angular size, as seen from the pixel. |
+| Bent normal | The mean direction of the rays that lie within no occluder. With every ray inside an occluder, it's the pixel's normal. |
+| Normals | CORTAO finds each pixel's normal in the depth around it. At a pixel where it finds none, the surface faces the camera. |
 
 ### Reflections
 
@@ -995,7 +1021,7 @@ occlusion. Two terms, multiplied together, dim the environment's reflection:
 
 | Term | Value |
 | --- | --- |
-| Specular occlusion | The fraction of the reflection's lobe that falls inside the visibility cone, Jimenez and others' cone-cone approximation. The visibility cone is centered on the pixel's bent normal and has a cosine of `√(1 − v)`, where `v` is the pixel's environment visibility, as [indirect diffuse light](#indirect-diffuse-light) defines it. The reflection's lobe is a cone around the mirror direction with a cosine of `2^(−3.32193·α²)`, where `α` is the roughness squared, at least 0.01. The fraction is the cones' intersection, by the smoothstep fit of their solid angles, divided by the lobe's solid angle. Without GTAO, the bent normal is the shading normal. |
+| Specular occlusion | The fraction of the reflection's lobe that falls inside the visibility cone, Jimenez and others' cone-cone approximation. The visibility cone is centered on the pixel's bent normal and has a cosine of `√(1 − v)`, where `v` is the pixel's environment visibility, as [indirect diffuse light](#indirect-diffuse-light) defines it. The reflection's lobe is a cone around the mirror direction with a cosine of `2^(−3.32193·α²)`, where `α` is the roughness squared, at least 0.01. The fraction is the cones' intersection, by the smoothstep fit of their solid angles, divided by the lobe's solid angle. Without ambient occlusion, the bent normal is the shading normal. |
 | Horizon occlusion | `clamp(1 + 1.3 · dot(R, Ng), 0, 1)²`, Russell's fit, where `R` is the mirror direction of the shading normal and `Ng` the geometric normal. A shading normal that tilts the mirror direction toward or below the surface, as a normal map does near creases and silhouettes, fades the reflection to nothing at 0.77 below the surface's plane. |
 
 A mirror direction that points below the geometric surface finds no
@@ -1011,14 +1037,14 @@ One source lights the indirect diffuse light of a frame's opaque surfaces:
 | Probe GI | `render.gi.enabled` is `true`, `render.gi.technique` is `probes`, the device traces rays, and the probe GI pipelines have compiled, the one that shades its rays included. |
 | Lightmaps | `render.gi.enabled` is `true`, `render.gi.technique` is `baked`, and `render.baked-gi.enabled` was `true` at startup. Each opaque pixel of an instance that a resident lightmap lights reads it; every other pixel is lit as under None. |
 | SSGI | `render.gi.enabled` is `true`, `render.ssgi.enabled` was `true` at startup, and either `render.gi.technique` is `ssgi`, or it's `surfels` or `probes` and that technique doesn't light the frame. |
-| None | None of them does. The environment alone lights indirect diffuse light, darkened by GTAO when it runs. |
+| None | None of them does. The environment alone lights indirect diffuse light, darkened by ambient occlusion when it runs. |
 
 | Rule | Value |
 | --- | --- |
 | Images | The source writes `Indirect Diffuse History` and `Indirect Diffuse Normals`, which material evaluation reads. Material evaluation writes `Diffuse Radiance`, which SSGI rays read in the next frame, only in a frame that SSGI lights. |
 | SSGI history | SSGI reads its history only after a frame it lit at the same sink size. Its first frame after a frame it didn't light starts without history. |
-| Environment light | Material evaluation adds the environment's irradiance around each opaque pixel's normal, times the environment's intensity and the pixel's environment visibility: the smaller of one minus the source's hit fraction and GTAO's visibility, each when it ran. Under surfel GI or probe GI, and at a pixel a lightmap lights, it adds none: their light holds the environment's light their rays reached. The environment visibility also dims the environment's reflections. |
-| Small-scale occlusion | Under surfel GI or probe GI, and at a pixel a lightmap lights, the source's light already holds the occlusion its rays found: the share of them that reached the environment, one minus the hit fraction, or a lightmap's alpha. When GTAO runs, material evaluation multiplies the source's light at each opaque pixel by GTAO's visibility divided by that share, at most one. GTAO darkens the light only where it finds more occlusion than the source did, and never where no ray reached the environment. |
+| Environment light | Material evaluation adds the environment's irradiance around each opaque pixel's normal, times the environment's intensity and the pixel's environment visibility: the smaller of one minus the source's hit fraction and ambient occlusion's visibility, each when it ran. Under surfel GI or probe GI, and at a pixel a lightmap lights, it adds none: their light holds the environment's light their rays reached. The environment visibility also dims the environment's reflections. |
+| Small-scale occlusion | Under surfel GI or probe GI, and at a pixel a lightmap lights, the source's light already holds the occlusion its rays found: the share of them that reached the environment, one minus the hit fraction, or a lightmap's alpha. When ambient occlusion runs, material evaluation multiplies the source's light at each opaque pixel by ambient occlusion's visibility divided by that share, at most one. Ambient occlusion darkens the light only where it finds more occlusion than the source did, and never where no ray reached the environment. |
 | Surfels | At most `render.surfel-gi.surfel-capacity` surfels live at once, and they trace at most `render.surfel-gi.ray-budget` rays a frame. |
 | Probes | Probes trace at most `render.probe-gi.ray-budget` rays a frame, 128 for each probe they update. |
 | Baked shaders | Material shaders keep the indirect diffuse read while any source is built in, the diffuse radiance write while SSGI is, and the lightmap read while lightmaps are. Materials have closest-hit shaders while surfel GI, probe GI, or lightmaps are built in. |
@@ -1188,9 +1214,10 @@ depth pyramid, and it covers every page pass and the page draw.
 
 Inside `screen-space`, each dispatch also reports its own metric, when the
 technique it belongs to runs: `sun-visibility-trace`, `gtao-evaluate`,
-`ssgi-trace`, `surfel-resolve`, `probe-resolve`, `sun-visibility-resolve`,
-`gtao-blur`, `ssgi-temporal`, `surfel-allocate`, `surfel-spatial`, and
-`gtao-upscale`. The dispatches overlap on the GPU, so a dispatch's time isn't
+`cortao-prepass`, `cortao-trace`, `ssgi-trace`, `surfel-resolve`,
+`probe-resolve`, `sun-visibility-resolve`, `ambient-occlusion-blur`,
+`ssgi-temporal`, `surfel-allocate`, `surfel-spatial`, and
+`ambient-occlusion-upscale`. The dispatches overlap on the GPU, so a dispatch's time isn't
 its cost alone: it can include time other dispatches ran alongside it.
 
 | Target | Content |
@@ -1204,8 +1231,8 @@ its cost alone: it can include time other dispatches ran alongside it.
 | `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |
 | `Diffuse Radiance` | Full-size diffuse light that opaque surfaces leave for the next frame's SSGI rays. It exists only when `render.ssgi.enabled` is `true`. |
-| `Ambient Occlusion`, `GTAO Raw`, `GTAO Blur` | Ambient occlusion, full size, and its half-size evaluation and denoised intermediate; no usable data on frames GTAO doesn't run. |
-| `GTAO Bent Normal`, `GTAO Bent Normal Blur` | The half-size bent normal, as GTAO evaluates it and as material evaluation reads it after the denoise; no usable data on frames GTAO doesn't run. Red and green hold its components along `t = normalize(up × V)` and `b = V × t`, mapped from −1 through 1 to 0 through 1, where `V` is the view vector and `up` the view's up axis; its component along `V` is `√(1 − x² − y²)`. |
+| `Ambient Occlusion`, `Ambient Occlusion Raw`, `Ambient Occlusion Blur` | Ambient occlusion, full size, and its half-size evaluation and denoised intermediate; no usable data on frames no technique runs. |
+| `Bent Normal Raw`, `Bent Normal` | The half-size bent normal, as the technique evaluates it and as material evaluation reads it after the denoise; no usable data on frames no technique runs. Red and green hold its components along `t = normalize(up × V)` and `b = V × t`, mapped from −1 through 1 to 0 through 1, where `V` is the view vector and `up` the view's up axis; its component along `V` is `√(1 − x² − y²)`. |
 | `Subsurface Diffuse`, `Subsurface Shape`, `Subsurface Albedo` | Full size, only when `render.subsurface.enabled` is `true`. At each pixel of a subsurface material: the diffuse light before scattering, times `√A` and the exposure; `d` per channel, in meters; and `√A`. `Subsurface Albedo`'s alpha is 1 at those pixels and 0 at every other pixel opaque material evaluation writes. |
 | `Surfel History`, `Surfel History Weights` | Half-size history of surfel GI's light, and its confidence and luminance variance; only when surfel GI is built in. |
 

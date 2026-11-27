@@ -529,6 +529,137 @@ pub(super) fn texture3d_lut_round_trip(device: &mut impl ghi::context::Context, 
 	assert!(!device.has_errors());
 }
 
+/// Uploads a small 3D image of 16-bit unsigned texels, such as a lookup table of bit masks, and has a compute shader
+/// read every texel back as an integer, so each of its 16 bits must survive the upload and the shader's read.
+pub(super) fn unsigned_volume_round_trip(device: &mut impl ghi::context::Context, queue_handle: QueueHandle) {
+	let extent = Extent::new(3, 2, 2);
+	let texel_count = (extent.width() * extent.height() * extent.depth()) as usize;
+	// Every texel sets a different pattern across both bytes, with the top bit set in some.
+	let texels: Vec<u16> = (0..texel_count as u16).map(|index| 0x8421u16.rotate_left(u32::from(index)) ^ index).collect();
+	let source_bytes: Vec<u8> = texels.iter().flat_map(|texel| texel.to_le_bytes()).collect();
+	// The shader stores a texel's low byte in red and its high byte in green.
+	let expected: Vec<u8> = texels
+		.iter()
+		.flat_map(|texel| [texel.to_le_bytes()[0], texel.to_le_bytes()[1], 0, 255])
+		.collect();
+
+	let source = device.build_image(
+		ghi::image::Builder::new(Formats::U16, Uses::Image | Uses::TransferDestination)
+			.name("Unsigned volume source")
+			.extent(extent),
+	);
+	let layout = ghi::ImageCopyLayout::new(Formats::U16, extent, extent.depth() as usize).unwrap();
+	let staging = device.build_buffer::<[u8]>(
+		ghi::buffer::Builder::new(Uses::TransferSource)
+			.name("Unsigned volume staging")
+			.host_access(ghi::HostAccess::Write)
+			.length(layout.padded_size),
+	);
+	layout.write_rows(buffer_contents(device, staging), &source_bytes, layout.compact_bytes_per_row);
+	device.record(queue_handle, None, |recording| {
+		recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, source.into(), 0)]);
+	});
+	let destination = device.build_image(
+		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
+			.name("Unsigned volume destination")
+			.extent(extent),
+	);
+
+	let source_resource = ghi::ShaderResourceDescriptor::single(
+		ghi::ResourceSlot::new(0),
+		ghi::ResourceKind::SampledImage,
+		ghi::AccessPolicies::READ,
+	)
+	.texture_view_type(ghi::TextureViewTypes::Texture3D);
+	let destination_resource = ghi::ShaderResourceDescriptor::single(
+		ghi::ResourceSlot::new(1),
+		ghi::ResourceKind::StorageImage,
+		ghi::AccessPolicies::WRITE,
+	)
+	.texture_view_type(ghi::TextureViewTypes::Texture3D);
+	let layout = ghi::DescriptorSetLayout::new("Unsigned volume descriptors", [source_resource, destination_resource]);
+	let compute_shader = shader(
+		device,
+		"Unsigned volume round trip",
+		ShaderTypes::Compute,
+		ShaderSource::PlatformNative {
+			glsl: r#"
+				#version 450
+				#pragma shader_stage(compute)
+				#extension GL_EXT_descriptor_heap : require
+				#extension GL_EXT_nonuniform_qualifier : require
+				#extension GL_EXT_samplerless_texture_functions : require
+				// The pipeline index of the shader's set 0, and each set's heap base indices.
+				layout(constant_id = 1984) const uint SET0 = 0u;
+				layout(push_constant) uniform Sets { uvec2 sets[15]; } push_constants;
+				layout(descriptor_heap, descriptor_stride = 64) uniform utexture3D source_textures[];
+				layout(descriptor_heap, descriptor_stride = 64, rgba8) uniform writeonly image3D destination_textures[];
+				layout(local_size_x=1, local_size_y=1, local_size_z=1) in;
+				void main() {
+					uint base = push_constants.sets[SET0].x;
+					ivec3 location = ivec3(gl_GlobalInvocationID);
+					uint texel = texelFetch(source_textures[base], location, 0).x;
+					vec4 color = vec4(float(texel & 255u), float(texel >> 8u), 0.0, 255.0) / 255.0;
+					imageStore(destination_textures[base + 1], location, color);
+				}
+			"#,
+			msl: r#"
+				#include <metal_stdlib>
+				using namespace metal;
+				struct Resources {
+					texture3d<uint, access::read> source_texture [[id(0)]];
+					texture3d<float, access::write> destination_texture [[id(1)]];
+				};
+				kernel void compute_main(
+					uint3 gid [[thread_position_in_grid]],
+					constant Resources& resources [[buffer(16)]]) {
+					uint texel = resources.source_texture.read(gid).x;
+					float4 color = float4(float(texel & 255u), float(texel >> 8u), 0.0, 255.0) / 255.0;
+					resources.destination_texture.write(color, gid);
+				}
+			"#,
+			msl_entry_point: "compute_main",
+			hlsl: r#"
+				cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; };
+				static Texture3D<uint> source_texture = ResourceDescriptorHeap[_besl_sets[0].x];
+				static RWTexture3D<float4> destination_texture = ResourceDescriptorHeap[_besl_sets[0].x+1u];
+				[numthreads(1, 1, 1)]
+				void compute_main(uint3 gid : SV_DispatchThreadID) {
+					uint texel = source_texture.Load(int4(gid, 0));
+					destination_texture[gid] = float4(float(texel & 255u), float(texel >> 8u), 0.0, 255.0) / 255.0;
+				}
+			"#,
+			hlsl_entry_point: "compute_main",
+		},
+		[ghi::ShaderDescriptorSet::new(layout.clone())],
+	);
+	let pipeline = device.create_compute_pipeline(pipelines::compute::Builder::new(
+		&[],
+		ShaderParameter::new(&compute_shader, ShaderTypes::Compute),
+	));
+	let descriptor_set = device.create_descriptor_set(Some("Unsigned volume descriptors"), &layout);
+	device.write(&[
+		ghi::DescriptorWrite::image(descriptor_set, source_resource.slot(), source, Layouts::Read),
+		ghi::DescriptorWrite::image(descriptor_set, destination_resource.slot(), destination, Layouts::General),
+	]);
+
+	let transfer = record_frame!(device, Frames::new(device, queue_handle), 0, |recording| {
+		recording
+			.bind_compute_pipeline(pipeline)
+			.bind_descriptor_sets(&[descriptor_set])
+			.dispatch(DispatchExtent::new(extent, Extent::new(1, 1, 1)));
+		transfer(recording, destination)
+	});
+	device.wait();
+
+	let readback = device.get_image_data(transfer).expect(
+		"Unsigned volume mapping failed. The most likely cause is that the readback of the destination volume was not retained through submission.",
+	);
+	assert_eq!(readback.extent, extent);
+	assert_eq!(readback.bytes, expected);
+	assert!(!device.has_errors());
+}
+
 /// Checks whole and region copies from a buffer into an R8 image against GPU readback, including untouched texels and
 /// image edges.
 pub(super) fn texture_region_uploads(device: &mut impl ghi::context::Context, queue_handle: QueueHandle) {

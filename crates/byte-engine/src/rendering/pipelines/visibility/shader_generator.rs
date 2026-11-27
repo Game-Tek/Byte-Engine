@@ -724,8 +724,8 @@ pub(super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2] {
 				Node::member("raw_ddy", "vec3f"),
 			],
 		),
-		// `evaluation_index` selects the pixel list this dispatch shades; every pixel reads its own material. `gtao` is
-		// nonzero when GTAO wrote its image this frame. `indirect_diffuse` names the source that wrote the indirect
+		// `evaluation_index` selects the pixel list this dispatch shades; every pixel reads its own material.
+		// `ambient_occlusion` is nonzero when an ambient occlusion technique wrote its images this frame. `indirect_diffuse` names the source that wrote the indirect
 		// diffuse images, as `IndirectDiffuseSource::push_constant` numbers it, or is zero when none did. `ssgi` is
 		// nonzero when SSGI lit the frame, so its next frame's rays need this frame's diffuse light.
 		// `debug_view_first_slot` is the pool slot of the first shown debug view, and one `bool` per
@@ -734,7 +734,7 @@ pub(super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2] {
 		Node::push_constant(
 			[
 				Node::member("evaluation_index", "u32"),
-				Node::member("gtao", "u32"),
+				Node::member("ambient_occlusion", "u32"),
 				Node::member("ssgi", "u32"),
 				Node::member("indirect_diffuse", "u32"),
 				Node::member("debug_view_first_slot", "u32"),

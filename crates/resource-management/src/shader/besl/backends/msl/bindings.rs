@@ -6,9 +6,9 @@ pub(crate) const ACCELERATION_STRUCTURE_TYPE: &str = "raytracing::instance_accel
 
 /// Selects the Metal texture element type and access for a storage image.
 pub(crate) fn storage_image_type(format: Option<&str>, read: bool, write: bool) -> (&'static str, &'static str) {
-	let element_type = match format {
-		Some("r8ui" | "r16ui" | "r32ui") => "uint",
-		_ => "float",
+	let element_type = match format.and_then(besl::UnsignedTexels::from_token) {
+		Some(_) => "uint",
+		None => "float",
 	};
 	let access = if read && write {
 		"access::read_write"
@@ -18,6 +18,20 @@ pub(crate) fn storage_image_type(format: Option<&str>, read: bool, write: bool) 
 		"access::read"
 	};
 	(element_type, access)
+}
+
+/// Selects the Metal type of a texture shaders sample, from its BESL shape `format` and whether it is an integer
+/// texture, whose reads return unsigned vectors.
+pub(crate) fn sampled_texture_type(format: &str, unsigned: bool) -> &'static str {
+	match (format, unsigned) {
+		("Texture3D", true) => "texture3d<uint>",
+		(_, true) => "texture2d<uint>",
+		("Texture3D", false) => "texture3d<float>",
+		("TextureCube", false) => "texturecube<float>",
+		("TextureCubeArray", false) => "texturecube_array<float>",
+		("ArrayTexture2D", false) => "texture2d_array<float>",
+		(_, false) => "texture2d<float>",
+	}
 }
 
 impl<'p> Generator<'p> {
@@ -132,16 +146,12 @@ impl<'p> Generator<'p> {
 				);
 				emit_suffix(string, primary_id);
 			}
-			besl::BindingTypes::CombinedImageSampler { format, sampler } => {
-				let texture_type = match format.as_str() {
-					"Texture3D" => "texture3d<float>",
-					"TextureCube" => "texturecube<float>",
-					"TextureCubeArray" => "texturecube_array<float>",
-					"ArrayTexture2D" => "texture2d_array<float>",
-					"r8ui" | "r16ui" | "r32ui" => "texture2d<uint>",
-					_ => "texture2d<float>",
-				};
-				string.push_str(texture_type);
+			besl::BindingTypes::CombinedImageSampler {
+				format,
+				texels,
+				sampler,
+			} => {
+				string.push_str(sampled_texture_type(format, texels.is_some()));
 				string.push(' ');
 				Self::identifier(program.text(*name)).push_to(string);
 				emit_suffix(string, primary_id);

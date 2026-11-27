@@ -231,6 +231,9 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					// These call the helpers that `generate_msl_header_block` declares.
 					"atomic_compare_exchange" => "_besl_atomic_compare_exchange",
 					"find_lsb" => "_besl_find_lsb",
+					"bit_count" => "popcount",
+					"float_bits_to_uint" => "as_type<uint>",
+					"uint_bits_to_float" => "as_type<float>",
 					"intersect" => "_besl_intersect",
 					"trace_occlusion" => "_besl_trace_occlusion",
 					"subgroup_ballot" => "_besl_subgroup_ballot",

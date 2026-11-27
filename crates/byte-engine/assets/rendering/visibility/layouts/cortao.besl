@@ -1,0 +1,22 @@
+// The descriptor set of the CORTAO trace: the constants, the packed image and normals the prepass wrote, the two lookup
+// tables, and the half-resolution occlusion and bent normal it writes.
+
+use ::byte_engine::rendering::visibility::layouts::cortao_common::*;
+
+// The occluder table is read unfiltered: blending two sets of blocked rays means nothing.
+cortao_occluder_texels: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }>;
+
+Cortao: layer {
+	parameters: descriptor<{ type: CortaoParameters, binding: 0, access: read, memory: constant }>;
+	// The packed depth and normal, with its mip chain. A read past a screen edge returns zero, the sky.
+	packed: descriptor<{ type: Texture2D<r32ui>, binding: 1, access: read }>;
+	normals: descriptor<{ type: Texture2D, binding: 2, access: read }>;
+	// For an occluder's direction, as a sphere map in `xy`, and its radius in `z`: the hemisphere rays it blocks, one
+	// bit each.
+	occluders: descriptor<{ type: Texture3D<r16ui>, binding: 3, access: read, sampler: cortao_occluder_texels }>;
+	// For each set of blocked rays, low byte in x and high byte in y: the mean open direction's two tangent components.
+	bent_normals: descriptor<{ type: Texture2D, binding: 4, access: read }>;
+	ao_output: descriptor<{ type: StorageImage<r8>, binding: 5, access: write }>;
+	// The bent normal, stored as `bent_normal.besl` describes.
+	bent_normal_output: descriptor<{ type: StorageImage<rg8>, binding: 6, access: write }>;
+}

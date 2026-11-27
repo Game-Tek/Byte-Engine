@@ -2286,19 +2286,36 @@ fn fixture_pixel_to_ray(width: u32, height: u32) -> [f32; 4] {
 	]
 }
 
+/// Returns the screen-view constants of a `width` by `height` image seen through the fixture projection, as the
+/// passes upload them.
+fn fixture_screen_view(width: u32, height: u32) -> super::render_pass::ScreenViewData {
+	let [mul_x, mul_y, add_x, add_y] = fixture_pixel_to_ray(width, height);
+	let projection_y = math::projection_matrix(math::Degrees::new(60.0), width as f32 / height as f32, GTAO_NEAR, GTAO_FAR)[5];
+	super::render_pass::ScreenViewData {
+		pixel_to_ray_mul: [mul_x, mul_y],
+		pixel_to_ray_add: [add_x, add_y],
+		projection_pixels_y: height as f32 * projection_y * 0.5,
+		view_z_sign: 1.0,
+		depth_unproject_numerator: GTAO_DEPTH_NUMERATOR,
+		depth_unproject_denominator_offset: GTAO_DEPTH_OFFSET,
+	}
+}
+
 /// Creates the screen-view constants of a `width` by `height` image seen through the fixture projection, for the
 /// `ScreenView` binding at `slot`.
 fn screen_view_buffer(program: &ExecutableProgram, slot: ResourceSlot, width: u32, height: u32) -> besl::vm::Buffer {
-	let [mul_x, mul_y, add_x, add_y] = fixture_pixel_to_ray(width, height);
-	let projection_y = math::projection_matrix(math::Degrees::new(60.0), width as f32 / height as f32, GTAO_NEAR, GTAO_FAR)[5];
+	let constants = fixture_screen_view(width, height);
 	let mut view = buffer(program, slot);
 	for (member, value) in [
-		("pixel_to_ray_mul", Value::Vec2F([mul_x, mul_y])),
-		("pixel_to_ray_add", Value::Vec2F([add_x, add_y])),
-		("projection_pixels_y", Value::F32(height as f32 * projection_y * 0.5)),
-		("view_z_sign", Value::F32(1.0)),
-		("depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
-		("depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
+		("pixel_to_ray_mul", Value::Vec2F(constants.pixel_to_ray_mul)),
+		("pixel_to_ray_add", Value::Vec2F(constants.pixel_to_ray_add)),
+		("projection_pixels_y", Value::F32(constants.projection_pixels_y)),
+		("view_z_sign", Value::F32(constants.view_z_sign)),
+		("depth_unproject_numerator", Value::F32(constants.depth_unproject_numerator)),
+		(
+			"depth_unproject_denominator_offset",
+			Value::F32(constants.depth_unproject_denominator_offset),
+		),
 	] {
 		view.write(member, value).expect("compact GTAO view data");
 	}
@@ -2355,7 +2372,7 @@ fn run_gtao(
 	levels: [&[[f32; 4]]; 3],
 	coordinate: [u32; 2],
 	(radius, samples_per_ray, radial_rays): (f32, u32, u32),
-) -> GtaoOutput {
+) -> AmbientOcclusionOutput {
 	let mut view = half_resolution_view_data(program, width, height);
 	let mut parameters = buffer(program, slot(program, GTAO_PARAMETERS));
 	for (member, value) in [
@@ -2380,7 +2397,7 @@ fn run_gtao(
 	descriptors.bind_image(slot(program, "bent_normal_output"), &mut bent_normal);
 	descriptors.bind_texture(slot(program, "blue_noise"), &mut blue_noise);
 	run_workgroup_containing::<GTAO_WORKGROUP_SIZE>(program, descriptors, GTAO_WORKGROUP_WIDTH, coordinate);
-	GtaoOutput {
+	AmbientOcclusionOutput {
 		ao: rgba(&output, coordinate),
 		bent_normal: rgba(&bent_normal, coordinate),
 		view_vector: gtao_fixture_view_vector(
@@ -2402,9 +2419,9 @@ fn gtao_fixture_view_vector([width, height]: [u32; 2], pixel: [u32; 2], linear_d
 	toward_camera.map(|axis| axis / length)
 }
 
-/// What GTAO writes at one pixel.
+/// What an ambient occlusion technique writes at one pixel.
 #[derive(Debug, Clone, Copy)]
-struct GtaoOutput {
+struct AmbientOcclusionOutput {
 	ao: [f32; 4],
 	/// The bent normal's components across the view vector, mapped from -1..1 to 0..1.
 	bent_normal: [f32; 4],
@@ -2412,7 +2429,7 @@ struct GtaoOutput {
 	view_vector: [f32; 3],
 }
 
-impl GtaoOutput {
+impl AmbientOcclusionOutput {
 	/// Returns the bent normal in view space, rebuilt from its components in the frame `t = normalize(up × V)`,
 	/// `b = V × t` and the hemisphere around `V`.
 	fn decoded_bent_normal(&self) -> [f32; 3] {
@@ -2436,7 +2453,7 @@ impl GtaoOutput {
 }
 
 /// Executes GTAO over a flat floor whose pixel footprint crosses the former absolute normal cutoff.
-fn run_gtao_floor_fixture(program: &ExecutableProgram, camera_height: f32, coordinate: [u32; 2]) -> GtaoOutput {
+fn run_gtao_floor_fixture(program: &ExecutableProgram, camera_height: f32, coordinate: [u32; 2]) -> AmbientOcclusionOutput {
 	const EXTENT: u32 = 64;
 	let projection = math::projection_matrix(math::Degrees::new(60.0), 1.0, GTAO_NEAR, GTAO_FAR);
 	let ray_mul_y = -2.0 / (EXTENT as f32 * projection[5]);
@@ -2474,7 +2491,7 @@ fn run_gtao_fixture(
 	depth_texels: &[[f32; 4]],
 	coordinate: [u32; 2],
 	controls: (f32, u32, u32),
-) -> GtaoOutput {
+) -> AmbientOcclusionOutput {
 	let linear_depth_texels = depth_texels
 		.iter()
 		.map(|texel| [gtao_fixture_linear_depth(texel[0]), 0.0, 0.0, 1.0])
@@ -2490,7 +2507,7 @@ fn run_gtao_fixture(
 }
 
 /// Runs the production GTAO shader with uniform coarse levels so a fixture can isolate hierarchical sampling.
-fn run_gtao_hierarchical_fixture(program: &ExecutableProgram, coarse_linear_depth: f32) -> GtaoOutput {
+fn run_gtao_hierarchical_fixture(program: &ExecutableProgram, coarse_linear_depth: f32) -> AmbientOcclusionOutput {
 	const EXTENT: u32 = 129;
 	const CENTER: [u32; 2] = [64, 64];
 	let linear_depth_texels = vec![[gtao_fixture_linear_depth(0.35), 0.0, 0.0, 1.0]; (EXTENT * EXTENT) as usize];
@@ -2747,7 +2764,7 @@ fn gtao_floor_has_no_scale_dependent_normal_seam() {
 
 /// Runs GTAO at `coordinate` over a 64 by 64 image of positive linear depths, with the pyramid's coarser levels reduced
 /// from it, a radius of one world unit, 4 samples per ray, and 6 rays.
-fn run_gtao_linear_fixture(program: &ExecutableProgram, linear_depth: &[[f32; 4]], coordinate: [u32; 2]) -> GtaoOutput {
+fn run_gtao_linear_fixture(program: &ExecutableProgram, linear_depth: &[[f32; 4]], coordinate: [u32; 2]) -> AmbientOcclusionOutput {
 	const EXTENT: u32 = 64;
 	let (linear_depth_1, width_1, height_1) = reduce_nearest_nonzero_depth(linear_depth, EXTENT, EXTENT);
 	let (linear_depth_2, ..) = reduce_nearest_nonzero_depth(&linear_depth_1, width_1, height_1);
@@ -2807,8 +2824,8 @@ fn gtao_bends_the_normal_away_from_an_occluder() {
 	);
 }
 
-/// Runs the GTAO blur workgroup that holds `coordinate` and reads that output pixel.
-fn run_gtao_blur_fixture(
+/// Runs the ambient occlusion blur workgroup that holds `coordinate` and reads that output pixel.
+fn run_ambient_occlusion_blur_fixture(
 	program: &ExecutableProgram,
 	width: u32,
 	height: u32,
@@ -2816,7 +2833,7 @@ fn run_gtao_blur_fixture(
 	ao_texels: &[[f32; 4]],
 	bent_normal_texels: &[[f32; 4]],
 	coordinate: [u32; 2],
-) -> GtaoOutput {
+) -> AmbientOcclusionOutput {
 	let mut depth = texture_2d(width, height, depth_texels);
 	let mut ao = texture_2d(width, height, ao_texels);
 	let mut bent_normal = texture_2d(width, height, bent_normal_texels);
@@ -2829,7 +2846,7 @@ fn run_gtao_blur_fixture(
 	descriptors.bind_texture(slot(program, "bent_normal_source"), &mut bent_normal);
 	descriptors.bind_image(slot(program, "bent_normal_output"), &mut bent_normal_output);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, coordinate);
-	GtaoOutput {
+	AmbientOcclusionOutput {
 		ao: rgba(&output, coordinate),
 		bent_normal: rgba(&bent_normal_output, coordinate),
 		// The blur filters the stored components as they are and never decodes them.
@@ -2839,7 +2856,7 @@ fn run_gtao_blur_fixture(
 
 /// Runs the production depth-aware upscale workgroup whose 2x2 output quads include `coordinate`, and reads that
 /// full-resolution output pixel.
-fn run_gtao_upscale_fixture(
+fn run_ambient_occlusion_upscale_fixture(
 	program: &ExecutableProgram,
 	full_extent: [u32; 2],
 	device_depth_texels: &[[f32; 4]],
@@ -2866,18 +2883,18 @@ fn run_gtao_upscale_fixture(
 
 /// Verifies the half-resolution horizontal denoiser preserves uniform AO and smooths its axis.
 #[test]
-fn gtao_half_resolution_blur_preserves_uniform_ao_and_smooths_horizontally() {
-	let blur_x = asset!("gtao-blur-x.besl");
+fn ambient_occlusion_blur_preserves_uniform_ao_and_smooths_horizontally() {
+	let blur_x = asset!("ambient-occlusion-blur-x.besl");
 	let depth = [[0.5, 0.0, 0.0, 1.0]; 25];
 	let uniform_ao = [[0.37, 0.0, 0.0, 1.0]; 25];
 	let uniform_bent_normal = [[0.25, 0.75, 0.0, 1.0]; 25];
-	let uniform = run_gtao_blur_fixture(&blur_x, 5, 5, &depth, &uniform_ao, &uniform_bent_normal, [2, 2]);
+	let uniform = run_ambient_occlusion_blur_fixture(&blur_x, 5, 5, &depth, &uniform_ao, &uniform_bent_normal, [2, 2]);
 	assert_rgba_close(uniform.ao, [0.37, 0.0, 0.0, 1.0], 0.00001);
 	assert_rgba_close(uniform.bent_normal, [0.25, 0.75, 0.0, 1.0], 0.00001);
 
 	// Horizontal variation must be reduced before the final reconstruction stage, in the bent normal as in the occlusion.
 	let directional_ao: [[f32; 4]; 25] = std::array::from_fn(|index| [if index % 5 == 2 { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0]);
-	let horizontal = run_gtao_blur_fixture(&blur_x, 5, 5, &depth, &directional_ao, &directional_ao, [2, 2]);
+	let horizontal = run_ambient_occlusion_blur_fixture(&blur_x, 5, 5, &depth, &directional_ao, &directional_ao, [2, 2]);
 	assert!(
 		horizontal.ao[0] < 0.8 && horizontal.bent_normal[0] < 0.8,
 		"Expected X blur to mix neighboring columns, found {horizontal:?}"
@@ -2999,13 +3016,13 @@ fn backdrop_copies_light_and_linearizes_depth() {
 
 /// Verifies full-resolution reconstruction preserves uniform input and rejects AO across depth discontinuities.
 #[test]
-fn gtao_upscale_is_depth_aware_and_preserves_uniform_ao() {
-	let upscale = asset!("gtao-upscale.besl");
+fn ambient_occlusion_upscale_is_depth_aware_and_preserves_uniform_ao() {
+	let upscale = asset!("ambient-occlusion-upscale.besl");
 	let uniform_device_depth = vec![[0.5, 0.0, 0.0, 1.0]; 35];
 	let uniform_linear_depth = vec![[gtao_fixture_linear_depth(0.5), 0.0, 0.0, 1.0]; 12];
 	let uniform_ao = vec![[0.37, 0.0, 0.0, 1.0]; 12];
 	assert_rgba_close(
-		run_gtao_upscale_fixture(
+		run_ambient_occlusion_upscale_fixture(
 			&upscale,
 			[7, 5],
 			&uniform_device_depth,
@@ -3030,8 +3047,8 @@ fn gtao_upscale_is_depth_aware_and_preserves_uniform_ao() {
 		]
 	});
 	let ao: [[f32; 4]; 16] = std::array::from_fn(|index| [if index % 4 < 2 { 0.2 } else { 0.8 }, 0.0, 0.0, 1.0]);
-	let left = run_gtao_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [3, 3]);
-	let right = run_gtao_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [4, 3]);
+	let left = run_ambient_occlusion_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [3, 3]);
+	let right = run_ambient_occlusion_upscale_fixture(&upscale, full_extent, &device_depth, low_extent, &linear_depth, &ao, [4, 3]);
 	assert!(
 		left[0] < 0.3 && right[0] > 0.7,
 		"Expected reconstruction to preserve the AO edge, found left={left:?} and right={right:?}. The most likely cause is missing low-resolution depth rejection."
@@ -5943,3 +5960,396 @@ fn subsurface_with_a_zero_radius_keeps_the_pixel_light() {
 	fixture.diffuse[(8 * SUBSURFACE_FIXTURE_SIDE + 8) as usize] = [0.2, 0.4, 0.6];
 	assert_rgb_close(fixture.run(&program, [8, 8]), [0.1, 0.2, 0.3], 0.0001);
 }
+
+/// The side of the square images the CORTAO fixtures run over.
+const CORTAO_EXTENT: u32 = 64;
+
+/// The `CortaoFixture` struct holds the two production CORTAO programs and its two lookup tables as the trace reads
+/// them, so a test compiles and builds them once.
+struct CortaoFixture {
+	prepass: ExecutableProgram,
+	trace: ExecutableProgram,
+	occluders: Texture,
+	bent_normals: Texture,
+}
+
+impl CortaoFixture {
+	fn new() -> Self {
+		use super::render_pass::{bent_normal_lookup_table, occluder_lookup_table};
+
+		// The occluder table is 24 by 24 directions by 16 radii, slice after slice in rows.
+		let mut occluders = Texture::new_3d(24, 24, 16).expect("the occluder table");
+		for (index, blocked) in occluder_lookup_table().into_iter().enumerate() {
+			let index = index as u32;
+			occluders
+				.write_u32_3d([index % 24, index / 24 % 24, index / (24 * 24)], u32::from(blocked))
+				.expect("an occluder table texel");
+		}
+		// The bent normal table holds signed normalized bytes, which a read returns as -1 through 1.
+		let bent_normals: Vec<[f32; 4]> = bent_normal_lookup_table()
+			.chunks_exact(2)
+			.map(|texel| [f32::from(texel[0] as i8) / 127.0, f32::from(texel[1] as i8) / 127.0, 0.0, 1.0])
+			.collect();
+		Self {
+			prepass: asset!("cortao-prepass.besl"),
+			trace: asset!("cortao.besl"),
+			occluders,
+			bent_normals: texture_2d(256, 256, &bent_normals),
+		}
+	}
+
+	/// Packs `linear_depth`, a [`CORTAO_EXTENT`] square image of positive view depths with zero for the sky, with the
+	/// production prepass, and returns what the trace reads: the packed image with its levels, and the normals.
+	fn pack(&self, linear_depth: &[[f32; 4]], seed: u32) -> CortaoPacked {
+		let (levels, normals) = run_cortao_prepass(&self.prepass, [CORTAO_EXTENT; 2], linear_depth, seed);
+		let mut levels = levels.into_iter();
+		let mut packed = levels.next().expect("the packed image's first level");
+		for level in levels {
+			packed.add_mip(level);
+		}
+		CortaoPacked {
+			packed,
+			normals,
+			linear_depth: linear_depth.to_vec(),
+		}
+	}
+
+	/// Runs the production trace at `coordinate` of a packed image with the frame's random word `seed`, and reads what
+	/// it wrote there.
+	fn trace(
+		&mut self,
+		scene: &mut CortaoPacked,
+		coordinate: [u32; 2],
+		settings: super::render_pass::CortaoSettings,
+		seed: u32,
+	) -> AmbientOcclusionOutput {
+		let program = &self.trace;
+		let extent = [CORTAO_EXTENT; 2];
+		let mut parameters = cortao_parameters_buffer(program, extent, settings, seed);
+		let mut output = empty_image(CORTAO_EXTENT, CORTAO_EXTENT);
+		let mut bent_normal = empty_image(CORTAO_EXTENT, CORTAO_EXTENT);
+		let mut descriptors = DescriptorBindings::new();
+		descriptors.bind_buffer(slot(program, "parameters"), &mut parameters);
+		// The pass binds the packed image through a point sampler that reads zero past the screen's edges.
+		descriptors.bind_texture_with_sampler(
+			slot(program, "packed"),
+			&mut scene.packed,
+			besl::vm::Sampler::nearest_border(),
+		);
+		descriptors.bind_texture(slot(program, "normals"), &mut scene.normals);
+		descriptors.bind_texture(slot(program, "occluders"), &mut self.occluders);
+		descriptors.bind_texture(slot(program, "bent_normals"), &mut self.bent_normals);
+		descriptors.bind_image(slot(program, "ao_output"), &mut output);
+		descriptors.bind_image(slot(program, "bent_normal_output"), &mut bent_normal);
+		run_at(program, &mut descriptors, coordinate);
+		AmbientOcclusionOutput {
+			ao: rgba(&output, coordinate),
+			bent_normal: rgba(&bent_normal, coordinate),
+			view_vector: gtao_fixture_view_vector(
+				extent,
+				coordinate,
+				scene.linear_depth[(coordinate[1] * CORTAO_EXTENT + coordinate[0]) as usize][0],
+			),
+		}
+	}
+
+	/// Returns the visibility the trace finds at `coordinate`, averaged over `frames` random words, as temporal
+	/// antialiasing averages the frames of a jittered sink.
+	fn mean_visibility(
+		&mut self,
+		scene: &mut CortaoPacked,
+		coordinate: [u32; 2],
+		settings: super::render_pass::CortaoSettings,
+		frames: u32,
+	) -> f32 {
+		let total: f32 = (0..frames)
+			.map(|frame| {
+				self.trace(scene, coordinate, settings, frame.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B)
+					.ao[0]
+			})
+			.sum();
+		total / frames as f32
+	}
+}
+
+/// The `CortaoPacked` struct holds one depth image as the CORTAO prepass packed it, with the depths it came from.
+struct CortaoPacked {
+	packed: Texture,
+	normals: Texture,
+	linear_depth: Vec<[f32; 4]>,
+}
+
+/// Fills a CORTAO stage's constants as the pass uploads them for the fixture camera over a `width` by `height` image.
+fn cortao_parameters_buffer(
+	program: &ExecutableProgram,
+	[width, height]: [u32; 2],
+	settings: super::render_pass::CortaoSettings,
+	seed: u32,
+) -> Buffer {
+	use super::render_pass::cortao_shader_parameters;
+
+	let view = fixture_screen_view(width, height);
+	let host = cortao_shader_parameters(view, utils::Extent::rectangle(width, height), settings, seed);
+
+	let mut parameters = buffer(program, slot(program, "parameters"));
+	for (member, value) in [
+		("unproject", Value::Vec4F(host.unproject)),
+		("project", Value::Vec4F(host.project)),
+		("radius", Value::F32(host.radius)),
+		("max_radius_per_depth", Value::F32(host.max_radius_per_depth)),
+		("mip_bias", Value::F32(host.mip_bias)),
+		("normal_bias", Value::F32(host.normal_bias)),
+		("sample_count", Value::U32(host.sample_count)),
+		("random_seed", Value::U32(host.random_seed)),
+	] {
+		parameters.write(member, value).expect("a CORTAO constant");
+	}
+	for (index, entry) in host.samples.iter().flatten().enumerate() {
+		parameters
+			.write_indexed("samples", index, Value::Vec4F(*entry))
+			.expect("a CORTAO sample table entry");
+	}
+	parameters
+}
+
+/// Runs the production CORTAO prepass over every pixel of a `width` by `height` image of positive view depths, and
+/// returns the five levels of the packed image and the normals it wrote.
+fn run_cortao_prepass(
+	program: &ExecutableProgram,
+	[width, height]: [u32; 2],
+	linear_depth: &[[f32; 4]],
+	seed: u32,
+) -> (Vec<Texture>, Texture) {
+	let mut view = screen_view_buffer(program, slot(program, SCREEN_VIEW), width, height);
+	let mut parameters =
+		cortao_parameters_buffer(program, [width, height], super::render_pass::CortaoSettings::new(true), seed);
+	let mut depth_pyramid = texture_2d(width, height, linear_depth);
+	let mut levels: Vec<Texture> = (0..5)
+		.map(|level| empty_image((width >> level).max(1), (height >> level).max(1)))
+		.collect();
+	let mut normals = empty_image(width, height);
+	{
+		let mut descriptors = DescriptorBindings::new();
+		descriptors.bind_buffer(slot(program, SCREEN_VIEW), &mut view);
+		descriptors.bind_texture(slot(program, "depth_pyramid"), &mut depth_pyramid);
+		descriptors.bind_buffer(slot(program, "parameters"), &mut parameters);
+		for (level, image) in levels.iter_mut().enumerate() {
+			descriptors.bind_image(slot(program, &format!("level_{level}")), image);
+		}
+		descriptors.bind_image(slot(program, "normal_output"), &mut normals);
+		for y in 0..height {
+			for x in 0..width {
+				run_at(program, &mut descriptors, [x, y]);
+			}
+		}
+	}
+	(levels, normals)
+}
+
+/// Returns a [`CORTAO_EXTENT`] square depth image of a floor and a wall that meet at a right angle, seen from a camera
+/// two units from a point on the floor 0.15 units in front of the wall, which the image's center pixel shows.
+///
+/// The camera stands `elevation` degrees above the floor and 30 degrees to the side of the wall's normal. Whatever the
+/// elevation, the center pixel shows the same point of the same scene, so its true occlusion doesn't change.
+fn cortao_corner_depths(elevation: f32) -> Vec<[f32; 4]> {
+	const DISTANCE: f32 = 2.0;
+	const WALL: f32 = 0.15;
+	let cross = |a: [f32; 3], b: [f32; 3]| {
+		[
+			a[1] * b[2] - a[2] * b[1],
+			a[2] * b[0] - a[0] * b[2],
+			a[0] * b[1] - a[1] * b[0],
+		]
+	};
+	let normalize = |v: [f32; 3]| {
+		let length = v.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
+		v.map(|axis| axis / length)
+	};
+	// In the scene's own space the floor is the plane y = 0 where x <= WALL, the wall the plane x = WALL where y >= 0,
+	// and the point the camera looks at is the origin.
+	let (elevation, azimuth) = (elevation.to_radians(), 30.0f32.to_radians());
+	let to_camera = [
+		-elevation.cos() * azimuth.cos(),
+		elevation.sin(),
+		-elevation.cos() * azimuth.sin(),
+	];
+	let camera = to_camera.map(|axis| axis * DISTANCE);
+	let forward = to_camera.map(|axis| -axis);
+	let right = normalize(cross([0.0, 1.0, 0.0], forward));
+	let up = cross(forward, right);
+
+	let [mul_x, mul_y, add_x, add_y] = fixture_pixel_to_ray(CORTAO_EXTENT, CORTAO_EXTENT);
+	(0..CORTAO_EXTENT * CORTAO_EXTENT)
+		.map(|index| {
+			let ray_x = (index % CORTAO_EXTENT) as f32 * mul_x + add_x;
+			let ray_y = (index / CORTAO_EXTENT) as f32 * mul_y + add_y;
+			// The ray advances one unit along the view axis per unit of its parameter, which is then the view depth.
+			let direction: [f32; 3] = std::array::from_fn(|axis| ray_x * right[axis] + ray_y * up[axis] + forward[axis]);
+			let at = |depth: f32| -> [f32; 3] { std::array::from_fn(|axis| camera[axis] + depth * direction[axis]) };
+			let floor = Some(-camera[1] / direction[1]).filter(|depth| *depth > 0.0 && at(*depth)[0] <= WALL);
+			let wall = Some((WALL - camera[0]) / direction[0]).filter(|depth| *depth > 0.0 && at(*depth)[1] >= 0.0);
+			let depth = match (floor, wall) {
+				(Some(floor), Some(wall)) => floor.min(wall),
+				(floor, wall) => floor.or(wall).unwrap_or(0.0),
+			};
+			[depth, 0.0, 0.0, 1.0]
+		})
+		.collect()
+}
+
+/// Verifies the sky stays fully open with the view vector as its bent normal, and that a plane facing the camera
+/// doesn't occlude itself: its samples lie on its own surface, outside the hemisphere above it.
+#[test]
+fn cortao_leaves_the_sky_and_an_open_plane_fully_open() {
+	let mut fixture = CortaoFixture::new();
+	let settings = super::render_pass::CortaoSettings::new(true);
+
+	let mut sky = fixture.pack(&vec![[0.0, 0.0, 0.0, 1.0]; (CORTAO_EXTENT * CORTAO_EXTENT) as usize], 7);
+	let background = fixture.trace(&mut sky, [32, 32], settings, 7);
+	assert_rgba_close(background.ao, [1.0, 1.0, 1.0, 1.0], 0.00001);
+	assert_rgba_close(background.bent_normal, [0.5, 0.5, 0.0, 0.0], 0.00001);
+
+	let mut plane = fixture.pack(&gtao_wall_depths(64), 7);
+	let open = fixture.trace(&mut plane, [32, 32], settings, 7);
+	let open_bent_normal = open.decoded_bent_normal();
+	assert!(
+		open.ao[0] > 0.999,
+		"Expected an open plane to see its whole hemisphere, found {open:?}. The most likely cause is a sample on the pixel's own surface that passes the hemisphere test."
+	);
+	// The fixture's view space looks down positive z, so a plane facing the camera has the normal (0, 0, -1). With no
+	// ray blocked, the bent normal is the mean of the sixteen rays, a few hundredths off the normal.
+	assert!(
+		open_bent_normal[0].abs() < 0.07 && open_bent_normal[1].abs() < 0.07 && open_bent_normal[2] < -0.99,
+		"Expected an open plane's bent normal to be its normal, found {open_bent_normal:?}."
+	);
+}
+
+/// Verifies a wall beside a plane occludes it and bends its normal away from the wall.
+#[test]
+fn cortao_occludes_a_plane_beside_a_wall_and_bends_its_normal_away() {
+	let mut fixture = CortaoFixture::new();
+	let settings = super::render_pass::CortaoSettings {
+		samples: 16,
+		..super::render_pass::CortaoSettings::new(true)
+	};
+
+	// The wall stands to the right, toward positive screen and view x, four pixels from the pixel read.
+	let mut walled = fixture.pack(&gtao_wall_depths(36), 7);
+	let visibility = fixture.mean_visibility(&mut walled, [32, 32], settings, 8);
+	assert!(
+		(0.3..0.95).contains(&visibility),
+		"Expected the wall to occlude part of the plane's hemisphere, found a visibility of {visibility}."
+	);
+	let leans: Vec<[f32; 3]> = (0..8)
+		.map(|frame| fixture.trace(&mut walled, [32, 32], settings, frame * 977 + 13).decoded_bent_normal())
+		.collect();
+	let mean_x = leans.iter().map(|normal| normal[0]).sum::<f32>() / leans.len() as f32;
+	assert!(
+		mean_x < -0.05,
+		"Expected the bent normal to lean left, away from the wall, found {leans:?}. The most likely cause is a mirrored axis between CORTAO's view space and the engine's."
+	);
+}
+
+/// Verifies the property CORTAO claims over horizon searches: a point in a corner gets the occlusion its geometry
+/// has, whether the camera looks down on it or along the floor, because the rays spread around the surface normal, not
+/// the view vector.
+#[test]
+fn cortao_gives_a_corner_the_same_occlusion_from_two_view_angles() {
+	let mut fixture = CortaoFixture::new();
+	let settings = super::render_pass::CortaoSettings {
+		radius: 0.4,
+		samples: 16,
+		..super::render_pass::CortaoSettings::new(true)
+	};
+	let center = [CORTAO_EXTENT / 2, CORTAO_EXTENT / 2];
+
+	let mut from_above = fixture.pack(&cortao_corner_depths(60.0), 7);
+	let mut from_the_side = fixture.pack(&cortao_corner_depths(30.0), 7);
+	let above = fixture.mean_visibility(&mut from_above, center, settings, 12);
+	let side = fixture.mean_visibility(&mut from_the_side, center, settings, 12);
+
+	// The wall blocks the rays that reach it within the search radius: those whose component toward the wall is at
+	// least 0.15 / 0.4. Cosine-weighted rays are uniform over the unit disk, where that is a segment of area
+	// acos(0.375) - 0.375 sqrt(1 - 0.375²), 0.267 of the disk.
+	let reference = 1.0 - (0.375f32.acos() - 0.375 * (1.0 - 0.375f32 * 0.375).sqrt()) / std::f32::consts::PI;
+	assert!(
+		(above - reference).abs() < 0.08 && (side - reference).abs() < 0.08,
+		"Expected the visibility a ray-traced corner has, {reference}, found {above} from above and {side} from the side."
+	);
+	assert!(
+		(above - side).abs() < 0.1,
+		"Expected one occlusion from both cameras, found {above} from above and {side} from the side. The most likely cause is an occluder size or direction that depends on the view."
+	);
+}
+
+/// Verifies fewer samples change the noise, not the level: a corner's occlusion at 4 samples matches its occlusion at
+/// 16 once frames average.
+#[test]
+fn cortao_keeps_its_occlusion_level_across_sample_counts() {
+	let mut fixture = CortaoFixture::new();
+	let center = [CORTAO_EXTENT / 2, CORTAO_EXTENT / 2];
+	let mut corner = fixture.pack(&cortao_corner_depths(60.0), 7);
+
+	let [few, many] = [4, 16].map(|samples| {
+		let settings = super::render_pass::CortaoSettings {
+			radius: 0.4,
+			samples,
+			..super::render_pass::CortaoSettings::new(true)
+		};
+		fixture.mean_visibility(&mut corner, center, settings, 24)
+	});
+
+	assert!(
+		(few - many).abs() < 0.1,
+		"Expected the same occlusion level at 4 and 16 samples, found {few} and {many}. The most likely cause is a sample weight that doesn't scale occluders with the area each sample stands for."
+	);
+}
+
+/// Verifies the packed image holds each pixel's depth to one part in eight thousand, and that every texel of a coarser
+/// level is one of the four texels under it, so a coarse read returns a real surface instead of a blend of two.
+#[test]
+fn cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level() {
+	const EXTENT: u32 = 16;
+	let program = asset!("cortao-prepass.besl");
+	// A plane tilted both ways, so every texel holds another depth.
+	let linear_depth: Vec<[f32; 4]> = (0..EXTENT * EXTENT)
+		.map(|index| [2.0 + 0.01 * (index % EXTENT) as f32 + 0.013 * (index / EXTENT) as f32, 0.0, 0.0, 1.0])
+		.collect();
+	let texel = |level: &Texture, x: u32, y: u32| match level.fetch_u32([x, y]).expect("a packed texel") {
+		Value::U32(packed) => packed,
+		value => panic!("Unexpected packed texel: {value:?}."),
+	};
+
+	let (levels, _) = run_cortao_prepass(&program, [EXTENT, EXTENT], &linear_depth, 0x1234_5678);
+
+	for y in 0..EXTENT {
+		for x in 0..EXTENT {
+			let depth = linear_depth[(y * EXTENT + x) as usize][0];
+			let unpacked = f32::from_bits(texel(&levels[0], x, y));
+			assert!((unpacked - depth).abs() < depth / 8000.0, "({x}, {y}) holds {unpacked} for {depth}");
+		}
+	}
+	for (level, pair) in levels.windows(2).enumerate() {
+		let side = EXTENT >> (level + 1);
+		for y in 0..side {
+			for x in 0..side {
+				let kept = texel(&pair[1], x, y);
+				let block = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| texel(&pair[0], x * 2 + dx, y * 2 + dy));
+				assert!(
+					kept != 0 && block.contains(&kept),
+					"level {} texel ({x}, {y}) holds {kept:#x}, which isn't one of {block:x?}",
+					level + 1
+				);
+			}
+		}
+	}
+
+	// Another frame's random word keeps other texels, so over frames a coarse texel stands for its whole block.
+	let (other_levels, _) = run_cortao_prepass(&program, [EXTENT, EXTENT], &linear_depth, 0x8765_4321);
+	let side = EXTENT / 2;
+	let changed = (0..side * side)
+		.filter(|index| texel(&levels[1], index % side, index / side) != texel(&other_levels[1], index % side, index / side))
+		.count();
+	assert!(changed > 0, "Expected another random word to keep other texels in the first coarser level.");
+}
+

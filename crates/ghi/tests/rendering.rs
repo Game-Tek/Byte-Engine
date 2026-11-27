@@ -193,6 +193,7 @@ scenarios! {
 	transfer_previous_frame_textures => run(resources::previous_frame_transfers);
 	render_with_multiframe_resources => run(resources::multiframe_resources);
 	round_trip_texture3d_lut => run(resources::texture3d_lut_round_trip);
+	round_trip_unsigned_volume => run(resources::unsigned_volume_round_trip);
 	update_texture_regions => run(resources::texture_region_uploads);
 	exported_image_keeps_contents_and_mips => run_on(validated(), resources::exported_image_keeps_contents_and_mips);
 	imported_buffer_receives_copies => run_on(validated(), resources::imported_buffer_receives_copies);

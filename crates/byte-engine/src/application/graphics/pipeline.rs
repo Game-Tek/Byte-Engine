@@ -117,14 +117,18 @@ pub fn setup_pbr_visibility_shading_render_pipeline(application: &mut GraphicsAp
 			.scope(rendering::pipelines::visibility::RENDER_PARAMETERS),
 	);
 	let [
+		ambient_occlusion_configuration,
 		gtao_configuration,
+		cortao_configuration,
 		gi_configuration,
 		surfel_gi_configuration,
 		probe_gi_configuration,
 		contact_shadow_configuration,
 		lod_configuration,
 	] = [
+		"render.ambient-occlusion.",
 		"render.gtao.",
+		"render.cortao.",
 		"render.gi.",
 		"render.surfel-gi.",
 		"render.probe-gi.",
@@ -165,7 +169,9 @@ pub fn setup_pbr_visibility_shading_render_pipeline(application: &mut GraphicsAp
 		geometry,
 		visibility_loader,
 		pipeline_manager,
+		ambient_occlusion_configuration,
 		gtao_configuration,
+		cortao_configuration,
 		gi_configuration,
 		surfel_gi_configuration,
 		probe_gi_configuration,

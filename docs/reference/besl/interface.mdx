@@ -470,6 +470,7 @@ binds only an image. BESL supports these resource types:
 | `Texture2D` | Combined 2D texture and sampler | Sample one two-dimensional texture. |
 | `Texture2DArray` | Combined 2D-array texture and sampler | Sample layers from one two-dimensional texture array. |
 | `Texture3D` | Combined 3D texture and sampler | Sample a three-dimensional texture. |
+| `Texture2D<FORMAT>`, `Texture3D<FORMAT>` | Combined [integer texture](#integer-textures) and sampler | Read unsigned integer texels by normalized coordinate. `FORMAT` is `r8ui`, `r16ui`, or `r32ui`. |
 | `TextureCube` | Combined cube texture and sampler | Sample one cube texture. |
 | `TextureCubeArray` | Combined cube-array texture and sampler | Sample cube textures from an array. |
 | `StorageImage` | Storage image | Load or store an image whose format remains backend-defined. |
@@ -626,7 +627,7 @@ occlusion_pyramid: descriptor<{ type: Texture2D, binding: 1, access: read, sampl
 ```
 
 - Only `Texture2D`, `Texture2DArray`, `Texture3D`, `TextureCube`, and
-  `TextureCubeArray` descriptors take a `sampler`.
+  `TextureCubeArray` descriptors take a `sampler`, with or without a format.
 - Declare a sampler before the descriptors that name it. Its name is unique
   across a shader and its layers, like every other declaration.
 - A sampler isn't a binding. It takes no `binding` number, and several
@@ -649,6 +650,34 @@ A sampler whose `reduction` is `min` or `max` has more rules:
 - `downsample_min` reads only a texture whose sampler is `min`, and
   `downsample_max` only one whose sampler is `max`.
 - A function can't take its texture as an argument.
+
+### Integer textures
+
+A `Texture2D` or `Texture3D` descriptor with a format holds unsigned integer
+texels in one channel:
+
+```rust
+ray_masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
+ray_masks: descriptor<{ type: Texture3D<r16ui>, binding: 2, access: read, sampler: ray_masks_texels }>;
+packed_depth: descriptor<{ type: Texture2D<r32ui>, binding: 3, access: read }>;
+```
+
+| Format | Texel | Image format to bind |
+| --- | --- | --- |
+| `r8ui` | 8-bit unsigned integer | `U8` |
+| `r16ui` | 16-bit unsigned integer | `U16` |
+| `r32ui` | 32-bit unsigned integer | `U32` |
+
+- Only `Texture2D` and `Texture3D` descriptors take a format, and only these
+  three formats. A descriptor without a format holds floating-point texels.
+- Read an integer texture with `texture_lod`, `fetch`, or `gather`. Each returns
+  a `vec4u` with the texel in `x`. See
+  [Texture operations](/docs/reference/besl/intrinsics#texture-operations).
+- Integer texels aren't filtered. A sampler named by an integer texture takes
+  `filter: nearest`, `mip_filter: nearest`, and `reduction: average`. A sampler
+  bound at run time takes the same filters.
+- A coordinate outside `[0, 1]` follows the sampler's `address`. A sampler bound
+  at run time with border addressing returns `0` there.
 
 ## Standalone stage metadata
 

@@ -118,17 +118,18 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 					iterator.next();
 					let format = iterator.next_identifier().map_err(|_| {
 						syntax_error(format!(
-							"Expected a storage image format in descriptor {name}. The most likely cause is that the StorageImage format argument is missing."
+							"Expected a texel format in descriptor {name}. The most likely cause is that the format argument between `<` and `>` is missing. Write a format, such as `StorageImage<r32f>` or `Texture2D<r32ui>`."
 						))
 					})?;
 					iterator.next_str(">").map_err(|_| {
 						syntax_error(format!(
-							"Expected > after storage image format in descriptor {name}. The most likely cause is that the resource type arguments are malformed."
+							"Expected > after the texel format in descriptor {name}. The most likely cause is that the resource type arguments are malformed. Close the format with `>`."
 						))
 					})?;
-					if !matches!(resource_type, "StorageImage" | "StorageImageArray") {
+					// Which formats a texture takes is the lexer's to check; see `resolve_descriptor_type`.
+					if !matches!(resource_type, "StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D") {
 						return Err(syntax_error(format!(
-							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a storage image format was attached to a resource that isn't a StorageImage or StorageImageArray."
+							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a texel format was attached to a resource that isn't a StorageImage, StorageImageArray, Texture2D, or Texture3D. Remove the format."
 						)));
 					}
 					Some(format)

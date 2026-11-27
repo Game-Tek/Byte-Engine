@@ -355,6 +355,23 @@ mod tests {
 				&["float4[3]"],
 			),
 			(
+				// An integer texture is a texture of unsigned texels, whose `sample`, `gather`, and `read` return
+				// unsigned vectors.
+				"integer-textures",
+				INTEGER_TEXTURES,
+				&[
+					"texture2d<uint>",
+					"texture3d<uint>",
+					".sample(",
+					".gather(",
+					".read(",
+					"popcount(mask)",
+					"as_type<uint>(depth)",
+					"as_type<float>(",
+				],
+				&[],
+			),
+			(
 				// The helper reports no bit for zero, like the BESL contract.
 				"find-lsb",
 				r#"
@@ -948,6 +965,7 @@ mod tests {
 			textures_name,
 			besl::BindingTypes::CombinedImageSampler {
 				format: String::new(),
+				texels: None,
 				sampler: None,
 			},
 			0,

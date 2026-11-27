@@ -335,14 +335,16 @@ mod tests {
 	}
 
 	#[test]
-	fn descriptor_rejects_formats_on_non_storage_image_resources() {
+	fn descriptor_rejects_formats_on_resources_that_take_none() {
+		// A storage image takes any format, and a 2D or 3D texture an integer one, which the lexer checks.
 		for source in [
-			"texture: descriptor<{ type: Texture2D<rgba16f>, binding: 0, access: read }>;",
+			"texture: descriptor<{ type: TextureCube<r32ui>, binding: 0, access: read }>;",
+			"texture: descriptor<{ type: Texture2DArray<r32ui>, binding: 0, access: read }>;",
 			"data: descriptor<{ type: Data<rgba16f>, binding: 0, access: read }>;",
 		] {
 			assert!(
 				parse(&tokenize(source)).is_err(),
-				"non-storage image descriptor format should be rejected: {source}"
+				"a format on a resource that takes none should be rejected: {source}"
 			);
 		}
 	}

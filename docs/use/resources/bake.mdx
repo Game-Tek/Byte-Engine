@@ -120,7 +120,7 @@ its code and skips its pipelines:
 
 | Feature | Code left out | Pipelines skipped |
 | --- | --- | --- |
-| `render.gtao.enabled` | GTAO occlusion in material shaders | `gtao`, `gtao-blur-x`, `gtao-upscale` |
+| `render.gtao.enabled` | Nothing in material shaders while CORTAO stays built in; otherwise their ambient occlusion | `gtao`, and `ambient-occlusion-blur-x` and `ambient-occlusion-upscale` unless CORTAO is built in |
 | `render.ssgi.enabled` | SSGI lighting and its diffuse light output in material shaders | `ssgi-trace`, `ssgi-temporal` |
 | `render.contact-shadows.enabled` | The contact-shadow filter in `sun-visibility.besl` | `contact-shadows` |
 
@@ -131,7 +131,15 @@ must cast shadows, up to 4, and bake again.
 
 The application reads the same file at startup and doesn't create the left-out
 passes. Turning a left-out feature on at runtime, or selecting a left-out
-`render.gi.technique`, logs a warning instead.
+`render.gi.technique` or `render.ambient-occlusion.technique`, logs a warning
+instead.
+
+CORTAO, the second ambient occlusion technique, works the other way around:
+BELD leaves it out unless `config.json` sets `render.cortao.enabled` to
+`true`. With it in, BELD bakes the `cortao-prepass` and `cortao` pipelines,
+and `render.ambient-occlusion.technique` can select `cortao`. See
+[ambient occlusion](/docs/reference/rendering#ambient-occlusion) for what each
+technique computes.
 
 Ray-traced surfel global illumination works the other way around: BELD leaves
 it out unless `config.json` sets `render.surfel-gi.enabled` to `true`. With it

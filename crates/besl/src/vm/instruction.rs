@@ -310,11 +310,9 @@ pub(super) enum TextureInstruction {
 		slot: ResourceSlot,
 		coord: usize,
 		layer: Option<usize>,
-	},
-	FetchTextureU32 {
-		register: usize,
-		slot: ResourceSlot,
-		coord: usize,
+		/// Whether the descriptor is an integer texture, whose reads give a `vec4u` with the texel in `x`. Every
+		/// texture instruction with this member reads it the same way.
+		unsigned: bool,
 	},
 	/// Reads the first channel of the four texels around a normalized UV in mip zero, in GPU gather order.
 	GatherTexture {
@@ -322,6 +320,7 @@ pub(super) enum TextureInstruction {
 		slot: ResourceSlot,
 		uv: usize,
 		layer: Option<usize>,
+		unsigned: bool,
 	},
 	SampleTexture {
 		register: usize,
@@ -332,11 +331,13 @@ pub(super) enum TextureInstruction {
 		/// The sampler the shader fixes, through a `sampler` declaration or a downsample intrinsic, which replaces the
 		/// bound one. `None` reads through the bound sampler.
 		sampler: Option<Sampler>,
+		unsigned: bool,
 	},
 	SampleTexture3D {
 		register: usize,
 		slot: ResourceSlot,
 		uvw: usize,
+		unsigned: bool,
 	},
 	TextureSize {
 		register: usize,
@@ -608,6 +609,12 @@ pub(super) enum ScalarUnaryOperator {
 	Fwidth,
 	/// The index of the lowest set bit of a `u32`, or `u32::MAX` when no bit is set.
 	FindLsb,
+	/// The number of set bits of a `u32`.
+	BitCount,
+	/// The bits of an `f32`, unchanged, as a `u32`.
+	FloatBitsToUint,
+	/// The `f32` whose bits are a `u32`'s, unchanged.
+	UintBitsToFloat,
 	/// `-value`. Integers wrap, so negating an unsigned value gives its two's complement.
 	Negate,
 	/// `!value` of a `bool`.

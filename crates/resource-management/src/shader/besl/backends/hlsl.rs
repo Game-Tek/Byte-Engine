@@ -363,6 +363,22 @@ mod tests {
 			// `firstbitlow` returns `0xffffffff` for zero, like the BESL contract and the other backends.
 			("find-lsb", FIND_LSB, &["firstbitlow(bits)"], &[]),
 			(
+				// An integer texture reads as unsigned vectors, through the same methods a float texture takes.
+				"integer-textures",
+				INTEGER_TEXTURES,
+				&[
+					"Texture2D<uint4>",
+					"Texture3D<uint4>",
+					".SampleLevel(",
+					".Gather(",
+					".Load(",
+					"countbits(mask)",
+					"asuint(depth)",
+					"asfloat(",
+				],
+				&[],
+			),
+			(
 				// A plain HLSL global would become a constant-buffer uniform.
 				"const-array",
 				CONST_ARRAY,

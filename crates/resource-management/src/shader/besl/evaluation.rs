@@ -483,6 +483,7 @@ mod tests {
 			name,
 			besl::BindingTypes::CombinedImageSampler {
 				format: String::new(),
+				texels: None,
 				sampler: None,
 			},
 			slot,

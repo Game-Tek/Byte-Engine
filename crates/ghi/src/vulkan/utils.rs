@@ -90,6 +90,15 @@ pub(super) fn mipmap_mode(mode: crate::FilteringModes) -> vk::SamplerMipmapMode 
 	}
 }
 
+/// Returns the color a sampler of `mode` reads outside the image. Vulkan types the border, so a sampler of integer
+/// texels takes an integer border; reading an integer image through a float border is undefined.
+pub(super) fn border_color(mode: crate::SamplerAddressingModes) -> vk::BorderColor {
+	match mode {
+		crate::SamplerAddressingModes::Border { integer: true } => vk::BorderColor::INT_TRANSPARENT_BLACK,
+		_ => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+	}
+}
+
 pub(super) fn address_mode(mode: crate::SamplerAddressingModes) -> vk::SamplerAddressMode {
 	match mode {
 		crate::SamplerAddressingModes::Repeat => vk::SamplerAddressMode::REPEAT,
@@ -200,6 +209,8 @@ pub(super) fn to_format(format: crate::Formats) -> vk::Format {
 		crate::Formats::R16SNORM => vk::Format::R16_SNORM,
 		crate::Formats::R32F => vk::Format::R32_SFLOAT,
 		crate::Formats::R32UNORM | crate::Formats::U32 => vk::Format::R32_UINT,
+		crate::Formats::U16 => vk::Format::R16_UINT,
+		crate::Formats::U8 => vk::Format::R8_UINT,
 		crate::Formats::R32SNORM => vk::Format::R32_SINT,
 		crate::Formats::RG8UNORM => vk::Format::R8G8_UNORM,
 		crate::Formats::RG8SNORM => vk::Format::R8G8_SNORM,

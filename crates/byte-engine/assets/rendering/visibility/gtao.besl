@@ -9,6 +9,7 @@
 
 use ::byte_engine::rendering::visibility::layouts::screen_view::*;
 use ::byte_engine::rendering::visibility::layouts::half_resolution_view::*;
+use ::byte_engine::rendering::visibility::layouts::bent_normal::*;
 use ::byte_engine::rendering::visibility::layouts::gtao::*;
 
 NormalDelta: struct {
@@ -448,14 +449,7 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	// A radius too small to resolve fades the bent normal back to the normal along with the occlusion.
 	let unit_bent_normal: vec3f = bent_normal * inversesqrt(max(dot(bent_normal, bent_normal), 0.000000000001));
 	let faded_bent_normal: vec3f = normalize(mix(normal, unit_bent_normal, radius.fade));
-	// Every slice's visible arc holds the view vector, so the bent normal lies in the hemisphere around it, and its
-	// two components across the view vector hold all of it. The frame is the one material evaluation rebuilds:
-	// t = normalize(up × V) and b = V × t, with the view's up axis.
-	let frame_t: vec3f = normalize(cross(vec3f(0.0, 1.0, 0.0), view_vector));
-	let frame_b: vec3f = cross(view_vector, frame_t);
-	write(
-		gtao_set.bent_normal_output,
-		pixel,
-		vec4f(dot(faded_bent_normal, frame_t) * 0.5 + 0.5, dot(faded_bent_normal, frame_b) * 0.5 + 0.5, 0.0, 1.0)
-	);
+	// Every slice's visible arc holds the view vector, so the bent normal lies in the hemisphere around it, and the
+	// two components it is stored as hold all of it.
+	write(gtao_set.bent_normal_output, pixel, encode_bent_normal(faded_bent_normal, view_vector));
 }

@@ -1,25 +1,37 @@
 ---
 title: Ambient occlusion
-description: Understand how GTAO finds horizons, integrates visibility and the bent normal, and feeds specular occlusion before you change its passes or their tuning.
+description: Understand how GTAO and CORTAO evaluate visibility and the bent normal, what they share, and how the result feeds specular occlusion before you change their passes or tuning.
 icon: CircleDashed
 ---
 
-Read this page before you change GTAO's evaluate, blur, or upscale shaders, or
-how material evaluation occludes reflections. What an application can rely on
+Read this page before you change an ambient occlusion technique's shaders, the
+denoise they share, or how material evaluation occludes reflections. What an application can rely on
 is specified under
 [ambient occlusion](/docs/reference/rendering#ambient-occlusion) and
 [reflections](/docs/reference/rendering#reflections) in the rendering
 reference.
 
-## Three passes at half resolution
+## Two techniques, one denoise
 
-GTAO runs in three compute passes before material evaluation:
+One technique evaluates each frame, GTAO or CORTAO, as
+`render.ambient-occlusion.technique` picks among those the project builds in.
+Both write the same two half-size images, and the same two passes then filter
+them, before material evaluation:
 
 | Pass | Shader | Writes |
 | --- | --- | --- |
-| Evaluate | `gtao.besl` | `GTAO Raw` (visibility, R8) and `GTAO Bent Normal` (RG8), half size |
-| Denoise | `gtao-blur-x.besl` | `GTAO Blur` and `GTAO Bent Normal Blur`, half size |
-| Upscale | `gtao-upscale.besl` | `Ambient Occlusion`, full size |
+| Evaluate, GTAO | `gtao.besl` | `Ambient Occlusion Raw` (visibility, R8) and `Bent Normal Raw` (RG8), half size |
+| Evaluate, CORTAO | `cortao-prepass.besl`, then `cortao.besl` | The same two images |
+| Denoise | `ambient-occlusion-blur-x.besl` | `Ambient Occlusion Blur` and `Bent Normal`, half size |
+| Upscale | `ambient-occlusion-upscale.besl` | `Ambient Occlusion`, full size |
+
+A change must keep that seam: a technique owns only its evaluation, in
+`render_pass/gtao.rs` or `render_pass/cortao.rs`, and
+`render_pass/ambient_occlusion.rs` owns the images, the technique choice, and
+the denoise. Material evaluation reads one result behind one flag, the
+`ambient_occlusion` member of its push constant, and never asks which
+technique ran. That member is also the name the bake strips material code by,
+so it stays while either technique is built in.
 
 Material evaluation reads the full-size visibility texel by texel, and the
 half-size bent normal with bilinear filtering. The bent normal feeds only
@@ -27,8 +39,8 @@ specular occlusion, a smooth term, so it skips the depth-aware upscale.
 
 ## Two channels for the bent normal
 
-Every slice's visible arc holds the view vector `V`, because the camera sees
-the pixel, so the bent normal lies in the hemisphere around `V`. Its two
+Every GTAO slice's visible arc holds the view vector `V`, because the camera
+sees the pixel, so its bent normal lies in the hemisphere around `V`. Its two
 components across `V`, in the frame `t = normalize(up × V)` and `b = V × t`,
 hold all of it: material evaluation rebuilds the same frame in world space from
 the view's up axis and its own `V`, and the third component as
@@ -36,9 +48,16 @@ the view's up axis and its own `V`, and the third component as
 averages and the bilinear read stay valid, which an octahedral map's seams
 wouldn't allow. RG8 keeps it to about half a degree near `V`, coarser toward
 the horizon, finer than the cone-cone fit can show. A pixel with no
-reconstructed normal stores zero, the view vector.
+reconstructed normal stores zero, the view vector. Both techniques store it
+through `encode_bent_normal` in `layouts/bent_normal.besl`; change the
+encoding there and in material evaluation's read, nowhere else.
 
-## Horizons, not maximum cosines
+CORTAO's bent normal lies in the hemisphere around the surface normal instead,
+so at a grazing surface it can lean away from the camera. The two channels
+can't hold that part: such a bent normal reads back mirrored onto the camera's
+side. The cone-cone fit is wide there, so nothing was done about it.
+
+## GTAO finds horizons, not maximum cosines
 
 The evaluation follows Jimenez and others' "Practical Realtime Strategies for
 Accurate Indirect Occlusion" (2016), with the falloff, arc cosine, and bent
@@ -67,9 +86,9 @@ of the published method: it predates the horizon integral, where it offset the
 old estimator's elevation, and keeps flat surfaces open despite the depth
 error of the pyramid's conservative coarse mips.
 
-## Keep the tuned sample loop
+## Keep GTAO's tuned sample loop
 
-The evaluation's sample loop is tuned for occupancy and memory latency. A
+GTAO's sample loop is tuned for occupancy and memory latency. A
 change to the occlusion math must keep:
 
 - The rolled slice and sample loops. Unrolling the sample set raises the
@@ -95,6 +114,120 @@ The denoise shares its occlusion and depth tiles in workgroup memory. The bent
 normal takes the occlusion's weights but reads its taps from the image, since a
 shared tile of two-channel texels would double the workgroup memory.
 
+## CORTAO traces rays against circular occluders
+
+CORTAO is a port of Daniel Isheden's reference implementation, version 1.0.3,
+with its formulas, formats, and constants; `THIRD_PARTY_NOTICES.md` holds its
+license. The prepass packs each pixel's linear depth and normal into one
+32-bit unsigned texel, the normal in the 10 low bits of the depth's bit
+pattern, and writes four coarser levels in the same dispatch: each keeps one
+texel of every 2 × 2 block, picked by the frame's random word, so no thread
+waits for another. The trace takes a few samples of that image on a spiral
+around each pixel, turns each one inside the search sphere into a circular
+occluder, and reads the set of rays the occluder blocks from a 24 × 24 × 16
+table of 16-bit masks. The bits left clear are the visibility, and a
+65,536-entry table gives their mean direction. `occluder_lookup_table` builds
+the mask table at startup, and its output matched the reference's
+`24x24x16x16_R16_UINT.bin` in all 9,216 texels (2026-11-26).
+
+Both shaders work in CORTAO's own view space, whose z axis points at the
+camera, and flip z where they read or write the engine's. Keep the flip at
+those edges: the math between them is dot products, lengths, and sphere maps,
+which a mirrored space leaves alone, but the bent normal's frame is built from
+cross products and must be built in the engine's space.
+
+The integer textures are why BESL reads unsigned texels by normalized
+coordinate; see [integer textures](/docs/reference/besl/interface#integer-textures).
+
+### Where the port departs from the reference
+
+Each of these is this engine's choice, not the published method:
+
+- **Half size and the shared denoise.** The reference evaluates at full size
+  and leaves a sparse filter's output for temporal antialiasing to finish. Here
+  CORTAO evaluates at half size and feeds the bilateral blur and depth-aware
+  upscale that GTAO feeds, so a project changes technique without changing
+  anything after it.
+- **Normals from depth.** The engine draws no normal buffer, so the prepass
+  rebuilds each normal from the min depth pyramid with `axis_tangent` and
+  `tangent_normal`, and stores it twice: packed, for samples, and at full
+  precision, for the pixel's own hemisphere.
+- **The pyramid as depth source.** The prepass reads the min depth pyramid's
+  first level, which keeps the nearest depth of each 2 × 2 block, where the
+  reference linearizes one depth pixel.
+- **A rolled sample loop.** The reference unrolls the loop for a sample count
+  fixed at compile time, which folds each sample's trigonometry into
+  constants. BESL has no permutations, so the CPU builds the same per-sample
+  constants for the runtime `render.cortao.samples` and the trace reads them
+  from its parameters. If you measure the loop as the bottleneck, the
+  reference's answer is one shader for each count over a shared module.
+- **No 3 × 3 matrices.** BESL has none, so the trace carries their columns as
+  vectors.
+
+The trace keeps the reference's per-pixel hash. The engine's blue noise in its
+place left the same grain after the denoise, 0.036 against 0.039 of full scale
+at 8 samples, because the set of rays a pixel finds blocked doesn't vary
+smoothly with the random values.
+
+### What to expect from it
+
+Measured in the gallery sandbox at 1600 × 900 on an M4, on the face of the
+counter, which stands between an overhang and the floor:
+
+| Technique | Mean visibility | Grain after the denoise | Evaluation stages |
+| --- | --- | --- | --- |
+| GTAO, 6 rays of 4 samples | 0.995 | 0.001 | 0.58 ms |
+| CORTAO, 8 samples | 0.644 | 0.039 | 0.10 + 0.25 ms |
+| CORTAO, 16 samples | 0.634 | 0.026 | 0.10 + 0.42 ms |
+| CORTAO, 32 samples | 0.664 | 0.016 | 0.10 + 0.75 ms |
+
+The grain is the standard deviation of each pixel from the mean of the 9 × 9
+pixels around it. The stage times are each stage's own GPU metric; the stages
+overlap on the GPU, so read them as an order of magnitude. The whole
+`screen-space` block read 4.5 to 5.2 ms for every row, within its own spread
+from round to round.
+
+- CORTAO holds its level across sample counts, as the reference claims.
+- GTAO finds almost nothing on that face, because it never searches past 32
+  half-size pixels. CORTAO searches up to a fifth of the screen's height, so
+  the same `radius` shades a far larger area. Compare the two at a radius that
+  suits each, not at the same number.
+- CORTAO's result is grainy on a sink that no temporal pass averages. Each
+  pixel counts 16 rays that are either blocked or open, and the shared denoise
+  spans too few pixels to hide that. On such a sink, raise
+  `render.cortao.samples` or keep GTAO.
+
+A jittered sink changes the random word every frame, so temporal antialiasing
+averages the frames. Measured in the model viewer's Sponza hall, a still scene,
+under the engine's temporal antialiasing at a render size of 686 × 686, as each
+pixel's standard deviation across frames over its mean, in linear light:
+
+| Technique | Where occlusion removes most light, before antialiasing | After antialiasing | Brighter half of the frame, after antialiasing |
+| --- | --- | --- | --- |
+| None | 14 to 18 % | 0.5 to 1.3 % | 3.3 to 3.5 % |
+| GTAO, radius 1 | 41 % | 1.5 % | 4.5 % |
+| CORTAO, 8 samples | 101 % | 22 % | 2.6 % |
+| CORTAO, 16 samples | 94 % | 13 % | 3.2 % |
+| CORTAO, 32 samples | 80 % | 8.6 % | 4.1 % |
+
+- Over the brighter half of the frame, no technique moves the flicker: the
+  rows differ by less than two runs without ambient occlusion do.
+- In the shade under the vault, where occlusion removes most of the light,
+  temporal antialiasing doesn't finish the job: CORTAO at 16 samples flickers about nine times
+  as much as GTAO. A history of its own, or the reference's filter with a
+  wider footprint, would have to close that gap before CORTAO can be the
+  default.
+- The same shade is far darker under CORTAO, 0.0019 against GTAO's 0.0070 and
+  0.0151 without either. CORTAO reports a visibility near 0.9 on the vault
+  where GTAO reports nearly 1, and the cone of
+  [specular occlusion](#specular-occlusion-from-the-bent-cone) then cuts a
+  grazing reflection off entirely: a visibility of 0.94 narrows the cone to
+  76 degrees. Occlusion noise passes through that step amplified.
+- The whole `screen-space` block read 1.42 ms with GTAO and 1.32, 1.36, 1.43,
+  and 1.57 ms with CORTAO at 4, 8, 16, and 32 samples, each within 0.1 ms
+  across four interleaved rounds. CORTAO at 16 samples costs what GTAO's
+  default does.
+
 ## Specular occlusion from the bent cone
 
 Material evaluation dims the environment's reflection by Jimenez and others'
@@ -106,8 +239,8 @@ the lobe inside the visibility cone is the occlusion. Russell's horizon
 occlusion still multiplies on top, because the bent normal comes from depth
 and doesn't see the shading normal's normal map.
 
-Without GTAO, the shading normal stands in for the bent normal, and the cone
-still narrows with the indirect diffuse source's visibility.
+Without ambient occlusion, the shading normal stands in for the bent normal,
+and the cone still narrows with the indirect diffuse source's visibility.
 
 ## Tests
 
@@ -122,8 +255,24 @@ shaders:
 - `gtao_uses_depth_pyramid_for_distant_samples` and
   `gtao_floor_has_no_scale_dependent_normal_seam`: mip selection and normal
   reconstruction.
-- `gtao_half_resolution_blur_preserves_uniform_ao_and_smooths_horizontally`:
-  the denoise keeps uniform input in both images and mixes columns.
+- `ambient_occlusion_blur_preserves_uniform_ao_and_smooths_horizontally` and
+  `ambient_occlusion_upscale_is_depth_aware_and_preserves_uniform_ao`: the
+  shared denoise keeps uniform input and respects depth edges.
+- `cortao_gives_a_corner_the_same_occlusion_from_two_view_angles`: a point on
+  a floor in front of a wall gets the visibility a ray-traced corner has,
+  0.733, from a camera above it and from one beside it. Guard this one: it's
+  the property CORTAO has over a horizon search.
+- `cortao_keeps_its_occlusion_level_across_sample_counts`: 4 and 16 samples
+  agree once frames average.
+- `cortao_leaves_the_sky_and_an_open_plane_fully_open` and
+  `cortao_occludes_a_plane_beside_a_wall_and_bends_its_normal_away`: the sky,
+  self-occlusion, and the sign of the bent normal across the two view spaces.
+- `cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level`:
+  the packed depth's precision and the mip chain.
+
+The tests in `render_pass/cortao.rs` check the two lookup tables, the sample
+spiral, and the projection constants, and those in
+`render_pass/ambient_occlusion.rs` the technique choice.
 
 `cone_specular_occlusion_keeps_the_lobe_share_inside_the_visibility_cone_in_the_besl_vm`
 in `shader_generator/tests.rs` checks the specular occlusion helper's limits

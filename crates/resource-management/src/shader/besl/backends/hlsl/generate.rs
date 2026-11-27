@@ -592,7 +592,7 @@ impl<'p> Generator<'p> {
 							(false, true) => "RWTexture2DArray",
 						};
 						let element_type = match format.as_deref() {
-							Some("r8ui" | "r16ui" | "r32ui") => "uint",
+							Some(format) if besl::UnsignedTexels::from_token(format).is_some() => "uint",
 							Some("r16") => "unorm float4",
 							_ => "float4",
 						};
@@ -606,7 +606,11 @@ impl<'p> Generator<'p> {
 							count,
 						);
 					}
-					besl::BindingTypes::CombinedImageSampler { format, sampler } => {
+					besl::BindingTypes::CombinedImageSampler {
+						format,
+						texels,
+						sampler,
+					} => {
 						// HLSL separates textures and samplers, so a combined sampler becomes a texture and a sampler.
 						let texture_type = match format.as_str() {
 							"Texture3D" => "Texture3D",
@@ -615,10 +619,9 @@ impl<'p> Generator<'p> {
 							"ArrayTexture2D" => "Texture2DArray",
 							_ => "Texture2D",
 						};
-						let element_type = match format.as_str() {
-							"r8ui" | "r16ui" | "r32ui" => "<uint>",
-							_ => "<float4>",
-						};
+						// An integer texture reads as unsigned vectors with its texel in `x`. Sampling one needs Shader
+						// Model 6.7, which the compute profile this backend compiles for includes.
+						let element_type = if texels.is_some() { "<uint4>" } else { "<float4>" };
 						// References build the sampler name from the texture's global, so both use one name.
 						let name = crate::shader::generator::binding_global(program.text(*name)).to_string();
 

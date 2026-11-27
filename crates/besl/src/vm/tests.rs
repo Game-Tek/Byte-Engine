@@ -325,6 +325,7 @@ fn combined_texture_reads_use_the_bound_sampler() {
 		let name = program.intern("texture_sampler");
 		let r#type = BindingTypes::CombinedImageSampler {
 			format: String::new(),
+			texels: None,
 			sampler: None,
 		};
 		program.add_to_root(Node::binding(name, r#type, 0, true, false));
@@ -460,6 +461,7 @@ fn gather_returns_the_texel_quad_in_platform_order() {
 		texture_sampler_name,
 		BindingTypes::CombinedImageSampler {
 			format: String::new(),
+			texels: None,
 			sampler: None,
 		},
 		1,
@@ -471,6 +473,7 @@ fn gather_returns_the_texel_quad_in_platform_order() {
 		array_sampler_name,
 		BindingTypes::CombinedImageSampler {
 			format: "ArrayTexture2D".to_string(),
+			texels: None,
 			sampler: None,
 		},
 		0,
@@ -1415,6 +1418,7 @@ fn texture_descriptor_handles_flow_through_function_parameters() {
 		source_texture_name,
 		BindingTypes::CombinedImageSampler {
 			format: String::new(),
+			texels: None,
 			sampler: None,
 		},
 		0,

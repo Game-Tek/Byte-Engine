@@ -25,8 +25,8 @@ use utils::{AvailabilityGraph, Extent, StableVec};
 
 use super::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
 use super::features::{
-	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, GTAO_ENABLED_PARAMETER, MaterialEvaluationMode,
-	RENDER_PARAMETERS, UberVariant, VisibilityFeatures,
+	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode, RENDER_PARAMETERS,
+	UberVariant, VisibilityFeatures,
 };
 use super::geometry::{GeometryCapacity, GeometryHandles, allocate_vertices};
 use super::instance_rebuild::{
@@ -48,13 +48,14 @@ use super::material_parameters::MaterialParameters;
 use super::mesh_dispatch::MeshWork;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
 use super::render_pass::{
-	ContactShadowSettings, DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
+	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings,
+	CortaoTables, DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
 	DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, FrameWork, GiSettings, GtaoSettings, IndirectDiffuseSource, MAX_SURFEL_RAY_BUDGET,
 	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing,
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
-	SurfelGiSettings, SurfelLight, SurfelPool, VisibilityRenderPass, create_backdrop_targets, create_diffuse_radiance_target,
-	create_fog_light_target, create_gtao_targets, create_indirect_diffuse_targets, create_subsurface_targets,
-	create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
+	SurfelGiSettings, SurfelLight, SurfelPool, VisibilityRenderPass, create_ambient_occlusion_targets,
+	create_backdrop_targets, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
+	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
 };
 use super::residency::MeshResidencies;
 use super::scene::{
@@ -777,7 +778,10 @@ pub struct VisibilityPipelineManager {
 	/// then, so its invalidation also sees the records that left.
 	virtual_shadow_changes: std::ops::Range<usize>,
 	virtual_shadow_records: usize,
+	/// Whether a technique evaluates ambient occlusion, and which one.
+	ambient_occlusion: Configured<AmbientOcclusionSettings>,
 	gtao: Configured<GtaoSettings>,
+	cortao: Configured<CortaoSettings>,
 	gi: Configured<GiSettings>,
 	surfel_gi: Configured<SurfelGiSettings>,
 	probe_gi: Configured<ProbeGiSettings>,
@@ -827,6 +831,8 @@ pub struct VisibilityPipelineManager {
 	pub(crate) scene: VisibilityScene,
 	/// The blue noise every sink's screen-space passes draw their per-pixel random numbers from.
 	blue_noise: ghi::ImageHandle,
+	/// The lookup tables every sink's CORTAO trace reads. Absent when the project left CORTAO out of its shaders.
+	cortao_tables: Option<CortaoTables>,
 }
 
 impl VisibilityPipelineManager {
@@ -841,7 +847,9 @@ impl VisibilityPipelineManager {
 		geometry: GeometryHandles,
 		mut loader: VisibilityLoaderClient,
 		pipeline_manager: PipelineManagerClient,
+		ambient_occlusion_configuration: ConfigurationPort,
 		gtao_configuration: ConfigurationPort,
+		cortao_configuration: ConfigurationPort,
 		gi_configuration: ConfigurationPort,
 		surfel_gi_configuration: ConfigurationPort,
 		probe_gi_configuration: ConfigurationPort,
@@ -849,7 +857,21 @@ impl VisibilityPipelineManager {
 		lod_configuration: ConfigurationPort,
 		settings: VisibilityPipelineSettings,
 	) -> Self {
-		let gtao = Configured::new(gtao_configuration, GtaoSettings::SETTINGS, GtaoSettings::default());
+		let ambient_occlusion = Configured::new(
+			ambient_occlusion_configuration,
+			AmbientOcclusionSettings::SETTINGS,
+			AmbientOcclusionSettings::new(settings.features),
+		);
+		let gtao = Configured::new(
+			gtao_configuration,
+			GtaoSettings::SETTINGS,
+			GtaoSettings::new(settings.features.gtao),
+		);
+		let cortao = Configured::new(
+			cortao_configuration,
+			CortaoSettings::SETTINGS,
+			CortaoSettings::new(settings.features.cortao),
+		);
 		let gi = Configured::new(gi_configuration, GiSettings::SETTINGS, GiSettings::new(settings.features));
 		let surfel_gi = Configured::new(
 			surfel_gi_configuration,
@@ -873,6 +895,7 @@ impl VisibilityPipelineManager {
 		let lod = Configured::new(lod_configuration, LodSettings::SETTINGS, LodSettings::default());
 		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
 		let blue_noise = create_blue_noise_texture(context, queue);
+		let cortao_tables = settings.features.cortao.then(|| CortaoTables::new(context, queue));
 		if settings.features.material_evaluation == MaterialEvaluationMode::Uber {
 			loader.request_uber_shaders();
 		}
@@ -976,6 +999,7 @@ impl VisibilityPipelineManager {
 		]);
 		Self {
 			blue_noise,
+			cortao_tables,
 			loader,
 			resource_events: Vec::new(),
 			pipeline_manager,
@@ -1045,7 +1069,9 @@ impl VisibilityPipelineManager {
 			virtual_shadow_levels: None,
 			virtual_shadow_changes: 0..0,
 			virtual_shadow_records: 0,
+			ambient_occlusion,
 			gtao,
+			cortao,
 			gi,
 			surfel_gi,
 			probe_gi,
@@ -1930,18 +1956,19 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Applies queued GTAO, GI, surfel GI, probe GI, contact-shadow, and detail level controls before any sink records
-	/// this frame's commands.
+	/// Applies queued ambient occlusion, GI, surfel GI, probe GI, contact-shadow, and detail level controls before any
+	/// sink records this frame's commands.
 	fn apply_runtime_settings(&mut self) {
 		self.lod.drain();
+		self.ambient_occlusion.drain();
 		self.gtao.drain();
+		self.cortao.drain();
 		self.gi.drain();
 		self.surfel_gi.drain();
 		self.probe_gi.drain();
 		self.contact_shadow.drain();
 		let features = self.settings.features;
 		// A feature left out of the shaders stays off, whatever the runtime asks for.
-		self.gtao.settings.enabled = built_in_or_off(self.gtao.settings.enabled, features.gtao, GTAO_ENABLED_PARAMETER);
 		self.contact_shadow.settings.enabled = built_in_or_off(
 			self.contact_shadow.settings.enabled,
 			features.contact_shadows,
@@ -2635,6 +2662,11 @@ impl PipelineManager for VisibilityPipelineManager {
 			acceleration_structures,
 		};
 		let render_info = &self.scene.render_info;
+		// The technique that evaluates every sink's ambient occlusion this frame, with its own tuning.
+		let ambient_occlusion = self.ambient_occlusion.settings.active().map(|technique| match technique {
+			AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.gtao.settings),
+			AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.cortao.settings),
+		});
 		let previously_recorded_sinks = &self.recorded_sinks;
 		let recorded_exposure = self.recorded_exposure;
 		let recorded_indirect_diffuse = self.recorded_indirect_diffuse;
@@ -2689,7 +2721,7 @@ impl PipelineManager for VisibilityPipelineManager {
 					indirect_diffuse,
 					surfels,
 					probes,
-					self.gtao.settings,
+					ambient_occlusion,
 					self.contact_shadow.settings,
 					self.fog.as_ref(),
 					&mut *background,
@@ -2776,7 +2808,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			.ssgi
 			.then(|| create_diffuse_radiance_target(render_pass_builder));
 		let sun_visibility = create_sun_visibility_targets(render_pass_builder);
-		let gtao = create_gtao_targets(render_pass_builder);
+		let ambient_occlusion = create_ambient_occlusion_targets(render_pass_builder);
 		let fog_light = create_fog_light_target(render_pass_builder);
 		let backdrop = create_backdrop_targets(render_pass_builder);
 		let subsurface = self
@@ -2815,7 +2847,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				diffuse_radiance,
 				surfels,
 				sun_visibility,
-				gtao,
+				ambient_occlusion,
 				fog_light,
 				backdrop,
 				subsurface,
@@ -2828,6 +2860,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			probe_gi,
 			debug_views,
 			self.blue_noise,
+			self.cortao_tables,
 			self.geometry.previous_vertex_positions,
 			self.settings.instance_capacity.instances,
 		);

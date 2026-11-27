@@ -1033,27 +1033,34 @@ impl ExecutableProgram {
 				slot,
 				coord,
 				layer,
+				unsigned,
 			} => {
 				let coord = expect_vec2u(register_ref(registers, *coord)?)?;
 				let layer = optional_index(registers, *layer)? as u32;
 				let slot = resolve_resource_slot(*slot, registers)?;
-				registers[*register] = Some(descriptors.texture_mut(slot)?.fetch_layer(coord, layer)?);
+				let texture = descriptors.texture_mut(slot)?;
+				registers[*register] = Some(if *unsigned {
+					texture.fetch_unsigned(coord)?
+				} else {
+					texture.fetch_layer(coord, layer)?
+				});
 			}
 			TextureInstruction::GatherTexture {
 				register,
 				slot,
 				uv,
 				layer,
+				unsigned,
 			} => {
 				let uv = expect_vec2f(register_ref(registers, *uv)?)?;
 				let layer = optional_index(registers, *layer)? as u32;
 				let slot = resolve_resource_slot(*slot, registers)?;
-				registers[*register] = Some(descriptors.texture_mut(slot)?.gather(uv, layer)?);
-			}
-			TextureInstruction::FetchTextureU32 { register, slot, coord } => {
-				let coord = expect_vec2u(register_ref(registers, *coord)?)?;
-				let slot = resolve_resource_slot(*slot, registers)?;
-				registers[*register] = Some(descriptors.texture_mut(slot)?.fetch_u32(coord)?);
+				let texture = descriptors.texture_mut(slot)?;
+				registers[*register] = Some(if *unsigned {
+					texture.gather_unsigned(uv)?
+				} else {
+					texture.gather(uv, layer)?
+				});
 			}
 			TextureInstruction::SampleTexture {
 				register,
@@ -1062,6 +1069,7 @@ impl ExecutableProgram {
 				layer,
 				lod,
 				sampler: fixed,
+				unsigned,
 			} => {
 				let uv = expect_vec2f(register_ref(registers, *uv)?)?;
 				let slot = resolve_resource_slot(*slot, registers)?;
@@ -1069,12 +1077,26 @@ impl ExecutableProgram {
 				let sampler = fixed.unwrap_or(sampler);
 				let lod = lod.map(|lod| expect_f32(register_ref(registers, lod)?)).transpose()?;
 				let layer = optional_index(registers, *layer)? as u32;
-				registers[*register] = Some(texture.sample(uv, layer, lod.unwrap_or(0.0), sampler)?);
+				registers[*register] = Some(if *unsigned {
+					texture.sample_unsigned(uv, lod.unwrap_or(0.0), sampler)?
+				} else {
+					texture.sample(uv, layer, lod.unwrap_or(0.0), sampler)?
+				});
 			}
-			TextureInstruction::SampleTexture3D { register, slot, uvw } => {
+			TextureInstruction::SampleTexture3D {
+				register,
+				slot,
+				uvw,
+				unsigned,
+			} => {
 				let uvw = expect_vec3f(register_ref(registers, *uvw)?)?;
 				let slot = resolve_resource_slot(*slot, registers)?;
-				registers[*register] = Some(descriptors.texture_mut(slot)?.sample_3d(uvw)?);
+				let texture = descriptors.texture_mut(slot)?;
+				registers[*register] = Some(if *unsigned {
+					texture.sample_3d_unsigned(uvw)?
+				} else {
+					texture.sample_3d(uvw)?
+				});
 			}
 			TextureInstruction::TextureSize { register, slot } => {
 				let slot = resolve_resource_slot(*slot, registers)?;

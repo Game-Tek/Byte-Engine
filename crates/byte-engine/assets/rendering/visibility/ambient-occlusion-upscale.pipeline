@@ -1,0 +1,1 @@
+{"name":"Ambient Occlusion Upscale","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/ambient-occlusion-upscale.besl"}}

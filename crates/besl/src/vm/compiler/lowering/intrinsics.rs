@@ -56,6 +56,7 @@ impl<'a> Compiler<'a> {
 					layer,
 					lod: None,
 					sampler,
+					unsigned: false,
 				}))
 			}
 			"texture_cube_array_lod" => {
@@ -64,11 +65,18 @@ impl<'a> Compiler<'a> {
 				self.compile_value_expression(&arguments[2], &ValueType::U32)?;
 				self.compile_value_expression(&arguments[3], &ValueType::F32)?;
 				// The VM has no cube-array storage model. Sampling the supplied direction preserves the shader seam's typed execution.
-				Ok(self.emit_to(|register| TextureInstruction::SampleTexture3D { register, slot, uvw }))
+				Ok(self.emit_to(|register| TextureInstruction::SampleTexture3D {
+					register,
+					slot,
+					uvw,
+					unsigned: false,
+				}))
 			}
 			"texture_lod" | "downsample_min" | "downsample_max" => {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
 				let sampler = fixed_sampler(self.program, &arguments[0], name)?;
+				// An integer texture's reads take the unsigned overloads, which return a `vec4u`.
+				let unsigned = crate::lexer::binding_texels(self.program, &arguments[0]).is_some();
 				let sample = if let [_, uv, layer, lod] = arguments {
 					// Only the array form of `downsample_max` takes a layer.
 					let uv = self.compile_value_expression(uv, &ValueType::Vec2F)?;
@@ -81,6 +89,7 @@ impl<'a> Compiler<'a> {
 						layer,
 						lod,
 						sampler,
+						unsigned,
 					})
 				} else {
 					let coord_type = self.infer_expression_type(&arguments[1], &ValueType::Vec2F)?;
@@ -97,11 +106,13 @@ impl<'a> Compiler<'a> {
 							layer: None,
 							lod,
 							sampler,
+							unsigned,
 						}),
 						ValueType::Vec3F => self.emit_to(|register| TextureInstruction::SampleTexture3D {
 							register,
 							slot,
 							uvw: coord,
+							unsigned,
 						}),
 						other => return Err(VmError::mismatch("vec2f or vec3f", other.name())),
 					}
@@ -122,28 +133,41 @@ impl<'a> Compiler<'a> {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
 				let layer = self.compile_index(arguments.get(2))?;
+				let unsigned = crate::lexer::binding_texels(self.program, &arguments[0]).is_some();
 				Ok(self.emit_to(|register| TextureInstruction::FetchTexture {
 					register,
 					slot,
 					coord,
 					layer,
+					unsigned,
 				}))
 			}
 			"gather" => {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
 				let uv = self.compile_value_expression(&arguments[1], &ValueType::Vec2F)?;
 				let layer = self.compile_index(arguments.get(2))?;
+				let unsigned = crate::lexer::binding_texels(self.program, &arguments[0]).is_some();
 				Ok(self.emit_to(|register| TextureInstruction::GatherTexture {
 					register,
 					slot,
 					uv,
 					layer,
+					unsigned,
 				}))
 			}
-			"fetch_u32" => {
-				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
-				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
-				Ok(self.emit_to(|register| TextureInstruction::FetchTextureU32 { register, slot, coord }))
+			// The bit intrinsics read one scalar type and return another, unlike the unary math below.
+			"bit_count" | "float_bits_to_uint" | "uint_bits_to_float" => {
+				let (operator, operand_type) = match name {
+					"bit_count" => (ScalarUnaryOperator::BitCount, ValueType::U32),
+					"float_bits_to_uint" => (ScalarUnaryOperator::FloatBitsToUint, ValueType::F32),
+					_ => (ScalarUnaryOperator::UintBitsToFloat, ValueType::U32),
+				};
+				let value = self.compile_value_expression(&arguments[0], &operand_type)?;
+				Ok(self.emit_to(|register| NumericInstruction::UnaryScalar {
+					register,
+					operator,
+					value,
+				}))
 			}
 			"image_load" | "image_load_u32" => {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Read)?;

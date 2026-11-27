@@ -1,24 +1,24 @@
-use ::byte_engine::rendering::visibility::layouts::gtao_blur::*;
+use ::byte_engine::rendering::visibility::layouts::ambient_occlusion_blur::*;
 
 shared_linear_depth: workgroup<f32, 120>;
 shared_ao: workgroup<f32, 96>;
 
-GTAO_BLUR_WORKGROUP_WIDTH: const u32 = 8;
-GTAO_BLUR_WORKGROUP_HEIGHT: const u32 = 8;
-GTAO_BLUR_WORKGROUP_SIZE: const u32 = 64;
-GTAO_BLUR_RADIUS: const u32 = 2;
-GTAO_BLUR_DEPTH_TILE_WIDTH: const u32 = 12;
-GTAO_BLUR_DEPTH_TILE_SIZE: const u32 = 120;
-GTAO_BLUR_AO_TILE_WIDTH: const u32 = 12;
-GTAO_BLUR_AO_TILE_SIZE: const u32 = 96;
-GTAO_BLUR_DEPTH_HALO_X: const u32 = 2;
-GTAO_BLUR_DEPTH_HALO_Y: const u32 = 1;
-GTAO_BLUR_AO_HALO_X: const u32 = 2;
-GTAO_BLUR_SPATIAL_WEIGHTS: const f32[3] = f32[3](0.4026199469, 0.2442013420, 0.0544886845);
-GTAO_BLUR_BASE_RELATIVE_SIGMA: const f32 = 0.03;
-GTAO_BLUR_MIN_RELATIVE_SIGMA: const f32 = 0.004;
-GTAO_BLUR_SIGMA_VARIANCE_SCALE: const f32 = 32.0;
-GTAO_BLUR_VARIANCE_BLEND_SCALE: const f32 = 96.0;
+AO_BLUR_WORKGROUP_WIDTH: const u32 = 8;
+AO_BLUR_WORKGROUP_HEIGHT: const u32 = 8;
+AO_BLUR_WORKGROUP_SIZE: const u32 = 64;
+AO_BLUR_RADIUS: const u32 = 2;
+AO_BLUR_DEPTH_TILE_WIDTH: const u32 = 12;
+AO_BLUR_DEPTH_TILE_SIZE: const u32 = 120;
+AO_BLUR_AO_TILE_WIDTH: const u32 = 12;
+AO_BLUR_AO_TILE_SIZE: const u32 = 96;
+AO_BLUR_DEPTH_HALO_X: const u32 = 2;
+AO_BLUR_DEPTH_HALO_Y: const u32 = 1;
+AO_BLUR_AO_HALO_X: const u32 = 2;
+AO_BLUR_SPATIAL_WEIGHTS: const f32[3] = f32[3](0.4026199469, 0.2442013420, 0.0544886845);
+AO_BLUR_BASE_RELATIVE_SIGMA: const f32 = 0.03;
+AO_BLUR_MIN_RELATIVE_SIGMA: const f32 = 0.004;
+AO_BLUR_SIGMA_VARIANCE_SCALE: const f32 = 32.0;
+AO_BLUR_VARIANCE_BLEND_SCALE: const f32 = 96.0;
 
 relative_depth_delta: fn (center_linear_depth: f32, sample_linear_depth: f32) -> f32 {
 	return (sample_linear_depth - center_linear_depth) / max(center_linear_depth, 0.0001);
@@ -38,13 +38,13 @@ compute_local_depth_variance: fn (center_index: u32, center_linear_depth: f32) -
 	// The nonzero center always counts, with a zero delta that leaves both sums unchanged, so the loop skips it.
 	let sample_count: f32 = 1.0;
 	// The neighborhood starts one row above and one texel left of the center.
-	let first_index: u32 = center_index - GTAO_BLUR_DEPTH_TILE_WIDTH - 1;
+	let first_index: u32 = center_index - AO_BLUR_DEPTH_TILE_WIDTH - 1;
 	for (let y: u32 = 0; y < 3; y = y + 1) {
 		for (let x: u32 = 0; x < 3; x = x + 1) {
 			if (x == 1 && y == 1) {
 				continue;
 			}
-			let sample_linear_depth: f32 = shared_linear_depth[first_index + y * GTAO_BLUR_DEPTH_TILE_WIDTH + x];
+			let sample_linear_depth: f32 = shared_linear_depth[first_index + y * AO_BLUR_DEPTH_TILE_WIDTH + x];
 			if (sample_linear_depth != 0.0) {
 				let delta: f32 = relative_depth_delta(center_linear_depth, sample_linear_depth);
 				mean = mean + delta;
@@ -62,61 +62,61 @@ compute_local_depth_variance: fn (center_index: u32, center_linear_depth: f32) -
 	return max(mean_sq / sample_count - normalized_mean * normalized_mean, 0.0);
 }
 
-main: fn (input: StageInput, gtao_blur: GtaoBlur) -> void {
+main: fn (input: StageInput, ambient_occlusion_blur: AmbientOcclusionBlur) -> void {
 	let coord: vec2u = input.thread_id;
-	let extent: vec2u = image_size(gtao_blur.ao_output);
-	let workgroup_origin: vec2u = coord - coord % vec2u(GTAO_BLUR_WORKGROUP_WIDTH, GTAO_BLUR_WORKGROUP_HEIGHT);
+	let extent: vec2u = image_size(ambient_occlusion_blur.ao_output);
+	let workgroup_origin: vec2u = coord - coord % vec2u(AO_BLUR_WORKGROUP_WIDTH, AO_BLUR_WORKGROUP_HEIGHT);
 	let lane: u32 = input.thread_idx;
 
 	// The depth pyramid already stores positive linear depth at the same
 	// half-resolution extent as the raw AO input.
-	for (let index: u32 = lane; index < GTAO_BLUR_DEPTH_TILE_SIZE; index = index + GTAO_BLUR_WORKGROUP_SIZE) {
+	for (let index: u32 = lane; index < AO_BLUR_DEPTH_TILE_SIZE; index = index + AO_BLUR_WORKGROUP_SIZE) {
 		let source_coordinate: vec2u = vec2u(
-			tiled_source_coordinate(workgroup_origin.x, index % GTAO_BLUR_DEPTH_TILE_WIDTH, GTAO_BLUR_DEPTH_HALO_X, extent.x),
-			tiled_source_coordinate(workgroup_origin.y, index / GTAO_BLUR_DEPTH_TILE_WIDTH, GTAO_BLUR_DEPTH_HALO_Y, extent.y)
+			tiled_source_coordinate(workgroup_origin.x, index % AO_BLUR_DEPTH_TILE_WIDTH, AO_BLUR_DEPTH_HALO_X, extent.x),
+			tiled_source_coordinate(workgroup_origin.y, index / AO_BLUR_DEPTH_TILE_WIDTH, AO_BLUR_DEPTH_HALO_Y, extent.y)
 		);
-		shared_linear_depth[index] = fetch(gtao_blur.linear_depth, source_coordinate).x;
+		shared_linear_depth[index] = fetch(ambient_occlusion_blur.linear_depth, source_coordinate).x;
 	}
-	for (let index: u32 = lane; index < GTAO_BLUR_AO_TILE_SIZE; index = index + GTAO_BLUR_WORKGROUP_SIZE) {
+	for (let index: u32 = lane; index < AO_BLUR_AO_TILE_SIZE; index = index + AO_BLUR_WORKGROUP_SIZE) {
 		let source_coordinate: vec2u = vec2u(
-			tiled_source_coordinate(workgroup_origin.x, index % GTAO_BLUR_AO_TILE_WIDTH, GTAO_BLUR_AO_HALO_X, extent.x),
-			tiled_source_coordinate(workgroup_origin.y, index / GTAO_BLUR_AO_TILE_WIDTH, 0, extent.y)
+			tiled_source_coordinate(workgroup_origin.x, index % AO_BLUR_AO_TILE_WIDTH, AO_BLUR_AO_HALO_X, extent.x),
+			tiled_source_coordinate(workgroup_origin.y, index / AO_BLUR_AO_TILE_WIDTH, 0, extent.y)
 		);
-		shared_ao[index] = fetch(gtao_blur.ao_source, source_coordinate).x;
+		shared_ao[index] = fetch(ambient_occlusion_blur.ao_source, source_coordinate).x;
 	}
 	workgroup_barrier();
 
 	// Partial edge workgroups must synchronize before their out-of-bounds lanes return.
-	guard_image_bounds(gtao_blur.ao_output, coord);
+	guard_image_bounds(ambient_occlusion_blur.ao_output, coord);
 	let local: vec2u = coord - workgroup_origin;
-	let depth_index: u32 = (local.y + GTAO_BLUR_DEPTH_HALO_Y) * GTAO_BLUR_DEPTH_TILE_WIDTH + local.x + GTAO_BLUR_DEPTH_HALO_X;
-	let ao_index: u32 = local.y * GTAO_BLUR_AO_TILE_WIDTH + local.x + GTAO_BLUR_AO_HALO_X;
+	let depth_index: u32 = (local.y + AO_BLUR_DEPTH_HALO_Y) * AO_BLUR_DEPTH_TILE_WIDTH + local.x + AO_BLUR_DEPTH_HALO_X;
+	let ao_index: u32 = local.y * AO_BLUR_AO_TILE_WIDTH + local.x + AO_BLUR_AO_HALO_X;
 
 	let center_linear_depth: f32 = shared_linear_depth[depth_index];
 	if (center_linear_depth == 0.0) {
-		write(gtao_blur.ao_output, coord, vec4f(1.0, 1.0, 1.0, 1.0));
-		write(gtao_blur.bent_normal_output, coord, vec4f(0.5, 0.5, 0.0, 0.0));
+		write(ambient_occlusion_blur.ao_output, coord, vec4f(1.0, 1.0, 1.0, 1.0));
+		write(ambient_occlusion_blur.bent_normal_output, coord, vec4f(0.5, 0.5, 0.0, 0.0));
 		return;
 	}
 
 	let center_ao: f32 = shared_ao[ao_index];
 	let local_depth_stddev: f32 = sqrt(compute_local_depth_variance(depth_index, center_linear_depth));
-	let blur_mix: f32 = 1.0 / (1.0 + local_depth_stddev * GTAO_BLUR_VARIANCE_BLEND_SCALE);
+	let blur_mix: f32 = 1.0 / (1.0 + local_depth_stddev * AO_BLUR_VARIANCE_BLEND_SCALE);
 	// Reuse the pixel-invariant bilateral scale across every depth tap.
-	let sigma_scale: f32 = 1.0 + local_depth_stddev * GTAO_BLUR_SIGMA_VARIANCE_SCALE;
-	let sigma: f32 = max(GTAO_BLUR_MIN_RELATIVE_SIGMA, GTAO_BLUR_BASE_RELATIVE_SIGMA / sigma_scale);
+	let sigma_scale: f32 = 1.0 + local_depth_stddev * AO_BLUR_SIGMA_VARIANCE_SCALE;
+	let sigma: f32 = max(AO_BLUR_MIN_RELATIVE_SIGMA, AO_BLUR_BASE_RELATIVE_SIGMA / sigma_scale);
 	let inverse_depth_variance_scale: f32 = 1.0 / max(2.0 * sigma * sigma, 0.000001);
 
-	let filtered_ao: f32 = center_ao * GTAO_BLUR_SPATIAL_WEIGHTS[0];
-	let total_weight: f32 = GTAO_BLUR_SPATIAL_WEIGHTS[0];
+	let filtered_ao: f32 = center_ao * AO_BLUR_SPATIAL_WEIGHTS[0];
+	let total_weight: f32 = AO_BLUR_SPATIAL_WEIGHTS[0];
 	// The bent normal's two components across the view vector take the occlusion's weights. Its taps read the image
 	// directly rather than a shared tile, which would double the workgroup memory the occlusion's tile needs. Averaging
 	// the components is sound because each lies on a smooth hemisphere map around the view vector.
-	let center_bent_normal: vec4f = fetch(gtao_blur.bent_normal_source, coord);
-	let filtered_bent_normal: vec4f = center_bent_normal * GTAO_BLUR_SPATIAL_WEIGHTS[0];
+	let center_bent_normal: vec4f = fetch(ambient_occlusion_blur.bent_normal_source, coord);
+	let filtered_bent_normal: vec4f = center_bent_normal * AO_BLUR_SPATIAL_WEIGHTS[0];
 
-	for (let offset: u32 = 1; offset <= GTAO_BLUR_RADIUS; offset = offset + 1) {
-		let spatial_weight: f32 = GTAO_BLUR_SPATIAL_WEIGHTS[offset];
+	for (let offset: u32 = 1; offset <= AO_BLUR_RADIUS; offset = offset + 1) {
+		let spatial_weight: f32 = AO_BLUR_SPATIAL_WEIGHTS[offset];
 		// The first side reads the tap `offset` texels to the right of the center, and the second the tap to its left.
 		for (let side: u32 = 0; side < 2; side = side + 1) {
 			let sample_linear_depth: f32 = shared_linear_depth[depth_index + offset - 2 * offset * side];
@@ -125,7 +125,7 @@ main: fn (input: StageInput, gtao_blur: GtaoBlur) -> void {
 				let weight: f32 = spatial_weight * exp(0.0 - difference * difference * inverse_depth_variance_scale);
 				filtered_ao = filtered_ao + shared_ao[ao_index + offset - 2 * offset * side] * weight;
 				let tap: vec2u = vec2u(tiled_source_coordinate(coord.x, offset, 2 * offset * side, extent.x), coord.y);
-				filtered_bent_normal = filtered_bent_normal + fetch(gtao_blur.bent_normal_source, tap) * weight;
+				filtered_bent_normal = filtered_bent_normal + fetch(ambient_occlusion_blur.bent_normal_source, tap) * weight;
 				total_weight = total_weight + weight;
 			}
 		}
@@ -133,7 +133,7 @@ main: fn (input: StageInput, gtao_blur: GtaoBlur) -> void {
 
 	let blurred_ao: f32 = filtered_ao / max(total_weight, 0.00001);
 	let final_ao: f32 = mix(center_ao, blurred_ao, blur_mix);
-	write(gtao_blur.ao_output, coord, vec4f(final_ao, 0.0, 0.0, 1.0));
+	write(ambient_occlusion_blur.ao_output, coord, vec4f(final_ao, 0.0, 0.0, 1.0));
 	let blurred_bent_normal: vec4f = filtered_bent_normal / max(total_weight, 0.00001);
-	write(gtao_blur.bent_normal_output, coord, center_bent_normal + (blurred_bent_normal - center_bent_normal) * blur_mix);
+	write(ambient_occlusion_blur.bent_normal_output, coord, center_bent_normal + (blurred_bent_normal - center_bent_normal) * blur_mix);
 }

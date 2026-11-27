@@ -58,6 +58,8 @@ pub struct Sampler {
 	reduction_mode: Reduction,
 	nearest: bool,
 	address: Address,
+	/// Whether a coordinate outside `[0, 1)` reads zero instead of following `address`.
+	border: bool,
 }
 
 impl Sampler {
@@ -67,6 +69,7 @@ impl Sampler {
 			reduction_mode,
 			nearest: false,
 			address: Address::Clamp,
+			border: false,
 		}
 	}
 
@@ -77,7 +80,24 @@ impl Sampler {
 			reduction_mode: Reduction::Average,
 			nearest: true,
 			address: Address::Clamp,
+			border: false,
 		}
+	}
+
+	/// Creates a point sampler that reads zero outside the image, like the samplers a pass binds with border
+	/// addressing so a read off the screen finds no surface.
+	pub const fn nearest_border() -> Self {
+		Self {
+			reduction_mode: Reduction::Average,
+			nearest: true,
+			address: Address::Clamp,
+			border: true,
+		}
+	}
+
+	/// Returns whether a read at `uv` falls on this sampler's border, where it returns zero.
+	fn reads_border(self, uv: [f32; 2]) -> bool {
+		self.border && uv.iter().any(|coordinate| !(0.0..1.0).contains(coordinate))
 	}
 }
 
@@ -89,6 +109,7 @@ impl From<SamplerState> for Sampler {
 			reduction_mode: state.reduction,
 			nearest: state.filter == Filter::Nearest,
 			address: state.address,
+			border: false,
 		}
 	}
 }
@@ -197,6 +218,13 @@ impl Texture {
 		Ok(())
 	}
 
+	/// Writes one unsigned integer texel in a three-dimensional CPU texture, such as a lookup table of bit masks.
+	pub fn write_u32_3d(&mut self, coord: [u32; 3], value: u32) -> Result<(), VmError> {
+		let index = self.texel_index(coord)?;
+		self.texels[index] = Texel::U32(value);
+		Ok(())
+	}
+
 	/// Fetches one texel of mip zero without interpolation.
 	pub fn fetch(&self, coord: [u32; 2]) -> Result<Value, VmError> {
 		self.fetch_layer(coord, 0)
@@ -209,8 +237,56 @@ impl Texture {
 
 	/// Fetches one unsigned integer texel without interpolation.
 	pub fn fetch_u32(&self, coord: [u32; 2]) -> Result<Value, VmError> {
-		let index = self.texel_index([coord[0], coord[1], 0])?;
-		Ok(Value::U32(self.texels[index].u32()?))
+		Ok(Value::U32(self.unsigned_texel([coord[0], coord[1], 0])?))
+	}
+
+	/// Fetches one texel of mip zero of an integer texture, as the `vec4u` its reads return: the texel in `x`.
+	pub(super) fn fetch_unsigned(&self, coord: [u32; 2]) -> Result<Value, VmError> {
+		Ok(Value::Vec4U([self.unsigned_texel([coord[0], coord[1], 0])?, 0, 0, 0]))
+	}
+
+	/// Returns the four texels around `uv` in mip zero of an integer texture, in the order [`Self::gather`] returns
+	/// them.
+	pub(super) fn gather_unsigned(&self, uv: [f32; 2]) -> Result<Value, VmError> {
+		let (x0, x1, _) = normalized_linear_axis(uv[0], self.width);
+		let (y0, y1, _) = normalized_linear_axis(uv[1], self.height);
+		Ok(Value::Vec4U([
+			self.unsigned_texel([x0, y1, 0])?,
+			self.unsigned_texel([x1, y1, 0])?,
+			self.unsigned_texel([x1, y0, 0])?,
+			self.unsigned_texel([x0, y0, 0])?,
+		]))
+	}
+
+	/// Reads the texel under `uv` in the mip nearest `lod` of an integer texture, clamping to the coarsest mip.
+	///
+	/// Integer texels aren't filtered, so only the sampler's addressing applies.
+	pub(super) fn sample_unsigned(&self, uv: [f32; 2], lod: f32, sampler: Sampler) -> Result<Value, VmError> {
+		if sampler.reads_border(uv) {
+			return Ok(Value::Vec4U([0; 4]));
+		}
+		// A nearest mip filter rounds the level, with halves going to the coarser one.
+		let level = if lod.is_finite() { (lod + 0.5).floor().max(0.0) as usize } else { 0 };
+		let texture = match level {
+			0 => self,
+			level => self.mips.get(level - 1).unwrap_or_else(|| self.mips.last().unwrap_or(self)),
+		};
+		let texel = [
+			nearest_axis(uv[0], texture.width, sampler.address),
+			nearest_axis(uv[1], texture.height, sampler.address),
+			0,
+		];
+		Ok(Value::Vec4U([texture.unsigned_texel(texel)?, 0, 0, 0]))
+	}
+
+	/// Reads the texel under `uvw` in a three-dimensional integer texture, clamping coordinates to its edges.
+	pub(super) fn sample_3d_unsigned(&self, uvw: [f32; 3]) -> Result<Value, VmError> {
+		let texel = [
+			nearest_axis(uvw[0], self.width, Address::Clamp),
+			nearest_axis(uvw[1], self.height, Address::Clamp),
+			nearest_axis(uvw[2], self.depth, Address::Clamp),
+		];
+		Ok(Value::Vec4U([self.unsigned_texel(texel)?, 0, 0, 0]))
 	}
 
 	/// Returns the first channel of the four texels around `uv` in mip zero of `layer`, in the order GPU gather
@@ -235,6 +311,9 @@ impl Texture {
 			0 => self,
 			level => self.mips.get(level - 1).unwrap_or_else(|| self.mips.last().unwrap_or(self)),
 		};
+		if sampler.reads_border(uv) {
+			return Ok(Value::Vec4F([0.0; 4]));
+		}
 		if sampler.nearest {
 			let texel = [
 				nearest_axis(uv[0], texture.width, sampler.address),
@@ -303,6 +382,11 @@ impl Texture {
 	fn fetch_texel(&self, coord: [u32; 3]) -> Result<[f32; 4], VmError> {
 		let index = self.texel_index(coord)?;
 		self.texels[index].float()
+	}
+
+	fn unsigned_texel(&self, coord: [u32; 3]) -> Result<u32, VmError> {
+		let index = self.texel_index(coord)?;
+		self.texels[index].u32()
 	}
 
 	fn texel_index(&self, coord: [u32; 3]) -> Result<usize, VmError> {

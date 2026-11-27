@@ -1,0 +1,15 @@
+// How every ambient occlusion technique stores a bent normal, which the shared denoise filters and material
+// evaluation reads.
+//
+// A bent normal is stored as its two components across the view vector V, in the frame t = normalize(up × V) and
+// b = V × t, with the view's up axis, each mapped from -1..1 to 0..1. Material evaluation rebuilds the same frame in
+// world space and takes the third component as √(1 − x² − y²), on the camera's side. A bent normal that leans away from
+// the camera therefore reads back mirrored onto the camera's side.
+
+// Returns the stored form of `bent_normal`, a unit vector in view space, at a pixel whose unit view-space vector toward
+// the camera is `view_vector`.
+encode_bent_normal: fn (bent_normal: vec3f, view_vector: vec3f) -> vec4f {
+	let frame_t: vec3f = normalize(cross(vec3f(0.0, 1.0, 0.0), view_vector));
+	let frame_b: vec3f = cross(view_vector, frame_t);
+	return vec4f(dot(bent_normal, frame_t) * 0.5 + 0.5, dot(bent_normal, frame_b) * 0.5 + 0.5, 0.0, 1.0);
+}

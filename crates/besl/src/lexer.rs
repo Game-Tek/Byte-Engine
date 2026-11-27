@@ -11,12 +11,12 @@ mod samplers;
 
 pub use ast::{
 	BindingTypes, BufferMemoryClass, Builtins, ElseBranch, Expressions, FixedArray, LexError, MAX_DESCRIPTOR_SETS, MatchArm,
-	Name, Node, NodeId, NodeMap, NodeSet, Nodes, Operators, Placement, Program, UnaryOperators,
+	Name, Node, NodeId, NodeMap, NodeSet, Nodes, Operators, Placement, Program, UnaryOperators, UnsignedTexels,
 };
-pub(crate) use ast::{UNARY_PRECEDENCE, lex_with_root};
+pub(crate) use ast::{UNARY_PRECEDENCE, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D, lex_with_root};
 pub use layers::place_descriptors;
 pub use resolution::infer_expression_type;
-pub use samplers::binding_sampler;
+pub use samplers::{binding_sampler, binding_texels};
 
 #[cfg(test)]
 mod tests {
@@ -33,6 +33,7 @@ mod tests {
 			textures_name,
 			BindingTypes::CombinedImageSampler {
 				format: String::new(),
+				texels: None,
 				sampler: None,
 			},
 			0,
@@ -350,6 +351,87 @@ mod tests {
 			program.get_child(program.root(), "farthest_depth").is_none(),
 			"a sampler is part of the bindings that name it, not a declaration of its own"
 		);
+	}
+
+	/// Verifies a format on a sampled texture makes it an integer texture of that texel format, in two and three
+	/// dimensions, and that a texture without one keeps floating-point texels.
+	#[test]
+	fn integer_texture_descriptors_carry_their_texel_format() {
+		let builtins = crate::Builtins::new();
+		let source = r#"
+			masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
+			packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
+			masks: descriptor<{ type: Texture3D<r16ui>, binding: 1, access: read, sampler: masks_texels }>;
+			bytes: descriptor<{ type: Texture2D<r8ui>, binding: 2, access: read }>;
+			albedo: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+			main: fn () -> void {
+				let texel: vec4u = texture_lod(packed, vec2f(0.5, 0.5), 1.0);
+				let mask: vec4u = texture_lod(masks, vec3f(0.5, 0.5, 0.5));
+				let quad: vec4u = gather(bytes, vec2f(0.5, 0.5));
+				let first: vec4u = fetch(packed, vec2u(0, 0));
+				let color: vec4f = texture_lod(albedo, vec2f(0.5, 0.5), 1.0);
+				texel; mask; quad; first; color;
+			}
+		"#;
+
+		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("integer textures should lex");
+		let texture =
+			|name: &str| match program[program.get_child(program.root(), name).expect("descriptor should exist")].node() {
+				Nodes::Binding {
+					r#type: BindingTypes::CombinedImageSampler { format, texels, .. },
+					..
+				} => (format.clone(), *texels),
+				_ => panic!("expected texture binding {name}"),
+			};
+		assert_eq!(texture("packed"), (String::new(), Some(UnsignedTexels::R32)));
+		assert_eq!(texture("masks"), ("Texture3D".to_string(), Some(UnsignedTexels::R16)));
+		assert_eq!(texture("bytes"), (String::new(), Some(UnsignedTexels::R8)));
+		assert_eq!(texture("albedo"), (String::new(), None));
+	}
+
+	/// Verifies the reads and samplers that would blend or reinterpret integer texels are rejected with their fix.
+	#[test]
+	fn integer_textures_reject_filtered_reads_and_float_formats() {
+		let packed = "packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;";
+		for (source, expected) in [
+			(
+				"colors: descriptor<{ type: Texture2D<rgba16f>, binding: 0, access: read }>; main: fn () -> void {}".to_string(),
+				"Texture2D<rgba16f> isn't an integer texture format",
+			),
+			(
+				"blended: sampler<{ filter: linear, mip_filter: nearest }>; packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read, sampler: blended }>; main: fn () -> void {}".to_string(),
+				"is an integer texture, but its sampler `blended` filters or reduces",
+			),
+			(
+				"levels: sampler<{ filter: nearest }>; packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read, sampler: levels }>; main: fn () -> void {}".to_string(),
+				"is an integer texture, but its sampler `levels` filters or reduces",
+			),
+			(
+				format!("{packed} main: fn () -> void {{ sample(packed, vec2f(0.5, 0.5)); }}"),
+				"`sample` can't read an integer texture",
+			),
+			(
+				format!("{packed} main: fn () -> void {{ texture_lod(packed, vec2f(0.5, 0.5)); }}"),
+				"`texture_lod` can't read an integer texture",
+			),
+			(
+				format!("{packed} main: fn () -> void {{ downsample_max(packed, vec2f(0.5, 0.5), 0.0); }}"),
+				"`downsample_max` can't read an integer texture",
+			),
+			(
+				format!(
+					"{packed} read: fn (texture: Texture2D) -> vec4f {{ return fetch(texture, vec2u(0, 0)); }} main: fn () -> void {{ read(packed); }}"
+				),
+				"Function `read` takes an integer texture",
+			),
+		] {
+			let message = link_error(&source);
+			assert!(message.contains(expected), "`{source}` should fail with `{expected}`, but failed with `{message}`");
+			assert!(
+				message.contains("reference/besl/interface#integer-textures"),
+				"`{message}` should link the integer texture specification"
+			);
+		}
 	}
 
 	/// Compiles invalid source and returns the plain-language linker diagnostic.

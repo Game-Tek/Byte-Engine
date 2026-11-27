@@ -339,14 +339,12 @@ impl<'p> Generator<'p> {
 						}
 						let _ = write!(string, " [[texture({index})]];{break_char}");
 					}
-					besl::BindingTypes::CombinedImageSampler { format, sampler } => {
-						let texture_type = match format.as_str() {
-							"ArrayTexture2D" => "texture2d_array<float>",
-							"TextureCube" => "texturecube<float>",
-							"TextureCubeArray" => "texturecube_array<float>",
-							"r8ui" | "r16ui" | "r32ui" => "texture2d<uint>",
-							_ => "texture2d<float>",
-						};
+					besl::BindingTypes::CombinedImageSampler {
+						format,
+						texels,
+						sampler,
+					} => {
+						let texture_type = super::bindings::sampled_texture_type(format, texels.is_some());
 
 						let name = Self::identifier(program.text(*name));
 						let _ = write!(string, "{texture_type} {name}");

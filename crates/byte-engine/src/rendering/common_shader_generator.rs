@@ -211,6 +211,7 @@ mod tests {
 
 		let all = VisibilityFeatures {
 			gtao: true,
+			cortao: true,
 			ssgi: true,
 			surfel_gi: true,
 			probe_gi: true,
@@ -221,8 +222,11 @@ mod tests {
 			debug_views: true,
 			material_evaluation: MaterialEvaluationMode::Pipelines,
 		};
-		let left_out: [fn(&mut VisibilityFeatures); 8] = [
+		let left_out: [fn(&mut VisibilityFeatures); 10] = [
 			|features| features.gtao = false,
+			|features| features.cortao = false,
+			// Without either technique, the code that reads ambient occlusion goes too.
+			|features| (features.gtao, features.cortao) = (false, false),
 			|features| features.ssgi = false,
 			|features| features.surfel_gi = false,
 			|features| features.probe_gi = false,

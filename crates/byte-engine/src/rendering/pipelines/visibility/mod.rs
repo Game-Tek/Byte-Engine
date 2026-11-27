@@ -1,5 +1,5 @@
 //! The visibility-buffer scene pipeline: meshlet culling, a compact visibility buffer, per-material compute
-//! shading, cascaded and local shadows, and GTAO.
+//! shading, cascaded and local shadows, and ambient occlusion.
 //!
 //! Read the module in this order:
 //!
@@ -47,7 +47,7 @@ mod tests;
 pub(crate) mod virtual_shadows;
 
 pub use features::{
-	GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER,
+	CORTAO_ENABLED_PARAMETER, GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER,
 	RENDER_PARAMETERS, SURFEL_GI_ENABLED_PARAMETER, VisibilityFeatures,
 };
 pub use geometry::GeometryCapacity;

@@ -102,9 +102,9 @@ MaterialEvaluation: layer {
 	subsurface_diffuse: descriptor<{ type: StorageImage<rgba16f>, binding: 18, access: write }>;
 	subsurface_shape: descriptor<{ type: StorageImage<rgba16f>, binding: 19, access: write }>;
 	subsurface_albedo: descriptor<{ type: StorageImage<rgba8>, binding: 20, access: write }>;
-	// GTAO's half-resolution bent normal, which specular occlusion centers the visibility cone on: its two components
-	// across the view vector, mapped from -1..1 to 0..1. See `gtao.besl`.
-	gtao_bent_normal: descriptor<{ type: Texture2D, binding: 21, access: read }>;
+	// The half-resolution bent normal of the ambient occlusion technique that ran, which specular occlusion centers the
+	// visibility cone on, stored as `bent_normal.besl` describes.
+	ambient_occlusion_bent_normal: descriptor<{ type: Texture2D, binding: 21, access: read }>;
 	// The reactive mask: how little temporal antialiasing trusts its history at each pixel. A blended surface raises it
 	// to its coverage, held to 0.9; the velocity stage clears it.
 	reactive_map: descriptor<{ type: StorageImage<r8>, binding: 22, access: write }>;

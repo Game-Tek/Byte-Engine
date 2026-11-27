@@ -1,6 +1,6 @@
 //! Per-sink GPU work: shadows, light clusters, visibility rasterization, material prepasses, the cascade fit, the
-//! max and min depth pyramids, sun visibility, GTAO, SSGI or the surfel or probe resolve, material
-//! evaluation, which also traces screen-space reflections, and the light of the height fog. GTAO runs only while its settings enable it, and SSGI, surfel
+//! max and min depth pyramids, sun visibility, ambient occlusion, SSGI or the surfel or probe resolve, material
+//! evaluation, which also traces screen-space reflections, and the light of the height fog. Ambient occlusion runs only while its settings enable it, and SSGI, surfel
 //! GI, and probe GI only in frames they light; see [`IndirectDiffuseSource`].
 //!
 //! One [`VisibilityRenderPass`] exists per sink. It owns the sink's images, buffers, and descriptor sets, and
@@ -9,6 +9,8 @@
 
 mod backdrop;
 mod fog_light;
+mod ambient_occlusion;
+mod cortao;
 mod gtao;
 mod light_clusters;
 mod materials;
@@ -67,7 +69,7 @@ pub(super) fn point_sampler() -> ghi::sampler::Builder {
 /// Returns [`point_sampler`] with a border outside the image, so lookups past an edge, such as a shadow map's, read no
 /// texel of the image.
 pub(super) fn border_sampler() -> ghi::sampler::Builder {
-	point_sampler().addressing_mode(ghi::SamplerAddressingModes::Border {})
+	point_sampler().addressing_mode(ghi::SamplerAddressingModes::Border { integer: false })
 }
 
 /// The `ComputeStage` struct is one dispatch of a visibility compute subpass, so every subpass records the same way
@@ -231,9 +233,23 @@ use self::fog_light::FogLightPass;
 pub(crate) use self::fog_light::create_fog_light_target;
 #[cfg(test)]
 pub(crate) use self::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
+pub(super) use self::ambient_occlusion::AMBIENT_OCCLUSION_PIPELINES;
+use self::ambient_occlusion::AmbientOcclusionDenoisePass;
+pub(crate) use self::ambient_occlusion::{
+	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
+	create_ambient_occlusion_targets,
+};
+pub(super) use self::cortao::CORTAO_PIPELINES;
+use self::cortao::CortaoPass;
+pub(crate) use self::cortao::{CortaoSettings, CortaoTables};
+// Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
+#[cfg(test)]
+pub(crate) use self::cortao::{
+	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
+};
 pub(super) use self::gtao::GTAO_PIPELINES;
-use self::gtao::{GtaoPass, GtaoTargets};
-pub(crate) use self::gtao::{GtaoSettings, create_gtao_targets};
+use self::gtao::GtaoPass;
+pub(crate) use self::gtao::GtaoSettings;
 use self::light_clusters::LightClusterPass;
 pub(super) use self::materials::{MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE, MATERIAL_PREPASS_PIPELINES};
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};
@@ -373,22 +389,25 @@ stage_counters! {
 	probe_trace: "probe-trace",
 	/// The blend of the listed probes' rays into their maps, and their relocation and classification.
 	probe_update: "probe-update",
-	/// The sun visibility, GTAO, and SSGI, surfel, or probe resolve dispatches, recorded interleaved so the GPU can
+	/// The sun visibility, ambient occlusion, and SSGI, surfel, or probe resolve dispatches, recorded interleaved so the GPU can
 	/// overlap them. This total is the screen passes' real cost; the per-dispatch counters after it overlap one another:
 	/// an end timestamp waits for every dispatch recorded before it, so a dispatch's time can include time other
 	/// dispatches ran alongside it.
 	screen_space: "screen-space",
 	sun_visibility_trace: "sun-visibility-trace",
 	gtao_evaluate: "gtao-evaluate",
+	/// CORTAO's pack of the depth pyramid and its normals, then its trace, which take GTAO's place.
+	cortao_prepass: "cortao-prepass",
+	cortao_trace: "cortao-trace",
 	ssgi_trace: "ssgi-trace",
 	surfel_resolve: "surfel-resolve",
 	probe_resolve: "probe-resolve",
 	sun_visibility_resolve: "sun-visibility-resolve",
-	gtao_blur: "gtao-blur",
+	ambient_occlusion_blur: "ambient-occlusion-blur",
 	ssgi_temporal: "ssgi-temporal",
 	surfel_allocate: "surfel-allocate",
 	surfel_spatial: "surfel-spatial",
-	gtao_upscale: "gtao-upscale",
+	ambient_occlusion_upscale: "ambient-occlusion-upscale",
 	/// The fog light tile pass and march.
 	fog_light: "fog-light",
 	/// Opaque material evaluation.
@@ -423,8 +442,8 @@ pub(crate) struct SinkTargets {
 	pub(crate) surfels: Option<SurfelTargets>,
 	/// The sun's contact shadows, which opaque material evaluation multiplies into the sun's shadow.
 	pub(crate) sun_visibility: SunVisibilityTargets,
-	/// The ambient occlusion GTAO writes and opaque material evaluation reads.
-	pub(crate) gtao: GtaoTargets,
+	/// The ambient occlusion the selected technique writes and opaque material evaluation reads.
+	pub(crate) ambient_occlusion: AmbientOcclusionTargets,
 	/// The half-resolution light of the height fog, which the height fog pass reads.
 	pub(crate) fog_light: ghi::BaseImageHandle,
 	/// The copy of the opaque scene that blended materials read behind their surfaces.
@@ -565,17 +584,45 @@ impl GiSettings {
 				let technique = IndirectDiffuseSource::ALL[read.choice()];
 				let (name, feature) = technique.names();
 				if !technique.built_in(settings.features) {
-					let reason = format!(
-						"GI technique `{name}` was not selected. The most likely cause is that `render.{feature}` was `false` at startup, so the technique was left out of the project's shaders. Set it to `true` in `config.json`, then rebake with `beld bake --force`. See {}.",
-						crate::online_docs_url("use/resources/bake#leave-render-features-out-of-the-bake")
-					);
-					log::warn!("{reason}");
-					return Err(reason);
+					return Err(left_out_technique("GI", name, feature));
 				}
 				Ok(Self { technique, ..settings })
 			},
 		},
 	];
+}
+
+/// Logs and returns why the `kind` technique that the setting word `name` selects wasn't selected: the project left it
+/// out of its shaders with the startup parameter `feature`.
+fn left_out_technique(kind: &str, name: &str, feature: &str) -> String {
+	let reason = format!(
+		"{kind} technique `{name}` was not selected. The most likely cause is that `render.{feature}` was `false` at startup, so the technique was left out of the project's shaders. Set it to `true` in `config.json`, then rebake with `beld bake --force`. See {}.",
+		crate::online_docs_url("use/resources/bake#leave-render-features-out-of-the-bake")
+	);
+	log::warn!("{reason}");
+	reason
+}
+
+/// Accepts `read` for a technique's startup-only `enabled` setting when it leaves the setting at `built_in`, and
+/// otherwise says what to change instead.
+///
+/// Whether a technique is built into the shaders is decided once, at startup, but every settings port receives its
+/// startup values, so the port takes that one as it is. `label` and `name` are the technique as a sentence starts and
+/// continues with it, `technique_setting` is the runtime setting that selects it, and `parameter` its startup
+/// parameter.
+fn keep_built_in(
+	read: Read,
+	built_in: bool,
+	[label, name]: [&str; 2],
+	technique_setting: &str,
+	parameter: &str,
+) -> Result<(), String> {
+	if read == Read::Bool(built_in) {
+		return Ok(());
+	}
+	Err(format!(
+		"{label} enabled was not changed from `{built_in}`. The most likely cause is that it decides once, at startup, whether {name} is built into the shaders. Select a technique at runtime with `{technique_setting}` instead, or set `{parameter}` in `config.json` and restart the application."
+	))
 }
 
 /// The `SinkHistory` struct describes what the previous frame's history images hold for one sink.
@@ -621,6 +668,10 @@ pub(crate) struct VisibilityRenderPass {
 	sun_visibility: SunVisibilityPass,
 	/// Absent when the project left GTAO out of its shaders.
 	gtao: Option<GtaoPass>,
+	/// Absent when the project left CORTAO out of its shaders.
+	cortao: Option<CortaoPass>,
+	/// The denoise and upscale every ambient occlusion technique shares. Absent when the project built none in.
+	ambient_occlusion_denoise: Option<AmbientOcclusionDenoisePass>,
 	/// Absent when the project left SSGI out of its shaders.
 	ssgi: Option<SsgiPass>,
 	/// Absent when the frame has no surfel pool to light this sink from.
@@ -652,7 +703,8 @@ impl VisibilityRenderPass {
 	/// the ones the project's material shaders were baked with; a left-out feature creates no pass and requests no
 	/// pipelines. Surfel GI lights the sink when `targets` holds surfel images, and `probe_gi` tells whether the frame
 	/// has a [`ProbeVolume`] that probe GI can light this sink from. `blue_noise` is the texture the screen-space
-	/// passes draw their per-pixel random numbers from. The velocity stage reads skinned vertices'
+	/// passes draw their per-pixel random numbers from, and `cortao_tables` the lookup tables CORTAO reads, present
+	/// when the project built CORTAO in. The velocity stage reads skinned vertices'
 	/// `previous_vertex_positions` and keeps `instance_capacity` previous model matrices.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
@@ -668,6 +720,7 @@ impl VisibilityRenderPass {
 		probe_gi: bool,
 		debug_views: crate::rendering::DebugViews,
 		blue_noise: ghi::ImageHandle,
+		cortao_tables: Option<CortaoTables>,
 		previous_vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
 		instance_capacity: u32,
 	) -> Self {
@@ -757,8 +810,8 @@ impl VisibilityRenderPass {
 		writes.extend([
 			evaluation.image("lit_map", targets.lit),
 			evaluation.buffer("lighting_data", lighting_data),
-			evaluation.sampled("ao", targets.gtao.ambient_occlusion, linear_sampler),
-			evaluation.sampled("gtao_bent_normal", targets.gtao.bent_normal, linear_sampler),
+			evaluation.sampled("ao", targets.ambient_occlusion.ambient_occlusion, linear_sampler),
+			evaluation.sampled("ambient_occlusion_bent_normal", targets.ambient_occlusion.bent_normal, linear_sampler),
 			// Material evaluation upsamples the half-resolution SSGI result itself. It fetches texels at edges, and filters the
 			// history in one read where all four texels lie on the pixel's plane.
 			evaluation.sampled("indirect_diffuse_history", targets.indirect_diffuse.history, linear_sampler),
@@ -820,11 +873,23 @@ impl VisibilityRenderPass {
 				GtaoPass::new(
 					context,
 					&pipeline_manager,
+					min_depth_pyramid.min_depth_pyramid,
+					min_depth_pyramid.view_descriptor_set,
+					targets.ambient_occlusion,
+					blue_noise,
+				)
+			}),
+			cortao: cortao_tables.map(|tables| {
+				CortaoPass::new(context, &pipeline_manager, &min_depth_pyramid, targets.ambient_occlusion, tables)
+			}),
+			ambient_occlusion_denoise: (features.gtao || features.cortao).then(|| {
+				AmbientOcclusionDenoisePass::new(
+					context,
+					&pipeline_manager,
 					depth,
 					min_depth_pyramid.min_depth_pyramid,
 					min_depth_pyramid.view_descriptor_set,
-					targets.gtao,
-					blue_noise,
+					targets.ambient_occlusion,
 				)
 			}),
 			sun_visibility,
@@ -908,8 +973,8 @@ impl VisibilityRenderPass {
 	/// lighting exposure uploaded for every sink in this frame. `indirect_diffuse` is the source the visibility pipeline
 	/// manager picked to light this frame's indirect diffuse light, and `surfels` or `probes` the frame's surfel or probe
 	/// work when it picked surfel GI or probe GI; the sink that records the frame-wide work also records the surfel grid
-	/// or the probe updates. `gtao_settings` and
-	/// `contact_shadow_settings` are the runtime controls the manager holds. `fog` is the newest height fog, which the
+	/// or the probe updates. `ambient_occlusion` is the technique that evaluates this frame's ambient occlusion, with its
+	/// tuning, or `None` when none runs, and `contact_shadow_settings` the runtime controls the manager holds. `fog` is the newest height fog, which the
 	/// sink's fog light march lights. `screen_queries` are the reads [`Self::prepare_screen_queries`] returned for this
 	/// frame, which record around the transparent layer.
 	pub(crate) fn prepare<'a>(
@@ -925,7 +990,7 @@ impl VisibilityRenderPass {
 		indirect_diffuse: Option<IndirectDiffuseSource>,
 		surfels: Option<SurfelFrame>,
 		probes: Option<ProbeFrame>,
-		gtao_settings: GtaoSettings,
+		ambient_occlusion: Option<AmbientOcclusion>,
 		contact_shadow_settings: ContactShadowSettings,
 		fog: Option<&crate::rendering::ExponentialHeightFog>,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
@@ -1017,8 +1082,25 @@ impl VisibilityRenderPass {
 			pipeline_manager,
 		)?
 		.map(|[pipeline]| pipeline);
-		let gtao = self.gtao.as_ref().filter(|_| gtao_settings.enabled);
-		let gtao_pipelines = Pipelines::optional(gtao.map(|gtao| &gtao.pipelines), pipeline_manager)?;
+		// Only the selected technique's passes run, and the denoise only with one of them.
+		let gtao = self.gtao.as_ref().zip(match ambient_occlusion {
+			Some(AmbientOcclusion::Gtao(settings)) => Some(settings),
+			_ => None,
+		});
+		let cortao = self.cortao.as_ref().zip(match ambient_occlusion {
+			Some(AmbientOcclusion::Cortao(settings)) => Some(settings),
+			_ => None,
+		});
+		let ambient_occlusion_denoise = self
+			.ambient_occlusion_denoise
+			.as_ref()
+			.filter(|_| gtao.is_some() || cortao.is_some());
+		let gtao_pipelines = Pipelines::optional(gtao.map(|(gtao, _)| &gtao.pipelines), pipeline_manager)?;
+		let cortao_pipelines = Pipelines::optional(cortao.map(|(cortao, _)| &cortao.pipelines), pipeline_manager)?;
+		let ambient_occlusion_denoise_pipelines = Pipelines::optional(
+			ambient_occlusion_denoise.map(|denoise| &denoise.pipelines),
+			pipeline_manager,
+		)?;
 		let subsurface_pipelines = Pipelines::optional(
 			self.subsurface.as_ref().map(|subsurface| &subsurface.pipelines),
 			pipeline_manager,
@@ -1045,7 +1127,13 @@ impl VisibilityRenderPass {
 		);
 		let gtao = gtao
 			.zip(gtao_pipelines)
-			.map(|(gtao, pipelines)| gtao.prepare(frame, sink, gtao_settings, pipelines));
+			.map(|((gtao, settings), pipelines)| gtao.prepare(frame, sink, settings, pipelines));
+		let cortao = cortao
+			.zip(cortao_pipelines)
+			.map(|((cortao, settings), pipelines)| cortao.prepare(frame, sink, settings, pipelines));
+		let ambient_occlusion_denoise = ambient_occlusion_denoise
+			.zip(ambient_occlusion_denoise_pipelines)
+			.map(|(denoise, pipelines)| denoise.stages(sink, pipelines));
 		let subsurface = self
 			.subsurface
 			.as_ref()
@@ -1097,7 +1185,7 @@ impl VisibilityRenderPass {
 		// frame back.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
 		let screen_space_lighting = ScreenSpaceLighting {
-			gtao: gtao.is_some(),
+			ambient_occlusion: ambient_occlusion_denoise.is_some(),
 			ssgi: ssgi.is_some(),
 			// SSGI and the surfel and probe resolves write the same indirect diffuse images.
 			indirect_diffuse: match (&ssgi, &surfel_resolve, &probe_resolve) {
@@ -1273,8 +1361,13 @@ impl VisibilityRenderPass {
 				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
 					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
 				}
-				if let Some(gtao) = &gtao {
-					c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[gtao.evaluate]));
+				if let Some(evaluate) = &gtao {
+					c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[*evaluate]));
+				}
+				// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
+				if let Some(cortao) = &cortao {
+					c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
+					c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
 				}
 				if let Some(ssgi) = &ssgi {
 					c.counter(counters.ssgi_trace, |c| record_compute_stages(c, None, &[ssgi.trace]));
@@ -1292,8 +1385,10 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[sun_visibility.resolve])
 					});
 				}
-				if let Some(gtao) = &gtao {
-					c.counter(counters.gtao_blur, |c| record_compute_stages(c, None, &[gtao.blur]));
+				if let Some(denoise) = &ambient_occlusion_denoise {
+					c.counter(counters.ambient_occlusion_blur, |c| {
+						record_compute_stages(c, None, &[denoise.blur])
+					});
 				}
 				if let Some(ssgi) = &ssgi {
 					c.counter(counters.ssgi_temporal, |c| record_compute_stages(c, None, &[ssgi.temporal]));
@@ -1307,8 +1402,10 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[surfels.spatial])
 					});
 				}
-				if let Some(gtao) = &gtao {
-					c.counter(counters.gtao_upscale, |c| record_compute_stages(c, None, &[gtao.upscale]));
+				if let Some(denoise) = &ambient_occlusion_denoise {
+					c.counter(counters.ambient_occlusion_upscale, |c| {
+						record_compute_stages(c, None, &[denoise.upscale])
+					});
 				}
 			});
 			// The march reads the shadow maps and the opaque depth, which every order above records before it.

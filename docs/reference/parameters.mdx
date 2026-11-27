@@ -105,7 +105,8 @@ two names, and `render.lights.directional.max`, which takes a count.
 
 | Name | Default | Effect |
 | --- | --- | --- |
-| `render.gtao.enabled` | `true` | Ground-truth ambient occlusion in material shaders, its pipelines, and its pass. |
+| `render.gtao.enabled` | `true` | GTAO and its pipeline, which makes `gtao` a `render.ambient-occlusion.technique` value. With `render.cortao.enabled` also `false`, material shaders hold no ambient occlusion and the shared denoise pipelines are left out. See [ambient occlusion](/docs/reference/rendering#ambient-occlusion). |
+| `render.cortao.enabled` | `false` | CORTAO and its pipelines, which makes `cortao` a `render.ambient-occlusion.technique` value. |
 | `render.ssgi.enabled` | `true` | Screen-space global illumination and its pipelines, which makes `ssgi` a `render.gi.technique` value. |
 | `render.surfel-gi.enabled` | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](/docs/reference/rendering#indirect-diffuse-light). |
 | `render.probe-gi.enabled` | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](/docs/reference/rendering#probe-gi). |
@@ -153,8 +154,8 @@ fatal, and the inspector's [configuration route](/docs/reference/inspector#confi
 or the [console's](/docs/reference/console) `set` command can change them
 while the application runs.
 
-A setting applies to every scene that has it, such as the `render.gtao.` and
-`render.lod.` settings of each scene's visibility pipeline: each scene takes an
+A setting applies to every scene that has it, such as the
+`render.ambient-occlusion.` and `render.lod.` settings of each scene's visibility pipeline: each scene takes an
 update, a listing names the setting once, and the update's event reports the
 first scene to apply it or turn it down.
 
@@ -169,9 +170,13 @@ first scene to apply it or turn it down.
 | `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
 | `render.gi.enabled` | Strict boolean | `false` | Whether a global illumination technique lights indirect diffuse light. Off, the environment lights it alone. |
 | `render.gi.technique` | `ssgi`, `surfels`, `probes`, or `baked`, in any letter case | The first built in of `ssgi`, `probes`, `surfels`, and `baked` | The technique that lights indirect diffuse light. A technique left out of the bake is rejected. |
-| `render.gtao.radius` | Finite number, zero or more | 1 | The ambient occlusion search radius in world units. |
-| `render.gtao.samples-per-ray` | 1 through 32 | 4 | Samples along each ray. |
-| `render.gtao.radial-rays` | An even number from 2 through 32 | 6 | Ray directions. |
+| `render.ambient-occlusion.enabled` | Strict boolean | `true` | Whether a technique evaluates [ambient occlusion](/docs/reference/rendering#ambient-occlusion). Off, material evaluation takes occlusion from the indirect diffuse source alone, or applies none. |
+| `render.ambient-occlusion.technique` | `gtao` or `cortao`, in any letter case | `gtao` when it's built in, otherwise `cortao` | The technique that evaluates ambient occlusion. A technique left out of the bake is rejected. |
+| `render.gtao.radius` | Finite number, zero or more | 1 | GTAO's search radius in world units. |
+| `render.gtao.samples-per-ray` | 1 through 32 | 4 | GTAO's samples along each ray. |
+| `render.gtao.radial-rays` | An even number from 2 through 32 | 6 | GTAO's ray directions. |
+| `render.cortao.radius` | Finite number, zero or more | 1 | CORTAO's search radius in world units. |
+| `render.cortao.samples` | 4 through 32 | 16 | CORTAO's depth samples for each pixel. |
 | `render.contact-shadows.distance` | Finite number, zero or more | 0.1 | The reach of each contact-shadow ray in world units. |
 | `render.lod.bias` | Finite number, zero or more | 1 | Scales the on-screen error allowed when selecting a detail level. |
 | `render.lod.small-radius` | Finite number of pixels, zero or more | 6 | The on-screen radius of an instance's bounding sphere under which the instance is small. Zero makes no instance small. |
@@ -188,9 +193,9 @@ first scene to apply it or turn it down.
 | `render.sky.haze` | Finite number, zero or more | The sky's `haze` setting, 0.05 by default | The atmosphere sky's haze, as the aerosol optical depth looking straight up from the ground. More haze brightens and whitens the sky. |
 | `render.bloom.pixel-weights` | Strict boolean | `false` | Whether bloom weighs each pixel of a 2 × 2 block by its brightness before averaging the block. Off, each block is one bilinear read: cheaper, but a cluster of bright pixels glows more. |
 
-The `enabled` names of GTAO and contact shadows double as runtime settings
-with the same meaning. `render.ssgi.enabled`, `render.surfel-gi.enabled`,
-`render.probe-gi.enabled`, the surfel capacity, the ray budgets, and the probe
+The `enabled` name of contact shadows doubles as a runtime setting with the
+same meaning. `render.gtao.enabled`, `render.cortao.enabled`,
+`render.ssgi.enabled`, `render.surfel-gi.enabled`, `render.probe-gi.enabled`, the surfel capacity, the ray budgets, and the probe
 spacing keep their startup values: a runtime update to another value is
 rejected. Pass names a default
 setup can install are `bloom`, `motion-blur`, `smaa`, `taa`, `lens-flare`,

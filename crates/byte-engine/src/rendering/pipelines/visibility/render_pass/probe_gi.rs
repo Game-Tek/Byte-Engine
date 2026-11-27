@@ -569,13 +569,8 @@ impl ProbeGiSettings {
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.built_in),
 			apply: |settings, read| {
-				if read == Read::Bool(settings.built_in) {
-					return Ok(settings);
-				}
-				Err(format!(
-					"Probe GI enabled was not changed from `{}`. The most likely cause is that it decides once, at startup, whether probe GI is built into the shaders. Select a technique at runtime with `render.gi.technique` instead, or set `render.probe-gi.enabled` in `config.json` and restart the application.",
-					settings.built_in
-				))
+				super::keep_built_in(read, settings.built_in, ["Probe GI", "probe GI"], "render.gi.technique", "render.probe-gi.enabled")
+					.map(|()| settings)
 			},
 		},
 		Setting {

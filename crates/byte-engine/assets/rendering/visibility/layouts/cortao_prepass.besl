@@ -1,0 +1,20 @@
+// The descriptor set of the CORTAO prepass: the constants, the levels of the packed image it writes, and the normals it
+// stores at full precision. The screen view constants and the depth pyramid come from `screen_trace.besl`.
+
+use ::byte_engine::rendering::visibility::layouts::cortao_common::*;
+
+// The levels of the packed image: one descriptor for each below.
+CORTAO_PACKED_LEVELS: const u32 = 5;
+
+CortaoPrepass: layer {
+	parameters: descriptor<{ type: CortaoParameters, binding: 0, access: read, memory: constant }>;
+	// Each texel holds a pixel's linear depth, as its bit pattern, with the normal in the ten low bits, or zero for the
+	// sky. A coarser level keeps one texel of each 2x2 block of the level before, picked at random each frame.
+	level_0: descriptor<{ type: StorageImage<r32ui>, binding: 1, access: write }>;
+	level_1: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: write }>;
+	level_2: descriptor<{ type: StorageImage<r32ui>, binding: 3, access: write }>;
+	level_3: descriptor<{ type: StorageImage<r32ui>, binding: 4, access: write }>;
+	level_4: descriptor<{ type: StorageImage<r32ui>, binding: 5, access: write }>;
+	// The normal rebuilt from depth, in the engine's view space, as `encode_stored_normal` stores it.
+	normal_output: descriptor<{ type: StorageImage<rg16_snorm>, binding: 6, access: write }>;
+}

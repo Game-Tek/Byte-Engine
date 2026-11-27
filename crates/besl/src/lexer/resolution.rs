@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 use super::*;
 use crate::parser;
 
+pub(super) const INTEGER_TEXTURES_DOCS_PATH: &str = "reference/besl/interface#integer-textures";
+
 const DECLARATION_ORDER_DOCS_PATH: &str = "reference/besl/language#declaration-order";
 pub(super) const MODULES_DOCS_PATH: &str = "reference/besl/language#modules";
 
@@ -246,33 +248,36 @@ pub(super) fn resolve_descriptor_type(
 		return Ok(BindingTypes::BufferArray { element, fixed: None });
 	}
 
-	if format.is_some() && !matches!(resource_type, "StorageImage" | "StorageImageArray") {
+	if format.is_some() && !matches!(resource_type, "StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D") {
 		return Err(LexError::invalid(format!(
-			"Resource type {resource_type} cannot declare a storage image format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage or StorageImageArray."
+			"Resource type {resource_type} cannot declare a texel format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage, StorageImageArray, Texture2D, or Texture3D. Remove the format."
 		)));
 	}
 
+	// A sampled texture takes a format only to hold unsigned integer texels; without one its texels are floats.
+	let texels = match (resource_type, format) {
+		("Texture2D" | "Texture3D", Some(format)) => Some(UnsignedTexels::from_token(format).ok_or_else(|| {
+			LexError::invalid(format!(
+				"{resource_type}<{format}> isn't an integer texture format. The most likely cause is a floating-point or misspelled format on a sampled texture, which takes a format only for unsigned integer texels. Use `r8ui`, `r16ui`, or `r32ui`, or remove the format. See {}.",
+				crate::online_docs_url(INTEGER_TEXTURES_DOCS_PATH)
+			))
+		})?),
+		_ => None,
+	};
+	let texture = |format: &str| {
+		Ok(BindingTypes::CombinedImageSampler {
+			format: format.to_string(),
+			texels,
+			sampler: None,
+		})
+	};
+
 	match resource_type {
-		"Texture2D" => Ok(BindingTypes::CombinedImageSampler {
-			format: String::new(),
-			sampler: None,
-		}),
-		"Texture2DArray" => Ok(BindingTypes::CombinedImageSampler {
-			format: "ArrayTexture2D".to_string(),
-			sampler: None,
-		}),
-		"Texture3D" => Ok(BindingTypes::CombinedImageSampler {
-			format: "Texture3D".to_string(),
-			sampler: None,
-		}),
-		"TextureCube" => Ok(BindingTypes::CombinedImageSampler {
-			format: "TextureCube".to_string(),
-			sampler: None,
-		}),
-		"TextureCubeArray" => Ok(BindingTypes::CombinedImageSampler {
-			format: "TextureCubeArray".to_string(),
-			sampler: None,
-		}),
+		"Texture2D" => texture(""),
+		"Texture2DArray" => texture("ArrayTexture2D"),
+		"Texture3D" => texture("Texture3D"),
+		"TextureCube" => texture("TextureCube"),
+		"TextureCubeArray" => texture("TextureCubeArray"),
 		"StorageImage" => Ok(BindingTypes::Image {
 			format: format.map(str::to_string),
 			layered: false,
@@ -926,6 +931,22 @@ pub(super) fn infer_member_type(program: &Program, source: &NodeId) -> Option<No
 		| Nodes::Specialization { r#type, .. }
 		| Nodes::Const { r#type, .. } => Some(*r#type),
 		Nodes::Expression(Expressions::VariableDeclaration { r#type, .. }) => Some(*r#type),
+		// An integer texture is the one resource whose type overload resolution needs: its reads return unsigned
+		// integers, so they take the overloads of the unsigned texture types. Other resources stay untyped.
+		Nodes::Binding {
+			r#type: BindingTypes::CombinedImageSampler {
+				format, texels: Some(_), ..
+			},
+			count: None,
+			..
+		} => builtin_type(
+			program,
+			if format == "Texture3D" {
+				UNSIGNED_TEXTURE_3D
+			} else {
+				UNSIGNED_TEXTURE_2D
+			},
+		),
 		Nodes::Expression(Expressions::Member { source, name }) => {
 			let parent_type = infer_member_type(program, source)?;
 			find_named_member_type(program, &parent_type, *name)

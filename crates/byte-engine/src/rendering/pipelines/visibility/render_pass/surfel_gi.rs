@@ -769,13 +769,8 @@ impl SurfelGiSettings {
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.built_in),
 			apply: |settings, read| {
-				if read == Read::Bool(settings.built_in) {
-					return Ok(settings);
-				}
-				Err(format!(
-					"Surfel GI enabled was not changed from `{}`. The most likely cause is that it decides once, at startup, whether surfel GI is built into the shaders. Select a technique at runtime with `render.gi.technique` instead, or set `render.surfel-gi.enabled` in `config.json` and restart the application.",
-					settings.built_in
-				))
+				super::keep_built_in(read, settings.built_in, ["Surfel GI", "surfel GI"], "render.gi.technique", "render.surfel-gi.enabled")
+					.map(|()| settings)
 			},
 		},
 		Setting {

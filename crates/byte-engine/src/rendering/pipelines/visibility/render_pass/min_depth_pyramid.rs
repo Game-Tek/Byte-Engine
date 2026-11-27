@@ -1,8 +1,8 @@
 //! Positive linear view depth, reduced into a nearest-surface pyramid that screen-space passes share.
 //!
 //! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::contact_shadows::ContactShadowPass`],
-//! [`super::gtao::GtaoPass`] and [`super::ssgi::SsgiPass`] read [`MinDepthPyramidPass::min_depth_pyramid`] and
-//! [`MinDepthPyramidPass::view_data`].
+//! [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::ssgi::SsgiPass`] read
+//! [`MinDepthPyramidPass::min_depth_pyramid`] and [`MinDepthPyramidPass::view_data`].
 
 use ghi::context::ContextCreate as _;
 use ghi::frame::Frame as _;
@@ -105,7 +105,7 @@ pub(crate) fn depth_unprojection(view: &crate::rendering::view::View) -> (f32, f
 /// disocclusion.
 pub(super) struct MinDepthPyramidPass {
 	descriptor_set: ghi::DescriptorSetHandle,
-	/// The set that holds [`Self::view_data`], which the GTAO passes bind too.
+	/// The set that holds [`Self::view_data`], which the ambient occlusion passes bind too.
 	pub(super) view_descriptor_set: ghi::DescriptorSetHandle,
 	/// The set that holds [`Self::view_data`] and the pyramid as the passes that march screen-space rays read them:
 	/// SSGI and the surfel and probe resolves.

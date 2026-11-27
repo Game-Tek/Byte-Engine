@@ -641,6 +641,8 @@ impl Program<'static> {
 			"TextureCube",
 			"TextureCubeArray",
 			"ArrayTexture2D",
+			UNSIGNED_TEXTURE_2D,
+			UNSIGNED_TEXTURE_3D,
 			"atomicu32",
 			"atomici32",
 			"AccelerationStructure",
@@ -813,12 +815,16 @@ impl BuiltinTypes {
 }
 
 /// The built-in intrinsics with one signature each, in overload order, as [`BuiltinTypes::intrinsic`] reads them.
-const INTRINSICS: [&str; 46] = [
+const INTRINSICS: [&str; 52] = [
 	"sample(texture_sampler: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f, lod: f32) -> vec4f",
 	"texture_lod(texture: Texture3D, uv: vec3f) -> vec4f",
 	"texture_lod(texture: TextureCube, direction: vec3f, lod: f32) -> vec4f",
+	// Integer textures. Each comes after the float overload of the same arity, which a resource argument of unknown
+	// type matches first; a descriptor with a texel format has a known type, so it skips the float overload.
+	"texture_lod(texture: Texture2D<uint>, uv: vec2f, lod: f32) -> vec4u",
+	"texture_lod(texture: Texture3D<uint>, uv: vec3f) -> vec4u",
 	"texture_cube_array_lod(texture: TextureCubeArray, direction: vec3f, cube: u32, lod: f32) -> vec4f",
 	"downsample_min(texture: Texture2D, uv: vec2f, lod: f32) -> f32",
 	"downsample_max(texture: Texture2D, uv: vec2f, lod: f32) -> f32",
@@ -828,11 +834,15 @@ const INTRINSICS: [&str; 46] = [
 	// with rows ordered by v.
 	"gather(texture: Texture2D, uv: vec2f) -> vec4f",
 	"gather(texture: ArrayTexture2D, uv: vec2f, layer: u32) -> vec4f",
+	"gather(texture: Texture2D<uint>, uv: vec2f) -> vec4u",
 	"fetch(texture: Texture2D, coord: vec2u) -> vec4f",
 	"fetch(texture: ArrayTexture2D, coord: vec2u, layer: u32) -> vec4f",
-	"fetch_u32(texture: Texture2D, coord: vec2u) -> u32",
+	"fetch(texture: Texture2D<uint>, coord: vec2u) -> vec4u",
 	"cross(left: vec3f, right: vec3f) -> vec3f",
 	"find_lsb(value: u32) -> u32",
+	"bit_count(value: u32) -> u32",
+	"float_bits_to_uint(value: f32) -> u32",
+	"uint_bits_to_float(value: u32) -> f32",
 	"atan2(y: f32, x: f32) -> f32",
 	"sincos(value: f32) -> vec2f",
 	"round_to_i32(value: vec2f) -> vec2i",
@@ -1261,6 +1271,44 @@ pub struct Placement {
 	pub sampler: u32,
 }
 
+/// The built-in type of a `Texture2D` descriptor with an unsigned texel format, which the integer overloads of the
+/// texture intrinsics take. Its name is no identifier, so source can't name it: a descriptor gets it from its format.
+pub(crate) const UNSIGNED_TEXTURE_2D: &str = "Texture2D<uint>";
+/// The built-in type of a `Texture3D` descriptor with an unsigned texel format; see [`UNSIGNED_TEXTURE_2D`].
+pub(crate) const UNSIGNED_TEXTURE_3D: &str = "Texture3D<uint>";
+
+/// The `UnsignedTexels` enum names the texel format an integer texture's descriptor declares, so shader generators
+/// declare the texture with unsigned texels and overload resolution reads it through the unsigned intrinsics.
+///
+/// A `Texture2D` or `Texture3D` descriptor carries one in [`BindingTypes::CombinedImageSampler`] when its type names
+/// a format, such as `Texture3D<r16ui>`. Its reads return unsigned integers and never filter. See the
+/// [integer texture specification](/docs/reference/besl/interface#integer-textures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+	feature = "serialization",
+	derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub enum UnsignedTexels {
+	/// One 8-bit unsigned integer, written `r8ui`.
+	R8,
+	/// One 16-bit unsigned integer, written `r16ui`.
+	R16,
+	/// One 32-bit unsigned integer, written `r32ui`.
+	R32,
+}
+
+impl UnsignedTexels {
+	/// Returns the format a descriptor's `token` names, or `None` when it isn't an unsigned integer format.
+	pub fn from_token(token: &str) -> Option<Self> {
+		match token {
+			"r8ui" => Some(Self::R8),
+			"r16ui" => Some(Self::R16),
+			"r32ui" => Some(Self::R32),
+			_ => None,
+		}
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingTypes {
 	Buffer {
@@ -1278,6 +1326,9 @@ pub enum BindingTypes {
 	/// A texture shaders sample. `format` names the texture shape, or is empty for a 2D texture.
 	CombinedImageSampler {
 		format: String,
+		/// The unsigned integer texels of an integer texture, or `None` for a texture of floating-point texels. See
+		/// [`UnsignedTexels`].
+		texels: Option<UnsignedTexels>,
 		/// The sampler state a `sampler` declaration fixes, or `None` when the application binds the sampler. See
 		/// [`crate::sampler`].
 		sampler: Option<crate::SamplerState>,

@@ -48,8 +48,12 @@ pub enum SamplerAddressingModes {
 	Mirror,
 	/// Clamp mode addressing.
 	Clamp,
-	/// Border mode addressing.
-	Border {},
+	/// Border mode addressing: a coordinate outside the image reads zero in every channel but alpha.
+	Border {
+		/// Whether the sampler reads an image of integer texels, such as one of [`Formats::U32`]. A border reads zero
+		/// either way, but Vulkan types the border color, and it must match the image the sampler reads.
+		integer: bool,
+	},
 }
 
 bitflags::bitflags! {
@@ -227,6 +231,10 @@ pub enum Formats {
 	Depth32,
 	/// 32 bit unsigned integer.
 	U32,
+	/// 16 bit unsigned integer, such as a texel of bit flags a shader reads unfiltered.
+	U16,
+	/// 8 bit unsigned integer.
+	U8,
 	/// BC5 block compressed format (unsigned normalized).
 	BC5,
 	/// BC5 block compressed format (signed normalized) for normal maps.
@@ -396,6 +404,12 @@ impl Formats {
 		matches!(self, Self::Depth16 | Self::Depth32)
 	}
 
+	/// Returns whether this format holds unsigned integer texels, which shaders read unfiltered: bind such an image
+	/// with a sampler whose filters are [`FilteringModes::Closest`].
+	pub const fn is_unsigned_integer(self) -> bool {
+		matches!(self, Self::U32 | Self::U16 | Self::U8)
+	}
+
 	/// Returns the byte size of one compressed block for BC formats.
 	pub fn bc_bytes_per_block(&self) -> Option<u32> {
 		match self {
@@ -494,7 +508,7 @@ impl Formats {
 
 			Formats::BC5SNORM => Some(Encodings::SignedNormalized),
 
-			Formats::U32 | Formats::BC5 | Formats::BC7 => None,
+			Formats::U32 | Formats::U16 | Formats::U8 | Formats::BC5 | Formats::BC7 => None,
 		}
 	}
 
@@ -518,7 +532,8 @@ impl Formats {
 			| Formats::RGBA8SNORM
 			| Formats::RGBA8sRGB
 			| Formats::BGRAu8
-			| Formats::BGRAsRGB => ChannelBitSize::Bits8,
+			| Formats::BGRAsRGB
+			| Formats::U8 => ChannelBitSize::Bits8,
 
 			Formats::R16F
 			| Formats::R16UNORM
@@ -536,7 +551,8 @@ impl Formats {
 			| Formats::RGBA16UNORM
 			| Formats::RGBA16SNORM
 			| Formats::RGBA16sRGB
-			| Formats::Depth16 => ChannelBitSize::Bits16,
+			| Formats::Depth16
+			| Formats::U16 => ChannelBitSize::Bits16,
 
 			Formats::R32F | Formats::R32UNORM | Formats::R32SNORM | Formats::R32sRGB | Formats::Depth32 | Formats::U32 => {
 				ChannelBitSize::Bits32
@@ -596,7 +612,7 @@ impl Formats {
 
 			Formats::Depth16 | Formats::Depth32 => ChannelLayout::Depth,
 
-			Formats::U32 => ChannelLayout::Packed,
+			Formats::U32 | Formats::U16 | Formats::U8 => ChannelLayout::Packed,
 
 			Formats::BC5 | Formats::BC5SNORM | Formats::BC7 | Formats::BC7SRGB => ChannelLayout::BC,
 		}
@@ -624,6 +640,8 @@ impl Size for Formats {
 			Formats::Depth16 => 2,
 			Formats::Depth32 => 4,
 			Formats::U32 => 4,
+			Formats::U16 => 2,
+			Formats::U8 => 1,
 			Formats::BC5 | Formats::BC5SNORM => 1,
 			Formats::BC7 | Formats::BC7SRGB => 1,
 		}

@@ -500,7 +500,6 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			"pow" if arguments.len() == 2 && super::super::is_two(program, &arguments[0]) => "exp2($1)",
 			"fetch" if arguments.len() == 3 => "$0.Load(int4($1, int($2), 0))",
 			"fetch" => "$0.Load(int3($1, 0))",
-			"fetch_u32" => "$0.Load(int3($1, 0)).x",
 			"image_load" | "image_load_u32" => "$c0",
 			"gather" if arguments.len() == 3 => "$0.Gather($s0, float3($1, float($2)))",
 			"gather" => "$0.Gather($s0, $1)",
@@ -617,6 +616,9 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					"is_normal" => "isnormal",
 					// firstbitlow already returns 0xFFFFFFFF for zero.
 					"find_lsb" => "firstbitlow",
+					"bit_count" => "countbits",
+					"float_bits_to_uint" => "asuint",
+					"uint_bits_to_float" => "asfloat",
 					"fract" => "frac",
 					"mix" => "lerp",
 					"u32" => "uint",

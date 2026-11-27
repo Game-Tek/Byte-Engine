@@ -321,7 +321,7 @@ impl Device {
 			SamplerAddressingModes::Repeat => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
 			SamplerAddressingModes::Mirror => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
 			SamplerAddressingModes::Clamp => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-			SamplerAddressingModes::Border {} => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+			SamplerAddressingModes::Border { .. } => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
 		}
 	}
 }

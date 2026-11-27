@@ -365,6 +365,26 @@ const FIND_LSB: &str = r#"
 	}
 "#;
 
+/// Reads integer textures in two and three dimensions by normalized coordinate, by texel, and by gather, and packs
+/// and counts bits with the bit intrinsics, which every backend must lower to unsigned texture types.
+#[cfg(test)]
+const INTEGER_TEXTURES: &str = r#"
+	masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
+	packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
+	masks: descriptor<{ type: Texture3D<r16ui>, binding: 1, access: read, sampler: masks_texels }>;
+	result: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: write }>;
+	main: fn () -> void {
+		let coord: vec2u = thread_id();
+		let uv: vec2f = vec2f(0.5, 0.5);
+		let texel: vec4u = texture_lod(packed, uv, 1.0);
+		let depth: f32 = uint_bits_to_float(texel.x & ~1023);
+		let mask: u32 = texture_lod(masks, vec3f(uv.x, uv.y, depth)).x;
+		let quad: vec4u = gather(packed, uv);
+		let first: vec4u = fetch(packed, coord);
+		write_u32(result, coord, bit_count(mask) + quad.x + first.x + float_bits_to_uint(depth));
+	}
+"#;
+
 /// Reads a module-level constant array.
 #[cfg(test)]
 const CONST_ARRAY: &str = r#"

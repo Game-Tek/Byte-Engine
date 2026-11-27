@@ -1,0 +1,1 @@
+{"name":"CORTAO Prepass","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/cortao-prepass.besl"}}

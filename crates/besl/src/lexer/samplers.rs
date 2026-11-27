@@ -24,7 +24,7 @@ pub(super) fn attach_sampler(
 			crate::online_docs_url(SAMPLERS_DOCS_PATH)
 		)));
 	};
-	let BindingTypes::CombinedImageSampler { format, .. } = r#type else {
+	let BindingTypes::CombinedImageSampler { format, texels, .. } = r#type else {
 		return Err(LexError::invalid(format!(
 			"Descriptor `{descriptor}` names sampler `{sampler}`, but only texture descriptors take a sampler. The most likely cause is a `sampler` property on a buffer, storage image, or acceleration structure. Delete the property. See {}.",
 			crate::online_docs_url(SAMPLERS_DOCS_PATH)
@@ -36,6 +36,12 @@ pub(super) fn attach_sampler(
 		return Err(LexError::invalid(format!(
 			"Sampler `{sampler}` filters anisotropically but doesn't filter linearly and average. The most likely cause is a `nearest` filter or a min or max reduction on an anisotropic sampler. Remove the `anisotropy` property, or the `filter`, `mip_filter`, and `reduction` properties. See {}.",
 			crate::online_docs_url(SAMPLERS_DOCS_PATH)
+		)));
+	}
+	if texels.is_some() && (state.filter != Filter::Nearest || state.mip_filter != Filter::Nearest || state.reduces()) {
+		return Err(LexError::invalid(format!(
+			"Descriptor `{descriptor}` is an integer texture, but its sampler `{sampler}` filters or reduces. The most likely cause is an omitted `filter` or `mip_filter`, which default to `linear`, and integer texels can't be blended. Set `filter: nearest` and `mip_filter: nearest` on the sampler, and remove its `reduction`. See {}.",
+			crate::online_docs_url(super::resolution::INTEGER_TEXTURES_DOCS_PATH)
 		)));
 	}
 	if state.reduces() {
@@ -64,6 +70,7 @@ pub(super) fn attach_sampler(
 	}
 	Ok(BindingTypes::CombinedImageSampler {
 		format,
+		texels,
 		sampler: Some(*state),
 	})
 }
@@ -97,9 +104,44 @@ pub(super) fn validate_sampled_read(program: &Program, intrinsic: &str, texture:
 	Ok(())
 }
 
+/// Checks that an intrinsic reads an integer texture through one of its unsigned overloads.
+///
+/// `elements` are the elements of the intrinsic call resolution picked for `texture`, the call's first argument. A
+/// call no unsigned overload matches falls back to the intrinsic's first declaration, which reads floats, so this
+/// rejects it instead of letting the platform read integer texels as floats.
+pub(super) fn validate_integer_read(
+	program: &Program,
+	intrinsic: &str,
+	elements: &[NodeId],
+	texture: &NodeId,
+) -> Result<(), LexError> {
+	if binding_texels(program, texture).is_none() {
+		return Ok(());
+	}
+	// An integer texture has a known type, so the overload resolution picked must take that type first.
+	let takes_the_texture = elements.iter().find_map(|element| match program[element].node() {
+		Nodes::Parameter { r#type, .. } => Some(super::resolution::expression_matches_type(program, texture, r#type)),
+		_ => None,
+	});
+	if takes_the_texture == Some(true) {
+		return Ok(());
+	}
+	Err(LexError::invalid(format!(
+		"`{intrinsic}` can't read an integer texture with these arguments. The most likely cause is an intrinsic that filters, such as `sample`, or a `texture_lod` call without its level on a `Texture2D`. Read the texture with `texture_lod(texture, uv, lod)`, `fetch(texture, coord)`, or `gather(texture, uv)`. See {}.",
+		crate::online_docs_url(super::resolution::INTEGER_TEXTURES_DOCS_PATH)
+	)))
+}
+
 /// Checks that a function call doesn't take a texture whose sampler reduces. A function reads its texture parameters
 /// without knowing their sampler, so it couldn't reduce where the platform doesn't.
 pub(super) fn validate_function_argument(program: &Program, function: &str, argument: &NodeId) -> Result<(), LexError> {
+	// A function's texture parameter is a `Texture2D` of float texels, so its reads would take the float overloads.
+	if binding_texels(program, argument).is_some() {
+		return Err(LexError::invalid(format!(
+			"Function `{function}` takes an integer texture. The most likely cause is a helper function that reads the texture through a parameter, which reads floating-point texels. Read the texture in the function that calls `{function}`, or pass the layer that declares it. See {}.",
+			crate::online_docs_url(super::resolution::INTEGER_TEXTURES_DOCS_PATH)
+		)));
+	}
 	match binding_sampler(program, argument) {
 		Some(state) if state.reduces() => Err(LexError::invalid(format!(
 			"Function `{function}` takes a texture whose sampler reduces with `{}`. The most likely cause is a helper function that reads a min or max texture through a parameter. Read the texture in the function that calls `{function}`, and pass the values it reads. See {}.",
@@ -115,18 +157,27 @@ pub(super) fn validate_function_argument(program: &Program, function: &str, argu
 /// Shader generators and the VM call it on a texture intrinsic's first argument, such as `occlusion_pyramid` or an
 /// indexed layer `sprites[layer]`, to lower the read with the declared state.
 pub fn binding_sampler(program: &Program, texture: &NodeId) -> Option<SamplerState> {
-	let borrowed = &program[texture];
-	match borrowed.node() {
+	// An indexed texture, `textures[i]` or `layers[i]`, reads through the sampler of the indexed descriptor.
+	match program[crate::referenced_binding(program, texture)?].node() {
 		Nodes::Binding {
 			r#type: BindingTypes::CombinedImageSampler { sampler, .. },
 			..
 		} => *sampler,
-		Nodes::Expression(Expressions::Member { source, .. }) => binding_sampler(program, source),
-		// An indexed texture, `textures[i]` or `layers[i]`, reads through the sampler of the indexed descriptor.
-		Nodes::Expression(Expressions::Accessor { left, .. }) => binding_sampler(program, left),
-		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
-			binding_sampler(program, &elements[0])
-		}
+		_ => None,
+	}
+}
+
+/// Returns the unsigned texel format of the integer texture a texture expression reads, or `None` when the texture
+/// holds floating-point texels.
+///
+/// The lexer and the VM call it on a texture intrinsic's first argument to tell an unsigned read from a float one.
+/// Next, lower the read with [`binding_sampler`]'s state.
+pub fn binding_texels(program: &Program, texture: &NodeId) -> Option<UnsignedTexels> {
+	match program[crate::referenced_binding(program, texture)?].node() {
+		Nodes::Binding {
+			r#type: BindingTypes::CombinedImageSampler { texels, .. },
+			..
+		} => *texels,
 		_ => None,
 	}
 }

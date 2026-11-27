@@ -30,7 +30,7 @@ const _: () = assert!(
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialEvaluationPushConstant {
 	evaluation_index: u32,
-	gtao: u32,
+	ambient_occlusion: u32,
 	ssgi: u32,
 	indirect_diffuse: u32,
 	/// The pool slot the first shown debug view writes.
@@ -178,8 +178,8 @@ impl MaterialPrepasses {
 /// evaluation reads only the images they wrote.
 #[derive(Clone, Copy)]
 pub(super) struct ScreenSpaceLighting {
-	/// GTAO wrote the ambient occlusion map.
-	pub(super) gtao: bool,
+	/// An ambient occlusion technique wrote the ambient occlusion map and the bent normal.
+	pub(super) ambient_occlusion: bool,
 	/// SSGI lit the frame, so material evaluation must write the diffuse radiance its next frame's rays read.
 	pub(super) ssgi: bool,
 	/// The source that wrote the indirect diffuse images, if one did.
@@ -229,9 +229,9 @@ impl MaterialEvaluationPass {
 			self.directional_shadows_descriptor_set,
 		];
 		let clears_background = pixel_lists.is_none() && phase == VisibilityPhase::Opaque;
-		// The push constant's GTAO and SSGI flags, and its indirect diffuse source.
+		// The push constant's ambient occlusion and SSGI flags, and its indirect diffuse source.
 		let flags = [
-			u32::from(screen_space_lighting.gtao),
+			u32::from(screen_space_lighting.ambient_occlusion),
 			u32::from(screen_space_lighting.ssgi),
 			screen_space_lighting
 				.indirect_diffuse
@@ -264,12 +264,12 @@ impl MaterialEvaluationPass {
 					c.start_region(|label| label.write_str(&evaluation.name));
 					let c = c.bind_compute_pipeline(evaluation.pipeline);
 					c.bind_descriptor_sets(&descriptor_sets);
-					let [gtao, ssgi, indirect_diffuse] = flags;
+					let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
 					c.write_push_constant(
 						0,
 						MaterialEvaluationPushConstant {
 							evaluation_index: evaluation.index,
-							gtao,
+							ambient_occlusion,
 							ssgi,
 							indirect_diffuse,
 							debug_view_first_slot: shown.first_slot,

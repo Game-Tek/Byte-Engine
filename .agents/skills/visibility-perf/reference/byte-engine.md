@@ -178,7 +178,8 @@ Check each of these once per session, before the first build or run:
   `{"type":"TriggerAction","target":1,"payload":{"type":"Vector3","value":[lx,ly,lz]}}` to pin the look,
   `GET /entities?name=Move` for the movement action. The inspector listens on `127.0.0.1:6680`. Startup parameters
   override as `--name=value`: `render.directional-shadows.resolution`, `render.ssgi.enabled`, `render.gtao.*`,
-  `render.contact-shadows.*`, `kill-after`, `metrics-out`. Runtime settings (`render.lod.*`, `render.gtao.*`,
+  `render.cortao.*`, `render.contact-shadows.*`, `kill-after`, `metrics-out`. Runtime settings (`render.lod.*`,
+  `render.ambient-occlusion.*`, which picks GTAO or CORTAO when `render.cortao.enabled` built it in, `render.gtao.*`,
   `render.gi.*`, `render.pass.<name>`, `render.debug.view.*`) also change live with `POST /configuration` and
   `{"parameter":"render.lod.force","value":0}`; wait for its `configuration` event to leave `pending` before you
   sample, so an A/B of a runtime setting needs no restart and keeps the same camera and warm caches.
@@ -363,7 +364,9 @@ How to prove a change pixel-identical in the model viewer, and how to measure in
   (`StageCounters`, `record_compute_stages`, the `unordered` material group); settings and `ShadowWork` in
   `manager.rs`.
 - Passes: `render_pass/sun_visibility.rs` (contact trace plus shadow resolve), `render_pass/shadows.rs` (cascade
-  raster, both pyramids, cascade fit), `render_pass/ssgi.rs`, `render_pass/gtao.rs`, `render_pass/materials.rs`.
+  raster, both pyramids, cascade fit), `render_pass/ssgi.rs`, `render_pass/ambient_occlusion.rs` (the
+  shared targets, technique choice, and denoise), `render_pass/gtao.rs`, `render_pass/cortao.rs`,
+  `render_pass/materials.rs`.
 - Shader assets: `crates/byte-engine/assets/rendering/visibility/*.besl` with `.bead` (stage, workgroup) and
   `.pipeline` beside them: `sun-visibility.besl`, `directional-shadow-depth-pyramid.besl`, `ssgi-trace.besl`,
   `ssgi-temporal.besl`, `directional-shadow-receiver-bounds.besl`, `directional-shadow-cascade-fit.besl`,

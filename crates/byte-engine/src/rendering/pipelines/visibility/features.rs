@@ -12,9 +12,12 @@ use crate::application::parameters::Parameters;
 
 /// The subtree of the parameters the features, and the rest of rendering, are read from.
 pub const RENDER_PARAMETERS: &str = "render";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds GTAO into the project. Its runtime value also
-/// turns the pass on and off.
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds GTAO into the project, so
+/// `ambient-occlusion.technique` can select it.
 pub const GTAO_ENABLED_PARAMETER: &str = "gtao.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds CORTAO into the project, so
+/// `ambient-occlusion.technique` can select it.
+pub const CORTAO_ENABLED_PARAMETER: &str = "cortao.enabled";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that builds SSGI into the project, so `gi.technique` can
 /// select it.
 pub const SSGI_ENABLED_PARAMETER: &str = "ssgi.enabled";
@@ -170,8 +173,10 @@ const ASSEMBLED_SHADERS: [&str; 6] = [
 /// `indirect_diffuse` and stays while any of them is built in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VisibilityFeatures {
-	/// Whether GTAO occlusion reaches material evaluation.
+	/// Whether GTAO can evaluate the ambient occlusion that reaches material evaluation.
 	pub gtao: bool,
+	/// Whether CORTAO can evaluate the ambient occlusion that reaches material evaluation.
+	pub cortao: bool,
 	/// Whether screen-space global illumination reaches material evaluation.
 	pub ssgi: bool,
 	/// Whether ray-traced surfel global illumination reaches material evaluation, in place of SSGI on a device that
@@ -220,6 +225,8 @@ impl Default for VisibilityFeatures {
 	fn default() -> Self {
 		Self {
 			gtao: true,
+			// GTAO evaluates ambient occlusion unless a project picks CORTAO, so only those projects carry its shaders.
+			cortao: false,
 			ssgi: true,
 			surfel_gi: false,
 			probe_gi: false,
@@ -257,6 +264,7 @@ impl VisibilityFeatures {
 		};
 		Self {
 			gtao: built_in(GTAO_ENABLED_PARAMETER, defaults.gtao),
+			cortao: built_in(CORTAO_ENABLED_PARAMETER, defaults.cortao),
 			ssgi: built_in(SSGI_ENABLED_PARAMETER, defaults.ssgi),
 			surfel_gi: built_in(SURFEL_GI_ENABLED_PARAMETER, defaults.surfel_gi),
 			probe_gi: built_in(PROBE_GI_ENABLED_PARAMETER, defaults.probe_gi),
@@ -303,14 +311,24 @@ impl VisibilityFeatures {
 	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
 	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
 	/// its own.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 16] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 18] {
 		use super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		use super::render_pass::{
-			CONTACT_SHADOW_PIPELINES, GTAO_PIPELINES, MATERIAL_PREPASS_PIPELINES, PROBE_GI_PIPELINES, RAY_HIT_PIPELINES,
-			SSGI_PIPELINES, SUBSURFACE_PIPELINES, SURFEL_GI_PIPELINES,
+			AMBIENT_OCCLUSION_PIPELINES, CONTACT_SHADOW_PIPELINES, CORTAO_PIPELINES, GTAO_PIPELINES,
+			MATERIAL_PREPASS_PIPELINES, PROBE_GI_PIPELINES, RAY_HIT_PIPELINES, SSGI_PIPELINES, SUBSURFACE_PIPELINES,
+			SURFEL_GI_PIPELINES,
 		};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
+			("cortao", "visibility/", &CORTAO_PIPELINES, self.cortao),
+			// Material evaluation reads ambient occlusion from the same images whichever technique wrote them, and the
+			// techniques share their denoise.
+			(
+				"ambient_occlusion",
+				"visibility/",
+				&AMBIENT_OCCLUSION_PIPELINES,
+				self.gtao || self.cortao,
+			),
 			("ssgi", "visibility/", &SSGI_PIPELINES, self.ssgi),
 			// Only SSGI rays read the diffuse light opaque surfaces leave, so its writes and image go with SSGI.
 			("diffuse_radiance_map", "visibility/", &[], self.ssgi),
@@ -366,7 +384,7 @@ impl VisibilityFeatures {
 
 	/// Returns whether the engine asset `id` is only used by a left-out feature, so a bake can skip it.
 	pub fn excludes(&self, id: &str) -> bool {
-		// Each pipeline and its shader share a stem, such as `gtao-upscale.pipeline` and `gtao-upscale.besl`.
+		// Each pipeline and its shader share a stem, such as `ssgi-trace.pipeline` and `ssgi-trace.besl`.
 		let Some((path, extension)) = id
 			.strip_prefix("byte_engine/rendering/")
 			.and_then(|file| file.rsplit_once('.'))
@@ -409,7 +427,7 @@ mod tests {
 	#[test]
 	fn each_parameter_leaves_out_its_feature_and_its_assets() {
 		let cases = [
-			(GTAO_ENABLED_PARAMETER, "gtao-upscale"),
+			(GTAO_ENABLED_PARAMETER, "gtao"),
 			(SSGI_ENABLED_PARAMETER, "ssgi-temporal"),
 			(SURFEL_GI_ENABLED_PARAMETER, "surfel-resolve"),
 			(CONTACT_SHADOWS_ENABLED_PARAMETER, "contact-shadows"),
@@ -435,6 +453,34 @@ mod tests {
 				.iter()
 				.filter(|(_, pipeline)| features.excludes(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline")));
 			assert_eq!(excluded.count(), 1, "parameter: {parameter}");
+		}
+	}
+
+	/// Verifies CORTAO is left out unless a project asks for it, and that the denoise both ambient occlusion techniques
+	/// share stays while either is built in.
+	#[test]
+	fn ambient_occlusion_techniques_share_the_denoise_only_one_of_them_needs() {
+		let asset = |stem: &str| format!("byte_engine/rendering/visibility/{stem}.pipeline");
+		let features = |gtao: &str, cortao: &str| {
+			VisibilityFeatures::from_parameters(
+				&[
+					Parameter::new(GTAO_ENABLED_PARAMETER, gtao),
+					Parameter::new(CORTAO_ENABLED_PARAMETER, cortao),
+				][..],
+			)
+		};
+
+		let defaults = VisibilityFeatures::default();
+		assert!(defaults.excludes(&asset("cortao")) && defaults.excludes(&asset("cortao-prepass")));
+		assert!(!defaults.excludes(&asset("gtao")) && !defaults.excludes(&asset("ambient-occlusion-upscale")));
+
+		let only_cortao = features("false", "true");
+		assert!(only_cortao.excludes(&asset("gtao")));
+		assert!(!only_cortao.excludes(&asset("cortao")) && !only_cortao.excludes(&asset("ambient-occlusion-blur-x")));
+
+		let neither = features("false", "false");
+		for stem in ["gtao", "cortao", "cortao-prepass", "ambient-occlusion-blur-x", "ambient-occlusion-upscale"] {
+			assert!(neither.excludes(&asset(stem)), "{stem}");
 		}
 	}
 
@@ -540,6 +586,7 @@ mod tests {
 	fn shared_assets_stay_when_every_feature_is_left_out() {
 		let features = VisibilityFeatures {
 			gtao: false,
+			cortao: false,
 			ssgi: false,
 			surfel_gi: false,
 			probe_gi: false,

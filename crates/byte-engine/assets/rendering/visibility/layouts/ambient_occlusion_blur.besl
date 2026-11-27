@@ -1,7 +1,7 @@
-// The descriptor set of the horizontal GTAO denoise: the linear depth that guards edges, the occlusion and bent normal
-// it filters, and the images it writes.
+// The descriptor set of the horizontal ambient occlusion denoise, which every technique's evaluation feeds: the linear
+// depth that guards edges, the occlusion and bent normal it filters, and the images it writes.
 
-GtaoBlur: layer {
+AmbientOcclusionBlur: layer {
 	linear_depth: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 	ao_source: descriptor<{ type: Texture2D, binding: 1, access: read }>;
 	ao_output: descriptor<{ type: StorageImage<r8>, binding: 2, access: write }>;

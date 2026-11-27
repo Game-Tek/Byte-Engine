@@ -596,6 +596,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 					},
 					parser::BindingResource::CombinedImageSampler { format } => BindingTypes::CombinedImageSampler {
 						format: format.to_string(),
+						texels: None,
 						sampler: None,
 					},
 				};
@@ -785,6 +786,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 								}
 								if let Some(texture) = parameters.first() {
 									super::samplers::validate_sampled_read(self.program, name, texture)?;
+									super::samplers::validate_integer_read(self.program, name, elements, texture)?;
 								}
 								// Copy the declaration's elements, so the expansion can add nodes to the program while it
 								// reads them.

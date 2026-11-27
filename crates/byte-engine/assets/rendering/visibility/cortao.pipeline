@@ -1,0 +1,1 @@
+{"name":"CORTAO","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/cortao.besl"}}

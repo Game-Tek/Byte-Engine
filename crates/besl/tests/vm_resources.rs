@@ -215,6 +215,7 @@ fn resource_using_dynamic_handle_number_remains_a_real_resource() {
 		source_name,
 		BindingTypes::CombinedImageSampler {
 			format: String::new(),
+			texels: None,
 			sampler: None,
 		},
 		dynamic_resource_slot,
@@ -499,6 +500,113 @@ fn texture_creation_rejects_overflowing_texel_counts() {
 			depth: 1,
 		}
 	);
+}
+
+/// Runs `source`, whose `main` returns `value`, with a 2x2 integer texture and its 1x1 mip at binding 0 and a 2x2x2
+/// integer texture at binding 1, and returns `value`.
+///
+/// The 2D texture holds 1 and 2 in its first row and 3 and 4 in its second, and 9 in its mip; a read off its edges
+/// returns zero. The 3D texture holds 77 at texel (1, 0, 1) and zero elsewhere.
+fn run_with_integer_textures(source: &str) -> Value {
+	let builtins = besl::Builtins::new();
+	let program = compile_to_besl(source, besl::Program::new(&builtins)).expect("Expected integer texture source to link");
+	let executable = ExecutableProgram::compile(&program).expect("Expected integer texture source to compile");
+
+	let mut packed = Texture::new(2, 2).expect("Expected a 2x2 texture");
+	for (coord, value) in [([0, 0], 1), ([1, 0], 2), ([0, 1], 3), ([1, 1], 4)] {
+		packed.write_u32(coord, value).expect("Expected an integer texel write");
+	}
+	let mut mip = Texture::new(1, 1).expect("Expected a 1x1 mip");
+	mip.write_u32([0, 0], 9).expect("Expected an integer mip write");
+	packed.add_mip(mip);
+	let mut masks = Texture::new_3d(2, 2, 2).expect("Expected a 2x2x2 texture");
+	for z in 0..2 {
+		for y in 0..2 {
+			for x in 0..2 {
+				let value = if [x, y, z] == [1, 0, 1] { 77 } else { 0 };
+				masks.write_u32_3d([x, y, z], value).expect("Expected an integer texel write");
+			}
+		}
+	}
+
+	let mut output = Buffer::new(executable.output_layout(0).expect("Expected value output").clone());
+	let mut descriptors = DescriptorBindings::new();
+	descriptors.bind_texture_with_sampler(ResourceSlot::new(0), &mut packed, Sampler::nearest_border());
+	descriptors.bind_texture(ResourceSlot::new(1), &mut masks);
+	descriptors.bind_buffer(output_slot(0), &mut output);
+	executable
+		.run_main(&mut descriptors)
+		.expect("Expected integer texture source to execute");
+	output.read("_besl_output_value").expect("Expected output value")
+}
+
+const INTEGER_TEXTURES: &str = r#"
+	masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
+	packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
+	masks: descriptor<{ type: Texture3D<r16ui>, binding: 1, access: read, sampler: masks_texels }>;
+"#;
+
+#[test]
+fn integer_textures_return_the_texel_under_a_coordinate_in_the_nearest_level() {
+	let value = run_with_integer_textures(&format!(
+		r#"{INTEGER_TEXTURES}
+		main: fn () -> output {{ value: vec4f }} {{
+			let level_zero: u32 = texture_lod(packed, vec2f(0.75, 0.25), 0.0).x;
+			// Level 0.4 is nearer level 0, and level 0.6 nearer level 1.
+			let still_level_zero: u32 = texture_lod(packed, vec2f(0.25, 0.75), 0.4).x;
+			let level_one: u32 = texture_lod(packed, vec2f(0.75, 0.25), 0.6).x;
+			let mask: u32 = texture_lod(masks, vec3f(0.75, 0.25, 0.75)).x;
+			let value: vec4f = vec4f(f32(level_zero), f32(still_level_zero), f32(level_one), f32(mask));
+			return {{ value }};
+		}}"#
+	));
+
+	assert_eq!(value, Value::Vec4F([2.0, 3.0, 9.0, 77.0]));
+}
+
+#[test]
+fn integer_textures_fetch_gather_and_read_zero_past_a_border() {
+	let value = run_with_integer_textures(&format!(
+		r#"{INTEGER_TEXTURES}
+		main: fn () -> output {{ value: vec4f }} {{
+			let fetched: vec4u = fetch(packed, vec2u(0, 1));
+			let quad: vec4u = gather(packed, vec2f(0.5, 0.5));
+			let outside: u32 = texture_lod(packed, vec2f(1.5, 0.5), 0.0).x;
+			// A read holds its texel in x and zero in the other channels.
+			let value: vec4f = vec4f(
+				f32(fetched.x + fetched.y + fetched.z + fetched.w),
+				f32(quad.x * 1000 + quad.y * 100 + quad.z * 10 + quad.w),
+				f32(outside),
+				f32(texture_lod(masks, vec3f(0.25, 0.25, 0.25)).x)
+			);
+			return {{ value }};
+		}}"#
+	));
+
+	// Gather orders the quad second row first, left then right, then the first row, right then left.
+	assert_eq!(value, Value::Vec4F([3.0, 3421.0, 0.0, 0.0]));
+}
+
+#[test]
+fn bit_intrinsics_count_bits_and_keep_float_bits_unchanged() {
+	let value = run_value_output(
+		r#"
+		main: fn () -> output { value: vec4f } {
+			// 1.0 is 0x3F800000: seven set bits, and its low ten bits are free to hold other data.
+			let one: u32 = float_bits_to_uint(1.0);
+			let packed: u32 = (one & ~1023) | 5;
+			let value: vec4f = vec4f(
+				f32(bit_count(one)),
+				uint_bits_to_float(one),
+				f32(bit_count(255)),
+				f32(float_bits_to_uint(uint_bits_to_float(packed)) & 1023)
+			);
+			return { value };
+		}
+		"#,
+	);
+
+	assert_eq!(value, Value::Vec4F([7.0, 1.0, 8.0, 5.0]));
 }
 
 #[test]

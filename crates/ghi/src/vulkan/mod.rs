@@ -336,6 +336,8 @@ pub(crate) struct Sampler {
 	min_filter: vk::Filter,
 	mipmap_mode: vk::SamplerMipmapMode,
 	address_mode: vk::SamplerAddressMode,
+	/// The color read outside the image under border addressing; see [`utils::border_color`].
+	border_color: vk::BorderColor,
 	reduction_mode: vk::SamplerReductionMode,
 	anisotropy: Option<f32>,
 	min_lod: f32,
@@ -351,6 +353,7 @@ impl Sampler {
 			min_filter: filter,
 			mipmap_mode: utils::mipmap_mode(sampler.mip_map_mode),
 			address_mode: utils::address_mode(sampler.addressing_mode),
+			border_color: utils::border_color(sampler.addressing_mode),
 			reduction_mode: utils::reduction_mode(sampler.reduction_mode),
 			anisotropy: (sampler.max_anisotropy > 1).then_some(f32::from(sampler.max_anisotropy)),
 			min_lod: 0.0,
@@ -366,7 +369,7 @@ impl Sampler {
 			.address_mode_u(self.address_mode)
 			.address_mode_v(self.address_mode)
 			.address_mode_w(self.address_mode)
-			.border_color(vk::BorderColor::FLOAT_OPAQUE_BLACK)
+			.border_color(self.border_color)
 			.anisotropy_enable(self.anisotropy.is_some())
 			.max_anisotropy(self.anisotropy.unwrap_or(0.0))
 			.min_lod(self.min_lod)

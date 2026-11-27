@@ -528,6 +528,7 @@ impl crate::context::ContextCreate for Context {
 			min_filter: filtering_mode,
 			mipmap_mode: crate::vulkan::utils::mipmap_mode(builder.mip_map_mode),
 			address_mode: crate::vulkan::utils::address_mode(builder.addressing_mode),
+			border_color: crate::vulkan::utils::border_color(builder.addressing_mode),
 			reduction_mode: crate::vulkan::utils::reduction_mode(builder.reduction_mode),
 			anisotropy: builder.anisotropy,
 			min_lod: builder.min_lod,

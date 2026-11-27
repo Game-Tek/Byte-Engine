@@ -615,7 +615,7 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 				)
 			})?),
 		),
-		besl::BindingTypes::CombinedImageSampler { format, sampler } => (
+		besl::BindingTypes::CombinedImageSampler { format, sampler, .. } => (
 			BindingKind::CombinedImageSampler {
 				view: match format.as_str() {
 					"Texture3D" => TextureView::Texture3D,

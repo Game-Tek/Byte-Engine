@@ -280,16 +280,17 @@ horizon_occlusion: fn (reflection: vec3f, geometric_normal: vec3f) -> f32 {
 }
 "#;
 
-/// Returns the share of a traced source's light that GTAO leaves: `gtao_visibility / source_visibility`, at most one.
+/// Returns the share of a traced source's light that ambient occlusion leaves: `ambient_visibility /
+/// source_visibility`, at most one.
 ///
 /// Surfel GI, probe GI, and lightmaps trace rays, so their light already holds the occlusion those rays found, and
-/// `source_visibility` is the share of them that reached the environment. Multiplying that light by GTAO's visibility
+/// `source_visibility` is the share of them that reached the environment. Multiplying that light by ambient occlusion's visibility
 /// would darken an occluder both saw twice. This is the rule the environment's visibility follows, the smaller of the
 /// two estimates, applied to light that already carries one of them; it is this engine's own rule, not a published
 /// one. See the lighting design note.
 pub(crate) const TRACED_LIGHT_OCCLUSION_SOURCE: &str = r#"
-traced_light_occlusion: fn (gtao_visibility: f32, source_visibility: f32) -> f32 {
-	return min(gtao_visibility / max(source_visibility, 0.0001), 1.0);
+traced_light_occlusion: fn (ambient_visibility: f32, source_visibility: f32) -> f32 {
+	return min(ambient_visibility / max(source_visibility, 0.0001), 1.0);
 }
 "#;
 
@@ -507,8 +508,8 @@ sample_ies_profile: fn (
 
 pub(crate) const MATERIAL_EVALUATION_SUFFIX_SOURCE: &str = r#"
 material_evaluation_suffix: fn () -> void {
-	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. GTAO and
-	// the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
+	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. Ambient
+	// occlusion and the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
 	// either may be off.
 	let environment_visibility: f32 = 1.0;
 	// The indirect diffuse source's light: what SSGI's rays hit, already weighted by the fraction of rays that hit, or
@@ -517,7 +518,7 @@ material_evaluation_suffix: fn () -> void {
 	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
 	let adds_environment_diffuse: bool = true;
 	// The mean direction of the open part of the hemisphere, which specular occlusion centers its visibility cone on.
-	// Without GTAO, the shading normal stands in.
+	// Without ambient occlusion, the shading normal stands in.
 	let bent_normal: vec3f = vec3f(normal);
 	if (!transparent) {
 		if (push_constant.indirect_diffuse == 3) {
@@ -596,14 +597,14 @@ material_evaluation_suffix: fn () -> void {
 		if (push_constant.indirect_diffuse == 2) {
 			adds_environment_diffuse = false;
 		}
-		if (push_constant.gtao != 0) {
-			let gtao_visibility: f32 = fetch(material_evaluation.ao, pixel_coordinates).x;
-			// The half-resolution bent normal blends between texels. GTAO stores its two components across the view
-			// vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to world
+		if (push_constant.ambient_occlusion != 0) {
+			let ambient_visibility: f32 = fetch(material_evaluation.ao, pixel_coordinates).x;
+			// The half-resolution bent normal blends between texels. Its technique stores its two components across the
+			// view vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to world
 			// space, where the view's up axis and V rebuild it. The bent normal lies in the hemisphere around V, which
 			// gives its third component.
 			let encoded_bent_normal: vec4f = texture_lod(
-				material_evaluation.gtao_bent_normal,
+				material_evaluation.ambient_occlusion_bent_normal,
 				vec2f(
 					(f32(pixel_coordinates.x) + 0.5) / f32(image_extent.x),
 					(f32(pixel_coordinates.y) + 0.5) / f32(image_extent.y)
@@ -619,15 +620,15 @@ material_evaluation_suffix: fn () -> void {
 				frame_t * bent_x + frame_b * bent_y + V * sqrt(max(1.0 - bent_x * bent_x - bent_y * bent_y, 0.0))
 			);
 			// Surfel, probe, and lightmap light already holds the occlusion their rays found, and `environment_visibility`
-			// is still the share of them that reached the environment, so GTAO adds only what it finds beyond that.
+			// is still the share of them that reached the environment, so ambient occlusion adds only what it finds beyond that.
 			if (push_constant.indirect_diffuse == 2 || !adds_environment_diffuse) {
 				screen_space_irradiance = screen_space_irradiance
-					* traced_light_occlusion(gtao_visibility, environment_visibility);
+					* traced_light_occlusion(ambient_visibility, environment_visibility);
 			}
 			// Both passes estimate the same visibility, so multiplying them would darken an occluder they both see
 			// twice. The smaller one keeps an occluder that only one of them resolves, such as a crease below SSGI's
 			// half resolution.
-			environment_visibility = min(environment_visibility, gtao_visibility);
+			environment_visibility = min(environment_visibility, ambient_visibility);
 		}
 	}
 	// Environment maps store arbitrary units; the intensity calibrates them to the lux their Environment requests.

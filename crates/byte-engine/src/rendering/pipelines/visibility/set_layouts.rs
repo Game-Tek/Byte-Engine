@@ -74,11 +74,17 @@ layouts! {
 	VISIBILITY_BUFFER, "layouts::visibility_buffer::VisibilityBuffer";
 	/// The per-sink set of material evaluation: the images it shades into and everything lighting reads.
 	MATERIAL_EVALUATION, "layouts::material_evaluation::MaterialEvaluation";
-	/// The screen view constants at half the sink resolution, which the min depth pyramid, GTAO, and backdrop passes share.
+	/// The screen view constants at half the sink resolution, which the min depth pyramid, ambient occlusion, and backdrop
+	/// passes share.
 	HALF_RESOLUTION_VIEW, "layouts::half_resolution_view::HalfResolutionView";
 	GTAO, "layouts::gtao::Gtao";
-	GTAO_BLUR, "layouts::gtao_blur::GtaoBlur";
-	GTAO_UPSCALE, "layouts::gtao_upscale::GtaoUpscale";
+	/// The per-sink set of the CORTAO prepass: the packed image's levels and the normals it writes.
+	CORTAO_PREPASS, "layouts::cortao_prepass::CortaoPrepass";
+	/// The per-sink set of the CORTAO trace: the packed image, the normals, the lookup tables, and its outputs.
+	CORTAO, "layouts::cortao::Cortao";
+	/// The per-sink sets of the denoise every ambient occlusion technique shares.
+	AMBIENT_OCCLUSION_BLUR, "layouts::ambient_occlusion_blur::AmbientOcclusionBlur";
+	AMBIENT_OCCLUSION_UPSCALE, "layouts::ambient_occlusion_upscale::AmbientOcclusionUpscale";
 	/// The per-sink set of the subsurface pass, which spreads subsurface pixels' diffuse light.
 	SUBSURFACE, "layouts::subsurface::Subsurface";
 	DEPTH_PYRAMID, "layouts::depth_pyramid::DepthPyramid";
@@ -149,7 +155,7 @@ mod tests {
 	use std::mem::size_of;
 
 	use super::super::layout::{ShaderMeshLevel, ShaderMeshletData};
-	use super::super::render_pass::{FogLightShaderParameters, ScreenViewData};
+	use super::super::render_pass::{CortaoShaderParameters, FogLightShaderParameters, ScreenViewData};
 	use super::super::shader_data::{
 		LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame, ShaderMesh, ShaderViewData,
 	};
@@ -169,6 +175,8 @@ mod tests {
 			(LIGHT_CLUSTERS, "lighting_data", size_of::<LightingData>()),
 			(FOG_LIGHT, "lighting_data", size_of::<LightingData>()),
 			(FOG_LIGHT, "parameters", size_of::<FogLightShaderParameters>()),
+			(CORTAO_PREPASS, "parameters", size_of::<CortaoShaderParameters>()),
+			(CORTAO, "parameters", size_of::<CortaoShaderParameters>()),
 			(
 				MATERIAL_EVALUATION,
 				"light_cluster_parameters",

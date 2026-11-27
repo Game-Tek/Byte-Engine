@@ -347,6 +347,24 @@ mod tests {
 			// GLSL's `findLSB` is signed, so the conversion makes zero yield `0xffffffff` like the BESL contract.
 			("find-lsb", FIND_LSB, vec!["uint(findLSB(bits))".into()], &[]),
 			(
+				// An integer texture is an unsigned texture, combined with its sampler into an unsigned sampler type
+				// wherever it is read. GLSL's `bitCount` is signed.
+				"integer-textures",
+				INTEGER_TEXTURES,
+				vec![
+					"uniform utexture2D".into(),
+					"uniform utexture3D".into(),
+					"textureLod(usampler2D(".into(),
+					"textureLod(usampler3D(".into(),
+					"textureGather(usampler2D(".into(),
+					"texelFetch(usampler2D(".into(),
+					"uint(bitCount(mask))".into(),
+					"floatBitsToUint(depth)".into(),
+					"uintBitsToFloat(".into(),
+				],
+				&[],
+			),
+			(
 				"atomic-compare-exchange",
 				r#"
 				shared_keys: workgroup<atomicu32, 8>;

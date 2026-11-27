@@ -532,7 +532,7 @@ pub(crate) fn apply_reflect(incident: &Value, normal: &Value) -> Result<Value, V
 
 pub(crate) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -> Result<Value, VmError> {
 	use ScalarUnaryOperator as Unary;
-	// A conversion or `find_lsb` reports the scalar type its operator reads when given any other value.
+	// A conversion or a bit intrinsic reports the scalar type its operator reads when given any other value.
 	let mismatch = |expected: ValueType| Err(type_mismatch(&expected, &value.value_type()));
 	match (operator, value) {
 		(Unary::FromF16ToF32, Value::F16(value)) => Ok(Value::F32(value.to_f32())),
@@ -548,15 +548,25 @@ pub(crate) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -
 		(Unary::FromU32ToU16, Value::U32(value)) => Ok(Value::U16(*value as u16)),
 		(Unary::FromU32ToU8, Value::U32(value)) => Ok(Value::U8(*value as u8)),
 		(Unary::FindLsb, Value::U32(value)) => Ok(Value::U32(if *value == 0 { u32::MAX } else { value.trailing_zeros() })),
+		(Unary::BitCount, Value::U32(value)) => Ok(Value::U32(value.count_ones())),
+		(Unary::FloatBitsToUint, Value::F32(value)) => Ok(Value::U32(value.to_bits())),
+		(Unary::UintBitsToFloat, Value::U32(value)) => Ok(Value::F32(f32::from_bits(*value))),
 		// Signed-to-unsigned shader casts preserve the low 32 bits for negative inputs.
 		(Unary::FromI32ToU32, Value::I32(value)) => Ok(Value::U32(*value as u32)),
 		(Unary::FromF16ToF32 | Unary::FromF16ToU32, _) => mismatch(ValueType::F16),
-		(Unary::FromF32ToF16 | Unary::FromF32ToU32, _) => mismatch(ValueType::F32),
+		(Unary::FromF32ToF16 | Unary::FromF32ToU32 | Unary::FloatBitsToUint, _) => mismatch(ValueType::F32),
 		(Unary::FromU8ToU32, _) => mismatch(ValueType::U8),
 		(Unary::FromU16ToU32, _) => mismatch(ValueType::U16),
-		(Unary::FromU32ToF32 | Unary::FromU32ToF16 | Unary::FromU32ToU16 | Unary::FromU32ToU8 | Unary::FindLsb, _) => {
-			mismatch(ValueType::U32)
-		}
+		(
+			Unary::FromU32ToF32
+			| Unary::FromU32ToF16
+			| Unary::FromU32ToU16
+			| Unary::FromU32ToU8
+			| Unary::FindLsb
+			| Unary::BitCount
+			| Unary::UintBitsToFloat,
+			_,
+		) => mismatch(ValueType::U32),
 		(Unary::FromI32ToF32 | Unary::FromI32ToF16 | Unary::FromI32ToU32, _) => mismatch(ValueType::I32),
 		(Unary::LogicalNot, Value::Bool(value)) => Ok(Value::Bool(!value)),
 		(Unary::LogicalNot, _) => mismatch(ValueType::Bool),
@@ -588,7 +598,7 @@ pub(crate) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -
 			Unary::InverseSqrt => 1.0 / value.sqrt(),
 			Unary::Log2 => value.log2(),
 			Unary::Fwidth => 0.0,
-			_ => unreachable!("Conversions, find_lsb, and the prefix operators are matched above"),
+			_ => unreachable!("Conversions, the bit intrinsics, and the prefix operators are matched above"),
 		}),
 	}
 }

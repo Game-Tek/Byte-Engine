@@ -104,6 +104,8 @@ pub(crate) mod utils {
 			Formats::Depth16 => mtl::MTLPixelFormat::Depth16Unorm,
 			Formats::Depth32 => mtl::MTLPixelFormat::Depth32Float,
 			Formats::U32 => mtl::MTLPixelFormat::R32Uint,
+			Formats::U16 => mtl::MTLPixelFormat::R16Uint,
+			Formats::U8 => mtl::MTLPixelFormat::R8Uint,
 
 			Formats::BC5 => mtl::MTLPixelFormat::BC5_RGUnorm,
 			Formats::BC5SNORM => mtl::MTLPixelFormat::BC5_RGSnorm,

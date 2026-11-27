@@ -409,8 +409,9 @@ impl Device {
 			(resource_format, d3d12::D3D12_FORMAT_SUPPORT1_TEXTURE2D, none, "2D texture")
 		});
 		if uses.intersects(Uses::Image) {
-			// Integer formats never filter, so shaders read them with loads and D3D12 reports no sampling support.
-			let sample = if format == Formats::U32 {
+			// Integer formats never filter, so D3D12 reports no sampling support for them. Shaders load them, or read
+			// them through a point sampler, which Shader Model 6.7's advanced texture operations allow.
+			let sample = if format.is_unsigned_integer() {
 				d3d12::D3D12_FORMAT_SUPPORT1_NONE
 			} else {
 				d3d12::D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
@@ -721,6 +722,8 @@ impl Device {
 			Formats::R16SNORM => Some(DXGI_FORMAT_R16_SNORM),
 			Formats::R32F => Some(DXGI_FORMAT_R32_FLOAT),
 			Formats::U32 => Some(DXGI_FORMAT_R32_UINT),
+			Formats::U16 => Some(DXGI_FORMAT_R16_UINT),
+			Formats::U8 => Some(DXGI_FORMAT_R8_UINT),
 			Formats::RG8UNORM => Some(DXGI_FORMAT_R8G8_UNORM),
 			Formats::RG8SNORM => Some(DXGI_FORMAT_R8G8_SNORM),
 			Formats::RG16F => Some(DXGI_FORMAT_R16G16_FLOAT),

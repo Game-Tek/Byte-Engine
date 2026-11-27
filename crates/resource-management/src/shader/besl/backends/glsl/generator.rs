@@ -410,8 +410,8 @@ impl<'p> Generator<'p> {
 			unreachable!("Expected a binding node.");
 		};
 		match r#type {
-			besl::BindingTypes::CombinedImageSampler { format, .. } => {
-				string.push_str(combined_sampler_type(format));
+			besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
+				string.push_str(combined_sampler_type(format, texels.is_some()));
 				string.push('(');
 				self.emit_texture_and_sampler(string, binding, index);
 				string.push(')');
@@ -716,15 +716,17 @@ fn interface_type(besl_type: &str) -> &str {
 	}
 }
 
-/// Returns how a texture of BESL format `format` is declared in the resource heap: as a texture without its sampler.
-fn texture_declaration(format: &str) -> &'static str {
-	match format {
-		"Texture3D" => "uniform texture3D",
-		"TextureCube" => "uniform textureCube",
-		"TextureCubeArray" => "uniform textureCubeArray",
-		"ArrayTexture2D" => "uniform texture2DArray",
-		"r8ui" | "r16ui" | "r32ui" => "uniform utexture2D",
-		_ => "uniform texture2D",
+/// Returns how a texture of BESL shape `format` is declared in the resource heap: as a texture without its sampler,
+/// with unsigned texels when `unsigned` says it is an integer texture.
+fn texture_declaration(format: &str, unsigned: bool) -> &'static str {
+	match (format, unsigned) {
+		("Texture3D", true) => "uniform utexture3D",
+		(_, true) => "uniform utexture2D",
+		("Texture3D", false) => "uniform texture3D",
+		("TextureCube", false) => "uniform textureCube",
+		("TextureCubeArray", false) => "uniform textureCubeArray",
+		("ArrayTexture2D", false) => "uniform texture2DArray",
+		(_, false) => "uniform texture2D",
 	}
 }
 
@@ -739,15 +741,17 @@ fn parameter_texture_type(type_name: &str) -> &'static str {
 	}
 }
 
-/// Returns the GLSL sampler type that combines a texture of BESL format `format` with a sampler.
-fn combined_sampler_type(format: &str) -> &'static str {
-	match format {
-		"Texture3D" => "sampler3D",
-		"TextureCube" => "samplerCube",
-		"TextureCubeArray" => "samplerCubeArray",
-		"ArrayTexture2D" => "sampler2DArray",
-		"r8ui" | "r16ui" | "r32ui" => "usampler2D",
-		_ => "sampler2D",
+/// Returns the GLSL sampler type that combines a texture of BESL shape `format` with a sampler. An integer texture,
+/// which `unsigned` marks, takes the type whose reads return unsigned vectors.
+fn combined_sampler_type(format: &str, unsigned: bool) -> &'static str {
+	match (format, unsigned) {
+		("Texture3D", true) => "usampler3D",
+		(_, true) => "usampler2D",
+		("Texture3D", false) => "sampler3D",
+		("TextureCube", false) => "samplerCube",
+		("TextureCubeArray", false) => "samplerCubeArray",
+		("ArrayTexture2D", false) => "sampler2DArray",
+		(_, false) => "sampler2D",
 	}
 }
 
@@ -879,7 +883,6 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				return;
 			}
 			// A sampled image is a texture without a sampler, which `texelFetch` reads like a fetch.
-			"fetch_u32" => "texelFetch($c0,0).x",
 			"image_load_u32" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0).x",
 			"image_load" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0)",
 			"fetch" if arguments.len() == 3 => "texelFetch($0$,ivec3(ivec2($1),int($2)),0)",
@@ -896,6 +899,10 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"pow" if arguments.len() == 2 && is_two(program, &arguments[0]) => "exp2($1)",
 			// findLSB returns -1 for zero, which converts to BESL's 0xFFFFFFFF.
 			"find_lsb" => "uint(findLSB($*))",
+			// bitCount returns a signed count.
+			"bit_count" => "uint(bitCount($*))",
+			"float_bits_to_uint" => "floatBitsToUint($*)",
+			"uint_bits_to_float" => "uintBitsToFloat($*)",
 			"sincos" => "vec2(sin($0), cos($0))",
 			"round_to_i32" => "ivec2(round($0))",
 			"atomic_sub" => "atomicAdd($0$,-($1))",
@@ -1048,7 +1055,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			let _ = write!(
 				string,
 				"{}(_besl_{}[nonuniformEXT({parameter})],{SAMPLER_HEAP}[nonuniformEXT({parameter}_sampler)])",
-				combined_sampler_type(type_name),
+				// A function's texture parameter never holds an integer texture; the lexer rejects the call.
+				combined_sampler_type(type_name, false),
 				parameter_texture_type(type_name),
 			);
 			return true;
@@ -1325,7 +1333,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				let sampled_image = r#type.is_sampled_image(*read, *write);
 				let binding_type = match r#type {
 					besl::BindingTypes::Image { format, layered } => {
-						let unsigned = matches!(format.as_deref(), Some("r8ui" | "r16ui" | "r32ui"));
+						let unsigned = format.as_deref().and_then(besl::UnsignedTexels::from_token).is_some();
 						match (sampled_image, unsigned, layered) {
 							(true, true, false) => "uniform utexture2D",
 							(true, false, false) => "uniform texture2D",
@@ -1338,7 +1346,9 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 						}
 					}
 					// The texture alone lives in the resource heap; its sampler is combined with it where it is read.
-					besl::BindingTypes::CombinedImageSampler { format, .. } => texture_declaration(format),
+					besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
+						texture_declaration(format, texels.is_some())
+					}
 					besl::BindingTypes::AccelerationStructure
 					| besl::BindingTypes::Buffer { .. }
 					| besl::BindingTypes::BufferArray { .. } => {

@@ -1,27 +1,29 @@
 ---
 title: Material evaluation modes
-description: Understand how the uber mode bakes its material evaluation shaders and shades the screen in tiles, why translucent materials take shaders of their own, how the masked passes test opacity in coverage shaders, how images sample at computed coordinates, where materials read the time, and the rules a change must keep.
+description: Understand how the list modes list each pipeline's pixels or tiles and hand idle tile threads its other pixels, how the uber mode bakes its material evaluation shaders and shades the screen in tiles, why translucent materials take shaders of their own, how the masked passes test opacity in coverage shaders, how images sample at computed coordinates, where materials read the time, and the rules a change must keep.
 icon: LayoutGrid
 ---
 
 Read this page before you change material evaluation, the shaders the
-visibility generator builds for it, how a bake assembles the uber shaders,
-how the masked passes test opacity, or how images sample at computed
-coordinates.
+visibility generator builds for it, the material prepasses, how a bake
+assembles the uber shaders, how the masked passes test opacity, or how images
+sample at computed coordinates.
 What each mode accepts and draws is specified under
 [materials](/docs/reference/rendering#materials) in the rendering reference,
 and how a project picks a mode is in
 [Choose how materials are evaluated](/docs/use/resources/bake#choose-how-materials-are-evaluated).
 
-## Two dispatch shapes, one surface
+## Three dispatch shapes, one surface
 
-Both modes shade a pixel with the same statements. `shader_generator/ast.rs`
+Every mode shades a pixel with the same statements. `shader_generator/ast.rs`
 splits material evaluation into pieces, and each mode takes the pieces it needs:
 
-- **Pipelines.** The pixel-list source reads the pixel from the list the
-  material prepasses wrote for the material's evaluation slot. The material
-  compiles its own shader, and each set of static values specializes it. Each
-  slot runs one indirect dispatch.
+- **Pipelines and pipeline tiles.** The list source reads the pixel from the
+  list the material prepasses wrote for the material's evaluation slot: a list
+  of pixels, or of the 8 × 8 tiles that hold any of the slot's pixels. The
+  material compiles its own shader, and each set of static values specializes
+  it. Each slot runs one indirect dispatch. Both list modes build from the
+  same sources; see [The material lists](#the-material-lists).
 - **Uber.** The tile source reads the pixel from the thread's position in an
   8 × 8 workgroup and the material from the pixel's instance. Each shader
   holds a `match` with one arm per material, and one dispatch of it covers the
@@ -33,6 +35,93 @@ suffix are shared. An arm holds the material's surface body and normal, and
 its static values as `let` literals. An arm's code is therefore what a
 specialized pipeline constant-folds, and an A/B of the modes compares dispatch
 shapes, not code.
+
+## The material lists
+
+The pipelines and pipeline-tiles modes run the same three prepasses,
+`material-count`, `material-offset`, and `pixel-mapping`, into the same buffers.
+They differ in what a list holds: a pipeline's pixels, or its 8 × 8 tiles
+followed by its pixels of the tiles that fall short of the tile threshold. The
+bake tells every pass, and the evaluation shaders, which one through two
+constants that `VisibilityFeatures::tile_list_constants` declares: `TILE_LISTS`,
+1 for tile lists and 0 for pixel lists, and `TILE_THRESHOLD`, the threshold of
+`MaterialEvaluationMode::PipelineTiles`. The bake adds them to the evaluation
+shaders the visibility generator builds and to the prepasses
+`CommonShaderGenerator` transforms. Because they're constants, the platform
+compiler folds every branch on them, and each shader holds only its mode's
+code. A runtime flag would leave both branches, and their registers, in every
+material shader. Each list mode and threshold therefore bakes its own shaders:
+`VisibilityFeatures::generator_identity` hashes the mode, threshold included,
+so switching rebakes the materials and the prepasses.
+
+The count and mapping passes share their tile code in
+`layouts/pixel_materials.besl`:
+
+- **One quad a workgroup.** Each 16 × 16 workgroup covers a quad of four
+  tiles, one pixel a thread: each run of 64 threads covers one tile, along its
+  rows, in the quad's Morton order. Each 32-thread subgroup
+  covers an 8 × 4 half of one tile.
+- **Blocks in Morton order.** The dispatch has one row of 16 workgroups for
+  each 64 × 64-pixel block of a block row. `material_dispatch_tile` reads the
+  block from the workgroup's place in the row, and the tile inside the block
+  from the six bits of its index, four tiles a workgroup: the even bits are the
+  column, the odd bits the row. Workgroups launch in index order, and both
+  passes append to the lists in launch order, so neighbouring tiles sit close
+  together in every list. `material_dispatch_threads` in
+  `render_pass/materials.rs` sizes the dispatch.
+- **A histogram with room for every key.** A pixel's key is its slot in a
+  pixel list, or its slot and its tile of the quad in a tile list, so a tile
+  is listed once for each slot it holds. `tile_histogram_add` elects one
+  subgroup leader per key and adds the key's matching pixels to the quad's
+  histogram with one atomic. The histogram has 256 entries, as many as a quad
+  has pixels, so a key always finds its entry and no pass needs a global
+  fallback.
+- **Ranks only where a pass uses them.** Only the mapping pass writes pixels,
+  so only it asks `tile_histogram_add` for each pixel's rank among the quad's
+  pixels of its key, and not for a tile list at a threshold of 1, which lists
+  no pixels. A rank is the `subgroup_exclusive_count` of the lanes that share
+  the key, plus the run its leader reserved.
+- **One reservation per key and quad.** Once the histogram is complete, one
+  thread for each key reads its `tile_histogram_pixels`. In a pixel list, or for
+  a tile below the threshold, it reserves that many entries: the count pass adds
+  them to the slot's count, and the mapping pass takes them from the slot's
+  pixel cursor and writes each pixel at its rank. For a tile at or above the
+  threshold, `tile_histogram_lists_tile` holds, and the thread reserves one entry
+  for the tile, which the mapping pass writes once; the count pass also adds
+  the tile to the slot's tiles, and the threads its other pixels leave idle to
+  the slot's idle threads. A quad reserves once where a tile would reserve four
+  times, which keeps global atomics down.
+
+The offset pass scans the counts into offsets, starts each slot's tile cursor
+at its offset and its pixel cursor after its tiles, and writes each slot's
+indirect dispatch in rows of 1,024 workgroups, so no dimension passes the
+65,535 workgroups some platforms allow: one 128-thread workgroup per two tiles,
+then one per 128 of its pixels that its tiles' idle threads can't take. A pixel
+list has no tiles and no idle threads, so the same rule gives it one workgroup
+per 128 pixels, and the pass doesn't read the list mode. `MATERIAL_EVALUATION_LIST_SOURCE` numbers the workgroups
+the same way.
+
+In a tile list's workgroups, each thread tests its tile's pixel: no surface
+covers it, or it belongs to another slot, makes the thread idle. That test is
+what keeps the dispatches of a tile list apart, because a tile where pipelines
+meet can be in several lists. An idle thread doesn't return. It claims one of
+the slot's listed pixels instead: one subgroup leader adds the subgroup's idle
+threads to the slot's claim counter in `material_claims`, and each idle thread
+takes the entry after the idle threads before it, by
+`subgroup_exclusive_count`. Claims stop at the slot's idle threads, the number
+the count pass promised, and the workgroups after the tiles shade the pixels
+past them by index. Every slot pixel is then shaded once: the claims hand out
+each entry below the idle threads to one thread, and the tiles' workgroups have
+at least that many idle threads. The claim counters start every phase at zero,
+which `MaterialPrepasses::record` clears with the counts.
+
+A tile list is shorter than a pixel list, so its mapping pass writes less, and
+a listed tile's 64 threads read neighbouring pixels. The threshold trades the
+two costs: a low one lists more tiles, whose idle threads shade pixels far from
+their tile, and a high one lists more pixels one by one. Both list modes still
+read every pixel twice, once in the count pass and once in the mapping pass.
+The idle-thread claim and the default threshold of 32 are this engine's own
+construction, not a published method; measure before you change them.
 
 ## The bake assembles the uber shaders
 
@@ -186,7 +275,7 @@ tap of every pixel in the tile lands inside it.
 
 The opaque shader of the materials that aren't translucent writes zero to the
 lit target and the diffuse radiance history where no surface was drawn, as
-pixel mapping does in the pipelines mode. It therefore runs on every frame,
+pixel mapping does in the list modes. It therefore runs on every frame,
 even with no opaque instance. The transparent
 pass returns early for a pixel whose key isn't one of its arms, because the
 instance target still holds the opaque layer where no blended surface was
@@ -194,8 +283,27 @@ drawn.
 
 ## Rules a change must keep
 
-- **Change the shared pieces.** Both modes build from the same statement
+- **Change the shared pieces.** Every mode builds from the same statement
   sources in `ast.rs`. Change a piece, never a copy of it.
+- **Keep one list path.** The list modes share their sources, passes, buffers,
+  and push constants, and differ only by `TILE_LISTS`. Put new list work in the
+  shared code with a branch on `TILE_LISTS`, not in a pass of its own.
+- **Keep the list mode a constant.** Don't move `TILE_LISTS` or
+  `TILE_THRESHOLD` into a push constant or a buffer: the platform compiler then
+  keeps both branches in every material shader.
+- **Keep the slot test.** A tile list can put a tile in the list of every slot
+  it holds, so only the slot test keeps two dispatches from writing one pixel.
+- **Claim in uniform control flow.** Every thread of a tile workgroup reaches
+  the claim's ballot, exclusive count, and broadcast, idle or not. Don't return
+  before it.
+- **Count idle threads the way evaluation finds them.** The count pass's idle
+  threads are the tile's pixels its slot doesn't cover, by the same test the
+  evaluation threads run. If the two disagree, a claim falls short and a pixel
+  goes unshaded, or a pixel is shaded twice.
+- **Number tiles in one place.** The count and mapping passes both call
+  `material_dispatch_tile`, and `material_dispatch_threads` sizes their
+  dispatch. Change the order in both together, or the two passes see different
+  tiles.
 - **Compute keys in one place.** The bake and the loader both call
   `uber_arm_key`. They read static values with `VariantModel::static_values`
   and `Variant::static_values`, which list the same values in the same order.
@@ -248,4 +356,19 @@ drawn.
   from a parameter changes by nothing, and that `time` reads the stage's
   value.
 - The features tests check that each mode keeps its own engine assets and names
-  its assembled resources, and that an unknown mode is rejected.
+  its assembled resources, that each mode bakes its own shaders, and that an
+  unknown mode is rejected.
+- The visibility prepass tests run the count, offset, and mapping passes in
+  the BESL VM. They check that every slot of a quad of 256 slots is counted and
+  mapped once, that slots shared by several subgroups of a quad map each pixel
+  once, that a tile list lists a tile once for each slot it holds and never an
+  uncovered tile, that a tile below the threshold lists its slot's pixels
+  instead, that the passes walk each block in Morton order, that the
+  dispatches come in rows and count the leftover pixels, and that only the
+  opaque phase clears uncovered pixels.
+- The visibility generator tests run the list source of a tile list in the
+  BESL VM, and check that each of the slot's pixels is shaded once, through its
+  tile, an idle thread's claim, or a workgroup after the tiles. They also lower
+  the generated shader and the prepasses for tile lists.
+- The BESL VM tests check that collectives and barriers inside called
+  functions meet their peers, which the shared tile code relies on.

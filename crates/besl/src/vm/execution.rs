@@ -12,6 +12,8 @@ enum CollectiveBehavior {
 enum FrameOutcome {
 	WorkgroupBarrier(usize),
 	SubgroupCollective(usize),
+	/// The frame reached the call at this instruction, which the scheduler runs as a frame of its own.
+	Call(usize),
 	Complete(Option<Value>),
 }
 
@@ -22,11 +24,16 @@ enum InstructionProgress {
 	Complete(Option<Value>),
 	SuspendWorkgroupBarrier,
 	SuspendSubgroupCollective,
+	SuspendCall,
 }
 
-/// The `WorkgroupLane` struct gives the scheduler one resumable frame and execution budget per invocation.
+/// The `WorkgroupLane` struct gives the scheduler one resumable call stack and execution budget per invocation, so a
+/// collective inside a called function suspends the lane like one in `main`.
 struct WorkgroupLane<'a> {
+	/// The frame that runs: `main`'s, or the innermost function's it called.
 	frame: ExecutionFrame,
+	/// The frames of the calls that wait for `frame` to return, `main`'s first. Each waits just past its call.
+	callers: Vec<ExecutionFrame>,
 	state: ExecutionState<'a>,
 	status: WorkgroupLaneStatus,
 }
@@ -152,7 +159,7 @@ impl ExecutableProgram {
 		state.leave_call();
 		match outcome? {
 			FrameOutcome::Complete(_) => Ok(()),
-			FrameOutcome::WorkgroupBarrier(_) | FrameOutcome::SubgroupCollective(_) => unreachable!(
+			FrameOutcome::WorkgroupBarrier(_) | FrameOutcome::SubgroupCollective(_) | FrameOutcome::Call(_) => unreachable!(
 				"Unexpected suspended main frame. The most likely cause is that ignored or rejected shader collectives returned a scheduler-visible outcome."
 			),
 		}
@@ -171,8 +178,9 @@ impl ExecutableProgram {
 	/// Runs one task or compute workgroup: `main` once for each of `lanes`, within the limits of `config`, with
 	/// synchronized collectives and shared workgroup storage.
 	///
-	/// Lanes run in slice order between collectives, which makes atomic compaction deterministic. Only the `main`
-	/// frame takes part in a rendezvous, so a collective in a helper function is an error.
+	/// Lanes run in slice order between collectives, which makes atomic compaction deterministic. Each lane keeps its
+	/// own call stack, so a collective in a called function waits for its peers as one in `main` does; peers meet at the
+	/// same instruction of the same function.
 	pub fn run_workgroup(
 		&self,
 		descriptors: &mut DescriptorBindings<'_>,
@@ -195,6 +203,7 @@ impl ExecutableProgram {
 			// `main` takes no arguments, so its frame never fails to reset.
 			running.push(WorkgroupLane {
 				frame: self.create_frame(descriptors, self.main_function, &[], &[])?,
+				callers: Vec::new(),
 				state: ExecutionState::new(config, *lane),
 				status: WorkgroupLaneStatus::Running,
 			});
@@ -206,17 +215,8 @@ impl ExecutableProgram {
 			}
 			loop {
 				for lane in &mut running {
-					if lane.status != WorkgroupLaneStatus::Running {
-						continue;
-					}
-					match self.execute_frame(&mut lane.frame, descriptors, &mut lane.state, CollectiveBehavior::Suspend)? {
-						FrameOutcome::WorkgroupBarrier(instruction_index) => {
-							lane.status = WorkgroupLaneStatus::WorkgroupBarrier(instruction_index);
-						}
-						FrameOutcome::SubgroupCollective(instruction_index) => {
-							lane.status = WorkgroupLaneStatus::SubgroupCollective(instruction_index);
-						}
-						FrameOutcome::Complete(_) => lane.status = WorkgroupLaneStatus::Complete,
+					if lane.status == WorkgroupLaneStatus::Running {
+						self.run_workgroup_lane(lane, descriptors)?;
 					}
 				}
 
@@ -237,8 +237,62 @@ impl ExecutableProgram {
 		})();
 		for lane in running {
 			descriptors.release_execution_frame(lane.frame);
+			for caller in lane.callers {
+				descriptors.release_execution_frame(caller);
+			}
 		}
 		result
+	}
+
+	/// Runs one lane of a workgroup until it reaches a collective or `main` returns, entering and leaving the
+	/// functions it calls on its own call stack.
+	fn run_workgroup_lane(&self, lane: &mut WorkgroupLane<'_>, descriptors: &mut DescriptorBindings<'_>) -> Result<(), VmError> {
+		loop {
+			match self.execute_frame(&mut lane.frame, descriptors, &mut lane.state, CollectiveBehavior::Suspend)? {
+				FrameOutcome::WorkgroupBarrier(instruction_index) => {
+					lane.status = WorkgroupLaneStatus::WorkgroupBarrier(instruction_index);
+					return Ok(());
+				}
+				FrameOutcome::SubgroupCollective(instruction_index) => {
+					lane.status = WorkgroupLaneStatus::SubgroupCollective(instruction_index);
+					return Ok(());
+				}
+				FrameOutcome::Call(instruction_index) => {
+					let Instruction::Control(ControlInstruction::Call { function, arguments, .. }) =
+						&self.functions[lane.frame.function_index].instructions[instruction_index]
+					else {
+						unreachable!("A call suspension names its call instruction")
+					};
+					lane.state.enter_call()?;
+					let callee = self.create_frame(descriptors, *function, arguments, &lane.frame.registers)?;
+					// The caller resumes past its call once the callee returns.
+					lane.frame.instruction_index = instruction_index + 1;
+					lane.callers.push(std::mem::replace(&mut lane.frame, callee));
+				}
+				FrameOutcome::Complete(value) => {
+					let Some(caller) = lane.callers.pop() else {
+						lane.status = WorkgroupLaneStatus::Complete;
+						return Ok(());
+					};
+					lane.state.leave_call();
+					let callee = std::mem::replace(&mut lane.frame, caller);
+					descriptors.release_execution_frame(callee);
+					// A discard ends the whole invocation, as it does when calls run nested.
+					if lane.state.discarded {
+						lane.status = WorkgroupLaneStatus::Complete;
+						return Ok(());
+					}
+					let Instruction::Control(ControlInstruction::Call { register, .. }) =
+						&self.functions[lane.frame.function_index].instructions[lane.frame.instruction_index - 1]
+					else {
+						unreachable!("A caller waits just past its call instruction")
+					};
+					if let Some(register) = register {
+						lane.frame.registers[*register] = value;
+					}
+				}
+			}
+		}
 	}
 
 	/// Resumes every subgroup whose active lanes reached the same collective instruction.
@@ -324,6 +378,20 @@ impl ExecutableProgram {
 					lanes[*lane_index].frame.registers[*register] = Some(Value::Vec4U(mask));
 				}
 			}
+			Instruction::SubgroupExclusiveCount { register, predicate } => {
+				// Each lane counts the true predicates of the lanes whose local index is below its own.
+				let mut passing = Vec::with_capacity(subgroup.len());
+				for lane_index in subgroup {
+					if expect_bool(register_ref(&lanes[*lane_index].frame.registers, *predicate)?)? {
+						passing.push(lanes[*lane_index].state.lane.thread_idx % subgroup_size);
+					}
+				}
+				for lane_index in subgroup {
+					let local_lane = lanes[*lane_index].state.lane.thread_idx % subgroup_size;
+					let count = passing.iter().filter(|passing_lane| **passing_lane < local_lane).count() as u32;
+					lanes[*lane_index].frame.registers[*register] = Some(Value::U32(count));
+				}
+			}
 			Instruction::SubgroupBroadcast {
 				register,
 				value,
@@ -400,8 +468,8 @@ impl ExecutableProgram {
 
 	/// Resumes a workgroup only when every invocation reached the same barrier.
 	fn resume_workgroup_barrier(&self, lanes: &mut [WorkgroupLane<'_>]) -> Result<bool, VmError> {
-		let Some(expected_instruction) = lanes.iter().find_map(|lane| match lane.status {
-			WorkgroupLaneStatus::WorkgroupBarrier(instruction_index) => Some(instruction_index),
+		let Some((expected_function, expected_instruction)) = lanes.iter().find_map(|lane| match lane.status {
+			WorkgroupLaneStatus::WorkgroupBarrier(instruction_index) => Some((lane.frame.function_index, instruction_index)),
 			_ => None,
 		}) else {
 			return Ok(false);
@@ -409,7 +477,9 @@ impl ExecutableProgram {
 
 		for (lane_index, lane) in lanes.iter().enumerate() {
 			match lane.status {
-				WorkgroupLaneStatus::WorkgroupBarrier(found_instruction) if found_instruction == expected_instruction => {}
+				// Lanes meet at one barrier: the same instruction of the same function.
+				WorkgroupLaneStatus::WorkgroupBarrier(found_instruction)
+					if found_instruction == expected_instruction && lane.frame.function_index == expected_function => {}
 				WorkgroupLaneStatus::WorkgroupBarrier(found_instruction) => {
 					return Err(VmError::DivergentWorkgroupBarrier {
 						lane: lane_index,
@@ -450,7 +520,7 @@ impl ExecutableProgram {
 			descriptors.release_execution_frame(frame);
 			match outcome? {
 				FrameOutcome::Complete(value) => Ok(value),
-				FrameOutcome::WorkgroupBarrier(_) | FrameOutcome::SubgroupCollective(_) => unreachable!(
+				FrameOutcome::WorkgroupBarrier(_) | FrameOutcome::SubgroupCollective(_) | FrameOutcome::Call(_) => unreachable!(
 					"Unexpected nested collective suspension. The most likely cause is that nested execution stopped rejecting shader collectives."
 				),
 			}
@@ -503,6 +573,8 @@ impl ExecutableProgram {
 				InstructionProgress::SuspendSubgroupCollective => {
 					return Ok(FrameOutcome::SubgroupCollective(frame.instruction_index));
 				}
+				// The scheduler runs the callee and moves this frame past the call when it returns.
+				InstructionProgress::SuspendCall => return Ok(FrameOutcome::Call(frame.instruction_index)),
 			}
 		}
 
@@ -555,6 +627,9 @@ impl ExecutableProgram {
 			}
 			Instruction::SubgroupBallot { register, predicate } => {
 				return Self::execute_subgroup_ballot(*register, *predicate, registers, collective_behavior);
+			}
+			Instruction::SubgroupExclusiveCount { register, .. } => {
+				return Self::execute_subgroup_exclusive_count(*register, registers, collective_behavior);
 			}
 			Instruction::SubgroupBroadcast { .. } | Instruction::SubgroupShuffleXor { .. } => {
 				return Self::execute_subgroup_exchange(collective_behavior);
@@ -783,6 +858,25 @@ impl ExecutableProgram {
 			CollectiveBehavior::Ignore => {
 				let predicate = expect_bool(register_ref(registers, predicate)?)?;
 				registers[register] = Some(Value::Vec4U([predicate as u32, 0, 0, 0]));
+				Ok(InstructionProgress::Advance)
+			}
+			CollectiveBehavior::Suspend => Ok(InstructionProgress::SuspendSubgroupCollective),
+			CollectiveBehavior::Reject => Err(VmError::UnsupportedStatement {
+				message: "Subgroup collectives inside called functions cannot participate in workgroup rendezvous".to_string(),
+			}),
+		}
+	}
+
+	/// Counts no earlier lane for a lane that runs alone, or suspends or rejects the count like
+	/// [`Self::execute_subgroup_ballot`].
+	fn execute_subgroup_exclusive_count(
+		register: usize,
+		registers: &mut [Option<Value>],
+		collective_behavior: CollectiveBehavior,
+	) -> Result<InstructionProgress, VmError> {
+		match collective_behavior {
+			CollectiveBehavior::Ignore => {
+				registers[register] = Some(Value::U32(0));
 				Ok(InstructionProgress::Advance)
 			}
 			CollectiveBehavior::Suspend => Ok(InstructionProgress::SuspendSubgroupCollective),
@@ -1337,19 +1431,12 @@ impl ExecutableProgram {
 				function,
 				arguments,
 			} => {
-				// Scheduled task lanes cannot preserve a nested call stack across a rendezvous; ordinary invocations may ignore it.
-				let nested_collective_behavior = match collective_behavior {
-					CollectiveBehavior::Ignore => CollectiveBehavior::Ignore,
-					CollectiveBehavior::Suspend | CollectiveBehavior::Reject => CollectiveBehavior::Reject,
-				};
-				let value = self.execute_function(
-					*function,
-					arguments,
-					registers,
-					descriptors,
-					state,
-					nested_collective_behavior,
-				)?;
+				// A scheduled lane runs the callee on its own call stack, so collectives inside it can suspend the lane.
+				// Ordinary invocations ignore collectives, and ray tracing invocations reject them, at any depth.
+				if let CollectiveBehavior::Suspend = collective_behavior {
+					return Ok(InstructionProgress::SuspendCall);
+				}
+				let value = self.execute_function(*function, arguments, registers, descriptors, state, collective_behavior)?;
 				if state.discarded {
 					return Ok(InstructionProgress::Complete(None));
 				}

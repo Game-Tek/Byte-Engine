@@ -918,6 +918,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"threadgroup_position" => "uint(gl_WorkGroupID.x)",
 			"subgroup_ballot_any" => "any(notEqual($0, uvec4(0u)))",
 			"subgroup_ballot_and_not" => "($0 & ~$1)",
+			"subgroup_exclusive_count" => "subgroupBallotExclusiveBitCount(subgroupBallot($0))",
 			"workgroup_barrier" => "barrier()",
 			// The task entry point emits the mesh grid from this count once `main` returns. See `mesh_shading.rs`.
 			"set_task_mesh_output_count" => {

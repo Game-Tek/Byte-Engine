@@ -815,7 +815,7 @@ impl BuiltinTypes {
 }
 
 /// The built-in intrinsics with one signature each, in overload order, as [`BuiltinTypes::intrinsic`] reads them.
-const INTRINSICS: [&str; 52] = [
+const INTRINSICS: [&str; 53] = [
 	"sample(texture_sampler: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f, lod: f32) -> vec4f",
@@ -851,6 +851,7 @@ const INTRINSICS: [&str; 52] = [
 	"subgroup_ballot_find_lsb(mask: vec4u) -> u32",
 	"subgroup_ballot_count(mask: vec4u) -> u32",
 	"subgroup_ballot_and_not(mask: vec4u, removed: vec4u) -> vec4u",
+	"subgroup_exclusive_count(predicate: bool) -> u32",
 	"subgroup_broadcast_u32(value: u32, source_lane: u32) -> u32",
 	"subgroup_broadcast_f32(value: f32, source_lane: u32) -> f32",
 	"subgroup_shuffle_xor_f32(value: f32, mask: u32) -> f32",

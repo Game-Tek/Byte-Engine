@@ -162,8 +162,11 @@ skips everything else.
 
 Set `render.material-evaluation` in `config.json` to choose how the visibility
 pipeline shades materials. The default, `pipelines`, gives every material
-program its own pipeline. `uber` bakes one shader for each of the opaque and
-transparent phases, holding every material in the bake:
+program its own pipeline, and each pipeline shades a list of its pixels.
+`pipeline-tiles` uses the same pipelines, but each one shades a list of the
+8 × 8-pixel tiles where it covers at least `render.material-tiles.threshold`
+of the 64 pixels, 32 unless you set it, and its other pixels one by one. `uber` bakes one shader for each of the
+opaque and transparent phases, holding every material in the bake:
 
 ```json
 {
@@ -173,10 +176,10 @@ transparent phases, holding every material in the bake:
 }
 ```
 
-The two shaders have no asset of their own: BELD bakes them last, from every
+The uber shaders have no asset of their own: BELD bakes them last, from every
 material in the resource store, and skips them when no material changed. After
-you change the mode, run `beld bake` again.
-A material baked in one mode doesn't carry what the other mode needs. See
+you change the mode, run `beld bake` again: each mode bakes its materials for
+the way it shades them. See
 [materials](/docs/reference/rendering#materials) for what each mode does.
 
 ## Bake only what your application uses

@@ -230,6 +230,7 @@ mod tests {
 					"subgroupBroadcast(uint(gl_LocalInvocationIndex),leader)".into(),
 					"subgroupBallotFindLSB(mask)".into(),
 					"subgroupBallotBitCount(remaining)".into(),
+					"subgroupBallotExclusiveBitCount(subgroupBallot(value==0))".into(),
 				],
 				&[],
 			),

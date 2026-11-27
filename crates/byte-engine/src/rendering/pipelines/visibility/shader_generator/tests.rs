@@ -575,19 +575,24 @@ async fn material_evaluation_lowers_to_the_platform_shader_language() {
 
 	// The textured graph reaches every optional reconstruction: texture coordinates, the tangent frame, and samples.
 	// The world-mapped graph samples at computed coordinates. The dynamic graph reads the parameter buffer at every
-	// value width.
-	for (source, parameters) in [
-		(TEXTURED_GRAPH, textured_parameters()),
-		(WORLD_MAPPED_GRAPH, textured_parameters()),
-		(BACKDROP_GRAPH, textured_parameters()),
-		(TRANSLUCENT_GRAPH, textured_parameters()),
-		(SKIN_GRAPH, textured_parameters()),
-		(DYNAMIC_GRAPH, dynamic_parameters()),
+	// value width. Each list mode compiles its own list source, so the textured graph also lowers for tile lists.
+	let tiles = MaterialEvaluationMode::PipelineTiles {
+		threshold: super::super::features::DEFAULT_TILE_THRESHOLD,
+	};
+	for (source, parameters, material_evaluation) in [
+		(TEXTURED_GRAPH, textured_parameters(), MaterialEvaluationMode::Pipelines),
+		(TEXTURED_GRAPH, textured_parameters(), tiles),
+		(WORLD_MAPPED_GRAPH, textured_parameters(), MaterialEvaluationMode::Pipelines),
+		(BACKDROP_GRAPH, textured_parameters(), MaterialEvaluationMode::Pipelines),
+		(TRANSLUCENT_GRAPH, textured_parameters(), MaterialEvaluationMode::Pipelines),
+		(SKIN_GRAPH, textured_parameters(), MaterialEvaluationMode::Pipelines),
+		(DYNAMIC_GRAPH, dynamic_parameters(), MaterialEvaluationMode::Pipelines),
 	] {
 		let graph = graph(source);
 		// Subsurface scattering is left out by default; build it in so its writes reach the platform compiler too.
 		let shader = material_generator_with(VisibilityFeatures {
 			subsurface: true,
+			material_evaluation,
 			..Default::default()
 		})
 		.generate(&graph, &parameters, &modules)
@@ -1530,6 +1535,144 @@ fn directional_shadow_cascades_scale_fit_and_hold_receivers_in_the_besl_vm() {
 	}
 }
 
+/// Verifies the list source of a tile list at the default threshold shades each pixel of its slot exactly once, whether
+/// the pixel comes through its tile, through a tile thread another slot's pixel left idle, or through a workgroup after
+/// the tiles, and shades no pixel of another slot.
+#[test]
+fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_vm() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	let mut statements = Vec::new();
+	let mut list = parse_besl_function(MATERIAL_EVALUATION_LIST_SOURCE);
+	let besl::parser::Nodes::Function { statements: body, .. } = list.node_mut() else {
+		unreachable!()
+	};
+	statements.append(body);
+	let mut output = parse_besl_function(
+		r#"result: fn () -> void {
+			atomic_add(results.shaded[pixel_coordinates.y * 16 + pixel_coordinates.x], 1);
+		}"#,
+	);
+	let besl::parser::Nodes::Function { statements: output, .. } = output.node_mut() else {
+		unreachable!()
+	};
+	statements.append(output);
+	let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
+	let mut root = layered_program(
+		main,
+		&MATERIAL_EVALUATION_LAYERS,
+		&MATERIAL_EVALUATION_MODULES,
+		modules.get(&MATERIAL_EVALUATION_MODULES),
+	)
+	.unwrap();
+	root.add(
+		common_shader_module()
+			.into_iter()
+			.chain(visibility_shader_module(false))
+			.collect(),
+	);
+	// The counts are atomic, so the results buffer is read-write.
+	root.add(vec![Node::binding("results", Node::buffer(vec![Node::member("shaded", "atomicu32[256]")]), 0, true, true)]);
+	let features = VisibilityFeatures {
+		material_evaluation: MaterialEvaluationMode::PipelineTiles {
+			threshold: super::super::features::DEFAULT_TILE_THRESHOLD,
+		},
+		..Default::default()
+	};
+	root.add(features.tile_list_constants().to_vec());
+	let mut program = besl::lex(&builtins, root).expect("tile list source links");
+	let main = program.get_main().unwrap();
+	besl::optimization::optimize(&mut program, &main);
+	let executable = compile(&program);
+
+	// A 16 x 16 image of four tiles. Mesh 0 is in slot 0, the slot the dispatch shades, and mesh 1 in slot 1. Slot 0
+	// covers 40 pixels of tile (0, 0), which it lists as a tile that leaves 24 threads idle; slot 1 covers the rest of
+	// that tile. Slot 0 also covers 10 pixels of tile (0, 1) and, in the first case, 20 of tile (1, 0), which it lists
+	// one by one: more pixels than idle threads, so a second workgroup shades the rest, then fewer.
+	for (covers_tile_1_0, groups) in [(true, 2), (false, 1)] {
+		let slot_of = |x: u32, y: u32| -> Option<u32> {
+			match (x / 8, y / 8) {
+				(0, 0) => Some(u32::from(y >= 5)),
+				(1, 0) => (covers_tile_1_0 && x < 13 && y < 4).then_some(0),
+				(0, 1) => Some(u32::from(!(x == 0 || (x == 1 && y < 10)))),
+				_ => Some(1),
+			}
+		};
+		let mut instances = Texture::new(16, 16).unwrap();
+		let mut triangles = Texture::new(16, 16).unwrap();
+		let mut listed_pixels = Vec::new();
+		for y in 0..16 {
+			for x in 0..16 {
+				let slot = slot_of(x, y);
+				instances.write_u32([x, y], slot.unwrap_or(u32::MAX)).unwrap();
+				triangles.write_u32([x, y], 0).unwrap();
+				if slot == Some(0) && (x >= 8 || y >= 8) {
+					listed_pixels.push([x as u16 + 1, y as u16 + 1]);
+				}
+			}
+		}
+		let pixel_count = listed_pixels.len() as u32;
+		assert_eq!(pixel_count, if covers_tile_1_0 { 30 } else { 10 });
+
+		// Slot 0's list starts at entry 3: its tile, then its other pixels.
+		let mut counts = executable.buffer("material_count");
+		let mut offsets = executable.buffer("material_offset");
+		let mut mapping = executable.buffer("pixel_mapping");
+		let mut claims = executable.buffer("material_claims");
+		let mut meshes = executable.array_buffer("meshes", 2);
+		let mut evaluations = executable.buffer("material_evaluations");
+		for (member, value) in [("material_count", 1 + pixel_count), ("material_tiles", 1), ("material_idle_threads", 24)] {
+			counts.write(Place::from(member).at(0), Value::U32(value)).unwrap();
+		}
+		offsets.write(0, Value::U32(3)).unwrap();
+		mapping.write(3, Value::Vec2U16([1, 1])).unwrap();
+		for (entry, pixel) in listed_pixels.iter().enumerate() {
+			mapping.write(4 + entry, Value::Vec2U16(*pixel)).unwrap();
+		}
+		for mesh in [0, 1] {
+			meshes.write(Place::from(mesh).member("material"), Value::U32(mesh as u32)).unwrap();
+			evaluations.write(mesh, Value::U32(mesh as u32)).unwrap();
+		}
+		let mut push_constant = executable.push_constant_buffer();
+		let mut results = executable.buffer("results");
+
+		for group in 0..groups {
+			let mut descriptors = executable.bindings();
+			descriptors.bind_buffer("material_count", &mut counts);
+			descriptors.bind_buffer("material_offset", &mut offsets);
+			descriptors.bind_buffer("pixel_mapping", &mut mapping);
+			descriptors.bind_buffer("material_claims", &mut claims);
+			descriptors.bind_buffer("meshes", &mut meshes);
+			descriptors.bind_buffer("material_evaluations", &mut evaluations);
+			descriptors.bind_image("primitive_index", &mut triangles);
+			descriptors.bind_image("instance_index", &mut instances);
+			descriptors.bind_push_constant(&mut push_constant);
+			descriptors.bind_buffer("results", &mut results);
+			let lanes: [besl::vm::Lane; 128] = std::array::from_fn(|lane| besl::vm::Lane {
+				thread_idx: lane as u32,
+				thread_id: [group * 128 + lane as u32, 0],
+				..besl::vm::Lane::default()
+			});
+			executable
+				.run_workgroup(&mut descriptors, &crate::rendering::shader_vm_test::config(), &lanes)
+				.expect("The tile list source failed in the BESL VM. The most likely cause is a subgroup collective that not every lane reaches.");
+		}
+
+		for y in 0..16 {
+			for x in 0..16 {
+				let shaded = results
+					.read_as::<u32>(Place::from("shaded").at((y * 16 + x) as usize))
+					.unwrap();
+				let expected = u32::from(slot_of(x, y) == Some(0));
+				assert_eq!(
+					shaded, expected,
+					"Pixel ({x}, {y}) was shaded {shaded} times ({covers_tile_1_0}). The most likely cause is an idle thread claiming a pixel a later workgroup also shades."
+				);
+			}
+		}
+	}
+}
+
 /// Reconstructs a visible triangle whose smooth normals point sideways: reflection visibility must still use its plane.
 #[test]
 fn material_reflection_surface_normal_follows_the_triangle_in_the_besl_vm() {
@@ -1572,14 +1715,18 @@ fn material_reflection_surface_normal_follows_the_triangle_in_the_besl_vm() {
 			.chain(visibility_shader_module(false))
 			.collect(),
 	);
-	root.add(vec![results_binding(
-		vec![
-			Node::member("surface", "vec3f"),
-			Node::member("shading", "vec3f"),
-			Node::member("into_surface", "f32"),
-		],
-		0,
-	)]);
+	root.add(vec![
+		results_binding(
+			vec![
+				Node::member("surface", "vec3f"),
+				Node::member("shading", "vec3f"),
+				Node::member("into_surface", "f32"),
+			],
+			0,
+		),
+	]);
+	// The fixture's pixel comes from a pixel list.
+	root.add(VisibilityFeatures::default().tile_list_constants().to_vec());
 	let mut program = besl::lex(&builtins, root).expect("material reconstruction links");
 	let main = program.get_main().unwrap();
 	besl::optimization::optimize(&mut program, &main);
@@ -1596,6 +1743,8 @@ fn material_reflection_surface_normal_follows_the_triangle_in_the_besl_vm() {
 		"material_offset",
 		"pixel_mapping",
 		"mesh_levels",
+		// Every material of the fixture is in slot 0, the slot the dispatch shades.
+		"material_evaluations",
 	];
 	// The triangle supplies three entries in each runtime-sized vertex/index stream.
 	let mut inputs: Vec<_> = names
@@ -1619,7 +1768,7 @@ fn material_reflection_surface_normal_follows_the_triangle_in_the_besl_vm() {
 		inputs[3].write(index, Value::Vec2U16([65535, 32768])).unwrap();
 		inputs[4].write(index, Value::U16(index as u16)).unwrap();
 	}
-	inputs[7].write(0, Value::U32(1)).unwrap();
+	inputs[7].write(Place::from("material_count").at(0), Value::U32(1)).unwrap();
 	inputs[9].write(0, Value::Vec2U16([1, 1])).unwrap();
 	let mut triangles = Texture::new(1, 1).unwrap();
 	let mut instances = Texture::new(1, 1).unwrap();

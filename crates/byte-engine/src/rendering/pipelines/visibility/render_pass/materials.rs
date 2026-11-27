@@ -1,8 +1,12 @@
-//! Material dispatch bookkeeping and evaluation: count pixels per evaluation slot, prefix-sum offsets, map pixels, shade.
+//! Material dispatch bookkeeping and evaluation: count list entries per evaluation slot, prefix-sum offsets, list each
+//! slot's pixels, or its 8 x 8 tiles and the pixels of its other tiles, shade.
 //!
-//! Materials that compile to the same evaluation pipeline share one slot, so they share one pixel list and one dispatch.
-//! See [`MaterialEvaluation`]. In the uber material evaluation mode, each phase's uber shader shades the whole screen in
-//! tiles instead, and none of the prepasses run.
+//! Materials that compile to the same evaluation pipeline share one slot, so they share one list and one dispatch.
+//! See [`MaterialEvaluation`]. The pipelines and pipeline-tiles modes run the same passes and shaders, which the bake
+//! compiles for one kind of list entry through the tile lists constant; see
+//! [`VisibilityFeatures::tile_list_constants`](super::super::VisibilityFeatures::tile_list_constants). In the uber
+//! material evaluation mode, each phase's uber shader shades the whole screen in tiles instead, and none of the
+//! prepasses run.
 
 use utils::Extent;
 
@@ -51,18 +55,33 @@ pub(super) fn evaluation_is_active(active_evaluations: &ActiveEvaluationMask, ev
 		.is_some_and(|word| word & (1u64 << (evaluation_index % u64::BITS as usize)) != 0)
 }
 
-/// The count, offset, and pixel-mapping pipelines, named as [`Pipelines::request`] takes them. Only the pipelines
-/// material evaluation mode runs them.
+/// The count, offset, and pixel-mapping pipelines, named as [`Pipelines::request`] takes them. Only the list modes
+/// of material evaluation run them.
 pub(in super::super) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
-/// The `MaterialPrepasses` struct runs the three compute passes that turn the visibility buffer into one pixel list per
-/// evaluation slot.
+/// The workgroup of the count and mapping passes: a 16 x 16 quad of four 8 x 8 tiles, one pixel a thread.
+const MATERIAL_DISPATCH_WORKGROUP: Extent = Extent::square(16);
+
+/// Returns the threads of a count or mapping dispatch over a sink of `extent`: one [`MATERIAL_DISPATCH_WORKGROUP`] per
+/// quad, with the 16 quads of each 64 x 64-pixel block in one row of workgroups. `material_dispatch_tile` in
+/// `layouts/pixel_materials.besl` reads the tiles back from this shape, in Morton order inside each block.
+fn material_dispatch_threads(extent: Extent) -> Extent {
+	Extent::rectangle(extent.width().div_ceil(64) * 16 * 16, extent.height().div_ceil(64) * 16)
+}
+
+/// The `MaterialPrepasses` struct runs the three compute passes that turn the visibility buffer into one list per
+/// evaluation slot, of its pixels, or of its 8 x 8 tiles and the pixels of its other tiles.
 pub(super) struct MaterialPrepasses {
 	/// The base set, the sink's visibility set, and its material-evaluation set, whose lit target and histories pixel
 	/// mapping zeroes where no surface was drawn.
 	pub(super) descriptor_sets: [ghi::DescriptorSetHandle; 3],
-	pub(super) count_buffer: ghi::BufferHandle<[u32; MAX_MATERIALS]>,
-	/// The indirect dispatch of every evaluation slot, which pixel mapping writes and material evaluation runs.
+	/// Each slot's entries, tiles, and idle threads, as `MaterialCount` in `layouts/material_dispatch.besl` lays them
+	/// out.
+	pub(super) count_buffer: ghi::BufferHandle<[[u32; MAX_MATERIALS]; 3]>,
+	/// How many of each slot's pixels the idle threads of its tiles claimed while evaluation ran, which every phase
+	/// starts from zero.
+	claims_buffer: ghi::BufferHandle<[u32; MAX_MATERIALS]>,
+	/// The indirect dispatch of every evaluation slot, which the offset pass writes and material evaluation runs.
 	pub(super) evaluation_dispatches: ghi::BufferHandle<[[u32; 3]; MAX_MATERIALS]>,
 	/// The count, offset, and pixel-mapping pipelines.
 	pub(super) pipelines: Pipelines<3>,
@@ -72,7 +91,8 @@ impl MaterialPrepasses {
 	/// Creates the buffers the prepasses write and material evaluation reads, binds them in the sink's visibility buffer
 	/// set, and requests the prepass pipelines.
 	///
-	/// `instance_index` is the sink's instance target, which the prepasses read the pixels' materials from.
+	/// `instance_index` is the sink's instance target, which the prepasses read the pixels' materials from. Next, call
+	/// [`Self::record`] each frame, and pass [`Self::evaluation_dispatches`] to [`MaterialEvaluationPass::prepare`].
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
@@ -91,8 +111,10 @@ impl MaterialPrepasses {
 		let material_count = context.build_buffer(material_buffer("Material Count", ghi::Uses::empty()));
 		let material_offset: ghi::BufferHandle<[u32; MAX_MATERIALS]> =
 			context.build_buffer(material_buffer("Material Offset", ghi::Uses::empty()));
-		let material_offset_scratch: ghi::BufferHandle<[u32; MAX_MATERIALS]> =
+		// One cursor for pixels or tiles, and one for the pixels of a tile list.
+		let material_offset_scratch: ghi::BufferHandle<[[u32; MAX_MATERIALS]; 2]> =
 			context.build_buffer(material_buffer("Material Offset Scratch", ghi::Uses::empty()));
+		let material_claims = context.build_buffer(material_buffer("Material Claims", ghi::Uses::empty()));
 		let evaluation_dispatches =
 			context.build_buffer(material_buffer("Material Evaluation Dispatches", ghi::Uses::Indirect));
 		let pixel_mapping: ghi::BufferHandle<[[u16; 2]; MAX_PIXEL_MAPPING_ENTRIES]> =
@@ -116,6 +138,7 @@ impl MaterialPrepasses {
 			visibility.buffer("material_count", material_count),
 			visibility.buffer("material_offset", material_offset),
 			visibility.buffer("pixel_mapping", pixel_mapping),
+			visibility.buffer("material_claims", material_claims),
 		]);
 
 		Self {
@@ -125,6 +148,7 @@ impl MaterialPrepasses {
 				material_evaluation_descriptor_set,
 			],
 			count_buffer: material_count,
+			claims_buffer: material_claims,
 			evaluation_dispatches,
 			pipelines: Pipelines::request(pipeline_manager, MATERIAL_PREPASS_PIPELINES),
 		}
@@ -154,14 +178,16 @@ impl MaterialPrepasses {
 			extent,
 			workgroup,
 		};
+		let quad_threads = material_dispatch_threads(extent);
 		let offset_threads = Extent::line(MATERIAL_OFFSET_WORKGROUP_SIZE);
-		// The offset pass reads these counts without resetting them, so clear before every dispatch.
-		c.clear_buffers(&[self.count_buffer.into()]);
+		// The offset pass reads these counts without resetting them, and evaluation claims pixels from zero, so clear
+		// both before every dispatch.
+		c.clear_buffers(&[self.count_buffer.into(), self.claims_buffer.into()]);
 		super::record_compute_stages(
 			c,
 			None,
 			&[
-				stage("Material Count", count, extent, Extent::square(8)),
+				stage("Material Count", count, quad_threads, MATERIAL_DISPATCH_WORKGROUP),
 				stage("Material Offset", offset, offset_threads, offset_threads),
 			],
 		);
@@ -169,7 +195,7 @@ impl MaterialPrepasses {
 		let c = c.bind_compute_pipeline(pixel_mapping);
 		c.bind_descriptor_sets(&self.descriptor_sets);
 		c.write_push_constant(0, [phase as u32]);
-		c.dispatch(ghi::DispatchExtent::new(extent, Extent::square(16)));
+		c.dispatch(ghi::DispatchExtent::new(quad_threads, MATERIAL_DISPATCH_WORKGROUP));
 		c.end_region();
 	}
 }
@@ -208,16 +234,16 @@ impl MaterialEvaluationPass {
 	/// Records one dispatch for each of `evaluations` that `active_evaluations` marks. `shown` is what
 	/// [`crate::rendering::DebugViews::shown`] reports for the material views this frame.
 	///
-	/// With `pixel_lists`, the indirect dispatches the material prepasses wrote, each evaluation shades its slot's
-	/// pixel list. Without them, each phase's uber shader shades the sink's `extent` in [`UBER_WORKGROUP`] tiles, and
-	/// the opaque one dispatches even when no opaque instance is active, because it also writes the background's zeros,
-	/// which pixel mapping writes in the pipelines mode.
+	/// With `lists`, the indirect dispatches the material prepasses wrote, each evaluation shades its slot's list.
+	/// Without them, each phase's uber shader shades the sink's `extent` in [`UBER_WORKGROUP`] tiles, and the opaque one
+	/// dispatches even when no opaque instance is active, because it also writes the background's zeros, which pixel
+	/// mapping writes in the list modes.
 	pub(super) fn prepare<'a>(
 		&self,
 		evaluations: &'a [MaterialEvaluation],
 		active_evaluations: &'a ActiveEvaluationMask,
 		phase: VisibilityPhase,
-		pixel_lists: Option<ghi::BufferHandle<[[u32; 3]; MAX_MATERIALS]>>,
+		lists: Option<ghi::BufferHandle<[[u32; 3]; MAX_MATERIALS]>>,
 		extent: Extent,
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
@@ -228,7 +254,7 @@ impl MaterialEvaluationPass {
 			self.descriptor_set,
 			self.directional_shadows_descriptor_set,
 		];
-		let clears_background = pixel_lists.is_none() && phase == VisibilityPhase::Opaque;
+		let clears_background = lists.is_none() && phase == VisibilityPhase::Opaque;
 		// The push constant's ambient occlusion and SSGI flags, and its indirect diffuse source.
 		let flags = [
 			u32::from(screen_space_lighting.ambient_occlusion),
@@ -257,7 +283,8 @@ impl MaterialEvaluationPass {
 			});
 			// Pixel mapping gave every pixel to exactly one evaluation slot, so no two dispatches touch the same pixel
 			// of the lit target or the histories, and they can overlap instead of each waiting for the last one's
-			// writes. A phase's uber shaders each return at the other's pixels.
+			// writes. A tile in several slots' lists runs in each of their dispatches, but each returns at the other
+			// slots' pixels, as a phase's uber shaders each return at the other's pixels.
 			c.unordered(|c| {
 				// Every evaluation of a phase has its own pipeline.
 				for evaluation in active {
@@ -277,7 +304,7 @@ impl MaterialEvaluationPass {
 							_padding: [0; 3],
 						},
 					);
-					match pixel_lists {
+					match lists {
 						Some(dispatches) => c.indirect_dispatch(dispatches, evaluation.index as usize),
 						None => c.dispatch(ghi::DispatchExtent::new(extent, UBER_WORKGROUP)),
 					}

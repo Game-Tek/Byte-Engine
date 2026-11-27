@@ -122,6 +122,7 @@ fn is_builtin_function(name: &str) -> bool {
 			| "barrier"
 			| "subgroupBallot"
 			| "subgroupBallotBitCount"
+			| "subgroupBallotExclusiveBitCount"
 			| "subgroupBallotFindLSB"
 			| "subgroupBroadcast"
 			| "SetMeshOutputsEXT"

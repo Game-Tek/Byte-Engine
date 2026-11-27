@@ -20,32 +20,98 @@ decode_octahedral_normal: fn (encoded: vec2u16) -> vec3f {
 }
 "#;
 
-/// Picks the pixel a thread of a per-material evaluation pipeline shades from its slot's pixel list, and the instance
-/// that covers it. The surface prefix follows.
-pub(crate) const MATERIAL_EVALUATION_PIXEL_LIST_SOURCE: &str = r#"
-material_evaluation_pixel_list: fn (input: StageInput) -> void {
-	let invocation: vec2u = input.thread_id;
-	// One dispatch shades the pixel list of an evaluation slot, which holds the pixels of every material that compiled to
+/// Picks the pixel a thread of a per-material evaluation pipeline shades from its slot's list, and the instance that
+/// covers it. The surface prefix follows.
+///
+/// Workgroups have 128 threads and are laid out in rows of 1,024, as `material-offset.besl` writes the indirect
+/// dispatch. When the lists hold pixels, a workgroup shades 128 consecutive entries. When they hold tiles, the list
+/// holds the slot's tiles and then its pixels of other tiles. The first workgroups shade two tiles each, 64 threads a
+/// tile along its rows. A thread whose pixel no surface of this slot covers is idle: it claims the slot's next listed
+/// pixel instead, until the idle threads the count pass promised are used up. The workgroups after them shade the
+/// pixels left over, 128 each. `TILE_LISTS` is a constant the bake declares, so the compiler keeps only one mode's code.
+pub(crate) const MATERIAL_EVALUATION_LIST_SOURCE: &str = r#"
+material_evaluation_list: fn (input: StageInput) -> void {
+	let group: u32 = input.thread_id.y * 1024 + input.thread_id.x / 128;
+	let lane: u32 = input.thread_idx;
+	// One dispatch shades the list of an evaluation slot, which holds the pixels of every material that compiled to
 	// this pipeline. Each pixel reads its own material below.
-	if (invocation.x >= visibility_buffer.material_count.material_count[push_constant.evaluation_index]) {
-		return;
-	}
-
-	let offset: u32 = visibility_buffer.material_offset.material_offset[push_constant.evaluation_index];
-	let packed_pixel_coordinates: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + invocation.x];
-	let raw_pixel_coordinates: vec2u = vec2u(
-		u32(packed_pixel_coordinates.x),
-		u32(packed_pixel_coordinates.y)
-	);
-	if (raw_pixel_coordinates.x == 0 || raw_pixel_coordinates.y == 0) {
-		return;
-	}
-	let pixel_coordinates: vec2u = raw_pixel_coordinates - vec2u(1, 1);
+	let evaluation_index: u32 = push_constant.evaluation_index;
+	let offset: u32 = visibility_buffer.material_offset.material_offset[evaluation_index];
+	let entries: u32 = visibility_buffer.material_count.material_count[evaluation_index];
 	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
-	if (pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y) {
-		return;
+	// The thread's entry among the list's pixels, which start after its tiles, and the pixel and instance of its tile
+	// when it has one.
+	let pixel_entry: u32 = group * 128 + lane;
+	let first_pixel: u32 = 0;
+	let pixel_coordinates: vec2u = vec2u(0, 0);
+	let instance_index: u32 = 4294967295;
+	if (TILE_LISTS != 0) {
+		let tiles: u32 = visibility_buffer.material_count.material_tiles[evaluation_index];
+		let idle_threads: u32 = visibility_buffer.material_count.material_idle_threads[evaluation_index];
+		let tile_groups: u32 = (tiles + 1) / 2;
+		first_pixel = tiles;
+		if (group < tile_groups) {
+			let tile_entry: u32 = group * 2 + lane / 64;
+			if (tile_entry < tiles) {
+				let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
+				let raw_tile: vec2u = vec2u(u32(packed_tile.x), u32(packed_tile.y));
+				let tile_pixel: vec2u = vec2u((raw_tile.x - 1) * 8 + lane % 8, (raw_tile.y - 1) * 8 + (lane % 64) / 8);
+				if (raw_tile.x != 0 && raw_tile.y != 0 && tile_pixel.x < image_extent.x && tile_pixel.y < image_extent.y) {
+					let tile_instance: u32 = image_load_u32(visibility_buffer.instance_index, tile_pixel);
+					// A tile holds the pixels of every slot that covers part of it; only this slot's are this dispatch's
+					// to write.
+					if (tile_instance != 4294967295) {
+						if (scene.material_evaluations.evaluation_indices[scene.meshes[tile_instance].material & MESH_MATERIAL_MASK] == evaluation_index) {
+							pixel_coordinates = tile_pixel;
+							instance_index = tile_instance;
+						}
+					}
+				}
+			}
+			// Every thread of the subgroup reaches the claim, so each idle thread takes one pixel. One atomic reserves
+			// the subgroup's pixels, and each idle thread takes the next after the idle threads before it.
+			let idle: bool = instance_index == 4294967295;
+			let idle_mask: vec4u = subgroup_ballot(idle);
+			let idle_rank: u32 = subgroup_exclusive_count(idle);
+			let claim_base: u32 = 0;
+			if (subgroup_ballot_any(idle_mask)) {
+				let leader: u32 = subgroup_ballot_find_lsb(idle_mask);
+				let leader_base: u32 = 0;
+				if (subgroup_lane_index() == leader) {
+					leader_base = atomic_add(
+						visibility_buffer.material_claims.material_claims[evaluation_index],
+						subgroup_ballot_count(idle_mask)
+					);
+				}
+				claim_base = subgroup_broadcast_u32(leader_base, leader);
+			}
+			// The tiles' idle threads take the first `idle_threads` pixels, and the workgroups after the tiles the rest.
+			pixel_entry = claim_base + idle_rank;
+			if (idle && pixel_entry >= idle_threads) {
+				return;
+			}
+		} else {
+			pixel_entry = idle_threads + (group - tile_groups) * 128 + lane;
+		}
 	}
-	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
+	if (instance_index == 4294967295) {
+		if (first_pixel + pixel_entry >= entries) {
+			return;
+		}
+		let packed_coordinates: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + first_pixel + pixel_entry];
+		let raw_coordinates: vec2u = vec2u(
+			u32(packed_coordinates.x),
+			u32(packed_coordinates.y)
+		);
+		if (raw_coordinates.x == 0 || raw_coordinates.y == 0) {
+			return;
+		}
+		pixel_coordinates = raw_coordinates - vec2u(1, 1);
+		if (pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y) {
+			return;
+		}
+		instance_index = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
+	}
 	let mesh: Mesh = scene.meshes[instance_index];
 }
 "#;

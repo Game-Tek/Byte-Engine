@@ -1,16 +1,22 @@
-// The descriptor set of the material dispatch passes, which count the pixels of each material evaluation slot, turn
-// the counts into list offsets and indirect dispatches, and write each slot's pixel list. Every table is indexed by
-// evaluation slot: materials that compile to one evaluation pipeline share a slot. Material evaluation reads the
-// same buffers through `visibility-buffer.besl`, which declares them read-only.
+// The descriptor set of the material dispatch passes, which count the list entries of each material evaluation slot,
+// turn the counts into list offsets and indirect dispatches, and write each slot's list: of its pixels, or of the 8x8
+// tiles that pass the tile threshold followed by its pixels of the other tiles. Every table is indexed by evaluation
+// slot: materials that compile to one evaluation pipeline share a slot. Material evaluation reads the same buffers
+// through `visibility_buffer.besl`, which declares them read-only.
 
-// The number of pixels each evaluation slot shades.
+// Each evaluation slot's list: every entry, then, for tile lists, how many of them are tiles, and how many threads
+// those tiles leave free, at the pixels of other slots, to shade the slot's pixels listed one by one.
 MaterialCount: struct {
 	material_count: atomicu32[1024],
+	material_tiles: atomicu32[1024],
+	material_idle_threads: atomicu32[1024],
 }
 
-// Indexed by evaluation slot, like the counts the offsets were scanned from.
+// Each evaluation slot's next free entry for a tile, from the start of its list, and for a pixel, from the end of its
+// tiles. A pixel list has no tiles, so both start at its offset.
 MaterialOffsetScratch: struct {
-	material_offset_scratch: atomicu32[1024],
+	material_tile_cursor: atomicu32[1024],
+	material_pixel_cursor: atomicu32[1024],
 }
 
 MaterialOffset: struct {

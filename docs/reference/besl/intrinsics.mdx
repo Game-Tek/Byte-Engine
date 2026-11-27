@@ -195,6 +195,7 @@ stage input parameter.
 | `subgroup_ballot_find_lsb` | `subgroup_ballot_find_lsb(vec4u mask) -> u32` | Returns the index of the least-significant set lane. |
 | `subgroup_ballot_count` | `subgroup_ballot_count(vec4u mask) -> u32` | Counts the lanes in a mask. |
 | `subgroup_ballot_and_not` | `subgroup_ballot_and_not(vec4u mask, vec4u removed) -> vec4u` | Removes selected lanes from a mask. |
+| `subgroup_exclusive_count` | `subgroup_exclusive_count(bool predicate) -> u32` | Counts the active lanes with a lower lane index whose predicate is true. A lane's own predicate doesn't count. |
 | `subgroup_broadcast_u32` | `subgroup_broadcast_u32(u32 value, u32 source_lane) -> u32` | Copies an unsigned value from one lane to every participating lane. |
 | `subgroup_broadcast_f32` | `subgroup_broadcast_f32(f32 value, u32 source_lane) -> f32` | Copies a float value from one lane to every participating lane. |
 | `subgroup_shuffle_xor_f32` | `subgroup_shuffle_xor_f32(f32 value, u32 mask) -> f32` | Returns `value` from the lane whose index is your lane index XOR `mask`. Pass the same `mask` in every lane, and keep the source lane active. |

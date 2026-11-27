@@ -375,10 +375,10 @@ mod tests {
 				// The helper reports no bit for zero, like the BESL contract.
 				"find-lsb",
 				r#"
-				result: descriptor<{ type: u32, binding: 0, access: read_write }>;
+				result: descriptor<{ type: u32[], binding: 0, access: read_write }>;
 				main: fn () -> void {
 					let bits: u32 = 40;
-					result = find_lsb(bits);
+					result[0] = find_lsb(bits);
 				}
 				"#,
 				&["value == 0u ? 0xffffffffu : ctz(value)", "_besl_find_lsb(bits)"],
@@ -617,6 +617,7 @@ mod tests {
 					let neighbor: f32 = subgroup_shuffle_xor_f32(f32(value), 1);
 					if (subgroup_ballot_any(mask)) {
 						scratch[0] = subgroup_ballot_count(subgroup_ballot_and_not(mask, subgroup_ballot(value == 0))) + u32(neighbor);
+						scratch[0] = subgroup_exclusive_count(value == 0);
 					}
 				}
 				"#,
@@ -627,6 +628,7 @@ mod tests {
 					"_besl_subgroup_shuffle_xor_f32(float(value),1)",
 					"_besl_subgroup_ballot_find_lsb(mask)",
 					"_besl_subgroup_ballot_count(",
+					"simd_prefix_exclusive_sum(predicate ? 1u : 0u)",
 					"threadgroup uint scratch[1]",
 				],
 				&[],
@@ -880,6 +882,27 @@ mod tests {
 			"float4 besl_kernel=set0.besl_constant.sample(set0.besl_constant_sampler, float2(0.0,0.0))"
 		);
 		assert_string_contains!(shader, "set0.besl_thread->besl_float3=scale(besl_kernel.x");
+	}
+
+	/// Verifies a BESL function named after a `metal_stdlib` function the backend never calls, which `using namespace
+	/// metal` still brings into scope, is renamed, so the call isn't ambiguous and the shader compiles.
+	#[compio::test]
+	async fn functions_named_after_metal_stdlib_functions_compile() {
+		let source = r#"
+			result: descriptor<{ type: u32[], binding: 0, access: write }>;
+			reverse_bits: fn (value: u32) -> u32 {
+				return (value << 16) | (value >> 16);
+			}
+			main: fn () -> void {
+				let rotate: u32 = 3;
+				result[0] = reverse_bits(rotate);
+			}
+		"#;
+		let shader = lower_fixture(source, &ShaderGenerationSettings::compute(utils::Extent::line(1)));
+
+		assert_string_contains!(shader, "uint besl_reverse_bits(uint value)");
+		assert_string_contains!(shader, "besl_reverse_bits(besl_rotate)");
+		compile_natively(&shader, "besl-stdlib-function-name").await;
 	}
 
 	#[compio::test]

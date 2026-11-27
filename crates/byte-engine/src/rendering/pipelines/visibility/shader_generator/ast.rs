@@ -142,7 +142,7 @@ impl MaterialReconstructionFeatures {
 /// Statements that pick a per-material pipeline's pixel from its slot's list and reconstruct the pixel's surface
 /// before the material body runs.
 pub(super) fn material_evaluation_prefix_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
-	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_PIXEL_LIST_SOURCE);
+	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_LIST_SOURCE);
 	statements.extend(material_surface_statements(features));
 	statements
 }

@@ -188,6 +188,9 @@ impl ProgramTransform for CommonShaderGenerator {
 			self.features.remove_left_out_code(statements);
 		}
 		root.add(self.module.to_vec());
+		// The material prepasses compile for the project's kind of material list; a shader that never reads the
+		// constant drops it, as it drops any declaration `main` doesn't reach.
+		root.add(self.features.tile_list_constants().to_vec());
 
 		root
 	}

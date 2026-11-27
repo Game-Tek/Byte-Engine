@@ -203,6 +203,7 @@ fn is_builtin_function(name: &str) -> bool {
 			| "WaveGetLaneIndex"
 			| "WaveGetLaneCount"
 			| "WaveActiveBallot"
+			| "WavePrefixCountBits"
 			| "WaveReadLaneAt"
 			| "WaveReadLaneFirst"
 			| "WaveActiveAnyTrue"

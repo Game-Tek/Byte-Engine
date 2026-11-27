@@ -737,7 +737,7 @@ impl VisibilityRenderPass {
 			material_evaluation_layout.create_set(context, "Material Evaluation Descriptor Set");
 		let visibility = visibility_buffer_layout.binder(visibility_buffer_descriptor_set);
 		let evaluation = material_evaluation_layout.binder(material_evaluation_descriptor_set);
-		let material_prepasses = (features.material_evaluation == MaterialEvaluationMode::Pipelines).then(|| {
+		let material_prepasses = (features.material_evaluation != MaterialEvaluationMode::Uber).then(|| {
 			MaterialPrepasses::new(
 				context,
 				&pipeline_manager,

@@ -241,6 +241,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					"subgroup_ballot_find_lsb" => "_besl_subgroup_ballot_find_lsb",
 					"subgroup_ballot_count" => "_besl_subgroup_ballot_count",
 					"subgroup_ballot_and_not" => "_besl_subgroup_ballot_and_not",
+					"subgroup_exclusive_count" => "_besl_subgroup_exclusive_count",
 					"subgroup_broadcast_u32" => "_besl_subgroup_broadcast_u32",
 					"subgroup_broadcast_f32" => "_besl_subgroup_broadcast_f32",
 					"subgroup_shuffle_xor_f32" => "_besl_subgroup_shuffle_xor_f32",

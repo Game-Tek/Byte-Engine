@@ -1,4 +1,11 @@
-// The visibility phase being mapped: zero for the opaque layer, one for the transparent layer.
+// Writes every evaluation slot's list, one 16x16 quad of tiles a workgroup, at the offsets `material-offset.besl`
+// scanned. When the lists hold pixels, each pixel of a slot takes the next entry of its slot's list. When they hold
+// tiles, a tile where a slot covers at least `TILE_THRESHOLD` pixels takes one entry in the slot's tiles, and the
+// slot's pixels of its other tiles take entries in its pixels. Entries store coordinates plus one, so zero never names
+// a pixel or tile.
+//
+// `phase` is the visibility phase being mapped: zero for the opaque layer, one for the transparent layer. The bake
+// declares `TILE_LISTS`: 1 when the lists hold tiles, 0 when they hold pixels, and `TILE_THRESHOLD`.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
@@ -10,145 +17,65 @@ push_constant: push_constant {
 	phase: u32,
 }
 
-tile_mapping_bases: workgroup<u32, 32>;
+// Where each histogram entry's run of pixels starts in its slot's list, or `NO_EVALUATION` when the slot lists the
+// entry's tile instead.
+tile_mapping_bases: workgroup<u32, 256>;
 
-PIXEL_MAPPING_TILE_CAPACITY: const u32 = 32;
-INVALID_INDEX: const u32 = 4294967295;
 PIXEL_MAPPING_CAPACITY: const u32 = 8294400;
 
-// Returns the 32 bits of a subgroup ballot word, starting at lane `first_lane`, that belong to `lane` or a later lane.
-ballot_word_from_lane: fn (lane: u32, first_lane: u32) -> u32 {
-	if (lane <= first_lane) {
-		return INVALID_INDEX;
-	}
-	if (lane >= first_lane + 32) {
-		return 0;
-	}
-	return INVALID_INDEX << (lane - first_lane);
-}
-
 main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, material_evaluation: MaterialEvaluation) -> void {
-	// Each 32-thread group covers an 8x4 block of the 16x16 tile instead of two 16-pixel rows. The pixels one subgroup
-	// maps for an evaluation then sit close together, and material evaluation shades neighbors in the same subgroup, which
-	// share triangles and texture cache lines.
-	let local_index: u32 = input.thread_idx;
-	let block: u32 = local_index / 32;
-	let block_lane: u32 = local_index % 32;
-	let tile_origin: vec2u = input.thread_id - vec2u(local_index % 16, local_index / 16);
-	let coord: vec2u = tile_origin + vec2u((block % 2) * 8 + block_lane % 8, (block / 2) * 4 + block_lane / 8);
-	let extent: vec2u = image_size(material_dispatch.instance_index);
-	let evaluation_index: u32 = INVALID_INDEX;
-	// The pixel's rank among its tile's pixels of the same evaluation in the upper bits, and its histogram slot in the low
-	// five. Packing them keeps one value live across barriers.
-	let packed_tile_mapping: u32 = INVALID_INDEX;
-	// The pixel's mapping index when the tile histogram had no slot left for its evaluation.
-	let fallback_mapping_index: u32 = INVALID_INDEX;
+	let child: u32 = input.thread_idx / 64;
+	let tile: vec2u = material_dispatch_tile(input.thread_id, child);
+	let coord: vec2u = material_dispatch_pixel(tile, input.thread_idx);
+	let evaluation_index: u32 = material_dispatch_evaluation(scene, material_dispatch, coord);
 
-	if (coord.x < extent.x && coord.y < extent.y) {
-		let pixel_instance_index: u32 = image_load_u32(material_dispatch.instance_index, coord);
-		if (pixel_instance_index != 4294967295) {
-			evaluation_index = scene.material_evaluations.evaluation_indices[scene.meshes[pixel_instance_index].material & MESH_MATERIAL_MASK];
-		}
-	}
-
-	if (input.thread_idx < PIXEL_MAPPING_TILE_CAPACITY) {
-		atomic_store(tile_histogram_keys[input.thread_idx], INVALID_INDEX);
-		atomic_store(tile_histogram_counts[input.thread_idx], 0);
-	}
+	tile_histogram_clear(input.thread_idx);
 	workgroup_barrier();
-
-	// A subgroup elects one leader per evaluation. The leader reserves a run of ranks for every matching pixel with one
-	// atomic, and each pixel takes the run's base plus the number of matching lanes before it.
-	let lane: u32 = subgroup_lane_index();
-	// The ballot mask of this lane and every later lane. Removing it from a ballot leaves the earlier lanes.
-	let earlier_lanes_excluded: vec4u = vec4u(
-		ballot_word_from_lane(lane, 0),
-		ballot_word_from_lane(lane, 32),
-		ballot_word_from_lane(lane, 64),
-		ballot_word_from_lane(lane, 96)
+	// Each pixel's rank among the quad's pixels of its key, in the upper bits, with its histogram entry in the low
+	// eight. Packing them keeps one value live across barriers. At a threshold of 1 a tile list holds no pixel, so it
+	// needs no ranks.
+	let packed_rank: u32 = tile_histogram_add(
+		material_dispatch_key(evaluation_index, child, TILE_LISTS),
+		TILE_LISTS == 0 || TILE_THRESHOLD > 1
 	);
-	let remaining: vec4u = subgroup_ballot(evaluation_index < 1024);
-	for (
-		let has_remaining: bool = subgroup_ballot_any(remaining);
-		has_remaining;
-		has_remaining = subgroup_ballot_any(remaining)
-	) {
-		let leader_lane: u32 = subgroup_ballot_find_lsb(remaining);
-		let leader_evaluation_index: u32 = subgroup_broadcast_u32(evaluation_index, leader_lane);
-		let matching: vec4u = subgroup_ballot(evaluation_index == leader_evaluation_index);
-		let matching_count: u32 = subgroup_ballot_count(matching);
-		let leader_run: u32 = INVALID_INDEX;
-		let leader_fallback_base: u32 = INVALID_INDEX;
-
-		if (lane == leader_lane) {
-			for (
-				let probe: u32 = 0;
-				probe < PIXEL_MAPPING_TILE_CAPACITY && leader_run == INVALID_INDEX;
-				probe = probe + 1
-			) {
-				let slot: u32 = (leader_evaluation_index + probe) & 31;
-				let key: u32 = atomic_load(tile_histogram_keys[slot]);
-				// Most later leaders find an established key and avoid a contended compare-exchange. An empty slot is
-				// claimed, unless another leader claims it first.
-				if (key == INVALID_INDEX) {
-					key = atomic_compare_exchange(tile_histogram_keys[slot], INVALID_INDEX, leader_evaluation_index);
-				}
-				if (key == INVALID_INDEX || key == leader_evaluation_index) {
-					leader_run = (atomic_add(tile_histogram_counts[slot], matching_count) << 5) | slot;
-				}
-			}
-
-			if (leader_run == INVALID_INDEX) {
-				// A tile with more distinct evaluations than local slots reserves global indices once per subgroup evaluation.
-				leader_fallback_base = atomic_add(
-					material_dispatch.material_offset_scratch_buffer.material_offset_scratch[leader_evaluation_index],
-					matching_count
-				);
-			}
-		}
-
-		let run: u32 = subgroup_broadcast_u32(leader_run, leader_lane);
-		let fallback_base: u32 = subgroup_broadcast_u32(leader_fallback_base, leader_lane);
-		if (evaluation_index == leader_evaluation_index) {
-			let earlier_matching: u32 = subgroup_ballot_count(subgroup_ballot_and_not(matching, earlier_lanes_excluded));
-			if (run == INVALID_INDEX) {
-				fallback_mapping_index = fallback_base + earlier_matching;
-			} else {
-				packed_tile_mapping = run + (earlier_matching << 5);
-			}
-		}
-
-		remaining = subgroup_ballot_and_not(remaining, matching);
-	}
 	workgroup_barrier();
 
-	// One lane per occupied slot reserves a contiguous global run for the whole tile.
-	if (input.thread_idx < PIXEL_MAPPING_TILE_CAPACITY) {
+	// One thread per occupied histogram entry reserves the quad's entries in its slot's list: one for the key's tile,
+	// which it writes itself, or a run for its pixels.
+	let pixels: u32 = tile_histogram_pixels(input.thread_idx);
+	if (pixels != 0) {
 		let key: u32 = atomic_load(tile_histogram_keys[input.thread_idx]);
-
-		if (key < 1024) {
-			let tile_count: u32 = atomic_load(tile_histogram_counts[input.thread_idx]);
-			tile_mapping_bases[input.thread_idx] = atomic_add(
-				material_dispatch.material_offset_scratch_buffer.material_offset_scratch[key],
-				tile_count
-			);
+		let slot: u32 = material_dispatch_slot(key, TILE_LISTS);
+		let base: u32 = NO_EVALUATION;
+		if (tile_histogram_lists_tile(pixels, TILE_LISTS, TILE_THRESHOLD)) {
+			let tile_entry: u32 = atomic_add(material_dispatch.material_offset_scratch_buffer.material_tile_cursor[slot], 1);
+			if (tile_entry < PIXEL_MAPPING_CAPACITY) {
+				let key_tile: vec2u = material_dispatch_tile(input.thread_id, key & 3);
+				material_dispatch.pixel_mapping_buffer.pixel_mapping[tile_entry] = vec2u16(key_tile.x + 1, key_tile.y + 1);
+			}
+		} else {
+			base = atomic_add(material_dispatch.material_offset_scratch_buffer.material_pixel_cursor[slot], pixels);
 		}
+		tile_mapping_bases[input.thread_idx] = base;
 	}
 	workgroup_barrier();
 
-	// A pixel without an evaluation keeps both indices invalid, which fails the capacity test.
-	let pixel_mapping_index: u32 = fallback_mapping_index;
-	if (packed_tile_mapping < INVALID_INDEX) {
-		pixel_mapping_index = tile_mapping_bases[packed_tile_mapping & 31] + (packed_tile_mapping >> 5);
-	}
-	if (pixel_mapping_index < PIXEL_MAPPING_CAPACITY) {
-		material_dispatch.pixel_mapping_buffer.pixel_mapping[pixel_mapping_index] = vec2u16(coord.x + 1, coord.y + 1);
+	// A pixel without an evaluation has no rank, and a pixel of a listed tile has no run; neither writes anything.
+	if (packed_rank != NO_EVALUATION) {
+		let base: u32 = tile_mapping_bases[packed_rank & 255];
+		if (base != NO_EVALUATION) {
+			let pixel_mapping_index: u32 = base + (packed_rank >> 8);
+			if (pixel_mapping_index < PIXEL_MAPPING_CAPACITY) {
+				material_dispatch.pixel_mapping_buffer.pixel_mapping[pixel_mapping_index] = vec2u16(coord.x + 1, coord.y + 1);
+			}
+		}
 	}
 
 	// A pixel no opaque surface covered belongs to no evaluation, so nothing later writes its color or diffuse radiance
 	// history. Zeroing them here, where the opaque phase visits every pixel, keeps the background and the next frame's
 	// rays from reading light of an older frame. The transparent phase leaves the opaque phase's and the background's results in place.
-	if (evaluation_index == INVALID_INDEX && push_constant.phase == 0 && coord.x < extent.x && coord.y < extent.y) {
+	let extent: vec2u = image_size(material_dispatch.instance_index);
+	if (evaluation_index == NO_EVALUATION && push_constant.phase == 0 && coord.x < extent.x && coord.y < extent.y) {
 		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 		write(material_evaluation.lit_map, coord, zero);
 		write(material_evaluation.diffuse_radiance_map, coord, zero);

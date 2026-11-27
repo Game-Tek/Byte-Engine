@@ -101,7 +101,8 @@ These are read at startup and by BELD, from the same [sources](#sources). They
 decide what the bake builds into the shaders and what the runtime creates; a
 feature left out of the bake stays off whatever a runtime setting asks. Every
 one is a strict boolean except `render.material-evaluation`, which takes one of
-two names, and `render.lights.directional.max`, which takes a count.
+three names, and `render.lights.directional.max` and
+`render.material-tiles.threshold`, which take counts.
 
 | Name | Default | Effect |
 | --- | --- | --- |
@@ -114,7 +115,8 @@ two names, and `render.lights.directional.max`, which takes a count.
 | `render.contact-shadows.enabled` | `true` | The contact-shadow trace in the sun visibility resolve and its pipeline. |
 | `render.lights.directional.max` | `1` | How many directional lights cast shadows, 1 through 4. At 1, the sun visibility resolve and the contact-shadow trace hold the code for one sun; a higher count adds the code for the suns after the first. Any other value stops the application at startup. See [shadow maps](/docs/reference/rendering#shadow-maps). |
 | `render.subsurface.enabled` | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](/docs/reference/rendering#subsurface-scattering). |
-| `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines` or `uber`. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
+| `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, or `uber`. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
+| `render.material-tiles.threshold` | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
 
 ## Visibility pipeline
 

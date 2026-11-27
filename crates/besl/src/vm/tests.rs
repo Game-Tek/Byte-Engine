@@ -1776,6 +1776,103 @@ fn compute_subgroup_collectives_partition_two_subgroups_and_preserve_masks() {
 	}
 }
 
+/// Verifies `subgroup_exclusive_count` counts only the true predicates of the lanes below each lane, in each of two
+/// subgroups.
+#[test]
+fn subgroup_exclusive_count_counts_earlier_active_lanes() {
+	let builtins = crate::Builtins::new();
+	let executable = compile_test_program(
+		r#"
+		Result: struct {
+			values: u32[64],
+		}
+		result: descriptor<{ type: Result, binding: 0, access: read_write }>;
+
+		main: fn () -> void {
+			let lane: u32 = thread_idx();
+			// Odd lanes pass, except lane 3 of each subgroup.
+			result.values[lane] = subgroup_exclusive_count((lane & 1) != 0 && (lane & 31) != 3);
+		}
+		"#,
+		crate::Program::new(&builtins),
+	);
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let lanes = (0..64)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			..Lane::default()
+		})
+		.collect::<Vec<_>>();
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect("Subgroup exclusive count failed. The most likely cause is broken per-subgroup collective scheduling.");
+
+	for lane in 0..64u32 {
+		let local = lane & 31;
+		// The odd lanes below this one, without lane 3.
+		let expected = local / 2 - u32::from(local > 3);
+		assert_eq!(result.read(Place::from("values").at(lane as usize)), Ok(Value::U32(expected)), "lane {lane}");
+	}
+}
+
+/// Verifies collectives and barriers inside called functions, two calls deep, meet their peers and return their values
+/// to each lane's caller.
+#[test]
+fn compute_collectives_in_called_functions_meet_their_peers() {
+	let builtins = crate::Builtins::new();
+	let executable = compile_test_program(
+		r#"
+		Result: struct {
+			values: u32[64],
+		}
+		result: descriptor<{ type: Result, binding: 0, access: read_write }>;
+		shared: workgroup<u32, 64>;
+
+		odd_lanes_before: fn (lane: u32) -> u32 {
+			let odd: vec4u = subgroup_ballot((lane & 1) != 0);
+			let leader: u32 = subgroup_broadcast_u32(lane, subgroup_ballot_find_lsb(odd));
+			return subgroup_ballot_count(odd) * 100 + leader;
+		}
+
+		exchange: fn (lane: u32) -> u32 {
+			shared[lane] = lane;
+			workgroup_barrier();
+			return shared[63 - lane] * 10000 + odd_lanes_before(lane);
+		}
+
+		main: fn () -> void {
+			let lane: u32 = thread_idx();
+			result.values[lane] = exchange(lane);
+		}
+		"#,
+		crate::Program::new(&builtins),
+	);
+	let mut result = executable.buffer(ResourceSlot::new(0));
+	let lanes = (0..64)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			..Lane::default()
+		})
+		.collect::<Vec<_>>();
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
+	executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect("Collectives in called functions failed. The most likely cause is a lane call stack that lost a frame.");
+
+	for lane in 0..64u32 {
+		// Each 32-lane subgroup has 16 odd lanes; its first odd lane is its own lane 1.
+		let leader = if lane < 32 { 1 } else { 33 };
+		assert_eq!(
+			result.read(Place::from("values").at(lane as usize)),
+			Ok(Value::U32((63 - lane) * 10000 + 1600 + leader)),
+			"Lane {lane}."
+		);
+	}
+}
+
 #[test]
 fn compute_subgroup_collectives_reject_divergent_lanes() {
 	let builtins = crate::Builtins::new();

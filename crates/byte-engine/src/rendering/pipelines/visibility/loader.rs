@@ -1292,7 +1292,7 @@ impl VisibilityLoader {
 		// The pipelines mode compiles the material's own evaluation shader. The uber mode keys the material into the
 		// uber shader of its phase, which the bake built from the same program and static values.
 		let evaluation = match self.material_evaluation {
-			MaterialEvaluationMode::Pipelines => {
+			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
 				let Some(shader_id) = shader_of(resource_management::types::ShaderTypes::Compute) else {
 					return Err(LoadError(format!(
 						"Visibility material shader is missing for {id}. The most likely cause is that the material was baked with `render.material-evaluation` set to `uber`. Bake it again with `beld bake --force`."

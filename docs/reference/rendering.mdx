@@ -872,12 +872,13 @@ in `pipelines` mode, and into the shader of its phase and kind in `uber` mode.
 | Variables | Programs that differ only in textures or dynamic values share one pipeline and one dispatch; each distinct set of static scalar and vector values takes its own. Texture variables take slots in declaration order, up to 16. Dynamic values number at most 16384 in all, counting every loaded material's and every entity's own. |
 | Layers | Every material evaluation shader takes the scene, visibility buffer, material evaluation, and directional shadows layers, and every closest-hit shader the scene and ray-traced scene layers. |
 
-`render.material-evaluation` chooses how material evaluation runs. Both modes
-shade every pixel with the same surface and lighting:
+`render.material-evaluation` chooses how material evaluation runs. Every mode
+shades every pixel with the same surface and lighting:
 
 | Mode | Shaders | Work per phase |
 | --- | --- | --- |
 | `pipelines` | One evaluation shader per material program, specialized per set of static values | The material prepasses list each pipeline's pixels, then each pipeline shades its list. |
+| `pipeline-tiles` | One evaluation shader per material program, as in `pipelines`, baked for tile lists and their threshold | The material prepasses list, for each pipeline, the 8 × 8-pixel tiles that pass the tile threshold below and its pixels of the other tiles, then each pipeline shades its pixels of its tiles and its other pixels. |
 | `uber` | One shader per phase and kind that holds every material variant of that phase and kind in the bake as one arm | One pass over the sink in 8 × 8-pixel tiles for each shader the frame uses, without material prepasses. |
 
 | Uber rule | Value |
@@ -888,6 +889,13 @@ shade every pixel with the same surface and lighting:
 | Background | The opaque pass of the materials that aren't translucent writes zero to `Lit`, and to `Diffuse Radiance` when the project builds SSGI in, at every pixel no opaque surface covers. It runs every frame. |
 | Unused shaders | A shader other than the one that writes the background runs only in a frame that draws an instance whose material has an arm in it. |
 | Baked shaders | Material resources keep their graph instead of an evaluation shader. Every bake assembles the four shaders last, from every material variant in the store, and skips a shader whose materials didn't change; they have no asset of their own. Changing the mode makes every material stale, so the next bake processes them. |
+
+| Pipeline list rule | Value |
+| --- | --- |
+| Order | The prepasses walk the sink in blocks of 64 × 64 pixels, row by row from the top left. Inside a block, they walk its 8 × 8-pixel tiles in Morton order: the bits of a tile's index alternate between its column and its row, the column's first. Each pipeline's list follows that order, except that tiles and pixels the prepasses reach at once may land in any order among themselves. |
+| Tile threshold | Under `pipeline-tiles`, a pipeline's list holds a tile when the pipeline covers at least `render.material-tiles.threshold` of the tile's 64 pixels, and holds each of the pipeline's pixels in its other tiles on its own. At 1, the list holds every tile that holds any of the pipeline's pixels and no pixel on its own; at 64, only the tiles the pipeline covers whole. |
+| Shading | Each phase shades each pixel a pipeline covers once, through its tile or on its own, whatever the threshold. |
+| Bake | Each mode bakes its own material shaders and prepasses, so switching between `pipelines` and `pipeline-tiles`, or changing the threshold under `pipeline-tiles`, makes every material stale. |
 
 The evaluation shader writes the graph's surface into these properties. A surface
 input the graph leaves out takes its [BEMX default](/docs/reference/bemx#surface),
@@ -1219,7 +1227,7 @@ metric when it runs: `skinning`, `displacement`, `shadow-maps`, `shadow-depth-py
 records the ray tracing, surfel, and probe stages: the surfel stages in a frame
 that surfel GI lights, the probe stages in a frame that probe GI lights, and
 `acceleration-structures` in either. `material-prepasses` runs only when `render.material-evaluation` is
-`pipelines`. `subsurface` runs only when `render.subsurface.enabled` was `true`
+`pipelines` or `pipeline-tiles`. `subsurface` runs only when `render.subsurface.enabled` was `true`
 at startup. `backdrop` runs only in a frame that draws transparent surfaces
 while a loaded blended material reads `scenecolor` or `sceneposition`.
 `velocity` runs only in a frame where an enabled pass of the sink reads `Velocity`, such as [temporal antialiasing](#temporal-antialiasing) or [motion blur](#motion-blur).

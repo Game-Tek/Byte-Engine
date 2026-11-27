@@ -631,6 +631,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					"subgroup_ballot_find_lsb" => "_besl_subgroup_ballot_find_lsb",
 					"subgroup_ballot_count" => "_besl_subgroup_ballot_count",
 					"subgroup_ballot_and_not" => "_besl_subgroup_ballot_and_not",
+					"subgroup_exclusive_count" => "WavePrefixCountBits",
 					"subgroup_broadcast_u32" | "subgroup_broadcast_f32" => "WaveReadLaneAt",
 					"subgroup_shuffle_xor_f32" => "_besl_subgroup_shuffle_xor_f32",
 					"fma" if matches!(program.name(*r#return), Some("f16" | "vec2f16" | "vec3f16" | "vec4f16")) => {

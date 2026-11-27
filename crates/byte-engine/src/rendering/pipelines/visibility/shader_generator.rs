@@ -657,13 +657,16 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 
 		// The suffix branches on `transparent`; each phase's pipeline compiles only its own path. Static value parameters
 		// are specialization constants, dynamic ones are read from `material_parameters`, and texture parameters reach
-		// the program as slots of `material.textures`.
+		// the program as slots of `material.textures`. The list source branches on the project's tile list constants,
+		// which fold to one mode's path.
 		let mut declarations = vec![Node::specialization("transparent", "bool", TRANSPARENT_SPECIALIZATION_ID)];
+		declarations.extend(self.features.tile_list_constants());
 		declarations.extend(static_parameter_specializations(parameters));
 		root.add(declarations);
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 
-		// Each material evaluates in a compute dispatch over the pixels its visibility buffer holds.
+		// Each material evaluates in a compute dispatch over its slot's list, one 128-thread workgroup per two tiles or
+		// 128 pixels; see `MATERIAL_EVALUATION_LIST_SOURCE`.
 		Ok(Some((root, ShaderGenerationSettings::compute(utils::Extent::line(128)))))
 	}
 
@@ -853,7 +856,7 @@ pub(super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2] {
 				Node::member("raw_ddy", "vec3f"),
 			],
 		),
-		// `evaluation_index` selects the pixel list this dispatch shades; every pixel reads its own material.
+		// `evaluation_index` selects the list this dispatch shades; every pixel reads its own material.
 		// `ambient_occlusion` is nonzero when an ambient occlusion technique wrote its images this frame. `indirect_diffuse` names the source that wrote the indirect
 		// diffuse images, as `IndirectDiffuseSource::push_constant` numbers it, or is zero when none did. `ssgi` is
 		// nonzero when SSGI lit the frame, so its next frame's rays need this frame's diffuse light.

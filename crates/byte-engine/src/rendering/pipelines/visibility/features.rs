@@ -43,9 +43,16 @@ pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that builds debug views into the project. Absent, debug
 /// builds have them and release builds do not. See [`crate::rendering::DebugViews`].
 pub const DEBUG_VIEWS_ENABLED_PARAMETER: &str = "debug-views.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines` or
-/// `uber`. See [`MaterialEvaluationMode`].
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines`,
+/// `pipeline-tiles`, or `uber`. See [`MaterialEvaluationMode`].
 pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many of a tile's 64 pixels a pipeline must cover
+/// for its list to hold the tile under [`MaterialEvaluationMode::PipelineTiles`], from 1 through 64. The other modes
+/// ignore it.
+pub const MATERIAL_TILES_THRESHOLD_PARAMETER: &str = "material-tiles.threshold";
+/// The tile threshold of [`MaterialEvaluationMode::PipelineTiles`] when [`MATERIAL_TILES_THRESHOLD_PARAMETER`] is
+/// absent: a listed tile leaves at most half its threads to the pipeline's other pixels.
+pub const DEFAULT_TILE_THRESHOLD: u8 = 32;
 
 /// The `MaterialEvaluationMode` enum chooses how the visibility pipeline shades the materials the visibility buffer
 /// recorded. The bake and the runtime must agree on it, so it is part of [`VisibilityFeatures`].
@@ -57,10 +64,29 @@ pub enum MaterialEvaluationMode {
 	/// pipeline shades its own list.
 	#[default]
 	Pipelines,
+	/// The shaders and prepasses of [`Self::Pipelines`], but each pipeline's list holds the 8 x 8 tiles where the
+	/// pipeline covers at least `threshold` of the 64 pixels, and its pixels of the other tiles one by one. Each
+	/// pipeline shades its pixels of its tiles, and the threads of a tile with no pixel of the pipeline shade its other
+	/// pixels instead of returning. The bake compiles the shaders for this mode with [`TILE_LISTS_CONSTANT`] and
+	/// [`TILE_THRESHOLD_CONSTANT`].
+	PipelineTiles {
+		/// How many of a tile's pixels the pipeline must cover for its list to hold the tile, from 1 through 64. At 1
+		/// every tile that holds a pixel of the pipeline is listed, and no pixel is listed on its own.
+		threshold: u8,
+	},
 	/// The bake joins every material variant into one shader per phase, which one pass of screen tiles runs without
 	/// prepasses. See [`super::VisibilityShaderGenerator::uber_program`].
 	Uber,
 }
+
+/// The BESL constant that tells the material list shaders whether the lists hold tiles, 1, or pixels, 0.
+///
+/// The bake declares it in the material evaluation shaders and the material prepasses from
+/// [`VisibilityFeatures::tile_list_constants`], so each mode compiles only its own path, with no branch left to run.
+pub(crate) const TILE_LISTS_CONSTANT: &str = "TILE_LISTS";
+/// The BESL constant that holds the tile threshold of [`MaterialEvaluationMode::PipelineTiles`], declared beside
+/// [`TILE_LISTS_CONSTANT`]. Pixel lists read nothing from it.
+pub(crate) const TILE_THRESHOLD_CONSTANT: &str = "TILE_THRESHOLD";
 
 impl std::str::FromStr for MaterialEvaluationMode {
 	type Err = String;
@@ -68,9 +94,12 @@ impl std::str::FromStr for MaterialEvaluationMode {
 	fn from_str(name: &str) -> Result<Self, Self::Err> {
 		match name {
 			"pipelines" => Ok(Self::Pipelines),
+			"pipeline-tiles" => Ok(Self::PipelineTiles {
+				threshold: DEFAULT_TILE_THRESHOLD,
+			}),
 			"uber" => Ok(Self::Uber),
 			_ => Err(format!(
-				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is neither `pipelines` nor `uber`. Set it to one of the two in `config.json`."
+				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is not `pipelines`, `pipeline-tiles`, or `uber`. Set it to one of the three in `config.json`."
 			)),
 		}
 	}
@@ -296,11 +325,29 @@ impl VisibilityFeatures {
 						})
 				}),
 			debug_views: built_in(DEBUG_VIEWS_ENABLED_PARAMETER, defaults.debug_views),
-			material_evaluation: parameters
+			material_evaluation: match parameters
 				.get_parameter(MATERIAL_EVALUATION_PARAMETER)
 				.map_or(defaults.material_evaluation, |parameter| {
 					parameter.value().parse().unwrap_or_else(|error: String| panic!("{error}"))
-				}),
+				}) {
+				MaterialEvaluationMode::PipelineTiles { .. } => MaterialEvaluationMode::PipelineTiles {
+					threshold: parameters
+						.get_parameter(MATERIAL_TILES_THRESHOLD_PARAMETER)
+						.map_or(DEFAULT_TILE_THRESHOLD, |parameter| {
+							parameter
+								.parse::<u8>()
+								.ok()
+								.filter(|threshold| (1..=64).contains(threshold))
+								.unwrap_or_else(|| {
+									panic!(
+										"Parameter `{RENDER_PARAMETERS}.{MATERIAL_TILES_THRESHOLD_PARAMETER}` is invalid. The most likely cause is that `{}` is not a whole number from 1 through 64. Set it to how many of a tile's 64 pixels a pipeline must cover for its list to hold the tile.",
+										parameter.value()
+									)
+								})
+						}),
+				},
+				mode => mode,
+			},
 		}
 	}
 
@@ -386,7 +433,7 @@ impl VisibilityFeatures {
 				"pixel_mapping",
 				"visibility/",
 				&MATERIAL_PREPASS_PIPELINES,
-				self.material_evaluation == MaterialEvaluationMode::Pipelines,
+				self.material_evaluation != MaterialEvaluationMode::Uber,
 			),
 		]
 	}
@@ -410,7 +457,9 @@ impl VisibilityFeatures {
 	/// bake after every material, and every time, because a freshness check cannot see the set of materials change.
 	pub fn assembled_resources(&self) -> &'static [&'static str] {
 		match self.material_evaluation {
-			MaterialEvaluationMode::Pipelines => &ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS],
+			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
+				&ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS]
+			}
 			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS,
 		}
 	}
@@ -422,6 +471,21 @@ impl VisibilityFeatures {
 				super::shader_generator::remove_statements_reading(statements, member);
 			}
 		}
+	}
+
+	/// Returns the declarations of [`TILE_LISTS_CONSTANT`] and [`TILE_THRESHOLD_CONSTANT`] for this project's mode:
+	/// `1` and the mode's threshold when the material lists hold tiles, `0` and `0` otherwise. A bake adds them to every
+	/// shader that reads them, so the shader compiler folds the branches on them, and a pipeline runs only its mode's
+	/// code.
+	pub(crate) fn tile_list_constants(&self) -> [Node<'static>; 2] {
+		let (tiles, threshold) = match self.material_evaluation {
+			MaterialEvaluationMode::PipelineTiles { threshold } => (1, threshold),
+			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::Uber => (0, 0),
+		};
+		[
+			Node::constant(TILE_LISTS_CONSTANT, "u32", Node::literal_expression(tiles.to_string())),
+			Node::constant(TILE_THRESHOLD_CONSTANT, "u32", Node::literal_expression(threshold.to_string())),
+		]
 	}
 }
 
@@ -619,25 +683,80 @@ mod tests {
 	#[test]
 	fn material_evaluation_mode_keeps_its_own_assets() {
 		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
-		let (pipelines, uber) = (mode("pipelines"), mode("uber"));
+		let (pipelines, pipeline_tiles, uber) = (mode("pipelines"), mode("pipeline-tiles"), mode("uber"));
 
 		assert_eq!(pipelines.material_evaluation, MaterialEvaluationMode::Pipelines);
+		assert_eq!(
+			pipeline_tiles.material_evaluation,
+			MaterialEvaluationMode::PipelineTiles {
+				threshold: DEFAULT_TILE_THRESHOLD
+			}
+		);
 		assert_eq!(uber.material_evaluation, MaterialEvaluationMode::Uber);
 		for asset in ["pixel-mapping.pipeline", "material-count.besl", "material-offset.pipeline"] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(!pipelines.excludes(&id), "asset: {asset}");
+			assert!(!pipeline_tiles.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
 		}
 		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER]].concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);
+		assert_eq!(pipeline_tiles.assembled_resources(), every_mode);
 		assert_eq!(
 			uber.assembled_resources(),
 			[&every_mode[..], &UBER_MATERIAL_SHADERS[..]].concat()
 		);
 	}
 
+	/// Verifies every mode bakes its own shaders, so switching modes rebakes the materials: the list modes compile
+	/// their lists' kind in, through the tile lists constant.
 	#[test]
-	#[should_panic(expected = "neither `pipelines` nor `uber`")]
+	fn each_mode_bakes_its_own_shaders() {
+		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
+		let [pipelines, pipeline_tiles, uber] = ["pipelines", "pipeline-tiles", "uber"].map(|value| mode(value).generator_identity());
+
+		assert_ne!(pipelines, pipeline_tiles);
+		assert_ne!(pipelines, uber);
+		assert_ne!(pipeline_tiles, uber);
+	}
+
+	/// Verifies the tile threshold reaches the pipeline tiles mode, bakes shaders of its own, and leaves the other modes
+	/// alone.
+	#[test]
+	fn tile_threshold_is_part_of_the_pipeline_tiles_mode() {
+		let features = |mode, threshold| {
+			VisibilityFeatures::from_parameters(
+				&[
+					Parameter::new(MATERIAL_EVALUATION_PARAMETER, mode),
+					Parameter::new(MATERIAL_TILES_THRESHOLD_PARAMETER, threshold),
+				][..],
+			)
+		};
+
+		assert_eq!(
+			features("pipeline-tiles", "1").material_evaluation,
+			MaterialEvaluationMode::PipelineTiles { threshold: 1 }
+		);
+		assert_ne!(
+			features("pipeline-tiles", "1").generator_identity(),
+			features("pipeline-tiles", "64").generator_identity()
+		);
+		assert_eq!(features("pipelines", "1"), features("pipelines", "64"));
+	}
+
+	#[test]
+	#[should_panic(expected = "is not a whole number from 1 through 64")]
+	fn tile_threshold_rejects_values_past_a_tile() {
+		VisibilityFeatures::from_parameters(
+			&[
+				Parameter::new(MATERIAL_EVALUATION_PARAMETER, "pipeline-tiles"),
+				Parameter::new(MATERIAL_TILES_THRESHOLD_PARAMETER, "65"),
+			][..],
+		);
+	}
+
+	#[test]
+	#[should_panic(expected = "is not `pipelines`, `pipeline-tiles`, or `uber`")]
 	fn material_evaluation_mode_rejects_other_names() {
 		VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, "ubershader")][..]);
 	}

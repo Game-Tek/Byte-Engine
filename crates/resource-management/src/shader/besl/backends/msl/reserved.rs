@@ -34,7 +34,7 @@ fn is_keyword(name: &str) -> bool {
 			| "stage_in" | "patch"
 			// Namespaces and enumerations the generated source names without a `metal::` qualifier.
 			| "metal" | "std" | "access" | "component" | "topology" | "mem_flags" | "memory_order" | "memory_order_relaxed"
-			| "raytracing"
+			| "raytracing" | "fast" | "precise"
 	)
 }
 
@@ -124,24 +124,66 @@ fn is_builtin_type(name: &str) -> bool {
 	)
 }
 
-/// `metal_stdlib` functions and member functions the MSL backend calls when it lowers BESL intrinsics.
+/// The free functions `metal_stdlib` declares, and the member functions the MSL backend calls.
 ///
-/// A BESL local with one of these names would shadow the function at the call site.
+/// `using namespace metal` makes every one of them visible to generated code, so a BESL function with one of these
+/// names would make the call ambiguous, and a BESL local would shadow the function at the call site. The free
+/// functions are those `metal_integer`, `metal_math`, `metal_common`, `metal_geometric`, `metal_relational`,
+/// `metal_pack`, `metal_simdgroup`, `metal_quadgroup`, `metal_compute`, `metal_graphics`, `metal_atomic`, and
+/// `metal_interpolate` declare, plus the matrix and conversion functions the backend calls.
 fn is_builtin_function(name: &str) -> bool {
 	matches!(
 		name,
-		"abs" | "acos" | "acosh" | "all" | "any" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "ceil" | "clamp"
-			| "copysign" | "cos" | "cosh" | "cross" | "ctz" | "clz" | "degrees" | "determinant" | "distance" | "dot"
-			| "exp" | "exp2" | "exp10" | "fabs" | "floor" | "fma" | "fmax" | "fmin" | "fmod" | "fract" | "fwidth"
-			| "dfdx" | "dfdy" | "isfinite" | "isinf" | "isnan" | "isnormal" | "length" | "log" | "log2" | "log10"
-			| "max" | "min" | "mix" | "normalize" | "popcount" | "pow" | "powr" | "radians" | "reflect" | "refract"
-			| "rint" | "round" | "rsqrt" | "saturate" | "select" | "sign" | "sin" | "sincos" | "sinh" | "smoothstep"
-			| "sqrt" | "step" | "tan" | "tanh" | "transpose" | "trunc" | "as_type" | "discard_fragment"
-			| "threadgroup_barrier" | "simdgroup_barrier" | "simd_ballot" | "simd_broadcast" | "simd_shuffle"
+		// Integer functions.
+		"abs" | "absdiff" | "addsat" | "clamp" | "clz" | "ctz" | "extract_bits" | "hadd" | "insert_bits" | "mad24"
+			| "madhi" | "madsat" | "max" | "max3" | "median3" | "min" | "min3" | "mul24" | "mulhi" | "popcount"
+			| "reverse_bits" | "rhadd" | "rotate" | "subsat"
+			// Math functions.
+			| "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "ceil" | "copysign" | "cos" | "cosh"
+			| "cospi" | "divide" | "exp" | "exp2" | "exp10" | "fabs" | "fdim" | "floor" | "fma" | "fmax" | "fmax3"
+			| "fmedian3" | "fmin" | "fmin3" | "fmod" | "fract" | "frexp" | "ilogb" | "ldexp" | "log" | "log2" | "log10"
+			| "modf" | "nextafter" | "pow" | "powr" | "rint" | "round" | "rsqrt" | "sin" | "sincos" | "sinh" | "sinpi"
+			| "sqrt" | "tan" | "tanh" | "tanpi" | "trunc"
+			// Common, geometric, matrix, and relational functions.
+			| "degrees" | "mix" | "radians" | "saturate" | "sign" | "smoothstep" | "step" | "cross" | "distance"
+			| "distance_squared" | "dot" | "faceforward" | "length" | "length_squared" | "normalize" | "reflect"
+			| "refract" | "determinant" | "transpose" | "all" | "any" | "isfinite" | "isinf" | "isnan" | "isnormal"
+			| "isordered" | "isunordered" | "select" | "signbit" | "as_type"
+			// Pack and unpack functions.
+			| "pack_float_to_snorm10a2" | "pack_float_to_snorm2x16" | "pack_float_to_snorm4x8"
+			| "pack_float_to_srgb_unorm4x8" | "pack_float_to_unorm10a2" | "pack_float_to_unorm2x16"
+			| "pack_float_to_unorm4x8" | "pack_float_to_unorm565" | "pack_half_to_snorm10a2" | "pack_half_to_snorm2x16"
+			| "pack_half_to_snorm4x8" | "pack_half_to_srgb_unorm4x8" | "pack_half_to_unorm10a2"
+			| "pack_half_to_unorm2x16" | "pack_half_to_unorm4x8" | "pack_half_to_unorm565" | "unpack_snorm10a2_to_float"
+			| "unpack_snorm10a2_to_half" | "unpack_snorm2x16_to_float" | "unpack_snorm2x16_to_half"
+			| "unpack_snorm4x8_to_float" | "unpack_snorm4x8_to_half" | "unpack_unorm10a2_to_float"
+			| "unpack_unorm10a2_to_half" | "unpack_unorm2x16_to_float" | "unpack_unorm2x16_to_half"
+			| "unpack_unorm4x8_srgb_to_float" | "unpack_unorm4x8_srgb_to_half" | "unpack_unorm4x8_to_float"
+			| "unpack_unorm4x8_to_half" | "unpack_unorm565_to_float" | "unpack_unorm565_to_half"
+			// Graphics and interpolation functions.
+			| "dfdx" | "dfdy" | "fwidth" | "discard_fragment" | "get_num_samples" | "get_sample_position"
+			| "interpolate_at_center" | "interpolate_at_centroid" | "interpolate_at_offset" | "interpolate_at_sample"
+			| "map_physical_to_screen_coordinates" | "map_screen_to_physical_coordinates"
+			// Synchronization and atomic functions.
+			| "threadgroup_barrier" | "simdgroup_barrier" | "atomic_thread_fence" | "yield_simdgroup"
 			| "atomic_load_explicit" | "atomic_store_explicit" | "atomic_exchange_explicit"
 			| "atomic_compare_exchange_weak_explicit" | "atomic_fetch_add_explicit" | "atomic_fetch_sub_explicit"
 			| "atomic_fetch_min_explicit" | "atomic_fetch_max_explicit" | "atomic_fetch_and_explicit"
 			| "atomic_fetch_or_explicit" | "atomic_fetch_xor_explicit"
+			// SIMD-group functions.
+			| "simd_active_threads_mask" | "simd_all" | "simd_and" | "simd_any" | "simd_ballot" | "simd_broadcast"
+			| "simd_broadcast_first" | "simd_is_first" | "simd_is_helper_thread" | "simd_max" | "simd_min" | "simd_or"
+			| "simd_prefix_exclusive_product" | "simd_prefix_exclusive_sum" | "simd_prefix_inclusive_product"
+			| "simd_prefix_inclusive_sum" | "simd_product" | "simd_shuffle" | "simd_shuffle_and_fill_down"
+			| "simd_shuffle_and_fill_up" | "simd_shuffle_down" | "simd_shuffle_rotate_down" | "simd_shuffle_rotate_up"
+			| "simd_shuffle_up" | "simd_shuffle_xor" | "simd_sum" | "simd_xor"
+			// Quad-group functions.
+			| "quad_active_threads_mask" | "quad_all" | "quad_and" | "quad_any" | "quad_ballot" | "quad_broadcast"
+			| "quad_broadcast_first" | "quad_is_first" | "quad_is_helper_thread" | "quad_max" | "quad_min" | "quad_or"
+			| "quad_prefix_exclusive_product" | "quad_prefix_exclusive_sum" | "quad_prefix_inclusive_product"
+			| "quad_prefix_inclusive_sum" | "quad_product" | "quad_shuffle" | "quad_shuffle_and_fill_down"
+			| "quad_shuffle_and_fill_up" | "quad_shuffle_down" | "quad_shuffle_rotate_down" | "quad_shuffle_rotate_up"
+			| "quad_shuffle_up" | "quad_shuffle_xor" | "quad_sum" | "quad_vote" | "quad_xor"
 			// Texture and mesh member functions.
 			| "sample" | "read" | "write" | "gather" | "get_width" | "get_height" | "get_depth" | "get_num_mip_levels"
 			| "set_vertex" | "set_primitive" | "set_index" | "set_primitive_count" | "set_threadgroups_per_grid"
@@ -192,6 +234,7 @@ fn is_backend_name(name: &str) -> bool {
 			| "_besl_subgroup_ballot_find_lsb"
 			| "_besl_subgroup_ballot_count"
 			| "_besl_subgroup_ballot_and_not"
+			| "_besl_subgroup_exclusive_count"
 			| "_besl_subgroup_broadcast_u32"
 			| "_besl_subgroup_broadcast_f32"
 			| "_besl_subgroup_shuffle_xor_f32"

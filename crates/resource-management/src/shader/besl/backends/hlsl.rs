@@ -521,6 +521,7 @@ mod tests {
 					"_besl_subgroup_shuffle_xor_f32(float(value),1)",
 					"_besl_subgroup_ballot_find_lsb(mask)",
 					"_besl_subgroup_ballot_count(remaining)",
+					"WavePrefixCountBits(value==0)",
 				],
 				&[],
 			),

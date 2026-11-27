@@ -1,6 +1,146 @@
-// The workgroup memory a material dispatch pass buckets one tile's pixels in. The count and pixel-mapping passes
-// share it.
+// The tiles a material dispatch pass works on, and the workgroup memory it buckets their pixels in. The count and
+// mapping passes share all of it, so both visit the same tiles in the same order and bucket pixels the same way.
+//
+// Every workgroup of those passes covers a 16x16 quad of four 8x8 tiles, one pixel a thread: threads 0 to 63 cover
+// the quad's first tile, 64 to 127 its second, and so on, each tile along rows, so each 32-thread subgroup covers an
+// 8x4 half of one tile, whose pixels share triangles and texture cache lines. The passes dispatch one row of 16
+// workgroups for each 64x64-pixel block of a block row; `material_dispatch_tile` turns a thread's place in that row
+// into the tile it covers.
 
-// One tile's distinct evaluation slots and the pixels counted for each.
-tile_histogram_keys: workgroup<atomicu32, 32>;
-tile_histogram_counts: workgroup<atomicu32, 32>;
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
+
+// A quad holds 256 pixels, so it holds at most 256 distinct histogram keys, and its histogram never runs out of room.
+MATERIAL_DISPATCH_ENTRIES: const u32 = 256;
+// No evaluation slot: the pixel shows no surface, or a histogram entry holds no key yet.
+NO_EVALUATION: const u32 = 4294967295;
+
+// One quad's distinct keys and the pixels counted for each.
+tile_histogram_keys: workgroup<atomicu32, 256>;
+tile_histogram_counts: workgroup<atomicu32, 256>;
+
+// Returns the quad's tile `child`, from 0 to 3, that the workgroup of `thread_id` covers, in tiles.
+//
+// Workgroups launch in the order of their index along the row, so a pass walks its 64x64 blocks left to right, and the
+// 64 tiles of each block in Morton order: four tiles a workgroup, the tile index's even bits the tile's column inside
+// the block and its odd bits its row. Lists the pass appends to in launch order then hold neighboring tiles close
+// together, whichever material they belong to.
+material_dispatch_tile: fn (thread_id: vec2u, child: u32) -> vec2u {
+	let group: u32 = thread_id.x / 16;
+	let tile_in_block: u32 = (group % 16) * 4 + child;
+	let column: u32 = (tile_in_block & 1) | ((tile_in_block >> 1) & 2) | ((tile_in_block >> 2) & 4);
+	let row: u32 = ((tile_in_block >> 1) & 1) | ((tile_in_block >> 2) & 2) | ((tile_in_block >> 3) & 4);
+	return vec2u((group / 16) * 8 + column, (thread_id.y / 16) * 8 + row);
+}
+
+// Returns the pixel thread `thread_idx` of a material dispatch workgroup covers in `tile`, its tile of the quad.
+material_dispatch_pixel: fn (tile: vec2u, thread_idx: u32) -> vec2u {
+	return vec2u(tile.x * 8 + thread_idx % 8, tile.y * 8 + (thread_idx % 64) / 8);
+}
+
+// Returns the evaluation slot of the surface at `coord`, or `NO_EVALUATION` when no surface covers it or it lies
+// outside the instance image.
+material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispatch, coord: vec2u) -> u32 {
+	let extent: vec2u = image_size(material_dispatch.instance_index);
+	if (coord.x >= extent.x || coord.y >= extent.y) {
+		return NO_EVALUATION;
+	}
+	let pixel_instance_index: u32 = image_load_u32(material_dispatch.instance_index, coord);
+	if (pixel_instance_index == 4294967295) {
+		return NO_EVALUATION;
+	}
+	return scene.material_evaluations.evaluation_indices[scene.meshes[pixel_instance_index].material & MESH_MATERIAL_MASK];
+}
+
+// Returns the histogram key of a pixel of `evaluation_index` in the quad's tile `child`: its slot when the lists hold
+// pixels, or its slot and its tile when they hold tiles, so each tile is listed once for each of its slots.
+material_dispatch_key: fn (evaluation_index: u32, child: u32, tiles: u32) -> u32 {
+	if (evaluation_index == NO_EVALUATION || tiles == 0) {
+		return evaluation_index;
+	}
+	return evaluation_index * 4 + child;
+}
+
+// Returns the evaluation slot of histogram key `key`.
+material_dispatch_slot: fn (key: u32, tiles: u32) -> u32 {
+	if (tiles == 0) {
+		return key;
+	}
+	return key >> 2;
+}
+
+// Empties the histogram, one entry a thread; wait at a workgroup barrier before adding to it.
+tile_histogram_clear: fn (thread_idx: u32) -> void {
+	atomic_store(tile_histogram_keys[thread_idx], NO_EVALUATION);
+	atomic_store(tile_histogram_counts[thread_idx], 0);
+}
+
+// Counts the pixel in the histogram under its `key`, and, with `ranks`, returns where it went: its rank among the
+// quad's pixels of that key in the upper bits, and its histogram entry in the low eight. A pixel without a key, or any
+// pixel without `ranks`, returns `NO_EVALUATION`. Every thread of the workgroup calls it once, after
+// `tile_histogram_clear` and a barrier.
+//
+// A subgroup elects one leader per key. The leader adds every matching pixel with one atomic, and, with `ranks`, each
+// pixel takes the run's start plus the number of matching lanes before it. Only the pass that lists pixels needs ranks.
+tile_histogram_add: fn (key: u32, ranks: bool) -> u32 {
+	let packed_rank: u32 = NO_EVALUATION;
+	let remaining: vec4u = subgroup_ballot(key != NO_EVALUATION);
+	for (
+		let has_remaining: bool = subgroup_ballot_any(remaining);
+		has_remaining;
+		has_remaining = subgroup_ballot_any(remaining)
+	) {
+		let leader_lane: u32 = subgroup_ballot_find_lsb(remaining);
+		let leader_key: u32 = subgroup_broadcast_u32(key, leader_lane);
+		let matching: vec4u = subgroup_ballot(key == leader_key);
+		let leader_run: u32 = NO_EVALUATION;
+
+		if (subgroup_lane_index() == leader_lane) {
+			let matching_count: u32 = subgroup_ballot_count(matching);
+			// The histogram has an entry for every key a quad can hold, so the probe always ends at the key's entry.
+			for (
+				let probe: u32 = 0;
+				probe < MATERIAL_DISPATCH_ENTRIES && leader_run == NO_EVALUATION;
+				probe = probe + 1
+			) {
+				let entry: u32 = (leader_key + probe) & 255;
+				let found: u32 = atomic_load(tile_histogram_keys[entry]);
+				// Most later leaders find an established key and avoid a contended compare-exchange. An empty entry is
+				// claimed, unless another leader claims it first.
+				if (found == NO_EVALUATION) {
+					found = atomic_compare_exchange(tile_histogram_keys[entry], NO_EVALUATION, leader_key);
+				}
+				if (found == NO_EVALUATION || found == leader_key) {
+					leader_run = (atomic_add(tile_histogram_counts[entry], matching_count) << 8) | entry;
+				}
+			}
+		}
+
+		if (ranks) {
+			let run: u32 = subgroup_broadcast_u32(leader_run, leader_lane);
+			// Every lane takes part in the count, so it stays a collective of the whole subgroup.
+			let earlier_matching: u32 = subgroup_exclusive_count(key == leader_key);
+			if (key == leader_key) {
+				packed_rank = run + (earlier_matching << 8);
+			}
+		}
+
+		remaining = subgroup_ballot_and_not(remaining, matching);
+	}
+	return packed_rank;
+}
+
+// Returns the pixels histogram entry `entry` counted for its key, or zero when the entry holds no key.
+tile_histogram_pixels: fn (entry: u32) -> u32 {
+	if (atomic_load(tile_histogram_keys[entry]) == NO_EVALUATION) {
+		return 0;
+	}
+	return atomic_load(tile_histogram_counts[entry]);
+}
+
+// Returns whether a slot's list holds its tile of histogram key `pixels` pixels as one entry: the lists hold tiles, and
+// the slot covers at least `threshold` of the tile's pixels. The slot's other pixels are listed one by one.
+tile_histogram_lists_tile: fn (pixels: u32, tiles: u32, threshold: u32) -> bool {
+	return tiles != 0 && pixels >= threshold;
+}

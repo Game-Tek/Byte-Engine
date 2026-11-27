@@ -443,6 +443,10 @@ impl<'a> Compiler<'a> {
 				let predicate = self.compile_value_expression(&arguments[0], &ValueType::Bool)?;
 				Ok(self.emit_to(|register| Instruction::SubgroupBallot { register, predicate }))
 			}
+			"subgroup_exclusive_count" => {
+				let predicate = self.compile_value_expression(&arguments[0], &ValueType::Bool)?;
+				Ok(self.emit_to(|register| Instruction::SubgroupExclusiveCount { register, predicate }))
+			}
 			"subgroup_ballot_any" | "subgroup_ballot_find_lsb" | "subgroup_ballot_count" => {
 				let operator = match name {
 					"subgroup_ballot_any" => SubgroupMaskOperator::Any,

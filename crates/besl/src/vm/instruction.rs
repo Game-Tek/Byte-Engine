@@ -23,6 +23,12 @@ pub(super) enum Instruction {
 		register: usize,
 		predicate: usize,
 	},
+	/// Counts the subgroup lanes below the reading lane whose `predicate` is true. It suspends like
+	/// [`Self::SubgroupBallot`].
+	SubgroupExclusiveCount {
+		register: usize,
+		predicate: usize,
+	},
 	/// Copies the `u32` or `f32` in `value` from the subgroup lane selected by `source_lane`.
 	SubgroupBroadcast {
 		register: usize,

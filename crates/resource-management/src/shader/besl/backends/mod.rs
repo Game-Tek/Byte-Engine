@@ -281,7 +281,7 @@ const SUBGROUP_COMPUTE: &str = r#"
 		let neighbor: f32 = subgroup_shuffle_xor_f32(f32(value), 1);
 		let remaining: vec4u = subgroup_ballot_and_not(mask, subgroup_ballot(value == 0));
 		if (subgroup_ballot_any(remaining)) {
-			let count: u32 = subgroup_ballot_count(remaining);
+			let count: u32 = subgroup_ballot_count(remaining) + subgroup_exclusive_count(value == 0);
 			count;
 			neighbor;
 		}
@@ -549,13 +549,14 @@ fn any_code_node<F: FnMut(&besl::NodeId) -> bool>(
 }
 
 /// The BESL subgroup operations, which every backend supports only in compute shaders.
-const SUBGROUP_INTRINSICS: [&str; 9] = [
+const SUBGROUP_INTRINSICS: [&str; 10] = [
 	"subgroup_lane_index",
 	"subgroup_ballot",
 	"subgroup_ballot_any",
 	"subgroup_ballot_find_lsb",
 	"subgroup_ballot_count",
 	"subgroup_ballot_and_not",
+	"subgroup_exclusive_count",
 	"subgroup_broadcast_u32",
 	"subgroup_broadcast_f32",
 	"subgroup_shuffle_xor_f32",

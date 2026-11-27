@@ -1,18 +1,28 @@
-// The descriptor set material evaluation reads the visibility buffer and its pixel lists through: which triangle of
-// which instance covers each pixel, and the pixels each evaluation slot shades. The material dispatch passes write
-// the same buffers through `material-dispatch.besl`.
+// The descriptor set material evaluation reads the visibility buffer and its lists through: which triangle of which
+// instance covers each pixel, and the pixels each evaluation slot shades, or its 8x8 tiles followed by its other
+// pixels. The material dispatch passes write the same buffers through `material_dispatch.besl`.
 
-// The number of pixels each evaluation slot shades.
+// Each evaluation slot's list: every entry, then, for tile lists, how many of them are tiles, and how many threads
+// those tiles leave free to shade the slot's other pixels.
 MaterialCounts: struct {
 	material_count: u32[1024],
+	material_tiles: u32[1024],
+	material_idle_threads: u32[1024],
 }
 
-// The first entry of each evaluation slot's pixel list.
+// How many of each evaluation slot's other pixels the idle threads of its tiles have claimed. Cleared before every
+// phase's prepasses.
+MaterialClaims: struct {
+	material_claims: atomicu32[1024],
+}
+
+// The first entry of each evaluation slot's list.
 MaterialOffsets: struct {
 	material_offset: u32[1024],
 }
 
-// The pixel coordinates of every evaluation slot's list, back to back.
+// Every evaluation slot's list, back to back: pixel coordinates, or tile coordinates in tiles and then pixel
+// coordinates, each plus one.
 PixelCoordinates: struct {
 	pixel_mapping: vec2u16[8294400],
 }
@@ -23,4 +33,5 @@ VisibilityBuffer: layer {
 	pixel_mapping: descriptor<{ type: PixelCoordinates, binding: 2, access: read, memory: device }>;
 	primitive_index: descriptor<{ type: StorageImage<r32ui>, binding: 3, access: read }>;
 	instance_index: descriptor<{ type: StorageImage<r32ui>, binding: 4, access: read }>;
+	material_claims: descriptor<{ type: MaterialClaims, binding: 5, access: read_write, memory: device }>;
 }

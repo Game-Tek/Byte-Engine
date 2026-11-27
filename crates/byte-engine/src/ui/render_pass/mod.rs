@@ -36,26 +36,26 @@ use crate::{
 };
 
 // Group draw preparation and geometry generation by responsibility.
+mod blur;
 mod cache;
+mod damage;
 mod data;
 mod fill;
 mod geometry;
 mod slug;
+mod snapshot;
 mod text;
 mod uploads;
 
-#[cfg(test)]
-mod cpu_tests;
-#[cfg(test)]
-mod damage_tests;
-#[cfg(test)]
-mod subtree_tests;
 
 #[cfg(all(test, feature = "ui-render-bench"))]
 mod benchmarks;
 
 use cache::*;
+use blur::*;
+use damage::*;
 use data::*;
+use snapshot::update_from_render;
 use fill::*;
 use geometry::*;
 use slug::*;

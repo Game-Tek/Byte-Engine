@@ -1,0 +1,458 @@
+//! A player's pose: sampling the playing motion and transition, blending them, and applying root motion and look
+//! chains.
+
+use super::*;
+
+impl PlayerPose {
+	/// Allocates sampling buffers once from the canonical rest pose.
+	pub(super) fn new(
+		target: &Skeleton,
+		root_motion: Option<RootMotionSettings<'_>>,
+		look_chain: Option<LookChainSettings<'_>>,
+	) -> Result<Self, AnimationGraphPlayerError> {
+		let root_motion = resolve_root_motion_target(target, root_motion)?;
+		let look = look_chain.map(|settings| LookChain::resolve(target, settings)).transpose()?;
+		let root_chain = RootChain::new(target, root_motion);
+		let node_count = target.nodes.len();
+		let rest_pose: Vec<_> = target.nodes.iter().map(|node| node.rest_local).collect();
+		let mut global_pose = Vec::with_capacity(node_count);
+		write_global_pose(target, &rest_pose, &mut global_pose);
+
+		Ok(Self {
+			root_motion,
+			active_previous: rest_pose.clone(),
+			active_current: rest_pose.clone(),
+			destination_previous: rest_pose.clone(),
+			destination_current: rest_pose.clone(),
+			root_chain,
+			local_previous: rest_pose.clone(),
+			looked_pose: rest_pose.clone(),
+			local_pose: rest_pose,
+			global_pose,
+			inertializer: PoseInertializer::new(node_count),
+			look,
+			look_target: None,
+			frame_delta: MediaTime::ZERO,
+			settling: false,
+		})
+	}
+
+	/// Samples `motion` at `phase` into the active or destination pose.
+	pub(super) fn sample(&mut self, motion: &RuntimeMotion, phase: f32, evaluation: &mut Evaluation<'_, '_>, into: Sampled) {
+		let output = match into {
+			Sampled::Active => &mut self.active_current,
+			Sampled::Destination => &mut self.destination_current,
+		};
+		let clips = weighted_clips(motion, evaluation.graph, evaluation.pool);
+		sample_motion(&clips, phase, &mut evaluation.scratch.blend_poses, output);
+	}
+
+	/// Returns `motion`'s root delta since its previous phase. `poses` selects the retained poses it played between.
+	pub(super) fn root_delta(
+		&mut self,
+		motion: &RuntimeMotion,
+		samples: &[ClipBinding],
+		wrapped_loops: usize,
+		pool: &AnimationPool,
+		poses: Sampled,
+	) -> RootMotionDelta {
+		let (previous, current) = match poses {
+			Sampled::Active => (&self.active_previous, &self.active_current),
+			Sampled::Destination => (&self.destination_previous, &self.destination_current),
+		};
+		motion_root_delta(
+			self.root_motion,
+			&mut self.root_chain,
+			motion,
+			samples,
+			previous,
+			current,
+			wrapped_loops,
+			pool,
+		)
+	}
+
+	/// Samples the playing motion into the retained visual pose and extracts its root motion.
+	pub(super) fn advance_active(
+		&mut self,
+		active: &mut RuntimeMotion,
+		samples: &[ClipBinding],
+		delta: MediaTime,
+		evaluation: &mut Evaluation<'_, '_>,
+	) -> RootMotionDelta {
+		let wrapped_loops = active.advance(samples, delta);
+		std::mem::swap(&mut self.active_previous, &mut self.active_current);
+		self.sample(active, active.phase, evaluation, Sampled::Active);
+		let root_motion = self.root_delta(active, samples, wrapped_loops, evaluation.pool, Sampled::Active);
+		if self.settling {
+			self.inertializer.apply(&self.active_current, delta, &mut self.local_pose);
+			self.settling = self.inertializer.is_active();
+		} else {
+			self.local_pose.copy_from_slice(&self.active_current);
+		}
+		// A matched state's pose keeps every root motion channel: its ground root places it.
+		if !is_matched(samples) {
+			remove_root_motion(self.root_motion, &mut self.local_pose);
+		}
+		root_motion
+	}
+
+	/// Starts playing `switched`, a matched state's found frame, from the end of this step: samples it at its time and
+	/// `interval` before, and inertializes from the pose this step reached over `blend`.
+	///
+	/// The next step's root motion measures from the found frame's sample.
+	pub(super) fn begin_switch(
+		&mut self,
+		switched: &RuntimeMotion,
+		interval: MediaTime,
+		blend: MediaTime,
+		evaluation: &mut Evaluation<'_, '_>,
+	) {
+		sample_span(
+			switched,
+			evaluation.graph,
+			interval,
+			evaluation.pool,
+			evaluation.scratch,
+			&mut self.active_previous,
+			&mut self.active_current,
+		);
+		self.settling = blend > MediaTime::ZERO && interval > MediaTime::ZERO;
+		if self.settling {
+			self.inertializer.begin(
+				&self.local_previous,
+				&self.local_pose,
+				&self.active_previous,
+				&self.active_current,
+				interval,
+				blend,
+			);
+		}
+	}
+
+	/// Starts inertializing from the pose posted last, and its velocity over `interval`, into `destination` sampled at
+	/// its phase and `interval` before it, over `duration`. A blend into or out of a matched state starts this way.
+	///
+	/// A destination that isn't matched has its root motion removed first, so the blend moves between poses as shown.
+	pub(super) fn begin_visual_blend(
+		&mut self,
+		destination: &RuntimeMotion,
+		samples: &[ClipBinding],
+		interval: MediaTime,
+		duration: MediaTime,
+		evaluation: &mut Evaluation<'_, '_>,
+	) {
+		self.settling = false;
+		sample_span(
+			destination,
+			evaluation.graph,
+			interval,
+			evaluation.pool,
+			evaluation.scratch,
+			&mut self.destination_previous,
+			&mut self.destination_current,
+		);
+		// Without a velocity to measure, the pose posted last stands still.
+		let (source_previous, interval) = if interval > MediaTime::ZERO {
+			(&self.local_previous, interval)
+		} else {
+			(&self.local_pose, MediaTime::from_seconds_f32(1.0e-3))
+		};
+		let (previous, current): (&[LocalTransform], &[LocalTransform]) = if is_matched(samples) {
+			(&self.destination_previous, &self.destination_current)
+		} else {
+			let nodes = self.local_pose.len();
+			let PoseScratch {
+				loop_start, loop_end, ..
+			} = &mut *evaluation.scratch;
+			let (previous, current) = (&mut loop_start[..nodes], &mut loop_end[..nodes]);
+			previous.copy_from_slice(&self.destination_previous);
+			current.copy_from_slice(&self.destination_current);
+			remove_root_motion(self.root_motion, previous);
+			remove_root_motion(self.root_motion, current);
+			(previous, current)
+		};
+		self.inertializer
+			.begin(source_previous, &self.local_pose, previous, current, interval, duration);
+	}
+
+	/// Starts inertializing from the pose a step reached at a hand-over into `destination`, a matched state, which
+	/// then plays `leftover` of the step. `played` is the part of the step before the hand-over.
+	pub(super) fn begin_visual_handover(
+		&mut self,
+		destination: &mut RuntimeMotion,
+		samples: &[ClipBinding],
+		played: MediaTime,
+		leftover: MediaTime,
+		blend: MediaTime,
+		evaluation: &mut Evaluation<'_, '_>,
+	) -> RootMotionDelta {
+		self.begin_visual_blend(destination, samples, played, blend, evaluation);
+		let wrapped_loops = destination.advance(samples, leftover);
+		std::mem::swap(&mut self.destination_previous, &mut self.destination_current);
+		self.sample(destination, destination.phase, evaluation, Sampled::Destination);
+		let root_motion = self.root_delta(destination, samples, wrapped_loops, evaluation.pool, Sampled::Destination);
+		self.inertializer
+			.apply(&self.destination_current, leftover, &mut self.local_pose);
+		root_motion
+	}
+
+	/// Blends both transition motions and retains the destination samples when blending completes.
+	pub(super) fn advance_transition(
+		&mut self,
+		transition: &mut ActiveTransition,
+		delta: MediaTime,
+		evaluation: &mut Evaluation<'_, '_>,
+	) -> RootMotionDelta {
+		let graph = evaluation.graph;
+		let (source_samples, destination_samples) = (transition.source.samples(graph), transition.destination.samples(graph));
+		let source_wrapped_loops = transition.source.advance(source_samples, delta);
+		let destination_wrapped_loops = transition.destination.advance(destination_samples, delta);
+		std::mem::swap(&mut self.active_previous, &mut self.active_current);
+		std::mem::swap(&mut self.destination_previous, &mut self.destination_current);
+		self.sample(&transition.source, transition.source.phase, evaluation, Sampled::Active);
+		self.sample(
+			&transition.destination,
+			transition.destination.phase,
+			evaluation,
+			Sampled::Destination,
+		);
+		let pool = evaluation.pool;
+
+		let source_root_motion = self.root_delta(
+			&transition.source,
+			source_samples,
+			source_wrapped_loops,
+			pool,
+			Sampled::Active,
+		);
+		let destination_root_motion = self.root_delta(
+			&transition.destination,
+			destination_samples,
+			destination_wrapped_loops,
+			pool,
+			Sampled::Destination,
+		);
+
+		let duration = transition.duration;
+		self.settling = false;
+		// A blend as shown moves toward the destination with its root motion removed, unless it is matched.
+		let visual = is_visual(source_samples, destination_samples);
+		let nodes = self.local_pose.len();
+		let shown = &mut evaluation.scratch.loop_end[..nodes];
+		let destination: &[LocalTransform] = if visual && !is_matched(destination_samples) {
+			shown.copy_from_slice(&self.destination_current);
+			remove_root_motion(self.root_motion, shown);
+			shown
+		} else {
+			&self.destination_current
+		};
+		// How far this frame takes the blend, which starts from the poses this frame samples.
+		let mut blended = delta;
+		if duration == MediaTime::ZERO {
+			self.local_pose.copy_from_slice(destination);
+		} else if delta == MediaTime::ZERO && !transition.begun {
+			// Inertialization needs a non-zero sample interval to derive velocities.
+			// Keep the source pose for this zero-time tick and begin next advance.
+			self.local_pose.copy_from_slice(&self.active_current);
+		} else {
+			if !transition.begun {
+				self.inertializer.begin(
+					&self.active_previous,
+					&self.active_current,
+					&self.destination_previous,
+					&self.destination_current,
+					delta,
+					duration,
+				);
+				transition.begun = true;
+				// The offsets are measured at the end of this frame, so the blend starts there: decaying them over
+				// this frame too would move the pose by a frame of decay in a single step.
+				blended = MediaTime::ZERO;
+			}
+			self.inertializer.apply(destination, blended, &mut self.local_pose);
+		}
+
+		transition.elapsed = (transition.elapsed + blended).min(duration);
+		let transition_factor = if duration == MediaTime::ZERO {
+			1.0
+		} else {
+			(transition.elapsed.as_seconds_f32() / duration.as_seconds_f32()).clamp(0.0, 1.0)
+		};
+		if !visual {
+			remove_root_motion(self.root_motion, &mut self.local_pose);
+		}
+
+		if transition.elapsed == duration {
+			self.active_previous.copy_from_slice(&self.destination_current);
+			self.active_current.copy_from_slice(&self.destination_current);
+		}
+		// A finished one-shot holds its last pose and no longer moves, so the destination carries all root motion.
+		if transition.source.is_finished() {
+			destination_root_motion
+		} else {
+			source_root_motion.blend(destination_root_motion, transition_factor)
+		}
+	}
+
+	/// Starts inertializing from the motion that just handed over, a finished one-shot or a source at its wait point,
+	/// into `destination`, which then plays `leftover` of this frame.
+	///
+	/// Samples each motion over one frame at its current weights to measure its velocity without a gait change
+	/// being divided by the fraction of the frame left before the hand-over.
+	pub(super) fn begin_handover_blend(
+		&mut self,
+		source: &RuntimeMotion,
+		destination: &mut RuntimeMotion,
+		delta: MediaTime,
+		leftover: MediaTime,
+		blend: MediaTime,
+		evaluation: &mut Evaluation<'_, '_>,
+	) -> RootMotionDelta {
+		// The source can finish only microseconds into this frame. Its retained previous pose has last frame's
+		// weights, so dividing their difference by that remainder invents extreme velocities when a gait changes.
+		// Use a full-frame span at the current weights for both motions, kept within one cycle to avoid root wraps.
+		let interval = delta;
+		// The source stopped at the hand-over moment, so the offset must compare it with the destination at that same
+		// moment, where it starts, not after it plays the leftover, or the destination's own travel would count as an
+		// offset. Spans of a clip are measured within one cycle: looping clips need not be continuous across their wrap
+		// in local space (the root travels), so a span across it would invent a huge jump. The starting pose is the one
+		// the destination reaches less its travel over the leftover, which keeps it continuous with that pose even when
+		// a loop wraps on the way, and the velocity span then moves onto it.
+		let start = destination.phase;
+		let samples = destination.samples(evaluation.graph);
+		let duration = destination.duration(samples);
+		let within_cycle = |time: MediaTime| {
+			if duration > 0.0 {
+				let span = (time.as_seconds_f32() / duration).min(1.0);
+				let later = (start + span).clamp(span, 1.0);
+				(later - span, later)
+			} else {
+				(start, start)
+			}
+		};
+		let wrapped_loops = destination.advance(samples, leftover);
+		self.sample(destination, destination.phase, evaluation, Sampled::Destination);
+		let pool = evaluation.pool;
+		let PoseScratch {
+			blend_poses,
+			loop_start,
+			loop_end,
+		} = &mut *evaluation.scratch;
+		// The scratch spans hold as many transforms as this skeleton has nodes.
+		let nodes = self.local_pose.len();
+		let (loop_start, loop_end) = (&mut loop_start[..nodes], &mut loop_end[..nodes]);
+		let source_samples = source.samples(evaluation.graph);
+		let source_duration = source.duration(source_samples);
+		let span = if source_duration > 0.0 {
+			(interval.as_seconds_f32() / source_duration).min(1.0)
+		} else {
+			0.0
+		};
+		let later = source.phase.clamp(span, 1.0);
+		let source_clips = weighted_clips(source, evaluation.graph, pool);
+		sample_motion(&source_clips, later - span, blend_poses, loop_start);
+		sample_motion(&source_clips, later, blend_poses, loop_end);
+		for (((previous, earlier), later), current) in self
+			.active_previous
+			.iter_mut()
+			.zip(&*loop_start)
+			.zip(&*loop_end)
+			.zip(&self.active_current)
+		{
+			*previous = shifted_sample(*earlier, *later, current);
+		}
+		// The loop buffers only serve root motion, which is measured below, so they hold spans until then.
+		let (earlier, later) = within_cycle(leftover);
+		let clips = weighted_clips(destination, evaluation.graph, pool);
+		sample_motion(&clips, earlier, blend_poses, loop_start);
+		sample_motion(&clips, later, blend_poses, loop_end);
+		for ((earlier, later), current) in loop_start.iter_mut().zip(&*loop_end).zip(&self.destination_current) {
+			*earlier = shifted_sample(*earlier, *later, current);
+		}
+		let (earlier, later) = within_cycle(interval);
+		sample_motion(&clips, earlier, blend_poses, &mut self.destination_previous);
+		sample_motion(&clips, later, blend_poses, loop_end);
+		for ((previous, later), starting) in self.destination_previous.iter_mut().zip(&*loop_end).zip(&*loop_start) {
+			*previous = shifted_sample(*previous, *later, starting);
+		}
+		self.inertializer.begin(
+			&self.active_previous,
+			&self.active_current,
+			&self.destination_previous,
+			loop_start,
+			interval,
+			blend,
+		);
+		// Root motion runs from where the destination starts, which replaces the earlier sample the inertializer no
+		// longer needs.
+		sample_motion(&clips, start, blend_poses, &mut self.destination_previous);
+		let root_motion = self.root_delta(destination, samples, wrapped_loops, pool, Sampled::Destination);
+
+		self.inertializer
+			.apply(&self.destination_current, leftover, &mut self.local_pose);
+		self.settling = false;
+		remove_root_motion(self.root_motion, &mut self.local_pose);
+		root_motion
+	}
+
+	/// Keeps the pose shown last frame as the previous one before this frame writes a new pose.
+	pub(super) fn begin_frame(&mut self) {
+		std::mem::swap(&mut self.local_pose, &mut self.local_previous);
+	}
+
+	/// Shows last frame's pose again when no clip is ready to sample.
+	pub(super) fn hold_frame(&mut self) {
+		self.local_pose.copy_from_slice(&self.local_previous);
+	}
+
+	/// Starts inertializing from the pose on screen, moving over `interval`, toward the sampled destination.
+	pub(super) fn begin_from_display(&mut self, interval: MediaTime, duration: MediaTime) {
+		self.inertializer.begin(
+			&self.local_previous,
+			&self.local_pose,
+			&self.destination_previous,
+			&self.destination_current,
+			interval,
+			duration,
+		);
+	}
+
+	/// Restores the rest pose of the canonical skeleton `skeleton` while no clip is ready.
+	pub(super) fn write_rest_pose(&mut self, skeleton: &Skeleton) {
+		for (output, node) in self.local_pose.iter_mut().zip(&skeleton.nodes) {
+			*output = node.rest_local;
+		}
+		self.write_global_pose(skeleton);
+	}
+
+	/// Tells the look chain the entity turned by `turn` about +Y at a hand-over within this frame: the target, set in
+	/// the entity's frame before the turn, and the eased yaw turn back by as much, so the look holds in the world.
+	pub(super) fn turn_entity(&mut self, turn: f32) {
+		if let Some(target) = &mut self.look_target {
+			target.yaw = wrap_angle(target.yaw - turn);
+			target.turned += turn;
+		}
+	}
+
+	/// Turns the look chain on the frame's visual pose and builds the global pose over the canonical `skeleton`.
+	pub(super) fn write_visual_pose(&mut self, skeleton: &Skeleton) {
+		match (&mut self.look, self.look_target) {
+			(Some(chain), Some(target)) => {
+				self.looked_pose.copy_from_slice(&self.local_pose);
+				chain.apply(skeleton, &mut self.looked_pose, target, self.frame_delta);
+				write_global_pose(skeleton, &self.looked_pose, &mut self.global_pose);
+			}
+			(Some(chain), None) => {
+				chain.release();
+				self.write_global_pose(skeleton);
+			}
+			(None, _) => self.write_global_pose(skeleton),
+		}
+	}
+
+	/// Updates the borrowed global pose over the canonical `skeleton` after local sampling.
+	pub(super) fn write_global_pose(&mut self, skeleton: &Skeleton) {
+		write_global_pose(skeleton, &self.local_pose, &mut self.global_pose);
+	}
+}

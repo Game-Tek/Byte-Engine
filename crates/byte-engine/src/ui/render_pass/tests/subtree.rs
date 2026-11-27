@@ -1,6 +1,6 @@
 //! A camera-controlled canvas beside stationary labels and images.
 
-use super::*;
+use super::super::*;
 use crate::ui::{ConcreteLayer, ConcreteStyle, Context, ElementContext, Engine, Size, Transform};
 
 /// Builds a graph-like workload with an explicit content-transform boundary.

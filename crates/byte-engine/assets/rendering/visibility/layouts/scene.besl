@@ -1,6 +1,6 @@
 // The scene descriptor set of the visibility pipeline: the views, the instance and material tables, the geometry
 // streams, and the bindless textures. Every stage that draws or shades the scene binds it, and reads what it needs from
-// it. `rendering/pipelines/visibility/manager.rs` creates it and binds its resources by these names.
+// it. `rendering/pipelines/visibility/manager/mod.rs` creates it and binds its resources by these names.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 

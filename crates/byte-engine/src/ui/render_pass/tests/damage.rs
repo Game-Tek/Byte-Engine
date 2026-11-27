@@ -3,7 +3,7 @@
 use besl::vm::{Texture, Value};
 use utils::Extent;
 
-use super::*;
+use super::super::*;
 use crate::rendering::{
 	render_pass::simple_compute,
 	shaders::shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at},
@@ -11,8 +11,8 @@ use crate::rendering::{
 use crate::ui::components::image::ImageSource;
 use crate::ui::{Size, flow::Location3, geometry::Geometry, style::LayerKind};
 
-const UI_COMPOSITE_BESL: &str = include_str!("../../../assets/rendering/ui/composite.besl");
-const UI_LAYER_COMPOSITE_BESL: &str = include_str!("../../../assets/rendering/ui/layer-composite.besl");
+const UI_COMPOSITE_BESL: &str = include_str!("../../../../assets/rendering/ui/composite.besl");
+const UI_LAYER_COMPOSITE_BESL: &str = include_str!("../../../../assets/rendering/ui/layer-composite.besl");
 
 fn region(x: u32, y: u32, width: u32, height: u32) -> UiPixelRegion {
 	UiPixelRegion {

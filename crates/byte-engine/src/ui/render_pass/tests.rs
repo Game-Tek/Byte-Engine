@@ -366,10 +366,13 @@ fn blur_region_push_constant(executable: &ExecutableProgram, origin: [u32; 2], e
 }
 
 mod blur;
+mod cpu;
+mod damage;
 mod draw_list;
 mod motion;
 mod records;
 mod shapes;
+mod subtree;
 
 use draw_list::*;
 use shapes::*;

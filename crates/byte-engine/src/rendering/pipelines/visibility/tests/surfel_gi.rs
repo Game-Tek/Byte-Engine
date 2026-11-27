@@ -65,8 +65,9 @@ const WALL_DEPTH: f32 = 1.0;
 const WALL_NORMAL: [f32; 3] = [0.0, 0.0, -1.0];
 const UP: [f32; 3] = [0.0, 1.0, 0.0];
 
-/// Runs the production material reconstruction against a covered planar face at half resolution.
-fn reconstruct_covered_face(normal: [f32; 3], geometric: [f32; 3], stored: [f32; 4]) -> [f32; 4] {
+/// Runs the production material reconstruction of ray-traced light against a covered planar face at half resolution,
+/// testing the taps against the pixel's geometric normal `geometric`.
+fn reconstruct_covered_face(geometric: [f32; 3], stored: [f32; 4]) -> [f32; 4] {
 	let builtins = besl::Builtins::new();
 	use super::super::shader_generator::{
 		INDIRECT_DIFFUSE_SOURCE_POSITION_SOURCE, SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE, SSGI_STORED_NORMAL_SOURCE,
@@ -86,11 +87,11 @@ fn reconstruct_covered_face(normal: [f32; 3], geometric: [f32; 3], stored: [f32;
 			results.light = sample_screen_space_indirect_diffuse(
 				material_evaluation,
 				vec2u(16, 16), vec2u(32, 32), vec3f(0.0, 0.0, 1.0),
-				vec3f({}, {}, {}), vec3f({}, {}, {}), true
+				vec3f({}, {}, {}), true
 			);
 		}}
 		"#,
-		normal[0], normal[1], normal[2], geometric[0], geometric[1], geometric[2],
+		geometric[0], geometric[1], geometric[2],
 	);
 	let program = compile(&besl::lex(&builtins, with_engine_modules(source.leak())).expect("reconstruction shader"));
 	let mut view = program.buffer("half_resolution_view");
@@ -114,21 +115,20 @@ fn reconstruct_covered_face(normal: [f32; 3], geometric: [f32; 3], stored: [f32;
 
 /// Verifies a covered surface keeps its GI and occlusion:
 ///
-/// - An ornamental facet whose smoothed vertex normal differs from its triangle plane by more than the reconstruction's
-///   normal gate, as the native lion census measured.
-/// - A surface the first reconstruction already lit, which retrying the face plane must not replace.
-/// - A surface that no history texel matches in either normal, such as a rod or a bevel thinner than a texel, which
-///   takes the nearest tap's light and hit fraction. An empty result would count every ray as missed and show the
-///   unoccluded sky's reflection as a thin white line.
+/// - A face whose triangle plane matches the texels the resolve stored, as an ornamental facet's does even where its
+///   smoothed vertex normal lies outside the reconstruction's normal gate, as the native lion census measured.
+/// - A surface that no history texel matches, such as a rod or a bevel thinner than a texel, which takes the nearest
+///   tap's light and hit fraction. An empty result would count every ray as missed and show the unoccluded sky's
+///   reflection as a thin white line.
 #[test]
 fn surfel_reconstruction_keeps_the_light_of_a_covered_surface() {
-	for (normal, geometric, stored) in [
-		([0.9, 0.0, -0.4358899], WALL_NORMAL, SSGI_WALL_NORMAL),
-		(WALL_NORMAL, UP, SSGI_WALL_NORMAL),
-		(WALL_NORMAL, WALL_NORMAL, [0.0, 1.0, 0.0, 0.0]),
+	for (geometric, stored) in [
+		(WALL_NORMAL, SSGI_WALL_NORMAL),
+		(UP, SSGI_WALL_NORMAL),
+		(WALL_NORMAL, [0.0, 1.0, 0.0, 0.0]),
 	] {
 		assert_rgba_close(
-			reconstruct_covered_face(normal, geometric, stored),
+			reconstruct_covered_face(geometric, stored),
 			[0.3125, 0.15625, 0.0625, 1.0],
 			0.001,
 		);

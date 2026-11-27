@@ -154,11 +154,12 @@ weigh_screen_space_indirect_diffuse: fn (
 // texels around the pixel, weighed by `weigh_screen_space_indirect_diffuse`.
 //
 // `pixel` is the full-resolution pixel of an `extent` image. `position` and `normal` are its view-space surface
-// position and smooth normal, in the space the SSGI images use. Ray-traced light retries with `geometric_normal` if
-// the smooth normal rejects every tap, then keeps the nearest-depth tap for a surface thinner than a history texel.
-// A smooth normal can reject a covered facet, while a thin bevel may have no history texel of its own. The retry
-// prevents either case from replacing ray-traced visibility with unoccluded environment light. Both attempts reuse
-// the same reads and retain the normal and tangent-plane tests.
+// position and the normal its taps are tested against, in the space the SSGI images use. Ray-traced light passes the
+// triangle's geometric normal, which is what the resolves store, since they rebuild each texel's normal from depth: a
+// smoothed vertex normal can reject every tap of a covered facet. It also sets `nearest_fallback`, so a surface thinner
+// than a history texel, such as a bevel, keeps the nearest-depth tap's light instead of trading ray-traced visibility
+// for the unoccluded environment's. One weighing does both; a second one, retried with the geometric normal after the
+// smooth normal rejected every tap, cost 0.24 ms of material evaluation at 4K on the Sponza hall view (2026-11-03).
 pub(crate) const SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE: &str = r#"
 sample_screen_space_indirect_diffuse: fn (
 	material_evaluation: MaterialEvaluation,
@@ -166,8 +167,7 @@ sample_screen_space_indirect_diffuse: fn (
 	extent: vec2u,
 	position: vec3f,
 	normal: vec3f,
-	geometric_normal: vec3f,
-	ray_traced: bool
+	nearest_fallback: bool
 ) -> vec4f {
 	let source_extent: vec2u = texture_size(material_evaluation.indirect_diffuse_history);
 	let source_position: vec2f = indirect_diffuse_source_position(pixel, extent, source_extent);
@@ -184,12 +184,12 @@ sample_screen_space_indirect_diffuse: fn (
 	let depth_quad: vec4f = gather(material_evaluation.depth_pyramid, (base + vec2f(1.0, 1.0)) / vec2f(f32(source_extent.x), f32(source_extent.y)));
 	let depths: f32[4] = f32[4](depth_quad.w, depth_quad.z, depth_quad.x, depth_quad.y);
 	// The full weighing only matters at edges, as in Black Ops 3's and HDRP's bilateral upsamples. When the gathered
-	// depths put all four texels on the pixel's triangle plane, within 0.5 % of its depth, every tap lies on the
+	// depths put all four texels on the pixel's plane, within 0.5 % of its depth, every tap lies on the
 	// pixel's surface, so one filtered read of the history replaces the eight normal and light fetches, the weighing,
 	// and the retry. Deciding from the gather alone is what pays: the same test after all twelve reads saved nothing.
 	// Material evaluation 5.14 to 4.94-5.02 ms on the Sponza hall view at 4K (2026-11-03).
 	let inverse_depth: f32 = 1.0 / position.z;
-	let plane_offset: f32 = dot(geometric_normal, position);
+	let plane_offset: f32 = dot(normal, position);
 	let on_plane: bool = true;
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let z: f32 = depths[tap];
@@ -198,7 +198,7 @@ sample_screen_space_indirect_diffuse: fn (
 			min(base.y + f32(tap / 2), f32(source_extent.y - 1))
 		);
 		let ray: vec2f = tap_texel * material_evaluation.half_resolution_view.pixel_to_ray_mul + material_evaluation.half_resolution_view.pixel_to_ray_add;
-		let plane_distance: f32 = (dot(geometric_normal, vec3f(ray.x * z, ray.y * z, z)) - plane_offset) * inverse_depth;
+		let plane_distance: f32 = (dot(normal, vec3f(ray.x * z, ray.y * z, z)) - plane_offset) * inverse_depth;
 		on_plane = on_plane && z > 0.0 && abs(plane_distance) < 0.005;
 	}
 	if (on_plane) {
@@ -218,7 +218,7 @@ sample_screen_space_indirect_diffuse: fn (
 		stored_normals[tap] = vec2f16(vec2f(stored.x, stored.y));
 		lights[tap] = vec4f16(fetch(material_evaluation.indirect_diffuse_history, texel));
 	}
-	let indirect: vec4f = weigh_screen_space_indirect_diffuse(
+	return weigh_screen_space_indirect_diffuse(
 		material_evaluation,
 		base,
 		source_position - base,
@@ -228,16 +228,7 @@ sample_screen_space_indirect_diffuse: fn (
 		lights,
 		position,
 		normal,
-		false
-	);
-	if (!ray_traced || dot(indirect, indirect) != 0.0) {
-		return indirect;
-	}
-	// Retry the same texels against the triangle plane, with the nearest-depth fallback for a thin surface.
-	// Keeping the original reads avoids a second texture window without changing either reconstruction's tests.
-	return weigh_screen_space_indirect_diffuse(
-		material_evaluation,
-		base, source_position - base, source_extent, depths, stored_normals, lights, position, geometric_normal, true
+		nearest_fallback
 	);
 }
 "#;
@@ -265,8 +256,7 @@ sample_screen_space_indirect_diffuse: fn (
 	extent: vec2u,
 	position: vec3f,
 	normal: vec3f,
-	geometric_normal: vec3f,
-	ray_traced: bool
+	nearest_fallback: bool
 ) -> vec4f {
 	let source_extent: vec2u = texture_size(material_evaluation.indirect_diffuse_history);
 	let source_position: vec2f = indirect_diffuse_source_position(pixel, extent, source_extent);
@@ -288,7 +278,7 @@ sample_screen_space_indirect_diffuse: fn (
 		stored_normals[tap] = vec2f16(tile_indirect_normals[window_index]);
 		lights[tap] = vec4f16(tile_indirect_lights[window_index]);
 	}
-	let indirect: vec4f = weigh_screen_space_indirect_diffuse(
+	return weigh_screen_space_indirect_diffuse(
 		material_evaluation,
 		base,
 		source_position - base,
@@ -298,16 +288,7 @@ sample_screen_space_indirect_diffuse: fn (
 		lights,
 		position,
 		normal,
-		false
-	);
-	if (!ray_traced || dot(indirect, indirect) != 0.0) {
-		return indirect;
-	}
-	// Retry the same texels against the triangle plane, with the nearest-depth fallback for a thin surface.
-	// Keeping the original reads avoids a second texture window without changing either reconstruction's tests.
-	return weigh_screen_space_indirect_diffuse(
-		material_evaluation,
-		base, source_position - base, source_extent, depths, stored_normals, lights, position, geometric_normal, true
+		nearest_fallback
 	);
 }
 "#;

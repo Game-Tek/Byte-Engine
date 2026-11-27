@@ -184,6 +184,13 @@ pub(super) fn material_surface_statements(features: MaterialReconstructionFeatur
 	statements
 }
 
+/// Statements that resolve a blended surface's first shadowed sun, `first_sun_visibility`, which the lighting suffix
+/// reads. They go right after [`material_surface_statements`], before the material body, so the shadow filter runs
+/// while little else is live.
+pub(super) fn material_blended_sun_statements() -> Vec<Node<'static>> {
+	parse_besl_statements(MATERIAL_EVALUATION_BLENDED_SUN_SOURCE)
+}
+
 /// Statements that rebuild a ray tracing hit's surface before a closest-hit shader's material body runs.
 ///
 /// Like [`material_evaluation_prefix_statements`], they interpolate texture coordinates and build the tangent frame

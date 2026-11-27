@@ -252,6 +252,9 @@ impl VisibilityShaderGenerator {
 		}
 		// Texture coordinates and the tangent frame are reconstructed once, before the arms, for every arm that reads them.
 		statements.extend(material_surface_statements(features));
+		// Before the arms, so the shadow filter competes with no material's outputs. The opaque phase's literal
+		// `transparent` drops the resolve and keeps only the declaration the suffix names.
+		statements.extend(material_blended_sun_statements());
 
 		let mut material_arms = Vec::with_capacity(bodies.len() + 1);
 		for (arm, body, features) in bodies {
@@ -516,6 +519,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		let (body, features) = material::material_body(graph, parameters).map_err(|error| error.to_string())?;
 
 		let mut statements = material_evaluation_prefix_statements(features);
+		// The phase is a specialization constant here, so the opaque pipeline compiles the resolve away.
+		statements.extend(material_blended_sun_statements());
 		statements.extend(body);
 		statements.extend(material_evaluation_suffix_statements(features, self.features));
 		// The body and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code

@@ -392,6 +392,27 @@ trowbridge_reitz: fn (normal: vec3f, half_vector: vec3f, alpha: f32) -> f32 {
 }
 "#;
 
+/// Resolves the first shadowed sun's visibility for a blended surface, which lies in front of the depth the sun
+/// visibility pass resolved, so the transparent phase filters that sun's cascades itself, with that pass's filter.
+///
+/// It runs right after the surface is rebuilt and before the material body, as the sun visibility pass resolves its
+/// first sun outside its loop over suns. It reads only the rebuilt position, its derivatives, and the geometric
+/// normal, so the filter's registers compete with neither the material's outputs nor the BRDF terms, and only the one
+/// `first_sun_visibility` stays live through the body and into the light loop. A pixel the sun doesn't reach pays for
+/// a resolve it doesn't use, which the search settles in four gathers where nothing shadows it.
+pub(crate) const MATERIAL_EVALUATION_BLENDED_SUN_SOURCE: &str = r#"
+material_evaluation_blended_sun: fn () -> void {
+	let first_sun_visibility: f16 = 1.0;
+	if (transparent) {
+		first_sun_visibility = f16(resolve_blended_sun_shadow(
+			scene, directional_shadows, 0,
+			world_space_vertex_position, perspective_w,
+			position_derivative_x, position_derivative_y, geometric_normal
+		));
+	}
+}
+"#;
+
 pub(crate) const MATERIAL_EVALUATION_UV_SOURCE: &str = r#"
 material_evaluation_uv: fn () -> void {
 	// Runtime UVs use half-float storage and are expanded only for materials that sample them. They are interpolated,
@@ -565,27 +586,23 @@ material_evaluation_suffix: fn () -> void {
 				world_space_vertex_position.z,
 				1.0
 			);
+			// Surfel GI's ray-traced light is tested against the triangle's plane, with the nearest-depth fallback for
+			// a surface thinner than a history texel; SSGI's against the shading normal.
+			let surfel_gi: bool = push_constant.indirect_diffuse == 2;
+			let reconstruction_normal: vec3f = vec3f(base_normal);
+			if (surfel_gi) {
+				reconstruction_normal = geometric_normal;
+			}
 			let view_space_normal: vec3f = scene.views.views[0].view * vec4f(
-				f32(base_normal.x),
-				f32(base_normal.y),
-				f32(base_normal.z),
+				reconstruction_normal.x,
+				reconstruction_normal.y,
+				reconstruction_normal.z,
 				0.0
 			);
-			let screen_space_indirect: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-			if (push_constant.indirect_diffuse == 2) {
-				let view_space_geometric_normal: vec3f = scene.views.views[0].view * vec4f(
-					geometric_normal.x, geometric_normal.y, geometric_normal.z, 0.0
-				);
-				screen_space_indirect = sample_screen_space_indirect_diffuse(
-					material_evaluation,
-					pixel_coordinates, image_extent, view_space_surface_position, view_space_normal, view_space_geometric_normal, true
-				);
-			} else {
-				screen_space_indirect = sample_screen_space_indirect_diffuse(
-					material_evaluation,
-					pixel_coordinates, image_extent, view_space_surface_position, view_space_normal, view_space_normal, false
-				);
-			}
+			let screen_space_indirect: vec4f = sample_screen_space_indirect_diffuse(
+				material_evaluation,
+				pixel_coordinates, image_extent, view_space_surface_position, view_space_normal, surfel_gi
+			);
 			// Both sources carry pre-exposed light through half-float images. Undo that scale before combining it
 			// with physical lighting, so the final exposure below applies exactly once.
 			screen_space_irradiance = vec3f(screen_space_indirect.x, screen_space_indirect.y, screen_space_indirect.z)
@@ -715,20 +732,6 @@ material_evaluation_suffix: fn () -> void {
 	let cluster_mask_base: u32 = ((cluster_slice * 8 + cluster_row) * 16 + cluster_column) * 32;
 	let cluster_mask_word_count: u32 = (light_count + 31) >> 5;
 
-	// A blended surface lies in front of the depth the sun visibility pass resolved, so it filters the first shadowed
-	// sun's cascades itself, with that pass's filter. It does so here, outside the light loop, as that pass resolves its
-	// first sun outside its loop over suns: inside the loop, the filter would compete for registers with everything the
-	// loop keeps live for its other lights, and the compiler would spill them on every pixel. A pixel the sun doesn't
-	// reach pays for a resolve it doesn't use, which the search settles in four gathers where nothing shadows it.
-	let first_sun_visibility: f16 = 1.0;
-	if (transparent) {
-		first_sun_visibility = f16(resolve_blended_sun_shadow(
-			scene, directional_shadows, 0,
-			world_space_vertex_position, perspective_w,
-			position_derivative_x, position_derivative_y, geometric_normal
-		));
-	}
-
 	for (let mask_word: u32 = 0; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
 		// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
 		for (
@@ -792,7 +795,7 @@ material_evaluation_suffix: fn () -> void {
 						}
 						occlusion_factor = f16(sun_visibility_value);
 					} else {
-						// The first shadowed sun's visibility was resolved before the loop.
+						// The first shadowed sun's visibility was resolved before the material body.
 						occlusion_factor = first_sun_visibility;
 						// The bake removes this block from a project that shadows one sun, so its shaders hold one resolve.
 						if (directional_shadows.sun_parameters.later_suns != 0) {

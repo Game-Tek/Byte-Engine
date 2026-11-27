@@ -222,9 +222,9 @@ fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 /// Installs the editor over `app` and returns it, so the game can step it with [`Editor::frame`].
 ///
 /// Call it during setup, after the game's own render passes, before the first window, and before
-/// `crate::application::graphics::defaults::launch_deferred_tasks_thread`: render passes register before the first
+/// `crate::application::graphics::GraphicsApplication::launch_deferred_tasks_thread`: render passes register before the first
 /// window, the editor's pass must come last to draw over everything else, the game's own UI included, and the pipeline
-/// previews draw with loads on the loading thread. The game must use the default input, from `setup_default_input`.
+/// previews draw with loads on the loading thread. The game must use the default input, from `GraphicsApplication::setup_default_input`.
 /// `viewport` is the window size the editor lays out at until the first resize. The editor starts closed.
 ///
 /// The editor and the windows it opens draw text with `fonts`: the first for names and labels, and the second, when
@@ -239,7 +239,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 	let renders = Factory::new();
 	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
 	let gizmo_feature = gizmo::register(app.renderer_mut());
-	crate::application::graphics::setup_ui_render_pass(app, None, "editor", &renders, &fonts);
+	app.setup_ui_render_pass(None, "editor", &renders, &fonts);
 	// A closed editor costs nothing: its pass forwards the frame unchanged.
 	app.inspector()
 		.update_configuration("render.pass.editor", ConfigurationValue::from("bypassed"));
@@ -531,7 +531,7 @@ impl Editor {
 			.window_factory()
 			.create(Window::new(id, extent).with_feature(Features::DECORATIONS));
 		let renders = Factory::new();
-		crate::application::graphics::setup_ui_render_pass(app, Some(window), "editor window", &renders, &self.fonts);
+		app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.fonts);
 		// The window reports its size in pixels once it opens, which replaces this first guess.
 		let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.icons.clone());
 		shell.layers.push(layer);
@@ -714,7 +714,7 @@ impl Editor {
 		});
 		match opened {
 			Ok(gym) => {
-				self.stage.view(gym.slot, gym.fly.transform());
+				self.stage.view(gym.slot, gym.camera());
 				self.engine.ctx_mut().layers.push(Layer::Gym(gym));
 			}
 			Err(error) => log::warn!("The editor couldn't open the gym. {error}"),
@@ -743,8 +743,8 @@ impl Editor {
 			return;
 		};
 		if let Some(gym) = self.engine.ctx_mut().layers.gym_mut() {
-			gym.fly = fly::Fly::from_transform(&view);
-			self.stage.view(gym.slot, gym.fly.transform());
+			let camera = gym.fly_to(&view);
+			self.stage.view(gym.slot, camera);
 			return;
 		}
 		self.take_over(app);
@@ -931,9 +931,7 @@ impl Editor {
 		let turned = std::mem::take(&mut self.turned);
 		// A gym on top takes the keys and the drag for its own camera, and leaves the editor's where it is.
 		if let Some(gym) = self.engine.ctx_mut().layers.gym_mut() {
-			if thrust != [0.0; 3] || turned != [0.0; 2] || gym.fly.moving() {
-				gym.fly.turn(turned);
-				let transform = gym.fly.step(thrust, self.speed, dt);
+			if let Some(transform) = gym.fly(thrust, turned, self.speed, dt) {
 				self.stage.view(gym.slot, transform);
 			}
 			return;
@@ -1053,12 +1051,9 @@ impl Editor {
 		}
 		// A click in a gym picks what the gym entity it landed on places, or nothing on empty space.
 		for (query, entity) in self.stage.answered() {
-			if let Some(gym) = self.engine.ctx_mut().layers.gym_mut()
-				&& gym.picking == Some(query)
-			{
-				gym.picking = None;
-				gym.picked = entity.and_then(|entity| gym.pick(entity));
-				self.engine.ctx_mut().layers.revision += 1;
+			let layers = &mut self.engine.ctx_mut().layers;
+			if layers.gym_mut().is_some_and(|gym| gym.answer_pick(query, entity)) {
+				layers.touch();
 			}
 		}
 	}
@@ -1095,7 +1090,7 @@ impl Editor {
 		let Some(gym) = shell.layers.gym_mut() else {
 			return;
 		};
-		gym.picking = Some(self.stage.ask(gym.slot, pixel));
+		gym.ask_pick(&self.stage, pixel);
 	}
 
 	/// Keeps the gym's slot as large as its picture, and gives the panel the image it's drawn into once the renderer
@@ -1269,12 +1264,12 @@ impl Editor {
 		let pixel = [(pointer.x + 1.0) * 0.5 * viewport.x(), (1.0 - pointer.y) * 0.5 * viewport.y()];
 		// A setting being typed shows its own rows in the palette's place.
 		let entry_at = |layers: &layers::Layers, row: usize| match layers.setting() {
-			Some(setting) => setting.rows.get(row).cloned(),
-			None => layers.palette().and_then(|palette| palette.results.get(row).cloned()),
+			Some(setting) => setting.row(row),
+			None => layers.palette().and_then(|palette| palette.result(row)),
 		};
 		let rows = match (shell.layers.setting(), shell.layers.palette()) {
-			(Some(setting), _) => setting.rows.len(),
-			(None, Some(palette)) => palette.results.len(),
+			(Some(setting), _) => setting.row_count(),
+			(None, Some(palette)) => palette.result_count(),
 			(None, None) => 0,
 		};
 		match phase {
@@ -1401,9 +1396,7 @@ impl Editor {
 		let Some(setting) = layers.setting_mut() else {
 			return;
 		};
-		// Read as the console reads a `set`, so `true`, `2`, and `off` reach the setting as their own kinds.
-		let value = ConfigurationValue::from_typed(setting.chosen());
-		let name = std::mem::take(&mut setting.name);
+		let (name, value) = setting.take_choice();
 		layers.close(|layer| matches!(layer, Layer::Palette(_)));
 		let event = app.inspector().update_configuration(&name, value);
 		self.settings.push((event.id(), name));
@@ -1855,7 +1848,7 @@ impl Editor {
 		let target = &entity.transform;
 		let Some(drag) = state
 			.placement(target)
-			.and_then(|placement| gizmo::grab(&placement, target, placement.pixel([pointer.x, pointer.y])))
+			.and_then(|placement| placement.grab(target, placement.pixel([pointer.x, pointer.y])))
 		else {
 			return false;
 		};

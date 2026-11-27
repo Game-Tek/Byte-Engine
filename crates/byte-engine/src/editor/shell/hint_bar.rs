@@ -106,7 +106,7 @@ async fn declare(bar: &mut EvaluationContext<Shell>, index: usize, binding: &Bin
 		.element("keys")
 		.container(|c| c.size(Sizing::fit()).flow(flow::centered_row_with_gap(CAP_GAP)))
 		.await;
-	for (index, key) in binding.keys.iter().map(|key| key.label()).enumerate() {
+	for (index, key) in binding.key_labels().enumerate() {
 		keys.element(("key", index))
 			.container(|c| {
 				c.width(Sizing::fit())

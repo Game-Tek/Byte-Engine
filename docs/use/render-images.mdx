@@ -18,7 +18,7 @@ scene's own scope, so the world never sees them:
 
 ```rust
 let preview_scene = app.create_scene("preview");
-setup_pbr_visibility_shading_render_pipeline(&mut app, preview_scene);
+app.setup_pbr_visibility_shading_render_pipeline(preview_scene);
 
 let stage = app.scene_messages(preview_scene).clone();
 stage.create(DirectionalLight::new(LightColor::kelvin(6000.0), PhotometricIntensity::illuminance(20_000.0))?);
@@ -46,7 +46,7 @@ Use `SceneId::WORLD` as the scene to show the world.
 Register every post-scene pass before you create the first render image or
 window, as for windows. The image records the passes you registered for all
 sinks, such as tone mapping, but not the interfaces you draw over your windows
-with `setup_ui_render_pass`, so your game's interface stays out of it.
+with `GraphicsApplication::setup_ui_render_pass`, so your game's interface stays out of it.
 
 ## Learn which image to show
 

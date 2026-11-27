@@ -4,11 +4,11 @@
 ///
 /// Call it from the `main` of the application's BELD binary. `parameters` are the parameters the application starts
 /// with, before its `config.json` and `BE_*` variables override them, and `configure` is the function its debug runtime
-/// passes to [`setup_default_resource_and_asset_management`]. With both, a bake produces the resources a debug run
+/// passes to [`GraphicsApplication::setup_default_resource_and_asset_management`]. With both, a bake produces the resources a debug run
 /// does, with the same bake services. An application without parameters or formats of its own passes `&[]` and
 /// [`configure_default_baking`]. Invalid arguments exit with 2, and a failed command with 1.
 ///
-/// [`setup_default_resource_and_asset_management`]: /docs/api/latest/byte_engine/application/graphics/defaults#fn.setup_default_resource_and_asset_management
+/// [`GraphicsApplication::setup_default_resource_and_asset_management`]: /docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_default_resource_and_asset_management
 /// [`configure_default_baking`]: /docs/api/latest/byte_engine/application/graphics/defaults#fn.configure_default_baking
 pub fn run(parameters: &[Parameter], configure: impl FnOnce(&mut AssetManager, &[Parameter])) -> ExitCode {
 	match run_cli(parameters, configure) {

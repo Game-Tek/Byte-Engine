@@ -151,8 +151,6 @@ pub struct RenderTargets {
 	node_accesses: Vec<(usize, RenderNode, SmallVec<[usize; 8]>)>,
 	/// Maps a sink-scoped name to an image index. Later entries for a name replace earlier ones.
 	pub(super) by_name: Vec<(usize, String, usize)>,
-	/// One bit per debug pool slot, set while a view holds it; those slots follow the sink extent, the others stay `1×1`.
-	debug_slots_taken: u32,
 	/// The sinks whose upscaling pass is built, so the targets created from then on follow the output extent.
 	output_sinks: SmallVec<[usize; 4]>,
 }
@@ -170,7 +168,6 @@ impl RenderTargets {
 			groups: Vec::new(),
 			node_accesses: Vec::with_capacity(32),
 			by_name: Vec::with_capacity(32),
-			debug_slots_taken: 0,
 			output_sinks: SmallVec::new(),
 		}
 	}
@@ -331,7 +328,7 @@ impl RenderTargets {
 	///
 	/// The pool images are output-sized, sink-color-format storage images named `Debug View <slot>`, so screenshots
 	/// capture them by name; `build_image` builds each from its builder. A slot stays `1×1` until
-	/// [`Self::set_debug_slots_taken`] marks it taken, so an idle pool costs almost nothing. Returns the image
+	/// a view takes it, which [`Self::get_images_for_sink`] reads, so an idle pool costs almost nothing. Returns the image
 	/// indices too, for the caller to record as accesses.
 	pub(crate) fn debug_pool(
 		&mut self,
@@ -370,11 +367,6 @@ impl RenderTargets {
 				(index, image)
 			})
 			.collect()
-	}
-
-	/// Marks which debug pool slots a view holds, one bit per slot, so [`Self::get_images_for_sink`] sizes them.
-	pub(crate) fn set_debug_slots_taken(&mut self, taken: u32) {
-		self.debug_slots_taken = taken;
 	}
 
 	/// Returns the per-frame image a sink's `name` resolves to, when it is a [`Placement::PerFrame`] target.
@@ -526,12 +518,14 @@ impl RenderTargets {
 	/// Returns every image that follows the sink's extent on its own, with the extent it needs.
 	///
 	/// These are the targets outside the sink's image group; [`Self::plan`] sizes group members.
+	/// `debug_slots_taken` has one bit per debug pool slot, set while a view holds it: those slots follow the sink
+	/// extent, and the others stay `1×1`.
 	pub(super) fn get_images_for_sink(
 		&self,
 		index: usize,
 		extents: SinkExtents,
+		debug_slots_taken: u32,
 	) -> impl Iterator<Item = (ghi::BaseImageHandle, Extent)> {
-		let debug_slots_taken = self.debug_slots_taken;
 		self.targets
 			.iter()
 			.filter(move |target| target.sink == index && target.placement != Placement::Member)
@@ -790,7 +784,7 @@ mod tests {
 		assert!(plan.members.iter().all(|member| member.extent == extent));
 		assert_eq!(
 			targets
-				.get_images_for_sink(0, SinkExtents::uniform(extent))
+				.get_images_for_sink(0, SinkExtents::uniform(extent), 0)
 				.collect::<Vec<_>>(),
 			[(persistent, Extent::rectangle(4, 2))]
 		);
@@ -821,7 +815,7 @@ mod tests {
 		assert_eq!(targets.history("History", 1), None);
 		assert_eq!(
 			targets
-				.get_images_for_sink(0, SinkExtents::uniform(Extent::rectangle(1919, 1080)))
+				.get_images_for_sink(0, SinkExtents::uniform(Extent::rectangle(1919, 1080)), 0)
 				.collect::<Vec<_>>(),
 			[(history.into(), Extent::rectangle(959, 540))]
 		);
@@ -842,15 +836,14 @@ mod tests {
 		assert_eq!(targets.get("Debug View 1", 0).map(|(image, _)| image), Some(pool[1].1));
 		let extent = Extent::rectangle(8, 4);
 
-		let extents = |targets: &RenderTargets| {
+		let extents = |targets: &RenderTargets, taken: u32| {
 			targets
-				.get_images_for_sink(0, SinkExtents::uniform(extent))
+				.get_images_for_sink(0, SinkExtents::uniform(extent), taken)
 				.map(|(_, extent)| extent)
 				.collect::<Vec<_>>()
 		};
-		assert_eq!(extents(&targets), [Extent::rectangle(1, 1), Extent::rectangle(1, 1)]);
-		targets.set_debug_slots_taken(0b10);
-		assert_eq!(extents(&targets), [Extent::rectangle(1, 1), extent]);
+		assert_eq!(extents(&targets, 0), [Extent::rectangle(1, 1), Extent::rectangle(1, 1)]);
+		assert_eq!(extents(&targets, 0b10), [Extent::rectangle(1, 1), extent]);
 		assert!(targets.holds_scene_output("Debug View 0", 0));
 	}
 
@@ -881,7 +874,7 @@ mod tests {
 		};
 
 		assert_eq!(
-			targets.get_images_for_sink(0, extents).collect::<Vec<_>>(),
+			targets.get_images_for_sink(0, extents, 0).collect::<Vec<_>>(),
 			[(scene, Extent::rectangle(1280, 720)), (upscaled, Extent::rectangle(960, 540))]
 		);
 		assert!(targets.is_output(0));

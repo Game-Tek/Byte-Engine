@@ -154,6 +154,16 @@ struct MapState {
 }
 
 impl MapState {
+	/// Returns the view the map was drawn from, or `None` when it holds nothing.
+	fn view(&self) -> Option<ShaderViewData> {
+		self.drawn
+	}
+
+	/// Whether the map holds a drawn view.
+	fn is_drawn(&self) -> bool {
+		self.drawn.is_some()
+	}
+
 	/// Returns the map as a candidate for drawing from `current`.
 	fn candidate(&self, current: &ShaderViewData, importance: f32, texels: u64) -> UpdateCandidate {
 		let tier = match &self.drawn {
@@ -404,19 +414,19 @@ impl ShadowMapStates {
 	}
 
 	/// Returns the view cascade `cascade` of sun slot `slot` was drawn from, or `None` when it holds nothing.
-	pub(crate) fn cascade_view(&self, slot: usize, cascade: usize) -> Option<&ShaderViewData> {
-		self.suns[slot].cascades[cascade].drawn.as_ref()
+	pub(crate) fn cascade_view(&self, slot: usize, cascade: usize) -> Option<ShaderViewData> {
+		self.suns[slot].cascades[cascade].view()
 	}
 
 	/// Returns the view the cone at `position` of the last selection was drawn from, or `None` when it holds nothing.
-	pub(crate) fn cone_view(&self, position: usize) -> Option<&ShaderViewData> {
-		self.cones[position].1.drawn.as_ref()
+	pub(crate) fn cone_view(&self, position: usize) -> Option<ShaderViewData> {
+		self.cones[position].1.view()
 	}
 
 	/// Returns the view face `face` of the point at `position` of the last selection was drawn from, or `None` when it
 	/// holds nothing.
-	pub(crate) fn point_face_view(&self, position: usize, face: usize) -> Option<&ShaderViewData> {
-		self.points[position].1[face].drawn.as_ref()
+	pub(crate) fn point_face_view(&self, position: usize, face: usize) -> Option<ShaderViewData> {
+		self.points[position].1[face].view()
 	}
 
 	/// Returns `selection`'s shadow for the scene light at `index`, or none for a local light whose map holds nothing
@@ -427,7 +437,7 @@ impl ShadowMapStates {
 			LightShadow::Cone { view_index, .. } => self.cone_view(view_index as usize - CONE_SHADOW_VIEW_OFFSET).is_some(),
 			LightShadow::Point { view_index, .. } => {
 				let position = (view_index as usize - POINT_SHADOW_VIEW_OFFSET) / POINT_SHADOW_FACE_COUNT;
-				self.points[position].1.iter().all(|face| face.drawn.is_some())
+				self.points[position].1.iter().all(MapState::is_drawn)
 			}
 			LightShadow::None | LightShadow::Directional { .. } | LightShadow::Virtual => true,
 		};
@@ -441,7 +451,7 @@ impl ShadowMapStates {
 			.iter()
 			.flat_map(|sun| &sun.cascades)
 			.enumerate()
-			.filter(|(_, state)| state.drawn.is_some())
+			.filter(|(_, state)| state.is_drawn())
 			.fold(0, |mask, (bit, _)| mask | 1 << bit)
 	}
 }

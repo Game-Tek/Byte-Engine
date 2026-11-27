@@ -3,7 +3,7 @@
 //! The grain model follows cinegrain2 by mr-berndt, as published under the MIT license up to commit `fd9e8f3`; see
 //! `THIRD_PARTY_NOTICES.md`. White noise is shaped like the scans' grain, a narrow Gaussian blur minus a wide one, and
 //! changes the picture's density multiplicatively, with a five-zone equalizer over luma. Install it with
-//! `crate::application::graphics::setup_film_grain_render_pass`.
+//! `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass`.
 
 use ghi::{command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, frame::Frame as _};
 
@@ -212,7 +212,7 @@ fn downscale_retention(size: f32, height: u32) -> f32 {
 /// The `FilmGrainPass` struct gives a finished, display-encoded picture the grain of scanned film stock.
 ///
 /// It is the last image effect before overlays: install it with
-/// `crate::application::graphics::setup_film_grain_render_pass` after tone mapping, color grading, and
+/// `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass` after tone mapping, color grading, and
 /// anti-aliasing, so none of them smooths the grain away, and before the UI, so the UI stays clean. Each frame draws
 /// new grain. One tile pass builds the whole grain in workgroup memory and applies it to `main`, so no grain image
 /// reaches memory. Splitting it into passes, compute or tile, costs several times the grain's own work. Toggle it at
@@ -229,7 +229,7 @@ impl Entity for FilmGrainPass {}
 /// The `FilmGrain` struct registers film grain with the settings every sink's [`FilmGrainPass`] draws with.
 ///
 /// Register it with `crate::rendering::Renderer::add_render_pass`, or with
-/// `crate::application::graphics::setup_film_grain_render_pass`.
+/// `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass`.
 pub struct FilmGrain {
 	pub settings: FilmGrainPassSettings,
 }

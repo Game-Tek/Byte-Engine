@@ -45,7 +45,6 @@ use crate::core::EntityHandle;
 use crate::rendering::loading::UploadStagingArena;
 use crate::rendering::loading::{
 	Event as LoaderEvent, ImageDescription, ImageUpload, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, Priority,
-	spawn as spawn_lanes,
 };
 use crate::rendering::pipeline_compilation::{HitGroupShader, SpecializedComputePipelineRequest, specialization_entry};
 use crate::rendering::renderable::mesh::{MeshKey, MeshSource};
@@ -956,8 +955,7 @@ pub(crate) fn spawn(
 		texture_slots: std::array::from_fn(|_| Mutex::new(HashMap::default())),
 		material_evaluation,
 	};
-	let (client, lanes) = spawn_lanes(
-		loader,
+	let (client, lanes) = loader.spawn(
 		visibility_loader,
 		VISIBILITY_LANE_COUNT,
 		VISIBILITY_BACKGROUND_LANE_COUNT,

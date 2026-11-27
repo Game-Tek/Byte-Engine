@@ -17,21 +17,21 @@ Leave both out to turn antialiasing off.
 
 ## Install temporal antialiasing
 
-Call `setup_taa_render_pass` before you create the first window, after the scene pipeline, particles, and height fog,
+Call `GraphicsApplication::setup_taa_render_pass` before you create the first window, after the scene pipeline, particles, and height fog,
 and before depth of field, motion blur, bloom, and tone mapping:
 
 ```rust
-setup_pbr_visibility_shading_render_pipeline(&mut app, SceneId::WORLD);
-setup_particles(&mut app, SceneId::WORLD);
-setup_exponential_height_fog_render_pass(&mut app);
-setup_taa_render_pass(&mut app, TaaPassSettings::default());
-setup_motion_blur_render_pass(&mut app, MotionBlurPassSettings::default());
-setup_bloom_render_pass(&mut app, BloomPassSettings::default());
-setup_aces_tonemap_render_pass(&mut app);
+app.setup_pbr_visibility_shading_render_pipeline(SceneId::WORLD);
+app.setup_particles(SceneId::WORLD);
+app.setup_exponential_height_fog_render_pass();
+app.setup_taa_render_pass(TaaPassSettings::default());
+app.setup_motion_blur_render_pass(MotionBlurPassSettings::default());
+app.setup_bloom_render_pass(BloomPassSettings::default());
+app.setup_aces_tonemap_render_pass();
 ```
 
 The defaults keep moving objects from leaving trails. To swap to SMAA, replace that one call with
-`setup_smaa_render_pass(&mut app)`.
+`app.setup_smaa_render_pass()`.
 
 ## Tune the blend
 
@@ -53,8 +53,7 @@ On a Mac, let MetalFX blend the frames instead, and render the scene at a fracti
 time:
 
 ```rust
-setup_taa_render_pass(
-	&mut app,
+app.setup_taa_render_pass(
 	TaaPassSettings {
 		technique: TemporalTechnique::MetalFx,
 		scale: 0.67,
@@ -93,7 +92,7 @@ a fraction of a pixel while the pass is bypassed.
 
 ## Rust API
 
-- [`setup_taa_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_taa_render_pass)
+- [`GraphicsApplication::setup_taa_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_taa_render_pass)
 - [`TaaPassSettings`](/docs/api/latest/byte_engine/rendering/render_passes/taa/TaaPassSettings)
 - [`TemporalTechnique`](/docs/api/latest/byte_engine/rendering/render_passes/taa/TemporalTechnique)
-- [`setup_smaa_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_smaa_render_pass)
+- [`GraphicsApplication::setup_smaa_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_smaa_render_pass)

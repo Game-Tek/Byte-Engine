@@ -204,6 +204,11 @@ impl<E: UiInput> Default for Channel<E> {
 }
 
 impl<E: UiInput> Channel<E> {
+	/// Registers the poll numbered `poll` as waiting for inputs to `target` that `filter` selects.
+	fn wait(&mut self, target: Id, filter: E::Filter, poll: u64) {
+		register(&mut self.waits, (target, filter), poll);
+	}
+
 	/// Moves `input` into the inbox when a wait selects it, and returns whether one did; `false` keeps nothing.
 	///
 	/// The wait stays until a poll stops renewing it, so every input of one batch, such as two characters typed in
@@ -296,7 +301,7 @@ pub struct Runtime {
 	/// Shared with every [`TaskWaker`] so a wake from any thread schedules its task.
 	pub(super) wakes: Arc<WakeQueue>,
 	/// Numbers task polls so a wait can tell whether the current poll registered it.
-	pub(super) polls: u64,
+	polls: u64,
 	/// Hands every [`RenderFuture`] a distinct [`FrameWait::token`].
 	next_frame_token: u64,
 	/// Each layer's focused element, at most one per layer; see [`Focus`].
@@ -419,7 +424,98 @@ impl Wake for TaskWaker {
 	}
 }
 
+/// The `ReadyTask` struct is one woken task taken out of its runtime while it is polled, so the poll can lend the
+/// whole engine state to its future.
+pub(super) struct ReadyTask {
+	pub(super) id: TaskId,
+	/// The number of this poll, which the waits the poll registers carry.
+	pub(super) poll: u64,
+	pub(super) future: BoxedUiFuture,
+	pub(super) waker: Waker,
+}
+
 impl Runtime {
+	/// Takes the next woken task out for its poll, skipping wakes left by tasks that ended, or returns `None` once
+	/// no task is waiting. Next, poll its future and hand it back with [`Self::end_poll`].
+	pub(super) fn take_ready(&mut self) -> Option<ReadyTask> {
+		loop {
+			let id = self.wakes.ready.lock().pop_front()?;
+			self.polls += 1;
+			// Generational handles reject wakes left by removed tasks.
+			let Some(task) = self.tasks.get_mut(id) else { continue };
+			let Some(future) = task.future.take() else { continue };
+			let waker = task
+				.waker
+				.as_ref()
+				.expect("A running UI task has no waker. The task was not started by its runtime.");
+			// Acquire preceding wakes, then clear before polling so a new wake schedules another poll.
+			waker.queued.swap(false, Ordering::AcqRel);
+			return Some(ReadyTask {
+				id,
+				poll: self.polls,
+				future,
+				waker: Waker::from(Arc::clone(waker)),
+			});
+		}
+	}
+
+	/// Hands a polled task back: it ends when its future completed, and otherwise keeps its future and only the
+	/// waits this poll registered, which cancels the waits of futures it dropped or stopped polling.
+	pub(super) fn end_poll(&mut self, id: TaskId, poll: u64, future: BoxedUiFuture, result: Poll<()>) {
+		match result {
+			Poll::Ready(()) => {
+				drop(future);
+				self.recycle(id);
+			}
+			Poll::Pending => {
+				if let Some(task) = self.tasks.get_mut(id) {
+					task.keep_waits_from(poll);
+					task.future = Some(future);
+				}
+			}
+		}
+	}
+
+	/// Ends every task and forgets their wakes, as the engine does when it is dropped.
+	pub(super) fn end_all_tasks(&mut self) {
+		self.wakes.ready.lock().clear();
+		drop(std::mem::take(&mut self.tasks));
+	}
+
+	/// Sets the waker that runs the host's tick, which a wake from another thread reaches.
+	pub(super) fn set_host_waker(&self, waker: Waker) {
+		*self.wakes.host.lock() = Some(waker);
+	}
+
+	/// Adds an animation for the engine to tick and returns its id.
+	pub(super) fn add_animation(&mut self, animated: Animated) -> AnimationId {
+		self.animations.push(animated)
+	}
+
+	/// Stops and forgets the animation `id`, whose handle dropped.
+	pub(super) fn remove_animation(&mut self, id: AnimationId) {
+		self.animations.remove(id);
+	}
+
+	/// Moves every animation that moves or changed by this frame's time, writes its frame into `tree`, and wakes the
+	/// tasks waiting on it.
+	pub(super) fn tick_animations(&mut self, tree: &mut RetainedTree) {
+		let (elapsed, motion) = (self.frame_time, self.motion);
+		for animated in self.animations.iter_mut() {
+			if !animated.animation.wants_tick() {
+				continue;
+			}
+			animated.animation.tick(elapsed, motion, tree);
+			animated.ticks += 1;
+			for task in animated.waiting.drain(..) {
+				// A task that ended since it waited is gone; generational handles find nothing.
+				if let Some(task) = self.tasks.get(task) {
+					task.wake();
+				}
+			}
+		}
+	}
+
 	pub(super) fn new() -> Self {
 		// Most screens start a handful of components together. Reserve their scheduler storage once.
 		const TASK_CAPACITY: usize = 16;
@@ -497,7 +593,7 @@ impl Runtime {
 	}
 
 	/// Removes a task that ended and keeps its storage for the next spawned task.
-	pub(super) fn recycle(&mut self, id: TaskId) {
+	fn recycle(&mut self, id: TaskId) {
 		if let Some(mut task) = self.tasks.remove(id) {
 			task.clear();
 			self.spare_tasks.push(task);
@@ -585,7 +681,7 @@ impl Runtime {
 	/// Registers the current poll of `task` as waiting for `E` inputs to `target` that `filter` selects.
 	pub(super) fn wait_for_event<E: Routed>(&mut self, task: TaskId, target: Id, filter: E::Filter, poll: u64) {
 		if let Some(task) = self.tasks.get_mut(task) {
-			register(&mut E::channel(task).waits, (target, filter), poll);
+			E::channel(task).wait(target, filter, poll);
 		}
 	}
 
@@ -843,27 +939,29 @@ impl<V: Animatable + 'static, M: Motion + 'static> Tick for Slot<V, M> {
 	}
 }
 
-/// Returns the slot of the animation `id`, which the engine owns, beside its frame count and waiting tasks.
-///
-/// # Panics
-///
-/// Panics when the animation was removed, which only its handle's drop does, so a live handle always finds it.
-pub(super) fn slot<'a, V: Animatable + 'static, M: Motion + 'static>(
-	runtime: &'a mut Runtime,
-	id: AnimationId,
-) -> (&'a mut Slot<V, M>, u64, &'a mut SmallVec<[TaskId; 1]>) {
-	let Animated {
-		animation,
-		ticks,
-		waiting,
-	} = runtime.animations.get_mut(id).expect(
-		"An animation handle outlived its animation. The most likely cause is a handle used with an engine other than the one that made it.",
-	);
-	let animation: &mut dyn Any = &mut **animation;
-	let slot = animation
-		.downcast_mut::<Slot<V, M>>()
-		.expect("an animation handle's value and motion types match its slot");
-	(slot, *ticks, waiting)
+impl Runtime {
+	/// Returns the slot of the animation `id`, which the engine owns, beside its frame count and waiting tasks.
+	///
+	/// # Panics
+	///
+	/// Panics when the animation was removed, which only its handle's drop does, so a live handle always finds it.
+	pub(super) fn animation_slot<V: Animatable + 'static, M: Motion + 'static>(
+		&mut self,
+		id: AnimationId,
+	) -> (&mut Slot<V, M>, u64, &mut SmallVec<[TaskId; 1]>) {
+		let Animated {
+			animation,
+			ticks,
+			waiting,
+		} = self.animations.get_mut(id).expect(
+			"An animation handle outlived its animation. The most likely cause is a handle used with an engine other than the one that made it.",
+		);
+		let animation: &mut dyn Any = &mut **animation;
+		let slot = animation
+			.downcast_mut::<Slot<V, M>>()
+			.expect("an animation handle's value and motion types match its slot");
+		(slot, *ticks, waiting)
+	}
 }
 
 /// Adds `task` to `waiting` unless it is already there.

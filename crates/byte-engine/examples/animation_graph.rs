@@ -14,10 +14,7 @@ use byte_engine::{
 	},
 	application::{
 		Parameter,
-		graphics::{
-			GraphicsApplication, configure_default_baking, setup_animation_pool, setup_default_audio, setup_default_input,
-			setup_default_resource_and_asset_management, setup_pbr_visibility_shading_render_pipeline,
-		},
+		graphics::{GraphicsApplication, configure_default_baking},
 	},
 	core::{Creator as _, channel::Channel as _},
 	rendering::{Camera, RenderableMesh, UpdatePose, window::Window},
@@ -74,20 +71,17 @@ fn main() {
 	);
 
 	// Register every resource worker before the loading thread starts.
-	// `default_setup` launches that thread internally, so this explicit setup form
+	// `GraphicsApplication::default_setup` launches that thread internally, so this explicit setup form
 	// is the one to use when an app also owns animation-loading workers.
-	setup_default_resource_and_asset_management(&mut app, configure_default_baking);
-	setup_default_input(&mut app);
-	setup_default_audio(&mut app);
-	setup_pbr_visibility_shading_render_pipeline(&mut app, byte_engine::rendering::SceneId::WORLD);
+	app.setup_default_resource_and_asset_management(configure_default_baking);
+	app.setup_default_input();
+	app.setup_default_audio();
+	app.setup_pbr_visibility_shading_render_pipeline(byte_engine::rendering::SceneId::WORLD);
 
 	let mut animation = locomotion_graph();
-	let mut pool = setup_animation_pool(
-		&mut app,
-		NonZeroUsize::new(ANIMATION_POOL_BYTES).expect("the pool budget is non-zero"),
-	);
+	let mut pool = app.setup_animation_pool(NonZeroUsize::new(ANIMATION_POOL_BYTES).expect("the pool budget is non-zero"));
 	let mut player = pool.create_player(&animation.graph, ROOT_MOTION);
-	byte_engine::application::graphics::defaults::launch_deferred_tasks_thread(&mut app);
+	app.launch_deferred_tasks_thread();
 
 	let animated_handle = create_scene(&mut app);
 	let mut root_position = Point::origin();

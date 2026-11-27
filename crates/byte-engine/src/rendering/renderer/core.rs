@@ -557,6 +557,11 @@ impl Renderer {
 	/// They report only when `device` was created with `ghi.features.counters` on, which is the default on debug
 	/// builds only; see [`GraphicsDevice::new`](crate::rendering::GraphicsDevice::new).
 	///
+	/// With `unattended`, the renderer serves runs no one watches, such as an agent debugging the application: windows
+	/// open in the background ([`ghi::window::Features::BACKGROUND`]) and present without waiting for a display
+	/// refresh, and every window renders each frame whether or not it can be seen. The caller paces frames, as the
+	/// `unattended` application parameter does in `crate::application::graphics::GraphicsApplication`.
+	///
 	/// Next, add a scene pipeline with [`Self::add_pipeline_manager`].
 	pub fn new(
 		device: &crate::rendering::GraphicsDevice,
@@ -565,6 +570,7 @@ impl Renderer {
 		debug_view_configuration: ConfigurationPort,
 		debug_views: Arc<DebugViewCatalog>,
 		metrics: Arc<Metrics>,
+		unattended: bool,
 	) -> (Self, Vec<PipelineManagerServer>) {
 		let debug_view_settings = DebugViewSettings::from_parameters(parameters);
 		let defer_first_frame_sink_setup = parameters
@@ -624,7 +630,7 @@ impl Renderer {
 			app: None,
 			acquisitions: (0, SmallVec::with_capacity(16)),
 			present_interval: None,
-			unattended: false,
+			unattended,
 			motion: crate::accessibility::MotionPreference::Full,
 			swapchain_images,
 			sink_cameras: SmallVec::with_capacity(16),
@@ -1334,16 +1340,6 @@ impl Renderer {
 		}
 	}
 
-	/// Makes the renderer serve runs no one watches, such as an agent debugging the application.
-	///
-	/// Windows created afterwards open in the background ([`ghi::window::Features::BACKGROUND`]) and present without
-	/// waiting for a display refresh, and every window renders each frame whether or not it can be seen. The caller
-	/// paces frames, as the `unattended` application parameter does in
-	/// `crate::application::graphics::GraphicsApplication`.
-	pub fn set_unattended(&mut self, unattended: bool) {
-		self.unattended = unattended;
-	}
-
 	/// Returns the shortest refresh interval among the displays showing a window, when any platform reports one.
 	///
 	/// The fastest display decides so that no window handles its events later than its display could show them.
@@ -1379,7 +1375,7 @@ impl Renderer {
 	/// the wait ends the previous tick or starts this one, so simulation still follows the display.
 	/// A window that cannot be seen is skipped without acquiring: whatever the frame presented there would never be
 	/// shown, and on Metal the presentation engine stops pacing the loop for it. Pass the sinks a screenshot captures
-	/// as `captured` so those windows render anyway. An unattended renderer ([`Self::set_unattended`]) renders every
+	/// as `captured` so those windows render anyway. An unattended renderer (see [`Self::new`]) renders every
 	/// window.
 	///
 	/// The call is idempotent for one frame: windows already decided are skipped, so [`Self::prepare`] can call it
@@ -1602,7 +1598,6 @@ impl Renderer {
 		}
 		// Slots a view holds get the sink extent this frame; the rest stay tiny.
 		let debug_slots_taken = self.debug_views.taken();
-		self.render_targets.set_debug_slots_taken(debug_slots_taken);
 
 		// Resolve names outside command recording so the hot path only compares pass IDs and transfers handles.
 		let screenshot_captures = screenshot_requests
@@ -1727,7 +1722,7 @@ impl Renderer {
 							output: sink.output_extent(),
 						};
 						// Resize the sink's images to their extent, divided for reduced-resolution targets.
-						for (image, extent) in self.render_targets.get_images_for_sink(sink.index(), extents) {
+						for (image, extent) in self.render_targets.get_images_for_sink(sink.index(), extents, debug_slots_taken) {
 							frame.resize_image(image, extent);
 						}
 					}

@@ -245,7 +245,32 @@ pub(crate) struct State {
 	pub(crate) revision: u64,
 }
 
+/// What the palette shows: its rows, the highlighted one, the field's text, and what the field says while it's empty.
+pub(crate) type Shown = (Vec<Entry>, usize, String, &'static str);
+
 impl State {
+	/// Returns what the palette shows; see [`Shown`].
+	pub(crate) fn shown(&self) -> Shown {
+		(self.results.clone(), self.highlight, self.search.clone(), self.scope.prompt())
+	}
+
+	/// Returns the result at `row`, or `None` past the last one.
+	pub(crate) fn result(&self, row: usize) -> Option<Entry> {
+		self.results.get(row).cloned()
+	}
+
+	/// Returns how many results the search found.
+	pub(crate) fn result_count(&self) -> usize {
+		self.results.len()
+	}
+
+	/// Applies a keystroke to the search, finds its results again, and returns the search's new text.
+	pub(crate) fn edit_search(&mut self, edit: TextEdit) -> String {
+		edit.apply_to(&mut self.search);
+		self.find();
+		self.search.clone()
+	}
+
 	/// The palette's `scope` over `entries`, with an empty search, which lists those of `recent` it finds first.
 	/// `recent` is what was used most recently in any scope, newest first, by label and kind.
 	pub(crate) fn new(scope: Scope, entries: Vec<Entry>, recent: &[(String, Kind)]) -> Self {
@@ -355,6 +380,34 @@ pub(crate) struct Setting {
 }
 
 impl Setting {
+	/// Returns what the palette shows while the setting is typed: its rows, the highlighted one, the value, and what
+	/// the field says while it's empty; see [`Shown`].
+	pub(crate) fn shown(&self) -> Shown {
+		let prompt = if self.highlight.is_some() {
+			"Type or pick a value"
+		} else {
+			"Type a new value"
+		};
+		(self.rows.clone(), self.highlight.unwrap_or(0), self.value.clone(), prompt)
+	}
+
+	/// Returns the row at `row`, or `None` past the last one.
+	pub(crate) fn row(&self, row: usize) -> Option<Entry> {
+		self.rows.get(row).cloned()
+	}
+
+	/// Returns how many rows the setting lists.
+	pub(crate) fn row_count(&self) -> usize {
+		self.rows.len()
+	}
+
+	/// Takes the setting's full name with the value Enter sets it to, read as the console reads a `set`, so `true`,
+	/// `2`, and `off` reach the setting as their own kinds.
+	pub(crate) fn take_choice(&mut self) -> (String, crate::configuration::ConfigurationValue) {
+		let value = crate::configuration::ConfigurationValue::from_typed(self.chosen());
+		(std::mem::take(&mut self.name), value)
+	}
+
 	/// The setting `entry` names, its value typed in to be replaced and its current value highlighted when it takes a
 	/// closed set, or `None` when the entry isn't a setting.
 	pub(crate) fn new(entry: &Entry) -> Option<Self> {

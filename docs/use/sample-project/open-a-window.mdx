@@ -31,11 +31,11 @@ fn eye() -> Point {
 fn main() {
 	let mut app = GraphicsApplication::new("gallery", &[]);
 
-	graphics::setup_default_resource_and_asset_management(&mut app, graphics::configure_default_baking);
-	graphics::setup_default_input(&mut app);
-	graphics::setup_pbr_visibility_shading_render_pipeline(&mut app, SceneId::WORLD);
-	graphics::setup_agx_tonemap_render_pass(&mut app);
-	graphics::defaults::launch_deferred_tasks_thread(&mut app);
+	app.setup_default_resource_and_asset_management(graphics::configure_default_baking);
+	app.setup_default_input();
+	app.setup_pbr_visibility_shading_render_pipeline(SceneId::WORLD);
+	app.setup_agx_tonemap_render_pass();
+	app.launch_deferred_tasks_thread();
 
 	// Windows created inside a tick are adopted after it, so the scene is built in a tick of its own.
 	let Some(camera) = app.tick_with(|app, _| {
@@ -68,15 +68,15 @@ Read the program from the top down. It does four things.
 2. **It sets up the engine's systems.** Each `graphics::setup_` call turns on
    one system:
 
-   - `setup_default_resource_and_asset_management` finds the files in your
+   - `GraphicsApplication::setup_default_resource_and_asset_management` finds the files in your
      `assets` folder and prepares them for the engine. You add your own files
      there in the next step.
-   - `setup_default_input` reads the mouse, the keyboard, and gamepads.
-   - `setup_pbr_visibility_shading_render_pipeline` draws your scene with
+   - `GraphicsApplication::setup_default_input` reads the mouse, the keyboard, and gamepads.
+   - `GraphicsApplication::setup_pbr_visibility_shading_render_pipeline` draws your scene with
      physically based lighting, so surfaces look like real materials.
-   - `setup_agx_tonemap_render_pass` turns the light the renderer computes
+   - `GraphicsApplication::setup_agx_tonemap_render_pass` turns the light the renderer computes
      into colors your screen can show.
-   - `launch_deferred_tasks_thread` starts the work that loads resources in the
+   - `GraphicsApplication::launch_deferred_tasks_thread` starts the work that loads resources in the
      background, while your game keeps running. Call it after the other setup
      calls.
 

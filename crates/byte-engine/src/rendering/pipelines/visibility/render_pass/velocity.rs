@@ -78,10 +78,18 @@ pub(super) struct VelocityPass {
 	instance_capacity: u32,
 	/// The velocity target's identity, which the sink reports readers of.
 	target: TargetId,
-	pub(super) pipelines: Pipelines<2>,
+	pipelines: Pipelines<2>,
 }
 
 impl VelocityPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 2]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Binds the opaque layer's `depth` and visibility buffer, the skinned vertices' `previous_vertex_positions`, and
 	/// the `targets` the pass writes. `instance_capacity` sizes the previous model matrices it keeps.
 	pub(super) fn new(

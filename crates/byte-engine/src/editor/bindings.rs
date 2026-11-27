@@ -197,6 +197,16 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+	/// Whether a press runs the binding, rather than a drag reading its keys while they are held.
+	fn runs_on_press(&self) -> bool {
+		self.run.is_some()
+	}
+
+	/// The labels of its keys, modifiers first, as the hint bar shows them.
+	pub(crate) fn key_labels(&self) -> impl Iterator<Item = &'static str> {
+		self.keys.iter().map(|key| key.label())
+	}
+
 	/// The binding's modifiers.
 	fn modifiers(&self) -> Held {
 		Held::of(self.keys).modifiers()
@@ -423,9 +433,9 @@ pub(crate) fn offered(situation: &Situation, held: Held, offered: &mut Vec<&'sta
 	let modifiers = held.modifiers();
 	offered.clear();
 	if dragging(situation) {
-		offered.extend(applying.filter(|binding| binding.run.is_none() && binding.modifiers().includes(modifiers)));
+		offered.extend(applying.filter(|binding| !binding.runs_on_press() && binding.modifiers().includes(modifiers)));
 	} else {
-		offered.extend(applying.filter(|binding| binding.run.is_some() && binding.started_by(modifiers)));
+		offered.extend(applying.filter(|binding| binding.runs_on_press() && binding.started_by(modifiers)));
 	}
 }
 

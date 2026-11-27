@@ -135,7 +135,7 @@ impl Lights {
 	/// Returns the emitter state of a local light, or `None` for a directional light.
 	pub(crate) fn local(&self) -> Option<&LocalEmission> {
 		match self {
-			Lights::Cone(light) => Some(&light.emission),
+			Lights::Cone(light) => Some(light.emission()),
 			Lights::Point(light) => Some(&light.emission),
 			Lights::Direction(_) => None,
 		}

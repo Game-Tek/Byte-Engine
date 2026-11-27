@@ -91,7 +91,7 @@ impl FogLayer {
 /// The `ExponentialHeightFog` struct describes the mist or haze that fills a scene and thins out with altitude.
 ///
 /// Use it for weather such as rain mist, an overcast day, or valley haze. Install the fog pass with
-/// `crate::application::graphics::setup_exponential_height_fog_render_pass`, then create one fog through
+/// `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`, then create one fog through
 /// [`crate::core::message_bus::MessageScope::factory`]. The newest fog wins, and publishing a fog again on the same
 /// handle with [`crate::core::factory::Factory::derive`] changes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,7 +190,7 @@ impl ExponentialHeightFog {
 	/// More samples draw sharper light shafts with finer grain, and cost more GPU time per light that lights the fog.
 	/// The default is `16`. The samples sit at the same places every frame, so the grain doesn't flicker. Only the
 	/// visibility pipeline samples lights and their shadows in fog; see
-	/// `crate::application::graphics::setup_exponential_height_fog_render_pass`.
+	/// `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`.
 	pub fn with_light_samples(mut self, samples: u32) -> Self {
 		debug_assert!(
 			(1..=64).contains(&samples),

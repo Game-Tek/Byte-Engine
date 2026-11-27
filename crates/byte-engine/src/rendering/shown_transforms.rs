@@ -91,8 +91,7 @@ impl ShownTransforms {
 						None => timeline.place(message.transform()),
 					})
 					.or_insert_with(|| Timeline::new(message.transform(), step.map(|time| time.elapsed())));
-				if !timeline.moving {
-					timeline.moving = true;
+				if timeline.wake() {
 					self.moving.push(handle);
 				}
 			}
@@ -109,10 +108,9 @@ impl ShownTransforms {
 			let Some(timeline) = timelines.get_mut(handle) else {
 				return false;
 			};
-			timeline.shown = timeline.segment.at(display_time);
-			changed.push((*handle, timeline.shown.clone()));
-			timeline.moving = display_time < timeline.segment.end();
-			timeline.moving
+			let (shown, moving) = timeline.show_at(display_time);
+			changed.push((*handle, shown.clone()));
+			moving
 		});
 	}
 
@@ -126,7 +124,7 @@ impl ShownTransforms {
 	///
 	/// A handle whose first transform arrived this tick is already shown at it.
 	pub fn get(&self, handle: Handle) -> Option<&Transform> {
-		self.timelines.get(&handle).map(|timeline| &timeline.shown)
+		self.timelines.get(&handle).map(Timeline::shown)
 	}
 }
 
@@ -142,6 +140,25 @@ struct Timeline {
 }
 
 impl Timeline {
+	/// Starts the handle moving toward its latest sample. Returns `true` when it was at rest, so the caller lists it
+	/// among the moving handles once.
+	fn wake(&mut self) -> bool {
+		!std::mem::replace(&mut self.moving, true)
+	}
+
+	/// Shows the handle where it stands at `display_time`. Returns that transform and whether it still moves after
+	/// this frame, which it stops doing once its latest sample is shown.
+	fn show_at(&mut self, display_time: MediaTime) -> (&Transform, bool) {
+		self.shown = self.segment.at(display_time);
+		self.moving = display_time < self.segment.end();
+		(&self.shown, self.moving)
+	}
+
+	/// The transform the handle was last shown at.
+	fn shown(&self) -> &Transform {
+		&self.shown
+	}
+
 	/// Starts a handle at rest at its first update, stamped when it was a sample.
 	fn new(transform: &Transform, stamp: Option<MediaTime>) -> Self {
 		Self {

@@ -218,6 +218,11 @@ struct BoundsArrays {
 }
 
 impl BoundsArrays {
+	/// Returns how many boxes the arrays hold.
+	fn len(&self) -> usize {
+		self.ids.len()
+	}
+
 	/// Makes room for `count` entries. The ones that were there keep what they held, so every entry has to be
 	/// written again, with [`Self::set`] or [`Self::set_empty`].
 	fn resize(&mut self, count: usize) {
@@ -446,7 +451,7 @@ impl SweepBounds {
 	/// A box that reaches into several cells has a position in each, so this is not the number of boxes.
 	pub fn count(&self) -> usize {
 		if self.in_cells() {
-			self.wide.len() + self.laid_out_parts().map(|part| part.boxes.ids.len()).sum::<usize>()
+			self.wide.len() + self.laid_out_parts().map(|part| part.boxes.len()).sum::<usize>()
 		} else {
 			self.boxes()
 		}
@@ -917,7 +922,7 @@ impl SweepBounds {
 		}
 		let mut first = wide;
 		for part in self.laid_out_parts() {
-			let entries = part.boxes.ids.len();
+			let entries = part.boxes.len();
 			let range = range.start.saturating_sub(first).min(entries)..range.end.saturating_sub(first).min(entries);
 			if !range.is_empty() {
 				self.scan_part(part, range, &mut found);

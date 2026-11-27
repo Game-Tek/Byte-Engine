@@ -292,9 +292,11 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		self.registry.resolve_binding(binding)
 	}
 
-	/// Exposes the queue to a pulling sink.
-	pub(super) fn queue_mut(&mut self) -> &mut Queue<A> {
-		&mut self.queue
+	/// Claims every record `sink` can still see, matched or not; see [`InputSink::capture_pending`].
+	///
+	/// [`InputSink::capture_pending`]: super::InputSink::capture_pending
+	pub(super) fn claim_pending(&mut self, sink: SinkHandle) {
+		self.queue.claim_pending(sink);
 	}
 
 	/// Lends the queue a sink pulls from together with the device class defaults it shapes analog values with.

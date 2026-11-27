@@ -400,7 +400,7 @@ fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &I
 	let takes_over = entity.lods.takes_over();
 	let held = match &sources.lod_view {
 		Some(view) => {
-			let sphere = WorldSphere::new(&shader_mesh.model, entity.bounding_sphere);
+			let sphere = WorldSphere::new(&shader_mesh.model(), entity.bounding_sphere);
 			let held = view.held(&entity.lods, sphere);
 			if let (Some(wanted), Some(slot)) = (held.wanted, entity.residency) {
 				sources.residencies.want(slot, wanted as u8);

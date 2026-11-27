@@ -247,32 +247,16 @@ fn text_warm(bencher: Bencher, count: usize) {
 	let mut masks = UiMaskTable::default();
 	for _ in 0..3 {
 		arena.reset();
-		black_box(build_ui_text_geometry(
-			&data,
-			viewport(),
-			&mut system,
-			&mut atlas,
-			&mut masks,
-			&arena,
-			None,
-		));
+		black_box(atlas.build_text_geometry(&data, viewport(), &mut system, &mut masks, &arena, None));
 	}
 	arena.reset();
-	let geometry = build_ui_text_geometry(&data, viewport(), &mut system, &mut atlas, &mut masks, &arena, None);
+	let geometry = atlas.build_text_geometry(&data, viewport(), &mut system, &mut masks, &arena, None);
 	assert!(!geometry.truncated && geometry.dropped_glyphs == 0 && geometry.primitives.len() >= count);
 	report_primitives("text", count, &arena, geometry.primitives.len(), 0);
 	drop(geometry);
 	bencher.bench_local(|| {
 		arena.reset();
-		black_box(build_ui_text_geometry(
-			black_box(&data),
-			viewport(),
-			&mut system,
-			&mut atlas,
-			&mut masks,
-			&arena,
-			None,
-		));
+		black_box(atlas.build_text_geometry(black_box(&data), viewport(), &mut system, &mut masks, &arena, None));
 	});
 }
 
@@ -308,11 +292,10 @@ fn text_cold_glyphs(bencher: Bencher, count: usize) {
 			(system, UiGlyphAtlas::new(UI_GLYPH_ATLAS_INITIAL_SIZE), bumpalo::Bump::new())
 		})
 		.bench_local_refs(|(system, atlas, arena)| {
-			black_box(build_ui_text_geometry(
+			black_box(atlas.build_text_geometry(
 				black_box(&data),
 				viewport(),
 				system,
-				atlas,
 				&mut UiMaskTable::default(),
 				arena,
 				None,
@@ -469,15 +452,9 @@ impl CpuFrame {
 		self.masks.clear();
 		self.paints.clear();
 		update_from_render(render, &mut self.data);
-		let text = build_ui_text_geometry(
-			&self.data,
-			viewport(),
-			&mut self.system,
-			&mut self.atlas,
-			&mut self.masks,
-			&self.arena,
-			None,
-		);
+		let text = self
+			.atlas
+			.build_text_geometry(&self.data, viewport(), &mut self.system, &mut self.masks, &self.arena, None);
 		let output = build_ui_primitives(
 			&self.data,
 			viewport(),

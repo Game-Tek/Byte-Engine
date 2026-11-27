@@ -45,7 +45,7 @@ const STAGING_BYTE_COUNT: usize = 32 * 1024 * 1024;
 /// thread never waits on the loader.
 ///
 /// Create it with [`Self::new`], import every render buffer that lanes append to with [`Self::import_buffer`], and
-/// create lanes with [`spawn`](super::spawn). Next, start it with [`Self::run`] on the thread that runs the lanes.
+/// create lanes with [`Self::spawn`]. Next, start it with [`Self::run`] on the thread that runs the lanes.
 /// See the [loading timeline design](/docs/develop/rendering/loading) for the batching and staging rules.
 pub struct Loader {
 	pub(super) batcher: Batcher,

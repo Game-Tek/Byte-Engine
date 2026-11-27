@@ -184,7 +184,7 @@ impl GamepadSystem {
 	/// Applies device changes, then records every controller's state changes into `input`.
 	///
 	/// New controllers become devices of `device_class`. Without a device class, they are dropped with a warning,
-	/// because the application never called `setup_default_input`.
+	/// because the application never called `GraphicsApplication::setup_default_input`.
 	pub(crate) fn poll(&mut self, input: &mut InputCollector, device_class: Option<DeviceClassHandle>) {
 		let changed = match &mut self.monitor {
 			Some(monitor) => monitor.take_changed(),
@@ -196,18 +196,17 @@ impl GamepadSystem {
 		}
 
 		// The device class is registered after startup, so controllers get their input device on their first poll.
-		if self.devices.iter().any(|device| device.device_handle.is_none()) {
+		if self.devices.iter().any(|device| !device.has_input_device()) {
 			match device_class {
 				Some(device_class) => {
-					for device in self.devices.iter_mut().filter(|device| device.device_handle.is_none()) {
-						// Keep physical HID identity distinct so player and device routing is preserved.
-						device.device_handle = Some(input.create_device(&device_class));
+					for device in &mut self.devices {
+						device.attach_input_device(input, &device_class);
 					}
 				}
 				None => {
-					self.devices.retain(|device| device.device_handle.is_some());
+					self.devices.retain(GamepadDevice::has_input_device);
 					warn!(
-						"Detected HID gamepad before the Gamepad device class was registered. The most likely cause is that setup_default_input was not called. See {}.",
+						"Detected HID gamepad before the Gamepad device class was registered. The most likely cause is that GraphicsApplication::setup_default_input was not called. See {}.",
 						crate::online_docs_url("use/input")
 					);
 				}
@@ -247,7 +246,7 @@ impl GamepadSystem {
 			);
 			return;
 		};
-		if !device.device.can_write() {
+		if !device.can_write() {
 			self.warn_output_once(
 				device_handle,
 				name,
@@ -286,8 +285,7 @@ impl GamepadSystem {
 			return;
 		}
 		output.set |= set;
-		device.output = output;
-		device.output_dirty = true;
+		device.queue_output(output);
 	}
 
 	/// Logs `warning` the first time it happens for `device_handle` and `name`, so a value set every frame logs once.
@@ -309,12 +307,12 @@ impl GamepadSystem {
 	/// access to a node it reported too early.
 	fn rescan(&mut self) {
 		self.last_scan = Instant::now();
-		self.devices.iter_mut().for_each(|device| device.seen = false);
+		self.devices.iter_mut().for_each(GamepadDevice::begin_scan);
 
 		let devices = &mut self.devices;
 		let scanned = self.scanner.scan(|info| {
-			if let Some(known) = devices.iter_mut().find(|known| info.path == known.path) {
-				known.seen = true;
+			if devices.iter_mut().any(|known| known.found_in_scan(&info)) {
+				// The controller stays open.
 			} else if let Some(device) = GamepadDevice::open(info) {
 				devices.push(device);
 			}
@@ -325,7 +323,7 @@ impl GamepadSystem {
 			return;
 		}
 
-		self.devices.retain(|device| device.seen);
+		self.devices.retain(GamepadDevice::stayed_connected);
 	}
 }
 
@@ -356,6 +354,47 @@ struct GamepadDevice {
 }
 
 impl GamepadDevice {
+	/// Whether the controller has the input device its events belong to.
+	fn has_input_device(&self) -> bool {
+		self.device_handle.is_some()
+	}
+
+	/// Creates the controller's input device in `input` when it has none yet. Each physical controller gets its own,
+	/// so player and device routing keep them apart.
+	fn attach_input_device(&mut self, input: &mut InputCollector, device_class: &DeviceClassHandle) {
+		if self.device_handle.is_none() {
+			self.device_handle = Some(input.create_device(device_class));
+		}
+	}
+
+	/// Whether the operating system lets the engine send output reports to the controller.
+	fn can_write(&self) -> bool {
+		self.device.can_write()
+	}
+
+	/// Queues `output` for the next send. It replaces what was queued, which the controller never received.
+	fn queue_output(&mut self, output: GamepadOutput) {
+		self.output = output;
+		self.output_dirty = true;
+	}
+
+	/// Starts a scan, after which only the controllers it finds stay connected.
+	fn begin_scan(&mut self) {
+		self.seen = false;
+	}
+
+	/// Marks the controller found when the scan reported its path. Returns whether it did.
+	fn found_in_scan(&mut self, info: &DeviceInfo<'_>) -> bool {
+		let found = info.path == self.path;
+		self.seen |= found;
+		found
+	}
+
+	/// Whether the latest scan found the controller.
+	fn stayed_connected(&self) -> bool {
+		self.seen
+	}
+
 	/// Opens a scanned device when it is a supported controller, or returns `None` for other devices and failures.
 	fn open(info: DeviceInfo<'_>) -> Option<Self> {
 		let kind = classify_gamepad(

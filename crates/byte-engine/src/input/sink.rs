@@ -453,7 +453,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 	/// a modal dialog over a scene. Call it after [`Self::pull`], so this sink's
 	/// own actions still resolve.
 	pub fn capture_pending<E: Allocator + Clone>(&self, collector: &mut InputCollector<E>) {
-		collector.queue_mut().claim_pending(self.handle);
+		collector.claim_pending(self.handle);
 	}
 
 	/// Ends the interaction one action holds, without waiting for a release.

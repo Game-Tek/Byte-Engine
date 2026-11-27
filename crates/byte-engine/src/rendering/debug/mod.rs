@@ -1,7 +1,7 @@
 //! Retained wireframe geometry for renderer and gameplay diagnostics.
 //!
 //! Register the pass with
-//! `crate::application::graphics::setup_debug_mesh_render_pass`, then create
+//! `crate::application::graphics::GraphicsApplication::setup_debug_mesh_render_pass`, then create
 //! [`DebugMesh`] values through the returned factory. Derive a replacement under
 //! the same handle to update a mesh, or delete its handle through the world.
 
@@ -44,7 +44,7 @@ pub enum DebugDepthMode {
 ///
 /// Create a message with [`Self::new`], optionally select [`Self::depth_mode`],
 /// then publish it through the factory returned by
-/// `crate::application::graphics::setup_debug_mesh_render_pass`.
+/// `crate::application::graphics::GraphicsApplication::setup_debug_mesh_render_pass`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DebugMesh {
 	shape: DebugShape,

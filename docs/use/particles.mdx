@@ -9,12 +9,12 @@ in the world. Particles live and move entirely on the GPU, and a system costs no
 
 ## Set up particles
 
-The default graphics setup installs particles. With a custom setup, call `setup_particles` after the scene pipeline
-and before `launch_deferred_tasks_thread`:
+The default graphics setup installs particles. With a custom setup, call `GraphicsApplication::setup_particles` after the scene pipeline
+and before `GraphicsApplication::launch_deferred_tasks_thread`:
 
 ```rust
-setup_pbr_visibility_shading_render_pipeline(&mut app);
-setup_particles(&mut app);
+app.setup_pbr_visibility_shading_render_pipeline();
+app.setup_particles();
 ```
 
 ## Place an emitter

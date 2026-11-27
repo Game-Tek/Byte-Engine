@@ -9,21 +9,20 @@ blur follows the camera's lens, so a wider aperture or a closer focus blurs more
 
 ## Install the pass
 
-Call `setup_depth_of_field_render_pass` before you create the first window. Install it after the passes that write
+Call `GraphicsApplication::setup_depth_of_field_render_pass` before you create the first window. Install it after the passes that write
 scene light and the fog, and before motion blur, lens flare, bloom, and tone mapping:
 
 ```rust
 use byte_engine::rendering::render_passes::depth_of_field::DepthOfFieldPassSettings;
 
-setup_exponential_height_fog_render_pass(&mut app);
-setup_depth_of_field_render_pass(
-	&mut app,
+app.setup_exponential_height_fog_render_pass();
+app.setup_depth_of_field_render_pass(
 	DepthOfFieldPassSettings {
 		max_blur_diameter: Some(32.0),
 		..Default::default()
 	},
 );
-setup_motion_blur_render_pass(&mut app, MotionBlurPassSettings::default());
+app.setup_motion_blur_render_pass(MotionBlurPassSettings::default());
 ```
 
 <Callout type="warn" title="Set a largest blur">
@@ -72,6 +71,6 @@ bypass the pass or turn it back on while the application runs, as with any other
 
 ## Rust API
 
-- [`setup_depth_of_field_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_depth_of_field_render_pass)
+- [`GraphicsApplication::setup_depth_of_field_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_depth_of_field_render_pass)
 - [`DepthOfFieldPassSettings`](/docs/api/latest/byte_engine/rendering/render_passes/depth_of_field/DepthOfFieldPassSettings)
 - [`Camera`](/docs/api/latest/byte_engine/rendering/camera/Camera)

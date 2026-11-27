@@ -672,9 +672,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 							setting.type_edit(edit.edit);
 							Some(setting.value.clone())
 						} else if let Some(palette) = shell.layers.palette_mut() {
-							edit.edit.apply_to(&mut palette.search);
-							palette.find();
-							Some(palette.search.clone())
+							Some(palette.edit_search(edit.edit))
 						} else {
 							None
 						}
@@ -767,27 +765,11 @@ fn look(shown: f32) -> Transform {
 
 /// What the open palette shows: its rows, the highlighted one, the field's text, and what the field says while it's
 /// empty. A setting being typed over it shows its own row and value instead.
-fn palette_shown(layers: &Layers) -> Option<(Vec<palette::Entry>, usize, String, &'static str)> {
-	if let Some(setting) = layers.setting() {
-		let prompt = if setting.highlight.is_some() {
-			"Type or pick a value"
-		} else {
-			"Type a new value"
-		};
-		return Some((
-			setting.rows.clone(),
-			setting.highlight.unwrap_or(0),
-			setting.value.clone(),
-			prompt,
-		));
+fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
+	match layers.setting() {
+		Some(setting) => Some(setting.shown()),
+		None => layers.palette().map(palette::State::shown),
 	}
-	let palette = layers.palette()?;
-	Some((
-		palette.results.clone(),
-		palette.highlight,
-		palette.search.clone(),
-		palette.scope.prompt(),
-	))
 }
 
 /// One palette entry: an icon tinted by what it is, its name, and its full ID when the name shortens it. The panel's
@@ -954,6 +936,11 @@ struct Part {
 }
 
 impl Part {
+	/// The key the part's settings block is declared under, unique per entity and part.
+	fn key(&self) -> String {
+		format!("{} {}", self.title, self.handle.id())
+	}
+
 	/// The settings block `entity` shows, or `None` for an entity that's neither a camera nor a light.
 	fn of(entity: &SceneEntity) -> Option<Self> {
 		let (title, settings) = match &entity.light {
@@ -1187,7 +1174,7 @@ async fn block(
 /// A camera's or light's settings block: the part's settings two to a row.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
 	let width = PROPERTIES_WIDTH - INSET * 2.0;
-	let key = format!("{} {}", part.title, part.handle.id());
+	let key = part.key();
 	let (mut block, _) = block(blocks, &key, part.title).await;
 	let field_width = (width - 6.0) / 2.0;
 	let mut line = None;

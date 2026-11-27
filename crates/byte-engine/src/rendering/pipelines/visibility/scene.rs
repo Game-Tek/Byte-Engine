@@ -237,9 +237,8 @@ impl VisibilityScene {
 		let model: ghi::pod::Mat4x3f = transform.get_matrix().into();
 		for &slot in self.renderables.primitives(handle) {
 			if let Some(entity) = self.render_entities.get_mut(slot)
-				&& entity.shader_mesh.model != model
+				&& entity.shader_mesh.place(model)
 			{
-				entity.shader_mesh.model = model;
 				moved(slot.index());
 			}
 		}
@@ -379,12 +378,12 @@ pub(crate) fn light_data(
 				shadow_views,
 				shadow_layer,
 				virtual_shadow: u32::from(shadow == LightShadow::Virtual),
-				angular_radius_tangent: light.angular_radius.value().tan(),
+				angular_radius_tangent: light.angular_radius_tangent(),
 				blinds: light.blinds,
 				..LightData::default()
 			};
 		}
-		Lights::Cone(light) => (&light.emission, [light.inner_angle.cos(), light.outer_angle.cos()], 1),
+		Lights::Cone(light) => (light.emission(), light.cone_cosines(), 1),
 		Lights::Point(light) => (&light.emission, [0.0; 2], 0),
 	};
 	let color = emission.color;

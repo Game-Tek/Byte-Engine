@@ -16,7 +16,7 @@
 //!   shaders.
 //! * `layout` and `shader_data`: the binding slots, limits, and GPU records everything above shares.
 //!
-//! Application wiring lives in `crate::application::graphics::setup_pbr_visibility_shading_render_pipeline`.
+//! Application wiring lives in `crate::application::graphics::GraphicsApplication::setup_pbr_visibility_shading_render_pipeline`.
 
 pub(crate) mod acceleration_structures;
 mod builders;

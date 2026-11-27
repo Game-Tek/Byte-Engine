@@ -731,89 +731,92 @@ impl Drag {
 	}
 }
 
-/// Begins dragging the part under `pixel` of the gizmo standing at `target`, or returns `None` when the pointer is over
-/// no part.
-pub(crate) fn grab(placement: &Placement, target: &Transform, pixel: [f32; 2]) -> Option<Drag> {
-	let part = placement.pick(pixel)?;
-	let origin = target.get_position().into_maths();
-	let ray = placement.direction(pixel);
-	let p = Vec2f::new(pixel[0], pixel[1]);
-	let from_center = p - placement.center;
-	let camera = placement.camera;
-	let plane = |normal: Vec3f| {
-		plane_hit(origin, normal, camera, ray).map(|grab| Motion::Plane {
-			origin,
-			normal,
-			grab,
-			camera,
+impl Placement {
+	/// Begins dragging the part under `pixel` of the gizmo standing at `target`, or returns `None` when the pointer is over
+	/// no part.
+	pub(crate) fn grab(&self, target: &Transform, pixel: [f32; 2]) -> Option<Drag> {
+		let placement = self;
+		let part = placement.pick(pixel)?;
+		let origin = target.get_position().into_maths();
+		let ray = placement.direction(pixel);
+		let p = Vec2f::new(pixel[0], pixel[1]);
+		let from_center = p - placement.center;
+		let camera = placement.camera;
+		let plane = |normal: Vec3f| {
+			plane_hit(origin, normal, camera, ray).map(|grab| Motion::Plane {
+				origin,
+				normal,
+				grab,
+				camera,
+			})
+		};
+		let axis = part.axis();
+		let motion = match (placement.tool, part) {
+			(Tool::Move, Part::AxisX | Part::AxisY | Part::AxisZ) => {
+				let projected = placement.tips[axis] - placement.center;
+				Motion::Axis {
+					axis: placement.axes[axis],
+					pixel: p,
+					direction: projected / maths_rs::length(projected).max(0.0001),
+					world_per_pixel: placement.size / maths_rs::length(placement.screen_axes[axis]).max(MIN_DRAG_PIXELS),
+				}
+			}
+			(Tool::Move, Part::PlaneX | Part::PlaneY | Part::PlaneZ) => plane(placement.axes[axis])?,
+			// The dot moves in the plane facing the pointer's ray, so it stays under the pointer.
+			(Tool::Move, Part::Center) => plane(ray)?,
+			(Tool::Rotate, Part::RingView) => {
+				// The view ring turns around the view's direction, through the point under the pointer in the plane facing
+				// the view.
+				let normal = placement.view_direction;
+				let point = plane_hit(origin, normal, placement.camera, ray)?;
+				placement.turn(normal, origin, point, p)?
+			}
+			(Tool::Rotate, Part::RingX | Part::RingY | Part::RingZ) => {
+				let (_, _, angle) = placement.ring(p, axis);
+				let [first, second] = ring_basis(axis).map(|basis| placement.axes[basis]);
+				let point = origin + (first * angle.cos() + second * angle.sin()) * (placement.size * RING_RADIUS);
+				placement.turn(placement.axes[axis], origin, point, p)?
+			}
+			(Tool::Scale, Part::AxisX | Part::AxisY | Part::AxisZ) => {
+				let projected = placement.tips[axis] - placement.center;
+				let direction = projected / maths_rs::length(projected).max(0.0001);
+				let mut mask = Vec3f::new(0.0, 0.0, 0.0);
+				mask[axis] = 1.0;
+				Motion::Stretch {
+					mask,
+					pixel: p,
+					direction,
+					base: maths_rs::dot(from_center, direction).max(MIN_STRETCH_PIXELS),
+				}
+			}
+			// A plane handle scales its two axes by how far the pointer moves away from the center.
+			(Tool::Scale, Part::PlaneX | Part::PlaneY | Part::PlaneZ) => {
+				let mut mask = Vec3f::new(1.0, 1.0, 1.0);
+				mask[axis] = 0.0;
+				let distance = maths_rs::length(from_center);
+				Motion::Stretch {
+					mask,
+					pixel: p,
+					direction: from_center / distance.max(0.0001),
+					base: distance.max(MIN_STRETCH_PIXELS),
+				}
+			}
+			// The dot sits under the pointer, so it scales evenly as the pointer moves right or up: an arrow's length on
+			// screen doubles the size.
+			(Tool::Scale, Part::Center) => Motion::Stretch {
+				mask: Vec3f::new(1.0, 1.0, 1.0),
+				pixel: p,
+				direction: Vec2f::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
+				base: ARROW_PIXELS * FRAC_1_SQRT_2,
+			},
+			_ => return None,
+		};
+		Some(Drag {
+			part,
+			start: target.clone(),
+			motion,
 		})
-	};
-	let axis = part.axis();
-	let motion = match (placement.tool, part) {
-		(Tool::Move, Part::AxisX | Part::AxisY | Part::AxisZ) => {
-			let projected = placement.tips[axis] - placement.center;
-			Motion::Axis {
-				axis: placement.axes[axis],
-				pixel: p,
-				direction: projected / maths_rs::length(projected).max(0.0001),
-				world_per_pixel: placement.size / maths_rs::length(placement.screen_axes[axis]).max(MIN_DRAG_PIXELS),
-			}
-		}
-		(Tool::Move, Part::PlaneX | Part::PlaneY | Part::PlaneZ) => plane(placement.axes[axis])?,
-		// The dot moves in the plane facing the pointer's ray, so it stays under the pointer.
-		(Tool::Move, Part::Center) => plane(ray)?,
-		(Tool::Rotate, Part::RingView) => {
-			// The view ring turns around the view's direction, through the point under the pointer in the plane facing
-			// the view.
-			let normal = placement.view_direction;
-			let point = plane_hit(origin, normal, placement.camera, ray)?;
-			placement.turn(normal, origin, point, p)?
-		}
-		(Tool::Rotate, Part::RingX | Part::RingY | Part::RingZ) => {
-			let (_, _, angle) = placement.ring(p, axis);
-			let [first, second] = ring_basis(axis).map(|basis| placement.axes[basis]);
-			let point = origin + (first * angle.cos() + second * angle.sin()) * (placement.size * RING_RADIUS);
-			placement.turn(placement.axes[axis], origin, point, p)?
-		}
-		(Tool::Scale, Part::AxisX | Part::AxisY | Part::AxisZ) => {
-			let projected = placement.tips[axis] - placement.center;
-			let direction = projected / maths_rs::length(projected).max(0.0001);
-			let mut mask = Vec3f::new(0.0, 0.0, 0.0);
-			mask[axis] = 1.0;
-			Motion::Stretch {
-				mask,
-				pixel: p,
-				direction,
-				base: maths_rs::dot(from_center, direction).max(MIN_STRETCH_PIXELS),
-			}
-		}
-		// A plane handle scales its two axes by how far the pointer moves away from the center.
-		(Tool::Scale, Part::PlaneX | Part::PlaneY | Part::PlaneZ) => {
-			let mut mask = Vec3f::new(1.0, 1.0, 1.0);
-			mask[axis] = 0.0;
-			let distance = maths_rs::length(from_center);
-			Motion::Stretch {
-				mask,
-				pixel: p,
-				direction: from_center / distance.max(0.0001),
-				base: distance.max(MIN_STRETCH_PIXELS),
-			}
-		}
-		// The dot sits under the pointer, so it scales evenly as the pointer moves right or up: an arrow's length on
-		// screen doubles the size.
-		(Tool::Scale, Part::Center) => Motion::Stretch {
-			mask: Vec3f::new(1.0, 1.0, 1.0),
-			pixel: p,
-			direction: Vec2f::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
-			base: ARROW_PIXELS * FRAC_1_SQRT_2,
-		},
-		_ => return None,
-	};
-	Some(Drag {
-		part,
-		start: target.clone(),
-		motion,
-	})
+	}
 }
 
 /// Converts a pointer position in normalized window coordinates, -1 to 1 with y up, to a pixel of `extent`.
@@ -1066,7 +1069,7 @@ mod tests {
 		assert_eq!(placement.pick(pixel), Some(Part::AxisZ));
 
 		// Dragging toward the tip moves the selection toward +Z, and only along Z.
-		let drag = grab(&placement, &at(Point::origin()), pixel).unwrap();
+		let drag = placement.grab(&at(Point::origin()), pixel).unwrap();
 		let farther = on_arrow + projected / maths_rs::length(projected) * 13.0;
 		let moved = drag
 			.transform(&placement, [farther.x, farther.y], Snap::Free)
@@ -1117,7 +1120,9 @@ mod tests {
 		let target = Point::new(1.0, 0.5, 2.0);
 		let placement = placement(target);
 		let size = placement.size;
-		let drag = grab(&placement, &at(target), pixel_of(Point::new(1.0 + 0.5 * size, 0.5, 2.0))).unwrap();
+		let drag = placement
+			.grab(&at(target), pixel_of(Point::new(1.0 + 0.5 * size, 0.5, 2.0)))
+			.unwrap();
 		assert_eq!(drag.part, Part::AxisX);
 
 		// Along the axis, the selection follows the pointer exactly.
@@ -1140,7 +1145,9 @@ mod tests {
 		let target = Point::new(0.0, 0.0, 0.0);
 		let placement = placement(target);
 		let handle = PLANE_CENTER * placement.size;
-		let drag = grab(&placement, &at(target), pixel_of(Point::new(handle, handle, 0.0))).unwrap();
+		let drag = placement
+			.grab(&at(target), pixel_of(Point::new(handle, handle, 0.0)))
+			.unwrap();
 		assert_eq!(drag.part, Part::PlaneZ);
 
 		let moved = drag
@@ -1162,7 +1169,7 @@ mod tests {
 
 		// Dragging the ring along the direction it turns, a quarter of its circumference, turns a quarter turn around
 		// Z, leaving the position and scale.
-		let drag = grab(&placement, &at(Point::origin()), top).unwrap();
+		let drag = placement.grab(&at(Point::origin()), top).unwrap();
 		let Motion::Turn { tangent, .. } = drag.motion else {
 			panic!("{:?}", drag.motion)
 		};
@@ -1190,7 +1197,7 @@ mod tests {
 		assert_eq!(placement.pick([on_cap.x, on_cap.y]), Some(Part::AxisX));
 
 		// Dragging the cap out to twice its distance from the center doubles X and leaves the others.
-		let drag = grab(&placement, &target, [on_cap.x, on_cap.y]).unwrap();
+		let drag = placement.grab(&target, [on_cap.x, on_cap.y]).unwrap();
 		let doubled = placement.center + (on_cap - placement.center) * 2.0;
 		let scaled = drag
 			.transform(&placement, [doubled.x, doubled.y], Snap::Free)
@@ -1212,7 +1219,7 @@ mod tests {
 	fn the_center_scales_evenly_and_never_through_zero() {
 		let placement = placement_for(Point::origin(), Tool::Scale);
 		let center = [placement.center.x, placement.center.y];
-		let drag = grab(&placement, &at(Point::origin()), center).unwrap();
+		let drag = placement.grab(&at(Point::origin()), center).unwrap();
 		assert_eq!(drag.part, Part::Center);
 
 		let right = drag
@@ -1233,7 +1240,7 @@ mod tests {
 		// Moving along X by 1.3 m snaps to 1 m, or to 1.3 m in fine steps.
 		let move_placement = placement(Point::origin());
 		let on_arrow = pixel_of(Point::new(0.5 * move_placement.size, 0.0, 0.0));
-		let drag = grab(&move_placement, &at(Point::origin()), on_arrow).unwrap();
+		let drag = move_placement.grab(&at(Point::origin()), on_arrow).unwrap();
 		let farther = pixel_of(Point::new(0.5 * move_placement.size + 1.3, 0.0, 0.0));
 		let x = |snap| drag.transform(&move_placement, farther, snap).unwrap().get_position().x();
 		assert_eq!(x(Snap::Steps), 1.0);
@@ -1243,7 +1250,7 @@ mod tests {
 		let turn_placement = placement_for(Point::origin(), Tool::Rotate);
 		let radius = turn_placement.size * RING_RADIUS * std::f32::consts::FRAC_1_SQRT_2;
 		let top = pixel_of(Point::new(radius, radius, 0.0));
-		let drag = grab(&turn_placement, &at(Point::origin()), top).unwrap();
+		let drag = turn_placement.grab(&at(Point::origin()), top).unwrap();
 		let Motion::Turn {
 			tangent,
 			radians_per_pixel,
@@ -1261,7 +1268,7 @@ mod tests {
 		// Scaling evenly by 1.37 snaps to 1.4, and a squeeze to nothing stops one step above it.
 		let scale_placement = placement_for(Point::origin(), Tool::Scale);
 		let center = [scale_placement.center.x, scale_placement.center.y];
-		let drag = grab(&scale_placement, &at(Point::origin()), center).unwrap();
+		let drag = scale_placement.grab(&at(Point::origin()), center).unwrap();
 		let scale = |dx: f32, snap| {
 			drag.transform(&scale_placement, [center[0] + dx, center[1]], snap)
 				.unwrap()
@@ -1279,7 +1286,7 @@ mod tests {
 		// drag must not count that move again.
 		let placement = placement(Point::origin());
 		let center = [placement.center.x, placement.center.y];
-		let drag = grab(&placement, &at(Point::origin()), center).unwrap();
+		let drag = placement.grab(&at(Point::origin()), center).unwrap();
 		assert_eq!(drag.part, Part::Center);
 		let pixel = pixel_of(Point::new(0.5, 0.25, 0.0));
 		let still = drag.transform(&placement, pixel, Snap::Free).unwrap().get_position();

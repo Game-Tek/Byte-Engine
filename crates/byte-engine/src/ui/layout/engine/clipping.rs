@@ -274,13 +274,7 @@ fn hit_entry(
 		Some((curve, width, scale, revision)) => {
 			let origin = (element.position.x(), element.position.y());
 			let cached = curves.entry(element.id).or_default();
-			cached.update(revision, curve.path().segments(), scale);
-			flattened.extend(
-				cached
-					.points
-					.iter()
-					.map(|point| Location::new(origin.0 + point.x, origin.1 + point.y)),
-			);
+			flattened.extend(cached.locations(revision, curve.path().segments(), scale, origin));
 			let half_width = width * scale[0].min(scale[1]) * 0.5;
 			let bounds = polyline_bounds(flattened, half_width).map(|bounds| {
 				Geometry::new(

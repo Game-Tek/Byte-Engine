@@ -35,7 +35,7 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> AnimationHandle<C
 	pub fn update<T>(&self, change: impl FnOnce(&mut Animation<V, M>) -> T) -> impl Future<Output = T> {
 		let id = self.id;
 		direct(move |poll: &mut UiPoll<C>| {
-			let (slot, ..) = slot::<V, M>(&mut poll.runtime, id);
+			let (slot, ..) = poll.runtime.animation_slot::<V, M>(id);
 			let before = slot.animation.values();
 			let result = change(&mut slot.animation);
 			slot.changed |= slot.animation.values() != before;
@@ -46,13 +46,13 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> AnimationHandle<C
 	/// Where the animation is headed.
 	pub fn target(&self) -> impl Future<Output = V> {
 		let id = self.id;
-		direct(move |poll: &mut UiPoll<C>| slot::<V, M>(&mut poll.runtime, id).0.animation.target())
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.animation_slot::<V, M>(id).0.animation.target())
 	}
 
 	/// Where the animation stands as of the last frame.
 	pub fn current(&self) -> impl Future<Output = V> {
 		let id = self.id;
-		direct(move |poll: &mut UiPoll<C>| slot::<V, M>(&mut poll.runtime, id).0.animation.current())
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.animation_slot::<V, M>(id).0.animation.current())
 	}
 
 	/// Resolves after the next frame that moves or redraws the animation, and never while it stays at rest, so a loop
@@ -109,7 +109,7 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> Future for Animat
 		}
 		let poll = UiPoll::<C>::from_context(cx);
 		let (task, _) = poll.current();
-		let (slot, ticks, waiting) = slot::<V, M>(&mut poll.runtime, self.id);
+		let (slot, ticks, waiting) = poll.runtime.animation_slot::<V, M>(self.id);
 		let done = match &mut self.moved {
 			Some(seen) => ticks > *seen.get_or_insert(ticks),
 			None => !slot.wants_tick(),
@@ -140,7 +140,7 @@ where
 	M: Motion + 'static,
 {
 	direct(move |poll: &mut UiPoll<C>| {
-		let id = poll.runtime.animations.push(Animated {
+		let id = poll.runtime.add_animation(Animated {
 			animation: Box::new(Slot {
 				animation,
 				frame: Box::new(frame),
@@ -163,21 +163,7 @@ pub(super) fn tick_animations<C: 'static>(core: &mut UiPoll<C>) {
 	// A removal sent before this frame lands first, so an animation never edits an element its scope already removed,
 	// and a dropped handle's animation stops.
 	core.apply_commands();
-	let runtime = &mut core.runtime;
-	let (elapsed, motion) = (runtime.frame_time, runtime.motion);
-	for animated in runtime.animations.iter_mut() {
-		if !animated.animation.wants_tick() {
-			continue;
-		}
-		animated.animation.tick(elapsed, motion, &mut core.tree);
-		animated.ticks += 1;
-		for task in animated.waiting.drain(..) {
-			// A task that ended since it waited is gone; generational handles find nothing.
-			if let Some(task) = runtime.tasks.get(task) {
-				task.wake();
-			}
-		}
-	}
+	core.runtime.tick_animations(&mut core.tree);
 }
 
 #[cfg(test)]

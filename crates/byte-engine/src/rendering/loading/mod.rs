@@ -28,7 +28,7 @@
 //!    value the render thread adopts.
 //! 2. Share every render buffer the lanes append to with
 //!    [`share_buffer`](ghi::implementation::Context::share_buffer), import it with [`Loader::import_buffer`], and
-//!    call [`spawn`] with the loader, a lane count, and how many of those lanes may load background requests. Keep
+//!    call [`Loader::spawn`], a lane count, and how many of those lanes may load background requests. Keep
 //!    the [`LoaderClient`] on the render thread and run every [`LoaderLane`] on the loading thread.
 //! 3. Poll [`LoaderClient::poll`] until it returns `None` once per frame, intern the detached images each
 //!    [`Event`] carries, and publish it to scene state.
@@ -46,7 +46,7 @@ mod lane;
 mod loader;
 mod upload_staging;
 
-pub use client::{Event, LoaderClient, spawn};
+pub use client::{Event, LoaderClient};
 pub use lane::{LoadError, LoadPipeline, LoaderLane, Priority};
 pub use loader::{BufferRegion, ImageDescription, ImageRegion, ImageUpload, Loader, NativeImageRegion, NativeImageUpload};
 pub(crate) use upload_staging::UploadStagingWorker;

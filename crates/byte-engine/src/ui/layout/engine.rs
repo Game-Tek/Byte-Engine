@@ -143,8 +143,7 @@ const DRAG_THRESHOLD: f32 = 6.0;
 impl<C> Drop for Engine<C> {
 	fn drop(&mut self) {
 		// Tasks go first: their mounted scopes send cleanup to a channel nobody drains anymore.
-		self.core.runtime.wakes.ready.lock().clear();
-		drop(std::mem::take(&mut self.core.runtime.tasks));
+		self.core.runtime.end_all_tasks();
 	}
 }
 
@@ -279,7 +278,7 @@ impl<C: 'static> Engine<C> {
 	/// A component woken from another thread, such as by a worker that finished loading, wakes this waker so the
 	/// host runs the tick that polls it. Pass `GraphicsApplication::waker` converted into a [`Waker`].
 	pub fn set_waker(&mut self, waker: Waker) {
-		*self.core.runtime.wakes.host.lock() = Some(waker);
+		self.core.runtime.set_host_waker(waker);
 	}
 
 	/// Returns when this engine next needs an evaluation, or `None` when it only reacts to events.

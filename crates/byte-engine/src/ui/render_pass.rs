@@ -922,11 +922,10 @@ impl UiRenderPass {
 				damage,
 			)),
 			UiText::Atlas { atlas, image } => {
-				let geometry = build_ui_text_geometry(
+				let geometry = atlas.build_text_geometry(
 					&self.adopted.data,
 					extent,
 					&mut self.text_system,
-					atlas,
 					&mut self.masks,
 					frame_allocator,
 					damage,
@@ -1409,8 +1408,8 @@ fn record_present(
 /// created after it was published.
 ///
 /// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// `crate::application::graphics::setup_ui_render_pass`. Give it motion blur settings with
-/// [`Self::set_motion_blur`].
+/// `crate::application::graphics::GraphicsApplication::setup_ui_render_pass`. Give it motion blur settings through
+/// [`Self::new`].
 pub struct UiOverlay {
 	name: &'static str,
 	/// The fonts every sink's pass draws text with, the first being the default.
@@ -1424,27 +1423,24 @@ pub struct UiOverlay {
 
 impl UiOverlay {
 	/// Creates the overlay named `name` that draws the renders `listener` receives with `fonts` and the materials
-	/// `materials` reads; see [`UiRenderPass::new`] for what the name, the fonts, and the materials mean.
+	/// `materials` reads; see [`UiRenderPass::new`] for what the name, the fonts, and the materials mean. It blurs
+	/// moving elements with the settings `motion_blur` holds, which the overlay drains once a frame, or draws them
+	/// still with `None`.
 	pub fn new(
 		name: &'static str,
 		fonts: crate::ui::Fonts<'_>,
 		listener: crate::core::listener::DefaultListener<crate::core::factory::CreateMessage<engine::Render>>,
 		materials: crate::ui::material::UiMaterials,
+		motion_blur: Option<crate::rendering::render_passes::motion_blur::MotionBlur>,
 	) -> Self {
 		Self {
 			name,
 			fonts: fonts.to_vec(),
 			listener,
 			adopted: AdoptedRender::default(),
-			motion_blur: None,
+			motion_blur,
 			materials,
 		}
-	}
-
-	/// Blurs moving elements with the settings `motion_blur` holds, which the overlay drains once a frame, or draws them
-	/// still with `None`.
-	pub fn set_motion_blur(&mut self, motion_blur: Option<crate::rendering::render_passes::motion_blur::MotionBlur>) {
-		self.motion_blur = motion_blur;
 	}
 
 	/// Adopts the newest published render and reports whether it differs from the one adopted before.

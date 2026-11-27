@@ -113,7 +113,7 @@ pub(super) struct MinDepthPyramidPass {
 	/// The sampler screen-space rays march [`Self::depth_pyramid`] through, texel by texel down to its last mip, which
 	/// their passes also read their other images through.
 	pub(super) trace_sampler: ghi::SamplerHandle,
-	pub(super) pipelines: Pipelines<1>,
+	pipelines: Pipelines<1>,
 	/// The half-resolution camera constants that match the pyramid's mip zero.
 	pub(super) view_data: ghi::BufferHandle<ScreenViewData>,
 	/// The pyramid whose mips zero through two hold nearest positive linear depth from half resolution down.
@@ -121,6 +121,14 @@ pub(super) struct MinDepthPyramidPass {
 }
 
 impl MinDepthPyramidPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 1]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Creates the pyramid and the half-resolution camera constants, and requests the reduction pipeline.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,

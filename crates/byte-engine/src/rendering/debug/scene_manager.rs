@@ -1,7 +1,7 @@
 /// The `DebugSceneManager` struct owns reusable geometry and the retained debug scene shared by render sinks.
 ///
 /// Applications normally create it through
-/// `crate::application::graphics::setup_debug_mesh_render_pass` and manage
+/// `crate::application::graphics::GraphicsApplication::setup_debug_mesh_render_pass` and manage
 /// meshes through the returned [`crate::core::factory::Factory`].
 pub struct DebugSceneManager {
 	frame: Option<ghi::FrameKey>,

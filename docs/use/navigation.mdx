@@ -138,7 +138,7 @@ Register the debug mesh render pass after tone mapping, and create the
 navigation system with its parameters so `navigation.debug` reaches it:
 
 ```rust
-byte_engine::application::graphics::setup_debug_mesh_render_pass(&mut app);
+app.setup_debug_mesh_render_pass();
 let navigation = Navigation::new(app.world(), app.parameters().scope("navigation"));
 ```
 

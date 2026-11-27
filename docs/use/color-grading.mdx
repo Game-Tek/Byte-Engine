@@ -24,8 +24,8 @@ well; this pass already writes display color.
 let look = build_single_threaded_async_runtime()
 	.block_on(PreparedLut::load(app.resource_manager(), "film-look.cube"))
 	.unwrap_or_else(|error| panic!("{error}"));
-setup_bloom_render_pass(&mut app, BloomPassSettings::default());
-setup_aces2_color_grading_render_pass(&mut app, look, LutPassSettings::default());
+app.setup_bloom_render_pass(BloomPassSettings::default());
+app.setup_aces2_color_grading_render_pass(look, LutPassSettings::default());
 ```
 
 ## Choose how strong the look is
@@ -33,7 +33,7 @@ setup_aces2_color_grading_render_pass(&mut app, look, LutPassSettings::default()
 Set `strength` in `LutPassSettings` to soften a look that's stronger than your scene needs:
 
 ```rust
-setup_aces2_color_grading_render_pass(&mut app, look, LutPassSettings { strength: 0.5 });
+app.setup_aces2_color_grading_render_pass(look, LutPassSettings { strength: 0.5 });
 ```
 
 `1` applies the whole look and `0` leaves the picture ungraded. Values in between blend the two in ACEScct, the
@@ -55,11 +55,11 @@ Change the camera's exposure first, then the look's strength.
 
 ## Other color-grading passes
 
-- `setup_aces_color_grading_render_pass` applies the same kind of LUT and renders it with a fitted approximation of
+- `GraphicsApplication::setup_aces_color_grading_render_pass` applies the same kind of LUT and renders it with a fitted approximation of
   the older ACES curve, which has more contrast and saturation.
-- `setup_dwg_color_grading_render_pass` applies a LUT made for DaVinci Wide Gamut and DaVinci Intermediate.
-- `setup_lut_render_pass` applies a LUT to scene-linear color before a separate tone mapper.
-- `setup_baked_color_grading_render_pass` reads a table that already holds the look and the display transform, which
+- `GraphicsApplication::setup_dwg_color_grading_render_pass` applies a LUT made for DaVinci Wide Gamut and DaVinci Intermediate.
+- `GraphicsApplication::setup_lut_render_pass` applies a LUT to scene-linear color before a separate tone mapper.
+- `GraphicsApplication::setup_baked_color_grading_render_pass` reads a table that already holds the look and the display transform, which
   costs less per pixel and approximates this pass. See [Bake a look for display](/docs/use/baked-color-grading).
 
 Each takes `LutPassSettings` the same way. The ACES 2.0 transform is specified in
@@ -72,6 +72,6 @@ runs, as with any other pass.
 
 ## Rust API
 
-- [`setup_aces2_color_grading_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_aces2_color_grading_render_pass)
+- [`GraphicsApplication::setup_aces2_color_grading_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_aces2_color_grading_render_pass)
 - [`PreparedLut`](/docs/api/latest/byte_engine/rendering/render_passes/lut/PreparedLut)
 - [`LutPassSettings`](/docs/api/latest/byte_engine/rendering/render_passes/lut/LutPassSettings)

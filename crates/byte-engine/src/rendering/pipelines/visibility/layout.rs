@@ -201,6 +201,20 @@ impl ShaderMeshletVertex {
 }
 
 impl ShaderMeshletData {
+	/// Returns the meshlet moved to where its mesh was placed: `vertex_indices` and `triangles` are the first entries of
+	/// the mesh's ranges in the shared buffers, which the meshlet's offsets count from until then.
+	pub(crate) fn placed(mut self, vertex_indices: u32, triangles: u32) -> Self {
+		self.primitive_offset = self.primitive_offset.wrapping_add(vertex_indices);
+		self.triangle_offset = self.triangle_offset.wrapping_add(triangles);
+		self
+	}
+
+	/// Returns the meshlet marked as reading its own local vertex records instead of the mesh's shared vertices.
+	pub(crate) fn with_local_vertices(mut self) -> Self {
+		self.counts |= MESHLET_LOCAL_VERTICES;
+		self
+	}
+
 	/// Packs a meshlet whose indices start at `primitive_offset` and `triangle_offset`.
 	///
 	/// `sphere` is the meshlet's object-space bounding sphere, and `level_sphere` the sphere of its level, which must

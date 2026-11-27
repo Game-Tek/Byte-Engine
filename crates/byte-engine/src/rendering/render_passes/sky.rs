@@ -115,7 +115,7 @@ impl AtmosphereSkyRenderPassSettings {
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives the sky,
 /// and set it with `crate::rendering::Renderer::set_scene_background`, or with
-/// `crate::application::graphics::setup_atmosphere_sky_render_pass`.
+/// `crate::application::graphics::GraphicsApplication::setup_atmosphere_sky_render_pass`.
 pub struct AtmosphereSky {
 	settings: AtmosphereSkyRenderPassSettings,
 	configuration: ConfigurationPort,

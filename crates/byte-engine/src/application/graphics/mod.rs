@@ -1,6 +1,6 @@
 //! Headed application runtime and graphics setup entry points.
 //!
-//! Construct [`GraphicsApplication`], configure it with either [`default_setup`]
+//! Construct [`GraphicsApplication`], configure it with either [`GraphicsApplication::default_setup`]
 //! or selected setup functions, then run its loop. The `triangle` example uses
 //! the complete default stack; the `window` example creates only a window.
 //!
@@ -19,8 +19,8 @@
 /// The [`GraphicsApplication`] struct owns the headed runtime and coordinates
 /// windows, input, worlds, resources, audio workers, and rendering.
 ///
-/// Use [`default_setup`] for the conventional engine stack. Use
-/// [`setup_default_window`], [`setup_default_input`], and the render-pass setup
+/// Use [`GraphicsApplication::default_setup`] for the conventional engine stack. Use
+/// [`GraphicsApplication::setup_default_window`], [`GraphicsApplication::setup_default_input`], and the render-pass setup
 /// functions independently when an application needs explicit composition.
 /// After setup, call [`Self::do_loop`] to run the application, or
 /// [`Self::tick_with`] when application code must run during each tick. Call
@@ -189,12 +189,12 @@ pub struct GraphicsApplication {
 	/// run on their own threads after [`Self::new`] returns the application by value.
 	resource_manager: EntityHandle<ResourceManager>,
 	renderer: Renderer,
-	/// The UI material loader every UI pass shares, spawned by the first [`setup_ui_render_pass`] call.
+	/// The UI material loader every UI pass shares, spawned by the first [`GraphicsApplication::setup_ui_render_pass`] call.
 	ui_materials: Option<crate::ui::material::UiMaterials>,
 	/// The loading timeline and whether it already moved to the loading thread.
 	loader: LoaderState,
 	/// Loading work registered during setup, run in registration order on the loading thread once
-	/// [`defaults::launch_deferred_tasks_thread`] starts it.
+	/// [`GraphicsApplication::launch_deferred_tasks_thread`] starts it.
 	deferred_tasks: Vec<defaults::DeferredTask>,
 
 	threads: SmallVec<[Thread; 64]>,
@@ -293,7 +293,7 @@ impl GraphicsApplication {
 	/// `--name=value` command-line arguments. The pipeline compilation servers start here, so every setup function can
 	/// request pipelines.
 	///
-	/// Next, call [`default_setup`] or the individual setup functions, then [`Self::do_loop`].
+	/// Next, call [`GraphicsApplication::default_setup`] or the individual setup functions, then [`Self::do_loop`].
 	pub fn new(name: &str, parameters: &[Parameter]) -> Self {
 		let start_time = std::time::Instant::now();
 
@@ -306,6 +306,7 @@ impl GraphicsApplication {
 		// Parameters go to the setup lanes as a slice, which can be shared, where the application cannot.
 		let parameters = application.parameters();
 		let render_parameters = parameters.scope(RENDER_PARAMETERS);
+		let unattended = unattended_period(application.get_parameter("unattended"));
 
 		let configuration = Configuration::new();
 		let metrics = Arc::clone(application.metrics());
@@ -422,6 +423,7 @@ impl GraphicsApplication {
 					debug_view_configuration,
 					renderer_debug_views,
 					Arc::clone(&metrics),
+					unattended.is_some(),
 				);
 				(
 					storage.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
@@ -462,13 +464,11 @@ impl GraphicsApplication {
 				.and_then(|parameter| parameter.parse::<f64>().ok())
 				.filter(|rate| *rate > 0.0)
 		};
-		let unattended = unattended_period(application.get_parameter("unattended"));
 		// An unattended run paces itself, so no presentation cap applies.
 		let present_interval = positive_rate("max-frame-rate")
 			.filter(|_| unattended.is_none())
 			.map(|rate| std::time::Duration::from_secs_f64(1.0 / rate));
 		renderer.set_present_interval(present_interval);
-		renderer.set_unattended(unattended.is_some());
 		let simulation_step = positive_rate("simulation-rate").map(|rate| MediaTime::from_seconds_f64(1.0 / rate));
 		let render_on_demand = application
 			.get_parameter("render-on-demand")
@@ -1300,8 +1300,8 @@ impl GraphicsApplication {
 
 	/// Returns the loader that uploads resources for every pipeline, creating it on first use.
 	///
-	/// Create a pipeline's lanes with [`rendering::loading::spawn`] during setup. The loader then starts on the
-	/// loading thread with [`defaults::launch_deferred_tasks_thread`].
+	/// Create a pipeline's lanes with [`rendering::loading::Loader::spawn`] during setup. The loader then starts on the
+	/// loading thread with [`GraphicsApplication::launch_deferred_tasks_thread`].
 	///
 	/// # Panics
 	///
@@ -1320,7 +1320,7 @@ impl GraphicsApplication {
 		}
 		let LoaderState::Pending(loader) = &mut self.loader else {
 			panic!(
-				"Loader setup failed. The most likely cause is that a pipeline was set up after `launch_deferred_tasks_thread` started the loading thread. Set up every pipeline first."
+				"Loader setup failed. The most likely cause is that a pipeline was set up after `GraphicsApplication::launch_deferred_tasks_thread` started the loading thread. Set up every pipeline first."
 			);
 		};
 		(loader, &mut self.renderer)
@@ -1329,7 +1329,7 @@ impl GraphicsApplication {
 	/// Queues loading work that spawns its futures on the loading thread's runtime.
 	///
 	/// Tasks run in the order they were added, after the loader starts, once
-	/// [`defaults::launch_deferred_tasks_thread`] moves them to the loading thread.
+	/// [`GraphicsApplication::launch_deferred_tasks_thread`] moves them to the loading thread.
 	///
 	/// # Panics
 	///
@@ -1337,7 +1337,7 @@ impl GraphicsApplication {
 	pub fn add_deferred_task(&mut self, task: impl FnOnce(&compio::runtime::Runtime) + Send + 'static) {
 		assert!(
 			!matches!(self.loader, LoaderState::Launched),
-			"Deferred task was not queued. The most likely cause is that it was added after `launch_deferred_tasks_thread` started the loading thread. Add every task first."
+			"Deferred task was not queued. The most likely cause is that it was added after `GraphicsApplication::launch_deferred_tasks_thread` started the loading thread. Add every task first."
 		);
 		self.deferred_tasks.push(std::boxed::Box::new(task));
 	}
@@ -1356,7 +1356,7 @@ impl GraphicsApplication {
 	///
 	/// Objects created on its scope, [`Self::scene_messages`], reach only its own scene pipelines, and its sun and fog
 	/// light only its sinks. `name` names the scope in diagnostics. Next, install its scene pipelines with the id, such
-	/// as [`setup_pbr_visibility_shading_render_pipeline`], and show it with a [`rendering::RenderImage`]. See
+	/// as [`GraphicsApplication::setup_pbr_visibility_shading_render_pipeline`], and show it with a [`rendering::RenderImage`]. See
 	/// [scenes](/docs/reference/rendering#scenes).
 	pub fn create_scene(&mut self, name: &str) -> SceneId {
 		let scope = self.application.message_bus().new_scope(name);
@@ -1427,14 +1427,14 @@ impl GraphicsApplication {
 		}
 		if matches!(self.loader, LoaderState::Launched) {
 			log::error!(
-				"UI materials can't be read. The most likely cause is that the first UI render pass was set up after `launch_deferred_tasks_thread` started the loading thread. Set up a UI render pass before launching it."
+				"UI materials can't be read. The most likely cause is that the first UI render pass was set up after `GraphicsApplication::launch_deferred_tasks_thread` started the loading thread. Set up a UI render pass before launching it."
 			);
 			return crate::ui::material::UiMaterials::none();
 		}
 		let resources = self.resource_manager_handle();
 		let (loader, _) = self.loader_and_renderer_mut();
 		// Few elements paint with materials, and a read is one small record, so one lane reads them all.
-		let (client, lanes) = rendering::loading::spawn(loader, crate::ui::material::UiMaterialLoader { resources }, 1, 1, 16);
+		let (client, lanes) = loader.spawn(crate::ui::material::UiMaterialLoader { resources }, 1, 1, 16);
 		self.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane.run()).detach()));
 		let materials = crate::ui::material::UiMaterials::new(client);
 		self.ui_materials = Some(materials.clone());
@@ -1734,16 +1734,6 @@ fn rates_are_tied(step: MediaTime, present_interval: MediaTime) -> bool {
 }
 
 mod pipeline;
-pub use pipeline::{
-	setup_aces_color_grading_render_pass, setup_aces_tonemap_render_pass, setup_aces2_color_grading_render_pass,
-	setup_agx_tonemap_render_pass, setup_atmosphere_sky_render_pass, setup_baked_color_grading_render_pass,
-	setup_bloom_render_pass, setup_color_correction_render_pass, setup_debug_mesh_render_pass, setup_debug_overlay_render_pass,
-	setup_depth_of_field_reference_render_pass, setup_depth_of_field_render_pass, setup_dwg_color_grading_render_pass,
-	setup_exponential_height_fog_render_pass, setup_film_grain_render_pass, setup_hable_tonemap_render_pass,
-	setup_lens_flare_render_pass, setup_lut_render_pass, setup_motion_blur_render_pass, setup_particles,
-	setup_pbr_visibility_shading_render_pipeline, setup_simple_render_pipeline, setup_smaa_render_pass,
-	setup_srgb_display_render_pass, setup_taa_render_pass, setup_ui_render_pass,
-};
 
 use crate::core::waker::LoopWaker;
 
@@ -1978,10 +1968,5 @@ mod asset_stream;
 pub mod defaults;
 mod integrations;
 
-pub use defaults::{
-	configure_default_baking, default_image_processor, default_setup, setup_animation_pool, setup_animation_system,
-	setup_default_audio, setup_default_input, setup_default_resource_and_asset_management, setup_default_window,
-};
+pub use defaults::{configure_default_baking, default_image_processor};
 pub use integrations::process_default_window_input;
-#[cfg(feature = "dmx")]
-pub use integrations::setup_default_dmx;

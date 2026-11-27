@@ -128,11 +128,19 @@ pub(super) struct SsgiPass {
 	trace_descriptor_sets: [ghi::DescriptorSetHandle; 3],
 	temporal_descriptor_sets: [ghi::DescriptorSetHandle; 3],
 	/// The trace and temporal pipelines.
-	pub(super) pipelines: Pipelines<2>,
+	pipelines: Pipelines<2>,
 	parameters: ghi::BufferHandle<SsgiShaderParameters>,
 }
 
 impl SsgiPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 2]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Wires the trace and temporal descriptor sets.
 	///
 	/// `min_depth_pyramid` must run first. Create `targets` with [`create_indirect_diffuse_targets`], and `diffuse_radiance` with

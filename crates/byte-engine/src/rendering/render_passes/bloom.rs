@@ -14,7 +14,7 @@ const MAX_BLOOM_LEVELS: u32 = 6;
 
 /// The `BloomPassSettings` struct defines the intent and shaping controls for a reusable HDR bloom stage.
 ///
-/// Pass it to `crate::application::graphics::setup_bloom_render_pass` or [`Bloom::new`].
+/// Pass it to `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass` or [`Bloom::new`].
 #[derive(Clone, Copy, Debug)]
 pub struct BloomPassSettings {
 	/// Share of each pixel's light that moves into the glow's tail, from `0.0`, which passes the scene through, to
@@ -85,7 +85,7 @@ impl BloomPassSettings {
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives bloom, and
 /// register it with `crate::rendering::Renderer::add_render_pass`, or with
-/// `crate::application::graphics::setup_bloom_render_pass`.
+/// `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass`.
 pub struct Bloom {
 	settings: BloomPassSettings,
 	configuration: ConfigurationPort,
@@ -145,7 +145,7 @@ pub(crate) struct BloomShaderData {
 
 impl BloomShaderData {
 	/// Returns the shader data of the climb that builds `level`, of `level_count`, from the per-level `weights` that
-	/// [`level_weights`] returns. The climb that builds level `0` is the composite's, and the prefilter reads it too.
+	/// [`BloomPassSettings::level_weights`] returns. The climb that builds level `0` is the composite's, and the prefilter reads it too.
 	fn climb(settings: BloomPassSettings, weights: &LevelWeights, level: usize, level_count: usize) -> Self {
 		let low = if level_count == 1 {
 			// A one-level pyramid has nothing below its top, and the composite reads a stand-in there.
@@ -172,29 +172,31 @@ impl BloomShaderData {
 /// Each pyramid level's per-channel share of the glow.
 type LevelWeights = [[f32; 3]; MAX_BLOOM_LEVELS as usize];
 
-/// Returns each level's per-channel weight for a sink `sink_height` pixels tall: the scatter spread over the tail,
-/// level `k` in proportion to `r^k` with `r = 2^(2 - p)`, plus each channel's halation spread over a bump centered on
-/// the level whose texels span its radius. Each spread sums to one before its share scales it, so a channel's weights
-/// sum to its scatter plus its halation.
-fn level_weights(settings: BloomPassSettings, level_count: usize, sink_height: u32) -> LevelWeights {
-	let scatter = settings.scatter.clamp(0.0, 1.0);
-	let ratio = 2f32.powf(2.0 - settings.tail_exponent);
-	let tail_sum: f32 = (0..level_count).map(|level| ratio.powi(level as i32)).sum();
-	let last_level = (level_count - 1) as f32;
-	let mut weights = [[0.0; 3]; MAX_BLOOM_LEVELS as usize];
-	for channel in 0..3 {
-		let halation = settings.halation[channel].clamp(0.0, 1.0 - scatter);
-		// Level `k`'s texels span `2^(k + 1)` pixels. Holding the center inside the pyramid keeps a level within half a
-		// level of it, so the bump never sums to zero.
-		let radius = settings.halation_radius[channel] * sink_height as f32;
-		let center = (radius / 2.0).max(f32::MIN_POSITIVE).log2().clamp(0.0, last_level);
-		let halo = |level: usize| (-2.0 * (level as f32 - center).powi(2)).exp();
-		let halo_sum: f32 = (0..level_count).map(halo).sum();
-		for (level, weight) in weights[..level_count].iter_mut().enumerate() {
-			weight[channel] = scatter * ratio.powi(level as i32) / tail_sum + halation * halo(level) / halo_sum;
+impl BloomPassSettings {
+	/// Returns each level's per-channel weight for a sink `sink_height` pixels tall: the scatter spread over the tail,
+	/// level `k` in proportion to `r^k` with `r = 2^(2 - p)`, plus each channel's halation spread over a bump centered on
+	/// the level whose texels span its radius. Each spread sums to one before its share scales it, so a channel's weights
+	/// sum to its scatter plus its halation.
+	fn level_weights(self, level_count: usize, sink_height: u32) -> LevelWeights {
+		let scatter = self.scatter.clamp(0.0, 1.0);
+		let ratio = 2f32.powf(2.0 - self.tail_exponent);
+		let tail_sum: f32 = (0..level_count).map(|level| ratio.powi(level as i32)).sum();
+		let last_level = (level_count - 1) as f32;
+		let mut weights = [[0.0; 3]; MAX_BLOOM_LEVELS as usize];
+		for channel in 0..3 {
+			let halation = self.halation[channel].clamp(0.0, 1.0 - scatter);
+			// Level `k`'s texels span `2^(k + 1)` pixels. Holding the center inside the pyramid keeps a level within half a
+			// level of it, so the bump never sums to zero.
+			let radius = self.halation_radius[channel] * sink_height as f32;
+			let center = (radius / 2.0).max(f32::MIN_POSITIVE).log2().clamp(0.0, last_level);
+			let halo = |level: usize| (-2.0 * (level as f32 - center).powi(2)).exp();
+			let halo_sum: f32 = (0..level_count).map(halo).sum();
+			for (level, weight) in weights[..level_count].iter_mut().enumerate() {
+				weight[channel] = scatter * ratio.powi(level as i32) / tail_sum + halation * halo(level) / halo_sum;
+			}
 		}
+		weights
 	}
-	weights
 }
 
 /// The `BloomPass` struct creates a reusable pre-tonemap glow stage that can feed later post-processing.
@@ -399,7 +401,7 @@ impl BloomPass {
 	/// Writes each climb's weights for a sink `sink_height` pixels tall into its per-frame parameter buffer before
 	/// dispatch. The halation radius is a share of the sink's height, so the weights follow the sink's size.
 	fn write_parameters(&self, frame: &mut ghi::implementation::Frame, settings: BloomPassSettings, sink_height: u32) {
-		let weights = level_weights(settings, self.level_count, sink_height);
+		let weights = settings.level_weights(self.level_count, sink_height);
 		for (level, parameters) in self.parameters.iter().enumerate() {
 			*frame.map(*parameters) = BloomShaderData::climb(settings, &weights, level, self.level_count);
 		}
@@ -884,7 +886,7 @@ mod tests {
 	/// Returns the shader data of every climb of a `levels`-level pyramid on a sink `height` pixels tall, indexed by
 	/// the level it builds, as `BloomPass` writes it.
 	fn climbs(settings: BloomPassSettings, levels: usize, height: u32) -> Vec<BloomShaderData> {
-		let weights = level_weights(settings, levels, height);
+		let weights = settings.level_weights(levels, height);
 		(0..levels.saturating_sub(1).max(1))
 			.map(|level| BloomShaderData::climb(settings, &weights, level, levels))
 			.collect()

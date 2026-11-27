@@ -133,7 +133,7 @@ struct PlacedAgent {
 /// Read from the parameters the caller routes to it, usually `app.parameters().scope("navigation")`:
 /// - `debug`: When `true`, draws the mesh's boundary, each agent's radius, and each agent's latest path in the world
 ///   as debug meshes, which the application shows by registering
-///   `setup_debug_mesh_render_pass` first.
+///   `GraphicsApplication::setup_debug_mesh_render_pass` first.
 pub struct Navigation {
 	areas: DefaultListener<CreateMessage<NavigationArea>>,
 	agents: DefaultListener<CreateMessage<NavigationAgent>>,

@@ -3,16 +3,16 @@
 //! Byte-Engine is a composable Rust game engine for applications that need
 //! graphics, input, audio, physics, and retained UI in one runtime.
 //!
-//! Headed applications usually start with `GraphicsApplication` and `default_setup`.
+//! Headed applications usually start with `GraphicsApplication` and `GraphicsApplication::default_setup`.
 //! Lower-level users can compose [`application::BaseApplication`], factories,
 //! channels, render passes, and UI layout pieces directly.
 //!
 //! ```no_run
 //! use byte_engine::application::Parameter;
-//! use byte_engine::application::graphics::{default_setup, GraphicsApplication};
+//! use byte_engine::application::graphics::GraphicsApplication;
 //!
 //! let mut application = GraphicsApplication::new("example", &[] as &[Parameter]);
-//! default_setup(&mut application);
+//! application.default_setup();
 //! ```
 //!
 //! Start with the [getting started guide](/docs/get-started)

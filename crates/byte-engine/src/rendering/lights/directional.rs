@@ -20,6 +20,11 @@ pub struct DirectionalLight {
 }
 
 impl DirectionalLight {
+	/// The tangent of the angular radius of the light's disk, which shadow softening and the light record use.
+	pub(crate) fn angular_radius_tangent(&self) -> f32 {
+		self.angular_radius.value().tan()
+	}
+
 	/// The sun's angular radius as seen from Earth, about 0.27 degrees. New directional lights use it.
 	pub const SUN_ANGULAR_RADIUS: Radians = Radians::new(0.004675);
 

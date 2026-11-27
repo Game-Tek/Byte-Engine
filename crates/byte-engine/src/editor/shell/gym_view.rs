@@ -107,7 +107,7 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 	let mut shown_image = None;
 	let mut state = ctx.proactive(|shell: &Shell| {
 		let gym = shell.layers.gym()?;
-		let picked = gym.picked.as_ref().map(|pick| pick.name.clone());
+		let picked = gym.picked_name();
 		Some((picked, shell.gym_image, shell.viewport))
 	});
 	loop {

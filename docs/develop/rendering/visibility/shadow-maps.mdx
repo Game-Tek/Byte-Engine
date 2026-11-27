@@ -64,7 +64,7 @@ A map isn't drawn again every frame. The
 [shadow map updates](/docs/reference/rendering#shadow-map-updates) rules decide
 which maps draw, and three pieces carry them out:
 
-- **Slots.** `select_shadow_lights` takes last frame's `ShadowSlots` and keeps
+- **Slots.** `ShadowLightSelection::select` takes last frame's `ShadowSlots` and keeps
   each light at its layer while it stays in its class; a new map takes the
   lowest free layer. Layers pack from zero only when the gaps would push the
   images past the memory budget. A map's contents survive only while its layer
@@ -374,7 +374,7 @@ A change to the resolve must keep:
   block that reads `later_suns`.
   `a_project_that_shadows_one_sun_bakes_no_later_suns` checks both shaders.
 - No sun in a shadow slot the baked shaders can't resolve. `ShadowBudget::suns`
-  carries the project's count into `select_shadow_lights`, and
+  carries the project's count into `ShadowLightSelection::select`, and
   `suns_past_the_projects_count_cast_no_shadows` guards it.
 - Nothing kept live across the filter that can be worked out again for less
   than a spill costs. Measure the spilled bytes, not the instructions.

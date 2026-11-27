@@ -11,7 +11,7 @@
 //! keeps the source event from reaching later sinks. That is how a UI takes a
 //! click before gameplay sees it.
 //!
-//! Typical headed applications call `setup_default_input`, let
+//! Typical headed applications call `GraphicsApplication::setup_default_input`, let
 //! `GraphicsApplication` record window and gamepad events, and declare
 //! [`Action`] values through
 //! `GraphicsApplication::world`.

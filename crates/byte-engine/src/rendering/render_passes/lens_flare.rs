@@ -18,7 +18,7 @@ const QUARTER_RESOLUTION: u32 = 4;
 
 /// The `LensFlarePassSettings` struct defines the look of the screen-space lens flare stage.
 ///
-/// Pass it to `crate::application::graphics::setup_lens_flare_render_pass` or [`LensFlarePass::with_settings`].
+/// Pass it to `crate::application::graphics::GraphicsApplication::setup_lens_flare_render_pass` or [`LensFlarePass::with_settings`].
 #[derive(Clone, Copy, Debug)]
 pub struct LensFlarePassSettings {
 	/// Scene-linear brightness, after exposure, above which light starts to flare. The prefilter averages each
@@ -70,6 +70,21 @@ impl Default for LensFlarePassSettings {
 }
 
 impl LensFlarePassSettings {
+	/// The tint's red channel, never negative, as the flare shader multiplies it.
+	fn tint_red(&self) -> f32 {
+		self.tint.x.max(0.0)
+	}
+
+	/// The tint's green channel, never negative, as the flare shader multiplies it.
+	fn tint_green(&self) -> f32 {
+		self.tint.y.max(0.0)
+	}
+
+	/// The tint's blue channel, never negative, as the flare shader multiplies it.
+	fn tint_blue(&self) -> f32 {
+		self.tint.z.max(0.0)
+	}
+
 	fn resolved_ghost_count(self) -> u32 {
 		self.ghost_count.clamp(1, MAX_GHOSTS)
 	}
@@ -111,7 +126,7 @@ impl Entity for LensFlarePass {}
 /// The `LensFlare` struct registers lens flare with the settings every sink's [`LensFlarePass`] draws with.
 ///
 /// Register it with `crate::rendering::Renderer::add_render_pass`, or with
-/// `crate::application::graphics::setup_lens_flare_render_pass`.
+/// `crate::application::graphics::GraphicsApplication::setup_lens_flare_render_pass`.
 pub struct LensFlare {
 	pub settings: LensFlarePassSettings,
 }
@@ -263,9 +278,9 @@ impl LensFlarePass {
 			settings.halo_intensity.max(0.0),
 		];
 		features.tint = [
-			settings.tint.x.max(0.0),
-			settings.tint.y.max(0.0),
-			settings.tint.z.max(0.0),
+			settings.tint_red(),
+			settings.tint_green(),
+			settings.tint_blue(),
 			settings.chromatic_distortion.max(0.0),
 		];
 		features.anamorphic = [settings.squeeze.max(1.0), 0.0, 0.0, 0.0];

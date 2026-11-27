@@ -250,14 +250,14 @@ struct Target {
 fn main() {
 	let mut app = GraphicsApplication::new("gallery", &[]);
 
-	graphics::setup_default_resource_and_asset_management(&mut app, graphics::configure_default_baking);
-	graphics::setup_default_input(&mut app);
-	graphics::setup_pbr_visibility_shading_render_pipeline(&mut app, SceneId::WORLD);
+	app.setup_default_resource_and_asset_management(graphics::configure_default_baking);
+	app.setup_default_input();
+	app.setup_pbr_visibility_shading_render_pipeline(SceneId::WORLD);
 	// A thin haze lets the bulbs' light glow through the air.
-	graphics::setup_exponential_height_fog_render_pass(&mut app);
-	graphics::setup_bloom_render_pass(&mut app, Default::default());
-	graphics::setup_agx_tonemap_render_pass(&mut app);
-	graphics::defaults::launch_deferred_tasks_thread(&mut app);
+	app.setup_exponential_height_fog_render_pass();
+	app.setup_bloom_render_pass(Default::default());
+	app.setup_agx_tonemap_render_pass();
+	app.launch_deferred_tasks_thread();
 
 	// Physics only sees bodies created after it, so it comes before the scene.
 	let mut physics = Physics::new(app.world(), app.parameters().scope("physics"));

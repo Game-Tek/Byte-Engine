@@ -244,7 +244,7 @@ pub(super) fn penetration<Space>(
 			same_way >= SAME_PLANE && (face.height - height).abs() <= tolerance
 		})
 		.map(|face| {
-			let corners = face.face.corners.map(|corner| points[corner as usize].point);
+			let corners = face.face.corners().map(|corner| points[corner as usize].point);
 			let nearest = nearest_on_triangle(corners[0].difference(), corners[1].difference(), corners[2].difference());
 			(face.face, corners, nearest)
 		})

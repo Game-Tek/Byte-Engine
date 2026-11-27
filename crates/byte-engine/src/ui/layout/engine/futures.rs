@@ -161,6 +161,24 @@ impl<V: 'static, E: OnEnd<V>> EndGuard<V, E> {
 			written: None,
 		}
 	}
+
+	/// Takes the end callback for a run that settled, which then calls it itself instead of the guard.
+	fn take_for_settled(&mut self) -> Option<E> {
+		self.end.take()
+	}
+
+	/// Arms the guard with the engine's command channel, so an interrupted run's end still reaches the tree. A run
+	/// without an end needs no channel.
+	fn arm(&mut self, sender: &Sender<UiCommand>) {
+		if self.end.is_some() {
+			self.sender = Some(sender.clone());
+		}
+	}
+
+	/// Records the values the run wrote last, which an interrupted end receives.
+	fn record(&mut self, values: Values<V>) {
+		self.written = Some(values);
+	}
 }
 
 impl<V: 'static, E: OnEnd<V>> Drop for EndGuard<V, E> {
@@ -243,7 +261,7 @@ where
 		let settled = self.animation.is_settled();
 		let start = self.start.take();
 		let frame = self.frame.as_mut();
-		let end = if settled { self.end.end.take() } else { None };
+		let end = if settled { self.end.take_for_settled() } else { None };
 		let edited = poll.tree.update_element(self.target, move |element, spares| {
 			let Some(mut c) = super::properties::properties::<Container>(element, spares) else {
 				return false;
@@ -268,7 +286,7 @@ where
 			// A run on a removed element still plays out, so code that awaits it carries on.
 			None => log::debug!("An animation run skipped a frame because its element was removed."),
 		}
-		self.end.written = Some(values);
+		self.end.record(values);
 		settled
 	}
 }
@@ -293,9 +311,7 @@ where
 			let poll = UiPoll::<C>::from_context(cx);
 			// The end of a run interrupted earlier lands before this run's start.
 			poll.apply_commands();
-			if this.end.end.is_some() {
-				this.end.sender = Some(poll.sender.clone());
-			}
+			this.end.arm(&poll.sender);
 			if this.write(poll) {
 				this.complete = true;
 				return Poll::Ready(());

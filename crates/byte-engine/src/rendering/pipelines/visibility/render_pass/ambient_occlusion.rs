@@ -198,10 +198,18 @@ pub(super) struct AmbientOcclusionDenoisePass {
 	blur_descriptor_set: ghi::DescriptorSetHandle,
 	upscale_descriptor_set: ghi::DescriptorSetHandle,
 	/// The blur and upscale pipelines.
-	pub(super) pipelines: Pipelines<2>,
+	pipelines: Pipelines<2>,
 }
 
 impl AmbientOcclusionDenoisePass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 2]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Wires the two-stage descriptor graph through `targets`, which [`create_ambient_occlusion_targets`] creates.
 	///
 	/// `min_depth_pyramid` and `view_descriptor_set`, the set that holds the screen view constants, come from

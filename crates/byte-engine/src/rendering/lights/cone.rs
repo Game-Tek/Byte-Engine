@@ -77,6 +77,21 @@ impl ConeLight {
 		Ok(())
 	}
 
+	/// What the light emits, which shadow ranges and the light record resolve from.
+	pub(crate) fn emission(&self) -> &LocalEmission {
+		&self.emission
+	}
+
+	/// The half angle where the light fades out, which bounds its shadow view.
+	pub(crate) fn outer_angle(&self) -> Radians {
+		self.outer_angle
+	}
+
+	/// The cosines of the inner and outer half angles, between which the light fades out.
+	pub(crate) fn cone_cosines(&self) -> [f32; 2] {
+		[self.inner_angle.cos(), self.outer_angle.cos()]
+	}
+
 	/// Returns whether this light's cone fits in one perspective shadow view.
 	pub fn supports_shadow_mapping(&self) -> bool {
 		self.outer_angle < Radians::new(std::f32::consts::FRAC_PI_2)

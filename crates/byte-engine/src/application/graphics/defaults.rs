@@ -1,57 +1,255 @@
 //! Conventional setup components for [`GraphicsApplication`].
 //!
-//! [`default_setup`] is the batteries-included path used by the `triangle`
+//! [`GraphicsApplication::default_setup`] is the batteries-included path used by the `triangle`
 //! example. Applications that replace a subsystem can call the remaining setup
 //! functions individually; the `window` example demonstrates that narrower
 //! composition.
 
-/// Installs the standard assets, input devices, audio worker, visibility
-/// rendering pipeline, and window.
-///
-/// After setup, create application actions and select scene lighting through
-/// [`GraphicsApplication::world`], then run the application with
-/// [`GraphicsApplication::do_loop`].
-pub fn default_setup(application: &mut GraphicsApplication) {
-	setup_default_resource_and_asset_management(application, configure_default_baking);
+impl GraphicsApplication {
+	/// Installs the standard assets, input devices, audio worker, visibility
+	/// rendering pipeline, and window.
+	///
+	/// After setup, create application actions and select scene lighting through
+	/// [`GraphicsApplication::world`], then run the application with
+	/// [`GraphicsApplication::do_loop`].
+	pub fn default_setup(&mut self) {
+		self.setup_default_resource_and_asset_management(configure_default_baking);
 
-	setup_default_input(application);
+		self.setup_default_input();
 
-	setup_default_audio(application);
+		self.setup_default_audio();
 
-	setup_pbr_visibility_shading_render_pipeline(application, SceneId::WORLD);
+		self.setup_pbr_visibility_shading_render_pipeline(SceneId::WORLD);
 
-	setup_particles(application, SceneId::WORLD);
+		self.setup_particles(SceneId::WORLD);
 
-	setup_default_window(application);
+		self.setup_default_window();
 
-	launch_deferred_tasks_thread(application);
-}
+		self.launch_deferred_tasks_thread();
+	}
 
-/// Runs the application's deferred loading tasks and its [`Loader`](crate::rendering::loading::Loader) on one
-/// application-owned loading thread.
-///
-/// Launch the thread after every subsystem has registered its loading work with
-/// [`GraphicsApplication::add_deferred_task`]. Tasks run in registration order,
-/// after the loader starts. Pipelines set up afterwards cannot add loader lanes.
-pub fn launch_deferred_tasks_thread(application: &mut GraphicsApplication) {
-	let (loader, tasks) = application.take_loading_work();
-	application
-		.threads
-		.push(Thread::new(application.application.events().listener(), move |mut events| {
-			let runtime = build_single_threaded_async_runtime();
+	/// Runs the application's deferred loading tasks and its [`Loader`](crate::rendering::loading::Loader) on one
+	/// application-owned loading thread.
+	///
+	/// Launch the thread after every subsystem has registered its loading work with
+	/// [`GraphicsApplication::add_deferred_task`]. Tasks run in registration order,
+	/// after the loader starts. Pipelines set up afterwards cannot add loader lanes.
+	pub fn launch_deferred_tasks_thread(&mut self) {
+		let (loader, tasks) = self.take_loading_work();
+		self.threads
+			.push(Thread::new(self.application.events().listener(), move |mut events| {
+				let runtime = build_single_threaded_async_runtime();
 
-			// Compio separates task execution from I/O polling. Enter the runtime so
-			// resource futures can access it, then drive both halves until shutdown.
-			runtime.enter(|| {
-				if let Some(loader) = loader {
-					loader.run(&runtime);
+				// Compio separates task execution from I/O polling. Enter the runtime so
+				// resource futures can access it, then drive both halves until shutdown.
+				runtime.enter(|| {
+					if let Some(loader) = loader {
+						loader.run(&runtime);
+					}
+					for task in tasks {
+						task(&runtime);
+					}
+					drive_runtime(&runtime, || matches!(events.read(), Some(Events::Close)));
+				});
+			}));
+	}
+
+	/// Creates the 1920x1080 window used by the default headed setup.
+	pub fn setup_default_window(&mut self) {
+		self.window_factory
+			.0
+			.create(Window::new(self.get_name(), Extent::rectangle(1920, 1080)));
+	}
+
+	/// In debug builds, connects the asset directory to the resource manager, with the bake services and asset handlers
+	/// `configure` installs for the application's parameters.
+	///
+	/// Pass the function the application's own BELD passes to `resource_management::beld::run`, such as
+	/// [`configure_default_baking`], so a debug run and a release bake produce the same resources. Release builds
+	/// intentionally leave the manager without asset processors and must receive their complete resource store from BELD.
+	#[cfg_attr(not(debug_assertions), allow(unused_variables))]
+	pub fn setup_default_resource_and_asset_management(
+		&mut self,
+		configure: impl FnOnce(&mut AssetManager, &[Parameter]) + Send + 'static,
+	) {
+		#[cfg(debug_assertions)]
+		{
+			use resource_management::parameters::Parameters as _;
+
+			use crate::configuration::resolve_application_path;
+
+			// The asset manager's own options live in the `assets` scope; asset handlers still read the whole set.
+			let options = self.parameters().scope("assets");
+			let assets_path = resolve_application_path(options.get_parameter("path"), "assets");
+
+			// The same patterns BELD reads, so a debug run never bakes what a release bake leaves out.
+			let excluded = options
+				.get_elements("exclude")
+				.map(|pattern| utils::Glob::new(pattern.value()))
+				.collect();
+			let parameters = self.parameters().to_vec();
+			let reporter = super::asset_stream::open(self.world());
+
+			// The resource manager's host thread builds the asset manager over the store it keeps, so the manager that is
+			// already shared starts baking without anyone handing the store over.
+			self.resource_manager
+				.install_assets(FileStorageBackend::new(assets_path), move |asset_manager| {
+					asset_manager.set_excluded_assets(excluded);
+					configure(asset_manager, &parameters);
+					asset_manager.set_bake_reporter(reporter);
+				});
+		}
+	}
+
+	/// Installs the device classes expected by [`super::process_default_window_input`].
+	///
+	/// Next, create application-level actions through [`GraphicsApplication::world`].
+	/// The application tick translates window events and emits their resolved action
+	/// values.
+	pub fn setup_default_input(&mut self) {
+		let input = &mut self.input;
+		let pointer = register_pointer_device_class(input);
+		let mouse = register_mouse_device_class(input);
+		let keyboard = register_keyboard_device_class(input);
+		let gamepad = register_gamepad_device_class(input);
+		self.gamepad_device_class_handle = Some(gamepad);
+		input.create_device(&pointer);
+		input.create_device(&mouse);
+		input.create_device(&keyboard);
+		input.create_device(&gamepad);
+	}
+
+	/// Starts the audio worker, its byte-bounded global sample pool, and the
+	/// standard audio entity listeners.
+	///
+	/// Next, submit a [`crate::audio::generator::Generator`] through
+	/// [`GraphicsApplication::generator_factory`] to make it available to the audio
+	/// worker, create an [`crate::audio::graph::AudioGraph`] through
+	/// [`crate::audio::graph::AudioGraphFactory`], or spawn a baked one by
+	/// publishing an [`AudioGraphAsset`] on the world.
+	pub fn setup_default_audio(&mut self) {
+		let mut audio_graphs_listener = AudioGraphFactory::in_scope(self.world()).listener();
+		let mut audio_graph_assets_listener = self.world().factory::<AudioGraphAsset>().listener();
+
+		let mut deletions_listener = self.world().channel::<DeleteMessage>().listener();
+
+		let (mut sample_loader_client, sample_loader) =
+			AudioSampleLoader::new(self.resource_manager.clone(), AudioSamplePoolConfig::default());
+
+		self.add_deferred_task(move |runtime| {
+			runtime.spawn(sample_loader.run()).detach();
+		});
+
+		self.threads.push(Thread::new(self.application.events().listener(), {
+			let mut generators_listener = self.generator_factory.listener();
+
+			move |mut receiver| {
+				let mut audio_system = match DefaultAudioSystem::try_new() {
+					Ok(audio_system) => audio_system,
+					Err(error) => {
+						log::warn!("Failed to spawn audio system. No audio will play. Reason: {error}");
+						return;
+					}
+				};
+
+				let _span = debug_span!("Render audio").entered();
+
+				loop {
+					if matches!(receiver.read(), Some(Events::Close)) {
+						break;
+					}
+
+					while let Some(message) = generators_listener.read() {
+						audio_system.create_generator(message.into_data());
+					}
+
+					while let Some(message) = audio_graphs_listener.read() {
+						let handle = message.handle();
+
+						// A derived creation replaces the old generation before
+						// any completion can be adopted for the same handle.
+						audio_system.remove_audio_graph(handle);
+
+						sample_loader_client.queue(
+							handle,
+							AudioLoadSource::Compiled(message.into_data()),
+							audio_system.audio_graph_count(),
+						);
+					}
+
+					while let Some(message) = audio_graph_assets_listener.read() {
+						let handle = message.handle();
+
+						audio_system.remove_audio_graph(handle);
+
+						sample_loader_client.queue(
+							handle,
+							AudioLoadSource::Asset(message.into_data().id),
+							audio_system.audio_graph_count(),
+						);
+					}
+
+					while let Some(message) = deletions_listener.read() {
+						let handle = message.into_handle();
+
+						sample_loader_client.remove(handle);
+
+						audio_system.remove_audio_graph(handle);
+					}
+
+					audio_system.flush_sample_lease_releases(|id| sample_loader_client.return_lease(id));
+
+					sample_loader_client.update(|handle, sample, render_plan| {
+						audio_system.create_audio_graph(handle, sample, render_plan);
+					});
+
+					if !audio_system.render_available() {
+						break;
+					}
 				}
-				for task in tasks {
-					task(&runtime);
-				}
-				drive_runtime(&runtime, || matches!(events.read(), Some(Events::Close)));
-			});
+
+				log::debug!("Exiting audio thread");
+			}
 		}));
+	}
+
+	/// Creates the world's animation system from the application's `animation` parameters.
+	///
+	/// Call before starting the loading thread and creating animators. Next, register graphs with
+	/// [`AnimationSystem::register`](crate::animation::system::AnimationSystem::register) and step the system each frame.
+	pub fn setup_animation_system(&mut self) -> crate::animation::system::AnimationSystem {
+		use resource_management::parameters::Parameters as _;
+
+		let (system, worker) = crate::animation::system::AnimationSystem::new(
+			self.world(),
+			self.resource_manager_handle(),
+			self.parameters().scope("animation"),
+		);
+
+		self.add_deferred_task(move |runtime| {
+			runtime.spawn(worker.run()).detach();
+		});
+
+		system
+	}
+
+	/// Creates an [`AnimationPool`] with the given decoded-clip byte budget and
+	/// queues its load worker on the application's loading thread.
+	///
+	/// Next, call [`AnimationPool::update`] once per tick before advancing graph
+	/// players that share the pool, then create animation graphs through
+	/// [`crate::animation::graph::AnimationGraphPlayer`].
+	pub fn setup_animation_pool(&mut self, byte_budget: NonZeroUsize) -> AnimationPool {
+		// The pool owns pose evaluation state on the application thread while its
+		// worker resolves animation resources asynchronously.
+		let (pool, worker) = AnimationPool::new(self.resource_manager_handle(), byte_budget);
+
+		self.add_deferred_task(move |runtime| {
+			runtime.spawn(worker.run()).detach();
+		});
+
+		pool
+	}
 }
 
 /// Runs the tasks of `runtime` until `stop` returns `true`, on the thread that entered the runtime.
@@ -83,60 +281,11 @@ pub fn build_single_threaded_async_runtime() -> compio::runtime::Runtime {
 /// A loading operation that spawns its work on the provided runtime.
 pub(crate) type DeferredTask = Box<dyn FnOnce(&compio::runtime::Runtime) + Send>;
 
-/// Creates the 1920x1080 window used by the default headed setup.
-pub fn setup_default_window(application: &mut GraphicsApplication) {
-	application
-		.window_factory
-		.0
-		.create(Window::new(application.get_name(), Extent::rectangle(1920, 1080)));
-}
-
-/// In debug builds, connects the asset directory to the resource manager, with the bake services and asset handlers
-/// `configure` installs for the application's parameters.
-///
-/// Pass the function the application's own BELD passes to `resource_management::beld::run`, such as
-/// [`configure_default_baking`], so a debug run and a release bake produce the same resources. Release builds
-/// intentionally leave the manager without asset processors and must receive their complete resource store from BELD.
-#[cfg_attr(not(debug_assertions), allow(unused_variables))]
-pub fn setup_default_resource_and_asset_management(
-	application: &mut GraphicsApplication,
-	configure: impl FnOnce(&mut AssetManager, &[Parameter]) + Send + 'static,
-) {
-	#[cfg(debug_assertions)]
-	{
-		use resource_management::parameters::Parameters as _;
-
-		use crate::configuration::resolve_application_path;
-
-		// The asset manager's own options live in the `assets` scope; asset handlers still read the whole set.
-		let options = application.parameters().scope("assets");
-		let assets_path = resolve_application_path(options.get_parameter("path"), "assets");
-
-		// The same patterns BELD reads, so a debug run never bakes what a release bake leaves out.
-		let excluded = options
-			.get_elements("exclude")
-			.map(|pattern| utils::Glob::new(pattern.value()))
-			.collect();
-		let parameters = application.parameters().to_vec();
-		let reporter = super::asset_stream::open(application.world());
-
-		// The resource manager's host thread builds the asset manager over the store it keeps, so the manager that is
-		// already shared starts baking without anyone handing the store over.
-		application
-			.resource_manager
-			.install_assets(FileStorageBackend::new(assets_path), move |asset_manager| {
-				asset_manager.set_excluded_assets(excluded);
-				configure(asset_manager, &parameters);
-				asset_manager.set_bake_reporter(reporter);
-			});
-	}
-}
-
 /// Configures `asset_manager` to bake the way the standard engine does: installs the bake services every handler
 /// shares, then the material, model, image, font, terrain, audio, and standalone-shader handlers, for the visibility renderer
 /// configured by the `render` scope of `parameters`.
 ///
-/// Pass it to [`setup_default_resource_and_asset_management`] and to `resource_management::beld::run`, so a debug run
+/// Pass it to [`GraphicsApplication::setup_default_resource_and_asset_management`] and to `resource_management::beld::run`, so a debug run
 /// and a baked store produce the same resources from the same assets with the same services. An application with its
 /// own formats calls it, then adds its handlers with [`AssetManager::add_asset_handler`], in one function it passes to
 /// both.
@@ -218,158 +367,6 @@ pub fn default_image_processor() -> ImageProcessor {
 	ImageProcessor::new(mips, ibl)
 }
 
-/// Installs the device classes expected by [`super::process_default_window_input`].
-///
-/// Next, create application-level actions through [`GraphicsApplication::world`].
-/// The application tick translates window events and emits their resolved action
-/// values.
-pub fn setup_default_input(application: &mut GraphicsApplication) {
-	let input = &mut application.input;
-	let pointer = register_pointer_device_class(input);
-	let mouse = register_mouse_device_class(input);
-	let keyboard = register_keyboard_device_class(input);
-	let gamepad = register_gamepad_device_class(input);
-	application.gamepad_device_class_handle = Some(gamepad);
-	input.create_device(&pointer);
-	input.create_device(&mouse);
-	input.create_device(&keyboard);
-	input.create_device(&gamepad);
-}
-
-/// Starts the audio worker, its byte-bounded global sample pool, and the
-/// standard audio entity listeners.
-///
-/// Next, submit a [`crate::audio::generator::Generator`] through
-/// [`GraphicsApplication::generator_factory`] to make it available to the audio
-/// worker, create an [`crate::audio::graph::AudioGraph`] through
-/// [`crate::audio::graph::AudioGraphFactory`], or spawn a baked one by
-/// publishing an [`AudioGraphAsset`] on the world.
-pub fn setup_default_audio(application: &mut GraphicsApplication) {
-	let mut audio_graphs_listener = AudioGraphFactory::in_scope(application.world()).listener();
-	let mut audio_graph_assets_listener = application.world().factory::<AudioGraphAsset>().listener();
-
-	let mut deletions_listener = application.world().channel::<DeleteMessage>().listener();
-
-	let (mut sample_loader_client, sample_loader) =
-		AudioSampleLoader::new(application.resource_manager.clone(), AudioSamplePoolConfig::default());
-
-	application.add_deferred_task(move |runtime| {
-		runtime.spawn(sample_loader.run()).detach();
-	});
-
-	application
-		.threads
-		.push(Thread::new(application.application.events().listener(), {
-			let mut generators_listener = application.generator_factory.listener();
-
-			move |mut receiver| {
-				let mut audio_system = match DefaultAudioSystem::try_new() {
-					Ok(audio_system) => audio_system,
-					Err(error) => {
-						log::warn!("Failed to spawn audio system. No audio will play. Reason: {error}");
-						return;
-					}
-				};
-
-				let _span = debug_span!("Render audio").entered();
-
-				loop {
-					if matches!(receiver.read(), Some(Events::Close)) {
-						break;
-					}
-
-					while let Some(message) = generators_listener.read() {
-						audio_system.create_generator(message.into_data());
-					}
-
-					while let Some(message) = audio_graphs_listener.read() {
-						let handle = message.handle();
-
-						// A derived creation replaces the old generation before
-						// any completion can be adopted for the same handle.
-						audio_system.remove_audio_graph(handle);
-
-						sample_loader_client.queue(
-							handle,
-							AudioLoadSource::Compiled(message.into_data()),
-							audio_system.audio_graph_count(),
-						);
-					}
-
-					while let Some(message) = audio_graph_assets_listener.read() {
-						let handle = message.handle();
-
-						audio_system.remove_audio_graph(handle);
-
-						sample_loader_client.queue(
-							handle,
-							AudioLoadSource::Asset(message.into_data().id),
-							audio_system.audio_graph_count(),
-						);
-					}
-
-					while let Some(message) = deletions_listener.read() {
-						let handle = message.into_handle();
-
-						sample_loader_client.remove(handle);
-
-						audio_system.remove_audio_graph(handle);
-					}
-
-					audio_system.flush_sample_lease_releases(|id| sample_loader_client.return_lease(id));
-
-					sample_loader_client.update(|handle, sample, render_plan| {
-						audio_system.create_audio_graph(handle, sample, render_plan);
-					});
-
-					if !audio_system.render_available() {
-						break;
-					}
-				}
-
-				log::debug!("Exiting audio thread");
-			}
-		}));
-}
-
-/// Creates the world's animation system from the application's `animation` parameters.
-///
-/// Call before starting the loading thread and creating animators. Next, register graphs with
-/// [`AnimationSystem::register`](crate::animation::system::AnimationSystem::register) and step the system each frame.
-pub fn setup_animation_system(application: &mut GraphicsApplication) -> crate::animation::system::AnimationSystem {
-	use resource_management::parameters::Parameters as _;
-
-	let (system, worker) = crate::animation::system::AnimationSystem::new(
-		application.world(),
-		application.resource_manager_handle(),
-		application.parameters().scope("animation"),
-	);
-
-	application.add_deferred_task(move |runtime| {
-		runtime.spawn(worker.run()).detach();
-	});
-
-	system
-}
-
-/// Creates an [`AnimationPool`] with the given decoded-clip byte budget and
-/// queues its load worker on the application's loading thread.
-///
-/// Next, call [`AnimationPool::update`] once per tick before advancing graph
-/// players that share the pool, then create animation graphs through
-/// [`crate::animation::graph::AnimationGraphPlayer`].
-pub fn setup_animation_pool(application: &mut GraphicsApplication, byte_budget: NonZeroUsize) -> AnimationPool {
-	// The pool owns pose evaluation state on the application thread while its
-	// worker resolves animation resources asynchronously.
-	let (pool, worker) = AnimationPool::new(application.resource_manager_handle(), byte_budget);
-
-	application.add_deferred_task(move |runtime| {
-		runtime.spawn(worker.run()).detach();
-	});
-
-	pool
-}
-
 use std::num::NonZeroUsize;
 
 #[cfg(debug_assertions)]
@@ -410,7 +407,7 @@ use resource_management::{
 use tracing::debug_span;
 use utils::Extent;
 
-use super::{GraphicsApplication, setup_particles, setup_pbr_visibility_shading_render_pipeline};
+use super::GraphicsApplication;
 use crate::rendering::SceneId;
 use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 use crate::rendering::pipelines::visibility::{RENDER_PARAMETERS, VisibilityFeatures, VisibilityShaderGenerator};

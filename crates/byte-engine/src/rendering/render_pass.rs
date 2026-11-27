@@ -288,7 +288,7 @@ fn prepare_in<'a, F, P: RenderPass<F>>(
 
 /// The `Installed` struct is one registration as the renderer keeps it: the feature and each sink's pass, by sink.
 pub(crate) struct Installed<F: RenderFeature> {
-	pub(crate) feature: F,
+	feature: F,
 	passes: SmallVec<[(usize, F::Pass); 4]>,
 }
 
@@ -299,6 +299,21 @@ impl<F: RenderFeature> Installed<F> {
 			feature,
 			passes: SmallVec::new(),
 		}
+	}
+
+	/// Lets the feature adopt what changed since the last tick, before any of its passes prepare.
+	pub(crate) fn update_feature(&mut self) {
+		self.feature.update();
+	}
+
+	/// Whether the feature itself needs a frame, whatever its passes answer.
+	pub(crate) fn feature_needs_frame(&mut self) -> bool {
+		self.feature.needs_frame()
+	}
+
+	/// Returns the feature for the application to change, as the renderer hands it out by type.
+	pub(crate) fn feature_any(&mut self) -> &mut dyn std::any::Any {
+		&mut self.feature
 	}
 
 	/// Builds the pass of `sink` through `builder`.
@@ -333,19 +348,19 @@ where
 	}
 
 	fn update(&mut self) {
-		self.feature.update();
+		self.update_feature();
 	}
 
 	fn needs_frame(&mut self) -> bool {
 		// Every pass answers, even after one already did, so each adopts its inputs this tick.
-		let feature_needs = self.feature.needs_frame();
+		let feature_needs = self.feature_needs_frame();
 		self.passes
 			.iter_mut()
 			.fold(feature_needs, |needs, (_, pass)| pass.needs_frame(&mut self.feature) | needs)
 	}
 
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any {
-		&mut self.feature
+		self.feature_any()
 	}
 }
 

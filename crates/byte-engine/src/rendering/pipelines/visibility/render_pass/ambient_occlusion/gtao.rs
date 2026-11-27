@@ -123,11 +123,19 @@ pub(in super::super) struct GtaoPass {
 	view_descriptor_set: ghi::DescriptorSetHandle,
 	gtao_descriptor_set: ghi::DescriptorSetHandle,
 	/// The evaluate pipeline.
-	pub(in super::super) pipelines: Pipelines<1>,
+	pipelines: Pipelines<1>,
 	parameters: ghi::BufferHandle<GtaoShaderParameters>,
 }
 
 impl GtaoPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(in super::super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 1]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Wires the evaluation to write `targets`' raw occlusion and bent normal, which
 	/// [`super::create_ambient_occlusion_targets`] creates.
 	///

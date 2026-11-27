@@ -85,18 +85,6 @@ impl<const N: usize> Pipelines<N> {
 		Self(names.map(|name| pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{name}.pipeline"))))
 	}
 
-	/// Resolves the pipelines of a pass that may not run this frame: `Some(None)` when it doesn't, and `None` while one
-	/// of its pipelines is still compiling, which holds the frame back.
-	pub(super) fn optional(
-		pipelines: Option<&Self>,
-		pipeline_manager: &PipelineManagerClient,
-	) -> Option<Option<[ghi::PipelineHandle; N]>> {
-		match pipelines {
-			Some(pipelines) => pipelines.resolve(pipeline_manager).map(Some),
-			None => Some(None),
-		}
-	}
-
 	/// Returns the compiled pipelines in request order, or `None` while any is still compiling.
 	pub(super) fn resolve(&self, pipeline_manager: &PipelineManagerClient) -> Option<[ghi::PipelineHandle; N]> {
 		let pipelines = self.0.map(|pipeline| pipeline_manager.pipeline(pipeline));
@@ -111,6 +99,18 @@ impl Pipelines<2> {
 		Self(["", "double-sided-"].map(|variant| {
 			pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{variant}{stem}.pipeline"))
 		}))
+	}
+}
+
+/// Resolves the pipelines of a pass that may not run this frame: `Some(None)` when `pass` is `None`, and `None` while
+/// one of its pipelines is still compiling, which holds the frame back.
+pub(super) fn optional_pipelines<P, const N: usize>(
+	pass: Option<P>,
+	resolve: impl FnOnce(P) -> Option<[ghi::PipelineHandle; N]>,
+) -> Option<Option<[ghi::PipelineHandle; N]>> {
+	match pass {
+		Some(pass) => resolve(pass).map(Some),
+		None => Some(None),
 	}
 }
 
@@ -245,7 +245,7 @@ use self::velocity::VelocityPass;
 #[cfg(test)]
 pub(crate) use self::velocity::{VelocityShaderParameters, velocity_shader_parameters};
 pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
-pub(crate) use self::virtual_shadows::VirtualShadowMark;
+pub(crate) use self::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::visibility::{VisibilityPass, VisibilityPhase};
 #[cfg(test)]
 pub(crate) use self::{
@@ -277,8 +277,8 @@ pub(crate) struct FrameWork<'a> {
 	pub(crate) mesh_work: &'a MeshWork,
 	/// Draws the shadow maps every sink samples.
 	pub(crate) shadows: &'a ShadowMaps,
-	/// The frame's virtual shadow map placement and changed records, under the virtual technique.
-	pub(crate) virtual_shadows: Option<ShaderVirtualShadowFrame>,
+	/// The first sun's virtual shadow map with the frame's placement and changed records, under the virtual technique.
+	pub(crate) virtual_shadows: Option<(&'a VirtualShadowMaps, ShaderVirtualShadowFrame)>,
 	/// Builds the acceleration structures surfel GI or probe GI traces, in frames they light.
 	pub(crate) acceleration_structures: Option<AccelerationStructureWork<'a>>,
 }
@@ -665,6 +665,7 @@ impl VisibilityRenderPass {
 		lighting_data: ghi::BufferHandle<LightingData>,
 		targets: SinkTargets,
 		shadow_maps: &ShadowMaps,
+		virtual_shadow_maps: &VirtualShadowMaps,
 		stage_counters: StageCounters,
 		features: VisibilityFeatures,
 		meshlet_groups: u32,
@@ -709,12 +710,11 @@ impl VisibilityRenderPass {
 			&pipeline_manager,
 			depth,
 			meshlet_groups,
-			shadow_maps.virtual_maps.page_hierarchy,
+			virtual_shadow_maps.page_hierarchy,
 		);
-		let virtual_shadow_mark = shadow_maps
-			.virtual_maps
+		let virtual_shadow_mark = virtual_shadow_maps
 			.enabled()
-			.then(|| shadow_maps.virtual_maps.create_mark(context, depth));
+			.then(|| virtual_shadow_maps.create_mark(context, depth));
 		// The diffuse radiance history exists exactly when the project builds SSGI in.
 		let ssgi = targets.diffuse_radiance.map(|diffuse_radiance| {
 			SsgiPass::new(
@@ -802,6 +802,7 @@ impl VisibilityRenderPass {
 			targets.primitive_index,
 			targets.instance_index,
 			shadow_maps,
+			virtual_shadow_maps,
 			targets.sun_visibility,
 			features.contact_shadows,
 		);
@@ -970,12 +971,11 @@ impl VisibilityRenderPass {
 		let virtual_shadows = match (frame_work, &self.virtual_shadow_mark) {
 			(
 				Some(FrameWork {
-					shadows: shadow_maps,
-					virtual_shadows: Some(data),
+					virtual_shadows: Some((virtual_maps, data)),
 					..
 				}),
 				Some(mark),
-			) => Some(shadow_maps.virtual_maps.prepare(
+			) => Some(virtual_maps.prepare(
 				frame,
 				pipeline_manager,
 				data,
@@ -1009,11 +1009,11 @@ impl VisibilityRenderPass {
 			None => (None, None, None),
 		};
 		let visibility_pipelines = opaque_layer_pipelines(
-			self.visibility.pipelines.resolve(pipeline_manager)?,
+			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
 		let material_prepasses = match &self.material_prepasses {
-			Some(prepasses) => Some((prepasses, prepasses.pipelines.resolve(pipeline_manager)?)),
+			Some(prepasses) => Some((prepasses, prepasses.pipelines(pipeline_manager)?)),
 			// Without prepasses, the opaque uber shader writes the background's zeros, so the frame waits for it as it
 			// waits for pixel mapping.
 			None if render_info.opaque_evaluations.is_empty() => return None,
@@ -1030,19 +1030,14 @@ impl VisibilityRenderPass {
 		)?;
 		let fitted_suns = receiver_fit.len() as u32;
 		let fits_receivers = fitted_suns > 0;
-		let [light_cluster_pipeline] = self.light_clusters.pipelines.resolve(pipeline_manager)?;
-		let [min_depth_pyramid_pipeline] = self.min_depth_pyramid.pipelines.resolve(pipeline_manager)?;
+		let [light_cluster_pipeline] = self.light_clusters.pipelines(pipeline_manager)?;
+		let [min_depth_pyramid_pipeline] = self.min_depth_pyramid.pipelines(pipeline_manager)?;
 		let max_depth_pyramid = self.occlusion.prepare(pipeline_manager)?;
-		let [sun_visibility_pipeline] = self.sun_visibility.resolve_pipelines.resolve(pipeline_manager)?;
+		let sun_visibility_pipeline = self.sun_visibility.resolve_pipeline(pipeline_manager)?;
 		// A disabled pass neither records nor holds the frame back while its pipelines compile.
-		let contact_shadow_pipeline = Pipelines::optional(
-			self.sun_visibility
-				.trace_pipelines
-				.as_ref()
-				.filter(|_| contact_shadow_settings.enabled),
-			pipeline_manager,
-		)?
-		.map(|[pipeline]| pipeline);
+		let contact_shadow_pipeline = self
+			.sun_visibility
+			.contact_shadow_pipeline(pipeline_manager, contact_shadow_settings.enabled)?;
 		// Only the selected technique's passes run, and the denoise only with one of them.
 		let gtao = self.gtao.as_ref().zip(match ambient_occlusion {
 			Some(AmbientOcclusion::Gtao(settings)) => Some(settings),
@@ -1056,22 +1051,20 @@ impl VisibilityRenderPass {
 			.ambient_occlusion_denoise
 			.as_ref()
 			.filter(|_| gtao.is_some() || cortao.is_some());
-		let gtao_pipelines = Pipelines::optional(gtao.map(|(gtao, _)| &gtao.pipelines), pipeline_manager)?;
-		let cortao_pipelines = Pipelines::optional(cortao.map(|(cortao, _)| &cortao.pipelines), pipeline_manager)?;
+		let gtao_pipelines = optional_pipelines(gtao, |(gtao, _)| gtao.pipelines(pipeline_manager))?;
+		let cortao_pipelines = optional_pipelines(cortao, |(cortao, _)| cortao.pipelines(pipeline_manager))?;
 		let ambient_occlusion_denoise_pipelines =
-			Pipelines::optional(ambient_occlusion_denoise.map(|denoise| &denoise.pipelines), pipeline_manager)?;
-		let subsurface_pipelines = Pipelines::optional(
-			self.subsurface.as_ref().map(|subsurface| &subsurface.pipelines),
-			pipeline_manager,
-		)?;
+			optional_pipelines(ambient_occlusion_denoise, |denoise| denoise.pipelines(pipeline_manager))?;
+		let subsurface_pipelines =
+			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
 		// Velocity runs only while an enabled pass reads it, so only then does its pipeline hold the frame back.
-		let velocity_pipelines = Pipelines::optional(
-			Some(&self.velocity.pipelines).filter(|_| self.velocity.is_read(sink)),
-			pipeline_manager,
-		)?;
+		let velocity_pipelines =
+			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.is_read(sink)), |velocity| {
+				velocity.pipelines(pipeline_manager)
+			})?;
 		let lit_by_ssgi = indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace);
 		let ssgi = self.ssgi.as_ref().filter(|_| lit_by_ssgi);
-		let ssgi_pipelines = Pipelines::optional(ssgi.map(|ssgi| &ssgi.pipelines), pipeline_manager)?;
+		let ssgi_pipelines = optional_pipelines(ssgi, |ssgi| ssgi.pipelines(pipeline_manager))?;
 		let light_clusters = self.light_clusters.prepare(frame, sink, light_cluster_pipeline);
 		let min_depth_pyramid = self
 			.min_depth_pyramid

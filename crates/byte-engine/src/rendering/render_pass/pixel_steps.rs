@@ -80,16 +80,16 @@ impl<F: RenderFeature> InstalledFeature for InstalledStep<F> {
 	}
 
 	fn update(&mut self) {
-		self.0.feature.update();
+		self.0.update_feature();
 	}
 
 	fn needs_frame(&mut self) -> bool {
 		// A step only transforms its input, so the feature answers for it.
-		self.0.feature.needs_frame()
+		self.0.feature_needs_frame()
 	}
 
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any {
-		&mut self.0.feature
+		self.0.feature_any()
 	}
 }
 

@@ -3,7 +3,7 @@
 //! A particle system is a `.particles` asset: a list of data modules that baking turns into a simulation kernel and
 //! a draw pipeline. Particles live and move entirely on the GPU: the CPU only says how many to spawn and where, and
 //! the GPU sizes its own simulation and draw with indirect commands. Install the runtime with
-//! `crate::application::graphics::setup_particles`, then create a [`ParticleEmitter`] with a
+//! `crate::application::graphics::GraphicsApplication::setup_particles`, then create a [`ParticleEmitter`] with a
 //! [`crate::space::Transform`] through the world.
 
 mod emitter;

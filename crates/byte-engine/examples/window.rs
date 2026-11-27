@@ -13,7 +13,7 @@ fn main() {
 		],
 	);
 
-	byte_engine::application::graphics::setup_default_window(&mut app);
+	app.setup_default_window();
 
 	app.do_loop();
 }

@@ -56,6 +56,6 @@ pub(super) fn apply(command: UiCommand, runtime: &mut Runtime, tree: &mut Retain
 					.is_some()
 			});
 		}
-		UiCommand::RemoveAnimation(id) => _ = runtime.animations.remove(id),
+		UiCommand::RemoveAnimation(id) => runtime.remove_animation(id),
 	}
 }

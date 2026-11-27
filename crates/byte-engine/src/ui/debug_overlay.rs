@@ -26,7 +26,7 @@ const FONT_SIZE: f32 = 14.0;
 /// The `DebugOverlaySource` struct keeps the newest transform of the entity the debug overlay watches.
 ///
 /// It is the feature every sink's [`DebugOverlayRenderPass`] reads, so each window shows the same value while the
-/// route is drained once. `crate::application::graphics::setup_debug_overlay_render_pass` registers one.
+/// route is drained once. `crate::application::graphics::GraphicsApplication::setup_debug_overlay_render_pass` registers one.
 pub(crate) struct DebugOverlaySource {
 	handle: Handle,
 	listener: DefaultListener<TransformationUpdate>,
@@ -60,7 +60,7 @@ impl DebugOverlaySource {
 
 /// The `DebugOverlayRenderPass` struct puts a watched entity's transform on top of one sink's image.
 ///
-/// Register it through `crate::application::graphics::setup_debug_overlay_render_pass`. It owns a small UI
+/// Register it through `crate::application::graphics::GraphicsApplication::setup_debug_overlay_render_pass`. It owns a small UI
 /// [`Engine`] and draws it with a [`UiRenderPass`], so the text composites over everything registered before it.
 pub(crate) struct DebugOverlayRenderPass {
 	/// The source revision this sink last laid out.

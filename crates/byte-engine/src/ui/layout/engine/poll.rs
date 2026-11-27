@@ -1,10 +1,7 @@
 //! The engine state lent to every task poll, and the loop that polls the woken tasks with it.
 
 use std::{
-	sync::{
-		atomic::Ordering,
-		mpsc::{Receiver, Sender},
-	},
+	sync::mpsc::{Receiver, Sender},
 	task::ContextBuilder,
 	time::Instant,
 };
@@ -109,44 +106,20 @@ impl<C: 'static> UiPoll<C> {
 /// see [`UiPoll`]. After the poll, the task keeps only the waits that poll registered, which cancels the waits of
 /// futures it dropped or stopped polling.
 pub(super) fn poll_ready_tasks<C: 'static>(core: &mut UiPoll<C>) {
-	loop {
-		let runtime = &mut core.runtime;
-		let Some(id) = runtime.wakes.ready.lock().pop_front() else {
-			return;
-		};
-		runtime.polls += 1;
-		let poll = runtime.polls;
-		// Generational handles reject wakes left by removed tasks.
-		let Some(task) = runtime.tasks.get_mut(id) else { continue };
-		let Some(mut future) = task.future.take() else { continue };
-		let waker = task
-			.waker
-			.as_ref()
-			.expect("A running UI task has no waker. The task was not started by its runtime.");
-		// Acquire preceding wakes, then clear before polling so a new wake schedules another poll.
-		waker.queued.swap(false, Ordering::AcqRel);
-		let waker = Waker::from(Arc::clone(waker));
-
+	while let Some(ReadyTask {
+		id,
+		poll,
+		mut future,
+		waker,
+	}) = core.runtime.take_ready()
+	{
 		core.current = Some((id, poll));
 		let result = {
 			let mut cx = ContextBuilder::from_waker(&waker).ext(&mut *core).build();
 			future.as_mut().poll(&mut cx)
 		};
 		core.current = None;
-
-		let runtime = &mut core.runtime;
-		match result {
-			Poll::Ready(()) => {
-				drop(future);
-				runtime.recycle(id);
-			}
-			Poll::Pending => {
-				if let Some(task) = runtime.tasks.get_mut(id) {
-					task.keep_waits_from(poll);
-					task.future = Some(future);
-				}
-			}
-		}
+		core.runtime.end_poll(id, poll, future, result);
 		core.apply_commands();
 	}
 }

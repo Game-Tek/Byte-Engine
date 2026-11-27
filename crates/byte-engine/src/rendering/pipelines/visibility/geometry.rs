@@ -164,6 +164,13 @@ pub(crate) struct GeometryRanges {
 }
 
 impl GeometryRanges {
+	/// Takes `length` contiguous vertices, or returns `None` when the vertex capacity can't hold them.
+	pub(crate) fn take_vertices(&mut self, length: u32) -> Option<Range<u32>> {
+		self.vertices
+			.take(length as usize, 1)
+			.map(|range| range.start as u32..range.end as u32)
+	}
+
 	/// Starts with every stream of `capacity` free.
 	pub(crate) fn new(capacity: GeometryCapacity) -> Self {
 		let stream = |length: u32| RangeAllocator::new(length as usize, 1);
@@ -240,12 +247,7 @@ impl GeometryRanges {
 
 /// Takes `length` vertices from `ranges`, logging the error for `element` when the vertex capacity can't hold them.
 pub(crate) fn allocate_vertices(ranges: &Mutex<GeometryRanges>, length: u32, element: &str) -> Option<Range<u32>> {
-	let range = ranges
-		.lock()
-		.unwrap_or_else(|error| error.into_inner())
-		.vertices
-		.take(length as usize, 1)
-		.map(|range| range.start as u32..range.end as u32);
+	let range = ranges.lock().unwrap_or_else(|error| error.into_inner()).take_vertices(length);
 	if range.is_none() {
 		log::error!(
 			"Visibility vertex buffer capacity exceeded. The most likely cause is that the resident meshes and posed skinned instances need more vertices than the geometry capacity holds, with {length} more for {element}; raise it with render.geometry.vertex-capacity."

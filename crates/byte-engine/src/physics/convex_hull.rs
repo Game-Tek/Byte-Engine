@@ -44,7 +44,7 @@ impl ConvexHull {
 	/// Returns the corners of the hull. Each is one of the points the hull was built from, and none lies inside the
 	/// hull or within a face or an edge of it.
 	pub fn vertices(&self) -> &[Point<LocalSpace>] {
-		&self.corners.points
+		self.corners.points()
 	}
 
 	/// Returns the triangles that cover the hull's surface, as indices into [`ConvexHull::vertices`].
@@ -90,7 +90,7 @@ impl ConvexHull {
 
 	/// Returns the corners of the hull's core, which [`ConvexHull::core_support`] picks from.
 	pub(crate) fn core_vertices(&self) -> &[Point<LocalSpace>] {
-		&self.core.points
+		self.core.points()
 	}
 
 	/// Returns the center of mass of the hull as a solid of even density.
@@ -126,6 +126,11 @@ struct Corners {
 }
 
 impl Corners {
+	/// Returns the corners in the order the fours lay them out.
+	fn points(&self) -> &[Point<LocalSpace>] {
+		&self.points
+	}
+
 	/// Keeps `points`, of which there has to be at least one.
 	fn new(points: Vec<Point<LocalSpace>>) -> Self {
 		let fours = points
@@ -340,7 +345,7 @@ fn surface(points: &[Point<LocalSpace>]) -> Option<(Vec<Point<LocalSpace>>, Vec<
 	let triangles = faces
 		.iter()
 		.map(|face| {
-			face.corners.map(|corner| {
+			face.corners().map(|corner| {
 				let slot = &mut slots[corner as usize];
 				if *slot == REMOVED {
 					*slot = vertices.len() as u32;
@@ -559,6 +564,11 @@ pub(super) struct Face {
 }
 
 impl Face {
+	/// Returns the points at the triangle's corners, counterclockwise when seen from outside the hull.
+	pub(super) fn corners(&self) -> [u32; 3] {
+		self.corners
+	}
+
 	/// Makes the face with these `corners`, which are at these `positions` on the grid.
 	pub(super) fn new(corners: [u32; 3], [a, b, c]: [GridPoint; 3]) -> Self {
 		let normal = cross(offset(a, b), offset(a, c));

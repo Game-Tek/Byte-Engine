@@ -10,7 +10,7 @@
 
 use utils::Extent;
 
-use crate::application::graphics::{GraphicsApplication, setup_pbr_visibility_shading_render_pipeline};
+use crate::application::graphics::GraphicsApplication;
 use crate::constants::up;
 use crate::core::Creator as _;
 use crate::core::channel::{Channel as _, DefaultChannel};
@@ -254,7 +254,7 @@ impl Stage {
 	/// since the pipeline loads on it.
 	pub(crate) fn install(app: &mut GraphicsApplication) -> Self {
 		let scene = app.create_scene("editor preview");
-		setup_pbr_visibility_shading_render_pipeline(app, scene);
+		app.setup_pbr_visibility_shading_render_pipeline(scene);
 		let scope = app.scene_messages(scene).clone();
 		let sun = DirectionalLight::new(LightColor::kelvin(6000.0), PhotometricIntensity::illuminance(SUN_ILLUMINANCE))
 			.expect("The preview's sun is a valid light.");

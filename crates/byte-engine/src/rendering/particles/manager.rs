@@ -32,7 +32,7 @@ const LONGEST_STEP: f32 = 0.1;
 /// system once, turns emitters into spawn requests, and records the GPU simulation and draw for every camera.
 ///
 /// Register it after the scene pipeline whose `main` color and `depth` it draws into, through
-/// `crate::application::graphics::setup_particles`. Emitters arrive as [`ParticleEmitter`] creations on the world
+/// `crate::application::graphics::GraphicsApplication::setup_particles`. Emitters arrive as [`ParticleEmitter`] creations on the world
 /// it was built from.
 pub struct ParticleManager {
 	systems_loader: LoaderClient<ParticleSystemLoader>,

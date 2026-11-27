@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::core::handle::Handle;
 use crate::editor::fly::Fly;
+use crate::editor::preview::Stage;
 use crate::inspector::Spawned;
 use crate::math::{Point, Scale, Vector, orientation_from_direction};
 use crate::space::Transform;
@@ -51,6 +52,49 @@ pub(crate) struct Gym {
 }
 
 impl Gym {
+	/// Where the gym's camera stands, which the stage shows its slot from.
+	pub(crate) fn camera(&self) -> Transform {
+		self.fly.transform()
+	}
+
+	/// Moves the gym's camera to `view` and returns where it stands.
+	pub(crate) fn fly_to(&mut self, view: &Transform) -> Transform {
+		self.fly = Fly::from_transform(view);
+		self.fly.transform()
+	}
+
+	/// Flies the gym's camera by this frame's `thrust` and `turned` at `speed` for `dt` seconds. Returns where it
+	/// stands when it moved, and `None` when it stayed where it was.
+	pub(crate) fn fly(&mut self, thrust: [f32; 3], turned: [f32; 2], speed: f32, dt: f32) -> Option<Transform> {
+		if thrust == [0.0; 3] && turned == [0.0; 2] && !self.fly.moving() {
+			return None;
+		}
+		self.fly.turn(turned);
+		Some(self.fly.step(thrust, speed, dt))
+	}
+
+	/// Asks `stage` which entity the gym's picture shows at `pixel`, from its top-left pixel, and waits for the answer;
+	/// see [`Self::answer_pick`].
+	pub(crate) fn ask_pick(&mut self, stage: &Stage, pixel: [u32; 2]) {
+		self.picking = Some(stage.ask(self.slot, pixel));
+	}
+
+	/// Takes the answer to the screen query `query`: what `entity` places becomes the pick, or nothing on empty
+	/// space. Returns whether the gym was waiting for that query, so the caller redraws the pick.
+	pub(crate) fn answer_pick(&mut self, query: Handle, entity: Option<Handle>) -> bool {
+		if self.picking != Some(query) {
+			return false;
+		}
+		self.picking = None;
+		self.picked = entity.and_then(|entity| self.pick(entity));
+		true
+	}
+
+	/// The name of what the designer picked, which the panel shows.
+	pub(crate) fn picked_name(&self) -> Option<String> {
+		self.picked.as_ref().map(|pick| pick.name.clone())
+	}
+
 	/// The gym's file name, which the panel's caption shows.
 	pub(crate) fn file(&self) -> &str {
 		self.id.rsplit('/').next().unwrap_or(&self.id)

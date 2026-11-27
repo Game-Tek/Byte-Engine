@@ -6,7 +6,7 @@ use crate::rendering::loading::{LoadError, LoadPipeline, LoaderLane};
 /// The `ParticleSystemLoader` struct reads baked particle systems on the loading thread, so the render thread never
 /// waits for a `.particles` asset to bake or load.
 ///
-/// `crate::application::graphics::setup_particles` spawns it; the [`super::ParticleManager`] requests systems by ID
+/// `crate::application::graphics::GraphicsApplication::setup_particles` spawns it; the [`super::ParticleManager`] requests systems by ID
 /// through its client.
 pub(crate) struct ParticleSystemLoader {
 	pub(crate) resources: EntityHandle<resource_management::ResourceManager>,

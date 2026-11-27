@@ -44,6 +44,18 @@ impl ShaderMesh {
 		}
 	}
 
+	/// Returns the matrix that places the instance in the world.
+	pub(crate) fn model(&self) -> Mat4x3f {
+		self.model
+	}
+
+	/// Places the instance with `model`. Returns whether that moved it, so the caller rebuilds only what moved.
+	pub(crate) fn place(&mut self, model: Mat4x3f) -> bool {
+		let moved = self.model != model;
+		self.model = model;
+		moved
+	}
+
 	pub(crate) fn material_index(&self) -> u32 {
 		self.material & MESH_MATERIAL_MASK
 	}

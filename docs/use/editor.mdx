@@ -8,8 +8,8 @@ Use the editor when you want to arrange a level while you play it. It draws over
 keeps running and rendering under it, and every change you make reaches the game at once.
 
 The editor picks what you click with a screen scene query, so it needs the visibility pipeline, which you install with
-`setup_pbr_visibility_shading_render_pipeline`. It reads your keys through the default input, which you install with
-`setup_default_input`.
+`GraphicsApplication::setup_pbr_visibility_shading_render_pipeline`. It reads your keys through the default input, which you install with
+`GraphicsApplication::setup_default_input`.
 
 ## Install the editor
 
@@ -17,7 +17,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    else, your own UI included.
 
 2. Call `install` before the first window opens, with the window's size and the fonts and icons the editor draws with, and
-   before `launch_deferred_tasks_thread`. Render passes register before the first window, and the editor installs the
+   before `GraphicsApplication::launch_deferred_tasks_thread`. Render passes register before the first window, and the editor installs the
    pipeline its previews draw with, which the loading thread must start with. Pass an empty font list to draw the
    editor with a system font, and an empty icon list to keep the editor's own icons:
 

@@ -38,6 +38,14 @@ pub(super) struct VisibilityPass {
 }
 
 impl VisibilityPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 2]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Records the work ranges of one phase into the visibility buffers: the solid, masked, and both double-sided
 	/// ranges for the opaque phase, or the transparent range.
 	///

@@ -21,7 +21,7 @@ fn eliminate_identity_nodes(nodes: &mut Nodes, output: &mut AudioNodeId) {
 	while let Some((removed, replacement)) = nodes.iter().enumerate().find_map(|(index, node)| {
 		let replacement = match &**node {
 			AudioNode::RoundRobin(node) if node.inputs.len() == 1 => node.inputs[0],
-			AudioNode::Random(node) if node.inputs.len() == 1 => node.inputs[0],
+			AudioNode::Random(node) if let Some(input) = node.sole_input() => input,
 			AudioNode::Loop { input }
 				if nodes
 					.get(input.0)

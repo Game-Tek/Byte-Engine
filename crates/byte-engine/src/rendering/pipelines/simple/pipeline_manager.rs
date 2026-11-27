@@ -7,7 +7,7 @@
 //! Keep this orchestration layer when adapting the example, but replace the
 //! loader and store with the future renderer's formats and resident tables.
 //! Application task and staging setup lives in
-//! `crate::application::graphics::setup_simple_render_pipeline`.
+//! `crate::application::graphics::GraphicsApplication::setup_simple_render_pipeline`.
 
 /// The `PipelineManager` struct coordinates Simple scene state with shared loading and renderer-owned storage.
 ///

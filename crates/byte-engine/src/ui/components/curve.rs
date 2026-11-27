@@ -269,6 +269,21 @@ impl FlattenedCurve {
 	/// Layout distance a flattened curve may stray from its true shape for hit testing.
 	const TOLERANCE: f32 = 0.25;
 
+	/// Returns the curve's flattened points placed at `origin`, flattening `segments` again first when the element's
+	/// `revision` or `scale` changed since the last flatten.
+	pub(crate) fn locations(
+		&mut self,
+		revision: u64,
+		segments: &[CurveSegment],
+		scale: [f32; 2],
+		origin: (f32, f32),
+	) -> impl Iterator<Item = crate::ui::Location> + '_ {
+		self.update(revision, segments, scale);
+		self.points
+			.iter()
+			.map(move |point| crate::ui::Location::new(origin.0 + point.x, origin.1 + point.y))
+	}
+
 	/// Flattens `segments` again only when the element's `revision` or its effective `scale` changed.
 	///
 	/// The revision advances on every edit of the element, so any segment change is caught without comparing them.

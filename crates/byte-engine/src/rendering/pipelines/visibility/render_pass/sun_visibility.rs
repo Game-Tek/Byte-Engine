@@ -20,6 +20,7 @@ use utils::Extent;
 
 use super::super::layout::MAX_DIRECTIONAL_SHADOW_COUNT;
 use super::super::shadow_selection::SunShadow;
+use super::VirtualShadowMaps;
 use super::min_depth_pyramid::screen_view_data;
 use super::shadows::ShadowMaps;
 use super::{ComputeStage, Pipelines};
@@ -164,12 +165,34 @@ pub(super) struct SunVisibilityPass {
 	pub(super) directional_shadows_descriptor_set: ghi::DescriptorSetHandle,
 	virtual_shadows: bool,
 	/// The contact-shadow trace pipeline, absent when contact shadows are left out.
-	pub(super) trace_pipelines: Option<Pipelines<1>>,
-	pub(super) resolve_pipelines: Pipelines<1>,
+	trace_pipelines: Option<Pipelines<1>>,
+	resolve_pipelines: Pipelines<1>,
 	parameters: ghi::BufferHandle<SunVisibilityShaderParameters>,
 }
 
 impl SunVisibilityPass {
+	/// Returns the compiled sun visibility resolve pipeline, or `None` while it is still compiling.
+	pub(super) fn resolve_pipeline(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<ghi::PipelineHandle> {
+		let [pipeline] = self.resolve_pipelines.resolve(pipeline_manager)?;
+		Some(pipeline)
+	}
+
+	/// Returns the contact shadow trace pipeline: `Some(None)` when contact shadows are off or were not built, and
+	/// `None` while it is still compiling, which holds the frame back. A disabled pass neither records nor waits.
+	pub(super) fn contact_shadow_pipeline(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		enabled: bool,
+	) -> Option<Option<ghi::PipelineHandle>> {
+		super::optional_pipelines(self.trace_pipelines.as_ref().filter(|_| enabled), |pipelines| {
+			pipelines.resolve(pipeline_manager)
+		})
+		.map(|pipeline| pipeline.map(|[pipeline]| pipeline))
+	}
+
 	/// Wires the depth images, the shadow maps, and the targets, and requests the trace and resolve pipelines.
 	///
 	/// `base_descriptor_set` is the sink's base visibility set, whose views the resolve reads the cascades from. The trace
@@ -184,6 +207,7 @@ impl SunVisibilityPass {
 		primitive_index: ghi::BaseImageHandle,
 		instance_index: ghi::BaseImageHandle,
 		shadow_maps: &ShadowMaps,
+		virtual_shadow_maps: &VirtualShadowMaps,
 		targets: SunVisibilityTargets,
 		contact_shadows: bool,
 	) -> Self {
@@ -248,11 +272,11 @@ impl SunVisibilityPass {
 			resolve_descriptor_sets: [
 				base_descriptor_set,
 				resolve_descriptor_set,
-				shadow_maps.virtual_maps.sampling_descriptor_set,
+				virtual_shadow_maps.sampling_descriptor_set,
 				directional_shadows_descriptor_set,
 			],
 			directional_shadows_descriptor_set,
-			virtual_shadows: shadow_maps.virtual_maps.enabled(),
+			virtual_shadows: virtual_shadow_maps.enabled(),
 			trace_pipelines: contact_shadows.then(|| Pipelines::request(pipeline_manager, CONTACT_SHADOW_PIPELINES)),
 			resolve_pipelines: Pipelines::request(pipeline_manager, ["sun-visibility"]),
 			parameters,

@@ -9,7 +9,7 @@ entity's position, orientation, and scale in the window's top-left corner and up
 
 ## Show the transform
 
-Pass the entity's handle to `setup_debug_overlay_render_pass`. Register the overlay after every other render pass,
+Pass the entity's handle to `GraphicsApplication::setup_debug_overlay_render_pass`. Register the overlay after every other render pass,
 so color grading and film grain leave the text unchanged:
 
 ```rust
@@ -19,7 +19,7 @@ let camera_handle: Handle = app
     .with(Transform::from_position(Point::new(-10.0, 2.0, 0.0)))
     .into();
 
-setup_debug_overlay_render_pass(app, camera_handle);
+app.setup_debug_overlay_render_pass(camera_handle);
 
 let mut window = Window::new("Viewer", Extent::rectangle(1024, 1024));
 window.attach(camera_handle);
@@ -41,4 +41,4 @@ The overlay is the `debug-overlay` render pass. Set `render.pass.debug-overlay` 
 
 ## API reference
 
-- [`setup_debug_overlay_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_debug_overlay_render_pass)
+- [`GraphicsApplication::setup_debug_overlay_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_debug_overlay_render_pass)

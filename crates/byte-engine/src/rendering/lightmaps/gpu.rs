@@ -34,7 +34,7 @@ use super::scene::LevelScene;
 use super::texels::{LightmapTexel, NO_LIGHTMAP_TEXEL, TexelRaster, TexelSurface};
 use crate::core::EntityHandle;
 use crate::core::handle::Handle;
-use crate::rendering::loading::{Event, LoadError, LoadPipeline, Loader, LoaderLane, spawn};
+use crate::rendering::loading::{Event, LoadError, LoadPipeline, Loader, LoaderLane};
 use crate::rendering::pipeline_compilation::{PipelineManager, PipelineState};
 use crate::rendering::pipelines::visibility::{
 	acceleration_structures::{SceneAccelerationStructures, TracedPrimitive},
@@ -156,8 +156,7 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 	let geometry = GeometryBuffers::import(&handles, &mut render, &mut loader);
 	// The loading lanes and the pipeline servers read through the same manager.
 	let shader_resources = resources.clone();
-	let (mut client, lanes) = spawn(
-		&loader,
+	let (mut client, lanes) = loader.spawn(
 		BakeLoad {
 			resources,
 			geometry: Mutex::new(geometry),

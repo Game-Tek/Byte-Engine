@@ -153,7 +153,7 @@ const MEASURE_CACHE_BYTES: usize = 512 * 1024;
 /// The `Fonts` type names the fonts a UI draws text with, as pairs of a name and a font file.
 ///
 /// Pass the same list to [`crate::ui::Engine::with_fonts`] and to
-/// `crate::application::graphics::setup_ui_render_pass`, so layout and drawing agree. The first font is the
+/// `crate::application::graphics::GraphicsApplication::setup_ui_render_pass`, so layout and drawing agree. The first font is the
 /// default; text picks another by name with [`crate::ui::Properties::font`]. Name each font by its asset ID, such as
 /// `"Inter-SemiBold.ttf"`, and read its file with [`load_font`]. An empty list draws every text with a system font.
 // Shared, not owned: every `TextSystem` of the application reads the same font files; see `LoadedFont::data`.
@@ -252,7 +252,7 @@ impl TextSystem {
 		if !self.reported_names.contains(&name) {
 			self.reported_names.push(name);
 			log::warn!(
-				"UI font '{name}' isn't loaded, so its text uses the default font. The most likely cause is a font missing from the list given to `Engine::with_fonts` and `setup_ui_render_pass`. Add `(\"{name}\", load_font(..., \"{name}\"))` to that list."
+				"UI font '{name}' isn't loaded, so its text uses the default font. The most likely cause is a font missing from the list given to `Engine::with_fonts` and `GraphicsApplication::setup_ui_render_pass`. Add `(\"{name}\", load_font(..., \"{name}\"))` to that list."
 			);
 		}
 		0
@@ -865,7 +865,7 @@ fn open_font(preferred: Option<Arc<[u8]>>) -> Result<LoadedFont, String> {
 /// Reads the payload of the `Font` resource `id`, the font file the UI draws text with.
 ///
 /// Call it once at startup for each font, then name the results in the [`Fonts`] list you pass to
-/// [`crate::ui::Engine::with_fonts`] and to `crate::application::graphics::setup_ui_render_pass`, so layout and
+/// [`crate::ui::Engine::with_fonts`] and to `crate::application::graphics::GraphicsApplication::setup_ui_render_pass`, so layout and
 /// drawing use the same fonts. Cloning the
 /// result shares the bytes instead of copying them.
 pub async fn load_font(resource_manager: &resource_management::ResourceManager, id: &str) -> Result<Arc<[u8]>, String> {

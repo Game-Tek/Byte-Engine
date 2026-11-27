@@ -10,7 +10,7 @@ When a `ResourceManager` has asset management installed, a missing or stale reso
 Change an asset, run the application, and let Byte Engine produce the resource
 when the application first requests it.
 
-Debug applications set this up through `setup_default_resource_and_asset_management`.
+Debug applications set this up through `GraphicsApplication::setup_default_resource_and_asset_management`.
 To set it up yourself, create the manager with `ResourceManager::hosted`, then install the sources and the handlers:
 
 ```rust

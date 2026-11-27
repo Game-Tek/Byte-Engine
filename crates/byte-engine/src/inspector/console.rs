@@ -248,7 +248,7 @@ fn run(
 				}
 				None => {}
 			},
-			Event::Resize(..) => console.revision += 1,
+			Event::Resize(..) => console.redraw(),
 			_ => {}
 		}
 	}
@@ -379,6 +379,11 @@ struct Candidate {
 }
 
 impl Console {
+	/// Marks the screen changed, as after the terminal resized, so the next frame draws it again.
+	fn redraw(&mut self) {
+		self.revision += 1;
+	}
+
 	/// Applies one key press to the command line, the history, or the log pane, and returns what the loop must do.
 	fn handle(&mut self, key: KeyEvent) -> Option<Action> {
 		self.revision += 1;

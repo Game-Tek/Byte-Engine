@@ -31,7 +31,7 @@ pub(crate) const SHADOW_EXPOSURE_THRESHOLD_LUX: f32 = 0.125;
 
 /// The `ShadowBudget` struct holds the shadow-map memory every light shares and what one light of each kind costs.
 ///
-/// Build it from the pipeline settings with [`Self::new`] and pass it to [`select_shadow_lights`] and [`retain_layout`]
+/// Build it from the pipeline settings with [`Self::new`] and pass it to [`ShadowLightSelection::select`] and [`retain_layout`]
 /// every frame. Costs count shadow-map texels only: each sun's depth pyramids, a thirty-second of its cascades, and the
 /// padding a driver may add are not counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,7 @@ pub(crate) fn size_class_for_span(span: f32, previous: Option<usize>) -> usize {
 ///
 /// Images keep the maps they already hold while those and this frame's `needed` maps fit the budget together, so a
 /// light leaving view does not reallocate an image. When they do not fit, every image shrinks to what this frame
-/// needs, which [`select_shadow_lights`] keeps within the budget. Memory therefore moves to another kind of light only
+/// needs, which [`ShadowLightSelection::select`] keeps within the budget. Memory therefore moves to another kind of light only
 /// when that kind needs it.
 pub(crate) fn retain_layout(previous: ShadowLayout, needed: ShadowLayout, budget: &ShadowBudget) -> ShadowLayout {
 	let classes = |previous: [usize; LOCAL_SHADOW_SIZE_CLASS_COUNT], needed: [usize; LOCAL_SHADOW_SIZE_CLASS_COUNT]| {
@@ -209,7 +209,7 @@ pub(crate) enum LocalShadowKind {
 }
 
 /// The `ShadowSlot` struct is where one local light's map lived last frame. Pass last frame's slots, from
-/// [`ShadowLightSelection::slots`], to [`select_shadow_lights`], which keeps each light in its size class until its
+/// [`ShadowLightSelection::slots`], to [`ShadowLightSelection::select`], which keeps each light in its size class until its
 /// span falls well below it, and at its layer while it stays in that class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShadowSlot {
@@ -268,7 +268,7 @@ impl ShadowLightSelection<'_> {
 		layout
 	}
 
-	/// Returns each shadowed local light's slot, for the next frame's [`select_shadow_lights`].
+	/// Returns each shadowed local light's slot, for the next frame's [`ShadowLightSelection::select`].
 	pub(crate) fn slots(&self) -> ShadowSlots {
 		let mut slots: ShadowSlots = self
 			.cones
@@ -434,9 +434,9 @@ pub(crate) fn make_cone_shadow_view(
 	exposure_scale: f32,
 	intensity_scale_candela: f32,
 ) -> View {
-	let (near, far) = resolve_shadow_range(&light.emission, exposure_scale, intensity_scale_candela);
+	let (near, far) = resolve_shadow_range(light.emission(), exposure_scale, intensity_scale_candela);
 	View::new_perspective(
-		(light.outer_angle * 2.0).to_degrees(),
+		(light.outer_angle() * 2.0).to_degrees(),
 		1.0,
 		near,
 		far,
@@ -516,8 +516,8 @@ pub(crate) fn cone_shadow_importance(
 	intensity_scale_candela: f32,
 	sink: &SinkProjection,
 ) -> Option<ShadowCoverage> {
-	let (_, far) = resolve_shadow_range(&light.emission, SHADOW_DEFAULT_EXPOSURE_SCALE, intensity_scale_candela);
-	let cosine = light.outer_angle.cos();
+	let (_, far) = resolve_shadow_range(light.emission(), SHADOW_DEFAULT_EXPOSURE_SCALE, intensity_scale_candela);
+	let cosine = light.outer_angle().cos();
 	let enclosing_radius = far / (2.0 * cosine * cosine);
 	let bounds = math::Sphere::new(
 		transform.position() + math::direction_from_orientation(transform.orientation()) * enclosing_radius,
@@ -661,102 +661,6 @@ impl<'a> SinkRanking<'a> {
 	}
 }
 
-/// Selects the shadow-casting lights for this frame from the light prefix uploaded to material evaluation.
-///
-/// The first directional light claims its cascades first. Cone and point lights then share one sink-fair ranking, and
-/// the other directional lights, in scene order, take the memory that remains. `intensity_scale_candela` returns the
-/// calibrated IES peak scale of the light at each index, or `1.0` for analytic lights.
-///
-/// Each cone and point light's map takes the size class its largest span over every sink needs, and costs the budget
-/// that class's bytes. `previous_slots` is last frame's [`ShadowLightSelection::slots`], which keeps a shrinking light in
-/// its class until its span falls well below it, and each light at its layer while it stays in its class.
-pub(crate) fn select_shadow_lights<'a>(
-	lights: impl Iterator<Item = (&'a Lights, &'a Transform)>,
-	sinks: &[Sink],
-	budget: &ShadowBudget,
-	intensity_scale_candela: impl Fn(usize) -> f32,
-	previous_slots: &[ShadowSlot],
-) -> ShadowLightSelection<'a> {
-	let mut selection = ShadowLightSelection {
-		virtual_suns: budget.virtual_suns,
-		..ShadowLightSelection::default()
-	};
-	if sinks.is_empty() {
-		return selection;
-	}
-	// Four sinks stay inline, matching the recorded-sink list of the pipeline manager.
-	let mut rankings = sinks
-		.iter()
-		.map(|_| SinkRanking::default())
-		.collect::<SmallVec<[SinkRanking<'a>; 4]>>();
-	// What ranking reads from each sink depends only on the sink, so the first candidate a sink ranks takes it for all.
-	let mut projections = sinks.iter().map(|_| None).collect::<SmallVec<[Option<SinkProjection>; 4]>>();
-	let mut suns = SmallVec::<[SunShadow; MAX_DIRECTIONAL_SHADOW_COUNT]>::new();
-	let mut shadow_casters = 0;
-
-	for (index, (light, transform)) in lights.take(MAX_LIGHTS).enumerate() {
-		let scale = intensity_scale_candela(index);
-		let previous_size_class = previous_slots
-			.binary_search_by_key(&index, |slot| slot.index)
-			.ok()
-			.map(|position| previous_slots[position].size_class);
-		let candidate = |light, span, importance| Candidate {
-			index,
-			light,
-			transform,
-			size_class: size_class_for_span(span, previous_size_class),
-			importance,
-		};
-		let ranked = match light {
-			Lights::Direction(light) => {
-				shadow_casters += 1;
-				if suns.len() < budget.suns {
-					suns.push(SunShadow {
-						index,
-						direction: math::direction_from_orientation(transform.orientation()),
-						angular_radius_tangent: light.angular_radius.value().tan(),
-					});
-				}
-				false
-			}
-			Lights::Cone(light) if has_brightness(&light.emission, scale) && light.supports_shadow_mapping() => rank(
-				&mut rankings,
-				sinks,
-				&mut projections,
-				|span, importance| candidate(LocalLight::Cone(light), span, importance),
-				|sink| cone_shadow_importance(light, transform, scale, sink),
-			),
-			Lights::Point(light) if has_brightness(&light.emission, scale) => rank(
-				&mut rankings,
-				sinks,
-				&mut projections,
-				|span, importance| candidate(LocalLight::Point(light), span, importance),
-				|sink| point_shadow_importance(light, transform, scale, sink),
-			),
-			_ => false,
-		};
-		shadow_casters += usize::from(ranked);
-	}
-
-	// The first sun claims its cascades before local lights, the others after them.
-	let mut remaining = budget.bytes;
-	let (primary, others) = suns.split_at(suns.len().min(1));
-	for sun in primary {
-		if claim(&mut remaining, budget.directional_bytes) {
-			selection.suns.push(*sun);
-		}
-	}
-	select_fair(&rankings, budget, &mut remaining, &mut selection);
-	for sun in others {
-		if claim(&mut remaining, budget.directional_bytes) {
-			selection.suns.push(*sun);
-		}
-	}
-	selection.unshadowed_count = shadow_casters - selection.suns.len() - selection.cones.len() - selection.points.len();
-	selection.index_assignments(previous_slots, budget);
-	selection
-}
-
 /// Ranks one candidate for every sink that sees it, and returns whether any sink does.
 ///
 /// `candidate` builds the candidate from its largest span over every sink, which sizes its map, and the most pixels it
@@ -788,65 +692,6 @@ fn rank<'a>(
 	true
 }
 
-/// Assigns local shadow maps in sink-priority rounds so no sink can starve another, while `remaining` bytes last.
-///
-/// Advancing all sinks together prevents a sink's changing coverage from displacing another sink's turn. A partial
-/// final round favors earlier sinks. A light that costs more than what remains, or whose kind has no map left, is
-/// passed over, so a cheaper light ranked below it can still use the memory.
-fn select_fair<'a>(
-	rankings: &[SinkRanking<'a>],
-	budget: &ShadowBudget,
-	remaining: &mut u64,
-	selection: &mut ShadowLightSelection<'a>,
-) {
-	for priority in 0..MAX_RANKED_CANDIDATES {
-		for ranking in rankings {
-			let Some((_, candidate)) = ranking.candidates.get(priority) else {
-				continue;
-			};
-			let Candidate {
-				index,
-				light,
-				transform,
-				size_class,
-				importance,
-			} = *candidate;
-			match light {
-				LocalLight::Cone(light) => {
-					if !holds_map(&selection.cones, index)
-						&& selection.cones.len() < MAX_CONE_SHADOW_COUNT
-						&& claim(remaining, budget.cone_bytes[size_class])
-					{
-						selection.cones.push(LocalShadow {
-							index,
-							light,
-							transform,
-							size_class,
-							layer: UNASSIGNED_LAYER,
-							importance,
-						});
-					}
-				}
-				LocalLight::Point(light) => {
-					if !holds_map(&selection.points, index)
-						&& selection.points.len() < MAX_POINT_SHADOW_COUNT
-						&& claim(remaining, budget.point_bytes[size_class])
-					{
-						selection.points.push(LocalShadow {
-							index,
-							light,
-							transform,
-							size_class,
-							layer: UNASSIGNED_LAYER,
-							importance,
-						});
-					}
-				}
-			}
-		}
-	}
-}
-
 /// Returns whether the scene light at `index` already holds one of `maps`.
 fn holds_map<L>(maps: &[LocalShadow<'_, L>], index: usize) -> bool {
 	maps.iter().any(|map| map.index == index)
@@ -859,6 +704,158 @@ fn claim(remaining: &mut u64, cost: u64) -> bool {
 		*remaining -= cost;
 	}
 	fits
+}
+
+impl<'a> ShadowLightSelection<'a> {
+	/// Selects the shadow-casting lights for this frame from the light prefix uploaded to material evaluation.
+	///
+	/// The first directional light claims its cascades first. Cone and point lights then share one sink-fair ranking, and
+	/// the other directional lights, in scene order, take the memory that remains. `intensity_scale_candela` returns the
+	/// calibrated IES peak scale of the light at each index, or `1.0` for analytic lights.
+	///
+	/// Each cone and point light's map takes the size class its largest span over every sink needs, and costs the budget
+	/// that class's bytes. `previous_slots` is last frame's [`ShadowLightSelection::slots`], which keeps a shrinking light in
+	/// its class until its span falls well below it, and each light at its layer while it stays in its class.
+	pub(crate) fn select(
+		lights: impl Iterator<Item = (&'a Lights, &'a Transform)>,
+		sinks: &[Sink],
+		budget: &ShadowBudget,
+		intensity_scale_candela: impl Fn(usize) -> f32,
+		previous_slots: &[ShadowSlot],
+	) -> Self {
+		let mut selection = ShadowLightSelection {
+			virtual_suns: budget.virtual_suns,
+			..ShadowLightSelection::default()
+		};
+		if sinks.is_empty() {
+			return selection;
+		}
+		// Four sinks stay inline, matching the recorded-sink list of the pipeline manager.
+		let mut rankings = sinks
+			.iter()
+			.map(|_| SinkRanking::default())
+			.collect::<SmallVec<[SinkRanking<'a>; 4]>>();
+		// What ranking reads from each sink depends only on the sink, so the first candidate a sink ranks takes it for all.
+		let mut projections = sinks.iter().map(|_| None).collect::<SmallVec<[Option<SinkProjection>; 4]>>();
+		let mut suns = SmallVec::<[SunShadow; MAX_DIRECTIONAL_SHADOW_COUNT]>::new();
+		let mut shadow_casters = 0;
+
+		for (index, (light, transform)) in lights.take(MAX_LIGHTS).enumerate() {
+			let scale = intensity_scale_candela(index);
+			let previous_size_class = previous_slots
+				.binary_search_by_key(&index, |slot| slot.index)
+				.ok()
+				.map(|position| previous_slots[position].size_class);
+			let candidate = |light, span, importance| Candidate {
+				index,
+				light,
+				transform,
+				size_class: size_class_for_span(span, previous_size_class),
+				importance,
+			};
+			let ranked = match light {
+				Lights::Direction(light) => {
+					shadow_casters += 1;
+					if suns.len() < budget.suns {
+						suns.push(SunShadow {
+							index,
+							direction: math::direction_from_orientation(transform.orientation()),
+							angular_radius_tangent: light.angular_radius_tangent(),
+						});
+					}
+					false
+				}
+				Lights::Cone(light) if has_brightness(light.emission(), scale) && light.supports_shadow_mapping() => rank(
+					&mut rankings,
+					sinks,
+					&mut projections,
+					|span, importance| candidate(LocalLight::Cone(light), span, importance),
+					|sink| cone_shadow_importance(light, transform, scale, sink),
+				),
+				Lights::Point(light) if has_brightness(&light.emission, scale) => rank(
+					&mut rankings,
+					sinks,
+					&mut projections,
+					|span, importance| candidate(LocalLight::Point(light), span, importance),
+					|sink| point_shadow_importance(light, transform, scale, sink),
+				),
+				_ => false,
+			};
+			shadow_casters += usize::from(ranked);
+		}
+
+		// The first sun claims its cascades before local lights, the others after them.
+		let mut remaining = budget.bytes;
+		let (primary, others) = suns.split_at(suns.len().min(1));
+		for sun in primary {
+			if claim(&mut remaining, budget.directional_bytes) {
+				selection.suns.push(*sun);
+			}
+		}
+		selection.select_fair(&rankings, budget, &mut remaining);
+		for sun in others {
+			if claim(&mut remaining, budget.directional_bytes) {
+				selection.suns.push(*sun);
+			}
+		}
+		selection.unshadowed_count = shadow_casters - selection.suns.len() - selection.cones.len() - selection.points.len();
+		selection.index_assignments(previous_slots, budget);
+		selection
+	}
+
+	/// Assigns local shadow maps in sink-priority rounds so no sink can starve another, while `remaining` bytes last.
+	///
+	/// Advancing all sinks together prevents a sink's changing coverage from displacing another sink's turn. A partial
+	/// final round favors earlier sinks. A light that costs more than what remains, or whose kind has no map left, is
+	/// passed over, so a cheaper light ranked below it can still use the memory.
+	fn select_fair(&mut self, rankings: &[SinkRanking<'a>], budget: &ShadowBudget, remaining: &mut u64) {
+		for priority in 0..MAX_RANKED_CANDIDATES {
+			for ranking in rankings {
+				let Some((_, candidate)) = ranking.candidates.get(priority) else {
+					continue;
+				};
+				let Candidate {
+					index,
+					light,
+					transform,
+					size_class,
+					importance,
+				} = *candidate;
+				match light {
+					LocalLight::Cone(light) => {
+						if !holds_map(&self.cones, index)
+							&& self.cones.len() < MAX_CONE_SHADOW_COUNT
+							&& claim(remaining, budget.cone_bytes[size_class])
+						{
+							self.cones.push(LocalShadow {
+								index,
+								light,
+								transform,
+								size_class,
+								layer: UNASSIGNED_LAYER,
+								importance,
+							});
+						}
+					}
+					LocalLight::Point(light) => {
+						if !holds_map(&self.points, index)
+							&& self.points.len() < MAX_POINT_SHADOW_COUNT
+							&& claim(remaining, budget.point_bytes[size_class])
+						{
+							self.points.push(LocalShadow {
+								index,
+								light,
+								transform,
+								size_class,
+								layer: UNASSIGNED_LAYER,
+								importance,
+							});
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 #[cfg(test)]
@@ -957,7 +954,7 @@ mod tests {
 		sinks: &[Sink],
 		budget: ShadowBudget,
 	) -> ShadowLightSelection<'a> {
-		select_shadow_lights(lights.iter().zip(transforms), sinks, &budget, |_| 1.0, &[])
+		ShadowLightSelection::select(lights.iter().zip(transforms), sinks, &budget, |_| 1.0, &[])
 	}
 
 	fn sun_indices(selection: &ShadowLightSelection<'_>) -> Vec<usize> {
@@ -1170,7 +1167,7 @@ mod tests {
 		let sinks = [sink(Point::origin())];
 
 		let fallback = select(&lights, &transforms, &sinks, budget(6));
-		let resident = select_shadow_lights(lights.iter().zip(&transforms), &sinks, &budget(6), |_| 90.0, &[]);
+		let resident = ShadowLightSelection::select(lights.iter().zip(&transforms), &sinks, &budget(6), |_| 90.0, &[]);
 		let (_, fallback_far) = resolve_shadow_range(&light.emission, SHADOW_DEFAULT_EXPOSURE_SCALE, 1.0);
 		let (_, resident_far) = resolve_shadow_range(&light.emission, SHADOW_DEFAULT_EXPOSURE_SCALE, 90.0);
 
@@ -1263,7 +1260,7 @@ mod tests {
 		let transforms = [0.0, 1.0, 2.0].map(light_transform);
 		let previous = [cone_slot(0, 2), cone_slot(1, 0)];
 
-		let selection = select_shadow_lights(
+		let selection = ShadowLightSelection::select(
 			lights.iter().zip(&transforms),
 			&[sink(Point::origin())],
 			&budget(64),
@@ -1291,14 +1288,14 @@ mod tests {
 		let lights = [Lights::Cone(cone())];
 		let transforms = [light_transform(0.0)];
 
-		let kept = select_shadow_lights(
+		let kept = ShadowLightSelection::select(
 			lights.iter().zip(&transforms),
 			&[sink(Point::origin())],
 			&budget(6),
 			|_| 1.0,
 			&[cone_slot(0, 5)],
 		);
-		let packed = select_shadow_lights(
+		let packed = ShadowLightSelection::select(
 			lights.iter().zip(&transforms),
 			&[sink(Point::origin())],
 			&budget(5),

@@ -323,7 +323,7 @@ fn material_layout(
 /// The `UiMaterialLoader` struct reads the UI materials elements paint with on the loading thread, so the render
 /// thread never waits for a `.bema` to bake or load.
 ///
-/// `setup_ui_render_pass` spawns it once per application, on the
+/// `GraphicsApplication::setup_ui_render_pass` spawns it once per application, on the
 /// same loader lanes as the scene's materials; every UI render pass reads it through [`UiMaterials`].
 pub(crate) struct UiMaterialLoader {
 	pub(crate) resources: crate::core::EntityHandle<resource_management::ResourceManager>,
@@ -400,7 +400,7 @@ impl UiMaterials {
 	pub(crate) fn request(&self, id: &str) {
 		let Some(catalog) = &self.0 else {
 			log::error!(
-				"UI material '{id}' can't be read. The most likely cause is a UI render pass built without a material loader, such as one set up after the loading thread started while no earlier UI pass had made the loader. Set up a UI render pass before `launch_deferred_tasks_thread`."
+				"UI material '{id}' can't be read. The most likely cause is a UI render pass built without a material loader, such as one set up after the loading thread started while no earlier UI pass had made the loader. Set up a UI render pass before `GraphicsApplication::launch_deferred_tasks_thread`."
 			);
 			return;
 		};

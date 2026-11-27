@@ -83,6 +83,11 @@ impl Layers {
 		self.stack.last_mut()
 	}
 
+	/// Marks the layers changed after an edit inside one of them, so the shell redraws them.
+	pub(crate) fn touch(&mut self) {
+		self.revision += 1;
+	}
+
 	pub(crate) fn push(&mut self, layer: Layer) {
 		self.stack.push(layer);
 		self.revision += 1;

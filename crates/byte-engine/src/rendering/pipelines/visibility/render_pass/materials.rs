@@ -44,10 +44,18 @@ pub(super) struct MaterialPrepasses {
 	/// The indirect dispatch of every evaluation slot, which pixel mapping writes and material evaluation runs.
 	pub(super) evaluation_dispatches: ghi::BufferHandle<[[u32; 3]; MAX_MATERIALS]>,
 	/// The count, offset, and pixel-mapping pipelines.
-	pub(super) pipelines: Pipelines<3>,
+	pipelines: Pipelines<3>,
 }
 
 impl MaterialPrepasses {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 3]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Creates the buffers the prepasses write and material evaluation reads, binds them in the sink's visibility buffer
 	/// set, and requests the prepass pipelines.
 	///

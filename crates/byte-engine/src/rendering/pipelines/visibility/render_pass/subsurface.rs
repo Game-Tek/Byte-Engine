@@ -66,10 +66,18 @@ pub(super) struct SubsurfacePass {
 	/// The full-resolution camera constants the pass rebuilds view-space distances with.
 	view_data: ghi::BufferHandle<ScreenViewData>,
 	parameters: ghi::BufferHandle<SubsurfaceShaderParameters>,
-	pub(super) pipelines: Pipelines<1>,
+	pipelines: Pipelines<1>,
 }
 
 impl SubsurfacePass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 1]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Binds this frame's `depth`, the `targets` material evaluation writes, the `lit` image the pass adds to, and the
 	/// engine's `blue_noise`, which turns each pixel's disk while the sink is jittered.
 	pub(super) fn new(

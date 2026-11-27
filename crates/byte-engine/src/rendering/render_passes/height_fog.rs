@@ -30,7 +30,7 @@ struct FogShaderData {
 /// light the pipeline marches into its `Fog Light` target, which this pass upsamples. Without that target, the newest
 /// [`DirectionalLight`] lights the fog unshadowed.
 ///
-/// It is a pixel step: install it with `crate::application::graphics::setup_exponential_height_fog_render_pass`
+/// It is a pixel step: install it with `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`
 /// after the scene pipeline and particles, and before lens flare, bloom, and tone mapping, so light glows through the
 /// fog instead of over it. The pass reads the opaque scene depth, so transparent surfaces and particles take the fog
 /// of the surface behind them.
@@ -45,7 +45,7 @@ impl Entity for ExponentialHeightFogRenderPass {}
 /// [`ExponentialHeightFogRenderPass`] step.
 ///
 /// Register it with `crate::rendering::Renderer::add_pixel_step` and [`ExponentialHeightFogRenderPass::PIPELINE`], or
-/// with `crate::application::graphics::setup_exponential_height_fog_render_pass`.
+/// with `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`.
 pub struct ExponentialHeightFogStep;
 
 impl RenderFeature for ExponentialHeightFogStep {

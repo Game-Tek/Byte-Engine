@@ -1,7 +1,7 @@
 use super::image_transform::Configuration;
 
 /// Stephen Hill's fitted approximation of the ACES v1 SDR tone mapper, installed by
-/// `crate::application::graphics::setup_aces_tonemap_render_pass`.
+/// `crate::application::graphics::GraphicsApplication::setup_aces_tonemap_render_pass`.
 pub const TONE_MAPPING: Configuration = Configuration {
 	name: "aces",
 	pipeline_id: "byte_engine/rendering/aces/tone-mapping.pipeline",

@@ -21,11 +21,19 @@ use crate::rendering::{PipelineManagerClient, SetBinder, Sink};
 /// [`LightClusterPass::new`], which also binds its output into the material-evaluation descriptor set.
 pub(super) struct LightClusterPass {
 	descriptor_set: ghi::DescriptorSetHandle,
-	pub(super) pipelines: Pipelines<1>,
+	pipelines: Pipelines<1>,
 	parameters: ghi::BufferHandle<LightClusterParameters>,
 }
 
 impl LightClusterPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 1]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Creates the cluster masks, binds them for material evaluation, and requests the bucketing pipeline.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,

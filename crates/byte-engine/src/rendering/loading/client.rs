@@ -90,44 +90,46 @@ impl<P: LoadPipeline> Drop for LoaderClient<P> {
 	}
 }
 
-/// Creates the single client and lane pool for one rendering pipeline.
-///
-/// `lane_count` lanes load at once. The last `background_lane_count` of them are general lanes, which take
-/// [`Priority::Needed`](super::Priority::Needed) requests first and [`Priority::Background`](super::Priority::Background) requests when no needed one waits. The others are
-/// needed lanes, which take needed requests only. So a needed request never queues behind a background one and can
-/// use every lane that isn't already loading background work, while at most `background_lane_count` background loads
-/// run at once. With one lane, that lane is a general lane. A pipeline that ranks every request needed can pass 1,
-/// because every lane then takes every request. `queue_capacity` bounds the results that wait for [`LoaderClient::poll`]; while it is full, lanes
-/// wait to send theirs.
-///
-/// Keep the client on the render thread and move every lane to a task on the loading thread, where
-/// [`Loader::run`] runs too.
-///
-/// # Panics
-///
-/// Panics when `lane_count` is zero, or when `background_lane_count` leaves no general lane or, with more than one
-/// lane, no needed lane.
-pub fn spawn<P: LoadPipeline>(
-	loader: &Loader,
-	pipeline: P,
-	lane_count: usize,
-	background_lane_count: usize,
-	queue_capacity: usize,
-) -> (LoaderClient<P>, Vec<LoaderLane<P>>) {
-	let (queues, inbox) = Queues::<P>::new();
-	let (result_sender, result_receiver) = kanal::bounded_async(queue_capacity);
-	let lanes = spawn_lanes(
-		&loader.batcher.staging,
-		&loader.uploads,
-		&loader.batcher.busy_lanes,
-		pipeline,
-		lane_count,
-		background_lane_count,
-		&queues,
-		inbox,
-		result_sender,
-	);
-	(LoaderClient::new(queues, result_receiver), lanes)
+impl Loader {
+	/// Creates the single client and lane pool for one rendering pipeline.
+	///
+	/// `lane_count` lanes load at once. The last `background_lane_count` of them are general lanes, which take
+	/// [`Priority::Needed`](super::Priority::Needed) requests first and [`Priority::Background`](super::Priority::Background) requests when no needed one waits. The others are
+	/// needed lanes, which take needed requests only. So a needed request never queues behind a background one and can
+	/// use every lane that isn't already loading background work, while at most `background_lane_count` background loads
+	/// run at once. With one lane, that lane is a general lane. A pipeline that ranks every request needed can pass 1,
+	/// because every lane then takes every request. `queue_capacity` bounds the results that wait for [`LoaderClient::poll`]; while it is full, lanes
+	/// wait to send theirs.
+	///
+	/// Keep the client on the render thread and move every lane to a task on the loading thread, where
+	/// [`Loader::run`] runs too.
+	///
+	/// # Panics
+	///
+	/// Panics when `lane_count` is zero, or when `background_lane_count` leaves no general lane or, with more than one
+	/// lane, no needed lane.
+	pub fn spawn<P: LoadPipeline>(
+		&self,
+		pipeline: P,
+		lane_count: usize,
+		background_lane_count: usize,
+		queue_capacity: usize,
+	) -> (LoaderClient<P>, Vec<LoaderLane<P>>) {
+		let (queues, inbox) = Queues::<P>::new();
+		let (result_sender, result_receiver) = kanal::bounded_async(queue_capacity);
+		let lanes = spawn_lanes(
+			&self.batcher.staging,
+			&self.uploads,
+			&self.batcher.busy_lanes,
+			pipeline,
+			lane_count,
+			background_lane_count,
+			&queues,
+			inbox,
+			result_sender,
+		);
+		(LoaderClient::new(queues, result_receiver), lanes)
+	}
 }
 
 #[cfg(test)]

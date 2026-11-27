@@ -54,7 +54,7 @@ impl LutWorkflow {
 
 /// The `LutPassSettings` struct lets an application soften a LUT whose look is stronger than the scene needs.
 ///
-/// Pass it to `crate::application::graphics::setup_aces2_color_grading_render_pass` or another LUT setup function.
+/// Pass it to `crate::application::graphics::GraphicsApplication::setup_aces2_color_grading_render_pass` or another LUT setup function.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LutPassSettings {
 	/// How much of the look to apply, from 0 (none) to 1 (all of it). The pass mixes the ungraded and graded color
@@ -70,7 +70,7 @@ impl Default for LutPassSettings {
 
 /// The `LutPass` struct applies an asynchronously prepared 3D LUT through renderer-owned GPU storage.
 ///
-/// It is a pixel step: install it through `crate::application::graphics::setup_lut_render_pass` or a color-grading
+/// It is a pixel step: install it through `crate::application::graphics::GraphicsApplication::setup_lut_render_pass` or a color-grading
 /// setup function, and it fuses with the color correction before it and the tone mapper after it.
 pub struct LutPass {
 	workflow: LutWorkflow,
@@ -83,7 +83,7 @@ impl Entity for LutPass {}
 /// of.
 ///
 /// Register it with `crate::rendering::Renderer::add_pixel_step` and [`LutWorkflow::pipeline_id`], or with
-/// `crate::application::graphics::setup_lut_render_pass` or a color-grading setup function.
+/// `crate::application::graphics::GraphicsApplication::setup_lut_render_pass` or a color-grading setup function.
 pub struct LutGrading {
 	pub workflow: LutWorkflow,
 	pub lut: PreparedLut,

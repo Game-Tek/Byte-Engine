@@ -375,7 +375,7 @@ pub(in super::super) struct CortaoPass {
 	prepass_descriptor_set: ghi::DescriptorSetHandle,
 	trace_descriptor_set: ghi::DescriptorSetHandle,
 	/// The prepass and trace pipelines.
-	pub(in super::super) pipelines: Pipelines<2>,
+	pipelines: Pipelines<2>,
 	parameters: ghi::BufferHandle<CortaoShaderParameters>,
 	/// Each pixel's depth with its normal in the low bits, and coarser levels that each keep one pixel in four.
 	packed: ghi::ImageHandle,
@@ -384,6 +384,14 @@ pub(in super::super) struct CortaoPass {
 }
 
 impl CortaoPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(in super::super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 2]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Creates the packed and normal images, and wires the two stages to write `targets`' raw occlusion and bent
 	/// normal, which [`super::create_ambient_occlusion_targets`] creates.
 	///

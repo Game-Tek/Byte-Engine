@@ -1,0 +1,85 @@
+# Field leaks byte-engine keeps on purpose, each group with the reason. Fix an entry by removing it once
+# the leak is gone;  fails on any leak not listed here.
+
+# Read models: a type that one step builds and later steps read. Its readers own their work, so they borrow its data instead of moving into it.
+field-leak byte_engine::animation::matching::bead::MotionBead::loops
+field-leak byte_engine::animation::matching::bead::MotionBead::nodes
+field-leak byte_engine::animation::matching::bead::MotionBead::root
+field-leak byte_engine::animation::matching::bead::MotionBead::trajectory
+field-leak byte_engine::animation::matching::search::PackedDatabase::info
+field-leak byte_engine::audio::graph::nodes::RandomNode::inputs
+field-leak byte_engine::physics::convex_hull::Corners::points
+field-leak byte_engine::rendering::lights::cone::ConeLight::emission
+field-leak byte_engine::rendering::pipelines::visibility::shadow_selection::ShadowLightSelection::cones
+field-leak byte_engine::rendering::pipelines::visibility::shadow_selection::ShadowLightSelection::points
+field-leak byte_engine::rendering::pipelines::visibility::shadow_selection::ShadowLightSelection::suns
+field-leak byte_engine::rendering::shown_transforms::ShownTransforms::changed
+field-leak byte_engine::rendering::shown_transforms::Timeline::shown
+field-leak byte_engine::ui::layout::LayoutExtent::size
+field-leak byte_engine::ui::render_pass::data::UiMaskTable::entries
+
+# The UI engine's shared state. The Engine facade writes it, and the futures that read pointer, drag, and geometry read it while a task is polled. Layout, clipping, and hit testing walk the retained tree, which is their data model.
+field-leak byte_engine::ui::layout::engine::futures::EndGuard::end
+field-leak byte_engine::ui::layout::engine::futures::EndGuard::written
+field-leak byte_engine::ui::layout::engine::runtime::Runtime::drag
+field-leak byte_engine::ui::layout::engine::runtime::Runtime::geometry
+field-leak byte_engine::ui::layout::engine::runtime::Runtime::motion
+field-leak byte_engine::ui::layout::engine::runtime::Runtime::pointer
+field-leak byte_engine::ui::layout::retained_tree::RetainedTree::children
+field-leak byte_engine::ui::layout::retained_tree::RetainedTree::element_indices
+field-leak byte_engine::ui::layout::retained_tree::RetainedTree::elements
+field-leak byte_engine::ui::layout::retained_tree::RetainedTree::text_changes
+field-leak byte_engine::ui::layout::retained_tree::RetainedTree::visual_changes
+
+# Lock-free primitives and the lane containers they lend. Only the lane and bus code reach these fields, through atomics and unsafe slots that are the primitive itself.
+field-leak byte_engine::core::alley::Sections::lanes
+field-leak byte_engine::core::alley::Sections::turn
+field-leak byte_engine::core::alley::Sections::values
+field-leak byte_engine::core::alley::split::LaneOwned::lent_to
+field-leak byte_engine::core::alley::split::LaneRanges::batches
+field-leak byte_engine::core::alley::split::LaneRanges::items
+field-leak byte_engine::core::alley::split::LaneRanges::lent_to
+field-leak byte_engine::core::message_bus::Pool::chunks
+field-leak byte_engine::core::message_bus::Pool::waits
+
+# Entry points that hand a subsystem to application and editor code by design: the application's renderer, input, inspector, and audio, and the renderer's context, which scene pipelines are built on.
+field-leak byte_engine::application::graphics::GraphicsApplication::actions
+field-leak byte_engine::application::graphics::GraphicsApplication::generator_factory
+field-leak byte_engine::application::graphics::GraphicsApplication::input
+field-leak byte_engine::application::graphics::GraphicsApplication::inspector
+field-leak byte_engine::application::graphics::GraphicsApplication::renderer
+field-leak byte_engine::input::gamepad::GamepadSystem::monitor
+field-leak byte_engine::inspector::DefaultInspector::debug_views
+field-leak byte_engine::inspector::DefaultInspector::metrics
+field-leak byte_engine::inspector::DefaultInspector::streams
+field-leak byte_engine::rendering::renderer::core::Renderer::context
+
+# Builders and public tuning: the render pass builder collects what passes declare for the renderer to take, and a world's step lanes and a player's look and stream are inputs their owners are given.
+field-leak byte_engine::animation::graph::runtime::player::AnimationGraphPlayer::look_target
+field-leak byte_engine::animation::graph::runtime::player::AnimationGraphPlayer::stream
+field-leak byte_engine::physics::dynabit::world::World::step_lanes
+field-leak byte_engine::rendering::render_pass::RenderPassBuilder::debug_views
+field-leak byte_engine::rendering::render_pass::RenderPassBuilder::gpu_counters
+field-leak byte_engine::rendering::render_pass::RenderPassBuilder::main_copy
+field-leak byte_engine::rendering::render_pass::RenderPassBuilder::scene_background
+
+# Editor views over editor models. The node graph, variant, toast, and drawer views draw the model they show; narrowing them needs a view model per panel.
+field-leak byte_engine::editor::graph::Graph::nodes
+field-leak byte_engine::editor::graph::Graph::pending
+field-leak byte_engine::editor::graph::Graph::types
+field-leak byte_engine::editor::graph::Graph::wires
+field-leak byte_engine::editor::shell::resource_panels::Drawer::content
+field-leak byte_engine::editor::shell::resource_panels::Drawer::shown
+field-leak byte_engine::editor::toasts::Toasts::list
+field-leak byte_engine::editor::variant::Variant::parameters
+
+# Impls on type aliases of SlugCurves, which deslop-please does not count as the type's own methods.
+field-leak byte_engine::ui::render_pass::slug::SlugCurves::packed
+
+# Types from resource-management, which that crate's own pass narrows.
+field-leak resource_management::asset::manager::AssetManager::assembled_resources
+field-leak resource_management::asset::manager::AssetManager::excluded
+field-leak resource_management::asset::manager::AssetManager::image_processor
+field-leak resource_management::bemx::besl::Lowering::stage
+field-leak resource_management::bemx::graph::Graph::nodes
+field-leak resource_management::resources::skeleton::SkeletonPoseMap::target_rest_pose

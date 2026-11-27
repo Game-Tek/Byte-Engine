@@ -54,9 +54,9 @@ use super::render_pass::{
 	DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, FrameWork, GiSettings, GtaoSettings, IndirectDiffuseSource, MAX_SURFEL_RAY_BUDGET,
 	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing,
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
-	SurfelGiSettings, SurfelLight, SurfelPool, VisibilityRenderPass, create_ambient_occlusion_targets, create_backdrop_targets,
-	create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets, create_subsurface_targets,
-	create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
+	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
+	create_backdrop_targets, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
+	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
 };
 use super::residency::MeshResidencies;
 use super::scene::{
@@ -67,7 +67,7 @@ use super::set_layouts;
 use super::shader_data::{FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMesh, ShaderViewData};
 use super::shadow_selection::{
 	SHADOW_DEFAULT_EXPOSURE_SCALE, ShadowBudget, ShadowLayout, ShadowLightSelection, ShadowSlots, make_cone_shadow_view,
-	make_point_shadow_view, retain_layout, select_shadow_lights, sun_cascade_view,
+	make_point_shadow_view, retain_layout, sun_cascade_view,
 };
 use super::shadow_updates::{
 	DEFAULT_SHADOW_UPDATE_TEXELS, ShadowMapStates, ShadowViews, drawn_cascade_view, undrawn_cascade_view,
@@ -366,6 +366,16 @@ impl VisibilityPipelineSettings {
 		self.features
 	}
 
+	/// Returns how the sun's view distance splits into shadow cascades.
+	pub(crate) fn cascade_splits(&self) -> CascadeSplits {
+		self.cascade_splits
+	}
+
+	/// Returns how virtual shadow maps are sized, when the suns use them.
+	pub(crate) fn virtual_shadows(&self) -> VirtualShadowSettings {
+		self.virtual_shadows
+	}
+
 	/// Returns the most lanes that rebuild the frame's instances; see [`INSTANCE_REBUILD_LANES_PARAMETER`].
 	fn instance_rebuild_lanes(&self) -> usize {
 		self.instance_rebuild_lanes
@@ -401,6 +411,18 @@ impl<S: Copy> Configured<S> {
 	/// Applies the updates the port received since the last drain.
 	fn drain(&mut self) {
 		self.port.drain(&mut self.settings, self.table);
+	}
+
+	/// Applies the updates the port received since the last drain, then `constrain`, which keeps what the pipeline
+	/// cannot run turned off whatever the runtime asked for.
+	fn drain_constrained(&mut self, constrain: impl FnOnce(S) -> S) {
+		self.drain();
+		self.settings = constrain(self.settings);
+	}
+
+	/// The settings in effect since the last drain.
+	fn settings(&self) -> S {
+		self.settings
 	}
 }
 
@@ -523,6 +545,11 @@ struct SkinningFrame {
 }
 
 impl SkinningFrame {
+	/// Writes this frame's palettes into the skinning pass's buffers for `frame`.
+	fn upload(&self, frame: &mut ghi::implementation::Frame, pass: &SkinningPass) {
+		pass.write_palettes(frame, &self.matrices, &self.dual_quaternions);
+	}
+
 	/// Frame caches retain capacity but never retain entity or resource pointers beyond one rebuild.
 	fn clear(&mut self) {
 		self.matrices.clear();
@@ -774,6 +801,8 @@ pub struct VisibilityPipelineManager {
 	settings: VisibilityPipelineSettings,
 	/// The shadow maps every sink samples. The first recorded sink renders them each frame.
 	shadow_maps: ShadowMaps,
+	/// The first sun's virtual shadow map, which it samples instead of cascades under the virtual technique.
+	virtual_shadow_maps: VirtualShadowMaps,
 	/// How many maps of each kind the shadow-map images hold, kept across frames by [`retain_layout`].
 	shadow_layout: ShadowLayout,
 	/// Where each shadowed cone and point light's map lived last frame, which keeps its size class steady while its
@@ -871,24 +900,24 @@ impl VisibilityPipelineManager {
 		let ambient_occlusion = Configured::new(
 			ambient_occlusion_configuration,
 			AmbientOcclusionSettings::SETTINGS,
-			AmbientOcclusionSettings::new(settings.features),
+			AmbientOcclusionSettings::new(settings.features()),
 		);
 		let gtao = Configured::new(
 			gtao_configuration,
 			GtaoSettings::SETTINGS,
-			GtaoSettings::new(settings.features.gtao),
+			GtaoSettings::new(settings.features().gtao),
 		);
 		let cortao = Configured::new(
 			cortao_configuration,
 			CortaoSettings::SETTINGS,
-			CortaoSettings::new(settings.features.cortao),
+			CortaoSettings::new(settings.features().cortao),
 		);
-		let gi = Configured::new(gi_configuration, GiSettings::SETTINGS, GiSettings::new(settings.features));
+		let gi = Configured::new(gi_configuration, GiSettings::SETTINGS, GiSettings::new(settings.features()));
 		let surfel_gi = Configured::new(
 			surfel_gi_configuration,
 			SurfelGiSettings::SETTINGS,
 			SurfelGiSettings::new(
-				settings.features.surfel_gi,
+				settings.features().surfel_gi,
 				settings.surfel_capacity,
 				settings.surfel_ray_budget,
 			),
@@ -896,7 +925,11 @@ impl VisibilityPipelineManager {
 		let probe_gi = Configured::new(
 			probe_gi_configuration,
 			ProbeGiSettings::SETTINGS,
-			ProbeGiSettings::new(settings.features.probe_gi, settings.probe_ray_budget, settings.probe_spacing),
+			ProbeGiSettings::new(
+				settings.features().probe_gi,
+				settings.probe_ray_budget,
+				settings.probe_spacing,
+			),
 		);
 		let contact_shadow = Configured::new(
 			contact_shadow_configuration,
@@ -906,8 +939,8 @@ impl VisibilityPipelineManager {
 		let lod = Configured::new(lod_configuration, LodSettings::SETTINGS, LodSettings::default());
 		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
 		let blue_noise = create_blue_noise_texture(context, queue);
-		let cortao_tables = settings.features.cortao.then(|| CortaoTables::new(context, queue));
-		if settings.features.material_evaluation == MaterialEvaluationMode::Uber {
+		let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
+		if settings.features().material_evaluation == MaterialEvaluationMode::Uber {
 			loader.request_uber_shaders();
 		}
 		// Every mode tests masked materials in the coverage shaders.
@@ -940,16 +973,17 @@ impl VisibilityPipelineManager {
 			settings.instance_capacity.instances,
 			settings.instance_capacity.meshlet_groups,
 		);
-		let shadow_maps = ShadowMaps::new(
+		let shadow_maps = ShadowMaps::new(context, &pipeline_manager, settings.directional_shadow_map_resolution);
+		// The first sun samples a virtual shadow map instead of cascades under the virtual technique.
+		let virtual_shadow_maps = VirtualShadowMaps::new(
 			context,
 			&pipeline_manager,
-			settings.directional_shadow_map_resolution,
-			settings.directional_shadow_technique,
-			settings.virtual_shadows,
+			settings.directional_shadow_technique == DirectionalShadowTechnique::Virtual,
+			settings.virtual_shadows(),
 			settings.instance_capacity.instances,
 		);
 		let ray_tracing = context.supports_ray_tracing();
-		let surfel_pool = (settings.features.surfel_gi && ray_tracing).then(|| {
+		let surfel_pool = (settings.features().surfel_gi && ray_tracing).then(|| {
 			SurfelPool::new(
 				context,
 				&pipeline_manager,
@@ -959,7 +993,7 @@ impl VisibilityPipelineManager {
 				lighting_data,
 			)
 		});
-		let probe_volume = (settings.features.probe_gi && ray_tracing).then(|| {
+		let probe_volume = (settings.features().probe_gi && ray_tracing).then(|| {
 			ProbeVolume::new(
 				context,
 				&pipeline_manager,
@@ -1058,7 +1092,7 @@ impl VisibilityPipelineManager {
 			posed_uv_copies_recorded: false,
 			loaded_materials: Vec::new(),
 			uber_shaders: [None, None, None, None],
-			uber_shaders_loading: [settings.features.material_evaluation == MaterialEvaluationMode::Uber; 4],
+			uber_shaders_loading: [settings.features().material_evaluation == MaterialEvaluationMode::Uber; 4],
 			coverage_keys: None,
 			coverage_shaders_loading: true,
 			loaded_ies_profiles: HashMap::default(),
@@ -1074,6 +1108,7 @@ impl VisibilityPipelineManager {
 			},
 			settings,
 			shadow_maps,
+			virtual_shadow_maps,
 			shadow_layout: ShadowLayout::default(),
 			shadow_slots: ShadowSlots::new(),
 			shadow_states: ShadowMapStates::default(),
@@ -1718,7 +1753,7 @@ impl VisibilityPipelineManager {
 		self.materials_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 		// An instance's evaluation slot comes from these lists.
 		self.instances_stale = true;
-		if self.settings.features.material_evaluation == MaterialEvaluationMode::Uber {
+		if self.settings.features().material_evaluation == MaterialEvaluationMode::Uber {
 			// Each phase's uber shader evaluates every ready material, so it reads the backdrop when any of them does.
 			let mut reads_backdrop = false;
 			for material in self.loaded_materials.iter().flatten() {
@@ -1977,19 +2012,17 @@ impl VisibilityPipelineManager {
 		self.gi.drain();
 		self.surfel_gi.drain();
 		self.probe_gi.drain();
-		self.contact_shadow.drain();
-		let features = self.settings.features;
+		let features = self.settings.features();
 		// A feature left out of the shaders stays off, whatever the runtime asks for.
-		self.contact_shadow.settings.enabled = built_in_or_off(
-			self.contact_shadow.settings.enabled,
-			features.contact_shadows,
-			CONTACT_SHADOWS_ENABLED_PARAMETER,
-		);
+		self.contact_shadow.drain_constrained(|mut settings| {
+			settings.enabled = built_in_or_off(settings.enabled, features.contact_shadows, CONTACT_SHADOWS_ENABLED_PARAMETER);
+			settings
+		});
 		crate::rendering::warn_once(
 			&mut self.reported_surfel_gi_fallback,
-			self.gi.settings.enabled && self.gi.settings.technique.traces_rays() && !self.ray_tracing,
+			self.gi.settings().enabled && self.gi.settings().technique.traces_rays() && !self.ray_tracing,
 			|| {
-				let technique = match self.gi.settings.technique {
+				let technique = match self.gi.settings().technique {
 					IndirectDiffuseSource::Probes => "Probe GI",
 					_ => "Surfel GI",
 				};
@@ -2198,8 +2231,7 @@ impl VisibilityPipelineManager {
 				"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
 			)
 		});
-		self.skinning_pass
-			.write_palettes(frame, &self.skinning_frame.matrices, &self.skinning_frame.dual_quaternions);
+		self.skinning_frame.upload(frame, &self.skinning_pass);
 		self.mesh_residencies
 			.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
 		Followed {
@@ -2230,7 +2262,7 @@ impl VisibilityPipelineManager {
 					sun.direction,
 					SHADOW_CASCADE_COUNT,
 					self.settings.directional_shadow_map_resolution,
-					self.settings.cascade_splits,
+					self.settings.cascade_splits(),
 				)
 				.collect::<SmallVec<[_; SHADOW_CASCADE_COUNT]>>()
 				.into_inner()
@@ -2289,18 +2321,18 @@ impl VisibilityPipelineManager {
 			for (cascade, current) in cascades.iter().enumerate() {
 				views[sun_cascade_view(slot) + cascade] = match states.cascade_view(slot, cascade) {
 					_ if gpu_fit => *current,
-					Some(drawn) => drawn_cascade_view(drawn, current.far),
+					Some(drawn) => drawn_cascade_view(&drawn, current.far),
 					None => undrawn_cascade_view(current),
 				};
 			}
 		}
 		for (position, current) in current.cones.iter().enumerate() {
-			views[CONE_SHADOW_VIEW_OFFSET + position] = *states.cone_view(position).unwrap_or(current);
+			views[CONE_SHADOW_VIEW_OFFSET + position] = states.cone_view(position).unwrap_or(*current);
 		}
 		for (position, faces) in current.points.iter().enumerate() {
 			for (face, current) in faces.iter().enumerate() {
 				views[POINT_SHADOW_VIEW_OFFSET + position * POINT_SHADOW_FACE_COUNT + face] =
-					*states.point_face_view(position, face).unwrap_or(current);
+					states.point_face_view(position, face).unwrap_or(*current);
 			}
 		}
 	}
@@ -2385,11 +2417,11 @@ impl PipelineManager for VisibilityPipelineManager {
 			time: time.as_seconds_f32(),
 			texture_footprint,
 			noise_slice,
-			counts_meshlets: u32::from(self.lod.settings.count_meshlets),
+			counts_meshlets: u32::from(self.lod.settings().count_meshlets),
 			// Detail levels follow the first sink's camera, as the instances' levels do below.
 			shadow_level_error: self
 				.lod
-				.settings
+				.settings()
 				.shadow_level_error(sinks.first().and_then(Sink::detail_level)),
 		};
 		// Each frame sequence has its own buffers, so changed tables are copied into each one on its own frame.
@@ -2403,7 +2435,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		}
 		self.adopt_screen_queries(frame, sequence, sinks);
 		// Detail levels follow the first sink's camera, like the views and exposure below.
-		let lod_view = sinks.first().map(|sink| LodView::new(sink, self.lod.settings));
+		let lod_view = sinks.first().map(|sink| LodView::new(sink, self.lod.settings()));
 		// Terrains place this frame's node instances before the frame lists its instances.
 		self.stream_terrains(frame.key().frame_index(), lod_view, transforms);
 		// A camera that only moved, zoomed, or changed size leaves most instances as they are, so they are followed,
@@ -2462,7 +2494,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		);
 		let budget = self.settings.shadow_budget();
 		let select_span = debug_span!("Visibility::select_shadow_lights", lights = self.scene.lights.len()).entered();
-		let shadows = select_shadow_lights(
+		let shadows = ShadowLightSelection::select(
 			self.scene.lights.iter().map(|(_, light, transform)| (light, transform)),
 			sinks,
 			&budget,
@@ -2475,7 +2507,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				"{} lights remain lit without shadows. The most likely cause is that more visible lights need shadows than the {} set by the `{SHADOW_MAP_BUDGET_PARAMETER}` render parameter holds, that the directional cascades' resolution leaves too little of it, or that more directional lights shine than the {} the `{DIRECTIONAL_LIGHTS_MAX_PARAMETER}` render parameter lets cast shadows. Raise the parameter that fits, and bake the resources again after changing `{DIRECTIONAL_LIGHTS_MAX_PARAMETER}`.",
 				shadows.unshadowed_count,
 				utils::ByteSize(u64::from(self.settings.shadow_map_budget_mib) << 20),
-				self.settings.features.shadowed_suns,
+				self.settings.features().shadowed_suns,
 			)
 		});
 		self.shadow_layout = retain_layout(self.shadow_layout, shadows.layout(), &budget);
@@ -2510,13 +2542,13 @@ impl PipelineManager for VisibilityPipelineManager {
 		// Under virtual shadow maps the first sun's levels take the directional views, level `l` view `1 + l`, placed
 		// around the first sink's camera.
 		let virtual_shadows = match (sinks.first(), shadows.suns.first()) {
-			(Some(sink), Some(sun)) if self.shadow_maps.virtual_maps.enabled() => {
+			(Some(sink), Some(sun)) if self.virtual_shadow_maps.enabled() => {
 				let eye = sink.view().eye();
 				let camera = math::Point::new(eye.x, eye.y, eye.z);
 				let levels = place_virtual_shadow_levels(
 					sun.direction,
 					camera,
-					self.settings.virtual_shadows.first_level_size(),
+					self.settings.virtual_shadows().first_level_size(),
 					self.virtual_shadow_levels.as_ref(),
 				);
 				let views = frame.map(self.scene.views_buffer);
@@ -2532,9 +2564,9 @@ impl PipelineManager for VisibilityPipelineManager {
 				);
 				let data = ShaderVirtualShadowFrame::new(
 					&levels,
-					self.settings.virtual_shadows,
+					self.settings.virtual_shadows(),
 					camera,
-					self.settings.cascade_splits.distance(),
+					self.settings.cascade_splits().distance(),
 					changed.start as u32..changed.end as u32,
 					records as u32,
 				);
@@ -2561,7 +2593,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			draws: shadow_draws,
 		};
 
-		let indirect_diffuse = indirect_diffuse_source(self.gi.settings, self.settings.features, self.ray_tracing);
+		let indirect_diffuse = indirect_diffuse_source(self.gi.settings(), self.settings.features(), self.ray_tracing);
 		let loaded_materials = &self.loaded_materials;
 		let alpha_mode = |material: u32| {
 			loaded_materials
@@ -2622,7 +2654,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		// built SSGI in.
 		let indirect_diffuse = match (indirect_diffuse, surfels, probes) {
 			(Some(IndirectDiffuseSource::Surfels), None, _) | (Some(IndirectDiffuseSource::Probes), _, None) => {
-				self.settings.features.ssgi.then_some(IndirectDiffuseSource::ScreenSpace)
+				self.settings.features().ssgi.then_some(IndirectDiffuseSource::ScreenSpace)
 			}
 			(source, ..) => source,
 		};
@@ -2669,14 +2701,14 @@ impl PipelineManager for VisibilityPipelineManager {
 			skinning: &self.skinning_pass,
 			mesh_work: &self.mesh_work,
 			shadows: &self.shadow_maps,
-			virtual_shadows: virtual_shadows.as_ref().map(|(_, data)| *data),
+			virtual_shadows: virtual_shadows.as_ref().map(|(_, data)| (&self.virtual_shadow_maps, *data)),
 			acceleration_structures,
 		};
 		let render_info = &self.scene.render_info;
 		// The technique that evaluates every sink's ambient occlusion this frame, with its own tuning.
-		let ambient_occlusion = self.ambient_occlusion.settings.active().map(|technique| match technique {
-			AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.gtao.settings),
-			AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.cortao.settings),
+		let ambient_occlusion = self.ambient_occlusion.settings().active().map(|technique| match technique {
+			AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.gtao.settings()),
+			AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.cortao.settings()),
 		});
 		let previously_recorded_sinks = &self.recorded_sinks;
 		let recorded_exposure = self.recorded_exposure;
@@ -2684,7 +2716,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let mut recorded_sinks = SmallVec::<[Sink; 4]>::new();
 		let mut frame_work_recorded = false;
 		let screen_queries = &mut self.screen_queries;
-		let count_meshlets = self.lod.settings.count_meshlets;
+		let count_meshlets = self.lod.settings().count_meshlets;
 		let commands = sinks
 			.iter()
 			.filter_map(|sink| {
@@ -2733,7 +2765,7 @@ impl PipelineManager for VisibilityPipelineManager {
 					surfels,
 					probes,
 					ambient_occlusion,
-					self.contact_shadow.settings,
+					self.contact_shadow.settings(),
 					self.fog.as_ref(),
 					&mut *background,
 					query_stages,
@@ -2815,7 +2847,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let indirect_diffuse = create_indirect_diffuse_targets(render_pass_builder);
 		let diffuse_radiance = self
 			.settings
-			.features
+			.features()
 			.ssgi
 			.then(|| create_diffuse_radiance_target(render_pass_builder));
 		let sun_visibility = create_sun_visibility_targets(render_pass_builder);
@@ -2824,7 +2856,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let backdrop = create_backdrop_targets(render_pass_builder);
 		let subsurface = self
 			.settings
-			.features
+			.features()
 			.subsurface
 			.then(|| create_subsurface_targets(render_pass_builder));
 		let velocity = create_velocity_targets(render_pass_builder);
@@ -2865,8 +2897,9 @@ impl PipelineManager for VisibilityPipelineManager {
 				velocity,
 			},
 			&self.shadow_maps,
+			&self.virtual_shadow_maps,
 			stage_counters,
-			self.settings.features,
+			self.settings.features(),
 			self.settings.instance_capacity.meshlet_groups,
 			probe_gi,
 			debug_views,

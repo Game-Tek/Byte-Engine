@@ -2,7 +2,7 @@
 //!
 //! Use [`BaseApplication`] when building a custom runtime that only needs parameter
 //! handling and frame-local storage. Headed applications should start with
-//! `GraphicsApplication` and choose either `default_setup` or individual
+//! `GraphicsApplication` and choose either `GraphicsApplication::default_setup` or individual
 //! graphics setup functions.
 //!
 //! The `triangle` example demonstrates the standard setup path, while the

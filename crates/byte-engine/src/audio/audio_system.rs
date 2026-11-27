@@ -17,7 +17,7 @@ use crate::core::handle::Handle;
 /// platform audio device.
 ///
 /// It is normally created by
-/// `crate::application::graphics::setup_default_audio` rather than directly.
+/// `crate::application::graphics::GraphicsApplication::setup_default_audio` rather than directly.
 /// After setup, publish a [`Generator`] through
 /// `crate::application::graphics::GraphicsApplication::generator_factory` so
 /// the worker can mix it into the hardware stream, or publish an
@@ -39,7 +39,7 @@ impl DefaultAudioSystem {
 	/// Opens the default audio device and preallocates its source and mix storage.
 	///
 	/// Applications normally call
-	/// `crate::application::graphics::setup_default_audio` instead. Custom audio
+	/// `crate::application::graphics::GraphicsApplication::setup_default_audio` instead. Custom audio
 	/// workers can add sources next and repeatedly call [`Self::render_available`].
 	pub fn try_new() -> Result<Self, &'static str> {
 		let params = HardwareParameters::new().channels(1);

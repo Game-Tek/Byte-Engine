@@ -18,6 +18,7 @@ pub(super) mod instance_rebuild;
 pub(super) mod renderables;
 pub(super) mod residency;
 pub(super) mod skinning;
+pub(super) mod displacement;
 pub(super) mod terrain;
 pub(crate) mod acceleration_structures;
 

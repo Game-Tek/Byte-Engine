@@ -242,6 +242,7 @@ pub(crate) use self::{
 	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
 };
 use super::geometry::acceleration_structures::AccelerationStructureWork;
+use super::geometry::displacement::DisplacementPass;
 use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
 use super::layout::{MAX_TASK_VIEWS, SHADOW_VIEW_COUNT};
 use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
@@ -261,6 +262,9 @@ use crate::rendering::{PipelineManagerClient, SetBinder, ShownDebugViews, Sink, 
 pub(crate) struct FrameWork<'a> {
 	/// Deforms the frame's skinned meshes.
 	pub(crate) skinning: &'a SkinningPass,
+	/// Moves the frame's displaced meshes' vertices, with the compiled displacement pipeline, once the loader
+	/// published one.
+	pub(crate) displacement: Option<(&'a DisplacementPass, ghi::PipelineHandle)>,
 	/// Builds the mesh work every pass that draws meshlets dispatches.
 	pub(crate) mesh_work: &'a MeshWork,
 	/// Draws the shadow maps every sink samples.
@@ -296,6 +300,8 @@ macro_rules! stage_counters {
 
 stage_counters! {
 	skinning: "skinning",
+	/// The displaced instances' vertices, moved after skinning.
+	displacement: "displacement",
 	/// The directional cascades and every cone layer and point cube face drawn this frame.
 	shadow_maps: "shadow-maps",
 	/// The max-depth pyramid built from the directional cascades.
@@ -952,14 +958,16 @@ impl VisibilityRenderPass {
 			)?),
 			_ => None,
 		};
-		let (skinning, mesh_work, shadows) = match frame_work {
+		let (skinning, displacement, mesh_work, shadows) = match frame_work {
 			Some(FrameWork {
 				skinning,
+				displacement,
 				mesh_work,
 				shadows: shadow_maps,
 				..
 			}) => (
 				Some((skinning, pipeline_manager.pipeline(skinning.pipeline)?)),
+				displacement,
 				Some((mesh_work, mesh_work.pipelines(pipeline_manager)?)),
 				Some(shadow_maps.prepare(
 					frame,
@@ -971,7 +979,7 @@ impl VisibilityRenderPass {
 					render_info.coverage_pipelines,
 				)?),
 			),
-			None => (None, None, None),
+			None => (None, None, None, None),
 		};
 		let visibility_pipelines = opaque_layer_pipelines(
 			self.visibility.pipelines(pipeline_manager)?,
@@ -1075,7 +1083,7 @@ impl VisibilityRenderPass {
 		let acceleration_structures = frame_work
 			.and_then(|work| work.acceleration_structures)
 			.filter(|_| surfel_grid.is_some() || probe_updates.is_some());
-		self.reflections.prepare(frame, history);
+		self.reflections.prepare(frame, sink.extent(), history);
 		// The height fog pass lights the fog unshadowed while the march's pipelines compile, so they don't hold the
 		// frame back.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
@@ -1134,6 +1142,8 @@ impl VisibilityRenderPass {
 		// Each stage records its counter only when it records commands, so an idle stage reports no time.
 		let counters = self.stage_counters;
 		let skinning = skinning.filter(|_| !render_info.skinning_dispatches.is_empty());
+		let displacement = displacement.filter(|_| !render_info.displacement_dispatches.is_empty());
+		let scene_set = self.visibility.descriptor_sets[0];
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
 			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
@@ -1142,11 +1152,20 @@ impl VisibilityRenderPass {
 			if let Some(environment) = environment {
 				environment(c);
 			}
+			// New ranges get their UVs beside the positions and normals skinning and displacement write, before any stage
+			// reads them.
+			if frame_work.is_some() && !render_info.posed_uv_copies.is_empty() {
+				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &render_info.posed_uv_copies);
+			}
 			if let Some((pass, pipeline)) = skinning {
 				c.counter(counters.skinning, |c| {
-					// New ranges get their UVs beside the positions and normals skinning writes, before any stage reads them.
-					ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &render_info.posed_uv_copies);
 					pass.record(c, &render_info.skinning_dispatches, pipeline)
+				});
+			}
+			// Displacement moves what skinning posed, so it records after it.
+			if let Some((pass, pipeline)) = displacement {
+				c.counter(counters.displacement, |c| {
+					pass.record(c, scene_set, &render_info.displacement_dispatches, pipeline)
 				});
 			}
 			// Every pass below that draws meshlets dispatches the work this builds.

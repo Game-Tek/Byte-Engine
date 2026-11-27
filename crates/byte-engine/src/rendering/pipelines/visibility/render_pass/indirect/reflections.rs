@@ -14,7 +14,7 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 
 use super::super::SinkHistory;
-use super::super::min_depth_pyramid::depth_unprojection;
+use super::super::min_depth_pyramid::{depth_unprojection, mip_inverse_extents};
 use crate::rendering::SetBinder;
 use crate::rendering::pipelines::visibility::layout::shader_data::ReflectionShaderParameters;
 
@@ -52,11 +52,17 @@ impl ScreenSpaceReflections {
 		Self { parameters }
 	}
 
-	/// Uploads this frame's reprojection into the previous frame's lit image and depth.
+	/// Uploads this frame's reprojection into the previous frame's lit image and depth, and the texel scales of the
+	/// depth pyramid of a sink of `sink_extent`.
 	///
 	/// `history` describes the previous frame's images, or is `None` when they do not hold this sink's data. Without
 	/// it every ray misses, and material evaluation keeps the environment.
-	pub(in super::super) fn prepare(&self, frame: &mut ghi::implementation::Frame, history: Option<SinkHistory>) {
+	pub(in super::super) fn prepare(
+		&self,
+		frame: &mut ghi::implementation::Frame,
+		sink_extent: utils::Extent,
+		history: Option<SinkHistory>,
+	) {
 		*frame.map(self.parameters) = history
 			.map(|history| {
 				let (numerator, denominator_offset) = depth_unprojection(&history.view);
@@ -66,6 +72,7 @@ impl ScreenSpaceReflections {
 					history_valid: 1,
 					previous_depth_unproject_numerator: numerator,
 					previous_depth_unproject_denominator_offset: denominator_offset,
+					pyramid_inverse_extents: mip_inverse_extents(sink_extent),
 				}
 			})
 			.unwrap_or_default();

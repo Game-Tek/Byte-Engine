@@ -218,6 +218,7 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 # P3 - Conditional optimizations
 
 - Avoid formatted shader-stage strings while hashing shader descriptors if shader-cache profiling identifies meaningful churn.
+- Evaluate BEMX `displacement` inline where vertices are read once dense foliage runs out of geometry vertex capacity. The displacement pass (`crates/byte-engine/src/rendering/pipelines/visibility/displacement.rs`) gives every displaced instance its own copy of its finest level's vertices, so a field of grass costs vertices times instances. Inline evaluation, as Unreal's World Position Offset does, needs no copy: per-material arms in the five mesh shaders, in the attribute reconstruction of material evaluation, velocity, and the hit shaders, and the previous frame's time for velocity. See "Vertices move in a pre-pass, like skinning" in `docs/develop/rendering/visibility/displacement.mdx`. Deferred when displacement was added; measure capacity on the isometric RTS's foliage first.
 
 # P2 - Architecture and module cohesion
 

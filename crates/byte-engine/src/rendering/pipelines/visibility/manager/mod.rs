@@ -25,6 +25,7 @@ use utils::hash::{HashMap, HashSet};
 use utils::{AvailabilityGraph, Extent, StableVec};
 
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
+use super::geometry::displacement::{DisplacementDispatch, DisplacementPass, DisplacementPrevious};
 use super::materials::features::{
 	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode, RENDER_PARAMETERS,
 	UberVariant, VisibilityFeatures,
@@ -41,8 +42,8 @@ use super::layout::{
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
-	MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray, VisibilityLoaderClient,
-	VisibilityLoaderEvent,
+	MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
+	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
 use super::geometry::lod::{LodSettings, LodView, MeshLods};
 use super::materials::material_parameters::MaterialParameters;
@@ -60,7 +61,7 @@ use super::render_pass::{
 };
 use super::geometry::residency::MeshResidencies;
 use super::scene::{
-	InstanceCapacity, MaterialEvaluation, PosedVertices, RenderEntity, RenderInfo, RenderSkin, VisibilityScene,
+	InstanceCapacity, MaterialEvaluation, OwnVertices, RenderEntity, RenderInfo, RenderSkin, VisibilityScene,
 };
 use super::screen_queries::ScreenQueries;
 use super::layout::set_layouts;
@@ -434,6 +435,50 @@ enum Availability {
 	Texture(u32),
 }
 
+/// The `PublishedArms` struct tracks an assembled shader that every evaluation mode shares, the coverage shaders or the
+/// displacement shader, so the manager draws a material only once that shader holds the material's arm.
+struct PublishedArms {
+	/// The arm keys of the published shader, in ascending order, once it compiled.
+	keys: Option<Box<[u32]>>,
+	/// Whether the shader is loading, or baking again, so materials it lacks wait for it instead of starting another
+	/// bake.
+	loading: bool,
+}
+
+impl PublishedArms {
+	/// A shader that is loading and holds no arm yet.
+	const LOADING: Self = Self {
+		keys: None,
+		loading: true,
+	};
+
+	/// Publishes the newly compiled shader, which holds the arms of `keys`.
+	fn publish(&mut self, keys: Box<[u32]>) {
+		self.keys = Some(keys);
+		self.loading = false;
+	}
+
+	/// Returns whether the shader is loading, or baking again, so a material it lacks waits for it.
+	fn is_loading(&self) -> bool {
+		self.loading
+	}
+
+	/// Marks the shader as baking again, until [`Self::publish`] or [`Self::abandon`].
+	fn start_loading(&mut self) {
+		self.loading = true;
+	}
+
+	/// Marks the shader as no longer loading, after it failed, keeping the arms it last published.
+	fn abandon(&mut self) {
+		self.loading = false;
+	}
+
+	/// Returns whether the published shader holds `arm`: always for a material without one.
+	fn holds(&self, arm: Option<u32>) -> bool {
+		arm.is_none_or(|arm| self.keys.as_ref().is_some_and(|keys| keys.binary_search(&arm).is_ok()))
+	}
+}
+
 /// One material's render-thread pipeline and authored alpha and sidedness contract.
 struct LoadedMaterial {
 	index: u32,
@@ -444,6 +489,8 @@ struct LoadedMaterial {
 	double_sided: bool,
 	/// The material's key in the coverage shaders, when it is masked.
 	coverage_arm: Option<u32>,
+	/// How the material moves its instances' vertices, when its graph displaces them.
+	displacement: Option<MaterialDisplacement>,
 	texture_indices: Vec<u32>,
 	/// Whether the material's graph reads the opaque scene behind its surface.
 	reads_backdrop: bool,
@@ -776,7 +823,8 @@ pub struct VisibilityPipelineManager {
 	mesh_work: MeshWork,
 	skinning_pass: SkinningPass,
 	skinning_frame: SkinningFrame,
-	/// The resident streams, whose vertex ranges posed skinned instances take and give back.
+	displacement_pass: DisplacementPass,
+	/// The resident streams, whose vertex ranges deformed instances take and give back.
 	geometry: GeometryHandles,
 	/// Whether the last frame recorded the pending UV copies of new posed ranges, so the next one drops them.
 	posed_uv_copies_recorded: bool,
@@ -788,11 +836,10 @@ pub struct VisibilityPipelineManager {
 	/// The variants whose uber shader is loading, or baking again, so materials it lacks wait for it instead of starting
 	/// another bake.
 	uber_shaders_loading: [bool; 4],
-	/// The arm keys of the published coverage shaders, in ascending order, once they compiled.
-	coverage_keys: Option<Box<[u32]>>,
-	/// Whether the coverage shaders are loading, or baking again, so masked materials they lack wait for them instead of
-	/// starting another bake.
-	coverage_shaders_loading: bool,
+	/// The coverage shaders, which test masked materials.
+	coverage_arms: PublishedArms,
+	/// The displacement shader, which moves displacing materials' vertices.
+	displacement_arms: PublishedArms,
 	/// Calibrated IES profile textures that completed their GPU upload, keyed by resource ID.
 	loaded_ies_profiles: HashMap<String, IesProfileTexture>,
 	availability: AvailabilityGraph<Availability>,
@@ -943,9 +990,12 @@ impl VisibilityPipelineManager {
 		if settings.features().material_evaluation == MaterialEvaluationMode::Uber {
 			loader.request_uber_shaders();
 		}
-		// Every mode tests masked materials in the coverage shaders.
+		// Every mode tests masked materials in the coverage shaders, and moves displaced vertices in the displacement
+		// shader.
 		loader.request_coverage_shaders();
+		loader.request_displacement_shader();
 		let skinning_pass = SkinningPass::new(context, &pipeline_manager, &geometry);
+		let displacement_pass = DisplacementPass::new(context, &geometry);
 		// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.
 		let host_buffer = |name, uses| {
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | uses)
@@ -1088,13 +1138,14 @@ impl VisibilityPipelineManager {
 			mesh_work,
 			skinning_pass,
 			skinning_frame: SkinningFrame::default(),
+			displacement_pass,
 			geometry,
 			posed_uv_copies_recorded: false,
 			loaded_materials: Vec::new(),
 			uber_shaders: [None, None, None, None],
 			uber_shaders_loading: [settings.features().material_evaluation == MaterialEvaluationMode::Uber; 4],
-			coverage_keys: None,
-			coverage_shaders_loading: true,
+			coverage_arms: PublishedArms::LOADING,
+			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),
 			availability: AvailabilityGraph::with_capacity(
 				instances + MAX_MATERIALS + MAX_BINDLESS_TEXTURES,
@@ -1333,8 +1384,9 @@ impl VisibilityPipelineManager {
 						.expect("Skinned primitive has no GPU source range. The most likely cause is that skin streams were not uploaded with the mesh resource."),
 					vertex_count: primitive.skinning_vertex_count,
 					skeleton_node_count: mesh.skeleton_node_count,
-					posed_vertices: PosedVertices::Unallocated,
 				}),
+				own_vertices: OwnVertices::Unallocated,
+				displaced: false,
 			});
 		}
 		// A renderable of a mesh that is already resident arrives with no loader event.
@@ -1532,6 +1584,7 @@ impl VisibilityPipelineManager {
 						}
 					},
 					double_sided: material.double_sided,
+					displacement: material.displacement,
 				})
 			},
 			lod_view,
@@ -1623,54 +1676,98 @@ impl VisibilityPipelineManager {
 				.expect("a deferred instance's entity is in the scene");
 			let shader_mesh = &mut mesh_data[deferred.slot as usize];
 			shader_mesh.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh.material_index()));
-			let Some(skin) = &mut entity.skinning else {
+			let pose = entity
+				.skinning
+				.as_ref()
+				.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
+			if pose.is_none() && deferred.displacement.is_none() {
 				continue;
+			}
+			// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
+			// holds the most.
+			let vertex_count = match (&entity.skinning, pose) {
+				(Some(skin), Some(_)) => skin.vertex_count,
+				_ => entity.lods.levels()[0].vertex_count,
 			};
-			let Some(pose) = self.scene.skinning_poses.get(&entity.handle) else {
-				continue;
-			};
-			assert_eq!(
-				pose.len(),
-				skin.skeleton_node_count as usize,
-				"Visibility skin pose has the wrong matrix count. The most likely cause is that the pose was written for a different skeleton."
-			);
-			// The first posed frame takes the instance's own vertices, which every later stage reads in place of the
-			// mesh's bind pose. Without room it keeps drawing the bind pose; the allocator logged why.
-			if skin.posed_vertices == PosedVertices::Unallocated && skin.vertex_count > 0 {
-				skin.posed_vertices = allocate_vertices(&self.geometry.ranges, skin.vertex_count, "a posed skinned instance")
-					.map_or(PosedVertices::Unavailable, PosedVertices::Allocated);
-				// Skinning writes only positions and normals, so the bind-pose UVs are copied beside them once.
-				if let PosedVertices::Allocated(range) = &skin.posed_vertices {
+			// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
+			// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
+			if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
+				entity.own_vertices = allocate_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
+					.map_or(OwnVertices::Unavailable, OwnVertices::Allocated);
+				// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them once.
+				if let OwnVertices::Allocated(range) = &entity.own_vertices {
 					let uv_stride = VERTEX_UV_BUFFER_STRIDE as usize;
 					self.scene.render_info.posed_uv_copies.push(ghi::BufferCopyDescriptor::new(
 						self.geometry.vertex_uvs.into(),
 						deferred.vertex_base as usize * uv_stride,
 						self.geometry.vertex_uvs.into(),
 						range.start as usize * uv_stride,
-						skin.vertex_count as usize * uv_stride,
+						deferred.vertex_count.min(vertex_count) as usize * uv_stride,
 					));
 				}
 			}
-			// The entity's mesh stays resident while the entity is in the scene, so its binding is there.
-			let binding = self
-				.loader
-				.mesh(entity.mesh)
-				.and_then(|mesh| mesh.skins.get(skin.skin as usize))
-				.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
-			if let PosedVertices::Allocated(range) = &skin.posed_vertices
-				&& let Some((palette_base, kind)) =
+			let OwnVertices::Allocated(range) = &entity.own_vertices else {
+				continue;
+			};
+			let mut posed = false;
+			if let (Some(skin), Some(pose)) = (&entity.skinning, pose) {
+				assert_eq!(
+					pose.len(),
+					skin.skeleton_node_count as usize,
+					"Visibility skin pose has the wrong matrix count. The most likely cause is that the pose was written for a different skeleton."
+				);
+				// The entity's mesh stays resident while the entity is in the scene, so its binding is there.
+				let binding = self
+					.loader
+					.mesh(entity.mesh)
+					.and_then(|mesh| mesh.skins.get(skin.skin as usize))
+					.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
+				if let Some((palette_base, kind)) =
 					self.skinning_frame
 						.palette(entity.handle, (entity.mesh, skin.skin), binding, pose)
-			{
-				self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
-					source_vertex_base: skin.source_vertex_offset,
+				{
+					self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
+						source_vertex_base: skin.source_vertex_offset,
+						destination_vertex_base: range.start,
+						palette_base,
+						palette_count: binding.entries.len() as u32,
+						vertex_count: skin.vertex_count,
+						palette_kind: kind as u32,
+					});
+					posed = true;
+				}
+			}
+			// Displacement moves what skinning posed in place, or else the drawn level's rest vertices into the range.
+			let displaced = deferred
+				.displacement
+				.filter(|_| self.scene.render_info.displacement_pipeline.is_some());
+			if let Some(displacement) = displaced {
+				let previous = if posed {
+					DisplacementPrevious::FromSkinning
+				} else if entity.displaced {
+					DisplacementPrevious::FromRange
+				} else {
+					DisplacementPrevious::IsCurrent
+				};
+				self.scene.render_info.displacement_dispatches.push(DisplacementDispatch {
+					source_vertex_base: if posed { range.start } else { deferred.vertex_base },
 					destination_vertex_base: range.start,
-					palette_base,
-					palette_count: binding.entries.len() as u32,
-					vertex_count: skin.vertex_count,
-					palette_kind: kind as u32,
+					vertex_count: if posed {
+						vertex_count
+					} else {
+						deferred.vertex_count.min(vertex_count)
+					},
+					instance_index: deferred.slot,
+					displacement_arm: displacement.arm,
+					previous: previous as u32,
 				});
-				shader_mesh.set_posed_vertices(range.start);
+			}
+			entity.displaced = displaced.is_some();
+			// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
+			match (posed, displaced) {
+				(true, _) => shader_mesh.set_own_vertices(range.start, None),
+				(false, Some(displacement)) => shader_mesh.set_own_vertices(range.start, Some(displacement.bound)),
+				(false, None) => {}
 			}
 		}
 		crate::rendering::warn_once(&mut self.reported_limits[2], left_out > 0, || {

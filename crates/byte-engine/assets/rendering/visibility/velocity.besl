@@ -84,7 +84,7 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let previous0: vec3f = position0;
 	let previous1: vec3f = position1;
 	let previous2: vec3f = position2;
-	if ((mesh.level & MESH_FLAG_SKINNED) != 0) {
+	if ((mesh.level & MESH_FLAG_DEFORMED) != 0) {
 		previous0 = velocity.previous_vertex_positions[index0];
 		previous1 = velocity.previous_vertex_positions[index1];
 		previous2 = velocity.previous_vertex_positions[index2];

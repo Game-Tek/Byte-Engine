@@ -35,7 +35,10 @@ so it stays while either technique is built in.
 
 Material evaluation reads the full-size visibility texel by texel, and the
 half-size bent normal with bilinear filtering. The bent normal feeds only
-specular occlusion, a smooth term, so it skips the depth-aware upscale.
+specular occlusion, a smooth term, so it skips the depth-aware upscale. Only
+pixels below a roughness of 0.4 read it, after the light loop: a wider lobe
+takes Lagarde's fit, which needs no direction, so rough pixels skip the fetch
+and the frame rebuild.
 
 ## Two channels for the bent normal
 

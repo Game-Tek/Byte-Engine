@@ -1,5 +1,6 @@
 mod backdrop;
 mod coverage;
+mod displacement;
 mod environment;
 mod material;
 mod material_hit;
@@ -9,6 +10,7 @@ mod ssgi;
 
 pub(crate) use backdrop::*;
 pub(crate) use coverage::*;
+pub(crate) use displacement::*;
 pub(crate) use environment::*;
 pub(crate) use material::*;
 pub(crate) use material_hit::*;

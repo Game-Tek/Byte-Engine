@@ -345,6 +345,10 @@ pub struct Surface {
 	/// subsurface profile. It needs [`Surface::subsurface_radius`] and excludes [`Surface::translucency`]. Defaults
 	/// to none.
 	pub thickness: Option<NodeId>,
+	/// The offset each vertex of the surface moves by, a `vector3` in meters in world space, such as foliage swaying in
+	/// the wind. A renderer evaluates it once per vertex, before it draws the surface, with only the inputs a vertex
+	/// carries; see [`Graph::displaces`]. Defaults to none.
+	pub displacement: Option<NodeId>,
 }
 
 impl Surface {
@@ -360,10 +364,11 @@ impl Surface {
 	pub const DEFAULT_TRANSLUCENCY: Value = Value::Vector3([0.0, 0.0, 0.0]);
 	pub const DEFAULT_SUBSURFACE_RADIUS: Value = Value::Vector3([0.0, 0.0, 0.0]);
 	pub const DEFAULT_THICKNESS: Value = Value::Float(0.0);
+	pub const DEFAULT_DISPLACEMENT: Value = Value::Vector3([0.0, 0.0, 0.0]);
 
 	/// Lists every input with its name, the type it has to carry, and the value it takes when the graph leaves it
 	/// out, in declaration order. The normal has no constant default: it falls back to the geometric normal.
-	pub fn inputs(&self) -> [(&'static str, Option<NodeId>, Type, Option<Value>); 11] {
+	pub fn inputs(&self) -> [(&'static str, Option<NodeId>, Type, Option<Value>); 12] {
 		[
 			("base_color", self.base_color, Type::Vector3, Some(Self::DEFAULT_BASE_COLOR)),
 			("opacity", self.opacity, Type::Float, Some(Self::DEFAULT_OPACITY)),
@@ -391,6 +396,12 @@ impl Surface {
 				Some(Self::DEFAULT_SUBSURFACE_RADIUS),
 			),
 			("thickness", self.thickness, Type::Float, Some(Self::DEFAULT_THICKNESS)),
+			(
+				"displacement",
+				self.displacement,
+				Type::Vector3,
+				Some(Self::DEFAULT_DISPLACEMENT),
+			),
 		]
 	}
 }
@@ -636,6 +647,12 @@ impl Graph {
 	/// diffuse light of the materials this reports beneath their surface.
 	pub fn is_subsurface(&self) -> bool {
 		self.surface().subsurface_radius.is_some()
+	}
+
+	/// Reports whether the surface sets [`Surface::displacement`], whatever it computes. A renderer moves the vertices
+	/// of the materials this reports before it draws them, and grows their bounds by the material's displacement bound.
+	pub fn displaces(&self) -> bool {
+		self.surface().displacement.is_some()
 	}
 
 	/// Reports whether a node reads the opaque scene behind the surface, which only a blended surface has drawn

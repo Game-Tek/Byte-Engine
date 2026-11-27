@@ -92,12 +92,16 @@ impl ShaderMesh {
 		self.surface = lightmap.rectangle;
 	}
 
-	/// Draws the instance from its own posed vertices, which start at `first_vertex`, instead of its level's. A posed
-	/// instance moved away from what a lightmap holds, so it loses its lightmap.
-	pub(crate) fn set_posed_vertices(&mut self, first_vertex: u32) {
+	/// Draws the instance from its own deformed vertices, which start at `first_vertex`, instead of its level's. A
+	/// deformed instance moved away from what a lightmap holds, so it loses its lightmap.
+	///
+	/// `bound` is how far, in meters, the vertices may leave the level's bounds: a displaced instance's
+	/// displacement bound, which the task shader grows its spheres by, or `None` for a skinned instance, whose pose can
+	/// move them anywhere, so no view culls it.
+	pub(crate) fn set_own_vertices(&mut self, first_vertex: u32, bound: Option<f32>) {
 		self.set_lightmap(InstanceLightmap::NONE);
-		self.level |= MESH_FLAG_SKINNED;
-		self.surface = [first_vertex, 0];
+		self.level |= MESH_FLAG_DEFORMED;
+		self.surface = [first_vertex, bound.map_or(UNBOUNDED_DEFORMATION, deformation_millimeters)];
 	}
 }
 
@@ -117,9 +121,20 @@ const _: () = assert!(
 /// [`ShaderMesh`] flag for a material with both faces visible. Task shaders keep its back-facing meshlets and material
 /// evaluation reverses the normal of its back-facing pixels.
 pub(crate) const MESH_FLAG_DOUBLE_SIDED: u32 = 1 << 24;
-/// [`ShaderMesh`] flag for an instance skinning posed this frame. Posed meshlets can leave their bind-pose bounds, so
-/// task shaders keep all of its meshlets in every view.
-pub(crate) const MESH_FLAG_SKINNED: u32 = 1 << 25;
+/// [`ShaderMesh`] flag for an instance that draws its own vertices, which skinning posed or displacement moved this
+/// frame. Its `surface` holds its first vertex and how far its vertices may leave the level's bounds; see
+/// [`ShaderMesh::set_own_vertices`].
+pub(crate) const MESH_FLAG_DEFORMED: u32 = 1 << 25;
+/// The bound of a deformed instance whose vertices may go anywhere, such as a posed skinned one: task shaders keep all
+/// of its meshlets in every view. The shaders spell it `UNBOUNDED_DEFORMATION`.
+pub(crate) const UNBOUNDED_DEFORMATION: u32 = u32::MAX;
+
+/// Returns a displacement bound in whole millimeters, rounded up so the grown bounds always hold the moved vertices,
+/// as the instance record stores it.
+fn deformation_millimeters(bound: f32) -> u32 {
+	// A bound past what the record holds can't be told from no bound, which culls nothing either.
+	(bound * 1000.0).ceil().clamp(0.0, (UNBOUNDED_DEFORMATION - 1) as f32) as u32
+}
 /// [`ShaderMesh`] flag for a listed instance that draws nothing from where the camera is, such as one out of its
 /// primitive's range or one only rays hit. The passes that build the frame's mesh work give it no work items.
 pub(crate) const MESH_FLAG_HIDDEN: u32 = 1 << 31;
@@ -267,6 +282,43 @@ pub struct LightData {
 	pub(crate) angular_radius_tangent: f32,
 }
 
+impl LightingData {
+	/// Writes the camera `exposure`, the `environment_intensity`, and the first [`MAX_LIGHTS`] of the lights `lights`
+	/// yields into the table, directional lights first and each kind in the order given, and sets both counts. `lights`
+	/// is called twice, once to count the directional lights, and must yield the same lights both times.
+	pub(crate) fn write<I: Iterator<Item = LightData>>(
+		&mut self,
+		exposure: f32,
+		environment_intensity: f32,
+		lights: impl Fn() -> I,
+	) {
+		self.exposure = exposure;
+		self.environment_intensity = environment_intensity;
+		let directional_count = lights().take(MAX_LIGHTS).filter(LightData::is_directional).count();
+		let (mut next_directional, mut next_local) = (0, directional_count);
+		for light in lights().take(MAX_LIGHTS) {
+			let slot = if light.is_directional() {
+				&mut next_directional
+			} else {
+				&mut next_local
+			};
+			self.lights[*slot] = light;
+			*slot += 1;
+		}
+		self.count = next_local as u32;
+		self.directional_count = directional_count as u32;
+	}
+}
+
+impl LightData {
+	/// The `light_type` shaders read for a directional light.
+	pub(crate) const DIRECTIONAL: u32 = 68;
+
+	fn is_directional(&self) -> bool {
+		self.light_type == Self::DIRECTIONAL
+	}
+}
+
 impl Default for LightData {
 	fn default() -> Self {
 		Self {
@@ -279,11 +331,14 @@ impl Default for LightData {
 
 /// The `LightingData` struct is the complete light table and per-frame lighting scales uploaded once per frame.
 ///
-/// Only the first `count` lights are current; shaders never read past them.
+/// Only the first `count` lights are current; shaders never read past them. The table lists its
+/// `directional_count` directional lights first, so material evaluation lights every pixel with them in one uniform
+/// loop and looks up light clusters only for the local lights after them. Fill it with [`Self::write`].
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LightingData {
 	pub count: u32,
+	pub directional_count: u32,
 	/// The camera exposure as a linear factor. Material evaluation multiplies the light it writes by it, so scenes lit
 	/// with real-world intensities stay within the half-float range of the scene color target.
 	pub exposure: f32,
@@ -391,6 +446,9 @@ pub(crate) struct ReflectionShaderParameters {
 	/// Turns the previous frame's device depth `d` into view depth as `numerator / (d + denominator_offset)`.
 	pub(crate) previous_depth_unproject_numerator: f32,
 	pub(crate) previous_depth_unproject_denominator_offset: f32,
+	/// One over each min depth pyramid mip's width and height in `x` and `y`, mip zero first. Each mip halves the one
+	/// above it and rounds down, so a mip's texel scale is not a power of two of mip zero's.
+	pub(crate) pyramid_inverse_extents: [[f32; 4]; 5],
 }
 
 /// The shader-facing structs must keep the exact layouts their GPU buffers are read with.
@@ -429,22 +487,24 @@ const _: () = assert!(std::mem::offset_of!(LightData, ies_c0_tangent) == 88);
 const _: () = assert!(std::mem::offset_of!(LightData, reach) == 92);
 const _: () = assert!(std::mem::offset_of!(LightData, angular_radius_tangent) == 96);
 
-const _: () = assert!(std::mem::size_of::<LightingData>() == 12 + 100 * MAX_LIGHTS);
+const _: () = assert!(std::mem::size_of::<LightingData>() == 16 + 100 * MAX_LIGHTS);
 const _: () = assert!(std::mem::offset_of!(LightingData, count) == 0);
-const _: () = assert!(std::mem::offset_of!(LightingData, exposure) == 4);
-const _: () = assert!(std::mem::offset_of!(LightingData, environment_intensity) == 8);
-const _: () = assert!(std::mem::offset_of!(LightingData, lights) == 12);
+const _: () = assert!(std::mem::offset_of!(LightingData, directional_count) == 4);
+const _: () = assert!(std::mem::offset_of!(LightingData, exposure) == 8);
+const _: () = assert!(std::mem::offset_of!(LightingData, environment_intensity) == 12);
+const _: () = assert!(std::mem::offset_of!(LightingData, lights) == 16);
 
 const _: () = assert!(std::mem::size_of::<LightClusterParameters>() == 64);
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, edge_slopes) == 48);
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, near) == 56);
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, depth_slice_scale) == 60);
 
-const _: () = assert!(std::mem::size_of::<ReflectionShaderParameters>() == 80);
+const _: () = assert!(std::mem::size_of::<ReflectionShaderParameters>() == 160);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_exposure) == 64);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, history_valid) == 68);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_numerator) == 72);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_denominator_offset) == 76);
+const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, pyramid_inverse_extents) == 80);
 
 /// The `MaterialEvaluationPushConstant` struct mirrors the push constant of the material evaluation shaders, which
 /// `shader_generator.rs` declares: what one dispatch shades and which lighting and debug views it uses.
@@ -503,5 +563,30 @@ mod tests {
 		assert!(!material_data.set_textures([Some(3)]));
 		assert_eq!(material_data.textures[0], 3);
 		assert!(material_data.textures[1..].iter().all(|index| *index == u32::MAX));
+	}
+
+	/// Verifies the light table lists its directional lights first, each kind in scene order, and counts both, so
+	/// material evaluation's sun loop and cluster loop between them visit every light once.
+	#[test]
+	fn light_table_lists_directional_lights_first() {
+		// Point lights 0 and 2 and cone 3 around suns 1 and 4, told apart by their red channel.
+		let light = |light_type: u32, tag: f32| LightData {
+			light_type,
+			color: ghi::pod::Vec3f::new(tag, 0.0, 0.0),
+			..LightData::default()
+		};
+		let scene = [
+			light(0, 0.0),
+			light(LightData::DIRECTIONAL, 1.0),
+			light(0, 2.0),
+			light(1, 3.0),
+			light(LightData::DIRECTIONAL, 4.0),
+		];
+		let mut table: Box<LightingData> = bytemuck::allocation::zeroed_box();
+		table.write(1.0, 1.0, || scene.iter().copied());
+
+		assert_eq!((table.count, table.directional_count), (5, 2));
+		let order: Vec<f32> = table.lights[..5].iter().map(|light| light.color.x).collect();
+		assert_eq!(order, [1.0, 4.0, 0.0, 2.0, 3.0]);
 	}
 }

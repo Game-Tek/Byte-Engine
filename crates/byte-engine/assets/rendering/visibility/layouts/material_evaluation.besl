@@ -33,6 +33,8 @@ Light: struct {
 // The light table outgrows constant-buffer limits, so it is a read-only storage buffer.
 LightingData: struct {
 	light_count: u32,
+	// The table lists its directional lights first; this many of them.
+	directional_light_count: u32,
 	exposure: f32,
 	environment_intensity: f32,
 	lights: Light[1024],
@@ -56,6 +58,9 @@ ReflectionParameters: struct {
 	history_valid: u32,
 	previous_depth_unproject_numerator: f32,
 	previous_depth_unproject_denominator_offset: f32,
+	// One over each min depth pyramid mip's extent in x and y, mip zero first, which turn a cell into the coordinate a
+	// reflection ray reads it at.
+	pyramid_inverse_extents: vec4f[5],
 }
 
 // The backdrop's light blends between pixels, so a refracted lookup moves smoothly. Its depth reads the pixel it falls
@@ -84,7 +89,7 @@ MaterialEvaluation: layer {
 	// The sun's resolved visibility per opaque pixel, one channel per sun slot.
 	sun_visibility: descriptor<{ type: Texture2D, binding: 9, access: read }>;
 	reflection_parameters: descriptor<{ type: ReflectionParameters, binding: 10, access: read, memory: constant }>;
-	// Mip zero of the linear depth pyramid, which reflection rays march and the indirect diffuse upsample reads.
+	// The min depth pyramid, whose mips reflection rays walk and whose mip zero the indirect diffuse upsample reads.
 	depth_pyramid: descriptor<{ type: Texture2D, binding: 11, access: read, sampler: reflection_texel }>;
 	// The previous frame's lit image and reverse-Z depth, which reflection rays read the light at their hit from.
 	previous_lit: descriptor<{ type: Texture2D, binding: 12, access: read, sampler: reflection_texel }>;

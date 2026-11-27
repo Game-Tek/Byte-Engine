@@ -968,12 +968,7 @@ impl Bake {
 				scene.lights.len()
 			);
 		}
-		lighting.count = scene.lights.len().min(MAX_LIGHTS) as u32;
-		lighting.exposure = 1.0;
-		lighting.environment_intensity = environment_intensity;
-		for (destination, light) in lighting.lights.iter_mut().zip(&scene.lights) {
-			*destination = *light;
-		}
+		lighting.write(1.0, environment_intensity, || scene.lights.iter().copied());
 
 		let meshes_buffer = upload(render, "Lightmap Bake Meshes", &meshes);
 		let materials_buffer = upload(render, "Lightmap Bake Materials", &materials);

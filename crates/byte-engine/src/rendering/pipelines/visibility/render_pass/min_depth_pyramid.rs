@@ -13,13 +13,19 @@ use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, Sink};
 
-/// Mips zero through two hold half, quarter, and eighth sink resolution. Nothing reads full-resolution linear depth, so
-/// the pyramid starts at half resolution.
-pub(super) const MIN_DEPTH_PYRAMID_MIP_COUNT: u32 = 3;
+/// Mips zero through four hold half down to one thirty-second of the sink resolution. Nothing reads full-resolution
+/// linear depth, so the pyramid starts at half resolution. Ambient occlusion reads mips zero through two; reflection
+/// rays skip open space through all of them.
+pub(super) const MIN_DEPTH_PYRAMID_MIP_COUNT: u32 = 5;
 
 /// The pyramid's mips, as `layouts/depth_pyramid.besl` names the image each one is written through.
-const REDUCED_DEPTH_NAMES: [&str; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] =
-	["reduced_depth_1", "reduced_depth_2", "reduced_depth_3"];
+const REDUCED_DEPTH_NAMES: [&str; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] = [
+	"reduced_depth_1",
+	"reduced_depth_2",
+	"reduced_depth_3",
+	"reduced_depth_4",
+	"reduced_depth_5",
+];
 
 /// The smallest side the pyramid's mip zero may have: each mip halves it, and the last one must keep a texel.
 const MIN_PYRAMID_SIDE: u32 = 1 << (MIN_DEPTH_PYRAMID_MIP_COUNT - 1);
@@ -34,6 +40,19 @@ fn pyramid_extent(half_extent: Extent) -> Extent {
 		half_extent.width().max(MIN_PYRAMID_SIDE),
 		half_extent.height().max(MIN_PYRAMID_SIDE),
 	)
+}
+
+/// Returns one over the width and height of each mip of the pyramid a sink of `sink_extent` gets, mip zero first, in
+/// `x` and `y` of each entry.
+///
+/// Reflection rays read the pyramid's cells at these scales, since each mip rounds its halved extent down and its
+/// scale is not a power of two of mip zero's.
+pub(super) fn mip_inverse_extents(sink_extent: Extent) -> [[f32; 4]; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] {
+	let extent = pyramid_extent(sink_extent.scaled_down(2));
+	std::array::from_fn(|level| {
+		let mip = extent.mip(level as u32);
+		[1.0 / mip.width() as f32, 1.0 / mip.height() as f32, 0.0, 0.0]
+	})
 }
 
 /// The `ScreenViewData` struct gives half-resolution screen-space passes compact camera reconstruction constants.
@@ -116,7 +135,7 @@ pub(super) struct MinDepthPyramidPass {
 	pipelines: Pipelines<1>,
 	/// The half-resolution camera constants that match the pyramid's mip zero.
 	pub(super) view_data: ghi::BufferHandle<ScreenViewData>,
-	/// The pyramid whose mips zero through two hold nearest positive linear depth from half resolution down.
+	/// The pyramid whose mips zero through four hold nearest positive linear depth from half resolution down.
 	pub(super) min_depth_pyramid: ghi::ImageHandle,
 }
 
@@ -138,11 +157,11 @@ impl MinDepthPyramidPass {
 		receiver_fit: ghi::BaseBufferHandle,
 	) -> Self {
 		let view_data = context.build_buffer(super::frame_buffer("Half Resolution View Data"));
-		// The initial 8x8 allocation keeps all declared mips valid before the first sink resize.
+		// The initial allocation keeps all declared mips valid before the first sink resize.
 		let min_depth_pyramid = context.build_image(
 			ghi::resources::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage | ghi::Uses::Image)
 				.name("Min Depth Pyramid")
-				.extent(Extent::square(8))
+				.extent(Extent::square(MIN_PYRAMID_SIDE))
 				.mip_levels(MIN_DEPTH_PYRAMID_MIP_COUNT)
 				.copies(ghi::Copies::PerFrame),
 		);
@@ -153,8 +172,8 @@ impl MinDepthPyramidPass {
 			set_layouts::DEPTH_PYRAMID,
 			"Min Depth Pyramid Descriptor Set",
 			|set| {
-				let [first, second, third] =
-					[0, 1, 2].map(|mip| set.image_mip(REDUCED_DEPTH_NAMES[mip], min_depth_pyramid, mip as u32));
+				let [first, second, third, fourth, fifth] =
+					[0, 1, 2, 3, 4].map(|mip| set.image_mip(REDUCED_DEPTH_NAMES[mip], min_depth_pyramid, mip as u32));
 				[
 					set.sampled("source_depth", depth, point_sampler),
 					// The directional shadow receiver bounds the pass finds, and the CPU's cascade fit they are measured
@@ -164,6 +183,8 @@ impl MinDepthPyramidPass {
 					first,
 					second,
 					third,
+					fourth,
+					fifth,
 				]
 			},
 		);
@@ -231,6 +252,20 @@ mod tests {
 
 	use super::*;
 	use crate::rendering::View;
+
+	/// Verifies each mip's texel scale follows the extent the mip has, which rounds its halved size down, and not a
+	/// power of two of mip zero's.
+	#[test]
+	fn mip_inverse_extents_follow_each_rounded_down_mip() {
+		let scales = mip_inverse_extents(Extent::rectangle(3840, 2036));
+		// Half of 2036 is 1018, which halves to 509, 254, 127, and 63.
+		for (scale, [width, height]) in scales
+			.iter()
+			.zip([[1920, 1018], [960, 509], [480, 254], [240, 127], [120, 63]])
+		{
+			assert_eq!([scale[0], scale[1]], [1.0 / width as f32, 1.0 / height as f32]);
+		}
+	}
 
 	#[test]
 	fn screen_view_reconstructs_pixel_rays_and_reversed_depth() {

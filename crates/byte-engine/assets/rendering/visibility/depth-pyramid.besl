@@ -1,6 +1,6 @@
 // Converts reversed visibility depth into positive linear distance and reduces it conservatively, keeping the nearest
 // nonzero depth of each footprint: every 16x16 workgroup reads one 32x32 tile of the depth buffer once, as texel
-// quads, and emits the pyramid's half-, quarter-, and eighth-resolution mips from workgroup memory.
+// quads, and emits the pyramid's five mips, from half resolution down to one thirty-second, from workgroup memory.
 //
 // The same read serves the directional shadow cascade fit. For each sun the push constant asks for, each thread also
 // folds its pixels into the box its cascade's receivers fill, the workgroup merges threads with shared atomics, and
@@ -19,8 +19,9 @@ push_constant: push_constant {
 	fitted_suns: u32,
 }
 
-// The workgroup's 16x16 half-resolution depths, then its 8x8 quarter-resolution depths after them.
-shared_depth: workgroup<f32, 320>;
+// The workgroup's 16x16 half-resolution depths, then its 8x8 quarter-, 4x4 eighth-, and 2x2 sixteenth-resolution
+// depths after them.
+shared_depth: workgroup<f32, 340>;
 // Per thread, the fitted box its pixels fill, or NO_CASCADE, and the box: lower x, y, z, then upper x, y, z.
 shared_box_cascade: workgroup<u32, 256>;
 shared_box_bounds: workgroup<f32, 1536>;
@@ -29,6 +30,8 @@ tile_bounds: workgroup<atomicu32, 96>;
 DEPTH_PYRAMID_WORKGROUP_WIDTH: const u32 = 16;
 DEPTH_PYRAMID_WORKGROUP_SIZE: const u32 = 256;
 DEPTH_PYRAMID_LEVEL_2_OFFSET: const u32 = 256;
+DEPTH_PYRAMID_LEVEL_3_OFFSET: const u32 = 320;
+DEPTH_PYRAMID_LEVEL_4_OFFSET: const u32 = 336;
 // A thread's quad, plus the depth buffer's last column and row at odd extents, which no quad covers.
 DEPTH_PYRAMID_PIXELS_PER_THREAD: const u32 = 9;
 // Threads that combine the workgroup's boxes before they merge, sixteen boxes each.
@@ -292,10 +295,40 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
 			nearest_nonzero(shared_depth[source_index + 8], shared_depth[source_index + 9])
 		);
+		shared_depth[DEPTH_PYRAMID_LEVEL_3_OFFSET + lane] = level_3_depth;
 		let output_coordinate: vec2u = workgroup_origin / vec2u(4, 4) + level_coordinate;
 		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_3);
 		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
 			write(depth_pyramid.reduced_depth_3, output_coordinate, vec4f(level_3_depth, 0.0, 0.0, 1.0));
+		}
+	}
+	workgroup_barrier();
+
+	// The two coarsest mips, whose large cells let reflection rays skip open space, take four lanes and then one.
+	if (lane < 4) {
+		let level_coordinate: vec2u = vec2u(lane % 2, lane / 2);
+		let source_index: u32 = DEPTH_PYRAMID_LEVEL_3_OFFSET + level_coordinate.y * 2 * 4 + level_coordinate.x * 2;
+		let level_4_depth: f32 = nearest_nonzero(
+			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
+			nearest_nonzero(shared_depth[source_index + 4], shared_depth[source_index + 5])
+		);
+		shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + lane] = level_4_depth;
+		let output_coordinate: vec2u = workgroup_origin / vec2u(8, 8) + level_coordinate;
+		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_4);
+		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
+			write(depth_pyramid.reduced_depth_4, output_coordinate, vec4f(level_4_depth, 0.0, 0.0, 1.0));
+		}
+	}
+	workgroup_barrier();
+	if (lane == 0) {
+		let level_5_depth: f32 = nearest_nonzero(
+			nearest_nonzero(shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET], shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 1]),
+			nearest_nonzero(shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 2], shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 3])
+		);
+		let output_coordinate: vec2u = workgroup_origin / vec2u(16, 16);
+		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_5);
+		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
+			write(depth_pyramid.reduced_depth_5, output_coordinate, vec4f(level_5_depth, 0.0, 0.0, 1.0));
 		}
 	}
 

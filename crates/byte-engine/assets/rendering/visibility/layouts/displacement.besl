@@ -1,0 +1,13 @@
+// The descriptor set of the displacement pass: the resident vertex streams it moves each displaced instance's range
+// of. The pass binds the scene set first, and reads the instance, its material, and its textures from there.
+
+DisplacementVertices: layer {
+	// The resident positions, sized by the geometry capacity. The pass reads each vertex's rest position, the level's
+	// or the one skinning posed this frame, and writes the moved one into the instance's own range.
+	vertex_positions: descriptor<{ type: vec3f[], binding: 0, access: read_write, memory: device }>;
+	// Octahedrally encoded unit normals, as the loader writes them. The pass copies a rest normal into the instance's
+	// range when skinning didn't write one there.
+	vertex_normals: descriptor<{ type: vec2u16[], binding: 1, access: read_write, memory: device }>;
+	// Each moved vertex's position in the previous frame, which the velocity stage reads.
+	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 2, access: write, memory: device }>;
+}

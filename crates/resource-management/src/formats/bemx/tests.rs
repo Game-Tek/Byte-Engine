@@ -251,6 +251,28 @@ fn subsurface_inputs_make_subsurface_and_translucent_graphs() {
 	.expect_err("a thickness together with a translucency should not parse");
 }
 
+/// A graph displaces when its surface sets `displacement`, a world-space offset, so only a `vector3` connects to it.
+#[test]
+fn displacement_makes_a_displacing_graph() {
+	let sway = json::parse(
+		r#"{ nodes: [
+			{ name: "normal", node: "normal" },
+			{ name: "lift", node: "multiply", in1: "normal", in2: 0.1 },
+			{ name: "surface", node: "surface", displacement: "lift" },
+		] }"#,
+	)
+	.expect("a surface with a displacement should parse");
+	assert!(sway.displaces());
+
+	let stone = json::parse(r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.9 }] }"#)
+		.expect("a surface without a displacement should parse");
+	assert!(!stone.displaces());
+
+	let along_normal = json::parse(r#"{ nodes: [{ name: "surface", node: "surface", displacement: 0.1 }] }"#)
+		.expect_err("a float displacement should not parse");
+	assert!(along_normal.to_string().contains("'displacement'"), "{along_normal}");
+}
+
 #[test]
 fn json_error_messages_name_the_node_and_the_likely_cause() {
 	let error = json::parse(r#"{ nodes: [{ name: "surface", node: "surface", metalness: [1.0, 0.0] }] }"#)

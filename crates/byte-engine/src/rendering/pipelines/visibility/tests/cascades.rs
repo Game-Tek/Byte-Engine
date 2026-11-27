@@ -122,11 +122,8 @@ pub(super) fn run_receiver_bounds(scene: &ReceiverFitScene) -> besl::vm::Buffer 
 	let half_extent = RECEIVER_FIT_EXTENT / 2;
 	let mut depth = Texture::from_texels(RECEIVER_FIT_EXTENT, RECEIVER_FIT_EXTENT, &scene.device_depth);
 	let mut view = half_resolution_view_data(&program, half_extent, half_extent);
-	let mut reduced = [
-		empty_image(half_extent, half_extent),
-		empty_image(half_extent / 2, half_extent / 2),
-		empty_image(half_extent / 4, half_extent / 4),
-	];
+	let mut reduced: [Texture; 5] =
+		std::array::from_fn(|level| empty_image((half_extent >> level).max(1), (half_extent >> level).max(1)));
 	let mut fit = receiver_fit_buffer(&program, RECEIVER_FIT, &scene.shader_data);
 	let mut bounds = program.buffer(RECEIVER_BOUNDS);
 	let mut push_constant = program.push_constant_buffer();
@@ -139,13 +136,12 @@ pub(super) fn run_receiver_bounds(scene: &ReceiverFitScene) -> besl::vm::Buffer 
 			tile % tiles * DEPTH_PYRAMID_WORKGROUP_WIDTH,
 			tile / tiles * DEPTH_PYRAMID_WORKGROUP_HEIGHT,
 		];
-		let [reduced_1, reduced_2, reduced_3] = &mut reduced;
 		let mut descriptors = program.bindings();
 		descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
 		descriptors.bind_texture("source_depth", &mut depth);
-		descriptors.bind_image("reduced_depth_1", reduced_1);
-		descriptors.bind_image("reduced_depth_2", reduced_2);
-		descriptors.bind_image("reduced_depth_3", reduced_3);
+		for (name, image) in REDUCED_DEPTH_NAMES.into_iter().zip(&mut reduced) {
+			descriptors.bind_image(name, image);
+		}
 		descriptors.bind_buffer(RECEIVER_BOUNDS, &mut bounds);
 		descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
 		descriptors.bind_push_constant(&mut push_constant);

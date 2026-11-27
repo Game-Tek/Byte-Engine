@@ -10,7 +10,7 @@ use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
 };
-use super::layout::shader_data::{MESH_FLAG_DOUBLE_SIDED, MESH_FLAG_SKINNED};
+use super::layout::shader_data::{MESH_FLAG_DEFORMED, MESH_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
 use crate::rendering::shaders::shader_vm_test::{
 	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at,
 };
@@ -74,6 +74,14 @@ const PYRAMID_WORKGROUP_SIZE: usize = 32;
 const DEPTH_PYRAMID_WORKGROUP_WIDTH: u32 = 16;
 const DEPTH_PYRAMID_WORKGROUP_HEIGHT: u32 = 16;
 const DEPTH_PYRAMID_WORKGROUP_SIZE: usize = 256;
+/// The images the linear depth pyramid pass writes its five mips through, from half resolution down.
+const REDUCED_DEPTH_NAMES: [&str; 5] = [
+	"reduced_depth_1",
+	"reduced_depth_2",
+	"reduced_depth_3",
+	"reduced_depth_4",
+	"reduced_depth_5",
+];
 const PIXEL_MAPPING_WORKGROUP_WIDTH: u32 = 16;
 const PIXEL_MAPPING_WORKGROUP_SIZE: usize = 256;
 /// The 8x8 workgroup most visibility compute passes use, such as the material count, the occlusion pyramid, the GTAO

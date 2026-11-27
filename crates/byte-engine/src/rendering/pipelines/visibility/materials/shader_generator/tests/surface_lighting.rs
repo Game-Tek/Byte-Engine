@@ -175,6 +175,8 @@ pub(super) fn coupled_diffuse_conserves_energy_and_lights_rough_surfaces_at_graz
 ///   squared fit, and keeps none 0.77 or more below the surface's plane.
 /// - Cone-cone specular occlusion keeps a whole reflection the open directions hold, none of one they can't, and, for a
 ///   lobe wider than the open cone, the share of the lobe's solid angle the cone covers.
+/// - Lagarde's specular occlusion keeps a whole reflection of an open surface, none of a closed one seen edge on, and
+///   between them follows `clamp((N·V + v)^(2^(−16α − 1)) − 1 + v, 0, 1)`.
 /// - GTAO darkens a traced source's light only by the occlusion it finds beyond the source's own: not at all where it
 ///   finds less or where no ray reached the environment, and by the ratio of the two where it finds more.
 #[test]
@@ -193,6 +195,9 @@ pub(super) fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 			results.smooth_inside = cone_specular_occlusion(up, up, 0.5, 0.1);
 			results.smooth_outside = cone_specular_occlusion(up, side, 0.5, 0.1);
 			results.rough_inside = cone_specular_occlusion(up, up, 0.5, 1.0);
+			results.lagarde_open = lagarde_specular_occlusion(0.7, 1.0, 0.5);
+			results.lagarde_closed = lagarde_specular_occlusion(0.0, 0.0, 0.5);
+			results.lagarde_half = lagarde_specular_occlusion(0.5, 0.5, 0.25);
 			results.same = traced_light_occlusion(0.5, 0.5);
 			results.gtao_sees_less = traced_light_occlusion(0.8, 0.5);
 			results.gtao_sees_more = traced_light_occlusion(0.4, 0.8);
@@ -204,6 +209,7 @@ pub(super) fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 			HORIZON_OCCLUSION_SOURCE,
 			FAST_ACOS_SOURCE,
 			CONE_SPECULAR_OCCLUSION_SOURCE,
+			LAGARDE_SPECULAR_OCCLUSION_SOURCE,
 			TRACED_LIGHT_OCCLUSION_SOURCE,
 		],
 		members(
@@ -218,6 +224,9 @@ pub(super) fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 				"smooth_inside",
 				"smooth_outside",
 				"rough_inside",
+				"lagarde_open",
+				"lagarde_closed",
+				"lagarde_half",
 				"same",
 				"gtao_sees_less",
 				"gtao_sees_more",
@@ -229,6 +238,8 @@ pub(super) fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 	// A visibility of one half opens a cone whose cosine is √0.5. A lobe of α = 1 has a cosine of 0.1 and holds that
 	// whole cone, so it keeps the ratio of the two caps.
 	let rough_inside = (1.0 - 0.5f32.sqrt()) / (1.0 - 0.1);
+	// N·V + v = 1 at α = 0.25 raises one to 2^−5, which leaves the visibility itself.
+	let lagarde_half = 0.5;
 	for (name, expected) in [
 		("above", 1.0),
 		("along", 1.0),
@@ -239,6 +250,9 @@ pub(super) fn reflection_and_traced_light_occlusion_in_the_besl_vm() {
 		("smooth_inside", 1.0),
 		("smooth_outside", 0.0),
 		("rough_inside", rough_inside),
+		("lagarde_open", 1.0),
+		("lagarde_closed", 0.0),
+		("lagarde_half", lagarde_half),
 		("same", 1.0),
 		("gtao_sees_less", 1.0),
 		("gtao_sees_more", 0.5),

@@ -1059,6 +1059,7 @@ mod tests {
 					variables: Vec::new(),
 					alpha_mode: crate::types::AlphaMode::Mask(0.5),
 					double_sided: true,
+					displacement_bound: 0.0,
 				})
 				.expect("variant should serialize"),
 				None,

@@ -856,6 +856,43 @@ async fn reading_the_backdrop_needs_a_blended_material() {
 	}
 }
 
+/// A material whose graph displaces its vertices bakes only with a `displacement_bound` of zero or more meters, which
+/// its variants keep or replace, and a material whose graph doesn't displace them can't name one.
+#[r#async::test]
+async fn displacement_needs_a_bound() {
+	const SWAY_GRAPH: &str = r#"{
+		nodes: [
+			{ name: "strength", node: "parameter", parameter: "strength", type: "float" },
+			{ name: "normal", node: "normal" },
+			{ name: "lift", node: "multiply", in1: "normal", in2: "strength" },
+			{ name: "surface", node: "surface", displacement: "lift" },
+		],
+	}"#;
+
+	let asset_manager = coverage_asset_manager(
+		SWAY_GRAPH,
+		r#""displacement_bound": 0.25,"#,
+		&[("kept", ""), ("wider", r#", "displacement_bound": 0.5"#)],
+	);
+	let resource_storage_backend = asset_manager.memory_storage();
+	for (id, bound) in [("kept.bema", 0.25), ("wider.bema", 0.5)] {
+		let _: ReferenceModel<VariantModel> = asset_manager
+			.bake_if_not_exists(id)
+			.await
+			.unwrap_or_else(|error| panic!("Failed to bake variant {id}: {error:?}"));
+		assert_eq!(stored_variant(&resource_storage_backend, id).displacement_bound, bound);
+	}
+
+	for fields in ["", r#""displacement_bound": -0.1,"#, r#""displacement_bound": "0.25","#] {
+		let asset_manager = coverage_asset_manager(SWAY_GRAPH, fields, &[]);
+		let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
+		assert!(baked.is_err(), "fields {fields:?} should fail the bake");
+	}
+	let asset_manager = coverage_asset_manager(COVERAGE_GRAPH, r#""displacement_bound": 0.25,"#, &[]);
+	let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
+	assert!(baked.is_err(), "a bound on a graph that doesn't displace should fail the bake");
+}
+
 /// A DX12 bake compiles one variant of a shader per distinct set of constants the variants give it, so variants
 /// with equal values, in any order, share one, and a stage whose material has no shader, or that takes no
 /// constants, compiles none.

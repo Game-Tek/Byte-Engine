@@ -184,7 +184,7 @@ impl PreparedMesh {
 			streams,
 			primitives: vec![PreparedPrimitive {
 				primitive: MeshPrimitive {
-					lods: MeshLods::single(meshlets.len() as u32),
+					lods: MeshLods::single(meshlets.len() as u32, positions.len() as u32),
 					bounding_sphere: level.bounding_sphere,
 					vertex_count: positions.len() as u32,
 					flat_triangle_count,
@@ -728,6 +728,7 @@ impl ResourcePlan {
 			for (level, lod) in primitive.lods.iter().enumerate() {
 				lods[level] = MeshLod {
 					meshlet_count: lod.meshlet_count,
+					vertex_count: lod.vertex_count,
 					error: lod.error,
 					..MeshLod::default()
 				};

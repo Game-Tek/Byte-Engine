@@ -660,3 +660,59 @@ fn converted_textured_material_lowers_to_besl_that_lexes() {
 		},
 	);
 }
+
+/// Wraps a surface shader and a displacement shader in the material that selects both.
+fn displaced_material(displacement: &str) -> String {
+	format!(
+		"<standard_surface name=\"shader\" type=\"surfaceshader\"/>\n{displacement}\n<surfacematerial name=\"M\" type=\"material\">\n\t<input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"shader\"/>\n\t<input name=\"displacementshader\" type=\"displacementshader\" nodename=\"displace\"/>\n</surfacematerial>"
+	)
+}
+
+#[test]
+fn a_float_displacement_moves_vertices_along_the_normal_by_its_scale() {
+	with_conversion(
+		&displaced_material(
+			r#"<displacement name="displace" type="displacementshader">
+				<input name="displacement" type="float" value="0.25"/>
+				<input name="scale" type="float" value="2.0"/>
+			</displacement>"#,
+		),
+		|conversion| {
+			let graph = &conversion.graph;
+			let displacement = graph.surface().displacement.expect("the material should displace");
+			let Node::Binary {
+				operator: BinaryOperator::Multiply,
+				left,
+				right,
+			} = graph.node(displacement)
+			else {
+				panic!("the displacement should scale the normal");
+			};
+			assert_eq!(graph.node(*left), &Node::Normal);
+			assert_eq!(evaluate(graph, *right), [0.5]);
+		},
+	);
+
+	// A material without a displacement shader keeps its vertices where they are.
+	with_conversion(
+		&material(r#"<standard_surface name="shader" type="surfaceshader"/>"#),
+		|conversion| {
+			assert!(!conversion.graph.displaces());
+		},
+	);
+}
+
+#[test]
+fn a_vector_displacement_is_reported() {
+	let error = failure(&displaced_material(
+		r#"<displacement name="displace" type="displacementshader">
+			<input name="displacement" type="vector3" value="0.0, 0.1, 0.0"/>
+		</displacement>"#,
+	));
+	assert_eq!(
+		error,
+		ConvertError::VectorDisplacement {
+			node: "displace".to_string()
+		}
+	);
+}

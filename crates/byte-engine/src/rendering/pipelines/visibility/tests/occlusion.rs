@@ -130,7 +130,7 @@ pub(super) fn task_main_keeps_meshlets_the_occlusion_pyramid_cannot_see_whole() 
 #[test]
 pub(super) fn task_main_keeps_skinned_meshlets_behind_the_occlusion_pyramid() {
 	let skinned = TaskMeshFixture {
-		flags: MESH_FLAG_SKINNED,
+		flags: MESH_FLAG_DEFORMED,
 		..Default::default()
 	};
 

@@ -194,6 +194,7 @@ pub const KINDS: &[NodeKind] = &[
 			unset("translucency"),
 			unset("subsurface_radius"),
 			unset("thickness"),
+			unset("displacement"),
 		],
 		settings: &[],
 		produces: false,

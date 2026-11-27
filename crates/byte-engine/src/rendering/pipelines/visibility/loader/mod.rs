@@ -13,6 +13,9 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+mod environment;
+pub(crate) use environment::{EnvironmentMaps, load_environment_maps};
+
 use std::sync::{Arc, Mutex};
 
 use ghi::submission::frame::Frame as _;
@@ -32,7 +35,7 @@ use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::HashMap;
 
-use super::materials::features::{COVERAGE_SHADERS, MaterialEvaluationMode, UberVariant};
+use super::materials::features::{COVERAGE_SHADERS, DISPLACEMENT_SHADER, MaterialEvaluationMode, UberVariant};
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, MeshData, PreparedLevels, PreparedMesh,
 	PrimitiveBlock, PrimitiveLevels, RetiredRanges,
@@ -40,7 +43,7 @@ use super::geometry::{
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
 use super::geometry::lod::MeshLods;
 use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
-use super::materials::shader_generator::{coverage_arm_key, material_specializations, uber_arm_key};
+use super::materials::shader_generator::{coverage_arm_key, displacement_arm_key, material_specializations, uber_arm_key};
 use crate::core::EntityHandle;
 use crate::rendering::resources::loading::UploadStagingArena;
 use crate::rendering::resources::loading::{
@@ -87,6 +90,8 @@ pub(crate) enum VisibilityLoadKey {
 	UberShader(UberVariant),
 	/// Both coverage shaders and the masked raster pipelines they are the fragments of.
 	CoverageShaders,
+	/// The displacement shader and its pipeline.
+	DisplacementShader,
 }
 
 impl std::fmt::Display for VisibilityLoadKey {
@@ -105,6 +110,7 @@ impl std::fmt::Display for VisibilityLoadKey {
 			Self::MeshLevels(key) => write!(formatter, "finer detail levels of mesh {key:?}"),
 			Self::UberShader(variant) => write!(formatter, "uber shader {}", variant.shader()),
 			Self::CoverageShaders => write!(formatter, "coverage shaders {COVERAGE_SHADERS:?}"),
+			Self::DisplacementShader => write!(formatter, "displacement shader {DISPLACEMENT_SHADER}"),
 		}
 	}
 }
@@ -143,6 +149,9 @@ pub(crate) enum VisibilityLoadRequest {
 	/// Both coverage shaders, and the masked raster pipelines that take them as fragments. Requested again, they bake
 	/// again as [`Self::UberShader`] does.
 	CoverageShaders,
+	/// The displacement shader, and the compute pipeline that runs it. Requested again, it bakes again as
+	/// [`Self::UberShader`] does.
+	DisplacementShader,
 }
 
 /// The `CoveragePipelines` struct holds the masked raster pipelines: each pass's one-sided and double-sided pipeline,
@@ -170,6 +179,19 @@ impl<P: Copy> CoveragePipelines<P> {
 	}
 }
 
+/// The `MaterialDisplacement` struct is what the displacement pass needs to know of a material whose graph moves its
+/// vertices.
+///
+/// [`describe_material`] reads it from the material variant; the pipeline manager gives each displaced instance its
+/// own vertices and lists its dispatch with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaterialDisplacement {
+	/// The material's key in the displacement shader; see [`displacement_arm_key`].
+	pub(crate) arm: u32,
+	/// The longest offset, in meters, the material moves a vertex by, which grows its instances' bounds.
+	pub(crate) bound: f32,
+}
+
 /// The `MaterialEvaluator` enum names what evaluates a material, by the mode the project chose. The loader holds a
 /// pipeline as its request, `PipelineRef`, and the renderer as the compiled `ghi::PipelineHandle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +216,8 @@ pub(crate) struct ResidentMaterial {
 	pub(crate) double_sided: bool,
 	/// The material's key in the coverage shaders, when it is masked; see [`coverage_arm_key`].
 	pub(crate) coverage_arm: Option<u32>,
+	/// How the material moves its vertices, when its graph displaces them.
+	pub(crate) displacement: Option<MaterialDisplacement>,
 	pub(crate) texture_slots: Vec<Option<u32>>,
 	/// The material's dynamic parameters with their default values, in the order its program reads them.
 	pub(crate) parameters: Box<[DynamicParameter]>,
@@ -333,6 +357,11 @@ pub(crate) enum VisibilityResident {
 		keys: Box<[u32]>,
 		pipelines: CoveragePipelines<PipelineRef>,
 	},
+	/// The displacement shader's arm keys and its pipeline, which may still be compiling.
+	DisplacementShader {
+		keys: Box<[u32]>,
+		pipeline: PipelineRef,
+	},
 }
 
 /// The `VisibilityLoaderEvent` enum is the renderer's complete view of visibility resource loading.
@@ -380,6 +409,15 @@ pub(crate) enum VisibilityLoaderEvent {
 	},
 	/// The coverage shaders failed to load or compile. The masked passes keep the pipelines they had.
 	CoverageShadersUnavailable {
+		error: LoadError,
+	},
+	/// The displacement shader compiled. It holds the arms of `keys`, in ascending order.
+	DisplacementShaderReady {
+		keys: Box<[u32]>,
+		pipeline: ghi::PipelineHandle,
+	},
+	/// The displacement shader failed to load or compile. Displaced instances keep the shader they had.
+	DisplacementShaderUnavailable {
 		error: LoadError,
 	},
 	MaterialUnavailable {
@@ -451,6 +489,8 @@ pub(crate) struct VisibilityLoaderClient {
 	uber_shaders: [Option<UberShaderPublication>; 4],
 	/// The latest coverage shaders' keys and masked pipelines, until every pipeline compiles.
 	coverage_shaders: Option<(Box<[u32]>, CoveragePipelines<PipelineRef>)>,
+	/// The latest displacement shader, until its pipeline compiles.
+	displacement_shader: Option<UberShaderPublication>,
 	/// Reports rebaked material variants, so their materials load again.
 	#[cfg(debug_assertions)]
 	resource_updates: resource_management::resource::ResourceUpdateListener,
@@ -645,6 +685,19 @@ impl VisibilityLoaderClient {
 		self.client.reload(VisibilityLoadRequest::CoverageShaders);
 	}
 
+	/// Requests the displacement shader. It reaches the renderer as [`VisibilityLoaderEvent::DisplacementShaderReady`]
+	/// once its pipeline compiles.
+	pub(crate) fn request_displacement_shader(&mut self) {
+		self.client.request(VisibilityLoadRequest::DisplacementShader);
+	}
+
+	/// Requests the displacement shader again, which bakes it from every material the store now holds. Development
+	/// builds call it when a displacing material the published shader lacks is ready.
+	#[cfg(debug_assertions)]
+	pub(crate) fn rebake_displacement_shader(&mut self) {
+		self.client.reload(VisibilityLoadRequest::DisplacementShader);
+	}
+
 	/// Requests one uber material evaluation shader again, which bakes it from every material the store now holds.
 	/// Development builds call it when a material the published shader lacks is ready.
 	#[cfg(debug_assertions)]
@@ -769,6 +822,10 @@ impl VisibilityLoaderClient {
 						self.coverage_shaders = Some((keys, pipelines));
 						continue;
 					}
+					VisibilityResident::DisplacementShader { keys, pipeline } => {
+						self.displacement_shader = Some(UberShaderPublication { keys, pipeline });
+						continue;
+					}
 					VisibilityResident::Texture {
 						id,
 						array,
@@ -822,6 +879,7 @@ impl VisibilityLoaderClient {
 				LoaderEvent::Failed { key, error } => match key {
 					VisibilityLoadKey::UberShader(variant) => VisibilityLoaderEvent::UberShaderUnavailable { variant, error },
 					VisibilityLoadKey::CoverageShaders => VisibilityLoaderEvent::CoverageShadersUnavailable { error },
+					VisibilityLoadKey::DisplacementShader => VisibilityLoaderEvent::DisplacementShaderUnavailable { error },
 					VisibilityLoadKey::MeshLevels(key) => VisibilityLoaderEvent::MeshLevelsUnavailable { key, error },
 					VisibilityLoadKey::Mesh(key) => VisibilityLoaderEvent::MeshUnavailable { key, error },
 					key => VisibilityLoaderEvent::Unavailable {
@@ -855,6 +913,25 @@ impl VisibilityLoaderClient {
 						),
 					});
 					*slot = None;
+				}
+			}
+		}
+		if let Some(publication) = &self.displacement_shader {
+			match pipelines.state(publication.pipeline) {
+				PipelineState::Pending => {}
+				PipelineState::Ready(pipeline) => {
+					// The publication ends here, so its keys move into the event.
+					if let Some(UberShaderPublication { keys, .. }) = self.displacement_shader.take() {
+						events.push(VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline });
+					}
+				}
+				PipelineState::Failed => {
+					events.push(VisibilityLoaderEvent::DisplacementShaderUnavailable {
+						error: LoadError(
+							"Its pipeline failed to compile. The most likely cause is a material whose displacement code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.".to_string(),
+						),
+					});
+					self.displacement_shader = None;
 				}
 			}
 		}
@@ -978,6 +1055,7 @@ pub(crate) fn spawn(
 			materials: HashMap::default(),
 			uber_shaders: [None, None, None, None],
 			coverage_shaders: None,
+			displacement_shader: None,
 			#[cfg(debug_assertions)]
 			resource_updates,
 			environment_sampler: render.build_sampler(material_sampler().max_lod((IBL_SPECULAR_LEVEL_COUNT - 1) as f32)),
@@ -1201,6 +1279,7 @@ impl VisibilityLoader {
 			parameters,
 			double_sided,
 			coverage_arm,
+			displacement,
 		} = describe_material(&id, variant)?;
 		let material = variant.material.resource();
 		let reads_backdrop = material.program.reads_backdrop;
@@ -1267,6 +1346,7 @@ impl VisibilityLoader {
 			alpha_mode,
 			double_sided,
 			coverage_arm,
+			displacement,
 			texture_slots,
 			parameters,
 			hit_group,
@@ -1299,6 +1379,37 @@ impl VisibilityLoader {
 			));
 		Ok(VisibilityResident::UberShader {
 			variant,
+			keys: assembled.keys.as_slice().into(),
+			pipeline,
+		})
+	}
+
+	/// Loads the displacement shader and requests its compute pipeline.
+	///
+	/// As with [`Self::load_uber_shader`], a development build's request bakes the shader again when a material was baked
+	/// after it.
+	async fn load_displacement_shader(&self) -> Result<VisibilityResident, LoadError> {
+		let reference: Reference<AssembledShader> =
+			self.resource_manager
+				.request(DISPLACEMENT_SHADER)
+				.await
+				.map_err(|error| {
+					LoadError(format!(
+						"Visibility could not load {DISPLACEMENT_SHADER}. The most likely cause is resources baked before materials could displace their vertices. Bake them again with `beld bake`. Request error: {error}"
+					))
+				})?;
+		let assembled = reference.resource();
+		let pipeline = self
+			.pipeline_manager
+			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
+				assembled.shader.clone(),
+				Vec::new(),
+				vec![ghi::resources::pipelines::PushConstantRange::new(
+					0,
+					std::mem::size_of::<super::geometry::displacement::DisplacementDispatch>() as u32,
+				)],
+			));
+		Ok(VisibilityResident::DisplacementShader {
 			keys: assembled.keys.as_slice().into(),
 			pipeline,
 		})
@@ -1470,161 +1581,6 @@ impl VisibilityLoader {
 	}
 }
 
-/// The `EnvironmentMaps` struct is an environment's image-based light once uploaded: its diffuse irradiance cube, its
-/// roughness-prefiltered specular cube, and the illuminance it delivers to an upward-facing surface.
-pub(crate) struct EnvironmentMaps {
-	pub(crate) irradiance_image: ghi::implementation::DetachedImage,
-	pub(crate) specular_image: ghi::implementation::DetachedImage,
-	/// Lux, or zero when the map can't be calibrated.
-	pub(crate) upward_illuminance: f32,
-}
-
-/// Loads the diffuse and roughness-prefiltered IBL streams of environment `id` and transfers them through `lane` as
-/// one batch.
-///
-/// The visibility loader lights scenes with them, and the lightmap bake lights the paths that leave its scene.
-pub(crate) async fn load_environment_maps<P: LoadPipeline>(
-	resource_manager: &ResourceManager,
-	id: &str,
-	lane: &LoaderLane<P>,
-) -> Result<EnvironmentMaps, LoadError> {
-	let docs = crate::online_docs_url("reference/assets#environment-maps");
-	let mut reference: Reference<ResourceImage> = resource_manager.request(id).await.map_err(|error| {
-		LoadError(format!(
-			"Visibility could not load environment {id}. {error}\nEnvironment maps must come from a `.environment.bead` asset. See {docs}."
-		))
-	})?;
-	let ibl = reference.resource().ibl.clone().ok_or_else(|| {
-		LoadError(format!(
-			"Visibility environment maps are missing for {id}. The most likely cause is that the selected resource is a plain image instead of a standalone `.environment.bead` asset. See {docs}."
-		))
-	})?;
-	let (diffuse, specular) = (&ibl.diffuse_irradiance, &ibl.prefiltered_specular);
-	let linear = resource_management::types::Gamma::Linear;
-	let available_specular_mips =
-		resource_management::resources::image::mips::mip_level_count(specular.extent[0], specular.extent[1]).unwrap_or(0);
-	if diffuse.mip_count != 1
-		|| specular.mip_count as usize != IBL_SPECULAR_LEVEL_COUNT
-		|| diffuse.gamma != linear
-		|| specular.gamma != linear
-		|| diffuse.array_layers != 6
-		|| specular.array_layers != 6
-		|| diffuse.extent[2] != 0
-		|| specular.extent[2] != 0
-		|| (available_specular_mips as usize) < IBL_SPECULAR_LEVEL_COUNT
-	{
-		return Err(LoadError(format!(
-			"Visibility environment IBL metadata is unsupported for {id}. The most likely cause is that the baked image does not contain one linear six-layer diffuse map and {IBL_SPECULAR_LEVEL_COUNT} linear six-layer specular levels."
-		)));
-	}
-	let diffuse_format = diffuse.format.ghi();
-	let specular_format = specular.format.ghi();
-	let diffuse_extent = Extent::from(diffuse.extent);
-	let specular_extent = Extent::from(specular.extent);
-
-	let layout_failure = || {
-		LoadError(format!(
-			"Visibility environment layout is unsupported for {id}. The most likely cause is a baked extent or format the upload path cannot describe."
-		))
-	};
-	// Lay every level out back to back in one lease so the environment transfers as one batch.
-	let mut byte_count = 0;
-	let mut layout = |format, extent| {
-		let upload = TextureUploadLayout::new(format, extent, 6, byte_count);
-		byte_count += upload.as_ref().map_or(0, |upload| upload.copy.padded_size);
-		upload
-	};
-	let diffuse_upload = layout(diffuse_format, diffuse_extent).ok_or_else(layout_failure)?;
-	let mut specular_uploads: [TextureUploadLayout; IBL_SPECULAR_LEVEL_COUNT] = std::array::from_fn(|_| diffuse_upload);
-	for (level, upload) in specular_uploads.iter_mut().enumerate() {
-		*upload = layout(specular_format, specular_extent.mip(level as u32)).ok_or_else(layout_failure)?;
-	}
-	let mut staging = lane.staging().allocate(byte_count, 256).await.ok_or_else(|| {
-		LoadError(format!(
-			"Visibility environment {id} exceeds the GPU upload arena. The most likely cause is that its complete padded IBL data is larger than the configured upload capacity."
-		))
-	})?;
-
-	let specular_stream_names: [String; IBL_SPECULAR_LEVEL_COUNT] =
-		std::array::from_fn(|level| resource_management::resources::image::ibl_prefiltered_specular_stream_name(level as u32));
-	{
-		let mut allocator = utils::BufferAllocator::new(staging.bytes_mut());
-		let mut streams = SmallVec::<[_; 16]>::new();
-		let names = std::iter::once(resource_management::resources::image::IBL_DIFFUSE_IRRADIANCE_STREAM_NAME)
-			.chain(specular_stream_names.iter().map(String::as_str));
-		for (name, upload) in names.zip(std::iter::once(&diffuse_upload).chain(&specular_uploads)) {
-			let region = &mut allocator.take(upload.copy.padded_size)[..upload.copy.compact_size];
-			streams.push(resource_management::resource::stream::StreamMut::new(name, region));
-		}
-		load_image_streams(&mut reference, streams).await.map_err(|error| {
-			LoadError(format!(
-				"Visibility environment load failed for {id}. The most likely cause is missing, corrupt, or mismatched IBL stream data. Error: {error}"
-			))
-		})?;
-	}
-	// Measure before packing rows, while the diffuse cube is still tightly packed face after face.
-	let upward_illuminance = if diffuse_format == ghi::Formats::RGBA16F {
-		upward_illuminance(
-			&staging.bytes_mut()[diffuse_upload.offset..diffuse_upload.offset + diffuse_upload.copy.compact_size],
-			diffuse_extent.width(),
-			diffuse_extent.height(),
-		)
-	} else {
-		log::warn!(
-			"Visibility environment {id} can't be calibrated to an illuminance. The most likely cause is a diffuse irradiance map that isn't RGBA16F, so its own values are used."
-		);
-		0.0
-	};
-	for upload in std::iter::once(&diffuse_upload).chain(&specular_uploads) {
-		upload
-			.copy
-			.pack_rows(&mut staging.bytes_mut()[upload.offset..upload.offset + upload.copy.padded_size]);
-	}
-
-	let cube = |name: String, format, extent, mip_levels, regions| ImageUpload {
-		description: ImageDescription {
-			name,
-			format,
-			extent,
-			mip_levels,
-			cube: true,
-		},
-		regions,
-	};
-	let [irradiance_image, specular_image] = lane
-		.upload(
-			staging,
-			[
-				cube(
-					format!("{id} diffuse irradiance"),
-					diffuse_format,
-					diffuse_extent,
-					1,
-					smallvec::smallvec![diffuse_upload.region(0)],
-				),
-				cube(
-					format!("{id} prefiltered specular"),
-					specular_format,
-					specular_extent,
-					IBL_SPECULAR_LEVEL_COUNT as u32,
-					specular_uploads
-						.iter()
-						.enumerate()
-						.map(|(mip_level, upload)| upload.region(mip_level as u32))
-						.collect(),
-				),
-			],
-			SmallVec::new(),
-		)
-		.await?;
-
-	Ok(EnvironmentMaps {
-		irradiance_image,
-		specular_image,
-		upward_illuminance,
-	})
-}
-
 /// Returns the GHI specialization constants of a material variant's shader of `stage`, which
 /// [`material_specializations`] lists for the bake too.
 fn specialization_map(
@@ -1721,6 +1677,8 @@ pub(crate) struct MaterialDescription {
 	pub(crate) double_sided: bool,
 	/// The material's key in the coverage shaders, when it is masked; see [`coverage_arm_key`].
 	pub(crate) coverage_arm: Option<u32>,
+	/// How the material moves its vertices, when its graph displaces them.
+	pub(crate) displacement: Option<MaterialDisplacement>,
 }
 
 /// Reads what a material variant tells the passes that shade it, or why the visibility pipeline can't draw it.
@@ -1757,6 +1715,11 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 		// The bake keys a masked material by the stored variant's static values, which solving keeps.
 		coverage_arm: matches!(variant.alpha_mode, AlphaMode::Mask(_))
 			.then(|| coverage_arm_key(material.program.identity, variant.static_values().flatten().copied())),
+		// The bake keys a displacing material as it keys a masked one.
+		displacement: material.program.displaces.then(|| MaterialDisplacement {
+			arm: displacement_arm_key(material.program.identity, variant.static_values().flatten().copied()),
+			bound: variant.displacement_bound,
+		}),
 	})
 }
 
@@ -1825,6 +1788,7 @@ impl LoadPipeline for VisibilityLoader {
 			VisibilityLoadRequest::Terrain(id) => VisibilityLoadKey::Terrain(id.clone()),
 			VisibilityLoadRequest::UberShader { variant, .. } => VisibilityLoadKey::UberShader(*variant),
 			VisibilityLoadRequest::CoverageShaders { .. } => VisibilityLoadKey::CoverageShaders,
+			VisibilityLoadRequest::DisplacementShader => VisibilityLoadKey::DisplacementShader,
 		}
 	}
 
@@ -1847,7 +1811,8 @@ impl LoadPipeline for VisibilityLoader {
 			| VisibilityLoadRequest::Environment(_)
 			| VisibilityLoadRequest::Terrain(_)
 			| VisibilityLoadRequest::UberShader { .. }
-			| VisibilityLoadRequest::CoverageShaders { .. } => Priority::Needed,
+			| VisibilityLoadRequest::CoverageShaders { .. }
+			| VisibilityLoadRequest::DisplacementShader => Priority::Needed,
 		}
 	}
 
@@ -1874,6 +1839,7 @@ impl LoadPipeline for VisibilityLoader {
 			VisibilityLoadRequest::Terrain(id) => self.load_terrain(id).await,
 			VisibilityLoadRequest::UberShader { variant } => self.load_uber_shader(variant).await,
 			VisibilityLoadRequest::CoverageShaders => self.load_coverage_shaders().await,
+			VisibilityLoadRequest::DisplacementShader => self.load_displacement_shader().await,
 		}
 	}
 }

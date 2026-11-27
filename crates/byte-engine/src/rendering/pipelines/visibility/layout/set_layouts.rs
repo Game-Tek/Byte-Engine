@@ -104,6 +104,8 @@ layouts! {
 	/// The per-sink set the fog light tile pass and march read the light table, the shadow maps, and the fog through.
 	FOG_LIGHT, "layouts::fog_light::FogLight";
 	SKINNING, "layouts::skinning::Skinning";
+	/// The set the displacement pass moves each displaced instance's vertices through. See [`super::super::geometry::displacement`].
+	DISPLACEMENT, "layouts::displacement::DisplacementVertices";
 	/// The set the passes that build the frame's mesh work read the instance list and write the work items through.
 	/// See [`super::super::geometry::mesh_dispatch::MeshWork`].
 	WORK_BUILD, "layouts::work_build::WorkBuild";

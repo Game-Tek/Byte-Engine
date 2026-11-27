@@ -85,6 +85,7 @@ impl MaterialProgram {
 	pub(crate) fn new(graph: &bemx::Graph, parameters: &[MaterialParameter]) -> Result<Self, String> {
 		let reads_backdrop = graph.reads_backdrop();
 		let translucent = graph.is_translucent();
+		let displaces = graph.displaces();
 		let graph = serde_json::to_string(graph).map_err(|error| {
 			format!("Failed to store the material graph: {error}. The most likely cause is a non-finite constant in it.")
 		})?;
@@ -109,6 +110,7 @@ impl MaterialProgram {
 			parameters,
 			reads_backdrop,
 			translucent,
+			displaces,
 		})
 	}
 
@@ -199,10 +201,13 @@ impl BEMAAssetHandler {
 			.collect();
 		let (shaders, program) = program?;
 		backdrop_needs_blending(program.reads_backdrop, alpha_mode).map_err(|problem| invalid(&problem))?;
+		let displacement_bound =
+			displacement_bound(asset, program.displaces, None).map_err(|problem| invalid(&problem))?;
 
 		let resource = MaterialModel {
 			double_sided,
 			alpha_mode,
+			displacement_bound,
 			domain: domain.to_string(),
 			shaders,
 			parameters,
@@ -559,6 +564,33 @@ fn surface_coverage(asset: &Value, alpha_mode: AlphaMode, double_sided: bool) ->
 	Ok((alpha_mode, double_sided))
 }
 
+/// Reads a `.bema` file's `displacement_bound`, the longest offset, in meters, that a graph which `displaces` moves a
+/// vertex by, or zero for a graph that doesn't. A field the file leaves out keeps `inherited`, a variant's parent's
+/// bound, and a root material that displaces must write it.
+fn displacement_bound(asset: &Value, displaces: bool, inherited: Option<f32>) -> Result<f32, String> {
+	let docs = crate::online_docs_url("reference/bema#material-files");
+	match (asset.get("displacement_bound"), displaces) {
+		(None, false) => Ok(0.0),
+		(None, true) => inherited.ok_or_else(|| {
+			format!(
+				"its graph sets `displacement`, but it has no `displacement_bound`. The most likely cause is a material that animates its vertices without saying how far they move. Set `displacement_bound` to the longest offset the graph computes, in meters. See {docs}."
+			)
+		}),
+		(Some(_), false) => Err(format!(
+			"it sets `displacement_bound`, but its graph sets no `displacement`. The most likely cause is a bound left over after the graph stopped displacing, or a graph that names another surface. Remove `displacement_bound`, or connect the surface's `displacement`. See {docs}."
+		)),
+		(Some(bound), true) => bound
+			.as_f64()
+			.filter(|bound| bound.is_finite() && *bound >= 0.0)
+			.map(|bound| bound as f32)
+			.ok_or_else(|| {
+				format!(
+					"its `displacement_bound` {bound} is not a number of meters, 0 or more. The most likely cause is a bound written as a string or a negative number. Write the longest offset the graph computes, such as 0.25."
+				)
+			}),
+	}
+}
+
 /// Reads one entry of a `.bema` file's `variables`: the parameter it declares, its data type, and its value.
 fn material_variable(variable: &Value) -> Result<(MaterialParameter, (&str, &Value)), String> {
 	let name = variable["name"]
@@ -879,6 +911,8 @@ async fn store_generated_variant(
 	let model = MaterialModel {
 		double_sided,
 		alpha_mode,
+		// Imported materials come from formats with no displacement, so they never move their vertices.
+		displacement_bound: 0.0,
 		domain: WORLD_DOMAIN.to_string(),
 		shaders,
 		parameters: Vec::new(),
@@ -895,6 +929,7 @@ async fn store_generated_variant(
 		variables,
 		alpha_mode,
 		double_sided,
+		displacement_bound: 0.0,
 	};
 
 	let variant_id = format!("{base_id}.variant");
@@ -1108,12 +1143,19 @@ async fn variant_model<'v>(
 	let (alpha_mode, double_sided) =
 		surface_coverage(asset, material_repr.alpha_mode, material_repr.double_sided).map_err(|problem| invalid(&problem))?;
 	backdrop_needs_blending(material_repr.program.reads_backdrop, alpha_mode).map_err(|problem| invalid(&problem))?;
+	let displacement_bound = displacement_bound(
+		asset,
+		material_repr.program.displaces,
+		Some(material_repr.displacement_bound),
+	)
+	.map_err(|problem| invalid(&problem))?;
 
 	Ok(VariantModel {
 		material,
 		variables,
 		alpha_mode,
 		double_sided,
+		displacement_bound,
 	})
 }
 

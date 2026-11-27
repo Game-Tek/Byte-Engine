@@ -224,6 +224,83 @@ impl<'a> Stage<'a> for CoverageStage<'a> {
 	}
 }
 
+/// The geometric property, named as MaterialX names it, that reads a vertex's position in its instance's object space.
+/// Only the displacement stage supplies it.
+const OBJECT_POSITION_PROPERTY: &str = "Pobject";
+
+/// The `DisplacementStage` struct supplies what a BEMX graph's `displacement` reads in the displacement pass, which
+/// runs once per vertex before anything draws the surface.
+///
+/// The displacement prefix declares the vertex's world-space `rest_position` and `rest_normal`, its `vertex_uv`, the
+/// instance's `material_word`, and its `material_index`. A vertex has no screen, neighbours, or tangent frame, so
+/// the stage carries none of them, and images read their full-size mip level.
+struct DisplacementStage<'a> {
+	parameters: &'a [MaterialParameter],
+}
+
+impl<'a> Stage<'a> for DisplacementStage<'a> {
+	fn input(&mut self, input: Input) -> Option<Node<'a>> {
+		match input {
+			Input::Position => Some(Node::member_expression("rest_position")),
+			Input::Normal => Some(Node::member_expression("rest_normal")),
+			Input::TexCoord => Some(Node::member_expression("vertex_uv")),
+			Input::Time => Some(frame_time()),
+			Input::Tangent | Input::Bitangent | Input::View | Input::ScreenPosition => None,
+		}
+	}
+
+	/// Supplies `Pobject`, the vertex's rest position in the instance's object space, which the prefix reads before it
+	/// places the vertex in the world. It's how a graph keeps a plant's base still wherever the plant stands.
+	fn property(&mut self, name: &'a str, r#type: bemx::Type) -> Option<Node<'a>> {
+		(name == OBJECT_POSITION_PROPERTY && r#type == bemx::Type::Vector3).then(|| Node::member_expression("object_position"))
+	}
+
+	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
+		let slot = texture_slot(self.parameters, texture)?;
+		let material = Node::accessor(
+			Node::accessor(scene_member("materials"), Node::member_expression("materials")),
+			Node::sentence(vec![Node::member_expression("material_index")]),
+		);
+		// No difference across a vertex selects the full-size level, as the reference specifies.
+		// A vertex has no neighbours to measure a footprint by, so it reads the full-size level, as the reference
+		// specifies.
+		Ok(Node::call(
+			"texture_lod",
+			vec![
+				Node::accessor(
+					scene_member("textures"),
+					Node::sentence(vec![material_texture(material, slot)]),
+				),
+				coordinates.value,
+				Node::literal_expression("0.0"),
+			],
+		))
+	}
+
+	fn parameter(&mut self, name: &'a str, r#type: bemx::Type) -> Result<Node<'a>, LowerError> {
+		parameter_read(self.parameters, name, r#type, Node::member_expression("material_word"))
+	}
+}
+
+/// Returns the statements that compute `graph`'s `displacement` into the `vec3f` local `displacement`, which the
+/// displacement prefix declares, for the displacement pass.
+///
+/// Only the nodes `displacement` reaches are lowered. A graph whose `displacement` reads what a vertex doesn't carry,
+/// such as the tangent frame or the screen, fails with [`LowerError::UnavailableInput`].
+pub(super) fn displacement_body<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+) -> Result<Vec<Node<'a>>, LowerError> {
+	let mut lowering = Lowering::new(graph, DisplacementStage { parameters });
+	let displacement = match graph.surface().displacement {
+		Some(displacement) => lowering.value(displacement)?.syntax,
+		None => bemx::besl::constant(&bemx::Surface::DEFAULT_DISPLACEMENT),
+	};
+	let (mut statements, _) = lowering.finish();
+	statements.push(Node::member_assignment("displacement", displacement));
+	Ok(statements)
+}
+
 /// Returns the slot of texture parameter `texture` in its material's table entry.
 ///
 /// Texture parameters take slots in the order the material declares them, which is the order its variant binds images
@@ -245,7 +322,7 @@ fn material_texture<'a>(material: Node<'a>, slot: usize) -> Node<'a> {
 	let material_textures = Node::accessor(material, Node::member_expression("textures"));
 	Node::accessor(
 		material_textures,
-		Node::sentence(vec![Node::literal_expression(format!("{slot}u"))]),
+		Node::sentence(vec![Node::literal_expression(slot.to_string())]),
 	)
 }
 
@@ -267,8 +344,8 @@ fn parameter_read<'a>(
 				return Ok(Node::member_expression(name));
 			}
 			ParameterKind::Dynamic(declared) if parameter.name == name && declared == r#type => {
-				let block = Node::operator(">>", material_word, Node::literal_expression("16u"));
-				let index = Node::operator("+", block, Node::literal_expression(format!("{entry}u")));
+				let block = Node::operator(">>", material_word, Node::literal_expression("16"));
+				let index = Node::operator("+", block, Node::literal_expression(entry.to_string()));
 				let value = Node::accessor(scene_member("material_parameters"), Node::sentence(vec![index]));
 
 				return Ok(construct(

@@ -837,6 +837,7 @@ mod tests {
 				variables: Vec::new(),
 				alpha_mode: AlphaMode::Mask(0.5),
 				double_sided: true,
+				displacement_bound: 0.0,
 			})
 			.expect("variant should serialize"),
 			None,
@@ -853,6 +854,7 @@ mod tests {
 				variables: Vec::new(),
 				alpha_mode: AlphaMode::Opaque,
 				double_sided: false,
+				displacement_bound: 0.0,
 			})
 			.expect("variant should serialize"),
 			None,

@@ -29,6 +29,8 @@ pub enum ConvertError {
 	UnknownOutput { node: String, output: u32 },
 	/// Node graph instantiation nested deeper than the conversion follows.
 	InliningLimitExceeded { node: String },
+	/// A `displacement` node displaces by a `vector3`, which MaterialX gives in the tangent frame.
+	VectorDisplacement { node: String },
 	/// A node converted into a BEMX node whose inputs do not type-check.
 	Graph { node: String, error: GraphError },
 }
@@ -75,6 +77,11 @@ impl Display for ConvertError {
 			ConvertError::InliningLimitExceeded { node } => write!(
 				f,
 				"Node graphs nested too deeply at '{node}'. The most likely cause is a node graph that instantiates itself, which MaterialX does not allow."
+			),
+			ConvertError::VectorDisplacement { node } => write!(
+				f,
+				"Displacement node '{node}' displaces by a vector3. The most likely cause is a vector displacement map, which MaterialX gives in the tangent frame, and the stage that moves vertices carries no tangent frame. Displace by a float along the normal instead. See {}.",
+				online_docs_url(MATERIALX_DOCS_PATH)
 			),
 			// The graph error already carries its own cause, so it only needs the MaterialX name in place of the
 			// BEMX identifier.

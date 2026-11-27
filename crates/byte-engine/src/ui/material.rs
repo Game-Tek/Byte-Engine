@@ -252,7 +252,7 @@ impl<'a> Stage<'a> for UiStage<'a> {
 		let index = Node::operator(
 			"+",
 			Node::member_expression("parameters"),
-			Node::literal_expression(format!("{entry}u")),
+			Node::literal_expression(entry.to_string()),
 		);
 		let value = Node::accessor(
 			Node::accessor(Node::member_expression("ui"), Node::member_expression("material_parameters")),

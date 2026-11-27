@@ -388,6 +388,7 @@ pub(crate) fn fbx_material(material: Option<&ufbx::Material>) -> Result<Imported
 			translucency: None,
 			subsurface_radius: None,
 			thickness: None,
+			displacement: None,
 		},
 		material.features.double_sided.enabled,
 		alpha_mode,

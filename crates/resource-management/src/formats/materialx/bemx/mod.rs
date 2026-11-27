@@ -192,7 +192,11 @@ pub fn convert_material<'a>(dag: &Dag<'a>, material: NodeId) -> Result<Conversio
 			})?
 	};
 
-	let surface = surface::convert(&mut converter, frame, shader, instance.name)?;
+	let mut surface = surface::convert(&mut converter, frame, shader, instance.name)?;
+	// A shading model named directly has no material around it, so nothing displaces it.
+	if !surface::is_shading_model(instance.category) {
+		surface.displacement = surface::displacement(&mut converter, scope, material)?;
+	}
 	let surface = converter.add(instance.name, Node::Surface(surface))?;
 	let (builder, textures) = converter.finish();
 	let graph = builder.finish(surface).map_err(|error| ConvertError::Graph {

@@ -356,6 +356,11 @@ impl PipelineManager for VisibilityPipelineManager {
 		drop(ray_tracing_span);
 		let frame_work = FrameWork {
 			skinning: &self.skinning_pass,
+			displacement: self
+				.scene
+				.render_info
+				.displacement_pipeline
+				.map(|pipeline| (&self.displacement_pass, pipeline)),
 			mesh_work: &self.mesh_work,
 			shadows: &self.shadow_maps,
 			virtual_shadows: virtual_shadows.as_ref().map(|(_, data)| (&self.virtual_shadow_maps, *data)),

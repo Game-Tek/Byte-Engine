@@ -264,18 +264,17 @@ pub(super) fn run_gtao_hierarchical_fixture(program: &ExecutableProgram, coarse_
 	)
 }
 
-/// Runs the fused GTAO depth pyramid over `source` and returns the three reduced levels.
+/// Runs the fused depth pyramid over `source` and returns the five reduced levels.
 pub(super) fn run_gtao_depth_pyramid(
 	program: &ExecutableProgram,
 	source: &mut Texture,
 	width: u32,
 	height: u32,
-) -> [Texture; 3] {
-	let mut reduced = [
-		empty_image((width / 2).max(1), (height / 2).max(1)),
-		empty_image((width / 4).max(1), (height / 4).max(1)),
-		empty_image((width / 8).max(1), (height / 8).max(1)),
-	];
+) -> [Texture; 5] {
+	let mut reduced = std::array::from_fn(|level| {
+		let divisor = 2 << level;
+		empty_image((width / divisor).max(1), (height / divisor).max(1))
+	});
 	let mut view = half_resolution_view_data(program, width, height);
 	// Without a cascade fit, the pass leaves the bounds alone.
 	let mut bounds = program.buffer(RECEIVER_BOUNDS);
@@ -287,10 +286,9 @@ pub(super) fn run_gtao_depth_pyramid(
 	let mut descriptors = program.bindings();
 	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
 	descriptors.bind_texture("source_depth", source);
-	let [reduced_1, reduced_2, reduced_3] = &mut reduced;
-	descriptors.bind_image("reduced_depth_1", reduced_1);
-	descriptors.bind_image("reduced_depth_2", reduced_2);
-	descriptors.bind_image("reduced_depth_3", reduced_3);
+	for (name, image) in REDUCED_DEPTH_NAMES.into_iter().zip(&mut reduced) {
+		descriptors.bind_image(name, image);
+	}
 	descriptors.bind_buffer(RECEIVER_BOUNDS, &mut bounds);
 	descriptors.bind_buffer(RECEIVER_FIT, &mut fit);
 	descriptors.bind_push_constant(&mut push_constant);
@@ -341,7 +339,7 @@ pub(super) fn gtao_depth_pyramid_reduces_two_tiles_without_cross_tile_leakage() 
 	}
 	let mut source = Texture::from_texels(16, 8, &source_texels);
 
-	let [reduced_1, reduced_2, reduced_3] = run_gtao_depth_pyramid(&program, &mut source, 16, 8);
+	let [reduced_1, reduced_2, reduced_3, reduced_4, _] = run_gtao_depth_pyramid(&program, &mut source, 16, 8);
 
 	let expected_1: Vec<[f32; 4]> = (0..32u32)
 		.map(|block| {
@@ -355,11 +353,13 @@ pub(super) fn gtao_depth_pyramid_reduces_two_tiles_without_cross_tile_leakage() 
 		.collect();
 	let (expected_2, ..) = reduce_nearest_nonzero_depth(&expected_1, 8, 4);
 	let (expected_3, ..) = reduce_nearest_nonzero_depth(&expected_2, 4, 2);
-	// The expected levels are 8x4, 4x2, and 2x1 texels.
+	let (expected_4, ..) = reduce_nearest_nonzero_depth(&expected_3, 2, 1);
+	// The expected levels are 8x4, 4x2, 2x1, and 1x1 texels. The last mip of a 1x1 mip above it keeps that texel.
 	for (level, expected, width) in [
 		(&reduced_1, &expected_1, 8),
 		(&reduced_2, &expected_2, 4),
 		(&reduced_3, &expected_3, 2),
+		(&reduced_4, &expected_4, 1),
 	] {
 		for (index, &texel) in (0..).zip(expected) {
 			assert_rgba_close(rgba(level, [index % width, index / width]), texel, 0.00001);

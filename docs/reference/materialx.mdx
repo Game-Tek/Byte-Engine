@@ -52,6 +52,14 @@ unconnected normal leaves the geometric normal in place.
 Coat, sheen, transmission and subsurface inputs aren't converted, because a BEMX
 surface has no input for them.
 
+A material's `displacementshader` input converts to the surface's
+[`displacement`](/docs/reference/bemx#surface) when a `displacement` node drives
+it. A `float` displacement moves the vertex along its normal by the
+displacement times `scale`. A `vector3` displacement, which MaterialX gives in
+the tangent frame, is reported, because the stage that moves vertices carries
+no tangent frame. A material that converts a displacement needs a
+`displacement_bound` in the `.bema` file that names it.
+
 ## Elements that are read
 
 Everything that shapes the graph: nodes, nodegraphs both functional and

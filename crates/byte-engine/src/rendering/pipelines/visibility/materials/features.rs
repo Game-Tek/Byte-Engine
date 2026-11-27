@@ -142,10 +142,10 @@ impl std::str::FromStr for MaterialEvaluationMode {
 /// [`MaterialEvaluationMode::Uber`] uses. They are resources with no asset behind them: the bake assembles each from
 /// every material variant of its kind the store holds.
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
-	ASSEMBLED_SHADERS[2],
 	ASSEMBLED_SHADERS[3],
 	ASSEMBLED_SHADERS[4],
 	ASSEMBLED_SHADERS[5],
+	ASSEMBLED_SHADERS[6],
 ];
 
 /// The `UberVariant` struct names one uber material evaluation shader: the phase it shades, and whether it holds the
@@ -212,10 +212,19 @@ impl UberVariant {
 /// `opacity` program.
 pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_SHADERS[1]];
 
-/// Every assembled shader: the [`COVERAGE_SHADERS`], which every mode bakes, then the [`UBER_MATERIAL_SHADERS`].
-const ASSEMBLED_SHADERS: [&str; 6] = [
+/// The ID of the displacement shader, which every mode uses. The bake assembles it from every material variant the store
+/// holds whose graph displaces, with one arm per distinct `displacement` program.
+pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[2];
+
+/// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`].
+const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1;
+
+/// Every assembled shader: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`], which every mode bakes, then the
+/// [`UBER_MATERIAL_SHADERS`].
+const ASSEMBLED_SHADERS: [&str; 7] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
+	"byte_engine/rendering/visibility/displacement.uber",
 	"byte_engine/rendering/visibility/material-evaluation-opaque.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
@@ -453,7 +462,7 @@ impl VisibilityFeatures {
 	/// bake after every material, and every time, because a freshness check cannot see the set of materials change.
 	pub fn assembled_resources(&self) -> &'static [&'static str] {
 		match self.material_evaluation {
-			MaterialEvaluationMode::Pipelines => &ASSEMBLED_SHADERS[..COVERAGE_SHADERS.len()],
+			MaterialEvaluationMode::Pipelines => &ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS],
 			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS,
 		}
 	}
@@ -865,10 +874,11 @@ mod tests {
 			assert!(!pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
 		}
-		assert_eq!(pipelines.assembled_resources(), COVERAGE_SHADERS);
+		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER]].concat();
+		assert_eq!(pipelines.assembled_resources(), every_mode);
 		assert_eq!(
 			uber.assembled_resources(),
-			[&COVERAGE_SHADERS[..], &UBER_MATERIAL_SHADERS[..]].concat()
+			[&every_mode[..], &UBER_MATERIAL_SHADERS[..]].concat()
 		);
 	}
 

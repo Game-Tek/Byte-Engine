@@ -277,17 +277,22 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 
 	let mesh: Mesh = scene.meshes[instance_index];
 	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
-	// Posed meshlets can leave their bind-pose bounds, so every view keeps a skinned instance and all its meshlets.
-	let skinned: bool = (mesh.level & MESH_FLAG_SKINNED) != 0;
+	// A posed skinned instance's meshlets go wherever its pose puts them, so every view keeps it and all its meshlets. A
+	// displaced instance's stay within its displacement bound of its level's, so every sphere it's tested by grows by
+	// that bound. A deformed instance's own vertices hold one level and face where they moved, so no view picks a
+	// coarser level or culls its meshlets by their rest normals.
+	let deformed: bool = (mesh.level & MESH_FLAG_DEFORMED) != 0;
+	let unbounded: bool = deformation_is_unbounded(mesh.level, mesh.surface);
+	let bound: f32 = deformation_bound(mesh.level, mesh.surface);
 	// Both faces of a double-sided material are visible, so no view direction culls its meshlets.
 	let double_sided: bool = (mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0;
-	let tests_occlusion: bool = (phase == OCCLUSION_LATE || phase == OCCLUSION_TEST) && skinned == false;
-	let instance_sphere: vec4f = world_sphere(mesh.model, level.bounding_sphere);
+	let tests_occlusion: bool = (phase == OCCLUSION_LATE || phase == OCCLUSION_TEST) && unbounded == false;
+	let instance_sphere: vec4f = grown_sphere(world_sphere(mesh.model, level.bounding_sphere), bound);
 	// The error, in normalized device units, that the level a view draws may show: `shadow_level_error` texels of the
 	// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
-	// posed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
+	// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
 	let device_error: f32 = 0.0;
-	if (push_constant.view_texels > 0.0 && skinned == false) {
+	if (push_constant.view_texels > 0.0 && deformed == false) {
 		device_error = scene.frame.shadow_level_error * 2.0 / push_constant.view_texels;
 	}
 	let scale: f32 = model_scale(mesh.model);
@@ -323,7 +328,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 			}
 		}
 		// Each level has a sphere of its own, around its own meshlets.
-		let view_sphere: vec4f = world_sphere(mesh.model, view_level.bounding_sphere);
+		let view_sphere: vec4f = grown_sphere(world_sphere(mesh.model, view_level.bounding_sphere), bound);
 		// A merged mesh's sphere spans many copies, each a caster of its own, so the small-caster test measures one copy.
 		let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.caster_radius * scale);
 		let shows: bool = sphere_is_visible(view_projection, view_sphere)
@@ -336,7 +341,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 				shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere);
 			}
 		}
-		if (skinned || shows) {
+		if (unbounded || shows) {
 			instance_views = instance_views | (1 << view_offset);
 		}
 	}
@@ -408,21 +413,21 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 					vertex_count = meshlet.counts & 255;
 					triangle_count = (meshlet.counts >> 8) & 255;
 					object_sphere = meshlet_sphere(meshlet.bounds, view_level.bounding_sphere);
-					world_meshlet_sphere = world_sphere(mesh.model, object_sphere);
+					world_meshlet_sphere = grown_sphere(world_sphere(mesh.model, object_sphere), bound);
 				}
 			}
 			// A meshlet without a triangle draws nothing, and an entry can't hold a count of zero.
 			if (visible && has_meshlet && vertex_count != 0 && triangle_count != 0) {
 				let view: View = scene.views.views[push_constant.view_base + view_offset];
 				// The inverse view's translation column is the camera's world position.
-				if (skinned || (sphere_is_visible(view.view_projection, world_meshlet_sphere)
-					&& (double_sided || cone_allows_rendering(mesh.model, meshlet.cone, object_sphere, view.inverse_view[3])))) {
+				if (unbounded || (sphere_is_visible(view.view_projection, world_meshlet_sphere)
+					&& (double_sided || deformed || cone_allows_rendering(mesh.model, meshlet.cone, object_sphere, view.inverse_view[3])))) {
 					// Occlusion-testing passes are never early, so the test decides alone.
 					let emit: bool = true;
 					if (tests_occlusion) {
 						emit = sphere_is_occluded(occlusion, view, world_meshlet_sphere) == false;
 					}
-					if (phase == OCCLUSION_PAGES && skinned == false) {
+					if (phase == OCCLUSION_PAGES && unbounded == false) {
 						emit = sphere_covers_dirty_pages(occlusion, view.view_projection, push_constant.view_base + view_offset - 1, world_meshlet_sphere);
 					}
 					// The late pass remembers every unoccluded meshlet, but draws only those the early pass skipped.

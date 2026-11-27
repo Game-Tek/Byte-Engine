@@ -86,12 +86,23 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::CoverageShadersReady { keys, pipelines } => {
 					self.scene.render_info.coverage_pipelines = Some(pipelines);
-					self.adopt_coverage_shaders(keys);
+					self.coverage_arms.publish(keys);
+					self.refresh_materials(|material| material.coverage_arm.is_some());
 					materials_changed = true;
 				}
 				VisibilityLoaderEvent::CoverageShadersUnavailable { error } => {
-					self.coverage_shaders_loading = false;
+					self.coverage_arms.abandon();
 					error!("The coverage shaders of the masked passes are unavailable: {error}");
+				}
+				VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline } => {
+					self.scene.render_info.displacement_pipeline = Some(pipeline);
+					self.displacement_arms.publish(keys);
+					self.refresh_materials(|material| material.displacement.is_some());
+					materials_changed = true;
+				}
+				VisibilityLoaderEvent::DisplacementShaderUnavailable { error } => {
+					self.displacement_arms.abandon();
+					error!("The displacement shader is unavailable: {error}");
 				}
 				VisibilityLoaderEvent::UberShaderUnavailable { variant, error } => {
 					self.uber_shaders_loading[variant.index()] = false;
@@ -286,6 +297,7 @@ impl VisibilityPipelineManager {
 			alpha_mode,
 			double_sided,
 			coverage_arm,
+			displacement,
 			texture_slots: textures,
 			parameters,
 			hit_group,
@@ -303,8 +315,8 @@ impl VisibilityPipelineManager {
 		}
 		self.materials[index as usize] = record;
 
-		let (evaluated, tested) = (self.covers(evaluation, alpha_mode), self.tests(coverage_arm));
-		let covered = evaluated && tested;
+		let name: Arc<str> = id.into();
+		let covered = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);
 		let texture_indices = textures.into_iter().flatten().collect::<Vec<_>>();
 		let material = self.availability.get_or_insert(Availability::Material(index), false);
 		// Keep the material unavailable while replacing its dependency set so renderables cannot observe a
@@ -324,16 +336,6 @@ impl VisibilityPipelineManager {
 		if slot >= self.loaded_materials.len() {
 			self.loaded_materials.resize_with(slot + 1, || None);
 		}
-		let name: Arc<str> = id.into();
-		if !evaluated {
-			// Only an arm can be uncovered: a material's own pipeline always shades it.
-			if let MaterialEvaluator::Arm(key) = evaluation {
-				self.uncovered(UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend)), &name);
-			}
-		}
-		if !tested {
-			self.untested(&name);
-		}
 		self.material_parameters.adopt_material(index, name.clone(), parameters);
 		self.loaded_materials[slot] = Some(LoadedMaterial {
 			index,
@@ -342,6 +344,7 @@ impl VisibilityPipelineManager {
 			alpha_mode,
 			double_sided,
 			coverage_arm,
+			displacement,
 			texture_indices,
 			reads_backdrop,
 		});
@@ -360,38 +363,72 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Returns whether the published coverage shaders test a material whose coverage key is `coverage_arm`: always for
-	/// a material they don't test, and for a masked one once they hold its arm.
-	pub(super) fn tests(&self, coverage_arm: Option<u32>) -> bool {
-		coverage_arm.is_none_or(|key| {
-			self.coverage_keys
-				.as_ref()
-				.is_some_and(|keys| keys.binary_search(&key).is_ok())
-		})
+	/// Returns whether the published shaders draw a material: its evaluation shades it, the coverage shaders test it when
+	/// it's masked, and the displacement shader moves it when it displaces. For each shader that lacks the material's
+	/// arm, it bakes that shader again or reports the material.
+	pub(super) fn drawable(
+		&mut self,
+		evaluation: MaterialEvaluator<ghi::PipelineHandle>,
+		alpha_mode: AlphaMode,
+		coverage_arm: Option<u32>,
+		displacement: Option<MaterialDisplacement>,
+		name: &str,
+	) -> bool {
+		let evaluated = self.covers(evaluation, alpha_mode);
+		let tested = self.coverage_arms.holds(coverage_arm);
+		let moved = self
+			.displacement_arms
+			.holds(displacement.map(|displacement| displacement.arm));
+		// Only an arm can be uncovered: a material's own pipeline always shades it.
+		if !evaluated && let MaterialEvaluator::Arm(key) = evaluation {
+			self.uncovered(UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend)), name);
+		}
+		if !tested {
+			self.untested(name);
+		}
+		if !moved {
+			self.unmoved(name);
+		}
+		evaluated && tested && moved
 	}
 
-	/// Publishes the newly compiled coverage shaders, which hold the arms of `keys`, and makes every masked material
-	/// available exactly when they hold its arm and its evaluation can shade it.
+	/// Makes every loaded material that `affected` selects available exactly when the published shaders draw it. A
+	/// newly published shader refreshes the materials it may hold the arms of.
 	///
 	/// Next, call [`Self::rebuild_material_lists`] once the frame's events are adopted.
-	pub(super) fn adopt_coverage_shaders(&mut self, keys: Box<[u32]>) {
-		self.coverage_keys = Some(keys);
-		self.coverage_shaders_loading = false;
+	pub(super) fn refresh_materials(&mut self, affected: impl Fn(&LoadedMaterial) -> bool) {
 		for slot in 0..self.loaded_materials.len() {
-			let Some(material) = &self.loaded_materials[slot] else {
+			let Some(material) = self.loaded_materials[slot].as_ref().filter(|material| affected(material)) else {
 				continue;
 			};
-			if material.coverage_arm.is_none() {
-				continue;
-			}
-			let tested = self.tests(material.coverage_arm);
-			let covered = tested && self.covers(material.evaluation, material.alpha_mode);
 			let (index, name) = (material.index, material.name.clone());
-			self.availability.set_key_available(&Availability::Material(index), covered);
-			if !tested {
-				self.untested(&name);
-			}
+			let (evaluation, alpha_mode) = (material.evaluation, material.alpha_mode);
+			let (coverage_arm, displacement) = (material.coverage_arm, material.displacement);
+			let drawable = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);
+			self.availability.set_key_available(&Availability::Material(index), drawable);
 		}
+	}
+
+	/// Handles a displacing material whose arm the displacement shader lacks. Development builds bake it again from
+	/// every material the store holds; release builds can't, so they report the material.
+	///
+	/// While the displacement shader is loading, or baking again for another material, its arrival checks the
+	/// materials again instead.
+	pub(super) fn unmoved(&mut self, material: &str) {
+		if self.displacement_arms.is_loading() {
+			return;
+		}
+		#[cfg(debug_assertions)]
+		{
+			let _ = material;
+			self.displacement_arms.start_loading();
+			self.loader.rebake_displacement_shader();
+		}
+		#[cfg(not(debug_assertions))]
+		error!(
+			"Visibility material {material} is not drawn. The most likely cause is that the displacement shader was baked before this displacing material. Bake the resources again with `beld bake`. See {}.",
+			crate::online_docs_url("use/resources/bake")
+		);
 	}
 
 	/// Handles a masked material whose arm the coverage shaders lack. Development builds bake them again from every
@@ -400,13 +437,13 @@ impl VisibilityPipelineManager {
 	/// While the coverage shaders are loading, or baking again for another material, their arrival checks the materials
 	/// again instead.
 	pub(super) fn untested(&mut self, material: &str) {
-		if self.coverage_shaders_loading {
+		if self.coverage_arms.is_loading() {
 			return;
 		}
 		#[cfg(debug_assertions)]
 		{
 			let _ = material;
-			self.coverage_shaders_loading = true;
+			self.coverage_arms.start_loading();
 			self.loader.rebake_coverage_shaders();
 		}
 		#[cfg(not(debug_assertions))]
@@ -423,24 +460,10 @@ impl VisibilityPipelineManager {
 	pub(super) fn adopt_uber_shader(&mut self, variant: UberVariant, shader: UberShader) {
 		self.uber_shaders[variant.index()] = Some(shader);
 		self.uber_shaders_loading[variant.index()] = false;
-		for slot in 0..self.loaded_materials.len() {
-			let Some(material) = &self.loaded_materials[slot] else {
-				continue;
-			};
-			let MaterialEvaluator::Arm(key) = material.evaluation else {
-				continue;
-			};
-			if UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend)) != variant {
-				continue;
-			}
-			let evaluated = self.covers(material.evaluation, material.alpha_mode);
-			let covered = evaluated && self.tests(material.coverage_arm);
-			let (index, name) = (material.index, material.name.clone());
-			self.availability.set_key_available(&Availability::Material(index), covered);
-			if !evaluated {
-				self.uncovered(variant, &name);
-			}
-		}
+		self.refresh_materials(|material| match material.evaluation {
+			MaterialEvaluator::Arm(key) => UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend)) == variant,
+			MaterialEvaluator::Pipeline(_) => false,
+		});
 	}
 
 	/// Handles a material whose arm the uber shader of its `variant` lacks. Development builds bake the shader

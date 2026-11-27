@@ -172,6 +172,10 @@ module-cycle besl::lexer::ast,besl::lexer::resolution
 # load, so their types and accessors are the module's purpose rather than leaked internals.
 shallow-module resource_management::resources::geometry
 
+# Request surfaces. The visibility loader's client is the queue the pipeline manager drives: each shown method is one
+# kind of load request or release, so the surface is the module's purpose rather than leaked internals.
+shallow-module byte_engine::rendering::pipelines::visibility::loader
+
 # Directory groups whose members reference each other. Each group gathers modules of one directory for navigation;
 # the members already depended on one another in both directions, and the group makes that visible as a cycle.
 module-cycle byte_engine::editor::create,byte_engine::editor::gym,byte_engine::editor::interaction,byte_engine::editor::views

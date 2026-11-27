@@ -629,7 +629,8 @@ pub(super) fn light_cluster_index(column: u32, row: u32, slice: u32) -> u32 {
 	(slice * LIGHT_CLUSTER_ROWS + row) * LIGHT_CLUSTER_COLUMNS + column
 }
 
-/// Verifies each cluster holds exactly the lights whose reach touches it, with one bit per light-table entry.
+/// Verifies each cluster holds exactly the local lights whose reach touches it, with one bit per light-table entry, and
+/// never a directional light, which material evaluation lights every pixel with before it reads its cluster.
 #[test]
 pub(super) fn light_clusters_hold_the_lights_whose_reach_touches_them() {
 	use math::{Point, UnitVector};
@@ -670,10 +671,10 @@ pub(super) fn light_clusters_hold_the_lights_whose_reach_touches_them() {
 	// At this exposure each light reaches 10 m.
 	let dim = 1.0 / 1024.0;
 
-	assert_eq!(run_light_clusters(&lights, dim, far_cluster), [0b101, 1 << 8]);
-	assert_eq!(run_light_clusters(&lights, dim, near_cluster), [0b10100, 0]);
+	assert_eq!(run_light_clusters(&lights, dim, far_cluster), [0b1, 1 << 8]);
+	assert_eq!(run_light_clusters(&lights, dim, near_cluster), [0b10000, 0]);
 	// At an exposure of one each light reaches 320 m, so only the cone facing away stays out of the view.
-	assert_eq!(run_light_clusters(&lights, 1.0, far_cluster), [0b10111, 1 << 8]);
+	assert_eq!(run_light_clusters(&lights, 1.0, far_cluster), [0b10011, 1 << 8]);
 }
 
 /* Directional shadow cascade fit */

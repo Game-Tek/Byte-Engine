@@ -1,7 +1,7 @@
 //! Select where a resource reader stores binary data and how clients access the result.
 
 use super::super::Resource;
-use crate::{Reference, Stream, resource::reader::ResourceReaderBacking, stream::StreamMut};
+use crate::{Stream, resource::reader::ResourceReaderBacking, resource::stream::StreamMut};
 
 #[derive(Debug)]
 /// The `ReadTargets` enum provides read-only access to resource data after a read completes.
@@ -81,10 +81,10 @@ impl<'a> ReadTargetsMut<'a> {
 		ReadTargetsMut::BackingStorage
 	}
 
-	/// Creates an owned byte buffer sized for the referenced resource.
-	pub fn create_buffer<T: Resource + 'a>(reference: &Reference<T>) -> Self {
+	/// Creates an owned, zeroed byte buffer of `size` bytes, such as the size a resource reference records.
+	pub fn create_buffer(size: usize) -> Self {
 		ReadTargetsMut::Box {
-			buffer: vec![0; reference.size].into_boxed_slice(),
+			buffer: vec![0; size].into_boxed_slice(),
 			offset: 0,
 			size: None,
 		}

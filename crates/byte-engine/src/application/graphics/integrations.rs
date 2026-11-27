@@ -21,8 +21,8 @@ use utils::RGBA;
 use super::GraphicsApplication;
 #[cfg(feature = "dmx")]
 use crate::core::{
-	listener::{DefaultListener, Listener as _},
-	thread::{Events, Thread},
+	messaging::listener::{DefaultListener, Listener as _},
+	execution::thread::{Events, Thread},
 };
 use crate::input;
 
@@ -103,7 +103,7 @@ fn parse_artnet_ipv4_parameter(parameter: Option<&Parameter>, default: Ipv4Addr)
 	})
 }
 
-impl crate::core::message::Message for ghi::window::Event {}
+impl crate::core::messaging::message::Message for ghi::platform::window::Event {}
 
 /// Records a GHI window event into the standard pointer, mouse, and keyboard devices, as used in `window`, the handle
 /// of the window the event came from, which the actions it resolves report.
@@ -113,24 +113,24 @@ impl crate::core::message::Message for ghi::window::Event {}
 /// returns `true`. Cancel your sinks' held actions when it does.
 pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 	collector: &mut input::InputCollector<A>,
-	event: ghi::window::Events,
+	event: ghi::platform::window::Events,
 	window: Option<crate::core::handle::Handle>,
 ) -> bool {
 	let seat = input::SeatHandle::stub();
 	if let Some((device, trigger, value)) = translate(collector, event) {
 		let trigger = input::TriggerReference::Name(trigger);
 		match event {
-			ghi::window::Events::Key { repeat: true, .. } => collector.record_repeat(seat, device, trigger, window),
+			ghi::platform::window::Events::Key { repeat: true, .. } => collector.record_repeat(seat, device, trigger, window),
 			_ => collector.record(seat, device, trigger, value, window),
 		}
 		return false;
 	}
 	let interrupted = matches!(
 		event,
-		ghi::window::Events::Resize { .. }
-			| ghi::window::Events::FocusChanged(false)
-			| ghi::window::Events::Minimize
-			| ghi::window::Events::Close
+		ghi::platform::window::Events::Resize { .. }
+			| ghi::platform::window::Events::FocusChanged(false)
+			| ghi::platform::window::Events::Minimize
+			| ghi::platform::window::Events::Close
 	);
 	if interrupted {
 		collector.reset_seat(seat);
@@ -144,9 +144,9 @@ pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 /// register.
 fn translate<A: std::alloc::Allocator + Clone>(
 	collector: &input::InputCollector<A>,
-	event: ghi::window::Events,
+	event: ghi::platform::window::Events,
 ) -> Option<(input::DeviceHandle, &'static str, input::Value)> {
-	use ghi::window::{Events, PointingDevice, input::MouseKeys};
+	use ghi::platform::window::{Events, PointingDevice, input::MouseKeys};
 
 	// Each class names its controls with its own prefix.
 	let pointing = |device: PointingDevice, pointer: &'static str, mouse: &'static str| match device {
@@ -184,8 +184,8 @@ fn translate<A: std::alloc::Allocator + Clone>(
 /// Names the keyboard trigger a window key drives, from [`input::utils::KEYBOARD_KEYS`].
 ///
 /// The match is exhaustive, so a key added to the window layer cannot be dropped silently.
-fn keyboard_trigger(key: ghi::window::input::Keys) -> &'static str {
-	use ghi::window::input::Keys;
+fn keyboard_trigger(key: ghi::platform::window::input::Keys) -> &'static str {
+	use ghi::platform::window::input::Keys;
 
 	match key {
 		Keys::A => "Keyboard.A",
@@ -288,7 +288,7 @@ fn keyboard_trigger(key: ghi::window::input::Keys) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-	use ghi::window::{Events, PointingDevice, Seat, input::MouseKeys};
+	use ghi::platform::window::{Events, PointingDevice, Seat, input::MouseKeys};
 
 	use super::*;
 	use crate::input::utils::{register_keyboard_device_class, register_mouse_device_class, register_pointer_device_class};
@@ -338,7 +338,7 @@ mod tests {
 
 	#[test]
 	fn every_window_key_drives_a_registered_keyboard_trigger() {
-		use ghi::window::input::Keys;
+		use ghi::platform::window::input::Keys;
 
 		for key in [
 			Keys::A,
@@ -535,14 +535,14 @@ mod tests {
 			button: MouseKeys::Left,
 		};
 		for interruption in [
-			ghi::window::Events::FocusChanged(false),
-			ghi::window::Events::Resize {
+			ghi::platform::window::Events::FocusChanged(false),
+			ghi::platform::window::Events::Resize {
 				width: 4,
 				height: 4,
 				scale: 1.0,
 			},
-			ghi::window::Events::Minimize,
-			ghi::window::Events::Close,
+			ghi::platform::window::Events::Minimize,
+			ghi::platform::window::Events::Close,
 		] {
 			assert!(!process_default_window_input(&mut collector, press, None));
 			assert!(process_default_window_input(&mut collector, interruption, None));
@@ -550,12 +550,12 @@ mod tests {
 		}
 		assert!(!process_default_window_input(
 			&mut collector,
-			ghi::window::Events::FocusChanged(true),
+			ghi::platform::window::Events::FocusChanged(true),
 			None
 		));
 		assert!(!process_default_window_input(
 			&mut collector,
-			ghi::window::Events::Maximize,
+			ghi::platform::window::Events::Maximize,
 			None
 		));
 	}

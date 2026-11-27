@@ -177,8 +177,8 @@ enum SinkTarget {
 	Window {
 		/// The scene the window shows, which is always the world.
 		scene: SceneId,
-		/// The native window, which the renderer's [`ghi::window::App`] owns.
-		window: ghi::window::WindowId,
+		/// The native window, which the renderer's [`ghi::platform::window::App`] owns.
+		window: ghi::platform::window::WindowId,
 		swapchain: ghi::SwapchainHandle,
 		/// Whether the latest acquisition warned that the window cannot render.
 		warned: bool,
@@ -440,7 +440,7 @@ pub struct Renderer {
 	pending_sink_initializations: SmallVec<[SinkId; 16]>,
 	configuration: ConfigurationPort,
 	pending_configuration: PendingUpdates<(String, RenderPassState)>,
-	/// Which debug views exist and which pool slot each shown one holds; see [`crate::rendering::debug_views`].
+	/// Which debug views exist and which pool slot each shown one holds; see [`crate::rendering::debug::debug_views`].
 	debug_views: DebugViewRegistry,
 	/// The registry index of the debug views each scene pipeline declared, by the pipeline's id.
 	scene_debug_views: SmallVec<[Option<usize>; 16]>,
@@ -452,7 +452,7 @@ pub struct Renderer {
 	/// Every scene pipeline with the scene it draws. A manager's index is its [`PipelineManagerId`].
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
 	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
-	pipeline_compilation_manager: crate::rendering::pipeline_compilation::PipelineManager,
+	pipeline_compilation_manager: crate::rendering::pipelines::pipeline_compilation::PipelineManager,
 
 	/// The GHI queue where graphics commands are submitted. The main rendering operations occur on this queue.
 	graphics_queue_handle: ghi::QueueHandle,
@@ -486,7 +486,7 @@ pub struct Renderer {
 	/// The sink of the first window opened, the main window, which stays its sink after it closes.
 	main_window: Option<SinkId>,
 	/// The windowing connection that pumps every window's events. Declared after `sinks` so they drop first.
-	app: Option<ghi::window::App>,
+	app: Option<ghi::platform::window::App>,
 }
 
 impl Drop for Renderer {
@@ -510,7 +510,7 @@ impl Drop for Renderer {
 /// The cache is an append-only log, so new pipelines are appended to the file that was loaded. A file the device
 /// kept nothing of is overwritten. A write that is interrupted only costs the pipelines it was writing: loading
 /// keeps the records before the cut and the next save replaces the file.
-fn save_pipeline_cache(path: &std::path::Path, data: ghi::pipelines::CacheData) -> std::io::Result<()> {
+fn save_pipeline_cache(path: &std::path::Path, data: ghi::resources::pipelines::CacheData) -> std::io::Result<()> {
 	use std::io::Write as _;
 
 	if data.added.is_empty() {
@@ -558,7 +558,7 @@ impl Renderer {
 	/// builds only; see [`GraphicsDevice::new`](crate::rendering::GraphicsDevice::new).
 	///
 	/// With `unattended`, the renderer serves runs no one watches, such as an agent debugging the application: windows
-	/// open in the background ([`ghi::window::Features::BACKGROUND`]) and present without waiting for a display
+	/// open in the background ([`ghi::platform::window::Features::BACKGROUND`]) and present without waiting for a display
 	/// refresh, and every window renders each frame whether or not it can be seen. The caller paces frames, as the
 	/// `unattended` application parameter does in `crate::application::graphics::GraphicsApplication`.
 	///
@@ -610,7 +610,7 @@ impl Renderer {
 			.and_then(|parameter| parameter.parse::<usize>().ok())
 			.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| (count.get() / 2).clamp(1, 4)));
 		let (pipeline_compilation_client, pipeline_compilation_manager, pipeline_compilation_servers) =
-			crate::rendering::pipeline_compilation::PipelineManager::new(&mut context, pipeline_compilation_server_count);
+			crate::rendering::pipelines::pipeline_compilation::PipelineManager::new(&mut context, pipeline_compilation_server_count);
 
 		let graphics_queue_handle = device.graphics_queue();
 
@@ -1203,18 +1203,18 @@ impl Renderer {
 	}
 
 	/// Waits as `wait` allows for the first event, then drains pending application and window events. Match
-	/// [`ghi::window::Event::Window`] ids against the windows created with [`Self::create_window`].
+	/// [`ghi::platform::window::Event::Window`] ids against the windows created with [`Self::create_window`].
 	///
 	/// Without a window there is no event queue, so the call returns at once whatever `wait` says.
 	///
 	/// Each resize also reaches the window's swapchain, since some surfaces, such as Wayland's, report no size of
 	/// their own.
-	pub fn poll_windows(&mut self, wait: ghi::window::Wait) -> impl Iterator<Item = ghi::window::Event> + '_ {
+	pub fn poll_windows(&mut self, wait: ghi::platform::window::Wait) -> impl Iterator<Item = ghi::platform::window::Event> + '_ {
 		let (context, sinks) = (&mut self.context, &self.sinks);
 		self.app.iter_mut().flat_map(move |app| app.poll(wait)).inspect(move |event| {
-			let &ghi::window::Event::Window {
+			let &ghi::platform::window::Event::Window {
 				window,
-				event: ghi::window::Events::Resize { width, height, .. },
+				event: ghi::platform::window::Events::Resize { width, height, .. },
 			} = event
 			else {
 				return;
@@ -1234,14 +1234,14 @@ impl Renderer {
 	/// Opens an operating system dialog, such as a file or color picker, without waiting for the user. The main
 	/// window owns it, so it opens attached to that window where the platform supports it.
 	///
-	/// Next, match [`ghi::window::AppEvents::Dialog`] events against the returned id. They reach the application with
-	/// the other [`ghi::window::Event`]s on its message channel, and their [`ghi::window::DialogResult`] carries what
+	/// Next, match [`ghi::platform::window::AppEvents::Dialog`] events against the returned id. They reach the application with
+	/// the other [`ghi::platform::window::Event`]s on its message channel, and their [`ghi::platform::window::DialogResult`] carries what
 	/// the user chose.
-	pub fn open_dialog(&mut self, dialog: &ghi::window::Dialog) -> Result<ghi::window::DialogId, ghi::window::DialogError> {
+	pub fn open_dialog(&mut self, dialog: &ghi::platform::window::Dialog) -> Result<ghi::platform::window::DialogId, ghi::platform::window::DialogError> {
 		// A renderer without windows connects here, as `create_window` does, since dialogs need the window system too.
 		let app = match &mut self.app {
 			Some(app) => app,
-			app => app.insert(ghi::window::App::new("main_window").map_err(ghi::window::DialogError::Os)?),
+			app => app.insert(ghi::platform::window::App::new("main_window").map_err(ghi::platform::window::DialogError::Os)?),
 		};
 		let owner = self.main_window.and_then(|sink_id| match &self.sinks[sink_id] {
 			Some(SinkTarget::Window { window, .. }) => Some(*window),
@@ -1251,7 +1251,7 @@ impl Renderer {
 	}
 
 	/// Puts `text` on the system clipboard as plain text, so the user can paste it into another application. See
-	/// [`ghi::window::App::set_clipboard_text`].
+	/// [`ghi::platform::window::App::set_clipboard_text`].
 	pub fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
 		let Some(app) = &mut self.app else {
 			return Err("The clipboard was not set. The renderer has no window yet, and it reaches the clipboard through the window system. Copy after the first window opens.".to_owned());
@@ -1261,12 +1261,12 @@ impl Renderer {
 
 	/// Returns the handle that interrupts a waiting [`Self::poll_windows`], once a window connected the renderer
 	/// to the window system.
-	pub(crate) fn app_waker(&self) -> Option<ghi::window::AppWaker> {
-		self.app.as_ref().map(ghi::window::App::waker)
+	pub(crate) fn app_waker(&self) -> Option<ghi::platform::window::AppWaker> {
+		self.app.as_ref().map(ghi::platform::window::App::waker)
 	}
 
 	/// Makes a waiting [`Self::poll_windows`] return when a HID device connects or disconnects.
-	pub(crate) fn wake_on_hid_changes(&mut self, monitor: &ghi::hid::Monitor) -> Result<(), String> {
+	pub(crate) fn wake_on_hid_changes(&mut self, monitor: &ghi::platform::hid::Monitor) -> Result<(), String> {
 		self.app.as_mut().map_or(Ok(()), |app| app.wake_on_hid_changes(monitor))
 	}
 
@@ -1301,7 +1301,7 @@ impl Renderer {
 	}
 
 	/// Makes the window created with `handle` show `pointer` while the pointer is over it. See
-	/// [`ghi::window::App::set_pointer`].
+	/// [`ghi::platform::window::App::set_pointer`].
 	pub fn set_window_pointer(&mut self, handle: Handle, pointer: window::Pointer) {
 		let (Some(window), Some(app)) = (self.window_id(handle), &mut self.app) else {
 			log::warn!(
@@ -1402,7 +1402,7 @@ impl Renderer {
 		)
 		.entered();
 
-		let frame = ghi::queue::FrameRequest::new(self.started_frame_count, self.render_finished_synchronizer);
+		let frame = ghi::submission::queue::FrameRequest::new(self.started_frame_count, self.render_finished_synchronizer);
 		let mut present_time = None;
 		let app = self.app.as_ref();
 
@@ -1547,10 +1547,10 @@ impl Renderer {
 		&'_ mut self,
 		transforms: &ShownTransforms,
 		frame_allocator: &bumpalo::Bump,
-		alley: &mut crate::core::alley::Alley,
+		alley: &mut crate::core::execution::alley::Alley,
 		screenshot_requests: &[(usize, &ScreenshotCapture)],
-		time: crate::time::MediaTime,
-		frame_interval: crate::time::MediaTime,
+		time: crate::simulation::time::MediaTime,
+		frame_interval: crate::simulation::time::MediaTime,
 	) -> (u64, Vec<Result<ghi::TextureReadback, RendererScreenshotError>>) {
 		let _span = debug_span!(
 			"Renderer::prepare",
@@ -1607,7 +1607,7 @@ impl Renderer {
 
 		let mut queue = self.context.queue(self.graphics_queue_handle);
 		let frame =
-			ghi::queue::FrameRequest::new_in(self.started_frame_count, self.render_finished_synchronizer, &frame_allocator);
+			ghi::submission::queue::FrameRequest::new_in(self.started_frame_count, self.render_finished_synchronizer, &frame_allocator);
 
 		self.started_frame_count += 1;
 
@@ -2095,13 +2095,13 @@ impl Renderer {
 	}
 
 	/// The handle of the open window whose native window is `id`, which window events name.
-	pub fn window_handle(&self, id: ghi::window::WindowId) -> Option<Handle> {
+	pub fn window_handle(&self, id: ghi::platform::window::WindowId) -> Option<Handle> {
 		self.open_windows()
 			.find_map(|(_, window, handle)| (window == id).then_some(handle))
 	}
 
 	/// The native window id of the open window created with `handle`, which its window events carry.
-	pub fn window_id(&self, handle: Handle) -> Option<ghi::window::WindowId> {
+	pub fn window_id(&self, handle: Handle) -> Option<ghi::platform::window::WindowId> {
 		self.open_windows()
 			.find_map(|(_, window, open)| (open == handle).then_some(window))
 	}
@@ -2119,7 +2119,7 @@ impl Renderer {
 	}
 
 	/// Every open window with its sink.
-	fn open_windows(&self) -> impl Iterator<Item = (SinkId, ghi::window::WindowId, Handle)> {
+	fn open_windows(&self) -> impl Iterator<Item = (SinkId, ghi::platform::window::WindowId, Handle)> {
 		self.sinks
 			.iter()
 			.enumerate()
@@ -2151,18 +2151,18 @@ impl Renderer {
 		let extent = window.extent();
 		let camera = window.camera();
 
-		let mut features = ghi::window::Features::empty();
+		let mut features = ghi::platform::window::Features::empty();
 		features.set(
-			ghi::window::Features::DECORATIONS,
+			ghi::platform::window::Features::DECORATIONS,
 			window.features().contains(window::Features::DECORATIONS),
 		);
 		features.set(
-			ghi::window::Features::CAPTURE_CURSOR,
+			ghi::platform::window::Features::CAPTURE_CURSOR,
 			window.features().contains(window::Features::CAPTURE_CURSOR),
 		);
 		// An unseen window has no display refresh to wait for, so it presents immediately and the loop paces frames.
 		let presentation_mode = if self.unattended {
-			features |= ghi::window::Features::BACKGROUND;
+			features |= ghi::platform::window::Features::BACKGROUND;
 			ghi::PresentationModes::Inmediate
 		} else {
 			ghi::PresentationModes::FIFO
@@ -2171,7 +2171,7 @@ impl Renderer {
 		// Connect on first use so headless renderers never touch the windowing system.
 		let app = match &mut self.app {
 			Some(app) => Ok(app),
-			app => ghi::window::App::new("main_window").map(|connected| app.insert(connected)),
+			app => ghi::platform::window::App::new("main_window").map(|connected| app.insert(connected)),
 		};
 		let window = app.and_then(|app| {
 			let window = app.create_window(name, extent, features)?;
@@ -2232,7 +2232,7 @@ impl Renderer {
 		// The same uses as a window's swapchain, so every terminal pass writes either alike, and `Image` so a window's
 		// pass can sample the picture.
 		let image = self.context.build_image(
-			ghi::image::Builder::new(
+			ghi::resources::image::Builder::new(
 				self.context.swapchain_format(),
 				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource | ghi::Uses::Image,
 			)
@@ -2431,10 +2431,10 @@ pub(crate) enum RendererScreenshotError {
 use std::{collections::VecDeque, sync::Arc};
 
 use ghi::{
-	command_buffer::{CommandBufferRecording, CommonCommandBufferMode as _},
+	submission::command_buffer::{CommandBufferRecording, CommonCommandBufferMode as _},
 	context::{Context as _, ContextCreate as _},
-	frame::Frame as _,
-	queue::{Queue as _, QueueExecution as _},
+	submission::frame::Frame as _,
+	submission::queue::{Queue as _, QueueExecution as _},
 };
 use resource_management::parameters::Parameters;
 use resource_management::resource::resource_manager::ResourceManager;
@@ -2443,10 +2443,10 @@ use tracing::debug_span;
 use utils::{Box, Extent};
 
 use super::configuration::{apply_render_pass_configuration, declare_render_passes, set_render_pass_state};
-use crate::rendering::render_targets::{FirstUse, RenderNode, RenderTargets, SinkExtents};
+use crate::rendering::targets::render_targets::{FirstUse, RenderNode, RenderTargets, SinkExtents};
 use crate::rendering::{
 	PendingUpdates,
-	debug_views::{DebugViewCatalog, DebugViewRegistry, DebugViewSettings, PendingDebugView, apply_debug_view_configuration},
+	debug::debug_views::{DebugViewCatalog, DebugViewRegistry, DebugViewSettings, PendingDebugView, apply_debug_view_configuration},
 	render_passes::debug_view::DebugViewPresentPass,
 };
 use crate::rendering::{
@@ -2461,13 +2461,13 @@ use crate::rendering::{
 use crate::{
 	configuration::ConfigurationPort,
 	core::{EntityHandle, handle::Handle},
-	metrics::{MetricId, MetricKind, Metrics},
+	core::metrics::{MetricId, MetricKind, Metrics},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, PipelineManagerServer, RenderImage, SceneId, ShownTransforms, Sink,
 		Sun, View, make_perspective_view_from_camera,
-		pipeline_manager::PipelineManager,
+		pipelines::pipeline_manager::PipelineManager,
 		render_pass::RenderPassReturn,
-		window::{self, Window},
+		targets::window::{self, Window},
 	},
 };
 
@@ -2535,7 +2535,7 @@ mod tests {
 
 	/// Saves `data` to a fresh path under the system's temporary directory and returns what the file holds
 	/// afterwards, or `None` when there is no file. `existing` is what the file holds before the save.
-	fn saved(name: &str, existing: Option<&[u8]>, data: ghi::pipelines::CacheData) -> Option<Vec<u8>> {
+	fn saved(name: &str, existing: Option<&[u8]>, data: ghi::resources::pipelines::CacheData) -> Option<Vec<u8>> {
 		let path = std::env::temp_dir().join(format!("byte-engine-{}-{name}.pipelines", std::process::id()));
 		if let Some(existing) = existing {
 			std::fs::write(&path, existing).unwrap();
@@ -2551,7 +2551,7 @@ mod tests {
 	/// compiled nothing touches no file.
 	#[test]
 	fn pipeline_cache_save_appends_replaces_or_skips_the_file() {
-		let data = |loaded: &'static [u8], added: &'static [u8]| ghi::pipelines::CacheData { loaded, added };
+		let data = |loaded: &'static [u8], added: &'static [u8]| ghi::resources::pipelines::CacheData { loaded, added };
 		let cases: [(&str, Option<&[u8]>, _, Option<&[u8]>); 4] = [
 			("append", Some(b"old"), data(b"old", b"new"), Some(b"oldnew")),
 			("replace", Some(b"stale file"), data(b"", b"new"), Some(b"new")),

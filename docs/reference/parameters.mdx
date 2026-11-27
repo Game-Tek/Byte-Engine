@@ -46,7 +46,7 @@ A value is text that the reader converts:
 
 | Name | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `log.level` | A filter in `RUST_LOG` syntax: a level such as `debug`, or directives such as `info,byte_engine::physics=trace` | `RUST_LOG` when set, otherwise only errors print | Sets which log records print. |
+| `log.level` | A filter in `RUST_LOG` syntax: a level such as `debug`, or directives such as `info,byte_engine::simulation::physics=trace` | `RUST_LOG` when set, otherwise only errors print | Sets which log records print. |
 | `trace` | Presence only; the value is ignored | Absent | Prints every tracing span and event at debug level or above to standard output. |
 | `messages.capacity` | Bytes | 67,108,864 | The message bus storage. |
 | `resources.path` | Path, relative to the working directory | `resources` under the application directory | Where the resource store lives. BELD's default `--destination`. |

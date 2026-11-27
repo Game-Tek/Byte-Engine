@@ -11,7 +11,7 @@
 //! declared each time a graph opens and when the window resizes, and removed when it closes; an edit that changes the
 //! nodes, their rows, or the wires declares the nodes again. Zooming scales the layer that holds them.
 
-use resource_management::bemx::Type;
+use resource_management::formats::bemx::Type;
 use serde_json::Value as Json;
 
 use super::VALUE_FONT;
@@ -20,10 +20,10 @@ use super::{
 	ACCENT, AXIS_COLORS, CORNER, MARGIN, MUTED, SQUIRCLE, Shell, TEXT, hairline, hex, panel, read_typed, row_style, solid,
 	top_highlight, typing_style, vertical,
 };
-use crate::editor::graph::{
+use crate::editor::views::graph::{
 	Graph, HEADER_HEIGHT, NODE_WIDTH, PLUG_REACH, PendingWire, ROW_HEIGHT, Row, Source, Wire, distance,
 };
-use crate::editor::icons;
+use crate::editor::views::icons;
 use crate::ui::AnimationHandle;
 use crate::ui::animation::{Animation, Smoothing};
 use crate::ui::components::container::Sector;

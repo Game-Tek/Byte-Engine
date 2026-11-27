@@ -216,7 +216,7 @@ impl WhiteShade {
 		let (pass, shade) = (shade(), shade());
 		// Material hit shaders stack on the layers the shader generator gives them.
 		// The stand-in takes the layers and modules every material's closest hit takes.
-		use super::super::super::shader_generator::{
+		use super::super::super::materials::shader_generator::{
 			MATERIAL_HIT_LAYERS, MATERIAL_HIT_MODULES, embedded_modules, layered_program,
 		};
 		let mut white_hit = besl::parse(WHITE_HIT).expect("the white hit should parse");

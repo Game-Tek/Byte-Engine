@@ -806,8 +806,8 @@ async fn packed_stores_answer_class_and_property_queries() {
 	assert_eq!(opaque, vec!["materials/a"]);
 }
 
-fn variant_for(domain: &str) -> crate::resources::material::VariantModel {
-	use crate::resources::material::{MaterialModel, VariantModel};
+fn variant_for(domain: &str) -> crate::resources::shading::material::VariantModel {
+	use crate::resources::shading::material::{MaterialModel, VariantModel};
 
 	let material = MaterialModel {
 		double_sided: false,
@@ -815,7 +815,7 @@ fn variant_for(domain: &str) -> crate::resources::material::VariantModel {
 		shaders: Vec::new(),
 		domain: domain.to_string(),
 		parameters: Vec::new(),
-		program: crate::resources::material::MaterialProgram {
+		program: crate::resources::shading::material::MaterialProgram {
 			graph: String::new(),
 			parameters: Vec::new(),
 			identity: 0,
@@ -835,8 +835,8 @@ fn variant_for(domain: &str) -> crate::resources::material::VariantModel {
 #[crate::r#async::test]
 async fn references_are_stored_with_the_resource_and_removed_with_it() {
 	use crate::resources::{
-		material::{ValueModel, VariantVariableModel},
-		pipeline::{Pipeline, PipelineKind},
+		shading::material::{ValueModel, VariantVariableModel},
+		shading::pipeline::{Pipeline, PipelineKind},
 	};
 
 	let backend = backend();

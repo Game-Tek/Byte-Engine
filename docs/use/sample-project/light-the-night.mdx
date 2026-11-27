@@ -38,14 +38,14 @@ else. For that, you add lights.
    ```rust title="src/main.rs"
    use byte_engine::{
    	application::graphics::{self, GraphicsApplication},
-   	constants::{forward, right},
+   	configuration::constants::{forward, right},
    	core::Creator as _,
-   	space::transform::Transform,
+   	simulation::space::transform::Transform,
    	math::{Degrees, Point, Vector},
-   	physics::{Body, BodyTypes, LocalSpace, Shapes},
+   	simulation::physics::{Body, BodyTypes, LocalSpace, Shapes},
    	rendering::{
    		Camera, DirectionalLight, ExponentialHeightFog, FogLayer, LightColor, PhotometricIntensity, PointLight,
-   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window,
+   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window,
    	},
    	utils::Extent,
    };
@@ -156,8 +156,8 @@ The booth is ready for targets. [Make the targets](/docs/use/sample-project/make
 
 ## Rust API
 
-- [`PointLight`](/docs/api/latest/byte_engine/rendering/lights/point/PointLight)
-- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lights/directional/DirectionalLight)
+- [`PointLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/point/PointLight)
+- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/directional/DirectionalLight)
 - [`LightColor`](/docs/api/latest/byte_engine/rendering/LightColor)
 - [`PhotometricIntensity`](/docs/api/latest/byte_engine/rendering/PhotometricIntensity)
 - [`ExponentialHeightFog`](/docs/api/latest/byte_engine/rendering/ExponentialHeightFog)

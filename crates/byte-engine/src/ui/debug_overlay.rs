@@ -7,13 +7,13 @@ use utils::{Extent, RGBA};
 use crate::{
 	core::{
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
+		messaging::listener::{DefaultListener, Listener as _},
 	},
 	rendering::{
 		Sink,
 		render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn},
 	},
-	space::transform::{Transform, TransformationUpdate},
+	simulation::space::transform::{Transform, TransformationUpdate},
 	ui::{ConcreteLayer, Context as _, ElementContext as _, Engine, Size, UiRenderPass, render_pass::AdoptedRender},
 };
 
@@ -192,7 +192,7 @@ mod tests {
 	use math::{Orientation, Point, Scale};
 
 	use super::*;
-	use crate::core::{Creator as _, channel::Channel as _, message_bus::MessageScope};
+	use crate::core::{Creator as _, messaging::channel::Channel as _, messaging::message_bus::MessageScope};
 
 	#[test]
 	fn transform_text_lists_position_orientation_and_scale() {

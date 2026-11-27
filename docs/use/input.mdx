@@ -205,7 +205,7 @@ panels that should keep clicks from reaching the scene. The retained query uses
 rectangular bounds. It doesn't
 perform alpha or rounded-corner hit testing.
 
-Subscribe to `app.messages().channel::<ghi::window::Event>()` before creating a
+Subscribe to `app.messages().channel::<ghi::platform::window::Event>()` before creating a
 window. In the ordinary `tick_with` callback, take the `Event::Window` values,
 record their `event` with `process_default_window_input` into your own
 `InputCollector`, then pull your sinks. Each window event carries the

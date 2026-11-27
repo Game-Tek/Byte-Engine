@@ -74,7 +74,7 @@ fn tagged_hit(device: &mut BackendContext, tags: &[u32]) -> ShaderHandle {
 		device
 			.create_shader(
 				Some("Tagged Hit"),
-				ghi::shader::Sources::DXIL {
+				ghi::resources::shader::Sources::DXIL {
 					code: &base,
 					variants: &variants,
 				},
@@ -310,7 +310,7 @@ impl Tracer {
 		origins: &[[f32; 3]],
 	) -> Rays {
 		let origin_buffer = device.build_buffer::<[[f32; 4]]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.name("Ray Probe Origins")
 				.length(origins.len())
 				.host_access(HostAccess::Write),
@@ -319,7 +319,7 @@ impl Tracer {
 			*padded = [origin[0], origin[1], origin[2], 0.0];
 		}
 		let hits = device.build_buffer::<[ProbeWords]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.name("Ray Probe Hits")
 				.length(origins.len())
 				.host_access(HostAccess::Read),
@@ -365,7 +365,7 @@ impl Tracer {
 /// Copies `values` into a new buffer that acceleration structure builds read.
 fn geometry_buffer<T: Pod>(device: &mut impl ghi::context::Context, values: &[T]) -> BufferHandle<[T]> {
 	let buffer = device.build_buffer::<[T]>(
-		ghi::buffer::Builder::new(Uses::AccelerationStructureBuild)
+		ghi::resources::buffer::Builder::new(Uses::AccelerationStructureBuild)
 			.length(values.len())
 			.host_access(HostAccess::Write),
 	);
@@ -484,7 +484,7 @@ pub(super) fn counters_time_bottom_level_builds(device: &mut impl ghi::context::
 		triangle_count,
 	};
 	let image = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Clear)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Clear)
 			.name("Counter Target")
 			.extent(Extent::square(16)),
 	);
@@ -1255,7 +1255,7 @@ impl Shading {
 		material_values: &[u32],
 	) -> ShadedRays {
 		let origin_buffer = device.build_buffer::<[[f32; 4]]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(origins.len())
 				.host_access(HostAccess::Write),
 		);
@@ -1263,13 +1263,13 @@ impl Shading {
 			*padded = [origin[0], origin[1], origin[2], 0.0];
 		}
 		let material_buffer = device.build_buffer::<[u32]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(material_values.len())
 				.host_access(HostAccess::Write),
 		);
 		buffer_contents(device, material_buffer).copy_from_slice(material_values);
 		let payloads = device.build_buffer::<[Payload]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(origins.len())
 				.host_access(HostAccess::Read),
 		);
@@ -1465,17 +1465,17 @@ pub(super) fn trace_rays_launches_exactly_the_requested_grid(device: &mut Backen
 	let launches = extents.map(|extent| {
 		let points = (extent.width() * extent.height().max(1) * extent.depth().max(1)) as usize;
 		let count = device.build_buffer::<[u32]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(1)
 				.host_access(HostAccess::Read),
 		);
 		let size = device.build_buffer::<[[u32; 4]]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(1)
 				.host_access(HostAccess::Read),
 		);
 		let indices = device.build_buffer::<[[u32; 4]]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(points.max(1))
 				.host_access(HostAccess::Read),
 		);

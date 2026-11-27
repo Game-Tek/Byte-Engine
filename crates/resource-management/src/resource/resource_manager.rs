@@ -707,10 +707,10 @@ mod tests {
 		},
 		resources::{
 			audio::Audio,
-			flipbook::{Flipbook, FlipbookModel},
+			image::flipbook::{Flipbook, FlipbookModel},
 			image::Image,
 		},
-		solver::SolveError,
+		resource::solver::SolveError,
 		types::{BitDepths, Formats, Gamma},
 	};
 
@@ -808,7 +808,7 @@ mod debug_tests {
 		},
 		r#async,
 		resource::storage_backend::MemoryStorageBackend,
-		resources::material::{Shader, ShaderArtifact, ShaderInterface},
+		resources::shading::material::{Shader, ShaderArtifact, ShaderInterface},
 		types::ShaderTypes,
 	};
 
@@ -1106,5 +1106,5 @@ use crate::asset::{
 };
 use crate::{
 	Reference, Resource, ResourceId, SerializableResource, StoredModel, r#async::BoxedFuture, online_docs_url,
-	solver::SolveError,
+	resource::solver::SolveError,
 };

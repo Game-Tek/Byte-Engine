@@ -10,7 +10,7 @@ use memmap2::{Mmap, MmapOptions};
 
 use super::{ReadTargets, ReadTargetsMut};
 use super::{ResourcePayloadEncoding, compression};
-use crate::{StreamDescription, r#async::BoxedFuture, stream::StreamMut};
+use crate::{StreamDescription, r#async::BoxedFuture, resource::stream::StreamMut};
 
 #[derive(Debug)]
 /// The `ResourceReaderBacking` enum provides reusable, reader-owned storage for resource bytes.

@@ -1,10 +1,10 @@
-use ghi::command_buffer::{
+use ghi::submission::command_buffer::{
 	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
 	CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 };
 use ghi::context::ContextCreate as _;
-use ghi::frame::Frame as _;
-use resource_management::resources::particle_system::ParticleSystem;
+use ghi::submission::frame::Frame as _;
+use resource_management::resources::shading::particle_system::ParticleSystem;
 use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::HashMap;
@@ -12,18 +12,18 @@ use utils::hash::HashMap;
 use super::emitter::ParticleEmitter;
 use super::loader::ParticleSystemLoader;
 use super::shader_data::{MAX_EMITTERS, ParticleFrameData, ParticlePushConstants, ShaderParticle, ShaderSpawn};
-use crate::core::listener::{DefaultListener, Listener as _};
-use crate::core::message::DeleteMessage;
-use crate::core::message_bus::MessageScope;
+use crate::core::messaging::listener::{DefaultListener, Listener as _};
+use crate::core::messaging::message::DeleteMessage;
+use crate::core::messaging::message_bus::MessageScope;
 use crate::core::{factory::CreateMessage, handle::Handle};
-use crate::rendering::adoption::PublishedSets;
-use crate::rendering::loading::{Event, LoaderClient};
-use crate::rendering::pipeline_manager::PipelineManager;
+use crate::rendering::scene::adoption::PublishedSets;
+use crate::rendering::resources::loading::{Event, LoaderClient};
+use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
-use crate::rendering::set_layout::{PipelineSets, Resource};
+use crate::rendering::shaders::set_layout::{PipelineSets, Resource};
 use crate::rendering::{PipelineManagerClient, PipelineRef, ShownTransforms, Sink};
-use crate::space::Transform;
-use crate::time::MediaTime;
+use crate::simulation::space::Transform;
+use crate::simulation::time::MediaTime;
 
 /// The longest step one frame simulates, in seconds. A longer hitch slows particles down instead of scattering them.
 const LONGEST_STEP: f32 = 0.1;
@@ -274,21 +274,21 @@ impl SystemPool {
 	/// Creates the buffers of one loaded system and requests its generated pipelines.
 	fn new(frame: &mut ghi::implementation::Frame, pipeline_manager: &PipelineManagerClient, system: ParticleSystem) -> Self {
 		let frame_data = frame.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Particle Frame")
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		);
 		// Two halves: the simulation reads last frame's particles from one and packs the survivors into the other.
 		let particles = frame.build_buffer::<[ShaderParticle]>(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Particles")
 				.length(system.capacity as usize * 2),
 		);
 		let draws =
-			frame.build_buffer(ghi::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Draws"));
+			frame.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Draws"));
 		let dispatch = frame.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Simulation Dispatch"),
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Simulation Dispatch"),
 		);
 
 		Self {
@@ -376,7 +376,7 @@ impl PipelineManager for ParticleManager {
 		sinks: &[Sink],
 		frame_allocator: &'a bumpalo::Bump,
 		transforms: &ShownTransforms,
-		_alley: &mut crate::core::alley::Alley,
+		_alley: &mut crate::core::execution::alley::Alley,
 		time: MediaTime,
 		_background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {

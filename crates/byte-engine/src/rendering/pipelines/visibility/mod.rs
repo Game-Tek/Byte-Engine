@@ -18,36 +18,21 @@
 //!
 //! Application wiring lives in `crate::application::graphics::GraphicsApplication::setup_pbr_visibility_shading_render_pipeline`.
 
-pub(crate) mod acceleration_structures;
-mod builders;
-mod features;
 pub(crate) mod geometry;
-mod instance_rebuild;
 pub(crate) mod layout;
 mod lightmaps;
 pub(crate) mod loader;
-mod lod;
 pub(crate) mod manager;
-pub(crate) mod material_parameters;
-mod mesh_dispatch;
+pub(crate) mod materials;
 pub(crate) mod ray_tracing;
 mod render_pass;
-mod renderables;
-mod residency;
 pub(crate) mod scene;
 mod screen_queries;
-pub(crate) mod set_layouts;
-pub(crate) mod shader_data;
-mod shader_generator;
-pub(crate) mod shadow_selection;
-mod shadow_updates;
-mod skinning;
-mod terrain;
+pub(crate) mod shadows;
 #[cfg(test)]
 mod tests;
-pub(crate) mod virtual_shadows;
 
-pub use features::{
+pub use materials::features::{
 	CORTAO_ENABLED_PARAMETER, CommonShaderGenerator, GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER,
 	MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER, RENDER_PARAMETERS, SURFEL_GI_ENABLED_PARAMETER, VisibilityFeatures,
 };
@@ -63,5 +48,5 @@ pub use manager::{
 	VIRTUAL_SHADOW_POOL_PAGES_PARAMETER, VisibilityPipelineManager, VisibilityPipelineSettings,
 };
 pub use scene::InstanceCapacity;
-pub use shader_generator::VisibilityShaderGenerator;
-pub use virtual_shadows::{DirectionalShadowTechnique, VirtualShadowSettings};
+pub use materials::shader_generator::VisibilityShaderGenerator;
+pub use shadows::virtual_shadows::{DirectionalShadowTechnique, VirtualShadowSettings};

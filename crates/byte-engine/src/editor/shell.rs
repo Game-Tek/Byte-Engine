@@ -29,12 +29,12 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
-use crate::editor::drawer;
-use crate::editor::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
-use crate::editor::gizmo::Tool;
-use crate::editor::icons;
-use crate::editor::layers::{Layer, Layers};
-use crate::editor::palette;
+use crate::editor::views::drawer;
+use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
+use crate::editor::interaction::gizmo::Tool;
+use crate::editor::views::icons;
+use crate::editor::views::layers::{Layer, Layers};
+use crate::editor::views::palette;
 use crate::editor::scene::SceneEntity;
 use crate::ui::animation::Smoothing;
 use crate::ui::layout::engine::EvaluationContext;
@@ -86,7 +86,7 @@ pub struct Shell {
 	/// variant's file.
 	pub(crate) variant_edit: Option<(String, serde_json::Value)>,
 	/// The palette a panel asked for, such as the textures a variant's parameter can show, until the editor opens it.
-	pub(crate) ask_palette: Option<crate::editor::palette::Scope>,
+	pub(crate) ask_palette: Option<crate::editor::views::palette::Scope>,
 	/// The image the gym being browsed is drawn into, once the renderer opened it.
 	pub(crate) gym_image: Option<crate::ghi::ImageHandle>,
 	/// Whether the gym's Place button was clicked, until the editor carries the pick into the scene.
@@ -94,7 +94,7 @@ pub struct Shell {
 	/// The image the window's preview is drawn into, once the renderer opened it.
 	pub(crate) preview: Option<crate::ghi::ImageHandle>,
 	/// Where a drag over the preview started and where it reached, in arcball coordinates, until the editor turns the
-	/// preview's subject by it; see [`crate::editor::preview::Framing::turn`].
+	/// preview's subject by it; see [`crate::editor::views::preview::Framing::turn`].
 	pub(crate) turn: Option<([f32; 2], [f32; 2])>,
 	/// How many steps the preview was scrolled closer, until the editor moves its camera by them.
 	pub(crate) zoom: f32,
@@ -112,10 +112,10 @@ pub struct Shell {
 	/// The entity the properties panel's trash button deleted, until the editor posts the deletion to the game.
 	pub(crate) delete: Option<Handle>,
 	/// The game's warnings and errors, shown as toasts.
-	pub(crate) toasts: crate::editor::toasts::Toasts,
+	pub(crate) toasts: crate::editor::views::toasts::Toasts,
 	/// The keys held down, as the editor keeps them; Alt turns a click on a material's name into copying its resource
 	/// id.
-	pub(crate) held: crate::editor::bindings::Held,
+	pub(crate) held: crate::editor::interaction::bindings::Held,
 	/// Text a click asked to put on the clipboard, until the editor puts it there.
 	pub(crate) copy: Option<String>,
 	/// The panels the application registered for its component types, which the entity panel shows at its bottom.
@@ -133,7 +133,7 @@ pub struct Shell {
 	pub(crate) palette_height: f32,
 	/// Whether the scene drawer has left the window, which a closed editor draws until.
 	pub(crate) drawer_gone: bool,
-	/// The icons the editor draws, by purpose; see [`crate::editor::icons`].
+	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
 }
 
@@ -1274,7 +1274,7 @@ async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 }
 
 /// Draws the icon for `purpose` under `parent`, `size` units wide, its plain layers filled with `fill`, and returns it
-/// to recolor; `None` when no icon goes there, so the place draws its own tile. See [`crate::editor::icons`].
+/// to recolor; `None` when no icon goes there, so the place draws its own tile. See [`crate::editor::views::icons`].
 pub(crate) async fn icon_view<const N: usize>(
 	parent: &mut EvaluationContext<Shell>,
 	purpose: &'static str,
@@ -1823,8 +1823,8 @@ const fn hex(rgb: u32, alpha: f32) -> RGBA {
 mod tests {
 	#[test]
 	fn the_editor_asks_for_frames_only_while_its_drawer_moves() {
-		use crate::editor::layers::Layer;
-		use crate::time::MediaTime;
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::time::MediaTime;
 		use crate::ui::{Engine, Size};
 
 		let size = Size::new(800, 600);
@@ -1862,7 +1862,7 @@ mod tests {
 		use super::panels::Registration;
 		use crate::core::factory::Factory;
 		use crate::editor::scene::SceneEntity;
-		use crate::space::Transform;
+		use crate::simulation::space::Transform;
 
 		let registration = |component: &'static str| Registration {
 			component,

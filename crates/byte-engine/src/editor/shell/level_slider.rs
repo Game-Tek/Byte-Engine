@@ -4,13 +4,13 @@
 //! The knob follows a drag, and the mesh changes level as it passes each stop; let go, or click a stop, and it glides
 //! to the nearest one on the editor's curve, lifted while held. The slider only reports the level, through
 //! [`Shell::detail_level`]; the editor gives it to the stage, which draws the mesh at it. See
-//! [`crate::editor::preview::Stage::show_level`].
+//! [`crate::editor::views::preview::Stage::show_level`].
 
 use super::{
 	ACCENT_RGB, CORNER, MUTED, SQUIRCLE, Shell, TEXT, cap, channel, darker, hex, open_room, panel, solid, top_highlight,
 	vertical,
 };
-use crate::editor::drawer::arriving;
+use crate::editor::views::drawer::arriving;
 use crate::ui::Animation;
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;

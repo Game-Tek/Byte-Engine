@@ -312,7 +312,7 @@ pub struct Runtime {
 	pub(super) drag: Drag,
 	pub(super) frame: u64,
 	/// The time between the previous frame and this one, which animation runs advance by.
-	pub(super) frame_time: crate::time::MediaTime,
+	pub(super) frame_time: crate::simulation::time::MediaTime,
 	pub(super) clock: FrameClock,
 	/// Whether animations move or jump to their targets; see [`super::Engine::set_motion`].
 	pub(super) motion: crate::accessibility::MotionPreference,
@@ -337,7 +337,7 @@ pub(super) enum FrameClock {
 	/// When the previous frame began, `None` before the first.
 	Wall(Option<Instant>),
 	/// The time advanced by hand since the previous frame.
-	Manual(crate::time::MediaTime),
+	Manual(crate::simulation::time::MediaTime),
 }
 
 impl FrameClock {
@@ -346,8 +346,8 @@ impl FrameClock {
 	const MAX_WALL_FRAME: f32 = 1.0 / 30.0;
 
 	/// Starts a frame and returns the time since the previous one.
-	fn tick(&mut self) -> crate::time::MediaTime {
-		use crate::time::MediaTime;
+	fn tick(&mut self) -> crate::simulation::time::MediaTime {
+		use crate::simulation::time::MediaTime;
 		match self {
 			FrameClock::Wall(last) => {
 				let now = Instant::now();
@@ -360,7 +360,7 @@ impl FrameClock {
 	}
 
 	/// Moves time on by `elapsed`; the first call stops the clock from following the wall clock.
-	pub(super) fn advance(&mut self, elapsed: crate::time::MediaTime) {
+	pub(super) fn advance(&mut self, elapsed: crate::simulation::time::MediaTime) {
 		match self {
 			FrameClock::Wall(_) => *self = FrameClock::Manual(elapsed),
 			FrameClock::Manual(advanced) => *advanced += elapsed,
@@ -535,7 +535,7 @@ impl Runtime {
 			pointer: PointerState::default(),
 			drag: Drag::new(DRAG_THRESHOLD),
 			frame: 0,
-			frame_time: crate::time::MediaTime::ZERO,
+			frame_time: crate::simulation::time::MediaTime::ZERO,
 			clock: FrameClock::Wall(None),
 			motion: crate::accessibility::MotionPreference::Full,
 			animations: StableVec::new(),
@@ -911,14 +911,14 @@ pub(super) trait Tick: Any {
 	/// Whether the animation moves or was changed, so the engine needs a frame for it.
 	fn wants_tick(&self) -> bool;
 	/// Advances the animation by `elapsed`, or to its target under reduced `motion`, and writes its frame.
-	fn tick(&mut self, elapsed: crate::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree);
+	fn tick(&mut self, elapsed: crate::simulation::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree);
 }
 
 /// Moves `animation` on by `elapsed`, or straight to its target under reduced `motion`, so neither an engine-ticked
 /// animation nor a run plays out its motion for a player who asked for less.
 pub(super) fn advance<V: Animatable, M: Motion>(
 	animation: &mut Animation<V, M>,
-	elapsed: crate::time::MediaTime,
+	elapsed: crate::simulation::time::MediaTime,
 	motion: MotionPreference,
 ) {
 	match motion {
@@ -932,7 +932,7 @@ impl<V: Animatable + 'static, M: Motion + 'static> Tick for Slot<V, M> {
 		self.changed || !self.animation.is_settled()
 	}
 
-	fn tick(&mut self, elapsed: crate::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree) {
+	fn tick(&mut self, elapsed: crate::simulation::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree) {
 		self.changed = false;
 		advance(&mut self.animation, elapsed, motion);
 		(self.frame)(&mut AnimationFrame { tree }, self.animation.values());

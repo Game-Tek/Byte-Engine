@@ -7,6 +7,7 @@
 
 mod render_pass;
 mod scene_manager;
+pub mod debug_views;
 
 pub use render_pass::DebugMeshRenderPass;
 pub use scene_manager::DebugSceneManager;

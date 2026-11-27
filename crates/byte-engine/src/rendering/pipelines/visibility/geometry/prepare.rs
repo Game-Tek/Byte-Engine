@@ -14,23 +14,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use resource_management::Reference;
-use resource_management::resources::mesh::MAX_PRIMITIVE_LODS;
-use resource_management::resources::mesh::Mesh;
-use resource_management::resources::skeleton::SkinBinding;
-use resource_management::stream::StreamMut;
+use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
+use resource_management::resources::geometry::mesh::Mesh;
+use resource_management::resources::geometry::skeleton::SkinBinding;
+use resource_management::resource::stream::StreamMut;
 use resource_management::types::{IndexStreamTypes, Stream, Streams, VertexSemantics};
 
 use super::{
 	GeometryCounts, MeshPrimitive, MeshRanges, PrimitiveLevels, SKINNING_JOINTS_STRIDE, SKINNING_NORMAL_STRIDE,
 	SKINNING_POSITION_STRIDE, SKINNING_WEIGHTS_STRIDE,
 };
-use crate::rendering::loading::{StagingLease, UploadStagingArena};
+use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
 use crate::rendering::pipelines::visibility::layout::{
 	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex, TRIANGLE_COUNT, VERTEX_COUNT,
 	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere,
 };
-use crate::rendering::pipelines::visibility::lod::{MeshLod, MeshLods};
+use crate::rendering::pipelines::visibility::geometry::lod::{MeshLod, MeshLods};
 
 /// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
 const RESOURCE_MESHLET_STRIDE: usize = 52;
@@ -1251,8 +1251,8 @@ mod tests {
 
 	use math::{Point, Vector};
 	use resource_management::ReferenceModel;
-	use resource_management::processors::mesh::{MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
-	use resource_management::resources::material::VariantModel;
+	use resource_management::processing::processors::mesh::{MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
+	use resource_management::resources::shading::material::VariantModel;
 	use resource_management::types::VertexComponent;
 
 	use super::*;

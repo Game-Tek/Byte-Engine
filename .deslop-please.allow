@@ -10,13 +10,13 @@ field-leak byte_engine::animation::matching::bead::MotionBead::root
 field-leak byte_engine::animation::matching::bead::MotionBead::trajectory
 field-leak byte_engine::animation::matching::search::PackedDatabase::info
 field-leak byte_engine::audio::graph::nodes::RandomNode::inputs
-field-leak byte_engine::physics::convex_hull::Corners::points
-field-leak byte_engine::rendering::lights::cone::ConeLight::emission
-field-leak byte_engine::rendering::pipelines::visibility::shadow_selection::ShadowLightSelection::cones
-field-leak byte_engine::rendering::pipelines::visibility::shadow_selection::ShadowLightSelection::points
-field-leak byte_engine::rendering::pipelines::visibility::shadow_selection::ShadowLightSelection::suns
-field-leak byte_engine::rendering::shown_transforms::ShownTransforms::changed
-field-leak byte_engine::rendering::shown_transforms::Timeline::shown
+field-leak byte_engine::simulation::physics::convex_hull::Corners::points
+field-leak byte_engine::rendering::lighting::lights::cone::ConeLight::emission
+field-leak byte_engine::rendering::pipelines::visibility::shadows::shadow_selection::ShadowLightSelection::cones
+field-leak byte_engine::rendering::pipelines::visibility::shadows::shadow_selection::ShadowLightSelection::points
+field-leak byte_engine::rendering::pipelines::visibility::shadows::shadow_selection::ShadowLightSelection::suns
+field-leak byte_engine::rendering::scene::shown_transforms::ShownTransforms::changed
+field-leak byte_engine::rendering::scene::shown_transforms::Timeline::shown
 field-leak byte_engine::ui::layout::LayoutExtent::size
 field-leak byte_engine::ui::render_pass::data::UiMaskTable::entries
 
@@ -34,15 +34,15 @@ field-leak byte_engine::ui::layout::retained_tree::RetainedTree::text_changes
 field-leak byte_engine::ui::layout::retained_tree::RetainedTree::visual_changes
 
 # Lock-free primitives and the lane containers they lend. Only the lane and bus code reach these fields, through atomics and unsafe slots that are the primitive itself.
-field-leak byte_engine::core::alley::Sections::lanes
-field-leak byte_engine::core::alley::Sections::turn
-field-leak byte_engine::core::alley::Sections::values
-field-leak byte_engine::core::alley::split::LaneOwned::lent_to
-field-leak byte_engine::core::alley::split::LaneRanges::batches
-field-leak byte_engine::core::alley::split::LaneRanges::items
-field-leak byte_engine::core::alley::split::LaneRanges::lent_to
-field-leak byte_engine::core::message_bus::Pool::chunks
-field-leak byte_engine::core::message_bus::Pool::waits
+field-leak byte_engine::core::execution::alley::Sections::lanes
+field-leak byte_engine::core::execution::alley::Sections::turn
+field-leak byte_engine::core::execution::alley::Sections::values
+field-leak byte_engine::core::execution::alley::split::LaneOwned::lent_to
+field-leak byte_engine::core::execution::alley::split::LaneRanges::batches
+field-leak byte_engine::core::execution::alley::split::LaneRanges::items
+field-leak byte_engine::core::execution::alley::split::LaneRanges::lent_to
+field-leak byte_engine::core::messaging::message_bus::Pool::chunks
+field-leak byte_engine::core::messaging::message_bus::Pool::waits
 
 # Entry points that hand a subsystem to application and editor code by design: the application's renderer, input, inspector, and audio, and the renderer's context, which scene pipelines are built on.
 field-leak byte_engine::application::graphics::GraphicsApplication::actions
@@ -50,7 +50,7 @@ field-leak byte_engine::application::graphics::GraphicsApplication::generator_fa
 field-leak byte_engine::application::graphics::GraphicsApplication::input
 field-leak byte_engine::application::graphics::GraphicsApplication::inspector
 field-leak byte_engine::application::graphics::GraphicsApplication::renderer
-field-leak byte_engine::input::gamepad::GamepadSystem::monitor
+field-leak byte_engine::input::devices::gamepad::GamepadSystem::monitor
 field-leak byte_engine::inspector::DefaultInspector::debug_views
 field-leak byte_engine::inspector::DefaultInspector::metrics
 field-leak byte_engine::inspector::DefaultInspector::streams
@@ -59,21 +59,21 @@ field-leak byte_engine::rendering::renderer::core::Renderer::context
 # Builders and public tuning: the render pass builder collects what passes declare for the renderer to take, and a world's step lanes and a player's look and stream are inputs their owners are given.
 field-leak byte_engine::animation::graph::runtime::player::AnimationGraphPlayer::look_target
 field-leak byte_engine::animation::graph::runtime::player::AnimationGraphPlayer::stream
-field-leak byte_engine::physics::dynabit::world::World::step_lanes
+field-leak byte_engine::simulation::physics::dynabit::world::World::step_lanes
 field-leak byte_engine::rendering::render_pass::RenderPassBuilder::debug_views
 field-leak byte_engine::rendering::render_pass::RenderPassBuilder::gpu_counters
 field-leak byte_engine::rendering::render_pass::RenderPassBuilder::main_copy
 field-leak byte_engine::rendering::render_pass::RenderPassBuilder::scene_background
 
 # Editor views over editor models. The node graph, variant, toast, and drawer views draw the model they show; narrowing them needs a view model per panel.
-field-leak byte_engine::editor::graph::Graph::nodes
-field-leak byte_engine::editor::graph::Graph::pending
-field-leak byte_engine::editor::graph::Graph::types
-field-leak byte_engine::editor::graph::Graph::wires
+field-leak byte_engine::editor::views::graph::Graph::nodes
+field-leak byte_engine::editor::views::graph::Graph::pending
+field-leak byte_engine::editor::views::graph::Graph::types
+field-leak byte_engine::editor::views::graph::Graph::wires
 field-leak byte_engine::editor::shell::resource_panels::Drawer::content
 field-leak byte_engine::editor::shell::resource_panels::Drawer::shown
-field-leak byte_engine::editor::toasts::Toasts::list
-field-leak byte_engine::editor::variant::Variant::parameters
+field-leak byte_engine::editor::views::toasts::Toasts::list
+field-leak byte_engine::editor::views::variant::Variant::parameters
 
 # Impls on type aliases of SlugCurves, which deslop-please does not count as the type's own methods.
 field-leak byte_engine::ui::render_pass::slug::SlugCurves::packed
@@ -83,59 +83,59 @@ field-leak byte_engine::ui::render_pass::slug::SlugCurves::packed
 field-leak resource_management::asset::manager::AssetManager::assembled_resources
 field-leak resource_management::asset::manager::AssetManager::excluded
 field-leak resource_management::asset::manager::AssetManager::image_processor
-field-leak resource_management::bemx::besl::Lowering::stage
-field-leak resource_management::bemx::graph::Graph::nodes
-field-leak resource_management::resources::skeleton::SkeletonPoseMap::target_rest_pose
+field-leak resource_management::formats::bemx::besl::Lowering::stage
+field-leak resource_management::formats::bemx::graph::Graph::nodes
+field-leak resource_management::resources::geometry::skeleton::SkeletonPoseMap::target_rest_pose
 
 # Parsed read models in resource-management: the MaterialX document the DAG builder walks, the particle schema the kernel generator reads, the
 # lightmap UV surface adjacency the chart and map passes query, a terrain layout's levels, and a stored reference's serialized bytes.
-field-leak resource_management::materialx::document::Document::implementations
-field-leak resource_management::materialx::document::Document::inputs
-field-leak resource_management::materialx::document::Document::node_defs
-field-leak resource_management::materialx::document::Document::node_graphs
-field-leak resource_management::materialx::document::Document::nodes
-field-leak resource_management::materialx::document::Document::outputs
-field-leak resource_management::materialx::document::Document::tokens
-field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::initialize
-field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::lifetime
-field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::render
-field-leak resource_management::asset::handler::implementations::particles::schema::ParticleSystemSource::update
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::corner_vertices
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::edge_lengths
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::edge_neighbors
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::face_areas
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::face_normals
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::face_regions
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::opposite
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::positions
-field-leak resource_management::processors::mesh::lightmap_uvs::surface::Surface::regions
-field-leak resource_management::processors::terrain::TerrainLayout::levels
-field-leak resource_management::reference::ReferenceModel::resource
+field-leak resource_management::formats::materialx::document::Document::implementations
+field-leak resource_management::formats::materialx::document::Document::inputs
+field-leak resource_management::formats::materialx::document::Document::node_defs
+field-leak resource_management::formats::materialx::document::Document::node_graphs
+field-leak resource_management::formats::materialx::document::Document::nodes
+field-leak resource_management::formats::materialx::document::Document::outputs
+field-leak resource_management::formats::materialx::document::Document::tokens
+field-leak resource_management::asset::handler::implementations::shaders::particles::schema::ParticleSystemSource::initialize
+field-leak resource_management::asset::handler::implementations::shaders::particles::schema::ParticleSystemSource::lifetime
+field-leak resource_management::asset::handler::implementations::shaders::particles::schema::ParticleSystemSource::render
+field-leak resource_management::asset::handler::implementations::shaders::particles::schema::ParticleSystemSource::update
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::corner_vertices
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::edge_lengths
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::edge_neighbors
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::face_areas
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::face_normals
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::face_regions
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::opposite
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::positions
+field-leak resource_management::processing::processors::mesh::lightmap_uvs::surface::Surface::regions
+field-leak resource_management::processing::processors::terrain::TerrainLayout::levels
+field-leak resource_management::resource::reference::ReferenceModel::resource
 
 # Builders and converters that lend their graph: material importers add nodes through an imported graph's builder, and MaterialX surface
 # conversion reads the DAG through the recursive converter.
-field-leak resource_management::bemx::import::ImportedGraphBuilder::builder
-field-leak resource_management::materialx::bemx::conversion::Converter::dag
+field-leak resource_management::formats::bemx::import::ImportedGraphBuilder::builder
+field-leak resource_management::formats::materialx::bemx::conversion::Converter::dag
 
 # The Metal backend's shared object state: frames, recordings, and the context read and update queues, descriptor sets, and acceleration
 # structures in place, the same object graph the Metal module cycles are allowed for.
-field-leak ghi::metal::acceleration_structures::AccelerationStructures::bottom_levels
-field-leak ghi::metal::acceleration_structures::AccelerationStructures::top_levels
-field-leak ghi::metal::queue::NativeCommand::tracked_recording
-field-leak ghi::metal::queue::StoredQueue::queue
-field-leak ghi::metal::queue::StoredQueue::residency
-field-leak ghi::metal::queue::StoredQueue::resource_tracker
-field-leak ghi::metal::state::DescriptorSet::argument_buffer
-field-leak ghi::metal::state::DescriptorSet::argument_buffer_reader
-field-leak ghi::metal::state::DescriptorSet::descriptors
-field-leak ghi::metal::state::DescriptorSet::layout
-field-leak ghi::metal::state::DescriptorSet::uses
-field-leak ghi::metal::state::DescriptorSet::version
+field-leak ghi::backends::metal::resources::acceleration_structures::AccelerationStructures::bottom_levels
+field-leak ghi::backends::metal::resources::acceleration_structures::AccelerationStructures::top_levels
+field-leak ghi::backends::metal::queue::NativeCommand::tracked_recording
+field-leak ghi::backends::metal::queue::StoredQueue::queue
+field-leak ghi::backends::metal::queue::StoredQueue::residency
+field-leak ghi::backends::metal::queue::StoredQueue::resource_tracker
+field-leak ghi::backends::metal::resources::state::DescriptorSet::argument_buffer
+field-leak ghi::backends::metal::resources::state::DescriptorSet::argument_buffer_reader
+field-leak ghi::backends::metal::resources::state::DescriptorSet::descriptors
+field-leak ghi::backends::metal::resources::state::DescriptorSet::layout
+field-leak ghi::backends::metal::resources::state::DescriptorSet::uses
+field-leak ghi::backends::metal::resources::state::DescriptorSet::version
 
 # Synchronization and binding entry points: the HID change signal a callback thread raises, and the VM bindings and task capture a run writes.
-field-leak ghi::hid::ChangeSignal::changed
-field-leak besl::vm::resources::DescriptorBindings::push_constant
-field-leak besl::vm::resources::TaskOutputs::mesh_output_count
+field-leak ghi::platform::hid::ChangeSignal::changed
+field-leak besl::vm::runtime::resources::DescriptorBindings::push_constant
+field-leak besl::vm::runtime::resources::TaskOutputs::mesh_output_count
 
 # Module cycles the workspace keeps on purpose, each group with the reason.
 
@@ -145,24 +145,48 @@ field-leak besl::vm::resources::TaskOutputs::mesh_output_count
 module-cycle resource_management::shader::besl::backends::hlsl::analysis,resource_management::shader::besl::backends::hlsl::byte_windows,resource_management::shader::besl::backends::hlsl::emit,resource_management::shader::besl::backends::hlsl::facade,resource_management::shader::besl::backends::hlsl::generate,resource_management::shader::besl::backends::hlsl::node_emitter,resource_management::shader::besl::backends::hlsl::ray_tracing
 module-cycle resource_management::shader::besl::backends::msl::bindings,resource_management::shader::besl::backends::msl::emit,resource_management::shader::besl::backends::msl::generate,resource_management::shader::besl::backends::msl::raster,resource_management::shader::besl::backends::msl::ray_tracing
 module-cycle besl::vm::compiler::lowering::calls,besl::vm::compiler::lowering::expressions,besl::vm::compiler::lowering::intrinsics,besl::vm::compiler::lowering::resources,besl::vm::compiler::lowering::statements
-module-cycle ghi::metal::command_buffer::encoding,ghi::metal::command_buffer::operations,ghi::metal::command_buffer::recording
-module-cycle ghi::metal::context::recording,ghi::metal::context::resources,ghi::metal::context::traits
+module-cycle ghi::backends::metal::command_buffer::encoding,ghi::backends::metal::command_buffer::operations,ghi::backends::metal::command_buffer::recording
+module-cycle ghi::backends::metal::context::recording,ghi::backends::metal::context::resources,ghi::backends::metal::context::traits
 
 # Recursive structures. MaterialX conversion converts a node's inputs through the same converter, and the VM runs ray
 # tracing shaders from inside the program that traces.
-module-cycle resource_management::materialx::bemx::conversion,resource_management::materialx::bemx::nodes,resource_management::materialx::bemx::surface
-module-cycle besl::vm::compiler,besl::vm::execution,besl::vm::program,besl::vm::ray_tracing,besl::vm::resources
+module-cycle resource_management::formats::materialx::bemx::conversion,resource_management::formats::materialx::bemx::nodes,resource_management::formats::materialx::bemx::surface
+module-cycle besl::vm::compiler,besl::vm::runtime
+module-cycle besl::vm::runtime::execution,besl::vm::runtime::program,besl::vm::runtime::ray_tracing,besl::vm::runtime::resources
 
 # Registries that hand their members a context pointing back at them: the asset manager owns the handlers and
 # workers that bake through it, and the resource manager can host an asset manager to bake on demand. Processors and
 # IBL report LoadErrors and store through BakeContext, which keeps resource-management's top level in one loop.
 module-cycle resource_management::asset::handler,resource_management::asset::manager,resource_management::asset::workers
-module-cycle resource_management::asset,resource_management::bemx,resource_management::gpu_worker,resource_management::ibl,resource_management::processors,resource_management::reference,resource_management::resource,resource_management::resources,resource_management::shader,resource_management::solver,resource_management::types
+module-cycle resource_management::asset,resource_management::formats,resource_management::processing,resource_management::resource,resource_management::resources,resource_management::shader,resource_management::types
 
 # Trait families. The GHI traits name each other's types (a Context records CommandBuffers, a Device creates a
 # Context), and each backend implements the whole family with objects that refer to one another.
-module-cycle ghi::command_buffer,ghi::context,ghi::descriptors,ghi::device,ghi::frame,ghi::implementation,ghi::io,ghi::metal,ghi::queue,ghi::shader
-module-cycle ghi::metal::command_buffer,ghi::metal::context,ghi::metal::factory,ghi::metal::frame,ghi::metal::pipeline,ghi::metal::queue,ghi::metal::resources,ghi::metal::state,ghi::metal::synchronization
+module-cycle ghi::backends,ghi::context,ghi::device,ghi::implementation,ghi::io,ghi::resources,ghi::submission
+module-cycle ghi::backends::metal::command_buffer,ghi::backends::metal::context,ghi::backends::metal::factory,ghi::backends::metal::pipeline,ghi::backends::metal::presentation,ghi::backends::metal::queue,ghi::backends::metal::resources
 
 # A debug-build assertion in Builtins::new checks built-ins with the resolver's lookup.
 module-cycle besl::lexer::ast,besl::lexer::resolution
+
+# Baked data models. The geometry resources are the records the renderer and game code read field by field after a
+# load, so their types and accessors are the module's purpose rather than leaked internals.
+shallow-module resource_management::resources::geometry
+
+# Directory groups whose members reference each other. Each group gathers modules of one directory for navigation;
+# the members already depended on one another in both directions, and the group makes that visible as a cycle.
+module-cycle byte_engine::editor::create,byte_engine::editor::gym,byte_engine::editor::interaction,byte_engine::editor::views
+module-cycle byte_engine::input::devices,byte_engine::input::mapping,byte_engine::input::queue,byte_engine::input::registry
+module-cycle byte_engine::rendering::debug,byte_engine::rendering::lighting,byte_engine::rendering::pipelines,byte_engine::rendering::render_pass,byte_engine::rendering::scene,byte_engine::rendering::shaders,byte_engine::rendering::targets
+module-cycle byte_engine::rendering::pipelines::visibility::geometry,byte_engine::rendering::pipelines::visibility::loader,byte_engine::rendering::pipelines::visibility::materials,byte_engine::rendering::pipelines::visibility::scene
+module-cycle byte_engine::ui::components,byte_engine::ui::drag,byte_engine::ui::geometry,byte_engine::ui::layout,byte_engine::ui::primitive
+
+# Directory groups that gather modules whose items their siblings use. The group module shows its members' items
+# because the members are the group's purpose.
+shallow-module byte_engine::rendering::pipelines::visibility::layout
+shallow-module byte_engine::rendering::pipelines::visibility::render_pass::indirect
+shallow-module byte_engine::rendering::pipelines::visibility::render_pass::lighting
+shallow-module byte_engine::rendering::scene
+shallow-module byte_engine::rendering::shaders
+shallow-module byte_engine::rendering::targets
+shallow-module byte_engine::editor::views
+shallow-module byte_engine::ui::geometry

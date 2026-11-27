@@ -12,7 +12,7 @@ use super::{
 	TILE_WORKGROUP_WIDTH, VERTEX_INDICES, VERTEX_POSITIONS, asset_program, instance_texture, run_workgroup_containing,
 	write_meshlet,
 };
-use crate::rendering::shader_vm_test::{asset_source, compile, empty_image, rgba};
+use crate::rendering::shaders::shader_vm_test::{asset_source, compile, empty_image, rgba};
 use crate::rendering::{Sink, View};
 
 const EXTENT: u32 = 8;

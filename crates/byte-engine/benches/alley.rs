@@ -11,7 +11,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use byte_engine::core::alley::{Alley, Lane};
+use byte_engine::core::execution::alley::{Alley, Lane};
 use divan::{Bencher, counter::ItemsCount};
 
 /// Sixteen rounds expose collective costs without exceeding one dispatch's capacity.

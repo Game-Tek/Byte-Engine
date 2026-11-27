@@ -2,7 +2,7 @@
 
 use utils::Extent;
 
-use super::super::mesh_dispatch::PhaseDispatches;
+use super::super::geometry::mesh_dispatch::PhaseDispatches;
 use super::{OcclusionPhase, Pipelines, record_meshlet_dispatches};
 
 /// The `VisibilityPhase` enum selects between the opaque layer and the single depth-resolved transparent layer.
@@ -63,7 +63,7 @@ impl VisibilityPass {
 		pipelines: [Option<ghi::PipelineHandle>; 4],
 		occlusion: OcclusionPhase,
 	) {
-		use ghi::command_buffer::{
+		use ghi::submission::command_buffer::{
 			CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 		};
 

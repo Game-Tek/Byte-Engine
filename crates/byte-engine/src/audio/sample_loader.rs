@@ -32,7 +32,7 @@ mod tests {
 			AudioGraphRenderPlan, AudioProcessor, PlaybackRate, PreparedAudioGraphRenderPlan, SamplePlaybackMode,
 			fns::{gain, r#loop, sample},
 		},
-		core::{factory::Factory, listener::Listener},
+		core::{factory::Factory, messaging::listener::Listener},
 	};
 
 	fn prepared_plan(

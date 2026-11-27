@@ -1,17 +1,17 @@
 use utils::Extent;
 
-use crate::synchronizer::SynchronizerHandle as PrivateSynchronizerHandle;
+use crate::resources::synchronizer::SynchronizerHandle as PrivateSynchronizerHandle;
 use crate::{
 	BaseBufferHandle, BottomLevelAccelerationStructureHandle, BufferHandle, CounterHandle, DescriptorSetHandle, Formats,
 	ImageHandle, MeshHandle, PipelineHandle, PresentationModes, QueueHandle, SamplerHandle, ShaderBindingTableHandle,
 	ShaderHandle, ShaderTypes, SwapchainHandle, SynchronizerHandle, TextureCopyHandle, TopLevelAccelerationStructureHandle,
-	Uses, buffer,
-	buffer::BufferContents,
-	descriptors, image,
-	pipelines::VertexElement,
-	rt, sampler,
-	shader::{self, Sources},
-	window,
+	Uses, resources::buffer,
+	resources::buffer::BufferContents,
+	resources::descriptors, resources::image,
+	resources::pipelines::VertexElement,
+	resources::rt, resources::sampler,
+	resources::shader::{self, Sources},
+	platform::window,
 };
 
 /// The `TextureReadback` struct owns the bytes and layout from one completed texture-transfer invocation.
@@ -315,11 +315,11 @@ impl<T> TextureReadbackRegistry<T> {
 /// Create resources through [`ContextCreate`], run work outside frames as a workload with [`Self::record`], and
 /// submit frame work through a queue returned by [`Self::queue`].
 pub trait Context: ContextCreate {
-	type Queue<'a>: crate::queue::Queue
+	type Queue<'a>: crate::submission::queue::Queue
 	where
 		Self: 'a;
 	/// The recording a workload records into; see [`Self::record`].
-	type Recording<'a>: crate::command_buffer::CommandBufferRecording + crate::command_buffer::CommonCommandBufferMode
+	type Recording<'a>: crate::submission::command_buffer::CommandBufferRecording + crate::submission::command_buffer::CommonCommandBufferMode
 	where
 		Self: 'a;
 
@@ -342,7 +342,7 @@ pub trait Context: ContextCreate {
 		false
 	}
 
-	/// Returns whether [`crate::frame::Frame::place_image_group`] takes a member that is another member's image; see
+	/// Returns whether [`crate::submission::frame::Frame::place_image_group`] takes a member that is another member's image; see
 	/// [`crate::ImageGroupMember::alias_of`].
 	///
 	/// Check it before you place such a member. When it is `false`, copy the other member's image instead.
@@ -381,11 +381,11 @@ pub trait Context: ContextCreate {
 
 	/// Lends the device's pipeline cache to `read`, as the bytes that were loaded and the bytes added since.
 	///
-	/// Call this once, before the application exits, and save what [`crate::pipelines::CacheData`] describes.
+	/// Call this once, before the application exits, and save what [`crate::resources::pipelines::CacheData`] describes.
 	/// Pipelines are not created from the cache while `read` runs. Both parts are empty when the device keeps no
 	/// application-owned cache.
-	fn pipeline_cache_data<R>(&self, read: impl FnOnce(crate::pipelines::CacheData<'_>) -> R) -> R {
-		read(crate::pipelines::CacheData { loaded: &[], added: &[] })
+	fn pipeline_cache_data<R>(&self, read: impl FnOnce(crate::resources::pipelines::CacheData<'_>) -> R) -> R {
+		read(crate::resources::pipelines::CacheData { loaded: &[], added: &[] })
 	}
 
 	/// Returns a borrowed queue wrapper that exposes queue-local command submission.
@@ -428,7 +428,7 @@ pub trait Context: ContextCreate {
 	unsafe fn map_unsynchronized<T: ?Sized + BufferContents>(
 		&mut self,
 		buffer_handle: BufferHandle<T>,
-	) -> crate::buffer::Mapping;
+	) -> crate::resources::buffer::Mapping;
 
 	/// Updates retained descriptor-set state before command recording.
 	///
@@ -439,7 +439,7 @@ pub trait Context: ContextCreate {
 	///
 	/// `desired_image_count` asks the presentation engine for that many images, clamped to what the backend and
 	/// surface support (Metal accepts only 2 or 3). `None` keeps the backend's default for `presentation_mode`.
-	/// `fallback_extent` is the window's size in pixels, from [`crate::window::App::extent`], which a surface that
+	/// `fallback_extent` is the window's size in pixels, from [`crate::platform::window::App::extent`], which a surface that
 	/// reports no size of its own takes; keep it current with [`Self::set_window_extent`].
 	///
 	/// Keep the window alive until the swapchain is destroyed, with [`Self::destroy_swapchain`] or when the context
@@ -459,20 +459,20 @@ pub trait Context: ContextCreate {
 	/// It blocks until the frame sequence's previous submission allows reuse. A backend whose presentation engine
 	/// has no spare image may also block here until the display frees one. Metal doesn't; see
 	/// [`Self::swapchain_ready`]. It reports when a display-synced swapchain's frame will be shown through
-	/// [`crate::frame::SwapchainAcquisition::target_present_time`]. DX12 always waits here, for room in the swapchain's
+	/// [`crate::submission::frame::SwapchainAcquisition::target_present_time`]. DX12 always waits here, for room in the swapchain's
 	/// present queue, and reports a target time from its frame statistics.
 	/// Returns `None` when the presentation engine has no image to give (an exhausted drawable pool, a hidden
 	/// window, or an out-of-date surface); the caller skips presenting that swapchain for the frame.
 	fn acquire_swapchain_image(
 		&mut self,
-		frame: crate::queue::FrameRequest<'_>,
+		frame: crate::submission::queue::FrameRequest<'_>,
 		swapchain: SwapchainHandle,
-	) -> Option<crate::frame::SwapchainAcquisition>;
+	) -> Option<crate::submission::frame::SwapchainAcquisition>;
 
 	/// Returns whether [`Self::acquire_swapchain_image`] would give `swapchain` an image without waiting for the
 	/// display.
 	///
-	/// Wait for events with [`crate::window::App::poll`] until it does: Metal hands out display-synced drawables only
+	/// Wait for events with [`crate::platform::window::App::poll`] until it does: Metal hands out display-synced drawables only
 	/// while the main thread waits for window events. Backends that wait inside acquisition always return `true`.
 	fn swapchain_ready(&self, _swapchain: SwapchainHandle) -> bool {
 		true
@@ -485,8 +485,8 @@ pub trait Context: ContextCreate {
 	/// interval. Backends without a timed present, and other intervals on DX12, pace the acquisition instead.
 	fn set_present_interval(&mut self, swapchain: SwapchainHandle, interval: Option<std::time::Duration>);
 
-	/// Gives `swapchain` the size of its window's content in pixels, as [`crate::window::App::extent`] and each
-	/// [`crate::window::Events::Resize`] report it.
+	/// Gives `swapchain` the size of its window's content in pixels, as [`crate::platform::window::App::extent`] and each
+	/// [`crate::platform::window::Events::Resize`] report it.
 	///
 	/// A surface that reports no size of its own, as Wayland's don't, takes this one: the next acquisition recreates
 	/// the swapchain at it when it changed. Other surfaces report their own size, so their backends ignore it. Call it
@@ -505,7 +505,7 @@ pub trait Context: ContextCreate {
 	///
 	/// A transfer handle is local to the context that created it. Handle values can overlap across contexts,
 	/// so pass the handle only to that same context. Record the transfer with
-	/// [`crate::command_buffer::CommandBufferRecording::transfer_texture`] and submit its command before calling
+	/// [`crate::submission::command_buffer::CommandBufferRecording::transfer_texture`] and submit its command before calling
 	/// this method. Successful mapping releases the backend staging resource. The handle is then consumed even
 	/// though it is copyable; a second call with the same value returns [`TextureTransferError::InvalidHandle`].
 	fn get_image_data(&mut self, texture_copy_handle: TextureCopyHandle) -> Result<TextureReadback, TextureTransferError>;
@@ -518,7 +518,7 @@ pub trait Context: ContextCreate {
 	/// # Panics
 	///
 	/// Panics when the buffer holds a single value instead of a slice.
-	fn resize_buffer<T: ?Sized + crate::buffer::BufferContents>(&mut self, buffer_handle: BufferHandle<T>, length: usize);
+	fn resize_buffer<T: ?Sized + crate::resources::buffer::BufferContents>(&mut self, buffer_handle: BufferHandle<T>, length: usize);
 
 	/// Waits for operations associated with one synchronizer to complete.
 	///
@@ -531,7 +531,7 @@ pub trait Context: ContextCreate {
 	/// Returns the GPU time `counter` measured in the most recently completed frame.
 	///
 	/// A frame completes when a later frame start reuses its sequence, which is the frame
-	/// [`crate::queue::QueueExecution::completed_frame`] reports. Returns `None` until a frame that recorded the
+	/// [`crate::submission::queue::QueueExecution::completed_frame`] reports. Returns `None` until a frame that recorded the
 	/// counter completes, and whenever the last completed frame did not record it or did not end it. Always returns
 	/// `None` on a device created without [`crate::device::Features::counters`].
 	fn counter_duration(&self, counter: CounterHandle) -> Option<std::time::Duration>;
@@ -581,29 +581,29 @@ pub trait ContextCreate {
 	/// Creates an empty descriptor set that holds the resources `layout` declares.
 	///
 	/// Next, give it resources with [`Context::write`], then bind it with
-	/// [`crate::command_buffer::BoundPipelineLayoutMode::bind_descriptor_sets`] for any pipeline whose shaders
+	/// [`crate::submission::command_buffer::BoundPipelineLayoutMode::bind_descriptor_sets`] for any pipeline whose shaders
 	/// declare a layout of the same [`shader::DescriptorSetLayout::identity`].
 	fn create_descriptor_set(&mut self, name: Option<&str>, layout: &shader::DescriptorSetLayout) -> DescriptorSetHandle;
 
 	/// Creates a graphics/rasterization pipeline from a builder.
-	fn create_raster_pipeline(&mut self, builder: crate::pipelines::raster::Builder) -> PipelineHandle;
+	fn create_raster_pipeline(&mut self, builder: crate::resources::pipelines::raster::Builder) -> PipelineHandle;
 
 	/// Creates a compute pipeline.
-	fn create_compute_pipeline(&mut self, builder: crate::pipelines::compute::Builder) -> PipelineHandle;
+	fn create_compute_pipeline(&mut self, builder: crate::resources::pipelines::compute::Builder) -> PipelineHandle;
 
 	/// Creates a tile pipeline.
 	///
 	/// Check [`Context::supports_tile_functions`] first; backends without tile functions panic. Next, record it with
-	/// [`crate::command_buffer::CommandBufferRecording::start_tile_pass`].
-	fn create_tile_pipeline(&mut self, _builder: crate::pipelines::tile::Builder) -> PipelineHandle {
-		crate::pipelines::tile::unsupported(std::any::type_name::<Self>())
+	/// [`crate::submission::command_buffer::CommandBufferRecording::start_tile_pass`].
+	fn create_tile_pipeline(&mut self, _builder: crate::resources::pipelines::tile::Builder) -> PipelineHandle {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>())
 	}
 
 	/// Creates a ray tracing pipeline.
 	///
 	/// Check [`Context::supports_ray_tracing`] first. Next, map hit records to the pipeline's hit groups with
 	/// [`Self::create_shader_binding_table`] and [`Self::write_shader_binding_table`].
-	fn create_ray_tracing_pipeline(&mut self, builder: crate::pipelines::ray_tracing::Builder) -> PipelineHandle;
+	fn create_ray_tracing_pipeline(&mut self, builder: crate::resources::pipelines::ray_tracing::Builder) -> PipelineHandle;
 
 	/// Creates a shader binding table that holds no records.
 	///
@@ -618,7 +618,7 @@ pub trait ContextCreate {
 	/// that starts at the offset its instances carry. Traces recorded after the write use the new records, and traces
 	/// recorded before it keep theirs. A trace uses the table only with the pipeline its last write named, so write
 	/// it again for another pipeline, such as one created again with more hit groups. Next, trace with
-	/// [`crate::command_buffer::BoundRayTracingPipelineMode::trace_rays`].
+	/// [`crate::submission::command_buffer::BoundRayTracingPipelineMode::trace_rays`].
 	///
 	/// # Panics
 	///
@@ -653,10 +653,10 @@ pub trait ContextCreate {
 	/// Creates an image from a builder.
 	///
 	/// The image starts without valid contents. Fill it with a copy from a buffer, through
-	/// [`crate::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`], or render to it before reading it.
+	/// [`crate::submission::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`], or render to it before reading it.
 	///
 	/// When the builder names a group with [`image::Builder::group`], the image joins that group and has no usable
-	/// memory until [`crate::frame::Frame::place_image_group`] places it.
+	/// memory until [`crate::submission::frame::Frame::place_image_group`] places it.
 	fn build_image(&mut self, builder: image::Builder) -> ImageHandle;
 
 	/// Creates an empty group of images that may share device memory.
@@ -674,9 +674,9 @@ pub trait ContextCreate {
 	///
 	/// Use one for each mesh, with one geometry for each of its opaque primitives. The structure stays available to
 	/// every trace until you destroy it. Build it once with
-	/// [`crate::command_buffer::CommandBufferRecording::build_bottom_level_acceleration_structures`]; after that build
+	/// [`crate::submission::command_buffer::CommandBufferRecording::build_bottom_level_acceleration_structures`]; after that build
 	/// completes, it compacts itself and keeps its handle. Then place it in a top-level structure with
-	/// [`crate::rt::Instance`]. Panics when the context does not [`Context::supports_ray_tracing`].
+	/// [`crate::resources::rt::Instance`]. Panics when the context does not [`Context::supports_ray_tracing`].
 	fn create_bottom_level_acceleration_structure(
 		&mut self,
 		name: Option<&str>,
@@ -686,8 +686,8 @@ pub trait ContextCreate {
 	/// Creates a top-level acceleration structure that holds up to `max_instance_count` instances.
 	///
 	/// It has one copy per frame in flight. Each frame builds its own copy with
-	/// [`crate::command_buffer::CommandBufferRecording::build_top_level_acceleration_structure`], and the descriptor sets
-	/// that frame binds read it; bind the structure with [`crate::descriptors::DescriptorWrite::acceleration_structure`].
+	/// [`crate::submission::command_buffer::CommandBufferRecording::build_top_level_acceleration_structure`], and the descriptor sets
+	/// that frame binds read it; bind the structure with [`crate::resources::descriptors::DescriptorWrite::acceleration_structure`].
 	/// Panics when the context does not [`Context::supports_ray_tracing`].
 	fn create_top_level_acceleration_structure(
 		&mut self,
@@ -714,7 +714,7 @@ pub trait ContextCreate {
 
 	/// Creates a GPU timing counter.
 	///
-	/// Bracket the frame work it measures with [`crate::command_buffer::CommonCommandBufferMode::counter`], once per
+	/// Bracket the frame work it measures with [`crate::submission::command_buffer::CommonCommandBufferMode::counter`], once per
 	/// frame, then read the time with [`Context::counter_duration`] once that frame completes. A frame can record up
 	/// to 512 counters.
 	///
@@ -729,7 +729,7 @@ pub trait ContextCreate {
 	/// Builds a temporal upscaler for the images `builder` describes, such as MetalFX's temporal scaler on Metal.
 	///
 	/// Check [`Context::temporal_upscaler_scale_range`] first. Next, record it each frame with
-	/// [`crate::command_buffer::CommandBufferRecording::upscale`]. A backend without a temporal upscaler returns
+	/// [`crate::submission::command_buffer::CommandBufferRecording::upscale`]. A backend without a temporal upscaler returns
 	/// [`crate::upscaler::UpscalerError::Unsupported`].
 	fn build_temporal_upscaler(
 		&mut self,
@@ -759,7 +759,7 @@ macro_rules! delegate_context_create_to_device {
 			index_count: u32,
 			vertices: &[u8],
 			indices: &[u8],
-			vertex_layout: &[$crate::pipelines::VertexElement],
+			vertex_layout: &[$crate::resources::pipelines::VertexElement],
 		) -> $crate::MeshHandle {
 			self.device
 				.add_mesh_from_vertices_and_indices(vertex_count, index_count, vertices, indices, vertex_layout)
@@ -768,9 +768,9 @@ macro_rules! delegate_context_create_to_device {
 		fn create_shader(
 			&mut self,
 			name: Option<&str>,
-			shader_source_type: $crate::shader::Sources,
+			shader_source_type: $crate::resources::shader::Sources,
 			stage: $crate::ShaderTypes,
-			descriptor_sets: impl IntoIterator<Item = $crate::shader::ShaderDescriptorSet>,
+			descriptor_sets: impl IntoIterator<Item = $crate::resources::shader::ShaderDescriptorSet>,
 		) -> Result<$crate::ShaderHandle, ()> {
 			self.device
 				.create_shader(name, shader_source_type, stage, descriptor_sets)
@@ -779,24 +779,24 @@ macro_rules! delegate_context_create_to_device {
 		fn create_descriptor_set(
 			&mut self,
 			name: Option<&str>,
-			layout: &$crate::shader::DescriptorSetLayout,
+			layout: &$crate::resources::shader::DescriptorSetLayout,
 		) -> $crate::DescriptorSetHandle {
 			self.device.create_descriptor_set(name, layout)
 		}
 
-		fn create_raster_pipeline(&mut self, builder: $crate::pipelines::raster::Builder) -> $crate::PipelineHandle {
+		fn create_raster_pipeline(&mut self, builder: $crate::resources::pipelines::raster::Builder) -> $crate::PipelineHandle {
 			self.device.create_raster_pipeline(builder)
 		}
 
-		fn create_compute_pipeline(&mut self, builder: $crate::pipelines::compute::Builder) -> $crate::PipelineHandle {
+		fn create_compute_pipeline(&mut self, builder: $crate::resources::pipelines::compute::Builder) -> $crate::PipelineHandle {
 			self.device.create_compute_pipeline(builder)
 		}
 
-		fn create_tile_pipeline(&mut self, builder: $crate::pipelines::tile::Builder) -> $crate::PipelineHandle {
+		fn create_tile_pipeline(&mut self, builder: $crate::resources::pipelines::tile::Builder) -> $crate::PipelineHandle {
 			self.device.create_tile_pipeline(builder)
 		}
 
-		fn create_ray_tracing_pipeline(&mut self, builder: $crate::pipelines::ray_tracing::Builder) -> $crate::PipelineHandle {
+		fn create_ray_tracing_pipeline(&mut self, builder: $crate::resources::pipelines::ray_tracing::Builder) -> $crate::PipelineHandle {
 			self.device.create_ray_tracing_pipeline(builder)
 		}
 
@@ -813,16 +813,16 @@ macro_rules! delegate_context_create_to_device {
 			self.device.write_shader_binding_table(table, pipeline, hit_groups)
 		}
 
-		fn build_buffer<T: ?Sized + $crate::buffer::BufferContents>(
+		fn build_buffer<T: ?Sized + $crate::resources::buffer::BufferContents>(
 			&mut self,
-			builder: $crate::buffer::Builder,
+			builder: $crate::resources::buffer::Builder,
 		) -> $crate::BufferHandle<T> {
 			self.device.build_buffer(builder)
 		}
 
-		fn build_buffer_with<T: ?Sized + $crate::buffer::BufferContents>(
+		fn build_buffer_with<T: ?Sized + $crate::resources::buffer::BufferContents>(
 			&mut self,
-			builder: $crate::buffer::Builder,
+			builder: $crate::resources::buffer::Builder,
 			initialize: impl Fn(&mut T),
 		) -> $crate::BufferHandle<T> {
 			self.device.build_buffer_with(builder, initialize)
@@ -832,18 +832,18 @@ macro_rules! delegate_context_create_to_device {
 			self.device.create_image_group(name)
 		}
 
-		fn build_image(&mut self, builder: $crate::image::Builder) -> $crate::ImageHandle {
+		fn build_image(&mut self, builder: $crate::resources::image::Builder) -> $crate::ImageHandle {
 			self.device.build_image(builder)
 		}
 
-		fn build_sampler(&mut self, builder: $crate::sampler::Builder) -> $crate::SamplerHandle {
+		fn build_sampler(&mut self, builder: $crate::resources::sampler::Builder) -> $crate::SamplerHandle {
 			self.device.build_sampler(builder)
 		}
 
 		fn create_bottom_level_acceleration_structure(
 			&mut self,
 			name: Option<&str>,
-			geometries: &[$crate::rt::TriangleGeometry],
+			geometries: &[$crate::resources::rt::TriangleGeometry],
 		) -> $crate::BottomLevelAccelerationStructureHandle {
 			self.device.create_bottom_level_acceleration_structure(name, geometries)
 		}

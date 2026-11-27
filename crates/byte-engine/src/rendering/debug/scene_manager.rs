@@ -233,7 +233,7 @@ fn upload_mesh(context: &mut ghi::implementation::Context, positions: &[[f32; 3]
 		indices.len() as u32,
 		bytemuck::cast_slice(positions),
 		bytemuck::cast_slice(indices),
-		&[ghi::pipelines::VertexElement::new("POSITION", ghi::DataTypes::Float3, 0)],
+		&[ghi::resources::pipelines::VertexElement::new("POSITION", ghi::DataTypes::Float3, 0)],
 	)
 }
 
@@ -281,7 +281,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		core::{channel::Channel as _, factory::Factory},
+		core::{messaging::channel::Channel as _, factory::Factory},
 		rendering::debug::DebugMesh,
 	};
 
@@ -370,7 +370,7 @@ mod tests {
 	#[test]
 	fn retained_meshes_persist_until_their_handle_is_deleted() {
 		let factory = Factory::new();
-		let deletions = crate::core::channel::DefaultChannel::new();
+		let deletions = crate::core::messaging::channel::DefaultChannel::new();
 		let mut meshes = DebugMeshStore::new(factory.listener(), deletions.listener());
 		let initial = DebugMesh::new(
 			DebugShape::Sphere {
@@ -418,8 +418,8 @@ use crate::{
 	core::{
 		factory::CreateMessage,
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
 	},
 	rendering::{
 		debug::{DebugMesh, DebugShape},

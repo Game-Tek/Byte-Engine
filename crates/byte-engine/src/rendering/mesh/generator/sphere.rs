@@ -9,7 +9,7 @@ use std::{
 };
 
 use maths_rs::{Vec3f, Vec4f, cross, normalize};
-use resource_management::processors::mesh::{LightmapUvSettings, inset_lightmap_uv};
+use resource_management::processing::processors::mesh::{LightmapUvSettings, inset_lightmap_uv};
 
 use crate::rendering::mesh::generator::MeshGenerator;
 

@@ -94,7 +94,7 @@ impl ImageBypassPass {
 mod tests {
 	use besl::vm::Texture;
 
-	use crate::rendering::shader_vm_test::{
+	use crate::rendering::shaders::shader_vm_test::{
 		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, run_at, run_pixel,
 	};
 

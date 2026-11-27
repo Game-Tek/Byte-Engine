@@ -13,7 +13,7 @@ Call `GraphicsApplication::setup_depth_of_field_render_pass` before you create t
 scene light and the fog, and before motion blur, lens flare, bloom, and tone mapping:
 
 ```rust
-use byte_engine::rendering::render_passes::depth_of_field::DepthOfFieldPassSettings;
+use byte_engine::rendering::render_passes::camera_effects::depth_of_field::DepthOfFieldPassSettings;
 
 app.setup_exponential_height_fog_render_pass();
 app.setup_depth_of_field_render_pass(
@@ -72,5 +72,5 @@ bypass the pass or turn it back on while the application runs, as with any other
 ## Rust API
 
 - [`GraphicsApplication::setup_depth_of_field_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_depth_of_field_render_pass)
-- [`DepthOfFieldPassSettings`](/docs/api/latest/byte_engine/rendering/render_passes/depth_of_field/DepthOfFieldPassSettings)
-- [`Camera`](/docs/api/latest/byte_engine/rendering/camera/Camera)
+- [`DepthOfFieldPassSettings`](/docs/api/latest/byte_engine/rendering/render_passes/camera_effects/depth_of_field/DepthOfFieldPassSettings)
+- [`Camera`](/docs/api/latest/byte_engine/rendering/targets/camera/Camera)

@@ -42,53 +42,33 @@ use std::alloc::Allocator;
 
 pub(crate) use utils::online_docs_url;
 
+pub mod r#async;
 pub mod asset;
-pub mod bemx;
+mod file_handles;
+pub mod formats;
+pub mod parameters;
+pub mod processing;
 pub mod resource;
 pub mod resource_id;
-
-pub mod model;
-pub mod reference;
-pub mod solver;
-pub mod stream;
-
-pub mod types;
-
 pub mod resources;
-
 pub mod shader;
-
-mod file_handles;
-#[cfg(feature = "gpu-processing")]
-mod gpu_worker;
-pub mod ibl;
-pub mod materialx;
-
-pub mod processors;
-
-pub mod inspect;
-
-pub mod parameters;
-
-#[cfg(feature = "beld")]
-pub mod beld;
-
-pub mod r#async;
+pub mod tools;
+pub mod types;
 
 pub use asset::handler::{AssetHandler, BakeContext};
 #[cfg(debug_assertions)]
 pub use asset::{ResourceTrace, ResourceTraceItem, ResourceTraceLevel};
 #[cfg(feature = "gpu-processing")]
-pub use gpu_worker::GpuWorkerError;
-pub use model::Model;
-pub use model::{QueryableProperty, QueryableValue};
-pub use reference::Reference;
-pub use reference::ReferenceModel;
+pub use processing::gpu_worker::GpuWorkerError;
+pub use resource::model::Model;
+pub use resource::model::{QueryableProperty, QueryableValue};
+pub use resource::reference::Reference;
+pub use resource::reference::ReferenceModel;
 pub use resource::Resource;
 pub use resource::resource_manager::{RequestError, ResourceManager};
 pub use resource_id::ResourceId;
-pub use solver::{Solver, StoredModel};
-pub use stream::Stream;
+pub use resource::solver::{Solver, StoredModel};
+pub use resource::stream::Stream;
 
 pub(crate) type DataStorage = Vec<u8>;
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::resources::material::{SpecializationConstant, SpecializationValue};
+use crate::resources::shading::material::{SpecializationConstant, SpecializationValue};
 
 /// Returns the `#define` lines that give each of `constants` its value in HLSL the BESL HLSL backend generated, to put
 /// before the source when compiling one specialization of it.

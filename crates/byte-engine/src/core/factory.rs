@@ -131,7 +131,7 @@ impl<T: Clone + Send + Sync + 'static> Factory<T> {
 	/// Creates a consumer for creation messages, starting at the current tick's first one.
 	///
 	/// Next, call [`Self::create`] or [`Self::derive`] and drain the messages
-	/// through [`crate::core::listener::Listener::read`].
+	/// through [`crate::core::messaging::listener::Listener::read`].
 	#[track_caller]
 	pub fn listener(&self) -> DefaultListener<CreateMessage<T>> {
 		self.channel.listener()
@@ -207,7 +207,7 @@ where
 #[cfg(test)]
 mod tests {
 	use super::Factory;
-	use crate::core::{listener::Listener, message_bus::MessageBus};
+	use crate::core::{messaging::listener::Listener, messaging::message_bus::MessageBus};
 
 	#[test]
 	fn array_creation_preserves_message_order() {
@@ -260,11 +260,11 @@ mod tests {
 }
 
 use crate::core::{
-	channel::{Channel as _, DefaultChannel},
+	messaging::channel::{Channel as _, DefaultChannel},
 	handle::Handle,
-	listener::DefaultListener,
-	message::Message,
-	message_bus::MessageScope,
-	message_observer::{MessageObserver, ObservedType},
-	targeted_message::TargetedMessage,
+	messaging::listener::DefaultListener,
+	messaging::message::Message,
+	messaging::message_bus::MessageScope,
+	messaging::message_observer::{MessageObserver, ObservedType},
+	messaging::targeted_message::TargetedMessage,
 };

@@ -26,7 +26,7 @@ pub(super) fn ssgi_parameters(
 		),
 		(
 			"noise_slice",
-			Value::U32(frame_index % crate::rendering::lookup_textures::BLUE_NOISE_SLICES),
+			Value::U32(frame_index % crate::rendering::shaders::lookup_textures::BLUE_NOISE_SLICES),
 		),
 		("history_valid", Value::U32(previous_clip.is_some() as u32)),
 		("history_exposure_ratio", Value::F32(1.0)),
@@ -38,7 +38,7 @@ pub(super) fn ssgi_parameters(
 
 /// Returns the engine's blue noise as the RG8 texture the SSGI trace and GTAO read, each byte `k` as `k / 255`.
 pub(super) fn blue_noise_texture() -> Texture {
-	use crate::rendering::lookup_textures::{BLUE_NOISE, BLUE_NOISE_SIDE, BLUE_NOISE_SLICES};
+	use crate::rendering::shaders::lookup_textures::{BLUE_NOISE, BLUE_NOISE_SIDE, BLUE_NOISE_SLICES};
 
 	let texels: Vec<[f32; 4]> = BLUE_NOISE
 		.chunks_exact(2)
@@ -547,7 +547,7 @@ pub(super) fn ssgi_temporal_retains_static_surface_history_after_camera_rotation
 #[test]
 pub(super) fn ssgi_animated_blue_noise_covers_two_dimensional_hemisphere_samples() {
 	let builtins = besl::Builtins::new();
-	use crate::rendering::lookup_textures::{BLUE_NOISE, BLUE_NOISE_SIDE, BLUE_NOISE_SLICES};
+	use crate::rendering::shaders::lookup_textures::{BLUE_NOISE, BLUE_NOISE_SIDE, BLUE_NOISE_SLICES};
 
 	// The thread index carries the noise value the trace computes for one pixel and frame, in steps of 2^-20.
 	const VALUE_STEPS: f32 = 1048576.0;

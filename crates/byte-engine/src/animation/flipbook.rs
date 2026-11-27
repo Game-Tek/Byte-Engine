@@ -4,7 +4,7 @@
 //! [`Flipbook::frame`] with elapsed playback time. The caller owns the clock,
 //! so pausing, restarting, and choosing an idle image stay at the gameplay layer.
 
-use crate::time::MediaTime;
+use crate::simulation::time::MediaTime;
 
 /// The `Flipbook` struct provides allocation-free playback of a borrowed image sequence.
 ///

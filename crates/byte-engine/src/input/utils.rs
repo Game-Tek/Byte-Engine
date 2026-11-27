@@ -6,7 +6,7 @@
 ///
 /// - `Position`: Absolute window-relative position as a 2D vector from -1 to 1.
 /// - `Movement`: The cursor's movement after pointer acceleration, as a 2D vector with `y` growing upward. Each
-///   record is one impulse. See [`ghi::window::PointingDevice::Pointer`] for the units.
+///   record is one impulse. See [`ghi::platform::window::PointingDevice::Pointer`] for the units.
 /// - `LeftButton`, `RightButton`, `MiddleButton`: Whether the button is held, as a Boolean value.
 /// - `Scroll`: How far the wheel turned, as a float. Each record is one impulse.
 pub fn register_pointer_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
@@ -27,7 +27,7 @@ pub fn register_pointer_device_class<A: Allocator + Clone>(registry: &mut InputC
 /// # Triggers
 ///
 /// - `Movement`: The mouse's movement before pointer acceleration, as a 2D vector with `y` growing upward. Each record
-///   is one impulse. See [`ghi::window::PointingDevice::Mouse`] for the units.
+///   is one impulse. See [`ghi::platform::window::PointingDevice::Mouse`] for the units.
 /// - `LeftButton`, `RightButton`, `MiddleButton`: Whether the button is held, as a Boolean value.
 /// - `Scroll`: How far the wheel turned, as a float. Each record is one impulse.
 pub fn register_mouse_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
@@ -213,4 +213,4 @@ pub fn register_gamepad_device_class<A: Allocator + Clone>(registry: &mut InputC
 
 use std::alloc::Allocator;
 
-use super::{Axis2, InputCollector, device::DeviceClassHandle, trigger::TriggerDescription};
+use super::{Axis2, InputCollector, devices::device::DeviceClassHandle, mapping::trigger::TriggerDescription};

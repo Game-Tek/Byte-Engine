@@ -3,7 +3,7 @@
 use std::ops::{Add, Div, Mul, Sub};
 
 use math::{Orientation, Scale, Vector};
-use resource_management::resources::{ParentSpace, skeleton::LocalTransform};
+use resource_management::resources::{ParentSpace, geometry::skeleton::LocalTransform};
 
 use crate::MediaTime;
 
@@ -189,7 +189,7 @@ fn angular_velocity(previous: Orientation, current: Orientation, delta: f32) -> 
 mod tests {
 	use std::f32::consts::FRAC_PI_2;
 
-	use resource_management::resources::{ParentSpace, skeleton::LocalTransform};
+	use resource_management::resources::{ParentSpace, geometry::skeleton::LocalTransform};
 
 	use super::{PoseInertializer, settle};
 	use crate::MediaTime;

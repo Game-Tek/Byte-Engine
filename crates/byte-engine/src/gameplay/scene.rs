@@ -9,12 +9,12 @@
 use std::collections::HashMap;
 
 use crate::core::{
-	channel::{Channel, DefaultChannel},
+	messaging::channel::{Channel, DefaultChannel},
 	factory::CreateMessage,
 	handle::Handle,
-	listener::{DefaultListener, Listener},
-	message::DeleteMessage,
-	message_bus::MessageScope,
+	messaging::listener::{DefaultListener, Listener},
+	messaging::message::DeleteMessage,
+	messaging::message_bus::MessageScope,
 };
 
 /// The `Scene` struct gives a level or other group of entities an identity that its members attach to.

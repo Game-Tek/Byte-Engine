@@ -80,7 +80,7 @@ impl TintStep {
 	fn new(builder: &mut RenderPassBuilder, color: [f32; 4]) -> Self {
 		let context = builder.context();
 		let parameters = context.build_buffer_with::<[f32; 4]>(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Tint Parameters")
 				.host_access(ghi::HostAccess::Write),
 			|parameters| *parameters = color,
@@ -152,4 +152,4 @@ file format in [fusions](/docs/reference/assets#fusions), and the shader rules i
 - [`PixelStep`](/docs/api/latest/byte_engine/rendering/render_pass/pixel_steps/PixelStep)
 - [`RenderFeature`](/docs/api/latest/byte_engine/rendering/render_pass/RenderFeature)
 - [`Renderer::add_pixel_step`](/docs/api/latest/byte_engine/rendering/Renderer-struct#method.add_pixel_step)
-- [`Resource`](/docs/api/latest/byte_engine/rendering/set_layout/Resource)
+- [`Resource`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/Resource)

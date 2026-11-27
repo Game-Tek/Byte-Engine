@@ -943,7 +943,7 @@ mod tests {
 		let builtins = besl::Builtins::new();
 		// Fresh node graphs get fresh addresses, which used to reorder independent declarations.
 		let generate = || {
-			let mut program = besl::compile_to_besl(crate::resources::mips::bc7::BC7_ENCODER, besl::Program::new(&builtins))
+			let mut program = besl::compile_to_besl(crate::resources::image::mips::bc7::BC7_ENCODER, besl::Program::new(&builtins))
 				.expect("Expected the BC7 kernel to parse and link");
 			Generator::new(&mut program)
 				.generate_program(&ShaderGenerationSettings::compute(utils::Extent::square(8)))

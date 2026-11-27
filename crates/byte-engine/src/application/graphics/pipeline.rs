@@ -54,9 +54,9 @@ impl GraphicsApplication {
 	/// Installs the simple scene pipeline and registers its asynchronous mesh-loading worker.
 	///
 	/// This setup is the smallest end-to-end implementation of
-	/// [`rendering::loading`]. It creates one loader lane and a Simple-owned store
+	/// [`rendering::resources::loading`]. It creates one loader lane and a Simple-owned store
 	/// whose position and index streams intentionally differ from Visibility
-	/// storage. The application's [`Loader`](rendering::loading::Loader) uploads the
+	/// storage. The application's [`Loader`](rendering::resources::loading::Loader) uploads the
 	/// lane's meshes. Simple's shaders use the renderer's asynchronous pipeline
 	/// compilation servers; this setup never waits for shader resources.
 	///
@@ -103,14 +103,14 @@ impl GraphicsApplication {
 	///
 	/// Every loader lane runs on the loading thread, which
 	/// [`GraphicsApplication::launch_deferred_tasks_thread`] starts together with the
-	/// application's [`Loader`](rendering::loading::Loader).
+	/// application's [`Loader`](rendering::resources::loading::Loader).
 	///
 	/// The pipeline draws `scene`: [`SceneId::WORLD`] for every window, or a scene from
 	/// [`GraphicsApplication::create_scene`]. Each call installs an instance with its own GPU state, so install it once
 	/// per scene.
 	///
 	/// Next, create an [`Environment`](crate::rendering::Environment) through
-	/// [`MessageScope::factory`](crate::core::message_bus::MessageScope::factory) on the scene's scope to select the HDR
+	/// [`MessageScope::factory`](crate::core::messaging::message_bus::MessageScope::factory) on the scene's scope to select the HDR
 	/// image used for ambient and specular reflections.
 	pub fn setup_pbr_visibility_shading_render_pipeline(&mut self, scene: SceneId) {
 		let scope = self.scene_messages(scene).clone();
@@ -191,7 +191,7 @@ impl GraphicsApplication {
 	/// emitter. A system costs nothing on frames without live particles.
 	///
 	/// The particles belong to `scene`, [`SceneId::WORLD`] or a scene from [`GraphicsApplication::create_scene`]. Next,
-	/// create a [`rendering::ParticleEmitter`] naming a `.particles` asset, with a [`crate::space::Transform`], through
+	/// create a [`rendering::ParticleEmitter`] naming a `.particles` asset, with a [`crate::simulation::space::Transform`], through
 	/// [`Creator::create`] on that scene's scope.
 	pub fn setup_particles(&mut self, scene: SceneId) {
 		let scope = self.scene_messages(scene).clone();
@@ -235,7 +235,7 @@ impl GraphicsApplication {
 		ui: &Factory<Render>,
 		fonts: crate::ui::Fonts<'_>,
 	) -> rendering::RenderFeatureId<UiOverlay> {
-		use rendering::render_passes::motion_blur::{MotionBlur, MotionBlurPassSettings};
+		use rendering::render_passes::camera_effects::motion_blur::{MotionBlur, MotionBlurPassSettings};
 
 		UiRenderPass::request_pipelines(&self.renderer.pipeline_manager_client());
 		// Every UI pass reads the materials its elements paint with through the application's one loader.
@@ -254,7 +254,7 @@ impl GraphicsApplication {
 	///
 	/// Register it before creating a window; use `render.pass.agx` to enable or bypass it at runtime.
 	pub fn setup_agx_tonemap_render_pass(&mut self) {
-		self.setup_image_transform_render_pass(&rendering::render_passes::agx::TONE_MAPPING);
+		self.setup_image_transform_render_pass(&rendering::render_passes::tone_mapping::agx::TONE_MAPPING);
 	}
 
 	/// Installs display sRGB encoding without applying a tone-mapping curve.
@@ -264,7 +264,7 @@ impl GraphicsApplication {
 	/// pass already produces display-encoded output. Register it before creating a
 	/// window; use `render.pass.srgb-display` to enable or bypass it at runtime.
 	pub fn setup_srgb_display_render_pass(&mut self) {
-		self.setup_image_transform_render_pass(&rendering::render_passes::srgb_display::ENCODING);
+		self.setup_image_transform_render_pass(&rendering::render_passes::tone_mapping::srgb_display::ENCODING);
 	}
 
 	/// Installs an ACES tonemapping pass for post-scene color mapping.
@@ -274,7 +274,7 @@ impl GraphicsApplication {
 	/// scene-linear floating-point `main`, so use it in place of another tone mapper, after the passes that write scene
 	/// light. Register it before creating a window; use `render.pass.aces` to enable or bypass it at runtime.
 	pub fn setup_aces_tonemap_render_pass(&mut self) {
-		self.setup_image_transform_render_pass(&rendering::render_passes::aces::TONE_MAPPING);
+		self.setup_image_transform_render_pass(&rendering::render_passes::tone_mapping::aces::TONE_MAPPING);
 	}
 
 	/// Installs John Hable's filmic tonemapping pass from Uncharted 2 for post-scene color mapping.
@@ -284,17 +284,17 @@ impl GraphicsApplication {
 	/// floating-point `main`, so use it in place of another tone mapper, after the passes that write scene light. Register
 	/// it before creating a window; use `render.pass.hable` to enable or bypass it at runtime.
 	pub fn setup_hable_tonemap_render_pass(&mut self) {
-		self.setup_image_transform_render_pass(&rendering::render_passes::hable::TONE_MAPPING);
+		self.setup_image_transform_render_pass(&rendering::render_passes::tone_mapping::hable::TONE_MAPPING);
 	}
 
 	/// Installs one image transform as a pixel step for every render sink.
 	fn setup_image_transform_render_pass(
 		&mut self,
-		configuration: &'static rendering::render_passes::image_transform::Configuration,
+		configuration: &'static rendering::render_passes::tone_mapping::image_transform::Configuration,
 	) {
 		self.renderer.add_pixel_step(
 			configuration.pipeline_id,
-			rendering::render_passes::image_transform::ImageTransform { configuration },
+			rendering::render_passes::tone_mapping::image_transform::ImageTransform { configuration },
 		);
 	}
 
@@ -314,7 +314,7 @@ impl GraphicsApplication {
 	///
 	/// The pass blurs `main` by each sink's camera lens, set with [`rendering::Camera::set_f_number`] and
 	/// [`rendering::Camera::set_focus_distance`], within the blur diameters `settings` allow. Set
-	/// [`DepthOfFieldPassSettings::max_blur_diameter`](rendering::render_passes::depth_of_field::DepthOfFieldPassSettings::max_blur_diameter)
+	/// [`DepthOfFieldPassSettings::max_blur_diameter`](rendering::render_passes::camera_effects::depth_of_field::DepthOfFieldPassSettings::max_blur_diameter)
 	/// to bound its cost when the lens can blur widely. The `depth-of-field.circle-of-confusion` debug view shows how far
 	/// each pixel is out of focus. Call it after the passes that write
 	/// scene light and [`GraphicsApplication::setup_exponential_height_fog_render_pass`], and before [`GraphicsApplication::setup_motion_blur_render_pass`],
@@ -322,10 +322,10 @@ impl GraphicsApplication {
 	/// to enable or bypass it at runtime.
 	pub fn setup_depth_of_field_render_pass(
 		&mut self,
-		settings: rendering::render_passes::depth_of_field::DepthOfFieldPassSettings,
+		settings: rendering::render_passes::camera_effects::depth_of_field::DepthOfFieldPassSettings,
 	) {
 		self.renderer.add_render_pass(
-			rendering::render_passes::depth_of_field::DepthOfField { settings },
+			rendering::render_passes::camera_effects::depth_of_field::DepthOfField { settings },
 			rendering::SinkScope::All,
 		);
 	}
@@ -339,7 +339,7 @@ impl GraphicsApplication {
 	/// [`GraphicsApplication::setup_depth_of_field_render_pass`] goes, and bypass motion blur while it runs.
 	pub fn setup_depth_of_field_reference_render_pass(&mut self) {
 		self.renderer.add_render_pass(
-			rendering::render_passes::depth_of_field::DepthOfFieldReference,
+			rendering::render_passes::camera_effects::depth_of_field::DepthOfFieldReference,
 			rendering::SinkScope::All,
 		);
 		self.renderer
@@ -355,9 +355,9 @@ impl GraphicsApplication {
 	/// [`GraphicsApplication::setup_lens_flare_render_pass`], [`GraphicsApplication::setup_bloom_render_pass`], and tone mapping, so light glows over the blurred
 	/// image. Later passes consume its remapped `main` output. Use `render.pass.motion-blur` to enable or bypass it at
 	/// runtime, and `render.motion-blur.taps` to change the most taps per pixel; both also take a startup parameter.
-	pub fn setup_motion_blur_render_pass(&mut self, settings: rendering::render_passes::motion_blur::MotionBlurPassSettings) {
+	pub fn setup_motion_blur_render_pass(&mut self, settings: rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings) {
 		let motion_blur =
-			rendering::render_passes::motion_blur::MotionBlur::new(settings, self.configure("render.motion-blur."));
+			rendering::render_passes::camera_effects::motion_blur::MotionBlur::new(settings, self.configure("render.motion-blur."));
 		self.renderer.add_render_pass(motion_blur, rendering::SinkScope::All);
 	}
 
@@ -368,9 +368,9 @@ impl GraphicsApplication {
 	/// [`GraphicsApplication::setup_bloom_render_pass`] and tone mapping, so the ghosts glow with the rest of the scene.
 	/// Later passes consume its remapped `main` output. Use `render.pass.lens-flare` to enable or
 	/// bypass it at runtime.
-	pub fn setup_lens_flare_render_pass(&mut self, settings: rendering::render_passes::lens_flare::LensFlarePassSettings) {
+	pub fn setup_lens_flare_render_pass(&mut self, settings: rendering::render_passes::camera_effects::lens_flare::LensFlarePassSettings) {
 		self.renderer.add_render_pass(
-			rendering::render_passes::lens_flare::LensFlare { settings },
+			rendering::render_passes::camera_effects::lens_flare::LensFlare { settings },
 			rendering::SinkScope::All,
 		);
 	}
@@ -381,9 +381,9 @@ impl GraphicsApplication {
 	/// size, and how it follows brightness. Call it after tone mapping, color grading, and [`GraphicsApplication::setup_smaa_render_pass`], so
 	/// none of them smooths the grain away, and before [`GraphicsApplication::setup_ui_render_pass`], so the UI stays clean. Use
 	/// `render.pass.film-grain` to enable or bypass it at runtime.
-	pub fn setup_film_grain_render_pass(&mut self, settings: rendering::render_passes::film_grain::FilmGrainPassSettings) {
+	pub fn setup_film_grain_render_pass(&mut self, settings: rendering::render_passes::camera_effects::film_grain::FilmGrainPassSettings) {
 		self.renderer.add_render_pass(
-			rendering::render_passes::film_grain::FilmGrain { settings },
+			rendering::render_passes::camera_effects::film_grain::FilmGrain { settings },
 			rendering::SinkScope::All,
 		);
 	}
@@ -398,9 +398,9 @@ impl GraphicsApplication {
 	/// at runtime.
 	pub fn setup_color_correction_render_pass(
 		&mut self,
-		settings: rendering::render_passes::color_correction::ColorCorrectionPassSettings,
+		settings: rendering::render_passes::tone_mapping::color_correction::ColorCorrectionPassSettings,
 	) {
-		use rendering::render_passes::color_correction::{ColorCorrection, ColorCorrectionPass};
+		use rendering::render_passes::tone_mapping::color_correction::{ColorCorrection, ColorCorrectionPass};
 
 		self.renderer
 			.add_pixel_step(ColorCorrectionPass::PIPELINE, ColorCorrection { settings });
@@ -410,13 +410,13 @@ impl GraphicsApplication {
 	///
 	/// The LUT must accept and return ACEScct values. The pass uses an AP1-aware
 	/// fitted SDR transform; it does not claim ACES reference-transform compliance.
-	/// Load it with [`crate::rendering::render_passes::lut::PreparedLut::load`] on
+	/// Load it with [`crate::rendering::render_passes::tone_mapping::lut::PreparedLut::load`] on
 	/// application-owned asynchronous work before calling this setup function. Call
 	/// this after scene-linear effects. Later passes consume its remapped `main` output.
 	pub fn setup_aces_color_grading_render_pass(
 		&mut self,
-		lut: crate::rendering::render_passes::lut::PreparedLut,
-		settings: crate::rendering::render_passes::lut::LutPassSettings,
+		lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut,
+		settings: crate::rendering::render_passes::tone_mapping::lut::LutPassSettings,
 	) {
 		self.setup_lut_workflow_render_pass(lut, LutWorkflow::Aces, settings);
 	}
@@ -428,14 +428,14 @@ impl GraphicsApplication {
 	/// pass renders the look with the ACES 2.0 output transform for a Rec.709, D65,
 	/// 100-nit display, which has softer mid-tone contrast, a longer highlight roll-off,
 	/// and hue-preserving chroma compression. Load the LUT with
-	/// [`crate::rendering::render_passes::lut::PreparedLut::load`] on
+	/// [`crate::rendering::render_passes::tone_mapping::lut::PreparedLut::load`] on
 	/// application-owned asynchronous work before calling this setup function. Call
 	/// this after scene-linear effects, in place of a tone mapper. Later passes consume
 	/// its remapped `main` output.
 	pub fn setup_aces2_color_grading_render_pass(
 		&mut self,
-		lut: crate::rendering::render_passes::lut::PreparedLut,
-		settings: crate::rendering::render_passes::lut::LutPassSettings,
+		lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut,
+		settings: crate::rendering::render_passes::tone_mapping::lut::LutPassSettings,
 	) {
 		self.setup_lut_workflow_render_pass(lut, LutWorkflow::Aces2, settings);
 	}
@@ -446,12 +446,12 @@ impl GraphicsApplication {
 	/// then holds the look and the display transform together, and this pass costs one lookup per pixel. Colors between
 	/// the table's entries are interpolated, so the picture approximates what
 	/// [`GraphicsApplication::setup_aces2_color_grading_render_pass`] renders exactly; a larger table comes closer. Load the LUT with
-	/// [`crate::rendering::render_passes::lut::PreparedLut::load`] on application-owned asynchronous work before calling
+	/// [`crate::rendering::render_passes::tone_mapping::lut::PreparedLut::load`] on application-owned asynchronous work before calling
 	/// this setup function. Call this after scene-linear effects, in place of a tone mapper. Later passes consume its
 	/// remapped `main` output.
-	pub fn setup_baked_color_grading_render_pass(&mut self, lut: crate::rendering::render_passes::lut::PreparedLut) {
+	pub fn setup_baked_color_grading_render_pass(&mut self, lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut) {
 		// A baked table has no partial strength: its input and output are in different encodings.
-		let settings = crate::rendering::render_passes::lut::LutPassSettings { strength: 1.0 };
+		let settings = crate::rendering::render_passes::tone_mapping::lut::LutPassSettings { strength: 1.0 };
 		self.setup_lut_workflow_render_pass(lut, LutWorkflow::Baked, settings);
 	}
 
@@ -460,13 +460,13 @@ impl GraphicsApplication {
 	/// The LUT must accept and return DaVinci Wide Gamut/Intermediate values. The
 	/// pass uses AgX for SDR display rendering and does not claim parity with
 	/// DaVinci Resolve color management. Load it with
-	/// [`crate::rendering::render_passes::lut::PreparedLut::load`] on
+	/// [`crate::rendering::render_passes::tone_mapping::lut::PreparedLut::load`] on
 	/// application-owned asynchronous work before calling this setup function. Call
 	/// this after scene-linear effects. Later passes consume its remapped `main` output.
 	pub fn setup_dwg_color_grading_render_pass(
 		&mut self,
-		lut: crate::rendering::render_passes::lut::PreparedLut,
-		settings: crate::rendering::render_passes::lut::LutPassSettings,
+		lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut,
+		settings: crate::rendering::render_passes::tone_mapping::lut::LutPassSettings,
 	) {
 		self.setup_lut_workflow_render_pass(lut, LutWorkflow::DaVinciWideGamut, settings);
 	}
@@ -474,14 +474,14 @@ impl GraphicsApplication {
 	/// Installs a 3D LUT grading pass from asynchronously prepared resource data.
 	///
 	/// Load the resource once with
-	/// [`crate::rendering::render_passes::lut::PreparedLut::load`] on
+	/// [`crate::rendering::render_passes::tone_mapping::lut::PreparedLut::load`] on
 	/// application-owned asynchronous work. Each sink receives its own copy of the
 	/// bytes, which its pass drops after the first upload. Call this after passes that
 	/// produce the HDR `main` target and before tone mapping.
 	pub fn setup_lut_render_pass(
 		&mut self,
-		lut: crate::rendering::render_passes::lut::PreparedLut,
-		settings: crate::rendering::render_passes::lut::LutPassSettings,
+		lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut,
+		settings: crate::rendering::render_passes::tone_mapping::lut::LutPassSettings,
 	) {
 		self.setup_lut_workflow_render_pass(lut, LutWorkflow::Creative, settings);
 	}
@@ -489,9 +489,9 @@ impl GraphicsApplication {
 	/// Installs one LUT workflow for every render sink.
 	fn setup_lut_workflow_render_pass(
 		&mut self,
-		lut: crate::rendering::render_passes::lut::PreparedLut,
+		lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut,
 		workflow: LutWorkflow,
-		settings: crate::rendering::render_passes::lut::LutPassSettings,
+		settings: crate::rendering::render_passes::tone_mapping::lut::LutPassSettings,
 	) {
 		self.renderer
 			.add_pixel_step(workflow.pipeline_id(), LutGrading { workflow, lut, settings });
@@ -515,8 +515,8 @@ impl GraphicsApplication {
 	/// and height fog, and before depth of field, motion blur, lens flare, bloom, and tone mapping. It needs the visibility
 	/// pipeline, which writes the velocity it reprojects with. Use `render.pass.taa` to enable or bypass it, and the
 	/// `render.taa.` parameters to tune it, at runtime.
-	pub fn setup_taa_render_pass(&mut self, settings: rendering::render_passes::taa::TaaPassSettings) {
-		let taa = rendering::render_passes::taa::Taa::new(settings, self.configure("render.taa."));
+	pub fn setup_taa_render_pass(&mut self, settings: rendering::render_passes::anti_aliasing::taa::TaaPassSettings) {
+		let taa = rendering::render_passes::anti_aliasing::taa::Taa::new(settings, self.configure("render.taa."));
 		self.renderer.add_render_pass(taa, rendering::SinkScope::All);
 	}
 
@@ -528,7 +528,7 @@ impl GraphicsApplication {
 	/// fog. Use `render.pass.exponential-height-fog` to enable or bypass it at runtime.
 	///
 	/// The pass draws nothing until a fog exists. Next, create an [`rendering::ExponentialHeightFog`] through
-	/// [`MessageScope::factory`](crate::core::message_bus::MessageScope::factory), in any tick, before or after the window:
+	/// [`MessageScope::factory`](crate::core::messaging::message_bus::MessageScope::factory), in any tick, before or after the window:
 	/// the pass reads the newest fog and sun from [`rendering::Sink`].
 	pub fn setup_exponential_height_fog_render_pass(&mut self) {
 		use rendering::render_passes::height_fog::{ExponentialHeightFogRenderPass, ExponentialHeightFogStep};

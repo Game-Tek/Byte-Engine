@@ -20,7 +20,7 @@
 //! register the standard mouse, keyboard, or gamepad classes.
 //!
 //! [`Value`] is the erased value passed through the runtime; typed action
-//! declarations use [`trigger::InputValue`] to constrain supported value types.
+//! declarations use [`mapping::trigger::InputValue`] to constrain supported value types.
 //!
 //! See [Respond to input](/docs/use/input) for the action and sink workflow,
 //! and [Input](/docs/reference/input) for the device, trigger, and action model.
@@ -33,11 +33,11 @@ macro_rules! input_handle {
 	($(#[$meta:meta])* $name:ident) => {
 		$(#[$meta])*
 		#[repr(transparent)]
-		pub struct $name(pub(super) std::num::NonZeroU32);
+		pub struct $name(pub(crate) std::num::NonZeroU32);
 
 		impl $name {
 			/// Encodes a bounded registration index as a nonzero identity.
-			pub(super) fn from_index(index: u32) -> Self {
+			pub(crate) fn from_index(index: u32) -> Self {
 				assert!(
 					index < crate::input::HANDLE_TAG.get(),
 					"Input handle capacity exceeded. A local index exhausted its 31-bit space. Reuse existing input declarations."
@@ -45,7 +45,7 @@ macro_rules! input_handle {
 				Self(crate::input::HANDLE_TAG | index)
 			}
 
-			pub(super) const fn index(self) -> u32 {
+			pub(crate) const fn index(self) -> u32 {
 				self.0.get() ^ crate::input::HANDLE_TAG.get()
 			}
 		}
@@ -54,40 +54,28 @@ macro_rules! input_handle {
 	};
 }
 
-mod axis;
-mod bindings;
-mod collector;
-// Gamepads are read through the window system, which only headed builds have.
-#[cfg(feature = "headed")]
-pub(crate) mod gamepad;
-mod gesture;
-mod mapping;
+pub mod devices;
+pub mod mapping;
 mod queue;
 mod registry;
-mod resolve;
-mod sink;
 
-pub mod action;
-pub mod device;
-mod seat;
-pub mod trigger;
 pub mod utils;
 
-pub use action::Action;
-pub use action::ActionBindingDescription;
-pub use action::ActionHandle;
-pub use action::TriggerMode;
-pub use axis::{Axis2, Axis3};
-pub use bindings::{Binding, Bindings};
-pub use collector::{InputCollector, SourceEvent};
-pub use device::{DeviceHandle, SetDeviceOutput};
+pub use mapping::action::Action;
+pub use mapping::action::ActionBindingDescription;
+pub use mapping::action::ActionHandle;
+pub use mapping::action::TriggerMode;
+pub use mapping::axis::{Axis2, Axis3};
+pub use mapping::bindings::{Binding, Bindings};
+pub use devices::collector::{InputCollector, SourceEvent};
+pub use devices::device::{DeviceHandle, SetDeviceOutput};
 use math::Quaternion;
 pub use queue::SinkHandle;
-pub use seat::SeatHandle;
-pub use sink::{Capture, InputSink, ResolvedAction};
-pub use trigger::{TriggerHandle, TriggerReference};
+pub use devices::seat::SeatHandle;
+pub use devices::sink::{Capture, InputSink, ResolvedAction};
+pub use mapping::trigger::{TriggerHandle, TriggerReference};
 
-use self::trigger::InputValue;
+use mapping::trigger::InputValue;
 
 /// The [`Types`] enum identifies the value representation accepted by input
 /// triggers and actions.
@@ -609,9 +597,9 @@ impl ActionEvent {
 	}
 }
 
-impl crate::core::message::Message for ActionEvent {}
+impl crate::core::messaging::message::Message for ActionEvent {}
 
-impl crate::core::targeted_message::TargetedMessage for ActionEvent {
+impl crate::core::messaging::targeted_message::TargetedMessage for ActionEvent {
 	type Payload = Value;
 
 	fn from_handle_and_payload(handle: Handle, value: Self::Payload) -> Self {

@@ -26,7 +26,7 @@ keeps every layout testable without hardware.
 
 ## Reports
 
-A report passed to or from `ghi::hid::Device` starts with its report ID, or
+A report passed to or from `ghi::platform::hid::Device` starts with its report ID, or
 with 0 when the device doesn't number its reports. Each platform adapts that
 one convention: macOS passes the ID to IOKit separately, Windows pads the
 report to the interface's output length, and hidraw takes it as is.

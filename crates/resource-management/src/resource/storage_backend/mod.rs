@@ -383,5 +383,5 @@ impl<T: ReadStorageBackend + WriteStorageBackend> DynStorageBackend for T {}
 use std::future::Future;
 
 use super::resource_handler::MultiResourceReader;
-use crate::{ArchivedSerializableResource, ProcessedAsset, ResourceId, SerializableResource, model::ArchivedQueryableValue};
+use crate::{ArchivedSerializableResource, ProcessedAsset, ResourceId, SerializableResource, resource::model::ArchivedQueryableValue};
 use crate::{QueryableValue, asset::Provenance, r#async::BoxedFuture};

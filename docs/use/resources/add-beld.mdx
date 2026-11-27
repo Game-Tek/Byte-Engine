@@ -92,14 +92,14 @@ pub fn configure_baking(asset_manager: &mut AssetManager, parameters: &[Paramete
 
 ## Add the binary
 
-Create `src/bin/beld.rs`, and pass `resource_management::beld::run` your
+Create `src/bin/beld.rs`, and pass `resource_management::tools::beld::run` your
 parameters and the same configuration function:
 
 ```rust
 use byte_engine::application::graphics::configure_default_baking;
 
 fn main() -> std::process::ExitCode {
-	resource_management::beld::run(&my_game::parameters(), configure_default_baking)
+	resource_management::tools::beld::run(&my_game::parameters(), configure_default_baking)
 }
 ```
 

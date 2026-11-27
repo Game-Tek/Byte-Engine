@@ -1,19 +1,19 @@
 use math::{Orientation, Point, Scale};
-use resource_management::asset::handler::implementations::{level::bake_level, prefab::bake_prefab};
+use resource_management::asset::handler::implementations::{models::level::bake_level, models::prefab::bake_prefab};
 
 use super::{EntityRef, Loaded, Placement, Spawner};
 use crate::{
 	core::{
-		channel::{Channel, DefaultChannel},
+		messaging::channel::{Channel, DefaultChannel},
 		factory::CreateMessage,
 		handle::Handle,
-		listener::{DefaultListener, Listener},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		messaging::listener::{DefaultListener, Listener},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
 	gameplay::{Name, Scene, SceneGraph, SceneNode},
-	physics::{Body, BodyTypes, Constraint},
-	space::Transform,
+	simulation::physics::{Body, BodyTypes, Constraint},
+	simulation::space::Transform,
 };
 
 /// The `Team` struct is an application kind published as it's authored.

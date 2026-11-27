@@ -1,7 +1,7 @@
-use resource_management::resources::particle_system::ParticleSystem;
+use resource_management::resources::shading::particle_system::ParticleSystem;
 
 use crate::core::EntityHandle;
-use crate::rendering::loading::{LoadError, LoadPipeline, LoaderLane};
+use crate::rendering::resources::loading::{LoadError, LoadPipeline, LoaderLane};
 
 /// The `ParticleSystemLoader` struct reads baked particle systems on the loading thread, so the render thread never
 /// waits for a `.particles` asset to bake or load.

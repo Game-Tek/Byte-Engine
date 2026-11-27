@@ -21,7 +21,7 @@ pub(super) fn render_triangle(device: &mut impl ghi::context::Context, queue_han
 		TriangleDraw::Mesh => Geometry::Mesh(mesh(device, &TRIANGLE)),
 		TriangleDraw::Indirect => {
 			let vertex_buffer = device.build_buffer::<[f32; 21]>(
-				ghi::buffer::Builder::new(Uses::Vertex)
+				ghi::resources::buffer::Builder::new(Uses::Vertex)
 					.name("Indirect Triangle Vertices")
 					.host_access(HostAccess::Write),
 			);
@@ -29,7 +29,7 @@ pub(super) fn render_triangle(device: &mut impl ghi::context::Context, queue_han
 
 			// The first record draws no instances, so a triangle only appears if the draw reads the selected entry.
 			let indirect_buffer = device.build_buffer::<[[u32; 4]; 2]>(
-				ghi::buffer::Builder::new(Uses::Indirect)
+				ghi::resources::buffer::Builder::new(Uses::Indirect)
 					.name("Indirect Triangle Draws")
 					.host_access(HostAccess::Write),
 			);
@@ -42,7 +42,7 @@ pub(super) fn render_triangle(device: &mut impl ghi::context::Context, queue_han
 	// Use and odd width to make sure there is a middle/center pixel
 	let extent = Extent::rectangle(1921, 1080);
 	let render_target = device
-		.build_image(ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
+		.build_image(ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
 
 	let texture_copy_handle = device.record(queue_handle, None, |recording| match geometry {
 		Geometry::Mesh(triangle) => draw(recording, render_target, extent, pipeline, &triangle, None),
@@ -108,9 +108,9 @@ pub(super) fn render_without_depth_writes(device: &mut impl ghi::context::Contex
 
 	let extent = Extent::rectangle(9, 9);
 	let render_target = device
-		.build_image(ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
+		.build_image(ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
 	let depth_target = device.build_image(
-		ghi::image::Builder::new(Formats::Depth32, Uses::DepthStencil)
+		ghi::resources::image::Builder::new(Formats::Depth32, Uses::DepthStencil)
 			.extent(extent)
 			.optimized_clear_value(ClearValue::Depth(0.0)),
 	);
@@ -176,9 +176,9 @@ pub(super) fn render_without_attachments_through_image_atomics(
 	let large = mesh(device, &triangle(1.0, 0.25));
 	let small = mesh(device, &triangle(0.5, 0.75));
 
-	let depths_resource = ghi::shader::ShaderResourceDescriptor::single(
-		ghi::shader::ResourceSlot::new(0),
-		ghi::shader::ResourceKind::StorageImage,
+	let depths_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(0),
+		ghi::resources::shader::ResourceKind::StorageImage,
 		ghi::AccessPolicies::READ_WRITE,
 	);
 	let layout = ghi::DescriptorSetLayout::new("Atomic Depths", [depths_resource]);
@@ -235,7 +235,7 @@ pub(super) fn render_without_attachments_through_image_atomics(
 
 	let extent = Extent::square(9);
 	let depths = device.build_image(
-		ghi::image::Builder::new(
+		ghi::resources::image::Builder::new(
 			Formats::U32,
 			Uses::Storage | Uses::Atomic | Uses::TransferSource | Uses::Clear,
 		)

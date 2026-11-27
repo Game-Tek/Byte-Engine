@@ -313,7 +313,7 @@ impl<'a> Node<'a> {
 	///
 	/// `id` is the backend constant index. A scalar uses `id`; vector component `k` uses `id + k`, so the host gives each
 	/// specialization a range that does not overlap another one. Pass the values with
-	/// `ghi::pipelines::SpecializationMapEntry` at the same ids.
+	/// `ghi::resources::pipelines::SpecializationMapEntry` at the same ids.
 	pub fn specialization(name: &'a str, r#type: &'a str, id: u32) -> Node<'a> {
 		Node {
 			node: Nodes::Specialization { name, r#type, id },

@@ -9,7 +9,7 @@ use ghi::context::Context as _;
 use utils::Extent;
 
 use super::{ComputeStage, Pipelines};
-use crate::rendering::pipelines::visibility::set_layouts;
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::{PipelineManagerClient, SetBinder};
 
 /// The `BackdropTargets` struct names the full-size images the backdrop pass writes and blended materials read.
@@ -27,7 +27,7 @@ pub(crate) fn create_backdrop_targets(
 ) -> BackdropTargets {
 	let mut target = |format, name| {
 		render_pass_builder
-			.create_render_target(ghi::image::Builder::new(format, ghi::Uses::Storage | ghi::Uses::Image).name(name))
+			.create_render_target(ghi::resources::image::Builder::new(format, ghi::Uses::Storage | ghi::Uses::Image).name(name))
 			.into()
 	};
 	BackdropTargets {

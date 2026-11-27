@@ -792,7 +792,7 @@ impl<'a> BakeContext<'a> {
 
 	/// Returns the image processor shared by every handler that produces images.
 	///
-	/// Decode pixels into an [`ImageSource`](crate::processors::image::ImageSource), then call
+	/// Decode pixels into an [`ImageSource`](crate::processing::processors::image::ImageSource), then call
 	/// [`ImageProcessor::process_in`] instead of building an image resource by hand, so every source format gets the
 	/// same mips, compression, and packing.
 	pub fn image_processor(&self) -> &'a ImageProcessor {
@@ -1074,9 +1074,9 @@ use crate::asset::{
 use crate::{
 	Model, ProcessedAsset, Reference, ReferenceModel, SerializableResource, StoredModel, asset,
 	r#async::BoxedFuture,
-	processors::image::ImageProcessor,
+	processing::processors::image::ImageProcessor,
 	resource,
-	resources::material::Shader,
+	resources::shading::material::Shader,
 	shader::{
 		besl::backends::platform::PlatformShaderLanguage,
 		generator::ShaderGenerationSettings,

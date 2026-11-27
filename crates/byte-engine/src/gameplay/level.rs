@@ -25,24 +25,24 @@ use std::{
 	sync::atomic::{AtomicUsize, Ordering},
 };
 
-pub use resource_management::resources::level::Level;
-pub use resource_management::resources::prefab::Prefab;
+pub use resource_management::resources::geometry::level::Level;
+pub use resource_management::resources::geometry::prefab::Prefab;
 use resource_management::resources::{
-	level::{LevelKind, NamedValue, RUN},
-	prefab::ParameterValues,
+	geometry::level::{LevelKind, NamedValue, RUN},
+	geometry::prefab::ParameterValues,
 };
 use resource_management::{
 	ResourceManager,
-	asset::handler::implementations::prefab::encode_parameter_values,
+	asset::handler::implementations::models::prefab::encode_parameter_values,
 	resource::reader::read_target::{ReadTargets, ReadTargetsMut},
 };
 use serde::{Deserialize as _, de::DeserializeOwned};
 use tokens::{Argument, Arguments, TokenDeserializer};
 
 use crate::{
-	core::{handle::Handle, machine::performance_parallelism, message_bus::MessageScope},
+	core::{handle::Handle, machine::performance_parallelism, messaging::message_bus::MessageScope},
 	gameplay::{Scene, SceneNode},
-	space::{Transform, transform::SerializableTransform},
+	simulation::space::{Transform, transform::SerializableTransform},
 };
 
 /// The field that turns a payload object into a reference to another entity of the level.

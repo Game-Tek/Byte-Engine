@@ -470,7 +470,7 @@ mod player;
 pub(super) use player::GraphBinding;
 use player::PoseScratch;
 
-use crate::core::alley::LaneOwned;
+use crate::core::execution::alley::LaneOwned;
 
 pub mod benchmarks;
 
@@ -485,8 +485,8 @@ mod tests {
 	use resource_management::{
 		Reference,
 		resources::{
-			animation::{Animation, NodeTrack, TranslationCurve},
-			skeleton::{LocalTransform, Skeleton},
+			geometry::animation::{Animation, NodeTrack, TranslationCurve},
+			geometry::skeleton::{LocalTransform, Skeleton},
 		},
 	};
 

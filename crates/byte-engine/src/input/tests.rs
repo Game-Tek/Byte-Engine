@@ -10,17 +10,17 @@ use utils::RGBA;
 
 use crate::{
 	core::{
-		channel::DefaultChannel,
+		messaging::channel::DefaultChannel,
 		factory::Factory,
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
+		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
 		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Axis2, Axis3, Bindings, Capture, DeadZone,
 		DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, TickPolicy, TriggerMode,
 		TriggerReference, Types, Value, ValueMapping,
-		device::DeviceClassHandle,
-		trigger::TriggerDescription,
+		devices::device::DeviceClassHandle,
+		mapping::trigger::TriggerDescription,
 		utils::{register_gamepad_device_class, register_keyboard_device_class, register_pointer_device_class},
 	},
 };
@@ -1114,7 +1114,7 @@ fn unknown_seats_cannot_alias_retained_controls() {
 			collector.register_trigger(
 				&class,
 				&format!("Key{i}"),
-				crate::input::trigger::TriggerDescription::<bool>::default(),
+				crate::input::mapping::trigger::TriggerDescription::<bool>::default(),
 			)
 		})
 		.collect();

@@ -9,12 +9,12 @@ use std::{
 };
 
 use maths_rs::{Vec3f, Vec4f, cross};
-use resource_management::processors::mesh::{LightmapUvSettings, inset_lightmap_uv};
+use resource_management::processing::processors::mesh::{LightmapUvSettings, inset_lightmap_uv};
 
 use crate::rendering::mesh::generator::MeshGenerator;
 
 /// The `CapsuleMeshGenerator` struct provides unbranded mesh-space streams for an upright capsule centred on the
-/// origin, shaped like [`crate::physics::Shapes::capsule`] so that a collider can be drawn where it is.
+/// origin, shaped like [`crate::simulation::physics::Shapes::capsule`] so that a collider can be drawn where it is.
 #[derive(Clone)]
 pub struct CapsuleMeshGenerator {
 	radius: f32,

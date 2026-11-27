@@ -2,7 +2,7 @@
 //!
 //! Replace the three resource IDs below with a skinned mesh and two compatible
 //! animation clips from your resource store. The mesh and clips must use unique
-//! node names for [`SkeletonPoseMap`](resource_management::resources::skeleton::SkeletonPoseMap)
+//! node names for [`SkeletonPoseMap`](resource_management::resources::geometry::skeleton::SkeletonPoseMap)
 //! to map their poses.
 
 use std::num::NonZeroUsize;
@@ -16,9 +16,9 @@ use byte_engine::{
 		Parameter,
 		graphics::{GraphicsApplication, configure_default_baking},
 	},
-	core::{Creator as _, channel::Channel as _},
-	rendering::{Camera, RenderableMesh, UpdatePose, window::Window},
-	space::{Transform, TransformationUpdate},
+	core::{Creator as _, messaging::channel::Channel as _},
+	rendering::{Camera, RenderableMesh, UpdatePose, targets::window::Window},
+	simulation::space::{Transform, TransformationUpdate},
 };
 use math::{Orientation, Point, Scale, Vector};
 use utils::Extent;

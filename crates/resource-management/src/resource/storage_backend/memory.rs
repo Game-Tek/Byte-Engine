@@ -11,7 +11,7 @@ use crate::resource::reader::{ResourceReaderBacking, StoredResourceReader};
 /// An [`AssetManager`](crate::asset::manager::AssetManager) owns the store it bakes into, so read what it baked through
 /// [`AssetManager::resource_storage`](crate::asset::manager::AssetManager::resource_storage) before dropping it, with
 /// [`ReadStorageBackend::list`] and [`ReadStorageBackend::read`], then turn it into JSON with
-/// [`crate::inspect::inspect_resource`].
+/// [`crate::tools::inspect::inspect_resource`].
 #[derive(Default)]
 pub struct MemoryStorageBackend {
 	/// Serialized resource metadata and stored payload bytes by resource ID.

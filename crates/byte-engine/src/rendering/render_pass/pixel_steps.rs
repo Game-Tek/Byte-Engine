@@ -131,7 +131,7 @@ pub(crate) struct Fusion {
 ///
 /// A fused pipeline that can't be read is logged and left out.
 pub(crate) async fn load_fusions(resources: &resource_management::ResourceManager) -> Vec<Fusion> {
-	use resource_management::resources::pipeline::{Pipeline, PipelineKind};
+	use resource_management::resources::shading::pipeline::{Pipeline, PipelineKind};
 
 	#[cfg(debug_assertions)]
 	resources.bake_discovered("fusion").await;
@@ -246,9 +246,9 @@ impl PixelRun {
 			.iter()
 			.fold(input_format, |format, (_, _, step)| step.output_format(sink, format));
 		let output = builder
-			.create_main_render_target(ghi::image::Builder::new(output_format, ghi::Uses::Image).name(last.output(sink)));
+			.create_main_render_target(ghi::resources::image::Builder::new(output_format, ghi::Uses::Image).name(last.output(sink)));
 
-		let sampler = builder.context().build_sampler(ghi::sampler::Builder::new());
+		let sampler = builder.context().build_sampler(ghi::resources::sampler::Builder::new());
 		// Every step's layer names its descriptors apart, so the run binds them all by name with its own.
 		let resources = steps
 			.iter()
@@ -299,7 +299,7 @@ impl PixelRun {
 		let extent = sink.extent();
 		let label = self.name;
 		Some(allocate_render_command(frame_allocator, move |command_buffer| {
-			use ghi::command_buffer::CommonCommandBufferMode as _;
+			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
 			command_buffer.region(
 				|region_label| region_label.write_str(label),
 				|command_buffer| pass.record_with_constant(command_buffer, extent, constant),
@@ -313,7 +313,7 @@ mod tests {
 	use besl::vm::{Buffer, ExecutableProgram, Texture, Value};
 
 	use super::{Fusion, Planned, plan};
-	use crate::rendering::shader_vm_test::{PIXEL_TILE, compile, empty_image, link_pixel_chain, rgba, run_pixel};
+	use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, compile, empty_image, link_pixel_chain, rgba, run_pixel};
 
 	const CORRECTION: &str = "color-correction/correct.besl";
 	const LUT: &str = "lut/apply.besl";

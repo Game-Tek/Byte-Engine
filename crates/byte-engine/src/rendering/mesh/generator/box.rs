@@ -9,7 +9,7 @@ use std::{
 };
 
 use maths_rs::Vec3f;
-use resource_management::processors::mesh::{LightmapUvSettings, place_lightmap_charts};
+use resource_management::processing::processors::mesh::{LightmapUvSettings, place_lightmap_charts};
 
 use crate::rendering::mesh::generator::MeshGenerator;
 

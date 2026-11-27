@@ -10,7 +10,7 @@
 )]
 
 use besl::parser::{Node, Nodes};
-use resource_management::bemx::{
+use resource_management::formats::bemx::{
 	self,
 	besl::{Coordinates, Input, LowerError, Lowering, Stage, component, construct},
 };
@@ -278,9 +278,9 @@ pub(crate) struct UiMaterialLayout {
 /// Reads what the UI render pass draws a stored UI material with, or the error to report when it can't.
 fn material_layout(
 	id: &str,
-	material: &resource_management::resources::material::Material,
+	material: &resource_management::resources::shading::material::Material,
 ) -> Result<UiMaterialLayout, String> {
-	use resource_management::resources::material::Value;
+	use resource_management::resources::shading::material::Value;
 
 	let docs = crate::online_docs_url(UI_MATERIAL_DOCS_PATH);
 	if material.domain != UI_DOMAIN {
@@ -327,7 +327,7 @@ pub(crate) struct UiMaterialLoader {
 	pub(crate) resources: crate::core::EntityHandle<resource_management::ResourceManager>,
 }
 
-impl crate::rendering::loading::LoadPipeline for UiMaterialLoader {
+impl crate::rendering::resources::loading::LoadPipeline for UiMaterialLoader {
 	type Key = String;
 	type Request = String;
 	type Resident = UiMaterialLayout;
@@ -340,19 +340,19 @@ impl crate::rendering::loading::LoadPipeline for UiMaterialLoader {
 	async fn load(
 		&self,
 		id: String,
-		_lane: &mut crate::rendering::loading::LoaderLane<Self>,
-	) -> Result<UiMaterialLayout, crate::rendering::loading::LoadError> {
+		_lane: &mut crate::rendering::resources::loading::LoaderLane<Self>,
+	) -> Result<UiMaterialLayout, crate::rendering::resources::loading::LoadError> {
 		let material = self
 			.resources
-			.request::<resource_management::resources::material::Material>(&id)
+			.request::<resource_management::resources::shading::material::Material>(&id)
 			.await
 			.map_err(|error| {
-				crate::rendering::loading::LoadError(format!(
+				crate::rendering::resources::loading::LoadError(format!(
 					"UI material '{id}' failed to load: {error}. The most likely cause is a misspelt material ID or a material that failed to bake. Check the ID against the asset's path, and the bake log. See {}.",
 					crate::online_docs_url(UI_MATERIAL_DOCS_PATH)
 				))
 			})?;
-		material_layout(&id, material.resource()).map_err(crate::rendering::loading::LoadError)
+		material_layout(&id, material.resource()).map_err(crate::rendering::resources::loading::LoadError)
 	}
 }
 
@@ -375,14 +375,14 @@ pub struct UiMaterials(Option<std::rc::Rc<std::cell::RefCell<UiMaterialCatalog>>
 
 /// The `UiMaterialCatalog` struct holds the loader's client and every read it finished.
 struct UiMaterialCatalog {
-	client: crate::rendering::loading::LoaderClient<UiMaterialLoader>,
+	client: crate::rendering::resources::loading::LoaderClient<UiMaterialLoader>,
 	/// Each finished read: the layout, or `None` for a read that failed.
 	reads: utils::hash::HashMap<String, Option<UiMaterialLayout>>,
 }
 
 impl UiMaterials {
 	/// Reads materials through `client`, the render-thread half of a spawned [`UiMaterialLoader`].
-	pub(crate) fn new(client: crate::rendering::loading::LoaderClient<UiMaterialLoader>) -> Self {
+	pub(crate) fn new(client: crate::rendering::resources::loading::LoaderClient<UiMaterialLoader>) -> Self {
 		Self(Some(std::rc::Rc::new(std::cell::RefCell::new(UiMaterialCatalog {
 			client,
 			reads: Default::default(),
@@ -416,10 +416,10 @@ impl UiMaterials {
 		let mut catalog = catalog.borrow_mut();
 		while let Some(event) = catalog.client.poll() {
 			match event {
-				crate::rendering::loading::Event::Ready { key, resident } => {
+				crate::rendering::resources::loading::Event::Ready { key, resident } => {
 					catalog.reads.insert(key, Some(resident));
 				}
-				crate::rendering::loading::Event::Failed { key, error } => {
+				crate::rendering::resources::loading::Event::Failed { key, error } => {
 					log::error!("{error}");
 					catalog.reads.insert(key, None);
 				}

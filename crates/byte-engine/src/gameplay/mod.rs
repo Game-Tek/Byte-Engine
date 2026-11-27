@@ -3,7 +3,7 @@
 //! Applications create renderables, lights, cameras, and physics bodies through
 //! the factories of their world scope, so rendering and physics receive the same
 //! lifecycle messages on the routes each message type names.
-//! [`crate::space::Transform`] and [`Anchor`] provide the shared spatial model for
+//! [`crate::simulation::space::Transform`] and [`Anchor`] provide the shared spatial model for
 //! gameplay objects. [`Scene`] and [`SceneNode`] group entities so a level can be
 //! destroyed as a unit, which [`SceneGraph`] carries out. A [`Spawner`] spawns a
 //! baked level's entities under one scene.

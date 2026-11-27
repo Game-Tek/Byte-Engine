@@ -10,7 +10,7 @@ use std::sync::{
 use utils::r#async::{FutureExt as _, select_biased};
 
 use super::*;
-use crate::core::channel::{Channel as _, DefaultChannel};
+use crate::core::messaging::channel::{Channel as _, DefaultChannel};
 
 /// What the test tasks write into while they are polled.
 #[derive(Default)]

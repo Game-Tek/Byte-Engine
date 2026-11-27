@@ -14,13 +14,13 @@
 use std::sync::Arc;
 
 use crate::{
-	core::thread::Events,
+	core::execution::thread::Events,
 	core::{
-		channel::{Channel, DefaultChannel},
-		listener::{DefaultListener, Listener},
-		message_bus::{MessageBus, MessageBusConfig, MessageScope},
+		messaging::channel::{Channel, DefaultChannel},
+		messaging::listener::{DefaultListener, Listener},
+		messaging::message_bus::{MessageBus, MessageBusConfig, MessageScope},
 	},
-	metrics::{Metrics, MetricsLayer},
+	core::metrics::{Metrics, MetricsLayer},
 };
 
 /// The [`BaseApplication`] struct provides shared process configuration and
@@ -56,7 +56,7 @@ impl BaseApplication {
 	///
 	/// # Configuration
 	/// - `log.level`: Sets the logger's filter, in `RUST_LOG` syntax: a level such as `debug`, or directives such as
-	///   `info,byte_engine::physics=trace`. `RUST_LOG` sets it too. Without it only errors print.
+	///   `info,byte_engine::simulation::physics=trace`. `RUST_LOG` sets it too. Without it only errors print.
 	/// - `trace`: Prints every `tracing` span and event at `DEBUG` or less verbose levels to standard output.
 	///
 	/// With the `tracy` Cargo feature, spans and logs also stream to a connected Tracy profiler.

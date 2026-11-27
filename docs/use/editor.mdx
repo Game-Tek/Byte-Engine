@@ -54,7 +54,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    windows the editor opens use the same icons:
 
    ```rust
-   use byte_engine::editor::icons;
+   use byte_engine::editor::views::icons;
 
    let load = |id| {
        runtime
@@ -322,7 +322,7 @@ Toasts show what `log.level` lets through, which is only errors unless you chang
 - [`Editor`](/docs/api/latest/byte_engine/editor/Editor)
 - [`Panel`](/docs/api/latest/byte_engine/editor/Panel)
 - [`load_vector`](/docs/api/latest/byte_engine/ui#fn.load_vector)
-- [`icons`](/docs/api/latest/byte_engine/editor/icons)
+- [`icons`](/docs/api/latest/byte_engine/editor/views/icons)
 - [`load_font`](/docs/api/latest/byte_engine/ui#fn.load_font)
 - [`DefaultInspector::register_message`](/docs/api/latest/byte_engine/inspector/DefaultInspector#method.register_message)
 - [`DefaultInspector::watch_property`](/docs/api/latest/byte_engine/inspector/DefaultInspector#method.watch_property)

@@ -1,10 +1,10 @@
 use ghi::{
-	command_buffer::{
+	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
-	pipelines::{ShaderParameter, raster::AttachmentDescriptor},
-	shader::ShaderSource,
+	resources::pipelines::{ShaderParameter, raster::AttachmentDescriptor},
+	resources::shader::ShaderSource,
 };
 use utils::{Extent, RGBA};
 
@@ -47,7 +47,7 @@ fn render(bencher: Bencher, pipelines: usize, table: Table) {
 	);
 	let layout = ghi::DescriptorSetLayout::new("Benchmark Textures", [textures]);
 	let target =
-		context.build_image(ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget).extent(Extent::square(64)));
+		context.build_image(ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget).extent(Extent::square(64)));
 	// Each pipeline samples its own element of the shared table, so every one of them reads the set.
 	// The table is the set's only binding, so element `index` sits `index` descriptors past the set's resource base and
 	// its sampler `index` entries past the set's sampler base.
@@ -64,7 +64,7 @@ fn render(bencher: Bencher, pipelines: usize, table: Table) {
 				hlsl_entry_point: "fragment_main",
 			};
 			let fragment = shader(&mut context, source, ShaderTypes::Fragment, [ghi::ShaderDescriptorSet::new(layout.clone())]);
-			context.create_raster_pipeline(ghi::pipelines::raster::Builder::new(
+			context.create_raster_pipeline(ghi::resources::pipelines::raster::Builder::new(
 				&[],
 				&[],
 				&[
@@ -82,9 +82,9 @@ fn render(bencher: Bencher, pipelines: usize, table: Table) {
 		Table::Loaded => 2 + TEXTURES as usize,
 	};
 	let images: Vec<_> = (0..image_count)
-		.map(|_| context.build_image(ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Image).extent(Extent::square(1))))
+		.map(|_| context.build_image(ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image).extent(Extent::square(1))))
 		.collect();
-	let sampler = context.build_sampler(ghi::sampler::Builder::new());
+	let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 	let set = context.create_descriptor_set(None, &layout);
 	let write = |image: usize, element: u32| {
 		DescriptorWrite::combined_image_sampler_array(set, textures.slot(), images[image], sampler, Layouts::Read, element)

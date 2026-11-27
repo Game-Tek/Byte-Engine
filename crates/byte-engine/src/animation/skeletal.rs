@@ -1,7 +1,7 @@
 use math::AffineMatrix;
 use resource_management::resources::{
-	animation::{Animation, Curve, CurveComponents},
-	skeleton::{LocalTransform, Skeleton},
+	geometry::animation::{Animation, Curve, CurveComponents},
+	geometry::skeleton::{LocalTransform, Skeleton},
 };
 
 use super::math::{CurveInterpolation, CurveValue, KeySpan, interpolate};
@@ -84,7 +84,7 @@ fn sample_resource_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize
 
 #[cfg(test)]
 mod tests {
-	use resource_management::resources::animation::{RotationCurve, TranslationCurve};
+	use resource_management::resources::geometry::animation::{RotationCurve, TranslationCurve};
 
 	use super::sample_resource_curve;
 

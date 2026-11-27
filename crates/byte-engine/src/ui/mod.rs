@@ -24,13 +24,9 @@ pub(crate) mod font;
 pub mod geometry;
 pub mod layout;
 pub mod material;
-mod point;
 pub mod primitive;
 pub mod render_pass;
-pub mod scale;
 pub mod style;
-pub mod transform;
-mod vector;
 pub mod watch;
 
 pub use animation::{
@@ -59,10 +55,10 @@ pub use layout::{
 		timer::WaitFuture,
 	},
 };
-pub use point::{UiPoint, UiVector};
+pub use geometry::point::{UiPoint, UiVector};
 pub use primitive::{Events, Key, Primitives, TextEdit};
 pub use render_pass::UiRenderPass;
 pub use style::{Color, ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind, LinearGradient, Material, MaterialValue, Shadow};
-pub use transform::Transform;
-pub use vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
+pub use geometry::transform::Transform;
+pub use geometry::vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
 pub use watch::{Subscriber, Watch};

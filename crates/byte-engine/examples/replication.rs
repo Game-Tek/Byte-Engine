@@ -5,7 +5,7 @@ use std::time::Instant;
 use byte_engine::{
 	core::factory::Factory,
 	network::{Payload, Replicable, channel::ChannelServer as Server},
-	space::Positionable,
+	simulation::space::Positionable,
 };
 use math::Point;
 use serde::{Deserialize, Serialize};

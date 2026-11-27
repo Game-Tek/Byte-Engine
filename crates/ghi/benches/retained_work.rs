@@ -5,7 +5,7 @@ use divan::Bencher;
 use ghi::{
 	context::{Context as _, ContextCreate as _},
 	implementation::{Context, Device, Instance},
-	queue::{FrameRequest, Queue as _, QueueExecution as _},
+	submission::queue::{FrameRequest, Queue as _, QueueExecution as _},
 	*,
 };
 
@@ -46,11 +46,11 @@ fn setup() -> (Instance, Device, Context, QueueHandle) {
 /// Compiles `source` for the active backend and creates a `stage` shader that binds `sets`.
 fn shader(
 	context: &mut Context,
-	source: ghi::shader::ShaderSource,
+	source: ghi::resources::shader::ShaderSource,
 	stage: ShaderTypes,
 	sets: impl IntoIterator<Item = ghi::ShaderDescriptorSet>,
 ) -> ShaderHandle {
-	let compiled = ghi::shader::compile("benchmark shader", source)
+	let compiled = ghi::resources::shader::compile("benchmark shader", source)
 		.expect("Failed to compile a benchmark shader. The most likely cause is invalid native shader source.");
 	context
 		.create_shader(None, compiled.as_source(), stage, sets)

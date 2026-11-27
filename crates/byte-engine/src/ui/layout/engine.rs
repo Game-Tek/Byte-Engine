@@ -78,7 +78,7 @@ pub struct Engine<C = ()> {
 	/// [`Self::render`] then rebuilds it, so still elements draw sharp.
 	settle_motion: bool,
 	/// Frame time evaluated since the retained render was built, which its successor's motion spans.
-	motion_interval: crate::time::MediaTime,
+	motion_interval: crate::simulation::time::MediaTime,
 }
 
 /// The `RetainedLayout` struct keeps the last computed layout so unchanged trees skip evaluation.
@@ -269,7 +269,7 @@ impl<C: 'static> Engine<C> {
 			moved_boxes: Vec::new(),
 			moved_generation: 1,
 			settle_motion: false,
-			motion_interval: crate::time::MediaTime::ZERO,
+			motion_interval: crate::simulation::time::MediaTime::ZERO,
 		}
 	}
 
@@ -307,7 +307,7 @@ impl<C: 'static> Engine<C> {
 	/// Moves the engine's clock on by `elapsed`, which the next evaluation's frame takes as its time. From the first
 	/// call on, frames take only the time advanced this way instead of the wall clock, so a test can step to any frame
 	/// of an animation run; see [`EvaluationContext::animate`]. Timers keep the wall clock.
-	pub fn advance_clock(&mut self, elapsed: crate::time::MediaTime) {
+	pub fn advance_clock(&mut self, elapsed: crate::simulation::time::MediaTime) {
 		self.core.runtime.clock.advance(elapsed);
 	}
 
@@ -925,7 +925,7 @@ impl<C: 'static> Engine<C> {
 		// Motion is measured against the previous render only while it shows the same placement at the same size, so a
 		// layout replay, a resize, or a first render draws still.
 		let motion_allowed = placement_unchanged && damage_base.is_some();
-		contents.motion_interval = std::mem::replace(&mut self.motion_interval, crate::time::MediaTime::ZERO).as_seconds_f32();
+		contents.motion_interval = std::mem::replace(&mut self.motion_interval, crate::simulation::time::MediaTime::ZERO).as_seconds_f32();
 		self.settle_motion = false;
 		let RenderContents {
 			elements,
@@ -1817,8 +1817,8 @@ use crate::ui::{
 	drag::{Drag, DragCapture, DragDrop},
 	font::TextSystem,
 	layout::intersection::{HitCurve, MouseClickAcceleration},
-	point::normalized_to_layout,
+	geometry::point::normalized_to_layout,
 	primitive::{Events, Key, Primitives, TextEdit},
 	style::{Color, ConcreteStyle, EdgeFeather, LayerKind},
-	transform::Rotation,
+	geometry::transform::Rotation,
 };

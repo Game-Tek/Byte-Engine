@@ -2,7 +2,7 @@
 //! edit, as a museum shows its pieces.
 //!
 //! The Browse gym command lists the levels, and picking one spawns it on the editor's preview stage, apart from the
-//! game's world, through [`Stage::open_level`](crate::editor::preview::Stage::open_level). The editor flies the gym's
+//! game's world, through [`Stage::open_level`](crate::editor::views::preview::Stage::open_level). The editor flies the gym's
 //! camera with [`Fly`], asks a screen query where a click lands, and traces the entity it finds back to the gym
 //! entity that placed it with [`Gym::pick`]. Enter, or the panel's Place button, carries what was picked into the
 //! scene. See [Editor design](/docs/develop/editor#gyms).
@@ -11,11 +11,11 @@ use serde::Deserialize as _;
 use serde_json::Value;
 
 use crate::core::handle::Handle;
-use crate::editor::fly::Fly;
-use crate::editor::preview::Stage;
+use crate::editor::interaction::fly::Fly;
+use crate::editor::views::preview::Stage;
 use crate::inspector::Spawned;
 use crate::math::{Point, Scale, Vector, orientation_from_direction};
-use crate::space::Transform;
+use crate::simulation::space::Transform;
 
 /// The share of the window's width and height left around the gym's panel, on each side.
 const MARGIN: f32 = 0.1;

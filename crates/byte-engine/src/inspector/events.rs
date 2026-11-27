@@ -20,7 +20,7 @@ use serde::{Serialize, Serializer};
 
 use crate::{
 	configuration::{Configuration, ConfigurationEvent},
-	metrics::{Metrics, Sample},
+	core::metrics::{Metrics, Sample},
 };
 
 /// The longest a request may wait for events.

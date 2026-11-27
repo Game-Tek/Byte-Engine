@@ -65,7 +65,7 @@ pub struct RenderFuture<C = ()> {
 impl<C> Unpin for RenderFuture<C> {}
 
 impl<C: 'static> Future for RenderFuture<C> {
-	type Output = crate::time::MediaTime;
+	type Output = crate::simulation::time::MediaTime;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
 		if self.complete {
@@ -598,7 +598,7 @@ mod frame_wait_tests {
 #[cfg(test)]
 mod extent_change_tests {
 	use super::*;
-	use crate::ui::{Watch, geometry::Sizing, transform::Transform};
+	use crate::ui::{Watch, geometry::Sizing, geometry::transform::Transform};
 
 	/// Mounts a fit panel around a label. Each write to `edits` applies one edit to the panel or its label, then the
 	/// component waits for the panel's extent to change and records each extent it sees in the context.

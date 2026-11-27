@@ -1,0 +1,886 @@
+//! The optional visibility features a project builds into its baked shaders.
+//!
+//! The project's `config.json` selects them once, and both BELD and the running application read the same values: BELD
+//! generates shaders without the code of a left-out feature and skips its pipelines, and the application never creates
+//! its pass. Build the set with [`VisibilityFeatures::from_parameters`], then pass it to
+//! [`super::super::VisibilityShaderGenerator::new`], `crate::application::graphics::configure_default_baking`, and
+//! [`super::super::VisibilityPipelineSettings::from_parameters`], which reads the same parameters.
+
+use std::borrow::Cow;
+
+use besl::parser::{ElseBranch, Expressions, Node, Nodes};
+use resource_management::parameters::Parameters;
+use resource_management::shader::program::ProgramTransform;
+
+use crate::rendering::shaders::common_shader_generator::common_shader_module;
+use crate::rendering::debug::debug_views::DEBUG_VIEWS_ENABLED_PARAMETER;
+
+/// The subtree of the parameters the features, and the rest of rendering, are read from.
+pub const RENDER_PARAMETERS: &str = "render";
+/// The blur and upscale pipelines every technique shares, named as `Pipelines::request` takes them.
+pub(crate) const AMBIENT_OCCLUSION_PIPELINES: [&str; 2] = ["ambient-occlusion-blur-x", "ambient-occlusion-upscale"];
+
+/// The trace pipeline, named as `Pipelines::request` takes it. Only contact shadows use it.
+pub(crate) const CONTACT_SHADOW_PIPELINES: [&str; 1] = ["contact-shadows"];
+
+/// The prepass and trace pipelines, named as `Pipelines::request` takes them.
+pub(crate) const CORTAO_PIPELINES: [&str; 2] = ["cortao-prepass", "cortao"];
+
+/// The evaluate pipeline, named as `Pipelines::request` takes it.
+pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
+
+/// The count, offset, and pixel-mapping pipelines, named as `Pipelines::request` takes them. Only the pipelines
+/// material evaluation mode runs them.
+pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
+
+/// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
+/// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
+/// pipeline from [`super::super::ray_tracing::HitShading`].
+pub(crate) const PROBE_GI_PIPELINES: [&str; 6] = [
+	"probe-schedule",
+	"probe-select",
+	"probe-gather",
+	"probe-trace",
+	"probe-update",
+	"probe-resolve",
+];
+
+/// The hit sort's compute pipelines, named as `Pipelines::request` takes them, in recording order.
+pub(crate) const RAY_HIT_PIPELINES: [&str; 2] = ["ray-hit-sort-scan", "ray-hit-sort-scatter"];
+
+/// The trace and temporal pipelines, named as `Pipelines::request` takes them.
+pub(crate) const SSGI_PIPELINES: [&str; 2] = ["ssgi-trace", "ssgi-temporal"];
+
+/// The spreading pipeline, named as `Pipelines::request` takes it.
+pub(crate) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];
+
+/// The surfel GI compute pipelines, named as `Pipelines::request` takes them: the frame-wide grid stages, the trace,
+/// the support check, the estimate update, and the allocation of the hits' spawns, in recording order, then each sink's
+/// resolve, which also accumulates the pixels' history, allocation, and spatial pass. The hit sort comes from `RayHits`, and the shade pass's ray
+/// tracing pipeline from [`super::super::ray_tracing::HitShading`].
+pub(crate) const SURFEL_GI_PIPELINES: [&str; 12] = [
+	"surfel-count",
+	"surfel-scan-groups",
+	"surfel-scan-partials",
+	"surfel-scan-add",
+	"surfel-scatter",
+	"surfel-trace",
+	"surfel-validate",
+	"surfel-integrate",
+	"surfel-allocate-hits",
+	"surfel-resolve",
+	"surfel-allocate",
+	"surfel-spatial",
+];
+
+/// The stems, under `byte_engine/rendering/lightmaps/`, of the shaders only the lightmap bake uses, which a bake without
+/// lightmaps leaves out.
+const LIGHTMAP_BAKE_SHADERS: [&str; 2] = ["lightmap-trace", "lightmap-dilate"];
+
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds GTAO into the project, so
+/// `ambient-occlusion.technique` can select it.
+pub const GTAO_ENABLED_PARAMETER: &str = "gtao.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds CORTAO into the project, so
+/// `ambient-occlusion.technique` can select it.
+pub const CORTAO_ENABLED_PARAMETER: &str = "cortao.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds SSGI into the project, so `gi.technique` can
+/// select it.
+pub const SSGI_ENABLED_PARAMETER: &str = "ssgi.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds surfel GI into the project, so `gi.technique` can
+/// select it.
+pub const SURFEL_GI_ENABLED_PARAMETER: &str = "surfel-gi.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds probe GI into the project, so `gi.technique` can
+/// select it.
+pub const PROBE_GI_ENABLED_PARAMETER: &str = "probe-gi.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds lightmaps into the project: lightmap UVs in mesh
+/// bakes, closest-hit shaders for the lightmap bake, and lightmap reads in material evaluation, so `gi.technique` can
+/// select `baked`.
+pub const BAKED_GI_ENABLED_PARAMETER: &str = "baked-gi.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds contact shadows into the project. Its runtime
+/// value also turns them on and off.
+pub const CONTACT_SHADOWS_ENABLED_PARAMETER: &str = "contact-shadows.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds subsurface scattering into the project: the
+/// diffuse split in material evaluation, its targets, and the pass that spreads the light.
+pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many directional lights cast shadows, from 1
+/// through 4. Above 1, the project builds the code for the suns after the first into the sun visibility shaders.
+pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines` or
+/// `uber`. See [`MaterialEvaluationMode`].
+pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
+
+/// The `MaterialEvaluationMode` enum chooses how the visibility pipeline shades the materials the visibility buffer
+/// recorded. The bake and the runtime must agree on it, so it is part of [`VisibilityFeatures`].
+///
+/// Set it with [`MATERIAL_EVALUATION_PARAMETER`] in `config.json`, then rebake every material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaterialEvaluationMode {
+	/// Each material program bakes its own evaluation shader. Three prepasses list each pipeline's pixels, and each
+	/// pipeline shades its own list.
+	#[default]
+	Pipelines,
+	/// The bake joins every material variant into one shader per phase, which one pass of screen tiles runs without
+	/// prepasses. See [`super::super::VisibilityShaderGenerator::uber_program`].
+	Uber,
+}
+
+impl std::str::FromStr for MaterialEvaluationMode {
+	type Err = String;
+
+	fn from_str(name: &str) -> Result<Self, Self::Err> {
+		match name {
+			"pipelines" => Ok(Self::Pipelines),
+			"uber" => Ok(Self::Uber),
+			_ => Err(format!(
+				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is neither `pipelines` nor `uber`. Set it to one of the two in `config.json`."
+			)),
+		}
+	}
+}
+
+/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`], which only
+/// [`MaterialEvaluationMode::Uber`] uses. They are resources with no asset behind them: the bake assembles each from
+/// every material variant of its kind the store holds.
+pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
+	ASSEMBLED_SHADERS[2],
+	ASSEMBLED_SHADERS[3],
+	ASSEMBLED_SHADERS[4],
+	ASSEMBLED_SHADERS[5],
+];
+
+/// The `UberVariant` struct names one uber material evaluation shader: the phase it shades, and whether it holds the
+/// translucent materials of that phase or the others.
+///
+/// Translucent materials light their surface from its far side too, which costs every pixel a shader shades, so they
+/// get shaders of their own and no other material runs that code. Use it to index the per-shader state of the bake,
+/// the loader, and the renderer with [`Self::index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct UberVariant {
+	/// The transparent phase's shader when set, the opaque phase's otherwise.
+	pub transparent: bool,
+	/// The shader of the phase's translucent materials when set, see
+	/// [`resource_management::formats::bemx::Graph::is_translucent`].
+	pub translucent: bool,
+}
+
+impl UberVariant {
+	/// Every variant, in the order of [`UBER_MATERIAL_SHADERS`] and of [`Self::index`].
+	pub(crate) const ALL: [Self; 4] = [
+		Self::new(false, false),
+		Self::new(true, false),
+		Self::new(false, true),
+		Self::new(true, true),
+	];
+
+	pub(crate) const fn new(transparent: bool, translucent: bool) -> Self {
+		Self {
+			transparent,
+			translucent,
+		}
+	}
+
+	/// Returns the variant whose shader holds the arm `key` of a material of the transparent phase when `transparent`
+	/// is set, of the opaque one otherwise. The key's lowest bit marks a translucent material; see
+	/// [`super::shader_generator::uber_arm_key`].
+	pub(crate) const fn of_arm(key: u32, transparent: bool) -> Self {
+		Self::new(transparent, key & 1 != 0)
+	}
+
+	/// Returns the variant's position in [`Self::ALL`].
+	pub(crate) const fn index(self) -> usize {
+		self.transparent as usize + 2 * self.translucent as usize
+	}
+
+	/// The shader that writes the background: the opaque phase's shader of the materials that are not translucent.
+	/// Material evaluation dispatches it every frame.
+	pub(crate) const BACKGROUND: Self = Self::new(false, false);
+
+	/// Returns the variant's evaluation slot in its phase's material list. A phase lists at most its two shaders, and
+	/// an instance activates the slot of its material's, so a frame without translucent instances skips their shader.
+	pub(crate) const fn evaluation_index(self) -> u32 {
+		self.translucent as u32
+	}
+
+	/// Returns the variant's shader ID.
+	pub(crate) const fn shader(self) -> &'static str {
+		UBER_MATERIAL_SHADERS[self.index()]
+	}
+}
+
+/// The IDs of the coverage shaders, the masked visibility pass's fragment then the masked shadow passes', which every
+/// mode uses. The bake assembles each from every masked material variant the store holds, with one arm per distinct
+/// `opacity` program.
+pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_SHADERS[1]];
+
+/// Every assembled shader: the [`COVERAGE_SHADERS`], which every mode bakes, then the [`UBER_MATERIAL_SHADERS`].
+const ASSEMBLED_SHADERS: [&str; 6] = [
+	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
+	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
+	"byte_engine/rendering/visibility/material-evaluation-opaque.uber",
+	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
+	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
+	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
+];
+
+/// The `VisibilityFeatures` struct records which optional visibility features a project builds into its shaders.
+///
+/// Use it to keep one decision in step across baking and rendering. A left-out feature adds no code to shaders and no
+/// pipelines to the resource store, and the runtime cannot turn it on.
+///
+/// Shaders mark a feature's code with a statement that reads a member named after it, such as
+/// `if (push_constant.ssgi != 0) { ... }`, or for debug views any member starting with `debug_view_`, such as
+/// `if (parameters.debug_view_normals) { ... }`. The shader generators drop those statements for a left-out feature,
+/// so the bindings only they use are left out too.
+/// Code that serves every source of indirect diffuse light, SSGI, surfel GI, probe GI, or lightmaps, reads
+/// `indirect_diffuse` and stays while any of them is built in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VisibilityFeatures {
+	/// Whether GTAO can evaluate the ambient occlusion that reaches material evaluation.
+	pub gtao: bool,
+	/// Whether CORTAO can evaluate the ambient occlusion that reaches material evaluation.
+	pub cortao: bool,
+	/// Whether screen-space global illumination reaches material evaluation.
+	pub ssgi: bool,
+	/// Whether ray-traced surfel global illumination reaches material evaluation, in place of SSGI on a device that
+	/// traces rays.
+	pub surfel_gi: bool,
+	/// Whether ray-traced probe global illumination reaches material evaluation, in place of SSGI on a device that
+	/// traces rays.
+	pub probe_gi: bool,
+	/// Whether lightmaps BELD bakes from levels reach material evaluation, and meshes bake the lightmap UVs they need.
+	pub baked_gi: bool,
+	/// Whether the sun visibility resolve multiplies in the contact-shadow trace.
+	pub contact_shadows: bool,
+	/// Whether subsurface materials spread their diffuse light beneath their surface, through material evaluation's
+	/// subsurface outputs and the subsurface pass after it.
+	pub subsurface: bool,
+	/// How many directional lights cast shadows, from 1 through 4. With one, the sun visibility resolve and the
+	/// contact-shadow trace hold no code for the suns after the first, which keeps the first sun's inputs out of
+	/// registers once its own resolve is done with them. Shadow selection gives no more suns a shadow map.
+	pub shadowed_suns: usize,
+	/// Whether passes can show their debug views; see [`crate::rendering::DebugViews`].
+	pub debug_views: bool,
+	/// How material evaluation runs, which decides what material bakes store.
+	pub material_evaluation: MaterialEvaluationMode,
+}
+
+impl VisibilityFeatures {
+	/// Returns the fingerprint of the shader generators built with these features: the features themselves, the
+	/// generators' code, and whether this is a debug build, which decides how shaders are generated and compiled.
+	///
+	/// [`VisibilityShaderGenerator`](super::super::VisibilityShaderGenerator) and
+	/// [`CommonShaderGenerator`] report it as their
+	/// identity, so the asset manager bakes a shader again when any of the three changes.
+	pub(crate) fn generator_identity(&self) -> u64 {
+		use std::hash::{Hash as _, Hasher as _};
+
+		let mut hasher = utils::hash::FxHasher::with_seed(961961961961961);
+		self.hash(&mut hasher);
+		env!("BYTE_ENGINE_RENDERING_CODE_HASH").hash(&mut hasher);
+		cfg!(debug_assertions).hash(&mut hasher);
+		hasher.finish()
+	}
+}
+
+impl Default for VisibilityFeatures {
+	/// Every rendering feature but the ray-traced GI techniques, and debug views in debug builds only.
+	fn default() -> Self {
+		Self {
+			gtao: true,
+			// GTAO evaluates ambient occlusion unless a project picks CORTAO, so only those projects carry its shaders.
+			cortao: false,
+			ssgi: true,
+			surfel_gi: false,
+			probe_gi: false,
+			baked_gi: false,
+			contact_shadows: true,
+			// Its targets and pass cost every frame, so only projects that draw skin or wax build it in.
+			subsurface: false,
+			// Most scenes have one sun, and code for more costs every pixel of the sun visibility resolve.
+			shadowed_suns: 1,
+			debug_views: cfg!(debug_assertions),
+			material_evaluation: MaterialEvaluationMode::default(),
+		}
+	}
+}
+
+impl VisibilityFeatures {
+	/// Reads the feature set from the `render` subtree of the startup parameters, such as
+	/// `app.parameters().scope("render")`, keeping every feature whose parameter is absent.
+	///
+	/// # Panics
+	///
+	/// Panics when a feature parameter is neither `true` nor `false`, the shadowed sun count is not 1 through 4, or
+	/// the material evaluation mode is neither `pipelines` nor `uber`.
+	pub fn from_parameters(parameters: impl Parameters) -> Self {
+		let defaults = Self::default();
+		let built_in = |name: &str, default: bool| {
+			parameters.get_parameter(name).map_or(default, |parameter| {
+				parameter.as_bool().unwrap_or_else(|| {
+					panic!(
+						"Parameter `{RENDER_PARAMETERS}.{name}` is invalid. The most likely cause is that `{}` is neither `true` nor `false`.",
+						parameter.value()
+					)
+				})
+			})
+		};
+		Self {
+			gtao: built_in(GTAO_ENABLED_PARAMETER, defaults.gtao),
+			cortao: built_in(CORTAO_ENABLED_PARAMETER, defaults.cortao),
+			ssgi: built_in(SSGI_ENABLED_PARAMETER, defaults.ssgi),
+			surfel_gi: built_in(SURFEL_GI_ENABLED_PARAMETER, defaults.surfel_gi),
+			probe_gi: built_in(PROBE_GI_ENABLED_PARAMETER, defaults.probe_gi),
+			baked_gi: built_in(BAKED_GI_ENABLED_PARAMETER, defaults.baked_gi),
+			contact_shadows: built_in(CONTACT_SHADOWS_ENABLED_PARAMETER, defaults.contact_shadows),
+			subsurface: built_in(SUBSURFACE_ENABLED_PARAMETER, defaults.subsurface),
+			shadowed_suns: parameters
+				.get_parameter(DIRECTIONAL_LIGHTS_MAX_PARAMETER)
+				.map_or(defaults.shadowed_suns, |parameter| {
+					parameter
+						.parse::<usize>()
+						.ok()
+						.filter(|suns| (1..=super::super::layout::MAX_DIRECTIONAL_SHADOW_COUNT).contains(suns))
+						.unwrap_or_else(|| {
+							panic!(
+								"Parameter `{RENDER_PARAMETERS}.{DIRECTIONAL_LIGHTS_MAX_PARAMETER}` is invalid. The most likely cause is that `{}` is not a whole number from 1 through {}. Set it to how many directional lights cast shadows.",
+								parameter.value(),
+								super::super::layout::MAX_DIRECTIONAL_SHADOW_COUNT
+							)
+						})
+				}),
+			debug_views: built_in(DEBUG_VIEWS_ENABLED_PARAMETER, defaults.debug_views),
+			material_evaluation: parameters
+				.get_parameter(MATERIAL_EVALUATION_PARAMETER)
+				.map_or(defaults.material_evaluation, |parameter| {
+					parameter.value().parse().unwrap_or_else(|error: String| panic!("{error}"))
+				}),
+		}
+	}
+
+	/// Returns whether a built-in technique traces rays, so materials need closest-hit shaders and the device needs ray
+	/// tracing.
+	pub fn traces_rays(&self) -> bool {
+		self.surfel_gi || self.probe_gi
+	}
+
+	/// Returns whether materials need closest-hit shaders: a built-in technique traces rays at runtime, or the lightmap
+	/// bake traces them in BELD.
+	pub fn generates_hit_shaders(&self) -> bool {
+		self.traces_rays() || self.baked_gi
+	}
+
+	/// Returns each feature's shader member name, or a prefix of member names when it ends in `_`, the directory under
+	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
+	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
+	/// its own.
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 18] {
+		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
+		[
+			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
+			("cortao", "visibility/", &CORTAO_PIPELINES, self.cortao),
+			// Material evaluation reads ambient occlusion from the same images whichever technique wrote them, and the
+			// techniques share their denoise.
+			(
+				"ambient_occlusion",
+				"visibility/",
+				&AMBIENT_OCCLUSION_PIPELINES,
+				self.gtao || self.cortao,
+			),
+			("ssgi", "visibility/", &SSGI_PIPELINES, self.ssgi),
+			// Only SSGI rays read the diffuse light opaque surfaces leave, so its writes and image go with SSGI.
+			("diffuse_radiance_map", "visibility/", &[], self.ssgi),
+			("surfel_gi", "visibility/", &SURFEL_GI_PIPELINES, self.surfel_gi),
+			("surfel_gi", "visibility/", &SURFEL_SHADING_SHADERS, self.surfel_gi),
+			("probe_gi", "visibility/", &PROBE_GI_PIPELINES, self.probe_gi),
+			("probe_gi", "visibility/", &PROBE_SHADING_SHADERS, self.probe_gi),
+			// Every ray tracing pipeline, the lightmap bake's included, runs the default closest hit for the materials whose
+			// own hit group it lacks, and both runtime techniques sort their hits with the same pipelines.
+			(
+				"traces_rays",
+				"visibility/",
+				&DEFAULT_HIT_SHADERS,
+				self.generates_hit_shaders(),
+			),
+			("traces_rays", "visibility/", &RAY_HIT_PIPELINES, self.traces_rays()),
+			// Material evaluation reads indirect diffuse light from the same images whichever source wrote them.
+			(
+				"indirect_diffuse",
+				"visibility/",
+				&[],
+				self.ssgi || self.surfel_gi || self.probe_gi || self.baked_gi,
+			),
+			// Material evaluation samples `lightmaps` only in its lightmap branch, and BELD bakes them with the lightmap
+			// shaders.
+			("lightmaps", "lightmaps/", &LIGHTMAP_BAKE_SHADERS, self.baked_gi),
+			(
+				"contact_shadows",
+				"visibility/",
+				&CONTACT_SHADOW_PIPELINES,
+				self.contact_shadows,
+			),
+			// Material evaluation's subsurface outputs and images all start with this prefix.
+			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
+			// The sun visibility resolve and the contact-shadow trace resolve the suns after the first in blocks that read
+			// this member.
+			("later_suns", "visibility/", &[], self.shadowed_suns > 1),
+			("debug_view_", "debug-view/", &DEBUG_VIEW_PIPELINES, self.debug_views),
+			// Only per-material evaluation shaders read the pixel lists the prepasses write.
+			(
+				"pixel_mapping",
+				"visibility/",
+				&MATERIAL_PREPASS_PIPELINES,
+				self.material_evaluation == MaterialEvaluationMode::Pipelines,
+			),
+		]
+	}
+
+	/// Returns whether the engine asset `id` is only used by a left-out feature, so a bake can skip it.
+	pub fn excludes(&self, id: &str) -> bool {
+		// Each pipeline and its shader share a stem, such as `ssgi-trace.pipeline` and `ssgi-trace.besl`.
+		let Some((path, extension)) = id
+			.strip_prefix("byte_engine/rendering/")
+			.and_then(|file| file.rsplit_once('.'))
+		else {
+			return false;
+		};
+		matches!(extension, "pipeline" | "besl")
+			&& self.table().iter().any(|(_, directory, pipelines, built_in)| {
+				!built_in && path.strip_prefix(directory).is_some_and(|stem| pipelines.contains(&stem))
+			})
+	}
+
+	/// Returns the IDs of the resources a bake assembles from every material variant the store holds, which it must
+	/// bake after every material, and every time, because a freshness check cannot see the set of materials change.
+	pub fn assembled_resources(&self) -> &'static [&'static str] {
+		match self.material_evaluation {
+			MaterialEvaluationMode::Pipelines => &ASSEMBLED_SHADERS[..COVERAGE_SHADERS.len()],
+			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS,
+		}
+	}
+
+	/// Removes the code of every left-out feature from `statements`, so a shader carries none of it.
+	pub(crate) fn remove_left_out_code(&self, statements: &mut Vec<Node<'_>>) {
+		for (member, _, _, built_in) in self.table() {
+			if !built_in {
+				remove_statements_reading(statements, member);
+			}
+		}
+	}
+}
+
+/// The engine assets only debug views use: the pass that tiles the shown views into the output.
+const DEBUG_VIEW_PIPELINES: [&str; 1] = ["present"];
+
+/// The `CommonShaderGenerator` struct prepares standalone shaders, such as the engine's render passes, for baking.
+///
+/// Install it on the standalone BESL handler. It gives every shader the common helper module and removes the code of
+/// the visibility features the project leaves out; see [`VisibilityFeatures`]. It parses the common module once when it
+/// is created, so repeated shader builds only clone the owned syntax tree.
+#[derive(Clone)]
+pub struct CommonShaderGenerator {
+	module: [besl::parser::Node<'static>; 2],
+	features: VisibilityFeatures,
+}
+
+impl CommonShaderGenerator {
+	/// Creates the generator for a project whose `render` parameters, such as `app.parameters().scope("render")`,
+	/// select the features it builds in; see [`VisibilityFeatures::from_parameters`].
+	///
+	/// Next, install it with [`AssetManager::set_program_transform`](resource_management::asset::manager::AssetManager::set_program_transform).
+	pub fn new(parameters: impl Parameters) -> Self {
+		Self::with_features(VisibilityFeatures::from_parameters(parameters))
+	}
+
+	/// Creates the generator for a project that builds in `features`.
+	pub fn with_features(features: VisibilityFeatures) -> Self {
+		Self {
+			module: common_shader_module(),
+			features,
+		}
+	}
+}
+
+impl ProgramTransform for CommonShaderGenerator {
+	fn identity(&self) -> u64 {
+		self.features.generator_identity()
+	}
+
+	fn transform<'a>(&self, mut root: besl::parser::Node<'a>) -> besl::parser::Node<'a> {
+		// A feature's code sits in `main`; helpers it alone calls drop out because backends emit only what `main` reaches.
+		if let Some(besl::parser::Nodes::Function { statements, .. }) = root.get_mut("main").map(|main| main.node_mut()) {
+			self.features.remove_left_out_code(statements);
+		}
+		root.add(self.module.to_vec());
+
+		root
+	}
+}
+
+/// Removes every statement, at any depth, that reads the member `name`, or any member starting with `name` when it ends
+/// in `_`: a conditional whose condition reads it, with its whole block, and any other statement that reads it, such as
+/// a `let` or a `write`.
+///
+/// A removed `let` takes the statements after it that read its local with it, so a feature's code may keep a value
+/// in a local, as in `let slot: u32 = parameters.debug_view_first_slot; if (parameters.debug_view_normals) { ... }`.
+///
+/// A conditional or loop that does not read it keeps its block, minus the statements inside that do. Backends emit
+/// only what `main` reaches, so this also drops the bindings and helpers only the removed statements used.
+pub(crate) fn remove_statements_reading<'a>(statements: &mut Vec<Node<'a>>, name: &'a str) {
+	remove_statements_reading_any(statements, &mut vec![Cow::Borrowed(name)]);
+}
+
+/// Removes the statements that read any of `names`, adding the local of each removed `let` to `names` for the
+/// statements after it. A nested block's removed locals go out of scope when the block ends.
+fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut Vec<Cow<'a, str>>) {
+	let reads_any = |node: &mut Node<'a>, names: &[Cow<'a, str>]| {
+		let mut reads = false;
+		walk_expressions(node, &mut |expression| {
+			// A name ending in `_` is a prefix, which a feature uses to mark code that reads any of several members.
+			reads |= matches!(expression, Expressions::Member { name } if names.iter().any(|read| read == name || (read.ends_with('_') && name.starts_with(read.as_ref()))));
+		});
+		reads
+	};
+	// Runs `remove` on a nested block, then forgets the locals the block declared.
+	let in_scope = |names: &mut Vec<Cow<'a, str>>, statements: &mut Vec<Node<'a>>| {
+		let outer = names.len();
+		remove_statements_reading_any(statements, names);
+		names.truncate(outer);
+	};
+
+	statements.retain_mut(|statement| match statement.node_mut() {
+		Nodes::Conditional {
+			condition,
+			statements,
+			else_branch,
+		} => {
+			if reads_any(condition, names) {
+				return false;
+			}
+			in_scope(names, statements);
+			*else_branch = match else_branch.take() {
+				Some(ElseBranch::Block(mut statements)) => {
+					in_scope(names, &mut statements);
+					Some(ElseBranch::Block(statements))
+				}
+				Some(ElseBranch::If(conditional)) => {
+					// An `else if` is one conditional: dropping it drops the whole link, as a block would be.
+					let mut link = vec![*conditional];
+					in_scope(names, &mut link);
+					link.pop().map(|conditional| ElseBranch::If(Box::new(conditional)))
+				}
+				None => None,
+			};
+			true
+		}
+		Nodes::ForLoop { statements, .. } => {
+			in_scope(names, statements);
+			true
+		}
+		Nodes::Match { arms, .. } => {
+			for arm in arms {
+				in_scope(names, &mut arm.statements);
+			}
+			true
+		}
+		_ => {
+			if !reads_any(statement, names) {
+				return true;
+			}
+			// The statements after this one can't read a local it declared.
+			walk_expressions(statement, &mut |expression| {
+				if let Expressions::VariableDeclaration { name, .. } = expression {
+					names.push(name.clone());
+				}
+			});
+			false
+		}
+	});
+}
+
+/// Visits every expression under a function body, parents before children.
+fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Expressions<'a>)) {
+	match node.node_mut() {
+		Nodes::Function { statements, .. } => statements.iter_mut().for_each(|statement| walk_expressions(statement, visit)),
+		Nodes::Conditional {
+			condition,
+			statements,
+			else_branch,
+		} => {
+			walk_expressions(condition, visit);
+			statements
+				.iter_mut()
+				.chain(else_branch.as_mut().map_or(&mut [][..], ElseBranch::statements_mut))
+				.for_each(|statement| walk_expressions(statement, visit));
+		}
+		Nodes::Match { scrutinee, arms } => {
+			walk_expressions(scrutinee, visit);
+			arms.iter_mut()
+				.flat_map(|arm| &mut arm.statements)
+				.for_each(|statement| walk_expressions(statement, visit));
+		}
+		Nodes::ForLoop {
+			initializer,
+			condition,
+			update,
+			statements,
+		} => {
+			walk_expressions(initializer, visit);
+			walk_expressions(condition, visit);
+			walk_expressions(update, visit);
+			statements.iter_mut().for_each(|statement| walk_expressions(statement, visit));
+		}
+		Nodes::Expression(expression) => {
+			visit(expression);
+			match expression {
+				Expressions::Call { parameters, .. } | Expressions::Expression(parameters) => {
+					parameters.iter_mut().for_each(|parameter| walk_expressions(parameter, visit));
+				}
+				Expressions::RecordLiteral { fields } => {
+					fields.iter_mut().for_each(|field| walk_expressions(&mut field.value, visit))
+				}
+				Expressions::Accessor { left, right } | Expressions::Operator { left, right, .. } => {
+					walk_expressions(left, visit);
+					walk_expressions(right, visit);
+				}
+				Expressions::Unary { operand, .. } => walk_expressions(operand, visit),
+				Expressions::Return { value: Some(value) } | Expressions::Yield { value } => walk_expressions(value, visit),
+				Expressions::Macro { body, .. } => walk_expressions(body, visit),
+				Expressions::Return { value: None }
+				| Expressions::Member { .. }
+				| Expressions::Literal { .. }
+				| Expressions::VariableDeclaration { .. }
+				| Expressions::Continue
+				| Expressions::Break
+				| Expressions::Discard => {}
+			}
+		}
+		_ => {}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use resource_management::parameters::Parameter;
+
+	use super::*;
+
+	#[test]
+	fn each_parameter_leaves_out_its_feature_and_its_assets() {
+		let cases = [
+			(GTAO_ENABLED_PARAMETER, "gtao"),
+			(SSGI_ENABLED_PARAMETER, "ssgi-temporal"),
+			(SURFEL_GI_ENABLED_PARAMETER, "surfel-resolve"),
+			(CONTACT_SHADOWS_ENABLED_PARAMETER, "contact-shadows"),
+		];
+		for (parameter, pipeline) in cases {
+			// The first value of a name wins, so the case's own parameter turns its feature off, and surfel GI, which
+			// is off by default, is on for the others.
+			let features = VisibilityFeatures::from_parameters(
+				&[
+					Parameter::new(parameter, "false"),
+					Parameter::new(SURFEL_GI_ENABLED_PARAMETER, "true"),
+				][..],
+			);
+
+			for extension in ["pipeline", "besl"] {
+				assert!(
+					features.excludes(&format!("byte_engine/rendering/visibility/{pipeline}.{extension}")),
+					"parameter: {parameter}"
+				);
+			}
+			// Each feature leaves the others' assets alone.
+			let excluded = cases
+				.iter()
+				.filter(|(_, pipeline)| features.excludes(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline")));
+			assert_eq!(excluded.count(), 1, "parameter: {parameter}");
+		}
+	}
+
+	/// Verifies CORTAO is left out unless a project asks for it, and that the denoise both ambient occlusion techniques
+	/// share stays while either is built in.
+	#[test]
+	fn ambient_occlusion_techniques_share_the_denoise_only_one_of_them_needs() {
+		let asset = |stem: &str| format!("byte_engine/rendering/visibility/{stem}.pipeline");
+		let features = |gtao: &str, cortao: &str| {
+			VisibilityFeatures::from_parameters(
+				&[
+					Parameter::new(GTAO_ENABLED_PARAMETER, gtao),
+					Parameter::new(CORTAO_ENABLED_PARAMETER, cortao),
+				][..],
+			)
+		};
+
+		let defaults = VisibilityFeatures::default();
+		assert!(defaults.excludes(&asset("cortao")) && defaults.excludes(&asset("cortao-prepass")));
+		assert!(!defaults.excludes(&asset("gtao")) && !defaults.excludes(&asset("ambient-occlusion-upscale")));
+
+		let only_cortao = features("false", "true");
+		assert!(only_cortao.excludes(&asset("gtao")));
+		assert!(!only_cortao.excludes(&asset("cortao")) && !only_cortao.excludes(&asset("ambient-occlusion-blur-x")));
+
+		let neither = features("false", "false");
+		for stem in [
+			"gtao",
+			"cortao",
+			"cortao-prepass",
+			"ambient-occlusion-blur-x",
+			"ambient-occlusion-upscale",
+		] {
+			assert!(neither.excludes(&asset(stem)), "{stem}");
+		}
+	}
+
+	#[test]
+	fn ray_traced_gi_parameters_leave_out_every_asset_of_their_technique() {
+		// The compute passes have pipeline assets, and the shade pass's ray tracing shaders have only their shaders.
+		for (parameter, prefix, pipeline) in [
+			(SURFEL_GI_ENABLED_PARAMETER, "surfel-", "surfel-count.pipeline"),
+			(PROBE_GI_ENABLED_PARAMETER, "probe-", "probe-update.pipeline"),
+		] {
+			let left_out = VisibilityFeatures::from_parameters(&[Parameter::new(parameter, "false")][..]);
+			let built_in = VisibilityFeatures::from_parameters(&[Parameter::new(parameter, "true")][..]);
+			let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rendering/visibility");
+			let assets: Vec<String> = std::fs::read_dir(directory)
+				.expect("the visibility assets")
+				.map(|entry| {
+					entry
+						.expect("a visibility asset")
+						.file_name()
+						.into_string()
+						.expect("a UTF-8 file name")
+				})
+				.filter(|name| name.starts_with(prefix) && (name.ends_with(".besl") || name.ends_with(".pipeline")))
+				.collect();
+
+			assert!(assets.iter().any(|asset| asset == pipeline), "{assets:?}");
+			assert!(
+				assets.iter().any(|asset| *asset == format!("{prefix}shade.besl")),
+				"{assets:?}"
+			);
+			for asset in &assets {
+				let id = format!("byte_engine/rendering/visibility/{asset}");
+				assert!(left_out.excludes(&id), "a bake without {parameter} should leave out {asset}");
+				assert!(!built_in.excludes(&id), "a bake with {parameter} should keep {asset}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_default_hit_stays_while_either_technique_traces_rays() {
+		let default_hit = "byte_engine/rendering/visibility/default-hit.besl";
+		let features = |surfel_gi, probe_gi| VisibilityFeatures {
+			surfel_gi,
+			probe_gi,
+			..VisibilityFeatures::default()
+		};
+
+		assert!(features(false, false).excludes(default_hit));
+		assert!(!features(true, false).excludes(default_hit));
+		assert!(!features(false, true).excludes(default_hit));
+		// Each technique keeps only its own shade pass.
+		assert!(features(false, true).excludes("byte_engine/rendering/visibility/surfel-shade.besl"));
+		assert!(features(true, false).excludes("byte_engine/rendering/visibility/probe-shade.besl"));
+	}
+
+	#[test]
+	fn debug_views_parameter_leaves_out_the_present_pass() {
+		let left_out = VisibilityFeatures::from_parameters(&[Parameter::new(DEBUG_VIEWS_ENABLED_PARAMETER, "false")][..]);
+		let built_in = VisibilityFeatures::from_parameters(&[Parameter::new(DEBUG_VIEWS_ENABLED_PARAMETER, "true")][..]);
+
+		assert!(!left_out.debug_views);
+		assert!(built_in.debug_views);
+		for extension in ["pipeline", "besl"] {
+			let id = format!("byte_engine/rendering/debug-view/present.{extension}");
+			assert!(left_out.excludes(&id));
+			assert!(!built_in.excludes(&id));
+		}
+		assert!(!left_out.excludes("byte_engine/rendering/visibility/gtao.pipeline"));
+	}
+
+	/// Verifies missing parameters keep the default features, which leave out surfel GI and subsurface scattering and
+	/// shadow one sun, and that each parameter builds its feature in. Surfel GI takes the place of SSGI only at runtime,
+	/// so building it in leaves SSGI and its assets in.
+	#[test]
+	fn parameters_build_in_what_the_defaults_leave_out() {
+		let defaults = VisibilityFeatures::from_parameters(&[][..] as &[Parameter]);
+		assert_eq!(defaults, VisibilityFeatures::default());
+		assert_eq!(
+			(defaults.surfel_gi, defaults.subsurface, defaults.shadowed_suns),
+			(false, false, 1)
+		);
+		assert!(!defaults.excludes("byte_engine/rendering/visibility/gtao.pipeline"));
+		assert!(defaults.excludes("byte_engine/rendering/visibility/subsurface.pipeline"));
+
+		let built_in = VisibilityFeatures::from_parameters(
+			&[
+				Parameter::new(SURFEL_GI_ENABLED_PARAMETER, "true"),
+				Parameter::new(SUBSURFACE_ENABLED_PARAMETER, "true"),
+				Parameter::new(DIRECTIONAL_LIGHTS_MAX_PARAMETER, "3"),
+			][..],
+		);
+		assert!(built_in.surfel_gi && built_in.ssgi && built_in.subsurface);
+		assert_eq!(built_in.shadowed_suns, 3);
+		for asset in ["ssgi-trace.pipeline", "subsurface.pipeline", "subsurface.besl"] {
+			assert!(
+				!built_in.excludes(&format!("byte_engine/rendering/visibility/{asset}")),
+				"{asset}"
+			);
+		}
+	}
+
+	#[test]
+	fn shared_assets_stay_when_every_feature_is_left_out() {
+		let features = VisibilityFeatures {
+			gtao: false,
+			cortao: false,
+			ssgi: false,
+			surfel_gi: false,
+			probe_gi: false,
+			baked_gi: false,
+			contact_shadows: false,
+			subsurface: false,
+			shadowed_suns: 1,
+			debug_views: false,
+			material_evaluation: MaterialEvaluationMode::Pipelines,
+		};
+
+		// The depth pyramid and the sun visibility resolve also serve passes that always run.
+		for asset in ["depth-pyramid.besl", "sun-visibility.pipeline", "sun-visibility.besl"] {
+			assert!(
+				!features.excludes(&format!("byte_engine/rendering/visibility/{asset}")),
+				"asset: {asset}"
+			);
+		}
+	}
+
+	#[test]
+	fn material_evaluation_mode_keeps_its_own_assets() {
+		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
+		let (pipelines, uber) = (mode("pipelines"), mode("uber"));
+
+		assert_eq!(pipelines.material_evaluation, MaterialEvaluationMode::Pipelines);
+		assert_eq!(uber.material_evaluation, MaterialEvaluationMode::Uber);
+		for asset in ["pixel-mapping.pipeline", "material-count.besl", "material-offset.pipeline"] {
+			let id = format!("byte_engine/rendering/visibility/{asset}");
+			assert!(!pipelines.excludes(&id), "asset: {asset}");
+			assert!(uber.excludes(&id), "asset: {asset}");
+		}
+		assert_eq!(pipelines.assembled_resources(), COVERAGE_SHADERS);
+		assert_eq!(
+			uber.assembled_resources(),
+			[&COVERAGE_SHADERS[..], &UBER_MATERIAL_SHADERS[..]].concat()
+		);
+	}
+
+	#[test]
+	#[should_panic(expected = "neither `pipelines` nor `uber`")]
+	fn material_evaluation_mode_rejects_other_names() {
+		VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, "ubershader")][..]);
+	}
+
+	#[test]
+	#[should_panic(expected = "lights.directional.max")]
+	fn directional_lights_max_rejects_a_count_no_shader_holds() {
+		VisibilityFeatures::from_parameters(&[Parameter::new(DIRECTIONAL_LIGHTS_MAX_PARAMETER, "5")][..]);
+	}
+}

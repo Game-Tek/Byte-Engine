@@ -12,14 +12,14 @@ use resource_management::{
 	resource::{ReadTargetsMut, resource_manager::ResourceManager},
 	resources::{
 		audio::Audio,
-		audio_graph::{AudioGraph as BakedAudioGraph, AudioGraphNode},
+		audio::audio_graph::{AudioGraph as BakedAudioGraph, AudioGraphNode},
 	},
 };
 
 use super::*;
 use crate::{
 	audio::graph::{AudioGraph, CompiledAudioGraph, PreparedAudioGraphRenderPlan},
-	core::{EntityHandle, async_runtime, handle::Handle},
+	core::{EntityHandle, execution::async_runtime, handle::Handle},
 };
 
 #[derive(Debug)]

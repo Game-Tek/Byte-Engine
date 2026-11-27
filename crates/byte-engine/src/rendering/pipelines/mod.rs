@@ -6,6 +6,8 @@
 
 pub mod simple;
 pub mod visibility;
+pub(super) mod pipeline_compilation;
+pub mod pipeline_manager;
 
 pub use simple::SimplePipelineManager;
 pub use visibility::VisibilityPipelineManager;

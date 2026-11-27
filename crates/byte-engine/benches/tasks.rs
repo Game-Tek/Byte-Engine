@@ -8,11 +8,11 @@
 use byte_engine::{
 	MediaTime,
 	core::{
-		channel::{Channel as _, DefaultChannel},
-		message_bus::MessageScope,
+		messaging::channel::{Channel as _, DefaultChannel},
+		messaging::message_bus::MessageScope,
 	},
 	gameplay::Runtime,
-	time::Time,
+	simulation::time::Time,
 };
 use divan::{Bencher, counter::ItemsCount};
 

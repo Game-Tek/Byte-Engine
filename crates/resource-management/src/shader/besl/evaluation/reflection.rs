@@ -236,7 +236,7 @@ impl ProgramEvaluation {
 	}
 
 	/// Returns the descriptor set layouts the program declares. Next, persist them with
-	/// [`crate::resources::material::SetInterface`].
+	/// [`crate::resources::shading::material::SetInterface`].
 	pub fn into_sets(self) -> Vec<SetUsage> {
 		self.sets
 	}
@@ -246,7 +246,7 @@ impl ProgramEvaluation {
 	}
 
 	/// Returns the payload the program passes through ray tracing: the one a closest-hit `main` takes, or the one its
-	/// `invoke` calls pass. Next, persist it in [`crate::resources::material::ShaderInterface`].
+	/// `invoke` calls pass. Next, persist it in [`crate::resources::shading::material::ShaderInterface`].
 	pub fn ray_payload(&self) -> Option<&RayPayload> {
 		self.ray_payload.as_ref()
 	}

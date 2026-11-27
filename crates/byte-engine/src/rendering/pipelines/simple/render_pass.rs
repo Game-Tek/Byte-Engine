@@ -1,12 +1,12 @@
 //! The simple render model provides a simplified rendering model for Byte-Engine applications. Useful for debugging and prototyping.
 
 use ghi::{
-	command_buffer::{
+	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
 	context::Context as _,
-	frame::Frame as _,
+	submission::frame::Frame as _,
 };
 use utils::RGBA;
 
@@ -19,7 +19,7 @@ use crate::{
 			resource_manager::{SIMPLE_INDEX_CAPACITY, SIMPLE_VERTEX_CAPACITY},
 		},
 		render_pass::RenderPassFunction,
-		set_layout::ENGINE_MODULES,
+		shaders::set_layout::ENGINE_MODULES,
 	},
 };
 

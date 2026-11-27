@@ -610,7 +610,7 @@ impl Size for DataTypes {
 /// The `HostAccess` enum declares how the CPU accesses a buffer, so the backend can place its memory without the
 /// application knowing the GPU's memory architecture.
 ///
-/// Pass it to [`crate::buffer::Builder::host_access`]. Next, choose the buffer's [`Copies`].
+/// Pass it to [`crate::resources::buffer::Builder::host_access`]. Next, choose the buffer's [`Copies`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum HostAccess {
 	/// Only GPU commands read and write the buffer.
@@ -618,11 +618,11 @@ pub enum HostAccess {
 	None,
 	/// The CPU writes the buffer and never reads it back. Its memory may be write-combined or across the bus on the
 	/// GPU, where CPU reads are orders of magnitude slower than writes. With [`Copies::PerFrame`], map each frame's copy
-	/// with [`crate::frame::Frame::map`]; with one copy, use [`crate::context::Context::map_unsynchronized`].
+	/// with [`crate::submission::frame::Frame::map`]; with one copy, use [`crate::context::Context::map_unsynchronized`].
 	Write,
 	/// The CPU reads the buffer, either what GPU commands wrote or what the CPU wrote itself, such as a decoder that
 	/// copies from its own output. Its memory is cached for the CPU. With [`Copies::PerFrame`], read a completed
-	/// frame's copy with [`crate::frame::Frame::read`]; with one copy, use
+	/// frame's copy with [`crate::submission::frame::Frame::read`]; with one copy, use
 	/// [`crate::context::Context::map_unsynchronized`].
 	Read,
 }
@@ -630,8 +630,8 @@ pub enum HostAccess {
 /// The `Copies` enum declares how many copies of a buffer or image exist, so frames in flight never share data the
 /// CPU or a later frame rewrites.
 ///
-/// Copy `i` belongs to the frames whose sequence index is `i`. Pass it to [`crate::buffer::Builder::copies`] or
-/// [`crate::image::Builder::copies`].
+/// Copy `i` belongs to the frames whose sequence index is `i`. Pass it to [`crate::resources::buffer::Builder::copies`] or
+/// [`crate::resources::image::Builder::copies`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Copies {
 	/// One copy that every frame uses.

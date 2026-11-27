@@ -12,16 +12,16 @@
 use ghi::implementation::{Context as BackendContext, Device as BackendDevice, Instance};
 use ghi::{
 	BufferDescriptor, BufferStridedRange, DataTypes, Formats, HostAccess, Layouts, QueueHandle, ShaderTypes, Uses,
-	command_buffer::{
+	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
 		BoundRayTracingPipelineMode as _, CommandBufferRecording, CommonCommandBufferMode as _,
 		RasterizationRenderPassMode as _,
 	},
-	frame::Frame as _,
-	pipelines::{self, PushConstantRange, ShaderParameter, VertexElement, raster::AttachmentDescriptor},
-	queue::{FrameRequest, Queue as _, QueueExecution as _},
-	rt,
-	shader::{CompiledShaderSource, ShaderSource},
+	submission::frame::Frame as _,
+	resources::pipelines::{self, PushConstantRange, ShaderParameter, VertexElement, raster::AttachmentDescriptor},
+	submission::queue::{FrameRequest, Queue as _, QueueExecution as _},
+	resources::rt,
+	resources::shader::{CompiledShaderSource, ShaderSource},
 	*,
 };
 use utils::{Extent, RGBA};

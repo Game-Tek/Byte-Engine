@@ -1,8 +1,8 @@
 use resource_management::{
 	Reference,
 	resources::{
-		animation::{Animation, NodeTrack, RotationCurve, TranslationCurve},
-		skeleton::{LocalTransform, Skeleton},
+		geometry::animation::{Animation, NodeTrack, RotationCurve, TranslationCurve},
+		geometry::skeleton::{LocalTransform, Skeleton},
 	},
 };
 
@@ -203,7 +203,7 @@ fn players_advanced_together_match_each_player_advanced_alone() {
 	let mut alone: Vec<_> = (0..count)
 		.map(|_| pool.create_player(&graph, Some(RootMotionSettings::full("root"))))
 		.collect();
-	let mut alley = crate::core::alley::Alley::with_parallelism(4);
+	let mut alley = crate::core::execution::alley::Alley::with_parallelism(4);
 
 	for (frame, delta) in [0, 16, 16, 33, 8, 16, 50, 16, 16, 16].into_iter().enumerate() {
 		let delta = MediaTime::from_millis(delta);

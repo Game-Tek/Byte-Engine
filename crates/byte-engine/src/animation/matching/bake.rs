@@ -3,7 +3,7 @@
 use resource_management::{
 	AssetHandler, BakeContext, ProcessedAsset, ResourceId,
 	asset::handler::LoadErrors,
-	resources::animation::{Animation, AnimationModel},
+	resources::geometry::animation::{Animation, AnimationModel},
 };
 
 use super::{bead::MotionBead, features::build_database};
@@ -12,7 +12,7 @@ use super::{bead::MotionBead, features::build_database};
 /// matched animation states search.
 ///
 /// Baking a database bakes every clip it names, samples them, and stores one
-/// [`MotionDatabase`](resource_management::resources::motion_database::MotionDatabase) under the file's ID. Register it
+/// [`MotionDatabase`](resource_management::resources::geometry::motion_database::MotionDatabase) under the file's ID. Register it
 /// with [`AssetManager::add_asset_handler`](resource_management::asset::manager::AssetManager::add_asset_handler);
 /// next, build a matched state that names the file with
 /// [`AnimationGraphStateBuilder::matched`](crate::animation::graph::AnimationGraphStateBuilder::matched).
@@ -102,7 +102,7 @@ mod tests {
 	use resource_management::{
 		asset::{handler::implementations::FBXAssetHandler, manager::AssetManager, storage_backend::FileStorageBackend},
 		resource::{resource_manager::ResourceManager, storage_backend::MemoryStorageBackend},
-		resources::motion_database::MotionDatabase,
+		resources::geometry::motion_database::MotionDatabase,
 	};
 
 	use super::MotionDatabaseAssetHandler;

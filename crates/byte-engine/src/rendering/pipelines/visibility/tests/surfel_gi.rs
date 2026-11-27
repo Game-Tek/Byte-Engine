@@ -15,7 +15,7 @@ use super::{
 	SSGI_WALL_NORMAL, TILE_WORKGROUP_SIZE, TILE_WORKGROUP_WIDTH, asset_program, read_u32, run_workgroup,
 	run_workgroup_containing, screen_view_buffer, ssgi_projection, ssgi_ray_at,
 };
-use crate::rendering::shader_vm_test::{
+use crate::rendering::shaders::shader_vm_test::{
 	IDENTITY_MATRIX, assert_rgba_close, asset_source, column_major, compile, empty_image, rgba, with_engine_modules,
 };
 
@@ -69,7 +69,7 @@ const UP: [f32; 3] = [0.0, 1.0, 0.0];
 /// testing the taps against the pixel's geometric normal `geometric`.
 fn reconstruct_covered_face(geometric: [f32; 3], stored: [f32; 4]) -> [f32; 4] {
 	let builtins = besl::Builtins::new();
-	use super::super::shader_generator::{
+	use super::super::materials::shader_generator::{
 		INDIRECT_DIFFUSE_SOURCE_POSITION_SOURCE, SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE, SSGI_STORED_NORMAL_SOURCE,
 		SSGI_SURFACE_WEIGHT_SOURCE, WEIGH_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE,
 	};
@@ -109,7 +109,7 @@ fn reconstruct_covered_face(geometric: [f32; 3], stored: [f32; 4]) -> [f32; 4] {
 	descriptors.bind_texture("indirect_diffuse_normals", &mut normals);
 	descriptors.bind_texture("indirect_diffuse_history", &mut history);
 	descriptors.bind_buffer("results", &mut result);
-	crate::rendering::shader_vm_test::run_at(&program, &mut descriptors, [0, 0]);
+	crate::rendering::shaders::shader_vm_test::run_at(&program, &mut descriptors, [0, 0]);
 	result.read_as::<[f32; 4]>("light").expect("reconstructed light")
 }
 

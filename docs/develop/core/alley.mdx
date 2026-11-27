@@ -8,8 +8,8 @@ Read this note before you change the alley, the engine's parallel executor. Its
 behavior is specified in [Alley and lanes](/docs/reference/alley). This note
 explains how the alley is built and why, states the rules a change must keep,
 and names the tests and benchmarks that guard them. The code lives in
-`crates/byte-engine/src/core/alley.rs` and
-`crates/byte-engine/src/core/threadpool.rs`.
+`crates/byte-engine/src/core/execution/alley.rs` and
+`crates/byte-engine/src/core/execution/threadpool.rs`.
 
 The execution model follows Ryan Fleury's
 [Multi-Core By Default](https://www.dgtlgrove.com/p/multi-core-by-default).

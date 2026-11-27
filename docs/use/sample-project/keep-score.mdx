@@ -178,15 +178,15 @@ use byte_engine::{
 		graphics::{self, GraphicsApplication},
 		parameters::Parameters as _,
 	},
-	constants::{forward, right, up},
-	core::{Creator as _, channel::Channel as _, factory::Handle, listener::Listener as _, message::DeleteMessage},
-	space::transform::{Transform, TransformationUpdate},
+	configuration::constants::{forward, right, up},
+	core::{Creator as _, messaging::channel::Channel as _, factory::Handle, messaging::listener::Listener as _, messaging::message::DeleteMessage},
+	simulation::space::transform::{Transform, TransformationUpdate},
 	input::{Action, ActionBindingDescription, ActionEvent, Axis3, Extract, Function, Types, ValueMapping},
 	math::{Degrees, Orientation, Point, Radians, Scale, UnitVector, Vector, orientation_from_direction},
-	physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
+	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, FogLayer, LightColor, PhotometricIntensity, PointLight,
-		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window,
+		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window,
 	},
 	utils::Extent,
 };
@@ -585,6 +585,6 @@ Make the game your own. Here are some ideas, and where to learn what you need:
 
 ## Rust API
 
-- [`TransformationUpdate`](/docs/api/latest/byte_engine/space/transform/TransformationUpdate)
-- [`DynabitWorld::apply_impulse`](/docs/api/latest/byte_engine/physics/dynabit/world/World#method.apply_impulse), which you call through `Physics`
-- [`Physics::step`](/docs/api/latest/byte_engine/physics/Physics#method.step)
+- [`TransformationUpdate`](/docs/api/latest/byte_engine/simulation/space/transform/TransformationUpdate)
+- [`DynabitWorld::apply_impulse`](/docs/api/latest/byte_engine/simulation/physics/dynabit/world/World#method.apply_impulse), which you call through `Physics`
+- [`Physics::step`](/docs/api/latest/byte_engine/simulation/physics/Physics#method.step)

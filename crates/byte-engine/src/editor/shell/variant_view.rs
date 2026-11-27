@@ -2,12 +2,12 @@
 //! variant and its parent, lists the variant's parameters, each in a field that takes a typed value.
 //!
 //! A typed value that reads for its parameter's kind becomes [`Shell::variant_edit`], which the editor writes to the
-//! variant's file; see [`crate::editor::variant`].
+//! variant's file; see [`crate::editor::views::variant`].
 
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
 use super::{MUTED, Shell, block, labelled_line, read_typed, setting_style, solid, typing_style, value_well};
-use crate::editor::variant::{self, Kind};
+use crate::editor::views::variant::{self, Kind};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -94,7 +94,7 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 			_ = field.on(Events::Actuated) => {
 				// A texture is picked from the palette, by name, rather than typed.
 				if kind == Kind::Texture {
-					let scope = crate::editor::palette::Scope::Textures(name.clone());
+					let scope = crate::editor::views::palette::Scope::Textures(name.clone());
 					ctx.with(move |shell: &mut Shell| shell.ask_palette = Some(scope)).await;
 					continue;
 				}

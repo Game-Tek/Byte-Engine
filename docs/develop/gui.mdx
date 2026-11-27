@@ -920,7 +920,7 @@ the CPU once per whole pixel size, packs the coverage into one atlas texture,
 and draws pixel-aligned quads that sample it. Use it to compare output or
 performance, or on hardware where per-pixel curve evaluation costs too much.
 
-To switch, set `UI_TEXT_MODE` in `crates/byte-engine/src/ui/render_pass.rs` to
+To switch, set `UI_TEXT_MODE` in `crates/byte-engine/src/ui/render_pass/mod.rs` to
 `UiTextMode::Atlas` and rebuild. Both renderers emit primitives for the same
 shader and share the draw list, clipping, and damage rules, so nothing else
 changes. The atlas is the first element of the image texture array.

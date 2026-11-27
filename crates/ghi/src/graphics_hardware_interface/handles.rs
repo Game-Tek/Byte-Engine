@@ -2,12 +2,12 @@
 
 // HANDLES
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct QueueHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `BaseBufferHandle` struct identifies a buffer without exposing its element type.
 	#[derive(PartialEq, Eq, Clone, Copy, Hash, Debug, PartialOrd, Ord)]
 	pub struct BaseBufferHandle;
@@ -26,7 +26,7 @@ impl MasterHandle for BaseBufferHandle {
 /// The `BufferHandle` struct identifies a buffer together with the type of its contents.
 ///
 /// `T` is either one [`bytemuck::Pod`] value or a slice `[E]` whose length is chosen at creation with
-/// [`crate::buffer::Builder::length`]. See [`crate::buffer::BufferContents`].
+/// [`crate::resources::buffer::Builder::length`]. See [`crate::resources::buffer::BufferContents`].
 #[repr(transparent)]
 pub struct BufferHandle<T: ?Sized>(pub(crate) BaseBufferHandle, pub(crate) std::marker::PhantomData<T>);
 
@@ -60,7 +60,7 @@ impl<T: ?Sized> std::fmt::Debug for BufferHandle<T> {
 	}
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct BaseImageHandle;
 }
@@ -85,12 +85,12 @@ impl From<ImageHandle> for BaseImageHandle {
 	}
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `ImageGroupHandle` struct identifies images that may share device memory when their lifetimes do not overlap.
 	///
 	/// Create a group with [`crate::context::ContextCreate::create_image_group`], add images to it with
-	/// [`crate::image::Builder::group`], then give the members memory with
-	/// [`crate::frame::Frame::place_image_group`].
+	/// [`crate::resources::image::Builder::group`], then give the members memory with
+	/// [`crate::submission::frame::Frame::place_image_group`].
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct ImageGroupHandle;
 }
@@ -137,38 +137,38 @@ impl BottomLevelAccelerationStructureHandle {
 
 const _: () = assert!(size_of::<Option<BottomLevelAccelerationStructureHandle>>() == size_of::<u64>());
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct CommandBufferHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct ShaderHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 	pub struct PipelineHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `ShaderBindingTableHandle` struct names the table that maps the records rays hit to the hit groups of a ray
 	/// tracing pipeline.
 	///
 	/// Create one with [`crate::context::ContextCreate::create_shader_binding_table`], fill it with
 	/// [`crate::context::ContextCreate::write_shader_binding_table`], then pass it to
-	/// [`crate::command_buffer::BoundRayTracingPipelineMode::trace_rays`].
+	/// [`crate::submission::command_buffer::BoundRayTracingPipelineMode::trace_rays`].
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct ShaderBindingTableHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct MeshHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct SynchronizerHandle;
 }
@@ -183,7 +183,7 @@ impl MasterHandle for SynchronizerHandle {
 	}
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	/// The `DescriptorSetHandle` struct identifies a retained group of flat shader resource writes.
 	pub struct DescriptorSetHandle;
@@ -199,29 +199,29 @@ impl MasterHandle for DescriptorSetHandle {
 	}
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `PipelineLayoutHandle` struct identifies a pipeline resource layout.
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct PipelineLayoutHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `SamplerHandle` struct identifies an image sampler.
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct SamplerHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `SwapchainHandle` struct identifies a presentation swapchain.
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct SwapchainHandle;
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `CounterHandle` struct identifies a GPU timing counter of the context that created it.
 	///
 	/// Create one with [`crate::context::ContextCreate::create_counter`], bracket the frame work it measures with
-	/// [`crate::command_buffer::CommonCommandBufferMode::counter`], and read the GPU time of the last completed frame
+	/// [`crate::submission::command_buffer::CommonCommandBufferMode::counter`], and read the GPU time of the last completed frame
 	/// with [`crate::context::Context::counter_duration`].
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct CounterHandle;

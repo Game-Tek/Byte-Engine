@@ -19,8 +19,8 @@ use crate::{
 	core::{
 		factory::{CreateMessage, Creator as _},
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
-		message_bus::MessageScope,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message_bus::MessageScope,
 	},
 	inspector::{DebugDataStream, DebugDataStreamWriter},
 };
@@ -112,7 +112,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		core::message_bus::MessageBus,
+		core::messaging::message_bus::MessageBus,
 		inspector::{DebugDataStreams, RetainedStreams, StreamOutput},
 	};
 

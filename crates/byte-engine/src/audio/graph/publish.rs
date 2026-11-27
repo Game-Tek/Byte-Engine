@@ -1,7 +1,7 @@
 //! Publication of authored audio graphs: compiling them on the creating thread and sending the prepared plans.
 
 use super::*;
-use crate::core::{factory::Creator, message_bus::MessageScope};
+use crate::core::{factory::Creator, messaging::message_bus::MessageScope};
 
 /// A world scope publishes authored graphs through its audio graph factory, so `scope.create(&mut graph)` plays
 /// one the way it creates any other entity.
@@ -54,7 +54,7 @@ impl AudioGraphFactory {
 	/// This commits each selector node on the selected path. Keep the graph and
 	/// submit it again to play its next selection.
 	///
-	/// Send a [`crate::core::message::DeleteMessage`] for the returned handle to stop the graph.
+	/// Send a [`crate::core::messaging::message::DeleteMessage`] for the returned handle to stop the graph.
 	pub fn create(&self, graph: &mut AudioGraph) -> Handle {
 		let handle = Handle::new();
 		self.derive(handle, graph);

@@ -17,9 +17,9 @@ program:
 use byte_engine::{
 	application::graphics::{self, GraphicsApplication},
 	core::Creator as _,
-	space::transform::Transform,
+	simulation::space::transform::Transform,
 	math::{Degrees, Point},
-	rendering::{Camera, SceneId, window::Window},
+	rendering::{Camera, SceneId, targets::window::Window},
 	utils::Extent,
 };
 
@@ -140,6 +140,6 @@ Fill the world with something to look at: [build the booth](/docs/use/sample-pro
 ## Rust API
 
 - [`GraphicsApplication`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication)
-- [`Camera`](/docs/api/latest/byte_engine/rendering/camera/Camera)
-- [`Transform`](/docs/api/latest/byte_engine/space/transform/Transform)
-- [`Window`](/docs/api/latest/byte_engine/rendering/window/Window)
+- [`Camera`](/docs/api/latest/byte_engine/rendering/targets/camera/Camera)
+- [`Transform`](/docs/api/latest/byte_engine/simulation/space/transform/Transform)
+- [`Window`](/docs/api/latest/byte_engine/rendering/targets/window/Window)

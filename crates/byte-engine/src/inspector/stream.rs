@@ -25,9 +25,9 @@ use utils::{hash::HashMap, sync::Mutex};
 use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
-	listener::{DefaultListener, Listener as _},
-	message::DeleteMessage,
-	message_bus::MessageScope,
+	messaging::listener::{DefaultListener, Listener as _},
+	messaging::message::DeleteMessage,
+	messaging::message_bus::MessageScope,
 };
 
 /// The `DebugDataStream` struct requests debugging records for one entity from systems that hold its state.

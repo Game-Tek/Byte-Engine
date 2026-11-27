@@ -7,7 +7,7 @@ use math::{Point, Vector};
 
 use crate::{
 	core::{Entity, EntityHandle},
-	space::{Positionable, Transform},
+	simulation::space::{Positionable, Transform},
 };
 
 /// The `Anchorage` enum stores how an attached child is positioned relative to its anchor.

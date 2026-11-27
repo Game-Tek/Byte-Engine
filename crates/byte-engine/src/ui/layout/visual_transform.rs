@@ -1,5 +1,5 @@
 use super::{LayoutElement, Location3, Size};
-use crate::ui::{Transform, transform::Rotation};
+use crate::ui::{Transform, geometry::transform::Rotation};
 
 /// Keeps a subtree's unrotated placement apart from its turn, so bounds stay axis aligned.
 #[derive(Clone, Copy)]

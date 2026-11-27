@@ -491,7 +491,7 @@ pub mod benchmarks {
 			graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
 			sample_loader::AudioSampleLease,
 		},
-		core::{factory::Factory, listener::Listener},
+		core::{factory::Factory, messaging::listener::Listener},
 	};
 
 	pub const PERIOD_SIZE: usize = 256;
@@ -588,7 +588,7 @@ mod tests {
 			graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
 			sample_loader::AudioSampleLease,
 		},
-		core::{factory::Factory, listener::Listener},
+		core::{factory::Factory, messaging::listener::Listener},
 	};
 
 	#[derive(Clone)]

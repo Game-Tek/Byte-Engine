@@ -11,7 +11,7 @@ use crate::inspector::{
 };
 use crate::inspector::{InspectedEntity, find_entities};
 use crate::rendering::{Camera, ConeLight, DirectionalLight, PointLight};
-use crate::space::Transform;
+use crate::simulation::space::Transform;
 
 /// The `SceneEntity` struct is one row of the scene overview and what the properties panel shows when it is selected.
 #[derive(Clone, Debug, PartialEq)]

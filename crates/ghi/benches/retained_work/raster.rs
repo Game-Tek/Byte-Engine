@@ -1,10 +1,10 @@
 use ghi::{
-	command_buffer::{
+	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
-	pipelines::{ShaderParameter, raster::AttachmentDescriptor},
-	shader::ShaderSource,
+	resources::pipelines::{ShaderParameter, raster::AttachmentDescriptor},
+	resources::shader::ShaderSource,
 };
 use utils::{Extent, RGBA};
 
@@ -53,8 +53,8 @@ fn render(bencher: Bencher, objects: usize, workload: Workload) {
 		ShaderTypes::Fragment,
 		[ghi::ShaderDescriptorSet::new(layout.clone())],
 	);
-	let pipeline = context.create_raster_pipeline(ghi::pipelines::raster::Builder::new(
-		&[ghi::pipelines::PushConstantRange::new(0, 32)],
+	let pipeline = context.create_raster_pipeline(ghi::resources::pipelines::raster::Builder::new(
+		&[ghi::resources::pipelines::PushConstantRange::new(0, 32)],
 		&[],
 		&[
 			ShaderParameter::new(&vertex, ShaderTypes::Vertex),
@@ -67,11 +67,11 @@ fn render(bencher: Bencher, objects: usize, workload: Workload) {
 	let rows = objects / columns;
 	let extent = Extent::rectangle((columns * 16) as _, (rows * 16) as _);
 	let target = context
-		.build_image(ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
+		.build_image(ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
 	// A packed object buffer models per-frame instance data. Both alternatives have identical capacity.
 	let buffers = std::array::from_fn::<_, 2, _>(|_| {
 		context.build_buffer::<[[f32; 4]; 256]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.host_access(HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		)

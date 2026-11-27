@@ -6,15 +6,15 @@
 
 use utils::Extent;
 
-use super::super::features::UberVariant;
+use super::super::materials::features::UberVariant;
 use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
 use super::super::scene::MaterialEvaluation;
-use super::super::set_layouts;
-use super::super::shader_data::MaterialEvaluationPushConstant;
-use super::super::shader_generator::UBER_WORKGROUP;
+use super::super::layout::set_layouts;
+use super::super::layout::shader_data::MaterialEvaluationPushConstant;
+use super::super::materials::shader_generator::UBER_WORKGROUP;
 use super::visibility::VisibilityPhase;
 use super::{IndirectDiffuseSource, Pipelines};
-use crate::rendering::pipelines::visibility::features::MATERIAL_PREPASS_PIPELINES;
+use crate::rendering::pipelines::visibility::materials::features::MATERIAL_PREPASS_PIPELINES;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout};
 
@@ -73,7 +73,7 @@ impl MaterialPrepasses {
 		// The dispatch passes write the pixel lists through one set, and material evaluation reads them through
 		// another, so evaluation is not an access that the next dispatch has to wait for.
 		let material_buffer = |name, extra_uses| {
-			ghi::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination | extra_uses).name(name)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination | extra_uses).name(name)
 		};
 		let material_count = context.build_buffer(material_buffer("Material Count", ghi::Uses::empty()));
 		let material_offset: ghi::BufferHandle<[u32; MAX_MATERIALS]> =
@@ -129,7 +129,7 @@ impl MaterialPrepasses {
 		[count, offset, pixel_mapping]: [ghi::PipelineHandle; 3],
 		phase: VisibilityPhase,
 	) {
-		use ghi::command_buffer::{
+		use ghi::submission::command_buffer::{
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
 			CommonCommandBufferMode as _,
 		};
@@ -185,7 +185,7 @@ pub(super) struct MaterialEvaluationPass {
 	pub(super) visibility_descriptor_set: ghi::DescriptorSetHandle,
 	/// The material-evaluation-only set, which also carries the environment.
 	pub(super) descriptor_set: ghi::DescriptorSetHandle,
-	/// The sun's cascades, which blended surfaces filter; see [`super::sun_visibility::SunVisibilityPass`].
+	/// The sun's cascades, which blended surfaces filter; see [`super::lighting::sun_visibility::SunVisibilityPass`].
 	pub(super) directional_shadows_descriptor_set: ghi::DescriptorSetHandle,
 }
 
@@ -226,7 +226,7 @@ impl MaterialEvaluationPass {
 		];
 
 		move |c| {
-			use ghi::command_buffer::{
+			use ghi::submission::command_buffer::{
 				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
 				CommonCommandBufferMode as _,
 			};

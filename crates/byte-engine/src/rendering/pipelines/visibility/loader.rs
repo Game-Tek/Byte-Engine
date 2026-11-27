@@ -15,41 +15,41 @@
 
 use std::sync::{Arc, Mutex};
 
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use resource_management::Reference;
-use resource_management::asset::handler::implementations::bema::WORLD_DOMAIN;
-use resource_management::bemx;
+use resource_management::asset::handler::implementations::shaders::bema::WORLD_DOMAIN;
+use resource_management::formats::bemx;
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
 	image::{Image as ResourceImage, ImagePhotometry},
-	lightmap::{Lightmap as ResourceLightmap, LightmapInstance},
-	material::{AssembledShader, Value, Variant as ResourceVariant},
-	mesh::Mesh,
-	terrain::Terrain,
+	geometry::lightmap::{Lightmap as ResourceLightmap, LightmapInstance},
+	shading::material::{AssembledShader, Value, Variant as ResourceVariant},
+	geometry::mesh::Mesh,
+	geometry::terrain::Terrain,
 };
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::HashMap;
 
-use super::features::{COVERAGE_SHADERS, MaterialEvaluationMode, UberVariant};
+use super::materials::features::{COVERAGE_SHADERS, MaterialEvaluationMode, UberVariant};
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, MeshData, PreparedLevels, PreparedMesh,
 	PrimitiveBlock, PrimitiveLevels, RetiredRanges,
 };
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
-use super::lod::MeshLods;
-use super::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
-use super::shader_generator::{coverage_arm_key, material_specializations, uber_arm_key};
+use super::geometry::lod::MeshLods;
+use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
+use super::materials::shader_generator::{coverage_arm_key, material_specializations, uber_arm_key};
 use crate::core::EntityHandle;
-use crate::rendering::loading::UploadStagingArena;
-use crate::rendering::loading::{
+use crate::rendering::resources::loading::UploadStagingArena;
+use crate::rendering::resources::loading::{
 	Event as LoaderEvent, ImageDescription, ImageUpload, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, Priority,
 };
-use crate::rendering::pipeline_compilation::{HitGroupShader, SpecializedComputePipelineRequest, specialization_entry};
-use crate::rendering::renderable::mesh::{MeshKey, MeshSource};
-use crate::rendering::resource_loading::load_texture;
-use crate::rendering::resource_loading::texture::{TextureUploadLayout, load_image_streams};
+use crate::rendering::pipelines::pipeline_compilation::{HitGroupShader, SpecializedComputePipelineRequest, specialization_entry};
+use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
+use crate::rendering::resources::resource_loading::load_texture;
+use crate::rendering::resources::resource_loading::texture::{TextureUploadLayout, load_image_streams};
 use crate::rendering::{PipelineManagerClient, PipelineRef, PipelineState};
 use crate::rendering::{Query, Resource};
 
@@ -176,7 +176,7 @@ impl<P: Copy> CoveragePipelines<P> {
 pub(crate) enum MaterialEvaluator<P> {
 	/// The material's own specialized evaluation pipeline.
 	Pipeline(P),
-	/// The material's arm key in the uber shader of its phase; see [`super::shader_generator::uber_arm_key`].
+	/// The material's arm key in the uber shader of its phase; see [`super::materials::shader_generator::uber_arm_key`].
 	Arm(u32),
 }
 
@@ -508,8 +508,8 @@ pub(super) fn coarse_first_level(extent: [u32; 3], mip_count: u32) -> u32 {
 ///
 /// Anisotropic filtering keeps surfaces seen at grazing angles, like floors, sharp instead of blurring them to the mip
 /// their steepest direction needs.
-pub(crate) fn material_sampler() -> ghi::sampler::Builder {
-	ghi::sampler::Builder::new()
+pub(crate) fn material_sampler() -> ghi::resources::sampler::Builder {
+	ghi::resources::sampler::Builder::new()
 		.addressing_mode(ghi::SamplerAddressingModes::Repeat)
 		.anisotropy(16.0)
 }
@@ -1225,7 +1225,7 @@ impl VisibilityLoader {
 					SpecializedComputePipelineRequest::new(
 						shader_id,
 						specialization_map(variant, resource_management::types::ShaderTypes::Compute),
-						vec![ghi::pipelines::PushConstantRange::new(
+						vec![ghi::resources::pipelines::PushConstantRange::new(
 							0,
 							MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE,
 						)],
@@ -1292,7 +1292,7 @@ impl VisibilityLoader {
 			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
 				assembled.shader.clone(),
 				Vec::new(),
-				vec![ghi::pipelines::PushConstantRange::new(
+				vec![ghi::resources::pipelines::PushConstantRange::new(
 					0,
 					MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE,
 				)],
@@ -1502,7 +1502,7 @@ pub(crate) async fn load_environment_maps<P: LoadPipeline>(
 	let (diffuse, specular) = (&ibl.diffuse_irradiance, &ibl.prefiltered_specular);
 	let linear = resource_management::types::Gamma::Linear;
 	let available_specular_mips =
-		resource_management::resources::mips::mip_level_count(specular.extent[0], specular.extent[1]).unwrap_or(0);
+		resource_management::resources::image::mips::mip_level_count(specular.extent[0], specular.extent[1]).unwrap_or(0);
 	if diffuse.mip_count != 1
 		|| specular.mip_count as usize != IBL_SPECULAR_LEVEL_COUNT
 		|| diffuse.gamma != linear
@@ -1554,7 +1554,7 @@ pub(crate) async fn load_environment_maps<P: LoadPipeline>(
 			.chain(specular_stream_names.iter().map(String::as_str));
 		for (name, upload) in names.zip(std::iter::once(&diffuse_upload).chain(&specular_uploads)) {
 			let region = &mut allocator.take(upload.copy.padded_size)[..upload.copy.compact_size];
-			streams.push(resource_management::stream::StreamMut::new(name, region));
+			streams.push(resource_management::resource::stream::StreamMut::new(name, region));
 		}
 		load_image_streams(&mut reference, streams).await.map_err(|error| {
 			LoadError(format!(
@@ -1630,7 +1630,7 @@ pub(crate) async fn load_environment_maps<P: LoadPipeline>(
 fn specialization_map(
 	variant: &ResourceVariant,
 	stage: resource_management::types::ShaderTypes,
-) -> Vec<ghi::pipelines::SpecializationMapEntry> {
+) -> Vec<ghi::resources::pipelines::SpecializationMapEntry> {
 	let values = variant.variable_values().collect::<Vec<_>>();
 	material_specializations(variant.alpha_mode, &values)
 		.into_iter()
@@ -1761,7 +1761,7 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 }
 
 /// Returns a variant's dynamic parameters with the values it gives them, in declaration order.
-fn dynamic_parameters(variables: &[resource_management::resources::material::VariantVariable]) -> Box<[DynamicParameter]> {
+fn dynamic_parameters(variables: &[resource_management::resources::shading::material::VariantVariable]) -> Box<[DynamicParameter]> {
 	variables
 		.iter()
 		.filter(|variable| variable.dynamic)

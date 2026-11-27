@@ -13,7 +13,7 @@
 use ghi::context::ContextCreate as _;
 use utils::hash::HashMap;
 
-use crate::rendering::pipeline_compilation::{HitGroupShader, RayTracingPipelineRequest};
+use crate::rendering::pipelines::pipeline_compilation::{HitGroupShader, RayTracingPipelineRequest};
 use crate::rendering::{PipelineManagerClient, PipelineRef, PipelineState};
 
 /// The ray generation shader that shades surfel hits.
@@ -176,7 +176,7 @@ impl HitShading {
 	/// publishes.
 	///
 	/// `record_materials` lists the material slot of each hit record, as
-	/// [`super::acceleration_structures::SceneAccelerationStructures::admit`] returns them this frame. Once the last
+	/// [`super::geometry::acceleration_structures::SceneAccelerationStructures::admit`] returns them this frame. Once the last
 	/// request settled, a new one asks for every group added since. The table is written again when the pipeline, the
 	/// records, or a material's group changed.
 	pub(crate) fn prepare(
@@ -257,7 +257,7 @@ mod tests {
 	fn hit_shader(id: &str, constant: u32) -> HitGroupShader {
 		HitGroupShader {
 			shader_id: id.to_owned(),
-			specialization: vec![ghi::pipelines::SpecializationMapEntry::new(0, constant)],
+			specialization: vec![ghi::resources::pipelines::SpecializationMapEntry::new(0, constant)],
 		}
 	}
 

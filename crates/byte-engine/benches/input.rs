@@ -15,9 +15,9 @@ use std::alloc::{Allocator, Global};
 
 use byte_engine::{
 	core::{
-		channel::DefaultChannel,
+		messaging::channel::DefaultChannel,
 		factory::Factory,
-		listener::{DefaultListener, Listener},
+		messaging::listener::{DefaultListener, Listener},
 	},
 	input::{
 		Action, ActionBindingDescription, ActionEvent, ActionPhase, Axis2, Capture, InputCollector, InputSink, ResolvedAction,
@@ -205,7 +205,7 @@ fn held_directions_in<A: Allocator + Clone>(bencher: divan::Bencher, action_coun
 /// Measures a gameplay sink with many actions bound to distinct keys, two of which change per tick.
 #[divan::bench(sample_count = 100, sample_size = 1000)]
 fn bound_keys(bencher: divan::Bencher) {
-	use byte_engine::input::trigger::TriggerDescription;
+	use byte_engine::input::mapping::trigger::TriggerDescription;
 
 	let mut collector = InputCollector::new();
 	let class = collector.register_device_class("Deck");

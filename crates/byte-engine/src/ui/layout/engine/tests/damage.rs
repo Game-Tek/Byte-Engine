@@ -190,7 +190,7 @@ pub(super) fn visual_edits_report_where_the_element_was_drawn_and_layout_replays
 	engine.evaluate(Size::new(100, 100), &allocator);
 	assert_eq!(moved_motion(&mut engine), None, "a first render draws still");
 
-	engine.advance_clock(crate::time::MediaTime::from_millis(16));
+	engine.advance_clock(crate::simulation::time::MediaTime::from_millis(16));
 	*engine.ctx_mut() = (30.0, 20.0, false);
 	engine.evaluate(Size::new(100, 100), &allocator);
 	let motion = moved_motion(&mut engine).expect("a transform edit moves the element");
@@ -234,7 +234,7 @@ pub(super) fn visual_edits_report_where_the_element_was_drawn_and_layout_replays
 	});
 	engine.evaluate(Size::new(100, 100), &allocator);
 	engine.render();
-	engine.advance_clock(crate::time::MediaTime::from_millis(16));
+	engine.advance_clock(crate::simulation::time::MediaTime::from_millis(16));
 	*engine.ctx_mut() = 30.0;
 	engine.evaluate(Size::new(100, 100), &allocator);
 	let motion = moved_motion(&mut engine).expect("the transform edit moves the element");
@@ -257,7 +257,7 @@ pub(super) fn visual_edits_report_where_the_element_was_drawn_and_layout_replays
 	});
 	engine.evaluate(Size::new(100, 100), &allocator);
 	assert_eq!(moved_motion(&mut engine), None, "a first render draws still");
-	engine.advance_clock(crate::time::MediaTime::from_millis(16));
+	engine.advance_clock(crate::simulation::time::MediaTime::from_millis(16));
 	*engine.ctx_mut() = 2.0;
 	engine.evaluate(Size::new(100, 100), &allocator);
 	let motion = moved_motion(&mut engine).expect("a scale edit moves the element");

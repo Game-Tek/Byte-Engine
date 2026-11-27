@@ -447,9 +447,9 @@ mod tests {
 
 	use super::*;
 	use crate::core::{
-		channel::Channel as _,
+		messaging::channel::Channel as _,
 		factory::Creator as _,
-		message_bus::{MessageBus, MessageBusConfig},
+		messaging::message_bus::{MessageBus, MessageBusConfig},
 	};
 
 	fn navigation(world: &MessageScope) -> Navigation {
@@ -554,7 +554,7 @@ mod tests {
 		let world = bus.new_scope("world");
 		let mut navigation = navigation(&world);
 		let quarter_turn =
-			Orientation::try_from_axis_angle(crate::constants::up(), math::Radians::new(std::f32::consts::FRAC_PI_2))
+			Orientation::try_from_axis_angle(crate::configuration::constants::up(), math::Radians::new(std::f32::consts::FRAC_PI_2))
 				.expect("a rotation");
 
 		bus.begin_tick();
@@ -931,7 +931,7 @@ use resource_management::parameters::Parameters;
 use {
 	crate::{
 		core::{
-			channel::{Channel as _, DefaultChannel},
+			messaging::channel::{Channel as _, DefaultChannel},
 			factory::Factory,
 		},
 		rendering::debug::{DebugMesh, DebugShape},
@@ -946,9 +946,9 @@ use crate::{
 	core::{
 		factory::CreateMessage,
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
-	space::{Transform, TransformationUpdate},
+	simulation::space::{Transform, TransformationUpdate},
 };

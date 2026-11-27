@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	configuration::ConfigurationValue,
-	core::{EntityHandle, handle::Handle, waker::LoopWaker},
+	core::{EntityHandle, handle::Handle, execution::waker::LoopWaker},
 	inspector::{
 		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotError,
 		ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
@@ -46,7 +46,7 @@ const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `POST /messages` accepts message types registered through
 /// [`DefaultInspector::register_message`]. To move an entity, send a JSON object with
 /// `type: "TransformationUpdate"`, its numeric `target` handle, and the complete
-/// reflected [`Transform`](crate::space::Transform) payload. To remove an
+/// reflected [`Transform`](crate::simulation::space::Transform) payload. To remove an
 /// entity, send `type: "Delete"` or `type: "Destroy"` with its target and a
 /// reflected unit payload represented by JSON `null`.
 /// To drive a named action created through
@@ -919,20 +919,20 @@ mod tests {
 		configuration::Configuration,
 		core::{
 			Creator as _, EntityHandle,
-			channel::{Channel as _, DefaultChannel},
+			messaging::channel::{Channel as _, DefaultChannel},
 			handle::Handle,
-			listener::{DefaultListener, Listener as _},
-			message::DeleteMessage,
-			message_bus::MessageBus,
-			thread::Events,
+			messaging::listener::{DefaultListener, Listener as _},
+			messaging::message::DeleteMessage,
+			messaging::message_bus::MessageBus,
+			execution::thread::Events,
 		},
 		gameplay::Name,
 		inspector::{
 			DESTROY_MESSAGE_TYPE, DefaultInspector, ScreenshotError, ScreenshotFormat, ScreenshotSelection, Screenshots,
 			TRANSFORMATION_UPDATE_MESSAGE_TYPE, screenshot::ScreenshotBroker,
 		},
-		metrics::{MetricKind, Metrics, TickClock},
-		space::{Transform, TransformationUpdate},
+		core::metrics::{MetricKind, Metrics, TickClock},
+		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector with live future-only control and transform listeners.
@@ -1570,7 +1570,7 @@ mod tests {
 		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
 		let server = TestServer::new(inspector.clone());
 		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
-		let ticks = crate::metrics::TICK_CAPACITY as u64 + 6;
+		let ticks = crate::core::metrics::TICK_CAPACITY as u64 + 6;
 		for tick in 0..ticks {
 			end_test_tick(&inspector, tick);
 		}

@@ -1,5 +1,5 @@
 use bytemuck::Zeroable as _;
-use ghi::{context::ContextCreate as _, frame::Frame as _};
+use ghi::{context::ContextCreate as _, submission::frame::Frame as _};
 use maths_rs::Vec3f;
 use utils::Extent;
 
@@ -7,7 +7,7 @@ use crate::{
 	core::Entity,
 	rendering::{
 		ExponentialHeightFog, Sink,
-		fog::{FOG_LIGHT_TARGET, FogLayerShaderData, pixel_to_camera_offset},
+		lighting::fog::{FOG_LIGHT_TARGET, FogLayerShaderData, pixel_to_camera_offset},
 		render_pass::{RenderFeature, RenderPassBuilder, pixel_steps::PixelStep, simple_tile},
 	},
 };
@@ -80,12 +80,12 @@ impl ExponentialHeightFogRenderPass {
 		let parameters = render_pass_builder.create_parameters("Exponential Height Fog Parameters");
 		let context = render_pass_builder.context();
 		// The shader fetches texels by coordinate, so the sampler only completes the texture bindings.
-		let sampler = context.build_sampler(ghi::sampler::Builder::new());
+		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		let fog_light = fog_light.unwrap_or_else(|| {
-			crate::rendering::lookup_textures::create_lookup_texture(
+			crate::rendering::shaders::lookup_textures::create_lookup_texture(
 				context,
 				queue,
-				ghi::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
+				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
 					.name("No Fog Light")
 					.extent(Extent::square(1)),
 				&[0; 8],
@@ -184,7 +184,7 @@ mod tests {
 
 	use crate::rendering::{
 		ExponentialHeightFog, FogLayer,
-		shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel},
+		shaders::shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel},
 	};
 
 	/// The step shader, as a path under `assets/rendering`.

@@ -90,14 +90,14 @@ impl PipelineManager {
 		resource_store: &SharedSimpleResourceStore,
 	) -> Self {
 		let camera_data_buffer = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Camera Data Buffer")
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		);
 
 		let instance_data_buffer = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Instance Data Buffer")
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
@@ -217,7 +217,7 @@ impl PipelineManager {
 	}
 }
 
-impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
+impl crate::rendering::pipelines::pipeline_manager::PipelineManager for PipelineManager {
 	/// Adopts mesh creation messages so their loads overlap window setup. Instances take their transform once the
 	/// mesh is resident, in `prepare`.
 	fn update(&mut self, _transforms: &ShownTransforms) {
@@ -232,8 +232,8 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 		sinks: &[Sink],
 		frame_allocator: &'a bumpalo::Bump,
 		transforms: &ShownTransforms,
-		_alley: &mut crate::core::alley::Alley,
-		_time: crate::time::MediaTime,
+		_alley: &mut crate::core::execution::alley::Alley,
+		_time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		// Instances move even on frames that draw nothing, so none is left at a stale matrix.
@@ -243,10 +243,10 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 		}
 		while let Some(event) = self.loader.poll() {
 			match event {
-				crate::rendering::loading::Event::Ready { key, resident } => {
+				crate::rendering::resources::loading::Event::Ready { key, resident } => {
 					self.resident_meshes.insert(key, resident);
 				}
-				crate::rendering::loading::Event::Failed { key, error } => {
+				crate::rendering::resources::loading::Event::Failed { key, error } => {
 					// Nothing will make the mesh resident, so its renderables stop waiting; creating one again requests it again.
 					let waiting = self.pending_renderables.len();
 					self.pending_renderables.retain(|pending| pending.key != key);
@@ -289,7 +289,7 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
 		let main = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(
+			ghi::resources::image::Builder::new(
 				crate::rendering::SCENE_COLOR_FORMAT,
 				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage,
 			)
@@ -297,7 +297,7 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 		);
 
 		let depth = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::RenderTarget | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::RenderTarget | ghi::Uses::Image)
 				.name("depth")
 				.optimized_clear_value(ghi::ClearValue::Depth(0.0)),
 		);
@@ -316,7 +316,7 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 	}
 }
 
-use ghi::{context::ContextCreate as _, frame::Frame as _};
+use ghi::{context::ContextCreate as _, submission::frame::Frame as _};
 use smallvec::SmallVec;
 use utils::{StableVec, StableVecHandle, hash::HashMap};
 
@@ -324,9 +324,9 @@ use crate::{
 	core::{
 		factory::CreateMessage,
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
 	rendering::{
 		RenderableMesh, ShownTransforms, Sink,
@@ -336,9 +336,9 @@ use crate::{
 			resource_manager::{ResidentSimpleMesh, SharedSimpleResourceStore, SimpleLoaderClient},
 		},
 		render_pass::{RenderPassBuilder, RenderPassReturn},
-		renderable::mesh::MeshKey,
+		scene::renderable::mesh::MeshKey,
 	},
-	space::Transform,
+	simulation::space::Transform,
 };
 
 #[cfg(test)]
@@ -379,7 +379,7 @@ mod tests {
 
 	use besl::vm::{Place, Value};
 
-	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, asset_source, compile, link_program, run_at};
+	use crate::rendering::shaders::shader_vm_test::{IDENTITY_MATRIX, asset_source, compile, link_program, run_at};
 
 	const SIMPLE_FRAGMENT_BESL: &str =
 		include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rendering/simple/fragment.besl"));

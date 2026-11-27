@@ -8,7 +8,7 @@
 //! when the window resizes, and removed when it closes, by Escape or by closing the window.
 
 use resource_management::asset::{ImageSetting, ResolvedImageSettings};
-use resource_management::processors::image::{Semantic, gamma_from_semantic};
+use resource_management::processing::processors::image::{Semantic, gamma_from_semantic};
 use resource_management::types::Gamma;
 
 use super::VALUE_FONT;
@@ -17,7 +17,7 @@ use super::{
 	FIELD_HEIGHT, MUTED, Shell, TEXT, block, cap, channel, fits, labelled_line, open_room, read_typed, setting_style, solid,
 	typing_style, value_well,
 };
-use crate::editor::drawer::arriving;
+use crate::editor::views::drawer::arriving;
 use crate::ui::Animation;
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;

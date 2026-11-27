@@ -16,7 +16,7 @@ impl TwoMemberGroup {
 		let group = device.create_image_group(Some("Test Image Group"));
 		let members = ["First Member", "Second Member"].map(|name| {
 			device.build_image(
-				ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Clear | Uses::TransferSource)
+				ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Clear | Uses::TransferSource)
 					.name(name)
 					.group(group),
 			)

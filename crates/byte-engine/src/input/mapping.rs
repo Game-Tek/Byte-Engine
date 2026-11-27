@@ -3,6 +3,12 @@
 //! The registry resolves an action's bindings into [`TriggerMapping`]s once; the gesture rules and value resolution
 //! then read them for every record.
 
+pub mod action;
+pub(super) mod axis;
+pub(super) mod bindings;
+pub mod trigger;
+pub(super) mod gesture;
+pub(super) mod resolve;
 use super::ValueMapping;
 
 /// The `TriggerMapping` struct preserves a binding resolved to dense control indices, with its gate decided up front.

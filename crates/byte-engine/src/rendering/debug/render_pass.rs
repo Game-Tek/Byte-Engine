@@ -23,14 +23,14 @@ impl DebugMeshRenderPass {
 		// Raster into a sampleable image even when this pass is terminal because a
 		// swapchain cannot be both a raster attachment and the generic copy output.
 		let working_color = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(
+			ghi::resources::image::Builder::new(
 				crate::rendering::SCENE_COLOR_FORMAT,
 				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage,
 			)
 			.name("Debug Mesh Working"),
 		);
 		let output = render_pass_builder.create_main_render_target(
-			ghi::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
 				.name("Debug Meshes"),
 		);
 
@@ -296,7 +296,7 @@ mod tests {
 	use maths_rs::Vec4f;
 
 	use super::*;
-	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, compile, link_program, run_at};
+	use crate::rendering::shaders::shader_vm_test::{IDENTITY_MATRIX, compile, link_program, run_at};
 
 	const DEBUG_VERTEX_BESL: &str = include_str!("../../../assets/rendering/debug/vertex.besl");
 	const DEBUG_FRAGMENT_BESL: &str = include_str!("../../../assets/rendering/debug/fragment.besl");
@@ -398,11 +398,11 @@ mod tests {
 }
 
 use ghi::{
-	command_buffer::{
+	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 	},
-	frame::Frame as _,
+	submission::frame::Frame as _,
 };
 use math::{Matrix, Orientation, Point, UnitVector, Vector, orientation_from_direction};
 use maths_rs::{

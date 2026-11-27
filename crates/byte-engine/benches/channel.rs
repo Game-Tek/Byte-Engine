@@ -16,10 +16,10 @@ use std::{
 };
 
 use byte_engine::core::{
-	channel::{Channel, DefaultChannel},
+	messaging::channel::{Channel, DefaultChannel},
 	factory::Factory,
-	listener::{DefaultListener, Listener},
-	message_bus::{MessageBus, MessageBusConfig},
+	messaging::listener::{DefaultListener, Listener},
+	messaging::message_bus::{MessageBus, MessageBusConfig},
 };
 use divan::{Bencher, counter::ItemsCount};
 

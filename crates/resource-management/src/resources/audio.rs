@@ -1,3 +1,7 @@
+//! Baked sound: PCM audio and the audio graphs that mix it.
+
+pub mod audio_graph;
+
 use crate::types::BitDepths;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

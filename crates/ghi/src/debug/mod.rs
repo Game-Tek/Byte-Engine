@@ -1,6 +1,6 @@
 //! The `debug` module provides placeholder GHI handles for tests that check handle bookkeeping without a GPU.
 
-use crate::{BaseBufferHandle, BaseImageHandle, ImageGroupHandle, ImageHandle, SamplerHandle, buffer, image, sampler};
+use crate::{BaseBufferHandle, BaseImageHandle, ImageGroupHandle, ImageHandle, SamplerHandle, resources::buffer, resources::image, resources::sampler};
 
 /// The `Device` struct hands out placeholder handles, so unit tests can fill resource tables without a GPU backend.
 ///

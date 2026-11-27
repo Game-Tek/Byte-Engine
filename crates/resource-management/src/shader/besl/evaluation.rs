@@ -18,7 +18,7 @@ pub(crate) use reflection::{collect_bindings, collect_set_nodes, hlsl_narrow_ele
 /// or `None` when it doesn't exist. The set has every binding marked as used.
 ///
 /// A renderer uses it to build a descriptor set it shares with its shaders from the same source the shaders are baked
-/// from. Next, persist the set with [`crate::resources::material::SetInterface::new`]; its identity equals the
+/// from. Next, persist the set with [`crate::resources::shading::material::SetInterface::new`]; its identity equals the
 /// identity of the set every shader that takes the layer was baked with.
 pub fn reflect_layer(layer: &str, read: impl Fn(&str) -> Option<String>) -> Result<SetUsage, String> {
 	// Reflecting a layer is a one-off link while a renderer builds its layouts, so this link owns its built-ins.

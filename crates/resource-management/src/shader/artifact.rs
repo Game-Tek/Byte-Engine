@@ -1,5 +1,5 @@
 use super::{besl::backends::platform::PlatformShaderLanguage, hlsl_shader_compiler::compile_hlsl_source_to_dxil};
-use crate::{resources::material::ShaderArtifact, types::ShaderTypes};
+use crate::{resources::shading::material::ShaderArtifact, types::ShaderTypes};
 
 /// Maps a platform compiler output to the artifact kind persisted in resources.
 fn platform_shader_artifact(language: PlatformShaderLanguage) -> ShaderArtifact {

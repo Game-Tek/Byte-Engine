@@ -44,10 +44,10 @@ use crate::{
 	core::{
 		EntityHandle,
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
+		messaging::listener::{DefaultListener, Listener as _},
 		log_capture::{self, Entry, LineKind},
-		thread::{Events, Thread},
-		waker::LoopWaker,
+		execution::thread::{Events, Thread},
+		execution::waker::LoopWaker,
 	},
 	inspector::{DefaultInspector, InspectedEntity, RegisteredMessageType, find_entities},
 };
@@ -1177,7 +1177,7 @@ fn entity_rows<'a>(found: &[&'a InspectedEntity], total: usize, search: &str, he
 	for entity in shown {
 		let transform = entity
 			.property("transform")
-			.and_then(|transform| <crate::space::Transform as serde::Deserialize>::deserialize(transform).ok());
+			.and_then(|transform| <crate::simulation::space::Transform as serde::Deserialize>::deserialize(transform).ok());
 		let position = match transform {
 			Some(transform) => {
 				let point = transform.get_position();
@@ -1307,13 +1307,13 @@ mod tests {
 
 	use super::*;
 	use crate::configuration::Accepts;
-	use crate::{configuration::Configuration, core::message_bus::MessageBus, metrics::Metrics};
+	use crate::{configuration::Configuration, core::messaging::message_bus::MessageBus, core::metrics::Metrics};
 
 	fn inspector(configuration: Configuration) -> DefaultInspector {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		DefaultInspector::new(
-			crate::core::channel::DefaultChannel::new(),
+			crate::core::messaging::channel::DefaultChannel::new(),
 			configuration,
 			message_bus.new_scope("console-test-world"),
 			Arc::new(Metrics::new()),
@@ -1734,7 +1734,7 @@ mod tests {
 	/// `TransformationUpdate` messages `post` can send.
 	struct World {
 		inspector: DefaultInspector,
-		scope: crate::core::message_bus::MessageScope,
+		scope: crate::core::messaging::message_bus::MessageScope,
 	}
 
 	impl World {
@@ -1743,14 +1743,14 @@ mod tests {
 			message_bus.observe().expect("attach test message observer");
 			let scope = message_bus.new_scope("console-entities-test-world");
 			let inspector = DefaultInspector::new(
-				crate::core::channel::DefaultChannel::new(),
+				crate::core::messaging::channel::DefaultChannel::new(),
 				Configuration::new(),
 				scope.clone(),
 				Arc::new(Metrics::new()),
 			);
 			inspector.register_message(
 				crate::inspector::TRANSFORMATION_UPDATE_MESSAGE_TYPE,
-				scope.channel::<crate::space::TransformationUpdate>(),
+				scope.channel::<crate::simulation::space::TransformationUpdate>(),
 			);
 			Self { inspector, scope }
 		}
@@ -1762,7 +1762,7 @@ mod tests {
 			self.scope
 				.create(String::from("model"))
 				.with(crate::gameplay::Name::new(name.to_string()))
-				.with(crate::space::Transform::from_position(math::Point::new(x, y, z)))
+				.with(crate::simulation::space::Transform::from_position(math::Point::new(x, y, z)))
 				.handle()
 		}
 
@@ -1864,7 +1864,7 @@ mod tests {
 		let moved = world.inspector.entities(None, Some("shipping crate"));
 		assert_eq!(
 			moved[0].property("transform"),
-			Some(&serde_json::to_value(crate::space::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
+			Some(&serde_json::to_value(crate::simulation::space::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
 		);
 	}
 

@@ -13,6 +13,10 @@ pub mod storage_backend;
 pub mod resource_id;
 
 pub mod reader;
+pub mod model;
+pub mod reference;
+pub mod solver;
+pub mod stream;
 
 pub use compression::{ResourceCompressionPolicy, ResourcePayloadEncoding};
 pub use gpu_payload::{GpuPayloadBlock, GpuPayloadBlocks};

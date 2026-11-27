@@ -641,7 +641,7 @@ impl AnimationPool {
 		players: &mut [AnimationGraphPlayer],
 		graphs: &mut [AnimationGraph],
 		delta: MediaTime,
-		alley: &mut crate::core::alley::Alley,
+		alley: &mut crate::core::execution::alley::Alley,
 	) -> Result<(), AnimationGraphPlayerError> {
 		if delta < MediaTime::ZERO {
 			return Err(AnimationGraphPlayerError::NegativeDelta);

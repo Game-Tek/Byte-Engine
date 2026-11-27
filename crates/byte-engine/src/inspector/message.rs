@@ -14,9 +14,9 @@ use serde_json::Value;
 use super::DefaultInspector;
 use super::shape::describe_json_shape;
 use crate::core::{
-	channel::{Channel, DefaultChannel},
+	messaging::channel::{Channel, DefaultChannel},
 	handle::Handle,
-	targeted_message::TargetedMessage,
+	messaging::targeted_message::TargetedMessage,
 };
 
 type SerializableMessagePoster = Box<dyn Fn(Handle, &str) -> Result<(), String> + Send + Sync + 'static>;
@@ -147,21 +147,21 @@ mod tests {
 	use crate::{
 		configuration::Configuration,
 		core::{
-			channel::DefaultChannel,
+			messaging::channel::DefaultChannel,
 			factory::Factory,
-			listener::{DefaultListener, Listener},
-			message::{DeleteMessage, Message},
-			message_bus::MessageBus,
-			message_observer::MessageObserver,
+			messaging::listener::{DefaultListener, Listener},
+			messaging::message::{DeleteMessage, Message},
+			messaging::message_bus::MessageBus,
+			messaging::message_observer::MessageObserver,
 		},
 		input::{ActionEvent, SeatHandle, Value as InputValue},
 		inspector::DefaultInspector,
-		metrics::Metrics,
-		space::{Transform, TransformationUpdate},
+		core::metrics::Metrics,
+		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector whose transform route already has a listener.
-	fn test_inspector() -> (DefaultInspector, crate::core::listener::DefaultListener<TransformationUpdate>) {
+	fn test_inspector() -> (DefaultInspector, crate::core::messaging::listener::DefaultListener<TransformationUpdate>) {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		let messages = message_bus.new_scope("inspector-test-world");

@@ -26,7 +26,7 @@ use crate::ui::{
 	geometry::{Depth, Geometry, Position, Sizing},
 	primitive::Primitives,
 	style::{ConcreteStyle, EdgeFeather},
-	transform::Transform,
+	geometry::transform::Transform,
 };
 
 /// The `LayoutElement` struct stores an element positioned and sized for a viewport.
@@ -116,7 +116,7 @@ pub(crate) struct RenderPlacement {
 	pub(crate) clip: Option<Geometry>,
 	pub(crate) clip_mask: Option<ClipMask>,
 	/// The turn this element draws with; its position, size, clip, and mask are unrotated.
-	pub(crate) rotation: Option<crate::ui::transform::Rotation>,
+	pub(crate) rotation: Option<crate::ui::geometry::transform::Rotation>,
 	/// The inherited opacity, already multiplied through the element's ancestors.
 	pub(crate) opacity: f32,
 	/// The inherited visual scale, which curve points, stroke widths, glyph sizes, and unboxed paths follow.
@@ -135,7 +135,7 @@ pub(crate) struct RenderMotion {
 	pub(crate) position: [f32; 2],
 	pub(crate) size: [f32; 2],
 	/// The previous turn.
-	pub(crate) rotation: Option<crate::ui::transform::Rotation>,
+	pub(crate) rotation: Option<crate::ui::geometry::transform::Rotation>,
 	/// The previous clip, which the blur moves the current clip back to.
 	pub(crate) clip: Option<Geometry>,
 	/// The previous mask box, which the blur moves the current mask back to.

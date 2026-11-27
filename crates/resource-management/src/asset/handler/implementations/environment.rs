@@ -1,7 +1,7 @@
 /// The `EnvironmentMapAssetHandler` struct lets an asset manager bake image-based lighting from standalone
 /// `.environment.bead` assets.
 ///
-/// Lighting comes from the IBL generator of the shared [`ImageProcessor`](crate::processors::image::ImageProcessor).
+/// Lighting comes from the IBL generator of the shared [`ImageProcessor`](crate::processing::processors::image::ImageProcessor).
 #[derive(Default)]
 pub struct EnvironmentMapAssetHandler;
 
@@ -380,9 +380,9 @@ mod tests {
 		let resource_storage = MemoryStorageBackend::new();
 		let mut asset_manager = AssetManager::new(source_storage, resource_storage);
 
-		asset_manager.set_image_processor(crate::processors::image::ImageProcessor::new(
-			crate::resources::mips::MipGenerator::Cpu,
-			crate::ibl::IBLGenerator::unavailable_for_test(),
+		asset_manager.set_image_processor(crate::processing::processors::image::ImageProcessor::new(
+			crate::resources::image::mips::MipGenerator::Cpu,
+			crate::processing::ibl::IBLGenerator::unavailable_for_test(),
 		));
 		asset_manager.add_asset_handler(EnvironmentMapAssetHandler);
 		asset_manager
@@ -406,4 +406,4 @@ use super::{
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
 use crate::asset::handler::PrimaryStored;
-use crate::processors::image::decode_rgba16f_in;
+use crate::processing::processors::image::decode_rgba16f_in;

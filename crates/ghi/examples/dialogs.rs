@@ -3,7 +3,7 @@
 //! Press O to open files, F to pick a folder, S to save, C to pick a color, and M to show a message. Hold Shift to
 //! open the dialog without a parent window. Press Escape or close the window to quit.
 
-use ghi::window::{App, AppEvents, Buttons, Dialog, Event, Events, Features, FileFilter, MessageLevel, Wait, input::Keys};
+use ghi::platform::window::{App, AppEvents, Buttons, Dialog, Event, Events, Features, FileFilter, MessageLevel, Wait, input::Keys};
 
 fn main() -> Result<(), String> {
 	let mut app = App::new("dialogs")?;

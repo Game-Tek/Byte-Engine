@@ -5,11 +5,11 @@
 //! lightmaps, binds each page in the slot it hands out, and reads each instance's record from it when the instance
 //! appears or the lightmap changes.
 
-use resource_management::resources::lightmap::LightmapInstance;
+use resource_management::resources::geometry::lightmap::LightmapInstance;
 use utils::hash::HashMap;
 
 use super::layout::MAX_LIGHTMAPS;
-use super::shader_data::InstanceLightmap;
+use super::layout::shader_data::InstanceLightmap;
 use crate::core::handle::Handle;
 
 /// The `Lightmaps` struct keeps the one lightmap the world names resident, so instances read their rectangle from it.

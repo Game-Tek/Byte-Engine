@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use byte_engine::application::graphics::configure_default_baking;
 use resource_management::{
 	ProcessedAsset, ResourceId,
-	beld::{self, OutputFormat, Payload},
+	tools::beld::{self, OutputFormat, Payload},
 	resource::{ReDBStorageBackend, WriteStorageBackend as _},
 	resources::audio::Audio,
 	types::BitDepths,

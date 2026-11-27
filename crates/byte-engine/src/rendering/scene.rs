@@ -2,6 +2,10 @@
 //!
 //! See [scenes](/docs/reference/rendering#scenes).
 
+pub mod adoption;
+pub mod renderable;
+pub mod shown_transforms;
+pub(super) mod pose;
 /// The `SceneId` struct names one scene to the renderer, so scene pipelines, lights, fog, and render images know
 /// which objects they belong to.
 ///

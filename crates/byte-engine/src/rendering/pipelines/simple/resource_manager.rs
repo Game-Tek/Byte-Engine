@@ -1,7 +1,7 @@
 //! Loader-thread mesh residency and shared scene storage for the Simple pipeline.
 //!
 //! Use this module as the smallest concrete guide for implementing
-//! [`crate::rendering::loading`] in another renderer. Simple supports
+//! [`crate::rendering::resources::loading`] in another renderer. Simple supports
 //! generated meshes and baked static meshes. It consumes only `vec3f` positions
 //! and triangle indices, converts indices to one mesh-local `u16` stream, and
 //! has no texture path. These are renderer capabilities, not restrictions of
@@ -39,7 +39,7 @@ use ghi::context::ContextCreate as _;
 use resource_management::{
 	Reference,
 	resource::ReadTargets,
-	resources::mesh::Mesh as ResourceMesh,
+	resources::geometry::mesh::Mesh as ResourceMesh,
 	types::{IndexStreamTypes, Streams, VertexSemantics},
 };
 use smallvec::smallvec;
@@ -47,10 +47,10 @@ use smallvec::smallvec;
 use crate::{
 	core::EntityHandle,
 	rendering::{
-		loading::{BufferRegion, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane},
-		loading::{StagingLease, UploadStagingArena},
+		resources::loading::{BufferRegion, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane},
+		resources::loading::{StagingLease, UploadStagingArena},
 		mesh::generator::{GeneratedIndexError, MeshGenerator, validate_triangle_indices},
-		renderable::mesh::{MeshKey, MeshSource},
+		scene::renderable::mesh::{MeshKey, MeshSource},
 	},
 };
 
@@ -200,10 +200,10 @@ impl SimpleResourceStore {
 	/// Share this store between the loader and pipeline manager.
 	pub(crate) fn new(context: &mut ghi::implementation::Context) -> Self {
 		let vertex_positions_buffer = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Vertex | ghi::Uses::TransferDestination).name("Vertex Positions"),
+			ghi::resources::buffer::Builder::new(ghi::Uses::Vertex | ghi::Uses::TransferDestination).name("Vertex Positions"),
 		);
 		let indices_buffer =
-			context.build_buffer(ghi::buffer::Builder::new(ghi::Uses::Index | ghi::Uses::TransferDestination).name("Indices"));
+			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Index | ghi::Uses::TransferDestination).name("Indices"));
 
 		Self {
 			vertex_positions_buffer,
@@ -501,10 +501,10 @@ async fn prepare_resource_mesh(
 			let (offset, target) = allocator.take_with_offset_aligned(range.len(), 4);
 			debug_assert_eq!(offset, range.start);
 			if !target.is_empty() {
-				targets.push(resource_management::stream::StreamMut::new(name, target));
+				targets.push(resource_management::resource::stream::StreamMut::new(name, target));
 			}
 		}
-		targets.push(resource_management::stream::StreamMut::new(
+		targets.push(resource_management::resource::stream::StreamMut::new(
 			"level[0].TriangleIndices",
 			indices,
 		));

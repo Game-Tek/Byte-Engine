@@ -3,14 +3,14 @@
 use resource_management::{
 	AssetHandler, BakeContext, ProcessedAsset, ResourceId,
 	asset::handler::LoadErrors,
-	processors::{ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding},
+	processing::processors::{ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding},
 	resources::{
 		image::Image,
-		level::Level,
-		lightmap::LightmapModel,
-		material::{Shader, VariantModel},
-		mesh::MeshModel,
-		pipeline::Pipeline,
+		geometry::level::Level,
+		geometry::lightmap::LightmapModel,
+		shading::material::{Shader, VariantModel},
+		geometry::mesh::MeshModel,
+		shading::pipeline::Pipeline,
 	},
 	types::Gamma,
 };
@@ -20,25 +20,25 @@ use utils::Extent;
 use crate::core::{
 	factory::CreateMessage,
 	handle::Handle,
-	listener::{DefaultListener, Listener},
-	message_bus::MessageScope,
+	messaging::listener::{DefaultListener, Listener},
+	messaging::message_bus::MessageScope,
 };
 use crate::gameplay::{
 	Spawner,
 	level::{Loaded, Placement},
 };
-use crate::rendering::lightmaps::bead::LightmapBead;
-use crate::rendering::lightmaps::gpu::{LIGHTMAP_DILATE_PIPELINE, LIGHTMAP_TRACE_SHADER, TraceSettings, trace};
-use crate::rendering::lightmaps::scene::{LevelScene, SceneMesh};
-use crate::rendering::lights::Lights;
+use crate::rendering::lighting::lightmaps::bead::LightmapBead;
+use crate::rendering::lighting::lightmaps::gpu::{LIGHTMAP_DILATE_PIPELINE, LIGHTMAP_TRACE_SHADER, TraceSettings, trace};
+use crate::rendering::lighting::lightmaps::scene::{LevelScene, SceneMesh};
+use crate::rendering::lighting::lights::Lights;
 use crate::rendering::pipelines::visibility::{
 	geometry::GENERATED_MESH_MATERIAL, layout::MAX_LIGHTMAP_PAGES, ray_tracing::DEFAULT_HIT_SHADER,
 };
-use crate::rendering::pipelines::visibility::{scene::light_data, shadow_selection::LightShadow};
-use crate::rendering::renderable::mesh::MeshSource;
-use crate::rendering::renderable::mesh::RenderableMesh;
+use crate::rendering::pipelines::visibility::{scene::light_data, shadows::shadow_selection::LightShadow};
+use crate::rendering::scene::renderable::mesh::MeshSource;
+use crate::rendering::scene::renderable::mesh::RenderableMesh;
 use crate::rendering::{ConeLight, DirectionalLight, Lightmap, PointLight};
-use crate::space::Transform;
+use crate::simulation::space::Transform;
 
 const DOCS_PATH: &str = "reference/assets#lightmaps";
 const LIGHTMAP_UVS_DOCS_PATH: &str = "reference/assets#lightmap-uvs";
@@ -48,7 +48,7 @@ const LIGHTMAP_UVS_DOCS_PATH: &str = "reference/assets#lightmap-uvs";
 ///
 /// Baking a lightmap bakes its level and everything the level draws first, then path traces the light on the GPU with
 /// the same meshes, materials, and closest-hit shaders the renderer uses, and stores one
-/// [`Lightmap`](resource_management::resources::lightmap::Lightmap) under the file's ID. It needs a GPU that traces
+/// [`Lightmap`](resource_management::resources::geometry::lightmap::Lightmap) under the file's ID. It needs a GPU that traces
 /// rays. `configure_default_baking` registers it
 /// when `render.baked-gi.enabled` is set; next, name the lightmap in the level with the `lightmap` kind.
 #[derive(Clone, Copy, Debug, Default)]
@@ -310,11 +310,11 @@ fn drain<T: Clone + Send + Sync + 'static>(listener: &mut DefaultListener<Create
 #[cfg(test)]
 mod tests {
 	use math::Point;
-	use resource_management::asset::handler::implementations::level::bake_level;
+	use resource_management::asset::handler::implementations::models::level::bake_level;
 
 	use super::collect_level;
-	use crate::rendering::renderable::mesh::MeshSource;
-	use crate::space::Transform;
+	use crate::rendering::scene::renderable::mesh::MeshSource;
+	use crate::simulation::space::Transform;
 
 	const LEVEL: &str = r#"{ entities: [
 		{ components: { name: "sun", directional_light: { color: { kelvin: 5500 }, intensity: { illuminance: { lux: 1000 } } } } },

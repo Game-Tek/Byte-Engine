@@ -57,11 +57,11 @@ use crate::{
 	core::{
 		factory::CreateMessage,
 		handle::Handle,
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
-	time::Time,
+	simulation::time::Time,
 };
 
 type BoxedTask = Pin<Box<dyn Future<Output = ()> + 'static>>;

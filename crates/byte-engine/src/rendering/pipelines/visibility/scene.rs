@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use smallvec::SmallVec;
 use utils::hash::HashMap;
 use utils::{AvailabilityHandle, StableVec, StableVecHandle};
@@ -18,20 +18,20 @@ use super::layout::{
 	SHADOW_VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
-use super::lod::MeshLods;
-use super::renderables::Renderables;
-use super::residency::ResidencySlot;
-use super::shader_data::{
+use super::geometry::lod::MeshLods;
+use super::geometry::renderables::Renderables;
+use super::geometry::residency::ResidencySlot;
+use super::layout::shader_data::{
 	IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE, ShaderFrame, ShaderMesh,
 	ShaderViewData,
 };
-use super::shadow_selection::{LightShadow, sun_cascade_view};
-use super::skinning::SkinningDispatch;
+use super::shadows::shadow_selection::{LightShadow, sun_cascade_view};
+use super::geometry::skinning::SkinningDispatch;
 use crate::core::handle::Handle;
-use crate::rendering::lights::Lights;
-use crate::rendering::renderable::mesh::MeshKey;
-use crate::space::transform::Transform;
-use crate::space::{Orientable as _, Positionable as _};
+use crate::rendering::lighting::lights::Lights;
+use crate::rendering::scene::renderable::mesh::MeshKey;
+use crate::simulation::space::transform::Transform;
+use crate::simulation::space::{Orientable as _, Positionable as _};
 
 /// The `Instance` struct identifies one dense shader mesh a raster phase lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +203,7 @@ pub struct VisibilityScene {
 	pub(crate) lights: StableVec<(Handle, Lights, Transform)>,
 	/// Light slots grouped by light handle.
 	pub(crate) light_handles: HashMap<Handle, SmallVec<[StableVecHandle; 1]>>,
-	/// The layout of [`Self::descriptor_set`], reflected from [`super::set_layouts::SCENE`].
+	/// The layout of [`Self::descriptor_set`], reflected from [`super::layout::set_layouts::SCENE`].
 	pub(crate) layout: crate::rendering::SetLayout,
 	/// The scene descriptor set every visibility pass binds.
 	pub(crate) descriptor_set: ghi::DescriptorSetHandle,
@@ -449,7 +449,7 @@ mod tests {
 	use maths_rs::Vec3f;
 
 	use super::*;
-	use crate::rendering::lights::{DirectionalLight, LightColor, PhotometricIntensity, PointLight};
+	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, PhotometricIntensity, PointLight};
 
 	#[test]
 	fn ies_light_data_rotates_the_c0_tangent_with_the_retained_transform() {

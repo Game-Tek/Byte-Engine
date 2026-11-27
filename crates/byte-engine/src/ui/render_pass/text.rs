@@ -69,7 +69,7 @@ pub(super) struct UiGlyphAtlas {
 	/// Whether the GPU image needs the whole atlas at the next upload, as it does before its first and after a reset.
 	full_upload: bool,
 	/// The regions the next upload copies; empty while the GPU image matches the CPU pixels.
-	pending: Vec<ghi::image::Region>,
+	pending: Vec<ghi::resources::image::Region>,
 	resized: bool,
 }
 
@@ -197,7 +197,7 @@ impl UiGlyphAtlas {
 				dirty.size[0] += padded_width;
 				dirty.size[1] = dirty.size[1].max(padded_height);
 			} else {
-				self.pending.push(ghi::image::Region {
+				self.pending.push(ghi::resources::image::Region {
 					offset: [x, y],
 					size: [padded_width, padded_height],
 				});
@@ -281,7 +281,7 @@ impl UiGlyphAtlas {
 
 	/// Hands every region the GPU image needs since the last upload to `copy`, with the atlas pixels from its first
 	/// texel and the atlas row stride, then marks the atlas uploaded.
-	pub(super) fn drain_pending(&mut self, mut copy: impl FnMut(ghi::image::Region, &[u8], usize)) {
+	pub(super) fn drain_pending(&mut self, mut copy: impl FnMut(ghi::resources::image::Region, &[u8], usize)) {
 		for region in self.pending.drain(..) {
 			let start = (region.offset[1] * self.size + region.offset[0]) as usize;
 			copy(region, &self.pixels[start..], self.size as usize);
@@ -290,8 +290,8 @@ impl UiGlyphAtlas {
 	}
 
 	/// Returns the region that covers the whole atlas.
-	fn whole_region(&self) -> ghi::image::Region {
-		ghi::image::Region {
+	fn whole_region(&self) -> ghi::resources::image::Region {
+		ghi::resources::image::Region {
 			offset: [0, 0],
 			size: [self.size, self.size],
 		}

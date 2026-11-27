@@ -526,7 +526,7 @@ impl AssetManager {
 			)
 		};
 		let url = ResourceId::new(id);
-		let semantic = crate::processors::image::guess_semantic_from_name(url.get_base());
+		let semantic = crate::processing::processors::image::guess_semantic_from_name(url.get_base());
 		let backend = &self.storage_backend;
 		let spec = backend
 			.load_sidecar(url)
@@ -3262,7 +3262,7 @@ use crate::{
 	},
 	r#async::BoxedFuture,
 	online_docs_url,
-	processors::image::ImageProcessor,
+	processing::processors::image::ImageProcessor,
 	resource::{self, DynStorageBackend as DynResourceStorageBackend, StorageBackend as ResourceStorageBackend},
 	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},
 };

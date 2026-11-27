@@ -116,10 +116,10 @@ Now write the Rust code that builds the booth.
    use byte_engine::{
    	application::graphics::{self, GraphicsApplication},
    	core::Creator as _,
-   	space::transform::Transform,
+   	simulation::space::transform::Transform,
    	math::{Degrees, Point, Vector},
-   	physics::{Body, BodyTypes, LocalSpace, Shapes},
-   	rendering::{Camera, RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window},
+   	simulation::physics::{Body, BodyTypes, LocalSpace, Shapes},
+   	rendering::{Camera, RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window},
    	utils::Extent,
    };
    ```
@@ -210,7 +210,7 @@ lights it yet. You turn the lights on in the next step.
 
 ## Rust API
 
-- [`RenderableMesh`](/docs/api/latest/byte_engine/rendering/renderable/mesh/RenderableMesh)
+- [`RenderableMesh`](/docs/api/latest/byte_engine/rendering/scene/renderable/mesh/RenderableMesh)
 - [`BoxMeshGenerator`](/docs/api/latest/byte_engine/rendering/mesh/generator/box/BoxMeshGenerator)
-- [`Body`](/docs/api/latest/byte_engine/physics/body/Body)
-- [`Shapes`](/docs/api/latest/byte_engine/physics/collider/Shapes)
+- [`Body`](/docs/api/latest/byte_engine/simulation/physics/body/Body)
+- [`Shapes`](/docs/api/latest/byte_engine/simulation/physics/collider/Shapes)

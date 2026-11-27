@@ -243,7 +243,7 @@ pub(super) fn resolve_nodes(info: &DatabaseInfo, skeleton: &Skeleton) -> Result<
 
 #[cfg(test)]
 pub(super) mod tests {
-	use resource_management::resources::animation::Animation;
+	use resource_management::resources::geometry::animation::Animation;
 
 	use super::*;
 	use crate::animation::matching::{

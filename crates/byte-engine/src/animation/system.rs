@@ -20,17 +20,17 @@ use crate::{
 		},
 	},
 	core::{
-		alley::Alley,
-		channel::{Channel, DefaultChannel},
+		execution::alley::Alley,
+		messaging::channel::{Channel, DefaultChannel},
 		factory::CreateMessage,
 		handle::Handle,
-		listener::{DefaultListener, Listener},
-		message::{DeleteMessage, Message},
-		message_bus::MessageScope,
-		publisher::Publisher,
-		targeted_message::TargetedMessagePublisher,
+		messaging::listener::{DefaultListener, Listener},
+		messaging::message::{DeleteMessage, Message},
+		messaging::message_bus::MessageScope,
+		messaging::publisher::Publisher,
+		messaging::targeted_message::TargetedMessagePublisher,
 	},
-	time::Time,
+	simulation::time::Time,
 };
 
 /// The `Animator` struct is the request to play one graph on one entity, created through the world under the handle
@@ -146,7 +146,7 @@ impl TargetedMessagePublisher<Option<LookTarget>> for MessageScope {
 ///
 /// Create it with [`Self::new`] before the animators it must play and [register](Self::register) their graphs, then
 /// call [`Self::step`] once per frame after your requests for that frame and before the systems that read
-/// transforms, such as [`Physics::step`](crate::physics::Physics::step). Read what each animator plays, and the root
+/// transforms, such as [`Physics::step`](crate::simulation::physics::Physics::step). Read what each animator plays, and the root
 /// motion to move it by, from the [`RootMotionUpdate`] each step posts.
 pub struct AnimationSystem {
 	pool: AnimationPool,
@@ -386,8 +386,8 @@ mod tests {
 	use resource_management::{
 		Reference,
 		resources::{
-			animation::{Animation, NodeTrack, TranslationCurve},
-			skeleton::{LocalTransform, Skeleton},
+			geometry::animation::{Animation, NodeTrack, TranslationCurve},
+			geometry::skeleton::{LocalTransform, Skeleton},
 		},
 	};
 
@@ -399,7 +399,7 @@ mod tests {
 			packed::PackedAnimationData,
 			test_node,
 		},
-		core::{Creator as _, message_bus::MessageBus, targeted_message::MessageTargeter as _},
+		core::{Creator as _, messaging::message_bus::MessageBus, messaging::targeted_message::MessageTargeter as _},
 		math,
 	};
 

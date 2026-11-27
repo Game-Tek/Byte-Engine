@@ -82,7 +82,7 @@ impl FrameKey {
 	/// [`crate::MAX_FRAMES_IN_FLIGHT`].
 	///
 	/// Use it to track which copies already hold data that changed, so a copy is rewritten only on a frame that owns
-	/// it. [`crate::frame::Frame::map`] already resolves this frame's copy.
+	/// it. [`crate::submission::frame::Frame::map`] already resolves this frame's copy.
 	pub fn sequence_index(&self) -> u8 {
 		self.sequence_index
 	}

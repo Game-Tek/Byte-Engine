@@ -53,7 +53,7 @@ pub(super) fn baked_asset(source: &str, features: super::super::VisibilityFeatur
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
 	let builtins = besl::Builtins::new();
-	let root = crate::rendering::shader_vm_test::with_engine_modules(source);
+	let root = crate::rendering::shaders::shader_vm_test::with_engine_modules(source);
 	let program = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(root)).expect(
 		"Failed to link a baked visibility shader. The most likely cause is a statement that reads what a left-out feature's block declared.",
 	);
@@ -272,7 +272,7 @@ pub(super) fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
 	let reaches_trace = |features| {
-		let source = crate::rendering::shader_vm_test::with_engine_modules(&asset_source!("sun-visibility.besl"));
+		let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(&asset_source!("sun-visibility.besl"));
 		let root = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source))
 			.expect("sun visibility should link");
 		let main = root.get_main().expect("sun visibility should contain main");
@@ -668,10 +668,10 @@ pub(super) fn contact_shadows_leave_an_open_floor_lit() {
 
 /// Builds the light record the pipeline uploads for `light` at `position`, facing `direction`.
 pub(super) fn uploaded_light(
-	light: crate::rendering::lights::Lights,
+	light: crate::rendering::lighting::lights::Lights,
 	position: math::Point,
 	direction: math::UnitVector,
-) -> super::super::shader_data::LightData {
-	let transform = crate::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
-	super::super::scene::light_data(&light, &transform, super::super::shadow_selection::LightShadow::None, None)
+) -> super::super::layout::shader_data::LightData {
+	let transform = crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
+	super::super::scene::light_data(&light, &transform, super::super::shadows::shadow_selection::LightShadow::None, None)
 }

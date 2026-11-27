@@ -3,9 +3,9 @@
 
 use utils::Extent;
 
-use crate::bemx;
+use crate::formats::bemx;
 use crate::resource::storage_backend::Query;
-use crate::resources::material::{SetInterface, Shader, ShaderInterface, SpecializationConstant, VariantModel};
+use crate::resources::shading::material::{SetInterface, Shader, ShaderInterface, SpecializationConstant, VariantModel};
 use crate::shader::artifact::finalize_platform_shader_artifact;
 use crate::shader::besl::backends::platform::{
 	LoweredPlatformShader, PlatformShaderCompiler, PlatformShaderLanguage, PlatformToolchain,
@@ -43,7 +43,7 @@ pub trait ProgramGenerator: Send + Sync {
 	/// Builds the BESL program that evaluates `graph` for a material whose parameters are `parameters`, in the order
 	/// the renderer binds them, and the settings of the stage it runs in, or `None` when the renderer evaluates its
 	/// materials in shaders it assembles after the bake instead. The bake names the settings after the shader it stores
-	/// and stores the material's [`MaterialProgram`](crate::resources::material::MaterialProgram) either way.
+	/// and stores the material's [`MaterialProgram`](crate::resources::shading::material::MaterialProgram) either way.
 	///
 	/// `modules` holds the files of [`Self::module_sets`]. Returns the error text to report when the graph needs
 	/// something the renderer cannot supply, such as a parameter `parameters` does not declare.
@@ -180,7 +180,7 @@ pub struct AssembledMaterial<'a> {
 	pub graph: &'a bemx::Graph,
 	/// The parameters the program binds, in binding order.
 	pub parameters: &'a [MaterialParameter],
-	/// See [`MaterialProgram::identity`](crate::resources::material::MaterialProgram::identity).
+	/// See [`MaterialProgram::identity`](crate::resources::shading::material::MaterialProgram::identity).
 	pub identity: u64,
 	/// The components of every static value parameter of [`Self::parameters`], in their order.
 	pub static_values: &'a [Vec<f32>],
@@ -448,11 +448,11 @@ impl PreparedBeslShader {
 	}
 
 	/// Gives the specialization constants of this shader's HLSL the values of `constants`, for the DX12 variants a
-	/// bake compiles beside the shader; see [`crate::resources::material::ShaderVariants`].
+	/// bake compiles beside the shader; see [`crate::resources::shading::material::ShaderVariants`].
 	///
 	/// DX12 has no specialization constants, so each variant compiles the HLSL with the constants defined ahead of it.
 	/// Compile the result as any other shader, so it gets the same DXC flags.
-	pub(crate) fn define_hlsl_specialization(&mut self, constants: &[crate::resources::material::SpecializationConstant]) {
+	pub(crate) fn define_hlsl_specialization(&mut self, constants: &[crate::resources::shading::material::SpecializationConstant]) {
 		let defines = crate::shader::besl::backends::hlsl::specialization_defines(constants);
 		self.lowered.source.insert_str(0, &defines);
 	}

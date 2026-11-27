@@ -20,17 +20,17 @@ use utils::sync::{Mutex, RwLock};
 use crate::{
 	configuration::{Configuration, ConfigurationEvent, ConfigurationEventId, ConfigurationValue, Parameter},
 	core::{
-		channel::{Channel, DefaultChannel},
+		messaging::channel::{Channel, DefaultChannel},
 		factory::CreateMessage,
 		handle::Handle,
-		message::DeleteMessage,
-		message_bus::{MessageBus, MessageScope},
-		message_observer::{MessageObserver, ObservedEntity},
-		thread::Events,
+		messaging::message::DeleteMessage,
+		messaging::message_bus::{MessageBus, MessageScope},
+		messaging::message_observer::{MessageObserver, ObservedEntity},
+		execution::thread::Events,
 	},
 	gameplay::Name,
-	metrics::Metrics,
-	space::TransformationUpdate,
+	core::metrics::Metrics,
+	simulation::space::TransformationUpdate,
 };
 
 // Only the graphics application raises the event signal and the HTTP inspector reads events; headless builds leave both
@@ -307,7 +307,7 @@ impl DefaultInspector {
 
 	/// Returns the declared debug views and which are shown, or an empty, disabled catalog without a renderer.
 	#[cfg(feature = "headed")]
-	pub fn debug_views(&self) -> crate::rendering::debug_views::DebugViewCatalogState {
+	pub fn debug_views(&self) -> crate::rendering::debug::debug_views::DebugViewCatalogState {
 		self.debug_views.as_ref().map(|catalog| catalog.state()).unwrap_or_default()
 	}
 
@@ -442,15 +442,15 @@ mod tests {
 		configuration::Configuration,
 		core::{
 			Creator as _,
-			channel::{Channel as _, DefaultChannel},
+			messaging::channel::{Channel as _, DefaultChannel},
 			handle::Handle,
-			message::DeleteMessage,
-			message_bus::MessageBus,
+			messaging::message::DeleteMessage,
+			messaging::message_bus::MessageBus,
 		},
 		gameplay::Name,
-		metrics::Metrics,
+		core::metrics::Metrics,
 		rendering::{Camera, CameraUpdate},
-		space::{Transform, TransformationUpdate},
+		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	#[test]

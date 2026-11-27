@@ -343,7 +343,7 @@ pub(crate) fn is_texture_besl_type(name: &str) -> bool {
 
 /// Returns the value a specialization constant of the scalar BESL type `name` takes when the host passes none.
 ///
-/// The spelling is valid in GLSL, HLSL, and MSL. The types match the ones `ghi::pipelines::SpecializationConstant`
+/// The spelling is valid in GLSL, HLSL, and MSL. The types match the ones `ghi::resources::pipelines::SpecializationConstant`
 /// carries.
 fn specialization_default(name: &str) -> &'static str {
 	match name {

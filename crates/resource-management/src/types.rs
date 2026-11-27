@@ -116,7 +116,7 @@ impl VertexComponent {
 	/// Returns the stream every importer declares for `semantic`: its canonical format on channel 0.
 	///
 	/// Build importer vertex layouts from these, then pass them to
-	/// [`MeshProcessorSession::new`](crate::processors::mesh::MeshProcessorSession::new).
+	/// [`MeshProcessorSession::new`](crate::processing::processors::mesh::MeshProcessorSession::new).
 	pub fn canonical(semantic: VertexSemantics) -> Self {
 		let format = match semantic {
 			VertexSemantics::Position | VertexSemantics::Normal | VertexSemantics::BiTangent => "vec3f",
@@ -185,7 +185,7 @@ pub enum Streams {
 	Indices(IndexStreamTypes),
 	Meshlets,
 	/// The positions a coarser detail level draws its vertices at, in place of their `Vertices(Position)`, for a
-	/// primitive whose levels [preserve area](crate::processors::mesh::MeshLodSettings::preserve_area).
+	/// primitive whose levels [preserve area](crate::processing::processors::mesh::MeshLodSettings::preserve_area).
 	LevelPositions,
 }
 

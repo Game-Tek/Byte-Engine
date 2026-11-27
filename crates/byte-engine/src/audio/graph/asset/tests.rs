@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use resource_management::{
-	asset::handler::implementations::audio_graph::bake_audio_graph, resources::audio_graph::AudioGraph as BakedAudioGraph,
+	asset::handler::implementations::audio::audio_graph::bake_audio_graph, resources::audio::audio_graph::AudioGraph as BakedAudioGraph,
 };
 
 use super::super::{AudioGraph, AudioProcessor, PlaybackRate};

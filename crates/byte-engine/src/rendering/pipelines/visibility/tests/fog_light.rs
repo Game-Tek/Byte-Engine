@@ -47,7 +47,7 @@ pub(super) fn fog_light_parameters(
 /// Uploads `lights` into the light table at `exposure`, as the light cluster and fog light passes bind it.
 pub(super) fn light_table(
 	program: &ExecutableProgram,
-	lights: &[super::super::shader_data::LightData],
+	lights: &[super::super::layout::shader_data::LightData],
 	exposure: f32,
 ) -> besl::vm::Buffer {
 	let mut lighting = program.buffer(FOG_LIGHT_LIGHTING);
@@ -81,7 +81,7 @@ pub(super) fn light_table(
 pub(super) fn run_fog_light_tiles(
 	fog: &crate::rendering::ExponentialHeightFog,
 	sink: &crate::rendering::Sink,
-	lights: &[super::super::shader_data::LightData],
+	lights: &[super::super::layout::shader_data::LightData],
 	exposure: f32,
 	[column, row]: [u32; 2],
 ) -> u32 {
@@ -139,7 +139,7 @@ pub(super) struct FogLightShadows {
 /// channel.
 pub(super) fn run_fog_light(
 	fog: &crate::rendering::ExponentialHeightFog,
-	lights: &[super::super::shader_data::LightData],
+	lights: &[super::super::layout::shader_data::LightData],
 	depth: f32,
 	shadows: Option<FogLightShadows>,
 ) -> [f32; 4] {
@@ -194,8 +194,8 @@ pub(super) fn run_fog_light(
 }
 
 /// Returns a sun of `lux` lux whose light travels along `travel`, shadowed from view 1 when `shadowed`.
-pub(super) fn fog_light_sun(lux: f32, travel: math::UnitVector, shadowed: bool) -> super::super::shader_data::LightData {
-	use crate::rendering::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
+pub(super) fn fog_light_sun(lux: f32, travel: math::UnitVector, shadowed: bool) -> super::super::layout::shader_data::LightData {
+	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
 
 	let sun = Lights::Direction(
 		DirectionalLight::new(
@@ -208,12 +208,12 @@ pub(super) fn fog_light_sun(lux: f32, travel: math::UnitVector, shadowed: bool) 
 		.expect("physical directional light"),
 	);
 	let shadow = if shadowed {
-		super::super::shadow_selection::LightShadow::Directional { slot: 0 }
+		super::super::shadows::shadow_selection::LightShadow::Directional { slot: 0 }
 	} else {
-		super::super::shadow_selection::LightShadow::None
+		super::super::shadows::shadow_selection::LightShadow::None
 	};
 	let transform =
-		crate::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
+		crate::simulation::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
 	super::super::scene::light_data(&sun, &transform, shadow, None)
 }
 
@@ -323,7 +323,7 @@ pub(super) fn fog_light_of_an_unshadowed_sun_is_the_closed_form() {
 /// blinds of one keep all of a sun ahead of the camera, half of one 60° off the view ray, and none of one behind it.
 #[test]
 pub(super) fn fog_light_of_a_sun_follows_its_blinds() {
-	use crate::rendering::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
+	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
 
 	let density = 0.1;
 	let sun = |travel: math::UnitVector| {
@@ -339,8 +339,8 @@ pub(super) fn fog_light_of_a_sun_follows_its_blinds() {
 			.expect("physical directional light"),
 		);
 		let transform =
-			crate::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
-		super::super::scene::light_data(&light, &transform, super::super::shadow_selection::LightShadow::None, None)
+			crate::simulation::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
+		super::super::scene::light_data(&light, &transform, super::super::shadows::shadow_selection::LightShadow::None, None)
 	};
 	// Isotropic fog, so only the blinds depend on the angle. The camera looks along +Z.
 	let fog = uniform_fog(density, 0.0, 1);
@@ -450,8 +450,8 @@ pub(super) fn fog_light_of_a_cone_light_stays_inside_its_cone() {
 /// Returns the work buffer's items, its ranges' first items and workgroup counts, and the dispatch records, of a
 /// work buffer with room for `capacity` items after its ranges.
 pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-	use super::super::mesh_dispatch::RANGE_LANES;
-	use super::super::shader_data::MESH_FLAG_HIDDEN;
+	use super::super::geometry::mesh_dispatch::RANGE_LANES;
+	use super::super::layout::shader_data::MESH_FLAG_HIDDEN;
 
 	const GROUP: usize = 32;
 	let count = asset!("work-count.besl");
@@ -569,8 +569,8 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 }
 
 /// Returns a white local light of 100 cd, which reaches 10 m at an exposure of 1/1024.
-pub(super) fn light_cluster_fixture_light(cone: bool) -> crate::rendering::lights::Lights {
-	use crate::rendering::lights::{ConeLight, LightColor, Lights, PhotometricIntensity, PointLight};
+pub(super) fn light_cluster_fixture_light(cone: bool) -> crate::rendering::lighting::lights::Lights {
+	use crate::rendering::lighting::lights::{ConeLight, LightColor, Lights, PhotometricIntensity, PointLight};
 
 	let color = LightColor::LinearSrgb([1.0, 1.0, 1.0]);
 	let intensity = PhotometricIntensity::LuminousIntensity {
@@ -594,9 +594,9 @@ pub(super) fn light_cluster_fixture_light(cone: bool) -> crate::rendering::light
 
 /// Runs the light-cluster pass for one cluster, seen by [`fixture_camera`] at an aspect ratio of one, and returns its
 /// first two mask words.
-pub(super) fn run_light_clusters(lights: &[super::super::shader_data::LightData], exposure: f32, cluster: u32) -> [u32; 2] {
+pub(super) fn run_light_clusters(lights: &[super::super::layout::shader_data::LightData], exposure: f32, cluster: u32) -> [u32; 2] {
 	let program = asset!("light-clusters.besl");
-	let parameters = super::super::shader_data::LightClusterParameters::from(fixture_camera(1.0));
+	let parameters = super::super::layout::shader_data::LightClusterParameters::from(fixture_camera(1.0));
 	let mut cluster_parameters = program.buffer("light_cluster_parameters");
 	for (field, value) in [
 		("view", Value::Mat4x3F(bytemuck::cast(parameters.view))),
@@ -634,7 +634,7 @@ pub(super) fn light_cluster_index(column: u32, row: u32, slice: u32) -> u32 {
 pub(super) fn light_clusters_hold_the_lights_whose_reach_touches_them() {
 	use math::{Point, UnitVector};
 
-	use crate::rendering::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
+	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
 
 	let forward = UnitVector::z_axis();
 	let sun = Lights::Direction(
@@ -660,7 +660,7 @@ pub(super) fn light_clusters_hold_the_lights_whose_reach_touches_them() {
 	];
 	// Lights without reach fill the rest of the first mask word, so the last light, in front again, lands in the second
 	// word.
-	lights.resize(40, super::super::shader_data::LightData::default());
+	lights.resize(40, super::super::layout::shader_data::LightData::default());
 	lights.push(in_front);
 
 	// Slice 18 spans about 17 m to 21 m of view depth, and slice 8 spans 1 m to 1.33 m. Column 8 and row 4 sit just

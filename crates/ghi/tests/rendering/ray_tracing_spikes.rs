@@ -159,12 +159,12 @@ impl Spike {
 		let table = device.create_shader_binding_table(None);
 		device.write_shader_binding_table(table, pipeline, &(0..groups).collect::<Vec<_>>());
 		let record_buffer = device.build_buffer::<[u32]>(
-			ghi::buffer::Builder::new(Uses::Storage)
+			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(records.len())
 				.host_access(HostAccess::Write),
 		);
 		buffer_contents(device, record_buffer).copy_from_slice(records);
-		let results = device.build_buffer::<[[f32; 4]]>(ghi::buffer::Builder::new(Uses::Storage).length(records.len()));
+		let results = device.build_buffer::<[[f32; 4]]>(ghi::resources::buffer::Builder::new(Uses::Storage).length(records.len()));
 		let set = device.create_descriptor_set(None, &self.layout);
 		device.write(&[
 			ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(0), record_buffer.into()),

@@ -28,7 +28,7 @@ impl GraphicsApplication {
 		self.launch_deferred_tasks_thread();
 	}
 
-	/// Runs the application's deferred loading tasks and its [`Loader`](crate::rendering::loading::Loader) on one
+	/// Runs the application's deferred loading tasks and its [`Loader`](crate::rendering::resources::loading::Loader) on one
 	/// application-owned loading thread.
 	///
 	/// Launch the thread after every subsystem has registered its loading work with
@@ -64,7 +64,7 @@ impl GraphicsApplication {
 	/// In debug builds, connects the asset directory to the resource manager, with the bake services and asset handlers
 	/// `configure` installs for the application's parameters.
 	///
-	/// Pass the function the application's own BELD passes to `resource_management::beld::run`, such as
+	/// Pass the function the application's own BELD passes to `resource_management::tools::beld::run`, such as
 	/// [`configure_default_baking`], so a debug run and a release bake produce the same resources. Release builds
 	/// intentionally leave the manager without asset processors and must receive their complete resource store from BELD.
 	#[cfg_attr(not(debug_assertions), allow(unused_variables))]
@@ -285,7 +285,7 @@ pub(crate) type DeferredTask = Box<dyn FnOnce(&compio::runtime::Runtime) + Send>
 /// shares, then the material, model, image, font, terrain, audio, and standalone-shader handlers, for the visibility renderer
 /// configured by the `render` scope of `parameters`.
 ///
-/// Pass it to [`GraphicsApplication::setup_default_resource_and_asset_management`] and to `resource_management::beld::run`, so a debug run
+/// Pass it to [`GraphicsApplication::setup_default_resource_and_asset_management`] and to `resource_management::tools::beld::run`, so a debug run
 /// and a baked store produce the same resources from the same assets with the same services. An application with its
 /// own formats calls it, then adds its handlers with [`AssetManager::add_asset_handler`], in one function it passes to
 /// both.
@@ -376,33 +376,33 @@ use resource_management::parameters::Parameters as _;
 use resource_management::{
 	asset::{
 		handler::implementations::{
-			audio_graph::AudioGraphAssetHandler,
-			bema::{BEMAAssetHandler, WORLD_DOMAIN, shader_variants_resources},
-			besl::BESLShaderAssetHandler,
+			audio::audio_graph::AudioGraphAssetHandler,
+			shaders::bema::{BEMAAssetHandler, WORLD_DOMAIN, shader_variants_resources},
+			shaders::besl::BESLShaderAssetHandler,
 			environment::EnvironmentMapAssetHandler,
-			exr::EXRAssetHandler,
-			fbx::FBXAssetHandler,
-			flipbook::FlipbookAssetHandler,
+			images::exr::EXRAssetHandler,
+			models::fbx::FBXAssetHandler,
+			images::flipbook::FlipbookAssetHandler,
 			font::FontAssetHandler,
-			fusion::FusionAssetHandler,
-			gltf::GLTFAssetHandler,
-			ies::IESAssetHandler,
-			image::ImageAssetHandler,
-			level::LevelAssetHandler,
-			lut::LUTAssetHandler,
-			ogg::OGGAssetHandler,
-			particles::ParticleSystemAssetHandler,
-			pipeline::PipelineAssetHandler,
-			prefab::PrefabAssetHandler,
-			svg::SvgAssetHandler,
-			terrain::TerrainAssetHandler,
-			wav::WAVAssetHandler,
+			shaders::fusion::FusionAssetHandler,
+			models::gltf::GLTFAssetHandler,
+			images::ies::IESAssetHandler,
+			images::image::ImageAssetHandler,
+			models::level::LevelAssetHandler,
+			images::lut::LUTAssetHandler,
+			audio::ogg::OGGAssetHandler,
+			shaders::particles::ParticleSystemAssetHandler,
+			shaders::pipeline::PipelineAssetHandler,
+			models::prefab::PrefabAssetHandler,
+			images::svg::SvgAssetHandler,
+			models::terrain::TerrainAssetHandler,
+			audio::wav::WAVAssetHandler,
 		},
 		manager::AssetManager,
 	},
-	ibl::IBLGenerator,
-	processors::image::ImageProcessor,
-	resources::mips::{MipGenerator, gpu::MaterialMipGenerator},
+	processing::ibl::IBLGenerator,
+	processing::processors::image::ImageProcessor,
+	resources::image::mips::{MipGenerator, gpu::MaterialMipGenerator},
 };
 use tracing::debug_span;
 use utils::Extent;
@@ -420,13 +420,13 @@ use crate::{
 		sample_loader::{AudioLoadSource, AudioSampleLoader, AudioSamplePoolConfig},
 	},
 	core::{
-		listener::Listener as _,
-		message::DeleteMessage,
-		thread::{Events, Thread},
+		messaging::listener::Listener as _,
+		messaging::message::DeleteMessage,
+		execution::thread::{Events, Thread},
 	},
 	input::utils::{
 		register_gamepad_device_class, register_keyboard_device_class, register_mouse_device_class,
 		register_pointer_device_class,
 	},
-	rendering::window::Window,
+	rendering::targets::window::Window,
 };

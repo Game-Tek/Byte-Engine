@@ -11,7 +11,7 @@ const FRAMES: u64 = MAX_FRAMES_IN_FLIGHT as u64 + 1;
 /// Builds a square image of `side` pixels for counters to time clears of.
 fn clear_target(device: &mut impl ghi::context::Context, side: u32) -> ImageHandle {
 	device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Clear | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Clear | Uses::TransferSource)
 			.name("Counter Target")
 			.extent(Extent::square(side)),
 	)
@@ -145,9 +145,9 @@ pub(super) fn counters_ended_after_the_last_dispatch_resolve(
 /// Builds a compute pipeline that writes every texel of a 64-pixel square image, one invocation per texel, and the
 /// set that binds the image, for the tests that measure dispatches.
 fn image_fill_pipeline(device: &mut impl ghi::context::Context) -> (ghi::PipelineHandle, ghi::DescriptorSetHandle) {
-	let image_resource = ghi::shader::ShaderResourceDescriptor::single(
-		ghi::shader::ResourceSlot::new(0),
-		ghi::shader::ResourceKind::StorageImage,
+	let image_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(0),
+		ghi::resources::shader::ResourceKind::StorageImage,
 		ghi::AccessPolicies::WRITE,
 	);
 	let layout = ghi::DescriptorSetLayout::new("Counter Target", [image_resource]);
@@ -198,7 +198,7 @@ fn image_fill_pipeline(device: &mut impl ghi::context::Context) -> (ghi::Pipelin
 		ShaderParameter::new(&compute_shader, ShaderTypes::Compute),
 	));
 	let image = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage)
 			.name("Counter Dispatch Target")
 			.extent(Extent::square(64)),
 	);

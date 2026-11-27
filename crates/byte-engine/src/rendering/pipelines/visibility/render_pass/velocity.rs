@@ -5,12 +5,12 @@
 //! temporal antialiasing or motion blur; see the temporal antialiasing design note.
 
 use ghi::context::ContextCreate as _;
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use math::{Matrix, inverse};
 use utils::Extent;
 
 use super::{ComputeStage, Pipelines, SinkHistory};
-use crate::rendering::pipelines::visibility::set_layouts;
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink, TargetId, View};
 
 /// The velocity and model store pipelines, named as [`Pipelines::request`] takes them.
@@ -40,10 +40,10 @@ pub(crate) fn create_velocity_targets(
 ) -> VelocityTargets {
 	let uses = ghi::Uses::Storage | ghi::Uses::Image;
 	let reactive =
-		render_pass_builder.create_render_target(ghi::image::Builder::new(ghi::Formats::R8UNORM, uses).name(REACTIVE_TARGET));
+		render_pass_builder.create_render_target(ghi::resources::image::Builder::new(ghi::Formats::R8UNORM, uses).name(REACTIVE_TARGET));
 	// Temporal passes read the previous frame's opaque depth from its alpha.
 	let velocity = render_pass_builder
-		.create_history_target(ghi::image::Builder::new(ghi::Formats::RGBA16F, uses).name(VELOCITY_TARGET), 1);
+		.create_history_target(ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, uses).name(VELOCITY_TARGET), 1);
 	VelocityTargets {
 		velocity: velocity.into(),
 		reactive: reactive.into(),
@@ -107,7 +107,7 @@ impl VelocityPass {
 		// Only the GPU writes the previous models, so one copy serves every frame: each frame's velocity reads what the
 		// previous frame's model store left before its own store replaces it.
 		let previous_models = context.build_buffer::<[ghi::pod::Mat4x3f]>(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Velocity Previous Models")
 				.length(instance_capacity as usize),
 		);

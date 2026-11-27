@@ -19,7 +19,7 @@ use super::{
 };
 use crate::rendering::{
 	render_pass::simple_compute,
-	shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, empty_image, link_program, rgba, run_at},
+	shaders::shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, empty_image, link_program, rgba, run_at},
 };
 use crate::ui::components::image::ImageSource;
 use crate::ui::{

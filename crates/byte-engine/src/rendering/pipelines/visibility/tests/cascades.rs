@@ -6,7 +6,7 @@ use super::*;
 /// diagonal suns.
 pub(super) struct ReceiverFitScene {
 	/// Each sun's frustum-fitted cascades, by sun slot.
-	pub(super) suns: Vec<[crate::rendering::csm::CascadeFrame; super::super::layout::SHADOW_CASCADE_COUNT]>,
+	pub(super) suns: Vec<[crate::rendering::lighting::csm::CascadeFrame; super::super::layout::SHADOW_CASCADE_COUNT]>,
 	pub(super) shader_data: super::super::render_pass::ReceiverFitShaderData,
 	/// Each pixel's reversed device depth, zero for the sky.
 	pub(super) device_depth: Vec<[f32; 4]>,
@@ -15,7 +15,7 @@ pub(super) struct ReceiverFitScene {
 }
 
 pub(super) fn receiver_fit_scene() -> ReceiverFitScene {
-	use crate::rendering::{Sink, View, csm};
+	use crate::rendering::{Sink, View, lighting::csm};
 
 	let camera = View::new_perspective(
 		math::Degrees::new(75.0),
@@ -221,7 +221,7 @@ pub(super) fn fitted_half_extent(view_projection: &[f32]) -> f32 {
 /// fitted it.
 #[test]
 pub(super) fn cascades_fit_the_receivers_the_camera_sees_in_the_besl_vm() {
-	use crate::rendering::csm::{CASTER_REACH, EDGE_TEXELS};
+	use crate::rendering::lighting::csm::{CASTER_REACH, EDGE_TEXELS};
 
 	let scene = receiver_fit_scene();
 	let mut bounds = run_receiver_bounds(&scene);

@@ -9,7 +9,7 @@ use super::*;
 /// [`fns::gain`], [`fns::varispeed`], [`fns::pitch_shift`], and
 /// [`fns::custom`]. Publish it with [`Creator::create`](crate::core::factory::Creator::create) on the world scope, or through an
 /// `AudioGraphFactory` on it. Next, submit the same mutable graph again to advance its
-/// selector nodes. Stop its current playback by sending a [`crate::core::message::DeleteMessage`] for it.
+/// selector nodes. Stop its current playback by sending a [`crate::core::messaging::message::DeleteMessage`] for it.
 #[must_use = "Audio graphs do not play until they are published on the world scope"]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioGraph {

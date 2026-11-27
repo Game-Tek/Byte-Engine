@@ -15,7 +15,7 @@ use crate::core::{
 	Entity,
 	factory::{CreateMessage, Factory},
 	handle::Handle,
-	listener::DefaultListener,
+	messaging::listener::DefaultListener,
 };
 
 mod asset;
@@ -31,7 +31,7 @@ mod time;
 
 const INLINE_AUDIO_NODE_CAPACITY: usize = 8;
 const INLINE_SELECTOR_INPUT_CAPACITY: usize = 4;
-pub(crate) const MAX_AUDIO_GRAPH_NODES: usize = resource_management::resources::audio_graph::MAX_NODES;
+pub(crate) const MAX_AUDIO_GRAPH_NODES: usize = resource_management::resources::audio::audio_graph::MAX_NODES;
 const RANDOM_STATE_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
 pub(crate) type AudioProcessors = SmallVec<[AudioProcessor; INLINE_AUDIO_NODE_CAPACITY]>;
 pub(crate) type RuntimeAudioProcessors = SmallVec<[SmallBox<dyn RuntimeAudioProcessor + Send, S4>; INLINE_AUDIO_NODE_CAPACITY]>;
@@ -60,7 +60,7 @@ mod tests {
 		fns::{custom, gain, r#loop, pitch_shift, random, round_robin, sample, varispeed},
 		pitch_shift::PITCH_SHIFT_LATENCY,
 	};
-	use crate::core::listener::Listener;
+	use crate::core::messaging::listener::Listener;
 
 	fn compile_submission(graph: &mut AudioGraph) -> CompiledAudioGraph {
 		let (compiled, selector_commits) = graph.compile_selection().expect("valid graph");

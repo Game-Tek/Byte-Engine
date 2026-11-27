@@ -1,5 +1,5 @@
 use resource_management::{
-	ProcessedAsset, ResourceId, beld,
+	ProcessedAsset, ResourceId, tools::beld,
 	resource::{ReDBStorageBackend, ReadStorageBackend as _, ResourceStorageMode, WriteStorageBackend as _},
 	resources::audio::Audio,
 	types::BitDepths,

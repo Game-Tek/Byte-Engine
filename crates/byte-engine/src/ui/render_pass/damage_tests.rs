@@ -6,7 +6,7 @@ use utils::Extent;
 use super::*;
 use crate::rendering::{
 	render_pass::simple_compute,
-	shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at},
+	shaders::shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at},
 };
 use crate::ui::components::image::ImageSource;
 use crate::ui::{Size, flow::Location3, geometry::Geometry, style::LayerKind};

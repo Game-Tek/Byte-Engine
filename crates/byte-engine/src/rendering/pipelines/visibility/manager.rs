@@ -14,23 +14,23 @@
 use std::sync::Arc;
 
 use ghi::context::{Context as _, ContextCreate as _};
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use log::{error, warn};
 use resource_management::parameters::Parameters;
-use resource_management::resources::skeleton::SkinBinding;
+use resource_management::resources::geometry::skeleton::SkinBinding;
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use tracing::debug_span;
 use utils::hash::{HashMap, HashSet};
 use utils::{AvailabilityGraph, Extent, StableVec};
 
-use super::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
-use super::features::{
+use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
+use super::materials::features::{
 	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode, RENDER_PARAMETERS,
 	UberVariant, VisibilityFeatures,
 };
 use super::geometry::{GeometryCapacity, GeometryHandles, allocate_vertices};
-use super::instance_rebuild::{
+use super::geometry::instance_rebuild::{
 	Admission, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances, instance_phase,
 	rebuild_instances, rebuild_lanes,
 };
@@ -44,9 +44,9 @@ use super::loader::{
 	MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray, VisibilityLoaderClient,
 	VisibilityLoaderEvent,
 };
-use super::lod::{LodSettings, LodView, MeshLods};
-use super::material_parameters::MaterialParameters;
-use super::mesh_dispatch::MeshWork;
+use super::geometry::lod::{LodSettings, LodView, MeshLods};
+use super::materials::material_parameters::MaterialParameters;
+use super::geometry::mesh_dispatch::MeshWork;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
 use super::render_pass::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
@@ -58,48 +58,48 @@ use super::render_pass::{
 	create_backdrop_targets, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
 	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
 };
-use super::residency::MeshResidencies;
+use super::geometry::residency::MeshResidencies;
 use super::scene::{
 	InstanceCapacity, MaterialEvaluation, PosedVertices, RenderEntity, RenderInfo, RenderSkin, VisibilityScene,
 };
 use super::screen_queries::ScreenQueries;
-use super::set_layouts;
-use super::shader_data::{FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMesh, ShaderViewData};
-use super::shadow_selection::{
+use super::layout::set_layouts;
+use super::layout::shader_data::{FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMesh, ShaderViewData};
+use super::shadows::shadow_selection::{
 	SHADOW_DEFAULT_EXPOSURE_SCALE, ShadowBudget, ShadowLayout, ShadowLightSelection, ShadowSlots, make_cone_shadow_view,
 	make_point_shadow_view, retain_layout, sun_cascade_view,
 };
-use super::shadow_updates::{
+use super::shadows::shadow_updates::{
 	DEFAULT_SHADOW_UPDATE_TEXELS, ShadowMapStates, ShadowViews, drawn_cascade_view, undrawn_cascade_view,
 };
-use super::skinning::{
+use super::geometry::skinning::{
 	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass, append_dual_quaternion_palette,
 };
-use super::terrain::{TerrainChange, TerrainStreams};
-use super::virtual_shadows::{
+use super::geometry::terrain::{TerrainChange, TerrainStreams};
+use super::shadows::virtual_shadows::{
 	DirectionalShadowTechnique, ShaderVirtualShadowFrame, VirtualShadowLevels, VirtualShadowSettings,
 	place_virtual_shadow_levels, range_union,
 };
 use crate::configuration::{ConfigurationPort, Setting};
-use crate::core::alley::Alley;
-use crate::core::listener::{DefaultListener, Listener as _};
-use crate::core::message::DeleteMessage;
-use crate::core::message_bus::MessageScope;
+use crate::core::execution::alley::Alley;
+use crate::core::messaging::listener::{DefaultListener, Listener as _};
+use crate::core::messaging::message::DeleteMessage;
+use crate::core::messaging::message_bus::MessageScope;
 use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
 };
-use crate::rendering::csm::{self, CascadeFitting, CascadeSplits};
-use crate::rendering::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
-use crate::rendering::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
-use crate::rendering::pipeline_manager::PipelineManager;
+use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
+use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
+use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
+use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
-use crate::rendering::renderable::mesh::MeshKey;
+use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::{
 	Environment, Lightmap, PipelineManagerClient, RenderableMesh, RenderableTerrain, Resource, SetBinder, SetMaterialParameter,
 	ShownTransforms, Sink, UpdatePose, View,
 };
-use crate::space::Transform;
+use crate::simulation::space::Transform;
 
 /// The startup parameter, inside the `render` subtree, that sets the shadow-map memory every light shares, in
 /// mebibytes. It must not be zero, which would leave every light without shadows.
@@ -481,7 +481,7 @@ pub(crate) fn create_fallback_environment(
 	let image = create_lookup_texture(
 		context,
 		queue,
-		ghi::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image)
+		ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image)
 			.name("Visibility Environment Fallback")
 			.extent(Extent::square(1))
 			// Materials sample the environment as a cubemap.
@@ -656,12 +656,12 @@ fn log_kept_meshlets(sink: usize, kept: &[u32]) {
 
 /// The debug views of a sink a resolve can light: material evaluation's, then the resolve's two, which the resolve
 /// writes from the range after material evaluation's.
-type ResolveDebugViewNames = [&'static str; super::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len() + 2];
+type ResolveDebugViewNames = [&'static str; super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len() + 2];
 
 /// Returns material evaluation's debug view names followed by a resolve's `views`.
 const fn resolve_debug_view_names(views: [&'static str; 2]) -> ResolveDebugViewNames {
-	let material = super::shader_generator::MATERIAL_DEBUG_VIEW_NAMES;
-	let mut names = [""; super::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len() + 2];
+	let material = super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES;
+	let mut names = [""; super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len() + 2];
 	let mut index = 0;
 	while index < material.len() {
 		names[index] = material[index];
@@ -721,7 +721,7 @@ pub struct VisibilityPipelineManager {
 	/// The scene changes terrains asked for, kept so frames reuse the room.
 	terrain_changes: Vec<TerrainChange>,
 	/// The node meshes terrains asked for this frame, kept so frames reuse the room.
-	terrain_requests: Vec<crate::rendering::renderable::mesh::MeshSource>,
+	terrain_requests: Vec<crate::rendering::scene::renderable::mesh::MeshSource>,
 	environment_listener: DefaultListener<CreateMessage<Environment>>,
 	lightmap_listener: DefaultListener<CreateMessage<Lightmap>>,
 	/// The screen scene queries the world creates, which [`ScreenQueries`] keeps until a completed frame answers them.
@@ -756,7 +756,7 @@ pub struct VisibilityPipelineManager {
 	/// The instance table, which every frame sequence's copy is brought up to date from. Keeping it lets a frame patch
 	/// the instances that changed instead of writing them all.
 	instance_records: Vec<ShaderMesh>,
-	/// What the instances were rebuilt with, which following the camera reads; see [`super::instance_rebuild`].
+	/// What the instances were rebuilt with, which following the camera reads; see [`super::geometry::instance_rebuild`].
 	instance_kept: Vec<Kept>,
 	/// Whether something the instances are rebuilt from changed, other than where the camera is: the scene, the
 	/// loaded resources, the materials, or the detail view's error scale. The next frame rebuilds them.
@@ -948,7 +948,7 @@ impl VisibilityPipelineManager {
 		let skinning_pass = SkinningPass::new(context, &pipeline_manager, &geometry);
 		// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.
 		let host_buffer = |name, uses| {
-			ghi::buffer::Builder::new(ghi::Uses::Storage | uses)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | uses)
 				.name(name)
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame)
@@ -2039,7 +2039,7 @@ impl VisibilityPipelineManager {
 	/// Each instance draws the detail level `lod_view` picks for it when it is resident, or the finest resident level
 	/// coarser than it. Without a camera it draws the finest resident level. The levels instances want go to
 	/// [`MeshResidencies`], which decides what loads next. Large scenes rebuild on several of `alley`'s lanes, with the
-	/// same result as one; see [`super::instance_rebuild`].
+	/// same result as one; see [`super::geometry::instance_rebuild`].
 	///
 	/// With `follow`, nothing but the camera changed since the instances were rebuilt or last followed, so they are
 	/// brought up to date by picking again only the ones whose pick expired; an entity that can't be followed
@@ -2099,7 +2099,7 @@ impl VisibilityPipelineManager {
 		fn outputs(
 			render_info: &mut RenderInfo,
 		) -> (
-			[&mut Vec<super::scene::Instance>; super::instance_rebuild::PHASES],
+			[&mut Vec<super::scene::Instance>; super::geometry::instance_rebuild::PHASES],
 			[&mut super::layout::ActiveEvaluationMask; 2],
 		) {
 			let RenderInfo {
@@ -2392,7 +2392,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		frame_allocator: &'a bumpalo::Bump,
 		transforms: &ShownTransforms,
 		alley: &mut Alley,
-		time: crate::time::MediaTime,
+		time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		debug_span!("Visibility::adopt_scene_updates").in_scope(|| self.adopt_scene_updates(transforms));
@@ -2819,7 +2819,7 @@ impl PipelineManager for VisibilityPipelineManager {
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
 		// Lit and depth keep a copy per frame in flight: reflection rays read the light and depth the previous frame left.
 		let lit = render_pass_builder.create_history_target(
-			ghi::image::Builder::new(
+			ghi::resources::image::Builder::new(
 				crate::rendering::SCENE_COLOR_FORMAT,
 				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage | ghi::Uses::TransferDestination,
 			)
@@ -2827,16 +2827,16 @@ impl PipelineManager for VisibilityPipelineManager {
 			1,
 		);
 		let depth = render_pass_builder.create_history_target(
-			ghi::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil | ghi::Uses::Image)
 				.name("Depth")
 				.optimized_clear_value(ghi::ClearValue::Depth(0.0)),
 			1,
 		);
 		let primitive_index = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Primitive Index"),
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Primitive Index"),
 		);
 		let instance_index = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Instance Index"),
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Instance Index"),
 		);
 		render_pass_builder.alias("Depth", "depth");
 		render_pass_builder.alias("Lit", "main");
@@ -2871,7 +2871,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		} else if probe_gi {
 			&PROBE_DEBUG_VIEW_NAMES
 		} else {
-			&super::shader_generator::MATERIAL_DEBUG_VIEW_NAMES
+			&super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES
 		});
 
 		let context = render_pass_builder.context();
@@ -2919,7 +2919,7 @@ impl PipelineManager for VisibilityPipelineManager {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::rendering::lights::{LightColor, PhotometricIntensity, PointLight};
+	use crate::rendering::lighting::lights::{LightColor, PhotometricIntensity, PointLight};
 
 	#[test]
 	fn resolved_ies_profile_applies_the_per_light_dimmer() {

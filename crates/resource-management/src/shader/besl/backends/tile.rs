@@ -7,7 +7,7 @@
 //! compute shader whose outputs are write-only storage images in the [`TILE_OUTPUTS_LAYOUT`] set, before reflection,
 //! and the ordinary compute lowering does the rest.
 
-use crate::resources::material::{TileInterface, TileOutput};
+use crate::resources::shading::material::{TileInterface, TileOutput};
 use crate::shader::generator::Stages;
 
 /// The page section that specifies tile shaders, which errors about them link to.

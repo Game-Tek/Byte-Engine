@@ -172,7 +172,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		time::MediaTime,
+		simulation::time::MediaTime,
 		ui::{Watch, ease_in, ease_out},
 		utils::r#async::{FutureExt as _, select},
 	};

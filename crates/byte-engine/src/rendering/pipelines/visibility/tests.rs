@@ -5,13 +5,13 @@ use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs,
 
 use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
 use super::layout::{MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
-use super::mesh_dispatch::MeshDispatchWorkItem;
+use super::geometry::mesh_dispatch::MeshDispatchWorkItem;
 use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
 };
-use super::shader_data::{MESH_FLAG_DOUBLE_SIDED, MESH_FLAG_SKINNED};
-use crate::rendering::shader_vm_test::{
+use super::layout::shader_data::{MESH_FLAG_DOUBLE_SIDED, MESH_FLAG_SKINNED};
+use crate::rendering::shaders::shader_vm_test::{
 	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at,
 };
 
@@ -85,9 +85,9 @@ const TILE_WORKGROUP_SIZE: usize = 64;
 ///
 /// Returns the program rather than its `main`, because the program owns every function it calls.
 fn asset_program<'b>(builtins: &'b besl::Builtins, source: &str) -> besl::Program<'b> {
-	let mut root = crate::rendering::shader_vm_test::with_engine_modules(source);
+	let mut root = crate::rendering::shaders::shader_vm_test::with_engine_modules(source);
 	// Baking gives every standalone shader the common helpers, such as `source_over`.
-	root.add(crate::rendering::common_shader_generator::common_shader_module().to_vec());
+	root.add(crate::rendering::shaders::common_shader_generator::common_shader_module().to_vec());
 	let program = besl::lex(builtins, root)
 		.expect("Failed to link a visibility shader asset. The most likely cause is an invalid shader declaration.");
 	program
@@ -99,7 +99,7 @@ fn asset_program<'b>(builtins: &'b besl::Builtins, source: &str) -> besl::Progra
 /// Reads one checked-in visibility asset's source.
 macro_rules! asset_source {
 	($name:literal) => {
-		crate::rendering::shader_vm_test::asset_source(concat!("visibility/", $name))
+		crate::rendering::shaders::shader_vm_test::asset_source(concat!("visibility/", $name))
 	};
 }
 
@@ -335,9 +335,9 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			Settings::compute(Extent::line(256)),
 		),
 	] {
-		let mut root = crate::rendering::shader_vm_test::with_engine_modules(&source);
+		let mut root = crate::rendering::shaders::shader_vm_test::with_engine_modules(&source);
 		// Baking gives every standalone shader the common helpers, such as `source_over`.
-		root.add(crate::rendering::common_shader_generator::common_shader_module().to_vec());
+		root.add(crate::rendering::shaders::common_shader_generator::common_shader_module().to_vec());
 		let mut root = besl::lex(&builtins, root).unwrap_or_else(|error| panic!("{name} should link: {error:?}"));
 		PlatformShaderCompiler::new()
 			.generate(&PlatformToolchain::new(), &settings.name(name.to_string()), &mut root)
@@ -362,7 +362,7 @@ async fn ray_tracing_shaders_lower_to_the_platform_shader_language() {
 	] {
 		let mut root = besl::lex(
 			&builtins,
-			crate::rendering::shader_vm_test::with_engine_modules(&crate::rendering::shader_vm_test::asset_source(asset)),
+			crate::rendering::shaders::shader_vm_test::with_engine_modules(&crate::rendering::shaders::shader_vm_test::asset_source(asset)),
 		)
 		.unwrap_or_else(|error| panic!("{name} should link: {error:?}"));
 		PlatformShaderCompiler::new()

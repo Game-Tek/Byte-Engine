@@ -20,7 +20,7 @@ pub mod skeletal;
 pub mod system;
 
 /// The root bone's travel, which the graph player reports each frame and clips store over their whole length.
-pub use resource_management::resources::animation::RootMotionDelta;
+pub use resource_management::resources::geometry::animation::RootMotionDelta;
 pub use skeletal::{sample_local_pose, write_global_pose};
 
 /// Builds a skeleton node for tests that author small hierarchies.
@@ -28,9 +28,9 @@ pub use skeletal::{sample_local_pose, write_global_pose};
 fn test_node(
 	name: Option<&str>,
 	parent: Option<u32>,
-	rest_local: resource_management::resources::skeleton::LocalTransform,
-) -> resource_management::resources::skeleton::SkeletonNode {
-	resource_management::resources::skeleton::SkeletonNode {
+	rest_local: resource_management::resources::geometry::skeleton::LocalTransform,
+) -> resource_management::resources::geometry::skeleton::SkeletonNode {
+	resource_management::resources::geometry::skeleton::SkeletonNode {
 		name: name.map(Into::into),
 		parent,
 		rest_local,

@@ -57,6 +57,8 @@ impl InputValue for char {}
 impl InputValue for f32 {}
 impl InputValue for Axis2 {}
 impl InputValue for Axis3 {}
+impl InputValue for Circle {}
+impl InputValue for Sphere {}
 impl InputValue for Quaternion {}
 impl InputValue for RGBA {}
 
@@ -136,6 +138,18 @@ impl Default for TriggerDescription<Axis3> {
 	}
 }
 
+impl Default for TriggerDescription<Circle> {
+	fn default() -> Self {
+		Self::new(Circle::zero())
+	}
+}
+
+impl Default for TriggerDescription<Sphere> {
+	fn default() -> Self {
+		Self::new(Sphere::zero())
+	}
+}
+
 impl Default for TriggerDescription<Quaternion> {
 	fn default() -> Self {
 		Self::new(Quaternion::identity())
@@ -152,4 +166,4 @@ input_handle! {
 use math::Quaternion;
 use utils::RGBA;
 
-use super::super::{Axis2, Axis3, Types, Value, devices::device::DeviceClassHandle};
+use super::super::{Axis2, Axis3, Circle, Sphere, Types, Value, devices::device::DeviceClassHandle};

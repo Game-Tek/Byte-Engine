@@ -116,13 +116,138 @@ impl TryFrom<Axis3> for UnitVector {
 	}
 }
 
+/// The `Circle` struct carries a two-channel input value that never leaves the unit circle, such as a gamepad stick.
+///
+/// Use `Circle` in place of [`Axis2`] when a control's value is bounded to length 1, so the code that reads it can rely
+/// on that bound instead of clamping it again. Next, register it with a
+/// [`super::trigger::TriggerDescription`] or declare a [`super::super::Types::Circle`] action. See
+/// [Vector values](/docs/reference/input#vector-values).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Circle {
+	// Private so every value passes through the bound in `new`.
+	x: f32,
+	y: f32,
+}
+
+impl Circle {
+	/// Creates a value from its components, scaled along their direction to length 1 when they are longer.
+	pub fn new(x: f32, y: f32) -> Self {
+		let [x, y] = bounded([x, y]);
+		Self { x, y }
+	}
+
+	/// Returns the neutral value at the circle's center.
+	pub const fn zero() -> Self {
+		Self { x: 0.0, y: 0.0 }
+	}
+
+	/// Returns the horizontal channel.
+	pub const fn x(self) -> f32 {
+		self.x
+	}
+
+	/// Returns the vertical channel.
+	pub const fn y(self) -> f32 {
+		self.y
+	}
+}
+
+impl From<Axis2> for Circle {
+	fn from(value: Axis2) -> Self {
+		Self::new(value.x, value.y)
+	}
+}
+
+impl From<Circle> for Axis2 {
+	fn from(value: Circle) -> Self {
+		Self::new(value.x, value.y)
+	}
+}
+
+/// The `Sphere` struct carries a three-channel input value that never leaves the unit sphere, such as a direction.
+///
+/// Use `Sphere` in place of [`Axis3`] when a value is bounded to length 1, so the code that reads it can rely on that
+/// bound instead of clamping it again. Next, register it with a [`super::trigger::TriggerDescription`] or declare a
+/// [`super::super::Types::Sphere`] action. See [Vector values](/docs/reference/input#vector-values).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sphere {
+	// Private so every value passes through the bound in `new`.
+	x: f32,
+	y: f32,
+	z: f32,
+}
+
+impl Sphere {
+	/// Creates a value from its components, scaled along their direction to length 1 when they are longer.
+	pub fn new(x: f32, y: f32, z: f32) -> Self {
+		let [x, y, z] = bounded([x, y, z]);
+		Self { x, y, z }
+	}
+
+	/// Returns the neutral value at the sphere's center.
+	pub const fn zero() -> Self {
+		Self { x: 0.0, y: 0.0, z: 0.0 }
+	}
+
+	/// Returns the first channel, conventionally horizontal.
+	pub const fn x(self) -> f32 {
+		self.x
+	}
+
+	/// Returns the second channel, conventionally vertical.
+	pub const fn y(self) -> f32 {
+		self.y
+	}
+
+	/// Returns the third channel, conventionally depth.
+	pub const fn z(self) -> f32 {
+		self.z
+	}
+}
+
+impl From<Axis3> for Sphere {
+	fn from(value: Axis3) -> Self {
+		Self::new(value.x, value.y, value.z)
+	}
+}
+
+impl From<Sphere> for Axis3 {
+	fn from(value: Sphere) -> Self {
+		Self::new(value.x, value.y, value.z)
+	}
+}
+
+/// Scales `components` along their direction to length 1 when they are longer, and keeps them otherwise.
+fn bounded<const N: usize>(components: [f32; N]) -> [f32; N] {
+	let length_squared: f32 = components.iter().map(|component| component * component).sum();
+	if length_squared <= 1.0 {
+		return components;
+	}
+	let inverse_length = length_squared.sqrt().recip();
+	components.map(|component| component * inverse_length)
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{Axis2, Axis3};
+	use super::{Axis2, Axis3, Circle, Sphere};
 
 	#[test]
 	fn normalization_preserves_neutral_axes() {
 		assert_eq!(Axis2::zero().normalized(), Axis2::zero());
 		assert_eq!(Axis3::zero().normalized(), Axis3::zero());
+	}
+
+	#[test]
+	fn bounded_values_keep_short_components_and_scale_long_ones_to_length_one() {
+		assert_eq!(Circle::new(0.3, -0.4), Circle::from(Axis2::new(0.3, -0.4)));
+		assert_eq!((Circle::new(0.3, -0.4).x(), Circle::new(0.3, -0.4).y()), (0.3, -0.4));
+		let corner = Circle::new(3.0, 4.0);
+		assert!(
+			(corner.x() - 0.6).abs() < 1e-6 && (corner.y() - 0.8).abs() < 1e-6,
+			"{corner:?}"
+		);
+		let far = Sphere::new(0.0, 0.0, -5.0);
+		assert_eq!((far.x(), far.y(), far.z()), (0.0, 0.0, -1.0));
+		assert_eq!(Sphere::new(0.1, 0.2, 0.3), Sphere::from(Axis3::new(0.1, 0.2, 0.3)));
 	}
 }

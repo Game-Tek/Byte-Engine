@@ -284,6 +284,9 @@ struct Actions {
 	trackpad: xr::Action<xr::Vector2f>,
 	trackpad_click: xr::Action<bool>,
 	trackpad_touch: xr::Action<bool>,
+	thumbstick: xr::Action<xr::Vector2f>,
+	thumbstick_click: xr::Action<bool>,
+	thumbstick_touch: xr::Action<bool>,
 	grip_click: xr::Action<bool>,
 	menu: xr::Action<bool>,
 	vibration: xr::Action<xr::Haptic>,
@@ -753,7 +756,7 @@ impl<G: Binding> Session<G> {
 			return;
 		}
 		// Each sample carries its control's index in `controls`: the head's two, then each hand's in `HAND_CONTROLS` order.
-		let mut sampled = SmallVec::<[(usize, ControlValue); 24]>::new();
+		let mut sampled = SmallVec::<[(usize, ControlValue); SAMPLES]>::new();
 		if let Ok(location) = self.head.locate(&self.space, time) {
 			push_pose(&mut sampled, POSITION, ORIENTATION, &location);
 		}
@@ -774,11 +777,19 @@ impl<G: Binding> Session<G> {
 				(
 					TRACKPAD,
 					active(actions.trackpad.state(session, path), |position| {
-						ControlValue::Vector2([position.x, position.y])
+						ControlValue::Circle([position.x, position.y])
 					}),
 				),
 				(TRACKPAD_CLICK, active(actions.trackpad_click.state(session, path), ControlValue::Bool)),
 				(TRACKPAD_TOUCH, active(actions.trackpad_touch.state(session, path), ControlValue::Bool)),
+				(
+					THUMBSTICK,
+					active(actions.thumbstick.state(session, path), |position| {
+						ControlValue::Circle([position.x, position.y])
+					}),
+				),
+				(THUMBSTICK_CLICK, active(actions.thumbstick_click.state(session, path), ControlValue::Bool)),
+				(THUMBSTICK_TOUCH, active(actions.thumbstick_touch.state(session, path), ControlValue::Bool)),
 				(GRIP, active(actions.grip_click.state(session, path), ControlValue::Bool)),
 				(MENU, active(actions.menu.state(session, path), ControlValue::Bool)),
 			];
@@ -806,7 +817,7 @@ impl<G: Binding> Session<G> {
 /// Queues a located pose as the controls at indices `position` and `orientation`, leaving out what the runtime couldn't
 /// track.
 fn push_pose(
-	sampled: &mut SmallVec<[(usize, ControlValue); 24]>,
+	sampled: &mut SmallVec<[(usize, ControlValue); SAMPLES]>,
 	position: usize,
 	orientation: usize,
 	location: &xr::SpaceLocation,
@@ -857,19 +868,25 @@ fn view_pose(view: &xr::View) -> ViewPose {
 
 /// The value each hand control has while untouched, in the order of [`LEFT_HAND`] and [`RIGHT_HAND`], which the slot
 /// constants below index. The head's two controls take the first two.
-const HAND_CONTROLS: [ControlValue; 11] = [
+const HAND_CONTROLS: [ControlValue; HAND_CONTROL_COUNT] = [
 	ControlValue::Vector3([0.0; 3]),
 	ControlValue::Quaternion(IDENTITY),
 	ControlValue::Vector3([0.0; 3]),
 	ControlValue::Quaternion(IDENTITY),
 	ControlValue::Float(0.0),
 	ControlValue::Bool(false),
-	ControlValue::Vector2([0.0; 2]),
+	ControlValue::Circle([0.0; 2]),
 	ControlValue::Bool(false),
 	ControlValue::Bool(false),
+	ControlValue::Bool(false),
+	ControlValue::Bool(false),
+	ControlValue::Circle([0.0; 2]),
 	ControlValue::Bool(false),
 	ControlValue::Bool(false),
 ];
+const HAND_CONTROL_COUNT: usize = 14;
+/// How many samples one frame can queue without allocating: the head's two controls and every control of both hands.
+const SAMPLES: usize = HEADSET.len() + 2 * HAND_CONTROL_COUNT;
 const POSITION: usize = 0;
 const ORIENTATION: usize = 1;
 const AIM_POSITION: usize = 2;
@@ -881,9 +898,12 @@ const TRACKPAD_CLICK: usize = 7;
 const TRACKPAD_TOUCH: usize = 8;
 const GRIP: usize = 9;
 const MENU: usize = 10;
+const THUMBSTICK: usize = 11;
+const THUMBSTICK_CLICK: usize = 12;
+const THUMBSTICK_TOUCH: usize = 13;
 
 /// The input trigger paths of the left hand's controls, which input bindings name.
-const LEFT_HAND: [&str; 11] = [
+const LEFT_HAND: [&str; HAND_CONTROL_COUNT] = [
 	"LeftHand.Position",
 	"LeftHand.Orientation",
 	"LeftHand.AimPosition",
@@ -895,10 +915,13 @@ const LEFT_HAND: [&str; 11] = [
 	"LeftHand.TrackpadTouch",
 	"LeftHand.Grip",
 	"LeftHand.Menu",
+	"LeftHand.Thumbstick",
+	"LeftHand.ThumbstickClick",
+	"LeftHand.ThumbstickTouch",
 ];
 
 /// The input trigger paths of the right hand's controls, in the order of [`LEFT_HAND`].
-const RIGHT_HAND: [&str; 11] = [
+const RIGHT_HAND: [&str; HAND_CONTROL_COUNT] = [
 	"RightHand.Position",
 	"RightHand.Orientation",
 	"RightHand.AimPosition",
@@ -910,6 +933,9 @@ const RIGHT_HAND: [&str; 11] = [
 	"RightHand.TrackpadTouch",
 	"RightHand.Grip",
 	"RightHand.Menu",
+	"RightHand.Thumbstick",
+	"RightHand.ThumbstickClick",
+	"RightHand.ThumbstickTouch",
 ];
 
 /// The input trigger paths of the head's controls.
@@ -929,7 +955,7 @@ fn controls() -> Vec<Control> {
 		name: path,
 		default: *default,
 	});
-	let hand = |device, paths: &'static [&'static str; 11]| {
+	let hand = |device, paths: &'static [&'static str; HAND_CONTROL_COUNT]| {
 		paths.iter().zip(&HAND_CONTROLS).map(move |(path, default)| Control {
 			device,
 			name: path,
@@ -957,12 +983,16 @@ impl Actions {
 		let trackpad = set.create_action::<xr::Vector2f>("trackpad", "Trackpad", &hands)?;
 		let trackpad_click = set.create_action::<bool>("trackpad_click", "Trackpad click", &hands)?;
 		let trackpad_touch = set.create_action::<bool>("trackpad_touch", "Trackpad touch", &hands)?;
+		let thumbstick = set.create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hands)?;
+		let thumbstick_click = set.create_action::<bool>("thumbstick_click", "Thumbstick click", &hands)?;
+		let thumbstick_touch = set.create_action::<bool>("thumbstick_touch", "Thumbstick touch", &hands)?;
 		let grip_click = set.create_action::<bool>("grip_click", "Grip", &hands)?;
 		let menu = set.create_action::<bool>("menu", "Menu", &hands)?;
 		let vibration = set.create_action::<xr::Haptic>("vibration", "Vibration", &hands)?;
 
 		let path = |path: &str| instance.string_to_path(path);
 		let mut vive = Vec::new();
+		let mut touch = Vec::new();
 		let mut simple = Vec::new();
 		for side in ["left", "right"] {
 			let input = |name: &str| path(&format!("/user/hand/{side}/input/{name}"));
@@ -979,6 +1009,23 @@ impl Actions {
 				xr::Binding::new(&menu, input("menu/click")?),
 				xr::Binding::new(&vibration, haptic),
 			]);
+			// Touch has no trigger or grip click: a Boolean action bound to a value path is pressed past a threshold the
+			// runtime chooses.
+			touch.extend([
+				xr::Binding::new(&grip, input("grip/pose")?),
+				xr::Binding::new(&aim, input("aim/pose")?),
+				xr::Binding::new(&trigger, input("trigger/value")?),
+				xr::Binding::new(&trigger_click, input("trigger/value")?),
+				xr::Binding::new(&thumbstick, input("thumbstick")?),
+				xr::Binding::new(&thumbstick_click, input("thumbstick/click")?),
+				xr::Binding::new(&thumbstick_touch, input("thumbstick/touch")?),
+				xr::Binding::new(&grip_click, input("squeeze/value")?),
+				xr::Binding::new(&vibration, haptic),
+			]);
+			// Only the left Touch controller has a menu button; the right one's is the system's.
+			if side == "left" {
+				touch.push(xr::Binding::new(&menu, input("menu/click")?));
+			}
 			simple.extend([
 				xr::Binding::new(&grip, input("grip/pose")?),
 				xr::Binding::new(&aim, input("aim/pose")?),
@@ -988,6 +1035,7 @@ impl Actions {
 			]);
 		}
 		instance.suggest_interaction_profile_bindings(path("/interaction_profiles/htc/vive_controller")?, &vive)?;
+		instance.suggest_interaction_profile_bindings(path("/interaction_profiles/oculus/touch_controller")?, &touch)?;
 		instance.suggest_interaction_profile_bindings(path("/interaction_profiles/khr/simple_controller")?, &simple)?;
 		session.attach_action_sets(&[&set])?;
 
@@ -1009,6 +1057,9 @@ impl Actions {
 			trackpad,
 			trackpad_click,
 			trackpad_touch,
+			thumbstick,
+			thumbstick_click,
+			thumbstick_touch,
 			grip_click,
 			menu,
 			vibration,
@@ -1019,6 +1070,17 @@ impl Actions {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn each_hand_lists_its_thumbstick_as_a_circle_beside_its_buttons() {
+		let controls = controls();
+		let default = |name: &str| controls.iter().find(|control| control.name == name).map(|control| control.default);
+		for hand in ["LeftHand", "RightHand"] {
+			assert_eq!(default(&format!("{hand}.Thumbstick")), Some(ControlValue::Circle([0.0; 2])));
+			assert_eq!(default(&format!("{hand}.ThumbstickClick")), Some(ControlValue::Bool(false)));
+			assert_eq!(default(&format!("{hand}.ThumbstickTouch")), Some(ControlValue::Bool(false)));
+		}
+	}
 
 	#[test]
 	fn forward_in_the_runtime_space_is_forward_in_the_engine_space() {

@@ -134,8 +134,12 @@ pub fn register_xr_input<A: std::alloc::Allocator + Clone>(
 			ghi::platform::xr::ControlValue::Float(value) => {
 				collector.register_trigger(&class, name, input::mapping::trigger::TriggerDescription::new(value));
 			}
-			ghi::platform::xr::ControlValue::Vector2([x, y]) => {
-				collector.register_trigger(&class, name, input::mapping::trigger::TriggerDescription::new(input::Axis2::new(x, y)));
+			ghi::platform::xr::ControlValue::Circle([x, y]) => {
+				collector.register_trigger(
+					&class,
+					name,
+					input::mapping::trigger::TriggerDescription::new(input::Circle::new(x, y)),
+				);
 			}
 			ghi::platform::xr::ControlValue::Vector3([x, y, z]) => {
 				collector.register_trigger(
@@ -158,8 +162,9 @@ pub fn xr_output_value(value: input::Value) -> Option<ghi::platform::xr::Control
 	match value {
 		input::Value::Bool(value) => Some(ghi::platform::xr::ControlValue::Bool(value)),
 		input::Value::Float(value) => Some(ghi::platform::xr::ControlValue::Float(value)),
-		input::Value::Vector2(value) => Some(ghi::platform::xr::ControlValue::Vector2([value.x, value.y])),
 		input::Value::Vector3(value) => Some(ghi::platform::xr::ControlValue::Vector3([value.x, value.y, value.z])),
+		input::Value::Circle(value) => Some(ghi::platform::xr::ControlValue::Circle([value.x(), value.y()])),
+		input::Value::Sphere(value) => Some(ghi::platform::xr::ControlValue::Vector3([value.x(), value.y(), value.z()])),
 		input::Value::Quaternion(value) => Some(ghi::platform::xr::ControlValue::Quaternion(value)),
 		_ => None,
 	}
@@ -186,7 +191,7 @@ pub fn process_default_xr_input<A: std::alloc::Allocator + Clone>(
 			let value = match value {
 				ghi::platform::xr::ControlValue::Bool(value) => input::Value::Bool(value),
 				ghi::platform::xr::ControlValue::Float(value) => input::Value::Float(value),
-				ghi::platform::xr::ControlValue::Vector2([x, y]) => input::Value::Vector2(input::Axis2::new(x, y)),
+				ghi::platform::xr::ControlValue::Circle([x, y]) => input::Value::Circle(input::Circle::new(x, y)),
 				ghi::platform::xr::ControlValue::Vector3([x, y, z]) => input::Value::Vector3(input::Axis3::new(x, y, z)),
 				ghi::platform::xr::ControlValue::Quaternion(value) => input::Value::Quaternion(value),
 			};

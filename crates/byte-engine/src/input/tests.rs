@@ -15,9 +15,9 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
-		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Axis2, Axis3, Bindings, Capture, DeadZone,
-		DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, TickPolicy, TriggerMode,
-		TriggerReference, Types, Value, ValueMapping,
+		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Axis2, Axis3, Bindings, Capture, Circle,
+		DeadZone, DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, Sphere, TickPolicy,
+		TriggerMode, TriggerReference, Types, Value, ValueMapping,
 		devices::device::DeviceClassHandle,
 		mapping::trigger::TriggerDescription,
 		utils::{register_gamepad_device_class, register_keyboard_device_class, register_pointer_device_class},
@@ -188,8 +188,8 @@ fn every_trigger_type_retains_its_last_value_and_rejects_other_types() {
 		(
 			gamepad,
 			"Gamepad.LeftStick",
-			Axis2::zero().into(),
-			Axis2::new(1.0, 1.0).into(),
+			Circle::zero().into(),
+			Circle::new(0.6, 0.8).into(),
 			true.into(),
 		),
 		(
@@ -1436,16 +1436,16 @@ fn a_dead_zone_zeroes_small_values_and_rescales_the_rest_to_full() {
 	};
 
 	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftStick", Axis2::new(0.1, 0.1).into()),
+		record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.1, 0.1).into()),
 		[Axis2::zero().into()]
 	);
 	// Halfway between the bounds is half the full value, along the stick's own direction.
-	let Value::Vector2(half) = record(&mut fixture, "Gamepad.LeftStick", Axis2::new(0.0, -0.5).into())[0] else {
+	let Value::Vector2(half) = record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.0, -0.5).into())[0] else {
 		panic!("a vector");
 	};
 	assert!(half.x.abs() < 1e-6 && (half.y + 0.5).abs() < 1e-6, "{half:?}");
 	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftStick", Axis2::new(0.9, 0.0).into()),
+		record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.9, 0.0).into()),
 		[Axis2::new(1.0, 0.0).into()]
 	);
 	assert_eq!(
@@ -1494,7 +1494,7 @@ fn a_response_curve_raises_the_magnitude_after_the_dead_zone_and_inversion_flips
 		&mut sink,
 		device,
 		"Gamepad.RightStick",
-		Axis2::new(0.0, 0.6).into(),
+		Circle::new(0.0, 0.6).into(),
 	)[0] else {
 		panic!("a vector");
 	};
@@ -1505,6 +1505,68 @@ fn a_response_curve_raises_the_magnitude_after_the_dead_zone_and_inversion_flips
 	assert!(
 		(throttle - 0.5).abs() < 1e-6,
 		"a square root curve lifts a quarter to a half: {throttle}"
+	);
+}
+
+#[test]
+fn bounded_actions_convert_as_their_vectors_do_and_stay_within_length_one() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let gamepad = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	sink.actions.create(Action::new(
+		"Aim",
+		&[ActionBindingDescription::new("Pointer.Position")],
+		Types::Circle,
+	));
+	sink.actions.create(Action::new(
+		"Fly",
+		&[
+			ActionBindingDescription::new("Keyboard.Up").mapped(Axis3::new(0.0, 1.0, 0.0).into()),
+			ActionBindingDescription::new("Keyboard.Right").mapped(Sphere::new(1.0, 0.0, 0.0).into()),
+		],
+		Types::Sphere,
+	));
+	sink.actions.create(Action::new(
+		"Look",
+		&[ActionBindingDescription::new("Gamepad.RightStick")
+			.mapped(ValueMapping::new(Function::Sphere, Axis3::new(1.0, 1.0, 1.0)))],
+		Types::Vector3,
+	));
+
+	// A pointer past the window's corner reaches the circle's edge along its own direction.
+	fixture.record("Pointer.Position", Axis2::new(3.0, 4.0));
+	assert_eq!(values(&mut fixture, &mut sink), [Value::Circle(Circle::new(0.6, 0.8))]);
+	fixture.record("Pointer.Position", Axis2::new(0.25, -0.5));
+	assert_eq!(values(&mut fixture, &mut sink), [Value::Circle(Circle::new(0.25, -0.5))]);
+
+	// Vector3 and Sphere directions sum and normalize alike.
+	fixture.record("Keyboard.Up", true);
+	assert_eq!(values(&mut fixture, &mut sink), [Value::Sphere(Sphere::new(0.0, 1.0, 0.0))]);
+	fixture.record("Keyboard.Right", true);
+	let [Value::Sphere(fly)] = values(&mut fixture, &mut sink)[..] else {
+		panic!("a sphere");
+	};
+	let diagonal = 1.0 / 2f32.sqrt();
+	assert!(
+		(fly.x() - diagonal).abs() < 1e-6 && (fly.y() - diagonal).abs() < 1e-6 && fly.z() == 0.0,
+		"{fly:?}"
+	);
+
+	// A stick's Circle takes the spherical projection as a Vector2 does: halfway right faces along x.
+	fixture.collector.record(
+		SeatHandle::stub(),
+		gamepad,
+		TriggerReference::Name("Gamepad.RightStick"),
+		Circle::new(0.5, 0.0).into(),
+		None,
+	);
+	let [Value::Vector3(look)] = values(&mut fixture, &mut sink)[..] else {
+		panic!("a vector");
+	};
+	assert!(
+		(look.x - 1.0).abs() < 1e-6 && look.y.abs() < 1e-6 && look.z.abs() < 1e-6,
+		"{look:?}"
 	);
 }
 
@@ -1549,7 +1611,7 @@ fn a_device_class_dead_zone_and_curve_apply_where_a_binding_sets_none() {
 	// stick's own zone and curve, which are off, let both through as they are.
 	for (stick, class_shaped) in [("Gamepad.LeftStick", [0.0, 0.25]), ("Gamepad.RightStick", [0.2, 0.65])] {
 		for (value, expected) in [0.2, 0.65].into_iter().zip(class_shaped) {
-			let resolved = gamepad(&mut fixture, &mut sink, device, stick, Axis2::new(value, 0.0).into());
+			let resolved = gamepad(&mut fixture, &mut sink, device, stick, Circle::new(value, 0.0).into());
 			let [Value::Vector2(resolved)] = resolved[..] else {
 				panic!("{stick}: {resolved:?}");
 			};

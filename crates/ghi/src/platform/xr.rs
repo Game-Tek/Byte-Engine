@@ -64,7 +64,9 @@ impl Device {
 pub enum ControlValue {
 	Bool(bool),
 	Float(f32),
-	Vector2([f32; 2]),
+	/// A two-channel value no longer than 1, such as a point on a round trackpad. An integration records it as a
+	/// bounded value, which scales anything longer back to length 1.
+	Circle([f32; 2]),
 	Vector3([f32; 3]),
 	Quaternion(math::Quaternion),
 }

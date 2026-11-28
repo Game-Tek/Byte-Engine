@@ -104,9 +104,12 @@ the control; the runtime's controller layout decides which do.
 | `AimOrientation` | Hands | Quaternion | The rotation whose +Z is the ray the controller points along. |
 | `Trigger` | Hands | Float | How far the trigger is pulled, from 0 to 1. |
 | `TriggerClick` | Hands | Boolean | The trigger is pulled past its click. |
-| `Trackpad` | Hands | Vector2 | Where the thumb touches the trackpad, from −1 to 1 on each axis, with +X right and +Y forward. (0, 0) while it isn't touched. |
+| `Trackpad` | Hands | [Circle](/docs/reference/input#vector-values) | Where the thumb touches the trackpad, no farther than 1 from its center, with +X right and +Y forward. (0, 0) while it isn't touched. |
 | `TrackpadClick` | Hands | Boolean | The trackpad is pressed down. |
 | `TrackpadTouch` | Hands | Boolean | The thumb touches the trackpad. |
+| `Thumbstick` | Hands | [Circle](/docs/reference/input#vector-values) | How far the thumbstick is pushed, no farther than 1 from rest, with +X right and +Y forward. (0, 0) at rest. |
+| `ThumbstickClick` | Hands | Boolean | The thumbstick is pressed down. |
+| `ThumbstickTouch` | Hands | Boolean | The thumb touches the thumbstick. |
 | `Grip` | Hands | Boolean | The grip buttons are squeezed. |
 | `Menu` | Hands | Boolean | The menu button is pressed. |
 
@@ -142,7 +145,7 @@ Set an output with `SetDeviceOutput`, as for a
 
 | Runtime | Controller layouts |
 | --- | --- |
-| OpenXR | Vive controller, which has every hand trigger above. The Khronos simple controller, which has `Position`, `Orientation`, `AimPosition`, `AimOrientation`, `TriggerClick`, and `Menu`. |
+| OpenXR | The Vive controller, which has every hand trigger above except `Thumbstick`, `ThumbstickClick`, and `ThumbstickTouch`. The Oculus Touch controller, which has every hand trigger above except `Trackpad`, `TrackpadClick`, and `TrackpadTouch`, and has `Menu` on the left hand only; its `TriggerClick` and `Grip` are `true` past a point the runtime chooses on the trigger and the grip. The Khronos simple controller, which has `Position`, `Orientation`, `AimPosition`, `AimOrientation`, `TriggerClick`, and `Menu`. |
 
 ## Rust API
 

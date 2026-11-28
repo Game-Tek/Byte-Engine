@@ -354,5 +354,8 @@ fn write_value(value: Value) -> Json {
 		Value::Vector2(value) => numbers(&[value.x, value.y]),
 		Value::Vector3(value) => numbers(&[value.x, value.y, value.z]),
 		Value::Quaternion(value) => numbers(&[value.x, value.y, value.z, value.w]),
+		// A document has no bounded vectors; the Vector2 or Vector3 they read back as resolves the same way.
+		Value::Circle(value) => numbers(&[value.x(), value.y()]),
+		Value::Sphere(value) => numbers(&[value.x(), value.y(), value.z()]),
 	}
 }

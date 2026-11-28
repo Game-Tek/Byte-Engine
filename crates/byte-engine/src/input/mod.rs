@@ -65,7 +65,7 @@ pub use mapping::action::Action;
 pub use mapping::action::ActionBindingDescription;
 pub use mapping::action::ActionHandle;
 pub use mapping::action::TriggerMode;
-pub use mapping::axis::{Axis2, Axis3};
+pub use mapping::axis::{Axis2, Axis3, Circle, Sphere};
 pub use mapping::bindings::{Binding, Bindings};
 pub use devices::collector::{InputCollector, SourceEvent};
 pub use devices::device::{DeviceHandle, SetDeviceOutput};
@@ -98,6 +98,10 @@ pub enum Types {
 	Vector3,
 	/// A quaternion.
 	Quaternion,
+	/// A two-channel input value no longer than 1, such as a stick.
+	Circle,
+	/// A three-channel input value no longer than 1.
+	Sphere,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, facet::Facet)]
@@ -122,6 +126,10 @@ pub enum Value {
 	Vector3(Axis3),
 	/// A quaternion.
 	Quaternion(Quaternion),
+	/// A two-channel input value no longer than 1, such as a stick.
+	Circle(Circle),
+	/// A three-channel input value no longer than 1.
+	Sphere(Sphere),
 }
 
 /// The `SerializableValue` enum defines the reflected JSON boundary for input values.
@@ -137,6 +145,8 @@ enum SerializableValue {
 	Vector2([f32; 2]),
 	Vector3([f32; 3]),
 	Quaternion([f32; 4]),
+	Circle([f32; 2]),
+	Sphere([f32; 3]),
 }
 
 impl TryFrom<SerializableValue> for Value {
@@ -152,6 +162,8 @@ impl TryFrom<SerializableValue> for Value {
 			SerializableValue::Vector2([x, y]) => Self::Vector2(Axis2::new(x, y)),
 			SerializableValue::Vector3([x, y, z]) => Self::Vector3(Axis3::new(x, y, z)),
 			SerializableValue::Quaternion([x, y, z, w]) => Self::Quaternion(Quaternion::new(x, y, z, w)),
+			SerializableValue::Circle([x, y]) => Self::Circle(Circle::new(x, y)),
+			SerializableValue::Sphere([x, y, z]) => Self::Sphere(Sphere::new(x, y, z)),
 		})
 	}
 }
@@ -167,6 +179,8 @@ impl From<&Value> for SerializableValue {
 			Value::Vector2(value) => Self::Vector2([value.x, value.y]),
 			Value::Vector3(value) => Self::Vector3([value.x, value.y, value.z]),
 			Value::Quaternion(value) => Self::Quaternion([value.x, value.y, value.z, value.w]),
+			Value::Circle(value) => Self::Circle([value.x(), value.y()]),
+			Value::Sphere(value) => Self::Sphere([value.x(), value.y(), value.z()]),
 		}
 	}
 }
@@ -219,6 +233,18 @@ impl From<Quaternion> for Value {
 	}
 }
 
+impl From<Circle> for Value {
+	fn from(val: Circle) -> Self {
+		Value::Circle(val)
+	}
+}
+
+impl From<Sphere> for Value {
+	fn from(val: Sphere) -> Self {
+		Value::Sphere(val)
+	}
+}
+
 impl Value {
 	/// Returns `true` if this value is equal to the default value for its type.
 	///
@@ -233,6 +259,8 @@ impl Value {
 			Value::Vector2(v) => v.x == 0.0 && v.y == 0.0,
 			Value::Vector3(v) => v.x == 0.0 && v.y == 0.0 && v.z == 0.0,
 			Value::Quaternion(v) => *v == Quaternion::identity(),
+			Value::Circle(v) => *v == Circle::zero(),
+			Value::Sphere(v) => *v == Sphere::zero(),
 		}
 	}
 }
@@ -248,6 +276,8 @@ impl From<Value> for Types {
 			Value::Vector2(_) => Types::Vector2,
 			Value::Vector3(_) => Types::Vector3,
 			Value::Quaternion(_) => Types::Quaternion,
+			Value::Circle(_) => Types::Circle,
+			Value::Sphere(_) => Types::Sphere,
 		}
 	}
 }
@@ -264,6 +294,8 @@ impl Types {
 			Types::Vector2 => Value::Vector2(Axis2::zero()),
 			Types::Vector3 => Value::Vector3(Axis3::zero()),
 			Types::Quaternion => Value::Quaternion(Quaternion::identity()),
+			Types::Circle => Value::Circle(Circle::zero()),
+			Types::Sphere => Value::Sphere(Sphere::zero()),
 		}
 	}
 }
@@ -350,6 +382,24 @@ impl Extract<Axis3> for Value {
 	}
 }
 
+impl Extract<Circle> for Value {
+	fn extract(&self) -> Circle {
+		match self {
+			Value::Circle(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
+impl Extract<Sphere> for Value {
+	fn extract(&self) -> Sphere {
+		match self {
+			Value::Sphere(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
 /// The `ValueMapping` struct binds a trigger value to the transform
 /// used before action evaluation.
 ///
@@ -373,14 +423,14 @@ pub struct ValueMapping {
 /// Give it to a binding with [`ValueMapping::invert`]. See [Axis inversion](/docs/reference/input#axis-inversion).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invert {
-	/// Whether a Float's value, or a Vector2's `x`, changes sign.
+	/// Whether a Float's value, or a Vector2's or Circle's `x`, changes sign.
 	pub x: bool,
-	/// Whether a Vector2's `y` changes sign.
+	/// Whether a Vector2's or Circle's `y` changes sign.
 	pub y: bool,
 }
 
-/// The `AnalogDefaults` struct holds what a device class's Float and Vector2 triggers take where a binding sets none of
-/// its own, such as a gamepad's dead zone and curve from the player's settings.
+/// The `AnalogDefaults` struct holds what a device class's Float, Vector2, and Circle triggers take where a binding
+/// sets none of its own, such as a gamepad's dead zone and curve from the player's settings.
 ///
 /// Set them with [`InputCollector::set_dead_zone`] and [`InputCollector::set_response_curve`].
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -500,6 +550,18 @@ impl From<Axis2> for ValueMapping {
 
 impl From<Axis3> for ValueMapping {
 	fn from(val: Axis3) -> Self {
+		ValueMapping::new(Function::Linear, val)
+	}
+}
+
+impl From<Circle> for ValueMapping {
+	fn from(val: Circle) -> Self {
+		ValueMapping::new(Function::Linear, val)
+	}
+}
+
+impl From<Sphere> for ValueMapping {
+	fn from(val: Sphere) -> Self {
 		ValueMapping::new(Function::Linear, val)
 	}
 }

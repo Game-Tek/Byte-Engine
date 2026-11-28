@@ -68,7 +68,23 @@ Input state is stored by seat, device, and trigger, so local multiplayer, split-
 ## Triggers
 
 A trigger is a named value on a device class.
-It can be boolean, float, unicode, vector, quaternion, color, or another supported input value type.
+It can be boolean, float, unicode, vector, circle, sphere, quaternion, color, or another supported input value type.
+
+## Vector values
+
+Each vector type has a bounded variant for values that can't leave the unit
+circle or sphere, such as a gamepad stick. A bounded value says that its length
+never exceeds 1, so code that reads it needs no clamp of its own.
+
+| Type | Components | Length | Example |
+| --- | --- | --- | --- |
+| Vector2 | `x`, `y` | Any | `Pointer.Position`, `Mouse.Movement` |
+| Circle | `x`, `y` | At most 1 | `Gamepad.LeftStick`, `Gamepad.RightStick` |
+| Vector3 | `x`, `y`, `z` | Any | `Headset.Position` |
+| Sphere | `x`, `y`, `z` | At most 1 | A 3D direction or a bounded 3D control |
+
+A Circle or Sphere made from components whose length exceeds 1 is scaled along
+its own direction to length 1. A shorter one keeps its components.
 
 Window events are translated into trigger records.
 For example, a key press becomes a boolean value for `Keyboard.W`, mouse motion becomes a `Vector2` value for `Mouse.Movement`, and typed text becomes a unicode value for `Keyboard.Character`. Only text a key types reaches `Keyboard.Character`: control characters, such as those Enter and Backspace type, and the private-use characters a platform reports for keys that type no text, such as the arrows and function keys on macOS, don't. On macOS and Linux, a key pressed while Control or `Keyboard.LeftMeta` or `Keyboard.RightMeta` is held types nothing, so shortcuts don't type. A dead key types nothing on its own and joins the next key into one character, such as `´` then `e` into `é`. One physical event can become records on more than one device: a mouse click becomes both `Pointer.LeftButton` and `Mouse.LeftButton`.
@@ -142,14 +158,17 @@ following table lists the conversions that action bindings support:
 
 | Trigger value | Supported action values | Conversion |
 | --- | --- | --- |
-| Boolean | Boolean, Float, Vector2, Vector3 | A Boolean value passes through unchanged. For a Float action, the binding supplies the scalar value used while the trigger is active. For a Vector2 or Vector3 action, Byte Engine adds the mapped direction from each active Boolean binding, then normalizes the result. |
+| Boolean | Boolean, Float, Vector2, Circle, Vector3, Sphere | A Boolean value passes through unchanged. For a Float action, the binding supplies the scalar value used while the trigger is active. For a Vector2 or Circle action, Byte Engine adds the mapped Vector2 or Circle direction from each active Boolean binding, then normalizes the result. For a Vector3 or Sphere action, it does the same with Vector3 or Sphere directions. |
 | Unicode | Unicode | The character passes through unchanged. |
 | Float | Boolean, Float | `0.0` becomes `false`, and any other value becomes `true`. A Float value passes through unchanged. |
 | Integer | None | Action bindings don't convert integer trigger values. |
-| Vector2 | Vector2, Vector3 | A Vector2 value passes through unchanged. A Vector3 action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
-| Vector3 | Vector2, Vector3 | Converting to Vector2 keeps `x` and `y` and drops `z`. A Vector3 value passes through unchanged. |
+| Vector2 or Circle | Vector2, Circle, Vector3, Sphere | The components pass through unchanged. A Vector3 or Sphere action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
+| Vector3 or Sphere | Vector2, Circle, Vector3, Sphere | Converting to Vector2 or Circle keeps `x` and `y` and drops `z`. The components pass through unchanged otherwise. |
 | Quaternion | Quaternion | A Quaternion value passes through unchanged. Dead zones, response curves, and inversion don't apply to it. |
 | RGBA | None | Action bindings don't convert color trigger values. |
+
+A Circle or Sphere action then bounds the result as a [vector value](#vector-values)
+does, so a Vector2 trigger at `(1, 1)` reaches a Circle action at length 1.
 
 These rules apply when a sink resolves device triggers through action
 bindings. An `ActionEvent` published directly, for example by the inspector,
@@ -166,15 +185,15 @@ whether it came from mouse position or a stick.
 ## Dead zones
 
 A dead zone keeps a resting stick or trigger from moving anything, and lets a
-worn one still reach its full value. It applies to a binding's Float and
-Vector2 source values, before they convert to the action's type, so an analog
+worn one still reach its full value. It applies to a binding's Float,
+Vector2, and Circle source values, before they convert to the action's type, so an analog
 trigger bound to a Boolean action also stays `false` inside it. It's the
 scaled radial dead zone: a stick keeps its direction, and a Float keeps its
 sign.
 
 | Term | Definition |
 | --- | --- |
-| Magnitude m | A Float's absolute value, or a Vector2's length. |
+| Magnitude m | A Float's absolute value, or a Vector2's or Circle's length. |
 | Inner | The magnitude at and below which the value is zero. From 0, inclusive, to 1. |
 | Outer | The magnitude at and above which the value has magnitude 1. Above the inner bound, up to 1. |
 | Result | Zero when m is at most the inner bound. Otherwise the value times min((m − inner) / (outer − inner), 1) / m. |
@@ -183,7 +202,7 @@ sign.
 | --- | --- |
 | Binding | A binding's own dead zone applies when it sets one. Inner 0 and outer 1 leave its values unchanged. |
 | Device class | A binding without its own dead zone takes its source's device class dead zone, which is none unless the application sets one. The `input.gamepad.dead-zone.inner` and `input.gamepad.dead-zone.outer` [runtime settings](/docs/reference/parameters#runtime-settings) set the gamepad's. |
-| Other values | Boolean, Vector3, and every other value pass through unchanged. |
+| Other values | Boolean, Vector3, Sphere, and every other value pass through unchanged. |
 
 ## Response curves
 
@@ -212,8 +231,8 @@ movement too.
 
 | Axis | Inverted |
 | --- | --- |
-| x | A Float's value, or a Vector2's `x`, changes sign. |
-| y | A Vector2's `y` changes sign. A Float has no `y`. |
+| x | A Float's value, or a Vector2's or Circle's `x`, changes sign. |
+| y | A Vector2's or Circle's `y` changes sign. A Float has no `y`. |
 
 ## Toggles
 

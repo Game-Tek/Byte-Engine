@@ -175,14 +175,14 @@ pub const KEYBOARD_KEYS: &[&str] = &[
 ///
 /// # Triggers
 ///
-/// - `LeftStick` and `RightStick`: 2D vectors from -1 to 1. Positive X is right and positive Y is up.
+/// - `LeftStick` and `RightStick`: [`Circle`] values, no longer than 1. Positive X is right and positive Y is up.
 /// - `LeftTrigger` and `RightTrigger`: floats from 0 to 1.
 /// - Face, bumper, stick, menu, and directional-pad buttons: Boolean values.
 pub fn register_gamepad_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
 	let gamepad_device_class_handle = registry.register_device_class("Gamepad");
 
 	for stick in ["LeftStick", "RightStick"] {
-		registry.register_trigger(&gamepad_device_class_handle, stick, TriggerDescription::<Axis2>::default());
+		registry.register_trigger(&gamepad_device_class_handle, stick, TriggerDescription::<Circle>::default());
 	}
 	for trigger in ["LeftTrigger", "RightTrigger"] {
 		registry.register_trigger(&gamepad_device_class_handle, trigger, TriggerDescription::<f32>::default());
@@ -213,4 +213,4 @@ pub fn register_gamepad_device_class<A: Allocator + Clone>(registry: &mut InputC
 
 use std::alloc::Allocator;
 
-use super::{Axis2, InputCollector, devices::device::DeviceClassHandle, mapping::trigger::TriggerDescription};
+use super::{Axis2, Circle, InputCollector, devices::device::DeviceClassHandle, mapping::trigger::TriggerDescription};

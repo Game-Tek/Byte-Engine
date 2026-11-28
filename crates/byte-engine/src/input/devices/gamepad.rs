@@ -525,12 +525,12 @@ fn transition_gamepad_state(
 		(
 			moved(previous.left_stick, state.left_stick),
 			"Gamepad.LeftStick",
-			Value::Vector2(state.left_stick),
+			Value::Circle(state.left_stick.into()),
 		),
 		(
 			moved(previous.right_stick, state.right_stick),
 			"Gamepad.RightStick",
-			Value::Vector2(state.right_stick),
+			Value::Circle(state.right_stick.into()),
 		),
 		(
 			pulled(previous.left_trigger, state.left_trigger),
@@ -1271,8 +1271,8 @@ mod tests {
 		assert_eq!(
 			observed,
 			[
-				("Gamepad.LeftStick", Value::Vector2(changed.left_stick)),
-				("Gamepad.RightStick", Value::Vector2(changed.right_stick)),
+				("Gamepad.LeftStick", Value::Circle(changed.left_stick.into())),
+				("Gamepad.RightStick", Value::Circle(changed.right_stick.into())),
 				("Gamepad.LeftTrigger", Value::Float(changed.left_trigger)),
 				("Gamepad.RightTrigger", Value::Float(changed.right_trigger)),
 				("Gamepad.A", Value::Bool(false)),

@@ -82,8 +82,12 @@ let left_hand = app.world().create(Action::new("LeftHand", &[ActionBindingDescri
 let grab = app.world().create(Action::new("Grab", &[ActionBindingDescription::new("RightHand.Trigger")], Types::Float)).handle();
 let walk = app.world().create(Action::new(
     "Walk",
-    &[ActionBindingDescription::new("LeftHand.Trackpad"), ActionBindingDescription::new("RightHand.Trackpad")],
-    Types::Vector2,
+    &[
+        ActionBindingDescription::new("LeftHand.Trackpad"),
+        ActionBindingDescription::new("RightHand.Trackpad"),
+        ActionBindingDescription::new("LeftHand.Thumbstick"),
+    ],
+    Types::Circle,
 )).handle();
 ```
 

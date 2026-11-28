@@ -12,6 +12,7 @@
 		"metal-presentation",
 		"vulkan-presentation",
 		"dx12-presentation",
+		"xr-presentation",
 		"color-correction",
 		"color-grading",
 		"pass-fusion",

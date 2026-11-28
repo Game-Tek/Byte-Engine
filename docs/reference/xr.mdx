@@ -33,14 +33,14 @@ which an application never addresses directly.
 
 | Rule | Behavior |
 | --- | --- |
-| Creation | An `XrDisplay` created on the application's message scope with a camera opens the runtime's first headset before the next frame, or once one connects. A second `XrDisplay` while one is open is logged and left out. |
+| Creation | An `XrDisplay` created on the application's message scope with a camera opens the headset the device was created with before the next frame. A second `XrDisplay` while one is open is logged and left out. |
 | Extent | Each view's sink extent is the runtime's recommended extent for that view, in pixels. The [render scale](/docs/reference/rendering#render-scale) applies to it as to a window. |
 | Render graph | Each view records its scene's pipelines and the passes registered for all sinks, but not those registered for windows. Its last pass writes the view's image. |
 | Camera changes | A `SetXrCamera` message on the application's message scope, naming the handle the display was created with and a camera, makes every view follow that camera from the next frame on. A message naming no open display is logged and left out. |
 | Removal | A `DeleteMessage` on the application's message scope naming the handle the display was created with stops rendering it before the next frame and drops its passes. |
 | Final target | `BGRAu8` as the last pass wrote it, the same display-encoded color a window stores. The runtime shows it as sRGB. |
 | Depth | Not sent to the runtime. |
-| Mirror | None. No window shows what the display shows. |
+| Mirror | None built in. A window with its own camera shows another view of the world, and the [frame timing](#frame-timing) rules keep it from pacing the display. |
 
 ## Views
 

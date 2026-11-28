@@ -1668,8 +1668,8 @@ impl Renderer {
 	/// returns the controls its devices may report, so their input triggers can be registered.
 	///
 	/// Returns `None` and logs why when the device has no XR display or one is already open. Next, change its camera
-	/// with [`Self::set_xr_camera`], drain its events with [`Self::poll_xr`], and close it with
-	/// [`Self::remove_xr_display`]. See [XR displays](/docs/reference/xr#xr-displays).
+	/// with [`Self::set_xr_camera`], and close it with [`Self::remove_xr_display`]; the graphics application drains its
+	/// events every tick. See [XR displays](/docs/reference/xr#xr-displays).
 	pub fn create_xr_display(&mut self, handle: Handle, display: XrDisplay) -> Option<&[ghi::platform::xr::Control]> {
 		if self
 			.sinks

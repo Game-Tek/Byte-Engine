@@ -6,7 +6,11 @@ impl Device {
 		let Some(swapchain) = self.swapchains.get(swapchain_handle.index() as usize) else {
 			return Extent::rectangle(0, 0);
 		};
-		let extent = Self::query_window_extent(&swapchain.handles, swapchain.extent);
+		// An XR view keeps the extent the runtime recommended.
+		let Native::Window { handles, .. } = &swapchain.native else {
+			return swapchain.extent;
+		};
+		let extent = Self::query_window_extent(handles, swapchain.extent);
 		let image_count = swapchain_image_count(self.frames, swapchain.desired_image_count);
 		if (extent != swapchain.extent || image_count != swapchain.image_count) && extent.width() > 0 && extent.height() > 0 {
 			self.idle_for_topology_change("resizing a swapchain");
@@ -36,7 +40,10 @@ impl Device {
 			return 0;
 		};
 
-		let index = unsafe { swapchain.swapchain.GetCurrentBackBufferIndex() } as u8;
+		let Native::Window { swapchain: dxgi_swapchain, .. } = &swapchain.native else {
+			unreachable!("XR views take the image index the runtime hands out");
+		};
+		let index = unsafe { dxgi_swapchain.GetCurrentBackBufferIndex() } as u8;
 		let image_count = swapchain.image_count.max(1);
 		swapchain.next_image_index = (index + 1) % image_count;
 		index
@@ -47,7 +54,11 @@ impl Device {
 		if swapchain_index >= self.swapchains.len() {
 			return;
 		}
-		let current_image_index = unsafe { self.swapchains[swapchain_index].swapchain.GetCurrentBackBufferIndex() } as u8;
+		let dxgi_swapchain = match &self.swapchains[swapchain_index].native {
+			Native::Window { swapchain, .. } => swapchain.clone(),
+			&Native::XrView(view) => return self.release_xr_view(swapchain_index, view),
+		};
+		let current_image_index = unsafe { dxgi_swapchain.GetCurrentBackBufferIndex() } as u8;
 		assert_eq!(
 			current_image_index, present_key.image_index,
 			"DX12 swapchain image changed before presentation. The most likely cause is that an acquired image was presented or advanced outside its owning execution."
@@ -64,7 +75,7 @@ impl Device {
 			DXGI_PRESENT(0)
 		};
 
-		let result = unsafe { swapchain.swapchain.Present(swapchain.sync_interval, flags) };
+		let result = unsafe { dxgi_swapchain.Present(swapchain.sync_interval, flags) };
 		if result.is_err() {
 			let report = device_removed_report(&self.device);
 			self.log_dx12_error(format!("Failed to present DX12 swapchain. HRESULT: {result:?}. {report}"));

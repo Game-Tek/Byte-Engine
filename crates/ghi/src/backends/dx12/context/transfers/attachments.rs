@@ -15,13 +15,14 @@ impl Device {
 			ImageOrSwapchain::Swapchain(swapchain_handle) => {
 				let resource = self.swapchain_backbuffer_resource(swapchain_handle, sequence_index)?;
 				let resource_key = Self::native_resource_key(&resource);
+				let shown_state = self.swapchains[swapchain_handle.index() as usize].shown_state();
 				let present_resources = &mut self.command_buffers[command_buffer_handle.index() as usize].present_resources;
-				// Multiple render passes can target one backbuffer, but it needs only one terminal PRESENT transition.
+				// Multiple render passes can target one backbuffer, but it needs only one terminal transition.
 				if present_resources
 					.iter()
-					.all(|scheduled| Self::native_resource_key(scheduled) != resource_key)
+					.all(|(scheduled, _)| Self::native_resource_key(scheduled) != resource_key)
 				{
-					present_resources.push(resource.clone());
+					present_resources.push((resource.clone(), shown_state));
 				}
 				Some((None, resource))
 			}
@@ -41,7 +42,11 @@ impl Device {
 				"DX12 swapchain backbuffer was used without an acquisition. The most likely cause is that command recording omitted acquire_swapchain_image for this frame sequence."
 			);
 			let image_index = swapchain.acquired_image_indices[sequence_index] as usize;
-			let current_image_index = unsafe { swapchain.swapchain.GetCurrentBackBufferIndex() } as usize;
+			// An XR view's backbuffers are the runtime's images, kept since binding; a window's are fetched on first use.
+			let Native::Window { swapchain: dxgi_swapchain, .. } = &swapchain.native else {
+				return swapchain.backbuffers.get(image_index)?.clone();
+			};
+			let current_image_index = unsafe { dxgi_swapchain.GetCurrentBackBufferIndex() } as usize;
 			assert_eq!(
 				image_index, current_image_index,
 				"DX12 acquired backbuffer is no longer current. The most likely cause is that the swapchain advanced outside its owning frame execution."
@@ -49,7 +54,7 @@ impl Device {
 			let image_index = image_index.min(swapchain.image_count.saturating_sub(1) as usize);
 			let mut newly_cached = false;
 			if swapchain.backbuffers[image_index].is_none() {
-				let resource = unsafe { swapchain.swapchain.GetBuffer::<ID3D12Resource>(image_index as u32) }.ok()?;
+				let resource = unsafe { dxgi_swapchain.GetBuffer::<ID3D12Resource>(image_index as u32) }.ok()?;
 				swapchain.backbuffers[image_index] = Some(resource);
 				newly_cached = true;
 			}

@@ -198,9 +198,11 @@ impl MaterialEvaluationPass {
 	/// With `pixel_lists`, the indirect dispatches the material prepasses wrote, each evaluation shades its slot's
 	/// pixel list. Without them, each phase's uber shader shades the sink's `extent` in [`UBER_WORKGROUP`] tiles, and
 	/// the opaque one dispatches even when no opaque instance is active, because it also writes the background's zeros,
-	/// which pixel mapping writes in the pipelines mode.
+	/// which pixel mapping writes in the pipelines mode. Every pixel is rebuilt and shaded from the sink's camera at
+	/// `camera_view` in the scene's views.
 	pub(super) fn prepare<'a>(
 		&self,
+		camera_view: usize,
 		evaluations: &'a [MaterialEvaluation],
 		active_evaluations: &'a ActiveEvaluationMask,
 		phase: VisibilityPhase,
@@ -257,6 +259,7 @@ impl MaterialEvaluationPass {
 						MaterialEvaluationPushConstant::new(
 							evaluation.index,
 							[ambient_occlusion, ssgi, indirect_diffuse],
+							camera_view as u32,
 							shown.first_slot,
 							shown.views,
 						),

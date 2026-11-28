@@ -16,7 +16,7 @@ use super::geometry::displacement::DisplacementDispatch;
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
 	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, SHADOW_CASCADE_COUNT,
-	SHADOW_VIEW_COUNT,
+	VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
 use super::geometry::lod::MeshLods;
@@ -217,7 +217,7 @@ pub struct VisibilityScene {
 	pub(crate) layout: crate::rendering::SetLayout,
 	/// The scene descriptor set every visibility pass binds.
 	pub(crate) descriptor_set: ghi::DescriptorSetHandle,
-	pub(crate) views_buffer: ghi::BufferHandle<[ShaderViewData; SHADOW_VIEW_COUNT]>,
+	pub(crate) views_buffer: ghi::BufferHandle<[ShaderViewData; VIEW_COUNT]>,
 	/// The frame record every pass shares, such as the time materials read.
 	pub(crate) frame_buffer: ghi::BufferHandle<ShaderFrame>,
 	/// One record per instance the frame draws, [`InstanceCapacity::instances`] long.

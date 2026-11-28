@@ -151,7 +151,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	);
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
 	let model: mat4x3f = mesh.model;
-	let view_projection: mat4f = scene.views.views[0].view_projection;
+	let view_projection: mat4f = scene.views.views[push_constant.camera_view].view_projection;
 	let world_vertex_position0: vec3f = model * model_space_vertex_positions[0];
 	let world_vertex_position1: vec3f = model * model_space_vertex_positions[1];
 	let world_vertex_position2: vec3f = model * model_space_vertex_positions[2];
@@ -204,7 +204,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let world_space_normal: vec3f = transform_normal(model[0], model[1], model[2], model_space_normal);
 	let world_space_vertex_normal: vec3f = normalize(world_space_normal);
 	let N: vec3f = world_space_vertex_normal;
-	let camera_position: vec3f = scene.views.views[0].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
+	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	// Only double-sided materials rasterize back faces, so only they need the check.
 	if ((mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0) {
@@ -615,7 +615,7 @@ material_evaluation_suffix: fn () -> void {
 			// the history texels that lie on it. Alpha is the fraction of rays that hit, so the rest reach the
 			// environment.
 			// The surface in view space, made here so neither stays live through the material body.
-			let view_space_surface_position: vec3f = scene.views.views[0].view * vec4f(
+			let view_space_surface_position: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(
 				world_space_vertex_position.x,
 				world_space_vertex_position.y,
 				world_space_vertex_position.z,
@@ -628,7 +628,7 @@ material_evaluation_suffix: fn () -> void {
 			if (surfel_gi) {
 				reconstruction_normal = geometric_normal;
 			}
-			let view_space_normal: vec3f = scene.views.views[0].view * vec4f(
+			let view_space_normal: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(
 				reconstruction_normal.x,
 				reconstruction_normal.y,
 				reconstruction_normal.z,
@@ -1045,7 +1045,7 @@ material_evaluation_suffix: fn () -> void {
 			);
 			let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
 			let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
-			let view_up: vec3f = scene.views.views[0].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
+			let view_up: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
 			let frame_t: vec3f = normalize(cross(view_up, V));
 			let frame_b: vec3f = cross(V, frame_t);
 			bent_normal = normalize(
@@ -1076,7 +1076,7 @@ material_evaluation_suffix: fn () -> void {
 			world_space_vertex_position,
 			geometric_normal,
 			reflection_direction,
-			scene.views.views[0].view_projection
+			scene.views.views[push_constant.camera_view].view_projection
 		);
 	}
 	let reflection_weight: f32 = screen_space_reflection.w * clamp((0.4 - f32(roughness)) * 5.0, 0.0, 1.0);

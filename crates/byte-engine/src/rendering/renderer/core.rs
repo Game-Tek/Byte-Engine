@@ -1748,6 +1748,11 @@ impl Renderer {
 		self.context.poll_xr(events);
 	}
 
+	/// Sets an output of the XR display, such as `LeftHand.Vibration`; see [`ghi::context::Context::set_xr_output`].
+	pub(crate) fn set_xr_output(&mut self, output: &str, value: ghi::platform::xr::ControlValue) -> bool {
+		self.context.set_xr_output(output, value)
+	}
+
 	/// Shows `camera`'s scene on the new sink `sink_id` and closes the render graph, which the first sink does.
 	fn open_scene_sink(&mut self, sink_id: SinkId, camera: Handle) {
 		self.redraw_requested = true;

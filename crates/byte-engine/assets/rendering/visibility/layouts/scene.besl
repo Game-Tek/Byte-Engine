@@ -4,9 +4,10 @@
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 
-// The camera, then each sun's cascades, then cone layers, then point cube faces.
+// The first sink's camera, then each sun's cascades, then cone layers, then point cube faces, then each sink's camera from
+// view 129 on.
 Views: struct {
-	views: View[129],
+	views: View[145],
 }
 
 // What every pass of a frame shares: the frame clock's elapsed seconds, which a material's `time` node reads, the

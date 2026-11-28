@@ -8,23 +8,13 @@ use super::*;
 
 impl Context {
 	/// Returns the XR session, creating it on first use when the device was created through an XR runtime.
-	///
-	/// A session that fails to start is logged once, and the context then behaves as if it had no XR display.
 	#[cfg(feature = "xr")]
 	pub(crate) fn xr_session(&mut self) -> Option<&mut crate::backends::vulkan::openxr::Session> {
-		if self.xr.is_none() && !self.xr_failed {
-			let (connection, binding) = self.device.xr.as_ref()?;
-			match crate::backends::vulkan::openxr::Session::new(connection, *binding) {
-				Ok(session) => self.xr = Some(session),
-				Err(error) => {
-					self.xr_failed = true;
-					log::warn!(
-						"Failed to start the XR session ({error}). The most likely cause is that another application holds the headset. Close it and restart the application."
-					);
-				}
-			}
-		}
-		self.xr.as_mut()
+		let device = &self.device;
+		self.xr.start_with(|| {
+			let (connection, binding) = device.xr.as_ref()?;
+			Some(crate::backends::vulkan::openxr::start_session(connection, *binding))
+		})
 	}
 
 	/// Binds the swapchain of one XR display view, wrapping the runtime's images like a window's native images.
@@ -38,9 +28,11 @@ impl Context {
 		};
 		#[cfg(feature = "xr")]
 		{
-			let created = self.xr_session().map(|session| session.create_view_swapchain(view));
+			let created = self.xr_session().map(|session| {
+				session.create_view_swapchain(view, &crate::backends::vulkan::openxr::VIEW_FORMATS, true)
+			});
 			let (extent, vk_images, storage) = match created {
-				Some(Ok(created)) => created,
+				Some(Ok((extent, images, storage))) => (extent, images.into_iter().map(vk::Image::from_raw).collect::<Vec<_>>(), storage),
 				Some(Err(error)) => panic!(
 					"Failed to create the swapchain of XR view {view} ({error}). The most likely cause is that the runtime offers no sRGB color format. Use a runtime that offers `B8G8R8A8_SRGB` images."
 				),
@@ -131,7 +123,7 @@ impl Context {
 	///
 	/// Returns `None` while the display isn't shown, and when the runtime won't show this frame.
 	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
-	pub(super) fn acquire_xr_view(
+	pub(crate) fn acquire_xr_view(
 		&mut self,
 		frame_index: u64,
 		sequence_index: u8,
@@ -140,13 +132,13 @@ impl Context {
 	) -> Option<crate::submission::frame::SwapchainAcquisition> {
 		#[cfg(feature = "xr")]
 		{
-			let vk_queue_index = self.xr.as_ref()?.vk_queue_index;
+			let vk_queue_index = self.xr.running()?.queue_index;
 			// The runtime may submit on the session's queue while it begins a frame or hands out an image.
 			let queues = self.device.vk_queues.clone();
 			let queue = queues[vk_queue_index].lock().expect(
 				"Failed to lock the XR session's queue. The most likely cause is that another thread panicked while holding it.",
 			);
-			let (index, extent, pose, display_time) = self.xr.as_mut()?.acquire(frame_index, view)?;
+			let (index, extent, pose, display_time) = self.xr.running()?.acquire(frame_index, view)?;
 			drop(queue);
 
 			let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];

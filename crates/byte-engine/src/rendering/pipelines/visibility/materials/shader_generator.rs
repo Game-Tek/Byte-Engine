@@ -857,7 +857,8 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 		// `ambient_occlusion` is nonzero when an ambient occlusion technique wrote its images this frame. `indirect_diffuse` names the source that wrote the indirect
 		// diffuse images, as `IndirectDiffuseSource::push_constant` numbers it, or is zero when none did. `ssgi` is
 		// nonzero when SSGI lit the frame, so its next frame's rays need this frame's diffuse light.
-		// `debug_view_first_slot` is the pool slot of the first shown debug view, and one `bool` per
+		// `camera_view` is the sink's camera in the scene's views, which every pixel is rebuilt and shaded from; see
+		// `layout::CAMERA_VIEW_OFFSET`. `debug_view_first_slot` is the pool slot of the first shown debug view, and one `bool` per
 		// `MATERIAL_DEBUG_VIEWS` entry says whether to write it. The phase is the `transparent` specialization instead,
 		// so each phase's pipeline compiles only its own path. `MaterialEvaluationPushConstant` mirrors it.
 		Node::push_constant(
@@ -866,6 +867,7 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 				Node::member("ambient_occlusion", "u32"),
 				Node::member("ssgi", "u32"),
 				Node::member("indirect_diffuse", "u32"),
+				Node::member("camera_view", "u32"),
 				Node::member("debug_view_first_slot", "u32"),
 			]
 			.into_iter()

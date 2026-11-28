@@ -54,9 +54,11 @@ impl VisibilityPass {
 	///
 	/// `occlusion` selects how the pass culls by occlusion; see [`record_meshlet_dispatches`]. The
 	/// [`OcclusionPhase::Late`] opaque pass loads the early pass's identifiers and depth and draws over them.
+	/// `camera_view` is the sink's camera in the scene's views; see [`crate::rendering::pipelines::visibility::layout::CAMERA_VIEW_OFFSET`].
 	pub(super) fn record(
 		&self,
 		c: &mut ghi::implementation::CommandBufferRecording,
+		camera_view: usize,
 		extent: Extent,
 		phase: VisibilityPhase,
 		dispatches: PhaseDispatches,
@@ -111,8 +113,8 @@ impl VisibilityPass {
 			VisibilityPhase::Transparent => std::slice::from_ref(&dispatches.transparent),
 		};
 		let ranges = ranges.iter().copied().zip(pipelines);
-		// The camera is view zero.
-		record_meshlet_dispatches(c, &self.descriptor_sets, occlusion, ranges, 0, 1, 0.0, 0.0);
+		// The sink's camera is the one view this pass culls against and draws.
+		record_meshlet_dispatches(c, &self.descriptor_sets, occlusion, ranges, camera_view, 1, 0.0, 0.0);
 		c.end_render_pass();
 		c.end_region();
 	}

@@ -297,7 +297,7 @@ pub(super) fn run_meshlet_task_workgroup(
 	if let Some(record) = record {
 		*record = read_u32(&occlusion_visibility, workgroup_index as usize);
 	}
-	let kept_meshlets = (0..super::super::layout::SHADOW_VIEW_COUNT)
+	let kept_meshlets = (0..super::super::layout::VIEW_COUNT)
 		.map(|view| read_u32(&kept_meshlets, view))
 		.collect();
 	TaskRun {

@@ -108,9 +108,16 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 
 	fn backdrop(&mut self, backdrop: Backdrop, at: Node<'a>) -> Option<Node<'a>> {
 		let evaluation = || Node::member_expression("material_evaluation");
+		// Material evaluation reads its sink's camera; ray hits, which no sink owns, read the frame-wide one in view 0.
+		let hit = self.hit;
 		let camera = || {
 			let views = Node::accessor(scene_member("views"), Node::member_expression("views"));
-			Node::accessor(views, Node::sentence(vec![Node::literal_expression("0")]))
+			let index = if hit {
+				Node::literal_expression("0")
+			} else {
+				Node::accessor(Node::member_expression("push_constant"), Node::member_expression("camera_view"))
+			};
+			Node::accessor(views, Node::sentence(vec![index]))
 		};
 
 		Some(match (backdrop, self.hit) {

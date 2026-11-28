@@ -16,7 +16,7 @@ use utils::Extent;
 
 use super::{ComputeStage, Pipelines, record_compute_stages};
 use crate::rendering::PipelineManagerClient;
-use crate::rendering::pipelines::visibility::layout::SHADOW_VIEW_COUNT;
+use crate::rendering::pipelines::visibility::layout::VIEW_COUNT;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 
@@ -74,9 +74,9 @@ pub(super) struct OcclusionCulling {
 	/// The base and tail pipelines.
 	pipelines: Pipelines<2>,
 	/// How many meshlets the task stage kept for each view, which it adds to in a frame that counts them.
-	kept_meshlets: ghi::BufferHandle<[u32; SHADOW_VIEW_COUNT]>,
+	kept_meshlets: ghi::BufferHandle<[u32; VIEW_COUNT]>,
 	/// Each frame's copy of the counts, which the CPU reads once the frame completes.
-	kept_meshlets_readback: ghi::BufferHandle<[u32; SHADOW_VIEW_COUNT]>,
+	kept_meshlets_readback: ghi::BufferHandle<[u32; VIEW_COUNT]>,
 }
 
 impl OcclusionCulling {
@@ -166,7 +166,7 @@ impl OcclusionCulling {
 			0,
 			self.kept_meshlets_readback.into(),
 			0,
-			size_of::<[u32; SHADOW_VIEW_COUNT]>(),
+			size_of::<[u32; VIEW_COUNT]>(),
 		);
 		(self.kept_meshlets.into(), copy)
 	}
@@ -174,7 +174,7 @@ impl OcclusionCulling {
 	/// Returns how many meshlets each view of the scene's `views` kept in the frame that completed when `frame`
 	/// started, or `None` before any frame of this sequence completed. The counts mean something only when that frame
 	/// counted them.
-	pub(super) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; SHADOW_VIEW_COUNT]> {
+	pub(super) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; VIEW_COUNT]> {
 		use ghi::submission::frame::Frame as _;
 
 		frame.read(self.kept_meshlets_readback)

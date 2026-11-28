@@ -36,8 +36,8 @@ use super::geometry::instance_rebuild::{
 	rebuild_instances, rebuild_lanes,
 };
 use super::layout::{
-	CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
-	MAX_BINDLESS_TEXTURES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS,
+	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
+	MAX_BINDLESS_TEXTURES, MAX_LIGHTMAPS, MAX_SINK_CAMERAS, SHADOW_VIEW_COUNT, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS,
 	NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
@@ -684,12 +684,12 @@ fn built_in_or_off(enabled: bool, built_in: bool, parameter: &str) -> bool {
 const GI_LOG_INTERVAL: u64 = 256;
 
 /// Logs how many meshlets the task stage kept for each view of `sink` in one frame, as `render.lod.count-meshlets`
-/// asks: the camera's, the shadow views' together, and each shadow view that kept any, by its index in the scene's
-/// views.
-fn log_kept_meshlets(sink: usize, kept: &[u32]) {
+/// asks: its camera's, at `camera_view`, the shadow views' together, and each shadow view that kept any, by its index
+/// in the scene's views.
+fn log_kept_meshlets(sink: usize, camera_view: usize, kept: &[u32]) {
 	use std::fmt::Write as _;
 
-	let (camera, shadows) = (kept[0], &kept[1..]);
+	let (camera, shadows) = (kept[camera_view], &kept[1..SHADOW_VIEW_COUNT]);
 	let mut views = String::new();
 	for (view, count) in shadows.iter().enumerate().filter(|(_, count)| **count > 0) {
 		// Writing to a string can't fail.
@@ -904,6 +904,8 @@ pub struct VisibilityPipelineManager {
 	/// The sinks whose visibility pass recorded in the previous frame, with the view and extent they used. Only their
 	/// per-frame images hold usable history, and only while the extent is unchanged.
 	recorded_sinks: SmallVec<[Sink; 4]>,
+	/// Whether a scene showed in more sinks than it has camera views for, so that's logged once.
+	warned_sink_cameras: bool,
 	/// The exposure the previous frame's light was multiplied by. Every recorded sink shares it.
 	recorded_exposure: f32,
 	/// The exposure the surfel pool's light was stored at by the last frame surfel GI lit.
@@ -1186,6 +1188,7 @@ impl VisibilityPipelineManager {
 			lod,
 			mesh_residencies: MeshResidencies::default(),
 			recorded_sinks: SmallVec::new(),
+			warned_sink_cameras: false,
 			recorded_exposure: 1.0,
 			surfel_exposure: 1.0,
 			recorded_indirect_diffuse: None,
@@ -1845,8 +1848,9 @@ impl VisibilityPipelineManager {
 		(cascades, views)
 	}
 
-	/// Writes the camera view and every shadow view: the view each map was drawn from, so a map that doesn't draw this
-	/// frame is sampled as it was drawn, or this frame's view for a map that holds nothing yet.
+	/// Writes the first sink's camera to view 0, which frame-wide work follows, each sink's camera to its own view, and
+	/// every shadow view: the view each map was drawn from, so a map that doesn't draw this frame is sampled as it was
+	/// drawn, or this frame's view for a map that holds nothing yet. Writes nothing without a sink.
 	///
 	/// With receivers fitting, cascades get this frame's CPU fit instead; the cascade fit pass then puts in each
 	/// cascade's drawn view, see [`super::render_pass::CascadeFitPass`]. Without it, a cascade that holds nothing gets a
@@ -1854,12 +1858,23 @@ impl VisibilityPipelineManager {
 	fn write_views(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		main_view: View,
+		sinks: &[Sink],
 		current: &ShadowViews,
 		states: &ShadowMapStates,
 	) {
+		if sinks.is_empty() {
+			return;
+		}
+		// Scene geometry rasterizes, and materials rebuild their pixels, through each sink's jittered view; see
+		// `layout::CAMERA_VIEW_OFFSET`.
 		let views = frame.map(self.scene.views_buffer);
-		views.fill(ShaderViewData::from(main_view));
+		let sink_views = &mut views[CAMERA_VIEW_OFFSET..];
+		for (view, sink) in sink_views.iter_mut().zip(sinks) {
+			*view = ShaderViewData::from(sink.jittered_view());
+		}
+		// The shadow views a frame doesn't place below hold the first sink's camera.
+		let first = sink_views[0];
+		views[..CAMERA_VIEW_OFFSET].fill(first);
 		let gpu_fit = self.settings.cascade_fitting == CascadeFitting::Receivers;
 		for (slot, cascades) in current.cascades.iter().enumerate() {
 			for (cascade, current) in cascades.iter().enumerate() {

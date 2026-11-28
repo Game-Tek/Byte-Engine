@@ -115,12 +115,9 @@ pub struct Context {
 	pub(crate) acceleration_structures: Box<crate::backends::vulkan::acceleration_structures::AccelerationStructures>,
 	pub(crate) shader_binding_tables: Vec<crate::backends::vulkan::ray_tracing::ShaderBindingTable>,
 
-	/// The running XR display, created on first use when the device was created through an XR runtime.
+	/// The XR display, started on first use when the device was created through an XR runtime.
 	#[cfg(feature = "xr")]
-	pub(crate) xr: Option<crate::backends::vulkan::openxr::Session>,
-	/// Set once the XR session failed to start, so it isn't retried every frame.
-	#[cfg(feature = "xr")]
-	pub(crate) xr_failed: bool,
+	pub(crate) xr: crate::backends::vulkan::openxr::LazySession,
 }
 
 mod acceleration_structures;

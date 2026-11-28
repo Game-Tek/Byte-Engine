@@ -1,6 +1,6 @@
 ---
 title: Show your world in VR
-description: Show the world on a VR headset from a camera that places the player's play area, read the head and hand controllers through actions, and mirror the headset's view in a window.
+description: Show the world on a VR headset from a camera that places the player's play area, read the head and hand controllers through actions, vibrate the controllers, and mirror the headset's view in a window.
 icon: Glasses
 ---
 
@@ -9,10 +9,11 @@ renderer draws the world once for each eye, with the passes a window gets, and
 the headset decides when each frame is shown. Your application never talks to
 the XR runtime: it creates a display, moves a camera, and reads actions.
 
-Before you start, install an OpenXR runtime with Vulkan support, such as Monado
-or SteamVR, make it the active runtime, and connect the headset. The
-[backends table](/docs/reference/xr#backends) lists the platforms that support
-it.
+Before you start, install an OpenXR runtime, such as Monado on Linux or SteamVR
+on Linux and Windows, make it the active runtime, and connect the headset. On
+Windows, ship `openxr_loader.dll` from the Khronos OpenXR SDK next to your
+executable. The [backends table](/docs/reference/xr#backends) lists the
+platforms and graphics APIs that support it.
 
 ## Turn XR on
 
@@ -109,6 +110,32 @@ The display records input only while the runtime gives your application focus.
 When the runtime takes it, such as to show its own menu, every action in
 progress is cancelled.
 
+## Vibrate a controller
+
+Send a `SetDeviceOutput` to a hand's device to make its controller vibrate,
+such as when the player's hand touches something. Each hand is the one device
+of its class:
+
+```rust
+let right_hand = app.input().devices_by_class_name("RightHand").and_then(|mut devices| devices.next());
+
+let outputs = app.messages().channel::<SetDeviceOutput>();
+if let Some(right_hand) = right_hand {
+    outputs.send(SetDeviceOutput::new(right_hand, "RightHand.Vibration", 0.6));
+}
+```
+
+The controller keeps vibrating at that strength, from 0 to 1, until you set it
+again. Send 0 to stop it:
+
+```rust
+outputs.send(SetDeviceOutput::new(right_hand, "RightHand.Vibration", 0.0));
+```
+
+A controller stops while the runtime has focus and resumes when your
+application gets it back. The [outputs table](/docs/reference/xr#outputs) lists
+the rules.
+
 ## Mirror the headset in a window
 
 To show bystanders what the player sees, open a window with a camera of its
@@ -151,3 +178,4 @@ projection, the frame timing, and the events.
 - [`GraphicsApplication::xr_display_factory`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.xr_display_factory)
 - [`Camera`](/docs/api/latest/byte_engine/rendering/targets/camera/Camera)
 - [`Action`](/docs/api/latest/byte_engine/input)
+- [`SetDeviceOutput`](/docs/api/latest/byte_engine/input/SetDeviceOutput)

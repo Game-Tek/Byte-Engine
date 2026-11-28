@@ -98,7 +98,12 @@ pub(crate) const fn local_shadow_map_resolution(size_class: usize) -> u32 {
 pub(crate) const CONE_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
 pub(crate) const POINT_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
 pub(crate) const DIRECTIONAL_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
-/// Layout of the `views` buffer: camera, then each sun's cascades, then cone layers, then point cube faces.
+/// Layout of the `views` buffer: the first sink's camera, then each sun's cascades, then cone layers, then point cube
+/// faces, then one camera for each sink.
+///
+/// View 0 is the camera that work done once per frame follows, such as fitting cascades and marking virtual shadow
+/// pages. A sink's own passes, its raster, culling, and shading, read its camera at [`CAMERA_VIEW_OFFSET`] plus the
+/// sink's position among its scene's sinks, so each sink, such as each eye of an XR display, draws its own view.
 ///
 /// Sun slot `s` owns views `1 + 4s` through `4 + 4s`, and directional view `v` draws into layer `v - 1` of the
 /// directional shadow map. The shadow shaders find a cascade's layer from its view this way.
@@ -107,13 +112,19 @@ pub(crate) const CONE_SHADOW_VIEW_OFFSET: usize =
 	DIRECTIONAL_SHADOW_VIEW_OFFSET + MAX_DIRECTIONAL_SHADOW_COUNT * SHADOW_CASCADE_COUNT;
 pub(crate) const POINT_SHADOW_FACE_COUNT: usize = 6;
 pub(crate) const POINT_SHADOW_VIEW_OFFSET: usize = CONE_SHADOW_VIEW_OFFSET + MAX_CONE_SHADOW_COUNT;
-/// The shaders declare the `views` buffer with this many entries.
+/// The views before the sinks' cameras.
 pub(crate) const SHADOW_VIEW_COUNT: usize = POINT_SHADOW_VIEW_OFFSET + MAX_POINT_SHADOW_COUNT * POINT_SHADOW_FACE_COUNT;
+/// The first sink camera's view; the sink at position `p` among its scene's sinks reads view `CAMERA_VIEW_OFFSET + p`.
+pub(crate) const CAMERA_VIEW_OFFSET: usize = SHADOW_VIEW_COUNT;
+/// The most sinks one scene draws with the visibility pipeline at once, each with a camera view of its own.
+pub(crate) const MAX_SINK_CAMERAS: usize = 16;
+/// The shaders declare the `views` buffer, and the task stage's per-view meshlet counts, with this many entries.
+pub(crate) const VIEW_COUNT: usize = CAMERA_VIEW_OFFSET + MAX_SINK_CAMERAS;
 /// The camera and every sun's cascades, the views the directional shadow passes declare.
 pub(crate) const DIRECTIONAL_VIEW_COUNT: usize = CONE_SHADOW_VIEW_OFFSET;
 const _: () = assert!(
-	SHADOW_VIEW_COUNT == 129 && DIRECTIONAL_VIEW_COUNT == 17 && MAX_TASK_VIEWS == 6 && SHADOW_CASCADE_COUNT <= MAX_TASK_VIEWS,
-	"Update the `View[129]` declarations in the visibility shaders and the material shader generator, the `View[17]` declarations in the directional shadow shaders, and the task payload, when shadow view limits change."
+	VIEW_COUNT == 145 && DIRECTIONAL_VIEW_COUNT == 17 && MAX_TASK_VIEWS == 6 && SHADOW_CASCADE_COUNT <= MAX_TASK_VIEWS,
+	"Update the `View[145]` declaration in `layouts/scene.besl`, the `atomicu32[145]` one in `layouts/occlusion.besl`, the `View[17]` declarations in the directional shadow shaders, and the task payload, when shadow view limits change."
 );
 
 /* Light clusters */

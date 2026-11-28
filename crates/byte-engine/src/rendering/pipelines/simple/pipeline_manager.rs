@@ -17,7 +17,7 @@ pub struct PipelineManager {
 	pub(super) instance_data_buffer: ghi::BufferHandle<[ghi::pod::Mat4x3f; MAX_INSTANCES]>,
 	pub(super) camera_data_buffer: ghi::BufferHandle<[CameraShaderData; 8]>,
 	pub(super) vertex_positions_buffer: ghi::BufferHandle<[[f32; 3]; super::resource_manager::SIMPLE_VERTEX_CAPACITY]>,
-	pub(super) indices_buffer: ghi::BufferHandle<[u16; super::resource_manager::SIMPLE_INDEX_CAPACITY]>,
+	pub(super) indices_buffer: ghi::BufferHandle<[u32; super::resource_manager::SIMPLE_INDEX_CAPACITY]>,
 	pipeline: crate::rendering::PipelineRef,
 	pipeline_manager: crate::rendering::PipelineManagerClient,
 	loader: SimpleLoaderClient,
@@ -414,7 +414,8 @@ mod tests {
 		color
 	}
 
-	/// Verifies the production vertex program applies indexed transforms and preserves its varyings.
+	/// Verifies the production vertex program applies indexed transforms through the camera its push constant names,
+	/// and preserves its varyings.
 	#[test]
 	fn simple_vertex_besl_vm_transforms_and_forwards_inputs() {
 		let builtins = besl::Builtins::new();
@@ -428,6 +429,17 @@ mod tests {
 		cameras
 			.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
 			.expect("Failed to seed camera matrix. The most likely cause is a struct buffer layout mismatch.");
+		// The drawn sink's camera moves positions 100 meters along x, its column-major translation, so a read of another
+		// sink's camera shows.
+		let mut moved = IDENTITY_MATRIX;
+		moved[12] = 100.0;
+		cameras
+			.write(Place::from(1).member("view_projection"), Value::Mat4F(moved))
+			.expect("Failed to seed camera matrix. The most likely cause is a struct buffer layout mismatch.");
+		let mut push_constant = program.push_constant_buffer();
+		push_constant
+			.write("camera", Value::U32(1))
+			.expect("Failed to select the camera. The most likely cause is a push constant layout mismatch.");
 
 		instances
 			.write(
@@ -446,13 +458,15 @@ mod tests {
 
 		descriptors.bind_buffer("instances", &mut instances);
 
+		descriptors.bind_push_constant(&mut push_constant);
+
 		descriptors.set_input(0, input_position);
 
 		descriptors.set_instance_index(input_instance);
 
 		run_at(&program, &mut descriptors, [0, 0]);
 
-		assert_eq!(descriptors.position(), Some([11.0, 22.0, 33.0, 1.0]));
+		assert_eq!(descriptors.position(), Some([111.0, 22.0, 33.0, 1.0]));
 		assert_eq!(descriptors.output(0), Some(Value::U32(3)));
 		assert_eq!(descriptors.output(1), Some(Value::Vec3F([1.0, 2.0, 3.0])));
 	}

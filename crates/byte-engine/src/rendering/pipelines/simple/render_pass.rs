@@ -95,7 +95,7 @@ impl RenderPass {
 		sink: &Sink,
 		camera_data_buffer: ghi::BufferHandle<[CameraShaderData; 8]>,
 		vertex_buffer: ghi::BufferHandle<[[f32; 3]; SIMPLE_VERTEX_CAPACITY]>,
-		index_buffer: ghi::BufferHandle<[u16; SIMPLE_INDEX_CAPACITY]>,
+		index_buffer: ghi::BufferHandle<[u32; SIMPLE_INDEX_CAPACITY]>,
 		pipeline: ghi::PipelineHandle,
 		instance_batches: &'a [InstanceBatch],
 		background: Option<crate::rendering::RenderPassReturn<'a>>,
@@ -109,23 +109,24 @@ impl RenderPass {
 
 		let descriptor_set = self.descriptor_set;
 
+		let sink_index = sink.index();
 		let extent = sink.extent();
 		let attachments = &self.attachments;
 
 		move |c| {
 			c.bind_vertex_buffers(&[vertex_buffer.into()]);
 
-			c.bind_index_buffer(&ghi::BufferDescriptor::new(index_buffer).index_type(ghi::DataTypes::U16));
+			c.bind_index_buffer(&ghi::BufferDescriptor::new(index_buffer).index_type(ghi::DataTypes::U32));
 
 			let render_pass = c.start_render_pass(extent, attachments);
 
 			let render_pass = render_pass.bind_raster_pipeline(pipeline);
 
 			render_pass.bind_descriptor_sets(&[descriptor_set]);
+			// The vertex shader reads this sink's entry of the camera buffer.
+			render_pass.write_push_constant(0, sink_index as u32);
 
 			for batch in instance_batches.iter() {
-				render_pass.write_push_constant(0, batch.base_instance as u32);
-
 				render_pass.draw_indexed(
 					batch.index_count as u32,
 					batch.instance_count as u32,

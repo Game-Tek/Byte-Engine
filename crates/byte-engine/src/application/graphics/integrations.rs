@@ -108,12 +108,13 @@ impl crate::core::messaging::message::Message for ghi::platform::window::Event {
 /// Registers a device class for each tracked device of an XR display, with a trigger for each of its `controls`, and
 /// creates one device per class, so XR input can be bound like any other.
 ///
-/// Call it once, when the renderer opens the display. Next, record the display's events with
-/// [`process_default_xr_input`]. See [Devices](/docs/reference/xr#devices).
+/// Call it once, when the renderer opens the display. It returns the devices it created, which take the display's
+/// [outputs](/docs/reference/xr#outputs). Next, record the display's events with [`process_default_xr_input`]. See
+/// [Devices](/docs/reference/xr#devices).
 pub fn register_xr_input<A: std::alloc::Allocator + Clone>(
 	collector: &mut input::InputCollector<A>,
 	controls: &[ghi::platform::xr::Control],
-) {
+) -> smallvec::SmallVec<[input::DeviceHandle; 3]> {
 	let mut classes = smallvec::SmallVec::<[(ghi::platform::xr::Device, input::devices::device::DeviceClassHandle); 3]>::new();
 	for control in controls {
 		let class = match classes.iter().find(|(device, _)| *device == control.device) {
@@ -148,8 +149,19 @@ pub fn register_xr_input<A: std::alloc::Allocator + Clone>(
 			}
 		}
 	}
-	for (_, class) in &classes {
-		collector.create_device(class);
+	classes.iter().map(|(_, class)| collector.create_device(class)).collect()
+}
+
+/// Converts an output value an application set to the value an XR display takes, or `None` for a type no XR control
+/// has, such as a color.
+pub fn xr_output_value(value: input::Value) -> Option<ghi::platform::xr::ControlValue> {
+	match value {
+		input::Value::Bool(value) => Some(ghi::platform::xr::ControlValue::Bool(value)),
+		input::Value::Float(value) => Some(ghi::platform::xr::ControlValue::Float(value)),
+		input::Value::Vector2(value) => Some(ghi::platform::xr::ControlValue::Vector2([value.x, value.y])),
+		input::Value::Vector3(value) => Some(ghi::platform::xr::ControlValue::Vector3([value.x, value.y, value.z])),
+		input::Value::Quaternion(value) => Some(ghi::platform::xr::ControlValue::Quaternion(value)),
+		_ => None,
 	}
 }
 

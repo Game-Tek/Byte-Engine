@@ -336,7 +336,7 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	// helpers take world space, as the cascades are fitted there.
 	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
 	let view_position: vec3f = sun_view_position(sun_visibility, pixel_f, 1.0 / center_inverse_z);
-	let world_position: vec3f = scene.views.views[0].inverse_view * vec4f(view_position.x, view_position.y, view_position.z, 1.0);
+	let world_position: vec3f = scene.views.views[sun_visibility.sun_visibility_parameters.camera_view].inverse_view * vec4f(view_position.x, view_position.y, view_position.z, 1.0);
 	let instance_index: u32 = image_load_u32(sun_visibility.instance_index, pixel);
 	if (instance_index == 4294967295) {
 		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
@@ -356,7 +356,7 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	let edge1: vec3f = mesh.model * vec4f(position2.x - position0.x, position2.y - position0.y, position2.z - position0.z, 0.0);
 	// The triangle's normal. Each sun's resolve turns it to that sun's side, which the receiver's normal offset leaves on.
 	let normal: vec3f = normalize(cross(edge0, edge1));
-	let view_normal: vec3f = scene.views.views[0].view * vec4f(normal.x, normal.y, normal.z, 0.0);
+	let view_normal: vec3f = scene.views.views[sun_visibility.sun_visibility_parameters.camera_view].view * vec4f(normal.x, normal.y, normal.z, 0.0);
 	// Each sun's shadow-map visibility in its channel. Material evaluation never reads an unused slot's channel, so
 	// it stays zero and leaves the fully-shadowed test below to the used ones.
 	//

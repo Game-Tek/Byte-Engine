@@ -51,7 +51,7 @@ which an application never addresses directly.
 | Projection bounds | A point at depth d along the view direction maps to clip x = −1 at d × tan left, 1 at d × tan right, y = −1 at d × tan down, and 1 at d × tan up. Tan left and tan down are negative. |
 | Equal tangents | When tan right = −tan left = t × a and tan up = −tan down = t, the projection equals that of a camera with vertical field 2 × atan t and aspect ratio a. |
 | Rig field of view | Not used. The tangents replace the camera's field of view and aspect ratio. |
-| Frame-wide work | Detail levels, shadow views, and exposure follow the display's first view, as they follow each scene's [first sink](/docs/reference/rendering#pipelines-and-passes). |
+| Frame-wide work | Detail levels, shadow views, and exposure follow the display's first view, as they follow each scene's [first sink](/docs/reference/rendering#pipelines-and-passes). Each view still draws and shades from its own eye, as every [sink camera](/docs/reference/rendering#pipelines-and-passes) does. |
 
 ## Tracking space
 
@@ -68,7 +68,7 @@ which an application never addresses directly.
 | --- | --- |
 | Pacing | While the display is visible, it paces the loop: the tick waits for the runtime's frame instead of a window's display, and neither the skipped-frame pace nor `max-frame-rate` applies. |
 | Display time | The tick's display time is the runtime's predicted time for showing the frame, and view poses and pose inputs are predicted for that time. See [Tick time](/docs/reference/time#tick-time). |
-| Not rendering | A frame the runtime marks as not shown renders nothing, and the runtime receives an empty frame. |
+| Not rendering | A frame the runtime marks as not shown renders nothing, and the runtime receives an empty frame. So does a frame whose views the runtime can't orient, such as before it tracks the headset. |
 | Frames in flight | The runtime's limit, at most the renderer's two. |
 | Hidden display | While the display is hidden, the loop paces as it would without one. |
 | Windows | While the device has an XR display, every window presents immediately, falling back to mailbox presentation, and never waits for its own display, so a window that mirrors the display can't slow it. |
@@ -116,13 +116,29 @@ the control; the runtime's controller layout decides which do.
 | Focus | Values are recorded only while the display is `Focused`. |
 | Seat | Every device belongs to the stub seat. |
 
+### Outputs
+
+Set an output with `SetDeviceOutput`, as for a
+[gamepad's outputs](/docs/reference/input#device-outputs), on the hand's device.
+
+| Output | Classes | Value | Range | Meaning |
+| --- | --- | --- | --- | --- |
+| `Vibration` | Hands | Float | 0 to 1 | How strongly the controller vibrates, at the runtime's default frequency. 0 stops it. |
+
+| Rule | Behavior |
+| --- | --- |
+| Holding | A controller keeps vibrating at the value set until it's set again. |
+| Focus | A controller vibrates only while the display is `Focused`. Losing focus stops it, and regaining focus resumes the value last set. |
+| Controllers | Every controller layout the [backends](#backends) table lists takes `Vibration`. |
+| Unknown output or wrong value type | The value is ignored, and the engine logs one warning for each output name. |
+
 ## Backends
 
 | Backend | Runtime | Graphics |
 | --- | --- | --- |
 | Linux | Any OpenXR 1.0 runtime with Vulkan support, such as Monado or SteamVR. | Vulkan |
 | macOS | None | — |
-| Windows | None | — |
+| Windows | Any OpenXR 1.0 runtime with Direct3D 12 support, such as SteamVR. | DX12 |
 
 | Runtime | Controller layouts |
 | --- | --- |

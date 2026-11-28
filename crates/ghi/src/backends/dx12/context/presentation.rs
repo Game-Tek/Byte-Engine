@@ -33,11 +33,14 @@ impl Swapchain {
 	/// Returns `None` before the first present reached the display, while the statistics are disjoint (after a mode
 	/// change or while the window is hidden), or when the reported time lies ahead of `now`.
 	fn shown_frame(&mut self, now: std::time::Instant) -> Option<pacing::ShownFrame> {
+		let Native::Window { swapchain, .. } = &self.native else {
+			return None;
+		};
 		let mut statistics = DXGI_FRAME_STATISTICS::default();
 		// SAFETY: Both calls only read the swapchain's presentation history.
 		let last_present = unsafe {
-			self.swapchain.GetFrameStatistics(&mut statistics).ok()?;
-			self.swapchain.GetLastPresentCount().ok()?
+			swapchain.GetFrameStatistics(&mut statistics).ok()?;
+			swapchain.GetLastPresentCount().ok()?
 		};
 		if statistics.SyncQPCTime == 0 {
 			return None;
@@ -184,16 +187,24 @@ impl Device {
 		);
 		// The swapchain starts without a latency, and frames in flight or the buffer count may change between
 		// acquisitions, so the latency is set before the wait it governs.
+		let Native::Window {
+			swapchain: dxgi_swapchain,
+			latency_waitable,
+			..
+		} = &swapchain.native
+		else {
+			unreachable!("XR views are acquired through the runtime");
+		};
 		let frame_latency = pacing::frame_latency(frames, swapchain.image_count);
 		if frame_latency != swapchain.frame_latency {
 			// SAFETY: The swapchain was created with the waitable flag, which this call requires.
-			unsafe { swapchain.swapchain.SetMaximumFrameLatency(frame_latency) }.unwrap_or_else(|_| {
+			unsafe { dxgi_swapchain.SetMaximumFrameLatency(frame_latency) }.unwrap_or_else(|_| {
 				panic!("Failed to set the DXGI swapchain frame latency. The most likely cause is that the swapchain was created without a waitable object.")
 			});
 			swapchain.frame_latency = frame_latency;
 		}
 		// SAFETY: The handle stays open for the swapchain's lifetime. An alertable wait lets queued I/O completions run.
-		let wait = unsafe { WaitForSingleObjectEx(*swapchain.latency_waitable, ACQUIRE_TIMEOUT.as_millis() as u32, true) };
+		let wait = unsafe { WaitForSingleObjectEx(**latency_waitable, ACQUIRE_TIMEOUT.as_millis() as u32, true) };
 		if wait != WAIT_OBJECT_0 {
 			return None;
 		}

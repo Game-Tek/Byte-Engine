@@ -192,10 +192,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				self.settings.shadow_update_texels,
 			)
 		});
-		if let Some(sink) = sinks.first() {
-			// Scene geometry rasterizes, and materials rebuild their pixels, through the jittered view.
-			self.write_views(frame, sink.jittered_view(), &shadow_views, &shadow_states);
-		}
+		self.write_views(frame, sinks, &shadow_views, &shadow_states);
 		// Under virtual shadow maps the first sun's levels take the directional views, level `l` view `1 + l`, placed
 		// around the first sink's camera.
 		let virtual_shadows = match (sinks.first(), shadows.suns.first()) {
@@ -379,14 +376,23 @@ impl PipelineManager for VisibilityPipelineManager {
 		let mut frame_work_recorded = false;
 		let screen_queries = &mut self.screen_queries;
 		let count_meshlets = self.lod.settings().count_meshlets;
+		// Each sink reads its camera from its position among the scene's sinks, as `write_views` placed it.
+		if sinks.len() > MAX_SINK_CAMERAS && !std::mem::replace(&mut self.warned_sink_cameras, true) {
+			warn!(
+				"Drew only the first {MAX_SINK_CAMERAS} of a scene's {} sinks. The most likely cause is more windows, render images, and XR views showing one scene than the visibility pipeline has camera views for. Show the scene in fewer sinks, or raise `MAX_SINK_CAMERAS` and the view counts the shaders declare.",
+				sinks.len()
+			);
+		}
 		let commands = sinks
 			.iter()
-			.filter_map(|sink| {
+			.take(MAX_SINK_CAMERAS)
+			.enumerate()
+			.filter_map(|(position, sink)| {
 				let state = self.sink_states.iter().find(|state| state.id == sink.index())?;
-				Some((sink, &state.render_pass))
+				Some((CAMERA_VIEW_OFFSET + position, sink, &state.render_pass))
 			})
 			.enumerate()
-			.filter_map(|(command_index, (sink, render_pass))| {
+			.filter_map(|(command_index, (camera_view, sink, render_pass))| {
 				// Frame-wide work runs once per frame, with the first sink, whose camera the views were made for. Later sinks
 				// record after it in the same command buffer, so they sample the maps it rendered.
 				let frame_work = (command_index == 0).then_some(frame_work);
@@ -405,7 +411,7 @@ impl PipelineManager for VisibilityPipelineManager {
 					&& frame.key().frame_index().is_multiple_of(GI_LOG_INTERVAL)
 					&& let Some(kept) = render_pass.kept_meshlets(frame)
 				{
-					log_kept_meshlets(sink.index(), kept);
+					log_kept_meshlets(sink.index(), camera_view, kept);
 				}
 				// The sink reads the pixels of the oldest queries that name its camera.
 				let taken = sink.camera().map(|camera| screen_queries.take(camera)).unwrap_or_default();
@@ -417,6 +423,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				let command = render_pass.prepare(
 					frame,
 					sink,
+					camera_view,
 					frame_work,
 					dispatches,
 					render_info,

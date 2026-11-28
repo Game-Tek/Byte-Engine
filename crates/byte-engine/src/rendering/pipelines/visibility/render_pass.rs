@@ -244,7 +244,7 @@ pub(crate) use self::{
 use super::geometry::acceleration_structures::AccelerationStructureWork;
 use super::geometry::displacement::DisplacementPass;
 use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
-use super::layout::{MAX_TASK_VIEWS, SHADOW_VIEW_COUNT};
+use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
 use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
 use super::scene::RenderInfo;
 use super::layout::set_layouts;
@@ -886,7 +886,7 @@ impl VisibilityRenderPass {
 	/// Returns how many meshlets each view of the scene's `views` kept on this sink in the frame that completed when
 	/// `frame` started: the camera's in entry zero, and the shadow views' when this sink recorded the frame-wide work.
 	/// The counts mean something only when [`Self::prepare`] counted them in that frame.
-	pub(crate) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; SHADOW_VIEW_COUNT]> {
+	pub(crate) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; VIEW_COUNT]> {
 		self.occlusion.kept_meshlets(frame)
 	}
 
@@ -909,11 +909,13 @@ impl VisibilityRenderPass {
 	/// or the probe updates. `ambient_occlusion` is the technique that evaluates this frame's ambient occlusion, with its
 	/// tuning, or `None` when none runs, and `contact_shadow_settings` the runtime controls the manager holds. `fog` is the newest height fog, which the
 	/// sink's fog light march lights. `screen_queries` are the reads [`Self::prepare_screen_queries`] returned for this
-	/// frame, which record around the transparent layer.
+	/// frame, which record around the transparent layer. `camera_view` is the sink's own camera in the scene's views,
+	/// which its raster, culling, and shading read; see [`super::layout::CAMERA_VIEW_OFFSET`].
 	pub(crate) fn prepare<'a>(
 		&'a self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
+		camera_view: usize,
 		frame_work: Option<FrameWork<'a>>,
 		dispatches: PhaseDispatches,
 		render_info: &'a RenderInfo,
@@ -1030,6 +1032,7 @@ impl VisibilityRenderPass {
 		let sun_visibility = self.sun_visibility.prepare(
 			frame,
 			sink,
+			camera_view,
 			&shadow_work.suns,
 			contact_shadow_settings,
 			contact_shadow_pipeline,
@@ -1104,6 +1107,7 @@ impl VisibilityRenderPass {
 			.as_ref()
 			.map(|prepasses| prepasses.evaluation_dispatches);
 		let opaque_materials = self.material_evaluation.prepare(
+			camera_view,
 			&render_info.opaque_evaluations,
 			&render_info.opaque_evaluation_mask,
 			VisibilityPhase::Opaque,
@@ -1113,6 +1117,7 @@ impl VisibilityRenderPass {
 			material_debug_views,
 		);
 		let transparent_materials = self.material_evaluation.prepare(
+			camera_view,
 			&render_info.transparent_evaluations,
 			&render_info.transparent_evaluation_mask,
 			VisibilityPhase::Transparent,
@@ -1230,7 +1235,7 @@ impl VisibilityRenderPass {
 			// pass draws what was unoccluded last frame, and the late pass draws what that depth does not hide.
 			let draw = |c: &mut ghi::implementation::CommandBufferRecording, phase, occlusion| {
 				self.visibility
-					.record(c, extent, phase, dispatches, visibility_pipelines, occlusion);
+					.record(c, camera_view, extent, phase, dispatches, visibility_pipelines, occlusion);
 			};
 			c.counter(counters.visibility_early, |c| {
 				draw(c, VisibilityPhase::Opaque, OcclusionPhase::Early)

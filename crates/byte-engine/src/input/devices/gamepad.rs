@@ -289,7 +289,9 @@ impl GamepadSystem {
 	}
 
 	/// Logs `warning` the first time it happens for `device_handle` and `name`, so a value set every frame logs once.
-	fn warn_output_once(&mut self, device_handle: DeviceHandle, name: &'static str, warning: &str) {
+	///
+	/// Outputs of other devices, such as XR controllers, report through it too, so every device output warns the same way.
+	pub(crate) fn warn_output_once(&mut self, device_handle: DeviceHandle, name: &'static str, warning: &str) {
 		if self.warned_outputs.contains(&(device_handle, name)) {
 			return;
 		}

@@ -127,7 +127,8 @@ To see what a change does to the meshlets each view draws, set
 it keeps to its view's entry of `kept_meshlets`, in the sink's occlusion set.
 `VisibilityRenderPass::prepare` clears the counts before the frame's first
 meshlet pass and copies them out after its last. Every 256 frames the
-pipeline manager logs the camera's count, the shadow views' total, and each
+pipeline manager logs the sink camera's count, from that sink's camera slot,
+the shadow views' total, and each
 shadow view that kept any, by its index in the scene's views: 1 through 16
 are the cascades or the virtual shadow map's levels, then the cone maps, then
 the point maps' faces.

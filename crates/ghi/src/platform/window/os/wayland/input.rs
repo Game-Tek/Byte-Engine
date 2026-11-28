@@ -19,7 +19,9 @@ impl wayland_client::Dispatch<wl_seat::WlSeat, ()> for AppData {
 				if has_pointer && this.pointer.is_none() {
 					let pointer = s.get_pointer(qh, ());
 
-					this.zwp_relative_pointer_manager.get_relative_pointer(&pointer, qh, ());
+					if let Some(manager) = &this.zwp_relative_pointer_manager {
+						manager.get_relative_pointer(&pointer, qh, ());
+					}
 					this.cursor_shape = this
 						.cursor_shape_manager
 						.as_ref()

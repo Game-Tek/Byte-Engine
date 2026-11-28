@@ -262,17 +262,23 @@ impl crate::context::Context for Context {
 
 	fn xr_controls(&self) -> &[crate::platform::xr::Control] {
 		#[cfg(feature = "xr")]
-		return self.xr.as_ref().map_or(&[], |session| session.controls());
+		return self.xr.controls();
 		#[cfg(not(feature = "xr"))]
 		&[]
 	}
 
 	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
+	fn set_xr_output(&mut self, output: &str, value: crate::platform::xr::ControlValue) -> bool {
+		#[cfg(feature = "xr")]
+		return self.xr.set_output(output, value);
+		#[cfg(not(feature = "xr"))]
+		false
+	}
+
+	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
 	fn poll_xr(&mut self, events: &mut Vec<crate::platform::xr::Event>) {
 		#[cfg(feature = "xr")]
-		if let Some(session) = self.xr.as_mut() {
-			session.poll(events);
-		}
+		self.xr.poll(events);
 	}
 
 	fn destroy_swapchain(&mut self, swapchain_handle: graphics_hardware_interface::SwapchainHandle) {
@@ -288,7 +294,7 @@ impl crate::context::Context for Context {
 		// An XR view's images belong to the runtime, which destroys them with the view's swapchain.
 		if let Some(view) = swapchain.xr_view {
 			#[cfg(feature = "xr")]
-			if let Some(session) = self.xr.as_mut() {
+			if let Some(session) = self.xr.running() {
 				session.destroy_view_swapchain(view);
 			}
 			let _ = view;

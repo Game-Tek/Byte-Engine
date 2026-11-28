@@ -176,13 +176,17 @@ impl Device {
 	) {
 		let command_list = self.command_list(command_buffer_handle);
 
-		let mut copies = SmallVec::<[(ImageHandle, ID3D12Resource, ID3D12Resource); 2]>::new();
+		let mut copies = SmallVec::<[(ImageHandle, ID3D12Resource, ID3D12Resource, TextureBarrierState); 2]>::new();
 		let mut copy_barriers = EnhancedBarrierBatch::default();
 		for present_key in present_keys {
-			let Some((source_image, proxy_uses)) = self
+			let Some((source_image, proxy_uses, shown_state)) = self
 				.swapchains
 				.get(present_key.swapchain.index() as usize)
-				.and_then(|swapchain| swapchain.image.map(|image| (image, swapchain.proxy_uses)))
+				.and_then(|swapchain| {
+					swapchain
+						.image
+						.map(|image| (image, swapchain.proxy_uses, swapchain.shown_state()))
+				})
 			else {
 				continue;
 			};
@@ -211,7 +215,7 @@ impl Device {
 				TextureBarrierState::COPY_DESTINATION,
 				&mut copy_barriers,
 			);
-			copies.push((source_image, source_resource, destination_resource));
+			copies.push((source_image, source_resource, destination_resource, shown_state));
 		}
 		if copies.is_empty() {
 			return;
@@ -219,14 +223,14 @@ impl Device {
 
 		// Transition every proxy first, issue the copies, then return them in one terminal batch.
 		copy_barriers.submit(&command_list);
-		for (_, source_resource, destination_resource) in &copies {
+		for (_, source_resource, destination_resource, _) in &copies {
 			unsafe {
 				command_list.CopyResource(destination_resource, source_resource);
 			}
 		}
 		let mut present_barriers = EnhancedBarrierBatch::default();
-		for (source_image, source_resource, destination_resource) in &copies {
-			self.transition_swapchain_texture_into(destination_resource, TextureBarrierState::PRESENT, &mut present_barriers);
+		for (source_image, source_resource, destination_resource, shown_state) in &copies {
+			self.transition_swapchain_texture_into(destination_resource, *shown_state, &mut present_barriers);
 			self.transition_tracked_image_into(
 				source_image.0,
 				source_resource,
@@ -239,7 +243,8 @@ impl Device {
 		self.mark_command_buffer_work(command_buffer_handle);
 	}
 
-	/// Transitions every backbuffer used by one recording into PRESENT through one native barrier batch.
+	/// Transitions every backbuffer used by one recording into the state its swapchain leaves it in, PRESENT for a
+	/// window, through one native barrier batch.
 	pub(crate) fn transition_present_resources(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
@@ -249,9 +254,8 @@ impl Device {
 		let mut resources = std::mem::take(&mut self.command_buffers[command_buffer_index].present_resources);
 		let mut barriers = EnhancedBarrierBatch::default();
 		let mut transition_count = 0;
-		for resource in resources.drain(..) {
-			transition_count +=
-				usize::from(self.transition_swapchain_texture_into(&resource, TextureBarrierState::PRESENT, &mut barriers));
+		for (resource, shown_state) in resources.drain(..) {
+			transition_count += usize::from(self.transition_swapchain_texture_into(&resource, shown_state, &mut barriers));
 		}
 		self.command_buffers[command_buffer_index].present_resources = resources;
 		if transition_count != 0 {

@@ -129,6 +129,14 @@ impl<'a> crate::submission::frame::Frame<'a> for Frame<'a> {
 
 	/// Acquires a backbuffer from inside the started frame. The sequence fences were already waited by `start_frame`.
 	fn acquire_swapchain_image(&mut self, swapchain_handle: SwapchainHandle) -> Option<crate::submission::frame::SwapchainAcquisition> {
+		if let Some(view) = self.device.xr_view_of(swapchain_handle) {
+			return self.device.acquire_xr_view(
+				self.frame_key.frame_index,
+				self.frame_key.sequence_index,
+				swapchain_handle,
+				view,
+			);
+		}
 		self.device
 			.acquire_swapchain_image_for_sequence(self.frame_key.sequence_index, swapchain_handle)
 	}

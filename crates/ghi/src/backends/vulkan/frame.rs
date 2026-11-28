@@ -142,9 +142,9 @@ impl Frame<'_> {
 		// The runtime may use the queue while it takes the images back, and the lock is still held. The XR session is
 		// only created on the queue `vk_queue` locks, since the frame submits on the queue its command buffer names.
 		#[cfg(feature = "xr")]
-		if let Some(session) = self.device.xr.as_mut() {
+		if let Some(session) = self.device.xr.running() {
 			debug_assert!(
-				xr_views.is_empty() || session.vk_queue_index == command_buffer.vk_queue_index,
+				xr_views.is_empty() || session.queue_index == command_buffer.vk_queue_index,
 				"XR views must present from the queue the XR session was created on"
 			);
 			for &view in &xr_views {
@@ -260,6 +260,14 @@ impl<'a> crate::submission::frame::Frame<'a> for Frame<'a> {
 		&mut self,
 		swapchain_handle: crate::SwapchainHandle,
 	) -> Option<crate::submission::frame::SwapchainAcquisition> {
+		if let Some(view) = self.device.swapchains[swapchain_handle.index() as usize].xr_view {
+			return self.device.acquire_xr_view(
+				self.frame_key.frame_index,
+				self.frame_key.sequence_index,
+				swapchain_handle,
+				view,
+			);
+		}
 		self.device
 			.acquire_swapchain_image_for_sequence(self.frame_key.sequence_index, swapchain_handle)
 	}

@@ -132,7 +132,8 @@ struct Configuration {
 struct AppData {
 	compositor: WlCompositor,
 	xdg_wm_base: XdgWmBase,
-	zwp_relative_pointer_manager: zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+	/// Reports raw pointer motion, when the compositor supports it; nested compositors often don't.
+	zwp_relative_pointer_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
 	/// Locks the pointer for windows that capture the cursor, when the compositor supports it.
 	zwp_pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
 	/// Draws decorations around windows that ask for them, when the compositor supports server-side decorations.

@@ -230,18 +230,13 @@ pub(super) fn sun_shadow_map(suns: u32) -> (Texture, Texture, Texture, Texture) 
 #[test]
 pub(super) fn a_project_that_shadows_one_sun_bakes_no_later_suns() {
 	let column = CONTACT_SHADOW_EXTENT / 2;
-	let row_at = |near: f32, far: f32| {
-		(0..CONTACT_SHADOW_EXTENT)
-			.find(|&row| (near..far).contains(&contact_shadow_floor_z(row)))
-			.expect("a floor row in the band")
-	};
 	let features = |shadowed_suns| super::super::VisibilityFeatures {
 		shadowed_suns,
 		..Default::default()
 	};
 
 	// Two suns behind the low wall shadow the floor just in front of it. One sun's bake traces only the first.
-	let wall_row = row_at(CONTACT_SHADOW_WALL_Z - 0.05, CONTACT_SHADOW_WALL_Z);
+	let wall_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.05, CONTACT_SHADOW_WALL_Z);
 	let behind_the_wall = [[0.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
 	let trace_of = |shadowed_suns| {
 		let program = baked_asset(&asset_source!("contact-shadows.besl"), features(shadowed_suns));
@@ -252,10 +247,10 @@ pub(super) fn a_project_that_shadows_one_sun_bakes_no_later_suns() {
 
 	// The sun in the second slot lights the floor away from the wall. One sun's bake never resolves that slot, so its
 	// channel stays zero, which no material reads.
-	let lit_row = row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
+	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
 	let resolve_of = |shadowed_suns| {
 		let program = baked_asset(&asset_source!("sun-visibility.besl"), features(shadowed_suns));
-		run_sun_visibility_program(&program, |_, _, _| 1.0, true, [column, lit_row], 1)
+		run_sun_visibility_program(&program, |_, _, _| 1.0, true, [column, lit_row], 1, 0)
 	};
 	let [first, second, ..] = resolve_of(2);
 	assert_eq!(first, 1.0);
@@ -392,16 +387,18 @@ pub(super) fn run_sun_visibility_in_slot(
 	pixel: [u32; 2],
 	sun_slot: usize,
 ) -> [f32; 4] {
-	run_sun_visibility_program(&asset!("sun-visibility.besl"), trace, shadow_map, pixel, sun_slot)
+	run_sun_visibility_program(&asset!("sun-visibility.besl"), trace, shadow_map, pixel, sun_slot, 0)
 }
 
-/// Runs `program`, the sun visibility resolve, as [`run_sun_visibility_in_slot`] describes.
+/// Runs `program`, the sun visibility resolve, as [`run_sun_visibility_in_slot`] describes, with the sink's camera in
+/// view slot `camera_view`. Any other camera slot holds a camera a meter further back, which the resolve must not read.
 pub(super) fn run_sun_visibility_program(
 	program: &ExecutableProgram,
 	trace: impl Fn(u32, u32, f32) -> f32,
 	shadow_map: bool,
 	pixel: [u32; 2],
 	sun_slot: usize,
+	camera_view: usize,
 ) -> [f32; 4] {
 	let extent = CONTACT_SHADOW_EXTENT;
 	let suns = sun_slot + 1;
@@ -436,7 +433,15 @@ pub(super) fn run_sun_visibility_program(
 		("view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 		("inverse_view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 	] {
-		views.write(Place::from(0).member(member), value).expect("camera view");
+		views.write(Place::from(camera_view).member(member), value).expect("camera view");
+	}
+	if camera_view != 0 {
+		// The first sink's camera, a meter behind the sink's own, places every receiver a meter off.
+		let mut behind = IDENTITY_AFFINE_MATRIX;
+		behind[11] = 1.0;
+		views
+			.write(Place::from(0).member("inverse_view"), Value::Mat4x3F(behind))
+			.expect("first sink's camera view");
 	}
 	let cascade = column_major(sun_cascade_view().view_projection());
 	for view_index in 1..=cascades {
@@ -462,6 +467,7 @@ pub(super) fn run_sun_visibility_program(
 		("contact_shadows", Value::U32(1)),
 		("depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
 		("depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
+		("camera_view", Value::U32(camera_view as u32)),
 	] {
 		parameters.write(member, value).expect("sun visibility parameters");
 	}
@@ -488,6 +494,13 @@ pub(super) fn run_sun_visibility_program(
 pub(super) fn contact_shadow_floor_z(row: u32) -> f32 {
 	let z = contact_shadow_scene_depth([CONTACT_SHADOW_EXTENT / 2, row], true);
 	if z == CONTACT_SHADOW_WALL_Z { 0.0 } else { z }
+}
+
+/// Returns the first row of the center column whose floor lies between `near` and `far`.
+pub(super) fn floor_row_at(near: f32, far: f32) -> u32 {
+	(0..CONTACT_SHADOW_EXTENT)
+		.find(|&row| (near..far).contains(&contact_shadow_floor_z(row)))
+		.expect("a floor row in the band")
 }
 
 /// Verifies the floor just in front of a low wall is shadowed when the sun shines over the wall toward the camera,
@@ -585,15 +598,10 @@ pub(super) fn sun_visibility_spreads_one_pixels_trace_no_further_than_its_neighb
 #[test]
 pub(super) fn sun_visibility_shadows_the_floor_the_wall_hides_from_the_sun() {
 	let column = CONTACT_SHADOW_EXTENT / 2;
-	let row_at = |near: f32, far: f32| {
-		(0..CONTACT_SHADOW_EXTENT)
-			.find(|&row| (near..far).contains(&contact_shadow_floor_z(row)))
-			.expect("a floor row in the band")
-	};
 	// The wall shadows the quarter meter of floor before it, z from 3.75 to 4, and the filter reaches one pixel, a few
 	// centimeters, so rows a decimeter inside either side of the shadow's edge resolve fully.
-	let shadowed_row = row_at(CONTACT_SHADOW_WALL_Z - 0.2, CONTACT_SHADOW_WALL_Z - 0.05);
-	let lit_row = row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
+	let shadowed_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.2, CONTACT_SHADOW_WALL_Z - 0.05);
+	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
 	let clear = |_, _, _| 1.0;
 
 	assert_eq!(run_sun_visibility(clear, true, [column, shadowed_row]), 0.0);
@@ -614,6 +622,26 @@ pub(super) fn sun_visibility_shadows_the_floor_the_wall_hides_from_the_sun() {
 	assert!(
 		(lit - 1.0).abs() <= 0.000001,
 		"Expected the second sun to light the floor away from the wall, got {lit}."
+	);
+}
+
+/// Verifies the sun visibility resolve places each pixel with its own sink's camera, not the first sink's: a second
+/// sink sees the wall's shadow where its own camera puts it, though the first sink's camera stands a meter back.
+#[test]
+pub(super) fn sun_visibility_places_pixels_with_its_sinks_camera() {
+	let column = CONTACT_SHADOW_EXTENT / 2;
+	let shadowed_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.2, CONTACT_SHADOW_WALL_Z - 0.05);
+	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
+	let second_sink = super::super::layout::CAMERA_VIEW_OFFSET + 1;
+	let resolve = |row| {
+		run_sun_visibility_program(&asset!("sun-visibility.besl"), |_, _, _| 1.0, true, [column, row], 0, second_sink)[0]
+	};
+
+	assert_eq!(resolve(shadowed_row), 0.0);
+	let lit = resolve(lit_row);
+	assert!(
+		(lit - 1.0).abs() <= 0.000001,
+		"Expected the floor away from the wall to be lit, got {lit}."
 	);
 }
 

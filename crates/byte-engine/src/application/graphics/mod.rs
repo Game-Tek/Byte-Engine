@@ -162,6 +162,8 @@ pub struct GraphicsApplication {
 	xr_cameras: DefaultListener<rendering::SetXrCamera>,
 	/// The handle the open XR display was created with.
 	xr_display: Option<crate::core::handle::Handle>,
+	/// The devices of the XR display's tracked devices, whose outputs go to the display instead of to a gamepad.
+	xr_devices: smallvec::SmallVec<[input::DeviceHandle; 3]>,
 	/// This tick's XR display events, kept between ticks so polling allocates nothing.
 	polled_xr_events: Vec<ghi::platform::xr::Event>,
 	/// This tick's window events, kept between ticks so polling allocates nothing.
@@ -559,6 +561,7 @@ impl GraphicsApplication {
 			xr_display_factory: (xr_display_factory, xr_display_factory_listener),
 			xr_cameras,
 			xr_display: None,
+			xr_devices: smallvec::SmallVec::new(),
 			polled_xr_events: Vec::new(),
 			polled_window_events: Vec::new(),
 			window_scales: Vec::new(),
@@ -879,11 +882,23 @@ impl GraphicsApplication {
 		wait
 	}
 
-	/// Takes the outputs applications set on gamepads, adopts newly connected gamepads, records their trigger values
-	/// into the collector, and sends the outputs.
+	/// Takes the outputs applications set on gamepads and XR controllers, adopts newly connected gamepads, records
+	/// their trigger values into the collector, and sends the outputs.
 	fn process_gamepad_events(&mut self) {
 		let _span = debug_span!("GraphicsApplication::process_gamepad_events").entered();
 		while let Some(output) = self.device_outputs.read() {
+			if self.xr_devices.contains(&output.device()) {
+				let accepted = integrations::xr_output_value(output.value())
+					.is_some_and(|value| self.renderer.set_xr_output(output.output(), value));
+				if !accepted {
+					self.gamepad_system.warn_output_once(
+						output.device(),
+						output.output(),
+						"Ignored an XR output. The most likely cause is that the XR display has no output of that name, or that the value isn't a Float. Set `LeftHand.Vibration` or `RightHand.Vibration` to a Float from 0 to 1",
+					);
+				}
+				continue;
+			}
 			self.gamepad_system
 				.set_output(output.device(), output.output(), output.value());
 		}
@@ -946,7 +961,7 @@ impl GraphicsApplication {
 			let handle = message.handle();
 			if let Some(controls) = self.renderer.create_xr_display(handle, message.into_data()) {
 				// The display's devices exist from now on, so actions bound to them resolve.
-				integrations::register_xr_input(&mut self.input, controls);
+				self.xr_devices = integrations::register_xr_input(&mut self.input, controls);
 				self.xr_display = Some(handle);
 			}
 		}

@@ -573,7 +573,7 @@ resolve_blended_sun_shadow: fn (
 		return 1.0;
 	}
 	// The suns' directions are in view space, where the contact-shadow trace marches them.
-	let view_normal: vec3f = scene.views.views[0].view * vec4f(geometric_normal.x, geometric_normal.y, geometric_normal.z, 0.0);
+	let view_normal: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(geometric_normal.x, geometric_normal.y, geometric_normal.z, 0.0);
 	let sun_direction: vec4f = shadows.sun_parameters.suns[sun];
 	let normal_offset: vec3f = directional_shadow_normal_offset(
 		geometric_normal, dot(view_normal, vec3f(sun_direction.x, sun_direction.y, sun_direction.z))

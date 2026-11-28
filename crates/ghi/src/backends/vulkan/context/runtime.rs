@@ -65,9 +65,7 @@ impl Context {
 			acceleration_structures: Default::default(),
 			shader_binding_tables: Vec::new(),
 			#[cfg(feature = "xr")]
-			xr: None,
-			#[cfg(feature = "xr")]
-			xr_failed: false,
+			xr: Default::default(),
 
 			#[cfg(debug_assertions)]
 			names: HashMap::with_capacity_and_hasher(4096, Default::default()),

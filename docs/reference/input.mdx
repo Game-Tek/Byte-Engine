@@ -281,6 +281,7 @@ triggers, but values flow to the device instead of from it.
 | `Gamepad.HighFrequencyRumble` | Float | 0 to 1 | Strength of the light motor, usually in the right grip. 0 stops it. |
 | `Gamepad.Light` | RGBA | 0 to 1 for each channel | Color of the controller's light. Alpha is ignored. |
 | `Gamepad.PlayerLights` | Int | Bit mask | Which player indicator lights are on. Bit 0 is the leftmost light. |
+| `LeftHand.Vibration`, `RightHand.Vibration` | Float | 0 to 1 | How strongly an XR controller vibrates. 0 stops it. See [XR outputs](/docs/reference/xr#outputs). |
 
 The controllers that accept each output:
 

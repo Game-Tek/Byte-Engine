@@ -489,6 +489,15 @@ pub trait Context: ContextCreate {
 	/// nothing without an XR display.
 	fn poll_xr(&mut self, _events: &mut Vec<crate::platform::xr::Event>) {}
 
+	/// Sets the XR display's output named `output`, such as `LeftHand.Vibration`, to `value` from the next frame on, so
+	/// feedback reaches the player through the controller in their hand.
+	///
+	/// The display keeps the value until it's set again. Returns `false`, changing nothing, when there is no XR display,
+	/// it has no such output, or `value` isn't the output's type. See [Outputs](/docs/reference/xr#outputs).
+	fn set_xr_output(&mut self, _output: &str, _value: crate::platform::xr::ControlValue) -> bool {
+		false
+	}
+
 	/// Acquires the swapchain image that `frame` will present.
 	///
 	/// This can run before the frame is started so simulation can follow the presentation cadence.

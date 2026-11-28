@@ -133,6 +133,13 @@
 - Add DualSense adaptive triggers and audio-driven haptics, and Switch Pro Controller rumble and player lights, as more `Gamepad.*` device outputs.
 - Check controller outputs on hardware: DualSense and DualShock 4 over USB and Bluetooth on macOS, Linux, and Windows, and Xbox One and 360 controllers over USB. Only the report encoders are tested, and the Linux hidraw writer was written on the Mac without compiling.
 
+- Run the sandbox `vr` app on an HTC Vive: through Monado's real compositor on Linux, and through SteamVR on Windows, where the DX12 XR path (`crates/ghi/src/backends/dx12/context/xr.rs`) has only been cross-compiled from the Mac. Check stereo depth, floor height, the hand cubes, trigger vibration, and that the runtime's 90 Hz holds.
+- Send depth to the XR runtime with `XR_KHR_composition_layer_depth`, so it can reproject frames; `docs/reference/xr.mdx` says depth isn't sent.
+- Render both XR views in one pass through multiview and an array swapchain, instead of one sink per view.
+- Show XR displays on Metal. `crates/ghi/src/backends/openxr.rs` needs a `Binding` for a Metal graphics binding, or another runtime behind the same `ghi::platform::xr` types.
+- Suggest bindings for more controllers (Valve Index, Oculus Touch, Windows Mixed Reality) in `Actions::new`, adding control names to the XR reference instead of new value types.
+- Report hand tracking through `XR_EXT_hand_tracking` as joint poses on the hand device classes.
+
 - Release streamed meshes while ray tracing. `SceneAccelerationStructures` builds a BLAS per mesh and never releases one, so `VisibilityPipelineManager::stream_terrains` (`crates/byte-engine/src/rendering/pipelines/visibility/manager/mod.rs`) releases no terrain node mesh while the pipeline traces rays, and a long flight over a large terrain keeps every node it visited. Destroy a mesh's BLAS once no frame in flight reads it, reuse its hit records, and then drop the early return.
 - Pass terrain entities' material parameters to their node renderables. `SetMaterialParameter` on a `RenderableTerrain` entity reaches no node, since each node draws from a handle of its own; forward the entity's parameters to every node instance as `TerrainStreams` adds it, and update the terrain rules in `docs/reference/rendering.mdx#terrains`.
 - Give terrains height queries for physics and gameplay, such as placing RTS units on the ground. The `Terrain` resource keeps no heights; store the height field as a payload stream, or a coarser copy of it, and specify how a query interpolates it in `docs/reference/terrain.mdx`.

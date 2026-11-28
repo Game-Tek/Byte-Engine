@@ -1,5 +1,12 @@
 /// The `Device` struct exists to own DX12 GPU resources for the shared GHI device API.
 pub struct Device {
+	/// The XR display, started on first use from `xr_connection`. Declared first so it ends before the device and
+	/// queues it was created on.
+	#[cfg(feature = "xr")]
+	pub(crate) xr_session: crate::backends::openxr::LazySession<openxr::D3D12>,
+	/// The runtime the device was created for, when `Features::xr` found one; see [`Self::xr_session`].
+	#[cfg(feature = "xr")]
+	pub(crate) xr_connection: Option<crate::backends::openxr::Connection<openxr::D3D12>>,
 	// Initialization requests the interface needed by every modern resource path, so later operations do not branch on it.
 	device: ID3D12Device10,
 	// Independent devices serialize root signatures through their device-scoped configuration interface.
@@ -168,6 +175,7 @@ mod presentation;
 mod ray_tracing;
 mod resources;
 mod transfers;
+mod xr;
 
 /// The `StoredQueue` struct preserves a native queue and the workloads requested for its GHI handle.
 #[derive(Clone)]
@@ -207,7 +215,8 @@ struct CommandBufferFrame {
 	retained_resources: Vec<ID3D12Resource>,
 	retained_resource_keys: HashSet<usize>,
 	descriptor_sync_scratch: SmallVec<[(ShaderResourceDescriptor, RetainedDescriptor); 32]>,
-	present_resources: SmallVec<[ID3D12Resource; 2]>,
+	/// The backbuffers the recording rendered into, with the state each must end the recording in.
+	present_resources: SmallVec<[(ID3D12Resource, TextureBarrierState); 2]>,
 	recorded_readbacks: SmallVec<[TextureCopyHandle; 4]>,
 	/// What the recording did to acceleration structures, which the context settles when the recording executes.
 	recorded_builds: crate::backends::dx12::acceleration_structures::RecordedBuilds,
@@ -919,10 +928,25 @@ pub(crate) fn swapchain_image_count(frames: u8, desired_image_count: Option<u8>)
 	desired_image_count.unwrap_or(minimum).clamp(minimum, 8)
 }
 
+/// The `Native` enum names what a swapchain shows its images on, so the DXGI calls only windows make stay with the
+/// windows and XR views reach the runtime instead.
+pub(crate) enum Native {
+	/// A window's DXGI swapchain.
+	Window {
+		/// The window, which the swapchain only queries for its client extent.
+		handles: window::Handles,
+		swapchain: IDXGISwapChain3,
+		/// Signals when the swapchain's present queue has room for another frame. Acquisition waits on it, so each
+		/// tick starts when the display takes a frame instead of blocking inside `Present` after the tick simulated.
+		latency_waitable: windows::core::Owned<HANDLE>,
+	},
+	/// View `view` of the XR display. Its images, in `backbuffers`, belong to the runtime, which hands one out at
+	/// acquisition and takes it back at presentation. See [XR](/docs/reference/xr).
+	XrView(usize),
+}
+
 pub(crate) struct Swapchain {
-	/// The window, which the swapchain only queries for its client extent.
-	handles: window::Handles,
-	swapchain: IDXGISwapChain3,
+	native: Native,
 	extent: Extent,
 	image_count: u8,
 	/// The image count requested when binding the window; `None` follows the frames in flight.
@@ -947,9 +971,6 @@ pub(crate) struct Swapchain {
 	flags: DXGI_SWAP_CHAIN_FLAG,
 	/// Whether presents may tear, which [`PresentationModes::Inmediate`] uses when the display supports it.
 	allows_tearing: bool,
-	/// Signals when the swapchain's present queue has room for another frame. Acquisition waits on it, so each tick
-	/// starts when the display takes a frame instead of blocking inside `Present` after the tick simulated.
-	latency_waitable: windows::core::Owned<HANDLE>,
 	/// The maximum frame latency last set on the swapchain.
 	frame_latency: u32,
 	/// The sync interval the next present uses, chosen at acquisition from the mode and `present_interval`.
@@ -972,11 +993,14 @@ impl Swapchain {
 	///
 	/// Panics when DXGI rejects the resize.
 	fn resize_buffers(&mut self, image_count: u8, extent: Extent) {
+		let Native::Window { swapchain, .. } = &self.native else {
+			unreachable!("XR views keep the extent the runtime recommended");
+		};
 		self.backbuffers = std::array::from_fn(|_| None);
 		self.acquired_sequences = [false; 8];
 		// SAFETY: The swapchain holds no backbuffer reference, and its flags repeat the ones it was created with.
 		unsafe {
-			self.swapchain.ResizeBuffers(
+			swapchain.ResizeBuffers(
 				image_count as u32,
 				extent.width(),
 				extent.height(),
@@ -998,8 +1022,11 @@ impl Swapchain {
 	/// Reading a display mode is slow, so the result is kept until the window moves to another monitor or
 	/// [`Self::REFRESH_RECHECK`] passes.
 	fn refresh_interval(&mut self) -> Option<std::time::Duration> {
+		let Native::Window { handles, .. } = &self.native else {
+			return None;
+		};
 		// SAFETY: `MonitorFromWindow` only reads the window's position; an invalid window yields the nearest monitor.
-		let monitor = unsafe { MonitorFromWindow(self.handles.hwnd, MONITOR_DEFAULTTONEAREST) };
+		let monitor = unsafe { MonitorFromWindow(handles.hwnd, MONITOR_DEFAULTTONEAREST) };
 		let now = std::time::Instant::now();
 		match self.refresh {
 			Some((cached, read_at, interval)) if cached == monitor && now - read_at < Self::REFRESH_RECHECK => interval,
@@ -1566,6 +1593,10 @@ impl crate::context::Context for Device {
 
 		let mut retired_backbuffer_keys = SmallVec::<[usize; 8]>::new();
 		for swapchain in &mut self.swapchains {
+			// An XR view holds as many images as the runtime gave it.
+			if matches!(swapchain.native, Native::XrView(_)) {
+				continue;
+			}
 			let image_count = swapchain_image_count(frames, swapchain.desired_image_count);
 			if swapchain.image_count != image_count && swapchain.extent.width() > 0 && swapchain.extent.height() > 0 {
 				retired_backbuffer_keys.extend(swapchain.backbuffers.iter().flatten().map(Self::native_resource_key));
@@ -1685,16 +1716,14 @@ impl crate::context::Context for Device {
 	}
 
 	fn bind(&mut self, target: crate::context::SwapchainTarget<'_>, _uses: crate::Uses) -> crate::SwapchainHandle {
-		let crate::context::SwapchainTarget::Window {
-			handles: window_os_handles,
-			presentation_mode,
-			desired_image_count,
-			fallback_extent,
-		} = target
-		else {
-			panic!(
-				"Failed to bind an XR display view. The most likely cause is that this backend has no XR runtime. Bind XR views only when `xr_display` returns a display."
-			);
+		let (window_os_handles, presentation_mode, desired_image_count, fallback_extent) = match target {
+			crate::context::SwapchainTarget::Window {
+				handles,
+				presentation_mode,
+				desired_image_count,
+				fallback_extent,
+			} => (handles, presentation_mode, desired_image_count, fallback_extent),
+			crate::context::SwapchainTarget::XrView(view) => return self.bind_xr_view(view),
 		};
 		let extent = Self::query_window_extent(window_os_handles, fallback_extent);
 		let image_count = swapchain_image_count(self.frames, desired_image_count);
@@ -1754,11 +1783,14 @@ impl crate::context::Context for Device {
 		let latency_waitable = unsafe { windows::core::Owned::new(swapchain.GetFrameLatencyWaitableObject()) };
 
 		self.swapchains.push(Swapchain {
-			handles: window::Handles {
-				hinstance: window_os_handles.hinstance,
-				hwnd: window_os_handles.hwnd,
+			native: Native::Window {
+				handles: window::Handles {
+					hinstance: window_os_handles.hinstance,
+					hwnd: window_os_handles.hwnd,
+				},
+				swapchain,
+				latency_waitable,
 			},
-			swapchain,
 			extent,
 			image_count,
 			desired_image_count,
@@ -1775,7 +1807,6 @@ impl crate::context::Context for Device {
 			next_present_slot: None,
 			flags,
 			allows_tearing,
-			latency_waitable,
 			// No valid latency is 0, so the first acquisition sets it.
 			frame_latency: 0,
 			sync_interval: 1,
@@ -1802,7 +1833,38 @@ impl crate::context::Context for Device {
 			self.wait_for_synchronizer_sequence(previous, sequence_index);
 		}
 		self.wait_for_synchronizer_sequence(frame.synchronizer, sequence_index);
+		if let Some(view) = self.xr_view_of(swapchain_handle) {
+			return self.acquire_xr_view(frame.index, sequence_index, swapchain_handle, view);
+		}
 		self.acquire_swapchain_image_for_sequence(sequence_index, swapchain_handle)
+	}
+
+	fn xr_display(&mut self) -> Option<crate::platform::xr::Display> {
+		#[cfg(feature = "xr")]
+		return self.xr_session().map(|session| session.display().clone());
+		#[cfg(not(feature = "xr"))]
+		None
+	}
+
+	fn xr_controls(&self) -> &[crate::platform::xr::Control] {
+		#[cfg(feature = "xr")]
+		return self.xr_session.controls();
+		#[cfg(not(feature = "xr"))]
+		&[]
+	}
+
+	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
+	fn poll_xr(&mut self, events: &mut Vec<crate::platform::xr::Event>) {
+		#[cfg(feature = "xr")]
+		self.xr_session.poll(events);
+	}
+
+	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
+	fn set_xr_output(&mut self, output: &str, value: crate::platform::xr::ControlValue) -> bool {
+		#[cfg(feature = "xr")]
+		return self.xr_session.set_output(output, value);
+		#[cfg(not(feature = "xr"))]
+		false
 	}
 
 	/// Waits for every native queue, then releases a swapchain, its backbuffers, and their attachment views.
@@ -1819,6 +1881,13 @@ impl crate::context::Context for Device {
 			.map(Self::native_resource_key)
 			.collect::<SmallVec<[usize; 8]>>();
 		self.forget_native_resources(&retired_backbuffers);
+		// An XR view's images belong to the runtime, which destroys them with the view's swapchain.
+		#[cfg(feature = "xr")]
+		if let Native::XrView(view) = self.swapchains[index].native
+			&& let Some(session) = self.xr_session.running()
+		{
+			session.destroy_view_swapchain(view);
+		}
 		// Dropping the swapchain releases its backbuffers and the DXGI swapchain itself.
 		self.swapchains.remove(index);
 	}

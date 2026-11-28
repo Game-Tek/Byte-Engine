@@ -515,6 +515,8 @@ pub(crate) struct MaterialEvaluationPushConstant {
 	ambient_occlusion: u32,
 	ssgi: u32,
 	indirect_diffuse: u32,
+	/// The sink's camera in the scene's views; see [`super::CAMERA_VIEW_OFFSET`].
+	camera_view: u32,
 	/// The pool slot the first shown debug view writes.
 	debug_view_first_slot: u32,
 	/// The shader's `bool` members, one bit per view of `MATERIAL_DEBUG_VIEWS`.
@@ -523,11 +525,12 @@ pub(crate) struct MaterialEvaluationPushConstant {
 }
 
 impl MaterialEvaluationPushConstant {
-	/// Describes one evaluation dispatch: its slot, which of ambient occlusion, SSGI, and indirect diffuse it reads,
-	/// and the debug views it shows from the pool slot `debug_view_first_slot` on.
+	/// Describes one evaluation dispatch: its slot, which of ambient occlusion, SSGI, and indirect diffuse it reads, the
+	/// sink's camera view, and the debug views it shows from the pool slot `debug_view_first_slot` on.
 	pub(crate) fn new(
 		evaluation_index: u32,
 		[ambient_occlusion, ssgi, indirect_diffuse]: [u32; 3],
+		camera_view: u32,
 		debug_view_first_slot: u32,
 		debug_views: u8,
 	) -> Self {
@@ -536,6 +539,7 @@ impl MaterialEvaluationPushConstant {
 			ambient_occlusion,
 			ssgi,
 			indirect_diffuse,
+			camera_view,
 			debug_view_first_slot,
 			debug_views,
 			_padding: [0; 3],

@@ -45,21 +45,17 @@ impl App {
 				.roundtrip(&mut configuration)
 				.map_err(|e| format!("Failed to roundtrip configuration event queue: {}", e))?;
 
-			if let (Some(compositor), Some(wm_base), Some(zwp_relative_pointer_manager)) = (
-				configuration.compositor,
-				configuration.xdg_wm_base,
-				configuration.zwp_relative_pointer_manager,
-			) {
+			if let (Some(compositor), Some(wm_base)) = (configuration.compositor, configuration.xdg_wm_base) {
 				Ok((
 					compositor,
 					wm_base,
-					zwp_relative_pointer_manager,
+					configuration.zwp_relative_pointer_manager,
 					configuration.zwp_pointer_constraints,
 					configuration.decoration_manager,
 					configuration.cursor_shape_manager,
 				))
 			} else {
-				Err("Failed to acquire all required globals".to_string())
+				Err("Failed to find the Wayland compositor's window interfaces. The most likely cause is that the compositor offers no `wl_compositor` or `xdg_wm_base`, as some kiosk or nested compositors don't. Run the application under a desktop compositor such as GNOME or KDE.".to_string())
 			}
 		}?;
 

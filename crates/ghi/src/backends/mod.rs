@@ -6,3 +6,7 @@ pub mod dx12;
 pub mod metal;
 #[cfg(target_os = "linux")]
 pub mod vulkan;
+
+/// The OpenXR runtime the Vulkan and DX12 backends share for XR displays.
+#[cfg(all(feature = "xr", any(target_os = "linux", target_os = "windows")))]
+pub(crate) mod openxr;

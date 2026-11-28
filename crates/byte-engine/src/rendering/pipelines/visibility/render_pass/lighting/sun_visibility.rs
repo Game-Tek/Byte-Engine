@@ -139,6 +139,11 @@ pub(crate) struct SunVisibilityShaderParameters {
 	/// Nonzero when a sun slot after the first holds a shadowed sun. The bake removes every block that reads it from a
 	/// project that shadows one sun.
 	pub(crate) later_suns: u32,
+	/// The slot of the sink's camera in the scene's views, which turns the resolve's view-space positions into world
+	/// space.
+	pub(crate) camera_view: u32,
+	/// Rounds the struct up to the 16-byte size the shader's layout gives it.
+	pub(crate) _padding: [u32; 3],
 }
 
 /// Returns the view-space unit direction, under the world-to-view matrix `view`, from a surface toward a directional
@@ -286,12 +291,13 @@ impl SunVisibilityPass {
 	/// Uploads this frame's sun and camera constants, and returns the trace and resolve recording, or `None` without a
 	/// shadowed sun, because material evaluation reads the result only for shadowed suns.
 	///
-	/// `suns` are the shadowed suns by sun slot. `trace` is the contact-shadow trace pipeline, or `None` to resolve the
+	/// `camera_view` is the slot of `sink`'s camera in the scene's views. `suns` are the shadowed suns by sun slot. `trace` is the contact-shadow trace pipeline, or `None` to resolve the
 	/// shadow map alone, and `settings` sets the contact rays' reach.
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
+		camera_view: usize,
 		suns: &[SunShadow],
 		settings: ContactShadowSettings,
 		trace: Option<ghi::PipelineHandle>,
@@ -314,6 +320,7 @@ impl SunVisibilityPass {
 			depth_unproject_denominator_offset: screen.depth_unproject_denominator_offset,
 			noise_slice: blue_noise_slice(sink, frame.key().frame_index()),
 			later_suns: u32::from(suns.len() > 1),
+			camera_view: camera_view as u32,
 			..Default::default()
 		};
 		for (entry, sun) in parameters.suns.iter_mut().zip(suns) {

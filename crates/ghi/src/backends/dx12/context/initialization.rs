@@ -29,6 +29,18 @@ impl Device {
 	/// Creates a DX12 device and initializes command queues for the requested queue types.
 	pub fn new(settings: Features, queues: &mut [(QueueSelection, &mut Option<QueueHandle>)]) -> Result<Self, &'static str> {
 		let device_factory = Self::create_agility_device_factory(settings)?;
+		// The headset is connected to one GPU, which the runtime names before any device exists.
+		#[cfg(feature = "xr")]
+		let xr_connection = settings
+			.xr
+			.then(crate::backends::openxr::Connection::<openxr::D3D12>::new)
+			.flatten();
+		#[cfg(feature = "xr")]
+		let adapter = match &xr_connection {
+			Some(connection) => Some(Self::xr_adapter(connection)?),
+			None => Self::select_adapter(settings.gpu)?,
+		};
+		#[cfg(not(feature = "xr"))]
 		let adapter = Self::select_adapter(settings.gpu)?;
 		let mut device: Option<ID3D12Device10> = None;
 		unsafe { device_factory.CreateDevice(adapter.as_ref(), D3D_FEATURE_LEVEL_12_2, &mut device) }.map_err(|_| {
@@ -72,7 +84,8 @@ impl Device {
 			**handle = Some(QueueHandle::from_index(index));
 		}
 
-		Ok(Self::from_native_parts(
+		#[cfg_attr(not(feature = "xr"), allow(unused_mut))]
+		let mut device = Self::from_native_parts(
 			device,
 			device_configuration,
 			dxc_compiler,
@@ -81,7 +94,12 @@ impl Device {
 			debug_log_function,
 			queue_storage,
 			RESOURCE_HEAP_CAPACITY,
-		))
+		);
+		#[cfg(feature = "xr")]
+		{
+			device.xr_connection = xr_connection;
+		}
+		Ok(device)
 	}
 
 	/// Creates an independent device factory backed by the retail Agility SDK shipped with the application.
@@ -342,6 +360,10 @@ impl Device {
 			ray_tracing_supported,
 			acceleration_structures: Default::default(),
 			shader_binding_tables: Vec::new(),
+			#[cfg(feature = "xr")]
+			xr_session: Default::default(),
+			#[cfg(feature = "xr")]
+			xr_connection: None,
 		}
 	}
 

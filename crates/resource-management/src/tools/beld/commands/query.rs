@@ -20,19 +20,19 @@ use super::{
 	view::{Group, Sort, view},
 };
 use crate::tools::beld::{
-	OutputFormat,
+	OutputFormat, SourceDirectories,
 	terminal::{self, paint},
 };
 
 /// Prints the resources in the store at `destination_path` that match every term, grouped by `group` and ordered by
 /// `sort`, which defaults to `stored`.
 ///
-/// Statuses compare each resource with the sources at `source_path`, and `roots`, the project's `resources.roots`
+/// Statuses compare each resource with `sources`, and `roots`, the project's `resources.roots`
 /// glob patterns, decide what `is:unreachable` matches. Pass a printed ID to [`crate::tools::beld::inspect`] to read that
 /// resource's model and streams.
 #[allow(clippy::too_many_arguments)]
 pub async fn query(
-	source_path: String,
+	sources: SourceDirectories,
 	destination_path: String,
 	roots: Vec<Glob>,
 	terms: Vec<String>,
@@ -42,7 +42,7 @@ pub async fn query(
 	limit: Option<usize>,
 	format: OutputFormat,
 ) -> Result<(), i32> {
-	let mut catalog = catalog::load(&source_path, &destination_path, &roots)
+	let mut catalog = catalog::load(&sources, &destination_path, &roots)
 		.await
 		.map_err(log_failure)?;
 	let (filter, group, sort) =

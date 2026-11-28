@@ -751,39 +751,153 @@ fn finish(state: &mut ConfigurationState, id: ConfigurationEventId, result: Conf
 	true
 }
 
-/// Resolves an explicit path as supplied, or `default_path` inside the application directory.
-///
-/// The application directory is the Cargo package of a development binary, or the executable's directory otherwise.
+/// Resolves an explicit path as supplied, or `default_path` inside the [application directory](application_directory).
 pub(crate) fn resolve_application_path(
 	parameter: Option<&resource_management::parameters::Parameter>,
 	default_path: &str,
 ) -> std::path::PathBuf {
-	parameter.map(|parameter| parameter.value().into()).unwrap_or_else(|| {
-		// Cargo provides the application manifest directory while running development binaries.
-		#[cfg(debug_assertions)]
-		if let Some(manifest_directory) = std::env::var_os("CARGO_MANIFEST_DIR") {
-			return std::path::Path::new(&manifest_directory).join(default_path);
-		}
+	parameter.map_or_else(
+		|| application_directory().join(default_path),
+		|parameter| parameter.value().into(),
+	)
+}
 
-		let executable = std::env::current_exe().unwrap_or_else(|error| {
+/// Returns the application directory: the Cargo package of a development binary, or the executable's directory
+/// otherwise.
+///
+/// The application's `config.json`, `resources`, and `assets` default to it, and the `app` asset mount reads from it.
+pub(crate) fn application_directory() -> std::path::PathBuf {
+	// Cargo provides the application manifest directory while running development binaries.
+	#[cfg(debug_assertions)]
+	if let Some(manifest_directory) = std::env::var_os("CARGO_MANIFEST_DIR") {
+		return manifest_directory.into();
+	}
+
+	let executable = std::env::current_exe().unwrap_or_else(|error| {
+		panic!(
+			"Application directory could not be resolved. The most likely cause is that the current executable path is unavailable: {error}"
+		)
+	});
+	executable
+		.parent()
+		.unwrap_or_else(|| {
 			panic!(
-				"Application directory could not be resolved. The most likely cause is that the current executable path is unavailable: {error}"
+				"Application directory could not be resolved. The most likely cause is that neither a Cargo manifest directory nor an executable parent is available."
 			)
-		});
-		executable
-			.parent()
-			.unwrap_or_else(|| {
-				panic!(
-					"Application directory could not be resolved. The most likely cause is that neither a Cargo manifest directory nor an executable parent is available."
-				)
-			})
-			.join(default_path)
-	})
+		})
+		.to_path_buf()
+}
+
+/// Returns the directory the application writes what it can always rebuild, such as the pipeline cache: `cache.path`
+/// when set, `cache` in the [application directory](application_directory) in a debug build, and otherwise the user's
+/// cache directory for the application `name`.
+///
+/// Nothing creates it here; each writer creates what it writes.
+pub(crate) fn cache_directory(
+	name: &str,
+	parameter: Option<&resource_management::parameters::Parameter>,
+) -> std::path::PathBuf {
+	if let Some(parameter) = parameter {
+		return parameter.value().into();
+	}
+	// A development build keeps its caches beside its sources, so deleting the project deletes them too.
+	if cfg!(debug_assertions) {
+		return application_directory().join("cache");
+	}
+	user_cache_directory(name).unwrap_or_else(|| application_directory().join("cache"))
+}
+
+/// Returns the platform's per-user cache directory for the application `name`, or `None` when the environment doesn't
+/// name the user's home.
+fn user_cache_directory(name: &str) -> Option<std::path::PathBuf> {
+	let variable = |name: &str| {
+		std::env::var_os(name)
+			.filter(|value| !value.is_empty())
+			.map(std::path::PathBuf::from)
+	};
+
+	if cfg!(target_os = "macos") {
+		Some(variable("HOME")?.join("Library/Caches").join(name))
+	} else if cfg!(windows) {
+		Some(variable("LOCALAPPDATA")?.join(name).join("cache"))
+	} else {
+		let base = variable("XDG_CACHE_HOME").or_else(|| Some(variable("HOME")?.join(".cache")))?;
+		Some(base.join(name))
+	}
+}
+
+/// Returns `parameters` with the cache paths resolved against `cache`, the [cache directory](cache_directory): `cache.path`
+/// set to it, and `render.pipeline-cache.path` set to its file inside it, or removed when
+/// `render.pipeline-cache.enabled` is `false`.
+///
+/// The application resolves them once at startup, so the renderer and the device read one absolute path.
+pub(crate) fn resolve_cache_parameters(
+	mut parameters: Vec<resource_management::parameters::Parameter>,
+	cache: &std::path::Path,
+) -> Vec<resource_management::parameters::Parameter> {
+	use resource_management::parameters::{Parameter, Parameters as _};
+
+	const PIPELINE_CACHE: &str = "render.pipeline-cache.path";
+
+	let enabled = parameters
+		.get_parameter("render.pipeline-cache.enabled")
+		.is_none_or(Parameter::as_bool_simple);
+	// A relative path is relative to the cache directory, and joining an absolute one keeps it as it is.
+	let pipeline_cache = enabled.then(|| {
+		let file = parameters
+			.get_parameter(PIPELINE_CACHE)
+			.map_or("pipelines.cache", Parameter::value);
+		cache.join(file)
+	});
+
+	parameters.retain(|parameter| !parameter.is("cache.path") && !parameter.is(PIPELINE_CACHE));
+	parameters.push(Parameter::new_string(
+		"cache.path".to_owned(),
+		cache.to_string_lossy().into_owned(),
+	));
+	if let Some(pipeline_cache) = pipeline_cache {
+		parameters.push(Parameter::new_string(
+			PIPELINE_CACHE.to_owned(),
+			pipeline_cache.to_string_lossy().into_owned(),
+		));
+	}
+	parameters
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn pipeline_cache_defaults_into_the_cache_directory_and_can_be_turned_off() {
+		use resource_management::parameters::{Parameter, Parameters as _};
+
+		let cache = std::path::Path::new("/caches/game");
+		let path = |parameters: &[Parameter]| {
+			parameters
+				.get_parameter("render.pipeline-cache.path")
+				.map(|parameter| parameter.value().to_owned())
+		};
+
+		let defaulted = resolve_cache_parameters(Vec::new(), cache);
+		assert_eq!(path(&defaulted).as_deref(), Some("/caches/game/pipelines.cache"));
+		assert_eq!(defaulted.get_parameter("cache.path").unwrap().value(), "/caches/game");
+
+		let relative = resolve_cache_parameters(vec![Parameter::new("render.pipeline-cache.path", "gpu/a.cache")], cache);
+		assert_eq!(path(&relative).as_deref(), Some("/caches/game/gpu/a.cache"));
+
+		let absolute = resolve_cache_parameters(vec![Parameter::new("render.pipeline-cache.path", "/tmp/a.cache")], cache);
+		assert_eq!(path(&absolute).as_deref(), Some("/tmp/a.cache"));
+
+		let disabled = resolve_cache_parameters(
+			vec![
+				Parameter::new("render.pipeline-cache.enabled", "false"),
+				Parameter::new("render.pipeline-cache.path", "a.cache"),
+			],
+			cache,
+		);
+		assert_eq!(path(&disabled), None);
+	}
 
 	#[test]
 	fn owner_reports_the_effective_value_for_a_pending_update() {

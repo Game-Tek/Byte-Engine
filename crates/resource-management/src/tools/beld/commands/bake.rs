@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use utils::{Glob, r#async::StreamExt, sync::Mutex};
 
 use crate::tools::beld::{
-	OutputFormat, Payload,
+	OutputFormat, Payload, SourceDirectories,
 	commands::shared::{attach_trace, offload_file_operation, payload_format, plural, print_human, read_payload, write_json},
 	terminal::{self, StatusLine},
 	utils::{get_asset_manager, globs},
@@ -18,7 +18,7 @@ use crate::parameters::{Parameter, Parameters as _};
 use crate::{
 	ResourceId,
 	asset::{
-		FileStorageBackend, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages, workers::AssetWorkers,
+		FileStorageBackend, Mounts, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages, workers::AssetWorkers,
 	},
 	tools::inspect::{Base64View, ResourceDocument, inspect_payload, inspect_resource},
 	resource::{
@@ -47,7 +47,7 @@ use crate::{
 /// Call [`crate::tools::beld::list`] next to inspect the resource IDs written to the destination.
 #[allow(clippy::too_many_arguments)]
 pub async fn bake(
-	source_path: String,
+	sources: SourceDirectories,
 	destination_path: String,
 	ids: Vec<String>,
 	storage_mode: Option<ResourceStorageMode>,
@@ -67,7 +67,7 @@ pub async fn bake(
 		})?;
 	}
 
-	let asset_storage_backend = open_asset_storage(source_path).await?;
+	let asset_storage_backend = open_asset_storage(&sources).await?;
 	// The prune reopens the store after the bake closes it.
 	#[cfg(debug_assertions)]
 	let prune_destination = destination_path.clone();
@@ -207,7 +207,7 @@ fn select_discovered(
 /// the human format lists the written paths instead of the products. On a terminal, the progress shows on `status`.
 #[allow(clippy::too_many_arguments)]
 pub async fn bake_dry_run(
-	source_path: String,
+	sources: SourceDirectories,
 	ids: Vec<String>,
 	memory_budget: NonZeroUsize,
 	parameters: &[Parameter],
@@ -221,7 +221,7 @@ pub async fn bake_dry_run(
 ) -> Result<(), i32> {
 	let payload = payload_format(payload, format)?;
 
-	let asset_storage_backend = open_asset_storage(source_path).await?;
+	let asset_storage_backend = open_asset_storage(&sources).await?;
 	// The manager owns the store; what it baked is read back through it once every bake ended.
 	let mut asset_manager = get_asset_manager(asset_storage_backend, MemoryStorageBackend::new(), parameters, configure);
 	let intercepted_products = (!intercept.is_empty()).then(|| {
@@ -480,14 +480,17 @@ struct DryRunDocument<'a> {
 	intercepted: Option<Vec<InterceptedDocument<'a>>>,
 }
 
-/// Opens the source asset directory a bake reads from.
-async fn open_asset_storage(source_path: String) -> Result<FileStorageBackend, i32> {
-	let source_path = std::path::PathBuf::from(source_path);
-	FileStorageBackend::open(source_path.clone()).await.map_err(|error| {
+/// Opens the source asset directory a bake reads from, with the other mounts its IDs can name.
+async fn open_asset_storage(sources: &SourceDirectories) -> Result<Mounts, i32> {
+	let assets = FileStorageBackend::open(sources.assets.clone()).await.map_err(|error| {
 		log::error!(
 			"Failed to open assets directory '{}'. The most likely cause is that the directory cannot be created or accessed. Error: {error}",
-			source_path.display()
+			sources.assets.display()
 		);
+		1
+	})?;
+	sources.mounts(assets).map_err(|error| {
+		log::error!("{error}");
 		1
 	})
 }

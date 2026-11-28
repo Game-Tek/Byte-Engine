@@ -8,6 +8,8 @@
 .byte-engine
 .byte-editor
 /assets
+# The cache directory a debug build writes beside each application package, such as the pipeline cache.
+/crates/*/cache
 .scs
 
 flamegraph.svg

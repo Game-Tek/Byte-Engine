@@ -524,6 +524,10 @@ fn save_pipeline_cache(path: &std::path::Path, data: ghi::resources::pipelines::
 	if data.added.is_empty() {
 		return Ok(());
 	}
+	// The cache directory is created by its first writer.
+	if let Some(directory) = path.parent() {
+		std::fs::create_dir_all(directory)?;
+	}
 	let mut options = std::fs::OpenOptions::new();
 	if data.loaded.is_empty() {
 		options.write(true).create(true).truncate(true);

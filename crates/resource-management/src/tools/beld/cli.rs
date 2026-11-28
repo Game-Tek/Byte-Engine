@@ -55,8 +55,22 @@ async fn dispatch(
 	configure: impl FnOnce(&mut AssetManager, &[Parameter]),
 	status: &crate::tools::beld::StatusLine,
 ) -> Result<(), i32> {
-	let parameters = read_parameters(&cli.config, defaults)?;
-	let (source, destination) = directories(cli.source, cli.destination, &parameters);
+	let package = package_directory();
+	// A relative `--config` stays relative to the working directory, like every other path argument.
+	let config = cli
+		.config
+		.map_or_else(|| package.join(CONFIGURATION_FILE_NAME), PathBuf::from);
+	let parameters = read_parameters(&config, defaults)?;
+	let (source, destination) = directories(&package, cli.source, cli.destination, &parameters);
+	let sources = SourceDirectories {
+		assets: PathBuf::from(source),
+		application: package,
+		mounts: parameters
+			.iter()
+			.filter(|parameter| parameter.name().starts_with("assets.mounts."))
+			.cloned()
+			.collect(),
+	};
 	match cli.command {
 		Commands::Wipe {} => crate::tools::beld::wipe(destination).await,
 		Commands::Clear {} => crate::tools::beld::clear(destination).await,
@@ -70,14 +84,14 @@ async fn dispatch(
 			format,
 		} => {
 			let roots = globs(parameters.scope("resources"), "roots");
-			crate::tools::beld::query(source, destination, roots, terms, group, sort, reverse, limit, format).await
+			crate::tools::beld::query(sources, destination, roots, terms, group, sort, reverse, limit, format).await
 		}
 		Commands::Inspect { id, format, payload } => {
 			crate::tools::beld::inspect(destination, id, format, payload, &mut std::io::stdout().lock()).await
 		}
 		Commands::Browse {} => {
 			let roots = globs(parameters.scope("resources"), "roots");
-			crate::tools::beld::browse(source, destination, roots).await
+			crate::tools::beld::browse(sources, destination, roots).await
 		}
 		Commands::Bake {
 			ids,
@@ -93,7 +107,7 @@ async fn dispatch(
 		} => {
 			if dry_run {
 				return crate::tools::beld::bake_dry_run(
-					source,
+					sources,
 					ids,
 					bake_memory_budget(memory_budget),
 					&parameters,
@@ -108,7 +122,7 @@ async fn dispatch(
 				.await;
 			}
 			crate::tools::beld::bake(
-				source,
+				sources,
 				destination,
 				ids,
 				cli.storage_mode.map(Into::into),
@@ -126,14 +140,24 @@ async fn dispatch(
 	}
 }
 
-/// Returns the source and destination directories: the command-line flag when given, then the `assets.path` and
-/// `resources.path` parameters, then `assets` and `resources` in the package directory.
+/// Returns the package directory, which holds the project's `config.json`, `assets`, and `resources` by default, and
+/// which the `app` asset mount reads from.
 ///
-/// The package directory is `CARGO_MANIFEST_DIR` while Cargo runs BELD (`cargo run --bin beld`), which is where the
-/// application's own debug runs look. Otherwise it is the working directory, not the executable's directory as for the
-/// application, because an installed or prebuilt BELD lives apart from the project it bakes.
-fn directories(source: Option<String>, destination: Option<String>, parameters: &[Parameter]) -> (String, String) {
-	let package = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(PathBuf::new, PathBuf::from);
+/// It is `CARGO_MANIFEST_DIR` while Cargo runs BELD (`cargo run --bin beld`), which is where the application's own
+/// debug runs look. Otherwise it is the working directory, not the executable's directory as for the application,
+/// because an installed or prebuilt BELD lives apart from the project it bakes.
+fn package_directory() -> PathBuf {
+	std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(PathBuf::new, PathBuf::from)
+}
+
+/// Returns the source and destination directories: the command-line flag when given, then the `assets.path` and
+/// `resources.path` parameters, then `assets` and `resources` in the `package` directory.
+fn directories(
+	package: &Path,
+	source: Option<String>,
+	destination: Option<String>,
+	parameters: &[Parameter],
+) -> (String, String) {
 	// Each manager's `path` option lives in its own scope: `assets.path` and `resources.path`.
 	let resolve = |flag: Option<String>, scope: &str, default_path: &str| {
 		flag.or_else(|| {
@@ -152,8 +176,8 @@ fn directories(source: Option<String>, destination: Option<String>, parameters: 
 
 /// Returns the application's `defaults` overridden by the project configuration at `path` and by `BE_*` variables, as
 /// the application resolves them at startup, logging the failure and returning exit code 1 when the file can't be read.
-fn read_parameters(path: &str, defaults: &[Parameter]) -> Result<Vec<Parameter>, i32> {
-	let configuration = read_configuration_file(std::path::Path::new(path)).map_err(|error| {
+fn read_parameters(path: &Path, defaults: &[Parameter]) -> Result<Vec<Parameter>, i32> {
+	let configuration = read_configuration_file(path).map_err(|error| {
 		log::error!("Failed to read the project configuration. {error}");
 		1
 	})?;
@@ -241,13 +265,14 @@ struct Cli {
 	#[arg(long, global = true, value_enum)]
 	storage_mode: Option<StorageMode>,
 
-	/// The project's configuration file, which the application also reads at startup.
+	/// The project's configuration file, which the application also reads at startup. Defaults to `config.json` in the
+	/// package directory: the application's package when Cargo runs BELD, otherwise the working directory.
 	/// It and `BE_*` environment variables override the application's own parameters, as at startup.
 	/// `bake` reads the render feature flags, such as `render.gtao.enabled`, and `query` and `browse` read the
 	/// `resources.roots` glob patterns that `is:unreachable` starts from.
 	/// Example: `beld --config config.json browse`
-	#[arg(long, global = true, default_value = "config.json")]
-	config: String,
+	#[arg(long, global = true)]
+	config: Option<String>,
 
 	#[command(subcommand)]
 	command: Commands,
@@ -391,7 +416,11 @@ impl From<StorageMode> for crate::resource::ResourceStorageMode {
 	}
 }
 
-use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode};
+use std::{
+	num::NonZeroUsize,
+	path::{Path, PathBuf},
+	process::ExitCode,
+};
 
 use clap::{
 	CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
@@ -399,8 +428,8 @@ use clap::{
 };
 
 use crate::asset::manager::AssetManager;
-use crate::tools::beld::{OutputFormat, Payload, utils::globs};
-use crate::parameters::{Parameter, Parameters as _, layer_parameters, read_configuration_file};
+use crate::tools::beld::{OutputFormat, Payload, SourceDirectories, utils::globs};
+use crate::parameters::{CONFIGURATION_FILE_NAME, Parameter, Parameters as _, layer_parameters, read_configuration_file};
 
 #[cfg(test)]
 mod tests {

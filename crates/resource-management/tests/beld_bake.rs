@@ -199,7 +199,11 @@ fn bake_project(root: &std::path::Path, roots: &[&str], excluded: &[&str], prune
 	let executor = Executor::new().unwrap();
 
 	let result = executor.block_on(beld::bake(
-		root.join("assets").to_string_lossy().into_owned(),
+		beld::SourceDirectories {
+			assets: root.join("assets"),
+			application: root.to_path_buf(),
+			mounts: Vec::new(),
+		},
 		resources_path.to_string_lossy().into_owned(),
 		Vec::new(),
 		None,
@@ -292,7 +296,11 @@ fn failed_and_successful_resource_traces_are_inspectable_and_queryable() {
 
 	assert_eq!(
 		executor.block_on(beld::bake(
-			assets_path.to_string_lossy().into_owned(),
+			beld::SourceDirectories {
+				assets: assets_path.clone(),
+				application: root.clone(),
+				mounts: Vec::new(),
+			},
 			resources_path.to_string_lossy().into_owned(),
 			Vec::new(),
 			None,
@@ -368,7 +376,11 @@ fn failed_and_successful_resource_traces_are_inspectable_and_queryable() {
 	);
 	let query = |terms: &[&str]| {
 		executor.block_on(beld::query(
-			assets_path.to_string_lossy().into_owned(),
+			beld::SourceDirectories {
+				assets: assets_path.clone(),
+				application: root.clone(),
+				mounts: Vec::new(),
+			},
 			resources_path.to_string_lossy().into_owned(),
 			Vec::new(),
 			terms.iter().map(|term| term.to_string()).collect(),

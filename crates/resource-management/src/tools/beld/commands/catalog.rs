@@ -10,7 +10,7 @@ use utils::Glob;
 
 #[cfg(debug_assertions)]
 use crate::ResourceTraceItem;
-use crate::tools::beld::commands::shared::open_read_only_storage;
+use crate::tools::beld::{SourceDirectories, commands::shared::open_read_only_storage};
 use crate::{
 	QueryableValue, SerializableResource,
 	asset::{FileStorageBackend, Provenance, manager::stale_sources},
@@ -519,12 +519,12 @@ impl Catalog {
 	}
 }
 
-/// Reads the store at `destination_path` and checks every resource against the sources at `source_path`.
+/// Reads the store at `destination_path` and checks every resource against `sources`.
 ///
 /// Returns the error message instead of logging it, so `browse` can show a failed reload in place.
 ///
 /// `roots` are the configured `resources.roots` glob patterns, which decide what is reachable.
-pub(super) async fn load(source_path: &str, destination_path: &str, roots: &[Glob]) -> Result<Catalog, String> {
+pub(super) async fn load(sources: &SourceDirectories, destination_path: &str, roots: &[Glob]) -> Result<Catalog, String> {
 	let storage = open_read_only_storage(destination_path.to_string(), "read").await?;
 	let resources = storage.list().await?;
 	let usage = storage.usage()?;
@@ -541,7 +541,7 @@ pub(super) async fn load(source_path: &str, destination_path: &str, roots: &[Glo
 		.iter()
 		.map(|resource| baking_provenance(resource.id(), &provenances))
 		.collect::<Vec<_>>();
-	let stale = check_sources(source_path, &provenances).await;
+	let stale = check_sources(sources, &provenances).await;
 	let sources = provenances
 		.iter()
 		.map(|provenance| {
@@ -593,18 +593,22 @@ fn baking_provenance<'a>(id: &str, provenances: &'a HashMap<String, Provenance>)
 	None
 }
 
-/// Returns the changed sources of each resource's bake, or `None` when `source_path` isn't a readable directory.
+/// Returns the changed sources of each resource's bake, or `None` when the asset directory of `sources` isn't a
+/// readable directory or its mounts are invalid.
 ///
 /// A resource without a record has no changed sources. The source directory is only read, never created, unlike a
 /// bake.
-async fn check_sources(source_path: &str, provenances: &[Option<&Provenance>]) -> Option<Vec<Vec<String>>> {
+async fn check_sources(sources: &SourceDirectories, provenances: &[Option<&Provenance>]) -> Option<Vec<Vec<String>>> {
 	use utils::r#async::StreamExt as _;
 
-	let source_path = std::path::PathBuf::from(source_path);
-	if !source_path.is_dir() {
+	if !sources.assets.is_dir() {
 		return None;
 	}
-	let sources = FileStorageBackend::new(source_path);
+	// The same mounts a bake reads, so an input such as `app:config.json` is checked in the file the bake read.
+	let sources = sources
+		.mounts(FileStorageBackend::new(sources.assets.clone()))
+		.inspect_err(|error| log::error!("{error}"))
+		.ok()?;
 	let sources = &sources;
 
 	// Resources are independent, so their version reads overlap.

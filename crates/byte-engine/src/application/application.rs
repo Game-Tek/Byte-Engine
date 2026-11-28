@@ -66,6 +66,9 @@ impl BaseApplication {
 			.unwrap_or_else(|error| panic!("{error}"));
 		// BELD layers the same sources except the arguments, because its own arguments are commands.
 		let parameters = layer_parameters(parameters, configuration, std::env::vars(), std::env::args());
+		// Every system that writes a cache reads one absolute path, resolved here once.
+		let cache = cache_directory(name, parameters.get_parameter("cache.path"));
+		let parameters = resolve_cache_parameters(parameters, &cache);
 
 		let metrics = Arc::new(Metrics::new());
 		let trace = parameters.iter().any(|parameter| parameter.is("trace"));
@@ -278,4 +281,4 @@ use resource_management::parameters::layer_parameters;
 use resource_management::parameters::read_configuration_file;
 
 use super::Parameter;
-use crate::configuration::resolve_application_path;
+use crate::configuration::{cache_directory, resolve_application_path, resolve_cache_parameters};

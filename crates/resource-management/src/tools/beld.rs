@@ -17,6 +17,32 @@ pub use commands::{bake, bake_dry_run, browse, clear, delete, inspect, list, que
 pub use terminal::{StatusLine, init_logging};
 
 pub use crate::r#async::Executor;
+use crate::{
+	asset::{FileStorageBackend, Mounts},
+	parameters::Parameter,
+};
+
+/// The `SourceDirectories` struct tells a BELD command where the sources it bakes or checks live, so every command reads
+/// the same files under the same IDs as the application's debug runs, including [mounted](crate::asset::Mounts) ones
+/// such as `app:config.json`.
+///
+/// [`run`] fills it from the project's parameters. A caller that runs a command from code fills it itself.
+#[derive(Clone, Debug)]
+pub struct SourceDirectories {
+	/// The asset directory, which IDs without a mount name read from.
+	pub assets: std::path::PathBuf,
+	/// The application directory, which the `app` mount reads from.
+	pub application: std::path::PathBuf,
+	/// The parameters that define the other mounts, the `assets.mounts` ones of the project. Others are ignored.
+	pub mounts: Vec<Parameter>,
+}
+
+impl SourceDirectories {
+	/// Returns the mounts that read IDs without a mount name from `assets`, a store over [`Self::assets`].
+	pub(crate) fn mounts(&self, assets: FileStorageBackend) -> Result<Mounts, String> {
+		Mounts::from_parameters(assets, &self.application, &self.mounts)
+	}
+}
 
 /// Selects the representation written by commands that return structured output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]

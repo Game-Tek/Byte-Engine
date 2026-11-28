@@ -61,8 +61,9 @@ impl GraphicsApplication {
 			.create(Window::new(self.get_name(), Extent::rectangle(1920, 1080)));
 	}
 
-	/// In debug builds, connects the asset directory to the resource manager, with the bake services and asset handlers
-	/// `configure` installs for the application's parameters.
+	/// In debug builds, connects the asset directory and the other [asset mounts](/docs/reference/assets#mounts) to the
+	/// resource manager, with the bake services and asset handlers `configure` installs for the application's
+	/// parameters.
 	///
 	/// Pass the function the application's own BELD passes to `resource_management::tools::beld::run`, such as
 	/// [`configure_default_baking`], so a debug run and a release bake produce the same resources. Release builds
@@ -76,11 +77,18 @@ impl GraphicsApplication {
 		{
 			use resource_management::parameters::Parameters as _;
 
-			use crate::configuration::resolve_application_path;
+			use crate::configuration::{application_directory, resolve_application_path};
 
 			// The asset manager's own options live in the `assets` scope; asset handlers still read the whole set.
 			let options = self.parameters().scope("assets");
 			let assets_path = resolve_application_path(options.get_parameter("path"), "assets");
+			// The same mounts BELD reads, so a bake that reads `app:config.json` reads the file a release bake does.
+			let sources = Mounts::from_parameters(
+				FileStorageBackend::new(assets_path),
+				&application_directory(),
+				self.parameters(),
+			)
+			.unwrap_or_else(|error| panic!("{error}"));
 
 			// The same patterns BELD reads, so a debug run never bakes what a release bake leaves out.
 			let excluded = options
@@ -93,7 +101,7 @@ impl GraphicsApplication {
 			// The resource manager's host thread builds the asset manager over the store it keeps, so the manager that is
 			// already shared starts baking without anyone handing the store over.
 			self.resource_manager
-				.install_assets(FileStorageBackend::new(assets_path), move |asset_manager| {
+				.install_assets(sources, move |asset_manager| {
 					asset_manager.set_excluded_assets(excluded);
 					configure(asset_manager, &parameters);
 					asset_manager.set_bake_reporter(reporter);
@@ -370,7 +378,7 @@ pub fn default_image_processor() -> ImageProcessor {
 use std::num::NonZeroUsize;
 
 #[cfg(debug_assertions)]
-use resource_management::asset::FileStorageBackend;
+use resource_management::asset::{FileStorageBackend, Mounts};
 use resource_management::parameters::Parameter;
 use resource_management::parameters::Parameters as _;
 use resource_management::{

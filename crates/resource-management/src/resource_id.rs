@@ -3,7 +3,29 @@
 //! A fragment identifies a subresource in a container asset. For example,
 //! `meshes/Box.gltf#texture` has the base `meshes/Box.gltf`, the extension
 //! `gltf`, and the fragment `texture`.
+//!
+//! An ID can start with a mount name and a colon, such as `app:config.json`, which names a file below that mount's
+//! directory instead of the asset directory. See [`crate::asset::Mounts`].
 use std::fmt::Debug;
+
+/// Splits `id` into its mount name and the rest, or returns no mount when `id` doesn't start with one.
+///
+/// A mount name is one or more ASCII letters, digits, `-`, or `_` before the first `:`, and the `:` isn't the start of
+/// `://`, so URLs such as `https://example.com/a.png` and paths with a `:` after a `/` name no mount.
+pub(crate) fn split_mount(id: &str) -> (Option<&str>, &str) {
+	match id.split_once(':') {
+		Some((name, rest)) if is_mount_name(name) && !rest.starts_with("//") => (Some(name), rest),
+		_ => (None, id),
+	}
+}
+
+/// Returns whether `name` is a mount name: one or more ASCII letters, digits, `-`, or `_`.
+pub(crate) fn is_mount_name(name: &str) -> bool {
+	!name.is_empty()
+		&& name
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
 
 pub(crate) fn get_base(url: &str) -> Option<&str> {
 	let mut split = url.split('#');
@@ -52,6 +74,18 @@ impl<'a> ResourceId<'a> {
 		self.full
 	}
 
+	/// Returns the name of the mount the ID reads from, or `None` for an ID in the asset directory.
+	///
+	/// `app:config.json` reads from the `app` mount. See [`crate::asset::Mounts`] for how mounts resolve.
+	pub fn mount(&self) -> Option<&'a str> {
+		split_mount(self.full).0
+	}
+
+	/// Returns the ID without its mount name, which is the path below the mount's directory with any fragment.
+	pub fn without_mount(&self) -> ResourceId<'a> {
+		ResourceId::new(split_mount(self.full).1)
+	}
+
 	pub fn get_base(&self) -> ResourceIdBase<'a> {
 		ResourceIdBase {
 			base: get_base(self.full).unwrap(),
@@ -72,25 +106,36 @@ impl<'a> ResourceId<'a> {
 	///
 	/// `.` and `..` segments are folded away, so every path to one file yields one ID. A `..` that would leave the
 	/// asset root is kept, and the storage backend then decides whether the path resolves.
+	///
+	/// The result keeps this ID's mount, so a container in the `app` mount references files in the `app` mount. A
+	/// path that names a mount itself passes through unchanged.
 	pub fn resolve_relative(&self, path: &str) -> String {
-		if path.contains("://") || path.starts_with('/') {
+		if path.contains("://") || path.starts_with('/') || split_mount(path).0.is_some() {
 			return path.to_string();
 		}
 
-		let base = self.get_base();
-		let directory = base.as_ref().rsplit_once(['/', '\\']).map_or("", |(directory, _)| directory);
+		let (mount, base) = split_mount(self.get_base().base);
+		let directory = base.rsplit_once(['/', '\\']).map_or("", |(directory, _)| directory);
 
-		let mut resolved = String::with_capacity(directory.len() + 1 + path.len());
+		let mount_length = mount.map_or(0, |mount| mount.len() + 1);
+		let mut resolved = String::with_capacity(mount_length + directory.len() + 1 + path.len());
+		if let Some(mount) = mount {
+			resolved.push_str(mount);
+			resolved.push(':');
+		}
 
 		for segment in directory.split(['/', '\\']).chain(path.split(['/', '\\'])) {
+			// The path below the mount, which the segments fold into.
+			let relative = &resolved[mount_length..];
 			match segment {
 				"" | "." => {}
 				// Step out of the last directory, unless nothing is left to step out of.
-				".." if !resolved.is_empty() && !resolved.ends_with("..") => {
-					resolved.truncate(resolved.rfind('/').unwrap_or(0));
+				".." if !relative.is_empty() && !relative.ends_with("..") => {
+					let end = relative.rfind('/').unwrap_or(0);
+					resolved.truncate(mount_length + end);
 				}
 				segment => {
-					if !resolved.is_empty() {
+					if resolved.len() > mount_length {
 						resolved.push('/');
 					}
 
@@ -215,6 +260,52 @@ pub mod tests {
 		assert_eq!(
 			ResourceId::new("mesh.gltf#Scene").resolve_relative("textures/albedo.png"),
 			"textures/albedo.png"
+		);
+	}
+
+	#[test]
+	fn mount_names_split_off_only_where_the_id_starts_with_one() {
+		let config = ResourceId::new("app:config.json");
+		assert_eq!(config.mount(), Some("app"));
+		assert_eq!(config.without_mount().as_str(), "config.json");
+		assert_eq!(config.get_extension(), "json");
+
+		let fragment = ResourceId::new("levels-2:arena/map.gltf#Scene");
+		assert_eq!(fragment.mount(), Some("levels-2"));
+		assert_eq!(fragment.without_mount().get_base().as_ref(), "arena/map.gltf");
+
+		// Neither URLs, IDs in the asset directory, nor a colon after a directory name a mount.
+		for id in [
+			"https://example.com/a.png",
+			"textures/a.png",
+			"textures/a:b.png",
+			":a.png",
+			"a b:c.png",
+		] {
+			assert_eq!(ResourceId::new(id).mount(), None, "{id}");
+			assert_eq!(ResourceId::new(id).without_mount().as_str(), id);
+		}
+	}
+
+	#[test]
+	fn relative_paths_stay_in_the_container_mount() {
+		let shader = ResourceId::new("engine:rendering/dwg.besl");
+
+		assert_eq!(
+			shader.resolve_relative("layouts/lut.besl"),
+			"engine:rendering/layouts/lut.besl"
+		);
+		assert_eq!(shader.resolve_relative("../lut.besl"), "engine:lut.besl");
+		assert_eq!(shader.resolve_relative("../../lut.besl"), "engine:../lut.besl");
+		assert_eq!(shader.resolve_relative("app:shared/lut.besl"), "app:shared/lut.besl");
+		assert_eq!(
+			ResourceId::new("app:config.json").resolve_relative("data.json"),
+			"app:data.json"
+		);
+		// A container in the asset directory references another mount by naming it.
+		assert_eq!(
+			ResourceId::new("mesh.gltf").resolve_relative("app:buffers/mesh.bin"),
+			"app:buffers/mesh.bin"
 		);
 	}
 

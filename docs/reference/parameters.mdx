@@ -26,7 +26,8 @@ value with the same name:
 
 BELD resolves sources 1 to 3. Source 1 is the parameters its application
 passes it, and source 2 is the file its
-`--config` option names, `config.json` in the working directory by default.
+`--config` option names, `config.json` in its
+[package directory](/docs/api/beld#global-options) by default.
 Its own arguments are commands, not parameters.
 
 The final list is logged at the info level, values included. Lookup is an
@@ -53,6 +54,9 @@ A value is text that the reader converts:
 | `resources.roots` | Array of glob patterns | None | The resources the application loads by ID. Read by BELD only: a full bake bakes only these and what they need, and `query` and `browse` find resources nothing needs. See [Roots](/docs/api/beld#roots). |
 | `assets.exclude` | Array of glob patterns | None | The assets that are never baked, by BELD or by a debug build. See [Excluded assets](/docs/reference/assets#excluded-assets). |
 | `assets.path` | Path, relative to the working directory | `assets` under the application directory | The source asset directory for on-demand baking. Debug builds only. BELD's default `--source`. |
+| `assets.mounts.<name>.path` | Path, relative to the working directory | None | Defines the asset [mount](/docs/reference/assets#mounts) `<name>`, so asset IDs that start with `<name>:` read from this directory. `<name>` follows the mount name rules; `app` is taken. A missing directory reads as missing files. Debug builds and BELD only. |
+| `assets.mounts.<name>.discover` | Lenient boolean | `false` | Whether a full bake and source listings include the mount's files, and whether the watcher watches everything below it instead of only its own files. |
+| `cache.path` | Path, relative to the working directory | `cache` under the application directory in a debug build; otherwise the user's cache directory for the application | The directory the application writes what it can always rebuild, such as the pipeline cache and the DX12 shader cache. The user's cache directory is `~/Library/Caches/<application>` on macOS, `%LOCALAPPDATA%\<application>\cache` on Windows, and `$XDG_CACHE_HOME/<application>` or `~/.cache/<application>` elsewhere, where `<application>` is the name the application starts with. It is created when first written. |
 | `max-frame-rate` | Positive frames per second; invalid is ignored | None, uncapped | The minimum interval between presented frames. |
 | `simulation-rate` | Positive steps per second; invalid is ignored | None; the stepped loop uses 60 | The fixed simulation step. See [Time and ticks](/docs/reference/time). |
 | `render-on-demand` | Lenient boolean | `false` | Renders only when something changed and waits in the window system while idle. |
@@ -83,7 +87,8 @@ Booleans here are lenient.
 | `render.ghi.features.mesh-shading` | `true` | Requests mesh shading from the device. |
 | `render.ghi.features.ray-tracing` | `true` when `render.surfel-gi.enabled` or `render.probe-gi.enabled` is | Requests ray tracing from the device. The Metal and Vulkan backends trace rays on a GPU that supports it; elsewhere the device reports none. |
 | `render.ghi.features.xr` | `false` | Creates the device through the XR runtime, so an [XR display](/docs/reference/xr) can open. Without a runtime or a headset, the device is created without one and one warning is logged. |
-| `render.pipeline-cache.path` | None, so the driver manages its cache | A pipeline cache file. A missing file is fine; pipelines compiled during the run are appended when the renderer closes. |
+| `render.pipeline-cache.path` | `pipelines.cache` in the `cache.path` directory | A pipeline cache file. A relative path is relative to the `cache.path` directory. A missing file is fine; pipelines compiled during the run are appended when the renderer closes. |
+| `render.pipeline-cache.enabled` | Lenient boolean; `true` | Whether the application keeps the pipeline cache. When `false`, `render.pipeline-cache.path` is ignored and the driver manages its cache. |
 | `render.display-link` | `false` | Samples the time the display shows each Vulkan window's frame; see [display cadence](/docs/reference/time#tick-time). A Vulkan window waits for the display whenever the driver supports present waits, and reports the time only when the surface reports presentation timings. Metal ignores it: a Metal window always waits for the display before its tick simulates and always reports that time. DX12 and `unattended` runs ignore it. |
 
 ## Renderer and loader
@@ -208,7 +213,7 @@ UI pass, and `debug-meshes`; a pass exists only when its setup function ran.
 | Input | Effect |
 | --- | --- |
 | `RUST_LOG` | Sets `log.level`, as an environment source. |
-| `CARGO_MANIFEST_DIR` | In a debug build, the application directory that `config.json`, `resources`, and `assets` resolve against. |
+| `CARGO_MANIFEST_DIR` | In a debug build, the application directory that `config.json`, `resources`, `assets`, `cache`, and the `app` [mount](/docs/reference/assets#mounts) resolve against. |
 | `BYTE_ENGINE_D3D12_SDK_PATH` | Overrides the Direct3D 12 Agility SDK path on Windows. |
 
 There are no `audio.*` parameters; set gain in each audio graph.

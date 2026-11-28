@@ -786,9 +786,13 @@ mod mesh_lod_settings_tests {
 	}
 }
 
+pub mod mounts;
 pub mod storage_backend;
 
+pub use mounts::Mounts;
 pub use provenance::{BakeInput, Provenance};
+#[cfg(debug_assertions)]
+pub use storage_backend::WatchPath;
 pub use storage_backend::{
 	AssetSource, AssetStorageBytes, AssetVersion, DynStorageBackend, FileStorageBackend, SourceError, StorageBackend,
 };

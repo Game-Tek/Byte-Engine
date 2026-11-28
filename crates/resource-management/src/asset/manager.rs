@@ -581,7 +581,7 @@ impl AssetManager {
 		}
 	}
 
-	/// Starts recursive debounced watching of the source directories, and calls `changed` from the watcher's thread
+	/// Starts debounced watching of the directories the source store names, and calls `changed` from the watcher's thread
 	/// each time a batch of files changed.
 	///
 	/// The owner of this manager keeps the returned watcher for as long as it serves requests, and answers each call of
@@ -589,7 +589,7 @@ impl AssetManager {
 	/// or the platform watcher is unavailable.
 	#[cfg(debug_assertions)]
 	pub fn watch(&self, changed: impl Fn() + Send + 'static) -> Option<SourceWatcher> {
-		let roots = self.storage_backend.watch_roots();
+		let roots = self.storage_backend.watch_paths(true);
 		if roots.is_empty() {
 			return None;
 		}
@@ -615,10 +615,16 @@ impl AssetManager {
 		};
 
 		for root in &roots {
-			if let Err(error) = watcher.watch(root, notify_debouncer_full::notify::RecursiveMode::Recursive) {
+			// A mount that isn't discovered, such as the application directory, is watched only for its own files.
+			let mode = if root.recursive {
+				notify_debouncer_full::notify::RecursiveMode::Recursive
+			} else {
+				notify_debouncer_full::notify::RecursiveMode::NonRecursive
+			};
+			if let Err(error) = watcher.watch(&root.path, mode) {
 				log::warn!(
 					"Asset watching could not watch '{}'. The most likely cause is that the directory is inaccessible: {error}",
-					root.display()
+					root.path.display()
 				);
 
 				return None;

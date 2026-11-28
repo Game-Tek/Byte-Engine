@@ -1564,8 +1564,12 @@ impl Renderer {
 			window.features().contains(window::Features::CAPTURE_CURSOR),
 		);
 		// An unseen window has no display refresh to wait for, so it presents immediately and the loop paces frames.
+		// Beside an XR display, a window mirrors it: the display paces the loop, and a window that waited for its own
+		// refresh would hold back every frame the display shows.
 		let presentation_mode = if self.unattended {
 			features |= ghi::platform::window::Features::BACKGROUND;
+			ghi::PresentationModes::Inmediate
+		} else if self.context.xr_display().is_some() {
 			ghi::PresentationModes::Inmediate
 		} else {
 			ghi::PresentationModes::FIFO

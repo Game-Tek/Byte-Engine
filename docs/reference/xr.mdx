@@ -71,6 +71,7 @@ which an application never addresses directly.
 | Not rendering | A frame the runtime marks as not shown renders nothing, and the runtime receives an empty frame. |
 | Frames in flight | The runtime's limit, at most the renderer's two. |
 | Hidden display | While the display is hidden, the loop paces as it would without one. |
+| Windows | While the device has an XR display, every window presents immediately, falling back to mailbox presentation, and never waits for its own display, so a window that mirrors the display can't slow it. |
 | Presenting | A frame reaches the runtime once every view of the display has finished recording, with the poses each view was rendered with. |
 
 ## Events

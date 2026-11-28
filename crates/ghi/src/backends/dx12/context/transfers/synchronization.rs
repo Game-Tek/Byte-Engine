@@ -207,7 +207,12 @@ impl Device {
 		if before == after {
 			return false;
 		}
-		barriers.texture.push(Self::texture_barrier(resource, before, after));
+		// The XR runtime moves its view images with legacy barriers, so the backend has to as well.
+		if self.is_xr_view_image(key) {
+			barriers.legacy.push(Self::legacy_texture_barrier(resource, before, after));
+		} else {
+			barriers.texture.push(Self::texture_barrier(resource, before, after));
+		}
 		self.remember_image_state(key);
 		self.image_states.insert(key, after);
 		true

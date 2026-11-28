@@ -439,6 +439,9 @@ struct EnhancedBarrierBatch {
 	global: SmallVec<[D3D12_GLOBAL_BARRIER; 4]>,
 	buffer: SmallVec<[D3D12_BUFFER_BARRIER; 32]>,
 	texture: SmallVec<[D3D12_TEXTURE_BARRIER; 32]>,
+	/// Transitions of images another API moves with legacy barriers, such as an XR runtime's view images, which an
+	/// enhanced barrier can't move out of a layout other than common.
+	legacy: SmallVec<[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER; 2]>,
 }
 
 impl EnhancedBarrierBatch {
@@ -472,6 +475,10 @@ impl EnhancedBarrierBatch {
 				},
 			});
 		}
+		if !self.legacy.is_empty() {
+			// SAFETY: The barriers live in this batch, and the synchronous call only borrows them.
+			unsafe { command_list.ResourceBarrier(&self.legacy) };
+		}
 		if groups.is_empty() {
 			return;
 		}
@@ -491,6 +498,11 @@ impl Drop for EnhancedBarrierBatch {
 		for barrier in &mut self.texture {
 			// SAFETY: Each resource option was initialized once by `texture_barrier` and is dropped exactly here.
 			unsafe { std::mem::ManuallyDrop::drop(&mut barrier.pResource) };
+		}
+		for barrier in &mut self.legacy {
+			// SAFETY: Each barrier is a transition built once by `legacy_texture_barrier`, whose resource is dropped
+			// exactly here.
+			unsafe { std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource) };
 		}
 	}
 }
@@ -1097,7 +1109,8 @@ impl crate::device::Device for Device {
 	}
 
 	fn create_context(&self) -> Result<Self::Context, &'static str> {
-		Ok(Device::from_native_parts(
+		#[cfg_attr(not(feature = "xr"), allow(unused_mut))]
+		let mut context = Device::from_native_parts(
 			self.device.clone(),
 			self.device_configuration.clone(),
 			self.dxc_compiler.clone(),
@@ -1106,7 +1119,13 @@ impl crate::device::Device for Device {
 			self.debug_log_function,
 			self.queues.clone(),
 			RESOURCE_HEAP_CAPACITY,
-		))
+		);
+		// Every context can open the XR display, as on Vulkan; the one that asks first starts the session.
+		#[cfg(feature = "xr")]
+		{
+			context.xr_connection = self.xr_connection.clone();
+		}
+		Ok(context)
 	}
 
 	// The device creates detached shaders and pipelines as a factory does, so a frame interns them alike.

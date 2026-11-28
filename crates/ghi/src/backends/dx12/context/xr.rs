@@ -6,6 +6,13 @@
 //! acquisition, presentation, and destruction differ, and they call in here. The runtime-agnostic part is
 //! [`crate::backends::openxr`]. See [XR](/docs/reference/xr).
 
+use windows::Win32::Graphics::Direct3D12::{
+	D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+	D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+	D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+	D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
+};
+
 use super::*;
 
 /// The sRGB formats a view's images may have, in the order they're preferred. The backend writes only BGRA images.
@@ -20,6 +27,22 @@ impl TextureBarrierState {
 		D3D12_BARRIER_ACCESS_NO_ACCESS,
 		D3D12_BARRIER_LAYOUT_RENDER_TARGET,
 	);
+
+	/// Returns the legacy resource state for this state, for the images an XR runtime moves with legacy barriers.
+	///
+	/// Copies here use the common layout and differ only by access, so access decides first. Only the states a view
+	/// image passes through map to their own legacy state.
+	fn legacy_state(self) -> D3D12_RESOURCE_STATES {
+		if self.access == D3D12_BARRIER_ACCESS_COPY_DEST {
+			D3D12_RESOURCE_STATE_COPY_DEST
+		} else if self.access == D3D12_BARRIER_ACCESS_COPY_SOURCE {
+			D3D12_RESOURCE_STATE_COPY_SOURCE
+		} else if self.layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET {
+			D3D12_RESOURCE_STATE_RENDER_TARGET
+		} else {
+			D3D12_RESOURCE_STATE_COMMON
+		}
+	}
 }
 
 impl Swapchain {
@@ -34,6 +57,35 @@ impl Swapchain {
 }
 
 impl Device {
+	/// Returns whether the resource `key` names is one of an XR view's images, which take legacy barriers.
+	pub(crate) fn is_xr_view_image(&self, key: usize) -> bool {
+		self.swapchains
+			.iter()
+			.filter(|swapchain| matches!(swapchain.native, Native::XrView(_)))
+			.flat_map(|swapchain| swapchain.backbuffers.iter().flatten())
+			.any(|resource| Self::native_resource_key(resource) == key)
+	}
+
+	/// Builds the legacy transition of an XR view image from `before` to `after`.
+	pub(crate) fn legacy_texture_barrier(
+		resource: &ID3D12Resource,
+		before: TextureBarrierState,
+		after: TextureBarrierState,
+	) -> D3D12_RESOURCE_BARRIER {
+		D3D12_RESOURCE_BARRIER {
+			Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+			Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+			Anonymous: D3D12_RESOURCE_BARRIER_0 {
+				Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+					pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+					Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+					StateBefore: before.legacy_state(),
+					StateAfter: after.legacy_state(),
+				}),
+			},
+		}
+	}
+
 	/// Returns the XR view `swapchain_handle` shows, or `None` for a window's swapchain.
 	pub(crate) fn xr_view_of(&self, swapchain_handle: SwapchainHandle) -> Option<usize> {
 		match self.swapchains.get(swapchain_handle.index() as usize)?.native {

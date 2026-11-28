@@ -26,7 +26,7 @@ use std::{
 	thread::{JoinHandle, ThreadId},
 };
 
-use ghi::{context::ContextCreate as _, device::Device as _};
+use ghi::{context::ContextCreate, device::Device as _};
 use smallvec::SmallVec;
 use utils::{r#async::oneshot, sync::Mutex};
 
@@ -514,7 +514,9 @@ fn build_compute_pipeline(
 		.map_err(|_| GpuWorkerError::ShaderCreation)?;
 	let push_constant_ranges = [ghi::resources::pipelines::PushConstantRange::new(0, push_constant_size as u32)];
 
-	let pipeline = context.create_compute_pipeline(
+	// Named through `ContextCreate`: on DX12 the context also implements `Device`, which has a method of the same name.
+	let pipeline = ContextCreate::create_compute_pipeline(
+		context,
 		ghi::resources::pipelines::compute::Builder::new(
 			&push_constant_ranges,
 			ghi::ShaderParameter::new(&shader, ghi::ShaderTypes::Compute),

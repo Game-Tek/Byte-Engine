@@ -38,7 +38,7 @@ impl<'a> Compiler<'a> {
 		}
 
 		if let Some(builtin) = InvocationBuiltin::from_name(name) {
-			return Ok(self.emit_to(|register| LocalInstruction::LoadBuiltin { register, builtin }));
+			return Ok(self.emit_cold_to(|register| ColdInstruction::LoadBuiltin { register, builtin }));
 		}
 
 		match name {
@@ -48,8 +48,8 @@ impl<'a> Compiler<'a> {
 					Some((slot, layer)) => (slot, Some(self.compile_value_expression(&layer, &ValueType::U32)?)),
 					None => (self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?, None),
 				};
-				let sampler = fixed_sampler(self.program, &arguments[0], name)?;
-				Ok(self.emit_to(|register| TextureInstruction::SampleTexture {
+				let sampler = fixed_sampler(self.program, &arguments[0], name);
+				Ok(self.emit_cold_to(|register| TextureInstruction::SampleTexture {
 					register,
 					slot,
 					uv,
@@ -65,7 +65,7 @@ impl<'a> Compiler<'a> {
 				self.compile_value_expression(&arguments[2], &ValueType::U32)?;
 				self.compile_value_expression(&arguments[3], &ValueType::F32)?;
 				// The VM has no cube-array storage model. Sampling the supplied direction preserves the shader seam's typed execution.
-				Ok(self.emit_to(|register| TextureInstruction::SampleTexture3D {
+				Ok(self.emit_cold_to(|register| TextureInstruction::SampleTexture3D {
 					register,
 					slot,
 					uvw,
@@ -74,7 +74,7 @@ impl<'a> Compiler<'a> {
 			}
 			"texture_lod" | "downsample_min" | "downsample_max" => {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
-				let sampler = fixed_sampler(self.program, &arguments[0], name)?;
+				let sampler = fixed_sampler(self.program, &arguments[0], name);
 				// An integer texture's reads take the unsigned overloads, which return a `vec4u`.
 				let unsigned = crate::lexer::binding_texels(self.program, &arguments[0]).is_some();
 				let sample = if let [_, uv, layer, lod] = arguments {
@@ -82,7 +82,7 @@ impl<'a> Compiler<'a> {
 					let uv = self.compile_value_expression(uv, &ValueType::Vec2F)?;
 					let layer = Some(self.compile_value_expression(layer, &ValueType::U32)?);
 					let lod = Some(self.compile_value_expression(lod, &ValueType::F32)?);
-					self.emit_to(|register| TextureInstruction::SampleTexture {
+					self.emit_cold_to(|register| TextureInstruction::SampleTexture {
 						register,
 						slot,
 						uv,
@@ -99,7 +99,7 @@ impl<'a> Compiler<'a> {
 						.map(|lod| self.compile_value_expression(lod, &ValueType::F32))
 						.transpose()?;
 					match coord_type {
-						ValueType::Vec2F => self.emit_to(|register| TextureInstruction::SampleTexture {
+						ValueType::Vec2F => self.emit_cold_to(|register| TextureInstruction::SampleTexture {
 							register,
 							slot,
 							uv: coord,
@@ -108,7 +108,7 @@ impl<'a> Compiler<'a> {
 							sampler,
 							unsigned,
 						}),
-						ValueType::Vec3F => self.emit_to(|register| TextureInstruction::SampleTexture3D {
+						ValueType::Vec3F => self.emit_cold_to(|register| TextureInstruction::SampleTexture3D {
 							register,
 							slot,
 							uvw: coord,
@@ -122,11 +122,10 @@ impl<'a> Compiler<'a> {
 				}
 				// Conservative downsampling is scalar because both production pyramids reduce depth.
 				// The fixed sampler keeps VM behavior independent of fixture sampler state.
-				Ok(self.emit_to(|register| ValueInstruction::Extract {
-					register,
-					source: sample,
-					selector: Selector::Member(0),
-					value_type: ValueType::F32,
+				Ok(self.emit_to(|dst| Instruction::ExtractVector {
+					dst,
+					src: sample as u32,
+					index: 0,
 				}))
 			}
 			"fetch" => {
@@ -134,7 +133,7 @@ impl<'a> Compiler<'a> {
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
 				let layer = self.compile_index(arguments.get(2))?;
 				let unsigned = crate::lexer::binding_texels(self.program, &arguments[0]).is_some();
-				Ok(self.emit_to(|register| TextureInstruction::FetchTexture {
+				Ok(self.emit_cold_to(|register| TextureInstruction::FetchTexture {
 					register,
 					slot,
 					coord,
@@ -147,7 +146,7 @@ impl<'a> Compiler<'a> {
 				let uv = self.compile_value_expression(&arguments[1], &ValueType::Vec2F)?;
 				let layer = self.compile_index(arguments.get(2))?;
 				let unsigned = crate::lexer::binding_texels(self.program, &arguments[0]).is_some();
-				Ok(self.emit_to(|register| TextureInstruction::GatherTexture {
+				Ok(self.emit_cold_to(|register| TextureInstruction::GatherTexture {
 					register,
 					slot,
 					uv,
@@ -157,22 +156,22 @@ impl<'a> Compiler<'a> {
 			}
 			// The bit intrinsics read one scalar type and return another, unlike the unary math below.
 			"bit_count" | "float_bits_to_uint" | "uint_bits_to_float" => {
-				let (operator, operand_type) = match name {
+				let (op, operand_type) = match name {
 					"bit_count" => (ScalarUnaryOperator::BitCount, ValueType::U32),
 					"float_bits_to_uint" => (ScalarUnaryOperator::FloatBitsToUint, ValueType::F32),
 					_ => (ScalarUnaryOperator::UintBitsToFloat, ValueType::U32),
 				};
 				let value = self.compile_value_expression(&arguments[0], &operand_type)?;
-				Ok(self.emit_to(|register| NumericInstruction::UnaryScalar {
-					register,
-					operator,
-					value,
+				Ok(self.emit_to(|dst| Instruction::UnaryScalar {
+					op,
+					dst,
+					src: value as u32,
 				}))
 			}
 			"image_load" | "image_load_u32" => {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Read)?;
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
-				Ok(self.emit_to(|register| match name {
+				Ok(self.emit_cold_to(|register| match name {
 					"image_load" => ImageInstruction::LoadImage { register, slot, coord },
 					_ => ImageInstruction::LoadImageU32 { register, slot, coord },
 				}))
@@ -186,7 +185,7 @@ impl<'a> Compiler<'a> {
 				} else {
 					AtomicOperation::Max
 				};
-				Ok(self.emit_to(|register| ImageInstruction::ImageAtomic {
+				Ok(self.emit_cold_to(|register| ImageInstruction::ImageAtomic {
 					operation,
 					register,
 					slot,
@@ -206,37 +205,36 @@ impl<'a> Compiler<'a> {
 			| "atomic_compare_exchange" => self.compile_atomic(name, arguments, return_type),
 			"texture_size" => {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
-				Ok(self.emit_to(|register| TextureInstruction::TextureSize { register, slot }))
+				Ok(self.emit_cold_to(|register| TextureInstruction::TextureSize { register, slot }))
 			}
 			"image_size" => {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Any)?;
-				Ok(self.emit_to(|register| ImageInstruction::ImageSize { register, slot }))
+				Ok(self.emit_cold_to(|register| ImageInstruction::ImageSize { register, slot }))
 			}
 			"dot" | "distance" => {
 				let operand_type = self.float_vector_operand_type(arguments, name)?;
 				let left = self.compile_value_expression(&arguments[0], &operand_type)?;
 				let right = self.compile_value_expression(&arguments[1], &operand_type)?;
 				if name == "dot" {
-					return Ok(self.emit_to(|register| NumericInstruction::DotProduct { register, left, right }));
+					return Ok(self.emit_to(|dst| Instruction::DotProduct {
+						dst,
+						left: left as u32,
+						right: right as u32,
+					}));
 				}
 				// `distance` is the length of the difference.
-				let value = self.emit_to(|register| NumericInstruction::Arithmetic {
-					register,
-					operator: ArithmeticOperator::Subtract,
-					left,
-					right,
-				});
-				Ok(self.emit_to(|register| NumericInstruction::Length { register, value }))
+				let value = self.emit_arithmetic(ArithmeticOperator::Subtract, &operand_type, &operand_type, left, right);
+				Ok(self.emit_cold_to(|register| ColdInstruction::Length { register, value }))
 			}
 			"cross" => {
 				let left = self.compile_value_expression(&arguments[0], &ValueType::Vec3F)?;
 				let right = self.compile_value_expression(&arguments[1], &ValueType::Vec3F)?;
-				Ok(self.emit_to(|register| NumericInstruction::CrossProduct { register, left, right }))
+				Ok(self.emit_cold_to(|register| ColdInstruction::CrossProduct { register, left, right }))
 			}
 			"length" => {
 				let operand_type = self.float_vector_operand_type(arguments, name)?;
 				let value = self.compile_value_expression(&arguments[0], &operand_type)?;
-				Ok(self.emit_to(|register| NumericInstruction::Length { register, value }))
+				Ok(self.emit_cold_to(|register| ColdInstruction::Length { register, value }))
 			}
 			"normalize" | "reflect" => {
 				// These return their operand type, which the arguments decide instead of the selected overload.
@@ -244,10 +242,10 @@ impl<'a> Compiler<'a> {
 				require_type(expected_type, &operand_type)?;
 				let value = self.compile_value_expression(&arguments[0], &operand_type)?;
 				if name == "normalize" {
-					return Ok(self.emit_to(|register| NumericInstruction::Normalize { register, value }));
+					return Ok(self.emit_cold_to(|register| ColdInstruction::Normalize { register, value }));
 				}
 				let normal = self.compile_value_expression(&arguments[1], &operand_type)?;
-				Ok(self.emit_to(|register| NumericInstruction::Reflect {
+				Ok(self.emit_cold_to(|register| ColdInstruction::Reflect {
 					register,
 					incident: value,
 					normal,
@@ -265,53 +263,33 @@ impl<'a> Compiler<'a> {
 					"is_finite" => FloatPredicate::Finite,
 					_ => FloatPredicate::Normal,
 				};
-				Ok(self.emit_to(|register| NumericInstruction::FloatPredicate {
+				Ok(self.emit_cold_to(|register| ColdInstruction::FloatPredicate {
 					register,
 					predicate,
 					value,
 				}))
 			}
-			"abs" | "sign" | "sqrt" | "exp" | "exp2" | "sin" | "cos" | "tan" | "asin" | "floor" | "ceil" | "round"
-			| "fract" | "radians" | "inversesqrt" | "log2" | "fwidth" | "find_lsb" => {
+			_ if unary_intrinsic_op(name).is_some() => {
+				let op = unary_intrinsic_op(name).expect("matched above");
 				let value = self.compile_value_expression(&arguments[0], &return_type)?;
-				let operator = match name {
-					"abs" => ScalarUnaryOperator::Abs,
-					"sign" => ScalarUnaryOperator::Sign,
-					"sqrt" => ScalarUnaryOperator::Sqrt,
-					"exp" => ScalarUnaryOperator::Exp,
-					"exp2" => ScalarUnaryOperator::Exp2,
-					"sin" => ScalarUnaryOperator::Sin,
-					"cos" => ScalarUnaryOperator::Cos,
-					"tan" => ScalarUnaryOperator::Tan,
-					"asin" => ScalarUnaryOperator::Asin,
-					"floor" => ScalarUnaryOperator::Floor,
-					"ceil" => ScalarUnaryOperator::Ceil,
-					"round" => ScalarUnaryOperator::Round,
-					"fract" => ScalarUnaryOperator::Fract,
-					"radians" => ScalarUnaryOperator::Radians,
-					"inversesqrt" => ScalarUnaryOperator::InverseSqrt,
-					"log2" => ScalarUnaryOperator::Log2,
-					"fwidth" => ScalarUnaryOperator::Fwidth,
-					_ => ScalarUnaryOperator::FindLsb,
-				};
-				Ok(self.emit_to(|register| NumericInstruction::UnaryScalar {
-					register,
-					operator,
-					value,
+				Ok(self.emit_to(|dst| Instruction::UnaryScalar {
+					op,
+					dst,
+					src: value as u32,
 				}))
 			}
 			"sincos" => {
 				let value = self.compile_value_expression(&arguments[0], &ValueType::F32)?;
 				let components = [ScalarUnaryOperator::Sin, ScalarUnaryOperator::Cos]
-					.map(|operator| {
-						self.emit_to(|register| NumericInstruction::UnaryScalar {
-							register,
-							operator,
-							value,
+					.map(|op| {
+						self.emit_to(|dst| Instruction::UnaryScalar {
+							op,
+							dst,
+							src: value as u32,
 						})
 					})
 					.to_vec();
-				Ok(self.emit_to(|register| ValueInstruction::Construct {
+				Ok(self.emit_cold_to(|register| ColdInstruction::Construct {
 					register,
 					value_type: ValueType::Vec2F,
 					components,
@@ -319,7 +297,7 @@ impl<'a> Compiler<'a> {
 			}
 			"round_to_i32" => {
 				let value = self.compile_value_expression(&arguments[0], &ValueType::Vec2F)?;
-				Ok(self.emit_to(|register| NumericInstruction::RoundToVec2I { register, value }))
+				Ok(self.emit_cold_to(|register| ColdInstruction::RoundToVec2I { register, value }))
 			}
 			"f32" | "f16" | "u32" | "u16" | "u8" => {
 				// Each target keeps the type untyped literals fall back to and the source list its mismatch reports.
@@ -335,13 +313,13 @@ impl<'a> Compiler<'a> {
 				if source_type == return_type && matches!(return_type, ValueType::U32 | ValueType::U16 | ValueType::U8) {
 					return self.compile_value_expression(&arguments[0], &return_type);
 				}
-				let operator = conversion_operator(&source_type, &return_type)
+				let op = conversion_operator(&source_type, &return_type)
 					.ok_or_else(|| VmError::mismatch(accepted_sources, source_type.name()))?;
 				let value = self.compile_value_expression(&arguments[0], &source_type)?;
-				Ok(self.emit_to(|register| NumericInstruction::UnaryScalar {
-					register,
-					operator,
-					value,
+				Ok(self.emit_to(|dst| Instruction::UnaryScalar {
+					op,
+					dst,
+					src: value as u32,
 				}))
 			}
 			"vec2f" | "vec3f" | "vec4f" | "vec2f16" | "vec3f16" | "vec4f16" => {
@@ -350,30 +328,25 @@ impl<'a> Compiler<'a> {
 				let source_type = resolve_intrinsic_parameter_type(self.program, intrinsic, 0)?;
 				let value = self.compile_value_expression(&arguments[0], &source_type)?;
 				// Constructors perform the precision conversion without adding a dedicated VM instruction.
-				Ok(self.emit_to(|register| ValueInstruction::Construct {
+				Ok(self.emit_cold_to(|register| ColdInstruction::Construct {
 					register,
 					value_type: return_type,
 					components: vec![value],
 				}))
 			}
-			"min" | "max" | "pow" | "step" | "atan2" => {
+			_ if binary_intrinsic_op(name).is_some() => {
+				let op = binary_intrinsic_op(name).expect("matched above");
 				let left = self.compile_value_expression(&arguments[0], &return_type)?;
 				let right = self.compile_value_expression(&arguments[1], &return_type)?;
-				let operator = match name {
-					"min" => ScalarBinaryOperator::Min,
-					"max" => ScalarBinaryOperator::Max,
-					"pow" => ScalarBinaryOperator::Pow,
-					"step" => ScalarBinaryOperator::Step,
-					_ => ScalarBinaryOperator::Atan2,
-				};
-				Ok(self.emit_to(|register| NumericInstruction::BinaryScalar {
-					register,
-					operator,
-					left,
-					right,
+				Ok(self.emit_to(|dst| Instruction::BinaryScalar {
+					op,
+					dst,
+					left: left as u32,
+					right: right as u32,
 				}))
 			}
-			"smoothstep" | "mix" | "clamp" | "fma" => {
+			_ if ternary_intrinsic_op(name).is_some() => {
+				let operator = ternary_intrinsic_op(name).expect("matched above");
 				// Every ternary intrinsic takes operands of its result type; `mix` broadcasts its scalar factor below.
 				let first = self.compile_value_expression(&arguments[0], &return_type)?;
 				let second = self.compile_value_expression(&arguments[1], &return_type)?;
@@ -385,9 +358,9 @@ impl<'a> Compiler<'a> {
 					ValueType::Vec4F => 4,
 					_ => 0,
 				};
-				let third = if name == "mix" && lane_count > 0 {
+				let third = if operator == ScalarTernaryOperator::Mix && lane_count > 0 {
 					let factor = self.compile_value_expression(&arguments[2], &ValueType::F32)?;
-					self.emit_to(|register| ValueInstruction::Construct {
+					self.emit_cold_to(|register| ColdInstruction::Construct {
 						register,
 						value_type: return_type.clone(),
 						components: vec![factor; lane_count],
@@ -395,13 +368,7 @@ impl<'a> Compiler<'a> {
 				} else {
 					self.compile_value_expression(&arguments[2], &return_type)?
 				};
-				let operator = match name {
-					"smoothstep" => ScalarTernaryOperator::Smoothstep,
-					"mix" => ScalarTernaryOperator::Mix,
-					"clamp" => ScalarTernaryOperator::Clamp,
-					_ => ScalarTernaryOperator::Fma,
-				};
-				Ok(self.emit_to(|register| NumericInstruction::TernaryScalar {
+				Ok(self.emit_cold_to(|register| ColdInstruction::TernaryScalar {
 					register,
 					operator,
 					first,
@@ -418,7 +385,7 @@ impl<'a> Compiler<'a> {
 					t_min: self.compile_value_expression(&arguments[4], &ValueType::F32)?,
 					t_max: self.compile_value_expression(&arguments[5], &ValueType::F32)?,
 				};
-				Ok(self.emit_to(|register| match name {
+				Ok(self.emit_cold_to(|register| match name {
 					"intersect" => RayTracingInstruction::Intersect {
 						register,
 						slot,
@@ -432,7 +399,7 @@ impl<'a> Compiler<'a> {
 				let hit_type = resolve_intrinsic_parameter_type(self.program, intrinsic, 0)?;
 				let hit = self.compile_value_expression(&arguments[0], &hit_type)?;
 				let payload = self.compile_value_expression(&arguments[1], &return_type)?;
-				Ok(self.emit_to(|register| RayTracingInstruction::Invoke {
+				Ok(self.emit_cold_to(|register| RayTracingInstruction::Invoke {
 					register,
 					hit,
 					payload,
@@ -441,7 +408,7 @@ impl<'a> Compiler<'a> {
 			}
 			"subgroup_ballot" => {
 				let predicate = self.compile_value_expression(&arguments[0], &ValueType::Bool)?;
-				Ok(self.emit_to(|register| Instruction::SubgroupBallot { register, predicate }))
+				Ok(self.emit_cold_to(|register| ColdInstruction::SubgroupBallot { register, predicate }))
 			}
 			"subgroup_ballot_any" | "subgroup_ballot_find_lsb" | "subgroup_ballot_count" => {
 				let operator = match name {
@@ -450,7 +417,7 @@ impl<'a> Compiler<'a> {
 					_ => SubgroupMaskOperator::Count,
 				};
 				let mask = self.compile_value_expression(&arguments[0], &ValueType::Vec4U)?;
-				Ok(self.emit_to(|register| LocalInstruction::SubgroupMask {
+				Ok(self.emit_cold_to(|register| ColdInstruction::SubgroupMask {
 					register,
 					operator,
 					mask,
@@ -459,12 +426,16 @@ impl<'a> Compiler<'a> {
 			"subgroup_ballot_and_not" => {
 				let mask = self.compile_value_expression(&arguments[0], &ValueType::Vec4U)?;
 				let removed = self.compile_value_expression(&arguments[1], &ValueType::Vec4U)?;
-				Ok(self.emit_to(|register| LocalInstruction::SubgroupBallotAndNot { register, mask, removed }))
+				Ok(self.emit_cold_to(|register| ColdInstruction::SubgroupBallotAndNot {
+					register,
+					mask,
+					removed,
+				}))
 			}
 			"subgroup_broadcast_u32" | "subgroup_broadcast_f32" => {
 				let value = self.compile_value_expression(&arguments[0], &return_type)?;
 				let source_lane = self.compile_value_expression(&arguments[1], &ValueType::U32)?;
-				Ok(self.emit_to(|register| Instruction::SubgroupBroadcast {
+				Ok(self.emit_cold_to(|register| ColdInstruction::SubgroupBroadcast {
 					register,
 					value,
 					source_lane,
@@ -473,7 +444,11 @@ impl<'a> Compiler<'a> {
 			"subgroup_shuffle_xor_f32" => {
 				let value = self.compile_value_expression(&arguments[0], &ValueType::F32)?;
 				let mask = self.compile_value_expression(&arguments[1], &ValueType::U32)?;
-				Ok(self.emit_to(|register| Instruction::SubgroupShuffleXor { register, value, mask }))
+				Ok(self.emit_cold_to(|register| ColdInstruction::SubgroupShuffleXor {
+					register,
+					value,
+					mask,
+				}))
 			}
 			_ => Err(VmError::UnsupportedExpression {
 				message: format!("Unsupported intrinsic `{}`", name),
@@ -509,7 +484,7 @@ impl<'a> Compiler<'a> {
 			let value = self.compile_value_expression(&arguments[1], &return_type)?;
 			let (name, count) = (target.name, target.count);
 			if let Some(operation) = operation {
-				return Ok(self.emit_to(|register| WorkgroupInstruction::AtomicWorkgroup {
+				return Ok(self.emit_cold_to(|register| WorkgroupInstruction::AtomicWorkgroup {
 					register,
 					operation,
 					name,
@@ -519,7 +494,7 @@ impl<'a> Compiler<'a> {
 				}));
 			}
 			let desired = self.compile_value_expression(&arguments[2], &return_type)?;
-			return Ok(self.emit_to(|register| WorkgroupInstruction::AtomicCompareExchangeWorkgroup {
+			return Ok(self.emit_cold_to(|register| WorkgroupInstruction::AtomicCompareExchangeWorkgroup {
 				register,
 				name,
 				index,
@@ -537,7 +512,7 @@ impl<'a> Compiler<'a> {
 		let access = self.lower_buffer_access(target)?;
 		let value = self.compile_value_expression(&arguments[1], &return_type)?;
 		if let Some(operation) = operation {
-			return Ok(self.emit_to(|register| BufferInstruction::Atomic {
+			return Ok(self.emit_cold_to(|register| ColdInstruction::BufferAtomic {
 				register,
 				operation,
 				access,
@@ -545,7 +520,7 @@ impl<'a> Compiler<'a> {
 			}));
 		}
 		let desired = self.compile_value_expression(&arguments[2], &return_type)?;
-		Ok(self.emit_to(|register| BufferInstruction::AtomicCompareExchange {
+		Ok(self.emit_cold_to(|register| ColdInstruction::BufferAtomicCompareExchange {
 			register,
 			access,
 			expected: value,
@@ -588,14 +563,14 @@ impl<'a> Compiler<'a> {
 		match name {
 			"set_task_mesh_output_count" => {
 				let count = u32_argument(self, 0)?;
-				self.emit(WorkgroupInstruction::SetTaskMeshOutputCount { count });
+				self.emit_cold(WorkgroupInstruction::SetTaskMeshOutputCount { count });
 			}
 			// Preserve the barrier as an instruction so workgroup execution can rendezvous every lane.
-			"workgroup_barrier" => self.emit(Instruction::WorkgroupBarrier),
+			"workgroup_barrier" => self.emit_cold(ColdInstruction::WorkgroupBarrier),
 			"set_mesh_output_counts" => {
 				let vertex_count = u32_argument(self, 0)?;
 				let primitive_count = u32_argument(self, 1)?;
-				self.emit(MeshOutputInstruction::Counts {
+				self.emit_cold(MeshOutputInstruction::Counts {
 					vertex_count,
 					primitive_count,
 				});
@@ -603,17 +578,17 @@ impl<'a> Compiler<'a> {
 			"set_mesh_vertex_position" => {
 				let index = u32_argument(self, 0)?;
 				let position = self.compile_value_expression(&arguments[1], &ValueType::Vec4F)?;
-				self.emit(MeshOutputInstruction::VertexPosition { index, position });
+				self.emit_cold(MeshOutputInstruction::VertexPosition { index, position });
 			}
 			"set_mesh_triangle" => {
 				let index = u32_argument(self, 0)?;
 				let triangle = self.compile_value_expression(&arguments[1], &ValueType::Vec3U)?;
-				self.emit(MeshOutputInstruction::Triangle { index, triangle });
+				self.emit_cold(MeshOutputInstruction::Triangle { index, triangle });
 			}
 			"set_mesh_primitive_render_target_array_index" => {
 				let index = u32_argument(self, 0)?;
 				let array_index = u32_argument(self, 1)?;
-				self.emit(MeshOutputInstruction::PrimitiveRenderTargetArrayIndex { index, array_index });
+				self.emit_cold(MeshOutputInstruction::PrimitiveRenderTargetArrayIndex { index, array_index });
 			}
 			// A tile shader writes one of its outputs, bound as an image at its output slot, where other stages write a
 			// storage image.
@@ -634,7 +609,7 @@ impl<'a> Compiler<'a> {
 				};
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
 				let value = self.compile_value_expression(&arguments[2], &ValueType::Vec4F)?;
-				self.emit(if output_location.is_some() {
+				self.emit_cold(if output_location.is_some() {
 					ImageInstruction::WriteTileOutput { slot, coord, value }
 				} else {
 					ImageInstruction::WriteImage { slot, coord, value }
@@ -644,12 +619,12 @@ impl<'a> Compiler<'a> {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Write)?;
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
 				let value = u32_argument(self, 2)?;
-				self.emit(ImageInstruction::WriteImageU32 { slot, coord, value });
+				self.emit_cold(ImageInstruction::WriteImageU32 { slot, coord, value });
 			}
 			"guard_image_bounds" => {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Any)?;
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
-				self.emit(ImageInstruction::GuardImageBounds { slot, coord });
+				self.emit_cold(ImageInstruction::GuardImageBounds { slot, coord });
 			}
 			"atomic_store" => {
 				if let Some(target) = resolve_workgroup_access(self.program, &arguments[0])? {
@@ -658,7 +633,7 @@ impl<'a> Compiler<'a> {
 					}
 					let index = self.compile_index(target.index_expression.as_ref())?;
 					let value = self.compile_value_expression(&arguments[1], &target.value_type)?;
-					self.emit(WorkgroupInstruction::StoreWorkgroup {
+					self.emit_cold(WorkgroupInstruction::StoreWorkgroup {
 						name: target.name,
 						index,
 						count: target.count,
@@ -685,15 +660,63 @@ impl<'a> Compiler<'a> {
 	}
 }
 
+/// Maps a unary math or bit intrinsic name to its [`ScalarUnaryOperator`].
+fn unary_intrinsic_op(name: &str) -> Option<ScalarUnaryOperator> {
+	Some(match name {
+		"abs" => ScalarUnaryOperator::Abs,
+		"sign" => ScalarUnaryOperator::Sign,
+		"sqrt" => ScalarUnaryOperator::Sqrt,
+		"exp" => ScalarUnaryOperator::Exp,
+		"exp2" => ScalarUnaryOperator::Exp2,
+		"sin" => ScalarUnaryOperator::Sin,
+		"cos" => ScalarUnaryOperator::Cos,
+		"tan" => ScalarUnaryOperator::Tan,
+		"asin" => ScalarUnaryOperator::Asin,
+		"floor" => ScalarUnaryOperator::Floor,
+		"ceil" => ScalarUnaryOperator::Ceil,
+		"round" => ScalarUnaryOperator::Round,
+		"fract" => ScalarUnaryOperator::Fract,
+		"radians" => ScalarUnaryOperator::Radians,
+		"inversesqrt" => ScalarUnaryOperator::InverseSqrt,
+		"log2" => ScalarUnaryOperator::Log2,
+		"fwidth" => ScalarUnaryOperator::Fwidth,
+		"find_lsb" => ScalarUnaryOperator::FindLsb,
+		_ => return None,
+	})
+}
+
+/// Maps a binary scalar intrinsic name to its [`ScalarBinaryOperator`].
+fn binary_intrinsic_op(name: &str) -> Option<ScalarBinaryOperator> {
+	Some(match name {
+		"min" => ScalarBinaryOperator::Min,
+		"max" => ScalarBinaryOperator::Max,
+		"pow" => ScalarBinaryOperator::Pow,
+		"step" => ScalarBinaryOperator::Step,
+		"atan2" => ScalarBinaryOperator::Atan2,
+		_ => return None,
+	})
+}
+
+/// Maps a ternary scalar intrinsic name to its [`ScalarTernaryOperator`].
+fn ternary_intrinsic_op(name: &str) -> Option<ScalarTernaryOperator> {
+	Some(match name {
+		"smoothstep" => ScalarTernaryOperator::Smoothstep,
+		"mix" => ScalarTernaryOperator::Mix,
+		"clamp" => ScalarTernaryOperator::Clamp,
+		"fma" => ScalarTernaryOperator::Fma,
+		_ => return None,
+	})
+}
+
 /// Returns the sampler a texture read fixes: the one the texture's descriptor declares, or else the reduction a
 /// downsample intrinsic names. `None` reads through the sampler the application bound.
-fn fixed_sampler(program: &Program, texture: &NodeId, intrinsic: &str) -> Result<Option<Sampler>, VmError> {
+fn fixed_sampler(program: &Program, texture: &NodeId, intrinsic: &str) -> Option<Sampler> {
 	if let Some(state) = crate::lexer::binding_sampler(program, texture) {
-		return Ok(Some(Sampler::from(state)));
+		return Some(Sampler::from(state));
 	}
-	Ok(match intrinsic {
+	match intrinsic {
 		"downsample_min" => Some(Sampler::new(Reduction::Min)),
 		"downsample_max" => Some(Sampler::new(Reduction::Max)),
 		_ => None,
-	})
+	}
 }

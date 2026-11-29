@@ -37,115 +37,74 @@ pub enum Value {
 	},
 }
 
-impl Clone for Value {
-	fn clone(&self) -> Self {
-		match self {
-			Value::Bool(value) => Value::Bool(*value),
-			Value::U8(value) => Value::U8(*value),
-			Value::U16(value) => Value::U16(*value),
-			Value::U32(value) => Value::U32(*value),
-			Value::I32(value) => Value::I32(*value),
-			Value::F16(value) => Value::F16(*value),
-			Value::F32(value) => Value::F32(*value),
-			Value::Vec2U16(value) => Value::Vec2U16(*value),
-			Value::Vec4U16(value) => Value::Vec4U16(*value),
-			Value::Vec2I(value) => Value::Vec2I(*value),
-			Value::Vec2U(value) => Value::Vec2U(*value),
-			Value::Vec3U(value) => Value::Vec3U(*value),
-			Value::Vec4U(value) => Value::Vec4U(*value),
-			Value::Vec2F16(value) => Value::Vec2F16(*value),
-			Value::Vec3F16(value) => Value::Vec3F16(*value),
-			Value::Vec4F16(value) => Value::Vec4F16(*value),
-			Value::Vec2F(value) => Value::Vec2F(*value),
-			Value::Vec3F(value) => Value::Vec3F(*value),
-			Value::Vec4F(value) => Value::Vec4F(*value),
-			Value::Mat4F(value) => Value::Mat4F(*value),
-			Value::Mat4x3F(value) => Value::Mat4x3F(*value),
-			Value::Resource { slot, value_type } => Value::Resource {
-				slot: *slot,
-				value_type: value_type.clone(),
-			},
-			Value::Struct { value_type, fields } => Value::Struct {
-				value_type: value_type.clone(),
-				fields: fields.clone(),
-			},
-		}
-	}
-
-	/// Copies `source` into this value, reusing this value's buffers when both are structs: the type is copied only
-	/// when it differs, and `Vec::clone_from` copies each field into the field already there, recursively.
-	fn clone_from(&mut self, source: &Self) {
-		match (&mut *self, source) {
-			(
-				Value::Struct { value_type, fields },
-				Value::Struct {
-					value_type: source_type,
-					fields: source_fields,
-				},
-			) => {
-				if value_type != source_type {
-					value_type.clone_from(source_type);
-				}
-				fields.clone_from(source_fields);
-			}
-			(value, source) => *value = source.clone(),
-		}
-	}
-}
-
-impl Value {
-	pub(crate) fn value_type(&self) -> ValueType {
-		match self {
-			Value::Bool(_) => ValueType::Bool,
-			Value::U8(_) => ValueType::U8,
-			Value::U16(_) => ValueType::U16,
-			Value::U32(_) => ValueType::U32,
-			Value::I32(_) => ValueType::I32,
-			Value::F16(_) => ValueType::F16,
-			Value::F32(_) => ValueType::F32,
-			Value::Vec2U16(_) => ValueType::Vec2U16,
-			Value::Vec4U16(_) => ValueType::Vec4U16,
-			Value::Vec2I(_) => ValueType::Vec2I,
-			Value::Vec2U(_) => ValueType::Vec2U,
-			Value::Vec3U(_) => ValueType::Vec3U,
-			Value::Vec4U(_) => ValueType::Vec4U,
-			Value::Vec2F16(_) => ValueType::Vec2F16,
-			Value::Vec3F16(_) => ValueType::Vec3F16,
-			Value::Vec4F16(_) => ValueType::Vec4F16,
-			Value::Vec2F(_) => ValueType::Vec2F,
-			Value::Vec3F(_) => ValueType::Vec3F,
-			Value::Vec4F(_) => ValueType::Vec4F,
-			Value::Mat4F(_) => ValueType::Mat4F,
-			Value::Mat4x3F(_) => ValueType::Mat4x3F,
-			Value::Resource { value_type, .. } => value_type.clone(),
-			Value::Struct { value_type, .. } => value_type.clone(),
-		}
-	}
-
-	pub(crate) fn matches_type(&self, expected: &ValueType) -> bool {
-		match (self, expected) {
-			(
-				Value::Struct { value_type, fields },
-				ValueType::Struct {
-					fields: expected_fields, ..
-				},
-			) => {
-				value_type == expected
-					&& fields.len() == expected_fields.len()
-					&& fields
-						.iter()
-						.zip(expected_fields)
-						.all(|(field, expected_field)| field.matches_type(expected_field.value_type()))
-			}
-			_ => self.value_type() == *expected,
-		}
-	}
-}
-
-/// Reads each value as the Rust type that holds it, such as `[u32; 2]` for a `vec2u`, or reports the type it holds
-/// instead. Instructions read their operands through it, and [`Buffer::read_as`] its result.
-macro_rules! impl_try_from_value {
+/// Expands `Clone::clone`, `Value::value_type`, and `TryFrom<&Value>` / `TryFrom<Value>` from one canonical list of
+/// plain copy variants.
+macro_rules! impl_copy_value_variants {
 	($($variant:ident => $type:ty),* $(,)?) => {
+		impl Clone for Value {
+			fn clone(&self) -> Self {
+				match self {
+					$(Self::$variant(value) => Self::$variant(*value),)*
+					Self::Resource { slot, value_type } => Self::Resource {
+						slot: *slot,
+						value_type: value_type.clone(),
+					},
+					Self::Struct { value_type, fields } => Self::Struct {
+						value_type: value_type.clone(),
+						fields: fields.clone(),
+					},
+				}
+			}
+
+			/// Copies `source` into this value, reusing this value's buffers when both are structs: the type is copied
+			/// only when it differs, and `Vec::clone_from` copies each field into the field already there, recursively.
+			fn clone_from(&mut self, source: &Self) {
+				match (&mut *self, source) {
+					(
+						Value::Struct { value_type, fields },
+						Value::Struct {
+							value_type: source_type,
+							fields: source_fields,
+						},
+					) => {
+						if value_type != source_type {
+							value_type.clone_from(source_type);
+						}
+						fields.clone_from(source_fields);
+					}
+					(value, source) => *value = source.clone(),
+				}
+			}
+		}
+
+		impl Value {
+			pub(crate) fn value_type(&self) -> ValueType {
+				match self {
+					$(Self::$variant(_) => ValueType::$variant,)*
+					Self::Resource { value_type, .. } | Self::Struct { value_type, .. } => value_type.clone(),
+				}
+			}
+
+			pub(crate) fn matches_type(&self, expected: &ValueType) -> bool {
+				match (self, expected) {
+					(
+						Value::Struct { value_type, fields },
+						ValueType::Struct {
+							fields: expected_fields, ..
+						},
+					) => {
+						value_type == expected
+							&& fields.len() == expected_fields.len()
+							&& fields
+								.iter()
+								.zip(expected_fields)
+								.all(|(field, expected_field)| field.matches_type(expected_field.value_type()))
+					}
+					_ => self.value_type() == *expected,
+				}
+			}
+		}
+
 		$(
 			impl TryFrom<&Value> for $type {
 				type Error = VmError;
@@ -169,7 +128,7 @@ macro_rules! impl_try_from_value {
 	};
 }
 
-impl_try_from_value!(
+impl_copy_value_variants!(
 	Bool => bool,
 	U8 => u8,
 	U16 => u16,

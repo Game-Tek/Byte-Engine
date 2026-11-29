@@ -2,12 +2,12 @@
 
 use super::super::*;
 
-mod access;
 mod operations;
 mod representation;
 mod serialization;
+mod slot_value;
 
-pub(crate) use access::*;
 pub(crate) use operations::*;
 pub use representation::Value;
 pub(crate) use serialization::*;
+pub(crate) use slot_value::*;

@@ -17,7 +17,7 @@ use instruction::*;
 use data::layout::DescriptorLayout;
 pub use data::layout::{BufferLayout, BufferMemberLayout, ValueType};
 use operator::*;
-use runtime::program::{ExecutableFunction, ExecutionFrame, ExecutionState};
+use runtime::program::{CallReturn, ExecutableFunction, ExecutionFrame, ExecutionState};
 pub use runtime::program::{ExecutableProgram, ExecutionConfig, Lane, SpecializationValues, TileInvocation};
 pub use runtime::ray_tracing::{AccelerationStructure, BottomLevelStructure, Instance, RayTracingPipeline};
 use runtime::ray_tracing::{Ray, RayHit, TraceContext};

@@ -12,7 +12,7 @@ impl<'a> Compiler<'a> {
 	) -> Result<usize, VmError> {
 		require_type(expected_type, &target.value_type)?;
 		let index = self.compile_index(target.index_expression.as_ref())?;
-		Ok(self.emit_to(|register| WorkgroupInstruction::LoadWorkgroup {
+		Ok(self.emit_cold_to(|register| WorkgroupInstruction::LoadWorkgroup {
 			register,
 			name: target.name,
 			index,
@@ -67,12 +67,7 @@ impl<'a> Compiler<'a> {
 						resolve_comparison_operand_types(self.program, &left, &right, left_type, right_type)?;
 					let left = self.compile_value_expression(&left, &left_type)?;
 					let right = self.compile_value_expression(&right, &right_type)?;
-					return Ok(self.emit_to(|register| NumericInstruction::Compare {
-						register,
-						operator,
-						left,
-						right,
-					}));
+					return Ok(self.emit_compare(operator, &left_type, left, right));
 				}
 				let operator = arithmetic_operator(&operator).ok_or_else(|| VmError::UnsupportedExpression {
 					message: format!("Unsupported value operator: {:?}", operator),
@@ -82,31 +77,31 @@ impl<'a> Compiler<'a> {
 				require_type(expected_type, &binary_result_type(operator, &left_type, &right_type)?)?;
 				let left = self.compile_value_expression(&left, &left_type)?;
 				let right = self.compile_value_expression(&right, &right_type)?;
-				Ok(self.emit_to(|register| NumericInstruction::Arithmetic {
-					register,
-					operator,
-					left,
-					right,
-				}))
+				Ok(self.emit_arithmetic(operator, &left_type, &right_type, left, right))
 			}
 			Nodes::Expression(Expressions::Literal { value }) => {
 				let value = parse_literal(value, expected_type)?;
-				Ok(self.emit_to(|register| ValueInstruction::LoadLiteral { register, value }))
+				Ok(self.emit_literal(value))
 			}
 			Nodes::Expression(Expressions::Member { source, name }) => {
 				let source = *source;
 				let member_name = self.program.text(*name);
 
 				if let Some(local) = self.locals_by_reference.get(&source).copied() {
-					let actual_type = self.local_types.get(local).ok_or(VmError::UninitializedLocal { local })?;
+					let actual_type = self
+						.register_types
+						.get(local)
+						.and_then(Option::as_ref)
+						.ok_or(VmError::UninitializedLocal { local })?;
 					require_type(expected_type, actual_type)?;
 
-					Ok(self.emit_to(|register| LocalInstruction::LoadLocal { register, local }))
+					// Locals live directly in the register file, so reading one needs no instruction.
+					Ok(local)
 				} else if matches!(self.program[source].node(), Nodes::Input { .. }) {
 					let (input, value_type) = self.resolve_input_access(expression)?;
 					require_type(expected_type, &value_type)?;
 
-					Ok(self.emit_to(|register| StageInstruction::LoadInput {
+					Ok(self.emit_cold_to(|register| StageInstruction::LoadInput {
 						register,
 						input,
 						value_type,
@@ -133,12 +128,9 @@ impl<'a> Compiler<'a> {
 						(placed_slot(self.program.text(*name), *placement)?, layout)
 					};
 					self.claim_descriptor_layout(slot, layout, "resource type")?;
-					Ok(self.emit_to(|register| ValueInstruction::LoadLiteral {
-						register,
-						value: Value::Resource {
-							slot,
-							value_type: expected_type.clone(),
-						},
+					Ok(self.emit_literal(Value::Resource {
+						slot,
+						value_type: expected_type.clone(),
 					}))
 				} else {
 					let source_value = {
@@ -173,7 +165,7 @@ impl<'a> Compiler<'a> {
 					if !value.matches_type(expected_type) {
 						return Err(VmError::mismatch(expected_type.name(), value.value_type().name()));
 					}
-					Ok(self.emit_to(|register| ValueInstruction::LoadLiteral { register, value }))
+					Ok(self.emit_literal(value))
 				}
 			}
 			Nodes::Expression(Expressions::Accessor { .. }) => self.compile_accessor_expression(expression, expected_type),
@@ -185,10 +177,10 @@ impl<'a> Compiler<'a> {
 				let result_type = prefix_result_type(operator, &operand_type)?;
 				require_type(expected_type, &result_type)?;
 				let value = self.compile_value_expression(&operand, &operand_type)?;
-				Ok(self.emit_to(|register| NumericInstruction::UnaryScalar {
-					register,
-					operator: prefix_operator(operator),
-					value,
+				Ok(self.emit_to(|dst| Instruction::UnaryScalar {
+					op: prefix_operator(operator),
+					dst,
+					src: value as u32,
 				}))
 			}
 			Nodes::Expression(Expressions::Ternary {
@@ -210,7 +202,7 @@ impl<'a> Compiler<'a> {
 
 	/// Compiles a plain-value `if`, such as `if (index < count) { values[index] } else { 0.0 }`, so that only the
 	/// selected branch runs, as it does on the GPU, which lets a branch read what the condition guards. Both branches
-	/// store into one hidden local that the result loads.
+	/// store into one destination register.
 	fn compile_ternary(
 		&mut self,
 		condition: &NodeId,
@@ -219,56 +211,56 @@ impl<'a> Compiler<'a> {
 		expected_type: &ValueType,
 	) -> Result<usize, VmError> {
 		let condition = self.compile_value_expression(condition, &ValueType::Bool)?;
-		let local = self.local_types.len();
-		self.local_types.push(expected_type.clone());
+		let result = self.allocate_register();
+		self.register_types[result] = Some(expected_type.clone());
 
 		let skip_true_index = self.instructions.len();
-		self.emit(ControlInstruction::JumpIfZero {
-			register: condition,
-			target: usize::MAX,
+		self.emit(Instruction::JumpIfZero {
+			cond: condition as u32,
+			target: u32::MAX,
 		});
 		let value = self.compile_value_expression(if_true, expected_type)?;
-		self.emit(LocalInstruction::StoreLocal { local, register: value });
+		self.emit_store_local(result, value);
 		let skip_false_index = self.instructions.len();
-		self.emit(ControlInstruction::Jump { target: usize::MAX });
+		self.emit(Instruction::Jump { target: u32::MAX });
 
 		self.patch_jump(skip_true_index, self.instructions.len());
 		let value = self.compile_value_expression(if_false, expected_type)?;
-		self.emit(LocalInstruction::StoreLocal { local, register: value });
+		self.emit_store_local(result, value);
 		self.patch_jump(skip_false_index, self.instructions.len());
 
-		Ok(self.emit_to(|register| LocalInstruction::LoadLocal { register, local }))
+		Ok(result)
 	}
 
 	/// Compiles `left && right` or `left || right` so that `right` runs only when `left` doesn't decide the result, as
 	/// on the GPU, which lets `right` read what `left` guards, such as `index < count && values[index] > 0`. Both
-	/// operands store into one hidden local that the result loads.
+	/// operands store into one destination register.
 	fn compile_short_circuit(&mut self, operator: Operators, left: &NodeId, right: &NodeId) -> Result<usize, VmError> {
-		let local = self.local_types.len();
-		self.local_types.push(ValueType::Bool);
+		let result = self.allocate_register();
+		self.register_types[result] = Some(ValueType::Bool);
 
 		let left = self.compile_value_expression(left, &ValueType::Bool)?;
-		self.emit(LocalInstruction::StoreLocal { local, register: left });
+		self.emit_store_local(result, left);
 		let false_index = self.instructions.len();
-		self.emit(ControlInstruction::JumpIfZero {
-			register: left,
-			target: usize::MAX,
+		self.emit(Instruction::JumpIfZero {
+			cond: result as u32,
+			target: u32::MAX,
 		});
 		// A false left side decides `&&`, so it skips the right one. A true left side decides `||`, which falls through
 		// to a jump over the right side, and a false one jumps to it.
 		let skip_right_index = if operator == Operators::LogicalOr {
 			let skip_right_index = self.instructions.len();
-			self.emit(ControlInstruction::Jump { target: usize::MAX });
+			self.emit(Instruction::Jump { target: u32::MAX });
 			self.patch_jump(false_index, self.instructions.len());
 			skip_right_index
 		} else {
 			false_index
 		};
 		let right = self.compile_value_expression(right, &ValueType::Bool)?;
-		self.emit(LocalInstruction::StoreLocal { local, register: right });
+		self.emit_store_local(result, right);
 		self.patch_jump(skip_right_index, self.instructions.len());
 
-		Ok(self.emit_to(|register| LocalInstruction::LoadLocal { register, local }))
+		Ok(result)
 	}
 
 	/// Compiles a resource or buffer access, or a projection from a temporary aggregate value.
@@ -284,7 +276,7 @@ impl<'a> Compiler<'a> {
 				self.claim_descriptor_layout(slot.offset(element as u32), DescriptorLayout::Texture, "resource type")?;
 			}
 			let index = self.compile_value_expression(&index, &ValueType::U32)?;
-			return Ok(self.emit_to(|register| ValueInstruction::LoadResourceIndexed {
+			return Ok(self.emit_cold_to(|register| ColdInstruction::LoadResourceIndexed {
 				register,
 				slot,
 				index,
@@ -298,7 +290,7 @@ impl<'a> Compiler<'a> {
 		if let Some(target) = resolve_task_payload_access(self.program, expression)? {
 			require_type(expected_type, &target.value_type)?;
 			let index = self.compile_value_expression(&target.index_expression, &ValueType::U32)?;
-			return Ok(self.emit_to(|register| WorkgroupInstruction::LoadTaskPayload {
+			return Ok(self.emit_cold_to(|register| WorkgroupInstruction::LoadTaskPayload {
 				register,
 				name: target.name,
 				index,
@@ -325,7 +317,14 @@ impl<'a> Compiler<'a> {
 			let (index, result_type) = aggregate_member(&left_type, &member_name)?;
 			require_type(expected_type, &result_type)?;
 			let source = self.compile_value_expression(&left, &left_type)?;
-			return Ok(self.emit_to(|register| ValueInstruction::Extract {
+			if vector_scalar_type(&left_type).is_some() {
+				return Ok(self.emit_to(|dst| Instruction::ExtractVector {
+					dst,
+					src: source as u32,
+					index: index as u8,
+				}));
+			}
+			return Ok(self.emit_cold_to(|register| ColdInstruction::Extract {
 				register,
 				source,
 				selector: Selector::Member(index),
@@ -337,7 +336,7 @@ impl<'a> Compiler<'a> {
 		require_type(expected_type, &result_type)?;
 		let source = self.compile_value_expression(&left, &left_type)?;
 		let index = self.compile_value_expression(&right, &ValueType::U32)?;
-		Ok(self.emit_to(|register| ValueInstruction::Extract {
+		Ok(self.emit_cold_to(|register| ColdInstruction::Extract {
 			register,
 			source,
 			selector: Selector::Element { index, count },
@@ -347,7 +346,12 @@ impl<'a> Compiler<'a> {
 
 	pub(super) fn compile_resolved_buffer_load(&mut self, target: ResolvedBufferAccess) -> Result<usize, VmError> {
 		let access = self.lower_buffer_access(target)?;
-		Ok(self.emit_to(|register| BufferInstruction::Load { register, access }))
+		let access_index = self.buffer_accesses.len() as u32;
+		self.buffer_accesses.push(access);
+		Ok(self.emit_to(|dst| Instruction::BufferLoad {
+			dst,
+			access: access_index,
+		}))
 	}
 
 	/// Lowers a validated buffer access after type analysis so its dynamic index is emitted exactly once.
@@ -364,7 +368,12 @@ impl<'a> Compiler<'a> {
 
 	/// Emits the store of the value in `register` to `access`.
 	pub(super) fn emit_buffer_store(&mut self, access: BufferAccess, register: usize) {
-		self.emit(BufferInstruction::Store { access, register });
+		let access_index = self.buffer_accesses.len() as u32;
+		self.buffer_accesses.push(access);
+		self.emit(Instruction::BufferStore {
+			src: register as u32,
+			access: access_index,
+		});
 	}
 
 	/// Lowers value-producing texture, image, atomic, numeric, and invocation intrinsics into typed instructions.
@@ -399,8 +408,9 @@ impl<'a> Compiler<'a> {
 				let source = *source;
 
 				if let Some(local) = self.locals_by_reference.get(&source).copied() {
-					self.local_types
+					self.register_types
 						.get(local)
+						.and_then(Option::as_ref)
 						.cloned()
 						.ok_or(VmError::UninitializedLocal { local })
 				} else if matches!(self.program[source].node(), Nodes::Input { .. }) {
@@ -486,16 +496,16 @@ impl<'a> Compiler<'a> {
 	}
 
 	pub(super) fn define_local(&mut self, statement: NodeId, declaration: NodeId, _name: &str, value_type: ValueType) -> usize {
-		let local = self.local_types.len();
-		self.local_types.push(value_type);
-		self.locals_by_reference.insert(statement, local);
-		self.locals_by_reference.insert(declaration, local);
-		local
+		let register = self.allocate_register();
+		self.register_types[register] = Some(value_type);
+		self.locals_by_reference.insert(statement, register);
+		self.locals_by_reference.insert(declaration, register);
+		register
 	}
 
 	pub(super) fn allocate_register(&mut self) -> usize {
-		let register = self.register_count;
-		self.register_count += 1;
+		let register = self.register_types.len();
+		self.register_types.push(None);
 		register
 	}
 }

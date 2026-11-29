@@ -78,62 +78,42 @@ pub(super) fn resolve_workgroup_access(
 	}))
 }
 
-/// Peels expression wrappers around a directly referenced workgroup declaration.
-pub(super) fn extract_workgroup_reference(program: &Program, expression: &NodeId) -> Option<NodeId> {
-	let borrowed = &program[expression];
-	match borrowed.node() {
-		Nodes::Workgroup { .. } => Some(*expression),
+/// Peels single-element expression groups and member wrappers around a declaration node matched by `matches`.
+fn extract_declaration_reference(program: &Program, expression: &NodeId, matches: fn(&Nodes) -> bool) -> Option<NodeId> {
+	match program[expression].node() {
+		node if matches(node) => Some(*expression),
 		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
-			extract_workgroup_reference(program, &elements[0])
+			extract_declaration_reference(program, &elements[0], matches)
 		}
-		Nodes::Expression(Expressions::Member { source, .. }) if matches!(program[source].node(), Nodes::Workgroup { .. }) => {
-			Some(*source)
-		}
+		Nodes::Expression(Expressions::Member { source, .. }) if matches(program[source].node()) => Some(*source),
 		_ => None,
 	}
+}
+
+/// Peels expression wrappers around a directly referenced workgroup declaration.
+pub(super) fn extract_workgroup_reference(program: &Program, expression: &NodeId) -> Option<NodeId> {
+	extract_declaration_reference(program, expression, |node| matches!(node, Nodes::Workgroup { .. }))
 }
 
 pub(super) fn resolve_task_payload_access(
 	program: &Program,
 	expression: &NodeId,
 ) -> Result<Option<ResolvedTaskPayloadAccess>, VmError> {
-	let (left, index_expression) = {
-		let borrowed = &program[expression];
-		let Nodes::Expression(Expressions::Accessor { left, right }) = borrowed.node() else {
-			return Ok(None);
-		};
-		(*left, *right)
-	};
-
-	let Some(payload) = extract_task_payload_reference(program, &left) else {
+	let Nodes::Expression(Expressions::Accessor { left, right }) = program[expression].node() else {
 		return Ok(None);
 	};
-	let payload = &program[payload];
-	let Nodes::TaskPayload { name, format, count } = payload.node() else {
+	let Some(payload) = extract_declaration_reference(program, left, |node| matches!(node, Nodes::TaskPayload { .. })) else {
+		return Ok(None);
+	};
+	let Nodes::TaskPayload { name, format, count } = program[payload].node() else {
 		unreachable!("Task-payload references are validated before resolving their layout")
 	};
 	Ok(Some(ResolvedTaskPayloadAccess {
 		name: program.text(*name).to_string(),
-		index_expression,
+		index_expression: *right,
 		count: count.get(),
 		value_type: resolve_value_type(program, format)?,
 	}))
-}
-
-pub(super) fn extract_task_payload_reference(program: &Program, expression: &NodeId) -> Option<NodeId> {
-	let borrowed = &program[expression];
-	match borrowed.node() {
-		Nodes::TaskPayload { .. } => Some(*expression),
-		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
-			extract_task_payload_reference(program, &elements[0])
-		}
-		Nodes::Expression(Expressions::Member { source, .. })
-			if matches!(program[source].node(), Nodes::TaskPayload { .. }) =>
-		{
-			Some(*source)
-		}
-		_ => None,
-	}
 }
 
 /// The `FunctionParameter` struct links one lexical parameter identity to its portable VM value type.
@@ -481,28 +461,6 @@ pub(super) fn extract_access_chain(program: &Program, expression: &NodeId) -> Re
 			}
 		}
 		Nodes::Binding { .. } | Nodes::PushConstant { .. } => Ok((*expression, Vec::new())),
-		Nodes::Expression(expression) => Err(VmError::UnsupportedExpression {
-			message: format!(
-				"Expected a buffer accessor, but found {}",
-				match expression {
-					Expressions::Return { .. } => "return",
-					Expressions::Continue => "continue",
-					Expressions::Break => "break",
-					Expressions::Discard => "discard",
-					Expressions::Member { .. } => "member",
-					Expressions::Expression { .. } => "multi-element expression group",
-					Expressions::Literal { .. } => "literal",
-					Expressions::FunctionCall { .. } => "function call",
-					Expressions::IntrinsicCall { .. } => "intrinsic call",
-					Expressions::Operator { .. } => "operator",
-					Expressions::Unary { .. } => "prefix operator",
-					Expressions::Ternary { .. } => "ternary",
-					Expressions::VariableDeclaration { .. } => "variable declaration",
-					Expressions::Accessor { .. } => "accessor",
-					Expressions::Macro { .. } => "macro",
-				}
-			),
-		}),
 		node => Err(VmError::UnsupportedExpression {
 			message: format!("Expected a buffer accessor, but found {}", describe_node(node)),
 		}),
@@ -515,19 +473,28 @@ pub(super) fn accessor_references_buffer(program: &Program, expression: &NodeId)
 		.is_some_and(|(binding, _)| matches!(program[binding].node(), Nodes::Binding { .. } | Nodes::PushConstant { .. }))
 }
 
+/// Checks that a descriptor array of `count` elements starting at `slot` fits in the flat resource slot range.
+fn check_descriptor_array_range(slot: ResourceSlot, count: u32) -> Result<(), VmError> {
+	slot.slot()
+		.checked_add(count - 1)
+		.map(|_| ())
+		.ok_or_else(|| VmError::UnsupportedDescriptor {
+			slot,
+			message: "The descriptor array exceeds the flat resource slot range".to_string(),
+		})
+}
+
 /// Resolves one sampled-texture descriptor element using the binding's declared flat slot range.
 pub(super) fn resolve_texture_array_access(
 	program: &Program,
 	expression: &NodeId,
 ) -> Result<Option<(ResourceSlot, usize, NodeId, ValueType)>, VmError> {
-	let borrowed = &program[expression];
-	let Nodes::Expression(Expressions::Accessor { left, right }) = borrowed.node() else {
+	let Nodes::Expression(Expressions::Accessor { left, right }) = program[expression].node() else {
 		return Ok(None);
 	};
 	let Ok(binding) = extract_binding_reference(program, left) else {
 		return Ok(None);
 	};
-	let binding = &program[binding];
 	let Nodes::Binding {
 		name,
 		placement,
@@ -536,47 +503,31 @@ pub(super) fn resolve_texture_array_access(
 		r#type: BindingTypes::CombinedImageSampler { format, .. },
 		count: Some(count),
 		..
-	} = binding.node()
+	} = program[binding].node()
 	else {
 		return Ok(None);
 	};
 	let slot = placed_slot(program.text(*name), *placement)?;
 	require_descriptor_access(slot, *read, *write, RequiredAccess::Read)?;
-	slot.slot()
-		.checked_add(count.get() - 1)
-		.ok_or_else(|| VmError::UnsupportedDescriptor {
-			slot,
-			message: "The descriptor array exceeds the flat resource slot range".to_string(),
+	check_descriptor_array_range(slot, count.get())?;
+	let value_type = ValueType::builtin(if format.is_empty() { "Texture2D" } else { format.as_str() })
+		.filter(is_resource_type)
+		.ok_or_else(|| VmError::UnsupportedType {
+			type_name: format.clone(),
 		})?;
-	let value_type = match format.as_str() {
-		"" | "Texture2D" => ValueType::Texture2D,
-		"Texture3D" => ValueType::Texture3D,
-		"TextureCube" => ValueType::TextureCube,
-		"TextureCubeArray" => ValueType::TextureCubeArray,
-		"ArrayTexture2D" => ValueType::ArrayTexture2D,
-		_ => {
-			return Err(VmError::UnsupportedType {
-				type_name: format.clone(),
-			});
-		}
-	};
 	Ok(Some((slot, count.get() as usize, *right, value_type)))
 }
 
-/// Resolves one storage-image descriptor element, `images[index]`, using the binding's declared flat slot range.
-///
-/// Returns the binding, the array's first slot, its element count, and the index expression. The caller checks
-/// the access.
 /// The most layers of one `StorageImageArray` the VM can address, enough for the six faces of a cube. The VM checks a
 /// layer index against it, because it doesn't know the bound image's layer count when it compiles the shader.
 const VM_IMAGE_LAYERS: u32 = 6;
 
+/// Resolves one storage-image descriptor element, `images[index]`, using the binding's declared flat slot range.
 pub(super) fn resolve_image_array_access(
 	program: &Program,
 	expression: &NodeId,
 ) -> Result<Option<(NodeId, ResourceSlot, usize, NodeId)>, VmError> {
-	let borrowed = &program[expression];
-	let Nodes::Expression(Expressions::Accessor { left, right }) = borrowed.node() else {
+	let Nodes::Expression(Expressions::Accessor { left, right }) = program[expression].node() else {
 		return Ok(None);
 	};
 	let Ok(binding) = extract_binding_reference(program, left) else {
@@ -590,8 +541,7 @@ pub(super) fn resolve_image_array_access(
 			count: Some(count),
 			..
 		} => (placed_slot(program.text(*name), *placement)?, count.get()),
-		// The VM holds each layer of a `StorageImageArray` as its own 2D image, at the binding's slot plus the layer,
-		// the way it holds the elements of an image array.
+		// The VM holds each layer of a `StorageImageArray` as its own 2D image, at the binding's slot plus the layer.
 		Nodes::Binding {
 			name,
 			placement,
@@ -601,12 +551,7 @@ pub(super) fn resolve_image_array_access(
 		} => (placed_slot(program.text(*name), *placement)?, VM_IMAGE_LAYERS),
 		_ => return Ok(None),
 	};
-	slot.slot()
-		.checked_add(count - 1)
-		.ok_or_else(|| VmError::UnsupportedDescriptor {
-			slot,
-			message: "The descriptor array exceeds the flat resource slot range".to_string(),
-		})?;
+	check_descriptor_array_range(slot, count)?;
 	Ok(Some((binding, slot, count as usize, *right)))
 }
 
@@ -655,7 +600,19 @@ pub(super) fn extract_member_name(program: &Program, expression: &NodeId) -> Res
 	}
 }
 
+fn vector_width(value_type: &ValueType) -> Option<usize> {
+	match value_type {
+		ValueType::Vec2U16 | ValueType::Vec2I | ValueType::Vec2U | ValueType::Vec2F16 | ValueType::Vec2F => Some(2),
+		ValueType::Vec3U | ValueType::Vec3F16 | ValueType::Vec3F => Some(3),
+		ValueType::Vec4U16 | ValueType::Vec4U | ValueType::Vec4F16 | ValueType::Vec4F => Some(4),
+		_ => None,
+	}
+}
+
 pub(super) fn aggregate_member(value_type: &ValueType, member_name: &str) -> Result<(usize, ValueType), VmError> {
+	if let Some(width) = vector_width(value_type) {
+		return vector_member(value_type, member_name, width);
+	}
 	match value_type {
 		ValueType::Struct { fields, .. } => fields
 			.iter()
@@ -665,13 +622,6 @@ pub(super) fn aggregate_member(value_type: &ValueType, member_name: &str) -> Res
 			.ok_or_else(|| VmError::UnknownBufferMember {
 				member: member_name.to_string(),
 			}),
-		ValueType::Vec2U16 | ValueType::Vec2I | ValueType::Vec2U | ValueType::Vec2F16 | ValueType::Vec2F => {
-			vector_member(value_type, member_name, 2)
-		}
-		ValueType::Vec3U | ValueType::Vec3F16 | ValueType::Vec3F => vector_member(value_type, member_name, 3),
-		ValueType::Vec4U16 | ValueType::Vec4U | ValueType::Vec4F16 | ValueType::Vec4F => {
-			vector_member(value_type, member_name, 4)
-		}
 		ValueType::Mat4F => matrix_member(member_name, ValueType::Vec4F),
 		ValueType::Mat4x3F => matrix_member(member_name, ValueType::Vec3F),
 		_ => Err(VmError::UnsupportedExpression {
@@ -682,17 +632,13 @@ pub(super) fn aggregate_member(value_type: &ValueType, member_name: &str) -> Res
 
 pub(super) fn array_element_type(value_type: &ValueType) -> Result<(ValueType, usize), VmError> {
 	// An index selects one component of an arithmetic vector, as `words[i]` does in every shading language.
-	let vector_width = match value_type {
-		ValueType::Mat4F => return Ok((ValueType::Vec4F, 4)),
-		ValueType::Mat4x3F => return Ok((ValueType::Vec3F, 4)),
-		ValueType::Vec2U16 | ValueType::Vec2I | ValueType::Vec2U | ValueType::Vec2F16 | ValueType::Vec2F => Some(2),
-		ValueType::Vec3U | ValueType::Vec3F16 | ValueType::Vec3F => Some(3),
-		ValueType::Vec4U16 | ValueType::Vec4U | ValueType::Vec4F16 | ValueType::Vec4F => Some(4),
-		_ => None,
-	};
-	if let Some(width) = vector_width
-		&& let Some(scalar) = vector_scalar_type(value_type)
-	{
+	if matches!(value_type, ValueType::Mat4F) {
+		return Ok((ValueType::Vec4F, 4));
+	}
+	if matches!(value_type, ValueType::Mat4x3F) {
+		return Ok((ValueType::Vec3F, 4));
+	}
+	if let (Some(width), Some(scalar)) = (vector_width(value_type), vector_scalar_type(value_type)) {
 		return Ok((scalar, width));
 	}
 	let ValueType::Struct { fields, .. } = value_type else {
@@ -720,14 +666,9 @@ pub(super) fn array_element_type(value_type: &ValueType) -> Result<(ValueType, u
 
 pub(super) fn aggregate_member_layout(value_type: &ValueType, member_name: &str) -> Result<(usize, ValueType, usize), VmError> {
 	let (index, field_type) = aggregate_member(value_type, member_name)?;
-	let offset = match value_type {
-		ValueType::Struct { fields, .. } => fields[index].offset(),
-		ValueType::Mat4F | ValueType::Mat4x3F => index * field_type.size(),
-		_ => index * field_type.size(),
-	};
-	let count = match value_type {
-		ValueType::Struct { fields, .. } => fields[index].count(),
-		_ => 1,
+	let (offset, count) = match value_type {
+		ValueType::Struct { fields, .. } => (fields[index].offset(), fields[index].count()),
+		_ => (index * field_type.size(), 1),
 	};
 	Ok((offset, field_type, count))
 }

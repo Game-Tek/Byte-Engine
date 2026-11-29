@@ -146,123 +146,53 @@ pub(crate) fn supports_scalar_broadcast(value_type: &ValueType) -> bool {
 	)
 }
 
-pub(in super::super) fn apply_arithmetic(operator: ArithmeticOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_arithmetic(operator: ArithmeticOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	if operator == ArithmeticOperator::Multiply {
 		match (left, right) {
-			(Value::Mat4F(matrix), Value::Vec4F(vector)) => {
-				return Ok(Value::Vec4F(multiply_mat4_vec4(*matrix, *vector)));
-			}
-			(Value::Mat4F(left), Value::Mat4F(right)) => {
-				return Ok(Value::Mat4F(multiply_mat4(*left, *right)));
-			}
-			(Value::Mat4x3F(matrix), Value::Vec4F(vector)) => {
-				return Ok(Value::Vec3F(multiply_mat4x3_vec4(*matrix, *vector)));
-			}
+			(Value::Mat4F(matrix), Value::Vec4F(vector)) => return Ok(Value::Vec4F(multiply_mat4_vec4(*matrix, *vector))),
+			(Value::Mat4F(left), Value::Mat4F(right)) => return Ok(Value::Mat4F(multiply_mat4(*left, *right))),
+			(Value::Mat4x3F(matrix), Value::Vec4F(vector)) => return Ok(Value::Vec3F(multiply_mat4x3_vec4(*matrix, *vector))),
 			_ => {}
 		}
 	}
-	match (left, right) {
-		(Value::U8(left), Value::U8(right)) => apply_integer_arithmetic(*left, *right, operator).map(Value::U8),
-		(Value::U16(left), Value::U16(right)) => apply_integer_arithmetic(*left, *right, operator).map(Value::U16),
-		(Value::U32(left), Value::U32(right)) => apply_integer_arithmetic(*left, *right, operator).map(Value::U32),
-		(Value::I32(left), Value::I32(right)) => apply_integer_arithmetic(*left, *right, operator).map(Value::I32),
-		(Value::F16(left), Value::F16(right)) => apply_f16_arithmetic(*left, *right, operator).map(Value::F16),
-		(Value::F32(left), Value::F32(right)) => apply_float_arithmetic(*left, *right, operator).map(Value::F32),
-		(Value::Vec2U16(left), Value::Vec2U16(right)) => {
-			apply_lanes(*left, *right, operator, apply_integer_arithmetic).map(Value::Vec2U16)
-		}
-		(Value::Vec4U16(left), Value::Vec4U16(right)) => {
-			apply_lanes(*left, *right, operator, apply_integer_arithmetic).map(Value::Vec4U16)
-		}
-		(Value::Vec2I(left), Value::Vec2I(right)) => {
-			apply_lanes(*left, *right, operator, apply_integer_arithmetic).map(Value::Vec2I)
-		}
-		(Value::Vec2U(left), Value::Vec2U(right)) => {
-			apply_lanes(*left, *right, operator, apply_integer_arithmetic).map(Value::Vec2U)
-		}
-		(Value::Vec3U(left), Value::Vec3U(right)) => {
-			apply_lanes(*left, *right, operator, apply_integer_arithmetic).map(Value::Vec3U)
-		}
-		(Value::Vec4U(left), Value::Vec4U(right)) => {
-			apply_lanes(*left, *right, operator, apply_integer_arithmetic).map(Value::Vec4U)
-		}
-		(Value::Vec2F16(left), Value::Vec2F16(right)) => {
-			apply_lanes(*left, *right, operator, apply_f16_arithmetic).map(Value::Vec2F16)
-		}
-		(Value::Vec3F16(left), Value::Vec3F16(right)) => {
-			apply_lanes(*left, *right, operator, apply_f16_arithmetic).map(Value::Vec3F16)
-		}
-		(Value::Vec4F16(left), Value::Vec4F16(right)) => {
-			apply_lanes(*left, *right, operator, apply_f16_arithmetic).map(Value::Vec4F16)
-		}
-		(Value::Vec2F(left), Value::Vec2F(right)) => {
-			apply_lanes(*left, *right, operator, apply_float_arithmetic).map(Value::Vec2F)
-		}
-		(Value::Vec3F(left), Value::Vec3F(right)) => {
-			apply_lanes(*left, *right, operator, apply_float_arithmetic).map(Value::Vec3F)
-		}
-		(Value::Vec4F(left), Value::Vec4F(right)) => {
-			apply_lanes(*left, *right, operator, apply_float_arithmetic).map(Value::Vec4F)
-		}
-		(Value::Mat4F(left), Value::Mat4F(right)) => {
-			apply_lanes(*left, *right, operator, apply_float_arithmetic).map(Value::Mat4F)
-		}
-		(Value::Mat4x3F(left), Value::Mat4x3F(right)) => {
-			apply_lanes(*left, *right, operator, apply_float_arithmetic).map(Value::Mat4x3F)
-		}
-		(Value::Vec2F16(left), Value::F16(right)) => {
-			apply_lanes(*left, [*right; 2], operator, apply_f16_arithmetic).map(Value::Vec2F16)
-		}
-		(Value::Vec3F16(left), Value::F16(right)) => {
-			apply_lanes(*left, [*right; 3], operator, apply_f16_arithmetic).map(Value::Vec3F16)
-		}
-		(Value::Vec4F16(left), Value::F16(right)) => {
-			apply_lanes(*left, [*right; 4], operator, apply_f16_arithmetic).map(Value::Vec4F16)
-		}
-		(Value::Vec2F(left), Value::F32(right)) => {
-			apply_lanes(*left, [*right; 2], operator, apply_float_arithmetic).map(Value::Vec2F)
-		}
-		(Value::Vec3F(left), Value::F32(right)) => {
-			apply_lanes(*left, [*right; 3], operator, apply_float_arithmetic).map(Value::Vec3F)
-		}
-		(Value::Vec4F(left), Value::F32(right)) => {
-			apply_lanes(*left, [*right; 4], operator, apply_float_arithmetic).map(Value::Vec4F)
-		}
-		(Value::Mat4F(left), Value::F32(right)) => {
-			apply_lanes(*left, [*right; 16], operator, apply_float_arithmetic).map(Value::Mat4F)
-		}
-		(Value::Mat4x3F(left), Value::F32(right)) => {
-			apply_lanes(*left, [*right; 12], operator, apply_float_arithmetic).map(Value::Mat4x3F)
-		}
-		(Value::F16(left), Value::Vec2F16(right)) => {
-			apply_lanes([*left; 2], *right, operator, apply_f16_arithmetic).map(Value::Vec2F16)
-		}
-		(Value::F16(left), Value::Vec3F16(right)) => {
-			apply_lanes([*left; 3], *right, operator, apply_f16_arithmetic).map(Value::Vec3F16)
-		}
-		(Value::F16(left), Value::Vec4F16(right)) => {
-			apply_lanes([*left; 4], *right, operator, apply_f16_arithmetic).map(Value::Vec4F16)
-		}
-		(Value::F32(left), Value::Vec2F(right)) => {
-			apply_lanes([*left; 2], *right, operator, apply_float_arithmetic).map(Value::Vec2F)
-		}
-		(Value::F32(left), Value::Vec3F(right)) => {
-			apply_lanes([*left; 3], *right, operator, apply_float_arithmetic).map(Value::Vec3F)
-		}
-		(Value::F32(left), Value::Vec4F(right)) => {
-			apply_lanes([*left; 4], *right, operator, apply_float_arithmetic).map(Value::Vec4F)
-		}
-		(Value::F32(left), Value::Mat4F(right)) => {
-			apply_lanes([*left; 16], *right, operator, apply_float_arithmetic).map(Value::Mat4F)
-		}
-		(Value::F32(left), Value::Mat4x3F(right)) => {
-			apply_lanes([*left; 12], *right, operator, apply_float_arithmetic).map(Value::Mat4x3F)
-		}
-		(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
+	macro_rules! arith_match {
+		(
+			scalars: [$($s:ident => $sf:ident),+],
+			lanes: [$($v:ident => $vf:ident),+],
+			broadcast: [$($bv:ident($bs:ident, $bn:literal) => $bf:ident),+]
+		) => {
+			match (left, right) {
+				$((Value::$s(l), Value::$s(r)) => $sf(*l, *r, operator).map(Value::$s),)+
+				$((Value::$v(l), Value::$v(r)) => apply_lanes(*l, *r, operator, $vf).map(Value::$v),)+
+				$((Value::$bv(l), Value::$bs(r)) => apply_lanes(*l, [*r; $bn], operator, $bf).map(Value::$bv),)+
+				$((Value::$bs(l), Value::$bv(r)) => apply_lanes([*l; $bn], *r, operator, $bf).map(Value::$bv),)+
+				(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
+			}
+		};
 	}
+	arith_match!(
+		scalars: [
+			U8 => apply_integer_arithmetic, U16 => apply_integer_arithmetic,
+			U32 => apply_integer_arithmetic, I32 => apply_integer_arithmetic,
+			F16 => apply_f16_arithmetic, F32 => apply_float_arithmetic
+		],
+		lanes: [
+			Vec2U16 => apply_integer_arithmetic, Vec4U16 => apply_integer_arithmetic,
+			Vec2I => apply_integer_arithmetic, Vec2U => apply_integer_arithmetic,
+			Vec3U => apply_integer_arithmetic, Vec4U => apply_integer_arithmetic,
+			Vec2F16 => apply_f16_arithmetic, Vec3F16 => apply_f16_arithmetic, Vec4F16 => apply_f16_arithmetic,
+			Vec2F => apply_float_arithmetic, Vec3F => apply_float_arithmetic, Vec4F => apply_float_arithmetic,
+			Mat4F => apply_float_arithmetic, Mat4x3F => apply_float_arithmetic
+		],
+		broadcast: [
+			Vec2F16(F16, 2) => apply_f16_arithmetic, Vec3F16(F16, 3) => apply_f16_arithmetic, Vec4F16(F16, 4) => apply_f16_arithmetic,
+			Vec2F(F32, 2) => apply_float_arithmetic, Vec3F(F32, 3) => apply_float_arithmetic, Vec4F(F32, 4) => apply_float_arithmetic,
+			Mat4F(F32, 16) => apply_float_arithmetic, Mat4x3F(F32, 12) => apply_float_arithmetic
+		]
+	)
 }
 
-pub(in super::super) fn apply_comparison(operator: ComparisonOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	/// Orders two scalars of one type, with IEEE semantics for floats.
 	fn compare<T: PartialOrd>(operator: ComparisonOperator, left: T, right: T) -> bool {
 		match operator {
@@ -291,7 +221,7 @@ pub(in super::super) fn apply_comparison(operator: ComparisonOperator, left: &Va
 }
 
 /// Classifies one scalar floating-point value without changing its precision.
-pub(in super::super) fn apply_float_predicate(predicate: FloatPredicate, value: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_float_predicate(predicate: FloatPredicate, value: &Value) -> Result<Value, VmError> {
 	let result = match value {
 		Value::F16(value) => match predicate {
 			FloatPredicate::Nan => value.is_nan(),
@@ -331,25 +261,6 @@ pub(crate) fn apply_atomic_operation(operation: AtomicOperation, previous: &Valu
 		(Value::I32(previous), Value::I32(operand)) => Ok(Value::I32(apply(operation, *previous, *operand))),
 		(previous, operand) => Err(type_mismatch(&previous.value_type(), &operand.value_type())),
 	}
-}
-
-pub(crate) fn is_zero_value(value: &Value) -> Result<bool, VmError> {
-	match value {
-		Value::Bool(value) => Ok(!*value),
-		Value::U32(value) => Ok(*value == 0),
-		Value::I32(value) => Ok(*value == 0),
-		Value::F16(value) => Ok(*value == f16::from_f32(0.0)),
-		Value::F32(value) => Ok(*value == 0.0),
-		value => Err(non_scalar_condition(value)),
-	}
-}
-
-/// Builds the error for a branch condition that isn't a scalar. It stays out of line, so the interpreter loop that
-/// inlines [`is_zero_value`] doesn't grow by the error formatting.
-#[cold]
-#[inline(never)]
-fn non_scalar_condition(value: &Value) -> VmError {
-	VmError::mismatch("u32, i32, f16, or f32", value.value_type().name())
 }
 
 /// Returns the 32-bit pattern that a `switch` compares against its case labels.
@@ -431,21 +342,9 @@ fn apply_lanes<T: Copy + Default, const N: usize>(
 }
 
 fn apply_f16_arithmetic(left: f16, right: f16, operator: ArithmeticOperator) -> Result<f16, VmError> {
-	let value = match operator {
-		ArithmeticOperator::Add => left.to_f32() + right.to_f32(),
-		ArithmeticOperator::Subtract => left.to_f32() - right.to_f32(),
-		ArithmeticOperator::Multiply => left.to_f32() * right.to_f32(),
-		ArithmeticOperator::Divide => left.to_f32() / right.to_f32(),
-		ArithmeticOperator::Modulo => left.to_f32() % right.to_f32(),
-		ArithmeticOperator::ShiftLeft
-		| ArithmeticOperator::ShiftRight
-		| ArithmeticOperator::BitwiseAnd
-		| ArithmeticOperator::BitwiseOr
-		| ArithmeticOperator::BitwiseXor => {
-			return Err(VmError::mismatch("integer operands", ValueType::F16.name()));
-		}
-	};
-	Ok(f16::from_f32(value))
+	apply_float_arithmetic(left.to_f32(), right.to_f32(), operator)
+		.map(f16::from_f32)
+		.map_err(|_| VmError::mismatch("integer operands", ValueType::F16.name()))
 }
 
 pub(in super::super) fn apply_float_arithmetic(left: f32, right: f32, operator: ArithmeticOperator) -> Result<f32, VmError> {
@@ -463,65 +362,56 @@ pub(in super::super) fn apply_float_arithmetic(left: f32, right: f32, operator: 
 	}
 }
 
-pub(in super::super) fn apply_dot_product(left: &Value, right: &Value) -> Result<Value, VmError> {
-	match (left, right) {
-		(Value::Vec2F(left), Value::Vec2F(right)) => Ok(Value::F32(dot_product(*left, *right))),
-		(Value::Vec3F(left), Value::Vec3F(right)) => Ok(Value::F32(dot_product(*left, *right))),
-		(Value::Vec4F(left), Value::Vec4F(right)) => Ok(Value::F32(dot_product(*left, *right))),
-		(Value::Vec2F16(left), Value::Vec2F16(right)) => Ok(Value::F16(f16::from_f32(dot_product(
-			left.map(f16::to_f32),
-			right.map(f16::to_f32),
-		)))),
-		(Value::Vec3F16(left), Value::Vec3F16(right)) => Ok(Value::F16(f16::from_f32(dot_product(
-			left.map(f16::to_f32),
-			right.map(f16::to_f32),
-		)))),
-		(Value::Vec4F16(left), Value::Vec4F16(right)) => Ok(Value::F16(f16::from_f32(dot_product(
-			left.map(f16::to_f32),
-			right.map(f16::to_f32),
-		)))),
-		(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
+pub(crate) fn apply_dot_product(left: &Value, right: &Value) -> Result<Value, VmError> {
+	macro_rules! dot {
+		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
+			match (left, right) {
+				$((Value::$f(l), Value::$f(r)) => Ok(Value::F32(dot_product(*l, *r))),)+
+				$((Value::$h(l), Value::$h(r)) => Ok(Value::F16(f16::from_f32(dot_product(l.map(f16::to_f32), r.map(f16::to_f32))))),)+
+				(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
+			}
+		};
 	}
+	dot!(f32: [Vec2F, Vec3F, Vec4F], f16: [Vec2F16, Vec3F16, Vec4F16])
 }
 
-pub(in super::super) fn apply_cross_product(left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_cross_product(left: &Value, right: &Value) -> Result<Value, VmError> {
 	match (left, right) {
 		(Value::Vec3F(left), Value::Vec3F(right)) => Ok(Value::Vec3F(cross_product(*left, *right))),
 		(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
 	}
 }
 
-pub(in super::super) fn apply_length(value: &Value) -> Result<Value, VmError> {
-	match value {
-		Value::Vec2F(value) => Ok(Value::F32(dot_product(*value, *value).sqrt())),
-		Value::Vec3F(value) => Ok(Value::F32(dot_product(*value, *value).sqrt())),
-		Value::Vec4F(value) => Ok(Value::F32(dot_product(*value, *value).sqrt())),
-		Value::Vec2F16(value) => Ok(Value::F16(f16::from_f32(
-			dot_product(value.map(f16::to_f32), value.map(f16::to_f32)).sqrt(),
-		))),
-		Value::Vec3F16(value) => Ok(Value::F16(f16::from_f32(
-			dot_product(value.map(f16::to_f32), value.map(f16::to_f32)).sqrt(),
-		))),
-		Value::Vec4F16(value) => Ok(Value::F16(f16::from_f32(
-			dot_product(value.map(f16::to_f32), value.map(f16::to_f32)).sqrt(),
-		))),
-		value => Err(VmError::mismatch("float vector", value.value_type().name())),
+pub(crate) fn apply_length(value: &Value) -> Result<Value, VmError> {
+	macro_rules! len {
+		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
+			match value {
+				$(Value::$f(v) => Ok(Value::F32(dot_product(*v, *v).sqrt())),)+
+				$(Value::$h(v) => {
+					let f = v.map(f16::to_f32);
+					Ok(Value::F16(f16::from_f32(dot_product(f, f).sqrt())))
+				})+
+				value => Err(VmError::mismatch("float vector", value.value_type().name())),
+			}
+		};
 	}
+	len!(f32: [Vec2F, Vec3F, Vec4F], f16: [Vec2F16, Vec3F16, Vec4F16])
 }
 
-pub(in super::super) fn apply_normalize(value: &Value) -> Result<Value, VmError> {
-	match value {
-		Value::Vec2F(value) => normalize_vector(*value).map(Value::Vec2F),
-		Value::Vec3F(value) => normalize_vector(*value).map(Value::Vec3F),
-		Value::Vec4F(value) => normalize_vector(*value).map(Value::Vec4F),
-		Value::Vec2F16(value) => normalize_vector(value.map(f16::to_f32)).map(|value| Value::Vec2F16(value.map(f16::from_f32))),
-		Value::Vec3F16(value) => normalize_vector(value.map(f16::to_f32)).map(|value| Value::Vec3F16(value.map(f16::from_f32))),
-		Value::Vec4F16(value) => normalize_vector(value.map(f16::to_f32)).map(|value| Value::Vec4F16(value.map(f16::from_f32))),
-		value => Err(VmError::mismatch("float vector", value.value_type().name())),
+pub(crate) fn apply_normalize(value: &Value) -> Result<Value, VmError> {
+	macro_rules! norm {
+		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
+			match value {
+				$(Value::$f(v) => normalize_vector(*v).map(Value::$f),)+
+				$(Value::$h(v) => normalize_vector(v.map(f16::to_f32)).map(|r| Value::$h(r.map(f16::from_f32))),)+
+				value => Err(VmError::mismatch("float vector", value.value_type().name())),
+			}
+		};
 	}
+	norm!(f32: [Vec2F, Vec3F, Vec4F], f16: [Vec2F16, Vec3F16, Vec4F16])
 }
 
-pub(in super::super) fn apply_reflect(incident: &Value, normal: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_reflect(incident: &Value, normal: &Value) -> Result<Value, VmError> {
 	match (incident, normal) {
 		(Value::Vec2F(incident), Value::Vec2F(normal)) => reflect_vector(*incident, *normal).map(Value::Vec2F),
 		(Value::Vec3F(incident), Value::Vec3F(normal)) => reflect_vector(*incident, *normal).map(Value::Vec3F),
@@ -530,7 +420,7 @@ pub(in super::super) fn apply_reflect(incident: &Value, normal: &Value) -> Resul
 	}
 }
 
-pub(in super::super) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -> Result<Value, VmError> {
 	use ScalarUnaryOperator as Unary;
 	// A conversion or a bit intrinsic reports the scalar type its operator reads when given any other value.
 	let mismatch = |expected: ValueType| Err(type_mismatch(&expected, &value.value_type()));
@@ -607,43 +497,36 @@ pub(in super::super) fn apply_scalar_unary(operator: ScalarUnaryOperator, value:
 /// floats only negate, since they have no bits to flip in BESL.
 fn apply_sign_or_bit_flip(operator: ScalarUnaryOperator, value: &Value) -> Result<Value, VmError> {
 	let negate = operator == ScalarUnaryOperator::Negate;
-	macro_rules! integer {
-		($value:expr) => {
-			if negate { $value.wrapping_neg() } else { !$value }
+	macro_rules! flip {
+		(scalars: [$($s:ident),+], vecs: [$($v:ident),+]) => {
+			match value {
+				$(Value::$s(x) => Ok(Value::$s(if negate { x.wrapping_neg() } else { !x })),)+
+				$(Value::$v(x) => Ok(Value::$v(x.map(|lane| if negate { lane.wrapping_neg() } else { !lane }))),)+
+				value if negate => map_float_value(value, |v| -v)
+					.map_err(|_| VmError::mismatch("integer, float, or vector", value.value_type().name())),
+				value => Err(VmError::mismatch("integer scalar or vector", value.value_type().name())),
+			}
 		};
 	}
-	match value {
-		Value::U8(value) => Ok(Value::U8(integer!(value))),
-		Value::U16(value) => Ok(Value::U16(integer!(value))),
-		Value::U32(value) => Ok(Value::U32(integer!(value))),
-		Value::I32(value) => Ok(Value::I32(integer!(value))),
-		Value::Vec2U16(value) => Ok(Value::Vec2U16(value.map(|value| integer!(value)))),
-		Value::Vec4U16(value) => Ok(Value::Vec4U16(value.map(|value| integer!(value)))),
-		Value::Vec2I(value) => Ok(Value::Vec2I(value.map(|value| integer!(value)))),
-		Value::Vec2U(value) => Ok(Value::Vec2U(value.map(|value| integer!(value)))),
-		Value::Vec3U(value) => Ok(Value::Vec3U(value.map(|value| integer!(value)))),
-		Value::Vec4U(value) => Ok(Value::Vec4U(value.map(|value| integer!(value)))),
-		value if negate => map_float_value(value, |value| -value)
-			.map_err(|_| VmError::mismatch("integer, float, or vector", value.value_type().name())),
-		value => Err(VmError::mismatch("integer scalar or vector", value.value_type().name())),
-	}
+	flip!(scalars: [U8, U16, U32, I32], vecs: [Vec2U16, Vec4U16, Vec2I, Vec2U, Vec3U, Vec4U])
 }
 
 pub(in super::super) fn map_float_value(value: &Value, map: impl Fn(f32) -> f32) -> Result<Value, VmError> {
-	match value {
-		Value::F16(value) => Ok(Value::F16(f16::from_f32(map(value.to_f32())))),
-		Value::F32(value) => Ok(Value::F32(map(*value))),
-		Value::Vec2F16(value) => Ok(Value::Vec2F16(value.map(|value| f16::from_f32(map(value.to_f32()))))),
-		Value::Vec3F16(value) => Ok(Value::Vec3F16(value.map(|value| f16::from_f32(map(value.to_f32()))))),
-		Value::Vec4F16(value) => Ok(Value::Vec4F16(value.map(|value| f16::from_f32(map(value.to_f32()))))),
-		Value::Vec2F(value) => Ok(Value::Vec2F(value.map(&map))),
-		Value::Vec3F(value) => Ok(Value::Vec3F(value.map(&map))),
-		Value::Vec4F(value) => Ok(Value::Vec4F(value.map(&map))),
-		value => Err(VmError::mismatch("f16, f32, or float vector", value.value_type().name())),
+	macro_rules! map_f {
+		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
+			match value {
+				Value::F16(v) => Ok(Value::F16(f16::from_f32(map(v.to_f32())))),
+				Value::F32(v) => Ok(Value::F32(map(*v))),
+				$(Value::$h(v) => Ok(Value::$h(v.map(|x| f16::from_f32(map(x.to_f32()))))),)+
+				$(Value::$f(v) => Ok(Value::$f(v.map(&map))),)+
+				value => Err(VmError::mismatch("f16, f32, or float vector", value.value_type().name())),
+			}
+		};
 	}
+	map_f!(f32: [Vec2F, Vec3F, Vec4F], f16: [Vec2F16, Vec3F16, Vec4F16])
 }
 
-pub(in super::super) fn apply_scalar_binary(operator: ScalarBinaryOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
+pub(crate) fn apply_scalar_binary(operator: ScalarBinaryOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	fn apply(operator: ScalarBinaryOperator, left: f32, right: f32) -> f32 {
 		match operator {
 			ScalarBinaryOperator::Min => left.min(right),
@@ -653,56 +536,39 @@ pub(in super::super) fn apply_scalar_binary(operator: ScalarBinaryOperator, left
 			ScalarBinaryOperator::Atan2 => left.atan2(right),
 		}
 	}
-	/// Picks the smaller or larger of two integer lanes.
 	fn order<T: Ord>(operator: ScalarBinaryOperator, left: T, right: T) -> T {
-		if operator == ScalarBinaryOperator::Min {
-			left.min(right)
-		} else {
-			left.max(right)
-		}
+		if operator == ScalarBinaryOperator::Min { left.min(right) } else { left.max(right) }
 	}
-	use ScalarBinaryOperator::{Max, Min};
-	// Integer scalars and vectors only support the ordering operators. The lexer's overload table admits no other
-	// integer form.
-	match (operator, left, right) {
-		(Min | Max, Value::I32(left), Value::I32(right)) => return Ok(Value::I32(order(operator, *left, *right))),
-		(Min | Max, Value::U32(left), Value::U32(right)) => return Ok(Value::U32(order(operator, *left, *right))),
-		(Min | Max, Value::Vec2I(left), Value::Vec2I(right)) => {
-			return Ok(Value::Vec2I(std::array::from_fn(|i| order(operator, left[i], right[i]))));
+	// Integer scalars and vectors only support the ordering operators.
+	if matches!(operator, ScalarBinaryOperator::Min | ScalarBinaryOperator::Max) {
+		macro_rules! int_ord {
+			(scalars: [$($s:ident),+], vecs: [$($v:ident),+]) => {
+				match (left, right) {
+					$((Value::$s(l), Value::$s(r)) => return Ok(Value::$s(order(operator, *l, *r))),)+
+					$((Value::$v(l), Value::$v(r)) => return Ok(Value::$v(std::array::from_fn(|i| order(operator, l[i], r[i])))),)+
+					_ => {}
+				}
+			};
 		}
-		(Min | Max, Value::Vec2U(left), Value::Vec2U(right)) => {
-			return Ok(Value::Vec2U(std::array::from_fn(|i| order(operator, left[i], right[i]))));
-		}
-		(Min | Max, Value::Vec3U(left), Value::Vec3U(right)) => {
-			return Ok(Value::Vec3U(std::array::from_fn(|i| order(operator, left[i], right[i]))));
-		}
-		(Min | Max, Value::Vec4U(left), Value::Vec4U(right)) => {
-			return Ok(Value::Vec4U(std::array::from_fn(|i| order(operator, left[i], right[i]))));
-		}
-		_ => {}
+		int_ord!(scalars: [I32, U32], vecs: [Vec2I, Vec2U, Vec3U, Vec4U]);
 	}
 	// Half-precision lanes compute in f32 and round the result back to f16.
-	let half = |left: f16, right: f16| f16::from_f32(apply(operator, left.to_f32(), right.to_f32()));
-	match (left, right) {
-		(Value::F16(left), Value::F16(right)) => Ok(Value::F16(half(*left, *right))),
-		(Value::F32(left), Value::F32(right)) => Ok(Value::F32(apply(operator, *left, *right))),
-		(Value::Vec2F16(left), Value::Vec2F16(right)) => Ok(Value::Vec2F16(std::array::from_fn(|i| half(left[i], right[i])))),
-		(Value::Vec3F16(left), Value::Vec3F16(right)) => Ok(Value::Vec3F16(std::array::from_fn(|i| half(left[i], right[i])))),
-		(Value::Vec4F16(left), Value::Vec4F16(right)) => Ok(Value::Vec4F16(std::array::from_fn(|i| half(left[i], right[i])))),
-		(Value::Vec2F(left), Value::Vec2F(right)) => {
-			Ok(Value::Vec2F(std::array::from_fn(|i| apply(operator, left[i], right[i]))))
-		}
-		(Value::Vec3F(left), Value::Vec3F(right)) => {
-			Ok(Value::Vec3F(std::array::from_fn(|i| apply(operator, left[i], right[i]))))
-		}
-		(Value::Vec4F(left), Value::Vec4F(right)) => {
-			Ok(Value::Vec4F(std::array::from_fn(|i| apply(operator, left[i], right[i]))))
-		}
-		(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
+	let half = |l: f16, r: f16| f16::from_f32(apply(operator, l.to_f32(), r.to_f32()));
+	macro_rules! float_bin {
+		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
+			match (left, right) {
+				(Value::F16(l), Value::F16(r)) => Ok(Value::F16(half(*l, *r))),
+				(Value::F32(l), Value::F32(r)) => Ok(Value::F32(apply(operator, *l, *r))),
+				$((Value::$h(l), Value::$h(r)) => Ok(Value::$h(std::array::from_fn(|i| half(l[i], r[i])))),)+
+				$((Value::$f(l), Value::$f(r)) => Ok(Value::$f(std::array::from_fn(|i| apply(operator, l[i], r[i])))),)+
+				(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
+			}
+		};
 	}
+	float_bin!(f32: [Vec2F, Vec3F, Vec4F], f16: [Vec2F16, Vec3F16, Vec4F16])
 }
 
-pub(in super::super) fn apply_scalar_ternary(
+pub(crate) fn apply_scalar_ternary(
 	operator: ScalarTernaryOperator,
 	first: &Value,
 	second: &Value,
@@ -789,83 +655,54 @@ pub(in super::super) fn apply_scalar_ternary(
 			f16::from_f32(apply(operator, first.to_f32(), second.to_f32(), third.to_f32()))
 		}
 	}
-	// Integer scalars and vectors only support `clamp`. The lexer's overload table admits no other integer form.
-	match (operator, first, second, third) {
-		(ScalarTernaryOperator::Clamp, Value::I32(value), Value::I32(minimum), Value::I32(maximum)) => {
-			return Ok(Value::I32(*value.clamp(minimum, maximum)));
+	// Integer scalars and vectors only support `clamp`.
+	if operator == ScalarTernaryOperator::Clamp {
+		macro_rules! int_clamp {
+			(scalars: [$($s:ident),+], vecs: [$($v:ident),+]) => {
+				match (first, second, third) {
+					$((Value::$s(v), Value::$s(lo), Value::$s(hi)) => return Ok(Value::$s(*v.clamp(lo, hi))),)+
+					$((Value::$v(v), Value::$v(lo), Value::$v(hi)) => {
+						return Ok(Value::$v(std::array::from_fn(|i| v[i].clamp(lo[i], hi[i]))));
+					})+
+					_ => {}
+				}
+			};
 		}
-		(ScalarTernaryOperator::Clamp, Value::U32(value), Value::U32(minimum), Value::U32(maximum)) => {
-			return Ok(Value::U32(*value.clamp(minimum, maximum)));
-		}
-		(ScalarTernaryOperator::Clamp, Value::Vec2I(value), Value::Vec2I(minimum), Value::Vec2I(maximum)) => {
-			return Ok(Value::Vec2I(std::array::from_fn(|i| value[i].clamp(minimum[i], maximum[i]))));
-		}
-		(ScalarTernaryOperator::Clamp, Value::Vec2U(value), Value::Vec2U(minimum), Value::Vec2U(maximum)) => {
-			return Ok(Value::Vec2U(std::array::from_fn(|i| value[i].clamp(minimum[i], maximum[i]))));
-		}
-		(ScalarTernaryOperator::Clamp, Value::Vec3U(value), Value::Vec3U(minimum), Value::Vec3U(maximum)) => {
-			return Ok(Value::Vec3U(std::array::from_fn(|i| value[i].clamp(minimum[i], maximum[i]))));
-		}
-		(ScalarTernaryOperator::Clamp, Value::Vec4U(value), Value::Vec4U(minimum), Value::Vec4U(maximum)) => {
-			return Ok(Value::Vec4U(std::array::from_fn(|i| value[i].clamp(minimum[i], maximum[i]))));
-		}
-		_ => {}
+		int_clamp!(scalars: [I32, U32], vecs: [Vec2I, Vec2U, Vec3U, Vec4U]);
 	}
-	match (first, second, third) {
-		(Value::F16(first), Value::F16(second), Value::F16(third)) => {
-			Ok(Value::F16(apply_f16(operator, *first, *second, *third)))
-		}
-		(Value::F32(first), Value::F32(second), Value::F32(third)) => Ok(Value::F32(apply(operator, *first, *second, *third))),
-		(Value::Vec2F16(first), Value::Vec2F16(second), Value::Vec2F16(third)) => {
-			Ok(Value::Vec2F16(std::array::from_fn(|i| {
-				apply_f16(operator, first[i], second[i], third[i])
-			})))
-		}
-		(Value::Vec3F16(first), Value::Vec3F16(second), Value::Vec3F16(third)) => {
-			Ok(Value::Vec3F16(std::array::from_fn(|i| {
-				apply_f16(operator, first[i], second[i], third[i])
-			})))
-		}
-		(Value::Vec4F16(first), Value::Vec4F16(second), Value::Vec4F16(third)) => {
-			Ok(Value::Vec4F16(std::array::from_fn(|i| {
-				apply_f16(operator, first[i], second[i], third[i])
-			})))
-		}
-		(Value::Vec2F(first), Value::Vec2F(second), Value::Vec2F(third)) => Ok(Value::Vec2F(std::array::from_fn(|i| {
-			apply(operator, first[i], second[i], third[i])
-		}))),
-		(Value::Vec3F(first), Value::Vec3F(second), Value::Vec3F(third)) => Ok(Value::Vec3F(std::array::from_fn(|i| {
-			apply(operator, first[i], second[i], third[i])
-		}))),
-		(Value::Vec4F(first), Value::Vec4F(second), Value::Vec4F(third)) => Ok(Value::Vec4F(std::array::from_fn(|i| {
-			apply(operator, first[i], second[i], third[i])
-		}))),
-		_ => Err(VmError::mismatch(
-			first.value_type().name(),
-			format!("{}, {}", second.value_type().name(), third.value_type().name()),
-		)),
+	macro_rules! float_tern {
+		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
+			match (first, second, third) {
+				(Value::F16(a), Value::F16(b), Value::F16(c)) => Ok(Value::F16(apply_f16(operator, *a, *b, *c))),
+				(Value::F32(a), Value::F32(b), Value::F32(c)) => Ok(Value::F32(apply(operator, *a, *b, *c))),
+				$((Value::$h(a), Value::$h(b), Value::$h(c)) => Ok(Value::$h(std::array::from_fn(|i| apply_f16(operator, a[i], b[i], c[i])))),)+
+				$((Value::$f(a), Value::$f(b), Value::$f(c)) => Ok(Value::$f(std::array::from_fn(|i| apply(operator, a[i], b[i], c[i])))),)+
+				_ => Err(VmError::mismatch(
+					first.value_type().name(),
+					format!("{}, {}", second.value_type().name(), third.value_type().name()),
+				)),
+			}
+		};
 	}
+	float_tern!(f32: [Vec2F, Vec3F, Vec4F], f16: [Vec2F16, Vec3F16, Vec4F16])
 }
 
 pub(crate) fn extract_value(value: &Value, index: usize, expected_type: &ValueType) -> Result<Value, VmError> {
-	let extracted = match value {
-		Value::Vec2U16(value) => value.get(index).copied().map(Value::U16),
-		Value::Vec4U16(value) => value.get(index).copied().map(Value::U16),
-		Value::Vec2I(value) => value.get(index).copied().map(Value::I32),
-		Value::Vec2U(value) => value.get(index).copied().map(Value::U32),
-		Value::Vec3U(value) => value.get(index).copied().map(Value::U32),
-		Value::Vec4U(value) => value.get(index).copied().map(Value::U32),
-		Value::Vec2F16(value) => value.get(index).copied().map(Value::F16),
-		Value::Vec3F16(value) => value.get(index).copied().map(Value::F16),
-		Value::Vec4F16(value) => value.get(index).copied().map(Value::F16),
-		Value::Vec2F(value) => value.get(index).copied().map(Value::F32),
-		Value::Vec3F(value) => value.get(index).copied().map(Value::F32),
-		Value::Vec4F(value) => value.get(index).copied().map(Value::F32),
-		Value::Mat4F(value) => value.as_chunks::<4>().0.get(index).copied().map(Value::Vec4F),
-		Value::Mat4x3F(value) => value.as_chunks::<3>().0.get(index).copied().map(Value::Vec3F),
-		Value::Struct { .. } => return struct_field(value, index, expected_type).cloned(),
-		_ => None,
+	macro_rules! extract_vec {
+		($($vec:ident => $scalar:ident),+) => {
+			match value {
+				$(Value::$vec(v) => v.get(index).copied().map(Value::$scalar),)+
+				Value::Mat4F(v) => v.as_chunks::<4>().0.get(index).copied().map(Value::Vec4F),
+				Value::Mat4x3F(v) => v.as_chunks::<3>().0.get(index).copied().map(Value::Vec3F),
+				Value::Struct { .. } => return struct_field(value, index, expected_type).cloned(),
+				_ => None,
+			}
+		};
 	}
+	let extracted = extract_vec!(
+		Vec2U16 => U16, Vec4U16 => U16, Vec2I => I32, Vec2U => U32, Vec3U => U32, Vec4U => U32,
+		Vec2F16 => F16, Vec3F16 => F16, Vec4F16 => F16, Vec2F => F32, Vec3F => F32, Vec4F => F32
+	)
 	.ok_or_else(|| VmError::UnsupportedExpression {
 		message: format!("Member index {} is invalid for `{}`", index, value.value_type().name()),
 	})?;
@@ -895,36 +732,33 @@ pub(crate) fn struct_field<'a>(value: &'a Value, index: usize, expected_type: &V
 /// Replaces the member at `index` of `aggregate`, the inverse of [`extract_value`].
 ///
 /// A struct's field takes `member` with [`Clone::clone_from`], so it reuses the field's buffers.
-pub(in super::super) fn insert_value(aggregate: &mut Value, index: usize, member: &Value) -> Result<(), VmError> {
+pub(crate) fn insert_value(aggregate: &mut Value, index: usize, member: &Value) -> Result<(), VmError> {
 	/// Writes one element and reports whether `index` was in bounds.
 	fn set<T>(slots: &mut [T], index: usize, value: T) -> bool {
 		slots.get_mut(index).map(|slot| *slot = value).is_some()
 	}
 
-	let inserted = match (&mut *aggregate, member) {
-		(Value::Vec2U16(slots), Value::U16(value)) => set(slots, index, *value),
-		(Value::Vec4U16(slots), Value::U16(value)) => set(slots, index, *value),
-		(Value::Vec2I(slots), Value::I32(value)) => set(slots, index, *value),
-		(Value::Vec2U(slots), Value::U32(value)) => set(slots, index, *value),
-		(Value::Vec3U(slots), Value::U32(value)) => set(slots, index, *value),
-		(Value::Vec4U(slots), Value::U32(value)) => set(slots, index, *value),
-		(Value::Vec2F16(slots), Value::F16(value)) => set(slots, index, *value),
-		(Value::Vec3F16(slots), Value::F16(value)) => set(slots, index, *value),
-		(Value::Vec4F16(slots), Value::F16(value)) => set(slots, index, *value),
-		(Value::Vec2F(slots), Value::F32(value)) => set(slots, index, *value),
-		(Value::Vec3F(slots), Value::F32(value)) => set(slots, index, *value),
-		(Value::Vec4F(slots), Value::F32(value)) => set(slots, index, *value),
-		(Value::Mat4F(slots), Value::Vec4F(column)) => set(slots.as_chunks_mut::<4>().0, index, *column),
-		(Value::Mat4x3F(slots), Value::Vec3F(column)) => set(slots.as_chunks_mut::<3>().0, index, *column),
-		(Value::Struct { fields, .. }, _) => match fields.get_mut(index) {
-			Some(field) if member.matches_type(&field.value_type()) => {
-				field.clone_from(member);
-				true
+	macro_rules! insert_vec {
+		($($vec:ident => $scalar:ident),+) => {
+			match (&mut *aggregate, member) {
+				$((Value::$vec(slots), Value::$scalar(v)) => set(slots, index, *v),)+
+				(Value::Mat4F(slots), Value::Vec4F(column)) => set(slots.as_chunks_mut::<4>().0, index, *column),
+				(Value::Mat4x3F(slots), Value::Vec3F(column)) => set(slots.as_chunks_mut::<3>().0, index, *column),
+				(Value::Struct { fields, .. }, _) => match fields.get_mut(index) {
+					Some(field) if member.matches_type(&field.value_type()) => {
+						field.clone_from(member);
+						true
+					}
+					_ => false,
+				},
+				_ => false,
 			}
-			_ => false,
-		},
-		_ => false,
-	};
+		};
+	}
+	let inserted = insert_vec!(
+		Vec2U16 => U16, Vec4U16 => U16, Vec2I => I32, Vec2U => U32, Vec3U => U32, Vec4U => U32,
+		Vec2F16 => F16, Vec3F16 => F16, Vec4F16 => F16, Vec2F => F32, Vec3F => F32, Vec4F => F32
+	);
 
 	if inserted {
 		Ok(())
@@ -963,27 +797,10 @@ pub(in super::super) fn multiply_mat4x3_vec4(matrix: [f32; 12], vector: [f32; 4]
 	std::array::from_fn(|row| (0..4).map(|column| matrix[column * 3 + row] * vector[column]).sum())
 }
 
-/// Declares one `expect_*` function per Rust type instructions operate on, which names the type at a call that
-/// would otherwise need an annotation.
-macro_rules! expect_value {
-	($($name:ident -> $rust:ty),* $(,)?) => {$(
-		pub(crate) fn $name(value: &Value) -> Result<$rust, VmError> {
-			value.try_into()
-		}
-	)*};
+/// Reads a `u32` scalar from `value`, or reports a type mismatch.
+pub(crate) fn expect_u32(value: &Value) -> Result<u32, VmError> {
+	value.try_into()
 }
-
-expect_value!(
-	expect_bool -> bool,
-	expect_u32 -> u32,
-	expect_f32 -> f32,
-	expect_vec2u -> [u32; 2],
-	expect_vec3u -> [u32; 3],
-	expect_vec4u -> [u32; 4],
-	expect_vec2f -> [f32; 2],
-	expect_vec3f -> [f32; 3],
-	expect_vec4f -> [f32; 4],
-);
 
 pub(crate) fn dot_product<const N: usize>(left: [f32; N], right: [f32; N]) -> f32 {
 	let mut value = 0.0;
@@ -1014,39 +831,4 @@ pub(in super::super) fn normalize_vector<const N: usize>(value: [f32; N]) -> Res
 pub(in super::super) fn reflect_vector<const N: usize>(incident: [f32; N], normal: [f32; N]) -> Result<[f32; N], VmError> {
 	let scale = 2.0 * dot_product(incident, normal);
 	Ok(std::array::from_fn(|index| incident[index] - scale * normal[index]))
-}
-
-/// The `Numeric` enum is one numeric instruction's operation with the operand values it reads, so the executor reads
-/// the registers and [`Numeric::evaluate`] gives the result.
-pub(crate) enum Numeric<'a> {
-	Arithmetic(ArithmeticOperator, &'a Value, &'a Value),
-	Compare(ComparisonOperator, &'a Value, &'a Value),
-	DotProduct(&'a Value, &'a Value),
-	CrossProduct(&'a Value, &'a Value),
-	Length(&'a Value),
-	Normalize(&'a Value),
-	Reflect { incident: &'a Value, normal: &'a Value },
-	UnaryScalar(ScalarUnaryOperator, &'a Value),
-	FloatPredicate(FloatPredicate, &'a Value),
-	BinaryScalar(ScalarBinaryOperator, &'a Value, &'a Value),
-	TernaryScalar(ScalarTernaryOperator, &'a Value, &'a Value, &'a Value),
-}
-
-impl Numeric<'_> {
-	/// Computes the operation's result, or the error its operand types give.
-	pub(crate) fn evaluate(self) -> Result<Value, VmError> {
-		match self {
-			Numeric::Arithmetic(operator, left, right) => apply_arithmetic(operator, left, right),
-			Numeric::Compare(operator, left, right) => apply_comparison(operator, left, right),
-			Numeric::DotProduct(left, right) => apply_dot_product(left, right),
-			Numeric::CrossProduct(left, right) => apply_cross_product(left, right),
-			Numeric::Length(value) => apply_length(value),
-			Numeric::Normalize(value) => apply_normalize(value),
-			Numeric::Reflect { incident, normal } => apply_reflect(incident, normal),
-			Numeric::UnaryScalar(operator, value) => apply_scalar_unary(operator, value),
-			Numeric::FloatPredicate(predicate, value) => apply_float_predicate(predicate, value),
-			Numeric::BinaryScalar(operator, left, right) => apply_scalar_binary(operator, left, right),
-			Numeric::TernaryScalar(operator, first, second, third) => apply_scalar_ternary(operator, first, second, third),
-		}
-	}
 }

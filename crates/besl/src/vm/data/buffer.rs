@@ -204,110 +204,137 @@ impl Buffer {
 		Ok((offset, value_type))
 	}
 
+	/// Reads a value at `offset` directly into `dst` without constructing an intermediate [`Value`] for scalars and vectors.
+	#[inline]
+	pub(in super::super) fn read_slot(
+		&self,
+		offset: usize,
+		value_type: &ValueType,
+		large_values: &mut Vec<Value>,
+		dst: &mut SlotValue,
+	) -> Result<(), VmError> {
+		let bytes = self.read_bytes(offset, value_type.size())?;
+		macro_rules! read_inline {
+			(scalars: [$($s:ident => $st:ty),+], vecs: [$($v:ident),+]) => {
+				match value_type {
+					$(ValueType::$s => SlotValue::$s(<$st>::from_ne(bytes)),)+
+					$(ValueType::$v => SlotValue::$v(read_lanes(bytes)),)+
+					_ => {
+						let value = self.read_value(offset, value_type)?;
+						SlotValue::write_owned(dst, value, large_values);
+						return Ok(());
+					}
+				}
+			};
+		}
+		*dst = read_inline!(
+			scalars: [U8 => u8, U16 => u16, U32 => u32, I32 => i32, F16 => f16, F32 => f32],
+			vecs: [Vec2U16, Vec4U16, Vec2I, Vec2U, Vec3U, Vec4U, Vec2F16, Vec3F16, Vec4F16, Vec2F, Vec3F, Vec4F]
+		);
+		Ok(())
+	}
+
+	/// Writes a [`SlotValue`] at `offset` directly without constructing an intermediate [`Value`] for scalars and vectors.
+	#[inline]
+	pub(in super::super) fn write_slot(
+		&mut self,
+		offset: usize,
+		value_type: &ValueType,
+		value: SlotValue,
+		large_values: &[Value],
+	) -> Result<(), VmError> {
+		macro_rules! write_inline {
+			(scalars: [$($s:ident),+], vecs: [$($v:ident),+]) => {
+				match (value, value_type) {
+					$((SlotValue::$s(v), ValueType::$s) => write_lanes(self, offset, &[v]),)+
+					$((SlotValue::$v(v), ValueType::$v) => write_lanes(self, offset, &v),)+
+					(SlotValue::Large(index), _) => self.write_value(offset, value_type, &large_values[index as usize]),
+					(SlotValue::Uninit, _) => Err(VmError::UninitializedRegister { register: 0 }),
+					(other, _) => Err(VmError::mismatch(value_type.name(), other.value_type(large_values).name())),
+				}
+			};
+		}
+		write_inline!(
+			scalars: [U8, U16, U32, I32, F16, F32],
+			vecs: [Vec2U16, Vec4U16, Vec2I, Vec2U, Vec3U, Vec4U, Vec2F16, Vec3F16, Vec4F16, Vec2F, Vec3F, Vec4F]
+		)
+	}
+
 	pub(in super::super) fn read_value(&self, offset: usize, value_type: &ValueType) -> Result<Value, VmError> {
 		let bytes = self.read_bytes(offset, value_type.size())?;
-
-		let value = match value_type {
-			ValueType::U8 => Value::U8(u8::from_ne(bytes)),
-			ValueType::U16 => Value::U16(u16::from_ne(bytes)),
-			ValueType::U32 => Value::U32(u32::from_ne(bytes)),
-			ValueType::I32 => Value::I32(i32::from_ne(bytes)),
-			ValueType::F16 => Value::F16(f16::from_ne(bytes)),
-			ValueType::F32 => Value::F32(f32::from_ne(bytes)),
-			ValueType::Vec2U16 => Value::Vec2U16(read_lanes(bytes)),
-			ValueType::Vec4U16 => Value::Vec4U16(read_lanes(bytes)),
-			ValueType::Vec2I => Value::Vec2I(read_lanes(bytes)),
-			ValueType::Vec2U => Value::Vec2U(read_lanes(bytes)),
-			ValueType::Vec3U => Value::Vec3U(read_lanes(bytes)),
-			ValueType::Vec4U => Value::Vec4U(read_lanes(bytes)),
-			ValueType::Vec2F16 => Value::Vec2F16(read_lanes(bytes)),
-			ValueType::Vec3F16 => Value::Vec3F16(read_lanes(bytes)),
-			ValueType::Vec4F16 => Value::Vec4F16(read_lanes(bytes)),
-			ValueType::Vec2F => Value::Vec2F(read_lanes(bytes)),
-			ValueType::Vec3F => Value::Vec3F(read_lanes(bytes)),
-			ValueType::Vec4F => Value::Vec4F(read_lanes(bytes)),
-			ValueType::Mat4F => Value::Mat4F(read_lanes(bytes)),
-			ValueType::Mat4x3F => Value::Mat4x3F(read_lanes(bytes)),
-			// A linked program packs `bool` members into bytes, so no layout holds one.
-			ValueType::Bool
-			| ValueType::Texture2D
-			| ValueType::Texture3D
-			| ValueType::TextureCube
-			| ValueType::TextureCubeArray
-			| ValueType::ArrayTexture2D => {
-				return Err(VmError::UnsupportedBufferLayout {
-					message: format!("A `{}` can't be stored in CPU buffer memory", value_type.name()),
-				});
-			}
-			ValueType::Struct { fields, .. } => {
-				// Mapping the field slice keeps the iterator's exact length, so the fields read straight into one
-				// allocation. Reads have no side effects, so the first failure is returned after the remaining fields.
-				let mut error = None;
-				let values = fields
-					.iter()
-					.map(|field| {
-						self.read_value(offset + field.offset(), field.value_type())
-							.unwrap_or_else(|failure| {
-								error.get_or_insert(failure);
-								Value::Bool(false)
+		macro_rules! read_packed {
+			(scalars: [$($s:ident => $st:ty),+], vecs: [$($v:ident),+]) => {
+				match value_type {
+					$(ValueType::$s => Value::$s(<$st>::from_ne(bytes)),)+
+					$(ValueType::$v => Value::$v(read_lanes(bytes)),)+
+					ValueType::Struct { fields, .. } => {
+						// Mapping the field slice keeps the iterator's exact length, so the fields read straight into one
+						// allocation. Reads have no side effects, so the first failure is returned after the remaining fields.
+						let mut error = None;
+						let values = fields
+							.iter()
+							.map(|field| {
+								self.read_value(offset + field.offset(), field.value_type())
+									.unwrap_or_else(|failure| {
+										error.get_or_insert(failure);
+										Value::Bool(false)
+									})
 							})
-					})
-					.collect();
-				if let Some(error) = error {
-					return Err(error);
+							.collect();
+						if let Some(error) = error {
+							return Err(error);
+						}
+						Value::Struct {
+							value_type: value_type.clone(),
+							fields: values,
+						}
+					}
+					// A linked program packs `bool` members into bytes, so no layout holds one.
+					_ => {
+						return Err(VmError::UnsupportedBufferLayout {
+							message: format!("A `{}` can't be stored in CPU buffer memory", value_type.name()),
+						});
+					}
 				}
-				Value::Struct {
-					value_type: value_type.clone(),
-					fields: values,
-				}
-			}
-		};
-
-		Ok(value)
+			};
+		}
+		Ok(read_packed!(
+			scalars: [U8 => u8, U16 => u16, U32 => u32, I32 => i32, F16 => f16, F32 => f32],
+			vecs: [Vec2U16, Vec4U16, Vec2I, Vec2U, Vec3U, Vec4U, Vec2F16, Vec3F16, Vec4F16, Vec2F, Vec3F, Vec4F, Mat4F, Mat4x3F]
+		))
 	}
 
 	pub(in super::super) fn write_value(&mut self, offset: usize, value_type: &ValueType, value: &Value) -> Result<(), VmError> {
 		if !value.matches_type(value_type) {
 			return Err(VmError::mismatch(value_type.name(), value.value_type().name()));
 		}
-
-		match value {
-			Value::U8(value) => write_lanes(self, offset, std::slice::from_ref(value)),
-			Value::U16(value) => write_lanes(self, offset, std::slice::from_ref(value)),
-			Value::U32(value) => write_lanes(self, offset, std::slice::from_ref(value)),
-			Value::I32(value) => write_lanes(self, offset, std::slice::from_ref(value)),
-			Value::F16(value) => write_lanes(self, offset, std::slice::from_ref(value)),
-			Value::F32(value) => write_lanes(self, offset, std::slice::from_ref(value)),
-			Value::Vec2U16(value) => write_lanes(self, offset, value),
-			Value::Vec4U16(value) => write_lanes(self, offset, value),
-			Value::Vec2I(value) => write_lanes(self, offset, value),
-			Value::Vec2U(value) => write_lanes(self, offset, value),
-			Value::Vec3U(value) => write_lanes(self, offset, value),
-			Value::Vec4U(value) => write_lanes(self, offset, value),
-			Value::Vec2F16(value) => write_lanes(self, offset, value),
-			Value::Vec3F16(value) => write_lanes(self, offset, value),
-			Value::Vec4F16(value) => write_lanes(self, offset, value),
-			Value::Vec2F(value) => write_lanes(self, offset, value),
-			Value::Vec3F(value) => write_lanes(self, offset, value),
-			Value::Vec4F(value) => write_lanes(self, offset, value),
-			Value::Mat4F(value) => write_lanes(self, offset, value),
-			Value::Mat4x3F(value) => write_lanes(self, offset, value),
-			Value::Bool(_) | Value::Resource { .. } => Err(VmError::UnsupportedBufferLayout {
-				message: format!("A `{}` can't be written into CPU buffer memory", value_type.name()),
-			}),
-			Value::Struct { fields, .. } => {
-				let ValueType::Struct {
-					fields: field_layouts, ..
-				} = value_type
-				else {
-					unreachable!("Struct values are validated before writing")
-				};
-				for (field, field_layout) in fields.iter().zip(field_layouts) {
-					self.write_value(offset + field_layout.offset(), field_layout.value_type(), field)?;
+		macro_rules! write_packed {
+			(scalars: [$($s:ident),+], vecs: [$($v:ident),+]) => {
+				match value {
+					$(Value::$s(v) => write_lanes(self, offset, std::slice::from_ref(v)),)+
+					$(Value::$v(v) => write_lanes(self, offset, v),)+
+					Value::Bool(_) | Value::Resource { .. } => Err(VmError::UnsupportedBufferLayout {
+						message: format!("A `{}` can't be written into CPU buffer memory", value_type.name()),
+					}),
+					Value::Struct { fields, .. } => {
+						let ValueType::Struct {
+							fields: field_layouts, ..
+						} = value_type
+						else {
+							unreachable!("Struct values are validated before writing")
+						};
+						for (field, field_layout) in fields.iter().zip(field_layouts) {
+							self.write_value(offset + field_layout.offset(), field_layout.value_type(), field)?;
+						}
+						Ok(())
+					}
 				}
-				Ok(())
-			}
+			};
 		}
+		write_packed!(
+			scalars: [U8, U16, U32, I32, F16, F32],
+			vecs: [Vec2U16, Vec4U16, Vec2I, Vec2U, Vec3U, Vec4U, Vec2F16, Vec3F16, Vec4F16, Vec2F, Vec3F, Vec4F, Mat4F, Mat4x3F]
+		)
 	}
 
 	fn read_bytes(&self, offset: usize, size: usize) -> Result<&[u8], VmError> {

@@ -37,14 +37,13 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 	}
 
 	// The lexer makes every `invoke` call in a program pass the same payload type, so the first call names it.
-	let invoke_payload =
-		functions
-			.iter()
-			.flat_map(|function| &function.instructions)
-			.find_map(|instruction| match instruction {
-				Instruction::RayTracing(RayTracingInstruction::Invoke { payload_type, .. }) => Some(payload_type.clone()),
-				_ => None,
-			});
+	let invoke_payload = functions
+		.iter()
+		.flat_map(|function| &function.cold_instructions)
+		.find_map(|instruction| match instruction {
+			ColdInstruction::RayTracing(RayTracingInstruction::Invoke { payload_type, .. }) => Some(payload_type.clone()),
+			_ => None,
+		});
 
 	let mut descriptor_slots = HashMap::new();
 	collect_descriptor_slots(program, &program.root(), &mut descriptor_slots);
@@ -134,9 +133,13 @@ struct Compiler<'a> {
 	function_ids: &'a NodeMap<usize>,
 	specializations: &'a SpecializationValues,
 	instructions: Vec<Instruction>,
-	local_types: Vec<ValueType>,
+	literals: Vec<Value>,
+	call_args: Vec<u32>,
+	buffer_accesses: Vec<BufferAccess>,
+	cold_instructions: Vec<ColdInstruction>,
+	/// Type of each register that backs a local variable or parameter (`None` for expression temporaries).
+	register_types: Vec<Option<ValueType>>,
 	locals_by_reference: NodeMap<usize>,
-	register_count: usize,
 	return_type: Option<ValueType>,
 	descriptor_layouts: &'a mut HashMap<ResourceSlot, DescriptorLayout>,
 	/// The jump placeholders of each open loop, innermost last.
@@ -152,16 +155,116 @@ struct LoopPatches {
 }
 
 impl<'a> Compiler<'a> {
-	/// Appends one instruction, taking either a grouped sub-enum or a top-level [`Instruction`].
-	fn emit(&mut self, instruction: impl Into<Instruction>) {
-		self.instructions.push(instruction.into());
+	/// Appends one compact 16-byte instruction.
+	fn emit(&mut self, instruction: Instruction) {
+		self.instructions.push(instruction);
 	}
 
-	/// Allocates a register, emits the instruction `build` makes for it, and returns the register.
-	fn emit_to<I: Into<Instruction>>(&mut self, build: impl FnOnce(usize) -> I) -> usize {
+	/// Allocates a register, emits one compact instruction into it, and returns the register index.
+	fn emit_to(&mut self, build: impl FnOnce(u32) -> Instruction) -> usize {
 		let register = self.allocate_register();
-		self.emit(build(register));
+		self.emit(build(register as u32));
 		register
+	}
+
+	/// Appends one out-of-line cold instruction and emits its [`Instruction::Cold`] dispatch entry.
+	fn emit_cold(&mut self, instruction: impl Into<ColdInstruction>) {
+		let index = self.cold_instructions.len() as u32;
+		self.cold_instructions.push(instruction.into());
+		self.instructions.push(Instruction::Cold(index));
+	}
+
+	/// Allocates a register, emits one cold instruction into it, and returns the register index.
+	fn emit_cold_to<I: Into<ColdInstruction>>(&mut self, build: impl FnOnce(usize) -> I) -> usize {
+		let register = self.allocate_register();
+		self.emit_cold(build(register));
+		register
+	}
+
+	/// Emits a literal load, keeping common scalar literals inline in the 16-byte instruction stream.
+	fn emit_literal(&mut self, value: Value) -> usize {
+		match value {
+			Value::F32(value) => self.emit_to(|dst| Instruction::LoadF32 { dst, value }),
+			Value::U32(value) => self.emit_to(|dst| Instruction::LoadU32 { dst, value }),
+			Value::I32(value) => self.emit_to(|dst| Instruction::LoadI32 { dst, value }),
+			Value::Bool(value) => self.emit_to(|dst| Instruction::LoadBool { dst, value }),
+			other => {
+				let index = self.literals.len() as u32;
+				self.literals.push(other);
+				self.emit_to(|dst| Instruction::LoadLiteral { dst, index })
+			}
+		}
+	}
+
+	/// Emits a specialized arithmetic instruction when operand types are known hot scalar/vector forms, or generic
+	/// [`Instruction::Arithmetic`] otherwise.
+	fn emit_arithmetic(
+		&mut self,
+		op: ArithmeticOperator,
+		left_type: &ValueType,
+		right_type: &ValueType,
+		left: usize,
+		right: usize,
+	) -> usize {
+		let (left, right) = (left as u32, right as u32);
+		self.emit_to(|dst| match (left_type, right_type, op) {
+			(ValueType::F32, ValueType::F32, ArithmeticOperator::Add) => Instruction::F32Add { dst, left, right },
+			(ValueType::F32, ValueType::F32, ArithmeticOperator::Subtract) => Instruction::F32Sub { dst, left, right },
+			(ValueType::F32, ValueType::F32, ArithmeticOperator::Multiply) => Instruction::F32Mul { dst, left, right },
+			(ValueType::F32, ValueType::F32, ArithmeticOperator::Divide) => Instruction::F32Div { dst, left, right },
+			(ValueType::U32, ValueType::U32, ArithmeticOperator::Add) => Instruction::U32Add { dst, left, right },
+			(ValueType::U32, ValueType::U32, ArithmeticOperator::Subtract) => Instruction::U32Sub { dst, left, right },
+			(ValueType::U32, ValueType::U32, ArithmeticOperator::Multiply) => Instruction::U32Mul { dst, left, right },
+			(ValueType::I32, ValueType::I32, ArithmeticOperator::Add) => Instruction::I32Add { dst, left, right },
+			(ValueType::I32, ValueType::I32, ArithmeticOperator::Subtract) => Instruction::I32Sub { dst, left, right },
+			(ValueType::Vec2F, ValueType::Vec2F, _) => Instruction::Vec2FArith { op, dst, left, right },
+			(ValueType::Vec3F, ValueType::Vec3F, _) => Instruction::Vec3FArith { op, dst, left, right },
+			(ValueType::Vec4F, ValueType::Vec4F, _) => Instruction::Vec4FArith { op, dst, left, right },
+			_ => Instruction::Arithmetic { op, dst, left, right },
+		})
+	}
+
+	/// Emits a specialized comparison instruction for hot scalar types, or generic [`Instruction::Compare`] otherwise.
+	fn emit_compare(&mut self, op: ComparisonOperator, operand_type: &ValueType, left: usize, right: usize) -> usize {
+		let (left, right) = (left as u32, right as u32);
+		self.emit_to(|dst| match operand_type {
+			ValueType::F32 => Instruction::F32Compare { op, dst, left, right },
+			ValueType::U32 => Instruction::U32Compare { op, dst, left, right },
+			ValueType::I32 => Instruction::I32Compare { op, dst, left, right },
+			_ => Instruction::Compare { op, dst, left, right },
+		})
+	}
+
+	/// Stores `src` into local register `local`, retargeting the previous instruction when `src` is a fresh temporary.
+	fn emit_store_local(&mut self, local: usize, src: usize) {
+		if local == src {
+			return;
+		}
+		if self.register_types.get(src).is_some_and(Option::is_none)
+			&& self
+				.instructions
+				.last_mut()
+				.is_some_and(|instruction| instruction.retarget_dst(src as u32, local as u32))
+		{
+			return;
+		}
+		self.emit(Instruction::Move {
+			dst: local as u32,
+			src: src as u32,
+		});
+	}
+
+	/// Appends `arguments` to the function's flat call-argument table and emits [`Instruction::Call`].
+	fn emit_call(&mut self, dst: Option<usize>, function: usize, arguments: &[usize]) {
+		let args_start = self.call_args.len() as u32;
+		let args_len = u8::try_from(arguments.len()).expect("BESL function calls have at most 255 arguments");
+		self.call_args.extend(arguments.iter().map(|&reg| reg as u32));
+		self.emit(Instruction::Call {
+			dst: dst.map_or(NO_REGISTER, |reg| reg as u32),
+			function: function as u32,
+			args_start,
+			args_len,
+		});
 	}
 
 	/// Compiles the `u32` element index of an indexed workgroup or buffer access, or nothing for a whole value.
@@ -185,17 +288,22 @@ impl<'a> Compiler<'a> {
 			function_ids,
 			specializations,
 			instructions: Vec::new(),
-			local_types: Vec::new(),
+			literals: Vec::new(),
+			call_args: Vec::new(),
+			buffer_accesses: Vec::new(),
+			cold_instructions: Vec::new(),
+			register_types: Vec::new(),
 			locals_by_reference: NodeMap::default(),
-			register_count: 0,
 			return_type: signature.return_type.clone(),
 			descriptor_layouts,
 			loops: Vec::new(),
 		};
 
-		for (index, param) in signature.params.iter().enumerate() {
-			compiler.local_types.push(param.value_type.clone());
-			compiler.locals_by_reference.insert(param.node, index);
+		// Parameters occupy registers `0..params.len()` so calls copy arguments directly into the callee's prefix.
+		for param in &signature.params {
+			let reg = compiler.allocate_register();
+			compiler.register_types[reg] = Some(param.value_type.clone());
+			compiler.locals_by_reference.insert(param.node, reg);
 		}
 
 		for statement in &signature.statements {
@@ -203,17 +311,18 @@ impl<'a> Compiler<'a> {
 		}
 
 		if compiler.return_type.is_none()
-			&& !matches!(
-				compiler.instructions.last(),
-				Some(Instruction::Control(ControlInstruction::Return { .. }))
-			) {
-			compiler.emit(ControlInstruction::Return { register: None });
+			&& !matches!(compiler.instructions.last(), Some(Instruction::Return { .. }))
+		{
+			compiler.emit(Instruction::Return { src: NO_REGISTER });
 		}
 
 		Ok(ExecutableFunction {
 			instructions: compiler.instructions,
-			local_types: compiler.local_types,
-			register_count: compiler.register_count,
+			literals: compiler.literals,
+			call_args: compiler.call_args,
+			buffer_accesses: compiler.buffer_accesses,
+			cold_instructions: compiler.cold_instructions,
+			register_count: compiler.register_types.len(),
 			return_type: compiler.return_type,
 		})
 	}

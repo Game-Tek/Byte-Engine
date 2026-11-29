@@ -184,6 +184,25 @@ impl MeshOutputs {
 	}
 }
 
+/// Returns element `index` of a named `count`-element array in `storage`, allocating or resizing when needed.
+fn named_element<'a>(
+	storage: &'a mut HashMap<String, Vec<Option<Value>>>,
+	name: &str,
+	index: usize,
+	count: usize,
+) -> &'a mut Option<Value> {
+	let values = if let Some(values) = storage.get_mut(name) {
+		values
+	} else {
+		storage.entry(name.to_string()).or_insert_with(|| vec![None; count])
+	};
+	if values.len() != count {
+		values.clear();
+		values.resize(count, None);
+	}
+	&mut values[index]
+}
+
 /// The `TaskOutputs` struct captures task-stage mesh dispatch counts and payload values for VM assertions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskOutputs {
@@ -230,21 +249,7 @@ impl TaskOutputs {
 				count,
 			});
 		}
-
-		let payload = if let Some(payload) = self.payloads.get_mut(name) {
-			payload
-		} else {
-			self.payloads.insert(name.to_string(), vec![None; count]);
-			self.payloads.get_mut(name).expect(
-				"Missing inserted task payload. The most likely cause is that the payload map changed between insertion and lookup.",
-			)
-		};
-		if payload.len() != count {
-			// A capture is scoped to one declared task interface; clear stale values if a caller reuses it with another layout.
-			payload.clear();
-			payload.resize(count, None);
-		}
-		payload[index] = Some(value);
+		*named_element(&mut self.payloads, name, index, count) = Some(value);
 		Ok(())
 	}
 }
@@ -260,14 +265,16 @@ pub(in super::super) struct WorkgroupState {
 
 impl WorkgroupState {
 	/// Clears values from the previous workgroup while retaining its names and allocated map storage.
+	#[inline]
 	pub(in super::super) fn begin_workgroup(&mut self) {
+		if self.values.is_empty() {
+			return;
+		}
 		for values in self.values.values_mut() {
 			values.fill(None);
 		}
 	}
 
-	/// Returns the storage of element `index` of the workgroup array `name`, which has `count` elements. The first
-	/// access allocates the array, and an access with another `count` replaces a stale array from an earlier program.
 	fn element(&mut self, name: &str, index: usize, count: usize) -> Result<&mut Option<Value>, VmError> {
 		if index >= count {
 			return Err(VmError::WorkgroupIndexOutOfBounds {
@@ -276,17 +283,7 @@ impl WorkgroupState {
 				count,
 			});
 		}
-		// Allocate the key only for the first access to `name`.
-		let values = if let Some(values) = self.values.get_mut(name) {
-			values
-		} else {
-			self.values.entry(name.to_string()).or_insert_with(|| vec![None; count])
-		};
-		if values.len() != count {
-			values.clear();
-			values.resize(count, None);
-		}
-		Ok(&mut values[index])
+		Ok(named_element(&mut self.values, name, index, count))
 	}
 
 	/// Returns the element an earlier instruction initialized, for a load or an atomic.
@@ -543,7 +540,10 @@ impl<'a> DescriptorBindings<'a> {
 		if index >= count {
 			return Err(VmError::BufferArrayIndexOutOfBounds { index, count });
 		}
-		store(&mut self.stage_elements(output, count)[index], value);
+		match &mut self.stage_elements(output, count)[index] {
+			Some(held) => held.clone_from(value),
+			slot => *slot = Some(value.clone()),
+		}
 		Ok(())
 	}
 
@@ -561,44 +561,42 @@ impl<'a> DescriptorBindings<'a> {
 	}
 
 	fn descriptor_mut(&mut self, slot: ResourceSlot) -> Result<&mut DescriptorBinding<'a>, VmError> {
-		let index = self
-			.bindings
-			.binary_search_by_key(&slot, |(bound_slot, _)| *bound_slot)
-			.map_err(|_| VmError::UnboundDescriptor { slot })?;
+		let index = if self.bindings.len() <= 8 {
+			self.bindings
+				.iter()
+				.position(|(bound_slot, _)| *bound_slot == slot)
+				.ok_or(VmError::UnboundDescriptor { slot })?
+		} else {
+			self.bindings
+				.binary_search_by_key(&slot, |(bound_slot, _)| *bound_slot)
+				.map_err(|_| VmError::UnboundDescriptor { slot })?
+		};
 		Ok(&mut self.bindings[index].1)
 	}
 
 	pub(in super::super) fn buffer_mut(&mut self, slot: ResourceSlot) -> Result<&mut Buffer, VmError> {
-		let descriptor = self.descriptor_mut(slot)?;
-
-		match descriptor {
+		match self.descriptor_mut(slot)? {
 			DescriptorBinding::Buffer(buffer) => Ok(&mut **buffer),
 			descriptor => Err(descriptor.type_mismatch(slot, "buffer")),
 		}
 	}
 
 	pub(in super::super) fn texture_mut(&mut self, slot: ResourceSlot) -> Result<&mut Texture, VmError> {
-		let descriptor = self.descriptor_mut(slot)?;
-
-		match descriptor {
+		match self.descriptor_mut(slot)? {
 			DescriptorBinding::Texture { texture, .. } => Ok(&mut **texture),
 			descriptor => Err(descriptor.type_mismatch(slot, "texture")),
 		}
 	}
 
 	pub(in super::super) fn texture_and_sampler_mut(&mut self, slot: ResourceSlot) -> Result<(&mut Texture, Sampler), VmError> {
-		let descriptor = self.descriptor_mut(slot)?;
-
-		match descriptor {
+		match self.descriptor_mut(slot)? {
 			DescriptorBinding::Texture { texture, sampler } => Ok((&mut **texture, *sampler)),
 			descriptor => Err(descriptor.type_mismatch(slot, "texture")),
 		}
 	}
 
 	pub(in super::super) fn image_mut(&mut self, slot: ResourceSlot) -> Result<&mut Texture, VmError> {
-		let descriptor = self.descriptor_mut(slot)?;
-
-		match descriptor {
+		match self.descriptor_mut(slot)? {
 			DescriptorBinding::Image(image) => Ok(&mut **image),
 			descriptor => Err(descriptor.type_mismatch(slot, "image")),
 		}

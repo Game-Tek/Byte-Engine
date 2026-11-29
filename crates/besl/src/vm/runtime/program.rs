@@ -99,8 +99,8 @@ pub struct Lane {
 pub(in super::super) struct ExecutionState<'a> {
 	pub(in super::super) config: &'a ExecutionConfig,
 	pub(in super::super) lane: Lane,
-	remaining_instructions: usize,
-	call_depth: usize,
+	pub(in super::super) remaining_instructions: usize,
+	pub(in super::super) call_depth: usize,
 	pub(in super::super) discarded: bool,
 	/// The trace that a ray generation invocation belongs to. The closest hits it invokes share it.
 	pub(in super::super) trace: Option<TraceContext<'a>>,
@@ -119,16 +119,6 @@ impl<'a> ExecutionState<'a> {
 			trace: None,
 			hit: None,
 		}
-	}
-
-	pub(in super::super) fn consume_instruction(&mut self) -> Result<(), VmError> {
-		if self.remaining_instructions == 0 {
-			return Err(VmError::InstructionLimitExceeded {
-				limit: self.config.instruction_limit,
-			});
-		}
-		self.remaining_instructions -= 1;
-		Ok(())
 	}
 
 	pub(in super::super) fn enter_call(&mut self) -> Result<(), VmError> {
@@ -172,42 +162,59 @@ impl std::fmt::Debug for ExecutableProgram {
 /// The `ExecutableFunction` struct isolates one compiled BESL call target for bounded VM execution.
 pub(in super::super) struct ExecutableFunction {
 	pub(in super::super) instructions: Vec<Instruction>,
-	pub(in super::super) local_types: Vec<ValueType>,
+	pub(in super::super) literals: Vec<Value>,
+	pub(in super::super) call_args: Vec<u32>,
+	pub(in super::super) buffer_accesses: Vec<BufferAccess>,
+	pub(in super::super) cold_instructions: Vec<ColdInstruction>,
 	pub(in super::super) register_count: usize,
 	pub(in super::super) return_type: Option<ValueType>,
 }
 
-/// The `ExecutionFrame` struct retains reusable register and local storage for one active VM function.
+/// The `CallReturn` struct records one suspended caller frame on an [`ExecutionFrame`]'s iterative call stack.
+#[derive(Clone, Copy)]
+pub(in super::super) struct CallReturn {
+	pub(in super::super) function_index: usize,
+	pub(in super::super) return_pc: usize,
+	pub(in super::super) base: usize,
+	pub(in super::super) dst: u32,
+}
+
+/// The `ExecutionFrame` struct retains reusable flat register storage and call-stack state for one VM invocation.
 #[derive(Default)]
 pub(in super::super) struct ExecutionFrame {
 	pub(in super::super) function_index: usize,
-	pub(in super::super) registers: Vec<Option<Value>>,
-	pub(in super::super) locals: Vec<Option<Value>>,
+	pub(in super::super) registers: Vec<SlotValue>,
+	pub(in super::super) large_values: Vec<Value>,
 	pub(in super::super) constructor_values: Vec<Value>,
+	pub(in super::super) call_stack: Vec<CallReturn>,
 	pub(in super::super) instruction_index: usize,
 }
 
 impl ExecutionFrame {
-	/// Resets retained storage for `function` without reallocating after its first use, and initializes its parameter
-	/// locals directly from the caller registers that `arguments` names, which lowering matched to its parameters.
-	pub(in super::super) fn reset(
+	/// Prepares retained register storage for `function` at base 0 without shrinking or reallocating after its first use.
+	#[inline]
+	pub(in super::super) fn reset_entry(&mut self, function_index: usize, function: &ExecutableFunction) {
+		self.function_index = function_index;
+		self.instruction_index = 0;
+		self.call_stack.clear();
+		if self.large_values.len() > self.registers.len().max(16) * 2 {
+			self.registers.fill(SlotValue::Uninit);
+			self.large_values.clear();
+		}
+		if self.registers.len() < function.register_count {
+			self.registers.resize(function.register_count, SlotValue::Uninit);
+		}
+	}
+
+	/// Prepares retained register storage for `function` with one host-supplied argument value (used by ray-tracing `invoke`).
+	pub(in super::super) fn reset_with_value(
 		&mut self,
 		function_index: usize,
 		function: &ExecutableFunction,
-		arguments: &[usize],
-		caller_registers: &[Option<Value>],
-	) -> Result<(), VmError> {
-		// Registers and locals keep what the frame's last run left in them, so a struct copied into one reuses that
-		// run's buffers instead of allocating. Lowering writes every register and local before reading it, so a run
-		// never reads what an earlier one left.
-		self.function_index = function_index;
-		self.instruction_index = 0;
-		self.registers.resize(function.register_count, None);
-		self.locals.resize(function.local_types.len(), None);
-		for (local, register) in arguments.iter().copied().enumerate() {
-			store(&mut self.locals[local], register_ref(caller_registers, register)?);
-		}
-		Ok(())
+		argument: &Value,
+	) {
+		self.reset_entry(function_index, function);
+		SlotValue::write_ref(&mut self.registers[0], argument, &mut self.large_values);
 	}
 }
 
@@ -325,8 +332,8 @@ impl ExecutableProgram {
 		let traces_rays = self
 			.functions
 			.iter()
-			.flat_map(|function| &function.instructions)
-			.any(|instruction| matches!(instruction, Instruction::RayTracing(_)));
+			.flat_map(|function| &function.cold_instructions)
+			.any(|instruction| matches!(instruction, ColdInstruction::RayTracing(_)));
 		if traces_rays {
 			return Err(VmError::RayTracingInClosestHit { hit_group });
 		}

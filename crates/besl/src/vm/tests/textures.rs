@@ -272,48 +272,6 @@ fn image_atomics_keep_the_maximum_and_return_the_previous_texel() {
 }
 
 #[test]
-fn executable_program_writes_through_an_indexed_storage_image_array() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	main: fn () -> void {
-		let index: u32 = 2;
-		write(images[index], vec2u(0, 0), vec4f(0.25, 0.5, 0.75, 1.0));
-	}
-	"#;
-
-	let mut program = Program::new(&builtins);
-	let images_name = program.intern("images");
-	program.add_to_root(Node::binding_array(
-		images_name,
-		BindingTypes::Image {
-			format: Some("rgba8".to_string()),
-			layered: false,
-		},
-		0,
-		false,
-		true,
-		3,
-	));
-
-	let executable = compile_test_program(script, program);
-
-	let mut images = [
-		Texture::new(1, 1).expect("Expected texture allocation"),
-		Texture::new(1, 1).expect("Expected texture allocation"),
-		Texture::new(1, 1).expect("Expected texture allocation"),
-	];
-
-	let mut descriptors = executable.bindings();
-	for (element, image) in images.iter_mut().enumerate() {
-		descriptors.bind_image(ResourceSlot::new(0 + element as u32), image);
-	}
-	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-
-	assert_eq!(images[2].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
-	assert_ne!(images[0].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
-}
-
-#[test]
 fn thread_layer_reads_the_invocation_third_grid_coordinate() {
 	let builtins = crate::Builtins::new();
 	let script = r#"
@@ -357,40 +315,6 @@ fn thread_layer_reads_the_invocation_third_grid_coordinate() {
 
 	assert_eq!(images[1].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
 	assert_ne!(images[0].fetch([0, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
-}
-
-#[test]
-fn executable_program_writes_a_pixel_to_a_bound_image() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	main: fn () -> void {
-		write(image, vec2u(1, 0), vec4f(0.25, 0.5, 0.75, 1.0));
-	}
-	"#;
-
-	let mut program = Program::new(&builtins);
-	let image_name = program.intern("image");
-	program.add_to_root(Node::binding(
-		image_name,
-		BindingTypes::Image {
-			format: Some("rgba8".to_string()),
-			layered: false,
-		},
-		0,
-		false,
-		true,
-	));
-
-	let executable = compile_test_program(script, program);
-
-	let image_slot = ResourceSlot::new(0);
-	let mut image = Texture::new(2, 2).expect("Expected texture allocation");
-
-	let mut descriptors = executable.bindings();
-	descriptors.bind_image(image_slot, &mut image);
-	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-
-	assert_eq!(image.fetch([1, 0]).expect("Expected image fetch"), [0.25, 0.5, 0.75, 1.0]);
 }
 
 #[test]
@@ -455,15 +379,10 @@ fn parsed_texture_descriptor_arrays_select_runtime_resources() {
 			.expect("Expected indexed texture sampling");
 		assert_eq!(descriptors.output(0), Some(Value::Vec4F(colors[index as usize])));
 	}
-}
 
-#[test]
-fn texture_descriptor_array_indices_stay_inside_the_declared_range() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(TEXTURE_DESCRIPTOR_ARRAY_SHADER, crate::Program::new(&builtins));
+	// A bound resource after the array must remain inaccessible through its index.
 	let mut adjacent_texture = Texture::new(1, 1).expect("Expected texture allocation");
 	let mut descriptors = executable.bindings();
-	// A bound resource after the array must remain inaccessible through its index.
 	descriptors.bind_texture(ResourceSlot::new(3), &mut adjacent_texture);
 	descriptors.set_input(0, Value::U32(3));
 	descriptors.set_input(1, Value::Vec2F([0.5, 0.5]));

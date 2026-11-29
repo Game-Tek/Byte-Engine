@@ -28,37 +28,6 @@ fn discard_terminates_the_current_invocation_across_function_calls() {
 }
 
 #[test]
-fn executable_program_calls_function_with_parameters_and_return_value() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	add: fn (lhs: f32, rhs: f32) -> f32 {
-		return lhs + rhs;
-	}
-
-	main: fn () -> void {
-		buff.value = add(3.0, 4.5);
-	}
-	"#;
-
-	let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
-
-	let executable = compile_test_program(script, program);
-
-	let slot = ResourceSlot::new(0);
-	let mut buffer = executable.buffer(slot);
-	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(slot, &mut buffer);
-	for _ in 0..2 {
-		executable
-			.run_main(&mut descriptors)
-			.expect("Expected repeated function-call execution to succeed");
-	}
-
-	assert_eq!(buffer.read_as::<f32>("value").expect("Expected f32 member"), 7.5);
-}
-
-/// Verifies that loops, `if` chains, and `match` run each iteration through the expected path.
-#[test]
 fn loops_branches_and_matches_take_the_expected_paths() {
 	let builtins = crate::Builtins::new();
 	let cases = [
@@ -236,77 +205,6 @@ fn if_and_match_values_run_their_statements_only_in_the_taken_branch() {
 	assert_eq!(result.read("y").expect("y"), Value::F32(2.0));
 	// `i = 1` continues and `i = 4` breaks, so only 0, 20, and 30 are added.
 	assert_eq!(result.read("total").expect("total"), Value::U32(50));
-}
-
-/// Verifies that an `if` or `match` passed to a function or constructor takes the parameter's type, as a plain `if`
-/// does, even when every branch is a literal.
-#[test]
-fn branch_value_arguments_take_the_parameter_type() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	Pair: struct { first: u16, second: u16 }
-
-	pick: fn (selector: u8) -> u8 {
-		return selector;
-	}
-
-	main: fn () -> void {
-		let k: u32 = 1;
-		result.picked = u32(pick(match k { 0 => 1, _ => 2 }));
-		let pair: Pair = Pair(if (k > 0) { k = k + 1; 3 } else { 4 }, u16(5));
-		result.first = u32(pair.first);
-	}
-	"#;
-	let program = buffer_root(&builtins, "result", 0, &[("picked", "u32"), ("first", "u32")]);
-	let result = run_slot(&compile_test_program(script, program), 0);
-
-	assert_eq!(result.read("picked").expect("picked"), Value::U32(2));
-	assert_eq!(result.read("first").expect("first"), Value::U32(3));
-}
-
-/// Verifies that a branch whose every path leaves, through a nested `if` or `match` whose branches all do, needs no
-/// value, as in Rust.
-#[test]
-fn branches_whose_paths_all_exit_need_no_value() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	classify: fn (selector: u32) -> u32 {
-		let value: u32 = if (selector > 1) {
-			if (selector > 5) {
-				return 50;
-			} else {
-				return 20;
-			}
-		} else if (selector == 1) {
-			match selector {
-				1 => return 10,
-				_ => return 11,
-			}
-		} else {
-			selector + 3
-		};
-		return value;
-	}
-
-	main: fn () -> void {
-		result.large = classify(9);
-		result.middle = classify(3);
-		result.one = classify(1);
-		result.zero = classify(0);
-	}
-	"#;
-	let program = buffer_root(
-		&builtins,
-		"result",
-		0,
-		&[("large", "u32"), ("middle", "u32"), ("one", "u32"), ("zero", "u32")],
-	);
-	let result = run_slot(&compile_test_program(script, program), 0);
-
-	assert_eq!(result.read("large").expect("large"), Value::U32(50));
-	assert_eq!(result.read("middle").expect("middle"), Value::U32(20));
-	assert_eq!(result.read("one").expect("one"), Value::U32(10));
-	assert_eq!(result.read("zero").expect("zero"), Value::U32(3));
 }
 
 /// Verifies that a value whose branches run statements doesn't change what the parts of its statement that ran

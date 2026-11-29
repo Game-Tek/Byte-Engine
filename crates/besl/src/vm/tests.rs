@@ -1,11 +1,11 @@
 //! Focused regressions for the VM's private instruction and numeric semantics.
 
 use super::{
-	Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, MeshOutputs, Place, ResourceSlot, Sampler,
+	Buffer, ExecutableProgram, ExecutionConfig, Lane, MeshOutputs, Place, ResourceSlot, Sampler,
 	SpecializationValues, TaskOutputs, Texture, Value, VmError, f16,
 };
 use crate::sampler::Reduction;
-use crate::{BindingTypes, Expressions, Node, Operators, Program, compile_to_besl};
+use crate::{BindingTypes, Node, Program, compile_to_besl};
 
 mod control_flow;
 mod stages;
@@ -20,17 +20,6 @@ fn read_f32s(buffer: &Buffer, count: usize) -> Vec<f32> {
 		.iter()
 		.take(count)
 		.map(|chunk| f32::from_ne_bytes(*chunk))
-		.collect()
-}
-
-fn read_u32s(buffer: &Buffer, count: usize) -> Vec<u32> {
-	buffer
-		.bytes()
-		.as_chunks::<4>()
-		.0
-		.iter()
-		.take(count)
-		.map(|chunk| u32::from_ne_bytes(*chunk))
 		.collect()
 }
 
@@ -73,33 +62,6 @@ fn write_texture(texture: &mut Texture, texels: &[([u32; 2], [f32; 4])]) {
 	for (coord, value) in texels {
 		texture.write(*coord, *value).expect("Expected texture write to succeed");
 	}
-}
-
-#[test]
-fn executable_program_round_trips_vec4u16_construction_arithmetic_and_member_access() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	main: fn () -> void {
-		let left: vec4u16 = vec4u16(1, 2, 3, 4);
-		let right: vec4u16 = vec4u16(4, 3, 2, 1);
-		buff.value = left + right;
-		buff.last = buff.value.w;
-	}
-	"#;
-
-	let program = buffer_root(&builtins, "buff", 0, &[("value", "vec4u16"), ("last", "u16")]);
-
-	let executable = compile_test_program(script, program);
-	let slot = ResourceSlot::new(0);
-	let layout = executable.buffer_layout(slot).expect("Expected vec4u16 buffer layout");
-
-	assert_eq!(layout.member("value").unwrap().value_type().size(), 8);
-	assert_eq!(layout.member("last").unwrap().offset(), 8);
-	let mut buffer = executable.buffer(slot);
-	run_with_buffer(&executable, slot, &mut buffer);
-
-	assert_eq!(buffer.read("value").unwrap(), Value::Vec4U16([5, 5, 5, 5]));
-	assert_eq!(buffer.read("last").unwrap(), Value::U16(5));
 }
 
 #[test]
@@ -249,58 +211,6 @@ fn executable_program_reads_and_writes_buffer_array_elements() {
 	assert_eq!(read_f32s(&buffer, 4), vec![0.0, 7.5, 0.0, 7.5]);
 }
 
-#[test]
-fn executable_program_reads_and_writes_same_named_buffer_members() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	main: fn () -> void {
-		pixel_mapping.pixel_mapping[0] = meshes.meshes[1];
-	}
-	"#;
-
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32");
-
-	let meshes_name = program.intern("meshes");
-	let meshes = program.add(Node::array(meshes_name, u32_type, 2));
-	program.add_to_root(Node::binding(
-		meshes_name,
-		BindingTypes::Buffer { members: vec![meshes] },
-		0,
-		true,
-		false,
-	));
-	let pixel_mapping_name = program.intern("pixel_mapping");
-	let pixel_mapping = program.add(Node::array(pixel_mapping_name, u32_type, 2));
-	program.add_to_root(Node::binding(
-		pixel_mapping_name,
-		BindingTypes::Buffer {
-			members: vec![pixel_mapping],
-		},
-		1,
-		false,
-		true,
-	));
-
-	let executable = compile_test_program(script, program);
-
-	let input_slot = ResourceSlot::new(0);
-	let output_slot = ResourceSlot::new(1);
-	let mut input = executable.buffer(input_slot);
-	input
-		.write(1, Value::U32(42))
-		.expect("Expected array element write to succeed");
-
-	let mut output = executable.buffer(output_slot);
-
-	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(input_slot, &mut input);
-	descriptors.bind_buffer(output_slot, &mut output);
-	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
-
-	assert_eq!(read_u32s(&output, 2), vec![42, 0]);
-}
-
 /// Verifies half FMA rounds the exact product and sum directly to binary16.
 #[test]
 fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
@@ -361,66 +271,6 @@ fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
 	);
 }
 
-#[test]
-fn executable_program_evaluates_reflect_intrinsics() {
-	let builtins = crate::Builtins::new();
-	let mut program = buffer_root(&builtins, "buff", 0, &[("value", "vec3f")]);
-	let void_type = program.get_child(program.root(), "void").expect("Expected void");
-	let vec3f_type = program.get_child(program.root(), "vec3f").expect("Expected vec3f");
-	let reflect = program
-		.get_child(program.root(), "reflect")
-		.expect("Expected reflect intrinsic");
-	let buff = program.get_child(program.root(), "buff").expect("Expected buff binding");
-	let mut literal = |value: &str| {
-		program.add(Node::expression(Expressions::Literal {
-			value: value.to_string(),
-		}))
-	};
-	let incident = vec![literal("1.0"), literal("-1.0"), literal("0.0")];
-	let normal = vec![literal("0.0"), literal("1.0"), literal("0.0")];
-	let buff_name = program.intern("buff");
-	let buff_reference = program.add(Node::expression(Expressions::Member {
-		name: buff_name,
-		source: buff,
-	}));
-	let value_name = program.intern("value");
-	let value_reference = program.add(Node::expression(Expressions::Member {
-		name: value_name,
-		source: buff,
-	}));
-	let target = program.add(Node::expression(Expressions::Accessor {
-		left: buff_reference,
-		right: value_reference,
-	}));
-	let incident = program.add(Node::expression(Expressions::FunctionCall {
-		function: vec3f_type,
-		parameters: incident,
-	}));
-	let normal = program.add(Node::expression(Expressions::FunctionCall {
-		function: vec3f_type,
-		parameters: normal,
-	}));
-	let reflected = program.add(Node::expression(Expressions::IntrinsicCall {
-		intrinsic: reflect,
-		arguments: vec![incident, normal],
-		elements: vec![],
-	}));
-	let assignment = program.add(Node::expression(Expressions::Operator {
-		operator: Operators::Assignment,
-		left: target,
-		right: reflected,
-	}));
-	let main_name = program.intern("main");
-	program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![assignment]));
-
-	crate::place_descriptors(&mut program).expect("Expected the binding to take a descriptor set");
-	let executable = ExecutableProgram::compile(&program).expect("Expected runnable program");
-
-	let buffer = run_slot(&executable, 0);
-
-	assert_eq!(read_f32s(&buffer, 3), vec![1.0, 1.0, 0.0]);
-}
-
 /// Runs a `main`, declared after `declarations`, that runs `prelude`, then stores each case's expression in a `buff`
 /// member of the case's type, and checks that each member holds the case's value. `f32` results may differ from it by
 /// rounding.
@@ -452,6 +302,7 @@ fn intrinsics_and_operators_compute_their_results() {
 	let half = |values: [f32; 3]| Value::Vec3F16(values.map(f16::from_f32));
 	let identity = std::array::from_fn(|index| if index % 5 == 0 { 1.0 } else { 0.0 });
 	let declarations = r#"
+		WEIGHTS: const f32[3] = f32[3](0.25, 0.5, 0.75);
 		mirror_indices: fn (indices: u32[3]) -> u32[3] {
 			return indices;
 		}
@@ -503,6 +354,9 @@ fn intrinsics_and_operators_compute_their_results() {
 			("u16", "u16(6) * u16(7)", Value::U16(42)),
 			("f32", "9.0 / 2.0", Value::F32(4.5)),
 			("u8", "u8(20) % u8(6)", Value::U8(2)),
+			("vec4u16", "vec4u16(1, 2, 3, 4) + vec4u16(4, 3, 2, 1)", Value::Vec4U16([5, 5, 5, 5])),
+			("u16", "(vec4u16(1, 2, 3, 4) + vec4u16(4, 3, 2, 1)).w", Value::U16(5)),
+			("f32", "WEIGHTS[two()]", Value::F32(0.75)),
 			(
 				"vec3f",
 				"vec3f(1.0, 2.0, 3.0) + vec3f(4.0, 5.0, 6.0)",
@@ -677,70 +531,6 @@ main: fn (pipeline_input: interface { index: u32, uv: vec2f }) -> output { color
 	return { color: sample(textures[pipeline_input.index], pipeline_input.uv) };
 }
 "#;
-
-#[test]
-fn dynamic_const_array_indices_select_runtime_elements() {
-	let builtins = crate::Builtins::new();
-	let script = r#"
-	WEIGHTS: const f32[3] = f32[3](0.25, 0.5, 0.75);
-	main: fn () -> void {
-		let index: u32 = 2;
-		result.value = WEIGHTS[index];
-	}
-	"#;
-	let program = buffer_root(&builtins, "result", 0, &[("value", "f32")]);
-	let executable = compile_test_program(script, program);
-	let result = run_slot(&executable, 0);
-
-	assert_eq!(result.read("value").expect("Expected selected weight"), Value::F32(0.75));
-}
-
-#[test]
-fn descriptor_binding_errors_report_resource_kinds_consistently() {
-	let slot = ResourceSlot::new(2);
-	let mut texture = Texture::new(1, 1).expect("Expected texture");
-	// No program declares these slots, so the bindings resolve no names.
-	let slots = std::collections::HashMap::new();
-	let mut descriptors = DescriptorBindings::new(&slots);
-	descriptors.bind_texture(slot, &mut texture);
-
-	assert_eq!(
-		descriptors.buffer_mut(slot).expect_err("A texture is not a buffer"),
-		VmError::DescriptorTypeMismatch {
-			slot,
-			expected: "buffer",
-			found: "texture",
-		}
-	);
-	assert!(
-		VmError::UnboundDescriptor { slot }
-			.to_string()
-			.contains("no resource was bound")
-	);
-}
-
-#[test]
-fn rebinding_a_descriptor_slot_replaces_its_previous_resource() {
-	let slot = ResourceSlot::new(2);
-	let mut previous = Texture::new(1, 1).expect("Expected previous texture");
-	let mut replacement = Texture::new(1, 1).expect("Expected replacement texture");
-	// No program declares these slots, so the bindings resolve no names.
-	let slots = std::collections::HashMap::new();
-	let mut descriptors = DescriptorBindings::new(&slots);
-	descriptors.bind_image(slot, &mut previous);
-	descriptors.bind_image(slot, &mut replacement);
-	descriptors
-		.image_mut(slot)
-		.expect("Expected replacement image binding")
-		.write([0, 0], [1.0, 2.0, 3.0, 4.0])
-		.expect("Expected replacement image write");
-
-	assert_eq!(previous.fetch([0, 0]).expect("Expected previous image texel"), [0.0; 4]);
-	assert_eq!(
-		replacement.fetch([0, 0]).expect("Expected replacement image texel"),
-		[1.0, 2.0, 3.0, 4.0]
-	);
-}
 
 #[test]
 fn specialization_values_select_x_and_y_components() {

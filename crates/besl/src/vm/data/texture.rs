@@ -78,10 +78,8 @@ impl Sampler {
 	/// bind to read depth images by normalized position.
 	pub const fn nearest() -> Self {
 		Self {
-			reduction_mode: Reduction::Average,
 			nearest: true,
-			address: Address::Clamp,
-			border: false,
+			..Self::new(Reduction::Average)
 		}
 	}
 
@@ -89,10 +87,8 @@ impl Sampler {
 	/// addressing so a read off the screen finds no surface.
 	pub const fn nearest_border() -> Self {
 		Self {
-			reduction_mode: Reduction::Average,
-			nearest: true,
-			address: Address::Clamp,
 			border: true,
+			..Self::nearest()
 		}
 	}
 
@@ -218,31 +214,29 @@ impl Texture {
 		self.mips.push(mip);
 	}
 
-	pub fn write(&mut self, coord: [u32; 2], value: [f32; 4]) -> Result<(), VmError> {
-		let index = self.texel_index([coord[0], coord[1], 0])?;
-		self.texels[index] = Texel::Float(value);
+	fn write_texel(&mut self, coord: [u32; 3], texel: Texel) -> Result<(), VmError> {
+		let index = self.texel_index(coord)?;
+		self.texels[index] = texel;
 		Ok(())
+	}
+
+	pub fn write(&mut self, coord: [u32; 2], value: [f32; 4]) -> Result<(), VmError> {
+		self.write_texel([coord[0], coord[1], 0], Texel::Float(value))
 	}
 
 	/// Writes one texel in a three-dimensional CPU texture.
 	pub fn write_3d(&mut self, coord: [u32; 3], value: [f32; 4]) -> Result<(), VmError> {
-		let index = self.texel_index(coord)?;
-		self.texels[index] = Texel::Float(value);
-		Ok(())
+		self.write_texel(coord, Texel::Float(value))
 	}
 
 	/// Writes one unsigned integer texel for integer image and atomic tests.
 	pub fn write_u32(&mut self, coord: [u32; 2], value: u32) -> Result<(), VmError> {
-		let index = self.texel_index([coord[0], coord[1], 0])?;
-		self.texels[index] = Texel::U32(value);
-		Ok(())
+		self.write_texel([coord[0], coord[1], 0], Texel::U32(value))
 	}
 
 	/// Writes one unsigned integer texel in a three-dimensional CPU texture, such as a lookup table of bit masks.
 	pub fn write_u32_3d(&mut self, coord: [u32; 3], value: u32) -> Result<(), VmError> {
-		let index = self.texel_index(coord)?;
-		self.texels[index] = Texel::U32(value);
-		Ok(())
+		self.write_texel(coord, Texel::U32(value))
 	}
 
 	/// Fetches one float texel of mip zero without interpolation.
@@ -278,6 +272,14 @@ impl Texture {
 		]))
 	}
 
+	/// Selects mip `level`, clamping to the coarsest mip when `level` exceeds the chain.
+	fn mip(&self, level: usize) -> &Self {
+		match level {
+			0 => self,
+			level => self.mips.get(level - 1).unwrap_or_else(|| self.mips.last().unwrap_or(self)),
+		}
+	}
+
 	/// Reads the texel under `uv` in the mip nearest `lod` of an integer texture, clamping to the coarsest mip.
 	///
 	/// Integer texels aren't filtered, so only the sampler's addressing applies.
@@ -286,15 +288,8 @@ impl Texture {
 			return Ok(Value::Vec4U([0; 4]));
 		}
 		// A nearest mip filter rounds the level, with halves going to the coarser one.
-		let level = if lod.is_finite() {
-			(lod + 0.5).floor().max(0.0) as usize
-		} else {
-			0
-		};
-		let texture = match level {
-			0 => self,
-			level => self.mips.get(level - 1).unwrap_or_else(|| self.mips.last().unwrap_or(self)),
-		};
+		let level = if lod.is_finite() { (lod + 0.5).floor().max(0.0) as usize } else { 0 };
+		let texture = self.mip(level);
 		let texel = [
 			nearest_axis(uv[0], texture.width, sampler.address),
 			nearest_axis(uv[1], texture.height, sampler.address),
@@ -331,10 +326,7 @@ impl Texture {
 	/// sampling. A plain 2D sample reads layer zero at LOD zero.
 	pub(in super::super) fn sample(&self, uv: [f32; 2], layer: u32, lod: f32, sampler: Sampler) -> Result<Value, VmError> {
 		let level = if lod.is_finite() { lod.max(0.0) as usize } else { 0 };
-		let texture = match level {
-			0 => self,
-			level => self.mips.get(level - 1).unwrap_or_else(|| self.mips.last().unwrap_or(self)),
-		};
+		let texture = self.mip(level);
 		if sampler.reads_border(uv) {
 			return Ok(Value::Vec4F([0.0; 4]));
 		}
@@ -368,39 +360,17 @@ impl Texture {
 
 	/// Samples a three-dimensional texture using trilinear interpolation.
 	pub fn sample_3d(&self, uvw: [f32; 3]) -> Result<Value, VmError> {
-		let x = normalized_linear_axis(uvw[0], self.width);
-		let y = normalized_linear_axis(uvw[1], self.height);
-		let z = normalized_linear_axis(uvw[2], self.depth);
-		let low = [x.0, y.0, z.0];
-		let high = [x.1, y.1, z.1];
-		let factor = [x.2, y.2, z.2];
-		let low_plane = lerp_rgba(
-			lerp_rgba(
-				self.fetch_texel([low[0], low[1], low[2]])?,
-				self.fetch_texel([high[0], low[1], low[2]])?,
-				factor[0],
-			),
-			lerp_rgba(
-				self.fetch_texel([low[0], high[1], low[2]])?,
-				self.fetch_texel([high[0], high[1], low[2]])?,
-				factor[0],
-			),
-			factor[1],
-		);
-		let high_plane = lerp_rgba(
-			lerp_rgba(
-				self.fetch_texel([low[0], low[1], high[2]])?,
-				self.fetch_texel([high[0], low[1], high[2]])?,
-				factor[0],
-			),
-			lerp_rgba(
-				self.fetch_texel([low[0], high[1], high[2]])?,
-				self.fetch_texel([high[0], high[1], high[2]])?,
-				factor[0],
-			),
-			factor[1],
-		);
-		Ok(Value::Vec4F(lerp_rgba(low_plane, high_plane, factor[2])))
+		let (x0, x1, fx) = normalized_linear_axis(uvw[0], self.width);
+		let (y0, y1, fy) = normalized_linear_axis(uvw[1], self.height);
+		let (z0, z1, fz) = normalized_linear_axis(uvw[2], self.depth);
+		let plane = |z| -> Result<[f32; 4], VmError> {
+			Ok(lerp_rgba(
+				lerp_rgba(self.fetch_texel([x0, y0, z])?, self.fetch_texel([x1, y0, z])?, fx),
+				lerp_rgba(self.fetch_texel([x0, y1, z])?, self.fetch_texel([x1, y1, z])?, fx),
+				fy,
+			))
+		};
+		Ok(Value::Vec4F(lerp_rgba(plane(z0)?, plane(z1)?, fz)))
 	}
 
 	fn fetch_texel(&self, coord: [u32; 3]) -> Result<[f32; 4], VmError> {

@@ -21,11 +21,9 @@ impl<'a> Compiler<'a> {
 				})?;
 				require_type(expected_type, &return_type)?;
 				let (function, arguments) = self.compile_call_arguments(function, &signature, parameters)?;
-				Ok(self.emit_to(|register| ControlInstruction::Call {
-					register: Some(register),
-					function,
-					arguments,
-				}))
+				let register = self.allocate_register();
+				self.emit_call(Some(register), function, &arguments);
+				Ok(register)
 			}
 			node => Err(VmError::UnsupportedExpression {
 				message: format!("Expected a callable value, but found {}", describe_node(node)),
@@ -114,7 +112,7 @@ impl<'a> Compiler<'a> {
 			}
 		}
 
-		Ok(self.emit_to(|register| ValueInstruction::Construct {
+		Ok(self.emit_cold_to(|register| ColdInstruction::Construct {
 			register,
 			value_type: constructor_type,
 			components,

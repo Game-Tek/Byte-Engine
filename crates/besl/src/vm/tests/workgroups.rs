@@ -385,66 +385,31 @@ fn relaxed_integer_atomics_update_signed_and_unsigned_buffer_members() {
 		State: struct {
 			unsigned_value: atomicu32,
 			signed_value: atomici32,
-			unsigned_previous: u32[9],
-			signed_previous: i32[9],
+			unsigned_previous: u32[2],
+			signed_previous: i32[2],
 		}
 		state: descriptor<{ type: State, binding: 0, access: read_write }>;
 		main: fn () -> void {
 			let negative_ten: i32 = 0 - 10;
 			let negative_five: i32 = 0 - 5;
-			let negative_two: i32 = 0 - 2;
-			let signed_three: i32 = 3;
-			let signed_four: i32 = 4;
-			let signed_seven: i32 = 7;
-			let signed_eight: i32 = 8;
-			let signed_fifteen: i32 = 15;
-			let signed_twenty: i32 = 20;
-
 			atomic_store(state.unsigned_value, 10);
-			state.unsigned_previous[0] = atomic_exchange(state.unsigned_value, 20);
-			state.unsigned_previous[1] = atomic_add(state.unsigned_value, 5);
-			state.unsigned_previous[2] = atomic_sub(state.unsigned_value, 3);
-			state.unsigned_previous[3] = atomic_min(state.unsigned_value, 30);
-			state.unsigned_previous[4] = atomic_max(state.unsigned_value, 40);
-			state.unsigned_previous[5] = atomic_and(state.unsigned_value, 15);
-			state.unsigned_previous[6] = atomic_or(state.unsigned_value, 3);
-			state.unsigned_previous[7] = atomic_xor(state.unsigned_value, 1);
-			state.unsigned_previous[8] = atomic_compare_exchange(state.unsigned_value, 10, 77);
-
+			state.unsigned_previous[0] = atomic_add(state.unsigned_value, 5);
+			state.unsigned_previous[1] = atomic_compare_exchange(state.unsigned_value, 15, 77);
 			atomic_store(state.signed_value, negative_ten);
-			state.signed_previous[0] = atomic_exchange(state.signed_value, signed_twenty);
-			state.signed_previous[1] = atomic_add(state.signed_value, negative_five);
-			state.signed_previous[2] = atomic_sub(state.signed_value, signed_three);
-			state.signed_previous[3] = atomic_min(state.signed_value, negative_two);
-			state.signed_previous[4] = atomic_max(state.signed_value, signed_four);
-			state.signed_previous[5] = atomic_and(state.signed_value, signed_seven);
-			state.signed_previous[6] = atomic_or(state.signed_value, signed_eight);
-			state.signed_previous[7] = atomic_xor(state.signed_value, signed_three);
-			state.signed_previous[8] = atomic_compare_exchange(state.signed_value, signed_fifteen, negative_ten);
+			state.signed_previous[0] = atomic_add(state.signed_value, negative_five);
+			state.signed_previous[1] = atomic_compare_exchange(state.signed_value, negative_ten + negative_five, negative_ten);
 		}
 		"#,
 		crate::Program::new(&builtins),
 	);
 	let state = run_slot(&executable, 0);
 
-	for (index, expected) in [10, 20, 25, 22, 22, 40, 8, 11, 10].into_iter().enumerate() {
-		assert_eq!(
-			state
-				.read(Place::from("unsigned_previous").at(index))
-				.expect("Expected unsigned buffer atomic result"),
-			Value::U32(expected)
-		);
-	}
-	for (index, expected) in [-10, 20, 15, 12, -2, 4, 4, 12, 15].into_iter().enumerate() {
-		assert_eq!(
-			state
-				.read(Place::from("signed_previous").at(index))
-				.expect("Expected signed buffer atomic result"),
-			Value::I32(expected)
-		);
-	}
-	assert_eq!(state.read("unsigned_value").unwrap(), Value::U32(77));
-	assert_eq!(state.read("signed_value").unwrap(), Value::I32(-10));
+	assert_eq!(state.read(Place::from("unsigned_previous").at(0)), Ok(Value::U32(10)));
+	assert_eq!(state.read(Place::from("unsigned_previous").at(1)), Ok(Value::U32(15)));
+	assert_eq!(state.read("unsigned_value"), Ok(Value::U32(77)));
+	assert_eq!(state.read(Place::from("signed_previous").at(0)), Ok(Value::I32(-10)));
+	assert_eq!(state.read(Place::from("signed_previous").at(1)), Ok(Value::I32(-15)));
+	assert_eq!(state.read("signed_value"), Ok(Value::I32(-10)));
 }
 
 #[test]

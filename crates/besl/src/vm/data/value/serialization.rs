@@ -1,72 +1,24 @@
 use super::*;
 
 pub(crate) fn parse_literal(value: &str, value_type: &ValueType) -> Result<Value, VmError> {
-	let parsed = match value_type {
-		ValueType::Bool => match value {
-			"true" => Value::Bool(true),
-			"false" => Value::Bool(false),
-			_ => {
-				return Err(VmError::InvalidLiteral {
-					value: value.to_string(),
-					value_type: value_type.name().to_string(),
-				});
-			}
-		},
-		ValueType::U8 => value.parse::<u8>().map(Value::U8).map_err(|_| VmError::InvalidLiteral {
-			value: value.to_string(),
-			value_type: value_type.name().to_string(),
-		})?,
-		ValueType::U16 => value.parse::<u16>().map(Value::U16).map_err(|_| VmError::InvalidLiteral {
-			value: value.to_string(),
-			value_type: value_type.name().to_string(),
-		})?,
-		ValueType::U32 => value.parse::<u32>().map(Value::U32).map_err(|_| VmError::InvalidLiteral {
-			value: value.to_string(),
-			value_type: value_type.name().to_string(),
-		})?,
-		ValueType::I32 => value.parse::<i32>().map(Value::I32).map_err(|_| VmError::InvalidLiteral {
-			value: value.to_string(),
-			value_type: value_type.name().to_string(),
-		})?,
-		ValueType::F16 => value
-			.parse::<f32>()
-			.map(|value| Value::F16(f16::from_f32(value)))
-			.map_err(|_| VmError::InvalidLiteral {
-				value: value.to_string(),
-				value_type: value_type.name().to_string(),
-			})?,
-		ValueType::Vec2U16 | ValueType::Vec4U16 | ValueType::Vec2I | ValueType::Vec2U | ValueType::Vec3U | ValueType::Vec4U => {
-			return Err(VmError::InvalidLiteral {
-				value: value.to_string(),
-				value_type: value_type.name().to_string(),
-			});
-		}
-		ValueType::F32 => value.parse::<f32>().map(Value::F32).map_err(|_| VmError::InvalidLiteral {
-			value: value.to_string(),
-			value_type: value_type.name().to_string(),
-		})?,
-		ValueType::Vec2F16
-		| ValueType::Vec3F16
-		| ValueType::Vec4F16
-		| ValueType::Vec2F
-		| ValueType::Vec3F
-		| ValueType::Vec4F
-		| ValueType::Mat4F
-		| ValueType::Mat4x3F
-		| ValueType::Texture2D
-		| ValueType::Texture3D
-		| ValueType::TextureCube
-		| ValueType::TextureCubeArray
-		| ValueType::ArrayTexture2D
-		| ValueType::Struct { .. } => {
-			return Err(VmError::InvalidLiteral {
-				value: value.to_string(),
-				value_type: value_type.name().to_string(),
-			});
-		}
+	let invalid = || VmError::InvalidLiteral {
+		value: value.to_string(),
+		value_type: value_type.name().to_string(),
 	};
-
-	Ok(parsed)
+	match value_type {
+		ValueType::Bool => match value {
+			"true" => Ok(Value::Bool(true)),
+			"false" => Ok(Value::Bool(false)),
+			_ => Err(invalid()),
+		},
+		ValueType::U8 => value.parse().map(Value::U8).map_err(|_| invalid()),
+		ValueType::U16 => value.parse().map(Value::U16).map_err(|_| invalid()),
+		ValueType::U32 => value.parse().map(Value::U32).map_err(|_| invalid()),
+		ValueType::I32 => value.parse().map(Value::I32).map_err(|_| invalid()),
+		ValueType::F16 => value.parse::<f32>().map(|v| Value::F16(f16::from_f32(v))).map_err(|_| invalid()),
+		ValueType::F32 => value.parse().map(Value::F32).map_err(|_| invalid()),
+		_ => Err(invalid()),
+	}
 }
 
 /// Constructs a `value_type` from `components` into `slot`. A struct takes the components' buffer in exchange for the
@@ -95,7 +47,7 @@ pub(crate) fn construct_into(
 	Ok(())
 }
 
-pub(in super::super) fn construct_value(value_type: &ValueType, components: &[Value]) -> Result<Value, VmError> {
+pub(crate) fn construct_value(value_type: &ValueType, components: &[Value]) -> Result<Value, VmError> {
 	match value_type {
 		ValueType::Vec2U16 => Ok(Value::Vec2U16(extract_u16_components::<2>(components)?)),
 		ValueType::Vec4U16 => Ok(Value::Vec4U16(extract_u16_components::<4>(components)?)),

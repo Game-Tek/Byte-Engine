@@ -685,6 +685,21 @@ struct HotReloadState {
 	listeners: Vec<flume::Sender<crate::resource::ResourceUpdate>>,
 }
 
+/// Marks `root` as checked and returns whether a check has to start, or, when one already runs, marks it to run again
+/// once it finishes instead of running two at once.
+#[cfg(debug_assertions)]
+fn begin_reload(reloads: &mut HashMap<String, RootReload>, root: &str) -> bool {
+	if let Some(reload) = reloads.get_mut(root) {
+		*reload = RootReload::Rerun;
+
+		false
+	} else {
+		reloads.insert(root.to_owned(), RootReload::Running);
+
+		true
+	}
+}
+
 /// The `RootReload` enum is the phase of one root's hot-reload rebake.
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -784,24 +799,31 @@ impl<'s> AssetWorkers<'s> {
 			hot_reload
 				.tracked
 				.keys()
-				.filter(|root| {
-					// A root already being checked is checked again once it finishes instead of twice at once.
-					if let Some(reload) = hot_reload.reloads.get_mut(*root) {
-						*reload = RootReload::Rerun;
-
-						false
-					} else {
-						hot_reload.reloads.insert((*root).clone(), RootReload::Running);
-
-						true
-					}
-				})
+				.filter(|root| begin_reload(&mut hot_reload.reloads, root))
 				.cloned()
 				.collect::<Vec<_>>()
 		};
 
 		for root in roots {
 			self.dispatch_reload(root);
+		}
+	}
+
+	/// Makes the tracked root `id` current in the background, and publishes it once its stored record is newer than the
+	/// one last published.
+	///
+	/// A request that answered with the stored record calls it, so the requester learns of the fresh bake through its
+	/// [`crate::resource::ResourceUpdateListener`].
+	#[cfg(debug_assertions)]
+	pub(crate) fn refresh(&self, id: &str) {
+		// The check stands in for the root request that would have waited for it, so it starts from fresh checks as that
+		// request would.
+		if !self.manager.verify_once {
+			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
+		}
+
+		if begin_reload(&mut self.manager.hot_reload.lock().reloads, id) {
+			self.dispatch_reload(id.to_owned());
 		}
 	}
 

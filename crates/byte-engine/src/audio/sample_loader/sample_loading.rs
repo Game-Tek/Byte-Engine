@@ -279,7 +279,6 @@ pub(crate) struct AudioSampleLoader {
 	/// The expanded graph of each spawned asset ID. Keeping it keeps its
 	/// selector state, so every spawn of the ID advances the same selectors.
 	graphs: HashMap<String, AudioGraph>,
-	#[cfg(debug_assertions)]
 	resource_updates: resource_management::resource::resource_manager::ResourceUpdateListener,
 }
 
@@ -301,7 +300,6 @@ impl AudioSampleLoader {
 		(
 			AudioSampleLoaderClient::new(commands.to_sync(), completions.to_sync(), Arc::clone(&releases)),
 			Self {
-				#[cfg(debug_assertions)]
 				resource_updates: resource_manager.resource_updates(),
 				resident_keys: HashMap::new(),
 				graphs: HashMap::new(),
@@ -338,7 +336,6 @@ impl AudioSampleLoader {
 		} = request;
 
 		// Rebaked assets must resolve again so their new payload hash is seen.
-		#[cfg(debug_assertions)]
 		while let Some(update) = self.resource_updates.read() {
 			self.resident_keys.remove(update.id());
 			// An expanded graph holds copies of the graphs it nests, so any rebake may have changed it.

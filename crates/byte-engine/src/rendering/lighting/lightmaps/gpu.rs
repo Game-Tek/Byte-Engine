@@ -174,7 +174,8 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 		runtime.spawn(lane.run()).detach();
 	}
 	for server in servers {
-		runtime.spawn(server.run(shader_resources.clone())).detach();
+		// Nothing recompiles a baked lightmap's pipelines, so each compilation waits for current shaders.
+		runtime.spawn(server.run(shader_resources.clone(), None)).detach();
 	}
 
 	runtime.block_on(async move {

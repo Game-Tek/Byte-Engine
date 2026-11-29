@@ -250,7 +250,6 @@ impl PipelineManagerClient {
 	///
 	/// A pipeline resource inherits its shaders' sources, so a shader edit updates the pipeline root without naming
 	/// the shader. Clear every prepared shader so the rebuilt pipelines read the new bytes.
-	#[cfg(debug_assertions)]
 	pub(crate) fn resource_updated(&self, id: &str) {
 		self.shared.shaders.lock().clear();
 		let requests = {
@@ -323,7 +322,6 @@ impl PipelineManagerClient {
 					state: PipelineState::Pending,
 					requested_revision: 0,
 					published_revision: 0,
-					#[cfg(debug_assertions)]
 					kind: kind.clone(),
 					compute: None,
 					tile: None,
@@ -362,18 +360,27 @@ pub struct PipelineManagerServer {
 
 impl PipelineManagerServer {
 	/// Compiles requests with shaders and pipelines read from `resources` until every client sender is dropped.
-	pub async fn run(mut self, resources: crate::core::EntityHandle<resource_management::ResourceManager>) {
+	///
+	/// Pass `refreshes` when something recompiles the pipelines whose resources a rebake replaces, such as the proof
+	/// [`crate::rendering::renderer::Renderer::set_resource_manager`] returns. The server then compiles from stored
+	/// pipelines and shaders while their fresh bakes run. Without it, each compilation waits for current resources.
+	pub async fn run(
+		mut self,
+		resources: crate::core::EntityHandle<resource_management::ResourceManager>,
+		refreshes: Option<resource_management::resource::Refreshes>,
+	) {
+		let resources = resources.requests(refreshes);
 		while let Ok(PipelineRequest { key, revision, kind }) = self.requests.recv().await {
 			let result = match kind {
 				PipelineRequestKind::Resource { id, fragment, target } => {
-					self.compile_resource_pipeline(&resources, &id, fragment.as_deref(), target)
+					self.compile_resource_pipeline(resources, &id, fragment.as_deref(), target)
 						.await
 				}
 				PipelineRequestKind::SpecializedCompute(request) => {
-					self.compile_specialized_compute_pipeline(&resources, request).await
+					self.compile_specialized_compute_pipeline(resources, request).await
 				}
-				PipelineRequestKind::RayTracing(request) => self.compile_ray_tracing_pipeline(&resources, request).await,
-				PipelineRequestKind::Tile(request) => self.compile_tile_pipeline(&resources, request).await,
+				PipelineRequestKind::RayTracing(request) => self.compile_ray_tracing_pipeline(resources, request).await,
+				PipelineRequestKind::Tile(request) => self.compile_tile_pipeline(resources, request).await,
 			};
 			if self.completions.send(PipelineCompletion { key, revision, result }).is_err() {
 				break;
@@ -386,7 +393,7 @@ impl PipelineManagerServer {
 	/// first attachment when it is given.
 	async fn compile_resource_pipeline(
 		&mut self,
-		resources: &resource_management::ResourceManager,
+		resources: resource_management::resource::Requests<'_>,
 		id: &str,
 		fragment: Option<&str>,
 		target: Option<ghi::Formats>,
@@ -493,7 +500,7 @@ impl PipelineManagerServer {
 	/// Creates a specialized detached compute pipeline from its shader and constants.
 	async fn compile_specialized_compute_pipeline(
 		&mut self,
-		resources: &resource_management::ResourceManager,
+		resources: resource_management::resource::Requests<'_>,
 		request: SpecializedComputePipelineRequest,
 	) -> Result<(DetachedPipeline, Arc<[SetLayout]>), String> {
 		let SpecializedComputePipelineRequest {
@@ -514,7 +521,7 @@ impl PipelineManagerServer {
 	/// Creates a detached ray tracing pipeline from its ray generation shader and the closest hit of each hit group.
 	async fn compile_ray_tracing_pipeline(
 		&mut self,
-		resources: &resource_management::ResourceManager,
+		resources: resource_management::resource::Requests<'_>,
 		request: RayTracingPipelineRequest,
 	) -> Result<(DetachedPipeline, Arc<[SetLayout]>), String> {
 		use ghi::Device as _;
@@ -578,7 +585,7 @@ impl PipelineManagerServer {
 	/// formats, or the compute shader that stands in for it.
 	async fn compile_tile_pipeline(
 		&mut self,
-		resources: &resource_management::ResourceManager,
+		resources: resource_management::resource::Requests<'_>,
 		request: TilePipelineRequest,
 	) -> Result<(DetachedPipeline, Arc<[SetLayout]>), String> {
 		use ghi::Device as _;
@@ -799,7 +806,7 @@ type ShaderPreparation = announcement::Announcement<Result<Arc<PreparedShader>, 
 /// requests reuse it, failures included. Development rebakes clear the cache.
 async fn shared_shader(
 	shared: &PipelineManagerShared,
-	resources: &resource_management::ResourceManager,
+	resources: resource_management::resource::Requests<'_>,
 	id: &str,
 ) -> Result<Arc<PreparedShader>, String> {
 	let role = {
@@ -880,7 +887,7 @@ fn shader_artifact_source<'a>(
 }
 
 /// Loads one shader resource without borrowing mutable GHI factory state.
-async fn prepare_shader(resources: &resource_management::ResourceManager, id: &str) -> Result<PreparedShader, String> {
+async fn prepare_shader(resources: resource_management::resource::Requests<'_>, id: &str) -> Result<PreparedShader, String> {
 	let mut shader: resource_management::Reference<resource_management::resources::shading::material::Shader> = resources
 		.request(id)
 		.await
@@ -901,9 +908,12 @@ async fn prepare_shader(resources: &resource_management::ResourceManager, id: &s
 	})?;
 	// Validate persisted source metadata before mutable GHI adoption begins.
 	let _ = shader_artifact_source(&artifact, workgroup, backing.as_slice(), hash, &[])?;
-	// Other platforms specialize when they create pipelines, so only DXIL shaders read variants.
+	// Other platforms specialize when they create pipelines, so only DXIL shaders read variants. No pipeline recompiles
+	// when the shared variant list changes, so it waits for its bake instead of answering with the stored one.
 	let variants = match artifact {
-		resource_management::resources::shading::material::ShaderArtifact::Dxil => dxil_variants(resources, id).await?,
+		resource_management::resources::shading::material::ShaderArtifact::Dxil => {
+			dxil_variants(resources.manager(), id).await?
+		}
 		_ => None,
 	};
 	Ok(PreparedShader {
@@ -1114,7 +1124,6 @@ mod tests {
 
 	/// An update rebuilds the pipeline it names under the same reference with a new revision, and every specialized
 	/// pipeline that reads the shader it names, and nothing else.
-	#[cfg(debug_assertions)]
 	#[test]
 	fn resource_updates_rebuild_every_pipeline_that_reads_them() {
 		let (client, requests) = client();
@@ -1265,8 +1274,7 @@ struct PipelineEntry {
 	state: PipelineState,
 	requested_revision: u64,
 	published_revision: u64,
-	/// What the pipeline was built from, so debug builds can rebuild it when one of its shader resources changes.
-	#[cfg(debug_assertions)]
+	/// What the pipeline was built from, so it is rebuilt when a rebake replaces one of its shader resources.
 	kind: PipelineRequestKind,
 	/// The dispatch contract of the latest compute pipeline; `None` until one publishes or for raster pipelines.
 	compute: Option<ComputePipeline>,
@@ -1298,7 +1306,6 @@ enum PipelineRequestKind {
 
 impl PipelineRequestKind {
 	/// Returns whether a replaced root resource supplies this request's compilation inputs.
-	#[cfg(debug_assertions)]
 	fn depends_on(&self, id: &str) -> bool {
 		match self {
 			Self::Resource {

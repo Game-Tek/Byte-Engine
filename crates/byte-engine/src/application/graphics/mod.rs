@@ -454,7 +454,7 @@ impl GraphicsApplication {
 		#[cfg(not(debug_assertions))]
 		let resource_manager = EntityHandle::from(ResourceManager::new(resource_storage));
 
-		renderer.set_resource_manager(&resource_manager);
+		let refreshes = renderer.set_resource_manager(&resource_manager);
 		// The inspector lists stored resources, and it was created before the store finished opening.
 		services.inspector.set_resource_manager(resource_manager.clone());
 		// Every server compiles from the first request on, so no setup function has to start them.
@@ -469,7 +469,7 @@ impl GraphicsApplication {
 				let runtime = defaults::build_single_threaded_async_runtime();
 
 				runtime.enter(|| {
-					runtime.spawn(server.run(resources)).detach();
+					runtime.spawn(server.run(resources, Some(refreshes))).detach();
 					defaults::drive_runtime(&runtime, || matches!(events.read(), Some(Events::Close)));
 				});
 			}));

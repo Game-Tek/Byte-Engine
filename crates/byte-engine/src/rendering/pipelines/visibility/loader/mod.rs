@@ -33,7 +33,7 @@ use resource_management::resources::{
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use utils::Extent;
-use utils::hash::HashMap;
+use utils::hash::{HashMap, HashSet};
 
 use super::materials::features::{COVERAGE_SHADERS, DISPLACEMENT_SHADER, MaterialEvaluationMode, UberVariant};
 use super::geometry::{
@@ -443,6 +443,9 @@ pub(crate) enum VisibilityLoaderEvent {
 /// The `VisibilityLoader` struct owns all resource loading and GPU placement for the visibility pipeline.
 pub(crate) struct VisibilityLoader {
 	resource_manager: EntityHandle<ResourceManager>,
+	/// Proof that the client loads again each material whose variant a rebake replaces, so material variants load
+	/// from the store without waiting for their fresh bakes.
+	material_refreshes: resource_management::resource::Refreshes,
 	/// Requests each material's specialized material-evaluation pipeline.
 	pipeline_manager: PipelineManagerClient,
 	geometry: Mutex<GeometryBuffers>,
@@ -492,8 +495,10 @@ pub(crate) struct VisibilityLoaderClient {
 	/// The latest displacement shader, until its pipeline compiles.
 	displacement_shader: Option<UberShaderPublication>,
 	/// Reports rebaked material variants, so their materials load again.
-	#[cfg(debug_assertions)]
 	resource_updates: resource_management::resource::ResourceUpdateListener,
+	/// Variants a rebake replaced while their materials were still loading, so each loads again once it is resident.
+	/// A material loads from the stored variant, which may be the one the rebake replaces.
+	rebaked_while_loading: HashSet<String>,
 	/// Samples environment maps across their prefiltered roughness levels, and the one-level fallback environment.
 	pub(super) environment_sampler: ghi::SamplerHandle,
 }
@@ -770,7 +775,6 @@ impl VisibilityLoaderClient {
 		let frame_index = frame.key().frame_index();
 		self.retired_ranges.give_back_completed(frame_index, &self.geometry_ranges);
 		self.next_frame = frame_index + 1;
-		#[cfg(debug_assertions)]
 		self.reload_rebaked_materials();
 
 		while let Some(event) = self.client.poll() {
@@ -802,6 +806,9 @@ impl VisibilityLoaderClient {
 							)),
 							MaterialEvaluator::Pipeline(_) => None,
 						};
+						if self.rebaked_while_loading.remove(&material.id) {
+							self.client.reload(VisibilityLoadRequest::Material(material.id.clone()));
+						}
 						self.materials.insert(
 							material.index,
 							MaterialPublication {
@@ -986,8 +993,8 @@ impl VisibilityLoaderClient {
 	/// Loads every resident material whose variant was rebaked again.
 	///
 	/// The reloaded material replaces the resident one once its pipeline is ready, so its textures, alpha mode,
-	/// coverage, and pipeline all follow the new variant.
-	#[cfg(debug_assertions)]
+	/// coverage, and pipeline all follow the new variant. A material that is still loading may be loading the replaced
+	/// variant, so it loads again once it is resident.
 	fn reload_rebaked_materials(&mut self) {
 		while let Some(update) = self.resource_updates.read() {
 			if update.class() != "Variant" {
@@ -999,6 +1006,8 @@ impl VisibilityLoaderClient {
 				.any(|publication| publication.material.id == update.id())
 			{
 				self.client.reload(VisibilityLoadRequest::Material(update.id().to_string()));
+			} else {
+				self.rebaked_while_loading.insert(update.id().to_string());
 			}
 		}
 	}
@@ -1019,10 +1028,10 @@ pub(crate) fn spawn(
 ) -> (VisibilityLoaderClient, Vec<LoaderLane<VisibilityLoader>>) {
 	use ghi::context::ContextCreate as _;
 
-	#[cfg(debug_assertions)]
 	let resource_updates = resource_manager.resource_updates();
 	let visibility_loader = VisibilityLoader {
 		resource_manager,
+		material_refreshes: resource_updates.refreshes(),
 		pipeline_manager: pipeline_manager.clone(),
 		geometry: Mutex::new(GeometryBuffers::import(geometry, render, loader)),
 		flat_triangles: geometry.flat_triangle_indices.is_some(),
@@ -1056,8 +1065,8 @@ pub(crate) fn spawn(
 			uber_shaders: [None, None, None, None],
 			coverage_shaders: None,
 			displacement_shader: None,
-			#[cfg(debug_assertions)]
 			resource_updates,
+			rebaked_while_loading: HashSet::default(),
 			environment_sampler: render.build_sampler(material_sampler().max_lod((IBL_SPECULAR_LEVEL_COUNT - 1) as f32)),
 		},
 		lanes,
@@ -1266,7 +1275,12 @@ impl VisibilityLoader {
 
 	/// Loads and validates one material and requests its textures, which load while the material finishes.
 	async fn load_material(&self, id: String, lane: &LoaderLane<Self>) -> Result<VisibilityResident, LoadError> {
-		let mut reference: Reference<ResourceVariant> = self.resource_manager.request(&id).await.map_err(|_| {
+		let mut reference: Reference<ResourceVariant> = self
+			.resource_manager
+			.requests(Some(self.material_refreshes))
+			.request(&id)
+			.await
+			.map_err(|_| {
 			LoadError(format!(
 				"Visibility material variant request failed for {id}. The most likely cause is that the resource id is missing or the asset database is not loaded."
 			))

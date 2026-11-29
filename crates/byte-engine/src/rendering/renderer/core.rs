@@ -423,7 +423,6 @@ pub struct Renderer {
 	scenes: SmallVec<[SceneLighting; 4]>,
 
 	render_targets: RenderTargets,
-	#[cfg(debug_assertions)]
 	resource_updates: Option<resource_management::resource::ResourceUpdateListener>,
 
 	/// Every sink's post-scene nodes, in the order each sink records them. A node's index is its [`PassNodeId`].
@@ -650,7 +649,6 @@ impl Renderer {
 			scenes: smallvec::smallvec![SceneLighting::default()],
 
 			render_targets: RenderTargets::new(),
-			#[cfg(debug_assertions)]
 			resource_updates: None,
 
 			pass_nodes: SmallVec::with_capacity(64),
@@ -748,12 +746,18 @@ impl Renderer {
 	/// also listens for replaced resources and recompiles the pipelines built from them. Call it in any order relative
 	/// to adding pipeline managers and render passes. `crate::application::graphics::GraphicsApplication::new` calls
 	/// it for you.
-	pub fn set_resource_manager(&mut self, resource_manager: &EntityHandle<ResourceManager>) {
+	///
+	/// Returns the proof that the renderer recompiles pipelines whose resources a rebake replaces. Pass it to each
+	/// [`PipelineManagerServer::run`], so the servers compile from stored resources while fresh ones bake.
+	pub fn set_resource_manager(
+		&mut self,
+		resource_manager: &EntityHandle<ResourceManager>,
+	) -> resource_management::resource::Refreshes {
 		self.resource_manager = Some(resource_manager.clone());
-		#[cfg(debug_assertions)]
-		{
-			self.resource_updates = Some(resource_manager.resource_updates());
-		}
+		let resource_updates = resource_manager.resource_updates();
+		let refreshes = resource_updates.refreshes();
+		self.resource_updates = Some(resource_updates);
+		refreshes
 	}
 
 	/// Registers a scene pipeline manager with the renderer.
@@ -1022,7 +1026,6 @@ impl Renderer {
 			let _span = debug_span!("Renderer::queue_execute").entered();
 			queue.execute(Some(frame), &[], self.render_finished_synchronizer, |execution| {
 				completed_frame = execution.completed_frame();
-				#[cfg(debug_assertions)]
 				if let Some(resource_updates) = &self.resource_updates {
 					while let Some(update) = resource_updates.read() {
 						self.pipeline_compilation_client.resource_updated(update.id());

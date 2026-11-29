@@ -23,8 +23,7 @@ pub use gpu_payload::{GpuPayloadBlock, GpuPayloadBlocks};
 pub use reader::read_target::{ReadTargets, ReadTargetsMut};
 pub use reader::{ResourceGpuBacking, ResourceReaderBacking};
 pub use resource_id::ResourceId;
-#[cfg(debug_assertions)]
-pub use resource_manager::{ResourceUpdate, ResourceUpdateListener};
+pub use resource_manager::{Refreshes, Requests, ResourceUpdate, ResourceUpdateListener};
 pub use storage_backend::redb::{
 	PackedFragmentation, PayloadFile, ReDBStorageBackend, ResourceGpuCompressionPolicy, ResourceStorageMode,
 	ResourceStoreOpenError, StorageUsage,

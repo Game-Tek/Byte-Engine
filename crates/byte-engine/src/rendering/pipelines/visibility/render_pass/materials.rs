@@ -2,9 +2,9 @@
 //! slot's pixels, or its 8 x 8 tiles and the pixels of its other tiles, shade.
 //!
 //! Materials that compile to the same evaluation pipeline share one slot, so they share one list and one dispatch.
-//! See [`MaterialEvaluation`]. The pipelines and pipeline-tiles modes run the same passes and shaders, which the bake
-//! compiles for one kind of list entry through the tile lists constant; see
-//! [`VisibilityFeatures::tile_list_constants`](super::super::VisibilityFeatures::tile_list_constants). In the uber
+//! See [`MaterialEvaluation`]. The pipelines and pipeline-tiles modes run the same passes and shaders, which compile
+//! for one kind of list through the project's tile threshold; see
+//! [`VisibilityFeatures::tile_threshold`](super::super::VisibilityFeatures::tile_threshold). In the uber
 //! material evaluation mode, each phase's uber shader shades the whole screen in tiles instead, and none of the
 //! prepasses run.
 

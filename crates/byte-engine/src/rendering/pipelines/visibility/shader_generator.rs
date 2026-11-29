@@ -35,8 +35,8 @@ use super::features::{COVERAGE_SHADERS, DISPLACEMENT_SHADER, MaterialEvaluationM
 use super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
 	LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES,
-	MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES, MIN_LOCAL_SHADOW_MAP_RESOLUTION, TRANSPARENT_SPECIALIZATION_ID,
-	material_variable_specialization_id,
+	MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES, MIN_LOCAL_SHADOW_MAP_RESOLUTION, TILE_THRESHOLD_SPECIALIZATION_ID,
+	TRANSPARENT_SPECIALIZATION_ID, material_variable_specialization_id,
 };
 use crate::application::parameters::Parameters;
 use crate::rendering::common_shader_generator::common_shader_module;
@@ -485,20 +485,40 @@ impl AssembledShader {
 	}
 }
 
-/// Returns the specialization constants of a material variant's evaluation shader, then of its closest-hit shader:
-/// the phase, at [`TRANSPARENT_SPECIALIZATION_ID`], for evaluation only, and each static value, at the ID of its
-/// variable, for both.
+/// Returns the specialization constants of a material variant's evaluation shader: the phase, at
+/// [`TRANSPARENT_SPECIALIZATION_ID`], the project's [`VisibilityFeatures::tile_threshold`], at
+/// [`TILE_THRESHOLD_SPECIALIZATION_ID`], and the [`hit_specializations`].
+///
+/// The loader specializes evaluation pipelines with these constants, and a DX12 bake compiles a variant for each set
+/// through [`ProgramGenerator::specializations`], so both read them here.
+pub(crate) fn evaluation_specializations(
+	alpha_mode: AlphaMode,
+	tile_threshold: u32,
+	variable_values: &[Option<&[f32]>],
+) -> Vec<SpecializationConstant> {
+	[
+		SpecializationConstant {
+			id: TRANSPARENT_SPECIALIZATION_ID,
+			value: SpecializationValue::Bool(matches!(alpha_mode, AlphaMode::Blend)),
+		},
+		SpecializationConstant {
+			id: TILE_THRESHOLD_SPECIALIZATION_ID,
+			value: SpecializationValue::U32(tile_threshold),
+		},
+	]
+	.into_iter()
+	.chain(hit_specializations(variable_values))
+	.collect()
+}
+
+/// Returns the specialization constants of a material variant's closest-hit shader: each static value, at the ID of
+/// its variable. Evaluation shaders take them too; see [`evaluation_specializations`].
 ///
 /// `variable_values` holds each variable's components when the value is static, or `None` for a dynamic value or an
 /// image, as [`resource_management::resources::material::Variant::variable_values`] gives them. Images bind through
-/// texture slots and dynamic values through the parameter buffer, so neither splits pipelines. The loader specializes
-/// pipelines with these constants, and a DX12 bake compiles a variant for each set through
-/// [`ProgramGenerator::specializations`], so both read them here.
-pub(crate) fn material_specializations(
-	alpha_mode: AlphaMode,
-	variable_values: &[Option<&[f32]>],
-) -> [(ShaderTypes, Vec<SpecializationConstant>); 2] {
-	let variables = (0u32..)
+/// texture slots and dynamic values through the parameter buffer, so neither splits pipelines.
+pub(crate) fn hit_specializations(variable_values: &[Option<&[f32]>]) -> Vec<SpecializationConstant> {
+	(0u32..)
 		.zip(variable_values)
 		.filter_map(|(index, value)| {
 			Some(SpecializationConstant {
@@ -506,18 +526,7 @@ pub(crate) fn material_specializations(
 				value: SpecializationValue::from_components((*value)?)?,
 			})
 		})
-		.collect::<Vec<_>>();
-	let transparent = SpecializationConstant {
-		id: TRANSPARENT_SPECIALIZATION_ID,
-		value: SpecializationValue::Bool(matches!(alpha_mode, AlphaMode::Blend)),
-	};
-	[
-		(
-			ShaderTypes::Compute,
-			std::iter::once(transparent).chain(variables.iter().copied()).collect(),
-		),
-		(ShaderTypes::ClosestHit, variables),
-	]
+		.collect()
 }
 
 /// Returns the uber shader arm key of a material: the hash of its program's `identity`, the components of its static
@@ -657,10 +666,12 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 
 		// The suffix branches on `transparent`; each phase's pipeline compiles only its own path. Static value parameters
 		// are specialization constants, dynamic ones are read from `material_parameters`, and texture parameters reach
-		// the program as slots of `material.textures`. The list source branches on the project's tile list constants,
-		// which fold to one mode's path.
-		let mut declarations = vec![Node::specialization("transparent", "bool", TRANSPARENT_SPECIALIZATION_ID)];
-		declarations.extend(self.features.tile_list_constants());
+		// the program as slots of `material.textures`. The list source branches on the project's tile threshold, which
+		// folds to one kind of list's path.
+		let mut declarations = vec![
+			Node::specialization("transparent", "bool", TRANSPARENT_SPECIALIZATION_ID),
+			Node::specialization("tile_threshold", "u32", TILE_THRESHOLD_SPECIALIZATION_ID),
+		];
 		declarations.extend(static_parameter_specializations(parameters));
 		root.add(declarations);
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
@@ -675,14 +686,20 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		self.features.assembled_resources().contains(&id)
 	}
 
-	/// Returns [`material_specializations`]: the transparent phase and the static values for material evaluation, and
-	/// the static values for the closest-hit shader.
+	/// Returns the [`evaluation_specializations`] for material evaluation, and the [`hit_specializations`] for the
+	/// closest-hit shader.
 	fn specializations(
 		&self,
 		alpha_mode: AlphaMode,
 		variable_values: &[Option<&[f32]>],
 	) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
-		material_specializations(alpha_mode, variable_values).into()
+		vec![
+			(
+				ShaderTypes::Compute,
+				evaluation_specializations(alpha_mode, self.features.tile_threshold(), variable_values),
+			),
+			(ShaderTypes::ClosestHit, hit_specializations(variable_values)),
+		]
 	}
 
 	/// Asks the transparent uber shaders for blended variants and the coverage shaders for masked ones. The opaque uber

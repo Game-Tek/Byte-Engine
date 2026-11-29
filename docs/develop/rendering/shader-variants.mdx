@@ -103,6 +103,13 @@ pipeline: each distinct shader and specialization values is one hit group, which
 every material that requests the pair shares. See
 [Surfel GI](/docs/develop/rendering/visibility/surfel-gi#hit-groups-keep-their-numbers).
 
+A project-wide value can be a specialization constant too, when it picks
+between shapes of one shader. Material evaluation reads the project's tile
+threshold as `tile_threshold`, at `TILE_THRESHOLD_SPECIALIZATION_ID`, which
+picks how a thread finds its pixel in its slot's list; see
+[The material lists](/docs/develop/rendering/visibility/material-evaluation#the-material-lists).
+Every material takes the same value, so it splits no dispatch.
+
 Keep these rules:
 
 - **Reserve every id in one place.** A scalar uses its id, and vector component
@@ -136,8 +143,9 @@ The path works in four steps:
 
 1. `ProgramGenerator::specializations` lists the constants a material variant
    gives each shader stage. `VisibilityShaderGenerator` answers with
-   `material_specializations`: the phase and the static values for material
-   evaluation, and the static values for the closest-hit shader.
+   `evaluation_specializations`, the phase, the tile threshold, and the static
+   values, for material evaluation, and `hit_specializations`, the static
+   values, for the closest-hit shader.
 2. On Windows only, `shader_variants_resources` names the assembled resource
    `byte_engine/shader-variants.variants`, which a full bake bakes after every
    material. Its bake reads every `Variant` in the store, gathers the distinct
@@ -154,10 +162,11 @@ The path works in four steps:
 
 Keep these rules:
 
-- **Compute the constants in one function.** The loader specializes pipelines
-  with `material_specializations`, and the bake compiles variants from the
-  same function through the generator, so the two maps are equal by
-  construction. A constant the loader adds anywhere else has no DXIL variant.
+- **Compute the constants in one function for each stage.** The loader
+  specializes pipelines with `evaluation_specializations` and
+  `hit_specializations`, and the bake compiles variants from the same functions
+  through the generator, so the two maps are equal by construction. A constant
+  the loader adds anywhere else has no DXIL variant.
 - **Keep the path DXIL-only.** Metal and Vulkan specialize natively. The
   variants resource is assembled only where shaders compile to DXIL, its bake
   fails on any other platform, and only a DXIL shader reads variants.
@@ -169,8 +178,8 @@ When a DX12 run stops with a missing variant, the store was baked before the
 material values it now uses, or without the variants resource. Bake it again
 with `beld bake --force`.
 
-`material_specializations_hold_the_phase_and_the_static_values` guards the
-constants, and `shader_variants_gather_one_set_per_distinct_set_of_values`
+`evaluation_specializations_hold_the_phase_the_tile_threshold_and_the_static_values`
+guards the constants, and `shader_variants_gather_one_set_per_distinct_set_of_values`
 guards the gathering. No test guards the DX12 backend's variant selection.
 
 ## Check the result

@@ -696,6 +696,7 @@ fn assembled_shader_references(shader: &AssembledShader) -> Vec<&str> {
 )]
 pub enum SpecializationValue {
 	Bool(bool),
+	U32(u32),
 	/// The bits of an `f32`.
 	F32(u32),
 	/// The bits of each component of a `vec3f`.

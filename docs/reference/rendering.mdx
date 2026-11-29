@@ -892,7 +892,7 @@ shades every pixel with the same surface and lighting:
 
 | Pipeline list rule | Value |
 | --- | --- |
-| Order | The prepasses walk the sink in blocks of 64 × 64 pixels, row by row from the top left. Inside a block, they walk its 8 × 8-pixel tiles in Morton order: the bits of a tile's index alternate between its column and its row, the column's first. Each pipeline's list follows that order, except that tiles and pixels the prepasses reach at once may land in any order among themselves. |
+| Order | The prepasses walk the sink in blocks of 64 × 64 pixels, row by row from the top left. Inside a block, they walk its 8 × 8-pixel tiles in Morton order: the bits of a tile's index alternate between its column and its row, the column's first. Each pipeline's list follows that order: among the four tiles of a 16 × 16-pixel quad, the pipeline's listed tiles follow it, and so do its other pixels, tile by tile. Pixels of one tile, and quads the prepasses reach at once, may land in any order among themselves. |
 | Tile threshold | Under `pipeline-tiles`, a pipeline's list holds a tile when the pipeline covers at least `render.material-tiles.threshold` of the tile's 64 pixels, and holds each of the pipeline's pixels in its other tiles on its own. At 1, the list holds every tile that holds any of the pipeline's pixels and no pixel on its own; at 64, only the tiles the pipeline covers whole. |
 | Shading | Each phase shades each pixel a pipeline covers once, through its tile or on its own, whatever the threshold. |
 | Bake | Each mode bakes its own material shaders and prepasses, so switching between `pipelines` and `pipeline-tiles`, or changing the threshold under `pipeline-tiles`, makes every material stale. |

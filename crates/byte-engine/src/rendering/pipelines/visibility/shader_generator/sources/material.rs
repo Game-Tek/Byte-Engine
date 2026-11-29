@@ -24,11 +24,19 @@ decode_octahedral_normal: fn (encoded: vec2u16) -> vec3f {
 /// covers it. The surface prefix follows.
 ///
 /// Workgroups have 128 threads and are laid out in rows of 1,024, as `material-offset.besl` writes the indirect
-/// dispatch. When the lists hold pixels, a workgroup shades 128 consecutive entries. When they hold tiles, the list
-/// holds the slot's tiles and then its pixels of other tiles. The first workgroups shade two tiles each, 64 threads a
-/// tile along its rows. A thread whose pixel no surface of this slot covers is idle: it claims the slot's next listed
-/// pixel instead, until the idle threads the count pass promised are used up. The workgroups after them shade the
-/// pixels left over, 128 each. `TILE_LISTS` is a constant the bake declares, so the compiler keeps only one mode's code.
+/// dispatch. A list holds the slot's tiles, then its pixels of other tiles. The first workgroups shade two tiles each,
+/// 64 threads a tile along its rows, and every other thread is idle and takes one of the slot's pixels. The
+/// `tile_threshold` specialization constant picks one of three shapes, and the compiler keeps only its code:
+///
+/// - Above 64, the lists hold no tiles, and a workgroup shades 128 consecutive pixels.
+/// - At 64, a listed tile is wholly the slot's, so its threads shade it without a test. The threads after the tiles'
+///   take the pixels in order, so the empty half of the last tile workgroup and every later workgroup take work
+///   without an atomic.
+/// - Below 64, a tile can hold other slots' pixels, and a thread whose pixel isn't this slot's is idle too. An idle
+///   thread claims the slot's next pixel, until the pixels run out.
+///
+/// Every shape reads the instance image once, at one place, after the thread has its pixel. A second read on a path
+/// the compiler can't rule out duplicates the code after it.
 pub(crate) const MATERIAL_EVALUATION_LIST_SOURCE: &str = r#"
 material_evaluation_list: fn (input: StageInput) -> void {
 	let group: u32 = input.thread_id.y * 1024 + input.thread_id.x / 128;
@@ -37,40 +45,54 @@ material_evaluation_list: fn (input: StageInput) -> void {
 	// this pipeline. Each pixel reads its own material below.
 	let evaluation_index: u32 = push_constant.evaluation_index;
 	let offset: u32 = visibility_buffer.material_offset.material_offset[evaluation_index];
-	let entries: u32 = visibility_buffer.material_count.material_count[evaluation_index];
+	let pixels: u32 = visibility_buffer.material_count.material_pixels[evaluation_index];
 	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
-	// The thread's entry among the list's pixels, which start after its tiles, and the pixel and instance of its tile
-	// when it has one.
+	// The thread's entry among the list's pixels, which start after its tiles, and the pixel of its tile when it has
+	// one. Below 64, the slot test also reads the tile pixel's instance.
 	let pixel_entry: u32 = group * 128 + lane;
 	let first_pixel: u32 = 0;
 	let pixel_coordinates: vec2u = vec2u(0, 0);
+	let tile_pixel: bool = false;
 	let instance_index: u32 = 4294967295;
-	if (TILE_LISTS != 0) {
+	if (tile_threshold <= 64) {
 		let tiles: u32 = visibility_buffer.material_count.material_tiles[evaluation_index];
-		let idle_threads: u32 = visibility_buffer.material_count.material_idle_threads[evaluation_index];
-		let tile_groups: u32 = (tiles + 1) / 2;
 		first_pixel = tiles;
-		if (group < tile_groups) {
-			let tile_entry: u32 = group * 2 + lane / 64;
+		let tile_entry: u32 = group * 2 + lane / 64;
+		if (tile_threshold == 64) {
+			// Only a tile wholly of this slot reaches the list, so every pixel of it lies inside the image and is this
+			// dispatch's to write. The threads after the tiles' take the pixels at their distance from them.
+			if (tile_entry < tiles) {
+				let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
+				pixel_coordinates = vec2u(
+					(u32(packed_tile.x) - 1) * 8 + lane % 8,
+					(u32(packed_tile.y) - 1) * 8 + (lane % 64) / 8
+				);
+				tile_pixel = true;
+			} else {
+				pixel_entry = pixel_entry - tiles * 64;
+			}
+		} else {
 			if (tile_entry < tiles) {
 				let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
 				let raw_tile: vec2u = vec2u(u32(packed_tile.x), u32(packed_tile.y));
-				let tile_pixel: vec2u = vec2u((raw_tile.x - 1) * 8 + lane % 8, (raw_tile.y - 1) * 8 + (lane % 64) / 8);
-				if (raw_tile.x != 0 && raw_tile.y != 0 && tile_pixel.x < image_extent.x && tile_pixel.y < image_extent.y) {
-					let tile_instance: u32 = image_load_u32(visibility_buffer.instance_index, tile_pixel);
-					// A tile holds the pixels of every slot that covers part of it; only this slot's are this dispatch's
-					// to write.
+				let slot_pixel: vec2u = vec2u((raw_tile.x - 1) * 8 + lane % 8, (raw_tile.y - 1) * 8 + (lane % 64) / 8);
+				if (raw_tile.x != 0 && raw_tile.y != 0 && slot_pixel.x < image_extent.x && slot_pixel.y < image_extent.y) {
+					let tile_instance: u32 = image_load_u32(visibility_buffer.instance_index, slot_pixel);
+					// A tile holds the pixels of every slot that covers part of it; only this slot's are this
+					// dispatch's to write.
 					if (tile_instance != 4294967295) {
 						if (scene.material_evaluations.evaluation_indices[scene.meshes[tile_instance].material & MESH_MATERIAL_MASK] == evaluation_index) {
-							pixel_coordinates = tile_pixel;
+							pixel_coordinates = slot_pixel;
+							tile_pixel = true;
 							instance_index = tile_instance;
 						}
 					}
 				}
 			}
 			// Every thread of the subgroup reaches the claim, so each idle thread takes one pixel. One atomic reserves
-			// the subgroup's pixels, and each idle thread takes the next after the idle threads before it.
-			let idle: bool = instance_index == 4294967295;
+			// the subgroup's pixels, and each idle thread takes the next after the idle threads before it. A claim past
+			// the slot's pixels finds no entry below and returns.
+			let idle: bool = !tile_pixel;
 			let idle_mask: vec4u = subgroup_ballot(idle);
 			let idle_rank: u32 = subgroup_exclusive_count(idle);
 			let claim_base: u32 = 0;
@@ -85,17 +107,11 @@ material_evaluation_list: fn (input: StageInput) -> void {
 				}
 				claim_base = subgroup_broadcast_u32(leader_base, leader);
 			}
-			// The tiles' idle threads take the first `idle_threads` pixels, and the workgroups after the tiles the rest.
 			pixel_entry = claim_base + idle_rank;
-			if (idle && pixel_entry >= idle_threads) {
-				return;
-			}
-		} else {
-			pixel_entry = idle_threads + (group - tile_groups) * 128 + lane;
 		}
 	}
-	if (instance_index == 4294967295) {
-		if (first_pixel + pixel_entry >= entries) {
+	if (!tile_pixel) {
+		if (pixel_entry >= pixels) {
 			return;
 		}
 		let packed_coordinates: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + first_pixel + pixel_entry];
@@ -110,6 +126,10 @@ material_evaluation_list: fn (input: StageInput) -> void {
 		if (pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y) {
 			return;
 		}
+	}
+	// Only the slot test below 64 reads an instance before this, so in the other shapes the compiler folds the test
+	// away and every thread reads it here.
+	if (instance_index == 4294967295) {
 		instance_index = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
 	}
 	let mesh: Mesh = scene.meshes[instance_index];

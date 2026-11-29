@@ -1,9 +1,7 @@
-// Counts the list entries every evaluation slot needs, one 16x16 quad of tiles a workgroup: the slot's pixels when the
-// lists hold pixels. When they hold tiles, one entry for each tile where the slot covers at least `TILE_THRESHOLD`
-// pixels, and the threads those tiles leave free, and one entry for each of the slot's pixels of its other tiles.
+// Counts the list entries every evaluation slot needs, one 16x16 quad of tiles a workgroup: one for each tile where the
+// slot covers at least `TILE_THRESHOLD` pixels, with the threads those tiles leave free, and one for each of the slot's
+// pixels of its other tiles. The bake declares `TILE_THRESHOLD`; above 64 it lists no tile, so the lists hold pixels.
 // Pixels are counted per slot, not per material, so every material of a slot is shaded by one dispatch.
-//
-// The bake declares `TILE_LISTS`: 1 when the lists hold tiles, 0 when they hold pixels, and `TILE_THRESHOLD`.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
@@ -19,19 +17,23 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch) 
 	tile_histogram_clear(input.thread_idx);
 	workgroup_barrier();
 	// Counting needs no ranks.
-	tile_histogram_add(material_dispatch_key(evaluation_index, child, TILE_LISTS), false);
+	tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, false);
 	workgroup_barrier();
 
-	// Each occupied histogram entry adds its slot's entries once the quad's histogram is complete.
-	let pixels: u32 = tile_histogram_pixels(input.thread_idx);
-	if (pixels != 0) {
-		let slot: u32 = material_dispatch_slot(atomic_load(tile_histogram_keys[input.thread_idx]), TILE_LISTS);
-		if (tile_histogram_lists_tile(pixels, TILE_LISTS, TILE_THRESHOLD)) {
-			atomic_add(material_dispatch.material_count_buffer.material_count[slot], 1);
-			atomic_add(material_dispatch.material_count_buffer.material_tiles[slot], 1);
-			atomic_add(material_dispatch.material_count_buffer.material_idle_threads[slot], 64 - pixels);
-		} else {
-			atomic_add(material_dispatch.material_count_buffer.material_count[slot], pixels);
+	// Each occupied histogram entry adds its slot's entries once the quad's histogram is complete: one atomic for each
+	// sum that isn't zero, so a quad of one slot adds once.
+	let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
+	if (tile_pixels != 0) {
+		let slot: u32 = atomic_load(tile_histogram_keys[input.thread_idx]);
+		let split: TileHistogramSplit = tile_histogram_split(tile_pixels, TILE_THRESHOLD);
+		if (split.tiles != 0) {
+			atomic_add(material_dispatch.material_count_buffer.material_tiles[slot], split.tiles);
+		}
+		if (split.idle_threads != 0) {
+			atomic_add(material_dispatch.material_count_buffer.material_idle_threads[slot], split.idle_threads);
+		}
+		if (split.pixels != 0) {
+			atomic_add(material_dispatch.material_count_buffer.material_pixels[slot], split.pixels);
 		}
 	}
 }

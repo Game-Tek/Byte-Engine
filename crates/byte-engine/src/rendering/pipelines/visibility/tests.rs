@@ -1825,9 +1825,9 @@ enum ListKind {
 	Tiles(u8),
 }
 
-/// The members of `MaterialCount` and `MaterialOffsetScratch` in `layouts/material_dispatch.besl`: each slot's entries,
+/// The members of `MaterialCount` and `MaterialOffsetScratch` in `layouts/material_dispatch.besl`: each slot's pixels,
 /// tiles, and idle threads, and its cursors for tiles and for pixels.
-const COUNT: &str = "material_count";
+const PIXELS: &str = "material_pixels";
 const TILES: &str = "material_tiles";
 const IDLE_THREADS: &str = "material_idle_threads";
 const TILE_CURSOR: &str = "material_tile_cursor";
@@ -2041,8 +2041,8 @@ fn run_material_offset(
 
 /// Verifies the offset scan gives every material the exclusive sum of the entries before it, across every thread of its
 /// workgroup, starts its pixels after its tiles, and writes an indirect dispatch in rows of 1,024 workgroups: one
-/// 128-thread workgroup per two tiles, then one per 128 pixels that the tiles' idle threads leave over. Materials with
-/// no tiles are pixel lists.
+/// 128-thread workgroup per two tiles, then one per 128 pixels that the tile workgroups' spare threads, the tiles' idle
+/// threads and the empty half of the last workgroup, leave over. Materials with no tiles are pixel lists.
 #[test]
 fn material_offset_scans_every_material_count() {
 	// Material 1 covers a whole 3,840 x 2,160 sink, so its pixels need more workgroups than one row holds.
@@ -2054,7 +2054,7 @@ fn material_offset_scans_every_material_count() {
 	let program = prepass("material-offset.besl");
 	let mut material_counts = program.buffer(MATERIAL_COUNT);
 	for material in 0..super::layout::MAX_MATERIALS {
-		write_slot(&mut material_counts, COUNT, material, count(material));
+		write_slot(&mut material_counts, PIXELS, material, count(material) - tiles(material));
 		write_slot(&mut material_counts, TILES, material, tiles(material));
 		write_slot(&mut material_counts, IDLE_THREADS, material, idle_threads(material));
 	}
@@ -2074,7 +2074,9 @@ fn material_offset_scans_every_material_count() {
 			"Material {material} has the wrong cursors."
 		);
 		let pixels = count(material) - tiles(material);
-		let groups = tiles(material).div_ceil(2) + pixels.saturating_sub(idle_threads(material)).div_ceil(128);
+		let tile_groups = tiles(material).div_ceil(2);
+		let spare_threads = idle_threads(material) + tile_groups * 128 - tiles(material) * 64;
+		let groups = tile_groups + pixels.saturating_sub(spare_threads).div_ceil(128);
 		assert_eq!(
 			read_vec3u(&dispatches, material),
 			[groups.min(1024), groups.div_ceil(1024), 1],
@@ -2096,9 +2098,9 @@ fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid_pixels() {
 	let mut instance_indices = instance_texture(2, |texel| [0, 1, u32::MAX, 2][texel]);
 
 	let mut material_counts = count_pixels(&material_count_program, &mut tables, &mut instance_indices);
-	assert_eq!(read_slot(&material_counts, COUNT, 2), 2);
-	assert_eq!(read_slot(&material_counts, COUNT, 5), 1);
-	assert_eq!(read_slot(&material_counts, COUNT, 0), 0);
+	assert_eq!(read_slot(&material_counts, PIXELS, 2), 2);
+	assert_eq!(read_slot(&material_counts, PIXELS, 5), 1);
+	assert_eq!(read_slot(&material_counts, PIXELS, 0), 0);
 
 	// The offset pass converts sparse counts into exclusive offsets and one indirect dispatch tuple per material.
 	let (material_offsets, mut material_offset_scratch, material_dispatches) =
@@ -2106,9 +2108,9 @@ fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid_pixels() {
 	assert_eq!(read_u32(&material_offsets, 2), 0);
 	assert_eq!(read_u32(&material_offsets, 5), 2);
 	assert_eq!(read_u32(&material_offsets, 6), 3);
-	// The offset pass does not clear material_count; evaluation reads it directly for bounds.
-	assert_eq!(read_slot(&material_counts, COUNT, 2), 2);
-	assert_eq!(read_slot(&material_counts, COUNT, 5), 1);
+	// The offset pass does not clear the counts; evaluation reads them directly for bounds.
+	assert_eq!(read_slot(&material_counts, PIXELS, 2), 2);
+	assert_eq!(read_slot(&material_counts, PIXELS, 5), 1);
 	assert_eq!(read_vec3u(&material_dispatches, 0), [0, 0, 1]);
 	assert_eq!(read_vec3u(&material_dispatches, 2), [1, 1, 1]);
 	assert_eq!(read_vec3u(&material_dispatches, 5), [1, 1, 1]);
@@ -2146,11 +2148,11 @@ fn materials_sharing_an_evaluation_slot_share_one_pixel_list() {
 	let mut instance_indices = instance_texture(2, |texel| [0, 1, 2, 2][texel]);
 
 	let mut counts = count_pixels(&material_count_program, &mut tables, &mut instance_indices);
-	assert_eq!(read_slot(&counts, COUNT, 0), 3);
-	assert_eq!(read_slot(&counts, COUNT, 1), 1);
+	assert_eq!(read_slot(&counts, PIXELS, 0), 3);
+	assert_eq!(read_slot(&counts, PIXELS, 1), 1);
 	for material in [4, 6, 9] {
 		assert_eq!(
-			read_slot(&counts, COUNT, material),
+			read_slot(&counts, PIXELS, material),
 			0,
 			"Material {material} was counted under its own index instead of its evaluation slot."
 		);
@@ -2219,7 +2221,7 @@ fn pixel_mapping_zeroes_uncovered_pixels_in_the_opaque_phase_only() {
 	// Texel 0 is covered by instance 0; the other three hold the renderer's empty-pixel sentinel.
 	let instances = [0, u32::MAX, u32::MAX, u32::MAX];
 
-	for kind in [ListKind::Pixels, ListKind::Tiles(1), ListKind::Tiles(32)] {
+	for kind in [ListKind::Pixels, ListKind::Tiles(1), ListKind::Tiles(32), ListKind::Tiles(64)] {
 		let program = prepass_for("pixel-mapping.besl", kind);
 		let mut tables = mesh_materials(&program, [3]);
 		for (phase, uncovered_light) in [(0, [0.0; 4]), (1, STALE_LIGHT)] {
@@ -2262,7 +2264,7 @@ fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 	let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
 	for material_index in 0..QUAD_SIZE {
 		assert_eq!(
-			read_slot(&counts, COUNT, material_index),
+			read_slot(&counts, PIXELS, material_index),
 			1,
 			"Unexpected count for material {material_index}. The most likely cause is a dropped or duplicated tile-histogram entry."
 		);
@@ -2355,7 +2357,7 @@ fn material_count_subgroup_aggregation_counts_a_coherent_tile_once_per_partition
 
 	let material_counts = count_pixels(&program, &mut tables, &mut instance_indices);
 
-	assert_eq!(read_slot(&material_counts, COUNT, 7), QUAD_SIZE as u32);
+	assert_eq!(read_slot(&material_counts, PIXELS, 7), QUAD_SIZE as u32);
 }
 
 /// Verifies tile lists at a threshold of 1 count and list a tile once in the list of every slot it holds pixels of,
@@ -2385,7 +2387,7 @@ fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 	run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
 
 	for material in [0, 1] {
-		assert_eq!(read_slot(&counts, COUNT, material), 1, "Material {material} counted the wrong number of entries.");
+		assert_eq!(read_slot(&counts, PIXELS, material), 0, "Material {material} listed pixels of a listed tile.");
 		assert_eq!(read_slot(&counts, TILES, material), 1, "Material {material} counted the wrong number of tiles.");
 		// Each material covers 4 x 7 pixels of its tile.
 		assert_eq!(
@@ -2421,12 +2423,12 @@ fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 	let mut counts = count_program.buffer(MATERIAL_COUNT);
 	run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
 	assert_eq!(
-		[COUNT, TILES, IDLE_THREADS].map(|member| read_slot(&counts, member, 0)),
-		[1, 1, 16],
+		[PIXELS, TILES, IDLE_THREADS].map(|member| read_slot(&counts, member, 0)),
+		[0, 1, 16],
 		"Material 0 covers more than the threshold, so it lists its tile."
 	);
 	assert_eq!(
-		[COUNT, TILES, IDLE_THREADS].map(|member| read_slot(&counts, member, 1)),
+		[PIXELS, TILES, IDLE_THREADS].map(|member| read_slot(&counts, member, 1)),
 		[16, 0, 0],
 		"Material 1 covers less than the threshold, so it lists its pixels."
 	);
@@ -2453,6 +2455,72 @@ fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 		[0, 26],
 		"Slot 1 reserved the wrong entries."
 	);
+}
+
+/// Verifies one slot of a quad takes its listed tiles as one run, in tile order, and its pixels of the quad's other tiles
+/// as one run after them, tile by tile, at a threshold of 64, where only a tile wholly of the slot is listed.
+#[test]
+fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_quad() {
+	let count_program = prepass_for("material-count.besl", ListKind::Tiles(64));
+	let mapping_program = prepass_for("pixel-mapping.besl", ListKind::Tiles(64));
+	let mut tables = mesh_materials(&count_program, [0, 1]);
+	// Material 0 covers the quad's tiles (0, 0) and (1, 1), the first five pixels of tile (1, 0), and the first three of
+	// tile (0, 1). Material 1 covers the rest.
+	let material_of = |x: u32, y: u32| match (x / 8, y / 8) {
+		(0, 0) | (1, 1) => 0,
+		(1, 0) => u32::from(!(x < 13 && y == 0)),
+		_ => u32::from(!(x < 3 && y == 8)),
+	};
+	let width = QUAD_WIDTH;
+	let mut instance_indices = instance_texture(width, |texel| material_of(texel as u32 % width, texel as u32 / width));
+
+	let mut counts = count_program.buffer(MATERIAL_COUNT);
+	run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
+	assert_eq!(
+		[TILES, PIXELS, IDLE_THREADS].map(|member| read_slot(&counts, member, 0)),
+		[2, 8, 0],
+		"Material 0 lists its two whole tiles and its eight other pixels."
+	);
+	assert_eq!(
+		[TILES, PIXELS, IDLE_THREADS].map(|member| read_slot(&counts, member, 1)),
+		[0, 120, 0],
+		"Material 1 covers no whole tile, so it lists its pixels."
+	);
+
+	// Material 0's tiles start at entry 4 and its pixels at entry 10.
+	let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
+	write_slot(&mut material_offset_scratch, TILE_CURSOR, 0, 4);
+	write_slot(&mut material_offset_scratch, PIXEL_CURSOR, 0, 10);
+	write_slot(&mut material_offset_scratch, PIXEL_CURSOR, 1, 100);
+	let mut run = MappingRun::new(&mapping_program, width);
+	run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
+
+	assert_eq!(
+		[4, 5].map(|entry| read_vec2u16(&run.pixel_mapping, entry)),
+		[[1, 1], [2, 2]],
+		"Material 0's tiles are not one run in tile order."
+	);
+	let run_of = |entries: std::ops::Range<usize>| {
+		let mut pixels = entries.map(|entry| read_vec2u16(&run.pixel_mapping, entry)).collect::<Vec<_>>();
+		pixels.sort_unstable();
+		pixels
+	};
+	assert_eq!(
+		run_of(10..15),
+		(9..14).map(|x| [x, 1]).collect::<Vec<_>>(),
+		"Material 0's pixels of tile (1, 0) don't come first."
+	);
+	assert_eq!(
+		run_of(15..18),
+		(1..4).map(|x| [x, 9]).collect::<Vec<_>>(),
+		"Material 0's pixels of tile (0, 1) don't follow them."
+	);
+	assert_eq!(
+		[TILE_CURSOR, PIXEL_CURSOR].map(|member| read_slot(&material_offset_scratch, member, 0)),
+		[6, 18],
+		"Material 0 reserved the wrong entries."
+	);
+	assert_eq!(read_slot(&material_offset_scratch, PIXEL_CURSOR, 1), 220, "Material 1 reserved the wrong entries.");
 }
 
 /// Verifies the prepasses walk each 64x64-pixel block's tiles in Morton order, block after block, so a list the
@@ -4628,8 +4696,8 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		let mut root = crate::rendering::shader_vm_test::with_engine_modules(&source);
 		// Baking gives every standalone shader the common helpers, such as `source_over`.
 		root.add(crate::rendering::common_shader_generator::common_shader_module().to_vec());
-		// The bake also declares the list mode the material prepasses read.
-		root.add(super::VisibilityFeatures::default().tile_list_constants().to_vec());
+		// The bake also declares the tile threshold the material prepasses read.
+		root.add(vec![super::VisibilityFeatures::default().tile_threshold_constant()]);
 		let mut root = besl::lex(&builtins, root).unwrap_or_else(|error| panic!("{name} should link: {error:?}"));
 		PlatformShaderCompiler::new()
 			.generate(&PlatformToolchain::new(), &settings.name(name.to_string()), &mut root)
@@ -4637,20 +4705,25 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			.unwrap_or_else(|error| panic!("{name} should compile for the platform shader language: {error:?}"));
 	}
 
-	// The count and mapping passes compile other code for tile lists, so they lower in that mode too.
-	let tiles = super::VisibilityFeatures {
-		material_evaluation: super::MaterialEvaluationMode::PipelineTiles {
-			threshold: super::features::DEFAULT_TILE_THRESHOLD,
-		},
-		..Default::default()
-	};
-	for (name, source, settings) in [
-		("material_count_tiles", asset_source!("material-count.besl"), Settings::compute(Extent::square(16))),
-		("pixel_mapping_tiles", asset_source!("pixel-mapping.besl"), Settings::compute(Extent::square(16))),
-	] {
+	// The count and mapping passes compile other code for tile lists, so they lower at tile thresholds too.
+	for threshold in [1, super::features::DEFAULT_TILE_THRESHOLD, 64]
+		.into_iter()
+		.flat_map(|threshold| {
+			[
+				("material_count_tiles", asset_source!("material-count.besl")),
+				("pixel_mapping_tiles", asset_source!("pixel-mapping.besl")),
+			]
+			.map(|shader| (threshold, shader))
+		}) {
+		let (threshold, (name, source)) = threshold;
+		let settings = Settings::compute(Extent::square(16));
+		let tiles = super::VisibilityFeatures {
+			material_evaluation: super::MaterialEvaluationMode::PipelineTiles { threshold },
+			..Default::default()
+		};
 		let mut root = crate::rendering::shader_vm_test::with_engine_modules(&source);
 		root.add(crate::rendering::common_shader_generator::common_shader_module().to_vec());
-		root.add(tiles.tile_list_constants().to_vec());
+		root.add(vec![tiles.tile_threshold_constant()]);
 		let mut root = besl::lex(&builtins, root).unwrap_or_else(|error| panic!("{name} should link: {error:?}"));
 		PlatformShaderCompiler::new()
 			.generate(&PlatformToolchain::new(), &settings.name(name.to_string()), &mut root)

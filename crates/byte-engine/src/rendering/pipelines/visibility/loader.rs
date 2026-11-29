@@ -40,7 +40,9 @@ use super::geometry::{
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
 use super::lod::MeshLods;
 use super::render_pass::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
-use super::shader_generator::{coverage_arm_key, displacement_arm_key, material_specializations, uber_arm_key};
+use super::shader_generator::{
+	coverage_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, uber_arm_key,
+};
 use crate::core::EntityHandle;
 use crate::rendering::loading::{
 	Event as LoaderEvent, ImageDescription, ImageUpload, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, Priority,
@@ -1301,7 +1303,7 @@ impl VisibilityLoader {
 				MaterialEvaluator::Pipeline(self.pipeline_manager.request_specialized_compute_pipeline(
 					SpecializedComputePipelineRequest::new(
 						shader_id,
-						specialization_map(variant, resource_management::types::ShaderTypes::Compute),
+						evaluation_specialization_map(variant, self.material_evaluation.tile_threshold()),
 						vec![ghi::pipelines::PushConstantRange::new(
 							0,
 							MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE,
@@ -1734,19 +1736,14 @@ pub(crate) async fn load_environment_maps<P: LoadPipeline>(
 	})
 }
 
-/// Returns the GHI specialization constants of a material variant's shader of `stage`, which
-/// [`material_specializations`] lists for the bake too.
-fn specialization_map(
-	variant: &ResourceVariant,
-	stage: resource_management::types::ShaderTypes,
-) -> Vec<ghi::pipelines::SpecializationMapEntry> {
+/// Returns the GHI specialization constants of a material variant's evaluation shader, for the project's
+/// `tile_threshold`, which [`evaluation_specializations`] lists for the bake too.
+fn evaluation_specialization_map(variant: &ResourceVariant, tile_threshold: u32) -> Vec<ghi::pipelines::SpecializationMapEntry> {
 	let values = variant.variable_values().collect::<Vec<_>>();
-	material_specializations(variant.alpha_mode, &values)
-		.into_iter()
-		.find(|(shader_stage, _)| *shader_stage == stage)
-		.map_or_else(Vec::new, |(_, constants)| {
-			constants.iter().map(specialization_entry).collect()
-		})
+	evaluation_specializations(variant.alpha_mode, tile_threshold, &values)
+		.iter()
+		.map(specialization_entry)
+		.collect()
 }
 
 /// Reads or generates the geometry of `source` and converts it into the visibility geometry formats, holding the
@@ -1857,7 +1854,10 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 		.find(|shader| shader.resource().stage == resource_management::types::ShaderTypes::ClosestHit)
 		.map(|shader| HitGroupShader {
 			shader_id: shader.id().to_string(),
-			specialization: specialization_map(variant, resource_management::types::ShaderTypes::ClosestHit),
+			specialization: hit_specializations(&variant.variable_values().collect::<Vec<_>>())
+				.iter()
+				.map(specialization_entry)
+				.collect(),
 		});
 	Ok(MaterialDescription {
 		alpha_mode: variant.alpha_mode,

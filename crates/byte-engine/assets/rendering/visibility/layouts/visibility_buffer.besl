@@ -2,11 +2,11 @@
 // instance covers each pixel, and the pixels each evaluation slot shades, or its 8x8 tiles followed by its other
 // pixels. The material dispatch passes write the same buffers through `material_dispatch.besl`.
 
-// Each evaluation slot's list: every entry, then, for tile lists, how many of them are tiles, and how many threads
-// those tiles leave free to shade the slot's other pixels.
+// Each evaluation slot's list: how many of its entries are tiles and how many are pixels, which follow the tiles, and
+// how many threads the tiles leave free to shade the pixels.
 MaterialCounts: struct {
-	material_count: u32[1024],
 	material_tiles: u32[1024],
+	material_pixels: u32[1024],
 	material_idle_threads: u32[1024],
 }
 

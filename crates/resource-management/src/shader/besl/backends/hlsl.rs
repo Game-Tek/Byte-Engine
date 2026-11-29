@@ -1827,6 +1827,31 @@ mod tests {
 		assert_string_does_not_contain!(shader, "vk::constant_id");
 	}
 
+	/// Verifies each specialization value becomes the define its constant reads: a `bool` as itself, a `u32` with its
+	/// suffix, and a float by its bits.
+	#[test]
+	fn specialization_defines_give_each_value_its_define() {
+		use crate::resources::material::{SpecializationConstant, SpecializationValue};
+		let defines = specialization_defines(&[
+			SpecializationConstant {
+				id: 0,
+				value: SpecializationValue::Bool(true),
+			},
+			SpecializationConstant {
+				id: 1,
+				value: SpecializationValue::U32(64),
+			},
+			SpecializationConstant {
+				id: 2,
+				value: SpecializationValue::F32(1.0f32.to_bits()),
+			},
+		]);
+		assert_eq!(
+			defines,
+			"#define SPEC_CONSTANT_0 true\n#define SPEC_CONSTANT_1 64u\n#define SPEC_CONSTANT_2 asfloat(0x3f800000u)\n"
+		);
+	}
+
 	/// Verifies `fetch` reads an exact texel through `Load` with an explicit mip level instead of sampling.
 	#[test]
 	fn fetch_intrinsic_lowers_to_hlsl() {

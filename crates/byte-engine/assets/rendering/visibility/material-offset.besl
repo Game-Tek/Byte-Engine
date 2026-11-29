@@ -20,7 +20,8 @@ main: fn (input: StageInput, material_dispatch: MaterialDispatch) -> void {
 	let first_material: u32 = thread * MATERIALS_PER_THREAD;
 	let thread_total: u32 = 0;
 	for (let i: u32 = 0; i < MATERIALS_PER_THREAD; i = i + 1) {
-		thread_total = thread_total + atomic_load(material_dispatch.material_count_buffer.material_count[first_material + i]);
+		thread_total = thread_total + atomic_load(material_dispatch.material_count_buffer.material_tiles[first_material + i])
+			+ atomic_load(material_dispatch.material_count_buffer.material_pixels[first_material + i]);
 	}
 	thread_totals[thread] = thread_total;
 	workgroup_barrier();
@@ -41,25 +42,26 @@ main: fn (input: StageInput, material_dispatch: MaterialDispatch) -> void {
 	let offset: u32 = thread_totals[thread] - thread_total;
 	for (let i: u32 = 0; i < MATERIALS_PER_THREAD; i = i + 1) {
 		let material: u32 = first_material + i;
-		let count: u32 = atomic_load(material_dispatch.material_count_buffer.material_count[material]);
 		let tiles: u32 = atomic_load(material_dispatch.material_count_buffer.material_tiles[material]);
+		let pixels: u32 = atomic_load(material_dispatch.material_count_buffer.material_pixels[material]);
 		let idle_threads: u32 = atomic_load(material_dispatch.material_count_buffer.material_idle_threads[material]);
-		let pixels: u32 = count - tiles;
 		material_dispatch.material_offset_buffer.material_offset[material] = offset;
 		atomic_store(material_dispatch.material_offset_scratch_buffer.material_tile_cursor[material], offset);
 		atomic_store(material_dispatch.material_offset_scratch_buffer.material_pixel_cursor[material], offset + tiles);
-		// A 128-thread evaluation workgroup shades two tiles, whose idle threads take the first pixels, and workgroups of
-		// 128 pixels follow for the pixels left over. They are laid out in rows; the indirect dispatch consumes all three
-		// components for group counts.
+		// A 128-thread evaluation workgroup shades two tiles. Its threads without a pixel of their own claim the slot's
+		// pixels: the tiles' idle threads, and the second half of the last workgroup when the tiles are odd. Workgroups
+		// of 128 claiming threads follow for the pixels they leave over. They are laid out in rows; the indirect
+		// dispatch consumes all three components for group counts.
 		let groups: u32 = (tiles + 1) / 2;
-		if (pixels > idle_threads) {
-			groups = groups + (pixels - idle_threads + 127) / 128;
+		let spare_threads: u32 = idle_threads + groups * 128 - tiles * 64;
+		if (pixels > spare_threads) {
+			groups = groups + (pixels - spare_threads + 127) / 128;
 		}
 		material_dispatch.material_evaluation_dispatches.material_evaluation_dispatches[material] = vec3u(
 			min(groups, EVALUATION_DISPATCH_ROW),
 			(groups + EVALUATION_DISPATCH_ROW - 1) / EVALUATION_DISPATCH_ROW,
 			1
 		);
-		offset = offset + count;
+		offset = offset + tiles + pixels;
 	}
 }

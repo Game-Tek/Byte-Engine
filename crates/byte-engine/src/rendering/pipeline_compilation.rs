@@ -979,6 +979,7 @@ pub(crate) fn specialization_entry(
 	let float = f32::from_bits;
 	match constant.value {
 		SpecializationValue::Bool(value) => SpecializationMapEntry::new(constant.id, value),
+		SpecializationValue::U32(value) => SpecializationMapEntry::new(constant.id, value),
 		SpecializationValue::F32(bits) => SpecializationMapEntry::new(constant.id, float(bits)),
 		SpecializationValue::Vec3f(bits) => SpecializationMapEntry::new(constant.id, ghi::pod::Vec3f::from(bits.map(float))),
 		SpecializationValue::Vec4f(bits) => SpecializationMapEntry::new(constant.id, ghi::pod::Vec4f::from(bits.map(float))),

@@ -53,6 +53,9 @@ pub const MATERIAL_TILES_THRESHOLD_PARAMETER: &str = "material-tiles.threshold";
 /// The tile threshold of [`MaterialEvaluationMode::PipelineTiles`] when [`MATERIAL_TILES_THRESHOLD_PARAMETER`] is
 /// absent: a listed tile leaves at most half its threads to the pipeline's other pixels.
 pub const DEFAULT_TILE_THRESHOLD: u8 = 32;
+/// The tile threshold of pixel lists: one more than a tile's 64 pixels, so no tile is listed and every pixel is listed
+/// on its own. See [`VisibilityFeatures::tile_threshold`].
+pub(crate) const PIXEL_LISTS_THRESHOLD: u32 = 65;
 
 /// The `MaterialEvaluationMode` enum chooses how the visibility pipeline shades the materials the visibility buffer
 /// recorded. The bake and the runtime must agree on it, so it is part of [`VisibilityFeatures`].
@@ -67,8 +70,8 @@ pub enum MaterialEvaluationMode {
 	/// The shaders and prepasses of [`Self::Pipelines`], but each pipeline's list holds the 8 x 8 tiles where the
 	/// pipeline covers at least `threshold` of the 64 pixels, and its pixels of the other tiles one by one. Each
 	/// pipeline shades its pixels of its tiles, and the threads of a tile with no pixel of the pipeline shade its other
-	/// pixels instead of returning. The bake compiles the shaders for this mode with [`TILE_LISTS_CONSTANT`] and
-	/// [`TILE_THRESHOLD_CONSTANT`].
+	/// pixels instead of returning. The bake compiles the prepasses for this mode with [`TILE_THRESHOLD_CONSTANT`], and
+	/// the loader specializes the evaluation pipelines with it; see [`VisibilityFeatures::tile_threshold`].
 	PipelineTiles {
 		/// How many of a tile's pixels the pipeline must cover for its list to hold the tile, from 1 through 64. At 1
 		/// every tile that holds a pixel of the pipeline is listed, and no pixel is listed on its own.
@@ -79,14 +82,27 @@ pub enum MaterialEvaluationMode {
 	Uber,
 }
 
-/// The BESL constant that tells the material list shaders whether the lists hold tiles, 1, or pixels, 0.
+/// The BESL constant that holds the material prepasses' tile threshold, [`VisibilityFeatures::tile_threshold`].
 ///
-/// The bake declares it in the material evaluation shaders and the material prepasses from
-/// [`VisibilityFeatures::tile_list_constants`], so each mode compiles only its own path, with no branch left to run.
-pub(crate) const TILE_LISTS_CONSTANT: &str = "TILE_LISTS";
-/// The BESL constant that holds the tile threshold of [`MaterialEvaluationMode::PipelineTiles`], declared beside
-/// [`TILE_LISTS_CONSTANT`]. Pixel lists read nothing from it.
+/// The bake declares it in the prepasses from [`VisibilityFeatures::tile_threshold_constant`], so each mode compiles
+/// only its own path, with no branch left to run.
 pub(crate) const TILE_THRESHOLD_CONSTANT: &str = "TILE_THRESHOLD";
+
+impl MaterialEvaluationMode {
+	/// Returns how many of a tile's 64 pixels an evaluation slot must cover for its material list to hold the tile: the
+	/// threshold of [`Self::PipelineTiles`], or [`PIXEL_LISTS_THRESHOLD`], which no tile reaches, for the modes that
+	/// list pixels or none. One rule then builds every kind of list.
+	///
+	/// The prepasses read it through [`VisibilityFeatures::tile_threshold_constant`], and the evaluation pipelines
+	/// through the `tile_threshold` specialization constant that
+	/// [`evaluation_specializations`](super::shader_generator::evaluation_specializations) sets.
+	pub(crate) fn tile_threshold(self) -> u32 {
+		match self {
+			Self::PipelineTiles { threshold } => u32::from(threshold),
+			Self::Pipelines | Self::Uber => PIXEL_LISTS_THRESHOLD,
+		}
+	}
+}
 
 impl std::str::FromStr for MaterialEvaluationMode {
 	type Err = String;
@@ -473,19 +489,19 @@ impl VisibilityFeatures {
 		}
 	}
 
-	/// Returns the declarations of [`TILE_LISTS_CONSTANT`] and [`TILE_THRESHOLD_CONSTANT`] for this project's mode:
-	/// `1` and the mode's threshold when the material lists hold tiles, `0` and `0` otherwise. A bake adds them to every
-	/// shader that reads them, so the shader compiler folds the branches on them, and a pipeline runs only its mode's
-	/// code.
-	pub(crate) fn tile_list_constants(&self) -> [Node<'static>; 2] {
-		let (tiles, threshold) = match self.material_evaluation {
-			MaterialEvaluationMode::PipelineTiles { threshold } => (1, threshold),
-			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::Uber => (0, 0),
-		};
-		[
-			Node::constant(TILE_LISTS_CONSTANT, "u32", Node::literal_expression(tiles.to_string())),
-			Node::constant(TILE_THRESHOLD_CONSTANT, "u32", Node::literal_expression(threshold.to_string())),
-		]
+	/// Returns the [`MaterialEvaluationMode::tile_threshold`] of the project's mode.
+	pub(crate) fn tile_threshold(&self) -> u32 {
+		self.material_evaluation.tile_threshold()
+	}
+
+	/// Returns the declaration of [`TILE_THRESHOLD_CONSTANT`] for this project's mode. A bake adds it to the material
+	/// prepasses, so the shader compiler folds the branches on it, and a prepass runs only its mode's code.
+	pub(crate) fn tile_threshold_constant(&self) -> Node<'static> {
+		Node::constant(
+			TILE_THRESHOLD_CONSTANT,
+			"u32",
+			Node::literal_expression(self.tile_threshold().to_string()),
+		)
 	}
 }
 
@@ -721,7 +737,7 @@ mod tests {
 	}
 
 	/// Verifies the tile threshold reaches the pipeline tiles mode, bakes shaders of its own, and leaves the other modes
-	/// alone.
+	/// alone, which list no tile.
 	#[test]
 	fn tile_threshold_is_part_of_the_pipeline_tiles_mode() {
 		let features = |mode, threshold| {
@@ -742,6 +758,9 @@ mod tests {
 			features("pipeline-tiles", "64").generator_identity()
 		);
 		assert_eq!(features("pipelines", "1"), features("pipelines", "64"));
+		assert_eq!(features("pipeline-tiles", "64").tile_threshold(), 64);
+		assert_eq!(features("pipelines", "1").tile_threshold(), PIXEL_LISTS_THRESHOLD);
+		assert_eq!(features("uber", "1").tile_threshold(), PIXEL_LISTS_THRESHOLD);
 	}
 
 	#[test]

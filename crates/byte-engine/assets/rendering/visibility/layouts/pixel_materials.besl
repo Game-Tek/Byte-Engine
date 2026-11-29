@@ -11,14 +11,25 @@ use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
 
-// A quad holds 256 pixels, so it holds at most 256 distinct histogram keys, and its histogram never runs out of room.
+// A quad holds 256 pixels, so it holds at most 256 distinct slots, and its histogram never runs out of room.
 MATERIAL_DISPATCH_ENTRIES: const u32 = 256;
-// No evaluation slot: the pixel shows no surface, or a histogram entry holds no key yet.
+// No evaluation slot: the pixel shows no surface, or a histogram entry holds no slot yet.
 NO_EVALUATION: const u32 = 4294967295;
 
-// One quad's distinct keys and the pixels counted for each.
+// One quad's distinct slots and, for each, the pixels it covers of each of the quad's four tiles: tile `child` in bits
+// `child * 8` to `child * 8 + 7`. A tile has 64 pixels, so no count carries into the next tile's. Pixel lists, whose
+// threshold is above 64, list no tile, so they count a slot's pixels of the whole quad in the entry instead.
 tile_histogram_keys: workgroup<atomicu32, 256>;
 tile_histogram_counts: workgroup<atomicu32, 256>;
+
+// The `TileHistogramSplit` struct is what one slot of a quad adds to its list: the tiles it lists, the threads they
+// leave idle, its pixels of the quad's other tiles, and where each tile's pixels start among those, a byte a tile.
+TileHistogramSplit: struct {
+	tiles: u32,
+	idle_threads: u32,
+	pixels: u32,
+	starts: u32,
+}
 
 // Returns the quad's tile `child`, from 0 to 3, that the workgroup of `thread_id` covers, in tiles.
 //
@@ -53,37 +64,23 @@ material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispa
 	return scene.material_evaluations.evaluation_indices[scene.meshes[pixel_instance_index].material & MESH_MATERIAL_MASK];
 }
 
-// Returns the histogram key of a pixel of `evaluation_index` in the quad's tile `child`: its slot when the lists hold
-// pixels, or its slot and its tile when they hold tiles, so each tile is listed once for each of its slots.
-material_dispatch_key: fn (evaluation_index: u32, child: u32, tiles: u32) -> u32 {
-	if (evaluation_index == NO_EVALUATION || tiles == 0) {
-		return evaluation_index;
-	}
-	return evaluation_index * 4 + child;
-}
-
-// Returns the evaluation slot of histogram key `key`.
-material_dispatch_slot: fn (key: u32, tiles: u32) -> u32 {
-	if (tiles == 0) {
-		return key;
-	}
-	return key >> 2;
-}
-
 // Empties the histogram, one entry a thread; wait at a workgroup barrier before adding to it.
 tile_histogram_clear: fn (thread_idx: u32) -> void {
 	atomic_store(tile_histogram_keys[thread_idx], NO_EVALUATION);
 	atomic_store(tile_histogram_counts[thread_idx], 0);
 }
 
-// Counts the pixel in the histogram under its `key`, and, with `ranks`, returns where it went: its rank among the
-// quad's pixels of that key in the upper bits, and its histogram entry in the low eight. A pixel without a key, or any
-// pixel without `ranks`, returns `NO_EVALUATION`. Every thread of the workgroup calls it once, after
-// `tile_histogram_clear` and a barrier.
+// Counts the pixel of tile `child` in the histogram under its slot `key`, and, with `ranks`, returns where it went:
+// its rank among the quad's pixels of that slot and tile in the upper bits, and its histogram entry in the low eight.
+// A pixel without a slot, or any pixel without `ranks`, returns `NO_EVALUATION`. Every thread of the workgroup calls
+// it once, after `tile_histogram_clear` and a barrier.
 //
-// A subgroup elects one leader per key. The leader adds every matching pixel with one atomic, and, with `ranks`, each
-// pixel takes the run's start plus the number of matching lanes before it. Only the pass that lists pixels needs ranks.
-tile_histogram_add: fn (key: u32, ranks: bool) -> u32 {
+// A subgroup elects one leader per slot and tile. The leader adds every matching pixel to its tile's count with one
+// atomic, and, with `ranks`, each pixel takes the tile's count before it plus the number of matching lanes before it.
+// A subgroup covers half a tile, so it rarely holds two tiles; matching on the tile keeps a wider subgroup correct.
+// Above a `threshold` of 64 the lists hold no tiles, so a leader stands for its slot alone and counts the whole quad,
+// and a pass's constant threshold folds the tile code away. Only the pass that lists pixels needs ranks.
+tile_histogram_add: fn (key: u32, child: u32, threshold: u32, ranks: bool) -> u32 {
 	let packed_rank: u32 = NO_EVALUATION;
 	let remaining: vec4u = subgroup_ballot(key != NO_EVALUATION);
 	for (
@@ -93,12 +90,18 @@ tile_histogram_add: fn (key: u32, ranks: bool) -> u32 {
 	) {
 		let leader_lane: u32 = subgroup_ballot_find_lsb(remaining);
 		let leader_key: u32 = subgroup_broadcast_u32(key, leader_lane);
-		let matching: vec4u = subgroup_ballot(key == leader_key);
+		let leader_child: u32 = 0;
+		if (threshold <= 64) {
+			leader_child = subgroup_broadcast_u32(child, leader_lane);
+		}
+		let matches: bool = key == leader_key && (threshold > 64 || child == leader_child);
+		let matching: vec4u = subgroup_ballot(matches);
 		let leader_run: u32 = NO_EVALUATION;
 
 		if (subgroup_lane_index() == leader_lane) {
+			let shift: u32 = leader_child * 8;
 			let matching_count: u32 = subgroup_ballot_count(matching);
-			// The histogram has an entry for every key a quad can hold, so the probe always ends at the key's entry.
+			// The histogram has an entry for every slot a quad can hold, so the probe always ends at the slot's entry.
 			for (
 				let probe: u32 = 0;
 				probe < MATERIAL_DISPATCH_ENTRIES && leader_run == NO_EVALUATION;
@@ -112,7 +115,11 @@ tile_histogram_add: fn (key: u32, ranks: bool) -> u32 {
 					found = atomic_compare_exchange(tile_histogram_keys[entry], NO_EVALUATION, leader_key);
 				}
 				if (found == NO_EVALUATION || found == leader_key) {
-					leader_run = (atomic_add(tile_histogram_counts[entry], matching_count) << 8) | entry;
+					let earlier: u32 = atomic_add(tile_histogram_counts[entry], matching_count << shift) >> shift;
+					if (threshold <= 64) {
+						earlier = earlier & 255;
+					}
+					leader_run = (earlier << 8) | entry;
 				}
 			}
 		}
@@ -120,8 +127,8 @@ tile_histogram_add: fn (key: u32, ranks: bool) -> u32 {
 		if (ranks) {
 			let run: u32 = subgroup_broadcast_u32(leader_run, leader_lane);
 			// Every lane takes part in the count, so it stays a collective of the whole subgroup.
-			let earlier_matching: u32 = subgroup_exclusive_count(key == leader_key);
-			if (key == leader_key) {
+			let earlier_matching: u32 = subgroup_exclusive_count(matches);
+			if (matches) {
 				packed_rank = run + (earlier_matching << 8);
 			}
 		}
@@ -131,16 +138,45 @@ tile_histogram_add: fn (key: u32, ranks: bool) -> u32 {
 	return packed_rank;
 }
 
-// Returns the pixels histogram entry `entry` counted for its key, or zero when the entry holds no key.
-tile_histogram_pixels: fn (entry: u32) -> u32 {
+// Returns the pixels histogram entry `entry` counted for its slot, one byte a tile, or for the whole quad in pixel
+// lists, or zero when the entry holds no slot.
+tile_histogram_tile_pixels: fn (entry: u32) -> u32 {
 	if (atomic_load(tile_histogram_keys[entry]) == NO_EVALUATION) {
 		return 0;
 	}
 	return atomic_load(tile_histogram_counts[entry]);
 }
 
-// Returns whether a slot's list holds its tile of histogram key `pixels` pixels as one entry: the lists hold tiles, and
-// the slot covers at least `threshold` of the tile's pixels. The slot's other pixels are listed one by one.
-tile_histogram_lists_tile: fn (pixels: u32, tiles: u32, threshold: u32) -> bool {
-	return tiles != 0 && pixels >= threshold;
+// Returns whether a slot's list holds its tile of `pixels` pixels as one entry: the slot covers some of the tile, and
+// at least `threshold` of its pixels. The slot's other pixels are listed one by one, and a threshold above 64 lists no
+// tile.
+tile_histogram_lists_tile: fn (pixels: u32, threshold: u32) -> bool {
+	return pixels != 0 && pixels >= threshold;
+}
+
+// Splits what one slot of a quad adds to its list from its tile pixels, as `tile_histogram_tile_pixels` gives them:
+// each tile `tile_histogram_lists_tile` holds is one entry, and the pixels of the others follow in tile order. The
+// start of a listed tile's pixels is 255, past any run's, because the slot's three other tiles hold at most 192
+// pixels. Both the count and mapping passes split quads here, so they agree on every list. A pixel list's entry counts
+// the whole quad, which is all pixels, starting at the run's base.
+tile_histogram_split: fn (tile_pixels: u32, threshold: u32) -> TileHistogramSplit {
+	if (threshold > 64) {
+		return TileHistogramSplit(0, 0, tile_pixels, 0);
+	}
+	let tiles: u32 = 0;
+	let idle_threads: u32 = 0;
+	let pixels: u32 = 0;
+	let starts: u32 = 0;
+	for (let child: u32 = 0; child < 4; child = child + 1) {
+		let child_pixels: u32 = (tile_pixels >> (child * 8)) & 255;
+		if (tile_histogram_lists_tile(child_pixels, threshold)) {
+			tiles = tiles + 1;
+			idle_threads = idle_threads + 64 - child_pixels;
+			starts = starts | (255 << (child * 8));
+		} else {
+			starts = starts | (pixels << (child * 8));
+			pixels = pixels + child_pixels;
+		}
+	}
+	return TileHistogramSplit(tiles, idle_threads, pixels, starts);
 }

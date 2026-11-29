@@ -4,11 +4,12 @@
 // slot: materials that compile to one evaluation pipeline share a slot. Material evaluation reads the same buffers
 // through `visibility_buffer.besl`, which declares them read-only.
 
-// Each evaluation slot's list: every entry, then, for tile lists, how many of them are tiles, and how many threads
-// those tiles leave free, at the pixels of other slots, to shade the slot's pixels listed one by one.
+// Each evaluation slot's list: how many of its entries are tiles and how many are pixels, which follow the tiles, and
+// how many threads the tiles leave free, at the pixels of other slots, to shade the pixels. A pixel list holds no
+// tiles.
 MaterialCount: struct {
-	material_count: atomicu32[1024],
 	material_tiles: atomicu32[1024],
+	material_pixels: atomicu32[1024],
 	material_idle_threads: atomicu32[1024],
 }
 

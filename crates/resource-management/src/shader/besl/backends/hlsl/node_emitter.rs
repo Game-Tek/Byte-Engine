@@ -15,6 +15,10 @@ pub(crate) fn specialization_defines(constants: &[SpecializationConstant]) -> St
 				let _ = writeln!(defines, "#define SPEC_CONSTANT_{} {value}", constant.id);
 				continue;
 			}
+			SpecializationValue::U32(value) => {
+				let _ = writeln!(defines, "#define SPEC_CONSTANT_{} {value}u", constant.id);
+				continue;
+			}
 			SpecializationValue::F32(bits) => std::slice::from_ref(bits),
 			SpecializationValue::Vec3f(bits) => bits,
 			SpecializationValue::Vec4f(bits) => bits,

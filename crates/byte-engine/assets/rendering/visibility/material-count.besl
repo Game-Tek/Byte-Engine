@@ -8,6 +8,21 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
 use ::byte_engine::rendering::visibility::layouts::pixel_materials::*;
 
+// Adds what `slot` takes of one quad, its `tile_pixels` as `tile_histogram_tile_pixels` counts them, to the slot's
+// counts at tile `threshold`: one atomic for each sum that isn't zero, so a quad of one slot adds once.
+material_count_add: fn (material_dispatch: MaterialDispatch, slot: u32, tile_pixels: u32, threshold: u32) -> void {
+	let split: TileHistogramSplit = tile_histogram_split(tile_pixels, threshold);
+	if (split.tiles != 0) {
+		atomic_add(material_dispatch.material_count_buffer.material_tiles[slot], split.tiles);
+	}
+	if (split.idle_threads != 0) {
+		atomic_add(material_dispatch.material_count_buffer.material_idle_threads[slot], split.idle_threads);
+	}
+	if (split.pixels != 0) {
+		atomic_add(material_dispatch.material_count_buffer.material_pixels[slot], split.pixels);
+	}
+}
+
 main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch) -> void {
 	let child: u32 = input.thread_idx / 64;
 	let tile: vec2u = material_dispatch_tile(input.thread_id, child);
@@ -16,24 +31,26 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch) 
 
 	tile_histogram_clear(input.thread_idx);
 	workgroup_barrier();
-	// Counting needs no ranks.
-	tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, false);
+	tile_quad_vote(evaluation_index);
 	workgroup_barrier();
 
-	// Each occupied histogram entry adds its slot's entries once the quad's histogram is complete: one atomic for each
-	// sum that isn't zero, so a quad of one slot adds once.
-	let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
-	if (tile_pixels != 0) {
-		let slot: u32 = atomic_load(tile_histogram_keys[input.thread_idx]);
-		let split: TileHistogramSplit = tile_histogram_split(tile_pixels, TILE_THRESHOLD);
-		if (split.tiles != 0) {
-			atomic_add(material_dispatch.material_count_buffer.material_tiles[slot], split.tiles);
+	// Every thread reads the same vote, so the whole workgroup takes one branch, and its barrier.
+	let quad_slot: u32 = atomic_load(tile_quad_votes[0]);
+	if (quad_slot == QUAD_MIXED) {
+		// Counting needs no ranks.
+		tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, false);
+		workgroup_barrier();
+		// Each occupied histogram entry adds its slot's entries once the quad's histogram is complete.
+		let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
+		if (tile_pixels != 0) {
+			material_count_add(
+				material_dispatch,
+				atomic_load(tile_histogram_keys[input.thread_idx]),
+				tile_pixels,
+				TILE_THRESHOLD
+			);
 		}
-		if (split.idle_threads != 0) {
-			atomic_add(material_dispatch.material_count_buffer.material_idle_threads[slot], split.idle_threads);
-		}
-		if (split.pixels != 0) {
-			atomic_add(material_dispatch.material_count_buffer.material_pixels[slot], split.pixels);
-		}
+	} else if (quad_slot != NO_EVALUATION && input.thread_idx == 0) {
+		material_count_add(material_dispatch, quad_slot, tile_quad_pixels(TILE_THRESHOLD), TILE_THRESHOLD);
 	}
 }

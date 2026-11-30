@@ -103,6 +103,18 @@ The count and mapping passes share their tile code in
   tile order, and replaces the slot's counts with where each tile's pixels start
   in the run, so each pixel writes at the run's base, its tile's start, and its
   rank.
+- **No histogram for a quad of one slot.** Before the histogram, each subgroup
+  votes its slot, or mixed when its lanes disagree, with `tile_quad_vote`: one
+  compare-exchange records the first vote, and a vote that differs marks the
+  quad mixed. After a barrier every thread reads the same vote, so the whole
+  workgroup takes one branch. A mixed quad runs the histogram as above. A quad
+  of one slot skips it: its first thread flushes the slot with
+  `tile_quad_pixels`, every tile whole, and a pixel list's pixels rank by
+  thread, which is tile order. A quad no surface covers flushes nothing. A
+  mixed quad pays the vote and one more barrier, and a quad of one slot in a
+  tile list writes no pixel, so it skips the barrier before the pixel writes.
+  The vote and the skip are this engine's own construction, so measure the
+  prepass kicks before you change them.
 
 The offset pass scans each slot's tiles and pixels into offsets, starts each
 slot's tile cursor at its offset and its pixel cursor after its tiles, and
@@ -336,6 +348,10 @@ drawn.
 - **Keep each tile's count in its own byte.** A histogram entry counts the
   quad's four tiles in four bytes, and a pixel's start in the run is a byte too.
   A wider workgroup, or tiles of more than 255 pixels, needs wider fields.
+- **Vote before the histogram, in uniform control flow.** Every thread calls
+  `tile_quad_vote` after the clear's barrier, and reads `tile_quad_votes` after
+  the next one. The vote is the same for every thread, so each barrier inside
+  a branch is reached by the whole workgroup or by none of it.
 - **Split quads in one place.** The count and mapping passes both call
   `tile_histogram_split`. If the two split a quad differently, the mapping pass
   writes past the entries the count pass reserved.
@@ -414,7 +430,9 @@ drawn.
   dispatches come in rows and count the leftover pixels, and that only the
   opaque phase clears uncovered pixels.
 - The visibility tests also check that a slot of a quad takes its tiles, and
-  its pixels, in one run each, in tile order.
+  its pixels, in one run each, in tile order, and that a quad of one slot, a
+  quad of two slots whose subgroups each show one, and a quad no surface covers
+  count and reserve what the histogram would give them in every kind of list.
 - The visibility generator tests run the list source of a tile list in the
   BESL VM, at the default threshold and at 64, and check that each of the
   slot's pixels is shaded once, through its tile, an idle thread's claim, or

@@ -15,12 +15,18 @@ use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
 MATERIAL_DISPATCH_ENTRIES: const u32 = 256;
 // No evaluation slot: the pixel shows no surface, or a histogram entry holds no slot yet.
 NO_EVALUATION: const u32 = 4294967295;
+// The quad vote before any subgroup votes, and once two subgroups disagree or one holds two slots. Neither is a slot.
+QUAD_UNVOTED: const u32 = 4294967294;
+QUAD_MIXED: const u32 = 4294967293;
 
 // One quad's distinct slots and, for each, the pixels it covers of each of the quad's four tiles: tile `child` in bits
 // `child * 8` to `child * 8 + 7`. A tile has 64 pixels, so no count carries into the next tile's. Pixel lists, whose
 // threshold is above 64, list no tile, so they count a slot's pixels of the whole quad in the entry instead.
 tile_histogram_keys: workgroup<atomicu32, 256>;
 tile_histogram_counts: workgroup<atomicu32, 256>;
+// The quad's vote on whether every pixel shows one slot: see `tile_quad_vote`. After the vote and a barrier, it holds
+// the slot every pixel shows, `NO_EVALUATION` when no surface covers any of them, or `QUAD_MIXED`.
+tile_quad_votes: workgroup<atomicu32, 1>;
 
 // The `TileHistogramSplit` struct is what one slot of a quad adds to its list: the tiles it lists, the threads they
 // leave idle, its pixels of the quad's other tiles, and where each tile's pixels start among those, a byte a tile.
@@ -68,6 +74,41 @@ material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispa
 tile_histogram_clear: fn (thread_idx: u32) -> void {
 	atomic_store(tile_histogram_keys[thread_idx], NO_EVALUATION);
 	atomic_store(tile_histogram_counts[thread_idx], 0);
+	if (thread_idx == 0) {
+		atomic_store(tile_quad_votes[0], QUAD_UNVOTED);
+	}
+}
+
+// Votes the subgroup's slot, `key`, into the quad vote: the slot when every lane shows it, no surface included, and
+// `QUAD_MIXED` otherwise. One compare-exchange a subgroup records the first vote; a later vote that differs marks the
+// quad mixed. Every thread of the workgroup calls it once, after `tile_histogram_clear` and a barrier; read
+// `tile_quad_votes[0]` after another barrier.
+//
+// Most quads show one slot, and a quad of one slot needs no histogram: every tile of it is the slot's, and its pixels
+// rank by thread. The passes then skip `tile_histogram_add` and flush the quad from one thread. This is the engine's
+// own construction, not a published method.
+tile_quad_vote: fn (key: u32) -> void {
+	let first: u32 = subgroup_broadcast_u32(key, 0);
+	let vote: u32 = first;
+	if (subgroup_ballot_any(subgroup_ballot(key != first))) {
+		vote = QUAD_MIXED;
+	}
+	if (subgroup_lane_index() == 0) {
+		let found: u32 = atomic_compare_exchange(tile_quad_votes[0], QUAD_UNVOTED, vote);
+		if (found != QUAD_UNVOTED && found != vote) {
+			atomic_store(tile_quad_votes[0], QUAD_MIXED);
+		}
+	}
+}
+
+// Returns the tile pixels of a quad every pixel of which shows one slot, as `tile_histogram_tile_pixels` would count
+// them: 64 in each tile's byte, or 256 for the whole quad in pixel lists.
+tile_quad_pixels: fn (threshold: u32) -> u32 {
+	if (threshold > 64) {
+		return 256;
+	}
+	// 0x40404040.
+	return 1077952576;
 }
 
 // Counts the pixel of tile `child` in the histogram under its slot `key`, and, with `ranks`, returns where it went:

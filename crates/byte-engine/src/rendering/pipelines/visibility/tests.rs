@@ -2457,6 +2457,51 @@ fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 	);
 }
 
+/// Verifies a quad the vote finds of one slot, a quad whose subgroups each show one slot but not the same one, and a
+/// quad no surface covers count and reserve what the histogram would give them, in every kind of list.
+#[test]
+fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entries() {
+	// Each quad is 16 x 16 pixels; the two slots split the second along its tile columns, so every subgroup, an 8 x 4
+	// half of a tile, shows one slot.
+	let quads: [(&str, fn(u32) -> u32); 3] = [
+		("one slot", |_| 0),
+		("two slots", |x| u32::from(x >= 8)),
+		("no surface", |_| u32::MAX),
+	];
+	for kind in [ListKind::Pixels, ListKind::Tiles(32), ListKind::Tiles(64)] {
+		let count_program = prepass_for("material-count.besl", kind);
+		let mapping_program = prepass_for("pixel-mapping.besl", kind);
+		for (name, instance_of) in quads {
+			let mut tables = mesh_materials(&count_program, [0, 1]);
+			let mut instance_indices = instance_texture(QUAD_WIDTH, |texel| instance_of(texel as u32 % QUAD_WIDTH));
+			let mut counts = count_program.buffer(MATERIAL_COUNT);
+			run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
+			let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
+			let mut run = MappingRun::new(&mapping_program, QUAD_WIDTH);
+			run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
+
+			for slot in [0, 1] {
+				let pixels = (0..QUAD_WIDTH).filter(|&x| instance_of(x) == slot).count() as u32 * QUAD_WIDTH;
+				// Every tile a slot covers it covers whole, so a tile list lists it.
+				let expected = match kind {
+					ListKind::Pixels => [0, pixels, 0],
+					ListKind::Tiles(_) => [pixels / 64, 0, 0],
+				};
+				assert_eq!(
+					[TILES, PIXELS, IDLE_THREADS].map(|member| read_slot(&counts, member, slot as usize)),
+					expected,
+					"Slot {slot} of the quad of {name} counted the wrong entries ({kind:?})."
+				);
+				assert_eq!(
+					[TILE_CURSOR, PIXEL_CURSOR].map(|member| read_slot(&material_offset_scratch, member, slot as usize)),
+					[expected[0], expected[1]],
+					"Slot {slot} of the quad of {name} reserved the wrong entries ({kind:?})."
+				);
+			}
+		}
+	}
+}
+
 /// Verifies one slot of a quad takes its listed tiles as one run, in tile order, and its pixels of the quad's other tiles
 /// as one run after them, tile by tile, at a threshold of 64, where only a tile wholly of the slot is listed.
 #[test]

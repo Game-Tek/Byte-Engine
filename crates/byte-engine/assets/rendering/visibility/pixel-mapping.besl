@@ -21,6 +21,43 @@ tile_mapping_bases: workgroup<u32, 256>;
 
 PIXEL_MAPPING_CAPACITY: const u32 = 8294400;
 
+// Reserves what `slot` takes of one quad, its `tile_pixels` as `tile_histogram_tile_pixels` counts them, in the
+// slot's list at tile `threshold`: a run for its listed tiles, which it writes, and a run for its pixels, whose start
+// it keeps in `tile_mapping_bases[entry]`. It then replaces histogram entry `entry`'s tile pixels with where each
+// tile's pixels start in the run, which no thread reads as counts any more. A pixel list's pixels all start at the
+// run's base, so it keeps no starts.
+map_quad_entries: fn (
+	thread_id: vec2u,
+	material_dispatch: MaterialDispatch,
+	slot: u32,
+	entry: u32,
+	tile_pixels: u32,
+	threshold: u32
+) -> void {
+	let split: TileHistogramSplit = tile_histogram_split(tile_pixels, threshold);
+	if (split.tiles != 0) {
+		let tile_entry: u32 = atomic_add(material_dispatch.material_offset_scratch_buffer.material_tile_cursor[slot], split.tiles);
+		for (let tile_child: u32 = 0; tile_child < 4; tile_child = tile_child + 1) {
+			if (tile_histogram_lists_tile((tile_pixels >> (tile_child * 8)) & 255, threshold)) {
+				if (tile_entry < PIXEL_MAPPING_CAPACITY) {
+					let listed_tile: vec2u = material_dispatch_tile(thread_id, tile_child);
+					material_dispatch.pixel_mapping_buffer.pixel_mapping[tile_entry] = vec2u16(listed_tile.x + 1, listed_tile.y + 1);
+				}
+				tile_entry = tile_entry + 1;
+			}
+		}
+	}
+	if (split.pixels != 0) {
+		tile_mapping_bases[entry] = atomic_add(
+			material_dispatch.material_offset_scratch_buffer.material_pixel_cursor[slot],
+			split.pixels
+		);
+	}
+	if (threshold <= 64) {
+		atomic_store(tile_histogram_counts[entry], split.starts);
+	}
+}
+
 main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, material_evaluation: MaterialEvaluation) -> void {
 	let child: u32 = input.thread_idx / 64;
 	let tile: vec2u = material_dispatch_tile(input.thread_id, child);
@@ -29,43 +66,44 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 
 	tile_histogram_clear(input.thread_idx);
 	workgroup_barrier();
-	// Each pixel's rank among the quad's pixels of its slot and tile, in the upper bits, with its histogram entry in the
-	// low eight. Packing them keeps one value live across barriers. At a threshold of 1 every tile a slot covers is
-	// listed, so no pixel needs a rank.
-	let packed_rank: u32 = tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, TILE_THRESHOLD > 1);
+	tile_quad_vote(evaluation_index);
 	workgroup_barrier();
 
-	// One thread per occupied histogram entry reserves the quad's entries in its slot's list: a run for its listed
-	// tiles, which it writes itself, and a run for its pixels. It then replaces the entry's tile pixels with where each
-	// tile's pixels start in the run, which no thread reads as counts after the barrier above. A pixel list's pixels
-	// all start at the run's base, so it keeps no starts.
-	let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
-	if (tile_pixels != 0) {
-		let slot: u32 = atomic_load(tile_histogram_keys[input.thread_idx]);
-		let split: TileHistogramSplit = tile_histogram_split(tile_pixels, TILE_THRESHOLD);
-		if (split.tiles != 0) {
-			let tile_entry: u32 = atomic_add(material_dispatch.material_offset_scratch_buffer.material_tile_cursor[slot], split.tiles);
-			for (let tile_child: u32 = 0; tile_child < 4; tile_child = tile_child + 1) {
-				if (tile_histogram_lists_tile((tile_pixels >> (tile_child * 8)) & 255, TILE_THRESHOLD)) {
-					if (tile_entry < PIXEL_MAPPING_CAPACITY) {
-						let listed_tile: vec2u = material_dispatch_tile(input.thread_id, tile_child);
-						material_dispatch.pixel_mapping_buffer.pixel_mapping[tile_entry] = vec2u16(listed_tile.x + 1, listed_tile.y + 1);
-					}
-					tile_entry = tile_entry + 1;
-				}
-			}
-		}
-		if (split.pixels != 0) {
-			tile_mapping_bases[input.thread_idx] = atomic_add(
-				material_dispatch.material_offset_scratch_buffer.material_pixel_cursor[slot],
-				split.pixels
+	// Each pixel's rank among the quad's pixels of its slot and tile, in the upper bits, with its histogram entry in the
+	// low eight. Packing them keeps one value live across barriers. Every thread reads the same vote, so the whole
+	// workgroup takes one branch, and its barriers.
+	let packed_rank: u32 = NO_EVALUATION;
+	let quad_slot: u32 = atomic_load(tile_quad_votes[0]);
+	if (quad_slot == QUAD_MIXED) {
+		// At a threshold of 1 every tile a slot covers is listed, so no pixel needs a rank.
+		packed_rank = tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, TILE_THRESHOLD > 1);
+		workgroup_barrier();
+		// One thread per occupied histogram entry reserves the quad's entries in its slot's list.
+		let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
+		if (tile_pixels != 0) {
+			map_quad_entries(
+				input.thread_id,
+				material_dispatch,
+				atomic_load(tile_histogram_keys[input.thread_idx]),
+				input.thread_idx,
+				tile_pixels,
+				TILE_THRESHOLD
 			);
 		}
-		if (TILE_THRESHOLD <= 64) {
-			atomic_store(tile_histogram_counts[input.thread_idx], split.starts);
+		if (TILE_THRESHOLD > 1) {
+			workgroup_barrier();
+		}
+	} else if (quad_slot != NO_EVALUATION) {
+		// A quad of one slot reserves from its first thread, as histogram entry 0. A tile list lists all four of its
+		// tiles, so no pixel writes; a pixel list's pixels rank by thread, which is tile order.
+		if (input.thread_idx == 0) {
+			map_quad_entries(input.thread_id, material_dispatch, quad_slot, 0, tile_quad_pixels(TILE_THRESHOLD), TILE_THRESHOLD);
+		}
+		if (TILE_THRESHOLD > 64) {
+			packed_rank = input.thread_idx << 8;
+			workgroup_barrier();
 		}
 	}
-	workgroup_barrier();
 
 	// A pixel without an evaluation has no rank, and a pixel of a listed tile has no run; neither writes anything.
 	if (packed_rank != NO_EVALUATION) {

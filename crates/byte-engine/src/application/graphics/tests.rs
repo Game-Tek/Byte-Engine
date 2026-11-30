@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn gamepad_analog_settings_keep_the_dead_zone_in_order_and_the_curve_above_zero() {
+fn gamepad_analog_settings_keep_each_dead_zone_in_order_and_the_curve_above_zero() {
 	use crate::configuration::{ConfigurationValue, apply_setting};
 	let set = |analog, name, value: f64| {
 		apply_setting(
@@ -11,26 +11,33 @@ fn gamepad_analog_settings_keep_the_dead_zone_in_order_and_the_curve_above_zero(
 			name,
 			&ConfigurationValue::Float(value),
 		)
-		.map(|(analog, _)| (analog.dead_zone.bounds(), analog.curve))
+		.map(|(analog, _)| (analog.stick_dead_zone.bounds(), analog.trigger_dead_zone.bounds(), analog.curve))
 	};
 	let narrow = GamepadAnalog {
-		dead_zone: input::DeadZone::new(0.1, 0.5).unwrap(),
-		curve: 1.0,
-		actuation: input::Actuation::DEFAULT,
+		stick_dead_zone: input::DeadZone::new(0.1, 0.5).unwrap(),
+		..GamepadAnalog::DEFAULT
 	};
 
-	assert_eq!(set(GamepadAnalog::DEFAULT, "dead-zone.inner", 0.15), Ok(((0.15, 1.0), 1.0)));
-	assert_eq!(set(narrow, "dead-zone.outer", 0.9), Ok(((0.1, 0.9), 1.0)));
+	// Sticks start with a dead zone and triggers without one.
+	assert_eq!(
+		set(GamepadAnalog::DEFAULT, "response-curve", 1.0),
+		Ok(((0.15, 1.0), (0.0, 1.0), 1.0))
+	);
+	assert_eq!(
+		set(GamepadAnalog::DEFAULT, "trigger-dead-zone.inner", 0.05),
+		Ok(((0.15, 1.0), (0.05, 1.0), 1.0))
+	);
+	assert_eq!(set(narrow, "stick-dead-zone.outer", 0.9), Ok(((0.1, 0.9), (0.0, 1.0), 1.0)));
 	assert!(
-		set(narrow, "dead-zone.inner", 0.5).is_err(),
+		set(narrow, "stick-dead-zone.inner", 0.5).is_err(),
 		"an inner bound at the outer one"
 	);
 	assert!(
-		set(narrow, "dead-zone.outer", 0.05).is_err(),
+		set(narrow, "stick-dead-zone.outer", 0.05).is_err(),
 		"an outer bound below the inner one"
 	);
-	assert!(set(narrow, "dead-zone.outer", 1.5).is_err(), "an outer bound above 1");
-	assert_eq!(set(narrow, "response-curve", 2.0), Ok(((0.1, 0.5), 2.0)));
+	assert!(set(narrow, "trigger-dead-zone.outer", 1.5).is_err(), "an outer bound above 1");
+	assert_eq!(set(narrow, "response-curve", 2.0), Ok(((0.1, 0.5), (0.0, 1.0), 2.0)));
 	assert!(set(narrow, "response-curve", 0.0).is_err(), "an exponent of 0");
 }
 

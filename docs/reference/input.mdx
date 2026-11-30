@@ -201,7 +201,8 @@ sign.
 | Rule | Value |
 | --- | --- |
 | Binding | A binding's own dead zone applies when it sets one. Inner 0 and outer 1 leave its values unchanged. |
-| Device class | A binding without its own dead zone takes its source's device class dead zone, which is none unless the application sets one. The `input.gamepad.dead-zone.inner` and `input.gamepad.dead-zone.outer` [runtime settings](/docs/reference/parameters#runtime-settings) set the gamepad's. |
+| Device class | A binding without its own dead zone takes its source's device class dead zone for the value's kind: one for Float values, such as triggers, and one for Vector2 and Circle values, such as sticks. Each is none unless the application sets it. |
+| Gamepad | Sticks take a dead zone from 0.15 to 1, and triggers none, so a resting stick reads zero and a trigger keeps its whole travel for [actuation](#actuation). The `input.gamepad.stick-dead-zone.` and `input.gamepad.trigger-dead-zone.` [runtime settings](/docs/reference/parameters#runtime-settings) change them. |
 | Other values | Boolean, Vector3, Sphere, and every other value pass through unchanged. |
 
 ## Response curves

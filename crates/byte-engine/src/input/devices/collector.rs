@@ -109,11 +109,18 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		class
 	}
 
-	/// Sets the dead zone of every Float and Vector2 trigger of `class`, for each binding that sets none of its own,
-	/// such as a gamepad's from the player's settings. `None` removes it. It applies from the next pull.
+	/// Sets the dead zone of every Float trigger of `class`, such as a gamepad's analog triggers, for each binding that
+	/// sets none of its own. `None` removes it. It applies from the next pull.
 	/// See [Dead zones](/docs/reference/input#dead-zones).
-	pub fn set_dead_zone(&mut self, class: DeviceClassHandle, dead_zone: Option<DeadZone>) {
-		self.analog[class.index() as usize].dead_zone = dead_zone;
+	pub fn set_float_dead_zone(&mut self, class: DeviceClassHandle, dead_zone: Option<DeadZone>) {
+		self.analog[class.index() as usize].float_dead_zone = dead_zone;
+	}
+
+	/// Sets the dead zone of every Vector2 and Circle trigger of `class`, such as a gamepad's sticks, for each binding
+	/// that sets none of its own. `None` removes it. It applies from the next pull.
+	/// See [Dead zones](/docs/reference/input#dead-zones).
+	pub fn set_vector_dead_zone(&mut self, class: DeviceClassHandle, dead_zone: Option<DeadZone>) {
+		self.analog[class.index() as usize].vector_dead_zone = dead_zone;
 	}
 
 	/// Sets the press and release points of every Float trigger of `class` bound to a Boolean action, for each binding

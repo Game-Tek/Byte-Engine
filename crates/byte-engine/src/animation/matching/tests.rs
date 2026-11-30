@@ -4,9 +4,9 @@
 use resource_management::{
 	Reference,
 	resources::{
-		animation::{Animation, NodeTrack, RotationCurve, TranslationCurve},
-		motion_database::MotionDatabase,
-		skeleton::{LocalTransform, Skeleton, SkeletonNode},
+		geometry::animation::{Animation, NodeTrack, RotationCurve, TranslationCurve},
+		geometry::motion_database::MotionDatabase,
+		geometry::skeleton::{LocalTransform, Skeleton, SkeletonNode},
 	},
 };
 

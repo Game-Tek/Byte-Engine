@@ -3,12 +3,11 @@
 //!
 //! A tile shader declares its results as `output<vec4f, LOCATION>` and writes them with `write(output, pixel, value)`
 //! inside the tile its invocation runs in. On Metal those outputs become color attachments of the render pass that
-//! dispatches the tile function. GLSL and HLSL have no tile functions, so [`lower_for`] rewrites the shader into a
+//! dispatches the tile function. GLSL and HLSL have no tile functions, so [`lower_as_compute`] rewrites the shader into a
 //! compute shader whose outputs are write-only storage images in the [`TILE_OUTPUTS_LAYOUT`] set, before reflection,
 //! and the ordinary compute lowering does the rest.
 
-use super::platform::PlatformShaderLanguage;
-use crate::resources::material::{TileInterface, TileOutput};
+use crate::resources::shading::material::{TileInterface, TileOutput};
 use crate::shader::generator::Stages;
 
 /// The page section that specifies tile shaders, which errors about them link to.
@@ -34,7 +33,7 @@ pub(crate) fn workgroup_bytes(besl_type: &str) -> Option<u32> {
 /// Returns the interface of tile shader `program` running on `tile` x `tile` pixel tiles, after checking its outputs.
 ///
 /// A tile shader writes one to eight `vec4f` outputs with distinct locations below eight, none of them arrays. `name`
-/// names the shader in errors. Call it before [`lower_for`], which can replace the outputs.
+/// names the shader in errors. Call it before [`lower_as_compute`], which replaces the outputs.
 pub(crate) fn reflect(tile: u32, name: &str, program: &besl::Program) -> Result<TileInterface, String> {
 	let docs = || crate::online_docs_url(TILE_ENTRY_DOCS_PATH);
 	let mut outputs = Vec::new();
@@ -90,28 +89,6 @@ pub(crate) fn reflect(tile: u32, name: &str, program: &besl::Program) -> Result<
 	})
 }
 
-/// Returns the stage that `language` runs a shader of `stage` as, after rewriting `program` for it.
-///
-/// Metal runs a `Tile` shader as a tile function, unchanged. Other platforms run it as a compute shader: the tile
-/// stage's rules are checked while the program still has its outputs, and [`lower_as_compute`] then rewrites it.
-/// Every other stage runs as itself. `name` names the shader in errors.
-pub(crate) fn lower_for(
-	language: PlatformShaderLanguage,
-	stage: Stages,
-	name: &str,
-	program: &mut besl::Program,
-) -> Result<Stages, String> {
-	let Stages::Tile { local_size, .. } = stage else {
-		return Ok(stage);
-	};
-	if language.is_msl() {
-		return Ok(stage);
-	}
-	super::validate_stage(stage, name, program)?;
-	lower_as_compute(program)?;
-	Ok(Stages::Compute { local_size })
-}
-
 /// Rewrites tile shader `program` into the compute shader that platforms without tile functions run instead.
 ///
 /// Each output becomes a write-only, formatless storage image in the [`TILE_OUTPUTS_LAYOUT`] set, a set of its own that
@@ -119,7 +96,7 @@ pub(crate) fn lower_for(
 /// `write`, and `output_extent()` reads the size of the first output, so the program is an ordinary compute shader.
 /// Call it after [`reflect`] and after checking the tile stage's rules, and before evaluating the program's sets, so
 /// the outputs set is reflected like any other.
-fn lower_as_compute(program: &mut besl::Program) -> Result<(), String> {
+pub(crate) fn lower_as_compute(program: &mut besl::Program) -> Result<(), String> {
 	let mut outputs = collect_outputs(program);
 	outputs.sort_by_key(|output| match program[output].node() {
 		besl::Nodes::Output { location, .. } => *location,
@@ -255,7 +232,10 @@ mod tests {
 
 	use super::*;
 	use crate::shader::{
-		besl::evaluation::{BindingKind, ProgramEvaluation},
+		besl::{
+			backends::platform::PlatformShaderLanguage,
+			evaluation::{BindingKind, ProgramEvaluation},
+		},
 		generator::ShaderGenerationSettings,
 	};
 
@@ -287,7 +267,9 @@ mod tests {
 				besl::compile_to_besl(TILE_SOURCE, besl::Program::new(&builtins)).expect("the tile shader should link");
 			reflect(16, "tile.besl", &program).expect("the tile shader's outputs should reflect");
 
-			let lowered = lower_for(language, stage, "tile.besl", &mut program).expect("the tile shader should lower");
+			let lowered = language
+				.lower_stage(stage, "tile.besl", &mut program)
+				.expect("the tile shader should lower");
 
 			assert!(matches!(lowered, Stages::Compute { local_size } if local_size == Extent::square(16)));
 			super::super::validate_stage(lowered, "tile.besl", &program)

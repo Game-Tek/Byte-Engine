@@ -5,7 +5,7 @@
 use besl::vm::{ExecutableProgram, Value};
 
 use crate::rendering::render_pass::simple_compute::compile_test_program;
-use crate::rendering::shader_vm_test::{compile, run_at};
+use crate::rendering::shaders::shader_vm_test::{compile, run_at};
 
 const CAPACITY: u32 = 4096;
 

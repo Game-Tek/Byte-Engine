@@ -225,9 +225,34 @@ pub fn compile_to_besl<'b>(source: &str, program: Program<'b>) -> Result<Program
 	lexer::lex_with_root(program, parser_root_node).map_err(CompilationError::Lex)
 }
 
+/// The `LexError` enum reports why a parsed program could not be linked, so callers can show the cause to shader
+/// authors.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LexError {
+	/// A program that does not follow a BESL rule. The message names the rule and its most likely cause.
+	Invalid {
+		message: String,
+	},
+	FunctionCallParametersDoNotMatchFunctionParameters,
+	/// A bare name or a call that no declaration before it declares.
+	UndeclaredName {
+		name: String,
+	},
+	ReferenceToUndefinedType {
+		type_name: String,
+	},
+}
+
+impl LexError {
+	/// Reports a rule violation. Write `message` as a succinct error followed by its most likely cause.
+	pub(crate) fn invalid(message: impl Into<String>) -> Self {
+		LexError::Invalid { message: message.into() }
+	}
+}
+
 #[derive(Debug)]
 pub enum CompilationError {
 	Tokenization,
 	Parsing(parser::ParsingFailReasons),
-	Lex(lexer::LexError),
+	Lex(LexError),
 }

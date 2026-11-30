@@ -16,8 +16,8 @@ use utils::Extent;
 
 use super::{ComputeStage, Pipelines, record_compute_stages};
 use crate::rendering::PipelineManagerClient;
-use crate::rendering::pipelines::visibility::layout::SHADOW_VIEW_COUNT;
-use crate::rendering::pipelines::visibility::set_layouts;
+use crate::rendering::pipelines::visibility::layout::VIEW_COUNT;
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 
 /// The pyramid has a fixed extent, so its mip count does not depend on the sink's. Culling maps it over the whole
@@ -74,9 +74,9 @@ pub(super) struct OcclusionCulling {
 	/// The base and tail pipelines.
 	pipelines: Pipelines<2>,
 	/// How many meshlets the task stage kept for each view, which it adds to in a frame that counts them.
-	kept_meshlets: ghi::BufferHandle<[u32; SHADOW_VIEW_COUNT]>,
+	kept_meshlets: ghi::BufferHandle<[u32; VIEW_COUNT]>,
 	/// Each frame's copy of the counts, which the CPU reads once the frame completes.
-	kept_meshlets_readback: ghi::BufferHandle<[u32; SHADOW_VIEW_COUNT]>,
+	kept_meshlets_readback: ghi::BufferHandle<[u32; VIEW_COUNT]>,
 }
 
 impl OcclusionCulling {
@@ -97,7 +97,7 @@ impl OcclusionCulling {
 		// every frame in flight. The record of unoccluded meshlets carries over to the next frame the same way.
 		// The seed rounds each depth toward the far plane before storing it in 16 bits, so culling stays conservative.
 		let max_depth_pyramid = context.build_image(
-			ghi::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Storage | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Storage | ghi::Uses::Image)
 				.name("Max Depth Pyramid")
 				.extent(Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT))
 				.mip_levels(MAX_DEPTH_PYRAMID_MIP_COUNT),
@@ -105,12 +105,12 @@ impl OcclusionCulling {
 		// The seed fetches exact texels, so the sampler only completes the descriptor.
 		let point_sampler = context.build_sampler(super::point_sampler());
 		let visibility = context.build_buffer::<[u32]>(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Occlusion Visibility")
 				.length(meshlet_groups as usize),
 		);
 		let kept_meshlets = context
-			.build_buffer(ghi::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Kept Meshlets"));
+			.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Kept Meshlets"));
 		let kept_meshlets_readback = context.build_buffer(super::readback_buffer("Kept Meshlets Readback"));
 		let descriptor_set =
 			set_layouts::create_set(context, set_layouts::OCCLUSION, "Occlusion Culling Descriptor Set", |set| {
@@ -159,14 +159,14 @@ impl OcclusionCulling {
 
 	/// Returns the buffer of kept-meshlet counts, to clear before a frame's first meshlet pass, and the copy that
 	/// hands the frame's counts to [`Self::kept_meshlets`], to record after its last. Record both only in a frame whose
-	/// [`ShaderFrame::counts_meshlets`](crate::rendering::pipelines::visibility::shader_data::ShaderFrame) is set.
+	/// [`ShaderFrame::counts_meshlets`](crate::rendering::pipelines::visibility::layout::shader_data::ShaderFrame) is set.
 	pub(super) fn kept_meshlet_count(&self) -> (ghi::BaseBufferHandle, ghi::BufferCopyDescriptor) {
 		let copy = ghi::BufferCopyDescriptor::new(
 			self.kept_meshlets.into(),
 			0,
 			self.kept_meshlets_readback.into(),
 			0,
-			size_of::<[u32; SHADOW_VIEW_COUNT]>(),
+			size_of::<[u32; VIEW_COUNT]>(),
 		);
 		(self.kept_meshlets.into(), copy)
 	}
@@ -174,8 +174,8 @@ impl OcclusionCulling {
 	/// Returns how many meshlets each view of the scene's `views` kept in the frame that completed when `frame`
 	/// started, or `None` before any frame of this sequence completed. The counts mean something only when that frame
 	/// counted them.
-	pub(super) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; SHADOW_VIEW_COUNT]> {
-		use ghi::frame::Frame as _;
+	pub(super) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; VIEW_COUNT]> {
+		use ghi::submission::frame::Frame as _;
 
 		frame.read(self.kept_meshlets_readback)
 	}

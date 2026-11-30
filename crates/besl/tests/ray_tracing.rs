@@ -268,9 +268,9 @@ fn ray_queries_reject_an_interval_the_gpu_leaves_undefined() {
 }
 
 #[test]
-fn invoke_runs_the_closest_hit_of_the_hit_record() {
+fn invoke_runs_the_closest_hit_of_the_hit_record_and_leaves_misses_unchanged() {
 	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = ray_generation.array_buffer(RESULTS, 2);
+	let mut surfaces = ray_generation.array_buffer(RESULTS, 3);
 	let pipeline = RayTracingPipeline::new(
 		ray_generation,
 		vec![
@@ -279,39 +279,18 @@ fn invoke_runs_the_closest_hit_of_the_hit_record() {
 		],
 	)
 	.expect("Expected a valid pipeline");
-	// Ray 0 hits geometry 0 at distance 5, and ray 1 hits geometry 1 at distance 3.
+	// Ray 0 hits geometry 0 at distance 5, ray 1 hits geometry 1 at distance 3, and ray 2 at x = 20 misses.
 	let scene = single(vec![vec![triangle_ahead_of(0.0, 5.0)], vec![triangle_ahead_of(10.0, 3.0)]]);
 
 	// Record 0 runs hit group 1, and record 1 runs hit group 0.
-	trace(&pipeline, &scene, &[1, 0], 2, &mut surfaces).expect("Expected the trace to run");
+	trace(&pipeline, &scene, &[1, 0], 3, &mut surfaces).expect("Expected the trace to run");
 
-	assert_eq!(
-		surfaces.read(Place::from(0).member("albedo")),
-		Ok(Value::Vec3F([0.0, 1.0, 0.0]))
-	);
+	assert_eq!(surfaces.read(Place::from(0).member("albedo")), Ok(Value::Vec3F([0.0, 1.0, 0.0])));
 	assert_eq!(surfaces.read(Place::from(0).member("distance")), Ok(Value::F32(5.0)));
-	assert_eq!(
-		surfaces.read(Place::from(1).member("albedo")),
-		Ok(Value::Vec3F([1.0, 0.0, 0.0]))
-	);
+	assert_eq!(surfaces.read(Place::from(1).member("albedo")), Ok(Value::Vec3F([1.0, 0.0, 0.0])));
 	assert_eq!(surfaces.read(Place::from(1).member("distance")), Ok(Value::F32(3.0)));
-}
-
-#[test]
-fn invoke_leaves_the_payload_of_a_miss_unchanged() {
-	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = ray_generation.array_buffer(RESULTS, 1);
-	let pipeline = RayTracingPipeline::new(ray_generation, vec![compile(&closest_hit("vec3f(1.0, 0.0, 0.0)"))])
-		.expect("Expected a valid pipeline");
-	let scene = single(vec![vec![TRIANGLE_ASIDE]]);
-
-	trace(&pipeline, &scene, &[0], 1, &mut surfaces).expect("Expected the trace to run");
-
-	assert_eq!(
-		surfaces.read(Place::from(0).member("albedo")),
-		Ok(Value::Vec3F([0.25, 0.5, 0.75]))
-	);
-	assert_eq!(surfaces.read(Place::from(0).member("distance")), Ok(Value::F32(-1.0)));
+	assert_eq!(surfaces.read(Place::from(2).member("albedo")), Ok(Value::Vec3F([0.25, 0.5, 0.75])));
+	assert_eq!(surfaces.read(Place::from(2).member("distance")), Ok(Value::F32(-1.0)));
 }
 
 #[test]

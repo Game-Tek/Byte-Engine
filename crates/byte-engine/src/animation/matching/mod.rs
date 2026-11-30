@@ -15,7 +15,7 @@ pub(crate) mod search;
 pub(crate) mod tests;
 
 pub use bake::MotionDatabaseAssetHandler;
-use resource_management::resources::{animation::Animation, motion_database::MotionDatabase};
+use resource_management::resources::{geometry::animation::Animation, geometry::motion_database::MotionDatabase};
 
 use super::math::wrap_angle;
 

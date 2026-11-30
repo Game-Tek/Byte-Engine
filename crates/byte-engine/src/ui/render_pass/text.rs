@@ -69,7 +69,7 @@ pub(super) struct UiGlyphAtlas {
 	/// Whether the GPU image needs the whole atlas at the next upload, as it does before its first and after a reset.
 	full_upload: bool,
 	/// The regions the next upload copies; empty while the GPU image matches the CPU pixels.
-	pending: Vec<ghi::image::Region>,
+	pending: Vec<ghi::resources::image::Region>,
 	resized: bool,
 }
 
@@ -197,7 +197,7 @@ impl UiGlyphAtlas {
 				dirty.size[0] += padded_width;
 				dirty.size[1] = dirty.size[1].max(padded_height);
 			} else {
-				self.pending.push(ghi::image::Region {
+				self.pending.push(ghi::resources::image::Region {
 					offset: [x, y],
 					size: [padded_width, padded_height],
 				});
@@ -281,7 +281,7 @@ impl UiGlyphAtlas {
 
 	/// Hands every region the GPU image needs since the last upload to `copy`, with the atlas pixels from its first
 	/// texel and the atlas row stride, then marks the atlas uploaded.
-	pub(super) fn drain_pending(&mut self, mut copy: impl FnMut(ghi::image::Region, &[u8], usize)) {
+	pub(super) fn drain_pending(&mut self, mut copy: impl FnMut(ghi::resources::image::Region, &[u8], usize)) {
 		for region in self.pending.drain(..) {
 			let start = (region.offset[1] * self.size + region.offset[0]) as usize;
 			copy(region, &self.pixels[start..], self.size as usize);
@@ -290,8 +290,8 @@ impl UiGlyphAtlas {
 	}
 
 	/// Returns the region that covers the whole atlas.
-	fn whole_region(&self) -> ghi::image::Region {
-		ghi::image::Region {
+	fn whole_region(&self) -> ghi::resources::image::Region {
+		ghi::resources::image::Region {
 			offset: [0, 0],
 			size: [self.size, self.size],
 		}
@@ -396,249 +396,252 @@ pub(super) fn pixel_clip(clip: Option<DrawClip>, sx: f32, sy: f32, viewport: Pix
 	PixelClip { x0, y0, x1, y1 }.intersect(viewport)
 }
 
-/// Builds glyph primitives for the labels touching `damage`; `None` builds everything.
-///
-/// Glyph placement and atlas residency are resolved for all labels before any quad is emitted, so an atlas repack in
-/// the middle of a frame never leaves earlier quads pointing at stale regions.
-#[allow(clippy::too_many_lines)]
-pub(super) fn build_ui_text_geometry<'a>(
-	draw_list: &UiDrawList,
-	viewport: Extent,
-	text_system: &mut TextSystem,
-	atlas: &mut UiGlyphAtlas,
-	masks: &mut UiMaskTable,
-	frame_allocator: &'a bumpalo::Bump,
-	damage: Option<&[UiPixelRegion]>,
-) -> UiTextGeometry<'a> {
-	let [sx, sy] = pixel_scale(viewport, draw_list.layout_size);
-	let font_scale = sx.min(sy);
-	let viewport_clip = PixelClip::viewport(viewport);
+impl UiGlyphAtlas {
+	/// Builds glyph primitives for the labels touching `damage`; `None` builds everything.
+	///
+	/// Glyph placement and atlas residency are resolved for all labels before any quad is emitted, so an atlas repack in
+	/// the middle of a frame never leaves earlier quads pointing at stale regions.
+	#[allow(clippy::too_many_lines)]
+	pub(super) fn build_text_geometry<'a>(
+		&mut self,
+		draw_list: &UiDrawList,
+		viewport: Extent,
+		text_system: &mut TextSystem,
+		masks: &mut UiMaskTable,
+		frame_allocator: &'a bumpalo::Bump,
+		damage: Option<&[UiPixelRegion]>,
+	) -> UiTextGeometry<'a> {
+		let atlas = self;
+		let [sx, sy] = pixel_scale(viewport, draw_list.layout_size);
+		let font_scale = sx.min(sy);
+		let viewport_clip = PixelClip::viewport(viewport);
 
-	// One UTF-8 byte is a cheap upper bound for one output glyph. Clamp to the
-	// frame budget; this avoids repeated arena growth without reserving a maximum-sized frame.
-	let glyph_capacity = draw_list
-		.texts
-		.iter()
-		.filter(|text| should_rasterize_text(text))
-		.fold(0usize, |count, text| count.saturating_add(text.text.len()))
-		.min(MAX_UI_PRIMITIVES);
-	let mut geometry = UiTextGeometry {
-		primitives: Vec::with_capacity_in(glyph_capacity, frame_allocator),
-		labels: Vec::with_capacity_in(draw_list.texts.len(), frame_allocator),
-		truncated: false,
-		dropped_glyphs: 0,
-	};
+		// One UTF-8 byte is a cheap upper bound for one output glyph. Clamp to the
+		// frame budget; this avoids repeated arena growth without reserving a maximum-sized frame.
+		let glyph_capacity = draw_list
+			.texts
+			.iter()
+			.filter(|text| should_rasterize_text(text))
+			.fold(0usize, |count, text| count.saturating_add(text.text.len()))
+			.min(MAX_UI_PRIMITIVES);
+		let mut geometry = UiTextGeometry {
+			primitives: Vec::with_capacity_in(glyph_capacity, frame_allocator),
+			labels: Vec::with_capacity_in(draw_list.texts.len(), frame_allocator),
+			truncated: false,
+			dropped_glyphs: 0,
+		};
 
-	// Phase 1: place glyphs and make every needed bitmap resident.
-	// First submission streams directly; caches pay for themselves on repeated work.
-	let retain_runs = atlas.prepared;
-	atlas.prepared = true;
-	let mut pending = Vec::with_capacity_in(glyph_capacity, frame_allocator);
-	let mut labels = Vec::with_capacity_in(draw_list.texts.len(), frame_allocator);
-	for (text_index, text) in draw_list.texts.iter().enumerate() {
-		let clip = pixel_clip(text.place.clip, sx, sy, viewport_clip);
-		labels.push(PreparedText {
-			clip,
-			glyphs: pending.len()..pending.len(),
-			cache_index: None,
-		});
-		let label = labels.last_mut().unwrap();
-		if !should_rasterize_text(text) || clip.is_empty() {
-			continue;
-		}
-		if !text.place.damaged(damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS) {
-			continue;
-		}
-		let font_size = raster_font_size(text.font_size * font_scale);
-		if !retain_runs {
-			place_text_glyphs(text_system, &text.text, text.font, font_size, text.wrap, &mut pending);
-			label.glyphs.end = pending.len();
-			continue;
-		}
-		let generation = atlas.generation;
-		let index = *atlas.run_indices.entry(text.place.order).or_insert_with(|| {
-			let index = atlas.runs.len();
-			atlas.runs.push(CachedText {
-				source_index: text_index,
-				input: text.clone(),
-				font_size: f32::NAN,
-				viewport: (viewport, draw_list.layout_size),
-				generation,
-				glyphs: Vec::new(),
-				quads: Vec::new(),
-				quads_valid: false,
-				placement_valid: false,
-				quads_stable: false,
+		// Phase 1: place glyphs and make every needed bitmap resident.
+		// First submission streams directly; caches pay for themselves on repeated work.
+		let retain_runs = atlas.prepared;
+		atlas.prepared = true;
+		let mut pending = Vec::with_capacity_in(glyph_capacity, frame_allocator);
+		let mut labels = Vec::with_capacity_in(draw_list.texts.len(), frame_allocator);
+		for (text_index, text) in draw_list.texts.iter().enumerate() {
+			let clip = pixel_clip(text.place.clip, sx, sy, viewport_clip);
+			labels.push(PreparedText {
+				clip,
+				glyphs: pending.len()..pending.len(),
+				cache_index: None,
 			});
-			index
-		});
-		label.cache_index = Some(index);
-		let run = &mut atlas.runs[index];
-		run.source_index = text_index;
-		let placement_changed = run.font_size != font_size
-			|| run.input.font != text.font
-			|| run.input.wrap != text.wrap
-			|| run.input.text != text.text;
-		let visual_changed = placement_changed
-			|| run.input != *text
-			|| run.viewport != (viewport, draw_list.layout_size)
-			|| run.generation != generation;
-		if !visual_changed && run.quads_valid && run.placement_valid {
-			// Resident, unchanged labels need no glyph walk. A later atlas repack
-			// can rebuild their quads from retained local glyphs in phase two.
-			run.quads_stable = true;
-			continue;
-		}
-		if placement_changed {
-			run.placement_valid = false;
-			// Continuously changing labels stream glyphs without retaining obsolete runs.
-			place_text_glyphs(text_system, &text.text, text.font, font_size, text.wrap, &mut pending);
-		} else {
-			if !run.placement_valid {
-				run.glyphs.clear();
-				place_text_glyphs(text_system, &text.text, text.font, font_size, text.wrap, &mut run.glyphs);
-				run.placement_valid = true;
-			}
-			for glyph in &mut run.glyphs {
-				if run.generation != generation {
-					glyph.region = None;
-				}
-				pending.push(*glyph);
-			}
-		}
-		run.quads_stable = !visual_changed;
-		if visual_changed {
-			run.quads_valid = false;
-		}
-		label.glyphs.end = pending.len();
-		run.input.clone_from(text);
-		run.font_size = font_size;
-		run.viewport = (viewport, draw_list.layout_size);
-		run.generation = generation;
-	}
-	let generation = atlas.generation();
-	for glyph in &mut pending {
-		if glyph.region.is_none() {
-			glyph.region = atlas.ensure(glyph.key, text_system);
-		}
-		if glyph.region.is_none() {
-			geometry.dropped_glyphs += 1;
-		}
-	}
-	let repacked = atlas.generation() != generation;
-
-	// Phase 2: emit quads against the final atlas layout.
-	let atlas_size = atlas.size().max(1) as f32;
-
-	let regions = &atlas.regions;
-	for (text_index, (text, label)) in draw_list.texts.iter().zip(&mut labels).enumerate() {
-		let start = geometry.primitives.len();
-		geometry.labels.push(start..start);
-		if label.glyphs.is_empty() {
-			let Some(index) = label.cache_index else {
+			let label = labels.last_mut().unwrap();
+			if !should_rasterize_text(text) || clip.is_empty() {
 				continue;
-			};
-			if atlas.runs[index].source_index != text_index {
-				// Manually built draw lists can repeat IDs. Recover an earlier run
-				// if a later occurrence replaced the entry after the fast path.
-				label.glyphs.start = pending.len();
-				text_system.place_glyphs(
-					&text.text,
-					text.font,
-					raster_font_size(text.font_size * font_scale),
-					text.wrap,
-					(0, 0),
-					|placement| {
-						pending.push(PendingGlyph {
-							key: placement.key,
-							x: placement.x,
-							y: placement.y,
-							region: regions.get(&placement.key).copied(),
-						});
-					},
-				);
+			}
+			if !text.place.damaged(damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS) {
+				continue;
+			}
+			let font_size = raster_font_size(text.font_size * font_scale);
+			if !retain_runs {
+				place_text_glyphs(text_system, &text.text, text.font, font_size, text.wrap, &mut pending);
 				label.glyphs.end = pending.len();
-			} else if repacked {
-				// Only a repack needs to revisit a label that skipped placement.
-				label.glyphs.start = pending.len();
-				pending.extend_from_slice(&atlas.runs[index].glyphs);
-				label.glyphs.end = pending.len();
+				continue;
 			}
-		}
-		let run = label
-			.cache_index
-			.and_then(|index| atlas.runs.get_mut(index))
-			.filter(|run| run.source_index == text_index);
-		let mut local_glyphs = None;
-		let mut cached_quads = None;
-		let mut valid = false;
-		if let Some(run) = run {
-			if run.placement_valid {
-				local_glyphs = Some(&mut run.glyphs);
+			let generation = atlas.generation;
+			let index = *atlas.run_indices.entry(text.place.order).or_insert_with(|| {
+				let index = atlas.runs.len();
+				atlas.runs.push(CachedText {
+					source_index: text_index,
+					input: text.clone(),
+					font_size: f32::NAN,
+					viewport: (viewport, draw_list.layout_size),
+					generation,
+					glyphs: Vec::new(),
+					quads: Vec::new(),
+					quads_valid: false,
+					placement_valid: false,
+					quads_stable: false,
+				});
+				index
+			});
+			label.cache_index = Some(index);
+			let run = &mut atlas.runs[index];
+			run.source_index = text_index;
+			let placement_changed = run.font_size != font_size
+				|| run.input.font != text.font
+				|| run.input.wrap != text.wrap
+				|| run.input.text != text.text;
+			let visual_changed = placement_changed
+				|| run.input != *text
+				|| run.viewport != (viewport, draw_list.layout_size)
+				|| run.generation != generation;
+			if !visual_changed && run.quads_valid && run.placement_valid {
+				// Resident, unchanged labels need no glyph walk. A later atlas repack
+				// can rebuild their quads from retained local glyphs in phase two.
+				run.quads_stable = true;
+				continue;
 			}
-			if run.quads_stable {
-				valid = run.quads_valid && !repacked;
-				run.quads_valid = !repacked && geometry.dropped_glyphs == 0;
-				cached_quads = Some(&mut run.quads);
-			}
-		}
-		let available = MAX_UI_PRIMITIVES - start;
-		if !valid {
-			if let Some(quads) = cached_quads.as_mut() {
-				quads.clear();
-			}
-			let inputs = GlyphQuadInputs::new(text, atlas_size, [sx, sy]);
-			for (index, glyph) in pending[label.glyphs.clone()].iter().enumerate() {
-				let region = if repacked {
-					regions.get(&glyph.key).copied()
-				} else {
-					glyph.region
-				};
-				if let Some(local) = local_glyphs.as_deref_mut().and_then(|glyphs| glyphs.get_mut(index)) {
-					local.region = region;
+			if placement_changed {
+				run.placement_valid = false;
+				// Continuously changing labels stream glyphs without retaining obsolete runs.
+				place_text_glyphs(text_system, &text.text, text.font, font_size, text.wrap, &mut pending);
+			} else {
+				if !run.placement_valid {
+					run.glyphs.clear();
+					place_text_glyphs(text_system, &text.text, text.font, font_size, text.wrap, &mut run.glyphs);
+					run.placement_valid = true;
 				}
-				let Some(region) = region else {
+				for glyph in &mut run.glyphs {
+					if run.generation != generation {
+						glyph.region = None;
+					}
+					pending.push(*glyph);
+				}
+			}
+			run.quads_stable = !visual_changed;
+			if visual_changed {
+				run.quads_valid = false;
+			}
+			label.glyphs.end = pending.len();
+			run.input.clone_from(text);
+			run.font_size = font_size;
+			run.viewport = (viewport, draw_list.layout_size);
+			run.generation = generation;
+		}
+		let generation = atlas.generation();
+		for glyph in &mut pending {
+			if glyph.region.is_none() {
+				glyph.region = atlas.ensure(glyph.key, text_system);
+			}
+			if glyph.region.is_none() {
+				geometry.dropped_glyphs += 1;
+			}
+		}
+		let repacked = atlas.generation() != generation;
+
+		// Phase 2: emit quads against the final atlas layout.
+		let atlas_size = atlas.size().max(1) as f32;
+
+		let regions = &atlas.regions;
+		for (text_index, (text, label)) in draw_list.texts.iter().zip(&mut labels).enumerate() {
+			let start = geometry.primitives.len();
+			geometry.labels.push(start..start);
+			if label.glyphs.is_empty() {
+				let Some(index) = label.cache_index else {
 					continue;
 				};
-				let Some(quad) = glyph_primitive(glyph, region, label.clip, &inputs) else {
-					continue;
-				};
+				if atlas.runs[index].source_index != text_index {
+					// Manually built draw lists can repeat IDs. Recover an earlier run
+					// if a later occurrence replaced the entry after the fast path.
+					label.glyphs.start = pending.len();
+					text_system.place_glyphs(
+						&text.text,
+						text.font,
+						raster_font_size(text.font_size * font_scale),
+						text.wrap,
+						(0, 0),
+						|placement| {
+							pending.push(PendingGlyph {
+								key: placement.key,
+								x: placement.x,
+								y: placement.y,
+								region: regions.get(&placement.key).copied(),
+							});
+						},
+					);
+					label.glyphs.end = pending.len();
+				} else if repacked {
+					// Only a repack needs to revisit a label that skipped placement.
+					label.glyphs.start = pending.len();
+					pending.extend_from_slice(&atlas.runs[index].glyphs);
+					label.glyphs.end = pending.len();
+				}
+			}
+			let run = label
+				.cache_index
+				.and_then(|index| atlas.runs.get_mut(index))
+				.filter(|run| run.source_index == text_index);
+			let mut local_glyphs = None;
+			let mut cached_quads = None;
+			let mut valid = false;
+			if let Some(run) = run {
+				if run.placement_valid {
+					local_glyphs = Some(&mut run.glyphs);
+				}
+				if run.quads_stable {
+					valid = run.quads_valid && !repacked;
+					run.quads_valid = !repacked && geometry.dropped_glyphs == 0;
+					cached_quads = Some(&mut run.quads);
+				}
+			}
+			let available = MAX_UI_PRIMITIVES - start;
+			if !valid {
 				if let Some(quads) = cached_quads.as_mut() {
-					quads.push(quad);
-					// One extra quad preserves truncation reporting for oversized cached runs.
-					if quads.len() > MAX_UI_PRIMITIVES {
-						break;
+					quads.clear();
+				}
+				let inputs = GlyphQuadInputs::new(text, atlas_size, [sx, sy]);
+				for (index, glyph) in pending[label.glyphs.clone()].iter().enumerate() {
+					let region = if repacked {
+						regions.get(&glyph.key).copied()
+					} else {
+						glyph.region
+					};
+					if let Some(local) = local_glyphs.as_deref_mut().and_then(|glyphs| glyphs.get_mut(index)) {
+						local.region = region;
 					}
-				} else {
-					// Changing labels stream into the frame; no intermediate quad copy.
-					if geometry.primitives.len() - start == available {
-						geometry.truncated = true;
-						break;
+					let Some(region) = region else {
+						continue;
+					};
+					let Some(quad) = glyph_primitive(glyph, region, label.clip, &inputs) else {
+						continue;
+					};
+					if let Some(quads) = cached_quads.as_mut() {
+						quads.push(quad);
+						// One extra quad preserves truncation reporting for oversized cached runs.
+						if quads.len() > MAX_UI_PRIMITIVES {
+							break;
+						}
+					} else {
+						// Changing labels stream into the frame; no intermediate quad copy.
+						if geometry.primitives.len() - start == available {
+							geometry.truncated = true;
+							break;
+						}
+						geometry.primitives.push(quad);
 					}
-					geometry.primitives.push(quad);
 				}
 			}
-		}
-		if let Some(quads) = cached_quads {
-			let count = quads.len().min(available);
-			geometry.primitives.extend_from_slice(&quads[..count]);
-			geometry.truncated |= count < quads.len();
-		}
-		// Mask indices belong to this frame's table, so retained glyphs get theirs on every build.
-		if geometry.primitives.len() > start {
-			let mask = masks.index(None, text.place.clip_mask, sx, sy);
-			for glyph in &mut geometry.primitives[start..] {
-				glyph.set_mask(mask);
+			if let Some(quads) = cached_quads {
+				let count = quads.len().min(available);
+				geometry.primitives.extend_from_slice(&quads[..count]);
+				geometry.truncated |= count < quads.len();
+			}
+			// Mask indices belong to this frame's table, so retained glyphs get theirs on every build.
+			if geometry.primitives.len() > start {
+				let mask = masks.index(None, text.place.clip_mask, sx, sy);
+				for glyph in &mut geometry.primitives[start..] {
+					glyph.set_mask(mask);
+				}
+			}
+			geometry.labels.last_mut().unwrap().end = geometry.primitives.len();
+
+			if geometry.truncated {
+				break;
 			}
 		}
-		geometry.labels.last_mut().unwrap().end = geometry.primitives.len();
 
-		if geometry.truncated {
-			break;
-		}
+		geometry
 	}
-
-	geometry
 }
 
 /// Rasterizes at the nearest whole pixel size, so text at a whole device size draws
@@ -741,7 +744,7 @@ fn glyph_primitive(
 mod tests {
 	use utils::Extent;
 
-	use super::{AtlasRegion, PixelClip, UI_GLYPH_ATLAS_PADDING, UiGlyphAtlas, build_ui_text_geometry, pixel_clip};
+	use super::{AtlasRegion, PixelClip, UI_GLYPH_ATLAS_PADDING, UiGlyphAtlas, pixel_clip};
 	use crate::ui::{
 		font::{Glyph, GlyphKey, TextSystem},
 		render_pass::{
@@ -768,15 +771,7 @@ mod tests {
 		atlas: &mut UiGlyphAtlas,
 		arena: &'a bumpalo::Bump,
 	) -> super::UiTextGeometry<'a> {
-		build_ui_text_geometry(
-			list,
-			Extent::square(100),
-			fonts,
-			atlas,
-			&mut UiMaskTable::default(),
-			arena,
-			None,
-		)
+		atlas.build_text_geometry(list, Extent::square(100), fonts, &mut UiMaskTable::default(), arena, None)
 	}
 
 	#[test]
@@ -980,11 +975,10 @@ mod tests {
 		let mut atlas = UiGlyphAtlas::new(256);
 		let list = draw_list(vec![text("Hi", 3, 7, [10.0, 20.0], None)]);
 
-		let geometry = build_ui_text_geometry(
+		let geometry = atlas.build_text_geometry(
 			&list,
 			Extent::square(200),
 			&mut text_system,
-			&mut atlas,
 			&mut UiMaskTable::default(),
 			&frame_allocator,
 			None,

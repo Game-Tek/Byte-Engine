@@ -1,11 +1,11 @@
 //! The renderer-owned pass that tiles the shown debug views over a sink's presented image.
 //!
 //! The renderer builds one per sink as the last node of its frame and records it only while a view is shown; see
-//! [`crate::rendering::debug_views`].
+//! [`crate::rendering::debug::debug_views`].
 
 use crate::rendering::{
 	Sink,
-	debug_views::DEBUG_VIEW_TARGETS_BINDING,
+	debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
 	render_pass::{RenderPassBuilder, RenderPassReturn, simple_compute},
 };
 
@@ -34,7 +34,7 @@ impl DebugViewPresentPass {
 		pool: &[ghi::BaseImageHandle],
 		output: ghi::ImageOrSwapchain,
 	) -> Self {
-		let pipeline = simple_compute::Pipeline::compile(render_pass_builder, "Debug Views", Self::PIPELINE);
+		let pipeline = render_pass_builder.compute_pipeline("Debug Views", Self::PIPELINE);
 		let parameters = render_pass_builder.create_parameters("Debug View Present Parameters");
 		let pass = pipeline.bind(
 			"Debug View Present Descriptor Set",
@@ -55,7 +55,7 @@ impl DebugViewPresentPass {
 		frame_allocator: &'a bumpalo::Bump,
 		taken: u32,
 	) -> Option<RenderPassReturn<'a>> {
-		use ghi::frame::Frame as _;
+		use ghi::submission::frame::Frame as _;
 
 		let command = self.pass.prepare(frame, sink, frame_allocator)?;
 		*frame.map(self.parameters) = present_shader_data(taken);
@@ -95,7 +95,7 @@ mod tests {
 		let builtins = besl::Builtins::new();
 		use besl::vm::{Texture, Value};
 
-		use crate::rendering::shader_vm_test::{assert_rgba_close, compile, empty_image, rgba, run_at};
+		use crate::rendering::shaders::shader_vm_test::{assert_rgba_close, compile, empty_image, rgba, run_at};
 
 		let program = compile(&simple_compute::compile_test_program(&builtins, PRESENT_SHADER));
 		// Slots 0 and 1 are taken; slot 0 is red and slot 1 fades from black to white along x.

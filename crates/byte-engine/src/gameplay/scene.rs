@@ -9,11 +9,12 @@
 use std::collections::HashMap;
 
 use crate::core::{
-	channel::{Channel, DefaultChannel},
-	factory::{CreateMessage, Handle},
-	listener::{DefaultListener, Listener},
-	message::DeleteMessage,
-	message_bus::MessageScope,
+	messaging::channel::{Channel, DefaultChannel},
+	factory::CreateMessage,
+	handle::Handle,
+	messaging::listener::{DefaultListener, Listener},
+	messaging::message::DeleteMessage,
+	messaging::message_bus::MessageScope,
 };
 
 /// The `Scene` struct gives a level or other group of entities an identity that its members attach to.
@@ -209,11 +210,11 @@ mod tests {
 		let mut scenes = SceneGraph::new(&world);
 		let mut deletions = world.channel::<DeleteMessage>().listener();
 
-		let scene: Handle = world.create(Scene).into();
-		let tank: Handle = world.create(Name::new("tank")).with(SceneNode::under(scene)).into();
-		let turret: Handle = world.create(Name::new("turret")).with(SceneNode::under(tank)).into();
-		let rock: Handle = world.create(Name::new("rock")).with(SceneNode::under(scene)).into();
-		let outsider: Handle = world.create(Name::new("outsider")).into();
+		let scene: Handle = world.create(Scene).handle();
+		let tank: Handle = world.create(Name::new("tank")).with(SceneNode::under(scene)).handle();
+		let turret: Handle = world.create(Name::new("turret")).with(SceneNode::under(tank)).handle();
+		let rock: Handle = world.create(Name::new("rock")).with(SceneNode::under(scene)).handle();
+		let outsider: Handle = world.create(Name::new("outsider")).handle();
 
 		delete(&world, scene);
 		assert_eq!(deleted(&mut deletions), [scene]);
@@ -234,9 +235,9 @@ mod tests {
 		let mut scenes = SceneGraph::new(&world);
 		let mut deletions = world.channel::<DeleteMessage>().listener();
 
-		let scene: Handle = world.create(Scene).into();
-		let first: Handle = world.create(Name::new("first")).with(SceneNode::under(scene)).into();
-		let second: Handle = world.create(Name::new("second")).with(SceneNode::under(scene)).into();
+		let scene: Handle = world.create(Scene).handle();
+		let first: Handle = world.create(Name::new("first")).with(SceneNode::under(scene)).handle();
+		let second: Handle = world.create(Name::new("second")).with(SceneNode::under(scene)).handle();
 
 		delete(&world, first);
 		scenes.cascade();
@@ -253,8 +254,8 @@ mod tests {
 	fn attaching_under_a_deleted_member_panics() {
 		let world = MessageScope::standalone("world");
 		let mut scenes = SceneGraph::new(&world);
-		let scene: Handle = world.create(Scene).into();
-		let member: Handle = world.create(Name::new("member")).with(SceneNode::under(scene)).into();
+		let scene: Handle = world.create(Scene).handle();
+		let member: Handle = world.create(Name::new("member")).with(SceneNode::under(scene)).handle();
 		delete(&world, member);
 		scenes.cascade();
 		world.create(Name::new("late")).with(SceneNode::under(member));

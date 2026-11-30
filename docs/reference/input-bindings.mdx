@@ -58,7 +58,10 @@ The `value` member's JSON type selects the mapping value's type:
 A document can't hold an Integer, Unicode, or RGBA mapping value. When a sink
 writes a binding whose mapping holds one, it writes the number a Float action
 would read from it: an Integer as that number, an RGBA value as its red
-channel, and a Unicode value as `0`.
+channel, and a Unicode value as `0`. It writes a Circle mapping value as an
+array of 2 numbers and a Sphere as an array of 3: they read back as a Vector2
+and a Vector3, which every action that takes a Circle or Sphere mapping value
+also takes.
 
 ## Trigger names
 

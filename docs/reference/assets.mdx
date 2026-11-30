@@ -19,6 +19,40 @@ exactly. On a case-insensitive file system, such as the default ones on macOS an
 file only in case still names no file, so it fails to read and counts as missing.
 The file extension is part of the ID when selecting an asset handler, and a fragment can identify a sub-asset when a container format exposes many resources.
 For example, a glTF asset can produce mesh, skeleton, animation, material, image, and generated shader resources.
+An ID can start with a [mount](#mounts) name and a colon, such as `app:config.json`, to name a file outside the
+asset directory.
+
+## Mounts
+
+A mount names a directory that asset IDs can read from besides the asset
+directory. An ID that starts with a mount name followed by `:` names the file at
+the rest of the ID below that mount's directory. Any other ID names a file below
+the asset directory, which `assets.path` sets.
+
+| Rule | Effect |
+| --- | --- |
+| Name | A mount name is one or more ASCII letters, digits, `-`, or `_`, and is case-sensitive. The text before the first `:` of an ID is a mount name only when it is such a name and the `:` isn't followed by `//`, so `https://example.com/a.png` names no mount. |
+| Asset directory | The asset directory has no mount name. An ID that starts with `assets:` names a mount called `assets`, which the engine doesn't define, so it fails to read. |
+| Unknown mount | An ID that names a mount no one defined fails to read, and the source counts as missing. |
+| Escape | A path that leaves the mount's directory, such as one with a `..` part, fails to read. |
+| Relative paths | A path that a container asset references, such as a glTF buffer or a BESL include, resolves against the container's directory in the container's mount. A referenced path that names a mount itself is used as written. |
+| Sidecars | The [sidecars](#sidecars) and `.bead` directory defaults of a source come from its own mount, from the mount's directory down to the source's directory. |
+| Exclusion | An [excluded asset](#excluded-assets) pattern matches the whole ID, mount name included. A pattern without a mount name, such as `textures/*`, matches only IDs in the asset directory. |
+| Freshness | A bake that reads a file in a mount records it as a `source` input like any other file, so changing the file makes the resource [stale](/docs/reference/resource-management#freshness). |
+
+These mounts are defined:
+
+| Mount | Directory | Discovered | Watched |
+| --- | --- | --- | --- |
+| `app` | The application directory: the Cargo package directory in a debug build, otherwise the executable's directory. For BELD, its package directory. | No | Its own files, not its subdirectories |
+| A name under `assets.mounts` | The `path` of that entry. See [Parameters](/docs/reference/parameters#application). | When the entry's `discover` is `true` | Everything below it when discovered, otherwise its own files |
+
+A discovered mount takes part in a full bake and in source listings, as the
+asset directory does, and its files keep their mount name in their IDs. A mount
+that isn't discovered is read only when a bake asks for one of its files, so
+the project's `config.json` is `app:config.json` without the rest of the
+application directory being baked. A debug build bakes again what read a
+watched file when that file changes.
 
 ## Excluded assets
 

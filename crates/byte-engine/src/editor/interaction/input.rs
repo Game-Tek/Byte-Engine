@@ -1,0 +1,162 @@
+//! The editor's share of the game's input.
+//!
+//! The editor adds an input layer to the game's collector, so it pulls before the game's actions resolve. While the
+//! editor is open, the layer captures everything, so the game sees no input at all; while it's closed, it passes
+//! everything, and only watches for the key that opens it.
+
+#![expect(
+	clippy::disallowed_types,
+	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
+)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::application::graphics::GraphicsApplication;
+use crate::configuration::constants::{forward, right, up};
+use crate::editor::interaction::bindings::Key;
+use crate::input::{ActionBindingDescription, ActionHandle, Axis3, Capture, InputSink, ResolvedAction, TickPolicy, Types};
+
+/// The `Actions` struct names the editor's actions, so [`crate::editor::Editor::frame`] can tell the resolved ones apart.
+pub(crate) struct Actions {
+	pub(crate) pointer: ActionHandle,
+	pub(crate) scroll: ActionHandle,
+	/// Keeps press, motion, and release in order for one pointer.
+	pub(crate) drag: ActionHandle,
+	/// Opens and closes the editor.
+	pub(crate) toggle: ActionHandle,
+	/// Typed text, for the focused text field.
+	pub(crate) character: ActionHandle,
+	/// Erases backward in the focused text field.
+	pub(crate) backspace: ActionHandle,
+	/// The action of each key the editor's bindings listen for. See [`crate::editor::interaction::bindings`].
+	pub(crate) keys: Vec<(ActionHandle, Key)>,
+	/// W, A, S, D, Space, and the left Shift held, as a push right, up, and forward along the editor camera's view, the
+	/// model viewer's keys. It repeats every tick while a key is held.
+	pub(crate) fly: ActionHandle,
+	/// The pointer dragged with the right button, which turns the editor camera.
+	pub(crate) look: ActionHandle,
+}
+
+impl Actions {
+	/// The key whose action `handle` is, if it's one of [`Self::keys`].
+	pub(crate) fn key(&self, handle: ActionHandle) -> Option<Key> {
+		self.keys.iter().find(|(action, _)| *action == handle).map(|&(_, key)| key)
+	}
+}
+
+/// The `Layer` struct is the state the editor's input layer shares with the editor, which reads what the layer
+/// resolved and decides whether it's open.
+#[derive(Default)]
+pub(crate) struct Layer {
+	/// Whether the layer captures the game's input.
+	pub(crate) open: bool,
+	/// The actions the layer resolved since the editor last read them, in arrival order.
+	pub(crate) resolved: Vec<ResolvedAction>,
+}
+
+/// Adds the editor's input layer to `app` and returns its actions and the state it shares.
+pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Layer>>) {
+	// The editor's actions are its own, so nothing else listens for them.
+	let channel = app.messages().channel();
+	let (collector, _) = app.actions_mut();
+	let mut sink = InputSink::new(collector.add_sink(), channel);
+	let push = |key: &'static str, direction: crate::math::UnitVector| {
+		ActionBindingDescription::new(key).mapped(Axis3::from(direction).into())
+	};
+	let fly = sink.create_action(
+		collector,
+		"EditorFly",
+		Types::Vector3,
+		&[
+			push("Keyboard.W", forward()),
+			push("Keyboard.S", -forward()),
+			push("Keyboard.A", -right()),
+			push("Keyboard.D", right()),
+			push("Keyboard.Space", up()),
+			push("Keyboard.LeftShift", -up()),
+		],
+		TickPolicy::WhileActive,
+	);
+	// One action for each key the bindings listen for, named after the key.
+	let keys = Key::LISTENED
+		.iter()
+		.map(|&key| {
+			let inputs: Vec<_> = key
+				.inputs()
+				.iter()
+				.map(|&input| ActionBindingDescription::new(input))
+				.collect();
+			let name = format!("Editor{key:?}");
+			// Up and Down step through lists, so they repeat while held; a repeat runs only the bindings that repeat.
+			let policy = if matches!(key, Key::Up | Key::Down) {
+				TickPolicy::OnChangeAndRepeat
+			} else {
+				TickPolicy::OnChange
+			};
+			(sink.create_action(collector, name, Types::Boolean, &inputs, policy), key)
+		})
+		.collect();
+	// Backspace deletes again on each key repeat while held.
+	let backspace = sink.create_action(
+		collector,
+		"EditorBackspace",
+		Types::Boolean,
+		&[ActionBindingDescription::new("Keyboard.Backspace")],
+		TickPolicy::OnChangeAndRepeat,
+	);
+	let mut action = |name: &'static str, bindings: &[ActionBindingDescription], kind: Types| {
+		sink.create_action(collector, name, kind, bindings, TickPolicy::OnChange)
+	};
+	let actions = Actions {
+		pointer: action(
+			"EditorPointer",
+			&[ActionBindingDescription::new("Pointer.Position")],
+			Types::Vector2,
+		),
+		scroll: action(
+			"EditorScroll",
+			&[ActionBindingDescription::new("Pointer.Scroll")],
+			Types::Float,
+		),
+		drag: action(
+			"EditorDrag",
+			&[ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.LeftButton")],
+			Types::Vector2,
+		),
+		toggle: action(
+			"EditorToggle",
+			&[ActionBindingDescription::new("Keyboard.F5")],
+			Types::Boolean,
+		),
+		character: action(
+			"EditorCharacter",
+			&[ActionBindingDescription::new("Keyboard.Character")],
+			Types::Unicode,
+		),
+		backspace,
+		keys,
+		fly,
+		look: action(
+			"EditorLook",
+			&[ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.RightButton")],
+			Types::Vector2,
+		),
+	};
+
+	let layer = Rc::new(RefCell::new(Layer::default()));
+	let shared = Rc::clone(&layer);
+	app.add_input_layer(move |collector| {
+		let mut layer = shared.borrow_mut();
+		let Layer { open, resolved } = &mut *layer;
+		sink.pull(collector, |action| {
+			resolved.push(*action);
+			Capture::when(*open)
+		});
+		// While open, the game sees nothing, not even keys the editor has no action for.
+		if *open {
+			sink.capture_pending(collector);
+		}
+	});
+	(actions, layer)
+}

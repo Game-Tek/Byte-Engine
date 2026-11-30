@@ -1,13 +1,13 @@
-/// The `ResourceUpdate` struct identifies a successfully rebaked development resource.
-#[cfg(debug_assertions)]
+/// The `ResourceUpdate` struct identifies a resource that a development rebake replaced, so the system that loaded it
+/// can load it again.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceUpdate {
 	id: String,
 	class: String,
 }
 
-#[cfg(debug_assertions)]
 impl ResourceUpdate {
+	#[cfg(debug_assertions)]
 	pub(crate) fn new(id: String, class: String) -> Self {
 		Self { id, class }
 	}
@@ -23,17 +23,37 @@ impl ResourceUpdate {
 	}
 }
 
-/// The `ResourceUpdateListener` struct receives successful development resource replacements.
-#[cfg(debug_assertions)]
+/// The `ResourceUpdateListener` struct lets a system that loads resources learn which ones a development rebake
+/// replaced, so it can load them again.
+///
+/// Get one from [`ResourceManager::resource_updates`] and drain it with [`Self::read`] once per frame or loop pass.
+/// Release builds never rebake, so their listeners never yield an update, and the same code runs in both profiles. A
+/// system that reloads what it reads here can also take [`Self::refreshes`], so its requests stop waiting for bakes.
 pub struct ResourceUpdateListener(flume::Receiver<ResourceUpdate>);
 
-#[cfg(debug_assertions)]
 impl ResourceUpdateListener {
 	/// Returns the next queued update without blocking the consuming system.
 	pub fn read(&self) -> Option<ResourceUpdate> {
 		self.0.try_recv().ok()
 	}
+
+	/// Returns the proof that the caller drains this listener, which [`ResourceManager::requests`] takes to serve
+	/// stored resources without waiting for their fresh bakes.
+	///
+	/// Take it only for a system that loads again each ID this listener names. Every resource it requests with the proof
+	/// may be stale until the update for it arrives.
+	pub fn refreshes(&self) -> Refreshes {
+		Refreshes(())
+	}
 }
+
+/// The `Refreshes` struct proves that a system receives [`ResourceUpdate`]s and loads again the resources they name,
+/// so the resource manager may hand it a stored copy while a fresh one bakes.
+///
+/// Only [`ResourceUpdateListener::refreshes`] makes one. Pass it to wherever the system requests resources, such as a
+/// worker thread, and turn it into requests with [`ResourceManager::requests`].
+#[derive(Clone, Copy, Debug)]
+pub struct Refreshes(());
 
 const BAKING_APP_RESOURCES_DOCS_PATH: &str = "use/resources/bake";
 
@@ -232,8 +252,12 @@ impl Drop for Remote {
 /// The `StoreRequest` enum is one request a [`ResourceManager`] sends to the server that owns its store.
 pub(crate) enum StoreRequest {
 	/// Reads the resource `id`, after making it current when the server bakes.
+	///
+	/// With `refresh`, a server that bakes answers with the stored record right away when one exists, and makes it
+	/// current in the background, publishing it once a newer record is stored.
 	Request {
 		id: String,
+		refresh: bool,
 		reply: oneshot::Sender<Result<(SerializableResource, MultiResourceReader), RequestError>>,
 	},
 	/// Reads the resource `id` as stored.
@@ -376,14 +400,36 @@ impl ResourceManager {
 	}
 
 	/// Subscribes to resources replaced after successful development rebakes.
-	#[cfg(debug_assertions)]
+	///
+	/// Release builds never rebake, so the listener stays empty there. Next, if the subscribing system loads again
+	/// every resource the listener names, give its requests [`ResourceUpdateListener::refreshes`] through
+	/// [`Self::requests`].
 	pub fn resource_updates(&self) -> ResourceUpdateListener {
+		#[cfg_attr(not(debug_assertions), expect(unused_variables))]
 		let (sender, receiver) = flume::unbounded();
 		// A manager that bakes nothing never replaces a resource, so its listener stays empty.
+		#[cfg(debug_assertions)]
 		if let Store::Remote(remote) = &self.store {
 			let _ = remote.reads.0.send(StoreRequest::Subscribe(sender));
 		}
 		ResourceUpdateListener(receiver)
+	}
+
+	/// Returns the requests a system makes, which read a resource's stored record without waiting for the bake that
+	/// makes it current when `refreshes` proves the system loads updated resources again.
+	///
+	/// With `refreshes`, a request answers as soon as the store holds a record of the resource. The resource is made
+	/// current in the background, and a [`ResourceUpdate`] names it once a newer record is stored. A resource the store
+	/// doesn't hold yet, or whose stored record no longer solves, still waits for its bake. Without `refreshes`, or
+	/// without asset management, the requests are the same as [`Self::request`]'s.
+	///
+	/// See [debug asset loading](/docs/use/resources/debug-loading#keep-running-while-assets-bake) for when a system
+	/// should pass it.
+	pub fn requests(&self, refreshes: Option<Refreshes>) -> Requests<'_> {
+		Requests {
+			manager: self,
+			refresh: refreshes.is_some(),
+		}
 	}
 
 	/// Returns the reader of the store, which solving a resource reads its dependencies through.
@@ -406,14 +452,7 @@ impl ResourceManager {
 	where
 		T::Model: StoredModel<Resource = T>,
 	{
-		// The record read here is solved directly, so the requested resource is read from storage once.
-		let (stored, reader) = self.read_stored(id).await?;
-		T::Model::solve_stored(stored, reader, self.reads())
-			.await
-			.map_err(|source| RequestError::Solve {
-				id: id.to_owned(),
-				source,
-			})
+		self.requests(None).request(id).await
 	}
 
 	/// Bakes every discoverable source asset of `asset_type`, such as `fusion`, whose resource is missing or stale, so a
@@ -437,7 +476,7 @@ impl ResourceManager {
 			};
 			for id in ids
 				.iter()
-				.filter(|id| crate::asset::ResourceId::new(id).get_asset_type() == asset_type)
+				.filter(|id| crate::ResourceId::new(id).get_asset_type() == asset_type)
 			{
 				if let Err(error) = workers.bake_if_stale(id).await {
 					log::error!(
@@ -455,7 +494,7 @@ impl ResourceManager {
 	/// Use this to route a resource whose type the caller does not know, then
 	/// call [`Self::request`] with the matching resource type.
 	pub async fn class(&self, id: &str) -> Result<String, RequestError> {
-		let (stored, _) = self.read_stored(id).await?;
+		let (stored, _) = self.read_stored(id, false).await?;
 		Ok(stored.class().to_owned())
 	}
 
@@ -472,7 +511,7 @@ impl ResourceManager {
 	}
 
 	/// Reads the stored record of `id`, after the server made it current when it bakes.
-	async fn read_stored(&self, id: &str) -> Result<(SerializableResource, MultiResourceReader), RequestError> {
+	async fn read_stored(&self, id: &str, refresh: bool) -> Result<(SerializableResource, MultiResourceReader), RequestError> {
 		match &self.store {
 			Store::Owned(store) => store
 				.read(ResourceId::new(id))
@@ -485,11 +524,54 @@ impl ResourceManager {
 					.0
 					.send(StoreRequest::Request {
 						id: id.to_owned(),
+						refresh,
 						reply,
 					})
 					.map_err(|_| RequestError::Missing { id: id.to_owned() })?;
 				result.await.map_err(|_| RequestError::Missing { id: id.to_owned() })?
 			}
+		}
+	}
+}
+
+/// The `Requests` struct is how a system that may reload updated resources requests them, so it can keep running on
+/// stored records while their fresh bakes run.
+///
+/// Get it from [`ResourceManager::requests`] and hand it, by copy, to the code that requests resources. Its requests are
+/// called the same way as the manager's.
+#[derive(Clone, Copy)]
+pub struct Requests<'m> {
+	manager: &'m ResourceManager,
+	/// Whether a stored record may answer before the bake that makes it current.
+	refresh: bool,
+}
+
+impl<'m> Requests<'m> {
+	/// Returns the manager these requests read through, for a resource whose update the system doesn't reload and that
+	/// must be current when it answers.
+	pub fn manager(&self) -> &'m ResourceManager {
+		self.manager
+	}
+
+	/// Loads `id` like [`ResourceManager::request`], answering with its stored record when these requests refresh and
+	/// the store holds one.
+	///
+	/// The record may then be stale. A [`ResourceUpdate`] names `id` once a newer one is stored; request it again then.
+	pub async fn request<T: Resource>(&self, id: &str) -> Result<Reference<T>, RequestError>
+	where
+		T::Model: StoredModel<Resource = T>,
+	{
+		let manager = self.manager;
+		// The record read here is solved directly, so the requested resource is read from storage once.
+		let (stored, reader) = manager.read_stored(id, self.refresh).await?;
+		match T::Model::solve_stored(stored, reader, manager.reads()).await {
+			Ok(reference) => Ok(reference),
+			// A stored record that no longer solves, such as one of an older resource model, waits for its bake.
+			Err(_) if self.refresh => Box::pin(manager.request(id)).await,
+			Err(source) => Err(RequestError::Solve {
+				id: id.to_owned(),
+				source,
+			}),
 		}
 	}
 }
@@ -595,8 +677,8 @@ pub(crate) async fn serve(
 		};
 
 		match request {
-			StoreRequest::Request { id, reply } => running.push(Box::pin(async move {
-				let _ = reply.send(request_resource(reads, workers, &id).await);
+			StoreRequest::Request { id, refresh, reply } => running.push(Box::pin(async move {
+				let _ = reply.send(request_resource(reads, workers, &id, refresh).await);
 			})),
 			StoreRequest::Read { id, reply } => running.push(Box::pin(async move {
 				let _ = reply.send(reads.read(ResourceId::new(&id)).await);
@@ -636,10 +718,15 @@ pub(crate) async fn serve(
 }
 
 /// Reads `id` for a request, after `workers` made it current, and tracks it for hot reload.
+///
+/// With `refresh`, a stored record answers at once and `workers` make it current in the background; the hot-reload
+/// check publishes it when the bake stores a newer record than the one answered here.
+#[cfg_attr(not(debug_assertions), expect(unused_variables))]
 async fn request_resource(
 	reads: &dyn DynReadStorageBackend,
 	workers: Option<&AssetWorkers<'_>>,
 	id: &str,
+	refresh: bool,
 ) -> Result<(SerializableResource, MultiResourceReader), RequestError> {
 	let Some(workers) = workers else {
 		return reads
@@ -647,6 +734,13 @@ async fn request_resource(
 			.await
 			.ok_or_else(|| RequestError::Missing { id: id.to_owned() });
 	};
+	#[cfg(debug_assertions)]
+	if refresh && let Some((stored, reader)) = reads.read(ResourceId::new(id)).await {
+		// Tracking records the version the requester now holds, so the check below publishes any newer one.
+		workers.manager().track_resource(stored.id(), stored.baked_at());
+		workers.refresh(id);
+		return Ok((stored, reader));
+	}
 	// Release builds only bake in tools, whose requests don't explain bake failures.
 	#[cfg(debug_assertions)]
 	let missing = |source| RequestError::bake(id, source, workers.manager());
@@ -700,19 +794,17 @@ mod tests {
 
 	use super::{RequestError, ResourceManager};
 	use crate::{
-		ProcessedAsset, ReferenceModel,
-		asset::ResourceId,
-		r#async,
+		ProcessedAsset, ReferenceModel, ResourceId, r#async,
 		resource::{
 			ReDBStorageBackend, ReadTargetsMut, ResourceStorageMode, WriteStorageBackend,
 			storage_backend::{MemoryStorageBackend, Query, QueryError},
 		},
 		resources::{
 			audio::Audio,
-			flipbook::{Flipbook, FlipbookModel},
+			image::flipbook::{Flipbook, FlipbookModel},
 			image::Image,
 		},
-		solver::SolveError,
+		resource::solver::SolveError,
 		types::{BitDepths, Formats, Gamma},
 	};
 
@@ -794,23 +886,23 @@ mod debug_tests {
 	use std::{
 		fs,
 		sync::atomic::{AtomicUsize, Ordering},
-		time::{SystemTime, UNIX_EPOCH},
+		time::{Duration, SystemTime, UNIX_EPOCH},
 	};
 
 	use utils::sync::Mutex;
 
 	use super::ResourceManager;
 	use crate::{
-		ProcessedAsset,
+		ProcessedAsset, ResourceId,
 		asset::{
-			ResourceId, ResourceTraceLevel,
+			ResourceTraceLevel,
 			handler::{AssetHandler, BakeContext, LoadErrors, PrimaryStored},
 			manager::AssetManager,
 			storage_backend::{FileStorageBackend, tests::TestStorageBackend as AssetTestStorageBackend},
 		},
 		r#async,
 		resource::storage_backend::MemoryStorageBackend,
-		resources::material::{Shader, ShaderArtifact, ShaderInterface},
+		resources::shading::material::{Shader, ShaderArtifact, ShaderInterface},
 		types::ShaderTypes,
 	};
 
@@ -1091,6 +1183,78 @@ mod debug_tests {
 		assert_ne!(first.hash(), changed.hash());
 		assert_eq!(invocations().await, 2);
 	}
+
+	/// Builds a hosted manager that bakes `versioned.test` with a [`VersionedShaderHandler`].
+	fn versioned_resource_manager() -> ResourceManager {
+		let asset_storage = AssetTestStorageBackend::new();
+		asset_storage.add_file("versioned.test", b"first shader");
+
+		let resource_manager = ResourceManager::hosted(MemoryStorageBackend::new());
+		resource_manager.install_assets(asset_storage, |asset_manager| {
+			asset_manager.add_asset_handler(VersionedShaderHandler {
+				invocations: AtomicUsize::new(0),
+			});
+		});
+		resource_manager
+	}
+
+	#[r#async::test]
+	async fn refreshing_requests_answer_with_the_stored_record_and_publish_the_fresh_one() {
+		let resource_manager = versioned_resource_manager();
+		let updates = resource_manager.resource_updates();
+
+		let first = resource_manager.request::<Shader>("versioned.test").await.unwrap();
+
+		resource_manager
+			.on_assets(async |workers| {
+				workers
+					.manager()
+					.test_sources()
+					.add_file("versioned.test", b"changed shader source")
+			})
+			.await
+			.unwrap();
+
+		let refreshing = resource_manager.requests(Some(updates.refreshes()));
+		let served = refreshing
+			.request::<Shader>("versioned.test")
+			.await
+			.expect("a stored record should answer a refreshing request");
+
+		assert_eq!(served.hash(), first.hash());
+
+		let update = updates
+			.0
+			.recv_timeout(Duration::from_secs(30))
+			.expect("the fresh bake should be published");
+
+		assert_eq!(update.id(), "versioned.test");
+
+		let fresh = refreshing.request::<Shader>("versioned.test").await.unwrap();
+
+		assert_ne!(fresh.hash(), first.hash());
+		assert_eq!(
+			bakes(&resource_manager, |handler: &VersionedShaderHandler| handler
+				.invocations
+				.load(Ordering::SeqCst))
+			.await,
+			2
+		);
+	}
+
+	#[r#async::test]
+	async fn refreshing_requests_wait_for_a_resource_the_store_does_not_hold() {
+		let resource_manager = versioned_resource_manager();
+		let updates = resource_manager.resource_updates();
+
+		resource_manager
+			.requests(Some(updates.refreshes()))
+			.request::<Shader>("versioned.test")
+			.await
+			.expect("a missing record should be baked before the request answers");
+
+		assert_eq!(updates.read(), None);
+	}
 }
 
 use utils::r#async::oneshot;
@@ -1107,6 +1271,6 @@ use crate::asset::{
 	workers::AssetWorkers,
 };
 use crate::{
-	Reference, Resource, SerializableResource, StoredModel, asset::ResourceId, r#async::BoxedFuture, online_docs_url,
-	solver::SolveError,
+	Reference, Resource, ResourceId, SerializableResource, StoredModel, r#async::BoxedFuture, online_docs_url,
+	resource::solver::SolveError,
 };

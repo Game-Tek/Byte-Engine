@@ -417,11 +417,11 @@ mod tests {
 	#[test]
 	fn log_level_follows_the_most_dynamic_source() {
 		// `BE_LOG__LEVEL` comes first in the environment to show that its order there does not matter.
-		let rust_log = ("RUST_LOG", "info,byte_engine::physics=trace");
+		let rust_log = ("RUST_LOG", "info,byte_engine::simulation::physics=trace");
 		let be_log_level = ("BE_LOG__LEVEL", "error");
 		let cases: [(&[(&str, &str)], &[&str], &str); 4] = [
 			(&[], &[], "warn"),
-			(&[rust_log], &[], "info,byte_engine::physics=trace"),
+			(&[rust_log], &[], "info,byte_engine::simulation::physics=trace"),
 			(&[be_log_level, rust_log], &[], "error"),
 			(&[be_log_level, rust_log], &["--log.level=off"], "off"),
 		];

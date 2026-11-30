@@ -2,7 +2,7 @@
 //!
 //! Start with the platform [`implementation::Instance`], select a device and
 //! queues, then create context-owned resources through [`ContextCreate`]. Record
-//! work with [`command_buffer::CommandBufferRecording`] and submit it through [`Queue`].
+//! work with [`submission::command_buffer::CommandBufferRecording`] and submit it through [`Queue`].
 
 #![allow(incomplete_features)]
 #![allow(private_interfaces)]
@@ -26,29 +26,24 @@
 #![feature(allocator_api)]
 #![feature(f16)]
 
-mod handle;
-
-pub mod hid;
-pub mod window;
-
-pub mod frame_resources;
-mod graphics_hardware_interface;
-pub mod io;
-
+pub mod backends;
+pub mod context;
 pub mod debug;
+pub mod device;
 pub mod factory;
-
-#[cfg(target_os = "windows")]
-pub mod dx12;
-#[cfg(target_os = "macos")]
-pub mod metal;
-#[cfg(target_os = "linux")]
-pub mod vulkan;
+pub(crate) mod graphics_hardware_interface;
+pub mod io;
+pub mod platform;
+pub mod pod;
+pub mod resources;
+pub mod submission;
+pub mod types;
+pub mod upscaler;
 
 pub use bytemuck::{Pod, Zeroable};
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) use crate::frame_resources::*;
+pub(crate) use crate::submission::frame_resources::*;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::graphics_hardware_interface::PipelineLayoutHandle;
 pub use crate::graphics_hardware_interface::{
@@ -66,11 +61,11 @@ pub mod implementation {
 	pub const USES_VULKAN: bool = cfg!(target_os = "linux");
 
 	#[cfg(target_os = "windows")]
-	pub use crate::dx12::*;
+	pub use crate::backends::dx12::*;
 	#[cfg(target_os = "macos")]
-	pub use crate::metal::*;
+	pub use crate::backends::metal::*;
 	#[cfg(target_os = "linux")]
-	pub use crate::vulkan::*;
+	pub use crate::backends::vulkan::*;
 
 	/// A context may be moved between threads, which is what lets a loader own a context on a thread of its own.
 	/// Images and buffers cross between the contexts of one device the same way. Every backend must uphold this.
@@ -81,43 +76,21 @@ pub mod implementation {
 	const _: () = _moves_between_threads::<SharedBuffer<[u8]>>();
 }
 
-pub mod buffer;
-pub mod command_buffer;
-pub mod context;
-pub(crate) mod counters;
-pub mod descriptors;
-pub mod device;
-pub mod frame;
-pub mod image;
-pub mod image_group;
-pub mod pipelines;
-pub mod pod;
-pub mod queue;
-pub mod rt;
-pub mod sampler;
-pub mod shader;
-pub(crate) mod slots;
-pub mod swapchain;
-pub mod synchronizer;
-
-pub mod types;
-pub mod upscaler;
-
+pub use resources::buffer::{BufferCopyDescriptor, BufferDescriptor, BufferStridedRange};
 pub use context::{Context, ContextCreate, TextureReadback, TextureTransferError};
-pub use counters::{CounterKind, PipelineStatistics};
-pub use descriptors::DescriptorWrite;
+pub use submission::counters::{CounterKind, PipelineStatistics};
+pub use resources::descriptors::DescriptorWrite;
 pub use device::Device;
-pub use frame::Frame;
-pub use image_group::ImageGroupMember;
-pub use pipelines::ShaderParameter;
-pub use queue::Queue;
-pub use shader::{DescriptorSetLayout, ResourceKind, ResourceSlot, ShaderDescriptorSet, ShaderResourceDescriptor};
+pub use submission::frame::Frame;
+pub use resources::image::{BufferImageCopyDescriptor, ImageCopyLayout, TEXTURE_COPY_PITCH_ALIGNMENT};
+pub use resources::image_group::ImageGroupMember;
+pub use resources::pipelines::ShaderParameter;
+pub use submission::queue::Queue;
+pub use resources::shader::{DescriptorSetLayout, ResourceKind, ResourceSlot, ShaderDescriptorSet, ShaderResourceDescriptor};
 use smallvec::SmallVec;
 pub use types::{
-	AccessPolicies, BufferCopyDescriptor, BufferDescriptor, BufferImageCopyDescriptor, BufferStridedRange, ChannelBitSize,
-	ChannelLayout, Copies, DataTypes, Encodings, FilteringModes, Formats, HostAccess, ImageCopyLayout, Layouts,
-	SamplerAddressingModes, SamplingReductionModes, ShaderTypes, Size, Stages, TEXTURE_COPY_PITCH_ALIGNMENT, Uses,
-	WorkloadTypes,
+	AccessPolicies, ChannelBitSize, ChannelLayout, Copies, DataTypes, Encodings, FilteringModes, Formats, HostAccess, Layouts,
+	SamplerAddressingModes, SamplingReductionModes, ShaderTypes, Size, Stages, Uses, WorkloadTypes,
 };
 
 /// The most frames a context keeps in flight, and so the most copies a resource with a copy per frame has.

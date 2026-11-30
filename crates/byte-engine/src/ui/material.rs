@@ -10,14 +10,12 @@
 )]
 
 use besl::parser::{Node, Nodes};
-use resource_management::asset::handler::implementations::bema::{
-	MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules,
-};
-use resource_management::bemx::{
+use resource_management::formats::bemx::{
 	self,
 	besl::{Coordinates, Input, LowerError, Lowering, Stage, component, construct},
 };
 use resource_management::shader::generator::ShaderGenerationSettings;
+use resource_management::shader::program::{MaterialParameter, ParameterKind, ProgramGenerator, ProgramModules};
 
 /// The material domain the UI draws. A `.bema` material with `"domain": "UI"` bakes through [`UiShaderGenerator`].
 pub const UI_DOMAIN: &str = "UI";
@@ -80,7 +78,7 @@ const UI_SURFACE_INPUTS: [&str; 2] = ["base_color", "opacity"];
 ///
 /// Install it for the `UI` domain with
 /// [`AssetManager::set_program_generator`](resource_management::asset::AssetManager::set_program_generator), as
-/// [`configure_default_baking`](crate::application::graphics::defaults::configure_default_baking) does. The UI render
+/// `configure_default_baking` does. The UI render
 /// pass then requests each material's shader as the fragment stage of the UI material pipeline.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UiShaderGenerator;
@@ -280,9 +278,9 @@ pub(crate) struct UiMaterialLayout {
 /// Reads what the UI render pass draws a stored UI material with, or the error to report when it can't.
 fn material_layout(
 	id: &str,
-	material: &resource_management::resources::material::Material,
+	material: &resource_management::resources::shading::material::Material,
 ) -> Result<UiMaterialLayout, String> {
-	use resource_management::resources::material::Value;
+	use resource_management::resources::shading::material::Value;
 
 	let docs = crate::online_docs_url(UI_MATERIAL_DOCS_PATH);
 	if material.domain != UI_DOMAIN {
@@ -323,13 +321,13 @@ fn material_layout(
 /// The `UiMaterialLoader` struct reads the UI materials elements paint with on the loading thread, so the render
 /// thread never waits for a `.bema` to bake or load.
 ///
-/// [`setup_ui_render_pass`](crate::application::graphics::setup_ui_render_pass) spawns it once per application, on the
+/// `GraphicsApplication::setup_ui_render_pass` spawns it once per application, on the
 /// same loader lanes as the scene's materials; every UI render pass reads it through [`UiMaterials`].
 pub(crate) struct UiMaterialLoader {
 	pub(crate) resources: crate::core::EntityHandle<resource_management::ResourceManager>,
 }
 
-impl crate::rendering::loading::LoadPipeline for UiMaterialLoader {
+impl crate::rendering::resources::loading::LoadPipeline for UiMaterialLoader {
 	type Key = String;
 	type Request = String;
 	type Resident = UiMaterialLayout;
@@ -342,19 +340,19 @@ impl crate::rendering::loading::LoadPipeline for UiMaterialLoader {
 	async fn load(
 		&self,
 		id: String,
-		_lane: &mut crate::rendering::loading::LoaderLane<Self>,
-	) -> Result<UiMaterialLayout, crate::rendering::loading::LoadError> {
+		_lane: &mut crate::rendering::resources::loading::LoaderLane<Self>,
+	) -> Result<UiMaterialLayout, crate::rendering::resources::loading::LoadError> {
 		let material = self
 			.resources
-			.request::<resource_management::resources::material::Material>(&id)
+			.request::<resource_management::resources::shading::material::Material>(&id)
 			.await
 			.map_err(|error| {
-				crate::rendering::loading::LoadError(format!(
+				crate::rendering::resources::loading::LoadError(format!(
 					"UI material '{id}' failed to load: {error}. The most likely cause is a misspelt material ID or a material that failed to bake. Check the ID against the asset's path, and the bake log. See {}.",
 					crate::online_docs_url(UI_MATERIAL_DOCS_PATH)
 				))
 			})?;
-		material_layout(&id, material.resource()).map_err(crate::rendering::loading::LoadError)
+		material_layout(&id, material.resource()).map_err(crate::rendering::resources::loading::LoadError)
 	}
 }
 
@@ -370,21 +368,21 @@ pub(crate) enum UiMaterialRead {
 /// The `UiMaterials` struct is the render thread's view of the application's UI material loader, which every UI
 /// render pass shares, so a material is read once however many windows paint with it.
 ///
-/// [`GraphicsApplication`](crate::application::graphics::GraphicsApplication) makes it with the first UI render pass;
+/// `GraphicsApplication` makes it with the first UI render pass;
 /// clones share the same reads. [`Self::none`] reads nothing, for a pass that paints no materials.
 #[derive(Clone)]
 pub struct UiMaterials(Option<std::rc::Rc<std::cell::RefCell<UiMaterialCatalog>>>);
 
 /// The `UiMaterialCatalog` struct holds the loader's client and every read it finished.
 struct UiMaterialCatalog {
-	client: crate::rendering::loading::LoaderClient<UiMaterialLoader>,
+	client: crate::rendering::resources::loading::LoaderClient<UiMaterialLoader>,
 	/// Each finished read: the layout, or `None` for a read that failed.
 	reads: utils::hash::HashMap<String, Option<UiMaterialLayout>>,
 }
 
 impl UiMaterials {
 	/// Reads materials through `client`, the render-thread half of a spawned [`UiMaterialLoader`].
-	pub(crate) fn new(client: crate::rendering::loading::LoaderClient<UiMaterialLoader>) -> Self {
+	pub(crate) fn new(client: crate::rendering::resources::loading::LoaderClient<UiMaterialLoader>) -> Self {
 		Self(Some(std::rc::Rc::new(std::cell::RefCell::new(UiMaterialCatalog {
 			client,
 			reads: Default::default(),
@@ -400,7 +398,7 @@ impl UiMaterials {
 	pub(crate) fn request(&self, id: &str) {
 		let Some(catalog) = &self.0 else {
 			log::error!(
-				"UI material '{id}' can't be read. The most likely cause is a UI render pass built without a material loader, such as one set up after the loading thread started while no earlier UI pass had made the loader. Set up a UI render pass before `launch_deferred_tasks_thread`."
+				"UI material '{id}' can't be read. The most likely cause is a UI render pass built without a material loader, such as one set up after the loading thread started while no earlier UI pass had made the loader. Set up a UI render pass before `GraphicsApplication::launch_deferred_tasks_thread`."
 			);
 			return;
 		};
@@ -418,10 +416,10 @@ impl UiMaterials {
 		let mut catalog = catalog.borrow_mut();
 		while let Some(event) = catalog.client.poll() {
 			match event {
-				crate::rendering::loading::Event::Ready { key, resident } => {
+				crate::rendering::resources::loading::Event::Ready { key, resident } => {
 					catalog.reads.insert(key, Some(resident));
 				}
-				crate::rendering::loading::Event::Failed { key, error } => {
+				crate::rendering::resources::loading::Event::Failed { key, error } => {
 					log::error!("{error}");
 					catalog.reads.insert(key, None);
 				}

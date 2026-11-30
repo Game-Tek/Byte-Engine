@@ -8,69 +8,20 @@
 //! with the sink's [`StageCounters`] so the inspector reports where the pass's GPU time goes.
 
 mod backdrop;
-mod fog_light;
-mod ambient_occlusion;
-mod cortao;
-mod gtao;
-mod light_clusters;
+mod indirect;
+mod lighting;
 mod materials;
 mod min_depth_pyramid;
 mod occlusion;
-mod probe_gi;
-mod ray_hits;
-mod reflections;
 mod screen_query;
-mod shadows;
-mod ssgi;
-mod subsurface;
-mod sun_visibility;
-mod surfel_gi;
 mod velocity;
-mod virtual_shadows;
 mod visibility;
 
 use ghi::context::{Context as _, ContextCreate as _};
 use utils::Extent;
 
-/// Returns the builder of a storage buffer the CPU writes every frame, one copy per frame in flight, such as a pass's
-/// parameters.
-pub(super) fn frame_buffer(name: &str) -> ghi::buffer::Builder<'_> {
-	ghi::buffer::Builder::new(ghi::Uses::Storage)
-		.name(name)
-		.host_access(ghi::HostAccess::Write)
-		.copies(ghi::Copies::PerFrame)
-}
-
-/// Returns the builder of a storage buffer of `length` elements that only the GPU reads and writes, which starts
-/// zeroed.
-pub(super) fn device_buffer(name: &str, length: u32) -> ghi::buffer::Builder<'_> {
-	ghi::buffer::Builder::new(ghi::Uses::Storage)
-		.name(name)
-		.length(length as usize)
-}
-
-/// Returns the builder of a buffer each frame copies GPU results into, one copy per frame in flight, so the CPU reads a
-/// completed frame's copy while later frames run.
-pub(super) fn readback_buffer(name: &str) -> ghi::buffer::Builder<'_> {
-	ghi::buffer::Builder::new(ghi::Uses::TransferDestination)
-		.name(name)
-		.host_access(ghi::HostAccess::Read)
-		.copies(ghi::Copies::PerFrame)
-}
-
-/// Returns the builder of a sampler that reads the texel nearest a coordinate in the nearest mip, for passes that fetch
-/// or gather texels instead of filtering them.
-pub(super) fn point_sampler() -> ghi::sampler::Builder {
-	ghi::sampler::Builder::new()
-		.filtering_mode(ghi::FilteringModes::Closest)
-		.mip_map_mode(ghi::FilteringModes::Closest)
-}
-
-/// Returns [`point_sampler`] with a border outside the image, so lookups past an edge, such as a shadow map's, read no
-/// texel of the image.
-pub(super) fn border_sampler() -> ghi::sampler::Builder {
-	point_sampler().addressing_mode(ghi::SamplerAddressingModes::Border { integer: false })
-}
+// The passes build their buffers and samplers with the shared builders.
+use super::layout::builders::{border_sampler, device_buffer, frame_buffer, point_sampler, readback_buffer};
 
 /// The `ComputeStage` struct is one dispatch of a visibility compute subpass, so every subpass records the same way
 /// through [`record_compute_stages`].
@@ -93,7 +44,7 @@ pub(super) fn record_compute_stages<const N: usize>(
 	region: Option<&'static str>,
 	stages: &[ComputeStage<N>],
 ) {
-	use ghi::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+	use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
 
 	if stages.is_empty() {
 		return;
@@ -124,18 +75,6 @@ impl<const N: usize> Pipelines<N> {
 		Self(names.map(|name| pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{name}.pipeline"))))
 	}
 
-	/// Resolves the pipelines of a pass that may not run this frame: `Some(None)` when it doesn't, and `None` while one
-	/// of its pipelines is still compiling, which holds the frame back.
-	pub(super) fn optional(
-		pipelines: Option<&Self>,
-		pipeline_manager: &PipelineManagerClient,
-	) -> Option<Option<[ghi::PipelineHandle; N]>> {
-		match pipelines {
-			Some(pipelines) => pipelines.resolve(pipeline_manager).map(Some),
-			None => Some(None),
-		}
-	}
-
 	/// Returns the compiled pipelines in request order, or `None` while any is still compiling.
 	pub(super) fn resolve(&self, pipeline_manager: &PipelineManagerClient) -> Option<[ghi::PipelineHandle; N]> {
 		let pipelines = self.0.map(|pipeline| pipeline_manager.pipeline(pipeline));
@@ -150,6 +89,18 @@ impl Pipelines<2> {
 		Self(["", "double-sided-"].map(|variant| {
 			pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{variant}{stem}.pipeline"))
 		}))
+	}
+}
+
+/// Resolves the pipelines of a pass that may not run this frame: `Some(None)` when `pass` is `None`, and `None` while
+/// one of its pipelines is still compiling, which holds the frame back.
+pub(super) fn optional_pipelines<P, const N: usize>(
+	pass: Option<P>,
+	resolve: impl FnOnce(P) -> Option<[ghi::PipelineHandle; N]>,
+) -> Option<Option<[ghi::PipelineHandle; N]>> {
+	match pass {
+		Some(pass) => resolve(pass).map(Some),
+		None => Some(None),
 	}
 }
 
@@ -182,7 +133,7 @@ pub(super) fn opaque_layer_pipelines(
 /// target for one view, or no attachments when the fragment stage writes through atomics, as the virtual shadow page
 /// draw does.
 pub(super) fn record_meshlet_dispatches(
-	c: &mut impl ghi::command_buffer::RasterizationRenderPassMode,
+	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
 	descriptor_sets: &[ghi::DescriptorSetHandle],
 	occlusion: OcclusionPhase,
 	ranges: impl IntoIterator<Item = (MeshDispatch, Option<ghi::PipelineHandle>)>,
@@ -191,7 +142,7 @@ pub(super) fn record_meshlet_dispatches(
 	minimum_caster_extent: f32,
 	view_texels: f32,
 ) {
-	use ghi::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
+	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
 
 	for (dispatch, pipeline) in ranges {
 		if dispatch.is_empty() {
@@ -227,31 +178,25 @@ pub(super) fn record_meshlet_dispatches(
 	}
 }
 
-use self::backdrop::BackdropPass;
-pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
-use self::fog_light::FogLightPass;
-pub(crate) use self::fog_light::create_fog_light_target;
+use indirect::ambient_occlusion::{AmbientOcclusionEvaluation, AmbientOcclusionPasses};
+pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
+// Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
 #[cfg(test)]
-pub(crate) use self::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
-pub(super) use self::ambient_occlusion::AMBIENT_OCCLUSION_PIPELINES;
-use self::ambient_occlusion::AmbientOcclusionDenoisePass;
-pub(crate) use self::ambient_occlusion::{
+pub(crate) use self::indirect::ambient_occlusion::cortao::{
+	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
+};
+pub(crate) use indirect::ambient_occlusion::gtao::GtaoSettings;
+pub(crate) use self::indirect::ambient_occlusion::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
 	create_ambient_occlusion_targets,
 };
-pub(super) use self::cortao::CORTAO_PIPELINES;
-use self::cortao::CortaoPass;
-pub(crate) use self::cortao::{CortaoSettings, CortaoTables};
-// Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
+use self::backdrop::BackdropPass;
+pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
+use lighting::fog_light::FogLightPass;
+pub(crate) use lighting::fog_light::create_fog_light_target;
 #[cfg(test)]
-pub(crate) use self::cortao::{
-	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
-};
-pub(super) use self::gtao::GTAO_PIPELINES;
-use self::gtao::GtaoPass;
-pub(crate) use self::gtao::GtaoSettings;
-use self::light_clusters::LightClusterPass;
-pub(super) use self::materials::{MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE, MATERIAL_PREPASS_PIPELINES};
+pub(crate) use self::lighting::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
+use lighting::light_clusters::LightClusterPass;
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};
 use self::min_depth_pyramid::MinDepthPyramidPass;
 // Only the layout tests compare the record with the stride its layer reflects.
@@ -259,34 +204,28 @@ use self::min_depth_pyramid::MinDepthPyramidPass;
 pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
-pub(super) use self::probe_gi::PROBE_GI_PIPELINES;
-use self::probe_gi::ProbeResolvePass;
-pub(crate) use self::probe_gi::{
+use indirect::probe_gi::ProbeResolvePass;
+pub(crate) use self::indirect::probe_gi::{
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeFrame,
 	ProbeGiSettings, ProbeSchedule, ProbeVolume,
 };
-pub(super) use self::ray_hits::RAY_HIT_PIPELINES;
-pub(crate) use self::ray_hits::{RayHits, RayTracing};
-use self::reflections::ScreenSpaceReflections;
+pub(crate) use self::indirect::ray_hits::{RayHits, RayTracing};
+use indirect::reflections::ScreenSpaceReflections;
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
-use self::shadows::CascadeFitPass;
-pub(crate) use self::shadows::{
+use lighting::shadows::CascadeFitPass;
+pub(crate) use self::lighting::shadows::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
 	ShadowMaps, ShadowWork, SunCascades,
 };
-pub(super) use self::ssgi::SSGI_PIPELINES;
-use self::ssgi::SsgiPass;
-pub(crate) use self::ssgi::{IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets};
-pub(super) use self::subsurface::SUBSURFACE_PIPELINES;
-use self::subsurface::SubsurfacePass;
-pub(crate) use self::subsurface::{SubsurfaceTargets, create_subsurface_targets};
-pub(super) use self::sun_visibility::CONTACT_SHADOW_PIPELINES;
-use self::sun_visibility::SunVisibilityPass;
-pub(crate) use self::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
-pub(super) use self::surfel_gi::SURFEL_GI_PIPELINES;
-use self::surfel_gi::SurfelResolvePass;
-pub(crate) use self::surfel_gi::{
+use indirect::ssgi::SsgiPass;
+pub(crate) use self::indirect::ssgi::{IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets};
+use indirect::subsurface::SubsurfacePass;
+pub(crate) use self::indirect::subsurface::{SubsurfaceTargets, create_subsurface_targets};
+use lighting::sun_visibility::SunVisibilityPass;
+pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
+use indirect::surfel_gi::SurfelResolvePass;
+pub(crate) use self::indirect::surfel_gi::{
 	DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET, MAX_SURFEL_RAY_BUDGET, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP,
 	SurfelFrame, SurfelGiSettings, SurfelLight, SurfelPool, SurfelPoolCounts, SurfelTargets, create_surfel_targets,
 };
@@ -294,24 +233,24 @@ use self::velocity::VelocityPass;
 #[cfg(test)]
 pub(crate) use self::velocity::{VelocityShaderParameters, velocity_shader_parameters};
 pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
-pub(crate) use self::virtual_shadows::VirtualShadowMark;
+pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::visibility::{VisibilityPass, VisibilityPhase};
 #[cfg(test)]
 pub(crate) use self::{
 	min_depth_pyramid::screen_view_data,
 	occlusion::{MAX_DEPTH_PYRAMID_HEIGHT, MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH},
-	shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
+	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
 };
-use super::acceleration_structures::AccelerationStructureWork;
-use super::displacement::DisplacementPass;
-use super::features::{MaterialEvaluationMode, VisibilityFeatures};
-use super::layout::{MAX_TASK_VIEWS, SHADOW_VIEW_COUNT};
-use super::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
+use super::geometry::acceleration_structures::AccelerationStructureWork;
+use super::geometry::displacement::DisplacementPass;
+use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
+use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
+use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
 use super::scene::RenderInfo;
-use super::set_layouts;
-use super::shader_data::LightingData;
-use super::skinning::SkinningPass;
-use super::virtual_shadows::ShaderVirtualShadowFrame;
+use super::layout::set_layouts;
+use super::layout::shader_data::LightingData;
+use super::geometry::skinning::SkinningPass;
+use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassFunction};
 use crate::rendering::{PipelineManagerClient, SetBinder, ShownDebugViews, Sink, View};
@@ -330,8 +269,8 @@ pub(crate) struct FrameWork<'a> {
 	pub(crate) mesh_work: &'a MeshWork,
 	/// Draws the shadow maps every sink samples.
 	pub(crate) shadows: &'a ShadowMaps,
-	/// The frame's virtual shadow map placement and changed records, under the virtual technique.
-	pub(crate) virtual_shadows: Option<ShaderVirtualShadowFrame>,
+	/// The first sun's virtual shadow map with the frame's placement and changed records, under the virtual technique.
+	pub(crate) virtual_shadows: Option<(&'a VirtualShadowMaps, ShaderVirtualShadowFrame)>,
 	/// Builds the acceleration structures surfel GI or probe GI traces, in frames they light.
 	pub(crate) acceleration_structures: Option<AccelerationStructureWork<'a>>,
 }
@@ -502,10 +441,10 @@ impl IndirectDiffuseSource {
 	/// Returns the `gi.technique` value that selects this source, and the startup parameter that builds it in.
 	fn names(self) -> (&'static str, &'static str) {
 		match self {
-			Self::ScreenSpace => ("ssgi", super::features::SSGI_ENABLED_PARAMETER),
-			Self::Surfels => ("surfels", super::features::SURFEL_GI_ENABLED_PARAMETER),
-			Self::Probes => ("probes", super::features::PROBE_GI_ENABLED_PARAMETER),
-			Self::Baked => ("baked", super::features::BAKED_GI_ENABLED_PARAMETER),
+			Self::ScreenSpace => ("ssgi", super::materials::features::SSGI_ENABLED_PARAMETER),
+			Self::Surfels => ("surfels", super::materials::features::SURFEL_GI_ENABLED_PARAMETER),
+			Self::Probes => ("probes", super::materials::features::PROBE_GI_ENABLED_PARAMETER),
+			Self::Baked => ("baked", super::materials::features::BAKED_GI_ENABLED_PARAMETER),
 		}
 	}
 
@@ -673,11 +612,7 @@ pub(crate) struct VisibilityRenderPass {
 	min_depth_pyramid: MinDepthPyramidPass,
 	sun_visibility: SunVisibilityPass,
 	/// Absent when the project left GTAO out of its shaders.
-	gtao: Option<GtaoPass>,
-	/// Absent when the project left CORTAO out of its shaders.
-	cortao: Option<CortaoPass>,
-	/// The denoise and upscale every ambient occlusion technique shares. Absent when the project built none in.
-	ambient_occlusion_denoise: Option<AmbientOcclusionDenoisePass>,
+	ambient_occlusion: AmbientOcclusionPasses,
 	/// Absent when the project left SSGI out of its shaders.
 	ssgi: Option<SsgiPass>,
 	/// Absent when the frame has no surfel pool to light this sink from.
@@ -720,6 +655,7 @@ impl VisibilityRenderPass {
 		lighting_data: ghi::BufferHandle<LightingData>,
 		targets: SinkTargets,
 		shadow_maps: &ShadowMaps,
+		virtual_shadow_maps: &VirtualShadowMaps,
 		stage_counters: StageCounters,
 		features: VisibilityFeatures,
 		meshlet_groups: u32,
@@ -747,7 +683,7 @@ impl VisibilityRenderPass {
 				targets.instance_index,
 			)
 		});
-		let linear_sampler = context.build_sampler(ghi::sampler::Builder::new());
+		let linear_sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		let depth_sampler = context.build_sampler(border_sampler());
 		// The passes of this frame bind its own copy of the depth; only reflections read the previous one.
 		let depth: ghi::BaseImageHandle = targets.depth.into();
@@ -764,12 +700,11 @@ impl VisibilityRenderPass {
 			&pipeline_manager,
 			depth,
 			meshlet_groups,
-			shadow_maps.virtual_maps.page_hierarchy,
+			virtual_shadow_maps.page_hierarchy,
 		);
-		let virtual_shadow_mark = shadow_maps
-			.virtual_maps
+		let virtual_shadow_mark = virtual_shadow_maps
 			.enabled()
-			.then(|| shadow_maps.virtual_maps.create_mark(context, depth));
+			.then(|| virtual_shadow_maps.create_mark(context, depth));
 		// The diffuse radiance history exists exactly when the project builds SSGI in.
 		let ssgi = targets.diffuse_radiance.map(|diffuse_radiance| {
 			SsgiPass::new(
@@ -808,7 +743,7 @@ impl VisibilityRenderPass {
 		// The debug target pool, which the shown views write; see `MATERIAL_DEBUG_VIEWS`.
 		let mut writes = evaluation
 			.image_elements(
-				crate::rendering::debug_views::DEBUG_VIEW_TARGETS_BINDING,
+				crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
 				debug_views.targets(),
 			)
 			.chain(shadow_maps.local_map_writes(evaluation, depth_sampler))
@@ -817,7 +752,11 @@ impl VisibilityRenderPass {
 			evaluation.image("lit_map", targets.lit),
 			evaluation.buffer("lighting_data", lighting_data),
 			evaluation.sampled("ao", targets.ambient_occlusion.ambient_occlusion, linear_sampler),
-			evaluation.sampled("ambient_occlusion_bent_normal", targets.ambient_occlusion.bent_normal, linear_sampler),
+			evaluation.sampled(
+				"ambient_occlusion_bent_normal",
+				targets.ambient_occlusion.bent_normal,
+				linear_sampler,
+			),
 			// Material evaluation upsamples the half-resolution SSGI result itself. It fetches texels at edges, and filters the
 			// history in one read where all four texels lie on the pixel's plane.
 			evaluation.sampled("indirect_diffuse_history", targets.indirect_diffuse.history, linear_sampler),
@@ -853,6 +792,7 @@ impl VisibilityRenderPass {
 			targets.primitive_index,
 			targets.instance_index,
 			shadow_maps,
+			virtual_shadow_maps,
 			targets.sun_visibility,
 			features.contact_shadows,
 		);
@@ -875,29 +815,16 @@ impl VisibilityRenderPass {
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
 			},
 			material_prepasses,
-			gtao: features.gtao.then(|| {
-				GtaoPass::new(
-					context,
-					&pipeline_manager,
-					min_depth_pyramid.min_depth_pyramid,
-					min_depth_pyramid.view_descriptor_set,
-					targets.ambient_occlusion,
-					blue_noise,
-				)
-			}),
-			cortao: cortao_tables.map(|tables| {
-				CortaoPass::new(context, &pipeline_manager, &min_depth_pyramid, targets.ambient_occlusion, tables)
-			}),
-			ambient_occlusion_denoise: (features.gtao || features.cortao).then(|| {
-				AmbientOcclusionDenoisePass::new(
-					context,
-					&pipeline_manager,
-					depth,
-					min_depth_pyramid.min_depth_pyramid,
-					min_depth_pyramid.view_descriptor_set,
-					targets.ambient_occlusion,
-				)
-			}),
+			ambient_occlusion: AmbientOcclusionPasses::new(
+				context,
+				&pipeline_manager,
+				depth,
+				&min_depth_pyramid,
+				targets.ambient_occlusion,
+				blue_noise,
+				features.gtao,
+				cortao_tables,
+			),
 			sun_visibility,
 			fog_light: FogLightPass::new(
 				context,
@@ -959,7 +886,7 @@ impl VisibilityRenderPass {
 	/// Returns how many meshlets each view of the scene's `views` kept on this sink in the frame that completed when
 	/// `frame` started: the camera's in entry zero, and the shadow views' when this sink recorded the frame-wide work.
 	/// The counts mean something only when [`Self::prepare`] counted them in that frame.
-	pub(crate) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; SHADOW_VIEW_COUNT]> {
+	pub(crate) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; VIEW_COUNT]> {
 		self.occlusion.kept_meshlets(frame)
 	}
 
@@ -982,11 +909,13 @@ impl VisibilityRenderPass {
 	/// or the probe updates. `ambient_occlusion` is the technique that evaluates this frame's ambient occlusion, with its
 	/// tuning, or `None` when none runs, and `contact_shadow_settings` the runtime controls the manager holds. `fog` is the newest height fog, which the
 	/// sink's fog light march lights. `screen_queries` are the reads [`Self::prepare_screen_queries`] returned for this
-	/// frame, which record around the transparent layer.
+	/// frame, which record around the transparent layer. `camera_view` is the sink's own camera in the scene's views,
+	/// which its raster, culling, and shading read; see [`super::layout::CAMERA_VIEW_OFFSET`].
 	pub(crate) fn prepare<'a>(
 		&'a self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
+		camera_view: usize,
 		frame_work: Option<FrameWork<'a>>,
 		dispatches: PhaseDispatches,
 		render_info: &'a RenderInfo,
@@ -1015,12 +944,11 @@ impl VisibilityRenderPass {
 		let virtual_shadows = match (frame_work, &self.virtual_shadow_mark) {
 			(
 				Some(FrameWork {
-					shadows: shadow_maps,
-					virtual_shadows: Some(data),
+					virtual_shadows: Some((virtual_maps, data)),
 					..
 				}),
 				Some(mark),
-			) => Some(shadow_maps.virtual_maps.prepare(
+			) => Some(virtual_maps.prepare(
 				frame,
 				pipeline_manager,
 				data,
@@ -1056,11 +984,11 @@ impl VisibilityRenderPass {
 			None => (None, None, None, None),
 		};
 		let visibility_pipelines = opaque_layer_pipelines(
-			self.visibility.pipelines.resolve(pipeline_manager)?,
+			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
 		let material_prepasses = match &self.material_prepasses {
-			Some(prepasses) => Some((prepasses, prepasses.pipelines.resolve(pipeline_manager)?)),
+			Some(prepasses) => Some((prepasses, prepasses.pipelines(pipeline_manager)?)),
 			// Without prepasses, the opaque uber shader writes the background's zeros, so the frame waits for it as it
 			// waits for pixel mapping.
 			None if render_info.opaque_evaluations.is_empty() => return None,
@@ -1077,50 +1005,26 @@ impl VisibilityRenderPass {
 		)?;
 		let fitted_suns = receiver_fit.len() as u32;
 		let fits_receivers = fitted_suns > 0;
-		let [light_cluster_pipeline] = self.light_clusters.pipelines.resolve(pipeline_manager)?;
-		let [min_depth_pyramid_pipeline] = self.min_depth_pyramid.pipelines.resolve(pipeline_manager)?;
+		let [light_cluster_pipeline] = self.light_clusters.pipelines(pipeline_manager)?;
+		let [min_depth_pyramid_pipeline] = self.min_depth_pyramid.pipelines(pipeline_manager)?;
 		let max_depth_pyramid = self.occlusion.prepare(pipeline_manager)?;
-		let [sun_visibility_pipeline] = self.sun_visibility.resolve_pipelines.resolve(pipeline_manager)?;
+		let sun_visibility_pipeline = self.sun_visibility.resolve_pipeline(pipeline_manager)?;
 		// A disabled pass neither records nor holds the frame back while its pipelines compile.
-		let contact_shadow_pipeline = Pipelines::optional(
-			self.sun_visibility
-				.trace_pipelines
-				.as_ref()
-				.filter(|_| contact_shadow_settings.enabled),
-			pipeline_manager,
-		)?
-		.map(|[pipeline]| pipeline);
+		let contact_shadow_pipeline = self
+			.sun_visibility
+			.contact_shadow_pipeline(pipeline_manager, contact_shadow_settings.enabled)?;
 		// Only the selected technique's passes run, and the denoise only with one of them.
-		let gtao = self.gtao.as_ref().zip(match ambient_occlusion {
-			Some(AmbientOcclusion::Gtao(settings)) => Some(settings),
-			_ => None,
-		});
-		let cortao = self.cortao.as_ref().zip(match ambient_occlusion {
-			Some(AmbientOcclusion::Cortao(settings)) => Some(settings),
-			_ => None,
-		});
-		let ambient_occlusion_denoise = self
-			.ambient_occlusion_denoise
-			.as_ref()
-			.filter(|_| gtao.is_some() || cortao.is_some());
-		let gtao_pipelines = Pipelines::optional(gtao.map(|(gtao, _)| &gtao.pipelines), pipeline_manager)?;
-		let cortao_pipelines = Pipelines::optional(cortao.map(|(cortao, _)| &cortao.pipelines), pipeline_manager)?;
-		let ambient_occlusion_denoise_pipelines = Pipelines::optional(
-			ambient_occlusion_denoise.map(|denoise| &denoise.pipelines),
-			pipeline_manager,
-		)?;
-		let subsurface_pipelines = Pipelines::optional(
-			self.subsurface.as_ref().map(|subsurface| &subsurface.pipelines),
-			pipeline_manager,
-		)?;
+		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(pipeline_manager, ambient_occlusion)?;
+		let subsurface_pipelines =
+			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
 		// Velocity runs only while an enabled pass reads it, so only then does its pipeline hold the frame back.
-		let velocity_pipelines = Pipelines::optional(
-			Some(&self.velocity.pipelines).filter(|_| self.velocity.is_read(sink)),
-			pipeline_manager,
-		)?;
+		let velocity_pipelines =
+			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.is_read(sink)), |velocity| {
+				velocity.pipelines(pipeline_manager)
+			})?;
 		let lit_by_ssgi = indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace);
 		let ssgi = self.ssgi.as_ref().filter(|_| lit_by_ssgi);
-		let ssgi_pipelines = Pipelines::optional(ssgi.map(|ssgi| &ssgi.pipelines), pipeline_manager)?;
+		let ssgi_pipelines = optional_pipelines(ssgi, |ssgi| ssgi.pipelines(pipeline_manager))?;
 		let light_clusters = self.light_clusters.prepare(frame, sink, light_cluster_pipeline);
 		let min_depth_pyramid = self
 			.min_depth_pyramid
@@ -1128,20 +1032,14 @@ impl VisibilityRenderPass {
 		let sun_visibility = self.sun_visibility.prepare(
 			frame,
 			sink,
+			camera_view,
 			&shadow_work.suns,
 			contact_shadow_settings,
 			contact_shadow_pipeline,
 			sun_visibility_pipeline,
 		);
-		let gtao = gtao
-			.zip(gtao_pipelines)
-			.map(|((gtao, settings), pipelines)| gtao.prepare(frame, sink, settings, pipelines));
-		let cortao = cortao
-			.zip(cortao_pipelines)
-			.map(|((cortao, settings), pipelines)| cortao.prepare(frame, sink, settings, pipelines));
-		let ambient_occlusion_denoise = ambient_occlusion_denoise
-			.zip(ambient_occlusion_denoise_pipelines)
-			.map(|(denoise, pipelines)| denoise.stages(sink, pipelines));
+		let ambient_occlusion = ambient_occlusion_pipelines
+			.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
 		let subsurface = self
 			.subsurface
 			.as_ref()
@@ -1154,7 +1052,7 @@ impl VisibilityRenderPass {
 			.zip(ssgi_pipelines)
 			.map(|(ssgi, pipelines)| ssgi.prepare(frame, sink, ssgi_history, exposure, pipelines));
 		// Material evaluation writes the first views, and the resolve that lights the frame the two after them.
-		let material_views = 0..super::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len();
+		let material_views = 0..super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len();
 		let material_debug_views = self.debug_views.shown(sink, material_views.clone());
 		let resolve_debug_views = self.debug_views.shown(sink, material_views.end..material_views.end + 2);
 		let lit_by_surfels = indirect_diffuse == Some(IndirectDiffuseSource::Surfels);
@@ -1193,7 +1091,7 @@ impl VisibilityRenderPass {
 		// frame back.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
 		let screen_space_lighting = ScreenSpaceLighting {
-			ambient_occlusion: ambient_occlusion_denoise.is_some(),
+			ambient_occlusion: ambient_occlusion.is_some(),
 			ssgi: ssgi.is_some(),
 			// SSGI and the surfel and probe resolves write the same indirect diffuse images.
 			indirect_diffuse: match (&ssgi, &surfel_resolve, &probe_resolve) {
@@ -1209,6 +1107,7 @@ impl VisibilityRenderPass {
 			.as_ref()
 			.map(|prepasses| prepasses.evaluation_dispatches);
 		let opaque_materials = self.material_evaluation.prepare(
+			camera_view,
 			&render_info.opaque_evaluations,
 			&render_info.opaque_evaluation_mask,
 			VisibilityPhase::Opaque,
@@ -1218,6 +1117,7 @@ impl VisibilityRenderPass {
 			material_debug_views,
 		);
 		let transparent_materials = self.material_evaluation.prepare(
+			camera_view,
 			&render_info.transparent_evaluations,
 			&render_info.transparent_evaluation_mask,
 			VisibilityPhase::Transparent,
@@ -1251,7 +1151,7 @@ impl VisibilityRenderPass {
 		let scene_set = self.visibility.descriptor_sets[0];
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
-			use ghi::command_buffer::CommonCommandBufferMode as _;
+			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
 
 			c.start_region(|label| label.write_str("Visibility Render Model"));
 			if let Some(environment) = environment {
@@ -1260,7 +1160,7 @@ impl VisibilityRenderPass {
 			// New ranges get their UVs beside the positions and normals skinning and displacement write, before any stage
 			// reads them.
 			if frame_work.is_some() && !render_info.posed_uv_copies.is_empty() {
-				ghi::command_buffer::CommandBufferRecording::copy_buffers(c, &render_info.posed_uv_copies);
+				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &render_info.posed_uv_copies);
 			}
 			if let Some((pass, pipeline)) = skinning {
 				c.counter(counters.skinning, |c| {
@@ -1279,7 +1179,7 @@ impl VisibilityRenderPass {
 			}
 			// The meshlet passes below add to the counts, so they start from zero.
 			if let Some((counts, _)) = kept_meshlet_count {
-				ghi::command_buffer::CommandBufferRecording::clear_buffers(c, &[counts]);
+				ghi::submission::command_buffer::CommandBufferRecording::clear_buffers(c, &[counts]);
 			}
 			// Cascades fitted to the camera's surfaces are drawn once the opaque layer's depth exists. The shadow
 			// recording times its maps and pyramid with this sink's counters itself.
@@ -1292,7 +1192,7 @@ impl VisibilityRenderPass {
 			// overlap the two.
 			if let Some(work) = &acceleration_structures {
 				c.counter(counters.acceleration_structures, |c| {
-					use ghi::command_buffer::CommandBufferRecording as _;
+					use ghi::submission::command_buffer::CommandBufferRecording as _;
 
 					// The top level may place the bottom levels this recording builds, so they record first.
 					c.build_bottom_level_acceleration_structures(work.builds);
@@ -1315,7 +1215,7 @@ impl VisibilityRenderPass {
 				// The CPU logs the counts from this frame's copy once the frame completes.
 				let (counts, readback) = surfels.counts;
 				let copy = ghi::BufferCopyDescriptor::new(counts, 0, readback, 0, size_of::<SurfelPoolCounts>());
-				ghi::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
+				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
 			}
 			// The probe updates bring every probe the sinks' resolves read up to date. The trace reads the volume before
 			// the update rewrites it, so the hits bounce the light the probes held last frame.
@@ -1328,14 +1228,14 @@ impl VisibilityRenderPass {
 				// The CPU logs the schedule from this frame's copy once the frame completes.
 				let (schedule, readback) = probes.schedule_counts;
 				let copy = ghi::BufferCopyDescriptor::new(schedule, 0, readback, 0, size_of::<ProbeSchedule>());
-				ghi::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
+				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
 			}
 
 			// The opaque layer establishes the depth and color retained by every later transparent primitive. Its early
 			// pass draws what was unoccluded last frame, and the late pass draws what that depth does not hide.
 			let draw = |c: &mut ghi::implementation::CommandBufferRecording, phase, occlusion| {
 				self.visibility
-					.record(c, extent, phase, dispatches, visibility_pipelines, occlusion);
+					.record(c, camera_view, extent, phase, dispatches, visibility_pipelines, occlusion);
 			};
 			c.counter(counters.visibility_early, |c| {
 				draw(c, VisibilityPhase::Opaque, OcclusionPhase::Early)
@@ -1380,13 +1280,16 @@ impl VisibilityRenderPass {
 				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
 					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
 				}
-				if let Some(evaluate) = &gtao {
-					c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[*evaluate]));
-				}
-				// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
-				if let Some(cortao) = &cortao {
-					c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
-					c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
+				match ambient_occlusion.map(|stages| stages.evaluation) {
+					Some(AmbientOcclusionEvaluation::Gtao(evaluate)) => {
+						c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[evaluate]));
+					}
+					// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
+					Some(AmbientOcclusionEvaluation::Cortao(cortao)) => {
+						c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
+						c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
+					}
+					None => {}
 				}
 				if let Some(ssgi) = &ssgi {
 					c.counter(counters.ssgi_trace, |c| record_compute_stages(c, None, &[ssgi.trace]));
@@ -1404,7 +1307,7 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[sun_visibility.resolve])
 					});
 				}
-				if let Some(denoise) = &ambient_occlusion_denoise {
+				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
 					c.counter(counters.ambient_occlusion_blur, |c| {
 						record_compute_stages(c, None, &[denoise.blur])
 					});
@@ -1421,7 +1324,7 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[surfels.spatial])
 					});
 				}
-				if let Some(denoise) = &ambient_occlusion_denoise {
+				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
 					c.counter(counters.ambient_occlusion_upscale, |c| {
 						record_compute_stages(c, None, &[denoise.upscale])
 					});
@@ -1466,11 +1369,11 @@ impl VisibilityRenderPass {
 				}
 			}
 			if let Some(queries) = &screen_queries {
-				ghi::command_buffer::CommandBufferRecording::copy_buffers(c, &[queries.copy]);
+				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[queries.copy]);
 			}
 			// The CPU logs the counts from this frame's copy once the frame completes.
 			if let Some((_, copy)) = kept_meshlet_count {
-				ghi::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
+				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
 			}
 			c.end_region();
 		})

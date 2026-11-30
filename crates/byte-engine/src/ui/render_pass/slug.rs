@@ -48,7 +48,7 @@ struct CurveSpan {
 
 /// The `SlugCurves` struct keeps the outlines that the Slug shader reads resident in one pair of GPU buffers.
 ///
-/// Text uses [`UiGlyphCurves`] and filled paths use [`super::fill::UiPathCurves`]. The two differ only in `K`,
+/// Text uses [`UiGlyphCurves`] and filled paths use `UiPathCurves`. The two differ only in `K`,
 /// which maps an outline's key to where it was packed. Data is only ever appended, so [`Self::upload`] mirrors just
 /// the tail each frame's buffer copy lacks. When a buffer is full, [`Self::reset`] empties both and advances
 /// [`Self::generation`], which invalidates geometry that referenced the old locations. Place packed outlines with

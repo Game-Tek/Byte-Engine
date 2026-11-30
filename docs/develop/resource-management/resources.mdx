@@ -27,6 +27,33 @@ For example, a material reference resolves its shader and parameter resources co
 A mesh reference exposes stream descriptions for packed vertex and index data, and lists its distinct material variants in `Mesh::materials` without resolving them.
 Each primitive names its variant by index. Request a variant by its ID when your system needs it, so a mesh load doesn't read every material's shaders and textures once per primitive.
 
+## Stored records while a bake runs
+
+In debug builds, a request normally waits until the asset manager made its resource current.
+Requests made through `ResourceManager::requests` with a `Refreshes` proof answer with the stored record instead, and the host makes it current in the background.
+
+The host serves such a request in this order:
+
+1. It reads the stored record. When the store holds none, the request takes the waiting path.
+2. It tracks the record's `baked_at` as the version the requester holds, the same way a waiting request tracks the version it read.
+3. It starts the root's hot-reload check, which bakes the resource when an input changed and publishes a `ResourceUpdate` when the stored `baked_at` differs from the tracked one.
+
+The proof is what decides whether a stale record is allowed: the manager can't tell from a request whether its system loads a resource again when it changes, because the same resource is reloaded by one system and kept forever by another.
+`ResourceUpdateListener::refreshes` is the only constructor, so only a system that receives updates can hold one.
+
+A change to this path must keep these rules:
+
+- Never answer with a stored record for a request that carries no proof.
+- Take the waiting path when the store holds no record, and when a stored record no longer solves into the requested type.
+- Leave a failed background bake's stored record in place and publish nothing for it.
+- Keep the update types and `requests` in release builds, so systems don't branch on the build profile. Release listeners never yield.
+
+A system that holds the proof must reload every resource it requests through it.
+The pipeline compiler recompiles a pipeline when its pipeline or shader ID is published, but nothing recompiles when the shared DXIL variant list changes, so `dxil_variants` requests it through the waiting `ResourceManager`.
+The visibility loader reloads a material whose variant was published, including one still loading when the update arrived.
+
+The tests `refreshing_requests_answer_with_the_stored_record_and_publish_the_fresh_one` and `refreshing_requests_wait_for_a_resource_the_store_does_not_hold` in `resource_manager.rs` guard the first two rules.
+
 ## Resource storage backends
 
 A resource storage backend connects resource producers and consumers to stored

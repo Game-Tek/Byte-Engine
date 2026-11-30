@@ -5,20 +5,21 @@
 //! compressed. Elsewhere the shader was baked as a compute shader and the outputs are storage images. Create each output
 //! with [`output_uses`] among its uses, and the pass records whichever form the shader was baked to.
 
-use ghi::command_buffer::{
+use ghi::submission::command_buffer::{
 	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundTilePipelineMode as _, CommandBufferRecording as _,
 	CommonCommandBufferMode as _,
 };
 use utils::Extent;
 
-use super::{Adoption, RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use super::{RenderPassReturn, allocate_render_command};
 use crate::rendering::Sink;
-use crate::rendering::pipeline_compilation::{NativeTile, TilePipelineRequest};
-pub use crate::rendering::set_layout::Resource;
-use crate::rendering::set_layout::{PipelineSets, create_sets};
+use crate::rendering::scene::adoption::Adoption;
+use crate::rendering::pipelines::pipeline_compilation::{NativeTile, TilePipelineRequest};
+pub use crate::rendering::shaders::set_layout::Resource;
+use crate::rendering::shaders::set_layout::{PipelineSets, create_sets};
 
 /// The most outputs a tile shader writes, the color attachments of one render pass.
-const MAX_OUTPUTS: usize = resource_management::resources::material::TileInterface::MAX_OUTPUTS;
+const MAX_OUTPUTS: usize = resource_management::resources::shading::material::TileInterface::MAX_OUTPUTS;
 
 /// Returns the uses a tile pass's output needs on `context`: render-target usage where the pass runs as a tile
 /// function, and storage usage where it runs as a compute shader.
@@ -63,12 +64,12 @@ impl Pipeline {
 	/// of `outputs` formats in the shader's location order, and defers descriptor adoption until compilation is
 	/// published.
 	pub fn compile(
-		render_pass_builder: &mut RenderPassBuilder<'_>,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		label: &'static str,
 		pipeline_id: &str,
 		outputs: &[ghi::Formats],
 	) -> Self {
-		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
+		let pipeline_manager = pipeline_manager.clone();
 		let reference = pipeline_manager.request_tile_pipeline(TilePipelineRequest::new(pipeline_id, outputs.to_vec()));
 
 		Self {
@@ -143,7 +144,7 @@ impl Pass {
 /// where the shader runs as compute.
 fn adopt(
 	frame: &mut ghi::implementation::Frame,
-	compiled: &crate::rendering::pipeline_compilation::TilePipeline,
+	compiled: &crate::rendering::pipelines::pipeline_compilation::TilePipeline,
 	descriptor_set_name: &'static str,
 	resources: &[Resource],
 	bound_outputs: &[Output],

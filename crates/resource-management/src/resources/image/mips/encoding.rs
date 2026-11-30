@@ -1,0 +1,206 @@
+//! Encode one mip level into its stored format on the CPU.
+//!
+//! The CPU path of [`super::MipGenerator::encode_mip_chain`] encodes every level with [`encode_level_in`], and the image
+//! processor uses it for textures stored without mips. The GPU path uses it for formats it doesn't encode itself.
+
+use std::alloc::Allocator;
+
+use utils::Extent;
+
+use crate::types::Formats;
+
+/// Writes one level of `width` by `height` texels into `output`, encoded as `output_format`.
+///
+/// Block-compressed formats take RGBA8 texels and repeat the last row and column into partial edge blocks. Packed
+/// `RG8` and `RG16` take RGBA8 and RGBA16 texels and keep the first two channels of each. Other formats take texels
+/// already in `output_format` and copy them. `output` must hold exactly the level's stored size, which
+/// [`super::encoded_mip_level_size`] returns. `allocator` provides scratch for padded surfaces.
+pub(crate) fn encode_level_in<A: Allocator + Clone>(
+	output_format: Formats,
+	extent: Extent,
+	data: &[u8],
+	output: &mut [u8],
+	allocator: A,
+) {
+	match output_format {
+		Formats::BC5 | Formats::BC5SNORM => {
+			// RgSurface expects tightly packed RG pairs, not interleaved RGBA, so B and A can't leak into the
+			// second texel's channels.
+			let (rg_data, width, height) = padded_surface_in::<4, 2, _>(data, extent, allocator);
+			let surface = intel_tex_2::RgSurface {
+				data: &rg_data,
+				width,
+				height,
+				stride: width * 2,
+			};
+			intel_tex_2::bc5::compress_blocks_into(&surface, output);
+		}
+		Formats::BC7 | Formats::BC7SRGB => {
+			let (width, height) = (extent.width().max(1), extent.height().max(1));
+			let expected_source_bytes = width as usize * height as usize * 4;
+			assert_eq!(
+				data.len(),
+				expected_source_bytes,
+				"BC compression source size mismatch. The most likely cause is that image format conversion did not produce one RGBA8 texel per source pixel. extent={extent:?}, width={width}, height={height}, data_len={}, expected={expected_source_bytes}",
+				data.len()
+			);
+			// A level that already fills whole blocks is compressed in place.
+			let padded = (!width.is_multiple_of(4) || !height.is_multiple_of(4))
+				.then(|| padded_surface_in::<4, 4, _>(data, extent, allocator));
+			let (data, width, height) = match &padded {
+				Some((padded, width, height)) => (padded.as_slice(), *width, *height),
+				None => (data, width, height),
+			};
+			let surface = intel_tex_2::RgbaSurface {
+				data,
+				width,
+				height,
+				stride: width * 4,
+			};
+			// The profile's opaque settings encode only mode 6 and leave alpha out of the error, so about half of an
+			// opaque image's texels would decode with alpha 254. Counting alpha in every image keeps opaque texels
+			// opaque far more often, at about five times the cost. The GPU encoder in `super::bc7` runs the same
+			// profile at comparable quality.
+			intel_tex_2::bc7::compress_blocks_into(&intel_tex_2::bc7::alpha_ultra_fast_settings(), &surface, output);
+		}
+		Formats::RG8 => truncate_texels::<4, 2>(data, output),
+		Formats::RG16 => truncate_texels::<8, 4>(data, output),
+		_ => output.copy_from_slice(data),
+	}
+}
+
+/// Keeps the first `OUTPUT` bytes of every `SOURCE`-byte texel of a level, padded to whole 4x4 blocks.
+///
+/// Every row is repacked as one pass over texel chunks, which is what keeps a 2K normal map's repack to a few
+/// milliseconds instead of the hundred a per-texel copy costs. Edge padding repeats the last row and column.
+fn padded_surface_in<const SOURCE: usize, const OUTPUT: usize, A: Allocator>(
+	data: &[u8],
+	extent: Extent,
+	allocator: A,
+) -> (Vec<u8, A>, u32, u32) {
+	let width = extent.width().max(1) as usize;
+	let height = extent.height().max(1) as usize;
+	let padded_width = width.next_multiple_of(4);
+	let padded_height = height.next_multiple_of(4);
+
+	let mut padded = Vec::with_capacity_in(padded_width * padded_height * OUTPUT, allocator);
+	padded.resize(padded_width * padded_height * OUTPUT, 0_u8);
+	let source_rows = data.as_chunks::<SOURCE>().0.chunks_exact(width);
+	let mut destination_rows = padded.as_chunks_mut::<OUTPUT>().0.chunks_exact_mut(padded_width);
+	for (source_row, destination_row) in source_rows.zip(&mut destination_rows) {
+		let (texels, pad) = destination_row.split_at_mut(width);
+		truncate_texels::<SOURCE, OUTPUT>(source_row.as_flattened(), texels.as_flattened_mut());
+		pad.fill(texels[width - 1]);
+	}
+	// Rows past the image repeat the last image row.
+	let (filled, pad_rows) = padded.split_at_mut(height * padded_width * OUTPUT);
+	let last_row = &filled[(height - 1) * padded_width * OUTPUT..];
+	for pad_row in pad_rows.chunks_exact_mut(padded_width * OUTPUT) {
+		pad_row.copy_from_slice(last_row);
+	}
+
+	(padded, padded_width as u32, padded_height as u32)
+}
+
+/// Keeps the first `OUTPUT` bytes of every `SOURCE`-byte texel, so a filtered RGBA surface stores as its RG prefix.
+fn truncate_texels<const SOURCE: usize, const OUTPUT: usize>(data: &[u8], output: &mut [u8]) {
+	let (source, source_rest) = data.as_chunks::<SOURCE>();
+	let (destination, destination_rest) = output.as_chunks_mut::<OUTPUT>();
+	assert!(
+		source_rest.is_empty() && destination_rest.is_empty() && source.len() == destination.len(),
+		"Packed level size mismatch. The most likely cause is a filtering surface that is not one RGBA texel per stored texel: source={}, output={}",
+		data.len(),
+		output.len()
+	);
+	for (texel, stored) in source.iter().zip(destination) {
+		// Building the array vectorizes; a slice copy per texel runs several times slower on 2K levels.
+		*stored = std::array::from_fn(|channel| texel[channel]);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::alloc::Global;
+
+	use utils::Extent;
+
+	use super::encode_level_in;
+	use crate::{resources::image::mips::bc7::tests::decode_image, types::Formats};
+
+	fn encode(format: Formats, extent: Extent, data: &[u8]) -> Vec<u8> {
+		let mut output = vec![0; format.level_size(extent).expect("BC levels have a stored size")];
+		encode_level_in(format, extent, data, &mut output, Global);
+		output
+	}
+
+	#[test]
+	fn bc5_ignores_blue_and_alpha() {
+		// If the compressor read RGBA as 2-byte texels, B and A would become the next texel's R and G and change the
+		// output, so two surfaces that differ only in B and A must compress identically.
+		let extent = Extent::rectangle(4, 4);
+		let opaque = [0, 1, 0xFF, 0xFF].repeat(16);
+		let transparent = [0, 1, 0x00, 0x00].repeat(16);
+
+		assert_eq!(
+			encode(Formats::BC5, extent, &opaque),
+			encode(Formats::BC5, extent, &transparent),
+			"BC5 should ignore B and A channels"
+		);
+	}
+
+	#[test]
+	fn packed_rg_levels_keep_the_first_two_channels_of_each_texel() {
+		let extent = Extent::rectangle(2, 1);
+
+		assert_eq!(
+			encode(Formats::RG8, extent, &[1, 2, 3, 4, 5, 6, 7, 8]),
+			[1, 2, 5, 6],
+			"RG8 should keep R and G of each RGBA8 texel"
+		);
+		assert_eq!(
+			encode(
+				Formats::RG16,
+				extent,
+				&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+			),
+			[1, 2, 3, 4, 9, 10, 11, 12],
+			"RG16 should keep R and G of each RGBA16 texel"
+		);
+	}
+
+	#[test]
+	fn partial_edge_blocks_repeat_the_last_row_and_column() {
+		let (width, height) = (5_u32, 7_u32);
+		let texels = (0..width * height * 4)
+			.map(|value| (value * 37 % 251) as u8)
+			.collect::<Vec<_>>();
+		// The same level with its last column and row repeated out to whole blocks.
+		let padded = (0..8 * 8)
+			.flat_map(|index: u32| {
+				let (x, y) = ((index % 8).min(width - 1), (index / 8).min(height - 1));
+				let offset = ((y * width + x) * 4) as usize;
+				texels[offset..offset + 4].to_vec()
+			})
+			.collect::<Vec<_>>();
+
+		for format in [Formats::BC5, Formats::BC7] {
+			assert_eq!(
+				encode(format, Extent::rectangle(width, height), &texels),
+				encode(format, Extent::rectangle(8, 8), &padded),
+				"{format:?} edge blocks should repeat the level's last row and column"
+			);
+		}
+	}
+
+	#[test]
+	fn bc7_keeps_translucent_alpha_and_exact_opacity() {
+		let extent = Extent::rectangle(4, 4);
+		let decode_alpha = |texel: [u8; 4]| {
+			let decoded = decode_image(4, 4, encode(Formats::BC7, extent, &texel.repeat(16)).as_chunks().0);
+			decoded.as_chunks::<4>().0.iter().map(|texel| texel[3]).collect::<Vec<_>>()
+		};
+
+		assert!(decode_alpha([200, 100, 50, 255]).iter().all(|alpha| *alpha == 255));
+		assert!(decode_alpha([200, 100, 50, 128]).iter().all(|alpha| alpha.abs_diff(128) <= 1));
+	}
+}

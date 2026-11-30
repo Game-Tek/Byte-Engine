@@ -1,8 +1,7 @@
 #![feature(allocator_api)]
 
 use resource_management::{
-	Model, ProcessedAsset,
-	asset::ResourceId,
+	Model, ProcessedAsset, ResourceId,
 	resource::{
 		self, ReDBStorageBackend, ReadStorageBackend as _, ResourceCompressionPolicy, ResourcePayloadEncoding,
 		ResourceStorageMode, ResourceStoreOpenError, WriteStorageBackend as _,
@@ -91,7 +90,7 @@ async fn cpu_compression_metadata_survives_reopen_and_readers_only_return_decode
 		let mut partial = vec![0; payload.len() - 1];
 		assert!(reader.read_into(None, partial.as_mut_slice().into()).await.is_err());
 		let mut stream_destination = [0_u8; 16];
-		let stream_target = vec![resource_management::stream::StreamMut::new("chunk", &mut stream_destination)];
+		let stream_target = vec![resource_management::resource::stream::StreamMut::new("chunk", &mut stream_destination)];
 		assert!(reader.read_into(None, stream_target.into()).await.is_err());
 
 		let mut decoded = vec![0; payload.len()];

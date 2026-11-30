@@ -89,7 +89,7 @@ impl ResourceIoCompression {
 pub fn write_compressed_file(path: &Path, compression: ResourceIoCompression, decoded: &[u8]) -> Result<(), ResourceIoError> {
 	#[cfg(target_os = "macos")]
 	{
-		crate::metal::write_compressed_file(path, compression, decoded)
+		crate::backends::metal::write_compressed_file(path, compression, decoded)
 	}
 
 	#[cfg(not(target_os = "macos"))]
@@ -100,7 +100,7 @@ pub fn write_compressed_file(path: &Path, compression: ResourceIoCompression, de
 }
 
 #[cfg(target_os = "windows")]
-pub use crate::dx12::GDeflateEncoder;
+pub use crate::backends::dx12::GDeflateEncoder;
 
 /// Selects the relative scheduling priority for a resource-I/O queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -229,7 +229,7 @@ impl<'a> ResourceIoFileDescriptor<'a> {
 	}
 }
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `ResourceIoFileHandle` struct identifies a file opened on one resource-I/O queue.
 	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 	pub struct ResourceIoFileHandle;
@@ -400,7 +400,7 @@ impl ResourceIoImageSourceLayout {
 			.filter(|(bytes_per_row, ..)| *bytes_per_row != 0)
 			.ok_or(ResourceIoError::InvalidImageLayout)?;
 		let (bytes_per_row, bytes_per_image) =
-			crate::types::aligned_copy_pitches(compact_bytes_per_row, row_count).ok_or(ResourceIoError::InvalidImageLayout)?;
+			crate::resources::image::aligned_copy_pitches(compact_bytes_per_row, row_count).ok_or(ResourceIoError::InvalidImageLayout)?;
 		// The last row ends at its compact size, which is the byte count D3D12 reports for a single-subresource copy.
 		let total_bytes = bytes_per_row
 			.checked_mul(row_count - 1)

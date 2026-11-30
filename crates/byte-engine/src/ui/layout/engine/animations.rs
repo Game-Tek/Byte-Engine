@@ -1,122 +1,9 @@
 //! Animations the engine ticks for the component that owns them; see [`EvaluationContext::animation`].
 
-use std::{any::Any, marker::PhantomData, sync::mpsc::Sender};
+use std::{marker::PhantomData, sync::mpsc::Sender};
 
 use super::*;
-use crate::{
-	accessibility::MotionPreference,
-	ui::animation::{Animatable, Animation, Motion, Values},
-};
-
-/// The `AnimationFrame` struct lets an animation's every-frame callback edit the elements its value drives, any number
-/// of them, by id; get an element's id from [`Context::id`].
-pub struct AnimationFrame<'a> {
-	tree: &'a mut RetainedTree,
-}
-
-impl AnimationFrame<'_> {
-	/// Edits the container `target` with `setup`, as [`EvaluationContext::update_container`] does. An element removed
-	/// since is skipped, so an animation can outlive what it drove.
-	pub fn update_container(&mut self, target: Id, setup: impl Setup<Container>) {
-		let updated = self.tree.update_element(target, |element, spares| {
-			super::properties::properties::<Container>(element, spares)
-				.map(setup)
-				.is_some()
-		});
-		match updated {
-			Some(true) => {}
-			Some(false) => log::error!(
-				"An animation skipped an edit because its target isn't a container. The most likely cause is passing the id of a text or an image to `update_container`. Pass a container's id instead."
-			),
-			None => log::debug!("An animation skipped an edit because its target was removed."),
-		}
-	}
-}
-
-/// The callback an animation calls on each frame it moves; see [`EvaluationContext::animation`].
-type OnFrame<V> = Box<dyn FnMut(&mut AnimationFrame<'_>, Values<V>)>;
-
-/// Identifies an animation in [`Runtime::animations`]. Slots are reused, so a handle whose animation was removed
-/// finds nothing instead of its successor.
-pub(super) type AnimationId = StableVecHandle;
-
-/// The `Animated` struct is one animation the engine ticks, with the bookkeeping every animation needs whatever its
-/// value and motion: the frames it wrote and the tasks waiting for its next one.
-pub(super) struct Animated {
-	animation: Box<dyn Tick>,
-	/// How many frames the engine wrote, which [`AnimationWait`] compares.
-	ticks: u64,
-	/// The tasks waiting on an [`AnimationWait`], woken by the next write. A task that stopped waiting is woken
-	/// once more for nothing, which costs one poll.
-	waiting: SmallVec<[TaskId; 1]>,
-}
-
-/// The `Slot` struct is the typed part of an animation the engine owns: the animation and its every-frame callback.
-struct Slot<V: Animatable, M: Motion> {
-	animation: Animation<V, M>,
-	frame: OnFrame<V>,
-	/// Whether the component changed the animation since the engine last wrote it, so a snap or a retarget is drawn even
-	/// when it leaves the animation at rest.
-	changed: bool,
-}
-
-/// The `Tick` trait is how the engine reaches every animation it ticks whatever its value and motion.
-///
-/// It extends [`Any`] so a handle's futures, which know the value and motion, downcast to their [`Slot`].
-pub(super) trait Tick: Any {
-	/// Whether the animation moves or was changed, so the engine needs a frame for it.
-	fn wants_tick(&self) -> bool;
-	/// Advances the animation by `elapsed`, or to its target under reduced `motion`, and writes its frame.
-	fn tick(&mut self, elapsed: crate::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree);
-}
-
-/// Moves `animation` on by `elapsed`, or straight to its target under reduced `motion`, so neither an engine-ticked
-/// animation nor a run plays out its motion for a player who asked for less.
-pub(super) fn advance<V: Animatable, M: Motion>(
-	animation: &mut Animation<V, M>,
-	elapsed: crate::time::MediaTime,
-	motion: MotionPreference,
-) {
-	match motion {
-		MotionPreference::Full => _ = animation.step(elapsed),
-		MotionPreference::Reduced => animation.snap(animation.target()),
-	}
-}
-
-impl<V: Animatable + 'static, M: Motion + 'static> Tick for Slot<V, M> {
-	fn wants_tick(&self) -> bool {
-		self.changed || !self.animation.is_settled()
-	}
-
-	fn tick(&mut self, elapsed: crate::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree) {
-		self.changed = false;
-		advance(&mut self.animation, elapsed, motion);
-		(self.frame)(&mut AnimationFrame { tree }, self.animation.values());
-	}
-}
-
-/// Returns the slot of the animation `id`, which the engine owns, beside its frame count and waiting tasks.
-///
-/// # Panics
-///
-/// Panics when the animation was removed, which only its handle's drop does, so a live handle always finds it.
-fn slot<'a, V: Animatable + 'static, M: Motion + 'static>(
-	runtime: &'a mut Runtime,
-	id: AnimationId,
-) -> (&'a mut Slot<V, M>, u64, &'a mut SmallVec<[TaskId; 1]>) {
-	let Animated {
-		animation,
-		ticks,
-		waiting,
-	} = runtime.animations.get_mut(id).expect(
-		"An animation handle outlived its animation. The most likely cause is a handle used with an engine other than the one that made it.",
-	);
-	let animation: &mut dyn Any = &mut **animation;
-	let slot = animation
-		.downcast_mut::<Slot<V, M>>()
-		.expect("an animation handle's value and motion types match its slot");
-	(slot, *ticks, waiting)
-}
+use crate::ui::animation::{Animatable, Animation, Motion, Values};
 
 /// The `AnimationHandle` struct is an animation the engine moves on every frame until it settles, for a component to
 /// head somewhere from any branch of its loop.
@@ -148,7 +35,7 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> AnimationHandle<C
 	pub fn update<T>(&self, change: impl FnOnce(&mut Animation<V, M>) -> T) -> impl Future<Output = T> {
 		let id = self.id;
 		direct(move |poll: &mut UiPoll<C>| {
-			let (slot, ..) = slot::<V, M>(&mut poll.runtime, id);
+			let (slot, ..) = poll.runtime.animation_slot::<V, M>(id);
 			let before = slot.animation.values();
 			let result = change(&mut slot.animation);
 			slot.changed |= slot.animation.values() != before;
@@ -159,13 +46,13 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> AnimationHandle<C
 	/// Where the animation is headed.
 	pub fn target(&self) -> impl Future<Output = V> {
 		let id = self.id;
-		direct(move |poll: &mut UiPoll<C>| slot::<V, M>(&mut poll.runtime, id).0.animation.target())
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.animation_slot::<V, M>(id).0.animation.target())
 	}
 
 	/// Where the animation stands as of the last frame.
 	pub fn current(&self) -> impl Future<Output = V> {
 		let id = self.id;
-		direct(move |poll: &mut UiPoll<C>| slot::<V, M>(&mut poll.runtime, id).0.animation.current())
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.animation_slot::<V, M>(id).0.animation.current())
 	}
 
 	/// Resolves after the next frame that moves or redraws the animation, and never while it stays at rest, so a loop
@@ -222,7 +109,7 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> Future for Animat
 		}
 		let poll = UiPoll::<C>::from_context(cx);
 		let (task, _) = poll.current();
-		let (slot, ticks, waiting) = slot::<V, M>(&mut poll.runtime, self.id);
+		let (slot, ticks, waiting) = poll.runtime.animation_slot::<V, M>(self.id);
 		let done = match &mut self.moved {
 			Some(seen) => ticks > *seen.get_or_insert(ticks),
 			None => !slot.wants_tick(),
@@ -242,13 +129,6 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> FusedFuture for A
 	}
 }
 
-/// Adds `task` to `waiting` unless it is already there.
-fn wait(waiting: &mut SmallVec<[TaskId; 1]>, task: TaskId) {
-	if !waiting.contains(&task) {
-		waiting.push(task);
-	}
-}
-
 /// Returns a future that registers `animation` with the engine and resolves to its handle; see
 /// [`EvaluationContext::animation`].
 pub(super) fn register<C: 'static, V, M>(
@@ -260,7 +140,7 @@ where
 	M: Motion + 'static,
 {
 	direct(move |poll: &mut UiPoll<C>| {
-		let id = poll.runtime.animations.push(Animated {
+		let id = poll.runtime.add_animation(Animated {
 			animation: Box::new(Slot {
 				animation,
 				frame: Box::new(frame),
@@ -283,28 +163,7 @@ pub(super) fn tick_animations<C: 'static>(core: &mut UiPoll<C>) {
 	// A removal sent before this frame lands first, so an animation never edits an element its scope already removed,
 	// and a dropped handle's animation stops.
 	core.apply_commands();
-	let runtime = &mut core.runtime;
-	let (elapsed, motion) = (runtime.frame_time, runtime.motion);
-	for animated in runtime.animations.iter_mut() {
-		if !animated.animation.wants_tick() {
-			continue;
-		}
-		animated.animation.tick(elapsed, motion, &mut core.tree);
-		animated.ticks += 1;
-		for task in animated.waiting.drain(..) {
-			// A task that ended since it waited is gone; generational handles find nothing.
-			if let Some(task) = runtime.tasks.get(task) {
-				task.wake();
-			}
-		}
-	}
-}
-
-impl Runtime {
-	/// Whether an animation moves or was changed, so the next frame must tick it.
-	pub(super) fn animating(&self) -> bool {
-		self.animations.iter().any(|animated| animated.animation.wants_tick())
-	}
+	core.runtime.tick_animations(&mut core.tree);
 }
 
 #[cfg(test)]
@@ -313,7 +172,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		time::MediaTime,
+		simulation::time::MediaTime,
 		ui::{Watch, ease_in, ease_out},
 		utils::r#async::{FutureExt as _, select},
 	};

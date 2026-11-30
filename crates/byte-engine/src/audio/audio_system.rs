@@ -11,15 +11,15 @@ use super::{
 	},
 	sample_loader::{AUDIO_GRAPH_CAPACITY, AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId},
 };
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 
 /// The [`DefaultAudioSystem`] struct mixes generators and submits samples to the
 /// platform audio device.
 ///
 /// It is normally created by
-/// [`crate::application::graphics::setup_default_audio`] rather than directly.
+/// `crate::application::graphics::GraphicsApplication::setup_default_audio` rather than directly.
 /// After setup, publish a [`Generator`] through
-/// [`crate::application::graphics::GraphicsApplication::generator_factory`] so
+/// `crate::application::graphics::GraphicsApplication::generator_factory` so
 /// the worker can mix it into the hardware stream, or publish an
 /// [`super::graph::AudioGraph`] through
 /// [`crate::audio::graph::AudioGraphFactory`].
@@ -39,7 +39,7 @@ impl DefaultAudioSystem {
 	/// Opens the default audio device and preallocates its source and mix storage.
 	///
 	/// Applications normally call
-	/// [`crate::application::graphics::setup_default_audio`] instead. Custom audio
+	/// `crate::application::graphics::GraphicsApplication::setup_default_audio` instead. Custom audio
 	/// workers can add sources next and repeatedly call [`Self::render_available`].
 	pub fn try_new() -> Result<Self, &'static str> {
 		let params = HardwareParameters::new().channels(1);
@@ -491,7 +491,7 @@ pub mod benchmarks {
 			graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
 			sample_loader::AudioSampleLease,
 		},
-		core::{factory::Factory, listener::Listener},
+		core::messaging::listener::Listener,
 	};
 
 	pub const PERIOD_SIZE: usize = 256;
@@ -541,7 +541,7 @@ pub mod benchmarks {
 				AudioGraphBenchmark::PitchShiftUp => (48_000, render_plan([AudioProcessor::PitchShift(1.5)])),
 				AudioGraphBenchmark::PitchShiftDown => (48_000, render_plan([AudioProcessor::PitchShift(0.5)])),
 			};
-			let factory = Factory::new();
+			let factory = crate::core::standalone::factory();
 			let mut listener = factory.listener();
 			let handle = factory.create(());
 			let _ = listener.read();
@@ -588,7 +588,7 @@ mod tests {
 			graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
 			sample_loader::AudioSampleLease,
 		},
-		core::{factory::Factory, listener::Listener},
+		core::messaging::listener::Listener,
 	};
 
 	#[derive(Clone)]
@@ -674,7 +674,7 @@ mod tests {
 		playback_rate: PlaybackRate,
 		processors: impl IntoIterator<Item = AudioProcessor>,
 	) -> AudioGraphPlayer {
-		let factory = Factory::new();
+		let factory = crate::core::standalone::factory();
 		let mut listener = factory.listener();
 		let handle = factory.create(());
 		let _ = listener.read();

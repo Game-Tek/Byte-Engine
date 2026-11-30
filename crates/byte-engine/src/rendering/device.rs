@@ -1,19 +1,18 @@
 //! The GHI device that the rendering and loading timelines both come from.
 
 use ghi::Device as _;
-
-use crate::application::parameters::Parameters;
+use resource_management::parameters::Parameters;
 
 /// The `GraphicsDevice` struct is the shared root of the rendering and loading timelines.
 ///
 /// Rendering and loading each own a context of this device and submit on a queue of their own: the renderer on
-/// the graphics queue and the [`Loader`](crate::rendering::loading::Loader) on the copy queue. Neither timeline
+/// the graphics queue and the `Loader` on the copy queue. Neither timeline
 /// waits on the other. Loaded resources reach the renderer only through the loader's notifications. Keep this
 /// value alive until both contexts have been dropped. The [loading timeline design](/docs/develop/rendering/loading)
 /// explains why the timelines stay independent.
 ///
-/// Next, create the renderer with [`Renderer::new`](crate::rendering::Renderer::new) and the loader with
-/// [`Loader::new`](crate::rendering::loading::Loader::new).
+/// Next, create the renderer with `Renderer::new` and the loader with
+/// `Loader::new`.
 pub struct GraphicsDevice {
 	/// Declared before the instance so the device drops first.
 	device: ghi::implementation::Device,
@@ -35,20 +34,23 @@ impl GraphicsDevice {
 	///   metrics read. Defaults to true on debug builds and false on release builds.
 	/// - `ghi.features.mesh-shading`: Enables mesh shading features on the device. Defaults to true.
 	/// - `ghi.features.ray-tracing`: Requests ray tracing from the device, which surfel GI and probe GI need. Defaults
-	///   to `true` when `surfel-gi.enabled` or `probe-gi.enabled` is.
+	///   to `traces_rays`, whether the project builds in a technique that traces rays, as
+	///   `VisibilityFeatures::traces_rays` reports.
 	/// - `pipeline-cache.path`: When set, the application owns the compiled pipeline cache instead of the GPU
-	///   driver. The [`Renderer`](crate::rendering::Renderer) reads and writes the file. Defaults to none.
+	///   driver. The `Renderer` reads and writes the file. Defaults to none.
 	/// - `display-link`: Makes each tick learn when its frame will be shown on Vulkan, through presentation timings.
 	///   Metal ignores it, since it paces every window by a display link and always reports that time. Defaults to
 	///   false.
-	pub fn new(parameters: impl Parameters) -> Self {
-		Self::try_new(parameters).unwrap_or_else(|error| panic!("{error}"))
+	/// - `ghi.features.xr`: Creates the device through the XR runtime, so an
+	///   [`XrDisplay`](crate::rendering::XrDisplay) can open. Defaults to false. See [XR](/docs/reference/xr).
+	pub fn new(parameters: impl Parameters, traces_rays: bool) -> Self {
+		Self::try_new(parameters, traces_rays).unwrap_or_else(|error| panic!("{error}"))
 	}
 
 	/// Creates the device like [`Self::new`], or returns why the system's GPU can't provide it.
 	///
 	/// Tools that create a device of their own, such as the lightmap bake, report the error instead of stopping.
-	pub fn try_new(parameters: impl Parameters) -> Result<Self, String> {
+	pub fn try_new(parameters: impl Parameters, traces_rays: bool) -> Result<Self, String> {
 		let flag = |name: &str, default: bool| {
 			parameters
 				.get_parameter(name)
@@ -65,15 +67,11 @@ impl GraphicsDevice {
 			.geometry_shader(false)
 			.counters(flag("ghi.features.counters", cfg!(debug_assertions)))
 			.mesh_shading(flag("ghi.features.mesh-shading", true))
-			// Surfel GI and probe GI are the only features that trace rays, so a project without them doesn't ask the
-			// device for them.
-			.ray_tracing(flag(
-				"ghi.features.ray-tracing",
-				flag(crate::rendering::pipelines::visibility::SURFEL_GI_ENABLED_PARAMETER, false)
-					|| flag(crate::rendering::pipelines::visibility::PROBE_GI_ENABLED_PARAMETER, false),
-			))
+			// A project that builds in no ray-traced technique doesn't ask the device for ray tracing.
+			.ray_tracing(flag("ghi.features.ray-tracing", traces_rays))
 			.pipeline_cache(parameters.get_parameter("pipeline-cache.path").is_some())
-			.display_link(flag("display-link", false));
+			.display_link(flag("display-link", false))
+			.xr(flag("ghi.features.xr", false));
 
 		let mut instance = match ghi::implementation::Instance::new(features) {
 			Ok(instance) => instance,

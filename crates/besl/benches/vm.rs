@@ -27,6 +27,41 @@ main: fn () -> void {
 }
 "#;
 
+const LOOP_VECTORS_SHADER: &str = r#"
+main: fn () -> void {
+	let acc: vec3f = vec3f(0.0, 0.0, 0.0);
+	let step: vec3f = vec3f(0.125, 0.25, 0.5);
+	let dir: vec3f = vec3f(0.6, 0.8, 0.0);
+	for (let i: u32 = 0; i < 64; i = i + 1) {
+		acc = acc + step;
+		let d: f32 = dot(acc, dir);
+		if (d > 10.0) {
+			acc = acc * 0.5;
+		}
+	}
+	output.value = dot(acc, dir);
+}
+"#;
+
+const BRANCHING_CALLS_SHADER: &str = r#"
+mix_step: fn (a: f32, b: f32, t: f32) -> f32 {
+	if (t > 0.5) {
+		return a * t + b * (1.0 - t);
+	} else {
+		return b * t + a * (1.0 - t);
+	}
+}
+
+main: fn () -> void {
+	let total: f32 = 0.0;
+	for (let i: u32 = 0; i < 32; i = i + 1) {
+		let t: f32 = f32(i) / 32.0;
+		total = total + mix_step(1.5, 0.25, t);
+	}
+	output.value = total;
+}
+"#;
+
 fn main() {
 	divan::main();
 }
@@ -78,4 +113,16 @@ fn arithmetic(bencher: Bencher) {
 #[divan::bench]
 fn nested_calls(bencher: Bencher) {
 	benchmark(bencher, CALLS_SHADER);
+}
+
+/// Measures a loop with vector arithmetic, dot products, and conditional branches.
+#[divan::bench]
+fn loop_vectors(bencher: Bencher) {
+	benchmark(bencher, LOOP_VECTORS_SHADER);
+}
+
+/// Measures repeated function calls with branches inside a loop.
+#[divan::bench]
+fn branching_calls(bencher: Bencher) {
+	benchmark(bencher, BRANCHING_CALLS_SHADER);
 }

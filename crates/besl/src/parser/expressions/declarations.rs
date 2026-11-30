@@ -620,88 +620,6 @@ pub(crate) fn parse_struct<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a st
 	Ok((Node::r#struct(name, fields), iterator))
 }
 
-fn parse_record_type<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
-	role: RecordRole,
-) -> Result<(Vec<TypeField<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
-	let invalid = || ParsingFailReasons::BadSyntax {
-		message: format!(
-			"Invalid anonymous {role} type. The most likely cause is a missing `name: type` field, comma, or closing }}."
-		),
-	};
-	iterator.next_str("{").map_err(|_| invalid())?;
-	let mut fields = Vec::new();
-	loop {
-		if iterator.clone().next().copied() == Some("}") {
-			iterator.next();
-			return Ok((fields, iterator));
-		}
-		let name = iterator.next_identifier().map_err(|_| invalid())?;
-		iterator.next_str(":").map_err(|_| invalid())?;
-		let base_type = iterator.next_path().map_err(|_| invalid())?;
-		// `primitive<T>` marks a value of type `T` that the mesh stage writes once per primitive.
-		let per_primitive = base_type == "primitive" && iterator.clone().next().copied() == Some("<");
-		let (type_name, next) = if per_primitive {
-			iterator.next_str("<").map_err(|_| invalid())?;
-			let element = iterator.next_path().map_err(|_| invalid())?;
-			iterator.next_str(">").map_err(|_| invalid())?;
-			(TypeName::Named(element), iterator)
-		} else {
-			parse_type_name(iterator, base_type)?
-		};
-		iterator = next;
-		fields.push(TypeField {
-			name,
-			type_name,
-			per_primitive,
-		});
-		match iterator.clone().next().copied() {
-			Some(",") => {
-				iterator.next();
-			}
-			Some("}") => {}
-			_ => return Err(invalid()),
-		}
-	}
-}
-
-/// Parses named, fixed-array, and anonymous record types without flattening their structure.
-pub(crate) fn parse_type_name<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
-	base_type: &'a str,
-) -> Result<(TypeName<'a>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
-	let role = match base_type {
-		"interface" => Some(RecordRole::Interface),
-		"output" => Some(RecordRole::Output),
-		_ => None,
-	};
-	let mut type_name = if let Some(role) = role.filter(|_| iterator.clone().next().copied() == Some("{")) {
-		let (fields, next) = parse_record_type(iterator, role)?;
-		iterator = next;
-		TypeName::Record { role, fields }
-	} else {
-		TypeName::Named(base_type)
-	};
-
-	while iterator.clone().next().copied() == Some("[") {
-		iterator.next_str("[")?;
-		let count = iterator
-			.next_is(|token| token.chars().all(|c| c.is_ascii_digit()))?
-			.parse::<u32>()
-			.map_err(|_| ParsingFailReasons::BadSyntax {
-				message: format!("Invalid array count for type {}", type_name),
-			})?;
-		iterator.next_str("]")?;
-
-		type_name = TypeName::Array {
-			element: Box::new(type_name),
-			count,
-		};
-	}
-
-	Ok((type_name, iterator))
-}
-
 /// Parses a module declaration: `name: mod;` names a file module, and `name: mod { ... }` holds an inline module's
 /// declarations. `::path: mod { ... }` holds the declarations of the module from the asset root at `path`, as
 /// [`crate::write`] writes the modules a program attached.
@@ -710,25 +628,24 @@ pub(crate) fn parse_module<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a st
 		.clone()
 		.next()
 		.and_then(|token| token.strip_prefix("::"))
-		.filter(|path| super::is_path(path))
+		.filter(|path| is_path(path))
 	{
 		iterator.next();
 		iterator.next_str(":")?;
 		iterator.next_str("mod")?;
 		iterator.next_str("{")?;
-		let (children, iterator) = crate::parser::declarations::parse_declarations(iterator, true)?;
-		crate::modules::check_module_declarations(path, &children)
-			.map_err(|message| ParsingFailReasons::BadSyntax { message })?;
+		let (children, iterator) = parse_declarations(iterator, true)?;
+		check_module_declarations(path, &children).map_err(|message| ParsingFailReasons::BadSyntax { message })?;
 		// The program gathers every root module under one scope; see `crate::modules::gather_root_modules`.
 		let module = Node::scope(path, children);
-		return Ok((Node::scope(crate::modules::ROOT_MODULES, vec![module]), iterator));
+		return Ok((Node::scope(ROOT_MODULES, vec![module]), iterator));
 	}
 
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	iterator.next_str("mod")?;
 
-	if crate::modules::is_reserved_module_name(name) {
+	if is_reserved_module_name(name) {
 		return Err(ParsingFailReasons::BadSyntax {
 			message: format!(
 				"Module name `{name}` is reserved. The most likely cause is a module named after a path root such as `crate`, `super`, or `self`. Rename the module."
@@ -739,10 +656,9 @@ pub(crate) fn parse_module<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a st
 	match iterator.next().copied() {
 		Some(";") => Ok((Node::file_module(name), iterator)),
 		Some("{") => {
-			let (children, iterator) = crate::parser::declarations::parse_declarations(iterator, true)?;
+			let (children, iterator) = parse_declarations(iterator, true)?;
 			// Inline modules can't declare `main` either; see `attach_module`.
-			crate::modules::check_module_declarations(name, &children)
-				.map_err(|message| ParsingFailReasons::BadSyntax { message })?;
+			check_module_declarations(name, &children).map_err(|message| ParsingFailReasons::BadSyntax { message })?;
 			Ok((Node::scope(name, children), iterator))
 		}
 		_ => Err(ParsingFailReasons::BadSyntax {
@@ -769,7 +685,7 @@ pub(crate) fn parse_use<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>)
 		None => (path, false),
 	};
 
-	if !super::is_path(path) {
+	if !is_path(path) {
 		return Err(invalid());
 	}
 
@@ -832,4 +748,85 @@ pub(crate) fn parse_layer<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str
 	}
 
 	Ok((Node::layer(name, members), iterator))
+}
+
+/// Parses a token stream into the root scope of its declarations.
+pub(crate) fn parse<'i, 'a: 'i>(tokens: &'i [&'a str]) -> Result<Node<'a>, ParsingFailReasons> {
+	let (children, _) = parse_declarations(tokens.iter(), false)?;
+
+	Ok(Node::root_with_children(children))
+}
+
+/// Parses the declarations of a module body. A file's body ends with its tokens. An inline module's body, `closed`,
+/// ends at its closing `}`, which this consumes.
+pub(super) fn parse_declarations<'i, 'a: 'i>(
+	mut iterator: std::slice::Iter<'i, &'a str>,
+	closed: bool,
+) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+	let parsers = [
+		parse_push_constant,
+		parse_struct,
+		parse_layer,
+		// A signature must decline before a function claims `name: fn (...)`.
+		parse_signature,
+		parse_function,
+		parse_macro,
+		parse_const,
+		parse_descriptor,
+		parse_sampler,
+		parse_shader_interface_declaration,
+		parse_module,
+		parse_use,
+		parse_implementation,
+		parse_member,
+	];
+
+	let mut children: Vec<Node<'a>> = Vec::with_capacity(if closed { 8 } else { 64 });
+
+	loop {
+		if closed && iterator.clone().next() == Some(&"}") {
+			iterator.next();
+			break;
+		}
+
+		let (expression, iter) = execute_parsers(parsers.as_slice(), iterator)?;
+
+		children.push(expression);
+
+		iterator = iter;
+
+		if iterator.len() == 0 {
+			if closed {
+				return Err(ParsingFailReasons::StreamEndedPrematurely);
+			}
+			break;
+		}
+	}
+
+	Ok((children, iterator))
+}
+
+/// The documentation page of the module rules that errors point to.
+pub(crate) const MODULES_DOCS_PATH: &str = "reference/besl/language#modules";
+
+/// The name of the scope that holds a program's modules from the asset root.
+pub(crate) const ROOT_MODULES: &str = "::";
+
+/// Checks that the module `module` doesn't declare `main`, which only the shader file declares.
+pub(crate) fn check_module_declarations(module: &str, declarations: &[Node<'_>]) -> Result<(), String> {
+	if declarations
+		.iter()
+		.any(|declaration| matches!(declaration.node(), Nodes::Function { name: "main", .. }))
+	{
+		return Err(format!(
+			"Module `{module}` declares `main`. The most likely cause is a shader file declared as a module. Keep `main` in the shader file, and move only its helpers into the module. See {}.",
+			crate::online_docs_url(MODULES_DOCS_PATH)
+		));
+	}
+	Ok(())
+}
+
+/// Reports whether `name` is reserved for a path root or the program root, so no module can take it.
+pub(crate) fn is_reserved_module_name(name: &str) -> bool {
+	matches!(name, "crate" | "super" | "self" | "root")
 }

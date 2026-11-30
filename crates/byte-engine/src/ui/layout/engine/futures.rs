@@ -1,217 +1,9 @@
 //! Futures used by mounted UI components.
 
-use std::{
-	sync::mpsc::{Receiver, Sender},
-	time::Instant,
-};
+use std::sync::mpsc::Sender;
 
 use super::*;
 use crate::ui::animation::{Animatable, Animation, Ending, Motion, Values};
-
-type BoxedMountedUiFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
-
-/// The `MountedComponentFuture` struct runs a component inside the awaiting task and removes its scope when it ends.
-///
-/// Get one from [`ElementContext::mount`] and await it. The scope starts on the first poll, and its elements and the
-/// components spawned inside it are removed when the component returns or this future is dropped.
-pub struct MountedComponentFuture<F, T, C = ()> {
-	pub(super) component: Option<F>,
-	pub(super) future: Option<BoxedMountedUiFuture<T>>,
-	/// The id and attach target of the context the scope was declared from, which the scope's context inherits.
-	pub(super) id: Id,
-	pub(super) parent: Option<Id>,
-	pub(super) parent_path: u64,
-	/// The path of the mounted scope, computed from the parent's path and the slot key.
-	pub(super) path: u64,
-	/// The started scope's task owner, and the channel its removal goes through when this future is dropped before
-	/// the component ends; a destructor cannot reach the engine any other way.
-	pub(super) scope: Option<(ScopeId, Sender<UiCommand>)>,
-	pub(super) complete: bool,
-	pub(super) output: PhantomData<fn() -> (T, C)>,
-}
-
-impl<F, T, C> Unpin for MountedComponentFuture<F, T, C> {}
-
-impl<F, T, C> MountedComponentFuture<F, T, C>
-where
-	C: 'static,
-	T: 'static,
-	F: AsyncFnOnce(&mut EvaluationContext<C>) -> T + 'static,
-{
-	/// Starts the scope on the first poll: declares it in the tree and takes its task-ownership identity.
-	fn start(&mut self, poll: &mut UiPoll<C>) {
-		let Some(component) = self.component.take() else {
-			return;
-		};
-		poll.apply_commands();
-		let owner = poll.runtime.next_scope();
-		poll.tree.declare_scope(self.path, self.parent_path);
-		let ctx = EvaluationContext::new(self.id, self.parent, self.path, owner);
-		// Keep the context and its borrowing component future in one owned future.
-		self.future = Some(Box::pin(async move {
-			let mut ctx = ctx;
-			component(&mut ctx).await
-		}));
-		self.scope = Some((owner, poll.sender.clone()));
-	}
-}
-
-impl<F, T, C> Future for MountedComponentFuture<F, T, C>
-where
-	C: 'static,
-	T: 'static,
-	F: AsyncFnOnce(&mut EvaluationContext<C>) -> T + 'static,
-{
-	type Output = T;
-
-	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-		if self.complete {
-			return Poll::Pending;
-		}
-
-		self.start(UiPoll::from_context(cx));
-
-		let Some(future) = self.future.as_mut() else {
-			return Poll::Pending;
-		};
-
-		match future.as_mut().poll(cx) {
-			Poll::Ready(output) => {
-				self.complete = true;
-				self.future = None;
-				if let Some((owner, _)) = self.scope.take() {
-					let path = self.path;
-					UiPoll::<C>::from_context(cx).apply(UiCommand::Remove {
-						path,
-						owner: Some(owner),
-					});
-				}
-				Poll::Ready(output)
-			}
-			Poll::Pending => Poll::Pending,
-		}
-	}
-}
-
-impl<F, T, C> Drop for MountedComponentFuture<F, T, C> {
-	fn drop(&mut self) {
-		if self.complete {
-			return;
-		}
-		// Drop the component's future first: the scope ends after everything it owns.
-		self.future = None;
-		if let Some((owner, sender)) = self.scope.take() {
-			// Nothing is left to clean up once the engine was dropped, so a failed send is ignored.
-			let _ = sender.send(UiCommand::Remove {
-				path: self.path,
-				owner: Some(owner),
-			});
-		}
-	}
-}
-
-impl<F, T, C> FusedFuture for MountedComponentFuture<F, T, C>
-where
-	C: 'static,
-	T: 'static,
-	F: AsyncFnOnce(&mut EvaluationContext<C>) -> T + 'static,
-{
-	fn is_terminated(&self) -> bool {
-		self.complete
-	}
-}
-
-/// Returns a future that runs `write` on its first poll with the engine state lent to the polling task.
-///
-/// Declarations, edits, and structural changes are these futures, so they write straight into [`UiPoll::tree`] and
-/// [`UiPoll::runtime`]. The removals of mounts dropped earlier in the poll land first, as they happened first.
-pub(super) fn direct<C: 'static, T>(write: impl FnOnce(&mut UiPoll<C>) -> T) -> impl Future<Output = T> {
-	let mut write = Some(write);
-	std::future::poll_fn(move |cx| {
-		let write = write
-			.take()
-			.expect("A UI write was polled after it completed. The most likely cause is polling a finished future again.");
-		let poll = UiPoll::<C>::from_context(cx);
-		poll.apply_commands();
-		Poll::Ready(write(poll))
-	})
-}
-
-/// The `UiPoll` struct is the engine state a UI future reaches while its task is polled.
-///
-/// The [`Engine`] owns it as a plain field and lends it by `&mut` to every task poll through [`TaskContext::ext`],
-/// so no future or context keeps a handle to the engine. Wait futures such as [`RenderFuture`] and [`EventFuture`]
-/// hold only identifiers and register through it; reads such as [`Read`] and [`With`] complete from it on their first
-/// poll. Element declarations, edits, and structural changes write through it into [`Self::tree`] and
-/// [`Self::runtime`] directly; see [`direct`].
-///
-/// A wait stays registered only while its task keeps polling it: after each poll, the runtime drops the waits that
-/// poll did not register again. Dropping a wait future, as a losing `select!` branch is, cancels it that way.
-/// Combinators that re-poll every live branch on each poll, such as `select!`, `join!`, and `fuse`, keep their
-/// branches registered. Do not hold a pending wait in a combinator that polls only woken branches.
-///
-/// Next, see [`poll_ready_tasks`], the only place that lends it.
-pub(crate) struct UiPoll<C> {
-	pub(super) runtime: Runtime,
-	/// The application context components read through [`Context::with`].
-	pub(super) ctx: C,
-	/// The task being polled and the number of its poll; see [`Registration::polled`]. `None` between polls.
-	pub(super) current: Option<(TaskId, u64)>,
-	/// The live elements, which declarations and edits write into while their task is polled.
-	pub(super) tree: RetainedTree,
-	/// Receives the removals that dropped mounts send; see [`MountedComponentFuture`].
-	pub(super) commands: Receiver<UiCommand>,
-	/// Handed to every mount as it starts, so its destructor can send its removal.
-	pub(super) sender: Sender<UiCommand>,
-	/// Whether the application context was lent mutably since polled values last read it; see [`poll_reads`].
-	pub(super) written: bool,
-}
-
-impl<C: 'static> UiPoll<C> {
-	/// Returns the poll state the engine lent to `cx`.
-	pub(crate) fn from_context<'a>(cx: &'a mut TaskContext<'_>) -> &'a mut Self {
-		cx.ext().downcast_mut::<Self>().expect(
-			"A UI future was polled outside a UI engine. The most likely cause is polling a UI future from another executor instead of awaiting it inside a mounted component.",
-		)
-	}
-
-	/// Applies the removals dropped mounts sent so far, including the ones that applying them sends, so a direct
-	/// write lands after the changes that happened before it.
-	pub(super) fn apply_commands(&mut self) {
-		while let Ok(command) = self.commands.try_recv() {
-			apply(command, &mut self.runtime, &mut self.tree);
-		}
-	}
-
-	/// Applies one structural change in order with the removals of dropped mounts.
-	pub(super) fn apply(&mut self, command: UiCommand) {
-		self.apply_commands();
-		apply(command, &mut self.runtime, &mut self.tree);
-		// A removal drops the futures of the tasks it ends, and dropped mounts among them send their own removal.
-		self.apply_commands();
-	}
-
-	/// Returns the task being polled and the number of its poll.
-	pub(super) fn current(&self) -> (TaskId, u64) {
-		self.current.expect(
-			"A UI future was polled between task polls. The most likely cause is polling it outside its engine's task loop.",
-		)
-	}
-
-	/// Registers a UI timer that wakes this task at `deadline`.
-	pub(crate) fn wait_until(&mut self, deadline: Instant) {
-		let (task, poll) = self.current();
-		self.runtime.wait_until(task, deadline, poll);
-	}
-
-	/// Returns the application context for a polled read, and registers this task to read it again after the next
-	/// write. Reading doesn't count as a write.
-	pub(crate) fn read_context(&mut self) -> &C {
-		let (task, poll) = self.current();
-		self.runtime.wait_for_read(task, poll);
-		&self.ctx
-	}
-}
 
 /// The `Read` struct reads one value from the engine's runtime while its task is polled.
 ///
@@ -273,7 +65,7 @@ pub struct RenderFuture<C = ()> {
 impl<C> Unpin for RenderFuture<C> {}
 
 impl<C: 'static> Future for RenderFuture<C> {
-	type Output = crate::time::MediaTime;
+	type Output = crate::simulation::time::MediaTime;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
 		if self.complete {
@@ -369,6 +161,24 @@ impl<V: 'static, E: OnEnd<V>> EndGuard<V, E> {
 			written: None,
 		}
 	}
+
+	/// Takes the end callback for a run that settled, which then calls it itself instead of the guard.
+	fn take_for_settled(&mut self) -> Option<E> {
+		self.end.take()
+	}
+
+	/// Arms the guard with the engine's command channel, so an interrupted run's end still reaches the tree. A run
+	/// without an end needs no channel.
+	fn arm(&mut self, sender: &Sender<UiCommand>) {
+		if self.end.is_some() {
+			self.sender = Some(sender.clone());
+		}
+	}
+
+	/// Records the values the run wrote last, which an interrupted end receives.
+	fn record(&mut self, values: Values<V>) {
+		self.written = Some(values);
+	}
 }
 
 impl<V: 'static, E: OnEnd<V>> Drop for EndGuard<V, E> {
@@ -451,7 +261,7 @@ where
 		let settled = self.animation.is_settled();
 		let start = self.start.take();
 		let frame = self.frame.as_mut();
-		let end = if settled { self.end.end.take() } else { None };
+		let end = if settled { self.end.take_for_settled() } else { None };
 		let edited = poll.tree.update_element(self.target, move |element, spares| {
 			let Some(mut c) = super::properties::properties::<Container>(element, spares) else {
 				return false;
@@ -476,7 +286,7 @@ where
 			// A run on a removed element still plays out, so code that awaits it carries on.
 			None => log::debug!("An animation run skipped a frame because its element was removed."),
 		}
-		self.end.written = Some(values);
+		self.end.record(values);
 		settled
 	}
 }
@@ -501,9 +311,7 @@ where
 			let poll = UiPoll::<C>::from_context(cx);
 			// The end of a run interrupted earlier lands before this run's start.
 			poll.apply_commands();
-			if this.end.end.is_some() {
-				this.end.sender = Some(poll.sender.clone());
-			}
+			this.end.arm(&poll.sender);
 			if this.write(poll) {
 				this.complete = true;
 				return Poll::Ready(());
@@ -521,7 +329,7 @@ where
 			this.render = None;
 			let poll = UiPoll::<C>::from_context(cx);
 			poll.apply_commands();
-			super::animations::advance(this.animation, frame_time, poll.runtime.motion);
+			advance(this.animation, frame_time, poll.runtime.motion);
 			if this.write(poll) {
 				this.complete = true;
 				return Poll::Ready(());
@@ -543,35 +351,35 @@ where
 	}
 }
 
-/// The `Followed` trait names what layout or focus decides about an element that a component can wait to change; see
-/// [`ChangeFuture`].
-pub trait Followed: Copy + PartialEq + 'static {
+/// The `Follows` trait names what layout or focus decides about an element that a component can wait to change, as the
+/// runtime that decides it answers for each kind of value; see [`ChangeFuture`].
+pub trait Follows<T: Copy + PartialEq + 'static> {
 	/// Returns the value for `target` now, or `None` while it has none, such as an element that isn't laid out.
 	#[doc(hidden)]
-	fn current(runtime: &Runtime, target: Id) -> Option<Self>;
+	fn current(&self, target: Id) -> Option<T>;
 
 	/// Registers `task` to be woken when the value for `target` may have moved from `known`.
 	#[doc(hidden)]
-	fn wait(runtime: &mut Runtime, task: TaskId, target: Id, known: Self, poll: u64);
+	fn wait(&mut self, task: TaskId, target: Id, known: T, poll: u64);
 }
 
-impl Followed for LayoutExtent {
-	fn current(runtime: &Runtime, target: Id) -> Option<Self> {
-		runtime.geometry.get(&target).map(|published| published.extent)
+impl Follows<LayoutExtent> for Runtime {
+	fn current(&self, target: Id) -> Option<LayoutExtent> {
+		self.geometry.get(&target).map(|published| published.extent)
 	}
 
-	fn wait(runtime: &mut Runtime, task: TaskId, target: Id, known: Self, poll: u64) {
-		runtime.wait_for_extent(task, target, known, poll);
+	fn wait(&mut self, task: TaskId, target: Id, known: LayoutExtent, poll: u64) {
+		self.wait_for_extent(task, target, known, poll);
 	}
 }
 
-impl Followed for bool {
-	fn current(runtime: &Runtime, target: Id) -> Option<Self> {
-		Some(runtime.holds_focus(target))
+impl Follows<bool> for Runtime {
+	fn current(&self, target: Id) -> Option<bool> {
+		Some(self.holds_focus(target))
 	}
 
-	fn wait(runtime: &mut Runtime, task: TaskId, _: Id, _: Self, poll: u64) {
-		runtime.wait_for_focus(task, poll);
+	fn wait(&mut self, task: TaskId, _: Id, _: bool, poll: u64) {
+		self.wait_for_focus(task, poll);
 	}
 }
 
@@ -613,7 +421,10 @@ impl<C, T> ChangeFuture<C, T> {
 
 impl<C, T> Unpin for ChangeFuture<C, T> {}
 
-impl<C: 'static, T: Followed> Future for ChangeFuture<C, T> {
+impl<C: 'static, T: Copy + PartialEq + 'static> Future for ChangeFuture<C, T>
+where
+	Runtime: Follows<T>,
+{
 	type Output = T;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -622,18 +433,21 @@ impl<C: 'static, T: Followed> Future for ChangeFuture<C, T> {
 		}
 		let access = UiPoll::<C>::from_context(cx);
 		let (task, poll) = access.current();
-		if let Some(current) = T::current(&access.runtime, self.target)
+		if let Some(current) = Follows::<T>::current(&access.runtime, self.target)
 			&& current != self.known
 		{
 			self.complete = true;
 			return Poll::Ready(current);
 		}
-		T::wait(&mut access.runtime, task, self.target, self.known, poll);
+		Follows::<T>::wait(&mut access.runtime, task, self.target, self.known, poll);
 		Poll::Pending
 	}
 }
 
-impl<C: 'static, T: Followed> FusedFuture for ChangeFuture<C, T> {
+impl<C: 'static, T: Copy + PartialEq + 'static> FusedFuture for ChangeFuture<C, T>
+where
+	Runtime: Follows<T>,
+{
 	fn is_terminated(&self) -> bool {
 		self.complete
 	}
@@ -677,7 +491,10 @@ impl<C, E: UiInput> InputFuture<C, E> {
 
 impl<C, E: UiInput> Unpin for InputFuture<C, E> {}
 
-impl<C: 'static, E: Routed> Future for InputFuture<C, E> {
+impl<C: 'static, E: UiInput> Future for InputFuture<C, E>
+where
+	UiTask: Routes<E>,
+{
 	type Output = E;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -695,7 +512,10 @@ impl<C: 'static, E: Routed> Future for InputFuture<C, E> {
 	}
 }
 
-impl<C: 'static, E: Routed> FusedFuture for InputFuture<C, E> {
+impl<C: 'static, E: UiInput> FusedFuture for InputFuture<C, E>
+where
+	UiTask: Routes<E>,
+{
 	fn is_terminated(&self) -> bool {
 		self.complete
 	}
@@ -704,7 +524,6 @@ impl<C: 'static, E: Routed> FusedFuture for InputFuture<C, E> {
 #[cfg(test)]
 mod frame_wait_tests {
 	use super::*;
-	use crate::ui::layout::context::ContainerContext as _;
 
 	/// Mounts a surface that selects over its drag events and frames, events first, and counts each.
 	fn selecting_surface() -> Engine<(u32, u32)> {
@@ -791,7 +610,7 @@ mod frame_wait_tests {
 #[cfg(test)]
 mod extent_change_tests {
 	use super::*;
-	use crate::ui::{Watch, layout::Sizing, transform::Transform};
+	use crate::ui::{Watch, geometry::Sizing, geometry::transform::Transform};
 
 	/// Mounts a fit panel around a label. Each write to `edits` applies one edit to the panel or its label, then the
 	/// component waits for the panel's extent to change and records each extent it sees in the context.

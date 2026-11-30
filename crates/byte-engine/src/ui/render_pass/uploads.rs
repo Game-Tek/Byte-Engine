@@ -1,7 +1,7 @@
 //! Staging for the texels the CPU writes into UI images and the glyph atlas while earlier frames may still sample
 //! them.
 
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 
 /// The `UiUploadStaging` struct packs the rows of one frame's image copies into the frame's copy of a staging buffer,
 /// so the CPU never writes bytes an earlier frame's copies still read.
@@ -21,7 +21,7 @@ impl UiUploadStaging {
 	/// Creates staging that grows when a frame's copies need more.
 	pub(super) fn new(context: &mut impl ghi::context::ContextCreate) -> Self {
 		let buffer = context.build_buffer::<[u8]>(
-			ghi::buffer::Builder::new(ghi::Uses::TransferSource)
+			ghi::resources::buffer::Builder::new(ghi::Uses::TransferSource)
 				.name("UI Image Uploads")
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame)
@@ -72,7 +72,7 @@ impl UiUploadWriter<'_> {
 		&mut self,
 		image: ghi::BaseImageHandle,
 		format: ghi::Formats,
-		region: ghi::image::Region,
+		region: ghi::resources::image::Region,
 		source: &[u8],
 		source_bytes_per_row: usize,
 	) {
@@ -86,7 +86,7 @@ impl UiUploadWriter<'_> {
 }
 
 /// Returns how `region` of an image in `format` sits in staging. Its padded size is the staging bytes the copy takes.
-pub(super) fn region_layout(format: ghi::Formats, region: ghi::image::Region) -> ghi::ImageCopyLayout {
+pub(super) fn region_layout(format: ghi::Formats, region: ghi::resources::image::Region) -> ghi::ImageCopyLayout {
 	ghi::ImageCopyLayout::new(format, utils::Extent::rectangle(region.size[0], region.size[1]), 1).expect(
 		"UI image copy size overflowed. The most likely cause is a UI image or glyph atlas too large to stage. Use smaller images.",
 	)

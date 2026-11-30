@@ -5,7 +5,7 @@
 
 use std::hash::Hasher as _;
 
-use super::storage_backend::AssetVersion;
+use super::storage_backend::{AssetVersion, content_fingerprint};
 use crate::{SerializableResource, resource::storage_backend::Query};
 
 /// The `BakeInput` enum names one thing a bake observed and the fingerprint it had, so a later request can tell
@@ -178,12 +178,6 @@ pub(crate) fn set_fingerprint<'a>(entries: impl IntoIterator<Item = (&'a str, u6
 		hasher.write_u64(fingerprint);
 	}
 	hasher.finish()
-}
-
-/// Returns the fingerprint of source bytes, which a [`BakeInput::Source`] keeps beside the file's size and
-/// modification time.
-pub(crate) fn content_fingerprint(bytes: &[u8]) -> u64 {
-	crate::resource::compression::payload_hash(bytes)
 }
 
 /// Returns the hasher every fingerprint that isn't a content hash is built with.

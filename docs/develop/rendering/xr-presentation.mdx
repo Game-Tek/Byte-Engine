@@ -1,0 +1,151 @@
+---
+title: XR presentation
+description: Understand how the GHI drives an XR runtime behind ordinary swapchains, why acquisition paces the loop and presentation ends the runtime's frame, and what a change to XR displays must keep.
+icon: Glasses
+---
+
+Read this page before you change how the engine reaches an XR runtime, how XR
+view images are acquired or presented, or how XR input is sampled. What an XR
+display does is specified in the [XR reference](/docs/reference/xr), and the
+window path these rules sit beside in
+[Vulkan presentation](/docs/develop/rendering/vulkan-presentation).
+
+## The runtime stays inside the backend
+
+Applications and the renderer see an XR display as a display with views, the
+way a window is a display with one surface. `ghi::platform::xr` holds the only
+public types: the display's view extents, the pose an acquired image is
+rendered with, the tracked devices, their controls, and the events. No session,
+frame, or runtime type crosses the GHI's boundary, and no call asks the
+application to begin or end a runtime frame. Another runtime, or another
+graphics binding of OpenXR, slots in behind the same types.
+
+The Vulkan and DX12 backends reach OpenXR through `backends/openxr.rs`, behind
+the `xr` cargo feature. That module holds everything that doesn't depend on the
+graphics API: the frames, the view swapchains, the actions, and the space
+conversion. Each backend implements its `Binding` trait for its OpenXR graphics
+binding and keeps its device glue to itself:
+
+- `Connection` opens the runtime before the backend creates its device, and
+  reads the runtime's requirements on that device. Device creation calls
+  through it when `Features::xr` is on, and falls back to a plain device with
+  one warning when no runtime or headset answers.
+  - On Vulkan, `backends/vulkan/openxr.rs` creates the instance and device
+    through `XR_KHR_vulkan_enable2`, which also picks the GPU.
+  - On DX12, `backends/dx12/context/xr.rs` creates the device on the adapter
+    that `XR_KHR_D3D12_enable` names by its locally unique identifier.
+- `Session` is the running display. The context creates it on first use, from
+  `xr_display`, `bind`, or `poll_xr`, on its raster queue, and a session that
+  fails to start is logged once and treated as no display.
+
+## View swapchains are ordinary swapchains
+
+Binding `SwapchainTarget::XrView` creates one runtime swapchain per view and
+stores it in the context's swapchain table, marked with its view index. Its
+images are wrapped like a window's native images, so recording and
+descriptors resolve the acquired image exactly as they resolve a window's.
+Only acquisition, presentation, and destruction check the view index and call
+into the session.
+
+The runtime creates sRGB images with a mutable format, and the engine writes
+them through a `B8G8R8A8_UNORM` view, so the bytes the last pass writes are the
+display-encoded bytes a window stores, and the runtime decodes them as sRGB.
+
+- On Vulkan, Monado refuses storage use on sRGB images. When the runtime
+  refuses it, the view gets proxy images the passes write, and presentation
+  copies each proxy into the runtime's image with a raw image copy, not a blit,
+  so no conversion happens on the way.
+- On DX12, a view is a swapchain table entry whose `Native` is `XrView` and
+  whose backbuffers are the runtime's images. Its images never take storage
+  writes: the swapchain's proxy image takes them and presentation copies it in,
+  as for a window. The runtime hands images out and takes them back in the
+  render target layout, which the backend records as their state at
+  acquisition and returns them to at the end of the frame.
+
+## Acquisition paces, presentation ends the frame
+
+The first view acquired in a GHI frame begins the runtime's frame:
+`xrWaitFrame` blocks until the runtime wants the next frame, and that wait is
+the loop's pacing. `xrBeginFrame` follows, the views are located at the
+predicted display time, and input is sampled at that time. Each view's
+acquisition then waits for its image and hands back its pose, and the
+predicted display time becomes the acquisition's target present time, which
+the renderer prefers over a window's.
+
+When the runtime marks a frame as not shown, the session ends it at once
+with no layers and acquisition returns nothing, so the frame renders nothing
+for the display.
+
+Presentation releases each view's image after the frame's submission. Once
+every view acquired in the frame is released, the session ends the runtime's
+frame with one projection layer that carries the poses the views were
+rendered with. The renderer never asks for this: it presents its sinks, and
+the last view's release completes the runtime frame.
+
+The runtime may submit on the queue the session was created with while it
+waits for a frame or hands out an image. On Vulkan, acquisition and release
+hold that queue's lock around their runtime calls, as submission does. DX12
+queues are free-threaded and need no lock.
+
+## Outputs renew every frame
+
+OpenXR vibrates a controller for a set duration, but an application's output
+holds until it's set again. The session keeps each hand's strength, and every
+frame it begins, while focused, it sends a pulse two frame periods long, which
+replaces the one before it with no gap. Setting 0 sends one stop. Losing focus
+stops both hands and keeps their values, so they resume with focus. The
+graphics application sends `SetDeviceOutput` messages for the devices
+`register_xr_input` created to `set_xr_output` instead of to the gamepads.
+
+## Windows beside a display don't pace
+
+While the device has an XR display, windows are created with immediate
+presentation, falling back to mailbox, and only FIFO swapchains wait for
+their presents. A window then never waits for its own display, so the
+runtime's frame wait stays the loop's only pacer. A FIFO mirror would add its
+own refresh wait to every frame and stop the loop whenever the compositor
+stopped showing the window, such as under a locked screen.
+
+## Rules a change must keep
+
+- Keep runtime types out of `ghi::platform::xr` and out of every public
+  signature. The renderer reaches a display only through `xr_display`,
+  `xr_controls`, `poll_xr`, `bind`, acquisition, and presentation.
+- Begin the runtime's frame at the first view acquired in a GHI frame, and end
+  it only after every view acquired in that frame is released. A frame with a
+  view acquired and never released never reaches the runtime.
+- End a frame the runtime marks as not shown right away, with no layers, and acquire
+  nothing for it.
+- Submit each view's layer with the pose that view was rendered with, never a
+  pose located later.
+- Hold the session queue's lock around every runtime call that may submit on
+  it.
+- Hand back images in the color attachment layout, `COLOR_ATTACHMENT_OPTIMAL` on
+  Vulkan and `D3D12_BARRIER_LAYOUT_RENDER_TARGET` on DX12, which OpenXR expects
+  for released color images.
+- Keep graphics-API types out of `backends/openxr.rs`; add what a new binding
+  needs to `Binding` or to that binding's glue.
+- Renew a held vibration every frame it's focused, and never let one outlast
+  two frame periods, so a stalled application stops vibrating.
+- Convert every runtime position and orientation into the engine's
+  left-handed axes as [Tracking space](/docs/reference/xr#tracking-space)
+  defines, in one place.
+- Report only full static trigger paths, such as `LeftHand.Trigger`, so input
+  can register them without allocating.
+- Never give a window FIFO presentation while the device has an XR display.
+
+## Tests that guard them
+
+- `forward_in_the_runtime_space_is_forward_in_the_engine_space` and
+  `a_converted_rotation_turns_converted_vectors_as_the_runtime_turns_them`
+  in `backends/openxr.rs` check the space conversion.
+- The `asymmetric_projection_*` tests in the `math` crate check that each
+  tangent maps to its clip edge, that depth is reversed, and that symmetric
+  tangents give the field-of-view projection.
+- `a_quaternion_action_follows_its_quaternion_trigger_unchanged` in the input
+  tests checks that head and hand orientations reach actions unchanged.
+- Pacing, the frame lifecycle, vibration, and the mirror have no automated
+  test. Run the sandbox `vr` app under Monado's simulated headset
+  (`SIMULATED_ENABLE=1 XRT_COMPOSITOR_NULL=1`) with `--kill-after`, and check
+  that it runs at the runtime's frame period with no validation errors. On
+  Windows, run it under SteamVR. Its triggers vibrate their own controller.

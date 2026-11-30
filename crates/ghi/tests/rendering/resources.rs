@@ -10,7 +10,7 @@ pub(super) fn resize(device: &mut impl ghi::context::Context, queue_handle: Queu
 	let pipeline = triangle_pipeline(device, false);
 	let mut extent = Extent::rectangle(1280, 720);
 	let render_target = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
 			.extent(extent)
 			.copies(copies),
 	);
@@ -44,7 +44,7 @@ pub(super) fn resize_layers(device: &mut impl ghi::context::Context, queue_handl
 
 	let extent = Extent::square(16);
 	let render_target = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
 			.extent(extent)
 			.array_layers(std::num::NonZeroU32::new(2)),
 	);
@@ -85,7 +85,7 @@ pub(super) fn resize_render_target_in_flight(device: &mut impl ghi::context::Con
 	let pipeline = triangle_pipeline(device, false);
 	let mut extent = Extent::rectangle(640, 360);
 	let render_target = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
 			.extent(extent)
 			.copies(ghi::Copies::One),
 	);
@@ -114,7 +114,7 @@ pub(super) fn resize_dynamic_buffer(device: &mut impl ghi::context::Context, que
 	//! Every frame copies the persistent CPU source into the GPU buffer, so earlier frames use the old storage.
 
 	let buffer = device.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::Storage)
+		ghi::resources::buffer::Builder::new(Uses::Storage)
 			.host_access(HostAccess::Write)
 			.copies(ghi::Copies::PerFrame)
 			.length(64),
@@ -144,7 +144,7 @@ pub(super) fn array_buffer_round_trip(device: &mut impl ghi::context::Context, q
 	const LENGTH: usize = 5;
 
 	let array_builder = |name| {
-		ghi::buffer::Builder::new(Uses::Storage | Uses::TransferSource | Uses::TransferDestination)
+		ghi::resources::buffer::Builder::new(Uses::Storage | Uses::TransferSource | Uses::TransferDestination)
 			.name(name)
 			.length(LENGTH)
 			.host_access(HostAccess::Write)
@@ -179,7 +179,7 @@ pub(super) fn dynamic_data(device: &mut impl ghi::context::Context, queue_handle
 	let extent = Extent::rectangle(1920, 1080);
 	let (width, height) = (extent.width() as usize, extent.height() as usize);
 	let render_target = device
-		.build_image(ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
+		.build_image(ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource).extent(extent));
 	let frames = Frames::new(device, queue_handle);
 	// The pixel the green corner lands on after each quarter turn: bottom right, bottom left, top left, top right.
 	let corners = [width * height - 1, width * (height - 1), 0, width - 1];
@@ -216,12 +216,12 @@ pub(super) fn previous_frame_transfers(device: &mut impl ghi::context::Context, 
 
 	let extent = Extent::square(2);
 	let upload_image = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::TransferSource | Uses::Clear)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::TransferSource | Uses::Clear)
 			.extent(extent)
 			.copies(ghi::Copies::PerFrame),
 	);
 	let history_image = device.build_image(
-		ghi::image::Builder::new(
+		ghi::resources::image::Builder::new(
 			Formats::RGBA8UNORM,
 			Uses::Image | Uses::TransferSource | Uses::TransferDestination,
 		)
@@ -267,14 +267,14 @@ pub(super) fn multiframe_resources(device: &mut impl ghi::context::Context, queu
 	device.set_frames_in_flight(3);
 
 	// TODO: test multiframe resources for combined image samplers
-	let image_resource = ghi::shader::ShaderResourceDescriptor::single(
-		ghi::shader::ResourceSlot::new(0),
-		ghi::shader::ResourceKind::StorageImage,
+	let image_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(0),
+		ghi::resources::shader::ResourceKind::StorageImage,
 		ghi::AccessPolicies::WRITE,
 	);
-	let last_frame_image_resource = ghi::shader::ShaderResourceDescriptor::single(
-		ghi::shader::ResourceSlot::new(1),
-		ghi::shader::ResourceKind::StorageImage,
+	let last_frame_image_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(1),
+		ghi::resources::shader::ResourceKind::StorageImage,
 		ghi::AccessPolicies::READ,
 	);
 	let layout = ghi::DescriptorSetLayout::new("Multiframe Images", [image_resource, last_frame_image_resource]);
@@ -341,7 +341,7 @@ pub(super) fn multiframe_resources(device: &mut impl ghi::context::Context, queu
 		ShaderParameter::new(&compute_shader, ShaderTypes::Compute),
 	));
 	let image = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
 			.name("Image")
 			.extent(Extent::square(2))
 			.copies(ghi::Copies::PerFrame),
@@ -415,13 +415,13 @@ pub(super) fn texture3d_lut_round_trip(device: &mut impl ghi::context::Context, 
 	}
 
 	let source = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::TransferDestination)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::TransferDestination)
 			.name("3D LUT source")
 			.extent(extent),
 	);
 	let layout = ghi::ImageCopyLayout::new(Formats::RGBA8UNORM, extent, extent.depth() as usize).unwrap();
 	let staging = device.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("3D LUT staging")
 			.host_access(ghi::HostAccess::Write)
 			.length(layout.padded_size),
@@ -431,7 +431,7 @@ pub(super) fn texture3d_lut_round_trip(device: &mut impl ghi::context::Context, 
 		recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, source.into(), 0)]);
 	});
 	let destination = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
 			.name("3D LUT destination")
 			.extent(extent),
 	);
@@ -544,13 +544,13 @@ pub(super) fn unsigned_volume_round_trip(device: &mut impl ghi::context::Context
 		.collect();
 
 	let source = device.build_image(
-		ghi::image::Builder::new(Formats::U16, Uses::Image | Uses::TransferDestination)
+		ghi::resources::image::Builder::new(Formats::U16, Uses::Image | Uses::TransferDestination)
 			.name("Unsigned volume source")
 			.extent(extent),
 	);
 	let layout = ghi::ImageCopyLayout::new(Formats::U16, extent, extent.depth() as usize).unwrap();
 	let staging = device.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Unsigned volume staging")
 			.host_access(ghi::HostAccess::Write)
 			.length(layout.padded_size),
@@ -560,7 +560,7 @@ pub(super) fn unsigned_volume_round_trip(device: &mut impl ghi::context::Context
 		recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, source.into(), 0)]);
 	});
 	let destination = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
 			.name("Unsigned volume destination")
 			.extent(extent),
 	);
@@ -668,18 +668,18 @@ pub(super) fn texture_region_uploads(device: &mut impl ghi::context::Context, qu
 
 	let extent = Extent::rectangle(WIDTH as u32, HEIGHT as u32);
 	let image = device.build_image(
-		ghi::image::Builder::new(
+		ghi::resources::image::Builder::new(
 			Formats::R8UNORM,
 			Uses::Image | Uses::TransferSource | Uses::TransferDestination,
 		)
 		.extent(extent),
 	);
 	let readback = device.build_image(
-		ghi::image::Builder::new(Formats::R8UNORM, Uses::TransferSource | Uses::TransferDestination).extent(extent),
+		ghi::resources::image::Builder::new(Formats::R8UNORM, Uses::TransferSource | Uses::TransferDestination).extent(extent),
 	);
 	// Each frame writes its own copy, so a frame never overwrites rows an earlier frame's copy still reads.
 	let staging = device.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.host_access(HostAccess::Write)
 			.copies(ghi::Copies::PerFrame)
 			.length(ghi::ImageCopyLayout::new(Formats::R8UNORM, extent, 1).unwrap().padded_size),
@@ -687,7 +687,7 @@ pub(super) fn texture_region_uploads(device: &mut impl ghi::context::Context, qu
 	let frames = Frames::new(device, queue_handle);
 	let mut expected = vec![17u8; WIDTH * HEIGHT];
 	let patches = [([0, 0], [WIDTH as u32, HEIGHT as u32]), ([3, 5], [7, 9]), ([31, 24], [6, 5])]
-		.map(|(offset, size)| ghi::image::Region { offset, size });
+		.map(|(offset, size)| ghi::resources::image::Region { offset, size });
 	for (index, patch) in patches.into_iter().enumerate() {
 		// The first copy covers the whole image with its starting value; later ones patch rectangles of it.
 		let start = patch.offset[1] as usize * WIDTH + patch.offset[0] as usize;
@@ -741,7 +741,7 @@ pub(super) fn exported_image_keeps_contents_and_mips(
 	let expected = (0..SIDE * ROW_BYTES).map(|index| index as u8).collect::<Vec<_>>();
 	let mut loader = create_loader_context(device);
 	let image = loader.build_image(
-		ghi::image::Builder::new(
+		ghi::resources::image::Builder::new(
 			Formats::RGBA8UNORM,
 			Uses::Image | Uses::TransferDestination | Uses::TransferSource,
 		)
@@ -751,7 +751,7 @@ pub(super) fn exported_image_keeps_contents_and_mips(
 	);
 	let base = ghi::ImageCopyLayout::new(Formats::RGBA8UNORM, Extent::square(SIDE as u32), 1).unwrap();
 	let staging = loader.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Exported Image Staging")
 			.host_access(HostAccess::Write)
 			.length(base.padded_size),
@@ -764,7 +764,7 @@ pub(super) fn exported_image_keeps_contents_and_mips(
 
 	let last_mip_layout = ghi::ImageCopyLayout::new(Formats::RGBA8UNORM, Extent::square(1), 1).unwrap();
 	let last_mip = context.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Last Mip Staging")
 			.host_access(HostAccess::Write)
 			.length(last_mip_layout.padded_size),
@@ -788,14 +788,14 @@ pub(super) fn imported_buffer_receives_copies(device: &BackendDevice, context: &
 
 	let expected: [u8; 64] = std::array::from_fn(|index| (index * 3) as u8);
 	let destination = context.build_buffer::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferDestination)
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination)
 			.name("Shared Destination")
 			.host_access(HostAccess::Write),
 	);
 	let mut loader = create_loader_context(device);
 	let imported = loader.import_buffer(context.share_buffer(destination));
 	let staging = loader.build_buffer::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Shared Source")
 			.host_access(HostAccess::Write),
 	);
@@ -818,12 +818,12 @@ pub(super) fn imported_private_buffer_keeps_copies_made_before_its_owner_records
 
 	let expected: [u8; 64] = std::array::from_fn(|index| (index * 3 + 1) as u8);
 	let destination = context.build_buffer::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferDestination | Uses::TransferSource).name("Shared Private Destination"),
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination | Uses::TransferSource).name("Shared Private Destination"),
 	);
 	let mut loader = create_loader_context(device);
 	let imported = loader.import_buffer(context.share_buffer(destination));
 	let staging = loader.build_buffer_with::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Shared Private Source")
 			.host_access(HostAccess::Write),
 		|bytes| *bytes = expected,
@@ -834,7 +834,7 @@ pub(super) fn imported_private_buffer_keeps_copies_made_before_its_owner_records
 
 	// The owner's first recording must not zero what the loader already wrote.
 	let readback = context.build_buffer::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferDestination)
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination)
 			.name("Shared Private Readback")
 			.host_access(HostAccess::Read),
 	);
@@ -858,20 +858,20 @@ pub(super) fn imported_private_buffer_keeps_copies_made_while_its_zero_fill_runs
 	const SIZE: usize = 256 << 20;
 	let expected = [42u8; 64];
 	let destination = context.build_buffer::<[u8]>(
-		ghi::buffer::Builder::new(Uses::TransferDestination | Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination | Uses::TransferSource)
 			.name("Shared Private Destination")
 			.length(SIZE),
 	);
 	// The loader is ready before the fill starts, so its copy follows the fill as closely as possible.
 	let mut loader = create_loader_context(device);
 	let staging = loader.build_buffer_with::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Shared Private Source")
 			.host_access(HostAccess::Write),
 		|bytes| *bytes = expected,
 	);
 	let readback = context.build_buffer::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferDestination)
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination)
 			.name("Shared Private Readback")
 			.host_access(HostAccess::Read),
 	);
@@ -904,12 +904,12 @@ pub(super) fn transferred_mapping_feeds_every_later_copy(context: &mut BackendCo
 	//! Loaders keep writing a staging buffer through such a mapping from other threads, one batch after another.
 
 	let staging = context.build_buffer::<[u8; 64]>(
-		ghi::buffer::Builder::new(Uses::TransferSource)
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
 			.name("Transferred Staging")
 			.host_access(HostAccess::Write),
 	);
 	let destination = context.build_buffer::<[u8; 128]>(
-		ghi::buffer::Builder::new(Uses::TransferDestination)
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination)
 			.name("Transferred Destination")
 			.host_access(HostAccess::Write),
 	);
@@ -957,7 +957,7 @@ pub(super) fn dynamic_buffer_created_in_a_frame_has_a_copy_per_frame(context: &m
 					// Frame 1 is the second sequence, so the buffer is created while that sequence records.
 					1 => {
 						let created = frame.build_buffer::<[u32; 4]>(
-							ghi::buffer::Builder::new(Uses::Storage)
+							ghi::resources::buffer::Builder::new(Uses::Storage)
 								.host_access(HostAccess::Write)
 								.copies(ghi::Copies::PerFrame),
 						);

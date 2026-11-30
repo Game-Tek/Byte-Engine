@@ -11,7 +11,7 @@ use serde::Deserialize;
 use super::{EntityRef, Spawner};
 use crate::{
 	gameplay::{Name, Waypoint, pathfinding::NavigationArea},
-	physics::{Body, BodyTypes, Constraint, LocalSpace, Shapes},
+	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Shapes},
 };
 
 impl Spawner {

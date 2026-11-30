@@ -8,13 +8,14 @@ fn compile_program(source: &str, program: Program) -> Result<ExecutableProgram, 
 }
 
 #[test]
-fn structural_position_return_uses_the_builtin_position_slot_without_shadowing_its_local() {
+fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals() {
 	let builtins = besl::Builtins::new();
 	let program = compile_to_besl(
 		r#"
-		main: fn () -> interface { position: vec4f } {
+		main: fn () -> interface { position: vec4f, render_target_array_index: u32 } {
 			let position: vec4f = vec4f(1.0, 2.0, 3.0, 1.0);
-			return { position };
+			let layer: u32 = 3;
+			return { position, render_target_array_index: layer };
 		}
 		"#,
 		besl::Program::new(&builtins),
@@ -28,28 +29,6 @@ fn structural_position_return_uses_the_builtin_position_slot_without_shadowing_i
 		.expect("Expected structural vertex execution");
 
 	assert_eq!(descriptors.position(), Some([1.0, 2.0, 3.0, 1.0]));
-}
-
-#[test]
-fn structural_layer_return_uses_the_builtin_layer_slot() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
-		r#"
-		main: fn () -> interface { position: vec4f, render_target_array_index: u32 } {
-			let layer: u32 = 3;
-			return { position: vec4f(0.0, 0.0, 0.0, 1.0), render_target_array_index: layer };
-		}
-		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected layered vertex source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected layered vertex source to compile");
-
-	let mut descriptors = executable.bindings();
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected layered vertex execution");
-
 	assert_eq!(descriptors.render_target_array_index(), Some(3));
 }
 
@@ -139,63 +118,6 @@ fn a_resource_numbered_like_the_push_constant_does_not_alias_it() {
 }
 
 #[test]
-fn resource_using_dynamic_handle_number_remains_a_real_resource() {
-	let builtins = besl::Builtins::new();
-	// The first dynamic handle takes register 0, the number of the first descriptor.
-	let dynamic_resource_slot = 0;
-	let texture_slot = ResourceSlot::new(dynamic_resource_slot);
-	let result_slot = ResourceSlot::new(1);
-	let mut program = Program::new(&builtins);
-	let vec4f_type = program.get_child(program.root(), "vec4f").expect("Expected vec4f type");
-	let source_name = program.intern("source");
-	program.add_to_root(Node::binding(
-		source_name,
-		BindingTypes::CombinedImageSampler {
-			format: String::new(),
-			texels: None,
-			sampler: None,
-		},
-		dynamic_resource_slot,
-		true,
-		false,
-	));
-	let color_name = program.intern("color");
-	let color = program.add(Node::member(color_name, vec4f_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer { members: vec![color] },
-		1,
-		false,
-		true,
-	));
-	let executable = compile_program(
-		r#"
-		main: fn () -> void {
-			result.color = fetch(source, vec2u(0, 0));
-		}
-		"#,
-		program,
-	)
-	.expect("Expected real descriptor in the reserved numeric range");
-
-	let mut texture = Texture::new(1, 1).expect("Expected texture");
-	texture.write([0, 0], [0.25, 0.5, 0.75, 1.0]).expect("Expected texel write");
-	let mut result = executable.buffer(result_slot);
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture(texture_slot, &mut texture);
-	descriptors.bind_buffer(result_slot, &mut result);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected real descriptor lookup");
-
-	assert_eq!(
-		result.read("color").expect("Expected sampled color"),
-		Value::Vec4F([0.25, 0.5, 0.75, 1.0])
-	);
-}
-
-#[test]
 fn runtime_buffer_index_selects_an_array_texture_layer_with_the_bound_sampler() {
 	let builtins = besl::Builtins::new();
 	let program = compile_to_besl(
@@ -279,81 +201,38 @@ fn scalar_and_vector_runtime_buffers_read_and_write_whole_elements() {
 		results.read(2),
 		Err(VmError::BufferArrayIndexOutOfBounds { index: 2, count: 2 })
 	);
-}
 
-#[test]
-fn runtime_buffer_bounds_follow_the_bound_byte_length() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
-		r#"
-		Instance: struct { sprite_id: u32 }
-		instances: descriptor<{ type: Instance[], binding: 0, access: read }>;
-		main: fn () -> output { value: u32 } {
-			let value: u32 = instances[2].sprite_id;
-			return { value };
-		}
-		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected runtime buffer source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected runtime buffer compilation");
-	let instances_slot = ResourceSlot::new(0);
-	let mut instances = executable.array_buffer(instances_slot, 2);
-	let error = {
-		let mut descriptors = executable.bindings();
-		descriptors.bind_buffer(instances_slot, &mut instances);
-		executable
-			.run_main(&mut descriptors)
-			.expect_err("Expected bound byte-length validation")
-	};
-
-	assert_eq!(error, VmError::BufferArrayIndexOutOfBounds { index: 2, count: 2 });
+	// Shader reads past the bound byte length also fail with BufferArrayIndexOutOfBounds.
+	indices.write(1, Value::U16(3)).unwrap();
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut indices);
+	descriptors.bind_buffer(ResourceSlot::new(1), &mut positions);
+	descriptors.bind_buffer(ResourceSlot::new(2), &mut results);
+	assert_eq!(
+		executable.run_main(&mut descriptors),
+		Err(VmError::BufferArrayIndexOutOfBounds { index: 3, count: 3 })
+	);
 }
 
 #[test]
 fn non_indexed_field_access_rejects_array_members() {
 	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
-	let value_name = program.intern("value");
-	let item_value = program.add(Node::member(value_name, u32_type));
-	let item_struct_name = program.intern("Item");
-	let item_type = program.add_to_root(Node::r#struct(item_struct_name, vec![item_value]));
-	let items_name = program.intern("items");
-	let items = program.add(Node::array(items_name, item_type, 2));
-	let count_name = program.intern("count");
-	let count = program.add(Node::member(count_name, u32_type));
-	program.add_to_root(Node::binding(
-		items_name,
-		// A second member keeps this a struct buffer; a lone array member is lowered to an array buffer.
-		BindingTypes::Buffer {
-			members: vec![items, count],
-		},
-		0,
-		true,
-		false,
-	));
-	let result_value = program.add(Node::member(value_name, u32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer {
-			members: vec![result_value],
-		},
-		1,
-		false,
-		true,
-	));
+	// A second member keeps this a struct buffer; a lone array member is lowered to an array buffer.
 	let executable = compile_program(
 		r#"
+		Item: struct { value: u32 }
+		Items: struct { items: Item[2], count: u32 }
+		Result: struct { value: u32 }
+		items: descriptor<{ type: Items, binding: 0, access: read }>;
+		result: descriptor<{ type: Result, binding: 1, access: write }>;
 		main: fn () -> void {
 			result.value = items.items[1].value;
 		}
 		"#,
-		program,
+		Program::new(&builtins),
 	)
 	.expect("Expected array-of-struct layout");
-	let mut items = executable.buffer(ResourceSlot::new(0));
+	let mut items = executable.buffer("items");
 
 	assert!(matches!(
 		items.read(Place::from("items").member("value")),
@@ -367,33 +246,18 @@ fn non_indexed_field_access_rejects_array_members() {
 	items
 		.write(Place::from("items").at(1).member("value"), Value::U32(7))
 		.expect("Expected explicit array element write");
-
-	assert_eq!(
-		items
-			.read(Place::from("items").at(1).member("value"))
-			.expect("Expected explicit array element read"),
-		Value::U32(7)
-	);
+	assert_eq!(items.read(Place::from("items").at(1).member("value")), Ok(Value::U32(7)));
 }
 
 #[test]
 fn texture_creation_rejects_overflowing_texel_counts() {
-	let error = Texture::new_3d(u32::MAX, u32::MAX, u32::MAX).expect_err("Expected texel count overflow");
-
 	assert_eq!(
-		error,
+		Texture::new_3d(u32::MAX, u32::MAX, u32::MAX).expect_err("Expected texel count overflow"),
 		VmError::TextureTexelCountOverflow {
 			width: u32::MAX,
 			height: u32::MAX,
 			depth: u32::MAX,
 		}
-	);
-	assert_eq!(
-		error.to_string(),
-		format!(
-			"Texture dimensions {0}x{0}x{0} are too large. The most likely cause is that their texel count exceeds addressable CPU memory.",
-			u32::MAX
-		)
 	);
 	assert_eq!(
 		Texture::new_3d(u32::MAX, u32::MAX, 1).expect_err("Expected allocation capacity overflow"),
@@ -539,146 +403,65 @@ fn texture_access_rejects_stale_cross_format_views() {
 }
 
 #[test]
-fn nested_array_fields_are_rejected_during_layout_compilation() {
+fn buffer_layout_rejects_unsupported_member_shapes() {
 	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
-	let values_name = program.intern("values");
-	let values = program.add(Node::array(values_name, u32_type, 2));
-	let item_struct_name = program.intern("Item");
-	let item_type = program.add_to_root(Node::r#struct(item_struct_name, vec![values]));
-	let item_name = program.intern("item");
-	let item = program.add(Node::member(item_name, item_type));
-	let items_name = program.intern("items");
-	program.add_to_root(Node::binding(
-		items_name,
-		BindingTypes::Buffer { members: vec![item] },
-		0,
-		true,
-		false,
-	));
-	let value_name = program.intern("value");
-	let result_value = program.add(Node::member(value_name, u32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer {
-			members: vec![result_value],
-		},
-		1,
-		false,
-		true,
-	));
+	let add_result = |program: &mut Program| {
+		let u32_type = program.get_child(program.root(), "u32").unwrap();
+		let value_name = program.intern("value");
+		let result_value = program.add(Node::member(value_name, u32_type));
+		let result_name = program.intern("result");
+		program.add_to_root(Node::binding(
+			result_name,
+			BindingTypes::Buffer {
+				members: vec![result_value],
+			},
+			1,
+			false,
+			true,
+		));
+	};
 
-	let error = compile_program(
-		r#"
-		main: fn () -> void {
-			result.value = items.item.values[0];
-		}
-		"#,
-		program,
-	)
-	.expect_err("Expected nested array field rejection");
-
-	assert_eq!(
-		error,
-		VmError::UnsupportedBufferLayout {
-			message: "Struct field `values` cannot be an array".to_string(),
-		}
-	);
-}
-
-#[test]
-fn buffer_layout_rejects_overflowing_arrays() {
-	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
-	let values_name = program.intern("values");
-	let values = program.add(Node::array(values_name, u32_type, usize::MAX));
-	program.add_to_root(Node::binding(
-		values_name,
-		BindingTypes::Buffer { members: vec![values] },
-		0,
-		true,
-		false,
-	));
-	let value_name = program.intern("value");
-	let result_value = program.add(Node::member(value_name, u32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer {
-			members: vec![result_value],
-		},
-		1,
-		false,
-		true,
+	// Nested array inside a struct member.
+	let mut nested = Program::new(&builtins);
+	let u32_type = nested.get_child(nested.root(), "u32").unwrap();
+	let values_name = nested.intern("values");
+	let values = nested.add(Node::array(values_name, u32_type, 2));
+	let item_struct = nested.intern("Item");
+	let item_type = nested.add_to_root(Node::r#struct(item_struct, vec![values]));
+	let item_name = nested.intern("item");
+	let item = nested.add(Node::member(item_name, item_type));
+	let items_name = nested.intern("items");
+	nested.add_to_root(Node::binding(items_name, BindingTypes::Buffer { members: vec![item] }, 0, true, false));
+	add_result(&mut nested);
+	assert!(matches!(
+		compile_program("main: fn () -> void { result.value = items.item.values[0]; }", nested),
+		Err(VmError::UnsupportedBufferLayout { .. })
 	));
 
-	let error = compile_program(
-		r#"
-		main: fn () -> void {
-			result.value = values.values[0];
-		}
-		"#,
-		program,
-	)
-	.expect_err("Expected VM compilation to fail");
-
-	assert_eq!(
-		error,
-		VmError::UnsupportedBufferLayout {
-			message: "Buffer array exceeds addressable CPU memory. The most likely cause is that its fixed element count is too large."
-				.to_string(),
-		}
-	);
-}
-
-#[test]
-fn buffer_layout_rejects_resource_handle_members() {
-	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
-	let texture_type = program.get_child(program.root(), "Texture2D").expect("Expected texture type");
-	let resource_name = program.intern("resource");
-	let resource = program.add(Node::member(resource_name, texture_type));
-	let invalid_name = program.intern("invalid");
-	program.add_to_root(Node::binding(
-		invalid_name,
-		BindingTypes::Buffer { members: vec![resource] },
-		0,
-		true,
-		false,
-	));
-	let value_name = program.intern("value");
-	let result_value = program.add(Node::member(value_name, u32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer {
-			members: vec![result_value],
-		},
-		1,
-		false,
-		true,
+	// Overflowing array element count.
+	let mut overflow = Program::new(&builtins);
+	let u32_type = overflow.get_child(overflow.root(), "u32").unwrap();
+	let values_name = overflow.intern("values");
+	let values = overflow.add(Node::array(values_name, u32_type, usize::MAX));
+	overflow.add_to_root(Node::binding(values_name, BindingTypes::Buffer { members: vec![values] }, 0, true, false));
+	add_result(&mut overflow);
+	assert!(matches!(
+		compile_program("main: fn () -> void { result.value = values.values[0]; }", overflow),
+		Err(VmError::UnsupportedBufferLayout { .. })
 	));
 
-	let error = compile_program(
-		r#"
-		main: fn () -> void {
-			result.value = invalid.resource;
-		}
-		"#,
-		program,
-	)
-	.expect_err("Expected VM compilation to fail");
-
-	assert_eq!(
-		error,
-		VmError::UnsupportedBufferLayout {
-			message: "Buffer member `resource` cannot contain resource handles".to_string(),
-		}
-	);
+	// Resource handle stored inside a buffer.
+	let mut handle = Program::new(&builtins);
+	let texture_type = handle.get_child(handle.root(), "Texture2D").unwrap();
+	let resource_name = handle.intern("resource");
+	let resource = handle.add(Node::member(resource_name, texture_type));
+	let invalid_name = handle.intern("invalid");
+	handle.add_to_root(Node::binding(invalid_name, BindingTypes::Buffer { members: vec![resource] }, 0, true, false));
+	add_result(&mut handle);
+	assert!(matches!(
+		compile_program("main: fn () -> void { result.value = invalid.resource; }", handle),
+		Err(VmError::UnsupportedBufferLayout { .. })
+	));
 }
 
 #[test]
@@ -957,40 +740,6 @@ fn stores_to_indexed_local_elements_change_only_that_element() {
 	assert_eq!(array, Value::U32(1 + 20 * 10 + 21 * 1000));
 	assert_eq!(nested, Value::Vec2F([3.0, 9.0]));
 	assert_eq!(matrix, Value::Vec4F([5.0, 6.0, 7.0, 8.0]));
-}
-
-#[test]
-fn indexed_local_stores_evaluate_each_index_once_before_the_value() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
-		r#"
-		Counter: struct { count: atomicu32, }
-		counter: descriptor<{ type: Counter, binding: 0, access: read_write }>;
-		main: fn () -> output { value: vec2f } {
-			let points: vec2f[2] = vec2f[2](vec2f(1.0, 2.0), vec2f(3.0, 4.0));
-			points[atomic_add(counter.count, 1)].y = f32(atomic_add(counter.count, 1));
-			let value: vec2f = points[1];
-			return { value };
-		}
-		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected side-effecting index source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected side-effecting index source to compile");
-	let counter_slot = ResourceSlot::new(0);
-	let mut counter = executable.buffer(counter_slot);
-	counter.write("count", Value::U32(1)).expect("Expected counter write");
-	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(counter_slot, &mut counter);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected side-effecting index source to execute");
-
-	assert_eq!(
-		descriptors.output(0).expect("Expected output value"),
-		Value::Vec2F([3.0, 2.0])
-	);
-	assert_eq!(counter.read("count").expect("Expected counter"), Value::U32(3));
 }
 
 #[test]

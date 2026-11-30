@@ -257,6 +257,16 @@ pub(crate) fn parse_branch_value<'i, 'a: 'i>(
 	Ok(parse_followers(iterator, expressions))
 }
 
+/// Parses one complete expression with the first accepting parser and builds its syntax node.
+pub(crate) fn parse_expression_node<'i, 'a: 'i>(
+	parsers: &[ExpressionParser<'i, 'a>],
+	iterator: std::slice::Iter<'i, &'a str>,
+) -> FeatureParserResult<'i, 'a> {
+	let mut atoms = Vec::new();
+	let iterator = execute_expression_parsers(parsers, iterator, &mut atoms)?;
+	Ok((expression_atoms_to_node(&atoms), iterator))
+}
+
 pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 	if matches!(atoms.first(), Some(Atoms::Keyword)) {
 		return Node {

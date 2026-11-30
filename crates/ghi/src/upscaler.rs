@@ -3,7 +3,7 @@
 //!
 //! Check [`crate::context::Context::temporal_upscaler_scale_range`] first; `None` means the device has no temporal
 //! upscaler. Then build one with [`crate::context::ContextCreate::build_temporal_upscaler`] and record it each frame
-//! with [`crate::command_buffer::CommandBufferRecording::upscale`].
+//! with [`crate::submission::command_buffer::CommandBufferRecording::upscale`].
 
 use std::fmt;
 
@@ -11,11 +11,11 @@ use utils::Extent;
 
 use crate::{BaseImageHandle, Formats};
 
-crate::handle::index_handle! {
+crate::graphics_hardware_interface::handle::index_handle! {
 	/// The `TemporalUpscalerHandle` struct identifies a temporal upscaler of the context that built it.
 	///
 	/// Build one with [`crate::context::ContextCreate::build_temporal_upscaler`], then record it each frame with
-	/// [`crate::command_buffer::CommandBufferRecording::upscale`]. Its sizes and formats are fixed, so build a new one
+	/// [`crate::submission::command_buffer::CommandBufferRecording::upscale`]. Its sizes and formats are fixed, so build a new one
 	/// when the input or output extent changes.
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct TemporalUpscalerHandle;
@@ -82,7 +82,7 @@ impl<'a> Builder<'a> {
 
 /// The `Inputs` struct holds one frame's images and parameters for a temporal upscaler.
 ///
-/// Pass it to [`crate::command_buffer::CommandBufferRecording::upscale`]. Images with one copy per frame in flight
+/// Pass it to [`crate::submission::command_buffer::CommandBufferRecording::upscale`]. Images with one copy per frame in flight
 /// resolve to the recording frame's copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inputs {

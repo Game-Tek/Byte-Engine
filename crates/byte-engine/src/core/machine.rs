@@ -5,7 +5,7 @@ use std::num::NonZero;
 /// Returns the number of hardware threads on the machine's fastest cores.
 ///
 /// Many processors pair a few fast cores with slower ones. Work that every lane has to finish before the next
-/// stage starts, such as an [`Alley::execute_phased`](crate::core::alley::Alley::execute_phased) algorithm, runs
+/// stage starts, such as an [`Alley::execute_phased`](crate::core::execution::alley::Alley::execute_phased) algorithm, runs
 /// at the pace of its slowest lane, so it should use no more lanes than this. When the cores are all alike, or the
 /// operating system does not tell them apart, this is every hardware thread available to the process.
 ///

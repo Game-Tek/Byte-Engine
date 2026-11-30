@@ -10,7 +10,7 @@ When a `ResourceManager` has asset management installed, a missing or stale reso
 Change an asset, run the application, and let Byte Engine produce the resource
 when the application first requests it.
 
-Debug applications set this up through `setup_default_resource_and_asset_management`.
+Debug applications set this up through `GraphicsApplication::setup_default_resource_and_asset_management`.
 To set it up yourself, create the manager with `ResourceManager::hosted`, then install the sources and the handlers:
 
 ```rust
@@ -66,6 +66,39 @@ The renderer rebuilds the pipelines that read an updated shader, so editing a ma
 The payload hash remains separate.
 It identifies the baked resource data and doesn't decide whether a source asset is stale.
 
+## Keep running while assets bake
+
+By default, a debug request waits until its resource is current, so editing a large asset can stall the system that requests it.
+A system that already loads resources again when they change can skip that wait: it reads the stored copy right away and loads the fresh one when its bake finishes.
+
+1. Subscribe the system to replaced resources with `ResourceManager::resource_updates`.
+2. Get the refresh proof from the listener with `ResourceUpdateListener::refreshes`, and pass it to `ResourceManager::requests`.
+3. Request resources through the returned `Requests` the same way you would through the manager.
+4. Each frame, read the listener and request again every resource it names.
+
+```rust
+let updates = resources.resource_updates();
+let refreshes = updates.refreshes();
+
+// A request answers with the stored copy, even when its source changed since the copy was baked.
+let shader: Reference<Shader> = resources.requests(Some(refreshes)).request("shaders/water.besl").await?;
+
+// Later, once per frame:
+while let Some(update) = updates.read() {
+	reload(update.id());
+}
+```
+
+A resource the store doesn't hold yet still waits for its first bake, and so does a stored copy that no longer matches the resource's type.
+If a fresh bake fails, the system keeps the stored copy and the bake trace records the error.
+
+Pass the proof only to a system that requests again everything the listener names.
+A system that loads a resource once and keeps it would keep the stale copy until the application restarts.
+Pass `None` instead, and its requests wait for current resources as `ResourceManager::request` does.
+
+The same code runs in release builds: their listeners never report an update, and nothing is stale because nothing bakes.
+The renderer's pipeline compilation and the visibility pipeline's materials already work this way.
+
 ## Inspect bake messages
 
 In a debug build, read the trace through `ResourceManager::on_assets` after an asset bake:
@@ -101,5 +134,9 @@ If a resource doesn't load in a debug build, check these items in order:
 - [`ResourceManager::hosted`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.ResourceManager.html#method.hosted)
 - [`ResourceManager::install_assets`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.ResourceManager.html#method.install_assets)
 - [`ResourceManager::on_assets`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.ResourceManager.html#method.on_assets)
+- [`ResourceManager::requests`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.ResourceManager.html#method.requests)
+- [`ResourceManager::resource_updates`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.ResourceManager.html#method.resource_updates)
+- [`ResourceUpdateListener`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.ResourceUpdateListener.html)
+- [`Requests`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resource/resource_manager/struct.Requests.html)
 - [`AssetManager`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/manager/struct.AssetManager.html)
 - [`AssetWorkers::bake`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/workers/struct.AssetWorkers.html#method.bake)

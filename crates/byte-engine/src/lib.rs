@@ -3,16 +3,16 @@
 //! Byte-Engine is a composable Rust game engine for applications that need
 //! graphics, input, audio, physics, and retained UI in one runtime.
 //!
-//! Headed applications usually start with `GraphicsApplication` and `default_setup`.
+//! Headed applications usually start with `GraphicsApplication` and `GraphicsApplication::default_setup`.
 //! Lower-level users can compose [`application::BaseApplication`], factories,
 //! channels, render passes, and UI layout pieces directly.
 //!
 //! ```no_run
 //! use byte_engine::application::Parameter;
-//! use byte_engine::application::graphics::{default_setup, GraphicsApplication};
+//! use byte_engine::application::graphics::GraphicsApplication;
 //!
 //! let mut application = GraphicsApplication::new("example", &[] as &[Parameter]);
-//! default_setup(&mut application);
+//! application.default_setup();
 //! ```
 //!
 //! Start with the [getting started guide](/docs/get-started)
@@ -75,7 +75,7 @@ extern crate besl;
 /// Graphics hardware interface types used by application-defined renderer extensions.
 ///
 /// This re-export lets an external [`rendering::PipelineManager`] implement
-/// [`rendering::loading::LoadPipeline`] and create its exact GPU layout without
+/// [`rendering::resources::loading::LoadPipeline`] and create its exact GPU layout without
 /// depending on Byte-Engine's private GHI package path. Create resources through
 /// loader factories and commits, then register the manager with
 /// [`rendering::Renderer::add_pipeline_manager`].
@@ -85,7 +85,7 @@ extern crate utils as engine_utils;
 
 pub(crate) use engine_utils::online_docs_url;
 pub use math;
-pub use time::MediaTime;
+pub use simulation::time::MediaTime;
 
 /// The `utils` module provides engine utility types through the main `byte_engine` crate API.
 pub mod utils {
@@ -99,22 +99,17 @@ pub mod application;
 pub mod audio;
 pub mod configuration;
 pub mod core;
+pub mod input;
+pub mod simulation;
 #[cfg(feature = "headed")]
 pub mod editor;
-pub mod input;
+pub mod inspector;
 #[cfg(feature = "headed")]
 pub mod ui;
-
-pub mod constants;
 
 pub mod gameplay;
 #[cfg(feature = "network")]
 pub mod network;
-pub mod physics;
 #[cfg(feature = "headed")]
 pub mod rendering;
-pub mod space;
-pub mod time;
 
-pub mod inspector;
-pub mod metrics;

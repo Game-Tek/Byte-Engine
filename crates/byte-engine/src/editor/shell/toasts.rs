@@ -1,14 +1,14 @@
 //! Draws the toast stack in the window's bottom-right corner: one card per toast, easing toward the place
-//! [`Toasts::placement`](crate::editor::toasts::Toasts::placement) gives it.
+//! [`Toasts::placement`](crate::editor::views::toasts::Toasts::placement) gives it.
 
 use super::{CORNER, MARGIN, MUTED, SQUIRCLE, Shell, TEXT, hex, icon_view, panel, row_style, solid};
-use crate::editor::icons;
-use crate::editor::toasts::WIDTH;
+use crate::editor::views::icons;
+use crate::editor::views::toasts::WIDTH;
 use crate::ui::animation::{Animation, Smoothing};
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{Anchor, LayoutExtent, Position, Sizing, Transform, UiPoint, flow};
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// How far below its place a new card starts, so it rises in.

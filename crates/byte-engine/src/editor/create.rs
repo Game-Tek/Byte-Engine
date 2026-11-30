@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::palette::{self, Create};
+use super::views::palette::{self, Create};
 use crate::application::graphics::GraphicsApplication;
 
 /// Writes what `what` names into `folder`, as `/` or a folder ID such as `levels/`, under the first name no source
@@ -183,7 +183,7 @@ mod tests {
 			json!({ "domain": "World", "graph": "m/untitled.bemx", "variables": [] })
 		);
 		assert_eq!(root_graph(&material).as_deref(), Some("m/untitled.bemx"));
-		resource_management::bemx::json::parse(EMPTY_GRAPH).expect("the new graph is valid");
+		resource_management::formats::bemx::json::parse(EMPTY_GRAPH).expect("the new graph is valid");
 	}
 
 	#[test]

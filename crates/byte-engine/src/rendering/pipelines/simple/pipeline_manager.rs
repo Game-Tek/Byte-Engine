@@ -7,7 +7,7 @@
 //! Keep this orchestration layer when adapting the example, but replace the
 //! loader and store with the future renderer's formats and resident tables.
 //! Application task and staging setup lives in
-//! [`crate::application::graphics::setup_simple_render_pipeline`].
+//! `crate::application::graphics::GraphicsApplication::setup_simple_render_pipeline`.
 
 /// The `PipelineManager` struct coordinates Simple scene state with shared loading and renderer-owned storage.
 ///
@@ -17,7 +17,7 @@ pub struct PipelineManager {
 	pub(super) instance_data_buffer: ghi::BufferHandle<[ghi::pod::Mat4x3f; MAX_INSTANCES]>,
 	pub(super) camera_data_buffer: ghi::BufferHandle<[CameraShaderData; 8]>,
 	pub(super) vertex_positions_buffer: ghi::BufferHandle<[[f32; 3]; super::resource_manager::SIMPLE_VERTEX_CAPACITY]>,
-	pub(super) indices_buffer: ghi::BufferHandle<[u16; super::resource_manager::SIMPLE_INDEX_CAPACITY]>,
+	pub(super) indices_buffer: ghi::BufferHandle<[u32; super::resource_manager::SIMPLE_INDEX_CAPACITY]>,
 	pipeline: crate::rendering::PipelineRef,
 	pipeline_manager: crate::rendering::PipelineManagerClient,
 	loader: SimpleLoaderClient,
@@ -42,16 +42,6 @@ const MAX_INSTANCES: usize = 1024;
 struct PendingRenderable {
 	handle: Handle,
 	key: MeshKey,
-}
-
-/// The `InstanceBatch` struct is one indexed draw over consecutive instance slots that share a mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InstanceBatch {
-	pub(crate) base_index: usize,
-	pub(crate) base_vertex: usize,
-	pub(crate) instance_count: usize,
-	pub(crate) index_count: usize,
-	pub(crate) base_instance: usize,
 }
 
 /// Groups live instances into frame-allocated draws in slot order.
@@ -100,14 +90,14 @@ impl PipelineManager {
 		resource_store: &SharedSimpleResourceStore,
 	) -> Self {
 		let camera_data_buffer = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Camera Data Buffer")
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		);
 
 		let instance_data_buffer = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Instance Data Buffer")
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
@@ -227,7 +217,7 @@ impl PipelineManager {
 	}
 }
 
-impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
+impl crate::rendering::pipelines::pipeline_manager::PipelineManager for PipelineManager {
 	/// Adopts mesh creation messages so their loads overlap window setup. Instances take their transform once the
 	/// mesh is resident, in `prepare`.
 	fn update(&mut self, _transforms: &ShownTransforms) {
@@ -242,8 +232,8 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 		sinks: &[Sink],
 		frame_allocator: &'a bumpalo::Bump,
 		transforms: &ShownTransforms,
-		_alley: &mut crate::core::alley::Alley,
-		_time: crate::time::MediaTime,
+		_alley: &mut crate::core::execution::alley::Alley,
+		_time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		// Instances move even on frames that draw nothing, so none is left at a stale matrix.
@@ -253,10 +243,10 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 		}
 		while let Some(event) = self.loader.poll() {
 			match event {
-				crate::rendering::loading::Event::Ready { key, resident } => {
+				crate::rendering::resources::loading::Event::Ready { key, resident } => {
 					self.resident_meshes.insert(key, resident);
 				}
-				crate::rendering::loading::Event::Failed { key, error } => {
+				crate::rendering::resources::loading::Event::Failed { key, error } => {
 					// Nothing will make the mesh resident, so its renderables stop waiting; creating one again requests it again.
 					let waiting = self.pending_renderables.len();
 					self.pending_renderables.retain(|pending| pending.key != key);
@@ -279,7 +269,16 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 			.filter_map(|sink| {
 				let sink_state = self.sinks.iter().find(|sink_state| sink_state.index == sink.index())?;
 				let background = background.prepare_background(frame, sink, frame_allocator);
-				let command = sink_state.prepare(frame, sink, self, pipeline, instance_batches, background);
+				let command = sink_state.prepare(
+					frame,
+					sink,
+					self.camera_data_buffer,
+					self.vertex_positions_buffer,
+					self.indices_buffer,
+					pipeline,
+					instance_batches,
+					background,
+				);
 				Some((
 					sink.index(),
 					crate::rendering::render_pass::allocate_render_command(frame_allocator, command),
@@ -290,7 +289,7 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
 		let main = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(
+			ghi::resources::image::Builder::new(
 				crate::rendering::SCENE_COLOR_FORMAT,
 				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage,
 			)
@@ -298,7 +297,7 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 		);
 
 		let depth = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::RenderTarget | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::RenderTarget | ghi::Uses::Image)
 				.name("depth")
 				.optimized_clear_value(ghi::ClearValue::Depth(0.0)),
 		);
@@ -317,27 +316,29 @@ impl crate::rendering::pipeline_manager::PipelineManager for PipelineManager {
 	}
 }
 
-use ghi::{context::ContextCreate as _, frame::Frame as _};
+use ghi::{context::ContextCreate as _, submission::frame::Frame as _};
 use smallvec::SmallVec;
 use utils::{StableVec, StableVecHandle, hash::HashMap};
 
 use crate::{
 	core::{
-		factory::{CreateMessage, Handle},
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		factory::CreateMessage,
+		handle::Handle,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
-	gameplay::Transform,
 	rendering::{
 		RenderableMesh, ShownTransforms, Sink,
 		pipelines::simple::{
 			CameraShaderData, RenderPass,
+			render_pass::InstanceBatch,
 			resource_manager::{ResidentSimpleMesh, SharedSimpleResourceStore, SimpleLoaderClient},
 		},
 		render_pass::{RenderPassBuilder, RenderPassReturn},
-		renderable::mesh::MeshKey,
+		scene::renderable::mesh::MeshKey,
 	},
+	simulation::space::Transform,
 };
 
 #[cfg(test)]
@@ -378,7 +379,7 @@ mod tests {
 
 	use besl::vm::{Place, Value};
 
-	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, asset_source, compile, link_program, run_at};
+	use crate::rendering::shaders::shader_vm_test::{IDENTITY_MATRIX, asset_source, compile, link_program, run_at};
 
 	const SIMPLE_FRAGMENT_BESL: &str =
 		include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rendering/simple/fragment.besl"));
@@ -413,7 +414,8 @@ mod tests {
 		color
 	}
 
-	/// Verifies the production vertex program applies indexed transforms and preserves its varyings.
+	/// Verifies the production vertex program applies indexed transforms through the camera its push constant names,
+	/// and preserves its varyings.
 	#[test]
 	fn simple_vertex_besl_vm_transforms_and_forwards_inputs() {
 		let builtins = besl::Builtins::new();
@@ -427,6 +429,17 @@ mod tests {
 		cameras
 			.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
 			.expect("Failed to seed camera matrix. The most likely cause is a struct buffer layout mismatch.");
+		// The drawn sink's camera moves positions 100 meters along x, its column-major translation, so a read of another
+		// sink's camera shows.
+		let mut moved = IDENTITY_MATRIX;
+		moved[12] = 100.0;
+		cameras
+			.write(Place::from(1).member("view_projection"), Value::Mat4F(moved))
+			.expect("Failed to seed camera matrix. The most likely cause is a struct buffer layout mismatch.");
+		let mut push_constant = program.push_constant_buffer();
+		push_constant
+			.write("camera", Value::U32(1))
+			.expect("Failed to select the camera. The most likely cause is a push constant layout mismatch.");
 
 		instances
 			.write(
@@ -445,13 +458,15 @@ mod tests {
 
 		descriptors.bind_buffer("instances", &mut instances);
 
+		descriptors.bind_push_constant(&mut push_constant);
+
 		descriptors.set_input(0, input_position);
 
 		descriptors.set_instance_index(input_instance);
 
 		run_at(&program, &mut descriptors, [0, 0]);
 
-		assert_eq!(descriptors.position(), Some([11.0, 22.0, 33.0, 1.0]));
+		assert_eq!(descriptors.position(), Some([111.0, 22.0, 33.0, 1.0]));
 		assert_eq!(descriptors.output(0), Some(Value::U32(3)));
 		assert_eq!(descriptors.output(1), Some(Value::Vec3F([1.0, 2.0, 3.0])));
 	}

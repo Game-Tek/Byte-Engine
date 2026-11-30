@@ -106,9 +106,10 @@ application directory, next to `assets/` and `resources/`:
 }
 ```
 
-BELD reads `config.json` from the current directory, over the parameters your
-application passes in code, so run it from the application directory or pass
-`--config`:
+BELD reads `config.json` from its package directory, over the parameters your
+application passes in code. That is your application's package when Cargo runs
+BELD, and the current directory otherwise, so run a prebuilt BELD from the
+application directory or pass `--config`:
 
 ```bash
 beld --source "$PWD/assets" --destination "$PWD/resources" bake \

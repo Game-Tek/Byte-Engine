@@ -14,13 +14,13 @@
 use std::sync::Arc;
 
 use crate::{
-	application::Events,
+	core::execution::thread::Events,
 	core::{
-		channel::{Channel, DefaultChannel},
-		listener::{DefaultListener, Listener},
-		message_bus::{MessageBus, MessageBusConfig, MessageScope},
+		messaging::channel::{Channel, DefaultChannel},
+		messaging::listener::{DefaultListener, Listener},
+		messaging::message_bus::{MessageBus, MessageBusConfig, MessageScope},
 	},
-	metrics::{Metrics, MetricsLayer},
+	core::metrics::{Metrics, MetricsLayer},
 };
 
 /// The [`BaseApplication`] struct provides shared process configuration and
@@ -50,13 +50,13 @@ impl BaseApplication {
 	///
 	/// Parameters may be overridden by the project's `config.json`, then by `RUST_LOG` and `BE_*` environment
 	/// variables, and then by `--name=value` command-line arguments, as [`layer_parameters`] describes. See
-	/// [`parameters_from_json`](crate::application::parameters::parameters_from_json) for the file's format.
+	/// [`parameters_from_json`](resource_management::parameters::parameters_from_json) for the file's format.
 	/// Applications are singletons: this also installs the process logger and the `tracing` subscriber that feeds span
 	/// times into [`Self::metrics`].
 	///
 	/// # Configuration
 	/// - `log.level`: Sets the logger's filter, in `RUST_LOG` syntax: a level such as `debug`, or directives such as
-	///   `info,byte_engine::physics=trace`. `RUST_LOG` sets it too. Without it only errors print.
+	///   `info,byte_engine::simulation::physics=trace`. `RUST_LOG` sets it too. Without it only errors print.
 	/// - `trace`: Prints every `tracing` span and event at `DEBUG` or less verbose levels to standard output.
 	///
 	/// With the `tracy` Cargo feature, spans and logs also stream to a connected Tracy profiler.
@@ -66,6 +66,9 @@ impl BaseApplication {
 			.unwrap_or_else(|error| panic!("{error}"));
 		// BELD layers the same sources except the arguments, because its own arguments are commands.
 		let parameters = layer_parameters(parameters, configuration, std::env::vars(), std::env::args());
+		// Every system that writes a cache reads one absolute path, resolved here once.
+		let cache = cache_directory(name, parameters.get_parameter("cache.path"));
+		let parameters = resolve_cache_parameters(parameters, &cache);
 
 		let metrics = Arc::new(Metrics::new());
 		let trace = parameters.iter().any(|parameter| parameter.is("trace"));
@@ -260,8 +263,8 @@ impl log::Log for EngineLogger {
 			return;
 		}
 		// Every record is kept for in-process tools; standard error gets it too unless the console owns the terminal.
-		super::log_capture::push_record(record);
-		if !super::log_capture::is_active() {
+		crate::core::log_capture::push_record(record);
+		if !crate::core::log_capture::is_active() {
 			self.0.log(record);
 		}
 	}
@@ -271,34 +274,11 @@ impl log::Log for EngineLogger {
 	}
 }
 
-/// Resolves an explicit path as supplied, or `default_path` inside the application directory.
-///
-/// The application directory is the Cargo package of a development binary, or the executable's directory otherwise.
-pub(crate) fn resolve_application_path(parameter: Option<&Parameter>, default_path: &str) -> std::path::PathBuf {
-	parameter.map(|parameter| parameter.value().into()).unwrap_or_else(|| {
-		// Cargo provides the application manifest directory while running development binaries.
-		#[cfg(debug_assertions)]
-		if let Some(manifest_directory) = std::env::var_os("CARGO_MANIFEST_DIR") {
-			return std::path::Path::new(&manifest_directory).join(default_path);
-		}
-
-		let executable = std::env::current_exe().unwrap_or_else(|error| {
-			panic!(
-				"Application directory could not be resolved. The most likely cause is that the current executable path is unavailable: {error}"
-			)
-		});
-		executable
-			.parent()
-			.unwrap_or_else(|| {
-				panic!(
-					"Application directory could not be resolved. The most likely cause is that neither a Cargo manifest directory nor an executable parent is available."
-				)
-			})
-			.join(default_path)
-	})
-}
-
 use log::{info, trace};
+use resource_management::parameters::CONFIGURATION_FILE_NAME;
+use resource_management::parameters::Parameters;
+use resource_management::parameters::layer_parameters;
+use resource_management::parameters::read_configuration_file;
 
 use super::Parameter;
-use crate::application::parameters::{CONFIGURATION_FILE_NAME, Parameters, layer_parameters, read_configuration_file};
+use crate::configuration::{cache_directory, resolve_application_path, resolve_cache_parameters};

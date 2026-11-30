@@ -25,15 +25,7 @@ pub(crate) use facade::HlslBufferBindingSource;
 pub(crate) use generate::*;
 pub(crate) use node_emitter::specialization_defines;
 
-/// Returns the narrow array element DX12 packs into shared 32-bit words, so declarations, accesses, and reflected
-/// strides agree. Other element types are stored natively.
-pub(crate) fn hlsl_narrow_element(element_type: &str) -> Option<&'static str> {
-	match element_type {
-		"u8" => Some("u8"),
-		"u16" => Some("u16"),
-		_ => None,
-	}
-}
+pub(crate) use crate::shader::besl::evaluation::hlsl_narrow_element;
 
 /// Returns the array element DX12 can't store as a native structured-buffer element: a narrow element, which
 /// [`hlsl_narrow_element`] packs into words, or a `mat4x3f`, which needs row-major packing that a `StructuredBuffer`
@@ -1831,7 +1823,7 @@ mod tests {
 	/// suffix, and a float by its bits.
 	#[test]
 	fn specialization_defines_give_each_value_its_define() {
-		use crate::resources::material::{SpecializationConstant, SpecializationValue};
+		use crate::resources::shading::material::{SpecializationConstant, SpecializationValue};
 		let defines = specialization_defines(&[
 			SpecializationConstant {
 				id: 0,

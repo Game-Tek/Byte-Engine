@@ -53,7 +53,7 @@ pub(super) fn a_still_frame_upscales_to_its_own_color(device: &mut impl ghi::con
 	);
 	let mut input = |format: Formats, name: &str| {
 		device.build_image(
-			ghi::image::Builder::new(format, Uses::Image | Uses::Clear)
+			ghi::resources::image::Builder::new(format, Uses::Image | Uses::Clear)
 				.name(name)
 				.extent(INPUT),
 		)
@@ -63,7 +63,7 @@ pub(super) fn a_still_frame_upscales_to_its_own_color(device: &mut impl ghi::con
 	let motion = input(Formats::RGBA16F, "Upscaler Motion");
 	let reactive = input(Formats::R8UNORM, "Upscaler Reactive");
 	let output = device.build_image(
-		ghi::image::Builder::new(
+		ghi::resources::image::Builder::new(
 			Formats::RGBu11u11u10,
 			Uses::Image | Uses::Storage | Uses::RenderTarget | Uses::Clear | Uses::TransferSource,
 		)

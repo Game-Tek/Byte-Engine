@@ -54,13 +54,14 @@ use utils::{StableVec, StableVecHandle, r#async::FusedFuture, hash::HashMap, syn
 
 use crate::{
 	MediaTime,
-	application::Time,
 	core::{
-		factory::{CreateMessage, Handle},
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		factory::CreateMessage,
+		handle::Handle,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
+	simulation::time::Time,
 };
 
 type BoxedTask = Pin<Box<dyn Future<Output = ()> + 'static>>;

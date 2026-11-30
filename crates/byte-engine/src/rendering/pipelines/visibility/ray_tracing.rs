@@ -13,7 +13,7 @@
 use ghi::context::ContextCreate as _;
 use utils::hash::HashMap;
 
-use crate::rendering::pipeline_compilation::{HitGroupShader, RayTracingPipelineRequest};
+use crate::rendering::pipelines::pipeline_compilation::{HitGroupShader, RayTracingPipelineRequest};
 use crate::rendering::{PipelineManagerClient, PipelineRef, PipelineState};
 
 /// The ray generation shader that shades surfel hits.
@@ -52,20 +52,27 @@ impl HitGroups {
 		}
 	}
 
-	/// Returns the group of `shader`, adding it after every other group when it is new.
-	pub(crate) fn group(&mut self, shader: &HitGroupShader) -> u32 {
+	/// Returns the group of `shader`, adding it after every other group when it is new, and whether it was added,
+	/// which outdates every pipeline built without it.
+	pub(crate) fn group(&mut self, shader: &HitGroupShader) -> (u32, bool) {
 		if let Some(&group) = self.groups.get(shader) {
-			return group;
+			return (group, false);
 		}
 		let group = self.shaders.len() as u32;
 		self.shaders.push(shader.clone());
 		self.groups.insert(shader.clone(), group);
-		group
+		(group, true)
 	}
 
-	/// Returns each group's closest-hit shader, in group order.
-	pub(crate) fn shaders(&self) -> &[HitGroupShader] {
-		&self.shaders
+	/// Returns each group's closest-hit shader in group order, for a pipeline request. A group `broken` marks runs
+	/// the default shader instead, so one failed material never keeps the rest from tracing.
+	pub(crate) fn pipeline_shaders(&self, broken: &[bool]) -> Vec<HitGroupShader> {
+		let default = &self.shaders[0];
+		self.shaders
+			.iter()
+			.zip(broken)
+			.map(|(shader, &broken)| if broken { default.clone() } else { shader.clone() })
+			.collect()
 	}
 }
 
@@ -150,9 +157,8 @@ impl HitShading {
 
 	/// Sets the hit group that hits on the material in `slot` run: `shader`'s, or the default one for `None`.
 	pub(crate) fn set_material(&mut self, slot: u32, shader: Option<&HitGroupShader>) {
-		let groups = self.hit_groups.shaders().len();
-		let group = shader.map_or(0, |shader| self.hit_groups.group(shader));
-		if self.hit_groups.shaders().len() != groups {
+		let (group, added) = shader.map_or((0, false), |shader| self.hit_groups.group(shader));
+		if added {
 			self.broken.push(false);
 			self.request_outdated = true;
 		}
@@ -170,7 +176,7 @@ impl HitShading {
 	/// publishes.
 	///
 	/// `record_materials` lists the material slot of each hit record, as
-	/// [`super::acceleration_structures::SceneAccelerationStructures::admit`] returns them this frame. Once the last
+	/// [`super::geometry::acceleration_structures::SceneAccelerationStructures::admit`] returns them this frame. Once the last
 	/// request settled, a new one asks for every group added since. The table is written again when the pipeline, the
 	/// records, or a material's group changed.
 	pub(crate) fn prepare(
@@ -232,14 +238,7 @@ impl HitShading {
 
 	/// Requests a pipeline with every group, the failed ones running the default shader.
 	fn request(&mut self, pipeline_manager: &PipelineManagerClient) {
-		let default = &self.hit_groups.shaders()[0];
-		let shaders = self
-			.hit_groups
-			.shaders()
-			.iter()
-			.zip(&self.broken)
-			.map(|(shader, &broken)| if broken { default.clone() } else { shader.clone() })
-			.collect::<Vec<_>>();
+		let shaders = self.hit_groups.pipeline_shaders(&self.broken);
 		let groups = shaders.len() as u32;
 		let request = RayTracingPipelineRequest::new(self.ray_generation, shaders);
 		self.pending = Some((
@@ -258,7 +257,7 @@ mod tests {
 	fn hit_shader(id: &str, constant: u32) -> HitGroupShader {
 		HitGroupShader {
 			shader_id: id.to_owned(),
-			specialization: vec![ghi::pipelines::SpecializationMapEntry::new(0, constant)],
+			specialization: vec![ghi::resources::pipelines::SpecializationMapEntry::new(0, constant)],
 		}
 	}
 
@@ -269,12 +268,12 @@ mod tests {
 		let stone = hit_shader("stone", 0);
 		let painted_stone = hit_shader("stone", 1);
 
-		assert_eq!(groups.group(&stone), 1);
-		assert_eq!(groups.group(&painted_stone), 2);
+		assert_eq!(groups.group(&stone), (1, true));
+		assert_eq!(groups.group(&painted_stone), (2, true));
 		// A second material with the same shader and constants shares the group.
-		assert_eq!(groups.group(&stone), 1);
-		assert_eq!(groups.group(&default), 0);
-		assert!(groups.shaders() == [default, stone, painted_stone]);
+		assert_eq!(groups.group(&stone), (1, false));
+		assert_eq!(groups.group(&default), (0, false));
+		assert!(groups.pipeline_shaders(&[false; 3]) == [default, stone, painted_stone]);
 	}
 
 	#[test]

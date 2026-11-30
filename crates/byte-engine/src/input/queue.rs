@@ -11,11 +11,29 @@
 //! them here, and [`InputSink`](super::InputSink) reads through
 //! [`Queue::pending`] and [`Queue::visible`].
 
-use std::alloc::Allocator;
+use std::{alloc::Allocator, num::NonZeroU32};
 
-use super::collector::SinkHandle;
 use super::{DeviceHandle, SeatHandle, Value};
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
+
+/// The `SinkHandle` struct identifies one sink pulling from a collector.
+///
+/// Take one per sink from `InputCollector::add_sink` and give it to that
+/// sink's `InputSink`. The order sinks pull in decides
+/// their priority.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SinkHandle(NonZeroU32);
+
+impl SinkHandle {
+	/// Wraps a sink's index; the niche keeps a record's optional owner at four bytes.
+	pub(super) fn new(index: u32) -> Self {
+		Self(NonZeroU32::new(index + 1).expect("Sink handle space is exhausted."))
+	}
+
+	pub(super) fn index(self) -> usize {
+		self.0.get() as usize - 1
+	}
+}
 
 /// Identifies one physical control for a device and seat.
 pub(super) type Source = (u32, u32, u32);

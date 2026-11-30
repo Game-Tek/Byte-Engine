@@ -1,12 +1,13 @@
 // The scene descriptor set of the visibility pipeline: the views, the instance and material tables, the geometry
 // streams, and the bindless textures. Every stage that draws or shades the scene binds it, and reads what it needs from
-// it. `rendering/pipelines/visibility/manager.rs` creates it and binds its resources by these names.
+// it. `rendering/pipelines/visibility/manager/mod.rs` creates it and binds its resources by these names.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 
-// The camera, then each sun's cascades, then cone layers, then point cube faces.
+// The first sink's camera, then each sun's cascades, then cone layers, then point cube faces, then each sink's camera from
+// view 129 on.
 Views: struct {
-	views: View[129],
+	views: View[145],
 }
 
 // What every pass of a frame shares: the frame clock's elapsed seconds, which a material's `time` node reads, the

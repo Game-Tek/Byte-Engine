@@ -2,10 +2,10 @@
 //! [Reduced motion](/docs/reference/gui#reduced-motion) and [Text scale](/docs/reference/gui#text-scale).
 //!
 //! The application keeps each preference under the `accessibility.` settings, follows the operating system's
-//! [`ghi::window::Preferences`] where the player didn't choose, and hands the result to the systems it changes:
-//! [`crate::application::graphics::GraphicsApplication::motion`] gives a UI engine its [`MotionPreference`] through
+//! [`ghi::platform::window::Preferences`] where the player didn't choose, and hands the result to the systems it changes:
+//! `crate::application::graphics::GraphicsApplication::motion` gives a UI engine its [`MotionPreference`] through
 //! [`crate::ui::layout::engine::Engine::set_motion`], and
-//! [`crate::application::graphics::GraphicsApplication::text_scale`] its text scale through
+//! `crate::application::graphics::GraphicsApplication::text_scale` its text scale through
 //! [`crate::ui::layout::engine::Engine::set_text_scale`].
 
 use crate::configuration::{Accepts, Read, Setting};
@@ -13,7 +13,7 @@ use crate::configuration::{Accepts, Read, Setting};
 /// The `MotionPreference` enum lets a player who gets sick from movement on screen ask for less of it.
 ///
 /// Under [`Self::Reduced`], UI animations jump to where they're headed and motion blur draws nothing. Read it from
-/// [`crate::application::graphics::GraphicsApplication::motion`] and pass it to
+/// `crate::application::graphics::GraphicsApplication::motion` and pass it to
 /// [`crate::ui::layout::engine::Engine::set_motion`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MotionPreference {
@@ -80,7 +80,7 @@ pub(crate) const SETTINGS: &[Setting<Choices>] = &[
 
 /// The motion preference in effect: the player's `chosen` one, or, when they follow the system, `Reduced` while the
 /// operating system asks to reduce motion and `Full` otherwise, including when it doesn't say.
-pub(crate) fn motion_in_effect(chosen: Option<MotionPreference>, system: &ghi::window::Preferences) -> MotionPreference {
+pub(crate) fn motion_in_effect(chosen: Option<MotionPreference>, system: &ghi::platform::window::Preferences) -> MotionPreference {
 	chosen.unwrap_or(match system.reduce_motion {
 		Some(true) => MotionPreference::Reduced,
 		Some(false) | None => MotionPreference::Full,
@@ -89,7 +89,7 @@ pub(crate) fn motion_in_effect(chosen: Option<MotionPreference>, system: &ghi::w
 
 /// The text scale in effect: the player's `chosen` one, or, when they follow the system, the operating system's, and 1
 /// where it doesn't say.
-pub(crate) fn text_scale_in_effect(chosen: Option<f32>, system: &ghi::window::Preferences) -> f32 {
+pub(crate) fn text_scale_in_effect(chosen: Option<f32>, system: &ghi::platform::window::Preferences) -> f32 {
 	chosen.or(system.text_scale).unwrap_or(1.0)
 }
 
@@ -114,7 +114,7 @@ mod tests {
 
 	#[test]
 	fn a_choice_wins_over_the_system_and_the_system_counts_only_when_it_asks_to_reduce() {
-		let system = |reduce_motion| ghi::window::Preferences {
+		let system = |reduce_motion| ghi::platform::window::Preferences {
 			reduce_motion,
 			..Default::default()
 		};
@@ -144,7 +144,7 @@ mod tests {
 
 	#[test]
 	fn a_text_scale_choice_wins_over_the_system_and_the_system_defaults_to_one() {
-		let system = |text_scale| ghi::window::Preferences {
+		let system = |text_scale| ghi::platform::window::Preferences {
 			text_scale,
 			..Default::default()
 		};

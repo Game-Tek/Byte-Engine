@@ -38,14 +38,14 @@ else. For that, you add lights.
    ```rust title="src/main.rs"
    use byte_engine::{
    	application::graphics::{self, GraphicsApplication},
-   	constants::{forward, right},
+   	configuration::constants::{forward, right},
    	core::Creator as _,
-   	gameplay::transform::Transform,
+   	simulation::space::transform::Transform,
    	math::{Degrees, Point, Vector},
-   	physics::{Body, BodyTypes, LocalSpace, Shapes},
+   	simulation::physics::{Body, BodyTypes, LocalSpace, Shapes},
    	rendering::{
    		Camera, DirectionalLight, ExponentialHeightFog, FogLayer, LightColor, PhotometricIntensity, PointLight,
-   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window,
+   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window,
    	},
    	utils::Extent,
    };
@@ -127,11 +127,11 @@ The haze and the glow around bright lights each need a render pass. In
 that sets up the tone map:
 
 ```rust title="src/main.rs"
-	graphics::setup_pbr_visibility_shading_render_pipeline(&mut app, SceneId::WORLD);
+	app.setup_pbr_visibility_shading_render_pipeline(SceneId::WORLD);
 	// A thin haze lets the bulbs' light glow through the air.
-	graphics::setup_exponential_height_fog_render_pass(&mut app);
-	graphics::setup_bloom_render_pass(&mut app, Default::default());
-	graphics::setup_agx_tonemap_render_pass(&mut app);
+	app.setup_exponential_height_fog_render_pass();
+	app.setup_bloom_render_pass(Default::default());
+	app.setup_agx_tonemap_render_pass();
 ```
 
 The order matters: each pass works on the picture that the passes before it
@@ -156,8 +156,8 @@ The booth is ready for targets. [Make the targets](/docs/use/sample-project/make
 
 ## Rust API
 
-- [`PointLight`](/docs/api/latest/byte_engine/rendering/lights/point/PointLight)
-- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lights/directional/DirectionalLight)
+- [`PointLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/point/PointLight)
+- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/directional/DirectionalLight)
 - [`LightColor`](/docs/api/latest/byte_engine/rendering/LightColor)
 - [`PhotometricIntensity`](/docs/api/latest/byte_engine/rendering/PhotometricIntensity)
 - [`ExponentialHeightFog`](/docs/api/latest/byte_engine/rendering/ExponentialHeightFog)

@@ -3,9 +3,8 @@
 use std::time::Instant;
 
 use byte_engine::{
-	core::factory::Factory,
 	network::{Payload, Replicable, channel::ChannelServer as Server},
-	space::Positionable,
+	simulation::space::Positionable,
 };
 use math::Point;
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,7 @@ fn main() {
 		server.update(Instant::now());
 	};
 
-	let replicable_factory = Factory::new();
+	let replicable_factory = byte_engine::core::standalone::factory();
 	replicable_factory.create(Object {
 		position: Point::new(0.5, 0.5, 0.5),
 		payload: Commands::Spawn as u8,

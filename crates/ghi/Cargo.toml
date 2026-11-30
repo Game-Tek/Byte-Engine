@@ -39,6 +39,9 @@ log = "0.4.26"
 [target.'cfg(target_os = "windows")'.dependencies]
 direct-storage = { version = "0.7.1", default-features = false }
 libloading = "0.8.9"
+# Drives XR displays through an OpenXR runtime with Direct3D 12 support. The loader is opened at run time, so a machine
+# without one still builds and runs, with no XR display.
+openxr = { version = "0.19", default-features = false, features = ["loaded"], optional = true }
 windows = { version = "0.62.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Accessibility", "Win32_System_Registry", "System", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Performance", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_Devices_HumanInterfaceDevice", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Security", "Win32_System_IO", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Dxc"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -51,6 +54,9 @@ xkbcommon = "0.9.0"
 # Loads libdecor at run time for client-side decorations, so building needs no libdecor package.
 libloading = "0.8.9"
 dbus = "0.9.7"
+# Drives XR displays through an OpenXR runtime. The loader is opened at run time, so a machine without one still builds
+# and runs, with no XR display.
+openxr = { version = "0.19", default-features = false, features = ["loaded"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
@@ -66,6 +72,10 @@ objc2-game-controller = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "libc", "CGError", "CGGeometry", "CGRemoteOperation"] }
 objc2-metal = { version = "0.3.2", features = ["MTL4CommandAllocator", "MTL4CommandBuffer", "MTL4CommandEncoder", "MTL4CommandQueue", "MTL4CommitFeedback", "MTL4Compiler", "MTL4ComputeCommandEncoder", "MTL4ComputePipeline", "MTL4Counters", "MTL4FunctionDescriptor", "MTL4LibraryFunctionDescriptor", "MTL4MeshRenderPipeline", "MTL4PipelineState", "MTL4RenderCommandEncoder", "MTL4RenderPass", "MTL4RenderPipeline", "MTL4SpecializedFunctionDescriptor", "MTL4AccelerationStructure", "MTLAccelerationStructure", "MTLAccelerationStructureTypes", "MTL4BufferRange", "MTLGPUAddress", "MTLStageInputOutputDescriptor", "MTLTypes", "MTLArgument", "MTLAllocation", "MTLComputePipeline", "MTLDataType", "MTLDrawable", "MTLEvent", "MTLFunctionConstantValues", "MTLHeap", "MTLIOCommandBuffer", "MTLIOCommandQueue", "MTLIOCompressor", "MTLLibrary", "MTLResidencySet", "MTLFence", "dispatch2"] }
 objc2-metal-fx = { version = "0.3.2", default-features = false, features = ["std", "MTLFXTemporalScaler", "MTL4FXTemporalScaler"] }
+
+[features]
+# Lets an XR runtime create the device and show XR displays. See /docs/reference/xr.
+xr = ["dep:openxr"]
 
 [lints]
 workspace = true

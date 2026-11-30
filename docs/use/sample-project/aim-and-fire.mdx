@@ -27,15 +27,15 @@ keyboard, or a gamepad.
    		graphics::{self, GraphicsApplication},
    		parameters::Parameters as _,
    	},
-   	constants::{forward, right, up},
-   	core::{Creator as _, channel::Channel as _, factory::Handle, message::DeleteMessage},
-   	gameplay::transform::{Transform, TransformationUpdate},
+   	configuration::constants::{forward, right, up},
+   	core::{Creator as _, messaging::channel::Channel as _, factory::Handle, messaging::message::DeleteMessage},
+   	simulation::space::transform::{Transform, TransformationUpdate},
    	input::{Action, ActionBindingDescription, ActionEvent, Axis3, Extract, Function, Types, ValueMapping},
    	math::{Degrees, Orientation, Point, Radians, Scale, UnitVector, Vector, orientation_from_direction},
-   	physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
+   	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
    	rendering::{
    		Camera, DirectionalLight, ExponentialHeightFog, FogLayer, LightColor, PhotometricIntensity, PointLight,
-   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window,
+   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window,
    	},
    	utils::Extent,
    };
@@ -238,8 +238,8 @@ You can hit targets, but nothing counts yet. [Keep score](/docs/use/sample-proje
 
 ## Rust API
 
-- [`Action`](/docs/api/latest/byte_engine/input/action/Action)
+- [`Action`](/docs/api/latest/byte_engine/input/mapping/action/Action)
 - [`ActionEvent`](/docs/api/latest/byte_engine/input/ActionEvent)
-- [`TransformationUpdate`](/docs/api/latest/byte_engine/gameplay/transform/TransformationUpdate)
-- [`DeleteMessage`](/docs/api/latest/byte_engine/core/message/DeleteMessage)
-- [`Physics::flush_deletions`](/docs/api/latest/byte_engine/physics/Physics#method.flush_deletions)
+- [`TransformationUpdate`](/docs/api/latest/byte_engine/simulation/space/transform/TransformationUpdate)
+- [`DeleteMessage`](/docs/api/latest/byte_engine/core/messaging/message/DeleteMessage)
+- [`Physics::flush_deletions`](/docs/api/latest/byte_engine/simulation/physics/Physics#method.flush_deletions)

@@ -9,7 +9,7 @@ farthest_depth: sampler<{ filter: linear, mip_filter: nearest, reduction: min }>
 // How many meshlets the task stage kept for each view of the scene's `views` since the frame cleared the counts. A
 // meshlet the camera's early and late passes both test counts once, in the pass that draws it.
 KeptMeshlets: struct {
-	views: atomicu32[129],
+	views: atomicu32[145],
 }
 
 Occlusion: layer {

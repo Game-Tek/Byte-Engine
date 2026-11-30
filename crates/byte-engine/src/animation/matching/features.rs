@@ -4,8 +4,8 @@
 use std::fmt;
 
 use resource_management::resources::{
-	animation::Animation,
-	motion_database::{MotionClip, MotionDatabase, MotionNode, MotionSearch},
+	geometry::animation::Animation,
+	geometry::motion_database::{MotionClip, MotionDatabase, MotionNode, MotionSearch},
 };
 
 use super::{Cycle, GroundRoot, Loop, MAX_DIMENSIONS, bead::MotionBead, ground_at, turn_back};

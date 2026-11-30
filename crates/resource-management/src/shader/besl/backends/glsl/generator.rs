@@ -8,6 +8,7 @@ use crate::shader::generator::{
 
 pub(super) mod mesh_shading;
 pub(super) mod ray_tracing;
+mod reserved;
 
 /// The specialization constant id that holds where the pipeline binds a shader's set 0. Set position `s` reads its
 /// pipeline set index from id `SET_SPECIALIZATION_BASE + s`, and defaults to `s`.
@@ -264,7 +265,7 @@ impl<'p> Generator<'p> {
 			Stages::Compute { .. } => glsl_block.push_str("#pragma shader_stage(compute)\n"),
 			Stages::Tile { .. } => {
 				unreachable!(
-					"A tile shader reaches GLSL already rewritten into a compute shader by `backends::tile::lower_for`."
+					"A tile shader reaches GLSL already rewritten into a compute shader by `PlatformShaderLanguage::lower_stage`."
 				)
 			}
 			Stages::Task { .. } => glsl_block.push_str("#pragma shader_stage(task)\n"),
@@ -813,7 +814,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 		&mut self.match_break_depth
 	}
 	fn is_reserved_identifier(name: &str) -> bool {
-		super::reserved::is_reserved(name)
+		reserved::is_reserved(name)
 	}
 	// Keep the intrinsic table contiguous so unsupported names cannot silently drift between GLSL call forms.
 	#[allow(clippy::too_many_lines)]

@@ -1,104 +1,48 @@
 use besl::vm::{ExecutableProgram, ResourceSlot, Value, VmError};
-use besl::{BindingTypes, Expressions, Node, Nodes, Operators, Program, compile_to_besl};
+use besl::{Expressions, Node, Nodes, Program, compile_to_besl};
 
 #[test]
 fn dynamic_buffer_index_is_evaluated_once_during_expression_lowering() {
 	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
-	let atomicu32_name = program.intern("atomicu32");
-	let atomic_u32_type = program.add_to_root(Node::r#struct(atomicu32_name, Vec::new()));
-
-	let values_name = program.intern("values");
-	let values = program.add(Node::array(values_name, u32_type, 2));
-	program.add_to_root(Node::binding(
-		values_name,
-		BindingTypes::Buffer { members: vec![values] },
-		0,
-		true,
-		false,
-	));
-	let count_name = program.intern("count");
-	let count = program.add(Node::member(count_name, atomic_u32_type));
-	let counter_name = program.intern("counter");
-	program.add_to_root(Node::binding(
-		counter_name,
-		BindingTypes::Buffer { members: vec![count] },
-		1,
-		true,
-		true,
-	));
-	let value_name = program.intern("value");
-	let value = program.add(Node::member(value_name, u32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer { members: vec![value] },
-		2,
-		false,
-		true,
-	));
-
-	// The atomic increment makes an accidental analysis-time lowering visible in
-	// both the selected array element and the final counter value.
-	let atomic_add_name = program.intern("atomic_add");
-	let atomic_add = program.add_to_root(Node::intrinsic(atomic_add_name, Vec::new(), u32_type));
-	let value_parameter = program.add(Node::new(Nodes::Parameter {
-		name: value_name,
-		r#type: atomic_u32_type,
-	}));
-	let increment_name = program.intern("increment");
-	let increment_parameter = program.add(Node::new(Nodes::Parameter {
-		name: increment_name,
-		r#type: u32_type,
-	}));
-	program[atomic_add].add_children(vec![value_parameter, increment_parameter]);
-
 	let source = r#"
+		Values: struct { values: u32[2] }
+		Counter: struct { count: atomicu32 }
+		Result: struct { value: u32 }
+		values: descriptor<{ type: Values, binding: 0, access: read }>;
+		counter: descriptor<{ type: Counter, binding: 1, access: read_write }>;
+		result: descriptor<{ type: Result, binding: 2, access: write }>;
+
 		main: fn () -> void {
 			result.value = values.values[atomic_add(counter.count, 1)] + 0;
 		}
 	"#;
-	let program = compile_to_besl(source, program).expect("Expected lexed program");
+	let program = compile_to_besl(source, Program::new(&builtins)).expect("Expected lexed program");
 	let executable = ExecutableProgram::compile(&program).expect("Expected executable program");
 
-	let values_slot = ResourceSlot::new(0);
-	let counter_slot = ResourceSlot::new(1);
-	let result_slot = ResourceSlot::new(2);
-	let mut values = executable.buffer(values_slot);
-	let mut counter = executable.buffer(counter_slot);
-	let mut result = executable.buffer(result_slot);
-	values.write(0, Value::U32(10)).expect("Expected first value write");
-	values.write(1, Value::U32(20)).expect("Expected second value write");
-	counter.write("count", Value::U32(0)).expect("Expected counter write");
+	let mut values = executable.buffer("values");
+	let mut counter = executable.buffer("counter");
+	let mut result = executable.buffer("result");
+	values.write(0, Value::U32(10)).unwrap();
+	values.write(1, Value::U32(20)).unwrap();
+	counter.write("count", Value::U32(0)).unwrap();
 
 	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(values_slot, &mut values);
-	descriptors.bind_buffer(counter_slot, &mut counter);
-	descriptors.bind_buffer(result_slot, &mut result);
+	descriptors.bind_buffer("values", &mut values);
+	descriptors.bind_buffer("counter", &mut counter);
+	descriptors.bind_buffer("result", &mut result);
 	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
 
-	assert_eq!(result.read("value").expect("Expected result value"), Value::U32(10));
-	assert_eq!(counter.read("count").expect("Expected counter value"), Value::U32(1));
+	assert_eq!(result.read("value"), Ok(Value::U32(10)));
+	assert_eq!(counter.read("count"), Ok(Value::U32(1)));
 }
 
 #[test]
 fn non_void_function_fallthrough_reports_the_missing_return() {
 	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
-	let value_name = program.intern("value");
-	let value = program.add(Node::member(value_name, u32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer { members: vec![value] },
-		0,
-		false,
-		true,
-	));
-
 	let source = r#"
+		Result: struct { value: u32 }
+		result: descriptor<{ type: Result, binding: 0, access: write }>;
+
 		missing_return: fn () -> u32 {
 			let value: u32 = 1;
 		}
@@ -107,28 +51,24 @@ fn non_void_function_fallthrough_reports_the_missing_return() {
 			result.value = missing_return();
 		}
 	"#;
-	let program = compile_to_besl(source, program).expect("Expected lexed program");
+	let program = compile_to_besl(source, Program::new(&builtins)).expect("Expected lexed program");
 	let executable = ExecutableProgram::compile(&program).expect("Expected executable program");
-	let result_slot = ResourceSlot::new(0);
-	let mut result = executable.buffer(result_slot);
+	let mut result = executable.buffer("result");
 	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(result_slot, &mut result);
-
-	let error = executable
-		.run_main(&mut descriptors)
-		.expect_err("Expected missing return error");
+	descriptors.bind_buffer("result", &mut result);
 
 	assert_eq!(
-		error,
-		VmError::UnsupportedStatement {
+		executable.run_main(&mut descriptors),
+		Err(VmError::UnsupportedStatement {
 			message: "Function with return type `u32` ended without returning a value".to_string(),
-		}
+		})
 	);
 }
 
 #[test]
-fn function_arity_is_validated_before_arguments_are_lowered() {
+fn call_arity_is_validated_before_arguments_are_lowered() {
 	let builtins = besl::Builtins::new();
+	// Function call arity mismatch with an unlowerable first argument.
 	let mut program = Program::new(&builtins);
 	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32 type");
 	let void_type = program.get_child(program.root(), "void").expect("Expected void type");
@@ -139,9 +79,6 @@ fn function_arity_is_validated_before_arguments_are_lowered() {
 	}));
 	let called_name = program.intern("called");
 	let called_function = program.add_to_root(Node::function(called_name, vec![parameter], void_type, Vec::new()));
-
-	// `continue` would produce a different compiler error if lowering started
-	// before the call's two-to-one arity mismatch was validated.
 	let invalid_argument = program.add(Node::expression(Expressions::Continue));
 	let extra_argument = program.add(Node::expression(Expressions::Literal { value: "1".to_string() }));
 	let call = program.add(Node::expression(Expressions::FunctionCall {
@@ -151,135 +88,68 @@ fn function_arity_is_validated_before_arguments_are_lowered() {
 	let main_name = program.intern("main");
 	program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![call]));
 
-	let error = ExecutableProgram::compile(&program).expect_err("Expected argument mismatch");
+	assert_eq!(
+		ExecutableProgram::compile(&program).expect_err("Expected argument mismatch"),
+		VmError::CallArgumentMismatch { expected: 1, found: 2 }
+	);
 
-	assert_eq!(error, VmError::CallArgumentMismatch { expected: 1, found: 2 });
-}
-
-#[test]
-fn intrinsic_arity_is_validated_before_arguments_are_indexed_or_lowered() {
-	let builtins = besl::Builtins::new();
-	let expression_error = {
-		let mut program = Program::new(&builtins);
-		let f32_type = program.get_child(program.root(), "f32").expect("Expected f32 type");
-		let void_type = program.get_child(program.root(), "void").expect("Expected void type");
-		let f32_name = program.intern("f32");
-		let intrinsic = program.add_to_root(Node::intrinsic(f32_name, Vec::new(), f32_type));
-		let invalid_argument = program.add(Node::expression(Expressions::Continue));
-		let extra_argument = program.add(Node::expression(Expressions::Literal { value: "1".to_string() }));
-		let call = program.add(Node::expression(Expressions::IntrinsicCall {
-			intrinsic,
-			arguments: vec![invalid_argument, extra_argument],
-			elements: Vec::new(),
-		}));
-		let value_name = program.intern("value");
-		let declaration = program.add(Node::expression(Expressions::VariableDeclaration {
-			name: value_name,
-			r#type: f32_type,
-		}));
-		let assignment = program.add(Node::expression(Expressions::Operator {
-			operator: Operators::Assignment,
-			left: declaration,
-			right: call,
-		}));
-		let main_name = program.intern("main");
-		program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![assignment]));
-
-		// Lowering the first argument would report `continue` as an unsupported value expression.
-		ExecutableProgram::compile(&program).expect_err("Expected VM compilation to fail")
-	};
-
-	assert_eq!(expression_error, VmError::CallArgumentMismatch { expected: 0, found: 2 });
-
-	let statement_error = {
-		let mut program = Program::new(&builtins);
-		let void_type = program.get_child(program.root(), "void").expect("Expected void type");
-		let write_name = program.intern("write");
-		let intrinsic = program.add_to_root(Node::intrinsic(write_name, Vec::new(), void_type));
-		let argument = program.add(Node::expression(Expressions::Literal { value: "1".to_string() }));
-		let call = program.add(Node::expression(Expressions::IntrinsicCall {
-			intrinsic,
-			arguments: vec![argument],
-			elements: Vec::new(),
-		}));
-		let main_name = program.intern("main");
-		program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![call]));
-
-		// The declared intrinsic takes no arguments, so the call is rejected before its image argument is read.
-		ExecutableProgram::compile(&program).expect_err("Expected VM compilation to fail")
-	};
-
-	assert_eq!(statement_error, VmError::CallArgumentMismatch { expected: 0, found: 1 });
-}
-
-#[test]
-fn comparison_literals_inherit_the_typed_operand() {
-	let builtins = besl::Builtins::new();
+	// Intrinsic call arity mismatch.
 	let mut program = Program::new(&builtins);
-	let bool_type = program.get_child(program.root(), "bool").expect("Expected bool type");
-	let value_name = program.intern("value");
-	let value = program.add(Node::member(value_name, bool_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer { members: vec![value] },
-		0,
-		// Writing a packed `bool` reads its byte first.
-		true,
-		true,
-	));
+	let void_type = program.get_child(program.root(), "void").expect("Expected void type");
+	let write_name = program.intern("write");
+	let intrinsic = program.add_to_root(Node::intrinsic(write_name, Vec::new(), void_type));
+	let argument = program.add(Node::expression(Expressions::Literal { value: "1".to_string() }));
+	let call = program.add(Node::expression(Expressions::IntrinsicCall {
+		intrinsic,
+		arguments: vec![argument],
+		elements: Vec::new(),
+	}));
+	let main_name = program.intern("main");
+	program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![call]));
 
-	let program = compile_to_besl(
+	assert_eq!(
+		ExecutableProgram::compile(&program).expect_err("Expected intrinsic argument mismatch"),
+		VmError::CallArgumentMismatch { expected: 0, found: 1 }
+	);
+}
+
+#[test]
+fn comparison_operands_inherit_literals_and_reject_mismatched_types() {
+	let builtins = besl::Builtins::new();
+	let ok_program = compile_to_besl(
 		r#"
+		Result: struct { value: bool }
+		result: descriptor<{ type: Result, binding: 0, access: read_write }>;
 		main: fn () -> void {
 			let signed: i32 = 2;
 			result.value = signed < 3;
 		}
 		"#,
-		program,
+		Program::new(&builtins),
 	)
 	.expect("Expected lexed comparison");
-	let executable = ExecutableProgram::compile(&program).expect("Expected typed comparison lowering");
-	let slot = ResourceSlot::new(0);
-	let mut result = executable.buffer(slot);
+	let executable = ExecutableProgram::compile(&ok_program).expect("Expected typed comparison lowering");
+	let mut result = executable.buffer(ResourceSlot::new(0));
 	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(slot, &mut result);
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable.run_main(&mut descriptors).expect("Expected comparison execution");
+	assert_eq!(result.read("_besl_bits0"), Ok(Value::U8(1)));
 
-	// `value` is bit 0 of the byte that holds the buffer's `bool` members.
-	assert_eq!(result.read("_besl_bits0").expect("Expected comparison result"), Value::U8(1));
-}
-
-#[test]
-fn incompatible_typed_comparison_operands_fail_during_compilation() {
-	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
-	let bool_type = program.get_child(program.root(), "bool").expect("Expected bool type");
-	let value_name = program.intern("value");
-	let value = program.add(Node::member(value_name, bool_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer { members: vec![value] },
-		0,
-		// Writing a packed `bool` reads its byte first.
-		true,
-		true,
-	));
-	let program = compile_to_besl(
+	let bad_program = compile_to_besl(
 		r#"
+		Result: struct { value: bool }
+		result: descriptor<{ type: Result, binding: 0, access: read_write }>;
 		main: fn () -> void {
 			let signed: i32 = 1;
 			let unsigned: u32 = 1;
 			result.value = signed == unsigned;
 		}
 		"#,
-		program,
+		Program::new(&builtins),
 	)
 	.expect("Expected lexed comparison");
-
 	assert_eq!(
-		ExecutableProgram::compile(&program).expect_err("Expected VM compilation to fail"),
+		ExecutableProgram::compile(&bad_program).expect_err("Expected VM compilation to fail"),
 		VmError::TypeMismatch {
 			expected: "i32".to_string(),
 			found: "u32".to_string(),

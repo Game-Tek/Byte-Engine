@@ -84,12 +84,14 @@ pub trait StorageBackend: Send + Sync {
 		}
 	}
 
-	/// Returns the local directories to watch, each with everything below it, for development asset changes.
+	/// Returns the local directories to watch for development asset changes: with everything below them when
+	/// `recursive` is set, otherwise only for their own files.
 	///
 	/// A watcher doesn't follow links, so a backend whose sources reach through directory links lists each link's
-	/// target as well. A backend without local directories keeps the default and is never watched.
+	/// target as well when `recursive` is set. A backend without local directories keeps the default and is never
+	/// watched.
 	#[cfg(debug_assertions)]
-	fn watch_roots(&self) -> Vec<PathBuf> {
+	fn watch_paths(&self, _recursive: bool) -> Vec<WatchPath> {
 		Vec::new()
 	}
 
@@ -153,7 +155,7 @@ pub trait StorageBackend: Send + Sync {
 	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> impl Future<Output = Result<u64, SourceError>> + 'a {
 		async move {
 			let bytes = self.resolve(url, &Global).await?;
-			Ok(super::provenance::content_fingerprint(&bytes))
+			Ok(content_fingerprint(&bytes))
 		}
 	}
 
@@ -174,7 +176,7 @@ pub trait StorageBackend: Send + Sync {
 pub trait DynStorageBackend: Send + Sync {
 	fn discover(&self) -> BoxedFuture<'_, Result<Vec<AssetSource>, String>>;
 	#[cfg(debug_assertions)]
-	fn watch_roots(&self) -> Vec<PathBuf>;
+	fn watch_paths(&self, recursive: bool) -> Vec<WatchPath>;
 	fn directory_accessible(&self, path: &Path) -> Option<bool>;
 	fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn Allocator) -> BoxedFuture<'a, ResolveResult<'a>>;
 	fn load_sidecar<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>>;
@@ -197,8 +199,8 @@ impl<T: StorageBackend> DynStorageBackend for T {
 	}
 
 	#[cfg(debug_assertions)]
-	fn watch_roots(&self) -> Vec<PathBuf> {
-		self.watch_roots()
+	fn watch_paths(&self, recursive: bool) -> Vec<WatchPath> {
+		self.watch_paths(recursive)
 	}
 
 	fn directory_accessible(&self, path: &Path) -> Option<bool> {
@@ -232,12 +234,31 @@ impl<T: StorageBackend> DynStorageBackend for T {
 
 /// Returns the BEAD files that configure the source at `base`, least specific first: the `.bead` directory default of
 /// the asset root and of each directory down to the source's own, then the source's sidecar.
+///
+/// The asset root is the top of the source's mount, and every path keeps the mount name, so a source in the `app`
+/// mount is configured by `app:.bead`, not by the asset directory's `.bead`.
 fn sidecar_paths(base: &str) -> impl Iterator<Item = String> + '_ {
-	let directories = base.match_indices('/').map(|(end, _)| &base[..=end]);
+	let mount = crate::resource_id::split_mount(base).1;
+	// Everything before the path below the mount: the mount name and its colon, or nothing.
+	let prefix = &base[..base.len() - mount.len()];
+	let directories = mount.match_indices('/').map(|(end, _)| &mount[..=end]);
 	std::iter::once("")
 		.chain(directories)
-		.map(|directory| format!("{directory}.bead"))
+		.map(move |directory| format!("{prefix}{directory}.bead"))
 		.chain(std::iter::once(format!("{base}.bead")))
+}
+
+/// The `WatchPath` struct names one local directory a development watcher observes for source changes.
+///
+/// [`StorageBackend::watch_paths`] returns them, and [`AssetManager::watch`](crate::asset::manager::AssetManager::watch)
+/// watches each.
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchPath {
+	/// The directory to watch.
+	pub path: PathBuf,
+	/// Whether changes below the directory's subdirectories count, or only changes to the directory's own files.
+	pub recursive: bool,
 }
 
 /// Merges `layer` over `base`. Objects merge key by key, recursively, and any other value replaces the one before it.
@@ -324,9 +345,15 @@ impl AssetFileVersion {
 		Self {
 			size: bytes.len() as u64,
 			modified: None,
-			content_hash: Some(super::provenance::content_fingerprint(bytes)),
+			content_hash: Some(content_fingerprint(bytes)),
 		}
 	}
+}
+
+/// Returns the fingerprint of source bytes, which a source's [`AssetVersion`] and its bake inputs keep beside the
+/// file's size and modification time.
+pub(crate) fn content_fingerprint(bytes: &[u8]) -> u64 {
+	crate::resource::compression::payload_hash(bytes)
 }
 
 /// The `AssetVersion` struct preserves one requested file's identity for freshness checks.
@@ -365,7 +392,7 @@ impl AssetVersion {
 		if let Some(source) = &mut self.source
 			&& source.content_hash.is_none()
 		{
-			source.content_hash = Some(super::provenance::content_fingerprint(bytes));
+			source.content_hash = Some(content_fingerprint(bytes));
 		}
 		self
 	}
@@ -417,6 +444,14 @@ impl FileStorageBackend {
 		Self { base_path }
 	}
 
+	/// Creates a local source backend rooted at `base_path` without creating the directory, so a directory that
+	/// doesn't exist reads as missing files.
+	///
+	/// [`super::Mounts`] reads mounts this way, so a mistyped mount path in `config.json` creates nothing.
+	pub(crate) fn existing(base_path: PathBuf) -> Self {
+		Self { base_path }
+	}
+
 	/// Creates the source directory asynchronously before returning its local backend.
 	///
 	/// Use [`StorageBackend::resolve`] next to read an asset relative to this directory.
@@ -444,12 +479,15 @@ impl StorageBackend for FileStorageBackend {
 	}
 
 	#[cfg(debug_assertions)]
-	fn watch_roots(&self) -> Vec<PathBuf> {
+	fn watch_paths(&self, recursive: bool) -> Vec<WatchPath> {
 		// The base directory, then the target of every directory link below it, such as the link to the engine's assets.
 		let mut roots = vec![std::fs::canonicalize(&self.base_path).unwrap_or_else(|_| self.base_path.clone())];
-		let mut visited = std::collections::HashSet::from([roots[0].clone()]);
-		linked_directories_in(&self.base_path, &mut visited, &mut roots);
-		roots
+		// Only the base directory's own files are watched, so the links below it don't matter and aren't walked.
+		if recursive {
+			let mut visited = std::collections::HashSet::from([roots[0].clone()]);
+			linked_directories_in(&self.base_path, &mut visited, &mut roots);
+		}
+		roots.into_iter().map(|path| WatchPath { path, recursive }).collect()
 	}
 
 	fn directory_accessible(&self, path: &Path) -> Option<bool> {
@@ -710,7 +748,7 @@ pub mod tests {
 	};
 
 	use super::{AssetSource, AssetStorageBytes, AssetVersion, FileStorageBackend, ResolveResult, StorageBackend};
-	use crate::{asset::ResourceId, tests::ASSETS_PATH};
+	use crate::{ResourceId, tests::ASSETS_PATH};
 
 	/// The `TestStorageBackend` struct provides in-memory source files with an asset-directory fallback for tests.
 	///
@@ -992,7 +1030,14 @@ pub mod tests {
 		// A link back into the project must not be walked forever.
 		std::os::unix::fs::symlink(&root, engine.join("project")).unwrap();
 
-		let roots = FileStorageBackend::new(root.clone()).watch_roots();
+		let roots = FileStorageBackend::new(root.clone())
+			.watch_paths(true)
+			.into_iter()
+			.map(|watched| {
+				assert!(watched.recursive);
+				watched.path
+			})
+			.collect::<Vec<_>>();
 
 		assert_eq!(roots, [fs::canonicalize(&root).unwrap(), fs::canonicalize(&engine).unwrap()]);
 

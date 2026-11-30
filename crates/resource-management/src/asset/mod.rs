@@ -5,11 +5,11 @@ use std::alloc::Allocator;
 use serde_json::{Map, Value};
 
 use crate::{
-	processors::{
+	processing::processors::{
 		image::{ImageProcessorSettings, ImageSource, Semantic, gamma_from_semantic},
 		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshSettings},
 	},
-	resources::mesh::MAX_PRIMITIVE_LODS,
+	resources::geometry::mesh::MAX_PRIMITIVE_LODS,
 };
 
 mod authored_levels;
@@ -348,16 +348,16 @@ pub(crate) const ROOT_BONE_KEY: &str = "root_bone";
 /// The reference section that specifies the `root_bone` key.
 const ROOT_BONE_DOCS_PATH: &str = "reference/assets#root-bone";
 
-/// Sets [`SkeletonModel::root_bone`](crate::resources::skeleton::SkeletonModel::root_bone) from the model sidecar's
+/// Sets [`SkeletonModel::root_bone`](crate::resources::geometry::skeleton::SkeletonModel::root_bone) from the model sidecar's
 /// `root_bone` key, which names exactly one node of `skeleton`.
 ///
 /// glTF and FBX importers call it on every skeleton they import, so a skeleton and the clips that animate it agree on
 /// the root bone. Clips then measure its travel with
-/// [`AnimationModel::measure_root_displacement`](crate::resources::animation::AnimationModel::measure_root_displacement).
+/// [`AnimationModel::measure_root_displacement`](crate::resources::geometry::animation::AnimationModel::measure_root_displacement).
 pub(crate) fn declare_root_bone(
 	context: &handler::BakeContext<'_>,
 	spec: Option<&BEADType>,
-	skeleton: &mut crate::resources::skeleton::SkeletonModel,
+	skeleton: &mut crate::resources::geometry::skeleton::SkeletonModel,
 ) -> Result<(), handler::LoadErrors> {
 	let Some(value) = spec.and_then(|spec| spec.get(ROOT_BONE_KEY)) else {
 		return Ok(());
@@ -472,8 +472,8 @@ impl<'f> ContainerRequest<'f> {
 pub(crate) async fn commit_mesh(
 	context: handler::BakeContext<'_>,
 	url: ResourceId<'_>,
-	mesh: crate::processors::mesh::MeshProcessorSession,
-	materials: &[crate::ReferenceModel<crate::resources::material::VariantModel>],
+	mesh: crate::processing::processors::mesh::MeshProcessorSession,
+	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
 ) -> Result<handler::PrimaryStored, handler::LoadErrors> {
 	let mut transaction = context.begin_resource(url, mesh.payload_size(materials)).await?;
 	let (mesh, stream_descriptions) = mesh
@@ -616,7 +616,7 @@ mod container_default_resource_tests {
 #[cfg(test)]
 mod image_settings_tests {
 	use super::{ImageSetting, parse_image_settings, with_image_setting};
-	use crate::processors::image::{ImageProcessorSettings, Semantic};
+	use crate::processing::processors::image::{ImageProcessorSettings, Semantic};
 
 	#[test]
 	fn a_setting_writes_the_sidecar_and_reads_back_as_set() {
@@ -710,7 +710,7 @@ mod image_settings_tests {
 #[cfg(test)]
 mod mesh_lod_settings_tests {
 	use super::mesh_lod_settings;
-	use crate::processors::mesh::MeshLodSettings;
+	use crate::processing::processors::mesh::MeshLodSettings;
 
 	fn settings(source: &str) -> Result<MeshLodSettings, String> {
 		mesh_lod_settings(Some(&super::parse_json(source).unwrap()))
@@ -786,15 +786,18 @@ mod mesh_lod_settings_tests {
 	}
 }
 
-pub mod resource_id;
+pub mod mounts;
 pub mod storage_backend;
 
+pub use mounts::Mounts;
 pub use provenance::{BakeInput, Provenance};
-pub use resource_id::ResourceId;
+#[cfg(debug_assertions)]
+pub use storage_backend::WatchPath;
 pub use storage_backend::{
 	AssetSource, AssetStorageBytes, AssetVersion, DynStorageBackend, FileStorageBackend, SourceError, StorageBackend,
 };
 
+use crate::ResourceId;
 use crate::r#async::read;
 use crate::resource::reader::MappedFileBacking;
 

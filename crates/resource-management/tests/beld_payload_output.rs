@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 
 use byte_engine::application::graphics::configure_default_baking;
 use resource_management::{
-	ProcessedAsset,
-	asset::ResourceId,
-	beld::{self, OutputFormat, Payload},
+	ProcessedAsset, ResourceId,
 	resource::{ReDBStorageBackend, WriteStorageBackend as _},
 	resources::audio::Audio,
+	tools::beld::{self, OutputFormat, Payload},
 	types::BitDepths,
 };
 use serde_json::Value;
@@ -62,7 +61,11 @@ fn dry_run(
 ) -> (Result<(), i32>, Vec<u8>) {
 	let mut output = Vec::new();
 	let result = beld::Executor::new().unwrap().block_on(beld::bake_dry_run(
-		root.join("assets").to_string_lossy().into_owned(),
+		beld::SourceDirectories {
+			assets: root.join("assets"),
+			application: root.to_path_buf(),
+			mounts: Vec::new(),
+		},
 		ids.iter().map(|id| id.to_string()).collect(),
 		std::num::NonZeroUsize::new(1024 * 1024 * 1024).unwrap(),
 		&[],

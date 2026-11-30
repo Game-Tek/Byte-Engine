@@ -8,12 +8,12 @@
 //! drawers by it. What the base shows stays centered in the open room, [`open_room`].
 
 use super::{CORNER, DRAWER_TUCK, INSET, MUTED, PROPERTIES_WIDTH, SIDEBAR_WIDTH, SQUIRCLE, Shell, TEXT, hex, panel, solid};
-use crate::editor::drawer;
+use crate::editor::views::drawer;
 use crate::ui::flow;
-use crate::ui::layout::context::{Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Transform};
 use crate::ui::{AnimationHandle, Easing};
+use crate::ui::{Context, ElementContext};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 

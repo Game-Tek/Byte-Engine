@@ -14,9 +14,9 @@ use serde_json::Value;
 use super::DefaultInspector;
 use super::shape::describe_json_shape;
 use crate::core::{
-	channel::{Channel, DefaultChannel},
-	factory::Handle,
-	targeted_message::TargetedMessage,
+	messaging::channel::{Channel, DefaultChannel},
+	handle::Handle,
+	messaging::targeted_message::TargetedMessage,
 };
 
 type SerializableMessagePoster = Box<dyn Fn(Handle, &str) -> Result<(), String> + Send + Sync + 'static>;
@@ -61,7 +61,7 @@ impl DefaultInspector {
 	///
 	/// Create the channel's listeners before registration. The channel may belong to any scope on the shared message
 	/// bus. An application registers its own messages, such as a debug command for its NPCs, on the inspector it
-	/// shares, [`GraphicsApplication::inspector`](crate::application::graphics::GraphicsApplication::inspector); every
+	/// shares, `GraphicsApplication::inspector`; every
 	/// protocol adapter accepts them from then on.
 	///
 	/// # Panics
@@ -147,21 +147,20 @@ mod tests {
 	use crate::{
 		configuration::Configuration,
 		core::{
-			channel::DefaultChannel,
 			factory::Factory,
-			listener::{DefaultListener, Listener},
-			message::{DeleteMessage, Message},
-			message_bus::MessageBus,
-			message_observer::MessageObserver,
+			messaging::listener::{DefaultListener, Listener},
+			messaging::message::{DeleteMessage, Message},
+			messaging::message_bus::MessageBus,
+			messaging::message_observer::MessageObserver,
 		},
-		gameplay::{Transform, TransformationUpdate},
 		input::{ActionEvent, SeatHandle, Value as InputValue},
 		inspector::DefaultInspector,
-		metrics::Metrics,
+		core::metrics::Metrics,
+		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector whose transform route already has a listener.
-	fn test_inspector() -> (DefaultInspector, crate::core::listener::DefaultListener<TransformationUpdate>) {
+	fn test_inspector() -> (DefaultInspector, crate::core::messaging::listener::DefaultListener<TransformationUpdate>) {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		let messages = message_bus.new_scope("inspector-test-world");
@@ -169,7 +168,7 @@ mod tests {
 		let listener = transforms.listener();
 
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -193,7 +192,7 @@ mod tests {
 		let listener = deletions.listener();
 		let entities = messages.factory::<String>();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -222,7 +221,7 @@ mod tests {
 	#[test]
 	fn malformed_transform_payloads_do_not_publish() {
 		let (inspector, mut transforms) = test_inspector();
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 		for (payload, expected_error) in [
 			(
 				json!({ "position": [1.0, 2.0, 3.0], "rotation": [0.0, 0.0, 0.0, 1.0] }),
@@ -248,7 +247,7 @@ mod tests {
 	#[test]
 	fn transform_payloads_take_the_identity_for_missing_fields() {
 		let (inspector, mut transforms) = test_inspector();
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 
 		inspector
 			.post_message(
@@ -296,7 +295,7 @@ mod tests {
 		let reflected_messages = destination_messages.channel::<ReflectedTestMessage>();
 		let mut listener = reflected_messages.listener();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			inspector_messages,
 			Arc::new(Metrics::new()),
@@ -326,7 +325,7 @@ mod tests {
 				"additional_fields": false
 			})
 		);
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 
 		inspector
 			.post_message(
@@ -356,13 +355,13 @@ mod tests {
 		let action_events = message_bus.new_scope("action-event-test").channel::<ActionEvent>();
 		let mut listener = action_events.listener();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			inspector_messages,
 			Arc::new(Metrics::new()),
 		);
 		inspector.register_message(TRIGGER_ACTION_MESSAGE_TYPE, action_events);
-		let target = Factory::new().create(());
+		let target = crate::core::standalone::factory().create(());
 
 		inspector
 			.post_message(

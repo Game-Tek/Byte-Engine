@@ -52,7 +52,7 @@ Publish an `AudioGraphAsset` that names the file on the world. Each publication 
 `round_robin` and `random` choices:
 
 ```rust
-let step: Handle = app.world().create(AudioGraphAsset::new("sfx/footstep.audiograph")).into();
+let step: Handle = app.world().create(AudioGraphAsset::new("sfx/footstep.audiograph")).handle();
 ```
 
 The first publication of a file loads it, so it starts a little later than the ones after it. To stop a sound, such

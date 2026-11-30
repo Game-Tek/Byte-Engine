@@ -14,7 +14,7 @@ fn main() {
 		],
 	);
 
-	byte_engine::application::graphics::default_setup(&mut app);
+	app.default_setup();
 
 	app.do_loop();
 }

@@ -1,15 +1,15 @@
 //! Positive linear view depth, reduced into a nearest-surface pyramid that screen-space passes share.
 //!
 //! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::contact_shadows::ContactShadowPass`],
-//! [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::ssgi::SsgiPass`] read
+//! [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::indirect::ssgi::SsgiPass`] read
 //! [`MinDepthPyramidPass::min_depth_pyramid`] and [`MinDepthPyramidPass::view_data`].
 
 use ghi::context::ContextCreate as _;
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
 use super::Pipelines;
-use crate::rendering::pipelines::visibility::set_layouts;
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, Sink};
 
@@ -106,7 +106,7 @@ pub(crate) fn screen_view_data(sink: &Sink, extent: Extent) -> ScreenViewData {
 
 /// Returns the constants that turn `view`'s reversed device depth `d` into positive view depth, as
 /// `numerator / (d + denominator_offset)`, in that order.
-pub(crate) fn depth_unprojection(view: &crate::rendering::view::View) -> (f32, f32) {
+pub(crate) fn depth_unprojection(view: &crate::rendering::targets::view::View) -> (f32, f32) {
 	let near = view.near();
 	let far = view.far();
 	debug_assert!(
@@ -132,7 +132,7 @@ pub(super) struct MinDepthPyramidPass {
 	/// The sampler screen-space rays march [`Self::depth_pyramid`] through, texel by texel down to its last mip, which
 	/// their passes also read their other images through.
 	pub(super) trace_sampler: ghi::SamplerHandle,
-	pub(super) pipelines: Pipelines<1>,
+	pipelines: Pipelines<1>,
 	/// The half-resolution camera constants that match the pyramid's mip zero.
 	pub(super) view_data: ghi::BufferHandle<ScreenViewData>,
 	/// The pyramid whose mips zero through four hold nearest positive linear depth from half resolution down.
@@ -140,6 +140,14 @@ pub(super) struct MinDepthPyramidPass {
 }
 
 impl MinDepthPyramidPass {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 1]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Creates the pyramid and the half-resolution camera constants, and requests the reduction pipeline.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
@@ -151,7 +159,7 @@ impl MinDepthPyramidPass {
 		let view_data = context.build_buffer(super::frame_buffer("Half Resolution View Data"));
 		// The initial allocation keeps all declared mips valid before the first sink resize.
 		let min_depth_pyramid = context.build_image(
-			ghi::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage | ghi::Uses::Image)
 				.name("Min Depth Pyramid")
 				.extent(Extent::square(MIN_PYRAMID_SIDE))
 				.mip_levels(MIN_DEPTH_PYRAMID_MIP_COUNT)
@@ -223,7 +231,7 @@ impl MinDepthPyramidPass {
 		let descriptor_sets = [self.view_descriptor_set, self.descriptor_set];
 
 		move |c: &mut ghi::implementation::CommandBufferRecording| {
-			use ghi::command_buffer::{
+			use ghi::submission::command_buffer::{
 				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
 			};
 

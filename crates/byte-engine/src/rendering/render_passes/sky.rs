@@ -1,4 +1,4 @@
-use ghi::{command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, frame::Frame as _};
+use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
 use math::{Point, UnitVector, inverse};
 use maths_rs::Vec3f;
 use utils::Extent;
@@ -114,8 +114,8 @@ impl AtmosphereSkyRenderPassSettings {
 /// the sky of every window, and the light it gives every scene, at once.
 ///
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives the sky,
-/// and set it with [`crate::rendering::Renderer::set_scene_background`], or with
-/// [`crate::application::graphics::setup_atmosphere_sky_render_pass`].
+/// and set it with `crate::rendering::Renderer::set_scene_background`, or with
+/// `crate::application::graphics::GraphicsApplication::setup_atmosphere_sky_render_pass`.
 pub struct AtmosphereSky {
 	settings: AtmosphereSkyRenderPassSettings,
 	configuration: ConfigurationPort,
@@ -225,7 +225,7 @@ impl AtmosphereTables {
 			),
 			("Sky View LUT", "byte_engine/rendering/sky-view.pipeline"),
 		]
-		.map(|(label, pipeline_id)| simple_compute::Pipeline::compile(render_pass_builder, label, pipeline_id));
+		.map(|(label, pipeline_id)| render_pass_builder.compute_pipeline(label, pipeline_id));
 		let counters = ["transmittance", "multiple-scattering", "view"]
 			.map(|name| render_pass_builder.create_gpu_counter(&format!("{counter_prefix}-{name}")));
 		let parameters = render_pass_builder.create_parameters(parameters_name);
@@ -237,12 +237,12 @@ impl AtmosphereTables {
 		]
 		.map(|(name, extent)| {
 			context.build_image(
-				ghi::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Image | ghi::Uses::Storage)
+				ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Image | ghi::Uses::Storage)
 					.name(name)
 					.extent(extent),
 			)
 		});
-		let sampler = context.build_sampler(ghi::sampler::Builder::new());
+		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		// The multiple-scattering and sky-view passes, and the sky's composite, sample the transmittance LUT.
 		let transmittance = simple_compute::Resource::combined_image_sampler(
 			"transmittance_lut",
@@ -379,7 +379,7 @@ impl AtmosphereSkyRenderPass {
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, targets: SceneBackgroundTargets) -> Self {
 		let SceneBackgroundTargets { color, depth } = targets;
 		let composite_pipeline =
-			simple_compute::Pipeline::compile(render_pass_builder, "Sky Composite", "byte_engine/rendering/sky.pipeline");
+			render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
 		let composite_counter = render_pass_builder.create_gpu_counter("sky-composite");
 		let tables = AtmosphereTables::new(render_pass_builder, "Sky Render Pass Parameters", "sky");
 		let (sampler, parameters) = (tables.sampler, tables.parameters);
@@ -509,13 +509,13 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyRenderPass {
 	}
 }
 
-use crate::rendering::set_layout::CUBE_FACES;
+use crate::rendering::shaders::set_layout::CUBE_FACES;
 
 /// The face size, in texels, of the sky environment's radiance and specular cubes: the smallest that holds the eight
 /// specular levels the visibility pipeline reads, one per roughness step of 1/7.
 const SKY_ENVIRONMENT_FACE_SIZE: u32 = 128;
 /// The specular cube's levels, and the radiance cube's, which the prefilter reads: as many as a baked environment has.
-const SKY_ENVIRONMENT_LEVELS: u32 = crate::rendering::pipelines::visibility::loader::IBL_SPECULAR_LEVEL_COUNT as u32;
+const SKY_ENVIRONMENT_LEVELS: u32 = resource_management::resources::image::IBL_PREFILTERED_SPECULAR_MIP_COUNT as u32;
 /// The face size of the irradiance cube, as the offline bake makes it.
 const SKY_ENVIRONMENT_IRRADIANCE_FACE_SIZE: u32 = 8;
 /// The Hammersley samples each specular texel takes, and each irradiance texel. The offline bake takes 1,024; filtered
@@ -575,13 +575,13 @@ impl AtmosphereSkyEnvironment {
 				"byte_engine/rendering/environment-prefilter.pipeline",
 			),
 		]
-		.map(|(label, pipeline_id)| simple_compute::Pipeline::compile(render_pass_builder, label, pipeline_id));
+		.map(|(label, pipeline_id)| render_pass_builder.compute_pipeline(label, pipeline_id));
 		let counters =
 			["sky-environment-capture", "sky-environment-prefilter"].map(|name| render_pass_builder.create_gpu_counter(name));
 		let context = render_pass_builder.context();
 		let mut cube = |name: &str, size: u32, levels: u32| {
 			context.build_image(
-				ghi::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image | ghi::Uses::Storage)
+				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image | ghi::Uses::Storage)
 					.name(name)
 					.extent(Extent::square(size))
 					.mip_levels(levels)
@@ -592,7 +592,7 @@ impl AtmosphereSkyEnvironment {
 		let specular = cube("Sky Environment Specular", SKY_ENVIRONMENT_FACE_SIZE, SKY_ENVIRONMENT_LEVELS);
 		let irradiance = cube("Sky Environment Irradiance", SKY_ENVIRONMENT_IRRADIANCE_FACE_SIZE, 1);
 		// The prefilter reads every radiance level.
-		let sampler = context.build_sampler(ghi::sampler::Builder::new().max_lod((SKY_ENVIRONMENT_LEVELS - 1) as f32));
+		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new().max_lod((SKY_ENVIRONMENT_LEVELS - 1) as f32));
 		let radiance_texture =
 			simple_compute::Resource::combined_image_sampler("radiance", radiance, sampler, ghi::Layouts::Read);
 
@@ -731,7 +731,7 @@ mod tests {
 	use maths_rs::Vec3f;
 
 	use crate::configuration::{ConfigurationValue, apply_setting};
-	use crate::rendering::shader_vm_test::{assert_rgba_close, compile_source, empty_image, rgba, run_at};
+	use crate::rendering::shaders::shader_vm_test::{assert_rgba_close, compile_source, empty_image, rgba, run_at};
 
 	const SKY_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky.besl");
 	const SKY_VIEW_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky-view.besl");
@@ -1213,7 +1213,7 @@ mod tests {
 			..Lane::default()
 		};
 		program
-			.run_lane(descriptors, &crate::rendering::shader_vm_test::config(), lane)
+			.run_lane(descriptors, &crate::rendering::shaders::shader_vm_test::config(), lane)
 			.expect("Failed to run an environment shader in the BESL VM. The most likely cause is an unbound face.");
 	}
 

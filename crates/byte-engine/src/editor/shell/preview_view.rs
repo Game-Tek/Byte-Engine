@@ -3,13 +3,13 @@
 //!
 //! The panel only reports the drag and the scroll, through [`Shell::turn`] and [`Shell::zoom`]; the editor turns the
 //! subject, moves the camera, and hands the panel the image it draws into through [`Shell::preview`]. See
-//! [`crate::editor::preview`].
+//! [`crate::editor::views::preview`].
 
 use super::{Shell, open_room};
 use crate::ui::flow;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// Declares the preview in `base`, filling the window.

@@ -13,7 +13,7 @@
 use smallvec::SmallVec;
 use utils::RGBA;
 
-use crate::{time::MediaTime, ui::flow::Offset, ui::flow::Size};
+use crate::{simulation::time::MediaTime, ui::flow::Offset, ui::flow::Size};
 
 /// The longest step a spring takes in one frame, in seconds, so a stalled frame can't make it unstable.
 const MAX_SPRING_STEP: f32 = 1.0 / 30.0;

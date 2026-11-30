@@ -10,13 +10,15 @@
 
 use utils::Extent;
 
-use super::super::features::UberVariant;
+use super::super::materials::features::UberVariant;
 use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
 use super::super::scene::MaterialEvaluation;
-use super::super::set_layouts;
-use super::super::shader_generator::UBER_WORKGROUP;
+use super::super::layout::set_layouts;
+use super::super::layout::shader_data::MaterialEvaluationPushConstant;
+use super::super::materials::shader_generator::UBER_WORKGROUP;
 use super::visibility::VisibilityPhase;
 use super::{IndirectDiffuseSource, Pipelines};
+use crate::rendering::pipelines::visibility::materials::features::MATERIAL_PREPASS_PIPELINES;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout};
 
@@ -28,25 +30,6 @@ const _: () = assert!(
 	"Update the material offset scan in `material-offset.besl` when the material limit changes."
 );
 
-/// The `MaterialEvaluationPushConstant` struct mirrors the push constant of the material evaluation shaders, which
-/// `shader_generator.rs` declares: what one dispatch shades and which lighting and debug views it uses.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MaterialEvaluationPushConstant {
-	evaluation_index: u32,
-	ambient_occlusion: u32,
-	ssgi: u32,
-	indirect_diffuse: u32,
-	/// The pool slot the first shown debug view writes.
-	debug_view_first_slot: u32,
-	/// The shader's `bool` members, one bit per view of `MATERIAL_DEBUG_VIEWS`.
-	debug_views: u8,
-	_padding: [u8; 3],
-}
-
-/// The size of the push constant every material evaluation pipeline declares.
-pub(in super::super) const MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE: u32 = size_of::<MaterialEvaluationPushConstant>() as u32;
-
 /// Returns whether this frame contains geometry of the requested visibility phase whose material uses one evaluation slot.
 pub(super) fn evaluation_is_active(active_evaluations: &ActiveEvaluationMask, evaluation_index: u32) -> bool {
 	let evaluation_index = evaluation_index as usize;
@@ -54,10 +37,6 @@ pub(super) fn evaluation_is_active(active_evaluations: &ActiveEvaluationMask, ev
 		.get(evaluation_index / u64::BITS as usize)
 		.is_some_and(|word| word & (1u64 << (evaluation_index % u64::BITS as usize)) != 0)
 }
-
-/// The count, offset, and pixel-mapping pipelines, named as [`Pipelines::request`] takes them. Only the list modes
-/// of material evaluation run them.
-pub(in super::super) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
 /// The workgroup of the count and mapping passes: a 16 x 16 quad of four 8 x 8 tiles, one pixel a thread.
 const MATERIAL_DISPATCH_WORKGROUP: Extent = Extent::square(16);
@@ -75,7 +54,7 @@ pub(super) struct MaterialPrepasses {
 	/// The base set, the sink's visibility set, and its material-evaluation set, whose lit target and histories pixel
 	/// mapping zeroes where no surface was drawn.
 	pub(super) descriptor_sets: [ghi::DescriptorSetHandle; 3],
-	/// Each slot's entries, tiles, and idle threads, as `MaterialCount` in `layouts/material_dispatch.besl` lays them
+	/// Each slot's tiles, pixels, and idle threads, as `MaterialCount` in `layouts/material_dispatch.besl` lays them
 	/// out.
 	pub(super) count_buffer: ghi::BufferHandle<[[u32; MAX_MATERIALS]; 3]>,
 	/// How many of each slot's pixels the idle threads of its tiles claimed while evaluation ran, which every phase
@@ -84,10 +63,18 @@ pub(super) struct MaterialPrepasses {
 	/// The indirect dispatch of every evaluation slot, which the offset pass writes and material evaluation runs.
 	pub(super) evaluation_dispatches: ghi::BufferHandle<[[u32; 3]; MAX_MATERIALS]>,
 	/// The count, offset, and pixel-mapping pipelines.
-	pub(super) pipelines: Pipelines<3>,
+	pipelines: Pipelines<3>,
 }
 
 impl MaterialPrepasses {
+	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	pub(super) fn pipelines(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<[ghi::PipelineHandle; 3]> {
+		self.pipelines.resolve(pipeline_manager)
+	}
+
 	/// Creates the buffers the prepasses write and material evaluation reads, binds them in the sink's visibility buffer
 	/// set, and requests the prepass pipelines.
 	///
@@ -106,7 +93,7 @@ impl MaterialPrepasses {
 		// The dispatch passes write the pixel lists through one set, and material evaluation reads them through
 		// another, so evaluation is not an access that the next dispatch has to wait for.
 		let material_buffer = |name, extra_uses| {
-			ghi::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination | extra_uses).name(name)
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination | extra_uses).name(name)
 		};
 		let material_count = context.build_buffer(material_buffer("Material Count", ghi::Uses::empty()));
 		let material_offset: ghi::BufferHandle<[u32; MAX_MATERIALS]> =
@@ -166,7 +153,7 @@ impl MaterialPrepasses {
 		[count, offset, pixel_mapping]: [ghi::PipelineHandle; 3],
 		phase: VisibilityPhase,
 	) {
-		use ghi::command_buffer::{
+		use ghi::submission::command_buffer::{
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
 			CommonCommandBufferMode as _,
 		};
@@ -224,7 +211,7 @@ pub(super) struct MaterialEvaluationPass {
 	pub(super) visibility_descriptor_set: ghi::DescriptorSetHandle,
 	/// The material-evaluation-only set, which also carries the environment.
 	pub(super) descriptor_set: ghi::DescriptorSetHandle,
-	/// The sun's cascades, which blended surfaces filter; see [`super::sun_visibility::SunVisibilityPass`].
+	/// The sun's cascades, which blended surfaces filter; see [`super::lighting::sun_visibility::SunVisibilityPass`].
 	pub(super) directional_shadows_descriptor_set: ghi::DescriptorSetHandle,
 }
 
@@ -237,9 +224,11 @@ impl MaterialEvaluationPass {
 	/// With `lists`, the indirect dispatches the material prepasses wrote, each evaluation shades its slot's list.
 	/// Without them, each phase's uber shader shades the sink's `extent` in [`UBER_WORKGROUP`] tiles, and the opaque one
 	/// dispatches even when no opaque instance is active, because it also writes the background's zeros, which pixel
-	/// mapping writes in the list modes.
+	/// mapping writes in the list modes. Every pixel is rebuilt and shaded from the sink's camera at `camera_view` in
+	/// the scene's views.
 	pub(super) fn prepare<'a>(
 		&self,
+		camera_view: usize,
 		evaluations: &'a [MaterialEvaluation],
 		active_evaluations: &'a ActiveEvaluationMask,
 		phase: VisibilityPhase,
@@ -265,7 +254,7 @@ impl MaterialEvaluationPass {
 		];
 
 		move |c| {
-			use ghi::command_buffer::{
+			use ghi::submission::command_buffer::{
 				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
 				CommonCommandBufferMode as _,
 			};
@@ -294,15 +283,13 @@ impl MaterialEvaluationPass {
 					let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
 					c.write_push_constant(
 						0,
-						MaterialEvaluationPushConstant {
-							evaluation_index: evaluation.index,
-							ambient_occlusion,
-							ssgi,
-							indirect_diffuse,
-							debug_view_first_slot: shown.first_slot,
-							debug_views: shown.views,
-							_padding: [0; 3],
-						},
+						MaterialEvaluationPushConstant::new(
+							evaluation.index,
+							[ambient_occlusion, ssgi, indirect_diffuse],
+							camera_view as u32,
+							shown.first_slot,
+							shown.views,
+						),
 					);
 					match lists {
 						Some(dispatches) => c.indirect_dispatch(dispatches, evaluation.index as usize),

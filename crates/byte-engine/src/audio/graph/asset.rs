@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use resource_management::resources::audio_graph::{AudioGraph as BakedAudioGraph, AudioGraphNode};
+use resource_management::resources::audio::audio_graph::{AudioGraph as BakedAudioGraph, AudioGraphNode};
 
 use super::*;
 
@@ -11,7 +11,7 @@ use super::*;
 /// Publish it on the world scope, `world.create(AudioGraphAsset::new("sfx/steps.audiograph"))`, and the audio worker
 /// loads the file and the graphs it nests, chooses a path, and plays it. Every spawn of one ID shares that graph's
 /// selectors, so a round robin advances across all of them. Stop a spawn by sending a
-/// [`crate::core::message::DeleteMessage`] for its handle. To build a graph in code instead, use [`fns`].
+/// [`crate::core::messaging::message::DeleteMessage`] for its handle. To build a graph in code instead, use [`fns`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioGraphAsset {
 	pub(crate) id: Cow<'static, str>,

@@ -23,7 +23,7 @@ Reading takes an arena and the source text. Nothing is copied out of the source,
 so the graph costs one allocation block that you release in a single step:
 
 ```rust
-use resource_management::materialx;
+use resource_management::formats::materialx;
 
 let arena = bumpalo::Bump::new();
 // A bump arena is an allocator through its reference, so pass it by double reference.
@@ -58,7 +58,7 @@ your code decides where the files come from:
 ```rust
 use std::collections::HashSet;
 
-use resource_management::materialx::{Dag, Document};
+use resource_management::formats::materialx::{Dag, Document};
 
 let arena = bumpalo::Bump::new();
 let allocator = &&arena;
@@ -112,7 +112,7 @@ and its extra outputs are unknown.
 shades one of its materials, together with the images that graph samples:
 
 ```rust
-use resource_management::materialx;
+use resource_management::formats::materialx;
 
 let dag = materialx::parse(&source, allocator)?;
 let conversion = materialx::bemx::convert(&dag)?;

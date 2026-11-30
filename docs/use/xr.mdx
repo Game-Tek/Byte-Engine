@@ -1,0 +1,185 @@
+---
+title: Show your world in VR
+description: Show the world on a VR headset from a camera that places the player's play area, read the head and hand controllers through actions, vibrate the controllers, and mirror the headset's view in a window.
+icon: Glasses
+---
+
+Use an XR display when you want your application to run on a VR headset. The
+renderer draws the world once for each eye, with the passes a window gets, and
+the headset decides when each frame is shown. Your application never talks to
+the XR runtime: it creates a display, moves a camera, and reads actions.
+
+Before you start, install an OpenXR runtime, such as Monado on Linux or SteamVR
+on Linux and Windows, make it the active runtime, and connect the headset. On
+Windows, ship `openxr_loader.dll` from the Khronos OpenXR SDK next to your
+executable. The [backends table](/docs/reference/xr#backends) lists the
+platforms and graphics APIs that support it.
+
+## Turn XR on
+
+Create the device through the XR runtime by setting the
+`render.ghi.features.xr` parameter to `true`, such as in your application's
+default parameters:
+
+```rust
+let parameters = vec![Parameter::new("render.ghi.features.xr", "true")];
+let mut app = GraphicsApplication::new("my-vr-app", &parameters);
+```
+
+When no runtime is active or no headset is connected, the application still
+starts, logs one warning, and opens no XR display.
+
+## Create the display
+
+Create a camera, then create an `XrDisplay` with that camera. The camera is the
+rig: its transform places the headset's play area in the world, and the head
+moves inside it. Keep the camera's handle so you can move the rig later:
+
+```rust
+let rig: Handle = app.world().create(Camera::new()).with(Transform::from_position(Point::origin())).handle();
+let display = app.xr_display_factory().create(XrDisplay::new(rig));
+```
+
+The display opens before the next frame. The floor of the play area sits at the
+rig's height, so put the rig on your floor. Each frame, the eyes are posed
+where the runtime predicts the head is when the frame is shown. You don't
+set them.
+
+An application with an XR display doesn't need a window. It keeps running while
+the display is open and ends when the runtime closes the display.
+
+## Move the player
+
+Move the rig to move the player, the way you move any camera: send a
+`TransformationUpdate` for the camera's handle. The head and hands stay where
+they're inside the play area, so walking or teleporting is a change to the
+rig alone:
+
+```rust
+app.world()
+    .channel::<TransformationUpdate>()
+    .send(TransformationUpdate::new(rig, Transform::from_position(new_position)));
+```
+
+To show the world from another camera, such as when the player gets into a
+vehicle, send a `SetXrCamera` with the display's handle on the application's
+message scope:
+
+```rust
+app.messages().channel().send(SetXrCamera::new(display, vehicle_camera));
+```
+
+## Read the head and the controllers
+
+An open display adds the `Headset`, `LeftHand`, and `RightHand` device classes.
+Bind actions to their triggers as you bind keys or gamepad buttons. Create the
+actions a tick after you create the display, because the device classes exist
+only once it's open:
+
+```rust
+let head = app.world().create(Action::new("Head", &[ActionBindingDescription::new("Headset.Orientation")], Types::Quaternion)).handle();
+let left_hand = app.world().create(Action::new("LeftHand", &[ActionBindingDescription::new("LeftHand.Position")], Types::Vector3)).handle();
+let grab = app.world().create(Action::new("Grab", &[ActionBindingDescription::new("RightHand.Trigger")], Types::Float)).handle();
+let walk = app.world().create(Action::new(
+    "Walk",
+    &[
+        ActionBindingDescription::new("LeftHand.Trackpad"),
+        ActionBindingDescription::new("RightHand.Trackpad"),
+        ActionBindingDescription::new("LeftHand.Thumbstick"),
+    ],
+    Types::Circle,
+)).handle();
+```
+
+Read them with a listener, as in [Respond to input](/docs/use/input#read-actions).
+Extract a pose's orientation as a `Quaternion` and its position as an `Axis3`:
+
+```rust
+while let Some(event) = actions.read() {
+    if event.handle() == head {
+        head_orientation = Extract::<Quaternion>::extract(&event.value());
+    } else if event.handle() == left_hand {
+        let Axis3 { x, y, z } = Extract::<Axis3>::extract(&event.value());
+        left_hand_position = Vector::new(x, y, z);
+    }
+}
+```
+
+Poses are in the play area, not in the world. To place an object in a hand, add
+the rig's position to the hand's position. The
+[devices table](/docs/reference/xr#devices) lists every trigger and the
+controllers that have it.
+
+The display records input only while the runtime gives your application focus.
+When the runtime takes it, such as to show its own menu, every action in
+progress is cancelled.
+
+## Vibrate a controller
+
+Send a `SetDeviceOutput` to a hand's device to make its controller vibrate,
+such as when the player's hand touches something. Each hand is the one device
+of its class:
+
+```rust
+let right_hand = app.input().devices_by_class_name("RightHand").and_then(|mut devices| devices.next());
+
+let outputs = app.messages().channel::<SetDeviceOutput>();
+if let Some(right_hand) = right_hand {
+    outputs.send(SetDeviceOutput::new(right_hand, "RightHand.Vibration", 0.6));
+}
+```
+
+The controller keeps vibrating at that strength, from 0 to 1, until you set it
+again. Send 0 to stop it:
+
+```rust
+outputs.send(SetDeviceOutput::new(right_hand, "RightHand.Vibration", 0.0));
+```
+
+A controller stops while the runtime has focus and resumes when your
+application gets it back. The [outputs table](/docs/reference/xr#outputs) lists
+the rules.
+
+## Mirror the headset in a window
+
+To show bystanders what the player sees, open a window with a camera of its
+own, and move that camera to the head every tick. The window presents as fast
+as it can and never waits for the desktop's display, so it can't slow the
+headset:
+
+```rust
+let mirror: Handle = app.world().create(Camera::new()).with(Transform::default()).handle();
+let mut window = Window::new("mirror", Extent::rectangle(960, 540));
+window.attach(mirror);
+app.window_factory().create(window);
+
+// Each tick, after reading the head's actions:
+transforms.send(TransformationUpdate::new(
+    mirror,
+    Transform::new(rig_position + head_position, Scale::new(1.0, 1.0, 1.0), head_orientation),
+));
+```
+
+The mirror renders the world a third time, so it costs about as much as one
+eye.
+
+## Close the display
+
+To stop showing the world on the headset, send a `DeleteMessage` with the
+display's handle on the application's message scope:
+
+```rust
+app.messages().channel().send(DeleteMessage::new(display));
+```
+
+The [XR reference](/docs/reference/xr) lists every rule, including the
+projection, the frame timing, and the events.
+
+## Rust API
+
+- [`XrDisplay`](/docs/api/latest/byte_engine/rendering/targets/xr_display/XrDisplay)
+- [`SetXrCamera`](/docs/api/latest/byte_engine/rendering/targets/xr_display/SetXrCamera)
+- [`GraphicsApplication::xr_display_factory`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.xr_display_factory)
+- [`Camera`](/docs/api/latest/byte_engine/rendering/targets/camera/Camera)
+- [`Action`](/docs/api/latest/byte_engine/input)
+- [`SetDeviceOutput`](/docs/api/latest/byte_engine/input/SetDeviceOutput)

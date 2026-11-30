@@ -7,33 +7,32 @@
 
 use std::sync::Arc;
 
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use smallvec::SmallVec;
 use utils::hash::HashMap;
 use utils::{AvailabilityHandle, StableVec, StableVecHandle};
 
-use super::displacement::DisplacementDispatch;
+use super::geometry::displacement::DisplacementDispatch;
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
 	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, SHADOW_CASCADE_COUNT,
-	SHADOW_VIEW_COUNT,
+	VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
-use super::lod::MeshLods;
-use super::render_pass::VisibilityRenderPass;
-use super::renderables::Renderables;
-use super::residency::ResidencySlot;
-use super::shader_data::{
+use super::geometry::lod::MeshLods;
+use super::geometry::renderables::Renderables;
+use super::geometry::residency::ResidencySlot;
+use super::layout::shader_data::{
 	IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE, ShaderFrame, ShaderMesh,
 	ShaderViewData,
 };
-use super::shadow_selection::{LightShadow, sun_cascade_view};
-use super::skinning::SkinningDispatch;
-use crate::core::factory::Handle;
-use crate::gameplay::transform::Transform;
-use crate::rendering::lights::Lights;
-use crate::rendering::renderable::mesh::MeshKey;
-use crate::space::{Orientable as _, Positionable as _};
+use super::shadows::shadow_selection::{LightShadow, sun_cascade_view};
+use super::geometry::skinning::SkinningDispatch;
+use crate::core::handle::Handle;
+use crate::rendering::lighting::lights::Lights;
+use crate::rendering::scene::renderable::mesh::MeshKey;
+use crate::simulation::space::transform::Transform;
+use crate::simulation::space::{Orientable as _, Positionable as _};
 
 /// The `Instance` struct identifies one dense shader mesh a raster phase lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,11 +203,6 @@ impl InstanceCapacity {
 	}
 }
 
-pub struct SinkState {
-	pub(crate) id: usize,
-	pub(crate) render_pass: VisibilityRenderPass,
-}
-
 /// The `VisibilityScene` struct owns everything the renderer retains between frames for one visibility world.
 pub struct VisibilityScene {
 	pub(crate) render_entities: StableVec<RenderEntity>,
@@ -219,18 +213,17 @@ pub struct VisibilityScene {
 	pub(crate) lights: StableVec<(Handle, Lights, Transform)>,
 	/// Light slots grouped by light handle.
 	pub(crate) light_handles: HashMap<Handle, SmallVec<[StableVecHandle; 1]>>,
-	/// The layout of [`Self::descriptor_set`], reflected from [`super::set_layouts::SCENE`].
+	/// The layout of [`Self::descriptor_set`], reflected from [`super::layout::set_layouts::SCENE`].
 	pub(crate) layout: crate::rendering::SetLayout,
 	/// The scene descriptor set every visibility pass binds.
 	pub(crate) descriptor_set: ghi::DescriptorSetHandle,
-	pub(crate) views_buffer: ghi::BufferHandle<[ShaderViewData; SHADOW_VIEW_COUNT]>,
+	pub(crate) views_buffer: ghi::BufferHandle<[ShaderViewData; VIEW_COUNT]>,
 	/// The frame record every pass shares, such as the time materials read.
 	pub(crate) frame_buffer: ghi::BufferHandle<ShaderFrame>,
 	/// One record per instance the frame draws, [`InstanceCapacity::instances`] long.
 	pub(crate) meshes_buffer: ghi::BufferHandle<[ShaderMesh]>,
 	pub(crate) lighting_data: ghi::BufferHandle<LightingData>,
 	pub(crate) render_info: RenderInfo,
-	pub(crate) sink_states: Vec<SinkState>,
 }
 
 impl VisibilityScene {
@@ -254,9 +247,8 @@ impl VisibilityScene {
 		let model: ghi::pod::Mat4x3f = transform.get_matrix().into();
 		for &slot in self.renderables.primitives(handle) {
 			if let Some(entity) = self.render_entities.get_mut(slot)
-				&& entity.shader_mesh.model != model
+				&& entity.shader_mesh.place(model)
 			{
-				entity.shader_mesh.model = model;
 				moved(slot.index());
 			}
 		}
@@ -338,9 +330,7 @@ impl VisibilityScene {
 		// Rewrite the header and every current light, so a recycled frame sequence cannot retain a stale count or
 		// light. Entries past the count are never read, so they are left as they are. Shadows and IES profiles stay
 		// keyed by scene light index; only the table reorders the lights, suns first.
-		lighting_data.exposure = exposure;
-		lighting_data.environment_intensity = environment_intensity;
-		lighting_data.write_lights(|| {
+		lighting_data.write(exposure, environment_intensity, || {
 			self.lights
 				.iter()
 				.enumerate()
@@ -397,12 +387,12 @@ pub(crate) fn light_data(
 				shadow_views,
 				shadow_layer,
 				virtual_shadow: u32::from(shadow == LightShadow::Virtual),
-				angular_radius_tangent: light.angular_radius.value().tan(),
+				angular_radius_tangent: light.angular_radius_tangent(),
 				blinds: light.blinds,
 				..LightData::default()
 			};
 		}
-		Lights::Cone(light) => (&light.emission, [light.inner_angle.cos(), light.outer_angle.cos()], 1),
+		Lights::Cone(light) => (light.emission(), light.cone_cosines(), 1),
 		Lights::Point(light) => (&light.emission, [0.0; 2], 0),
 	};
 	let color = emission.color;
@@ -468,7 +458,7 @@ mod tests {
 	use maths_rs::Vec3f;
 
 	use super::*;
-	use crate::rendering::lights::{DirectionalLight, LightColor, PhotometricIntensity, PointLight};
+	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, PhotometricIntensity, PointLight};
 
 	#[test]
 	fn ies_light_data_rotates_the_c0_tangent_with_the_retained_transform() {

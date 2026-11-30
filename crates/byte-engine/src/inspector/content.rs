@@ -16,18 +16,19 @@ use std::sync::Arc;
 
 use resource_management::{
 	ResourceManager,
-	asset::{ImageSetting, ResolvedImageSettings, handler::implementations::level::bake_level},
+	asset::{ImageSetting, ResolvedImageSettings, handler::implementations::models::level::bake_level},
 	resource::storage_backend::Query,
-	resources::mesh::Mesh,
+	resources::geometry::mesh::Mesh,
 };
 
 use super::DefaultInspector;
 use crate::{
-	core::{EntityHandle, factory::Handle, message_bus::MessageScope},
+	core::{EntityHandle, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{
-		Spawner, Transform,
+		Spawner,
 		level::{Loaded, Placement},
 	},
+	simulation::space::Transform,
 };
 
 /// The `Spawned` struct is a level [`DefaultInspector::spawn_level_in`] spawned, kept so a tool can trace the
@@ -286,16 +287,16 @@ fn folders_of(ids: &[String]) -> Vec<String> {
 mod tests {
 	use super::*;
 	use crate::configuration::Configuration;
-	use crate::core::message_bus::MessageBus;
-	use crate::metrics::Metrics;
+	use crate::core::messaging::message_bus::MessageBus;
+	use crate::core::metrics::Metrics;
 
 	/// An inspector over a fresh world, and the world.
-	fn inspector() -> (DefaultInspector, crate::core::message_bus::MessageScope) {
+	fn inspector() -> (DefaultInspector, crate::core::messaging::message_bus::MessageScope) {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("content-test-world");
 		let inspector = DefaultInspector::new(
-			crate::core::channel::DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),

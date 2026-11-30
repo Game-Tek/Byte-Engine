@@ -1,6 +1,7 @@
 mod byte_windows;
 mod push_constant_layout;
 mod reflection;
+mod storage_layout;
 
 #[cfg(test)]
 use std::collections::HashSet;
@@ -8,7 +9,7 @@ use std::collections::HashSet;
 pub(crate) use byte_windows::{ByteWindow, byte_windows};
 pub use reflection::{BindingKind, BindingUsage, ProgramEvaluation, RayPayload, SetUsage, TextureView};
 pub use reflection::{FNV1A_OFFSET_BASIS, fnv1a};
-pub(crate) use reflection::{collect_bindings, collect_set_nodes};
+pub(crate) use reflection::{collect_bindings, collect_set_nodes, hlsl_narrow_element};
 
 /// Reflects the descriptor set the layer `layer` declares, such as `::byte_engine::layouts::scene::Scene`, without a
 /// shader that takes it.
@@ -17,7 +18,7 @@ pub(crate) use reflection::{collect_bindings, collect_set_nodes};
 /// or `None` when it doesn't exist. The set has every binding marked as used.
 ///
 /// A renderer uses it to build a descriptor set it shares with its shaders from the same source the shaders are baked
-/// from. Next, persist the set with [`crate::resources::material::SetInterface::new`]; its identity equals the
+/// from. Next, persist the set with [`crate::resources::shading::material::SetInterface::new`]; its identity equals the
 /// identity of the set every shader that takes the layer was baked with.
 pub fn reflect_layer(layer: &str, read: impl Fn(&str) -> Option<String>) -> Result<SetUsage, String> {
 	// Reflecting a layer is a one-off link while a renderer builds its layouts, so this link owns its built-ins.
@@ -47,9 +48,10 @@ pub fn reflect_layer(layer: &str, read: impl Fn(&str) -> Option<String>) -> Resu
 }
 
 #[cfg(test)]
-use reflection::{
-	StorageLayout, StorageLayoutTarget, checked_align_up, primitive_storage_layout, reflected_array_buffer_stride_for_target,
-	reflected_storage_buffer_stride_for_target, reflected_storage_type_layout,
+use reflection::{reflected_array_buffer_stride_for_target, reflected_storage_buffer_stride_for_target};
+#[cfg(test)]
+use storage_layout::{
+	StorageLayout, StorageLayoutTarget, checked_align_up, primitive_storage_layout, reflected_storage_type_layout,
 };
 
 #[cfg(test)]

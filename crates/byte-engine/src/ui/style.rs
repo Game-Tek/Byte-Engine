@@ -464,6 +464,11 @@ impl ConcreteLayer {
 	}
 }
 
+/// Returns the first feather set among `layers`, which feathers the edges of the whole element.
+pub(crate) fn first_layer_feather(layers: &[ConcreteLayer]) -> Option<EdgeFeather> {
+	layers.iter().map(|layer| layer.feather).find(|feather| !feather.is_none())
+}
+
 impl Default for ConcreteLayer {
 	fn default() -> Self {
 		Self::new()

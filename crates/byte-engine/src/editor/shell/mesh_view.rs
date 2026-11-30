@@ -3,9 +3,9 @@
 //! counts.
 //!
 //! The layers are declared each time a mesh opens and when the window resizes, to fill it again, and removed when it
-//! closes, by Escape or by closing the window. See [`crate::editor::preview`].
+//! closes, by Escape or by closing the window. See [`crate::editor::views::preview`].
 
-use resource_management::resources::mesh::{Mesh, Primitive};
+use resource_management::resources::geometry::mesh::{Mesh, Primitive};
 use resource_management::types::{IndexStreamTypes, Stream, Streams};
 
 use super::VALUE_FONT;
@@ -14,9 +14,9 @@ use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
 use super::{CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, Shell, TEXT, block, hairline, hex, solid, top_highlight};
 use crate::ui::flow;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
+use crate::ui::{ContainerContext, Context, ElementContext};
 
 /// The height of one line of a primitive's card: its title, or two of its counts.
 const CARD_LINE: f32 = 16.0;
@@ -85,7 +85,7 @@ fn short_name(id: &str) -> &str {
 
 /// The mesh's totals, as labels and values: its size's sides, the box that holds it, then its counts summed over its
 /// primitives at full detail.
-fn summary(mesh: &crate::editor::layers::Mesh) -> [(&'static str, String); 10] {
+fn summary(mesh: &crate::editor::views::layers::Mesh) -> [(&'static str, String); 10] {
 	let half = mesh.bounds.half_extents();
 	let resource = &mesh.resource;
 	let vertices = resource.primitives().map(|primitive| primitive.vertex_count as usize).sum();
@@ -329,7 +329,7 @@ async fn material_name(ctx: &mut EvaluationContext<Shell>, id: &str, width: f32)
 	loop {
 		row.on(Events::Actuated).await;
 		ctx.with(|shell: &mut Shell| {
-			if shell.held.contains(crate::editor::bindings::Key::Alt) {
+			if shell.held.contains(crate::editor::interaction::bindings::Key::Alt) {
 				shell.copy = Some(id.to_owned());
 			}
 		})

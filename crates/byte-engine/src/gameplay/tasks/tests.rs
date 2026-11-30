@@ -10,7 +10,7 @@ use std::sync::{
 use utils::r#async::{FutureExt as _, select_biased};
 
 use super::*;
-use crate::core::channel::{Channel as _, DefaultChannel};
+use crate::core::messaging::channel::Channel as _;
 
 /// What the test tasks write into while they are polled.
 #[derive(Default)]
@@ -75,7 +75,7 @@ fn and_finishes_each_activity_before_the_next_borrows_shared_state() {
 #[test]
 fn and_checks_events_without_stalling_or_repeating_a_consumed_event() {
 	let (_world, mut runtime) = runtime();
-	let events = DefaultChannel::<()>::new();
+	let events = crate::core::standalone::channel::<()>();
 	let mut shooting = events.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		for _ in 0..3 {
@@ -186,7 +186,7 @@ fn always_runs_after_a_suspended_branch_finishes_and_preserves_raw_select_syntax
 #[test]
 fn perform_handles_repeated_updates_and_prioritizes_the_first_ready_wait() {
 	let (_world, mut runtime) = runtime();
-	let stop = DefaultChannel::<()>::new();
+	let stop = crate::core::standalone::channel::<()>();
 	let mut stopped = stop.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		crate::gameplay::tasks::perform! {
@@ -228,7 +228,7 @@ fn perform_checks_ready_events_in_written_order() {
 #[test]
 fn perform_finishes_selected_actions_before_handling_another_event() {
 	let (_world, mut runtime) = runtime();
-	let stop = DefaultChannel::<()>::new();
+	let stop = crate::core::standalone::channel::<()>();
 	let mut stopped = stop.listener();
 	let dropped = Arc::new(AtomicBool::new(false));
 	let observed = Arc::clone(&dropped);
@@ -258,7 +258,7 @@ fn perform_finishes_selected_actions_before_handling_another_event() {
 #[test]
 fn a_nested_performance_replaces_outer_updates_until_it_ends() {
 	let (_world, mut runtime) = runtime();
-	let events = DefaultChannel::<()>::new();
+	let events = crate::core::standalone::channel::<()>();
 	let mut changed = events.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		crate::gameplay::tasks::perform! {
@@ -335,7 +335,7 @@ fn perform_repeats_in_branch_order_and_returns_a_break_value() {
 #[test]
 fn a_tick_wait_dropped_mid_poll_hands_its_ticks_to_the_next_one() {
 	let (_world, mut runtime) = runtime();
-	let switch = DefaultChannel::<()>::new();
+	let switch = crate::core::standalone::channel::<()>();
 	let mut switched = switch.listener();
 	runtime.spawn(|tasks| async move {
 		// The first loop's tick wait is dropped when the message wins; the second loop's resolves in the same poll.
@@ -358,7 +358,7 @@ fn a_tick_wait_dropped_mid_poll_hands_its_ticks_to_the_next_one() {
 #[test]
 fn a_task_selecting_over_messages_and_ticks_counts_every_tick() {
 	let (_world, mut runtime) = runtime();
-	let channel = DefaultChannel::<u32>::new();
+	let channel = crate::core::standalone::channel::<u32>();
 	let mut messages = channel.listener();
 	runtime.spawn(|tasks| async move {
 		loop {
@@ -403,7 +403,7 @@ fn sleep_waits_for_simulation_time() {
 #[test]
 fn a_task_awaiting_a_listener_reads_every_message_sent_on_its_channel() {
 	let (_world, mut runtime) = runtime();
-	let channel = DefaultChannel::<u32>::new();
+	let channel = crate::core::standalone::channel::<u32>();
 	let mut messages = channel.listener();
 	// Sent before the task first awaits; the listener keeps it.
 	channel.send(1);
@@ -426,8 +426,8 @@ fn a_task_awaiting_a_listener_reads_every_message_sent_on_its_channel() {
 #[test]
 fn a_listener_dropped_from_a_select_keeps_its_messages() {
 	let (_world, mut runtime) = runtime();
-	let first = DefaultChannel::<u32>::new();
-	let second = DefaultChannel::<u32>::new();
+	let first = crate::core::standalone::channel::<u32>();
+	let second = crate::core::standalone::channel::<u32>();
 	let mut firsts = first.listener();
 	let mut seconds = second.listener();
 	runtime.spawn(|tasks| async move {
@@ -452,7 +452,7 @@ fn a_listener_dropped_from_a_select_keeps_its_messages() {
 #[test]
 fn a_message_or_a_foreign_future_completed_on_another_thread_wakes_the_awaiting_task() {
 	let (_world, mut runtime) = runtime();
-	let channel = DefaultChannel::<u32>::new();
+	let channel = crate::core::standalone::channel::<u32>();
 	let mut messages = channel.listener();
 	let (sender, receiver) = utils::r#async::oneshot::channel::<u32>();
 	runtime.spawn(|tasks| async move {
@@ -601,7 +601,7 @@ fn an_interval_fires_once_per_advance_that_passes_a_deadline() {
 #[test]
 fn an_interval_wait_that_loses_a_select_keeps_its_deadline() {
 	let (_world, mut runtime) = runtime();
-	let messages = DefaultChannel::<()>::new();
+	let messages = crate::core::standalone::channel::<()>();
 	let mut received = messages.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		let mut interval = tasks.every(MediaTime::from_millis(100)).await;

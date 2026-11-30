@@ -10,14 +10,15 @@
 )]
 
 use byte_engine::{
-	core::{Creator, message_bus::MessageScope},
-	gameplay::{Loaded, Placement, Spawner, Transform},
+	core::{Creator, messaging::message_bus::MessageScope},
+	gameplay::{Loaded, Placement, Spawner},
 	math::{Point, Vector},
-	physics::{Body, BodyTypes, LocalSpace, Shapes},
+	simulation::physics::{Body, BodyTypes, LocalSpace, Shapes},
 	rendering::RenderableMesh,
+	simulation::space::Transform,
 };
 use divan::{Bencher, counter::ItemsCount};
-use resource_management::asset::handler::implementations::level::bake_level;
+use resource_management::asset::handler::implementations::models::level::bake_level;
 
 /// Entities in the benchmark level, each a prop with four components.
 const PROPS: usize = 65_536;

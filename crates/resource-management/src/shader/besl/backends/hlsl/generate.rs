@@ -695,7 +695,7 @@ impl<'p> Generator<'p> {
 			Stages::ClosestHit => ("callable", "// Requires: Ray tracing tier 1.1\n"),
 			Stages::Tile { .. } => {
 				unreachable!(
-					"A tile shader reaches HLSL already rewritten into a compute shader by `backends::tile::lower_for`."
+					"A tile shader reaches HLSL already rewritten into a compute shader by `PlatformShaderLanguage::lower_stage`."
 				)
 			}
 		};

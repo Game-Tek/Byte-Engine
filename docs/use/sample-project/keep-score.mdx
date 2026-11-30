@@ -19,7 +19,7 @@ turn the camera. Your game listens to that channel.
    it reads:
 
    ```rust title="src/main.rs"
-   	core::{Creator as _, channel::Channel as _, factory::Handle, listener::Listener as _, message::DeleteMessage},
+   	core::{Creator as _, messaging::channel::Channel as _, factory::Handle, messaging::listener::Listener as _, messaging::message::DeleteMessage},
    ```
 
 2. After the line that creates the `fire` listener, create a listener for
@@ -118,8 +118,8 @@ Right after the code you just added, still before the
 					target.x -= 2.0 * half_width * row.speed.signum();
 					target.down = false;
 					let (carriage, disk) = target_poses(row, target.x);
-					TransformationUpdate::apply(&world.channel(), target.carriage, carriage);
-					TransformationUpdate::apply(&world.channel(), target.disk, disk);
+					world.channel().send(TransformationUpdate::new(target.carriage, carriage));
+					world.channel().send(TransformationUpdate::new(target.disk, disk));
 				}
 			}
 ```
@@ -178,15 +178,15 @@ use byte_engine::{
 		graphics::{self, GraphicsApplication},
 		parameters::Parameters as _,
 	},
-	constants::{forward, right, up},
-	core::{Creator as _, channel::Channel as _, factory::Handle, listener::Listener as _, message::DeleteMessage},
-	gameplay::transform::{Transform, TransformationUpdate},
+	configuration::constants::{forward, right, up},
+	core::{Creator as _, messaging::channel::Channel as _, factory::Handle, messaging::listener::Listener as _, messaging::message::DeleteMessage},
+	simulation::space::transform::{Transform, TransformationUpdate},
 	input::{Action, ActionBindingDescription, ActionEvent, Axis3, Extract, Function, Types, ValueMapping},
 	math::{Degrees, Orientation, Point, Radians, Scale, UnitVector, Vector, orientation_from_direction},
-	physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
+	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, FogLayer, LightColor, PhotometricIntensity, PointLight,
-		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window,
+		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window,
 	},
 	utils::Extent,
 };
@@ -250,14 +250,14 @@ struct Target {
 fn main() {
 	let mut app = GraphicsApplication::new("gallery", &[]);
 
-	graphics::setup_default_resource_and_asset_management(&mut app, graphics::configure_default_baking);
-	graphics::setup_default_input(&mut app);
-	graphics::setup_pbr_visibility_shading_render_pipeline(&mut app, SceneId::WORLD);
+	app.setup_default_resource_and_asset_management(graphics::configure_default_baking);
+	app.setup_default_input();
+	app.setup_pbr_visibility_shading_render_pipeline(SceneId::WORLD);
 	// A thin haze lets the bulbs' light glow through the air.
-	graphics::setup_exponential_height_fog_render_pass(&mut app);
-	graphics::setup_bloom_render_pass(&mut app, Default::default());
-	graphics::setup_agx_tonemap_render_pass(&mut app);
-	graphics::defaults::launch_deferred_tasks_thread(&mut app);
+	app.setup_exponential_height_fog_render_pass();
+	app.setup_bloom_render_pass(Default::default());
+	app.setup_agx_tonemap_render_pass();
+	app.launch_deferred_tasks_thread();
 
 	// Physics only sees bodies created after it, so it comes before the scene.
 	let mut physics = Physics::new(app.world(), app.parameters().scope("physics"));
@@ -366,8 +366,8 @@ fn main() {
 					target.x -= 2.0 * half_width * row.speed.signum();
 					target.down = false;
 					let (carriage, disk) = target_poses(row, target.x);
-					TransformationUpdate::apply(&world.channel(), target.carriage, carriage);
-					TransformationUpdate::apply(&world.channel(), target.disk, disk);
+					world.channel().send(TransformationUpdate::new(target.carriage, carriage));
+					world.channel().send(TransformationUpdate::new(target.disk, disk));
 				}
 			}
 
@@ -585,6 +585,6 @@ Make the game your own. Here are some ideas, and where to learn what you need:
 
 ## Rust API
 
-- [`TransformationUpdate`](/docs/api/latest/byte_engine/gameplay/transform/TransformationUpdate)
-- [`DynabitWorld::apply_impulse`](/docs/api/latest/byte_engine/physics/dynabit/world/World#method.apply_impulse), which you call through `Physics`
-- [`Physics::step`](/docs/api/latest/byte_engine/physics/Physics#method.step)
+- [`TransformationUpdate`](/docs/api/latest/byte_engine/simulation/space/transform/TransformationUpdate)
+- [`DynabitWorld::apply_impulse`](/docs/api/latest/byte_engine/simulation/physics/dynabit/world/World#method.apply_impulse), which you call through `Physics`
+- [`Physics::step`](/docs/api/latest/byte_engine/simulation/physics/Physics#method.step)

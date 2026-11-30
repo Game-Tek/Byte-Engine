@@ -1,21 +1,22 @@
 //! Reusable construction for BESL compute render passes that bind their resources by name.
 
-use ghi::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
 use utils::Extent;
 
-use super::{Adoption, RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use super::{RenderPassReturn, allocate_render_command};
 use crate::rendering::Sink;
+use crate::rendering::scene::adoption::Adoption;
 #[cfg(test)]
-use crate::rendering::common_shader_generator::common_shader_module;
-pub use crate::rendering::set_layout::Resource;
-use crate::rendering::set_layout::{PipelineSets, create_sets};
+use crate::rendering::shaders::common_shader_generator::common_shader_module;
+pub use crate::rendering::shaders::set_layout::Resource;
+use crate::rendering::shaders::set_layout::{PipelineSets, create_sets};
 
 /// Links one canonical BESL asset and returns its program for semantic tests.
 ///
 /// The program owns every function, so keep it alive while compiling or running its `main`.
 #[cfg(test)]
 pub fn compile_test_program<'b>(builtins: &'b besl::Builtins, source: &str) -> besl::Program<'b> {
-	let mut root = crate::rendering::shader_vm_test::with_engine_modules(source);
+	let mut root = crate::rendering::shaders::shader_vm_test::with_engine_modules(source);
 	root.add(common_shader_module().to_vec());
 	let program = besl::lex(builtins, root).expect(
 		"Failed to link a canonical render-pass BESL asset. The most likely cause is an unresolved shared helper or descriptor declaration.",
@@ -37,8 +38,8 @@ pub struct Pipeline {
 impl Pipeline {
 	/// Requests the baked pipeline `pipeline_id`, whose commands record under `label`, and defers descriptor adoption
 	/// until compilation is published.
-	pub fn compile(render_pass_builder: &mut RenderPassBuilder<'_>, label: &'static str, pipeline_id: &str) -> Self {
-		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
+	pub fn compile(pipeline_manager: &crate::rendering::PipelineManagerClient, label: &'static str, pipeline_id: &str) -> Self {
+		let pipeline_manager = pipeline_manager.clone();
 		let reference = pipeline_manager.request_pipeline(pipeline_id);
 
 		Self {

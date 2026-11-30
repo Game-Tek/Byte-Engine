@@ -457,7 +457,7 @@ impl<'a> BakeContext<'a> {
 	/// itself.
 	fn dependency_origin(&self) -> crate::asset::manager::BakeOrigin<'a> {
 		crate::asset::manager::BakeOrigin::Dependency {
-			memory: self.allocator.lease().cloned(),
+			memory: self.allocator.shared_lease(),
 			ancestors: self.ancestors.to_vec(),
 		}
 	}
@@ -576,7 +576,7 @@ impl<'a> BakeContext<'a> {
 	///
 	/// Use it only for content-addressed IDs, where the ID changes whenever anything that affects the content
 	/// changes. Generated material shaders use it with
-	/// [`PreparedBeslShader::cache_key`](crate::asset::handler::implementations::besl::PreparedBeslShader::cache_key).
+	/// [`PreparedBeslShader::cache_key`](crate::shader::program::PreparedBeslShader::cache_key).
 	/// A forced rebuild only reuses what it stored itself, so it regenerates everything once.
 	pub(crate) async fn reusable_resource(&self, id: ResourceId<'_>) -> Option<SerializableResource> {
 		if self.forced && !self.asset_manager.stored_in_process(id.as_ref()) {
@@ -792,7 +792,7 @@ impl<'a> BakeContext<'a> {
 
 	/// Returns the image processor shared by every handler that produces images.
 	///
-	/// Decode pixels into an [`ImageSource`](crate::processors::image::ImageSource), then call
+	/// Decode pixels into an [`ImageSource`](crate::processing::processors::image::ImageSource), then call
 	/// [`ImageProcessor::process_in`] instead of building an image resource by hand, so every source format gets the
 	/// same mips, compression, and packing.
 	pub fn image_processor(&self) -> &'a ImageProcessor {
@@ -867,6 +867,11 @@ impl<'a> BakeContext<'a> {
 		}
 	}
 
+	/// Links `program` against the manager's BESL built-ins without lowering it, for bakes that run it in the VM.
+	pub(crate) fn lex(&self, program: besl::parser::Node<'_>) -> Result<besl::Program<'a>, besl::CompilationError> {
+		besl::lex(&self.asset_manager.besl_builtins, program)
+	}
+
 	/// Links and lowers `program` without compiling it, for shaders whose resource ID hashes their lowered source.
 	///
 	/// While an interceptor is installed, the result keeps the program's BESL source, which [`Self::compile_prepared`]
@@ -880,7 +885,7 @@ impl<'a> BakeContext<'a> {
 		self.setting(SHADER_CODE_SETTING);
 		let source = self.asset_manager.interceptor.is_some().then(|| besl::write(&program));
 		let mut prepared = prepare_besl_shader(&self.asset_manager.besl_builtins, program, settings)?;
-		prepared.source = source;
+		prepared.keep_source(source);
 		Ok(prepared)
 	}
 
@@ -902,7 +907,7 @@ impl<'a> BakeContext<'a> {
 		id: &str,
 		mut shader: PreparedBeslShader,
 	) -> Result<(Shader, Box<[u8]>), String> {
-		if let Some(source) = shader.source.take() {
+		if let Some(source) = shader.take_source() {
 			self.intercept(format_args!("{id}.besl"), || source.into_bytes());
 		}
 		let language = PlatformShaderLanguage::current_platform();
@@ -1068,13 +1073,13 @@ use crate::asset::{
 };
 use crate::{
 	Model, ProcessedAsset, Reference, ReferenceModel, SerializableResource, StoredModel, asset,
-	asset::handler::implementations::{
-		ProgramGenerator, ProgramTransform,
-		besl::{PreparedBeslShader, prepare_besl_shader},
-	},
 	r#async::BoxedFuture,
-	processors::image::ImageProcessor,
+	processing::processors::image::ImageProcessor,
 	resource,
-	resources::material::Shader,
-	shader::{besl::backends::platform::PlatformShaderLanguage, generator::ShaderGenerationSettings},
+	resources::shading::material::Shader,
+	shader::{
+		besl::backends::platform::PlatformShaderLanguage,
+		generator::ShaderGenerationSettings,
+		program::{PreparedBeslShader, ProgramGenerator, ProgramTransform, prepare_besl_shader},
+	},
 };

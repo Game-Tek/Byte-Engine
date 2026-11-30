@@ -4,9 +4,9 @@
 
 use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, Place, Texture, Value};
 
-use super::super::virtual_shadows::{VIRTUAL_SHADOW_LEVELS, VIRTUAL_SHADOW_ORIGIN_BIAS, VIRTUAL_SHADOW_PAGES};
+use super::super::shadows::virtual_shadows::{VIRTUAL_SHADOW_LEVELS, VIRTUAL_SHADOW_ORIGIN_BIAS, VIRTUAL_SHADOW_PAGES};
 use super::{asset_program, read_u32, run_workgroup};
-use crate::rendering::shader_vm_test::{asset_source, compile, empty_image};
+use crate::rendering::shaders::shader_vm_test::{asset_source, compile, empty_image};
 
 const PAGES: u32 = VIRTUAL_SHADOW_PAGES;
 const LEVEL_SLOTS: u32 = PAGES * PAGES;

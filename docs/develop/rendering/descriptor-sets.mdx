@@ -34,7 +34,7 @@ cheap command:
 | DX12 | A range of the shader-visible resource heap and a range of the sampler heap | Two base indices in the root constants |
 
 All three cap a shader at 15 sets, `besl::MAX_DESCRIPTOR_SETS` and
-`ghi::shader::MAX_DESCRIPTOR_SETS`. Metal is the tightest: its 31 buffer
+`ghi::resources::shader::MAX_DESCRIPTOR_SETS`. Metal is the tightest: its 31 buffer
 indices leave 15 after the 16 that vertex buffers and push constants use.
 
 ## How Metal binds a set

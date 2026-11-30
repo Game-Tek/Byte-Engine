@@ -24,7 +24,7 @@ Choose a color, choose an intensity, and create the light. Then create it on the
 
 ```rust
 use byte_engine::{
-    core::{Creator as _, message_bus::MessageScope},
+    core::{Creator as _, messaging::message_bus::MessageScope},
     math::Vector3,
     rendering::{DirectionalLight, LightColor, PhotometricIntensity},
 };
@@ -572,7 +572,7 @@ through the mist. Then create a fog, in any tick:
 ```rust
 use byte_engine::rendering::{ExponentialHeightFog, FogLayer};
 
-byte_engine::application::graphics::setup_exponential_height_fog_render_pass(&mut app);
+app.setup_exponential_height_fog_render_pass();
 
 // Rain mist that hides about 40 % of a surface 10 m away. The newest fog is the one shown.
 app.world().factory::<ExponentialHeightFog>().create(
@@ -651,7 +651,7 @@ clear. Use `with_max_opacity` to keep a trace of distant surfaces visible throug
 - [`Camera`](/docs/api/latest/byte_engine/rendering)
 - [`Environment`](/docs/api/latest/byte_engine/rendering)
 - [`Lightmap`](/docs/api/latest/byte_engine/rendering)
-- [`LightmapAssetHandler`](/docs/api/latest/byte_engine/rendering/lightmaps)
+- [`LightmapAssetHandler`](/docs/api/latest/byte_engine/gameplay/level/lightmap/LightmapAssetHandler)
 - [`ExponentialHeightFog`](/docs/api/latest/byte_engine/rendering)
 - [`FogLayer`](/docs/api/latest/byte_engine/rendering)
 - [`LightColor`](/docs/api/latest/byte_engine/rendering)

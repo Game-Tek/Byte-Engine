@@ -3,17 +3,20 @@
 //! Use [`crate::parse`] as the entry point. The parser records cross-references by name.
 //! The [`crate::lexer`] module resolves those names later.
 
-mod declarations;
 mod expressions;
 mod iterator;
+mod operators;
+mod tree;
 
-pub(crate) use declarations::parse;
-pub use declarations::{
-	BindingResource, ElseBranch, Expressions, MatchArm, MatchPattern, Node, Nodes, ParsingFailReasons, RecordField, RecordRole,
-	SignaturePart, TypeField, TypeName,
-};
 #[cfg(test)]
 use expressions::*;
+pub(crate) use expressions::{MODULES_DOCS_PATH, ROOT_MODULES, check_module_declarations, parse};
+pub(crate) use operators::UNARY_PRECEDENCE;
+pub use operators::{Operators, UnaryOperators};
+pub use tree::{
+	BindingResource, BufferMemoryClass, ElseBranch, Expressions, MatchArm, MatchPattern, Node, Nodes, ParsingFailReasons,
+	RecordField, RecordRole, SignaturePart, TypeField, TypeName,
+};
 #[cfg(test)]
 mod tests {
 	use super::*;

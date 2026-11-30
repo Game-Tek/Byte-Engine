@@ -11,33 +11,33 @@
 //! keeps the source event from reaching later sinks. That is how a UI takes a
 //! click before gameplay sees it.
 //!
-//! Typical headed applications call `setup_default_input`, let
+//! Typical headed applications call `GraphicsApplication::setup_default_input`, let
 //! `GraphicsApplication` record window and gamepad events, and declare
 //! [`Action`] values through
-//! [`GraphicsApplication::world`](crate::application::graphics::GraphicsApplication::world).
+//! `GraphicsApplication::world`.
 //! Applications that layer input own the collector and its sinks; translate
 //! window events with `process_default_window_input`. Use [`utils`] to
 //! register the standard mouse, keyboard, or gamepad classes.
 //!
 //! [`Value`] is the erased value passed through the runtime; typed action
-//! declarations use [`action::InputValue`] to constrain supported value types.
+//! declarations use [`mapping::trigger::InputValue`] to constrain supported value types.
 //!
 //! See [Respond to input](/docs/use/input) for the action and sink workflow,
 //! and [Input](/docs/reference/input) for the device, trigger, and action model.
 
 use super::utils::RGBA;
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 
 /// Declares an input identity: a 31-bit registration index behind [`HANDLE_TAG`], so no identity is zero.
 macro_rules! input_handle {
 	($(#[$meta:meta])* $name:ident) => {
 		$(#[$meta])*
 		#[repr(transparent)]
-		pub struct $name(pub(super) std::num::NonZeroU32);
+		pub struct $name(pub(crate) std::num::NonZeroU32);
 
 		impl $name {
 			/// Encodes a bounded registration index as a nonzero identity.
-			pub(super) fn from_index(index: u32) -> Self {
+			pub(crate) fn from_index(index: u32) -> Self {
 				assert!(
 					index < crate::input::HANDLE_TAG.get(),
 					"Input handle capacity exceeded. A local index exhausted its 31-bit space. Reuse existing input declarations."
@@ -45,7 +45,7 @@ macro_rules! input_handle {
 				Self(crate::input::HANDLE_TAG | index)
 			}
 
-			pub(super) const fn index(self) -> u32 {
+			pub(crate) const fn index(self) -> u32 {
 				self.0.get() ^ crate::input::HANDLE_TAG.get()
 			}
 		}
@@ -54,38 +54,28 @@ macro_rules! input_handle {
 	};
 }
 
-mod axis;
-mod bindings;
-mod collector;
-// Gamepads are read through the window system, which only headed builds have.
-#[cfg(feature = "headed")]
-pub(crate) mod gamepad;
-mod gesture;
+pub mod devices;
+pub mod mapping;
 mod queue;
 mod registry;
-mod resolve;
-mod sink;
 
-pub mod action;
-pub mod device;
-mod seat;
-pub mod trigger;
 pub mod utils;
 
-pub use action::Action;
-pub use action::ActionBindingDescription;
-pub use action::ActionHandle;
-pub use action::TriggerMode;
-pub use axis::{Axis2, Axis3};
-pub use bindings::{Binding, Bindings};
-pub use collector::{InputCollector, SinkHandle, SourceEvent};
-pub use device::{DeviceHandle, SetDeviceOutput};
+pub use mapping::action::Action;
+pub use mapping::action::ActionBindingDescription;
+pub use mapping::action::ActionHandle;
+pub use mapping::action::TriggerMode;
+pub use mapping::axis::{Axis2, Axis3, Circle, Sphere};
+pub use mapping::bindings::{Binding, Bindings};
+pub use devices::collector::{InputCollector, SourceEvent};
+pub use devices::device::{DeviceHandle, SetDeviceOutput};
 use math::Quaternion;
-pub use seat::SeatHandle;
-pub use sink::{Capture, InputSink, ResolvedAction};
-pub use trigger::{TriggerHandle, TriggerReference};
+pub use queue::SinkHandle;
+pub use devices::seat::SeatHandle;
+pub use devices::sink::{Capture, InputSink, ResolvedAction};
+pub use mapping::trigger::{TriggerHandle, TriggerReference};
 
-use self::action::InputValue;
+use mapping::trigger::InputValue;
 
 /// The [`Types`] enum identifies the value representation accepted by input
 /// triggers and actions.
@@ -108,6 +98,10 @@ pub enum Types {
 	Vector3,
 	/// A quaternion.
 	Quaternion,
+	/// A two-channel input value no longer than 1, such as a stick.
+	Circle,
+	/// A three-channel input value no longer than 1.
+	Sphere,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, facet::Facet)]
@@ -132,6 +126,10 @@ pub enum Value {
 	Vector3(Axis3),
 	/// A quaternion.
 	Quaternion(Quaternion),
+	/// A two-channel input value no longer than 1, such as a stick.
+	Circle(Circle),
+	/// A three-channel input value no longer than 1.
+	Sphere(Sphere),
 }
 
 /// The `SerializableValue` enum defines the reflected JSON boundary for input values.
@@ -147,6 +145,8 @@ enum SerializableValue {
 	Vector2([f32; 2]),
 	Vector3([f32; 3]),
 	Quaternion([f32; 4]),
+	Circle([f32; 2]),
+	Sphere([f32; 3]),
 }
 
 impl TryFrom<SerializableValue> for Value {
@@ -162,6 +162,8 @@ impl TryFrom<SerializableValue> for Value {
 			SerializableValue::Vector2([x, y]) => Self::Vector2(Axis2::new(x, y)),
 			SerializableValue::Vector3([x, y, z]) => Self::Vector3(Axis3::new(x, y, z)),
 			SerializableValue::Quaternion([x, y, z, w]) => Self::Quaternion(Quaternion::new(x, y, z, w)),
+			SerializableValue::Circle([x, y]) => Self::Circle(Circle::new(x, y)),
+			SerializableValue::Sphere([x, y, z]) => Self::Sphere(Sphere::new(x, y, z)),
 		})
 	}
 }
@@ -177,6 +179,8 @@ impl From<&Value> for SerializableValue {
 			Value::Vector2(value) => Self::Vector2([value.x, value.y]),
 			Value::Vector3(value) => Self::Vector3([value.x, value.y, value.z]),
 			Value::Quaternion(value) => Self::Quaternion([value.x, value.y, value.z, value.w]),
+			Value::Circle(value) => Self::Circle([value.x(), value.y()]),
+			Value::Sphere(value) => Self::Sphere([value.x(), value.y(), value.z()]),
 		}
 	}
 }
@@ -229,6 +233,18 @@ impl From<Quaternion> for Value {
 	}
 }
 
+impl From<Circle> for Value {
+	fn from(val: Circle) -> Self {
+		Value::Circle(val)
+	}
+}
+
+impl From<Sphere> for Value {
+	fn from(val: Sphere) -> Self {
+		Value::Sphere(val)
+	}
+}
+
 impl Value {
 	/// Returns `true` if this value is equal to the default value for its type.
 	///
@@ -243,6 +259,8 @@ impl Value {
 			Value::Vector2(v) => v.x == 0.0 && v.y == 0.0,
 			Value::Vector3(v) => v.x == 0.0 && v.y == 0.0 && v.z == 0.0,
 			Value::Quaternion(v) => *v == Quaternion::identity(),
+			Value::Circle(v) => *v == Circle::zero(),
+			Value::Sphere(v) => *v == Sphere::zero(),
 		}
 	}
 }
@@ -258,6 +276,8 @@ impl From<Value> for Types {
 			Value::Vector2(_) => Types::Vector2,
 			Value::Vector3(_) => Types::Vector3,
 			Value::Quaternion(_) => Types::Quaternion,
+			Value::Circle(_) => Types::Circle,
+			Value::Sphere(_) => Types::Sphere,
 		}
 	}
 }
@@ -274,6 +294,8 @@ impl Types {
 			Types::Vector2 => Value::Vector2(Axis2::zero()),
 			Types::Vector3 => Value::Vector3(Axis3::zero()),
 			Types::Quaternion => Value::Quaternion(Quaternion::identity()),
+			Types::Circle => Value::Circle(Circle::zero()),
+			Types::Sphere => Value::Sphere(Sphere::zero()),
 		}
 	}
 }
@@ -324,6 +346,24 @@ impl Extract<bool> for Value {
 	}
 }
 
+impl Extract<f32> for Value {
+	fn extract(&self) -> f32 {
+		match self {
+			Value::Float(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
+impl Extract<math::Quaternion> for Value {
+	fn extract(&self) -> math::Quaternion {
+		match self {
+			Value::Quaternion(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
 impl Extract<Axis2> for Value {
 	fn extract(&self) -> Axis2 {
 		match self {
@@ -337,6 +377,24 @@ impl Extract<Axis3> for Value {
 	fn extract(&self) -> Axis3 {
 		match self {
 			Value::Vector3(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
+impl Extract<Circle> for Value {
+	fn extract(&self) -> Circle {
+		match self {
+			Value::Circle(value) => *value,
+			_ => panic!("Wrong type"),
+		}
+	}
+}
+
+impl Extract<Sphere> for Value {
+	fn extract(&self) -> Sphere {
+		match self {
+			Value::Sphere(value) => *value,
 			_ => panic!("Wrong type"),
 		}
 	}
@@ -365,14 +423,14 @@ pub struct ValueMapping {
 /// Give it to a binding with [`ValueMapping::invert`]. See [Axis inversion](/docs/reference/input#axis-inversion).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invert {
-	/// Whether a Float's value, or a Vector2's `x`, changes sign.
+	/// Whether a Float's value, or a Vector2's or Circle's `x`, changes sign.
 	pub x: bool,
-	/// Whether a Vector2's `y` changes sign.
+	/// Whether a Vector2's or Circle's `y` changes sign.
 	pub y: bool,
 }
 
-/// The `AnalogDefaults` struct holds what a device class's Float and Vector2 triggers take where a binding sets none of
-/// its own, such as a gamepad's dead zone and curve from the player's settings.
+/// The `AnalogDefaults` struct holds what a device class's Float, Vector2, and Circle triggers take where a binding
+/// sets none of its own, such as a gamepad's dead zone and curve from the player's settings.
 ///
 /// Set them with [`InputCollector::set_dead_zone`] and [`InputCollector::set_response_curve`].
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -496,6 +554,18 @@ impl From<Axis3> for ValueMapping {
 	}
 }
 
+impl From<Circle> for ValueMapping {
+	fn from(val: Circle) -> Self {
+		ValueMapping::new(Function::Linear, val)
+	}
+}
+
+impl From<Sphere> for ValueMapping {
+	fn from(val: Sphere) -> Self {
+		ValueMapping::new(Function::Linear, val)
+	}
+}
+
 impl From<Quaternion> for ValueMapping {
 	fn from(val: Quaternion) -> Self {
 		ValueMapping::new(Function::Linear, val)
@@ -607,9 +677,9 @@ impl ActionEvent {
 	}
 }
 
-impl crate::core::message::Message for ActionEvent {}
+impl crate::core::messaging::message::Message for ActionEvent {}
 
-impl crate::core::targeted_message::TargetedMessage for ActionEvent {
+impl crate::core::messaging::targeted_message::TargetedMessage for ActionEvent {
 	type Payload = Value;
 
 	fn from_handle_and_payload(handle: Handle, value: Self::Payload) -> Self {

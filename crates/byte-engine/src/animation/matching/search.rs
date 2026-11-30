@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use resource_management::resources::motion_database::{MotionDatabase, MotionSearch};
+use resource_management::resources::geometry::motion_database::{MotionDatabase, MotionSearch};
 
 use super::{Cycle, GroundRoot, Loop, MAX_DIMENSIONS, PredictedVelocity, direction, ground_at};
 

@@ -283,7 +283,7 @@ change that adds one keeps these true:
 
 - The [intrinsics reference](/docs/reference/besl/intrinsics) lists every
   overload and defines the result, including edge cases such as zero and NaN.
-- The VM evaluates it in `crates/besl/src/vm/value/operations.rs`, and a VM test
+- The VM evaluates it in `crates/besl/src/vm/data/value/operations.rs`, and a VM test
   checks the values.
 - Each backend emits a call that returns the BESL result type. HLSL's `sign`,
   for example, returns an integer, so the HLSL backend casts it back to the
@@ -385,7 +385,7 @@ reduction, and lowers each read through it, and each `downsample_min` or
 reduces them. That emulation is why the reference limits a reducing sampler to
 one-channel 2D textures, clamp addressing, a nearest mip filter, and
 explicit-LOD reads in the function that names the texture: the helper can
-reproduce exactly those reads. A runtime `ghi::sampler::Builder` that asks for a
+reproduce exactly those reads. A runtime `ghi::resources::sampler::Builder` that asks for a
 min or max reduction on an older Metal GPU panics instead of averaging.
 
 Keep these rules when you change a backend:

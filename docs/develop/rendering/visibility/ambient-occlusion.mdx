@@ -247,7 +247,7 @@ and the cone still narrows with the indirect diffuse source's visibility.
 
 ## Tests
 
-The BESL VM tests in `pipelines/visibility/tests.rs` run the production
+The BESL VM tests in `pipelines/visibility/tests/ambient_occlusion.rs` run the production
 shaders:
 
 - `gtao_bends_the_normal_away_from_an_occluder`: an open plane keeps a
@@ -278,5 +278,5 @@ spiral, and the projection constants, and those in
 `render_pass/ambient_occlusion.rs` the technique choice.
 
 `cone_specular_occlusion_keeps_the_lobe_share_inside_the_visibility_cone_in_the_besl_vm`
-in `shader_generator/tests.rs` checks the specular occlusion helper's limits
+in `shader_generator/tests/surface_lighting.rs` checks the specular occlusion helper's limits
 and its cap ratio.

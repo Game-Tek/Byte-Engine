@@ -37,16 +37,18 @@ use ratatui::{
 	widgets::{Block, Clear, Paragraph},
 };
 use resource_management::asset::bake_state::BakeState;
+use resource_management::parameters::Parameters;
 
 use crate::{
-	application::{
-		Events, LoopWaker,
-		log_capture::{self, Entry, LineKind},
-		parameters::Parameters,
-		thread::Thread,
-	},
 	configuration::{ConfigurationEventId, ConfigurationUpdateState, ConfigurationValue, Parameter},
-	core::{EntityHandle, factory::Handle, listener::DefaultListener, listener::Listener as _},
+	core::{
+		EntityHandle,
+		handle::Handle,
+		messaging::listener::{DefaultListener, Listener as _},
+		log_capture::{self, Entry, LineKind},
+		execution::thread::{Events, Thread},
+		execution::waker::LoopWaker,
+	},
 	inspector::{DefaultInspector, InspectedEntity, RegisteredMessageType, find_entities},
 };
 
@@ -246,7 +248,7 @@ fn run(
 				}
 				None => {}
 			},
-			Event::Resize(..) => console.revision += 1,
+			Event::Resize(..) => console.redraw(),
 			_ => {}
 		}
 	}
@@ -377,6 +379,11 @@ struct Candidate {
 }
 
 impl Console {
+	/// Marks the screen changed, as after the terminal resized, so the next frame draws it again.
+	fn redraw(&mut self) {
+		self.revision += 1;
+	}
+
 	/// Applies one key press to the command line, the history, or the log pane, and returns what the loop must do.
 	fn handle(&mut self, key: KeyEvent) -> Option<Action> {
 		self.revision += 1;
@@ -1170,7 +1177,7 @@ fn entity_rows<'a>(found: &[&'a InspectedEntity], total: usize, search: &str, he
 	for entity in shown {
 		let transform = entity
 			.property("transform")
-			.and_then(|transform| <crate::gameplay::Transform as serde::Deserialize>::deserialize(transform).ok());
+			.and_then(|transform| <crate::simulation::space::Transform as serde::Deserialize>::deserialize(transform).ok());
 		let position = match transform {
 			Some(transform) => {
 				let point = transform.get_position();
@@ -1300,13 +1307,13 @@ mod tests {
 
 	use super::*;
 	use crate::configuration::Accepts;
-	use crate::{configuration::Configuration, core::message_bus::MessageBus, metrics::Metrics};
+	use crate::{configuration::Configuration, core::messaging::message_bus::MessageBus, core::metrics::Metrics};
 
 	fn inspector(configuration: Configuration) -> DefaultInspector {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		DefaultInspector::new(
-			crate::core::channel::DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			configuration,
 			message_bus.new_scope("console-test-world"),
 			Arc::new(Metrics::new()),
@@ -1727,7 +1734,7 @@ mod tests {
 	/// `TransformationUpdate` messages `post` can send.
 	struct World {
 		inspector: DefaultInspector,
-		scope: crate::core::message_bus::MessageScope,
+		scope: crate::core::messaging::message_bus::MessageScope,
 	}
 
 	impl World {
@@ -1736,14 +1743,14 @@ mod tests {
 			message_bus.observe().expect("attach test message observer");
 			let scope = message_bus.new_scope("console-entities-test-world");
 			let inspector = DefaultInspector::new(
-				crate::core::channel::DefaultChannel::new(),
+				crate::core::standalone::channel(),
 				Configuration::new(),
 				scope.clone(),
 				Arc::new(Metrics::new()),
 			);
 			inspector.register_message(
 				crate::inspector::TRANSFORMATION_UPDATE_MESSAGE_TYPE,
-				scope.channel::<crate::gameplay::TransformationUpdate>(),
+				scope.channel::<crate::simulation::space::TransformationUpdate>(),
 			);
 			Self { inspector, scope }
 		}
@@ -1755,8 +1762,8 @@ mod tests {
 			self.scope
 				.create(String::from("model"))
 				.with(crate::gameplay::Name::new(name.to_string()))
-				.with(crate::gameplay::Transform::from_position(math::Point::new(x, y, z)))
-				.into()
+				.with(crate::simulation::space::Transform::from_position(math::Point::new(x, y, z)))
+				.handle()
 		}
 
 		/// Types `text` into `console`, presses Tab, completes from this world, and returns the command line.
@@ -1857,7 +1864,7 @@ mod tests {
 		let moved = world.inspector.entities(None, Some("shipping crate"));
 		assert_eq!(
 			moved[0].property("transform"),
-			Some(&serde_json::to_value(crate::gameplay::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
+			Some(&serde_json::to_value(crate::simulation::space::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
 		);
 	}
 

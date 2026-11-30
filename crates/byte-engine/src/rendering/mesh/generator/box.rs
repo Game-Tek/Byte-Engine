@@ -9,9 +9,9 @@ use std::{
 };
 
 use maths_rs::Vec3f;
-use resource_management::processors::mesh::{LightmapUvSettings, place_lightmap_charts};
+use resource_management::processing::processors::mesh::{LightmapUvSettings, place_lightmap_charts};
 
-use crate::rendering::{mesh::generator::MeshGenerator, renderable::mesh::MeshSource};
+use crate::rendering::mesh::generator::MeshGenerator;
 
 /// The `BoxMeshGenerator` struct provides unbranded mesh-space streams for a six-faced box.
 #[derive(Clone)]
@@ -196,18 +196,6 @@ impl MeshGenerator for BoxMeshGenerator {
 
 	fn clone_box(&self) -> Box<dyn MeshGenerator> {
 		Box::new(self.clone())
-	}
-}
-
-impl From<BoxMeshGenerator> for Box<dyn MeshGenerator> {
-	fn from(value: BoxMeshGenerator) -> Self {
-		Box::new(value)
-	}
-}
-
-impl From<BoxMeshGenerator> for MeshSource {
-	fn from(value: BoxMeshGenerator) -> Self {
-		MeshSource::Generated(Box::new(value))
 	}
 }
 

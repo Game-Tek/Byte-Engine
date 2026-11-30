@@ -5,6 +5,8 @@
 mod handles;
 mod queue;
 mod resources;
+pub(super) mod handle;
+pub(crate) mod slots;
 
 pub use handles::*;
 pub use queue::*;

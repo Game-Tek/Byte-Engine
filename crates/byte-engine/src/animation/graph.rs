@@ -1315,9 +1315,9 @@ use resource_management::{
 	resource::resource_manager::ResourceManager,
 	resources::{
 		ParentSpace,
-		animation::Animation,
-		motion_database::MotionDatabase,
-		skeleton::{LocalTransform, Skeleton},
+		geometry::animation::Animation,
+		geometry::motion_database::MotionDatabase,
+		geometry::skeleton::{LocalTransform, Skeleton},
 	},
 };
 pub use runtime::benchmarks;
@@ -1338,7 +1338,7 @@ use super::{
 };
 use crate::{
 	MediaTime,
-	core::{EntityHandle, async_runtime},
+	core::{EntityHandle, execution::async_runtime},
 };
 
 #[cfg(test)]

@@ -2,12 +2,16 @@
 //!
 //! See [scenes](/docs/reference/rendering#scenes).
 
+pub mod adoption;
+pub mod renderable;
+pub mod shown_transforms;
+pub(super) mod pose;
 /// The `SceneId` struct names one scene to the renderer, so scene pipelines, lights, fog, and render images know
 /// which objects they belong to.
 ///
 /// [`Self::WORLD`] is the scene every window shows. Create another with
-/// [`crate::application::graphics::GraphicsApplication::create_scene`], then install its scene pipelines and create a
-/// [`crate::rendering::RenderImage`] that shows it.
+/// `crate::application::graphics::GraphicsApplication::create_scene`, then install its scene pipelines and create a
+/// `crate::rendering::RenderImage` that shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SceneId(u32);
 

@@ -423,7 +423,7 @@ mod tests {
 	#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
 	#[test]
 	fn baked_payload_streams_into_a_dx12_image() {
-		use ghi::command_buffer::CommandBufferRecording as _;
+		use ghi::submission::command_buffer::CommandBufferRecording as _;
 		use ghi::context::Context as _;
 		use ghi::io::{ResourceIoContext as _, ResourceIoQueue as _, ResourceIoTicket as _};
 
@@ -432,7 +432,7 @@ mod tests {
 			return;
 		}
 		let mut queue_handle = None;
-		let mut context = match ghi::dx12::Context::new(
+		let mut context = match ghi::backends::dx12::Context::new(
 			ghi::device::Features::new().validation(false),
 			&mut [(ghi::QueueSelection::new(ghi::WorkloadTypes::TRANSFER), &mut queue_handle)],
 		) {
@@ -498,7 +498,7 @@ mod tests {
 			assert!(blocks.iter().any(|block| !block.is_raw()), "{format:?}");
 
 			let destination = context.build_image(
-				ghi::image::Builder::new(
+				ghi::resources::image::Builder::new(
 					ghi_format,
 					ghi::Uses::Image | ghi::Uses::TransferSource | ghi::Uses::TransferDestination,
 				)

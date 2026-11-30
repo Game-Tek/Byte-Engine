@@ -55,7 +55,7 @@ it before the characters, as you do with physics. Give it the graph: the system
 owns it from then on and hands back the ID animators name it by:
 
 ```rust
-let mut animation = byte_engine::application::graphics::setup_animation_system(&mut app);
+let mut animation = app.setup_animation_system();
 let graph = animation.register(graph);
 
 let character = app

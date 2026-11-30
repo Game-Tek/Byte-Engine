@@ -15,6 +15,7 @@ mod gym_view;
 mod hint_bar;
 mod level_slider;
 mod mesh_view;
+mod panels;
 mod preview_view;
 mod resource_panels;
 mod texture_view;
@@ -23,24 +24,26 @@ mod variant_view;
 
 use std::rc::Rc;
 
+pub use panels::{Button, Label, Panel};
+pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
-use crate::core::factory::Handle;
-use crate::editor::drawer;
-use crate::editor::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
-use crate::editor::gizmo::Tool;
-use crate::editor::icons;
-use crate::editor::layers::{Layer, Layers};
-use crate::editor::palette;
+use crate::core::handle::Handle;
+use crate::editor::views::drawer;
+use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
+use crate::editor::interaction::gizmo::Tool;
+use crate::editor::views::icons;
+use crate::editor::views::layers::{Layer, Layers};
+use crate::editor::views::palette;
 use crate::editor::scene::SceneEntity;
 use crate::ui::animation::Smoothing;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
 	Anchor, AnimationHandle, ConcreteLayer, LayoutExtent, LinearGradient, Position, Size, Sizing, Transform, UiPoint, Vector,
 	VectorView, draw_vector, flow,
 };
+use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
@@ -83,7 +86,7 @@ pub struct Shell {
 	/// variant's file.
 	pub(crate) variant_edit: Option<(String, serde_json::Value)>,
 	/// The palette a panel asked for, such as the textures a variant's parameter can show, until the editor opens it.
-	pub(crate) ask_palette: Option<crate::editor::palette::Scope>,
+	pub(crate) ask_palette: Option<crate::editor::views::palette::Scope>,
 	/// The image the gym being browsed is drawn into, once the renderer opened it.
 	pub(crate) gym_image: Option<crate::ghi::ImageHandle>,
 	/// Whether the gym's Place button was clicked, until the editor carries the pick into the scene.
@@ -91,7 +94,7 @@ pub struct Shell {
 	/// The image the window's preview is drawn into, once the renderer opened it.
 	pub(crate) preview: Option<crate::ghi::ImageHandle>,
 	/// Where a drag over the preview started and where it reached, in arcball coordinates, until the editor turns the
-	/// preview's subject by it; see [`crate::editor::preview::Framing::turn`].
+	/// preview's subject by it; see [`crate::editor::views::preview::Framing::turn`].
 	pub(crate) turn: Option<([f32; 2], [f32; 2])>,
 	/// How many steps the preview was scrolled closer, until the editor moves its camera by them.
 	pub(crate) zoom: f32,
@@ -109,14 +112,14 @@ pub struct Shell {
 	/// The entity the properties panel's trash button deleted, until the editor posts the deletion to the game.
 	pub(crate) delete: Option<Handle>,
 	/// The game's warnings and errors, shown as toasts.
-	pub(crate) toasts: crate::editor::toasts::Toasts,
+	pub(crate) toasts: crate::editor::views::toasts::Toasts,
 	/// The keys held down, as the editor keeps them; Alt turns a click on a material's name into copying its resource
 	/// id.
-	pub(crate) held: crate::editor::bindings::Held,
+	pub(crate) held: crate::editor::interaction::bindings::Held,
 	/// Text a click asked to put on the clipboard, until the editor puts it there.
 	pub(crate) copy: Option<String>,
 	/// The panels the application registered for its component types, which the entity panel shows at its bottom.
-	pub(crate) panels: Vec<crate::editor::panels::Registration>,
+	pub(crate) panels: Vec<panels::Registration>,
 	/// The messages the application's panels posted, by entity and type, with their JSON payloads, until the editor
 	/// posts them through the inspector.
 	pub(crate) posts: Vec<(Handle, &'static str, String)>,
@@ -130,7 +133,7 @@ pub struct Shell {
 	pub(crate) palette_height: f32,
 	/// Whether the scene drawer has left the window, which a closed editor draws until.
 	pub(crate) drawer_gone: bool,
-	/// The icons the editor draws, by purpose; see [`crate::editor::icons`].
+	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
 }
 
@@ -669,9 +672,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 							setting.type_edit(edit.edit);
 							Some(setting.value.clone())
 						} else if let Some(palette) = shell.layers.palette_mut() {
-							edit.edit.apply_to(&mut palette.search);
-							palette.find();
-							Some(palette.search.clone())
+							Some(palette.edit_search(edit.edit))
 						} else {
 							None
 						}
@@ -764,27 +765,11 @@ fn look(shown: f32) -> Transform {
 
 /// What the open palette shows: its rows, the highlighted one, the field's text, and what the field says while it's
 /// empty. A setting being typed over it shows its own row and value instead.
-fn palette_shown(layers: &Layers) -> Option<(Vec<palette::Entry>, usize, String, &'static str)> {
-	if let Some(setting) = layers.setting() {
-		let prompt = if setting.highlight.is_some() {
-			"Type or pick a value"
-		} else {
-			"Type a new value"
-		};
-		return Some((
-			setting.rows.clone(),
-			setting.highlight.unwrap_or(0),
-			setting.value.clone(),
-			prompt,
-		));
+fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
+	match layers.setting() {
+		Some(setting) => Some(setting.shown()),
+		None => layers.palette().map(palette::State::shown),
 	}
-	let palette = layers.palette()?;
-	Some((
-		palette.results.clone(),
-		palette.highlight,
-		palette.search.clone(),
-		palette.scope.prompt(),
-	))
 }
 
 /// One palette entry: an icon tinted by what it is, its name, and its full ID when the name shortens it. The panel's
@@ -951,6 +936,11 @@ struct Part {
 }
 
 impl Part {
+	/// The key the part's settings block is declared under, unique per entity and part.
+	fn key(&self) -> String {
+		format!("{} {}", self.title, self.handle.id())
+	}
+
 	/// The settings block `entity` shows, or `None` for an entity that's neither a camera nor a light.
 	fn of(entity: &SceneEntity) -> Option<Self> {
 		let (title, settings) = match &entity.light {
@@ -1184,7 +1174,7 @@ async fn block(
 /// A camera's or light's settings block: the part's settings two to a row.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
 	let width = PROPERTIES_WIDTH - INSET * 2.0;
-	let key = format!("{} {}", part.title, part.handle.id());
+	let key = part.key();
 	let (mut block, _) = block(blocks, &key, part.title).await;
 	let field_width = (width - 6.0) / 2.0;
 	let mut line = None;
@@ -1215,7 +1205,7 @@ async fn panel_block(
 	entity: Handle,
 	index: usize,
 	title: &str,
-	mount: crate::editor::panels::Mount,
+	mount: panels::Mount,
 ) -> EvaluationContext<Shell> {
 	let key = format!("panel {index} {}", entity.id());
 	let (mut block, _) = block(blocks, &key, title).await;
@@ -1284,7 +1274,7 @@ async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 }
 
 /// Draws the icon for `purpose` under `parent`, `size` units wide, its plain layers filled with `fill`, and returns it
-/// to recolor; `None` when no icon goes there, so the place draws its own tile. See [`crate::editor::icons`].
+/// to recolor; `None` when no icon goes there, so the place draws its own tile. See [`crate::editor::views::icons`].
 pub(crate) async fn icon_view<const N: usize>(
 	parent: &mut EvaluationContext<Shell>,
 	purpose: &'static str,
@@ -1833,8 +1823,8 @@ const fn hex(rgb: u32, alpha: f32) -> RGBA {
 mod tests {
 	#[test]
 	fn the_editor_asks_for_frames_only_while_its_drawer_moves() {
-		use crate::editor::layers::Layer;
-		use crate::time::MediaTime;
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::time::MediaTime;
 		use crate::ui::{Engine, Size};
 
 		let size = Size::new(800, 600);
@@ -1869,10 +1859,10 @@ mod tests {
 	fn an_entity_shows_the_panels_of_the_components_it_has() {
 		use std::rc::Rc;
 
-		use crate::core::factory::Factory;
-		use crate::editor::panels::Registration;
+		use super::panels::Registration;
+		
 		use crate::editor::scene::SceneEntity;
-		use crate::gameplay::Transform;
+		use crate::simulation::space::Transform;
 
 		let registration = |component: &'static str| Registration {
 			component,
@@ -1886,7 +1876,7 @@ mod tests {
 			registration("game::Health"),
 		];
 		let npc = SceneEntity {
-			handle: Factory::<u8>::new().create(0),
+			handle: crate::core::standalone::factory::<u8>().create(0),
 			name: String::new(),
 			kind: String::new(),
 			transform: Transform::identity(),

@@ -133,7 +133,7 @@ struct PlacedAgent {
 /// Read from the parameters the caller routes to it, usually `app.parameters().scope("navigation")`:
 /// - `debug`: When `true`, draws the mesh's boundary, each agent's radius, and each agent's latest path in the world
 ///   as debug meshes, which the application shows by registering
-///   [`setup_debug_mesh_render_pass`](crate::application::graphics::setup_debug_mesh_render_pass) first.
+///   `GraphicsApplication::setup_debug_mesh_render_pass` first.
 pub struct Navigation {
 	areas: DefaultListener<CreateMessage<NavigationArea>>,
 	agents: DefaultListener<CreateMessage<NavigationAgent>>,
@@ -447,17 +447,17 @@ mod tests {
 
 	use super::*;
 	use crate::core::{
-		channel::Channel as _,
+		messaging::channel::Channel as _,
 		factory::Creator as _,
-		message_bus::{MessageBus, MessageBusConfig},
+		messaging::message_bus::{MessageBus, MessageBusConfig},
 	};
 
 	fn navigation(world: &MessageScope) -> Navigation {
-		Navigation::new(world, &[][..] as &[crate::application::Parameter])
+		Navigation::new(world, &[][..] as &[resource_management::parameters::Parameter])
 	}
 
 	fn place(world: &MessageScope, area: NavigationArea, transform: Transform) -> Handle {
-		world.create(area).with(transform).into()
+		world.create(area).with(transform).handle()
 	}
 
 	fn tick() -> MediaTime {
@@ -479,7 +479,7 @@ mod tests {
 		world
 			.create(NavigationAgent::new(0.35))
 			.with(Transform::from_position(Point::new(x, 0.0, z)))
-			.into()
+			.handle()
 	}
 
 	fn moved(world: &MessageScope, agent: Handle, x: f32, z: f32) {
@@ -554,7 +554,7 @@ mod tests {
 		let world = bus.new_scope("world");
 		let mut navigation = navigation(&world);
 		let quarter_turn =
-			Orientation::try_from_axis_angle(crate::constants::up(), math::Radians::new(std::f32::consts::FRAC_PI_2))
+			Orientation::try_from_axis_angle(crate::configuration::constants::up(), math::Radians::new(std::f32::consts::FRAC_PI_2))
 				.expect("a rotation");
 
 		bus.begin_tick();
@@ -870,7 +870,7 @@ mod tests {
 		let settled: Handle = world
 			.create(NavigationAgent::new(0.35).with_precedence(1.0))
 			.with(Transform::from_position(Point::new(2.0, 0.0, 0.0)))
-			.into();
+			.handle();
 		let late = agent(&world, 2.5, 0.0);
 		navigation.update(tick()).expect("two agents too close");
 		let still = Vector::new(0.0, 0.0, 0.0);
@@ -884,12 +884,15 @@ mod tests {
 	fn an_agent_finds_its_path_from_where_it_stands_and_shows_it_when_drawing() {
 		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
 		let world = bus.new_scope("world");
-		let mut navigation = Navigation::new(&world, &[crate::application::Parameter::new("debug", "true")][..]);
+		let mut navigation = Navigation::new(
+			&world,
+			&[resource_management::parameters::Parameter::new("debug", "true")][..],
+		);
 		let mut meshes = world.factory::<DebugMesh>().listener();
 		bus.begin_tick();
 		place(&world, NavigationArea::walkable(5.0, 5.0), Transform::identity());
 		let walker = agent(&world, -3.0, 0.0);
-		let unplaced: Handle = world.create(NavigationAgent::new(0.35)).into();
+		let unplaced: Handle = world.create(NavigationAgent::new(0.35)).handle();
 		navigation.update(tick()).expect("a floor and an agent");
 		let mut path = Vec::new();
 
@@ -914,7 +917,7 @@ mod tests {
 	#[test]
 	fn an_unknown_agent_gets_its_velocity_back() {
 		let (_bus, world, mut navigation) = floor();
-		let unplaced: Handle = world.create(NavigationAgent::new(0.35)).into();
+		let unplaced: Handle = world.create(NavigationAgent::new(0.35)).handle();
 
 		assert_eq!(navigation.steer(unplaced, east() * 2.0).velocity, east() * 2.0);
 	}
@@ -923,11 +926,12 @@ mod tests {
 use std::collections::BTreeMap;
 
 use math::{Point, Vector};
+use resource_management::parameters::Parameters;
 #[cfg(feature = "headed")]
 use {
 	crate::{
 		core::{
-			channel::{Channel as _, DefaultChannel},
+			messaging::channel::{Channel as _, DefaultChannel},
 			factory::Factory,
 		},
 		rendering::debug::{DebugMesh, DebugShape},
@@ -939,12 +943,12 @@ use {
 use super::{NavigationMesh, NavigationMeshBuildError, NavigationPathError, steering};
 use crate::{
 	MediaTime,
-	application::parameters::Parameters,
 	core::{
-		factory::{CreateMessage, Handle},
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::MessageScope,
+		factory::CreateMessage,
+		handle::Handle,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::MessageScope,
 	},
-	gameplay::{Transform, TransformationUpdate},
+	simulation::space::{Transform, TransformationUpdate},
 };

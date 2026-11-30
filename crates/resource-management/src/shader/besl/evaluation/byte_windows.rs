@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::reflection::{StorageLayoutTarget, checked_align_up, primitive_storage_layout, reflected_storage_type_layout};
+use super::storage_layout::{StorageLayoutTarget, checked_align_up, primitive_storage_layout, reflected_storage_type_layout};
 
 const STORED_RECORDS_DOCS_PATH: &str = "reference/besl/interface#stored-records";
 

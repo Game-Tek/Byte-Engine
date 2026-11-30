@@ -226,8 +226,9 @@ impl<'b> BakeAllocator<'b> {
 		}
 	}
 
-	pub(super) fn lease(&self) -> Option<&MemoryLease<'b>> {
-		self.lease.as_ref()
+	/// Returns another handle to this bake's memory lease, which the bakes it asks for share.
+	pub(super) fn shared_lease(&self) -> Option<MemoryLease<'b>> {
+		self.lease.clone()
 	}
 
 	fn record_retained_bytes(&self) {

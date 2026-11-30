@@ -1,7 +1,7 @@
 //! Allocation-free local-pose and blend-space utilities.
 
 use math::{Orientation, Quaternion, Scale, Vector};
-use resource_management::resources::skeleton::LocalTransform;
+use resource_management::resources::geometry::skeleton::LocalTransform;
 
 /// Blends complete local poses, one weight for each, into `output`.
 ///
@@ -345,7 +345,7 @@ fn distance_squared2(left: [f32; 2], right: [f32; 2]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-	use resource_management::resources::skeleton::LocalTransform;
+	use resource_management::resources::geometry::skeleton::LocalTransform;
 
 	use super::{BlendSpace1D, BlendSpace2D, blend_local_poses};
 

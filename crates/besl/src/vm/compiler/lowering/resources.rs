@@ -137,8 +137,7 @@ impl<'a> Compiler<'a> {
 				self.claim_descriptor_layout(slot.offset(element as u32), DescriptorLayout::Image, "resource type")?;
 			}
 			let index = self.compile_value_expression(&index, &ValueType::U32)?;
-			let register = self.allocate_register();
-			self.emit(ValueInstruction::LoadResourceIndexed {
+			let register = self.emit_cold_to(|register| ColdInstruction::LoadResourceIndexed {
 				register,
 				slot,
 				index,

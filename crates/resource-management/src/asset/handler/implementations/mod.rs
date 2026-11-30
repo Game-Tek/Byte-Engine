@@ -1,52 +1,38 @@
 //! Source-format implementations of [`super::AssetHandler`].
 
+pub(crate) use crate::ResourceId;
 pub(crate) use crate::asset::{
-	ANIMATION_FRAGMENT_PREFIX, BEADType, ContainerRequest, DEFAULT_ANIMATION_FRAGMENT, MATERIAL_FRAGMENT_PREFIX, ResourceId,
+	ANIMATION_FRAGMENT_PREFIX, BEADType, ContainerRequest, DEFAULT_ANIMATION_FRAGMENT, MATERIAL_FRAGMENT_PREFIX,
 	SKELETON_FRAGMENT, commit_mesh, declare_root_bone, generated_skeleton_id, handler, manager, mesh_settings,
 	missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image, store_model,
 	store_model_owned,
 };
 
-pub mod audio_graph;
-pub mod bema;
-pub mod besl;
+pub mod audio;
 pub mod environment;
-pub mod exr;
-pub mod fbx;
-pub mod flipbook;
 pub mod font;
-pub mod fusion;
-pub mod gltf;
-pub mod ies;
-pub mod image;
-pub mod level;
-pub mod lut;
-pub mod ogg;
-pub mod particles;
-pub mod pipeline;
-pub mod prefab;
-pub mod svg;
-pub mod terrain;
-pub mod wav;
+pub mod images;
+pub mod models;
+pub mod shaders;
 
-pub use audio_graph::*;
-pub use bema::*;
-pub use besl::*;
+pub use audio::audio_graph::*;
+pub use shaders::bema::*;
+pub use shaders::besl::*;
 pub use environment::*;
-pub use exr::*;
-pub use fbx::*;
-pub use flipbook::*;
+pub use images::exr::*;
+pub use models::fbx::*;
+pub use images::flipbook::*;
 pub use font::*;
-pub use fusion::*;
-pub use gltf::*;
-pub use ies::*;
-pub use level::*;
-pub use lut::*;
-pub use ogg::*;
-pub use particles::*;
-pub use pipeline::*;
-pub use prefab::*;
-pub use terrain::*;
-pub use wav::*;
+pub use shaders::fusion::*;
+pub use models::gltf::*;
+pub use images::ies::*;
+pub use models::level::*;
+pub use images::lut::*;
+pub use audio::ogg::*;
+pub use shaders::particles::*;
+pub use shaders::pipeline::*;
+pub use models::prefab::*;
+pub use models::terrain::*;
+pub use audio::wav::*;
 
-pub use self::image::*;
+pub use images::image::*;

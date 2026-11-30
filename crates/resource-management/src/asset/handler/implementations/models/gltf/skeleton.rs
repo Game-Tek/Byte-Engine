@@ -1,0 +1,840 @@
+use super::*;
+
+/// The most joints one skin may have, because vertex joint indices are 16-bit.
+pub(crate) const MAX_SKIN_JOINTS: usize = u16::MAX as usize + 1;
+
+pub(crate) fn parse_gltf_json(source: &[u8]) -> Result<gltf::Gltf, LoadErrors> {
+	let source = std::str::from_utf8(source).map_err(|_| LoadErrors::FailedToProcess)?;
+
+	if let Ok(gltf) = gltf::Gltf::from_slice(source.as_bytes()) {
+		return Ok(gltf);
+	}
+
+	// GLB JSON chunks may use NUL padding, which is outside JSON5 but permitted by the GLB container.
+	let json_source = source.trim_end_matches([' ', '\0']);
+
+	let document: serde_json::Value = json5::from_str(json_source).map_err(|_| LoadErrors::FailedToProcess)?;
+
+	let normalized = serde_json::to_vec(&document).map_err(|_| LoadErrors::FailedToProcess)?;
+
+	gltf::Gltf::from_slice(&normalized).map_err(|_| LoadErrors::FailedToProcess)
+}
+
+/// The `GltfNodeGraph` struct keeps the imported skeleton and source-node lookup data aligned for mesh and clip conversion.
+pub(crate) struct GltfNodeGraph {
+	pub(crate) skeleton: SkeletonModel,
+	pub(crate) source_to_dense: Vec<u32>,
+	pub(crate) source_global_transforms: Vec<math::Matrix>,
+}
+
+/// Imports every glTF node into a deterministic parent-before-child graph shared by animation channels and skin bindings.
+pub(crate) fn import_gltf_node_graph(gltf: &gltf::Gltf) -> Result<GltfNodeGraph, GltfImportError> {
+	let source_nodes = gltf.nodes().collect::<Vec<_>>();
+
+	let mut source_parents = vec![None; source_nodes.len()];
+
+	for node in &source_nodes {
+		for child in node.children() {
+			let parent = &mut source_parents[child.index()];
+
+			if parent.replace(node.index()).is_some() {
+				return Err(GltfImportError::MultipleNodeParents);
+			}
+		}
+	}
+
+	let mut source_to_dense = vec![u32::MAX; source_nodes.len()];
+
+	let mut source_global_transforms = vec![math::Matrix::identity(); source_nodes.len()];
+
+	let mut nodes = Vec::with_capacity(source_nodes.len());
+
+	// Source-index root ordering is stable even when files list scenes or scene roots in a different order.
+	for source_index in 0..source_nodes.len() {
+		if source_parents[source_index].is_none() {
+			append_gltf_skeleton_subtree(
+				source_index,
+				&source_nodes,
+				&source_parents,
+				&mut source_to_dense,
+				&mut source_global_transforms,
+				&mut nodes,
+			)?;
+		}
+	}
+
+	// Every node has at most one parent, so each one is reached once from its root, and only nodes on a cycle, which
+	// has no root, stay unreached.
+	if nodes.len() != source_nodes.len() {
+		return Err(GltfImportError::CyclicNodeHierarchy);
+	}
+
+	Ok(GltfNodeGraph {
+		// A sidecar's `root_bone` is declared afterwards, through `declare_root_bone`.
+		skeleton: SkeletonModel { nodes, root_bone: None },
+		source_to_dense,
+		source_global_transforms,
+	})
+}
+
+/// Appends one source subtree, parents before children, while computing source-space global transforms used to adjust
+/// inverse bind matrices.
+fn append_gltf_skeleton_subtree(
+	source_index: usize,
+	source_nodes: &[gltf::Node<'_>],
+	source_parents: &[Option<usize>],
+	source_to_dense: &mut [u32],
+	source_global_transforms: &mut [math::Matrix],
+	nodes: &mut Vec<SkeletonNode>,
+) -> Result<(), GltfImportError> {
+	let source_node = &source_nodes[source_index];
+
+	let source_local = mat4_from_columns(source_node.transform().matrix());
+
+	validate_finite_matrix(&source_local, "node transform")?;
+
+	let parent = source_parents[source_index].map(|source_parent| source_to_dense[source_parent]);
+	let source_global = source_parents[source_index]
+		.map(|source_parent| source_global_transforms[source_parent] * source_local)
+		.unwrap_or(source_local);
+
+	let (translation, rotation, scale) = source_node.transform().decomposed();
+
+	let rest_local = convert_gltf_local_transform(translation, rotation, scale)?;
+
+	let dense_index = nodes.len() as u32;
+
+	source_to_dense[source_index] = dense_index;
+
+	source_global_transforms[source_index] = source_global;
+
+	nodes.push(SkeletonNode {
+		name: source_node.name().map(ToString::to_string),
+		parent,
+		rest_local,
+	});
+
+	for child in source_node.children() {
+		append_gltf_skeleton_subtree(
+			child.index(),
+			source_nodes,
+			source_parents,
+			source_to_dense,
+			source_global_transforms,
+			nodes,
+		)?;
+	}
+
+	Ok(())
+}
+
+/// Appends scene nodes in authored traversal order for the existing flattened-mesh behavior.
+pub(crate) fn append_gltf_node_subtree<'a>(node: gltf::Node<'a>, nodes: &mut Vec<gltf::Node<'a>>) {
+	nodes.push(node.clone());
+
+	for child in node.children() {
+		append_gltf_node_subtree(child, nodes);
+	}
+}
+
+/// Rejects a singular bind transform when flattened geometry must later be recovered by a CPU-driven node pose.
+pub(crate) fn validate_gltf_flattened_animation_transform(
+	transform: math::Matrix,
+	transform_node: Option<u32>,
+) -> Result<(), GltfImportError> {
+	if transform_node.is_some() && invertible_determinant(&transform).is_none() {
+		return Err(GltfImportError::SingularMeshTransform);
+	}
+
+	Ok(())
+}
+
+/// Returns the determinant of a transform that can be inverted reliably, or `None` for a singular or non-finite one.
+fn invertible_determinant(transform: &math::Matrix) -> Option<f32> {
+	let determinant = transform.determinant();
+	(determinant.is_finite() && determinant.abs() > f32::EPSILON).then_some(determinant)
+}
+
+/// Converts glTF local TRS values from right-handed coordinates into the engine's left-handed basis.
+pub(crate) fn convert_gltf_local_transform(
+	translation: [f32; 3],
+	rotation: [f32; 4],
+	scale: [f32; 3],
+) -> Result<LocalTransform, GltfImportError> {
+	if translation
+		.iter()
+		.chain(rotation.iter())
+		.chain(scale.iter())
+		.any(|component| !component.is_finite())
+	{
+		return Err(GltfImportError::NonFinite("node local transform"));
+	}
+
+	let rotation = Orientation::try_from_array([-rotation[0], -rotation[1], rotation[2], rotation[3]])
+		.map_err(|_| GltfImportError::InvalidRestRotation)?;
+
+	Ok(LocalTransform {
+		translation: Vector::new(translation[0], translation[1], -translation[2]),
+		rotation,
+		scale: Scale::from_array(scale),
+	})
+}
+
+pub(crate) fn handedness_matrix() -> math::Matrix {
+	math::Matrix::from_scale(Vec3::new(1.0, 1.0, -1.0))
+}
+
+/// Builds the inverse-transpose matrix required to preserve normals under nonuniform node scale.
+pub(crate) fn gltf_normal_transform(transform: math::Matrix) -> Result<math::Matrix, GltfImportError> {
+	invertible_determinant(&transform).ok_or(GltfImportError::InvalidVertexDirection)?;
+
+	Ok(transform.inverse().transpose())
+}
+
+/// Reports whether an affine transform preserves or flips tangent-space handedness.
+pub(crate) fn gltf_transform_orientation(transform: math::Matrix) -> Result<f32, GltfImportError> {
+	invertible_determinant(&transform)
+		.map(f32::signum)
+		.ok_or(GltfImportError::InvalidVertexDirection)
+}
+
+/// Applies only the linear matrix portion to a direction and returns a normalized result without allocating.
+pub(crate) fn transform_gltf_unit_direction(
+	transform: &math::Matrix,
+	direction: [f32; 3],
+) -> Result<Vector<ModelSpace>, GltfImportError> {
+	let [x, y, z] = direction;
+
+	Vector::from_maths(maths_rs::Mat3f::from(*transform) * Vec3::new(x, y, z))
+		.normalized()
+		.map(UnitVector::into_vector)
+		.map_err(|_| GltfImportError::InvalidVertexDirection)
+}
+
+/// Transforms and normalizes a tangent while carrying affine reflection into its handedness sign.
+pub(crate) fn transform_gltf_tangent(
+	transform: &math::Matrix,
+	orientation: f32,
+	tangent: [f32; 4],
+) -> Result<[f32; 4], GltfImportError> {
+	if !tangent[3].is_finite() {
+		return Err(GltfImportError::InvalidVertexDirection);
+	}
+
+	let [x, y, z] = transform_gltf_unit_direction(transform, [tangent[0], tangent[1], tangent[2]])?.to_array();
+
+	Ok([x, y, z, tangent[3] * orientation])
+}
+
+/// Converts the column-major matrix representation used by glTF resources into maths-rs row-major storage.
+pub(crate) fn mat4_from_columns(matrix: [[f32; 4]; 4]) -> math::Matrix {
+	math::Matrix {
+		m: std::array::from_fn(|index| matrix[index % 4][index / 4]),
+	}
+}
+
+/// Rejects non-finite matrix components before they enter serializable skeletal resources.
+pub(crate) fn validate_finite_matrix(matrix: &math::Matrix, context: &'static str) -> Result<(), GltfImportError> {
+	if matrix.m.iter().all(|component| component.is_finite()) {
+		Ok(())
+	} else {
+		Err(GltfImportError::NonFinite(context))
+	}
+}
+
+/// Rejects projective matrices because compact skinning matrices omit their homogeneous row.
+pub(crate) fn validate_affine_matrix(matrix: &math::Matrix, context: &'static str) -> Result<(), GltfImportError> {
+	const AFFINE_EPSILON: f32 = 0.00001;
+
+	if matrix[(3, 0)].abs() <= AFFINE_EPSILON
+		&& matrix[(3, 1)].abs() <= AFFINE_EPSILON
+		&& matrix[(3, 2)].abs() <= AFFINE_EPSILON
+		&& (matrix[(3, 3)] - 1.0).abs() <= AFFINE_EPSILON
+	{
+		Ok(())
+	} else {
+		Err(GltfImportError::NonAffine(context))
+	}
+}
+
+/// The `GltfImportError` enum identifies glTF data the importer rejects, from node hierarchies and clips to mesh streams.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GltfImportError {
+	MissingIndices,
+	MissingPositions,
+	MissingAttribute(VertexSemantics),
+	MultipleNodeParents,
+	CyclicNodeHierarchy,
+	AnimationNotFound(String),
+	MissingAnimationInput,
+	MissingAnimationOutput,
+	InvalidAnimationTimes,
+	InvalidAnimationOutput,
+	InvalidRestRotation,
+	DuplicateAnimationTrack,
+	MorphTargetAnimationUnsupported,
+	MissingSkin,
+	MissingSkinJoint,
+	MismatchedInverseBindMatrices,
+	TooManySkinJoints,
+	SingularMeshTransform,
+	UnpairedSkinAttributes(u32),
+	UnsupportedSkinAttributeSet(u32),
+	MissingSkinAttributes,
+	MismatchedSkinAttributeCount,
+	InvalidSkinWeight,
+	SkinJointOutOfRange,
+	InvalidVertexDirection,
+	NonFinite(&'static str),
+	NonAffine(&'static str),
+}
+
+impl std::fmt::Display for GltfImportError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::MissingIndices => write!(
+				formatter,
+				"glTF triangle indices are missing. The most likely cause is an unindexed source primitive."
+			),
+			Self::MissingPositions => write!(
+				formatter,
+				"glTF positions are missing. The most likely cause is a missing or malformed POSITION accessor."
+			),
+			Self::MissingAttribute(semantic) => write!(
+				formatter,
+				"glTF vertex data is incomplete. The most likely cause is a missing {semantic:?} accessor required by the shared mesh layout."
+			),
+			Self::MultipleNodeParents => write!(
+				formatter,
+				"glTF node hierarchy is invalid. The most likely cause is a node referenced by multiple parents."
+			),
+			Self::CyclicNodeHierarchy => write!(
+				formatter,
+				"glTF node hierarchy is cyclic. The most likely cause is malformed child-node references."
+			),
+			Self::AnimationNotFound(selector) => write!(
+				formatter,
+				"glTF animation was not found. The most likely cause is an incorrect animation selector '{selector}'."
+			),
+			Self::MissingAnimationInput => write!(
+				formatter,
+				"glTF animation input is missing. The most likely cause is a malformed sampler input accessor."
+			),
+			Self::MissingAnimationOutput => write!(
+				formatter,
+				"glTF animation output is missing. The most likely cause is a malformed sampler output accessor."
+			),
+			Self::InvalidAnimationTimes => write!(
+				formatter,
+				"glTF animation times are invalid. The most likely cause is non-finite or non-increasing key times."
+			),
+			Self::InvalidAnimationOutput => write!(
+				formatter,
+				"glTF animation output is invalid. The most likely cause is a sampler output type or key count that does not match its target."
+			),
+			Self::InvalidRestRotation => write!(
+				formatter,
+				"glTF rest rotation is invalid. The most likely cause is a zero-length or non-finite node quaternion."
+			),
+			Self::DuplicateAnimationTrack => write!(
+				formatter,
+				"glTF animation track is duplicated. The most likely cause is multiple channels targeting the same node property."
+			),
+			Self::MorphTargetAnimationUnsupported => write!(
+				formatter,
+				"glTF morph-target animation is unsupported. The most likely cause is a selected clip mixing skeletal and morph-weight channels."
+			),
+			Self::MissingSkin => write!(
+				formatter,
+				"glTF skin binding is missing. The most likely cause is a skinned mesh node without a valid skin."
+			),
+			Self::MissingSkinJoint => write!(
+				formatter,
+				"glTF skin joint is missing. The most likely cause is a skin referencing a node outside the imported hierarchy."
+			),
+			Self::MismatchedInverseBindMatrices => write!(
+				formatter,
+				"glTF inverse bind matrices are invalid. The most likely cause is an accessor count that does not match the skin joint count."
+			),
+			Self::TooManySkinJoints => write!(
+				formatter,
+				"glTF skin has too many joints. The most likely cause is a palette larger than the u16 vertex-joint stream."
+			),
+			Self::SingularMeshTransform => write!(
+				formatter,
+				"glTF animated mesh transform is singular. The most likely cause is a zero bind scale that cannot be recovered after flattening geometry."
+			),
+			Self::UnpairedSkinAttributes(set) => write!(
+				formatter,
+				"glTF skin attribute set {set} is incomplete. The most likely cause is JOINTS_{set} without matching WEIGHTS_{set}, or vice versa."
+			),
+			Self::UnsupportedSkinAttributeSet(set) => write!(
+				formatter,
+				"glTF skin attribute set {set} is unsupported. The most likely cause is a primitive containing more than eight joint influences per vertex."
+			),
+			Self::MissingSkinAttributes => write!(
+				formatter,
+				"glTF skinned primitive has no joint weights. The most likely cause is a skin node referencing geometry without JOINTS_0 and WEIGHTS_0."
+			),
+			Self::MismatchedSkinAttributeCount => write!(
+				formatter,
+				"glTF skin attribute count is invalid. The most likely cause is joint or weight streams that do not contain one value per vertex."
+			),
+			Self::InvalidSkinWeight => write!(
+				formatter,
+				"glTF skin weight is invalid. The most likely cause is non-finite, negative, or zero-sum vertex influences."
+			),
+			Self::SkinJointOutOfRange => write!(
+				formatter,
+				"glTF vertex joint is out of range. The most likely cause is a JOINTS value outside the selected skin palette."
+			),
+			Self::InvalidVertexDirection => write!(
+				formatter,
+				"glTF vertex direction is invalid. The most likely cause is a zero-length direction or a singular node transform."
+			),
+			Self::NonFinite(context) => write!(
+				formatter,
+				"glTF numeric data is invalid. The most likely cause is a non-finite {context}."
+			),
+			Self::NonAffine(context) => write!(
+				formatter,
+				"glTF skin transform is projective. The most likely cause is a skin inverse-bind {context} that cannot use the compact affine matrix format."
+			),
+		}
+	}
+}
+
+impl std::error::Error for GltfImportError {}
+
+/// Selects the first, indexed, or named clip addressed by a reserved glTF animation fragment.
+pub(crate) fn select_gltf_animation<'a>(gltf: &'a gltf::Gltf, fragment: &str) -> Result<gltf::Animation<'a>, GltfImportError> {
+	if fragment == DEFAULT_ANIMATION_FRAGMENT {
+		return gltf
+			.animations()
+			.next()
+			.ok_or_else(|| GltfImportError::AnimationNotFound("first animation".to_string()));
+	}
+
+	let selector = fragment
+		.strip_prefix(ANIMATION_FRAGMENT_PREFIX)
+		.ok_or_else(|| GltfImportError::AnimationNotFound(fragment.to_string()))?;
+
+	if selector.is_empty() {
+		return Err(GltfImportError::AnimationNotFound("empty selector".to_string()));
+	}
+
+	if let Ok(index) = selector.parse::<usize>() {
+		return gltf
+			.animations()
+			.nth(index)
+			.ok_or_else(|| GltfImportError::AnimationNotFound(format!("index {index}")));
+	}
+
+	gltf.animations()
+		.find(|animation| animation.name() == Some(selector))
+		.ok_or_else(|| GltfImportError::AnimationNotFound(selector.to_string()))
+}
+
+/// Marks only the source buffers needed by one selected clip so unrelated mesh payloads stay unloaded.
+pub(crate) fn required_gltf_animation_buffers(gltf: &gltf::Gltf, fragment: &str) -> Result<Vec<bool>, GltfImportError> {
+	let animation = select_gltf_animation(gltf, fragment)?;
+
+	let mut required = vec![false; gltf.buffers().len()];
+
+	for channel in animation.channels() {
+		let sampler = channel.sampler();
+
+		mark_gltf_accessor_buffers(sampler.input(), &mut required);
+
+		mark_gltf_accessor_buffers(sampler.output(), &mut required);
+	}
+
+	Ok(required)
+}
+
+/// Marks regular and sparse storage used by one accessor without allocating temporary index lists.
+pub(crate) fn mark_gltf_accessor_buffers(accessor: gltf::Accessor<'_>, required: &mut [bool]) {
+	if let Some(view) = accessor.view() {
+		required[view.buffer().index()] = true;
+	}
+
+	if let Some(sparse) = accessor.sparse() {
+		required[sparse.indices().view().buffer().index()] = true;
+
+		required[sparse.values().view().buffer().index()] = true;
+	}
+}
+
+/// Converts one glTF clip into node-indexed curves ready for a future CPU animation graph.
+pub(crate) fn import_gltf_animation(
+	gltf: &gltf::Gltf,
+	buffers: &[Cow<'_, [u8]>],
+	fragment: &str,
+	source_to_dense: &[u32],
+	skeleton: ReferenceModel<SkeletonModel>,
+) -> Result<AnimationModel, GltfImportError> {
+	let animation = select_gltf_animation(gltf, fragment)?;
+
+	let mut tracks = Vec::<NodeTrack>::with_capacity(animation.channels().count());
+
+	let mut duration = 0.0f32;
+
+	for channel in animation.channels() {
+		let target = channel.target();
+
+		let property = target.property();
+
+		if property == gltf::animation::Property::MorphTargetWeights {
+			return Err(GltfImportError::MorphTargetAnimationUnsupported);
+		}
+
+		let source_node = target.node().index();
+
+		let dense_node = *source_to_dense
+			.get(source_node)
+			.filter(|dense| **dense != u32::MAX)
+			.ok_or(GltfImportError::MissingSkinJoint)?;
+
+		let reader = channel.reader(|buffer| Some(&buffers[buffer.index()]));
+
+		let times = reader
+			.read_inputs()
+			.ok_or(GltfImportError::MissingAnimationInput)?
+			.collect::<Vec<_>>();
+
+		validate_animation_times(&times)?;
+
+		duration = duration.max(times.last().copied().unwrap_or(0.0));
+
+		let outputs = reader.read_outputs().ok_or(GltfImportError::MissingAnimationOutput)?;
+
+		let interpolation = channel.sampler().interpolation();
+
+		let track_index = match tracks.binary_search_by_key(&dense_node, |track| track.node) {
+			Ok(index) => index,
+			Err(index) => {
+				tracks.insert(
+					index,
+					NodeTrack {
+						node: dense_node,
+						translation: None,
+						rotation: None,
+						scale: None,
+					},
+				);
+
+				index
+			}
+		};
+
+		let track = &mut tracks[track_index];
+
+		// Each arm reports whether the channel replaced a track that an earlier channel already set.
+		let duplicate = match (property, outputs) {
+			(gltf::animation::Property::Translation, gltf::animation::util::ReadOutputs::Translations(values)) => {
+				// Flip Z to move from glTF's right-handed basis into the engine's left-handed one.
+				let values = values
+					.map(|value| finite_gltf_key(value, "animation vector key").map(|[x, y, z]| Vector::from_array([x, y, -z])))
+					.collect::<Result<Vec<_>, _>>()?;
+				track
+					.translation
+					.replace(make_curve(interpolation, times, values, Ok)?)
+					.is_some()
+			}
+			(gltf::animation::Property::Scale, gltf::animation::util::ReadOutputs::Scales(values)) => {
+				let values = values
+					.map(|value| finite_gltf_key(value, "animation vector key").map(Scale::from_array))
+					.collect::<Result<Vec<_>, _>>()?;
+				track.scale.replace(make_curve(interpolation, times, values, Ok)?).is_some()
+			}
+			(gltf::animation::Property::Rotation, gltf::animation::util::ReadOutputs::Rotations(values)) => {
+				// Mirroring Z negates the quaternion's X and Y components.
+				let values = values
+					.into_f32()
+					.map(|value| finite_gltf_key(value, "animation quaternion key").map(|[x, y, z, w]| [-x, -y, z, w]))
+					.collect::<Result<Vec<_>, _>>()?;
+				let curve = make_curve(interpolation, times, values, |value| {
+					Orientation::try_from_array(value).map_err(|_| GltfImportError::InvalidAnimationOutput)
+				})?;
+				track.rotation.replace(curve).is_some()
+			}
+			_ => return Err(GltfImportError::InvalidAnimationOutput),
+		};
+
+		if duplicate {
+			return Err(GltfImportError::DuplicateAnimationTrack);
+		}
+	}
+
+	Ok(AnimationModel {
+		name: animation.name().map(ToString::to_string),
+		skeleton,
+		duration,
+		// glTF stores key times in seconds without a frame rate.
+		frame_rate: None,
+		tracks,
+		// Measured once the skeleton is stored, through `AnimationModel::measure_root_displacement`.
+		root_displacement: None,
+	})
+}
+
+/// Validates the finite, non-negative, strictly increasing key order required by CPU clip evaluation.
+pub(crate) fn validate_animation_times(times: &[f32]) -> Result<(), GltfImportError> {
+	if times.is_empty()
+		|| times.iter().any(|time| !time.is_finite() || *time < 0.0)
+		|| times.windows(2).any(|pair| pair[0] >= pair[1])
+	{
+		Err(GltfImportError::InvalidAnimationTimes)
+	} else {
+		Ok(())
+	}
+}
+
+/// Rejects an animation key that has a non-finite component, naming the key kind in `context`.
+pub(crate) fn finite_gltf_key<const N: usize>(value: [f32; N], context: &'static str) -> Result<[f32; N], GltfImportError> {
+	if value.iter().any(|component| !component.is_finite()) {
+		return Err(GltfImportError::NonFinite(context));
+	}
+
+	Ok(value)
+}
+
+/// Builds one glTF sampler's curve from keys, converting each key value with `map_value` and keeping cubic spline
+/// tangents as authored.
+///
+/// Rotations normalize their values without touching derivative tangents.
+pub(crate) fn make_curve<V, T: Copy>(
+	interpolation: gltf::animation::Interpolation,
+	times: Vec<f32>,
+	values: Vec<T>,
+	map_value: impl FnMut(T) -> Result<V, GltfImportError>,
+) -> Result<Curve<V, T>, GltfImportError> {
+	match interpolation {
+		gltf::animation::Interpolation::Step if values.len() == times.len() => Ok(Curve::Step {
+			times,
+			values: values.into_iter().map(map_value).collect::<Result<_, _>>()?,
+		}),
+		gltf::animation::Interpolation::Linear if values.len() == times.len() => Ok(Curve::Linear {
+			times,
+			values: values.into_iter().map(map_value).collect::<Result<_, _>>()?,
+		}),
+		gltf::animation::Interpolation::CubicSpline if values.len() == times.len().saturating_mul(3) => {
+			Curve::cubic_spline_from_triplets(times, values.as_chunks::<3>().0, map_value)
+		}
+		_ => Err(GltfImportError::InvalidAnimationOutput),
+	}
+}
+
+/// Imports one mesh-node skin and adjusts source inverse binds for the handler's flattened bind-pose vertices.
+pub(crate) fn import_gltf_skin_binding(
+	node: &gltf::Node<'_>,
+	buffers: &[Cow<'_, [u8]>],
+	graph: &GltfNodeGraph,
+) -> Result<SkinBinding, GltfImportError> {
+	let skin = node.skin().ok_or(GltfImportError::MissingSkin)?;
+
+	let joint_count = skin.joints().count();
+
+	if joint_count > MAX_SKIN_JOINTS {
+		return Err(GltfImportError::TooManySkinJoints);
+	}
+
+	let source_global = *graph
+		.source_global_transforms
+		.get(node.index())
+		.ok_or(GltfImportError::MissingSkinJoint)?;
+
+	invertible_determinant(&source_global).ok_or(GltfImportError::SingularMeshTransform)?;
+
+	let inverse_source_global = source_global.inverse();
+
+	let handedness = handedness_matrix();
+
+	let reader = skin.reader(|buffer| Some(&buffers[buffer.index()]));
+
+	let remap_joint = |joint: gltf::Node<'_>| {
+		graph
+			.source_to_dense
+			.get(joint.index())
+			.filter(|dense| **dense != u32::MAX)
+			.copied()
+			.map(SkinJoint::Node)
+			.ok_or(GltfImportError::MissingSkinJoint)
+	};
+
+	let inverse_binds = reader.read_inverse_bind_matrices();
+
+	if inverse_binds
+		.as_ref()
+		.is_some_and(|inverse_binds| inverse_binds.len() != joint_count)
+	{
+		return Err(GltfImportError::MismatchedInverseBindMatrices);
+	}
+
+	// A skin without inverse bind matrices binds every joint with the identity.
+	let inverse_binds = inverse_binds
+		.into_iter()
+		.flatten()
+		.map(mat4_from_columns)
+		.chain(std::iter::repeat(math::Matrix::identity()));
+
+	let mut entries = Vec::with_capacity(joint_count);
+
+	for (joint, inverse_bind) in skin.joints().zip(inverse_binds) {
+		entries.push(SkinPaletteEntry {
+			joint: remap_joint(joint)?,
+			adjusted_inverse_bind_matrix: adjust_gltf_inverse_bind(inverse_bind, inverse_source_global, handedness)?,
+		});
+	}
+
+	Ok(SkinBinding { entries })
+}
+
+/// Converts one source inverse bind into the flattened left-handed vertex basis used by the mesh resource.
+pub(crate) fn adjust_gltf_inverse_bind(
+	inverse_bind: math::Matrix,
+	inverse_source_global: math::Matrix,
+	handedness: math::Matrix,
+) -> Result<AffineMatrix, GltfImportError> {
+	validate_finite_matrix(&inverse_bind, "inverse bind matrix")?;
+
+	validate_affine_matrix(&inverse_bind, "matrix")?;
+
+	// Vertices are flattened by S*G, so S*IBM*inverse(G)*S keeps
+	// J_lh*adjustedIBM*flattenedVertex equivalent to S*J*IBM*vertex.
+	let adjusted = handedness * inverse_bind * inverse_source_global * handedness;
+
+	validate_finite_matrix(&adjusted, "adjusted inverse bind matrix")?;
+
+	validate_affine_matrix(&adjusted, "matrix after coordinate conversion")?;
+
+	Ok(AffineMatrix::from_matrix(adjusted))
+}
+
+/// Reads one primitive's normalized vertex influences without staging per-primitive vectors.
+///
+/// Validates first that every influence set is paired and holds one value per vertex, so the returned iterator yields
+/// exactly `vertex_count` items.
+pub(crate) fn gltf_vertex_skin<'a, 'document, F>(
+	reader: &gltf::mesh::Reader<'document, 'a, F>,
+	vertex_count: usize,
+	joint_count: usize,
+) -> Result<impl ExactSizeIterator<Item = Result<VertexSkin, GltfImportError>> + use<'a, F>, GltfImportError>
+where
+	F: Clone + Fn(gltf::Buffer<'document>) -> Option<&'a [u8]>,
+{
+	let read_set = |set| match (reader.read_joints(set), reader.read_weights(set)) {
+		(Some(joints), Some(weights)) => Ok(Some((joints.into_u16(), weights.into_f32()))),
+		(None, None) => Ok(None),
+		_ => Err(GltfImportError::UnpairedSkinAttributes(set)),
+	};
+	let (set0_joints, set0_weights) = read_set(0)?.ok_or(GltfImportError::MissingSkinAttributes)?;
+	let mut set1 = read_set(1)?;
+
+	if set0_joints.len() != vertex_count
+		|| set0_weights.len() != vertex_count
+		|| set1
+			.as_ref()
+			.is_some_and(|(joints, weights)| joints.len() != vertex_count || weights.len() != vertex_count)
+	{
+		return Err(GltfImportError::MismatchedSkinAttributeCount);
+	}
+
+	Ok(set0_joints.zip(set0_weights).map(move |(joints, weights)| {
+		let mut influences = [(0u16, 0.0f32); 8];
+		for influence in 0..4 {
+			influences[influence] = (joints[influence], weights[influence]);
+		}
+		let influence_count = if let Some((joints, weights)) = &mut set1 {
+			// Every stream was checked to hold `vertex_count` values, so set 1 cannot end before set 0.
+			let (Some(joints), Some(weights)) = (joints.next(), weights.next()) else {
+				return Err(GltfImportError::MismatchedSkinAttributeCount);
+			};
+			for influence in 0..4 {
+				influences[influence + 4] = (joints[influence], weights[influence]);
+			}
+			8
+		} else {
+			4
+		};
+
+		for &(joint, weight) in &influences[..influence_count] {
+			if joint as usize >= joint_count {
+				return Err(GltfImportError::SkinJointOutOfRange);
+			}
+			if !weight.is_finite() || weight < 0.0 {
+				return Err(GltfImportError::InvalidSkinWeight);
+			}
+		}
+		influences[..influence_count]
+			.sort_unstable_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+		let total = influences[..4].iter().map(|(_, weight)| *weight).sum::<f32>();
+		if !total.is_finite() || total <= f32::EPSILON {
+			return Err(GltfImportError::InvalidSkinWeight);
+		}
+		Ok(VertexSkin {
+			joints: std::array::from_fn(|influence| influences[influence].0),
+			weights: std::array::from_fn(|influence| influences[influence].1 / total),
+		})
+	}))
+}
+
+/// Validates the paired influence sets a skinned instance of `primitive` consumes.
+pub(crate) fn validate_gltf_skin_attribute_sets(primitive: &gltf::Primitive<'_>) -> Result<(), GltfImportError> {
+	let mut joints = [false; 2];
+
+	let mut weights = [false; 2];
+
+	for (semantic, _) in primitive.attributes() {
+		match semantic {
+			gltf::Semantic::Joints(set) | gltf::Semantic::Weights(set) if set > 1 => {
+				return Err(GltfImportError::UnsupportedSkinAttributeSet(set));
+			}
+			gltf::Semantic::Joints(set) => joints[set as usize] = true,
+			gltf::Semantic::Weights(set) => weights[set as usize] = true,
+			_ => {}
+		}
+	}
+
+	for set in 0..=1 {
+		if joints[set] != weights[set] {
+			return Err(GltfImportError::UnpairedSkinAttributes(set as u32));
+		}
+	}
+
+	if !joints[0] {
+		return Err(GltfImportError::MissingSkinAttributes);
+	}
+
+	Ok(())
+}
+
+/// Keeps the existing shared-layout policy for rendering attributes while retaining aligned skin streams for mixed meshes.
+pub(crate) fn include_skin_vertex_layout(
+	mut normalized: Vec<VertexComponent>,
+	vertex_layouts: &[Vec<VertexComponent>],
+) -> Result<Vec<VertexComponent>, GltfImportError> {
+	let has_joints = vertex_layouts
+		.iter()
+		.flatten()
+		.any(|component| component.semantic == VertexSemantics::Joints);
+
+	let has_weights = vertex_layouts
+		.iter()
+		.flatten()
+		.any(|component| component.semantic == VertexSemantics::Weights);
+
+	if has_joints != has_weights {
+		return Err(GltfImportError::UnpairedSkinAttributes(0));
+	}
+
+	if has_joints {
+		for component in [VertexSemantics::Joints, VertexSemantics::Weights].map(VertexComponent::canonical) {
+			if !normalized.iter().any(|existing| existing.semantic == component.semantic) {
+				normalized.push(component);
+			}
+		}
+	}
+
+	Ok(normalized)
+}

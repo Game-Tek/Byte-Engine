@@ -2,13 +2,15 @@
 	clippy::disallowed_types,
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
+pub mod read_target;
+
 use std::{fmt::Debug, ops::Range, sync::Arc};
 
 use memmap2::{Mmap, MmapOptions};
 
 use super::{ReadTargets, ReadTargetsMut};
 use super::{ResourcePayloadEncoding, compression};
-use crate::{StreamDescription, r#async::BoxedFuture, stream::StreamMut};
+use crate::{StreamDescription, r#async::BoxedFuture, resource::stream::StreamMut};
 
 #[derive(Debug)]
 /// The `ResourceReaderBacking` enum provides reusable, reader-owned storage for resource bytes.

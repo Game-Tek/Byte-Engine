@@ -1,7 +1,7 @@
 //! Adapters between the graphics application and external event protocols.
 //!
 //! [`process_default_window_input`] records into the device classes installed by
-//! [`super::setup_default_input`]. `setup_default_dmx` is optional and should
+//! [`GraphicsApplication::setup_default_input`]. `GraphicsApplication::setup_default_dmx` is optional and should
 //! only be installed by applications that publish color values to Art-Net.
 
 #[cfg(feature = "dmx")]
@@ -13,75 +13,79 @@ use std::{
 #[cfg(feature = "dmx")]
 use artnet_protocol::{ArtCommand, ArtTalkToMe, Output, Poll};
 #[cfg(feature = "dmx")]
+use resource_management::parameters::{Parameter, Parameters as _};
+#[cfg(feature = "dmx")]
 use utils::RGBA;
 
 #[cfg(feature = "dmx")]
 use super::GraphicsApplication;
-use crate::input;
 #[cfg(feature = "dmx")]
-use crate::{
-	application::{Events, Parameter, parameters::Parameters as _, thread::Thread},
-	core::listener::{DefaultListener, Listener as _},
+use crate::core::{
+	messaging::listener::{DefaultListener, Listener as _},
+	execution::thread::{Events, Thread},
 };
+use crate::input;
 
-/// Starts an Art-Net worker that publishes received [`RGBA`] values as DMX
-/// output.
 #[cfg(feature = "dmx")]
-pub fn setup_default_dmx(application: &mut GraphicsApplication, mut receiver: DefaultListener<RGBA>) {
-	let parameters = application.parameters().scope("artnet");
-	let bind_address = parse_artnet_ipv4_parameter(parameters.get_parameter("bind-address"), Ipv4Addr::UNSPECIFIED);
-	let poll_target = parse_artnet_ipv4_parameter(parameters.get_parameter("poll-target"), Ipv4Addr::BROADCAST);
+impl GraphicsApplication {
+	/// Starts an Art-Net worker that publishes received [`RGBA`] values as DMX
+	/// output.
+	pub fn setup_default_dmx(&mut self, mut receiver: DefaultListener<RGBA>) {
+		let parameters = self.parameters().scope("artnet");
+		let bind_address = parse_artnet_ipv4_parameter(parameters.get_parameter("bind-address"), Ipv4Addr::UNSPECIFIED);
+		let poll_target = parse_artnet_ipv4_parameter(parameters.get_parameter("poll-target"), Ipv4Addr::BROADCAST);
 
-	application
-		.threads
-		.push(Thread::new(application.application.events().listener(), move |mut events| {
-			const ARTNET_PORT: u16 = 6454;
+		self
+			.threads
+			.push(Thread::new(self.application.events().listener(), move |mut events| {
+				const ARTNET_PORT: u16 = 6454;
 
-			let socket = UdpSocket::bind((bind_address, ARTNET_PORT)).unwrap();
-			let target = (poll_target, ARTNET_PORT);
-			socket.set_broadcast(true).unwrap();
+				let socket = UdpSocket::bind((bind_address, ARTNET_PORT)).unwrap();
+				let target = (poll_target, ARTNET_PORT);
+				socket.set_broadcast(true).unwrap();
 
-			loop {
-				if matches!(events.read(), Some(Events::Close)) {
-					return;
-				}
+				loop {
+					if matches!(events.read(), Some(Events::Close)) {
+						return;
+					}
 
-				let poll = ArtCommand::Poll(Poll {
-					talk_to_me: ArtTalkToMe::EMIT_CHANGES,
-					diagnostics_priority: 0,
-					..Poll::default()
-				})
-				.write_to_buffer()
-				.unwrap();
-				socket.send_to(&poll, target).unwrap();
-				socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+					let poll = ArtCommand::Poll(Poll {
+						talk_to_me: ArtTalkToMe::EMIT_CHANGES,
+						diagnostics_priority: 0,
+						..Poll::default()
+					})
+					.write_to_buffer()
+					.unwrap();
+					socket.send_to(&poll, target).unwrap();
+					socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
 
-				while let Some(color) = receiver.read() {
-					let to_u8 = |value: f32| (value * 255.0).clamp(0.0, 255.0) as u8;
-					let data = [to_u8(color.r), to_u8(color.g), to_u8(color.b), 0, 0, 0, 0];
-					let command = ArtCommand::Output(Output {
-						data: data.to_vec().into(),
-						port_address: 0.into(),
-						..Output::default()
-					});
-					let bytes = match command.write_to_buffer() {
-						Ok(bytes) => bytes,
-						Err(error) => {
+					while let Some(color) = receiver.read() {
+						let to_u8 = |value: f32| (value * 255.0).clamp(0.0, 255.0) as u8;
+						let data = [to_u8(color.r), to_u8(color.g), to_u8(color.b), 0, 0, 0, 0];
+						let command = ArtCommand::Output(Output {
+							data: data.to_vec().into(),
+							port_address: 0.into(),
+							..Output::default()
+						});
+						let bytes = match command.write_to_buffer() {
+							Ok(bytes) => bytes,
+							Err(error) => {
+								log::warn!(
+									"Failed to serialize an Art-Net output packet. The most likely cause is that the DMX payload or universe is invalid: {error}"
+								);
+								continue;
+							}
+						};
+
+						if let Err(error) = socket.send_to(&bytes, target) {
 							log::warn!(
-								"Failed to serialize an Art-Net output packet. The most likely cause is that the DMX payload or universe is invalid: {error}"
+								"Failed to send an Art-Net output packet. The most likely cause is that the node address is unreachable from this host: {error}"
 							);
-							continue;
 						}
-					};
-
-					if let Err(error) = socket.send_to(&bytes, target) {
-						log::warn!(
-							"Failed to send an Art-Net output packet. The most likely cause is that the node address is unreachable from this host: {error}"
-						);
 					}
 				}
-			}
-		}));
+			}));
+	}
 }
 
 #[cfg(feature = "dmx")]
@@ -99,7 +103,108 @@ fn parse_artnet_ipv4_parameter(parameter: Option<&Parameter>, default: Ipv4Addr)
 	})
 }
 
-impl crate::core::message::Message for ghi::window::Event {}
+impl crate::core::messaging::message::Message for ghi::platform::window::Event {}
+
+/// Registers a device class for each tracked device of an XR display, with a trigger for each of its `controls`, and
+/// creates one device per class, so XR input can be bound like any other.
+///
+/// Call it once, when the renderer opens the display. It returns the devices it created, which take the display's
+/// [outputs](/docs/reference/xr#outputs). Next, record the display's events with [`process_default_xr_input`]. See
+/// [Devices](/docs/reference/xr#devices).
+pub fn register_xr_input<A: std::alloc::Allocator + Clone>(
+	collector: &mut input::InputCollector<A>,
+	controls: &[ghi::platform::xr::Control],
+) -> smallvec::SmallVec<[input::DeviceHandle; 3]> {
+	let mut classes = smallvec::SmallVec::<[(ghi::platform::xr::Device, input::devices::device::DeviceClassHandle); 3]>::new();
+	for control in controls {
+		let class = match classes.iter().find(|(device, _)| *device == control.device) {
+			Some((_, class)) => *class,
+			None => {
+				let class = collector.register_device_class(control.device.class_name());
+				classes.push((control.device, class));
+				class
+			}
+		};
+		// The trigger's name is the control's path without its class, such as `Trigger` for `LeftHand.Trigger`.
+		let name = control.name.rsplit_once('.').map_or(control.name, |(_, name)| name);
+		match control.default {
+			ghi::platform::xr::ControlValue::Bool(value) => {
+				collector.register_trigger(&class, name, input::mapping::trigger::TriggerDescription::new(value));
+			}
+			ghi::platform::xr::ControlValue::Float(value) => {
+				collector.register_trigger(&class, name, input::mapping::trigger::TriggerDescription::new(value));
+			}
+			ghi::platform::xr::ControlValue::Circle([x, y]) => {
+				collector.register_trigger(
+					&class,
+					name,
+					input::mapping::trigger::TriggerDescription::new(input::Circle::new(x, y)),
+				);
+			}
+			ghi::platform::xr::ControlValue::Vector3([x, y, z]) => {
+				collector.register_trigger(
+					&class,
+					name,
+					input::mapping::trigger::TriggerDescription::new(input::Axis3::new(x, y, z)),
+				);
+			}
+			ghi::platform::xr::ControlValue::Quaternion(value) => {
+				collector.register_trigger(&class, name, input::mapping::trigger::TriggerDescription::new(value));
+			}
+		}
+	}
+	classes.iter().map(|(_, class)| collector.create_device(class)).collect()
+}
+
+/// Converts an output value an application set to the value an XR display takes, or `None` for a type no XR control
+/// has, such as a color.
+pub fn xr_output_value(value: input::Value) -> Option<ghi::platform::xr::ControlValue> {
+	match value {
+		input::Value::Bool(value) => Some(ghi::platform::xr::ControlValue::Bool(value)),
+		input::Value::Float(value) => Some(ghi::platform::xr::ControlValue::Float(value)),
+		input::Value::Vector3(value) => Some(ghi::platform::xr::ControlValue::Vector3([value.x, value.y, value.z])),
+		input::Value::Circle(value) => Some(ghi::platform::xr::ControlValue::Circle([value.x(), value.y()])),
+		input::Value::Sphere(value) => Some(ghi::platform::xr::ControlValue::Vector3([value.x(), value.y(), value.z()])),
+		input::Value::Quaternion(value) => Some(ghi::platform::xr::ControlValue::Quaternion(value)),
+		_ => None,
+	}
+}
+
+/// Records one XR display event into the devices [`register_xr_input`] created.
+///
+/// When the display takes focus away or stops being shown, the seat's queued and retained records are discarded and the
+/// function returns `true`, as [`process_default_window_input`] does for a window that loses focus. Cancel your sinks'
+/// held actions when it does.
+pub fn process_default_xr_input<A: std::alloc::Allocator + Clone>(
+	collector: &mut input::InputCollector<A>,
+	event: ghi::platform::xr::Event,
+) -> bool {
+	let seat = input::SeatHandle::stub();
+	match event {
+		ghi::platform::xr::Event::Input { device, control, value } => {
+			let Some(device) = collector
+				.devices_by_class_name(device.class_name())
+				.and_then(|mut devices| devices.next())
+			else {
+				return false;
+			};
+			let value = match value {
+				ghi::platform::xr::ControlValue::Bool(value) => input::Value::Bool(value),
+				ghi::platform::xr::ControlValue::Float(value) => input::Value::Float(value),
+				ghi::platform::xr::ControlValue::Circle([x, y]) => input::Value::Circle(input::Circle::new(x, y)),
+				ghi::platform::xr::ControlValue::Vector3([x, y, z]) => input::Value::Vector3(input::Axis3::new(x, y, z)),
+				ghi::platform::xr::ControlValue::Quaternion(value) => input::Value::Quaternion(value),
+			};
+			collector.record(seat, device, input::TriggerReference::Name(control), value, None);
+			false
+		}
+		ghi::platform::xr::Event::Unfocused | ghi::platform::xr::Event::Hidden => {
+			collector.reset_seat(seat);
+			true
+		}
+		ghi::platform::xr::Event::Visible | ghi::platform::xr::Event::Focused | ghi::platform::xr::Event::Closed => false,
+	}
+}
 
 /// Records a GHI window event into the standard pointer, mouse, and keyboard devices, as used in `window`, the handle
 /// of the window the event came from, which the actions it resolves report.
@@ -109,24 +214,24 @@ impl crate::core::message::Message for ghi::window::Event {}
 /// returns `true`. Cancel your sinks' held actions when it does.
 pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 	collector: &mut input::InputCollector<A>,
-	event: ghi::window::Events,
-	window: Option<crate::core::factory::Handle>,
+	event: ghi::platform::window::Events,
+	window: Option<crate::core::handle::Handle>,
 ) -> bool {
 	let seat = input::SeatHandle::stub();
 	if let Some((device, trigger, value)) = translate(collector, event) {
 		let trigger = input::TriggerReference::Name(trigger);
 		match event {
-			ghi::window::Events::Key { repeat: true, .. } => collector.record_repeat(seat, device, trigger, window),
+			ghi::platform::window::Events::Key { repeat: true, .. } => collector.record_repeat(seat, device, trigger, window),
 			_ => collector.record(seat, device, trigger, value, window),
 		}
 		return false;
 	}
 	let interrupted = matches!(
 		event,
-		ghi::window::Events::Resize { .. }
-			| ghi::window::Events::FocusChanged(false)
-			| ghi::window::Events::Minimize
-			| ghi::window::Events::Close
+		ghi::platform::window::Events::Resize { .. }
+			| ghi::platform::window::Events::FocusChanged(false)
+			| ghi::platform::window::Events::Minimize
+			| ghi::platform::window::Events::Close
 	);
 	if interrupted {
 		collector.reset_seat(seat);
@@ -140,9 +245,9 @@ pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 /// register.
 fn translate<A: std::alloc::Allocator + Clone>(
 	collector: &input::InputCollector<A>,
-	event: ghi::window::Events,
+	event: ghi::platform::window::Events,
 ) -> Option<(input::DeviceHandle, &'static str, input::Value)> {
-	use ghi::window::{Events, PointingDevice, input::MouseKeys};
+	use ghi::platform::window::{Events, PointingDevice, input::MouseKeys};
 
 	// Each class names its controls with its own prefix.
 	let pointing = |device: PointingDevice, pointer: &'static str, mouse: &'static str| match device {
@@ -180,8 +285,8 @@ fn translate<A: std::alloc::Allocator + Clone>(
 /// Names the keyboard trigger a window key drives, from [`input::utils::KEYBOARD_KEYS`].
 ///
 /// The match is exhaustive, so a key added to the window layer cannot be dropped silently.
-fn keyboard_trigger(key: ghi::window::input::Keys) -> &'static str {
-	use ghi::window::input::Keys;
+fn keyboard_trigger(key: ghi::platform::window::input::Keys) -> &'static str {
+	use ghi::platform::window::input::Keys;
 
 	match key {
 		Keys::A => "Keyboard.A",
@@ -284,7 +389,7 @@ fn keyboard_trigger(key: ghi::window::input::Keys) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-	use ghi::window::{Events, PointingDevice, Seat, input::MouseKeys};
+	use ghi::platform::window::{Events, PointingDevice, Seat, input::MouseKeys};
 
 	use super::*;
 	use crate::input::utils::{register_keyboard_device_class, register_mouse_device_class, register_pointer_device_class};
@@ -334,7 +439,7 @@ mod tests {
 
 	#[test]
 	fn every_window_key_drives_a_registered_keyboard_trigger() {
-		use ghi::window::input::Keys;
+		use ghi::platform::window::input::Keys;
 
 		for key in [
 			Keys::A,
@@ -531,14 +636,14 @@ mod tests {
 			button: MouseKeys::Left,
 		};
 		for interruption in [
-			ghi::window::Events::FocusChanged(false),
-			ghi::window::Events::Resize {
+			ghi::platform::window::Events::FocusChanged(false),
+			ghi::platform::window::Events::Resize {
 				width: 4,
 				height: 4,
 				scale: 1.0,
 			},
-			ghi::window::Events::Minimize,
-			ghi::window::Events::Close,
+			ghi::platform::window::Events::Minimize,
+			ghi::platform::window::Events::Close,
 		] {
 			assert!(!process_default_window_input(&mut collector, press, None));
 			assert!(process_default_window_input(&mut collector, interruption, None));
@@ -546,12 +651,12 @@ mod tests {
 		}
 		assert!(!process_default_window_input(
 			&mut collector,
-			ghi::window::Events::FocusChanged(true),
+			ghi::platform::window::Events::FocusChanged(true),
 			None
 		));
 		assert!(!process_default_window_input(
 			&mut collector,
-			ghi::window::Events::Maximize,
+			ghi::platform::window::Events::Maximize,
 			None
 		));
 	}

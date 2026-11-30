@@ -6,12 +6,12 @@
 //! back to entities; see the pipeline manager's screen queries.
 
 use ghi::context::ContextCreate as _;
-use ghi::frame::Frame as _;
+use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
 use super::{ComputeStage, Pipelines};
 use crate::rendering::PipelineManagerClient;
-use crate::rendering::pipelines::visibility::set_layouts;
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 
 /// The most queries one sink reads in a frame, as `layouts/screen_query.besl` spells `SCREEN_QUERY_CAPACITY`.
 pub(crate) const SCREEN_QUERY_CAPACITY: usize = 16;
@@ -56,7 +56,7 @@ impl ScreenQueryPass {
 	) -> Self {
 		let points = context.build_buffer(super::frame_buffer("Screen Query Points"));
 		let instances = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Screen Query Instances"),
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Screen Query Instances"),
 		);
 		// Each frame copies the instances here, so the CPU reads a completed frame's copy while later frames run.
 		let readback = context.build_buffer(super::readback_buffer("Screen Query Readback"));

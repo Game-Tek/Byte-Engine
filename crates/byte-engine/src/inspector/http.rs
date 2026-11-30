@@ -15,17 +15,17 @@ use oxhttp::{
 	ListeningServer, Server,
 	model::{Body, Method, Request, Response, StatusCode},
 };
+use resource_management::parameters::Parameters;
 use serde::{Deserialize, Serialize};
 
-use crate::application::parameters::Parameters;
 use crate::{
-	application::LoopWaker,
 	configuration::ConfigurationValue,
-	core::{EntityHandle, factory::Handle},
+	core::{EntityHandle, handle::Handle, execution::waker::LoopWaker},
 	inspector::{
-		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotCapture,
-		ScreenshotError, ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
+		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotError,
+		ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
 	},
+	rendering::renderer::ScreenshotCapture,
 };
 
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,11 +46,11 @@ const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `POST /messages` accepts message types registered through
 /// [`DefaultInspector::register_message`]. To move an entity, send a JSON object with
 /// `type: "TransformationUpdate"`, its numeric `target` handle, and the complete
-/// reflected [`Transform`](crate::gameplay::Transform) payload. To remove an
+/// reflected [`Transform`](crate::simulation::space::Transform) payload. To remove an
 /// entity, send `type: "Delete"` or `type: "Destroy"` with its target and a
 /// reflected unit payload represented by JSON `null`.
 /// To drive a named action created through
-/// [`GraphicsApplication::world`](crate::application::graphics::GraphicsApplication::world),
+/// `GraphicsApplication::world`,
 /// resolve its target with `GET /entities?name=<action>` and send `type:
 /// "TriggerAction"` with a reflected [`Value`](crate::input::Value).
 ///
@@ -911,25 +911,28 @@ mod tests {
 	};
 
 	use math::Point;
+	use resource_management::parameters::Parameter;
 
 	use super::HttpInspectorServer;
+	use crate::rendering::renderer::ScreenshotCapture;
 	use crate::{
-		application::{Events, Parameter},
 		configuration::Configuration,
 		core::{
 			Creator as _, EntityHandle,
-			channel::{Channel as _, DefaultChannel},
-			factory::Handle,
-			listener::{DefaultListener, Listener as _},
-			message::DeleteMessage,
-			message_bus::MessageBus,
+			messaging::channel::Channel as _,
+			handle::Handle,
+			messaging::listener::{DefaultListener, Listener as _},
+			messaging::message::DeleteMessage,
+			messaging::message_bus::MessageBus,
+			execution::thread::Events,
 		},
-		gameplay::{Name, Transform, TransformationUpdate},
+		gameplay::Name,
 		inspector::{
-			DESTROY_MESSAGE_TYPE, DefaultInspector, ScreenshotCapture, ScreenshotError, ScreenshotFormat, ScreenshotSelection,
-			Screenshots, TRANSFORMATION_UPDATE_MESSAGE_TYPE, screenshot::ScreenshotBroker,
+			DESTROY_MESSAGE_TYPE, DefaultInspector, ScreenshotError, ScreenshotFormat, ScreenshotSelection, Screenshots,
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE, screenshot::ScreenshotBroker,
 		},
-		metrics::{MetricKind, Metrics, TickClock},
+		core::metrics::{MetricKind, Metrics, TickClock},
+		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector with live future-only control and transform listeners.
@@ -940,7 +943,7 @@ mod tests {
 		DefaultListener<Events>,
 		DefaultListener<TransformationUpdate>,
 	) {
-		let events = DefaultChannel::new();
+		let events = crate::core::standalone::channel();
 		let event_listener = events.listener();
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
@@ -1040,13 +1043,13 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let messages = message_bus.new_scope("http-observation-test");
 		let inspector = EntityHandle::from(DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages.clone(),
 			Arc::new(Metrics::new()),
 		));
 		// TEMPORARY PATCH: the entity query lists only entities with a transform; see `DefaultInspector::entities`.
-		let entity: Handle = messages.create("crate".to_string()).with(Transform::identity()).into();
+		let entity: Handle = messages.create("crate".to_string()).with(Transform::identity()).handle();
 		let generic_messages = messages.channel::<Option<u32>>();
 		let _generic_listener = generic_messages.listener();
 		generic_messages.send(Some(7));
@@ -1081,7 +1084,7 @@ mod tests {
 		let names = messages.factory::<Name>();
 		let transforms = messages.factory::<Transform>();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -1567,7 +1570,7 @@ mod tests {
 		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
 		let server = TestServer::new(inspector.clone());
 		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
-		let ticks = crate::metrics::TICK_CAPACITY as u64 + 6;
+		let ticks = crate::core::metrics::TICK_CAPACITY as u64 + 6;
 		for tick in 0..ticks {
 			end_test_tick(&inspector, tick);
 		}
@@ -1657,7 +1660,7 @@ mod tests {
 		let mut deletions = deletion_messages.listener();
 		let entities = messages.factory::<String>();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),

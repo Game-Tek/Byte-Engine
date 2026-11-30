@@ -128,7 +128,7 @@ impl<T> Subscriber<T> {
 
 /// A subscriber is the reactive source of a watch: each write is a change, and the value is cloned into the
 /// reactive value's own slot, reusing its storage, so no lock is held while the component works with it.
-impl<T: Clone + 'static, C: 'static> crate::ui::reactive::Source<C> for Subscriber<T> {
+impl<T: Clone + 'static, C: 'static> crate::ui::Source<C> for Subscriber<T> {
 	type Value = T;
 
 	fn poll_update(&mut self, latest: &mut Option<T>, cx: &mut Context<'_>) -> Poll<()> {

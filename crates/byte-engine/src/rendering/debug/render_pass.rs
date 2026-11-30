@@ -1,6 +1,6 @@
 /// The `DebugMeshRenderPass` struct composites wireframe diagnostic meshes over one sink's current color image.
 ///
-/// Register it through [`crate::application::graphics::setup_debug_mesh_render_pass`].
+/// Register it through `crate::application::graphics::GraphicsApplication::setup_debug_mesh_render_pass`.
 /// Register that setup after tone mapping, all other post-processing, and any
 /// overlay it should cover to keep debug colors unchanged and on top. The pass
 /// can also run before tone mapping when post-processed, scene-linear debug
@@ -23,14 +23,14 @@ impl DebugMeshRenderPass {
 		// Raster into a sampleable image even when this pass is terminal because a
 		// swapchain cannot be both a raster attachment and the generic copy output.
 		let working_color = render_pass_builder.create_render_target(
-			ghi::image::Builder::new(
+			ghi::resources::image::Builder::new(
 				crate::rendering::SCENE_COLOR_FORMAT,
 				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage,
 			)
 			.name("Debug Mesh Working"),
 		);
 		let output = render_pass_builder.create_main_render_target(
-			ghi::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
+			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
 				.name("Debug Meshes"),
 		);
 
@@ -38,8 +38,8 @@ impl DebugMeshRenderPass {
 		let depth_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/debug/depth.pipeline");
 		let overlay_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/debug/overlay.pipeline");
 		let working_color_handle = ghi::BaseImageHandle::from(working_color);
-		let source_copy = ImageBypassPass::new(render_pass_builder, source, working_color_handle);
-		let output_copy = ImageBypassPass::new(render_pass_builder, working_color_handle, output);
+		let source_copy = render_pass_builder.bypass_copy(source, working_color_handle);
+		let output_copy = render_pass_builder.bypass_copy(working_color_handle, output);
 
 		Self {
 			pipeline_manager,
@@ -296,7 +296,7 @@ mod tests {
 	use maths_rs::Vec4f;
 
 	use super::*;
-	use crate::rendering::shader_vm_test::{IDENTITY_MATRIX, compile, link_program, run_at};
+	use crate::rendering::shaders::shader_vm_test::{IDENTITY_MATRIX, compile, link_program, run_at};
 
 	const DEBUG_VERTEX_BESL: &str = include_str!("../../../assets/rendering/debug/vertex.besl");
 	const DEBUG_FRAGMENT_BESL: &str = include_str!("../../../assets/rendering/debug/fragment.besl");
@@ -398,11 +398,11 @@ mod tests {
 }
 
 use ghi::{
-	command_buffer::{
+	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 	},
-	frame::Frame as _,
+	submission::frame::Frame as _,
 };
 use math::{Matrix, Orientation, Point, UnitVector, Vector, orientation_from_direction};
 use maths_rs::{
@@ -414,6 +414,6 @@ use super::scene_manager::MeshKind;
 use crate::rendering::{
 	Sink,
 	debug::{DebugDepthMode, DebugSceneManager, DebugShape},
+	render_pass::bypass::ImageBypassPass,
 	render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, allocate_render_command},
-	render_passes::blit::ImageBypassPass,
 };

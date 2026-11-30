@@ -3,8 +3,8 @@
 use resource_management::{
 	Reference,
 	resources::{
-		animation::{Animation, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
-		skeleton::{LocalTransform, Skeleton, SkeletonNode},
+		geometry::animation::{Animation, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
+		geometry::skeleton::{LocalTransform, Skeleton, SkeletonNode},
 	},
 };
 
@@ -157,7 +157,7 @@ impl AnimationGraphBenchmarkFixture {
 			players,
 			graph: &mut self.graph,
 			pool: &mut self.pool,
-			alley: crate::core::alley::Alley::new(),
+			alley: crate::core::execution::alley::Alley::new(),
 			requests: CharacterRequests {
 				benchmark: self.benchmark,
 				initial: self.initial,
@@ -232,7 +232,7 @@ pub struct AnimationGraphCharactersState<'fixture> {
 	pool: &'fixture mut AnimationPool,
 	requests: CharacterRequests,
 	/// The lanes a crowd spreads over, one for each hardware thread as an application's alley has.
-	alley: crate::core::alley::Alley,
+	alley: crate::core::execution::alley::Alley,
 }
 
 impl AnimationGraphCharactersState<'_> {

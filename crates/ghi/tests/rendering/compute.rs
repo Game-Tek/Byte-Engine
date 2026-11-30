@@ -13,7 +13,7 @@ pub(super) fn unordered_dispatches_write_their_own_rows(
 	queue_handle: QueueHandle,
 	shader_key: Option<u64>,
 ) {
-	let shader = ghi::shader::compile(
+	let shader = ghi::resources::shader::compile(
 		"GHI unordered dispatch test compute shader",
 		ShaderSource::PlatformNative {
 			glsl: "
@@ -67,15 +67,15 @@ pub(super) fn unordered_dispatches_write_their_own_rows(
 	.expect(
 		"Failed to compile the unordered dispatch test compute shader. The most likely cause is invalid native shader source.",
 	);
-	let image_resource = ghi::shader::ShaderResourceDescriptor::single(
-		ghi::shader::ResourceSlot::new(0),
-		ghi::shader::ResourceKind::StorageImage,
+	let image_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(0),
+		ghi::resources::shader::ResourceKind::StorageImage,
 		ghi::AccessPolicies::WRITE,
 	);
 	let layout = ghi::DescriptorSetLayout::new("Unordered Dispatch Target", [image_resource]);
 	let (source, lent_code) = match (&shader, shader_key) {
-		(CompiledShaderSource::SPIRV(code), Some(key)) => (ghi::shader::Sources::KeyedSPIRV { key, code }, Some(code)),
-		(CompiledShaderSource::SPIRV(code), None) => (ghi::shader::Sources::SPIRV(code.clone().into()), None),
+		(CompiledShaderSource::SPIRV(code), Some(key)) => (ghi::resources::shader::Sources::KeyedSPIRV { key, code }, Some(code)),
+		(CompiledShaderSource::SPIRV(code), None) => (ghi::resources::shader::Sources::SPIRV(code.clone().into()), None),
 		_ => (shader.as_source(), None),
 	};
 	let compute_shader = device
@@ -93,7 +93,7 @@ pub(super) fn unordered_dispatches_write_their_own_rows(
 	));
 	let extent = Extent::rectangle(4, 2);
 	let image = device.build_image(
-		ghi::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource | Uses::Clear)
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource | Uses::Clear)
 			.name("Unordered Dispatch Target")
 			.extent(extent),
 	);
@@ -221,7 +221,7 @@ pub(super) fn bound_buffer_struct_members_read_at_their_offsets(
 		ShaderParameter::new(&kernel, ShaderTypes::Compute),
 	));
 	let parameters = device.build_buffer::<[f32]>(
-		ghi::buffer::Builder::new(Uses::Storage)
+		ghi::resources::buffer::Builder::new(Uses::Storage)
 			.name("Bound Buffer Parameters")
 			.length(44)
 			.host_access(HostAccess::Write),
@@ -230,7 +230,7 @@ pub(super) fn bound_buffer_struct_members_read_at_their_offsets(
 		*word = index as f32;
 	}
 	let results = device.build_buffer::<[[f32; 4]]>(
-		ghi::buffer::Builder::new(Uses::Storage)
+		ghi::resources::buffer::Builder::new(Uses::Storage)
 			.name("Bound Buffer Results")
 			.length(3)
 			.host_access(HostAccess::Read),

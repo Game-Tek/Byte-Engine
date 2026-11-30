@@ -115,7 +115,7 @@ pub(super) fn inherited_visual_state(
 		let corners = inner_corners(radii, border);
 		state.descendant_clip = clip.clip_descendants(geometry);
 		// A rounded container masks its descendants even without a feather; the rectangle clip cannot round.
-		let own_feather = first_layer_feather(node.style.layers()).map(|feather| feather.scaled(scale));
+		let own_feather = crate::ui::style::first_layer_feather(node.style.layers()).map(|feather| feather.scaled(scale));
 		let rounded = corners.iter().flatten().any(|radius| *radius > 0.0);
 		state.descendant_mask = (own_feather.is_some() || rounded)
 			.then(|| ClipMask {
@@ -151,10 +151,6 @@ pub(super) fn effective_opacity(index: usize, tree: &RetainedTree, states: &mut 
 	let opacity = (parent * local).clamp(0.0, 1.0);
 	states[index].opacity = Some(opacity);
 	opacity
-}
-
-pub(in super::super) fn first_layer_feather(layers: &[crate::ui::style::ConcreteLayer]) -> Option<EdgeFeather> {
-	layers.iter().map(|layer| layer.feather).find(|feather| !feather.is_none())
 }
 
 /// Widest stroke among the layers on each side, top, right, bottom, left, in layout units. Containers stroke inward,
@@ -278,13 +274,7 @@ fn hit_entry(
 		Some((curve, width, scale, revision)) => {
 			let origin = (element.position.x(), element.position.y());
 			let cached = curves.entry(element.id).or_default();
-			cached.update(revision, curve.path().segments(), scale);
-			flattened.extend(
-				cached
-					.points
-					.iter()
-					.map(|point| Location::new(origin.0 + point.x, origin.1 + point.y)),
-			);
+			flattened.extend(cached.locations(revision, curve.path().segments(), scale, origin));
 			let half_width = width * scale[0].min(scale[1]) * 0.5;
 			let bounds = polyline_bounds(flattened, half_width).map(|bounds| {
 				Geometry::new(

@@ -91,10 +91,10 @@ impl AudioGraph {
 			AudioNode::RoundRobin(node) if node.inputs.is_empty() => {
 				return Err("Invalid audio round-robin node. No input chains were provided.".to_string());
 			}
-			AudioNode::Random(node) if node.inputs.is_empty() => {
+			AudioNode::Random(node) if node.has_no_inputs() => {
 				return Err("Invalid audio random node. No input chains were provided.".to_string());
 			}
-			AudioNode::Random(node) if node.last_index.is_some_and(|index| index >= node.inputs.len()) => {
+			AudioNode::Random(node) if !node.remembers_a_valid_selection() => {
 				return Err("Invalid audio random node state. Its previous selection is outside its inputs.".to_string());
 			}
 			AudioNode::Gain { gain, .. } if !gain.is_finite() || *gain < 0.0 => {
@@ -155,9 +155,9 @@ impl AudioGraph {
 				self.compile_selected(selected, selector_commits)
 			}
 			AudioNode::Random(node) => {
-				let selection = node.selection();
+				let (input, selection) = node.selected_input();
 				selector_commits.push(SelectorCommit::Random { node_id, selection });
-				self.compile_selected(node.inputs[selection.index], selector_commits)
+				self.compile_selected(input, selector_commits)
 			}
 			AudioNode::Loop { input } => {
 				let mut compiled = self.compile_selected(*input, selector_commits);

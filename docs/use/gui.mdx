@@ -67,7 +67,7 @@ let fonts = [
     ("Inter-Regular.ttf", load("Inter-Regular.ttf")),
     ("Inter-SemiBold.ttf", load("Inter-SemiBold.ttf")),
 ];
-setup_ui_render_pass(&mut app, None, "ui", &ui_renders, &fonts);
+app.setup_ui_render_pass(None, "ui", &ui_renders, &fonts);
 let mut engine = Engine::with_context(model).with_fonts(&fonts);
 ```
 
@@ -89,10 +89,10 @@ tool that installs itself over the game. Each pass draws over everything
 registered before it, so register the one that goes on top last:
 
 ```rust
-let hud_renders = Factory::new();
-setup_ui_render_pass(&mut app, None, "hud", &hud_renders, &[]);
-let editor_renders = Factory::new();
-setup_ui_render_pass(&mut app, None, "editor", &editor_renders, &[]);
+let hud_renders = byte_engine::core::standalone::factory();
+app.setup_ui_render_pass(None, "hud", &hud_renders, &[]);
+let editor_renders = byte_engine::core::standalone::factory();
+app.setup_ui_render_pass(None, "editor", &editor_renders, &[]);
 ```
 
 Give every pass a different name. The name is how you hide one at runtime: set
@@ -108,8 +108,8 @@ window alone, in the same tick:
 
 ```rust
 let tool = app.window_factory().create(Window::new("Tool", Extent::rectangle(800, 600)));
-let tool_renders = Factory::new();
-setup_ui_render_pass(app, Some(tool), "tool", &tool_renders, &[]);
+let tool_renders = byte_engine::core::standalone::factory();
+app.setup_ui_render_pass(Some(tool), "tool", &tool_renders, &[]);
 ```
 
 The window shows only the passes registered for it, drawn over black. Give the
@@ -1168,9 +1168,9 @@ input outside the tree, and both evaluation and rendering key on it.
 - [`Vector`](/docs/api/latest/byte_engine/ui/Vector)
 - [`ui` module](/docs/api/latest/byte_engine/ui)
 - [`Engine`](/docs/api/latest/byte_engine/ui)
-- [`SetWindowPointer`](/docs/api/latest/byte_engine/rendering/window/SetWindowPointer)
+- [`SetWindowPointer`](/docs/api/latest/byte_engine/rendering/targets/window/SetWindowPointer)
 - [`UiRenderPass`](/docs/api/latest/byte_engine/ui)
-- [`setup_ui_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_ui_render_pass)
+- [`GraphicsApplication::setup_ui_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_ui_render_pass)
 - [`load_font`](/docs/api/latest/byte_engine/ui#fn.load_font)
 - [`GraphicsApplication::layout_size`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.layout_size)
 - [`GraphicsApplication::ui_scale`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.ui_scale)

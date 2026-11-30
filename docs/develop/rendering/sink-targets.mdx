@@ -116,6 +116,17 @@ scene's first sink. A second instance of a pipeline keeps all its GPU state
 twice, so a preview scene with the visibility pipeline costs as much memory as
 the world's.
 
+Every sink still draws and shades from its own camera. The visibility
+pipeline's views buffer keeps the first sink's camera in slot 0, which the
+frame-wide passes read, the shadow views after it, and then one camera per
+sink, from `CAMERA_VIEW_OFFSET`, for up to `MAX_SINK_CAMERAS` sinks. A sink's
+passes take its slot: the raster passes as their view base, material
+evaluation through its push constant, and the sun visibility resolve through
+its parameters. The simple pipeline does the same with its camera push
+constant. Two eyes of an XR display, or two windows on one scene, are two
+sinks, so a pass that reads slot 0 where it means its own sink shows every
+sink the first one's view.
+
 One `ShownTransforms` follows every scene's scope. Handles are unique across
 scopes, so one timeline per handle serves every scene, and a manager ignores
 the handles it doesn't draw.
@@ -138,6 +149,9 @@ the handles it doesn't draw.
 - Never present or pace on a render image.
 - Keep removed sinks as `None`, so the other sinks keep their ids.
 - Hand a scene pipeline only its own scene's sinks, in creation order.
+- Read the sink's own camera slot in every per-sink pass. Read slot 0 only in
+  frame-wide work. `sun_visibility_places_pixels_with_its_sinks_camera` guards
+  the resolve.
 
 ## Tests
 

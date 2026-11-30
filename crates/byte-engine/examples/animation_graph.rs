@@ -2,7 +2,7 @@
 //!
 //! Replace the three resource IDs below with a skinned mesh and two compatible
 //! animation clips from your resource store. The mesh and clips must use unique
-//! node names for [`SkeletonPoseMap`](resource_management::resources::skeleton::SkeletonPoseMap)
+//! node names for [`SkeletonPoseMap`](resource_management::resources::geometry::skeleton::SkeletonPoseMap)
 //! to map their poses.
 
 use std::num::NonZeroUsize;
@@ -14,14 +14,11 @@ use byte_engine::{
 	},
 	application::{
 		Parameter,
-		graphics::{
-			GraphicsApplication, configure_default_baking, setup_animation_pool, setup_default_audio, setup_default_input,
-			setup_default_resource_and_asset_management, setup_pbr_visibility_shading_render_pipeline,
-		},
+		graphics::{GraphicsApplication, configure_default_baking},
 	},
-	core::{Creator as _, channel::Channel as _},
-	gameplay::{Transform, TransformationUpdate},
-	rendering::{Camera, RenderableMesh, UpdatePose, window::Window},
+	core::{Creator as _, messaging::channel::Channel as _},
+	rendering::{Camera, RenderableMesh, UpdatePose, targets::window::Window},
+	simulation::space::{Transform, TransformationUpdate},
 };
 use math::{Orientation, Point, Scale, Vector};
 use utils::Extent;
@@ -74,20 +71,17 @@ fn main() {
 	);
 
 	// Register every resource worker before the loading thread starts.
-	// `default_setup` launches that thread internally, so this explicit setup form
+	// `GraphicsApplication::default_setup` launches that thread internally, so this explicit setup form
 	// is the one to use when an app also owns animation-loading workers.
-	setup_default_resource_and_asset_management(&mut app, configure_default_baking);
-	setup_default_input(&mut app);
-	setup_default_audio(&mut app);
-	setup_pbr_visibility_shading_render_pipeline(&mut app, byte_engine::rendering::SceneId::WORLD);
+	app.setup_default_resource_and_asset_management(configure_default_baking);
+	app.setup_default_input();
+	app.setup_default_audio();
+	app.setup_pbr_visibility_shading_render_pipeline(byte_engine::rendering::SceneId::WORLD);
 
 	let mut animation = locomotion_graph();
-	let mut pool = setup_animation_pool(
-		&mut app,
-		NonZeroUsize::new(ANIMATION_POOL_BYTES).expect("the pool budget is non-zero"),
-	);
+	let mut pool = app.setup_animation_pool(NonZeroUsize::new(ANIMATION_POOL_BYTES).expect("the pool budget is non-zero"));
 	let mut player = pool.create_player(&animation.graph, ROOT_MOTION);
-	byte_engine::application::graphics::defaults::launch_deferred_tasks_thread(&mut app);
+	app.launch_deferred_tasks_thread();
 
 	let animated_handle = create_scene(&mut app);
 	let mut root_position = Point::origin();
@@ -132,7 +126,7 @@ fn main() {
 }
 
 /// Creates the renderer-facing objects that receive root-motion and pose updates.
-fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::factory::Handle {
+fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::handle::Handle {
 	let camera = Camera::new();
 	let camera = app
 		.world()
@@ -142,7 +136,7 @@ fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::factory::Ha
 			Scale::identity(),
 			Orientation::identity(),
 		))
-		.into();
+		.handle();
 
 	let mut window = Window::new("Animation Graph", Extent::rectangle(1280, 720));
 	window.attach(camera);
@@ -151,5 +145,5 @@ fn create_scene(app: &mut GraphicsApplication) -> byte_engine::core::factory::Ha
 	app.world()
 		.create(RenderableMesh::resource(MODEL_RESOURCE))
 		.with(Transform::from_position(Point::origin()))
-		.into()
+		.handle()
 }

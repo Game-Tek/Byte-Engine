@@ -1,5 +1,5 @@
 use bytemuck::Zeroable as _;
-use ghi::{context::ContextCreate as _, frame::Frame as _};
+use ghi::{context::ContextCreate as _, submission::frame::Frame as _};
 use maths_rs::Vec3f;
 use utils::Extent;
 
@@ -7,7 +7,7 @@ use crate::{
 	core::Entity,
 	rendering::{
 		ExponentialHeightFog, Sink,
-		fog::{FOG_LIGHT_TARGET, FogLayerShaderData, pixel_to_camera_offset},
+		lighting::fog::{FOG_LIGHT_TARGET, FogLayerShaderData, pixel_to_camera_offset},
 		render_pass::{RenderFeature, RenderPassBuilder, pixel_steps::PixelStep, simple_tile},
 	},
 };
@@ -30,7 +30,7 @@ struct FogShaderData {
 /// light the pipeline marches into its `Fog Light` target, which this pass upsamples. Without that target, the newest
 /// [`DirectionalLight`] lights the fog unshadowed.
 ///
-/// It is a pixel step: install it with [`crate::application::graphics::setup_exponential_height_fog_render_pass`]
+/// It is a pixel step: install it with `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`
 /// after the scene pipeline and particles, and before lens flare, bloom, and tone mapping, so light glows through the
 /// fog instead of over it. The pass reads the opaque scene depth, so transparent surfaces and particles take the fog
 /// of the surface behind them.
@@ -44,8 +44,8 @@ impl Entity for ExponentialHeightFogRenderPass {}
 /// The `ExponentialHeightFog` struct registers exponential height fog, which every sink applies as its own
 /// [`ExponentialHeightFogRenderPass`] step.
 ///
-/// Register it with [`crate::rendering::Renderer::add_pixel_step`] and [`ExponentialHeightFogRenderPass::PIPELINE`], or
-/// with [`crate::application::graphics::setup_exponential_height_fog_render_pass`].
+/// Register it with `crate::rendering::Renderer::add_pixel_step` and [`ExponentialHeightFogRenderPass::PIPELINE`], or
+/// with `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`.
 pub struct ExponentialHeightFogStep;
 
 impl RenderFeature for ExponentialHeightFogStep {
@@ -80,12 +80,12 @@ impl ExponentialHeightFogRenderPass {
 		let parameters = render_pass_builder.create_parameters("Exponential Height Fog Parameters");
 		let context = render_pass_builder.context();
 		// The shader fetches texels by coordinate, so the sampler only completes the texture bindings.
-		let sampler = context.build_sampler(ghi::sampler::Builder::new());
+		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		let fog_light = fog_light.unwrap_or_else(|| {
-			crate::rendering::lookup_textures::create_lookup_texture(
+			crate::rendering::shaders::lookup_textures::create_lookup_texture(
 				context,
 				queue,
-				ghi::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
+				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
 					.name("No Fog Light")
 					.extent(Extent::square(1)),
 				&[0; 8],
@@ -184,7 +184,7 @@ mod tests {
 
 	use crate::rendering::{
 		ExponentialHeightFog, FogLayer,
-		shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel},
+		shaders::shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel},
 	};
 
 	/// The step shader, as a path under `assets/rendering`.

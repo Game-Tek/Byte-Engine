@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use resource_management::resources::level::{Token, Tokens};
+use resource_management::resources::geometry::level::{Token, Tokens};
 use serde::de::{
 	self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
 	value::{BorrowedStrDeserializer, MapDeserializer},

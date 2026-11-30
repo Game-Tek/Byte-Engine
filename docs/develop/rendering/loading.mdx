@@ -23,7 +23,7 @@ own GHI context, and its own queue.
 
 | | Render timeline | Loading timeline |
 |---|---|---|
-| Thread | The main thread | The loading thread that `launch_deferred_tasks_thread` starts, and the loader's batcher thread |
+| Thread | The main thread | The loading thread that `GraphicsApplication::launch_deferred_tasks_thread` starts, and the loader's batcher thread |
 | Context owner | `Renderer` | `Loader` |
 | Queue | Graphics queue | Copy queue |
 | Work | Records, submits, and presents frames | Reads, decodes, stages, and copies resources |
@@ -55,7 +55,7 @@ startup, before the loading thread starts:
 flowchart TD
   subgraph setup["Main thread, once for each pipeline"]
     A("Pipeline setup function<br/>such as setup_particles") --> B("loader_and_renderer_mut<br/>creates the Loader on first use")
-    B --> C("loading::spawn<br/>returns one LoaderClient and its LoaderLanes")
+    B --> C("Loader::spawn<br/>returns one LoaderClient and its LoaderLanes")
     C --> D("Pipeline manager keeps the LoaderClient<br/>Renderer::add_pipeline_manager")
     C --> E("add_deferred_task<br/>queues every lane")
   end
@@ -63,7 +63,7 @@ flowchart TD
   F --> G("Loading thread<br/>Loader::run starts the batcher thread,<br/>then every lane as a task on one async runtime")
 ```
 
-A pipeline set up after `launch_deferred_tasks_thread` can't add lanes, so set
+A pipeline set up after `GraphicsApplication::launch_deferred_tasks_thread` can't add lanes, so set
 up every pipeline first.
 
 ## How a resource becomes resident
@@ -139,7 +139,7 @@ whether it comes from `LoaderClient::request`, `LoaderClient::reload`, or
 `LoaderLane::request`: it joins the queue of its priority, then rings a
 doorbell, which is a queue of empty tokens.
 
-`loading::spawn` takes a `lane_count` and a `background_lane_count`, and splits
+`Loader::spawn` takes a `lane_count` and a `background_lane_count`, and splits
 the lanes into two kinds:
 
 | Lane | Count | Takes |
@@ -385,7 +385,7 @@ already happened once or that this design exists to avoid.
   notifications.
 - **The renderer doesn't own the loader.** `GraphicsApplication` owns the
   `GraphicsDevice` and creates the `Loader` when the first pipeline asks for it
-  with `loader_mut`. `launch_deferred_tasks_thread` moves the loader to the
+  with `loader_mut`. `GraphicsApplication::launch_deferred_tasks_thread` moves the loader to the
   loading thread. Don't create, hold, or start the loader from `Renderer`.
 - **A notification means the upload is complete.** The loader answers a lane
   only after its batch finished. Anything a `Ready` names can be used in the

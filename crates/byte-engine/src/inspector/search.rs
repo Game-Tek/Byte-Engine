@@ -88,10 +88,10 @@ mod tests {
 	use super::*;
 	use crate::configuration::Configuration;
 	use crate::core::Creator as _;
-	use crate::core::factory::Handle;
-	use crate::core::message_bus::{MessageBus, MessageScope};
+	use crate::core::handle::Handle;
+	use crate::core::messaging::message_bus::{MessageBus, MessageScope};
 	use crate::inspector::DefaultInspector;
-	use crate::metrics::Metrics;
+	use crate::core::metrics::Metrics;
 
 	/// An inspector over a scope of named entities, and the scope to spawn them in.
 	fn world() -> (DefaultInspector, MessageScope) {
@@ -99,7 +99,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let scope = message_bus.new_scope("entity-search-test-world");
 		let inspector = DefaultInspector::new(
-			crate::core::channel::DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			scope.clone(),
 			Arc::new(Metrics::new()),
@@ -111,8 +111,8 @@ mod tests {
 		scope
 			.create(String::from("model"))
 			.with(crate::gameplay::Name::new(name.to_string()))
-			.with(crate::gameplay::Transform::identity())
-			.into()
+			.with(crate::simulation::space::Transform::identity())
+			.handle()
 	}
 
 	fn names<'a>(found: &[&'a InspectedEntity]) -> Vec<&'a str> {

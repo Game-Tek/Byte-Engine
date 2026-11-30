@@ -1,6 +1,6 @@
 use super::super::{
 	flow,
-	layout::{Depth, Position, Sizing},
+	geometry::{Depth, Position, Sizing},
 };
 use crate::ui::flow::{FlowInput, FlowOutput, Size};
 

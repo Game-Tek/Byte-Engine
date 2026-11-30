@@ -82,7 +82,7 @@ impl FrameKey {
 	/// [`crate::MAX_FRAMES_IN_FLIGHT`].
 	///
 	/// Use it to track which copies already hold data that changed, so a copy is rewritten only on a frame that owns
-	/// it. [`crate::frame::Frame::map`] already resolves this frame's copy.
+	/// it. [`crate::submission::frame::Frame::map`] already resolves this frame's copy.
 	pub fn sequence_index(&self) -> u8 {
 		self.sequence_index
 	}
@@ -271,6 +271,16 @@ impl AttachmentInformation {
 			(None, Some(layer_count)) => (self.first_layer, layer_count.get()),
 			(None, None) => (0, 1),
 		}
+	}
+
+	/// Returns whether the raster shader selects among a range of the attachment's layers; see [`Self::layers`].
+	pub(crate) const fn is_layered(&self) -> bool {
+		self.layer_count.is_some()
+	}
+
+	/// Returns how many layers the attachment covers from its first layer: the layered range, or one.
+	pub(crate) fn layer_count(&self) -> u32 {
+		self.layer_count.map_or(1, std::num::NonZeroU32::get)
 	}
 
 	/// Returns the pass-wide layer count after checking that all attachments agree.

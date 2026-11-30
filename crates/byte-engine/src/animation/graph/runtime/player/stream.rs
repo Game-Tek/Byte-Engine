@@ -404,7 +404,7 @@ mod tests {
 
 	use super::super::super::tests::{packed_test_animation_bytes, test_animation};
 	use super::*;
-	use crate::{core::factory::Handle, inspector::StreamOutput};
+	use crate::{core::handle::Handle, inspector::StreamOutput};
 
 	/// Opens a stream for a new entity to a temporary file, returned with the file's path.
 	fn stream(changes_only: bool) -> (DebugDataStreamWriter, PathBuf) {

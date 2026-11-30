@@ -26,7 +26,7 @@ Follow this flow:
 5. Let every sink pull, then end the collector's tick.
 6. Listen for action events in application or engine systems.
 
-Most headed applications use `setup_default_input` for the first two steps and `process_default_window_input` for platform window events.
+Most headed applications use `GraphicsApplication::setup_default_input` for the first two steps and `process_default_window_input` for platform window events.
 That default path installs the standard mouse, keyboard, and gamepad names used by action bindings.
 
 ## Publish a value when a button is released
@@ -205,13 +205,13 @@ panels that should keep clicks from reaching the scene. The retained query uses
 rectangular bounds. It doesn't
 perform alpha or rounded-corner hit testing.
 
-Subscribe to `app.messages().channel::<ghi::window::Event>()` before creating a
+Subscribe to `app.messages().channel::<ghi::platform::window::Event>()` before creating a
 window. In the ordinary `tick_with` callback, take the `Event::Window` values,
 record their `event` with `process_default_window_input` into your own
 `InputCollector`, then pull your sinks. Each window event carries the
 `WindowId` of the window it targets, so an app with several windows can route
 input per window. The function returns `true` when focus loss, minimizing, closing, or
-resizing discarded the seat, so cancel your sinks' held actions on that tick. Omit `setup_default_input` when the app owns this pipeline, so the
+resizing discarded the seat, so cancel your sinks' held actions on that tick. Omit `GraphicsApplication::setup_default_input` when the app owns this pipeline, so the
 application's own sink doesn't publish competing actions. Window close and
 renderer lifecycle handling still belong to the graphics application.
 
@@ -242,7 +242,7 @@ platform never delivers can't keep a control captured.
 `GraphicsApplication` owns one collector and one sink for the actions declared
 through its world. That sink pulls before your tick callback and captures
 nothing, which is all a single-consumer application needs. It's what
-`setup_default_input` and the standard `tick_with` loop install. Read its
+`GraphicsApplication::setup_default_input` and the standard `tick_with` loop install. Read its
 events from `app.world().channel::<ActionEvent>()`.
 
 Choose one of the two paths per application. The application's sink pulls its
@@ -286,7 +286,7 @@ but doesn't choose a location for you.
 
    ```rust
    let (input, _) = app.actions_mut();
-   let mut watcher = InputSink::new(input.add_sink(), DefaultChannel::new());
+   let mut watcher = InputSink::new(input.add_sink(), byte_engine::core::standalone::channel());
 
    // In the tick callback:
    let (input, _) = app.actions_mut();

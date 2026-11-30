@@ -1,9 +1,9 @@
 //! Loader-thread mesh residency and shared scene storage for the Simple pipeline.
 //!
 //! Use this module as the smallest concrete guide for implementing
-//! [`crate::rendering::loading`] in another renderer. Simple supports
+//! [`crate::rendering::resources::loading`] in another renderer. Simple supports
 //! generated meshes and baked static meshes. It consumes only `vec3f` positions
-//! and triangle indices, converts indices to one mesh-local `u16` stream, and
+//! and triangle indices, converts indices to one mesh-local `u32` stream, and
 //! has no texture path. These are renderer capabilities, not restrictions of
 //! the shared loader.
 //!
@@ -23,7 +23,7 @@
 //! transfer layout your renderer needs. Keep GPU placement inside the loader
 //! integration and publish only values whose transfers have completed. Wire the
 //! resulting manager during application startup as shown by
-//! [`crate::application::graphics::setup_simple_render_pipeline`].
+//! `crate::application::graphics::GraphicsApplication::setup_simple_render_pipeline`.
 
 #![expect(
 	clippy::disallowed_types,
@@ -39,7 +39,7 @@ use ghi::context::ContextCreate as _;
 use resource_management::{
 	Reference,
 	resource::ReadTargets,
-	resources::mesh::Mesh as ResourceMesh,
+	resources::geometry::mesh::Mesh as ResourceMesh,
 	types::{IndexStreamTypes, Streams, VertexSemantics},
 };
 use smallvec::smallvec;
@@ -47,17 +47,20 @@ use smallvec::smallvec;
 use crate::{
 	core::EntityHandle,
 	rendering::{
-		loading::{BufferRegion, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, spawn},
+		resources::loading::{BufferRegion, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane},
+		resources::loading::{StagingLease, UploadStagingArena},
 		mesh::generator::{GeneratedIndexError, MeshGenerator, validate_triangle_indices},
-		renderable::mesh::{MeshKey, MeshSource},
-		resource_loading::{StagingLease, UploadStagingArena},
+		scene::renderable::mesh::{MeshKey, MeshSource},
 	},
 };
 
 pub(super) const SIMPLE_VERTEX_CAPACITY: usize = 1024 * 1024;
 pub(super) const SIMPLE_INDEX_CAPACITY: usize = 1024 * 1024;
 const POSITION_STRIDE: usize = std::mem::size_of::<(f32, f32, f32)>();
-const INDEX_STRIDE: usize = std::mem::size_of::<u16>();
+/// The bytes of one baked triangle index, which is local to its primitive.
+const BAKED_INDEX_STRIDE: usize = std::mem::size_of::<u16>();
+/// The bytes of one drawn index, which is local to the whole mesh, so a mesh may hold more vertices than 16 bits reach.
+const INDEX_STRIDE: usize = std::mem::size_of::<u32>();
 const SIMPLE_LOADER_LANE_COUNT: usize = 1;
 /// A single lane is a general lane, which takes needed requests first.
 const SIMPLE_LOADER_BACKGROUND_LANE_COUNT: usize = 1;
@@ -117,8 +120,7 @@ impl SimpleLoader {
 		};
 		let vertex_positions = loader.import_buffer(render.share_buffer(vertex_positions)).into();
 		let indices = loader.import_buffer(render.share_buffer(indices)).into();
-		spawn(
-			loader,
+		loader.spawn(
 			Self {
 				resources,
 				store,
@@ -188,7 +190,7 @@ impl LoadPipeline for SimpleLoader {
 /// lanes reserve mesh ranges here; scene instances belong to the pipeline manager.
 pub(crate) struct SimpleResourceStore {
 	pub(super) vertex_positions_buffer: ghi::BufferHandle<[[f32; 3]; SIMPLE_VERTEX_CAPACITY]>,
-	pub(super) indices_buffer: ghi::BufferHandle<[u16; SIMPLE_INDEX_CAPACITY]>,
+	pub(super) indices_buffer: ghi::BufferHandle<[u32; SIMPLE_INDEX_CAPACITY]>,
 	/// The first free vertex of the position buffer.
 	vertex_cursor: usize,
 	/// The first free index of the index buffer.
@@ -201,10 +203,10 @@ impl SimpleResourceStore {
 	/// Share this store between the loader and pipeline manager.
 	pub(crate) fn new(context: &mut ghi::implementation::Context) -> Self {
 		let vertex_positions_buffer = context.build_buffer(
-			ghi::buffer::Builder::new(ghi::Uses::Vertex | ghi::Uses::TransferDestination).name("Vertex Positions"),
+			ghi::resources::buffer::Builder::new(ghi::Uses::Vertex | ghi::Uses::TransferDestination).name("Vertex Positions"),
 		);
 		let indices_buffer =
-			context.build_buffer(ghi::buffer::Builder::new(ghi::Uses::Index | ghi::Uses::TransferDestination).name("Indices"));
+			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Index | ghi::Uses::TransferDestination).name("Indices"));
 
 		Self {
 			vertex_positions_buffer,
@@ -269,7 +271,7 @@ simple_mesh_errors! {
 	InvalidPrimitiveLayout => "Simple mesh primitive layout is invalid. The most likely cause is overlapping or incomplete baked primitive ranges.",
 	UnsupportedMeshFeatures => "Simple mesh uses unsupported geometry features. The most likely cause is a transformed, skinned, or quantized baked primitive.",
 	IndexOutOfRange => "Simple mesh index is outside its primitive. The most likely cause is corrupt generated or baked triangle data.",
-	IndexLimit => "Simple mesh exceeds the u16 index limit. The most likely cause is geometry containing more than 65,536 addressable vertices.",
+	IndexLimit => "Simple mesh exceeds the u32 index limit. The most likely cause is generated geometry with an index past what 32 bits hold. Split the geometry into several meshes.",
 	StagingCapacity => "Simple mesh exceeds upload staging capacity. The most likely cause is geometry larger than the configured asynchronous upload arena.",
 	ResourceLoad => "Simple mesh bytes could not be loaded. The most likely cause is missing, compressed, or corrupt resource payload data.",
 	VertexCapacity => "Simple vertex storage is full. The most likely cause is resident geometry exceeding the fixed vertex capacity.",
@@ -331,7 +333,7 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 	{
 		return Err(SimpleMeshError::InvalidPositionStream);
 	}
-	if indices.stride != INDEX_STRIDE || indices.size % (INDEX_STRIDE * 3) != 0 {
+	if indices.stride != BAKED_INDEX_STRIDE || indices.size % (BAKED_INDEX_STRIDE * 3) != 0 {
 		return Err(SimpleMeshError::InvalidIndexStream);
 	}
 	let level_position_sizes = level_positions
@@ -339,10 +341,6 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 		.map(|positions| positions.map_or(0, |positions| positions.size))
 		.collect::<Vec<_>>();
 	let position_size = level_position_sizes.iter().sum::<usize>();
-	let vertex_count = position_size / POSITION_STRIDE;
-	if vertex_count > usize::from(u16::MAX) + 1 {
-		return Err(SimpleMeshError::IndexLimit);
-	}
 
 	// Each level's streams list the primitives in order, so every primitive's slice must start where the previous
 	// primitive's slice of that level ended.
@@ -372,8 +370,8 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 		}
 		if primitive_vertex_size != primitive.vertex_count as usize * POSITION_STRIDE
 			|| primitive_indices.offset != expected_index_offset
-			|| primitive_indices.stride != INDEX_STRIDE
-			|| primitive_indices.size % (INDEX_STRIDE * 3) != 0
+			|| primitive_indices.stride != BAKED_INDEX_STRIDE
+			|| primitive_indices.size % (BAKED_INDEX_STRIDE * 3) != 0
 		{
 			return Err(SimpleMeshError::InvalidPrimitiveLayout);
 		}
@@ -414,10 +412,6 @@ async fn prepare_generated_mesh(
 		GeneratedIndexError::OutOfRange { .. } => SimpleMeshError::IndexOutOfRange,
 		GeneratedIndexError::IndexLimit { .. } => SimpleMeshError::IndexLimit,
 	})?;
-	// Simple draws one mesh-local index stream, so the whole mesh must fit in 16-bit indices.
-	if positions.len() > usize::from(u16::MAX) + 1 {
-		return Err(SimpleMeshError::IndexLimit);
-	}
 	let position_size = positions
 		.len()
 		.checked_mul(POSITION_STRIDE)
@@ -447,7 +441,7 @@ async fn prepare_generated_mesh(
 		.iter_mut()
 		.zip(source_indices.iter())
 	{
-		destination.copy_from_slice(&(index as u16).to_ne_bytes());
+		destination.copy_from_slice(&index.to_ne_bytes());
 	}
 
 	Ok(PreparedSimpleMesh {
@@ -480,8 +474,11 @@ async fn prepare_resource_mesh(
 		.collect::<Vec<_>>();
 	let position_start = cursor.next_multiple_of(4);
 	let index_start = (position_start + layout.position_size).next_multiple_of(4);
+	// The drawn indices are twice as wide as the baked ones, which load into the second half of their range.
+	let index_count = layout.index_size / BAKED_INDEX_STRIDE;
+	let drawn_index_size = index_count * INDEX_STRIDE;
 	let byte_count = index_start
-		.checked_add(layout.index_size)
+		.checked_add(drawn_index_size)
 		.ok_or(SimpleMeshError::StagingCapacity)?;
 	let mut staging = staging
 		.allocate(byte_count, 256)
@@ -494,7 +491,7 @@ async fn prepare_resource_mesh(
 	let loaded = {
 		let bytes = staging.bytes_mut();
 		let (sources, remainder) = bytes.split_at_mut(position_start);
-		let indices = &mut remainder[index_start - position_start..][..layout.index_size];
+		let indices = &mut remainder[index_start - position_start..][..drawn_index_size][layout.index_size..];
 		let mut targets = Vec::with_capacity(level_sources.len() + 1);
 		// The allocator walks the same 4-byte aligned ranges `level_sources` reserved.
 		let mut allocator = utils::BufferAllocator::new(sources);
@@ -502,10 +499,10 @@ async fn prepare_resource_mesh(
 			let (offset, target) = allocator.take_with_offset_aligned(range.len(), 4);
 			debug_assert_eq!(offset, range.start);
 			if !target.is_empty() {
-				targets.push(resource_management::stream::StreamMut::new(name, target));
+				targets.push(resource_management::resource::stream::StreamMut::new(name, target));
 			}
 		}
-		targets.push(resource_management::stream::StreamMut::new(
+		targets.push(resource_management::resource::stream::StreamMut::new(
 			"level[0].TriangleIndices",
 			indices,
 		));
@@ -535,37 +532,40 @@ async fn prepare_resource_mesh(
 			written += source.len();
 		}
 	}
-	rebase_resource_indices(
-		&mut staging.bytes_mut()[index_start..][..layout.index_size],
-		&layout.primitives,
-	)?;
+	widen_resource_indices(&mut staging.bytes_mut()[index_start..][..drawn_index_size], &layout.primitives)?;
 
 	Ok(PreparedSimpleMesh {
 		staging,
 		positions: position_start..position_start + layout.position_size,
-		indices: index_start..index_start + layout.index_size,
+		indices: index_start..index_start + drawn_index_size,
 		vertex_count: layout.position_size / POSITION_STRIDE,
-		index_count: layout.index_size / INDEX_STRIDE,
+		index_count,
 	})
 }
 
-/// Converts primitive-local baked indices into the one mesh-local stream expected by Simple draws.
-fn rebase_resource_indices(indices: &mut [u8], primitives: &[ResourcePrimitiveLayout]) -> Result<(), SimpleMeshError> {
+/// Converts primitive-local baked indices into the one mesh-local `u32` stream Simple draws.
+///
+/// `indices` holds room for the drawn indices, and its second half holds the baked ones, whose ranges `primitives`
+/// gives from that half's start. Each drawn index is written at or before the place its baked index was read from, so
+/// walking forward never overwrites a baked index before it's read.
+fn widen_resource_indices(indices: &mut [u8], primitives: &[ResourcePrimitiveLayout]) -> Result<(), SimpleMeshError> {
+	let baked_start = indices.len() / 2;
 	for primitive in primitives {
-		let primitive_indices = indices
-			.get_mut(primitive.index_range.clone())
-			.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
-		for encoded in primitive_indices.as_chunks_mut::<INDEX_STRIDE>().0 {
-			let local = u16::from_le_bytes(*encoded) as usize;
+		if primitive.index_range.end > baked_start {
+			return Err(SimpleMeshError::InvalidPrimitiveLayout);
+		}
+		for baked in primitive.index_range.clone().step_by(BAKED_INDEX_STRIDE) {
+			let local = u16::from_le_bytes([indices[baked_start + baked], indices[baked_start + baked + 1]]) as usize;
 			if local >= primitive.vertex_count {
 				return Err(SimpleMeshError::IndexOutOfRange);
 			}
 			let rebased = primitive
 				.vertex_offset
 				.checked_add(local)
-				.and_then(|index| u16::try_from(index).ok())
+				.and_then(|index| u32::try_from(index).ok())
 				.ok_or(SimpleMeshError::IndexLimit)?;
-			encoded.copy_from_slice(&rebased.to_ne_bytes());
+			let drawn = baked / BAKED_INDEX_STRIDE * INDEX_STRIDE;
+			indices[drawn..drawn + INDEX_STRIDE].copy_from_slice(&rebased.to_ne_bytes());
 		}
 	}
 	Ok(())
@@ -577,7 +577,7 @@ mod tests {
 	use crate::rendering::mesh::generator::BoxMeshGenerator;
 
 	#[test]
-	fn generated_mesh_preparation_writes_simple_positions_and_u16_indices() {
+	fn generated_mesh_preparation_writes_simple_positions_and_u32_indices() {
 		let mut bytes = vec![0u8; 4096];
 		let executor = resource_management::r#async::Executor::new().expect("Simple preparation test executor");
 		executor.block_on(async {
@@ -607,21 +607,26 @@ mod tests {
 				.as_chunks::<INDEX_STRIDE>()
 				.0
 				.iter()
-				.map(|bytes| u16::from_ne_bytes(*bytes))
+				.map(|bytes| u32::from_ne_bytes(*bytes))
 				.collect::<Vec<_>>();
-			assert_eq!(
-				actual_indices,
-				expected_indices.iter().map(|&index| index as u16).collect::<Vec<_>>()
-			);
+			assert_eq!(actual_indices, expected_indices.as_ref());
 		});
 	}
 
+	/// Lays out baked `u16` indices in the second half of a range twice their size, as preparation loads them.
+	fn baked(indices: &[u16]) -> Vec<u8> {
+		let mut bytes = vec![0u8; indices.len() * INDEX_STRIDE];
+		let half = bytes.len() / 2;
+		for (destination, index) in bytes[half..].as_chunks_mut::<BAKED_INDEX_STRIDE>().0.iter_mut().zip(indices) {
+			*destination = index.to_le_bytes();
+		}
+		bytes
+	}
+
 	#[test]
-	fn two_primitive_indices_are_rebased_for_one_simple_draw() {
-		let mut indices = [0u16, 1, 2, 0, 1, 2]
-			.into_iter()
-			.flat_map(u16::to_le_bytes)
-			.collect::<Vec<_>>();
+	fn two_primitive_indices_are_widened_and_rebased_for_one_simple_draw() {
+		// The second primitive starts past what 16 bits reach, as in a mesh like Sponza.
+		let mut indices = baked(&[0, 1, 2, 0, 1, 2]);
 		let primitives = [
 			ResourcePrimitiveLayout {
 				vertex_offset: 0,
@@ -630,23 +635,23 @@ mod tests {
 				position_slices: Vec::new(),
 			},
 			ResourcePrimitiveLayout {
-				vertex_offset: 3,
+				vertex_offset: 70_000,
 				vertex_count: 3,
 				index_range: 6..12,
 				position_slices: Vec::new(),
 			},
 		];
 
-		rebase_resource_indices(&mut indices, &primitives).expect("valid primitive-local indices");
+		widen_resource_indices(&mut indices, &primitives).expect("valid primitive-local indices");
 
 		let actual = indices
 			.as_chunks::<INDEX_STRIDE>()
 			.0
 			.iter()
-			.map(|bytes| u16::from_ne_bytes(*bytes))
+			.map(|bytes| u32::from_ne_bytes(*bytes))
 			.collect::<Vec<_>>();
-		assert_eq!(actual, [0, 1, 2, 3, 4, 5]);
-		let mut indices = [3u16].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+		assert_eq!(actual, [0, 1, 2, 70_000, 70_001, 70_002]);
+		let mut indices = baked(&[3]);
 		let primitives = [ResourcePrimitiveLayout {
 			vertex_offset: 0,
 			vertex_count: 3,
@@ -654,7 +659,7 @@ mod tests {
 			position_slices: Vec::new(),
 		}];
 		assert!(matches!(
-			rebase_resource_indices(&mut indices, &primitives),
+			widen_resource_indices(&mut indices, &primitives),
 			Err(SimpleMeshError::IndexOutOfRange)
 		));
 	}

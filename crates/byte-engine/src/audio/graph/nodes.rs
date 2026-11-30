@@ -175,6 +175,30 @@ impl RandomNode {
 		RandomSelection { index, next_state }
 	}
 
+	/// Returns the input the next selection picks, with the selection to commit once the graph is published.
+	pub(crate) fn selected_input(&self) -> (AudioNodeId, RandomSelection) {
+		let selection = self.selection();
+		(self.inputs[selection.index], selection)
+	}
+
+	/// Returns the only input when the node has exactly one, which makes the selector a pass-through.
+	pub(crate) fn sole_input(&self) -> Option<AudioNodeId> {
+		match self.inputs.as_slice() {
+			[input] => Some(*input),
+			_ => None,
+		}
+	}
+
+	/// Whether the node has no input to select.
+	pub(crate) fn has_no_inputs(&self) -> bool {
+		self.inputs.is_empty()
+	}
+
+	/// Whether the previous selection still names one of the inputs, which the next selection skips.
+	pub(crate) fn remembers_a_valid_selection(&self) -> bool {
+		self.last_index.is_none_or(|index| index < self.inputs.len())
+	}
+
 	/// Commits the selection that was published by the graph factory.
 	pub(crate) fn commit(&mut self, selection: RandomSelection) {
 		debug_assert_eq!(self.selection(), selection);

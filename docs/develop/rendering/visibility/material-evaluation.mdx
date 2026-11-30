@@ -286,7 +286,7 @@ from the position.
 
 A graph's `time` node reads `time` in the `Frame` record of
 `layouts/scene.besl`, the scene layer's `frame` buffer. `prepare` in
-`visibility/manager.rs` writes the `MediaTime` that `PipelineManager::prepare`
+`visibility/manager/mod.rs` writes the `MediaTime` that `PipelineManager::prepare`
 receives into it once a frame, so a pass that later reads `time`, such as a
 vertex displacement, finds it in the scene layer every visibility shader takes.
 A material that reads no `time` lowers to no read of it.

@@ -57,7 +57,7 @@ impl Frames {
 }
 
 /// Returns a one-copy buffer's contents, for tests that write inputs before submitting and read results after waiting.
-pub(super) fn buffer_contents<'a, T: ?Sized + ghi::buffer::BufferContents>(
+pub(super) fn buffer_contents<'a, T: ?Sized + ghi::resources::buffer::BufferContents>(
 	context: &'a mut impl ghi::context::Context,
 	buffer: ghi::BufferHandle<T>,
 ) -> &'a mut T {
@@ -76,7 +76,7 @@ pub(super) fn shader(
 	sets: impl IntoIterator<Item = ghi::ShaderDescriptorSet>,
 ) -> ShaderHandle {
 	let compiled =
-		ghi::shader::compile(name, source).unwrap_or_else(|error| panic!("Failed to compile shader {name:?}: {error}"));
+		ghi::resources::shader::compile(name, source).unwrap_or_else(|error| panic!("Failed to compile shader {name:?}: {error}"));
 	device
 		.create_shader(Some(name), compiled.as_source(), stage, sets)
 		.unwrap_or_else(|_| panic!("Failed to create shader {name:?}. The most likely cause is invalid native shader source."))

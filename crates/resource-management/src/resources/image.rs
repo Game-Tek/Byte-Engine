@@ -1,3 +1,11 @@
+//! Baked images and the image resources built from them: mip chains, flipbooks, color lookup tables, and vector
+//! images.
+
+pub mod flipbook;
+pub mod lut;
+pub mod mips;
+pub mod vector;
+
 use crate::types::{Formats, Gamma};
 
 /// The stream name for the original image's base mip.
@@ -94,10 +102,9 @@ super::impl_direct_resource!(Image, "Image");
 mod tests {
 	use super::{Image, ImageIBL, ImageSubresource};
 	use crate::{
-		ProcessedAsset, ReferenceModel, Resource, Solver,
-		asset::ResourceId,
+		ProcessedAsset, ReferenceModel, Resource, ResourceId, Solver,
 		resource::{WriteStorageBackend, storage_backend::MemoryStorageBackend},
-		solver::SolveError,
+		resource::solver::SolveError,
 		types::{Formats, Gamma},
 	};
 

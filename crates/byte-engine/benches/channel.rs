@@ -16,10 +16,9 @@ use std::{
 };
 
 use byte_engine::core::{
-	channel::{Channel, DefaultChannel},
-	factory::Factory,
-	listener::{DefaultListener, Listener},
-	message_bus::{MessageBus, MessageBusConfig},
+	messaging::channel::{Channel, DefaultChannel},
+	messaging::listener::{DefaultListener, Listener},
+	messaging::message_bus::{MessageBus, MessageBusConfig},
 };
 use divan::{Bencher, counter::ItemsCount};
 
@@ -75,7 +74,7 @@ fn publish_and_drain<M: Clone + Send + Sync + 'static>(
 /// Measures one producer and one consumer without producer contention.
 #[divan::bench(sample_count = 10, sample_size = 1)]
 fn single_producer_single_consumer(bencher: Bencher) {
-	let channel = DefaultChannel::new();
+	let channel = byte_engine::core::standalone::channel();
 	let mut listeners = [channel.listener()];
 
 	bencher.counter(ItemsCount::new(SCALAR_MESSAGE_COUNT)).bench_local(|| {
@@ -117,7 +116,7 @@ fn observed_shared_bus_single_producer_single_consumer(bencher: Bencher) {
 /// Measures handle generation, creation publication, and one consumer read.
 #[divan::bench(sample_count = 10, sample_size = 1)]
 fn factory_create_single_consumer(bencher: Bencher) {
-	let factory = Factory::new();
+	let factory = byte_engine::core::standalone::factory();
 	let mut listener = factory.listener();
 
 	bencher.counter(ItemsCount::new(SCALAR_MESSAGE_COUNT)).bench_local(|| {
@@ -189,7 +188,7 @@ fn observed_shared_bus_factory_create_single_consumer(bencher: Bencher) {
 /// Measures one scalar publication delivered to every registered consumer.
 #[divan::bench(args = [4, 16, 64], sample_count = 10, sample_size = 1)]
 fn broadcast_fanout(bencher: Bencher, listener_count: usize) {
-	let channel = DefaultChannel::new();
+	let channel = byte_engine::core::standalone::channel();
 	let mut listeners: Vec<_> = (0..listener_count).map(|_| channel.listener()).collect();
 
 	bencher.counter(ItemsCount::new(BROADCAST_MESSAGE_COUNT)).bench_local(|| {
@@ -235,7 +234,7 @@ impl ContendedFixture {
 
 	/// Starts one consumer and the requested number of producers on a shared channel.
 	fn spawn_workers<'scope>(&'scope self, threads: &'scope thread::Scope<'scope, '_>, producer_count: usize) {
-		let channel = DefaultChannel::new();
+		let channel = byte_engine::core::standalone::channel();
 		let listener = channel.listener();
 		threads.spawn(move || self.consume(listener));
 

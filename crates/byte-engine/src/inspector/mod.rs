@@ -18,17 +18,19 @@ use serde::{Serialize, Serializer, ser::SerializeMap, ser::SerializeStruct};
 use utils::sync::{Mutex, RwLock};
 
 use crate::{
-	application::Events,
 	configuration::{Configuration, ConfigurationEvent, ConfigurationEventId, ConfigurationValue, Parameter},
 	core::{
-		channel::{Channel, DefaultChannel},
-		factory::{CreateMessage, Handle},
-		message::DeleteMessage,
-		message_bus::{MessageBus, MessageScope},
-		message_observer::{MessageObserver, ObservedEntity},
+		messaging::channel::{Channel, DefaultChannel},
+		factory::CreateMessage,
+		handle::Handle,
+		messaging::message::DeleteMessage,
+		messaging::message_bus::{MessageBus, MessageScope},
+		messaging::message_observer::{MessageObserver, ObservedEntity},
+		execution::thread::Events,
 	},
-	gameplay::{Name, TransformationUpdate},
-	metrics::Metrics,
+	gameplay::Name,
+	core::metrics::Metrics,
+	simulation::space::TransformationUpdate,
 };
 
 // Only the graphics application raises the event signal and the HTTP inspector reads events; headless builds leave both
@@ -59,8 +61,8 @@ pub(crate) mod screenshot;
 mod search;
 #[cfg(feature = "headed")]
 pub use screenshot::{
-	MAX_SCREENSHOT_CAPTURES, ScreenshotCapture, ScreenshotError, ScreenshotFormat, ScreenshotResponse, ScreenshotSelection,
-	ScreenshotSubmitError, Screenshots,
+	MAX_SCREENSHOT_CAPTURES, ScreenshotError, ScreenshotFormat, ScreenshotResponse, ScreenshotSelection, ScreenshotSubmitError,
+	Screenshots,
 };
 #[cfg(feature = "headed")]
 pub use search::{find_entities, fuzzy_find};
@@ -305,7 +307,7 @@ impl DefaultInspector {
 
 	/// Returns the declared debug views and which are shown, or an empty, disabled catalog without a renderer.
 	#[cfg(feature = "headed")]
-	pub fn debug_views(&self) -> crate::rendering::debug_views::DebugViewCatalogState {
+	pub fn debug_views(&self) -> crate::rendering::debug::debug_views::DebugViewCatalogState {
 		self.debug_views.as_ref().map(|catalog| catalog.state()).unwrap_or_default()
 	}
 
@@ -439,12 +441,16 @@ mod tests {
 	use crate::{
 		configuration::Configuration,
 		core::{
-			Creator as _, channel::Channel as _, channel::DefaultChannel, factory::Handle, message::DeleteMessage,
-			message_bus::MessageBus,
+			Creator as _,
+			messaging::channel::Channel as _,
+			handle::Handle,
+			messaging::message::DeleteMessage,
+			messaging::message_bus::MessageBus,
 		},
-		gameplay::{Name, Transform, TransformationUpdate},
-		metrics::Metrics,
+		gameplay::Name,
+		core::metrics::Metrics,
 		rendering::{Camera, CameraUpdate},
+		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	#[test]
@@ -453,7 +459,7 @@ mod tests {
 		message_bus.observe().unwrap();
 		let world = message_bus.new_scope("sparse-properties-test");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -463,8 +469,8 @@ mod tests {
 			.create(10_u32)
 			.with(Name::new("first"))
 			.with(Transform::identity())
-			.into();
-		let second: Handle = world.create(Name::new("second")).with(Transform::identity()).into();
+			.handle();
+		let second: Handle = world.create(Name::new("second")).with(Transform::identity()).handle();
 
 		let all = inspector.entities(None, None);
 		assert_eq!(all.iter().map(|entity| entity.handle()).collect::<Vec<_>>(), [first, second]);
@@ -492,7 +498,7 @@ mod tests {
 		let messages = message_bus.new_scope("inspected-entity-test-world");
 		let world = messages.clone();
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			messages,
 			Arc::new(Metrics::new()),
@@ -502,7 +508,7 @@ mod tests {
 			.create(String::from("crate-model"))
 			.with(Name::new("crate"))
 			.with(Transform::from_position(Point::new(1.0, 2.0, 3.0)))
-			.into();
+			.handle();
 
 		let entities = inspector.entities(None, Some("crate"));
 		assert_eq!(entities.len(), 1);
@@ -549,7 +555,7 @@ mod tests {
 		let world = message_bus.new_scope("inspected-application-test-world");
 		// Shared as the graphics application shares it, so registration needs no exclusive access.
 		let inspector = Arc::new(DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -562,7 +568,7 @@ mod tests {
 		}));
 		assert!(again.is_err(), "a name is registered once");
 
-		let handle: Handle = world.create(Name::new("npc")).with(Transform::identity()).into();
+		let handle: Handle = world.create(Name::new("npc")).with(Transform::identity()).handle();
 		inspector.post_message("Plan", handle, r#"{ "goal": "flee" }"#).unwrap();
 		let entities = inspector.entities(None, Some("npc"));
 		assert_eq!(entities[0].property("plan"), Some(&json!({ "goal": "flee" })));
@@ -583,7 +589,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("inspected-light-test-world");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -596,7 +602,11 @@ mod tests {
 			math::Radians::new(0.5),
 		)
 		.unwrap();
-		let handle: Handle = world.create(light).with(Name::new("spot")).with(Transform::identity()).into();
+		let handle: Handle = world
+			.create(light)
+			.with(Name::new("spot"))
+			.with(Transform::identity())
+			.handle();
 		let light = |inspector: &DefaultInspector| {
 			let entities = inspector.entities(None, Some("spot"));
 			serde_json::to_value(entities[0].property("cone_light").expect("a cone light property")).unwrap()
@@ -630,7 +640,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("inspected-camera-test-world");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -640,7 +650,7 @@ mod tests {
 			.create(Camera::new())
 			.with(Name::new("camera"))
 			.with(Transform::identity())
-			.into();
+			.handle();
 		let camera = |inspector: &DefaultInspector| {
 			let entities = inspector.entities(None, Some("camera"));
 			serde_json::to_value(entities[0].property("camera").expect("a camera property")).unwrap()
@@ -672,7 +682,7 @@ mod tests {
 		message_bus.observe().expect("attach test message observer");
 		let world = message_bus.new_scope("inspected-mesh-test-world");
 		let inspector = DefaultInspector::new(
-			DefaultChannel::new(),
+			crate::core::standalone::channel(),
 			Configuration::new(),
 			world.clone(),
 			Arc::new(Metrics::new()),
@@ -681,12 +691,12 @@ mod tests {
 			.create(RenderableMesh::resource("props/crate.glb"))
 			.with(Name::new("crate"))
 			.with(Transform::identity())
-			.into();
+			.handle();
 		let _block: Handle = world
 			.create(RenderableMesh::generated(Box::new(BoxMeshGenerator::default())))
 			.with(Name::new("block"))
 			.with(Transform::identity())
-			.into();
+			.handle();
 		let mesh = |name: &str| {
 			let entities = inspector.entities(None, Some(name));
 			serde_json::to_value(entities[0].property("mesh").expect("a mesh property")).unwrap()

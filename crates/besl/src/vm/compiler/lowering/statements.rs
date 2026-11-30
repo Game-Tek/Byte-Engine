@@ -60,7 +60,7 @@ impl<'a> Compiler<'a> {
 				};
 				// The loop's update is compiled after its body, so the jump is patched afterwards.
 				patches.continues.push(self.instructions.len());
-				self.emit(ControlInstruction::Jump { target: usize::MAX });
+				self.emit(Instruction::Jump { target: u32::MAX });
 				Ok(())
 			}
 			Nodes::Expression(Expressions::Break) => {
@@ -71,11 +71,11 @@ impl<'a> Compiler<'a> {
 				};
 				// The loop's end is unknown until its body is compiled, so the jump is patched afterwards.
 				patches.breaks.push(self.instructions.len());
-				self.emit(ControlInstruction::Jump { target: usize::MAX });
+				self.emit(Instruction::Jump { target: u32::MAX });
 				Ok(())
 			}
 			Nodes::Expression(Expressions::Discard) => {
-				self.emit(ControlInstruction::Discard);
+				self.emit_cold(ColdInstruction::Discard);
 				Ok(())
 			}
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
@@ -111,10 +111,8 @@ impl<'a> Compiler<'a> {
 	/// Points the placeholder `Jump` or `JumpIfZero` at `index` to `target`, once the target is known.
 	pub(super) fn patch_jump(&mut self, index: usize, target: usize) {
 		match &mut self.instructions[index] {
-			Instruction::Control(
-				ControlInstruction::Jump { target: placeholder } | ControlInstruction::JumpIfZero { target: placeholder, .. },
-			) => {
-				*placeholder = target;
+			Instruction::Jump { target: placeholder } | Instruction::JumpIfZero { target: placeholder, .. } => {
+				*placeholder = target as u32;
 			}
 			_ => unreachable!("Expected a jump placeholder"),
 		}
@@ -128,9 +126,9 @@ impl<'a> Compiler<'a> {
 	) -> Result<(), VmError> {
 		let condition_register = self.compile_value_expression(condition, &ValueType::Bool)?;
 		let jump_if_zero_index = self.instructions.len();
-		self.emit(ControlInstruction::JumpIfZero {
-			register: condition_register,
-			target: usize::MAX,
+		self.emit(Instruction::JumpIfZero {
+			cond: condition_register as u32,
+			target: u32::MAX,
 		});
 
 		for statement in statements {
@@ -144,7 +142,7 @@ impl<'a> Compiler<'a> {
 
 		// The then branch ends by jumping over the else branch.
 		let skip_else_index = self.instructions.len();
-		self.emit(ControlInstruction::Jump { target: usize::MAX });
+		self.emit(Instruction::Jump { target: u32::MAX });
 		self.patch_jump(jump_if_zero_index, self.instructions.len());
 
 		// An `else if` link compiles as one nested conditional statement.
@@ -167,8 +165,8 @@ impl<'a> Compiler<'a> {
 	) -> Result<(), VmError> {
 		let value_type = resolve_value_type(self.program, r#type)?;
 		let register = self.compile_value_expression(scrutinee, &value_type)?;
-		let switch_index = self.instructions.len();
-		self.emit(ControlInstruction::Switch {
+		let cold_index = self.cold_instructions.len();
+		self.emit_cold(ColdInstruction::Switch {
 			register,
 			cases: Box::default(),
 			default: usize::MAX,
@@ -184,7 +182,7 @@ impl<'a> Compiler<'a> {
 				self.compile_statement(statement)?;
 			}
 			end_jumps.push(self.instructions.len());
-			self.emit(ControlInstruction::Jump { target: usize::MAX });
+			self.emit(Instruction::Jump { target: u32::MAX });
 		}
 
 		let default_start = self.instructions.len();
@@ -197,11 +195,11 @@ impl<'a> Compiler<'a> {
 			self.patch_jump(jump, end);
 		}
 		cases.sort_unstable_by_key(|&(label, _)| label);
-		self.instructions[switch_index] = Instruction::Control(ControlInstruction::Switch {
+		self.cold_instructions[cold_index] = ColdInstruction::Switch {
 			register,
 			cases: cases.into_boxed_slice(),
 			default: default_start,
-		});
+		};
 
 		Ok(())
 	}
@@ -218,9 +216,9 @@ impl<'a> Compiler<'a> {
 		let condition_start = self.instructions.len();
 		let condition_register = self.compile_value_expression(condition, &ValueType::Bool)?;
 		let jump_if_zero_index = self.instructions.len();
-		self.emit(ControlInstruction::JumpIfZero {
-			register: condition_register,
-			target: usize::MAX,
+		self.emit(Instruction::JumpIfZero {
+			cond: condition_register as u32,
+			target: u32::MAX,
 		});
 
 		self.loops.push(LoopPatches::default());
@@ -234,7 +232,9 @@ impl<'a> Compiler<'a> {
 		for jump_index in patches.continues {
 			self.patch_jump(jump_index, update_start);
 		}
-		self.emit(ControlInstruction::Jump { target: condition_start });
+		self.emit(Instruction::Jump {
+			target: condition_start as u32,
+		});
 
 		let loop_end = self.instructions.len();
 		self.patch_jump(jump_if_zero_index, loop_end);
@@ -255,7 +255,7 @@ impl<'a> Compiler<'a> {
 
 				let local = self.define_local(*statement, left, name, value_type.clone());
 				let register = self.compile_value_expression(&right, &value_type)?;
-				self.emit(LocalInstruction::StoreLocal { local, register });
+				self.emit_store_local(local, register);
 				Ok(())
 			}
 			Nodes::Expression(Expressions::Member { source, .. }) => {
@@ -263,12 +263,13 @@ impl<'a> Compiler<'a> {
 
 				if let Some(local) = self.locals_by_reference.get(&source).copied() {
 					let value_type = self
-						.local_types
+						.register_types
 						.get(local)
+						.and_then(Option::as_ref)
 						.cloned()
 						.ok_or(VmError::UninitializedLocal { local })?;
 					let register = self.compile_value_expression(&right, &value_type)?;
-					self.emit(LocalInstruction::StoreLocal { local, register });
+					self.emit_store_local(local, register);
 					// Later references resolve to the most recent assignment, so every assignment must remain an alias for the local slot.
 					self.locals_by_reference.insert(*statement, local);
 					self.locals_by_reference.insert(left, local);
@@ -276,7 +277,7 @@ impl<'a> Compiler<'a> {
 				} else {
 					let target = self.resolve_output_access(&left)?;
 					let value = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit(StageInstruction::StoreOutput {
+					self.emit_cold(StageInstruction::StoreOutput {
 						output: target.output,
 						index: None,
 						count: target.count,
@@ -292,7 +293,7 @@ impl<'a> Compiler<'a> {
 				if let Some(target) = resolve_workgroup_access(self.program, &left)? {
 					let index = self.compile_index(target.index_expression.as_ref())?;
 					let value = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit(WorkgroupInstruction::StoreWorkgroup {
+					self.emit_cold(WorkgroupInstruction::StoreWorkgroup {
 						name: target.name,
 						index,
 						count: target.count,
@@ -303,7 +304,7 @@ impl<'a> Compiler<'a> {
 				if let Some(target) = resolve_task_payload_access(self.program, &left)? {
 					let index = self.compile_value_expression(&target.index_expression, &ValueType::U32)?;
 					let value = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit(WorkgroupInstruction::StoreTaskPayload {
+					self.emit_cold(WorkgroupInstruction::StoreTaskPayload {
 						name: target.name,
 						index,
 						count: target.count,
@@ -317,7 +318,7 @@ impl<'a> Compiler<'a> {
 					// The index runs before the value, as it does for every other indexed store.
 					let index = self.compile_index(Some(&index))?;
 					let value = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit(StageInstruction::StoreOutput {
+					self.emit_cold(StageInstruction::StoreOutput {
 						output: target.output,
 						index,
 						count: target.count,
@@ -346,7 +347,7 @@ impl<'a> Compiler<'a> {
 			}
 			Nodes::Expression(Expressions::Member { source, .. }) => {
 				let local = self.locals_by_reference.get(source)?;
-				self.local_types.get(*local).cloned()
+				self.register_types.get(*local)?.clone()
 			}
 			Nodes::Expression(Expressions::Accessor { left, right }) => {
 				let parent_type = self.local_path_type(left)?;
@@ -382,13 +383,11 @@ impl<'a> Compiler<'a> {
 			node = next;
 		};
 
-		// Load the enclosing values from the local inward, resolving each member index or evaluating each element index.
-		let mut value_type = self.local_types[local].clone();
-		let mut enclosing = self.allocate_register();
-		self.emit(LocalInstruction::LoadLocal {
-			register: enclosing,
-			local,
-		});
+		// Walk from the local inward, resolving each member index or evaluating each element index.
+		let mut value_type = self.register_types[local]
+			.clone()
+			.expect("Local store target has a registered type");
+		let mut enclosing = local;
 		let mut inserts = Vec::with_capacity(accessors.len());
 		for (depth, accessor) in accessors.iter().rev().enumerate() {
 			let (selector, member_type) = match extract_member_name(self.program, accessor) {
@@ -404,7 +403,7 @@ impl<'a> Compiler<'a> {
 			};
 			inserts.push((enclosing, selector));
 			if depth + 1 < accessors.len() {
-				enclosing = self.emit_to(|register| ValueInstruction::Extract {
+				enclosing = self.emit_cold_to(|register| ColdInstruction::Extract {
 					register,
 					source: enclosing,
 					selector,
@@ -417,14 +416,14 @@ impl<'a> Compiler<'a> {
 		// Insert the stored value into the innermost enclosing value, then each result into its parent.
 		let mut value = self.compile_value_expression(value, &value_type)?;
 		for (source, selector) in inserts.into_iter().rev() {
-			value = self.emit_to(|register| ValueInstruction::Insert {
+			value = self.emit_cold_to(|register| ColdInstruction::Insert {
 				register,
 				source,
 				selector,
 				value,
 			});
 		}
-		self.emit(LocalInstruction::StoreLocal { local, register: value });
+		self.emit_store_local(local, value);
 		Ok(())
 	}
 
@@ -437,18 +436,14 @@ impl<'a> Compiler<'a> {
 		}
 		let signature = extract_function_signature(self.program, function)?;
 		let (function, arguments) = self.compile_call_arguments(function, &signature, parameters)?;
-		self.emit(ControlInstruction::Call {
-			register: None,
-			function,
-			arguments,
-		});
+		self.emit_call(None, function, &arguments);
 		Ok(())
 	}
 
 	pub(super) fn compile_return_statement(&mut self, value: Option<&NodeId>) -> Result<(), VmError> {
 		match (self.return_type.clone(), value) {
 			(None, None) => {
-				self.emit(ControlInstruction::Return { register: None });
+				self.emit(Instruction::Return { src: NO_REGISTER });
 				Ok(())
 			}
 			(None, Some(_)) => Err(VmError::UnsupportedStatement {
@@ -456,9 +451,7 @@ impl<'a> Compiler<'a> {
 			}),
 			(Some(return_type), Some(value)) => {
 				let register = self.compile_value_expression(value, &return_type)?;
-				self.emit(ControlInstruction::Return {
-					register: Some(register),
-				});
+				self.emit(Instruction::Return { src: register as u32 });
 				Ok(())
 			}
 			(Some(return_type), None) => Err(VmError::UnsupportedStatement {

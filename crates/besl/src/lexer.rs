@@ -10,13 +10,66 @@ mod resolution;
 mod samplers;
 
 pub use ast::{
-	BindingTypes, BufferMemoryClass, Builtins, ElseBranch, Expressions, FixedArray, LexError, MAX_DESCRIPTOR_SETS, MatchArm,
-	Name, Node, NodeId, NodeMap, NodeSet, Nodes, Operators, Placement, Program, UnaryOperators, UnsignedTexels,
+	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, MAX_DESCRIPTOR_SETS, MatchArm, Name, Node, NodeId, NodeMap,
+	NodeSet, Nodes, Placement, Program, UnsignedTexels,
 };
-pub(crate) use ast::{UNARY_PRECEDENCE, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D, lex_with_root};
+pub(crate) use ast::{UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
 pub use layers::place_descriptors;
 pub use resolution::infer_expression_type;
 pub use samplers::{binding_sampler, binding_texels};
+
+pub use crate::LexError;
+pub(crate) use crate::parser::UNARY_PRECEDENCE;
+pub use crate::parser::{BufferMemoryClass, Operators, UnaryOperators};
+
+/// Links a parsed program under the root of `program`, which supplies the built-in registry from [`Program::new`] and
+/// any declarations the host added that the source may reference.
+pub(crate) fn lex_with_root<'b>(mut program: Program<'b>, mut node: crate::parser::Node) -> Result<Program<'b>, LexError> {
+	crate::signatures::expand_signatures(&mut node)?;
+	crate::modules::order_root_modules(&mut node)?;
+	node.sort();
+
+	let root = program.root();
+
+	let crate::parser::Nodes::Scope { name, .. } = &node.node else {
+		return Err(LexError::invalid(
+			"Invalid program root: the parsed node is not a scope. The most likely cause is that the node passed to the lexer is not the root that besl::parse returns.",
+		));
+	};
+	assert_eq!(*name, "root");
+
+	crate::modules::check_unique_names(&node)?;
+	let crate::parser::Nodes::Scope { children, .. } = &mut node.node else {
+		unreachable!("The program root was checked to be a scope above");
+	};
+
+	// Each declaration links against the ones before it, so it can only use the declarations before it.
+	let mut lexer = lowering::Lexer::new(&mut program, root);
+	for index in 0..children.len() {
+		if let crate::parser::Nodes::Sampler { name, state } = children[index].node() {
+			lexer.declare_sampler(name, *state);
+			continue;
+		}
+		for declaration in entry::normalize_entry(lexer.program_mut(), &mut children[index], &root)? {
+			lexer.program_mut().add_to_root(declaration);
+		}
+		let child = lexer
+			.lex(&children[index])
+			.map_err(|error| resolution::explain_declaration_order(error, &children[index..]))?;
+		lexer.program_mut()[root].add_child(child);
+	}
+	drop(lexer);
+
+	// Backends and the VM never see a layer parameter: they read the layers' members as plain declarations.
+	layers::record_entry_layers(&mut program, &root)?;
+	layers::place_descriptors(&mut program)?;
+	layers::erase_layer_parameters(&mut program, &root);
+
+	// Backends and the VM never see a `bool` member: they read the bytes that hold it.
+	bools::pack_bool_members(&mut program, &root)?;
+
+	Ok(program)
+}
 
 #[cfg(test)]
 mod tests {

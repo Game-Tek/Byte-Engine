@@ -5,9 +5,9 @@
 //! pose reads two rows of adjacent words: the keys before and after the time.
 
 use resource_management::resources::{
-	animation::{Animation, Curve, CurveComponents, NodeTrack},
-	motion_database::MotionDatabase,
-	skeleton::{LocalTransform, Skeleton, SkeletonPoseMap},
+	geometry::animation::{Animation, Curve, CurveComponents, NodeTrack},
+	geometry::motion_database::MotionDatabase,
+	geometry::skeleton::{LocalTransform, Skeleton, SkeletonPoseMap},
 };
 
 use super::{
@@ -420,8 +420,8 @@ mod tests {
 	use resource_management::{
 		Reference,
 		resources::{
-			animation::{Animation, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
-			skeleton::{LocalTransform, Skeleton},
+			geometry::animation::{Animation, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
+			geometry::skeleton::{LocalTransform, Skeleton},
 		},
 	};
 

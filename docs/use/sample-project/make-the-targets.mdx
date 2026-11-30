@@ -38,7 +38,7 @@ triangles between them.
 
    use byte_engine::{
    	math::Point,
-   	physics::LocalSpace,
+   	simulation::physics::LocalSpace,
    	rendering::mesh::generator::MeshGenerator,
    };
    use maths_rs::Vec3f;
@@ -50,7 +50,7 @@ triangles between them.
    /// it faces the player when it is not turned.
    ///
    /// Draw it with [`byte_engine::rendering::RenderableMesh::generated`], and collide with it through
-   /// [`byte_engine::physics::build_convex_hull`] over [`Disk::rim`].
+   /// [`byte_engine::simulation::physics::build_convex_hull`] over [`Disk::rim`].
    #[derive(Clone)]
    pub struct Disk {
    	pub radius: f32,
@@ -259,14 +259,14 @@ Now go back to `src/main.rs`.
    		graphics::{self, GraphicsApplication},
    		parameters::Parameters as _,
    	},
-   	constants::{forward, right, up},
+   	configuration::constants::{forward, right, up},
    	core::{Creator as _, factory::Handle},
-   	gameplay::transform::Transform,
+   	simulation::space::transform::Transform,
    	math::{Degrees, Orientation, Point, Radians, Scale, UnitVector, Vector},
-   	physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
+   	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Physics, Shapes, build_convex_hull},
    	rendering::{
    		Camera, DirectionalLight, ExponentialHeightFog, FogLayer, LightColor, PhotometricIntensity, PointLight,
-   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, window::Window,
+   		RenderableMesh, SceneId, mesh::generator::BoxMeshGenerator, targets::window::Window,
    	},
    	utils::Extent,
    };
@@ -523,7 +523,7 @@ back around in the last step, when you
 ## Rust API
 
 - [`MeshGenerator`](/docs/api/latest/byte_engine/rendering/mesh/generator/MeshGenerator)
-- [`Physics`](/docs/api/latest/byte_engine/physics/Physics)
-- [`Body`](/docs/api/latest/byte_engine/physics/body/Body)
-- [`Constraint`](/docs/api/latest/byte_engine/physics/constraint/Constraint)
-- [`build_convex_hull`](/docs/api/latest/byte_engine/physics/convex_hull#fn.build_convex_hull)
+- [`Physics`](/docs/api/latest/byte_engine/simulation/physics/Physics)
+- [`Body`](/docs/api/latest/byte_engine/simulation/physics/body/Body)
+- [`Constraint`](/docs/api/latest/byte_engine/simulation/physics/constraint/Constraint)
+- [`build_convex_hull`](/docs/api/latest/byte_engine/simulation/physics/convex_hull#fn.build_convex_hull)

@@ -15,22 +15,18 @@
 
 pub mod animation;
 pub mod components;
+// Prints a watched entity's transform on screen, drawn with the retained UI.
+pub(crate) mod debug_overlay;
 mod drag;
 pub mod element;
 pub mod flow;
 pub(crate) mod font;
-pub mod intersection;
+pub mod geometry;
 pub mod layout;
 pub mod material;
-mod point;
 pub mod primitive;
-pub mod reactive;
 pub mod render_pass;
-pub mod scale;
 pub mod style;
-pub mod timer;
-pub mod transform;
-mod vector;
 pub mod watch;
 
 pub use animation::{
@@ -48,21 +44,21 @@ pub use drag::{DragCapture, DragDrop};
 pub use element::Id;
 pub use flow::{FlowFunction, FlowInput, FlowOutput, Location, Location3, Offset, Size};
 pub use font::{Fonts, load_font};
+pub use geometry::{Anchor, Depth, Geometry, Position, Sizing};
 pub use layout::{
-	Anchor, Depth, ElementGeometry, Geometry, LayoutExtent, Position, Sizing,
-	context::{ContainerContext, Context, ElementContext, ElementKey, ElementSlot},
+	ElementGeometry, ElementKey, LayoutExtent,
 	engine::{
-		AnimationFrame, AnimationHandle, ElementKind, Engine, EvaluationContext, ExtentChangeFuture, FocusChangeFuture,
-		MountedComponentFuture, PointerState, Properties, Render, RenderRevision, Runtime, Setup, UiEvent, UiKeyEvent,
-		UiTextEditEvent,
+		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
+		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, Properties, Render,
+		RenderRevision, Runtime, Setup, UiEvent, UiKeyEvent, UiTextEditEvent,
+		reactive::{Next, Polled, Reactive, Source},
+		timer::WaitFuture,
 	},
 };
-pub use point::{UiPoint, UiVector};
+pub use geometry::point::{UiPoint, UiVector};
 pub use primitive::{Events, Key, Primitives, TextEdit};
-pub use reactive::{Next, Polled, Reactive, Source};
 pub use render_pass::UiRenderPass;
 pub use style::{Color, ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind, LinearGradient, Material, MaterialValue, Shadow};
-pub use timer::WaitFuture;
-pub use transform::Transform;
-pub use vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
+pub use geometry::transform::Transform;
+pub use geometry::vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
 pub use watch::{Subscriber, Watch};

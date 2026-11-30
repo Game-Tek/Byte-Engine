@@ -2,7 +2,7 @@
 //!
 //! A pixel step is a post-scene pass that only changes each pixel of `main` from that pixel's own color, such as a
 //! tone mapper. Implement [`PixelStep`] for one, with the [`RenderFeature`] that builds it, and register the feature
-//! with [`crate::rendering::renderer::Renderer::add_pixel_step`]. When the render graph closes, the renderer groups
+//! with `crate::rendering::renderer::Renderer::add_pixel_step`. When the render graph closes, the renderer groups
 //! registered steps into runs: each run takes the longest fusion in the resource store that matches its steps, and
 //! records as one tile pass that reads and writes `main` once. See
 //! [pixel steps and fusion](/docs/reference/rendering#pixel-steps-and-fusion).
@@ -80,16 +80,16 @@ impl<F: RenderFeature> InstalledFeature for InstalledStep<F> {
 	}
 
 	fn update(&mut self) {
-		self.0.feature.update();
+		self.0.update_feature();
 	}
 
 	fn needs_frame(&mut self) -> bool {
 		// A step only transforms its input, so the feature answers for it.
-		self.0.feature.needs_frame()
+		self.0.feature_needs_frame()
 	}
 
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any {
-		&mut self.0.feature
+		self.0.feature_any()
 	}
 }
 
@@ -131,7 +131,7 @@ pub(crate) struct Fusion {
 ///
 /// A fused pipeline that can't be read is logged and left out.
 pub(crate) async fn load_fusions(resources: &resource_management::ResourceManager) -> Vec<Fusion> {
-	use resource_management::resources::pipeline::{Pipeline, PipelineKind};
+	use resource_management::resources::shading::pipeline::{Pipeline, PipelineKind};
 
 	#[cfg(debug_assertions)]
 	resources.bake_discovered("fusion").await;
@@ -246,9 +246,9 @@ impl PixelRun {
 			.iter()
 			.fold(input_format, |format, (_, _, step)| step.output_format(sink, format));
 		let output = builder
-			.create_main_render_target(ghi::image::Builder::new(output_format, ghi::Uses::Image).name(last.output(sink)));
+			.create_main_render_target(ghi::resources::image::Builder::new(output_format, ghi::Uses::Image).name(last.output(sink)));
 
-		let sampler = builder.context().build_sampler(ghi::sampler::Builder::new());
+		let sampler = builder.context().build_sampler(ghi::resources::sampler::Builder::new());
 		// Every step's layer names its descriptors apart, so the run binds them all by name with its own.
 		let resources = steps
 			.iter()
@@ -260,7 +260,7 @@ impl PixelRun {
 				ghi::Layouts::Read,
 			)])
 			.collect::<SmallVec<[_; 8]>>();
-		let pass = simple_tile::Pipeline::compile(builder, name, pipeline, &[output.format()]).bind(
+		let pass = builder.tile_pipeline(name, pipeline, &[output.format()]).bind(
 			name,
 			&resources,
 			&[simple_tile::Output::new("result", output)],
@@ -299,7 +299,7 @@ impl PixelRun {
 		let extent = sink.extent();
 		let label = self.name;
 		Some(allocate_render_command(frame_allocator, move |command_buffer| {
-			use ghi::command_buffer::CommonCommandBufferMode as _;
+			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
 			command_buffer.region(
 				|region_label| region_label.write_str(label),
 				|command_buffer| pass.record_with_constant(command_buffer, extent, constant),
@@ -313,7 +313,7 @@ mod tests {
 	use besl::vm::{Buffer, ExecutableProgram, Texture, Value};
 
 	use super::{Fusion, Planned, plan};
-	use crate::rendering::shader_vm_test::{PIXEL_TILE, compile, empty_image, link_pixel_chain, rgba, run_pixel};
+	use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, compile, empty_image, link_pixel_chain, rgba, run_pixel};
 
 	const CORRECTION: &str = "color-correction/correct.besl";
 	const LUT: &str = "lut/apply.besl";

@@ -23,18 +23,18 @@
 )]
 
 use byte_engine::{
-	application::Time,
 	core::{
-		alley::Alley,
-		channel::{Channel as _, DefaultChannel},
+		execution::alley::Alley,
+		messaging::channel::{Channel as _, DefaultChannel},
 		factory::Factory,
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
-		message_bus::{MessageBus, MessageBusConfig},
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
+		messaging::message_bus::{MessageBus, MessageBusConfig},
 	},
-	gameplay::transform::{Transform, TransformationUpdate},
-	physics::{Body, BodyTypes, Constraint, ConvexHull, DynabitWorld, LocalSpace, RayQuery, Shapes, build_convex_hull},
-	time::MediaTime,
+	simulation::physics::{Body, BodyTypes, Constraint, ConvexHull, DynabitWorld, LocalSpace, RayQuery, Shapes, build_convex_hull},
+	simulation::space::transform::{Transform, TransformationUpdate},
+	simulation::time::MediaTime,
+	simulation::time::Time,
 };
 use divan::{Bencher, counter::ItemsCount};
 use math::{Point, Vector};

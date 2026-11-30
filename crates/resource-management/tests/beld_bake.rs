@@ -11,19 +11,20 @@ use resource_management::{
 };
 use resource_management::{
 	ReferenceModel,
-	asset::{FileStorageBackend, ResourceId, manager::AssetManager},
+	ResourceId,
+	asset::{FileStorageBackend, manager::AssetManager},
 	r#async::Executor,
-	beld,
+	tools::beld,
 	parameters::Parameter,
 	resource::{ReDBStorageBackend, ReadStorageBackend},
-	resources::mesh::MeshModel,
+	resources::geometry::mesh::MeshModel,
 };
 
 /// Configures `asset_manager` as [`configure_default_baking`] does, but with the CPU texture backends, so the tests
 /// don't depend on a GPU.
 fn configure_cpu_baking(asset_manager: &mut AssetManager, parameters: &[Parameter]) {
 	configure_default_baking(asset_manager, parameters);
-	asset_manager.set_image_processor(resource_management::processors::image::ImageProcessor::default());
+	asset_manager.set_image_processor(resource_management::processing::processors::image::ImageProcessor::default());
 }
 
 /// Returns an asset manager over `assets` and `resources`, configured as an application's BELD bakes with.
@@ -198,7 +199,11 @@ fn bake_project(root: &std::path::Path, roots: &[&str], excluded: &[&str], prune
 	let executor = Executor::new().unwrap();
 
 	let result = executor.block_on(beld::bake(
-		root.join("assets").to_string_lossy().into_owned(),
+		beld::SourceDirectories {
+			assets: root.join("assets"),
+			application: root.to_path_buf(),
+			mounts: Vec::new(),
+		},
 		resources_path.to_string_lossy().into_owned(),
 		Vec::new(),
 		None,
@@ -291,7 +296,11 @@ fn failed_and_successful_resource_traces_are_inspectable_and_queryable() {
 
 	assert_eq!(
 		executor.block_on(beld::bake(
-			assets_path.to_string_lossy().into_owned(),
+			beld::SourceDirectories {
+				assets: assets_path.clone(),
+				application: root.clone(),
+				mounts: Vec::new(),
+			},
 			resources_path.to_string_lossy().into_owned(),
 			Vec::new(),
 			None,
@@ -367,7 +376,11 @@ fn failed_and_successful_resource_traces_are_inspectable_and_queryable() {
 	);
 	let query = |terms: &[&str]| {
 		executor.block_on(beld::query(
-			assets_path.to_string_lossy().into_owned(),
+			beld::SourceDirectories {
+				assets: assets_path.clone(),
+				application: root.clone(),
+				mounts: Vec::new(),
+			},
 			resources_path.to_string_lossy().into_owned(),
 			Vec::new(),
 			terms.iter().map(|term| term.to_string()).collect(),

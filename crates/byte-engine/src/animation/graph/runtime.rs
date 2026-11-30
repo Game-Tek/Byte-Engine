@@ -460,19 +460,17 @@ impl AnimationLoadWorker {
 
 /// Returns whether `resource_id` names a motion database, a `.motion.bead` file, rather than a clip.
 fn is_motion_database(resource_id: &str) -> bool {
-	resource_management::asset::ResourceId::new(resource_id)
+	resource_management::ResourceId::new(resource_id)
 		.get_asset_type()
 		.eq_ignore_ascii_case("motion.bead")
 }
 
-mod binding;
 mod player;
 
-pub(super) use binding::GraphBinding;
-use binding::{ClipBinding, GroundBinding, GroundPlacement, StateBinding, initial_clip};
-use player::{MissingClip, PoseScratch, bind_clips};
+pub(super) use player::GraphBinding;
+use player::PoseScratch;
 
-use crate::core::alley::LaneOwned;
+use crate::core::execution::alley::LaneOwned;
 
 pub mod benchmarks;
 
@@ -487,8 +485,8 @@ mod tests {
 	use resource_management::{
 		Reference,
 		resources::{
-			animation::{Animation, NodeTrack, TranslationCurve},
-			skeleton::{LocalTransform, Skeleton},
+			geometry::animation::{Animation, NodeTrack, TranslationCurve},
+			geometry::skeleton::{LocalTransform, Skeleton},
 		},
 	};
 

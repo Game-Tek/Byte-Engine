@@ -6,8 +6,8 @@ use std::f32::consts::PI;
 use math::{Orientation, Scale, Vector};
 use resource_management::resources::{
 	ParentSpace,
-	animation::CurveComponents,
-	skeleton::{LocalTransform, Skeleton},
+	geometry::animation::CurveComponents,
+	geometry::skeleton::{LocalTransform, Skeleton},
 };
 
 /// Evaluates one cubic Hermite span, scaling the tangents by the span duration.

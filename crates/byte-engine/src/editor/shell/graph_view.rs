@@ -11,7 +11,7 @@
 //! declared each time a graph opens and when the window resizes, and removed when it closes; an edit that changes the
 //! nodes, their rows, or the wires declares the nodes again. Zooming scales the layer that holds them.
 
-use resource_management::bemx::Type;
+use resource_management::formats::bemx::Type;
 use serde_json::Value as Json;
 
 use super::VALUE_FONT;
@@ -20,17 +20,17 @@ use super::{
 	ACCENT, AXIS_COLORS, CORNER, MARGIN, MUTED, SQUIRCLE, Shell, TEXT, hairline, hex, panel, read_typed, row_style, solid,
 	top_highlight, typing_style, vertical,
 };
-use crate::editor::graph::{
+use crate::editor::views::graph::{
 	Graph, HEADER_HEIGHT, NODE_WIDTH, PLUG_REACH, PendingWire, ROW_HEIGHT, Row, Source, Wire, distance,
 };
-use crate::editor::icons;
+use crate::editor::views::icons;
 use crate::ui::AnimationHandle;
 use crate::ui::animation::{Animation, Smoothing};
 use crate::ui::components::container::Sector;
-use crate::ui::layout::context::{ContainerContext, Context, ElementContext, ElementKey};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{Anchor, ConcreteLayer, Material, Position, Sizing, Transform, UiPoint, flow};
+use crate::ui::{ContainerContext, Context, ElementContext, ElementKey};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
@@ -116,6 +116,11 @@ impl View {
 	fn canvas_style(self) -> [ConcreteLayer; 2] {
 		let grid = Material::new(GRID_MATERIAL).set("pan", self.pan).set("zoom", self.zoom);
 		[solid(BASE_COLOR), ConcreteLayer::default().color(grid.into())]
+	}
+
+	/// Where the canvas pans to: `pan` pixels, keeping the zoom.
+	fn panned_to(self, pan: [f32; 2]) -> Self {
+		View { pan, ..self }
 	}
 
 	/// The view after zooming by `factor` about `anchor`, a point of the canvas in pixels, which stays over the same
@@ -254,7 +259,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 			_ = canvas.on(Events::Grabbed) => pan_start = view.pan,
 			event = canvas.on(Events::Dragged) => {
 				if let Some(delta) = event.delta {
-					view.pan = [pan_start[0] + delta.x, pan_start[1] + delta.y];
+					view = view.panned_to([pan_start[0] + delta.x, pan_start[1] + delta.y]);
 					world.update_container(|c| c.transform(view.transform())).await;
 					canvas.update_container(|c| c.style(view.canvas_style())).await;
 				}
@@ -278,7 +283,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 			},
 			_ = save.on(Events::PointerEntered) => save_hovered = true,
 			_ = save.on(Events::PointerExited) => save_hovered = false,
-			_ = pose.moved() => cable.moved = true,
+			_ = pose.moved() => cable.mark_moved(),
 			_ = state.next() => {},
 		}
 		save.update_container(|c| c.style(row_style(false, save_hovered))).await;
@@ -304,28 +309,13 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 			shown_shape = shape;
 			world.remove().await;
 			world = draw_world(ctx, &mut canvas, view, cable.hidden()).await;
-			// The cable went with the old world.
-			cable.element = None;
-			cable.moved = true;
+			cable.lose_drawing();
 		}
-		if std::mem::take(&mut cable.moved) {
-			if let Some(mut element) = cable.element.take() {
-				element.remove().await;
-			}
-			if let Some(start) = cable.start {
-				// A settling cable that arrived hands over to the wire the world draws.
-				if cable.settling.is_some() && pose.update(|pose| pose.is_settled()).await {
-					cable = Cable::default();
-					world.remove().await;
-					world = draw_world(ctx, &mut canvas, view, None).await;
-				} else {
-					let from = cable.from;
-					let kind = ctx
-						.with(move |shell: &mut Shell| shell.layers.graph()?.types.get(from).copied().flatten())
-						.await;
-					cable.element = Some(pending_wire(&mut world, start, pose.current().await, wire_color(kind)).await);
-				}
-			}
+		// A settling cable that arrived hands over to the wire the world draws.
+		if cable.redraw(&pose, &mut world, ctx).await {
+			cable = Cable::default();
+			world.remove().await;
+			world = draw_world(ctx, &mut canvas, view, None).await;
 		}
 		// The status shows why the last edit or save failed, or that the graph has unsaved changes.
 		if shown_status != Some(status_revision) {
@@ -1020,6 +1010,45 @@ struct Cable {
 }
 
 impl Cable {
+	/// Marks the cable to be drawn again, as its pose moved.
+	fn mark_moved(&mut self) {
+		self.moved = true;
+	}
+
+	/// Forgets the drawn cable, which went with the world it was drawn in, so the next redraw draws it again.
+	fn lose_drawing(&mut self) {
+		self.element = None;
+		self.moved = true;
+	}
+
+	/// Draws the cable again into `world` when it moved since it was last drawn, with the knob's `pose`. Returns
+	/// `true` when a settling cable arrived at its socket, so the caller hands over to the wire the world draws.
+	async fn redraw(
+		&mut self,
+		pose: &AnimationHandle<Shell, [f32; 3], Smoothing>,
+		world: &mut EvaluationContext<Shell>,
+		ctx: &mut EvaluationContext<Shell>,
+	) -> bool {
+		if !std::mem::take(&mut self.moved) {
+			return false;
+		}
+		if let Some(mut element) = self.element.take() {
+			element.remove().await;
+		}
+		let Some(start) = self.start else {
+			return false;
+		};
+		if self.settling.is_some() && pose.update(|pose| pose.is_settled()).await {
+			return true;
+		}
+		let from = self.from;
+		let kind = ctx
+			.with(move |shell: &mut Shell| shell.layers.graph()?.types.get(from).copied().flatten())
+			.await;
+		self.element = Some(pending_wire(world, start, pose.current().await, wire_color(kind)).await);
+		false
+	}
+
 	/// The wire the world leaves out because this cable stands for it.
 	fn hidden(&self) -> Option<Wire> {
 		self.settling.or(self.detached)

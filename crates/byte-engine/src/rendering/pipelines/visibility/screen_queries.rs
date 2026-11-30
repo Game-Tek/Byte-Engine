@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use smallvec::SmallVec;
 
 use super::render_pass::{NO_INSTANCE, SCREEN_QUERY_CAPACITY};
-use crate::core::factory::Handle;
+use crate::core::handle::Handle;
 use crate::rendering::{ScreenSceneHit, ScreenSceneQuery};
 
 /// The queries one sink's frame took, with the handles they were created with, in the order its points are written.

@@ -6,12 +6,18 @@
 )]
 
 use std::{
+	any::Any,
 	sync::atomic::{AtomicBool, Ordering},
-	task::ContextBuilder,
 	time::Instant,
 };
 
+use smallvec::SmallVec;
+
 use super::*;
+use crate::{
+	accessibility::MotionPreference,
+	ui::animation::{Animatable, Animation, Motion, Values},
+};
 
 pub(super) type BoxedUiFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
@@ -69,7 +75,7 @@ impl UiTask {
 	///
 	/// A future that its task stopped polling, such as the losing branch of a selection, was dropped or put aside,
 	/// so its wait must not deliver input or keep the engine ticking.
-	fn keep_waits_from(&mut self, poll: u64) {
+	pub(super) fn keep_waits_from(&mut self, poll: u64) {
 		self.frame_waits.retain(|wait| wait.polled == poll);
 		self.events.keep_waits_from(poll);
 		self.keys.keep_waits_from(poll);
@@ -116,12 +122,12 @@ pub trait UiInput: Clone + 'static {
 	fn matches(&self, filter: Self::Filter) -> bool;
 }
 
-/// The `Routed` trait finds the [`Channel`] of an input kind in a task, so delivery code is written once.
+/// The `Routes` trait finds a task's [`Channel`] for one input kind, so delivery code is written once.
 ///
-/// [`Runtime::push_event`] delivers every kind through it. A new input kind implements [`UiInput`] and `Routed` and
-/// adds one [`Channel`] to [`UiTask`].
-pub(super) trait Routed: UiInput {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self>;
+/// [`Runtime::push_event`] delivers every kind through it. A new input kind implements [`UiInput`], adds one [`Channel`] to
+/// [`UiTask`], and implements `Routes` for the task.
+pub(super) trait Routes<E: UiInput> {
+	fn channel(&mut self) -> &mut Channel<E>;
 }
 
 impl UiInput for UiEvent {
@@ -136,9 +142,9 @@ impl UiInput for UiEvent {
 	}
 }
 
-impl Routed for UiEvent {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self> {
-		&mut task.events
+impl Routes<UiEvent> for UiTask {
+	fn channel(&mut self) -> &mut Channel<UiEvent> {
+		&mut self.events
 	}
 }
 
@@ -154,9 +160,9 @@ impl UiInput for UiKeyEvent {
 	}
 }
 
-impl Routed for UiKeyEvent {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self> {
-		&mut task.keys
+impl Routes<UiKeyEvent> for UiTask {
+	fn channel(&mut self) -> &mut Channel<UiKeyEvent> {
+		&mut self.keys
 	}
 }
 
@@ -173,9 +179,9 @@ impl UiInput for UiTextEditEvent {
 	}
 }
 
-impl Routed for UiTextEditEvent {
-	fn channel(task: &mut UiTask) -> &mut Channel<Self> {
-		&mut task.text_edits
+impl Routes<UiTextEditEvent> for UiTask {
+	fn channel(&mut self) -> &mut Channel<UiTextEditEvent> {
+		&mut self.text_edits
 	}
 }
 
@@ -198,6 +204,11 @@ impl<E: UiInput> Default for Channel<E> {
 }
 
 impl<E: UiInput> Channel<E> {
+	/// Registers the poll numbered `poll` as waiting for inputs to `target` that `filter` selects.
+	fn wait(&mut self, target: Id, filter: E::Filter, poll: u64) {
+		register(&mut self.waits, (target, filter), poll);
+	}
+
 	/// Moves `input` into the inbox when a wait selects it, and returns whether one did; `false` keeps nothing.
 	///
 	/// The wait stays until a poll stops renewing it, so every input of one batch, such as two characters typed in
@@ -222,7 +233,7 @@ impl<E: UiInput> Channel<E> {
 		self.inbox.remove(index)
 	}
 
-	fn keep_waits_from(&mut self, poll: u64) {
+	pub(super) fn keep_waits_from(&mut self, poll: u64) {
 		self.waits.retain(|wait| wait.polled == poll);
 	}
 
@@ -301,13 +312,13 @@ pub struct Runtime {
 	pub(super) drag: Drag,
 	pub(super) frame: u64,
 	/// The time between the previous frame and this one, which animation runs advance by.
-	pub(super) frame_time: crate::time::MediaTime,
+	pub(super) frame_time: crate::simulation::time::MediaTime,
 	pub(super) clock: FrameClock,
 	/// Whether animations move or jump to their targets; see [`super::Engine::set_motion`].
 	pub(super) motion: crate::accessibility::MotionPreference,
-	/// The animations components hold handles to, which each frame ticks; see [`super::tick_animations`]. A handle's
+	/// The animations components hold handles to, which each frame ticks; see `tick_animations`. A handle's
 	/// drop removes its animation through [`UiCommand::RemoveAnimation`].
-	pub(super) animations: StableVec<super::animations::Animated>,
+	pub(super) animations: StableVec<Animated>,
 }
 
 /// The `Focus` struct is the element one layer gives keys and typed text, so each modal or overlay keeps its own while
@@ -326,7 +337,7 @@ pub(super) enum FrameClock {
 	/// When the previous frame began, `None` before the first.
 	Wall(Option<Instant>),
 	/// The time advanced by hand since the previous frame.
-	Manual(crate::time::MediaTime),
+	Manual(crate::simulation::time::MediaTime),
 }
 
 impl FrameClock {
@@ -335,8 +346,8 @@ impl FrameClock {
 	const MAX_WALL_FRAME: f32 = 1.0 / 30.0;
 
 	/// Starts a frame and returns the time since the previous one.
-	fn tick(&mut self) -> crate::time::MediaTime {
-		use crate::time::MediaTime;
+	fn tick(&mut self) -> crate::simulation::time::MediaTime {
+		use crate::simulation::time::MediaTime;
 		match self {
 			FrameClock::Wall(last) => {
 				let now = Instant::now();
@@ -349,7 +360,7 @@ impl FrameClock {
 	}
 
 	/// Moves time on by `elapsed`; the first call stops the clock from following the wall clock.
-	pub(super) fn advance(&mut self, elapsed: crate::time::MediaTime) {
+	pub(super) fn advance(&mut self, elapsed: crate::simulation::time::MediaTime) {
 		match self {
 			FrameClock::Wall(_) => *self = FrameClock::Manual(elapsed),
 			FrameClock::Manual(advanced) => *advanced += elapsed,
@@ -393,7 +404,7 @@ pub(super) struct WakeQueue {
 /// The `TaskWaker` struct keeps a live task scheduled at most once between polls.
 pub(super) struct TaskWaker {
 	pub(super) task: TaskId,
-	queued: AtomicBool,
+	pub(super) queued: AtomicBool,
 	queue: Arc<WakeQueue>,
 }
 
@@ -413,7 +424,98 @@ impl Wake for TaskWaker {
 	}
 }
 
+/// The `ReadyTask` struct is one woken task taken out of its runtime while it is polled, so the poll can lend the
+/// whole engine state to its future.
+pub(super) struct ReadyTask {
+	pub(super) id: TaskId,
+	/// The number of this poll, which the waits the poll registers carry.
+	pub(super) poll: u64,
+	pub(super) future: BoxedUiFuture,
+	pub(super) waker: Waker,
+}
+
 impl Runtime {
+	/// Takes the next woken task out for its poll, skipping wakes left by tasks that ended, or returns `None` once
+	/// no task is waiting. Next, poll its future and hand it back with [`Self::end_poll`].
+	pub(super) fn take_ready(&mut self) -> Option<ReadyTask> {
+		loop {
+			let id = self.wakes.ready.lock().pop_front()?;
+			self.polls += 1;
+			// Generational handles reject wakes left by removed tasks.
+			let Some(task) = self.tasks.get_mut(id) else { continue };
+			let Some(future) = task.future.take() else { continue };
+			let waker = task
+				.waker
+				.as_ref()
+				.expect("A running UI task has no waker. The task was not started by its runtime.");
+			// Acquire preceding wakes, then clear before polling so a new wake schedules another poll.
+			waker.queued.swap(false, Ordering::AcqRel);
+			return Some(ReadyTask {
+				id,
+				poll: self.polls,
+				future,
+				waker: Waker::from(Arc::clone(waker)),
+			});
+		}
+	}
+
+	/// Hands a polled task back: it ends when its future completed, and otherwise keeps its future and only the
+	/// waits this poll registered, which cancels the waits of futures it dropped or stopped polling.
+	pub(super) fn end_poll(&mut self, id: TaskId, poll: u64, future: BoxedUiFuture, result: Poll<()>) {
+		match result {
+			Poll::Ready(()) => {
+				drop(future);
+				self.recycle(id);
+			}
+			Poll::Pending => {
+				if let Some(task) = self.tasks.get_mut(id) {
+					task.keep_waits_from(poll);
+					task.future = Some(future);
+				}
+			}
+		}
+	}
+
+	/// Ends every task and forgets their wakes, as the engine does when it is dropped.
+	pub(super) fn end_all_tasks(&mut self) {
+		self.wakes.ready.lock().clear();
+		drop(std::mem::take(&mut self.tasks));
+	}
+
+	/// Sets the waker that runs the host's tick, which a wake from another thread reaches.
+	pub(super) fn set_host_waker(&self, waker: Waker) {
+		*self.wakes.host.lock() = Some(waker);
+	}
+
+	/// Adds an animation for the engine to tick and returns its id.
+	pub(super) fn add_animation(&mut self, animated: Animated) -> AnimationId {
+		self.animations.push(animated)
+	}
+
+	/// Stops and forgets the animation `id`, whose handle dropped.
+	pub(super) fn remove_animation(&mut self, id: AnimationId) {
+		self.animations.remove(id);
+	}
+
+	/// Moves every animation that moves or changed by this frame's time, writes its frame into `tree`, and wakes the
+	/// tasks waiting on it.
+	pub(super) fn tick_animations(&mut self, tree: &mut RetainedTree) {
+		let (elapsed, motion) = (self.frame_time, self.motion);
+		for animated in self.animations.iter_mut() {
+			if !animated.animation.wants_tick() {
+				continue;
+			}
+			animated.animation.tick(elapsed, motion, tree);
+			animated.ticks += 1;
+			for task in animated.waiting.drain(..) {
+				// A task that ended since it waited is gone; generational handles find nothing.
+				if let Some(task) = self.tasks.get(task) {
+					task.wake();
+				}
+			}
+		}
+	}
+
 	pub(super) fn new() -> Self {
 		// Most screens start a handful of components together. Reserve their scheduler storage once.
 		const TASK_CAPACITY: usize = 16;
@@ -433,7 +535,7 @@ impl Runtime {
 			pointer: PointerState::default(),
 			drag: Drag::new(DRAG_THRESHOLD),
 			frame: 0,
-			frame_time: crate::time::MediaTime::ZERO,
+			frame_time: crate::simulation::time::MediaTime::ZERO,
 			clock: FrameClock::Wall(None),
 			motion: crate::accessibility::MotionPreference::Full,
 			animations: StableVec::new(),
@@ -577,9 +679,12 @@ impl Runtime {
 	}
 
 	/// Registers the current poll of `task` as waiting for `E` inputs to `target` that `filter` selects.
-	pub(super) fn wait_for_event<E: Routed>(&mut self, task: TaskId, target: Id, filter: E::Filter, poll: u64) {
+	pub(super) fn wait_for_event<E: UiInput>(&mut self, task: TaskId, target: Id, filter: E::Filter, poll: u64)
+	where
+		UiTask: Routes<E>,
+	{
 		if let Some(task) = self.tasks.get_mut(task) {
-			register(&mut E::channel(task).waits, (target, filter), poll);
+			Routes::<E>::channel(task).wait(target, filter, poll);
 		}
 	}
 
@@ -602,7 +707,7 @@ impl Runtime {
 	}
 
 	/// Wakes every task that waits on a polled value, so its next poll reads the value again.
-	fn wake_readers(&self) {
+	pub(super) fn wake_readers(&self) {
 		for task in self.tasks.iter().filter(|task| task.read_wait.is_some()) {
 			task.wake();
 		}
@@ -636,17 +741,23 @@ impl Runtime {
 	/// Inputs that fire while nobody awaits them are discarded instead of queuing for a later wait. An input already
 	/// delivered to a task's inbox stays: several inputs can land in one frame, and a component reads them one wait
 	/// at a time.
-	pub(super) fn push_event<E: Routed>(&mut self, input: E) {
+	pub(super) fn push_event<E: UiInput>(&mut self, input: E)
+	where
+		UiTask: Routes<E>,
+	{
 		for task in self.tasks.iter_mut() {
-			if E::channel(task).deliver(&input) {
+			if Routes::<E>::channel(task).deliver(&input) {
 				task.wake();
 			}
 		}
 	}
 
 	/// Takes the oldest input `task` received for `target` that `filter` selects.
-	pub(super) fn take_event<E: Routed>(&mut self, task: TaskId, target: Id, filter: E::Filter) -> Option<E> {
-		E::channel(self.tasks.get_mut(task)?).take(target, filter)
+	pub(super) fn take_event<E: UiInput>(&mut self, task: TaskId, target: Id, filter: E::Filter) -> Option<E>
+	where
+		UiTask: Routes<E>,
+	{
+		Routes::<E>::channel(self.tasks.get_mut(task)?).take(target, filter)
 	}
 
 	/// Makes `target` the focused element of `layer`, the layer it's in, replacing the one before.
@@ -747,79 +858,131 @@ impl Runtime {
 	}
 }
 
-/// Polls every woken task, applying the removals of mounts each poll dropped before polling the next one.
-///
-/// Each poll lends `core` to the task's futures through [`TaskContext::ext`], so their writes land during the poll;
-/// see [`UiPoll`]. After the poll, the task keeps only the waits that poll registered, which cancels the waits of
-/// futures it dropped or stopped polling.
-pub(super) fn poll_ready_tasks<C: 'static>(core: &mut UiPoll<C>) {
-	loop {
-		let runtime = &mut core.runtime;
-		let Some(id) = runtime.wakes.ready.lock().pop_front() else {
-			return;
-		};
-		runtime.polls += 1;
-		let poll = runtime.polls;
-		// Generational handles reject wakes left by removed tasks.
-		let Some(task) = runtime.tasks.get_mut(id) else { continue };
-		let Some(mut future) = task.future.take() else { continue };
-		let waker = task
-			.waker
-			.as_ref()
-			.expect("A running UI task has no waker. The task was not started by its runtime.");
-		// Acquire preceding wakes, then clear before polling so a new wake schedules another poll.
-		waker.queued.swap(false, Ordering::AcqRel);
-		let waker = Waker::from(Arc::clone(waker));
+// Animations the runtime owns and ticks, whatever their value and motion; the handles components hold live in
+// `animations`.
 
-		core.current = Some((id, poll));
-		let result = {
-			let mut cx = ContextBuilder::from_waker(&waker).ext(&mut *core).build();
-			future.as_mut().poll(&mut cx)
-		};
-		core.current = None;
+/// The `AnimationFrame` struct lets an animation's every-frame callback edit the elements its value drives, any number
+/// of them, by id; get an element's id from [`Context::id`].
+pub struct AnimationFrame<'a> {
+	tree: &'a mut RetainedTree,
+}
 
-		let runtime = &mut core.runtime;
-		match result {
-			Poll::Ready(()) => {
-				drop(future);
-				runtime.recycle(id);
-			}
-			Poll::Pending => {
-				if let Some(task) = runtime.tasks.get_mut(id) {
-					task.keep_waits_from(poll);
-					task.future = Some(future);
-				}
-			}
+impl AnimationFrame<'_> {
+	/// Edits the container `target` with `setup`, as [`EvaluationContext::update_container`] does. An element removed
+	/// since is skipped, so an animation can outlive what it drove.
+	pub fn update_container(&mut self, target: Id, setup: impl Setup<Container>) {
+		let updated = self.tree.update_element(target, |element, spares| {
+			super::properties::properties::<Container>(element, spares)
+				.map(setup)
+				.is_some()
+		});
+		match updated {
+			Some(true) => {}
+			Some(false) => log::error!(
+				"An animation skipped an edit because its target isn't a container. The most likely cause is passing the id of a text or an image to `update_container`. Pass a container's id instead."
+			),
+			None => log::debug!("An animation skipped an edit because its target was removed."),
 		}
-		core.apply_commands();
 	}
 }
 
-/// The most rounds of polled reads one evaluation runs. Each round can change what the next one reads, so a cycle
-/// of components that keep changing each other's values must not stall the frame.
-const READ_ROUNDS: u32 = 8;
+/// The callback an animation calls on each frame it moves; see [`EvaluationContext::animation`].
+pub(super) type FrameCallback<V> = Box<dyn FnMut(&mut AnimationFrame<'_>, Values<V>)>;
 
-/// Reads every polled value again while the application context was written since the last read, and runs the
-/// tasks whose value changed.
+/// Identifies an animation in [`Runtime::animations`]. Slots are reused, so a handle whose animation was removed
+/// finds nothing instead of its successor.
+pub(super) type AnimationId = StableVecHandle;
+
+/// The `Animated` struct is one animation the engine ticks, with the bookkeeping every animation needs whatever its
+/// value and motion: the frames it wrote and the tasks waiting for its next one.
+pub(super) struct Animated {
+	pub(super) animation: Box<dyn Tick>,
+	/// How many frames the engine wrote, which [`AnimationWait`] compares.
+	pub(super) ticks: u64,
+	/// The tasks waiting on an [`AnimationWait`], woken by the next write. A task that stopped waiting is woken
+	/// once more for nothing, which costs one poll.
+	pub(super) waiting: SmallVec<[TaskId; 1]>,
+}
+
+/// The `Slot` struct is the typed part of an animation the engine owns: the animation and its every-frame callback.
+pub(super) struct Slot<V: Animatable, M: Motion> {
+	pub(super) animation: Animation<V, M>,
+	pub(super) frame: FrameCallback<V>,
+	/// Whether the component changed the animation since the engine last wrote it, so a snap or a retarget is drawn even
+	/// when it leaves the animation at rest.
+	pub(super) changed: bool,
+}
+
+/// The `Tick` trait is how the engine reaches every animation it ticks whatever its value and motion.
 ///
-/// A task that changes the context while it runs starts another round, so a value one component writes reaches
-/// another in the same evaluation. Polled values never ask for ticks: [`super::Engine::next_tick`] asks for one only
-/// while a write is left unread.
-pub(super) fn poll_reads<C: 'static>(core: &mut UiPoll<C>) {
-	for _ in 0..READ_ROUNDS {
-		if !core.written {
-			return;
-		}
-		core.written = false;
-		if !core.runtime.has_readers() {
-			return;
-		}
-		core.runtime.wake_readers();
-		poll_ready_tasks(core);
+/// It extends [`Any`] so a handle's futures, which know the value and motion, downcast to their [`Slot`].
+pub(super) trait Tick: Any {
+	/// Whether the animation moves or was changed, so the engine needs a frame for it.
+	fn wants_tick(&self) -> bool;
+	/// Advances the animation by `elapsed`, or to its target under reduced `motion`, and writes its frame.
+	fn tick(&mut self, elapsed: crate::simulation::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree);
+}
+
+/// Moves `animation` on by `elapsed`, or straight to its target under reduced `motion`, so neither an engine-ticked
+/// animation nor a run plays out its motion for a player who asked for less.
+pub(super) fn advance<V: Animatable, M: Motion>(
+	animation: &mut Animation<V, M>,
+	elapsed: crate::simulation::time::MediaTime,
+	motion: MotionPreference,
+) {
+	match motion {
+		MotionPreference::Full => _ = animation.step(elapsed),
+		MotionPreference::Reduced => animation.snap(animation.target()),
 	}
-	if core.written {
-		log::warn!(
-			"UI components changed the application context in every one of {READ_ROUNDS} rounds of polled reads, so the rest wait for the next frame. The most likely cause is two components whose bodies change each other's polled values. Make one of them compare before writing, or follow the other through a watch."
+}
+
+impl<V: Animatable + 'static, M: Motion + 'static> Tick for Slot<V, M> {
+	fn wants_tick(&self) -> bool {
+		self.changed || !self.animation.is_settled()
+	}
+
+	fn tick(&mut self, elapsed: crate::simulation::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree) {
+		self.changed = false;
+		advance(&mut self.animation, elapsed, motion);
+		(self.frame)(&mut AnimationFrame { tree }, self.animation.values());
+	}
+}
+
+impl Runtime {
+	/// Returns the slot of the animation `id`, which the engine owns, beside its frame count and waiting tasks.
+	///
+	/// # Panics
+	///
+	/// Panics when the animation was removed, which only its handle's drop does, so a live handle always finds it.
+	pub(super) fn animation_slot<V: Animatable + 'static, M: Motion + 'static>(
+		&mut self,
+		id: AnimationId,
+	) -> (&mut Slot<V, M>, u64, &mut SmallVec<[TaskId; 1]>) {
+		let Animated {
+			animation,
+			ticks,
+			waiting,
+		} = self.animations.get_mut(id).expect(
+			"An animation handle outlived its animation. The most likely cause is a handle used with an engine other than the one that made it.",
 		);
+		let animation: &mut dyn Any = &mut **animation;
+		let slot = animation
+			.downcast_mut::<Slot<V, M>>()
+			.expect("an animation handle's value and motion types match its slot");
+		(slot, *ticks, waiting)
+	}
+}
+
+/// Adds `task` to `waiting` unless it is already there.
+pub(super) fn wait(waiting: &mut SmallVec<[TaskId; 1]>, task: TaskId) {
+	if !waiting.contains(&task) {
+		waiting.push(task);
+	}
+}
+
+impl Runtime {
+	/// Whether an animation moves or was changed, so the next frame must tick it.
+	pub(super) fn animating(&self) -> bool {
+		self.animations.iter().any(|animated| animated.animation.wants_tick())
 	}
 }

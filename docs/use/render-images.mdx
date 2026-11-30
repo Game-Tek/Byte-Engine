@@ -18,7 +18,7 @@ scene's own scope, so the world never sees them:
 
 ```rust
 let preview_scene = app.create_scene("preview");
-setup_pbr_visibility_shading_render_pipeline(&mut app, preview_scene);
+app.setup_pbr_visibility_shading_render_pipeline(preview_scene);
 
 let stage = app.scene_messages(preview_scene).clone();
 stage.create(DirectionalLight::new(LightColor::kelvin(6000.0), PhotometricIntensity::illuminance(20_000.0))?);
@@ -35,7 +35,7 @@ Create a camera on the scene's scope, `app.world()` for the world, then create a
 camera. Keep the handle the creation returns:
 
 ```rust
-let camera: Handle = stage.create(Camera::new()).into();
+let camera: Handle = stage.create(Camera::new()).handle();
 let preview = app
     .render_image_factory()
     .create(RenderImage::new(preview_scene, Extent::rectangle(512, 512), camera));
@@ -46,7 +46,7 @@ Use `SceneId::WORLD` as the scene to show the world.
 Register every post-scene pass before you create the first render image or
 window, as for windows. The image records the passes you registered for all
 sinks, such as tone mapping, but not the interfaces you draw over your windows
-with `setup_ui_render_pass`, so your game's interface stays out of it.
+with `GraphicsApplication::setup_ui_render_pass`, so your game's interface stays out of it.
 
 ## Learn which image to show
 
@@ -103,7 +103,7 @@ rule.
 
 - [`GraphicsApplication::create_scene`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.create_scene)
 - [`SceneId`](/docs/api/latest/byte_engine/rendering/scene/SceneId)
-- [`RenderImage`](/docs/api/latest/byte_engine/rendering/render_image/RenderImage)
-- [`RenderImageReady`](/docs/api/latest/byte_engine/rendering/render_image/RenderImageReady)
-- [`SetRenderImageExtent`](/docs/api/latest/byte_engine/rendering/render_image/SetRenderImageExtent)
+- [`RenderImage`](/docs/api/latest/byte_engine/rendering/targets/render_image/RenderImage)
+- [`RenderImageReady`](/docs/api/latest/byte_engine/rendering/targets/render_image/RenderImageReady)
+- [`SetRenderImageExtent`](/docs/api/latest/byte_engine/rendering/targets/render_image/SetRenderImageExtent)
 - [`ui` module](/docs/api/latest/byte_engine/ui)

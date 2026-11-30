@@ -1,5 +1,4 @@
 mod generator;
-mod reserved;
 
 pub use Generator as GLSLTranspiler;
 pub use generator::Generator;

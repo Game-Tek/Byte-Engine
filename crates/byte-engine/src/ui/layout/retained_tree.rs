@@ -1,7 +1,10 @@
 // Element ids are already well-mixed hashes, so the fast hasher is enough for every id-keyed map.
+use std::fmt::Write as _;
+
+use smallvec::SmallVec;
 use utils::hash::{HashMap, HashSet};
 
-use super::{Id, IdedElement, LayoutElement, engine::properties::Spares};
+use super::{Id, IdedElement, LayoutElement};
 use crate::ui::{
 	components::{container::ContainerProperties, curve::CurveSegment, path::FillRule, text::TextSettings},
 	flow,
@@ -182,7 +185,7 @@ fn clip_inputs(
 		container.corner_radii,
 		container.corner_exponent,
 		container.sector,
-		super::engine::first_layer_feather(element.style.layers()),
+		crate::ui::style::first_layer_feather(element.style.layers()),
 	))
 }
 
@@ -710,6 +713,86 @@ impl RetainedTree {
 		match self.elements.get(element.index) {
 			Some(candidate) if candidate.id == element.id => Some(element.index),
 			_ => self.element_indices.get(&element.id).copied(),
+		}
+	}
+}
+/// The `Spares` struct keeps the heap buffers of removed elements so the next elements reuse them instead of
+/// allocating.
+///
+/// A screen that closes and opens again, such as a menu or a leaderboard, then builds its elements without
+/// allocating. The retained tree fills one as it removes elements, and the render lists keep their own for the
+/// entries they drop.
+#[derive(Default)]
+pub(crate) struct Spares {
+	/// Emptied text contents.
+	strings: Vec<String>,
+	/// Emptied style layer lists that outgrew their inline storage.
+	layers: Vec<SmallVec<[ConcreteLayer; 1]>>,
+	/// Emptied curve and path segment lists.
+	segments: Vec<Vec<CurveSegment>>,
+}
+
+impl Spares {
+	/// Returns an empty string, reusing spare storage when there is some.
+	pub(crate) fn string(&mut self) -> String {
+		self.strings.pop().unwrap_or_default()
+	}
+
+	/// Formats `content` into a string that reuses spare storage when there is some.
+	pub(crate) fn format(&mut self, content: impl std::fmt::Display) -> String {
+		let mut string = self.string();
+		// Writing to a string fails only when `content`'s own formatting fails, which leaves what it wrote.
+		let _ = write!(string, "{content}");
+		string
+	}
+
+	/// Returns an empty segment list, reusing spare storage when there is some.
+	pub(crate) fn segments(&mut self) -> Vec<CurveSegment> {
+		self.segments.pop().unwrap_or_default()
+	}
+
+	/// Moves `layers` into spare storage when its inline storage cannot hold `count` layers, keeping the layers it
+	/// holds, so filling it up to `count` does not allocate.
+	pub(crate) fn fit_layers(&mut self, layers: &mut SmallVec<[ConcreteLayer; 1]>, count: usize) {
+		if count > layers.inline_size()
+			&& !layers.spilled()
+			&& let Some(mut spare) = self.layers.pop()
+		{
+			spare.extend(layers.drain(..));
+			*layers = spare;
+		}
+	}
+
+	pub(crate) fn keep_string(&mut self, mut string: String) {
+		if string.capacity() > 0 {
+			string.clear();
+			self.strings.push(string);
+		}
+	}
+
+	pub(crate) fn keep_segments(&mut self, mut segments: Vec<CurveSegment>) {
+		if segments.capacity() > 0 {
+			segments.clear();
+			self.segments.push(segments);
+		}
+	}
+
+	/// Keeps a layer list only when it outgrew its inline storage; an inline list owns no heap buffer.
+	pub(crate) fn keep_layers(&mut self, mut layers: SmallVec<[ConcreteLayer; 1]>) {
+		if layers.spilled() {
+			layers.clear();
+			self.layers.push(layers);
+		}
+	}
+
+	/// Takes the heap buffers of an element the tree is removing.
+	pub(crate) fn recycle(&mut self, element: &mut IdedElement) {
+		self.keep_layers(std::mem::take(&mut element.style.layers));
+		match &mut element.primitive {
+			Primitives::Text(text) => self.keep_string(std::mem::take(&mut text.content)),
+			Primitives::Curve(curve) => self.keep_segments(std::mem::take(&mut curve.path.segments)),
+			Primitives::Path(path) => self.keep_segments(std::mem::take(&mut path.path.segments)),
+			Primitives::Container(_) | Primitives::Image(_) => {}
 		}
 	}
 }

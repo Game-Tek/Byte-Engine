@@ -59,7 +59,7 @@ the scene-linear effects and in place of a tone mapper.
 let look = build_single_threaded_async_runtime()
 	.block_on(PreparedLut::load(app.resource_manager(), "film-look-display.cube"))
 	.unwrap_or_else(|error| panic!("{error}"));
-setup_baked_color_grading_render_pass(&mut app, look);
+app.setup_baked_color_grading_render_pass(look);
 ```
 
 The pass has no strength setting, because the table already holds display color. To soften the look, change the
@@ -79,5 +79,5 @@ runs.
 
 ## Rust API
 
-- [`setup_baked_color_grading_render_pass`](/docs/api/latest/byte_engine/application/graphics#fn.setup_baked_color_grading_render_pass)
-- [`PreparedLut`](/docs/api/latest/byte_engine/rendering/render_passes/lut/PreparedLut)
+- [`GraphicsApplication::setup_baked_color_grading_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_baked_color_grading_render_pass)
+- [`PreparedLut`](/docs/api/latest/byte_engine/rendering/render_passes/tone_mapping/lut/PreparedLut)

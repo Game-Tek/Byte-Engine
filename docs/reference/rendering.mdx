@@ -218,6 +218,7 @@ animation steps once per frame.
 | Targets | A pass declares named, sink-scoped targets: full-size, scaled by a divisor, persistent, or history targets whose previous frame can be read. Reading a target that nothing creates fails at setup. |
 | Clears | A node that records nothing has its first-use targets cleared; one that records has them discarded. A replacement for `main` is the exception: when its pass records nothing, it holds the `main` before it. |
 | Frame-wide work | Detail levels, shadow views, and exposure follow each scene's first sink. |
+| Sink cameras | Each sink draws and shades the scene from its own camera. The PBR visibility pipeline draws at most 16 sinks of one scene; later sinks of that scene draw nothing, and the renderer warns once. |
 | Swapchain | FIFO presentation with 2 frames in flight. On Vulkan, a swapchain has 3 images unless `render.swapchain.images` sets a count, and when the driver and surface support waiting for presents, a frame starts only after the display shows the frame presented 2 frames before it, or after 67 ms. |
 
 ### Passes
@@ -1267,8 +1268,8 @@ history targets can also be read from the previous frame.
 ## Rust API
 
 - [`rendering` module](/docs/api/latest/byte_engine/rendering)
-- [`rendering::camera`](/docs/api/latest/byte_engine/rendering/camera)
-- [`rendering::screen_query`](/docs/api/latest/byte_engine/rendering/screen_query)
-- [`rendering::sink`](/docs/api/latest/byte_engine/rendering/sink)
-- [`rendering::view`](/docs/api/latest/byte_engine/rendering/view)
+- [`rendering::camera`](/docs/api/latest/byte_engine/rendering/targets/camera)
+- [`rendering::screen_query`](/docs/api/latest/byte_engine/rendering/targets/screen_query)
+- [`rendering::sink`](/docs/api/latest/byte_engine/rendering/targets/sink)
+- [`rendering::view`](/docs/api/latest/byte_engine/rendering/targets/view)
 - [`application::graphics`](/docs/api/latest/byte_engine/application/graphics)

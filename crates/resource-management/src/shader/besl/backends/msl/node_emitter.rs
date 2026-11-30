@@ -66,7 +66,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			},
 			"sample_texture_2d_array_grad" => {
 				self.emit_template(string, "$r0[$1].sample(", arguments);
-				if !emit_fixed_sampler_name(program, string, &arguments[0]) {
+				if !Generator::emit_fixed_sampler_name(program, string, &arguments[0]) {
 					self.emit_template(string, "$r0_sampler[$1]", arguments);
 				}
 				"$,$2, metal::gradient2d($3$,$4))"

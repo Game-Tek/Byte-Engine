@@ -1,7 +1,7 @@
 /// The `DebugSceneManager` struct owns reusable geometry and the retained debug scene shared by render sinks.
 ///
 /// Applications normally create it through
-/// [`crate::application::graphics::setup_debug_mesh_render_pass`] and manage
+/// `crate::application::graphics::GraphicsApplication::setup_debug_mesh_render_pass` and manage
 /// meshes through the returned [`crate::core::factory::Factory`].
 pub struct DebugSceneManager {
 	frame: Option<ghi::FrameKey>,
@@ -233,7 +233,7 @@ fn upload_mesh(context: &mut ghi::implementation::Context, positions: &[[f32; 3]
 		indices.len() as u32,
 		bytemuck::cast_slice(positions),
 		bytemuck::cast_slice(indices),
-		&[ghi::pipelines::VertexElement::new("POSITION", ghi::DataTypes::Float3, 0)],
+		&[ghi::resources::pipelines::VertexElement::new("POSITION", ghi::DataTypes::Float3, 0)],
 	)
 }
 
@@ -281,7 +281,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		core::{channel::Channel as _, factory::Factory},
+		core::messaging::channel::Channel as _,
 		rendering::debug::DebugMesh,
 	};
 
@@ -369,8 +369,8 @@ mod tests {
 	/// last valid mesh, and deletion retires the mesh.
 	#[test]
 	fn retained_meshes_persist_until_their_handle_is_deleted() {
-		let factory = Factory::new();
-		let deletions = crate::core::channel::DefaultChannel::new();
+		let factory = crate::core::standalone::factory();
+		let deletions = crate::core::standalone::channel();
 		let mut meshes = DebugMeshStore::new(factory.listener(), deletions.listener());
 		let initial = DebugMesh::new(
 			DebugShape::Sphere {
@@ -416,9 +416,10 @@ use utils::hash::HashMap;
 
 use crate::{
 	core::{
-		factory::{CreateMessage, Handle},
-		listener::{DefaultListener, Listener as _},
-		message::DeleteMessage,
+		factory::CreateMessage,
+		handle::Handle,
+		messaging::listener::{DefaultListener, Listener as _},
+		messaging::message::DeleteMessage,
 	},
 	rendering::{
 		debug::{DebugMesh, DebugShape},

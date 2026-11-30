@@ -14,24 +14,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use resource_management::Reference;
-use resource_management::resources::mesh::MAX_PRIMITIVE_LODS;
-use resource_management::resources::mesh::Mesh;
-use resource_management::resources::skeleton::SkinBinding;
-use resource_management::stream::StreamMut;
+use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
+use resource_management::resources::geometry::mesh::Mesh;
+use resource_management::resources::geometry::skeleton::SkinBinding;
+use resource_management::resource::stream::StreamMut;
 use resource_management::types::{IndexStreamTypes, Stream, Streams, VertexSemantics};
 
 use super::{
 	GeometryCounts, MeshPrimitive, MeshRanges, PrimitiveLevels, SKINNING_JOINTS_STRIDE, SKINNING_NORMAL_STRIDE,
 	SKINNING_POSITION_STRIDE, SKINNING_WEIGHTS_STRIDE,
 };
+use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
 use crate::rendering::pipelines::visibility::layout::{
-	MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex,
-	TRIANGLE_COUNT, VERTEX_COUNT, VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE,
-	level_sphere,
+	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex, TRIANGLE_COUNT, VERTEX_COUNT,
+	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere,
 };
-use crate::rendering::pipelines::visibility::lod::{MeshLod, MeshLods};
-use crate::rendering::resource_loading::{StagingLease, UploadStagingArena};
+use crate::rendering::pipelines::visibility::geometry::lod::{MeshLod, MeshLods};
 
 /// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
 const RESOURCE_MESHLET_STRIDE: usize = 52;
@@ -367,9 +366,8 @@ impl PreparedMesh {
 			[..elements.meshlets.len() * MESHLET_STRIDE];
 		for record in records.as_chunks_mut::<MESHLET_STRIDE>().0 {
 			// The lease keeps no alignment for the records, so each one is read and written as bytes.
-			let mut meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(record);
-			meshlet.primitive_offset = meshlet.primitive_offset.wrapping_add(vertex_indices);
-			meshlet.triangle_offset = meshlet.triangle_offset.wrapping_add(triangles);
+			let meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(record);
+			let meshlet = meshlet.placed(vertex_indices, triangles);
 			record.copy_from_slice(bytemuck::bytes_of(&meshlet));
 		}
 
@@ -1006,7 +1004,7 @@ fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
 			bytemuck::pod_read_unaligned(&backing[streams.levels.start + level * LEVEL_STRIDE..][..LEVEL_STRIDE]);
 		for meshlet in level.first_meshlet..level.first_meshlet + level.meshlet_count {
 			let record = streams.meshlets.start + meshlet as usize * MESHLET_STRIDE;
-			let mut meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(&backing[record..][..MESHLET_STRIDE]);
+			let meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(&backing[record..][..MESHLET_STRIDE]);
 			for entry in meshlet.primitive_offset..meshlet.primitive_offset + meshlet.vertex_count() {
 				let entry = entry as usize;
 				let index: [u8; VERTEX_INDEX_STRIDE] = bytemuck::pod_read_unaligned(
@@ -1021,7 +1019,7 @@ fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
 				backing[streams.meshlet_vertices.start + entry * VERTEX_STRIDE..][..VERTEX_STRIDE]
 					.copy_from_slice(bytemuck::bytes_of(&local));
 			}
-			meshlet.counts |= MESHLET_LOCAL_VERTICES;
+			let meshlet = meshlet.with_local_vertices();
 			backing[record..][..MESHLET_STRIDE].copy_from_slice(bytemuck::bytes_of(&meshlet));
 		}
 	}
@@ -1254,11 +1252,12 @@ mod tests {
 
 	use math::{Point, Vector};
 	use resource_management::ReferenceModel;
-	use resource_management::processors::mesh::{MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
-	use resource_management::resources::material::VariantModel;
+	use resource_management::processing::processors::mesh::{MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
+	use resource_management::resources::shading::material::VariantModel;
 	use resource_management::types::VertexComponent;
 
 	use super::*;
+	use crate::rendering::pipelines::visibility::layout::MESHLET_LOCAL_VERTICES;
 
 	/// A rippled square of quads, one unit wide, facing +Z, with this many quads to a side. The ripples leave coarser
 	/// levels an error.

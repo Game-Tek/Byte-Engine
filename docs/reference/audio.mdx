@@ -69,7 +69,7 @@ and interface sounds.
 | Rule | Behavior |
 | --- | --- |
 | Deciding | At the end of the tick a playback is spawned in, it's positioned when a [transform](/docs/reference/world#transforms) has been published under its handle in that scene, in that tick or earlier, and non-diegetic otherwise. It keeps that decision until it ends. |
-| Following | A positioned playback is heard from its handle's shown transform, which follows every published update. Its orientation is ignored. |
+| Following | A positioned playback is heard from its handle's shown transform, which follows every published update. A point source ignores its orientation; a [volume](#volumes) uses all of it. |
 | Microphone | A scene hears through its newest `Microphone`, usually published under the camera's handle. The microphone's pose is the shown transform under its handle, or the world origin facing +Z when there is none. Deleting its handle removes it. |
 | No microphone | A scene without a microphone renders its positioned playbacks silent; their timelines keep advancing, so they're in place once a microphone is created. Non-diegetic playbacks aren't affected. |
 | Scenes | The world and every scene `create_scene` returns are heard at once, each positioned playback through its own scene's microphone. |
@@ -88,6 +88,24 @@ equal average of its channels.
 | Stereo | Equal-power panning on the lateral position `p`, the sine of the azimuth: with `θ = (p + 1) · π / 4`, left is `cos θ` and right is `sin θ`. A source straight ahead or behind plays at about 0.707 on each side. |
 | 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the ITU-R BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |
 | Movement | A new position reaches the playback at the next device period, its gains ramping linearly across it. |
+
+## Volumes
+
+A positioned playback with a `SoundVolume` published under its handle is
+heard from a region instead of a point, such as the ambience of a forest or a
+harbor.
+
+| Rule | Behavior |
+| --- | --- |
+| Deciding | At the end of the tick a positioned playback is spawned in, it's a volume when a `SoundVolume` has been published under its handle in that scene, in that tick or earlier. It keeps that decision until it ends. |
+| Cuboid | The cube of 1 m edges centered on the transform's position, scaled along its own axes by the transform's scale and turned by its orientation, so the scale is the cuboid's size in meters. |
+| Inside | Gain 1, with no distance attenuation. |
+| Outside | The gain falls linearly from 1 at the cuboid's surface to 0 at the volume's fade distance from it, measured to the cuboid's closest point. The fade distance is 4 m unless the `SoundVolume` sets another; 0 cuts the sound at the surface. Outside, the sound keeps the directions it has inside. |
+| Stereo sample | The left channel arrives from the volume's own −X side and the right channel from its +X side. Each side's direction, taken into the microphone's horizontal plane, is panned as a point source's [direction](#spatialization) is, so turning the microphone turns the channels. A side axis along the microphone's vertical axis is heard to its left and right. |
+| Mono sample | Heard from all around: the same gain on every full-range speaker, with the squares adding to one: about 0.707 on each side of stereo, about 0.447 on each 5.1 speaker except LFE. |
+| Mono output | The sample, its channels averaged, at the volume's gain. |
+| No microphone | Silent, with its timeline advancing, as for a point source. |
+| Overlapping | Every volume is heard on its own, and overlapping volumes add. |
 
 A non-diegetic playback goes to the speakers by its sample's channels:
 
@@ -214,11 +232,11 @@ Decoded samples live in one arena sized by a byte budget.
 
 | Property | Value |
 | --- | --- |
-| Default budget | 64 MiB |
+| Budget | The `audio.sample-pool-mib` startup parameter, in MiB: a whole number of one or more. Another value is reported in the log and treated as the default. The default is 64 MiB. |
 | Slots | 64 |
 | Eviction | Least recently used samples that no graph holds. |
 | Sample larger than the budget | The graph fails to load. |
-| No room | The load waits and retries when a sample is released. |
+| No room | The load waits, the log reports the sample, its size, and the budget, and it retries when a sample is released. A looping playback holds its sample until it's deleted. |
 
 ## Limits
 

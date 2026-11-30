@@ -58,3 +58,8 @@ fn positioned_mono_on_5_1(bencher: Bencher) {
 fn pair_crossing_ramp_on_5_1(bencher: Bencher) {
 	benchmark(bencher, AudioGraphBenchmark::PairCrossingRamp);
 }
+
+#[divan::bench]
+fn ambient_volume_stereo_on_5_1(bencher: Bencher) {
+	benchmark(bencher, AudioGraphBenchmark::AmbientVolume);
+}

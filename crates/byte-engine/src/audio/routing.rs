@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use math::{Orientation, Point};
+use math::{Orientation, Point, Vector};
 use smallvec::SmallVec;
 use utils::{StableVec, StableVecHandle, hash::HashMap};
 
@@ -16,6 +16,7 @@ use crate::{
 		graph::{AudioGraphAsset, AudioGraphFactory, CompiledAudioGraph},
 		microphone::Microphone,
 		sample_loader::AudioLoadSource,
+		sound_volume::SoundVolume,
 		spatial::Placement,
 		voice::{VOICE_CAPACITY, Voice},
 	},
@@ -28,7 +29,9 @@ use crate::{
 			message_bus::MessageScope,
 		},
 	},
+	configuration::constants::right,
 	rendering::scene::shown_transforms::ShownTransforms,
+	simulation::space::transform::Transform,
 };
 
 /// How many commands can wait for the audio worker before the router waits for it; a tick sends at most one start
@@ -64,20 +67,48 @@ pub(crate) struct AudioWorkerLink {
 enum Ear {
 	/// The scene has no microphone, so its positioned playbacks are silent.
 	Deaf,
-	/// A microphone without a transform listens from the world origin, facing +Z.
-	Origin,
-	/// A microphone at `position`, with the inverse of its orientation to bring offsets into its space.
+	/// A microphone at `position`, with the inverse of its orientation to bring directions into its space. One without
+	/// a transform listens from the world origin, facing +Z.
 	At { inverse: Orientation, position: Point },
 }
 
 impl Ear {
-	/// Returns where a playback at `emitter` is heard from.
+	/// Returns where a point source at `emitter` is heard from.
 	fn hears(self, emitter: Point) -> Placement {
 		match self {
 			Self::Deaf => Placement::Silent,
-			Self::Origin => Placement::At(emitter.to_array()),
 			Self::At { inverse, position } => Placement::At(inverse.rotate_vector(emitter - position).to_array()),
 		}
+	}
+
+	/// Returns how a cuboid sound volume, the cube of 1 m edges that `transform` centers, scales, and turns, is
+	/// heard: at full gain inside, fading linearly to silence `volume`'s fade distance past its surface, its left
+	/// channel arriving from its own −X side.
+	fn hears_volume(self, transform: &Transform, volume: SoundVolume) -> Placement {
+		let Self::At { inverse, position } = self else {
+			// Silent, but around, so the playback keeps both of its channels for when a microphone appears.
+			return Placement::Around {
+				gain: 0.0,
+				left: [-1.0, 0.0],
+			};
+		};
+		let orientation = transform.get_orientation();
+		// The microphone in the cuboid's own axes, where its faces are half its scale from the center on each axis.
+		let local = orientation.inverse().rotate_vector(position - transform.get_position()).to_array();
+		let half = (transform.scale() * 0.5).to_array();
+		let outside = std::array::from_fn::<f32, 3, _>(|axis| (local[axis].abs() - half[axis]).max(0.0));
+		let distance = <Vector>::from_array(outside).length();
+		// Linear from 1 at the surface to 0 at the fade distance; a zero fade cuts the sound at the surface.
+		let gain = if distance == 0.0 { 1.0 } else { (1.0 - distance / volume.fade).max(0.0) };
+		let [x, _, z] = inverse.rotate_vector(orientation.rotate_vector(-<Vector>::from(right()))).to_array();
+		let horizontal = x.hypot(z);
+		// A side axis along the microphone's vertical axis is heard to its left and right.
+		let left = if horizontal < 1e-4 {
+			[-1.0, 0.0]
+		} else {
+			[x / horizontal, z / horizontal]
+		};
+		Placement::Around { gain, left }
 	}
 }
 
@@ -86,11 +117,14 @@ struct SceneAudio {
 	graphs: DefaultListener<CreateMessage<CompiledAudioGraph>>,
 	assets: DefaultListener<CreateMessage<AudioGraphAsset>>,
 	microphones: DefaultListener<CreateMessage<Microphone>>,
+	volumes: DefaultListener<CreateMessage<SoundVolume>>,
 	deletions: DefaultListener<DeleteMessage>,
 	/// The newest microphone's handle.
 	microphone: Option<Handle>,
 	/// Where the microphone listens from, worked out once per tick.
 	ear: Ear,
+	/// The sound volumes published under live handles, which playbacks spawned under them fill.
+	sound_volumes: HashMap<Handle, SoundVolume>,
 }
 
 impl SceneAudio {
@@ -99,9 +133,11 @@ impl SceneAudio {
 			graphs: AudioGraphFactory::from_factory(scope.factory()).listener(),
 			assets: scope.factory::<AudioGraphAsset>().listener(),
 			microphones: scope.factory::<Microphone>().listener(),
+			volumes: scope.factory::<SoundVolume>().listener(),
 			deletions: scope.channel::<DeleteMessage>().listener(),
 			microphone: None,
 			ear: Ear::Deaf,
+			sound_volumes: HashMap::default(),
 		}
 	}
 
@@ -114,7 +150,10 @@ impl SceneAudio {
 					inverse: pose.get_orientation().inverse(),
 					position: pose.get_position(),
 				},
-				None => Ear::Origin,
+				None => Ear::At {
+					inverse: Orientation::default(),
+					position: Point::origin(),
+				},
 			},
 		};
 	}
@@ -127,6 +166,8 @@ struct Playback {
 	scene: usize,
 	/// The placement last sent, for a positioned playback, so one at rest sends nothing.
 	positioned: Option<Placement>,
+	/// The region a sound volume fills, or `None` for a point source.
+	volume: Option<SoundVolume>,
 }
 
 /// The `ChannelRoute` struct is what the router knows of one channel name.
@@ -223,6 +264,10 @@ impl AudioRouter {
 				self.scenes[scene].microphone = Some(message.handle());
 			}
 			self.scenes[scene].listen(transforms);
+			while let Some(message) = self.scenes[scene].volumes.read() {
+				let handle = message.handle();
+				self.scenes[scene].sound_volumes.insert(handle, message.into_data());
+			}
 			while let Some(message) = self.scenes[scene].graphs.read() {
 				let handle = message.handle();
 				let mut graph = message.into_data();
@@ -242,6 +287,7 @@ impl AudioRouter {
 					self.scenes[scene].microphone = None;
 					self.scenes[scene].ear = Ear::Deaf;
 				}
+				self.scenes[scene].sound_volumes.remove(&handle);
 				if let Some(voice) = self.release(handle) {
 					let _ = self.commands.send(AudioCommand::Stop(voice));
 				}
@@ -278,15 +324,19 @@ impl AudioRouter {
 			);
 			return;
 		}
-		let placement = match transforms.get(handle) {
-			Some(emitter) => self.scenes[scene].ear.hears(emitter.get_position()),
-			None => Placement::NonDiegetic,
+		let scene_audio = &self.scenes[scene];
+		let volume = scene_audio.sound_volumes.get(&handle).copied();
+		let placement = match (transforms.get(handle), volume) {
+			(Some(emitter), Some(volume)) => scene_audio.ear.hears_volume(emitter, volume),
+			(Some(emitter), None) => scene_audio.ear.hears(emitter.get_position()),
+			(None, _) => Placement::NonDiegetic,
 		};
 		let slot = self.playbacks.push(Playback {
 			voice: Voice::new(0, 0),
 			handle,
 			scene,
 			positioned: placement.is_positioned().then_some(placement),
+			volume: volume.filter(|_| placement.is_positioned()),
 		});
 		let voice = Voice::new(
 			u8::try_from(slot.index()).expect("Voice slots stay below the voice capacity."),
@@ -314,13 +364,12 @@ impl AudioRouter {
 			let Some(sent) = &mut playback.positioned else {
 				continue;
 			};
-			let placement = match scenes[playback.scene].ear {
-				Ear::Deaf => Placement::Silent,
-				ear => match transforms.get(playback.handle) {
-					Some(emitter) => ear.hears(emitter.get_position()),
-					// A playback whose transform went away stays where it was last heard.
-					None => continue,
-				},
+			let ear = scenes[playback.scene].ear;
+			let placement = match (transforms.get(playback.handle), playback.volume) {
+				(Some(emitter), Some(volume)) => ear.hears_volume(emitter, volume),
+				(Some(emitter), None) => ear.hears(emitter.get_position()),
+				// A playback whose transform went away stays where it was last heard.
+				(None, _) => continue,
 			};
 			if *sent != placement {
 				*sent = placement;
@@ -360,6 +409,7 @@ mod tests {
 			channel::{AudioChannel, CHANNEL_CAPACITY, MASTER_CHANNEL},
 			graph::AudioGraphAsset,
 			microphone::Microphone,
+			sound_volume::SoundVolume,
 			spatial::Placement,
 		},
 		core::{
@@ -367,7 +417,7 @@ mod tests {
 			messaging::{channel::Channel as _, message::DeleteMessage, message_bus::MessageScope},
 		},
 		rendering::scene::shown_transforms::ShownTransforms,
-		simulation::space::transform::Transform,
+		simulation::space::transform::{Transform, TransformationUpdate},
 	};
 
 	/// A world, the shown transforms the router reads, the router, and the worker's end of its routes.
@@ -391,9 +441,11 @@ mod tests {
 			}
 		}
 
-		/// Ends a tick: adopts its transforms, routes it, and returns the commands it sent.
+		/// Ends a tick that renders a frame: adopts its transforms, shows them, routes it, and returns the commands it
+		/// sent.
 		fn tick(&mut self) -> Vec<AudioCommand> {
 			self.shown.adopt();
+			self.shown.resolve(crate::simulation::time::MediaTime::ZERO);
 			self.router.step(&self.shown);
 			std::iter::from_fn(|| self.link.commands.try_recv().ok().flatten()).collect()
 		}
@@ -464,6 +516,60 @@ mod tests {
 		}
 		// Nothing moved, so the next tick places nothing.
 		assert!(placements(&rig.tick()).is_empty());
+	}
+
+	/// A half or quarter turn about +Y.
+	fn turn(radians: f32) -> Orientation {
+		Orientation::try_from_axis_angle(crate::configuration::constants::up(), Radians::new(radians)).unwrap()
+	}
+
+	/// The gain and left direction of the one volume placement `commands` hold.
+	fn around(commands: &[AudioCommand]) -> (f32, [f32; 2]) {
+		match placements(commands)[..] {
+			[Placement::Around { gain, left }] => (gain, left),
+			ref other => panic!("expected one volume placement, got {other:?}"),
+		}
+	}
+
+	#[test]
+	fn a_sound_volume_plays_around_inside_and_fades_past_its_surface() {
+		let mut rig = Rig::new();
+		let microphone = rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0)).handle();
+		rig.world
+			.create(AudioGraphAsset::new("sfx/forest.audiograph"))
+			.with(Transform::new(Point::new(0.0, 0.0, 0.0), Scale::new(10.0, 10.0, 10.0), Orientation::default()))
+			.with(SoundVolume::cuboid().fade(4.0));
+
+		// Inside, facing the volume's +Z, its left side is the microphone's left.
+		let (gain, left) = around(&rig.tick());
+		assert_float_eq!(gain, 1.0);
+		assert_float_eq!(left[0], -1.0);
+
+		// Two meters past the +Z face, turned around: half the gain, the volume's left now to the microphone's right.
+		rig.world.channel::<TransformationUpdate>().send(TransformationUpdate::new(
+			microphone,
+			Transform::new(Point::new(0.0, 0.0, 7.0), Scale::identity(), turn(std::f32::consts::PI)),
+		));
+		let (gain, left) = around(&rig.tick());
+		assert_float_eq!(gain, 0.5);
+		assert_float_eq!(left[0], 1.0);
+	}
+
+	#[test]
+	fn a_turned_sound_volume_takes_its_bounds_from_its_orientation() {
+		let mut rig = Rig::new();
+		rig.world.create(Microphone::binaural()).with(at(8.0, 0.0, 0.0));
+		// Long along its own Z, turned a quarter so that axis lies along the world's X.
+		rig.world
+			.create(AudioGraphAsset::new("sfx/street.audiograph"))
+			.with(Transform::new(
+				Point::new(0.0, 0.0, 0.0),
+				Scale::new(2.0, 2.0, 20.0),
+				turn(std::f32::consts::FRAC_PI_2),
+			))
+			.with(SoundVolume::cuboid().fade(0.0));
+
+		assert_float_eq!(around(&rig.tick()).0, 1.0);
 	}
 
 	#[test]

@@ -86,6 +86,25 @@ To move a looping sound, such as an engine, publish new transforms under its han
 keeps its positioned sounds silent until it has one. The [audio reference](/docs/reference/audio#spatialization) lists
 how distance and direction set each speaker's gain.
 
+## Play ambience over an area
+
+To fill an area with a looping ambience, such as a forest or a street, publish a `SoundVolume` with the sound and give
+its transform the area's size as its scale. The cuboid is centered on the transform's position:
+
+```rust
+use byte_engine::audio::SoundVolume;
+
+app.world()
+	.create(AudioGraphAsset::new("sfx/forest.audiograph").channel("ambience"))
+	.with(Transform::new(Point::new(0.0, 5.0, 0.0), Scale::new(40.0, 10.0, 40.0), Orientation::default()))
+	.with(SoundVolume::cuboid());
+```
+
+Inside the cuboid the sound plays at full volume from all around. A stereo sample's left channel comes from the
+cuboid's −X side and its right channel from its +X side, so turning the camera turns them. Outside, the sound fades
+out over 4 m; call `.fade(meters)` on the `SoundVolume` to change that distance. The
+[audio reference](/docs/reference/audio#volumes) lists the rules.
+
 ## Play music and interface sounds
 
 A sound published without a transform is non-diegetic: it plays the same wherever the microphone is. A stereo music
@@ -119,3 +138,4 @@ Audio follows the device's speakers: mono, stereo, or 5.1. To force one, pass `-
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
 - [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
 - [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)
+- [`SoundVolume`](/docs/api/latest/byte_engine/audio/SoundVolume)

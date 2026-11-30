@@ -471,11 +471,12 @@ struct MixTap {
 	step: f32,
 }
 
-/// The `PeriodTaps` struct is what one playback mixes with for one period: up to four taps, which is two speakers
-/// fading out and two fading in when a source crosses into another speaker pair.
+/// The `PeriodTaps` struct is what one playback mixes with for one period: its applied taps and its target's, which
+/// differ when a source crosses into another speaker pair, one side fading out while the other fades in. The most is
+/// a stereo sound volume whose four sends all move to other speakers.
 #[derive(Clone, Copy, Debug)]
 struct PeriodTaps {
-	taps: Taps<MixTap, 4>,
+	taps: Taps<MixTap, 8>,
 	/// Whether any tap changes across the period, so the steady case mixes with plain scaled adds.
 	ramp: bool,
 }
@@ -488,6 +489,9 @@ struct Gains {
 	target: Pan,
 	/// The taps the last period mixed with, kept so a playback at rest reuses them without rebuilding.
 	period: PeriodTaps,
+	/// Whether the target moved away from the applied gains since the last period, worked out once per retarget so
+	/// a playback at rest costs one flag check per period instead of comparing its taps.
+	changed: bool,
 }
 
 impl Gains {
@@ -497,11 +501,13 @@ impl Gains {
 			applied: target,
 			target,
 			period: Self::steady(&target),
+			changed: false,
 		}
 	}
 
 	fn retarget(&mut self, target: Pan) {
 		self.target = target;
+		self.changed = target != self.applied;
 	}
 
 	/// Returns whether the playback is heard neither now nor at its target.
@@ -525,9 +531,9 @@ impl Gains {
 
 	/// Returns the taps of the next period of `frames` frames and makes the target the applied gains.
 	///
-	/// A playback at rest returns the taps it kept, so the steady case costs one comparison per period.
+	/// A playback at rest returns the taps it kept, so the steady case costs a flag check per period.
 	fn period(&mut self, frames: usize) -> &PeriodTaps {
-		if self.target == self.applied {
+		if !self.changed {
 			if self.period.ramp {
 				self.period = Self::steady(&self.applied);
 			}
@@ -564,6 +570,7 @@ impl Gains {
 		}
 		self.period = PeriodTaps { taps, ramp: true };
 		self.applied = self.target;
+		self.changed = false;
 		&self.period
 	}
 }
@@ -1080,6 +1087,8 @@ pub mod benchmarks {
 		PositionedFivePointOne,
 		/// A positioned mono sample on a 5.1 output whose position moved into another speaker pair this period.
 		PairCrossingRamp,
+		/// A stereo sound volume heard from inside on a 5.1 output, each channel on its own speaker pair.
+		AmbientVolume,
 	}
 
 	/// The `AudioGraphBenchmarkState` struct owns one prepared graph and its
@@ -1108,6 +1117,14 @@ pub mod benchmarks {
 				StereoMusic => (ChannelLayout::Stereo, 2, Placement::NonDiegetic),
 				PositionedStereo => (ChannelLayout::Stereo, 2, Placement::At([3.0, 0.0, 4.0])),
 				PositionedFivePointOne | PairCrossingRamp => (ChannelLayout::FivePointOne, 1, Placement::At([3.0, 0.0, 4.0])),
+				AmbientVolume => (
+					ChannelLayout::FivePointOne,
+					2,
+					Placement::Around {
+						gain: 1.0,
+						left: [-0.6, 0.8],
+					},
+				),
 			};
 			let samples = (0..65_536 * channels)
 				.map(|index| (index as f32 * 0.017).sin() * 0.25)
@@ -1639,6 +1656,17 @@ mod tests {
 		let mut processed = one_shot(ChannelLayout::Stereo, placement, 2, &stereo(1, 1.0, 0.0), [AudioProcessor::Gain(1.0)]);
 
 		assert_samples_close(render_frames::<2>(&mut processed, 1).as_flattened(), &[gain, gain]);
+	}
+
+	#[test]
+	fn a_turned_stereo_volume_plays_each_channel_on_the_other_side() {
+		let turned = Placement::Around {
+			gain: 1.0,
+			left: [1.0, 0.0],
+		};
+		let mut player = one_shot(ChannelLayout::Stereo, turned, 2, &stereo(1, 1.0, 0.25), []);
+
+		assert_samples_close(render_frames::<2>(&mut player, 1).as_flattened(), &[0.25, 1.0]);
 	}
 
 	#[test]

@@ -146,8 +146,12 @@ impl GraphicsApplication {
 		}
 		self.audio_router = Some(router);
 
-		let (mut sample_loader_client, sample_loader) =
-			AudioSampleLoader::new(self.resource_manager.clone(), AudioSamplePoolConfig::default());
+		let pool = self
+			.parameters()
+			.get_parameter("audio.sample-pool-mib")
+			.and_then(sample_pool_config)
+			.unwrap_or_default();
+		let (mut sample_loader_client, sample_loader) = AudioSampleLoader::new(self.resource_manager.clone(), pool);
 
 		self.add_deferred_task(move |runtime| {
 			runtime.spawn(sample_loader.run()).detach();
@@ -424,6 +428,26 @@ use crate::{
 	},
 	rendering::targets::window::Window,
 };
+
+/// The bytes in one MiB, the unit `audio.sample-pool-mib` takes.
+const MIB: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+
+/// Returns the sample pool the `audio.sample-pool-mib` parameter sizes, or `None` for the default: for a value that
+/// isn't a whole number of one or more MiB, which the log reports.
+fn sample_pool_config(parameter: &resource_management::parameters::Parameter) -> Option<AudioSamplePoolConfig> {
+	parameter
+		.parse::<NonZeroUsize>()
+		.ok()
+		.and_then(|mib| mib.checked_mul(MIB))
+		.map(AudioSamplePoolConfig::new)
+		.or_else(|| {
+			log::warn!(
+				"Audio sample pool size `{}` is invalid, so the pool keeps its default. The most likely cause is a value that isn't a whole number of MiB. Set `audio.sample-pool-mib` to a whole number of one or more.",
+				parameter.value()
+			);
+			None
+		})
+}
 
 /// Returns the layout the `audio.speakers` parameter asks for, or `None` to follow the device: for `auto`, and for an
 /// unknown value, which the log reports.

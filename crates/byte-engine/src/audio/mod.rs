@@ -6,7 +6,8 @@
 //! `crate::application::graphics::GraphicsApplication::generator_factory`.
 //! Build an [`graph::AudioGraph`] and publish it on a scene's scope when playback starts from a baked PCM resource,
 //! or spawn a baked one with [`graph::AudioGraphAsset`]. Give it a transform to hear it from a place through the
-//! scene's [`Microphone`], and a channel to set its volume with [`AudioChannel`].
+//! scene's [`Microphone`], a [`SoundVolume`] to fill a region with it, and a channel to set its volume with
+//! [`AudioChannel`].
 
 // The graph runtime and the sample loader serve the audio system, which only headed builds have. Headless builds still
 // compile and test them so the same graphs can be authored and posted there, but nothing plays them.
@@ -25,6 +26,7 @@ pub mod channel;
 pub mod graph;
 pub mod microphone;
 pub(crate) mod sample_loader;
+pub mod sound_volume;
 pub(crate) mod voice;
 
 pub mod generator;
@@ -35,3 +37,4 @@ pub use channel::{AudioChannel, MASTER};
 pub use generator::{Generator, PlaybackSettings, PlaybackState};
 pub use microphone::Microphone;
 pub use sample_loader::{AudioSamplePoolConfig, DEFAULT_AUDIO_SAMPLE_POOL_BYTE_BUDGET};
+pub use sound_volume::SoundVolume;

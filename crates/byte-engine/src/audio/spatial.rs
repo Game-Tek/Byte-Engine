@@ -17,6 +17,8 @@ const ROLLOFF_FACTOR: f32 = 1.0;
 const DIRECTIONLESS_DISTANCE: f32 = 1e-4;
 /// The gain of each side for a source centered by equal-power panning, `cos(π / 4)`.
 const CENTER_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// The gain of each of five speakers playing one sound at unit power, `1 / √5`.
+const FIVE_SPEAKER_GAIN: f32 = 0.447_213_6;
 
 /// WAVE-order speaker indices of a 5.1 frame.
 const FRONT_LEFT: u8 = 0;
@@ -44,10 +46,14 @@ pub(crate) enum Placement {
 	Silent,
 	/// A positioned source at this position in its microphone's space: +X right, +Y up, +Z ahead, in meters.
 	At([f32; 3]),
+	/// A sound volume heard from all around at `gain`, its stereo sample's left channel arriving from `left`, a
+	/// horizontal unit direction `(x, z)` in its microphone's space, and its right channel from the opposite side. A
+	/// volume in a scene without a microphone is around at gain 0, so it keeps both of its channels.
+	Around { gain: f32, left: [f32; 2] },
 }
 
 impl Placement {
-	/// Returns whether the playback is a point source, which plays its sample's channels averaged.
+	/// Returns whether the playback follows its transform, so its placement can move while it plays.
 	pub(crate) const fn is_positioned(self) -> bool {
 		!matches!(self, Self::NonDiegetic)
 	}
@@ -93,9 +99,12 @@ pub(crate) struct PanTap {
 	pub(crate) gain: f32,
 }
 
-/// The speaker gains of one playback: at most two taps, so mixing a playback costs two multiply-adds per frame on any
-/// layout.
-pub(crate) type Pan = Taps<PanTap, 2>;
+/// The most taps one playback mixes with: a mono sound volume on 5.1 plays on all five full-range speakers.
+pub(crate) const PAN_CAPACITY: usize = 5;
+
+/// The speaker gains of one playback. A point source or a non-diegetic playback has at most two taps, so mixing it
+/// costs two multiply-adds per frame on any layout; a sound volume has up to [`PAN_CAPACITY`].
+pub(crate) type Pan = Taps<PanTap, PAN_CAPACITY>;
 
 impl Pan {
 	/// Sends each `(input, speaker, gain)` in `taps`.
@@ -121,9 +130,10 @@ impl Pan {
 }
 
 /// Returns how many input channels a playback mixes from: a point source or a mono output mixes the sample's channels
-/// averaged into one, and a non-diegetic stereo sample on a stereo or 5.1 output keeps both.
+/// averaged into one, and a non-diegetic or volume stereo sample on a stereo or 5.1 output keeps both.
 pub(crate) const fn mix_inputs(layout: ChannelLayout, placement: Placement, sample_channels: usize) -> usize {
-	if placement.is_positioned() || sample_channels == 1 || matches!(layout, ChannelLayout::Mono) {
+	let point = matches!(placement, Placement::At(_) | Placement::Silent);
+	if point || sample_channels == 1 || matches!(layout, ChannelLayout::Mono) {
 		1
 	} else {
 		2
@@ -159,6 +169,36 @@ pub(crate) fn pan(layout: ChannelLayout, placement: Placement, sample_channels: 
 				}
 			}
 		}
+		Placement::Around { gain: 0.0, .. } => Pan::of(&[]),
+		Placement::Around { gain, left } => match (layout, mix_inputs(layout, placement, sample_channels)) {
+			(ChannelLayout::Mono, _) => Pan::of(&[(0, 0, gain)]),
+			// A mono sample comes from all around: every full-range speaker at the same gain, at unit power.
+			(ChannelLayout::Stereo, 1) => Pan::of(&[(0, FRONT_LEFT, CENTER_GAIN * gain), (0, FRONT_RIGHT, CENTER_GAIN * gain)]),
+			(ChannelLayout::FivePointOne, 1) => {
+				Pan::of(&FIVE_POINT_ONE_RING.map(|(speaker, _)| (0, speaker, FIVE_SPEAKER_GAIN * gain)))
+			}
+			// Each channel pans from its side's direction, the right side opposite the left.
+			(ChannelLayout::Stereo, _) => {
+				let [left_to_left, left_to_right] = equal_power(left[0]);
+				let [right_to_left, right_to_right] = equal_power(-left[0]);
+				Pan::of(&[
+					(0, FRONT_LEFT, left_to_left * gain),
+					(0, FRONT_RIGHT, left_to_right * gain),
+					(1, FRONT_LEFT, right_to_left * gain),
+					(1, FRONT_RIGHT, right_to_right * gain),
+				])
+			}
+			(ChannelLayout::FivePointOne, _) => {
+				let [(a, a_gain), (b, b_gain)] = vbap_five_point_one(left);
+				let [(c, c_gain), (d, d_gain)] = vbap_five_point_one([-left[0], -left[1]]);
+				Pan::of(&[
+					(0, a, a_gain * gain),
+					(0, b, b_gain * gain),
+					(1, c, c_gain * gain),
+					(1, d, d_gain * gain),
+				])
+			}
+		},
 	}
 }
 
@@ -306,5 +346,50 @@ mod tests {
 		assert_float_eq!(above.as_slice()[0].gain, CENTER_GAIN);
 		assert_float_eq!(above.as_slice()[1].gain, CENTER_GAIN);
 		assert_eq!(pan(ChannelLayout::Stereo, Placement::Silent, 1).as_slice(), &[]);
+	}
+
+	/// The gain `pan` sends from `input` to `speaker`.
+	fn send(pan: &Pan, input: u8, speaker: u8) -> f32 {
+		pan.as_slice()
+			.iter()
+			.filter(|tap| tap.input == input && tap.speaker == speaker)
+			.map(|tap| tap.gain)
+			.sum()
+	}
+
+	#[test]
+	fn a_stereo_volume_turns_its_channels_with_the_microphone() {
+		// Facing the volume's +Z, its left side is the microphone's left.
+		let facing = pan(ChannelLayout::Stereo, Placement::Around { gain: 1.0, left: [-1.0, 0.0] }, 2);
+
+		assert_float_eq!(send(&facing, 0, FRONT_LEFT), 1.0);
+		assert_float_eq!(send(&facing, 1, FRONT_RIGHT), 1.0);
+		assert_float_eq!(send(&facing, 0, FRONT_RIGHT), 0.0);
+
+		// Turned around, the volume's left side is behind the microphone's right.
+		let turned = pan(ChannelLayout::Stereo, Placement::Around { gain: 0.5, left: [1.0, 0.0] }, 2);
+
+		assert_float_eq!(send(&turned, 0, FRONT_RIGHT), 0.5);
+		assert_float_eq!(send(&turned, 1, FRONT_LEFT), 0.5);
+
+		// On 5.1 a side straight ahead plays on the center speaker and the other side's straight behind, between the
+		// side speakers.
+		let ahead = pan(ChannelLayout::FivePointOne, Placement::Around { gain: 1.0, left: [0.0, 1.0] }, 2);
+
+		assert_float_eq!(send(&ahead, 0, FRONT_CENTER), 1.0);
+		assert_float_eq!(send(&ahead, 1, SIDE_LEFT), send(&ahead, 1, SIDE_RIGHT));
+	}
+
+	#[test]
+	fn a_mono_volume_plays_on_every_full_range_speaker_at_unit_power() {
+		let around = Placement::Around { gain: 1.0, left: [-1.0, 0.0] };
+		let surround = pan(ChannelLayout::FivePointOne, around, 1);
+		let power: f32 = surround.as_slice().iter().map(|tap| tap.gain * tap.gain).sum();
+
+		assert_eq!(surround.as_slice().len(), 5);
+		assert_float_eq!(power, 1.0);
+		assert_eq!(pan(ChannelLayout::Stereo, around, 1), Pan::of(&[(0, 0, CENTER_GAIN), (0, 1, CENTER_GAIN)]));
+		assert_eq!(mix_inputs(ChannelLayout::Stereo, around, 2), 2);
+		assert_eq!(pan(ChannelLayout::Stereo, Placement::Around { gain: 0.0, left: [-1.0, 0.0] }, 2).as_slice(), &[]);
 	}
 }

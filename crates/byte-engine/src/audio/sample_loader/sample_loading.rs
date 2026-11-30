@@ -408,6 +408,13 @@ impl AudioSampleLoader {
 			));
 		}
 		if !self.pool.make_room(resident_bytes) {
+			// It retries each time a sample is released, so this reports at most once per release.
+			log::warn!(
+				"Audio sample '{resource_id}' waits for room in the sample pool. The most likely cause is that playing samples, such as loops, hold most of its {} budget, and '{resource_id}' needs {}. Raise `audio.sample-pool-mib`, or delete loops no one hears. See {}.",
+				utils::ByteSize::from(self.pool.byte_budget),
+				utils::ByteSize::from(resident_bytes),
+				crate::online_docs_url("reference/audio#sample-pool")
+			);
 			return Ok(AudioSamplePoolLoad::WaitingForCapacity);
 		}
 

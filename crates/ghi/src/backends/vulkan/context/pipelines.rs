@@ -263,7 +263,13 @@ pub(crate) fn build_raster_pipeline(
 	let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
 		.depth_test_enable(true)
 		.depth_write_enable(builder.depth_write)
-		.depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+		.depth_compare_op(match builder.depth_compare {
+			crate::resources::pipelines::raster::DepthCompare::GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
+			crate::resources::pipelines::raster::DepthCompare::Equal => vk::CompareOp::EQUAL,
+			crate::resources::pipelines::raster::DepthCompare::NotEqual => vk::CompareOp::NOT_EQUAL,
+			crate::resources::pipelines::raster::DepthCompare::Greater => vk::CompareOp::GREATER,
+			crate::resources::pipelines::raster::DepthCompare::Always => vk::CompareOp::ALWAYS,
+		});
 
 	let input_assembly_state =
 		vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);

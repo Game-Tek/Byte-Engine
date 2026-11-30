@@ -507,7 +507,13 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		}
 
 		let mut color_index = 0;
+		let mut has_read_only_depth = false;
 		for (attachment, surface, view) in &attachments {
+			assert!(
+				!attachment.read_only || surface.format.is_depth(),
+				"Invalid read-only Metal attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
+			);
+			has_read_only_depth |= attachment.read_only;
 			let target = view.as_ref().unwrap_or(&surface.texture);
 			// Attachment tracking retains the texture, but a layer view is a separate object nothing else retains.
 			if let Some(view) = view {
@@ -527,8 +533,10 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		let rce = self.command_buffer.renderCommandEncoderWithDescriptor(&rpd).expect(
 			"Metal 4 render command encoder creation failed. The most likely cause is that the command buffer could not start the render pass.",
 		);
+		let mut render_pass = RenderPass::new(rce, extent);
+		render_pass.has_read_only_depth = has_read_only_depth;
 		self.begin_encoder(
-			ActiveEncoder::Render(RenderPass::new(rce, extent)),
+			ActiveEncoder::Render(render_pass),
 			"Render",
 			attachments.iter().map(|(_, surface, _)| surface.image),
 		);

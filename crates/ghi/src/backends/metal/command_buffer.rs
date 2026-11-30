@@ -97,6 +97,8 @@ struct RenderPass {
 	vertex_buffers_dirty: bool,
 	/// How many leading vertex bindings the pass's argument table holds.
 	encoded_vertex_buffer_count: usize,
+	/// Whether the pass attached its depth buffer read-only, forbidding depth-writing pipelines.
+	has_read_only_depth: bool,
 }
 
 impl RenderPass {
@@ -110,6 +112,7 @@ impl RenderPass {
 			attachment_writes: SmallVec::new(),
 			vertex_buffers_dirty: false,
 			encoded_vertex_buffer_count: 0,
+			has_read_only_depth: false,
 		}
 	}
 }

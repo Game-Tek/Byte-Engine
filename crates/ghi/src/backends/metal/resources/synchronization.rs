@@ -1874,4 +1874,50 @@ mod tests {
 			(mtl::MTLStages::Blit, mtl::MTLStages::Dispatch)
 		);
 	}
+
+	#[test]
+	fn read_only_depth_attachment_shares_read_access_without_hazard() {
+		//! Tests that a read-only depth attachment (initial READ, no recorded attachment write) waits for an earlier
+		//! depth write and shares the depth image with simultaneous fragment shader reads without emitting a hazard.
+
+		let mut tracker = MetalResourceTracker::default();
+		let depth = ImageHandle::from_index(1);
+		let depth_write = MetalResourceUse::image(
+			depth,
+			Some(0),
+			None,
+			mtl::MTLStages::Fragment,
+			crate::AccessPolicies::WRITE,
+		);
+		let depth_read = MetalResourceUse::image(
+			depth,
+			Some(0),
+			None,
+			mtl::MTLStages::Fragment,
+			crate::AccessPolicies::READ,
+		);
+
+		// Pass 1 writes the depth buffer.
+		consume(&mut tracker, MetalEncoderScope::Encoder(1), [depth_write]);
+
+		// Pass 2 attaches depth read-only (READ) and samples it in the fragment shader (READ) in the same encoder.
+		let first_draw = consume(&mut tracker, MetalEncoderScope::Encoder(2), [depth_read, depth_read]);
+		let second_draw = consume(&mut tracker, MetalEncoderScope::Encoder(2), [depth_read]);
+
+		assert_eq!(
+			(first_draw.queue_after, first_draw.queue_before),
+			(mtl::MTLStages::Fragment, mtl::MTLStages::Fragment)
+		);
+		assert_eq!(first_draw.queue_visibility, mtl::MTL4VisibilityOptions::Device);
+		assert!(!first_draw.has_encoder_dependency());
+		assert!(!second_draw.has_queue_dependency() && !second_draw.has_encoder_dependency());
+
+		// Pass 3 reading depth again sees no spurious write from Pass 2.
+		let later_read = consume(&mut tracker, MetalEncoderScope::Encoder(3), [depth_read]);
+		assert_eq!(
+			(later_read.queue_after, later_read.queue_before),
+			(mtl::MTLStages::Fragment, mtl::MTLStages::Fragment)
+		);
+		assert_eq!(later_read.queue_visibility, mtl::MTL4VisibilityOptions::Device);
+	}
 }

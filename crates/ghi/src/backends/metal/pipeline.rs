@@ -45,6 +45,14 @@ pub(crate) fn update_layer_extent(layer: &CAMetalLayer, view: &NSView) -> Extent
 	)
 }
 
+/// Reports whether a mesh or object shader's threadgroup contains an exact multiple of Apple Silicon's 32-thread SIMD width.
+pub(crate) fn threadgroup_size_is_multiple_of_execution_width(size: Option<Extent>) -> bool {
+	size.is_some_and(|extent| {
+		let threads = extent.width().max(1) * extent.height().max(1) * extent.depth().max(1);
+		threads % 32 == 0
+	})
+}
+
 /// Rejects vertex attributes that overlap the fixed push-constant and nested argument-buffer bindings.
 pub(crate) fn validate_vertex_binding(binding: u32) {
 	assert!(
@@ -522,6 +530,7 @@ pub(crate) struct RasterState {
 	pub(crate) face_winding: crate::resources::pipelines::raster::FaceWinding,
 	pub(crate) cull_mode: crate::resources::pipelines::raster::CullMode,
 	pub(crate) fill_mode: crate::resources::pipelines::raster::FillMode,
+	pub(crate) depth_write: bool,
 	/// Present only for mesh pipelines with an object stage.
 	pub(crate) object_threadgroup_size: Option<Extent>,
 	/// Present only for mesh pipelines.
@@ -793,6 +802,12 @@ impl crate::device::Device for Factory {
 			descriptor.setObjectFunctionDescriptor(object_function.as_deref());
 			descriptor.setMeshFunctionDescriptor(Some(mesh_function));
 			descriptor.setFragmentFunctionDescriptor(fragment_function.as_deref());
+			if threadgroup_size_is_multiple_of_execution_width(object_threadgroup_size) {
+				descriptor.setObjectThreadgroupSizeIsMultipleOfThreadExecutionWidth(true);
+			}
+			if threadgroup_size_is_multiple_of_execution_width(mesh_threadgroup_size) {
+				descriptor.setMeshThreadgroupSizeIsMultipleOfThreadExecutionWidth(true);
+			}
 			configure_metal4_render_targets(&descriptor.colorAttachments(), render_targets);
 			Retained::into_super(descriptor)
 		} else if let Some(vertex_function) = vertex_function.as_deref() {
@@ -827,7 +842,7 @@ impl crate::device::Device for Factory {
 		let depth_stencil_state = has_depth_attachment
 			.then(|| {
 				let descriptor = mtl::MTLDepthStencilDescriptor::new();
-				descriptor.setDepthCompareFunction(mtl::MTLCompareFunction::GreaterEqual);
+				descriptor.setDepthCompareFunction(utils::depth_compare(builder.depth_compare));
 				descriptor.setDepthWriteEnabled(builder.depth_write);
 				if self.settings.debug_labels {
 					descriptor.setLabel(builder.name.map(NSString::from_str).as_deref());
@@ -843,6 +858,7 @@ impl crate::device::Device for Factory {
 				face_winding: builder.face_winding,
 				cull_mode: builder.cull_mode,
 				fill_mode: builder.fill_mode,
+				depth_write: builder.depth_write,
 				object_threadgroup_size,
 				mesh_threadgroup_size,
 			}),
@@ -1104,9 +1120,34 @@ impl Factory {
 
 #[cfg(test)]
 mod tests {
+	use objc2_metal as mtl;
+	use utils::Extent;
+
+	use crate::resources::pipelines::raster::DepthCompare;
+
 	#[test]
 	#[should_panic(expected = "Metal vertex binding is reserved")]
 	fn vertex_binding_fifteen_is_rejected() {
 		super::validate_vertex_binding(15);
+	}
+
+	#[test]
+	fn execution_width_multiple_check_handles_2d_and_missing_sizes() {
+		assert!(!super::threadgroup_size_is_multiple_of_execution_width(None));
+		assert!(!super::threadgroup_size_is_multiple_of_execution_width(Some(Extent::new(1, 1, 1))));
+		assert!(!super::threadgroup_size_is_multiple_of_execution_width(Some(Extent::new(16, 1, 1))));
+		assert!(!super::threadgroup_size_is_multiple_of_execution_width(Some(Extent::new(8, 3, 1))));
+		assert!(super::threadgroup_size_is_multiple_of_execution_width(Some(Extent::new(32, 1, 1))));
+		assert!(super::threadgroup_size_is_multiple_of_execution_width(Some(Extent::new(8, 4, 1))));
+		assert!(super::threadgroup_size_is_multiple_of_execution_width(Some(Extent::new(128, 1, 1))));
+	}
+
+	#[test]
+	fn depth_compare_maps_every_variant() {
+		assert_eq!(super::utils::depth_compare(DepthCompare::GreaterEqual), mtl::MTLCompareFunction::GreaterEqual);
+		assert_eq!(super::utils::depth_compare(DepthCompare::Equal), mtl::MTLCompareFunction::Equal);
+		assert_eq!(super::utils::depth_compare(DepthCompare::NotEqual), mtl::MTLCompareFunction::NotEqual);
+		assert_eq!(super::utils::depth_compare(DepthCompare::Greater), mtl::MTLCompareFunction::Greater);
+		assert_eq!(super::utils::depth_compare(DepthCompare::Always), mtl::MTLCompareFunction::Always);
 	}
 }

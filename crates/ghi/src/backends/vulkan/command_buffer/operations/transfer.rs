@@ -117,21 +117,33 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			transition_scratch,
 			attachments.iter().map(|attachment| {
 				let handle = self.get_attachment_image_handle(attachment);
+				let access = if attachment.read_only {
+					crate::AccessPolicies::READ
+				} else if attachment.loads() {
+					crate::AccessPolicies::READ_WRITE
+				} else {
+					crate::AccessPolicies::WRITE
+				};
 				let mut consumption = self.to_vulkan_consumption(Consumption {
 					handle: Handles::Image(handle),
 					stages: crate::Stages::FRAGMENT,
-					access: if attachment.loads() {
-						crate::AccessPolicies::READ_WRITE
-					} else {
-						crate::AccessPolicies::WRITE
-					},
+					access,
 					layout: attachment.layout,
 				});
-				// An attachment that draws read back through input attachments takes the local-read layout for the
-				// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
-				// attachment read nor the descriptors that read it need a layout transition inside rendering.
+				// A read-only depth attachment stays in DEPTH_STENCIL_READ_ONLY_OPTIMAL with both depth-test and
+				// shader-sampled read accesses so shaders can sample it alongside hardware depth testing without a transition.
 				let layout = self.attachment_layout(attachment);
-				if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
+				if attachment.read_only {
+					consumption.layout = layout;
+					consumption.stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+						| vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+						| vk::PipelineStageFlags2::FRAGMENT_SHADER;
+					consumption.access =
+						vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_SAMPLED_READ;
+				} else if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
+					// An attachment that draws read back through input attachments takes the local-read layout for the
+					// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
+					// attachment read nor the descriptors that read it need a layout transition inside rendering.
 					consumption.layout = layout;
 					consumption.stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
 					consumption.access |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
@@ -169,7 +181,9 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		self.unordered_group = Some(
 			attachments
 				.iter()
-				.filter(|attachment| self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ)
+				.filter(|attachment| {
+					attachment.read_only || self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ
+				})
 				.map(|attachment| Handles::Image(self.get_attachment_image_handle(attachment)))
 				.collect(),
 		);

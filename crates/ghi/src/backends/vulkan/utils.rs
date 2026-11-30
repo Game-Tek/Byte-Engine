@@ -78,11 +78,23 @@ pub(super) fn texture_format_and_resource_use_to_image_layout(
 
 /// Returns the layout a render pass attachment of an image with `uses` and `format` takes in `layout`.
 ///
-/// A color attachment that later draws of the pass read back through input attachments stays in the local-read layout
-/// for the whole pass: dynamic rendering reads input attachments only in it, and no layout transition may run inside
-/// rendering. The input attachment descriptors that read it name the same layout.
-pub(super) fn attachment_image_layout(uses: Uses, format: crate::Formats, layout: Layouts) -> vk::ImageLayout {
-	if layout == Layouts::RenderTarget && !format.is_depth() && uses.contains(Uses::InputAttachment) {
+/// A read-only depth attachment stays in `DEPTH_STENCIL_READ_ONLY_OPTIMAL` so draws can depth-test and sample it
+/// simultaneously without a layout transition. A color attachment that later draws of the pass read back through input
+/// attachments stays in the local-read layout for the whole pass: dynamic rendering reads input attachments only in it,
+/// and no layout transition may run inside rendering. The input attachment descriptors that read it name the same layout.
+pub(super) fn attachment_image_layout(
+	uses: Uses,
+	format: crate::Formats,
+	layout: Layouts,
+	read_only: bool,
+) -> vk::ImageLayout {
+	if read_only {
+		assert!(
+			format.is_depth(),
+			"Invalid read-only Vulkan attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
+		);
+		vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+	} else if layout == Layouts::RenderTarget && !format.is_depth() && uses.contains(Uses::InputAttachment) {
 		vk::ImageLayout::RENDERING_LOCAL_READ
 	} else {
 		texture_format_and_resource_use_to_image_layout(format, layout, None)
@@ -588,6 +600,30 @@ mod tests {
 			vk::ImageUsageFlags::COLOR_ATTACHMENT
 				| vk::ImageUsageFlags::INPUT_ATTACHMENT
 				| vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+		);
+	}
+
+	#[test]
+	fn read_only_depth_attachment_uses_depth_stencil_read_only_layout() {
+		assert_eq!(
+			attachment_image_layout(
+				crate::Uses::DepthStencil | crate::Uses::Image,
+				crate::Formats::Depth32,
+				crate::Layouts::RenderTarget,
+				true,
+			),
+			vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+		);
+	}
+
+	#[test]
+	#[should_panic(expected = "Invalid read-only Vulkan attachment")]
+	fn read_only_color_attachment_is_rejected() {
+		let _ = attachment_image_layout(
+			crate::Uses::RenderTarget,
+			crate::Formats::RGBA8UNORM,
+			crate::Layouts::RenderTarget,
+			true,
 		);
 	}
 

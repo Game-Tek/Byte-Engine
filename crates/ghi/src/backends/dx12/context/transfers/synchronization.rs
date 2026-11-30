@@ -347,6 +347,16 @@ impl Device {
 			self.image_states.insert(other_key, deactivated);
 		}
 		let before = self.image_states.get(&key).copied().unwrap_or(TextureBarrierState::COMMON);
+		// A read-only depth attachment in DIRECT_QUEUE_GENERIC_READ already grants shader-resource reads, so sampling it
+		// in the same pass must keep its layout instead of transitioning away from depth-stencil reads.
+		if !writes
+			&& before.layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+			&& after.layout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+			&& (before.access.0 & after.access.0) == after.access.0
+			&& (before.sync.0 & after.sync.0) == after.sync.0
+		{
+			return;
+		}
 		if before == after {
 			// A merged state, such as a sampled and storage alias, still writes through its unordered access.
 			if after.access.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 != 0 && self.unordered_use_needs_barrier(key, writes) {

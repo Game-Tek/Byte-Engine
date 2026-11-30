@@ -621,12 +621,13 @@ impl Device {
 	}
 
 	/// Creates a DSV description for `layer_count` layers from `first_layer`: one selected layer, or a shader-selected
-	/// layer range.
+	/// layer range. Sets `D3D12_DSV_FLAG_READ_ONLY_DEPTH` when `read_only` is true.
 	pub(crate) fn depth_stencil_view_desc(
 		format: Formats,
 		array_layers: u32,
 		first_layer: u32,
 		layer_count: u32,
+		read_only: bool,
 	) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
 		D3D12_DEPTH_STENCIL_VIEW_DESC {
 			Format: Self::dxgi_format(format).expect(
@@ -637,7 +638,11 @@ impl Device {
 			} else {
 				D3D12_DSV_DIMENSION_TEXTURE2D
 			},
-			Flags: D3D12_DSV_FLAG_NONE,
+			Flags: if read_only {
+				D3D12_DSV_FLAG_READ_ONLY_DEPTH
+			} else {
+				D3D12_DSV_FLAG_NONE
+			},
 			Anonymous: if array_layers > 1 {
 				D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
 					Texture2DArray: D3D12_TEX2D_ARRAY_DSV {

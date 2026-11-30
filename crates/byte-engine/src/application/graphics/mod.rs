@@ -764,12 +764,14 @@ impl GraphicsApplication {
 		if let Some(gamepad) = self.gamepad_device_class_handle {
 			// Defaults that change nothing are left out, so stick values skip them.
 			let GamepadAnalog {
-				dead_zone,
+				stick_dead_zone,
+				trigger_dead_zone,
 				curve,
 				actuation,
 			} = *analog;
-			self.input
-				.set_dead_zone(gamepad, (dead_zone != input::DeadZone::OFF).then_some(dead_zone));
+			let set = |dead_zone| (dead_zone != input::DeadZone::OFF).then_some(dead_zone);
+			self.input.set_vector_dead_zone(gamepad, set(stick_dead_zone));
+			self.input.set_float_dead_zone(gamepad, set(trigger_dead_zone));
 			self.input.set_response_curve(gamepad, (curve != 1.0).then_some(curve));
 			self.input
 				.set_actuation(gamepad, (actuation != input::Actuation::DEFAULT).then_some(actuation));
@@ -1660,15 +1662,18 @@ impl Parameters for GraphicsApplication {
 const RENDER_PASS_CONFIGURATION: &str = "render.pass.";
 /// The prefix of the UI settings: `ui.scale`.
 const UI_CONFIGURATION: &str = "ui.";
-/// The prefix of the gamepad's settings: `dead-zone.inner`, `dead-zone.outer`, `response-curve`, `actuation.press`,
-/// and `actuation.release`.
+/// The prefix of the gamepad's settings: the `inner` and `outer` bounds of `stick-dead-zone` and `trigger-dead-zone`,
+/// `response-curve`, `actuation.press`, and `actuation.release`.
 const GAMEPAD_CONFIGURATION: &str = "input.gamepad.";
 
 /// The `GamepadAnalog` struct holds the dead zone, response curve, and actuation every gamepad binding without its
 /// own takes, from the player's `input.gamepad.` settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GamepadAnalog {
-	dead_zone: input::DeadZone,
+	/// The sticks' dead zone, which keeps a resting stick's drift from moving anything.
+	stick_dead_zone: input::DeadZone,
+	/// The triggers' dead zone, off by default so actuation reads a trigger's whole travel.
+	trigger_dead_zone: input::DeadZone,
 	/// The response curve exponent.
 	curve: f32,
 	/// Where a trigger presses and releases a Boolean action.
@@ -1676,44 +1681,63 @@ struct GamepadAnalog {
 }
 
 impl GamepadAnalog {
-	/// No dead zone and a straight response, so stick values pass through.
+	/// Sticks rest at zero inside 0.15, triggers keep their whole travel, and the response is straight.
 	const DEFAULT: Self = Self {
-		dead_zone: input::DeadZone::OFF,
+		stick_dead_zone: input::DeadZone {
+			inner: 0.15,
+			outer: 1.0,
+		},
+		trigger_dead_zone: input::DeadZone::OFF,
 		curve: 1.0,
 		actuation: input::Actuation::DEFAULT,
 	};
 }
 
-/// The gamepad's dead zone bounds and actuation points, each checked against its pair so they stay valid, and its
+/// The gamepad's stick and trigger dead zone bounds and actuation points, each checked against its pair so they stay
+/// valid, and its
 /// response curve. See [Dead zones](/docs/reference/input#dead-zones),
 /// [Response curves](/docs/reference/input#response-curves), and [Actuation](/docs/reference/input#actuation).
 const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 	crate::configuration::Setting {
-		name: "dead-zone.inner",
+		name: "stick-dead-zone.inner",
 		accepts: crate::configuration::Accepts::Number { min: 0.0 },
-		value: |analog| crate::configuration::Read::Number(f64::from(analog.dead_zone.bounds().0)),
+		value: |analog| crate::configuration::Read::Number(f64::from(analog.stick_dead_zone.bounds().0)),
 		apply: |analog, read| {
-			let outer = analog.dead_zone.bounds().1;
-			let dead_zone = input::DeadZone::new(read.number() as f32, outer).map_err(|_| {
-				format!(
-					"`input.gamepad.dead-zone.inner` was not set. The most likely cause is a bound at or above the outer one, {outer}. Set it from 0 up to `input.gamepad.dead-zone.outer`, such as 0.15."
-				)
-			})?;
-			Ok(GamepadAnalog { dead_zone, ..analog })
+			let stick_dead_zone = dead_zone_inner(analog.stick_dead_zone, read.number(), "stick-dead-zone")?;
+			Ok(GamepadAnalog { stick_dead_zone, ..analog })
 		},
 	},
 	crate::configuration::Setting {
-		name: "dead-zone.outer",
+		name: "stick-dead-zone.outer",
 		accepts: crate::configuration::Accepts::Number { min: 0.0 },
-		value: |analog| crate::configuration::Read::Number(f64::from(analog.dead_zone.bounds().1)),
+		value: |analog| crate::configuration::Read::Number(f64::from(analog.stick_dead_zone.bounds().1)),
 		apply: |analog, read| {
-			let inner = analog.dead_zone.bounds().0;
-			let dead_zone = input::DeadZone::new(inner, read.number() as f32).map_err(|_| {
-				format!(
-					"`input.gamepad.dead-zone.outer` was not set. The most likely cause is a bound at or below the inner one, {inner}, or above 1. Set it above `input.gamepad.dead-zone.inner` and at most 1, such as 0.95."
-				)
-			})?;
-			Ok(GamepadAnalog { dead_zone, ..analog })
+			let stick_dead_zone = dead_zone_outer(analog.stick_dead_zone, read.number(), "stick-dead-zone")?;
+			Ok(GamepadAnalog { stick_dead_zone, ..analog })
+		},
+	},
+	crate::configuration::Setting {
+		name: "trigger-dead-zone.inner",
+		accepts: crate::configuration::Accepts::Number { min: 0.0 },
+		value: |analog| crate::configuration::Read::Number(f64::from(analog.trigger_dead_zone.bounds().0)),
+		apply: |analog, read| {
+			let trigger_dead_zone = dead_zone_inner(analog.trigger_dead_zone, read.number(), "trigger-dead-zone")?;
+			Ok(GamepadAnalog {
+				trigger_dead_zone,
+				..analog
+			})
+		},
+	},
+	crate::configuration::Setting {
+		name: "trigger-dead-zone.outer",
+		accepts: crate::configuration::Accepts::Number { min: 0.0 },
+		value: |analog| crate::configuration::Read::Number(f64::from(analog.trigger_dead_zone.bounds().1)),
+		apply: |analog, read| {
+			let trigger_dead_zone = dead_zone_outer(analog.trigger_dead_zone, read.number(), "trigger-dead-zone")?;
+			Ok(GamepadAnalog {
+				trigger_dead_zone,
+				..analog
+			})
 		},
 	},
 	crate::configuration::Setting {
@@ -1760,6 +1784,26 @@ const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 		},
 	},
 ];
+
+/// Moves the inner bound of `dead_zone` to `inner`, or explains why the gamepad setting `name` can't take it.
+fn dead_zone_inner(dead_zone: input::DeadZone, inner: f64, name: &str) -> Result<input::DeadZone, String> {
+	let outer = dead_zone.bounds().1;
+	input::DeadZone::new(inner as f32, outer).map_err(|_| {
+		format!(
+			"`input.gamepad.{name}.inner` was not set. The most likely cause is a bound at or above the outer one, {outer}. Set it from 0 up to `input.gamepad.{name}.outer`, such as 0.15."
+		)
+	})
+}
+
+/// Moves the outer bound of `dead_zone` to `outer`, or explains why the gamepad setting `name` can't take it.
+fn dead_zone_outer(dead_zone: input::DeadZone, outer: f64, name: &str) -> Result<input::DeadZone, String> {
+	let inner = dead_zone.bounds().0;
+	input::DeadZone::new(inner, outer as f32).map_err(|_| {
+		format!(
+			"`input.gamepad.{name}.outer` was not set. The most likely cause is a bound at or below the inner one, {inner}, or above 1. Set it above `input.gamepad.{name}.inner` and at most 1, such as 0.95."
+		)
+	})
+}
 
 /// The prefix of the accessibility settings: `accessibility.motion` and `accessibility.text-scale`.
 const ACCESSIBILITY_CONFIGURATION: &str = "accessibility.";

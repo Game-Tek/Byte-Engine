@@ -36,7 +36,12 @@ pub(in super::super) fn resolve_value<'records>(
 	let shaped;
 	let record = match record.value {
 		Value::Float(_) | Value::Vector2(_) | Value::Circle(_) => {
-			let dead_zone = own.dead_zone.or(class.dead_zone);
+			// A device class keeps its triggers' dead zone apart from its sticks'.
+			let class_dead_zone = match record.value {
+				Value::Float(_) => class.float_dead_zone,
+				_ => class.vector_dead_zone,
+			};
+			let dead_zone = own.dead_zone.or(class_dead_zone);
 			let curve = own.curve.or(class.curve).filter(|exponent| *exponent != 1.0);
 			if dead_zone.is_none() && curve.is_none() && own.invert == Invert::default() {
 				record

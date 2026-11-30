@@ -168,8 +168,10 @@ first scene to apply it or turn it down.
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `ui.scale` | Finite number above 0 | 1 | Multiplies the display scale every UI lays out with; see [Scale](/docs/reference/gui#scale). |
-| `input.gamepad.dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.dead-zone.outer` | 0 | The inner bound of the gamepad's [dead zone](/docs/reference/input#dead-zones), for every gamepad binding without its own. |
-| `input.gamepad.dead-zone.outer` | Number above `input.gamepad.dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad's dead zone. |
+| `input.gamepad.stick-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.stick-dead-zone.outer` | 0.15 | The inner bound of the gamepad sticks' [dead zone](/docs/reference/input#dead-zones), for every stick binding without its own. |
+| `input.gamepad.stick-dead-zone.outer` | Number above `input.gamepad.stick-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad sticks' dead zone. |
+| `input.gamepad.trigger-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.trigger-dead-zone.outer` | 0 | The inner bound of the gamepad triggers' dead zone, for every trigger binding without its own. |
+| `input.gamepad.trigger-dead-zone.outer` | Number above `input.gamepad.trigger-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad triggers' dead zone. |
 | `input.gamepad.response-curve` | Number above 0 | 1 | The exponent of the gamepad's [response curve](/docs/reference/input#response-curves), for every gamepad binding without its own. |
 | `input.gamepad.actuation.press` | Number above `input.gamepad.actuation.release`, at most 1 | 0.55 | The magnitude at which a gamepad trigger presses a Boolean action; see [Actuation](/docs/reference/input#actuation). It applies to every gamepad binding without its own. |
 | `input.gamepad.actuation.release` | Number from 0 up to, not including, `input.gamepad.actuation.press` | 0.45 | The magnitude at which a pressed gamepad trigger releases its Boolean action. |

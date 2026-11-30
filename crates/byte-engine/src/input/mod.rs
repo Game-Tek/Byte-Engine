@@ -434,10 +434,14 @@ pub struct Invert {
 /// The `AnalogDefaults` struct holds what a device class's Float, Vector2, and Circle triggers take where a binding
 /// sets none of its own, such as a gamepad's dead zone and curve from the player's settings.
 ///
-/// Set them with [`InputCollector::set_dead_zone`] and [`InputCollector::set_response_curve`].
+/// Set them with [`InputCollector::set_float_dead_zone`], [`InputCollector::set_vector_dead_zone`], and
+/// [`InputCollector::set_response_curve`].
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct AnalogDefaults {
-	pub(crate) dead_zone: Option<DeadZone>,
+	/// The dead zone of Float values, such as triggers.
+	pub(crate) float_dead_zone: Option<DeadZone>,
+	/// The dead zone of Vector2 and Circle values, such as sticks.
+	pub(crate) vector_dead_zone: Option<DeadZone>,
 	pub(crate) curve: Option<f32>,
 	pub(crate) actuation: Option<Actuation>,
 }
@@ -445,8 +449,8 @@ pub(crate) struct AnalogDefaults {
 /// The `DeadZone` struct keeps a resting stick or trigger from moving anything, and lets a worn one still reach its
 /// full value, for players whose controllers drift or whose hands can't push a stick all the way.
 ///
-/// Give one to a binding with [`ValueMapping::dead_zone`], or to every analog trigger of a device class with
-/// [`InputCollector::set_dead_zone`]. See [Dead zones](/docs/reference/input#dead-zones).
+/// Give one to a binding with [`ValueMapping::dead_zone`], or to every stick or every analog trigger of a device class
+/// with [`InputCollector::set_vector_dead_zone`] or [`InputCollector::set_float_dead_zone`]. See [Dead zones](/docs/reference/input#dead-zones).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DeadZone {
 	/// The magnitude at and below which a value is zero.

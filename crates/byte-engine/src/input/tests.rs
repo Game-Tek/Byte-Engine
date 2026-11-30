@@ -1679,7 +1679,7 @@ fn a_device_class_dead_zone_and_curve_apply_where_a_binding_sets_none() {
 	let device = fixture.collector.create_device(&gamepad_class);
 	fixture
 		.collector
-		.set_dead_zone(gamepad_class, Some(DeadZone::new(0.3, 1.0).unwrap()));
+		.set_vector_dead_zone(gamepad_class, Some(DeadZone::new(0.3, 1.0).unwrap()));
 	fixture.collector.set_response_curve(gamepad_class, Some(2.0));
 	let mut sink = fixture.sink();
 	let own = ValueMapping::from(Axis2::zero()).dead_zone(DeadZone::OFF).response_curve(1.0);
@@ -1704,4 +1704,44 @@ fn a_device_class_dead_zone_and_curve_apply_where_a_binding_sets_none() {
 			);
 		}
 	}
+}
+
+#[test]
+fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let device = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	sink.actions.create(Action::new(
+		"Throttle",
+		&[ActionBindingDescription::new("Gamepad.RightTrigger")],
+		Types::Float,
+	));
+	sink.actions.create(Action::new(
+		"Walk",
+		&[ActionBindingDescription::new("Gamepad.LeftStick")],
+		Types::Vector2,
+	));
+
+	// A wide stick dead zone leaves the trigger's travel whole, and zeroes a resting stick's drift.
+	fixture
+		.collector
+		.set_vector_dead_zone(gamepad_class, Some(DeadZone::new(0.15, 1.0).unwrap()));
+	assert_eq!(
+		gamepad(&mut fixture, &mut sink, device, "Gamepad.RightTrigger", Value::Float(0.1)),
+		[Value::Float(0.1)]
+	);
+	assert_eq!(
+		gamepad(&mut fixture, &mut sink, device, "Gamepad.LeftStick", Circle::new(0.03, -0.02).into()),
+		[Axis2::zero().into()]
+	);
+
+	// The triggers' own dead zone applies to them alone.
+	fixture
+		.collector
+		.set_float_dead_zone(gamepad_class, Some(DeadZone::new(0.2, 1.0).unwrap()));
+	assert_eq!(
+		gamepad(&mut fixture, &mut sink, device, "Gamepad.RightTrigger", Value::Float(0.15)),
+		[Value::Float(0.0)]
+	);
 }

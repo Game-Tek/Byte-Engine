@@ -38,3 +38,23 @@ fn pitch_shift_up_1_5x(bencher: Bencher) {
 fn pitch_shift_down_0_5x(bencher: Bencher) {
 	benchmark(bencher, AudioGraphBenchmark::PitchShiftDown);
 }
+
+#[divan::bench]
+fn stereo_music_on_stereo(bencher: Bencher) {
+	benchmark(bencher, AudioGraphBenchmark::StereoMusic);
+}
+
+#[divan::bench]
+fn positioned_stereo_on_stereo(bencher: Bencher) {
+	benchmark(bencher, AudioGraphBenchmark::PositionedStereo);
+}
+
+#[divan::bench]
+fn positioned_mono_on_5_1(bencher: Bencher) {
+	benchmark(bencher, AudioGraphBenchmark::PositionedFivePointOne);
+}
+
+#[divan::bench]
+fn pair_crossing_ramp_on_5_1(bencher: Bencher) {
+	benchmark(bencher, AudioGraphBenchmark::PairCrossingRamp);
+}

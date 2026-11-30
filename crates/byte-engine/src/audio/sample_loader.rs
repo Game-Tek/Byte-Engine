@@ -13,7 +13,7 @@ mod sample_pool;
 
 pub(crate) use sample_loading::{AudioLoadSource, AudioSampleLoader};
 use sample_pool::*;
-pub(crate) use sample_pool::{AUDIO_GRAPH_CAPACITY, AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId};
+pub(crate) use sample_pool::{AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId};
 pub use sample_pool::{AudioSamplePoolConfig, DEFAULT_AUDIO_SAMPLE_POOL_BYTE_BUDGET};
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ mod tests {
 
 	use super::sample_loading::{AudioLoadCompletion, AudioLoadRequest, AudioLoadSource, AudioSampleLoaderClient};
 	use super::{
-		AUDIO_GRAPH_CAPACITY, AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleCacheKey, AudioSampleLayout, AudioSampleLease,
+		AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleCacheKey, AudioSampleLayout, AudioSampleLease,
 		AudioSampleLeaseId, AudioSamplePool, AudioSamplePoolConfig, AudioSampleReleaseQueue, decode_into,
 	};
 	use crate::{
@@ -32,7 +32,7 @@ mod tests {
 			AudioGraphRenderPlan, AudioProcessor, PlaybackRate, PreparedAudioGraphRenderPlan, SamplePlaybackMode,
 			fns::{gain, r#loop, sample},
 		},
-		core::messaging::listener::Listener,
+		audio::voice::Voice,
 	};
 
 	fn prepared_plan(
@@ -46,11 +46,11 @@ mod tests {
 			muted: false,
 			muted_drain_latency: 0,
 		}
-		.prepare()
+		.prepare(1)
 	}
 
 	fn compiled(graph: crate::audio::graph::AudioGraph) -> AudioLoadSource {
-		AudioLoadSource::Compiled(graph.compile().expect("a valid test graph"))
+		AudioLoadSource::Compiled(Box::new(graph.compile().expect("a valid test graph")))
 	}
 
 	fn metadata(bit_depth: BitDepths, channel_count: u16, sample_count: u32) -> Audio {
@@ -78,7 +78,7 @@ mod tests {
 
 	fn decode(metadata: Audio, bytes: &[u8]) -> Result<Box<[f32]>, String> {
 		let layout = AudioSampleLayout::new(metadata)?;
-		let mut samples = vec![0.0; layout.frame_count].into_boxed_slice();
+		let mut samples = vec![0.0; layout.scalar_count()?].into_boxed_slice();
 		decode_into(metadata, bytes, &mut samples)?;
 		Ok(samples)
 	}
@@ -92,6 +92,7 @@ mod tests {
 		let layout = AudioSampleLayout {
 			sample_rate: 48_000,
 			frame_count: samples.len(),
+			channel_count: 1,
 		};
 		let resident_bytes = layout.decoded_byte_count().unwrap();
 
@@ -159,18 +160,23 @@ mod tests {
 	}
 
 	#[test]
-	fn stereo_sources_are_mixed_down_once_while_decoding() {
+	fn stereo_sources_stay_interleaved_and_take_twice_the_bytes() {
 		let metadata = metadata(BitDepths::Sixteen, 2, 2);
 		let layout = AudioSampleLayout::new(metadata).unwrap();
-		let mut samples = [0.0; 2];
+		let mut samples = [0.0; 4];
 		let bytes: Vec<u8> = [16_384_i16, -16_384, 16_384, 8_192]
 			.iter()
 			.flat_map(|sample| sample.to_le_bytes())
 			.collect();
 
-		assert_eq!(layout.frame_count, 2);
+		assert_eq!((layout.frame_count, layout.channel_count), (2, 2));
+		assert_eq!(layout.decoded_byte_count(), Ok(16));
 		assert_eq!(decode_into(metadata, &bytes, &mut samples), Ok(layout));
-		assert_eq!(samples, [0.0, 0.375]);
+		assert_eq!(samples, [0.5, -0.5, 0.5, 0.25]);
+
+		let lease = AudioSampleLease::for_test_with_channels(48_000, 2, samples.into());
+
+		assert_eq!(lease.frames::<2>(), &[[0.5, -0.5], [0.5, 0.25]]);
 	}
 
 	#[test]
@@ -184,8 +190,8 @@ mod tests {
 
 		assert!(!pool.make_room(4));
 		assert_eq!(pool.resident_bytes, 8);
-		assert_eq!(active.frame(1), 1.0);
-		assert_eq!(second.frame(1), 1.0);
+		assert_eq!(active.frame::<1>(1), [1.0]);
+		assert_eq!(second.frame::<1>(1), [1.0]);
 
 		let active_id = active.id();
 		drop(active);
@@ -200,7 +206,7 @@ mod tests {
 		assert!(pool.make_room(4));
 		let replacement = insert_normalized(&mut pool, "replacement.wav", 2, &[0.5]);
 
-		assert_eq!(replacement.frame(0), 0.5);
+		assert_eq!(replacement.frame::<1>(0), [0.5]);
 		assert_eq!(pool.resident_bytes, 4);
 		assert!(pool.lease(&cache_key("active.wav", 1, 2)).is_none());
 		assert!(pool.resident_bytes <= pool.byte_budget);
@@ -258,7 +264,7 @@ mod tests {
 		let queue = AudioSampleReleaseQueue::new();
 		for slot in 0..AUDIO_SAMPLE_RELEASE_CAPACITY {
 			assert!(queue.push(AudioSampleLeaseId {
-				slot: u8::try_from(slot % AUDIO_GRAPH_CAPACITY).unwrap(),
+				slot: u8::try_from(slot % crate::audio::voice::VOICE_CAPACITY).unwrap(),
 				generation: slot as u64,
 			}));
 		}
@@ -285,36 +291,29 @@ mod tests {
 	}
 
 	#[test]
-	fn deleted_and_replaced_generations_reject_stale_completions() {
+	fn replaced_voices_reject_stale_completions() {
 		let (commands, _command_receiver) = kanal::bounded_async(4);
 		let (completion_sender, completions) = kanal::bounded_async(4);
 		let completion_sender = completion_sender.to_sync();
 		let mut client = loader_client(commands.to_sync(), completions.to_sync());
-		let factory = crate::core::standalone::factory();
-		let mut listener = factory.listener();
-		let handle = factory.create(());
-		let _ = listener.read();
+		// The router replaces a playback in the same slot with the next generation.
+		let first = Voice::new(0, 1);
+		let second = Voice::new(0, 2);
 
-		assert!(client.queue(handle, compiled(r#loop(sample("first.wav"))), 0));
-		let first_generation = client.pending[0].generation;
-
-		assert!(client.queue(handle, compiled(gain(sample("second.wav"), 0.25)), 0));
-		let second_generation = client.pending[0].generation;
-
-		assert_ne!(first_generation, second_generation);
+		client.queue(first, compiled(r#loop(sample("first.wav"))));
+		client.queue(second, compiled(gain(sample("second.wav"), 0.25)));
 
 		completion_sender
 			.send(AudioLoadCompletion::Ready {
-				handle,
-				generation: first_generation,
+				voice: first,
 				sample: lease([0.0]),
 				render_plan: prepared_plan(SamplePlaybackMode::Loop, []),
 			})
 			.expect("expected test value");
 
 		let mut created = Vec::new();
-		client.update(|handle, _, plan| {
-			created.push((handle, plan.playback_mode, plan.output_gain));
+		client.update(|voice, _, plan| {
+			created.push((voice, plan.playback_mode, plan.output_gain));
 		});
 
 		assert!(created.is_empty());
@@ -323,17 +322,16 @@ mod tests {
 
 		completion_sender
 			.send(AudioLoadCompletion::Ready {
-				handle,
-				generation: second_generation,
+				voice: second,
 				sample: lease([0.0]),
 				render_plan: prepared_plan(SamplePlaybackMode::Once, [AudioProcessor::Gain(0.25)]),
 			})
 			.expect("expected test value");
-		client.update(|handle, _, plan| {
-			created.push((handle, plan.playback_mode, plan.output_gain));
+		client.update(|voice, _, plan| {
+			created.push((voice, plan.playback_mode, plan.output_gain));
 		});
 
-		assert_eq!(created, [(handle, SamplePlaybackMode::Once, 0.25)]);
+		assert_eq!(created, [(second, SamplePlaybackMode::Once, 0.25)]);
 		assert!(client.pending.is_empty());
 	}
 
@@ -343,16 +341,13 @@ mod tests {
 		let (completion_sender, completions) = kanal::bounded_async(4);
 		let completion_sender = completion_sender.to_sync();
 		let mut client = loader_client(commands.to_sync(), completions.to_sync());
-		let factory = crate::core::standalone::factory();
-		let handle = factory.create(());
+		let handle = Voice::new(0, 0);
 
-		assert!(client.queue(handle, compiled(sample("deleted.wav")), 0));
-		let generation = client.pending[0].generation;
+		client.queue(handle, compiled(sample("deleted.wav")));
 		client.remove(handle);
 		completion_sender
 			.send(AudioLoadCompletion::Ready {
-				handle,
-				generation,
+				voice: handle,
 				sample: lease([0.0]),
 				render_plan: prepared_plan(SamplePlaybackMode::Once, []),
 			})
@@ -371,10 +366,9 @@ mod tests {
 		let command_receiver = command_receiver.to_sync();
 		let (completion_sender, completions) = kanal::bounded_async(4);
 		let mut client = loader_client(commands.to_sync(), completions.to_sync());
-		let factory = crate::core::standalone::factory();
-		let handle = factory.create(());
+		let handle = Voice::new(0, 0);
 
-		assert!(client.queue(handle, compiled(r#loop(sample("replacement.wav"))), 0));
+		client.queue(handle, compiled(r#loop(sample("replacement.wav"))));
 
 		client.submit_requests();
 		let Some(request) = command_receiver.try_recv().expect("expected test value") else {
@@ -392,7 +386,7 @@ mod tests {
 
 		assert!(matches!(
 			command_receiver.try_recv().expect("expected test value"),
-			Some(request) if request.handle == handle
+			Some(request) if request.voice == handle
 		));
 		assert!(!client.pending[0].waiting_for_capacity);
 	}
@@ -403,10 +397,9 @@ mod tests {
 		let command_receiver = command_receiver.to_sync();
 		let (completion_sender, completions) = kanal::bounded_async(4);
 		let mut client = loader_client(commands.to_sync(), completions.to_sync());
-		let factory = crate::core::standalone::factory();
-		let handle = factory.create(());
+		let handle = Voice::new(0, 0);
 
-		assert!(client.queue(handle, compiled(sample("racing.wav")), 0));
+		client.queue(handle, compiled(sample("racing.wav")));
 		client.submit_requests();
 		let Some(request) = command_receiver.try_recv().expect("expected test value") else {
 			panic!("expected submitted audio load");
@@ -425,7 +418,7 @@ mod tests {
 
 		assert!(matches!(
 			command_receiver.try_recv().expect("expected test value"),
-			Some(request) if request.handle == handle
+			Some(request) if request.voice == handle
 		));
 	}
 }

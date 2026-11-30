@@ -1,0 +1,310 @@
+//! Speaker gains for every placement and layout: distance attenuation, equal-power stereo panning, and 5.1 vector base
+//! amplitude panning.
+//!
+//! These are pure functions, called once per playback when its placement changes and never per sample. The rules
+//! they follow are in `docs/reference/audio.mdx`, under Spatialization.
+
+use std::f32::consts::FRAC_PI_4;
+
+use ahi::audio_hardware_interface::ChannelLayout;
+use math::Vector;
+
+/// OpenAL 1.1's default reference distance, in meters: closer sources play at full gain.
+const REFERENCE_DISTANCE: f32 = 1.0;
+/// OpenAL 1.1's default rolloff factor.
+const ROLLOFF_FACTOR: f32 = 1.0;
+/// Horizontal distance below which a source has no direction and is heard straight ahead.
+const DIRECTIONLESS_DISTANCE: f32 = 1e-4;
+/// The gain of each side for a source centered by equal-power panning, `cos(π / 4)`.
+const CENTER_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// WAVE-order speaker indices of a 5.1 frame.
+const FRONT_LEFT: u8 = 0;
+const FRONT_RIGHT: u8 = 1;
+const FRONT_CENTER: u8 = 2;
+const SIDE_LEFT: u8 = 4;
+const SIDE_RIGHT: u8 = 5;
+
+/// The five full-range 5.1 speakers, clockwise from straight ahead, with their directions in the horizontal plane as
+/// `(x, z)` = `(sin, cos)` of their ITU-R BS.775 azimuths: 0°, 30°, 110°, 250°, and 330°.
+const FIVE_POINT_ONE_RING: [(u8, [f32; 2]); 5] = [
+	(FRONT_CENTER, [0.0, 1.0]),
+	(FRONT_RIGHT, [0.5, 0.866_025_4]),
+	(SIDE_RIGHT, [0.939_692_6, -0.342_020_15]),
+	(SIDE_LEFT, [-0.939_692_6, -0.342_020_15]),
+	(FRONT_LEFT, [-0.5, 0.866_025_4]),
+];
+
+/// The `Placement` enum is where a playback is heard from, so the mixer can pick its speaker gains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Placement {
+	/// Heard the same wherever the microphone is, such as music or interface sounds.
+	NonDiegetic,
+	/// A positioned source in a scene without a microphone, heard nowhere.
+	Silent,
+	/// A positioned source at this position in its microphone's space: +X right, +Y up, +Z ahead, in meters.
+	At([f32; 3]),
+}
+
+impl Placement {
+	/// Returns whether the playback is a point source, which plays its sample's channels averaged.
+	pub(crate) const fn is_positioned(self) -> bool {
+		!matches!(self, Self::NonDiegetic)
+	}
+}
+
+/// The `Taps` struct holds up to `N` sends of one playback without allocating, so the mixer keeps them inline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Taps<T, const N: usize> {
+	taps: [T; N],
+	len: u8,
+}
+
+impl<T: Copy + Default, const N: usize> Taps<T, N> {
+	/// Holds `taps`, at most `N` of them.
+	pub(crate) fn new(taps: &[T]) -> Self {
+		let mut held = Self {
+			taps: [T::default(); N],
+			len: 0,
+		};
+		for tap in taps {
+			held.push(*tap);
+		}
+		held
+	}
+
+	pub(crate) fn push(&mut self, tap: T) {
+		self.taps[usize::from(self.len)] = tap;
+		self.len += 1;
+	}
+
+	pub(crate) fn as_slice(&self) -> &[T] {
+		&self.taps[..usize::from(self.len)]
+	}
+}
+
+/// The `PanTap` struct sends one input channel of a playback to one speaker at one gain.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct PanTap {
+	/// The input channel: 0 for a point source or a mono sample, 0 or 1 for a stereo sample played as stereo.
+	pub(crate) input: u8,
+	/// The speaker, in the layout's WAVE order.
+	pub(crate) speaker: u8,
+	pub(crate) gain: f32,
+}
+
+/// The speaker gains of one playback: at most two taps, so mixing a playback costs two multiply-adds per frame on any
+/// layout.
+pub(crate) type Pan = Taps<PanTap, 2>;
+
+impl Pan {
+	/// Sends each `(input, speaker, gain)` in `taps`.
+	fn of(taps: &[(u8, u8, f32)]) -> Self {
+		let mut pan = Self::new(&[]);
+		for &(input, speaker, gain) in taps {
+			pan.push(PanTap { input, speaker, gain });
+		}
+		pan
+	}
+
+	/// Returns this pan with every gain multiplied by `volume`, dropping the taps a zero volume silences.
+	pub(crate) fn scaled(self, volume: f32) -> Self {
+		if volume == 0.0 {
+			return Self::new(&[]);
+		}
+		let mut scaled = self;
+		for tap in &mut scaled.taps {
+			tap.gain *= volume;
+		}
+		scaled
+	}
+}
+
+/// Returns how many input channels a playback mixes from: a point source or a mono output mixes the sample's channels
+/// averaged into one, and a non-diegetic stereo sample on a stereo or 5.1 output keeps both.
+pub(crate) const fn mix_inputs(layout: ChannelLayout, placement: Placement, sample_channels: usize) -> usize {
+	if placement.is_positioned() || sample_channels == 1 || matches!(layout, ChannelLayout::Mono) {
+		1
+	} else {
+		2
+	}
+}
+
+/// Returns the speaker gains of a playback heard from `placement` on `layout`, whose sample has `sample_channels`
+/// channels, before its volume.
+pub(crate) fn pan(layout: ChannelLayout, placement: Placement, sample_channels: usize) -> Pan {
+	match placement {
+		Placement::Silent => Pan::of(&[]),
+		Placement::NonDiegetic => match (layout, mix_inputs(layout, placement, sample_channels)) {
+			(ChannelLayout::Mono, _) => Pan::of(&[(0, 0, 1.0)]),
+			(ChannelLayout::Stereo, 1) => Pan::of(&[(0, FRONT_LEFT, CENTER_GAIN), (0, FRONT_RIGHT, CENTER_GAIN)]),
+			(ChannelLayout::FivePointOne, 1) => Pan::of(&[(0, FRONT_CENTER, 1.0)]),
+			// Stereo samples keep their sides: left to front left, right to front right, on both layouts.
+			(ChannelLayout::Stereo | ChannelLayout::FivePointOne, _) => {
+				Pan::of(&[(0, FRONT_LEFT, 1.0), (1, FRONT_RIGHT, 1.0)])
+			}
+		},
+		Placement::At(position) => {
+			let gain = attenuation(<Vector>::from_array(position).length());
+			let direction = direction(position);
+			match layout {
+				ChannelLayout::Mono => Pan::of(&[(0, 0, gain)]),
+				ChannelLayout::Stereo => {
+					let [left, right] = equal_power(direction[0]);
+					Pan::of(&[(0, FRONT_LEFT, left * gain), (0, FRONT_RIGHT, right * gain)])
+				}
+				ChannelLayout::FivePointOne => {
+					let [(first, first_gain), (second, second_gain)] = vbap_five_point_one(direction);
+					Pan::of(&[(0, first, first_gain * gain), (0, second, second_gain * gain)])
+				}
+			}
+		}
+	}
+}
+
+/// Returns OpenAL 1.1's inverse distance clamped gain at `distance` meters, with no maximum distance.
+pub(crate) fn attenuation(distance: f32) -> f32 {
+	let distance = distance.max(REFERENCE_DISTANCE);
+	REFERENCE_DISTANCE / (REFERENCE_DISTANCE + ROLLOFF_FACTOR * (distance - REFERENCE_DISTANCE))
+}
+
+/// Returns the left and right gains of equal-power panning at lateral position `p`, from -1 (left) to 1 (right).
+pub(crate) fn equal_power(p: f32) -> [f32; 2] {
+	let angle = (p.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
+	[angle.cos(), angle.sin()]
+}
+
+/// Returns the two speakers around the horizontal unit `direction`, `(x, z)` with +X right and +Z ahead, and their
+/// gains by two-dimensional vector base amplitude panning (Pulkki, 1997), normalized so their squares add to one.
+///
+/// The pair is the one whose arc holds the direction: clockwise of its first speaker and anticlockwise of its second,
+/// both told by the sign of a cross product, so no angle is computed.
+pub(crate) fn vbap_five_point_one(direction: [f32; 2]) -> [(u8, f32); 2] {
+	// The sine of the clockwise angle from `from` to `to`.
+	let clockwise = |from: [f32; 2], to: [f32; 2]| from[1] * to[0] - from[0] * to[1];
+	let pair = (0..FIVE_POINT_ONE_RING.len())
+		.find(|&index| {
+			let (_, start) = FIVE_POINT_ONE_RING[index];
+			let (_, end) = FIVE_POINT_ONE_RING[(index + 1) % FIVE_POINT_ONE_RING.len()];
+			clockwise(start, direction) >= 0.0 && clockwise(direction, end) > 0.0
+		})
+		.unwrap_or(0);
+	let (first, [first_x, first_z]) = FIVE_POINT_ONE_RING[pair];
+	let (second, [second_x, second_z]) = FIVE_POINT_ONE_RING[(pair + 1) % FIVE_POINT_ONE_RING.len()];
+
+	// Solve `p = g1·l1 + g2·l2` for the gains, the inverse of the matrix of the pair's speaker directions.
+	let [source_x, source_z] = direction;
+	let determinant = first_x * second_z - second_x * first_z;
+	let first_gain = ((source_x * second_z - second_x * source_z) / determinant).max(0.0);
+	let second_gain = ((first_x * source_z - source_x * first_z) / determinant).max(0.0);
+	let norm = first_gain.hypot(second_gain);
+	[(first, first_gain / norm), (second, second_gain / norm)]
+}
+
+/// Returns the source's horizontal unit direction `(x, z)` in the microphone's plane; a source with no horizontal
+/// offset is heard straight ahead. Its `x` is the lateral position equal-power panning takes.
+fn direction([x, _, z]: [f32; 3]) -> [f32; 2] {
+	let horizontal = x.hypot(z);
+	if horizontal < DIRECTIONLESS_DISTANCE {
+		[0.0, 1.0]
+	} else {
+		[x / horizontal, z / horizontal]
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use math::assert_float_eq;
+
+	use super::*;
+
+	/// The horizontal direction at `degrees` clockwise from straight ahead.
+	fn toward(degrees: f32) -> [f32; 2] {
+		let (x, z) = degrees.to_radians().sin_cos();
+		[x, z]
+	}
+
+	#[test]
+	fn attenuation_follows_the_inverse_distance_clamped_model() {
+		assert_eq!(attenuation(0.0), 1.0);
+		assert_eq!(attenuation(0.5), 1.0);
+		assert_eq!(attenuation(1.0), 1.0);
+		assert_float_eq!(attenuation(2.0), 0.5);
+		assert_float_eq!(attenuation(10.0), 0.1);
+	}
+
+	#[test]
+	fn equal_power_panning_keeps_unit_power_and_centers_at_minus_three_decibels() {
+		let [left, right] = equal_power(0.0);
+
+		assert_float_eq!(left, CENTER_GAIN);
+		assert_float_eq!(right, CENTER_GAIN);
+		assert_float_eq!(equal_power(-1.0)[0], 1.0);
+		assert_float_eq!(equal_power(1.0)[1], 1.0);
+		for step in -10..=10 {
+			let [left, right] = equal_power(step as f32 / 10.0);
+			assert_float_eq!(left * left + right * right, 1.0);
+		}
+	}
+
+	#[test]
+	fn vbap_at_a_speaker_plays_only_that_speaker() {
+		for (speaker, degrees) in [(FRONT_CENTER, 0.0), (FRONT_RIGHT, 30.0), (SIDE_RIGHT, 110.0), (SIDE_LEFT, 250.0), (FRONT_LEFT, 330.0)] {
+			let gains = vbap_five_point_one(toward(degrees));
+			let on_speaker: f32 = gains.iter().filter(|(index, _)| *index == speaker).map(|(_, gain)| *gain).sum();
+			let elsewhere: f32 = gains.iter().filter(|(index, _)| *index != speaker).map(|(_, gain)| *gain).sum();
+
+			assert_float_eq!(on_speaker, 1.0, "speaker {speaker} at {degrees}° got {gains:?}");
+			assert_float_eq!(elsewhere, 0.0, "speaker {speaker} at {degrees}° leaked {gains:?}");
+		}
+	}
+
+	#[test]
+	fn vbap_keeps_unit_power_at_every_azimuth() {
+		for degrees in (0..360).step_by(5) {
+			let [(_, first), (_, second)] = vbap_five_point_one(toward(degrees as f32));
+
+			assert_float_eq!(first * first + second * second, 1.0, "{degrees}°");
+		}
+	}
+
+	#[test]
+	fn vbap_plays_a_source_behind_on_the_side_speakers() {
+		let gains = vbap_five_point_one(toward(180.0));
+
+		assert_eq!([gains[0].0, gains[1].0], [SIDE_RIGHT, SIDE_LEFT]);
+		assert_float_eq!(gains[0].1, gains[1].1);
+	}
+
+	#[test]
+	fn non_diegetic_playbacks_follow_the_layout_table() {
+		let center = |layout, channels| pan(layout, Placement::NonDiegetic, channels);
+
+		assert_eq!(center(ChannelLayout::Mono, 2), Pan::of(&[(0, 0, 1.0)]));
+		assert_eq!(center(ChannelLayout::Stereo, 1), Pan::of(&[(0, 0, CENTER_GAIN), (0, 1, CENTER_GAIN)]));
+		assert_eq!(center(ChannelLayout::FivePointOne, 1), Pan::of(&[(0, 2, 1.0)]));
+		assert_eq!(center(ChannelLayout::FivePointOne, 2), Pan::of(&[(0, 0, 1.0), (1, 1, 1.0)]));
+		assert_eq!(mix_inputs(ChannelLayout::Mono, Placement::NonDiegetic, 2), 1);
+		assert_eq!(mix_inputs(ChannelLayout::Stereo, Placement::At([0.0; 3]), 2), 1);
+	}
+
+	#[test]
+	fn positioned_sources_pan_by_direction_and_fade_by_distance() {
+		let right = pan(ChannelLayout::Stereo, Placement::At([2.0, 0.0, 0.0]), 1);
+
+		assert_float_eq!(right.as_slice()[0].gain, 0.0);
+		assert_float_eq!(right.as_slice()[1].gain, 0.5);
+
+		let ahead = pan(ChannelLayout::FivePointOne, Placement::At([0.0, 0.0, 10.0]), 2);
+		let center: f32 = ahead.as_slice().iter().filter(|tap| tap.speaker == FRONT_CENTER).map(|tap| tap.gain).sum();
+
+		assert_float_eq!(center, 0.1);
+
+		// Straight above has no horizontal direction, so it's heard straight ahead.
+		let above = pan(ChannelLayout::Stereo, Placement::At([0.0, 1.0, 0.0]), 1);
+
+		assert_float_eq!(above.as_slice()[0].gain, CENTER_GAIN);
+		assert_float_eq!(above.as_slice()[1].gain, CENTER_GAIN);
+		assert_eq!(pan(ChannelLayout::Stereo, Placement::Silent, 1).as_slice(), &[]);
+	}
+}

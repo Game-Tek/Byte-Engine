@@ -6,15 +6,13 @@ use crossbeam_queue::ArrayQueue;
 use resource_management::{resources::audio::Audio, types::BitDepths};
 use utils::RangeAllocator;
 
-/// Keep both sides bounded so the application loader and audio worker exert
-/// backpressure instead of growing queues during a resource burst.
-pub(crate) const AUDIO_GRAPH_CAPACITY: usize = 64;
+use crate::audio::voice::VOICE_CAPACITY;
 
 /// Holds every active graph lease plus a full completion queue of stale leases.
-pub(crate) const AUDIO_SAMPLE_RELEASE_CAPACITY: usize = AUDIO_GRAPH_CAPACITY * 2;
+pub(crate) const AUDIO_SAMPLE_RELEASE_CAPACITY: usize = VOICE_CAPACITY * 2;
 
 /// Covers the most free intervals the arena can have (one more than the slot count) plus one spare.
-const AUDIO_SAMPLE_FREE_REGION_CAPACITY: usize = AUDIO_GRAPH_CAPACITY + 2;
+const AUDIO_SAMPLE_FREE_REGION_CAPACITY: usize = VOICE_CAPACITY + 2;
 
 /// The decoded PCM byte budget used by the default audio setup.
 pub const DEFAULT_AUDIO_SAMPLE_POOL_BYTE_BUDGET: usize = 64 * 1024 * 1024;
@@ -82,11 +80,13 @@ impl AudioSampleCacheKey {
 /// The `AudioSampleLayout` struct retains the validated playback metadata for
 /// one PCM arena region.
 ///
-/// Resident PCM is mono, as the engine mix bus is, so stereo sources are mixed down once while decoding instead of
-/// at every read, and a region holds one sample per frame.
+/// Resident PCM keeps the resource's channels, interleaved, so a region holds `channel_count` samples per frame and
+/// the mixer decides per playback whether a stereo sample plays as stereo or as a point source.
 pub(super) struct AudioSampleLayout {
 	pub(super) sample_rate: u32,
 	pub(super) frame_count: usize,
+	/// 1 or 2.
+	pub(super) channel_count: usize,
 }
 
 impl AudioSampleLayout {
@@ -108,12 +108,20 @@ impl AudioSampleLayout {
 		Ok(Self {
 			sample_rate: metadata.sample_rate,
 			frame_count,
+			channel_count: usize::from(metadata.channel_count),
 		})
+	}
+
+	/// Returns how many samples the region holds: one per channel of every frame.
+	pub(super) fn scalar_count(self) -> Result<usize, String> {
+		self.frame_count
+			.checked_mul(self.channel_count)
+			.ok_or_else(|| "Invalid audio sample layout. The decoded PCM sample count overflowed.".to_string())
 	}
 
 	/// Returns the exact normalized PCM allocation required by this metadata.
 	pub(super) fn decoded_byte_count(self) -> Result<usize, String> {
-		self.frame_count
+		self.scalar_count()?
 			.checked_mul(size_of::<f32>())
 			.ok_or_else(|| "Invalid audio sample layout. The decoded PCM byte count overflowed.".to_string())
 	}
@@ -122,7 +130,7 @@ impl AudioSampleLayout {
 /// Decodes one resource directly into its reserved PCM arena region.
 pub(super) fn decode_into(metadata: Audio, bytes: &[u8], samples: &mut [f32]) -> Result<AudioSampleLayout, String> {
 	let layout = AudioSampleLayout::new(metadata)?;
-	if samples.len() != layout.frame_count {
+	if samples.len() != layout.scalar_count()? {
 		return Err("Invalid audio sample reservation. The reserved PCM region has the wrong scalar count.".to_string());
 	}
 	let bytes_per_sample = match metadata.bit_depth {
@@ -131,11 +139,9 @@ pub(super) fn decode_into(metadata: Audio, bytes: &[u8], samples: &mut [f32]) ->
 		BitDepths::TwentyFour => 3,
 		BitDepths::ThirtyTwo => 4,
 	};
-	let source_channel_count = usize::from(metadata.channel_count);
 	let expected_byte_count = layout
-		.frame_count
-		.checked_mul(source_channel_count)
-		.and_then(|scalar_count| scalar_count.checked_mul(bytes_per_sample))
+		.scalar_count()?
+		.checked_mul(bytes_per_sample)
 		.ok_or_else(|| "Invalid audio sample layout. The PCM byte count overflowed.".to_string())?;
 
 	if bytes.len() != expected_byte_count {
@@ -161,20 +167,11 @@ pub(super) fn decode_into(metadata: Audio, bytes: &[u8], samples: &mut [f32]) ->
 	Ok(layout)
 }
 
-/// Normalizes source PCM into resident samples. A resident region narrower than
-/// its source holds the equal-weight mixdown of each source frame.
+/// Normalizes interleaved source PCM into resident samples, one for one.
 fn decode_frames<const BYTES: usize>(bytes: &[u8], samples: &mut [f32], decode: impl Fn([u8; BYTES]) -> f32) {
 	let source = bytes.as_chunks::<BYTES>().0;
-	if samples.len() == source.len() {
-		for (destination, sample) in samples.iter_mut().zip(source) {
-			*destination = decode(*sample);
-		}
-	} else {
-		let source_channel_count = source.len() / samples.len();
-		let weight = 1.0 / source_channel_count as f32;
-		for (destination, frame) in samples.iter_mut().zip(source.chunks_exact(source_channel_count)) {
-			*destination = frame.iter().map(|sample| decode(*sample)).sum::<f32>() * weight;
-		}
+	for (destination, sample) in samples.iter_mut().zip(source) {
+		*destination = decode(*sample);
 	}
 }
 
@@ -203,7 +200,7 @@ pub(crate) struct AudioSampleLease {
 
 impl AudioSampleLease {
 	pub(super) fn new(id: AudioSampleLeaseId, samples: &[f32], layout: AudioSampleLayout) -> Self {
-		debug_assert_eq!(samples.len(), layout.frame_count);
+		debug_assert_eq!(samples.len(), layout.frame_count * layout.channel_count);
 		Self {
 			id,
 			samples: NonNull::new(samples.as_ptr().cast_mut()).expect("Validated audio samples are not empty."),
@@ -225,21 +222,28 @@ impl AudioSampleLease {
 	/// Wraps test-owned mono PCM in a lease that keeps the allocation alive.
 	#[cfg(test)]
 	pub(crate) fn for_test(sample_rate: u32, samples: Box<[f32]>) -> Self {
-		let mut lease = Self::for_benchmark(sample_rate, &samples);
+		Self::for_test_with_channels(sample_rate, 1, samples)
+	}
+
+	/// Wraps test-owned interleaved PCM of `channel_count` channels in a lease that keeps the allocation alive.
+	#[cfg(test)]
+	pub(crate) fn for_test_with_channels(sample_rate: u32, channel_count: usize, samples: Box<[f32]>) -> Self {
+		let mut lease = Self::for_benchmark(sample_rate, channel_count, &samples);
 		// Moving the box keeps its heap buffer in place, so the lease pointer stays valid.
 		lease.owned_samples = Some(samples);
 		lease
 	}
 
-	/// Borrows fixture-owned mono PCM for the external runtime benchmark.
+	/// Borrows fixture-owned interleaved PCM of `channel_count` channels for the external runtime benchmark.
 	///
 	/// The benchmark state must retain `samples` until this lease is dropped.
-	pub(crate) fn for_benchmark(sample_rate: u32, samples: &[f32]) -> Self {
+	pub(crate) fn for_benchmark(sample_rate: u32, channel_count: usize, samples: &[f32]) -> Self {
 		assert!(sample_rate > 0);
-		assert!(!samples.is_empty());
+		assert!(matches!(channel_count, 1 | 2) && !samples.is_empty() && samples.len().is_multiple_of(channel_count));
 		let layout = AudioSampleLayout {
 			sample_rate,
-			frame_count: samples.len(),
+			frame_count: samples.len() / channel_count,
+			channel_count,
 		};
 		Self::new(
 			AudioSampleLeaseId {
@@ -259,20 +263,34 @@ impl AudioSampleLease {
 		self.layout.frame_count
 	}
 
-	/// Returns the complete immutable mono PCM region retained by this lease, one sample per frame.
-	#[allow(unsafe_code)]
-	pub(crate) fn samples(&self) -> &[f32] {
-		// SAFETY: The pool keeps this region stable until the audio worker returns the
-		// lease ID. Test leases retain the same allocation in `owned_samples`.
-		unsafe { std::slice::from_raw_parts(self.samples.as_ptr(), self.layout.frame_count) }
+	/// Returns how many channels each frame holds, 1 or 2.
+	pub(crate) const fn channel_count(&self) -> usize {
+		self.layout.channel_count
 	}
 
-	/// Returns one frame from the stable arena region.
+	/// Returns the complete immutable PCM region retained by this lease as frames of `C` channels.
+	///
+	/// `C` must be [`Self::channel_count`]; the mixer picks the instantiation once per playback, so reads stay
+	/// branch-free.
 	#[allow(unsafe_code)]
-	pub(crate) fn frame(&self, frame: usize) -> f32 {
-		debug_assert!(frame < self.layout.frame_count);
-		// SAFETY: Callers read frames below the validated frame count, inside the retained allocation.
-		unsafe { *self.samples.as_ptr().add(frame) }
+	pub(crate) fn frames<const C: usize>(&self) -> &[[f32; C]] {
+		assert_eq!(
+			C, self.layout.channel_count,
+			"Audio sample frames were read with the wrong channel count."
+		);
+		// SAFETY: The pool keeps this region of `frame_count * C` samples stable until the audio worker returns the
+		// lease ID, and `[f32; C]` is `C` consecutive samples. Test leases retain the same allocation in
+		// `owned_samples`.
+		unsafe { std::slice::from_raw_parts(self.samples.as_ptr().cast::<[f32; C]>(), self.layout.frame_count) }
+	}
+
+	/// Returns one frame of `C` channels from the stable arena region.
+	#[allow(unsafe_code)]
+	pub(crate) fn frame<const C: usize>(&self, frame: usize) -> [f32; C] {
+		debug_assert!(frame < self.layout.frame_count && C == self.layout.channel_count);
+		// SAFETY: Callers read frames below the validated frame count of a `C`-channel region, inside the retained
+		// allocation.
+		unsafe { *self.samples.as_ptr().cast::<[f32; C]>().add(frame) }
 	}
 }
 
@@ -329,7 +347,7 @@ pub(super) struct AudioSampleSlot {
 pub(super) struct AudioSamplePool {
 	pub(super) storage: Box<[f32]>,
 	pub(super) free_scalars: RangeAllocator,
-	pub(super) slots: [AudioSampleSlot; AUDIO_GRAPH_CAPACITY],
+	pub(super) slots: [AudioSampleSlot; VOICE_CAPACITY],
 	pub(super) byte_budget: usize,
 	pub(super) resident_bytes: usize,
 	pub(super) next_use: u64,
@@ -430,9 +448,12 @@ impl AudioSamplePool {
 		layout: AudioSampleLayout,
 		bytes: &[u8],
 	) -> Result<AudioSampleLease, String> {
+		let scalar_count = layout
+			.scalar_count()
+			.expect("Validated audio sample sample count must fit this platform.");
 		let region = self
 			.free_scalars
-			.take(layout.frame_count, 1)
+			.take(scalar_count, 1)
 			.expect("Audio sample admission reserved one contiguous PCM region.");
 		self.debug_assert_free_list_bounded();
 		let decoded = decode_into(metadata, bytes, &mut self.storage[region.clone()]);
@@ -452,7 +473,7 @@ impl AudioSamplePool {
 	fn debug_assert_free_list_bounded(&self) {
 		debug_assert!(
 			self.free_scalars.free_range_count() <= AUDIO_SAMPLE_FREE_REGION_CAPACITY,
-			"The audio sample free list grew past its preallocated capacity. The most likely cause is that more PCM regions are leased than AUDIO_GRAPH_CAPACITY slots allow."
+			"The audio sample free list grew past its preallocated capacity. The most likely cause is that more PCM regions are leased than VOICE_CAPACITY slots allow."
 		);
 	}
 
@@ -470,7 +491,7 @@ impl AudioSamplePool {
 		assert!(
 			self.slots.iter().any(|slot| slot.entry.is_none())
 				&& region.end <= self.storage.len()
-				&& region.len() == layout.frame_count,
+				&& region.len() == layout.frame_count * layout.channel_count,
 			"Audio sample pool admission requires available entry and byte capacity."
 		);
 		let last_used = self.next_use();

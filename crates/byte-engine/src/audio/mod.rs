@@ -4,8 +4,9 @@
 //! through `crate::application::graphics::GraphicsApplication::setup_default_audio`. Implement
 //! [`generator::Generator`] for procedural or streamed audio and publish it through
 //! `crate::application::graphics::GraphicsApplication::generator_factory`.
-//! Build an [`graph::AudioGraph`] and publish it through the world scope's
-//! audio graph factory when playback starts from a baked PCM resource.
+//! Build an [`graph::AudioGraph`] and publish it on a scene's scope when playback starts from a baked PCM resource,
+//! or spawn a baked one with [`graph::AudioGraphAsset`]. Give it a transform to hear it from a place through the
+//! scene's [`Microphone`], and a channel to set its volume with [`AudioChannel`].
 
 // The graph runtime and the sample loader serve the audio system, which only headed builds have. Headless builds still
 // compile and test them so the same graphs can be authored and posted there, but nothing plays them.
@@ -15,13 +16,22 @@
 // them works everywhere, so servers can run the same gameplay code unheard.
 #[cfg(feature = "headed")]
 pub mod audio_system;
+#[cfg(feature = "headed")]
+pub(crate) mod routing;
+#[cfg(feature = "headed")]
+pub(crate) mod spatial;
 
+pub mod channel;
 pub mod graph;
+pub mod microphone;
 pub(crate) mod sample_loader;
+pub(crate) mod voice;
 
 pub mod generator;
 
 #[cfg(feature = "headed")]
 pub use audio_system::DefaultAudioSystem;
+pub use channel::{AudioChannel, MASTER};
 pub use generator::{Generator, PlaybackSettings, PlaybackState};
+pub use microphone::Microphone;
 pub use sample_loader::{AudioSamplePoolConfig, DEFAULT_AUDIO_SAMPLE_POOL_BYTE_BUDGET};

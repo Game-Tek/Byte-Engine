@@ -128,18 +128,23 @@ impl GraphicsApplication {
 	}
 
 	/// Starts the audio worker, its byte-bounded global sample pool, and the
-	/// standard audio entity listeners.
+	/// router that hands it every scene's playbacks.
 	///
+	/// The output layout comes from the `audio.speakers` parameter: `auto` (the default), `mono`, `stereo`, or `5.1`.
 	/// Next, submit a [`crate::audio::generator::Generator`] through
 	/// [`GraphicsApplication::generator_factory`] to make it available to the audio
-	/// worker, create an [`crate::audio::graph::AudioGraph`] through
-	/// [`crate::audio::graph::AudioGraphFactory`], or spawn a baked one by
-	/// publishing an [`AudioGraphAsset`] on the world.
+	/// worker, or publish an [`crate::audio::graph::AudioGraph`] or an [`crate::audio::graph::AudioGraphAsset`] on a scene, with a
+	/// transform under its handle to hear it through the scene's [`crate::audio::Microphone`].
 	pub fn setup_default_audio(&mut self) {
-		let mut audio_graphs_listener = AudioGraphFactory::from_factory(self.world().factory()).listener();
-		let mut audio_graph_assets_listener = self.world().factory::<AudioGraphAsset>().listener();
+		use resource_management::parameters::Parameters as _;
 
-		let mut deletions_listener = self.world().channel::<DeleteMessage>().listener();
+		let layout = self.parameters().get_parameter("audio.speakers").and_then(speaker_layout);
+		let (mut router, link) = AudioRouter::new(self.world());
+		// Scenes created before audio was set up are heard too; `create_scene` adds the later ones.
+		for scene in &self.scenes[1..] {
+			router.follow(&scene.scope);
+		}
+		self.audio_router = Some(router);
 
 		let (mut sample_loader_client, sample_loader) =
 			AudioSampleLoader::new(self.resource_manager.clone(), AudioSamplePoolConfig::default());
@@ -152,13 +157,7 @@ impl GraphicsApplication {
 			let mut generators_listener = self.generator_factory.listener();
 
 			move |mut receiver| {
-				let mut audio_system = match DefaultAudioSystem::try_new() {
-					Ok(audio_system) => audio_system,
-					Err(error) => {
-						log::warn!("Failed to spawn audio system. No audio will play. Reason: {error}");
-						return;
-					}
-				};
+				let mut audio_system = DefaultAudioSystem::new(layout);
 
 				let _span = debug_span!("Render audio").entered();
 
@@ -171,49 +170,37 @@ impl GraphicsApplication {
 						audio_system.create_generator(message.into_data());
 					}
 
-					while let Some(message) = audio_graphs_listener.read() {
-						let handle = message.handle();
-
-						// A derived creation replaces the old generation before
-						// any completion can be adopted for the same handle.
-						audio_system.remove_audio_graph(handle);
-
-						sample_loader_client.queue(
-							handle,
-							AudioLoadSource::Compiled(message.into_data()),
-							audio_system.audio_graph_count(),
-						);
-					}
-
-					while let Some(message) = audio_graph_assets_listener.read() {
-						let handle = message.handle();
-
-						audio_system.remove_audio_graph(handle);
-
-						sample_loader_client.queue(
-							handle,
-							AudioLoadSource::Asset(message.into_data().id),
-							audio_system.audio_graph_count(),
-						);
-					}
-
-					while let Some(message) = deletions_listener.read() {
-						let handle = message.into_handle();
-
-						sample_loader_client.remove(handle);
-
-						audio_system.remove_audio_graph(handle);
+					// Each command is O(1) on the audio side; the router decided every lookup.
+					while let Ok(Some(command)) = link.commands.try_recv_realtime() {
+						match command {
+							AudioCommand::Play {
+								voice,
+								source,
+								channel,
+								placement,
+							} => {
+								// Starting a voice replaces what its slot played before any completion can be adopted.
+								audio_system.start_voice(voice, channel, placement);
+								sample_loader_client.queue(voice, source);
+							}
+							AudioCommand::Stop(voice) => {
+								sample_loader_client.remove(voice);
+								audio_system.stop_voice(voice);
+							}
+							AudioCommand::Place { voice, placement } => audio_system.place_voice(voice, placement),
+							AudioCommand::ChannelVolume { channel, volume } => audio_system.set_channel_volume(channel, volume),
+						}
 					}
 
 					audio_system.flush_sample_lease_releases(|id| sample_loader_client.return_lease(id));
 
-					sample_loader_client.update(|handle, sample, render_plan| {
-						audio_system.create_audio_graph(handle, sample, render_plan);
+					sample_loader_client.update(|voice, sample, render_plan| {
+						audio_system.create_audio_graph(voice, sample, render_plan);
 					});
+					sample_loader_client.drain_failed(|voice| audio_system.finish_voice(voice));
+					audio_system.flush_finished_voices(|voice| matches!(link.finished.try_send_realtime(voice), Ok(true)));
 
-					if !audio_system.render_available() {
-						break;
-					}
+					audio_system.render_available();
 				}
 
 				log::debug!("Exiting audio thread");
@@ -424,13 +411,12 @@ use crate::{
 	animation::graph::AnimationPool,
 	audio::{
 		audio_system::DefaultAudioSystem,
-		graph::{AudioGraphAsset, AudioGraphFactory},
-		sample_loader::{AudioLoadSource, AudioSampleLoader, AudioSamplePoolConfig},
+		routing::{AudioCommand, AudioRouter},
+		sample_loader::{AudioSampleLoader, AudioSamplePoolConfig},
 	},
 	core::{
-		messaging::listener::Listener as _,
-		messaging::message::DeleteMessage,
 		execution::thread::{Events, Thread},
+		messaging::listener::Listener as _,
 	},
 	input::utils::{
 		register_gamepad_device_class, register_keyboard_device_class, register_mouse_device_class,
@@ -438,3 +424,15 @@ use crate::{
 	},
 	rendering::targets::window::Window,
 };
+
+/// Returns the layout the `audio.speakers` parameter asks for, or `None` to follow the device: for `auto`, and for an
+/// unknown value, which the log reports.
+fn speaker_layout(parameter: &resource_management::parameters::Parameter) -> Option<ahi::audio_hardware_interface::ChannelLayout> {
+	if parameter.value() == "auto" {
+		return None;
+	}
+	parameter
+		.parse()
+		.inspect_err(|error| log::warn!("{error} Audio follows the device's speakers instead. Set `audio.speakers` to `auto`, `mono`, `stereo`, or `5.1`."))
+		.ok()
+}

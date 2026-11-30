@@ -1,11 +1,12 @@
 ---
 title: Audio
-description: Look up the output format, the sample formats Byte Engine accepts, the audio graph functions and files and their limits, playback timing, and the sample pool.
+description: Look up the speaker layouts, channels and volumes, how sounds are placed and heard through a microphone, the sample formats Byte Engine accepts, the audio graph functions and files and their limits, playback timing, and the sample pool.
 icon: Sparkles
 ---
 
 Audio mixes procedural generators and audio graphs into the platform device.
-This page specifies what the device receives, which sample files bake, what an
+This page specifies what the device receives, how channels and microphones
+decide what each playback sounds like, which sample files bake, what an
 audio graph and an `.audiograph` file can express, and the capacities of the
 audio worker and the sample pool. To play a file, follow
 [Play sounds](/docs/use/audio).
@@ -14,30 +15,87 @@ audio worker and the sample pool. To play a file, follow
 
 | Property | Value |
 | --- | --- |
-| Device request | 48 kHz, one channel, 16-bit. The device may answer with a 16-bit or 32-bit float stream, mono or stereo; a stereo stream receives the mono mix on both channels. |
-| Mixing | Every source adds into one 32-bit float mono buffer per device period, then the buffer converts to the stream format. |
-| No device | When the device can't open, the engine logs a warning and plays nothing. Headless builds compile and validate graphs but never play them. |
+| Layouts | Mono, stereo, and 5.1. A 5.1 frame is in WAVE speaker order: front left, front right, front center, LFE, side left, side right. |
+| Choosing a layout | The `audio.speakers` startup parameter: `auto` (the default), `mono`, `stereo`, or `5.1`. Another value is reported in the log and treated as `auto`. |
+| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. ALSA devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers=5.1` to play 5.1 through them. |
+| Device request | 48 kHz, 16-bit, in the chosen layout. The device may answer with a 16-bit or 32-bit float stream and another sample rate; the mix runs at the rate the device opened with. CoreAudio and WASAPI convert any layout to the device's speakers; an ALSA device whose channel range doesn't include the chosen layout plays in its own layout instead. |
+| Mixing | Every playback adds into one 32-bit float buffer of speaker frames per device period, then the buffer converts to the stream format. |
+| LFE | Nothing plays on the LFE channel. |
+| No device | When no device opens, or the device stops accepting audio, the engine logs a warning and plays silently at the device's pace: every playback keeps its timing and ends at its real length. Headless builds compile and validate graphs but never play them. |
 | Underruns | Counted by the device and reported in the log. |
 
 ## Sources
 
 A generator is a procedural source that renders samples on request at the
-output sample rate and reports when it's done. Generators add into the mix and
-end when they report done.
+output sample rate and reports when it's done. Generators add into the mix as
+non-diegetic mono playbacks on the `master` channel, and end when they report
+done.
 
 An audio graph is a baked sample with processing around it. An application
-publishes a graph on the world; the graph compiles on the publishing thread
-and plays once its sample is resident. Deleting the graph's handle stops it.
-Publishing a new graph on an existing handle replaces the old one.
+publishes a graph on a scene's scope, usually the world; the graph compiles on
+the publishing thread and plays once its sample is resident. Deleting the
+graph's handle stops it. Publishing a new graph on an existing handle replaces
+the old one.
 
 An audio graph asset is a baked [audio graph file](#audio-graph-files). An
-application spawns one by publishing its ID on the world; the audio worker
-loads the file and the files it names, chooses a path, and plays it like an
-audio graph. Deleting the handle stops it, and publishing on an existing handle
-replaces it.
+application spawns one by publishing its ID on a scene's scope; the audio
+worker loads the file and the files it names, chooses a path, and plays it like
+an audio graph. Deleting the handle stops it, and publishing on an existing
+handle replaces it.
 
-The audio worker holds at most 64 graphs that are playing or loading, spawned
-assets included; a graph past that limit is dropped and reported in the log.
+At most 64 playbacks are live at once, playing or loading, spawned assets
+included; a spawn past that limit doesn't play and is reported in the log.
+
+## Channels
+
+A channel groups playbacks under one volume, such as `music`, `sfx`, `ui`, or
+`voice`. Channels are named by open strings; the engine defines only `master`.
+
+| Rule | Behavior |
+| --- | --- |
+| Joining | A playback names its channel when it's spawned, with `channel` on the graph or the graph asset. A playback that names none plays on `master`. It keeps its channel until it ends. |
+| Routing | Every channel other than `master` feeds `master`. A playback is heard at its graph's gain times its channel's volume times the `master` volume. |
+| Creation | A channel exists from the first time a playback or a volume names it, at a volume of one. |
+| Volume | Publishing an `AudioChannel` with a name and a volume on the world sets that channel's volume. The latest publication of a name wins. A volume is a finite linear factor of zero or more; another value is rejected on the publishing thread. |
+| Changes | A new volume reaches playbacks at the next device period, ramping linearly across it. |
+| Limit | 32 channels, `master` included. A playback that names a channel past the limit plays on `master`, and the log reports the name. |
+
+## Placement
+
+A playback is either positioned, heard from a place in its scene, or
+non-diegetic, heard the same wherever the scene's microphone is, such as music
+and interface sounds.
+
+| Rule | Behavior |
+| --- | --- |
+| Deciding | At the end of the tick a playback is spawned in, it's positioned when a [transform](/docs/reference/world#transforms) has been published under its handle in that scene, in that tick or earlier, and non-diegetic otherwise. It keeps that decision until it ends. |
+| Following | A positioned playback is heard from its handle's shown transform, which follows every published update. Its orientation is ignored. |
+| Microphone | A scene hears through its newest `Microphone`, usually published under the camera's handle. The microphone's pose is the shown transform under its handle, or the world origin facing +Z when there is none. Deleting its handle removes it. |
+| No microphone | A scene without a microphone renders its positioned playbacks silent; their timelines keep advancing, so they're in place once a microphone is created. Non-diegetic playbacks aren't affected. |
+| Scenes | The world and every scene `create_scene` returns are heard at once, each positioned playback through its own scene's microphone. |
+| Kinds | A binaural microphone is a pair of ears: positioned playbacks are attenuated by distance and panned across the speakers as [spatialization](#spatialization) describes. |
+
+## Spatialization
+
+A positioned playback is a point source. A stereo sample is heard as the
+equal average of its channels.
+
+| Property | Value |
+| --- | --- |
+| Distance | OpenAL 1.1's inverse distance clamped model, with a reference distance of 1 m, a rolloff factor of 1, and no maximum distance: the gain at distance `d` is `1 / (1 + (max(d, 1) - 1))`, so 1 within 1 m, 0.5 at 2 m, and 0.1 at 10 m. |
+| Direction | The source's azimuth in the microphone's horizontal plane, with the microphone's +Z ahead and +X to the right, in the [engine's axes](/docs/reference/conventions#axes). Elevation isn't heard. A source closer than 0.1 mm to the microphone's vertical axis is heard straight ahead. |
+| Mono | Distance only. |
+| Stereo | Equal-power panning on the lateral position `p`, the sine of the azimuth: with `θ = (p + 1) · π / 4`, left is `cos θ` and right is `sin θ`. A source straight ahead or behind plays at about 0.707 on each side. |
+| 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the ITU-R BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |
+| Movement | A new position reaches the playback at the next device period, its gains ramping linearly across it. |
+
+A non-diegetic playback goes to the speakers by its sample's channels:
+
+| Layout | Mono sample | Stereo sample |
+| --- | --- | --- |
+| Mono | The output | The equal average of left and right |
+| Stereo | Both sides at about 0.707, like a positioned source straight ahead | Left to left, right to right |
+| 5.1 | Front center | Left to front left, right to front right |
 
 ## Sample formats
 
@@ -51,10 +109,10 @@ Baking accepts these files as `Audio` resources:
 A file with another channel count, a zero sample rate, no frames, or a payload
 that isn't a whole number of frames fails to bake.
 
-At play time, a stereo sample mixes down to mono as an equal average while it
-decodes, and plays at the device rate with exact rational resampling and linear
-interpolation. A looping sample interpolates across the wrap; a sample played
-once holds its last frame, then finishes.
+At play time, a sample keeps its channels, and plays at the device rate with
+exact rational resampling and linear interpolation. A looping sample
+interpolates across the wrap; a sample played once holds its last frame, then
+finishes.
 
 ## Audio graph functions
 
@@ -70,7 +128,7 @@ a node; a function that takes a graph takes it as its input.
 | `gain` | A finite factor of zero or more | Multiplies the signal. A gain of zero mutes the graph; a gain of one is removed. |
 | `varispeed` | A finite rate in `[0.25, 4.0]` | Changes speed and pitch together. A rate of one is removed. |
 | `pitch_shift` | A finite ratio in `[0.5, 2.0]` | Changes pitch and keeps the duration. A ratio of one is removed. |
-| `custom` | A function of the block time and the sample block | Runs on the audio worker for every block. It must not allocate, block, lock, or perform I/O. |
+| `custom` | A function of the block time, the sample block, and its channel count | Runs on the audio worker for every block. The block holds one run of samples per channel of the sample, one after another. It must not allocate, block, lock, or perform I/O. |
 
 A graph is valid when it has at least one node and at most 64 after the
 removals above, its output and every input belong to the graph, every node
@@ -147,6 +205,7 @@ muted looping graph never finishes on its own.
 | --- | --- |
 | Window | 1,024 samples, Hann |
 | Hop | 128 samples |
+| Channels | Each channel of a stereo sample is shifted on its own, with the same window and hop |
 | Added tail | 1,024 samples, about 21 ms at 48 kHz |
 
 ## Sample pool
@@ -167,8 +226,9 @@ Decoded samples live in one arena sized by a byte budget.
 | --- | --- |
 | Nodes in a graph | 64, after nested graphs expand |
 | Graphs playing or loading | 64 |
-| Decoded sample channels | 1 or 2, mixed to 1 |
-| Master gain | None. Set gain per graph. |
+| Decoded sample channels | 1 or 2 |
+| Channels | 32, `master` included |
+| Output channels | 1, 2, or 6 |
 
 ## Rust API
 
@@ -176,3 +236,5 @@ Decoded samples live in one arena sized by a byte budget.
 - [`audio::graph`](/docs/api/latest/byte_engine/audio/graph)
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
+- [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
+- [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)

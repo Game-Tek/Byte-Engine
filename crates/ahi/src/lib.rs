@@ -4,5 +4,7 @@
 
 pub mod audio_hardware_interface;
 pub mod os;
+pub mod silent;
 
 pub use os::Device;
+pub use silent::Silent;

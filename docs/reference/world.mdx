@@ -79,7 +79,9 @@ entities it follows. Physics takes the transform route, the body, constraint,
 and ray query factories, and the deletion route; the scene graph takes the
 scene factories and deletions; animation takes the animator factory, the
 request and look target routes, and deletions, and posts to the pose and root
-motion routes; rendering reads transforms once, through its shown transforms,
+motion routes; audio takes each scene's audio graph, audio graph asset,
+microphone, and deletion routes, and the world's audio channel route, and
+reads transforms through the shown transforms; rendering reads transforms once, through its shown transforms,
 and its managers and passes take poses and deletions. A headless build keeps
 every route except poses, so servers run the same gameplay code with nothing
 listening.

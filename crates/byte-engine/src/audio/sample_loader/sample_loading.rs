@@ -18,24 +18,27 @@ use resource_management::{
 
 use super::*;
 use crate::{
-	audio::graph::{AudioGraph, CompiledAudioGraph, PreparedAudioGraphRenderPlan},
-	core::{EntityHandle, execution::async_runtime, handle::Handle},
+	audio::{
+		graph::{AudioGraph, CompiledAudioGraph, PreparedAudioGraphRenderPlan},
+		voice::{VOICE_CAPACITY, Voice},
+	},
+	core::{EntityHandle, execution::async_runtime},
 };
 
 #[derive(Debug)]
-/// The `AudioLoadRequest` struct identifies one version of a graph resource
-/// request sent from the audio worker.
+/// The `AudioLoadRequest` struct is one graph the audio worker asks the loader for, named by the voice that plays
+/// it.
 pub(super) struct AudioLoadRequest {
-	pub(super) handle: Handle,
-	pub(super) generation: u64,
+	pub(super) voice: Voice,
 	pub(super) source: AudioLoadSource,
 }
 
 /// The `AudioLoadSource` enum is what the audio worker asks the loader to play: a graph compiled where it was
-/// published, or the ID of a baked graph that the loader selects a path of.
+/// published, boxed so commands that carry it stay small, or the ID of a baked graph that the loader selects a path
+/// of.
 #[derive(Debug)]
 pub(crate) enum AudioLoadSource {
-	Compiled(CompiledAudioGraph),
+	Compiled(Box<CompiledAudioGraph>),
 	Asset(Cow<'static, str>),
 }
 
@@ -43,8 +46,7 @@ pub(crate) enum AudioLoadSource {
 /// borrowed resource backing used during conversion.
 pub(super) enum AudioLoadCompletion {
 	Ready {
-		handle: Handle,
-		generation: u64,
+		voice: Voice,
 		sample: AudioSampleLease,
 		render_plan: PreparedAudioGraphRenderPlan,
 	},
@@ -52,22 +54,20 @@ pub(super) enum AudioLoadCompletion {
 		request: AudioLoadRequest,
 	},
 	Failed {
-		handle: Handle,
-		generation: u64,
+		voice: Voice,
 	},
 }
 
 /// The `PendingAudioGraph` struct retains a render plan and an unsent request
 /// while the real-time channel is busy.
 pub(super) struct PendingAudioGraph {
-	pub(super) handle: Handle,
-	pub(super) generation: u64,
+	pub(super) voice: Voice,
 	request: Option<AudioLoadRequest>,
 	pub(super) waiting_for_capacity: bool,
 	pub(super) submitted_release_epoch: u64,
 }
 
-/// The `AudioSampleLoaderClient` struct bridges world lifecycle messages to
+/// The `AudioSampleLoaderClient` struct bridges the voices the audio worker starts to
 /// the async loader without waiting for Kanal lock or queue capacity.
 pub(crate) struct AudioSampleLoaderClient {
 	commands: kanal::Sender<AudioLoadRequest>,
@@ -75,7 +75,8 @@ pub(crate) struct AudioSampleLoaderClient {
 	releases: Arc<AudioSampleReleaseQueue>,
 	pending_releases: Vec<AudioSampleLeaseId>,
 	pub(super) pending: Vec<PendingAudioGraph>,
-	next_generation: u64,
+	/// Voices whose graph could not load since the last [`Self::drain_failed`], at most one per pending graph.
+	failed: Vec<Voice>,
 	pub(super) lease_release_epoch: u64,
 	commands_closed: bool,
 	completions_closed: bool,
@@ -92,49 +93,34 @@ impl AudioSampleLoaderClient {
 			completions,
 			releases,
 			pending_releases: Vec::with_capacity(AUDIO_SAMPLE_RELEASE_CAPACITY),
-			pending: Vec::with_capacity(AUDIO_GRAPH_CAPACITY),
-			next_generation: 0,
+			pending: Vec::with_capacity(VOICE_CAPACITY),
+			failed: Vec::with_capacity(VOICE_CAPACITY),
 			lease_release_epoch: 0,
 			commands_closed: false,
 			completions_closed: false,
 		}
 	}
 
-	/// Queues one graph without allocating new audio-thread container storage.
-	///
-	/// `active_graph_count` lets this bridge enforce one shared limit across
-	/// graphs that are loading and graphs that are already mixing.
-	pub(crate) fn queue(&mut self, handle: Handle, source: AudioLoadSource, active_graph_count: usize) -> bool {
-		self.remove(handle);
-		if self.pending.len() + active_graph_count >= AUDIO_GRAPH_CAPACITY {
-			log::warn!(
-				"Audio graph was not created. The audio worker already has the maximum of {} active or loading graphs.",
-				AUDIO_GRAPH_CAPACITY
-			);
-			return false;
-		}
-
-		let generation = self.next_generation;
-		self.next_generation = self.next_generation.wrapping_add(1);
-
+	/// Queues the graph of `voice` without allocating new audio-thread container storage.
+	pub(crate) fn queue(&mut self, voice: Voice, source: AudioLoadSource) {
+		self.remove(voice);
+		// The router keeps at most this many voices live, and a voice is pending or playing, never both.
+		assert!(
+			self.pending.len() < VOICE_CAPACITY,
+			"Pending audio graphs stay within the voice capacity the router enforces."
+		);
 		self.pending.push(PendingAudioGraph {
-			handle,
-			generation,
+			voice,
 			waiting_for_capacity: false,
 			submitted_release_epoch: self.lease_release_epoch,
-			request: Some(AudioLoadRequest {
-				handle,
-				generation,
-				source,
-			}),
+			request: Some(AudioLoadRequest { voice, source }),
 		});
-		true
 	}
 
-	/// Removes a pending graph. A completion already in flight is rejected by
-	/// its handle and generation when it arrives.
-	pub(crate) fn remove(&mut self, handle: Handle) {
-		if let Some(index) = self.pending.iter().position(|graph| graph.handle == handle) {
+	/// Removes the pending graph in `voice`'s slot. A completion already in flight is rejected by its voice when it
+	/// arrives.
+	pub(crate) fn remove(&mut self, voice: Voice) {
+		if let Some(index) = self.pending.iter().position(|graph| graph.voice.index == voice.index) {
 			self.pending.swap_remove(index);
 		}
 	}
@@ -180,8 +166,9 @@ impl AudioSampleLoaderClient {
 	}
 
 	/// Submits waiting requests and adopts ready samples at a hardware-period
-	/// boundary. The callback runs only for a still-live request generation.
-	pub(crate) fn update(&mut self, mut create_graph: impl FnMut(Handle, AudioSampleLease, PreparedAudioGraphRenderPlan)) {
+	/// boundary. The callback runs only for a still-pending voice; graphs that could not load wait in
+	/// [`Self::drain_failed`].
+	pub(crate) fn update(&mut self, mut create_graph: impl FnMut(Voice, AudioSampleLease, PreparedAudioGraphRenderPlan)) {
 		self.flush_pending_releases();
 		self.submit_requests();
 
@@ -198,6 +185,11 @@ impl AudioSampleLoaderClient {
 				}
 			}
 		}
+	}
+
+	/// Calls `report` with every voice whose graph could not load since the last call.
+	pub(crate) fn drain_failed(&mut self, report: impl FnMut(Voice)) {
+		self.failed.drain(..).for_each(report);
 	}
 
 	pub(super) fn submit_requests(&mut self) {
@@ -226,19 +218,13 @@ impl AudioSampleLoaderClient {
 	fn process_completion(
 		&mut self,
 		completion: AudioLoadCompletion,
-		create_graph: &mut impl FnMut(Handle, AudioSampleLease, PreparedAudioGraphRenderPlan),
+		create_graph: &mut impl FnMut(Voice, AudioSampleLease, PreparedAudioGraphRenderPlan),
 	) {
-		let (handle, generation) = match &completion {
-			AudioLoadCompletion::Ready { handle, generation, .. } | AudioLoadCompletion::Failed { handle, generation } => {
-				(*handle, *generation)
-			}
-			AudioLoadCompletion::WaitingForCapacity { request } => (request.handle, request.generation),
+		let voice = match &completion {
+			AudioLoadCompletion::Ready { voice, .. } | AudioLoadCompletion::Failed { voice } => *voice,
+			AudioLoadCompletion::WaitingForCapacity { request } => request.voice,
 		};
-		let Some(index) = self
-			.pending
-			.iter()
-			.position(|graph| graph.handle == handle && graph.generation == generation)
-		else {
+		let Some(index) = self.pending.iter().position(|graph| graph.voice == voice) else {
 			if let AudioLoadCompletion::Ready { sample, .. } = completion {
 				self.return_or_defer_lease(sample.into_id());
 			}
@@ -255,10 +241,11 @@ impl AudioSampleLoaderClient {
 			}
 			AudioLoadCompletion::Ready { sample, render_plan, .. } => {
 				self.pending.swap_remove(index);
-				create_graph(handle, sample, render_plan);
+				create_graph(voice, sample, render_plan);
 			}
 			AudioLoadCompletion::Failed { .. } => {
 				self.pending.swap_remove(index);
+				self.failed.push(voice);
 			}
 		}
 	}
@@ -293,8 +280,8 @@ impl AudioSampleLoader {
 		resource_manager: EntityHandle<ResourceManager>,
 		pool_config: AudioSamplePoolConfig,
 	) -> (AudioSampleLoaderClient, Self) {
-		let (commands, command_receiver) = kanal::bounded_async(AUDIO_GRAPH_CAPACITY);
-		let (completion_sender, completions) = kanal::bounded_async(AUDIO_GRAPH_CAPACITY);
+		let (commands, command_receiver) = kanal::bounded_async(VOICE_CAPACITY);
+		let (completion_sender, completions) = kanal::bounded_async(VOICE_CAPACITY);
 		let releases = Arc::new(AudioSampleReleaseQueue::new());
 
 		(
@@ -329,11 +316,7 @@ impl AudioSampleLoader {
 	/// A request that waits for pool capacity comes back already compiled, so
 	/// retrying it doesn't advance the asset's selectors again.
 	async fn complete(&mut self, request: AudioLoadRequest) -> AudioLoadCompletion {
-		let AudioLoadRequest {
-			handle,
-			generation,
-			source,
-		} = request;
+		let AudioLoadRequest { voice, source } = request;
 
 		// Rebaked assets must resolve again so their new payload hash is seen.
 		while let Some(update) = self.resource_updates.read() {
@@ -345,28 +328,26 @@ impl AudioSampleLoader {
 		let graph = match source {
 			AudioLoadSource::Compiled(graph) => graph,
 			AudioLoadSource::Asset(id) => match self.select(&id).await {
-				Ok(graph) => graph,
+				Ok(graph) => Box::new(graph),
 				Err(cause) => {
 					log::error!(
 						"Audio graph '{id}' was not played. {cause} See {}.",
 						crate::online_docs_url("reference/audio#audio-graph-files")
 					);
-					return AudioLoadCompletion::Failed { handle, generation };
+					return AudioLoadCompletion::Failed { voice };
 				}
 			},
 		};
 
 		match self.load(&graph.resource_id).await {
 			Ok(AudioSamplePoolLoad::Ready(sample)) => AudioLoadCompletion::Ready {
-				handle,
-				generation,
+				voice,
+				render_plan: (*graph).into_parts().1.prepare(sample.channel_count()),
 				sample,
-				render_plan: graph.into_parts().1.prepare(),
 			},
 			Ok(AudioSamplePoolLoad::WaitingForCapacity) => AudioLoadCompletion::WaitingForCapacity {
 				request: AudioLoadRequest {
-					handle,
-					generation,
+					voice,
 					source: AudioLoadSource::Compiled(graph),
 				},
 			},
@@ -376,7 +357,7 @@ impl AudioSampleLoader {
 					graph.resource_id,
 					error
 				);
-				AudioLoadCompletion::Failed { handle, generation }
+				AudioLoadCompletion::Failed { voice }
 			}
 		}
 	}

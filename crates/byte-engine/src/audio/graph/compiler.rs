@@ -143,6 +143,7 @@ impl AudioGraph {
 		match &*self.nodes[node_id.0] {
 			AudioNode::Sample { resource_id } => CompiledAudioGraph {
 				resource_id: resource_id.clone(),
+				channel: None,
 				playback_mode: SamplePlaybackMode::Once,
 				playback_rate: PlaybackRate::UNITY,
 				processors: SmallVec::new(),

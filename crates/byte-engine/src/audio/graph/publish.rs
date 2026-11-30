@@ -65,7 +65,9 @@ impl AudioGraphFactory {
 /// any work to the audio worker.
 fn compile_for_factory(graph: &mut AudioGraph) -> (CompiledAudioGraph, SelectorCommits) {
 	graph.optimize();
-	graph
+	let (mut compiled, selector_commits) = graph
 		.compile_selection()
-		.unwrap_or_else(|error| panic!("Audio graph was not created. The authored graph is invalid: {error}"))
+		.unwrap_or_else(|error| panic!("Audio graph was not created. The authored graph is invalid: {error}"));
+	compiled.channel = graph.channel.clone();
+	(compiled, selector_commits)
 }

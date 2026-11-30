@@ -1,6 +1,6 @@
 ---
 title: Play sounds
-description: Describe a sound and its variations in an .audiograph file, then play and stop it from your application.
+description: Describe a sound and its variations in an .audiograph file, play it in the world or as music and interface sounds, set channel volumes, and stop it from your application.
 icon: Sparkles
 ---
 
@@ -65,7 +65,57 @@ app.world().channel::<DeleteMessage>().send(DeleteMessage::new(step));
 To process samples with your own code, build the graph in Rust with the functions in `audio::graph::fns` and add a
 `custom` function, which a file can't hold.
 
+## Play a sound in the world
+
+A sound with a transform under its handle is heard from that place. Give the scene a microphone, usually on the
+camera, so sounds pan across the speakers and fade with distance as the view moves:
+
+```rust
+let camera: Handle = app.world().create(Camera::new()).with(Microphone::binaural()).handle();
+```
+
+Then publish the sound with a transform, in the same tick:
+
+```rust
+app.world()
+	.create(AudioGraphAsset::new("sfx/impact.audiograph"))
+	.with(Transform::from_position(hit_point));
+```
+
+To move a looping sound, such as an engine, publish new transforms under its handle. A scene without a microphone
+keeps its positioned sounds silent until it has one. The [audio reference](/docs/reference/audio#spatialization) lists
+how distance and direction set each speaker's gain.
+
+## Play music and interface sounds
+
+A sound published without a transform is non-diegetic: it plays the same wherever the microphone is. A stereo music
+file keeps its left and right sides, and a mono interface click plays in the center:
+
+```rust
+let music: Handle = app.world().create(AudioGraphAsset::new("music/theme.audiograph").channel("music")).handle();
+```
+
+## Put sounds on channels
+
+A channel groups sounds under one volume, such as `music`, `sfx`, `ui`, or `voice`. Name a channel when you publish a
+sound, with `channel` on an `AudioGraphAsset` or on an `AudioGraph` built in Rust; a sound without one plays on
+`master`. Set a channel's volume by publishing an `AudioChannel`, such as from a settings menu:
+
+```rust
+app.world().create(AudioChannel::new("music").volume(0.4));
+app.world().create(AudioChannel::new(audio::MASTER).volume(0.8));
+```
+
+Volumes are linear factors: `0` mutes and `1` plays as authored. `master` scales every channel.
+
+## Choose the speakers
+
+Audio follows the device's speakers: mono, stereo, or 5.1. To force one, pass `--audio.speakers=stereo` or set
+`audio.speakers` in `config.json` to `mono`, `stereo`, or `5.1`.
+
 ## Rust API
 
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
+- [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
+- [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)

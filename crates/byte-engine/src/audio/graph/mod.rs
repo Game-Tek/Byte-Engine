@@ -6,7 +6,7 @@
 //! resources cross to the audio thread. To play a baked file instead, publish
 //! an [`AudioGraphAsset`] that names it.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use smallbox::{SmallBox, smallbox, space::S4};
 use smallvec::SmallVec;
@@ -37,7 +37,7 @@ pub(crate) type AudioProcessors = SmallVec<[AudioProcessor; INLINE_AUDIO_NODE_CA
 pub(crate) type RuntimeAudioProcessors = SmallVec<[SmallBox<dyn RuntimeAudioProcessor + Send, S4>; INLINE_AUDIO_NODE_CAPACITY]>;
 pub(super) type SelectorInputs = SmallVec<[AudioNodeId; INLINE_SELECTOR_INPUT_CAPACITY]>;
 pub(super) type SelectorCommits = SmallVec<[SelectorCommit; MAX_AUDIO_GRAPH_NODES]>;
-pub(super) type RuntimeCustomFunction = Box<dyn FnMut(AudioGraphTime, &mut [f32]) + Send>;
+pub(super) type RuntimeCustomFunction = Box<dyn FnMut(AudioGraphTime, &mut [f32], usize) + Send>;
 
 pub use asset::AudioGraphAsset;
 pub use authoring::AudioGraph;
@@ -378,7 +378,7 @@ mod tests {
 	fn each_custom_function_playback_gets_independent_closure_state() {
 		let graph = custom(sample("audio/music.ogg"), {
 			let mut invocation = 0.0;
-			move |_time, samples: &mut [f32]| {
+			move |_time, samples: &mut [f32], _channels| {
 				invocation += 1.0;
 				samples.fill(invocation);
 			}
@@ -389,14 +389,14 @@ mod tests {
 		let (_, first_plan) = graph.compile().expect("valid graph").into_parts();
 		let (_, second_plan) = graph.compile().expect("valid graph").into_parts();
 		let mut context = AudioProcessContext::new();
-		let mut first = first_plan.prepare();
-		let mut second = second_plan.prepare();
+		let mut first = first_plan.prepare(1);
+		let mut second = second_plan.prepare(1);
 		let mut first_samples = [0.0; 2];
 		let mut second_samples = [0.0; 2];
 
-		first.processors[0].process(&mut context, AudioGraphTime::new(0, 48_000), &mut first_samples);
-		first.processors[0].process(&mut context, AudioGraphTime::new(2, 48_000), &mut first_samples);
-		second.processors[0].process(&mut context, AudioGraphTime::new(0, 48_000), &mut second_samples);
+		first.processors[0].process(&mut context, AudioGraphTime::new(0, 48_000), &mut first_samples, 1);
+		first.processors[0].process(&mut context, AudioGraphTime::new(2, 48_000), &mut first_samples, 1);
+		second.processors[0].process(&mut context, AudioGraphTime::new(0, 48_000), &mut second_samples, 1);
 
 		assert_eq!(first_samples, [2.0; 2]);
 		assert_eq!(second_samples, [1.0; 2]);
@@ -404,17 +404,17 @@ mod tests {
 
 	#[test]
 	fn custom_function_receives_sample_accurate_block_time() {
-		let graph = custom(sample("audio/music.ogg"), |time, samples: &mut [f32]| {
+		let graph = custom(sample("audio/music.ogg"), |time, samples: &mut [f32], _channels| {
 			for (offset, sample) in samples.iter_mut().enumerate() {
 				*sample = time.seconds_at(offset) as f32;
 			}
 		});
 		let (_, render_plan) = graph.compile().expect("valid graph").into_parts();
 		let mut context = AudioProcessContext::new();
-		let mut prepared = render_plan.prepare();
+		let mut prepared = render_plan.prepare(1);
 		let mut samples = [0.0; 3];
 
-		prepared.processors[0].process(&mut context, AudioGraphTime::new(2, 4), &mut samples);
+		prepared.processors[0].process(&mut context, AudioGraphTime::new(2, 4), &mut samples, 1);
 
 		assert_eq!(samples, [0.5, 0.75, 1.0]);
 	}

@@ -12,15 +12,30 @@ use super::*;
 /// loads the file and the graphs it nests, chooses a path, and plays it. Every spawn of one ID shares that graph's
 /// selectors, so a round robin advances across all of them. Stop a spawn by sending a
 /// [`crate::core::messaging::message::DeleteMessage`] for its handle. To build a graph in code instead, use [`fns`].
+///
+/// Publish it with a [`crate::simulation::space::transform::Transform`] under the same handle to hear it from that place
+/// through the scene's [`crate::audio::Microphone`]; without one it plays non-diegetic, such as music.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioGraphAsset {
 	pub(crate) id: Cow<'static, str>,
+	/// The channel the spawn joins, or `None` for `master`.
+	pub(crate) channel: Option<Cow<'static, str>>,
 }
 
 impl AudioGraphAsset {
 	/// Names the baked `.audiograph` file to play, by its path under the assets directory.
 	pub fn new(id: impl Into<Cow<'static, str>>) -> Self {
-		Self { id: id.into() }
+		Self {
+			id: id.into(),
+			channel: None,
+		}
+	}
+
+	/// Makes the spawn join the channel `name`, such as `"sfx"` or `"music"`, whose volume
+	/// [`crate::audio::AudioChannel`] sets.
+	pub fn channel(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+		self.channel = Some(name.into());
+		self
 	}
 }
 
@@ -35,7 +50,11 @@ impl AudioGraph {
 		let mut nodes = SmallVec::new();
 		let mut chain = SmallVec::<[&str; 8]>::new();
 		let output = expand_into(id, &baked, &mut chain, &mut nodes)?;
-		Ok(Self { nodes, output })
+		Ok(Self {
+			nodes,
+			output,
+			channel: None,
+		})
 	}
 
 	/// Compiles the current selection and advances the selectors on its path, for one spawn of an asset.

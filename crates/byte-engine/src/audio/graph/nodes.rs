@@ -60,7 +60,7 @@ pub(crate) struct CustomAudioFunction(Box<dyn CustomFunctionPrototype>);
 impl CustomAudioFunction {
 	pub(crate) fn new<F>(function: F) -> Self
 	where
-		F: FnMut(AudioGraphTime, &mut [f32]) + Clone + Send + Sync + 'static,
+		F: FnMut(AudioGraphTime, &mut [f32], usize) + Clone + Send + Sync + 'static,
 	{
 		Self(Box::new(IdentifiedFunction {
 			// A fresh standard-library hash key gives each authored function a
@@ -103,7 +103,7 @@ struct IdentifiedFunction<F> {
 
 impl<F> CustomFunctionPrototype for IdentifiedFunction<F>
 where
-	F: FnMut(AudioGraphTime, &mut [f32]) + Clone + Send + Sync + 'static,
+	F: FnMut(AudioGraphTime, &mut [f32], usize) + Clone + Send + Sync + 'static,
 {
 	fn id(&self) -> u64 {
 		self.id

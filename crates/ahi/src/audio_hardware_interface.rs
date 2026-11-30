@@ -6,6 +6,10 @@ pub type Stereo16Bit<'a> = &'a [(i16, i16)];
 pub type MonoFloat32<'a> = &'a [f32];
 /// A borrowed stereo audio buffer with 32-bit floating-point samples.
 pub type StereoFloat32<'a> = &'a [(f32, f32)];
+/// A borrowed 5.1 audio buffer with signed 16-bit samples, each frame in [`ChannelLayout::FivePointOne`] order.
+pub type FivePointOne16Bit<'a> = &'a [[i16; 6]];
+/// A borrowed 5.1 audio buffer with 32-bit floating-point samples, each frame in [`ChannelLayout::FivePointOne`] order.
+pub type FivePointOneFloat32<'a> = &'a [[f32; 6]];
 
 /// A mutably borrowed mono audio buffer with signed 16-bit samples.
 pub type Mono16BitMut<'a> = &'a mut [i16];
@@ -15,6 +19,10 @@ pub type Stereo16BitMut<'a> = &'a mut [(i16, i16)];
 pub type MonoFloat32Mut<'a> = &'a mut [f32];
 /// A mutably borrowed stereo audio buffer with 32-bit floating-point samples.
 pub type StereoFloat32Mut<'a> = &'a mut [(f32, f32)];
+/// A mutably borrowed 5.1 audio buffer with signed 16-bit samples, each frame in [`ChannelLayout::FivePointOne`] order.
+pub type FivePointOne16BitMut<'a> = &'a mut [[i16; 6]];
+/// A mutably borrowed 5.1 audio buffer with 32-bit floating-point samples, each frame in [`ChannelLayout::FivePointOne`] order.
+pub type FivePointOneFloat32Mut<'a> = &'a mut [[f32; 6]];
 
 /// An audio buffer in a format supported by the active backend.
 pub enum Streams<'a> {
@@ -26,6 +34,10 @@ pub enum Streams<'a> {
 	MonoFloat32(MonoFloat32Mut<'a>),
 	/// Stereo audio with 32-bit floating-point samples.
 	StereoFloat32(StereoFloat32Mut<'a>),
+	/// 5.1 audio with signed 16-bit samples.
+	FivePointOne16Bit(FivePointOne16BitMut<'a>),
+	/// 5.1 audio with 32-bit floating-point samples.
+	FivePointOneFloat32(FivePointOneFloat32Mut<'a>),
 }
 
 impl Streams<'_> {
@@ -36,17 +48,71 @@ impl Streams<'_> {
 			Self::Stereo16Bit(buf) => buf.fill((0, 0)),
 			Self::MonoFloat32(buf) => buf.fill(0.0),
 			Self::StereoFloat32(buf) => buf.fill((0.0, 0.0)),
+			Self::FivePointOne16Bit(buf) => buf.fill([0; 6]),
+			Self::FivePointOneFloat32(buf) => buf.fill([0.0; 6]),
 		}
 	}
 
+	/// Returns how many frames the buffer holds; a frame carries one sample per channel.
 	pub fn frames(&self) -> usize {
 		match self {
 			Self::Mono16Bit(buf) => buf.len(),
 			Self::Stereo16Bit(buf) => buf.len(),
 			Self::MonoFloat32(buf) => buf.len(),
 			Self::StereoFloat32(buf) => buf.len(),
+			Self::FivePointOne16Bit(buf) => buf.len(),
+			Self::FivePointOneFloat32(buf) => buf.len(),
 		}
 	}
+}
+
+impl<'a> Streams<'a> {
+	/// Views interleaved `samples` as the stream of `layout`. Backends call it once per period on the buffer the
+	/// platform hands out, so the stream variant is chosen once and the writer never branches per sample.
+	pub fn interleaved<S: Sample>(samples: &'a mut [S], layout: ChannelLayout) -> Self {
+		S::stream(samples, layout)
+	}
+}
+
+/// The `Sample` trait names the sample types a stream carries, so a backend builds its period's [`Streams`] from
+/// interleaved samples with [`Streams::interleaved`].
+pub trait Sample: Copy + sealed::Sealed {
+	/// Views interleaved `samples` as the stream of `layout`.
+	fn stream(samples: &mut [Self], layout: ChannelLayout) -> Streams<'_>;
+}
+
+mod sealed {
+	pub trait Sealed {}
+	impl Sealed for i16 {}
+	impl Sealed for f32 {}
+}
+
+impl Sample for i16 {
+	fn stream(samples: &mut [Self], layout: ChannelLayout) -> Streams<'_> {
+		match layout {
+			ChannelLayout::Mono => Streams::Mono16Bit(samples),
+			ChannelLayout::Stereo => Streams::Stereo16Bit(pairs(samples)),
+			ChannelLayout::FivePointOne => Streams::FivePointOne16Bit(samples.as_chunks_mut().0),
+		}
+	}
+}
+
+impl Sample for f32 {
+	fn stream(samples: &mut [Self], layout: ChannelLayout) -> Streams<'_> {
+		match layout {
+			ChannelLayout::Mono => Streams::MonoFloat32(samples),
+			ChannelLayout::Stereo => Streams::StereoFloat32(pairs(samples)),
+			ChannelLayout::FivePointOne => Streams::FivePointOneFloat32(samples.as_chunks_mut().0),
+		}
+	}
+}
+
+/// Views interleaved samples as left and right pairs; a trailing half frame is left out.
+fn pairs<S: Copy>(samples: &mut [S]) -> &mut [(S, S)] {
+	assert!(size_of::<(S, S)>() == 2 * size_of::<S>() && align_of::<(S, S)>() == align_of::<S>());
+	// SAFETY: A pair of one sample type has no padding and the sample's alignment, as the assertion checks, and lays
+	// its fields out in order, which the stereo stream types rely on. Every bit pattern is a valid sample.
+	unsafe { std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast::<(S, S)>(), samples.len() / 2) }
 }
 
 /// An error that prevents audio playback.
@@ -95,6 +161,13 @@ pub trait AudioHardwareInterface {
 
 	fn get_period_size(&self) -> usize;
 
+	/// Returns the sample rate the device opened with, which may differ from the requested one.
+	fn get_sample_rate(&self) -> u32;
+
+	/// Returns the speaker layout the device opened with: the requested one, or the device's own when none was
+	/// requested.
+	fn get_layout(&self) -> ChannelLayout;
+
 	/// Returns the number of hardware callback cycles that encountered at least one buffer underrun.
 	///
 	/// Backends that cannot provide this metric should return `0`.
@@ -115,29 +188,96 @@ pub trait AudioHardwareInterface {
 	fn play(&mut self, wpf: impl WritePlayFunction) -> Result<usize, AudioPlayError>;
 }
 
+/// The `ChannelLayout` enum names the speaker layouts a stream can carry, so the engine mixes for the speakers the
+/// device drives.
+///
+/// Every frame lists its channels in WAVE order: front left, front right, front center, low frequency, side left,
+/// side right, truncated to the layout's channel count. Backends map that order to the platform's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChannelLayout {
+	/// One channel.
+	Mono,
+	/// Front left and front right.
+	Stereo,
+	/// Front left, front right, front center, low frequency, side left, and side right.
+	FivePointOne,
+}
+
+impl ChannelLayout {
+	/// Returns how many channels a frame of this layout holds.
+	pub const fn channel_count(self) -> usize {
+		match self {
+			Self::Mono => 1,
+			Self::Stereo => 2,
+			Self::FivePointOne => 6,
+		}
+	}
+
+	/// Returns the layout's name, the value the engine's `audio.speakers` setting takes for it.
+	pub const fn name(self) -> &'static str {
+		match self {
+			Self::Mono => "mono",
+			Self::Stereo => "stereo",
+			Self::FivePointOne => "5.1",
+		}
+	}
+
+	/// Chooses the layout to play on a device that drives `channel_count` speakers: mono for one, stereo for two to
+	/// five, and 5.1 for six or more, which the platform maps onto its larger layouts.
+	pub const fn for_device_channels(channel_count: u32) -> Self {
+		match channel_count {
+			0 | 1 => Self::Mono,
+			2..=5 => Self::Stereo,
+			_ => Self::FivePointOne,
+		}
+	}
+}
+
+impl std::fmt::Display for ChannelLayout {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(self.name())
+	}
+}
+
+impl std::str::FromStr for ChannelLayout {
+	type Err = String;
+
+	/// Parses a layout [`ChannelLayout::name`].
+	fn from_str(name: &str) -> Result<Self, Self::Err> {
+		[Self::Mono, Self::Stereo, Self::FivePointOne]
+			.into_iter()
+			.find(|layout| layout.name() == name)
+			.ok_or_else(|| {
+				format!(
+					"Speaker layout was not set. The most likely cause is that `{name}` is none of `mono`, `stereo`, or `5.1`."
+				)
+			})
+	}
+}
+
 /// The `HardwareParameters` struct configures the format requested from an audio device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HardwareParameters {
 	/// The sample rate of the audio hardware, in Hz.
 	pub(crate) sample_rate: u32,
-	/// The number of channels in the audio hardware.
-	pub(crate) channels: u32,
+	/// The speaker layout to open, or `None` for the device's own.
+	pub(crate) layout: Option<ChannelLayout>,
 	/// The bit depth of the audio hardware.
 	pub(crate) bit_depth: u32,
 }
 
 impl HardwareParameters {
-	/// Creates parameters for 48 kHz, stereo, 16-bit playback.
+	/// Creates parameters for 48 kHz, 16-bit playback in the device's own speaker layout.
 	///
 	/// # Defaults
 	///
 	/// - Sample rate: 48,000 Hz
-	/// - Channels: 2
+	/// - Layout: the device's, chosen by [`ChannelLayout::for_device_channels`]
 	/// - Bit depth: 16
 	pub fn new() -> Self {
 		HardwareParameters {
 			sample_rate: 48000,
-			channels: 2,
+			layout: None,
 			bit_depth: 16,
 		}
 	}
@@ -147,8 +287,9 @@ impl HardwareParameters {
 		self
 	}
 
-	pub fn channels(mut self, channels: u32) -> Self {
-		self.channels = channels;
+	/// Requests `layout` instead of the device's own; the platform converts it for the device's speakers.
+	pub fn layout(mut self, layout: ChannelLayout) -> Self {
+		self.layout = Some(layout);
 		self
 	}
 
@@ -160,10 +301,59 @@ impl HardwareParameters {
 	pub fn get_sample_rate(&self) -> u32 {
 		self.sample_rate
 	}
+
+	/// Returns the requested speaker layout, or `None` for the device's own.
+	pub fn get_layout(&self) -> Option<ChannelLayout> {
+		self.layout
+	}
 }
 
 impl Default for HardwareParameters {
 	fn default() -> Self {
 		Self::new()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{ChannelLayout, Streams};
+
+	#[test]
+	fn interleaved_samples_become_the_frames_of_their_layout() {
+		let mut samples = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0];
+		assert!(matches!(Streams::interleaved(&mut samples, ChannelLayout::Mono), Streams::MonoFloat32(frames) if frames.len() == 6));
+		assert!(
+			matches!(Streams::interleaved(&mut samples, ChannelLayout::Stereo), Streams::StereoFloat32(frames) if frames[1] == (2.0, 3.0))
+		);
+		let mut samples = [0i16; 12];
+		assert_eq!(Streams::interleaved(&mut samples, ChannelLayout::FivePointOne).frames(), 2);
+	}
+
+	#[test]
+	fn layout_names_parse_back_to_their_layout() {
+		for layout in [ChannelLayout::Mono, ChannelLayout::Stereo, ChannelLayout::FivePointOne] {
+			assert_eq!(layout.name().parse::<ChannelLayout>(), Ok(layout));
+		}
+		assert!("7.1".parse::<ChannelLayout>().is_err());
+	}
+
+	#[test]
+	fn device_channel_counts_choose_the_largest_layout_they_can_play() {
+		let chosen = [0, 1, 2, 3, 4, 5, 6, 8, 16].map(ChannelLayout::for_device_channels);
+
+		assert_eq!(
+			chosen,
+			[
+				ChannelLayout::Mono,
+				ChannelLayout::Mono,
+				ChannelLayout::Stereo,
+				ChannelLayout::Stereo,
+				ChannelLayout::Stereo,
+				ChannelLayout::Stereo,
+				ChannelLayout::FivePointOne,
+				ChannelLayout::FivePointOne,
+				ChannelLayout::FivePointOne,
+			]
+		);
 	}
 }

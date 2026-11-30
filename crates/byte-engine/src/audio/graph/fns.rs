@@ -18,6 +18,7 @@ pub fn sample(resource_id: impl Into<String>) -> AudioGraph {
 	AudioGraph {
 		nodes,
 		output: AudioNodeId(0),
+		channel: None,
 	}
 }
 
@@ -163,8 +164,11 @@ pub fn pitch_shift(mut input: AudioGraph, ratio: f32) -> AudioGraph {
 
 /// Processes each rendered audio block with a user-provided closure.
 ///
-/// The closure receives the block's [`AudioGraphTime`] and the graph's mutable
-/// mono sample block in place. Use [`AudioGraphTime::seconds_at`] for
+/// The closure receives the block's [`AudioGraphTime`], the graph's mutable
+/// sample block in place, and the sample's channel count. The block holds one
+/// run of samples per channel, one after another, each the same length, so a
+/// mono sample's block is its run and a stereo sample's block is the left run
+/// followed by the right run. Use [`AudioGraphTime::seconds_at`] for
 /// non-periodic timing. For a periodic waveform, retain its phase in the
 /// closure, calculate [`AudioGraphTime::periodic_phase_step`] once per block,
 /// and advance each sample with [`AudioGraphTime::advance_periodic_phase`].
@@ -185,7 +189,7 @@ pub fn pitch_shift(mut input: AudioGraph, ratio: f32) -> AudioGraph {
 /// Panics if the input graph already contains 64 nodes.
 pub fn custom<F>(mut input: AudioGraph, function: F) -> AudioGraph
 where
-	F: FnMut(AudioGraphTime, &mut [f32]) + Clone + Send + Sync + 'static,
+	F: FnMut(AudioGraphTime, &mut [f32], usize) + Clone + Send + Sync + 'static,
 {
 	let output = input.output;
 	input.push(AudioNode::Custom(output, CustomAudioFunction::new(function)));

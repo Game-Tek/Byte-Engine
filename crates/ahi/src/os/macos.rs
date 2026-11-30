@@ -7,16 +7,17 @@ use objc2_audio_toolbox::{
 	AURenderCallbackStruct, AudioComponent, AudioComponentDescription, AudioComponentFindNext, AudioComponentInstanceDispose,
 	AudioComponentInstanceNew, AudioOutputUnitStart, AudioOutputUnitStop, AudioUnit, AudioUnitGetProperty, AudioUnitInitialize,
 	AudioUnitRenderActionFlags, AudioUnitSetProperty, AudioUnitUninitialize, kAudioOutputUnitProperty_EnableIO,
-	kAudioUnitManufacturer_Apple, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitProperty_SetRenderCallback,
-	kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, kAudioUnitScope_Output, kAudioUnitSubType_DefaultOutput,
-	kAudioUnitSubType_HALOutput, kAudioUnitType_Output,
+	kAudioUnitManufacturer_Apple, kAudioUnitProperty_AudioChannelLayout, kAudioUnitProperty_MaximumFramesPerSlice,
+	kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, kAudioUnitScope_Output,
+	kAudioUnitSubType_DefaultOutput, kAudioUnitSubType_HALOutput, kAudioUnitType_Output,
 };
 use objc2_core_audio_types::{
-	AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatLinearPCM, kLinearPCMFormatFlagIsFloat,
-	kLinearPCMFormatFlagIsPacked, kLinearPCMFormatFlagIsSignedInteger,
+	AudioBufferList, AudioChannelBitmap, AudioChannelDescription, AudioChannelFlags, AudioChannelLayout,
+	AudioStreamBasicDescription, AudioTimeStamp, kAudioChannelLayoutTag_MPEG_5_1_A, kAudioFormatLinearPCM,
+	kLinearPCMFormatFlagIsFloat, kLinearPCMFormatFlagIsPacked, kLinearPCMFormatFlagIsSignedInteger,
 };
 
-use crate::audio_hardware_interface::{AudioPlayError, HardwareParameters, Streams, WritePlayFunction};
+use crate::audio_hardware_interface::{AudioPlayError, ChannelLayout, HardwareParameters, Streams, WritePlayFunction};
 
 const DEFAULT_PERIOD_SIZE: usize = 1024;
 const RING_PERIOD_COUNT: usize = 4;
@@ -30,6 +31,7 @@ const IO_DISABLED: u32 = 0;
 pub struct Device {
 	audio_unit: AudioUnit,
 	parameters: HardwareParameters,
+	layout: ChannelLayout,
 	period_size: usize,
 	bytes_per_frame: usize,
 	/// Whether the audio unit is running; it starts with the first period that holds frames.
@@ -42,10 +44,6 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 	where
 		Self: Sized,
 	{
-		if !matches!(params.channels, 1 | 2) {
-			return Err("Unsupported number of channels. The most likely cause is that this backend only supports mono and stereo streams.".into());
-		}
-
 		let (bytes_per_sample, format_flags) = match params.bit_depth {
 			16 => (2usize, kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked),
 			32 => (4usize, kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked),
@@ -54,49 +52,36 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 			}
 		};
 
-		let period_size = DEFAULT_PERIOD_SIZE;
-		let bytes_per_frame = bytes_per_sample * params.channels as usize;
-		let bytes_per_period = period_size
-			.checked_mul(bytes_per_frame)
-			.ok_or_else(|| "Failed to calculate period buffer size. The most likely cause is integer overflow when deriving bytes per period.".to_string())?;
-		let ring_capacity = bytes_per_period
-			.checked_mul(RING_PERIOD_COUNT)
-			.ok_or_else(|| "Failed to calculate ring buffer size. The most likely cause is integer overflow when deriving total ring capacity.".to_string())?;
-
-		let callback_state = Box::new(CallbackState {
-			ring: SpscByteRing::new(ring_capacity)?,
-			underrun_count: AtomicUsize::new(0),
-			max_quantum_frames: AtomicUsize::new(0),
-		});
-		let callback_state_ptr = (&*callback_state as *const CallbackState).cast_mut().cast::<c_void>();
-
 		let (component, subtype) = find_output_component()?;
 		let audio_unit = create_audio_unit_instance(component)?;
-		if let Err(error) = configure_audio_unit(
-			audio_unit,
-			subtype,
-			params,
-			period_size,
-			bytes_per_frame,
-			format_flags,
-			callback_state_ptr,
-		) {
-			dispose_audio_unit(audio_unit);
-			return Err(error);
+		match open_audio_unit(audio_unit, subtype, params, bytes_per_sample, format_flags) {
+			Ok((layout, callback_state, bytes_per_frame)) => Ok(Device {
+				audio_unit,
+				parameters: params,
+				layout,
+				period_size: DEFAULT_PERIOD_SIZE,
+				bytes_per_frame,
+				started: false,
+				callback_state,
+			}),
+			Err(error) => {
+				dispose_audio_unit(audio_unit);
+				Err(error)
+			}
 		}
-
-		Ok(Device {
-			audio_unit,
-			parameters: params,
-			period_size,
-			bytes_per_frame,
-			started: false,
-			callback_state,
-		})
 	}
 
 	fn get_period_size(&self) -> usize {
 		self.period_size
+	}
+
+	fn get_sample_rate(&self) -> u32 {
+		// The stream format is validated to match the request exactly, so the device runs at the requested rate.
+		self.parameters.sample_rate
+	}
+
+	fn get_layout(&self) -> ChannelLayout {
+		self.layout
 	}
 
 	fn get_underrun_count(&self) -> usize {
@@ -119,6 +104,7 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 		let queued_bytes = ring.capacity - ring.available_write();
 		let max_bytes = (self.period_size * bytes_per_frame).min(self.target_queue_bytes().saturating_sub(queued_bytes));
 		let params = self.parameters;
+		let layout = self.layout;
 
 		let bytes_written = ring.with_write_chunk(max_bytes, |chunk| {
 			let available_frames = chunk.len() / bytes_per_frame;
@@ -126,35 +112,13 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 				return 0;
 			}
 
-			match (params.bit_depth, params.channels) {
-				(16, 1) => {
-					// SAFETY: The chunk is aligned for Core Audio samples, and the frame count stays within its byte length.
-					let buffer = unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<i16>(), available_frames) };
-					wpf(Streams::Mono16Bit(buffer));
-					available_frames * size_of::<i16>()
-				}
-				(16, 2) => {
-					// SAFETY: The chunk is aligned for stereo samples, and the frame count stays within its byte length.
-					let buffer =
-						unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<(i16, i16)>(), available_frames) };
-					wpf(Streams::Stereo16Bit(buffer));
-					available_frames * size_of::<(i16, i16)>()
-				}
-				(32, 1) => {
-					// SAFETY: The chunk is aligned for Core Audio samples, and the frame count stays within its byte length.
-					let buffer = unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<f32>(), available_frames) };
-					wpf(Streams::MonoFloat32(buffer));
-					available_frames * size_of::<f32>()
-				}
-				(32, 2) => {
-					// SAFETY: The chunk is aligned for stereo samples, and the frame count stays within its byte length.
-					let buffer =
-						unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<(f32, f32)>(), available_frames) };
-					wpf(Streams::StereoFloat32(buffer));
-					available_frames * size_of::<(f32, f32)>()
-				}
-				_ => 0,
+			let samples = available_frames * layout.channel_count();
+			match params.bit_depth {
+				16 => wpf(Streams::interleaved(samples_of::<i16>(chunk, samples), layout)),
+				32 => wpf(Streams::interleaved(samples_of::<f32>(chunk, samples), layout)),
+				_ => return 0,
 			}
+			available_frames * bytes_per_frame
 		});
 
 		let frames = bytes_written / self.bytes_per_frame;
@@ -191,6 +155,67 @@ impl Device {
 	}
 }
 
+/// Views the first `count` samples of a ring chunk as samples of `S`.
+///
+/// The ring hands out whole frames aligned for Core Audio samples, so the check holds for both sample types; it runs
+/// once per period.
+fn samples_of<S: Copy>(chunk: &mut [u8], count: usize) -> &mut [S] {
+	assert!(count * size_of::<S>() <= chunk.len() && chunk.as_ptr().cast::<S>().is_aligned());
+	// SAFETY: The assertion keeps the samples within the chunk and aligned, and every bit pattern is a valid sample.
+	unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<S>(), count) }
+}
+
+/// Configures a new audio unit for `params` and returns the layout it plays, its callback state, and its frame size.
+///
+/// The layout is the requested one, or the one the device's own channel count chooses, read from the unit's hardware
+/// side before the client format is set.
+fn open_audio_unit(
+	audio_unit: AudioUnit,
+	subtype: u32,
+	params: HardwareParameters,
+	bytes_per_sample: usize,
+	format_flags: u32,
+) -> Result<(ChannelLayout, Box<CallbackState>, usize), String> {
+	configure_output_io(audio_unit, subtype)?;
+	let layout = match params.layout {
+		Some(layout) => layout,
+		None => {
+			let device_format = get_audio_unit_stream_format(audio_unit, kAudioUnitScope_Output, 0)?;
+			ChannelLayout::for_device_channels(device_format.mChannelsPerFrame)
+		}
+	};
+
+	let period_size = DEFAULT_PERIOD_SIZE;
+	let bytes_per_frame = bytes_per_sample * layout.channel_count();
+	let bytes_per_period = period_size.checked_mul(bytes_per_frame).ok_or_else(|| {
+		"Failed to calculate period buffer size. The most likely cause is integer overflow when deriving bytes per period."
+			.to_string()
+	})?;
+	let ring_capacity = bytes_per_period.checked_mul(RING_PERIOD_COUNT).ok_or_else(|| {
+		"Failed to calculate ring buffer size. The most likely cause is integer overflow when deriving total ring capacity."
+			.to_string()
+	})?;
+
+	let callback_state = Box::new(CallbackState {
+		ring: SpscByteRing::new(ring_capacity)?,
+		underrun_count: AtomicUsize::new(0),
+		max_quantum_frames: AtomicUsize::new(0),
+	});
+	// The box keeps the state at one heap address for as long as the device owns it, so the callback may hold it.
+	let callback_state_ptr = (&*callback_state as *const CallbackState).cast_mut().cast::<c_void>();
+
+	configure_audio_unit(
+		audio_unit,
+		params,
+		layout,
+		period_size,
+		bytes_per_frame,
+		format_flags,
+		callback_state_ptr,
+	)?;
+	Ok((layout, callback_state, bytes_per_frame))
+}
+
 // Creates and validates the Core Audio instance returned for a component.
 fn create_audio_unit_instance(component: AudioComponent) -> Result<AudioUnit, String> {
 	let mut audio_unit: AudioUnit = std::ptr::null_mut();
@@ -210,15 +235,15 @@ fn create_audio_unit_instance(component: AudioComponent) -> Result<AudioUnit, St
 // Applies every property required before the output unit can start rendering.
 fn configure_audio_unit(
 	audio_unit: AudioUnit,
-	subtype: u32,
 	params: HardwareParameters,
+	layout: ChannelLayout,
 	period_size: usize,
 	bytes_per_frame: usize,
 	format_flags: u32,
 	callback_state_ptr: *mut c_void,
 ) -> Result<(), String> {
-	configure_output_io(audio_unit, subtype)?;
-	configure_stream_format(audio_unit, params, bytes_per_frame, format_flags)?;
+	configure_stream_format(audio_unit, params, layout, bytes_per_frame, format_flags)?;
+	configure_channel_layout(audio_unit, layout)?;
 	configure_maximum_frames(audio_unit, period_size)?;
 	configure_render_callback(audio_unit, callback_state_ptr)?;
 
@@ -265,6 +290,7 @@ fn configure_output_io(audio_unit: AudioUnit, subtype: u32) -> Result<(), String
 fn configure_stream_format(
 	audio_unit: AudioUnit,
 	params: HardwareParameters,
+	layout: ChannelLayout,
 	bytes_per_frame: usize,
 	format_flags: u32,
 ) -> Result<(), String> {
@@ -275,7 +301,7 @@ fn configure_stream_format(
 		mBytesPerPacket: bytes_per_frame as u32,
 		mFramesPerPacket: 1,
 		mBytesPerFrame: bytes_per_frame as u32,
-		mChannelsPerFrame: params.channels,
+		mChannelsPerFrame: layout.channel_count() as u32,
 		mBitsPerChannel: params.bit_depth,
 		mReserved: 0,
 	};
@@ -290,6 +316,35 @@ fn configure_stream_format(
 	)?;
 	let actual = get_audio_unit_stream_format(audio_unit, kAudioUnitScope_Input, 0)?;
 	validate_stream_format(&requested, &actual)
+}
+
+/// Tells Core Audio which speaker each channel of a 5.1 stream feeds, so it routes or downmixes them for the device.
+///
+/// Mono and stereo streams need no layout: Core Audio maps their channels to the device's first speakers.
+fn configure_channel_layout(audio_unit: AudioUnit, layout: ChannelLayout) -> Result<(), String> {
+	if layout != ChannelLayout::FivePointOne {
+		return Ok(());
+	}
+	// MPEG 5.1 A is L R C LFE Ls Rs, the WAVE order every stream frame uses.
+	let channel_layout = AudioChannelLayout {
+		mChannelLayoutTag: kAudioChannelLayoutTag_MPEG_5_1_A,
+		mChannelBitmap: AudioChannelBitmap(0),
+		mNumberChannelDescriptions: 0,
+		mChannelDescriptions: [AudioChannelDescription {
+			mChannelLabel: 0,
+			mChannelFlags: AudioChannelFlags(0),
+			mCoordinates: [0.0; 3],
+		}],
+	};
+	set_audio_unit_property(
+		audio_unit,
+		kAudioUnitProperty_AudioChannelLayout,
+		kAudioUnitScope_Input,
+		0,
+		&channel_layout,
+		"Failed to set the 5.1 channel layout",
+		"The most likely cause is that the selected output unit can't map a 5.1 stream to the device's speakers.",
+	)
 }
 
 // Limits callback slices to the period size reserved by the ring buffer.

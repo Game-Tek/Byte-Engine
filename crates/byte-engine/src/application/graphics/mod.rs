@@ -47,6 +47,7 @@
 /// - `render.pipeline-cache.path`: Keeps compiled pipelines in this file, so later runs create their pipelines without compiling shaders. The file is read at startup, and the pipelines compiled since are appended to it when the application closes; a run that compiles none does not touch it. Use one file per GPU when applications that run on different GPUs at the same time would otherwise share it. Data from another GPU or driver version is ignored. Relative paths are relative to `cache.path`. The default is `pipelines.cache` in `cache.path`.
 /// - `render.pipeline-cache.enabled`: Keeps the pipeline cache in `render.pipeline-cache.path`. Set it to `false` to leave pipeline caching to the GPU driver. The default is `true`.
 /// - `cache.path`: Selects the directory the application writes caches it can rebuild to, such as the pipeline cache. Relative overrides use the current working directory. The default is `cache` in the application directory in debug builds, and the user's cache directory for the application otherwise.
+/// - `audio.speakers`: Selects the speaker layout audio plays in: `auto`, `mono`, `stereo`, or `5.1`. `auto` follows the device's channel count, and the platform converts any other layout for the device's speakers. It is read once, by `setup_default_audio`. See the [audio reference](/docs/reference/audio#output). The default is `auto`.
 /// - `messages.capacity`: Sets the bytes of message storage shared by every typed route, in whole chunks of [`crate::core::messaging::message_bus::CHUNK_BYTES`]. A publisher waits when every chunk is held by unread messages. The default is `67108864`, which is 64 MiB.
 /// - `render.pass.<name>`: Selects `enabled` or `bypassed` for the named render pass.
 /// - `render.debug.view.<pass>.<view>`: Shows (`true`) or hides (`false`) one debug view of the named render pass or scene pipeline manager, such as `render.debug.view.motion-blur.velocity`. Shown views tile over the presented image, each in one of `render.debug.targets` slots; a view is refused when every slot is taken. `GET /debug-views` on the inspector lists the views. The default is hidden.
@@ -186,6 +187,8 @@ pub struct GraphicsApplication {
 	system_preferences: ghi::platform::window::Preferences,
 
 	generator_factory: Factory<std::boxed::Box<dyn Generator>>,
+	/// Routes every scene's playbacks to the audio worker once per tick, when `setup_default_audio` started one.
+	audio_router: Option<crate::audio::routing::AudioRouter>,
 
 	/// Every scene's scope and the routes the renderer takes its cameras, sun, and fog from, by [`SceneId`]. The
 	/// world comes first: entities are created on its scope, and systems that follow them, such as physics, are
@@ -579,6 +582,7 @@ impl GraphicsApplication {
 			input_layers: Vec::new(),
 
 			generator_factory: services.generator_factory,
+			audio_router: None,
 
 			scenes: vec![services.world],
 			shown_transforms: services.shown_transforms,
@@ -1276,6 +1280,11 @@ impl GraphicsApplication {
 		self.rendering_active = changed || !self.render_on_demand || self.unattended.is_some();
 		let frame = (self.rendering_active || self.renderer.presents_this_frame())
 			.then(|| self.render_frame(screenshot_requests, time));
+		// After the tick's transforms are adopted and the frame placed them, so new playbacks see their transforms
+		// and positioned ones are heard where they're shown.
+		if let Some(router) = &mut self.audio_router {
+			router.step(&self.shown_transforms);
+		}
 		// Rendering may acquire more than the tick's start did, such as a hidden window a screenshot captures.
 		let presented = frame.is_some_and(|frame| self.renderer.frame_acquired(frame));
 
@@ -1484,6 +1493,9 @@ impl GraphicsApplication {
 			"The renderer and the application number scenes alike."
 		);
 		self.shown_transforms.follow(&scope);
+		if let Some(router) = &mut self.audio_router {
+			router.follow(&scope);
+		}
 		self.scenes.push(SceneRoutes::new(scope));
 		id
 	}

@@ -4,47 +4,40 @@ use windows::Win32::{
 	Foundation::RPC_E_CHANGED_MODE,
 	Media::{
 		Audio::{
-			AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-			WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE as WAVEFORMATEXTENSIBLE_t, eConsole, eRender,
+			AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+			IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+			WAVEFORMATEXTENSIBLE as WAVEFORMATEXTENSIBLE_t, eConsole, eRender,
 		},
 		KernelStreaming::{
-			KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_ALL, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE,
+			KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_FRONT_CENTER, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_LOW_FREQUENCY,
+			SPEAKER_SIDE_LEFT, SPEAKER_SIDE_RIGHT, WAVE_FORMAT_EXTENSIBLE,
 		},
-		Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT},
+		Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
 	},
 	System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
 };
 
-use crate::audio_hardware_interface::{AudioPlayError, HardwareParameters, Streams, WritePlayFunction};
+use crate::{
+	Silent,
+	audio_hardware_interface::{
+		AudioHardwareInterface, AudioPlayError, ChannelLayout, HardwareParameters, Streams, WritePlayFunction,
+	},
+};
 
-/// Keeps the optional WASAPI closest-match allocation alive while the audio client is initialized.
-struct ClosestFormat(*mut WAVEFORMATEX);
+/// Keeps a format WASAPI allocated, such as the mix format, alive while it's read.
+struct TaskFormat(*mut WAVEFORMATEX);
 
-impl ClosestFormat {
-	fn new() -> Self {
-		Self(std::ptr::null_mut())
-	}
-
-	fn output_pointer(&mut self) -> *mut *mut WAVEFORMATEX {
-		std::ptr::from_mut(&mut self.0)
-	}
-
-	fn get(&self) -> Option<&WAVEFORMATEX> {
-		if self.0.is_null() {
-			None
-		} else {
-			// SAFETY: WASAPI returned this non-null pointer through IsFormatSupported and keeps it valid until CoTaskMemFree.
-			Some(unsafe { &*self.0 })
-		}
+impl TaskFormat {
+	fn get(&self) -> &WAVEFORMATEX {
+		// SAFETY: WASAPI returned this non-null pointer and keeps it valid until CoTaskMemFree.
+		unsafe { &*self.0 }
 	}
 }
 
-impl Drop for ClosestFormat {
+impl Drop for TaskFormat {
 	fn drop(&mut self) {
-		if !self.0.is_null() {
-			// SAFETY: IsFormatSupported allocated this pointer with the COM task allocator, and this wrapper owns it.
-			unsafe { CoTaskMemFree(Some(self.0 as _)) };
-		}
+		// SAFETY: WASAPI allocated this pointer with the COM task allocator, and this wrapper owns it.
+		unsafe { CoTaskMemFree(Some(self.0 as _)) };
 	}
 }
 
@@ -72,16 +65,29 @@ fn create_default_device() -> Result<IMMDevice, String> {
 	})
 }
 
-/// Builds the extensible format WASAPI uses to negotiate the requested hardware parameters: integer PCM for 16-bit
-/// samples and IEEE float for 32-bit ones, the sample types [`Stream::play`] writes.
-fn requested_format(params: HardwareParameters) -> WAVEFORMATEXTENSIBLE_t {
+/// Returns the speaker mask of `layout`, the speakers WAVE order lists its channels for.
+///
+/// 5.1 uses side speakers, as Windows' own 5.1 speaker configuration does.
+fn channel_mask(layout: ChannelLayout) -> u32 {
+	match layout {
+		ChannelLayout::Mono => SPEAKER_FRONT_CENTER,
+		ChannelLayout::Stereo => SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+		ChannelLayout::FivePointOne => {
+			SPEAKER_FRONT_LEFT
+				| SPEAKER_FRONT_RIGHT
+				| SPEAKER_FRONT_CENTER
+				| SPEAKER_LOW_FREQUENCY
+				| SPEAKER_SIDE_LEFT
+				| SPEAKER_SIDE_RIGHT
+		}
+	}
+}
+
+/// Builds the extensible format the stream is opened with: integer PCM for 16-bit samples and IEEE float for 32-bit
+/// ones, the sample types [`Stream::play`] writes, in `layout`.
+fn requested_format(params: HardwareParameters, layout: ChannelLayout) -> WAVEFORMATEXTENSIBLE_t {
 	let bits_per_sample = params.bit_depth;
-	let channels = params.channels;
-	let channel_mask = match channels {
-		1 => SPEAKER_FRONT_LEFT,
-		2 => SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
-		_ => SPEAKER_ALL,
-	};
+	let channels = layout.channel_count() as u32;
 
 	WAVEFORMATEXTENSIBLE_t {
 		Format: WAVEFORMATEX {
@@ -96,7 +102,7 @@ fn requested_format(params: HardwareParameters) -> WAVEFORMATEXTENSIBLE_t {
 		Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
 			wValidBitsPerSample: bits_per_sample as _,
 		},
-		dwChannelMask: channel_mask,
+		dwChannelMask: channel_mask(layout),
 		SubFormat: if bits_per_sample == 32 {
 			KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
 		} else {
@@ -105,111 +111,65 @@ fn requested_format(params: HardwareParameters) -> WAVEFORMATEXTENSIBLE_t {
 	}
 }
 
-/// Returns the parameters of `format` when [`Stream::play`] can write it: 16-bit integer or 32-bit float samples, in
-/// one or two channels. Returns `None` for any other format, such as a closest match WASAPI suggests in 24-bit integer
-/// samples or six channels.
-fn playable_parameters(format: &WAVEFORMATEX) -> Option<HardwareParameters> {
-	let tag = u32::from(format.wFormatTag);
-	let float = if tag == WAVE_FORMAT_EXTENSIBLE {
-		// SAFETY: A format tagged `WAVE_FORMAT_EXTENSIBLE` is the head of a `WAVEFORMATEXTENSIBLE`, which WASAPI and
-		// `requested_format` allocate in full.
-		let extensible = unsafe { &*std::ptr::from_ref(format).cast::<WAVEFORMATEXTENSIBLE_t>() };
-		let sub_format = extensible.SubFormat;
-		if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-			true
-		} else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
-			false
-		} else {
-			return None;
-		}
-	} else if tag == WAVE_FORMAT_IEEE_FLOAT {
-		true
-	} else if tag == WAVE_FORMAT_PCM {
-		false
-	} else {
-		return None;
-	};
-	let bits = format.wBitsPerSample;
-	let channels = format.nChannels;
-	let writable = matches!((float, bits), (false, 16) | (true, 32)) && matches!(channels, 1 | 2);
-	writable.then(|| HardwareParameters {
-		sample_rate: format.nSamplesPerSec,
-		channels: u32::from(channels),
-		bit_depth: u32::from(bits),
-	})
-}
-
-/// Negotiates a supported stream format and initializes the endpoint's audio client.
-fn create_audio_client(
-	device: &IMMDevice,
-	requested_parameters: HardwareParameters,
-) -> Result<(IAudioClient, HardwareParameters), String> {
+/// Opens the endpoint's audio client for `requested` and returns it with the layout it plays.
+///
+/// The layout is the requested one, or the one the mix format's channel count chooses. The stream asks WASAPI to
+/// convert its channels and rate to the mix format, so any layout and rate opens on any shared-mode device.
+fn create_audio_client(device: &IMMDevice, requested: HardwareParameters) -> Result<(IAudioClient, ChannelLayout), String> {
+	if !matches!(requested.bit_depth, 16 | 32) {
+		return Err(
+			"Unsupported bit depth. The most likely cause is that this backend only writes 16-bit PCM and 32-bit float output."
+				.into(),
+		);
+	}
 	// SAFETY: The endpoint is a live COM interface, and Windows infers the requested IAudioClient interface from this type.
 	let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|_| {
 		"Failed to activate audio client. The audio endpoint could not provide an IAudioClient interface.".to_string()
 	})?;
-	let requested_format = requested_format(requested_parameters);
-	let mut closest_format = ClosestFormat::new();
-
-	// SAFETY: Both pointers are valid for the call, and ClosestFormat owns any COM allocation returned through the output pointer.
-	let support = unsafe {
-		client.IsFormatSupported(
-			AUDCLNT_SHAREMODE_SHARED,
-			std::ptr::from_ref(&requested_format.Format),
-			Some(closest_format.output_pointer()),
-		)
+	let layout = match requested.layout {
+		Some(layout) => layout,
+		None => {
+			// SAFETY: The client is live, and `TaskFormat` frees the returned allocation.
+			let mix_format = TaskFormat(unsafe { client.GetMixFormat() }.map_err(|_| {
+				"Failed to read the audio mix format. The audio endpoint went away while it opened.".to_string()
+			})?);
+			ChannelLayout::for_device_channels(u32::from(mix_format.get().nChannels))
+		}
 	};
-	if support.is_err() {
-		let closest = closest_format.get().map_or_else(String::new, |format| {
-			let channels = format.nChannels;
-			let samples_per_second = format.nSamplesPerSec;
-			let bits_per_sample = format.wBitsPerSample;
+	let format = requested_format(requested, layout);
+	let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+	// SAFETY: The format is a live, fully initialized extensible format for the duration of the call.
+	unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, std::ptr::from_ref(&format.Format), None) }.map_err(
+		|error| {
 			format!(
-				" Closest match: {} channels, {} samples per second, and {} bits per sample.",
-				channels, samples_per_second, bits_per_sample
+				"Failed to initialize audio client ({error}). The most likely cause is that the device rejected a {} channel stream at {} Hz, which shared mode converts on Windows 10 and later.",
+				layout.channel_count(),
+				requested.sample_rate
 			)
-		});
-		return Err(format!(
-			"Unsupported audio format. The target audio device does not support the requested parameters.{closest}"
-		));
-	}
-
-	let selected_format = closest_format.get().unwrap_or(&requested_format.Format);
-	let parameters = playable_parameters(selected_format).ok_or_else(|| {
-		let channels = selected_format.nChannels;
-		let samples_per_second = selected_format.nSamplesPerSec;
-		let bits_per_sample = selected_format.wBitsPerSample;
-		format!(
-			"Unsupported audio format. The audio device offers {channels} channels at {samples_per_second} samples per second and {bits_per_sample} bits per sample, which the Windows backend can't write. Request 1 or 2 channels of 16-bit integer or 32-bit float samples, which shared-mode devices accept."
-		)
-	})?;
-	// SAFETY: The selected format is either the live requested value or WASAPI's live closest-match allocation.
-	unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, std::ptr::from_ref(selected_format), None) }.map_err(
-		|_| "Failed to initialize audio client. The device rejected the requested stream format or parameters.".to_string(),
+		},
 	)?;
 
-	Ok((client, parameters))
+	Ok((client, layout))
 }
 
 /// How long a device that lost its endpoint waits between attempts to open the default endpoint again.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
-
-/// How long a device without an endpoint sleeps when asked to wait for playback space, instead of spinning.
-const SILENT_WAIT: Duration = Duration::from_millis(10);
 
 /// The `Stream` struct is a started WASAPI render stream on one endpoint.
 struct Stream {
 	_device: IMMDevice,
 	client: IAudioClient,
 	render_client: IAudioRenderClient,
-	parameters: HardwareParameters,
+	/// The bit depth the stream was opened with.
+	bit_depth: u32,
+	layout: ChannelLayout,
 }
 
 impl Stream {
-	/// Opens the default render endpoint and starts a shared-mode stream as close to `requested` as it supports.
+	/// Opens the default render endpoint and starts a shared-mode stream in `requested`'s format.
 	fn open(requested: HardwareParameters) -> Result<Self, String> {
 		let device = create_default_device()?;
-		let (client, parameters) = create_audio_client(&device, requested)?;
+		let (client, layout) = create_audio_client(&device, requested)?;
 
 		// SAFETY: The initialized audio client exposes services for the negotiated render stream.
 		let render_client: IAudioRenderClient = unsafe { client.GetService() }.map_err(|_| {
@@ -225,7 +185,8 @@ impl Stream {
 			_device: device,
 			client,
 			render_client,
-			parameters,
+			bit_depth: requested.bit_depth,
+			layout,
 		})
 	}
 
@@ -247,33 +208,12 @@ impl Stream {
 			return Ok(0);
 		}
 
-		match self.parameters.bit_depth {
-			16 => match self.parameters.channels {
-				1 => {
-					// SAFETY: The negotiated format stores one i16 sample in each frame.
-					unsafe { self.write_render_buffer::<i16>(available_space, |buffer| wpf(Streams::Mono16Bit(buffer))) }?;
-				}
-				2 => {
-					// SAFETY: The negotiated format stores two i16 samples in each frame.
-					unsafe {
-						self.write_render_buffer::<(i16, i16)>(available_space, |buffer| wpf(Streams::Stereo16Bit(buffer)))?;
-					}
-				}
-				_ => return Err(StreamError::Format),
-			},
-			32 => match self.parameters.channels {
-				1 => {
-					// SAFETY: The negotiated format stores one f32 sample in each frame.
-					unsafe { self.write_render_buffer::<f32>(available_space, |buffer| wpf(Streams::MonoFloat32(buffer))) }?;
-				}
-				2 => {
-					// SAFETY: The negotiated format stores two f32 samples in each frame.
-					unsafe {
-						self.write_render_buffer::<(f32, f32)>(available_space, |buffer| wpf(Streams::StereoFloat32(buffer)))?;
-					}
-				}
-				_ => return Err(StreamError::Format),
-			},
+		let samples = available_space as usize * self.layout.channel_count();
+		match self.bit_depth {
+			// SAFETY: A 16-bit stream holds i16 samples.
+			16 => unsafe { self.write_render_buffer::<i16>(available_space, samples, |buffer| wpf(Streams::interleaved(buffer, self.layout))) }?,
+			// SAFETY: A 32-bit stream holds f32 samples.
+			32 => unsafe { self.write_render_buffer::<f32>(available_space, samples, |buffer| wpf(Streams::interleaved(buffer, self.layout))) }?,
 			_ => return Err(StreamError::Format),
 		}
 
@@ -283,16 +223,21 @@ impl Stream {
 		Ok(available_space)
 	}
 
-	/// Gives the writer the current hardware buffer interpreted as the negotiated sample-frame type.
+	/// Gives the writer the current hardware buffer of `frame_count` frames as its `samples` interleaved samples.
 	///
 	/// # Safety
 	///
-	/// `T` must match the sample-frame layout selected by `self.parameters`.
-	unsafe fn write_render_buffer<T>(&self, frame_count: u32, writer: impl FnOnce(&mut [T])) -> windows::core::Result<()> {
-		// SAFETY: The caller guarantees the frame type matches the negotiated stream, and no render buffer is currently borrowed.
-		let buffer = unsafe { self.render_client.GetBuffer(frame_count) }?.cast::<T>();
-		// SAFETY: WASAPI returned a writable buffer containing frame_count values of the negotiated frame type.
-		let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, frame_count as usize) };
+	/// `S` must be the sample type of the stream's bit depth.
+	unsafe fn write_render_buffer<S>(
+		&self,
+		frame_count: u32,
+		samples: usize,
+		writer: impl FnOnce(&mut [S]),
+	) -> windows::core::Result<()> {
+		// SAFETY: The caller guarantees the sample type matches the negotiated stream, and no render buffer is currently borrowed.
+		let buffer = unsafe { self.render_client.GetBuffer(frame_count) }?.cast::<S>();
+		// SAFETY: WASAPI returned a writable buffer of `frame_count` frames, which hold `samples` samples of the stream's type.
+		let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, samples) };
 		writer(buffer);
 		Ok(())
 	}
@@ -311,7 +256,7 @@ enum StreamError {
 	/// A WASAPI call failed, most often because the endpoint went away, such as an unplugged headset or a monitor that
 	/// carried the audio going to sleep.
 	Lost(windows::core::Error),
-	/// The endpoint negotiated a channel count or bit depth this backend can't write.
+	/// The stream was opened with a bit depth this backend can't write.
 	Format,
 }
 
@@ -323,20 +268,25 @@ impl From<windows::core::Error> for StreamError {
 
 /// The `Device` struct plays through the default render endpoint and outlives it.
 ///
-/// When there is no endpoint, at creation or because it went away, the device plays silence and opens the default endpoint again, at most once every
+/// When there is no endpoint, at creation or because it went away, the device plays through a [`Silent`] output at
+/// the same pace, so sounds still end on time, and opens the default endpoint again, at most once every
 /// [`REOPEN_INTERVAL`], so audio returns when a device does.
 pub struct Device {
 	/// The running stream, or `None` while no endpoint is available.
 	stream: Option<Stream>,
-	/// The format the device asked for, which a reopened stream asks for again.
+	/// Takes the periods while there is no stream, with the stream's period, rate, and layout.
+	silent: Silent,
+	/// The format the device asked for, which a reopened stream asks for again. Its layout is the one the first stream
+	/// opened with, so a reopened stream keeps the layout callers sized their mix buffers by.
 	requested: HardwareParameters,
+	layout: ChannelLayout,
 	/// The frames one period holds, fixed when the device opened, since callers size their mix buffers by it.
 	period_size: u32,
 	/// When the device last tried to open an endpoint after losing one.
 	last_reopen: Instant,
 }
 
-impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
+impl AudioHardwareInterface for Device {
 	fn new(params: HardwareParameters) -> Result<Self, String> {
 		let opened = Stream::open(params).and_then(|stream| {
 			let period_size = stream.buffer_size().map_err(|error| {
@@ -344,17 +294,22 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 			})?;
 			Ok((stream, period_size))
 		});
-		// Without an endpoint the device starts silent, with WASAPI's usual shared-mode period of 10 ms.
-		let (stream, period_size) = match opened {
-			Ok((stream, period_size)) => (Some(stream), period_size),
+		let (stream, period_size, layout) = match opened {
+			Ok((stream, period_size)) => {
+				let layout = stream.layout;
+				(Some(stream), period_size, layout)
+			}
 			Err(error) => {
 				log::warn!("Audio playback starts silently. {error} Audio starts when a default audio device is available.");
-				(None, (params.get_sample_rate() / 100).max(1))
+				let silent = Silent::new(params)?;
+				(None, silent.get_period_size() as u32, silent.get_layout())
 			}
 		};
 		Ok(Device {
 			stream,
-			requested: params,
+			silent: Silent::with_period(params.get_sample_rate(), layout, period_size as usize),
+			requested: params.layout(layout),
+			layout,
 			period_size,
 			last_reopen: Instant::now(),
 		})
@@ -364,9 +319,18 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 		self.period_size as usize
 	}
 
+	fn get_sample_rate(&self) -> u32 {
+		// The stream converts from the requested rate to the mix format's, so the mix runs at the requested rate.
+		self.requested.get_sample_rate()
+	}
+
+	fn get_layout(&self) -> ChannelLayout {
+		self.layout
+	}
+
 	fn wait_for_playback_space(&self) {
 		if self.stream.is_none() {
-			std::thread::sleep(SILENT_WAIT);
+			self.silent.wait_for_playback_space();
 		} else {
 			std::thread::yield_now();
 		}
@@ -381,7 +345,7 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 			}
 		}
 		let Some(current) = self.stream.as_ref() else {
-			return Ok(0);
+			return self.silent.play(wpf);
 		};
 		match current.play(self.period_size, wpf) {
 			Ok(frames) => Ok(frames as usize),
@@ -402,49 +366,33 @@ impl crate::audio_hardware_interface::AudioHardwareInterface for Device {
 mod tests {
 	use super::*;
 
-	fn parameters(sample_rate: u32, channels: u32, bit_depth: u32) -> HardwareParameters {
-		HardwareParameters {
-			sample_rate,
-			channels,
-			bit_depth,
-		}
-	}
-
-	/// Builds an extensible format with `sub_format`, as a WASAPI closest match arrives.
-	fn extensible(channels: u16, bits: u16, sub_format: windows::core::GUID) -> WAVEFORMATEXTENSIBLE_t {
-		let mut format = requested_format(parameters(48_000, u32::from(channels), u32::from(bits)));
-		format.SubFormat = sub_format;
-		format
+	fn parameters(bit_depth: u32) -> HardwareParameters {
+		HardwareParameters::new().bit_depth(bit_depth)
 	}
 
 	#[test]
 	fn requested_32_bit_streams_are_float_and_16_bit_streams_are_integer() {
-		let float = requested_format(parameters(48_000, 2, 32));
-		let integer = requested_format(parameters(48_000, 2, 16));
+		let float = requested_format(parameters(32), ChannelLayout::Stereo);
+		let integer = requested_format(parameters(16), ChannelLayout::Stereo);
 		let (float_sub_format, integer_sub_format) = (float.SubFormat, integer.SubFormat);
 		assert_eq!(float_sub_format, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
 		assert_eq!(integer_sub_format, KSDATAFORMAT_SUBTYPE_PCM);
 	}
 
 	#[test]
-	fn writable_formats_report_their_parameters() {
-		let float = extensible(2, 32, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
-		let integer = extensible(1, 16, KSDATAFORMAT_SUBTYPE_PCM);
-		let played = playable_parameters(&float.Format).expect("Stereo 32-bit float is writable");
-		assert_eq!((played.sample_rate, played.channels, played.bit_depth), (48_000, 2, 32));
-		assert!(playable_parameters(&integer.Format).is_some());
-	}
-
-	#[test]
-	fn closest_matches_the_backend_cannot_write_are_rejected() {
-		// 32-bit integer samples would be written as floats, and the rest have no writer.
-		for format in [
-			extensible(2, 32, KSDATAFORMAT_SUBTYPE_PCM),
-			extensible(2, 16, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
-			extensible(2, 24, KSDATAFORMAT_SUBTYPE_PCM),
-			extensible(6, 32, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
-		] {
-			assert!(playable_parameters(&format.Format).is_none());
+	fn requested_formats_name_the_speakers_of_their_layout() {
+		let cases = [
+			(ChannelLayout::Mono, 1, 0x4),
+			(ChannelLayout::Stereo, 2, 0x3),
+			// KSAUDIO_SPEAKER_5POINT1_SURROUND.
+			(ChannelLayout::FivePointOne, 6, 0x60F),
+		];
+		for (layout, channels, mask) in cases {
+			let format = requested_format(parameters(32), layout);
+			let (format_channels, block_align, format_mask) =
+				(format.Format.nChannels, format.Format.nBlockAlign, format.dwChannelMask);
+			assert_eq!((format_channels, format_mask), (channels, mask));
+			assert_eq!(block_align, channels * 4);
 		}
 	}
 }

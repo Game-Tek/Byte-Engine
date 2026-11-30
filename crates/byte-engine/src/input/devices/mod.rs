@@ -7,3 +7,6 @@ pub(crate) mod gamepad;
 pub(super) mod seat;
 pub(super) mod collector;
 pub(super) mod sink;
+// Only the headed application sends outputs to devices.
+#[cfg(feature = "headed")]
+pub(crate) mod outputs;

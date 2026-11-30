@@ -326,7 +326,32 @@ sink's replacements, so merge them before you save.
 ## Rumble a controller and set its light
 
 Send a `SetDeviceOutput` message to give a controller feedback, such as a
-rumble when the player takes a hit or a light color that shows their team.
+rumble on each shot or a light color that shows the player's team.
+
+### Rumble on an action
+
+For feedback that answers an action, such as firing a gun, send a short pulse
+to the player's seat. The seat comes with the action's event, and every
+connected controller in it rumbles, so you don't look up devices or track
+which controllers are connected:
+
+```rust
+let outputs = app.messages().channel::<SetDeviceOutput>();
+
+// `event` is the ActionEvent of the Fire action.
+let seat = event.seat_handle();
+outputs.send(SetDeviceOutput::seat(seat, "Gamepad.HighFrequencyRumble", 0.7).for_duration(Duration::from_millis(80)));
+outputs.send(SetDeviceOutput::seat(seat, "Gamepad.LowFrequencyRumble", 0.4).for_duration(Duration::from_millis(120)));
+```
+
+When the duration ends, the motor returns to the value you last set without a
+duration, or stops if you never set one. A new pulse replaces the running one,
+so rapid fire keeps rumbling without gaps.
+
+### Hold a rumble or a light on one controller
+
+For a value that stays, such as an engine rumble while driving or a team
+color, set it on a device:
 
 1. Find the controllers. Each connected controller is a device of the
    `Gamepad` class:
@@ -346,24 +371,52 @@ rumble when the player takes a hit or a light color that shows their team.
    let outputs = app.messages().channel::<SetDeviceOutput>();
    for gamepad in gamepads {
        outputs.send(SetDeviceOutput::new(gamepad, "Gamepad.LowFrequencyRumble", 0.8));
-       outputs.send(SetDeviceOutput::new(gamepad, "Gamepad.HighFrequencyRumble", 0.3));
        outputs.send(SetDeviceOutput::new(gamepad, "Gamepad.Light", RGBA { r: 1.0, g: 0.2, b: 0.0, a: 1.0 }));
    }
    ```
 
-3. Stop the rumble when the effect ends. A controller keeps each value until
-   you set it again:
+3. Stop the rumble when the effect ends. A controller keeps each held value
+   until you set it again:
 
    ```rust
    outputs.send(SetDeviceOutput::new(gamepad, "Gamepad.LowFrequencyRumble", 0.0));
-   outputs.send(SetDeviceOutput::new(gamepad, "Gamepad.HighFrequencyRumble", 0.0));
    ```
 
 The low-frequency motor gives a heavy rumble, such as an explosion. The
 high-frequency motor gives a light buzz, such as footsteps on gravel. Outputs
 you never set keep what the controller shows on its own. Every output name,
-its value type, and the controllers that take it are in
-[device outputs](/docs/reference/input#device-outputs).
+its value type, the controllers that take it, and the pulse and seat rules are
+in [device outputs](/docs/reference/input#device-outputs).
+
+## Fire once per trigger pull
+
+Bind an analog trigger to a Boolean action, and the action presses once each
+time the player pulls the trigger past its press point. It releases only
+after the trigger drops below a lower release point, so a trigger held halfway
+or shaking near the threshold doesn't fire again. Code that waits for `true`
+gets one event per pull.
+
+```rust
+let fire = Action::new(
+	"Fire",
+	&[
+		ActionBindingDescription::new("Mouse.LeftButton"),
+		ActionBindingDescription::new("Gamepad.RightTrigger"),
+	],
+	Types::Boolean,
+);
+```
+
+For a lighter pull on one binding, give it its own points:
+
+```rust
+let trigger = ActionBindingDescription::new("Gamepad.RightTrigger")
+	.mapped(ValueMapping::from(false).actuation(Actuation::new(0.3, 0.2)?));
+```
+
+To change every gamepad trigger at once, such as from a settings screen, set
+`input.gamepad.actuation.press` and `input.gamepad.actuation.release`. The
+points and defaults are in [Actuation](/docs/reference/input#actuation).
 
 ## Practical guidance
 
@@ -392,5 +445,8 @@ Input is hot-path code, so prefer compact values and local state over allocating
 - [`Action`](/docs/api/latest/byte_engine/input)
 - [`ActionEvent`](/docs/api/latest/byte_engine/input/ActionEvent)
 - [`Bindings`](/docs/api/latest/byte_engine/input/Bindings)
+- [`Actuation`](/docs/api/latest/byte_engine/input/Actuation)
+- [`ValueMapping::actuation`](/docs/api/latest/byte_engine/input/ValueMapping#method.actuation)
 - [`SetDeviceOutput`](/docs/api/latest/byte_engine/input/SetDeviceOutput)
+- [`OutputTarget`](/docs/api/latest/byte_engine/input/OutputTarget)
 - [`process_default_window_input`](/docs/api/latest/byte_engine/application/graphics#fn.process_default_window_input)

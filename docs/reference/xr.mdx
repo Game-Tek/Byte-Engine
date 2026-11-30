@@ -122,7 +122,7 @@ the control; the runtime's controller layout decides which do.
 ### Outputs
 
 Set an output with `SetDeviceOutput`, as for a
-[gamepad's outputs](/docs/reference/input#device-outputs), on the hand's device.
+[gamepad's outputs](/docs/reference/input#device-outputs), on the hand's device or on the seat.
 
 | Output | Classes | Value | Range | Meaning |
 | --- | --- | --- | --- | --- |
@@ -131,6 +131,8 @@ Set an output with `SetDeviceOutput`, as for a
 | Rule | Behavior |
 | --- | --- |
 | Holding | A controller keeps vibrating at the value set until it's set again. |
+| Pulse | A value set with a duration vibrates the controller for that long, then returns to the held value, as for [gamepad pulses](/docs/reference/input#device-outputs). |
+| Seat target | A `Vibration` output sent to a seat goes to the hand of that class, such as the right hand for `RightHand.Vibration`. |
 | Focus | A controller vibrates only while the display is `Focused`. Losing focus stops it, and regaining focus resumes the value last set. |
 | Controllers | Every controller layout the [backends](#backends) table lists takes `Vibration`. |
 | Unknown output or wrong value type | The value is ignored, and the engine logs one warning for each output name. |

@@ -16,13 +16,28 @@ Each layer knows one thing and hands plain values to the next.
 
 | Layer | File | Knows | Does |
 | --- | --- | --- | --- |
-| Transport | `ghi/src/hid` | The operating system's HID interface | Finds devices by usage, reads input reports, writes output reports |
-| Report formats | `input/gamepad.rs` | Each controller's report layouts | Decodes input reports into a state, encodes an output state into a report |
-| Engine | `application/graphics/mod.rs` | Devices, triggers, and messages | Records decoded state as triggers, forwards `SetDeviceOutput` messages |
+| Transport | `ghi/src/platform/hid` | The operating system's HID interface | Finds devices by usage, reads input reports, writes output reports |
+| Report formats | `input/devices/gamepad.rs` | Each controller's report layouts | Decodes input reports into a state, encodes an output state into a report |
+| Output timeline | `input/devices/outputs.rs` | Held values and pulses | Decides which value each output shows now, and emits only changes |
+| Engine | `application/graphics/mod.rs` | Devices, seats, triggers, and messages | Records decoded state as triggers, expands seat targets, feeds `SetDeviceOutput` messages through the timeline to the gamepad and XR layers |
 
 The transport never looks inside a report, and the encoders never touch a
 device: `encode_output` is a pure function from an output state to bytes. That
 keeps every layout testable without hardware.
+
+## Pulses and seats
+
+`DeviceOutputs` keeps, for each device and output, the held value and at most
+one running pulse. Each tick the engine sets the messages into it, then
+`resolve` emits only values that changed, including outputs whose pulse just
+ended. The gamepad and XR layers never see a duration: to them a pulse is two
+ordinary values. That keeps timing in one place and lets XR vibration, which
+the OpenXR session renews every frame, pulse the same way rumble does.
+
+A message sent to a seat expands to the devices of the output name's class that
+take outputs. Expansion happens before the timeline, so each device keeps its
+own pulse. The idle wait wakes at `next_deadline`, so a pulse ends on time
+when nothing else wakes the application.
 
 ## Reports
 
@@ -50,22 +65,46 @@ within a tick without a queue.
 The report format depends on the connection, which the engine learns from the
 first input report: Sony controllers send 64-byte `0x01` reports over USB and
 short `0x01` or `0x11` and `0x31` reports over Bluetooth, and Xbox One
-controllers send Gaming Input Protocol (GIP) `0x20` packets. Outputs set before that first report wait
+controllers send Gaming Input Protocol (GIP) `0x20` packets over USB and 17-byte
+`0x01` reports over Bluetooth. Outputs set before that first report wait
 for it.
 
 The layouts follow the Linux `hid-sony`, `hid-playstation`, and `xpad` drivers
 and the HIDAPI drivers of Simple DirectMedia Layer (SDL). Sony Bluetooth reports end with a 32-bit Cyclic Redundancy Check (CRC) over the
 byte `0xA2` and the report. Xbox One controllers stop a motor after 2.55
-seconds, so rumble that isn't zero is sent again every second.
+seconds over either connection, so rumble that isn't zero is sent again every second.
+
+## Trigger actuation
+
+An analog trigger on a Boolean action follows the
+[actuation](/docs/reference/input#actuation) rules. Two places keep them:
+
+- `input/mapping/resolve.rs` turns a Float into a Boolean between the press and
+  release points. It stays a pure function: the sink passes in the action's
+  previous value for the record's seat and device, since the gap between the
+  points needs it.
+- `input/devices/sink.rs` drops a Boolean value that equals the held one,
+  before storing, publishing, or offering it, so each pull reaches
+  applications as one press and one release.
 
 ## Rules a change must keep
+
+- Keep the edge rule to Boolean actions in direct mode. Toggle presses and
+  transient records always publish, since each one is an event of its own.
+- Read actuation after the dead zone and response curve, so a player's dead
+  zone also moves where a trigger presses.
 
 - Enable only the outputs the application set. Sony reports carry a flag for
   each group of outputs; a report that enables the light without a set color
   turns the light off.
-- Keep encoders pure. Tests in `input/gamepad.rs` compare whole reports byte
+- Keep encoders pure. Tests in `input/devices/gamepad.rs` compare whole reports byte
   for byte, with checksums computed independently of the engine.
 - Log each output warning once for each device and output name. Applications
   set outputs every frame, so an unconditional warning floods the log.
+- Keep durations out of the gamepad and XR layers. A pulse reaches them as a
+  value and, when it ends, as the held value or zero, so every output pulses
+  the same way. Tests in `input/devices/outputs.rs` hold the pulse rules.
+- Skip devices that take no outputs only for seat targets. A message sent to
+  one device that can't take it still logs its warning.
 - Never drop a changed output because the device is busy. Keep it marked as
   changed until a write succeeds or fails.

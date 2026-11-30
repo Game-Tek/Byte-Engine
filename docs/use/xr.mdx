@@ -136,6 +136,13 @@ again. Send 0 to stop it:
 outputs.send(SetDeviceOutput::new(right_hand, "RightHand.Vibration", 0.0));
 ```
 
+For a short buzz, such as when the hand touches something, add a duration
+instead. The controller stops by itself when it ends:
+
+```rust
+outputs.send(SetDeviceOutput::new(right_hand, "RightHand.Vibration", 0.6).for_duration(Duration::from_millis(50)));
+```
+
 A controller stops while the runtime has focus and resumes when your
 application gets it back. The [outputs table](/docs/reference/xr#outputs) lists
 the rules.

@@ -68,7 +68,7 @@ pub use mapping::action::TriggerMode;
 pub use mapping::axis::{Axis2, Axis3, Circle, Sphere};
 pub use mapping::bindings::{Binding, Bindings};
 pub use devices::collector::{InputCollector, SourceEvent};
-pub use devices::device::{DeviceHandle, SetDeviceOutput};
+pub use devices::device::{DeviceHandle, OutputTarget, SetDeviceOutput};
 use math::Quaternion;
 pub use queue::SinkHandle;
 pub use devices::seat::SeatHandle;
@@ -413,6 +413,8 @@ pub struct ValueMapping {
 	pub(crate) dead_zone: Option<DeadZone>,
 	/// The binding's own response curve exponent, or `None` to take its source's device class exponent.
 	pub(crate) curve: Option<f32>,
+	/// The binding's own press and release points, or `None` to take its source's device class actuation.
+	pub(crate) actuation: Option<Actuation>,
 	/// The axes the binding inverts.
 	pub(crate) invert: Invert,
 }
@@ -437,6 +439,7 @@ pub struct Invert {
 pub(crate) struct AnalogDefaults {
 	pub(crate) dead_zone: Option<DeadZone>,
 	pub(crate) curve: Option<f32>,
+	pub(crate) actuation: Option<Actuation>,
 }
 
 /// The `DeadZone` struct keeps a resting stick or trigger from moving anything, and lets a worn one still reach its
@@ -484,6 +487,54 @@ impl DeadZone {
 	}
 }
 
+/// The `Actuation` struct makes an analog trigger press a Boolean action once per pull, such as a gamepad's right
+/// trigger that fires, so noise near rest and movement while held don't press it again.
+///
+/// Give one to a binding with [`ValueMapping::actuation`], or to every trigger of a device class with
+/// [`InputCollector::set_actuation`]. See [Actuation](/docs/reference/input#actuation).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Actuation {
+	/// The magnitude at and above which a released action becomes `true`.
+	pub(crate) press: f32,
+	/// The magnitude at and below which a pressed action becomes `false`.
+	pub(crate) release: f32,
+}
+
+impl Actuation {
+	/// The points a binding takes when neither it nor its device class sets any: press at 0.55, release at 0.45.
+	pub const DEFAULT: Self = Self {
+		press: 0.55,
+		release: 0.45,
+	};
+
+	/// Creates an actuation that presses at `press` and releases at `release`, or returns why the points can't make
+	/// one.
+	pub fn new(press: f32, release: f32) -> Result<Self, String> {
+		if (0.0..press).contains(&release) && press <= 1.0 {
+			Ok(Self { press, release })
+		} else {
+			Err(format!(
+				"The actuation pressing at {press} and releasing at {release} can't be used. The most likely cause is points out of order or outside 0 to 1. Give a release point from 0 up to the press point, and a press point of at most 1, such as 0.55 and 0.45."
+			))
+		}
+	}
+
+	/// The press and release points.
+	pub fn bounds(self) -> (f32, f32) {
+		(self.press, self.release)
+	}
+
+	/// Returns whether a trigger at `magnitude` holds the action pressed, given whether it was pressed. Between the
+	/// points the action keeps `was_pressed`, which is what keeps a held trigger from pressing again.
+	pub(crate) fn pressed(self, magnitude: f32, was_pressed: bool) -> bool {
+		if was_pressed {
+			magnitude > self.release
+		} else {
+			magnitude >= self.press
+		}
+	}
+}
+
 impl ValueMapping {
 	/// Creates a mapping from a transform function and a compatible input value.
 	pub fn new<V: Into<Value>>(function: Function, value: V) -> Self {
@@ -492,6 +543,7 @@ impl ValueMapping {
 			value: value.into(),
 			dead_zone: None,
 			curve: None,
+			actuation: None,
 			invert: Invert { x: false, y: false },
 		}
 	}
@@ -520,6 +572,13 @@ impl ValueMapping {
 	/// one. A [`DeadZone`] from 0 to 1 turns dead zones off for the binding.
 	pub fn dead_zone(mut self, dead_zone: DeadZone) -> Self {
 		self.dead_zone = Some(dead_zone);
+		self
+	}
+
+	/// Gives this binding its own press and release points in place of its device class's, such as a lighter pull
+	/// for a trigger that fires. See [Actuation](/docs/reference/input#actuation).
+	pub fn actuation(mut self, actuation: Actuation) -> Self {
+		self.actuation = Some(actuation);
 		self
 	}
 

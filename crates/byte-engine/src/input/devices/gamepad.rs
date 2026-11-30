@@ -133,6 +133,8 @@ enum OutputProtocol {
 	DualSenseBluetooth,
 	/// Xbox One and Series controllers, which speak the Gaming Input Protocol over USB.
 	XboxOne,
+	/// Xbox One and Series controllers over Bluetooth, which take HID report 0x03.
+	XboxOneBluetooth,
 	Xbox360,
 }
 
@@ -227,6 +229,14 @@ impl GamepadSystem {
 			});
 			device.flush(now);
 		}
+	}
+
+	/// Reports whether `device_handle` is a connected controller that takes at least one output, so outputs sent to a
+	/// seat skip the placeholder Gamepad device, read-only controllers, and joysticks without motors.
+	pub(crate) fn takes_outputs(&self, device_handle: DeviceHandle) -> bool {
+		self.devices.iter().any(|device| {
+			device.device_handle == Some(device_handle) && device.can_write() && supported_outputs(device.kind) != 0
+		})
 	}
 
 	/// Records an output an application set on a controller, to send on the next [`GamepadSystem::poll`].
@@ -479,8 +489,9 @@ impl GamepadDevice {
 			return;
 		};
 		let rumbling = self.output.low_frequency_rumble > 0.0 || self.output.high_frequency_rumble > 0.0;
-		let resend =
-			protocol == OutputProtocol::XboxOne && rumbling && now.duration_since(self.last_output) >= XBOX_ONE_RUMBLE_REFRESH;
+		let resend = matches!(protocol, OutputProtocol::XboxOne | OutputProtocol::XboxOneBluetooth)
+			&& rumbling
+			&& now.duration_since(self.last_output) >= XBOX_ONE_RUMBLE_REFRESH;
 		if !self.output_dirty && !resend {
 			return;
 		}
@@ -781,6 +792,12 @@ fn parse_xbox(report: &[u8], negate_y: bool) -> Option<GamepadState> {
 	if report.first().copied() == Some(0x20) {
 		return parse_xbox_one(report, negate_y);
 	}
+	// Over Bluetooth they send report 0x01 with 16 bytes of state, laid out unlike either USB format.
+	if let [0x01, state @ ..] = report
+		&& let Ok(state) = <&[u8; 16]>::try_from(state)
+	{
+		return Some(parse_xbox_one_bluetooth(state));
+	}
 
 	parse_xbox_360(report, negate_y)
 }
@@ -815,6 +832,40 @@ fn parse_xbox_one(report: &[u8], negate_y: bool) -> Option<GamepadState> {
 		right_trigger: normalize_trigger_u16(u16::from_le_bytes([data[4], data[5]])),
 		buttons: map_buttons(u32::from_le_bytes([data[0], data[1], 0, 0]), XBOX_ONE_BUTTONS),
 	})
+}
+
+/// The engine buttons of each bit of an Xbox One Bluetooth report's two button bytes, where bit `n` is HID button
+/// `n + 1`. Bits 2, 5, 8, and 9 are unused.
+const XBOX_ONE_BLUETOOTH_BUTTONS: &[(u32, u32)] = &[
+	(1 << 0, BUTTON_A),
+	(1 << 1, BUTTON_B),
+	(1 << 3, BUTTON_X),
+	(1 << 4, BUTTON_Y),
+	(1 << 6, BUTTON_LEFT_BUMPER),
+	(1 << 7, BUTTON_RIGHT_BUMPER),
+	(1 << 10, BUTTON_SELECT),
+	(1 << 11, BUTTON_START),
+	(1 << 12, BUTTON_GUIDE),
+	(1 << 13, BUTTON_LEFT_STICK),
+	(1 << 14, BUTTON_RIGHT_STICK),
+];
+
+/// Decodes the state of an Xbox One or Series Bluetooth report, after its report ID.
+///
+/// The layout is the controller's report descriptor: four unsigned 16-bit stick axes centered on 32768 with down as
+/// the larger value, two 10-bit triggers in 16-bit fields, a hat switch from 1 for up clockwise to 8 with 0 for
+/// none, and 15 buttons.
+fn parse_xbox_one_bluetooth(state: &[u8; 16]) -> GamepadState {
+	let axis = |at: usize| normalize_axis_u16(u16::from_le_bytes([state[at], state[at + 1]]));
+	GamepadState {
+		left_stick: Axis2::new(axis(0), -axis(2)),
+		right_stick: Axis2::new(axis(4), -axis(6)),
+		left_trigger: normalize_trigger_u16(u16::from_le_bytes([state[8], state[9]]) & 0x3FF),
+		right_trigger: normalize_trigger_u16(u16::from_le_bytes([state[10], state[11]]) & 0x3FF),
+		// Shifting the hat to start at 0 turns its "none" into a value `hat_buttons` holds nothing for.
+		buttons: hat_buttons((state[12] & 0x0F).wrapping_sub(1))
+			| map_buttons(u32::from_le_bytes([state[13], state[14], 0, 0]), XBOX_ONE_BLUETOOTH_BUTTONS),
+	}
 }
 
 /// Returns the number of bytes occupied by a GIP header, including its variable-length size.
@@ -858,7 +909,7 @@ fn parse_xbox_360(report: &[u8], negate_y: bool) -> Option<GamepadState> {
 ///
 /// Sony controllers start a USB report with ID 0x01 and send 64 bytes. Over Bluetooth they first send short 0x01
 /// reports, then full 0x11 (DualShock 4) or 0x31 (DualSense) reports. Xbox One reports start with the GIP input
-/// command 0x20.
+/// command 0x20 over USB, and are 17-byte 0x01 reports over Bluetooth.
 fn output_protocol(kind: GamepadKind, report: &[u8]) -> Option<OutputProtocol> {
 	let usb = report.len() >= 64 && report[0] == 0x01;
 	match (kind, report.first()?) {
@@ -867,6 +918,7 @@ fn output_protocol(kind: GamepadKind, report: &[u8]) -> Option<OutputProtocol> {
 		(GamepadKind::DualSense, 0x01 | 0x31) if usb => Some(OutputProtocol::DualSenseUsb),
 		(GamepadKind::DualSense, 0x01 | 0x31) => Some(OutputProtocol::DualSenseBluetooth),
 		(GamepadKind::Xbox, 0x20) => Some(OutputProtocol::XboxOne),
+		(GamepadKind::Xbox, 0x01) if report.len() == 17 => Some(OutputProtocol::XboxOneBluetooth),
 		(GamepadKind::Xbox, _) => Some(OutputProtocol::Xbox360),
 		_ => None,
 	}
@@ -977,6 +1029,13 @@ fn encode_output(
 			]);
 			13
 		}
+		OutputProtocol::XboxOneBluetooth => {
+			// Report 0x03: every motor enabled, trigger motors off, the longest duration, no delay, and the longest
+			// repeat SDL sends. Motor strengths run from 0 to 100.
+			let strength = |value: f32| (value.clamp(0.0, 1.0) * 100.0).round() as u8;
+			report[..9].copy_from_slice(&[0x03, 0x0F, 0x00, 0x00, strength(low), strength(high), 0xFF, 0x00, 0xEB]);
+			9
+		}
 		OutputProtocol::Xbox360 => {
 			// The unnumbered rumble report: type 0x00 is the report ID position, then size 0x08 and the two motors.
 			report[..8].copy_from_slice(&[0x00, 0x08, 0x00, unit_to_u8(low), unit_to_u8(high), 0x00, 0x00, 0x00]);
@@ -1040,6 +1099,11 @@ fn xbox_sticks(data: &[u8], negate_y: bool) -> (Axis2, Axis2) {
 fn normalize_axis_u8(value: u8) -> f32 {
 	let scaled = (value as f32 - 128.0) / 127.0;
 	scaled.clamp(-1.0, 1.0)
+}
+
+/// Converts an unsigned axis centered on 32768 to -1 to 1.
+fn normalize_axis_u16(value: u16) -> f32 {
+	normalize_axis_i16((i32::from(value) - 32768) as i16)
 }
 
 fn normalize_axis_i16(value: i16) -> f32 {
@@ -1187,6 +1251,41 @@ mod tests {
 	}
 
 	#[test]
+	fn xbox_bluetooth_reports_keep_sticks_triggers_and_buttons_apart() {
+		let mut report = [0u8; 17];
+		report[0] = 0x01;
+		// Left stick full left and full up, right stick full right and full down.
+		report[1..3].copy_from_slice(&0u16.to_le_bytes());
+		report[3..5].copy_from_slice(&0u16.to_le_bytes());
+		report[5..7].copy_from_slice(&u16::MAX.to_le_bytes());
+		report[7..9].copy_from_slice(&u16::MAX.to_le_bytes());
+		// Left trigger released, right trigger fully pressed.
+		report[9..11].copy_from_slice(&0u16.to_le_bytes());
+		report[11..13].copy_from_slice(&1023u16.to_le_bytes());
+		// Hat right, then A, View, and the right stick.
+		report[13] = 3;
+		report[14..16].copy_from_slice(&(1u16 | 1 << 10 | 1 << 14).to_le_bytes());
+
+		let state = parse_xbox(&report, false).expect("valid Xbox Bluetooth report");
+		assert_eq!(state.left_stick, Axis2::new(-1.0, 1.0));
+		assert_eq!(state.right_stick, Axis2::new(1.0, -1.0));
+		assert_eq!(state.left_trigger, 0.0);
+		assert_eq!(state.right_trigger, 1.0);
+		assert_eq!(state.buttons, BUTTON_DPAD_RIGHT | BUTTON_A | BUTTON_SELECT | BUTTON_RIGHT_STICK);
+
+		// A centered pad at rest presses nothing: no trigger, no hat, sticks near zero.
+		let mut rest = [0u8; 17];
+		rest[0] = 0x01;
+		for at in [1, 3, 5, 7] {
+			rest[at..at + 2].copy_from_slice(&32768u16.to_le_bytes());
+		}
+		let rest = parse_xbox(&rest, false).expect("valid resting report");
+		assert_eq!(rest.left_stick, Axis2::new(0.0, 0.0));
+		assert_eq!(rest.right_stick, Axis2::new(0.0, 0.0));
+		assert_eq!((rest.left_trigger, rest.right_trigger, rest.buttons), (0.0, 0.0, 0));
+	}
+
+	#[test]
 	fn generic_reports_keep_packed_buttons_aligned_and_decode_active_low_x() {
 		// The low nibble is the hat, the high nibble starts the contiguous button mask,
 		// and bit 14 is the active-low X input used by AppleUserHIDDevice.
@@ -1320,6 +1419,10 @@ mod tests {
 			Some(OutputProtocol::XboxOne)
 		);
 		assert_eq!(
+			output_protocol(GamepadKind::Xbox, &[0x01; 17]),
+			Some(OutputProtocol::XboxOneBluetooth)
+		);
+		assert_eq!(
 			output_protocol(GamepadKind::Xbox, &[0x00, 0x14]),
 			Some(OutputProtocol::Xbox360)
 		);
@@ -1401,6 +1504,10 @@ mod tests {
 		assert_eq!(
 			encoded(OutputProtocol::XboxOne, output, 7, false),
 			[0x09, 0x00, 7, 0x09, 0x00, 0x0F, 0x00, 0x00, 127, 64, 0xFF, 0x00, 0xFF]
+		);
+		assert_eq!(
+			encoded(OutputProtocol::XboxOneBluetooth, output, 0, false),
+			[0x03, 0x0F, 0x00, 0x00, 100, 50, 0xFF, 0x00, 0xEB]
 		);
 		assert_eq!(
 			encoded(OutputProtocol::Xbox360, output, 0, false),

@@ -37,36 +37,72 @@ input_handle! {
 	DeviceHandle
 }
 
-/// The `SetDeviceOutput` struct sets a value an application sends to a device, such as a controller's rumble or
-/// light color, so feedback reaches the player through the controller in their hands.
+/// The `OutputTarget` enum names who receives a [`SetDeviceOutput`]: one device, or every device a player holds.
 ///
-/// Send it on the `GraphicsApplication::messages`
-/// channel with a device from
-/// [`InputCollector::devices_by_class_name`](crate::input::InputCollector::devices_by_class_name). The device keeps
-/// the value until it's set again, and the last value set in a tick wins. Output names follow trigger names, such
-/// as `Gamepad.LowFrequencyRumble`; see [device outputs](/docs/reference/input#device-outputs) for every name, its
-/// value type, and the controllers that take it.
+/// Address a seat when the feedback belongs to a player rather than to one piece of hardware, such as a rumble on
+/// each shot. Take the seat from the [`ActionEvent`](crate::input::ActionEvent) that caused the feedback with
+/// [`ActionEvent::seat_handle`](crate::input::ActionEvent::seat_handle). Address a device when the output belongs
+/// to that controller, such as a team light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+	/// One device, from [`InputCollector::devices_by_class_name`](crate::input::InputCollector::devices_by_class_name).
+	Device(DeviceHandle),
+	/// Every connected device in the seat whose class is the output name's class.
+	Seat(super::seat::SeatHandle),
+}
+
+/// The `SetDeviceOutput` struct carries feedback an application sends to the controllers in a player's hands, such
+/// as a rumble on each shot or a light color that shows a team.
+///
+/// Send it on the `GraphicsApplication::messages` channel. Output names follow trigger names, such as
+/// `Gamepad.LowFrequencyRumble`. A value set with [`for_duration`](Self::for_duration) is a pulse that returns to
+/// the held value when it lapses; any other value is held until it's set again. The last value set in a tick wins.
+/// See [device outputs](/docs/reference/input#device-outputs) for every name, its value type, the controllers that
+/// take it, and the pulse and seat rules.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SetDeviceOutput {
-	device: DeviceHandle,
+	target: OutputTarget,
 	output: &'static str,
 	value: super::super::Value,
+	duration: Option<std::time::Duration>,
 }
 
 impl SetDeviceOutput {
 	/// Gives the output named `output` of `device` the value `value`, such as `Value::Float(0.5)` for
 	/// `Gamepad.LowFrequencyRumble`.
 	pub fn new(device: DeviceHandle, output: &'static str, value: impl Into<super::super::Value>) -> Self {
+		Self::to(OutputTarget::Device(device), output, value)
+	}
+
+	/// Gives the output named `output` the value `value` on every connected device of the output's class in `seat`.
+	///
+	/// Use it for feedback that follows the player, without looking devices up or tracking which controllers are
+	/// connected. Add [`for_duration`](Self::for_duration) for a pulse.
+	pub fn seat(seat: super::seat::SeatHandle, output: &'static str, value: impl Into<super::super::Value>) -> Self {
+		Self::to(OutputTarget::Seat(seat), output, value)
+	}
+
+	fn to(target: OutputTarget, output: &'static str, value: impl Into<super::super::Value>) -> Self {
 		Self {
-			device,
+			target,
 			output,
 			value: value.into(),
+			duration: None,
 		}
 	}
 
-	/// The device the output belongs to.
-	pub fn device(&self) -> DeviceHandle {
-		self.device
+	/// Makes the value a pulse that lasts `duration` of wall-clock time, after which the output returns to its held
+	/// value, such as an 80 ms rumble for a gunshot.
+	pub fn for_duration(self, duration: std::time::Duration) -> Self {
+		Self {
+			duration: Some(duration),
+			..self
+		}
+	}
+
+	/// The device or seat the output goes to.
+	pub fn target(&self) -> OutputTarget {
+		self.target
 	}
 
 	/// The output's name, such as `Gamepad.Light`.
@@ -77,5 +113,10 @@ impl SetDeviceOutput {
 	/// The value the output takes.
 	pub fn value(&self) -> super::super::Value {
 		self.value
+	}
+
+	/// How long a pulse lasts, or `None` for a held value.
+	pub fn duration(&self) -> Option<std::time::Duration> {
+		self.duration
 	}
 }

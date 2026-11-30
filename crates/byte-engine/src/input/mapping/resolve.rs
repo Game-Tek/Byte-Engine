@@ -7,15 +7,19 @@ use std::f32::consts::PI;
 
 use super::super::mapping::TriggerMapping;
 use super::super::queue::Record;
-use super::super::{AnalogDefaults, Axis2, Axis3, Circle, DeadZone, Function, Invert, Types, Value};
+use super::super::{Actuation, AnalogDefaults, Axis2, Axis3, Circle, DeadZone, Function, Invert, Types, Value};
 
 /// Resolves one action value from the record driving `mapping` and the visible control state.
+///
+/// `was` is the action's value for the record's seat and device before this record, which a Float turning into a
+/// Boolean needs to keep its state between its [actuation](super::super::Actuation) points.
 pub(in super::super) fn resolve_value<'records>(
 	kind: Types,
 	mappings: &[TriggerMapping],
 	mapping: &TriggerMapping,
 	record: &Record,
 	analog: &[AnalogDefaults],
+	was: Option<Value>,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Value> {
 	// A gated binding converts the source value visible at the button's place in the queue.
@@ -27,11 +31,11 @@ pub(in super::super) fn resolve_value<'records>(
 	};
 	// An analog value is shaped by its binding's dead zone, curve, and inversion, or its device class's, before it
 	// converts. A value nothing shapes skips the copy.
+	let class = analog.get(mapping.class as usize).copied().unwrap_or_default();
+	let own = &mapping.mapping;
 	let shaped;
 	let record = match record.value {
 		Value::Float(_) | Value::Vector2(_) | Value::Circle(_) => {
-			let class = analog.get(mapping.class as usize).copied().unwrap_or_default();
-			let own = &mapping.mapping;
 			let dead_zone = own.dead_zone.or(class.dead_zone);
 			let curve = own.curve.or(class.curve).filter(|exponent| *exponent != 1.0);
 			if dead_zone.is_none() && curve.is_none() && own.invert == Invert::default() {
@@ -48,7 +52,10 @@ pub(in super::super) fn resolve_value<'records>(
 	match kind {
 		Types::Boolean => match record.value {
 			Value::Bool(value) => Some(Value::Bool(value)),
-			Value::Float(value) => Some(Value::Bool(value != 0.0)),
+			Value::Float(value) => {
+				let actuation = own.actuation.or(class.actuation).unwrap_or(Actuation::DEFAULT);
+				Some(Value::Bool(actuation.pressed(value.abs(), was == Some(Value::Bool(true)))))
+			}
 			_ => unsupported_conversion(),
 		},
 		Types::Unicode => match record.value {

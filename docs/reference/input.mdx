@@ -160,7 +160,7 @@ following table lists the conversions that action bindings support:
 | --- | --- | --- |
 | Boolean | Boolean, Float, Vector2, Circle, Vector3, Sphere | A Boolean value passes through unchanged. For a Float action, the binding supplies the scalar value used while the trigger is active. For a Vector2 or Circle action, Byte Engine adds the mapped Vector2 or Circle direction from each active Boolean binding, then normalizes the result. For a Vector3 or Sphere action, it does the same with Vector3 or Sphere directions. |
 | Unicode | Unicode | The character passes through unchanged. |
-| Float | Boolean, Float | `0.0` becomes `false`, and any other value becomes `true`. A Float value passes through unchanged. |
+| Float | Boolean, Float | A Boolean action presses and releases at the binding's [actuation](#actuation) points. A Float value passes through unchanged. |
 | Integer | None | Action bindings don't convert integer trigger values. |
 | Vector2 or Circle | Vector2, Circle, Vector3, Sphere | The components pass through unchanged. A Vector3 or Sphere action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
 | Vector3 or Sphere | Vector2, Circle, Vector3, Sphere | Converting to Vector2 or Circle keeps `x` and `y` and drops `z`. The components pass through unchanged otherwise. |
@@ -233,6 +233,27 @@ movement too.
 | --- | --- |
 | x | A Float's value, or a Vector2's or Circle's `x`, changes sign. |
 | y | A Vector2's or Circle's `y` changes sign. A Float has no `y`. |
+
+## Actuation
+
+Actuation turns an analog trigger into one press per pull, for a Float bound to
+a Boolean action, such as a gamepad's right trigger that fires. It reads the
+Float's magnitude after the [dead zone](#dead-zones) and the
+[response curve](#response-curves).
+
+| Term | Definition |
+| --- | --- |
+| Press point | The magnitude at and above which a released action becomes `true`. Above the release point, up to 1. |
+| Release point | The magnitude at and below which a pressed action becomes `false`. From 0, inclusive, up to the press point. |
+| Between the points | The action keeps its value, so a trigger held near one point doesn't press and release over and over. |
+
+| Rule | Value |
+| --- | --- |
+| Binding | A binding's own actuation applies when it sets one. |
+| Device class | A binding without its own actuation takes its source's device class actuation. The `input.gamepad.actuation.press` and `input.gamepad.actuation.release` [runtime settings](/docs/reference/parameters#runtime-settings) set the gamepad's. |
+| Default | Press at 0.55 and release at 0.45, when neither the binding nor the device class sets one. |
+| Edges only | A Boolean action publishes a value only when it changes for that seat and device. Holding a trigger, or moving it while held, publishes nothing more; the action presses again only after it releases. Each record of a [transient](#triggers) trigger still publishes, since every one is a press of its own. Toggles switch on every press. |
+| Other values | Boolean sources keep their value. Actuation doesn't apply to Float actions. |
 
 ## Toggles
 
@@ -308,13 +329,18 @@ The controllers that accept each output:
 | --- | --- | --- | --- | --- |
 | DualShock 4, USB and Bluetooth | Yes | Yes | Yes | No |
 | DualSense, USB and Bluetooth | Yes | Yes | Yes | Bits 0 to 4 |
-| Xbox One and Series, USB | Yes | Yes | No | No |
+| Xbox One and Series, USB and Bluetooth | Yes | Yes | No | No |
 | Xbox 360, USB | Yes | Yes | No | No |
 | Generic joystick | No | No | No | No |
 
 | Rule | Value |
 | --- | --- |
 | Holding | A device keeps an output's value until it's set again. Rumble doesn't stop by itself. |
+| Pulse | An output set with a duration takes that value until the duration lapses, then returns to its held value: the last value set without a duration. An output with no held value returns to zero: 0 for a Float or Int, black for RGBA. A pulse never stops a rumble that a held value started. |
+| Overlapping pulses | A new pulse on the same device and output replaces the running one, with the new value and the new duration, even when it ends sooner. |
+| Held value during a pulse | Setting a value without a duration while a pulse runs changes the value the output returns to. The pulse keeps running. |
+| Pulse time | Durations are wall-clock time. Pausing the simulation doesn't stretch them. |
+| Seat target | An output sent to a seat goes to every connected device in that seat whose class is the output name's class, such as every connected gamepad for `Gamepad.LowFrequencyRumble`. Devices that take no outputs are skipped without a warning, and a seat with no such device takes nothing. |
 | Several values in one tick | The last value set for a device and output wins. The device receives at most one update per tick. |
 | Outputs never set | The controller keeps showing what it showed before, such as its own light color, until the application first sets that output. Setting one output never changes another. |
 | Unknown or unsupported output | The value is ignored, and the engine logs one warning for each device and output name. |

@@ -18,7 +18,7 @@ use resource_management::parameters::Parameters;
 use serde_json::{Map, Value as Json};
 
 use super::super::{
-	ActionBindingDescription, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode, Value, ValueMapping,
+	ActionBindingDescription, Actuation, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode, Value, ValueMapping,
 };
 use crate::configuration::resolve_application_path;
 
@@ -241,6 +241,17 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 			.ok_or_else(|| invalid("`dead_zone`", expected))?;
 		parsed.mapping = parsed.mapping.dead_zone(dead_zone);
 	}
+	if let Some(actuation) = object.get("actuation") {
+		let expected = "an array of 2 numbers, `[press, release]`, with 0 ≤ release < press ≤ 1";
+		let points = match actuation.as_array().map(Vec::as_slice) {
+			Some([press, release]) => press.as_f64().zip(release.as_f64()),
+			_ => None,
+		};
+		let actuation = points
+			.and_then(|(press, release)| Actuation::new(press as f32, release as f32).ok())
+			.ok_or_else(|| invalid("`actuation`", expected))?;
+		parsed.mapping = parsed.mapping.actuation(actuation);
+	}
 	if let Some(curve) = object.get("curve") {
 		let exponent = curve
 			.as_f64()
@@ -264,12 +275,12 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 	if let Some(key) = object.keys().find(|key| {
 		!matches!(
 			key.as_str(),
-			"source" | "triggered_by" | "on" | "function" | "value" | "dead_zone" | "curve" | "invert"
+			"source" | "triggered_by" | "on" | "function" | "value" | "dead_zone" | "actuation" | "curve" | "invert"
 		)
 	}) {
 		return Err(invalid(
 			&format!("Member '{key}'"),
-			"absent; a binding only has `source`, `triggered_by`, `on`, `function`, `value`, `dead_zone`, `curve`, and `invert`",
+			"absent; a binding only has `source`, `triggered_by`, `on`, `function`, `value`, `dead_zone`, `actuation`, `curve`, and `invert`",
 		));
 	}
 	Ok(parsed)
@@ -324,6 +335,10 @@ fn write_binding(binding: &Binding) -> Json {
 	if let Some(dead_zone) = binding.mapping.dead_zone {
 		let (inner, outer) = dead_zone.bounds();
 		object.insert("dead_zone".into(), Json::Array(vec![inner.into(), outer.into()]));
+	}
+	if let Some(actuation) = binding.mapping.actuation {
+		let (press, release) = actuation.bounds();
+		object.insert("actuation".into(), Json::Array(vec![press.into(), release.into()]));
 	}
 	if let Some(exponent) = binding.mapping.curve {
 		object.insert("curve".into(), exponent.into());

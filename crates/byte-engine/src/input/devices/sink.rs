@@ -380,11 +380,33 @@ impl<A: Allocator + Clone> InputSink<A> {
 			{
 				let action = &mut self.actions[id as usize];
 				let read = |trigger| queue.visible(sink, index + 1, &(record.seat, record.device, trigger));
-				let Some(mut resolution) =
-					gesture::resolve::<DRAGS, A>(action.r#type, &action.mappings, &mut action.mode, record, analog, read)
-				else {
+				let was = action
+					.values
+					.iter()
+					.find(|held| held.seat == record.seat && held.device == record.device)
+					.map(|held| held.value);
+				let Some(mut resolution) = gesture::resolve::<DRAGS, A>(
+					action.r#type,
+					&action.mappings,
+					&mut action.mode,
+					record,
+					analog,
+					was,
+					read,
+				) else {
 					continue;
 				};
+				// A Boolean action publishes only its edges, so an analog trigger moving while held, or settling
+				// between its actuation points, presses once per pull. A toggle press always switches the action, and
+				// each transient record is an impulse of its own.
+				if action.r#type == Types::Boolean
+					&& !resolution.toggle
+					&& !record.transient
+					&& matches!(action.mode, Mode::Direct(_))
+					&& was.unwrap_or(Value::Bool(false)) == resolution.value
+				{
+					continue;
+				}
 				if resolution.toggle {
 					resolution.value = action.toggle(record.seat, record.device, resolution.value);
 				}

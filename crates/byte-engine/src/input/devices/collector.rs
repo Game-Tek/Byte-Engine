@@ -15,7 +15,7 @@ use super::super::queue::Queue;
 use super::super::queue::SinkHandle;
 use super::super::registry::Registry;
 use super::super::mapping::trigger::{TriggerDescription, TriggerReference};
-use super::super::{ActionBindingDescription, AnalogDefaults, DeadZone, DeviceHandle, InputValue, SeatHandle, TriggerHandle, Value};
+use super::super::{ActionBindingDescription, Actuation, AnalogDefaults, DeadZone, DeviceHandle, InputValue, SeatHandle, TriggerHandle, Value};
 
 /// The `SourceEvent` struct provides a serializable control sample for remote input replay.
 ///
@@ -114,6 +114,13 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// See [Dead zones](/docs/reference/input#dead-zones).
 	pub fn set_dead_zone(&mut self, class: DeviceClassHandle, dead_zone: Option<DeadZone>) {
 		self.analog[class.index() as usize].dead_zone = dead_zone;
+	}
+
+	/// Sets the press and release points of every Float trigger of `class` bound to a Boolean action, for each binding
+	/// that sets none of its own, such as a gamepad's from the player's settings. `None` restores
+	/// [`Actuation::DEFAULT`]. It applies from the next pull. See [Actuation](/docs/reference/input#actuation).
+	pub fn set_actuation(&mut self, class: DeviceClassHandle, actuation: Option<Actuation>) {
+		self.analog[class.index() as usize].actuation = actuation;
 	}
 
 	/// Sets the response curve exponent of every Float and Vector2 trigger of `class`, for each binding that sets none

@@ -71,6 +71,7 @@ pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 	mode: &mut Mode<A>,
 	record: &Record,
 	analog: &[AnalogDefaults],
+	was: Option<Value>,
 	read: impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Resolution> {
 	if DRAGS
@@ -86,7 +87,7 @@ pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 		Gate::Toggle(button) => button == record.trigger && record.value == Value::Bool(true),
 		Gate::Drag(_) => false,
 	})?;
-	resolve_value(kind, mappings, mapping, record, analog, &read).map(|value| Resolution {
+	resolve_value(kind, mappings, mapping, record, analog, was, &read).map(|value| Resolution {
 		value,
 		phase: ActionPhase::Updated,
 		drag: None,
@@ -128,7 +129,8 @@ fn resolve_drag<'records, A: Allocator>(
 			(false, _, true) if read(button).is_some_and(|gate| gate.value == Value::Bool(true)) => ActionPhase::Updated,
 			_ => continue,
 		};
-		let value = resolve_value(kind, mappings, mapping, record, analog, read)
+		// A drag follows its own state, so it hands over its last value as the one before this record.
+		let value = resolve_value(kind, mappings, mapping, record, analog, existing.map(|(_, drag)| drag.value), read)
 			.or_else(|| existing.filter(|_| active).map(|(_, drag)| drag.value));
 		let Some(value) = value else {
 			continue;

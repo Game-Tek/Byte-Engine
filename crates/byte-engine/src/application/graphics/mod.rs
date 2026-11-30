@@ -199,6 +199,8 @@ pub struct GraphicsApplication {
 	/// The sink for actions declared through the world. It captures nothing.
 	actions: input::InputSink,
 	gamepad_system: input::devices::gamepad::GamepadSystem,
+	/// The held values and running pulses of every device output, which end pulses on time for the gamepad and XR layers.
+	output_state: input::devices::outputs::DeviceOutputs,
 	gamepad_device_class_handle: Option<input::devices::device::DeviceClassHandle>,
 	/// The `input.gamepad.` dead zone and response curve, which every gamepad binding without its own takes, and the
 	/// route that changes them.
@@ -584,6 +586,7 @@ impl GraphicsApplication {
 			input: services.input,
 			actions: services.actions,
 			gamepad_system: input::devices::gamepad::GamepadSystem::new(),
+			output_state: input::devices::outputs::DeviceOutputs::default(),
 			gamepad_device_class_handle: None,
 			gamepad_analog: (GamepadAnalog::DEFAULT, gamepad_analog),
 			resource_manager,
@@ -760,10 +763,16 @@ impl GraphicsApplication {
 		port.drain(analog, GAMEPAD_SETTINGS);
 		if let Some(gamepad) = self.gamepad_device_class_handle {
 			// Defaults that change nothing are left out, so stick values skip them.
-			let GamepadAnalog { dead_zone, curve } = *analog;
+			let GamepadAnalog {
+				dead_zone,
+				curve,
+				actuation,
+			} = *analog;
 			self.input
 				.set_dead_zone(gamepad, (dead_zone != input::DeadZone::OFF).then_some(dead_zone));
 			self.input.set_response_curve(gamepad, (curve != 1.0).then_some(curve));
+			self.input
+				.set_actuation(gamepad, (actuation != input::Actuation::DEFAULT).then_some(actuation));
 		}
 		// The events are taken out of the renderer first, since a closed window is removed from it while they're read.
 		let mut events = std::mem::take(&mut self.polled_window_events);
@@ -880,6 +889,8 @@ impl GraphicsApplication {
 		let now = std::time::Instant::now();
 		// Gamepads report nothing through the window system, so they are polled once per frame when they need it.
 		let poll_at = self.gamepad_system.needs_polling().then(|| now + self.skipped_frame_pace);
+		// A running pulse must end on time even when nothing else wakes the application.
+		let poll_at = poll_at.into_iter().chain(self.output_state.next_deadline()).min();
 		let wait = idle_wait(woken, self.requested_tick.take(), poll_at, now);
 		if wait == ghi::platform::window::Wait::Immediate {
 			self.waker.end_wait();
@@ -891,22 +902,50 @@ impl GraphicsApplication {
 	/// their trigger values into the collector, and sends the outputs.
 	fn process_gamepad_events(&mut self) {
 		let _span = debug_span!("GraphicsApplication::process_gamepad_events").entered();
-		while let Some(output) = self.device_outputs.read() {
-			if self.xr_devices.contains(&output.device()) {
-				let accepted = integrations::xr_output_value(output.value())
-					.is_some_and(|value| self.renderer.set_xr_output(output.output(), value));
+		let now = std::time::Instant::now();
+
+		let (gamepad_system, xr_devices) = (&self.gamepad_system, &self.xr_devices);
+		let takes_outputs = |device| xr_devices.contains(&device) || gamepad_system.takes_outputs(device);
+		// Forget devices that disconnected, so a pulse that ends later never reaches them.
+		self.output_state.retain(takes_outputs);
+
+		while let Some(message) = self.device_outputs.read() {
+			let (output, value, duration) = (message.output(), message.value(), message.duration());
+			match message.target() {
+				input::OutputTarget::Device(device) => self.output_state.set(device, output, value, duration, now),
+				input::OutputTarget::Seat(seat) => {
+					// Every device records under the stub seat until platform seats are wired through.
+					if seat != input::SeatHandle::stub() {
+						continue;
+					}
+					// The output name's class picks the devices, such as `Gamepad` for `Gamepad.LowFrequencyRumble`.
+					let class = output.split_once('.').map_or(output, |(class, _)| class);
+					let Some(devices) = self.input.devices_by_class_name(class) else {
+						continue;
+					};
+					for device in devices.filter(|&device| takes_outputs(device)) {
+						self.output_state.set(device, output, value, duration, now);
+					}
+				}
+			}
+		}
+
+		// Only values that changed this tick, including pulses that ended, reach the devices.
+		self.output_state.resolve(now, |device, output, value| {
+			if self.xr_devices.contains(&device) {
+				let accepted =
+					integrations::xr_output_value(value).is_some_and(|value| self.renderer.set_xr_output(output, value));
 				if !accepted {
 					self.gamepad_system.warn_output_once(
-						output.device(),
-						output.output(),
+						device,
+						output,
 						"Ignored an XR output. The most likely cause is that the XR display has no output of that name, or that the value isn't a Float. Set `LeftHand.Vibration` or `RightHand.Vibration` to a Float from 0 to 1",
 					);
 				}
-				continue;
+				return;
 			}
-			self.gamepad_system
-				.set_output(output.device(), output.output(), output.value());
-		}
+			self.gamepad_system.set_output(device, output, value);
+		});
 		self.gamepad_system.poll(&mut self.input, self.gamepad_device_class_handle);
 	}
 
@@ -1621,16 +1660,19 @@ impl Parameters for GraphicsApplication {
 const RENDER_PASS_CONFIGURATION: &str = "render.pass.";
 /// The prefix of the UI settings: `ui.scale`.
 const UI_CONFIGURATION: &str = "ui.";
-/// The prefix of the gamepad's settings: `dead-zone.inner`, `dead-zone.outer`, and `response-curve`.
+/// The prefix of the gamepad's settings: `dead-zone.inner`, `dead-zone.outer`, `response-curve`, `actuation.press`,
+/// and `actuation.release`.
 const GAMEPAD_CONFIGURATION: &str = "input.gamepad.";
 
-/// The `GamepadAnalog` struct holds the dead zone and response curve every gamepad binding without its own takes,
-/// from the player's `input.gamepad.` settings.
+/// The `GamepadAnalog` struct holds the dead zone, response curve, and actuation every gamepad binding without its
+/// own takes, from the player's `input.gamepad.` settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GamepadAnalog {
 	dead_zone: input::DeadZone,
 	/// The response curve exponent.
 	curve: f32,
+	/// Where a trigger presses and releases a Boolean action.
+	actuation: input::Actuation,
 }
 
 impl GamepadAnalog {
@@ -1638,11 +1680,13 @@ impl GamepadAnalog {
 	const DEFAULT: Self = Self {
 		dead_zone: input::DeadZone::OFF,
 		curve: 1.0,
+		actuation: input::Actuation::DEFAULT,
 	};
 }
 
-/// The gamepad's dead zone bounds, each checked against the other so the zone stays valid, and its response curve. See
-/// [Dead zones](/docs/reference/input#dead-zones) and [Response curves](/docs/reference/input#response-curves).
+/// The gamepad's dead zone bounds and actuation points, each checked against its pair so they stay valid, and its
+/// response curve. See [Dead zones](/docs/reference/input#dead-zones),
+/// [Response curves](/docs/reference/input#response-curves), and [Actuation](/docs/reference/input#actuation).
 const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 	crate::configuration::Setting {
 		name: "dead-zone.inner",
@@ -1685,6 +1729,34 @@ const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 				);
 			}
 			Ok(GamepadAnalog { curve, ..analog })
+		},
+	},
+	crate::configuration::Setting {
+		name: "actuation.press",
+		accepts: crate::configuration::Accepts::Number { min: 0.0 },
+		value: |analog| crate::configuration::Read::Number(f64::from(analog.actuation.bounds().0)),
+		apply: |analog, read| {
+			let release = analog.actuation.bounds().1;
+			let actuation = input::Actuation::new(read.number() as f32, release).map_err(|_| {
+				format!(
+					"`input.gamepad.actuation.press` was not set. The most likely cause is a point at or below the release point, {release}, or above 1. Set it above `input.gamepad.actuation.release` and at most 1, such as 0.55."
+				)
+			})?;
+			Ok(GamepadAnalog { actuation, ..analog })
+		},
+	},
+	crate::configuration::Setting {
+		name: "actuation.release",
+		accepts: crate::configuration::Accepts::Number { min: 0.0 },
+		value: |analog| crate::configuration::Read::Number(f64::from(analog.actuation.bounds().1)),
+		apply: |analog, read| {
+			let press = analog.actuation.bounds().0;
+			let actuation = input::Actuation::new(press, read.number() as f32).map_err(|_| {
+				format!(
+					"`input.gamepad.actuation.release` was not set. The most likely cause is a point at or above the press point, {press}. Set it from 0 up to `input.gamepad.actuation.press`, such as 0.45."
+				)
+			})?;
+			Ok(GamepadAnalog { actuation, ..analog })
 		},
 	},
 ];

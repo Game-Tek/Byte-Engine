@@ -16,6 +16,7 @@ fn gamepad_analog_settings_keep_the_dead_zone_in_order_and_the_curve_above_zero(
 	let narrow = GamepadAnalog {
 		dead_zone: input::DeadZone::new(0.1, 0.5).unwrap(),
 		curve: 1.0,
+		actuation: input::Actuation::DEFAULT,
 	};
 
 	assert_eq!(set(GamepadAnalog::DEFAULT, "dead-zone.inner", 0.15), Ok(((0.15, 1.0), 1.0)));
@@ -31,6 +32,27 @@ fn gamepad_analog_settings_keep_the_dead_zone_in_order_and_the_curve_above_zero(
 	assert!(set(narrow, "dead-zone.outer", 1.5).is_err(), "an outer bound above 1");
 	assert_eq!(set(narrow, "response-curve", 2.0), Ok(((0.1, 0.5), 2.0)));
 	assert!(set(narrow, "response-curve", 0.0).is_err(), "an exponent of 0");
+}
+
+#[test]
+fn gamepad_actuation_settings_keep_the_release_point_below_the_press_point() {
+	use crate::configuration::{ConfigurationValue, apply_setting};
+	let set = |analog, name, value: f64| {
+		apply_setting(
+			analog,
+			GAMEPAD_SETTINGS,
+			GAMEPAD_CONFIGURATION,
+			name,
+			&ConfigurationValue::Float(value),
+		)
+		.map(|(analog, _)| analog.actuation.bounds())
+	};
+
+	assert_eq!(set(GamepadAnalog::DEFAULT, "actuation.press", 0.75), Ok((0.75, 0.45)));
+	assert_eq!(set(GamepadAnalog::DEFAULT, "actuation.release", 0.25), Ok((0.55, 0.25)));
+	assert!(set(GamepadAnalog::DEFAULT, "actuation.press", 0.4).is_err(), "a press point below the release one");
+	assert!(set(GamepadAnalog::DEFAULT, "actuation.release", 0.55).is_err(), "a release point at the press one");
+	assert!(set(GamepadAnalog::DEFAULT, "actuation.press", 1.5).is_err(), "a press point above 1");
 }
 
 #[test]

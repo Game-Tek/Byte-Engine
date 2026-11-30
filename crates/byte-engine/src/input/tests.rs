@@ -15,7 +15,7 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
-		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Axis2, Axis3, Bindings, Capture, Circle,
+		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture, Circle,
 		DeadZone, DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, Sphere, TickPolicy,
 		TriggerMode, TriggerReference, Types, Value, ValueMapping,
 		devices::device::DeviceClassHandle,
@@ -1275,7 +1275,7 @@ fn saved_bindings_read_back_as_the_same_document() {
 			"Move": ["Keyboard.Down", { "source": "Keyboard.W", "value": [0, 0, 1] }],
 			"Select": [{ "source": "Pointer.Position", "triggered_by": "Pointer.LeftButton", "on": "drag" }],
 			"Crouch": [{ "source": "Keyboard.Space", "on": "toggle" }],
-			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "curve": 2.0, "invert": ["y"] }]
+			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "actuation": [0.75, 0.25], "curve": 2.0, "invert": ["y"] }]
 		} }"#,
 	)
 	.unwrap();
@@ -1311,6 +1311,10 @@ fn bindings_documents_reject_unknown_members() {
 		(
 			r#"{ "actions": { "Move": [{ "source": "Gamepad.LeftStick", "dead_zone": 0.2 }] } }"#,
 			"`dead_zone`",
+		),
+		(
+			r#"{ "actions": { "Fire": [{ "source": "Gamepad.RightTrigger", "actuation": [0.2, 0.9] }] } }"#,
+			"`actuation`",
 		),
 		(
 			r#"{ "actions": { "Move": [{ "source": "Gamepad.LeftStick", "curve": 0 }] } }"#,
@@ -1411,6 +1415,85 @@ fn a_toggle_without_a_button_needs_a_boolean_source() {
 	assert!(error.contains("Pointer.Position"), "{error}");
 }
 
+/// Records each Float of `pulls` on `trigger` of `device`, one pull each, and returns every value the sink published.
+fn trigger_sweep(fixture: &mut Fixture, sink: &mut Sink, device: DeviceHandle, trigger: &'static str, pulls: &[f32]) -> Vec<Value> {
+	let mut published = Vec::new();
+	for &pull in pulls {
+		fixture
+			.collector
+			.record(SeatHandle::stub(), device, TriggerReference::Name(trigger), Value::Float(pull), None);
+		published.extend(values(fixture, sink));
+	}
+	published
+}
+
+#[test]
+fn an_analog_trigger_presses_once_per_pull_and_rearms_below_the_release_point() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let gamepad = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	sink.actions.create(Action::new(
+		"Fire",
+		&[ActionBindingDescription::new("Gamepad.RightTrigger")],
+		Types::Boolean,
+	));
+
+	// Noise below the press point never presses.
+	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.05, 0.3, 0.5, 0.2]).is_empty());
+	// One pull presses once, however the trigger moves while held; dropping to 0.5 stays between the points.
+	assert_eq!(
+		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.6, 0.9, 0.5, 0.7]),
+		[Value::Bool(true)]
+	);
+	// Releasing past 0.45 re-arms it, so the next pull presses again.
+	assert_eq!(
+		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4, 0.3, 0.6]),
+		[Value::Bool(false), Value::Bool(true)]
+	);
+}
+
+#[test]
+fn a_bindings_actuation_wins_over_its_device_classs_which_wins_over_the_default() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let gamepad = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	sink.actions.create(Action::new(
+		"Light",
+		&[ActionBindingDescription::new("Gamepad.LeftTrigger")
+			.mapped(ValueMapping::from(false).actuation(Actuation::new(0.2, 0.1).unwrap()))],
+		Types::Boolean,
+	));
+	sink.actions.create(Action::new(
+		"Fire",
+		&[ActionBindingDescription::new("Gamepad.RightTrigger")],
+		Types::Boolean,
+	));
+
+	// The default presses the right trigger at 0.55 only.
+	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]).is_empty());
+	fixture.collector.set_actuation(gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
+	assert_eq!(
+		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]),
+		[Value::Bool(true)],
+		"the class's press point"
+	);
+	// The left trigger's own press point, 0.2, wins over the class's 0.35.
+	assert_eq!(
+		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.LeftTrigger", &[0.25]),
+		[Value::Bool(true)]
+	);
+}
+
+#[test]
+fn an_actuation_needs_a_release_point_below_a_press_point_within_zero_to_one() {
+	assert_eq!(Actuation::new(0.55, 0.45).map(Actuation::bounds), Ok((0.55, 0.45)));
+	for (press, release) in [(0.5, 0.5), (0.4, 0.6), (1.2, 0.5), (0.5, -0.1), (f32::NAN, 0.2), (0.6, f32::NAN)] {
+		assert!(Actuation::new(press, release).is_err(), "{press}, {release}");
+	}
+}
+
 #[test]
 fn a_dead_zone_zeroes_small_values_and_rescales_the_rest_to_full() {
 	let mut fixture = Fixture::new();
@@ -1448,13 +1531,13 @@ fn a_dead_zone_zeroes_small_values_and_rescales_the_rest_to_full() {
 		record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.9, 0.0).into()),
 		[Axis2::new(1.0, 0.0).into()]
 	);
-	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftTrigger", Value::Float(0.15)),
-		[Value::Bool(false)],
-		"a resting trigger stays false"
+	assert!(
+		record(&mut fixture, "Gamepad.LeftTrigger", Value::Float(0.15)).is_empty(),
+		"a resting trigger stays released"
 	);
+	// 0.54 is short of the default press point, but the dead zone rescales it to about 0.57 before actuation reads it.
 	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftTrigger", Value::Float(0.3)),
+		record(&mut fixture, "Gamepad.LeftTrigger", Value::Float(0.54)),
 		[Value::Bool(true)]
 	);
 }

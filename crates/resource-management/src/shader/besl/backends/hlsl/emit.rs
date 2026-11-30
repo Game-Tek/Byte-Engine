@@ -72,7 +72,7 @@ impl<'p> Generator<'p> {
 			if has_previous_parameter {
 				self.emit_separator(string);
 			}
-			string.push_str("float4 _besl_fragment_position : SV_Position");
+			let _ = write!(string, "float4 {FRAGMENT_POSITION_PARAMETER} : SV_Position");
 			has_previous_parameter = true;
 		}
 		for input in &self.raster_inputs {
@@ -83,6 +83,10 @@ impl<'p> Generator<'p> {
 			else {
 				continue;
 			};
+			// The pixel comes from the position parameter above, so it takes no parameter of its own.
+			if program.text(*name) == besl::PIXEL_BUILTIN {
+				continue;
+			}
 			if has_previous_parameter {
 				self.emit_separator(string);
 			}

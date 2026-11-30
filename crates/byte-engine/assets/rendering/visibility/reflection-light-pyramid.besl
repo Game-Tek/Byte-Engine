@@ -1,0 +1,50 @@
+// Builds the first mip of the reflection light pyramid, half the lit image's size, from the previous frame's lit image
+// with Jimenez's 13-tap downsample, as bloom builds its levels: five overlapping 2x2 blocks, the inner one weighted one
+// half and the outer four one eighth each. A plain 2x2 box would turn a reflection blocky as it moves between texels.
+
+use ::byte_engine::rendering::visibility::layouts::reflection_light_pyramid::*;
+
+// Reads the source `offset_x`, `offset_y` source texels away from `uv`.
+pyramid_light_tap: fn (pyramid: ReflectionLightPyramid, uv: vec2f, texel: vec2f, offset_x: f32, offset_y: f32) -> vec3f {
+	let sampled: vec4f = texture_lod(pyramid.source_light, uv + vec2f(offset_x, offset_y) * texel, 0.0);
+	return vec3f(sampled.x, sampled.y, sampled.z);
+}
+
+main: fn (input: StageInput, pyramid: ReflectionLightPyramid) -> void {
+	let coordinate: vec2u = input.thread_id;
+	let extent: vec2u = image_size(pyramid.level);
+	// The dispatch rounds up to whole workgroups, so threads past the level write nothing.
+	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
+		return;
+	}
+	let source_extent: vec2u = texture_size(pyramid.source_light);
+	let uv: vec2f = (vec2f(f32(coordinate.x), f32(coordinate.y)) + vec2f(0.5, 0.5)) / vec2f(f32(extent.x), f32(extent.y));
+	let texel: vec2f = vec2f(1.0 / f32(source_extent.x), 1.0 / f32(source_extent.y));
+
+	// Tap layout in source texels, with `e` at the destination texel's center:
+	//   a . b . c
+	//   . j . k .
+	//   d . e . f
+	//   . l . m .
+	//   g . h . i
+	let a: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0 - 2.0, 0.0 - 2.0);
+	let b: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0, 0.0 - 2.0);
+	let c: vec3f = pyramid_light_tap(pyramid, uv, texel, 2.0, 0.0 - 2.0);
+	let d: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0 - 2.0, 0.0);
+	let e: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0, 0.0);
+	let f: vec3f = pyramid_light_tap(pyramid, uv, texel, 2.0, 0.0);
+	let g: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0 - 2.0, 2.0);
+	let h: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0, 2.0);
+	let i: vec3f = pyramid_light_tap(pyramid, uv, texel, 2.0, 2.0);
+	let j: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0 - 1.0, 0.0 - 1.0);
+	let k: vec3f = pyramid_light_tap(pyramid, uv, texel, 1.0, 0.0 - 1.0);
+	let l: vec3f = pyramid_light_tap(pyramid, uv, texel, 0.0 - 1.0, 1.0);
+	let m: vec3f = pyramid_light_tap(pyramid, uv, texel, 1.0, 1.0);
+
+	// The inner block's corners get 1/8 each, `e` 4/32, the edge midpoints 2/32, and the corners 1/32: one in all.
+	let averaged: vec3f = (j + k + l + m) * 0.125
+		+ e * 0.125
+		+ (b + d + f + h) * 0.0625
+		+ (a + c + g + i) * 0.03125;
+	write(pyramid.level, coordinate, vec4f(averaged.x, averaged.y, averaged.z, 1.0));
+}

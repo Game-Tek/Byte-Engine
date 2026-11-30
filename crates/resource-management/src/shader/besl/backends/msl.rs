@@ -375,10 +375,10 @@ mod tests {
 				// The helper reports no bit for zero, like the BESL contract.
 				"find-lsb",
 				r#"
-				result: descriptor<{ type: u32, binding: 0, access: read_write }>;
+				result: descriptor<{ type: u32[], binding: 0, access: read_write }>;
 				main: fn () -> void {
 					let bits: u32 = 40;
-					result = find_lsb(bits);
+					result[0] = find_lsb(bits);
 				}
 				"#,
 				&["value == 0u ? 0xffffffffu : ctz(value)", "_besl_find_lsb(bits)"],
@@ -735,6 +735,37 @@ mod tests {
 					"_besl_stage_primitive_index=_besl_stage_primitive_index;",
 				],
 			),
+			(
+				// An input attachment keeps a placeholder entry in its set, so later IDs don't move, and the fragment
+				// reads it through a `[[color(n)]]` parameter, which helpers that read it receive too. `input.pixel`
+				// reads the one `[[position]]` parameter.
+				"input-attachments",
+				false,
+				INPUT_ATTACHMENT_FRAGMENT,
+				&[
+					"struct _set0{texture2d<float> _besl_unused_albedo [[id(0)]];texture2d<float> _besl_unused_packed [[id(1)]];};",
+					"constant _set0& set0 [[buffer(16)]],float4 besl_binding_albedo [[color(0)]],uint besl_binding_packed [[color(1)]])",
+					"float4 shade(float scale,constant _set0& set0,float4 besl_binding_albedo,uint besl_binding_packed)",
+					"shade(0.5,set0,besl_binding_albedo,besl_binding_packed)",
+					"return besl_binding_albedo*scale;",
+					"uint4(besl_binding_packed,0u,0u,0u).x",
+					"uint2 _besl_stage_pixel=uint2(_besl_fragment_position.xy);",
+				],
+				&["set0.albedo", "set0.packed"],
+			),
+			(
+				// Attachment parameters take the binding-global prefix, so a helper parameter named like an attachment
+				// neither redefines nor shadows it.
+				"input-attachment-namesakes",
+				false,
+				INPUT_ATTACHMENT_NAMESAKES_FRAGMENT,
+				&[
+					"float4 besl_binding_albedo [[color(0)]],uint besl_binding_packed [[color(1)]])",
+					"float4 shade(uint packed,constant _set0& set0,float4 besl_binding_albedo,uint besl_binding_packed)",
+					"return besl_binding_albedo*float(packed);",
+				],
+				&[],
+			),
 			// A fragment reads `input.thread_id` as the pixel it covers.
 			(
 				"fragment-pixel",
@@ -880,6 +911,25 @@ mod tests {
 			"float4 besl_kernel=set0.besl_constant.sample(set0.besl_constant_sampler, float2(0.0,0.0))"
 		);
 		assert_string_contains!(shader, "set0.besl_thread->besl_float3=scale(besl_kernel.x");
+	}
+
+	/// Verifies a BESL helper named like a `metal` integer function, as a Hammersley sequence names its bit
+	/// reversal, is prefixed, so its calls compile instead of being ambiguous with the `metal` overload.
+	#[compio::test]
+	async fn helpers_named_like_metal_functions_compile() {
+		let source = r#"
+			result: descriptor<{ type: u32[], binding: 0, access: write }>;
+			reverse_bits: fn (value: u32) -> u32 {
+				return value;
+			}
+			main: fn () -> void {
+				result[0] = reverse_bits(1);
+			}
+		"#;
+		let shader = lower_fixture(source, &ShaderGenerationSettings::compute(utils::Extent::line(1)));
+
+		assert_string_contains!(shader, "uint besl_reverse_bits(uint value)");
+		compile_natively(&shader, "besl-metal-function-namesake").await;
 	}
 
 	#[compio::test]

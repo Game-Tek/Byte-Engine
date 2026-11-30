@@ -330,26 +330,24 @@ impl Device {
 					"Invalid DX12 storage-buffer descriptor. The most likely cause is that the buffer was not created with storage usage."
 				);
 			}
-			WriteData::Image {
-				handle,
-				mip_level,
-				array_layer,
-				..
-			} => self.validate_image_descriptor_resource(shader_resource, handle, array_layer, mip_level),
+			WriteData::Image { handle, array_layer, .. } => {
+				self.validate_image_descriptor_resource(shader_resource, handle, array_layer)
+			}
 			WriteData::CombinedImageSampler { image_handle, .. } => {
-				self.validate_image_descriptor_resource(shader_resource, image_handle, None, None)
+				self.validate_image_descriptor_resource(shader_resource, image_handle, None)
 			}
 			_ => {}
 		}
 	}
 
-	/// Validates image usage, dimension metadata, and optional selected subresources.
+	/// Validates image usage, dimension metadata, and an optional selected layer.
+	///
+	/// A selected mip needs no check: a mip past the chain views the last mip.
 	pub(crate) fn validate_image_descriptor_resource(
 		&self,
 		shader_resource: ShaderResourceDescriptor,
 		image_handle: crate::BaseImageHandle,
 		layer: Option<u32>,
-		mip_level: Option<u32>,
 	) {
 		let image = self
 			.images
@@ -382,13 +380,6 @@ impl Device {
 		);
 		if shader_resource.kind() == ResourceKind::StorageImage {
 			self.validate_typed_uav_format_support(image.format, shader_resource.access());
-		}
-		if let Some(mip_level) = mip_level {
-			assert!(
-				mip_level < image.mip_levels,
-				"Invalid DX12 image descriptor mip level. The most likely cause is that the selected mip exceeds the image mip count. mip_level={mip_level}, mip_levels={}",
-				image.mip_levels,
-			);
 		}
 		if let Some(layer) = layer {
 			assert!(

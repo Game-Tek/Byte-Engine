@@ -257,6 +257,10 @@ impl Device {
 				break;
 			}
 			blend.RenderTarget[index] = Self::render_target_blend_desc(attachment.blend);
+			// An unwritten attachment keeps what earlier draws of the pass wrote, which later draws read back.
+			if !attachment.writes {
+				blend.RenderTarget[index].RenderTargetWriteMask = 0;
+			}
 			formats.RTFormats[index] = attachment_format(attachment.format);
 			formats.NumRenderTargets += 1;
 		}

@@ -39,8 +39,11 @@ impl ReflectionScene {
 }
 
 /// Renders `scene` into the half-resolution min depth pyramid the rays walk: mip zero holds half-resolution linear
-/// depth, and each of the four mips after it keeps the nearest nonzero depth of each 2x2 block, as the pyramid pass
-/// reduces them.
+/// depth, and each mip after it, down to one texel, keeps the nearest nonzero depth of each 2x2 block, as the pyramid
+/// passes reduce them.
+/// The mips of the fixture's min depth pyramid: its whole chain, from half of [`REFLECTION_EXTENT`] down to one texel.
+const REFLECTION_PYRAMID_MIP_COUNT: u32 = (REFLECTION_EXTENT / 2).ilog2() + 1;
+
 fn reflection_depth_pyramid(scene: ReflectionScene) -> Texture {
 	let half = REFLECTION_EXTENT / 2;
 	let mut depth: Vec<f32> = (0..half * half)
@@ -49,7 +52,7 @@ fn reflection_depth_pyramid(scene: ReflectionScene) -> Texture {
 	let texels = |depth: &[f32]| depth.iter().map(|&z| [z, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
 	let mut pyramid = Texture::from_texels(half, half, &texels(&depth));
 	let mut side = half;
-	for _ in 1..5 {
+	for _ in 1..REFLECTION_PYRAMID_MIP_COUNT {
 		let nearest_nonzero = |a: f32, b: f32| {
 			if a == 0.0 {
 				b
@@ -106,15 +109,37 @@ pub(super) fn floor_row_at(z: f32) -> u32 {
 		.expect("floor rows")
 }
 
-/// Traces the mirror reflection of the camera ray off the floor at full-resolution pixel `(column, row)`.
+/// The unexposed light every mip of the fixtures' reflection light pyramid holds, unlike any surface's, so a result
+/// shows whether a ray read the pyramid or the lit image.
+const BLURRED_COLOR: [f32; 3] = [0.75, 0.125, 3.0];
+
+/// Returns a reflection light pyramid whose six mips, from half of [`REFLECTION_EXTENT`] down, all hold
+/// [`BLURRED_COLOR`] multiplied by `exposure`.
+fn uniform_light_pyramid(exposure: f32) -> Texture {
+	let texel = [BLURRED_COLOR[0] * exposure, BLURRED_COLOR[1] * exposure, BLURRED_COLOR[2] * exposure, 1.0];
+	let mip = |level: u32| {
+		let side = ((REFLECTION_EXTENT / 2) >> level).max(1);
+		Texture::from_texels(side, side, &vec![texel; (side * side) as usize])
+	};
+	let mut pyramid = mip(0);
+	for level in 1..6 {
+		pyramid.add_mip(mip(level));
+	}
+	pyramid
+}
+
+/// Traces the reflection of the camera ray off the floor at full-resolution pixel `(column, row)`, for a floor of
+/// `roughness`.
 ///
-/// This frame draws `scene`, and the previous frame, from the same static camera, drew `previous_scene`. Returns
-/// the helper's unexposed radiance in RGB and its confidence in alpha.
+/// This frame draws `scene`, and the previous frame, from the same static camera, drew `previous_scene`. The
+/// previous frame's light pyramid holds [`BLURRED_COLOR`] everywhere. Returns the helper's unexposed radiance in RGB
+/// and its confidence in alpha.
 pub(super) fn trace_floor_reflection(
 	scene: ReflectionScene,
 	previous_scene: Option<ReflectionScene>,
 	column: u32,
 	row: u32,
+	roughness: f32,
 ) -> [f32; 4] {
 	const PREVIOUS_EXPOSURE: f32 = 2.0;
 	let executable = compile_with(
@@ -125,6 +150,8 @@ pub(super) fn trace_floor_reflection(
 				vec3f(inputs.position.x, inputs.position.y, inputs.position.z),
 				vec3f(0.0, 1.0, 0.0),
 				vec3f(inputs.direction.x, inputs.direction.y, inputs.direction.z),
+				(inputs.view_projection * vec4f(inputs.position.x, inputs.position.y, inputs.position.z, 1.0)).w,
+				inputs.roughness,
 				inputs.view_projection
 			);
 		}
@@ -139,6 +166,7 @@ pub(super) fn trace_floor_reflection(
 					Node::member("view_projection", "mat4f"),
 					Node::member("position", "vec4f"),
 					Node::member("direction", "vec4f"),
+					Node::member("roughness", "f32"),
 				]),
 				0,
 				true,
@@ -161,6 +189,7 @@ pub(super) fn trace_floor_reflection(
 		("view_projection", Value::Mat4F(column_major(ssgi_projection()))),
 		("position", Value::Vec4F([position[0], position[1], position[2], 1.0])),
 		("direction", Value::Vec4F(direction)),
+		("roughness", Value::F32(roughness)),
 	] {
 		inputs.write(member, value).expect("reflection inputs");
 	}
@@ -171,19 +200,26 @@ pub(super) fn trace_floor_reflection(
 		("history_valid", Value::U32(previous_scene.is_some() as u32)),
 		("previous_depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
 		("previous_depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
+		(
+			"max_steps",
+			Value::U32(crate::rendering::pipelines::visibility::render_pass::ReflectionSettings::default().max_steps),
+		),
 	] {
 		parameters.write(member, value).expect("reflection parameters");
 	}
 	// The fixture's pyramid starts at half of `REFLECTION_EXTENT` and halves exactly down to its last mip.
-	for level in 0..5 {
-		let scale = ((REFLECTION_EXTENT / 2) >> level) as f32;
+	for level in 0..REFLECTION_PYRAMID_MIP_COUNT {
+		let side = ((REFLECTION_EXTENT / 2) >> level) as f32;
 		parameters
 			.write(
-				Place::from("pyramid_inverse_extents").at(level),
-				Value::Vec4F([1.0 / scale, 1.0 / scale, 0.0, 0.0]),
+				Place::from("pyramid_inverse_extents").at(level as usize),
+				Value::Vec4F([1.0 / side, 1.0 / side, 0.5 / side, 0.5 / side]),
 			)
 			.expect("reflection pyramid scales");
 	}
+	parameters
+		.write("last_pyramid_level", Value::U32(REFLECTION_PYRAMID_MIP_COUNT - 1))
+		.expect("reflection pyramid's last level");
 	let mut depth_pyramid = reflection_depth_pyramid(scene);
 	let (mut previous_lit, mut previous_depth) = reflection_previous_frame(previous_scene.unwrap_or(scene), PREVIOUS_EXPOSURE);
 	let mut results = executable.buffer("results");
@@ -194,6 +230,8 @@ pub(super) fn trace_floor_reflection(
 	descriptors.bind_texture_with_sampler("depth_pyramid", &mut depth_pyramid, Sampler::nearest());
 	descriptors.bind_texture("previous_lit", &mut previous_lit);
 	descriptors.bind_texture("previous_depth", &mut previous_depth);
+	let mut light_pyramid = uniform_light_pyramid(PREVIOUS_EXPOSURE);
+	descriptors.bind_texture("previous_lit_pyramid", &mut light_pyramid);
 	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
 	results.read_as::<[f32; 4]>("reflection").expect("reflection result")
@@ -219,7 +257,7 @@ pub(super) fn reflection_rays_return_the_light_of_the_surface_they_hit() {
 		bar_z: None,
 	};
 	for z in [1.5, 2.0, 3.0] {
-		let reflection = trace_floor_reflection(wall, Some(wall), REFLECTION_EXTENT / 2, floor_row_at(z));
+		let reflection = trace_floor_reflection(wall, Some(wall), REFLECTION_EXTENT / 2, floor_row_at(z), 0.0);
 		assert_reflects(reflection, WALL_COLOR);
 	}
 
@@ -235,7 +273,7 @@ pub(super) fn reflection_rays_return_the_light_of_the_surface_they_hit() {
 		FLOOR_COLOR,
 		"The bar must not hide the ray's origin."
 	);
-	assert_reflects(trace_floor_reflection(barred, Some(barred), column, row), WALL_COLOR);
+	assert_reflects(trace_floor_reflection(barred, Some(barred), column, row, 0.0), WALL_COLOR);
 
 	let open_floor = ReflectionScene {
 		wall_z: None,
@@ -247,9 +285,22 @@ pub(super) fn reflection_rays_return_the_light_of_the_surface_they_hit() {
 		// The wall appeared this frame, so the previous frame holds no light for it.
 		("disoccluded wall", wall, Some(open_floor)),
 	] {
-		let reflection = trace_floor_reflection(scene, previous_scene, column, row);
+		let reflection = trace_floor_reflection(scene, previous_scene, column, row, 0.0);
 		assert_eq!(reflection[3], 0.0, "Expected the {name} ray to miss, found {reflection:?}.");
 	}
+}
+
+/// Verifies a rough floor's reflection of a wall reads the previous frame's light blurred to its cone, from the light
+/// pyramid, while a mirror floor's reads the wall's own pixel, and that the rough ray still hits.
+#[test]
+pub(super) fn rough_reflections_read_the_blurred_light_and_mirrors_read_their_pixel() {
+	let wall = ReflectionScene {
+		wall_z: Some(4.0),
+		bar_z: None,
+	};
+	let (column, row) = (REFLECTION_EXTENT / 2, floor_row_at(2.0));
+	assert_reflects(trace_floor_reflection(wall, Some(wall), column, row, 0.0), WALL_COLOR);
+	assert_reflects(trace_floor_reflection(wall, Some(wall), column, row, 0.65), BLURRED_COLOR);
 }
 
 /* Screen-space indirect diffuse */

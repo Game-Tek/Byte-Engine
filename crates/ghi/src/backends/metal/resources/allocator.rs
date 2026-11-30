@@ -110,6 +110,12 @@ impl Allocator {
 
 	/// Creates the texture `descriptor` describes, with the storage mode it names. Its contents are undefined.
 	pub(crate) fn texture(&mut self, descriptor: &mtl::MTLTextureDescriptor) -> Retained<ProtocolObject<dyn mtl::MTLTexture>> {
+		// A memoryless texture lives in tile memory, which no heap holds.
+		if descriptor.storageMode() == mtl::MTLStorageMode::Memoryless {
+			return self.device.newTextureWithDescriptor(descriptor).expect(
+				"Failed to create a memoryless Metal texture. The most likely cause is a transient image with a use other than render target and input attachment. Create transient images with only those uses.",
+			);
+		}
 		let requirements = self.device.heapTextureSizeAndAlignWithDescriptor(descriptor);
 		self.allocate("texture", descriptor.storageMode(), true, requirements, |heap, offset| {
 			// SAFETY: The allocator placed the texture inside the heap, at an offset aligned to the alignment Metal

@@ -738,6 +738,9 @@ pub enum Nodes<'a> {
 		count: Option<NonZeroU32>,
 		/// The name of the [`Nodes::Sampler`] that fixes a texture's sampler, or `None` when the application binds one.
 		sampler: Option<&'a str>,
+		/// The render pass attachment an `InputAttachment` reads, as its `attachment` property declares it, or `None`
+		/// when the descriptor declares none.
+		attachment: Option<u32>,
 	},
 	/// A sampler declared in BESL source, which texture descriptors name in their `sampler` property.
 	Sampler {

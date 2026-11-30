@@ -980,3 +980,207 @@ pub(super) fn dynamic_buffer_created_in_a_frame_has_a_copy_per_frame(context: &m
 	context.wait();
 	assert!(!ghi::context::Context::has_errors(context));
 }
+
+/// The views of the mip-chain scenario: every mip the larger extent holds, one more, and one far past either chain.
+const MIP_CHAIN_VIEWS: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 10];
+
+/// The view of the mip-chain scenario that lies past both chains.
+const PAST_CHAIN_VIEW: u32 = 10;
+
+/// Creates the mip-chain scenario's pipelines: one that fills the storage view of slot 0 with a pushed red value, and
+/// one that copies texel (0, 0) of the storage view of slot 0 to the texel of slot 1's row that a pushed index names.
+fn mip_chain_pipelines(
+	device: &mut impl ghi::context::Context,
+	fill_layout: &ghi::DescriptorSetLayout,
+	probe_layout: &ghi::DescriptorSetLayout,
+) -> (PipelineHandle, PipelineHandle) {
+	let fill = shader(
+		device,
+		"Mip Chain Fill",
+		ShaderTypes::Compute,
+		ShaderSource::PlatformNative {
+			glsl: "
+				#version 450
+				#pragma shader_stage(compute)
+				#extension GL_EXT_descriptor_heap : require
+				#extension GL_EXT_nonuniform_qualifier : require
+				layout(constant_id = 1984) const uint SET0 = 0u;
+				layout(push_constant) uniform PushConstants {
+					uvec2 sets[15];
+					layout(offset = 128) float value;
+				} push_constants;
+				layout(descriptor_heap, descriptor_stride = 64, rgba8) uniform image2D images[];
+				layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+				void main() {
+					imageStore(images[push_constants.sets[SET0].x], ivec2(gl_GlobalInvocationID.xy), vec4(push_constants.value, 0.0, 0.0, 1.0));
+				}
+			",
+			msl: r#"
+				#include <metal_stdlib>
+				using namespace metal;
+				struct Resources {
+					texture2d<float, access::write> image [[id(0)]];
+				};
+				kernel void compute_main(
+					uint2 gid [[thread_position_in_grid]],
+					constant Resources& resources [[buffer(16)]],
+					constant float& value [[buffer(15)]]) {
+					resources.image.write(float4(value, 0.0, 0.0, 1.0), gid);
+				}
+			"#,
+			msl_entry_point: "compute_main",
+			hlsl: r#"
+				cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; };
+				static RWTexture2D<float4> image = ResourceDescriptorHeap[_besl_sets[0].x];
+				struct PushConstant { float value; };
+				ConstantBuffer<PushConstant> push_constant : register(b0, space0);
+				[numthreads(1, 1, 1)]
+				void compute_main(uint3 gid : SV_DispatchThreadID) {
+					image[gid.xy] = float4(push_constant.value, 0.0, 0.0, 1.0);
+				}
+			"#,
+			hlsl_entry_point: "compute_main",
+		},
+		[ghi::ShaderDescriptorSet::new(fill_layout.clone())],
+	);
+	let probe = shader(
+		device,
+		"Mip Chain Probe",
+		ShaderTypes::Compute,
+		ShaderSource::PlatformNative {
+			glsl: "
+				#version 450
+				#pragma shader_stage(compute)
+				#extension GL_EXT_descriptor_heap : require
+				#extension GL_EXT_nonuniform_qualifier : require
+				layout(constant_id = 1984) const uint SET0 = 0u;
+				layout(push_constant) uniform PushConstants {
+					uvec2 sets[15];
+					layout(offset = 128) uint index;
+				} push_constants;
+				layout(descriptor_heap, descriptor_stride = 64, rgba8) uniform image2D images[];
+				layout(descriptor_heap, descriptor_stride = 64, rgba8) uniform readonly image2D read_images[];
+				layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+				void main() {
+					uint base = push_constants.sets[SET0].x;
+					imageStore(images[base + 1], ivec2(push_constants.index, 0), imageLoad(read_images[base], ivec2(0, 0)));
+				}
+			",
+			msl: r#"
+				#include <metal_stdlib>
+				using namespace metal;
+				struct Resources {
+					texture2d<float, access::read> probed [[id(0)]];
+					texture2d<float, access::write> results [[id(1)]];
+				};
+				kernel void compute_main(constant Resources& resources [[buffer(16)]], constant uint& index [[buffer(15)]]) {
+					resources.results.write(resources.probed.read(uint2(0, 0)), uint2(index, 0));
+				}
+			"#,
+			msl_entry_point: "compute_main",
+			hlsl: r#"
+				cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; };
+				static RWTexture2D<float4> probed = ResourceDescriptorHeap[_besl_sets[0].x];
+				static RWTexture2D<float4> results = ResourceDescriptorHeap[_besl_sets[0].x + 1u];
+				struct PushConstant { uint index; };
+				ConstantBuffer<PushConstant> push_constant : register(b0, space0);
+				[numthreads(1, 1, 1)]
+				void compute_main() {
+					results[uint2(push_constant.index, 0)] = probed[uint2(0, 0)];
+				}
+			"#,
+			hlsl_entry_point: "compute_main",
+		},
+		[ghi::ShaderDescriptorSet::new(probe_layout.clone())],
+	);
+	let push_constants = [PushConstantRange::new(0, 4)];
+	let [fill, probe] = [fill, probe].map(|shader| {
+		device.create_compute_pipeline(pipelines::compute::Builder::new(
+			&push_constants,
+			ShaderParameter::new(&shader, ShaderTypes::Compute),
+		))
+	});
+	(fill, probe)
+}
+
+pub(super) fn mip_chains_stop_at_one_texel(device: &mut impl ghi::context::Context, queue_handle: QueueHandle) {
+	//! Tests that an image asked for more mips than its extent allows holds the chain down to one texel, counts it
+	//! again when it is resized, and that a storage view of a mip past the chain writes and reads the last mip.
+	//!
+	//! Each frame fills every mip the image should hold with its own value through that mip's view, then fills the
+	//! view past the chain with another value, and reads texel (0, 0) through every view. A view reads its own value
+	//! only when its mip exists and is not the last one; the last mip and every view past it read the later value.
+
+	// The red value a fill through `view` writes. The view past the chain writes one no other view does.
+	let value = |view: u32| if view == PAST_CHAIN_VIEW { 250 } else { (view as u8 + 1) * 20 };
+
+	let storage = |slot, access| {
+		ghi::ShaderResourceDescriptor::single(ghi::ResourceSlot::new(slot), ghi::ResourceKind::StorageImage, access)
+	};
+	let fill_layout = ghi::DescriptorSetLayout::new("Mip Chain Fill", [storage(0, ghi::AccessPolicies::WRITE)]);
+	let probe_layout = ghi::DescriptorSetLayout::new(
+		"Mip Chain Probe",
+		[storage(0, ghi::AccessPolicies::READ), storage(1, ghi::AccessPolicies::WRITE)],
+	);
+	let (fill, probe) = mip_chain_pipelines(device, &fill_layout, &probe_layout);
+
+	let image = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage)
+			.name("Mip Chain")
+			.extent(Extent::rectangle(8, 4))
+			.mip_levels(16),
+	);
+	let results = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
+			.name("Mip Chain Probes")
+			.extent(Extent::rectangle(MIP_CHAIN_VIEWS.len() as u32, 1)),
+	);
+	// The sets are written once, for every view, before the image is resized.
+	let sets = MIP_CHAIN_VIEWS.map(|view| {
+		let fill_set = device.create_descriptor_set(None, &fill_layout);
+		let probe_set = device.create_descriptor_set(None, &probe_layout);
+		device.write(&[
+			ghi::DescriptorWrite::image_mip(fill_set, ghi::ResourceSlot::new(0), image, Layouts::General, view),
+			ghi::DescriptorWrite::image_mip(probe_set, ghi::ResourceSlot::new(0), image, Layouts::General, view),
+			ghi::DescriptorWrite::image(probe_set, ghi::ResourceSlot::new(1), results, Layouts::General),
+		]);
+		(view, fill_set, probe_set)
+	});
+	let frames = Frames::new(device, queue_handle);
+
+	// An 8x4 image holds 4 mips, down to 1x1, and the 32x32 it is resized to holds 6. Resizing to the extent the image
+	// already has keeps it.
+	let extents = [(Extent::rectangle(8, 4), 4), (Extent::square(32), 6)];
+	for (frame_index, (extent, mips)) in extents.into_iter().enumerate() {
+		let transfer = record_frame!(
+			device,
+			frames,
+			frame_index as u64,
+			frame | frame | frame.resize_image(image.into(), extent),
+			|recording| {
+				let fills = sets.iter().filter(|(view, ..)| *view < mips || *view == PAST_CHAIN_VIEW);
+				for &(view, fill_set, _) in fills {
+					let recording = recording.bind_compute_pipeline(fill);
+					recording.bind_descriptor_sets(&[fill_set]);
+					recording.write_push_constant(0, [f32::from(value(view)) / 255.0]);
+					recording.dispatch(DispatchExtent::new(extent.mip(view.min(mips - 1)), Extent::square(1)));
+				}
+				for (index, &(_, _, probe_set)) in sets.iter().enumerate() {
+					let recording = recording.bind_compute_pipeline(probe);
+					recording.bind_descriptor_sets(&[probe_set]);
+					recording.write_push_constant(0, [index as u32]);
+					recording.dispatch(DispatchExtent::new(Extent::square(1), Extent::square(1)));
+				}
+				transfer(recording, results)
+			}
+		);
+		device.wait();
+		assert!(!device.has_errors());
+
+		let probed = read_pixels(device, transfer).iter().map(|pixel| pixel.r).collect::<Vec<_>>();
+		let expected = MIP_CHAIN_VIEWS
+			.map(|view| value(if view < mips - 1 { view } else { PAST_CHAIN_VIEW }))
+			.to_vec();
+		assert_eq!(probed, expected, "extent {extent:?}");
+	}
+}

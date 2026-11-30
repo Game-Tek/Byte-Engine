@@ -60,12 +60,12 @@ impl Device {
 		let source_size = self.buffer(copy.source_buffer).size;
 		let image = &self.images[copy.destination_image.index() as usize];
 		assert!(
-			copy.destination_mip_level < image.mip_levels,
+			copy.destination_mip_level < image.mip_levels(),
 			"DX12 image copy names mip {} of an image with {} mips. The most likely cause is upload metadata that doesn't match the image. Copy into a mip the image has.",
 			copy.destination_mip_level,
-			image.mip_levels
+			image.mip_levels()
 		);
-		let (format, array_layers, mip_levels) = (image.format, image.array_layers.max(1), image.mip_levels);
+		let (format, array_layers, mip_levels) = (image.format, image.array_layers.max(1), image.mip_levels());
 		let mip_extent = crate::resources::image::mip_extent(image.extent, copy.destination_mip_level);
 		if let Some(region) = copy.destination_region {
 			region.validate(mip_extent, format, array_layers);

@@ -569,6 +569,24 @@ mod tests {
 				&[],
 			),
 			(
+				// Input attachments are images read at the pixel, which helpers take from the static copy of the
+				// position the entry point fills. `input.pixel` reads the same position.
+				"input-attachments",
+				ShaderTypes::Fragment,
+				INPUT_ATTACHMENT_FRAGMENT,
+				&[
+					"static Texture2D<float4> besl_binding_albedo = ResourceDescriptorHeap[_besl_sets[0].x];",
+					"static Texture2D<uint> besl_binding_packed = ResourceDescriptorHeap[_besl_sets[0].x+1u];",
+					"static float4 _besl_fragment_position;",
+					"float4 _besl_fragment_position_input : SV_Position",
+					"_besl_fragment_position=_besl_fragment_position_input;",
+					"return besl_binding_albedo.Load(int3(int2(_besl_fragment_position.xy), 0))*scale;",
+					"uint4(besl_binding_packed.Load(int3(int2(_besl_fragment_position.xy), 0)), 0u, 0u, 0u).x",
+					"uint2 pixel=uint2(_besl_fragment_position.xy);",
+				],
+				&["_besl_stage_pixel"],
+			),
+			(
 				// A fragment reads `input.thread_id` from its `SV_Position`.
 				"fragment-pixel",
 				ShaderTypes::Fragment,
@@ -1322,7 +1340,7 @@ mod tests {
 			let second = shader.find(": TEXCOORD1").expect("Expected each stage to declare location 1");
 			assert!(position < first && first < second, "{shader}");
 		}
-		assert_string_contains!(pixel, "(float4 _besl_fragment_position : SV_Position,");
+		assert_string_contains!(pixel, "(float4 _besl_fragment_position_input : SV_Position,");
 
 		compile_dxil(&vertex, "linked-vertex", ShaderTypes::Vertex);
 		compile_dxil(&pixel, "linked-pixel", ShaderTypes::Fragment);

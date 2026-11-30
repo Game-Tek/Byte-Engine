@@ -33,6 +33,10 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 /// material evaluation mode runs them.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
+/// The raster pipelines and the vertex shader of `deferred` material evaluation's render pass, named as their assets'
+/// stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
+pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-vertex"];
+
 /// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
 /// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
 /// pipeline from [`super::super::ray_tracing::HitShading`].
@@ -105,8 +109,8 @@ pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many directional lights cast shadows, from 1
 /// through 4. Above 1, the project builds the code for the suns after the first into the sun visibility shaders.
 pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines` or
-/// `uber`. See [`MaterialEvaluationMode`].
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines`,
+/// `uber`, or `deferred`. See [`MaterialEvaluationMode`].
 pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
 
 /// The `MaterialEvaluationMode` enum chooses how the visibility pipeline shades the materials the visibility buffer
@@ -122,6 +126,18 @@ pub enum MaterialEvaluationMode {
 	/// The bake joins every material variant into one shader per phase, which one pass of screen tiles runs without
 	/// prepasses. See [`super::super::VisibilityShaderGenerator::uber_program`].
 	Uber,
+	/// Like [`Self::Uber`], but the opaque phase's two shaders write a G-buffer in one render pass, and a lighting shader
+	/// lights every pixel from it in the same pass, so neither shader holds the other's code. See
+	/// [`super::super::VisibilityShaderGenerator::lighting_program`].
+	Deferred,
+}
+
+impl MaterialEvaluationMode {
+	/// Reports whether the bake assembles the uber material evaluation shaders, so material resources keep their graph
+	/// instead of an evaluation shader of their own.
+	pub(crate) const fn assembles_materials(self) -> bool {
+		matches!(self, Self::Uber | Self::Deferred)
+	}
 }
 
 impl std::str::FromStr for MaterialEvaluationMode {
@@ -131,15 +147,17 @@ impl std::str::FromStr for MaterialEvaluationMode {
 		match name {
 			"pipelines" => Ok(Self::Pipelines),
 			"uber" => Ok(Self::Uber),
+			"deferred" => Ok(Self::Deferred),
 			_ => Err(format!(
-				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is neither `pipelines` nor `uber`. Set it to one of the two in `config.json`."
+				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is not `pipelines`, `uber`, or `deferred`. Set it to one of the three in `config.json`."
 			)),
 		}
 	}
 }
 
-/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`], which only
-/// [`MaterialEvaluationMode::Uber`] uses. They are resources with no asset behind them: the bake assembles each from
+/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`], which
+/// [`MaterialEvaluationMode::Uber`] and [`MaterialEvaluationMode::Deferred`] use; in the latter the opaque ones are the
+/// surface shaders that write the G-buffer. They are resources with no asset behind them: the bake assembles each from
 /// every material variant of its kind the store holds.
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
 	ASSEMBLED_SHADERS[3],
@@ -216,12 +234,16 @@ pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_
 /// holds whose graph displaces, with one arm per distinct `displacement` program.
 pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[2];
 
+/// The ID of the deferred lighting shader, which only [`MaterialEvaluationMode::Deferred`] uses. The bake assembles it
+/// with the uber shaders, though it holds no material's arm.
+pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[7];
+
 /// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`].
 const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1;
 
 /// Every assembled shader: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`], which every mode bakes, then the
-/// [`UBER_MATERIAL_SHADERS`].
-const ASSEMBLED_SHADERS: [&str; 7] = [
+/// [`UBER_MATERIAL_SHADERS`], then the [`LIGHTING_SHADER`].
+const ASSEMBLED_SHADERS: [&str; 8] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/displacement.uber",
@@ -229,6 +251,7 @@ const ASSEMBLED_SHADERS: [&str; 7] = [
 	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
+	"byte_engine/rendering/visibility/material-lighting.uber",
 ];
 
 /// The `VisibilityFeatures` struct records which optional visibility features a project builds into its shaders.
@@ -320,7 +343,7 @@ impl VisibilityFeatures {
 	/// # Panics
 	///
 	/// Panics when a feature parameter is neither `true` nor `false`, the shadowed sun count is not 1 through 4, or
-	/// the material evaluation mode is neither `pipelines` nor `uber`.
+	/// the material evaluation mode is not `pipelines`, `uber`, or `deferred`.
 	pub fn from_parameters(parameters: impl Parameters) -> Self {
 		let defaults = Self::default();
 		let built_in = |name: &str, default: bool| {
@@ -382,7 +405,7 @@ impl VisibilityFeatures {
 	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
 	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
 	/// its own.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 18] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 19] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
@@ -440,6 +463,14 @@ impl VisibilityFeatures {
 				&MATERIAL_PREPASS_PIPELINES,
 				self.material_evaluation == MaterialEvaluationMode::Pipelines,
 			),
+			// No shader reads a member of this name; the row only keeps the deferred render pass's assets out of other
+			// modes' bakes.
+			(
+				"deferred_render_pass",
+				"visibility/",
+				&DEFERRED_PIPELINES,
+				self.material_evaluation == MaterialEvaluationMode::Deferred,
+			),
 		]
 	}
 
@@ -463,7 +494,8 @@ impl VisibilityFeatures {
 	pub fn assembled_resources(&self) -> &'static [&'static str] {
 		match self.material_evaluation {
 			MaterialEvaluationMode::Pipelines => &ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS],
-			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS,
+			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS + UBER_MATERIAL_SHADERS.len()],
+			MaterialEvaluationMode::Deferred => &ASSEMBLED_SHADERS,
 		}
 	}
 
@@ -865,14 +897,22 @@ mod tests {
 	#[test]
 	fn material_evaluation_mode_keeps_its_own_assets() {
 		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
-		let (pipelines, uber) = (mode("pipelines"), mode("uber"));
+		let (pipelines, uber, deferred) = (mode("pipelines"), mode("uber"), mode("deferred"));
 
 		assert_eq!(pipelines.material_evaluation, MaterialEvaluationMode::Pipelines);
 		assert_eq!(uber.material_evaluation, MaterialEvaluationMode::Uber);
+		assert_eq!(deferred.material_evaluation, MaterialEvaluationMode::Deferred);
 		for asset in ["pixel-mapping.pipeline", "material-count.besl", "material-offset.pipeline"] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(!pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
+			assert!(deferred.excludes(&id), "asset: {asset}");
+		}
+		for asset in ["deferred-surface.pipeline", "deferred-lighting.pipeline", "deferred-vertex.besl"] {
+			let id = format!("byte_engine/rendering/visibility/{asset}");
+			assert!(pipelines.excludes(&id), "asset: {asset}");
+			assert!(uber.excludes(&id), "asset: {asset}");
+			assert!(!deferred.excludes(&id), "asset: {asset}");
 		}
 		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER]].concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);
@@ -880,10 +920,14 @@ mod tests {
 			uber.assembled_resources(),
 			[&every_mode[..], &UBER_MATERIAL_SHADERS[..]].concat()
 		);
+		assert_eq!(
+			deferred.assembled_resources(),
+			[&every_mode[..], &UBER_MATERIAL_SHADERS[..], &[LIGHTING_SHADER]].concat()
+		);
 	}
 
 	#[test]
-	#[should_panic(expected = "neither `pipelines` nor `uber`")]
+	#[should_panic(expected = "not `pipelines`, `uber`, or `deferred`")]
 	fn material_evaluation_mode_rejects_other_names() {
 		VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, "ubershader")][..]);
 	}

@@ -58,9 +58,15 @@ ReflectionParameters: struct {
 	history_valid: u32,
 	previous_depth_unproject_numerator: f32,
 	previous_depth_unproject_denominator_offset: f32,
-	// One over each min depth pyramid mip's extent in x and y, mip zero first, which turn a cell into the coordinate a
-	// reflection ray reads it at.
-	pyramid_inverse_extents: vec4f[5],
+	// One over each min depth pyramid mip's extent in x and y, and half of it in z and w, mip zero first: a reflection
+	// ray reads cell `c` at `c * xy + zw`.
+	pyramid_inverse_extents: vec4f[13],
+	// The most depth reads a reflection ray takes before it misses.
+	max_steps: u32,
+	// The roughness from which pixels trace no reflection ray and reflect only the environment.
+	max_roughness: f32,
+	// The min depth pyramid's last mip, the coarsest a reflection ray climbs to.
+	last_pyramid_level: u32,
 }
 
 // The backdrop's light blends between pixels, so a refracted lookup moves smoothly. Its depth reads the pixel it falls
@@ -71,6 +77,9 @@ backdrop_texel: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }
 // the screen's edge the image repeats mirrored, so a ray that leaves the screen keeps finding plausible depth instead
 // of the edge texel smeared outward.
 reflection_texel: sampler<{ filter: nearest, mip_filter: nearest, address: mirror }>;
+// A reflection wider than a pixel reads the blurred light between two pyramid mips, so its blur grows smoothly with
+// roughness and distance.
+reflection_light: sampler<{ filter: linear, mip_filter: linear, address: clamp }>;
 
 MaterialEvaluation: layer {
 	lit_map: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 0, access: read_write }>;
@@ -113,13 +122,16 @@ MaterialEvaluation: layer {
 	// The reactive mask: how little temporal antialiasing trusts its history at each pixel. A blended surface raises it
 	// to its coverage, held to 0.9; the velocity stage clears it.
 	reactive_map: descriptor<{ type: StorageImage<r8>, binding: 22, access: write }>;
+	// The previous frame's light blurred into the reflection light pyramid: mip 0 is half the lit image's size, and
+	// each mip after it half the one before. Reflections wider than a pixel read it. See `reflections.rs`.
+	previous_lit_pyramid: descriptor<{ type: Texture2D, binding: 23, access: read, sampler: reflection_light }>;
 	// One image per power-of-two size class of cone maps and point cube faces, from 128 texels per side up to 2048. A
 	// light reads the image of its `shadow_size_class`. Arrayed bindings take `count` flat slots, so they sit past every
 	// other binding of the layers a shader takes with this one.
-	cone_shadow_maps: descriptor<{ type: Texture2DArray, binding: 23, access: read, count: 5 }>;
-	point_shadow_maps: descriptor<{ type: TextureCubeArray, binding: 24, access: read, count: 5 }>;
+	cone_shadow_maps: descriptor<{ type: Texture2DArray, binding: 24, access: read, count: 5 }>;
+	point_shadow_maps: descriptor<{ type: TextureCubeArray, binding: 25, access: read, count: 5 }>;
 	// The renderer's debug target pool, which the shown debug views of material evaluation write; see `debug_views.rs`.
 	// An arrayed binding takes `count` flat slots, so it sits past every other binding of the layers a
 	// shader takes with this one.
-	debug_view_targets: descriptor<{ type: StorageImage, binding: 25, access: write, count: 15 }>;
+	debug_view_targets: descriptor<{ type: StorageImage, binding: 26, access: write, count: 15 }>;
 }

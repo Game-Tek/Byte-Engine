@@ -101,7 +101,7 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		attachments: &[graphics_hardware_interface::AttachmentInformation],
 	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
 		assert!(
-			!self.active_rendering && self.pending_rendering.is_none(),
+			!self.active_rendering && self.render_pass.is_none(),
 			"A Vulkan render pass is already active. The most likely cause is that start_render_pass was called twice without end_render_pass.",
 		);
 		for attachment in attachments {
@@ -113,17 +113,30 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			}
 		}
 		let transition_scratch = std::mem::take(&mut self.transition_updates);
-		self.consume_resources(
+		self.vulkan_consume_resources(
 			transition_scratch,
-			attachments.iter().map(|attachment| Consumption {
-				handle: Handles::Image(self.get_attachment_image_handle(attachment)),
-				stages: crate::Stages::FRAGMENT,
-				access: if attachment.loads() {
-					crate::AccessPolicies::READ_WRITE
-				} else {
-					crate::AccessPolicies::WRITE
-				},
-				layout: attachment.layout,
+			attachments.iter().map(|attachment| {
+				let handle = self.get_attachment_image_handle(attachment);
+				let mut consumption = self.to_vulkan_consumption(Consumption {
+					handle: Handles::Image(handle),
+					stages: crate::Stages::FRAGMENT,
+					access: if attachment.loads() {
+						crate::AccessPolicies::READ_WRITE
+					} else {
+						crate::AccessPolicies::WRITE
+					},
+					layout: attachment.layout,
+				});
+				// An attachment that draws read back through input attachments takes the local-read layout for the
+				// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
+				// attachment read nor the descriptors that read it need a layout transition inside rendering.
+				let layout = self.attachment_layout(attachment);
+				if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
+					consumption.layout = layout;
+					consumption.stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+					consumption.access |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
+				}
+				consumption
 			}),
 		)
 		.apply(self);
@@ -148,10 +161,18 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		}
 		self.active_render_extent = extent;
 		// Delay vkCmdBeginRendering until the first draw so descriptor resources can transition outside rendering.
-		self.pending_rendering = Some((extent, attachments.iter().copied().collect()));
+		self.render_pass = Some((extent, attachments.iter().copied().collect()));
 		// No barrier may run inside rendering, so the pass's draws form one unordered group: the first consumption of a
-		// resource plans its barrier before rendering begins, and later draws record none for it.
-		self.unordered_group = Some(SmallVec::new());
+		// resource plans its barrier before rendering begins, and later draws record none for it. The attachments in
+		// the local-read layout were readied above for the input attachments that read them, so those descriptors
+		// record none either; attachment reads order their accesses inside the pass.
+		self.unordered_group = Some(
+			attachments
+				.iter()
+				.filter(|attachment| self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ)
+				.map(|attachment| Handles::Image(self.get_attachment_image_handle(attachment)))
+				.collect(),
+		);
 		self
 	}
 
@@ -320,7 +341,7 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			let source_buffer = self.get_buffer(self.get_internal_buffer_handle(copy.source_buffer)).buffer;
 			let destination_image = self.get_image(self.get_internal_base_image_handle(copy.destination_image));
 			assert!(
-				copy.destination_mip_level < destination_image.mip_levels,
+				copy.destination_mip_level < destination_image.mip_levels(),
 				"Vulkan texture copy mip level is out of range. The most likely cause is that the upload metadata does not match the allocated image."
 			);
 			// A region copy writes one rectangle of the base level; any other copy writes the whole mip.

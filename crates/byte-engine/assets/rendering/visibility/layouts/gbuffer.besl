@@ -1,0 +1,15 @@
+// The descriptor set the deferred lighting shader reads the G-buffer through: the color attachments the surface
+// shaders wrote earlier in the same render pass, at the pixel each fragment shades. Each `attachment` is the
+// attachment's index in the pass; the rendering reference's deferred G-buffer lists what each one holds.
+
+GBuffer: layer {
+	surface_albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+	surface_normal: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
+	surface_emission: descriptor<{ type: InputAttachment, binding: 2, access: read, attachment: 2 }>;
+	surface_geometry: descriptor<{ type: InputAttachment<r32ui>, binding: 3, access: read, attachment: 3 }>;
+	surface_indirect: descriptor<{ type: InputAttachment<r32ui>, binding: 4, access: read, attachment: 4 }>;
+	surface_scattering: descriptor<{ type: InputAttachment, binding: 5, access: read, attachment: 5 }>;
+	// The scene's reverse-Z depth, which the visibility pass wrote before the render pass began. It isn't an
+	// attachment, so it takes no tile memory; the lighting shader reads it at its own pixel.
+	visibility_depth: descriptor<{ type: Texture2D, binding: 6, access: read }>;
+}

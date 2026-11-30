@@ -1,5 +1,6 @@
 mod backdrop;
 mod coverage;
+mod deferred;
 mod displacement;
 mod environment;
 mod material;
@@ -10,6 +11,7 @@ mod ssgi;
 
 pub(crate) use backdrop::*;
 pub(crate) use coverage::*;
+pub(crate) use deferred::*;
 pub(crate) use displacement::*;
 pub(crate) use environment::*;
 pub(crate) use material::*;

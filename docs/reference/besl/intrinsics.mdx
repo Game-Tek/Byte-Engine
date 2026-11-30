@@ -166,11 +166,13 @@ use the shared intrinsics.
 
 ## Fragment stage
 
-The fragment stage adds derivative information for this intrinsic:
+The fragment stage adds derivative information and reads of the render pass's
+attachments:
 
 | Name | Signature | Explanation |
 | --- | --- | --- |
 | `fwidth` | `fwidth(f32 value) -> f32` | Returns the sum of the absolute horizontal and vertical derivatives. The VM returns deterministic `0.0` because it doesn't execute neighboring fragment lanes. |
+| `load` | `load(InputAttachment) -> vec4f`; `load(InputAttachment<r32ui>) -> vec4u` | Returns the value an earlier draw of the render pass wrote to an [input attachment](/docs/reference/besl/interface#input-attachments) at the fragment's pixel. An `r32ui` attachment returns its texel in `x`. |
 
 `discard` is a fragment-oriented statement, not an intrinsic. See
 [control flow](/docs/reference/besl/language#control-flow).

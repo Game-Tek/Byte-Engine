@@ -230,8 +230,14 @@ pub(crate) fn build_raster_pipeline(
 				BlendMode::Alpha => (true, vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
 				BlendMode::Premultiplied => (true, vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
 			};
+			// An unwritten attachment keeps what earlier draws of the pass wrote, which later draws read back.
+			let color_write_mask = if attachment.writes {
+				vk::ColorComponentFlags::RGBA
+			} else {
+				vk::ColorComponentFlags::empty()
+			};
 			vk::PipelineColorBlendAttachmentState::default()
-				.color_write_mask(vk::ColorComponentFlags::RGBA)
+				.color_write_mask(color_write_mask)
 				.blend_enable(blend_enable)
 				.src_color_blend_factor(src_color_blend_factor)
 				.src_alpha_blend_factor(vk::BlendFactor::ONE)

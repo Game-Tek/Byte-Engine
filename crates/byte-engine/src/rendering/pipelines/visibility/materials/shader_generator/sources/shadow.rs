@@ -74,23 +74,25 @@ compute_shadow_rotation: fn (texel_direction: vec3f) -> vec2f16 {
 
 // Adds one texel of the cone tent's 4x4 block to `lit`: its tent weight when the receiver plane at its center lies in
 // front of `stored_depth`, or when the texel lies off the map or the plane there lies past the far plane, which count as
-// lit. `texel` is the texel's position in texels, an integer, and `shadow_texel_position` the
-// receiver's.
+// lit. `offset` is the texel's column and row in the block, from zero to three. `receiver_offset` is the receiver's
+// position in the block, in texels from the first texel's corner, so a texel's tent weight on each axis is two less
+// its center's distance from it. The receiver plane's depth is affine in the texel: `first_depth` at the first texel's
+// center, plus `depth_step` per column and row. A texel lies on the map when its offset is at least `inside_low` and
+// below `inside_high` on both axes.
 pub(crate) const CONE_SHADOW_TENT_TEXEL_SOURCE: &str = r#"
 cone_shadow_tent_texel: fn (
 	lit: f32,
 	stored_depth: f32,
-	texel: vec2f,
-	shadow_texel_position: vec2f,
-	shadow_uv: vec2f,
-	surface_depth: f32,
-	receiver_plane_depth_gradient: vec2f,
-	shadow_map_extent_f: vec2f
+	offset: vec2f,
+	receiver_offset: vec2f,
+	first_depth: f32,
+	depth_step: vec2f,
+	inside_low: vec2f,
+	inside_high: vec2f
 ) -> f32 {
-	let weight: f32 = (2.0 - abs(texel.x + 0.5 - shadow_texel_position.x)) * (2.0 - abs(texel.y + 0.5 - shadow_texel_position.y));
-	let inside: bool = texel.x >= 0.0 && texel.y >= 0.0 && texel.x < shadow_map_extent_f.x && texel.y < shadow_map_extent_f.y;
-	let tap_depth: f32 = surface_depth
-		+ dot(receiver_plane_depth_gradient, (texel + vec2f(0.5, 0.5)) / shadow_map_extent_f - shadow_uv);
+	let weight: f32 = (2.0 - abs(offset.x + 0.5 - receiver_offset.x)) * (2.0 - abs(offset.y + 0.5 - receiver_offset.y));
+	let inside: bool = offset.x >= inside_low.x && offset.y >= inside_low.y && offset.x < inside_high.x && offset.y < inside_high.y;
+	let tap_depth: f32 = first_depth + depth_step.x * offset.x + depth_step.y * offset.y;
 	return lit + weight * (if (inside && tap_depth >= 0.0) { step(stored_depth, tap_depth) } else { 1.0 });
 }
 "#;
@@ -134,24 +136,32 @@ sample_cone_shadow_tent: fn (
 	let row1: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y + 1.0, 0.0, extent.y - 1.0)), shadow_layer);
 	let row2: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y + 2.0, 0.0, extent.y - 1.0)), shadow_layer);
 	let row3: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y + 3.0, 0.0, extent.y - 1.0)), shadow_layer);
-	let gradient: vec2f = receiver_plane_depth_gradient;
+	// What every tap shares is worked out once: the receiver plane's depth at the first texel's center and its change per
+	// texel, which turn each tap's depth into a multiply-add instead of a division and a dot product, and the block's
+	// columns and rows that lie on the map.
+	let receiver_offset: vec2f = receiver - first;
+	let depth_step: vec2f = vec2f(receiver_plane_depth_gradient.x / extent.x, receiver_plane_depth_gradient.y / extent.y);
+	let first_depth: f32 = surface_depth
+		+ dot(receiver_plane_depth_gradient, (first + vec2f(0.5, 0.5)) / extent - shadow_uv);
+	let inside_low: vec2f = vec2f(0.0, 0.0) - first;
+	let inside_high: vec2f = extent - first;
 	let lit: f32 = 0.0;
-	lit = cone_shadow_tent_texel(lit, row0.x, first, receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row0.y, first + vec2f(1.0, 0.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row0.z, first + vec2f(2.0, 0.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row0.w, first + vec2f(3.0, 0.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row1.x, first + vec2f(0.0, 1.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row1.y, first + vec2f(1.0, 1.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row1.z, first + vec2f(2.0, 1.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row1.w, first + vec2f(3.0, 1.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row2.x, first + vec2f(0.0, 2.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row2.y, first + vec2f(1.0, 2.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row2.z, first + vec2f(2.0, 2.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row2.w, first + vec2f(3.0, 2.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row3.x, first + vec2f(0.0, 3.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row3.y, first + vec2f(1.0, 3.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row3.z, first + vec2f(2.0, 3.0), receiver, shadow_uv, surface_depth, gradient, extent);
-	lit = cone_shadow_tent_texel(lit, row3.w, first + vec2f(3.0, 3.0), receiver, shadow_uv, surface_depth, gradient, extent);
+	lit = cone_shadow_tent_texel(lit, row0.x, vec2f(0.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row0.y, vec2f(1.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row0.z, vec2f(2.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row0.w, vec2f(3.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row1.x, vec2f(0.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row1.y, vec2f(1.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row1.z, vec2f(2.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row1.w, vec2f(3.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row2.x, vec2f(0.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row2.y, vec2f(1.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row2.z, vec2f(2.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row2.w, vec2f(3.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row3.x, vec2f(0.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row3.y, vec2f(1.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row3.z, vec2f(2.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, row3.w, vec2f(3.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
 	return lit / 16.0;
 }
 "#;
@@ -473,7 +483,9 @@ sample_point_shadow: fn (
 	if (distance_squared <= 0.0) {
 		return 1.0;
 	}
-	let view: View = scene.views.views[shadow_view_index];
+	// Only the light view's depth range is read, not its whole record.
+	let near: f32 = scene.views.views[shadow_view_index].near;
+	let far: f32 = scene.views.views[shadow_view_index].far;
 	let receiver_distance: f32 = sqrt(distance_squared);
 	let center_direction: vec3f = light_to_surface / receiver_distance;
 	let pcf_rotation: vec2f16 = compute_shadow_rotation(point_shadow_texel_direction(center_direction, shadow_map_resolution));
@@ -515,14 +527,14 @@ sample_point_shadow: fn (
 		let inverse_center_face_distance: f32 = 1.0
 			/ max(max(abs(light_to_surface.x), abs(light_to_surface.y)), abs(light_to_surface.z));
 		// The taps are written out, so their eight cube reads are in flight together.
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(0), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(1), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(2), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(3), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(4), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(5), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(6), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, view.near, view.far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(7), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(0), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(1), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(2), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(3), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(4), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(5), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(6), pcf_rotation);
+		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(7), pcf_rotation);
 	} else {
 		// One pass per set bit, like the light loop. The compiler cannot count these passes, so this rare path stays a
 		// compact loop. Written out, its eight taps doubled the kernel's spill and added reloads to the light loop, which made
@@ -538,8 +550,8 @@ sample_point_shadow: fn (
 				bitangent,
 				light_to_surface,
 				receiver_plane_normal,
-				view.near,
-				view.far,
+				near,
+				far,
 				point_shadow_poisson_offset(find_lsb(taps)),
 				pcf_rotation
 			);

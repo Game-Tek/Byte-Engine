@@ -63,6 +63,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 	let mut memory_class = None;
 	let mut count = None;
 	let mut sampler = None;
+	let mut attachment = None;
 
 	loop {
 		if iterator.clone().next().copied() == Some("}") {
@@ -88,6 +89,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 			"memory" => memory_class.is_some(),
 			"count" => count.is_some(),
 			"sampler" => sampler.is_some(),
+			"attachment" => attachment.is_some(),
 			_ => false,
 		};
 		if repeated {
@@ -127,9 +129,12 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 						))
 					})?;
 					// Which formats a texture takes is the lexer's to check; see `resolve_descriptor_type`.
-					if !matches!(resource_type, "StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D") {
+					if !matches!(
+						resource_type,
+						"StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D" | "InputAttachment"
+					) {
 						return Err(syntax_error(format!(
-							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a texel format was attached to a resource that isn't a StorageImage, StorageImageArray, Texture2D, or Texture3D. Remove the format."
+							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a texel format was attached to a resource that isn't a StorageImage, StorageImageArray, Texture2D, Texture3D, or InputAttachment. Remove the format."
 						)));
 					}
 					Some(format)
@@ -187,6 +192,9 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 					))
 				})?);
 			}
+			// Which descriptors take an attachment, and which indices are valid, is the lexer's to check; see
+			// `resolve_descriptor_type`.
+			"attachment" => attachment = Some(next_u32(&mut iterator, "attachment index", "attachment")?),
 			_ => {
 				return Err(syntax_error(format!(
 					"Unknown property `{key}` in descriptor {name}. The most likely cause is that the property name is misspelled."
@@ -243,6 +251,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 				memory_class,
 				count,
 				sampler,
+				attachment,
 			},
 		},
 		iterator,

@@ -53,7 +53,7 @@ use super::render_pass::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
 	DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, FrameWork, GiSettings, GtaoSettings, IndirectDiffuseSource, MAX_SURFEL_RAY_BUDGET,
-	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing,
+	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing, ReflectionSettings,
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
 	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
 	create_backdrop_targets, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
@@ -898,6 +898,7 @@ pub struct VisibilityPipelineManager {
 	/// selected.
 	reported_surfel_gi_fallback: bool,
 	contact_shadow: Configured<ContactShadowSettings>,
+	reflections: Configured<ReflectionSettings>,
 	lod: Configured<LodSettings>,
 	/// Decides which meshes load finer detail levels and whose finer levels to release for room.
 	mesh_residencies: MeshResidencies,
@@ -943,6 +944,7 @@ impl VisibilityPipelineManager {
 		surfel_gi_configuration: ConfigurationPort,
 		probe_gi_configuration: ConfigurationPort,
 		contact_shadow_configuration: ConfigurationPort,
+		reflection_configuration: ConfigurationPort,
 		lod_configuration: ConfigurationPort,
 		settings: VisibilityPipelineSettings,
 	) -> Self {
@@ -985,12 +987,20 @@ impl VisibilityPipelineManager {
 			ContactShadowSettings::SETTINGS,
 			ContactShadowSettings::default(),
 		);
+		let reflections = Configured::new(
+			reflection_configuration,
+			ReflectionSettings::SETTINGS,
+			ReflectionSettings::default(),
+		);
 		let lod = Configured::new(lod_configuration, LodSettings::SETTINGS, LodSettings::default());
 		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
 		let blue_noise = create_blue_noise_texture(context, queue);
 		let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
-		if settings.features().material_evaluation == MaterialEvaluationMode::Uber {
+		if settings.features().material_evaluation.assembles_materials() {
 			loader.request_uber_shaders();
+		}
+		if settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
+			loader.request_lighting_shader();
 		}
 		// Every mode tests masked materials in the coverage shaders, and moves displaced vertices in the displacement
 		// shader.
@@ -1145,7 +1155,7 @@ impl VisibilityPipelineManager {
 			posed_uv_copies_recorded: false,
 			loaded_materials: Vec::new(),
 			uber_shaders: [None, None, None, None],
-			uber_shaders_loading: [settings.features().material_evaluation == MaterialEvaluationMode::Uber; 4],
+			uber_shaders_loading: [settings.features().material_evaluation.assembles_materials(); 4],
 			coverage_arms: PublishedArms::LOADING,
 			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),
@@ -1185,6 +1195,7 @@ impl VisibilityPipelineManager {
 			rebuild_scratch: Vec::new(),
 			reported_surfel_gi_fallback: false,
 			contact_shadow,
+			reflections,
 			lod,
 			mesh_residencies: MeshResidencies::default(),
 			recorded_sinks: SmallVec::new(),
@@ -1514,6 +1525,7 @@ impl VisibilityPipelineManager {
 		self.gi.drain();
 		self.surfel_gi.drain();
 		self.probe_gi.drain();
+		self.reflections.drain();
 		let features = self.settings.features();
 		// A feature left out of the shaders stays off, whatever the runtime asks for.
 		self.contact_shadow.drain_constrained(|mut settings| {

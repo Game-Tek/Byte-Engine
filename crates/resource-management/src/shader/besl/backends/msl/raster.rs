@@ -164,7 +164,9 @@ impl<'p> Generator<'p> {
 				continue;
 			};
 			// Raster builtins arrive as entry-point parameters instead of stage attributes.
-			if program.text(*name) == "front_facing" || program.text(*name) == besl::PRIMITIVE_INDEX_BUILTIN {
+			if program.text(*name) == "front_facing"
+				|| crate::shader::generator::is_fragment_builtin_input(program.text(*name))
+			{
 				continue;
 			}
 			self.emit_user_attribute(string, program.text(*name), format, *location);
@@ -480,6 +482,7 @@ impl<'p> Generator<'p> {
 			self.emit_separator(string);
 			self.emit_argument_buffer_parameter(string);
 		}
+		self.emit_input_attachment_parameters(string);
 
 		formatting.push_block_start(string);
 
@@ -492,6 +495,8 @@ impl<'p> Generator<'p> {
 			&[
 				("front_facing", "front_facing"),
 				(besl::PRIMITIVE_INDEX_BUILTIN, besl::PRIMITIVE_INDEX_BUILTIN),
+				// The pixel comes from the one `[[position]]` parameter the entry point always takes.
+				(besl::PIXEL_BUILTIN, "uint2(_besl_fragment_position.xy)"),
 			],
 			1,
 		);

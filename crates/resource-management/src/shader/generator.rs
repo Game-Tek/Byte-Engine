@@ -258,28 +258,35 @@ pub(crate) fn is_vertex_builtin_input(name: &str) -> bool {
 /// Reports whether a BESL input is an implicit raster value, which backends read from a native builtin instead of a
 /// stage attribute.
 pub(crate) fn is_raster_builtin_input(name: &str) -> bool {
-	is_vertex_builtin_input(name) || name == besl::PRIMITIVE_INDEX_BUILTIN
+	is_vertex_builtin_input(name) || is_fragment_builtin_input(name)
 }
 
-/// Rejects raster builtins outside the stage that supplies them or with a non-`u32` representation.
+/// Reports whether a BESL input is an implicit fragment value: the primitive index or the pixel.
+pub(crate) fn is_fragment_builtin_input(name: &str) -> bool {
+	matches!(name, besl::PRIMITIVE_INDEX_BUILTIN | besl::PIXEL_BUILTIN)
+}
+
+/// Rejects raster builtins outside the stage that supplies them or with another representation than their own.
 ///
-/// Vertex invocation indices and the layer output belong to the vertex stage, and the primitive index to the fragment
-/// stage.
+/// Vertex invocation indices and the layer output belong to the vertex stage, and the primitive index and the pixel to
+/// the fragment stage. The pixel is a `vec2u`, and every other builtin a `u32`.
 pub(crate) fn validate_raster_builtins(program: &besl::Program, stage: &Stages, order: &[besl::NodeId]) -> Result<(), ()> {
 	for node in order {
 		let node = &program[node];
 		let vertex = matches!(stage, Stages::Vertex);
-		let (in_stage, format) = match node.node() {
-			besl::Nodes::Input { name, format, .. } if is_vertex_builtin_input(program.text(*name)) => (vertex, format),
-			besl::Nodes::Input { name, format, .. } if program.text(*name) == besl::PRIMITIVE_INDEX_BUILTIN => {
-				(matches!(stage, Stages::Fragment), format)
-			}
+		let (in_stage, format, expected) = match node.node() {
+			besl::Nodes::Input { name, format, .. } if is_vertex_builtin_input(program.text(*name)) => (vertex, format, "u32"),
+			besl::Nodes::Input { name, format, .. } if is_fragment_builtin_input(program.text(*name)) => (
+				matches!(stage, Stages::Fragment),
+				format,
+				if program.text(*name) == besl::PIXEL_BUILTIN { "vec2u" } else { "u32" },
+			),
 			besl::Nodes::Output { name, format, .. } if besl::is_render_target_array_index_output(program.text(*name)) => {
-				(vertex, format)
+				(vertex, format, "u32")
 			}
 			_ => continue,
 		};
-		if !in_stage || program.name(*format) != Some("u32") {
+		if !in_stage || program.name(*format) != Some(expected) {
 			return Err(());
 		}
 	}
@@ -804,6 +811,10 @@ pub(crate) trait NodeEmitter<'p> {
 
 	fn emit_function_attributes(&mut self, _string: &mut String, _node: &besl::NodeId, _name: &str) {}
 
+	/// Writes statements that run before the body of the function `name`, right after its opening brace, such as an
+	/// entry point copying a stage value its helpers read into a global. Backends without any keep the default.
+	fn emit_function_prologue(&mut self, _string: &mut String, _node: &besl::NodeId, _name: &str) {}
+
 	fn emit_function_statement_block(&mut self, string: &mut String, statements: &[besl::NodeId], indent: usize) {
 		let formatting = ShaderFormatting::new(self.minified());
 		emit_statement_block(string, formatting, statements, indent, |string, statement| {
@@ -869,6 +880,7 @@ pub(crate) trait NodeEmitter<'p> {
 		self.emit_function_parameters(string, params);
 		self.emit_function_extra_parameters(string, this_node, name, !params.is_empty());
 		ShaderFormatting::new(self.minified()).push_block_start(string);
+		self.emit_function_prologue(string, this_node, name);
 		self.emit_function_statement_block(string, statements, 1);
 		self.emit_block_end(string);
 	}

@@ -1,0 +1,1 @@
+{"name":"Min Depth Pyramid Level","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/depth-pyramid-level.besl","push_constants":[{"offset":0,"size":4}]}}

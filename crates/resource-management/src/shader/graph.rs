@@ -118,7 +118,8 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 				besl::BindingTypes::BufferArray { element, .. } => visit(element),
 				besl::BindingTypes::Image { .. }
 				| besl::BindingTypes::CombinedImageSampler { .. }
-				| besl::BindingTypes::AccelerationStructure => {}
+				| besl::BindingTypes::AccelerationStructure
+				| besl::BindingTypes::InputAttachment { .. } => {}
 			},
 			// A `use` and a signature only link names; what they name is ordered where it is declared.
 			besl::Nodes::Use { .. } | besl::Nodes::Signature { .. } => {}

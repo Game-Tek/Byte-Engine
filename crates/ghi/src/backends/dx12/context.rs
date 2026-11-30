@@ -69,6 +69,9 @@ pub struct Device {
 	/// The RTVs or DSVs of each attachment image, by native resource and format; see
 	/// [`Device::materialize_attachment_views`].
 	attachment_views: HashMap<AttachmentViewKey, DescriptorHeap>,
+	/// A null RTV for each DXGI format, which fills the slot of an attachment a render pass reads, so the bound
+	/// render-target formats still match the pass's pipelines; see [`Device::read_attachments_native`].
+	null_render_target_views: HashMap<i32, DescriptorHeap>,
 	retained_clear_uav_descriptors: HashMap<usize, RetainedCpuDescriptor>,
 	clear_uav_descriptor_pages: Vec<DescriptorHeapArena>,
 	free_clear_uav_descriptor_slots: Vec<(usize, u32)>,
@@ -147,6 +150,7 @@ impl Device {
 		retain_field!(swapchains);
 		retain_field!(synchronizers);
 		retain_field!(attachment_views);
+		retain_field!(null_render_target_views);
 		retain_field!(retained_clear_uav_descriptors);
 		retain_field!(clear_uav_descriptor_pages);
 		retain_field!(counter_storage);
@@ -716,13 +720,21 @@ pub(crate) struct Image {
 	format: Formats,
 	uses: Uses,
 	array_layers: u32,
-	mip_levels: u32,
+	/// The mip count the builder asked for. The image holds [`Self::mip_levels`] of them, recounted at every extent.
+	requested_mip_levels: u32,
 	resource: Option<ID3D12Resource>,
 	/// The texture of each frame sequence for an image with a copy per frame, created by the sequence's first use.
 	frame_resources: Option<Vec<Option<ID3D12Resource>>>,
 	optimized_clear_value: Option<D3D12_CLEAR_VALUE>,
 	/// The debug name each native copy gets, kept only while debug labels are on.
 	name: Option<Box<str>>,
+}
+
+impl Image {
+	/// Returns how many mips the image holds at its current extent; see [`crate::resources::image::mip_count`].
+	fn mip_levels(&self) -> u32 {
+		crate::resources::image::mip_count(self.extent, self.requested_mip_levels)
+	}
 }
 
 struct Sampler {
@@ -1356,7 +1368,7 @@ impl crate::context::ContextCreate for Device {
 				builder.format,
 				builder.resource_uses,
 				array_layers,
-				builder.mip_levels,
+				crate::resources::image::mip_count(builder.extent, builder.mip_levels),
 				optimized_clear_value,
 				builder.name,
 			)
@@ -1372,7 +1384,7 @@ impl crate::context::ContextCreate for Device {
 			format: builder.format,
 			uses: builder.resource_uses,
 			array_layers,
-			mip_levels: builder.mip_levels,
+			requested_mip_levels: builder.mip_levels,
 			resource,
 			frame_resources,
 			optimized_clear_value,

@@ -1,5 +1,6 @@
-// The descriptor set of the depth pyramid pass: the depth buffer it reads, the five pyramid mips it writes, and the
-// shadow receiver bounds it measures against the CPU's cascade fit.
+// The descriptor sets of the min depth pyramid. The first pass reads the depth buffer, writes the pyramid's first five
+// mips, and measures the shadow receiver bounds against the CPU's cascade fit; each level pass then reduces one mip from
+// the mip above it, down to the last.
 
 use ::byte_engine::rendering::visibility::layouts::receiver_bounds::*;
 
@@ -12,4 +13,10 @@ DepthPyramid: layer {
 	reduced_depth_5: descriptor<{ type: StorageImage<r32f>, binding: 5, access: write }>;
 	receiver_bounds: descriptor<{ type: ReceiverBounds, binding: 6, access: read_write, memory: device }>;
 	receiver_fit: descriptor<{ type: ReceiverFit, binding: 7, access: read }>;
+}
+
+DepthPyramidLevel: layer {
+	// The mip above the one this pass writes.
+	source_level: descriptor<{ type: StorageImage<r32f>, binding: 0, access: read }>;
+	level: descriptor<{ type: StorageImage<r32f>, binding: 1, access: write }>;
 }

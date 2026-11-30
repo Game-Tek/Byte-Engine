@@ -13,12 +13,17 @@ use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, Sink};
 
-/// Mips zero through four hold half down to one thirty-second of the sink resolution. Nothing reads full-resolution
-/// linear depth, so the pyramid starts at half resolution. Ambient occlusion reads mips zero through two; reflection
-/// rays skip open space through all of them.
+/// The mips the first pass writes from one read of the depth buffer: half down to one thirty-second of the sink
+/// resolution. Nothing reads full-resolution linear depth, so the pyramid starts at half resolution. Ambient occlusion
+/// and screen-space global illumination read only these.
 pub(super) const MIN_DEPTH_PYRAMID_MIP_COUNT: u32 = 5;
 
-/// The pyramid's mips, as `layouts/depth_pyramid.besl` names the image each one is written through.
+/// The most mips the pyramid holds: the whole chain down to one texel of a sink up to 16,382 pixels wide. A smaller
+/// sink's chain is shorter, as [`ghi::resources::image::mip_count`] counts it. Reflection rays skip open space through
+/// every mip, so a ray crosses the screen in a few reads.
+pub(super) const MAX_MIN_DEPTH_PYRAMID_MIP_COUNT: u32 = 13;
+
+/// The first pass's mips, as `layouts/depth_pyramid.besl` names the image each one is written through.
 const REDUCED_DEPTH_NAMES: [&str; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] = [
 	"reduced_depth_1",
 	"reduced_depth_2",
@@ -27,7 +32,8 @@ const REDUCED_DEPTH_NAMES: [&str; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] = [
 	"reduced_depth_5",
 ];
 
-/// The smallest side the pyramid's mip zero may have: each mip halves it, and the last one must keep a texel.
+/// The smallest side the pyramid's mip zero may have: each of the first pass's mips halves it, and its last one must keep
+/// a texel.
 const MIN_PYRAMID_SIDE: u32 = 1 << (MIN_DEPTH_PYRAMID_MIP_COUNT - 1);
 
 /// The extent of the pyramid's mip zero for a sink whose half resolution is `half_extent`.
@@ -43,15 +49,60 @@ fn pyramid_extent(half_extent: Extent) -> Extent {
 }
 
 /// Returns one over the width and height of each mip of the pyramid a sink of `sink_extent` gets, mip zero first, in
-/// `x` and `y` of each entry.
+/// `x` and `y` of each entry, and half of each in `z` and `w`.
+///
+/// A ray reads cell `c` at `c * xy + zw`, the cell's center, in one fused multiply-add per axis.
 ///
 /// Reflection rays read the pyramid's cells at these scales, since each mip rounds its halved extent down and its
 /// scale is not a power of two of mip zero's.
-pub(super) fn mip_inverse_extents(sink_extent: Extent) -> [[f32; 4]; MIN_DEPTH_PYRAMID_MIP_COUNT as usize] {
+///
+/// Entries past the sink's last mip hold that of a one-texel mip, which no ray reads.
+pub(super) fn mip_inverse_extents(sink_extent: Extent) -> [[f32; 4]; MAX_MIN_DEPTH_PYRAMID_MIP_COUNT as usize] {
 	let extent = pyramid_extent(sink_extent.scaled_down(2));
 	std::array::from_fn(|level| {
 		let mip = extent.mip(level as u32);
-		[1.0 / mip.width() as f32, 1.0 / mip.height() as f32, 0.0, 0.0]
+		let [x, y] = [1.0 / mip.width() as f32, 1.0 / mip.height() as f32];
+		[x, y, 0.5 * x, 0.5 * y]
+	})
+}
+
+/// Returns how many mips the pyramid of a sink of `sink_extent` holds.
+pub(super) fn mip_count(sink_extent: Extent) -> u32 {
+	ghi::resources::image::mip_count(pyramid_extent(sink_extent.scaled_down(2)), MAX_MIN_DEPTH_PYRAMID_MIP_COUNT)
+}
+
+/// The `LevelReduction` enum says how much of one pyramid mip the level pass rebuilds from the mip above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LevelReduction {
+	/// The first pass wrote the mip completely.
+	Written,
+	/// The first pass wrote the mip, but dropped the leftovers of an odd side of some mip above it, which only the
+	/// mip's last column and row cover.
+	Edges,
+	/// The first pass doesn't write the mip.
+	Whole,
+}
+
+/// Returns how the level pass rebuilds mip `level` of a pyramid whose mip zero is `extent` and that holds `mip_count`
+/// mips, mip zero first.
+///
+/// The first pass reduces inside 32x32 tiles, so where a mip above has an odd side, the mips it writes past that one
+/// leave the leftover column or row out of their last column or row. Each later mip halves and so needs the level pass
+/// whole.
+fn level_reductions(extent: Extent, mip_count: u32) -> impl Iterator<Item = LevelReduction> {
+	(0..mip_count).map(move |level| {
+		if level >= MIN_DEPTH_PYRAMID_MIP_COUNT {
+			return LevelReduction::Whole;
+		}
+		let odd_above = (0..level).any(|above| {
+			let mip = extent.mip(above);
+			mip.width() % 2 == 1 || mip.height() % 2 == 1
+		});
+		if odd_above {
+			LevelReduction::Edges
+		} else {
+			LevelReduction::Written
+		}
 	})
 }
 
@@ -129,13 +180,16 @@ pub(super) struct MinDepthPyramidPass {
 	/// The set that holds [`Self::view_data`] and the pyramid as the passes that march screen-space rays read them:
 	/// SSGI and the surfel and probe resolves.
 	pub(super) screen_trace_descriptor_set: ghi::DescriptorSetHandle,
-	/// The sampler screen-space rays march [`Self::depth_pyramid`] through, texel by texel down to its last mip, which
-	/// their passes also read their other images through.
+	/// The sampler SSGI and the surfel and probe resolves march [`Self::min_depth_pyramid`] through, texel by texel
+	/// down to the first pass's last mip, which their passes also read their other images through.
 	pub(super) trace_sampler: ghi::SamplerHandle,
-	pipelines: Pipelines<1>,
+	/// For each mip past zero, the set the level pass reduces it from the mip above through. Sets past a sink's last
+	/// mip view its last mip and are never dispatched.
+	level_descriptor_sets: [ghi::DescriptorSetHandle; MAX_MIN_DEPTH_PYRAMID_MIP_COUNT as usize - 1],
+	pipelines: Pipelines<2>,
 	/// The half-resolution camera constants that match the pyramid's mip zero.
 	pub(super) view_data: ghi::BufferHandle<ScreenViewData>,
-	/// The pyramid whose mips zero through four hold nearest positive linear depth from half resolution down.
+	/// The pyramid whose mips hold nearest positive linear depth from half resolution down to one texel.
 	pub(super) min_depth_pyramid: ghi::ImageHandle,
 }
 
@@ -144,7 +198,7 @@ impl MinDepthPyramidPass {
 	pub(super) fn pipelines(
 		&self,
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
-	) -> Option<[ghi::PipelineHandle; 1]> {
+	) -> Option<[ghi::PipelineHandle; 2]> {
 		self.pipelines.resolve(pipeline_manager)
 	}
 
@@ -162,7 +216,7 @@ impl MinDepthPyramidPass {
 			ghi::resources::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage | ghi::Uses::Image)
 				.name("Min Depth Pyramid")
 				.extent(Extent::square(MIN_PYRAMID_SIDE))
-				.mip_levels(MIN_DEPTH_PYRAMID_MIP_COUNT)
+				.mip_levels(MAX_MIN_DEPTH_PYRAMID_MIP_COUNT)
 				.copies(ghi::Copies::PerFrame),
 		);
 		// The pass gathers texel quads, which no sampler filter or reduction touches.
@@ -188,13 +242,27 @@ impl MinDepthPyramidPass {
 				]
 			},
 		);
+		let level_descriptor_sets = std::array::from_fn(|index| {
+			let level = index as u32 + 1;
+			set_layouts::create_set(
+				context,
+				set_layouts::DEPTH_PYRAMID_LEVEL,
+				"Min Depth Pyramid Level Descriptor Set",
+				|set| {
+					[
+						set.image_mip("source_level", min_depth_pyramid, level - 1),
+						set.image_mip("level", min_depth_pyramid, level),
+					]
+				},
+			)
+		});
 		let view_descriptor_set = set_layouts::create_set(
 			context,
 			set_layouts::HALF_RESOLUTION_VIEW,
 			"Half Resolution View Descriptor Set",
 			|set| [set.buffer("half_resolution_view", view_data)],
 		);
-		// Screen-space rays march the pyramid texel by texel, down to its last mip.
+		// SSGI and the surfel and probe resolves march the pyramid texel by texel, down to the first pass's last mip.
 		let trace_sampler = context.build_sampler(super::point_sampler().max_lod((MIN_DEPTH_PYRAMID_MIP_COUNT - 1) as f32));
 		let screen_trace_descriptor_set =
 			set_layouts::create_set(context, set_layouts::SCREEN_TRACE, "Screen Trace Descriptor Set", |set| {
@@ -209,7 +277,8 @@ impl MinDepthPyramidPass {
 			view_descriptor_set,
 			screen_trace_descriptor_set,
 			trace_sampler,
-			pipelines: Pipelines::request(pipeline_manager, ["depth-pyramid"]),
+			level_descriptor_sets,
+			pipelines: Pipelines::request(pipeline_manager, ["depth-pyramid", "depth-pyramid-level"]),
 			view_data,
 			min_depth_pyramid,
 		}
@@ -222,13 +291,16 @@ impl MinDepthPyramidPass {
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
-		pipeline: ghi::PipelineHandle,
+		[pipeline, level_pipeline]: [ghi::PipelineHandle; 2],
 		fitted_suns: u32,
 	) -> impl RenderPassFunction + use<> {
 		let half_extent = sink.extent().scaled_down(2);
 		*frame.map(self.view_data) = screen_view_data(sink, half_extent);
-		frame.resize_image(self.min_depth_pyramid.into(), pyramid_extent(half_extent));
+		let extent = pyramid_extent(half_extent);
+		frame.resize_image(self.min_depth_pyramid.into(), extent);
 		let descriptor_sets = [self.view_descriptor_set, self.descriptor_set];
+		let level_descriptor_sets = self.level_descriptor_sets;
+		let mip_count = mip_count(sink.extent());
 
 		move |c: &mut ghi::implementation::CommandBufferRecording| {
 			use ghi::submission::command_buffer::{
@@ -240,6 +312,20 @@ impl MinDepthPyramidPass {
 			c.bind_descriptor_sets(&descriptor_sets);
 			c.write_push_constant(0, [fitted_suns]);
 			c.dispatch(ghi::DispatchExtent::new(half_extent, Extent::square(16)));
+
+			// Each later mip, and the edges the first pass leaves short, reduce from the mip above, one dispatch each.
+			let c = c.bind_compute_pipeline(level_pipeline);
+			for (level, reduction) in level_reductions(extent, mip_count).enumerate().skip(1) {
+				let mip = extent.mip(level as u32);
+				let (threads, edges_only) = match reduction {
+					LevelReduction::Written => continue,
+					LevelReduction::Edges => (Extent::rectangle(mip.width() + mip.height() - 1, 1), 1u32),
+					LevelReduction::Whole => (mip, 0),
+				};
+				c.bind_descriptor_sets(&[level_descriptor_sets[level - 1]]);
+				c.write_push_constant(0, [edges_only]);
+				c.dispatch(ghi::DispatchExtent::new(threads, Extent::square(8)));
+			}
 			c.end_region();
 		}
 	}
@@ -264,7 +350,33 @@ mod tests {
 			.zip([[1920, 1018], [960, 509], [480, 254], [240, 127], [120, 63]])
 		{
 			assert_eq!([scale[0], scale[1]], [1.0 / width as f32, 1.0 / height as f32]);
+			assert_eq!([scale[2], scale[3]], [0.5 / width as f32, 0.5 / height as f32]);
 		}
+	}
+
+	/// Verifies the chain runs to one texel, and that the level pass rebuilds every mip past the first pass's whole and,
+	/// of the first pass's, the edges of those below an odd side.
+	#[test]
+	fn level_reductions_cover_the_whole_chain_and_the_first_pass_leftovers() {
+		use LevelReduction::{Edges, Whole, Written};
+		// Half of 2036 is 1018, which halves to 509, odd, so mips two through four lose its leftover row.
+		let sink = Extent::rectangle(3840, 2036);
+		assert_eq!(mip_count(sink), 11);
+		let reductions: Vec<_> = level_reductions(pyramid_extent(sink.scaled_down(2)), mip_count(sink)).collect();
+		assert_eq!(
+			reductions,
+			[
+				Written, Written, Edges, Edges, Edges, Whole, Whole, Whole, Whole, Whole, Whole
+			]
+		);
+		// Half of 1080 is 540, then 270 and 135, odd, so only mips three and four do.
+		let sink = Extent::rectangle(1920, 1080);
+		assert_eq!(mip_count(sink), 10);
+		let reductions: Vec<_> = level_reductions(pyramid_extent(sink.scaled_down(2)), mip_count(sink)).collect();
+		assert_eq!(
+			reductions,
+			[Written, Written, Written, Edges, Edges, Whole, Whole, Whole, Whole, Whole]
+		);
 	}
 
 	#[test]

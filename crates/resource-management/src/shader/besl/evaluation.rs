@@ -291,6 +291,26 @@ mod tests {
 		assert_eq!(bindings[0].buffer_stride, Some(16));
 	}
 
+	/// Verifies an input attachment reflects as its own binding kind, with the attachment it reads and read access.
+	#[test]
+	fn input_attachments_reflect_their_attachment_index() {
+		let bindings = reflect(
+			"albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 2 }>; packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 5 }>; main: fn () -> output { color: vec4f } { return { color: load(albedo) + vec4f(f32(load(packed).x), 0.0, 0.0, 0.0) }; }",
+		);
+
+		let kinds: Vec<_> = bindings
+			.iter()
+			.map(|binding| (binding.name.as_str(), binding.kind, binding.slot, binding.read, binding.write))
+			.collect();
+		assert_eq!(
+			kinds,
+			[
+				("albedo", BindingKind::InputAttachment { attachment: 2 }, 0, true, false),
+				("packed", BindingKind::InputAttachment { attachment: 5 }, 1, true, false),
+			]
+		);
+	}
+
 	#[test]
 	fn primitive_storage_layouts_follow_each_emitted_backend_type() {
 		let builtins = besl::Builtins::new();

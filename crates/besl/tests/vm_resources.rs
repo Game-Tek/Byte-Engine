@@ -1,5 +1,5 @@
 use besl::sampler::Reduction;
-use besl::vm::{ExecutableProgram, Place, ResourceSlot, Sampler, Texture, Value, VmError};
+use besl::vm::{ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Sampler, Texture, Value, VmError};
 use besl::{BindingTypes, Node, Program, compile_to_besl};
 
 fn compile_program(source: &str, program: Program) -> Result<ExecutableProgram, VmError> {
@@ -53,6 +53,39 @@ fn stage_input_primitive_index_reads_the_builtin_primitive_index_slot() {
 		.expect("Expected primitive index fragment execution");
 
 	assert_eq!(descriptors.output(0).expect("Expected output value"), Value::U32(41));
+}
+
+/// Verifies `input.pixel` reads the pixel the VM runs the fragment at, its lane's `thread_id`, in `main` and in the
+/// helper `main` passes it to.
+#[test]
+fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
+	let builtins = besl::Builtins::new();
+	let program = compile_to_besl(
+		r#"
+		flatten: fn (pixel: vec2u) -> u32 {
+			return pixel.y * 100 + pixel.x;
+		}
+		main: fn (input: StageInput) -> output { pixel: vec2u, index: u32 } {
+			let pixel: vec2u = input.pixel;
+			let index: u32 = flatten(input.pixel);
+			return { pixel, index };
+		}
+		"#,
+		besl::Program::new(&builtins),
+	)
+	.expect("Expected pixel fragment source to link");
+	let executable = ExecutableProgram::compile(&program).expect("Expected pixel fragment source to compile");
+	let mut descriptors = executable.bindings();
+	let lane = Lane {
+		thread_id: [7, 3],
+		..Lane::default()
+	};
+	executable
+		.run_lane(&mut descriptors, &ExecutionConfig::default(), lane)
+		.expect("Expected pixel fragment execution");
+
+	assert_eq!(descriptors.output(0), Some(Value::Vec2U([7, 3])));
+	assert_eq!(descriptors.output(1), Some(Value::U32(307)));
 }
 
 #[test]
@@ -604,6 +637,56 @@ fn binding_at_a_name_the_shader_does_not_declare_panics() {
 	let mut result = executable.buffer("result");
 
 	executable.bindings().bind_buffer("results", &mut result);
+}
+
+/// Verifies `load` reads each input attachment at the fragment's own pixel, through a helper function too, with an
+/// `r32ui` attachment's texel in `x`.
+#[test]
+fn input_attachments_load_the_texel_under_the_fragment() {
+	let builtins = besl::Builtins::new();
+	let program = compile_to_besl(
+		r#"
+		albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+		packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
+		shade: fn () -> vec4f {
+			return load(albedo) * 2.0;
+		}
+		main: fn () -> output { color: vec4f, id: u32 } {
+			let color: vec4f = shade();
+			let id: u32 = load(packed).x;
+			return { color, id };
+		}
+		"#,
+		besl::Program::new(&builtins),
+	)
+	.expect("Expected input attachment source to link");
+	let executable = ExecutableProgram::compile(&program).expect("Expected input attachment source to compile");
+
+	let mut albedo = Texture::new(2, 2).expect("Expected a 2x2 texture");
+	let mut packed = Texture::new(2, 2).expect("Expected a 2x2 texture");
+	for (index, coord) in [[0, 0], [1, 0], [0, 1], [1, 1]].into_iter().enumerate() {
+		let value = index as f32 * 0.125;
+		albedo
+			.write(coord, [value, value + 0.5, 0.25, 1.0])
+			.expect("Expected a texel write");
+		packed
+			.write_u32(coord, 100 + index as u32)
+			.expect("Expected an integer texel write");
+	}
+
+	let mut descriptors = executable.bindings();
+	descriptors.bind_texture("albedo", &mut albedo);
+	descriptors.bind_texture("packed", &mut packed);
+	let lane = Lane {
+		thread_id: [0, 1],
+		..Lane::default()
+	};
+	executable
+		.run_lane(&mut descriptors, &ExecutionConfig::default(), lane)
+		.expect("Expected input attachment execution");
+
+	assert_eq!(descriptors.output(0), Some(Value::Vec4F([0.5, 1.5, 0.5, 2.0])));
+	assert_eq!(descriptors.output(1), Some(Value::U32(102)));
 }
 
 /// Runs a program whose `main` returns one `value` output and returns that value.

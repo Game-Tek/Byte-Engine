@@ -6,6 +6,7 @@
 View: struct {
 	view: mat4x3f,
 	view_projection: mat4f,
+	inverse_view_projection: mat4f,
 	inverse_view: mat4x3f,
 	fov: vec2f,
 	near: f32,

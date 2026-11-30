@@ -26,6 +26,14 @@
 
 ## Frame and rendering
 
+- Deferred material evaluation follow-ups, once its M4 gate (`reports/Deferred material evaluation 4K.md`) shows a net frame-time win over `pipelines`. Spec: the rendering reference's deferred G-buffer.
+  - Add an in-tile decal subpass between the surface draws and the lighting draw of the deferred render pass. It rasterizes decal boxes against the depth attachment, rebuilds each pixel's position from attachment 4, and blends the G-buffer in place through attachment reads, with no DBuffer images. Direct3D 12 can't read and write one attachment in a draw, so it needs rasterizer-ordered views or a copy there.
+  - Move screen-space reflections out of the lighting shader into their own high-occupancy pass, at half resolution or over glossy tiles, where a hierarchical trace over the min-depth pyramid can pay off.
+  - Give the surface draws a per-pipeline driver if the uber surface shaders limit the gate: Nanite-style material depth (a classify draw writes each pixel's material slot into a memoryless depth attachment) and 8 × 8 tile quads per pipeline with depth `EQUAL`. That needs a depth compare option in raster pipelines and indirect instanced quads.
+  - Discard transient attachments on Direct3D 12 at the end of the pass with `DiscardResource`, which `StoreOp::Discard` doesn't record there.
+  - Clear `Lit` with the pass's load instead of the lighting shader's zeros at background pixels, if `Lit` becomes a color attachment of the pass.
+  - Run the GHI rendering suite, including `render_pass_draws_read_earlier_draws_attachments`, on Vulkan (generous-worker) and Direct3D 12 (pc-facundo), and the deferred mode in an app on both. Both were offline when the backends were written, so neither ran on a GPU; check NVIDIA accepts set-and-binding input attachments mapped onto descriptor heaps, and that the D3D12 debug layer accepts null render-target views in the read slots.
+
 - Measure Quarry mesh loading and LOD residency against a stable baked resource store after the instance-lifecycle startup fix. Check competition between mesh refinements and full texture chains in the four shared loader lanes, the material-readiness gate on LOD demand, and the repeated reads and conversion from one-level-at-a-time refinement. Deferred at the user's request; do not change loading or residency policy as part of the instance-lifecycle fix.
 
 - Reuse the fetched taps when ray-traced indirect diffuse reconstruction retries with the triangle-plane normal, without weakening either normal or tangent-plane rejection. The covered-facet fix raises material evaluation from 2.0058125 to 2.1334795 ms (+6.36%) on Sponza's close lion view at 1920 × 1080 on an Apple M4; frame time rises 0.84%, within the runs' spread, so it does not yet meet `AGENTS.md`'s no-regression bar. Keep the three `surfel_reconstruction_*` regressions and repeat the native A/B/B/A timing and square/wide captures after optimizing.

@@ -446,6 +446,107 @@ impl Device {
 		self.mark_command_buffer_work(command_buffer_handle);
 	}
 
+	/// Makes the attachments `read` names, one bit per index in `attachments`, readable as shader resources by the
+	/// draws that follow in the render pass.
+	///
+	/// D3D12 can't read a texture that is a bound render target, so the read moves each named attachment from the
+	/// render-target layout into the shader-resource state that input attachment descriptors read raster pipelines'
+	/// resources in. It then binds the pass's render targets again with a null RTV of the same format in each read
+	/// slot: the slot count and formats still match the pipelines, which leave those attachments unwritten.
+	pub(crate) fn read_attachments_native(
+		&mut self,
+		command_buffer_handle: CommandBufferHandle,
+		attachments: &[AttachmentInformation],
+		read: u32,
+		sequence_index: u8,
+	) {
+		let command_list = self.command_list(command_buffer_handle);
+		let mut barriers = EnhancedBarrierBatch::default();
+		let mut handles = SmallVec::<[D3D12_CPU_DESCRIPTOR_HANDLE; 8]>::new();
+		let mut depth_handle = None;
+		for (index, attachment) in attachments.iter().enumerate() {
+			let format = self.attachment_format(attachment);
+			// The pass bound only the attachments with a resource, so the rebind skips the same ones.
+			let Some((image_handle, resource)) =
+				self.attachment_render_target_resource(command_buffer_handle, attachment, sequence_index)
+			else {
+				continue;
+			};
+			if read & (1 << index) == 0 {
+				let array_layers =
+					image_handle.map_or(1, |image_handle| self.images[image_handle.index() as usize].array_layers);
+				let (first_layer, layer_count) = attachment.layer_selection();
+				let handle = self.retained_attachment_view(
+					command_buffer_handle,
+					&resource,
+					format,
+					array_layers,
+					first_layer,
+					layer_count,
+				);
+				if format.is_depth() {
+					depth_handle = Some(handle);
+				} else {
+					handles.push(handle);
+				}
+				continue;
+			}
+			let image_handle = image_handle.filter(|&image_handle| {
+				let image = &self.images[image_handle.index() as usize];
+				image.uses.intersects(Uses::InputAttachment) && !format.is_depth()
+			});
+			let Some(image_handle) = image_handle else {
+				panic!(
+					"Invalid DX12 attachment read. The most likely cause is a read of a depth attachment or of an image without the input attachment use. Read only color attachments created with Uses::InputAttachment."
+				);
+			};
+			// Raster pipelines' descriptors read in this state, so binding the input attachments records no barrier.
+			// An attachment an earlier read named is already in it, and moves no further.
+			self.transition_tracked_image_into(
+				image_handle,
+				&resource,
+				TextureBarrierState::shader_resource(D3D12_BARRIER_SYNC_ALL_SHADING),
+				false,
+				&mut barriers,
+			);
+			handles.push(self.null_render_target_view(format));
+		}
+		barriers.submit(&command_list);
+
+		unsafe {
+			command_list.OMSetRenderTargets(
+				handles.len() as u32,
+				(!handles.is_empty()).then_some(handles.as_ptr()),
+				false,
+				depth_handle
+					.as_ref()
+					.map(|handle| handle as *const D3D12_CPU_DESCRIPTOR_HANDLE),
+			);
+		}
+		self.mark_command_buffer_work(command_buffer_handle);
+	}
+
+	/// Returns a null RTV of `format`, which reads and writes nothing, creating it on first use.
+	///
+	/// `OMSetRenderTargets` copies the descriptor when it's called, so the view needs no retaining by recordings.
+	fn null_render_target_view(&mut self, format: Formats) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+		let native_format = Self::dxgi_format(format).expect(
+			"Unsupported DX12 attachment format. The most likely cause is that the attachment uses a format without a native RTV mapping.",
+		);
+		if let Some(heap) = self.null_render_target_views.get(&native_format.0) {
+			return heap.cpu_start;
+		}
+		let heap = self.create_cpu_descriptor_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+		let descriptor = Self::render_target_view_desc(format, 1, 0, 1);
+		unsafe {
+			self.device
+				.CreateRenderTargetView(None::<&ID3D12Resource>, Some(&descriptor), heap.cpu_start);
+		}
+		let handle = heap.cpu_start;
+		self.null_render_target_views.insert(native_format.0, heap);
+		handle
+	}
+
 	pub(crate) fn end_render_pass_native(&mut self, command_buffer_handle: CommandBufferHandle) {
 		let command_list = self.command_list(command_buffer_handle);
 

@@ -62,7 +62,7 @@ impl Device {
 			extent: image.extent,
 			format: image.format,
 			array_layers: image.array_layers,
-			mip_levels: image.mip_levels,
+			mip_levels: image.mip_levels(),
 			common_state,
 		})
 	}

@@ -25,7 +25,8 @@ ContactShadowParameters: struct {
 
 ContactShadows: layer {
 	contact_shadow_parameters: descriptor<{ type: ContactShadowParameters, binding: 0, access: read }>;
-	contact_shadow_output: descriptor<{ type: StorageImage<rgba8>, binding: 1, access: write }>;
+	// One channel per sun slot the bake shadows, so its format follows the sun count.
+	contact_shadow_output: descriptor<{ type: StorageImage, binding: 1, access: write }>;
 	// The opaque layer's device depth, at the resolution of the output.
 	contact_shadow_depth: descriptor<{ type: Texture2D, binding: 2, access: read }>;
 }

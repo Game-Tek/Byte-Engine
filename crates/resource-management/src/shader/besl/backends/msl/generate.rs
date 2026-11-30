@@ -57,6 +57,7 @@ impl<'p> Generator<'p> {
 
 		self.argument_sets.clear();
 		self.binding_sets.clear();
+		self.input_attachments.clear();
 		for set in sets {
 			if !keep_unused && set.used == 0 {
 				self.argument_sets.push(None);
@@ -64,11 +65,20 @@ impl<'p> Generator<'p> {
 			}
 			// Every argument ID of the set must fit, so emission never wraps one.
 			let mut ids = 0u32;
-			for node in &set.nodes {
-				let node = &program[node];
+			for (index, node_id) in set.nodes.iter().enumerate() {
+				let node = &program[node_id];
 				let besl::Nodes::Binding { name, r#type, count, .. } = node.node() else {
 					continue;
 				};
+				// An input attachment keeps its entry in the set, so the IDs after it don't move, but the shader reads
+				// it through its `[[color(n)]]` parameter, and only when code reachable from `main` reads it.
+				if let besl::BindingTypes::InputAttachment { .. } = r#type {
+					ids = ids.checked_add(1).ok_or(())?;
+					if set.used & (1 << index) != 0 {
+						self.input_attachments.push(*node_id);
+					}
+					continue;
+				}
 				let count = count.map_or(1, |count| count.get());
 				let reserved = match r#type {
 					besl::BindingTypes::CombinedImageSampler { sampler: None, .. } => count.checked_mul(2).ok_or(())?,
@@ -105,7 +115,8 @@ impl<'p> Generator<'p> {
 					}
 					besl::BindingTypes::Image { .. }
 					| besl::BindingTypes::CombinedImageSampler { .. }
-					| besl::BindingTypes::AccelerationStructure => {}
+					| besl::BindingTypes::AccelerationStructure
+					| besl::BindingTypes::InputAttachment { .. } => {}
 				}
 				if !order.contains(node) {
 					order.push(*node);
@@ -279,7 +290,8 @@ impl<'p> Generator<'p> {
 				}
 				besl::BindingTypes::Image { .. }
 				| besl::BindingTypes::CombinedImageSampler { .. }
-				| besl::BindingTypes::AccelerationStructure => {}
+				| besl::BindingTypes::AccelerationStructure
+				| besl::BindingTypes::InputAttachment { .. } => {}
 			}
 		}
 	}

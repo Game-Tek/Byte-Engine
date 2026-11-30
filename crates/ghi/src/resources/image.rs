@@ -48,6 +48,19 @@ pub(crate) fn mip_extent(extent: Extent, level: u32) -> Extent {
 	extent.mip(level)
 }
 
+/// Returns how many mips an image of `extent` holds when its [`Builder::mip_levels`] asks for `requested`.
+///
+/// The image holds `min(requested, floor(log2(largest side)) + 1)` mips, so its chain never runs past one texel.
+/// The largest side is the largest of the width, the height, and, for a 3D image, the depth; a zero side counts as
+/// one. A request of zero counts as one mip. Use it to learn how many mips an image holds at an extent, such as the
+/// length of a depth pyramid at a new window size, before calling
+/// [`crate::submission::frame::Frame::resize_image`].
+pub fn mip_count(extent: Extent, requested: u32) -> u32 {
+	// A 2D image's depth is zero or one, so it never raises the largest side.
+	let largest_side = extent.width().max(extent.height()).max(extent.depth()).max(1);
+	requested.clamp(1, largest_side.ilog2() + 1)
+}
+
 /// The `Builder` struct defines the allocation and usage contract for an image.
 pub struct Builder<'a> {
 	pub(crate) name: Option<&'a str>,
@@ -109,6 +122,12 @@ impl<'a> Builder<'a> {
 		self
 	}
 
+	/// Asks for up to `mip_levels` mips.
+	///
+	/// The image holds as many of them as fit its extent, at most one mip per halving of its largest side down to one
+	/// texel; see [`mip_count`]. The count is taken again whenever the image is resized, so a request longer than any
+	/// extent, such as `u32::MAX`, always holds the full chain. A descriptor that views one mip past the last views the
+	/// last mip; see [`crate::DescriptorWrite::image_mip`].
 	pub fn mip_levels(mut self, mip_levels: u32) -> Self {
 		self.mip_levels = mip_levels;
 		self
@@ -198,7 +217,31 @@ impl PrivateHandle for ImageHandle {
 mod tests {
 	use utils::Extent;
 
-	use super::{aligned_copy_pitches, mip_extent};
+	use super::{aligned_copy_pitches, mip_count, mip_extent};
+
+	#[test]
+	fn mip_count_stops_the_chain_at_one_texel_of_the_largest_side() {
+		// Rectangles follow their largest side.
+		assert_eq!(mip_count(Extent::rectangle(8, 4), 16), 4);
+		assert_eq!(mip_count(Extent::rectangle(4, 8), 16), 4);
+		assert_eq!(mip_count(Extent::rectangle(1920, 1080), 16), 11);
+		// A single texel holds one mip, and so does an empty extent.
+		assert_eq!(mip_count(Extent::square(1), 16), 1);
+		assert_eq!(mip_count(Extent::rectangle(0, 0), 16), 1);
+		// Non-powers of two round the chain down.
+		assert_eq!(mip_count(Extent::rectangle(17, 9), 16), 5);
+		assert_eq!(mip_count(Extent::square(31), 16), 5);
+		// The depth of a 3D image counts as a side.
+		assert_eq!(mip_count(Extent::cube(4, 4, 64), 16), 7);
+		assert_eq!(mip_count(Extent::cube(4, 4, 1), 16), 3);
+	}
+
+	#[test]
+	fn mip_count_keeps_shorter_requests() {
+		assert_eq!(mip_count(Extent::rectangle(1920, 1080), 3), 3);
+		assert_eq!(mip_count(Extent::rectangle(1920, 1080), 0), 1);
+		assert_eq!(mip_count(Extent::rectangle(8, 4), u32::MAX), 4);
+	}
 
 	#[test]
 	fn aligned_copy_pitches_pad_rows_to_the_copy_alignment() {

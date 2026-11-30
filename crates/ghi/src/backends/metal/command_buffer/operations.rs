@@ -741,10 +741,10 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 			let description = destination.description;
 
 			assert!(
-				copy.destination_mip_level < description.mip_levels,
+				copy.destination_mip_level < description.mip_levels(),
 				"Metal texture copy mip level is out of range. The most likely cause is that the upload metadata does not match the allocated image. mip_level={}, mip_levels={}",
 				copy.destination_mip_level,
-				description.mip_levels
+				description.mip_levels()
 			);
 			let mip_extent = crate::resources::image::mip_extent(description.extent, copy.destination_mip_level);
 			// A region copy writes one rectangle of the base level; any other copy writes the whole mip.
@@ -1001,6 +1001,12 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 			width: extent.width() as _,
 			height: extent.height() as _,
 		});
+	}
+
+	fn read_attachments(&mut self, _attachments: &[u8]) {
+		// Programmable blending orders a pixel's fragments in submission order, so a later draw's `[[color(N)]]` read
+		// already sees what earlier draws of the pass wrote there.
+		self.render_pass("read_attachments");
 	}
 
 	fn end_render_pass(&mut self) {

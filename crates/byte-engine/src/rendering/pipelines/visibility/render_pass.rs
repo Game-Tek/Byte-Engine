@@ -8,6 +8,7 @@
 //! with the sink's [`StageCounters`] so the inspector reports where the pass's GPU time goes.
 
 mod backdrop;
+mod deferred;
 mod indirect;
 mod lighting;
 mod materials;
@@ -191,6 +192,9 @@ pub(crate) use self::indirect::ambient_occlusion::{
 	create_ambient_occlusion_targets,
 };
 use self::backdrop::BackdropPass;
+pub(crate) use self::deferred::{
+	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
+};
 pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
 use lighting::fog_light::FogLightPass;
 pub(crate) use lighting::fog_light::create_fog_light_target;
@@ -210,6 +214,7 @@ pub(crate) use self::indirect::probe_gi::{
 	ProbeGiSettings, ProbeSchedule, ProbeVolume,
 };
 pub(crate) use self::indirect::ray_hits::{RayHits, RayTracing};
+pub(crate) use indirect::reflections::ReflectionSettings;
 use indirect::reflections::ScreenSpaceReflections;
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
@@ -318,6 +323,8 @@ stage_counters! {
 	cascade_fit: "cascade-fit",
 	/// The nearest linear depth pyramid the screen-space passes sample, and the shadow receiver bounds.
 	min_depth_pyramid: "min-depth-pyramid",
+	/// The previous frame's light, blurred into the pyramid wide reflections read.
+	reflection_light_pyramid: "reflection-light-pyramid",
 	/// The bottom-level builds and the top-level build of the scene's acceleration structures.
 	acceleration_structures: "acceleration-structures",
 	/// The surfel economy, count, scan, and scatter that list the frame's surfels in the grid.
@@ -399,6 +406,8 @@ pub(crate) struct SinkTargets {
 	/// Each pixel's motion since the previous frame and the reactive mask, which the velocity stage writes while the
 	/// sink is jittered.
 	pub(crate) velocity: VelocityTargets,
+	/// The transient G-buffer the opaque phase's deferred render pass draws into, present in a deferred bake.
+	pub(crate) gbuffer: Option<[ghi::BaseImageHandle; deferred::GBUFFER_ATTACHMENTS]>,
 }
 
 /// The `IndirectDiffuseSource` enum names the pass that lights a frame's indirect diffuse light, so the frame runs only
@@ -724,6 +733,7 @@ impl VisibilityRenderPass {
 		let light_clusters = LightClusterPass::new(context, &pipeline_manager, lighting_data, evaluation);
 		let reflections = ScreenSpaceReflections::new(
 			context,
+			&pipeline_manager,
 			evaluation,
 			min_depth_pyramid.min_depth_pyramid,
 			targets.lit,
@@ -813,6 +823,9 @@ impl VisibilityRenderPass {
 				visibility_descriptor_set: visibility_buffer_descriptor_set,
 				descriptor_set: material_evaluation_descriptor_set,
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
+				deferred: targets
+					.gbuffer
+					.map(|gbuffer| deferred::DeferredEvaluation::new(context, gbuffer, targets.depth)),
 			},
 			material_prepasses,
 			ambient_occlusion: AmbientOcclusionPasses::new(
@@ -927,6 +940,7 @@ impl VisibilityRenderPass {
 		probes: Option<ProbeFrame>,
 		ambient_occlusion: Option<AmbientOcclusion>,
 		contact_shadow_settings: ContactShadowSettings,
+		reflection_settings: ReflectionSettings,
 		fog: Option<&crate::rendering::ExponentialHeightFog>,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		screen_queries: Option<ScreenQueryStages>,
@@ -987,6 +1001,11 @@ impl VisibilityRenderPass {
 			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
+		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipeline.
+		let lighting_pipeline = match &self.material_evaluation.deferred {
+			Some(_) => Some(render_info.lighting_pipeline?),
+			None => None,
+		};
 		let material_prepasses = match &self.material_prepasses {
 			Some(prepasses) => Some((prepasses, prepasses.pipelines(pipeline_manager)?)),
 			// Without prepasses, the opaque uber shader writes the background's zeros, so the frame waits for it as it
@@ -1006,7 +1025,8 @@ impl VisibilityRenderPass {
 		let fitted_suns = receiver_fit.len() as u32;
 		let fits_receivers = fitted_suns > 0;
 		let [light_cluster_pipeline] = self.light_clusters.pipelines(pipeline_manager)?;
-		let [min_depth_pyramid_pipeline] = self.min_depth_pyramid.pipelines(pipeline_manager)?;
+		let min_depth_pyramid_pipelines = self.min_depth_pyramid.pipelines(pipeline_manager)?;
+		let reflection_light_pyramid_pipelines = self.reflections.pipelines(pipeline_manager)?;
 		let max_depth_pyramid = self.occlusion.prepare(pipeline_manager)?;
 		let sun_visibility_pipeline = self.sun_visibility.resolve_pipeline(pipeline_manager)?;
 		// A disabled pass neither records nor holds the frame back while its pipelines compile.
@@ -1028,7 +1048,7 @@ impl VisibilityRenderPass {
 		let light_clusters = self.light_clusters.prepare(frame, sink, light_cluster_pipeline);
 		let min_depth_pyramid = self
 			.min_depth_pyramid
-			.prepare(frame, sink, min_depth_pyramid_pipeline, fitted_suns);
+			.prepare(frame, sink, min_depth_pyramid_pipelines, fitted_suns);
 		let sun_visibility = self.sun_visibility.prepare(
 			frame,
 			sink,
@@ -1086,7 +1106,13 @@ impl VisibilityRenderPass {
 		let acceleration_structures = frame_work
 			.and_then(|work| work.acceleration_structures)
 			.filter(|_| surfel_grid.is_some() || probe_updates.is_some());
-		self.reflections.prepare(frame, sink.extent(), history);
+		let reflection_light_pyramid = self.reflections.prepare(
+			frame,
+			sink.extent(),
+			history,
+			reflection_settings,
+			reflection_light_pyramid_pipelines,
+		);
 		// The height fog pass lights the fog unshadowed while the march's pipelines compile, so they don't hold the
 		// frame back.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
@@ -1115,6 +1141,7 @@ impl VisibilityRenderPass {
 			sink.extent(),
 			screen_space_lighting,
 			material_debug_views,
+			lighting_pipeline,
 		);
 		let transparent_materials = self.material_evaluation.prepare(
 			camera_view,
@@ -1125,6 +1152,7 @@ impl VisibilityRenderPass {
 			sink.extent(),
 			screen_space_lighting,
 			material_debug_views,
+			None,
 		);
 		// Prepare the background last: it may record one-time work, such as building lookup tables, that would be
 		// lost if this pass gave up on the frame after it. A background still compiling leaves the sky black for this
@@ -1330,6 +1358,10 @@ impl VisibilityRenderPass {
 					});
 				}
 			});
+			// Material evaluation's reflections read the previous frame's light blurred into the pyramid.
+			if let Some(stages) = &reflection_light_pyramid {
+				c.counter(counters.reflection_light_pyramid, |c| record_compute_stages(c, None, stages));
+			}
 			// The march reads the shadow maps and the opaque depth, which every order above records before it.
 			if let Some(stages) = &fog_light {
 				c.counter(counters.fog_light, |c| record_compute_stages(c, None, stages));

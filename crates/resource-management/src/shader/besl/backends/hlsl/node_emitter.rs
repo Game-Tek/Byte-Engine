@@ -131,6 +131,17 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			let _ = write!(string, "out indices uint3 besl_triangles[{maximum_primitives}]");
 		}
 	}
+	// A pixel shader's helpers read the window position, which only the entry point receives, from a static the entry
+	// point fills first. See `FRAGMENT_POSITION`.
+	fn emit_function_prologue(&mut self, string: &mut String, _node: &besl::NodeId, name: &str) {
+		if name != "main" || !matches!(self.stage, Stages::Fragment) {
+			return;
+		}
+		let formatting = ShaderFormatting::new(self.minified);
+		formatting.push_indentation(string, 1);
+		let _ = write!(string, "{FRAGMENT_POSITION}={FRAGMENT_POSITION_PARAMETER}");
+		formatting.push_statement_end(string);
+	}
 	// HLSL textures carry no sampler, so a texture parameter is paired with one named after it, as bindings are.
 	fn emit_texture_parameter_sampler(&mut self, string: &mut String, name: &str) {
 		self.emit_separator(string);
@@ -190,6 +201,11 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			}
 			besl::Nodes::Workgroup { .. } => {
 				Self::identifier(program.text(name)).push_to(string);
+				return true;
+			}
+			// The pixel is the whole part of the window position, which D3D12 counts from the top-left pixel too.
+			besl::Nodes::Input { name: input, .. } if program.text(*input) == besl::PIXEL_BUILTIN => {
+				let _ = write!(string, "uint2({FRAGMENT_POSITION}.xy)");
 				return true;
 			}
 			_ => {}
@@ -500,6 +516,11 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			"pow" if arguments.len() == 2 && super::super::is_two(program, &arguments[0]) => "exp2($1)",
 			"fetch" if arguments.len() == 3 => "$0.Load(int4($1, int($2), 0))",
 			"fetch" => "$0.Load(int3($1, 0))",
+			// An input attachment is the attachment's image, read at the fragment's own pixel.
+			"load" if program.name(*r#return) == Some("vec4u") => {
+				"uint4($0.Load(int3(int2(_besl_fragment_position.xy), 0)), 0u, 0u, 0u)"
+			}
+			"load" => "$0.Load(int3(int2(_besl_fragment_position.xy), 0))",
 			"image_load" | "image_load_u32" => "$c0",
 			"gather" if arguments.len() == 3 => "$0.Gather($s0, float3($1, float($2)))",
 			"gather" => "$0.Gather($s0, $1)",

@@ -206,6 +206,38 @@ const PRIMITIVE_INDEX_FRAGMENT: &str = r#"
 	}
 "#;
 
+/// A fragment that reads one float and one `r32ui` input attachment, the float one from a helper, and its pixel
+/// through `input.pixel`, which every backend must read from the one window position its entry point takes.
+#[cfg(test)]
+const INPUT_ATTACHMENT_FRAGMENT: &str = r#"
+	albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+	packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
+	shade: fn (scale: f32) -> vec4f {
+		return load(albedo) * scale;
+	}
+	main: fn (input: StageInput) -> output { color: vec4f } {
+		let pixel: vec2u = input.pixel;
+		let id: u32 = load(packed).x;
+		let color: vec4f = shade(0.5) + vec4f(f32(pixel.x), f32(pixel.y), f32(id), 0.0);
+		return { color };
+	}
+"#;
+
+/// A fragment whose local and helper parameter share their names with the input attachments they read, as a
+/// G-buffer reader names what it unpacks after the attachment it came from.
+#[cfg(test)]
+const INPUT_ATTACHMENT_NAMESAKES_FRAGMENT: &str = r#"
+	albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+	packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
+	shade: fn (packed: u32) -> vec4f {
+		return load(albedo) * f32(packed);
+	}
+	main: fn (input: StageInput) -> output { color: vec4f } {
+		let id: u32 = load(packed).x;
+		return { color: shade(id) };
+	}
+"#;
+
 /// A fragment that reads the pixel it covers through `input.thread_id`.
 #[cfg(test)]
 const FRAGMENT_PIXEL_FRAGMENT: &str = r#"

@@ -1,6 +1,7 @@
 //! BESL analysis and lowering into executable VM instructions.
 
 mod ast;
+mod attachments;
 mod bools;
 mod entry;
 mod layers;
@@ -10,10 +11,10 @@ mod resolution;
 mod samplers;
 
 pub use ast::{
-	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, MAX_DESCRIPTOR_SETS, MatchArm, Name, Node, NodeId, NodeMap,
-	NodeSet, Nodes, Placement, Program, UnsignedTexels,
+	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, MatchArm, Name,
+	Node, NodeId, NodeMap, NodeSet, Nodes, Placement, Program, UnsignedTexels,
 };
-pub(crate) use ast::{UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
+pub(crate) use ast::{FLOAT_INPUT_ATTACHMENT, UNSIGNED_INPUT_ATTACHMENT, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
 pub use layers::place_descriptors;
 pub use resolution::infer_expression_type;
 pub use samplers::{binding_sampler, binding_texels};
@@ -487,6 +488,109 @@ mod tests {
 		}
 	}
 
+	/// Verifies an input attachment descriptor carries its attachment index and texel kind, and that `load` selects
+	/// the overload of that kind.
+	#[test]
+	fn input_attachment_descriptors_carry_their_attachment_and_texels() {
+		let builtins = crate::Builtins::new();
+		let source = r#"
+			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+			packed_normal: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 3 }>;
+			main: fn () -> void {
+				let color: vec4f = load(albedo);
+				let normal: vec4u = load(packed_normal);
+				color; normal;
+			}
+		"#;
+
+		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("input attachments should lex");
+		let attachment =
+			|name: &str| match program[program.get_child(program.root(), name).expect("descriptor should exist")].node() {
+				Nodes::Binding { r#type, .. } => r#type.clone(),
+				_ => panic!("expected input attachment binding {name}"),
+			};
+		assert_eq!(
+			attachment("albedo"),
+			BindingTypes::InputAttachment {
+				texels: None,
+				attachment: 0
+			}
+		);
+		assert_eq!(
+			attachment("packed_normal"),
+			BindingTypes::InputAttachment {
+				texels: Some(UnsignedTexels::R32),
+				attachment: 3
+			}
+		);
+	}
+
+	/// Verifies the input attachment rules reject each malformed declaration and read with its fix and the
+	/// specification's link.
+	#[test]
+	fn input_attachments_reject_invalid_declarations_and_reads() {
+		let albedo = "albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;";
+		for (source, expected) in [
+			(
+				"albedo: descriptor<{ type: InputAttachment, binding: 0, access: read }>; main: fn () -> void {}".to_string(),
+				"Input attachment descriptor is missing `attachment`",
+			),
+			(
+				"albedo: descriptor<{ type: Texture2D, binding: 0, access: read, attachment: 0 }>; main: fn () -> void {}"
+					.to_string(),
+				"Descriptor `albedo` declares `attachment`, but it isn't an input attachment",
+			),
+			(
+				"albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 8 }>; main: fn () -> void {}"
+					.to_string(),
+				"Input attachment index 8 is out of range",
+			),
+			(
+				format!(
+					"{albedo} normal: descriptor<{{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 0 }}>; main: fn () -> void {{ load(albedo); load(normal); }}"
+				),
+				"Input attachments `albedo` and `normal` both read attachment 0",
+			),
+			(
+				"albedo: descriptor<{ type: InputAttachment, binding: 0, access: read_write, attachment: 0 }>; main: fn () -> void {}"
+					.to_string(),
+				"Input attachment `albedo` declares write access",
+			),
+			(
+				"albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0, count: 2 }>; main: fn () -> void {}"
+					.to_string(),
+				"Input attachment `albedo` declares a `count`",
+			),
+			(
+				"albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0, memory: device }>; main: fn () -> void {}"
+					.to_string(),
+				"Input attachment `albedo` declares a `memory` class",
+			),
+			(
+				"texels: sampler<{ filter: nearest, mip_filter: nearest }>; albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0, sampler: texels }>; main: fn () -> void {}"
+					.to_string(),
+				"Input attachment `albedo` declares a `sampler`",
+			),
+			(
+				"albedo: descriptor<{ type: InputAttachment<rgba16f>, binding: 0, access: read, attachment: 0 }>; main: fn () -> void {}"
+					.to_string(),
+				"InputAttachment<rgba16f> isn't an input attachment format",
+			),
+			(
+				"albedo: descriptor<{ type: Texture2D, binding: 0, access: read }>; main: fn () -> void { load(albedo); }"
+					.to_string(),
+				"`load` reads a resource that isn't an input attachment",
+			),
+		] {
+			let message = link_error(&source);
+			assert!(message.contains(expected), "`{source}` should fail with `{expected}`, but failed with `{message}`");
+			assert!(
+				message.contains("reference/besl/interface#input-attachments"),
+				"`{message}` should link the input attachment specification"
+			);
+		}
+	}
+
 	/// Compiles invalid source and returns the plain-language linker diagnostic.
 	fn link_error(source: &str) -> String {
 		let builtins = crate::Builtins::new();
@@ -893,6 +997,15 @@ mod tests {
 		};
 		let pyramid = "pyramid: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: farthest_depth }>;";
 		let mut cases: Vec<(String, Vec<&str>)> = vec![
+			// Buffers need a member to lay out.
+			(
+				"result: descriptor<{ type: u32, binding: 0, access: read_write }>; main: fn () -> void {}".into(),
+				vec!["Buffer descriptor type `u32` has no members", "Declare `u32[]`", "reference/besl/interface#descriptors"],
+			),
+			(
+				"Empty: struct {} result: descriptor<{ type: Empty, binding: 0, access: read }>; main: fn () -> void {}".into(),
+				vec!["Buffer descriptor type `Empty` has no members"],
+			),
 			// Structural entry points.
 			(
 				"main: fn () -> output { color: vec4f, depth: f32 } { let color: vec4f = vec4f(1.0, 1.0, 1.0, 1.0); return { color }; }".into(),
@@ -1202,6 +1315,8 @@ mod tests {
 		let mut sources: Vec<String> = [
 			// A fragment stage reads the index of the primitive it shades through `StageInput`.
 			"main: fn (input: StageInput) -> output { id: u32 } { return { id: input.primitive_index }; }",
+			// A fragment stage reads the pixel it shades through `StageInput`, and can pass it to a helper.
+			"shade: fn (pixel: vec2u) -> u32 { return pixel.x + pixel.y; } main: fn (input: StageInput) -> output { id: u32 } { let pixel: vec2u = input.pixel; return { id: shade(pixel) }; }",
 			// Short scalar arrays lower to vectors, so they stay valid return types, and any array stays a valid parameter.
 			"pass: fn (values: vec4f[16]) -> u32[4] { return u32[4](1, 2, 3, 4); } main: fn () -> void {}",
 			"main: fn () -> void { let x: u32 = 1; if (true) { x = 2 } }",

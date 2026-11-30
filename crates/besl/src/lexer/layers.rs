@@ -262,6 +262,8 @@ pub fn place_descriptors(program: &mut Program) -> Result<(), LexError> {
 		}
 	}
 	sets.sort_by_key(|(key, ..)| *key);
+	// The sets are the shader's resources, so the attachments their input attachments read must differ.
+	super::attachments::validate_unique_attachments(program, sets.iter().flat_map(|(_, _, bindings)| bindings))?;
 
 	for (set, (_, layout, bindings)) in sets.iter_mut().enumerate() {
 		let set_name = layout.as_deref().unwrap_or("the shader's own descriptors");

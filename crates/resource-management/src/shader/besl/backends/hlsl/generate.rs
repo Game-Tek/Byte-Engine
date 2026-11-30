@@ -1,4 +1,12 @@
 use super::*;
+/// The program-scope copy of a pixel shader's window position, which `thread_id`, `input.pixel`, and input attachment
+/// reads take the pixel from, in `main` and in helpers alike.
+pub(crate) const FRAGMENT_POSITION: &str = "_besl_fragment_position";
+
+/// The pixel shader entry-point parameter that receives the window position, which the entry point copies into
+/// [`FRAGMENT_POSITION`] before its body runs.
+pub(crate) const FRAGMENT_POSITION_PARAMETER: &str = "_besl_fragment_position_input";
+
 /// The helper that holds a task shader's BESL `main`; see [`Generator::emit_hlsl_task_entry`].
 const TASK_BODY_FUNCTION: &str = "besl_task_body";
 
@@ -662,6 +670,19 @@ impl<'p> Generator<'p> {
 							count,
 						);
 					}
+					// Direct3D 12 has no framebuffer reads, so the application binds the attachment's image as a shader
+					// resource, which `load` reads at the fragment's pixel. A `U32` attachment reads as one `uint`.
+					besl::BindingTypes::InputAttachment { texels, .. } => {
+						let element_type = if texels.is_some() { "uint" } else { "float4" };
+						emit_descriptor_declaration(
+							string,
+							break_char,
+							format_args!("Texture2D<{element_type}>"),
+							crate::shader::generator::binding_global(program.text(*name)),
+							resource,
+							count,
+						);
+					}
 				}
 			}
 			besl::Nodes::Const { name, r#type, value } => {
@@ -707,6 +728,11 @@ impl<'p> Generator<'p> {
 		// Matrix layout, then constants. Buffers hold BESL matrices as their columns, so HLSL loads them column-major
 		// and they equal the BESL matrices; `mat4x3f` members override it, see the member declarations.
 		hlsl_block.push_str("#pragma pack_matrix(column_major)\nstatic const float PI = 3.14159265359;");
+		// A pixel shader's position is an entry-point parameter, which helpers can't see, so the entry point copies it
+		// into this static, which `main` and every helper read. See `Generator::emit_function_prologue`.
+		if matches!(compilation_settings.stage, Stages::Fragment) {
+			let _ = write!(hlsl_block, "\nstatic float4 {FRAGMENT_POSITION};");
+		}
 
 		hlsl_block.push_str(ShaderFormatting::new(self.minified).break_str());
 		if requirements.uses_texture_size {

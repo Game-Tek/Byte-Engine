@@ -85,6 +85,15 @@ pub struct Attachment {
 	pub layer: Option<u32>,
 	#[serde(default)]
 	pub blend: BlendMode,
+	/// Whether the pipeline's draws write the attachment. A pipeline that reads attachments earlier draws of its render
+	/// pass wrote, such as a deferred lighting pass reading its G-buffer, leaves them unwritten.
+	#[serde(default = "writes_by_default")]
+	pub writes: bool,
+}
+
+/// The default of [`Attachment::writes`]: a pipeline writes every attachment it lists.
+const fn writes_by_default() -> bool {
+	true
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -97,6 +106,7 @@ pub enum Format {
 	U16,
 	U32,
 	Rgba8Unorm,
+	Rgba8Srgb,
 	Rgba16Unorm,
 	Rgba16Float,
 	Rg11b10Float,

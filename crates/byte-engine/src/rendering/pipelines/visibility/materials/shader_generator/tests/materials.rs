@@ -320,12 +320,21 @@ pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language()
 /// Builds an uber generator's arms for the textured graph at two static tints, which declare the same static parameter
 /// in two arms, the dynamic graph, and the translucent graph, and runs `check` on each variant's program.
 pub(super) fn with_uber_programs(check: impl Fn(UberVariant, Node<'_>)) {
+	with_assembled_programs(
+		VisibilityFeatures {
+			material_evaluation: MaterialEvaluationMode::Uber,
+			subsurface: true,
+			..Default::default()
+		},
+		check,
+	);
+}
+
+/// Builds the arms [`with_uber_programs`] describes for a generator built with `features`, whose mode assembles
+/// materials, and runs `check` on each variant's program.
+pub(super) fn with_assembled_programs(features: VisibilityFeatures, check: impl Fn(UberVariant, Node<'_>)) {
 	let modules = embedded_modules();
-	let generator = material_generator_with(VisibilityFeatures {
-		material_evaluation: MaterialEvaluationMode::Uber,
-		subsurface: true,
-		..Default::default()
-	});
+	let generator = material_generator_with(features);
 	let (textured, dynamic, translucent) = (graph(TEXTURED_GRAPH), graph(DYNAMIC_GRAPH), graph(TRANSLUCENT_GRAPH));
 	let (textured_parameters, dynamic_parameters) = (textured_parameters(), dynamic_parameters());
 	let tints = [vec![vec![1.0, 0.5, 0.25, 1.0]], vec![vec![-0.5, 0.0, 2.0, 0.5]]];

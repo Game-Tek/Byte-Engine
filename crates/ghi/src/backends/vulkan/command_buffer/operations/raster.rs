@@ -75,6 +75,57 @@ impl crate::submission::command_buffer::RasterizationRenderPassMode for CommandB
 		}
 	}
 
+	fn read_attachments(&mut self, attachments: &[u8]) {
+		let (_, pass_attachments) = self.render_pass.as_ref().expect(
+			"No Vulkan render pass is open. The most likely cause is that read_attachments was called outside start_render_pass and end_render_pass. Call it between two draws of a render pass.",
+		);
+		// Rendering begins at the pass's first draw, so before it no draw wrote the attachments, and their load
+		// operations already happen before every access of the pass.
+		if !self.active_rendering {
+			return;
+		}
+		// One by-region barrier makes the color writes of the draws so far visible to the input attachment reads of
+		// the draws after it, at each fragment's own pixel. The attachments are in the local-read layout, which a
+		// barrier inside dynamic rendering keeps.
+		let barriers = attachments
+			.iter()
+			.map(|&index| {
+				let attachment = pass_attachments.get(index as usize).expect(
+					"Invalid Vulkan attachment read. The most likely cause is an attachment index past the render pass's attachments. Name attachments by their index in start_render_pass.",
+				);
+				assert!(
+					self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ,
+					"Invalid Vulkan attachment read. The most likely cause is a read of a depth attachment, an attachment without the input attachment use, or one outside the render-target layout. Read only color attachments created with Uses::InputAttachment and attached in Layouts::RenderTarget.",
+				);
+				vk::ImageMemoryBarrier2::default()
+					.src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+					.src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+					.dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+					.dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ)
+					.old_layout(vk::ImageLayout::RENDERING_LOCAL_READ)
+					.new_layout(vk::ImageLayout::RENDERING_LOCAL_READ)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.image(self.get_image(self.get_attachment_image_handle(attachment)).image)
+					.subresource_range(
+						vk::ImageSubresourceRange::default()
+							.aspect_mask(vk::ImageAspectFlags::COLOR)
+							.level_count(vk::REMAINING_MIP_LEVELS)
+							.layer_count(vk::REMAINING_ARRAY_LAYERS),
+					)
+			})
+			.collect::<SmallVec<[_; 8]>>();
+		let dependency_info = vk::DependencyInfo::default()
+			.image_memory_barriers(&barriers)
+			.dependency_flags(vk::DependencyFlags::BY_REGION);
+		// SAFETY: Rendering is active with the dynamic rendering local read feature, and the barriers keep the
+		// attachments' layout and name only framebuffer-space stages, as a barrier inside dynamic rendering must.
+		unsafe {
+			self.device
+				.cmd_pipeline_barrier2(self.get_command_buffer().command_buffer, &dependency_info)
+		};
+	}
+
 	fn end_render_pass(&mut self) {
 		// A pass with no draws must still begin so attachment clear/load/store operations execute.
 		self.begin_rendering_if_needed();
@@ -87,6 +138,7 @@ impl crate::submission::command_buffer::RasterizationRenderPassMode for CommandB
 			self.device.cmd_end_rendering(self.get_command_buffer().command_buffer);
 		}
 		self.active_rendering = false;
+		self.render_pass = None;
 		self.unordered_group = None;
 	}
 }

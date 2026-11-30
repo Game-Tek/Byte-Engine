@@ -12,6 +12,7 @@ use super::super::scene::MaterialEvaluation;
 use super::super::layout::set_layouts;
 use super::super::layout::shader_data::MaterialEvaluationPushConstant;
 use super::super::materials::shader_generator::UBER_WORKGROUP;
+use super::deferred::DeferredEvaluation;
 use super::visibility::VisibilityPhase;
 use super::{IndirectDiffuseSource, Pipelines};
 use crate::rendering::pipelines::visibility::materials::features::MATERIAL_PREPASS_PIPELINES;
@@ -187,6 +188,8 @@ pub(super) struct MaterialEvaluationPass {
 	pub(super) descriptor_set: ghi::DescriptorSetHandle,
 	/// The sun's cascades, which blended surfaces filter; see [`super::lighting::sun_visibility::SunVisibilityPass`].
 	pub(super) directional_shadows_descriptor_set: ghi::DescriptorSetHandle,
+	/// The G-buffer and lighting pipeline of a deferred bake, whose opaque phase draws them in one render pass.
+	pub(super) deferred: Option<DeferredEvaluation>,
 }
 
 impl MaterialEvaluationPass {
@@ -200,6 +203,9 @@ impl MaterialEvaluationPass {
 	/// the opaque one dispatches even when no opaque instance is active, because it also writes the background's zeros,
 	/// which pixel mapping writes in the pipelines mode. Every pixel is rebuilt and shaded from the sink's camera at
 	/// `camera_view` in the scene's views.
+	///
+	/// In a deferred bake's opaque phase, `lighting_pipeline` is the compiled lighting pipeline and the evaluations are
+	/// surface shaders: the phase records the deferred render pass instead, see [`DeferredEvaluation::record`].
 	pub(super) fn prepare<'a>(
 		&self,
 		camera_view: usize,
@@ -210,7 +216,9 @@ impl MaterialEvaluationPass {
 		extent: Extent,
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
+		lighting_pipeline: Option<ghi::PipelineHandle>,
 	) -> impl RenderPassFunction + use<'a> {
+		let deferred = self.deferred.zip(lighting_pipeline).filter(|_| phase == VisibilityPhase::Opaque);
 		let descriptor_sets = [
 			self.base_descriptor_set,
 			self.visibility_descriptor_set,
@@ -244,6 +252,27 @@ impl MaterialEvaluationPass {
 				label.write_str(phase.label())?;
 				label.write_str(" Material Evaluation")
 			});
+			if let Some((deferred, lighting_pipeline)) = deferred {
+				let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
+				// The uber shaders read no evaluation index.
+				let push_constant = MaterialEvaluationPushConstant::new(
+					0,
+					[ambient_occlusion, ssgi, indirect_diffuse],
+					camera_view as u32,
+					shown.first_slot,
+					shown.views,
+				);
+				deferred.record(
+					c,
+					extent,
+					active.map(|evaluation| evaluation.pipeline),
+					lighting_pipeline,
+					descriptor_sets,
+					push_constant,
+				);
+				c.end_region();
+				return;
+			}
 			// Pixel mapping gave every pixel to exactly one evaluation slot, so no two dispatches touch the same pixel
 			// of the lit target or the histories, and they can overlap instead of each waiting for the last one's
 			// writes. A phase's uber shaders each return at the other's pixels.

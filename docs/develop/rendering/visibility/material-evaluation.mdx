@@ -192,6 +192,72 @@ pass returns early for a pixel whose key isn't one of its arms, because the
 instance target still holds the opaque layer where no blended surface was
 drawn.
 
+## Deferred mode splits surface from light
+
+On the Apple M4, opaque material evaluation in `pipelines` mode sits at the
+96-register cap. Its registers spill into L1, and the occupancy manager holds
+it to under a third of its threads, so every fetch's latency shows. Moving
+code around inside the shader didn't change that. Pulling one lighting term
+into its own compute pass cost a second surface rebuild (about 1.2 ms at 4K),
+and a G-buffer in device memory costs 0.8 to 2.6 ms of bandwidth at 4K on a
+120 GB/s part.
+
+`deferred` mode splits the shader in two inside one render pass, the way
+Apple's "Rendering a Scene with Deferred Lighting" sample does, on a
+visibility buffer as Burns and Hunt (2013) describe:
+
+1. The opaque phase's two uber shaders become surface shaders. Each draws one
+   triangle over the sink, skips the pixels of the other kind's materials, and
+   for its own pixels rebuilds the triangle once, runs the material's arm, and
+   writes the G-buffer attachments.
+2. An attachment read makes those writes visible to the next draw.
+3. The lighting shader draws one triangle over the sink. It reads the
+   G-buffer at its own pixel, rebuilds the position from the stored depth, and
+   runs the same lighting statements the other modes run, including the
+   storage writes of `Lit` and the images after it.
+
+Neither shader holds the other's code, so each one's register peak is its own.
+Measured on the M4 at 4K, that helps only the surface shaders, at 61
+registers: the lighting shader still sits at the cap and spills. So
+`deferred` costs about 1 ms more per frame than `pipelines`. Lighting work
+leaving the lighting shader is what would change that. The numbers are in
+`reports/Deferred material evaluation 4K.md`.
+
+The surface shaders keep the uber arms, keys, and coverage rules, so the loader
+and the manager treat `deferred` as `uber` everywhere but in how the opaque
+phase is drawn. The G-buffer attachments are transient. On Metal they're
+memoryless and live in tile memory between the draws, and on Vulkan they're
+lazily allocated with local reads. On Direct3D 12 they're ordinary images, and
+the lighting draw reads them as shader resources.
+
+On the M4, tile memory shares L1 with registers and their spills, so each byte
+a pixel keeps in the G-buffer evicts lighting data. A hardware profile of the
+first, 32-byte layout measured the L1 eviction rate at 94 to 100, against 31 in
+`uber`, so the G-buffer holds 24 bytes a pixel in six color attachments:
+
+- Depth isn't an attachment. The lighting shader reads the scene's depth image,
+  which the visibility pass wrote before the render pass began, at its own
+  pixel.
+- Attachment 4 is one 32-bit value. A frame lit by SSGI or probe GI stores the
+  vertex normal there as an octahedral normal. A frame lit by lightmaps stores
+  the light in `RGB9E5`, a published shared-exponent format, because a frame
+  lit by lightmaps runs neither SSGI nor probe GI.
+- The lightmap's environment visibility, and whether a lightmap lights the
+  pixel at all, take the 7 bits of attachment 5's alpha that the subsurface
+  flag leaves free.
+- The surface shader resolves `translucency`, with `thickness` applied, before
+  it stores it.
+- A subsurface material's shape and albedo images are written by the surface
+  shader.
+
+These packings are the engine's own choices, not part of the published method.
+The layout is in the
+[deferred G-buffer](/docs/reference/rendering#deferred-g-buffer) reference.
+
+`shader_generator/sources/material.rs` keeps one lighting function. The
+monolithic evaluation shaders call it after the material body, and the
+deferred lighting shader calls it after reading the G-buffer.
+
 ## Rules a change must keep
 
 - **Change the shared pieces.** Both modes build from the same statement
@@ -224,6 +290,14 @@ drawn.
 - **Keep frame values out of `View`.** A value the whole frame shares, such
   as `time`, goes in `Frame`, which is written once, and not into each of the
   views.
+- **Keep one lighting function.** The monolithic and deferred shaders call the
+  same lighting statements. A lighting change made in only one of them makes
+  the modes disagree.
+- **Keep the G-buffer small.** Every byte a pixel keeps competes with the
+  lighting shader's registers for L1 on Apple GPUs. Keep it within eight color
+  attachments, Metal's limit. A new surface value
+  replaces or packs into an existing attachment, or is resolved by the surface
+  shader before it's stored.
 - **Keep one masking mechanism.** Imported and authored materials reach the
   masked passes only through their graph's `opacity`. Don't add a second
   path for one kind of material.
@@ -247,5 +321,9 @@ drawn.
   that only `position` and `texcoord` change it, that a coordinate set
   from a parameter changes by nothing, and that `time` reads the stage's
   value.
+- The visibility generator tests check that the G-buffer's packings round-trip
+  within their quantization, that a surface lit through the G-buffer gets the
+  `Lit` the monolithic shader gives it within that quantization, and that the
+  deferred lighting shader reaches no meshlet or material resources.
 - The features tests check that each mode keeps its own engine assets and names
   its assembled resources, and that an unknown mode is rejected.

@@ -92,19 +92,26 @@ pub(crate) struct SunVisibilityTargets {
 	pub(crate) visibility: ghi::BaseImageHandle,
 }
 
-/// Creates the sun visibility render targets for the sink that `render_pass_builder` sets up.
+/// Creates the sun visibility render targets for the sink that `render_pass_builder` sets up, with one channel per
+/// sun slot of the `shadowed_suns` the bake shadows.
 ///
 /// They are render targets so the renderer sizes them with the sink and they can be captured by name for debugging.
 /// Next, pass them to the visibility render pass, which hands them to [`SunVisibilityPass::new`].
 pub(crate) fn create_sun_visibility_targets(
 	render_pass_builder: &mut crate::rendering::render_pass::RenderPassBuilder<'_>,
+	shadowed_suns: usize,
 ) -> SunVisibilityTargets {
+	// One channel per sun slot, so every shadowed sun resolves in one dispatch that shares its tile loads. Slots the bake
+	// never shadows get no channel: material evaluation reads this image at every opaque pixel, and at 4K a single sun's
+	// four-channel texels cost 0.42 ms of the lighting draw on the Sponza hall view (2026-11-29).
+	let format = match shadowed_suns {
+		0 | 1 => ghi::Formats::R8UNORM,
+		2 => ghi::Formats::RG8UNORM,
+		_ => ghi::Formats::RGBA8UNORM,
+	};
 	let mut target = |name| {
 		render_pass_builder
-			.create_render_target(
-				// One channel per sun slot, so every shadowed sun resolves in one dispatch that shares its tile loads.
-				ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Storage | ghi::Uses::Image).name(name),
-			)
+			.create_render_target(ghi::resources::image::Builder::new(format, ghi::Uses::Storage | ghi::Uses::Image).name(name))
 			.into()
 	};
 	SunVisibilityTargets {

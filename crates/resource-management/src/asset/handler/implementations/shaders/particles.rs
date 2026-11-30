@@ -116,11 +116,13 @@ impl AssetHandler for ParticleSystemAssetHandler {
 							format: Format::Rg11b10Float,
 							layer: None,
 							blend: BlendMode::Premultiplied,
+							writes: true,
 						},
 						Attachment {
 							format: Format::Depth32,
 							layer: None,
 							blend: BlendMode::None,
+							writes: true,
 						},
 					],
 					face_winding: FaceWinding::default(),

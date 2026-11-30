@@ -238,6 +238,21 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			asset_source!("depth-pyramid.besl"),
 			Settings::compute(Extent::square(16)),
 		),
+		(
+			"depth_pyramid_level",
+			asset_source!("depth-pyramid-level.besl"),
+			Settings::compute(Extent::square(8)),
+		),
+		(
+			"reflection_light_pyramid",
+			asset_source!("reflection-light-pyramid.besl"),
+			Settings::compute(Extent::square(8)),
+		),
+		(
+			"reflection_light_pyramid_level",
+			asset_source!("reflection-light-pyramid-level.besl"),
+			Settings::compute(Extent::square(8)),
+		),
 		("contact_shadows", asset_source!("contact-shadows.besl"), tile()),
 		("sun_visibility", asset_source!("sun-visibility.besl"), tile()),
 		("ssgi_trace", asset_source!("ssgi-trace.besl"), tile()),
@@ -460,10 +475,12 @@ const FOG_LIGHT_TILE_COLUMNS: u32 = 32;
 
 mod ambient_occlusion;
 mod cascades;
+mod depth_pyramid_level;
 mod fog_light;
 mod material_mapping;
 mod mesh_stage;
 mod occlusion;
+mod reflection_light_pyramid;
 mod screen_queries;
 mod ssgi;
 mod subsurface;

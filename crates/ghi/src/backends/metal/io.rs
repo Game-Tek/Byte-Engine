@@ -136,7 +136,7 @@ impl ResourceIoQueue {
 			.images
 			.get_single(load.destination)
 			.ok_or(ResourceIoError::InvalidImageHandle)?;
-		if load.mip_level >= destination.description.mip_levels || load.array_layer >= destination.description.array_layers {
+		if load.mip_level >= destination.description.mip_levels() || load.array_layer >= destination.description.array_layers {
 			return Err(ResourceIoError::InvalidDestinationRange { request: request_index });
 		}
 

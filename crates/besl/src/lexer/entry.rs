@@ -491,6 +491,7 @@ fn contextual_access<'a>(
 			"vertex_index" => Ok(Some(parser::Node::member_expression(crate::VERTEX_INDEX_BUILTIN))),
 			"instance_index" => Ok(Some(parser::Node::member_expression(crate::INSTANCE_INDEX_BUILTIN))),
 			"primitive_index" => Ok(Some(parser::Node::member_expression(crate::PRIMITIVE_INDEX_BUILTIN))),
+			"pixel" => Ok(Some(parser::Node::member_expression(crate::PIXEL_BUILTIN))),
 			"thread_id" => Ok(Some(parser::Node::call("thread_id", Vec::new()))),
 			"thread_idx" => Ok(Some(parser::Node::call("thread_idx", Vec::new()))),
 			"thread_layer" => Ok(Some(parser::Node::call("thread_layer", Vec::new()))),

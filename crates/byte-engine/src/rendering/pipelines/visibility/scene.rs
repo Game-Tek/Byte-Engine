@@ -141,6 +141,8 @@ pub struct RenderInfo {
 	pub(crate) coverage_pipelines: Option<CoveragePipelines<ghi::PipelineHandle>>,
 	/// The displacement pipeline, once the displacement shader compiled. No displaced instance is admitted before.
 	pub(crate) displacement_pipeline: Option<ghi::PipelineHandle>,
+	/// The deferred lighting pipeline, once the lighting shader compiled. A deferred bake draws no frame before.
+	pub(crate) lighting_pipeline: Option<ghi::PipelineHandle>,
 }
 
 impl RenderInfo {

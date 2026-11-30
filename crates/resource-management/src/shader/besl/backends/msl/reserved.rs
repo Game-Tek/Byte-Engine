@@ -124,9 +124,11 @@ fn is_builtin_type(name: &str) -> bool {
 	)
 }
 
-/// `metal_stdlib` functions and member functions the MSL backend calls when it lowers BESL intrinsics.
+/// `metal_stdlib` functions and member functions the MSL backend calls when it lowers BESL intrinsics, and the
+/// integer functions a BESL helper may reimplement.
 ///
-/// A BESL local with one of these names would shadow the function at the call site.
+/// A BESL local with one of these names would shadow the function at the call site, and a BESL function with one of
+/// them would make each call ambiguous between it and the `metal` overload.
 fn is_builtin_function(name: &str) -> bool {
 	matches!(
 		name,
@@ -137,6 +139,8 @@ fn is_builtin_function(name: &str) -> bool {
 			| "max" | "min" | "mix" | "normalize" | "popcount" | "pow" | "powr" | "radians" | "reflect" | "refract"
 			| "rint" | "round" | "rsqrt" | "saturate" | "select" | "sign" | "sin" | "sincos" | "sinh" | "smoothstep"
 			| "sqrt" | "step" | "tan" | "tanh" | "transpose" | "trunc" | "as_type" | "discard_fragment"
+			| "reverse_bits" | "extract_bits" | "insert_bits" | "rotate" | "absdiff" | "addsat" | "subsat" | "hadd"
+			| "rhadd" | "madhi" | "mulhi" | "mad24" | "mul24"
 			| "threadgroup_barrier" | "simdgroup_barrier" | "simd_ballot" | "simd_broadcast" | "simd_shuffle"
 			| "atomic_load_explicit" | "atomic_store_explicit" | "atomic_exchange_explicit"
 			| "atomic_compare_exchange_weak_explicit" | "atomic_fetch_add_explicit" | "atomic_fetch_sub_explicit"

@@ -372,6 +372,7 @@ impl<'p> EffectAnalysis<'p> {
 				| "downsample_min"
 				| "downsample_max"
 				| "gather" | "fetch"
+				| "load"
 				| "bit_count"
 				| "float_bits_to_uint"
 				| "uint_bits_to_float"

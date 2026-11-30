@@ -280,3 +280,200 @@ pub(super) fn render_without_attachments_through_image_atomics(
 	assert_eq!(texel(1, 7), 0.25);
 	assert_eq!(texel(0, 0), 0.0);
 }
+
+/// Draws a large triangle that writes two transient attachments, reads them back after an attachment read in a
+/// smaller triangle of the same render pass, and checks that the small triangle's pixels show what the large one
+/// wrote, while the stored attachment keeps its clear color wherever only the large triangle, which marks it
+/// unwritten, drew.
+pub(super) fn render_pass_draws_read_earlier_draws_attachments(
+	device: &mut impl ghi::context::Context,
+	queue_handle: QueueHandle,
+) {
+	// A white triangle over most of the target and a smaller one at its center.
+	let triangle = |scale: f32| -> [f32; 21] {
+		[
+			0.0, scale, 0.5, 1.0, 1.0, 1.0, 1.0, scale, -scale, 0.5, 1.0, 1.0, 1.0, 1.0, -scale, -scale, 0.5, 1.0, 1.0, 1.0,
+			1.0,
+		]
+	};
+	let large = mesh(device, &triangle(1.0));
+	let small = mesh(device, &triangle(0.5));
+
+	let color_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(0),
+		ghi::resources::shader::ResourceKind::InputAttachment,
+		ghi::AccessPolicies::READ,
+	);
+	let marker_resource = ghi::resources::shader::ShaderResourceDescriptor::single(
+		ghi::resources::shader::ResourceSlot::new(1),
+		ghi::resources::shader::ResourceKind::InputAttachment,
+		ghi::AccessPolicies::READ,
+	);
+	let layout = ghi::DescriptorSetLayout::new("Transient Attachments", [color_resource, marker_resource]);
+	let (vertex_shader, _) = triangle_shaders(device, false);
+	// Attachment 0 is the stored result, 1 a transient color, and 2 a transient unsigned marker.
+	let writer = shader(
+		device,
+		"Transient Attachment Writer",
+		ShaderTypes::Fragment,
+		ShaderSource::PlatformNative {
+			glsl: "#version 450
+				#pragma shader_stage(fragment)
+				layout(location = 0) in vec4 in_color;
+				layout(location = 0) out vec4 out_result;
+				layout(location = 1) out vec4 out_color;
+				layout(location = 2) out uint out_marker;
+				void main() { out_result = vec4(0.0, 0.0, 0.0, 1.0); out_color = in_color; out_marker = 7u; }",
+			msl: r#"
+				#include <metal_stdlib>
+				using namespace metal;
+				struct VertexOutput { float4 position [[position]]; float4 color; };
+				struct Attachments { float4 result [[color(0)]]; float4 color [[color(1)]]; uint marker [[color(2)]]; };
+				fragment Attachments fragment_main(VertexOutput input [[stage_in]]) {
+					return Attachments { float4(0.0, 0.0, 0.0, 1.0), input.color, 7u };
+				}
+			"#,
+			msl_entry_point: "fragment_main",
+			hlsl: r#"
+				struct VertexOutput { float4 position : SV_POSITION; float4 color : COLOR0; };
+				struct Attachments { float4 result : SV_TARGET0; float4 color : SV_TARGET1; uint marker : SV_TARGET2; };
+				Attachments fragment_main(VertexOutput input) {
+					Attachments attachments;
+					attachments.result = float4(0.0, 0.0, 0.0, 1.0);
+					attachments.color = input.color;
+					attachments.marker = 7u;
+					return attachments;
+				}
+			"#,
+			hlsl_entry_point: "fragment_main",
+		},
+		[],
+	);
+	let reader = shader(
+		device,
+		"Transient Attachment Reader",
+		ShaderTypes::Fragment,
+		ShaderSource::PlatformNative {
+			// An input attachment's index decorates its variable, which a heap access has none of, so it's a
+			// `set`/`binding` declaration that the pipeline maps to the set's heap range: `set` is the set's position
+			// among the shader's sets and `binding` the resource's first descriptor in the set.
+			glsl: "#version 450
+				#pragma shader_stage(fragment)
+				layout(set = 0, binding = 0, input_attachment_index = 1) uniform subpassInput color;
+				layout(set = 0, binding = 1, input_attachment_index = 2) uniform usubpassInput marker;
+				layout(location = 0) out vec4 out_result;
+				void main() {
+					vec4 value = subpassLoad(color);
+					uint flag = subpassLoad(marker).x;
+					out_result = vec4(0.0, value.g, flag == 7u ? 1.0 : 0.0, 1.0);
+				}",
+			msl: r#"
+				#include <metal_stdlib>
+				using namespace metal;
+				struct VertexOutput { float4 position [[position]]; float4 color; };
+				struct Result { float4 result [[color(0)]]; };
+				fragment Result fragment_main(VertexOutput input [[stage_in]], float4 color [[color(1)]], uint marker [[color(2)]]) {
+					return Result { float4(0.0, color.g, marker == 7u ? 1.0 : 0.0, 1.0) };
+				}
+			"#,
+			msl_entry_point: "fragment_main",
+			hlsl: r#"
+				cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; };
+				static Texture2D<float4> colors = ResourceDescriptorHeap[_besl_sets[0].x];
+				static Texture2D<uint> markers = ResourceDescriptorHeap[_besl_sets[0].x + 1];
+				float4 fragment_main(float4 position : SV_Position) : SV_TARGET0 {
+					int3 pixel = int3(int2(position.xy), 0);
+					float4 color = colors.Load(pixel);
+					uint marker = markers.Load(pixel);
+					return float4(0.0, color.g, marker == 7u ? 1.0 : 0.0, 1.0);
+				}
+			"#,
+			hlsl_entry_point: "fragment_main",
+		},
+		[ghi::ShaderDescriptorSet::new(layout.clone())],
+	);
+	let formats = [Formats::RGBA8UNORM, Formats::RGBA8UNORM, Formats::U32];
+	// Every pipeline of the pass lists all three attachments; each leaves the ones it must not write unwritten.
+	let writer_targets = [
+		AttachmentDescriptor::new(formats[0]).unwritten(),
+		AttachmentDescriptor::new(formats[1]),
+		AttachmentDescriptor::new(formats[2]),
+	];
+	let reader_targets = [
+		AttachmentDescriptor::new(formats[0]),
+		AttachmentDescriptor::new(formats[1]).unwritten(),
+		AttachmentDescriptor::new(formats[2]).unwritten(),
+	];
+	let pipeline = |device: &mut _, fragment: &ShaderHandle, targets: &[AttachmentDescriptor]| {
+		ghi::context::ContextCreate::create_raster_pipeline(
+			device,
+			pipelines::raster::Builder::new(
+				&[],
+				&VERTEX_LAYOUT,
+				&[
+					ShaderParameter::new(&vertex_shader, ShaderTypes::Vertex),
+					ShaderParameter::new(fragment, ShaderTypes::Fragment),
+				],
+				targets,
+			),
+		)
+	};
+	let writer_pipeline = pipeline(device, &writer, &writer_targets);
+	let reader_pipeline = pipeline(device, &reader, &reader_targets);
+
+	let extent = Extent::square(9);
+	let result = device.build_image(
+		ghi::resources::image::Builder::new(formats[0], Uses::RenderTarget | Uses::TransferSource)
+			.name("Attachment Read Result")
+			.extent(extent),
+	);
+	let transient = |device: &mut _, name, format| {
+		ghi::context::ContextCreate::build_image(
+			device,
+			ghi::resources::image::Builder::new(format, Uses::RenderTarget | Uses::InputAttachment | Uses::Transient)
+				.name(name)
+				.extent(extent),
+		)
+	};
+	let color = transient(device, "Transient Color", formats[1]);
+	let marker = transient(device, "Transient Marker", formats[2]);
+	let descriptor_set = device.create_descriptor_set(None, &layout);
+	device.write(&[
+		ghi::DescriptorWrite::image(descriptor_set, color_resource.slot(), color, Layouts::Read),
+		ghi::DescriptorWrite::image(descriptor_set, marker_resource.slot(), marker, Layouts::Read),
+	]);
+
+	let copy_handle = device.record(queue_handle, None, |recording| {
+		let discard = |image| AttachmentInformation::new(image, Layouts::RenderTarget, ghi::LoadOp::Discard, ghi::StoreOp::Discard);
+		let attachments = [
+			AttachmentInformation::new(
+				result,
+				Layouts::RenderTarget,
+				ghi::LoadOp::Clear(ClearValue::Color(RGBA::new(1.0, 0.0, 0.0, 1.0))),
+				ghi::StoreOp::Store,
+			),
+			discard(color),
+			discard(marker),
+		];
+		let render_pass = recording.start_render_pass(extent, &attachments);
+		render_pass.bind_raster_pipeline(writer_pipeline).draw_mesh(&large);
+		render_pass.read_attachments(&[1, 2]);
+		let bound = render_pass.bind_raster_pipeline(reader_pipeline);
+		bound.bind_descriptor_sets(&[descriptor_set]);
+		bound.draw_mesh(&small);
+		render_pass.end_render_pass();
+		transfer(recording, result)
+	});
+	assert!(
+		!device.has_errors(),
+		"The render pass with attachment reads failed. The most likely cause is a backend that doesn't order a draw's attachment reads after the earlier draws' writes."
+	);
+
+	let pixels = read_pixels(device, copy_handle);
+	let pixel = |x: usize, y: usize| pixels[y * extent.width() as usize + x];
+	// The center lies in both triangles: green from the transient color and blue from the marker. A pixel near a
+	// bottom corner lies only in the large triangle, which left the result unwritten, so it keeps the clear color.
+	assert_eq!(pixel(4, 5), RGBAu8 { r: 0, g: 255, b: 255, a: 255 });
+	assert_eq!(pixel(1, 7), RED);
+	assert_eq!(pixel(0, 0), RED);
+}

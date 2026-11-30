@@ -186,6 +186,9 @@ impl InstanceLightmap {
 pub(crate) struct ShaderViewData {
 	pub(crate) view: Mat4x3f,
 	pub(crate) view_projection: Mat4f,
+	/// Turns a pixel's normalized device coordinates and depth back into its world-space position, as the deferred
+	/// lighting shader does.
+	pub(crate) inverse_view_projection: Mat4f,
 	pub(crate) inverse_view: Mat4x3f,
 	pub(crate) fov: [f32; 2],
 	pub(crate) near: f32,
@@ -221,6 +224,7 @@ impl From<View> for ShaderViewData {
 		Self {
 			view: view.view().into(),
 			view_projection: view.view_projection().into(),
+			inverse_view_projection: math::inverse(view.view_projection()).into(),
 			inverse_view: math::inverse(view.view()).into(),
 			fov: view.fov(),
 			near: view.near(),
@@ -446,9 +450,18 @@ pub(crate) struct ReflectionShaderParameters {
 	/// Turns the previous frame's device depth `d` into view depth as `numerator / (d + denominator_offset)`.
 	pub(crate) previous_depth_unproject_numerator: f32,
 	pub(crate) previous_depth_unproject_denominator_offset: f32,
-	/// One over each min depth pyramid mip's width and height in `x` and `y`, mip zero first. Each mip halves the one
-	/// above it and rounds down, so a mip's texel scale is not a power of two of mip zero's.
-	pub(crate) pyramid_inverse_extents: [[f32; 4]; 5],
+	/// One over each min depth pyramid mip's width and height in `x` and `y`, and half of each in `z` and `w`, mip zero
+	/// first. Each mip halves the one above it and rounds down, so a mip's texel scale is not a power of two of mip
+	/// zero's.
+	pub(crate) pyramid_inverse_extents: [[f32; 4]; 13],
+	/// The most depth reads a ray takes before it misses, `render.reflections.max-steps`.
+	pub(crate) max_steps: u32,
+	/// The roughness from which pixels trace no ray, `render.reflections.max-roughness`.
+	pub(crate) max_roughness: f32,
+	/// The min depth pyramid's last mip, the coarsest a ray climbs to.
+	pub(crate) last_pyramid_level: u32,
+	/// Rounds the struct up to the 16-byte alignment of its matrix and vectors.
+	pub(crate) padding: u32,
 }
 
 /// The shader-facing structs must keep the exact layouts their GPU buffers are read with.
@@ -463,13 +476,14 @@ const _: () = assert!(std::mem::offset_of!(ShaderMesh, level) == 48);
 const _: () = assert!(std::mem::offset_of!(ShaderMesh, material) == 52);
 const _: () = assert!(std::mem::offset_of!(ShaderMesh, surface) == 56);
 
-const _: () = assert!(std::mem::size_of::<ShaderViewData>() == 176);
+const _: () = assert!(std::mem::size_of::<ShaderViewData>() == 240);
 const _: () = assert!(std::mem::offset_of!(ShaderViewData, view) == 0);
 const _: () = assert!(std::mem::offset_of!(ShaderViewData, view_projection) == 48);
-const _: () = assert!(std::mem::offset_of!(ShaderViewData, inverse_view) == 112);
-const _: () = assert!(std::mem::offset_of!(ShaderViewData, fov) == 160);
-const _: () = assert!(std::mem::offset_of!(ShaderViewData, near) == 168);
-const _: () = assert!(std::mem::offset_of!(ShaderViewData, far) == 172);
+const _: () = assert!(std::mem::offset_of!(ShaderViewData, inverse_view_projection) == 112);
+const _: () = assert!(std::mem::offset_of!(ShaderViewData, inverse_view) == 176);
+const _: () = assert!(std::mem::offset_of!(ShaderViewData, fov) == 224);
+const _: () = assert!(std::mem::offset_of!(ShaderViewData, near) == 232);
+const _: () = assert!(std::mem::offset_of!(ShaderViewData, far) == 236);
 
 const _: () = assert!(std::mem::size_of::<LightData>() == 100);
 const _: () = assert!(std::mem::offset_of!(LightData, position) == 0);
@@ -499,12 +513,15 @@ const _: () = assert!(std::mem::offset_of!(LightClusterParameters, edge_slopes) 
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, near) == 56);
 const _: () = assert!(std::mem::offset_of!(LightClusterParameters, depth_slice_scale) == 60);
 
-const _: () = assert!(std::mem::size_of::<ReflectionShaderParameters>() == 160);
+const _: () = assert!(std::mem::size_of::<ReflectionShaderParameters>() == 304);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_exposure) == 64);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, history_valid) == 68);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_numerator) == 72);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, previous_depth_unproject_denominator_offset) == 76);
 const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, pyramid_inverse_extents) == 80);
+const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, max_steps) == 288);
+const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, max_roughness) == 292);
+const _: () = assert!(std::mem::offset_of!(ReflectionShaderParameters, last_pyramid_level) == 296);
 
 /// The `MaterialEvaluationPushConstant` struct mirrors the push constant of the material evaluation shaders, which
 /// `shader_generator.rs` declares: what one dispatch shades and which lighting and debug views it uses.

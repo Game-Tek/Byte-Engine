@@ -76,6 +76,19 @@ pub(super) fn texture_format_and_resource_use_to_image_layout(
 	}
 }
 
+/// Returns the layout a render pass attachment of an image with `uses` and `format` takes in `layout`.
+///
+/// A color attachment that later draws of the pass read back through input attachments stays in the local-read layout
+/// for the whole pass: dynamic rendering reads input attachments only in it, and no layout transition may run inside
+/// rendering. The input attachment descriptors that read it name the same layout.
+pub(super) fn attachment_image_layout(uses: Uses, format: crate::Formats, layout: Layouts) -> vk::ImageLayout {
+	if layout == Layouts::RenderTarget && !format.is_depth() && uses.contains(Uses::InputAttachment) {
+		vk::ImageLayout::RENDERING_LOCAL_READ
+	} else {
+		texture_format_and_resource_use_to_image_layout(format, layout, None)
+	}
+}
+
 pub(super) fn filter(mode: crate::FilteringModes) -> vk::Filter {
 	match mode {
 		crate::FilteringModes::Closest => vk::Filter::NEAREST,
@@ -417,6 +430,13 @@ pub(super) fn into_vk_image_usage_flags(uses: Uses, format: crate::Formats) -> v
 	if uses.intersects(Uses::DepthStencil) || format.is_depth() {
 		flags |= Flags::DEPTH_STENCIL_ATTACHMENT;
 	}
+	// A transient image's values never leave its render pass, so it lets the driver back it with lazily allocated,
+	// tile-local memory. Vulkan allows transient attachments only attachment usages, so it drops the transfer usages
+	// every image is created with.
+	if uses.contains(Uses::Transient) {
+		flags = (flags & (Flags::COLOR_ATTACHMENT | Flags::DEPTH_STENCIL_ATTACHMENT | Flags::INPUT_ATTACHMENT))
+			| Flags::TRANSIENT_ATTACHMENT;
+	}
 	flags
 }
 
@@ -472,6 +492,9 @@ impl From<crate::ShaderTypes> for vk::ShaderStageFlags {
 /// accesses every allocation, so device-local memory is preferred, and host reads prefer cached memory. A preference is
 /// dropped when no type offers it or its heap is exhausted, such as CPU-writable GPU buffers on devices without
 /// resizable BAR.
+///
+/// Lazily allocated memory ranks first. Vulkan lists it in `memory_type_bits` only for transient attachments, whose
+/// values never leave tile memory, so on tilers they take no device memory; elsewhere no type offers it.
 pub(super) fn memory_type_candidates(
 	memory_properties: &vk::PhysicalDeviceMemoryProperties,
 	memory_type_bits: u32,
@@ -490,7 +513,8 @@ pub(super) fn memory_type_candidates(
 	let score = |flags: vk::MemoryPropertyFlags| {
 		let cached = host_access == crate::HostAccess::Read && flags.contains(vk::MemoryPropertyFlags::HOST_CACHED);
 		let device_local = flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-		u8::from(cached) * 2 + u8::from(device_local)
+		let lazily_allocated = flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
+		u8::from(lazily_allocated) * 4 + u8::from(cached) * 2 + u8::from(device_local)
 	};
 
 	let mut candidates = memory_properties.memory_types[..memory_properties.memory_type_count as usize]
@@ -545,6 +569,26 @@ mod tests {
 		assert_eq!(memory_type_candidates(&properties, !0, crate::HostAccess::Write), vec![1, 2]);
 		assert_eq!(memory_type_candidates(&properties, !0, crate::HostAccess::Read), vec![2, 1]);
 		assert_eq!(memory_type_candidates(&properties, 0b0010, crate::HostAccess::Read), vec![1]);
+	}
+
+	#[test]
+	fn transient_attachments_prefer_lazily_allocated_memory() {
+		// A tiler, whose transient attachments may take lazily allocated memory and other images may not.
+		type F = vk::MemoryPropertyFlags;
+		let properties = memory_properties(&[F::DEVICE_LOCAL, F::DEVICE_LOCAL | F::LAZILY_ALLOCATED]);
+
+		assert_eq!(memory_type_candidates(&properties, 0b11, crate::HostAccess::None), vec![1, 0]);
+		assert_eq!(memory_type_candidates(&properties, 0b01, crate::HostAccess::None), vec![0]);
+		// Transient images take only attachment usages, so no transfer usage keeps them out of tile memory.
+		assert_eq!(
+			into_vk_image_usage_flags(
+				crate::Uses::RenderTarget | crate::Uses::InputAttachment | crate::Uses::Transient | crate::Uses::TransferSource,
+				crate::Formats::RGBA8UNORM,
+			),
+			vk::ImageUsageFlags::COLOR_ATTACHMENT
+				| vk::ImageUsageFlags::INPUT_ATTACHMENT
+				| vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+		);
 	}
 
 	#[test]

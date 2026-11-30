@@ -42,8 +42,8 @@ the pipeline's declared ranges.
 | Sampler | Linear filtering, weighted-average reduction, linear mips, clamp addressing, no anisotropy, and a zero LOD range by default. Devices limit sampler counts. |
 | Shader | SPIR-V, keyed SPIR-V, DXIL, HLSL, Metal library, or Metal source. GLSL compiles only on Linux. DXIL comes with one variant for each specialization map pipelines give the shader; see [Specialization](#specialization). HLSL compiles once, when the shader is created, and takes no specialization map. |
 | Descriptor set layout | At most 64 bindings, numbered from `0` without gaps. A binding holds one resource, or an array of resources that takes one binding number. Equal layouts have equal identities and are interchangeable. A set created from a layout keeps its descriptors in place, and binding it doesn't copy them. |
-| Raster pipeline | Clockwise front faces, back-face culling, solid fill, and depth writes by default. A pipeline with no attachments draws in render passes with none. |
-| Render pass | Draws into its attachments at the pass's extent. A pass with no attachments rasterizes at its extent with one sample per pixel, and its fragments write only through storage resources. |
+| Raster pipeline | Clockwise front faces, back-face culling, solid fill, and depth writes by default. A pipeline with no attachments draws in render passes with none. Each color attachment it lists is written unless the pipeline marks it unwritten; an unwritten attachment keeps its value through the pipeline's draws. Every pipeline that draws in a pass lists the pass's color attachments, in the pass's order and formats. |
+| Render pass | Draws into its attachments at the pass's extent. A pass with no attachments rasterizes at its extent with one sample per pixel, and its fragments write only through storage resources. Later draws of a pass read earlier draws' attachment values at their own pixel after an [attachment read](#attachment-reads). |
 | Tile pipeline | A tile function, the formats of the one to eight color attachments it writes, and its 16 × 16 or 32 × 32 pixel tile. A tile pass is one render pass whose attachments share one size, and it runs the function once over every tile of them; its threadgroup storage sizes come from the shader. Only contexts that support tile functions create one. |
 | Acceleration structure | Triangle geometry with 16-bit or 32-bit indices. See [Ray tracing](#ray-tracing). |
 | Ray tracing pipeline and shader binding table | A ray generation shader and its hit groups, and the records that map hits to them. See [Ray tracing](#ray-tracing). |
@@ -93,11 +93,39 @@ copies. The GHI places memory from these declarations, which no operation below 
 | Placement | Sizes every member and gives each one memory. It does nothing when no extent, length, or span changed since the last placement. Otherwise every member is recreated without valid contents. |
 | Initialization | Every frame, a member's first command clears it, renders to it with a clear or discard load, discards it, or writes all of it, since another member may have used its memory in between. |
 
+### Transient images
+
+An image with the transient use holds values only for the duration of one
+render pass, such as a G-buffer that the pass writes and reads back.
+
+| Rule | Definition |
+| --- | --- |
+| Uses | Render target, with input attachment when a later draw reads it. No other use. |
+| Copies | One. |
+| Attachment | Loads with clear or discard and stores with discard. |
+| Contents | None outside the render pass that names it as an attachment. |
+| Memory | None on Metal, which keeps the values in tile memory. Lazily allocated memory on Vulkan where the device has it, and device memory otherwise. Device memory on Direct3D 12. |
+
+### Attachment reads
+
+An attachment read lets the later draws of a render pass read what its earlier
+draws wrote to some of its color attachments, at the pixel each fragment shades.
+A pass records it between draws and names the attachments by their index in
+the pass.
+
+| Rule | Definition |
+| --- | --- |
+| Attachments | Color attachments with the input attachment use. Depth attachments aren't read. |
+| Ordering | A draw after the read reads every value that a draw before it wrote to the named attachments at the fragment's pixel. |
+| Reads | Through an input attachment descriptor whose attachment index is the attachment's index in the pass. |
+| Writes after the read | A draw after the read doesn't write the named attachments: every pipeline drawn after it marks them unwritten. |
+| Reads in a pass | Any number. A later read can name attachments an earlier read named. |
+
 ### Ordering
 
 | Rule | Definition |
 | --- | --- |
-| Within a context | A command runs after every earlier command of its context that writes a resource it reads or writes, or reads a resource it writes. The exceptions are the commands of one unordered group and the draws of one render pass. |
+| Within a context | A command runs after every earlier command of its context that writes a resource it reads or writes, or reads a resource it writes. The exceptions are the commands of one unordered group and the draws of one render pass, which an [attachment read](#attachment-reads) orders. |
 | Across contexts | Commands aren't ordered against writes another context makes. A resource that one context writes and another reads is ordered by a workload's completion or by a synchronizer. |
 
 ## Counters
@@ -129,7 +157,7 @@ with counters off; the Vulkan path hasn't.
 | Enumeration | Values |
 | --- | --- |
 | Layouts | Undefined, render target, transfer, present, read, general, indirect |
-| Uses | Vertex, index, uniform, storage, indirect, image, render target, depth stencil, transfer source, transfer destination, acceleration structure build, clear, input attachment, atomic. Atomic, with storage, lets shaders update a `U32` image with image atomics. |
+| Uses | Vertex, index, uniform, storage, indirect, image, render target, depth stencil, transfer source, transfer destination, acceleration structure build, clear, input attachment, atomic, transient. Atomic, with storage, lets shaders update a `U32` image with image atomics. Transient makes a [transient image](#transient-images). |
 | Host access | None, write, read |
 | Copies | One, per frame |
 | Data types | Float through float4, u8, u16, u32, int through int4, uint through uint4 |
@@ -332,6 +360,7 @@ is absent from it.
 | Debug labels | Names on heaps, buffers, images, pipelines, and command buffers | Debug names | Names on buffers, images, pipelines, and acceleration structures; labels on uploads |
 | Ray tracing | Supported when the GPU supports it | Supported when the GPU has the acceleration structure, ray query, ray tracing pipeline, and pipeline library extensions | Supported when the GPU has DXR tier 1.1 |
 | Tile functions | Always available | Not supported; contexts report no support | Not supported; contexts report no support |
+| [Attachment reads](#attachment-reads) | Programmable blending, ordered for each pixel; the read records nothing | Dynamic rendering local read: the attachments stay in the local-read layout for the pass, and the read is a by-region barrier | The read ends the attachments' render-target binding and binds them as shader resources for the rest of the pass |
 | Mesh shading | Always available | Requires the mesh shader extension | Guaranteed by the feature level |
 | Pipeline cache | Not used | Pipeline binaries, unless the driver prefers its own cache | Not used |
 | Specialization constants | Function constants, applied when a pipeline is created | Specialization constants, applied when a pipeline is created | Not supported; a DXIL shader carries a precompiled variant for each specialization map. See [Specialization](#specialization). |

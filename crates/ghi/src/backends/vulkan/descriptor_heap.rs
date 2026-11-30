@@ -149,11 +149,15 @@ pub(crate) fn push_set_specializations(
 }
 
 /// Appends to a stage's descriptor mappings one for each set the stage's shader declares that holds an acceleration
-/// structure or a buffer. Chain them to the stage with a `VkShaderDescriptorSetAndBindingMappingInfoEXT`.
+/// structure, a buffer, or an input attachment. Chain them to the stage with a
+/// `VkShaderDescriptorSetAndBindingMappingInfoEXT`.
 ///
-/// Shaders declare acceleration structures and buffers at `layout(set = s, binding = b)` instead of reading them from
-/// the heap alias. Through the heap alias, NVIDIA drivers lose the device when a ray query traverses a structure, and
-/// read a buffer's struct members from the buffer's start instead of their offset. `s` is the set's position in
+/// Shaders declare acceleration structures, buffers, and input attachments at `layout(set = s, binding = b)` instead
+/// of reading them from the heap alias. Through the heap alias, NVIDIA drivers lose the device when a ray query
+/// traverses a structure, and read a buffer's struct members from the buffer's start instead of their offset. An input
+/// attachment has to be a variable, since its `input_attachment_index` decoration, which picks the color attachment it
+/// reads, can't go on a heap access; SPIR-V types it as a storage-class image, so the mapping covers images too. Images
+/// that shaders read from the heap alias declare no binding, so the mapping leaves them alone. `s` is the set's position in
 /// `shader_sets` and `b` the binding's first descriptor in the set, so the mapping reads the pipeline set's resource
 /// base from the push data and finds the descriptor where every other one is: at that base plus `b` plus the array
 /// element, in 64-byte slots.
@@ -167,7 +171,10 @@ pub(crate) fn push_binding_mappings(
 		if !set_layout.resources().iter().any(|resource| {
 			matches!(
 				resource.kind(),
-				ResourceKind::AccelerationStructure | ResourceKind::StorageBuffer | ResourceKind::UniformBuffer
+				ResourceKind::AccelerationStructure
+					| ResourceKind::StorageBuffer
+					| ResourceKind::UniformBuffer
+					| ResourceKind::InputAttachment
 			)
 		}) {
 			continue;
@@ -185,7 +192,9 @@ pub(crate) fn push_binding_mappings(
 				.resource_mask(
 					vk::SpirvResourceTypeFlagsEXT::ACCELERATION_STRUCTURE
 						| vk::SpirvResourceTypeFlagsEXT::READ_ONLY_STORAGE_BUFFER
-						| vk::SpirvResourceTypeFlagsEXT::READ_WRITE_STORAGE_BUFFER,
+						| vk::SpirvResourceTypeFlagsEXT::READ_WRITE_STORAGE_BUFFER
+						| vk::SpirvResourceTypeFlagsEXT::READ_ONLY_IMAGE
+						| vk::SpirvResourceTypeFlagsEXT::READ_WRITE_IMAGE,
 				)
 				.source(vk::DescriptorMappingSourceEXT::HEAP_WITH_PUSH_INDEX)
 				.source_data(vk::DescriptorMappingSourceDataEXT { push_index }),

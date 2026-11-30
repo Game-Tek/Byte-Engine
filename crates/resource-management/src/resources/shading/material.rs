@@ -529,6 +529,8 @@ fn layout_identity(bindings: &[Binding]) -> u64 {
 			BindingKind::StorageImage { .. } => (1, 0, None),
 			BindingKind::AccelerationStructure => (3, 0, None),
 			BindingKind::SampledImage { .. } => (4, 0, None),
+			// The attachment index takes the view's byte, so two layouts that read different attachments differ.
+			BindingKind::InputAttachment { attachment } => (5, attachment, None),
 			BindingKind::CombinedImageSampler { view, sampler } => (
 				2,
 				match view {

@@ -86,17 +86,17 @@ fn build_vertex_descriptor(vertex_elements: &[crate::resources::pipelines::Verte
 }
 
 /// Builds a Metal texture descriptor from GHI image creation parameters.
-pub(crate) fn build_texture_descriptor(
-	ImageDescription {
+pub(crate) fn build_texture_descriptor(description: ImageDescription) -> Retained<mtl::MTLTextureDescriptor> {
+	let mip_levels = description.mip_levels();
+	let ImageDescription {
 		extent,
 		format,
 		uses,
 		array_layers,
 		cube_compatible,
 		cube_array_compatible,
-		mip_levels,
-	}: ImageDescription,
-) -> Retained<mtl::MTLTextureDescriptor> {
+		..
+	} = description;
 	if cube_compatible {
 		assert!(
 			array_layers == 6 && extent.width() == extent.height() && extent.depth().max(1) == 1,
@@ -141,11 +141,16 @@ pub(crate) fn build_texture_descriptor(
 		unsafe { descriptor.setDepth(extent.depth() as _) };
 	}
 	descriptor.setUsage(utils::texture_usage_from_uses(uses));
-	// Only GPU commands access images, so they live in private storage.
-	descriptor.setResourceOptions(mtl::MTLResourceOptions::StorageModePrivate);
+	// Only GPU commands access images, so they live in private storage. A transient image's values never leave the
+	// render pass, so it lives in tile memory and takes no device memory at all.
+	descriptor.setResourceOptions(if uses.contains(crate::Uses::Transient) {
+		mtl::MTLResourceOptions::StorageModeMemoryless
+	} else {
+		mtl::MTLResourceOptions::StorageModePrivate
+	});
 	// SAFETY: Cube validation and the image builder guarantee a valid native array length.
 	unsafe { descriptor.setArrayLength(array_length as _) };
-	// SAFETY: The image builder supplies at least one mip level and validates it against the extent.
+	// SAFETY: `mip_count` keeps the count between one and the full chain of the extent.
 	unsafe { descriptor.setMipmapLevelCount(mip_levels as _) };
 
 	descriptor
@@ -258,6 +263,9 @@ fn configure_metal4_render_targets(
 		// SAFETY: The index is bounded by the filtered render-target slice and Metal exposes at least that many attachment slots.
 		let color_attachment = unsafe { color_attachments.objectAtIndexedSubscript(index as _) };
 		color_attachment.setPixelFormat(utils::to_pixel_format(attachment.format));
+		if !attachment.writes {
+			color_attachment.setWriteMask(mtl::MTLColorWriteMask::empty());
+		}
 		let source_color_factor = match attachment.blend {
 			crate::resources::pipelines::raster::BlendMode::None => {
 				color_attachment.setBlendingState(mtl::MTL4BlendState::Disabled);

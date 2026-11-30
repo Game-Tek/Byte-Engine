@@ -417,10 +417,12 @@ impl<'p> Generator<'p> {
 				self.emit_texture_and_sampler(string, binding, index);
 				string.push(')');
 			}
-			// Structures and buffers are variables of their own, which the pipeline maps to their heap slots.
+			// Structures, buffers, and input attachments are variables of their own, which the pipeline maps to their heap
+			// slots.
 			besl::BindingTypes::AccelerationStructure
 			| besl::BindingTypes::Buffer { .. }
-			| besl::BindingTypes::BufferArray { .. } => {
+			| besl::BindingTypes::BufferArray { .. }
+			| besl::BindingTypes::InputAttachment { .. } => {
 				let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(*name)));
 				if let Some(index) = index {
 					string.push_str("[nonuniformEXT(");
@@ -888,6 +890,9 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"image_load" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0)",
 			"fetch" if arguments.len() == 3 => "texelFetch($0$,ivec3(ivec2($1),int($2)),0)",
 			"fetch" => "texelFetch($0$,ivec2($1),0)",
+			// A subpass input reads the fragment's own pixel. An `r32ui` attachment's texel is the `x` of a `uvec4`.
+			"load" if program.name(*r#return) == Some("vec4u") => "uvec4(subpassLoad($0).x,0u,0u,0u)",
+			"load" => "subpassLoad($0)",
 			"texture_size" => "uvec2($t0)",
 			"image_size" => "uvec2($z0)",
 			"image_load" => "imageLoad($c0)",
@@ -1073,6 +1078,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				besl::VERTEX_INDEX_BUILTIN => string.push_str("uint(gl_VertexIndex)"),
 				besl::INSTANCE_INDEX_BUILTIN => string.push_str("uint(gl_InstanceIndex)"),
 				besl::PRIMITIVE_INDEX_BUILTIN => string.push_str("uint(gl_PrimitiveID)"),
+				// Vulkan's window coordinates start at the top-left pixel, whose center is (0.5, 0.5).
+				besl::PIXEL_BUILTIN => string.push_str("uvec2(gl_FragCoord.xy)"),
 				_ => {
 					// A narrow input arrives widened, so reading it narrows it back to the type the shader declared.
 					let format = &program[format];
@@ -1317,6 +1324,29 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				}
 				self.emit_statement_end(string);
 			}
+			// An input attachment is a subpass input at its set and first descriptor, like a buffer, which the pipeline
+			// maps to the set's heap range. Declared through the heap, it would index the sampler heap and lose its
+			// `InputAttachmentIndex` decoration. With `dynamic_rendering_local_read`'s identity mapping,
+			// `input_attachment_index` names the color attachment at the same location: the descriptor's `attachment`.
+			besl::Nodes::Binding {
+				name,
+				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
+				placement,
+				..
+			} => {
+				let Some(placement) = placement else {
+					unreachable!("`generate` admits only placed bindings.");
+				};
+				let input = if texels.is_some() { "usubpassInput" } else { "subpassInput" };
+				let _ = write!(
+					string,
+					"layout(set={},binding={},input_attachment_index={attachment}) uniform {input} {}",
+					placement.set,
+					placement.resource,
+					crate::shader::generator::binding_global(program.text(*name))
+				);
+				self.emit_statement_end(string);
+			}
 			// Each image descriptor declares an unsized array that aliases the resource heap at 64-byte slots, which code
 			// indexes from its set's base index. See `Generator::emit_binding_access`.
 			besl::Nodes::Binding {
@@ -1353,8 +1383,9 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 					}
 					besl::BindingTypes::AccelerationStructure
 					| besl::BindingTypes::Buffer { .. }
-					| besl::BindingTypes::BufferArray { .. } => {
-						unreachable!("Acceleration structures and buffers are declared above.")
+					| besl::BindingTypes::BufferArray { .. }
+					| besl::BindingTypes::InputAttachment { .. } => {
+						unreachable!("Acceleration structures, buffers, and input attachments are declared above.")
 					}
 				};
 

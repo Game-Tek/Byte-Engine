@@ -529,6 +529,20 @@ mod tests {
 				&[],
 			),
 			(
+				// Each input attachment is a subpass input of its color attachment, which helpers read directly.
+				"input-attachments",
+				false,
+				INPUT_ATTACHMENT_FRAGMENT,
+				vec![
+					"layout(set=0,binding=0,input_attachment_index=0) uniform subpassInput besl_binding_albedo;".into(),
+					"layout(set=0,binding=1,input_attachment_index=1) uniform usubpassInput besl_binding_packed;".into(),
+					"return subpassLoad(besl_binding_albedo)*scale;".into(),
+					"uvec4(subpassLoad(besl_binding_packed).x,0u,0u,0u).x".into(),
+					"uvec2 pixel=uvec2(gl_FragCoord.xy);".into(),
+				],
+				&["_besl_stage_pixel", "descriptor_heap,descriptor_stride=64) uniform subpassInput"],
+			),
+			(
 				"fragment-pixel",
 				false,
 				FRAGMENT_PIXEL_FRAGMENT,
@@ -674,6 +688,12 @@ mod tests {
 			(
 				"main: fn (input: StageInput) -> output { color: vec4f } { let color: vec4f = vec4f(f32(input.vertex_index), 0.0, 0.0, 1.0); return { color }; }",
 				ShaderGenerationSettings::fragment(),
+			),
+			(
+				r#"main: fn (input: StageInput) -> interface { position: vec4f } {
+					return { position: vec4f(f32(input.pixel.x), 0.0, 0.0, 1.0) };
+				}"#,
+				ShaderGenerationSettings::vertex(),
 			),
 		] {
 			let mut program =

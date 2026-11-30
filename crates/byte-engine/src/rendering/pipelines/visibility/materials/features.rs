@@ -33,6 +33,10 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 /// material evaluation run them.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
+/// The raster pipelines and the vertex shader of `deferred` material evaluation's render pass, named as their assets'
+/// stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
+pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-vertex"];
+
 /// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
 /// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
 /// pipeline from [`super::super::ray_tracing::HitShading`].
@@ -106,7 +110,7 @@ pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
 /// through 4. Above 1, the project builds the code for the suns after the first into the sun visibility shaders.
 pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines`,
-/// `pipeline-tiles`, or `uber`. See [`MaterialEvaluationMode`].
+/// `pipeline-tiles`, `uber`, or `deferred`. See [`MaterialEvaluationMode`].
 pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many of a tile's 64 pixels a pipeline must cover
 /// for its list to hold the tile under [`MaterialEvaluationMode::PipelineTiles`], from 1 through 64. The other modes
@@ -142,15 +146,19 @@ pub enum MaterialEvaluationMode {
 	/// The bake joins every material variant into one shader per phase, which one pass of screen tiles runs without
 	/// prepasses. See [`super::super::VisibilityShaderGenerator::uber_program`].
 	Uber,
+	/// Like [`Self::Uber`], but the opaque phase's two shaders write a G-buffer in one render pass, and a lighting shader
+	/// lights every pixel from it in the same pass, so neither shader holds the other's code. See
+	/// [`super::super::VisibilityShaderGenerator::lighting_program`].
+	Deferred,
 }
 
-/// The BESL constant that holds the material prepasses' tile threshold, [`VisibilityFeatures::tile_threshold`].
-///
-/// The bake declares it in the prepasses from [`VisibilityFeatures::tile_threshold_constant`], so each mode compiles
-/// only its own path, with no branch left to run.
-pub(crate) const TILE_THRESHOLD_CONSTANT: &str = "TILE_THRESHOLD";
-
 impl MaterialEvaluationMode {
+	/// Reports whether the bake assembles the uber material evaluation shaders, so material resources keep their graph
+	/// instead of an evaluation shader of their own.
+	pub(crate) const fn assembles_materials(self) -> bool {
+		matches!(self, Self::Uber | Self::Deferred)
+	}
+
 	/// Returns how many of a tile's 64 pixels an evaluation slot must cover for its material list to hold the tile: the
 	/// threshold of [`Self::PipelineTiles`], or [`PIXEL_LISTS_THRESHOLD`], which no tile reaches, for the modes that
 	/// list pixels or none. One rule then builds every kind of list.
@@ -161,10 +169,16 @@ impl MaterialEvaluationMode {
 	pub(crate) fn tile_threshold(self) -> u32 {
 		match self {
 			Self::PipelineTiles { threshold } => u32::from(threshold),
-			Self::Pipelines | Self::Uber => PIXEL_LISTS_THRESHOLD,
+			Self::Pipelines | Self::Uber | Self::Deferred => PIXEL_LISTS_THRESHOLD,
 		}
 	}
 }
+
+/// The BESL constant that holds the material prepasses' tile threshold, [`VisibilityFeatures::tile_threshold`].
+///
+/// The bake declares it in the prepasses from [`VisibilityFeatures::tile_threshold_constant`], so each mode compiles
+/// only its own path, with no branch left to run.
+pub(crate) const TILE_THRESHOLD_CONSTANT: &str = "TILE_THRESHOLD";
 
 impl std::str::FromStr for MaterialEvaluationMode {
 	type Err = String;
@@ -176,15 +190,17 @@ impl std::str::FromStr for MaterialEvaluationMode {
 				threshold: DEFAULT_TILE_THRESHOLD,
 			}),
 			"uber" => Ok(Self::Uber),
+			"deferred" => Ok(Self::Deferred),
 			_ => Err(format!(
-				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is not `pipelines`, `pipeline-tiles`, or `uber`. Set it to one of the three in `config.json`."
+				"Parameter `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` is invalid. The most likely cause is that `{name}` is not `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. Set it to one of the four in `config.json`."
 			)),
 		}
 	}
 }
 
-/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`], which only
-/// [`MaterialEvaluationMode::Uber`] uses. They are resources with no asset behind them: the bake assembles each from
+/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`], which
+/// [`MaterialEvaluationMode::Uber`] and [`MaterialEvaluationMode::Deferred`] use; in the latter the opaque ones are the
+/// surface shaders that write the G-buffer. They are resources with no asset behind them: the bake assembles each from
 /// every material variant of its kind the store holds.
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
 	ASSEMBLED_SHADERS[3],
@@ -261,12 +277,16 @@ pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_
 /// holds whose graph displaces, with one arm per distinct `displacement` program.
 pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[2];
 
+/// The ID of the deferred lighting shader, which only [`MaterialEvaluationMode::Deferred`] uses. The bake assembles it
+/// with the uber shaders, though it holds no material's arm.
+pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[7];
+
 /// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`].
 const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1;
 
 /// Every assembled shader: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`], which every mode bakes, then the
-/// [`UBER_MATERIAL_SHADERS`].
-const ASSEMBLED_SHADERS: [&str; 7] = [
+/// [`UBER_MATERIAL_SHADERS`], then the [`LIGHTING_SHADER`].
+const ASSEMBLED_SHADERS: [&str; 8] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/displacement.uber",
@@ -274,6 +294,7 @@ const ASSEMBLED_SHADERS: [&str; 7] = [
 	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
+	"byte_engine/rendering/visibility/material-lighting.uber",
 ];
 
 /// The `VisibilityFeatures` struct records which optional visibility features a project builds into its shaders.
@@ -365,7 +386,7 @@ impl VisibilityFeatures {
 	/// # Panics
 	///
 	/// Panics when a feature parameter is neither `true` nor `false`, the shadowed sun count is not 1 through 4, or
-	/// the material evaluation mode is neither `pipelines` nor `uber`.
+	/// the material evaluation mode is not `pipelines`, `uber`, or `deferred`.
 	pub fn from_parameters(parameters: impl Parameters) -> Self {
 		let defaults = Self::default();
 		let built_in = |name: &str, default: bool| {
@@ -445,7 +466,7 @@ impl VisibilityFeatures {
 	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
 	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
 	/// its own.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 18] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 19] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
@@ -496,12 +517,20 @@ impl VisibilityFeatures {
 			// this member.
 			("later_suns", "visibility/", &[], self.shadowed_suns > 1),
 			("debug_view_", "debug-view/", &DEBUG_VIEW_PIPELINES, self.debug_views),
-			// Only per-material evaluation shaders read the pixel lists the prepasses write.
+			// Only per-material evaluation shaders read the lists the prepasses write.
 			(
 				"pixel_mapping",
 				"visibility/",
 				&MATERIAL_PREPASS_PIPELINES,
-				self.material_evaluation != MaterialEvaluationMode::Uber,
+				!self.material_evaluation.assembles_materials(),
+			),
+			// No shader reads a member of this name; the row only keeps the deferred render pass's assets out of other
+			// modes' bakes.
+			(
+				"deferred_render_pass",
+				"visibility/",
+				&DEFERRED_PIPELINES,
+				self.material_evaluation == MaterialEvaluationMode::Deferred,
 			),
 		]
 	}
@@ -528,7 +557,8 @@ impl VisibilityFeatures {
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
 				&ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS]
 			}
-			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS,
+			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS + UBER_MATERIAL_SHADERS.len()],
+			MaterialEvaluationMode::Deferred => &ASSEMBLED_SHADERS,
 		}
 	}
 
@@ -948,7 +978,8 @@ mod tests {
 	#[test]
 	fn material_evaluation_mode_keeps_its_own_assets() {
 		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
-		let (pipelines, pipeline_tiles, uber) = (mode("pipelines"), mode("pipeline-tiles"), mode("uber"));
+		let (pipelines, pipeline_tiles, uber, deferred) =
+			(mode("pipelines"), mode("pipeline-tiles"), mode("uber"), mode("deferred"));
 
 		assert_eq!(pipelines.material_evaluation, MaterialEvaluationMode::Pipelines);
 		assert_eq!(
@@ -958,11 +989,19 @@ mod tests {
 			}
 		);
 		assert_eq!(uber.material_evaluation, MaterialEvaluationMode::Uber);
+		assert_eq!(deferred.material_evaluation, MaterialEvaluationMode::Deferred);
 		for asset in ["pixel-mapping.pipeline", "material-count.besl", "material-offset.pipeline"] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(!pipelines.excludes(&id), "asset: {asset}");
 			assert!(!pipeline_tiles.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
+			assert!(deferred.excludes(&id), "asset: {asset}");
+		}
+		for asset in ["deferred-surface.pipeline", "deferred-lighting.pipeline", "deferred-vertex.besl"] {
+			let id = format!("byte_engine/rendering/visibility/{asset}");
+			assert!(pipelines.excludes(&id), "asset: {asset}");
+			assert!(uber.excludes(&id), "asset: {asset}");
+			assert!(!deferred.excludes(&id), "asset: {asset}");
 		}
 		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER]].concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);
@@ -971,18 +1010,22 @@ mod tests {
 			uber.assembled_resources(),
 			[&every_mode[..], &UBER_MATERIAL_SHADERS[..]].concat()
 		);
+		assert_eq!(
+			deferred.assembled_resources(),
+			[&every_mode[..], &UBER_MATERIAL_SHADERS[..], &[LIGHTING_SHADER]].concat()
+		);
 	}
 
 	/// Verifies every mode bakes its own shaders, so switching modes rebakes the materials: the list modes compile
-	/// their lists' kind in, through the tile lists constant.
+	/// their lists' kind in, through the tile threshold.
 	#[test]
 	fn each_mode_bakes_its_own_shaders() {
 		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
-		let [pipelines, pipeline_tiles, uber] = ["pipelines", "pipeline-tiles", "uber"].map(|value| mode(value).generator_identity());
+		let identities = ["pipelines", "pipeline-tiles", "uber", "deferred"].map(|value| mode(value).generator_identity());
 
-		assert_ne!(pipelines, pipeline_tiles);
-		assert_ne!(pipelines, uber);
-		assert_ne!(pipeline_tiles, uber);
+		for (index, identity) in identities.iter().enumerate() {
+			assert!(!identities[index + 1..].contains(identity), "Mode {index} shares its identity.");
+		}
 	}
 
 	/// Verifies the tile threshold reaches the pipeline tiles mode, bakes shaders of its own, and leaves the other modes
@@ -1010,6 +1053,7 @@ mod tests {
 		assert_eq!(features("pipeline-tiles", "64").tile_threshold(), 64);
 		assert_eq!(features("pipelines", "1").tile_threshold(), PIXEL_LISTS_THRESHOLD);
 		assert_eq!(features("uber", "1").tile_threshold(), PIXEL_LISTS_THRESHOLD);
+		assert_eq!(features("deferred", "1").tile_threshold(), PIXEL_LISTS_THRESHOLD);
 	}
 
 	#[test]
@@ -1024,7 +1068,7 @@ mod tests {
 	}
 
 	#[test]
-	#[should_panic(expected = "is not `pipelines`, `pipeline-tiles`, or `uber`")]
+	#[should_panic(expected = "is not `pipelines`, `pipeline-tiles`, `uber`, or `deferred`")]
 	fn material_evaluation_mode_rejects_other_names() {
 		VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, "ubershader")][..]);
 	}

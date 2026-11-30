@@ -33,6 +33,9 @@ struct Writer {
 	depth: usize,
 }
 
+/// The end of a descriptor declaration, after its last property.
+const DESCRIPTOR_END: &str = " }>;\n";
+
 /// The precedence of operands that never need parentheses: names, literals, calls, groups, and `if`/`match` values.
 const OPERAND: u8 = 0;
 /// The precedence of member access and indexing, the tightest binding.
@@ -180,7 +183,8 @@ impl Writer {
 						format => format,
 					}),
 				}
-				self.descriptor_tail(*slot, *read, *write, *memory_class, count.map(|count| count.get()), None);
+				self.descriptor_properties(*slot, *read, *write, *memory_class, count.map(|count| count.get()));
+				self.out.push_str(DESCRIPTOR_END);
 			}
 			Nodes::Descriptor {
 				name,
@@ -193,6 +197,7 @@ impl Writer {
 				memory_class,
 				count,
 				sampler,
+				attachment,
 			} => {
 				self.descriptor_head(name);
 				self.out.push_str(resource_type);
@@ -202,7 +207,14 @@ impl Writer {
 				if let Some(format) = format {
 					self.push_display(format_args!("<{format}>"));
 				}
-				self.descriptor_tail(*slot, *read, *write, *memory_class, count.map(|count| count.get()), *sampler);
+				self.descriptor_properties(*slot, *read, *write, *memory_class, count.map(|count| count.get()));
+				if let Some(sampler) = sampler {
+					self.push_display(format_args!(", sampler: {sampler}"));
+				}
+				if let Some(attachment) = attachment {
+					self.push_display(format_args!(", attachment: {attachment}"));
+				}
+				self.out.push_str(DESCRIPTOR_END);
 			}
 			Nodes::Sampler { name, state } => {
 				let SamplerState {
@@ -307,15 +319,15 @@ impl Writer {
 		self.push_display(format_args!("{name}: descriptor<{{ type: "));
 	}
 
-	/// Writes the properties after a descriptor's type, and the end of its declaration.
-	fn descriptor_tail(
+	/// Writes the properties every descriptor can take after its type. The caller writes the properties only some
+	/// descriptors take, then [`DESCRIPTOR_END`].
+	fn descriptor_properties(
 		&mut self,
 		slot: u32,
 		read: bool,
 		write: bool,
 		memory_class: Option<BufferMemoryClass>,
 		count: Option<u32>,
-		sampler: Option<&str>,
 	) {
 		let access = match (read, write) {
 			(true, true) => "read_write",
@@ -329,10 +341,6 @@ impl Writer {
 		if let Some(count) = count {
 			self.push_display(format_args!(", count: {count}"));
 		}
-		if let Some(sampler) = sampler {
-			self.push_display(format_args!(", sampler: {sampler}"));
-		}
-		self.out.push_str(" }>;\n");
 	}
 
 	/// Writes `{`, `statements` one per line one level deeper, and `}`, leaving the cursor after the `}`.
@@ -583,6 +591,8 @@ mod tests {
 			gbuffers: descriptor<{ type: Texture2D, binding: 2, access: read, count: 4 }>;
 			floors: descriptor<{ type: Texture2D, binding: 6, access: read, sampler: grazing }>;
 			output_image: descriptor<{ type: StorageImage<rgba16f>, binding: 3, access: read_write }>;
+			previous: descriptor<{ type: InputAttachment, binding: 4, access: read, attachment: 1 }>;
+			packed: descriptor<{ type: InputAttachment<r32ui>, binding: 5, access: read, attachment: 2 }>;
 			push_constant: push_constant { index: u32, }
 			instance_index: input<u32, 0>;
 			color: output<vec4f, 0>;

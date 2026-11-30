@@ -58,6 +58,7 @@ pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
 	"visibility/layouts/depth_pyramid.besl",
 	"visibility/layouts/directional_shadows.besl",
 	"visibility/layouts/displacement.besl",
+	"visibility/layouts/gbuffer.besl",
 	"visibility/layouts/fog_light.besl",
 	"visibility/layouts/gtao.besl",
 	"visibility/layouts/half_resolution_view.besl",
@@ -76,6 +77,7 @@ pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
 	"visibility/layouts/ray_traced_scene.besl",
 	"visibility/layouts/receiver_bounds.besl",
 	"visibility/layouts/sampling.besl",
+	"visibility/layouts/reflection_light_pyramid.besl",
 	"visibility/layouts/scene.besl",
 	"visibility/layouts/scene_lights.besl",
 	"visibility/layouts/scene_records.besl",
@@ -348,6 +350,7 @@ fn binding_to_descriptor(binding: &Binding) -> ghi::ShaderResourceDescriptor {
 			descriptor(ghi::ResourceKind::SampledImage).texture_view_type(image_view(layered))
 		}
 		BindingKind::AccelerationStructure => descriptor(ghi::ResourceKind::AccelerationStructure),
+		BindingKind::InputAttachment { .. } => descriptor(ghi::ResourceKind::InputAttachment),
 	}
 }
 

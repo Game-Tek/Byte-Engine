@@ -290,6 +290,7 @@ fn octahedral_decoder_preserves_normal_directions_in_the_besl_vm() {
 	}
 }
 
+mod deferred;
 mod materials;
 mod reflections;
 mod shadows;

@@ -24,7 +24,7 @@ pub(crate) fn unbacked_image(format: crate::Formats, uses: crate::Uses, extent: 
 		layers: None,
 		cube_compatible: false,
 		cube_array_compatible: false,
-		mip_levels: 1,
+		requested_mip_levels: 1,
 		owns_image: true,
 	}
 }
@@ -98,7 +98,8 @@ impl Context {
 			})
 	}
 
-	/// Allocates memory from the device.
+	/// Allocates memory from the device, from one of the memory types `memory_type_bits` allows, which the resource the
+	/// memory backs reports.
 	///
 	/// Pass [`MemoryBackedResourceCreationResult::dedicated_resource`] as `dedicated` when the allocation backs exactly
 	/// that resource, and `None` when it is shared or not tied to a resource yet. A dedicated allocation must use the
@@ -106,12 +107,10 @@ impl Context {
 	pub(crate) fn create_allocation_internal(
 		&mut self,
 		size: usize,
-		memory_bits: Option<u32>,
+		memory_type_bits: u32,
 		host_access: HostAccess,
 		dedicated: Option<DedicatedResource>,
 	) -> (crate::backends::vulkan::AllocationHandle, Option<*mut u8>) {
-		// Allocations not tied to a resource yet may use any memory type.
-		let memory_type_bits = memory_bits.unwrap_or(u32::MAX);
 		let memory = self
 			.allocate_memory_from_candidates(size as u64, memory_type_bits, host_access, true, dedicated)
 			.expect(
@@ -150,7 +149,7 @@ impl Context {
 	) {
 		let buffer = self.create_vulkan_buffer(name, size, usage);
 		let (allocation_handle, _) =
-			self.create_allocation_internal(buffer.size, buffer.memory_flags.into(), host_access, buffer.dedicated);
+			self.create_allocation_internal(buffer.size, buffer.memory_flags, host_access, buffer.dedicated);
 		let allocation = self.allocations[allocation_handle.index() as usize];
 		unsafe {
 			self.device
@@ -259,10 +258,12 @@ impl Context {
 			layers: array_layers,
 			cube_compatible,
 			cube_array_compatible,
-			mip_levels,
+			requested_mip_levels: mip_levels,
 			copies,
 			..unbacked_image(format, resource_uses, extent)
 		};
+		// The native image holds only the mips that fit the extent.
+		let mip_levels = unbacked.mip_levels();
 
 		if extent.width() == 0 {
 			return unbacked;
@@ -282,7 +283,7 @@ impl Context {
 
 		let (image_allocation, _) = self.create_allocation_internal(
 			texture_creation_result.size,
-			texture_creation_result.memory_flags.into(),
+			texture_creation_result.memory_flags,
 			HostAccess::None,
 			texture_creation_result.dedicated,
 		);
@@ -388,7 +389,7 @@ impl Context {
 					request.extent,
 					image.format_,
 					image.uses,
-					image.mip_levels,
+					crate::resources::image::mip_count(request.extent, image.requested_mip_levels),
 					image.layers,
 					image.cube_compatible,
 					image.cube_array_compatible,
@@ -431,7 +432,7 @@ impl Context {
 			.iter()
 			.map(|layout| {
 				// A heap backs several members, so it is never dedicated to one of them.
-				self.create_allocation_internal(layout.size as usize, Some(1 << layout.category), HostAccess::None, None)
+				self.create_allocation_internal(layout.size as usize, 1 << layout.category, HostAccess::None, None)
 					.0
 			})
 			.collect::<SmallVec<[_; 2]>>();
@@ -449,7 +450,7 @@ impl Context {
 				previous.format_,
 				previous.uses,
 				request.extent,
-				previous.mip_levels,
+				crate::resources::image::mip_count(request.extent, previous.requested_mip_levels),
 				previous.layers,
 			);
 			self.images[handle.index() as usize] = Image {

@@ -206,6 +206,12 @@ pub(super) fn attach(
 		color.setClearColor(utils::clear_color(clear));
 		Retained::into_super(color)
 	};
+	// Metal rejects a memoryless attachment that loads or stores, since tile memory holds it only during the pass.
+	assert!(
+		texture.storageMode() != mtl::MTLStorageMode::Memoryless
+			|| (load != mtl::MTLLoadAction::Load && store == mtl::MTLStoreAction::DontCare),
+		"Invalid transient attachment. The most likely cause is a transient image attached with a load or a store, but its values exist only inside the render pass. Attach it with `LoadOp::Clear` or `LoadOp::Discard` and `StoreOp::Discard`.",
+	);
 	attachment.setTexture(Some(texture));
 	attachment.setLoadAction(load);
 	attachment.setStoreAction(store);

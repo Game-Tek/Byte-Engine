@@ -141,6 +141,23 @@ impl<'a> Compiler<'a> {
 					unsigned,
 				}))
 			}
+			// A fragment's invocation coordinate is its pixel, so an input attachment reads the texel `thread_id` names.
+			// The overload's return type tells an `r32ui` attachment, whose texel is the `x` of a `vec4u`.
+			"load" => {
+				let slot = self.resolve_input_attachment_slot(&arguments[0])?;
+				let coord = self.emit_cold_to(|register| ColdInstruction::LoadBuiltin {
+					register,
+					builtin: InvocationBuiltin::ThreadId,
+				});
+				let unsigned = return_type == ValueType::Vec4U;
+				Ok(self.emit_cold_to(|register| TextureInstruction::FetchTexture {
+					register,
+					slot,
+					coord,
+					layer: None,
+					unsigned,
+				}))
+			}
 			"gather" => {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
 				let uv = self.compile_value_expression(&arguments[1], &ValueType::Vec2F)?;

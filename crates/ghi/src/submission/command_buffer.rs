@@ -86,8 +86,9 @@ pub trait CommandBufferRecording: Sized {
 	/// The render pass uses the supplied render targets for subsequent draw commands.
 	///
 	/// The draws of one render pass are not ordered against each other's shader writes, as in an
-	/// [`CommandBufferRecording::unordered`] group. Keep draws that read another draw's writes in separate render
-	/// passes.
+	/// [`CommandBufferRecording::unordered`] group. Keep draws that read another draw's storage writes in separate
+	/// render passes. Draws that read another draw's color attachment values at their own pixel stay in one pass,
+	/// ordered by [`RasterizationRenderPassMode::read_attachments`].
 	fn start_render_pass(
 		&mut self,
 		extent: Extent,
@@ -247,6 +248,15 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	/// `start_render_pass` resets the scissor to the full extent. The rectangle is
 	/// clamped to the render area, so a region computed against a stale extent is safe.
 	fn set_scissor(&mut self, origin: [u32; 2], extent: Extent);
+
+	/// Lets the draws after this call read what the draws before it wrote to the color attachments at `attachments`,
+	/// their indices in the pass, at the pixel each fragment shades.
+	///
+	/// The attachments need [`crate::Uses::InputAttachment`]; shaders read them through input attachment descriptors
+	/// whose attachment index is the attachment's index in the pass. Draws after the read don't write them: every
+	/// pipeline bound after it marks them [`crate::resources::pipelines::raster::AttachmentDescriptor::unwritten`]. Next, bind the pipeline
+	/// that reads them and the descriptor set that holds the input attachments.
+	fn read_attachments(&mut self, attachments: &[u8]);
 
 	/// Ends a render pass on the GPU.
 	fn end_render_pass(&mut self);

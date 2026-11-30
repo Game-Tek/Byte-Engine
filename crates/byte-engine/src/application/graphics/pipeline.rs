@@ -125,6 +125,7 @@ impl GraphicsApplication {
 			surfel_gi_configuration,
 			probe_gi_configuration,
 			contact_shadow_configuration,
+			reflection_configuration,
 			lod_configuration,
 		] = [
 			"render.ambient-occlusion.",
@@ -134,6 +135,7 @@ impl GraphicsApplication {
 			"render.surfel-gi.",
 			"render.probe-gi.",
 			"render.contact-shadows.",
+			"render.reflections.",
 			"render.lod.",
 		]
 		.map(|prefix| self.configure(prefix));
@@ -177,6 +179,7 @@ impl GraphicsApplication {
 			surfel_gi_configuration,
 			probe_gi_configuration,
 			contact_shadow_configuration,
+			reflection_configuration,
 			lod_configuration,
 			visibility_pipeline_settings,
 		);

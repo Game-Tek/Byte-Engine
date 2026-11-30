@@ -29,17 +29,23 @@ pub(crate) struct Image {
 	pub(crate) layers: Option<NonZeroU32>,
 	pub(crate) cube_compatible: bool,
 	pub(crate) cube_array_compatible: bool,
-	pub(crate) mip_levels: u32,
+	/// The mip count the builder asked for. The image holds [`Self::mip_levels`] of them, recounted at every extent.
+	pub(crate) requested_mip_levels: u32,
 	pub(crate) owns_image: bool,
 }
 
 impl Image {
+	/// Returns how many mips the image holds at its current extent; see [`crate::resources::image::mip_count`].
+	pub(crate) fn mip_levels(&self) -> u32 {
+		crate::resources::image::mip_count(self.extent, self.requested_mip_levels)
+	}
+
 	/// Describes this image, so a resize or a new frame copy rebuilds it with the same parameters.
 	pub(crate) fn builder(&self) -> crate::resources::image::Builder<'static> {
 		crate::resources::image::Builder {
 			extent: self.extent,
 			copies: self.copies,
-			mip_levels: self.mip_levels,
+			mip_levels: self.requested_mip_levels,
 			array_layers: self.layers,
 			cube_compatible: self.cube_compatible,
 			cube_array_compatible: self.cube_array_compatible,

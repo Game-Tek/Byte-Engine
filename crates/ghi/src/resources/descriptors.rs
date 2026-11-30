@@ -118,6 +118,12 @@ impl DescriptorWrite {
 	}
 
 	/// Binds one image mip as a storage or sampled image resource.
+	///
+	/// A `mip_level` past the image's last mip views the last mip, so a set written for the longest chain a
+	/// [`crate::resources::image::Builder::mip_levels`] request allows stays valid on an image too small to hold it.
+	/// Each resize of the image views the mip again, from its new count; see
+	/// [`crate::resources::image::mip_count`]. Dispatch only work whose mips the image holds: two descriptors past
+	/// the chain view the same mip.
 	pub fn image_mip(
 		descriptor_set: PublicDescriptorSetHandle,
 		slot: ResourceSlot,

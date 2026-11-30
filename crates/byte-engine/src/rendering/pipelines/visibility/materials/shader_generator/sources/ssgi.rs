@@ -188,18 +188,24 @@ sample_screen_space_indirect_diffuse: fn (
 	// pixel's surface, so one filtered read of the history replaces the eight normal and light fetches, the weighing,
 	// and the retry. Deciding from the gather alone is what pays: the same test after all twelve reads saved nothing.
 	// Material evaluation 5.14 to 4.94-5.02 ms on the Sponza hall view at 4K (2026-11-03).
-	let inverse_depth: f32 = 1.0 / position.z;
+	//
+	// A tap's distance from the pixel's plane is `z * dot(normal, (ray, 1)) - dot(normal, position)`, and a tap's ray is
+	// affine in its texel, so the dot product is built once for the first tap plus a step along each axis. A tap
+	// clamped onto the last column or row takes no step. Each tap then costs one multiply-add.
 	let plane_offset: f32 = dot(normal, position);
+	let ray_mul: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_mul;
+	let ray_add: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_add;
+	let first_slope: f32 = normal.x * (base.x * ray_mul.x + ray_add.x) + normal.y * (base.y * ray_mul.y + ray_add.y) + normal.z;
+	let slope_step: vec2f = vec2f(
+		normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
+		normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
+	);
+	let tolerance: f32 = 0.005 * abs(position.z);
 	let on_plane: bool = true;
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let z: f32 = depths[tap];
-		let tap_texel: vec2f = vec2f(
-			min(base.x + f32(tap % 2), f32(source_extent.x - 1)),
-			min(base.y + f32(tap / 2), f32(source_extent.y - 1))
-		);
-		let ray: vec2f = tap_texel * material_evaluation.half_resolution_view.pixel_to_ray_mul + material_evaluation.half_resolution_view.pixel_to_ray_add;
-		let plane_distance: f32 = (dot(normal, vec3f(ray.x * z, ray.y * z, z)) - plane_offset) * inverse_depth;
-		on_plane = on_plane && z > 0.0 && abs(plane_distance) < 0.005;
+		let slope: f32 = first_slope + slope_step.x * f32(tap % 2) + slope_step.y * f32(tap / 2);
+		on_plane = on_plane && z > 0.0 && abs(z * slope - plane_offset) < tolerance;
 	}
 	if (on_plane) {
 		// The history is bound with a linear sampler; texel centers sit at half-texel offsets.

@@ -1,0 +1,20 @@
+// The descriptor sets of the reflection light pyramid, which blurs the previous frame's light for reflections whose
+// cone is wider than a pixel. Level 1, half the lit image's size, is built from the lit image; every later level from
+// the one above it.
+
+// Taps land on the corners between source texels, so one bilinear read averages a 2x2 block. Past the image's edge the
+// edge texels repeat, as the level passes clamp their loads.
+pyramid_light: sampler<{ filter: linear, mip_filter: nearest, address: clamp }>;
+
+ReflectionLightPyramid: layer {
+	// The previous frame's lit image.
+	source_light: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: pyramid_light }>;
+	// The pyramid's first mip, level 1 of the reflection light.
+	level: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 1, access: write }>;
+}
+
+ReflectionLightPyramidLevel: layer {
+	// The mip above the one this pass builds.
+	source_level: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 0, access: read }>;
+	level: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 1, access: write }>;
+}

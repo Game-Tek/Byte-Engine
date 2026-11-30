@@ -1017,6 +1017,7 @@ fn attachment(
 	use resource_management::resources::shading::pipeline::{BlendMode, Format};
 	let format = format.unwrap_or_else(|| match value.format {
 		Format::Rgba8Unorm => ghi::Formats::RGBA8UNORM,
+		Format::Rgba8Srgb => ghi::Formats::RGBA8sRGB,
 		Format::Rgba16Unorm => ghi::Formats::RGBA16UNORM,
 		Format::Rgba16Float => ghi::Formats::RGBA16F,
 		Format::Rg11b10Float => ghi::Formats::RGBu11u11u10,
@@ -1032,6 +1033,9 @@ fn attachment(
 	});
 	if let Some(layer) = value.layer {
 		descriptor = descriptor.layer(layer);
+	}
+	if !value.writes {
+		descriptor = descriptor.unwritten();
 	}
 	descriptor
 }

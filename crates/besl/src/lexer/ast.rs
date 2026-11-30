@@ -593,6 +593,8 @@ impl Program<'static> {
 			"ArrayTexture2D",
 			UNSIGNED_TEXTURE_2D,
 			UNSIGNED_TEXTURE_3D,
+			FLOAT_INPUT_ATTACHMENT,
+			UNSIGNED_INPUT_ATTACHMENT,
 			"atomicu32",
 			"atomici32",
 			"AccelerationStructure",
@@ -614,13 +616,14 @@ impl Program<'static> {
 		let mut builtins: Vec<NodeId> = types.0.iter().map(|(_, id)| *id).collect();
 		// Vertex invocation indices and the fragment primitive index are implicit BESL values. Their placeholder
 		// locations are never exposed as stage attributes; backends and the VM map them to dedicated built-ins.
-		for (name, location) in [
-			(crate::PRIMITIVE_INDEX_BUILTIN, u8::MAX - 2),
-			(crate::VERTEX_INDEX_BUILTIN, u8::MAX - 1),
-			(crate::INSTANCE_INDEX_BUILTIN, u8::MAX),
+		for (name, r#type, location) in [
+			(crate::PIXEL_BUILTIN, "vec2u", u8::MAX - 3),
+			(crate::PRIMITIVE_INDEX_BUILTIN, "u32", u8::MAX - 2),
+			(crate::VERTEX_INDEX_BUILTIN, "u32", u8::MAX - 1),
+			(crate::INSTANCE_INDEX_BUILTIN, "u32", u8::MAX),
 		] {
 			let name = program.intern(name);
-			builtins.push(program.add(Node::input(name, types.get("u32"), location)));
+			builtins.push(program.add(Node::input(name, types.get(r#type), location)));
 		}
 		for signature in INTRINSICS {
 			builtins.push(types.intrinsic(program, signature, &[]));
@@ -765,7 +768,7 @@ impl BuiltinTypes {
 }
 
 /// The built-in intrinsics with one signature each, in overload order, as [`BuiltinTypes::intrinsic`] reads them.
-const INTRINSICS: [&str; 53] = [
+const INTRINSICS: [&str; 55] = [
 	"sample(texture_sampler: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f, lod: f32) -> vec4f",
@@ -823,6 +826,10 @@ const INTRINSICS: [&str; 53] = [
 	// resource argument of unknown type matches first.
 	"write(output: vec4f, pixel: vec2u, value: vec4f) -> void",
 	"output_extent() -> vec2u",
+	// A fragment reads an input attachment at its own pixel. An input attachment always has a known type, so each
+	// overload takes exactly its kind; the lexer rejects any other resource the float overload would accept.
+	"load(attachment: InputAttachment<float>) -> vec4f",
+	"load(attachment: InputAttachment<uint>) -> vec4u",
 	// Writes one unsigned texel of an `r32ui` storage image, the counterpart of `image_load_u32`.
 	"write_u32(image: Texture2D, coord: vec2u, value: u32) -> void",
 	"image_atomic_or(image: Texture2D, coord: vec2u, value: u32) -> u32",
@@ -1228,6 +1235,14 @@ pub(crate) const UNSIGNED_TEXTURE_2D: &str = "Texture2D<uint>";
 /// The built-in type of a `Texture3D` descriptor with an unsigned texel format; see [`UNSIGNED_TEXTURE_2D`].
 pub(crate) const UNSIGNED_TEXTURE_3D: &str = "Texture3D<uint>";
 
+/// The built-in type of an `InputAttachment` descriptor, which the float overload of `load` takes. Like
+/// [`UNSIGNED_TEXTURE_2D`], its name is no identifier, so source can't name it.
+pub(crate) const FLOAT_INPUT_ATTACHMENT: &str = "InputAttachment<float>";
+/// The built-in type of an `InputAttachment<r32ui>` descriptor, which the unsigned overload of `load` takes.
+pub(crate) const UNSIGNED_INPUT_ATTACHMENT: &str = "InputAttachment<uint>";
+/// How many attachments of a render pass an `InputAttachment` can name: its `attachment` ranges below it.
+pub const MAX_INPUT_ATTACHMENTS: u8 = 8;
+
 /// The `UnsignedTexels` enum names the texel format an integer texture's descriptor declares, so shader generators
 /// declare the texture with unsigned texels and overload resolution reads it through the unsigned intrinsics.
 ///
@@ -1295,6 +1310,17 @@ pub enum BindingTypes {
 	/// A top-level acceleration structure that the ray queries `intersect` and `trace_occlusion` test rays against. It
 	/// is read-only and binds one structure.
 	AccelerationStructure,
+	/// A color attachment of the render pass that draws a fragment shader, which the shader reads at its own pixel with
+	/// `load`. Shader generators lower it to the platform's framebuffer read: a `[[color(n)]]` input on Metal, a
+	/// subpass input on Vulkan, and a shader resource on Direct3D 12. See the
+	/// [input attachment specification](/docs/reference/besl/interface#input-attachments).
+	InputAttachment {
+		/// `Some(UnsignedTexels::R32)` for an `InputAttachment<r32ui>`, whose `load` returns a `vec4u`, or `None` for an
+		/// attachment of floating-point or normalized texels, whose `load` returns a `vec4f`.
+		texels: Option<UnsignedTexels>,
+		/// The attachment's index among the render pass's color attachments, below [`MAX_INPUT_ATTACHMENTS`].
+		attachment: u8,
+	},
 }
 
 /// The `ElseBranch` enum keeps `else if` chains distinct from plain `else` blocks,

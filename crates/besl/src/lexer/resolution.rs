@@ -6,6 +6,7 @@ use crate::parser;
 pub(super) const INTEGER_TEXTURES_DOCS_PATH: &str = "reference/besl/interface#integer-textures";
 
 const DECLARATION_ORDER_DOCS_PATH: &str = "reference/besl/language#declaration-order";
+const DESCRIPTORS_DOCS_PATH: &str = "reference/besl/interface#descriptors";
 pub(super) const MODULES_DOCS_PATH: &str = "reference/besl/language#modules";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,6 +226,7 @@ pub(super) fn resolve_descriptor_type(
 	resource_type: &str,
 	format: Option<&str>,
 	runtime_array: bool,
+	attachment: Option<u32>,
 ) -> Result<BindingTypes, LexError> {
 	if runtime_array {
 		if format.is_some() {
@@ -248,9 +250,13 @@ pub(super) fn resolve_descriptor_type(
 		return Ok(BindingTypes::BufferArray { element, fixed: None });
 	}
 
+	if resource_type == "InputAttachment" {
+		return super::attachments::resolve_input_attachment(format, attachment);
+	}
+
 	if format.is_some() && !matches!(resource_type, "StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D") {
 		return Err(LexError::invalid(format!(
-			"Resource type {resource_type} cannot declare a texel format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage, StorageImageArray, Texture2D, or Texture3D. Remove the format."
+			"Resource type {resource_type} cannot declare a texel format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage, StorageImageArray, Texture2D, Texture3D, or InputAttachment. Remove the format."
 		)));
 	}
 
@@ -290,6 +296,14 @@ pub(super) fn resolve_descriptor_type(
 		struct_name => {
 			let r#struct = resolve_type(program, chain, struct_name)?;
 			let members = match program[r#struct].node() {
+				// A scalar built-in is a field-less struct, and so is an empty struct: neither gives a buffer a member
+				// that backends can lay out, read, or write.
+				Nodes::Struct { fields, .. } if fields.is_empty() => {
+					return Err(LexError::invalid(format!(
+						"Buffer descriptor type `{struct_name}` has no members. The most likely cause is a scalar, such as `u32`, or an empty struct used as a buffer's type. Declare `{struct_name}[]` and use element 0, or give the struct a member. See {}.",
+						crate::online_docs_url(DESCRIPTORS_DOCS_PATH)
+					)));
+				}
 				Nodes::Struct { fields, .. } => fields.clone(),
 				_ => {
 					return Err(LexError::ReferenceToUndefinedType {
@@ -945,6 +959,18 @@ pub(super) fn infer_member_type(program: &Program, source: &NodeId) -> Option<No
 				UNSIGNED_TEXTURE_3D
 			} else {
 				UNSIGNED_TEXTURE_2D
+			},
+		),
+		// An input attachment has a known type too, so `load` selects the overload of its texel kind.
+		Nodes::Binding {
+			r#type: BindingTypes::InputAttachment { texels, .. },
+			..
+		} => builtin_type(
+			program,
+			if texels.is_some() {
+				UNSIGNED_INPUT_ATTACHMENT
+			} else {
+				FLOAT_INPUT_ATTACHMENT
 			},
 		),
 		Nodes::Expression(Expressions::Member { source, name }) => {

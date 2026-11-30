@@ -6,7 +6,7 @@ use super::{
 	AccelerationStructureMemory, Buffer, BufferHandle, BufferRange, BufferTransitionState, CommandBufferInternal, Consumption,
 	Context, Handles, Image, ImageHandle, Swapchain, TextureReadbackStorage, TransitionState, VulkanConsumption,
 	utils::{
-		acceleration_structure_access, extent_into_vk_extent, image_aspect_mask,
+		acceleration_structure_access, attachment_image_layout, extent_into_vk_extent, image_aspect_mask,
 		texture_format_and_resource_use_to_image_layout, to_access_flags, to_clear_value, to_load_operation,
 		to_pipeline_stage_flags, to_store_operation,
 	},
@@ -48,7 +48,10 @@ pub struct CommandBufferRecording<'a> {
 	/// The resources consumed so far in the open unordered group, while one is open. Their later consumptions in
 	/// the group plan no barrier, because the group's caller promised its commands touch disjoint memory.
 	unordered_group: Option<SmallVec<[Handles; 16]>>,
-	pending_rendering: Option<(Extent, SmallVec<[graphics_hardware_interface::AttachmentInformation; 8]>)>,
+	/// The extent and attachments of the open render pass, from `start_render_pass` to `end_render_pass`. Rendering
+	/// begins with them at the pass's first draw, and attachment reads find the images they name in them.
+	render_pass: Option<(Extent, SmallVec<[graphics_hardware_interface::AttachmentInformation; 8]>)>,
+	/// Whether the open render pass began rendering.
 	active_rendering: bool,
 	/// Extent of the render pass being recorded; scissors are clamped to it.
 	active_render_extent: Extent,

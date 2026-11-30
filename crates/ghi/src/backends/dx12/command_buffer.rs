@@ -23,7 +23,14 @@ pub struct CommandBufferRecording<'a> {
 	/// shader command transitions them again. A dispatch after a dispatch needs the UAV barrier, and a copy leaves its
 	/// images in the common layout.
 	descriptor_states_stale: bool,
+	/// The images the open render pass binds as render targets, which no bound set may hold. An attachment read
+	/// moves the images it names out, since they become shader resources.
 	active_attachments: SmallVec<[BaseImageHandle; 8]>,
+	/// The open render pass's attachments, in the pass's order, which attachment reads name by index and rebind.
+	pass_attachments: SmallVec<[AttachmentInformation; 8]>,
+	/// The attachments of the open render pass that attachment reads named, one bit per index in the pass. They stay
+	/// shader resources with null render-target views in their slots until the pass ends.
+	read_attachments: u32,
 	active_extent: Option<Extent>,
 	queued_for_submission: bool,
 	/// The first counter slot this recording may write, so finishing resolves only the slots it wrote.
@@ -59,6 +66,8 @@ impl<'a> CommandBufferRecording<'a> {
 			descriptor_tables_dirty: false,
 			descriptor_states_stale: false,
 			active_attachments: SmallVec::new(),
+			pass_attachments: SmallVec::new(),
+			read_attachments: 0,
 			active_extent: None,
 			queued_for_submission: false,
 			counter_slots_start,
@@ -253,6 +262,9 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			);
 		}
 		self.active_attachments = active_attachments;
+		self.pass_attachments.clear();
+		self.pass_attachments.extend_from_slice(attachments);
+		self.read_attachments = 0;
 		self.active_extent = Some(extent);
 
 		self.device
@@ -386,9 +398,35 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		self.device.set_scissor_native(self.command_buffer, origin, extent);
 	}
 
+	fn read_attachments(&mut self, attachments: &[u8]) {
+		for &index in attachments {
+			let attachment = self.pass_attachments.get(index as usize).expect(
+				"Invalid DX12 attachment read. The most likely cause is an attachment index past the render pass's attachments. Name attachments by their index in start_render_pass.",
+			);
+			let ImageOrSwapchain::Image(image) = attachment.target else {
+				panic!(
+					"Invalid DX12 attachment read. The most likely cause is a read of a swapchain attachment, which has no input attachment use. Render into an image created with Uses::InputAttachment and read that."
+				);
+			};
+			self.read_attachments |= 1 << index;
+			// The image stops being a render target, so the sets the following draws bind may hold it.
+			self.active_attachments.retain(|attachment| *attachment != image);
+		}
+		self.device.read_attachments_native(
+			self.command_buffer,
+			&self.pass_attachments,
+			self.read_attachments,
+			self.sequence_index(),
+		);
+		// The read moved the named images into the shader-resource state that the input attachments read them in.
+		self.descriptor_states_stale = true;
+	}
+
 	fn end_render_pass(&mut self) {
 		self.device.end_render_pass_native(self.command_buffer);
 		self.active_attachments.clear();
+		self.pass_attachments.clear();
+		self.read_attachments = 0;
 		self.active_extent = None;
 		// The pass left its attachments as render targets, which a set may hold for the next shader command.
 		self.descriptor_states_stale = true;

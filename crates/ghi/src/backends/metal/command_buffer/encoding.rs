@@ -243,7 +243,12 @@ impl CommandBufferRecording<'_> {
 						mip_level,
 						array_layer,
 						..
-					} => synchronization::MetalResourceUse::image(image, mip_level, array_layer, stages, access),
+					} => {
+						// Track the mip the view reads, which is the last one when the descriptor names a mip past the chain.
+						let description = &self.device.images.resource(image).description;
+						let mip_level = mip_level.map(|mip_level| description.viewed_mip(mip_level));
+						synchronization::MetalResourceUse::image(image, mip_level, array_layer, stages, access)
+					}
 					Descriptor::CombinedImageSampler { image, .. } => {
 						synchronization::MetalResourceUse::image(image, None, None, stages, access)
 					}

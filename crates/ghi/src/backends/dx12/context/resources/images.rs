@@ -34,7 +34,7 @@ impl Device {
 				format: slot.format,
 				uses: slot.uses,
 				array_layers: slot.array_layers,
-				mip_levels: slot.mip_levels,
+				requested_mip_levels: slot.requested_mip_levels,
 				resource: None,
 				frame_resources: None,
 				optimized_clear_value: None,
@@ -102,7 +102,7 @@ impl Device {
 					image.format,
 					image.uses,
 					image.array_layers,
-					image.mip_levels,
+					image.mip_levels(),
 					image.optimized_clear_value,
 					image.name.clone(),
 				);

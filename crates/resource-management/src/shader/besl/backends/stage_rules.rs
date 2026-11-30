@@ -10,6 +10,7 @@ const RAY_TRACING_ENTRY_DOCS_PATH: &str = "reference/besl/interface#ray-tracing-
 const RAY_QUERIES_DOCS_PATH: &str = "reference/besl/intrinsics#ray-queries";
 const RAY_GENERATION_DOCS_PATH: &str = "reference/besl/intrinsics#ray-generation-stage";
 const CLOSEST_HIT_DOCS_PATH: &str = "reference/besl/intrinsics#closest-hit-stage";
+const INPUT_ATTACHMENTS_DOCS_PATH: &str = "reference/besl/interface#input-attachments";
 
 /// The calls that read compute invocation values, which ray tracing stages don't have.
 const COMPUTE_INVOCATION_INTRINSICS: [&str; 5] = [
@@ -33,6 +34,9 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 	validate_entry_point(program, stage, name, &main)?;
 	if matches!(stage, Stages::ClosestHit) {
 		validate_closest_hit_descriptors(name, program)?;
+	}
+	if !matches!(stage, Stages::Fragment) {
+		validate_no_input_attachments(stage, name, program)?;
 	}
 
 	// The first rule the code breaks, found by one walk over `main` and every function it calls.
@@ -98,6 +102,30 @@ fn validate_closest_hit_descriptors(name: &str, program: &besl::Program) -> Resu
 	Err(format!(
 		"Closest-hit shader `{name}` declares descriptor `{binding}` itself. The most likely cause is a descriptor declared in the shader instead of in a layer, which gives the closest hit a set that the ray generation shader doesn't have. Move `{binding}` to a layer that the ray generation shader's `main` takes, and take that layer in this shader's `main` too. See {}.",
 		crate::online_docs_url(RAY_TRACING_ENTRY_DOCS_PATH)
+	))
+}
+
+/// Rejects an input attachment in the sets of a shader that isn't a fragment shader, the only stage that runs at a
+/// pixel of a render pass. The sets are those `main` takes, whether or not code reads the attachment, because the
+/// backends declare a set's every binding.
+fn validate_no_input_attachments(stage: Stages, name: &str, program: &besl::Program) -> Result<(), String> {
+	let sets = crate::shader::besl::evaluation::collect_set_nodes(program, &program.root())?;
+	let Some(attachment) = sets.iter().flat_map(|set| &set.nodes).find(|node| {
+		matches!(
+			program[*node].node(),
+			besl::Nodes::Binding {
+				r#type: besl::BindingTypes::InputAttachment { .. },
+				..
+			}
+		)
+	}) else {
+		return Ok(());
+	};
+	let attachment = program[attachment].get_name().map_or("<unnamed>", |name| program.text(name));
+	Err(format!(
+		"{stage} shader `{name}` declares input attachment `{attachment}`. The most likely cause is a layer with an input attachment taken by a shader that doesn't shade a pixel, or a `.besl.bead` file with the wrong `stage`. Read the attachment only in a `Fragment` shader: move `{attachment}` to a layer only fragment shaders take, or set `stage` to `Fragment`. See {}.",
+		crate::online_docs_url(INPUT_ATTACHMENTS_DOCS_PATH),
+		stage = stage_name(stage),
 	))
 }
 
@@ -388,5 +416,36 @@ mod tests {
 		for (stage, source, expected) in cases {
 			assert_rejected(stage, source, expected);
 		}
+	}
+
+	/// Verifies an input attachment is a fragment-only resource: a compute or vertex shader that declares one fails,
+	/// even when it never reads it, and a fragment shader that reads one passes.
+	#[test]
+	fn input_attachments_are_declared_only_by_fragment_shaders() {
+		const ATTACHMENT: &str = "albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;";
+		for stage in [
+			Stages::Compute {
+				local_size: utils::Extent::line(1),
+			},
+			Stages::Vertex,
+		] {
+			assert_rejected(
+				stage,
+				&format!("{ATTACHMENT} main: fn () -> void {{ let color: vec4f = load(albedo); }}"),
+				"declares input attachment `albedo`",
+			);
+		}
+		assert_rejected(
+			Stages::Compute {
+				local_size: utils::Extent::line(1),
+			},
+			&format!("{ATTACHMENT} main: fn () -> void {{}}"),
+			"declares input attachment `albedo`",
+		);
+		validate(
+			Stages::Fragment,
+			&format!("{ATTACHMENT} main: fn () -> output {{ color: vec4f }} {{ return {{ color: load(albedo) }}; }}"),
+		)
+		.expect("Expected a fragment shader to read its input attachment");
 	}
 }

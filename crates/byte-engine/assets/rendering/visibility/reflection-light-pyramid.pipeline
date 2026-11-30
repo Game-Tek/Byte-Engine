@@ -1,0 +1,1 @@
+{"name":"Reflection Light Pyramid","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/reflection-light-pyramid.besl"}}

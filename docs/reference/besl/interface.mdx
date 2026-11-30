@@ -297,6 +297,11 @@ main: fn (input: StageInput) -> output { primitive_id: u32 } {
 | `StageInput` field | Vulkan GLSL | HLSL | MSL |
 | --- | --- | --- | --- |
 | `primitive_index` | `gl_PrimitiveID` | `SV_PrimitiveID` | `[[primitive_id]]` |
+| `pixel` | `gl_FragCoord` | `SV_Position` | `[[position]]` |
+
+Fragment shaders can also read `input.pixel`, the `vec2u` pixel the fragment
+shades: the whole part of its window coordinates, counted from the top-left
+pixel, `(0, 0)`, of the render pass. It doesn't consume an interface location.
 
 This value is available only in the fragment stage.
 
@@ -429,6 +434,11 @@ name: descriptor<{
 name: descriptor<{ type: ElementType[], binding: BINDING, access: ACCESS }>;
 ```
 
+A buffer's `type` is a struct with at least one member, or a runtime array
+`ElementType[]`. A scalar such as `u32`, or a struct with no members, has no
+member to read or write, so a descriptor of that type is rejected. Declare
+`u32[]` and use element 0 for a single value.
+
 This example declares buffer, texture, texture-array, and storage-image bindings:
 
 ```rust
@@ -471,6 +481,7 @@ binds only an image. BESL supports these resource types:
 | `StorageImage<FORMAT>` | Typed storage image | Load or store an image with an explicit backend image format, such as `r8`, `r32f`, `r32ui`, or `rgba16f`. |
 | `StorageImageArray`, `StorageImageArray<FORMAT>` | Layered storage image | Load or store the layers of one two-dimensional image array, such as the six faces of a cube, at one mip. |
 | `AccelerationStructure` | Top-level acceleration structure | Test rays against a scene with the [ray queries](/docs/reference/besl/intrinsics#ray-queries). |
+| `InputAttachment`, `InputAttachment<r32ui>` | Input attachment | Read a color attachment of the render pass at the fragment's pixel. See [Input attachments](#input-attachments). |
 
 Set `access` to `read`, `write`, or `read_write`. The access must include every
 operation the shader performs on the resource. An `AccelerationStructure`
@@ -672,6 +683,35 @@ packed_depth: descriptor<{ type: Texture2D<r32ui>, binding: 3, access: read }>;
   bound at run time takes the same filters.
 - A coordinate outside `[0, 1]` follows the sampler's `address`. A sampler bound
   at run time with border addressing returns `0` there.
+
+### Input attachments
+
+An `InputAttachment` descriptor reads a color attachment of the render pass
+that draws the shader, at the pixel the fragment shades. It also takes an
+`attachment` property, the attachment's index in the pass:
+
+```rust
+albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+packed_normal: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
+```
+
+| Type | Attachment formats | `load` returns |
+| --- | --- | --- |
+| `InputAttachment` | Floating-point, unsigned normalized, signed normalized, and sRGB color formats | `vec4f`, decoded like a sampled texel |
+| `InputAttachment<r32ui>` | `U32` | `vec4u` with the texel in `x` |
+
+- Only fragment shaders declare an input attachment. Another stage that
+  declares one is an error.
+- `access` is `read`. The descriptor takes no `count`, `memory`, or `sampler`.
+- `attachment` ranges from `0` through `7`. Two input attachments of one
+  shader don't name the same attachment.
+- The shader reads it only through [`load`](/docs/reference/besl/intrinsics#fragment-stage).
+- Reflection reports an input-attachment binding with its `binding` and its
+  `attachment`.
+
+On Metal, an input attachment reads the color attachment directly, and its
+binding holds no resource. On Vulkan it's a subpass input of the attachment.
+On Direct3D 12 it reads the attachment's image as a shader resource.
 
 ## Standalone stage metadata
 

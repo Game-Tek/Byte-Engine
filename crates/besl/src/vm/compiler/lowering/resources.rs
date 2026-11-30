@@ -80,6 +80,23 @@ impl<'a> Compiler<'a> {
 		Ok(slot)
 	}
 
+	/// Resolves the `InputAttachment` descriptor that `load` reads. The VM has no render pass, so a test binds the
+	/// attachment's image as a texture, and `load` fetches the texel under the fragment's pixel.
+	pub(super) fn resolve_input_attachment_slot(&mut self, expression: &NodeId) -> Result<ResourceSlot, VmError> {
+		let binding = extract_binding_reference(self.program, expression)?;
+		let slot = match accessible_binding(self.program, self.program[binding].node(), RequiredAccess::Read)? {
+			(slot, BindingTypes::InputAttachment { .. }) => slot,
+			(slot, _) => {
+				return Err(VmError::UnsupportedDescriptor {
+					slot,
+					message: "Only input attachment descriptors can be read through `load`".to_string(),
+				});
+			}
+		};
+		self.claim_descriptor_layout(slot, DescriptorLayout::Texture, "layout")?;
+		Ok(slot)
+	}
+
 	/// Resolves the `AccelerationStructure` descriptor that a ray query tests rays against.
 	pub(super) fn resolve_acceleration_structure_slot(&mut self, expression: &NodeId) -> Result<ResourceSlot, VmError> {
 		let binding = extract_binding_reference(self.program, expression)?;

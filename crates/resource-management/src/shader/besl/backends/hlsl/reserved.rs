@@ -240,6 +240,7 @@ fn is_backend_name(name: &str) -> bool {
 			| "group_id"
 			| "group_thread_index"
 			| "_besl_fragment_position"
+			| "_besl_fragment_position_input"
 			| "_besl_texture_size"
 			| "_besl_array_texture_size"
 			| "_besl_intersect"

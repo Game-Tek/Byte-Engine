@@ -363,6 +363,15 @@ impl<'p> Generator<'p> {
 							Self::identifier(program.text(*name))
 						);
 					}
+					// Metal reads an input attachment as a fragment's color input, not as a bound resource.
+					besl::BindingTypes::InputAttachment { texels, attachment } => {
+						let _ = write!(
+							string,
+							"{} {} [[color({attachment})]];{break_char}",
+							super::bindings::input_attachment_type(texels.is_some()),
+							crate::shader::generator::binding_global(program.text(*name))
+						);
+					}
 				}
 			}
 			besl::Nodes::Const { name, r#type, value } => {

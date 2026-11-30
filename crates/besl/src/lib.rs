@@ -34,8 +34,8 @@ pub use lexer::UnaryOperators;
 pub use lexer::infer_expression_type;
 
 pub use crate::lexer::{
-	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, MAX_DESCRIPTOR_SETS, MatchArm, Placement, UnsignedTexels,
-	place_descriptors,
+	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, MatchArm, Placement,
+	UnsignedTexels, place_descriptors,
 };
 pub use crate::lexer::{Builtins, Name, NodeId, NodeMap, NodeSet, Program};
 pub use crate::modules::{LoadedModule, ModuleLoader, ModuleQuery, attach_modules};
@@ -80,6 +80,13 @@ pub const INSTANCE_INDEX_BUILTIN: &str = "_besl_stage_instance_index";
 /// VM to the value [`DescriptorBindings::set_primitive_index`](crate::vm::DescriptorBindings::set_primitive_index)
 /// sets.
 pub const PRIMITIVE_INDEX_BUILTIN: &str = "_besl_stage_primitive_index";
+
+/// Names the symbol a fragment shader's `input.pixel` lowers to: the `vec2u` pixel the fragment shades, the whole part
+/// of its window coordinates, counted from the render pass's top-left pixel.
+///
+/// Each graphics backend reads it from the window position its fragment entry point already takes, so it never adds
+/// a position input of its own, and the VM reads it as the invocation's `thread_id`.
+pub const PIXEL_BUILTIN: &str = "_besl_stage_pixel";
 
 /// Names the collision-free semantic output used for a structural vertex `position` field.
 pub const STRUCTURAL_POSITION_OUTPUT: &str = "_besl_interface_position";

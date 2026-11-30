@@ -180,6 +180,7 @@ scenarios! {
 	raster_pipeline_can_disable_depth_writes => run(raster::render_without_depth_writes);
 	render_pass_without_attachments_writes_through_image_atomics =>
 		run(raster::render_without_attachments_through_image_atomics);
+	render_pass_draws_read_earlier_draws_attachments => run(raster::render_pass_draws_read_earlier_draws_attachments);
 
 	resize_render_target => run(|context, queue_handle| resources::resize(context, queue_handle, ghi::Copies::PerFrame));
 	resize_static_render_target => run(|context, queue_handle| resources::resize(context, queue_handle, ghi::Copies::One));
@@ -196,6 +197,7 @@ scenarios! {
 	round_trip_unsigned_volume => run(resources::unsigned_volume_round_trip);
 	update_texture_regions => run(resources::texture_region_uploads);
 	exported_image_keeps_contents_and_mips => run_on(validated(), resources::exported_image_keeps_contents_and_mips);
+	mip_chains_stop_at_one_texel => run(resources::mip_chains_stop_at_one_texel);
 	imported_buffer_receives_copies => run_on(validated(), resources::imported_buffer_receives_copies);
 	imported_private_buffer_keeps_copies_made_before_its_owner_records =>
 		run_on(validated(), resources::imported_private_buffer_keeps_copies_made_before_its_owner_records);

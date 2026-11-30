@@ -214,6 +214,9 @@ impl Device {
 		let extent = image.extent;
 		let is_3d = image.is_3d;
 		let array_layers = image.array_layers.max(1);
+		let mip_levels = image.mip_levels();
+		// A write that names a mip past the chain views the last mip.
+		let mip_level = mip_level.map(|mip_level| mip_level.min(mip_levels - 1));
 		unsafe {
 			if descriptor.kind() == ResourceKind::StorageImage {
 				assert!(
@@ -238,7 +241,7 @@ impl Device {
 					is_3d,
 					array_layers,
 					layer,
-					image.mip_levels,
+					mip_levels,
 					mip_level,
 				);
 				self.device

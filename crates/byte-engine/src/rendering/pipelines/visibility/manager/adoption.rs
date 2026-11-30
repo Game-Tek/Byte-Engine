@@ -104,6 +104,12 @@ impl VisibilityPipelineManager {
 					self.displacement_arms.abandon();
 					error!("The displacement shader is unavailable: {error}");
 				}
+				VisibilityLoaderEvent::LightingShaderReady { pipeline } => {
+					self.scene.render_info.lighting_pipeline = Some(pipeline);
+				}
+				VisibilityLoaderEvent::LightingShaderUnavailable { error } => {
+					error!("The deferred lighting shader is unavailable, so no frame draws: {error}");
+				}
 				VisibilityLoaderEvent::UberShaderUnavailable { variant, error } => {
 					self.uber_shaders_loading[variant.index()] = false;
 					error!(
@@ -507,7 +513,7 @@ impl VisibilityPipelineManager {
 		self.materials_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 		// An instance's evaluation slot comes from these lists.
 		self.instances_stale = true;
-		if self.settings.features().material_evaluation == MaterialEvaluationMode::Uber {
+		if self.settings.features().material_evaluation.assembles_materials() {
 			// Each phase's uber shader evaluates every ready material, so it reads the backdrop when any of them does.
 			let mut reads_backdrop = false;
 			for material in self.loaded_materials.iter().flatten() {

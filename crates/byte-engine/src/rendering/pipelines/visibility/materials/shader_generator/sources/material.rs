@@ -651,17 +651,15 @@ sample_ies_profile: fn (
 }
 "#;
 
-pub(crate) const MATERIAL_EVALUATION_SUFFIX_SOURCE: &str = r#"
-material_evaluation_suffix: fn () -> void {
-	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. Ambient
-	// occlusion and the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
-	// either may be off.
-	let environment_visibility: f32 = 1.0;
-	// The indirect diffuse source's light: what SSGI's rays hit, already weighted by the fraction of rays that hit, or
-	// everything surfel GI's rays reached, the environment included.
-	let screen_space_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
-	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
-	let adds_environment_diffuse: bool = true;
+/// Resolves what the lighting suffix reads of the surface beyond the material's outputs, from the triangle and the
+/// material alone: a lit instance's lightmap light, the albedo the diffuse light is weighted by, and the translucency
+/// a `thickness` sets. It also writes a subsurface pixel's shape and albedo images. The monolithic evaluation shaders
+/// run it right before the suffix, and the deferred surface shaders before they write the G-buffer, so both modes
+/// light the same values.
+pub(crate) const MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE: &str = r#"
+material_evaluation_surface_resolve: fn () -> void {
+	// Below zero in alpha, no lightmap lights the pixel.
+	let lightmap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
 	if (!transparent) {
 		if (push_constant.indirect_diffuse == 3) {
 			// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
@@ -685,16 +683,71 @@ material_evaluation_suffix: fn () -> void {
 					lightmap_uv.y * f32(mesh.surface.x >> 16) + f32(mesh.surface.y >> 16)
 				) * rectangle_scale;
 				// The lightmap has one level, so zero derivatives read it.
-				let lightmap_light: vec4f = sample_texture_2d_array_grad(
+				let lightmap_texel: vec4f = sample_texture_2d_array_grad(
 					scene.lightmaps, lightmap_slot - 1, lightmap_texel_uv, vec2f(0.0, 0.0), vec2f(0.0, 0.0)
 				);
 				// The bake stored irradiance over π in nits, not pre-exposed, holding the environment's light its paths
-				// reached.
+				// reached, and in alpha the share of the paths that reached the environment.
+				lightmap_light = vec4f(lightmap_texel.x, lightmap_texel.y, lightmap_texel.z, clamp(lightmap_texel.w, 0.0, 1.0));
+			}
+		}
+	}
+	let albedo_rgb: vec3f16 = vec3f16(albedo.x, albedo.y, albedo.z);
+	// Whether this pixel's diffuse light scatters; a transparent subsurface material doesn't.
+	let subsurface_scatters: bool = !transparent && subsurface_radius.x >= f16(0.0);
+	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
+	if (subsurface_scatters) {
+		diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+	}
+	// Light on the far side of a subsurface material crosses its thickness, losing what the scattering profile
+	// carries elsewhere, and enters weighted like the near side's light. A transparent subsurface material doesn't
+	// scatter, so the share it passes is the full albedo's.
+	if (subsurface_thickness >= f16(0.0)) {
+		translucency = diffuse_albedo_rgb
+			* burley_transmittance(subsurface_thickness, burley_distance(subsurface_radius, albedo_rgb));
+	}
+	// A subsurface pixel leaves what the subsurface pass needs to shape its spread and color the result. Every other
+	// opaque pixel marks itself as not scattering, so the pass needs no clear.
+	if (subsurface_scatters) {
+		let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
+		write(
+			material_evaluation.subsurface_shape,
+			pixel_coordinates,
+			vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
+		);
+		write(
+			material_evaluation.subsurface_albedo,
+			pixel_coordinates,
+			vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
+		);
+	} else {
+		if (!transparent) {
+			write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+		}
+	}
+}
+"#;
+
+pub(crate) const MATERIAL_EVALUATION_SUFFIX_SOURCE: &str = r#"
+material_evaluation_suffix: fn () -> void {
+	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. Ambient
+	// occlusion and the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
+	// either may be off.
+	let environment_visibility: f32 = 1.0;
+	// The indirect diffuse source's light: what SSGI's rays hit, already weighted by the fraction of rays that hit, or
+	// everything surfel GI's rays reached, the environment included.
+	let screen_space_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
+	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
+	let adds_environment_diffuse: bool = true;
+	if (!transparent) {
+		if (push_constant.indirect_diffuse == 3) {
+			// A lit instance's lightmap light, which the surface resolve read, replaces the environment's diffuse light.
+			// Its alpha is the share of the texel's paths that reached the environment, which occludes its reflections as
+			// the rays' hit fraction does for the other sources, or below zero where no lightmap lights the pixel.
+			if (lightmap_light.w >= 0.0) {
 				screen_space_irradiance = vec3f(lightmap_light.x, lightmap_light.y, lightmap_light.z);
 				adds_environment_diffuse = false;
-				// Alpha is the share of the texel's paths that reached the environment, which occludes its reflections
-				// as the rays' hit fraction does for the other sources.
-				environment_visibility = clamp(lightmap_light.w, 0.0, 1.0);
+				environment_visibility = lightmap_light.w;
 			}
 		} else if (push_constant.indirect_diffuse != 0) {
 			// SSGI and surfel GI both store their light in view space at half resolution. The pixel's own surface picks
@@ -761,7 +814,6 @@ material_evaluation_suffix: fn () -> void {
 	// The BRDF constants come after the screen-space reads above, so they are not live while those fetches wait.
 	// Preserve compact material values and normalized vectors through the BRDF.
 	// Positions, shadow projections, HDR radiance, and accumulation remain f32.
-	let albedo_rgb: vec3f16 = vec3f16(albedo.x, albedo.y, albedo.z);
 	let one_minus_metalness: f16 = f16(1.0) - metalness;
 	let F0: vec3f16 = vec3f16(0.04, 0.04, 0.04) * one_minus_metalness + albedo_rgb * metalness;
 	let NdotV: f16 = max(dot(normal, V_material), f16(0.0));
@@ -778,25 +830,18 @@ material_evaluation_suffix: fn () -> void {
 	// A subsurface material weights its diffuse light by the square root of its albedo where the light enters, and the
 	// subsurface pass applies the other square root where the light leaves, after spreading it. Both halves keep the
 	// albedo's detail while the light bleeds. See the subsurface scattering design note.
-	// Whether this pixel's diffuse light scatters; a transparent subsurface material doesn't.
-	let subsurface_scatters: bool = !transparent && subsurface_radius.x >= f16(0.0);
-	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
-	if (subsurface_scatters) {
-		diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
-	}
-	// Light on the far side of a subsurface material crosses its thickness, losing what the scattering profile
-	// carries elsewhere, and enters weighted like the near side's light. A transparent subsurface material doesn't
-	// scatter, so the share it passes is the full albedo's.
-	if (subsurface_thickness >= f16(0.0)) {
-		translucency = diffuse_albedo_rgb
-			* burley_transmittance(subsurface_thickness, burley_distance(subsurface_radius, albedo_rgb));
-	}
-	let indirect_diffuse_albedo: vec3f16 = one_minus_metalness * diffuse_transmission(NdotV, roughness) * diffuse_albedo_rgb;
+	//
+	// The view direction's split-sum fit serves three terms: the diffuse share toward the viewer, here and for the far
+	// side's light, and the reflectance after the trace. It is fitted once and kept through the light loop, two halves,
+	// instead of being fitted again for each.
+	let view_brdf: vec2f16 = environment_brdf(NdotV, roughness);
+	let view_diffuse_transmission: f16 = clamp(f16(1.0) - (f16(0.04) * view_brdf.x + view_brdf.y), f16(0.0), f16(1.0));
+	let indirect_diffuse_albedo: vec3f16 = one_minus_metalness * view_diffuse_transmission * diffuse_albedo_rgb;
 	// Every factor of the direct diffuse weight except the share each light's angle leaves. Folding them here keeps
 	// the albedo, metalness, and view terms out of the light loop: of the shader's regions, the loop slows down the most
 	// for every value held live across it (2026-10-05).
-	let direct_diffuse_albedo: vec3f16 = indirect_diffuse_albedo
-		/ (f16(3.14159265359) * (f16(1.0) - average_specular_albedo(roughness)));
+	let direct_diffuse_normalization: f16 = f16(1.0) / (f16(3.14159265359) * (f16(1.0) - average_specular_albedo(roughness)));
+	let direct_diffuse_albedo: vec3f16 = indirect_diffuse_albedo * direct_diffuse_normalization;
 	// Indirect diffuse light and emission seed the diffuse sum, so neither they nor the material terms that weight them
 	// stay live through the loop. Material occlusion, like baked AO, applies to indirect light only. Direct light has
 	// its own shadows.
@@ -805,9 +850,8 @@ material_evaluation_suffix: fn () -> void {
 	// the other, as the albedo is the share that leaves the face it entered. Light on the far side of the surface
 	// therefore takes the diffuse weights with that share in place of the albedo. See the lighting design note.
 	// A material that is not translucent drops every statement that reads these locals.
-	let indirect_translucency: vec3f16 = one_minus_metalness * diffuse_transmission(NdotV, roughness) * translucency;
-	let direct_translucency: vec3f16 = indirect_translucency
-		/ (f16(3.14159265359) * (f16(1.0) - average_specular_albedo(roughness)));
+	let indirect_translucency: vec3f16 = one_minus_metalness * view_diffuse_transmission * translucency;
+	let direct_translucency: vec3f16 = indirect_translucency * direct_diffuse_normalization;
 	// Where the surface passes no light, such as a stem in a leaf atlas, far-side lights are skipped before their
 	// shadows are filtered.
 	let passes_light: bool = max(max(translucency.x, translucency.y), translucency.z) > 0.0;
@@ -1063,10 +1107,9 @@ material_evaluation_suffix: fn () -> void {
 	// Alpha keeps the view depth, the clip w of this pixel, so a ray can tell which pixel belongs to the surface it hit.
 	// It is written before the reflection trace, which cannot change it, so the diffuse sum does not stay live through
 	// the ray march. Only SSGI reads the diffuse light, so it is written only in frames that SSGI lights.
-	// A subsurface pixel leaves its diffuse light, less emission, for the subsurface pass to spread, with what the pass
-	// needs to shape the spread and color the result. Every other opaque pixel marks itself as not scattering, so the
-	// pass needs no clear. SSGI rays then read the light the pixel would leave unscattered: the other square root of
-	// the albedo, applied in place.
+	// A subsurface pixel leaves its diffuse light, less emission, for the subsurface pass to spread; the surface resolve
+	// wrote what the pass needs to shape the spread and color the result. SSGI rays then read the light the pixel would
+	// leave unscattered: the other square root of the albedo, applied in place.
 	if (subsurface_scatters) {
 		let subsurface_light: vec3f = diffuse - vec3f(emission);
 		let subsurface_exposed: vec3f = subsurface_light * material_evaluation.lighting_data.exposure;
@@ -1075,22 +1118,7 @@ material_evaluation_suffix: fn () -> void {
 			pixel_coordinates,
 			vec4f(subsurface_exposed.x, subsurface_exposed.y, subsurface_exposed.z, 1.0)
 		);
-		let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
-		write(
-			material_evaluation.subsurface_shape,
-			pixel_coordinates,
-			vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
-		);
-		write(
-			material_evaluation.subsurface_albedo,
-			pixel_coordinates,
-			vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
-		);
 		diffuse = vec3f(emission) + subsurface_light * vec3f(diffuse_albedo_rgb);
-	} else {
-		if (!transparent) {
-			write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
-		}
 	}
 	if (!transparent) {
 		if (push_constant.ssgi != 0) {
@@ -1106,8 +1134,8 @@ material_evaluation_suffix: fn () -> void {
 	// direction that narrows as roughness falls: keep the share of that lobe the open directions let through.
 	// Reflection rays stop at nearby geometry, so the light they find carries its own occlusion.
 	//
-	// From roughness 0.4, where screen-space reflections end, the lobe is wide enough that Lagarde's fit, which needs
-	// no direction, stands in for the cone test. Below it, `cone_specular_occlusion` centers the open directions on the
+	// From roughness 0.4, the lobe is wide enough that Lagarde's fit, which needs no direction, stands in for the cone
+	// test. Below it, `cone_specular_occlusion` centers the open directions on the
 	// bent normal, which is read only here, after the light loop, so neither its fetch nor its frame stays live through
 	// the lights, and rough pixels never read it.
 	let specular_occlusion: f32 = 0.0;
@@ -1140,10 +1168,9 @@ material_evaluation_suffix: fn () -> void {
 		}
 		specular_occlusion = cone_specular_occlusion(bent_normal, reflection_direction, environment_visibility, f32(roughness_alpha));
 	}
-	let env_brdf: vec2f16 = environment_brdf(NdotV, roughness);
 	// The split-sum reflectance toward the viewer, and the weight of reflected light, with the material occlusion that
 	// applies to indirect light.
-	let specular_reflectance: vec3f = vec3f(F0 * env_brdf.x + env_brdf.y);
+	let specular_reflectance: vec3f = vec3f(F0 * view_brdf.x + view_brdf.y);
 	let specular_weight: vec3f = specular_reflectance * f32(occlusion);
 	// The subsurface pass adds a subsurface pixel's diffuse light once it has spread it, so the lit image holds only
 	// the light that doesn't scatter.
@@ -1152,20 +1179,24 @@ material_evaluation_suffix: fn () -> void {
 	}
 	// Everything but the reflected light is known before the trace, so only these sums stay live through the march.
 	let direct_and_diffuse: vec3f = diffuse + specular;
-	// Screen-space reflections replace the environment where the mirror ray finds visible geometry. One mirror ray
-	// cannot stand for a wide glossy lobe, so reflections fade back to the prefiltered environment from roughness 0.2
-	// to 0.4. A reflection that points into the geometric surface would only find the surface itself.
+	// Screen-space reflections replace the environment where the mirror ray finds visible geometry, with its light
+	// blurred to the width of the roughness's cone. Up to `max_roughness` the ray traces, and over the last 0.2 below
+	// it the reflection fades back to the prefiltered environment. A reflection that points into the geometric surface
+	// would only find the surface itself.
+	let max_reflection_roughness: f32 = material_evaluation.reflection_parameters.max_roughness;
 	let screen_space_reflection: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (f32(roughness) < 0.4 && dot(reflection_direction, geometric_normal) > 0.0) {
+	if (f32(roughness) < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0) {
 		screen_space_reflection = trace_screen_space_reflection(
 			material_evaluation,
 			world_space_vertex_position,
 			geometric_normal,
 			reflection_direction,
+			perspective_w,
+			f32(roughness),
 			scene.views.views[push_constant.camera_view].view_projection
 		);
 	}
-	let reflection_weight: f32 = screen_space_reflection.w * clamp((0.4 - f32(roughness)) * 5.0, 0.0, 1.0);
+	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - f32(roughness)) * 5.0, 0.0, 1.0);
 	// Sample the environment after the screen-space trace so its radiance does not stay live through the march.
 	let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
 		* material_evaluation.lighting_data.environment_intensity;

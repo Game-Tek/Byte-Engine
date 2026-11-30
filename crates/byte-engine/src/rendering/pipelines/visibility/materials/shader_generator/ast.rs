@@ -164,6 +164,7 @@ pub(super) fn material_evaluation_suffix_statements(
 	visibility_features: VisibilityFeatures,
 ) -> Vec<Node<'static>> {
 	let mut statements = material_normal_statements(features);
+	statements.extend(material_surface_resolve_statements(visibility_features));
 	statements.extend(material_lighting_statements(visibility_features));
 	if !features.writes_transmission {
 		remove_statements_reading(&mut statements, "transmission");
@@ -185,6 +186,33 @@ pub(super) fn material_normal_statements(features: MaterialReconstructionFeature
 		MATERIAL_EVALUATION_GEOMETRY_NORMAL_SOURCE
 	};
 	parse_besl_statements(normal_source)
+}
+
+/// Statements that resolve what lighting reads of the surface beyond the material's outputs, see
+/// [`MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE`]. They run after [`material_normal_statements`], right before
+/// [`material_lighting_statements`] in a monolithic shader and before the G-buffer writes in a deferred surface shader.
+pub(super) fn material_surface_resolve_statements(visibility_features: VisibilityFeatures) -> Vec<Node<'static>> {
+	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE);
+	visibility_features.remove_left_out_code(&mut statements);
+	statements
+}
+
+/// Declares the deferred surface shaders' outputs, the G-buffer attachments, at their locations in the render pass.
+/// The rendering reference's deferred G-buffer specifies each one, and the deferred render pass attaches the images
+/// in the same order.
+pub(super) fn deferred_gbuffer_outputs() -> Vec<Node<'static>> {
+	[
+		("surface_albedo", "vec4f"),
+		("surface_normal", "u32"),
+		("surface_emission", "vec4f"),
+		("surface_geometry", "u32"),
+		("surface_indirect", "u32"),
+		("surface_scattering", "vec4f"),
+	]
+	.into_iter()
+	.zip(0u8..)
+	.map(|((name, format), location)| Node::output(name, format, location))
+	.collect()
 }
 
 /// Statements that light the material outputs and write the shown debug views, without the code of every feature

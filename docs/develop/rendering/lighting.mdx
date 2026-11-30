@@ -355,6 +355,99 @@ A change to it must keep these true:
 `gtao_darkens_traced_light_only_beyond_the_occlusion_its_rays_found_in_the_besl_vm`
 in `shader_generator/tests/surface_lighting.rs` guards the rule.
 
+## Wide reflections read blurred light
+
+A screen-space reflection is one ray, but a rough surface reflects a cone of
+directions. Instead of tracing more rays, a wide reflection reads the previous
+frame's light already blurred to the cone's width where the ray hits, as
+Uludag's "Hi-Z Screen-Space Cone-Traced Reflections" (GPU Pro 5, 2014) does.
+The [reflections reference](/docs/reference/rendering#reflections) gives the
+cone, the levels, and the filter.
+
+- **The pyramid.** `ScreenSpaceReflections`, in
+  `render_pass/indirect/reflections.rs`, builds the reflection light pyramid
+  before material evaluation. Its first mip filters the previous frame's lit
+  image with bilinear taps, in `reflection-light-pyramid.besl`. Each later mip
+  filters the mip above it with storage loads, in
+  `reflection-light-pyramid-level.besl`. Storage loads are needed because a
+  mip can't be sampled while the next one is written; the loads give each
+  texel the weight the bilinear taps give it, so every mip has the same filter.
+- **One read, not a cone march.** Uludag reads several mips along the cone and
+  stops when they cover it. This engine reads once at the hit, at the level
+  the cone's circle there spans. That's a simplification of the method.
+- **Coarse hits.** A ray stops at the first min depth pyramid cell its cone
+  covers, instead of descending to mip zero. The light it reads is blurred to
+  at least that width, so the finer hit wouldn't change it, and rough rays take
+  fewer reads. Because the cell's nearest depth can lie in front of the depth
+  under the hit, the history check's tolerance doubles with each mip. Both are
+  this engine's own rules, not part of the published method.
+- **The cone.** The aperture is Uludag's Phong-lobe fit, `0.244`, with Karis's
+  Blinn-Phong exponent for GGX's `α`. It differs from the lobe the specular
+  occlusion's cone-cone test uses, which follows Jimenez and others; each
+  follows its own source.
+
+A change to reflections must keep these true:
+
+- A mirror ray, at roughness 0, reads the lit pixel whose depth matches its
+  hit, never the pyramid.
+- A ray whose cone's radius at its hit is 2 pixels or more reads only the
+  pyramid.
+- Every pyramid mip has the same filter.
+
+`rough_reflections_read_the_blurred_light_and_mirrors_read_their_pixel` and
+`reflection_rays_return_the_light_of_the_surface_they_hit` in
+`shader_generator/tests/reflections.rs`, and the two
+`reflection_light_pyramid_*` tests in `visibility/tests/reflection_light_pyramid.rs`,
+guard them.
+
+## Reflection rays reach across the screen
+
+A reflection ray walks the min depth pyramid as AMD's FidelityFX Stochastic
+Screen Space Reflections (SSSR) does:
+in open space each read climbs a mip, so each read covers twice the distance
+of the last. The step cap, `render.reflections.max-steps`, limits reads, not
+distance, so the pyramid has to reach one texel. With a top cell 16 texels
+wide, 16 reads covered about 400 pixels of a 4K screen, and a ray that ran
+out of reads counted as a miss: water lost the far half of its reflection.
+
+The whole chain alone doesn't bring those reflections back at 16 reads: a
+mirror ray climbs to a coarse mip and must descend to mip zero again to hit.
+The cap defaults to 32, where the chain finds 66 % more mirror hits in Sponza
+than the old 32-read march did; see `reports/Reflection reach 4K.md`. A
+min-max pyramid, which lets a ray skip the cells it passes behind, was tried
+and removed: it fired on 3 % of rays and slowed every pass that reads the
+pyramid by 0.15 ms, because rays spend their reads climbing and descending
+through cells whose depths straddle them, not crawling behind objects.
+
+- **The chain.** `MinDepthPyramidPass`, in `render_pass/min_depth_pyramid.rs`,
+  asks GHI for up to 13 mips, and GHI gives the image as many as its extent
+  halves into. The first pass, `depth-pyramid.besl`, still writes mips 0
+  through 4 from one read of the depth buffer. Each later mip comes from a
+  dispatch of `depth-pyramid-level.besl` that reduces the mip above it.
+- **Leftovers.** A mip that halves an odd side would leave its last column or
+  row out of the mip below. The level pass folds them into the last texel, so
+  every texel lies under some cell of every mip. The first pass reduces inside
+  32x32 tiles and can't, so where a mip above it has an odd side, the level
+  pass also rewrites the last column and row of the first pass's mips after it,
+  before the later mips read them.
+- **Per-read cost.** The march reads the top level from
+  `ReflectionParameters::last_pyramid_level` once, before the loop, and a
+  climb's only cost is the cap's `min`. Each mip's scale holds half a texel in
+  `z` and `w`, so a read finds its cell's center in one fused multiply-add per
+  axis.
+
+A change to the pyramid or the march must keep these true:
+
+- Each mip's texel holds the nearest nonzero depth of every texel of the mip
+  above in its footprint, leftovers included.
+- A ray climbs to the pyramid's last mip, the one-texel mip of the largest side.
+
+`depth_pyramid_level_keeps_the_nearest_depth_of_every_texel_above_odd_sides_included`
+and `depth_pyramid_level_edges_rewrite_only_the_last_column_and_row` in
+`visibility/tests/depth_pyramid_level.rs`, and
+`level_reductions_cover_the_whole_chain_and_the_first_pass_leftovers` in
+`render_pass/min_depth_pyramid.rs`, guard them.
+
 ## Shadow maps belong to the visibility pipeline
 
 The visibility pipeline selects, sizes, and updates the shadow maps lights cast.

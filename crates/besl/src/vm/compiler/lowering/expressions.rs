@@ -97,6 +97,14 @@ impl<'a> Compiler<'a> {
 
 					// Locals live directly in the register file, so reading one needs no instruction.
 					Ok(local)
+				} else if matches!(self.program[source].node(), Nodes::Input { name, .. } if self.program.text(*name) == crate::PIXEL_BUILTIN)
+				{
+					// The VM runs a fragment at the pixel its lane's `thread_id` names, as `load` reads it.
+					require_type(expected_type, &ValueType::Vec2U)?;
+					Ok(self.emit_cold_to(|register| ColdInstruction::LoadBuiltin {
+						register,
+						builtin: InvocationBuiltin::ThreadId,
+					}))
 				} else if matches!(self.program[source].node(), Nodes::Input { .. }) {
 					let (input, value_type) = self.resolve_input_access(expression)?;
 					require_type(expected_type, &value_type)?;
@@ -123,6 +131,10 @@ impl<'a> Compiler<'a> {
 							}
 							BindingTypes::AccelerationStructure => {
 								return Err(VmError::mismatch(expected_type.name(), "acceleration structure"));
+							}
+							// Only `load` reads an input attachment; the lexer rejects it as a value.
+							BindingTypes::InputAttachment { .. } => {
+								return Err(VmError::mismatch(expected_type.name(), "input attachment"));
 							}
 						};
 						(placed_slot(self.program.text(*name), *placement)?, layout)

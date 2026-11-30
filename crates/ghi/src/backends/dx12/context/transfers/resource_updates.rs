@@ -68,7 +68,7 @@ impl Device {
 					image.format,
 					image.uses,
 					image.array_layers,
-					image.mip_levels,
+					crate::resources::image::mip_count(request.extent, image.requested_mip_levels),
 				)
 				.expect(
 					"Image-group member has no native texture description. The most likely cause is a zero extent or a format the member's uses cannot be created with.",
@@ -218,7 +218,7 @@ impl Device {
 			image.format,
 			image.uses,
 			image.array_layers,
-			image.mip_levels,
+			crate::resources::image::mip_count(extent, image.requested_mip_levels),
 			image.optimized_clear_value,
 			image.frame_resources.is_some(),
 			image.name.clone(),

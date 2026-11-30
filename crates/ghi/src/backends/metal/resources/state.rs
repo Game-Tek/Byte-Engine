@@ -35,7 +35,8 @@ pub(crate) struct ImageDescription {
 	pub(crate) array_layers: u32,
 	pub(crate) cube_compatible: bool,
 	pub(crate) cube_array_compatible: bool,
-	pub(crate) mip_levels: u32,
+	/// The mip count the builder asked for. The image holds [`Self::mip_levels`] of them, recounted at every extent.
+	pub(crate) requested_mip_levels: u32,
 }
 
 impl ImageDescription {
@@ -47,8 +48,18 @@ impl ImageDescription {
 			array_layers: builder.array_layers.map_or(1, std::num::NonZeroU32::get),
 			cube_compatible: builder.cube_compatible,
 			cube_array_compatible: builder.cube_array_compatible,
-			mip_levels: builder.mip_levels,
+			requested_mip_levels: builder.mip_levels,
 		}
+	}
+
+	/// Returns how many mips the image holds at its current extent; see [`crate::resources::image::mip_count`].
+	pub(crate) fn mip_levels(&self) -> u32 {
+		crate::resources::image::mip_count(self.extent, self.requested_mip_levels)
+	}
+
+	/// Returns the mip a descriptor that names `mip_level` views: that mip, or the last one when it is past the chain.
+	pub(crate) fn viewed_mip(&self, mip_level: u32) -> u32 {
+		mip_level.min(self.mip_levels() - 1)
 	}
 }
 
@@ -173,7 +184,11 @@ impl DescriptorSet {
 			pins[pinned] = std::ptr::from_ref(allocation).cast::<()>() as usize;
 			pinned += 1;
 		};
-		match self.descriptors[element as usize] {
+		// An input attachment reads the render pass's color attachment through `[[color(N)]]`, so its argument entry is
+		// a placeholder that names no resource, and a memoryless attachment has no resource ID to encode anyway.
+		let input_attachment =
+			self.layout.resources()[resource_index].kind() == crate::resources::shader::ResourceKind::InputAttachment;
+		match self.descriptors[element as usize].filter(|_| !input_attachment) {
 			None => self.words[word] = 0,
 			Some(Descriptor::Buffer { buffer, .. }) => {
 				let buffer = resources.buffers.resource(buffer);
@@ -205,7 +220,7 @@ impl DescriptorSet {
 						let view = command_buffer::texture_view(
 							&image.texture,
 							image.description.format,
-							mip_level.unwrap_or(0),
+							image.description.viewed_mip(mip_level.unwrap_or(0)),
 							layers,
 							every_layer,
 						);

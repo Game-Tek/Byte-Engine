@@ -435,6 +435,7 @@ impl PipelineManager for VisibilityPipelineManager {
 					probes,
 					ambient_occlusion,
 					self.contact_shadow.settings(),
+					self.reflections.settings(),
 					self.fog.as_ref(),
 					&mut *background,
 					query_stages,
@@ -519,7 +520,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			.features()
 			.ssgi
 			.then(|| create_diffuse_radiance_target(render_pass_builder));
-		let sun_visibility = create_sun_visibility_targets(render_pass_builder);
+		let sun_visibility = create_sun_visibility_targets(render_pass_builder, self.settings.features().shadowed_suns);
 		let ambient_occlusion = create_ambient_occlusion_targets(render_pass_builder);
 		let fog_light = create_fog_light_target(render_pass_builder);
 		let backdrop = create_backdrop_targets(render_pass_builder);
@@ -529,6 +530,8 @@ impl PipelineManager for VisibilityPipelineManager {
 			.subsurface
 			.then(|| create_subsurface_targets(render_pass_builder));
 		let velocity = create_velocity_targets(render_pass_builder);
+		let gbuffer = (self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred)
+			.then(|| super::super::render_pass::create_gbuffer_targets(render_pass_builder));
 		let stage_counters = super::super::render_pass::StageCounters::new(render_pass_builder);
 		let surfel_gi = self.surfel_pool.is_some();
 		let surfels = surfel_gi.then(|| create_surfel_targets(render_pass_builder));
@@ -564,6 +567,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				backdrop,
 				subsurface,
 				velocity,
+				gbuffer,
 			},
 			&self.shadow_maps,
 			&self.virtual_shadow_maps,

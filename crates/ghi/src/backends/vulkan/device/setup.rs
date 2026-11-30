@@ -701,6 +701,9 @@ fn feature_requirements(settings: &crate::device::Features) -> Vec<(&'static str
 		feature!(core.fill_mode_non_solid),
 		// Samplers filter anisotropically when their builder asks for it.
 		feature!(core.sampler_anisotropy),
+		// Fragment shaders write storage images and update them with image atomics, such as a render pass without
+		// attachments that keeps each pixel's depth.
+		feature!(core.fragment_stores_and_atomics),
 		feature!(vulkan_11.storage_buffer16_bit_access),
 		feature!(vulkan_11.uniform_and_storage_buffer16_bit_access),
 		feature!(vulkan_12.descriptor_indexing),
@@ -737,6 +740,9 @@ fn feature_requirements(settings: &crate::device::Features) -> Vec<(&'static str
 		feature!(vulkan_13.maintenance4),
 		// Pipelines take each shader's SPIR-V inline instead of from a shader module.
 		feature!(vulkan_14.maintenance5),
+		// Attachment reads: later draws of a render pass read earlier draws' color attachments as input attachments,
+		// which dynamic rendering allows only with local read.
+		feature!(vulkan_14.dynamic_rendering_local_read),
 		feature!(descriptor_heap.descriptor_heap),
 		feature!(shader_untyped_pointers.shader_untyped_pointers),
 		feature!(swapchain_maintenance1.swapchain_maintenance1),

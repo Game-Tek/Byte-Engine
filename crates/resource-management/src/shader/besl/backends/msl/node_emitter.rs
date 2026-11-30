@@ -193,6 +193,10 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			"image_load_u32" => "$i0.read($1$l0).x",
 			"fetch" if arguments.len() == 3 => "$0.read($1$,$2)",
 			"fetch" => "$0.read($1)",
+			// The entry point received the attachment's value at the fragment's pixel as a `[[color(n)]]` parameter; an
+			// `r32ui` one is a `uint`, which `load` widens to the `vec4u` it returns.
+			"load" if program.name(*return_type) == Some("vec4u") => "uint4($0,0u,0u,0u)",
+			"load" => "$0",
 			"texture_size" | "image_size" => "uint2($i0.get_width(),$i0.get_height())",
 			// A tile output lives in the tile's imageblock, which holds only this tile, so the write skips pixels outside
 			// the tile and past the outputs' extent. With one output the pixel's struct is the output; with several, the

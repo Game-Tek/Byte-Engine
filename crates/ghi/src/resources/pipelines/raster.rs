@@ -112,6 +112,9 @@ pub struct AttachmentDescriptor {
 	pub(crate) layer: Option<u32>,
 	/// The blend behavior to use when writing the attachment.
 	pub(crate) blend: BlendMode,
+	/// Whether the pipeline's draws write the attachment. An unwritten attachment keeps its value through them, which
+	/// a draw after an attachment read needs for the attachments the read names.
+	pub(crate) writes: bool,
 }
 
 impl AttachmentDescriptor {
@@ -120,6 +123,7 @@ impl AttachmentDescriptor {
 			format,
 			layer: None,
 			blend: BlendMode::None,
+			writes: true,
 		}
 	}
 
@@ -130,6 +134,15 @@ impl AttachmentDescriptor {
 
 	pub fn blend(mut self, blend: BlendMode) -> Self {
 		self.blend = blend;
+		self
+	}
+
+	/// Keeps the pipeline's draws from writing the attachment, so it holds what earlier draws of the render pass wrote.
+	///
+	/// Every pipeline of a pass lists the pass's color attachments; a pipeline that reads some of them after
+	/// [`crate::submission::command_buffer::RasterizationRenderPassMode::read_attachments`] marks those unwritten.
+	pub fn unwritten(mut self) -> Self {
+		self.writes = false;
 		self
 	}
 }

@@ -26,7 +26,7 @@ impl CommandBufferRecording<'_> {
 			descriptor_resources_initialized: false,
 			descriptor_heaps_bound: false,
 			unordered_group: None,
-			pending_rendering: None,
+			render_pass: None,
 			active_rendering: false,
 			active_render_extent: Extent::rectangle(0, 0),
 			texture_readbacks: SmallVec::new(),
@@ -242,7 +242,7 @@ impl CommandBufferRecording<'_> {
 		// draws may bind pipelines that read what this one does not. So it also readies every other resource of the
 		// bound sets, for any graphics stage, and the pass's unordered group spares later draws those barriers.
 		if !self.active_rendering
-			&& self.pending_rendering.is_some()
+			&& self.render_pass.is_some()
 			&& self.bound_descriptor_sets_bind_point == vk::PipelineBindPoint::GRAPHICS
 		{
 			let stages = if self.device.settings.mesh_shading {
@@ -347,43 +347,49 @@ impl CommandBufferRecording<'_> {
 	) -> TransitionStateUpdates {
 		self.vulkan_consume_resources(
 			scratch,
-			consumptions.into_iter().map(|consumption| {
-				let format = match consumption.handle {
-					// A consumption without access only orders earlier writes, such as the barrier that ends a recording, and
-					// reads no contents. A group member another member reused since then is no longer live, and need not be.
-					Handles::Image(image_handle) if consumption.access.is_empty() => Some(self.get_image(image_handle).format_),
-					Handles::Image(image_handle) => {
-						self.device.image_groups.assert_initialized(
-							graphics_hardware_interface::BaseImageHandle::from_index(image_handle.index()),
-							|| {
-								self.device.get_object_debug_name(
-									graphics_hardware_interface::ImageHandle(
-										graphics_hardware_interface::BaseImageHandle::from_index(image_handle.index()),
-									)
-									.into(),
-								)
-							},
-						);
-						Some(self.get_image(image_handle).format_)
-					}
-					_ => None,
-				};
-
-				VulkanConsumption {
-					handle: consumption.handle,
-					stages: to_pipeline_stage_flags(consumption.stages, Some(consumption.layout), format),
-					access: if matches!(consumption.handle, Handles::AccelerationStructure(_)) {
-						acceleration_structure_access(consumption.access)
-					} else {
-						to_access_flags(consumption.access, consumption.stages, consumption.layout, format)
-					},
-					layout: format.map_or(vk::ImageLayout::UNDEFINED, |format| {
-						texture_format_and_resource_use_to_image_layout(format, consumption.layout, Some(consumption.access))
-					}),
-					range: None,
-				}
-			}),
+			consumptions
+				.into_iter()
+				.map(|consumption| self.to_vulkan_consumption(consumption)),
 		)
+	}
+
+	/// Translates `consumption` into Vulkan stages, accesses, and layout, checking that an image it reads holds
+	/// contents.
+	pub(super) fn to_vulkan_consumption(&self, consumption: Consumption) -> VulkanConsumption {
+		let format = match consumption.handle {
+			// A consumption without access only orders earlier writes, such as the barrier that ends a recording, and
+			// reads no contents. A group member another member reused since then is no longer live, and need not be.
+			Handles::Image(image_handle) if consumption.access.is_empty() => Some(self.get_image(image_handle).format_),
+			Handles::Image(image_handle) => {
+				self.device.image_groups.assert_initialized(
+					graphics_hardware_interface::BaseImageHandle::from_index(image_handle.index()),
+					|| {
+						self.device.get_object_debug_name(
+							graphics_hardware_interface::ImageHandle(graphics_hardware_interface::BaseImageHandle::from_index(
+								image_handle.index(),
+							))
+							.into(),
+						)
+					},
+				);
+				Some(self.get_image(image_handle).format_)
+			}
+			_ => None,
+		};
+
+		VulkanConsumption {
+			handle: consumption.handle,
+			stages: to_pipeline_stage_flags(consumption.stages, Some(consumption.layout), format),
+			access: if matches!(consumption.handle, Handles::AccelerationStructure(_)) {
+				acceleration_structure_access(consumption.access)
+			} else {
+				to_access_flags(consumption.access, consumption.stages, consumption.layout, format)
+			},
+			layout: format.map_or(vk::ImageLayout::UNDEFINED, |format| {
+				texture_format_and_resource_use_to_image_layout(format, consumption.layout, Some(consumption.access))
+			}),
+			range: None,
+		}
 	}
 
 	/// Flags the passed resources as consumed and records the barriers they need.
@@ -722,6 +728,12 @@ impl CommandBufferRecording<'_> {
 		}
 	}
 
+	/// Returns the layout `attachment` takes for its whole render pass; see [`attachment_image_layout`].
+	pub(super) fn attachment_layout(&self, attachment: &graphics_hardware_interface::AttachmentInformation) -> vk::ImageLayout {
+		let image = self.get_image(self.get_attachment_image_handle(attachment));
+		attachment_image_layout(image.uses, attachment.format.unwrap_or(image.format_), attachment.layout)
+	}
+
 	/// Selects the native view of `image` that one render-pass attachment declares.
 	pub(super) fn attachment_image_view(
 		attachment: &graphics_hardware_interface::AttachmentInformation,
@@ -765,7 +777,8 @@ impl CommandBufferRecording<'_> {
 		if self.active_rendering {
 			return;
 		}
-		let Some((extent, attachments)) = self.pending_rendering.take() else {
+		// The pass keeps its attachments until it ends, for the attachment reads that name them.
+		let Some((extent, attachments)) = &self.render_pass else {
 			return;
 		};
 
@@ -776,16 +789,12 @@ impl CommandBufferRecording<'_> {
 		// Each attachment's format decides whether it is the depth attachment.
 		let mut color_attachments = SmallVec::<[_; 8]>::new();
 		let mut depth_attachment = vk::RenderingAttachmentInfo::default();
-		for attachment in &attachments {
+		for attachment in attachments {
 			let image = self.get_image(self.get_attachment_image_handle(attachment));
 			let format = attachment.format.unwrap_or(image.format_);
 			let info = vk::RenderingAttachmentInfo::default()
 				.image_view(Self::attachment_image_view(attachment, image))
-				.image_layout(texture_format_and_resource_use_to_image_layout(
-					format,
-					attachment.layout,
-					None,
-				))
+				.image_layout(self.attachment_layout(attachment))
 				.load_op(to_load_operation(attachment.load))
 				.store_op(to_store_operation(attachment.store))
 				.clear_value(to_clear_value(attachment.clear_value()));
@@ -805,7 +814,7 @@ impl CommandBufferRecording<'_> {
 			.depth_attachment(&depth_attachment)
 			.render_area(render_area)
 			.layer_count(graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(
-				&attachments,
+				attachments,
 			));
 		unsafe {
 			self.device

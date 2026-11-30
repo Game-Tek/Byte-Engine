@@ -1,0 +1,44 @@
+// Builds one mip of the reflection light pyramid past the first from the mip above it, with the same 13-tap downsample
+// as `reflection-light-pyramid.besl`. A mip is read as a storage image, which has no filtering, so each texel of the
+// filter's 6x6 footprint is loaded with the weight its bilinear taps give it: the four outer blocks' 1/8 and the
+// center tap's 1/8 spread as `m(row) * m(column) / 128`, with `m` 1, 1, 2, 2, 1, 1, and the inner block's 1/2 as 1/32
+// on each texel of the middle 4x4.
+
+use ::byte_engine::rendering::visibility::layouts::reflection_light_pyramid::*;
+
+// How much a row or column of the footprint weighs in the outer blocks: the two middle ones belong to two of them.
+pyramid_outer_weight: fn (index: u32) -> f32 {
+	if (index == 2 || index == 3) {
+		return 2.0;
+	}
+	return 1.0;
+}
+
+main: fn (input: StageInput, pyramid: ReflectionLightPyramidLevel) -> void {
+	let coordinate: vec2u = input.thread_id;
+	let extent: vec2u = image_size(pyramid.level);
+	// The dispatch rounds up to whole workgroups, so threads past the level write nothing.
+	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
+		return;
+	}
+	let source_last: vec2u = image_size(pyramid.source_level) - vec2u(1, 1);
+	// The footprint covers source texels `2 * coordinate - 2` through `2 * coordinate + 3`, held to the image as the
+	// first mip's clamping sampler holds it. `max` keeps the unsigned subtraction from wrapping.
+	let first: vec2u = coordinate * vec2u(2, 2);
+	let sum: vec3f = vec3f(0.0, 0.0, 0.0);
+	for (let row: u32 = 0; row < 6; row = row + 1) {
+		let source_y: u32 = min(max(first.y + row, 2) - 2, source_last.y);
+		let row_outer: f32 = pyramid_outer_weight(row) * 0.0078125;
+		let row_inner: bool = row >= 1 && row <= 4;
+		for (let column: u32 = 0; column < 6; column = column + 1) {
+			let source_x: u32 = min(max(first.x + column, 2) - 2, source_last.x);
+			let weight: f32 = row_outer * pyramid_outer_weight(column);
+			if (row_inner && column >= 1 && column <= 4) {
+				weight = weight + 0.03125;
+			}
+			let texel: vec4f = image_load(pyramid.source_level, vec2u(source_x, source_y));
+			sum = sum + vec3f(texel.x, texel.y, texel.z) * weight;
+		}
+	}
+	write(pyramid.level, coordinate, vec4f(sum.x, sum.y, sum.z, 1.0));
+}

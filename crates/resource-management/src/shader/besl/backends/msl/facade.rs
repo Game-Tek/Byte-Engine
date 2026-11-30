@@ -46,8 +46,13 @@ pub struct Generator<'p> {
 	/// plus `n`, whichever other sets the shader takes, so a layer keeps its index in every shader that takes it at
 	/// that position.
 	pub(crate) argument_sets: Vec<Option<Vec<besl::NodeId>>>,
-	/// The argument set that holds each binding, by binding name.
+	/// The argument set that holds each binding, by binding name. An input attachment has none: its value arrives as a
+	/// `[[color(n)]]` parameter, so it keeps its plain name.
 	pub(crate) binding_sets: HashMap<besl::Name, usize>,
+	/// The input attachments code reachable from `main` reads, in set and slot order. A fragment entry point takes each
+	/// as a `[[color(n)]]` parameter and forwards them to the helpers that read resources. See
+	/// [`Self::emit_input_attachment_parameters`].
+	pub(crate) input_attachments: Vec<besl::NodeId>,
 }
 
 /// The `HiddenContext` struct records which hidden kernel values one function forwards, so that emitting its
@@ -227,6 +232,7 @@ impl<'p> Generator<'p> {
 			hidden_contexts: HashMap::default(),
 			argument_sets: Vec::new(),
 			binding_sets: HashMap::default(),
+			input_attachments: Vec::new(),
 		}
 	}
 

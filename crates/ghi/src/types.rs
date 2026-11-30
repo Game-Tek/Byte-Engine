@@ -77,6 +77,11 @@ bitflags::bitflags! {
 		/// A storage image that shaders update with image atomics, such as `image_atomic_max`. Combine it with
 		/// [`Self::Storage`]; only unsigned 32-bit images support it.
 		const Atomic = 1 << 16;
+		/// An image whose values live only inside one render pass, such as a G-buffer that the pass writes and later
+		/// draws read back through [`crate::submission::command_buffer::RasterizationRenderPassMode::read_attachments`]. Combine it
+		/// with [`Self::RenderTarget`], and with [`Self::InputAttachment`] when a draw reads it. Attach it with a clear
+		/// or discard load and a discard store; it has one copy and no contents outside the pass.
+		const Transient = 1 << 17;
 		/// Resource will be used as a depth stencil.
 		const DepthStencil = 1 << 7;
 		/// Resource will be used as a transfer source.

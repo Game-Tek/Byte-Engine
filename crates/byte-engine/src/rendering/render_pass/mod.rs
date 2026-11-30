@@ -931,6 +931,21 @@ impl<'a> RenderPassBuilder<'a> {
 		self.register_render_target(name, format, uses, image.into(), 1, Placement::Persistent)
 	}
 
+	/// Creates a full-resolution render target that holds values only inside one render pass, such as a G-buffer that
+	/// the pass writes and later draws of it read back. See [`ghi::Uses::Transient`].
+	///
+	/// Its pass attaches it with a clear or discard load and a discard store, so nothing initializes it and it can't be
+	/// captured. Like a persistent target, it follows the sink's extent and shares no memory; on tile-based GPUs it
+	/// takes none at all.
+	pub fn create_transient_render_target(&mut self, builder: ghi::resources::image::Builder<'_>) -> RenderToResult {
+		let builder = builder.additional_uses(ghi::Uses::RenderTarget | ghi::Uses::InputAttachment | ghi::Uses::Transient);
+		let (name, format, uses) = target_identity(&builder);
+		let image = self.context.build_image(builder);
+		// The renderer neither places nor initializes a persistent target, which is what an image without contents
+		// outside its pass needs.
+		self.register_render_target(name, format, uses, image.into(), 1, Placement::Persistent)
+	}
+
 	/// Registers `image` as a render target named `name` that this pass writes.
 	fn register_render_target(
 		&mut self,

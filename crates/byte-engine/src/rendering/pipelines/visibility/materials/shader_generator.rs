@@ -32,7 +32,9 @@ pub(crate) use self::ast::MATERIAL_DEBUG_VIEW_NAMES;
 use self::ast::*;
 use self::sources::*;
 use super::super::VisibilityFeatures;
-use super::features::{COVERAGE_SHADERS, DISPLACEMENT_SHADER, MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant};
+use super::features::{
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant,
+};
 use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
 	LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES,
@@ -125,8 +127,30 @@ pub(crate) const DISPLACEMENT_WORKGROUP: u32 = 64;
 
 /// The module sets the generator's programs bring in, which a bake reads from the project's assets; see
 /// [`ProgramGenerator::module_sets`].
-const MODULE_SETS: [&[&str]; 4] = [
+/// The layers the deferred lighting shader's `main` takes: material evaluation's, then the G-buffer it reads, so its
+/// first sets are those the surface shaders take and the pass binds them once.
+const LIGHTING_LAYERS: [(&str, &str); 5] = [
+	MATERIAL_EVALUATION_LAYERS[0],
+	MATERIAL_EVALUATION_LAYERS[1],
+	MATERIAL_EVALUATION_LAYERS[2],
+	MATERIAL_EVALUATION_LAYERS[3],
+	("gbuffer", "GBuffer"),
+];
+
+/// The modules the deferred lighting shader brings in: material evaluation's, and the module that declares the
+/// G-buffer layer.
+const LIGHTING_MODULES: [&str; 6] = [
+	MATERIAL_EVALUATION_MODULES[0],
+	MATERIAL_EVALUATION_MODULES[1],
+	MATERIAL_EVALUATION_MODULES[2],
+	MATERIAL_EVALUATION_MODULES[3],
+	MATERIAL_EVALUATION_MODULES[4],
+	"::byte_engine::rendering::visibility::layouts::gbuffer",
+];
+
+const MODULE_SETS: [&[&str]; 5] = [
 	&MATERIAL_EVALUATION_MODULES,
+	&LIGHTING_MODULES,
 	&COVERAGE_MODULES,
 	&MATERIAL_HIT_MODULES,
 	&DISPLACEMENT_MODULES,
@@ -219,6 +243,9 @@ impl VisibilityShaderGenerator {
 		modules: &'a ProgramModules,
 	) -> Result<Node<'a>, String> {
 		let transparent = variant.transparent;
+		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer; the lighting shader
+		// lights it, see [`Self::lighting_program`].
+		let surface_shader = !transparent && self.features.material_evaluation == MaterialEvaluationMode::Deferred;
 		let bodies = arms
 			.iter()
 			.map(|arm| {
@@ -253,7 +280,11 @@ impl VisibilityShaderGenerator {
 				Node::literal_expression(if variant.translucent { "1" } else { "0" }),
 			));
 		}
-		statements.extend(material_evaluation_tile_statements(transparent));
+		if surface_shader {
+			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
+		} else {
+			statements.extend(material_evaluation_tile_statements(transparent));
+		}
 		if transparent {
 			// The instance target still holds the opaque layer where no blend surface was drawn. Those pixels return before
 			// reconstructing a surface the transparent phase does not shade.
@@ -292,10 +323,19 @@ impl VisibilityShaderGenerator {
 		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
 		material_arms.push(MatchArm {
 			patterns: vec![MatchPattern::Wildcard],
-			statements: vec![Node::return_void()],
+			statements: if surface_shader {
+				parse_besl_statements(DISCARD_SOURCE)
+			} else {
+				vec![Node::return_void()]
+			},
 		});
 		statements.push(Node::r#match(Node::member_expression("material_arm"), material_arms));
-		statements.extend(material_lighting_statements(self.features));
+		statements.extend(material_surface_resolve_statements(self.features));
+		if surface_shader {
+			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_SOURCE));
+		} else {
+			statements.extend(material_lighting_statements(self.features));
+		}
 		// The arms and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
 		// of a left-out feature goes from the whole program.
 		self.features.remove_left_out_code(&mut statements);
@@ -308,7 +348,33 @@ impl VisibilityShaderGenerator {
 			modules.get(&MATERIAL_EVALUATION_MODULES),
 		)?;
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
+		if surface_shader {
+			root.add(deferred_gbuffer_outputs());
+		}
 
+		Ok(root)
+	}
+
+	/// Builds the deferred lighting shader: one fragment program that lights every pixel of the sink from the G-buffer
+	/// the opaque phase's surface shaders wrote earlier in its render pass, see [`MaterialEvaluationMode::Deferred`].
+	///
+	/// It reads the G-buffer into the values a monolithic shader's material body and surface resolve leave, under the
+	/// same names, then runs the same lighting statements, so both modes light a surface alike. It holds no material's
+	/// code, which keeps its register peak its own. Compile it as a fragment shader; the bake does so through
+	/// [`ProgramGenerator::generate_assembled`].
+	pub(crate) fn lighting_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
+		let mut statements = vec![Node::let_assignment(
+			"transparent",
+			"bool",
+			Node::literal_expression("false"),
+		)];
+		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
+		statements.extend(material_lighting_statements(self.features));
+		self.features.remove_left_out_code(&mut statements);
+
+		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
+		let mut root = layered_program(main, &LIGHTING_LAYERS, &LIGHTING_MODULES, modules.get(&LIGHTING_MODULES))?;
+		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 		Ok(root)
 	}
 
@@ -460,6 +526,8 @@ pub(crate) const UBER_WORKGROUP: utils::Extent = utils::Extent::square(8);
 enum AssembledShader {
 	/// One of the uber material evaluation shaders; see [`UBER_MATERIAL_SHADERS`].
 	Evaluation(UberVariant),
+	/// The deferred lighting shader; see [`LIGHTING_SHADER`].
+	Lighting,
 	/// The coverage shader of a masked raster pass; see [`COVERAGE_SHADERS`].
 	Coverage(CoveragePass),
 	/// The displacement shader; see [`DISPLACEMENT_SHADER`].
@@ -474,6 +542,9 @@ impl AssembledShader {
 		}
 		if id == DISPLACEMENT_SHADER {
 			return Ok(Self::Displacement);
+		}
+		if id == LIGHTING_SHADER {
+			return Ok(Self::Lighting);
 		}
 		match COVERAGE_SHADERS.iter().position(|shader| *shader == id) {
 			Some(0) => Ok(Self::Coverage(CoveragePass::Visibility)),
@@ -636,7 +707,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		modules: &'a ProgramModules,
 	) -> Result<Option<(Node<'a>, ShaderGenerationSettings)>, String> {
 		// The uber mode bakes no shader per material; the bake keeps the material's program for the uber shaders.
-		if self.features.material_evaluation == MaterialEvaluationMode::Uber {
+		if self.features.material_evaluation.assembles_materials() {
 			return Ok(None);
 		}
 		let (body, features) = material::material_body(graph, parameters).map_err(|error| error.to_string())?;
@@ -708,6 +779,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		let alpha_mode = match AssembledShader::of(id)? {
 			AssembledShader::Evaluation(variant) if variant.transparent => AlphaMode::Blend,
 			AssembledShader::Evaluation(_) => return Ok(query),
+			// The lighting shader holds no arm, so any query serves; it keys no material.
+			AssembledShader::Lighting => return Ok(query),
 			// The query value leaves out the cutoff, so any cutoff names every masked variant.
 			AssembledShader::Coverage(_) => AlphaMode::Mask(0.0),
 			// A material of any alpha mode can displace; the key leaves out the ones that don't.
@@ -733,6 +806,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 				.graph
 				.displaces()
 				.then(|| displacement_arm_key(material.identity, static_values)),
+			AssembledShader::Lighting => None,
 		})
 	}
 
@@ -751,11 +825,18 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					if variant.transparent { "transparent" } else { "opaque" },
 					if variant.translucent { "_translucent" } else { "" }
 				);
-				(
-					self.uber_program(variant, arms, modules)?,
-					ShaderGenerationSettings::compute(UBER_WORKGROUP).name(name),
-				)
+				// A deferred bake draws its opaque shaders over the sink as fragments.
+				let settings = if !variant.transparent && self.features.material_evaluation == MaterialEvaluationMode::Deferred {
+					ShaderGenerationSettings::fragment()
+				} else {
+					ShaderGenerationSettings::compute(UBER_WORKGROUP)
+				};
+				(self.uber_program(variant, arms, modules)?, settings.name(name))
 			}
+			AssembledShader::Lighting => (
+				self.lighting_program(modules)?,
+				ShaderGenerationSettings::fragment().name("deferred_material_lighting".to_string()),
+			),
 			AssembledShader::Coverage(pass) => {
 				let name = match pass {
 					CoveragePass::Visibility => "masked_visibility_coverage",
@@ -942,6 +1023,13 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 		ENVIRONMENT_IRRADIANCE_SOURCE,
 		ENVIRONMENT_SPECULAR_SOURCE,
 		BACKDROP_POSITION_SOURCE,
+		GBUFFER_ENCODE_OCTAHEDRAL_SOURCE,
+		GBUFFER_PACK_NORMAL_SOURCE,
+		GBUFFER_UNPACK_NORMAL_SOURCE,
+		GBUFFER_UNPACK_SHARE_SOURCE,
+		GBUFFER_PACK_SHARED_EXPONENT_SOURCE,
+		GBUFFER_UNPACK_SHARED_EXPONENT_SOURCE,
+		GBUFFER_POSITION_DERIVATIVE_SOURCE,
 	];
 
 	let mut children = structs;

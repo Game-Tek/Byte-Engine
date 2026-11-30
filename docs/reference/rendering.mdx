@@ -874,13 +874,15 @@ in `pipelines` mode, and into the shader of its phase and kind in `uber` mode.
 | Layers | Every material evaluation shader takes the scene, visibility buffer, material evaluation, and directional shadows layers, and every closest-hit shader the scene and ray-traced scene layers. |
 
 `render.material-evaluation` chooses how material evaluation runs. Every mode
-shades every pixel with the same surface and lighting:
+shades every pixel with the same surface and lighting, up to the precision of
+the deferred G-buffer:
 
 | Mode | Shaders | Work per phase |
 | --- | --- | --- |
 | `pipelines` | One evaluation shader per material program, specialized per set of static values | The material prepasses list each pipeline's pixels, then each pipeline shades its list. |
 | `pipeline-tiles` | One evaluation shader per material program, as in `pipelines`, baked for tile lists and their threshold | The material prepasses list, for each pipeline, the 8 × 8-pixel tiles that pass the tile threshold below and its pixels of the other tiles, then each pipeline shades its pixels of its tiles and its other pixels. |
 | `uber` | One shader per phase and kind that holds every material variant of that phase and kind in the bake as one arm | One pass over the sink in 8 × 8-pixel tiles for each shader the frame uses, without material prepasses. |
+| `deferred` | In the opaque phase, the two `uber` opaque shaders as surface shaders, and one lighting shader. The transparent phase runs as in `uber`. | One render pass over the sink: each surface shader writes the [G-buffer](#deferred-g-buffer) of its materials' pixels, then the lighting shader lights every pixel from it. |
 
 | Uber rule | Value |
 | --- | --- |
@@ -897,6 +899,47 @@ shades every pixel with the same surface and lighting:
 | Tile threshold | Under `pipeline-tiles`, a pipeline's list holds a tile when the pipeline covers at least `render.material-tiles.threshold` of the tile's 64 pixels, and holds each of the pipeline's pixels in its other tiles on its own. At 1, the list holds every tile that holds any of the pipeline's pixels and no pixel on its own; at 64, only the tiles the pipeline covers whole. |
 | Shading | Each phase shades each pixel a pipeline covers once, through its tile or on its own, whatever the threshold. |
 | Bake | Each mode bakes its own material shaders and prepasses, so switching between `pipelines` and `pipeline-tiles`, or changing the threshold under `pipeline-tiles`, makes every material stale. |
+
+#### Deferred G-buffer
+
+In `deferred` mode the opaque phase's render pass holds these color
+attachments. Each is a transient image: its values never leave the pass. The
+lighting shader writes `Lit` and the other images of material evaluation as
+the `uber` shaders do.
+
+| Attachment | Format | Holds |
+| --- | --- | --- |
+| 0 | `RGBA8sRGB` | `albedo` in red, green, and blue; `metalness` in alpha |
+| 1 | `U32` | The shading normal, [octahedral](#octahedral-normals) in bits 0–23; `roughness` in bits 24–31 |
+| 2 | `RGBu11u11u10` | `emission` times the exposure |
+| 3 | `U32` | The triangle's geometric normal, octahedral in bits 0–23; `occlusion` in bits 24–31 |
+| 4 | `U32` | In a frame lit by SSGI, the interpolated vertex normal, octahedral in bits 0–23. In a frame lit by [lightmaps](#lightmaps), a lit instance's lightmap light times the exposure, in [shared-exponent form](#shared-exponent-light). Unwritten in other frames |
+| 5 | `RGBA8UNORM` | `translucency`, with BEMX `thickness` already applied, in red, green, and blue. Alpha holds an 8-bit code: bit 7 is set where the pixel [scatters below its surface](#subsurface-scattering); bits 0–6 hold the lightmap's environment visibility times 126, rounded, or 127 where no lightmap lights the pixel |
+
+| Deferred rule | Value |
+| --- | --- |
+| Quantization | Each 8-bit value rounds to the nearest of 256 steps across its range, in `U32` attachments too. |
+| Size | 24 bytes a pixel. |
+| Position | The lighting shader rebuilds each pixel's position from the scene's depth image, which isn't an attachment of the pass, and the view. |
+| Background | Where no opaque surface covers a pixel, its depth is 0, and the lighting shader writes zero to `Lit`, and to `Diffuse Radiance` when the project builds SSGI in. |
+| Subsurface images | The surface shaders write a subsurface material's shape and albedo; the lighting shader writes its diffuse light. |
+| Shaders | The surface shaders follow the `uber` rules for opaque shaders: arms, coverage, unused shaders, and baked shaders. The bake assembles the lighting shader with them. |
+| Prepasses | Neither phase runs material prepasses. |
+
+#### Octahedral normals
+
+An octahedral normal maps a unit vector to two coordinates in `[-1, 1]`, after
+Cigolle et al., "A Survey of Efficient Representations for Independent Unit
+Vectors" (2014). Each coordinate is stored as a 12-bit unsigned normalized
+value: bits 0–11 hold the first and bits 12–23 the second.
+
+#### Shared-exponent light
+
+Attachment 4 holds lightmap light as `RGB9E5`, the format of the
+`EXT_texture_shared_exponent` OpenGL extension: three 9-bit mantissas in bits
+0–8, 9–17, and 18–26, and a 5-bit exponent with a bias of 15 in bits 27–31. A
+channel holds its mantissa times 2 raised to the exponent minus 24. Values above
+65,408 clamp to it, and values below zero clamp to zero.
 
 The evaluation shader writes the graph's surface into these properties. A surface
 input the graph leaves out takes its [BEMX default](/docs/reference/bemx#surface),
@@ -1031,8 +1074,8 @@ pixel's hemisphere that they leave open.
 
 ### Reflections
 
-An opaque pixel reflects the environment and, below a roughness of 0.4, the
-screen around it. Light a screen-space reflection finds carries its own
+An opaque pixel reflects the environment and, below the roughness
+`render.reflections.max-roughness`, 0.5 by default, the screen around it. Light a screen-space reflection finds carries its own
 occlusion. Two terms, multiplied together, dim the environment's reflection:
 
 | Term | Value |
@@ -1044,14 +1087,18 @@ A mirror direction that points below the geometric surface finds no
 screen-space reflection, only the faded environment.
 
 A screen-space reflection is one mirror ray per pixel, traced through this
-frame's half-resolution depth and lit by the previous frame's image:
+frame's half-resolution depth and lit by the previous frame's image, blurred to
+the width of the reflection's cone where the ray hits:
 
 | Rule | Value |
 | --- | --- |
+| Weight | The reflection replaces the environment's by its confidence, times a fade that falls from 1 to 0 over the 0.2 of roughness below `render.reflections.max-roughness`. |
+| Cone | The reflection's cone has a full angle of `acos(0.244^(α² / (2 − α²)))`, where `α` is the roughness squared: Uludag's aperture of a Phong lobe whose exponent is the Blinn-Phong equivalent of `α`, `2 / α² − 2`. Along the ray's screen path, at a distance `h` from its start, the cone covers the circle inscribed in the isosceles triangle of height `h` and base `2 · h · tan(angle / 2)`, a radius of `h · k · (√(k² + 4) − k) / 4`, where `k` is `2 · tan(angle / 2)`. |
 | Reach | 32 world units, and half the screen's width or height past each of its edges, where the depth and light repeat mirrored. Hits fade out over the last quarter of the reach and the outer half of the mirrored band. |
-| Search | The ray walks the min depth pyramid's five mips, AMD FidelityFX SSSR's hierarchical march. A ray that needs more than 32 reads finds nothing. |
+| Search | The ray walks the min depth pyramid, AMD FidelityFX SSSR's hierarchical march. The pyramid holds the nearest depth of each cell, in mips from half the sink's resolution down to one texel; a mip's last column and row also cover the column and row of the mip above that halving an odd side leaves over. A ray that leaves a cell still in front of its nearest depth climbs one mip, up to the last. Where the ray reaches the nearest depth of a cell no wider than its cone's circle there, it hits that depth, at that mip; a mirror ray reaches mip zero before it hits. A ray that needs more reads than `render.reflections.max-steps`, 32 by default, finds nothing and keeps the environment. |
 | Thickness | A ray more than `0.05 + 0.02 · z` world units behind the depth it crosses, where `z` is that depth, passes behind the surface and keeps searching. |
-| History | A hit the previous frame did not see, or saw at a depth more than 5 % away, finds nothing. |
+| History | A hit the previous frame did not see, or saw at a depth more than `5 % · 2^m` away, where `m` is the min depth pyramid mip it hit at, finds nothing. |
+| Light | The hit's light is the previous frame's at the level `log2(r)`, where `r` is the cone's radius at the hit in pixels of the lit image, and at least 1. Level 0 is the lit image, read at the pixel whose depth matches the hit. Levels 1 through 6 are the reflection light pyramid, each half the size of the level above, built by Jimenez's 13-tap downsample: the inner 2 × 2 block weighs one half and the four outer ones one eighth each. Between levels 0 and 1, the light blends linearly; from level 1, it's read with trilinear filtering, held to level 6. |
 
 ### Indirect diffuse light
 
@@ -1254,7 +1301,7 @@ its cost alone: it can include time other dispatches ran alongside it.
 | `Reactive` | Full size, 8-bit, written in the frames that write `Velocity`. How little a temporal pass trusts its history at each pixel, from 0 to 1: 0 where only opaque surfaces show, otherwise min(α, 0.9) for the coverage α of the nearest blended surface drawn there. |
 | `Backdrop Color`, `Backdrop Depth` | The opaque scene's light and positive linear view depth, full size, as they stood before the transparent phase, which `scenecolor` and `sceneposition` read. |
 | `Primitive Index`, `Instance Index` | 32-bit IDs per pixel. |
-| `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. |
+| `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |
 | `Diffuse Radiance` | Full-size diffuse light that opaque surfaces leave for the next frame's SSGI rays. It exists only when `render.ssgi.enabled` is `true`. |
 | `Ambient Occlusion`, `Ambient Occlusion Raw`, `Ambient Occlusion Blur` | Ambient occlusion, full size, and its half-size evaluation and denoised intermediate; no usable data on frames no technique runs. |

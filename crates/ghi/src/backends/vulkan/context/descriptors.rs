@@ -435,11 +435,19 @@ impl Context {
 						self.assert_sampleable(image);
 					}
 					let image = &self.images[image.index() as usize];
-					// Storage views address exactly one mip; a sampled image without a chosen mip exposes the whole chain.
+					// Storage views address exactly one mip, the last one when the write names a mip past the chain; a sampled
+					// image without a chosen mip exposes the whole chain.
 					let (base_mip_level, level_count) = match mip_level {
-						Some(mip_level) => (mip_level, 1),
-						None if descriptor_type == vk::DescriptorType::SAMPLED_IMAGE => (0, image.mip_levels),
+						Some(mip_level) => (mip_level.min(image.mip_levels() - 1), 1),
+						None if descriptor_type == vk::DescriptorType::SAMPLED_IMAGE => (0, image.mip_levels()),
 						None => (0, 1),
+					};
+					// An input attachment reads a color attachment of the render pass, which stays in the local-read
+					// layout for the whole pass, whatever layout the write names.
+					let layout = if descriptor_type == vk::DescriptorType::INPUT_ATTACHMENT {
+						vk::ImageLayout::RENDERING_LOCAL_READ
+					} else {
+						texture_format_and_resource_use_to_image_layout(image.format_, image_layout, None)
 					};
 					resource_writes.push((
 						descriptor_type,
@@ -451,7 +459,7 @@ impl Context {
 								level_count,
 								array_layer,
 							),
-							texture_format_and_resource_use_to_image_layout(image.format_, image_layout, None),
+							layout,
 						),
 						slot,
 						properties.image_descriptor_size,
@@ -467,7 +475,7 @@ impl Context {
 					resource_writes.push((
 						vk::DescriptorType::SAMPLED_IMAGE,
 						ResourceWrite::Image(
-							Self::descriptor_image_view(image, resource.texture_view(), 0, image.mip_levels, None),
+							Self::descriptor_image_view(image, resource.texture_view(), 0, image.mip_levels(), None),
 							texture_format_and_resource_use_to_image_layout(image.format_, image_layout, None),
 						),
 						slot,
@@ -718,14 +726,14 @@ impl Context {
 			return None;
 		}
 		assert!(
-			base_mip_level < image.mip_levels,
+			base_mip_level < image.mip_levels(),
 			"Vulkan image descriptor mip level is out of range. The most likely cause is that the selected mip exceeds the image mip count. mip_level={base_mip_level}, mip_levels={}",
-			image.mip_levels,
+			image.mip_levels(),
 		);
 		assert!(
-			level_count > 0 && level_count <= image.mip_levels - base_mip_level,
+			level_count > 0 && level_count <= image.mip_levels() - base_mip_level,
 			"Vulkan image descriptor mip range is invalid. The most likely cause is that the descriptor view exceeds the image mip count. base_mip_level={base_mip_level}, level_count={level_count}, mip_levels={}",
-			image.mip_levels,
+			image.mip_levels(),
 		);
 		let array_layer_count = image.layers.map_or(1, NonZeroU32::get);
 		let (vk_view_type, base_array_layer, layer_count) = match view_type {

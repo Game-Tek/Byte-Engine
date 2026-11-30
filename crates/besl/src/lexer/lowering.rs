@@ -623,8 +623,29 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				memory_class,
 				count,
 				sampler,
+				attachment,
 			} => {
-				let r#type = resolve_descriptor_type(self.program, &self.scopes, resource_type, *format, *runtime_array)?;
+				let r#type = resolve_descriptor_type(
+					self.program,
+					&self.scopes,
+					resource_type,
+					*format,
+					*runtime_array,
+					*attachment,
+				)?;
+				// Checked before the sampler and memory class, whose own messages don't explain an input attachment.
+				super::attachments::validate_descriptor(
+					&r#type,
+					&super::attachments::DescriptorProperties {
+						name,
+						attachment: *attachment,
+						read: *read,
+						write: *write,
+						has_count: count.is_some(),
+						has_memory_class: memory_class.is_some(),
+						sampler: *sampler,
+					},
+				)?;
 				let r#type = super::samplers::attach_sampler(name, r#type, *sampler, &self.samplers)?;
 				let memory_class = binding_memory_class(name, &r#type, *memory_class, *write)?;
 				if r#type == BindingTypes::AccelerationStructure {
@@ -772,6 +793,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 									let name = self.program.text(*name);
 									for parameter in &parameters {
 										super::samplers::validate_function_argument(self.program, name, parameter)?;
+										super::attachments::validate_function_argument(self.program, name, parameter)?;
 									}
 								}
 								Node::expression(Expressions::FunctionCall { function, parameters })
@@ -787,6 +809,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 								if let Some(texture) = parameters.first() {
 									super::samplers::validate_sampled_read(self.program, name, texture)?;
 									super::samplers::validate_integer_read(self.program, name, elements, texture)?;
+									super::attachments::validate_load(self.program, name, texture)?;
 								}
 								// Copy the declaration's elements, so the expansion can add nodes to the program while it
 								// reads them.

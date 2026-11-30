@@ -4,6 +4,16 @@ use super::*;
 /// geometry. Metal binds it through a buffer index or an argument buffer member.
 pub(crate) const ACCELERATION_STRUCTURE_TYPE: &str = "raytracing::instance_acceleration_structure";
 
+/// The prefix of the name of an input attachment's placeholder entry in its set's argument buffer. See
+/// [`Generator::emit_argument_buffer_field`].
+pub(crate) const INPUT_ATTACHMENT_PLACEHOLDER_PREFIX: &str = "_besl_unused_";
+
+/// Selects the Metal type a fragment reads an input attachment as: `uint` for a `U32` attachment, whose `r32ui`
+/// texels Metal reads as one unsigned integer, and `float4` for any floating-point, normalized, or sRGB one.
+pub(crate) const fn input_attachment_type(unsigned: bool) -> &'static str {
+	if unsigned { "uint" } else { "float4" }
+}
+
 /// Selects the Metal texture element type and access for a storage image.
 pub(crate) fn storage_image_type(format: Option<&str>, read: bool, write: bool) -> (&'static str, &'static str) {
 	let element_type = match format.and_then(besl::UnsignedTexels::from_token) {
@@ -171,6 +181,42 @@ impl<'p> Generator<'p> {
 				);
 				emit_suffix(string, primary_id);
 			}
+			// The fragment reads an input attachment through its `[[color(n)]]` parameter, so its entry holds nothing.
+			// The entry stays, one texture-sized ID like every resource, because the Metal GHI backend lays the set out
+			// by the same dense rule, and dropping it would move every later binding's ID. The GHI writes no resource
+			// into it, and the shader never reads it.
+			besl::BindingTypes::InputAttachment { .. } => {
+				let _ = write!(
+					string,
+					"texture2d<float> {INPUT_ATTACHMENT_PLACEHOLDER_PREFIX}{}",
+					Self::identifier(program.text(*name))
+				);
+				emit_suffix(string, primary_id);
+			}
+		}
+	}
+
+	/// Writes the `[[color(n)]]` entry-point parameter of every input attachment the shader reads, each after a
+	/// separator. Metal reads the attachment's value at the fragment's pixel before the fragment runs, so the
+	/// parameter is the value `load` returns.
+	pub(crate) fn emit_input_attachment_parameters(&self, string: &mut String) {
+		let program = self.program;
+		for attachment in &self.input_attachments {
+			let besl::Nodes::Binding {
+				name,
+				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
+				..
+			} = program[attachment].node()
+			else {
+				continue;
+			};
+			self.emit_separator(string);
+			let _ = write!(
+				string,
+				"{} {} [[color({attachment})]]",
+				input_attachment_type(texels.is_some()),
+				crate::shader::generator::binding_global(program.text(*name))
+			);
 		}
 	}
 
@@ -561,12 +607,23 @@ impl<'p> Generator<'p> {
 		string.push_str("_sampler");
 	}
 
-	/// Qualifies a resource through the argument buffer of its descriptor set.
+	/// Qualifies a resource through the argument buffer of its descriptor set, or names the entry-point parameter of
+	/// an input attachment.
 	pub(crate) fn emit_binding_reference(&self, string: &mut String, name: besl::Name) {
 		if let Some(set) = self.binding_sets.get(&name) {
 			let _ = write!(string, "{}.", SetArgument(*set));
+		} else if self.reads_input_attachment(name) {
+			let _ = write!(string, "{}", crate::shader::generator::binding_global(self.program.text(name)));
+			return;
 		}
 		Self::identifier(self.program.text(name)).push_to(string);
+	}
+
+	/// Reports whether `name` is an input attachment the shader reads, which lives in no argument buffer.
+	fn reads_input_attachment(&self, name: besl::Name) -> bool {
+		self.input_attachments
+			.iter()
+			.any(|attachment| matches!(self.program[attachment].node(), besl::Nodes::Binding { name: binding, .. } if *binding == name))
 	}
 
 	/// Writes the implicit stage context of a BESL function: its declaration after the function's own parameters when
@@ -737,6 +794,25 @@ impl<'p> Generator<'p> {
 					if self.argument_sets[set].is_some() {
 						push(string, format_args!("constant _set{set}& "), &SetArgument(set));
 					}
+				}
+			}
+			// A helper reads an input attachment through the value the entry point received, so every helper that
+			// reads resources takes them all, the same way it takes every set.
+			if raster.fragment {
+				for attachment in &self.input_attachments {
+					let besl::Nodes::Binding {
+						name,
+						r#type: besl::BindingTypes::InputAttachment { texels, .. },
+						..
+					} = self.program[attachment].node()
+					else {
+						continue;
+					};
+					push(
+						string,
+						format_args!("{} ", input_attachment_type(texels.is_some())),
+						&crate::shader::generator::binding_global(self.program.text(*name)),
+					);
 				}
 			}
 		}

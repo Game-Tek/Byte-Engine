@@ -1,0 +1,67 @@
+// Reduces one mip of the min depth pyramid from the mip above it, keeping the nearest nonzero depth of each footprint.
+//
+// A texel's footprint is the 2x2 block of the mip above, and on the mip's last column and row, also the column and row
+// that halving an odd side leaves over, so every texel of the mip above lies in some texel's footprint and a ray that
+// skips a cell skips no depth. That is a 3x3 block at the last corner.
+//
+// Past the first pass's last mip the pass writes every texel. On the first pass's mips, which reduce inside 32x32 tiles
+// and so drop those leftovers, it rewrites only the last column and row: thread `i` takes the last row's texel `i`, and
+// past the row's width, the last column's texel `i - width`, so `width + height - 1` threads cover both.
+
+use ::byte_engine::rendering::visibility::layouts::depth_pyramid::*;
+
+// Nonzero to rewrite only the mip's last column and row.
+push_constant: push_constant {
+	edges_only: u32,
+}
+
+// Keeps the nearest geometry while allowing zero to remain the background sentinel.
+nearest_nonzero: fn (a: f32, b: f32) -> f32 {
+	if (a == 0.0) {
+		return b;
+	}
+	if (b == 0.0) {
+		return a;
+	}
+	return min(a, b);
+}
+
+main: fn (input: StageInput, pyramid: DepthPyramidLevel) -> void {
+	let extent: vec2u = image_size(pyramid.level);
+	let source_extent: vec2u = image_size(pyramid.source_level);
+	let texel: vec2u = input.thread_id;
+	if (push_constant.edges_only != 0) {
+		// The edges dispatch is one row of threads; the workgroups' other rows write nothing.
+		if (input.thread_id.y != 0) {
+			return;
+		}
+		let index: u32 = input.thread_id.x;
+		if (index < extent.x) {
+			texel = vec2u(index, extent.y - 1);
+		} else {
+			// The last row already holds the corner.
+			let row: u32 = index - extent.x;
+			if (row + 1 >= extent.y) {
+				return;
+			}
+			texel = vec2u(extent.x - 1, row);
+		}
+	}
+	// The dispatch rounds up to whole workgroups, so threads past the mip, or past its edges, write nothing.
+	if (texel.x >= extent.x || texel.y >= extent.y) {
+		return;
+	}
+	let first: vec2u = texel * vec2u(2, 2);
+	// The last texel of a side reaches the end of the mip above, which a mip clamped to one texel also reaches.
+	let last: vec2u = vec2u(
+		if (texel.x + 1 == extent.x) { source_extent.x - 1 } else { first.x + 1 },
+		if (texel.y + 1 == extent.y) { source_extent.y - 1 } else { first.y + 1 }
+	);
+	let depth: f32 = 0.0;
+	for (let y: u32 = first.y; y <= last.y; y = y + 1) {
+		for (let x: u32 = first.x; x <= last.x; x = x + 1) {
+			depth = nearest_nonzero(depth, image_load(pyramid.source_level, vec2u(x, y)).x);
+		}
+	}
+	write(pyramid.level, texel, vec4f(depth, 0.0, 0.0, 1.0));
+}

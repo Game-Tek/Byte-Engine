@@ -71,6 +71,10 @@ pub enum BindingKind {
 	SampledImage { layered: bool },
 	/// A top-level acceleration structure that ray queries test rays against. Shaders only read it.
 	AccelerationStructure,
+	/// A color attachment of the render pass that draws the fragment shader, which the shader reads at its own pixel.
+	/// `attachment` is the attachment's index in the pass. On Metal the binding holds no resource, because the shader
+	/// reads the attachment directly; elsewhere the application binds the attachment's image at the binding.
+	InputAttachment { attachment: u8 },
 }
 
 /// The `RayPayload` struct identifies the payload a ray tracing pipeline passes from its ray generation shader's
@@ -489,6 +493,7 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 		}
 		&besl::BindingTypes::Image { layered, .. } => (BindingKind::StorageImage { layered }, None),
 		besl::BindingTypes::AccelerationStructure => (BindingKind::AccelerationStructure, None),
+		&besl::BindingTypes::InputAttachment { attachment, .. } => (BindingKind::InputAttachment { attachment }, None),
 	};
 
 	Ok(BindingUsage {

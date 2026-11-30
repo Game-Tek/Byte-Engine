@@ -74,6 +74,8 @@ layouts! {
 	VISIBILITY_BUFFER, "layouts::visibility_buffer::VisibilityBuffer";
 	/// The per-sink set of material evaluation: the images it shades into and everything lighting reads.
 	MATERIAL_EVALUATION, "layouts::material_evaluation::MaterialEvaluation";
+	/// The per-sink set the deferred lighting shader reads the G-buffer's attachments through.
+	GBUFFER, "layouts::gbuffer::GBuffer";
 	/// The screen view constants at half the sink resolution, which the min depth pyramid, ambient occlusion, and backdrop
 	/// passes share.
 	HALF_RESOLUTION_VIEW, "layouts::half_resolution_view::HalfResolutionView";
@@ -88,6 +90,13 @@ layouts! {
 	/// The per-sink set of the subsurface pass, which spreads subsurface pixels' diffuse light.
 	SUBSURFACE, "layouts::subsurface::Subsurface";
 	DEPTH_PYRAMID, "layouts::depth_pyramid::DepthPyramid";
+	/// The set each min depth pyramid mip past the first pass's, and the edges of the first pass's, are reduced from the
+	/// mip above through.
+	DEPTH_PYRAMID_LEVEL, "layouts::depth_pyramid::DepthPyramidLevel";
+	/// The per-sink set the reflection light pyramid's first mip is built from the previous frame's lit image through.
+	REFLECTION_LIGHT_PYRAMID, "layouts::reflection_light_pyramid::ReflectionLightPyramid";
+	/// The set each later mip of the reflection light pyramid is built from the one above it through.
+	REFLECTION_LIGHT_PYRAMID_LEVEL, "layouts::reflection_light_pyramid::ReflectionLightPyramidLevel";
 	/// The per-sink set of the velocity stage, which writes each pixel's motion since the previous frame.
 	VELOCITY, "layouts::velocity::Velocity";
 	BACKDROP, "layouts::backdrop::Backdrop";

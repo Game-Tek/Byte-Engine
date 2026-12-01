@@ -1879,7 +1879,8 @@ const PAYLOAD_SYNCS_IN_FLIGHT: usize = 16;
 /// Compio syncs with a plain `fsync` on Apple platforms, where the standard library's `sync_data` also flushes the
 /// whole drive cache, once per payload. The durable commit that follows flushes that cache once for every payload.
 async fn sync_payload(path: &std::path::Path) -> std::io::Result<()> {
-	let file = match compio::fs::File::open(path).await {
+	// Windows flushes only through a handle opened for writing; nothing is written.
+	let file = match compio::fs::OpenOptions::new().write(true).open(path).await {
 		Ok(file) => file,
 		// The resource was replaced or deleted after it was published, so no record names this file anymore.
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

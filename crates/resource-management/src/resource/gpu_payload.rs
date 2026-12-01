@@ -424,7 +424,7 @@ mod tests {
 	#[test]
 	fn baked_payload_streams_into_a_dx12_image() {
 		use ghi::submission::command_buffer::CommandBufferRecording as _;
-		use ghi::context::Context as _;
+		use ghi::context::{Context as _, ContextCreate as _};
 		use ghi::io::{ResourceIoContext as _, ResourceIoQueue as _, ResourceIoTicket as _};
 
 		if let Err(error) = ghi::io::GDeflateEncoder::new() {

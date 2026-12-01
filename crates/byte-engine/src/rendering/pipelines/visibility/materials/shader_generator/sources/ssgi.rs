@@ -39,20 +39,15 @@ ssgi_stored_normal: fn (stored: vec2f16) -> vec3f16 {
 pub(crate) const SSGI_SURFACE_WEIGHT_SOURCE: &str = r#"
 ssgi_surface_weight: fn (
 	normal: vec3f16,
-	scaled_normal: vec3f,
-	plane_offset: f32,
-	inverse_depth: f32,
-	tap_normal: vec3f16,
-	tap_position: vec3f
+	plane_distance: f32,
+	relative_delta: f32,
+	tap_normal: vec3f16
 ) -> f32 {
 	let has_normal: bool = dot(tap_normal, tap_normal) != 0.0;
-	// A 2% relative-depth sigma gives a Gaussian inverse variance of 1,250.
-	let relative_delta: f32 = tap_position.z * inverse_depth - 1.0;
-	// A 1% sigma, relative to the pixel's depth, for the texel's distance from the pixel's tangent plane.
-	let plane_distance: f32 = dot(scaled_normal, tap_position) - plane_offset;
 	// Texels whose normal differs from the pixel's by more than about 45 degrees lie on another surface. Up to about
 	// 25 degrees, as across a curved limb, they count fully.
 	let normal_agreement: f16 = clamp((dot(normal, tap_normal) - f16(0.7)) * f16(5.0), f16(0.0), f16(1.0));
+	// A 1% plane-distance sigma (10,000) with a stored normal, or a 2% relative-depth sigma (1,250) without one.
 	// Both cases share one exponential instead of each taking its own.
 	let exponent: f32 = if (has_normal) { plane_distance * plane_distance * 10000.0 } else { relative_delta * relative_delta * 1250.0 };
 	return (if (has_normal) { f32(normal_agreement) } else { 1.0 }) * exp(-exponent);
@@ -84,44 +79,33 @@ indirect_diffuse_source_position: fn (pixel: vec2u, extent: vec2u, source_extent
 // images use.
 pub(crate) const WEIGH_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE: &str = r#"
 weigh_screen_space_indirect_diffuse: fn (
-	material_evaluation: MaterialEvaluation,
-	base: vec2f,
 	fraction: vec2f,
-	source_extent: vec2u,
 	depths: f32[4],
+	plane_distances: f32[4],
 	stored_normals: vec2f16[4],
 	lights: vec4f16[4],
-	position: vec3f,
+	inverse_depth: f32,
 	normal: vec3f,
 	nearest_fallback: bool
 ) -> vec4f {
-	// The pixel's terms of the plane test, computed once for the four taps.
-	let inverse_depth: f32 = 1.0 / position.z;
-	let scaled_normal: vec3f = normal * inverse_depth;
-	let plane_offset: f32 = dot(normal, position) * inverse_depth;
 	let normal16: vec3f16 = vec3f16(normal);
 	let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let total_weight: f32 = 0.0;
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let z: f32 = depths[tap];
-		// The texel again, in float so it is rebuilt from `base` here rather than kept from the reads.
-		let tap_texel: vec2f = vec2f(
-			min(base.x + f32(tap % 2), f32(source_extent.x - 1)),
-			min(base.y + f32(tap / 2), f32(source_extent.y - 1))
-		);
-		let ray: vec2f = tap_texel * material_evaluation.half_resolution_view.pixel_to_ray_mul + material_evaluation.half_resolution_view.pixel_to_ray_add;
+		let tx: f32 = f32(tap % 2);
+		let ty: f32 = f32(tap / 2);
+		let relative_delta: f32 = z * inverse_depth - 1.0;
 		let tap_normal: vec3f16 = ssgi_stored_normal(stored_normals[tap]);
-		let bilinear: f32 = mix(1.0 - fraction.x, fraction.x, f32(tap % 2)) * mix(1.0 - fraction.y, fraction.y, f32(tap / 2));
+		let bilinear: f32 = mix(1.0 - fraction.x, fraction.x, tx) * mix(1.0 - fraction.y, fraction.y, ty);
 		// A small floor keeps a texel that lands exactly on the far side of the bilinear footprint eligible. A texel
 		// without a surface has zero depth and gets no weight; a factor instead of a branch keeps the four taps in one
 		// straight run of code that the compiler can interleave with the reads.
 		let weight: f32 = step(0.000001, z) * max(bilinear, 0.001) * ssgi_surface_weight(
 			normal16,
-			scaled_normal,
-			plane_offset,
-			inverse_depth,
-			tap_normal,
-			vec3f(ray.x * z, ray.y * z, z)
+			plane_distances[tap],
+			relative_delta,
+			tap_normal
 		);
 		// The light is weighted at the half precision its image holds and summed at full precision, so a bright sum
 		// does not overflow.
@@ -192,20 +176,24 @@ sample_screen_space_indirect_diffuse: fn (
 	// A tap's distance from the pixel's plane is `z * dot(normal, (ray, 1)) - dot(normal, position)`, and a tap's ray is
 	// affine in its texel, so the dot product is built once for the first tap plus a step along each axis. A tap
 	// clamped onto the last column or row takes no step. Each tap then costs one multiply-add.
-	let plane_offset: f32 = dot(normal, position);
+	let inverse_depth: f32 = 1.0 / position.z;
+	let scaled_normal: vec3f = normal * inverse_depth;
+	let plane_offset: f32 = dot(normal, position) * inverse_depth;
 	let ray_mul: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_mul;
 	let ray_add: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_add;
-	let first_slope: f32 = normal.x * (base.x * ray_mul.x + ray_add.x) + normal.y * (base.y * ray_mul.y + ray_add.y) + normal.z;
+	let first_slope: f32 = scaled_normal.x * (base.x * ray_mul.x + ray_add.x) + scaled_normal.y * (base.y * ray_mul.y + ray_add.y) + scaled_normal.z;
 	let slope_step: vec2f = vec2f(
-		normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
-		normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
+		scaled_normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
+		scaled_normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
 	);
-	let tolerance: f32 = 0.005 * abs(position.z);
+	let plane_distances: f32[4] = f32[4](0.0, 0.0, 0.0, 0.0);
 	let on_plane: bool = true;
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let z: f32 = depths[tap];
 		let slope: f32 = first_slope + slope_step.x * f32(tap % 2) + slope_step.y * f32(tap / 2);
-		on_plane = on_plane && z > 0.0 && abs(z * slope - plane_offset) < tolerance;
+		let plane_distance: f32 = z * slope - plane_offset;
+		plane_distances[tap] = plane_distance;
+		on_plane = on_plane && z > 0.0 && abs(plane_distance) < 0.005;
 	}
 	if (on_plane) {
 		// The history is bound with a linear sampler; texel centers sit at half-texel offsets.
@@ -225,14 +213,12 @@ sample_screen_space_indirect_diffuse: fn (
 		lights[tap] = vec4f16(fetch(material_evaluation.indirect_diffuse_history, texel));
 	}
 	return weigh_screen_space_indirect_diffuse(
-		material_evaluation,
-		base,
 		source_position - base,
-		source_extent,
 		depths,
+		plane_distances,
 		stored_normals,
 		lights,
-		position,
+		inverse_depth,
 		normal,
 		nearest_fallback
 	);
@@ -273,6 +259,17 @@ sample_screen_space_indirect_diffuse: fn (
 	let stored_normals: vec2f16[4] = vec2f16[4](zero_pair, zero_pair, zero_pair, zero_pair);
 	let zero_light: vec4f16 = vec4f16(0.0, 0.0, 0.0, 0.0);
 	let lights: vec4f16[4] = vec4f16[4](zero_light, zero_light, zero_light, zero_light);
+	let inverse_depth: f32 = 1.0 / position.z;
+	let scaled_normal: vec3f = normal * inverse_depth;
+	let plane_offset: f32 = dot(normal, position) * inverse_depth;
+	let ray_mul: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_mul;
+	let ray_add: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_add;
+	let first_slope: f32 = scaled_normal.x * (base.x * ray_mul.x + ray_add.x) + scaled_normal.y * (base.y * ray_mul.y + ray_add.y) + scaled_normal.z;
+	let slope_step: vec2f = vec2f(
+		scaled_normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
+		scaled_normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
+	);
+	let plane_distances: f32[4] = f32[4](0.0, 0.0, 0.0, 0.0);
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		// The clamp keeps a tap that rounding moved one texel off the window inside the array.
 		let window_texel: vec2u = vec2u(
@@ -280,19 +277,20 @@ sample_screen_space_indirect_diffuse: fn (
 			min(min(u32(base.y) + tap / 2, source_extent.y - 1) - window_origin.y, 5)
 		);
 		let window_index: u32 = window_texel.y * 6 + window_texel.x;
-		depths[tap] = tile_indirect_depths[window_index];
+		let z: f32 = tile_indirect_depths[window_index];
+		let slope: f32 = first_slope + slope_step.x * f32(tap % 2) + slope_step.y * f32(tap / 2);
+		depths[tap] = z;
+		plane_distances[tap] = z * slope - plane_offset;
 		stored_normals[tap] = vec2f16(tile_indirect_normals[window_index]);
 		lights[tap] = vec4f16(tile_indirect_lights[window_index]);
 	}
 	return weigh_screen_space_indirect_diffuse(
-		material_evaluation,
-		base,
 		source_position - base,
-		source_extent,
 		depths,
+		plane_distances,
 		stored_normals,
 		lights,
-		position,
+		inverse_depth,
 		normal,
 		nearest_fallback
 	);

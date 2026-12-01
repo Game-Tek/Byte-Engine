@@ -19,6 +19,8 @@ struct CachedAnimation {
 pub(crate) struct ResidentAnimation<'a> {
 	pub(crate) skeleton: &'a Skeleton,
 	pub(crate) packed: PackedAnimation<'a>,
+	/// The clip's events, sorted by phase.
+	pub(crate) events: &'a [crate::animation::event::ClipMark],
 }
 
 /// Tracks one clip through asynchronous loading, arena admission, residency, or failure.
@@ -211,11 +213,12 @@ impl AnimationPool {
 	/// It only reads the pool, so players on several lanes call it at once.
 	pub(crate) fn resident(&self, resource_id: &str) -> Option<ResidentAnimation<'_>> {
 		let entry = self.used(resource_id)?;
-		let PackedContents::Clip(skeleton) = &entry.contents else {
+		let PackedContents::Clip { skeleton, events } = &entry.contents else {
 			return None;
 		};
 		Some(ResidentAnimation {
 			skeleton,
+			events,
 			packed: PackedAnimation::from_words(&self.storage[entry.region.clone()]),
 		})
 	}
@@ -535,6 +538,7 @@ mod tests {
 				scale: None,
 			}],
 			root_displacement: None,
+			events: Vec::new(),
 		})
 	}
 

@@ -251,6 +251,20 @@ pub struct NodeTrack {
 	pub scale: Option<ScaleCurve>,
 }
 
+/// The `ClipEvent` struct names a moment of a clip, such as a foot landing, so an animation graph can tell gameplay
+/// when playback passes it.
+///
+/// Model sidecars author them with the `events` setting; see the
+/// [assets reference](/docs/reference/assets#clip-events). The animation system fires them as
+/// [events](/docs/reference/animation#events).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ClipEvent {
+	/// The event's name, which the engine gives no meaning.
+	pub name: String,
+	/// Seconds from the clip's start, in `[0, duration]`.
+	pub time: f32,
+}
+
 /// The `Animation` struct supplies a validated clip and target skeleton to a CPU animation graph.
 #[derive(Debug, serde::Serialize)]
 pub struct Animation {
@@ -265,6 +279,8 @@ pub struct Animation {
 	/// skeleton's object space. Divide its translation by [`Self::duration`] for the clip's average speed. `None`
 	/// when the skeleton declares no root bone.
 	pub root_displacement: Option<RootMotionDelta>,
+	/// The clip's named moments, sorted by time.
+	pub events: Vec<ClipEvent>,
 }
 
 impl Animation {
@@ -302,6 +318,13 @@ impl Animation {
 		std::mem::size_of::<Self>()
 			.saturating_add(self.name.as_ref().map_or(0, String::capacity))
 			.saturating_add(heap_bytes(&self.tracks))
+			.saturating_add(heap_bytes(&self.events))
+			.saturating_add(
+				self.events
+					.iter()
+					.map(|event| event.name.capacity())
+					.fold(0usize, usize::saturating_add),
+			)
 			.saturating_add(track_bytes)
 			.saturating_add(skeleton_bytes)
 	}
@@ -329,6 +352,8 @@ pub struct AnimationModel {
 	/// The root bone's travel over the clip, as [`Animation::root_displacement`]. Importers fill it with
 	/// [`Self::measure_root_displacement`].
 	pub root_displacement: Option<RootMotionDelta>,
+	/// The clip's named moments, as [`Animation::events`]. Importers fill it from the sidecar's `events` setting.
+	pub events: Vec<ClipEvent>,
 }
 
 super::super::impl_resource_model!(Animation, AnimationModel, "Animation", references = animation_references);
@@ -374,6 +399,7 @@ impl<'de> Solver<'de, Animation> for AnimationModel {
 				frame_rate: self.frame_rate,
 				tracks: self.tracks,
 				root_displacement: self.root_displacement,
+				events: self.events,
 			})
 		})
 	}

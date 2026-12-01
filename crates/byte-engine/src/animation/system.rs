@@ -13,7 +13,7 @@
 use crate::rendering::UpdatePose;
 use crate::{
 	animation::{
-		RootMotionDelta,
+		AnimationEventId, RootMotionDelta,
 		graph::{
 			AnimationGraph, AnimationGraphPlayer, AnimationPool, AnimationRequest, AnimationStateId, LookChainSettings,
 			LookTarget, RootMotionSettings,
@@ -119,6 +119,47 @@ impl RootMotionUpdate {
 
 impl Message for RootMotionUpdate {}
 
+/// The `AnimationEvent` struct tells gameplay that an animator's playback passed a named moment of its clip, such as
+/// a foot landing, so it can play a footstep or spawn dust at that moment.
+///
+/// Name the moments in the clip's sidecar with the [`events` setting](/docs/reference/assets#clip-events). Listen on
+/// the scope's `channel::<AnimationEvent>()` and read the events right after [`AnimationSystem::step`], next to the
+/// [`RootMotionUpdate`] of the same animator; compare [`Self::event`] with an [`AnimationEventId`] built from the
+/// name. Which clip fires during blends and transitions is in the
+/// [animation reference](/docs/reference/animation#events).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationEvent {
+	handle: Handle,
+	event: AnimationEventId,
+	state: AnimationStateId,
+	weight: f32,
+}
+
+impl AnimationEvent {
+	/// Returns the entity the animator poses.
+	pub const fn handle(&self) -> Handle {
+		self.handle
+	}
+
+	/// Returns which event fired.
+	pub const fn event(&self) -> AnimationEventId {
+		self.event
+	}
+
+	/// Returns the state whose clip fired the event.
+	pub const fn state(&self) -> AnimationStateId {
+		self.state
+	}
+
+	/// Returns how much the clip that fired contributes to the pose, from 0 to 1, for scaling an effect like a
+	/// footstep's loudness.
+	pub const fn weight(&self) -> f32 {
+		self.weight
+	}
+}
+
+impl Message for AnimationEvent {}
+
 // Requests and look targets travel as targeted messages on the scope, so `world.set(request).on(handle)` addresses
 // an animator.
 impl Publisher<CreateMessage<AnimationRequest>> for MessageScope {
@@ -142,7 +183,8 @@ impl TargetedMessagePublisher<Option<LookTarget>> for MessageScope {
 }
 
 /// The `AnimationSystem` struct plays the animators of a world scope: each step it adopts new ones, applies the
-/// latest request and look target sent to each, advances them together, and posts every pose and root motion.
+/// latest request and look target sent to each, advances them together, and posts every pose, root motion, and clip
+/// event.
 ///
 /// Create it with [`Self::new`] before the animators it must play and [register](Self::register) their graphs, then
 /// call [`Self::step`] once per frame after your requests for that frame and before the systems that read
@@ -162,6 +204,7 @@ pub struct AnimationSystem {
 	#[cfg(feature = "headed")]
 	poses: DefaultChannel<crate::rendering::UpdatePose>,
 	root_motion: DefaultChannel<RootMotionUpdate>,
+	events: DefaultChannel<AnimationEvent>,
 	/// The playing animators' entities, in the order of `players`.
 	handles: Vec<Handle>,
 	players: Vec<AnimationGraphPlayer>,
@@ -205,6 +248,7 @@ impl AnimationSystem {
 			#[cfg(feature = "headed")]
 			poses: scope.channel::<UpdatePose>(),
 			root_motion: scope.channel::<RootMotionUpdate>(),
+			events: scope.channel::<AnimationEvent>(),
 			handles: Vec::new(),
 			players: Vec::new(),
 			player_indices: std::collections::HashMap::new(),
@@ -254,6 +298,14 @@ impl AnimationSystem {
 				state: pose.state,
 				waiting_for: player.waiting_for(),
 			});
+			for fired in player.events() {
+				self.events.send(AnimationEvent {
+					handle: *handle,
+					event: fired.event,
+					state: fired.state,
+					weight: fired.weight,
+				});
+			}
 		}
 	}
 
@@ -386,7 +438,7 @@ mod tests {
 	use resource_management::{
 		Reference,
 		resources::{
-			geometry::animation::{Animation, NodeTrack, TranslationCurve},
+			geometry::animation::{Animation, ClipEvent, NodeTrack, TranslationCurve},
 			geometry::skeleton::{LocalTransform, Skeleton},
 		},
 	};
@@ -395,7 +447,7 @@ mod tests {
 	use crate::{
 		MediaTime,
 		animation::{
-			graph::{AnimationClip, AnimationPool, RootMotionSettings},
+			graph::{AnimationBlend, AnimationClip, AnimationPool, RootMotionSettings},
 			packed::PackedAnimationData,
 			test_node,
 		},
@@ -405,6 +457,11 @@ mod tests {
 
 	/// Packs a one-node clip that moves its root along x at `speed` for a second.
 	fn moving_clip(name: &str, speed: f32) -> PackedAnimationData {
+		clip_with_events(name, speed, &[])
+	}
+
+	/// Packs [`moving_clip`] with `events`, each a name and a time in seconds.
+	fn clip_with_events(name: &str, speed: f32, events: &[(&str, f32)]) -> PackedAnimationData {
 		PackedAnimationData::from_resource(Animation {
 			name: Some(name.into()),
 			skeleton: Reference::in_memory(
@@ -426,7 +483,156 @@ mod tests {
 				scale: None,
 			}],
 			root_displacement: None,
+			events: events
+				.iter()
+				.map(|&(name, time)| ClipEvent {
+					name: name.into(),
+					time,
+				})
+				.collect(),
 		})
+	}
+
+	/// Steps a system that plays one animator of `graph` from `pool`, and returns the event names it fires.
+	struct EventRig {
+		scope: MessageScope,
+		system: AnimationSystem,
+		entity: Handle,
+		events: DefaultListener<AnimationEvent>,
+		alley: Alley,
+		now: MediaTime,
+	}
+
+	impl EventRig {
+		fn new(pool: AnimationPool, graph: AnimationGraph) -> Self {
+			let scope = MessageScope::standalone("animation events");
+			let mut system = AnimationSystem::with_pool(&scope, pool);
+			let graph = system.register(graph);
+			let events = scope.channel::<AnimationEvent>().listener();
+			let entity = scope.create(Animator::new(graph)).handle();
+			Self {
+				scope,
+				system,
+				entity,
+				events,
+				alley: Alley::new(),
+				now: MediaTime::ZERO,
+			}
+		}
+
+		/// Steps by `seconds` and returns the events the step posted.
+		fn step(&mut self, seconds: f32) -> Vec<AnimationEvent> {
+			let delta = MediaTime::from_seconds_f32(seconds);
+			self.now += delta;
+			self.system.step(Time::new(self.now, delta), &mut self.alley);
+			self.events.to_vec()
+		}
+	}
+
+	/// Returns which of `names` each event is.
+	fn names<'a>(events: &[AnimationEvent], names: &[&'a str]) -> Vec<&'a str> {
+		events
+			.iter()
+			.map(|fired| {
+				*names
+					.iter()
+					.find(|name| AnimationEventId::named(name) == fired.event())
+					.expect("every event fired is one of the clip's")
+			})
+			.collect()
+	}
+
+	/// Returns a pool holding `clips`, each under its resource ID.
+	fn pool_of(clips: Vec<(&str, PackedAnimationData)>) -> AnimationPool {
+		let bytes = clips.iter().map(|(_, clip)| clip.resident_bytes()).sum();
+		let mut pool = AnimationPool::detached(bytes);
+		for (id, clip) in clips {
+			pool.admit(id.into(), clip);
+		}
+		pool
+	}
+
+	#[test]
+	fn a_looping_clip_fires_its_events_as_playback_passes_them() {
+		let steps = ["start", "left", "right"];
+		let clip = clip_with_events("walk", 1.0, &[("right", 0.75), ("start", 0.0), ("left", 0.25)]);
+		let builder = AnimationGraph::builder();
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		let mut rig = EventRig::new(pool_of(vec![("walk.animation", clip)]), builder.build(walk).unwrap());
+
+		// The first advance fires the event at the start; later ones fire what they pass, in order, across the wrap.
+		let mut fired = Vec::new();
+		for _ in 0..13 {
+			fired.extend(rig.step(0.1));
+		}
+		assert_eq!(names(&fired, &steps)[..5], ["start", "left", "right", "start", "left"]);
+		assert!(fired.iter().all(|event| event.handle() == rig.entity && event.state() == walk.id()));
+		assert!(fired.iter().all(|event| event.weight() == 1.0));
+
+		// One step across two whole cycles fires each event twice, and one across three stops at the step's limit.
+		assert_eq!(names(&rig.step(2.0), &steps), ["right", "start", "left", "right", "start", "left"]);
+		assert_eq!(rig.step(3.0).len(), crate::animation::event::EVENTS_PER_STEP);
+	}
+
+	#[test]
+	fn a_one_shot_fires_its_end_once() {
+		let clip = clip_with_events("jump", 1.0, &[("land", 1.0)]);
+		let builder = AnimationGraph::builder();
+		let jump = builder.state("jump").with(AnimationClip::once("jump.animation"));
+		let mut rig = EventRig::new(pool_of(vec![("jump.animation", clip)]), builder.build(jump).unwrap());
+
+		let fired: Vec<_> = (0..20).flat_map(|_| rig.step(0.1)).collect();
+		assert_eq!(names(&fired, &["land"]), ["land"]);
+	}
+
+	#[test]
+	fn only_the_heaviest_clip_of_a_blend_fires() {
+		let clips = vec![
+			("walk.animation", clip_with_events("walk", 1.0, &[("walk", 0.5)])),
+			("run.animation", clip_with_events("run", 2.0, &[("run", 0.5)])),
+		];
+		let builder = AnimationGraph::builder();
+		let speed = builder.state("speed").linear(
+			AnimationBlend::new()
+				.sample(0.0, AnimationClip::looping("walk.animation"))
+				.sample(1.0, AnimationClip::looping("run.animation")),
+		);
+		let mut rig = EventRig::new(pool_of(clips), builder.build(speed).unwrap());
+
+		let walking: Vec<_> = (0..12).flat_map(|_| rig.step(0.1)).collect();
+		assert_eq!(names(&walking, &["walk", "run"]), ["walk"]);
+
+		rig.scope.set(speed.id().at(0.75)).on(rig.entity);
+		let running: Vec<_> = (0..20).flat_map(|_| rig.step(0.1)).collect();
+		assert!(!running.is_empty());
+		assert!(names(&running, &["walk", "run"]).iter().all(|name| *name == "run"));
+		assert!(running.iter().all(|event| event.weight() == 0.75));
+	}
+
+	#[test]
+	fn a_transition_fires_its_source_for_the_first_half_then_its_destination() {
+		// Each clip fires every tenth of a second, so every step of a tenth fires exactly one event.
+		let ticks = |name| (0..10).map(move |tick| (name, tick as f32 / 10.0 + 0.05)).collect::<Vec<_>>();
+		let clips = vec![
+			("idle.animation", clip_with_events("idle", 1.0, &ticks("idle"))),
+			("walk.animation", clip_with_events("walk", 1.0, &ticks("walk"))),
+		];
+		let builder = AnimationGraph::builder();
+		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		idle.to(walk).anytime(MediaTime::from_seconds_f32(1.0));
+		let mut rig = EventRig::new(pool_of(clips), builder.build(idle).unwrap());
+		rig.step(0.1);
+		rig.step(0.1);
+
+		rig.scope.set(AnimationRequest::from(walk.id())).on(rig.entity);
+		let fired: Vec<_> = (0..15).flat_map(|_| rig.step(0.1)).collect();
+		let sides = names(&fired, &["idle", "walk"]);
+		let switch = sides.iter().position(|name| *name == "walk").expect("the destination fires");
+		assert!(switch > 0, "the source fires first: {sides:?}");
+		assert!(sides[switch..].iter().all(|name| *name == "walk"), "only once: {sides:?}");
+		assert!(fired[..switch].iter().all(|event| event.weight() > 0.5));
+		assert!(fired[switch..].iter().all(|event| event.weight() >= 0.5));
 	}
 
 	fn frame(n: u32) -> Time {

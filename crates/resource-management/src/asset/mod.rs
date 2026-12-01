@@ -391,6 +391,107 @@ pub(crate) fn declare_root_bone(
 	}
 }
 
+/// The model sidecar key that lists the named moments of a file's one clip.
+pub(crate) const EVENTS_KEY: &str = "events";
+
+/// The reference section that specifies the `events` key.
+const EVENTS_DOCS_PATH: &str = "reference/assets#clip-events";
+
+/// Sets [`AnimationModel::events`](crate::resources::geometry::animation::AnimationModel::events) from the model
+/// sidecar's `events` key. `clips` is how many animations the source file holds; the key applies only to a file with one.
+///
+/// glTF and FBX importers call it on every clip they bake, after the clip's duration and frame rate are known.
+pub(crate) fn declare_clip_events(
+	context: &handler::BakeContext<'_>,
+	spec: Option<&BEADType>,
+	clips: usize,
+	animation: &mut crate::resources::geometry::animation::AnimationModel,
+) -> Result<(), handler::LoadErrors> {
+	let Some(value) = spec.and_then(|spec| spec.get(EVENTS_KEY)) else {
+		return Ok(());
+	};
+	animation.events = clip_events(value, clips, animation.duration, animation.frame_rate).map_err(|message| {
+		context.error(format_args!("{message} See {}.", crate::online_docs_url(EVENTS_DOCS_PATH)));
+		handler::LoadErrors::FailedToProcess
+	})?;
+	Ok(())
+}
+
+/// Reads an `events` setting into clip events sorted by time, for a clip of `duration` seconds at `frame_rate`, from a
+/// file holding `clips` animations. Returns the error message for the first invalid entry.
+fn clip_events(
+	value: &Value,
+	clips: usize,
+	duration: f32,
+	frame_rate: Option<f32>,
+) -> Result<Vec<crate::resources::geometry::animation::ClipEvent>, String> {
+	if clips != 1 {
+		return Err(format!(
+			"Clip events are ambiguous. The most likely cause is an `events` setting on a file with {clips} animations. Move each clip into its own file, or remove `events`."
+		));
+	}
+	let Some(entries) = value.as_array() else {
+		return Err(
+			"Invalid clip events. The most likely cause is that `events` is not a list. Set it to a list of `{ name, frame }` or `{ name, seconds }` objects."
+				.to_string(),
+		);
+	};
+	let mut events = entries
+		.iter()
+		.enumerate()
+		.map(|(index, entry)| {
+			let name = entry
+				.get("name")
+				.and_then(Value::as_str)
+				.filter(|name| !name.is_empty())
+				.ok_or_else(|| {
+					format!(
+						"Clip event {index} has no name. The most likely cause is a missing or empty `name`. Give the event a non-empty `name` string."
+					)
+				})?;
+			let time = match (entry.get("frame"), entry.get("seconds")) {
+				(Some(frame), None) => {
+					let frame = frame.as_f64().ok_or_else(|| {
+						format!(
+							"Clip event '{name}' has an invalid frame. The most likely cause is a `frame` that is not a number. Set it to a frame number."
+						)
+					})? as f32;
+					let rate = frame_rate.ok_or_else(|| {
+						format!(
+							"Clip event '{name}' counts frames on a clip without a frame rate. The most likely cause is a glTF clip, which records none. Use `seconds` instead of `frame`."
+						)
+					})?;
+					frame / rate
+				}
+				(None, Some(seconds)) => seconds.as_f64().ok_or_else(|| {
+					format!(
+						"Clip event '{name}' has an invalid time. The most likely cause is a `seconds` that is not a number. Set it to a time in seconds."
+					)
+				})? as f32,
+				_ => {
+					return Err(format!(
+						"Clip event '{name}' needs exactly one time. The most likely cause is an event with both or neither of `frame` and `seconds`. Keep one of them."
+					));
+				}
+			};
+			// Frame times round, so a time a hair past the end still names the last frame.
+			let end = duration + duration * f32::EPSILON * 4.0;
+			if !time.is_finite() || time < 0.0 || time > end {
+				return Err(format!(
+					"Clip event '{name}' at {time} s is outside the clip. The most likely cause is a frame or time past the clip's {duration} s. Set a time from 0 to {duration} s."
+				));
+			}
+			Ok(crate::resources::geometry::animation::ClipEvent {
+				name: name.to_string(),
+				time: time.min(duration),
+			})
+		})
+		.collect::<Result<Vec<_>, String>>()?;
+	// A stable sort keeps events at one time in the order the list gives.
+	events.sort_by(|left, right| left.time.total_cmp(&right.time));
+	Ok(events)
+}
+
 /// Returns the resource ID of the skeleton generated for the container at `base`.
 pub(crate) fn generated_skeleton_id(base: &str) -> String {
 	format!("{base}#{SKELETON_FRAGMENT}")

@@ -459,6 +459,7 @@ fn clip(name: &str, node_count: usize, duration: f32, frame_rate: Option<f32>, t
 		frame_rate,
 		tracks,
 		root_displacement: None,
+		events: Vec::new(),
 	}
 }
 

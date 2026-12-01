@@ -74,6 +74,7 @@ pub(crate) fn clip(duration: f32, hips: impl Fn(f32) -> ([f32; 3], f32), foot: i
 			},
 		],
 		root_displacement: None,
+		events: Vec::new(),
 	}
 }
 

@@ -563,6 +563,32 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn sidecar_events_must_name_a_time_inside_the_clip() {
+		let (animation, _) = bake_animation_only_with_sidecar(Some(br#"{ events: [{ name: 'step', seconds: 0 }] }"#))
+			.await
+			.expect("an event at the clip's start should bake");
+		assert_eq!(animation.events.len(), 1);
+		assert_eq!((animation.events[0].name.as_str(), animation.events[0].time), ("step", 0.0));
+
+		// glTF records no frame rate, so a frame names no moment; the rest are malformed or outside the clip.
+		for sidecar in [
+			&br#"{ events: [{ name: 'step', frame: 1 }] }"#[..],
+			br#"{ events: [{ name: 'step', seconds: 1000 }] }"#,
+			br#"{ events: [{ name: 'step', seconds: -1 }] }"#,
+			br#"{ events: [{ name: '', seconds: 0 }] }"#,
+			br#"{ events: [{ name: 'step' }] }"#,
+			br#"{ events: [{ name: 'step', seconds: 0, frame: 0 }] }"#,
+			br#"{ events: { name: 'step', seconds: 0 } }"#,
+		] {
+			assert!(
+				bake_animation_only_with_sidecar(Some(sidecar)).await.is_none(),
+				"{} should fail to bake",
+				std::str::from_utf8(sidecar).unwrap()
+			);
+		}
+	}
+
+	#[r#async::test]
 	async fn bead_can_make_a_single_clip_glb_with_geometry_default_to_animation() {
 		let asset_storage_backend = AssetTestStorageBackend::new();
 
@@ -1392,7 +1418,7 @@ use utils::Extent;
 
 use super::super::{
 	ANIMATION_FRAGMENT_PREFIX, ContainerRequest, DEFAULT_ANIMATION_FRAGMENT, MATERIAL_FRAGMENT_PREFIX, ResourceId,
-	SKELETON_FRAGMENT, commit_mesh, declare_root_bone, generated_skeleton_id,
+	SKELETON_FRAGMENT, commit_mesh, declare_clip_events, declare_root_bone, generated_skeleton_id,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 	mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
 	store_model,

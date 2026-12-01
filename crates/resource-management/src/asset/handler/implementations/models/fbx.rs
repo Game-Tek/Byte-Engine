@@ -1116,6 +1116,36 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn sidecar_events_bake_into_the_clip_in_seconds_sorted_by_time() {
+		let asset_storage = AssetTestStorageBackend::new();
+		asset_storage.add_file("animation_only.fbx", ANIMATION_ONLY_FBX);
+		asset_storage.add_file(
+			"animation_only.fbx.bead",
+			br#"{ events: [{ name: 'foot.right', frame: 15 }, { name: 'foot.left', frame: 0 }, { name: 'mid', seconds: 0.25 }] }"#,
+		);
+		let mut asset_manager = AssetManager::new(asset_storage, MemoryStorageBackend::new());
+		asset_manager.add_asset_handler(FBXAssetHandler::default());
+
+		asset_manager
+			.bake("animation_only.fbx")
+			.await
+			.expect("a clip with valid events should bake");
+
+		let stored = asset_manager
+			.memory_storage()
+			.get_resource(crate::ResourceId::new("animation_only.fbx"))
+			.unwrap();
+		let animation = crate::from_slice::<AnimationModel>(&stored.resource).unwrap();
+		let rate = animation.frame_rate.expect("FBX clips record a frame rate");
+		let events: Vec<_> = animation
+			.events
+			.iter()
+			.map(|event| (event.name.as_str(), event.time))
+			.collect();
+		assert_eq!(events, [("foot.left", 0.0), ("mid", 0.25), ("foot.right", 15.0 / rate)]);
+	}
+
+	#[r#async::test]
 	async fn bead_can_make_a_single_clip_fbx_with_geometry_default_to_animation() {
 		let asset_storage = AssetTestStorageBackend::new();
 
@@ -1363,7 +1393,7 @@ use utils::Extent;
 
 use super::super::{
 	ANIMATION_FRAGMENT_PREFIX, ContainerRequest, DEFAULT_ANIMATION_FRAGMENT, MATERIAL_FRAGMENT_PREFIX, ResourceId,
-	SKELETON_FRAGMENT, commit_mesh, declare_root_bone, generated_skeleton_id,
+	SKELETON_FRAGMENT, commit_mesh, declare_clip_events, declare_root_bone, generated_skeleton_id,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 	mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
 	store_model,

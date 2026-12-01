@@ -827,6 +827,34 @@ An FBX clip that bakes against another file's skeleton through `skeleton`
 measures that skeleton's root bone, which its own sidecar declares. A skeleton
 without a root bone stores none, and its clips store no displacement.
 
+### Clip events
+
+A model's `events` setting lists named moments of the file's one animation,
+such as the frames where each foot lands. The clip stores them as its
+[events](/docs/reference/animation#events), whichever fragment or default
+selects it.
+
+| Key | Value |
+| --- | --- |
+| `name` | Required. A non-empty string. Names are open: the engine gives none of them a meaning. |
+| `frame` | A frame number, zero or more, counted at the clip's frame rate. |
+| `seconds` | A time in seconds, zero or more. |
+
+Each event has exactly one of `frame` and `seconds`. The clip stores every
+event's time in seconds, sorted by time; events at the same time keep the order
+the list gives. Two events may share a name and a time.
+
+The bake fails when:
+
+| Cause | Example |
+| --- | --- |
+| `events` isn't a list, or an entry isn't an object with a `name` and one time | `events: { name: "step" }` |
+| A time is negative, not finite, or past the clip's duration | `frame: 90` on a 60-frame clip |
+| A `frame` names a clip without a frame rate | A glTF clip, which records none |
+| A clip bakes from a file with more than one animation | A file with a walk and a run |
+
+Baking a mesh or a skeleton ignores `events`.
+
 The importers normalize weights to a fixed four-influence vertex format.
 FBX matrix-linear and rigid skins are supported. Files that require multiple layered skin deformers or dual-quaternion skinning are rejected instead of being approximated silently.
 glTF morph-weight channels aren't part of the skeletal clip representation and a selected clip containing them is rejected explicitly.

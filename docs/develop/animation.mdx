@@ -218,6 +218,10 @@ yaw, so a request sent once keeps its direction in the world.
    dimensions.
 9. The bake's features and the player's query measure the same quantities the
    same way. Change both together, after the reference.
+10. A player finds the clip events it passed from the phases it advanced
+    between, as it advances, into a buffer it owns that holds the step's events.
+    The binding places each clip's events on its phases once, so a step neither
+    allocates nor reads event names.
 
 ## Tests and benchmarks
 
@@ -229,6 +233,7 @@ yaw, so a request sent once keeps its direction in the world.
 | `packed_poses_match_the_resource_curves_they_were_packed_from` | 5 |
 | The playback tests in `animation/graph/runtime/player/tests.rs` | 6, and the playback rules of the reference |
 | `the_search_finds_what_comparing_every_candidate_finds` | 7 |
+| The event tests in `animation/system.rs` | 10, and the Events section of the reference |
 | The tests in `animation/matching/tests.rs` and `animation/graph/runtime/player/matched.rs` | 9, and the Motion databases and Matched states sections of the reference |
 | `characters_*` benchmarks | 3, 4, 6, 8 |
 | `active_pose`, `active_root_motion`, and `inertialized_transition` benchmarks | The cost of one player by skeleton size |

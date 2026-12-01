@@ -34,6 +34,7 @@ impl PlayerPose {
 			look_target: None,
 			frame_delta: MediaTime::ZERO,
 			settling: false,
+			events: StepEvents::default(),
 		})
 	}
 
@@ -72,6 +73,22 @@ impl PlayerPose {
 		)
 	}
 
+	/// Advances `motion` by `delta` and returns how many times it wrapped. With a `scale`, also records the events it
+	/// passed, weighed by it; a transition's lighter side passes `None` and fires nothing.
+	fn play(&mut self, motion: &mut RuntimeMotion, samples: &[ClipBinding], delta: MediaTime, scale: Option<f32>) -> usize {
+		let first = !motion.started;
+		let wraps = motion.advance(samples, delta);
+		if let Some(scale) = scale {
+			motion.fire(samples, wraps, first, scale, &mut self.events);
+		}
+		wraps
+	}
+
+	/// Returns the clip events this frame's advances passed, in playback order.
+	pub(super) fn events(&self) -> &[FiredEvent] {
+		self.events.as_slice()
+	}
+
 	/// Samples the playing motion into the retained visual pose and extracts its root motion.
 	pub(super) fn advance_active(
 		&mut self,
@@ -80,7 +97,7 @@ impl PlayerPose {
 		delta: MediaTime,
 		evaluation: &mut Evaluation<'_, '_>,
 	) -> RootMotionDelta {
-		let wrapped_loops = active.advance(samples, delta);
+		let wrapped_loops = self.play(active, samples, delta, Some(1.0));
 		std::mem::swap(&mut self.active_previous, &mut self.active_current);
 		self.sample(active, active.phase, evaluation, Sampled::Active);
 		let root_motion = self.root_delta(active, samples, wrapped_loops, evaluation.pool, Sampled::Active);
@@ -188,7 +205,7 @@ impl PlayerPose {
 		evaluation: &mut Evaluation<'_, '_>,
 	) -> RootMotionDelta {
 		self.begin_visual_blend(destination, samples, played, blend, evaluation);
-		let wrapped_loops = destination.advance(samples, leftover);
+		let wrapped_loops = self.play(destination, samples, leftover, Some(1.0));
 		std::mem::swap(&mut self.destination_previous, &mut self.destination_current);
 		self.sample(destination, destination.phase, evaluation, Sampled::Destination);
 		let root_motion = self.root_delta(destination, samples, wrapped_loops, evaluation.pool, Sampled::Destination);
@@ -206,8 +223,19 @@ impl PlayerPose {
 	) -> RootMotionDelta {
 		let graph = evaluation.graph;
 		let (source_samples, destination_samples) = (transition.source.samples(graph), transition.destination.samples(graph));
-		let source_wrapped_loops = transition.source.advance(source_samples, delta);
-		let destination_wrapped_loops = transition.destination.advance(destination_samples, delta);
+		// The side that weighs more as the step starts fires its events, weighed by its share of the blend.
+		let progress = if transition.duration == MediaTime::ZERO {
+			1.0
+		} else {
+			(transition.elapsed.as_seconds_f32() / transition.duration.as_seconds_f32()).clamp(0.0, 1.0)
+		};
+		let (source_scale, destination_scale) = if progress < 0.5 {
+			(Some(1.0 - progress), None)
+		} else {
+			(None, Some(progress))
+		};
+		let source_wrapped_loops = self.play(&mut transition.source, source_samples, delta, source_scale);
+		let destination_wrapped_loops = self.play(&mut transition.destination, destination_samples, delta, destination_scale);
 		std::mem::swap(&mut self.active_previous, &mut self.active_current);
 		std::mem::swap(&mut self.destination_previous, &mut self.destination_current);
 		self.sample(&transition.source, transition.source.phase, evaluation, Sampled::Active);
@@ -331,7 +359,7 @@ impl PlayerPose {
 				(start, start)
 			}
 		};
-		let wrapped_loops = destination.advance(samples, leftover);
+		let wrapped_loops = self.play(destination, samples, leftover, Some(1.0));
 		self.sample(destination, destination.phase, evaluation, Sampled::Destination);
 		let pool = evaluation.pool;
 		let PoseScratch {
@@ -399,6 +427,7 @@ impl PlayerPose {
 	/// Keeps the pose shown last frame as the previous one before this frame writes a new pose.
 	pub(super) fn begin_frame(&mut self) {
 		std::mem::swap(&mut self.local_pose, &mut self.local_previous);
+		self.events.clear();
 	}
 
 	/// Shows last frame's pose again when no clip is ready to sample.

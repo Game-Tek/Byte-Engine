@@ -171,6 +171,49 @@ A one-shot built with `when` plays to its end whatever you request next, so a
 jump or a turn needs one request to start and none to protect it. Routes built
 with `anytime` cut short on the next request, which suits starts and stops.
 
+## React to clip events
+
+To play a footstep when a foot lands, or spawn dust, name that moment in the
+clip and listen for it. First, list the clip's events in its sidecar, next to
+the source file. For `walk.fbx`, write `walk.fbx.bead`:
+
+```json5
+{
+	events: [
+		{ name: "foot.left", frame: 4 },
+		{ name: "foot.right", frame: 19 },
+	],
+}
+```
+
+Count frames at the clip's own frame rate, or use `seconds` for glTF clips,
+which record no frame rate. Every graph that plays the clip gets its events.
+
+Then listen on the world's `AnimationEvent` channel and read it right after
+`animation.step`, as you read root motion. Compare each event with an
+`AnimationEventId` built from the same name:
+
+```rust
+const LEFT_FOOT: AnimationEventId = AnimationEventId::named("foot.left");
+const RIGHT_FOOT: AnimationEventId = AnimationEventId::named("foot.right");
+
+let mut events = app.world().channel::<AnimationEvent>().listener();
+
+// In the tick, after `animation.step(time, app.alley_mut())`:
+while let Some(fired) = events.read() {
+	if fired.handle() == character && (fired.event() == LEFT_FOOT || fired.event() == RIGHT_FOOT) {
+		world
+			.create(AudioGraphAsset::new("sfx/footstep.audiograph").channel("sfx"))
+			.with(Transform::from_position(position));
+	}
+}
+```
+
+During a blend, only the clip that plays the most fires, so a walk blended with
+a run doesn't step twice. `weight()` says how much that clip plays, which can
+scale an effect. The full rules are in the
+[animation reference](/docs/reference/animation#events).
+
 ## Turn the head
 
 Give the animator a look chain and send it a target in the entity's object
@@ -198,3 +241,5 @@ let the chain follow the animation again.
 
 - [`animation::graph`](/docs/api/latest/byte_engine/animation/graph)
 - [`animation::RootMotionDelta`](/docs/api/latest/byte_engine/animation/RootMotionDelta)
+- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/AnimationEventId)
+- [`animation::system::AnimationEvent`](/docs/api/latest/byte_engine/animation/system/AnimationEvent)

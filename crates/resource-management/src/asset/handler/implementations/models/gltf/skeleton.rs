@@ -575,6 +575,7 @@ pub(crate) fn import_gltf_animation(
 		tracks,
 		// Measured once the skeleton is stored, through `AnimationModel::measure_root_displacement`.
 		root_displacement: None,
+		events: Vec::new(),
 	})
 }
 

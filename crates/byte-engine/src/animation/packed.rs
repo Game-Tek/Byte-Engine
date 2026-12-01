@@ -47,8 +47,11 @@ pub(crate) struct PackedAnimationData {
 /// The `PackedContents` enum keeps what a packed resource needs beside its arena words, staged and resident alike.
 #[derive(Debug)]
 pub(crate) enum PackedContents {
-	/// A clip, with the skeleton it was authored for.
-	Clip(Skeleton),
+	/// A clip, with the skeleton it was authored for and its events, sorted by phase.
+	Clip {
+		skeleton: Skeleton,
+		events: Box<[super::event::ClipMark]>,
+	},
 	/// A motion database, with its clips and its search settings.
 	Database(Box<DatabaseInfo>),
 }
@@ -62,8 +65,11 @@ impl PackedAnimationData {
 	/// Consumes a loaded clip and combines its tracks, timelines, and values into one allocation.
 	pub(crate) fn from_resource(animation: Animation) -> Self {
 		Self {
+			contents: PackedContents::Clip {
+				events: super::event::pack_marks(&animation.events, animation.duration),
+				skeleton: animation.skeleton.into_resource(),
+			},
 			data: pack_data(animation.duration, animation.frame_rate, animation.tracks),
-			contents: PackedContents::Clip(animation.skeleton.into_resource()),
 		}
 	}
 
@@ -528,6 +534,7 @@ mod tests {
 				frame_rate: None,
 				tracks,
 				root_displacement: None,
+				events: Vec::new(),
 			};
 			let resource = animation(mixed_tracks(own_timelines));
 			let packed = PackedAnimationData::from_resource(animation(mixed_tracks(own_timelines)));
@@ -580,10 +587,11 @@ mod tests {
 				scale: None,
 			}],
 			root_displacement: None,
+			events: Vec::new(),
 		};
 		let packed = PackedAnimationData::from_resource(animation);
 		let clip = PackedAnimation::from_words(&packed.data);
-		let super::PackedContents::Clip(skeleton) = &packed.contents else {
+		let super::PackedContents::Clip { skeleton, .. } = &packed.contents else {
 			unreachable!("a packed animation holds a clip");
 		};
 		let targets = TrackTargets::by_name(clip, skeleton, &target);

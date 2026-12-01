@@ -16,6 +16,8 @@ pub(in super::super::super) struct ClipBinding {
 	pub(super) duration: f32,
 	/// The authored frames per second, which [`ClipTime::Frame`] points count in.
 	pub(super) frame_rate: Option<f32>,
+	/// The clip's events as this state plays it, sorted by phase.
+	pub(super) events: Box<[crate::animation::event::ClipMark]>,
 	/// Where a matched state's clip keeps its ground roots, which place its pose and measure its root motion; `None`
 	/// for the clips of every other state.
 	pub(super) ground: Option<GroundBinding>,

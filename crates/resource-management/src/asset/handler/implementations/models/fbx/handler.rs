@@ -303,6 +303,7 @@ impl AssetHandler for FBXAssetHandler {
 
 				LoadErrors::FailedToProcess
 			})?;
+			declare_clip_events(&context, spec.as_ref(), scene.anim_stacks.len(), &mut animation)?;
 			// A clip that targets another file's skeleton measures that skeleton's root bone.
 			animation.measure_root_displacement().map_err(|error| {
 				context.error(error);

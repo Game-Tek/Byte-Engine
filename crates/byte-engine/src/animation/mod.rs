@@ -8,6 +8,8 @@
 //! message.
 
 pub mod blend;
+/// Named moments of clips that the animation system fires as playback passes them.
+pub mod event;
 pub mod flipbook;
 pub mod graph;
 pub mod inertialization;
@@ -19,6 +21,7 @@ pub mod packed;
 pub mod skeletal;
 pub mod system;
 
+pub use event::AnimationEventId;
 /// The root bone's travel, which the graph player reports each frame and clips store over their whole length.
 pub use resource_management::resources::geometry::animation::RootMotionDelta;
 pub use skeletal::{sample_local_pose, write_global_pose};

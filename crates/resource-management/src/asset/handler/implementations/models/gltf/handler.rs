@@ -317,6 +317,7 @@ impl AssetHandler for GLTFAssetHandler {
 				log::error!("Failed to import glTF animation '{}': {error}", url.as_ref());
 				LoadErrors::FailedToProcess
 			})?;
+		declare_clip_events(&context, spec.as_ref(), gltf.animations().len(), &mut animation)?;
 		animation.measure_root_displacement().map_err(|error| {
 			context.error(error);
 			LoadErrors::FailedToProcess

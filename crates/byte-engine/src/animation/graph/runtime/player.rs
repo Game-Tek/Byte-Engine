@@ -18,6 +18,8 @@ use look::LookChain;
 pub use look::{LookChainSettings, LookTarget};
 use matched::{HeldMotion, MatchedPlay, Prediction, QueryPoses};
 
+use crate::animation::event::{FiredEvent, StepEvents, crossed_marks};
+
 /// The `RuntimeMotion` struct plays one graph state, keeping a blend's clips in step through one shared phase.
 ///
 /// A clip state is a motion with one sample. A blend state weighs its samples by the requested blend position, and
@@ -38,6 +40,9 @@ struct RuntimeMotion {
 	/// Seconds played since the motion started, or since its matched state's latest search, which the next search
 	/// waits for. A blend into a matched state counts.
 	since_search: f32,
+	/// Whether the motion has advanced since it started, which decides whether an advance fires the events at the
+	/// phase it starts from.
+	started: bool,
 }
 
 impl RuntimeMotion {
@@ -51,6 +56,7 @@ impl RuntimeMotion {
 			phase: 0.0,
 			previous_phase: 0.0,
 			since_search: 0.0,
+			started: false,
 		}
 	}
 
@@ -153,8 +159,32 @@ impl RuntimeMotion {
 		(delta >= remaining).then(|| MediaTime::from_seconds_f64((delta - remaining).max(0.0)))
 	}
 
+	/// Records in `events`, weighed by `scale`, the events of the clip that weighs the most that the latest advance
+	/// passed. `wraps` is what that advance returned and `first` whether it was the motion's first.
+	fn fire(&self, samples: &[ClipBinding], wraps: usize, first: bool, scale: f32, events: &mut StepEvents) {
+		// The first clip among equals wins, as for route points.
+		let Some((clip, weight)) = self
+			.weights
+			.iter()
+			.reduce(|best, sample| if sample.1 > best.1 { sample } else { best })
+		else {
+			return;
+		};
+		// A matched state starts at a frame a search found, which fires nothing.
+		let inclusive = first && !is_matched(samples);
+		let marks = &samples[clip].events;
+		crossed_marks(marks, self.previous_phase, self.phase, wraps, inclusive, |mark| {
+			events.push(FiredEvent {
+				event: mark.event,
+				state: self.state,
+				weight: weight * scale,
+			});
+		});
+	}
+
 	/// Moves playback forward by `delta` and returns how many times a looping motion wrapped.
 	fn advance(&mut self, samples: &[ClipBinding], delta: MediaTime) -> usize {
+		self.started = true;
 		self.previous_phase = self.phase;
 		self.since_search += delta.as_seconds_f32();
 		let duration = self.duration(samples);
@@ -214,13 +244,14 @@ fn warn_past_clip_end(sample: &ClipBinding, seconds: f32) {
 /// A matched state binds its database's clips, in the database's order, each with where its ground roots are, and its
 /// database's nodes.
 pub(super) fn bind_clips(motion: &StateMotion, pool: &AnimationPool, target: &Skeleton) -> StateBinding {
-	let bind = |resource_id: &Arc<str>, ground: Option<GroundBinding>| {
+	let bind = |resource_id: &Arc<str>, looping: bool, ground: Option<GroundBinding>| {
 		let resident = pool.resident(resource_id).expect("a started motion's clips must be resident");
 		ClipBinding {
 			resource_id: Arc::clone(resource_id),
 			targets: TrackTargets::by_name(resident.packed, resident.skeleton, target),
 			duration: resident.packed.duration(),
 			frame_rate: resident.packed.frame_rate(),
+			events: crate::animation::event::playback_marks(resident.events, looping),
 			ground,
 		}
 	};
@@ -236,7 +267,7 @@ pub(super) fn bind_clips(motion: &StateMotion, pool: &AnimationPool, target: &Sk
 				database: Arc::clone(database.shared_resource_id()),
 				clip,
 			};
-			bind(&entry.id, Some(ground))
+			bind(&entry.id, entry.looping.is_some(), Some(ground))
 		});
 		return StateBinding {
 			clips: clips.collect(),
@@ -248,7 +279,7 @@ pub(super) fn bind_clips(motion: &StateMotion, pool: &AnimationPool, target: &Sk
 		clips: motion
 			.clips()
 			.iter()
-			.map(|clip| bind(clip.shared_resource_id(), None))
+			.map(|clip| bind(clip.shared_resource_id(), motion.playback() == AnimationPlayback::Loop, None))
 			.collect(),
 		nodes: None,
 		placement: None,
@@ -781,6 +812,11 @@ impl AnimationGraphPlayer {
 		Ok(())
 	}
 
+	/// Returns the clip events the latest advance fired, in playback order; none while the initial clip loads.
+	pub(crate) fn events(&self) -> &[FiredEvent] {
+		self.ready().map_or(&[], |ready| ready.pose.events())
+	}
+
 	/// Returns the latest advance's pose, or [`None`] while the initial clip loads asynchronously.
 	///
 	/// Keep the renderable's existing pose until a pose arrives.
@@ -988,6 +1024,8 @@ struct PlayerPose {
 	/// Whether the inertializer carries a matched state's switch to a found frame, which the playing motion settles
 	/// into while it plays on its own.
 	settling: bool,
+	/// The clip events the frame's advances passed.
+	events: StepEvents,
 }
 
 impl ReadyAnimationGraphPlayer {

@@ -1392,6 +1392,7 @@ fn look_player(graph: &AnimationGraph, settings: LookChainSettings<'static>) -> 
 		frame_rate: None,
 		tracks: Vec::new(),
 		root_displacement: None,
+		events: Vec::new(),
 	};
 	let mut pool = AnimationPool::detached(idle.estimated_resident_bytes());
 	pool.admit("idle.animation".into(), PackedAnimationData::from_resource(idle));
@@ -1519,6 +1520,7 @@ fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3]
 			scale: None,
 		}],
 		root_displacement: None,
+		events: Vec::new(),
 	};
 	pool.admit("turn.animation".into(), PackedAnimationData::from_resource(turn_clip));
 	(graph, [idle.id(), turned.id(), turn.id()], player, pool)
@@ -1726,6 +1728,7 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 			scale: None,
 		}],
 		root_displacement: None,
+		events: Vec::new(),
 	};
 	let idle_animation = Animation {
 		name: Some("idle".into()),
@@ -1734,6 +1737,7 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 		frame_rate: None,
 		tracks: Vec::new(),
 		root_displacement: None,
+		events: Vec::new(),
 	};
 	let byte_budget = idle_animation.estimated_resident_bytes() + animation.estimated_resident_bytes();
 	let mut pool = AnimationPool::detached(byte_budget);

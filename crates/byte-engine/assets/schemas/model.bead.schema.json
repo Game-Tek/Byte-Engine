@@ -18,6 +18,21 @@
       "type": "string",
       "description": "The name of the one skeleton node whose travel moves the owning object. The skeleton stores it, and clips store its displacement from start to end."
     },
+    "events": {
+      "type": "array",
+      "description": "Named moments of the file's one clip, such as the frames where each foot lands. The animation system fires them as playback passes them.",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "description": "The event's name. The engine gives names no meaning." },
+          "frame": { "type": "number", "minimum": 0, "description": "The frame the event is at, counted at the clip's frame rate." },
+          "seconds": { "type": "number", "minimum": 0, "description": "The time the event is at, in seconds from the clip's start." }
+        },
+        "oneOf": [{ "required": ["frame"] }, { "required": ["seconds"] }]
+      }
+    },
     "lods": {
       "type": "object",
       "description": "Detail level generation for the model's meshes. Skinned primitives always keep full detail only.",

@@ -33,6 +33,7 @@ A clip holds:
 | `frame_rate` | Optional. Frames per second when the source format records one; glTF records none. Finite and positive when present. |
 | `tracks` | One track per animated node, in strictly ascending node order. A track has at least one of a translation curve, a rotation curve, and a scale curve. |
 | `root_displacement` | Present exactly when the skeleton has a root bone: the [root displacement](#root-displacement). Finite. |
+| `events` | Named moments of the clip, each a name and a time in `[0, duration]` seconds, sorted by time. Authored with the [`events` setting](/docs/reference/assets#clip-events). Empty by default. |
 
 A curve is one of three kinds: step, linear, or cubic spline with in and out
 tangents. A rotation curve's tangents are quaternion derivatives. Every curve
@@ -451,7 +452,34 @@ request, through the routes of its graph.
 | Initial clip not resident | The animator posts nothing. |
 | Other clip not resident | The animator holds and posts its previous pose, with an identity root motion delta. |
 
-### Stepping
+### Events
+
+An animator fires a clip's [events](#skeletons-and-clips) as its playback
+passes them, and posts each in an [event update](#updates). Firing never changes
+the pose, the root motion, or the routes.
+
+An event update identifies an event by the 64-bit FNV-1a hash of its name's
+UTF-8 bytes, so code that hashes the same name gets the same identifier.
+
+An event at time `t` sits at phase `t / duration` of its clip; on a looping clip,
+an event at the clip's duration sits at phase 0. A clip of zero duration fires
+nothing.
+
+| Rule | Behavior |
+| --- | --- |
+| Crossing | An advance from phase `a` to phase `b` fires the events whose phase is after `a` and at or before `b`, in time order. |
+| Start | A motion's first advance also fires the events at the phase it starts from: its start, or the frame a route enters it at. |
+| Wraps | A looping motion that wraps fires each event once per crossing, so an advance across several cycles fires each event once for each cycle it crosses, in playback order. |
+| End | A clip played once fires the events at its end when it reaches its end, and nothing after. |
+| Blends | Only the clip that weighs the most fires; between clips of equal weight, the first in the state's order wins. This is the rule [wait points](#routes) follow. |
+| Transitions | Of the two motions a transition advances, only the one that weighs more fires: the source until half the transition's duration has elapsed, the destination from then on. |
+| Hand-over | The motion that hands over fires up to the hand-over, and the next state fires for the rest of the step, so one step can post events of both. |
+| Matched states | The playing clip fires as it plays. Switching to a frame a search found fires nothing, neither the events skipped nor those at the found frame. |
+| Held | An animator that holds its pose while a clip loads fires nothing. |
+| Weight | Each event carries the weight of the clip that fired it, from 0 to 1, times its side's weight during a transition. |
+
+An animator fires at most 8 events per step. When an advance passes more, it
+fires the first 8 in playback order and reports the overflow once.
 
 The system steps once per frame, with the frame's delta. A step adopts new
 animators and removes deleted ones; applies the latest requests and look
@@ -472,12 +500,15 @@ animator is evaluated, the pool requests the listed clips.
 
 ### Updates
 
-Every step posts two updates for every animator whose initial clip is resident.
+Every step posts a pose update and a root motion update for every animator
+whose initial clip is resident, and an event update for each event it
+[fired](#events).
 
 | Update | Route | Carries |
 | --- | --- | --- |
 | Pose update | The world's pose route, in headed builds only. | The global transform of every canonical skeleton node, in node order, after the look chain: an affine matrix of three rows and four columns, scale applied first, then rotation, then translation. |
 | Root motion update | The world's root motion route. | The step's root motion delta, in the entity's object space, and the state playing after the step. An animator without root motion settings carries the identity delta. |
+| Event update | The world's animation event route. | The event's name identifier, the state whose clip fired it, and its [weight](#events). An animator's event updates follow its root motion update, in the order it fired them. |
 
 The system never moves an entity: applying root motion to a transform is up to
 the code that owns the entity.
@@ -718,6 +749,7 @@ the [asset formats reference](/docs/reference/assets#flipbooks).
 | --- | --- |
 | Clip loads in flight, pool events kept, clips waiting for room | 64 each |
 | Clips sampled per step per motion | 3 |
+| Events fired per step per animator | 8 |
 | Searches per step per animator | 1 |
 | Motion database feature dimensions | 64 |
 | Remembered blend positions | One per space per animator |
@@ -735,5 +767,6 @@ the [asset formats reference](/docs/reference/assets#flipbooks).
 - [`animation::blend`](/docs/api/latest/byte_engine/animation/blend)
 - [`animation::inertialization`](/docs/api/latest/byte_engine/animation/inertialization)
 - [`animation::RootMotionDelta`](/docs/api/latest/byte_engine/animation/RootMotionDelta)
+- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/AnimationEventId)
 - [`animation::graph`](/docs/api/latest/byte_engine/animation/graph)
 - [`animation::packed`](/docs/api/latest/byte_engine/animation/packed)

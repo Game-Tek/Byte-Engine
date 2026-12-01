@@ -165,6 +165,7 @@ pub(crate) fn import_fbx_animation(
 		tracks,
 		// Measured once the skeleton is resolved, through `AnimationModel::measure_root_displacement`.
 		root_displacement: None,
+		events: Vec::new(),
 	})
 }
 

@@ -624,7 +624,8 @@ resolve_blended_sun_shadow: fn (
 		view_depth,
 		world_space_position_derivative_x,
 		world_space_position_derivative_y,
-		normal_offset
+		normal_offset,
+		0.0
 	);
 }
 "#;

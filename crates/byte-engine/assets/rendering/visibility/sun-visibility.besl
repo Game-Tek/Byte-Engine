@@ -251,7 +251,8 @@ resolve_sun_shadow: fn (
 	edge0: vec3f,
 	edge1: vec3f,
 	normal: vec3f,
-	view_normal: vec3f
+	view_normal: vec3f,
+	dither: f32
 ) -> f32 {
 	let normal_offset: vec3f = directional_shadow_normal_offset(normal, dot(view_normal, vec3f(
 		sun_visibility.sun_visibility_parameters.suns[sun].x, sun_visibility.sun_visibility_parameters.suns[sun].y, sun_visibility.sun_visibility_parameters.suns[sun].z
@@ -287,7 +288,8 @@ resolve_sun_shadow: fn (
 		abs(view_position.z),
 		edge0,
 		edge1,
-		normal_offset
+		normal_offset,
+		dither
 	);
 }
 
@@ -299,17 +301,16 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 		input.thread_idx % CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH,
 		input.thread_idx / CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH
 	);
-	// The 64 lanes load the 100 tile pixels in two rounds.
-	let workgroup_origin: vec2u = pixel - local;
-	let second_tile_index: u32 = input.thread_idx + CONTACT_SHADOW_FILTER_WORKGROUP_SIZE;
-	load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, input.thread_idx);
-	if (second_tile_index < CONTACT_SHADOW_FILTER_TILE_SIZE) {
-		load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, second_tile_index);
-	}
-	// The bake removes this block, and with it the trace binding, when the project leaves contact shadows out.
+	// The 64 lanes load the 100 tile pixels in two rounds when contact shadows are enabled; the bake removes this
+	// block, and with it the trace binding and shared depth tile, when the project leaves contact shadows out.
+	let center_index: u32 = (local.y + 1) * CONTACT_SHADOW_FILTER_TILE_WIDTH + local.x + 1;
 	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
+		let workgroup_origin: vec2u = pixel - local;
+		let second_tile_index: u32 = input.thread_idx + CONTACT_SHADOW_FILTER_WORKGROUP_SIZE;
+		load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, input.thread_idx);
 		shared_trace[input.thread_idx] = fetch(sun_visibility.contact_shadow_trace, contact_tile_pixel(workgroup_origin, extent, input.thread_idx));
 		if (second_tile_index < CONTACT_SHADOW_FILTER_TILE_SIZE) {
+			load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, second_tile_index);
 			shared_trace[second_tile_index] = fetch(sun_visibility.contact_shadow_trace, contact_tile_pixel(workgroup_origin, extent, second_tile_index));
 		}
 	}
@@ -324,12 +325,21 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	workgroup_barrier();
 
 	guard_image_bounds(sun_visibility.sun_visibility_output, pixel);
-	let device_depth: f32 = fetch(sun_visibility.visibility_depth, pixel).x;
-	if (device_depth == 0.0) {
+	// Reuse the workgroup tile's 1/z when contact shadows loaded it, avoiding a redundant full-resolution depth fetch.
+	let center_inverse_z: f32 = 0.0;
+	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
+		center_inverse_z = shared_inverse_depth[center_index];
+	} else {
+		let device_depth: f32 = fetch(sun_visibility.visibility_depth, pixel).x;
+		if (device_depth != 0.0) {
+			center_inverse_z = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset)
+				/ sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
+		}
+	}
+	if (center_inverse_z == 0.0) {
 		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
 		return;
 	}
-	let center_inverse_z: f32 = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset) / sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
 	// The receiver the shadow map sees: the pixel's view-space position from its depth, on the plane of the triangle the
 	// visibility buffer holds for the pixel. The plane comes from the triangle itself, not from neighboring depths,
 	// so it does not jump where the pixel's neighbors lie on other triangles, at creases and silhouettes. The shadow
@@ -364,11 +374,13 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	// shadows one sun. The receiver's position, edges, and normal then die inside that one resolve, where its filter
 	// needs their registers. Behind a loop they stay live for the next sun, and the compiler spills them to the stack
 	// on every pixel. A project that shadows more suns compiles the resolve twice and pays that spill.
+	// Interleaved gradient noise per pixel rotates the soft penumbra disk and dithers cascade transitions.
+	let dither: f32 = fract(52.9829189 * fract(0.06711056 * pixel_f.x + 0.00583715 * pixel_f.y));
 	let suns: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	suns.x = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, 0, world_position, view_position, edge0, edge1, normal, view_normal);
+	suns.x = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, 0, world_position, view_position, edge0, edge1, normal, view_normal, dither);
 	if (sun_visibility.sun_visibility_parameters.later_suns != 0) {
 		for (let sun: u32 = 1; sun < sun_count; sun = sun + 1) {
-			suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal);
+			suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal, dither);
 		}
 	}
 	// A pixel every shadow map fully shadows needs no contact shadow.
@@ -391,7 +403,6 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 		// The mean of the trace over the 3x3 pixels around the pixel that lie on its surface. Each 3x3 block of the
 		// trace's noise covers its range evenly, so the mean turns the dithered march into a smooth ramp, and a pixel on
 		// another surface, such as a foot in front of the floor, does not count, so shadows keep to their surface.
-		let center_index: u32 = (local.y + 1) * CONTACT_SHADOW_FILTER_TILE_WIDTH + local.x + 1;
 		let lit: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 		let total_weight: f32 = 0.0;
 		for (let tap_row: u32 = 0; tap_row < 3; tap_row = tap_row + 1) {

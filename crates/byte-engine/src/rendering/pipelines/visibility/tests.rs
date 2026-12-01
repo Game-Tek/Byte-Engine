@@ -64,10 +64,6 @@ const TASK_WORKGROUP_SIZE: u32 = 32;
 const MESH_THREADS: u32 = 128;
 const GTAO_WORKGROUP_WIDTH: u32 = 16;
 const GTAO_WORKGROUP_SIZE: usize = 128;
-/// The 8x4 workgroup of the GTAO and directional-shadow depth pyramids.
-const PYRAMID_WORKGROUP_WIDTH: u32 = 8;
-const PYRAMID_WORKGROUP_HEIGHT: u32 = 4;
-const PYRAMID_WORKGROUP_SIZE: usize = 32;
 /// The linear depth pyramid pass's workgroup.
 const DEPTH_PYRAMID_WORKGROUP_WIDTH: u32 = 16;
 const DEPTH_PYRAMID_WORKGROUP_HEIGHT: u32 = 16;

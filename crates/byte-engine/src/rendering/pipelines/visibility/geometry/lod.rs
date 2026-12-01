@@ -231,30 +231,24 @@ pub(crate) struct LodSettings {
 	/// Draws this level for every instance instead of selecting by distance. Primitives with fewer levels draw their
 	/// coarsest one, and primitives that take over from others aren't drawn.
 	pub(crate) force: Option<u32>,
-	/// The radius, as a fraction of the viewport's shorter side, under which an instance's bounding sphere makes it a
-	/// small instance. Zero makes none small.
+	/// The radius, as a fraction of the viewport's shorter side, at which an instance's allowed error doubles,
+	/// scaling smoothly as `1 + small_radius / screen_radius` across all sizes. Zero disables small-instance scaling.
 	pub(crate) small_radius: f32,
-	/// Multiplies the error a small instance may show, on top of `bias`. Never below one, so an instance never gets
-	/// finer as it shrinks on screen.
-	pub(crate) small_bias: f32,
 	/// Counts the meshlets the task stage keeps for each view and logs them, to measure what a view draws. Counting
 	/// slows the task stage, so leave it off while timing a frame.
 	pub(crate) count_meshlets: bool,
 }
 
 impl Default for LodSettings {
-	/// 0.1 % of the viewport's shorter side for allowed error, and twice that for instances whose bounding sphere
-	/// radius is under 0.6 % of the viewport's shorter side. Measuring relative to the viewport keeps detail levels
-	/// consistent across display resolutions. Scenes scatter grass and shrubs by the tens of thousands, and each
-	/// covers a tiny fraction of the screen from most of the scene: on the slate quarry they were most of the
-	/// camera's meshlets, and twice the error for them cut the early visibility pass by 22 % to 42 % while changing
-	/// under 1 % of the pixels.
+	/// 0.1 % of the viewport's shorter side for allowed error, multiplied smoothly by `1 + small_radius / screen_radius`
+	/// with `small_radius = 1.5 %` of the viewport's shorter side. Measuring relative to the viewport keeps detail
+	/// levels consistent across display resolutions while pushing tiny distant scatter geometry smoothly toward
+	/// simplified levels with no discontinuity.
 	fn default() -> Self {
 		Self {
 			bias: 1.0,
 			force: None,
-			small_radius: 6e-3,
-			small_bias: 2.0,
+			small_radius: 0.015,
 			count_meshlets: false,
 		}
 	}
@@ -312,18 +306,6 @@ impl LodSettings {
 			},
 		},
 		Setting {
-			name: "small-bias",
-			accepts: Accepts::Number { min: 1.0 },
-			value: |settings| Read::Number(f64::from(settings.small_bias)),
-			apply: |settings, read| {
-				let small_bias = read.number();
-				Ok(Self {
-					small_bias: small_bias as f32,
-					..settings
-				})
-			},
-		},
-		Setting {
 			name: "count-meshlets",
 			accepts: Accepts::Bool,
 			value: |settings| Read::Bool(settings.count_meshlets),
@@ -349,11 +331,9 @@ pub(crate) struct LodView {
 	error_per_distance: f32,
 	/// World-space error allowed at any distance. Zero for a perspective view.
 	constant_error: f32,
-	/// The world-space error, per unit of an instance's world-space radius, past which the instance is small: its
-	/// radius then covers fewer pixels than the small radius. Infinite when no instance is small.
-	small_error_per_reach: f32,
-	/// Multiplies the error a small instance is allowed. At least one.
-	small_bias: f32,
+	/// Inverse of the world-space error, per unit of an instance's world-space radius, at which the smooth
+	/// small-instance factor `1 + error * inv_small_error_per_reach / reach` doubles. Zero when disabled.
+	inv_small_error_per_reach: f32,
 	force: Option<u32>,
 }
 
@@ -372,14 +352,12 @@ impl LodView {
 			eye: view.eye(),
 			error_per_distance: if perspective { error } else { 0.0 },
 			constant_error: if perspective { 0.0 } else { error },
-			// The radius spans fewer than `small_radius` of the viewport's shorter side once the allowed error passes
-			// `LOD_SCREEN_ERROR * bias / small_radius` of it. A bias of zero allows no error, and nothing is small.
-			small_error_per_reach: if settings.small_radius > 0.0 && settings.bias > 0.0 {
-				LOD_SCREEN_ERROR * settings.bias / settings.small_radius
+			// Smoothly scales allowed error by `1 + small_radius / screen_radius = 1 + error * (small_radius / (LOD_SCREEN_ERROR * bias)) / reach`.
+			inv_small_error_per_reach: if settings.small_radius > 0.0 && settings.bias > 0.0 {
+				settings.small_radius / (LOD_SCREEN_ERROR * settings.bias)
 			} else {
-				f32::INFINITY
+				0.0
 			},
-			small_bias: settings.small_bias.max(1.0),
 			// A camera that draws one level overrides the runtime setting.
 			force: sink.detail_level().or(settings.force),
 		}
@@ -409,8 +387,7 @@ impl LodView {
 			eye: Vec3f::new(0.0, 0.0, 0.0),
 			error_per_distance,
 			constant_error: 0.0,
-			small_error_per_reach: f32::INFINITY,
-			small_bias: 1.0,
+			inv_small_error_per_reach: 0.0,
 			force: None,
 		}
 	}
@@ -422,9 +399,8 @@ impl LodView {
 	pub(crate) fn scales_alike(&self, other: &Self) -> bool {
 		(self.error_per_distance > 0.0) == (other.error_per_distance > 0.0)
 			&& self.constant_error == other.constant_error
-			// A pick's range is worked out with these, so it means nothing under others.
-			&& self.small_error_per_reach == other.small_error_per_reach
-			&& self.small_bias == other.small_bias
+			// A pick's range is worked out with this, so it means nothing under another.
+			&& self.inv_small_error_per_reach == other.inv_small_error_per_reach
 			&& self.force == other.force
 	}
 
@@ -522,32 +498,29 @@ impl LodView {
 		self.allowed_world_error(self.error_per_distance * distance + self.constant_error, radius) / scale
 	}
 
-	/// Returns the world-space error allowed for an instance of world-space radius `reach` where a level may show
-	/// `error` at the default allowance: `error` itself, or the small instance bias times it once the instance is
-	/// small. It never falls as `error` grows, and jumps where the instance becomes small.
-	fn allowed_world_error(&self, error: f32, reach: f32) -> f32 {
-		// Written so that a NaN, as a zero radius gives when nothing is small, counts as not small.
-		if error > reach * self.small_error_per_reach {
-			error * self.small_bias
+	/// Returns the smooth inverse-size weight `k = inv_small_error_per_reach / reach` for an instance of world-space
+	/// radius `reach`, or `0.0` when small-instance scaling is disabled or `reach` is non-positive.
+	fn small_weight(&self, reach: f32) -> f32 {
+		if self.inv_small_error_per_reach > 0.0 && reach > 0.0 {
+			self.inv_small_error_per_reach / reach
 		} else {
-			error
+			0.0
 		}
 	}
 
-	/// Returns the smallest default allowance at which [`Self::allowed_world_error`] reaches `allowed` for an instance
-	/// of world-space radius `reach`. [`Self::held`] turns the errors a pick holds between into the allowances, and
-	/// so the distances, it holds between.
+	/// Returns the world-space error allowed for an instance of world-space radius `reach` where a level may show
+	/// `error` at the default allowance: `error * (1 + small_radius / screen_radius) = error * (1 + k * error)`.
+	/// Smooth ($C^\infty$) across all sizes with no threshold jump or slope kink.
+	fn allowed_world_error(&self, error: f32, reach: f32) -> f32 {
+		let k = self.small_weight(reach);
+		error * (1.0 + k * error)
+	}
+
+	/// Returns the exact default allowance `error` at which [`Self::allowed_world_error`] reaches `allowed` for an
+	/// instance of world-space radius `reach`: the rationalized quadratic root `2 * allowed / (1 + sqrt(1 + 4 * k * allowed))`.
 	fn error_reaching(&self, allowed: f32, reach: f32) -> f32 {
-		let small_from = reach * self.small_error_per_reach;
-		if !(allowed > small_from) {
-			// Reached before the instance is small.
-			allowed
-		} else if allowed <= small_from * self.small_bias {
-			// Reached by the jump where the instance becomes small.
-			small_from
-		} else {
-			allowed / self.small_bias
-		}
+		let k = self.small_weight(reach);
+		(2.0 * allowed) / (1.0 + (1.0 + 4.0 * k * allowed).sqrt())
 	}
 }
 
@@ -661,7 +634,6 @@ mod tests {
 		bias: 1.0,
 		force: None,
 		small_radius: 0.0,
-		small_bias: 1.0,
 		count_meshlets: false,
 	};
 
@@ -686,7 +658,7 @@ mod tests {
 
 	#[test]
 	fn instances_draw_the_coarsest_level_whose_error_stays_within_a_pixel() {
-		let (lods, view) = (three_levels(), perspective(LodSettings::default()));
+		let (lods, view) = (three_levels(), perspective(NO_SMALL_INSTANCES));
 		let meshlets = |model| {
 			lods.drawn(view.select(&lods, WorldSphere::new(&model, SPHERE)).unwrap())
 				.unwrap()
@@ -788,22 +760,19 @@ mod tests {
 				.unwrap()
 				.meshlet_count
 		};
-		// A unit sphere 250 units away spans 0.2 % of the viewport in radius. The default allowance is 0.5 units
-		// there, short of the coarsest level's error of one unit, which twice the error allows.
+		// A unit sphere 250 units away spans 0.2 % of the viewport in radius (10x below the default 2 % small radius).
+		// Its default allowance is 0.5 without small-instance scaling, and 5.0 with continuous area scaling.
 		assert_eq!(meshlets(NO_SMALL_INSTANCES, 251.0), 4);
 		assert_eq!(meshlets(LodSettings::default(), 251.0), 2);
-		// At 70 units it spans ~0.7 % of the viewport in radius, which is not small.
-		assert_eq!(meshlets(NO_SMALL_INSTANCES, 71.0), 4);
-		assert_eq!(meshlets(LodSettings::default(), 71.0), 4);
-		// A wider small radius takes it in, but its allowance of 0.28 units still falls short of the coarsest level.
+		// At 20 units it spans 2.5 % of the viewport in radius, above the default 2 % threshold.
+		assert_eq!(meshlets(NO_SMALL_INSTANCES, 21.0), 8);
+		assert_eq!(meshlets(LodSettings::default(), 21.0), 8);
+		// A wider small radius takes it in continuously, lifting its allowance past the middle level's 0.1 error.
 		let wide = LodSettings {
-			small_radius: 0.01,
+			small_radius: 0.08,
 			..LodSettings::default()
 		};
-		assert_eq!(meshlets(wide, 71.0), 4);
-		// A stronger bias for small instances reaches it.
-		let strong = LodSettings { small_bias: 8.0, ..wide };
-		assert_eq!(meshlets(strong, 71.0), 2);
+		assert_eq!(meshlets(wide, 21.0), 4);
 	}
 
 	#[test]
@@ -1022,19 +991,6 @@ mod tests {
 				"",
 				"small-radius",
 				&ConfigurationValue::Float(-1.0)
-			)
-			.is_err()
-		);
-		let (small, effective) = apply_setting(settings, LodSettings::SETTINGS, "", "small-bias", &text("3")).unwrap();
-		assert_eq!((small.small_bias, effective), (3.0, ConfigurationValue::Float(3.0)));
-		// A small instance never gets finer than a large one.
-		assert!(
-			apply_setting(
-				settings,
-				LodSettings::SETTINGS,
-				"",
-				"small-bias",
-				&ConfigurationValue::Float(0.5)
 			)
 			.is_err()
 		);

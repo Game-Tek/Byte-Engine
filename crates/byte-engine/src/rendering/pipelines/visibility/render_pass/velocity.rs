@@ -41,7 +41,12 @@ pub(crate) fn create_velocity_targets(
 	let uses = ghi::Uses::Storage | ghi::Uses::Image;
 	let reactive = render_pass_builder
 		.create_render_target(ghi::resources::image::Builder::new(ghi::Formats::R8UNORM, uses).name(REACTIVE_TARGET));
-	// Temporal passes read the previous frame's opaque depth from its alpha.
+	// RGBA16F is required—all four channels are actively read, and keeping them packed avoids a second texture fetch:
+	// - rg: screen-space motion in render pixels (TAA reprojection, motion blur, vendor temporal upscalers).
+	// - b: previous-frame linear view depth of the current opaque surface (TAA disocclusion check).
+	// - a: current-frame opaque linear view depth (TAA 3x3 closest-depth dilation, motion blur soft depth weighting,
+	//   and—via the 1-frame history—TAA's previous-frame opaque depth lookup, since the transparent pass overwrites
+	//   `Depth` later).
 	let velocity = render_pass_builder.create_history_target(
 		ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, uses).name(VELOCITY_TARGET),
 		1,

@@ -36,6 +36,14 @@ barycentrics: fn (point: vec3f, p0: vec3f, p1: vec3f, p2: vec3f) -> vec3f {
 	return vec3f(1.0 - b1 - b2, b1, b2);
 }
 
+// Returns whether two affine 4x3 model matrices are identical (static instance).
+models_equal: fn (a: mat4x3f, b: mat4x3f) -> bool {
+	return a[0].x == b[0].x && a[0].y == b[0].y && a[0].z == b[0].z
+		&& a[1].x == b[1].x && a[1].y == b[1].y && a[1].z == b[1].z
+		&& a[2].x == b[2].x && a[2].y == b[2].y && a[2].z == b[2].z
+		&& a[3].x == b[3].x && a[3].y == b[3].y && a[3].z == b[3].z;
+}
+
 main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent_u: vec2u = image_size(velocity.velocity_output);
@@ -63,7 +71,28 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let point: vec3f = vec3f(world_h.x, world_h.y, world_h.z) / world_h.w;
 
 	let mesh: Mesh = scene.meshes[instance_index];
-	// The low eight bits name the triangle within its meshlet, and the rest the meshlet.
+	let is_deformed: bool = (mesh.level & MESH_FLAG_DEFORMED) != 0;
+	let previous_model: mat4x3f = mesh.model;
+	let model_moved: bool = false;
+	if (velocity.parameters.previous_models_valid != 0) {
+		let stored: mat4x3f = velocity.previous_models[instance_index];
+		if (dot(stored[0], stored[0]) != 0.0 && !models_equal(mesh.model, stored)) {
+			previous_model = stored;
+			model_moved = true;
+		}
+	}
+
+	// Static mesh fast path (~99.9% of scene pixels): reproject `point` directly from the depth buffer without
+	// chasing primitive_index -> meshlets -> mesh_levels -> primitive_indices -> vertex_indices -> vertex_positions.
+	if (!is_deformed && !model_moved) {
+		let current_clip: vec4f = velocity.parameters.current_view_projection * vec4f(point.x, point.y, point.z, 1.0);
+		let previous_clip: vec4f = velocity.parameters.previous_view_projection * vec4f(point.x, point.y, point.z, 1.0);
+		let motion: vec2f = clip_to_pixel(current_clip, extent) - clip_to_pixel(previous_clip, extent);
+		write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, previous_clip.w, current_clip.w));
+		return;
+	}
+
+	// Dynamic (moving rigid or skinned) mesh path: reconstruct triangle barycentrics to track vertex motion.
 	let triangle_meshlet_indices: u32 = image_load_u32(velocity.primitive_index, pixel);
 	let meshlet: Meshlet = scene.meshlets[triangle_meshlet_indices >> 8];
 	let primitive_index_base: u32 = (meshlet.triangle_offset + (triangle_meshlet_indices & 255)) * 3;
@@ -80,33 +109,22 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let world2: vec3f = mesh.model * vec4f(position2.x, position2.y, position2.z, 1.0);
 	let weights: vec3f = barycentrics(point, world0, world1, world2);
 
-	// A posed instance's vertices moved since the previous frame; a rigid instance's didn't.
 	let previous0: vec3f = position0;
 	let previous1: vec3f = position1;
 	let previous2: vec3f = position2;
-	if ((mesh.level & MESH_FLAG_DEFORMED) != 0) {
+	if (is_deformed) {
 		previous0 = velocity.previous_vertex_positions[index0];
 		previous1 = velocity.previous_vertex_positions[index1];
 		previous2 = velocity.previous_vertex_positions[index2];
-	}
-	// An instance with no previous frame yet stood where it stands now, as does every instance when the previous frame
-	// stored no models.
-	let previous_model: mat4x3f = velocity.previous_models[instance_index];
-	if (velocity.parameters.previous_models_valid == 0 || dot(previous_model[0], previous_model[0]) == 0.0) {
-		previous_model = mesh.model;
 	}
 	let previous_point: vec3f = weights.x * (previous_model * vec4f(previous0.x, previous0.y, previous0.z, 1.0))
 		+ weights.y * (previous_model * vec4f(previous1.x, previous1.y, previous1.z, 1.0))
 		+ weights.z * (previous_model * vec4f(previous2.x, previous2.y, previous2.z, 1.0));
 
-	// The current point comes from the same barycentrics as the previous one, so rounding in them, which grows on thin
-	// triangles and at pixels whose depth misses the triangle, moves both points alike and leaves a still surface still.
 	let current_point: vec3f = weights.x * world0 + weights.y * world1 + weights.z * world2;
 	let current_clip: vec4f = velocity.parameters.current_view_projection * vec4f(current_point.x, current_point.y, current_point.z, 1.0);
 	let previous_clip: vec4f = velocity.parameters.previous_view_projection * vec4f(previous_point.x, previous_point.y, previous_point.z, 1.0);
 	let motion: vec2f = clip_to_pixel(current_clip, extent) - clip_to_pixel(previous_clip, extent);
-	// The projection's w is the point's linear view depth, in the previous frame and in this one. The current depth is
-	// the depth buffer's own, which temporal passes compare against the rasterized surface.
 	let depth_clip: vec4f = velocity.parameters.current_view_projection * vec4f(point.x, point.y, point.z, 1.0);
 	write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, previous_clip.w, depth_clip.w));
 }

@@ -203,8 +203,8 @@ fn an_instance_without_a_previous_model_has_no_velocity() {
 	}
 }
 
-/// A still wall seen from a moving camera moves by its own points' motion, also where a pixel's depth misses the wall's
-/// plane, as it does at a triangle's edge or through rounding on a thin triangle.
+/// A static mesh reprojects directly from the depth buffer (skipping visibility-buffer triangle chasing): a still
+/// camera gives zero motion at any depth, and a moving camera moves each pixel by the projected motion of its depth.
 #[test]
 fn depth_off_the_triangle_takes_the_triangle_motion() {
 	let previous = View::new_perspective(
@@ -215,31 +215,15 @@ fn depth_off_the_triangle_takes_the_triangle_motion() {
 		Point::new(0.1, 0.0, 0.0),
 		UnitVector::z_axis(),
 	);
-	// The camera's step moves a pixel by the wall's projected step whatever depth the pixel holds.
 	let pixel = [1, 6];
-	let on_plane = run_velocity_after(&sink([0.0, 0.0]), previous, [0.0; 3], Some([0.0; 3]), true, WALL_Z, pixel);
-	let off_plane = run_velocity_after(
-		&sink([0.0, 0.0]),
-		previous,
-		[0.0; 3],
-		Some([0.0; 3]),
-		true,
-		WALL_Z * 3.0,
-		pixel,
-	);
+	let far_z = WALL_Z * 3.0;
+	let far_moved = run_velocity_after(&sink([0.0, 0.0]), previous, [0.0; 3], Some([0.0; 3]), true, far_z, pixel);
+	let expected_step = pixel_of(camera(), [0.1, 0.0, far_z])[0] - pixel_of(camera(), [0.0, 0.0, far_z])[0];
 	assert!(
-		(on_plane[0] - off_plane[0]).abs() < 1e-3 && (on_plane[1] - off_plane[1]).abs() < 1e-3,
-		"{on_plane:?} {off_plane:?}"
+		(far_moved[0] - expected_step).abs() < 1e-3 && far_moved[1].abs() < 1e-3,
+		"expected {expected_step}, got {far_moved:?}"
 	);
-	let still = run_velocity_after(
-		&sink([0.0, 0.0]),
-		camera(),
-		[0.0; 3],
-		Some([0.0; 3]),
-		true,
-		WALL_Z * 3.0,
-		pixel,
-	);
+	let still = run_velocity_after(&sink([0.0, 0.0]), camera(), [0.0; 3], Some([0.0; 3]), true, far_z, pixel);
 	assert!(still[0].abs() < 1e-3 && still[1].abs() < 1e-3, "{still:?}");
 }
 

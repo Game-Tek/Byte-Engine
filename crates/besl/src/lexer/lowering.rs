@@ -8,6 +8,9 @@ mod yielding;
 const ATOMIC_INTRINSICS_DOCS_PATH: &str = "reference/besl/intrinsics#buffer-and-workgroup-atomics";
 const ARRAY_DOCS_PATH: &str = "reference/besl/language#pass-and-return-arrays";
 const STRUCTS_DOCS_PATH: &str = "reference/besl/language#structs";
+/// The deepest chain of nested nodes linking accepts. Linking recurses once per level with frames of about 18 KiB in
+/// an unoptimized build, so a 2 MiB thread stack overflows near 110 levels. The engine's own shaders nest at most 12.
+const MAX_NESTING_DEPTH: usize = 64;
 
 #[derive(Clone, Copy)]
 enum AtomicAccessRequirement {
@@ -162,6 +165,9 @@ pub(super) struct Lexer<'p, 'b> {
 	hoisted: Option<Vec<NodeId>>,
 	/// How many `for` loops enclose the node being lexed, so `break` and `continue` outside one are rejected.
 	loop_depth: usize,
+	/// How many [`Lexer::lex`] calls enclose the node being lexed. Linking recurses once per nested node, so this
+	/// bounds the stack it uses. See [`MAX_NESTING_DEPTH`].
+	nesting_depth: usize,
 	/// Numbers inlined intrinsic locals and hoisted temporaries.
 	next_generated_id: usize,
 	/// The `invoke` intrinsic instantiated for the program's payload type, once a call to `invoke` has been linked. See
@@ -185,6 +191,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 			scopes: vec![root],
 			hoisted: None,
 			loop_depth: 0,
+			nesting_depth: 0,
 			next_generated_id: 0,
 			invoke: None,
 			samplers: Vec::new(),
@@ -380,9 +387,25 @@ impl<'p, 'b> Lexer<'p, 'b> {
 	}
 
 	/// Links one parsed node and its subtree against the current scope chain.
+	///
+	/// Every nested node goes through this call, so it rejects programs nested deeper than [`MAX_NESTING_DEPTH`]
+	/// before linking them would overflow the stack.
+	pub(super) fn lex(&mut self, parser_node: &parser::Node) -> Result<NodeId, LexError> {
+		if self.nesting_depth >= MAX_NESTING_DEPTH {
+			return Err(LexError::invalid(format!(
+				"Expression is nested too deeply. The most likely cause is a generated or malformed expression with more than {MAX_NESTING_DEPTH} levels of nesting. Split it into several `let` statements."
+			)));
+		}
+		self.nesting_depth += 1;
+		let node = self.lex_node(parser_node);
+		self.nesting_depth -= 1;
+		node
+	}
+
+	/// Links one parsed node and its subtree. Only [`Lexer::lex`] calls it, so the nesting depth stays bounded.
 	// This exhaustive parser-to-lexer boundary keeps each source node variant's lowering beside the others.
 	#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-	pub(super) fn lex(&mut self, parser_node: &parser::Node) -> Result<NodeId, LexError> {
+	fn lex_node(&mut self, parser_node: &parser::Node) -> Result<NodeId, LexError> {
 		let node = match &parser_node.node {
 			parser::Nodes::Scope { name, children } => {
 				assert_ne!(*name, "root"); // The root scope node cannot be an inner part of the self.program.

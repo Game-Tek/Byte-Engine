@@ -475,6 +475,14 @@ Operators bind in this order, tightest first:
 Add parentheses when you need a different order, or to mix bitwise and logical
 operators that share a level.
 
+### Nesting depth
+
+A program nests at most 64 levels. Each operand of an operator, each call
+argument, and each statement inside a function, block, or loop is one level
+deeper than what contains it. A chain of binary operators nests one level per
+operator, so `a + b + c` is two levels deep. A program that nests deeper fails
+to compile with a nesting error.
+
 ## Half-precision floats
 
 Use `f16`, `vec2f16`, `vec3f16`, and `vec4f16` when a value can tolerate

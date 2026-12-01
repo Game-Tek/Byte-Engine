@@ -153,6 +153,16 @@ pub(super) fn record_entry_layers(program: &mut Program, root: &NodeId) -> Resul
 /// Removes every layer parameter from the functions under `node`, and every layer argument from the calls in them, so
 /// generated code reads layer members as plain declarations.
 pub(super) fn erase_layer_parameters(program: &mut Program, node: &NodeId) {
+	erase_layer_parameters_once(program, node, &mut NodeSet::for_program(program));
+}
+
+/// Erases the layer parameters under `node`, skipping the nodes in `visited`. Nodes are shared, such as an argument
+/// that is also a bodiless intrinsic's expansion, so walking them as a tree would repeat shared subtrees once per
+/// parent. Each node's edit depends only on the node, so one visit is enough.
+fn erase_layer_parameters_once(program: &mut Program, node: &NodeId, visited: &mut NodeSet) {
+	if !visited.insert(*node) {
+		return;
+	}
 	// Decide what to keep while only reading the program, and write a list back only when it loses an entry.
 	match program[node].node() {
 		Nodes::Function { params, .. } if params.iter().any(|parameter| is_layer_parameter(program, parameter)) => {
@@ -184,7 +194,7 @@ pub(super) fn erase_layer_parameters(program: &mut Program, node: &NodeId) {
 		other => other.children().copied().collect(),
 	};
 	for child in &children {
-		erase_layer_parameters(program, child);
+		erase_layer_parameters_once(program, child, visited);
 	}
 }
 

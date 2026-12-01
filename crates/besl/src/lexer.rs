@@ -1403,4 +1403,39 @@ mod tests {
 			);
 		}
 	}
+
+	/// Links `main` with `value` as the initializer of a local of type `r#type`.
+	fn link_value(r#type: &str, value: &str) -> Result<(), crate::CompilationError> {
+		let builtins = crate::Builtins::new();
+		let source = format!("main: fn () -> void {{ let x: {type} = {value}; }}", type = r#type);
+		crate::compile_to_besl(&source, crate::Program::new(&builtins)).map(drop)
+	}
+
+	#[test]
+	fn expressions_nested_past_the_limit_return_an_error() {
+		// Linking recurses once per nesting level, so these depths used to overflow a test thread's stack in an
+		// unoptimized build. They stay under the depth that overflows the parser there.
+		let negations = format!("{}1", "-".repeat(200));
+		let sums = vec!["1"; 200].join(" + ");
+
+		for (r#type, value) in [("i32", negations), ("u32", sums)] {
+			let error = link_value(r#type, &value).expect_err("an expression nested past the limit should not link");
+			assert!(
+				matches!(&error, crate::CompilationError::Lex(LexError::Invalid { message }) if message.starts_with("Expression is nested too deeply.")),
+				"{error:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn expressions_nested_under_the_limit_link() {
+		// A bodiless intrinsic call such as `max` holds its arguments twice, as arguments and as their expansion.
+		// Linking used to walk both, which doubled the work per nesting level, so these calls would never finish.
+		let negations = format!("{}1", "-".repeat(60));
+		let calls = format!("{}1.0{}", "max(".repeat(60), ", 1.0)".repeat(60));
+
+		for (r#type, value) in [("i32", negations), ("f32", calls)] {
+			assert!(link_value(r#type, &value).is_ok(), "expected `{value}` to link");
+		}
+	}
 }

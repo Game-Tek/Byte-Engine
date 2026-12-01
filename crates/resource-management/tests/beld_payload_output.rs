@@ -289,9 +289,10 @@ fn an_intercepted_dry_run_prints_the_besl_of_every_shader_it_compiles() {
 	);
 	for product in intercepted {
 		let name = product["name"].as_str().unwrap();
-		// Every bake also assembles the masked passes' coverage shaders from the baked materials.
+		// Every bake also assembles the engine's `byte_engine/` shaders from the baked materials: the uber shaders,
+		// and on DX12 every specialization variant.
 		assert!(
-			(name.starts_with("triangle_move.fbx#shaders/") || name.contains("-coverage.uber#shaders/"))
+			(name.starts_with("triangle_move.fbx#shaders/") || name.starts_with("byte_engine/"))
 				&& name.ends_with(".besl"),
 			"unexpected product {name}"
 		);

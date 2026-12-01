@@ -178,13 +178,13 @@ fn sound_project() -> std::path::PathBuf {
 	for name in ["music.wav", "voice.wav", "unused.wav"] {
 		std::fs::write(root.join("assets").join(name), wav()).unwrap();
 	}
-	// Every bake assembles the coverage shaders, which read the engine's layer modules from the project.
+	// Every bake assembles the engine's shaders, which read its layer modules from the project.
 	copy_engine_layer_modules(&root.join("assets"));
 	root
 }
 
 /// Bakes every discovered asset of the project at `root` with `roots` and `excluded`, and returns the exit code
-/// and the stored IDs, leaving out the coverage shaders every bake assembles.
+/// and the stored IDs, leaving out the `byte_engine/` resources every bake assembles whatever the roots.
 fn bake_project(root: &std::path::Path, roots: &[&str], excluded: &[&str], prune: bool) -> (Result<(), i32>, Vec<String>) {
 	let resources_path = root.join("resources");
 	// The same parameters a `config.json` with `resources.roots` and `assets.exclude` arrays sets.
@@ -220,7 +220,7 @@ fn bake_project(root: &std::path::Path, roots: &[&str], excluded: &[&str], prune
 		.unwrap()
 		.into_iter()
 		.map(|resource| resource.id().to_string())
-		.filter(|id| !id.contains("-coverage.uber"))
+		.filter(|id| !id.starts_with("byte_engine/"))
 		.collect::<Vec<_>>();
 	ids.sort_unstable();
 	(result, ids)

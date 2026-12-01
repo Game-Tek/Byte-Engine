@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use super::iterator::{ParserIterator, is_path};
+use super::iterator::{ParserIterator, Tokens, is_path};
 use super::tree::{AtomRecordField, Atoms, ExpressionParser, ExpressionParserResult, FeatureParserResult};
 use super::*;
 use crate::lexer::BufferMemoryClass;

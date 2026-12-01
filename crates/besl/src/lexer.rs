@@ -1413,10 +1413,10 @@ mod tests {
 
 	#[test]
 	fn expressions_nested_past_the_limit_return_an_error() {
-		// Linking recurses once per nesting level, so these depths used to overflow a test thread's stack in an
-		// unoptimized build. They stay under the depth that overflows the parser there.
-		let negations = format!("{}1", "-".repeat(200));
-		let sums = vec!["1"; 200].join(" + ");
+		// Linking recurses once per nesting level, so deeper expressions used to overflow the stack. These depths pass
+		// the linker's limit but stay within the parser's, which rejects deeper syntax first.
+		let negations = format!("{}1", "-".repeat(100));
+		let sums = vec!["1"; 70].join(" + ");
 
 		for (r#type, value) in [("i32", negations), ("u32", sums)] {
 			let error = link_value(r#type, &value).expect_err("an expression nested past the limit should not link");

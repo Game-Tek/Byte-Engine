@@ -483,6 +483,12 @@ deeper than what contains it. A chain of binary operators nests one level per
 operator, so `a + b + c` is two levels deep. A program that nests deeper fails
 to compile with a nesting error.
 
+Parentheses, `if` and `match` values, match arms, and modules nest too. Every
+program within the 64-level limit parses. Beyond it, a program can nest at
+least 80 match arms and at least 120 levels of each other construct. A program
+that nests deeper fails to compile with a syntax error that says the syntax is
+nested too deeply.
+
 ## Half-precision floats
 
 Use `f16`, `vec2f16`, `vec3f16`, and `vec4f16` when a value can tolerate

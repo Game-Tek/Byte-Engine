@@ -906,6 +906,11 @@ pub enum ParsingFailReasons {
 		message: String,
 	},
 	StreamEndedPrematurely,
+	/// The syntax nests deeper than the parser accepts, so parsing stopped before it could overflow the stack.
+	NestedTooDeeply {
+		/// The deepest nesting the parser accepts.
+		limit: u32,
+	},
 }
 
 impl std::fmt::Display for ParsingFailReasons {
@@ -914,6 +919,10 @@ impl std::fmt::Display for ParsingFailReasons {
 			ParsingFailReasons::NotMine => write!(f, "Parser cannot handle this syntax."),
 			ParsingFailReasons::BadSyntax { message } => write!(f, "Bad syntax: {}", message),
 			ParsingFailReasons::StreamEndedPrematurely => write!(f, "Token stream ended prematurely."),
+			ParsingFailReasons::NestedTooDeeply { limit } => write!(
+				f,
+				"Syntax is nested too deeply. The most likely cause is a generated or malformed program with more than {limit} levels of nested values, blocks, or declarations. Split deep expressions into several `let` statements."
+			),
 		}
 	}
 }
@@ -929,17 +938,19 @@ impl ParsingFailReasons {
 	}
 }
 
+use super::iterator::Tokens;
+
 /// The result type returned by a syntax parser.
-pub(super) type FeatureParserResult<'i, 'a> = Result<(Node<'a>, std::slice::Iter<'i, &'a str>), ParsingFailReasons>;
+pub(super) type FeatureParserResult<'i, 'a> = Result<(Node<'a>, Tokens<'i, 'a>), ParsingFailReasons>;
 
 /// A function that tries to parse a token sequence.
-pub(super) type FeatureParser<'i, 'a> = fn(std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a>;
+pub(super) type FeatureParser<'i, 'a> = fn(Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a>;
 
 /// The result of an expression parser: where it stopped reading tokens.
-pub(super) type ExpressionParserResult<'i, 'a> = Result<std::slice::Iter<'i, &'a str>, ParsingFailReasons>;
+pub(super) type ExpressionParserResult<'i, 'a> = Result<Tokens<'i, 'a>, ParsingFailReasons>;
 /// A function that tries to parse expression tokens, appending the atoms it reads to the accumulator.
 pub(super) type ExpressionParser<'i, 'a> =
-	fn(std::slice::Iter<'i, &'a str>, &mut Vec<Atoms<'a>>) -> ExpressionParserResult<'i, 'a>;
+	fn(Tokens<'i, 'a>, &mut Vec<Atoms<'a>>) -> ExpressionParserResult<'i, 'a>;
 
 /// The `BufferMemoryClass` enum selects the memory region that best matches a buffer's shader access pattern.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

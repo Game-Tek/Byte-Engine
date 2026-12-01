@@ -445,6 +445,26 @@ mod tests {
 	}
 
 	#[test]
+	fn syntax_nested_past_the_limit_returns_an_error() {
+		// Parsing recurses once per nesting level, so these depths used to overflow the stack.
+		let sources = [
+			format!("main: fn () -> void {{ let x: i32 = {}1; }}", "-".repeat(760)),
+			format!("main: fn () -> void {{ let x: u32 = {}; }}", vec!["1"; 1000].join(" + ")),
+			format!("main: fn () -> void {{ {}{} }}", "if (true) { ".repeat(3000), "} ".repeat(3000)),
+			format!("main: fn () -> void {{ let x: u32 = {}1{}; }}", "(".repeat(3000), ")".repeat(3000)),
+			format!("main: fn () -> void {{ let x: u32 = {}1{}; }}", "match 0 { 0 => ".repeat(3000), ", _ => 1 }".repeat(3000)),
+			format!("{}x: const u32 = 1;{}", "m: mod { ".repeat(3000), " }".repeat(3000)),
+		];
+
+		for source in sources {
+			assert!(matches!(
+				parse(&tokenize(&source)),
+				Err(ParsingFailReasons::NestedTooDeeply { .. })
+			));
+		}
+	}
+
+	#[test]
 	fn deeply_nested_block_and_arm_values_parse() {
 		// Block and match arm values that start with a name are read once, not once as a statement and again as a value.
 		let depth = 32;
@@ -565,7 +585,7 @@ TAU: const f32 = 3.14 * 2.0;
 	#[test]
 	fn parse_nested_array_type_without_flattening() {
 		let tokens = tokenize("f32 [ 3 ] [ 4 ]");
-		let mut tokens = tokens.iter();
+		let mut tokens = iterator::Tokens::new(&tokens);
 		let base_type = tokens.next().expect("Expected a base type");
 		let (type_name, mut iterator) = parse_type_name(tokens, base_type).expect("Failed to parse type");
 

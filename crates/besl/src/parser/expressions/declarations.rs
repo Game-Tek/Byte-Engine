@@ -1,7 +1,7 @@
 use super::*;
 use crate::sampler::{Address, Anisotropy, Filter, Reduction, SamplerState};
 
-pub(crate) fn parse_const<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_const<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	iterator.next_str("const")?;
@@ -27,14 +27,14 @@ pub(crate) fn parse_const<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str
 /// Parses a named resource descriptor and preserves its source type name for semantic resolution.
 // Descriptor grammar validation is one ordered parse transaction because every key must be unique.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	iterator.next_str("descriptor")?;
 
 	let syntax_error = |message: String| ParsingFailReasons::BadSyntax { message };
 	// Reads the u32 value of property `key`, which the messages call `what`.
-	let next_u32 = |iterator: &mut std::slice::Iter<'i, &'a str>, what: &str, key: &str| -> Result<u32, ParsingFailReasons> {
+	let next_u32 = |iterator: &mut Tokens<'i, 'a>, what: &str, key: &str| -> Result<u32, ParsingFailReasons> {
 		let value = iterator.next().ok_or_else(|| {
 			syntax_error(format!(
 				"Expected a {what} in descriptor {name}. The most likely cause is that the `{key}` property is empty."
@@ -259,7 +259,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'
 }
 
 /// Parses a named sampler, whose properties fix how the texture descriptors that name it filter and combine texels.
-pub(crate) fn parse_sampler<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_sampler<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	iterator.next_str("sampler")?;
@@ -397,7 +397,7 @@ fn filter(value: &str) -> Option<Filter> {
 // Stage-interface grammar validation is one ordered parse transaction over a shared iterator.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_shader_interface_declaration<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 ) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
@@ -412,7 +412,7 @@ pub(crate) fn parse_shader_interface_declaration<'i, 'a: 'i>(
 	let syntax_error = |message: String| ParsingFailReasons::BadSyntax { message };
 	// Reads the nonzero element count of a `kind` array from its `ordinal` declaration argument. The messages call the
 	// array `array`.
-	let parse_count = |iterator: &mut std::slice::Iter<'i, &'a str>,
+	let parse_count = |iterator: &mut Tokens<'i, 'a>,
 	                   kind: &str,
 	                   ordinal: &str,
 	                   array: &str|
@@ -516,14 +516,14 @@ pub(crate) fn parse_shader_interface_declaration<'i, 'a: 'i>(
 }
 
 /// Parses the single push-constant block exposed to shader source as `push_constant`.
-pub(crate) fn parse_push_constant<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_push_constant<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("push_constant")?;
 	iterator.next_str(":")?;
 	parse_push_constant_block(iterator)
 }
 
 /// Parses a push-constant block from its `push_constant` keyword through its closing `}`.
-fn parse_push_constant_block<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+fn parse_push_constant_block<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("push_constant")?;
 	iterator.next_str("{").map_err(|_| ParsingFailReasons::BadSyntax {
 		message: "Expected { after push_constant declaration.".to_string(),
@@ -555,7 +555,7 @@ fn parse_push_constant_block<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a 
 	Ok((Node::push_constant(members), iterator))
 }
 
-pub(crate) fn parse_member<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_member<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	let r#type = iterator
@@ -568,7 +568,7 @@ pub(crate) fn parse_member<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a st
 	Ok((Node::member(name, r#type), iterator))
 }
 
-pub(crate) fn parse_macro<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_macro<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("#")?;
 	iterator.next_str("[")?;
 	iterator
@@ -582,7 +582,7 @@ pub(crate) fn parse_macro<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str
 }
 
 /// Parses one named struct and requires comma-delimited fields.
-pub(crate) fn parse_struct<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_struct<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	iterator.next_str("struct")?;
@@ -629,10 +629,15 @@ pub(crate) fn parse_struct<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a st
 	Ok((Node::r#struct(name, fields), iterator))
 }
 
+/// Parses a module declaration one nesting level deeper. See [`parse_module_nested`].
+pub(crate) fn parse_module<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
+	iterator.nested(parse_module_nested)
+}
+
 /// Parses a module declaration: `name: mod;` names a file module, and `name: mod { ... }` holds an inline module's
 /// declarations. `::path: mod { ... }` holds the declarations of the module from the asset root at `path`, as
 /// [`crate::write`] writes the modules a program attached.
-pub(crate) fn parse_module<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+fn parse_module_nested<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	if let Some(path) = iterator
 		.clone()
 		.next()
@@ -679,7 +684,7 @@ pub(crate) fn parse_module<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a st
 }
 
 /// Parses `use path;` or `use path::*;`.
-pub(crate) fn parse_use<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_use<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("use")?;
 
 	let invalid = || {
@@ -704,7 +709,7 @@ pub(crate) fn parse_use<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>)
 }
 
 /// Parses a layer: `Name: layer { ... }`, whose members are descriptors, one push constant block, and tile targets.
-pub(crate) fn parse_layer<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_layer<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	iterator.next_str("layer")?;
@@ -761,7 +766,7 @@ pub(crate) fn parse_layer<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str
 
 /// Parses a token stream into the root scope of its declarations.
 pub(crate) fn parse<'i, 'a: 'i>(tokens: &'i [&'a str]) -> Result<Node<'a>, ParsingFailReasons> {
-	let (children, _) = parse_declarations(tokens.iter(), false)?;
+	let (children, _) = parse_declarations(Tokens::new(tokens), false)?;
 
 	Ok(Node::root_with_children(children))
 }
@@ -769,9 +774,9 @@ pub(crate) fn parse<'i, 'a: 'i>(tokens: &'i [&'a str]) -> Result<Node<'a>, Parsi
 /// Parses the declarations of a module body. A file's body ends with its tokens. An inline module's body, `closed`,
 /// ends at its closing `}`, which this consumes.
 pub(super) fn parse_declarations<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	closed: bool,
-) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	let parsers = [
 		parse_push_constant,
 		parse_struct,

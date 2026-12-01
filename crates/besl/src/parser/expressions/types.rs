@@ -4,9 +4,9 @@ use super::*;
 
 /// Parses the brace-enclosed `name: type` fields of an anonymous record type of `role`.
 fn parse_record_type<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	role: RecordRole,
-) -> Result<(Vec<TypeField<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+) -> Result<(Vec<TypeField<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	let invalid = || ParsingFailReasons::BadSyntax {
 		message: format!(
 			"Invalid anonymous {role} type. The most likely cause is a missing `name: type` field, comma, or closing }}."
@@ -50,9 +50,9 @@ fn parse_record_type<'i, 'a: 'i>(
 
 /// Parses named, fixed-array, and anonymous record types without flattening their structure.
 pub(crate) fn parse_type_name<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	base_type: &'a str,
-) -> Result<(TypeName<'a>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+) -> Result<(TypeName<'a>, Tokens<'i, 'a>), ParsingFailReasons> {
 	let role = match base_type {
 		"interface" => Some(RecordRole::Interface),
 		"output" => Some(RecordRole::Output),

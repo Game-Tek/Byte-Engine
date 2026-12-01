@@ -41,7 +41,87 @@ pub(super) trait ParserIterator<'a> {
 	fn next_path(&mut self) -> Result<&'a str, ParsingFailReasons>;
 }
 
-impl<'i, 'a> ParserIterator<'a> for std::slice::Iter<'i, &'a str> {
+/// The deepest chain of nested parses the parser accepts. Each dispatch to alternative parsers, statement, block,
+/// `match`, match arm, and module goes one level deeper, so a nested `if` takes two levels and a binary operator three.
+/// Parsing recurses once per level, and in an unoptimized build a 2 MiB thread stack overflows past about 400 levels
+/// of nested statements. The deepest program the linker's nesting limit accepts takes about 190 levels.
+const MAX_NESTING_DEPTH: u32 = 256;
+
+/// The `Tokens` struct is the parser's cursor over a token stream. Parsers take it by value and return where they
+/// stopped, so trying an alternative is a cheap clone. It also carries how deeply the syntax being parsed is nested,
+/// so recursion stays bounded.
+///
+/// Create it with [`Tokens::new`] over the output of [`crate::tokenizer::tokenize`]. Parsers that recurse call
+/// [`Tokens::descend`] before the nested parse and [`Tokens::ascend`] on the cursor it returns.
+#[derive(Clone, Debug)]
+pub(crate) struct Tokens<'i, 'a> {
+	tokens: std::slice::Iter<'i, &'a str>,
+	/// How many nested parses enclose the cursor.
+	depth: u32,
+}
+
+impl<'i, 'a> Tokens<'i, 'a> {
+	/// Starts a cursor at the first of `tokens`, outside any nesting.
+	pub(crate) fn new(tokens: &'i [&'a str]) -> Self {
+		Self {
+			tokens: tokens.iter(),
+			depth: 0,
+		}
+	}
+
+	/// Returns the tokens not read yet.
+	pub(crate) fn as_slice(&self) -> &'i [&'a str] {
+		self.tokens.as_slice()
+	}
+
+	/// Returns how many tokens are left.
+	pub(crate) fn len(&self) -> usize {
+		self.tokens.len()
+	}
+
+	/// Returns this cursor one nesting level deeper, for a parse nested inside the current one. Past
+	/// [`MAX_NESTING_DEPTH`] it returns [`ParsingFailReasons::NestedTooDeeply`], which every parser passes on instead
+	/// of trying an alternative.
+	pub(crate) fn descend(&self) -> Result<Self, ParsingFailReasons> {
+		if self.depth >= MAX_NESTING_DEPTH {
+			return Err(ParsingFailReasons::NestedTooDeeply {
+				limit: MAX_NESTING_DEPTH,
+			});
+		}
+		Ok(Self {
+			tokens: self.tokens.clone(),
+			depth: self.depth + 1,
+		})
+	}
+
+	/// Runs `parse` one nesting level deeper, and returns what it parsed with the cursor back at this level. See
+	/// [`Tokens::descend`].
+	pub(crate) fn nested<T>(
+		&self,
+		parse: impl FnOnce(Self) -> Result<(T, Self), ParsingFailReasons>,
+	) -> Result<(T, Self), ParsingFailReasons> {
+		let (parsed, rest) = parse(self.descend()?)?;
+		Ok((parsed, self.ascend(rest)))
+	}
+
+	/// Returns `nested`, a cursor a nested parse returned, back at this cursor's nesting level.
+	pub(crate) fn ascend(&self, nested: Self) -> Self {
+		Self {
+			tokens: nested.tokens,
+			depth: self.depth,
+		}
+	}
+}
+
+impl<'i, 'a> Iterator for Tokens<'i, 'a> {
+	type Item = &'i &'a str;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		self.tokens.next()
+	}
+}
+
+impl<'i, 'a> ParserIterator<'a> for Tokens<'i, 'a> {
 	fn next_is(&mut self, f: impl Fn(&'a str) -> bool) -> Result<&'a str, ParsingFailReasons> {
 		let token = self.next().ok_or(ParsingFailReasons::StreamEndedPrematurely)?;
 		if f(token) {

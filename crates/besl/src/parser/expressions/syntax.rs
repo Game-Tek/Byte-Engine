@@ -2,16 +2,13 @@ use super::*;
 
 /// Parses the optional operator, member access, or index after an operand, as in `a + b`, `a.b`, or `a[i]`. Without
 /// one, it returns `iterator` unchanged.
-fn parse_followers<'i, 'a: 'i>(
-	iterator: std::slice::Iter<'i, &'a str>,
-	expressions: &mut Vec<Atoms<'a>>,
-) -> std::slice::Iter<'i, &'a str> {
+fn parse_followers<'i, 'a: 'i>(iterator: Tokens<'i, 'a>, expressions: &mut Vec<Atoms<'a>>) -> ExpressionParserResult<'i, 'a> {
 	let followers: [ExpressionParser<'i, 'a>; 3] = [parse_operator, parse_accessor, parse_index_accessor];
-	try_expression_parsers(&followers, &iterator, expressions).unwrap_or(iterator)
+	Ok(try_expression_parsers(&followers, &iterator, expressions)?.unwrap_or(iterator))
 }
 
 pub(crate) fn parse_var_decl<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("let")?;
@@ -31,7 +28,7 @@ pub(crate) fn parse_var_decl<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_keywords<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("return")?;
@@ -47,11 +44,11 @@ pub(crate) fn parse_keywords<'i, 'a: 'i>(
 		return Ok(iterator);
 	}
 
-	Ok(try_expression_parsers(&[parse_rvalue], &iterator, expressions).unwrap_or(iterator))
+	Ok(try_expression_parsers(&[parse_rvalue], &iterator, expressions)?.unwrap_or(iterator))
 }
 
 pub(crate) fn parse_continue<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("continue")?;
@@ -60,7 +57,7 @@ pub(crate) fn parse_continue<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_break<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("break")?;
@@ -69,7 +66,7 @@ pub(crate) fn parse_break<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_discard<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("discard")?;
@@ -78,18 +75,18 @@ pub(crate) fn parse_discard<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_variable<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let name = iterator.next_path()?;
 
 	expressions.push(Atoms::Member { name });
 
-	Ok(parse_followers(iterator, expressions))
+	parse_followers(iterator, expressions)
 }
 
 pub(crate) fn parse_accessor<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let _ = iterator.next_str(".")?;
@@ -100,7 +97,7 @@ pub(crate) fn parse_accessor<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_index_accessor<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let _ = iterator.next_str("[")?;
@@ -110,7 +107,7 @@ pub(crate) fn parse_index_accessor<'i, 'a: 'i>(
 	expressions.push(Atoms::GroupedExpression(inner_expressions));
 	iterator.next_str("]")?;
 
-	Ok(parse_followers(iterator, expressions))
+	parse_followers(iterator, expressions)
 }
 
 pub(crate) fn is_literal(s: &str) -> bool {
@@ -118,19 +115,19 @@ pub(crate) fn is_literal(s: &str) -> bool {
 }
 
 pub(crate) fn parse_literal<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let value = iterator.next_is(is_literal)?;
 
 	expressions.push(Atoms::Literal { value });
 
-	Ok(parse_followers(iterator, expressions))
+	parse_followers(iterator, expressions)
 }
 
 /// Parses a parenthesized sub-expression like `(a + b)`.
 pub(crate) fn parse_grouped_expression<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("(")?;
@@ -145,12 +142,12 @@ pub(crate) fn parse_grouped_expression<'i, 'a: 'i>(
 	// Keep grouped expressions intact so later lowering can preserve precedence.
 	expressions.push(Atoms::GroupedExpression(inner_expressions));
 
-	Ok(parse_followers(inner_iterator, expressions))
+	parse_followers(inner_iterator, expressions)
 }
 
 /// Parses an anonymous record value with named or shorthand fields.
 pub(crate) fn parse_record_literal<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("{")?;
@@ -167,7 +164,10 @@ pub(crate) fn parse_record_literal<'i, 'a: 'i>(
 		let value = if iterator.clone().next().copied() == Some(":") {
 			iterator.next();
 			let mut value = Vec::new();
-			iterator = execute_expression_parsers(&[parse_rvalue], iterator, &mut value).map_err(|_| invalid())?;
+			iterator = execute_expression_parsers(&[parse_rvalue], iterator, &mut value).map_err(|error| match error {
+				error @ ParsingFailReasons::NestedTooDeeply { .. } => error,
+				_ => invalid(),
+			})?;
 			Some(value)
 		} else {
 			None
@@ -190,7 +190,7 @@ pub(crate) fn parse_record_literal<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_rvalue<'i, 'a: 'i>(
-	iterator: std::slice::Iter<'i, &'a str>,
+	iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	execute_expression_parsers(
@@ -209,7 +209,7 @@ pub(crate) fn parse_rvalue<'i, 'a: 'i>(
 }
 
 pub(crate) fn parse_operator<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let token = iterator.next().ok_or(ParsingFailReasons::StreamEndedPrematurely)?;
@@ -222,7 +222,7 @@ pub(crate) fn parse_operator<'i, 'a: 'i>(
 
 /// Parses a prefix operator and the operand it applies to, such as `-x`, `!flag`, or `~mask`.
 pub(crate) fn parse_unary<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let token = iterator.next().ok_or(ParsingFailReasons::StreamEndedPrematurely)?;
@@ -237,7 +237,7 @@ pub(crate) fn parse_unary<'i, 'a: 'i>(
 /// Parses an `if` or `match` used as a value, such as `if (c) { a } else { b }`, as one whole operand. The lexer
 /// checks that every branch ends in a value; see [`Expressions::Yield`].
 pub(crate) fn parse_branch_value<'i, 'a: 'i>(
-	iterator: std::slice::Iter<'i, &'a str>,
+	iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let (branch, iterator) = match iterator.as_slice().first() {
@@ -254,13 +254,13 @@ pub(crate) fn parse_branch_value<'i, 'a: 'i>(
 
 	expressions.push(Atoms::Branch(branch));
 
-	Ok(parse_followers(iterator, expressions))
+	parse_followers(iterator, expressions)
 }
 
 /// Parses one complete expression with the first accepting parser and builds its syntax node.
 pub(crate) fn parse_expression_node<'i, 'a: 'i>(
 	parsers: &[ExpressionParser<'i, 'a>],
-	iterator: std::slice::Iter<'i, &'a str>,
+	iterator: Tokens<'i, 'a>,
 ) -> FeatureParserResult<'i, 'a> {
 	let mut atoms = Vec::new();
 	let iterator = execute_expression_parsers(parsers, iterator, &mut atoms)?;
@@ -365,7 +365,7 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 	}
 }
 
-pub(crate) fn parse_conditional<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_conditional<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("if")?;
 	iterator.next_str("(")?;
 
@@ -395,31 +395,34 @@ pub(crate) fn parse_conditional<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &
 /// Parses a braced statement block, such as the body of an `if` or `else` branch. The block may end in a value
 /// written without `;`; see [`Expressions::Yield`].
 fn parse_block<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
-) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
-	iterator.next_str("{")?;
+	iterator: Tokens<'i, 'a>,
+) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
+	// A block nests its statements one level deeper. Statements such as `if` call back here without a dispatcher.
+	iterator.nested(|mut iterator| {
+		iterator.next_str("{")?;
 
-	let mut statements = vec![];
-	loop {
-		if *iterator
-			.as_slice()
-			.first()
-			.ok_or(ParsingFailReasons::StreamEndedPrematurely)?
-			== "}"
-		{
-			iterator.next();
-			break;
+		let mut statements = vec![];
+		loop {
+			if *iterator
+				.as_slice()
+				.first()
+				.ok_or(ParsingFailReasons::StreamEndedPrematurely)?
+				== "}"
+			{
+				iterator.next();
+				break;
+			}
+
+			let (statement, new_iterator) = parse_statement(iterator)?;
+			statements.push(statement);
+			iterator = new_iterator;
 		}
 
-		let (statement, new_iterator) = parse_statement(iterator)?;
-		statements.push(statement);
-		iterator = new_iterator;
-	}
-
-	Ok((statements, iterator))
+		Ok((statements, iterator))
+	})
 }
 
-pub(crate) fn parse_for_loop<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_for_loop<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("for")?;
 	iterator.next_str("(")?;
 
@@ -442,7 +445,7 @@ pub(crate) fn parse_for_loop<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a 
 }
 
 pub(crate) fn parse_function_call<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
 	let function_name = iterator.next_path()?;
@@ -469,7 +472,7 @@ pub(crate) fn parse_function_call<'i, 'a: 'i>(
 
 		let mut parameter = Vec::new();
 		iterator = execute_expression_parsers(&[parse_rvalue], iterator, &mut parameter).map_err(|error| match error {
-			error @ ParsingFailReasons::BadSyntax { .. } => error,
+			error @ (ParsingFailReasons::BadSyntax { .. } | ParsingFailReasons::NestedTooDeeply { .. }) => error,
 			_ => malformed(),
 		})?;
 		parameters.push(parameter);
@@ -486,7 +489,7 @@ pub(crate) fn parse_function_call<'i, 'a: 'i>(
 		parameters,
 	});
 
-	Ok(parse_followers(iterator, expressions))
+	parse_followers(iterator, expressions)
 }
 
 /// Lists the parsers for expressions that can stand alone as a statement, such as assignments and calls.
@@ -502,10 +505,15 @@ fn statement_expression_parsers<'i, 'a: 'i>() -> [ExpressionParser<'i, 'a>; 7] {
 	]
 }
 
+/// Parses one statement one nesting level deeper. See [`parse_statement_nested`].
+pub(crate) fn parse_statement<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
+	iterator.nested(parse_statement_nested)
+}
+
 /// Parses one statement of a block or function body. Before the closing `}`, a statement may leave out its `;`:
 /// `return`, `break`, `continue`, and `discard` still end the block, and any other expression becomes the value the
 /// block yields, as an [`Expressions::Yield`]. The `}` is left for the caller.
-pub(crate) fn parse_statement<'i, 'a: 'i>(iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+fn parse_statement_nested<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	// `match`, `if`, and `for` are keywords, so syntax errors inside them are reported instead of retried as an expression.
 	match iterator.as_slice().first() {
 		Some(&"match") => return parse_match(iterator),
@@ -544,7 +552,7 @@ pub(crate) fn parse_statement<'i, 'a: 'i>(iterator: std::slice::Iter<'i, &'a str
 
 /// Reports whether the next token can start a value but not a statement: a literal such as `1` or `true`, a prefix
 /// operator, a group `(`, or a record `{`. The statement parsers would misread a literal as a name.
-fn starts_value_only(iterator: &std::slice::Iter<'_, &str>) -> bool {
+fn starts_value_only(iterator: &Tokens<'_, '_>) -> bool {
 	iterator.as_slice().first().is_some_and(|token| {
 		is_literal(token) || crate::UnaryOperators::from_token(token).is_some() || matches!(*token, "(" | "{")
 	})
@@ -571,10 +579,15 @@ fn is_let(node: &Node<'_>) -> bool {
 	)
 }
 
+/// Parses a `match` one nesting level deeper. See [`parse_match_nested`].
+pub(crate) fn parse_match<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
+	iterator.nested(parse_match_nested)
+}
+
 /// Parses a Rust-style `match`, as a statement such as `match n { 0 => a = 1, 1 | 2 => { a = 2; } _ => {} }` or as a
 /// value such as `match n { 0 => 1.0, _ => 2.0 }`. See [`crate::lexer`] for the type and exhaustiveness checks that
 /// follow parsing.
-pub(crate) fn parse_match<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+fn parse_match_nested<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	iterator.next_str("match")?;
 
 	let (scrutinee, mut iterator) = parse_expression_node(&[parse_rvalue], iterator)?;
@@ -609,8 +622,8 @@ pub(crate) fn parse_match<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str
 
 /// Parses the or-pattern of one match arm, such as `1 | 2`. A leading `|` is allowed, as in Rust.
 fn parse_match_patterns<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
-) -> Result<(Vec<MatchPattern<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+	mut iterator: Tokens<'i, 'a>,
+) -> Result<(Vec<MatchPattern<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	if iterator.as_slice().first() == Some(&"|") {
 		iterator.next();
 	}
@@ -647,8 +660,15 @@ fn parse_match_patterns<'i, 'a: 'i>(
 /// neither does the last arm, as in Rust. An unbraced expression body is the arm's [`Expressions::Yield`], so
 /// `0 => x,` means `0 => { x }`; `return`, `break`, `continue`, `discard`, and `let` stay statements.
 fn parse_match_arm_body<'i, 'a: 'i>(
-	iterator: std::slice::Iter<'i, &'a str>,
-) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+	iterator: Tokens<'i, 'a>,
+) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
+	// An arm's body nests one level deeper. Its `match` and `if` call back here without a dispatcher.
+	iterator.nested(parse_match_arm_body_nested)
+}
+
+fn parse_match_arm_body_nested<'i, 'a: 'i>(
+	iterator: Tokens<'i, 'a>,
+) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	let (statements, block_like, mut iterator) = match iterator.as_slice().first() {
 		Some(&"{") => {
 			let (statements, iterator) = parse_block(iterator)?;
@@ -690,7 +710,7 @@ fn parse_match_arm_body<'i, 'a: 'i>(
 	Ok((statements, iterator))
 }
 
-pub(crate) fn parse_function<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_function<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 
 	iterator.next_str(":")?;
@@ -715,9 +735,9 @@ pub(crate) fn parse_function<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a 
 
 /// Parses a function's parameter list, from `(` through `)`, for the function or signature `name`.
 pub(crate) fn parse_parameters<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	name: &str,
-) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	iterator.next_str("(")?;
 
 	let mut params = Vec::new();
@@ -758,13 +778,17 @@ pub(crate) fn parse_parameters<'i, 'a: 'i>(
 
 /// Parses the statements of the function `name`'s body, after its `{` through its closing `}`.
 pub(crate) fn parse_function_body<'i, 'a: 'i>(
-	mut iterator: std::slice::Iter<'i, &'a str>,
+	mut iterator: Tokens<'i, 'a>,
 	name: &str,
-) -> Result<(Vec<Node<'a>>, std::slice::Iter<'i, &'a str>), ParsingFailReasons> {
+) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	let mut statements = vec![];
 
 	loop {
-		if let Ok((expression, new_iterator)) = parse_statement(iterator.clone()) {
+		let statement = parse_statement(iterator.clone());
+		if let Err(error @ ParsingFailReasons::NestedTooDeeply { .. }) = statement {
+			return Err(error);
+		}
+		if let Ok((expression, new_iterator)) = statement {
 			iterator = new_iterator;
 
 			statements.push(expression);
@@ -806,7 +830,7 @@ pub(crate) fn parse_function_body<'i, 'a: 'i>(
 /// part is a path to another signature or an inline `fn (params) [-> Return]`.
 ///
 /// It declines `name: fn (...) -> R { ... }`, which [`parse_function`] reads.
-pub(crate) fn parse_signature<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_signature<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 
@@ -858,7 +882,7 @@ pub(crate) fn parse_signature<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a
 }
 
 /// Parses `name: Signature { ... }`, a function that implements the signature that `Signature` names.
-pub(crate) fn parse_implementation<'i, 'a: 'i>(mut iterator: std::slice::Iter<'i, &'a str>) -> FeatureParserResult<'i, 'a> {
+pub(crate) fn parse_implementation<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	let name = iterator.next_identifier()?;
 	iterator.next_str(":")?;
 	let signature = iterator.next_is(|token| is_path(token) && !is_declaration_keyword(token))?;

@@ -7,6 +7,8 @@
 /// for supported source families and processing behavior.
 pub struct AssetManager {
 	asset_handlers: Vec<Box<dyn DynAssetHandler>>,
+	/// The project rules every resource must pass before it is stored.
+	pub(in crate::asset) resource_validators: Vec<Box<dyn ResourceValidator>>,
 	/// The image pipeline every handler that produces images shares.
 	pub(in crate::asset) image_processor: ImageProcessor,
 	/// The generator of each material domain, such as `World` or `UI`, that every handler that bakes materials turns
@@ -197,6 +199,7 @@ impl AssetManager {
 
 		Self {
 			asset_handlers: Vec::with_capacity(8),
+			resource_validators: Vec::new(),
 			image_processor: ImageProcessor::default(),
 			program_generators: HashMap::default(),
 			program_transform: None,
@@ -381,6 +384,17 @@ impl AssetManager {
 		// The handler's options are an input of every bake it runs.
 		self.declare_setting(&asset_handler.setting_name(), asset_handler.identity());
 		self.asset_handlers.push(asset_handler);
+	}
+
+	/// Registers a project rule that every baked resource must pass before it is stored.
+	///
+	/// Validators run in registration order for each resource a bake stores, including generated dependencies. The
+	/// first rejection fails that bake with [`LoadErrors::ValidationFailed`] and nothing is stored for the resource.
+	/// Resources reused as current aren't checked again; force a rebuild to check a store against a new rule.
+	///
+	/// Next, bake inside [`Self::with_workers`].
+	pub fn add_resource_validator<T: ResourceValidator + 'static>(&mut self, validator: T) {
+		self.resource_validators.push(Box::new(validator));
 	}
 
 	/// Replaces the image processor every handler that produces images bakes with.
@@ -1799,6 +1813,7 @@ use super::{
 	StorageBackend,
 	bake_memory::{BakeAllocator, BakeMemoryBudget, MemoryLease},
 	handler::{AssetHandler, BakeContext, TrackingStorageBackend},
+	validation::ResourceValidator,
 	workers::AssetWorkers,
 };
 use crate::{

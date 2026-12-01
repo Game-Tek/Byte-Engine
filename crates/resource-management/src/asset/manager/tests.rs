@@ -1,4 +1,3 @@
-
 use std::{
 	future::Future,
 	sync::atomic::{AtomicUsize, Ordering},
@@ -228,8 +227,7 @@ impl AssetHandler for TestAssetHandler {
 				context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await
 			}
 			"failed.test" => {
-				context
-					.error("Test resource is malformed. The most likely cause is the intentionally invalid fixture data.");
+				context.error("Test resource is malformed. The most likely cause is the intentionally invalid fixture data.");
 
 				Err(LoadErrors::FailedToProcess)
 			}
@@ -1471,4 +1469,109 @@ async fn dropping_the_manager_after_its_bakes_releases_the_interceptor() {
 	drop(second);
 
 	assert!(received.is_disconnected(), "no bake should still hold the interceptor");
+}
+
+/// The `PayloadAssetHandler` struct stores a payload whose size and store path the asset ID selects.
+///
+/// `<size>.slice.payload` stores borrowed bytes, `<size>.owned.payload` stores an owned buffer,
+/// `<size>.stream.payload` writes through a transaction, and `parent.payload` depends on `2048.slice.payload`.
+struct PayloadAssetHandler;
+
+impl AssetHandler for PayloadAssetHandler {
+	fn can_handle(&self, id: &str) -> bool {
+		id == "payload"
+	}
+
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		let base = id.get_base();
+		let mut parts = base.as_ref().split('.');
+		let size_or_parent = parts.next().unwrap_or_default();
+
+		if size_or_parent == "parent" {
+			context.bake_dependency::<TestResource>("2048.slice.payload").await?;
+
+			return context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await;
+		}
+
+		let data = vec![0u8; size_or_parent.parse().expect("the fixture ID should start with a byte count")];
+		let resource = ProcessedAsset::new(id, TestResource {});
+
+		match parts.next() {
+			Some("slice") => context.store_primary(resource, &data).await,
+			Some("owned") => context.store_primary_owned(resource, data).await,
+			_ => {
+				let mut transaction = context.begin_resource(id, data.len()).await?;
+				transaction.write_all(&data).await.map_err(|_| LoadErrors::FailedToStore)?;
+				context.commit_primary(transaction, resource).await
+			}
+		}
+	}
+}
+
+/// The `MaxPayloadSize` struct rejects resources whose payload is larger than a byte limit, like a project rule.
+struct MaxPayloadSize(usize);
+
+impl crate::asset::validation::ResourceValidator for MaxPayloadSize {
+	fn validate(&self, _: &ProcessedAsset, payload_size: usize) -> Result<(), String> {
+		if payload_size <= self.0 {
+			return Ok(());
+		}
+		Err(format!(
+			"The payload is {payload_size} bytes, over the {}-byte limit.",
+			self.0
+		))
+	}
+}
+
+#[r#async::test]
+async fn validators_reject_oversized_resources_on_every_store_path_without_storing_them() {
+	let mut asset_manager = AssetManager::new(TestStorageBackend::new(), MemoryStorageBackend::new());
+	asset_manager.add_asset_handler(PayloadAssetHandler);
+	asset_manager.add_resource_validator(MaxPayloadSize(1024));
+
+	for path in ["slice", "owned", "stream"] {
+		let accepted = format!("1024.{path}.payload");
+		asset_manager
+			.bake(&accepted)
+			.await
+			.expect("a payload at the limit should bake");
+		assert!(
+			asset_manager
+				.memory_storage()
+				.read(ResourceId::new(&accepted))
+				.await
+				.is_some()
+		);
+
+		let rejected = format!("2048.{path}.payload");
+		assert_eq!(
+			asset_manager.bake(&rejected).await,
+			Err(LoadMessages::FailedToBake {
+				asset: rejected.clone(),
+				error: LoadErrors::ValidationFailed,
+			})
+		);
+		assert!(
+			asset_manager
+				.memory_storage()
+				.read(ResourceId::new(&rejected))
+				.await
+				.is_none()
+		);
+	}
+
+	// A rejected dependency fails the resource that needs it.
+	assert!(matches!(
+		asset_manager.bake("parent.payload").await,
+		Err(LoadMessages::FailedToBake {
+			error: LoadErrors::FailedToProcess,
+			..
+		})
+	));
+
+	#[cfg(debug_assertions)]
+	assert_eq!(
+		asset_manager.resource_trace().items("2048.slice.payload")[0].message(),
+		"Rejected resource '2048.slice.payload'. The payload is 2048 bytes, over the 1024-byte limit."
+	);
 }

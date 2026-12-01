@@ -1403,6 +1403,44 @@ mod tests {
 		);
 	}
 
+	/// Verifies `dfdx` and `dfdy` lower to their native screen-space derivative intrinsics on MSL, GLSL, and HLSL.
+	#[test]
+	fn screen_derivatives_lower_across_all_backends() {
+		let source = r#"
+			in_pos: input<vec3f, 0>;
+			main: fn () -> output { color: vec4f } {
+				let s: vec3f = dfdx(in_pos) + dfdy(in_pos);
+				return { color: vec4f(s.x, s.y, s.z, 1.0) };
+			}
+		"#;
+		let settings = ShaderGenerationSettings::fragment();
+		let builtins = besl::Builtins::new();
+
+		let msl = lower_fixture(source, &settings);
+		assert_string_contains!(msl, "dfdx(");
+		assert_string_contains!(msl, "dfdy(");
+
+		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected derivative fixture to link for GLSL");
+		let glsl_main = glsl_program.get_main().expect("Expected main");
+		let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
+			.minified(true)
+			.generate(&settings, &glsl_main)
+			.expect("Expected GLSL generation");
+		assert_string_contains!(glsl, "dFdx(");
+		assert_string_contains!(glsl, "dFdy(");
+
+		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected derivative fixture to link for HLSL");
+		let hlsl_main = hlsl_program.get_main().expect("Expected main");
+		let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
+			.minified(true)
+			.generate(&settings, &hlsl_main)
+			.expect("Expected HLSL generation");
+		assert_string_contains!(hlsl, "ddx(");
+		assert_string_contains!(hlsl, "ddy(");
+	}
+
 	#[test]
 	fn mesh_stage_uses_mesh_entry_point_and_mesh_push_constants() {
 		let builtins = besl::Builtins::new();

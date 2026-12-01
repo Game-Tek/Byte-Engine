@@ -274,7 +274,7 @@ fn call_violation(stage: Stages, name: &str, call: &str) -> Option<String> {
 			tile_docs()
 		));
 	}
-	if is_tile && matches!(call, "fwidth" | "sample") {
+	if is_tile && matches!(call, "fwidth" | "dfdx" | "dfdy" | "sample") {
 		return Some(format!(
 			"Tile shader `{name}` calls `{call}`. The most likely cause is fragment code moved into a tile shader, which has no screen derivatives. Sample with `texture_lod` instead. See {}.",
 			tile_docs()
@@ -615,5 +615,38 @@ mod tests {
 			"#,
 			"calls `fwidth`",
 		);
+		assert_rejected(
+			tile,
+			r#"
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				let d: f32 = dfdx(f32(input.thread_id.x));
+				write(lighting, input.thread_id, vec4f(d, 0.0, 0.0, 1.0));
+			}
+			"#,
+			"calls `dfdx`",
+		);
+		assert_rejected(
+			tile,
+			r#"
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				let d: f32 = dfdy(f32(input.thread_id.y));
+				write(lighting, input.thread_id, vec4f(d, 0.0, 0.0, 1.0));
+			}
+			"#,
+			"calls `dfdy`",
+		);
+		validate(
+			Stages::Fragment,
+			r#"
+			in_pos: input<vec3f, 0>;
+			main: fn () -> output { color: vec4f } {
+				let s: vec3f = dfdx(in_pos) + dfdy(in_pos);
+				return { color: vec4f(s.x, s.y, s.z, 1.0) };
+			}
+			"#,
+		)
+		.expect("Expected a fragment shader to call dfdx and dfdy");
 	}
 }

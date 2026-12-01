@@ -106,6 +106,11 @@ pub enum VmError {
 		expected_instruction: usize,
 		found_instruction: Option<usize>,
 	},
+	DivergentScreenDerivative {
+		lane: usize,
+		expected_instruction: usize,
+		found_instruction: Option<usize>,
+	},
 	DivergentSubgroupBroadcastLane {
 		lane: usize,
 		expected: u32,
@@ -394,6 +399,20 @@ impl std::fmt::Display for VmError {
 				None => write!(
 					f,
 					"Divergent subgroup collective in lane {lane}: expected instruction {expected_instruction} but the lane completed. The most likely cause is that subgroup control flow skipped a collective reached by peer lanes."
+				),
+			},
+			VmError::DivergentScreenDerivative {
+				lane,
+				expected_instruction,
+				found_instruction,
+			} => match found_instruction {
+				Some(found_instruction) => write!(
+					f,
+					"Divergent screen derivative in lane {lane}: expected instruction {expected_instruction} but found {found_instruction}. The most likely cause is calling `dfdx`, `dfdy`, or `fwidth` inside non-uniform control flow where lanes of a 2x2 pixel quad took different branches."
+				),
+				None => write!(
+					f,
+					"Divergent screen derivative in lane {lane}: expected instruction {expected_instruction} but the lane completed. The most likely cause is calling `dfdx`, `dfdy`, or `fwidth` after a peer lane in the same 2x2 pixel quad returned or discarded."
 				),
 			},
 			VmError::DivergentSubgroupBroadcastLane { lane, expected, found } => write!(

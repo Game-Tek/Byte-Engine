@@ -651,6 +651,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 						Self::translate_type(name)
 					}
 					"inversesqrt" => "rsqrt",
+					"dfdx" => "ddx",
+					"dfdy" => "ddy",
 					"subgroup_ballot" => "WaveActiveBallot",
 					"subgroup_ballot_any" => "_besl_subgroup_ballot_any",
 					"subgroup_ballot_find_lsb" => "_besl_subgroup_ballot_find_lsb",

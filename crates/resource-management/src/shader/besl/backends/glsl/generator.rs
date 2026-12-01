@@ -938,6 +938,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			_ => {
 				string.push_str(match name {
 					"atan2" => "atan",
+					"dfdx" => "dFdx",
+					"dfdy" => "dFdy",
 					"is_nan" => "isnan",
 					"is_infinite" => "isinf",
 					"is_finite" => "_besl_is_finite",

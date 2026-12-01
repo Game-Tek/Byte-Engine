@@ -394,7 +394,7 @@ impl<'p> EffectAnalysis<'p> {
 				| "atan2" | "floor" | "ceil"
 				| "round" | "round_to_i32"
 				| "fma" | "fract"
-				| "fwidth" | "radians"
+				| "fwidth" | "dfdx" | "dfdy" | "radians"
 				| "inversesqrt"
 				| "f32" | "u32"
 				| "smoothstep"

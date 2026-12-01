@@ -12,6 +12,7 @@ enum CollectiveBehavior {
 enum FrameOutcome {
 	WorkgroupBarrier(usize),
 	SubgroupCollective(usize),
+	ScreenDerivative(usize),
 	Complete(Option<Value>),
 }
 
@@ -23,6 +24,7 @@ enum ColdProgress {
 	Discard,
 	SuspendWorkgroupBarrier,
 	SuspendSubgroupCollective,
+	SuspendScreenDerivative,
 }
 
 /// The `WorkgroupLane` struct gives the scheduler one resumable frame and execution budget per invocation.
@@ -38,6 +40,7 @@ enum WorkgroupLaneStatus {
 	Running,
 	WorkgroupBarrier(usize),
 	SubgroupCollective(usize),
+	ScreenDerivative(usize),
 	Complete,
 }
 
@@ -50,6 +53,20 @@ fn subgroup_lane_groups(lanes: &[Lane], subgroup_size: u32) -> Vec<Vec<usize>> {
 			lanes.push(lane_index);
 		} else {
 			groups.push((subgroup_index, vec![lane_index]));
+		}
+	}
+	groups.into_iter().map(|(_, lanes)| lanes).collect()
+}
+
+/// Groups configured VM lanes into 2x2 pixel quads by `[thread_id.x / 2, thread_id.y / 2]`.
+fn quad_lane_groups(lanes: &[Lane]) -> Vec<Vec<usize>> {
+	let mut groups: Vec<([u32; 2], Vec<usize>)> = Vec::new();
+	for (lane_index, lane) in lanes.iter().enumerate() {
+		let quad_id = [lane.thread_id[0] / 2, lane.thread_id[1] / 2];
+		if let Some((_, lanes)) = groups.iter_mut().find(|(id, _)| *id == quad_id) {
+			lanes.push(lane_index);
+		} else {
+			groups.push((quad_id, vec![lane_index]));
 		}
 	}
 	groups.into_iter().map(|(_, lanes)| lanes).collect()
@@ -258,7 +275,9 @@ impl ExecutableProgram {
 		state.leave_call();
 		match outcome? {
 			FrameOutcome::Complete(_) => Ok(()),
-			FrameOutcome::WorkgroupBarrier(_) | FrameOutcome::SubgroupCollective(_) => unreachable!(
+			FrameOutcome::WorkgroupBarrier(_)
+			| FrameOutcome::SubgroupCollective(_)
+			| FrameOutcome::ScreenDerivative(_) => unreachable!(
 				"Unexpected suspended main frame. The most likely cause is that ignored or rejected shader collectives returned a scheduler-visible outcome."
 			),
 		}
@@ -295,6 +314,7 @@ impl ExecutableProgram {
 			return Err(VmError::InvalidSubgroupSize { size: subgroup_size });
 		}
 		let subgroups = subgroup_lane_groups(lanes, subgroup_size);
+		let quads = quad_lane_groups(lanes);
 
 		descriptors.begin_workgroup();
 		let mut running: Vec<WorkgroupLane<'_>> = Vec::with_capacity(lanes.len());
@@ -325,11 +345,17 @@ impl ExecutableProgram {
 						FrameOutcome::SubgroupCollective(instruction_index) => {
 							lane.status = WorkgroupLaneStatus::SubgroupCollective(instruction_index);
 						}
+						FrameOutcome::ScreenDerivative(instruction_index) => {
+							lane.status = WorkgroupLaneStatus::ScreenDerivative(instruction_index);
+						}
 						FrameOutcome::Complete(_) => lane.status = WorkgroupLaneStatus::Complete,
 					}
 				}
 
 				if self.resume_ready_subgroups(&mut running, &subgroups, subgroup_size)? {
+					continue;
+				}
+				if self.resume_ready_quads(&mut running, &quads)? {
 					continue;
 				}
 				if self.resume_workgroup_barrier(&mut running)? {
@@ -379,7 +405,10 @@ impl ExecutableProgram {
 							found_instruction: Some(found_instruction),
 						});
 					}
-					WorkgroupLaneStatus::Complete | WorkgroupLaneStatus::Running | WorkgroupLaneStatus::WorkgroupBarrier(_) => {
+					WorkgroupLaneStatus::Complete
+					| WorkgroupLaneStatus::Running
+					| WorkgroupLaneStatus::WorkgroupBarrier(_)
+					| WorkgroupLaneStatus::ScreenDerivative(_) => {
 						return Err(VmError::DivergentSubgroupCollective {
 							lane: *lane_index,
 							expected_instruction,
@@ -552,6 +581,122 @@ impl ExecutableProgram {
 		Ok(())
 	}
 
+	/// Resumes every 2x2 pixel quad whose active lanes reached the same screen-derivative instruction.
+	fn resume_ready_quads(&self, lanes: &mut [WorkgroupLane<'_>], quads: &[Vec<usize>]) -> Result<bool, VmError> {
+		let mut resumed = false;
+		for quad in quads {
+			let Some((first_lane, expected_instruction)) =
+				quad.iter().find_map(|lane_index| match lanes[*lane_index].status {
+					WorkgroupLaneStatus::ScreenDerivative(instruction_index) => Some((*lane_index, instruction_index)),
+					_ => None,
+				})
+			else {
+				continue;
+			};
+
+			for lane_index in quad {
+				match lanes[*lane_index].status {
+					WorkgroupLaneStatus::ScreenDerivative(found_instruction)
+						if found_instruction == expected_instruction => {}
+					WorkgroupLaneStatus::ScreenDerivative(found_instruction) => {
+						return Err(VmError::DivergentScreenDerivative {
+							lane: *lane_index,
+							expected_instruction,
+							found_instruction: Some(found_instruction),
+						});
+					}
+					WorkgroupLaneStatus::Complete
+					| WorkgroupLaneStatus::Running
+					| WorkgroupLaneStatus::WorkgroupBarrier(_)
+					| WorkgroupLaneStatus::SubgroupCollective(_) => {
+						return Err(VmError::DivergentScreenDerivative {
+							lane: *lane_index,
+							expected_instruction,
+							found_instruction: None,
+						});
+					}
+				}
+			}
+
+			self.resume_quad_derivative(lanes, quad, first_lane, expected_instruction)?;
+			resumed = true;
+		}
+		Ok(resumed)
+	}
+
+	/// Resolves one `dfdx`, `dfdy`, or `fwidth` instruction across every lane in a 2x2 pixel quad.
+	fn resume_quad_derivative(
+		&self,
+		lanes: &mut [WorkgroupLane<'_>],
+		quad: &[usize],
+		first_lane: usize,
+		instruction_index: usize,
+	) -> Result<(), VmError> {
+		let function_index = lanes[first_lane].frame.function_index;
+		let function = &self.functions[function_index];
+		let Instruction::Cold(cold_index) = function.instructions[instruction_index] else {
+			return Err(VmError::UnsupportedStatement {
+				message: "Expected a screen derivative instruction".to_string(),
+			});
+		};
+		let ColdInstruction::ScreenDerivative { register, value, kind } = &function.cold_instructions[cold_index as usize]
+		else {
+			return Err(VmError::UnsupportedStatement {
+				message: "Expected a screen derivative instruction".to_string(),
+			});
+		};
+
+		for lane_index in quad {
+			if lanes[*lane_index].frame.function_index != function_index
+				|| lanes[*lane_index].frame.instruction_index != instruction_index
+			{
+				return Err(VmError::DivergentScreenDerivative {
+					lane: *lane_index,
+					expected_instruction: instruction_index,
+					found_instruction: Some(lanes[*lane_index].frame.instruction_index),
+				});
+			}
+		}
+
+		// Snapshot every lane's input value before writing any destination register so peer lookups never alias.
+		let mut samples: Vec<([u32; 2], Value)> = Vec::with_capacity(quad.len());
+		for &lane_index in quad {
+			let lane = &lanes[lane_index];
+			let sample = read_slot(&lane.frame.registers[lane.frame.base..], *value)?
+				.to_value(&lane.frame.large_values, *value)?;
+			samples.push((lane.state.lane.thread_id, sample));
+		}
+
+		for (sample_idx, &lane_index) in quad.iter().enumerate() {
+			let (coord, own_value) = &samples[sample_idx];
+			let find = |target: [u32; 2]| samples.iter().find_map(|(c, v)| (*c == target).then_some(v));
+			let axis_difference = |a: [u32; 2], b: [u32; 2]| match (find(a), find(b)) {
+				(Some(first), Some(second)) => apply_arithmetic(ArithmeticOperator::Subtract, second, first),
+				_ => map_float_value(own_value, |_| 0.0),
+			};
+			let derivative = match kind {
+				ScreenDerivativeKind::Dfdx => axis_difference([coord[0] & !1, coord[1]], [coord[0] | 1, coord[1]])?,
+				ScreenDerivativeKind::Dfdy => axis_difference([coord[0], coord[1] & !1], [coord[0], coord[1] | 1])?,
+				ScreenDerivativeKind::Fwidth => {
+					let dx = axis_difference([coord[0] & !1, coord[1]], [coord[0] | 1, coord[1]])?;
+					let dy = axis_difference([coord[0], coord[1] & !1], [coord[0], coord[1] | 1])?;
+					let abs_dx = map_float_value(&dx, f32::abs)?;
+					let abs_dy = map_float_value(&dy, f32::abs)?;
+					apply_arithmetic(ArithmeticOperator::Add, &abs_dx, &abs_dy)?
+				}
+			};
+			let frame = &mut lanes[lane_index].frame;
+			SlotValue::write_ref(
+				&mut frame.registers[frame.base + *register],
+				&derivative,
+				&mut frame.large_values,
+			);
+			frame.instruction_index += 1;
+			lanes[lane_index].status = WorkgroupLaneStatus::Running;
+		}
+		Ok(())
+	}
+
 	/// Resumes a workgroup only when every invocation reached the same barrier.
 	fn resume_workgroup_barrier(&self, lanes: &mut [WorkgroupLane<'_>]) -> Result<bool, VmError> {
 		let Some((expected_function, expected_instruction)) = lanes.iter().find_map(|lane| match lane.status {
@@ -573,7 +718,10 @@ impl ExecutableProgram {
 						found_instruction: Some(found_instruction),
 					});
 				}
-				WorkgroupLaneStatus::Complete | WorkgroupLaneStatus::Running | WorkgroupLaneStatus::SubgroupCollective(_) => {
+				WorkgroupLaneStatus::Complete
+				| WorkgroupLaneStatus::Running
+				| WorkgroupLaneStatus::SubgroupCollective(_)
+				| WorkgroupLaneStatus::ScreenDerivative(_) => {
 					return Err(VmError::DivergentWorkgroupBarrier {
 						lane: lane_index,
 						expected_instruction,
@@ -604,7 +752,9 @@ impl ExecutableProgram {
 		state.leave_call();
 		match outcome? {
 			FrameOutcome::Complete(value) => Ok(value),
-			FrameOutcome::WorkgroupBarrier(_) | FrameOutcome::SubgroupCollective(_) => unreachable!(
+			FrameOutcome::WorkgroupBarrier(_)
+			| FrameOutcome::SubgroupCollective(_)
+			| FrameOutcome::ScreenDerivative(_) => unreachable!(
 				"Unexpected nested collective suspension. The most likely cause is that nested execution stopped rejecting shader collectives."
 			),
 		}
@@ -935,6 +1085,12 @@ impl ExecutableProgram {
 							frame.base = base;
 							frame.instruction_index = pc - 1;
 							return Ok(FrameOutcome::SubgroupCollective(pc - 1));
+						}
+						ColdProgress::SuspendScreenDerivative => {
+							frame.function_index = function_index;
+							frame.base = base;
+							frame.instruction_index = pc - 1;
+							return Ok(FrameOutcome::ScreenDerivative(pc - 1));
 						}
 					}
 				}
@@ -1283,6 +1439,17 @@ impl ExecutableProgram {
 						message: "Subgroup collectives inside called functions cannot participate in workgroup rendezvous"
 							.to_string(),
 					}),
+				};
+			}
+			ColdInstruction::ScreenDerivative { register, value, .. } => {
+				return match collective_behavior {
+					CollectiveBehavior::Suspend => Ok(ColdProgress::SuspendScreenDerivative),
+					CollectiveBehavior::Ignore | CollectiveBehavior::Reject => {
+						let input = read_slot(registers, *value)?.to_value(large_values, *value)?;
+						let zero = map_float_value(&input, |_| 0.0)?;
+						SlotValue::write_ref(&mut registers[*register], &zero, large_values);
+						Ok(ColdProgress::Advance)
+					}
 				};
 			}
 			ColdInstruction::WorkgroupBarrier => {

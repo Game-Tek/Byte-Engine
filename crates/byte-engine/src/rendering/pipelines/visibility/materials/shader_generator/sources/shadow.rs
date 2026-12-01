@@ -587,13 +587,17 @@ resolve_blended_sun_shadow: fn (
 	if (shadows.sun_parameters.virtual_shadows != 0) {
 		return 1.0;
 	}
+	let first_view: u32 = sun * 4 + 1;
+	// Surfaces past the last cascade receive no sun shadow: exit before loading any cascade matrix.
+	if (view_depth >= scene.views.views[first_view + 3].far) {
+		return 1.0;
+	}
 	// The suns' directions are in view space, where the contact-shadow trace marches them.
 	let view_normal: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(geometric_normal.x, geometric_normal.y, geometric_normal.z, 0.0);
 	let sun_direction: vec4f = shadows.sun_parameters.suns[sun];
 	let normal_offset: vec3f = directional_shadow_normal_offset(
 		geometric_normal, dot(view_normal, vec3f(sun_direction.x, sun_direction.y, sun_direction.z))
 	);
-	let first_view: u32 = sun * 4 + 1;
 	let shadow_map_width: f32 = f32(texture_size(shadows.directional_shadow_map).x);
 	// The resolve computes each cascade's scales once per workgroup. A pixel list has no workgroup to share them with.
 	let view_projection0: mat4f = scene.views.views[first_view].view_projection;

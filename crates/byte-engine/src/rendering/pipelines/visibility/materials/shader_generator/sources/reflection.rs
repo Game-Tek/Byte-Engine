@@ -261,7 +261,8 @@ trace_screen_space_reflection: fn (
 	// The cone's diameter, in mip-zero texels, per unit of `t`. A ray that meets a cell's nearest depth where the cell
 	// is no wider than the cone hits it there, at that mip, instead of descending to mip zero: the blurred light it
 	// reads can't tell the two apart, and rough rays take fewer reads.
-	let cone_cells_rate: f32 = 2.0 * cone_radius_rate * length(delta);
+	let delta_length: f32 = length(delta);
+	let cone_cells_rate: f32 = 2.0 * cone_radius_rate * delta_length;
 	// Start at the edge of the origin's texel, so the first read is not the ray's own pixel.
 	let t: f32 = reflection_cell_exit(vec2f(floor(start.x), floor(start.y)), 1.0, boundary, exit_offset, inverse_delta);
 	let level: u32 = 0;
@@ -269,6 +270,9 @@ trace_screen_space_reflection: fn (
 	// front of its first texels. A texel the ray is behind only counts as a hit once the ray was seen in front of the
 	// depth buffer.
 	let was_in_front: bool = false;
+	// Consecutive steps spent behind a foreground occluder at mip zero; after two 1-texel steps (preserving thin edges),
+	// the march doubles its step cell size so rays clear wide foreground rocks in O(log N) steps instead of crawling.
+	let behind_steps: u32 = 0;
 	let hit: bool = false;
 	// Rays that need more reads than `max_steps`, long paths through cluttered depth, miss and keep the environment.
 	let max_steps: u32 = material_evaluation.reflection_parameters.max_steps;
@@ -304,6 +308,7 @@ trace_screen_space_reflection: fn (
 		// no division.
 		if (scene_z == 0.0 || scene_z * inverse_z > 1.0) {
 			was_in_front = true;
+			behind_steps = 0;
 			// Still in front where it leaves the cell, the ray passes over it, and the next mip may hold open space.
 			// Depth is linear along the path, so between the two tests the ray stays in front too.
 			if (scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0) {
@@ -332,7 +337,16 @@ trace_screen_space_reflection: fn (
 			break;
 		}
 		was_in_front = false;
-		t = exit_t;
+		behind_steps = behind_steps + 1;
+		if (behind_steps > 2) {
+			let stride_level: u32 = min(behind_steps - 2, last_level);
+			let stride: f32 = uint_bits_to_float((127 + stride_level) << 23);
+			let inverse_stride: f32 = uint_bits_to_float((127 - stride_level) << 23);
+			let stride_cell: vec2f = vec2f(floor(position.x * inverse_stride), floor(position.y * inverse_stride));
+			t = reflection_cell_exit(stride_cell, stride, boundary, exit_offset, inverse_delta);
+		} else {
+			t = exit_t;
+		}
 	}
 	if (hit == false) {
 		return miss;
@@ -343,7 +357,7 @@ trace_screen_space_reflection: fn (
 	let hit_distance: f32 = ray_length * reflection_world_fraction(t, start_clip.w, end_z);
 	// The cone's radius at the hit, in full-resolution pixels: the screen path so far is `t` of `delta`, in
 	// half-resolution texels, and the light level is the mip whose texels are that wide.
-	let cone_radius: f32 = cone_radius_rate * length(delta) * t * 2.0;
+	let cone_radius: f32 = cone_radius_rate * delta_length * t * 2.0;
 	let light_level: f32 = min(log2(max(cone_radius, 1.0)), 6.0);
 	let radiance: vec4f = reflection_history_radiance(material_evaluation, origin + direction * hit_distance, level, light_level);
 	if (radiance.w == 0.0) {

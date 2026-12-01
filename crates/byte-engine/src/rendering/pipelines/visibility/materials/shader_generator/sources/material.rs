@@ -803,8 +803,11 @@ material_evaluation_suffix: fn () -> void {
 		}
 	}
 	// Environment maps store arbitrary units; the intensity calibrates them to the lux their Environment requests.
+	// Skip the irradiance cubemap fetch on near-black albedo surfaces (e.g. water) and pure metals unless translucent.
 	let indirect_diffuse_radiance: vec3f = screen_space_irradiance;
-	if (adds_environment_diffuse) {
+	let has_diffuse_response: bool = max(f32(albedo.x), max(f32(albedo.y), f32(albedo.z))) * (1.0 - f32(metalness)) > 0.0001
+		|| max(f32(translucency.x), max(f32(translucency.y), f32(translucency.z))) > 0.0;
+	if (adds_environment_diffuse && has_diffuse_response) {
 		indirect_diffuse_radiance = indirect_diffuse_radiance
 			+ sample_environment_irradiance(material_evaluation, vec3f(normal)) * (material_evaluation.lighting_data.environment_intensity * environment_visibility);
 	}

@@ -238,19 +238,13 @@ directional_shadow_blocker_cell: fn (
 // across the map, and the length of the first row of the cascade's orthographic projection is how many of those units
 // one meter spans.
 directional_shadow_texels_per_meter: fn (shadow_view_projection: mat4f, shadow_map_width: f32) -> f32 {
-	let world_x: vec4f = shadow_view_projection * vec4f(1.0, 0.0, 0.0, 0.0);
-	let world_y: vec4f = shadow_view_projection * vec4f(0.0, 1.0, 0.0, 0.0);
-	let world_z: vec4f = shadow_view_projection * vec4f(0.0, 0.0, 1.0, 0.0);
-	return length(vec3f(world_x.x, world_y.x, world_z.x)) * 0.5 * shadow_map_width;
+	return length(vec3f(shadow_view_projection[0].x, shadow_view_projection[1].x, shadow_view_projection[2].x)) * 0.5 * shadow_map_width;
 }
 
 // Returns how many units of stored depth one meter along the light spans in a directional cascade: the length of the
 // third row of its orthographic projection.
 directional_shadow_depth_per_meter: fn (shadow_view_projection: mat4f) -> f32 {
-	let world_x: vec4f = shadow_view_projection * vec4f(1.0, 0.0, 0.0, 0.0);
-	let world_y: vec4f = shadow_view_projection * vec4f(0.0, 1.0, 0.0, 0.0);
-	let world_z: vec4f = shadow_view_projection * vec4f(0.0, 0.0, 1.0, 0.0);
-	return length(vec3f(world_x.z, world_y.z, world_z.z));
+	return length(vec3f(shadow_view_projection[0].z, shadow_view_projection[1].z, shadow_view_projection[2].z));
 }
 
 // Returns the view index of one directional cascade from the light's four cascade views.

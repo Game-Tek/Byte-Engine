@@ -258,6 +258,27 @@ fn build_metal4_function_descriptor(
 	unsafe { Retained::cast_unchecked::<mtl::MTL4FunctionDescriptor>(specialized_function) }
 }
 
+/// Maps a portable blend mode to its Metal `(source_rgb, destination)` blend factors, or `None` when blending is
+/// disabled.
+///
+/// Alpha uses `One` for the source factor and the same destination factor, matching Vulkan and DX12.
+fn blend_factors(
+	blend: crate::resources::pipelines::raster::BlendMode,
+) -> Option<(mtl::MTLBlendFactor, mtl::MTLBlendFactor)> {
+	match blend {
+		crate::resources::pipelines::raster::BlendMode::None => None,
+		crate::resources::pipelines::raster::BlendMode::Alpha => {
+			Some((mtl::MTLBlendFactor::SourceAlpha, mtl::MTLBlendFactor::OneMinusSourceAlpha))
+		}
+		crate::resources::pipelines::raster::BlendMode::Premultiplied => {
+			Some((mtl::MTLBlendFactor::One, mtl::MTLBlendFactor::OneMinusSourceAlpha))
+		}
+		crate::resources::pipelines::raster::BlendMode::Additive => {
+			Some((mtl::MTLBlendFactor::One, mtl::MTLBlendFactor::One))
+		}
+	}
+}
+
 /// Configures the packed color outputs shared by Metal 4 vertex and mesh render descriptors.
 fn configure_metal4_render_targets(
 	color_attachments: &mtl::MTL4RenderPipelineColorAttachmentDescriptorArray,
@@ -274,21 +295,17 @@ fn configure_metal4_render_targets(
 		if !attachment.writes {
 			color_attachment.setWriteMask(mtl::MTLColorWriteMask::empty());
 		}
-		let source_color_factor = match attachment.blend {
-			crate::resources::pipelines::raster::BlendMode::None => {
-				color_attachment.setBlendingState(mtl::MTL4BlendState::Disabled);
-				continue;
-			}
-			crate::resources::pipelines::raster::BlendMode::Alpha => mtl::MTLBlendFactor::SourceAlpha,
-			crate::resources::pipelines::raster::BlendMode::Premultiplied => mtl::MTLBlendFactor::One,
+		let Some((source_color_factor, destination_factor)) = blend_factors(attachment.blend) else {
+			color_attachment.setBlendingState(mtl::MTL4BlendState::Disabled);
+			continue;
 		};
 		color_attachment.setBlendingState(mtl::MTL4BlendState::Enabled);
 		color_attachment.setRgbBlendOperation(mtl::MTLBlendOperation::Add);
 		color_attachment.setAlphaBlendOperation(mtl::MTLBlendOperation::Add);
 		color_attachment.setSourceRGBBlendFactor(source_color_factor);
-		color_attachment.setDestinationRGBBlendFactor(mtl::MTLBlendFactor::OneMinusSourceAlpha);
+		color_attachment.setDestinationRGBBlendFactor(destination_factor);
 		color_attachment.setSourceAlphaBlendFactor(mtl::MTLBlendFactor::One);
-		color_attachment.setDestinationAlphaBlendFactor(mtl::MTLBlendFactor::OneMinusSourceAlpha);
+		color_attachment.setDestinationAlphaBlendFactor(destination_factor);
 	}
 }
 
@@ -1149,5 +1166,24 @@ mod tests {
 		assert_eq!(super::utils::depth_compare(DepthCompare::NotEqual), mtl::MTLCompareFunction::NotEqual);
 		assert_eq!(super::utils::depth_compare(DepthCompare::Greater), mtl::MTLCompareFunction::Greater);
 		assert_eq!(super::utils::depth_compare(DepthCompare::Always), mtl::MTLCompareFunction::Always);
+	}
+
+	#[test]
+	fn blend_factors_map_every_blend_mode() {
+		use crate::resources::pipelines::raster::BlendMode;
+
+		assert_eq!(super::blend_factors(BlendMode::None), None);
+		assert_eq!(
+			super::blend_factors(BlendMode::Alpha),
+			Some((mtl::MTLBlendFactor::SourceAlpha, mtl::MTLBlendFactor::OneMinusSourceAlpha)),
+		);
+		assert_eq!(
+			super::blend_factors(BlendMode::Premultiplied),
+			Some((mtl::MTLBlendFactor::One, mtl::MTLBlendFactor::OneMinusSourceAlpha)),
+		);
+		assert_eq!(
+			super::blend_factors(BlendMode::Additive),
+			Some((mtl::MTLBlendFactor::One, mtl::MTLBlendFactor::One)),
+		);
 	}
 }

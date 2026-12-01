@@ -1332,6 +1332,77 @@ mod tests {
 		compile_natively(&shader, "besl-tile-fixture").await;
 	}
 
+	/// Verifies a tile shader that reads float and `r32ui` input attachments (including inside a helper) and uses
+	/// subgroup intrinsics lowers to an implicit imageblock with all color members, preserves non-written attachments
+	/// on output writes, and declares `simd_lane_id`.
+	#[test]
+	fn tile_stage_lowers_input_attachments_and_subgroups() {
+		let source = r#"
+			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 1 }>;
+			vis: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 2 }>;
+			lighting: output<vec4f, 0>;
+
+			read_albedo: fn () -> vec4f {
+				return load(albedo);
+			}
+
+			main: fn (input: StageInput) -> void {
+				let pixel: vec2u = input.thread_id;
+				let lane: u32 = subgroup_lane_index();
+				let vis_val: vec4u = load(vis);
+				let mask: vec4u = subgroup_ballot(vis_val.x != 0 && lane < 32);
+				let base: vec4f = read_albedo();
+				write(lighting, pixel, base + vec4f(f32(mask.x), 0.0, 0.0, 0.0));
+			}
+		"#;
+		let shader = lower_fixture(source, &ShaderGenerationSettings::tile(16, utils::Extent::square(16)));
+		assert_string_contains!(
+			shader,
+			"struct _besl_tile_outputs{float4 lighting [[color(0)]];float4 besl_binding_albedo [[color(1)]];uint besl_binding_vis [[color(2)]];};"
+		);
+		assert_string_contains!(shader, "uint simd_lane_id [[thread_index_in_simdgroup]]");
+		assert_string_contains!(shader, "_besl_subgroup_ballot(");
+		assert_string_contains!(
+			shader,
+			"tile_block.read(ushort2(gid.xy-threadgroup_position.xy*16u)).besl_binding_albedo"
+		);
+		assert_string_contains!(
+			shader,
+			"uint4(tile_block.read(ushort2(gid.xy-threadgroup_position.xy*16u)).besl_binding_vis,0u,0u,0u)"
+		);
+		// Writing the lone `lighting` output must still read-modify-write so attachments 1 and 2 are preserved.
+		assert_string_contains!(shader, "_besl_outputs=tile_block.read(ushort2(_besl_offset))");
+		assert_string_contains!(
+			shader,
+			"float4 read_albedo(uint3 gid,uint thread_index,uint3 threadgroup_position,constant _set0& set0,imageblock<_besl_tile_outputs, imageblock_layout_implicit> tile_block,uint2 output_extent)"
+		);
+	}
+
+	/// Verifies a tile shader that reads and writes the same float color attachment reuses the output's imageblock
+	/// member instead of emitting duplicate `[[color(0)]]` fields.
+	#[test]
+	fn tile_stage_deduplicates_shared_input_attachment_and_output_slot() {
+		let source = r#"
+			previous: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+			lighting: output<vec4f, 0>;
+
+			main: fn (input: StageInput) -> void {
+				let prev: vec4f = load(previous);
+				write(lighting, input.thread_id, prev + vec4f(1.0, 0.0, 0.0, 0.0));
+			}
+		"#;
+		let shader = lower_fixture(source, &ShaderGenerationSettings::tile(16, utils::Extent::square(16)));
+		assert_string_contains!(shader, "struct _besl_tile_outputs{float4 lighting [[color(0)]];};");
+		assert_string_contains!(
+			shader,
+			"tile_block.read(ushort2(gid.xy-threadgroup_position.xy*16u)).lighting"
+		);
+		assert!(
+			!shader.contains("besl_binding_previous"),
+			"Shared color slot must reuse the output field instead of duplicating [[color(0)]]: {shader}"
+		);
+	}
+
 	#[test]
 	fn mesh_stage_uses_mesh_entry_point_and_mesh_push_constants() {
 		let builtins = besl::Builtins::new();

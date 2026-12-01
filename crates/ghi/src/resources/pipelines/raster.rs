@@ -118,7 +118,8 @@ pub enum FillMode {
 	Wireframe,
 }
 
-#[derive(Clone, Copy, Default)]
+/// The `BlendMode` enum selects how a raster pipeline blends fragment output into a color attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
 	#[default]
 	None,
@@ -129,6 +130,8 @@ pub enum BlendMode {
 	/// An alpha of `0` adds the color, which suits emissive effects such as sparks, and an alpha of `1` covers what is
 	/// behind it. Both kinds can share one draw without sorting against each other only when they are additive.
 	Premultiplied,
+	/// Adds source and destination directly (`Src = One, Dst = One, Op = Add`) for both color and alpha.
+	Additive,
 }
 
 #[derive(Clone, Copy)]

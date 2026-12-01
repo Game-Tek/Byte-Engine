@@ -333,6 +333,7 @@ impl<'p> Generator<'p> {
 		main_function_node: &besl::NodeId,
 		push_constant: Option<&besl::NodeId>,
 		workgroups: &[&besl::NodeId],
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
@@ -346,6 +347,10 @@ impl<'p> Generator<'p> {
 		string.push_str("ushort2 _besl_tile_thread [[thread_position_in_threadgroup]]");
 		self.emit_separator(string);
 		string.push_str("uint2 _besl_tile_group [[threadgroup_position_in_grid]]");
+		if uses_simd_lane_id {
+			self.emit_separator(string);
+			string.push_str("uint simd_lane_id [[thread_index_in_simdgroup]]");
+		}
 		self.emit_separator(string);
 		let _ = write!(
 			string,

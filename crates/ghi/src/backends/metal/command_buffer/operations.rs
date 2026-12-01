@@ -4,7 +4,236 @@ use super::*;
 use crate::backends::metal::resources::acceleration_structures::{self as structures, BottomLevel, INSTANCE_DESCRIPTOR_SIZE};
 use crate::resources::rt::BuildState;
 
+/// Validates the tile size and threadgroup memory reservation passed to `start_tiled_render_pass`.
+fn validate_tiled_render_pass_config(tile: u32, threadgroup_memory: u32) -> Result<TilePassConfig, String> {
+	if !matches!(tile, 16 | 32) {
+		return Err(format!(
+			"Invalid Metal render-pass tile size {tile}. The most likely cause is a tile size Metal render passes do not accept. Pass 16 or 32 to start_tiled_render_pass."
+		));
+	}
+	if !threadgroup_memory.is_multiple_of(16) {
+		return Err(format!(
+			"Invalid Metal render-pass threadgroup memory reservation {threadgroup_memory}. The most likely cause is a byte count not rounded up to Metal's 16-byte alignment. Round threadgroup_memory up to a multiple of 16."
+		));
+	}
+	Ok(TilePassConfig {
+		tile,
+		threadgroup_memory_bytes: threadgroup_memory,
+	})
+}
+
+/// Validates that a tile pipeline matches the open render pass's tile configuration and color attachment formats.
+fn validate_in_pass_tile_pipeline(
+	pass_tile_config: Option<TilePassConfig>,
+	pass_color_formats: &[crate::Formats],
+	tile_size: u32,
+	threadgroup_memory: &[u32],
+	pipeline_outputs: &[crate::Formats],
+) -> Result<(), String> {
+	let Some(config) = pass_tile_config else {
+		return Err(format!(
+			"Metal in-pass tile dispatch requires a tiled render pass. The most likely cause is calling bind_tile_pipeline inside a pass opened with start_render_pass instead of start_tiled_render_pass. Start the pass with start_tiled_render_pass(..., {tile_size}, ...)."
+		));
+	};
+	if config.tile != tile_size {
+		return Err(format!(
+			"Metal in-pass tile pipeline expects {tile_size}x{tile_size} tiles, but the render pass was started with {}x{} tiles. The most likely cause is a mismatch between the tile shader's tile size and start_tiled_render_pass. Pass {tile_size} as the tile size to start_tiled_render_pass.",
+			config.tile, config.tile,
+		));
+	}
+	let required_memory: u32 = threadgroup_memory.iter().sum();
+	if required_memory > config.threadgroup_memory_bytes {
+		return Err(format!(
+			"Metal in-pass tile pipeline requires {required_memory} bytes of threadgroup memory, but the render pass reserved only {} bytes. The most likely cause is under-sizing the reservation passed to start_tiled_render_pass. Reserve at least {required_memory} bytes in start_tiled_render_pass.",
+			config.threadgroup_memory_bytes,
+		));
+	}
+	if pass_color_formats != pipeline_outputs {
+		return Err(format!(
+			"Metal in-pass tile pipeline color formats {pipeline_outputs:?} do not match the open render pass color attachments {pass_color_formats:?}. The most likely cause is omitting an attachment format or ordering them differently from start_tiled_render_pass. Create the tile pipeline with every color attachment format of the render pass in attachment order."
+		));
+	}
+	Ok(())
+}
+
 impl CommandBufferRecording<'_> {
+	/// Opens a raster render pass, optionally locking tile dimensions and reserving threadgroup memory for in-pass
+	/// tile dispatches.
+	fn open_render_pass(
+		&mut self,
+		operation: &str,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+		tile_config: Option<TilePassConfig>,
+	) -> &mut Self {
+		self.end_encoder_outside_render_pass(operation);
+
+		let render_target_array_length =
+			graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(attachments);
+		let layered = attachments.first().is_some_and(|attachment| attachment.is_layered());
+		let attachments = attachments
+			.iter()
+			.map(|attachment| {
+				// A swapchain resolves to its image for this frame, which presentation copies to the drawable.
+				let surface = self.surface(attachment.target, 0).expect(MISSING_SURFACE);
+				if let Some(layer) = attachment.layer {
+					assert!(
+						layer < surface.array_layers,
+						"Render-pass attachment layer is out of bounds. The most likely cause is that the selected layer does not exist in the target image. layer={layer}, available_layers={}",
+						surface.array_layers,
+					);
+				}
+				let layer_count = attachment.layer_count();
+				assert!(
+					attachment.first_layer + layer_count <= surface.array_layers,
+					"Render-pass attachment layer range is out of bounds. The most likely cause is that layered rendering requested layers the target image does not provide. first_layer={}, requested_layers={layer_count}, available_layers={}",
+					attachment.first_layer,
+					surface.array_layers,
+				);
+				// A layer of an array image is rendered through a 2D view of that layer, and a layer range that does not start
+				// at the first layer through a 2D array view of that range.
+				let (texture, format, first) = (&surface.texture, surface.format, attachment.first_layer);
+				let view = match attachment.layer {
+					Some(layer) if surface.array_layers > 1 => Some(texture_view(texture, format, 0, layer..layer + 1, false)),
+					None if first > 0 => Some(texture_view(texture, format, 0, first..first + layer_count, true)),
+					_ => None,
+				};
+				(attachment, surface, view)
+			})
+			.collect::<SmallVec<[_; 8]>>();
+
+		let rpd = mtl::MTL4RenderPassDescriptor::new();
+		if layered {
+			rpd.setRenderTargetArrayLength(render_target_array_length as _);
+		}
+		// A pass without attachments rasterizes at the extent the caller gives, with one sample per pixel. Its fragments
+		// write only through storage resources, such as image atomics.
+		if attachments.is_empty() {
+			rpd.setRenderTargetWidth(extent.width() as _);
+			rpd.setRenderTargetHeight(extent.height() as _);
+			// SAFETY: one sample per pixel is a count every Metal device supports.
+			unsafe { rpd.setDefaultRasterSampleCount(1) };
+		}
+
+		let mut color_index = 0;
+		let mut has_read_only_depth = false;
+		let mut color_formats = SmallVec::<[crate::Formats; 8]>::new();
+		for (attachment, surface, view) in &attachments {
+			assert!(
+				!attachment.read_only || surface.format.is_depth(),
+				"Invalid read-only Metal attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
+			);
+			has_read_only_depth |= attachment.read_only;
+			if !surface.format.is_depth() {
+				color_formats.push(surface.format);
+			}
+			let target = view.as_ref().unwrap_or(&surface.texture);
+			// Attachment tracking retains the texture, but a layer view is a separate object nothing else retains.
+			if let Some(view) = view {
+				self.command_buffer.retain_allocation(&**view);
+			}
+			attach(
+				&rpd,
+				&mut color_index,
+				target,
+				surface.format,
+				attachment.clear_value(),
+				utils::load_action(attachment.load),
+				utils::store_action(attachment.store),
+			);
+		}
+
+		if let Some(config) = tile_config {
+			rpd.setTileWidth(config.tile as _);
+			rpd.setTileHeight(config.tile as _);
+			if config.threadgroup_memory_bytes > 0 {
+				rpd.setThreadgroupMemoryLength(config.threadgroup_memory_bytes as _);
+			}
+		}
+
+		let rce = self.command_buffer.renderCommandEncoderWithDescriptor(&rpd).expect(
+			"Metal 4 render command encoder creation failed. The most likely cause is that the command buffer could not start the render pass.",
+		);
+		let mut render_pass = RenderPass::new(rce, extent);
+		render_pass.has_read_only_depth = has_read_only_depth;
+		render_pass.color_formats = color_formats;
+		render_pass.tile_config = tile_config;
+		self.begin_encoder(
+			ActiveEncoder::Render(render_pass),
+			"Render",
+			attachments.iter().map(|(_, surface, _)| surface.image),
+		);
+
+		let stages = if tile_config.is_some() {
+			mtl::MTLStages::Fragment | mtl::MTLStages::Tile
+		} else {
+			mtl::MTLStages::Fragment
+		};
+		self.track_render_attachments(
+			attachments
+				.iter()
+				.map(|(attachment, surface, _)| (*attachment, surface.image)),
+			stages,
+		);
+
+		let rce = self.render_encoder(operation);
+		rce.setViewport(mtl::MTLViewport {
+			originX: 0.0,
+			originY: 0.0,
+			width: extent.width() as f64,
+			height: extent.height() as f64,
+			znear: 0.0,
+			zfar: 1.0,
+		});
+		rce.setScissorRect(mtl::MTLScissorRect {
+			x: 0,
+			y: 0,
+			width: extent.width() as _,
+			height: extent.height() as _,
+		});
+
+		self
+	}
+
+	/// Binds the open pass's extent and the bound tile pipeline's threadgroup memory arguments, then dispatches one
+	/// threadgroup per tile without ending the render encoder.
+	fn encode_tile_dispatch(&mut self, operation: &str) {
+		self.note_command();
+		self.prepare_draw(operation, []);
+		let pipeline_handle = self.bound_pipeline.unwrap_or_else(|| {
+			panic!(
+				"No pipeline bound. The most likely cause is that {operation} was called before binding a tile pipeline."
+			)
+		});
+		// The pipelines outlive the recording, so the tile state does not borrow `self`.
+		let pipelines = self.device.pipelines;
+		let tile = pipelines[pipeline_handle.index() as usize].tile().unwrap_or_else(|| {
+			panic!(
+				"Metal {operation} found no tile pipeline bound. The most likely cause is that a non-tile pipeline was bound before dispatching tiles. Bind a tile pipeline with bind_tile_pipeline or start_tile_pass."
+			)
+		});
+		let threads = tile.threads;
+		let extent = self.render_pass(operation).extent;
+		let extent = [extent.width(), extent.height()];
+		let (page, offset) = self
+			.commit
+			.upload_arena
+			.upload(self.device.metal_device, bytemuck::bytes_of(&extent));
+		let address = page.gpu_address + offset as u64;
+		self.command_buffer.retain_allocation(&*page.buffer);
+		self.set_stage_buffer_address(ArgumentTableStage::Tile, TILE_EXTENT_BINDING_INDEX, address);
+
+		let encoder = self.render_encoder(operation);
+		// Threadgroup arguments follow one another in the memory the pass reserved.
+		let mut tg_offset = 0;
+		for (index, &length) in tile.threadgroup_memory.iter().enumerate() {
+			// SAFETY: Every length and so every offset is a multiple of 16, and they sum within the pass's reservation.
+			unsafe { encoder.setThreadgroupMemoryLength_offset_atIndex(length as _, tg_offset as _, index as _) };
+			tg_offset += length;
+		}
+		encoder.dispatchThreadsPerTile(utils::mtl_size(threads));
+	}
+
 	/// Records one copy of a transfer source, or another frame's copy of a per-frame image, into shared staging.
 	fn record_texture_transfer(
 		&mut self,
@@ -457,114 +686,19 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		extent: Extent,
 		attachments: &[graphics_hardware_interface::AttachmentInformation],
 	) -> &mut impl RasterizationRenderPassMode {
-		self.end_encoder_outside_render_pass("start_render_pass");
+		self.open_render_pass("start_render_pass", extent, attachments, None)
+	}
 
-		let render_target_array_length =
-			graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(attachments);
-		let layered = attachments.first().is_some_and(|attachment| attachment.is_layered());
-		let attachments = attachments
-			.iter()
-			.map(|attachment| {
-				// A swapchain resolves to its image for this frame, which presentation copies to the drawable.
-				let surface = self.surface(attachment.target, 0).expect(MISSING_SURFACE);
-				if let Some(layer) = attachment.layer {
-					assert!(
-						layer < surface.array_layers,
-						"Render-pass attachment layer is out of bounds. The most likely cause is that the selected layer does not exist in the target image. layer={layer}, available_layers={}",
-						surface.array_layers,
-					);
-				}
-				let layer_count = attachment.layer_count();
-				assert!(
-					attachment.first_layer + layer_count <= surface.array_layers,
-					"Render-pass attachment layer range is out of bounds. The most likely cause is that layered rendering requested layers the target image does not provide. first_layer={}, requested_layers={layer_count}, available_layers={}",
-					attachment.first_layer,
-					surface.array_layers,
-				);
-				// A layer of an array image is rendered through a 2D view of that layer, and a layer range that does not start
-				// at the first layer through a 2D array view of that range.
-				let (texture, format, first) = (&surface.texture, surface.format, attachment.first_layer);
-				let view = match attachment.layer {
-					Some(layer) if surface.array_layers > 1 => Some(texture_view(texture, format, 0, layer..layer + 1, false)),
-					None if first > 0 => Some(texture_view(texture, format, 0, first..first + layer_count, true)),
-					_ => None,
-				};
-				(attachment, surface, view)
-			})
-			.collect::<SmallVec<[_; 8]>>();
-
-		let rpd = mtl::MTL4RenderPassDescriptor::new();
-		if layered {
-			rpd.setRenderTargetArrayLength(render_target_array_length as _);
-		}
-		// A pass without attachments rasterizes at the extent the caller gives, with one sample per pixel. Its fragments
-		// write only through storage resources, such as image atomics.
-		if attachments.is_empty() {
-			rpd.setRenderTargetWidth(extent.width() as _);
-			rpd.setRenderTargetHeight(extent.height() as _);
-			// SAFETY: one sample per pixel is a count every Metal device supports.
-			unsafe { rpd.setDefaultRasterSampleCount(1) };
-		}
-
-		let mut color_index = 0;
-		let mut has_read_only_depth = false;
-		for (attachment, surface, view) in &attachments {
-			assert!(
-				!attachment.read_only || surface.format.is_depth(),
-				"Invalid read-only Metal attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
-			);
-			has_read_only_depth |= attachment.read_only;
-			let target = view.as_ref().unwrap_or(&surface.texture);
-			// Attachment tracking retains the texture, but a layer view is a separate object nothing else retains.
-			if let Some(view) = view {
-				self.command_buffer.retain_allocation(&**view);
-			}
-			attach(
-				&rpd,
-				&mut color_index,
-				target,
-				surface.format,
-				attachment.clear_value(),
-				utils::load_action(attachment.load),
-				utils::store_action(attachment.store),
-			);
-		}
-
-		let rce = self.command_buffer.renderCommandEncoderWithDescriptor(&rpd).expect(
-			"Metal 4 render command encoder creation failed. The most likely cause is that the command buffer could not start the render pass.",
-		);
-		let mut render_pass = RenderPass::new(rce, extent);
-		render_pass.has_read_only_depth = has_read_only_depth;
-		self.begin_encoder(
-			ActiveEncoder::Render(render_pass),
-			"Render",
-			attachments.iter().map(|(_, surface, _)| surface.image),
-		);
-
-		self.track_render_attachments(
-			attachments
-				.iter()
-				.map(|(attachment, surface, _)| (*attachment, surface.image)),
-			mtl::MTLStages::Fragment,
-		);
-
-		let rce = self.render_encoder("start_render_pass");
-		rce.setViewport(mtl::MTLViewport {
-			originX: 0.0,
-			originY: 0.0,
-			width: extent.width() as f64,
-			height: extent.height() as f64,
-			znear: 0.0,
-			zfar: 1.0,
-		});
-		rce.setScissorRect(mtl::MTLScissorRect {
-			x: 0,
-			y: 0,
-			width: extent.width() as _,
-			height: extent.height() as _,
-		});
-
-		self
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+		tile: u32,
+		threadgroup_memory: u32,
+	) -> &mut impl RasterizationRenderPassMode {
+		let config = validate_tiled_render_pass_config(tile, threadgroup_memory)
+			.unwrap_or_else(|message| panic!("{message}"));
+		self.open_render_pass("start_tiled_render_pass", extent, attachments, Some(config))
 	}
 
 	/// Starts a render pass whose tile size is the pipeline's tile, with the pipeline's threadgroup memory reserved,
@@ -624,13 +758,6 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		let encoder = self.command_buffer.renderCommandEncoderWithDescriptor(&rpd).expect(
 			"Metal 4 render command encoder creation failed. The most likely cause is that the command buffer could not start the tile pass.",
 		);
-		// Threadgroup arguments follow one another in the memory the pass reserves.
-		let mut offset = 0;
-		for (index, &length) in tile.threadgroup_memory.iter().enumerate() {
-			// SAFETY: Every length and so every offset is a multiple of 16, and they sum to the pass's reservation.
-			unsafe { encoder.setThreadgroupMemoryLength_offset_atIndex(length as _, offset as _, index as _) };
-			offset += length;
-		}
 		self.begin_encoder(
 			ActiveEncoder::Render(RenderPass::new(encoder, extent)),
 			"Tile",
@@ -969,6 +1096,33 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		self.bind_pipeline(pipeline_handle)
 	}
 
+	fn bind_tile_pipeline(
+		&mut self,
+		pipeline_handle: graphics_hardware_interface::PipelineHandle,
+	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
+		let tile = self.device.pipelines[pipeline_handle.index() as usize].tile().unwrap_or_else(|| {
+			panic!(
+				"Metal bind_tile_pipeline received pipeline {pipeline_handle:?}, which is not a tile pipeline. The most likely cause is that a raster or compute pipeline handle was passed. Create the pipeline with create_tile_pipeline."
+			)
+		});
+		let pass = self.render_pass("bind_tile_pipeline");
+		if let Err(message) = validate_in_pass_tile_pipeline(
+			pass.tile_config,
+			&pass.color_formats,
+			tile.tile,
+			&tile.threadgroup_memory,
+			&tile.outputs,
+		) {
+			panic!("{message}");
+		}
+		self.bind_pipeline(pipeline_handle)
+	}
+
+	fn dispatch_tile_threads(&mut self) {
+		self.encode_tile_dispatch("dispatch_tile_threads");
+		self.record_render_attachment_writes();
+	}
+
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[crate::BufferDescriptor]) {
 		assert!(
 			buffer_descriptors.len() <= PUSH_CONSTANT_BINDING_INDEX as usize,
@@ -1292,27 +1446,7 @@ impl BoundComputePipelineMode for CommandBufferRecording<'_> {
 impl BoundTilePipelineMode for CommandBufferRecording<'_> {
 	/// Binds the outputs' extent for the tile function's edge checks, then dispatches its threads for every tile.
 	fn dispatch_tiles(&mut self) {
-		self.note_command();
-		self.prepare_draw("dispatch_tiles", []);
-		let pipeline_handle = self.bound_pipeline.expect(
-			"No pipeline bound. The most likely cause is that dispatch_tiles was called outside a tile pass started with start_tile_pass.",
-		);
-		let tile = self.device.pipelines[pipeline_handle.index() as usize].tile().expect(
-			"Metal dispatch_tiles found no tile pipeline bound. The most likely cause is that another pipeline was bound after start_tile_pass. Record each tile pass with the pipeline it started with.",
-		);
-		let threads = tile.threads;
-		let extent = self.render_pass("dispatch_tiles").extent;
-		let extent = [extent.width(), extent.height()];
-		let (page, offset) = self
-			.commit
-			.upload_arena
-			.upload(self.device.metal_device, bytemuck::bytes_of(&extent));
-		let address = page.gpu_address + offset as u64;
-		self.command_buffer.retain_allocation(&*page.buffer);
-		self.set_stage_buffer_address(ArgumentTableStage::Tile, TILE_EXTENT_BINDING_INDEX, address);
-
-		self.render_encoder("dispatch_tiles")
-			.dispatchThreadsPerTile(utils::mtl_size(threads));
+		self.encode_tile_dispatch("dispatch_tiles");
 		// Ending the pass records its attachment writes.
 		self.end_encoder();
 	}
@@ -1399,5 +1533,67 @@ impl CommandBufferRecording<'_> {
 		let submitted = self.commit.queue.submit_batch(self.commit.queue_handle, commands);
 		// The synchronizer owns the submitted batch until its completion message arrives.
 		self.commit.synchronizers.resource_mut(synchronizer).signal(submitted);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{TilePassConfig, validate_in_pass_tile_pipeline, validate_tiled_render_pass_config};
+	use crate::Formats;
+
+	#[test]
+	fn tiled_render_pass_config_accepts_valid_tile_sizes_and_alignment() {
+		assert_eq!(
+			validate_tiled_render_pass_config(16, 0).expect("16x16 with 0 bytes should succeed"),
+			TilePassConfig {
+				tile: 16,
+				threadgroup_memory_bytes: 0,
+			},
+		);
+		assert_eq!(
+			validate_tiled_render_pass_config(32, 256).expect("32x32 with 256 bytes should succeed"),
+			TilePassConfig {
+				tile: 32,
+				threadgroup_memory_bytes: 256,
+			},
+		);
+	}
+
+	#[test]
+	fn tiled_render_pass_config_rejects_invalid_tile_sizes_and_alignment() {
+		assert!(validate_tiled_render_pass_config(8, 0).is_err());
+		assert!(validate_tiled_render_pass_config(64, 0).is_err());
+		assert!(validate_tiled_render_pass_config(16, 12).is_err());
+		assert!(validate_tiled_render_pass_config(32, 24).is_err());
+	}
+
+	#[test]
+	fn in_pass_tile_pipeline_validation_checks_pass_config_memory_and_formats() {
+		let formats = [Formats::RGBA16F, Formats::RGBA16F, Formats::U32];
+		let config = TilePassConfig {
+			tile: 16,
+			threadgroup_memory_bytes: 64,
+		};
+
+		validate_in_pass_tile_pipeline(Some(config), &formats, 16, &[32, 32], &formats)
+			.expect("matching tile config, memory, and color formats should succeed");
+		validate_in_pass_tile_pipeline(Some(config), &formats, 16, &[], &formats)
+			.expect("pipeline using less than reserved threadgroup memory should succeed");
+
+		let error = validate_in_pass_tile_pipeline(None, &formats, 16, &[], &formats)
+			.expect_err("non-tiled render pass must be rejected");
+		assert!(error.contains("start_tiled_render_pass"));
+
+		let error = validate_in_pass_tile_pipeline(Some(config), &formats, 32, &[], &formats)
+			.expect_err("tile size mismatch must be rejected");
+		assert!(error.contains("32x32"));
+
+		let error = validate_in_pass_tile_pipeline(Some(config), &formats, 16, &[48, 32], &formats)
+			.expect_err("under-reserved threadgroup memory must be rejected");
+		assert!(error.contains("80 bytes"));
+
+		let error = validate_in_pass_tile_pipeline(Some(config), &formats, 16, &[], &[Formats::RGBA16F])
+			.expect_err("mismatched color attachment formats must be rejected");
+		assert!(error.contains("color formats"));
 	}
 }

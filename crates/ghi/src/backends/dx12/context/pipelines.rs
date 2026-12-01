@@ -425,6 +425,7 @@ impl Device {
 			pipelines::raster::BlendMode::None => (false, D3D12_BLEND_ONE, D3D12_BLEND_ZERO),
 			pipelines::raster::BlendMode::Alpha => (true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA),
 			pipelines::raster::BlendMode::Premultiplied => (true, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA),
+			pipelines::raster::BlendMode::Additive => (true, D3D12_BLEND_ONE, D3D12_BLEND_ONE),
 		};
 		D3D12_RENDER_TARGET_BLEND_DESC {
 			BlendEnable: BOOL(blend_enable as i32),

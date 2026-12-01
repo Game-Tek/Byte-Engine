@@ -229,6 +229,7 @@ pub(crate) fn build_raster_pipeline(
 				BlendMode::None => (false, vk::BlendFactor::ONE, vk::BlendFactor::ZERO),
 				BlendMode::Alpha => (true, vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
 				BlendMode::Premultiplied => (true, vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+				BlendMode::Additive => (true, vk::BlendFactor::ONE, vk::BlendFactor::ONE),
 			};
 			// An unwritten attachment keeps what earlier draws of the pass wrote, which later draws read back.
 			let color_write_mask = if attachment.writes {

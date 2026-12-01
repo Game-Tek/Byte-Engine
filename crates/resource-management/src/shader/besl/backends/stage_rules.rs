@@ -35,8 +35,10 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 	if matches!(stage, Stages::ClosestHit) {
 		validate_closest_hit_descriptors(name, program)?;
 	}
-	if !matches!(stage, Stages::Fragment) {
-		validate_no_input_attachments(stage, name, program)?;
+	match stage {
+		Stages::Fragment => {}
+		Stages::Tile { tile, local_size } => validate_tile_input_attachments(tile, local_size, name, program)?,
+		_ => validate_no_input_attachments(stage, name, program)?,
 	}
 
 	// The first rule the code breaks, found by one walk over `main` and every function it calls.
@@ -105,9 +107,9 @@ fn validate_closest_hit_descriptors(name: &str, program: &besl::Program) -> Resu
 	))
 }
 
-/// Rejects an input attachment in the sets of a shader that isn't a fragment shader, the only stage that runs at a
-/// pixel of a render pass. The sets are those `main` takes, whether or not code reads the attachment, because the
-/// backends declare a set's every binding.
+/// Rejects an input attachment in the sets of a shader that isn't a fragment or tile shader, the only stages that
+/// run inside a render pass over pixel attachments. The sets are those `main` takes, whether or not code reads the
+/// attachment, because the backends declare a set's every binding.
 fn validate_no_input_attachments(stage: Stages, name: &str, program: &besl::Program) -> Result<(), String> {
 	let sets = crate::shader::besl::evaluation::collect_set_nodes(program, &program.root())?;
 	let Some(attachment) = sets.iter().flat_map(|set| &set.nodes).find(|node| {
@@ -123,10 +125,69 @@ fn validate_no_input_attachments(stage: Stages, name: &str, program: &besl::Prog
 	};
 	let attachment = program[attachment].get_name().map_or("<unnamed>", |name| program.text(name));
 	Err(format!(
-		"{stage} shader `{name}` declares input attachment `{attachment}`. The most likely cause is a layer with an input attachment taken by a shader that doesn't shade a pixel, or a `.besl.bead` file with the wrong `stage`. Read the attachment only in a `Fragment` shader: move `{attachment}` to a layer only fragment shaders take, or set `stage` to `Fragment`. See {}.",
+		"{stage} shader `{name}` declares input attachment `{attachment}`. The most likely cause is a layer with an input attachment taken by a shader that doesn't shade a pixel, or a `.besl.bead` file with the wrong `stage`. Read the attachment only in a `Fragment` or `Tile` shader: move `{attachment}` to a layer only fragment or tile shaders take, or set `stage` to `Fragment` or `Tile`. See {}.",
 		crate::online_docs_url(INPUT_ATTACHMENTS_DOCS_PATH),
 		stage = stage_name(stage),
 	))
+}
+
+/// Checks the extra rules a tile shader's input attachments must satisfy: one thread per tile pixel so `load` reads
+/// the thread's own pixel in the implicit imageblock, and no `r32ui` input attachment sharing a color slot with a
+/// `vec4f` output.
+fn validate_tile_input_attachments(
+	tile: u32,
+	local_size: utils::Extent,
+	name: &str,
+	program: &besl::Program,
+) -> Result<(), String> {
+	let sets = crate::shader::besl::evaluation::collect_set_nodes(program, &program.root())?;
+	let mut input_attachments = Vec::new();
+	for node in sets.iter().flat_map(|set| &set.nodes) {
+		if let besl::Nodes::Binding {
+			name: binding_name,
+			r#type: besl::BindingTypes::InputAttachment { texels, attachment },
+			..
+		} = program[*node].node()
+		{
+			input_attachments.push((program.text(*binding_name), *texels, *attachment));
+		}
+	}
+	if input_attachments.is_empty() {
+		return Ok(());
+	}
+	if local_size.width() != tile || local_size.height() != tile {
+		let (first, _, _) = input_attachments[0];
+		return Err(format!(
+			"Tile shader `{name}` declares input attachment `{first}` with workgroup {}x{} on a {tile}x{tile} tile. The most likely cause is a workgroup smaller than the tile size, so `load` has no unique pixel per thread. Match `local_size` to `tile` ({tile}x{tile}), or remove the input attachment. See {}.",
+			local_size.width(),
+			local_size.height(),
+			crate::online_docs_url(INPUT_ATTACHMENTS_DOCS_PATH),
+		));
+	}
+	// An implicit imageblock cannot bind both `uint` (`r32ui`) and `float4` (`output<vec4f, N>`) to the same color index.
+	let mut output_locations: [Option<&str>; 8] = [None; 8];
+	for output in super::tile::collect_outputs(program) {
+		if let besl::Nodes::Output {
+			name: output_name,
+			location,
+			..
+		} = program[output].node()
+			&& let Some(slot) = output_locations.get_mut(usize::from(*location))
+		{
+			*slot = Some(program.text(*output_name));
+		}
+	}
+	for (binding_name, texels, attachment) in input_attachments {
+		if texels.is_some()
+			&& let Some(Some(output_name)) = output_locations.get(usize::from(attachment))
+		{
+			return Err(format!(
+				"Tile shader `{name}` reads unsigned input attachment `{binding_name}` and writes `vec4f` output `{output_name}` at attachment {attachment}. The most likely cause is an `r32ui` input attachment sharing a color slot with a floating-point output, which cannot share one imageblock member. Give `{output_name}` a different color attachment location. See {}.",
+				crate::online_docs_url(TILE_ENTRY_DOCS_PATH),
+			));
+		}
+	}
+	Ok(())
 }
 
 /// Returns the error for the stage rule that `node` breaks, or `None` when it breaks none.
@@ -213,9 +274,9 @@ fn call_violation(stage: Stages, name: &str, call: &str) -> Option<String> {
 			tile_docs()
 		));
 	}
-	if is_tile && (SUBGROUP_INTRINSICS.contains(&call) || matches!(call, "fwidth" | "sample")) {
+	if is_tile && matches!(call, "fwidth" | "sample") {
 		return Some(format!(
-			"Tile shader `{name}` calls `{call}`. The most likely cause is compute or fragment code moved into a tile shader: a tile shader's lanes don't follow the same order on every platform, and it has no derivatives. Share values through `workgroup` storage instead of subgroups, and sample with `texture_lod`. See {}.",
+			"Tile shader `{name}` calls `{call}`. The most likely cause is fragment code moved into a tile shader, which has no screen derivatives. Sample with `texture_lod` instead. See {}.",
 			tile_docs()
 		));
 	}
@@ -418,10 +479,10 @@ mod tests {
 		}
 	}
 
-	/// Verifies an input attachment is a fragment-only resource: a compute or vertex shader that declares one fails,
-	/// even when it never reads it, and a fragment shader that reads one passes.
+	/// Verifies an input attachment is allowed in fragment and tile shaders (with matching thread-per-pixel workgroups)
+	/// and rejected in compute and vertex shaders, even when never read.
 	#[test]
-	fn input_attachments_are_declared_only_by_fragment_shaders() {
+	fn input_attachments_are_declared_only_by_fragment_and_tile_shaders() {
 		const ATTACHMENT: &str = "albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;";
 		for stage in [
 			Stages::Compute {
@@ -447,5 +508,112 @@ mod tests {
 			&format!("{ATTACHMENT} main: fn () -> output {{ color: vec4f }} {{ return {{ color: load(albedo) }}; }}"),
 		)
 		.expect("Expected a fragment shader to read its input attachment");
+
+		let full_tile = Stages::Tile {
+			tile: 16,
+			local_size: utils::Extent::square(16),
+		};
+		let half_tile = Stages::Tile {
+			tile: 16,
+			local_size: utils::Extent::square(8),
+		};
+		validate(
+			full_tile,
+			r#"
+			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 1 }>;
+			packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 2 }>;
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				let a: vec4f = load(albedo);
+				let p: vec4u = load(packed);
+				write(lighting, input.thread_id, a + vec4f(f32(p.x), 0.0, 0.0, 0.0));
+			}
+			"#,
+		)
+		.expect("Expected a 1-thread-per-pixel tile shader to read input attachments");
+
+		// A float input attachment sharing a slot with a vec4f output updates that attachment in-place.
+		validate(
+			full_tile,
+			r#"
+			prev: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				write(lighting, input.thread_id, load(prev));
+			}
+			"#,
+		)
+		.expect("Expected a tile shader to read and write the same float color attachment");
+
+		assert_rejected(
+			half_tile,
+			r#"
+			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 1 }>;
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				write(lighting, input.thread_id, load(albedo));
+			}
+			"#,
+			"declares input attachment `albedo` with workgroup 8x8 on a 16x16 tile",
+		);
+
+		assert_rejected(
+			full_tile,
+			r#"
+			packed: descriptor<{ type: InputAttachment<r32ui>, binding: 0, access: read, attachment: 0 }>;
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				let p: vec4u = load(packed);
+				write(lighting, input.thread_id, vec4f(f32(p.x), 0.0, 0.0, 1.0));
+			}
+			"#,
+			"reads unsigned input attachment `packed` and writes `vec4f` output `lighting` at attachment 0",
+		);
+	}
+
+	/// Verifies tile shaders allow subgroup intrinsics while still rejecting screen-derivative intrinsics.
+	#[test]
+	fn tile_shaders_allow_subgroups_and_reject_derivatives() {
+		let tile = Stages::Tile {
+			tile: 16,
+			local_size: utils::Extent::square(16),
+		};
+		validate(
+			tile,
+			r#"
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				let lane: u32 = subgroup_lane_index();
+				let mask: vec4u = subgroup_ballot(lane > 0);
+				let first: u32 = subgroup_broadcast_u32(mask.x, 0);
+				let neighbor: f32 = subgroup_shuffle_xor_f32(f32(first), 1);
+				write(lighting, input.thread_id, vec4f(neighbor, 0.0, 0.0, 1.0));
+			}
+			"#,
+		)
+		.expect("Expected a tile shader to use subgroup intrinsics");
+
+		assert_rejected(
+			tile,
+			r#"
+			tex: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				write(lighting, input.thread_id, sample(tex, vec2f(0.5, 0.5)));
+			}
+			"#,
+			"calls `sample`",
+		);
+		assert_rejected(
+			tile,
+			r#"
+			lighting: output<vec4f, 0>;
+			main: fn (input: StageInput) -> void {
+				let d: f32 = fwidth(f32(input.thread_id.x));
+				write(lighting, input.thread_id, vec4f(d, 0.0, 0.0, 1.0));
+			}
+			"#,
+			"calls `fwidth`",
+		);
 	}
 }

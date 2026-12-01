@@ -8,6 +8,102 @@ fn subresource_layers(aspect_mask: vk::ImageAspectFlags, mip_level: u32, layer_c
 }
 
 impl CommandBufferRecording<'_> {
+	/// Opens a Vulkan dynamic rendering pass with deferred `vkCmdBeginRendering`.
+	fn open_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+	) -> &mut Self {
+		assert!(
+			!self.active_rendering && self.render_pass.is_none(),
+			"A Vulkan render pass is already active. The most likely cause is that start_render_pass was called twice without end_render_pass.",
+		);
+		for attachment in attachments {
+			// A pass that clears or discards an attachment gives an image-group member new contents.
+			if let (graphics_hardware_interface::ImageOrSwapchain::Image(image), false) =
+				(attachment.target, attachment.loads())
+			{
+				self.initialize_group_member(image);
+			}
+		}
+		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		self.vulkan_consume_resources(
+			transition_scratch,
+			attachments.iter().map(|attachment| {
+				let handle = self.get_attachment_image_handle(attachment);
+				let access = if attachment.read_only {
+					crate::AccessPolicies::READ
+				} else if attachment.loads() {
+					crate::AccessPolicies::READ_WRITE
+				} else {
+					crate::AccessPolicies::WRITE
+				};
+				let mut consumption = self.to_vulkan_consumption(Consumption {
+					handle: Handles::Image(handle),
+					stages: crate::Stages::FRAGMENT,
+					access,
+					layout: attachment.layout,
+				});
+				// A read-only depth attachment stays in DEPTH_STENCIL_READ_ONLY_OPTIMAL with both depth-test and
+				// shader-sampled read accesses so shaders can sample it alongside hardware depth testing without a transition.
+				let layout = self.attachment_layout(attachment);
+				if attachment.read_only {
+					consumption.layout = layout;
+					consumption.stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+						| vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+						| vk::PipelineStageFlags2::FRAGMENT_SHADER;
+					consumption.access =
+						vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_SAMPLED_READ;
+				} else if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
+					// An attachment that draws read back through input attachments takes the local-read layout for the
+					// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
+					// attachment read nor the descriptors that read it need a layout transition inside rendering.
+					consumption.layout = layout;
+					consumption.stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+					consumption.access |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
+				}
+				consumption
+			}),
+		)
+		.apply(self);
+		// Viewport and scissor are dynamic state that carries into rendering, so they are set now and `set_scissor`
+		// never has to begin rendering early. Each pass starts with the scissor covering its whole extent.
+		let viewports = [vk::Viewport {
+			x: 0.0,
+			y: extent.height() as f32,
+			width: extent.width() as f32,
+			height: -(extent.height() as f32),
+			min_depth: 0.0,
+			max_depth: 1.0,
+		}];
+		let render_area = vk::Rect2D::default().extent(vk::Extent2D {
+			width: extent.width(),
+			height: extent.height(),
+		});
+		let command_buffer = self.get_command_buffer().command_buffer;
+		unsafe {
+			self.device.cmd_set_viewport(command_buffer, 0, &viewports);
+			self.device.cmd_set_scissor(command_buffer, 0, &[render_area]);
+		}
+		self.active_render_extent = extent;
+		// Delay vkCmdBeginRendering until the first draw so descriptor resources can transition outside rendering.
+		self.render_pass = Some((extent, attachments.iter().copied().collect()));
+		// No barrier may run inside rendering, so the pass's draws form one unordered group: the first consumption of a
+		// resource plans its barrier before rendering begins, and later draws record none for it. The attachments in
+		// the local-read layout were readied above for the input attachments that read them, so those descriptors
+		// record none either; attachment reads order their accesses inside the pass.
+		self.unordered_group = Some(
+			attachments
+				.iter()
+				.filter(|attachment| {
+					attachment.read_only || self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ
+				})
+				.map(|attachment| Handles::Image(self.get_attachment_image_handle(attachment)))
+				.collect(),
+		);
+		self
+	}
+
 	fn record_buffer_to_image_copy(&self, buffer: vk::Buffer, image: vk::Image, region: vk::BufferImageCopy2) {
 		let regions = [region];
 		let copy = vk::CopyBufferToImageInfo2::default()
@@ -100,94 +196,17 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		extent: Extent,
 		attachments: &[graphics_hardware_interface::AttachmentInformation],
 	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
-		assert!(
-			!self.active_rendering && self.render_pass.is_none(),
-			"A Vulkan render pass is already active. The most likely cause is that start_render_pass was called twice without end_render_pass.",
-		);
-		for attachment in attachments {
-			// A pass that clears or discards an attachment gives an image-group member new contents.
-			if let (graphics_hardware_interface::ImageOrSwapchain::Image(image), false) =
-				(attachment.target, attachment.loads())
-			{
-				self.initialize_group_member(image);
-			}
-		}
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
-		self.vulkan_consume_resources(
-			transition_scratch,
-			attachments.iter().map(|attachment| {
-				let handle = self.get_attachment_image_handle(attachment);
-				let access = if attachment.read_only {
-					crate::AccessPolicies::READ
-				} else if attachment.loads() {
-					crate::AccessPolicies::READ_WRITE
-				} else {
-					crate::AccessPolicies::WRITE
-				};
-				let mut consumption = self.to_vulkan_consumption(Consumption {
-					handle: Handles::Image(handle),
-					stages: crate::Stages::FRAGMENT,
-					access,
-					layout: attachment.layout,
-				});
-				// A read-only depth attachment stays in DEPTH_STENCIL_READ_ONLY_OPTIMAL with both depth-test and
-				// shader-sampled read accesses so shaders can sample it alongside hardware depth testing without a transition.
-				let layout = self.attachment_layout(attachment);
-				if attachment.read_only {
-					consumption.layout = layout;
-					consumption.stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-						| vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-						| vk::PipelineStageFlags2::FRAGMENT_SHADER;
-					consumption.access =
-						vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_SAMPLED_READ;
-				} else if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
-					// An attachment that draws read back through input attachments takes the local-read layout for the
-					// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
-					// attachment read nor the descriptors that read it need a layout transition inside rendering.
-					consumption.layout = layout;
-					consumption.stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
-					consumption.access |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
-				}
-				consumption
-			}),
-		)
-		.apply(self);
-		// Viewport and scissor are dynamic state that carries into rendering, so they are set now and `set_scissor`
-		// never has to begin rendering early. Each pass starts with the scissor covering its whole extent.
-		let viewports = [vk::Viewport {
-			x: 0.0,
-			y: extent.height() as f32,
-			width: extent.width() as f32,
-			height: -(extent.height() as f32),
-			min_depth: 0.0,
-			max_depth: 1.0,
-		}];
-		let render_area = vk::Rect2D::default().extent(vk::Extent2D {
-			width: extent.width(),
-			height: extent.height(),
-		});
-		let command_buffer = self.get_command_buffer().command_buffer;
-		unsafe {
-			self.device.cmd_set_viewport(command_buffer, 0, &viewports);
-			self.device.cmd_set_scissor(command_buffer, 0, &[render_area]);
-		}
-		self.active_render_extent = extent;
-		// Delay vkCmdBeginRendering until the first draw so descriptor resources can transition outside rendering.
-		self.render_pass = Some((extent, attachments.iter().copied().collect()));
-		// No barrier may run inside rendering, so the pass's draws form one unordered group: the first consumption of a
-		// resource plans its barrier before rendering begins, and later draws record none for it. The attachments in
-		// the local-read layout were readied above for the input attachments that read them, so those descriptors
-		// record none either; attachment reads order their accesses inside the pass.
-		self.unordered_group = Some(
-			attachments
-				.iter()
-				.filter(|attachment| {
-					attachment.read_only || self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ
-				})
-				.map(|attachment| Handles::Image(self.get_attachment_image_handle(attachment)))
-				.collect(),
-		);
-		self
+		self.open_render_pass(extent, attachments)
+	}
+
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+		_tile: u32,
+		_threadgroup_memory: u32,
+	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
+		self.open_render_pass(extent, attachments)
 	}
 
 	fn build_top_level_acceleration_structure(

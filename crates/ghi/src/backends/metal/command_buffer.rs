@@ -83,11 +83,25 @@ impl ActiveEncoder {
 	}
 }
 
+/// The `TilePassConfig` struct records the tile dimensions and threadgroup memory reservation of a render pass that
+/// permits in-pass tile dispatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TilePassConfig {
+	/// Tile width and height in pixels (16 or 32).
+	pub(super) tile: u32,
+	/// Per-tile threadgroup memory reserved when the render pass started, in bytes (a multiple of 16).
+	pub(super) threadgroup_memory_bytes: u32,
+}
+
 /// The `RenderPass` struct keeps what is local to one open render pass, so ending the pass drops all of it.
 struct RenderPass {
 	encoder: Retained<ProtocolObject<dyn mtl::MTL4RenderCommandEncoder>>,
 	/// The pass's extent, which scissors are clamped to.
 	extent: Extent,
+	/// Color attachment formats in attachment order (excluding depth), used to validate in-pass tile pipelines.
+	color_formats: SmallVec<[crate::Formats; 8]>,
+	/// Tile dimensions and reserved threadgroup memory when opened with `start_tiled_render_pass`.
+	tile_config: Option<TilePassConfig>,
 	/// The attachments' first accesses, which the pass's first command consumes with its own uses, so one barrier
 	/// orders both. A pass that ends with no command consumes them as it ends.
 	attachment_uses: SmallVec<[synchronization::MetalResourceUse; 8]>,
@@ -108,6 +122,8 @@ impl RenderPass {
 		Self {
 			encoder,
 			extent,
+			color_formats: SmallVec::new(),
+			tile_config: None,
 			attachment_uses: SmallVec::new(),
 			attachment_writes: SmallVec::new(),
 			vertex_buffers_dirty: false,

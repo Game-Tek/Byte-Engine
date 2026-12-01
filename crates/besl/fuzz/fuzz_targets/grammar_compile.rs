@@ -8,6 +8,6 @@ fuzz_target!(|data: &[u8]| {
 	let program = besl::compile_to_besl(&source, besl::Program::new(&builtins))
 		.unwrap_or_else(|error| panic!("Grammar-generated BESL failed source compilation: {error:?}\n\n{source}"));
 
-	besl::vm::ExecutableProgram::compile(program)
+	besl::vm::ExecutableProgram::compile(&program)
 		.unwrap_or_else(|error| panic!("Grammar-generated BESL failed VM compilation: {error}\n\n{source}"));
 });

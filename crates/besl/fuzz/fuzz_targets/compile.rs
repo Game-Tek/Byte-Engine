@@ -14,12 +14,8 @@ fuzz_target!(|data: &[u8]| {
 	};
 
 	// Source compilation always produces a scope, even for an empty program.
-	{
-		let program = program.borrow();
-
-		assert!(matches!(program.node(), besl::Nodes::Scope { .. }));
-	}
+	assert!(matches!(program[program.root()].node(), besl::Nodes::Scope { .. }));
 
 	// Unsupported VM programs are valid fuzz outcomes; internal panics are not.
-	let _ = besl::vm::ExecutableProgram::compile(program);
+	let _ = besl::vm::ExecutableProgram::compile(&program);
 });

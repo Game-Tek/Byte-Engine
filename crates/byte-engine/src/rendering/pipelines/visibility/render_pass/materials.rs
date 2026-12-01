@@ -10,12 +10,12 @@
 
 use utils::Extent;
 
-use super::super::materials::features::UberVariant;
-use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
-use super::super::scene::MaterialEvaluation;
 use super::super::layout::set_layouts;
 use super::super::layout::shader_data::MaterialEvaluationPushConstant;
+use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
+use super::super::materials::features::UberVariant;
 use super::super::materials::shader_generator::UBER_WORKGROUP;
+use super::super::scene::MaterialEvaluation;
 use super::deferred::DeferredEvaluation;
 use super::visibility::VisibilityPhase;
 use super::{IndirectDiffuseSource, Pipelines};
@@ -244,7 +244,10 @@ impl MaterialEvaluationPass {
 		shown: crate::rendering::ShownDebugViews,
 		lighting_pipeline: Option<ghi::PipelineHandle>,
 	) -> impl RenderPassFunction + use<'a> {
-		let deferred = self.deferred.zip(lighting_pipeline).filter(|_| phase == VisibilityPhase::Opaque);
+		let deferred = self
+			.deferred
+			.zip(lighting_pipeline)
+			.filter(|_| phase == VisibilityPhase::Opaque);
 		let descriptor_sets = [
 			self.base_descriptor_set,
 			self.visibility_descriptor_set,

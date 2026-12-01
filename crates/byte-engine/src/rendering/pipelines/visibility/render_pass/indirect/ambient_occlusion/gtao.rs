@@ -11,9 +11,9 @@ use utils::Extent;
 use super::super::super::{ComputeStage, Pipelines};
 use super::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
 use crate::configuration::{Accepts, Read, Setting};
-use crate::rendering::shaders::lookup_textures::blue_noise_slice;
-use crate::rendering::pipelines::visibility::materials::features::GTAO_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::GTAO_PIPELINES;
+use crate::rendering::shaders::lookup_textures::blue_noise_slice;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 const MIN_SAMPLES_PER_RAY: u32 = 1;

@@ -581,7 +581,10 @@ resolve_blended_sun_shadow: fn (
 	world_space_position_derivative_y: vec3f,
 	geometric_normal: vec3f
 ) -> f32 {
-	if (sun >= shadows.sun_parameters.sun_count || shadows.sun_parameters.virtual_shadows != 0) {
+	if (sun >= shadows.sun_parameters.sun_count) {
+		return 1.0;
+	}
+	if (shadows.sun_parameters.virtual_shadows != 0) {
 		return 1.0;
 	}
 	// The suns' directions are in view space, where the contact-shadow trace marches them.

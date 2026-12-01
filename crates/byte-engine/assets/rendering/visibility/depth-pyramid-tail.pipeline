@@ -1,0 +1,1 @@
+{"name":"Min Depth Pyramid Tail","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/depth-pyramid-tail.besl","push_constants":[{"offset":0,"size":8}]}}

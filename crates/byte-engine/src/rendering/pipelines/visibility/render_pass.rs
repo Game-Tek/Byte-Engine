@@ -45,7 +45,9 @@ pub(super) fn record_compute_stages<const N: usize>(
 	region: Option<&'static str>,
 	stages: &[ComputeStage<N>],
 ) {
-	use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+	use ghi::submission::command_buffer::{
+		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+	};
 
 	if stages.is_empty() {
 		return;
@@ -183,28 +185,56 @@ pub(super) fn record_meshlet_dispatches(
 	}
 }
 
+pub(crate) use indirect::ambient_occlusion::gtao::GtaoSettings;
 use indirect::ambient_occlusion::{AmbientOcclusionEvaluation, AmbientOcclusionPasses};
+use indirect::probe_gi::ProbeResolvePass;
+pub(crate) use indirect::reflections::ReflectionSettings;
+use indirect::reflections::ScreenSpaceReflections;
+use indirect::ssgi::SsgiPass;
+use indirect::subsurface::SubsurfacePass;
+use indirect::surfel_gi::SurfelResolvePass;
+use lighting::fog_light::FogLightPass;
+pub(crate) use lighting::fog_light::create_fog_light_target;
+use lighting::light_clusters::LightClusterPass;
+use lighting::shadows::CascadeFitPass;
+use lighting::sun_visibility::SunVisibilityPass;
+
+use self::backdrop::BackdropPass;
+pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
+pub(crate) use self::deferred::{
+	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
+};
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
 #[cfg(test)]
 pub(crate) use self::indirect::ambient_occlusion::cortao::{
 	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
 };
-pub(crate) use indirect::ambient_occlusion::gtao::GtaoSettings;
 pub(crate) use self::indirect::ambient_occlusion::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
 	create_ambient_occlusion_targets,
 };
-use self::backdrop::BackdropPass;
-pub(crate) use self::deferred::{
-	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
+pub(crate) use self::indirect::probe_gi::{
+	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeFrame,
+	ProbeGiSettings, ProbeSchedule, ProbeVolume,
 };
-pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
-use lighting::fog_light::FogLightPass;
-pub(crate) use lighting::fog_light::create_fog_light_target;
+pub(crate) use self::indirect::ray_hits::{RayHits, RayTracing};
+pub(crate) use self::indirect::ssgi::{
+	IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets,
+};
+pub(crate) use self::indirect::subsurface::{SubsurfaceTargets, create_subsurface_targets};
+pub(crate) use self::indirect::surfel_gi::{
+	DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET, MAX_SURFEL_RAY_BUDGET, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP,
+	SurfelFrame, SurfelGiSettings, SurfelLight, SurfelPool, SurfelPoolCounts, SurfelTargets, create_surfel_targets,
+};
 #[cfg(test)]
 pub(crate) use self::lighting::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
-use lighting::light_clusters::LightClusterPass;
+pub(crate) use self::lighting::shadows::{
+	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
+	ShadowMaps, ShadowWork, SunCascades,
+};
+pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
+pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};
 use self::min_depth_pyramid::MinDepthPyramidPass;
 // Only the layout tests compare the record with the stride its layer reflects.
@@ -212,53 +242,28 @@ use self::min_depth_pyramid::MinDepthPyramidPass;
 pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
-use indirect::probe_gi::ProbeResolvePass;
-pub(crate) use self::indirect::probe_gi::{
-	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeFrame,
-	ProbeGiSettings, ProbeSchedule, ProbeVolume,
-};
-pub(crate) use self::indirect::ray_hits::{RayHits, RayTracing};
-pub(crate) use indirect::reflections::ReflectionSettings;
-use indirect::reflections::ScreenSpaceReflections;
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
-use lighting::shadows::CascadeFitPass;
-pub(crate) use self::lighting::shadows::{
-	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
-	ShadowMaps, ShadowWork, SunCascades,
-};
-use indirect::ssgi::SsgiPass;
-pub(crate) use self::indirect::ssgi::{IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets};
-use indirect::subsurface::SubsurfacePass;
-pub(crate) use self::indirect::subsurface::{SubsurfaceTargets, create_subsurface_targets};
-use lighting::sun_visibility::SunVisibilityPass;
-pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
-use indirect::surfel_gi::SurfelResolvePass;
-pub(crate) use self::indirect::surfel_gi::{
-	DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET, MAX_SURFEL_RAY_BUDGET, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP,
-	SurfelFrame, SurfelGiSettings, SurfelLight, SurfelPool, SurfelPoolCounts, SurfelTargets, create_surfel_targets,
-};
 use self::velocity::VelocityPass;
 #[cfg(test)]
 pub(crate) use self::velocity::{VelocityShaderParameters, velocity_shader_parameters};
 pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
-pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::visibility::{VisibilityPass, VisibilityPhase};
 #[cfg(test)]
 pub(crate) use self::{
+	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
 	min_depth_pyramid::screen_view_data,
 	occlusion::{MAX_DEPTH_PYRAMID_HEIGHT, MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH},
-	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
 };
 use super::geometry::acceleration_structures::AccelerationStructureWork;
 use super::geometry::displacement::DisplacementPass;
-use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
-use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
 use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
-use super::scene::RenderInfo;
+use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
 use super::layout::shader_data::LightingData;
-use super::geometry::skinning::SkinningPass;
+use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
+use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
+use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassFunction};
@@ -1062,8 +1067,8 @@ impl VisibilityRenderPass {
 			contact_shadow_pipeline,
 			sun_visibility_pipeline,
 		);
-		let ambient_occlusion = ambient_occlusion_pipelines
-			.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
+		let ambient_occlusion =
+			ambient_occlusion_pipelines.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
 		let subsurface = self
 			.subsurface
 			.as_ref()
@@ -1363,8 +1368,8 @@ impl VisibilityRenderPass {
 				}
 			});
 			// Material evaluation's reflections read the previous frame's light blurred into the pyramid.
-			if let Some(stages) = &reflection_light_pyramid {
-				c.counter(counters.reflection_light_pyramid, |c| record_compute_stages(c, None, stages));
+			if let Some(record) = &reflection_light_pyramid {
+				c.counter(counters.reflection_light_pyramid, record);
 			}
 			// The march reads the shadow maps and the opaque depth, which every order above records before it.
 			if let Some(stages) = &fog_light {

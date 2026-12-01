@@ -11,9 +11,9 @@ use utils::Extent;
 
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
 use super::super::{ComputeStage, Pipelines};
-use crate::rendering::shaders::lookup_textures::blue_noise_slice;
-use crate::rendering::pipelines::visibility::materials::features::SUBSURFACE_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::SUBSURFACE_PIPELINES;
+use crate::rendering::shaders::lookup_textures::blue_noise_slice;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The `SubsurfaceTargets` struct holds the full-size images opaque material evaluation leaves for the subsurface pass.

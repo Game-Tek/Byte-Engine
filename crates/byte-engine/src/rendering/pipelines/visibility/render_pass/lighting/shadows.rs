@@ -10,13 +10,13 @@ use ghi::context::ContextCreate as _;
 use smallvec::SmallVec;
 use utils::Extent;
 
+use super::super::super::geometry::mesh_dispatch::PhaseDispatches;
+use super::super::super::layout::shader_data::ShaderViewData;
 use super::super::super::layout::{
 	CONE_SHADOW_MAP_FORMAT, DIRECTIONAL_SHADOW_MAP_FORMAT, LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_DIRECTIONAL_SHADOW_COUNT,
 	POINT_SHADOW_FACE_COUNT, POINT_SHADOW_MAP_FORMAT, SHADOW_CASCADE_COUNT, local_shadow_map_resolution,
 };
 use super::super::super::loader::CoveragePipelines;
-use super::super::super::geometry::mesh_dispatch::PhaseDispatches;
-use super::super::super::layout::shader_data::ShaderViewData;
 use super::super::super::shadows::shadow_selection::{ShadowLayout, SunShadow};
 use super::super::super::shadows::shadow_updates::{ShadowDraw, ShadowDraws, ShadowImage};
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
@@ -568,7 +568,8 @@ impl CascadeFitPass {
 		pipeline_manager: &PipelineManagerClient,
 		views: ghi::BaseBufferHandle,
 	) -> Self {
-		let receiver_fit_parameters = context.build_buffer(super::super::frame_buffer("Directional Shadow Receiver Fit Parameters"));
+		let receiver_fit_parameters =
+			context.build_buffer(super::super::frame_buffer("Directional Shadow Receiver Fit Parameters"));
 		let device_buffer = |name, uses| ghi::resources::buffer::Builder::new(ghi::Uses::Storage | uses).name(name);
 		let receiver_bounds = context.build_buffer(device_buffer(
 			"Directional Shadow Receiver Bounds",

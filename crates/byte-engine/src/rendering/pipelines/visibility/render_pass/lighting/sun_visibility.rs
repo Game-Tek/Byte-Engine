@@ -13,8 +13,8 @@
 //! makes in detail finer than a pixel stay a pixel wide, where temporal antialiasing averages them.
 
 use ghi::context::ContextCreate as _;
-use ghi::submission::frame::Frame as _;
 use ghi::pod::Vec3f;
+use ghi::submission::frame::Frame as _;
 use maths_rs::Vec4f;
 use utils::Extent;
 
@@ -22,12 +22,12 @@ use super::super::super::layout::MAX_DIRECTIONAL_SHADOW_COUNT;
 use super::super::super::shadows::shadow_selection::SunShadow;
 use super::super::VirtualShadowMaps;
 use super::super::min_depth_pyramid::screen_view_data;
-use super::shadows::ShadowMaps;
 use super::super::{ComputeStage, Pipelines};
+use super::shadows::ShadowMaps;
 use crate::configuration::{Accepts, Read, Setting};
-use crate::rendering::shaders::lookup_textures::blue_noise_slice;
-use crate::rendering::pipelines::visibility::materials::features::CONTACT_SHADOW_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::CONTACT_SHADOW_PIPELINES;
+use crate::rendering::shaders::lookup_textures::blue_noise_slice;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The `ContactShadowSettings` struct defines the runtime controls for the contact-shadow trace.

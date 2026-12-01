@@ -1,55 +1,69 @@
-// Mip five's 16x8 depths, then the 8x4 and 4x2 reductions after them.
+// Reduces mip three (64x32) through mips four (32x16), five (16x8), six (8x4), seven (4x2), and eight (2x1) in one
+// 16x8 workgroup using subgroup shuffles and a single workgroup barrier.
 
 use ::byte_engine::rendering::visibility::layouts::hiz_tail::*;
 
-shared_depth: workgroup<f32, 168>;
+// Four rows of four horizontal-quad minimums (one per 4x2 block of mip five) to reduce mips seven and eight in one pass.
+shared_depth: workgroup<f32, 16>;
 
-HIZ_TAIL_WIDTH: const u32 = 16;
-HIZ_LEVEL_6_OFFSET: const u32 = 128;
-HIZ_LEVEL_7_OFFSET: const u32 = 160;
-
-// Returns the farthest of the 2x2 block of shared depths whose first texel is `index` in a row of `stride`.
-farthest_of_four: fn (index: u32, stride: u32) -> f32 {
+// Returns the farthest (minimum) reversed depth of the 2x2 block of `source_level` starting at `origin`.
+quad_min: fn (hiz_tail: HizTail, origin: vec2u) -> f32 {
 	return min(
-		min(shared_depth[index], shared_depth[index + 1]),
-		min(shared_depth[index + stride], shared_depth[index + stride + 1])
+		min(image_load(hiz_tail.source_level, origin).x, image_load(hiz_tail.source_level, origin + vec2u(1, 0)).x),
+		min(image_load(hiz_tail.source_level, origin + vec2u(0, 1)).x, image_load(hiz_tail.source_level, origin + vec2u(1, 1)).x)
 	);
 }
 
 main: fn (input: StageInput, hiz_tail: HizTail) -> void {
 	let texel: vec2u = input.thread_id;
 	let lane: u32 = input.thread_idx;
-	let source: vec2u = texel * vec2u(2, 2);
-	// Reversed depth makes the minimum the farthest surface.
-	let depth: f32 = min(
-		min(image_load(hiz_tail.source_level, source).x, image_load(hiz_tail.source_level, source + vec2u(1, 0)).x),
-		min(image_load(hiz_tail.source_level, source + vec2u(0, 1)).x, image_load(hiz_tail.source_level, source + vec2u(1, 1)).x)
-	);
-	write(hiz_tail.level_5, texel, vec4f(depth, 0.0, 0.0, 1.0));
-	shared_depth[lane] = depth;
-	workgroup_barrier();
+	let m4_base: vec2u = texel * vec2u(2, 2);
+	let src_base: vec2u = texel * vec2u(4, 4);
 
-	// Lanes 0-31 reduce mip five to 8x4.
-	if (lane < 32) {
-		let texel_6: vec2u = vec2u(lane % 8, lane / 8);
-		let depth_6: f32 = farthest_of_four(texel_6.y * 2 * HIZ_TAIL_WIDTH + texel_6.x * 2, HIZ_TAIL_WIDTH);
-		write(hiz_tail.level_6, texel_6, vec4f(depth_6, 0.0, 0.0, 1.0));
-		shared_depth[HIZ_LEVEL_6_OFFSET + lane] = depth_6;
+	// Reduce four 2x2 blocks of mip three (64x32) into mip four (32x16) and mip five (16x8) with zero barriers.
+	let d00: f32 = quad_min(hiz_tail, src_base);
+	let d10: f32 = quad_min(hiz_tail, src_base + vec2u(2, 0));
+	let d01: f32 = quad_min(hiz_tail, src_base + vec2u(0, 2));
+	let d11: f32 = quad_min(hiz_tail, src_base + vec2u(2, 2));
+	write(hiz_tail.level_4, m4_base, vec4f(d00, 0.0, 0.0, 1.0));
+	write(hiz_tail.level_4, m4_base + vec2u(1, 0), vec4f(d10, 0.0, 0.0, 1.0));
+	write(hiz_tail.level_4, m4_base + vec2u(0, 1), vec4f(d01, 0.0, 0.0, 1.0));
+	write(hiz_tail.level_4, m4_base + vec2u(1, 1), vec4f(d11, 0.0, 0.0, 1.0));
+
+	let m5: f32 = min(min(d00, d10), min(d01, d11));
+	write(hiz_tail.level_5, texel, vec4f(m5, 0.0, 0.0, 1.0));
+
+	// Mip 6 (8x4): each 16x2 SIMD group reduces 2x2 blocks via xor 1 (x) and xor 16 (y) with zero barriers.
+	let m6: f32 = min(m5, subgroup_shuffle_xor_f32(m5, 1));
+	m6 = min(m6, subgroup_shuffle_xor_f32(m6, 16));
+	if ((texel.x & 1) == 0 && (texel.y & 1) == 0) {
+		write(hiz_tail.level_6, texel / vec2u(2, 2), vec4f(m6, 0.0, 0.0, 1.0));
+	}
+
+	// Reduce horizontal pairs of mip six (4x2 blocks of mip five) in registers, then combine across SIMD groups with one barrier.
+	let m7_half: f32 = min(m6, subgroup_shuffle_xor_f32(m6, 2));
+	if ((texel.x & 3) == 0 && (texel.y & 1) == 0) {
+		shared_depth[(texel.y / 2) * 4 + (texel.x / 4)] = m7_half;
 	}
 	workgroup_barrier();
 
-	// Lanes 0-7 reduce it to 4x2.
+	// Lanes 0-7 write mip seven (4x2).
 	if (lane < 8) {
-		let texel_7: vec2u = vec2u(lane % 4, lane / 4);
-		let depth_7: f32 = farthest_of_four(HIZ_LEVEL_6_OFFSET + texel_7.y * 2 * 8 + texel_7.x * 2, 8);
-		write(hiz_tail.level_7, texel_7, vec4f(depth_7, 0.0, 0.0, 1.0));
-		shared_depth[HIZ_LEVEL_7_OFFSET + lane] = depth_7;
+		let x7: u32 = lane % 4;
+		let y7: u32 = lane / 4;
+		let m7: f32 = min(shared_depth[y7 * 8 + x7], shared_depth[y7 * 8 + 4 + x7]);
+		write(hiz_tail.level_7, vec2u(x7, y7), vec4f(m7, 0.0, 0.0, 1.0));
 	}
-	workgroup_barrier();
-
-	// Lanes 0-1 reduce it to the 2x1 top.
+	// Lanes 0-1 write the 2x1 top (mip eight) directly from the 4x4 shared grid without a second barrier.
 	if (lane < 2) {
-		let depth_8: f32 = farthest_of_four(HIZ_LEVEL_7_OFFSET + lane * 2, 4);
-		write(hiz_tail.level_8, vec2u(lane, 0), vec4f(depth_8, 0.0, 0.0, 1.0));
+		let col0: f32 = min(
+			min(shared_depth[lane * 2], shared_depth[lane * 2 + 4]),
+			min(shared_depth[lane * 2 + 8], shared_depth[lane * 2 + 12])
+		);
+		let col1: f32 = min(
+			min(shared_depth[lane * 2 + 1], shared_depth[lane * 2 + 5]),
+			min(shared_depth[lane * 2 + 9], shared_depth[lane * 2 + 13])
+		);
+		write(hiz_tail.level_8, vec2u(lane, 0), vec4f(min(col0, col1), 0.0, 0.0, 1.0));
 	}
 }

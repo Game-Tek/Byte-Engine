@@ -1,0 +1,206 @@
+// Single-pass tail reduction for the min depth pyramid: reduces a source mip (at most 128x128, such as mip 4's
+// 120x63 at 4K) all the way down to 1x1 (up to 8 mips) in one 16x16 workgroup using ping-pong workgroup memory.
+// When `fix_source_edges` is nonzero, boundary texels of `source_level` are computed directly from `edge_source`
+// (and written back to `source_level`) without a separate edge-fixup dispatch or device-memory RAW hazard.
+
+use ::byte_engine::rendering::visibility::layouts::depth_pyramid::*;
+
+push_constant: push_constant {
+	// Number of tail mips to write (1..=8).
+	tail_levels: u32,
+	// Nonzero when `edge_source` had an odd side whose leftover column/row crossed a 16x16 workgroup boundary.
+	fix_source_edges: u32,
+}
+
+// Ping-pong workgroup buffers: `shared_a` holds up to 64x64 (tail level 0), `shared_b` holds up to 32x32 (level 1).
+shared_a: workgroup<f32, 4096>;
+shared_b: workgroup<f32, 1024>;
+
+TAIL_WORKGROUP_SIZE: const u32 = 256;
+
+// Keeps the nearest geometry while allowing zero to remain the background sentinel.
+nearest_nonzero: fn (a: f32, b: f32) -> f32 {
+	if (a == 0.0) {
+		return b;
+	}
+	if (b == 0.0) {
+		return a;
+	}
+	return min(a, b);
+}
+
+// Reads one texel of `source_level`, computing and writing back its exact value from `edge_source` on the last
+// column or row when `fix_edges` is nonzero.
+read_source_texel: fn (tail: DepthPyramidTail, coord: vec2u, src_ext: vec2u, prev_ext: vec2u, fix_edges: bool) -> f32 {
+	if (fix_edges && (coord.x + 1 == src_ext.x || coord.y + 1 == src_ext.y)) {
+		let first: vec2u = coord * vec2u(2, 2);
+		let last: vec2u = vec2u(
+			if (coord.x + 1 == src_ext.x) { prev_ext.x - 1 } else { first.x + 1 },
+			if (coord.y + 1 == src_ext.y) { prev_ext.y - 1 } else { first.y + 1 }
+		);
+		let depth: f32 = 0.0;
+		for (let y: u32 = first.y; y <= last.y; y = y + 1) {
+			for (let x: u32 = first.x; x <= last.x; x = x + 1) {
+				depth = nearest_nonzero(depth, image_load(tail.edge_source, vec2u(x, y)).x);
+			}
+		}
+		write(tail.source_level, coord, vec4f(depth, 0.0, 0.0, 1.0));
+		return depth;
+	}
+	return image_load(tail.source_level, coord).x;
+}
+
+// Reduces one texel of `dst_ext` from `shared_a` (row-major `src_ext`).
+reduce_from_a: fn (texel: vec2u, src_ext: vec2u, dst_ext: vec2u) -> f32 {
+	let first: vec2u = texel * vec2u(2, 2);
+	let last: vec2u = vec2u(
+		if (texel.x + 1 == dst_ext.x) { src_ext.x - 1 } else { first.x + 1 },
+		if (texel.y + 1 == dst_ext.y) { src_ext.y - 1 } else { first.y + 1 }
+	);
+	let depth: f32 = 0.0;
+	for (let y: u32 = first.y; y <= last.y; y = y + 1) {
+		let row: u32 = y * src_ext.x;
+		for (let x: u32 = first.x; x <= last.x; x = x + 1) {
+			depth = nearest_nonzero(depth, shared_a[row + x]);
+		}
+	}
+	return depth;
+}
+
+// Reduces one texel of `dst_ext` from `shared_b` (row-major `src_ext`).
+reduce_from_b: fn (texel: vec2u, src_ext: vec2u, dst_ext: vec2u) -> f32 {
+	let first: vec2u = texel * vec2u(2, 2);
+	let last: vec2u = vec2u(
+		if (texel.x + 1 == dst_ext.x) { src_ext.x - 1 } else { first.x + 1 },
+		if (texel.y + 1 == dst_ext.y) { src_ext.y - 1 } else { first.y + 1 }
+	);
+	let depth: f32 = 0.0;
+	for (let y: u32 = first.y; y <= last.y; y = y + 1) {
+		let row: u32 = y * src_ext.x;
+		for (let x: u32 = first.x; x <= last.x; x = x + 1) {
+			depth = nearest_nonzero(depth, shared_b[row + x]);
+		}
+	}
+	return depth;
+}
+
+main: fn (input: StageInput, tail: DepthPyramidTail) -> void {
+	let lane: u32 = input.thread_idx;
+	let levels: u32 = push_constant.tail_levels;
+	if (levels == 0) {
+		return;
+	}
+	let fix_edges: bool = push_constant.fix_source_edges != 0;
+	let src_ext: vec2u = image_size(tail.source_level);
+	let prev_ext: vec2u = image_size(tail.edge_source);
+
+	// Level 0 (e.g. mip 5, 60x31 at 4K): reduce from `source_level` into `level_0` and `shared_a`.
+	let ext0: vec2u = image_size(tail.level_0);
+	let count0: u32 = ext0.x * ext0.y;
+	for (let idx: u32 = lane; idx < count0; idx = idx + TAIL_WORKGROUP_SIZE) {
+		let texel: vec2u = vec2u(idx % ext0.x, idx / ext0.x);
+		let first: vec2u = texel * vec2u(2, 2);
+		let last: vec2u = vec2u(
+			if (texel.x + 1 == ext0.x) { src_ext.x - 1 } else { first.x + 1 },
+			if (texel.y + 1 == ext0.y) { src_ext.y - 1 } else { first.y + 1 }
+		);
+		let depth: f32 = 0.0;
+		for (let y: u32 = first.y; y <= last.y; y = y + 1) {
+			for (let x: u32 = first.x; x <= last.x; x = x + 1) {
+				depth = nearest_nonzero(depth, read_source_texel(tail, vec2u(x, y), src_ext, prev_ext, fix_edges));
+			}
+		}
+		write(tail.level_0, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_a[idx] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 1) {
+		return;
+	}
+	let ext1: vec2u = image_size(tail.level_1);
+	let count1: u32 = ext1.x * ext1.y;
+	for (let idx: u32 = lane; idx < count1; idx = idx + TAIL_WORKGROUP_SIZE) {
+		let texel: vec2u = vec2u(idx % ext1.x, idx / ext1.x);
+		let depth: f32 = reduce_from_a(texel, ext0, ext1);
+		write(tail.level_1, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_b[idx] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 2) {
+		return;
+	}
+	let ext2: vec2u = image_size(tail.level_2);
+	let count2: u32 = ext2.x * ext2.y;
+	if (lane < count2) {
+		let texel: vec2u = vec2u(lane % ext2.x, lane / ext2.x);
+		let depth: f32 = reduce_from_b(texel, ext1, ext2);
+		write(tail.level_2, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_a[lane] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 3) {
+		return;
+	}
+	let ext3: vec2u = image_size(tail.level_3);
+	let count3: u32 = ext3.x * ext3.y;
+	if (lane < count3) {
+		let texel: vec2u = vec2u(lane % ext3.x, lane / ext3.x);
+		let depth: f32 = reduce_from_a(texel, ext2, ext3);
+		write(tail.level_3, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_b[lane] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 4) {
+		return;
+	}
+	let ext4: vec2u = image_size(tail.level_4);
+	let count4: u32 = ext4.x * ext4.y;
+	if (lane < count4) {
+		let texel: vec2u = vec2u(lane % ext4.x, lane / ext4.x);
+		let depth: f32 = reduce_from_b(texel, ext3, ext4);
+		write(tail.level_4, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_a[lane] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 5) {
+		return;
+	}
+	let ext5: vec2u = image_size(tail.level_5);
+	let count5: u32 = ext5.x * ext5.y;
+	if (lane < count5) {
+		let texel: vec2u = vec2u(lane % ext5.x, lane / ext5.x);
+		let depth: f32 = reduce_from_a(texel, ext4, ext5);
+		write(tail.level_5, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_b[lane] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 6) {
+		return;
+	}
+	let ext6: vec2u = image_size(tail.level_6);
+	let count6: u32 = ext6.x * ext6.y;
+	if (lane < count6) {
+		let texel: vec2u = vec2u(lane % ext6.x, lane / ext6.x);
+		let depth: f32 = reduce_from_b(texel, ext5, ext6);
+		write(tail.level_6, texel, vec4f(depth, 0.0, 0.0, 1.0));
+		shared_a[lane] = depth;
+	}
+	workgroup_barrier();
+
+	if (levels <= 7) {
+		return;
+	}
+	let ext7: vec2u = image_size(tail.level_7);
+	let count7: u32 = ext7.x * ext7.y;
+	if (lane < count7) {
+		let texel: vec2u = vec2u(lane % ext7.x, lane / ext7.x);
+		let depth: f32 = reduce_from_a(texel, ext6, ext7);
+		write(tail.level_7, texel, vec4f(depth, 0.0, 0.0, 1.0));
+	}
+}

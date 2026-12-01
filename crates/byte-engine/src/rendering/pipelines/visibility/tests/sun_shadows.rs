@@ -289,6 +289,61 @@ pub(super) fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 	);
 }
 
+/// Verifies that when virtual shadow maps are disabled (the default), baking strips all VSM code and bindings from
+/// `sun-visibility.besl` and `meshlet-task.besl`, and excludes every VSM pipeline asset; when enabled, they remain.
+#[test]
+pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled() {
+	let builtins = besl::Builtins::new();
+	use resource_management::shader::program::ProgramTransform;
+
+	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
+
+	let reaches = |shader: &str, features, symbol: &str| {
+		let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(shader);
+		let root =
+			besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source)).expect("shader should link");
+		let main = root.get_main().expect("shader should contain main");
+		resource_management::shader::graph::dependency_order(&root, &main)
+			.iter()
+			.any(|node| root.name(*node) == Some(symbol))
+	};
+
+	let cascades = super::super::VisibilityFeatures::default();
+	let virtual_enabled = super::super::VisibilityFeatures {
+		virtual_shadows: true,
+		..Default::default()
+	};
+
+	let sun_visibility = asset_source!("sun-visibility.besl");
+	for symbol in ["sample_virtual_shadow", "sampled_page_table", "sampled_pool", "sampled_frame"] {
+		assert!(
+			!reaches(&sun_visibility, cascades, symbol),
+			"sun-visibility.besl still reaches `{symbol}` when virtual_shadows is disabled."
+		);
+		assert!(
+			reaches(&sun_visibility, virtual_enabled, symbol),
+			"sun-visibility.besl should reach `{symbol}` when virtual_shadows is enabled."
+		);
+	}
+
+	let meshlet_task = asset_source!("meshlet-task.besl");
+	for symbol in ["sphere_covers_dirty_pages", "page_hierarchy"] {
+		assert!(
+			!reaches(&meshlet_task, cascades, symbol),
+			"meshlet-task.besl still reaches `{symbol}` when virtual_shadows is disabled."
+		);
+		assert!(
+			reaches(&meshlet_task, virtual_enabled, symbol),
+			"meshlet-task.besl should reach `{symbol}` when virtual_shadows is enabled."
+		);
+	}
+
+	assert!(cascades.excludes("byte_engine/rendering/visibility/virtual-shadow-mark.pipeline"));
+	assert!(cascades.excludes("byte_engine/rendering/visibility/virtual-shadow-mesh.besl"));
+	assert!(!virtual_enabled.excludes("byte_engine/rendering/visibility/virtual-shadow-mark.pipeline"));
+	assert!(!virtual_enabled.excludes("byte_engine/rendering/visibility/virtual-shadow-mesh.besl"));
+}
+
 /// The `SunVisibilityGeometry` struct holds the visibility buffer and geometry of the floor scene with the low wall: one
 /// identity instance whose only meshlet holds a floor triangle and a wall triangle, and the triangle each pixel sees.
 /// The resolve takes each receiver's plane and normal from them.
@@ -433,7 +488,9 @@ pub(super) fn run_sun_visibility_program(
 		("view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 		("inverse_view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 	] {
-		views.write(Place::from(camera_view).member(member), value).expect("camera view");
+		views
+			.write(Place::from(camera_view).member(member), value)
+			.expect("camera view");
 	}
 	if camera_view != 0 {
 		// The first sink's camera, a meter behind the sink's own, places every receiver a meter off.
@@ -634,7 +691,14 @@ pub(super) fn sun_visibility_places_pixels_with_its_sinks_camera() {
 	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
 	let second_sink = super::super::layout::CAMERA_VIEW_OFFSET + 1;
 	let resolve = |row| {
-		run_sun_visibility_program(&asset!("sun-visibility.besl"), |_, _, _| 1.0, true, [column, row], 0, second_sink)[0]
+		run_sun_visibility_program(
+			&asset!("sun-visibility.besl"),
+			|_, _, _| 1.0,
+			true,
+			[column, row],
+			0,
+			second_sink,
+		)[0]
 	};
 
 	assert_eq!(resolve(shadowed_row), 0.0);
@@ -700,6 +764,12 @@ pub(super) fn uploaded_light(
 	position: math::Point,
 	direction: math::UnitVector,
 ) -> super::super::layout::shader_data::LightData {
-	let transform = crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
-	super::super::scene::light_data(&light, &transform, super::super::shadows::shadow_selection::LightShadow::None, None)
+	let transform =
+		crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
+	super::super::scene::light_data(
+		&light,
+		&transform,
+		super::super::shadows::shadow_selection::LightShadow::None,
+		None,
+	)
 }

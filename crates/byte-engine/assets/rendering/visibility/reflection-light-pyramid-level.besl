@@ -1,44 +1,169 @@
-// Builds one mip of the reflection light pyramid past the first from the mip above it, with the same 13-tap downsample
-// as `reflection-light-pyramid.besl`. A mip is read as a storage image, which has no filtering, so each texel of the
-// filter's 6x6 footprint is loaded with the weight its bilinear taps give it: the four outer blocks' 1/8 and the
-// center tap's 1/8 spread as `m(row) * m(column) / 128`, with `m` 1, 1, 2, 2, 1, 1, and the inner block's 1/2 as 1/32
-// on each texel of the middle 4x4.
+// Builds one or two consecutive mips of the reflection light pyramid (`level_a`, and `level_b` when
+// `push_constant.write_second != 0`) from `source_level` using Jimenez's 13-tap 6x6 downsample.
+//
+// Each 16x16 workgroup cooperatively loads its padded source tile into workgroup memory once (5.1 loads/thread for
+// one mip, 7.6 loads/thread for two mips — down from 36 uncached loads/texel), then evaluates the separable 6x6
+// weights directly from workgroup memory with zero per-tap branches.
 
 use ::byte_engine::rendering::visibility::layouts::reflection_light_pyramid::*;
 
-// How much a row or column of the footprint weighs in the outer blocks: the two middle ones belong to two of them.
-pyramid_outer_weight: fn (index: u32) -> f32 {
-	if (index == 2 || index == 3) {
-		return 2.0;
+push_constant: push_constant {
+	// Nonzero to also reduce `level_a` into `level_b` (8x8 per workgroup) in the same dispatch.
+	write_second: u32,
+}
+
+// Source tile: 36x36 (1,296) for single-mip, 44x44 (1,936) for 2-mip fused. `f16` is lossless for `r11f_g11f_b10f`.
+tile_src: workgroup<vec4f16, 1936>;
+// Intermediate 20x20 tile of `level_a` (16x16 output + 2-texel halo) used to filter `level_b` in-pass.
+tile_mid: workgroup<vec4f16, 400>;
+
+WG_WIDTH: const u32 = 16;
+WG_SIZE: const u32 = 256;
+SINGLE_SRC_SIDE: const u32 = 36;
+FUSED_SRC_SIDE: const u32 = 44;
+MID_SIDE: const u32 = 20;
+
+// Loads one RGB texel from `tile_src` as `vec3f`.
+load_src: fn (index: u32) -> vec3f {
+	let v: vec4f16 = tile_src[index];
+	return vec3f(f32(v.x), f32(v.y), f32(v.z));
+}
+
+// Loads one RGB texel from `tile_mid` as `vec3f`.
+load_mid: fn (index: u32) -> vec3f {
+	let v: vec4f16 = tile_mid[index];
+	return vec3f(f32(v.x), f32(v.y), f32(v.z));
+}
+
+// Evaluates Jimenez's separable 6x6 13-tap filter at `(bx, by)` in `tile_src` (row stride `stride`).
+// Outer weights: m(r) * m(c) / 128 with m = [1, 1, 2, 2, 1, 1]; inner weights: 1/32 on rows/cols 1..=4.
+filter_src_6x6: fn (bx: u32, by: u32, stride: u32) -> vec3f {
+	let outer_sum: vec3f = vec3f(0.0, 0.0, 0.0);
+	let inner_sum: vec3f = vec3f(0.0, 0.0, 0.0);
+	for (let r: u32 = 0; r < 6; r = r + 1) {
+		let row: u32 = (by + r) * stride + bx;
+		let s0: vec3f = load_src(row);
+		let s1: vec3f = load_src(row + 1);
+		let s2: vec3f = load_src(row + 2);
+		let s3: vec3f = load_src(row + 3);
+		let s4: vec3f = load_src(row + 4);
+		let s5: vec3f = load_src(row + 5);
+		let mid2: vec3f = s2 + s3;
+		let row_inner: vec3f = s1 + mid2 + s4;
+		let row_outer: vec3f = s0 + row_inner + mid2 + s5;
+		if (r == 2 || r == 3) {
+			outer_sum = outer_sum + row_outer * 2.0;
+		} else {
+			outer_sum = outer_sum + row_outer;
+		}
+		if (r >= 1 && r <= 4) {
+			inner_sum = inner_sum + row_inner;
+		}
 	}
-	return 1.0;
+	return outer_sum * 0.0078125 + inner_sum * 0.03125;
+}
+
+// Evaluates Jimenez's separable 6x6 13-tap filter at `(bx, by)` in `tile_mid` (row stride 20).
+filter_mid_6x6: fn (bx: u32, by: u32) -> vec3f {
+	let outer_sum: vec3f = vec3f(0.0, 0.0, 0.0);
+	let inner_sum: vec3f = vec3f(0.0, 0.0, 0.0);
+	for (let r: u32 = 0; r < 6; r = r + 1) {
+		let row: u32 = (by + r) * MID_SIDE + bx;
+		let s0: vec3f = load_mid(row);
+		let s1: vec3f = load_mid(row + 1);
+		let s2: vec3f = load_mid(row + 2);
+		let s3: vec3f = load_mid(row + 3);
+		let s4: vec3f = load_mid(row + 4);
+		let s5: vec3f = load_mid(row + 5);
+		let mid2: vec3f = s2 + s3;
+		let row_inner: vec3f = s1 + mid2 + s4;
+		let row_outer: vec3f = s0 + row_inner + mid2 + s5;
+		if (r == 2 || r == 3) {
+			outer_sum = outer_sum + row_outer * 2.0;
+		} else {
+			outer_sum = outer_sum + row_outer;
+		}
+		if (r >= 1 && r <= 4) {
+			inner_sum = inner_sum + row_inner;
+		}
+	}
+	return outer_sum * 0.0078125 + inner_sum * 0.03125;
 }
 
 main: fn (input: StageInput, pyramid: ReflectionLightPyramidLevel) -> void {
-	let coordinate: vec2u = input.thread_id;
-	let extent: vec2u = image_size(pyramid.level);
-	// The dispatch rounds up to whole workgroups, so threads past the level write nothing.
-	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
+	let lane: u32 = input.thread_idx;
+	let local: vec2u = vec2u(lane % WG_WIDTH, lane / WG_WIDTH);
+	let a_origin: vec2u = input.thread_id - local;
+	let src_last: vec2u = image_size(pyramid.source_level) - vec2u(1, 1);
+	let a_extent: vec2u = image_size(pyramid.level_a);
+
+	if (push_constant.write_second == 0) {
+		// Single-mip path: cooperatively load the 36x36 source tile (5.06 loads/thread) for this 16x16 output block.
+		let src_base: vec2u = a_origin * vec2u(2, 2);
+		let total: u32 = SINGLE_SRC_SIDE * SINGLE_SRC_SIDE;
+		for (let idx: u32 = lane; idx < total; idx = idx + WG_SIZE) {
+			let tx: u32 = idx % SINGLE_SRC_SIDE;
+			let ty: u32 = idx / SINGLE_SRC_SIDE;
+			let sx: u32 = min(max(src_base.x + tx, 2) - 2, src_last.x);
+			let sy: u32 = min(max(src_base.y + ty, 2) - 2, src_last.y);
+			let loaded: vec4f = image_load(pyramid.source_level, vec2u(sx, sy));
+			tile_src[idx] = vec4f16(f16(loaded.x), f16(loaded.y), f16(loaded.z), f16(1.0));
+		}
+		workgroup_barrier();
+
+		let coord: vec2u = a_origin + local;
+		if (coord.x < a_extent.x && coord.y < a_extent.y) {
+			let sum: vec3f = filter_src_6x6(local.x * 2, local.y * 2, SINGLE_SRC_SIDE);
+			write(pyramid.level_a, coord, vec4f(sum.x, sum.y, sum.z, 1.0));
+		}
 		return;
 	}
-	let source_last: vec2u = image_size(pyramid.source_level) - vec2u(1, 1);
-	// The footprint covers source texels `2 * coordinate - 2` through `2 * coordinate + 3`, held to the image as the
-	// first mip's clamping sampler holds it. `max` keeps the unsigned subtraction from wrapping.
-	let first: vec2u = coordinate * vec2u(2, 2);
-	let sum: vec3f = vec3f(0.0, 0.0, 0.0);
-	for (let row: u32 = 0; row < 6; row = row + 1) {
-		let source_y: u32 = min(max(first.y + row, 2) - 2, source_last.y);
-		let row_outer: f32 = pyramid_outer_weight(row) * 0.0078125;
-		let row_inner: bool = row >= 1 && row <= 4;
-		for (let column: u32 = 0; column < 6; column = column + 1) {
-			let source_x: u32 = min(max(first.x + column, 2) - 2, source_last.x);
-			let weight: f32 = row_outer * pyramid_outer_weight(column);
-			if (row_inner && column >= 1 && column <= 4) {
-				weight = weight + 0.03125;
+
+	// Fused 2-mip path: cooperatively load the 44x44 source tile (7.56 loads/thread) covering [2*a_origin - 6 .. +37].
+	let src_base: vec2u = a_origin * vec2u(2, 2);
+	let total_src: u32 = FUSED_SRC_SIDE * FUSED_SRC_SIDE;
+	for (let idx: u32 = lane; idx < total_src; idx = idx + WG_SIZE) {
+		let tx: u32 = idx % FUSED_SRC_SIDE;
+		let ty: u32 = idx / FUSED_SRC_SIDE;
+		let sx: u32 = min(max(src_base.x + tx, 6) - 6, src_last.x);
+		let sy: u32 = min(max(src_base.y + ty, 6) - 6, src_last.y);
+		let loaded: vec4f = image_load(pyramid.source_level, vec2u(sx, sy));
+		tile_src[idx] = vec4f16(f16(loaded.x), f16(loaded.y), f16(loaded.z), f16(1.0));
+	}
+	workgroup_barrier();
+
+	// Compute the 20x20 `level_a` tile (16x16 output + 2-texel halo), writing the inner 16x16 to `level_a`.
+	// Clamping `ax`/`ay` to `a_extent - 1` matches a second pass's clamped edge loads identically, even at odd sizes.
+	let a_last: vec2u = a_extent - vec2u(1, 1);
+	let total_mid: u32 = MID_SIDE * MID_SIDE;
+	for (let idx: u32 = lane; idx < total_mid; idx = idx + WG_SIZE) {
+		let mx: u32 = idx % MID_SIDE;
+		let my: u32 = idx / MID_SIDE;
+		let ax: u32 = min(max(a_origin.x + mx, 2) - 2, a_last.x);
+		let ay: u32 = min(max(a_origin.y + my, 2) - 2, a_last.y);
+		// Position of `(ax, ay)`'s 6x6 footprint top-left `(2*ax - 2, 2*ay - 2)` relative to `src_base - 6`.
+		let bx: u32 = ax * 2 + 4 - src_base.x;
+		let by: u32 = ay * 2 + 4 - src_base.y;
+		let sum: vec3f = filter_src_6x6(bx, by, FUSED_SRC_SIDE);
+		tile_mid[idx] = vec4f16(f16(sum.x), f16(sum.y), f16(sum.z), f16(1.0));
+		if (mx >= 2 && mx < 18 && my >= 2 && my < 18) {
+			let out_coord: vec2u = a_origin + vec2u(mx - 2, my - 2);
+			if (out_coord.x < a_extent.x && out_coord.y < a_extent.y) {
+				write(pyramid.level_a, out_coord, vec4f(sum.x, sum.y, sum.z, 1.0));
 			}
-			let texel: vec4f = image_load(pyramid.source_level, vec2u(source_x, source_y));
-			sum = sum + vec3f(texel.x, texel.y, texel.z) * weight;
 		}
 	}
-	write(pyramid.level, coordinate, vec4f(sum.x, sum.y, sum.z, 1.0));
+	workgroup_barrier();
+
+	// Lanes 0-63 reduce `tile_mid` (20x20) into `level_b` (8x8) with zero global loads.
+	if (lane < 64) {
+		let bx: u32 = lane % 8;
+		let by: u32 = lane / 8;
+		let b_coord: vec2u = a_origin / vec2u(2, 2) + vec2u(bx, by);
+		let b_extent: vec2u = image_size(pyramid.level_b);
+		if (b_coord.x < b_extent.x && b_coord.y < b_extent.y) {
+			let sum: vec3f = filter_mid_6x6(bx * 2, by * 2);
+			write(pyramid.level_b, b_coord, vec4f(sum.x, sum.y, sum.z, 1.0));
+		}
+	}
 }

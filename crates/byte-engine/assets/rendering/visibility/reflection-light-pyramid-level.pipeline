@@ -1,1 +1,1 @@
-{"name":"Reflection Light Pyramid Level","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/reflection-light-pyramid-level.besl"}}
+{"name":"Reflection Light Pyramid Level","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/reflection-light-pyramid-level.besl","push_constants":[{"offset":0,"size":4}]}}

@@ -86,7 +86,11 @@ pub(super) fn run_material_count(
 }
 
 /// Runs the first workgroup of `program`, the material count, and returns the counts it wrote.
-pub(super) fn count_pixels(program: &ExecutableProgram, tables: &mut PrepassTables, instance_indices: &mut Texture) -> besl::vm::Buffer {
+pub(super) fn count_pixels(
+	program: &ExecutableProgram,
+	tables: &mut PrepassTables,
+	instance_indices: &mut Texture,
+) -> besl::vm::Buffer {
 	let mut material_counts = program.buffer(MATERIAL_COUNT);
 	run_material_count(program, tables, instance_indices, &mut material_counts, 0);
 	material_counts
@@ -231,11 +235,29 @@ pub(super) fn run_material_offset(
 #[test]
 pub(super) fn material_offset_scans_every_material_count() {
 	// Material 1 covers a whole 3,840 x 2,160 sink, so its pixels need more workgroups than one row holds.
-	let count = |material: usize| if material == 1 { 3840 * 2160 } else { (material * 37 % 300) as u32 };
+	let count = |material: usize| {
+		if material == 1 {
+			3840 * 2160
+		} else {
+			(material * 37 % 300) as u32
+		}
+	};
 	// Odd materials above 1 hold an eighth of their entries as tiles, whose idle threads are more or fewer than their
 	// pixels.
-	let tiles = |material: usize| if material > 1 && material % 2 == 1 { count(material) / 8 } else { 0 };
-	let idle_threads = |material: usize| if tiles(material) == 0 { 0 } else { (material * 53 % 400) as u32 };
+	let tiles = |material: usize| {
+		if material > 1 && material % 2 == 1 {
+			count(material) / 8
+		} else {
+			0
+		}
+	};
+	let idle_threads = |material: usize| {
+		if tiles(material) == 0 {
+			0
+		} else {
+			(material * 53 % 400) as u32
+		}
+	};
 	let program = prepass("material-offset.besl");
 	let mut material_counts = program.buffer(MATERIAL_COUNT);
 	for material in 0..super::super::layout::MAX_MATERIALS {
@@ -453,7 +475,12 @@ pub(super) fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 			1,
 			"Unexpected count for material {material_index}. The most likely cause is a dropped or duplicated tile-histogram entry."
 		);
-		write_slot(&mut material_offset_scratch, PIXEL_CURSOR, material_index, material_index as u32);
+		write_slot(
+			&mut material_offset_scratch,
+			PIXEL_CURSOR,
+			material_index,
+			material_index as u32,
+		);
 	}
 
 	let (pixel_mapping, _) = run_pixel_mapping(
@@ -494,7 +521,12 @@ pub(super) fn pixel_mapping_maps_shared_materials_exactly_once() {
 	let mut tables = mesh_materials(&program, 0..MATERIALS as u32);
 	let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
 	for material_index in 0..MATERIALS {
-		write_slot(&mut material_offset_scratch, PIXEL_CURSOR, material_index, (material_index * RANGE) as u32);
+		write_slot(
+			&mut material_offset_scratch,
+			PIXEL_CURSOR,
+			material_index,
+			(material_index * RANGE) as u32,
+		);
 	}
 	// Horizontal pairs of texels share a material, so one subgroup ranks several pixels of most materials.
 	let material_of = |texel: usize| (texel / 2) % MATERIALS;
@@ -569,11 +601,26 @@ pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 	let mut run = MappingRun::new(&mapping_program, width);
 	// Workgroup 0 covers the quad of tiles (0, 0), (1, 0), (0, 1), and (1, 1).
 	run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
-	run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
+	run.run(
+		&mapping_program,
+		&mut tables,
+		&mut material_offset_scratch,
+		&mut instance_indices,
+		0,
+		0,
+	);
 
 	for material in [0, 1] {
-		assert_eq!(read_slot(&counts, PIXELS, material), 0, "Material {material} listed pixels of a listed tile.");
-		assert_eq!(read_slot(&counts, TILES, material), 1, "Material {material} counted the wrong number of tiles.");
+		assert_eq!(
+			read_slot(&counts, PIXELS, material),
+			0,
+			"Material {material} listed pixels of a listed tile."
+		);
+		assert_eq!(
+			read_slot(&counts, TILES, material),
+			1,
+			"Material {material} counted the wrong number of tiles."
+		);
 		// Each material covers 4 x 7 pixels of its tile.
 		assert_eq!(
 			read_slot(&counts, IDLE_THREADS, material),
@@ -583,8 +630,16 @@ pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 	}
 	assert_eq!(read_vec2u16(&run.pixel_mapping, 0), [1, 1], "Slot 0 lists the wrong tile.");
 	assert_eq!(read_vec2u16(&run.pixel_mapping, 5), [1, 1], "Slot 1 lists the wrong tile.");
-	assert_eq!(read_slot(&material_offset_scratch, TILE_CURSOR, 0), 1, "Slot 0 listed a tile more than once.");
-	assert_eq!(read_slot(&material_offset_scratch, TILE_CURSOR, 1), 6, "Slot 1 listed a tile more than once.");
+	assert_eq!(
+		read_slot(&material_offset_scratch, TILE_CURSOR, 0),
+		1,
+		"Slot 0 listed a tile more than once."
+	);
+	assert_eq!(
+		read_slot(&material_offset_scratch, TILE_CURSOR, 1),
+		6,
+		"Slot 1 listed a tile more than once."
+	);
 }
 
 /// Verifies a tile list holds a tile where its slot passes the threshold, with the threads the tile leaves idle, and lists
@@ -622,10 +677,19 @@ pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 	let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
 	write_slot(&mut material_offset_scratch, PIXEL_CURSOR, 1, 10);
 	let mut run = MappingRun::new(&mapping_program, width);
-	run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
+	run.run(
+		&mapping_program,
+		&mut tables,
+		&mut material_offset_scratch,
+		&mut instance_indices,
+		0,
+		0,
+	);
 
 	assert_eq!(read_vec2u16(&run.pixel_mapping, 0), [1, 1], "Slot 0 lists the wrong tile.");
-	let mut pixels = (10..26).map(|entry| read_vec2u16(&run.pixel_mapping, entry)).collect::<Vec<_>>();
+	let mut pixels = (10..26)
+		.map(|entry| read_vec2u16(&run.pixel_mapping, entry))
+		.collect::<Vec<_>>();
 	pixels.sort_unstable();
 	let mut expected = (0..8u16).flat_map(|y| [[7, y + 1], [8, y + 1]]).collect::<Vec<_>>();
 	expected.sort_unstable();
@@ -663,7 +727,14 @@ pub(super) fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entri
 			run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
 			let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
 			let mut run = MappingRun::new(&mapping_program, QUAD_WIDTH);
-			run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
+			run.run(
+				&mapping_program,
+				&mut tables,
+				&mut material_offset_scratch,
+				&mut instance_indices,
+				0,
+				0,
+			);
 
 			for slot in [0, 1] {
 				let pixels = (0..QUAD_WIDTH).filter(|&x| instance_of(x) == slot).count() as u32 * QUAD_WIDTH;
@@ -723,7 +794,14 @@ pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_q
 	write_slot(&mut material_offset_scratch, PIXEL_CURSOR, 0, 10);
 	write_slot(&mut material_offset_scratch, PIXEL_CURSOR, 1, 100);
 	let mut run = MappingRun::new(&mapping_program, width);
-	run.run(&mapping_program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, 0);
+	run.run(
+		&mapping_program,
+		&mut tables,
+		&mut material_offset_scratch,
+		&mut instance_indices,
+		0,
+		0,
+	);
 
 	assert_eq!(
 		[4, 5].map(|entry| read_vec2u16(&run.pixel_mapping, entry)),
@@ -731,7 +809,9 @@ pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_q
 		"Material 0's tiles are not one run in tile order."
 	);
 	let run_of = |entries: std::ops::Range<usize>| {
-		let mut pixels = entries.map(|entry| read_vec2u16(&run.pixel_mapping, entry)).collect::<Vec<_>>();
+		let mut pixels = entries
+			.map(|entry| read_vec2u16(&run.pixel_mapping, entry))
+			.collect::<Vec<_>>();
 		pixels.sort_unstable();
 		pixels
 	};
@@ -750,7 +830,11 @@ pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_q
 		[6, 18],
 		"Material 0 reserved the wrong entries."
 	);
-	assert_eq!(read_slot(&material_offset_scratch, PIXEL_CURSOR, 1), 220, "Material 1 reserved the wrong entries.");
+	assert_eq!(
+		read_slot(&material_offset_scratch, PIXEL_CURSOR, 1),
+		220,
+		"Material 1 reserved the wrong entries."
+	);
 }
 
 /// Verifies the prepasses walk each 64x64-pixel block's tiles in Morton order, block after block, so a list the
@@ -768,7 +852,14 @@ pub(super) fn prepasses_walk_each_block_in_morton_order() {
 	let groups = 17;
 
 	for group in 0..groups {
-		run.run(&program, &mut tables, &mut material_offset_scratch, &mut instance_indices, 0, group);
+		run.run(
+			&program,
+			&mut tables,
+			&mut material_offset_scratch,
+			&mut instance_indices,
+			0,
+			group,
+		);
 	}
 
 	for tile in 0..groups * 4 {

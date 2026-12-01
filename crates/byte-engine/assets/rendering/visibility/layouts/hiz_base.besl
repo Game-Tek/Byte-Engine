@@ -1,12 +1,10 @@
-// The descriptor set of the first occlusion-pyramid pass: the depth buffer it reads and the five levels it writes.
+// The descriptor set of the first occlusion-pyramid pass: the depth buffer it reads and the four levels it writes.
 
 HizBase: layer {
-	// Builds the first five levels of the camera's occlusion-culling pyramid from reversed visibility depth. Each 16x16
-	// workgroup seeds a block of mip zero, keeps it in workgroup memory, and reduces it in place to one texel of mip
-	// four, writing every level on the way. Each mip-zero texel keeps the farthest depth, the smallest reversed value, of
-	// every depth pixel its footprint touches; the pyramid has a fixed extent, so a texel can cover a fraction of a pixel
-	// or several pixels. The pyramid's extent is a multiple of the block on both axes, so no thread is idle and no write
-	// needs a bound.
+	// Builds the first four levels of the camera's occlusion-culling pyramid from reversed visibility depth. Each 8x8
+	// workgroup (2,048 workgroups for 512x256) cooperatively gathers its source rectangle with coalesced 2x2 reads,
+	// reduces mip zero through subgroup shuffles to mips one and two, and writes one texel of mip three. Each mip-zero
+	// texel keeps the farthest depth, the smallest reversed value, of every depth pixel its footprint touches.
 	//
 	// The pyramid stores 16-bit floats. A depth that no 16-bit float holds exactly is rounded toward the far plane, never
 	// toward the camera, so the pyramid never claims a surface nearer than the one drawn and culling stays conservative.
@@ -16,5 +14,4 @@ HizBase: layer {
 	level_1: descriptor<{ type: StorageImage<r16f>, binding: 2, access: write }>;
 	level_2: descriptor<{ type: StorageImage<r16f>, binding: 3, access: write }>;
 	level_3: descriptor<{ type: StorageImage<r16f>, binding: 4, access: write }>;
-	level_4: descriptor<{ type: StorageImage<r16f>, binding: 5, access: write }>;
 }

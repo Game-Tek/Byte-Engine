@@ -114,17 +114,7 @@ impl VisibilityPass {
 		};
 		let ranges = ranges.iter().copied().zip(pipelines);
 		// The sink's camera is the one view this pass culls against and draws.
-		record_meshlet_dispatches(
-			c,
-			&self.descriptor_sets,
-			occlusion,
-			ranges,
-			camera_view,
-			1,
-			0.0,
-			0.0,
-			extent,
-		);
+		record_meshlet_dispatches(c, &self.descriptor_sets, occlusion, ranges, camera_view, 1, 0.0, 0.0, extent);
 		c.end_render_pass();
 		c.end_region();
 	}

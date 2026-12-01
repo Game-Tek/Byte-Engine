@@ -14,7 +14,10 @@ ReflectionLightPyramid: layer {
 }
 
 ReflectionLightPyramidLevel: layer {
-	// The mip above the one this pass builds.
+	// The mip above the first mip this pass builds.
 	source_level: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 0, access: read }>;
-	level: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 1, access: write }>;
+	// First output mip (half of `source_level`).
+	level_a: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 1, access: write }>;
+	// Optional second output mip (quarter of `source_level`), written when `push_constant.write_second != 0`.
+	level_b: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 2, access: write }>;
 }

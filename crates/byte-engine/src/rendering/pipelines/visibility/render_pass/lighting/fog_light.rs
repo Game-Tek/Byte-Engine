@@ -8,18 +8,18 @@
 //! fog each tile sees. Then the march visits only its tile's lights.
 
 use ghi::context::ContextCreate as _;
-use ghi::submission::frame::Frame as _;
 use ghi::pod::Mat4x3f;
+use ghi::submission::frame::Frame as _;
 use math::inverse;
 use maths_rs::Vec3f;
 use utils::Extent;
 
 use super::super::super::layout::shader_data::LightingData;
-use super::shadows::ShadowMaps;
 use super::super::{ComputeStage, Pipelines};
+use super::shadows::ShadowMaps;
 use crate::rendering::lighting::fog::{FOG_LIGHT_TARGET, FogLayerShaderData, pixel_to_camera_offset};
-use crate::rendering::shaders::lookup_textures::blue_noise_slice;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::shaders::lookup_textures::blue_noise_slice;
 use crate::rendering::{ExponentialHeightFog, FogLayer, PipelineManagerClient, Sink};
 
 /// The march runs at half the sink resolution.
@@ -46,7 +46,8 @@ pub(crate) fn create_fog_light_target(
 ) -> ghi::BaseImageHandle {
 	render_pass_builder
 		.create_scaled_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage | ghi::Uses::Image).name(FOG_LIGHT_TARGET),
+			ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage | ghi::Uses::Image)
+				.name(FOG_LIGHT_TARGET),
 			FOG_LIGHT_RESOLUTION_DIVISOR,
 		)
 		.into()

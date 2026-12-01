@@ -3,14 +3,14 @@
 
 use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs, Place, TaskOutputs, Texture, Value};
 
-use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
-use super::layout::{MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
 use super::geometry::mesh_dispatch::MeshDispatchWorkItem;
+use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
+use super::layout::shader_data::{MESH_FLAG_DEFORMED, MESH_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
+use super::layout::{MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
 use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
 };
-use super::layout::shader_data::{MESH_FLAG_DEFORMED, MESH_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
 use crate::rendering::shaders::shader_vm_test::{
 	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at,
 };
@@ -222,7 +222,7 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		(
 			"hiz_base",
 			asset_source!("hiz-base.besl"),
-			Settings::compute(Extent::square(16)),
+			Settings::compute(Extent::square(8)),
 		),
 		(
 			"hiz_tail",
@@ -240,6 +240,11 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			Settings::compute(Extent::square(8)),
 		),
 		(
+			"depth_pyramid_tail",
+			asset_source!("depth-pyramid-tail.besl"),
+			Settings::compute(Extent::square(16)),
+		),
+		(
 			"reflection_light_pyramid",
 			asset_source!("reflection-light-pyramid.besl"),
 			Settings::compute(Extent::square(8)),
@@ -247,7 +252,7 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		(
 			"reflection_light_pyramid_level",
 			asset_source!("reflection-light-pyramid-level.besl"),
-			Settings::compute(Extent::square(8)),
+			Settings::compute(Extent::square(16)),
 		),
 		("contact_shadows", asset_source!("contact-shadows.besl"), tile()),
 		("sun_visibility", asset_source!("sun-visibility.besl"), tile()),
@@ -409,7 +414,9 @@ async fn ray_tracing_shaders_lower_to_the_platform_shader_language() {
 	] {
 		let mut root = besl::lex(
 			&builtins,
-			crate::rendering::shaders::shader_vm_test::with_engine_modules(&crate::rendering::shaders::shader_vm_test::asset_source(asset)),
+			crate::rendering::shaders::shader_vm_test::with_engine_modules(
+				&crate::rendering::shaders::shader_vm_test::asset_source(asset),
+			),
 		)
 		.unwrap_or_else(|error| panic!("{name} should link: {error:?}"));
 		PlatformShaderCompiler::new()

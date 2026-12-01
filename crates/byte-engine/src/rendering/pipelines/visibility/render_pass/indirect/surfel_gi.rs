@@ -22,16 +22,16 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
-use super::super::super::loader::ResidentEnvironment;
 use super::super::super::layout::shader_data::LightingData;
+use super::super::super::loader::ResidentEnvironment;
 use super::super::device_buffer;
 use super::super::min_depth_pyramid::MinDepthPyramidPass;
-use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
 use super::super::{ComputeStage, IndirectDiffuseTargets, Pipelines, SinkHistory};
+use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING;
-use crate::rendering::pipelines::visibility::materials::features::SURFEL_GI_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::SURFEL_GI_PIPELINES;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
 /// The surfel capacities a renderer accepts. A power of two in this range keeps every scan over surfels in whole
@@ -368,8 +368,9 @@ impl SurfelPool {
 		let clearances: ghi::BufferHandle<[f32]> = context.build_buffer(device_buffer("Surfel Clearances", capacity));
 		let hit_spawns: ghi::BufferHandle<[SurfelHitSpawn]> =
 			context.build_buffer(device_buffer("Surfel Hit Spawns", SURFEL_MAX_HIT_SPAWNS));
-		let counts =
-			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Surfel Pool"));
+		let counts = context.build_buffer(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Surfel Pool"),
+		);
 		// Each frame copies the counts here, so the CPU reads a completed frame's copy while later frames run.
 		let counts_readback = context.build_buffer(super::super::readback_buffer("Surfel Pool Readback"));
 		let parameters = context.build_buffer(super::super::frame_buffer("Surfel GI Parameters"));

@@ -12,8 +12,8 @@ use utils::Extent;
 use super::super::device_buffer;
 use super::super::{ComputeStage, Pipelines};
 use crate::rendering::PipelineManagerClient;
-use crate::rendering::pipelines::visibility::materials::features::RAY_HIT_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::RAY_HIT_PIPELINES;
 
 /// The material slots hits sort by, which `RayHitSort` in `layouts/ray_hits.besl` sizes its tables for.
 const HIT_KEYS: usize = super::super::super::layout::MAX_MATERIALS;

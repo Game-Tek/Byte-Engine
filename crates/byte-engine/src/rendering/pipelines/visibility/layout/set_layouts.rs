@@ -93,6 +93,8 @@ layouts! {
 	/// The set each min depth pyramid mip past the first pass's, and the edges of the first pass's, are reduced from the
 	/// mip above through.
 	DEPTH_PYRAMID_LEVEL, "layouts::depth_pyramid::DepthPyramidLevel";
+	/// The set the single-pass min depth pyramid tail reduces up to eight mips down to 1x1 through.
+	DEPTH_PYRAMID_TAIL, "layouts::depth_pyramid::DepthPyramidTail";
 	/// The per-sink set the reflection light pyramid's first mip is built from the previous frame's lit image through.
 	REFLECTION_LIGHT_PYRAMID, "layouts::reflection_light_pyramid::ReflectionLightPyramid";
 	/// The set each later mip of the reflection light pyramid is built from the one above it through.

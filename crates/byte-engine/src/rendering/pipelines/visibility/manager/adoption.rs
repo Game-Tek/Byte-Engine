@@ -524,8 +524,13 @@ impl VisibilityPipelineManager {
 					reads_backdrop |= material.reads_backdrop;
 				}
 			}
+			let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
 			// `UberVariant::ALL` lists each phase's translucent shader after its other one.
 			for variant in UberVariant::ALL {
+				// Deferred opaque surface shaders only write the G-buffer, so all opaque materials share one draw.
+				if deferred && !variant.transparent && variant.translucent {
+					continue;
+				}
 				let Some(shader) = &self.uber_shaders[variant.index()] else {
 					continue;
 				};

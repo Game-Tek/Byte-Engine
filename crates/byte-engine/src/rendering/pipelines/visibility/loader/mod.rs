@@ -1383,7 +1383,11 @@ impl VisibilityLoader {
 				MaterialEvaluator::Arm(uber_arm_key(
 					material.program.identity,
 					variant.static_values().flatten().copied(),
-					UberVariant::new(matches!(alpha_mode, AlphaMode::Blend), material.program.translucent),
+					UberVariant::for_material(
+						self.material_evaluation,
+						matches!(alpha_mode, AlphaMode::Blend),
+						material.program.translucent,
+					),
 				))
 			}
 		};

@@ -261,6 +261,14 @@ impl UberVariant {
 		}
 	}
 
+	/// Returns the variant that shades a material in `mode`, given whether it is blended (`transparent`) and
+	/// `translucent`. In [`MaterialEvaluationMode::Deferred`], opaque surface shaders only write the G-buffer (no
+	/// lighting), so all opaque materials share one surface draw (`Self::BACKGROUND`) regardless of translucency.
+	pub(crate) const fn for_material(mode: MaterialEvaluationMode, transparent: bool, translucent: bool) -> Self {
+		let split_translucent = transparent || !matches!(mode, MaterialEvaluationMode::Deferred);
+		Self::new(transparent, translucent && split_translucent)
+	}
+
 	/// Returns the variant whose shader holds the arm `key` of a material of the transparent phase when `transparent`
 	/// is set, of the opaque one otherwise. The key's lowest bit marks a translucent material; see
 	/// [`super::shader_generator::uber_arm_key`].

@@ -32,6 +32,28 @@ pub(super) fn deferred_material_evaluation_produces_valid_besl() {
 	besl::lex(&builtins, lighting).unwrap_or_else(|error| panic!("the lighting program should link: {error:?}"));
 }
 
+/// Verifies deferred opaque materials (both translucent and non-translucent) share the single opaque surface shader
+/// instead of splitting across two fullscreen surface draws.
+#[test]
+pub(super) fn deferred_opaque_materials_share_one_surface_shader() {
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Deferred, false, false),
+		UberVariant::BACKGROUND
+	);
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Deferred, false, true),
+		UberVariant::BACKGROUND
+	);
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Deferred, true, true),
+		UberVariant::new(true, true)
+	);
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Uber, false, true),
+		UberVariant::new(false, true)
+	);
+}
+
 /// Verifies the G-buffer's normal packing keeps a direction within 0.07 degrees, the bound of 12:12 octahedral
 /// coordinates rounded to the nearest step, across the sphere and on its seams, and keeps the eight-bit share beside it within half a step.
 #[test]

@@ -273,19 +273,17 @@ impl VisibilityShaderGenerator {
 			Node::let_assignment("transparent", "bool", literal(transparent)),
 			Node::let_assignment("clears_background", "bool", literal(!transparent && !variant.translucent)),
 		];
-		if !transparent {
-			// Both opaque shaders run over the same pixels, and the lowest bit of a pixel's arm key says which one shades
-			// it, so the other returns before it rebuilds the surface.
+		if !transparent && !surface_shader {
+			// In uber mode, both opaque shaders run over the same pixels, and the lowest bit of a pixel's arm key says
+			// which one shades it, so the other returns before it rebuilds the surface.
 			statements.push(Node::let_assignment(
 				"translucent_arm_bit",
 				"u32",
 				Node::literal_expression(if variant.translucent { "1" } else { "0" }),
 			));
 		}
-		if surface_shader {
+		if surface_shader || transparent_fragment {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
-		} else if transparent_fragment {
-			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TRANSPARENT_FRAGMENT_SOURCE));
 		} else {
 			statements.extend(material_evaluation_tile_statements(transparent));
 		}
@@ -809,10 +807,15 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		let shader = AssembledShader::of(id)?;
 		let static_values = material.static_values.iter().flatten().copied();
 		Ok(match shader {
-			// Each shader evaluates the materials of its own alpha mode that are translucent, or those that are not.
-			AssembledShader::Evaluation(variant) => (variant.transparent == matches!(material.alpha_mode, AlphaMode::Blend)
-				&& variant.translucent == material.graph.is_translucent())
-			.then(|| uber_arm_key(material.identity, static_values, variant)),
+			// Each shader evaluates the materials assigned to its variant; deferred opaque materials share one draw.
+			AssembledShader::Evaluation(variant) => {
+				let target = UberVariant::for_material(
+					self.features.material_evaluation,
+					matches!(material.alpha_mode, AlphaMode::Blend),
+					material.graph.is_translucent(),
+				);
+				(variant == target).then(|| uber_arm_key(material.identity, static_values, variant))
+			}
 			AssembledShader::Coverage(_) => {
 				matches!(material.alpha_mode, AlphaMode::Mask(_)).then(|| coverage_arm_key(material.identity, static_values))
 			}

@@ -108,29 +108,10 @@ gbuffer_position_derivative: fn (
 }
 "#;
 
-/// Starts a surface shader's fragment: its pixel, and the arm key of the material that covers it. The fragment
-/// discards a pixel no opaque surface covers, which the lighting shader finds by its depth, and a pixel the opaque
-/// phase's other surface shader writes; `translucent_arm_bit` is declared first.
+/// Starts a deferred fragment shader: its pixel and the arm key of the material covering it. Pixels with no surface
+/// discard immediately; for transparent shaders, the arm membership match discards opaque pixels afterward.
 pub(crate) const MATERIAL_EVALUATION_FRAGMENT_SOURCE: &str = r#"
 material_evaluation_fragment: fn (input: StageInput) -> void {
-	let pixel_coordinates: vec2u = input.pixel;
-	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
-	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
-	if (instance_index == 4294967295) {
-		discard;
-	}
-	let mesh: Mesh = scene.meshes[instance_index];
-	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
-	if ((material_arm & 1) != translucent_arm_bit) {
-		discard;
-	}
-}
-"#;
-
-/// Starts a deferred transparent uber shader's fragment: its pixel and the arm key of the material covering it.
-/// Pixels with no surface discard immediately; the arm membership match discards opaque pixels afterward.
-pub(crate) const MATERIAL_EVALUATION_TRANSPARENT_FRAGMENT_SOURCE: &str = r#"
-material_evaluation_transparent_fragment: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
 	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);

@@ -251,16 +251,26 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	}
 	// The workgroup's occlusion record is keyed by its first item, counted from the first item of the frame.
 	let occlusion_record: u32 = work_index - WORK_HEADER;
-	let item: u32 = scene.mesh_dispatch_work[lane_work_index(work, lane)];
-	// A lane past the last shared item has no meshlet. It reads instance zero, and emits nothing.
-	let has_item: bool = shared == false || item != EMPTY_WORK_ITEM;
-	if (has_item == false) {
-		item = 0;
-	}
-	let instance_index: u32 = item >> 7;
-	let relative_meshlet_index: u32 = lane_meshlet(work, item, lane);
 	let view_count: u32 = min(push_constant.view_count, MAX_TASK_VIEWS);
 	let phase: u32 = push_constant.occlusion_phase;
+
+	// Every view of a phase reads the same work range, so both camera passes read the same word and agree on what the
+	// early pass drew whatever the word holds. Instances keep their order between frames, so a word mostly stays with
+	// its lanes' meshlets. Checking before loading work items, instances, or running frustum tests lets fully occluded
+	// workgroups—both single-instance and shared—exit immediately in the early pass.
+	let previously_unoccluded: u32 = 0;
+	if (phase == OCCLUSION_EARLY || phase == OCCLUSION_LATE) {
+		previously_unoccluded = occlusion.occlusion_visibility[occlusion_record];
+		if (phase == OCCLUSION_EARLY && previously_unoccluded == 0) {
+			if (lane == 0) {
+				set_task_mesh_output_count(0);
+			}
+			return;
+		}
+	}
+	// The early pass draws only what the previous late pass found unoccluded.
+	let drawn_early: bool = ((previously_unoccluded >> lane) & 1) != 0;
+	let draws: bool = phase != OCCLUSION_EARLY || drawn_early;
 
 	// A page draw draws only into dirty pages. Bit `v` marks view `view_base + v` as a level with any, from the root of
 	// its page hierarchy; every lane reads the same words, so a batch with none leaves before it reads its instance.
@@ -280,6 +290,15 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 		}
 	}
 
+	let item: u32 = scene.mesh_dispatch_work[lane_work_index(work, lane)];
+	// A lane past the last shared item has no meshlet. It reads instance zero, and emits nothing.
+	let has_item: bool = shared == false || item != EMPTY_WORK_ITEM;
+	if (has_item == false) {
+		item = 0;
+	}
+	let instance_index: u32 = item >> 7;
+	let relative_meshlet_index: u32 = lane_meshlet(work, item, lane);
+
 	let mesh: Mesh = scene.meshes[instance_index];
 	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
 	// A posed skinned instance's meshlets go wherever its pose puts them, so every view keeps it and all its meshlets. A
@@ -292,86 +311,81 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	// Both faces of a double-sided material are visible, so no view direction culls its meshlets.
 	let double_sided: bool = (mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0;
 	let tests_occlusion: bool = (phase == OCCLUSION_LATE || phase == OCCLUSION_TEST) && unbounded == false;
-	let instance_sphere: vec4f = grown_sphere(world_sphere(mesh.model, level.bounding_sphere), bound);
-	// The error, in normalized device units, that the level a view draws may show: `shadow_level_error` texels of the
-	// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
-	// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
-	let device_error: f32 = 0.0;
-	if (push_constant.view_texels > 0.0 && deformed == false) {
-		device_error = scene.frame.shadow_level_error * 2.0 / push_constant.view_texels;
-	}
-	let scale: f32 = model_scale(mesh.model);
-
-	// Bit `v` marks view `view_base + v` as one the lane's instance may show in. Lanes of one instance compute the
-	// same mask, so a workgroup whose one instance no view sees returns before it reads a single meshlet.
+	let instance_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let instance_views: u32 = 0;
 	// How many levels coarser than `level` each view draws the instance, as `view_level_steps` reads them.
 	let level_steps: u32 = 0;
-	for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
-		// The instance tests read only the view's projection, so the loop loads nothing else of the view.
-		let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
-		// A view draws the coarsest level whose error stays within its texels, and never one finer than `level`. Every
-		// level coarser than a resident one is resident, so the walk only follows links. Errors never fall as levels get
-		// coarser, so it stops at the first level past the allowance.
-		let view_level: MeshLevel = level;
-		if (device_error > 0.0 && level.coarser != NO_COARSER_LEVEL) {
-			// The inverse view's translation column is the view's world position.
-			let inverse_view: mat4x3f = scene.views.views[push_constant.view_base + view_offset].inverse_view;
-			let allowed_error: f32 = view_allowed_error(view_projection, inverse_view[3], instance_sphere, device_error);
-			for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
-				if (view_level.coarser == NO_COARSER_LEVEL) {
-					break;
-				}
-				let coarser: MeshLevel = scene.mesh_levels[view_level.coarser];
-				// Written so that an error or scale that isn't a number keeps the finer level.
-				if (coarser.error * scale <= allowed_error) {
-					view_level = coarser;
-					level_steps = level_steps + (1 << (view_offset * 3));
-				} else {
-					break;
-				}
-			}
+	// In a shared workgroup, empty lanes and lanes skipped by the early pass never emit and need no frustum or LOD work.
+	// Single-instance workgroups keep all lanes in lockstep so every lane agrees on the uniform `instance_views == 0` exit.
+	if (shared == false || (has_item && draws)) {
+		instance_sphere = grown_sphere(world_sphere(mesh.model, level.bounding_sphere), bound);
+		// The error, in normalized device units, that the level a view draws may show: `shadow_level_error` texels of the
+		// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
+		// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
+		let device_error: f32 = 0.0;
+		if (push_constant.view_texels > 0.0 && deformed == false) {
+			device_error = scene.frame.shadow_level_error * 2.0 / push_constant.view_texels;
 		}
-		// Each level has a sphere of its own, around its own meshlets.
-		let view_sphere: vec4f = grown_sphere(world_sphere(mesh.model, view_level.bounding_sphere), bound);
-		// A merged mesh's sphere spans many copies, each a caster of its own, so the small-caster test measures one copy.
-		let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.caster_radius * scale);
-		let shows: bool = sphere_is_visible(view_projection, view_sphere)
-			&& sphere_is_wide_enough(view_projection, caster_sphere, push_constant.minimum_caster_extent);
-		// A page draw keeps an instance only over a dirty page; the nested test skips the read for the views it can't
-		// matter for.
-		if (shows && phase == OCCLUSION_PAGES) {
-			shows = ((dirty_views >> view_offset) & 1) != 0;
-			if (shows) {
-				shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere);
-			}
-		}
-		if (unbounded || shows) {
-			instance_views = instance_views | (1 << view_offset);
-		}
-	}
+		let scale: f32 = model_scale(mesh.model);
 
-	// Every view of a phase reads the same work range, so both camera passes read the same word and agree on what the
-	// early pass drew whatever the word holds. Instances keep their order between frames, so a word mostly stays with
-	// its lanes' meshlets.
-	let previously_unoccluded: u32 = 0;
-	if (phase == OCCLUSION_EARLY || phase == OCCLUSION_LATE) {
-		previously_unoccluded = occlusion.occlusion_visibility[occlusion_record];
-	}
-	// The early pass draws only what the previous late pass found unoccluded.
-	let drawn_early: bool = ((previously_unoccluded >> lane) & 1) != 0;
-	let draws: bool = phase != OCCLUSION_EARLY || drawn_early;
-	// Only the camera's batch of one view culls by occlusion, so one test covers every view in the mask. The nested
-	// condition skips the pyramid read entirely when it cannot matter, since shader languages need not short-circuit.
-	// A hidden instance hides every meshlet, and the early pass already drew any it had to.
-	if (tests_occlusion && instance_views != 0) {
-		if (sphere_is_occluded(occlusion, scene.views.views[push_constant.view_base], instance_sphere)) {
-			instance_views = 0;
+		// Bit `v` marks view `view_base + v` as one the lane's instance may show in. Lanes of one instance compute the
+		// same mask, so a workgroup whose one instance no view sees returns before it reads a single meshlet.
+		for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+			// The instance tests read only the view's projection, so the loop loads nothing else of the view.
+			let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
+			// A view draws the coarsest level whose error stays within its texels, and never one finer than `level`. Every
+			// level coarser than a resident one is resident, so the walk only follows links. Errors never fall as levels get
+			// coarser, so it stops at the first level past the allowance.
+			let view_level: MeshLevel = level;
+			if (device_error > 0.0 && level.coarser != NO_COARSER_LEVEL) {
+				// The inverse view's translation column is the view's world position.
+				let inverse_view: mat4x3f = scene.views.views[push_constant.view_base + view_offset].inverse_view;
+				let allowed_error: f32 = view_allowed_error(view_projection, inverse_view[3], instance_sphere, device_error);
+				for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
+					if (view_level.coarser == NO_COARSER_LEVEL) {
+						break;
+					}
+					let coarser: MeshLevel = scene.mesh_levels[view_level.coarser];
+					// Written so that an error or scale that isn't a number keeps the finer level.
+					if (coarser.error * scale <= allowed_error) {
+						view_level = coarser;
+						level_steps = level_steps + (1 << (view_offset * 3));
+					} else {
+						break;
+					}
+				}
+			}
+			// Each level has a sphere of its own, around its own meshlets.
+			let view_sphere: vec4f = grown_sphere(world_sphere(mesh.model, view_level.bounding_sphere), bound);
+			// A merged mesh's sphere spans many copies, each a caster of its own, so the small-caster test measures one copy.
+			let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.caster_radius * scale);
+			let shows: bool = sphere_is_visible(view_projection, view_sphere)
+				&& sphere_is_wide_enough(view_projection, caster_sphere, push_constant.minimum_caster_extent);
+			// A page draw keeps an instance only over a dirty page; the nested test skips the read for the views it can't
+			// matter for.
+			if (shows && phase == OCCLUSION_PAGES) {
+				shows = ((dirty_views >> view_offset) & 1) != 0;
+				if (shows) {
+					shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere);
+				}
+			}
+			if (unbounded || shows) {
+				instance_views = instance_views | (1 << view_offset);
+			}
+		}
+
+		// Only the camera's batch of one view culls by occlusion, so one test covers every view in the mask. The nested
+		// condition skips the pyramid read entirely when it cannot matter, since shader languages need not short-circuit.
+		// A hidden instance hides every meshlet, and the early pass already drew any it had to.
+		if (tests_occlusion && instance_views != 0) {
+			if (sphere_is_occluded(occlusion, scene.views.views[push_constant.view_base], instance_sphere)) {
+				instance_views = 0;
+			}
 		}
 	}
 	// Lanes that share one instance agree, so they all leave here. Lanes with instances of their own go on, since
 	// another lane may still draw.
-	if (shared == false && (instance_views == 0 || (phase == OCCLUSION_EARLY && previously_unoccluded == 0))) {
+	if (shared == false && instance_views == 0) {
 		if (lane == 0) {
 			if (phase == OCCLUSION_LATE) {
 				occlusion.occlusion_visibility[occlusion_record] = 0;

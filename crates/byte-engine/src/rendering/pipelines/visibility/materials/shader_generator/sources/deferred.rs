@@ -197,10 +197,9 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
 	if (depth == 0.0) {
 		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		lit_output = zero;
 		write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
 		write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
-		return;
+		discard;
 	}
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
 

@@ -86,6 +86,28 @@ To move a looping sound, such as an engine, publish new transforms under its han
 keeps its positioned sounds silent until it has one. The [audio reference](/docs/reference/audio#spatialization) lists
 how distance and direction set each speaker's gain.
 
+## Play sounds from a moving entity
+
+A sound published with a transform stays where it started. To have a character's footsteps or a car's engine follow
+it, give the entity a `Speaker` and play the sounds through its handle:
+
+```rust
+use byte_engine::audio::Speaker;
+
+let character = app
+	.world()
+	.create(RenderableMesh::resource("character.fbx"))
+	.with(Transform::from_position(start))
+	.with(Speaker::new())
+	.handle();
+
+app.world()
+	.create(AudioGraphAsset::new("sfx/footstep.audiograph").channel("sfx").through(character));
+```
+
+The footstep needs no transform: it's heard from the character's transform, and moves with it until it ends. The
+[audio reference](/docs/reference/audio#placement) lists the rules.
+
 ## Play ambience over an area
 
 To fill an area with a looping ambience, such as a forest or a street, publish a `SoundVolume` with the sound and give
@@ -139,3 +161,4 @@ Audio follows the device's speakers: mono, stereo, or 5.1. To force one, pass `-
 - [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
 - [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)
 - [`SoundVolume`](/docs/api/latest/byte_engine/audio/SoundVolume)
+- [`Speaker`](/docs/api/latest/byte_engine/audio/Speaker)

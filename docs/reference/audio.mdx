@@ -68,8 +68,10 @@ and interface sounds.
 
 | Rule | Behavior |
 | --- | --- |
-| Deciding | At the end of the tick a playback is spawned in, it's positioned when a [transform](/docs/reference/world#transforms) has been published under its handle in that scene, in that tick or earlier, and non-diegetic otherwise. It keeps that decision until it ends. |
-| Following | A positioned playback is heard from its handle's shown transform, which follows every published update. A point source ignores its orientation; a [volume](#volumes) uses all of it. |
+| Deciding | At the end of the tick a playback is spawned in, it's positioned when a [transform](/docs/reference/world#transforms) has been published under its emitter's handle in that scene, in that tick or earlier, and non-diegetic otherwise. It keeps that decision until it ends. A playback's emitter is its speaker when it plays through one, and its own handle otherwise. |
+| Following | A positioned playback is heard from its emitter's shown transform, which follows every published update. A point source ignores its orientation; a [volume](#volumes) uses all of it. When the emitter's handle loses its shown transform, the playback keeps its last placement until it ends. |
+| Speakers | A `Speaker` entity published under a handle lets playbacks play through that handle, such as a character's footsteps. A playback through a speaker is a point source at the speaker; a transform or [volume](#volumes) under the playback's own handle is ignored. Deleting the handle removes the speaker. |
+| Not a speaker | A playback published through a handle without a `Speaker` in its scene plays as if it named none, and the log reports it. |
 | Microphone | A scene hears through its newest `Microphone`, usually published under the camera's handle. The microphone's pose is the shown transform under its handle, or the world origin facing +Z when there is none. Deleting its handle removes it. |
 | No microphone | A scene without a microphone renders its positioned playbacks silent; their timelines keep advancing, so they're in place once a microphone is created. Non-diegetic playbacks aren't affected. |
 | Scenes | The world and every scene `create_scene` returns are heard at once, each positioned playback through its own scene's microphone. |

@@ -202,9 +202,8 @@ let mut events = app.world().channel::<AnimationEvent>().listener();
 // In the tick, after `animation.step(time, app.alley_mut())`:
 while let Some(fired) = events.read() {
 	if fired.handle() == character && (fired.event() == LEFT_FOOT || fired.event() == RIGHT_FOOT) {
-		world
-			.create(AudioGraphAsset::new("sfx/footstep.audiograph").channel("sfx"))
-			.with(Transform::from_position(position));
+		// The character holds a `Speaker`, so the step follows it as it walks.
+		world.create(AudioGraphAsset::new("sfx/footstep.audiograph").channel("sfx").through(character));
 	}
 }
 ```

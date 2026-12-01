@@ -14,12 +14,15 @@ use super::*;
 /// [`crate::core::messaging::message::DeleteMessage`] for its handle. To build a graph in code instead, use [`fns`].
 ///
 /// Publish it with a [`crate::simulation::space::transform::Transform`] under the same handle to hear it from that place
-/// through the scene's [`crate::audio::Microphone`]; without one it plays non-diegetic, such as music.
+/// through the scene's [`crate::audio::Microphone`], or play it [through](Self::through) a [`crate::audio::Speaker`] to
+/// hear it from a moving entity; with neither it plays non-diegetic, such as music.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioGraphAsset {
 	pub(crate) id: Cow<'static, str>,
 	/// The channel the spawn joins, or `None` for `master`.
 	pub(crate) channel: Option<Cow<'static, str>>,
+	/// The handle of the speaker the spawn plays from, or `None` to play from its own handle.
+	pub(crate) speaker: Option<crate::core::handle::Handle>,
 }
 
 impl AudioGraphAsset {
@@ -28,6 +31,7 @@ impl AudioGraphAsset {
 		Self {
 			id: id.into(),
 			channel: None,
+			speaker: None,
 		}
 	}
 
@@ -35,6 +39,14 @@ impl AudioGraphAsset {
 	/// [`crate::audio::AudioChannel`] sets.
 	pub fn channel(mut self, name: impl Into<Cow<'static, str>>) -> Self {
 		self.channel = Some(name.into());
+		self
+	}
+
+	/// Plays the spawn from the entity whose handle holds a [`crate::audio::Speaker`], such as the character a footstep
+	/// belongs to. It's heard from that entity's transform and follows it until it ends, so it needs no transform of
+	/// its own.
+	pub fn through(mut self, speaker: crate::core::handle::Handle) -> Self {
+		self.speaker = Some(speaker);
 		self
 	}
 }

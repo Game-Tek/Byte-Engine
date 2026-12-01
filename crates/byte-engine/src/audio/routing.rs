@@ -8,7 +8,10 @@ use std::borrow::Cow;
 
 use math::{Orientation, Point, Vector};
 use smallvec::SmallVec;
-use utils::{StableVec, StableVecHandle, hash::HashMap};
+use utils::{
+	StableVec, StableVecHandle,
+	hash::{HashMap, HashSet},
+};
 
 use crate::{
 	audio::{
@@ -18,6 +21,7 @@ use crate::{
 		sample_loader::AudioLoadSource,
 		sound_volume::SoundVolume,
 		spatial::Placement,
+		speaker::Speaker,
 		voice::{VOICE_CAPACITY, Voice},
 	},
 	core::{
@@ -118,6 +122,7 @@ struct SceneAudio {
 	assets: DefaultListener<CreateMessage<AudioGraphAsset>>,
 	microphones: DefaultListener<CreateMessage<Microphone>>,
 	volumes: DefaultListener<CreateMessage<SoundVolume>>,
+	speaker_creations: DefaultListener<CreateMessage<Speaker>>,
 	deletions: DefaultListener<DeleteMessage>,
 	/// The newest microphone's handle.
 	microphone: Option<Handle>,
@@ -125,6 +130,8 @@ struct SceneAudio {
 	ear: Ear,
 	/// The sound volumes published under live handles, which playbacks spawned under them fill.
 	sound_volumes: HashMap<Handle, SoundVolume>,
+	/// The live handles that hold a speaker, which playbacks can play through.
+	speakers: HashSet<Handle>,
 }
 
 impl SceneAudio {
@@ -134,10 +141,12 @@ impl SceneAudio {
 			assets: scope.factory::<AudioGraphAsset>().listener(),
 			microphones: scope.factory::<Microphone>().listener(),
 			volumes: scope.factory::<SoundVolume>().listener(),
+			speaker_creations: scope.factory::<Speaker>().listener(),
 			deletions: scope.channel::<DeleteMessage>().listener(),
 			microphone: None,
 			ear: Ear::Deaf,
 			sound_volumes: HashMap::default(),
+			speakers: HashSet::default(),
 		}
 	}
 
@@ -163,6 +172,8 @@ impl SceneAudio {
 struct Playback {
 	voice: Voice,
 	handle: Handle,
+	/// The handle whose transform the playback is heard from: its speaker's, or its own.
+	emitter: Handle,
 	scene: usize,
 	/// The placement last sent, for a positioned playback, so one at rest sends nothing.
 	positioned: Option<Placement>,
@@ -268,17 +279,21 @@ impl AudioRouter {
 				let handle = message.handle();
 				self.scenes[scene].sound_volumes.insert(handle, message.into_data());
 			}
+			while let Some(message) = self.scenes[scene].speaker_creations.read() {
+				self.scenes[scene].speakers.insert(message.handle());
+			}
 			while let Some(message) = self.scenes[scene].graphs.read() {
 				let handle = message.handle();
 				let mut graph = message.into_data();
 				let channel = self.channel_route(graph.channel.take()).index.unwrap_or(MASTER_CHANNEL);
-				self.spawn(handle, scene, AudioLoadSource::Compiled(Box::new(graph)), channel, transforms);
+				let source = AudioLoadSource::Compiled(Box::new(graph));
+				self.spawn(handle, None, scene, source, channel, transforms);
 			}
 			while let Some(message) = self.scenes[scene].assets.read() {
 				let handle = message.handle();
 				let asset = message.into_data();
 				let channel = self.channel_route(asset.channel).index.unwrap_or(MASTER_CHANNEL);
-				self.spawn(handle, scene, AudioLoadSource::Asset(asset.id), channel, transforms);
+				self.spawn(handle, asset.speaker, scene, AudioLoadSource::Asset(asset.id), channel, transforms);
 			}
 			// Deletions come after spawns, so a playback spawned and deleted in one tick stops.
 			while let Some(message) = self.scenes[scene].deletions.read() {
@@ -288,6 +303,7 @@ impl AudioRouter {
 					self.scenes[scene].ear = Ear::Deaf;
 				}
 				self.scenes[scene].sound_volumes.remove(&handle);
+				self.scenes[scene].speakers.remove(&handle);
 				if let Some(voice) = self.release(handle) {
 					let _ = self.commands.send(AudioCommand::Stop(voice));
 				}
@@ -314,8 +330,17 @@ impl AudioRouter {
 		self.playbacks.remove(slot).map(|playback| playback.voice)
 	}
 
-	/// Starts the playback published under `handle`, positioned when a transform was published under it.
-	fn spawn(&mut self, handle: Handle, scene: usize, source: AudioLoadSource, channel: u8, transforms: &ShownTransforms) {
+	/// Starts the playback published under `handle`, heard from `speaker` when it names one of the scene's speakers, and
+	/// positioned when its emitter has a transform.
+	fn spawn(
+		&mut self,
+		handle: Handle,
+		speaker: Option<Handle>,
+		scene: usize,
+		source: AudioLoadSource,
+		channel: u8,
+		transforms: &ShownTransforms,
+	) {
 		// Publishing again on a live handle replaces its playback; the freed slot is the one reused.
 		self.release(handle);
 		if self.playbacks.len() >= VOICE_CAPACITY {
@@ -325,8 +350,19 @@ impl AudioRouter {
 			return;
 		}
 		let scene_audio = &self.scenes[scene];
-		let volume = scene_audio.sound_volumes.get(&handle).copied();
-		let placement = match (transforms.get(handle), volume) {
+		// A sound through a speaker is a point source at the speaker; its own handle's transform and volume don't apply.
+		let (emitter, volume) = match speaker {
+			Some(speaker) if scene_audio.speakers.contains(&speaker) => (speaker, None),
+			unknown => {
+				if unknown.is_some() {
+					log::warn!(
+						"Audio playback was not played through a speaker. The most likely cause is that no Speaker was published under the handle it names in its scene. Publish `Speaker::new()` under the entity's handle before playing through it."
+					);
+				}
+				(handle, scene_audio.sound_volumes.get(&handle).copied())
+			}
+		};
+		let placement = match (transforms.get(emitter), volume) {
 			(Some(emitter), Some(volume)) => scene_audio.ear.hears_volume(emitter, volume),
 			(Some(emitter), None) => scene_audio.ear.hears(emitter.get_position()),
 			(None, _) => Placement::NonDiegetic,
@@ -334,6 +370,7 @@ impl AudioRouter {
 		let slot = self.playbacks.push(Playback {
 			voice: Voice::new(0, 0),
 			handle,
+			emitter,
 			scene,
 			positioned: placement.is_positioned().then_some(placement),
 			volume: volume.filter(|_| placement.is_positioned()),
@@ -365,7 +402,7 @@ impl AudioRouter {
 				continue;
 			};
 			let ear = scenes[playback.scene].ear;
-			let placement = match (transforms.get(playback.handle), playback.volume) {
+			let placement = match (transforms.get(playback.emitter), playback.volume) {
 				(Some(emitter), Some(volume)) => ear.hears_volume(emitter, volume),
 				(Some(emitter), None) => ear.hears(emitter.get_position()),
 				// A playback whose transform went away stays where it was last heard.
@@ -411,6 +448,7 @@ mod tests {
 			microphone::Microphone,
 			sound_volume::SoundVolume,
 			spatial::Placement,
+			speaker::Speaker,
 		},
 		core::{
 			factory::Creator,
@@ -516,6 +554,39 @@ mod tests {
 		}
 		// Nothing moved, so the next tick places nothing.
 		assert!(placements(&rig.tick()).is_empty());
+	}
+
+	#[test]
+	fn a_sound_through_a_speaker_follows_the_speaker() {
+		let mut rig = Rig::new();
+		rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0));
+		let character = rig.world.create(Speaker::new()).with(at(0.0, 0.0, 3.0)).handle();
+		rig.world.create(AudioGraphAsset::new("sfx/step.audiograph").through(character));
+
+		// It starts where the speaker stands, with no transform of its own.
+		let [Placement::At(start)] = placements(&rig.tick())[..] else {
+			panic!("expected one positioned start");
+		};
+		assert_float_eq!(start[2], 3.0, "{start:?}");
+
+		// The speaker walks on, and the sound goes with it.
+		rig.world
+			.channel::<TransformationUpdate>()
+			.send(TransformationUpdate::new(character, at(0.0, 0.0, 5.0)));
+		let [Placement::At(moved)] = placements(&rig.tick())[..] else {
+			panic!("expected the playback to follow its speaker");
+		};
+		assert_float_eq!(moved[2], 5.0, "{moved:?}");
+	}
+
+	#[test]
+	fn a_sound_through_a_handle_without_a_speaker_plays_from_its_own_handle() {
+		let mut rig = Rig::new();
+		rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0));
+		let not_a_speaker = rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 3.0)).handle();
+		rig.world.create(AudioGraphAsset::new("sfx/step.audiograph").through(not_a_speaker));
+
+		assert_eq!(placements(&rig.tick()), [Placement::NonDiegetic]);
 	}
 
 	/// A half or quarter turn about +Y.

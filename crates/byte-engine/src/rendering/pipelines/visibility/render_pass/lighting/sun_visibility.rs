@@ -218,8 +218,6 @@ impl SunVisibilityPass {
 		pipeline_manager: &PipelineManagerClient,
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		depth: ghi::BaseImageHandle,
-		primitive_index: ghi::BaseImageHandle,
-		instance_index: ghi::BaseImageHandle,
 		shadow_maps: &ShadowMaps,
 		virtual_shadow_maps: &VirtualShadowMaps,
 		targets: SunVisibilityTargets,
@@ -246,8 +244,6 @@ impl SunVisibilityPass {
 			set_layouts::create_set(context, set_layouts::SUN_VISIBILITY, "Sun Visibility Descriptor Set", |set| {
 				[
 					set.sampled("visibility_depth", depth, point_sampler),
-					set.image("primitive_index", primitive_index),
-					set.image("instance_index", instance_index),
 					set.image("sun_visibility_output", output),
 					set.buffer("sun_visibility_parameters", parameters),
 				]

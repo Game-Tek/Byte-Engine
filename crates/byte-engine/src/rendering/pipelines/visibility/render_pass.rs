@@ -814,8 +814,6 @@ impl VisibilityRenderPass {
 			&pipeline_manager,
 			base_descriptor_set,
 			depth,
-			targets.primitive_index,
-			targets.instance_index,
 			shadow_maps,
 			virtual_shadow_maps,
 			targets.sun_visibility,

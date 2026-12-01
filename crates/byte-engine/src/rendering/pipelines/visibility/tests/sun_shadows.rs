@@ -339,87 +339,6 @@ pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled
 	assert!(!virtual_enabled.excludes("byte_engine/rendering/visibility/virtual-shadow-mesh.besl"));
 }
 
-/// The `SunVisibilityGeometry` struct holds the visibility buffer and geometry of the floor scene with the low wall: one
-/// identity instance whose only meshlet holds a floor triangle and a wall triangle, and the triangle each pixel sees.
-/// The resolve takes each receiver's plane and normal from them.
-pub(super) struct SunVisibilityGeometry {
-	pub(super) meshes: besl::vm::Buffer,
-	pub(super) meshlets: besl::vm::Buffer,
-	pub(super) mesh_levels: besl::vm::Buffer,
-	pub(super) positions: besl::vm::Buffer,
-	pub(super) vertex_indices: besl::vm::Buffer,
-	pub(super) primitive_indices: besl::vm::Buffer,
-	pub(super) triangle_indices: Texture,
-	pub(super) instance_indices: Texture,
-}
-
-impl SunVisibilityGeometry {
-	/// Builds the floor scene's geometry for `program`. Triangle zero lies on the floor and triangle one on the wall.
-	pub(super) fn new(program: &ExecutableProgram) -> Self {
-		let extent = CONTACT_SHADOW_EXTENT;
-		let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-		meshes
-			.write(Place::from(0).member("model"), Value::Mat4x3F(IDENTITY_AFFINE_MATRIX))
-			.expect("mesh model matrix");
-		let floor_y = -CONTACT_SHADOW_CAMERA_HEIGHT;
-		let vertices = [
-			[0.0, floor_y, 0.0],
-			[1.0, floor_y, 0.0],
-			[0.0, floor_y, 1.0],
-			[0.0, 0.0, CONTACT_SHADOW_WALL_Z],
-			[1.0, 0.0, CONTACT_SHADOW_WALL_Z],
-			[0.0, 1.0, CONTACT_SHADOW_WALL_Z],
-		];
-		let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
-		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
-		let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, vertices.len());
-		for (index, vertex) in vertices.into_iter().enumerate() {
-			positions.write(index, Value::Vec3F(vertex)).expect("scene vertex");
-			vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
-			primitive_indices
-				.write(index, Value::U8(index as u8))
-				.expect("triangle index");
-		}
-		let mut meshlets = program.array_buffer(MESHLETS, 1);
-		let meshlet = ShaderMeshletData::new(0, 0, [6, 2], [0.0; 4], [0.0; 4], [0.0, 0.0, 1.0], 2.0);
-		write_meshlet(&mut meshlets, 0, meshlet);
-		// The instance draws level zero, whose vertices start at the first.
-		let mesh_levels = program.array_buffer(MESH_LEVELS, 1);
-		let mut triangle_indices = Texture::new(extent, extent).expect("triangle index fixture");
-		let instance_indices = instance_texture(extent, |_| 0);
-		for y in 0..extent {
-			for x in 0..extent {
-				let wall = contact_shadow_scene_depth([x, y], true) == CONTACT_SHADOW_WALL_Z;
-				triangle_indices
-					.write_u32([x, y], u32::from(wall))
-					.expect("triangle index texel");
-			}
-		}
-		Self {
-			meshes,
-			meshlets,
-			mesh_levels,
-			positions,
-			vertex_indices,
-			primitive_indices,
-			triangle_indices,
-			instance_indices,
-		}
-	}
-
-	/// Binds the geometry and the visibility buffer to the resolve's slots.
-	pub(super) fn bind<'a>(&'a mut self, descriptors: &mut DescriptorBindings<'a>) {
-		descriptors.bind_buffer(MESH_DATA, &mut self.meshes);
-		descriptors.bind_buffer(MESHLETS, &mut self.meshlets);
-		descriptors.bind_buffer(MESH_LEVELS, &mut self.mesh_levels);
-		descriptors.bind_buffer(VERTEX_POSITIONS, &mut self.positions);
-		descriptors.bind_buffer(VERTEX_INDICES, &mut self.vertex_indices);
-		descriptors.bind_buffer(PRIMITIVE_INDICES, &mut self.primitive_indices);
-		descriptors.bind_image("primitive_index", &mut self.triangle_indices);
-		descriptors.bind_image(INSTANCE_INDEX, &mut self.instance_indices);
-	}
-}
-
 /// Runs the sun visibility resolve at one pixel of the floor scene with the low wall, over a contact-shadow trace whose
 /// value at each pixel is `trace(column, row, depth)`, where `depth` is the pixel's linear depth, and returns the
 /// pixel's sun visibility. With `shadow_map`, the
@@ -525,9 +444,7 @@ pub(super) fn run_sun_visibility_program(
 	}
 	let mut depth = Texture::from_texels(extent, extent, &device_depth);
 	let mut output = empty_image(extent, extent);
-	let mut geometry = SunVisibilityGeometry::new(&program);
 	let mut descriptors = program.bindings();
-	geometry.bind(&mut descriptors);
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_texture("visibility_depth", &mut depth);
 	descriptors.bind_image("sun_visibility_output", &mut output);

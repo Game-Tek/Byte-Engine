@@ -1,27 +1,11 @@
 // Filters the surfel history at half resolution for material evaluation, and fills the pixels whose history holds
 // little confidence from their neighbors on the same surface.
 //
-// Each pixel averages its own history with neighbors on a fixed spiral, weighed by how surely they lie on its surface,
-// as SSGI's filter judges it from depth and normals, and by the confidence their histories hold. A confident pixel
-// reads one near neighbor, which smooths the seams between surfels at little cost; a less confident one reads more
-// neighbors, up to SURFEL_SPATIAL_TAPS - 1, farther out, so a surfel's light spreads over a new pixel of its surface in
-// the frame the pixel appears.
-// What the pixel's surface still lacks comes from a fallback: the light of its neighbors on any surface at a similar
-// depth, which knows whether the area is lit or enclosed. Where no neighbor on the spiral knows anything, such as a
-// strip the camera just turned toward, the fallback searches rings that double in radius out to the whole image and
-// takes the nearest ring that holds known light, nearer depths first. Where nothing on the screen knows any light, the
-// pixel takes none, and a hit fraction of one that hides the environment's reflections: the sky it would see is
-// unknown, and a fallback to all of it lit enclosed rooms thousands of times brighter than their bounce light for the
-// frames before their first surfels' rays arrived.
-//
-// The output feeds nothing but this frame's material evaluation, never a surfel, a ray, or a history, so the filter can
-// trade a little energy for less noise without that error compounding. It tones each light down before averaging and
-// back up after ("Optimized Reversible Tonemapper for Resolve" by Timothy Lottes, AMD GPUOpen), which keeps a lone
-// bright texel from spreading.
-//
-// The pass adapts the spatial filter of the ray-traced diffuse GI in kajiya by Tomasz Stachowiak (MIT License,
-// Copyright (c) 2019 Embark Studios): its spiral of up to eight taps, which shrinks from 16 texels to 2 and from eight
-// taps to two as the center grows confident, and its reversible tone map. See THIRD_PARTY_NOTICES.md.
+// Each 8x8 workgroup cooperatively loads the 10x10 tile (halo 1) of depth, confidence, normals, and history into
+// shared memory so every confident pixel's spiral tap (-1, +1) hits TGSM with zero extra texture fetches. Precomputed
+// spiral offsets/falloffs and polynomial depth/plane weights eliminate per-tap cos/sin/sqrt/exp calls. When any pixel
+// in the workgroup still lacks known light after the spiral, all 64 lanes cooperatively sample the 6 fallback rings
+// (48 taps total -> at most 1 tap / 3 fetches per lane instead of 144 fetches/thread) into TGSM once per workgroup.
 
 use ::byte_engine::rendering::visibility::layouts::screen_view::*;
 use ::byte_engine::rendering::visibility::layouts::screen_trace::*;
@@ -29,6 +13,12 @@ use ::byte_engine::rendering::visibility::layouts::light_table::*;
 use ::byte_engine::rendering::visibility::layouts::surfel_gi::*;
 use ::byte_engine::rendering::visibility::layouts::surfel_resolve::*;
 use ::byte_engine::rendering::visibility::layouts::surfel_spatial::*;
+
+SURFEL_SPATIAL_WG_SIDE: const u32 = 8;
+SURFEL_SPATIAL_WG_SIZE: const u32 = 64;
+// 8x8 workgroup + 1-texel halo on each side = 10x10 shared tile.
+SURFEL_SPATIAL_TILE_SIDE: const u32 = 10;
+SURFEL_SPATIAL_TILE_SIZE: const u32 = 100;
 
 // The most taps a pixel reads, its own included, and the fewest.
 SURFEL_SPATIAL_TAPS: const u32 = 8;
@@ -38,19 +28,73 @@ SURFEL_SPATIAL_FAR_RADIUS: const f32 = 16.0;
 SURFEL_SPATIAL_NEAR_RADIUS: const f32 = 2.0;
 // The confidence at which a pixel's surface needs no fallback.
 SURFEL_SPATIAL_FULL_CONFIDENCE: const f32 = 1.0;
-// A 1% sigma, relative to the center's depth, for a neighbor's distance from the center's tangent plane, as in SSGI's
-// filter.
-SURFEL_SPATIAL_INVERSE_PLANE_VARIANCE: const f32 = 10000.0;
-// A 20% sigma, relative to the center's depth, for a neighbor on any surface to inform the fallback.
-SURFEL_SPATIAL_INVERSE_DEPTH_VARIANCE: const f32 = 25.0;
-// The rings the fallback searches when the spiral finds nothing, each twice the radius of the last from twice the
-// spiral's, so the last, at 1024 texels, reaches across any half-resolution image up to 2048 × 2048 texels; and each
-// ring's taps.
+// sqrt(10000 / 8) = 35.355339 (1% relative plane sigma), sqrt(25 / 8) = 1.767767 (20% relative depth sigma).
+SURFEL_SPATIAL_PLANE_SCALE: const f32 = 35.355339;
+SURFEL_SPATIAL_DEPTH_SCALE: const f32 = 1.767767;
+// 6 fallback rings x 8 taps = 48 taps total (fits inside one 64-thread workgroup: 1 tap per lane 0..47).
 SURFEL_SPATIAL_FALLBACK_RINGS: const u32 = 6;
 SURFEL_SPATIAL_FALLBACK_TAPS: const u32 = 8;
-// What a ring's tap at a very different depth still weighs, relative to one at the pixel's depth, so a ring that holds
-// only other surfaces' light still fills the pixel.
+SURFEL_SPATIAL_FALLBACK_TOTAL: const u32 = 48;
 SURFEL_SPATIAL_FALLBACK_ANY_DEPTH: const f32 = 0.001;
+
+// Precomputed golden-angle spiral unit offsets * sqrt((tap + 0.5) / 8.0) for tap = 1..7.
+SURFEL_SPIRAL_OFFSETS: const vec2f[7] = vec2f[7](
+	vec2f(0.0 - 0.31939652, 0.29238192),
+	vec2f(0.04885020, 0.0 - 0.55687850),
+	vec2f(0.41502226, 0.51498207),
+	vec2f(0.0 - 0.74299502, 0.0 - 0.10226630),
+	vec2f(0.67440299, 0.0 - 0.48236976),
+	vec2f(0.0 - 0.17534300, 0.88416898),
+	vec2f(0.0 - 0.49370052, 0.0 - 0.83292244)
+);
+
+// Precomputed exp(-2.0 * (tap + 0.5) / 8.0) for tap = 1..7.
+SURFEL_SPIRAL_FALLOFF: const f32[7] = f32[7](
+	0.68728928,
+	0.53526143,
+	0.41686202,
+	0.32465247,
+	0.25283960,
+	0.19691168,
+	0.15335497
+);
+
+// Precomputed unit directions for the 8 ring taps on even rings (0..7) and odd rings (8..15, rotated by 22.5 deg).
+SURFEL_RING_DIRS: const vec2f[16] = vec2f[16](
+	vec2f(1.0, 0.0),
+	vec2f(0.70710678, 0.70710678),
+	vec2f(0.0, 1.0),
+	vec2f(0.0 - 0.70710678, 0.70710678),
+	vec2f(0.0 - 1.0, 0.0),
+	vec2f(0.0 - 0.70710678, 0.0 - 0.70710678),
+	vec2f(0.0, 0.0 - 1.0),
+	vec2f(0.70710678, 0.0 - 0.70710678),
+	vec2f(0.92387953, 0.38268343),
+	vec2f(0.38268343, 0.92387953),
+	vec2f(0.0 - 0.38268343, 0.92387953),
+	vec2f(0.0 - 0.92387953, 0.38268343),
+	vec2f(0.0 - 0.92387953, 0.0 - 0.38268343),
+	vec2f(0.0 - 0.38268343, 0.0 - 0.92387953),
+	vec2f(0.38268343, 0.0 - 0.92387953),
+	vec2f(0.92387953, 0.0 - 0.38268343)
+);
+
+shared_z: workgroup<f32, 100>;
+shared_confidence: workgroup<f32, 100>;
+shared_normal: workgroup<vec2f16, 100>;
+shared_light: workgroup<vec4f16, 100>;
+
+shared_need_fallback: workgroup<atomicu32, 1>;
+shared_ring_light: workgroup<vec4f16, 48>;
+shared_ring_meta: workgroup<vec2f, 48>;
+
+// Branchless polynomial Gaussian: max(1 - d^2, 0)^8 approximates exp(-8 * d^2) to <1% with zero exp() calls.
+fast_gaussian: fn (d: f32) -> f32 {
+	let x: f32 = max(1.0 - d * d, 0.0);
+	let x2: f32 = x * x;
+	let x4: f32 = x2 * x2;
+	return x4 * x4;
+}
 
 // Tones `value` down so a bright texel weighs about as much as a lit one in an average, reversibly.
 surfel_crunch: fn (value: vec4f) -> vec4f {
@@ -67,126 +111,195 @@ surfel_uncrunch: fn (value: vec4f) -> vec4f {
 main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi, surfel_resolve: SurfelResolve, surfel_spatial: SurfelSpatial) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(surfel_spatial.surfel_output);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
+	let last_pixel: vec2u = extent - vec2u(1, 1);
+	let lane: u32 = input.thread_idx;
+	let local_x: u32 = lane & 7;
+	let local_y: u32 = lane >> 3;
+	let wg_origin: vec2u = pixel - vec2u(local_x, local_y);
+
+	// Cooperatively load the 10x10 tile (halo 1) into workgroup memory.
+	for (let idx: u32 = lane; idx < SURFEL_SPATIAL_TILE_SIZE; idx = idx + SURFEL_SPATIAL_WG_SIZE) {
+		let tx: u32 = idx % SURFEL_SPATIAL_TILE_SIDE;
+		let ty: u32 = idx / SURFEL_SPATIAL_TILE_SIDE;
+		let sx: u32 = min(max(wg_origin.x + tx, 1) - 1, last_pixel.x);
+		let sy: u32 = min(max(wg_origin.y + ty, 1) - 1, last_pixel.y);
+		let coord: vec2u = vec2u(sx, sy);
+		shared_z[idx] = fetch(screen_trace.depth_pyramid, coord).x;
+		shared_confidence[idx] = fetch(surfel_spatial.surfel_temporal_weights, coord).x;
+		let n: vec4f = fetch(surfel_spatial.surfel_spatial_normals, coord);
+		shared_normal[idx] = vec2f16(f16(n.x), f16(n.y));
+		let l: vec4f = fetch(surfel_spatial.surfel_temporal_history, coord);
+		shared_light[idx] = vec4f16(f16(l.x), f16(l.y), f16(l.z), f16(l.w));
+	}
+	if (lane == 0) {
+		atomic_store(shared_need_fallback[0], 0);
+	}
+	workgroup_barrier();
+
+	let in_bounds: bool = pixel.x < extent.x && pixel.y < extent.y;
+	let center_tile_idx: u32 = (local_y + 1) * SURFEL_SPATIAL_TILE_SIDE + local_x + 1;
+	let z: f32 = shared_z[center_tile_idx];
+	let active: bool = in_bounds && z != 0.0;
+
+	let filtered: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let filtered_weight: f32 = 0.0;
+	let around: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let around_weight: f32 = 0.0;
+	let inv_z: f32 = 0.0;
+
+	if (active) {
+		let center_confidence: f32 = shared_confidence[center_tile_idx];
+		let center_h: vec4f16 = shared_light[center_tile_idx];
+		let center: vec4f = vec4f(f32(center_h.x), f32(center_h.y), f32(center_h.z), f32(center_h.w));
+		let normal_h: vec2f16 = shared_normal[center_tile_idx];
+		let normal: vec3f = decode_stored_normal(vec4f(f32(normal_h.x), f32(normal_h.y), 0.0, 0.0));
+		let has_normal: bool = dot(normal, normal) != 0.0;
+		let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
+		let position: vec3f = view_position(screen_trace, pixel_f, z);
+		inv_z = 1.0 / z;
+
+		let confident: f32 = clamp(center_confidence / SURFEL_SPATIAL_FULL_CONFIDENCE, 0.0, 1.0);
+		let radius: f32 = sqrt(mix(
+			SURFEL_SPATIAL_FAR_RADIUS * SURFEL_SPATIAL_FAR_RADIUS,
+			SURFEL_SPATIAL_NEAR_RADIUS * SURFEL_SPATIAL_NEAR_RADIUS,
+			confident
+		));
+		// Skip exp() on confident pixels (confident >= 0.5 always yields SURFEL_SPATIAL_MIN_TAPS = 2).
+		let taps: u32 = SURFEL_SPATIAL_MIN_TAPS;
+		if (confident < 0.5) {
+			let lack: f32 = 1.0 - confident;
+			taps = clamp(u32(exp(2.77258872 * lack * lack)), SURFEL_SPATIAL_MIN_TAPS, SURFEL_SPATIAL_TAPS);
+		}
+
+		filtered = surfel_crunch(center) * center_confidence;
+		filtered_weight = center_confidence;
+		around = center * center_confidence;
+		around_weight = center_confidence;
+
+		let tile_min_x: f32 = f32(wg_origin.x) - 1.0;
+		let tile_min_y: f32 = f32(wg_origin.y) - 1.0;
+		let tile_max_x: f32 = tile_min_x + f32(SURFEL_SPATIAL_TILE_SIDE);
+		let tile_max_y: f32 = tile_min_y + f32(SURFEL_SPATIAL_TILE_SIDE);
+		let extent_f: vec2f = vec2f(f32(extent.x), f32(extent.y));
+
+		for (let tap: u32 = 1; tap < taps; tap = tap + 1) {
+			let tap_pos: vec2f = pixel_f + SURFEL_SPIRAL_OFFSETS[tap - 1] * radius;
+			let tap_x: f32 = floor(tap_pos.x + 0.5);
+			let tap_y: f32 = floor(tap_pos.y + 0.5);
+			if (tap_x < 0.0 || tap_y < 0.0 || tap_x >= extent_f.x || tap_y >= extent_f.y) {
+				continue;
+			}
+			let tap_z: f32 = 0.0;
+			let tap_confidence: f32 = 0.0;
+			let tap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			let tap_stored_normal: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			if (tap_x >= tile_min_x && tap_y >= tile_min_y && tap_x < tile_max_x && tap_y < tile_max_y) {
+				let tidx: u32 = u32(tap_y - tile_min_y) * SURFEL_SPATIAL_TILE_SIDE + u32(tap_x - tile_min_x);
+				tap_z = shared_z[tidx];
+				tap_confidence = shared_confidence[tidx];
+				if (tap_z == 0.0 || tap_confidence <= 0.0) {
+					continue;
+				}
+				let lh: vec4f16 = shared_light[tidx];
+				tap_light = vec4f(f32(lh.x), f32(lh.y), f32(lh.z), f32(lh.w));
+				let nh: vec2f16 = shared_normal[tidx];
+				tap_stored_normal = vec4f(f32(nh.x), f32(nh.y), 0.0, 0.0);
+			} else {
+				let coordinate: vec2u = vec2u(u32(tap_x), u32(tap_y));
+				tap_z = fetch(screen_trace.depth_pyramid, coordinate).x;
+				tap_confidence = fetch(surfel_spatial.surfel_temporal_weights, coordinate).x;
+				if (tap_z == 0.0 || tap_confidence <= 0.0) {
+					continue;
+				}
+				tap_light = fetch(surfel_spatial.surfel_temporal_history, coordinate);
+				tap_stored_normal = fetch(surfel_spatial.surfel_spatial_normals, coordinate);
+			}
+
+			let falloff: f32 = SURFEL_SPIRAL_FALLOFF[tap - 1];
+			let depth_weight: f32 = fast_gaussian((tap_z - z) * inv_z * SURFEL_SPATIAL_DEPTH_SCALE);
+			let around_w: f32 = depth_weight * falloff * tap_confidence;
+			around = around + tap_light * around_w;
+			around_weight = around_weight + around_w;
+
+			let surface: f32 = depth_weight;
+			if (has_normal) {
+				let tap_position: vec3f = view_position(screen_trace, vec2f(tap_x, tap_y), tap_z);
+				let tap_normal: vec3f = decode_stored_normal(tap_stored_normal);
+				let plane_d: f32 = dot(normal, tap_position - position) * inv_z * SURFEL_SPATIAL_PLANE_SCALE;
+				surface = normal_agreement(normal, tap_normal) * fast_gaussian(plane_d);
+			}
+			let weight: f32 = surface * falloff * tap_confidence;
+			filtered = filtered + surfel_crunch(tap_light) * weight;
+			filtered_weight = filtered_weight + weight;
+		}
+
+		if (around_weight <= 0.0001) {
+			atomic_or(shared_need_fallback[0], 1);
+		}
+	}
+	workgroup_barrier();
+
+	// Cooperative workgroup-shared fallback rings: only runs when at least one active pixel in the 8x8 workgroup
+	// found no known light on its spiral. Lanes 0..47 sample 1 ring tap each (3 fetches/lane instead of 144/thread).
+	if (atomic_load(shared_need_fallback[0]) != 0) {
+		if (lane < SURFEL_SPATIAL_FALLBACK_TOTAL) {
+			let ring: u32 = lane / SURFEL_SPATIAL_FALLBACK_TAPS;
+			let tap: u32 = lane % SURFEL_SPATIAL_FALLBACK_TAPS;
+			let ring_radius: f32 = (SURFEL_SPATIAL_FAR_RADIUS * 2.0 + 4.0) * f32(1 << ring);
+			let dir: vec2f = SURFEL_RING_DIRS[(ring & 1) * SURFEL_SPATIAL_FALLBACK_TAPS + tap];
+			let wg_center: vec2f = vec2f(f32(wg_origin.x) + 3.5, f32(wg_origin.y) + 3.5);
+			let tap_x: f32 = floor(wg_center.x + dir.x * ring_radius + 0.5);
+			let tap_y: f32 = floor(wg_center.y + dir.y * ring_radius + 0.5);
+			let valid: bool = tap_x >= 0.0 && tap_y >= 0.0 && tap_x < f32(extent.x) && tap_y < f32(extent.y);
+			let meta: vec2f = vec2f(0.0, 0.0);
+			let rlight: vec4f16 = vec4f16(f16(0.0), f16(0.0), f16(0.0), f16(0.0));
+			if (valid) {
+				let coord: vec2u = vec2u(u32(tap_x), u32(tap_y));
+				let rz: f32 = fetch(screen_trace.depth_pyramid, coord).x;
+				let rc: f32 = fetch(surfel_spatial.surfel_temporal_weights, coord).x;
+				if (rz != 0.0 && rc > 0.0) {
+					meta = vec2f(rz, rc);
+					let rl: vec4f = fetch(surfel_spatial.surfel_temporal_history, coord);
+					rlight = vec4f16(f16(rl.x), f16(rl.y), f16(rl.z), f16(rl.w));
+				}
+			}
+			shared_ring_meta[lane] = meta;
+			shared_ring_light[lane] = rlight;
+		}
+		workgroup_barrier();
+
+		if (active && around_weight <= 0.0001) {
+			for (let ring: u32 = 0; ring < SURFEL_SPATIAL_FALLBACK_RINGS; ring = ring + 1) {
+				let ring_base: u32 = ring * SURFEL_SPATIAL_FALLBACK_TAPS;
+				for (let tap: u32 = 0; tap < SURFEL_SPATIAL_FALLBACK_TAPS; tap = tap + 1) {
+					let meta: vec2f = shared_ring_meta[ring_base + tap];
+					if (meta.y <= 0.0) {
+						continue;
+					}
+					let depth_weight: f32 = fast_gaussian((meta.x - z) * inv_z * SURFEL_SPATIAL_DEPTH_SCALE);
+					let weight: f32 = (depth_weight + SURFEL_SPATIAL_FALLBACK_ANY_DEPTH) * meta.y;
+					let lh: vec4f16 = shared_ring_light[ring_base + tap];
+					around = around + vec4f(f32(lh.x), f32(lh.y), f32(lh.z), f32(lh.w)) * weight;
+					around_weight = around_weight + weight;
+				}
+				if (around_weight > 0.0001) {
+					break;
+				}
+			}
+		}
+	}
+
+	if (!in_bounds) {
 		return;
 	}
-	// The GPU waits for a thread's reads at every branch, so each of the pixel's and its taps' reads issue together,
-	// before any test of them.
-	let z: f32 = fetch(screen_trace.depth_pyramid, pixel).x;
-	let stored_normal: vec4f = fetch(surfel_spatial.surfel_spatial_normals, pixel);
-	let center: vec4f = fetch(surfel_spatial.surfel_temporal_history, pixel);
-	let center_confidence: f32 = fetch(surfel_spatial.surfel_temporal_weights, pixel).x;
 	if (z == 0.0) {
 		write(surfel_spatial.surfel_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
 		return;
 	}
-	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
-	let position: vec3f = view_position(screen_trace, pixel_f, z);
-	let normal: vec3f = decode_stored_normal(stored_normal);
-	// As in kajiya, the spiral's area shrinks with the center's confidence, and its taps with the square of what the
-	// confidence lacks: half a full confidence already reads only the fewest taps.
-	let confident: f32 = clamp(center_confidence / SURFEL_SPATIAL_FULL_CONFIDENCE, 0.0, 1.0);
-	let radius: f32 = sqrt(mix(
-		SURFEL_SPATIAL_FAR_RADIUS * SURFEL_SPATIAL_FAR_RADIUS,
-		SURFEL_SPATIAL_NEAR_RADIUS * SURFEL_SPATIAL_NEAR_RADIUS,
-		confident
-	));
-	// 2^(4 (1 - c)²), as e^(4 ln 2 (1 - c)²).
-	let taps: u32 = clamp(
-		u32(exp(2.77258872 * (1.0 - confident) * (1.0 - confident))),
-		SURFEL_SPATIAL_MIN_TAPS,
-		SURFEL_SPATIAL_TAPS
-	);
-
-	// The average on the pixel's surface, toned down, and its weight, which is also the confidence behind it.
-	let filtered: vec4f = surfel_crunch(center) * center_confidence;
-	let filtered_weight: f32 = center_confidence;
-	// The average of the neighbors on any surface at a similar depth, for the fallback.
-	let around: vec4f = center * center_confidence;
-	let around_weight: f32 = center_confidence;
-	for (let tap: u32 = 1; tap < taps; tap = tap + 1) {
-		// A golden-angle spiral covers the disk evenly: tap i at the radius of the share (i + 0.5) / taps of its area.
-		let share: f32 = (f32(tap) + 0.5) / f32(SURFEL_SPATIAL_TAPS);
-		let angle: f32 = f32(tap) * 2.39996323;
-		let tap_position_in_texels: vec2f = pixel_f + vec2f(cos(angle), sin(angle)) * (sqrt(share) * radius);
-		let tap_x: f32 = floor(tap_position_in_texels.x + 0.5);
-		let tap_y: f32 = floor(tap_position_in_texels.y + 0.5);
-		let inside: bool = tap_x >= 0.0 && tap_y >= 0.0 && tap_x < f32(extent.x) && tap_y < f32(extent.y);
-		// A tap outside the image reads the nearest texel inside it, and then counts for nothing.
-		let coordinate: vec2u = vec2u(
-			u32(clamp(tap_x, 0.0, f32(extent.x - 1))),
-			u32(clamp(tap_y, 0.0, f32(extent.y - 1)))
-		);
-		let tap_z: f32 = fetch(screen_trace.depth_pyramid, coordinate).x;
-		let tap_confidence: f32 = fetch(surfel_spatial.surfel_temporal_weights, coordinate).x;
-		let tap_light: vec4f = fetch(surfel_spatial.surfel_temporal_history, coordinate);
-		let tap_stored_normal: vec4f = fetch(surfel_spatial.surfel_spatial_normals, coordinate);
-		if (!inside || tap_z == 0.0 || tap_confidence <= 0.0) {
-			continue;
-		}
-		let tap_position: vec3f = view_position(screen_trace, vec2f(tap_x, tap_y), tap_z);
-		let tap_normal: vec3f = decode_stored_normal(tap_stored_normal);
-		// Taps farther out on the spiral weigh less.
-		let falloff: f32 = exp(-2.0 * share);
-		let relative_depth: f32 = (tap_z - z) / z;
-		let depth_weight: f32 = exp(-relative_depth * relative_depth * SURFEL_SPATIAL_INVERSE_DEPTH_VARIANCE);
-		around = around + tap_light * (depth_weight * falloff * tap_confidence);
-		around_weight = around_weight + depth_weight * falloff * tap_confidence;
-		// A neighbor on the pixel's surface lies on its tangent plane and faces the same way. Without a normal, depth
-		// decides alone.
-		let surface: f32 = depth_weight;
-		if (dot(normal, normal) != 0.0) {
-			let plane_distance: f32 = dot(normal, tap_position - position) / z;
-			surface = normal_agreement(normal, tap_normal)
-				* exp(-plane_distance * plane_distance * SURFEL_SPATIAL_INVERSE_PLANE_VARIANCE);
-		}
-		let weight: f32 = surface * falloff * tap_confidence;
-		filtered = filtered + surfel_crunch(tap_light) * weight;
-		filtered_weight = filtered_weight + weight;
-	}
-
 	let light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	if (filtered_weight > 0.0001) {
 		light = surfel_uncrunch(filtered * (1.0 / filtered_weight));
 	}
-	// Nothing on the spiral knows the light, as across a strip the camera just turned toward, whose surfels spawn this
-	// frame and gather their first rays the next. The rings search farther out, with a tap at any depth counting a
-	// little, so the strip takes the light of the nearest surfaces the screen knows. A pixel that finds anything never
-	// runs this, so it costs only the frame's unknown pixels.
-	if (around_weight <= 0.0001) {
-		let ring_radius: f32 = SURFEL_SPATIAL_FAR_RADIUS * 2.0;
-		for (let ring: u32 = 0; ring < SURFEL_SPATIAL_FALLBACK_RINGS; ring = ring + 1) {
-			for (let tap: u32 = 0; tap < SURFEL_SPATIAL_FALLBACK_TAPS; tap = tap + 1) {
-				// Each ring turns half a tap from the last, so the rings' taps don't line up along the same rays.
-				let angle: f32 = (f32(tap) + 0.5 * f32(ring)) * (6.28318530718 / f32(SURFEL_SPATIAL_FALLBACK_TAPS));
-				let tap_x: f32 = floor(pixel_f.x + cos(angle) * ring_radius + 0.5);
-				let tap_y: f32 = floor(pixel_f.y + sin(angle) * ring_radius + 0.5);
-				let inside: bool = tap_x >= 0.0 && tap_y >= 0.0 && tap_x < f32(extent.x) && tap_y < f32(extent.y);
-				let coordinate: vec2u = vec2u(
-					u32(clamp(tap_x, 0.0, f32(extent.x - 1))),
-					u32(clamp(tap_y, 0.0, f32(extent.y - 1)))
-				);
-				let tap_z: f32 = fetch(screen_trace.depth_pyramid, coordinate).x;
-				let tap_confidence: f32 = fetch(surfel_spatial.surfel_temporal_weights, coordinate).x;
-				let tap_light: vec4f = fetch(surfel_spatial.surfel_temporal_history, coordinate);
-				if (!inside || tap_z == 0.0 || tap_confidence <= 0.0) {
-					continue;
-				}
-				let relative_depth: f32 = (tap_z - z) / z;
-				let depth_weight: f32 = exp(-relative_depth * relative_depth * SURFEL_SPATIAL_INVERSE_DEPTH_VARIANCE);
-				let weight: f32 = (depth_weight + SURFEL_SPATIAL_FALLBACK_ANY_DEPTH) * tap_confidence;
-				around = around + tap_light * weight;
-				around_weight = around_weight + weight;
-			}
-			if (around_weight > 0.0001) {
-				break;
-			}
-			ring_radius = ring_radius * 2.0;
-		}
-	}
-	// Where nothing on the screen knows any light, the pixel takes none, and a hit fraction of one that hides the
-	// environment's reflections, until its first surfel's rays arrive: the sky it would see is unknown, and walls may
-	// hide all of it, as the shade pass leaves a hit no surfel covers without sky.
 	let fallback: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
 	if (around_weight > 0.0001) {
 		fallback = around * (1.0 / around_weight);

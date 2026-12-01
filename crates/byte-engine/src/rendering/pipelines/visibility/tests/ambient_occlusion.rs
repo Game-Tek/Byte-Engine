@@ -706,6 +706,45 @@ pub(super) fn ambient_occlusion_upscale_is_depth_aware_and_preserves_uniform_ao(
 		left[0] < 0.3 && right[0] > 0.7,
 		"Expected reconstruction to preserve the AO edge, found left={left:?} and right={right:?}. The most likely cause is missing low-resolution depth rejection."
 	);
+
+	// Sky quads (all four full-resolution depths zero) must early-out to full visibility (1.0).
+	let sky_device_depth = vec![[0.0, 0.0, 0.0, 1.0]; 64];
+	let sky = run_ambient_occlusion_upscale_fixture(
+		&upscale,
+		full_extent,
+		&sky_device_depth,
+		low_extent,
+		&linear_depth,
+		&ao,
+		[2, 2],
+	);
+	assert_rgba_close(sky, [1.0, 0.0, 0.0, 1.0], 0.00001);
+
+	// Mixed 2x2 quad straddling a depth discontinuity (exercises the per-pixel edge path).
+	let mixed_device_depth: [[f32; 4]; 64] =
+		std::array::from_fn(|index| [if index % 8 < 3 { 0.7 } else { 0.3 }, 0.0, 0.0, 1.0]);
+	let mixed_left = run_ambient_occlusion_upscale_fixture(
+		&upscale,
+		full_extent,
+		&mixed_device_depth,
+		low_extent,
+		&linear_depth,
+		&ao,
+		[2, 3],
+	);
+	let mixed_right = run_ambient_occlusion_upscale_fixture(
+		&upscale,
+		full_extent,
+		&mixed_device_depth,
+		low_extent,
+		&linear_depth,
+		&ao,
+		[3, 3],
+	);
+	assert!(
+		mixed_left[0] < 0.3 && mixed_right[0] > 0.7,
+		"Expected straddling quad to separate foreground and background AO, found mixed_left={mixed_left:?} and mixed_right={mixed_right:?}."
+	);
 }
 
 /* SSGI */

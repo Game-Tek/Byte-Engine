@@ -520,6 +520,7 @@ impl ShadowMaps {
 					count,
 					minimum_caster_extent,
 					extent.width() as f32,
+					extent,
 				);
 				c.end_render_pass();
 				c.end_region();

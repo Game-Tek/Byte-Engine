@@ -130,7 +130,8 @@ pub(super) fn opaque_layer_pipelines(
 /// narrowest instance, in normalized device units across x, that orthographic views draw; pass zero for perspective
 /// views and to draw every size. `view_texels` is how many texels span each view's square target, for shadow views,
 /// which draw each instance at the coarsest detail level their texels show; pass zero for the camera's views, which
-/// draw the level each instance record names. Call it inside a render pass whose attachments hold `view_count` layers, one unlayered
+/// draw the level each instance record names. `viewport` is the render target's pixel extent, which mesh shaders use
+/// for per-triangle subpixel culling. Call it inside a render pass whose attachments hold `view_count` layers, one unlayered
 /// target for one view, or no attachments when the fragment stage writes through atomics, as the virtual shadow page
 /// draw does.
 pub(super) fn record_meshlet_dispatches(
@@ -142,6 +143,7 @@ pub(super) fn record_meshlet_dispatches(
 	view_count: usize,
 	minimum_caster_extent: f32,
 	view_texels: f32,
+	viewport: Extent,
 ) {
 	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
 
@@ -171,6 +173,8 @@ pub(super) fn record_meshlet_dispatches(
 						minimum_caster_extent.to_bits(),
 						shared_lanes,
 						view_texels.to_bits(),
+						(viewport.width() as f32).to_bits(),
+						(viewport.height() as f32).to_bits(),
 					],
 				);
 				c.dispatch_meshes_indirect(dispatch.records, range as usize);

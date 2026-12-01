@@ -396,20 +396,35 @@ pub(super) fn camera_task_payload(center_radii: &[[f32; 4]], mesh: TaskMeshFixtu
 }
 
 /// Reads the groups a task workgroup handed its mesh grids, in grid order: each group's entries as the lane that kept
-/// the meshlet and the view's offset into the batch.
-pub(super) fn task_groups(outputs: &TaskOutputs) -> Vec<Vec<[u32; 2]>> {
+/// the meshlet, the view's offset into the batch, and the entry's level steps.
+pub(super) fn task_group_entries(outputs: &TaskOutputs) -> Vec<Vec<[u32; 3]>> {
 	let word = |index: usize| match outputs.payload_value("meshlet_instances", index) {
 		Some(Value::U32(word)) => *word,
 		word => panic!("Unexpected task payload word: {word:?}."),
 	};
+	let entry = |index: usize| (word(index >> 1) >> ((index & 1) * 12)) & 0xfff;
 	(0..outputs.mesh_output_count().expect("task mesh output count") as usize)
 		.map(|group| {
 			let first = (word(group) >> 24 & 255) as usize;
 			let last = (first..)
-				.find(|&index| word(index) & ENTRY_ENDS_GROUP != 0)
+				.find(|&index| entry(index) & ENTRY_ENDS_GROUP != 0)
 				.expect("a group ends");
-			(first..=last).map(|index| [word(index) & 31, word(index) >> 5 & 7]).collect()
+			(first..=last)
+				.map(|index| {
+					let packed = entry(index);
+					[packed & 31, packed >> 5 & 7, packed >> 8 & 7]
+				})
+				.collect()
 		})
+		.collect()
+}
+
+/// Reads the groups a task workgroup handed its mesh grids, in grid order: each group's entries as the lane that kept
+/// the meshlet and the view's offset into the batch.
+pub(super) fn task_groups(outputs: &TaskOutputs) -> Vec<Vec<[u32; 2]>> {
+	task_group_entries(outputs)
+		.into_iter()
+		.map(|group| group.into_iter().map(|[lane, view, _]| [lane, view]).collect())
 		.collect()
 }
 
@@ -429,19 +444,22 @@ pub(super) fn batched_meshlet_instance(relative_meshlet_index: u32, view_offset:
 	Value::U32(relative_meshlet_index | (view_offset << VIEW_OFFSET_SHIFT))
 }
 
-/// Returns the payload entry of `lane`'s meshlet in the view `view_offset` steps into its batch, as the last entry of
-/// a group that holds `vertices` vertices and `triangles` triangles up to and including it.
-pub(super) fn group_entry(lane: u32, view_offset: u32, [vertices, triangles]: [u32; 2], ends_group: bool) -> Value {
+/// Returns the 12-bit payload entry of `lane`'s meshlet in the view `view_offset` steps into its batch at `level_steps`
+/// coarser levels.
+pub(super) fn group_entry(lane: u32, view_offset: u32, level_steps: u32, ends_group: bool) -> u32 {
 	let ends = if ends_group { ENTRY_ENDS_GROUP } else { 0 };
-	Value::U32(lane | (view_offset << 5) | ((vertices - 1) << 8) | ((triangles - 1) << 15) | ends)
+	lane | (view_offset << 5) | (level_steps << 8) | ends
 }
 
-/// Returns the payload a task workgroup hands its mesh grids: `entries`, which form group zero, and `work`.
-pub(super) fn mesh_task_payload(entries: &[Value], work: u32) -> Vec<Value> {
-	let mut payload = vec![Value::U32(0); PAYLOAD_LEVELS_WORD + TASK_WORKGROUP_SIZE as usize];
-	payload[..entries.len()].clone_from_slice(entries);
-	payload[PAYLOAD_WORK_WORD] = Value::U32(work);
-	payload
+/// Returns the compact 97-word payload a task workgroup hands its mesh grids: packed 12-bit `entries` forming group
+/// zero, and `work` in word 96.
+pub(super) fn mesh_task_payload(entries: &[u32], work: u32) -> Vec<Value> {
+	let mut words = vec![0u32; PAYLOAD_WORK_WORD + 1];
+	for (index, &entry) in entries.iter().enumerate() {
+		words[index >> 1] |= (entry & 0xfff) << ((index & 1) * 12);
+	}
+	words[PAYLOAD_WORK_WORD] = work;
+	words.into_iter().map(Value::U32).collect()
 }
 
 /// Verifies the task stage hands every mesh grid its workgroup's first work item in the payload's last word.
@@ -682,17 +700,15 @@ pub(super) const LEVEL_MESHLETS: [[f32; 4]; 5] = [[0.0, 0.0, 0.5, 0.1]; 5];
 pub(super) const COARSER_LEVELS: &[(f32, u32)] = &[(0.1, 3), (0.4, 2), (0.6, 1)];
 
 /// Reads what each view of a batch drew of the fixture instance: how many of its meshlets the view kept, and how many
-/// levels coarser than the instance's own the first lane's level steps say the view drew it.
+/// levels coarser than the instance's own the view's entries record.
 pub(super) fn view_levels(run: &TaskRun, view_count: u32) -> Vec<[u32; 2]> {
-	let steps = match run.payload_value("meshlet_instances", PAYLOAD_LEVELS_WORD) {
-		Some(Value::U32(steps)) => *steps,
-		steps => panic!("Unexpected level steps: {steps:?}."),
-	};
-	let entries = task_groups(run).concat();
+	let entries = task_group_entries(run).concat();
 	(0..view_count)
 		.map(|view| {
-			let kept = entries.iter().filter(|[_, entry_view]| *entry_view == view).count() as u32;
-			[kept, steps >> (view * 3) & 7]
+			let view_entries: Vec<_> = entries.iter().filter(|[_, entry_view, _]| *entry_view == view).collect();
+			let kept = view_entries.len() as u32;
+			let steps = view_entries.first().map_or(0, |[_, _, steps]| *steps);
+			[kept, steps]
 		})
 		.collect()
 }

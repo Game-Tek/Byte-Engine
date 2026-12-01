@@ -53,14 +53,12 @@ const FIXTURE_MESHLET_INDEX: usize = 5;
 const MESHLET_INSTANCE_BITS: u32 = 12;
 /// Task payload words keep the view's offset into its batch above the meshlet index.
 const VIEW_OFFSET_SHIFT: u32 = MESHLET_INSTANCE_BITS;
-/// The task payload word that holds the workgroup's work, after the six views of 32 meshlets.
-const PAYLOAD_WORK_WORD: usize = 192;
-/// The first of the task payload words that hold each lane's level steps, three bits a view.
-const PAYLOAD_LEVELS_WORD: usize = 193;
+/// The task payload word that holds the workgroup's work, after the 96 words of packed 12-bit entries and group starts.
+const PAYLOAD_WORK_WORD: usize = 96;
 /// The flag of a payload's work word whose lanes each have a work item of their own.
 const PAYLOAD_WORK_SHARED: u32 = 1 << 31;
-/// The flag of the last payload entry of a group.
-const ENTRY_ENDS_GROUP: u32 = 1 << 23;
+/// The flag of the last 12-bit payload entry of a group.
+const ENTRY_ENDS_GROUP: u32 = 1 << 11;
 const TASK_WORKGROUP_SIZE: u32 = 32;
 /// The threads of one mesh grid, as the mesh shaders' `.bead` files declare them.
 const MESH_THREADS: u32 = 128;
@@ -194,7 +192,7 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		(
 			"meshlet_task",
 			asset_source!("meshlet-task.besl"),
-			Settings::task(Extent::line(32), 192),
+			Settings::task(Extent::line(32), 96),
 		),
 		("visibility_mesh", asset_source!("visibility-mesh.besl"), mesh()),
 		("masked_visibility_mesh", asset_source!("masked-visibility-mesh.besl"), mesh()),

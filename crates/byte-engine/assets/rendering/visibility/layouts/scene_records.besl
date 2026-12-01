@@ -66,9 +66,12 @@ Meshlet: struct {
 }
 
 // Masks the `MeshLevel` index out of `Mesh::level`.
-MESH_LEVEL_MASK: const u32 = 16777215;
+MESH_LEVEL_MASK: const u32 = 8388607;
 // Masks the material table index out of `Mesh::material`.
 MESH_MATERIAL_MASK: const u32 = 65535;
+// `Mesh::level` flag of a mirroring model matrix (negative 3x3 determinant): mesh shaders swap each triangle's
+// winding without recomputing `dot(cross(model[0], model[1]), model[2])` per triangle.
+MESH_FLAG_MIRRORED: const u32 = 8388608;
 // `Mesh::level` flag of a double-sided material: task shaders keep its back-facing meshlets and material evaluation
 // reverses the normal of its back-facing pixels.
 MESH_FLAG_DOUBLE_SIDED: const u32 = 16777216;
@@ -102,15 +105,20 @@ MeshletVertex: struct {
 // `Meshlet::counts` flag of a meshlet whose vertices are in the meshlet vertex buffer.
 MESHLET_LOCAL_VERTICES: const u32 = 65536;
 
-// Returns the object-space position a meshlet vertex stores within its level's sphere.
-meshlet_vertex_position: fn (vertex: MeshletVertex, level: MeshLevel) -> vec3f {
+// Returns the object-space position a meshlet vertex stores within `sphere` (`xyz` center, `w` radius).
+meshlet_vertex_position_in_sphere: fn (vertex: MeshletVertex, sphere: vec4f) -> vec3f {
 	let quantized: vec3f = vec3f(
 		f32(vertex.position.x & 65535),
 		f32(vertex.position.x >> 16),
 		f32(vertex.position.y & 65535)
 	) / 65535.0;
-	let center: vec3f = vec3f(level.bounding_sphere.x, level.bounding_sphere.y, level.bounding_sphere.z);
-	return center + (quantized * 2.0 - vec3f(1.0, 1.0, 1.0)) * level.bounding_sphere.w;
+	let center: vec3f = vec3f(sphere.x, sphere.y, sphere.z);
+	return center + (quantized * 2.0 - vec3f(1.0, 1.0, 1.0)) * sphere.w;
+}
+
+// Returns the object-space position a meshlet vertex stores within its level's sphere.
+meshlet_vertex_position: fn (vertex: MeshletVertex, level: MeshLevel) -> vec3f {
+	return meshlet_vertex_position_in_sphere(vertex, level.bounding_sphere);
 }
 
 // Returns whether an instance whose `Mesh::level` word is `mesh_level` draws a meshlet whose `Meshlet::counts` word is
@@ -129,11 +137,11 @@ instance_vertex_base: fn (mesh_level: u32, posed_vertex_base: u32, level_vertex_
 	return level_vertex_base;
 }
 
-// Returns a triangle's meshlet vertices in the order an instance with `model` draws them. A mirroring model, one whose
-// determinant is negative, reverses every triangle's winding on screen, so swapping two vertices keeps the mesh's
-// outside facing front and back-face culling still hides its inside.
-instance_triangle: fn (model: mat4x3f, triangle: vec3u) -> vec3u {
-	if (dot(cross(model[0], model[1]), model[2]) < 0.0) {
+// Returns a triangle's meshlet vertices in the order an instance with `mesh_level` draws them. A mirroring model sets
+// `MESH_FLAG_MIRRORED` on CPU, so swapping two vertices keeps the mesh's outside facing front without computing a 3x3
+// determinant per triangle.
+instance_triangle: fn (mesh_level: u32, triangle: vec3u) -> vec3u {
+	if ((mesh_level & MESH_FLAG_MIRRORED) != 0) {
 		return vec3u(triangle.x, triangle.z, triangle.y);
 	}
 	return triangle;
@@ -190,42 +198,51 @@ transform_normal: fn (column0: vec3f, column1: vec3f, column2: vec3f, normal: ve
 	return column0 * normal.x + column1 * normal.y + column2 * normal.z;
 }
 
-// How the meshlet task stage hands a workgroup's kept meshlets to its mesh stage, through a payload of 225 words.
+// How the meshlet task stage hands a workgroup's kept meshlets to its mesh stage, through a compact payload of 97
+// words (388 bytes).
 //
-// Words 0 to 191 are entries, one for each kept meshlet and view. An entry names its lane of the task workgroup in
-// bits 0-4 and its view, as an offset into the dispatch's batch, in bits 5-7. Consecutive entries form a group, which
-// one mesh grid draws: as many entries as stay within the vertices and triangles one grid emits. Bits 8-14 hold the
-// group's vertices up to and including the entry's, minus one, bits 15-22 the same for its triangles, and bit 23
-// marks the group's last entry. Word `g` also holds, in bits 24-31, the index of the first entry of group `g`.
+// Words 0 to 95 hold up to 192 kept entries, two 12-bit entries per word in bits 0-11 and 12-23, plus up to 96 group
+// start indices in bits 24-31 (word `g` holds the first entry index of group `g`). Every meshlet has at most 64
+// vertices and 126 triangles while a mesh grid emits 128 vertices and 252 triangles, so at least two meshlets fit per
+// group and at most 96 groups are ever emitted.
 //
-// Word 192 is the workgroup's work: the index of its first work item in bits 0-30, and bit 31 set when each lane has a
+// Each 12-bit entry holds:
+// - bits 0-4: task workgroup lane (0-31)
+// - bits 5-7: view offset into the dispatch's batch (0-5)
+// - bits 8-10: level steps coarser than the instance's own level for that view (0-7)
+// - bit 11: `MESHLET_ENTRY_ENDS_GROUP`, marking the last entry of its group
+//
+// Word 96 is the workgroup's work: the index of its first work item in bits 0-30, and bit 31 set when each lane has a
 // work item of its own, which names the lane's instance above its low 7 bits and its meshlet in them. Otherwise the
 // workgroup has one item, which names an instance and a chunk of 32 of its meshlets, one for each lane.
-//
-// Words 193 to 224 hold each lane's level steps: for each view of the batch, how many levels coarser than the level
-// its instance record names the view draws the lane's instance at, three bits a view, with view offset `v` in bits
-// `3v` to `3v + 2`. A lane's meshlet index counts from the first meshlet of that coarser level. The camera's views
-// draw the instance's own level, so their steps are zero.
-MESHLET_PAYLOAD_WORK: const u32 = 192;
-MESHLET_PAYLOAD_LEVELS: const u32 = 193;
+MESHLET_MAX_ENTRIES: const u32 = 192;
+MESHLET_PAYLOAD_WORK: const u32 = 96;
 // The most levels a view steps down: a primitive has at most eight.
 MAX_LEVEL_STEPS: const u32 = 7;
 MESHLET_WORK_SHARED: const u32 = 2147483648;
-MESHLET_ENTRY_ENDS_GROUP: const u32 = 8388608;
+MESHLET_ENTRY_ENDS_GROUP: const u32 = 2048;
 // The vertices and triangles one mesh grid emits: two full meshlets, so one meshlet that two views keep, or the
 // meshlets of two neighboring lanes, draw from one grid instead of two. Launching grids costs more than filling them.
 // Keep them equal to the mesh stages' `maximum_vertices` and `maximum_primitives`.
 MAX_GROUP_VERTICES: const u32 = 128;
 MAX_GROUP_TRIANGLES: const u32 = 252;
+// Maximum meshlet entries packed into one mesh grid, bounding the mesh stages' workgroup metadata cache.
+MAX_GROUP_ENTRIES: const u32 = 8;
 // The threads of one mesh grid. Each draws a vertex and up to two triangles.
 MESH_THREADS: const u32 = 128;
 // The work item of a lane that has no meshlet, which pads a workgroup whose lanes have items of their own.
 EMPTY_WORK_ITEM: const u32 = 4294967295;
 
-// Returns the entry of a kept meshlet with `vertex_count` vertices and `triangle_count` triangles, neither zero, before
-// the task stage forms groups: the counts take the place of the group's running totals.
-meshlet_entry: fn (lane: u32, view_offset: u32, vertex_count: u32, triangle_count: u32) -> u32 {
-	return lane | (view_offset << 5) | ((vertex_count - 1) << 8) | ((triangle_count - 1) << 15);
+// Packs a kept meshlet's metadata and counts into one 32-bit workgroup staging word before group packing:
+// bits 0-10 hold the 11-bit entry header (lane, view_offset, level_steps), bits 11-17 hold `vertex_count - 1`, and
+// bits 18-25 hold `triangle_count - 1`.
+staged_meshlet_entry: fn (lane: u32, view_offset: u32, level_steps: u32, vertex_count: u32, triangle_count: u32) -> u32 {
+	return lane | (view_offset << 5) | (level_steps << 8) | ((vertex_count - 1) << 11) | ((triangle_count - 1) << 18);
+}
+
+// Unpacks one 12-bit payload entry at `index` (0-191) from payload word `meshlet_instances[index >> 1]`.
+unpack_meshlet_entry: fn (word: u32, index: u32) -> u32 {
+	return (word >> ((index & 1) * 12)) & 4095;
 }
 
 entry_lane: fn (entry: u32) -> u32 {
@@ -236,20 +253,25 @@ entry_view_offset: fn (entry: u32) -> u32 {
 	return (entry >> 5) & 7;
 }
 
+// Returns how many levels coarser than its instance's level the entry's view draws, from the 12-bit payload entry.
+entry_level_steps: fn (entry: u32) -> u32 {
+	return (entry >> 8) & 7;
+}
+
 // Returns how many levels coarser than its instance's level the view `view_offset` steps into the batch draws a
-// lane's instance, from the lane's level steps word.
+// lane's instance, from the lane's packed per-view level steps word.
 view_level_steps: fn (level_steps: u32, view_offset: u32) -> u32 {
 	return (level_steps >> (view_offset * 3)) & 7;
 }
 
-// Returns how many of its group's vertices come up to and including the entry's.
-entry_vertex_end: fn (entry: u32) -> u32 {
-	return ((entry >> 8) & 127) + 1;
+// Returns a staged entry's vertex count (1-128).
+staged_vertex_count: fn (staged: u32) -> u32 {
+	return ((staged >> 11) & 127) + 1;
 }
 
-// Returns how many of its group's triangles come up to and including the entry's.
-entry_triangle_end: fn (entry: u32) -> u32 {
-	return ((entry >> 15) & 255) + 1;
+// Returns a staged entry's triangle count (1-255).
+staged_triangle_count: fn (staged: u32) -> u32 {
+	return ((staged >> 18) & 255) + 1;
 }
 
 // Returns the index of the first entry of group `g`, from payload word `g`.
@@ -282,4 +304,75 @@ lane_meshlet: fn (work: u32, item: u32, lane: u32) -> u32 {
 masked_coverage: fn (opacity: f32, cutoff: f32, opacity_width: f32, threshold: f32) -> bool {
 	let sharp: f32 = (opacity - cutoff) / max(opacity_width, 0.0001) + 0.5;
 	return sharp >= threshold;
+}
+
+// Returns the 7-bit homogeneous clip-space outcode of a projected vertex `c` for Byte-Engine's reverse-Z frustum
+// (`-w <= x <= w`, `-w <= y <= w`, `0 <= z <= w`, `w > 0`).
+triangle_clip_outcode: fn (c: vec4f) -> u32 {
+	let mask: u32 = 0;
+	if (c.x < 0.0 - c.w) {
+		mask = mask | 1;
+	}
+	if (c.x > c.w) {
+		mask = mask | 2;
+	}
+	if (c.y < 0.0 - c.w) {
+		mask = mask | 4;
+	}
+	if (c.y > c.w) {
+		mask = mask | 8;
+	}
+	if (c.z < 0.0) {
+		mask = mask | 16;
+	}
+	if (c.z > c.w) {
+		mask = mask | 32;
+	}
+	if (c.w <= 0.0) {
+		mask = mask | 64;
+	}
+	return mask;
+}
+
+// Returns whether a triangle with clip-space vertices `c0`, `c1`, and `c2` survives frustum, backface/zero-area, and
+// subpixel pixel-center culling for a target of `viewport` pixels (subpixel culling is skipped when either extent is
+// zero). Triangles straddling the near plane (`w <= 0`) skip the NDC determinant and subpixel tests so the hardware
+// clipper sees them.
+triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewport: vec2f) -> bool {
+	let m0: u32 = triangle_clip_outcode(c0);
+	let m1: u32 = triangle_clip_outcode(c1);
+	let m2: u32 = triangle_clip_outcode(c2);
+	if ((m0 & m1 & m2) != 0) {
+		return false;
+	}
+	if (c0.w <= 0.0 || c1.w <= 0.0 || c2.w <= 0.0) {
+		return true;
+	}
+	let p0: vec2f = vec2f(c0.x, c0.y) / c0.w;
+	let p1: vec2f = vec2f(c1.x, c1.y) / c1.w;
+	let p2: vec2f = vec2f(c2.x, c2.y) / c2.w;
+	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+	if ((mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0) {
+		if (det == 0.0) {
+			return false;
+		}
+	} else if (det <= 0.0) {
+		return false;
+	}
+	if (viewport.x > 0.0 && viewport.y > 0.0) {
+		let half_vp: vec2f = viewport * 0.5;
+		let s0: vec2f = (p0 + vec2f(1.0, 1.0)) * half_vp;
+		let s1: vec2f = (p1 + vec2f(1.0, 1.0)) * half_vp;
+		let s2: vec2f = (p2 + vec2f(1.0, 1.0)) * half_vp;
+		let bbox_min: vec2f = min(min(s0, s1), s2);
+		let bbox_max: vec2f = max(max(s0, s1), s2);
+		// Pixel centers sit at `k + 0.5`. Expand by 1/256 px to stay conservative under 8-bit hardware subpixel snap.
+		let snap_guard: f32 = 0.00390625;
+		let min_px: vec2f = bbox_min - vec2f(0.5 + snap_guard, 0.5 + snap_guard);
+		let max_px: vec2f = bbox_max - vec2f(0.5 - snap_guard, 0.5 - snap_guard);
+		if (floor(max_px.x) < ceil(min_px.x) || floor(max_px.y) < ceil(min_px.y)) {
+			return false;
+		}
+	}
+	return true;
 }

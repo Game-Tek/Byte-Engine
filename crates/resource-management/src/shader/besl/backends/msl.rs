@@ -1472,6 +1472,115 @@ mod tests {
 		);
 	}
 
+	/// Verifies workgroup storage in a mesh shader lowers to `threadgroup` (MSL), `shared` (GLSL), and `groupshared` (HLSL).
+	#[test]
+	fn mesh_stage_supports_workgroup_storage_across_all_backends() {
+		let source = r#"
+			cached: workgroup<u32, 8>;
+			main: fn () -> void {
+				let t: u32 = thread_idx();
+				if (t < 8) {
+					cached[t] = t;
+				}
+				workgroup_barrier();
+				set_mesh_output_counts(3, 1);
+				set_mesh_vertex_position(0, vec4f(f32(cached[0]), 0.0, 0.0, 1.0));
+				set_mesh_triangle(0, vec3u(0, 1, 2));
+			}
+		"#;
+		let settings = ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128));
+		let builtins = besl::Builtins::new();
+
+		let msl = lower_fixture(source, &settings);
+		assert_string_contains!(msl, "threadgroup uint cached[8];");
+
+		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected mesh workgroup fixture to link for GLSL");
+		let glsl_main = glsl_program.get_main().expect("Expected main");
+		let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
+			.minified(true)
+			.generate(&settings, &glsl_main)
+			.expect("Expected GLSL generation");
+		assert_string_contains!(glsl, "shared uint32_t cached[8];");
+
+		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected mesh workgroup fixture to link for HLSL");
+		let hlsl_main = hlsl_program.get_main().expect("Expected main");
+		let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
+			.minified(true)
+			.generate(&settings, &hlsl_main)
+			.expect("Expected HLSL generation");
+		assert_string_contains!(hlsl, "groupshared uint32_t cached[8];");
+	}
+
+	#[test]
+	fn task_and_mesh_stages_support_subgroup_intrinsics_across_all_backends() {
+		let task_source = r#"
+			payload: task_payload<u32, 32>;
+			main: fn () -> void {
+				let lane: u32 = subgroup_lane_index();
+				let mask: vec4u = subgroup_ballot(lane < 8);
+				let first: u32 = subgroup_ballot_find_lsb(mask);
+				payload[lane] = first;
+				set_task_mesh_output_count(1);
+			}
+		"#;
+		let mesh_source = r#"
+			main: fn () -> void {
+				let lane: u32 = subgroup_lane_index();
+				let count: u32 = subgroup_exclusive_count(lane < 8);
+				set_mesh_output_counts(3, count);
+				if (lane < 3) {
+					set_mesh_vertex_position(lane, vec4f(0.0, 0.0, 0.0, 1.0));
+				}
+				if (lane == 0) {
+					set_mesh_triangle(0, vec3u(0, 1, 2));
+				}
+			}
+		"#;
+		let task_settings = ShaderGenerationSettings::task(utils::Extent::line(32), 32);
+		let mesh_settings = ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32));
+		let builtins = besl::Builtins::new();
+
+		for (source, settings, expected_msl, expected_glsl, expected_hlsl) in [
+			(
+				task_source,
+				&task_settings,
+				"uint simd_lane_id [[thread_index_in_simdgroup]]",
+				"subgroupBallot(",
+				"WaveActiveBallot(",
+			),
+			(
+				mesh_source,
+				&mesh_settings,
+				"uint simd_lane_id [[thread_index_in_simdgroup]]",
+				"subgroupBallotExclusiveBitCount(",
+				"WavePrefixCountBits(",
+			),
+		] {
+			let msl = lower_fixture(source, settings);
+			assert_string_contains!(msl, expected_msl);
+
+			let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+				.expect("Expected fixture to link for GLSL");
+			let glsl_main = glsl_program.get_main().expect("Expected main");
+			let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
+				.minified(true)
+				.generate(settings, &glsl_main)
+				.expect("Expected GLSL generation");
+			assert_string_contains!(glsl, expected_glsl);
+
+			let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+				.expect("Expected fixture to link for HLSL");
+			let hlsl_main = hlsl_program.get_main().expect("Expected main");
+			let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
+				.minified(true)
+				.generate(settings, &hlsl_main)
+				.expect("Expected HLSL generation");
+			assert_string_contains!(hlsl, expected_hlsl);
+		}
+	}
+
 	#[compio::test]
 	async fn compute_stage_inputs_lower_to_msl_builtins() {
 		let builtins = besl::Builtins::new();

@@ -699,6 +699,7 @@ impl<'p> Generator<'p> {
 		order: &[besl::NodeId],
 		main_function_node: &besl::NodeId,
 		maximum_mesh_threadgroups: u32,
+		uses_simd_lane_id: bool,
 	) {
 		let nodes = self.classify_nodes(order);
 		if let Some(push_constant) = nodes.push_constant {
@@ -729,6 +730,7 @@ impl<'p> Generator<'p> {
 			&nodes.task_payloads,
 			&nodes.workgroups,
 			maximum_mesh_threadgroups,
+			uses_simd_lane_id,
 		);
 
 		self.in_compute_body = previous_in_compute_body;
@@ -743,6 +745,7 @@ impl<'p> Generator<'p> {
 		maximum_vertices: u32,
 		maximum_primitives: u32,
 		uses_render_target_array_index: bool,
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let nodes = self.classify_nodes(order);
@@ -774,6 +777,7 @@ impl<'p> Generator<'p> {
 			has_task_payload: !nodes.task_payloads.is_empty(),
 			uses_render_target_array_index,
 			mesh_output_fields,
+			workgroups: self.stage_workgroups(&nodes.workgroups),
 			maximum_vertices,
 			maximum_primitives,
 		});
@@ -793,8 +797,10 @@ impl<'p> Generator<'p> {
 			has_resources,
 			nodes.push_constant,
 			!nodes.task_payloads.is_empty(),
+			&nodes.workgroups,
 			maximum_vertices,
 			maximum_primitives,
+			uses_simd_lane_id,
 		);
 
 		self.mesh_stage_context = previous_mesh_stage_context;

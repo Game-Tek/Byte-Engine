@@ -15,9 +15,9 @@ pub(super) mod builders;
 pub(crate) const MAX_INSTANCE_MESHLETS: usize = resource_management::resources::geometry::mesh::MAX_LEVEL_MESHLETS;
 /// Scene-wide meshlets the visibility buffer can address: it stores a meshlet index above an 8-bit triangle index.
 pub(crate) const MAX_ADDRESSABLE_MESHLETS: usize = 1 << 24;
-/// Resident detail levels an instance record can name: it stores the level below its 8 flag bits. See
+/// Resident detail levels an instance record can name: it stores the level below its 9 flag and lightmap bits. See
 /// [`super::geometry::GeometryCapacity::levels`].
-pub(crate) const MAX_ADDRESSABLE_LEVELS: usize = 1 << 24;
+pub(crate) const MAX_ADDRESSABLE_LEVELS: usize = 1 << 23;
 /// Instances a mesh dispatch work item can address: it stores the instance above a 7-bit meshlet chunk. See
 /// [`super::scene::InstanceCapacity`] for how many the pipeline holds.
 pub(crate) const MAX_ADDRESSABLE_INSTANCES: usize = 1 << 25;

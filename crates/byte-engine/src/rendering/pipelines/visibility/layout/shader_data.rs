@@ -18,7 +18,7 @@ use crate::rendering::View;
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShaderMesh {
 	pub(crate) model: Mat4x3f,
-	/// The [`ShaderMeshLevel`](super::super::layout::ShaderMeshLevel) the instance draws in bits 0-23, and flags such as [`MESH_FLAG_DOUBLE_SIDED`] above it.
+	/// The [`ShaderMeshLevel`](super::super::layout::ShaderMeshLevel) the instance draws in bits 0-22, and flags such as [`MESH_FLAG_MIRRORED`] and [`MESH_FLAG_DOUBLE_SIDED`] above it.
 	level: u32,
 	/// The material table index in bits 0-15, and in bits 16-31 the first entry of the instance's dynamic material
 	/// parameters in the material parameter buffer: its own block when the application set a parameter on it, else its
@@ -38,7 +38,7 @@ impl ShaderMesh {
 		);
 		Self {
 			model,
-			level: 0,
+			level: model_mirrored_flag(model),
 			material: material_index,
 			surface: [0; 2],
 		}
@@ -53,6 +53,7 @@ impl ShaderMesh {
 	pub(crate) fn place(&mut self, model: Mat4x3f) -> bool {
 		let moved = self.model != model;
 		self.model = model;
+		self.level = (self.level & !MESH_FLAG_MIRRORED) | model_mirrored_flag(model);
 		moved
 	}
 
@@ -73,7 +74,7 @@ impl ShaderMesh {
 	/// Names the level record the instance draws and its flags, and forgets its lightmap and posed vertices.
 	pub(crate) fn set_level(&mut self, level: u32, flags: u32) {
 		debug_assert!(level <= MESH_LEVEL_MASK && flags & MESH_LEVEL_MASK == 0);
-		self.level = level | flags;
+		self.level = level | flags | model_mirrored_flag(self.model);
 		self.surface = [0; 2];
 	}
 
@@ -106,7 +107,7 @@ impl ShaderMesh {
 }
 
 /// Masks the level index out of [`ShaderMesh::level`]; the shaders spell it `MESH_LEVEL_MASK`.
-const MESH_LEVEL_MASK: u32 = (1 << 24) - 1;
+const MESH_LEVEL_MASK: u32 = (1 << 23) - 1;
 /// Masks the material table index out of [`ShaderMesh::material`]; the shaders spell it `MESH_MATERIAL_MASK`.
 const MESH_MATERIAL_MASK: u32 = u16::MAX as u32;
 /// Where [`ShaderMesh::level`] holds one plus the instance's lightmap slot, or zero when no lightmap lights it.
@@ -117,6 +118,19 @@ const _: () = assert!(
 		&& super::super::layout::MAX_ADDRESSABLE_LEVELS == MESH_LEVEL_MASK as usize + 1,
 	"Update the instance record's bit layout, and the shaders' `scene_records` layer, when the lightmap or level limits change."
 );
+
+/// [`ShaderMesh`] flag for a mirroring model matrix (negative 3x3 determinant), whose triangles swap winding in mesh
+/// shaders without recomputing `dot(cross(model[0], model[1]), model[2])` per triangle.
+pub(crate) const MESH_FLAG_MIRRORED: u32 = 1 << 23;
+
+/// Returns [`MESH_FLAG_MIRRORED`] when `model`'s 3x3 linear determinant is negative, else `0`.
+pub(crate) fn model_mirrored_flag(model: Mat4x3f) -> u32 {
+	let cross_x = model.x.y * model.y.z - model.x.z * model.y.y;
+	let cross_y = model.x.z * model.y.x - model.x.x * model.y.z;
+	let cross_z = model.x.x * model.y.y - model.x.y * model.y.x;
+	let determinant = cross_x * model.z.x + cross_y * model.z.y + cross_z * model.z.z;
+	if determinant < 0.0 { MESH_FLAG_MIRRORED } else { 0 }
+}
 
 /// [`ShaderMesh`] flag for a material with both faces visible. Task shaders keep its back-facing meshlets and material
 /// evaluation reverses the normal of its back-facing pixels.
@@ -609,5 +623,37 @@ mod tests {
 		assert_eq!((table.count, table.directional_count), (5, 2));
 		let order: Vec<f32> = table.lights[..5].iter().map(|light| light.color.x).collect();
 		assert_eq!(order, [1.0, 4.0, 0.0, 2.0, 3.0]);
+	}
+
+	#[test]
+	fn shader_mesh_tracks_mirrored_flag_across_placement_and_level_updates() {
+		let identity = Mat4x3f::new(
+			Vec3f::new(1.0, 0.0, 0.0),
+			Vec3f::new(0.0, 1.0, 0.0),
+			Vec3f::new(0.0, 0.0, 1.0),
+			Vec3f::new(0.0, 0.0, 0.0),
+		);
+		let mirrored = Mat4x3f::new(
+			Vec3f::new(-1.0, 0.0, 0.0),
+			Vec3f::new(0.0, 1.0, 0.0),
+			Vec3f::new(0.0, 0.0, 1.0),
+			Vec3f::new(0.0, 0.0, 0.0),
+		);
+
+		let mut mesh = ShaderMesh::new(identity, 5);
+		assert_eq!(mesh.flags() & MESH_FLAG_MIRRORED, 0);
+
+		mesh.place(mirrored);
+		assert_eq!(mesh.flags() & MESH_FLAG_MIRRORED, MESH_FLAG_MIRRORED);
+
+		// set_level must preserve MESH_FLAG_MIRRORED derived from the current model.
+		mesh.set_level(42, MESH_FLAG_DOUBLE_SIDED);
+		assert_eq!(mesh.level(), 42);
+		assert_eq!(mesh.flags(), MESH_FLAG_DOUBLE_SIDED | MESH_FLAG_MIRRORED);
+
+		// Un-mirroring clears MESH_FLAG_MIRRORED while keeping other flags and the level index.
+		mesh.place(identity);
+		assert_eq!(mesh.level(), 42);
+		assert_eq!(mesh.flags(), MESH_FLAG_DOUBLE_SIDED);
 	}
 }

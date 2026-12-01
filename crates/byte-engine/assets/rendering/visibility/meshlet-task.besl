@@ -6,12 +6,17 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::occlusion::*;
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
-// Up to six views of each of the workgroup's 32 meshlets, then the workgroup's work, then each lane's level steps.
-// `scene_records` gives the format.
-meshlet_instances: task_payload<u32, 225>;
+// Compact payload of 97 words (388 bytes): 96 words holding up to 192 packed 12-bit entries plus up to 96 group
+// start indices, followed by the workgroup's work word. `scene_records` gives the format.
+meshlet_instances: task_payload<u32, 97>;
 visible_count: workgroup<atomicu32>;
 // The late pass's unoccluded meshlets, one bit per lane.
 unoccluded_meshlets: workgroup<atomicu32>;
+// Workgroup-local staging of kept entries (with vertex and triangle counts) before packing into the compact payload.
+staged_entries: workgroup<u32, 192>;
+// Parallel prefix sums of vertex and triangle counts across one 32-entry chunk during group packing.
+scan_vertices: workgroup<u32, 32>;
+scan_triangles: workgroup<u32, 32>;
 
 // One dispatch draws `view_count` consecutive views, from `view_base`, into layers from `layer_base`. The camera's
 // visibility pass is a batch of one view. `occlusion_phase` selects one of the `OCCLUSION_*` culling phases, or zero to
@@ -381,25 +386,27 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 		atomic_store(unoccluded_meshlets, 0);
 		meshlet_instances[MESHLET_PAYLOAD_WORK] = work;
 	}
-	// The mesh stage finds the level each of the lane's entries draws through these steps.
-	meshlet_instances[MESHLET_PAYLOAD_LEVELS + lane] = level_steps;
 	workgroup_barrier();
 
 	// Counting is a debugging aid, so a frame that doesn't ask for it pays one branch for each kept meshlet.
 	let counts_meshlets: bool = scene.frame.counts_meshlets != 0;
-	if (has_item && draws && instance_views != 0) {
-		// The lane's meshlet of the level the last view drew, which the next view reuses when it draws the same level.
-		// A lane past the end of a view's level has no meshlet there: a coarser level has fewer.
-		let loaded_steps: u32 = MAX_LEVEL_STEPS + 1;
-		let has_meshlet: bool = false;
-		let meshlet: Meshlet = Meshlet(0, 0, 0, 0, vec2u(0, 0));
-		let vertex_count: u32 = 0;
-		let triangle_count: u32 = 0;
-		let object_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let world_meshlet_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+	let lane_active: bool = has_item && draws && instance_views != 0;
+	// The lane's meshlet of the level the last view drew, which the next view reuses when it draws the same level.
+	// A lane past the end of a view's level has no meshlet there: a coarser level has fewer.
+	let loaded_steps: u32 = MAX_LEVEL_STEPS + 1;
+	let has_meshlet: bool = false;
+	let meshlet: Meshlet = Meshlet(0, 0, 0, 0, vec2u(0, 0));
+	let vertex_count: u32 = 0;
+	let triangle_count: u32 = 0;
+	let object_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let world_meshlet_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+		let emit: bool = false;
+		let emit_steps: u32 = 0;
+		if (lane_active) {
 			let visible: bool = (instance_views & (1 << view_offset)) != 0;
 			let steps: u32 = view_level_steps(level_steps, view_offset);
+			emit_steps = steps;
 			if (visible && steps != loaded_steps) {
 				loaded_steps = steps;
 				// The steps follow links the walk above found, so each names a resident level.
@@ -423,7 +430,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 				if (unbounded || (sphere_is_visible(view.view_projection, world_meshlet_sphere)
 					&& (double_sided || deformed || cone_allows_rendering(mesh.model, meshlet.cone, object_sphere, view.inverse_view[3])))) {
 					// Occlusion-testing passes are never early, so the test decides alone.
-					let emit: bool = true;
+					emit = true;
 					if (tests_occlusion) {
 						emit = sphere_is_occluded(occlusion, view, world_meshlet_sphere) == false;
 					}
@@ -437,57 +444,174 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 						}
 						emit = emit && drawn_early == false;
 					}
-					if (emit) {
-						if (counts_meshlets) {
-							atomic_add(occlusion.kept_meshlets.views[push_constant.view_base + view_offset], 1);
-						}
-						let payload_index: u32 = atomic_add(visible_count, 1);
-						// One payload word keeps the meshlet and its view indivisible across emitted mesh grids.
-						meshlet_instances[payload_index] = meshlet_entry(lane, view_offset, vertex_count, triangle_count);
-					}
 				}
+			}
+		}
+		// Compact surviving meshlets across the subgroup with one atomic reservation per subgroup instead of one per lane.
+		let emit_mask: vec4u = subgroup_ballot(emit);
+		let emit_count: u32 = subgroup_ballot_count(emit_mask);
+		if (emit_count != 0) {
+			let leader: u32 = subgroup_ballot_find_lsb(emit_mask);
+			let base_index: u32 = 0;
+			if (subgroup_lane_index() == leader) {
+				base_index = atomic_add(visible_count, emit_count);
+				if (counts_meshlets) {
+					atomic_add(occlusion.kept_meshlets.views[push_constant.view_base + view_offset], emit_count);
+				}
+			}
+			let payload_base: u32 = subgroup_broadcast_u32(base_index, leader);
+			let slot_offset: u32 = subgroup_exclusive_count(emit);
+			if (emit) {
+				// Stage the kept entry with its view, level steps, and counts in TGSM before packing groups.
+				staged_entries[payload_base + slot_offset] = staged_meshlet_entry(lane, view_offset, emit_steps, vertex_count, triangle_count);
 			}
 		}
 	}
 
 	workgroup_barrier();
-	if (lane == 0) {
-		if (phase == OCCLUSION_LATE) {
-			occlusion.occlusion_visibility[occlusion_record] = atomic_load(unoccluded_meshlets);
+	if (lane == 0 && phase == OCCLUSION_LATE) {
+		occlusion.occlusion_visibility[occlusion_record] = atomic_load(unoccluded_meshlets);
+	}
+
+	// Form the groups in parallel across all 32 lanes: each group takes consecutive entries while they stay within
+	// one mesh grid's vertex, triangle, and entry caps. Parallel prefix sums compute each chunk's running totals and
+	// subgroup ballots locate exact greedy group boundaries in O(groups) steps instead of O(entries) serial steps.
+	let entry_count: u32 = atomic_load(visible_count);
+	if (entry_count == 0) {
+		if (lane == 0) {
+			set_task_mesh_output_count(0);
+		}
+		return;
+	}
+
+	let group: u32 = 0;
+	let carry_entries: u32 = 0;
+	let carry_v: u32 = 0;
+	let carry_t: u32 = 0;
+	for (let chunk: u32 = 0; chunk < entry_count; chunk = chunk + 32) {
+		let idx: u32 = chunk + lane;
+		let in_chunk: bool = idx < entry_count;
+		let chunk_len: u32 = min(entry_count - chunk, 32);
+		let entry: u32 = 0;
+		let ev: u32 = 0;
+		let et: u32 = 0;
+		if (in_chunk) {
+			entry = staged_entries[idx];
+			ev = staged_vertex_count(entry);
+			et = staged_triangle_count(entry);
 		}
 
-		// Form the groups: each takes the next entry while it stays within what one mesh grid emits. A full meshlet
-		// is a group of its own, and small ones share a grid whichever lanes and views they came from.
-		let entry_count: u32 = atomic_load(visible_count);
-		let group: u32 = 0;
-		let vertices: u32 = 0;
-		let triangles: u32 = 0;
-		for (let index: u32 = 0; index < entry_count; index = index + 1) {
-			let entry: u32 = meshlet_instances[index];
-			let entry_vertices: u32 = entry_vertex_end(entry);
-			let entry_triangles: u32 = entry_triangle_end(entry);
-			let starts_group: bool = index > 0
-				&& (vertices + entry_vertices > MAX_GROUP_VERTICES || triangles + entry_triangles > MAX_GROUP_TRIANGLES);
-			if (starts_group) {
-				meshlet_instances[index - 1] = meshlet_instances[index - 1] | MESHLET_ENTRY_ENDS_GROUP;
+		// 5-step Hillis-Steele inclusive prefix sum across the 32 lanes in workgroup memory.
+		scan_vertices[lane] = ev;
+		scan_triangles[lane] = et;
+		workgroup_barrier();
+		for (let offset: u32 = 1; offset < 32; offset = offset * 2) {
+			let add_v: u32 = 0;
+			let add_t: u32 = 0;
+			if (lane >= offset) {
+				add_v = scan_vertices[lane - offset];
+				add_t = scan_triangles[lane - offset];
+			}
+			workgroup_barrier();
+			scan_vertices[lane] = scan_vertices[lane] + add_v;
+			scan_triangles[lane] = scan_triangles[lane] + add_t;
+			workgroup_barrier();
+		}
+		let prefix_v: u32 = scan_vertices[lane];
+		let prefix_t: u32 = scan_triangles[lane];
+
+		let my_ends_group: bool = false;
+		let my_starts_group: bool = false;
+		let my_start_group_id: u32 = 0;
+
+		let cursor: u32 = 0;
+		for (let step: u32 = 0; step < 33 && cursor < chunk_len; step = step + 1) {
+			let base_v: u32 = 0;
+			let base_t: u32 = 0;
+			let used_entries: u32 = 0;
+			let used_v: u32 = 0;
+			let used_t: u32 = 0;
+			if (cursor == 0) {
+				used_entries = carry_entries;
+				used_v = carry_v;
+				used_t = carry_t;
+			} else {
+				base_v = scan_vertices[cursor - 1];
+				base_t = scan_triangles[cursor - 1];
+			}
+
+			let overflows: bool = false;
+			if (lane >= cursor && lane < chunk_len) {
+				let rel_entries: u32 = used_entries + (lane - cursor) + 1;
+				let rel_v: u32 = used_v + (prefix_v - base_v);
+				let rel_t: u32 = used_t + (prefix_t - base_t);
+				overflows = rel_v > MAX_GROUP_VERTICES || rel_t > MAX_GROUP_TRIANGLES || rel_entries > MAX_GROUP_ENTRIES;
+			}
+			let overflow_mask: vec4u = subgroup_ballot(overflows);
+			let next: u32 = chunk_len;
+			if (subgroup_ballot_any(overflow_mask)) {
+				next = subgroup_ballot_find_lsb(overflow_mask);
+			}
+
+			if (next == cursor) {
+				// Entry `chunk` itself overflows the carried-over group from the previous chunk: close that group.
+				// `chunk` is a multiple of 32, so `chunk - 1` is always an odd entry in bits 12-23 of its payload word.
+				if (lane == 0) {
+					meshlet_instances[(chunk - 1) >> 1] = meshlet_instances[(chunk - 1) >> 1] | (MESHLET_ENTRY_ENDS_GROUP << 12);
+				}
 				group = group + 1;
-				vertices = 0;
-				triangles = 0;
-			}
-			vertices = vertices + entry_vertices;
-			triangles = triangles + entry_triangles;
-			// The entry's own counts give way to the group's running totals.
-			meshlet_instances[index] = (entry & 255) | ((vertices - 1) << 8) | ((triangles - 1) << 15);
-			// A group never starts before the entry of its own index, so that word is already in its final form.
-			if (starts_group) {
-				meshlet_instances[group] = meshlet_instances[group] | (index << 24);
+				carry_entries = 0;
+				carry_v = 0;
+				carry_t = 0;
+				if (lane == 0) {
+					my_starts_group = true;
+					my_start_group_id = group;
+				}
+			} else {
+				if (next < chunk_len) {
+					if (lane == next - 1) {
+						my_ends_group = true;
+					}
+					group = group + 1;
+					if (lane == next) {
+						my_starts_group = true;
+						my_start_group_id = group;
+					}
+					cursor = next;
+				} else {
+					carry_entries = used_entries + (chunk_len - cursor);
+					carry_v = used_v + (scan_vertices[chunk_len - 1] - base_v);
+					carry_t = used_t + (scan_triangles[chunk_len - 1] - base_t);
+					cursor = chunk_len;
+				}
 			}
 		}
-		if (entry_count == 0) {
-			set_task_mesh_output_count(0);
-		} else {
-			meshlet_instances[entry_count - 1] = meshlet_instances[entry_count - 1] | MESHLET_ENTRY_ENDS_GROUP;
-			set_task_mesh_output_count(group + 1);
+
+		// Phase 1: pack each 12-bit entry (11-bit header + end-of-group bit) into TGSM, then write two entries per
+		// payload word with 16 coalesced 32-bit stores.
+		let packed_entry: u32 = 0;
+		if (in_chunk) {
+			packed_entry = entry & 2047;
+			if (my_ends_group || idx + 1 == entry_count) {
+				packed_entry = packed_entry | MESHLET_ENTRY_ENDS_GROUP;
+			}
 		}
+		workgroup_barrier();
+		scan_vertices[lane] = packed_entry;
+		workgroup_barrier();
+		if (lane < 16 && chunk + lane * 2 < entry_count) {
+			meshlet_instances[(chunk >> 1) + lane] = scan_vertices[lane * 2] | (scan_vertices[lane * 2 + 1] << 12);
+		}
+		workgroup_barrier();
+
+		// Phase 2: each group-starting lane patches its group index word's high 8 bits with its first entry.
+		if (my_starts_group) {
+			meshlet_instances[my_start_group_id] = meshlet_instances[my_start_group_id] | (idx << 24);
+		}
+		workgroup_barrier();
+	}
+
+	if (lane == 0) {
+		set_task_mesh_output_count(group + 1);
 	}
 }

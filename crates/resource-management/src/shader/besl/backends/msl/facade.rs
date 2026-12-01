@@ -128,6 +128,7 @@ pub(crate) struct MeshStageContext {
 	/// Mesh output fields in declaration order, each with whether it belongs to `VertexOutput` instead of
 	/// `PrimitiveOutput`.
 	pub(crate) mesh_output_fields: Vec<(bool, String)>,
+	pub(crate) workgroups: Vec<StageWorkgroup>,
 	pub(crate) maximum_vertices: u32,
 	pub(crate) maximum_primitives: u32,
 }

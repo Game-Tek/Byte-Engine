@@ -318,6 +318,7 @@ impl VirtualShadowMaps {
 					VIRTUAL_SHADOW_LEVELS,
 					minimum_caster_extent,
 					VIRTUAL_SHADOW_RESOLUTION as f32,
+					Extent::square(VIRTUAL_SHADOW_RESOLUTION),
 				);
 				r.end_render_pass();
 				c.end_region();

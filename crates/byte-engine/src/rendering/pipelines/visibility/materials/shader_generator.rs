@@ -439,6 +439,7 @@ impl VisibilityShaderGenerator {
 
 		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
 		root.add(self.common.to_vec());
+		root.add(vec![parse_besl_function(COVERAGE_SAMPLE_SOURCE)]);
 		Ok(root)
 	}
 

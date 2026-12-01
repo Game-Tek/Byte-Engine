@@ -338,6 +338,50 @@ triangle_clip_outcode: fn (c: vec4f) -> u32 {
 // subpixel pixel-center culling for a target of `viewport` pixels (subpixel culling is skipped when either extent is
 // zero). Triangles straddling the near plane (`w <= 0`) skip the NDC determinant and subpixel tests so the hardware
 // clipper sees them.
+// Returns the 6 frustum outcode bits plus bit 6 (64) when `c.w <= 0.0` so each vertex computes its outcode once.
+vertex_clip_outcode: fn (c: vec4f) -> u8 {
+	let mask: u32 = triangle_clip_outcode(c);
+	if (c.w <= 0.0) {
+		mask = mask | 64;
+	}
+	return u8(mask);
+}
+
+// Per-triangle visibility test using precomputed vertex NDC coordinates and 7-bit outcodes (computed once per vertex
+// in TGSM instead of 6x per shared vertex).
+triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, m2: u32, mesh_level: u32, viewport: vec2f) -> bool {
+	if ((m0 & m1 & m2 & 63) != 0) {
+		return false;
+	}
+	if (((m0 | m1 | m2) & 64) != 0) {
+		return true;
+	}
+	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+	if ((mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0) {
+		if (det == 0.0) {
+			return false;
+		}
+	} else if (det <= 0.0) {
+		return false;
+	}
+	if (viewport.x > 0.0 && viewport.y > 0.0) {
+		let half_vp: vec2f = viewport * 0.5;
+		let s0: vec2f = (p0 + vec2f(1.0, 1.0)) * half_vp;
+		let s1: vec2f = (p1 + vec2f(1.0, 1.0)) * half_vp;
+		let s2: vec2f = (p2 + vec2f(1.0, 1.0)) * half_vp;
+		let bbox_min: vec2f = min(min(s0, s1), s2);
+		let bbox_max: vec2f = max(max(s0, s1), s2);
+		// Pixel centers sit at `k + 0.5`. Expand by 1/256 px to stay conservative under 8-bit hardware subpixel snap.
+		let snap_guard: f32 = 0.00390625;
+		let min_px: vec2f = bbox_min - vec2f(0.5 + snap_guard, 0.5 + snap_guard);
+		let max_px: vec2f = bbox_max - vec2f(0.5 - snap_guard, 0.5 - snap_guard);
+		if (floor(max_px.x) < ceil(min_px.x) || floor(max_px.y) < ceil(min_px.y)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewport: vec2f) -> bool {
 	let m0: u32 = triangle_clip_outcode(c0);
 	let m1: u32 = triangle_clip_outcode(c1);

@@ -213,14 +213,12 @@ impl<'a> Stage<'a> for CoverageStage<'a> {
 			Node::accessor(scene_member("materials"), Node::member_expression("materials")),
 			Node::sentence(vec![Node::member_expression("material_index")]),
 		);
-		// A raster fragment samples with the derivatives the rasterizer computes.
+		// Sample isotropically with explicit mip LOD so masked alpha-test bypasses 16x anisotropy on `scene.textures`.
 		Ok(Node::call(
-			"sample",
+			"coverage_sample",
 			vec![
-				Node::accessor(
-					scene_member("textures"),
-					Node::sentence(vec![material_texture(material, slot)]),
-				),
+				Node::member_expression("scene"),
+				material_texture(material, slot),
 				coordinates.value,
 			],
 		))

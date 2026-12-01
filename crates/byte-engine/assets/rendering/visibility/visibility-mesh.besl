@@ -24,8 +24,10 @@ cached_triangle_offset: workgroup<u32, 8>;
 cached_meshlet_counts: workgroup<u32, 8>;
 cached_sphere: workgroup<vec4f, 8>;
 cached_model: workgroup<mat4x3f, 8>;
-// Projected clip-space positions shared across threads so triangle threads can cull against frustum, winding, and pixels.
-cached_clip: workgroup<vec4f, 128>;
+// Precomputed vertex NDC coordinates and 7-bit clip outcodes (1,152 B vs 2,048 B for vec4f clip) so triangle threads
+// cull without repeating 1/w divisions or frustum plane compares per triangle.
+cached_ndc: workgroup<vec2f, 128>;
+cached_outcode: workgroup<u8, 128>;
 surviving_triangles: workgroup<atomicu32>;
 
 // The task stage's batch layout. The camera's visibility pass draws one view into an unlayered target.
@@ -127,6 +129,7 @@ main: fn(scene: Scene) -> void {
 		triangle_count = next_triangle_count;
 	}
 
+	let clip_position: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
 	if (thread < vertex_count) {
 		let view: View = scene.views.views[push_constant.view_base + entry_view_offset(cached_entry[vertex_slot])];
 		// A meshlet's vertices lie in a row in the meshlet vertex buffer when it keeps them there. Otherwise, and for a
@@ -142,7 +145,10 @@ main: fn(scene: Scene) -> void {
 			object_position = scene.vertex_positions[vertex_index];
 		}
 		let world_position: vec3f = cached_model[vertex_slot] * vec4f(object_position.x, object_position.y, object_position.z, 1.0);
-		cached_clip[thread] = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
+		clip_position = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
+		cached_outcode[thread] = vertex_clip_outcode(clip_position);
+		let inv_w: f32 = 1.0 / max(clip_position.w, 0.000001);
+		cached_ndc[thread] = vec2f(clip_position.x * inv_w, clip_position.y * inv_w);
 	}
 	workgroup_barrier();
 
@@ -161,7 +167,11 @@ main: fn(scene: Scene) -> void {
 		) + vec3u(first_vertex_start, first_vertex_start, first_vertex_start);
 		let mesh_level0: u32 = cached_mesh_level[first_slot];
 		tri0 = instance_triangle(mesh_level0, raw0);
-		keep0 = triangle_is_visible(cached_clip[tri0.x], cached_clip[tri0.y], cached_clip[tri0.z], mesh_level0, viewport);
+		keep0 = triangle_ndc_is_visible(
+			cached_ndc[tri0.x], cached_ndc[tri0.y], cached_ndc[tri0.z],
+			u32(cached_outcode[tri0.x]), u32(cached_outcode[tri0.y]), u32(cached_outcode[tri0.z]),
+			mesh_level0, viewport
+		);
 		prim0 = (cached_meshlet_index[first_slot] << 8) | ((thread - first_start) & 255);
 	}
 	let mask0: vec4u = subgroup_ballot(keep0);
@@ -188,7 +198,11 @@ main: fn(scene: Scene) -> void {
 		) + vec3u(second_vertex_start, second_vertex_start, second_vertex_start);
 		let mesh_level1: u32 = cached_mesh_level[second_slot];
 		tri1 = instance_triangle(mesh_level1, raw1);
-		keep1 = triangle_is_visible(cached_clip[tri1.x], cached_clip[tri1.y], cached_clip[tri1.z], mesh_level1, viewport);
+		keep1 = triangle_ndc_is_visible(
+			cached_ndc[tri1.x], cached_ndc[tri1.y], cached_ndc[tri1.z],
+			u32(cached_outcode[tri1.x]), u32(cached_outcode[tri1.y]), u32(cached_outcode[tri1.z]),
+			mesh_level1, viewport
+		);
 		prim1 = (cached_meshlet_index[second_slot] << 8) | ((second - second_start) & 255);
 	}
 	let mask1: vec4u = subgroup_ballot(keep1);
@@ -212,7 +226,7 @@ main: fn(scene: Scene) -> void {
 	set_mesh_output_counts(vertex_count, surviving_count);
 
 	if (thread < vertex_count) {
-		set_mesh_vertex_position(thread, cached_clip[thread]);
+		set_mesh_vertex_position(thread, clip_position);
 		out_instance_index[thread] = cached_instance[vertex_slot];
 	}
 	if (keep0) {

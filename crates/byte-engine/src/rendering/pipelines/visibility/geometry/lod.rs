@@ -10,8 +10,11 @@
 //! levels' [`super::super::layout::ShaderMeshLevel`] records, with the allowance [`LodSettings::shadow_level_error`] gives
 //! the frame. Coarser levels are always resident, so a shadow view never waits for a load.
 
-/// Error, in pixels, a level may show on screen at the default bias before a finer one is drawn.
-const LOD_PIXEL_ERROR: f32 = 1.0;
+/// Fraction of the viewport's shorter side a level's error may span at the default bias before a finer one is drawn.
+const LOD_SCREEN_ERROR: f32 = 1e-3;
+
+/// Error, in texels of a shadow view, a level may show at the default bias before a finer one is drawn.
+const LOD_SHADOW_TEXEL_ERROR: f32 = 1.0;
 
 /// The `MeshLod` struct names the record an instance reads one detail level of its primitive from.
 ///
@@ -228,8 +231,8 @@ pub(crate) struct LodSettings {
 	/// Draws this level for every instance instead of selecting by distance. Primitives with fewer levels draw their
 	/// coarsest one, and primitives that take over from others aren't drawn.
 	pub(crate) force: Option<u32>,
-	/// The radius, in pixels, under which an instance's bounding sphere makes it a small instance. Zero makes none
-	/// small.
+	/// The radius, as a fraction of the viewport's shorter side, under which an instance's bounding sphere makes it a
+	/// small instance. Zero makes none small.
 	pub(crate) small_radius: f32,
 	/// Multiplies the error a small instance may show, on top of `bias`. Never below one, so an instance never gets
 	/// finer as it shrinks on screen.
@@ -240,15 +243,17 @@ pub(crate) struct LodSettings {
 }
 
 impl Default for LodSettings {
-	/// One pixel of error, and two for instances under 6 pixels in radius. Scenes scatter grass and shrubs by the
-	/// tens of thousands, and each covers a handful of pixels from most of the scene: on the slate quarry they were
-	/// most of the camera's meshlets, and twice the error for them cut the early visibility pass by 22 % to 42 %
-	/// while changing under 1 % of the pixels.
+	/// 0.1 % of the viewport's shorter side for allowed error, and twice that for instances whose bounding sphere
+	/// radius is under 0.6 % of the viewport's shorter side. Measuring relative to the viewport keeps detail levels
+	/// consistent across display resolutions. Scenes scatter grass and shrubs by the tens of thousands, and each
+	/// covers a tiny fraction of the screen from most of the scene: on the slate quarry they were most of the
+	/// camera's meshlets, and twice the error for them cut the early visibility pass by 22 % to 42 % while changing
+	/// under 1 % of the pixels.
 	fn default() -> Self {
 		Self {
 			bias: 1.0,
 			force: None,
-			small_radius: 6.0,
+			small_radius: 6e-3,
 			small_bias: 2.0,
 			count_meshlets: false,
 		}
@@ -263,7 +268,7 @@ impl LodSettings {
 	pub(crate) fn shadow_level_error(&self, sink_level: Option<u32>) -> f32 {
 		match sink_level.or(self.force) {
 			Some(_) => 0.0,
-			None => LOD_PIXEL_ERROR * self.bias,
+			None => LOD_SHADOW_TEXEL_ERROR * self.bias,
 		}
 	}
 
@@ -353,24 +358,24 @@ pub(crate) struct LodView {
 }
 
 impl LodView {
-	/// Works out how much world-space error stays within the allowed pixels for `sink`'s camera.
+	/// Works out how much world-space error stays within the allowed viewport fraction for `sink`'s camera.
 	pub(crate) fn new(sink: &Sink, settings: LodSettings) -> Self {
 		let view = sink.view();
-		let (projection, extent) = (view.projection(), sink.extent());
-		// Pixels that a unit length covers at unit depth, or at any depth for an orthographic view. The larger axis
-		// is the stricter one.
-		let pixels_per_unit =
-			(projection[0].abs() * extent.width() as f32).max(projection[5].abs() * extent.height() as f32) * 0.5;
-		let error = LOD_PIXEL_ERROR * settings.bias / pixels_per_unit;
+		let projection = view.projection();
+		// Fraction of the viewport a unit length spans at unit depth, or at any depth for an orthographic view. NDC
+		// spans [-1, 1] (length 2), so half the larger projection axis measures against the viewport's shorter side,
+		// independent of output resolution.
+		let screen_per_unit = projection[0].abs().max(projection[5].abs()) * 0.5;
+		let error = LOD_SCREEN_ERROR * settings.bias / screen_per_unit;
 		let perspective = view.y_fov() > math::Degrees::new(0.0);
 		Self {
 			eye: view.eye(),
 			error_per_distance: if perspective { error } else { 0.0 },
 			constant_error: if perspective { 0.0 } else { error },
-			// A pixel spans `error / bias` here, so the radius covers fewer than `small_radius` pixels once the
-			// allowed error passes `bias / small_radius` of it. A bias of zero allows no error, and nothing is small.
+			// The radius spans fewer than `small_radius` of the viewport's shorter side once the allowed error passes
+			// `LOD_SCREEN_ERROR * bias / small_radius` of it. A bias of zero allows no error, and nothing is small.
 			small_error_per_reach: if settings.small_radius > 0.0 && settings.bias > 0.0 {
-				LOD_PIXEL_ERROR * settings.bias / settings.small_radius
+				LOD_SCREEN_ERROR * settings.bias / settings.small_radius
 			} else {
 				f32::INFINITY
 			},
@@ -783,22 +788,37 @@ mod tests {
 				.unwrap()
 				.meshlet_count
 		};
-		// A unit sphere 250 units away covers 2 pixels of radius. Its pixel spans half a unit there, short of the
-		// coarsest level's error of one unit, which twice the error allows.
+		// A unit sphere 250 units away spans 0.2 % of the viewport in radius. The default allowance is 0.5 units
+		// there, short of the coarsest level's error of one unit, which twice the error allows.
 		assert_eq!(meshlets(NO_SMALL_INSTANCES, 251.0), 4);
 		assert_eq!(meshlets(LodSettings::default(), 251.0), 2);
-		// At 70 units it covers 7 pixels of radius, which is not small.
+		// At 70 units it spans ~0.7 % of the viewport in radius, which is not small.
 		assert_eq!(meshlets(NO_SMALL_INSTANCES, 71.0), 4);
 		assert_eq!(meshlets(LodSettings::default(), 71.0), 4);
 		// A wider small radius takes it in, but its allowance of 0.28 units still falls short of the coarsest level.
 		let wide = LodSettings {
-			small_radius: 10.0,
+			small_radius: 0.01,
 			..LodSettings::default()
 		};
 		assert_eq!(meshlets(wide, 71.0), 4);
 		// A stronger bias for small instances reaches it.
 		let strong = LodSettings { small_bias: 8.0, ..wide };
 		assert_eq!(meshlets(strong, 71.0), 2);
+	}
+
+	#[test]
+	fn detail_level_selection_is_independent_of_viewport_resolution() {
+		let view = View::new_perspective(
+			Degrees::new(60.0),
+			16.0 / 9.0,
+			0.1,
+			100.0,
+			Point::new(0.0, 0.0, 0.0),
+			UnitVector::z_axis(),
+		);
+		let full_hd = LodView::new(&Sink::new(view, Extent::new(1920, 1080, 1), 0), LodSettings::default());
+		let uhd = LodView::new(&Sink::new(view, Extent::new(3840, 2160, 1), 0), LodSettings::default());
+		assert_eq!(full_hd, uhd);
 	}
 
 	#[test]
@@ -993,8 +1013,8 @@ mod tests {
 		assert_eq!((released.force, effective), (None, text("off")));
 		assert!(apply_setting(settings, LodSettings::SETTINGS, "", "force", &text("coarse")).is_err());
 
-		let (small, effective) = apply_setting(settings, LodSettings::SETTINGS, "", "small-radius", &text("12")).unwrap();
-		assert_eq!((small.small_radius, effective), (12.0, ConfigurationValue::Float(12.0)));
+		let (small, effective) = apply_setting(settings, LodSettings::SETTINGS, "", "small-radius", &text("0.012")).unwrap();
+		assert_eq!((small.small_radius, effective), (0.012, ConfigurationValue::Float(0.012)));
 		assert!(
 			apply_setting(
 				settings,

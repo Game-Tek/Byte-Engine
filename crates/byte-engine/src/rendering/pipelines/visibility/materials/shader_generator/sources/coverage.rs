@@ -6,6 +6,19 @@
 //! right before the cutoff test. The visibility pass dithers the cutoff in a jittered frame, as the masked cutoff in the
 //! rendering reference specifies; the shadow passes keep it fixed.
 
+/// Samples a material texture isotropically via explicit mip LOD so masked alpha-test passes (`coverage_visibility`
+/// and `coverage_depth`) bypass the 16x anisotropic sampler on `scene.textures`.
+pub(crate) const COVERAGE_SAMPLE_SOURCE: &str = r#"
+coverage_sample: fn (scene: Scene, texture_index: u32, uv: vec2f) -> vec4f {
+	let tex_size_u: vec2u = texture_size(scene.textures[texture_index]);
+	let tex_size: vec2f = vec2f(f32(tex_size_u.x), f32(tex_size_u.y));
+	let ddx: vec2f = dfdx(uv) * tex_size;
+	let ddy: vec2f = dfdy(uv) * tex_size;
+	let lod: f32 = 0.5 * log2(max(max(dot(ddx, ddx), dot(ddy, ddy)), 1.0));
+	return texture_lod(scene.textures[texture_index], uv, lod);
+}
+"#;
+
 /// The masked visibility pass's fragment, which writes the primitive and instance it keeps.
 pub(crate) const COVERAGE_VISIBILITY_SOURCE: &str = r#"
 coverage_visibility: fn (
@@ -27,13 +40,14 @@ coverage_visibility: fn (
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
 	let vertex_uv: vec2f = vec2f(pipeline_input.uv);
 	let opacity: f32 = 1.0;
-	// In a jittered frame the threshold is the pixel's blue noise, so fragments near the cutoff are dithered; see
-	// `masked_coverage`.
+	// In a jittered frame the threshold uses temporal Interleaved Gradient Noise (3 ALU ops, zero texture fetches)
+	// instead of reading the blue-noise texture per masked fragment.
 	let threshold: f32 = 0.5;
 	let noise_slice: u32 = scene.frame.noise_slice;
 	if (noise_slice != 4294967295) {
-		let pixel: vec2u = input.thread_id;
-		threshold = fetch(scene.blue_noise, vec2u(pixel.x % 64, pixel.y % 64 + 64 * noise_slice)).x;
+		let offset: f32 = f32(noise_slice) * 5.588238;
+		let p: vec2f = vec2f(f32(input.thread_id.x) + offset, f32(input.thread_id.y) + offset);
+		threshold = fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
 	}
 	if (!masked_coverage(opacity, scene.materials.materials[material_index].alpha_cutoff, fwidth(opacity), threshold)) {
 		discard;

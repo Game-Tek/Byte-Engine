@@ -288,6 +288,11 @@ struct EffectAnalysis<'p> {
 	program: &'p Program<'p>,
 	function_purity: NodeMap<bool>,
 	active_functions: NodeSet,
+	/// Nodes already proven pure. Nodes are shared, such as an argument that is also a bodiless intrinsic's
+	/// expansion, so without it each shared subtree is walked once per parent. Only pure results are kept: the
+	/// recursion guard in [`EffectAnalysis::is_pure_function`] can only make a result impure, so a pure result holds
+	/// wherever the walk reached the node from.
+	pure_nodes: NodeSet,
 }
 
 impl<'p> EffectAnalysis<'p> {
@@ -296,10 +301,24 @@ impl<'p> EffectAnalysis<'p> {
 			program,
 			function_purity: NodeMap::default(),
 			active_functions: NodeSet::default(),
+			pure_nodes: NodeSet::for_program(program),
 		}
 	}
 
 	fn is_pure(&mut self, node: &NodeId) -> bool {
+		if self.pure_nodes.contains(*node) {
+			return true;
+		}
+		let pure = self.is_node_pure(node);
+		if pure {
+			self.pure_nodes.insert(*node);
+		}
+		pure
+	}
+
+	/// Decides whether `node` is pure from its kind and its parts. Call [`EffectAnalysis::is_pure`] instead, which
+	/// remembers the answer.
+	fn is_node_pure(&mut self, node: &NodeId) -> bool {
 		let node_ref = &self.program[node];
 		match node_ref.node() {
 			Nodes::Function { .. } => self.is_pure_function(node),
@@ -493,6 +512,20 @@ mod tests {
 			statements(&program, main).as_slice(),
 			[statement] if matches!(program[*statement].node(), Nodes::Expression(Expressions::Return { .. }))
 		));
+	}
+
+	#[test]
+	fn culls_an_unused_local_of_nested_intrinsic_calls() {
+		// A bodiless intrinsic call holds its arguments twice, as arguments and as their expansion. Checking purity used
+		// to walk both, which doubled the work per nesting level, so this depth would never finish.
+		let builtins = crate::Builtins::new();
+		let value = format!("{}1.0{}", "max(".repeat(30), ", 1.0)".repeat(30));
+		let (mut program, main) = main(
+			&builtins,
+			&format!("main: fn() -> void {{ let x: f32 = {value}; return; }}"),
+		);
+
+		assert_eq!(optimize(&mut program, &main).culled_unused_local_variables, 1);
 	}
 
 	#[test]

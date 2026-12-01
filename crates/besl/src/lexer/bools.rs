@@ -499,6 +499,16 @@ fn written_binding(program: &Program, place: &NodeId) -> Option<NodeId> {
 
 /// Returns the name of the first function or atomic that `expression` calls.
 fn side_effecting_call(program: &Program, expression: &NodeId) -> Option<String> {
+	first_side_effecting_call(program, expression, &mut NodeSet::for_program(program))
+}
+
+/// Searches `expression` for [`side_effecting_call`], skipping the nodes in `visited`. Nodes are shared, such as an
+/// argument that is also a bodiless intrinsic's expansion. A node seen before holds no call, or the search would have
+/// ended there, so skipping it finds the same first call.
+fn first_side_effecting_call(program: &Program, expression: &NodeId, visited: &mut NodeSet) -> Option<String> {
+	if !visited.insert(*expression) {
+		return None;
+	}
 	let node = &program[expression];
 	match node.node() {
 		Nodes::Expression(Expressions::FunctionCall { function, .. }) => {
@@ -514,7 +524,9 @@ fn side_effecting_call(program: &Program, expression: &NodeId) -> Option<String>
 		}
 		_ => {}
 	}
-	node.node().children().find_map(|child| side_effecting_call(program, child))
+	node.node()
+		.children()
+		.find_map(|child| first_side_effecting_call(program, child, visited))
 }
 
 /// Whether `member` is a single `bool` member.

@@ -1428,6 +1428,19 @@ mod tests {
 	}
 
 	#[test]
+	fn bool_member_writes_through_nested_intrinsic_calls_link() {
+		// Writing a `bool` member checks its place for calls. A bodiless intrinsic call holds its arguments twice, as
+		// arguments and as their expansion, and the check used to walk both, so this depth would never finish.
+		let builtins = crate::Builtins::new();
+		let index = format!("{}1.0{}", "max(".repeat(30), ", 1.0)".repeat(30));
+		let source = format!(
+			"Flags: struct {{ ready: bool }} flags: descriptor<{{ type: Flags[], binding: 0, access: read_write }}>; main: fn () -> void {{ flags[u32({index})].ready = true; }}"
+		);
+
+		assert!(crate::compile_to_besl(&source, crate::Program::new(&builtins)).is_ok());
+	}
+
+	#[test]
 	fn expressions_nested_under_the_limit_link() {
 		// A bodiless intrinsic call such as `max` holds its arguments twice, as arguments and as their expansion.
 		// Linking used to walk both, which doubled the work per nesting level, so these calls would never finish.

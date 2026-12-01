@@ -107,12 +107,19 @@ impl VisibilityPass {
 			})
 		});
 		let c = c.start_render_pass(extent, &attachments);
-		// Blend materials have no alpha test and keep back-face culling, so they pair with the solid pipeline.
+		// Draw all solid geometry (one-sided then double-sided) before masked geometry so hardware Early-Z rejects
+		// alpha-tested fragments hidden behind double-sided solid occluders.
+		let ordered = [
+			(dispatches.opaque_layer[0], pipelines[0]),
+			(dispatches.opaque_layer[2], pipelines[2]),
+			(dispatches.opaque_layer[1], pipelines[1]),
+			(dispatches.opaque_layer[3], pipelines[3]),
+		];
+		let transparent_only = [(dispatches.transparent, pipelines[0])];
 		let ranges = match phase {
-			VisibilityPhase::Opaque => &dispatches.opaque_layer[..],
-			VisibilityPhase::Transparent => std::slice::from_ref(&dispatches.transparent),
+			VisibilityPhase::Opaque => ordered.iter().copied(),
+			VisibilityPhase::Transparent => transparent_only.iter().copied(),
 		};
-		let ranges = ranges.iter().copied().zip(pipelines);
 		// The sink's camera is the one view this pass culls against and draws.
 		record_meshlet_dispatches(c, &self.descriptor_sets, occlusion, ranges, camera_view, 1, 0.0, 0.0, extent);
 		c.end_render_pass();

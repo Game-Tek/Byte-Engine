@@ -121,6 +121,37 @@ meshlet_vertex_position: fn (vertex: MeshletVertex, level: MeshLevel) -> vec3f {
 	return meshlet_vertex_position_in_sphere(vertex, level.bounding_sphere);
 }
 
+// Returns the raw UNORM16 coordinates [0..65535] stored by a quantized meshlet vertex for multiplication by an
+// `entry_mvp(..., local_vertices = true)` matrix that already folds the bounding-sphere scale and offset.
+meshlet_vertex_raw_position: fn (vertex: MeshletVertex) -> vec3f {
+	return vec3f(
+		f32(vertex.position.x & 65535),
+		f32(vertex.position.x >> 16),
+		f32(vertex.position.y & 65535)
+	);
+}
+
+// Composes `view_projection * model` once per meshlet entry so vertex threads run a single `mat4f * vec4f` instead of
+// loading `View` and multiplying two matrices per vertex. When `local_vertices` is true, also folds the quantized
+// UNORM16 -> bounding-sphere transform `(sphere.xyz - sphere.w) + raw * (2 * sphere.w / 65535)` into the matrix.
+entry_mvp: fn (view_projection: mat4f, model: mat4x3f, sphere: vec4f, local_vertices: bool) -> mat4f {
+	let c0: vec4f = view_projection * vec4f(model[0].x, model[0].y, model[0].z, 0.0);
+	let c1: vec4f = view_projection * vec4f(model[1].x, model[1].y, model[1].z, 0.0);
+	let c2: vec4f = view_projection * vec4f(model[2].x, model[2].y, model[2].z, 0.0);
+	let c3: vec4f = view_projection * vec4f(model[3].x, model[3].y, model[3].z, 1.0);
+	if (local_vertices) {
+		let step: f32 = (2.0 * sphere.w) / 65535.0;
+		let ox: f32 = sphere.x - sphere.w;
+		let oy: f32 = sphere.y - sphere.w;
+		let oz: f32 = sphere.z - sphere.w;
+		c3 = c3 + c0 * ox + c1 * oy + c2 * oz;
+		c0 = c0 * step;
+		c1 = c1 * step;
+		c2 = c2 * step;
+	}
+	return mat4f(c0, c1, c2, c3);
+}
+
 // Returns whether an instance whose `Mesh::level` word is `mesh_level` draws a meshlet whose `Meshlet::counts` word is
 // `meshlet_counts` from the meshlet vertex buffer. A deformed instance never does: its vertices are its own, which
 // skinning or displacement wrote this frame.

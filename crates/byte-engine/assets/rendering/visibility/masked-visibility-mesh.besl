@@ -28,8 +28,9 @@ cached_meshlet_index: workgroup<u32, 8>;
 cached_primitive_offset: workgroup<u32, 8>;
 cached_triangle_offset: workgroup<u32, 8>;
 cached_meshlet_counts: workgroup<u32, 8>;
-cached_sphere: workgroup<vec4f, 8>;
-cached_model: workgroup<mat4x3f, 8>;
+// Precomposed `view_projection * model` (with bounding-sphere dequantization folded in for local meshlet vertices)
+// replacing `cached_model` + `cached_sphere` at zero net TGSM cost.
+cached_mvp: workgroup<mat4f, 8>;
 // Precomputed vertex NDC coordinates and 7-bit clip outcodes (1,152 B vs 2,048 B for vec4f clip) so triangle threads
 // cull without repeating 1/w divisions or frustum plane compares per triangle.
 cached_ndc: workgroup<vec2f, 128>;
@@ -85,6 +86,8 @@ main: fn(scene: Scene) -> void {
 		}
 		let meshlet_index: u32 = level.first_meshlet + lane_meshlet(work, item, lane);
 		let meshlet: Meshlet = scene.meshlets[meshlet_index];
+		let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
+		let is_local: bool = draws_local_vertices(mesh.level, meshlet.counts);
 		cached_entry[thread] = entry;
 		cached_instance[thread] = instance_index;
 		cached_mesh_level[thread] = mesh.level;
@@ -94,8 +97,7 @@ main: fn(scene: Scene) -> void {
 		cached_primitive_offset[thread] = meshlet.primitive_offset;
 		cached_triangle_offset[thread] = meshlet.triangle_offset;
 		cached_meshlet_counts[thread] = meshlet.counts;
-		cached_sphere[thread] = level.bounding_sphere;
-		cached_model[thread] = mesh.model;
+		cached_mvp[thread] = entry_mvp(view_projection, mesh.model, level.bounding_sphere, is_local);
 	}
 	workgroup_barrier();
 
@@ -139,23 +141,21 @@ main: fn(scene: Scene) -> void {
 	let uv: vec2f16 = vec2f16(0.0, 0.0);
 	let clip_position: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
 	if (thread < vertex_count) {
-		let view: View = scene.views.views[push_constant.view_base + entry_view_offset(cached_entry[vertex_slot])];
 		// A meshlet's vertices lie in a row in the meshlet vertex buffer when it keeps them there. Otherwise, and for a
 		// posed instance, each is looked up through its index.
 		let meshlet_vertex: u32 = cached_primitive_offset[vertex_slot] + thread - vertex_start;
-		let object_position: vec3f = vec3f(0.0, 0.0, 0.0);
+		let vertex_position: vec3f = vec3f(0.0, 0.0, 0.0);
 		if (draws_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot])) {
 			let local: MeshletVertex = scene.meshlet_vertices[meshlet_vertex];
-			object_position = meshlet_vertex_position_in_sphere(local, cached_sphere[vertex_slot]);
+			vertex_position = meshlet_vertex_raw_position(local);
 			uv = local.uv;
 		} else {
 			// A posed instance's record points at its own range, which skinning wrote this frame.
 			let vertex_index: u32 = cached_vertex_base[vertex_slot] + u32(scene.vertex_indices[meshlet_vertex]);
-			object_position = scene.vertex_positions[vertex_index];
+			vertex_position = scene.vertex_positions[vertex_index];
 			uv = scene.vertex_uvs[vertex_index];
 		}
-		let world_position: vec3f = cached_model[vertex_slot] * vec4f(object_position.x, object_position.y, object_position.z, 1.0);
-		clip_position = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
+		clip_position = cached_mvp[vertex_slot] * vec4f(vertex_position.x, vertex_position.y, vertex_position.z, 1.0);
 		cached_outcode[thread] = vertex_clip_outcode(clip_position);
 		let inv_w: f32 = 1.0 / max(clip_position.w, 0.000001);
 		cached_ndc[thread] = vec2f(clip_position.x * inv_w, clip_position.y * inv_w);

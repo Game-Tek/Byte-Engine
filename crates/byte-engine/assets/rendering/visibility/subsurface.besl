@@ -59,6 +59,10 @@ main: fn (input: StageInput, subsurface: Subsurface) -> void {
 	if (pixel.x >= extent.x || pixel.y >= extent.y) {
 		return;
 	}
+	let device_depth: f32 = fetch(subsurface.depth, pixel).x;
+	if (device_depth == 0.0) {
+		return;
+	}
 	let albedo_root: vec4f = fetch(subsurface.albedo_root, pixel);
 	if (albedo_root.w < 0.5) {
 		return;
@@ -68,7 +72,7 @@ main: fn (input: StageInput, subsurface: Subsurface) -> void {
 	let scale_texel: vec4f = fetch(subsurface.profile_scale, pixel);
 	let scale: vec3f = vec3f(scale_texel.x, scale_texel.y, scale_texel.z);
 	let widest: f32 = max(max(scale.x, scale.y), scale.z);
-	let center_depth: f32 = linear_depth(subsurface, fetch(subsurface.depth, pixel).x);
+	let center_depth: f32 = linear_depth(subsurface, device_depth);
 	// Pixels per meter at the pixel's depth, which turns the disk's radii into screen offsets.
 	let pixels_per_meter: f32 = subsurface.view.projection_pixels_y / max(center_depth, 0.0001);
 

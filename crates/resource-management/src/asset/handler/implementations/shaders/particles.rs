@@ -7,13 +7,15 @@ use utils::Extent;
 
 use super::super::{
 	ResourceId,
-	shaders::besl::parse_besl_source,
 	handler::{AssetHandler, BakeContext, LoadErrors},
+	shaders::besl::parse_besl_source,
 };
 use crate::{
 	resources::{
 		shading::particle_system::ParticleSystem,
-		shading::pipeline::{Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange},
+		shading::pipeline::{
+			Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange,
+		},
 	},
 	shader::ShaderGenerationSettings,
 };
@@ -129,6 +131,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 					cull_mode: CullMode::None,
 					fill_mode: FillMode::Solid,
 					depth_write: false,
+					depth_compare: Default::default(),
 				},
 			),
 		] {

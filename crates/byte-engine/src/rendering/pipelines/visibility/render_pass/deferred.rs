@@ -43,6 +43,7 @@ pub(crate) fn create_gbuffer_targets(
 #[derive(Clone, Copy)]
 pub(super) struct DeferredEvaluation {
 	gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
+	depth: ghi::BaseImageHandle,
 	gbuffer_descriptor_set: ghi::DescriptorSetHandle,
 }
 
@@ -64,16 +65,14 @@ impl DeferredEvaluation {
 		});
 		Self {
 			gbuffer,
+			depth: depth.into(),
 			gbuffer_descriptor_set,
 		}
 	}
 
-	/// Records the deferred render pass over `extent`: each of `surfaces`, a surface shader's pipeline, draws one
-	/// triangle over the sink with the material evaluation `descriptor_sets`, then an attachment read lets the lighting
-	/// `lighting_pipeline` draw one more with the G-buffer set too.
-	///
-	/// `push_constant` is what every draw pushes. The G-buffer starts discarded: the lighting shader finds the pixels no
-	/// surface shader writes by their depth, which is zero there.
+	/// Records the deferred render pass over `extent`: attaches the scene's reverse-Z depth buffer read-only so
+	/// hardware Early-Z (`depth_compare = NotEqual` against `z = 0.0`) rejects all sky pixels across every surface
+	/// draw and the lighting draw.
 	pub(super) fn record(
 		&self,
 		c: &mut ghi::implementation::CommandBufferRecording,
@@ -88,15 +87,23 @@ impl DeferredEvaluation {
 			RasterizationRenderPassMode as _,
 		};
 
-		let attachments: [ghi::AttachmentInformation; GBUFFER_ATTACHMENTS] = std::array::from_fn(|index| {
-			ghi::AttachmentInformation::new(
+		let mut attachments = [ghi::AttachmentInformation::new(
+			self.depth,
+			ghi::Layouts::RenderTarget,
+			ghi::LoadOp::Load,
+			ghi::StoreOp::Discard,
+		)
+		.format(ghi::Formats::Depth32)
+		.read_only(); GBUFFER_ATTACHMENTS + 1];
+		for index in 0..GBUFFER_ATTACHMENTS {
+			attachments[index] = ghi::AttachmentInformation::new(
 				self.gbuffer[index],
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Discard,
 				ghi::StoreOp::Discard,
 			)
-			.format(GBUFFER[index].2)
-		});
+			.format(GBUFFER[index].2);
+		}
 		let render_pass = c.start_render_pass(extent, &attachments);
 		for pipeline in surfaces {
 			let bound = render_pass.bind_raster_pipeline(pipeline);

@@ -202,40 +202,9 @@ sample_virtual_shadow: fn (
 	return lit;
 }
 
-// Per tile pixel: 1/z of the view depth, or zero without a surface; and every sun's trace, one per channel.
-shared_inverse_depth: workgroup<f32, 100>;
-shared_trace: workgroup<vec4f, 100>;
 // Per cascade of every sun, its texels per meter and its stored depth per meter, which depend only on the cascade's fit.
 shared_cascade_texels_per_meter: workgroup<f32, 16>;
 shared_cascade_depth_per_meter: workgroup<f32, 16>;
-
-CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH: const u32 = 8;
-CONTACT_SHADOW_FILTER_WORKGROUP_SIZE: const u32 = 64;
-// The workgroup's 8x8 pixels and the pixel around them that their 3x3 neighborhoods reach.
-CONTACT_SHADOW_FILTER_TILE_WIDTH: const u32 = 10;
-CONTACT_SHADOW_FILTER_TILE_SIZE: const u32 = 100;
-// A neighbor counts fully when its depth lies on the pixel's surface plane, and less the further it lies from it, down
-// to nothing at this distance relative to the pixel's depth.
-CONTACT_SHADOW_FILTER_PLANE_TOLERANCE: const f32 = 0.02;
-
-// Returns the image pixel under one tile pixel. The tile starts one pixel before the workgroup's first pixel, and a tile
-// pixel past the image repeats the image's edge.
-contact_tile_pixel: fn (workgroup_origin: vec2u, extent: vec2u, tile_index: u32) -> vec2u {
-	return vec2u(
-		min(max(workgroup_origin.x + tile_index % CONTACT_SHADOW_FILTER_TILE_WIDTH, 1) - 1, extent.x - 1),
-		min(max(workgroup_origin.y + tile_index / CONTACT_SHADOW_FILTER_TILE_WIDTH, 1) - 1, extent.y - 1)
-	);
-}
-
-// Loads one tile pixel's 1/z into workgroup memory, or zero without a surface.
-load_tile_inverse_depth: fn (sun_visibility: SunVisibility, workgroup_origin: vec2u, extent: vec2u, tile_index: u32) -> void {
-	let device_depth: f32 = fetch(sun_visibility.visibility_depth, contact_tile_pixel(workgroup_origin, extent, tile_index)).x;
-	shared_inverse_depth[tile_index] = 0.0;
-	if (device_depth != 0.0) {
-		shared_inverse_depth[tile_index] = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset)
-			/ sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
-	}
-}
 
 // Resolves one sun's shadow map at the pixel's receiver, from its four cascades after the camera's view. `edge0` and
 // `edge1` are the receiver's world-space triangle edges, and `normal` and `view_normal` its unit triangle normal, in
@@ -295,26 +264,8 @@ resolve_sun_shadow: fn (
 
 main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampling: VirtualShadowSampling, shadows: DirectionalShadows) -> void {
 	let pixel: vec2u = input.thread_id;
-	let extent: vec2u = image_size(sun_visibility.sun_visibility_output);
 	let sun_count: u32 = sun_visibility.sun_visibility_parameters.sun_count;
-	let local: vec2u = vec2u(
-		input.thread_idx % CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH,
-		input.thread_idx / CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH
-	);
-	// The 64 lanes load the 100 tile pixels in two rounds when contact shadows are enabled; the bake removes this
-	// block, and with it the trace binding and shared depth tile, when the project leaves contact shadows out.
-	let center_index: u32 = (local.y + 1) * CONTACT_SHADOW_FILTER_TILE_WIDTH + local.x + 1;
-	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
-		let workgroup_origin: vec2u = pixel - local;
-		let second_tile_index: u32 = input.thread_idx + CONTACT_SHADOW_FILTER_WORKGROUP_SIZE;
-		load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, input.thread_idx);
-		shared_trace[input.thread_idx] = fetch(sun_visibility.contact_shadow_trace, contact_tile_pixel(workgroup_origin, extent, input.thread_idx));
-		if (second_tile_index < CONTACT_SHADOW_FILTER_TILE_SIZE) {
-			load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, second_tile_index);
-			shared_trace[second_tile_index] = fetch(sun_visibility.contact_shadow_trace, contact_tile_pixel(workgroup_origin, extent, second_tile_index));
-		}
-	}
-	// One lane per cascade of every sun computes its scales while the tile loads; views 1 onward hold the cascades.
+	// One lane per cascade of every sun computes its scales once per workgroup; views 1 onward hold the cascades.
 	if (input.thread_idx < sun_count * 4) {
 		let cascade_view_projection: mat4f = scene.views.views[input.thread_idx + 1].view_projection;
 		shared_cascade_texels_per_meter[input.thread_idx] = directional_shadow_texels_per_meter(
@@ -325,21 +276,13 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	workgroup_barrier();
 
 	guard_image_bounds(sun_visibility.sun_visibility_output, pixel);
-	// Reuse the workgroup tile's 1/z when contact shadows loaded it, avoiding a redundant full-resolution depth fetch.
-	let center_inverse_z: f32 = 0.0;
-	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
-		center_inverse_z = shared_inverse_depth[center_index];
-	} else {
-		let device_depth: f32 = fetch(sun_visibility.visibility_depth, pixel).x;
-		if (device_depth != 0.0) {
-			center_inverse_z = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset)
-				/ sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
-		}
-	}
-	if (center_inverse_z == 0.0) {
+	let device_depth: f32 = fetch(sun_visibility.visibility_depth, pixel).x;
+	if (device_depth == 0.0) {
 		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
 		return;
 	}
+	let center_inverse_z: f32 = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset)
+		/ sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
 	// The receiver the shadow map sees: the pixel's view-space position from its depth, on the plane of the triangle the
 	// visibility buffer holds for the pixel. The plane comes from the triangle itself, not from neighboring depths,
 	// so it does not jump where the pixel's neighbors lie on other triangles, at creases and silhouettes. The shadow
@@ -383,47 +326,5 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 			suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal, dither);
 		}
 	}
-	// A pixel every shadow map fully shadows needs no contact shadow.
-	if (max(max(suns.x, suns.y), max(suns.z, suns.w)) <= 0.0) {
-		write(sun_visibility.sun_visibility_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
-	}
-	// Without contact shadows, the shadow map alone shadows the pixel.
-	let result: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
-	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
-		// 1/z is linear across the screen on a plane. On the plane n . p = d through the pixel's triangle, with
-		// p = z (r.x x + a.x, r.y y + a.y, 1) for pixel_to_ray (r, a), 1/z changes by n.x r.x / d per pixel along x and by
-		// n.y r.y / d along y, which predicts each neighbor's depth on the pixel's own surface.
-		let plane_distance: f32 = dot(view_normal, view_position);
-		let surface_gradient: vec2f = vec2f(0.0, 0.0);
-		if (abs(plane_distance) > 0.000001 * view_position.z) {
-			let pixel_to_ray: vec4f = sun_visibility.sun_visibility_parameters.pixel_to_ray;
-			surface_gradient = vec2f(view_normal.x * pixel_to_ray.x, view_normal.y * pixel_to_ray.y) / plane_distance;
-		}
-		// The mean of the trace over the 3x3 pixels around the pixel that lie on its surface. Each 3x3 block of the
-		// trace's noise covers its range evenly, so the mean turns the dithered march into a smooth ramp, and a pixel on
-		// another surface, such as a foot in front of the floor, does not count, so shadows keep to their surface.
-		let lit: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let total_weight: f32 = 0.0;
-		for (let tap_row: u32 = 0; tap_row < 3; tap_row = tap_row + 1) {
-			for (let tap_column: u32 = 0; tap_column < 3; tap_column = tap_column + 1) {
-				let tap_index: u32 = center_index + tap_row * CONTACT_SHADOW_FILTER_TILE_WIDTH + tap_column - CONTACT_SHADOW_FILTER_TILE_WIDTH - 1;
-				let tap_inverse_z: f32 = shared_inverse_depth[tap_index];
-				if (tap_inverse_z != 0.0) {
-					let offset: vec2f = vec2f(f32(tap_column), f32(tap_row)) - vec2f(1.0, 1.0);
-					let predicted_inverse_z: f32 = center_inverse_z + dot(surface_gradient, offset);
-					let plane_error: f32 = abs(tap_inverse_z - predicted_inverse_z) / center_inverse_z;
-					let weight: f32 = clamp(1.0 - plane_error / CONTACT_SHADOW_FILTER_PLANE_TOLERANCE, 0.0, 1.0);
-					lit = lit + shared_trace[tap_index] * weight;
-					total_weight = total_weight + weight;
-				}
-			}
-		}
-		// Without a neighbor on the pixel's plane, such as on a surface thinner than a pixel, the shadow map alone
-		// shadows it.
-		if (total_weight > 0.00001) {
-			result = lit / total_weight;
-		}
-	}
-	write(sun_visibility.sun_visibility_output, pixel, suns * result);
+	write(sun_visibility.sun_visibility_output, pixel, suns);
 }

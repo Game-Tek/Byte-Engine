@@ -168,11 +168,13 @@ pub(crate) fn view_space_direction_to_light(view: math::Matrix, light_direction:
 /// evaluation, which multiplies the sun's light by [`SUN_VISIBILITY_TARGET`]. Create its targets with
 /// [`create_sun_visibility_targets`].
 pub(in super::super) struct SunVisibilityPass {
-	/// The trace's set, which holds the depth it marches.
+	/// The contact-shadow trace set: reads `targets.trace` (shadow-map visibility) and `depth`, writes `targets.visibility`.
 	trace_descriptor_sets: [ghi::DescriptorSetHandle; 1],
-	/// The scene set, whose views hold the camera and the sun's cascades or levels, the resolve's own set, the virtual
-	/// shadow map's sampling set, and the cascades' set.
-	resolve_descriptor_sets: [ghi::DescriptorSetHandle; 4],
+	/// Resolve sets when contact shadows are off: writes directly to `targets.visibility`.
+	resolve_to_visibility_sets: [ghi::DescriptorSetHandle; 4],
+	/// Resolve sets when contact shadows are on: writes shadow-map visibility to `targets.trace` so `contact-shadows` can
+	/// skip umbra pixels before marching.
+	resolve_to_trace_sets: [ghi::DescriptorSetHandle; 4],
 	/// The cascades' set, which material evaluation also takes, to filter the sun's shadow at blended surfaces.
 	pub(in super::super) directional_shadows_descriptor_set: ghi::DescriptorSetHandle,
 	virtual_shadows: bool,
@@ -234,22 +236,25 @@ impl SunVisibilityPass {
 			|set| {
 				[
 					set.buffer("contact_shadow_parameters", parameters),
-					set.image("contact_shadow_output", targets.trace),
+					set.image("contact_shadow_output", targets.visibility),
 					set.sampled("contact_shadow_depth", depth, point_sampler),
+					set.sampled("sun_visibility_input", targets.trace, point_sampler),
 				]
 			},
 		);
-		let resolve_descriptor_set =
+		let mut build_resolve_set = |output| {
 			set_layouts::create_set(context, set_layouts::SUN_VISIBILITY, "Sun Visibility Descriptor Set", |set| {
 				[
 					set.sampled("visibility_depth", depth, point_sampler),
 					set.image("primitive_index", primitive_index),
 					set.image("instance_index", instance_index),
-					set.image("sun_visibility_output", targets.visibility),
-					set.sampled("contact_shadow_trace", targets.trace, point_sampler),
+					set.image("sun_visibility_output", output),
 					set.buffer("sun_visibility_parameters", parameters),
 				]
-			});
+			})
+		};
+		let resolve_to_visibility_set = build_resolve_set(targets.visibility);
+		let resolve_to_trace_set = build_resolve_set(targets.trace);
 		let directional_shadows_descriptor_set = set_layouts::create_set(
 			context,
 			set_layouts::DIRECTIONAL_SHADOWS,
@@ -281,9 +286,15 @@ impl SunVisibilityPass {
 
 		Self {
 			trace_descriptor_sets: [trace_descriptor_set],
-			resolve_descriptor_sets: [
+			resolve_to_visibility_sets: [
 				base_descriptor_set,
-				resolve_descriptor_set,
+				resolve_to_visibility_set,
+				virtual_shadow_maps.sampling_descriptor_set,
+				directional_shadows_descriptor_set,
+			],
+			resolve_to_trace_sets: [
+				base_descriptor_set,
+				resolve_to_trace_set,
 				virtual_shadow_maps.sampling_descriptor_set,
 				directional_shadows_descriptor_set,
 			],
@@ -341,6 +352,17 @@ impl SunVisibilityPass {
 			return None;
 		}
 		Some(SunVisibilityStages {
+			resolve: ComputeStage {
+				label: "Sun Visibility Resolve",
+				pipeline: resolve,
+				descriptor_sets: if trace.is_some() {
+					self.resolve_to_trace_sets
+				} else {
+					self.resolve_to_visibility_sets
+				},
+				extent,
+				workgroup: Extent::new(8, 8, 1),
+			},
 			trace: trace.map(|pipeline| ComputeStage {
 				label: "Contact Shadow Trace",
 				pipeline,
@@ -348,13 +370,6 @@ impl SunVisibilityPass {
 				extent,
 				workgroup: Extent::new(8, 8, 1),
 			}),
-			resolve: ComputeStage {
-				label: "Sun Visibility Resolve",
-				pipeline: resolve,
-				descriptor_sets: self.resolve_descriptor_sets,
-				extent,
-				workgroup: Extent::new(8, 8, 1),
-			},
 		})
 	}
 }

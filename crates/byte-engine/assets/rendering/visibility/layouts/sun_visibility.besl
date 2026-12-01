@@ -1,7 +1,6 @@
-// The descriptor set of the sun visibility resolve: the depths and contact-shadow trace it reads, the visibility buffer
-// that names each pixel's triangle, its settings, and the image it
-// writes. The sun's cascades come from `directional_shadows.besl`. The views that hold the camera and the cascades, and the geometry the triangles index, come from
-// `scene.besl`.
+// The descriptor set of the sun visibility resolve: the depth it reads, the visibility buffer that names each pixel's
+// triangle, its settings, and the image it writes. The sun's cascades come from `directional_shadows.besl`. The views
+// that hold the camera and the cascades, and the geometry the triangles index, come from `scene.besl`.
 
 use ::byte_engine::rendering::visibility::layouts::directional_shadows::*;
 
@@ -9,10 +8,9 @@ SunVisibility: layer {
 	visibility_depth: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 	// One channel per sun slot the bake shadows, so its format follows the sun count.
 	sun_visibility_output: descriptor<{ type: StorageImage, binding: 1, access: write }>;
-	contact_shadow_trace: descriptor<{ type: Texture2D, binding: 2, access: read }>;
-	sun_visibility_parameters: descriptor<{ type: SunVisibilityParameters, binding: 3, access: read }>;
+	sun_visibility_parameters: descriptor<{ type: SunVisibilityParameters, binding: 2, access: read }>;
 	// The visibility buffer, as `visibility-buffer.besl` declares it: each pixel's meshlet and meshlet triangle, and its
 	// instance. The resolve takes the receiver's plane and normal from that triangle.
-	primitive_index: descriptor<{ type: StorageImage<r32ui>, binding: 4, access: read }>;
-	instance_index: descriptor<{ type: StorageImage<r32ui>, binding: 5, access: read }>;
+	primitive_index: descriptor<{ type: StorageImage<r32ui>, binding: 3, access: read }>;
+	instance_index: descriptor<{ type: StorageImage<r32ui>, binding: 4, access: read }>;
 }

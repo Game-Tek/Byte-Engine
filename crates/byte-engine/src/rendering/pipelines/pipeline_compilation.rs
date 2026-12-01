@@ -433,6 +433,7 @@ impl PipelineManagerServer {
 				cull_mode,
 				fill_mode,
 				depth_write,
+				depth_compare,
 				..
 			} => {
 				// Shader reads and debug bakes are independent of mutable GHI state, so
@@ -488,7 +489,20 @@ impl PipelineManagerServer {
 						FillMode::Solid => raster::FillMode::Solid,
 						FillMode::Wireframe => raster::FillMode::Wireframe,
 					})
-					.depth_write(*depth_write);
+					.depth_write(*depth_write)
+					.depth_compare(match depth_compare {
+						resource_management::resources::shading::pipeline::DepthCompare::GreaterEqual => {
+							raster::DepthCompare::GreaterEqual
+						}
+						resource_management::resources::shading::pipeline::DepthCompare::Equal => raster::DepthCompare::Equal,
+						resource_management::resources::shading::pipeline::DepthCompare::NotEqual => {
+							raster::DepthCompare::NotEqual
+						}
+						resource_management::resources::shading::pipeline::DepthCompare::Greater => {
+							raster::DepthCompare::Greater
+						}
+						resource_management::resources::shading::pipeline::DepthCompare::Always => raster::DepthCompare::Always,
+					});
 				Ok((
 					DetachedPipeline::Raster(self.factory.create_raster_pipeline(builder)),
 					SetLayout::merged(prepared.iter().flat_map(|shader| shader.sets.iter())),
@@ -633,9 +647,10 @@ impl PipelineManagerServer {
 		// on platforms without tile functions.
 		if matches!(prepared.stage, ghi::ShaderTypes::Tile) {
 			let handle = self.adopt_shader(&prepared)?;
-			let builder = ghi::resources::pipelines::tile::Builder::new(&ranges, prepared.parameter(&handle), &outputs, interface.size)
-				.threadgroup_memory(&interface.threadgroup_memory)
-				.name(&pipeline.name);
+			let builder =
+				ghi::resources::pipelines::tile::Builder::new(&ranges, prepared.parameter(&handle), &outputs, interface.size)
+					.threadgroup_memory(&interface.threadgroup_memory)
+					.name(&pipeline.name);
 			let pipeline = self.factory.create_tile_pipeline(builder);
 			return Ok((DetachedPipeline::Tile { pipeline, interface }, prepared.sets.clone()));
 		}

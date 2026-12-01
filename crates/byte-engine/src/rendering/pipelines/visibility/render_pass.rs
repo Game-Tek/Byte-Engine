@@ -1314,8 +1314,10 @@ impl VisibilityRenderPass {
 			// maps and their pyramid, which both orders above record before it.
 			// Each dispatch also times itself, without a barrier, so the overlap stays.
 			c.counter(counters.screen_space, |c| {
-				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
-					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
+				if let Some(sun_visibility) = &sun_visibility {
+					c.counter(counters.sun_visibility_resolve, |c| {
+						record_compute_stages(c, None, &[sun_visibility.resolve])
+					});
 				}
 				match ambient_occlusion.map(|stages| stages.evaluation) {
 					Some(AmbientOcclusionEvaluation::Gtao(evaluate)) => {
@@ -1339,10 +1341,9 @@ impl VisibilityRenderPass {
 				if let Some(resolve) = &probe_resolve {
 					c.counter(counters.probe_resolve, |c| record_compute_stages(c, None, &[*resolve]));
 				}
-				if let Some(sun_visibility) = &sun_visibility {
-					c.counter(counters.sun_visibility_resolve, |c| {
-						record_compute_stages(c, None, &[sun_visibility.resolve])
-					});
+				// Contact shadows run after the shadow-map resolve so umbra pixels skip the ray march completely.
+				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
+					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
 				}
 				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
 					c.counter(counters.ambient_occlusion_blur, |c| {

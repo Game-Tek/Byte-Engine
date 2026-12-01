@@ -244,10 +244,11 @@ impl MaterialEvaluationPass {
 		shown: crate::rendering::ShownDebugViews,
 		lighting_pipeline: Option<ghi::PipelineHandle>,
 	) -> impl RenderPassFunction + use<'a> {
-		let deferred = self
-			.deferred
+		let deferred = self.deferred;
+		let deferred_opaque = deferred
 			.zip(lighting_pipeline)
 			.filter(|_| phase == VisibilityPhase::Opaque);
+		let deferred_transparent = deferred.filter(|_| phase == VisibilityPhase::Transparent);
 		let descriptor_sets = [
 			self.base_descriptor_set,
 			self.visibility_descriptor_set,
@@ -281,7 +282,7 @@ impl MaterialEvaluationPass {
 				label.write_str(phase.label())?;
 				label.write_str(" Material Evaluation")
 			});
-			if let Some((deferred, lighting_pipeline)) = deferred {
+			if let Some((deferred, lighting_pipeline)) = deferred_opaque {
 				let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
 				// The uber shaders read no evaluation index.
 				let push_constant = MaterialEvaluationPushConstant::new(
@@ -296,6 +297,25 @@ impl MaterialEvaluationPass {
 					extent,
 					active.map(|evaluation| evaluation.pipeline),
 					lighting_pipeline,
+					descriptor_sets,
+					push_constant,
+				);
+				c.end_region();
+				return;
+			}
+			if let Some(deferred) = deferred_transparent {
+				let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
+				let push_constant = MaterialEvaluationPushConstant::new(
+					0,
+					[ambient_occlusion, ssgi, indirect_diffuse],
+					camera_view as u32,
+					shown.first_slot,
+					shown.views,
+				);
+				deferred.record_transparent(
+					c,
+					extent,
+					active.map(|evaluation| evaluation.pipeline),
 					descriptor_sets,
 					push_constant,
 				);

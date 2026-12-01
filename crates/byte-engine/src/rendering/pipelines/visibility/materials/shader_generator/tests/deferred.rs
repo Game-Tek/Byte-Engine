@@ -195,3 +195,29 @@ pub(super) fn gbuffer_position_derivative_lands_on_the_neighbor_ray_and_the_plan
 		"The derivative leaves the plane by {plane_error} over a length of {length}. The most likely cause is a crossing computed against another plane than the triangle's."
 	);
 }
+
+/// Verifies none of a deferred bake's shaders (opaque surface, transparent fragment, or lighting) reference `lit_map`
+/// as a storage image, so `Lit` can omit `Uses::Storage` and keep hardware lossless compression on Apple Silicon.
+#[test]
+pub(super) fn deferred_programs_never_touch_lit_map_storage_image() {
+	let builtins = besl::Builtins::new();
+	let settings = ShaderGenerationSettings::fragment();
+	let assert_no_lit_map = |label: &str, program: Node<'_>| {
+		let mut lexed = besl::lex(&builtins, program).unwrap_or_else(|error| panic!("{label} should link: {error:?}"));
+		let lowered = resource_management::shader::besl::backends::platform::Generator::new()
+			.lower(&settings, &mut lexed)
+			.unwrap_or_else(|error| panic!("{label} should lower: {error}"));
+		assert!(
+			!lowered.source.contains("->lit_map") && !lowered.source.contains(".lit_map"),
+			"{label} accessed `lit_map` in lowered shader source. The most likely cause is a deferred shader still writing `Lit` via storage image instead of its fragment color attachment."
+		);
+	};
+	with_assembled_programs(deferred_features(), |variant, program| {
+		assert_no_lit_map(&format!("deferred {variant:?}"), program);
+	});
+	let modules = embedded_modules();
+	let lighting = material_generator_with(deferred_features())
+		.lighting_program(&modules)
+		.expect("the lighting program should generate");
+	assert_no_lit_map("deferred lighting", lighting);
+}

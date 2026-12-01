@@ -126,6 +126,8 @@ pub enum BlendMode {
 	Alpha,
 	/// Source-over blending for color the shader already multiplied by its alpha.
 	Premultiplied,
+	/// Additive blending (`src + dst`) for both color and alpha.
+	Additive,
 }
 
 #[derive(

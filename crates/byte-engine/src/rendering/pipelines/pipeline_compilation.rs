@@ -1045,6 +1045,7 @@ fn attachment(
 		BlendMode::None => ghi::resources::pipelines::raster::BlendMode::None,
 		BlendMode::Alpha => ghi::resources::pipelines::raster::BlendMode::Alpha,
 		BlendMode::Premultiplied => ghi::resources::pipelines::raster::BlendMode::Premultiplied,
+		BlendMode::Additive => ghi::resources::pipelines::raster::BlendMode::Additive,
 	});
 	if let Some(layer) = value.layer {
 		descriptor = descriptor.layer(layer);

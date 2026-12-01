@@ -488,12 +488,16 @@ impl PipelineManager for VisibilityPipelineManager {
 
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
 		// Lit and depth keep a copy per frame in flight: reflection rays read the light and depth the previous frame left.
+		// In deferred mode, opaque lighting, subsurface, and transparents all write `Lit` as a render-target attachment,
+		// so omitting `Uses::Storage` avoids `MTLTextureUsage::ShaderWrite` and preserves Apple Silicon hardware lossless
+		// compression across every pass that reads or writes `Lit`.
+		let lit_uses = if self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
+			ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferDestination
+		} else {
+			ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage | ghi::Uses::TransferDestination
+		};
 		let lit = render_pass_builder.create_history_target(
-			ghi::resources::image::Builder::new(
-				crate::rendering::SCENE_COLOR_FORMAT,
-				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage | ghi::Uses::TransferDestination,
-			)
-			.name("Lit"),
+			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, lit_uses).name("Lit"),
 			1,
 		);
 		let depth = render_pass_builder.create_history_target(

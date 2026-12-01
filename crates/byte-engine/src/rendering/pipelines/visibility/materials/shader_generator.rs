@@ -243,9 +243,11 @@ impl VisibilityShaderGenerator {
 		modules: &'a ProgramModules,
 	) -> Result<Node<'a>, String> {
 		let transparent = variant.transparent;
-		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer; the lighting shader
-		// lights it, see [`Self::lighting_program`].
-		let surface_shader = !transparent && self.features.material_evaluation == MaterialEvaluationMode::Deferred;
+		let deferred = self.features.material_evaluation == MaterialEvaluationMode::Deferred;
+		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer; its transparent
+		// shaders are fragment shaders that premultiplied-blend directly into `Lit` so `Lit` needs no storage writes.
+		let surface_shader = !transparent && deferred;
+		let transparent_fragment = transparent && deferred;
 		let bodies = arms
 			.iter()
 			.map(|arm| {
@@ -282,11 +284,13 @@ impl VisibilityShaderGenerator {
 		}
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
+		} else if transparent_fragment {
+			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TRANSPARENT_FRAGMENT_SOURCE));
 		} else {
 			statements.extend(material_evaluation_tile_statements(transparent));
 		}
 		if transparent {
-			// The instance target still holds the opaque layer where no blend surface was drawn. Those pixels return before
+			// The instance target still holds the opaque layer where no blend surface was drawn. Those pixels skip
 			// reconstructing a surface the transparent phase does not shade.
 			let mut membership = Vec::new();
 			if !arms.is_empty() {
@@ -297,7 +301,11 @@ impl VisibilityShaderGenerator {
 			}
 			membership.push(MatchArm {
 				patterns: vec![MatchPattern::Wildcard],
-				statements: vec![Node::return_void()],
+				statements: if transparent_fragment {
+					parse_besl_statements(DISCARD_SOURCE)
+				} else {
+					vec![Node::return_void()]
+				},
 			});
 			statements.push(Node::r#match(Node::member_expression("material_arm"), membership));
 		}
@@ -323,7 +331,7 @@ impl VisibilityShaderGenerator {
 		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
 		material_arms.push(MatchArm {
 			patterns: vec![MatchPattern::Wildcard],
-			statements: if surface_shader {
+			statements: if surface_shader || transparent_fragment {
 				parse_besl_statements(DISCARD_SOURCE)
 			} else {
 				vec![Node::return_void()]
@@ -334,7 +342,7 @@ impl VisibilityShaderGenerator {
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_SOURCE));
 		} else {
-			statements.extend(material_lighting_statements(self.features));
+			statements.extend(material_lighting_statements(self.features, transparent_fragment));
 		}
 		// The arms and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
 		// of a left-out feature goes from the whole program.
@@ -350,6 +358,8 @@ impl VisibilityShaderGenerator {
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 		if surface_shader {
 			root.add(deferred_gbuffer_outputs());
+		} else if transparent_fragment {
+			root.add(vec![lit_fragment_output(0)]);
 		}
 
 		Ok(root)
@@ -369,12 +379,15 @@ impl VisibilityShaderGenerator {
 			Node::literal_expression("false"),
 		)];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
-		statements.extend(material_lighting_statements(self.features));
+		statements.extend(material_lighting_statements(self.features, true));
 		self.features.remove_left_out_code(&mut statements);
 
 		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
 		let mut root = layered_program(main, &LIGHTING_LAYERS, &LIGHTING_MODULES, modules.get(&LIGHTING_MODULES))?;
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
+		root.add(vec![lit_fragment_output(
+			super::super::render_pass::GBUFFER_ATTACHMENTS as u8,
+		)]);
 		Ok(root)
 	}
 
@@ -825,8 +838,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					if variant.transparent { "transparent" } else { "opaque" },
 					if variant.translucent { "_translucent" } else { "" }
 				);
-				// A deferred bake draws its opaque shaders over the sink as fragments.
-				let settings = if !variant.transparent && self.features.material_evaluation == MaterialEvaluationMode::Deferred {
+				// A deferred bake draws both its opaque surface shaders and its transparent shaders as fragments.
+				let settings = if self.features.material_evaluation == MaterialEvaluationMode::Deferred {
 					ShaderGenerationSettings::fragment()
 				} else {
 					ShaderGenerationSettings::compute(UBER_WORKGROUP)

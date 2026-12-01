@@ -127,6 +127,21 @@ material_evaluation_fragment: fn (input: StageInput) -> void {
 }
 "#;
 
+/// Starts a deferred transparent uber shader's fragment: its pixel and the arm key of the material covering it.
+/// Pixels with no surface discard immediately; the arm membership match discards opaque pixels afterward.
+pub(crate) const MATERIAL_EVALUATION_TRANSPARENT_FRAGMENT_SOURCE: &str = r#"
+material_evaluation_transparent_fragment: fn (input: StageInput) -> void {
+	let pixel_coordinates: vec2u = input.pixel;
+	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
+	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
+	if (instance_index == 4294967295) {
+		discard;
+	}
+	let mesh: Mesh = scene.meshes[instance_index];
+	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
+}
+"#;
+
 /// Ends a pixel the runtime gave no arm of the surface shader. No pixel reaches it, see the uber coverage rule, but a
 /// fragment that returned would write undefined attachments, so it discards.
 pub(crate) const DISCARD_SOURCE: &str = r#"
@@ -182,7 +197,7 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
 	if (depth == 0.0) {
 		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		write(material_evaluation.lit_map, pixel_coordinates, zero);
+		lit_output = zero;
 		write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
 		write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
 		return;

@@ -1433,10 +1433,15 @@ impl VisibilityLoader {
 			))
 		})?;
 		let assembled = reference.resource();
-		// A deferred bake's opaque shaders are surface shaders, which draw the G-buffer in the deferred render pass.
-		let pipeline = if self.material_evaluation == MaterialEvaluationMode::Deferred && !variant.transparent {
-			self.pipeline_manager
-				.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader)
+		// A deferred bake draws both its opaque surface shaders and its transparent shaders as fragments so `Lit` stays
+		// a pure render target without storage-image writes.
+		let pipeline = if self.material_evaluation == MaterialEvaluationMode::Deferred {
+			let base = if variant.transparent {
+				super::render_pass::DEFERRED_TRANSPARENT_PIPELINE
+			} else {
+				super::render_pass::DEFERRED_SURFACE_PIPELINE
+			};
+			self.pipeline_manager.request_pipeline_with_fragment(base, &assembled.shader)
 		} else {
 			// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
 			self.pipeline_manager

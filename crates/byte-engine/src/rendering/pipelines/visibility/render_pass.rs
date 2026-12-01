@@ -202,7 +202,8 @@ use lighting::sun_visibility::SunVisibilityPass;
 use self::backdrop::BackdropPass;
 pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
 pub(crate) use self::deferred::{
-	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
+	GBUFFER_ATTACHMENTS, LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
+	TRANSPARENT_PIPELINE as DEFERRED_TRANSPARENT_PIPELINE, create_gbuffer_targets,
 };
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
@@ -768,7 +769,6 @@ impl VisibilityRenderPass {
 			.chain(shadow_maps.local_map_writes(evaluation, depth_sampler))
 			.collect::<Vec<_>>();
 		writes.extend([
-			evaluation.image("lit_map", targets.lit),
 			evaluation.buffer("lighting_data", lighting_data),
 			evaluation.sampled("ao", targets.ambient_occlusion.ambient_occlusion, linear_sampler),
 			evaluation.sampled(
@@ -786,6 +786,12 @@ impl VisibilityRenderPass {
 			visibility.image("instance_index", targets.instance_index),
 			evaluation.image("reactive_map", targets.velocity.reactive),
 		]);
+		// In deferred mode, lighting, subsurface, and transparents all write `Lit` as a render-target attachment, so
+		// `Lit` is created without `Uses::Storage` (keeping Apple Silicon hardware lossless compression) and `lit_map`
+		// is left unbound.
+		if targets.gbuffer.is_none() {
+			writes.push(evaluation.image("lit_map", targets.lit));
+		}
 		// Without SSGI the shaders leave out `diffuse_radiance_map`, so nothing is bound there.
 		writes.extend(
 			targets
@@ -834,7 +840,7 @@ impl VisibilityRenderPass {
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
 				deferred: targets
 					.gbuffer
-					.map(|gbuffer| deferred::DeferredEvaluation::new(context, gbuffer, targets.depth)),
+					.map(|gbuffer| deferred::DeferredEvaluation::new(context, gbuffer, targets.lit, targets.depth)),
 			},
 			material_prepasses,
 			ambient_occlusion: AmbientOcclusionPasses::new(
@@ -1380,9 +1386,7 @@ impl VisibilityRenderPass {
 			// Subsurface pixels add their spread diffuse light before the background and the backdrop copy, so blended
 			// surfaces see it behind them.
 			if let Some(stage) = &subsurface {
-				c.counter(counters.subsurface, |c| {
-					record_compute_stages(c, None, std::slice::from_ref(stage))
-				});
+				c.counter(counters.subsurface, |c| stage.record(c));
 			}
 			// The background fills pixels no opaque surface covered, so transparent surfaces composite over it.
 			if let Some(background) = background_command {

@@ -1216,6 +1216,13 @@ material_evaluation_suffix: fn () -> void {
 		+ transmission * (vec3f(1.0, 1.0, 1.0) - specular_reflectance) * material_evaluation.lighting_data.exposure;
 	// Only the irradiance debug view reads this; a bake without debug views leaves it dead.
 	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
+}
+"#;
+
+/// Writes the lit pixel from a compute material evaluation shader into `lit_map`, compositing over the existing pixel
+/// in the transparent phase.
+pub(crate) const MATERIAL_LIT_STORAGE_OUTPUT_SOURCE: &str = r#"
+material_lit_storage_output: fn () -> void {
 	let output_color: vec4f = vec4f(lit.x, lit.y, lit.z, 1.0);
 	if (transparent) {
 		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
@@ -1231,6 +1238,23 @@ material_evaluation_suffix: fn () -> void {
 	}
 	// The next frame's reflection rays read this light, highlights included, at the pixels their hits land on.
 	write(material_evaluation.lit_map, pixel_coordinates, output_color);
+}
+"#;
+
+/// Writes the lit pixel from a raster fragment shader into the `lit_output` color attachment, letting hardware
+/// premultiplied blending composite the transparent phase directly in tile memory.
+pub(crate) const MATERIAL_LIT_FRAGMENT_OUTPUT_SOURCE: &str = r#"
+material_lit_fragment_output: fn () -> void {
+	if (transparent) {
+		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
+		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
+		// more. The cap keeps a little history under opaque blends, which steadies their edges. The visibility buffer
+		// holds one blended layer, so each pixel has one blended surface to write.
+		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
+		lit_output = vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha);
+	} else {
+		lit_output = vec4f(lit.x, lit.y, lit.z, 1.0);
+	}
 }
 "#;
 

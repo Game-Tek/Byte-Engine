@@ -35,7 +35,12 @@ pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "mat
 
 /// The raster pipelines and the vertex shader of `deferred` material evaluation's render pass, named as their assets'
 /// stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
-pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-vertex"];
+pub(crate) const DEFERRED_PIPELINES: [&str; 4] = [
+	"deferred-surface",
+	"deferred-lighting",
+	"deferred-transparent",
+	"deferred-vertex",
+];
 
 /// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
 /// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
@@ -1051,6 +1056,7 @@ mod tests {
 		for asset in [
 			"deferred-surface.pipeline",
 			"deferred-lighting.pipeline",
+			"deferred-transparent.pipeline",
 			"deferred-vertex.besl",
 		] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");

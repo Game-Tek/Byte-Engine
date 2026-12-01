@@ -1,1 +1,1 @@
-{"name":"Subsurface","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/subsurface.besl"}}
+{"name":"Subsurface","kind":{"type":"raster","shaders":["byte_engine/rendering/visibility/deferred-vertex.besl","byte_engine/rendering/visibility/subsurface.besl"],"attachments":[{"format":"rg11b10_float","blend":"additive"},{"format":"depth32","writes":false}],"cull_mode":"none","depth_write":false,"depth_compare":"not_equal"}}

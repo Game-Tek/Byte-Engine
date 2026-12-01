@@ -10,11 +10,53 @@
 
 mod sample_loading;
 mod sample_pool;
+mod sample_stream;
 
 pub(crate) use sample_loading::{AudioLoadSource, AudioSampleLoader};
 use sample_pool::*;
-pub(crate) use sample_pool::{AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId};
+pub(crate) use sample_pool::{AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId, STREAM_PAGES};
 pub use sample_pool::{AudioSamplePoolConfig, DEFAULT_AUDIO_SAMPLE_POOL_BYTE_BUDGET};
+
+/// The `TestStream` struct streams a test sample through a pool of its own, so mixer tests can play a stream and
+/// decide when its loader catches up.
+#[cfg(test)]
+pub(crate) struct TestStream {
+	pool: AudioSamplePool,
+}
+
+#[cfg(test)]
+impl TestStream {
+	/// Streams mono 16-bit `samples` at 48 kHz through a read-ahead of `read_ahead` frames, and returns the playback's
+	/// lease, whose read-ahead is decoded.
+	pub(crate) fn new(samples: &[i16], read_ahead: usize, looping: bool) -> (Self, AudioSampleLease) {
+		use resource_management::{resource::ResourceReaderBacking, resources::audio::Audio, types::BitDepths};
+
+		let metadata = Audio {
+			bit_depth: BitDepths::Sixteen,
+			channel_count: 1,
+			sample_rate: 48_000,
+			sample_count: u32::try_from(samples.len()).unwrap(),
+		};
+		let payload: Box<[u8]> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+		let stream =
+			sample_stream::AudioStream::new(ResourceReaderBacking::Buffer(payload), metadata, looping, read_ahead).unwrap();
+		let mut pool = AudioSamplePool::new(AudioSamplePoolConfig::default());
+		assert!(pool.make_room(read_ahead * size_of::<f32>()));
+		let layout = AudioSampleLayout::new(metadata).unwrap();
+		let lease = pool.insert_stream(
+			AudioSampleCacheKey::new("stream.wav", 0, metadata),
+			layout,
+			read_ahead,
+			stream,
+		);
+		(Self { pool }, lease)
+	}
+
+	/// Decodes what the stream lacks after where its playback last said it is, as the loader does on a refill.
+	pub(crate) fn refill(&mut self) {
+		self.pool.refill_streams();
+	}
+}
 
 #[cfg(test)]
 mod tests {
@@ -22,7 +64,7 @@ mod tests {
 
 	use resource_management::{resources::audio::Audio, types::BitDepths};
 
-	use super::sample_loading::{AudioLoadCompletion, AudioLoadRequest, AudioLoadSource, AudioSampleLoaderClient};
+	use super::sample_loading::{AudioLoadCompletion, AudioLoadSource, AudioLoaderCommand, AudioSampleLoaderClient};
 	use super::{
 		AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleCacheKey, AudioSampleLayout, AudioSampleLease,
 		AudioSampleLeaseId, AudioSamplePool, AudioSamplePoolConfig, AudioSampleReleaseQueue, decode_into,
@@ -111,8 +153,85 @@ mod tests {
 		pool.release_returned(queue);
 	}
 
+	/// The decoded value of 16-bit `sample`.
+	fn normalized(sample: i16) -> f32 {
+		f32::from(sample) / 32_768.0
+	}
+
+	/// Returns `count` mono 16-bit frames whose value names their frame.
+	fn counting(count: i16) -> Vec<i16> {
+		(0..count).map(|frame| frame * 100).collect()
+	}
+
+	#[test]
+	fn a_stream_decodes_its_read_ahead_then_refills_up_to_one_read_ahead_past_its_playback() {
+		let (mut stream, lease) = super::TestStream::new(&counting(10), 4, false);
+
+		// The playback starts with its whole read-ahead decoded.
+		assert_eq!(lease.frames::<1>().ready(0), 4);
+		assert_eq!(
+			lease.frames::<1>().run(0, 0, 10),
+			&[0, 100, 200, 300].map(|sample| [normalized(sample)])
+		);
+
+		lease.publish_position(3);
+		stream.refill();
+		let frames = lease.frames::<1>();
+
+		assert_eq!(frames.ready(3), 4);
+		// Position 3 sits at the read-ahead's end, so the next run wraps to its start.
+		assert_eq!(frames.run(3, 3, 10), &[[normalized(300)]]);
+		assert_eq!(frames.run(4, 4, 10), &[400, 500, 600].map(|sample| [normalized(sample)]));
+
+		lease.publish_position(7);
+		stream.refill();
+		let frames = lease.frames::<1>();
+
+		// Every frame a one-shot plays is decoded, through its last one.
+		assert_eq!(frames.ready(7), u64::MAX);
+		assert_eq!(frames.run(8, 8, 10), &[800, 900].map(|sample| [normalized(sample)]));
+	}
+
+	#[test]
+	fn a_looping_stream_decodes_past_its_end_from_its_first_frame() {
+		let samples = counting(6);
+		let (mut stream, lease) = super::TestStream::new(&samples, 4, true);
+
+		for position in 0..20_u64 {
+			let frame = (position % 6) as usize;
+			assert_eq!(
+				lease.frames::<1>().ring_frame(position),
+				[normalized(samples[frame])],
+				"{position}"
+			);
+			lease.publish_position(position + 1);
+			stream.refill();
+		}
+	}
+
+	#[test]
+	fn an_ended_stream_frees_its_read_ahead_and_is_never_shared() {
+		let mut pool = pool(64);
+		let releases = AudioSampleReleaseQueue::new();
+		let metadata = metadata(BitDepths::Sixteen, 1, 8);
+		let payload = resource_management::resource::ResourceReaderBacking::Buffer(vec![0; 16].into_boxed_slice());
+		let stream = super::sample_stream::AudioStream::new(payload, metadata, true, 4).unwrap();
+		let key = AudioSampleCacheKey::new("stream.wav", 0, metadata);
+		assert!(pool.make_room(16));
+		let lease = pool.insert_stream(key.clone(), AudioSampleLayout::new(metadata).unwrap(), 4, stream);
+
+		// Another playback of the same sample streams on its own.
+		assert!(pool.lease(&key).is_none());
+		assert_eq!(pool.resident_bytes, 16);
+
+		release(&mut pool, &releases, lease);
+
+		assert_eq!(pool.resident_bytes, 0);
+		assert!(pool.make_room(64));
+	}
+
 	fn loader_client(
-		commands: kanal::Sender<AudioLoadRequest>,
+		commands: kanal::Sender<AudioLoaderCommand>,
 		completions: kanal::Receiver<AudioLoadCompletion>,
 	) -> AudioSampleLoaderClient {
 		AudioSampleLoaderClient::new(commands, completions, Arc::new(AudioSampleReleaseQueue::new()))
@@ -176,7 +295,7 @@ mod tests {
 
 		let lease = AudioSampleLease::for_test_with_channels(48_000, 2, samples.into());
 
-		assert_eq!(lease.frames::<2>(), &[[0.5, -0.5], [0.5, 0.25]]);
+		assert_eq!(lease.frames::<2>().run(0, 0, usize::MAX), &[[0.5, -0.5], [0.5, 0.25]]);
 	}
 
 	#[test]
@@ -190,8 +309,8 @@ mod tests {
 
 		assert!(!pool.make_room(4));
 		assert_eq!(pool.resident_bytes, 8);
-		assert_eq!(active.frame::<1>(1), [1.0]);
-		assert_eq!(second.frame::<1>(1), [1.0]);
+		assert_eq!(active.frames::<1>().resident_frame(1), [1.0]);
+		assert_eq!(second.frames::<1>().resident_frame(1), [1.0]);
 
 		let active_id = active.id();
 		drop(active);
@@ -206,7 +325,7 @@ mod tests {
 		assert!(pool.make_room(4));
 		let replacement = insert_normalized(&mut pool, "replacement.wav", 2, &[0.5]);
 
-		assert_eq!(replacement.frame::<1>(0), [0.5]);
+		assert_eq!(replacement.frames::<1>().resident_frame(0), [0.5]);
 		assert_eq!(pool.resident_bytes, 4);
 		assert!(pool.lease(&cache_key("active.wav", 1, 2)).is_none());
 		assert!(pool.resident_bytes <= pool.byte_budget);
@@ -371,7 +490,7 @@ mod tests {
 		client.queue(handle, compiled(r#loop(sample("replacement.wav"))));
 
 		client.submit_requests();
-		let Some(request) = command_receiver.try_recv().expect("expected test value") else {
+		let Some(AudioLoaderCommand::Load(request)) = command_receiver.try_recv().expect("expected test value") else {
 			panic!("expected submitted audio load");
 		};
 		completion_sender
@@ -386,7 +505,7 @@ mod tests {
 
 		assert!(matches!(
 			command_receiver.try_recv().expect("expected test value"),
-			Some(request) if request.voice == handle
+			Some(AudioLoaderCommand::Load(request)) if request.voice == handle
 		));
 		assert!(!client.pending[0].waiting_for_capacity);
 	}
@@ -401,7 +520,7 @@ mod tests {
 
 		client.queue(handle, compiled(sample("racing.wav")));
 		client.submit_requests();
-		let Some(request) = command_receiver.try_recv().expect("expected test value") else {
+		let Some(AudioLoaderCommand::Load(request)) = command_receiver.try_recv().expect("expected test value") else {
 			panic!("expected submitted audio load");
 		};
 
@@ -418,7 +537,7 @@ mod tests {
 
 		assert!(matches!(
 			command_receiver.try_recv().expect("expected test value"),
-			Some(request) if request.voice == handle
+			Some(AudioLoaderCommand::Load(request)) if request.voice == handle
 		));
 	}
 }

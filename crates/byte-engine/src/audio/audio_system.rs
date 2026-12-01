@@ -12,7 +12,7 @@ use super::{
 		AudioGraphTime, AudioProcessContext, PlaybackRate, PreparedAudioGraphRenderPlan, RuntimeAudioProcessors,
 		SamplePlaybackMode,
 	},
-	sample_loader::{AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId},
+	sample_loader::{AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleLease, AudioSampleLeaseId, STREAM_PAGES},
 	spatial::{self, Pan, Placement, Taps},
 	voice::{VOICE_CAPACITY, Voice},
 };
@@ -302,6 +302,18 @@ impl DefaultAudioSystem {
 			self.voices[moved.voice.slot()].player = Some(index);
 		}
 		self.released_sample_leases.push(player.into_sample_lease_id());
+	}
+
+	/// Returns whether a streamed playback moved into another page of its read-ahead since the last call, so the
+	/// worker asks the loader for a refill through [`AudioSampleLoaderClient::request_refill`].
+	///
+	/// [`AudioSampleLoaderClient::request_refill`]: super::sample_loader::AudioSampleLoaderClient::request_refill
+	pub(crate) fn take_refill_request(&mut self) -> bool {
+		// Every playback forgets its request, so none carries over into the next ask.
+		self.mixer
+			.audio_graphs
+			.iter_mut()
+			.fold(false, |wanted, player| player.sample.take_refill_request() | wanted)
 	}
 
 	/// Flushes returned lease IDs while retaining any that do not fit yet.
@@ -679,15 +691,23 @@ fn mix_planar<const S: usize, const M: usize, const C: usize>(
 	mix_taps::<M, C>(destination, taps, 0, |input, index| runs[input][index]);
 }
 
-/// The `SampleNode` struct retains resampling state for one immutable loaded
-/// sample within an audio graph.
+/// The `SampleNode` struct retains resampling state for one loaded sample within an audio graph, whether every frame
+/// is resident or it streams.
+///
+/// A streamed sample renders only the frames its read-ahead holds: past them it holds its place and renders nothing,
+/// and it publishes where it is so the loader decodes what comes next.
 struct SampleNode {
 	sample: AudioSampleLease,
 	playback_mode: SamplePlaybackMode,
 	playback_rate: PlaybackRate,
-	source_frame: u64,
-	rate_phase: u64,
+	playhead: Playhead,
 	finished: bool,
+	/// The stream position last published to the loader.
+	published: u64,
+	/// Whether the playback moved into another page of its read-ahead since the audio system last asked.
+	wants_refill: bool,
+	/// Whether the playback has reported running out of decoded frames.
+	reported_stall: bool,
 }
 
 impl SampleNode {
@@ -696,9 +716,11 @@ impl SampleNode {
 			sample,
 			playback_mode,
 			playback_rate,
-			source_frame: 0,
-			rate_phase: 0,
+			playhead: Playhead::default(),
 			finished: false,
+			published: 0,
+			wants_refill: false,
+			reported_stall: false,
 		}
 	}
 
@@ -714,7 +736,34 @@ impl SampleNode {
 	fn is_unity(&self, output_sample_rate: u32) -> bool {
 		u64::from(self.sample.sample_rate()) * self.playback_rate.numerator
 			== u64::from(output_sample_rate) * self.playback_rate.denominator
-			&& self.rate_phase == 0
+			&& self.playhead.rate_phase == 0
+	}
+
+	/// Tells a streamed sample's loader where the playback is, and notes a refill each time it enters another page
+	/// of its read-ahead. `requested` and `rendered` are this block's frames; rendering fewer without finishing means
+	/// the read-ahead ran out.
+	fn publish(&mut self, requested: usize, rendered: usize) {
+		let Some(read_ahead) = self.sample.read_ahead() else {
+			return;
+		};
+		let position = self.playhead.position();
+		self.sample.publish_position(position);
+		let page = (read_ahead as u64 / STREAM_PAGES).max(1);
+		self.wants_refill |= position / page != self.published / page;
+		self.published = position;
+		if rendered < requested && !self.finished && !self.reported_stall {
+			self.reported_stall = true;
+			self.wants_refill = true;
+			log::warn!(
+				"Streamed audio ran out of decoded frames and holds its place in silence. The most likely cause is that the audio worker's loader was busy, such as loading many samples at once, for longer than the 2-second read-ahead. Spread out the loads, or store the sample on faster storage. See {}.",
+				crate::online_docs_url("reference/audio#streaming")
+			);
+		}
+	}
+
+	/// Returns whether the playback moved into another page of its read-ahead since the last call, and forgets it.
+	fn take_refill_request(&mut self) -> bool {
+		std::mem::take(&mut self.wants_refill)
 	}
 
 	/// Writes a block of resampled source frames into planar runs `stride` samples apart and returns its valid length.
@@ -742,7 +791,7 @@ impl SampleNode {
 		&mut self,
 		output_sample_rate: u32,
 		sample_count: usize,
-		mut consume: impl FnMut(usize, [f32; S]),
+		consume: impl FnMut(usize, [f32; S]),
 	) -> usize {
 		if self.finished {
 			return 0;
@@ -751,57 +800,60 @@ impl SampleNode {
 		let frame_count = self.sample.frame_count() as u64;
 		let output_sample_rate = u64::from(output_sample_rate);
 		let source_sample_rate = u64::from(self.sample.sample_rate());
-		if self.source_frame >= frame_count {
+		if self.playhead.source_frame >= frame_count {
 			self.finished = true;
 			return 0;
 		}
 		let phase_denominator = output_sample_rate * self.playback_rate.denominator;
 		let phase_increment = source_sample_rate * self.playback_rate.numerator;
-		if phase_increment == phase_denominator && self.rate_phase == 0 {
+		if phase_increment == phase_denominator && self.playhead.rate_phase == 0 {
 			return self.process_unity_block::<S>(sample_count, consume);
 		}
 		// Splitting the increment once lets the loop advance the exact rational
 		// phase with additions and a carry instead of a division per sample.
 		let step_frames = phase_increment / phase_denominator;
 		let step_phase = phase_increment % phase_denominator;
-		let mut rendered = 0;
-
-		for index in 0..sample_count {
-			let current_frame = self.source_frame as usize;
-			let next_frame = if self.source_frame + 1 < frame_count {
-				current_frame + 1
-			} else if self.playback_mode == SamplePlaybackMode::Loop {
-				0
-			} else {
-				current_frame
-			};
-			let current = self.sample.frame::<S>(current_frame);
-			let next = self.sample.frame::<S>(next_frame);
-			let fraction = self.rate_phase as f32 / phase_denominator as f32;
-			consume(
-				index,
-				std::array::from_fn(|channel| current[channel] + (next[channel] - current[channel]) * fraction),
-			);
-			rendered += 1;
-
-			self.rate_phase += step_phase;
-			self.source_frame += step_frames;
-			if self.rate_phase >= phase_denominator {
-				self.rate_phase -= phase_denominator;
-				self.source_frame += 1;
+		let frames = self.sample.frames::<S>();
+		// Each output frame interpolates its frame and the next, so a stream renders only while both are ready.
+		let readable = match frames.ready(self.playhead.position()) {
+			u64::MAX => sample_count,
+			ready => {
+				let span = u128::from(ready.saturating_sub(1)) * u128::from(phase_denominator);
+				let outputs = span
+					.saturating_sub(u128::from(self.playhead.rate_phase))
+					.div_ceil(u128::from(phase_increment));
+				sample_count.min(usize::try_from(outputs).unwrap_or(usize::MAX))
 			}
+		};
+		let rate = Rate {
+			step_frames,
+			step_phase,
+			phase_denominator,
+			frame_count,
+			looping: self.playback_mode == SamplePlaybackMode::Loop,
+		};
+		// Resident samples read by frame and streams by position; picking the reader once keeps the branch out of the
+		// per-frame loop.
+		let (rendered, finished) = if frames.is_streamed() {
+			resample(
+				&mut self.playhead,
+				rate,
+				readable,
+				|position, _| frames.ring_frame(position),
+				consume,
+			)
+		} else {
+			resample(
+				&mut self.playhead,
+				rate,
+				readable,
+				|_, frame| frames.resident_frame(frame),
+				consume,
+			)
+		};
+		self.finished |= finished;
 
-			if self.source_frame >= frame_count {
-				if self.playback_mode == SamplePlaybackMode::Loop {
-					// Fast rates can overshoot a short loop by more than one length.
-					self.source_frame %= frame_count;
-				} else {
-					self.finished = true;
-					break;
-				}
-			}
-		}
-
+		self.publish(sample_count, rendered);
 		rendered
 	}
 
@@ -822,23 +874,31 @@ impl SampleNode {
 			return 0;
 		}
 		let frames = self.sample.frames::<S>();
-		let frame_count = frames.len();
-		let mut source_frame = self.source_frame as usize;
-		if source_frame >= frame_count {
+		let frame_count = self.sample.frame_count() as u64;
+		if self.playhead.source_frame >= frame_count {
 			self.finished = true;
 			return 0;
 		}
 		let mut rendered = 0;
 
 		while rendered < sample_count {
-			let run_length = (frame_count - source_frame).min(sample_count - rendered);
-			each(rendered, &frames[source_frame..source_frame + run_length]);
-			rendered += run_length;
-			source_frame += run_length;
+			let run = frames.run(
+				self.playhead.position(),
+				self.playhead.source_frame as usize,
+				sample_count - rendered,
+			);
+			if run.is_empty() {
+				// A stream's read-ahead ran out; the playback holds its place until the loader catches up.
+				break;
+			}
+			each(rendered, run);
+			rendered += run.len();
+			self.playhead.source_frame += run.len() as u64;
 
-			if source_frame == frame_count {
+			if self.playhead.source_frame == frame_count {
 				if self.playback_mode == SamplePlaybackMode::Loop {
-					source_frame = 0;
+					self.playhead.loop_base += frame_count;
+					self.playhead.source_frame = 0;
 				} else {
 					self.finished = true;
 					break;
@@ -846,7 +906,7 @@ impl SampleNode {
 			}
 		}
 
-		self.source_frame = source_frame as u64;
+		self.publish(sample_count, rendered);
 		rendered
 	}
 
@@ -858,7 +918,7 @@ impl SampleNode {
 		}
 
 		let frame_count = self.sample.frame_count() as u64;
-		if self.source_frame >= frame_count {
+		if self.playhead.source_frame >= frame_count {
 			self.finished = true;
 			return 0;
 		}
@@ -868,25 +928,109 @@ impl SampleNode {
 		if self.playback_mode == SamplePlaybackMode::Loop {
 			// A loop that is heard again, such as a positioned one once its scene has a microphone, continues from
 			// where it would have been.
-			let accumulated_phase = u128::from(self.rate_phase) + u128::try_from(sample_count).unwrap() * phase_increment;
-			let advanced_frames = accumulated_phase / phase_denominator;
-			self.source_frame =
-				u64::try_from((u128::from(self.source_frame) + advanced_frames) % u128::from(frame_count)).unwrap();
-			self.rate_phase = u64::try_from(accumulated_phase % phase_denominator).unwrap();
+			let accumulated_phase =
+				u128::from(self.playhead.rate_phase) + u128::try_from(sample_count).unwrap() * phase_increment;
+			let frame = self.playhead.source_frame + u64::try_from(accumulated_phase / phase_denominator).unwrap();
+			self.playhead.loop_base += frame - frame % frame_count;
+			self.playhead.source_frame = frame % frame_count;
+			self.playhead.rate_phase = u64::try_from(accumulated_phase % phase_denominator).unwrap();
+			self.publish(sample_count, sample_count);
 			return sample_count;
 		}
 
-		let phase_to_end = u128::from(frame_count - self.source_frame) * phase_denominator - u128::from(self.rate_phase);
+		let phase_to_end =
+			u128::from(frame_count - self.playhead.source_frame) * phase_denominator - u128::from(self.playhead.rate_phase);
 		let samples_to_end = phase_to_end.div_ceil(phase_increment);
 		let advanced = u128::try_from(sample_count).unwrap().min(samples_to_end);
-		let accumulated_phase = u128::from(self.rate_phase) + advanced * phase_increment;
-		self.source_frame += u64::try_from(accumulated_phase / phase_denominator).unwrap();
-		self.rate_phase = u64::try_from(accumulated_phase % phase_denominator).unwrap();
-		if self.source_frame >= frame_count {
+		let accumulated_phase = u128::from(self.playhead.rate_phase) + advanced * phase_increment;
+		self.playhead.source_frame += u64::try_from(accumulated_phase / phase_denominator).unwrap();
+		self.playhead.rate_phase = u64::try_from(accumulated_phase % phase_denominator).unwrap();
+		if self.playhead.source_frame >= frame_count {
 			self.finished = true;
 		}
-		usize::try_from(advanced).unwrap()
+		let advanced = usize::try_from(advanced).unwrap();
+		self.publish(advanced, advanced);
+		advanced
 	}
+}
+
+/// The `Playhead` struct is where one playback is in its sample: the frame and the phase between it and the next,
+/// and the stream position a streamed sample is read at.
+#[derive(Default)]
+struct Playhead {
+	source_frame: u64,
+	rate_phase: u64,
+	/// The stream position of frame 0 in the current pass of a loop.
+	loop_base: u64,
+}
+
+impl Playhead {
+	/// Returns the stream position of the frame the playback reads next: frames played since it started, counting
+	/// every pass of a loop.
+	fn position(&self) -> u64 {
+		self.loop_base + self.source_frame
+	}
+}
+
+/// The `Rate` struct holds the constants one block resamples with: how far each output frame moves through the
+/// sample, as whole frames and a phase over `phase_denominator`.
+#[derive(Clone, Copy)]
+struct Rate {
+	step_frames: u64,
+	step_phase: u64,
+	phase_denominator: u64,
+	frame_count: u64,
+	looping: bool,
+}
+
+/// Resamples up to `count` output frames into `consume` with linear interpolation, reading each frame through `read`
+/// with its stream position and frame index, and returns how many it rendered and whether a one-shot ended.
+///
+/// Interpolation wraps a loop and clamps a one-shot's last frame.
+fn resample<const S: usize>(
+	playhead: &mut Playhead,
+	rate: Rate,
+	count: usize,
+	read: impl Fn(u64, usize) -> [f32; S],
+	mut consume: impl FnMut(usize, [f32; S]),
+) -> (usize, bool) {
+	let mut rendered = 0;
+	for index in 0..count {
+		let current_frame = playhead.source_frame as usize;
+		let position = playhead.position();
+		let (next_frame, next_position) = if playhead.source_frame + 1 < rate.frame_count {
+			(current_frame + 1, position + 1)
+		} else if rate.looping {
+			(0, position + 1)
+		} else {
+			(current_frame, position)
+		};
+		let current = read(position, current_frame);
+		let next = read(next_position, next_frame);
+		let fraction = playhead.rate_phase as f32 / rate.phase_denominator as f32;
+		consume(
+			index,
+			std::array::from_fn(|channel| current[channel] + (next[channel] - current[channel]) * fraction),
+		);
+		rendered += 1;
+
+		playhead.rate_phase += rate.step_phase;
+		playhead.source_frame += rate.step_frames;
+		if playhead.rate_phase >= rate.phase_denominator {
+			playhead.rate_phase -= rate.phase_denominator;
+			playhead.source_frame += 1;
+		}
+
+		if playhead.source_frame >= rate.frame_count {
+			if !rate.looping {
+				return (rendered, true);
+			}
+			// Fast rates can overshoot a short loop by more than one length.
+			playhead.loop_base += playhead.source_frame - playhead.source_frame % rate.frame_count;
+			playhead.source_frame %= rate.frame_count;
+		}
+	}
+	(rendered, false)
 }
 
 /// The `AudioGraphPlayer` struct retains one loaded source, its compiled
@@ -962,7 +1106,7 @@ impl AudioGraphPlayer {
 		debug_assert!(graph_buffer.len() >= frames * S);
 		if self.muted || (self.processors.is_empty() && self.gains.is_silent()) {
 			let advanced = self.sample.advance_muted(output_sample_rate, frames);
-			if advanced < frames {
+			if advanced < frames && self.sample.finished {
 				let remaining = self.drain_remaining.get_or_insert(self.drain_latency);
 				let drained = (*remaining).min(frames - advanced);
 				*remaining -= drained;
@@ -1021,7 +1165,8 @@ impl AudioGraphPlayer {
 
 		let source_sample_count = self.sample.render_planar::<S>(output_sample_rate, graph_buffer, frames);
 		let mut rendered_sample_count = source_sample_count;
-		if source_sample_count < frames {
+		// A stream that ran out of decoded frames renders fewer without ending, so its tail waits.
+		if source_sample_count < frames && self.sample.finished {
 			let remaining = self.drain_remaining.get_or_insert(self.drain_latency);
 			let drained = (*remaining).min(frames - source_sample_count);
 			for channel in 0..S {
@@ -1454,8 +1599,8 @@ mod tests {
 		assert_samples_close(&second, &expected[3..]);
 		assert_samples_close(&whole, &expected);
 
-		assert_eq!(split.source_frame, contiguous.source_frame);
-		assert_eq!(split.rate_phase, contiguous.rate_phase);
+		assert_eq!(split.playhead.source_frame, contiguous.playhead.source_frame);
+		assert_eq!(split.playhead.rate_phase, contiguous.playhead.rate_phase);
 	}
 
 	#[test]
@@ -1466,8 +1611,8 @@ mod tests {
 
 		render_sample_node(&mut player, 48_000, &mut output);
 
-		assert_eq!(player.source_frame, 44_100);
-		assert_eq!(player.rate_phase, 0);
+		assert_eq!(player.playhead.source_frame, 44_100);
+		assert_eq!(player.playhead.rate_phase, 0);
 		assert!(!player.finished);
 	}
 
@@ -1549,8 +1694,8 @@ mod tests {
 		let actual_count = actual.advance_muted(8, 16);
 
 		assert_eq!(actual_count, expected_count);
-		assert_eq!(actual.source_frame, expected.source_frame);
-		assert_eq!(actual.rate_phase, expected.rate_phase);
+		assert_eq!(actual.playhead.source_frame, expected.playhead.source_frame);
+		assert_eq!(actual.playhead.rate_phase, expected.playhead.rate_phase);
 		assert_eq!(actual.finished, expected.finished);
 	}
 
@@ -1577,8 +1722,8 @@ mod tests {
 
 		assert_eq!(actual.advance_muted(8, 37), 37);
 		assert_eq!(
-			(actual.source_frame, actual.rate_phase),
-			(expected.source_frame, expected.rate_phase)
+			(actual.playhead.source_frame, actual.playhead.rate_phase),
+			(expected.playhead.source_frame, expected.playhead.rate_phase)
 		);
 	}
 
@@ -1685,7 +1830,7 @@ mod tests {
 		let mut player = one_shot(ChannelLayout::Stereo, Placement::Silent, 1, &[1.0; 6], []);
 
 		assert_eq!(render_frames::<2>(&mut player, 4), [[0.0; 2]; 4]);
-		assert_eq!(player.sample.source_frame, 4);
+		assert_eq!(player.sample.playhead.source_frame, 4);
 
 		player
 			.gains
@@ -1706,5 +1851,67 @@ mod tests {
 		assert!(period.ramp);
 		assert_eq!(period.taps.as_slice().len(), 4);
 		assert!(!gains.period(4).ramp);
+	}
+
+	/// Renders `frames` frames of a mono node at its own rate and returns the ones it rendered.
+	fn render_unity(node: &mut SampleNode, frames: usize) -> Vec<f32> {
+		let mut rendered = Vec::new();
+		node.process_unity_runs::<1>(frames, |_, run| rendered.extend(run.iter().map(|[sample]| sample)));
+		rendered
+	}
+
+	/// The decoded values of the 16-bit `samples`.
+	fn normalized(samples: impl IntoIterator<Item = i16>) -> Vec<f32> {
+		samples.into_iter().map(|sample| f32::from(sample) / 32_768.0).collect()
+	}
+
+	#[test]
+	fn a_stream_that_runs_out_holds_its_place_in_silence_until_its_frames_are_decoded() {
+		let samples: Vec<i16> = (0..10).map(|frame| frame * 100).collect();
+		let (mut stream, lease) = crate::audio::sample_loader::TestStream::new(&samples, 4, false);
+		let mut node = SampleNode::new(lease, SamplePlaybackMode::Once, PlaybackRate::UNITY);
+
+		assert_eq!(render_unity(&mut node, 6), normalized(samples[..4].iter().copied()));
+		assert!(node.take_refill_request());
+
+		// Nothing more is decoded, so the playback stays where it is.
+		assert!(render_unity(&mut node, 6).is_empty());
+		assert!(!node.finished);
+
+		stream.refill();
+
+		assert_eq!(render_unity(&mut node, 3), normalized(samples[4..7].iter().copied()));
+	}
+
+	#[test]
+	fn a_muted_stream_resumes_where_its_timeline_is() {
+		let samples: Vec<i16> = (0..10).map(|frame| frame * 100).collect();
+		let (mut stream, lease) = crate::audio::sample_loader::TestStream::new(&samples, 4, true);
+		let mut node = SampleNode::new(lease, SamplePlaybackMode::Loop, PlaybackRate::UNITY);
+
+		// Two passes and seven frames of the loop go by unheard.
+		assert_eq!(node.advance_muted(48_000, 27), 27);
+		stream.refill();
+
+		let expected = [7, 8, 9, 0].map(|frame| samples[frame]);
+		assert_eq!(render_unity(&mut node, 4), normalized(expected));
+	}
+
+	#[test]
+	fn a_resampled_stream_reads_only_decoded_frames() {
+		let samples: Vec<i16> = (0..10).map(|frame| frame * 100).collect();
+		let (mut stream, lease) = crate::audio::sample_loader::TestStream::new(&samples, 4, false);
+		let mut node = SampleNode::new(lease, SamplePlaybackMode::Once, PlaybackRate::UNITY);
+		let mut rendered = Vec::new();
+
+		// At half the source rate, each output interpolates a frame and the next; with four decoded frames, outputs
+		// stop before frame 3 needs frame 4.
+		node.process_block::<1>(24_000, 10, |_, [sample]| rendered.push(sample));
+
+		assert_eq!(rendered, normalized([0, 200]));
+		stream.refill();
+		node.process_block::<1>(24_000, 1, |_, [sample]| rendered.push(sample));
+
+		assert_eq!(rendered, normalized([0, 200, 400]));
 	}
 }

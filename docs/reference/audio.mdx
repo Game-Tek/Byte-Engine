@@ -127,7 +127,8 @@ Baking accepts these files as `Audio` resources:
 | OGG Vorbis | 1 or 2 channels; the stream's sample rate. | 16-bit PCM. |
 
 A file with another channel count, a zero sample rate, no frames, or a payload
-that isn't a whole number of frames fails to bake.
+that isn't a whole number of frames fails to bake. Audio payloads are stored
+uncompressed, so a [streamed](#streaming) sample can read any range of them.
 
 At play time, a sample keeps its channels, and plays at the device rate with
 exact rational resampling and linear interpolation. A looping sample
@@ -237,8 +238,27 @@ Decoded samples live in one arena sized by a byte budget.
 | Budget | The `audio.sample-pool-mib` startup parameter, in MiB: a whole number of one or more. Another value is reported in the log and treated as the default. The default is 64 MiB. |
 | Slots | 64 |
 | Eviction | Least recently used samples that no graph holds. |
-| Sample larger than the budget | The graph fails to load. |
+| Residency | A sample is resident while a graph plays it or waits for it, and stays resident after that until a load needs its room. A [streamed](#streaming) sample holds only its read-ahead, which is freed when its playback ends. |
+| Sample larger than the budget | The graph fails to load. Only samples that don't stream can be larger. |
 | No room | The load waits, the log reports the sample, its size, and the budget, and it retries when a sample is released. A looping playback holds its sample until it's deleted. |
+
+## Streaming
+
+A sample whose decoded size is larger than 16 MiB streams from its baked
+payload instead of being decoded whole, so long music and ambience use a fixed
+amount of memory.
+
+| Property | Value |
+| --- | --- |
+| Decoded size | Frames × channels × 4 bytes, the size the sample would take in the pool. |
+| Read-ahead | 2 seconds of decoded frames at the sample's own rate, or the whole sample when it's shorter, taken from the [sample pool](#sample-pool) and one of its slots. |
+| Start | The playback starts once its whole read-ahead is decoded. |
+| Refill | Each time the playback moves past a quarter of its read-ahead, the audio worker decodes the frames after the ones it holds, up to 2 seconds ahead. |
+| Loops | The read-ahead wraps to the first frame, so a streamed loop is seamless. |
+| Sharing | Every playback of a streamed sample streams on its own. |
+| Muted playbacks | Keep their timelines; the read-ahead restarts where the playback is when it's heard again. |
+| Read-ahead runs out | The playback holds its place and renders silence until the frames arrive, and the log reports it once per playback. |
+| Compressed payload | A sample baked compressed, by an earlier engine version, fails to load, and the log asks to bake it again. |
 
 ## Limits
 

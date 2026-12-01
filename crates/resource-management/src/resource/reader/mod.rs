@@ -31,6 +31,16 @@ impl ResourceReaderBacking {
 		}
 	}
 
+	/// Lets the OS drop the memory pages that hold the `range` bytes of a mapped file, such as a range a streaming
+	/// reader has already copied out. Reading the range again reads it from the file. Does nothing for other backings.
+	///
+	/// Call it on payloads read once front to back, so their resident memory stays bounded however long they are.
+	pub fn release(&mut self, range: Range<usize>) {
+		if let ResourceReaderBacking::MappedFile(mapped_file) = self {
+			mapped_file.release(range);
+		}
+	}
+
 	/// Returns resource bytes from CPU-readable backing storage.
 	///
 	/// # Panics
@@ -144,6 +154,28 @@ impl MappedFileBacking {
 	/// Returns the logical resource bytes from the mapped file.
 	pub fn as_slice(&self) -> &[u8] {
 		&self.map[self.range.clone()]
+	}
+
+	/// Lets the OS drop the pages that hold the `range` bytes of [`Self::as_slice`]. Ranges past the end are clamped.
+	#[allow(unsafe_code)]
+	fn release(&mut self, range: Range<usize>) {
+		let end = range.end.min(self.range.len());
+		if range.start >= end {
+			return;
+		}
+		#[cfg(unix)]
+		{
+			// SAFETY: The map is a read-only shared file mapping, so dropped pages read back from the file unchanged,
+			// and `&mut self` guarantees no slice of it is borrowed while the pages go away. The range lies inside the
+			// map.
+			let _ = unsafe {
+				self.map.unchecked_advise_range(
+					memmap2::UncheckedAdvice::DontNeed,
+					self.range.start + range.start,
+					end - range.start,
+				)
+			};
+		}
 	}
 }
 

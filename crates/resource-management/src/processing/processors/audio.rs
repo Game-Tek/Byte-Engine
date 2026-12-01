@@ -16,7 +16,10 @@ pub fn process_audio<'source>(
 	produce(&mut sink)?;
 
 	let (description, data) = sink.finish()?;
-	Ok((ProcessedAsset::new(id, description), data))
+	// Playback streams long samples by reading ranges of the payload, which a single compressed block can't serve
+	// without decoding all of it. LZ4 saves little on recorded PCM anyway.
+	let asset = ProcessedAsset::new(id, description).with_compression(crate::resource::ResourceCompressionPolicy::Disabled);
+	Ok((asset, data))
 }
 
 #[cfg(test)]
@@ -52,6 +55,21 @@ mod tests {
 		assert_eq!(audio.channel_count, 1);
 		assert_eq!(audio.sample_rate, 48_000);
 		assert_eq!(audio.sample_count, 2);
+	}
+
+	#[test]
+	fn processed_audio_is_stored_uncompressed_so_playback_can_read_ranges_of_it() {
+		let (asset, _) = process_audio(
+			ResourceId::new("audio/test.wav"),
+			description(BitDepths::Sixteen, 1),
+			|sink| sink.set_interleaved_pcm(&[0; 4]),
+		)
+		.expect("Audio processing should succeed");
+
+		assert_eq!(
+			asset.compression_policy(),
+			crate::resource::ResourceCompressionPolicy::Disabled
+		);
 	}
 
 	#[test]

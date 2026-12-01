@@ -136,6 +136,10 @@ file keeps its left and right sides, and a mono interface click plays in the cen
 let music: Handle = app.world().create(AudioGraphAsset::new("music/theme.audiograph").channel("music")).handle();
 ```
 
+Long tracks need nothing extra: a sample larger than 16 MiB decoded streams from disk with a 2-second read-ahead, so
+music and ambience of any length use the same memory. The [audio reference](/docs/reference/audio#streaming) lists
+the rules.
+
 ## Put sounds on channels
 
 A channel groups sounds under one volume, such as `music`, `sfx`, `ui`, or `voice`. Name a channel when you publish a

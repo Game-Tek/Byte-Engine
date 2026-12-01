@@ -9,17 +9,17 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use resource_management::{
 	Reference,
-	resource::{ReadTargetsMut, resource_manager::ResourceManager},
+	resource::{ReadTargets, ReadTargetsMut, resource_manager::ResourceManager},
 	resources::{
 		audio::Audio,
 		audio::audio_graph::{AudioGraph as BakedAudioGraph, AudioGraphNode},
 	},
 };
 
-use super::*;
+use super::{sample_stream::AudioStream, *};
 use crate::{
 	audio::{
-		graph::{AudioGraph, CompiledAudioGraph, PreparedAudioGraphRenderPlan},
+		graph::{AudioGraph, CompiledAudioGraph, PreparedAudioGraphRenderPlan, SamplePlaybackMode},
 		voice::{VOICE_CAPACITY, Voice},
 	},
 	core::{EntityHandle, execution::async_runtime},
@@ -31,6 +31,14 @@ use crate::{
 pub(super) struct AudioLoadRequest {
 	pub(super) voice: Voice,
 	pub(super) source: AudioLoadSource,
+}
+
+/// The `AudioLoaderCommand` enum is what the audio worker asks of the loader: a graph to load, or a refill of every
+/// streamed sample's read-ahead once a playback has moved past part of it.
+#[derive(Debug)]
+pub(super) enum AudioLoaderCommand {
+	Load(AudioLoadRequest),
+	Refill,
 }
 
 /// The `AudioLoadSource` enum is what the audio worker asks the loader to play: a graph compiled where it was
@@ -62,7 +70,8 @@ pub(super) enum AudioLoadCompletion {
 /// while the real-time channel is busy.
 pub(super) struct PendingAudioGraph {
 	pub(super) voice: Voice,
-	request: Option<AudioLoadRequest>,
+	/// The load to send, always [`AudioLoaderCommand::Load`] while it's unsent.
+	request: Option<AudioLoaderCommand>,
 	pub(super) waiting_for_capacity: bool,
 	pub(super) submitted_release_epoch: u64,
 }
@@ -70,7 +79,9 @@ pub(super) struct PendingAudioGraph {
 /// The `AudioSampleLoaderClient` struct bridges the voices the audio worker starts to
 /// the async loader without waiting for Kanal lock or queue capacity.
 pub(crate) struct AudioSampleLoaderClient {
-	commands: kanal::Sender<AudioLoadRequest>,
+	commands: kanal::Sender<AudioLoaderCommand>,
+	/// A refill a stream asked for that isn't sent yet; it waits for room in the channel like a load.
+	refill: Option<AudioLoaderCommand>,
 	completions: kanal::Receiver<AudioLoadCompletion>,
 	releases: Arc<AudioSampleReleaseQueue>,
 	pending_releases: Vec<AudioSampleLeaseId>,
@@ -84,12 +95,13 @@ pub(crate) struct AudioSampleLoaderClient {
 
 impl AudioSampleLoaderClient {
 	pub(super) fn new(
-		commands: kanal::Sender<AudioLoadRequest>,
+		commands: kanal::Sender<AudioLoaderCommand>,
 		completions: kanal::Receiver<AudioLoadCompletion>,
 		releases: Arc<AudioSampleReleaseQueue>,
 	) -> Self {
 		Self {
 			commands,
+			refill: None,
 			completions,
 			releases,
 			pending_releases: Vec::with_capacity(AUDIO_SAMPLE_RELEASE_CAPACITY),
@@ -113,8 +125,14 @@ impl AudioSampleLoaderClient {
 			voice,
 			waiting_for_capacity: false,
 			submitted_release_epoch: self.lease_release_epoch,
-			request: Some(AudioLoadRequest { voice, source }),
+			request: Some(AudioLoaderCommand::Load(AudioLoadRequest { voice, source })),
 		});
+	}
+
+	/// Asks the loader to refill every streamed sample's read-ahead, once a playback has moved past part of one. Asks
+	/// made before the loader receives the refill are served by it.
+	pub(crate) fn request_refill(&mut self) {
+		self.refill = Some(AudioLoaderCommand::Refill);
 	}
 
 	/// Removes the pending graph in `voice`'s slot. A completion already in flight is rejected by its voice when it
@@ -197,6 +215,11 @@ impl AudioSampleLoaderClient {
 			return;
 		}
 
+		// A playing stream runs out sooner than a waiting load would, so the refill goes first.
+		if self.refill.is_some() && self.commands.try_send_option_realtime(&mut self.refill).is_err() {
+			self.commands_closed = true;
+			return;
+		}
 		for graph in &mut self.pending {
 			if graph.waiting_for_capacity || graph.request.is_none() {
 				continue;
@@ -234,7 +257,7 @@ impl AudioSampleLoaderClient {
 		match completion {
 			AudioLoadCompletion::WaitingForCapacity { request } => {
 				let graph = &mut self.pending[index];
-				graph.request = Some(request);
+				graph.request = Some(AudioLoaderCommand::Load(request));
 				// A lease can be released after the loader checks capacity but before
 				// this completion arrives. Retry immediately when that race occurred.
 				graph.waiting_for_capacity = graph.submitted_release_epoch == self.lease_release_epoch;
@@ -255,7 +278,7 @@ impl AudioSampleLoaderClient {
 /// PCM into leases that can safely cross to the audio worker.
 pub(crate) struct AudioSampleLoader {
 	resource_manager: EntityHandle<ResourceManager>,
-	commands: kanal::AsyncReceiver<AudioLoadRequest>,
+	commands: kanal::AsyncReceiver<AudioLoaderCommand>,
 	completions: kanal::AsyncSender<AudioLoadCompletion>,
 	releases: Arc<AudioSampleReleaseQueue>,
 	pool: AudioSamplePool,
@@ -299,13 +322,21 @@ impl AudioSampleLoader {
 		)
 	}
 
-	/// Handles resource requests until the audio worker closes its channel.
+	/// Handles resource requests and stream refills until the audio worker closes its channel.
 	pub(crate) async fn run(mut self) {
-		while let Ok(request) = self.commands.recv().await {
-			let completion = self.complete(request).await;
-
-			if self.completions.send(completion).await.is_err() {
-				break;
+		while let Ok(command) = self.commands.recv().await {
+			match command {
+				AudioLoaderCommand::Load(request) => {
+					let completion = self.complete(request).await;
+					if self.completions.send(completion).await.is_err() {
+						break;
+					}
+				}
+				AudioLoaderCommand::Refill => {
+					// Ended streams free their read-ahead first, so only playing ones decode.
+					self.pool.release_returned(&self.releases);
+					self.pool.refill_streams();
+				}
 			}
 			async_runtime::yield_now().await;
 		}
@@ -339,7 +370,8 @@ impl AudioSampleLoader {
 			},
 		};
 
-		match self.load(&graph.resource_id).await {
+		let looping = graph.playback_mode == SamplePlaybackMode::Loop;
+		match self.load(&graph.resource_id, looping).await {
 			Ok(AudioSamplePoolLoad::Ready(sample)) => AudioLoadCompletion::Ready {
 				voice,
 				render_plan: (*graph).into_parts().1.prepare(sample.channel_count()),
@@ -377,8 +409,9 @@ impl AudioSampleLoader {
 	}
 
 	/// Loads and converts one resource while its borrowed backing remains local
-	/// to this async task.
-	async fn load(&mut self, resource_id: &str) -> Result<AudioSamplePoolLoad, String> {
+	/// to this async task, or starts streaming it when it's too large to decode whole. `looping` says whether the
+	/// playback plays it over and over, which a stream decodes past its end.
+	async fn load(&mut self, resource_id: &str, looping: bool) -> Result<AudioSamplePoolLoad, String> {
 		self.pool.release_returned(&self.releases);
 
 		// A miss means the pool evicted the sample; resolving below refreshes the key.
@@ -400,6 +433,9 @@ impl AudioSampleLoader {
 		}
 		let layout = AudioSampleLayout::new(metadata)?;
 		let resident_bytes = layout.decoded_byte_count()?;
+		if resident_bytes > self.pool.streaming_threshold {
+			return self.stream(resource_id, reference, cache_key, layout, looping).await;
+		}
 		if resident_bytes > self.pool.byte_budget {
 			return Err(format!(
 				"Audio sample exceeds the pool budget. The decoded sample requires {} but the pool allows {}.",
@@ -407,14 +443,7 @@ impl AudioSampleLoader {
 				utils::ByteSize::from(self.pool.byte_budget)
 			));
 		}
-		if !self.pool.make_room(resident_bytes) {
-			// It retries each time a sample is released, so this reports at most once per release.
-			log::warn!(
-				"Audio sample '{resource_id}' waits for room in the sample pool. The most likely cause is that playing samples, such as loops, hold most of its {} budget, and '{resource_id}' needs {}. Raise `audio.sample-pool-mib`, or delete loops no one hears. See {}.",
-				utils::ByteSize::from(self.pool.byte_budget),
-				utils::ByteSize::from(resident_bytes),
-				crate::online_docs_url("reference/audio#sample-pool")
-			);
+		if !self.make_room(resource_id, resident_bytes) {
 			return Ok(AudioSamplePoolLoad::WaitingForCapacity);
 		}
 
@@ -427,6 +456,55 @@ impl AudioSampleLoader {
 			.ok_or_else(|| "PCM read failed. The resource reader returned non-contiguous data.".to_string())?;
 		let sample = self.pool.decode_and_insert(cache_key, metadata, layout, bytes)?;
 		Ok(AudioSamplePoolLoad::Ready(sample))
+	}
+
+	/// Starts one playback of a sample too large to decode whole: keeps its mapped payload and decodes a read-ahead of
+	/// it, which [`AudioSamplePool::refill_streams`] tops up as the playback moves.
+	async fn stream(
+		&mut self,
+		resource_id: &str,
+		mut reference: Reference<Audio>,
+		cache_key: AudioSampleCacheKey,
+		layout: AudioSampleLayout,
+		looping: bool,
+	) -> Result<AudioSamplePoolLoad, String> {
+		if reference.requires_cpu_decompression() {
+			return Err(format!(
+				"The sample streams, and its payload was baked compressed, which can't be read in parts. The most likely cause is that an earlier engine version baked it. Bake '{resource_id}' again. See {}.",
+				crate::online_docs_url("reference/audio#streaming")
+			));
+		}
+		let read_ahead = (layout.sample_rate as usize * STREAM_READ_AHEAD_SECONDS).min(layout.frame_count);
+		if !self.make_room(resource_id, read_ahead * layout.channel_count * size_of::<f32>()) {
+			return Ok(AudioSamplePoolLoad::WaitingForCapacity);
+		}
+		let metadata = *reference.resource();
+		let ReadTargets::Backing(payload) = reference
+			.load(ReadTargetsMut::backing_storage())
+			.await
+			.map_err(|error| format!("PCM read failed. The resource reader reported: {error:?}"))?
+		else {
+			return Err("PCM read failed. The resource reader returned no payload of its own.".to_string());
+		};
+		let stream = AudioStream::new(payload, metadata, looping, read_ahead)?;
+		Ok(AudioSamplePoolLoad::Ready(
+			self.pool.insert_stream(cache_key, layout, read_ahead, stream),
+		))
+	}
+
+	/// Evicts idle samples until `bytes` fit, and reports the wait when they don't.
+	fn make_room(&mut self, resource_id: &str, bytes: usize) -> bool {
+		if self.pool.make_room(bytes) {
+			return true;
+		}
+		// It retries each time a sample is released, so this reports at most once per release.
+		log::warn!(
+			"Audio sample '{resource_id}' waits for room in the sample pool. The most likely cause is that playing samples, such as loops, hold most of its {} budget, and '{resource_id}' needs {}. Raise `audio.sample-pool-mib`, or delete loops no one hears. See {}.",
+			utils::ByteSize::from(self.pool.byte_budget),
+			utils::ByteSize::from(bytes),
+			crate::online_docs_url("reference/audio#sample-pool")
+		);
+		false
 	}
 }
 

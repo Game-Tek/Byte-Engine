@@ -197,6 +197,9 @@ impl GraphicsApplication {
 					}
 
 					audio_system.flush_sample_lease_releases(|id| sample_loader_client.return_lease(id));
+					if audio_system.take_refill_request() {
+						sample_loader_client.request_refill();
+					}
 
 					sample_loader_client.update(|voice, sample, render_plan| {
 						audio_system.create_audio_graph(voice, sample, render_plan);

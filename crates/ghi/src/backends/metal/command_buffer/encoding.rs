@@ -304,7 +304,18 @@ impl CommandBufferRecording<'_> {
 				command_buffer.retain_allocation(&**pipeline_state);
 				encoder.setComputePipelineState(pipeline_state);
 			}
-			(ActiveEncoder::Render(RenderPass { encoder, .. }), PipelineState::Raster(raster)) => {
+			(
+				ActiveEncoder::Render(RenderPass {
+					encoder,
+					has_read_only_depth,
+					..
+				}),
+				PipelineState::Raster(raster),
+			) => {
+				assert!(
+					!(*has_read_only_depth && raster.depth_write),
+					"Metal raster pipeline enables depth writes inside a render pass with a read-only depth attachment. The most likely cause is binding a depth-writing pipeline after AttachmentInformation::read_only. Set depth_write(false) on the pipeline."
+				);
 				command_buffer.retain_allocation(&*raster.state);
 				encoder.setFrontFacingWinding(utils::winding(raster.face_winding));
 				encoder.setCullMode(utils::cull_mode(raster.cull_mode));
@@ -379,6 +390,11 @@ impl CommandBufferRecording<'_> {
 		for (attachment, image) in attachments {
 			let resource_use =
 				|access| synchronization::MetalResourceUse::image(image, Some(0), attachment.layer, stages, access);
+			if attachment.read_only {
+				// A read-only depth attachment is never written by the pass, so simultaneous shader reads share READ access with zero hazard.
+				initial_uses.push(resource_use(crate::AccessPolicies::READ));
+				continue;
+			}
 			let initial_access = crate::AccessPolicies::WRITE
 				| if attachment.loads() {
 					crate::AccessPolicies::READ

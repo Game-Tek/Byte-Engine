@@ -15,9 +15,9 @@ pub(super) mod builders;
 pub(crate) const MAX_INSTANCE_MESHLETS: usize = resource_management::resources::geometry::mesh::MAX_LEVEL_MESHLETS;
 /// Scene-wide meshlets the visibility buffer can address: it stores a meshlet index above an 8-bit triangle index.
 pub(crate) const MAX_ADDRESSABLE_MESHLETS: usize = 1 << 24;
-/// Resident detail levels an instance record can name: it stores the level below its 8 flag bits. See
+/// Resident detail levels an instance record can name: it stores the level below its 9 flag and lightmap bits. See
 /// [`super::geometry::GeometryCapacity::levels`].
-pub(crate) const MAX_ADDRESSABLE_LEVELS: usize = 1 << 24;
+pub(crate) const MAX_ADDRESSABLE_LEVELS: usize = 1 << 23;
 /// Instances a mesh dispatch work item can address: it stores the instance above a 7-bit meshlet chunk. See
 /// [`super::scene::InstanceCapacity`] for how many the pipeline holds.
 pub(crate) const MAX_ADDRESSABLE_INSTANCES: usize = 1 << 25;
@@ -186,12 +186,12 @@ pub(crate) struct ShaderMeshletData {
 /// stream, which the mesh stages then read in place of the indexed vertices. `scene_records.besl` spells it too.
 pub(crate) const MESHLET_LOCAL_VERTICES: u32 = 1 << 16;
 
-/// The `ShaderMeshletVertex` struct is one vertex of a meshlet as the mesh stages read it: its position and UV, stored
-/// in the meshlet's own order, so drawing a meshlet reads its vertices in a row without looking each one up through
-/// the vertex-index stream.
+/// The `ShaderMeshletVertex` struct is one vertex of a meshlet stored in the meshlet's own order: its quantized
+/// position, UV, and octahedral normal packed into 16 bytes (one 128-bit load) so both mesh stages and material
+/// evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or separate attribute streams.
 ///
-/// It lies at the same element of its stream as the vertex's index does in the vertex-index stream. Material
-/// evaluation, rays, and skinning keep reading the indexed vertices, which stay exact.
+/// It lies at the same element of its stream as the vertex's index does in the vertex-index stream. Deformed
+/// instances, rays, and skinning keep reading the indexed vertices.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ShaderMeshletVertex {
@@ -200,12 +200,14 @@ pub(crate) struct ShaderMeshletVertex {
 	pub(crate) position: [u32; 2],
 	/// The UV as the half-float pair the vertex UV stream stores.
 	pub(crate) uv: [u8; 4],
+	/// The octahedrally encoded unit normal as the UNORM16 pair the vertex normal stream stores.
+	pub(crate) normal: [u16; 2],
 }
 
 impl ShaderMeshletVertex {
-	/// Packs `position`, which lies within `level_sphere`, and `uv`. The stored position is at most half a step,
-	/// the sphere's radius over 65,535, from `position` on each axis.
-	pub(crate) fn new(position: [f32; 3], [cx, cy, cz, radius]: [f32; 4], uv: [u8; 4]) -> Self {
+	/// Packs `position`, which lies within `level_sphere`, `uv`, and octahedral `normal`. The stored position is at
+	/// most half a step, the sphere's radius over 65,535, from `position` on each axis.
+	pub(crate) fn new(position: [f32; 3], [cx, cy, cz, radius]: [f32; 4], uv: [u8; 4], normal: [u16; 2]) -> Self {
 		let [x, y, z] = [(position[0], cx), (position[1], cy), (position[2], cz)].map(|(component, center)| {
 			if radius > 0.0 {
 				(((component - center) / radius * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u32
@@ -216,6 +218,7 @@ impl ShaderMeshletVertex {
 		Self {
 			position: [x | y << 16, z],
 			uv,
+			normal,
 		}
 	}
 }

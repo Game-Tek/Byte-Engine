@@ -598,7 +598,7 @@ mod tests {
 
 	use super::*;
 	use crate::rendering::View;
-	use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, compile_source, empty_image, rgba, run_pixel};
+	use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, compile_source, empty_image, rgba, tile_config, tile_lanes};
 
 	const RESOLVE_BESL: &str = include_str!("../../../../assets/rendering/taa/resolve.besl");
 	const SIDE: u32 = 8;
@@ -724,7 +724,13 @@ mod tests {
 			descriptors.bind_buffer("parameters", &mut parameters);
 			descriptors.bind_output_image(0, &mut result);
 			descriptors.bind_output_image(1, &mut history_output);
-			run_pixel(&program, &mut descriptors, PIXEL, PIXEL_TILE, [SIDE, SIDE]);
+			program
+				.run_workgroup(
+					&mut descriptors,
+					&tile_config([0, 0], PIXEL_TILE, [SIDE, SIDE]),
+					&tile_lanes([0, 0], 16),
+				)
+				.expect("TAA resolve tile");
 			(rgba(&result, PIXEL), rgba(&history_output, PIXEL))
 		}
 	}

@@ -534,11 +534,12 @@ impl<'p> Generator<'p> {
 		main_function_node: &besl::NodeId,
 		tile: u32,
 		threads: u32,
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let nodes = self.classify_nodes(order);
 		self.emit_storage_declarations(string, &nodes.declarations, None);
-		self.emit_tile_outputs_struct(string, &nodes.outputs);
+		let (imageblock_field_count, input_attachment_fields) = self.emit_tile_outputs_struct(string, &nodes.outputs);
 		// Tile functions take their workgroup storage as threadgroup arguments, whose sizes the render pass reserves.
 		self.tile_threadgroup_memory = nodes
 			.workgroups
@@ -568,7 +569,8 @@ impl<'p> Generator<'p> {
 		let previous_tile_stage_context = self.tile_stage_context.replace(TileStageContext {
 			tile,
 			threads,
-			output_count: nodes.outputs.len(),
+			imageblock_field_count,
+			input_attachment_fields,
 		});
 		let previous_in_compute_body = self.in_compute_body;
 		self.in_compute_body = true;
@@ -578,32 +580,73 @@ impl<'p> Generator<'p> {
 			self.emit_argument_buffer_structs(string);
 		}
 		self.emit_functions(string, &nodes.functions);
-		self.emit_tile_entry_point(string, main_function_node, nodes.push_constant, &nodes.workgroups);
+		self.emit_tile_entry_point(
+			string,
+			main_function_node,
+			nodes.push_constant,
+			&nodes.workgroups,
+			uses_simd_lane_id,
+		);
 
 		self.in_compute_body = previous_in_compute_body;
 		self.tile_stage_context = previous_tile_stage_context;
 		self.compute_stage_context = previous_compute_stage_context;
 	}
 
-	/// Emits the struct that holds one pixel of every tile output, one `float4` member per output at its color index.
-	fn emit_tile_outputs_struct(&mut self, string: &mut String, outputs: &[&besl::NodeId]) {
+	/// Emits the struct that holds one pixel of every tile output and reachable input attachment at its color index.
+	///
+	/// When an input attachment shares a color index with a `vec4f` output, both map to that output's member so the
+	/// implicit imageblock never declares duplicate `[[color(n)]]` fields. Returns the total emitted member count and
+	/// the member name for each reachable input attachment.
+	fn emit_tile_outputs_struct(
+		&mut self,
+		string: &mut String,
+		outputs: &[&besl::NodeId],
+	) -> (usize, Vec<(besl::NodeId, String)>) {
 		let program = self.program;
 		let formatting = ShaderFormatting::new(self.minified);
 		self.emit_named_struct_start(string, TILE_OUTPUTS_STRUCT);
+		let mut output_members: Vec<(u8, String)> = Vec::new();
 		for output in outputs {
 			let output = &program[*output];
 			let besl::Nodes::Output { name, location, .. } = output.node() else {
 				continue;
 			};
+			let mut member = String::new();
+			Self::identifier(program.text(*name)).push_to(&mut member);
+			formatting.push_indentation(string, 1);
+			let _ = write!(string, "float4 {member} [[color({location})]]");
+			formatting.push_statement_end(string);
+			output_members.push((*location, member));
+		}
+		let mut field_count = output_members.len();
+		let mut input_attachment_fields = Vec::with_capacity(self.input_attachments.len());
+		for &binding_node in &self.input_attachments {
+			let besl::Nodes::Binding {
+				name,
+				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
+				..
+			} = program[binding_node].node()
+			else {
+				continue;
+			};
+			if let Some((_, existing_member)) = output_members.iter().find(|(location, _)| location == attachment) {
+				input_attachment_fields.push((binding_node, existing_member.clone()));
+				continue;
+			}
+			let member = crate::shader::generator::binding_global(program.text(*name)).to_string();
 			formatting.push_indentation(string, 1);
 			let _ = write!(
 				string,
-				"float4 {} [[color({location})]]",
-				Self::identifier(program.text(*name))
+				"{} {member} [[color({attachment})]]",
+				input_attachment_type(texels.is_some()),
 			);
 			formatting.push_statement_end(string);
+			field_count += 1;
+			input_attachment_fields.push((binding_node, member));
 		}
 		self.emit_struct_declaration_end(string);
+		(field_count, input_attachment_fields)
 	}
 
 	pub(crate) fn generate_compute_shader(
@@ -656,6 +699,7 @@ impl<'p> Generator<'p> {
 		order: &[besl::NodeId],
 		main_function_node: &besl::NodeId,
 		maximum_mesh_threadgroups: u32,
+		uses_simd_lane_id: bool,
 	) {
 		let nodes = self.classify_nodes(order);
 		if let Some(push_constant) = nodes.push_constant {
@@ -686,6 +730,7 @@ impl<'p> Generator<'p> {
 			&nodes.task_payloads,
 			&nodes.workgroups,
 			maximum_mesh_threadgroups,
+			uses_simd_lane_id,
 		);
 
 		self.in_compute_body = previous_in_compute_body;
@@ -700,6 +745,7 @@ impl<'p> Generator<'p> {
 		maximum_vertices: u32,
 		maximum_primitives: u32,
 		uses_render_target_array_index: bool,
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let nodes = self.classify_nodes(order);
@@ -731,6 +777,7 @@ impl<'p> Generator<'p> {
 			has_task_payload: !nodes.task_payloads.is_empty(),
 			uses_render_target_array_index,
 			mesh_output_fields,
+			workgroups: self.stage_workgroups(&nodes.workgroups),
 			maximum_vertices,
 			maximum_primitives,
 		});
@@ -750,8 +797,10 @@ impl<'p> Generator<'p> {
 			has_resources,
 			nodes.push_constant,
 			!nodes.task_payloads.is_empty(),
+			&nodes.workgroups,
 			maximum_vertices,
 			maximum_primitives,
+			uses_simd_lane_id,
 		);
 
 		self.mesh_stage_context = previous_mesh_stage_context;

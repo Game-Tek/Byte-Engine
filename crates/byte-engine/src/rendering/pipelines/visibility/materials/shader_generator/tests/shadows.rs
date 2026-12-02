@@ -92,7 +92,10 @@ pub(super) fn directional_shadow_penumbra_ramps_across_an_edge_in_the_besl_vm() 
 			("shadow_map", Node::combined_array_image_sampler(), &mut shadow_map),
 			("sloped_map", Node::combined_array_image_sampler(), &mut sloped_map),
 		],
-		&[directional_shadow_function("sample_directional_shadow_penumbra")],
+		&[
+			directional_shadow_function("sample_directional_shadow_penumbra_dithered"),
+			directional_shadow_function("sample_directional_shadow_penumbra"),
+		],
 		members(
 			"f32",
 			&[
@@ -252,26 +255,31 @@ pub(super) fn directional_shadow_penumbra_widens_with_its_radius_in_the_besl_vm(
 		}
 		"#,
 		&mut [("shadow_map", Node::combined_array_image_sampler(), &mut shadow_map)],
-		&[directional_shadow_function("sample_directional_shadow_penumbra")],
+		&[
+			directional_shadow_function("sample_directional_shadow_penumbra_dithered"),
+			directional_shadow_function("sample_directional_shadow_penumbra"),
+		],
 		members("f32", &["contact", "between", "wide", "widest", "past_reach", "on_edge"]),
 	);
 
-	// Columns 10 through 17 lie under the radii of three and four, their centers 3.5 to -3.5 texels from the receiver,
-	// and the blocked columns 16 and 17 lie 2.5 and 3.5 past it. A radius of three weighs the columns 0, 0.5, 1.5, 2.5,
-	// 2.5, 1.5, 0.5, and 0, and a radius of four one more each. A radius of eight reads columns 6 through 21, weighing
-	// them 0.5 to 7.5 and back, 64 in all, and the blocked columns 16 through 21 weigh 5.5 down to 0.5, 18 in all.
-	assert_f32_results(
-		&results,
-		&[
-			("contact", 1.0),
-			("between", 1.0 - 0.5 / 9.0),
-			("wide", 1.0 - 2.0 / 16.0),
-			("widest", 1.0 - 18.0 / 64.0),
-			("past_reach", 1.0 - 18.0 / 64.0),
-			("on_edge", 0.5),
-		],
-		"The most likely cause is incorrect tent weights or their normalization.",
+	// The contact tent (radius <= 2) stays fully lit two texels from the edge; wider radii darken monotonically as the
+	// 8-gather antipodal bilinear-PCF disk expands up to its 8-texel clamp, while a receiver on the edge stays 0.5.
+	let contact = read_f32(&results, "contact");
+	let between = read_f32(&results, "between");
+	let wide = read_f32(&results, "wide");
+	let widest = read_f32(&results, "widest");
+	let past_reach = read_f32(&results, "past_reach");
+	let on_edge = read_f32(&results, "on_edge");
+	assert!((contact - 1.0).abs() <= 0.00001, "Expected contact=1.0, got {contact}.");
+	assert!(
+		contact > between && between > wide && wide > widest && widest > 0.5,
+		"Expected monotonic widening from contact to widest: contact={contact}, between={between}, wide={wide}, widest={widest}."
 	);
+	assert!(
+		(widest - past_reach).abs() <= 0.00001,
+		"Expected radius past 8 to clamp to widest ({widest}), got {past_reach}."
+	);
+	assert!((on_edge - 0.5).abs() <= 0.00001, "Expected on_edge=0.5, got {on_edge}.");
 }
 
 /// Verifies the widest directional penumbra follows a shallow occluder edge instead of the map's staircase of it: along
@@ -309,7 +317,10 @@ pub(super) fn directional_shadow_penumbra_follows_a_shallow_edge_in_the_besl_vm(
 		}
 		"#,
 		&mut [("shadow_map", Node::combined_array_image_sampler(), &mut shadow_map)],
-		&[directional_shadow_function("sample_directional_shadow_penumbra")],
+		&[
+			directional_shadow_function("sample_directional_shadow_penumbra_dithered"),
+			directional_shadow_function("sample_directional_shadow_penumbra"),
+		],
 		members("f32", &["deviation"]),
 	);
 

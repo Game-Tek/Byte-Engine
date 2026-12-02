@@ -469,3 +469,148 @@ fn mesh_output_counts_respect_execution_limits_before_resizing() {
 		}
 	);
 }
+
+#[test]
+fn screen_derivatives_compute_fine_2x2_quad_differences() {
+	let builtins = crate::Builtins::new();
+	let script = r#"
+	Result: struct {
+		dx: vec3f,
+		dy: vec3f,
+		fw: vec3f,
+		bilinear_dx: f32,
+		bilinear_dy: f32,
+		bilinear_fw: f32,
+	}
+	results: descriptor<{ type: Result[], binding: 0, access: read_write }>;
+
+	helper_dx: fn (v: vec3f) -> vec3f {
+		return dfdx(v);
+	}
+
+	main: fn (input: StageInput) -> void {
+		let x: f32 = f32(input.thread_id.x);
+		let y: f32 = f32(input.thread_id.y);
+		let linear: vec3f = vec3f(2.0 * x + 3.0 * y, 5.0 * x - y, 7.0);
+		let bilinear: f32 = x * y;
+		let idx: u32 = input.thread_idx;
+		results[idx].dx = helper_dx(linear);
+		results[idx].dy = dfdy(linear);
+		results[idx].fw = fwidth(linear);
+		results[idx].bilinear_dx = dfdx(bilinear);
+		results[idx].bilinear_dy = dfdy(bilinear);
+		results[idx].bilinear_fw = fwidth(bilinear);
+	}
+	"#;
+
+	let executable = compile_test_program(script, Program::new(&builtins));
+	let slot = ResourceSlot::new(0);
+	let mut buffer = executable.array_buffer(slot, 4);
+	let lanes = [
+		Lane {
+			thread_id: [0, 0],
+			thread_idx: 0,
+			..Lane::default()
+		},
+		Lane {
+			thread_id: [1, 0],
+			thread_idx: 1,
+			..Lane::default()
+		},
+		Lane {
+			thread_id: [0, 1],
+			thread_idx: 2,
+			..Lane::default()
+		},
+		Lane {
+			thread_id: [1, 1],
+			thread_idx: 3,
+			..Lane::default()
+		},
+	];
+	{
+		let mut descriptors = executable.bindings();
+		descriptors.bind_buffer(slot, &mut buffer);
+		executable
+			.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+			.expect("2x2 quad derivative execution should succeed");
+	}
+
+	let expected_bilinear = [
+		// (0, 0): top row dx=0, left col dy=0, fw=0
+		(0.0, 0.0, 0.0),
+		// (1, 0): top row dx=0, right col dy=1, fw=1
+		(0.0, 1.0, 1.0),
+		// (0, 1): bottom row dx=1, left col dy=0, fw=1
+		(1.0, 0.0, 1.0),
+		// (1, 1): bottom row dx=1, right col dy=1, fw=2
+		(1.0, 1.0, 2.0),
+	];
+	for (idx, (bdx, bdy, bfw)) in expected_bilinear.into_iter().enumerate() {
+		assert_eq!(buffer.read(Place::from(idx).member("dx")), Ok(Value::Vec3F([2.0, 5.0, 0.0])));
+		assert_eq!(buffer.read(Place::from(idx).member("dy")), Ok(Value::Vec3F([3.0, -1.0, 0.0])));
+		assert_eq!(buffer.read(Place::from(idx).member("fw")), Ok(Value::Vec3F([5.0, 6.0, 0.0])));
+		assert_eq!(buffer.read(Place::from(idx).member("bilinear_dx")), Ok(Value::F32(bdx)));
+		assert_eq!(buffer.read(Place::from(idx).member("bilinear_dy")), Ok(Value::F32(bdy)));
+		assert_eq!(buffer.read(Place::from(idx).member("bilinear_fw")), Ok(Value::F32(bfw)));
+	}
+
+	// Single-lane execution has no quad peers, so screen derivatives evaluate to zero.
+	let mut single = executable.array_buffer(slot, 1);
+	{
+		let mut descriptors = executable.bindings();
+		descriptors.bind_buffer(slot, &mut single);
+		executable
+			.run_main(&mut descriptors)
+			.expect("single-lane execution should succeed");
+	}
+	assert_eq!(single.read(Place::from(0).member("dx")), Ok(Value::Vec3F([0.0, 0.0, 0.0])));
+	assert_eq!(single.read(Place::from(0).member("dy")), Ok(Value::Vec3F([0.0, 0.0, 0.0])));
+	assert_eq!(single.read(Place::from(0).member("fw")), Ok(Value::Vec3F([0.0, 0.0, 0.0])));
+}
+
+#[test]
+fn divergent_screen_derivative_fails_in_workgroup() {
+	let builtins = crate::Builtins::new();
+	let script = r#"
+	out_values: descriptor<{ type: f32[], binding: 0, access: read_write }>;
+	main: fn (input: StageInput) -> void {
+		if (input.thread_idx == 0) {
+			return;
+		}
+		out_values[input.thread_idx] = dfdx(f32(input.thread_id.x));
+	}
+	"#;
+
+	let executable = compile_test_program(script, Program::new(&builtins));
+	let slot = ResourceSlot::new(0);
+	let mut buffer = executable.array_buffer(slot, 4);
+	let lanes = [
+		Lane {
+			thread_id: [0, 0],
+			thread_idx: 0,
+			..Lane::default()
+		},
+		Lane {
+			thread_id: [1, 0],
+			thread_idx: 1,
+			..Lane::default()
+		},
+		Lane {
+			thread_id: [0, 1],
+			thread_idx: 2,
+			..Lane::default()
+		},
+		Lane {
+			thread_id: [1, 1],
+			thread_idx: 3,
+			..Lane::default()
+		},
+	];
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(slot, &mut buffer);
+	let error = executable
+		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
+		.expect_err("divergent quad derivative must fail");
+	assert!(matches!(error, VmError::DivergentScreenDerivative { lane: 0, .. }));
+}

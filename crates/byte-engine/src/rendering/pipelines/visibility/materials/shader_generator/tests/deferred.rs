@@ -30,6 +30,33 @@ pub(super) fn deferred_material_evaluation_produces_valid_besl() {
 		.lighting_program(&modules)
 		.expect("the lighting program should generate");
 	besl::lex(&builtins, lighting).unwrap_or_else(|error| panic!("the lighting program should link: {error:?}"));
+	let lighting_local = material_generator_with(deferred_features())
+		.lighting_local_program(&modules)
+		.expect("the local lighting program should generate");
+	besl::lex(&builtins, lighting_local)
+		.unwrap_or_else(|error| panic!("the local lighting program should link: {error:?}"));
+}
+
+/// Verifies deferred opaque materials (both translucent and non-translucent) share the single opaque surface shader
+/// instead of splitting across two fullscreen surface draws.
+#[test]
+pub(super) fn deferred_opaque_materials_share_one_surface_shader() {
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Deferred, false, false),
+		UberVariant::BACKGROUND
+	);
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Deferred, false, true),
+		UberVariant::BACKGROUND
+	);
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Deferred, true, true),
+		UberVariant::new(true, true)
+	);
+	assert_eq!(
+		UberVariant::for_material(MaterialEvaluationMode::Uber, false, true),
+		UberVariant::new(false, true)
+	);
 }
 
 /// Verifies the G-buffer's normal packing keeps a direction within 0.07 degrees, the bound of 12:12 octahedral
@@ -194,4 +221,34 @@ pub(super) fn gbuffer_position_derivative_lands_on_the_neighbor_ray_and_the_plan
 		length > 0.0 && plane_error < length * 0.0001,
 		"The derivative leaves the plane by {plane_error} over a length of {length}. The most likely cause is a crossing computed against another plane than the triangle's."
 	);
+}
+
+/// Verifies none of a deferred bake's shaders (opaque surface, transparent fragment, or lighting) reference `lit_map`
+/// as a storage image, so `Lit` can omit `Uses::Storage` and keep hardware lossless compression on Apple Silicon.
+#[test]
+pub(super) fn deferred_programs_never_touch_lit_map_storage_image() {
+	let builtins = besl::Builtins::new();
+	let settings = ShaderGenerationSettings::fragment();
+	let assert_no_lit_map = |label: &str, program: Node<'_>| {
+		let mut lexed = besl::lex(&builtins, program).unwrap_or_else(|error| panic!("{label} should link: {error:?}"));
+		let lowered = resource_management::shader::besl::backends::platform::Generator::new()
+			.lower(&settings, &mut lexed)
+			.unwrap_or_else(|error| panic!("{label} should lower: {error}"));
+		assert!(
+			!lowered.source.contains("->lit_map") && !lowered.source.contains(".lit_map"),
+			"{label} accessed `lit_map` in lowered shader source. The most likely cause is a deferred shader still writing `Lit` via storage image instead of its fragment color attachment."
+		);
+	};
+	with_assembled_programs(deferred_features(), |variant, program| {
+		assert_no_lit_map(&format!("deferred {variant:?}"), program);
+	});
+	let modules = embedded_modules();
+	let lighting = material_generator_with(deferred_features())
+		.lighting_program(&modules)
+		.expect("the lighting program should generate");
+	assert_no_lit_map("deferred lighting", lighting);
+	let lighting_local = material_generator_with(deferred_features())
+		.lighting_local_program(&modules)
+		.expect("the local lighting program should generate");
+	assert_no_lit_map("deferred lighting local", lighting_local);
 }

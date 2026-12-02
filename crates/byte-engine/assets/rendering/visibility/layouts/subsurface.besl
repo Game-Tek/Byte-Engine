@@ -26,8 +26,7 @@ Subsurface: layer {
 	profile_scale: descriptor<{ type: Texture2D, binding: 3, access: read, sampler: texel }>;
 	// The square root of the albedo, with alpha 1 at subsurface pixels and 0 elsewhere.
 	albedo_root: descriptor<{ type: Texture2D, binding: 4, access: read, sampler: texel }>;
-	lit_map: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 5, access: read_write }>;
-	parameters: descriptor<{ type: SubsurfaceParameters, binding: 6, access: read, memory: constant }>;
+	parameters: descriptor<{ type: SubsurfaceParameters, binding: 5, access: read, memory: constant }>;
 	// The engine's spatiotemporal blue noise, its slices stacked from the top.
-	blue_noise: descriptor<{ type: Texture2D, binding: 7, access: read, sampler: texel }>;
+	blue_noise: descriptor<{ type: Texture2D, binding: 6, access: read, sampler: texel }>;
 }

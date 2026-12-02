@@ -731,7 +731,12 @@ impl CommandBufferRecording<'_> {
 	/// Returns the layout `attachment` takes for its whole render pass; see [`attachment_image_layout`].
 	pub(super) fn attachment_layout(&self, attachment: &graphics_hardware_interface::AttachmentInformation) -> vk::ImageLayout {
 		let image = self.get_image(self.get_attachment_image_handle(attachment));
-		attachment_image_layout(image.uses, attachment.format.unwrap_or(image.format_), attachment.layout)
+		attachment_image_layout(
+			image.uses,
+			attachment.format.unwrap_or(image.format_),
+			attachment.layout,
+			attachment.read_only,
+		)
 	}
 
 	/// Selects the native view of `image` that one render-pass attachment declares.
@@ -792,11 +797,17 @@ impl CommandBufferRecording<'_> {
 		for attachment in attachments {
 			let image = self.get_image(self.get_attachment_image_handle(attachment));
 			let format = attachment.format.unwrap_or(image.format_);
+			// A read-only depth attachment must use STORE_OP_NONE in Vulkan to avoid writing or discarding prior depth contents.
+			let store_op = if attachment.read_only {
+				vk::AttachmentStoreOp::NONE
+			} else {
+				to_store_operation(attachment.store)
+			};
 			let info = vk::RenderingAttachmentInfo::default()
 				.image_view(Self::attachment_image_view(attachment, image))
 				.image_layout(self.attachment_layout(attachment))
 				.load_op(to_load_operation(attachment.load))
-				.store_op(to_store_operation(attachment.store))
+				.store_op(store_op)
 				.clear_value(to_clear_value(attachment.clear_value()));
 			if format.is_depth() {
 				depth_attachment = info;

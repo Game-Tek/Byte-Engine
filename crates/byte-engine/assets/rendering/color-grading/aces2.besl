@@ -37,12 +37,6 @@ aces2_decompress: fn(value: f32) -> f32 {
 	return decompressed;
 }
 
-// The luminance, relative to the 100-nit reference, of an achromatic color with lightness `j`.
-aces2_j_to_y: fn(j: f32) -> f32 {
-	let achromatic: f32 = pow(abs(j) / 100.0, 1.0 / ACES2_CZ);
-	return abs(aces2_decompress(ACES2_A_W_J * achromatic)) / ACES2_F_L_N;
-}
-
 // The lightness of an achromatic color with luminance `y`, relative to the 100-nit reference.
 aces2_y_to_j: fn(y: f32) -> f32 {
 	let response: f32 = aces2_compress(abs(y) * ACES2_F_L_N);
@@ -62,11 +56,8 @@ aces2_reach_m: fn(h: f32) -> f32 {
 	return mix(ACES2_REACH_M[index], ACES2_REACH_M[index + 1], h - base);
 }
 
-// The rendering space's cusp colorfulness at `h`, which normalizes the chroma compression.
-aces2_chroma_compress_norm: fn(h: f32) -> f32 {
-	let radians_h: f32 = radians(h);
-	let a: f32 = cos(radians_h);
-	let b: f32 = sin(radians_h);
+// The rendering space's cusp colorfulness at `(cos_h, sin_h)`, which normalizes the chroma compression.
+aces2_chroma_compress_norm: fn(a: f32, b: f32) -> f32 {
 	let cos_2h: f32 = a * a - b * b;
 	let sin_2h: f32 = 2.0 * a * b;
 	let cos_3h: f32 = 4.0 * a * a * a - 3.0 * a;
@@ -91,15 +82,16 @@ aces2_toe: fn(x: f32, limit: f32, k1_in: f32, k2_in: f32) -> f32 {
 
 // Scales the colorfulness `m` of a color of lightness `j` to the tone-mapped lightness `tonemapped_j`, then expands
 // muted colors in the shadows and mid-tones and rolls off colorfulness in the highlights.
-aces2_chroma_compress: fn(j: f32, m: f32, h: f32, tonemapped_j: f32) -> f32 {
+aces2_chroma_compress: fn(j: f32, m: f32, cos_h: f32, sin_h: f32, reach_m: f32, tonemapped_j: f32) -> f32 {
 	if (m == 0.0) {
 		return m;
 	}
 	let nj: f32 = tonemapped_j / ACES2_LIMIT_J_MAX;
 	let snj: f32 = max(0.0, 1.0 - nj);
-	let m_norm: f32 = aces2_chroma_compress_norm(h);
-	let limit: f32 = pow(nj, ACES2_MODEL_GAMMA_INV) * aces2_reach_m(h) / m_norm;
-	let compressed: f32 = m * pow(tonemapped_j / j, ACES2_MODEL_GAMMA_INV) / m_norm;
+	let m_norm: f32 = aces2_chroma_compress_norm(cos_h, sin_h);
+	let inv_m_norm: f32 = 1.0 / m_norm;
+	let limit: f32 = pow(nj, ACES2_MODEL_GAMMA_INV) * reach_m * inv_m_norm;
+	let compressed: f32 = m * pow(tonemapped_j / j, ACES2_MODEL_GAMMA_INV) * inv_m_norm;
 	compressed = limit - aces2_toe(limit - compressed, limit - 0.001, snj * ACES2_SAT, sqrt(nj * nj + ACES2_SAT_THR));
 	compressed = aces2_toe(compressed, limit, nj * ACES2_COMPR, snj);
 	return compressed * m_norm;
@@ -210,14 +202,14 @@ aces2_gamma_entry: fn(h: f32) -> u32 {
 }
 
 // Compresses a tone-mapped color into the display gamut along lines toward a focus on the achromatic axis.
-aces2_gamut_compress: fn(jmh: vec3f) -> vec2f {
+aces2_gamut_compress: fn(jmh: vec3f, reach_m: f32) -> vec2f {
 	let j: f32 = jmh.x;
 	let m: f32 = jmh.y;
 	let h: f32 = jmh.z;
 	if (j <= 0.0) {
 		return vec2f(0.0, 0.0);
 	}
-	if (m < 0.0 || j > ACES2_LIMIT_J_MAX) {
+	if (m <= 0.0 || j > ACES2_LIMIT_J_MAX) {
 		return vec2f(j, 0.0);
 	}
 
@@ -251,7 +243,7 @@ aces2_gamut_compress: fn(jmh: vec3f) -> vec2f {
 		slope,
 		ACES2_MODEL_GAMMA_INV,
 		ACES2_LIMIT_J_MAX,
-		aces2_reach_m(h),
+		reach_m,
 		ACES2_LIMIT_J_MAX
 	);
 	let remapped_m: f32 = aces2_remap_m(m, boundary_m, reach_boundary_m);
@@ -270,20 +262,30 @@ aces2_output_transform: fn(acescg: vec3f) -> vec3f {
 	// Lightness, colorfulness, and hue in the CAM.
 	let j: f32 = 100.0 * pow(aab.x, ACES2_CZ);
 	let m: f32 = sqrt(aab.y * aab.y + aab.z * aab.z);
-	let h: f32 = atan2(aab.z, aab.y) * ACES2_DEGREES_PER_RADIAN;
-	if (h < 0.0) {
-		h = h + 360.0;
+	let cos_h: f32 = 1.0;
+	let sin_h: f32 = 0.0;
+	let h: f32 = 0.0;
+	let reach_m: f32 = 0.0;
+	if (m > 0.0) {
+		let inv_m: f32 = 1.0 / m;
+		cos_h = aab.y * inv_m;
+		sin_h = aab.z * inv_m;
+		h = atan2(aab.z, aab.y) * ACES2_DEGREES_PER_RADIAN;
+		if (h < 0.0) {
+			h = h + 360.0;
+		}
+		reach_m = aces2_reach_m(h);
 	}
 
-	// The tone scale maps the color's luminance, and its lightness follows.
-	let tonemapped_j: f32 = aces2_y_to_j(aces2_tonescale(aces2_j_to_y(j) / 100.0));
-	let compressed_m: f32 = aces2_chroma_compress(j, m, h, tonemapped_j);
-	let jm: vec2f = aces2_gamut_compress(vec3f(tonemapped_j, compressed_m, h));
+	// The tone scale maps the color's luminance, and its lightness follows. `aab.x` is already `(j / 100)^(1 / cz)`.
+	let y: f32 = abs(aces2_decompress(ACES2_A_W_J * aab.x)) / ACES2_F_L_N;
+	let tonemapped_j: f32 = aces2_y_to_j(aces2_tonescale(y / 100.0));
+	let compressed_m: f32 = aces2_chroma_compress(j, m, cos_h, sin_h, reach_m, tonemapped_j);
+	let jm: vec2f = aces2_gamut_compress(vec3f(tonemapped_j, compressed_m, h), reach_m);
 
 	// Back from the CAM to the display's RGB.
-	let radians_h: f32 = radians(h);
 	let achromatic: f32 = pow(jm.x / 100.0, 1.0 / ACES2_CZ);
-	let display_cone: vec3f = aces2_limit_aab_to_cone(vec3f(achromatic, jm.y * cos(radians_h), jm.y * sin(radians_h)));
+	let display_cone: vec3f = aces2_limit_aab_to_cone(vec3f(achromatic, jm.y * cos_h, jm.y * sin_h));
 	let display: vec3f = aces2_limit_cam16_to_rgb(
 		vec3f(aces2_decompress(display_cone.x), aces2_decompress(display_cone.y), aces2_decompress(display_cone.z))
 	);

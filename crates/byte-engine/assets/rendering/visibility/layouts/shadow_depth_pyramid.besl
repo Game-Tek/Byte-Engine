@@ -14,13 +14,16 @@ DIRECTIONAL_SHADOW_PYRAMID_CELL_SIZE: const u32 = 1 << DIRECTIONAL_SHADOW_PYRAMI
 DIRECTIONAL_SHADOW_PYRAMID_COARSE_SIDE: const u32 = 1 << (DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL - DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL);
 
 ShadowDepthPyramid: layer {
-	// Build the first level's conservative max-depth and min-depth cells for every directional cascade in one dispatch.
-	// Each thread gathers one 4x4 block of a cell, and the cell's threads combine their blocks with subgroup shuffles,
-	// so no thread waits at a barrier.
+	// Build all three levels (8x8, 16x16, and 32x32 cells) of the conservative max-depth and min-depth pyramids for
+	// every directional cascade in one single dispatch. Each 8x8 workgroup covers one 32x32 texel tile.
 	source_depth: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
 	reduced_max_depth: descriptor<{ type: StorageImage<r16>, binding: 1, access: write }>;
 	// The farthest texel of each cell, which proves a receiver that lies behind every texel of an area fully shadowed.
 	reduced_min_depth: descriptor<{ type: StorageImage<r16>, binding: 2, access: write }>;
+	reduced_max_depth_1: descriptor<{ type: StorageImage<r16>, binding: 3, access: write }>;
+	reduced_min_depth_1: descriptor<{ type: StorageImage<r16>, binding: 4, access: write }>;
+	reduced_max_depth_2: descriptor<{ type: StorageImage<r16>, binding: 5, access: write }>;
+	reduced_min_depth_2: descriptor<{ type: StorageImage<r16>, binding: 6, access: write }>;
 }
 
 ShadowDepthPyramidLevel: layer {

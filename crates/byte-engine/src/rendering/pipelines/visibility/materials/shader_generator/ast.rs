@@ -165,7 +165,7 @@ pub(super) fn material_evaluation_suffix_statements(
 ) -> Vec<Node<'static>> {
 	let mut statements = material_normal_statements(features);
 	statements.extend(material_surface_resolve_statements(visibility_features));
-	statements.extend(material_lighting_statements(visibility_features));
+	statements.extend(material_lighting_statements(visibility_features, false, false, true));
 	if !features.writes_transmission {
 		remove_statements_reading(&mut statements, "transmission");
 	}
@@ -215,10 +215,37 @@ pub(super) fn deferred_gbuffer_outputs() -> Vec<Node<'static>> {
 	.collect()
 }
 
+/// Declares the `lit_output` fragment color attachment at `location`.
+pub(super) fn lit_fragment_output(location: u8) -> Node<'static> {
+	Node::output("lit_output", "vec4f", location)
+}
+
 /// Statements that light the material outputs and write the shown debug views, without the code of every feature
 /// `visibility_features` leaves out. An uber shader's scope reads the indirect diffuse taps from its tile window.
-pub(super) fn material_lighting_statements(visibility_features: VisibilityFeatures) -> Vec<Node<'static>> {
-	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_SOURCE);
+/// When `fragment_output` is `true`, the lit color is written to the `lit_output` fragment attachment instead of the
+/// `lit_map` storage image. When `include_local_lights` is `false`, the clustered local-light loop is omitted because
+/// deferred mode evaluates local lights in a separate additive draw.
+pub(super) fn material_lighting_statements(
+	visibility_features: VisibilityFeatures,
+	fragment_output: bool,
+	deferred_transparent_ssr: bool,
+	include_local_lights: bool,
+) -> Vec<Node<'static>> {
+	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE);
+	if include_local_lights {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE));
+	}
+	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE));
+	statements.extend(parse_besl_statements(if deferred_transparent_ssr {
+		MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE
+	} else {
+		MATERIAL_REFLECTION_INLINE_SOURCE
+	}));
+	statements.extend(parse_besl_statements(if fragment_output {
+		MATERIAL_LIT_FRAGMENT_OUTPUT_SOURCE
+	} else {
+		MATERIAL_LIT_STORAGE_OUTPUT_SOURCE
+	}));
 	statements.extend(parse_besl_statements(MATERIAL_DEBUG_VIEW_SOURCE));
 	visibility_features.remove_left_out_code(&mut statements);
 	statements

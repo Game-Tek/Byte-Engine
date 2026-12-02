@@ -92,7 +92,7 @@ impl Device {
 			BlendState: blend,
 			SampleMask: u32::MAX,
 			RasterizerState: Self::rasterizer_desc(builder),
-			DepthStencilState: Self::depth_stencil_desc(depth_stencil_format, builder.depth_write),
+			DepthStencilState: Self::depth_stencil_desc(depth_stencil_format, builder.depth_write, builder.depth_compare),
 			InputLayout: D3D12_INPUT_LAYOUT_DESC {
 				pInputElementDescs: if input_elements.is_empty() {
 					std::ptr::null()
@@ -173,7 +173,7 @@ impl Device {
 			},
 			depth_stencil: PipelineStateStreamSubobject {
 				subobject_type: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
-				value: Self::depth_stencil_desc(depth_stencil_format, builder.depth_write),
+				value: Self::depth_stencil_desc(depth_stencil_format, builder.depth_write, builder.depth_compare),
 			},
 			depth_stencil_format: PipelineStateStreamSubobject {
 				subobject_type: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
@@ -289,7 +289,11 @@ impl Device {
 	}
 
 	/// Describes depth testing against the pipeline's depth attachment, if any, with stencil disabled.
-	fn depth_stencil_desc(depth_stencil_format: DXGI_FORMAT, depth_write: bool) -> D3D12_DEPTH_STENCIL_DESC {
+	fn depth_stencil_desc(
+		depth_stencil_format: DXGI_FORMAT,
+		depth_write: bool,
+		depth_compare: pipelines::raster::DepthCompare,
+	) -> D3D12_DEPTH_STENCIL_DESC {
 		let has_depth_attachment = depth_stencil_format != DXGI_FORMAT_UNKNOWN;
 		let disabled_stencil = D3D12_DEPTH_STENCILOP_DESC {
 			StencilFailOp: D3D12_STENCIL_OP_KEEP,
@@ -305,7 +309,13 @@ impl Device {
 				D3D12_DEPTH_WRITE_MASK_ZERO
 			},
 			DepthFunc: if has_depth_attachment {
-				D3D12_COMPARISON_FUNC_GREATER_EQUAL
+				match depth_compare {
+					pipelines::raster::DepthCompare::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+					pipelines::raster::DepthCompare::Equal => D3D12_COMPARISON_FUNC_EQUAL,
+					pipelines::raster::DepthCompare::NotEqual => D3D12_COMPARISON_FUNC_NOT_EQUAL,
+					pipelines::raster::DepthCompare::Greater => D3D12_COMPARISON_FUNC_GREATER,
+					pipelines::raster::DepthCompare::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+				}
 			} else {
 				D3D12_COMPARISON_FUNC_ALWAYS
 			},
@@ -415,6 +425,7 @@ impl Device {
 			pipelines::raster::BlendMode::None => (false, D3D12_BLEND_ONE, D3D12_BLEND_ZERO),
 			pipelines::raster::BlendMode::Alpha => (true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA),
 			pipelines::raster::BlendMode::Premultiplied => (true, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA),
+			pipelines::raster::BlendMode::Additive => (true, D3D12_BLEND_ONE, D3D12_BLEND_ONE),
 		};
 		D3D12_RENDER_TARGET_BLEND_DESC {
 			BlendEnable: BOOL(blend_enable as i32),

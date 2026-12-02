@@ -1,0 +1,25 @@
+// Additively upsamples half-resolution deferred transparent reflections onto `Lit`, masking strictly to transparent
+// pixels so reflections never bleed across silhouettes onto opaque surfaces.
+
+use ::byte_engine::rendering::visibility::layouts::visibility_buffer::*;
+use ::byte_engine::rendering::visibility::layouts::transparent_reflections::*;
+
+main: fn (
+	input: StageInput,
+	visibility_buffer: VisibilityBuffer,
+	transparent_reflections: TransparentReflections
+) -> output { lit_output: vec4f } {
+	let pixel: vec2u = input.pixel;
+	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel);
+	let result: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	if (instance_index != 4294967295) {
+		let extent: vec2u = image_size(visibility_buffer.instance_index);
+		let uv: vec2f = vec2f((f32(pixel.x) + 0.5) / f32(extent.x), (f32(pixel.y) + 0.5) / f32(extent.y));
+		let sampled: vec4f = texture_lod(transparent_reflections.reflection_output_sampled, uv, 0.0);
+		if (sampled.w > 0.001) {
+			let inv_w: f32 = 1.0 / sampled.w;
+			result = vec4f(sampled.x * inv_w, sampled.y * inv_w, sampled.z * inv_w, 0.0);
+		}
+	}
+	return { lit_output: result };
+}

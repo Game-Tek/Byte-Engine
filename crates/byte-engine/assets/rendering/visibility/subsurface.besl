@@ -53,22 +53,26 @@ linear_depth: fn (subsurface: Subsurface, device_depth: f32) -> f32 {
 	return subsurface.view.depth_unproject_numerator / (device_depth + subsurface.view.depth_unproject_denominator_offset);
 }
 
-main: fn (input: StageInput, subsurface: Subsurface) -> void {
-	let pixel: vec2u = input.thread_id;
-	let extent: vec2u = image_size(subsurface.lit_map);
+main: fn (input: StageInput, subsurface: Subsurface) -> output { lit_output: vec4f } {
+	let pixel: vec2u = input.pixel;
+	let extent: vec2u = texture_size(subsurface.depth);
 	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+		discard;
+	}
+	let device_depth: f32 = fetch(subsurface.depth, pixel).x;
+	if (device_depth == 0.0) {
+		discard;
 	}
 	let albedo_root: vec4f = fetch(subsurface.albedo_root, pixel);
 	if (albedo_root.w < 0.5) {
-		return;
+		discard;
 	}
 	let center_texel: vec4f = fetch(subsurface.diffuse_light, pixel);
 	let center_light: vec3f = vec3f(center_texel.x, center_texel.y, center_texel.z);
 	let scale_texel: vec4f = fetch(subsurface.profile_scale, pixel);
 	let scale: vec3f = vec3f(scale_texel.x, scale_texel.y, scale_texel.z);
 	let widest: f32 = max(max(scale.x, scale.y), scale.z);
-	let center_depth: f32 = linear_depth(subsurface, fetch(subsurface.depth, pixel).x);
+	let center_depth: f32 = linear_depth(subsurface, device_depth);
 	// Pixels per meter at the pixel's depth, which turns the disk's radii into screen offsets.
 	let pixels_per_meter: f32 = subsurface.view.projection_pixels_y / max(center_depth, 0.0001);
 
@@ -119,8 +123,7 @@ main: fn (input: StageInput, subsurface: Subsurface) -> void {
 		);
 	}
 
-	// The light leaves weighted by the albedo's other square root.
-	let lit: vec4f = image_load(subsurface.lit_map, pixel);
+	// The light leaves weighted by the albedo's other square root and adds into the lit attachment.
 	let leaving: vec3f = spread * vec3f(albedo_root.x, albedo_root.y, albedo_root.z);
-	write(subsurface.lit_map, pixel, vec4f(lit.x + leaving.x, lit.y + leaving.y, lit.z + leaving.z, 1.0));
+	return { lit_output: vec4f(leaving.x, leaving.y, leaving.z, 0.0) };
 }

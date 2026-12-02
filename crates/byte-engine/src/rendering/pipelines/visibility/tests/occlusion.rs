@@ -190,9 +190,10 @@ pub(super) fn late_pass_clears_the_record_of_instances_outside_the_view() {
 	assert_eq!(record, 0);
 }
 
-/// The occlusion pyramid base stage's 16x16 workgroup, and the tail stage's 16x8 one.
-pub(super) const HIZ_BASE_WORKGROUP_WIDTH: u32 = 16;
-pub(super) const HIZ_BASE_WORKGROUP_SIZE: usize = 256;
+/// The occlusion pyramid base stage's 8x8 workgroup, and the tail stage's 16x8 one.
+pub(super) const HIZ_BASE_WORKGROUP_WIDTH: u32 = 8;
+pub(super) const HIZ_BASE_WORKGROUP_SIZE: usize = 64;
+pub(super) const HIZ_TAIL_WORKGROUP_WIDTH: u32 = 16;
 pub(super) const HIZ_TAIL_WORKGROUP_SIZE: usize = 128;
 
 /// Returns the 16-bit floats the occlusion pyramid's seed may store for `depth`: the nearest one at or below it, and,
@@ -225,15 +226,15 @@ pub(super) fn channel(image: &Texture, width: u32, height: u32) -> Vec<f32> {
 		.collect()
 }
 
-/// Runs the occlusion pyramid base stage's one 16x16 block over a depth buffer of `width` by `height` pixels holding
-/// `depth(x, y)`, and returns mips zero through four of that block.
-pub(super) fn run_hiz_base(width: u32, height: u32, depth: impl Fn(u32, u32) -> f32) -> [Vec<f32>; 5] {
+/// Runs the occlusion pyramid base stage's one 8x8 block over a depth buffer of `width` by `height` pixels holding
+/// `depth(x, y)`, and returns mips zero through three of that block.
+pub(super) fn run_hiz_base(width: u32, height: u32, depth: impl Fn(u32, u32) -> f32) -> [Vec<f32>; 4] {
 	let program = asset!("hiz-base.besl");
 	let texels = (0..width * height)
 		.map(|index| [depth(index % width, index / width), 0.0, 0.0, 1.0])
 		.collect::<Vec<_>>();
 	let mut source = Texture::from_texels(width, height, &texels);
-	let mut levels = [16, 8, 4, 2, 1].map(|size| empty_image(size, size));
+	let mut levels = [8, 4, 2, 1].map(|size| empty_image(size, size));
 
 	let mut descriptors = program.bindings();
 	descriptors.bind_texture("source_depth", &mut source);
@@ -241,7 +242,7 @@ pub(super) fn run_hiz_base(width: u32, height: u32, depth: impl Fn(u32, u32) -> 
 		descriptors.bind_image(format!("level_{index}").as_str(), level);
 	}
 	run_workgroup_containing::<HIZ_BASE_WORKGROUP_SIZE>(&program, descriptors, HIZ_BASE_WORKGROUP_WIDTH, [0, 0]);
-	std::array::from_fn(|level| channel(&levels[level], 16 >> level, 16 >> level))
+	std::array::from_fn(|level| channel(&levels[level], 8 >> level, 8 >> level))
 }
 
 /// Verifies each seeded texel keeps the farthest depth of every pixel its footprint touches, including pixels it only
@@ -249,24 +250,26 @@ pub(super) fn run_hiz_base(width: u32, height: u32, depth: impl Fn(u32, u32) -> 
 /// four texels of the one below.
 #[test]
 pub(super) fn occlusion_pyramid_base_seeds_the_farthest_depth_and_reduces_its_block() {
-	// Forty pixels map onto sixteen texels, so every other texel straddles a pixel with its neighbor.
+	// 60x63 pixels map onto 8x8 texels (4K-like fractional ratio ~7.5x7.875), so boundary texels straddle pixels.
 	let depth = |x: u32, y: u32| (((x * 7 + y * 13) % 29) as f32 + 1.0) / 31.0;
-	let [level_0, level_1, level_2, level_3, level_4] = run_hiz_base(40, 16, depth);
+	let [level_0, level_1, level_2, level_3] = run_hiz_base(60, 63, depth);
 
 	for (index, &stored) in level_0.iter().enumerate() {
-		let [x, y] = [index as u32 % 16, index as u32 / 16];
-		let farthest = (x * 40 / 16..((x + 1) * 40).div_ceil(16))
-			.map(|pixel| depth(pixel, y))
-			.fold(1.0f32, f32::min);
+		let [x, y] = [index as u32 % 8, index as u32 / 8];
+		let mut farthest = 1.0f32;
+		for py in y * 63 / 8..((y + 1) * 63).div_ceil(8) {
+			for px in x * 60 / 8..((x + 1) * 60).div_ceil(8) {
+				farthest = farthest.min(depth(px, py));
+			}
+		}
 		assert!(
 			seeded_depths(farthest).contains(&stored),
 			"Texel ({x}, {y}) holds {stored} for a farthest depth of {farthest}. The most likely cause is a wrong footprint or a rounding toward the camera."
 		);
 	}
-	assert_eq!(level_1, farthest_of_four(&level_0, 16, 16));
-	assert_eq!(level_2, farthest_of_four(&level_1, 8, 8));
-	assert_eq!(level_3, farthest_of_four(&level_2, 4, 4));
-	assert_eq!(level_4, farthest_of_four(&level_3, 2, 2));
+	assert_eq!(level_1, farthest_of_four(&level_0, 8, 8));
+	assert_eq!(level_2, farthest_of_four(&level_1, 4, 4));
+	assert_eq!(level_3, farthest_of_four(&level_2, 2, 2));
 }
 
 /// Verifies the seed stores a depth that is a 16-bit float, including zero, exactly, and never rounds one toward the
@@ -274,7 +277,7 @@ pub(super) fn occlusion_pyramid_base_seeds_the_farthest_depth_and_reduces_its_bl
 #[test]
 pub(super) fn occlusion_pyramid_seed_never_rounds_toward_the_camera() {
 	let depths = [0.0, 0.5, 0.999_511_7, 0.1, 0.7, 0.123_456_79, 0.000_061_035_156, 0.3];
-	let [level_0, ..] = run_hiz_base(16, 16, |x, y| if y == 0 && x < 8 { depths[x as usize] } else { 1.0 });
+	let [level_0, ..] = run_hiz_base(8, 8, |x, y| if y == 0 && x < 8 { depths[x as usize] } else { 1.0 });
 
 	for (&depth, &stored) in depths.iter().zip(&level_0) {
 		assert!(
@@ -296,24 +299,24 @@ pub(super) fn occlusion_pyramid_seed_never_rounds_toward_the_camera() {
 	}
 }
 
-/// Verifies the tail stage takes a 32x16 mip four to the 2x1 top, each level the farthest of four texels below it.
+/// Verifies the tail stage takes a 64x32 mip three to the 2x1 top, each level the farthest of four texels below it.
 #[test]
 pub(super) fn occlusion_pyramid_tail_reduces_mip_four_to_the_top() {
 	let program = asset!("hiz-tail.besl");
-	let level_4: Vec<f32> = (0..32 * 16).map(|index| ((index * 11 % 37) as f32 + 1.0) / 40.0).collect();
-	let texels = level_4.iter().map(|&depth| [depth, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
-	let mut source = Texture::from_texels(32, 16, &texels);
-	let mut levels = [[16, 8], [8, 4], [4, 2], [2, 1]].map(|[width, height]| empty_image(width, height));
+	let level_3: Vec<f32> = (0..64 * 32).map(|index| ((index * 11 % 37) as f32 + 1.0) / 40.0).collect();
+	let texels = level_3.iter().map(|&depth| [depth, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
+	let mut source = Texture::from_texels(64, 32, &texels);
+	let mut levels = [[32, 16], [16, 8], [8, 4], [4, 2], [2, 1]].map(|[width, height]| empty_image(width, height));
 
 	let mut descriptors = program.bindings();
 	descriptors.bind_image("source_level", &mut source);
 	for (index, level) in levels.iter_mut().enumerate() {
-		descriptors.bind_image(format!("level_{}", index + 5).as_str(), level);
+		descriptors.bind_image(format!("level_{}", index + 4).as_str(), level);
 	}
-	run_workgroup_containing::<HIZ_TAIL_WORKGROUP_SIZE>(&program, descriptors, HIZ_BASE_WORKGROUP_WIDTH, [0, 0]);
+	run_workgroup_containing::<HIZ_TAIL_WORKGROUP_SIZE>(&program, descriptors, HIZ_TAIL_WORKGROUP_WIDTH, [0, 0]);
 
-	let mut expected = level_4;
-	for ([width, height], level) in [[32, 16], [16, 8], [8, 4], [4, 2]].into_iter().zip(&levels) {
+	let mut expected = level_3;
+	for ([width, height], level) in [[64, 32], [32, 16], [16, 8], [8, 4], [4, 2]].into_iter().zip(&levels) {
 		expected = farthest_of_four(&expected, width, height);
 		assert_eq!(
 			channel(level, width / 2, height / 2),

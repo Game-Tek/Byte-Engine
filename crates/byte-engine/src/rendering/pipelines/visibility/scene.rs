@@ -112,6 +112,8 @@ pub(crate) struct MaterialEvaluation {
 	/// Whether a material of the slot reads the opaque scene behind its surface, so a frame that draws it copies that
 	/// scene first.
 	pub(crate) reads_backdrop: bool,
+	/// Whether a material of the slot sets `subsurface_radius`, which gates the subsurface pass and storage writes.
+	pub(crate) scatters: bool,
 }
 
 /// The `RenderInfo` struct groups frame-local visibility work by the phase that consumes it.
@@ -143,6 +145,10 @@ pub struct RenderInfo {
 	pub(crate) displacement_pipeline: Option<ghi::PipelineHandle>,
 	/// The deferred lighting pipeline, once the lighting shader compiled. A deferred bake draws no frame before.
 	pub(crate) lighting_pipeline: Option<ghi::PipelineHandle>,
+	/// The additive deferred local-lights pipeline, drawn after [`Self::lighting_pipeline`] when local lights exist.
+	pub(crate) local_lighting_pipeline: Option<ghi::PipelineHandle>,
+	/// Whether this frame's light table contains any point or cone lights (non-directional).
+	pub(crate) has_local_lights: bool,
 }
 
 impl RenderInfo {
@@ -338,6 +344,13 @@ impl VisibilityScene {
 				.enumerate()
 				.map(|(index, (_, light, transform))| light_data(light, transform, shadow_for(index), ies_profiles[index].1))
 		});
+	}
+
+	/// Returns whether the scene currently contains any non-directional (point or cone) light.
+	pub(crate) fn has_local_lights(&self) -> bool {
+		self.lights
+			.iter()
+			.any(|(_, light, _)| !matches!(light, Lights::Direction(_)))
 	}
 }
 

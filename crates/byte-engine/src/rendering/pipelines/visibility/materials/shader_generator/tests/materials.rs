@@ -205,6 +205,7 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 		probe_gi: true,
 		baked_gi: true,
 		contact_shadows: true,
+		virtual_shadows: true,
 		subsurface: true,
 		shadowed_suns: 4,
 		debug_views: true,
@@ -921,7 +922,13 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			.collect(),
 	);
 	// The counts are atomic, so the results buffer is read-write.
-	root.add(vec![Node::binding("results", Node::buffer(vec![Node::member("shaded", "atomicu32[384]")]), 0, true, true)]);
+	root.add(vec![Node::binding(
+		"results",
+		Node::buffer(vec![Node::member("shaded", "atomicu32[384]")]),
+		0,
+		true,
+		true,
+	)]);
 	root.add(vec![tile_threshold_specialization()]);
 	let mut program = besl::lex(&builtins, root).expect("tile list source links");
 	let main = program.get_main().unwrap();
@@ -999,24 +1006,36 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		let mut claims = executable.buffer("material_claims");
 		let mut meshes = executable.array_buffer("meshes", 2);
 		let mut evaluations = executable.buffer("material_evaluations");
-		for (member, value) in [("material_tiles", tiles), ("material_pixels", pixels), ("material_idle_threads", idle_threads)] {
+		for (member, value) in [
+			("material_tiles", tiles),
+			("material_pixels", pixels),
+			("material_idle_threads", idle_threads),
+		] {
 			counts.write(Place::from(member).at(0), Value::U32(value)).unwrap();
 		}
 		offsets.write(0, Value::U32(3)).unwrap();
 		for (entry, [x, y]) in listed_tiles.iter().enumerate() {
-			mapping.write(3 + entry, Value::Vec2U16([*x as u16 + 1, *y as u16 + 1])).unwrap();
+			mapping
+				.write(3 + entry, Value::Vec2U16([*x as u16 + 1, *y as u16 + 1]))
+				.unwrap();
 		}
 		for (entry, pixel) in listed_pixels.iter().enumerate() {
 			mapping.write(3 + tiles as usize + entry, Value::Vec2U16(*pixel)).unwrap();
 		}
 		for mesh in [0, 1] {
-			meshes.write(Place::from(mesh).member("material"), Value::U32(mesh as u32)).unwrap();
+			meshes
+				.write(Place::from(mesh).member("material"), Value::U32(mesh as u32))
+				.unwrap();
 			evaluations.write(mesh, Value::U32(mesh as u32)).unwrap();
 		}
 		let mut push_constant = executable.push_constant_buffer();
 		let mut results = executable.buffer("results");
 
-		let order: Vec<u32> = if reversed { (0..groups).rev().collect() } else { (0..groups).collect() };
+		let order: Vec<u32> = if reversed {
+			(0..groups).rev().collect()
+		} else {
+			(0..groups).collect()
+		};
 		for group in order {
 			let mut descriptors = executable.bindings();
 			descriptors.bind_buffer("material_count", &mut counts);
@@ -1036,7 +1055,9 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			});
 			executable
 				.run_workgroup(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), &lanes)
-				.expect("The tile list source failed in the BESL VM. The most likely cause is a subgroup collective that not every lane reaches.");
+				.expect(
+					"The tile list source failed in the BESL VM. The most likely cause is a subgroup collective that not every lane reaches.",
+				);
 		}
 
 		for y in 0..HEIGHT {

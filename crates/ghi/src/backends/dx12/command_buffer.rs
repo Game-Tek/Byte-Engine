@@ -174,6 +174,49 @@ impl<'a> CommandBufferRecording<'a> {
 		self.device.record_present_preparation(self.command_buffer, present_keys);
 	}
 
+	/// Opens a DX12 raster render pass with the supplied extent and attachments.
+	fn open_render_pass(&mut self, extent: Extent, attachments: &[AttachmentInformation]) -> &mut Self {
+		AttachmentInformation::render_pass_layer_count(attachments);
+		let sequence_index = self.sequence_index();
+		let mut active_attachments = SmallVec::<[BaseImageHandle; 8]>::new();
+		for attachment in attachments {
+			let ImageOrSwapchain::Image(image) = attachment.target else {
+				continue;
+			};
+			assert!(
+				!active_attachments.contains(&image),
+				"Incompatible DX12 attachment aliases. The most likely cause is that one whole image was bound more than once as a writable render-pass attachment. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#single-queue-simultaneous-access."
+			);
+			active_attachments.push(image);
+		}
+		// Sets waiting for a bind are checked against the active attachments when the next draw binds them. Only a
+		// raster pipeline bound before the pass can draw in it; a compute pipeline left bound by earlier work can't, so
+		// its sets may hold the attachments, as a copy into an image the pass then draws on does.
+		if let Some(pipeline) = self.bound_pipeline.filter(|&pipeline| {
+			!self.bound_descriptor_sets.is_empty()
+				&& !self.descriptor_tables_dirty
+				&& self.device.pipelines[pipeline.index() as usize].kind == crate::backends::dx12::context::PipelineKind::Raster
+		}) {
+			self.device.validate_descriptor_binding_contract(
+				pipeline,
+				&self.bound_descriptor_sets,
+				sequence_index,
+				&active_attachments,
+			);
+		}
+		self.active_attachments = active_attachments;
+		self.pass_attachments.clear();
+		self.pass_attachments.extend_from_slice(attachments);
+		self.read_attachments = 0;
+		self.active_extent = Some(extent);
+
+		self.device
+			.bind_render_targets_native(self.command_buffer, attachments, sequence_index);
+		self.device.set_render_area_native(self.command_buffer, extent);
+
+		self
+	}
+
 	/// Transfers readback ownership to the queue path that will submit this command buffer.
 	pub(crate) fn finish_for_submission(&mut self) {
 		if let Some(frame_key) = self.frame_key {
@@ -233,45 +276,17 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		extent: Extent,
 		attachments: &[AttachmentInformation],
 	) -> &mut impl RasterizationRenderPassMode {
-		AttachmentInformation::render_pass_layer_count(attachments);
-		let sequence_index = self.sequence_index();
-		let mut active_attachments = SmallVec::<[BaseImageHandle; 8]>::new();
-		for attachment in attachments {
-			let ImageOrSwapchain::Image(image) = attachment.target else {
-				continue;
-			};
-			assert!(
-				!active_attachments.contains(&image),
-				"Incompatible DX12 attachment aliases. The most likely cause is that one whole image was bound more than once as a writable render-pass attachment. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#single-queue-simultaneous-access."
-			);
-			active_attachments.push(image);
-		}
-		// Sets waiting for a bind are checked against the active attachments when the next draw binds them. Only a
-		// raster pipeline bound before the pass can draw in it; a compute pipeline left bound by earlier work can't, so
-		// its sets may hold the attachments, as a copy into an image the pass then draws on does.
-		if let Some(pipeline) = self.bound_pipeline.filter(|&pipeline| {
-			!self.bound_descriptor_sets.is_empty()
-				&& !self.descriptor_tables_dirty
-				&& self.device.pipelines[pipeline.index() as usize].kind == crate::backends::dx12::context::PipelineKind::Raster
-		}) {
-			self.device.validate_descriptor_binding_contract(
-				pipeline,
-				&self.bound_descriptor_sets,
-				sequence_index,
-				&active_attachments,
-			);
-		}
-		self.active_attachments = active_attachments;
-		self.pass_attachments.clear();
-		self.pass_attachments.extend_from_slice(attachments);
-		self.read_attachments = 0;
-		self.active_extent = Some(extent);
+		self.open_render_pass(extent, attachments)
+	}
 
-		self.device
-			.bind_render_targets_native(self.command_buffer, attachments, sequence_index);
-		self.device.set_render_area_native(self.command_buffer, extent);
-
-		self
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[AttachmentInformation],
+		_tile: u32,
+		_threadgroup_memory: u32,
+	) -> &mut impl RasterizationRenderPassMode {
+		self.open_render_pass(extent, attachments)
 	}
 
 	fn discard_images(&mut self, images: &[BaseImageHandle]) {
@@ -376,6 +391,19 @@ impl CommonCommandBufferMode for CommandBufferRecording<'_> {
 impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode {
 		self.bind_pipeline(pipeline_handle)
+	}
+
+	#[allow(unreachable_code)]
+	fn bind_tile_pipeline(
+		&mut self,
+		_: PipelineHandle,
+	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
+		crate::resources::pipelines::tile::unsupported("DX12");
+		self
+	}
+
+	fn dispatch_tile_threads(&mut self) {
+		crate::resources::pipelines::tile::unsupported("DX12");
 	}
 
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]) {

@@ -298,6 +298,17 @@ pub(crate) mod utils {
 			crate::resources::pipelines::raster::FillMode::Wireframe => mtl::MTLTriangleFillMode::Lines,
 		}
 	}
+
+	/// Maps a portable depth comparison function to Metal's depth-stencil compare function.
+	pub(crate) fn depth_compare(compare: crate::resources::pipelines::raster::DepthCompare) -> mtl::MTLCompareFunction {
+		match compare {
+			crate::resources::pipelines::raster::DepthCompare::GreaterEqual => mtl::MTLCompareFunction::GreaterEqual,
+			crate::resources::pipelines::raster::DepthCompare::Equal => mtl::MTLCompareFunction::Equal,
+			crate::resources::pipelines::raster::DepthCompare::NotEqual => mtl::MTLCompareFunction::NotEqual,
+			crate::resources::pipelines::raster::DepthCompare::Greater => mtl::MTLCompareFunction::Greater,
+			crate::resources::pipelines::raster::DepthCompare::Always => mtl::MTLCompareFunction::Always,
+		}
+	}
 }
 
 pub(crate) use pipeline::*;

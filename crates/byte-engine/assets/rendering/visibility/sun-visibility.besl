@@ -1,23 +1,23 @@
-// Sun visibility: each shadowed sun's filtered shadow-map visibility times its contact shadow, for every opaque pixel,
-// with sun slot `s` in channel `s`. Material evaluation multiplies each sun by one channel of one fetch of the result.
-// Resolving the shadow map here, instead of in the material shader, keeps its many fetches in a small kernel that hides
-// their latency, and lets the GPU overlap them with the other screen-space passes. Blended surfaces lie in front of
-// this depth, so the material shader resolves the map for them, with the same filter: `sample_directional_shadow` in
-// `layouts/directional_shadows.besl`, which says how a receiver is searched, proven, and filtered. This pass takes each
-// cascade's texels and depth per meter from workgroup memory, where one lane per cascade computes them once.
+// Sun visibility: each shadowed sun's filtered shadow-map visibility for every opaque pixel, with sun slot `s` in
+// channel `s`. Contact shadows run afterward and multiply in screen-space occlusion while skipping pixels already in
+// shadow-map umbra. Material evaluation multiplies each sun by one channel of one fetch of the result.
 //
-// The receiver's plane and normal come from the pixel's triangle in the visibility buffer, and the receiver moves off
-// that triangle along its normal. A pixel every map shadows is done. Otherwise the contact-shadow trace, which dithers
-// each pixel's ray start, is smoothed by the mean of the 3x3 pixels around the pixel that lie on its surface, which
-// turns the dither into a smooth ramp. A pixel on another surface, such as a foot in front of the floor, does not
-// count, so shadows keep to their surface. Each 8x8 workgroup first loads the depth and trace of the 10x10 pixels its
-// pixels tap into workgroup memory, so every pixel's taps read shared values.
+// Each 8x8 workgroup cooperatively loads the 10x10 `visibility_depth` tile (with a 1-pixel halo) into workgroup memory
+// before the cascade-scale barrier, and reconstructs each pixel's receiver plane and normal from minimum-difference
+// depth neighbors. This avoids chasing the 6-hop visibility-buffer triangle path while preserving creases and
+// silhouettes.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::sun_visibility::*;
 use ::byte_engine::rendering::visibility::layouts::directional_shadows::*;
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
+
+// Returns the positive linear view depth for a reverse-Z device depth.
+sun_linear_depth: fn (sun_visibility: SunVisibility, device_depth: f32) -> f32 {
+	return sun_visibility.sun_visibility_parameters.depth_unproject_numerator
+		/ (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset);
+}
 
 // Returns the view-space position at continuous full-resolution pixel coordinates, where integers are pixel centers.
 sun_view_position: fn (sun_visibility: SunVisibility, pixel: vec2f, z: f32) -> vec3f {
@@ -202,40 +202,11 @@ sample_virtual_shadow: fn (
 	return lit;
 }
 
-// Per tile pixel: 1/z of the view depth, or zero without a surface; and every sun's trace, one per channel.
-shared_inverse_depth: workgroup<f32, 100>;
-shared_trace: workgroup<vec4f, 100>;
 // Per cascade of every sun, its texels per meter and its stored depth per meter, which depend only on the cascade's fit.
 shared_cascade_texels_per_meter: workgroup<f32, 16>;
 shared_cascade_depth_per_meter: workgroup<f32, 16>;
-
-CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH: const u32 = 8;
-CONTACT_SHADOW_FILTER_WORKGROUP_SIZE: const u32 = 64;
-// The workgroup's 8x8 pixels and the pixel around them that their 3x3 neighborhoods reach.
-CONTACT_SHADOW_FILTER_TILE_WIDTH: const u32 = 10;
-CONTACT_SHADOW_FILTER_TILE_SIZE: const u32 = 100;
-// A neighbor counts fully when its depth lies on the pixel's surface plane, and less the further it lies from it, down
-// to nothing at this distance relative to the pixel's depth.
-CONTACT_SHADOW_FILTER_PLANE_TOLERANCE: const f32 = 0.02;
-
-// Returns the image pixel under one tile pixel. The tile starts one pixel before the workgroup's first pixel, and a tile
-// pixel past the image repeats the image's edge.
-contact_tile_pixel: fn (workgroup_origin: vec2u, extent: vec2u, tile_index: u32) -> vec2u {
-	return vec2u(
-		min(max(workgroup_origin.x + tile_index % CONTACT_SHADOW_FILTER_TILE_WIDTH, 1) - 1, extent.x - 1),
-		min(max(workgroup_origin.y + tile_index / CONTACT_SHADOW_FILTER_TILE_WIDTH, 1) - 1, extent.y - 1)
-	);
-}
-
-// Loads one tile pixel's 1/z into workgroup memory, or zero without a surface.
-load_tile_inverse_depth: fn (sun_visibility: SunVisibility, workgroup_origin: vec2u, extent: vec2u, tile_index: u32) -> void {
-	let device_depth: f32 = fetch(sun_visibility.visibility_depth, contact_tile_pixel(workgroup_origin, extent, tile_index)).x;
-	shared_inverse_depth[tile_index] = 0.0;
-	if (device_depth != 0.0) {
-		shared_inverse_depth[tile_index] = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset)
-			/ sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
-	}
-}
+// 18x18 reverse-Z device depth tile (8x8 workgroup of 2x2 quads = 16x16 pixels + 1-pixel halo).
+shared_depth_tile: workgroup<f32, 324>;
 
 // Resolves one sun's shadow map at the pixel's receiver, from its four cascades after the camera's view. `edge0` and
 // `edge1` are the receiver's world-space triangle edges, and `normal` and `view_normal` its unit triangle normal, in
@@ -251,7 +222,8 @@ resolve_sun_shadow: fn (
 	edge0: vec3f,
 	edge1: vec3f,
 	normal: vec3f,
-	view_normal: vec3f
+	view_normal: vec3f,
+	dither: f32
 ) -> f32 {
 	let normal_offset: vec3f = directional_shadow_normal_offset(normal, dot(view_normal, vec3f(
 		sun_visibility.sun_visibility_parameters.suns[sun].x, sun_visibility.sun_visibility_parameters.suns[sun].y, sun_visibility.sun_visibility_parameters.suns[sun].z
@@ -287,33 +259,112 @@ resolve_sun_shadow: fn (
 		abs(view_position.z),
 		edge0,
 		edge1,
-		normal_offset
+		normal_offset,
+		dither
 	);
 }
 
-main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampling: VirtualShadowSampling, shadows: DirectionalShadows) -> void {
-	let pixel: vec2u = input.thread_id;
-	let extent: vec2u = image_size(sun_visibility.sun_visibility_output);
-	let sun_count: u32 = sun_visibility.sun_visibility_parameters.sun_count;
-	let local: vec2u = vec2u(
-		input.thread_idx % CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH,
-		input.thread_idx / CONTACT_SHADOW_FILTER_WORKGROUP_WIDTH
-	);
-	// The 64 lanes load the 100 tile pixels in two rounds.
-	let workgroup_origin: vec2u = pixel - local;
-	let second_tile_index: u32 = input.thread_idx + CONTACT_SHADOW_FILTER_WORKGROUP_SIZE;
-	load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, input.thread_idx);
-	if (second_tile_index < CONTACT_SHADOW_FILTER_TILE_SIZE) {
-		load_tile_inverse_depth(sun_visibility, workgroup_origin, extent, second_tile_index);
+// Interleaved gradient noise per pixel, temporally animated by `noise_offset`.
+sun_dither: fn (pixel_f: vec2f, noise_offset: f32) -> f32 {
+	return fract(52.9829189 * fract(0.06711056 * (pixel_f.x + noise_offset) + 0.00583715 * (pixel_f.y + noise_offset)));
+}
+
+// Writes one pixel of a 2x2 quad if it lies inside `extent`.
+write_sun_pixel: fn (sun_visibility: SunVisibility, pixel: vec2u, extent: vec2u, value: vec4f) -> void {
+	if (pixel.x < extent.x && pixel.y < extent.y) {
+		write(sun_visibility.sun_visibility_output, pixel, value);
 	}
-	// The bake removes this block, and with it the trace binding, when the project leaves contact shadows out.
-	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
-		shared_trace[input.thread_idx] = fetch(sun_visibility.contact_shadow_trace, contact_tile_pixel(workgroup_origin, extent, input.thread_idx));
-		if (second_tile_index < CONTACT_SHADOW_FILTER_TILE_SIZE) {
-			shared_trace[second_tile_index] = fetch(sun_visibility.contact_shadow_trace, contact_tile_pixel(workgroup_origin, extent, second_tile_index));
+}
+
+// Resolves a single pixel from the 18x18 TGSM depth tile (used for non-planar silhouette quads and multi-sun/VSM fallback).
+resolve_single_pixel: fn (
+	scene: Scene,
+	sun_visibility: SunVisibility,
+	sampling: VirtualShadowSampling,
+	shadows: DirectionalShadows,
+	pixel: vec2u,
+	tile_slot: u32,
+	extent: vec2u,
+	sun_count: u32,
+	resolve_later: bool,
+	inverse_view: mat4x3f,
+	noise_offset: f32
+) -> void {
+	if (pixel.x >= extent.x || pixel.y >= extent.y) {
+		return;
+	}
+	let device_depth: f32 = shared_depth_tile[tile_slot];
+	if (device_depth == 0.0) {
+		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+		return;
+	}
+	let center_z: f32 = sun_linear_depth(sun_visibility, device_depth);
+	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
+	let view_position: vec3f = sun_view_position(sun_visibility, pixel_f, center_z);
+	let left_d: f32 = shared_depth_tile[tile_slot - 1];
+	let right_d: f32 = shared_depth_tile[tile_slot + 1];
+	let up_d: f32 = shared_depth_tile[tile_slot - 18];
+	let down_d: f32 = shared_depth_tile[tile_slot + 18];
+	let left_diff: f32 = abs(left_d - device_depth);
+	if (left_d == 0.0 || pixel.x == 0) {
+		left_diff = 1000000000.0;
+	}
+	let right_diff: f32 = abs(right_d - device_depth);
+	if (right_d == 0.0 || pixel.x + 1 >= extent.x) {
+		right_diff = 1000000000.0;
+	}
+	let view_dx: vec3f = sun_view_position(sun_visibility, pixel_f + vec2f(1.0, 0.0), center_z) - view_position;
+	if (right_diff <= left_diff && right_diff < 1000000000.0) {
+		view_dx = sun_view_position(sun_visibility, pixel_f + vec2f(1.0, 0.0), sun_linear_depth(sun_visibility, right_d)) - view_position;
+	} else if (left_diff < 1000000000.0) {
+		view_dx = view_position - sun_view_position(sun_visibility, pixel_f - vec2f(1.0, 0.0), sun_linear_depth(sun_visibility, left_d));
+	}
+	let up_diff: f32 = abs(up_d - device_depth);
+	if (up_d == 0.0 || pixel.y == 0) {
+		up_diff = 1000000000.0;
+	}
+	let down_diff: f32 = abs(down_d - device_depth);
+	if (down_d == 0.0 || pixel.y + 1 >= extent.y) {
+		down_diff = 1000000000.0;
+	}
+	let view_dy: vec3f = sun_view_position(sun_visibility, pixel_f + vec2f(0.0, 1.0), center_z) - view_position;
+	if (down_diff <= up_diff && down_diff < 1000000000.0) {
+		view_dy = sun_view_position(sun_visibility, pixel_f + vec2f(0.0, 1.0), sun_linear_depth(sun_visibility, down_d)) - view_position;
+	} else if (up_diff < 1000000000.0) {
+		view_dy = view_position - sun_view_position(sun_visibility, pixel_f - vec2f(0.0, 1.0), sun_linear_depth(sun_visibility, up_d));
+	}
+	let world_position: vec3f = inverse_view * vec4f(view_position.x, view_position.y, view_position.z, 1.0);
+	let edge0: vec3f = inverse_view * vec4f(view_dx.x, view_dx.y, view_dx.z, 0.0);
+	let edge1: vec3f = inverse_view * vec4f(view_dy.x, view_dy.y, view_dy.z, 0.0);
+	let view_normal: vec3f = normalize(cross(view_dx, view_dy));
+	let normal: vec3f = inverse_view * vec4f(view_normal.x, view_normal.y, view_normal.z, 0.0);
+	let dither: f32 = sun_dither(pixel_f, noise_offset);
+	let suns: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	suns.x = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, 0, world_position, view_position, edge0, edge1, normal, view_normal, dither);
+	if (resolve_later) {
+		for (let sun: u32 = 1; sun < sun_count; sun = sun + 1) {
+			suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal, dither);
 		}
 	}
-	// One lane per cascade of every sun computes its scales while the tile loads; views 1 onward hold the cascades.
+	write(sun_visibility.sun_visibility_output, pixel, suns);
+}
+
+main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampling: VirtualShadowSampling, shadows: DirectionalShadows) -> void {
+	let quad: vec2u = input.thread_id;
+	let extent: vec2u = image_size(sun_visibility.sun_visibility_output);
+	let local: vec2u = vec2u(input.thread_idx % 8, input.thread_idx / 8);
+	let tile_origin: vec2u = vec2u((quad.x - local.x) * 2, (quad.y - local.y) * 2);
+	let max_coord: vec2u = vec2u(extent.x - 1, extent.y - 1);
+	// Cooperatively load the 18x18 depth tile (16x16 pixels + 1-pixel halo) before the single cascade-scale barrier.
+	for (let slot: u32 = input.thread_idx; slot < 324; slot = slot + 64) {
+		let tx: u32 = slot % 18;
+		let ty: u32 = slot / 18;
+		let sample_x: u32 = min(max(tile_origin.x + tx, 1) - 1, max_coord.x);
+		let sample_y: u32 = min(max(tile_origin.y + ty, 1) - 1, max_coord.y);
+		shared_depth_tile[slot] = fetch(sun_visibility.visibility_depth, vec2u(sample_x, sample_y)).x;
+	}
+	let sun_count: u32 = sun_visibility.sun_visibility_parameters.sun_count;
+	// One lane per cascade of every sun computes its scales once per workgroup; views 1 onward hold the cascades.
 	if (input.thread_idx < sun_count * 4) {
 		let cascade_view_projection: mat4f = scene.views.views[input.thread_idx + 1].view_projection;
 		shared_cascade_texels_per_meter[input.thread_idx] = directional_shadow_texels_per_meter(
@@ -323,96 +374,92 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	}
 	workgroup_barrier();
 
-	guard_image_bounds(sun_visibility.sun_visibility_output, pixel);
-	let device_depth: f32 = fetch(sun_visibility.visibility_depth, pixel).x;
-	if (device_depth == 0.0) {
-		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+	let base: vec2u = vec2u(quad.x * 2, quad.y * 2);
+	if (base.x >= extent.x || base.y >= extent.y) {
 		return;
 	}
-	let center_inverse_z: f32 = (device_depth + sun_visibility.sun_visibility_parameters.depth_unproject_denominator_offset) / sun_visibility.sun_visibility_parameters.depth_unproject_numerator;
-	// The receiver the shadow map sees: the pixel's view-space position from its depth, on the plane of the triangle the
-	// visibility buffer holds for the pixel. The plane comes from the triangle itself, not from neighboring depths,
-	// so it does not jump where the pixel's neighbors lie on other triangles, at creases and silhouettes. The shadow
-	// helpers take world space, as the cascades are fitted there.
-	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
-	let view_position: vec3f = sun_view_position(sun_visibility, pixel_f, 1.0 / center_inverse_z);
-	let world_position: vec3f = scene.views.views[sun_visibility.sun_visibility_parameters.camera_view].inverse_view * vec4f(view_position.x, view_position.y, view_position.z, 1.0);
-	let instance_index: u32 = image_load_u32(sun_visibility.instance_index, pixel);
-	if (instance_index == 4294967295) {
-		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+	let s00: u32 = (local.y * 2 + 1) * 18 + (local.x * 2 + 1);
+	let d00: f32 = shared_depth_tile[s00];
+	let d10: f32 = shared_depth_tile[s00 + 1];
+	let d01: f32 = shared_depth_tile[s00 + 18];
+	let d11: f32 = shared_depth_tile[s00 + 19];
+	// Sky quad early-out: skip all surface reconstruction and shadow work.
+	if (max(max(d00, d10), max(d01, d11)) == 0.0) {
+		let one: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
+		write_sun_pixel(sun_visibility, base, extent, one);
+		write_sun_pixel(sun_visibility, vec2u(base.x + 1, base.y), extent, one);
+		write_sun_pixel(sun_visibility, vec2u(base.x, base.y + 1), extent, one);
+		write_sun_pixel(sun_visibility, vec2u(base.x + 1, base.y + 1), extent, one);
 		return;
 	}
-	let mesh: Mesh = scene.meshes[instance_index];
-	// The low eight bits name the triangle within its meshlet, and the rest the meshlet.
-	let triangle_meshlet_indices: u32 = image_load_u32(sun_visibility.primitive_index, pixel);
-	let meshlet: Meshlet = scene.meshlets[triangle_meshlet_indices >> 8];
-	let primitive_index_base: u32 = (meshlet.triangle_offset + (triangle_meshlet_indices & 255)) * 3;
-	let vertex_index_base: u32 = meshlet.primitive_offset;
-	let vertex_base: u32 = instance_vertex_base(mesh.level, mesh.surface.x, scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].vertex_base);
-	let position0: vec3f = scene.vertex_positions[vertex_base + u32(scene.vertex_indices[vertex_index_base + u32(scene.primitive_indices[primitive_index_base])])];
-	let position1: vec3f = scene.vertex_positions[vertex_base + u32(scene.vertex_indices[vertex_index_base + u32(scene.primitive_indices[primitive_index_base + 1])])];
-	let position2: vec3f = scene.vertex_positions[vertex_base + u32(scene.vertex_indices[vertex_index_base + u32(scene.primitive_indices[primitive_index_base + 2])])];
-	let edge0: vec3f = mesh.model * vec4f(position1.x - position0.x, position1.y - position0.y, position1.z - position0.z, 0.0);
-	let edge1: vec3f = mesh.model * vec4f(position2.x - position0.x, position2.y - position0.y, position2.z - position0.z, 0.0);
-	// The triangle's normal. Each sun's resolve turns it to that sun's side, which the receiver's normal offset leaves on.
-	let normal: vec3f = normalize(cross(edge0, edge1));
-	let view_normal: vec3f = scene.views.views[sun_visibility.sun_visibility_parameters.camera_view].view * vec4f(normal.x, normal.y, normal.z, 0.0);
-	// Each sun's shadow-map visibility in its channel. Material evaluation never reads an unused slot's channel, so
-	// it stays zero and leaves the fully-shadowed test below to the used ones.
-	//
-	// The first sun resolves outside any loop, and the bake removes the loop over the later suns from a project that
-	// shadows one sun. The receiver's position, edges, and normal then die inside that one resolve, where its filter
-	// needs their registers. Behind a loop they stay live for the next sun, and the compiler spills them to the stack
-	// on every pixel. A project that shadows more suns compiles the resolve twice and pays that spill.
-	let suns: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	suns.x = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, 0, world_position, view_position, edge0, edge1, normal, view_normal);
+
+	let inverse_view: mat4x3f = scene.views.views[sun_visibility.sun_visibility_parameters.camera_view].inverse_view;
+	let noise_offset: f32 = 5.588238 * f32(sun_visibility.sun_visibility_parameters.noise_slice);
+	let resolve_later: bool = false;
 	if (sun_visibility.sun_visibility_parameters.later_suns != 0) {
-		for (let sun: u32 = 1; sun < sun_count; sun = sun + 1) {
-			suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal);
-		}
+		resolve_later = true;
 	}
-	// A pixel every shadow map fully shadows needs no contact shadow.
-	if (max(max(suns.x, suns.y), max(suns.z, suns.w)) <= 0.0) {
-		write(sun_visibility.sun_visibility_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+
+	// Virtual shadow maps resolve per pixel; keep standalone `if (virtual_shadows != 0)` so bake strips it cleanly.
+	if (sun_visibility.sun_visibility_parameters.virtual_shadows != 0) {
+		resolve_single_pixel(scene, sun_visibility, sampling, shadows, base, s00, extent, sun_count, resolve_later, inverse_view, noise_offset);
+		resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y), s00 + 1, extent, sun_count, resolve_later, inverse_view, noise_offset);
+		resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x, base.y + 1), s00 + 18, extent, sun_count, resolve_later, inverse_view, noise_offset);
+		resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y + 1), s00 + 19, extent, sun_count, resolve_later, inverse_view, noise_offset);
 		return;
 	}
-	// Without contact shadows, the shadow map alone shadows the pixel.
-	let result: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
-	if (sun_visibility.sun_visibility_parameters.contact_shadows != 0) {
-		// 1/z is linear across the screen on a plane. On the plane n . p = d through the pixel's triangle, with
-		// p = z (r.x x + a.x, r.y y + a.y, 1) for pixel_to_ray (r, a), 1/z changes by n.x r.x / d per pixel along x and by
-		// n.y r.y / d along y, which predicts each neighbor's depth on the pixel's own surface.
-		let plane_distance: f32 = dot(view_normal, view_position);
-		let surface_gradient: vec2f = vec2f(0.0, 0.0);
-		if (abs(plane_distance) > 0.000001 * view_position.z) {
-			let pixel_to_ray: vec4f = sun_visibility.sun_visibility_parameters.pixel_to_ray;
-			surface_gradient = vec2f(view_normal.x * pixel_to_ray.x, view_normal.y * pixel_to_ray.y) / plane_distance;
-		}
-		// The mean of the trace over the 3x3 pixels around the pixel that lie on its surface. Each 3x3 block of the
-		// trace's noise covers its range evenly, so the mean turns the dithered march into a smooth ramp, and a pixel on
-		// another surface, such as a foot in front of the floor, does not count, so shadows keep to their surface.
-		let center_index: u32 = (local.y + 1) * CONTACT_SHADOW_FILTER_TILE_WIDTH + local.x + 1;
-		let lit: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let total_weight: f32 = 0.0;
-		for (let tap_row: u32 = 0; tap_row < 3; tap_row = tap_row + 1) {
-			for (let tap_column: u32 = 0; tap_column < 3; tap_column = tap_column + 1) {
-				let tap_index: u32 = center_index + tap_row * CONTACT_SHADOW_FILTER_TILE_WIDTH + tap_column - CONTACT_SHADOW_FILTER_TILE_WIDTH - 1;
-				let tap_inverse_z: f32 = shared_inverse_depth[tap_index];
-				if (tap_inverse_z != 0.0) {
-					let offset: vec2f = vec2f(f32(tap_column), f32(tap_row)) - vec2f(1.0, 1.0);
-					let predicted_inverse_z: f32 = center_inverse_z + dot(surface_gradient, offset);
-					let plane_error: f32 = abs(tap_inverse_z - predicted_inverse_z) / center_inverse_z;
-					let weight: f32 = clamp(1.0 - plane_error / CONTACT_SHADOW_FILTER_PLANE_TOLERANCE, 0.0, 1.0);
-					lit = lit + shared_trace[tap_index] * weight;
-					total_weight = total_weight + weight;
-				}
-			}
-		}
-		// Without a neighbor on the pixel's plane, such as on a surface thinner than a pixel, the shadow map alone
-		// shadows it.
-		if (total_weight > 0.00001) {
-			result = lit / total_weight;
+
+	// Planar 2x2 quad fast path (single-sun cascaded shadows): share surface reconstruction and the coarse pyramid
+	// blocker search across all 4 pixels when the quad lies on one continuous surface (within 0.5% depth).
+	let d_min: f32 = min(min(d00, d10), min(d01, d11));
+	if (d_min > 0.0 && base.x + 1 < extent.x && base.y + 1 < extent.y && !resolve_later) {
+		let z00: f32 = sun_linear_depth(sun_visibility, d00);
+		let z10: f32 = sun_linear_depth(sun_visibility, d10);
+		let z01: f32 = sun_linear_depth(sun_visibility, d01);
+		let z11: f32 = sun_linear_depth(sun_visibility, d11);
+		let z_min: f32 = min(min(z00, z10), min(z01, z11));
+		let z_max: f32 = max(max(z00, z10), max(z01, z11));
+		if (z_max - z_min <= 0.005 * z_min) {
+			let p00_f: vec2f = vec2f(f32(base.x), f32(base.y));
+			let v00: vec3f = sun_view_position(sun_visibility, p00_f, z00);
+			let v10: vec3f = sun_view_position(sun_visibility, p00_f + vec2f(1.0, 0.0), z10);
+			let v01: vec3f = sun_view_position(sun_visibility, p00_f + vec2f(0.0, 1.0), z01);
+			let view_dx: vec3f = v10 - v00;
+			let view_dy: vec3f = v01 - v00;
+			let world_position: vec3f = inverse_view * vec4f(v00.x, v00.y, v00.z, 1.0);
+			let edge0: vec3f = inverse_view * vec4f(view_dx.x, view_dx.y, view_dx.z, 0.0);
+			let edge1: vec3f = inverse_view * vec4f(view_dy.x, view_dy.y, view_dy.z, 0.0);
+			let view_normal: vec3f = normalize(cross(view_dx, view_dy));
+			let normal: vec3f = inverse_view * vec4f(view_normal.x, view_normal.y, view_normal.z, 0.0);
+			let normal_offset: vec3f = directional_shadow_normal_offset(normal, dot(view_normal, vec3f(
+				sun_visibility.sun_visibility_parameters.suns[0].x,
+				sun_visibility.sun_visibility_parameters.suns[0].y,
+				sun_visibility.sun_visibility_parameters.suns[0].z
+			)));
+			let dithers: vec4f = vec4f(
+				sun_dither(p00_f, noise_offset),
+				sun_dither(p00_f + vec2f(1.0, 0.0), noise_offset),
+				sun_dither(p00_f + vec2f(0.0, 1.0), noise_offset),
+				sun_dither(p00_f + vec2f(1.0, 1.0), noise_offset)
+			);
+			let vis: vec4f = sample_directional_shadow_quad(
+				scene, shadows, shadows.directional_shadow_map, 1, 2, 3, 4,
+				vec4f(shared_cascade_texels_per_meter[0], shared_cascade_texels_per_meter[1], shared_cascade_texels_per_meter[2], shared_cascade_texels_per_meter[3]),
+				vec4f(shared_cascade_depth_per_meter[0], shared_cascade_depth_per_meter[1], shared_cascade_depth_per_meter[2], shared_cascade_depth_per_meter[3]),
+				sun_visibility.sun_visibility_parameters.suns[0].w,
+				world_position, abs(v00.z), edge0, edge1, normal_offset, dithers
+			);
+			write(sun_visibility.sun_visibility_output, base, vec4f(vis.x, 0.0, 0.0, 0.0));
+			write(sun_visibility.sun_visibility_output, vec2u(base.x + 1, base.y), vec4f(vis.y, 0.0, 0.0, 0.0));
+			write(sun_visibility.sun_visibility_output, vec2u(base.x, base.y + 1), vec4f(vis.z, 0.0, 0.0, 0.0));
+			write(sun_visibility.sun_visibility_output, vec2u(base.x + 1, base.y + 1), vec4f(vis.w, 0.0, 0.0, 0.0));
+			return;
 		}
 	}
-	write(sun_visibility.sun_visibility_output, pixel, suns * result);
+
+	// Non-planar silhouette / edge / multi-sun quad: resolve each pixel individually.
+	resolve_single_pixel(scene, sun_visibility, sampling, shadows, base, s00, extent, sun_count, resolve_later, inverse_view, noise_offset);
+	resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y), s00 + 1, extent, sun_count, resolve_later, inverse_view, noise_offset);
+	resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x, base.y + 1), s00 + 18, extent, sun_count, resolve_later, inverse_view, noise_offset);
+	resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y + 1), s00 + 19, extent, sun_count, resolve_later, inverse_view, noise_offset);
 }

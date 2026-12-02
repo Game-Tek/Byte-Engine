@@ -20,11 +20,15 @@ main: fn (input: StageInput) -> void {
 	let last: vec2u = extent - vec2u(1, 1);
 	let center: vec4f = fetch(gathered, pixel);
 	let color: vec3f = vec3f(center.x, center.y, center.z);
-	// Sharp pixels, the most common, skip the neighbors.
+	// Sharp pixels, the most common, skip the neighbors. Reuse the already-fetched center texel instead of re-fetching it.
 	if (center.w > 0.0) {
-		let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+		let center_weight: f32 = 0.25 * center.w;
+		let sum: vec4f = vec4f(center.x * center_weight, center.y * center_weight, center.z * center_weight, center_weight);
 		for (let row: u32 = 0; row < 3; row = row + 1) {
 			for (let column: u32 = 0; column < 3; column = column + 1) {
+				if (row == 1 && column == 1) {
+					continue;
+				}
 				// Clamped to the image; the offsets stay unsigned by adding before subtracting one.
 				let coordinate: vec2u = vec2u(min(max(pixel.x + column, 1) - 1, last.x), min(max(pixel.y + row, 1) - 1, last.y));
 				let texel: vec4f = fetch(gathered, coordinate);

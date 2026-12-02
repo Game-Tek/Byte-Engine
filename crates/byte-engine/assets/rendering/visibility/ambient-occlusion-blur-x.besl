@@ -2,6 +2,7 @@ use ::byte_engine::rendering::visibility::layouts::ambient_occlusion_blur::*;
 
 shared_linear_depth: workgroup<f32, 120>;
 shared_ao: workgroup<f32, 96>;
+shared_bent: workgroup<vec2f16, 96>;
 
 AO_BLUR_WORKGROUP_WIDTH: const u32 = 8;
 AO_BLUR_WORKGROUP_HEIGHT: const u32 = 8;
@@ -20,10 +21,6 @@ AO_BLUR_MIN_RELATIVE_SIGMA: const f32 = 0.004;
 AO_BLUR_SIGMA_VARIANCE_SCALE: const f32 = 32.0;
 AO_BLUR_VARIANCE_BLEND_SCALE: const f32 = 96.0;
 
-relative_depth_delta: fn (center_linear_depth: f32, sample_linear_depth: f32) -> f32 {
-	return (sample_linear_depth - center_linear_depth) / max(center_linear_depth, 0.0001);
-}
-
 // Returns `origin + tile_coordinate - halo` clamped to the image, for a tile texel `tile_coordinate` steps along one axis
 // from the halo's first texel. Offsets are unsigned, so the lower clamp happens before subtracting the halo.
 tiled_source_coordinate: fn (origin: u32, tile_coordinate: u32, halo: u32, extent: u32) -> u32 {
@@ -32,7 +29,7 @@ tiled_source_coordinate: fn (origin: u32, tile_coordinate: u32, halo: u32, exten
 
 // Returns the variance of the relative depth differences between the center and the nonzero texels of its 3x3
 // neighborhood, or zero with fewer than two of them. `center_index` is the center's index in the depth tile.
-compute_local_depth_variance: fn (center_index: u32, center_linear_depth: f32) -> f32 {
+compute_local_depth_variance: fn (center_index: u32, center_linear_depth: f32, inv_center_depth: f32) -> f32 {
 	let mean: f32 = 0.0;
 	let mean_sq: f32 = 0.0;
 	// The nonzero center always counts, with a zero delta that leaves both sums unchanged, so the loop skips it.
@@ -46,7 +43,7 @@ compute_local_depth_variance: fn (center_index: u32, center_linear_depth: f32) -
 			}
 			let sample_linear_depth: f32 = shared_linear_depth[first_index + y * AO_BLUR_DEPTH_TILE_WIDTH + x];
 			if (sample_linear_depth != 0.0) {
-				let delta: f32 = relative_depth_delta(center_linear_depth, sample_linear_depth);
+				let delta: f32 = (sample_linear_depth - center_linear_depth) * inv_center_depth;
 				mean = mean + delta;
 				mean_sq = mean_sq + delta * delta;
 				sample_count = sample_count + 1.0;
@@ -58,8 +55,9 @@ compute_local_depth_variance: fn (center_index: u32, center_linear_depth: f32) -
 		return 0.0;
 	}
 
-	let normalized_mean: f32 = mean / sample_count;
-	return max(mean_sq / sample_count - normalized_mean * normalized_mean, 0.0);
+	let inv_count: f32 = 1.0 / sample_count;
+	let normalized_mean: f32 = mean * inv_count;
+	return max(mean_sq * inv_count - normalized_mean * normalized_mean, 0.0);
 }
 
 main: fn (input: StageInput, ambient_occlusion_blur: AmbientOcclusionBlur) -> void {
@@ -83,6 +81,8 @@ main: fn (input: StageInput, ambient_occlusion_blur: AmbientOcclusionBlur) -> vo
 			tiled_source_coordinate(workgroup_origin.y, index / AO_BLUR_AO_TILE_WIDTH, 0, extent.y)
 		);
 		shared_ao[index] = fetch(ambient_occlusion_blur.ao_source, source_coordinate).x;
+		let bent: vec4f = fetch(ambient_occlusion_blur.bent_normal_source, source_coordinate);
+		shared_bent[index] = vec2f16(bent.x, bent.y);
 	}
 	workgroup_barrier();
 
@@ -99,8 +99,9 @@ main: fn (input: StageInput, ambient_occlusion_blur: AmbientOcclusionBlur) -> vo
 		return;
 	}
 
+	let inv_center_depth: f32 = 1.0 / max(center_linear_depth, 0.0001);
 	let center_ao: f32 = shared_ao[ao_index];
-	let local_depth_stddev: f32 = sqrt(compute_local_depth_variance(depth_index, center_linear_depth));
+	let local_depth_stddev: f32 = sqrt(compute_local_depth_variance(depth_index, center_linear_depth, inv_center_depth));
 	let blur_mix: f32 = 1.0 / (1.0 + local_depth_stddev * AO_BLUR_VARIANCE_BLEND_SCALE);
 	// Reuse the pixel-invariant bilateral scale across every depth tap.
 	let sigma_scale: f32 = 1.0 + local_depth_stddev * AO_BLUR_SIGMA_VARIANCE_SCALE;
@@ -109,11 +110,8 @@ main: fn (input: StageInput, ambient_occlusion_blur: AmbientOcclusionBlur) -> vo
 
 	let filtered_ao: f32 = center_ao * AO_BLUR_SPATIAL_WEIGHTS[0];
 	let total_weight: f32 = AO_BLUR_SPATIAL_WEIGHTS[0];
-	// The bent normal's two components across the view vector take the occlusion's weights. Its taps read the image
-	// directly rather than a shared tile, which would double the workgroup memory the occlusion's tile needs. Averaging
-	// the components is sound because each lies on a smooth hemisphere map around the view vector.
-	let center_bent_normal: vec4f = fetch(ambient_occlusion_blur.bent_normal_source, coord);
-	let filtered_bent_normal: vec4f = center_bent_normal * AO_BLUR_SPATIAL_WEIGHTS[0];
+	let center_bent: vec2f = vec2f(shared_bent[ao_index]);
+	let filtered_bent: vec2f = center_bent * AO_BLUR_SPATIAL_WEIGHTS[0];
 
 	for (let offset: u32 = 1; offset <= AO_BLUR_RADIUS; offset = offset + 1) {
 		let spatial_weight: f32 = AO_BLUR_SPATIAL_WEIGHTS[offset];
@@ -121,19 +119,21 @@ main: fn (input: StageInput, ambient_occlusion_blur: AmbientOcclusionBlur) -> vo
 		for (let side: u32 = 0; side < 2; side = side + 1) {
 			let sample_linear_depth: f32 = shared_linear_depth[depth_index + offset - 2 * offset * side];
 			if (sample_linear_depth != 0.0) {
-				let difference: f32 = abs(relative_depth_delta(center_linear_depth, sample_linear_depth));
+				let difference: f32 = (sample_linear_depth - center_linear_depth) * inv_center_depth;
 				let weight: f32 = spatial_weight * exp(0.0 - difference * difference * inverse_depth_variance_scale);
-				filtered_ao = filtered_ao + shared_ao[ao_index + offset - 2 * offset * side] * weight;
-				let tap: vec2u = vec2u(tiled_source_coordinate(coord.x, offset, 2 * offset * side, extent.x), coord.y);
-				filtered_bent_normal = filtered_bent_normal + fetch(ambient_occlusion_blur.bent_normal_source, tap) * weight;
+				let tap_index: u32 = ao_index + offset - 2 * offset * side;
+				filtered_ao = filtered_ao + shared_ao[tap_index] * weight;
+				filtered_bent = filtered_bent + vec2f(shared_bent[tap_index]) * weight;
 				total_weight = total_weight + weight;
 			}
 		}
 	}
 
-	let blurred_ao: f32 = filtered_ao / max(total_weight, 0.00001);
+	let inv_total_weight: f32 = 1.0 / max(total_weight, 0.00001);
+	let blurred_ao: f32 = filtered_ao * inv_total_weight;
 	let final_ao: f32 = mix(center_ao, blurred_ao, blur_mix);
 	write(ambient_occlusion_blur.ao_output, coord, vec4f(final_ao, 0.0, 0.0, 1.0));
-	let blurred_bent_normal: vec4f = filtered_bent_normal / max(total_weight, 0.00001);
-	write(ambient_occlusion_blur.bent_normal_output, coord, center_bent_normal + (blurred_bent_normal - center_bent_normal) * blur_mix);
+	let blurred_bent: vec2f = filtered_bent * inv_total_weight;
+	let final_bent: vec2f = center_bent + (blurred_bent - center_bent) * blur_mix;
+	write(ambient_occlusion_blur.bent_normal_output, coord, vec4f(final_bent.x, final_bent.y, 0.0, 1.0));
 }

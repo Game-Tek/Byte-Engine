@@ -171,7 +171,11 @@ impl<'p> Generator<'p> {
 			samplers,
 			push_constants,
 		};
-		if features.subgroups && !matches!(shader_compilation_settings.stage, Stages::Compute { .. }) {
+		if features.subgroups
+			&& !matches!(
+				shader_compilation_settings.stage,
+				Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. }
+			) {
 			return Err(());
 		}
 
@@ -938,6 +942,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			_ => {
 				string.push_str(match name {
 					"atan2" => "atan",
+					"dfdx" => "dFdx",
+					"dfdy" => "dFdy",
 					"is_nan" => "isnan",
 					"is_infinite" => "isinf",
 					"is_finite" => "_besl_is_finite",
@@ -1243,7 +1249,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				let _ = write!(string, ";{break_char}");
 			}
 			besl::Nodes::Workgroup { name, format, count }
-				if matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. }) =>
+				if matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. }) =>
 			{
 				let _ = write!(
 					string,

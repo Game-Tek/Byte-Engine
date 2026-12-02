@@ -37,7 +37,7 @@ SURFEL_KILL: const u32 = 255;
 SURFEL_CROWDED_CELL: const u32 = 48;
 // The most surfels one pixel reads from its cell: the first of its list, which starts with the surfels near the cell's
 // center.
-SURFEL_LOOKUP_LIMIT: const u32 = 64;
+SURFEL_LOOKUP_LIMIT: const u32 = 32;
 // A cell lists a surfel at the front of its list when the cell's center lies within this share of the surfel's lookup
 // radius, and at the back otherwise. So readers that take only a crowded list's first entries take the surfels that
 // weigh most around them, without a sort.
@@ -625,11 +625,8 @@ surfel_normalized_moments: fn (moments: vec4f) -> SurfelMoments {
 	);
 }
 
-// Returns the distance below which `surfel_moment_visibility` finds a point fully visible through a radial depth cell
-// holding `moments`, a little nearer, so rounding never crosses it. Two bounds hold there: Cantelli's inequality, which
-// the visibility's early out tests, and the lower root of the cell's second orthogonal polynomial, below which some
-// distribution with the cell's moments lies entirely beyond the point, so the four-moment bound finds no shadow. A
-// blend of cells, whose distribution mixes theirs, clears what all of its cells clear.
+// Returns the distance below which a radial depth cell holding `moments` is guaranteed clear of its nearest mode,
+// a little nearer so rounding never crosses it. Runs once per surfel in `surfel-integrate` (not in `surfel-resolve`).
 surfel_moment_clearance: fn (moments: vec4f) -> f32 {
 	let normalized: SurfelMoments = surfel_normalized_moments(moments);
 	let b1: f32 = normalized.b1;
@@ -637,8 +634,6 @@ surfel_moment_clearance: fn (moments: vec4f) -> f32 {
 	let b3: f32 = normalized.b3;
 	let variance: f32 = max(0.0, b2 - b1 * b1);
 	let clearance: f32 = b1 - sqrt(variance) * SURFEL_OCCLUSION_SKIP_DEVIATIONS;
-	// The polynomial is variance·z² - (b3 - b1·b2)·z + (b1·b3 - b2²). Below a spread of about 1% of the distances,
-	// rounding swamps its coefficients, and Cantelli's bound is close to the cell's distance anyway.
 	if (variance > 0.0001) {
 		let linear: f32 = b3 - b1 * b2;
 		let constant: f32 = b1 * b3 - b2 * b2;
@@ -648,89 +643,33 @@ surfel_moment_clearance: fn (moments: vec4f) -> f32 {
 	return clearance * normalized.scale * 0.999;
 }
 
-// Returns how visible a point `distance` meters along a direction is from a surfel, by `moments`, the radial depth of
-// the direction, which leaves the surfel's hemisphere at `cosine` to its normal.
-//
-// It is the Hamburger four-moment test of "Moment Shadow Mapping" by Christoph Peters and Reinhard Klein (2015), as
-// webgiya runs it: the moments bound how much of the cell's depth distribution lies nearer than the point, which is the
-// share of the surfel's view the point hides behind.
+// Returns how visible a point `distance` meters along a direction is from a surfel, by the first two moments
+// `(mean, mean_sq)` in `moments.xy` of the radial depth along that direction (two-moment Chebyshev / VSM upper bound
+// with grazing-angle light-bleed reduction).
 surfel_moment_visibility: fn (moments: vec4f, distance: f32, cosine: f32) -> f32 {
 	// A cell no ray reached hides nothing.
 	if (moments.w == 0.0) {
 		return 1.0;
 	}
-	let normalized: SurfelMoments = surfel_normalized_moments(moments);
-	let z: f32 = max(distance, 0.0001) / normalized.scale;
-	let b1: f32 = normalized.b1;
-	let b2: f32 = normalized.b2;
-	// A point well nearer than the cell's mean depth is visible: by Cantelli's inequality, no distribution with these
-	// first two moments puts more than SURFEL_OCCLUSION_SKIP of its mass before the point, and the four-moment bound
-	// below never exceeds that, so the solve would hide at most a few thousandths of the light.
-	let variance: f32 = max(0.0, b2 - b1 * b1);
-	if (z < b1 && variance < SURFEL_OCCLUSION_SKIP * (variance + (b1 - z) * (b1 - z))) {
+	let mean: f32 = max(0.0, moments.x);
+	if (distance <= mean) {
 		return 1.0;
 	}
-	let b3: f32 = normalized.b3;
-	let b4: f32 = normalized.b4;
-	let spread: f32 = clamp(sqrt(variance), 0.0, 1.0);
+	let diff: f32 = distance - mean;
+	let variance: f32 = max(moments.y - mean * mean, 0.000001 * mean * mean);
+	let p_max: f32 = variance / (variance + diff * diff);
+	let shadow: f32 = clamp((1.0 - p_max) * SURFEL_OCCLUSION_STRENGTH, 0.0, 1.0);
 	let bleed: f32 = clamp(
-		SURFEL_OCCLUSION_BLEED
-			+ SURFEL_OCCLUSION_SPREAD_BLEED * spread
-			+ SURFEL_OCCLUSION_GRAZING_BLEED * (1.0 - clamp(cosine, 0.0, 1.0)) * spread,
+		SURFEL_OCCLUSION_BLEED + SURFEL_OCCLUSION_GRAZING_BLEED * (1.0 - clamp(cosine, 0.0, 1.0)),
 		0.0,
 		0.99
 	);
-
-	// Solve the moment matrix [1 b1 b2; b1 b2 b3; b2 b3 b4] c = (1, z, z²) by LDLᵀ for the quadratic whose roots, with
-	// z, carry the distribution that hides the most.
-	let epsilon: f32 = 0.000001;
-	let d1: f32 = max(epsilon, b2 - b1 * b1);
-	let l21: f32 = (b3 - b2 * b1) / d1;
-	let d2: f32 = max(epsilon, b4 - b2 * b2 - l21 * l21 * d1);
-	let y1: f32 = z - b1;
-	let y2: f32 = z * z - b2 - l21 * y1;
-	let c2: f32 = y2 / d2;
-	let c1: f32 = y1 / d1 - l21 * c2;
-	let c0: f32 = 1.0 - b1 * c1 - b2 * c2;
-
-	let shadow: f32 = 0.0;
-	// Without a quadratic, or when its roots meet, the two-moment Chebyshev bound stands in.
-	let chebyshev: f32 = 0.0;
-	if (z > b1) {
-		chebyshev = 1.0 - d1 / (d1 + (z - b1) * (z - b1));
-	}
-	if (abs(c2) < epsilon) {
-		shadow = chebyshev;
-	} else {
-		let root: f32 = sqrt(max(0.0, c1 * c1 - 4.0 * c2 * c0));
-		let near: f32 = (0.0 - c1 - root) / (2.0 * c2);
-		let far: f32 = (0.0 - c1 + root) / (2.0 * c2);
-		if (near > far) {
-			let swap: f32 = near;
-			near = far;
-			far = swap;
-		}
-		if (abs(far - near) < epsilon) {
-			shadow = chebyshev;
-		} else if (z <= near) {
-			shadow = 0.0;
-		} else if (z <= far) {
-			shadow = (z * far - b1 * (z + far) + b2) / ((far - near) * max(epsilon, z - near));
-		} else {
-			shadow = 1.0 - (near * far - b1 * (near + far) + b2) / max(epsilon, (z - near) * (z - far));
-		}
-	}
-	shadow = clamp(clamp(shadow, 0.0, 1.0) * SURFEL_OCCLUSION_STRENGTH, 0.0, 1.0);
-	// Removing the bleed maps visibilities up to it to zero and stretches the rest back over [0, 1].
 	return clamp((1.0 - shadow - bleed) / (1.0 - bleed), 0.0, 1.0);
 }
 
 // Returns how visible `position` is from the surfel in `slot`, whose record is `record`, whose normal is `normal`, and
 // whose clearance is `clearance`, by its radial depth around the direction toward `position`, blended bilinearly
 // between cells.
-//
-// The GPU waits for a thread's reads at every branch, so the caller reads `clearance` with the record, which lets the
-// clearance test run before any read here, and the four cells' reads issue together, before any test of them.
 surfel_occlusion: fn (surfel_gi_set: SurfelGi, slot: u32, record: SurfelRecord, normal: vec3f, position: vec3f, clearance: f32) -> f32 {
 	// Distances count from where the surfel's rays leave, as its radial depth does.
 	let offset: vec3f = position - (record.position + normal * surfel_ray_offset(record.radius));
@@ -745,7 +684,10 @@ surfel_occlusion: fn (surfel_gi_set: SurfelGi, slot: u32, record: SurfelRecord, 
 	// A point below the surfel's plane takes the cell of the nearest direction on its horizon.
 	let horizon: vec3f = vec3f(local.x, local.y, max(local.z, 0.0));
 	let length_squared: f32 = dot(horizon, horizon);
-	let direction: vec3f = horizon * inversesqrt(max(length_squared, 0.00000001));
+	if (length_squared <= 0.00000001) {
+		return 1.0;
+	}
+	let direction: vec3f = horizon * inversesqrt(length_squared);
 	let position_in_cells: vec2f = surfel_hemisphere_to_depth_square(direction) * f32(SURFEL_DEPTH_SIDE) - vec2f(0.5, 0.5);
 	let first_x: f32 = floor(position_in_cells.x);
 	let first_y: f32 = floor(position_in_cells.y);
@@ -760,9 +702,6 @@ surfel_occlusion: fn (surfel_gi_set: SurfelGi, slot: u32, record: SurfelRecord, 
 	let cell_1: vec4f = surfel_gi_set.surfel_depths[row_0 + x_1];
 	let cell_2: vec4f = surfel_gi_set.surfel_depths[row_1 + x_0];
 	let cell_3: vec4f = surfel_gi_set.surfel_depths[row_1 + x_1];
-	if (length_squared <= 0.00000001) {
-		return 1.0;
-	}
 	// Cells no ray reached yet take no part.
 	let share_0: f32 = if (cell_0.w != 0.0) { (1.0 - fraction_x) * (1.0 - fraction_y) } else { 0.0 };
 	let share_1: f32 = if (cell_1.w != 0.0) { fraction_x * (1.0 - fraction_y) } else { 0.0 };

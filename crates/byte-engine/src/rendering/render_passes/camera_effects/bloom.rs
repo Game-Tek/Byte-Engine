@@ -954,7 +954,8 @@ mod tests {
 					original[channel] * (1.0 - data.scatter[channel]) + glow[channel]
 				}
 			});
-			assert_rgba_close(rgba(&fused, coordinate), expected, 1e-4);
+			// The fused pass stages the top level in half-float workgroup memory, matching the GPU's RGBA16F pyramid.
+			assert_rgba_close(rgba(&fused, coordinate), expected, 1e-3);
 		}
 	}
 

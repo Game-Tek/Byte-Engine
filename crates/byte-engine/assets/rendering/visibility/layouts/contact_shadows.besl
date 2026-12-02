@@ -29,4 +29,6 @@ ContactShadows: layer {
 	contact_shadow_output: descriptor<{ type: StorageImage, binding: 1, access: write }>;
 	// The opaque layer's device depth, at the resolution of the output.
 	contact_shadow_depth: descriptor<{ type: Texture2D, binding: 2, access: read }>;
+	// Shadow-map visibility written by `sun-visibility.besl`; pixels in umbra (<= 0) skip the contact-shadow ray march.
+	sun_visibility_input: descriptor<{ type: Texture2D, binding: 3, access: read }>;
 }

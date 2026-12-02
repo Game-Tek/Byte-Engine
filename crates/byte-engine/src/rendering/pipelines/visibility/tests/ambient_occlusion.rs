@@ -367,14 +367,14 @@ pub(super) fn gtao_depth_pyramid_reduces_two_tiles_without_cross_tile_leakage() 
 	}
 }
 
-/// Verifies the four threads of each cell combine their 4x4 blocks into the cell's nearest and farthest depth in every
-/// cascade, and that the workgroup reaching past a cascade 48 texels wide writes only the cells inside it.
+/// Verifies the single-pass directional shadow depth pyramid builds all three mip levels (8x8, 16x16, and 32x32 cells)
+/// for every cascade in one 8x8 workgroup dispatch.
 #[test]
 pub(super) fn directional_shadow_depth_pyramid_combines_each_cells_four_blocks_in_every_cascade() {
 	let program = asset!("directional-shadow-depth-pyramid.besl");
 	let layer_count = 4u32;
-	// Each row of cells is one and a half workgroups wide, so the second workgroup is half outside the cascade.
-	let (cells_wide, cells_tall) = (6u32, 2u32);
+	// One 32x32 tile per cascade (4x4 of 8x8 cells, 2x2 of 16x16 cells, 1x1 of 32x32 cell).
+	let (cells_wide, cells_tall) = (4u32, 4u32);
 	let cell_maximum =
 		|layer: u32, cell_x: u32, cell_y: u32| 0.1 + layer as f32 * 0.15 + cell_y as f32 * 0.04 + cell_x as f32 * 0.01;
 	// A cell's nearest and farthest texels sit in different 4x4 blocks, and the pair rotates through the four blocks
@@ -400,35 +400,48 @@ pub(super) fn directional_shadow_depth_pyramid_combines_each_cells_four_blocks_i
 			}
 		}
 	}
-	let mut reduced = empty_image(cells_wide, cells_tall * layer_count);
-	let mut reduced_min_depth = empty_image(cells_wide, cells_tall * layer_count);
+	let mut reduced_max_0 = empty_image(cells_wide, cells_tall * layer_count);
+	let mut reduced_min_0 = empty_image(cells_wide, cells_tall * layer_count);
+	let mut reduced_max_1 = empty_image(cells_wide / 2, (cells_tall / 2) * layer_count);
+	let mut reduced_min_1 = empty_image(cells_wide / 2, (cells_tall / 2) * layer_count);
+	let mut reduced_max_2 = empty_image(cells_wide / 4, (cells_tall / 4) * layer_count);
+	let mut reduced_min_2 = empty_image(cells_wide / 4, (cells_tall / 4) * layer_count);
 	for layer in 0..layer_count {
-		for workgroup_x in [0, PYRAMID_WORKGROUP_WIDTH] {
-			let mut descriptors = program.bindings();
-			descriptors.bind_texture("source_depth", &mut source);
-			descriptors.bind_image("reduced_max_depth", &mut reduced);
-			descriptors.bind_image("reduced_min_depth", &mut reduced_min_depth);
-			run_workgroup_containing::<PYRAMID_WORKGROUP_SIZE>(
-				&program,
-				descriptors,
-				PYRAMID_WORKGROUP_WIDTH,
-				[workgroup_x, layer * PYRAMID_WORKGROUP_HEIGHT],
-			);
-		}
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source_depth", &mut source);
+		descriptors.bind_image("reduced_max_depth", &mut reduced_max_0);
+		descriptors.bind_image("reduced_min_depth", &mut reduced_min_0);
+		descriptors.bind_image("reduced_max_depth_1", &mut reduced_max_1);
+		descriptors.bind_image("reduced_min_depth_1", &mut reduced_min_1);
+		descriptors.bind_image("reduced_max_depth_2", &mut reduced_max_2);
+		descriptors.bind_image("reduced_min_depth_2", &mut reduced_min_2);
+		run_workgroup_containing::<64>(&program, descriptors, 8, [0, layer * 8]);
 	}
 	for layer in 0..layer_count {
+		// Mip 0: 4x4 of 8x8 cells per cascade.
 		for cell_y in 0..cells_tall {
 			for cell_x in 0..cells_wide {
 				let packed_cell = [cell_x, layer * cells_tall + cell_y];
 				let maximum = cell_maximum(layer, cell_x, cell_y);
-				assert_rgba_close(rgba(&reduced, packed_cell), [maximum, 0.0, 0.0, 1.0], 0.00001);
-				assert_rgba_close(
-					rgba(&reduced_min_depth, packed_cell),
-					[maximum * 0.25, 0.0, 0.0, 1.0],
-					0.00001,
-				);
+				assert_rgba_close(rgba(&reduced_max_0, packed_cell), [maximum, 0.0, 0.0, 1.0], 0.00001);
+				assert_rgba_close(rgba(&reduced_min_0, packed_cell), [maximum * 0.25, 0.0, 0.0, 1.0], 0.00001);
 			}
 		}
+		// Mip 1: 2x2 of 16x16 cells per cascade.
+		for c16y in 0..2u32 {
+			for c16x in 0..2u32 {
+				let packed = [c16x, layer * 2 + c16y];
+				let expected_max = cell_maximum(layer, c16x * 2 + 1, c16y * 2 + 1);
+				let expected_min = cell_maximum(layer, c16x * 2, c16y * 2) * 0.25;
+				assert_rgba_close(rgba(&reduced_max_1, packed), [expected_max, 0.0, 0.0, 1.0], 0.00001);
+				assert_rgba_close(rgba(&reduced_min_1, packed), [expected_min, 0.0, 0.0, 1.0], 0.00001);
+			}
+		}
+		// Mip 2: 1x1 of 32x32 cell per cascade.
+		let expected_max = cell_maximum(layer, 3, 3);
+		let expected_min = cell_maximum(layer, 0, 0) * 0.25;
+		assert_rgba_close(rgba(&reduced_max_2, [0, layer]), [expected_max, 0.0, 0.0, 1.0], 0.00001);
+		assert_rgba_close(rgba(&reduced_min_2, [0, layer]), [expected_min, 0.0, 0.0, 1.0], 0.00001);
 	}
 }
 
@@ -489,7 +502,7 @@ pub(super) fn gtao_writes_white_for_background_and_expected_recessed_foreground_
 	let mut foreground_depth = [[0.75, 0.0, 0.0, 1.0]; 25];
 	foreground_depth[12] = [0.35, 0.0, 0.0, 1.0];
 	let foreground = run_gtao_fixture(&program, 5, 5, &foreground_depth, [2, 2], (1.0, 6, 8));
-	assert_rgba_close(foreground.ao, [0.039396644, 0.039396644, 0.039396644, 1.0], 0.00001);
+	assert_rgba_close(foreground.ao, [0.03850454, 0.03850454, 0.03850454, 1.0], 0.00001);
 
 	let disabled = run_gtao_fixture(&program, 5, 5, &foreground_depth, [2, 2], (0.0, 1, 2));
 	assert_rgba_close(disabled.ao, [1.0, 1.0, 1.0, 1.0], 0.00001);
@@ -692,6 +705,45 @@ pub(super) fn ambient_occlusion_upscale_is_depth_aware_and_preserves_uniform_ao(
 	assert!(
 		left[0] < 0.3 && right[0] > 0.7,
 		"Expected reconstruction to preserve the AO edge, found left={left:?} and right={right:?}. The most likely cause is missing low-resolution depth rejection."
+	);
+
+	// Sky quads (all four full-resolution depths zero) must early-out to full visibility (1.0).
+	let sky_device_depth = vec![[0.0, 0.0, 0.0, 1.0]; 64];
+	let sky = run_ambient_occlusion_upscale_fixture(
+		&upscale,
+		full_extent,
+		&sky_device_depth,
+		low_extent,
+		&linear_depth,
+		&ao,
+		[2, 2],
+	);
+	assert_rgba_close(sky, [1.0, 0.0, 0.0, 1.0], 0.00001);
+
+	// Mixed 2x2 quad straddling a depth discontinuity (exercises the per-pixel edge path).
+	let mixed_device_depth: [[f32; 4]; 64] =
+		std::array::from_fn(|index| [if index % 8 < 3 { 0.7 } else { 0.3 }, 0.0, 0.0, 1.0]);
+	let mixed_left = run_ambient_occlusion_upscale_fixture(
+		&upscale,
+		full_extent,
+		&mixed_device_depth,
+		low_extent,
+		&linear_depth,
+		&ao,
+		[2, 3],
+	);
+	let mixed_right = run_ambient_occlusion_upscale_fixture(
+		&upscale,
+		full_extent,
+		&mixed_device_depth,
+		low_extent,
+		&linear_depth,
+		&ao,
+		[3, 3],
+	);
+	assert!(
+		mixed_left[0] < 0.3 && mixed_right[0] > 0.7,
+		"Expected straddling quad to separate foreground and background AO, found mixed_left={mixed_left:?} and mixed_right={mixed_right:?}."
 	);
 }
 

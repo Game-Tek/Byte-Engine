@@ -246,8 +246,9 @@ impl Device {
 		array_layers: u32,
 		first_layer: u32,
 		layer_count: u32,
+		read_only: bool,
 	) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-		let view = self.materialize_attachment_views(resource, format, array_layers);
+		let view = self.materialize_attachment_views(resource, format, array_layers, read_only);
 		// Mapping the selection to its slot also validates the requested layers.
 		let slot = Self::attachment_descriptor_slot(array_layers, first_layer, layer_count);
 		let handle = self.descriptor_cpu_handle(&view, Self::attachment_heap_type(format), slot);
@@ -271,6 +272,7 @@ impl Device {
 		resource: &ID3D12Resource,
 		format: Formats,
 		array_layers: u32,
+		read_only: bool,
 	) -> DescriptorHeap {
 		let native_format = Self::dxgi_format(format).expect(
 			"Unsupported DX12 attachment format. The most likely cause is that the attachment uses a format without a native RTV or DSV mapping.",
@@ -278,6 +280,7 @@ impl Device {
 		let key = AttachmentViewKey {
 			resource: Self::native_resource_key(resource),
 			format: native_format.0,
+			read_only: format.is_depth() && read_only,
 		};
 		if let Some(view) = self.attachment_views.get(&key) {
 			return view.clone();
@@ -291,7 +294,7 @@ impl Device {
 			let handle = self.descriptor_cpu_handle(&heap, heap_type, slot);
 			unsafe {
 				if format.is_depth() {
-					let descriptor = Self::depth_stencil_view_desc(format, array_layers, first_layer, layer_count);
+					let descriptor = Self::depth_stencil_view_desc(format, array_layers, first_layer, layer_count, read_only);
 					self.device.CreateDepthStencilView(resource, Some(&descriptor), handle);
 				} else {
 					let descriptor = Self::render_target_view_desc(format, array_layers, first_layer, layer_count);
@@ -312,7 +315,7 @@ impl Device {
 		array_layers: u32,
 	) {
 		if uses.intersects(Uses::RenderTarget | Uses::DepthStencil) {
-			self.materialize_attachment_views(resource, format, array_layers);
+			self.materialize_attachment_views(resource, format, array_layers, false);
 		}
 	}
 
@@ -345,6 +348,10 @@ impl Device {
 		let mut targets = SmallVec::<[RenderTargetAttachment; 8]>::new();
 		for attachment in attachments {
 			let format = self.attachment_format(attachment);
+			assert!(
+				!attachment.read_only || format.is_depth(),
+				"Invalid read-only DX12 attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
+			);
 			let Some((image_handle, resource)) =
 				self.attachment_render_target_resource(command_buffer_handle, attachment, sequence_index)
 			else {
@@ -360,6 +367,7 @@ impl Device {
 				first_layer,
 				layer_count,
 				clear: Self::attachment_clear(attachment),
+				read_only: attachment.read_only,
 			});
 		}
 		if targets.is_empty() {
@@ -376,16 +384,18 @@ impl Device {
 		// Barrier call. Integer render targets transition through UAV for their clear.
 		let mut attachment_barriers = EnhancedBarrierBatch::default();
 		for target in &targets {
-			let state = if target.format.is_depth() {
-				TextureBarrierState::DEPTH_WRITE
+			let (state, writes) = if target.format.is_depth() && target.read_only {
+				(TextureBarrierState::DEPTH_READ, false)
+			} else if target.format.is_depth() {
+				(TextureBarrierState::DEPTH_WRITE, true)
 			} else if integer_clear(target).is_some() {
-				TextureBarrierState::unordered_access(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW)
+				(TextureBarrierState::unordered_access(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW), true)
 			} else {
-				TextureBarrierState::RENDER_TARGET
+				(TextureBarrierState::RENDER_TARGET, true)
 			};
 			match target.image_handle {
 				Some(image_handle) => {
-					self.transition_tracked_image_into(image_handle, &target.resource, state, true, &mut attachment_barriers);
+					self.transition_tracked_image_into(image_handle, &target.resource, state, writes, &mut attachment_barriers);
 				}
 				None => {
 					self.transition_swapchain_texture_into(&target.resource, state, &mut attachment_barriers);
@@ -405,6 +415,7 @@ impl Device {
 				target.array_layers,
 				target.first_layer,
 				target.layer_count,
+				target.read_only,
 			);
 			match (target.clear, integer_clear(target)) {
 				(Some(clear), _) if target.format.is_depth() => unsafe {
@@ -483,6 +494,7 @@ impl Device {
 					array_layers,
 					first_layer,
 					layer_count,
+					attachment.read_only,
 				);
 				if format.is_depth() {
 					depth_handle = Some(handle);

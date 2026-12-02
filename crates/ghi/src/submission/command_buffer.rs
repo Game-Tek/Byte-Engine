@@ -95,6 +95,22 @@ pub trait CommandBufferRecording: Sized {
 		attachments: &[AttachmentInformation],
 	) -> &mut impl RasterizationRenderPassMode;
 
+	/// Starts a raster render pass configured for in-pass tile dispatches on `tile` x `tile` pixel tiles, reserving
+	/// `threadgroup_memory` bytes of per-tile threadgroup storage.
+	///
+	/// Use this instead of [`Self::start_render_pass`] when the pass will also call
+	/// [`RasterizationRenderPassMode::bind_tile_pipeline`] and [`RasterizationRenderPassMode::dispatch_tile_threads`].
+	/// `tile` must be 16 or 32, matching every tile pipeline bound inside the pass, and `threadgroup_memory` must be a
+	/// multiple of 16 at least as large as any bound tile pipeline's workgroup storage. On backends without tile
+	/// functions, this starts an ordinary render pass identical to [`Self::start_render_pass`].
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[AttachmentInformation],
+		tile: u32,
+		threadgroup_memory: u32,
+	) -> &mut impl RasterizationRenderPassMode;
+
 	/// Starts a render pass that runs tile pipeline `pipeline` on `extent`, with `outputs` as its color attachments in
 	/// the order the pipeline's outputs take them.
 	///
@@ -236,6 +252,23 @@ pub trait CommonCommandBufferMode {
 pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	/// Binds a raster pipeline for subsequent draw commands in the render pass.
 	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode;
+
+	/// Binds a tile pipeline for subsequent [`Self::dispatch_tile_threads`] commands inside this open render pass.
+	///
+	/// Unlike [`CommandBufferRecording::start_tile_pass`], dispatching a tile pipeline here keeps the render pass open
+	/// so earlier raster draws can populate color attachments that the tile shader reads on-chip, and later draws can
+	/// follow in the same pass. Start the pass with [`CommandBufferRecording::start_tiled_render_pass`] and check
+	/// [`crate::context::Context::supports_tile_functions`] first; backends without tile functions panic.
+	fn bind_tile_pipeline(
+		&mut self,
+		pipeline_handle: PipelineHandle,
+	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode);
+
+	/// Runs the bound tile pipeline once for every tile of the open render pass without ending the pass.
+	///
+	/// Call [`Self::bind_tile_pipeline`] and bind its descriptor sets first. Later draws or tile dispatches in the
+	/// same render pass see the imageblock values written here. Backends without tile functions panic.
+	fn dispatch_tile_threads(&mut self);
 
 	/// Binds vertex buffers for subsequent draw commands.
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]);

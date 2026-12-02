@@ -83,27 +83,57 @@ enum LevelReduction {
 	Whole,
 }
 
+/// Maximum width or height of the source mip entering the single-pass tail (`depth-pyramid-tail.besl`), whose first
+/// reduced mip fits in its 64x64 `shared_a` workgroup buffer. Every sink up to 4K (4096x4096) enters at mip four.
+const TAIL_MAX_SOURCE_SIDE: u32 = 128;
+
+/// Maximum number of consecutive mips the single-pass tail writes in one dispatch (`level_0`..`level_7`).
+const TAIL_MAX_LEVELS: usize = 8;
+
+/// Number of starting mip indices for which [`MinDepthPyramidPass`] pre-builds tail descriptor sets (mips 4..=7,
+/// covering every sink up to 16K).
+const TAIL_START_MIP_COUNT: usize = 4;
+
+/// Names of the tail's output mip bindings in `layouts/depth_pyramid.besl`.
+const TAIL_LEVEL_NAMES: [&str; TAIL_MAX_LEVELS] = [
+	"level_0", "level_1", "level_2", "level_3", "level_4", "level_5", "level_6", "level_7",
+];
+
 /// Returns how the level pass rebuilds mip `level` of a pyramid whose mip zero is `extent` and that holds `mip_count`
 /// mips, mip zero first.
 ///
-/// The first pass reduces inside 32x32 tiles, so where a mip above has an odd side, the mips it writes past that one
-/// leave the leftover column or row out of their last column or row. Each later mip halves and so needs the level pass
-/// whole.
+/// The first pass reduces inside 16x16 tiles and folds any odd leftover column or row that stays inside the same tile.
+/// Only an odd side whose leftover falls in the next workgroup (`side % tile_dim == 1`) needs an edge fixup, and for
+/// mip four that fixup is folded into the single-pass tail when the tail starts at mip four.
 fn level_reductions(extent: Extent, mip_count: u32) -> impl Iterator<Item = LevelReduction> {
 	(0..mip_count).map(move |level| {
 		if level >= MIN_DEPTH_PYRAMID_MIP_COUNT {
 			return LevelReduction::Whole;
 		}
-		let odd_above = (0..level).any(|above| {
+		let crosses_workgroup = (0..level).any(|above| {
 			let mip = extent.mip(above);
-			mip.width() % 2 == 1 || mip.height() % 2 == 1
+			let tile = 16u32 >> above;
+			mip.width() % tile == 1 || mip.height() % tile == 1
 		});
-		if odd_above {
+		if crosses_workgroup {
 			LevelReduction::Edges
 		} else {
 			LevelReduction::Written
 		}
 	})
+}
+
+/// Returns the mip index at which the single-pass tail starts (4 for every sink up to 4K, higher only above 4K).
+fn tail_source_level(extent: Extent, mip_count: u32) -> u32 {
+	let first = MIN_DEPTH_PYRAMID_MIP_COUNT - 1;
+	let max_start = (first + TAIL_START_MIP_COUNT as u32 - 1).min(mip_count.saturating_sub(1));
+	for level in first..=max_start {
+		let mip = extent.mip(level);
+		if mip.width() <= TAIL_MAX_SOURCE_SIDE && mip.height() <= TAIL_MAX_SOURCE_SIDE {
+			return level;
+		}
+	}
+	max_start
 }
 
 /// The `ScreenViewData` struct gives half-resolution screen-space passes compact camera reconstruction constants.
@@ -186,7 +216,9 @@ pub(super) struct MinDepthPyramidPass {
 	/// For each mip past zero, the set the level pass reduces it from the mip above through. Sets past a sink's last
 	/// mip view its last mip and are never dispatched.
 	level_descriptor_sets: [ghi::DescriptorSetHandle; MAX_MIN_DEPTH_PYRAMID_MIP_COUNT as usize - 1],
-	pipelines: Pipelines<2>,
+	/// Single-pass tail descriptor sets starting at mips 4..=7, reducing up to eight remaining mips in one dispatch.
+	tail_descriptor_sets: [ghi::DescriptorSetHandle; TAIL_START_MIP_COUNT],
+	pipelines: Pipelines<3>,
 	/// The half-resolution camera constants that match the pyramid's mip zero.
 	pub(super) view_data: ghi::BufferHandle<ScreenViewData>,
 	/// The pyramid whose mips hold nearest positive linear depth from half resolution down to one texel.
@@ -198,7 +230,7 @@ impl MinDepthPyramidPass {
 	pub(super) fn pipelines(
 		&self,
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
-	) -> Option<[ghi::PipelineHandle; 2]> {
+	) -> Option<[ghi::PipelineHandle; 3]> {
 		self.pipelines.resolve(pipeline_manager)
 	}
 
@@ -256,6 +288,31 @@ impl MinDepthPyramidPass {
 				},
 			)
 		});
+		let tail_descriptor_sets = std::array::from_fn(|offset| {
+			let source_mip = MIN_DEPTH_PYRAMID_MIP_COUNT - 1 + offset as u32;
+			set_layouts::create_set(
+				context,
+				set_layouts::DEPTH_PYRAMID_TAIL,
+				"Min Depth Pyramid Tail Descriptor Set",
+				|set| {
+					let last_mip = MAX_MIN_DEPTH_PYRAMID_MIP_COUNT - 1;
+					let levels = std::array::from_fn::<_, TAIL_MAX_LEVELS, _>(|i| {
+						set.image_mip(
+							TAIL_LEVEL_NAMES[i],
+							min_depth_pyramid,
+							(source_mip + 1 + i as u32).min(last_mip),
+						)
+					});
+					[
+						set.image_mip("edge_source", min_depth_pyramid, source_mip - 1),
+						set.image_mip("source_level", min_depth_pyramid, source_mip),
+					]
+					.into_iter()
+					.chain(levels)
+					.collect::<Vec<_>>()
+				},
+			)
+		});
 		let view_descriptor_set = set_layouts::create_set(
 			context,
 			set_layouts::HALF_RESOLUTION_VIEW,
@@ -278,7 +335,11 @@ impl MinDepthPyramidPass {
 			screen_trace_descriptor_set,
 			trace_sampler,
 			level_descriptor_sets,
-			pipelines: Pipelines::request(pipeline_manager, ["depth-pyramid", "depth-pyramid-level"]),
+			tail_descriptor_sets,
+			pipelines: Pipelines::request(
+				pipeline_manager,
+				["depth-pyramid", "depth-pyramid-level", "depth-pyramid-tail"],
+			),
 			view_data,
 			min_depth_pyramid,
 		}
@@ -291,7 +352,7 @@ impl MinDepthPyramidPass {
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
-		[pipeline, level_pipeline]: [ghi::PipelineHandle; 2],
+		[pipeline, level_pipeline, tail_pipeline]: [ghi::PipelineHandle; 3],
 		fitted_suns: u32,
 	) -> impl RenderPassFunction + use<> {
 		let half_extent = sink.extent().scaled_down(2);
@@ -300,7 +361,10 @@ impl MinDepthPyramidPass {
 		frame.resize_image(self.min_depth_pyramid.into(), extent);
 		let descriptor_sets = [self.view_descriptor_set, self.descriptor_set];
 		let level_descriptor_sets = self.level_descriptor_sets;
+		let tail_descriptor_sets = self.tail_descriptor_sets;
 		let mip_count = mip_count(sink.extent());
+		let tail_start = tail_source_level(extent, mip_count);
+		let tail_levels = mip_count.saturating_sub(tail_start + 1);
 
 		move |c: &mut ghi::implementation::CommandBufferRecording| {
 			use ghi::submission::command_buffer::{
@@ -313,18 +377,41 @@ impl MinDepthPyramidPass {
 			c.write_push_constant(0, [fitted_suns]);
 			c.dispatch(ghi::DispatchExtent::new(half_extent, Extent::square(16)));
 
-			// Each later mip, and the edges the first pass leaves short, reduce from the mip above, one dispatch each.
-			let c = c.bind_compute_pipeline(level_pipeline);
+			// Only rare cross-workgroup edges (or mips above 128x128 on >4K sinks) run the single-level pass.
+			// When the single-pass tail starts at mip four, mip four's own edge fixup is folded into the tail.
+			let mut fix_tail_source_edges = false;
+			let mut bound_level = false;
 			for (level, reduction) in level_reductions(extent, mip_count).enumerate().skip(1) {
-				let mip = extent.mip(level as u32);
+				let level_u32 = level as u32;
+				if level_u32 > tail_start {
+					break;
+				}
+				if level_u32 == tail_start && tail_levels > 0 && reduction == LevelReduction::Edges {
+					fix_tail_source_edges = true;
+					continue;
+				}
+				let mip = extent.mip(level_u32);
 				let (threads, edges_only) = match reduction {
 					LevelReduction::Written => continue,
 					LevelReduction::Edges => (Extent::rectangle(mip.width() + mip.height() - 1, 1), 1u32),
 					LevelReduction::Whole => (mip, 0),
 				};
+				if !bound_level {
+					c.bind_compute_pipeline(level_pipeline);
+					bound_level = true;
+				}
 				c.bind_descriptor_sets(&[level_descriptor_sets[level - 1]]);
 				c.write_push_constant(0, [edges_only]);
 				c.dispatch(ghi::DispatchExtent::new(threads, Extent::square(8)));
+			}
+
+			// Single-pass tail: reduces all remaining mips down to 1x1 in one 16x16 workgroup.
+			if tail_levels > 0 {
+				let c = c.bind_compute_pipeline(tail_pipeline);
+				let tail_index = (tail_start - (MIN_DEPTH_PYRAMID_MIP_COUNT - 1)) as usize;
+				c.bind_descriptor_sets(&[tail_descriptor_sets[tail_index]]);
+				c.write_push_constant(0, [tail_levels, fix_tail_source_edges as u32]);
+				c.dispatch(ghi::DispatchExtent::new(Extent::square(16), Extent::square(16)));
 			}
 			c.end_region();
 		}
@@ -354,28 +441,32 @@ mod tests {
 		}
 	}
 
-	/// Verifies the chain runs to one texel, and that the level pass rebuilds every mip past the first pass's whole and,
-	/// of the first pass's, the edges of those below an odd side.
+	/// Verifies 4K (3840x2036) and 1080p (1920x1080) fold all in-workgroup odd edges inside the base pass so only mip 4's
+	/// cross-workgroup edge remains (which the single-pass tail handles inline), giving 2 total dispatches.
 	#[test]
 	fn level_reductions_cover_the_whole_chain_and_the_first_pass_leftovers() {
 		use LevelReduction::{Edges, Whole, Written};
-		// Half of 2036 is 1018, which halves to 509, odd, so mips two through four lose its leftover row.
+		// Half of 2036 is 1018 -> 509 (509 % 8 = 5, in-WG) -> 254 -> 127 (127 % 2 = 1, cross-WG at mip 4 only).
 		let sink = Extent::rectangle(3840, 2036);
+		let extent = pyramid_extent(sink.scaled_down(2));
 		assert_eq!(mip_count(sink), 11);
-		let reductions: Vec<_> = level_reductions(pyramid_extent(sink.scaled_down(2)), mip_count(sink)).collect();
+		assert_eq!(tail_source_level(extent, mip_count(sink)), 4);
+		let reductions: Vec<_> = level_reductions(extent, mip_count(sink)).collect();
 		assert_eq!(
 			reductions,
 			[
-				Written, Written, Edges, Edges, Edges, Whole, Whole, Whole, Whole, Whole, Whole
+				Written, Written, Written, Written, Edges, Whole, Whole, Whole, Whole, Whole, Whole
 			]
 		);
-		// Half of 1080 is 540, then 270 and 135, odd, so only mips three and four do.
+		// Half of 1080 is 540 -> 270 -> 135 (135 % 4 = 3, in-WG) -> 67 (67 % 2 = 1, cross-WG at mip 4 only).
 		let sink = Extent::rectangle(1920, 1080);
+		let extent = pyramid_extent(sink.scaled_down(2));
 		assert_eq!(mip_count(sink), 10);
-		let reductions: Vec<_> = level_reductions(pyramid_extent(sink.scaled_down(2)), mip_count(sink)).collect();
+		assert_eq!(tail_source_level(extent, mip_count(sink)), 4);
+		let reductions: Vec<_> = level_reductions(extent, mip_count(sink)).collect();
 		assert_eq!(
 			reductions,
-			[Written, Written, Written, Edges, Edges, Whole, Whole, Whole, Whole, Whole]
+			[Written, Written, Written, Written, Edges, Whole, Whole, Whole, Whole, Whole]
 		);
 	}
 

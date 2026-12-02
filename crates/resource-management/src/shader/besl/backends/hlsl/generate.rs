@@ -49,7 +49,9 @@ impl<'p> Generator<'p> {
 		crate::shader::generator::validate_workgroup_storage_stage(program, &shader_compilation_settings.stage, &order)?;
 		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, &order)?;
 		let requirements = intrinsic_requirements(program, &order);
-		if requirements.uses_subgroup_intrinsics && !matches!(self.stage, Stages::Compute { .. }) {
+		if requirements.uses_subgroup_intrinsics
+			&& !matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. })
+		{
 			return Err(());
 		}
 		self.mesh_uses_render_target_array_index = requirements.uses_render_target_array_index;

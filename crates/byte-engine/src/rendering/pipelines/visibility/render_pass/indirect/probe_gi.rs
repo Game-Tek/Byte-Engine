@@ -19,16 +19,16 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
-use super::super::super::loader::ResidentEnvironment;
 use super::super::super::layout::shader_data::LightingData;
+use super::super::super::loader::ResidentEnvironment;
 use super::super::device_buffer;
 use super::super::min_depth_pyramid::MinDepthPyramidPass;
-use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
 use super::super::{ComputeStage, IndirectDiffuseTargets, Pipelines};
+use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING;
-use crate::rendering::pipelines::visibility::materials::features::PROBE_GI_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::PROBE_GI_PIPELINES;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
 /// The probes of one cascade along each axis, and the cascades. Match `PROBE_GRID_X`, `PROBE_GRID_Y`, `PROBE_GRID_Z`, and
@@ -277,8 +277,9 @@ impl ProbeVolume {
 		let list: ghi::BufferHandle<[u32]> = context.build_buffer(device_buffer("Probe List", probe_budget));
 		let ray_results: ghi::BufferHandle<[ProbeRayResult]> =
 			context.build_buffer(device_buffer("Probe Ray Results", ray_budget));
-		let schedule = context
-			.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Probe Schedule"));
+		let schedule = context.build_buffer(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Probe Schedule"),
+		);
 		// Each frame copies the schedule here, so the CPU reads a completed frame's copy while later frames run.
 		let schedule_readback = context.build_buffer(super::super::readback_buffer("Probe Schedule Readback"));
 		// One tile per probe: the tiles of a cascade's x and y run along a row, its z along the rows, cascade after

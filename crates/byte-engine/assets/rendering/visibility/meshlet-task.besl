@@ -6,12 +6,26 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::occlusion::*;
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
-// Up to six views of each of the workgroup's 32 meshlets, then the workgroup's work, then each lane's level steps.
-// `scene_records` gives the format.
-meshlet_instances: task_payload<u32, 225>;
+// Compact payload of 97 words (388 bytes): 96 words holding up to 192 packed 12-bit entries plus up to 96 group
+// start indices, followed by the workgroup's work word. `scene_records` gives the format.
+meshlet_instances: task_payload<u32, 97>;
 visible_count: workgroup<atomicu32>;
 // The late pass's unoccluded meshlets, one bit per lane.
 unoccluded_meshlets: workgroup<atomicu32>;
+// Workgroup-local staging of kept entries (with vertex and triangle counts) before packing into the compact payload.
+staged_entries: workgroup<u32, 192>;
+// Parallel prefix sums of vertex and triangle counts across one 32-entry chunk during group packing.
+scan_vertices: workgroup<u32, 32>;
+scan_triangles: workgroup<u32, 32>;
+// Precomputed normalized frustum planes (6 per view, up to 6 views = 36) and world-space view positions, computed once
+// per workgroup by lanes `0..view_count` instead of extracting and normalizing 6 planes per instance and per meshlet.
+cached_frustum: workgroup<vec4f, 36>;
+cached_eye: workgroup<vec3f, 6>;
+// Single-instance (`!shared`) workgroup state computed once by lane 0 and broadcast to all 32 lanes:
+// `[0]` = visible view mask, `[1]` = packed level steps, `[2]` = whether the model matrix is invertible,
+// and `shared_cam_obj` holds the camera position in object space per view.
+shared_state: workgroup<u32, 3>;
+shared_cam_obj: workgroup<vec3f, 6>;
 
 // One dispatch draws `view_count` consecutive views, from `view_base`, into layers from `layer_base`. The camera's
 // visibility pass is a batch of one view. `occlusion_phase` selects one of the `OCCLUSION_*` culling phases, or zero to
@@ -69,28 +83,29 @@ meshlet_sphere: fn(bounds: vec2u, level_sphere: vec4f) -> vec4f {
 	return vec4f(center.x, center.y, center.z, f32(bounds.y >> 16) / 65535.0 * level_sphere.w);
 }
 
-// Returns whether a sphere reaches the positive side of a plane, after normalizing the plane.
-sphere_intersects_plane: fn(plane: vec4f, sphere: vec4f) -> bool {
+// Normalizes a frustum plane equation `dot(n, p) + d >= 0` so `length(n) == 1`.
+normalize_plane: fn(plane: vec4f) -> vec4f {
 	let normal: vec3f = vec3f(plane.x, plane.y, plane.z);
 	let scale: f32 = inversesqrt(max(dot(normal, normal), 0.000000000001));
-	return dot(vec3f(sphere.x, sphere.y, sphere.z), normal * scale) + plane.w * scale >= 0.0 - sphere.w;
+	return plane * scale;
 }
 
-// Returns whether a world-space sphere may show in the view `view_projection` projects: no frustum plane has it wholly
-// outside.
-sphere_is_visible: fn(view_projection: mat4f, sphere: vec4f) -> bool {
-	let m: mat4f = view_projection;
-	let row0: vec4f = vec4f(m[0].x, m[1].x, m[2].x, m[3].x);
-	let row1: vec4f = vec4f(m[0].y, m[1].y, m[2].y, m[3].y);
-	let row2: vec4f = vec4f(m[0].z, m[1].z, m[2].z, m[3].z);
-	let row3: vec4f = vec4f(m[0].w, m[1].w, m[2].w, m[3].w);
-
-	return sphere_intersects_plane(row3 + row0, sphere)
-		&& sphere_intersects_plane(row3 - row0, sphere)
-		&& sphere_intersects_plane(row3 - row1, sphere)
-		&& sphere_intersects_plane(row3 + row1, sphere)
-		&& sphere_intersects_plane(row2, sphere)
-		&& sphere_intersects_plane(row3 - row2, sphere);
+// Tests a world-space sphere against the six pre-normalized frustum planes stored at `cached_frustum[plane_base..+6]`.
+sphere_is_visible_planes: fn(plane_base: u32, sphere: vec4f) -> bool {
+	let c: vec3f = vec3f(sphere.x, sphere.y, sphere.z);
+	let neg_r: f32 = 0.0 - sphere.w;
+	let p0: vec4f = cached_frustum[plane_base];
+	if (dot(c, vec3f(p0.x, p0.y, p0.z)) + p0.w < neg_r) { return false; }
+	let p1: vec4f = cached_frustum[plane_base + 1];
+	if (dot(c, vec3f(p1.x, p1.y, p1.z)) + p1.w < neg_r) { return false; }
+	let p2: vec4f = cached_frustum[plane_base + 2];
+	if (dot(c, vec3f(p2.x, p2.y, p2.z)) + p2.w < neg_r) { return false; }
+	let p3: vec4f = cached_frustum[plane_base + 3];
+	if (dot(c, vec3f(p3.x, p3.y, p3.z)) + p3.w < neg_r) { return false; }
+	let p4: vec4f = cached_frustum[plane_base + 4];
+	if (dot(c, vec3f(p4.x, p4.y, p4.z)) + p4.w < neg_r) { return false; }
+	let p5: vec4f = cached_frustum[plane_base + 5];
+	return dot(c, vec3f(p5.x, p5.y, p5.z)) + p5.w >= neg_r;
 }
 
 // Returns whether a world-space sphere spans at least `minimum_extent` of an orthographic view's normalized device x.
@@ -99,6 +114,20 @@ sphere_is_visible: fn(view_projection: mat4f, sphere: vec4f) -> bool {
 sphere_is_wide_enough: fn(view_projection: mat4f, sphere: vec4f, minimum_extent: f32) -> bool {
 	let row0: vec3f = vec3f(view_projection[0].x, view_projection[1].x, view_projection[2].x);
 	return 2.0 * sphere.w * sqrt(dot(row0, row0)) >= minimum_extent;
+}
+
+// Tests a meshlet's packed normal cone against a camera position already transformed into object space.
+cone_allows_rendering_object: fn(cone: u32, sphere: vec4f, camera_position_object: vec3f) -> bool {
+	let cone_axis: vec3f = vec3f(
+		decode_snorm8(cone, 0),
+		decode_snorm8(cone, 8),
+		decode_snorm8(cone, 16)
+	);
+	let cone_cutoff: f32 = decode_snorm8(cone, 24);
+	// Every triangle faces away from every point of the bounding sphere's view when the cone holds the whole sphere.
+	// The stored cutoff already covers the axis's rounding, and a cutoff of one never culls.
+	let center_delta: vec3f = vec3f(sphere.x, sphere.y, sphere.z) - camera_position_object;
+	return dot(center_delta, cone_axis) < cone_cutoff * length(center_delta) + sphere.w;
 }
 
 // Returns whether a meshlet of a single-sided instance may face a camera at world-space `camera_position`: some
@@ -120,16 +149,7 @@ cone_allows_rendering: fn(model: mat4x3f, cone: u32, sphere: vec4f, camera_posit
 		dot(cross(model[2], model[0]) * inverse_determinant, world_delta),
 		dot(cross(model[0], model[1]) * inverse_determinant, world_delta)
 	);
-	let cone_axis: vec3f = vec3f(
-		decode_snorm8(cone, 0),
-		decode_snorm8(cone, 8),
-		decode_snorm8(cone, 16)
-	);
-	let cone_cutoff: f32 = decode_snorm8(cone, 24);
-	// Every triangle faces away from every point of the bounding sphere's view when the cone holds the whole sphere.
-	// The stored cutoff already covers the axis's rounding, and a cutoff of one never culls.
-	let center_delta: vec3f = vec3f(sphere.x, sphere.y, sphere.z) - camera_position_object;
-	return dot(center_delta, cone_axis) < cone_cutoff * length(center_delta) + sphere.w;
+	return cone_allows_rendering_object(cone, sphere, camera_position_object);
 }
 
 // Returns the smaller and the larger tangent slope, lateral over depth, from the eye to a view-space circle. The circle
@@ -246,16 +266,26 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	}
 	// The workgroup's occlusion record is keyed by its first item, counted from the first item of the frame.
 	let occlusion_record: u32 = work_index - WORK_HEADER;
-	let item: u32 = scene.mesh_dispatch_work[lane_work_index(work, lane)];
-	// A lane past the last shared item has no meshlet. It reads instance zero, and emits nothing.
-	let has_item: bool = shared == false || item != EMPTY_WORK_ITEM;
-	if (has_item == false) {
-		item = 0;
-	}
-	let instance_index: u32 = item >> 7;
-	let relative_meshlet_index: u32 = lane_meshlet(work, item, lane);
 	let view_count: u32 = min(push_constant.view_count, MAX_TASK_VIEWS);
 	let phase: u32 = push_constant.occlusion_phase;
+
+	// Every view of a phase reads the same work range, so both camera passes read the same word and agree on what the
+	// early pass drew whatever the word holds. Instances keep their order between frames, so a word mostly stays with
+	// its lanes' meshlets. Checking before loading work items, instances, or running frustum tests lets fully occluded
+	// workgroups—both single-instance and shared—exit immediately in the early pass.
+	let previously_unoccluded: u32 = 0;
+	if (phase == OCCLUSION_EARLY || phase == OCCLUSION_LATE) {
+		previously_unoccluded = occlusion.occlusion_visibility[occlusion_record];
+		if (phase == OCCLUSION_EARLY && previously_unoccluded == 0) {
+			if (lane == 0) {
+				set_task_mesh_output_count(0);
+			}
+			return;
+		}
+	}
+	// The early pass draws only what the previous late pass found unoccluded.
+	let drawn_early: bool = ((previously_unoccluded >> lane) & 1) != 0;
+	let draws: bool = phase != OCCLUSION_EARLY || drawn_early;
 
 	// A page draw draws only into dirty pages. Bit `v` marks view `view_base + v` as a level with any, from the root of
 	// its page hierarchy; every lane reads the same words, so a batch with none leaves before it reads its instance.
@@ -275,6 +305,40 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 		}
 	}
 
+	// Hoist frustum plane extraction/normalization (6 `inversesqrt`s per view) and world-space view eye to lanes
+	// `0..view_count` once per workgroup instead of repeating them for every instance and every meshlet.
+	if (lane < view_count) {
+		let v: View = scene.views.views[push_constant.view_base + lane];
+		let m: mat4f = v.view_projection;
+		let row0: vec4f = vec4f(m[0].x, m[1].x, m[2].x, m[3].x);
+		let row1: vec4f = vec4f(m[0].y, m[1].y, m[2].y, m[3].y);
+		let row2: vec4f = vec4f(m[0].z, m[1].z, m[2].z, m[3].z);
+		let row3: vec4f = vec4f(m[0].w, m[1].w, m[2].w, m[3].w);
+		let pbase: u32 = lane * 6;
+		cached_frustum[pbase] = normalize_plane(row3 + row0);
+		cached_frustum[pbase + 1] = normalize_plane(row3 - row0);
+		cached_frustum[pbase + 2] = normalize_plane(row3 - row1);
+		cached_frustum[pbase + 3] = normalize_plane(row3 + row1);
+		cached_frustum[pbase + 4] = normalize_plane(row2);
+		cached_frustum[pbase + 5] = normalize_plane(row3 - row2);
+		cached_eye[lane] = v.inverse_view[3];
+	}
+	if (lane == 0) {
+		atomic_store(visible_count, 0);
+		atomic_store(unoccluded_meshlets, 0);
+		meshlet_instances[MESHLET_PAYLOAD_WORK] = work;
+	}
+	workgroup_barrier();
+
+	let item: u32 = scene.mesh_dispatch_work[lane_work_index(work, lane)];
+	// A lane past the last shared item has no meshlet. It reads instance zero, and emits nothing.
+	let has_item: bool = shared == false || item != EMPTY_WORK_ITEM;
+	if (has_item == false) {
+		item = 0;
+	}
+	let instance_index: u32 = item >> 7;
+	let relative_meshlet_index: u32 = lane_meshlet(work, item, lane);
+
 	let mesh: Mesh = scene.meshes[instance_index];
 	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
 	// A posed skinned instance's meshlets go wherever its pose puts them, so every view keeps it and all its meshlets. A
@@ -287,119 +351,150 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	// Both faces of a double-sided material are visible, so no view direction culls its meshlets.
 	let double_sided: bool = (mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0;
 	let tests_occlusion: bool = (phase == OCCLUSION_LATE || phase == OCCLUSION_TEST) && unbounded == false;
-	let instance_sphere: vec4f = grown_sphere(world_sphere(mesh.model, level.bounding_sphere), bound);
-	// The error, in normalized device units, that the level a view draws may show: `shadow_level_error` texels of the
-	// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
-	// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
-	let device_error: f32 = 0.0;
-	if (push_constant.view_texels > 0.0 && deformed == false) {
-		device_error = scene.frame.shadow_level_error * 2.0 / push_constant.view_texels;
-	}
-	let scale: f32 = model_scale(mesh.model);
-
-	// Bit `v` marks view `view_base + v` as one the lane's instance may show in. Lanes of one instance compute the
-	// same mask, so a workgroup whose one instance no view sees returns before it reads a single meshlet.
 	let instance_views: u32 = 0;
 	// How many levels coarser than `level` each view draws the instance, as `view_level_steps` reads them.
 	let level_steps: u32 = 0;
-	for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
-		// The instance tests read only the view's projection, so the loop loads nothing else of the view.
-		let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
-		// A view draws the coarsest level whose error stays within its texels, and never one finer than `level`. Every
-		// level coarser than a resident one is resident, so the walk only follows links. Errors never fall as levels get
-		// coarser, so it stops at the first level past the allowance.
-		let view_level: MeshLevel = level;
-		if (device_error > 0.0 && level.coarser != NO_COARSER_LEVEL) {
-			// The inverse view's translation column is the view's world position.
-			let inverse_view: mat4x3f = scene.views.views[push_constant.view_base + view_offset].inverse_view;
-			let allowed_error: f32 = view_allowed_error(view_projection, inverse_view[3], instance_sphere, device_error);
-			for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
-				if (view_level.coarser == NO_COARSER_LEVEL) {
-					break;
-				}
-				let coarser: MeshLevel = scene.mesh_levels[view_level.coarser];
-				// Written so that an error or scale that isn't a number keeps the finer level.
-				if (coarser.error * scale <= allowed_error) {
-					view_level = coarser;
-					level_steps = level_steps + (1 << (view_offset * 3));
-				} else {
-					break;
-				}
-			}
+	// For single-instance (`!shared`) workgroups, lane 0 runs the instance frustum/LOD/occlusion test and 3x3 model
+	// inverse once and broadcasts the results via TGSM instead of repeating them across all 32 lanes.
+	if ((shared == false && lane == 0) || (shared && has_item && draws)) {
+		let instance_sphere: vec4f = grown_sphere(world_sphere(mesh.model, level.bounding_sphere), bound);
+		// The error, in normalized device units, that the level a view draws may show: `shadow_level_error` texels of the
+		// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
+		// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
+		let device_error: f32 = 0.0;
+		if (push_constant.view_texels > 0.0 && deformed == false) {
+			device_error = scene.frame.shadow_level_error * 2.0 / push_constant.view_texels;
 		}
-		// Each level has a sphere of its own, around its own meshlets.
-		let view_sphere: vec4f = grown_sphere(world_sphere(mesh.model, view_level.bounding_sphere), bound);
-		// A merged mesh's sphere spans many copies, each a caster of its own, so the small-caster test measures one copy.
-		let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.caster_radius * scale);
-		let shows: bool = sphere_is_visible(view_projection, view_sphere)
-			&& sphere_is_wide_enough(view_projection, caster_sphere, push_constant.minimum_caster_extent);
-		// A page draw keeps an instance only over a dirty page; the nested test skips the read for the views it can't
-		// matter for.
-		if (shows && phase == OCCLUSION_PAGES) {
-			shows = ((dirty_views >> view_offset) & 1) != 0;
-			if (shows) {
-				shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere);
-			}
+		let scale: f32 = 0.0;
+		let needs_scale: bool = (device_error > 0.0 && level.coarser != NO_COARSER_LEVEL) || push_constant.minimum_caster_extent > 0.0;
+		if (needs_scale) {
+			scale = model_scale(mesh.model);
 		}
-		if (unbounded || shows) {
-			instance_views = instance_views | (1 << view_offset);
-		}
-	}
 
-	// Every view of a phase reads the same work range, so both camera passes read the same word and agree on what the
-	// early pass drew whatever the word holds. Instances keep their order between frames, so a word mostly stays with
-	// its lanes' meshlets.
-	let previously_unoccluded: u32 = 0;
-	if (phase == OCCLUSION_EARLY || phase == OCCLUSION_LATE) {
-		previously_unoccluded = occlusion.occlusion_visibility[occlusion_record];
-	}
-	// The early pass draws only what the previous late pass found unoccluded.
-	let drawn_early: bool = ((previously_unoccluded >> lane) & 1) != 0;
-	let draws: bool = phase != OCCLUSION_EARLY || drawn_early;
-	// Only the camera's batch of one view culls by occlusion, so one test covers every view in the mask. The nested
-	// condition skips the pyramid read entirely when it cannot matter, since shader languages need not short-circuit.
-	// A hidden instance hides every meshlet, and the early pass already drew any it had to.
-	if (tests_occlusion && instance_views != 0) {
-		if (sphere_is_occluded(occlusion, scene.views.views[push_constant.view_base], instance_sphere)) {
-			instance_views = 0;
-		}
-	}
-	// Lanes that share one instance agree, so they all leave here. Lanes with instances of their own go on, since
-	// another lane may still draw.
-	if (shared == false && (instance_views == 0 || (phase == OCCLUSION_EARLY && previously_unoccluded == 0))) {
-		if (lane == 0) {
-			if (phase == OCCLUSION_LATE) {
-				occlusion.occlusion_visibility[occlusion_record] = 0;
+		// Bit `v` marks view `view_base + v` as one the lane's instance may show in.
+		for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+			// A view draws the coarsest level whose error stays within its texels, and never one finer than `level`. Every
+			// level coarser than a resident one is resident, so the walk only follows links. Errors never fall as levels get
+			// coarser, so it stops at the first level past the allowance.
+			let view_level: MeshLevel = level;
+			let view_sphere: vec4f = instance_sphere;
+			if (device_error > 0.0 && level.coarser != NO_COARSER_LEVEL) {
+				let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
+				let allowed_error: f32 = view_allowed_error(view_projection, cached_eye[view_offset], instance_sphere, device_error);
+				let stepped: bool = false;
+				for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
+					if (view_level.coarser == NO_COARSER_LEVEL) {
+						break;
+					}
+					let coarser: MeshLevel = scene.mesh_levels[view_level.coarser];
+					// Written so that an error or scale that isn't a number keeps the finer level.
+					if (coarser.error * scale <= allowed_error) {
+						view_level = coarser;
+						level_steps = level_steps + (1 << (view_offset * 3));
+						stepped = true;
+					} else {
+						break;
+					}
+				}
+				if (stepped) {
+					view_sphere = grown_sphere(world_sphere(mesh.model, view_level.bounding_sphere), bound);
+				}
 			}
-			set_task_mesh_output_count(0);
+			let shows: bool = sphere_is_visible_planes(view_offset * 6, view_sphere);
+			if (shows && push_constant.minimum_caster_extent > 0.0) {
+				let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
+				// A merged mesh's sphere spans many copies, each a caster of its own, so the small-caster test measures one copy.
+				let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.caster_radius * scale);
+				shows = sphere_is_wide_enough(view_projection, caster_sphere, push_constant.minimum_caster_extent);
+			}
+			// A page draw keeps an instance only over a dirty page; the nested test skips the read for the views it can't
+			// matter for.
+			if (shows && phase == OCCLUSION_PAGES) {
+				shows = ((dirty_views >> view_offset) & 1) != 0;
+				if (shows) {
+					let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
+					shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere);
+				}
+			}
+			if (unbounded || shows) {
+				instance_views = instance_views | (1 << view_offset);
+			}
 		}
-		return;
-	}
 
-	if (lane == 0) {
-		atomic_store(visible_count, 0);
-		atomic_store(unoccluded_meshlets, 0);
-		meshlet_instances[MESHLET_PAYLOAD_WORK] = work;
+		// Only the camera's batch of one view culls by occlusion, so one test covers every view in the mask. The nested
+		// condition skips the pyramid read entirely when it cannot matter, since shader languages need not short-circuit.
+		// A hidden instance hides every meshlet, and the early pass already drew any it had to.
+		if (tests_occlusion && instance_views != 0) {
+			if (sphere_is_occluded(occlusion, scene.views.views[push_constant.view_base], instance_sphere)) {
+				instance_views = 0;
+			}
+		}
+
+		if (shared == false) {
+			shared_state[0] = instance_views;
+			shared_state[1] = level_steps;
+			let valid: u32 = 0;
+			if (instance_views != 0 && double_sided == false && deformed == false) {
+				let c0: vec3f = cross(mesh.model[1], mesh.model[2]);
+				let c1: vec3f = cross(mesh.model[2], mesh.model[0]);
+				let c2: vec3f = cross(mesh.model[0], mesh.model[1]);
+				let determinant: f32 = dot(c2, mesh.model[2]);
+				if (abs(determinant) > 0.000001) {
+					valid = 1;
+					let inv_det: f32 = 1.0 / determinant;
+					let inv0: vec3f = c0 * inv_det;
+					let inv1: vec3f = c1 * inv_det;
+					let inv2: vec3f = c2 * inv_det;
+					for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+						if ((instance_views & (1 << view_offset)) != 0) {
+							let world_delta: vec3f = cached_eye[view_offset] - mesh.model[3];
+							shared_cam_obj[view_offset] = vec3f(
+								dot(inv0, world_delta),
+								dot(inv1, world_delta),
+								dot(inv2, world_delta)
+							);
+						}
+					}
+				}
+			}
+			shared_state[2] = valid;
+		}
 	}
-	// The mesh stage finds the level each of the lane's entries draws through these steps.
-	meshlet_instances[MESHLET_PAYLOAD_LEVELS + lane] = level_steps;
-	workgroup_barrier();
+	if (shared == false) {
+		workgroup_barrier();
+		instance_views = shared_state[0];
+		level_steps = shared_state[1];
+		if (instance_views == 0) {
+			if (lane == 0) {
+				if (phase == OCCLUSION_LATE) {
+					occlusion.occlusion_visibility[occlusion_record] = 0;
+				}
+				set_task_mesh_output_count(0);
+			}
+			return;
+		}
+	}
 
 	// Counting is a debugging aid, so a frame that doesn't ask for it pays one branch for each kept meshlet.
 	let counts_meshlets: bool = scene.frame.counts_meshlets != 0;
-	if (has_item && draws && instance_views != 0) {
-		// The lane's meshlet of the level the last view drew, which the next view reuses when it draws the same level.
-		// A lane past the end of a view's level has no meshlet there: a coarser level has fewer.
-		let loaded_steps: u32 = MAX_LEVEL_STEPS + 1;
-		let has_meshlet: bool = false;
-		let meshlet: Meshlet = Meshlet(0, 0, 0, 0, vec2u(0, 0));
-		let vertex_count: u32 = 0;
-		let triangle_count: u32 = 0;
-		let object_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let world_meshlet_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+	let lane_active: bool = has_item && draws && instance_views != 0;
+	let use_shared_cone: bool = shared == false && shared_state[2] != 0;
+	// The lane's meshlet of the level the last view drew, which the next view reuses when it draws the same level.
+	// A lane past the end of a view's level has no meshlet there: a coarser level has fewer.
+	let loaded_steps: u32 = MAX_LEVEL_STEPS + 1;
+	let has_meshlet: bool = false;
+	let meshlet: Meshlet = Meshlet(0, 0, 0, 0, vec2u(0, 0));
+	let vertex_count: u32 = 0;
+	let triangle_count: u32 = 0;
+	let object_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let world_meshlet_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+		let emit: bool = false;
+		let emit_steps: u32 = 0;
+		if (lane_active) {
 			let visible: bool = (instance_views & (1 << view_offset)) != 0;
 			let steps: u32 = view_level_steps(level_steps, view_offset);
+			emit_steps = steps;
 			if (visible && steps != loaded_steps) {
 				loaded_steps = steps;
 				// The steps follow links the walk above found, so each names a resident level.
@@ -418,17 +513,27 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 			}
 			// A meshlet without a triangle draws nothing, and an entry can't hold a count of zero.
 			if (visible && has_meshlet && vertex_count != 0 && triangle_count != 0) {
-				let view: View = scene.views.views[push_constant.view_base + view_offset];
-				// The inverse view's translation column is the camera's world position.
-				if (unbounded || (sphere_is_visible(view.view_projection, world_meshlet_sphere)
-					&& (double_sided || deformed || cone_allows_rendering(mesh.model, meshlet.cone, object_sphere, view.inverse_view[3])))) {
+				let frustum_ok: bool = unbounded || sphere_is_visible_planes(view_offset * 6, world_meshlet_sphere);
+				let cone_ok: bool = unbounded || double_sided || deformed;
+				if (frustum_ok && cone_ok == false) {
+					if (use_shared_cone) {
+						cone_ok = cone_allows_rendering_object(meshlet.cone, object_sphere, shared_cam_obj[view_offset]);
+					} else if (shared) {
+						cone_ok = cone_allows_rendering(mesh.model, meshlet.cone, object_sphere, cached_eye[view_offset]);
+					} else {
+						cone_ok = true;
+					}
+				}
+				if (frustum_ok && cone_ok) {
 					// Occlusion-testing passes are never early, so the test decides alone.
-					let emit: bool = true;
+					emit = true;
 					if (tests_occlusion) {
+						let view: View = scene.views.views[push_constant.view_base + view_offset];
 						emit = sphere_is_occluded(occlusion, view, world_meshlet_sphere) == false;
 					}
 					if (phase == OCCLUSION_PAGES && unbounded == false) {
-						emit = sphere_covers_dirty_pages(occlusion, view.view_projection, push_constant.view_base + view_offset - 1, world_meshlet_sphere);
+						let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
+						emit = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, world_meshlet_sphere);
 					}
 					// The late pass remembers every unoccluded meshlet, but draws only those the early pass skipped.
 					if (phase == OCCLUSION_LATE) {
@@ -437,57 +542,174 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 						}
 						emit = emit && drawn_early == false;
 					}
-					if (emit) {
-						if (counts_meshlets) {
-							atomic_add(occlusion.kept_meshlets.views[push_constant.view_base + view_offset], 1);
-						}
-						let payload_index: u32 = atomic_add(visible_count, 1);
-						// One payload word keeps the meshlet and its view indivisible across emitted mesh grids.
-						meshlet_instances[payload_index] = meshlet_entry(lane, view_offset, vertex_count, triangle_count);
-					}
 				}
+			}
+		}
+		// Compact surviving meshlets across the subgroup with one atomic reservation per subgroup instead of one per lane.
+		let emit_mask: vec4u = subgroup_ballot(emit);
+		let emit_count: u32 = subgroup_ballot_count(emit_mask);
+		if (emit_count != 0) {
+			let leader: u32 = subgroup_ballot_find_lsb(emit_mask);
+			let base_index: u32 = 0;
+			if (subgroup_lane_index() == leader) {
+				base_index = atomic_add(visible_count, emit_count);
+				if (counts_meshlets) {
+					atomic_add(occlusion.kept_meshlets.views[push_constant.view_base + view_offset], emit_count);
+				}
+			}
+			let payload_base: u32 = subgroup_broadcast_u32(base_index, leader);
+			let slot_offset: u32 = subgroup_exclusive_count(emit);
+			if (emit) {
+				// Stage the kept entry with its view, level steps, and counts in TGSM before packing groups.
+				staged_entries[payload_base + slot_offset] = staged_meshlet_entry(lane, view_offset, emit_steps, vertex_count, triangle_count);
 			}
 		}
 	}
 
 	workgroup_barrier();
-	if (lane == 0) {
-		if (phase == OCCLUSION_LATE) {
-			occlusion.occlusion_visibility[occlusion_record] = atomic_load(unoccluded_meshlets);
+	if (lane == 0 && phase == OCCLUSION_LATE) {
+		occlusion.occlusion_visibility[occlusion_record] = atomic_load(unoccluded_meshlets);
+	}
+
+	// Form the groups in parallel across all 32 lanes: each group takes consecutive entries while they stay within
+	// one mesh grid's vertex, triangle, and entry caps. Parallel prefix sums compute each chunk's running totals and
+	// subgroup ballots locate exact greedy group boundaries in O(groups) steps instead of O(entries) serial steps.
+	let entry_count: u32 = atomic_load(visible_count);
+	if (entry_count == 0) {
+		if (lane == 0) {
+			set_task_mesh_output_count(0);
+		}
+		return;
+	}
+
+	let group: u32 = 0;
+	let carry_entries: u32 = 0;
+	let carry_v: u32 = 0;
+	let carry_t: u32 = 0;
+	for (let chunk: u32 = 0; chunk < entry_count; chunk = chunk + 32) {
+		let idx: u32 = chunk + lane;
+		let in_chunk: bool = idx < entry_count;
+		let chunk_len: u32 = min(entry_count - chunk, 32);
+		let entry: u32 = 0;
+		let ev: u32 = 0;
+		let et: u32 = 0;
+		if (in_chunk) {
+			entry = staged_entries[idx];
+			ev = staged_vertex_count(entry);
+			et = staged_triangle_count(entry);
 		}
 
-		// Form the groups: each takes the next entry while it stays within what one mesh grid emits. A full meshlet
-		// is a group of its own, and small ones share a grid whichever lanes and views they came from.
-		let entry_count: u32 = atomic_load(visible_count);
-		let group: u32 = 0;
-		let vertices: u32 = 0;
-		let triangles: u32 = 0;
-		for (let index: u32 = 0; index < entry_count; index = index + 1) {
-			let entry: u32 = meshlet_instances[index];
-			let entry_vertices: u32 = entry_vertex_end(entry);
-			let entry_triangles: u32 = entry_triangle_end(entry);
-			let starts_group: bool = index > 0
-				&& (vertices + entry_vertices > MAX_GROUP_VERTICES || triangles + entry_triangles > MAX_GROUP_TRIANGLES);
-			if (starts_group) {
-				meshlet_instances[index - 1] = meshlet_instances[index - 1] | MESHLET_ENTRY_ENDS_GROUP;
+		// 5-step Hillis-Steele inclusive prefix sum across the 32 lanes in workgroup memory.
+		scan_vertices[lane] = ev;
+		scan_triangles[lane] = et;
+		workgroup_barrier();
+		for (let offset: u32 = 1; offset < 32; offset = offset * 2) {
+			let add_v: u32 = 0;
+			let add_t: u32 = 0;
+			if (lane >= offset) {
+				add_v = scan_vertices[lane - offset];
+				add_t = scan_triangles[lane - offset];
+			}
+			workgroup_barrier();
+			scan_vertices[lane] = scan_vertices[lane] + add_v;
+			scan_triangles[lane] = scan_triangles[lane] + add_t;
+			workgroup_barrier();
+		}
+		let prefix_v: u32 = scan_vertices[lane];
+		let prefix_t: u32 = scan_triangles[lane];
+
+		let my_ends_group: bool = false;
+		let my_starts_group: bool = false;
+		let my_start_group_id: u32 = 0;
+
+		let cursor: u32 = 0;
+		for (let step: u32 = 0; step < 33 && cursor < chunk_len; step = step + 1) {
+			let base_v: u32 = 0;
+			let base_t: u32 = 0;
+			let used_entries: u32 = 0;
+			let used_v: u32 = 0;
+			let used_t: u32 = 0;
+			if (cursor == 0) {
+				used_entries = carry_entries;
+				used_v = carry_v;
+				used_t = carry_t;
+			} else {
+				base_v = scan_vertices[cursor - 1];
+				base_t = scan_triangles[cursor - 1];
+			}
+
+			let overflows: bool = false;
+			if (lane >= cursor && lane < chunk_len) {
+				let rel_entries: u32 = used_entries + (lane - cursor) + 1;
+				let rel_v: u32 = used_v + (prefix_v - base_v);
+				let rel_t: u32 = used_t + (prefix_t - base_t);
+				overflows = rel_v > MAX_GROUP_VERTICES || rel_t > MAX_GROUP_TRIANGLES || rel_entries > MAX_GROUP_ENTRIES;
+			}
+			let overflow_mask: vec4u = subgroup_ballot(overflows);
+			let next: u32 = chunk_len;
+			if (subgroup_ballot_any(overflow_mask)) {
+				next = subgroup_ballot_find_lsb(overflow_mask);
+			}
+
+			if (next == cursor) {
+				// Entry `chunk` itself overflows the carried-over group from the previous chunk: close that group.
+				// `chunk` is a multiple of 32, so `chunk - 1` is always an odd entry in bits 12-23 of its payload word.
+				if (lane == 0) {
+					meshlet_instances[(chunk - 1) >> 1] = meshlet_instances[(chunk - 1) >> 1] | (MESHLET_ENTRY_ENDS_GROUP << 12);
+				}
 				group = group + 1;
-				vertices = 0;
-				triangles = 0;
-			}
-			vertices = vertices + entry_vertices;
-			triangles = triangles + entry_triangles;
-			// The entry's own counts give way to the group's running totals.
-			meshlet_instances[index] = (entry & 255) | ((vertices - 1) << 8) | ((triangles - 1) << 15);
-			// A group never starts before the entry of its own index, so that word is already in its final form.
-			if (starts_group) {
-				meshlet_instances[group] = meshlet_instances[group] | (index << 24);
+				carry_entries = 0;
+				carry_v = 0;
+				carry_t = 0;
+				if (lane == 0) {
+					my_starts_group = true;
+					my_start_group_id = group;
+				}
+			} else {
+				if (next < chunk_len) {
+					if (lane == next - 1) {
+						my_ends_group = true;
+					}
+					group = group + 1;
+					if (lane == next) {
+						my_starts_group = true;
+						my_start_group_id = group;
+					}
+					cursor = next;
+				} else {
+					carry_entries = used_entries + (chunk_len - cursor);
+					carry_v = used_v + (scan_vertices[chunk_len - 1] - base_v);
+					carry_t = used_t + (scan_triangles[chunk_len - 1] - base_t);
+					cursor = chunk_len;
+				}
 			}
 		}
-		if (entry_count == 0) {
-			set_task_mesh_output_count(0);
-		} else {
-			meshlet_instances[entry_count - 1] = meshlet_instances[entry_count - 1] | MESHLET_ENTRY_ENDS_GROUP;
-			set_task_mesh_output_count(group + 1);
+
+		// Phase 1: pack each 12-bit entry (11-bit header + end-of-group bit) into TGSM, then write two entries per
+		// payload word with 16 coalesced 32-bit stores.
+		let packed_entry: u32 = 0;
+		if (in_chunk) {
+			packed_entry = entry & 2047;
+			if (my_ends_group || idx + 1 == entry_count) {
+				packed_entry = packed_entry | MESHLET_ENTRY_ENDS_GROUP;
+			}
 		}
+		workgroup_barrier();
+		scan_vertices[lane] = packed_entry;
+		workgroup_barrier();
+		if (lane < 16 && chunk + lane * 2 < entry_count) {
+			meshlet_instances[(chunk >> 1) + lane] = scan_vertices[lane * 2] | (scan_vertices[lane * 2 + 1] << 12);
+		}
+		workgroup_barrier();
+
+		// Phase 2: each group-starting lane patches its group index word's high 8 bits with its first entry.
+		if (my_starts_group) {
+			meshlet_instances[my_start_group_id] = meshlet_instances[my_start_group_id] | (idx << 24);
+		}
+		workgroup_barrier();
+	}
+
+	if (lane == 0) {
+		set_task_mesh_output_count(group + 1);
 	}
 }

@@ -20,3 +20,21 @@ DepthPyramidLevel: layer {
 	source_level: descriptor<{ type: StorageImage<r32f>, binding: 0, access: read }>;
 	level: descriptor<{ type: StorageImage<r32f>, binding: 1, access: write }>;
 }
+
+DepthPyramidTail: layer {
+	// The mip above `source_level`, read only when `fix_source_edges` is nonzero to fold odd-edge leftovers into
+	// `source_level` without an extra dispatch.
+	edge_source: descriptor<{ type: StorageImage<r32f>, binding: 0, access: read }>;
+	// The finest mip entering the single-pass tail (at most 128x128); written on its last column/row when
+	// `fix_source_edges` is nonzero.
+	source_level: descriptor<{ type: StorageImage<r32f>, binding: 1, access: read_write }>;
+	// Up to eight consecutive tail mips down to 1x1; unused bindings past `tail_levels` alias the last mip.
+	level_0: descriptor<{ type: StorageImage<r32f>, binding: 2, access: write }>;
+	level_1: descriptor<{ type: StorageImage<r32f>, binding: 3, access: write }>;
+	level_2: descriptor<{ type: StorageImage<r32f>, binding: 4, access: write }>;
+	level_3: descriptor<{ type: StorageImage<r32f>, binding: 5, access: write }>;
+	level_4: descriptor<{ type: StorageImage<r32f>, binding: 6, access: write }>;
+	level_5: descriptor<{ type: StorageImage<r32f>, binding: 7, access: write }>;
+	level_6: descriptor<{ type: StorageImage<r32f>, binding: 8, access: write }>;
+	level_7: descriptor<{ type: StorageImage<r32f>, binding: 9, access: write }>;
+}

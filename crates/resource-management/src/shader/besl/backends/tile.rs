@@ -176,7 +176,7 @@ pub(crate) fn lower_as_compute(program: &mut besl::Program) -> Result<(), String
 }
 
 /// Returns every `output` declaration of `program`.
-fn collect_outputs(program: &besl::Program) -> Vec<besl::NodeId> {
+pub(crate) fn collect_outputs(program: &besl::Program) -> Vec<besl::NodeId> {
 	collect_nodes(program, &|node| matches!(node, besl::Nodes::Output { .. }))
 }
 

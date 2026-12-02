@@ -14,6 +14,7 @@ pub struct Builder<'a> {
 	pub(crate) cull_mode: CullMode,
 	pub(crate) fill_mode: FillMode,
 	pub(crate) depth_write: bool,
+	pub(crate) depth_compare: DepthCompare,
 }
 
 impl<'a> Builder<'a> {
@@ -33,6 +34,7 @@ impl<'a> Builder<'a> {
 			cull_mode: CullMode::Back,
 			fill_mode: FillMode::Solid,
 			depth_write: true,
+			depth_compare: DepthCompare::GreaterEqual,
 		}
 	}
 
@@ -63,6 +65,32 @@ impl<'a> Builder<'a> {
 		self.depth_write = depth_write;
 		self
 	}
+
+	/// Selects the comparison that decides whether a fragment passes the depth test against the depth attachment.
+	///
+	/// Defaults to [`DepthCompare::GreaterEqual`] for reverse-Z depth. Pair [`DepthCompare::NotEqual`] or
+	/// [`DepthCompare::Equal`] with `depth_write(false)` and [`crate::AttachmentInformation::read_only`] to mask draws
+	/// to covered surfaces or background pixels in hardware.
+	pub fn depth_compare(mut self, depth_compare: DepthCompare) -> Self {
+		self.depth_compare = depth_compare;
+		self
+	}
+}
+
+/// The `DepthCompare` enum selects the comparison between an incoming fragment's depth and the depth attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DepthCompare {
+	/// Passes fragments at or closer than the stored reverse-Z depth.
+	#[default]
+	GreaterEqual,
+	/// Passes fragments whose depth matches the stored value, such as background pixels at `0.0`.
+	Equal,
+	/// Passes fragments whose depth differs from the stored value, skipping background pixels at `0.0`.
+	NotEqual,
+	/// Passes fragments strictly closer than the stored reverse-Z depth.
+	Greater,
+	/// Passes every fragment regardless of the stored depth.
+	Always,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -90,7 +118,8 @@ pub enum FillMode {
 	Wireframe,
 }
 
-#[derive(Clone, Copy, Default)]
+/// The `BlendMode` enum selects how a raster pipeline blends fragment output into a color attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
 	#[default]
 	None,
@@ -101,6 +130,8 @@ pub enum BlendMode {
 	/// An alpha of `0` adds the color, which suits emissive effects such as sparks, and an alpha of `1` covers what is
 	/// behind it. Both kinds can share one draw without sorting against each other only when they are additive.
 	Premultiplied,
+	/// Adds source and destination directly (`Src = One, Dst = One, Op = Add`) for both color and alpha.
+	Additive,
 }
 
 #[derive(Clone, Copy)]
@@ -144,5 +175,23 @@ impl AttachmentDescriptor {
 	pub fn unwritten(mut self) -> Self {
 		self.writes = false;
 		self
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn depth_compare_defaults_to_greater_equal_and_overrides() {
+		let default_builder = Builder::new(&[], &[], &[], &[]);
+		assert_eq!(default_builder.depth_compare, DepthCompare::GreaterEqual);
+		assert!(default_builder.depth_write);
+
+		let masked = Builder::new(&[], &[], &[], &[])
+			.depth_write(false)
+			.depth_compare(DepthCompare::NotEqual);
+		assert_eq!(masked.depth_compare, DepthCompare::NotEqual);
+		assert!(!masked.depth_write);
 	}
 }

@@ -167,6 +167,7 @@ mod tests {
 			probe_gi: true,
 			baked_gi: true,
 			contact_shadows: true,
+			virtual_shadows: true,
 			subsurface: true,
 			shadowed_suns: 4,
 			debug_views: true,

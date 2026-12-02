@@ -1332,6 +1332,115 @@ mod tests {
 		compile_natively(&shader, "besl-tile-fixture").await;
 	}
 
+	/// Verifies a tile shader that reads float and `r32ui` input attachments (including inside a helper) and uses
+	/// subgroup intrinsics lowers to an implicit imageblock with all color members, preserves non-written attachments
+	/// on output writes, and declares `simd_lane_id`.
+	#[test]
+	fn tile_stage_lowers_input_attachments_and_subgroups() {
+		let source = r#"
+			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 1 }>;
+			vis: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 2 }>;
+			lighting: output<vec4f, 0>;
+
+			read_albedo: fn () -> vec4f {
+				return load(albedo);
+			}
+
+			main: fn (input: StageInput) -> void {
+				let pixel: vec2u = input.thread_id;
+				let lane: u32 = subgroup_lane_index();
+				let vis_val: vec4u = load(vis);
+				let mask: vec4u = subgroup_ballot(vis_val.x != 0 && lane < 32);
+				let base: vec4f = read_albedo();
+				write(lighting, pixel, base + vec4f(f32(mask.x), 0.0, 0.0, 0.0));
+			}
+		"#;
+		let shader = lower_fixture(source, &ShaderGenerationSettings::tile(16, utils::Extent::square(16)));
+		assert_string_contains!(
+			shader,
+			"struct _besl_tile_outputs{float4 lighting [[color(0)]];float4 besl_binding_albedo [[color(1)]];uint besl_binding_vis [[color(2)]];};"
+		);
+		assert_string_contains!(shader, "uint simd_lane_id [[thread_index_in_simdgroup]]");
+		assert_string_contains!(shader, "_besl_subgroup_ballot(");
+		assert_string_contains!(
+			shader,
+			"tile_block.read(ushort2(gid.xy-threadgroup_position.xy*16u)).besl_binding_albedo"
+		);
+		assert_string_contains!(
+			shader,
+			"uint4(tile_block.read(ushort2(gid.xy-threadgroup_position.xy*16u)).besl_binding_vis,0u,0u,0u)"
+		);
+		// Writing the lone `lighting` output must still read-modify-write so attachments 1 and 2 are preserved.
+		assert_string_contains!(shader, "_besl_outputs=tile_block.read(ushort2(_besl_offset))");
+		assert_string_contains!(
+			shader,
+			"float4 read_albedo(uint3 gid,uint thread_index,uint3 threadgroup_position,constant _set0& set0,imageblock<_besl_tile_outputs, imageblock_layout_implicit> tile_block,uint2 output_extent)"
+		);
+	}
+
+	/// Verifies a tile shader that reads and writes the same float color attachment reuses the output's imageblock
+	/// member instead of emitting duplicate `[[color(0)]]` fields.
+	#[test]
+	fn tile_stage_deduplicates_shared_input_attachment_and_output_slot() {
+		let source = r#"
+			previous: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
+			lighting: output<vec4f, 0>;
+
+			main: fn (input: StageInput) -> void {
+				let prev: vec4f = load(previous);
+				write(lighting, input.thread_id, prev + vec4f(1.0, 0.0, 0.0, 0.0));
+			}
+		"#;
+		let shader = lower_fixture(source, &ShaderGenerationSettings::tile(16, utils::Extent::square(16)));
+		assert_string_contains!(shader, "struct _besl_tile_outputs{float4 lighting [[color(0)]];};");
+		assert_string_contains!(
+			shader,
+			"tile_block.read(ushort2(gid.xy-threadgroup_position.xy*16u)).lighting"
+		);
+		assert!(
+			!shader.contains("besl_binding_previous"),
+			"Shared color slot must reuse the output field instead of duplicating [[color(0)]]: {shader}"
+		);
+	}
+
+	/// Verifies `dfdx` and `dfdy` lower to their native screen-space derivative intrinsics on MSL, GLSL, and HLSL.
+	#[test]
+	fn screen_derivatives_lower_across_all_backends() {
+		let source = r#"
+			in_pos: input<vec3f, 0>;
+			main: fn () -> output { color: vec4f } {
+				let s: vec3f = dfdx(in_pos) + dfdy(in_pos);
+				return { color: vec4f(s.x, s.y, s.z, 1.0) };
+			}
+		"#;
+		let settings = ShaderGenerationSettings::fragment();
+		let builtins = besl::Builtins::new();
+
+		let msl = lower_fixture(source, &settings);
+		assert_string_contains!(msl, "dfdx(");
+		assert_string_contains!(msl, "dfdy(");
+
+		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected derivative fixture to link for GLSL");
+		let glsl_main = glsl_program.get_main().expect("Expected main");
+		let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
+			.minified(true)
+			.generate(&settings, &glsl_main)
+			.expect("Expected GLSL generation");
+		assert_string_contains!(glsl, "dFdx(");
+		assert_string_contains!(glsl, "dFdy(");
+
+		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected derivative fixture to link for HLSL");
+		let hlsl_main = hlsl_program.get_main().expect("Expected main");
+		let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
+			.minified(true)
+			.generate(&settings, &hlsl_main)
+			.expect("Expected HLSL generation");
+		assert_string_contains!(hlsl, "ddx(");
+		assert_string_contains!(hlsl, "ddy(");
+	}
+
 	#[test]
 	fn mesh_stage_uses_mesh_entry_point_and_mesh_push_constants() {
 		let builtins = besl::Builtins::new();
@@ -1361,6 +1470,115 @@ mod tests {
 			shader,
 			"metal::mesh<VertexOutput, PrimitiveOutput, 64, 126, topology::triangle> out_mesh"
 		);
+	}
+
+	/// Verifies workgroup storage in a mesh shader lowers to `threadgroup` (MSL), `shared` (GLSL), and `groupshared` (HLSL).
+	#[test]
+	fn mesh_stage_supports_workgroup_storage_across_all_backends() {
+		let source = r#"
+			cached: workgroup<u32, 8>;
+			main: fn () -> void {
+				let t: u32 = thread_idx();
+				if (t < 8) {
+					cached[t] = t;
+				}
+				workgroup_barrier();
+				set_mesh_output_counts(3, 1);
+				set_mesh_vertex_position(0, vec4f(f32(cached[0]), 0.0, 0.0, 1.0));
+				set_mesh_triangle(0, vec3u(0, 1, 2));
+			}
+		"#;
+		let settings = ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128));
+		let builtins = besl::Builtins::new();
+
+		let msl = lower_fixture(source, &settings);
+		assert_string_contains!(msl, "threadgroup uint cached[8];");
+
+		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected mesh workgroup fixture to link for GLSL");
+		let glsl_main = glsl_program.get_main().expect("Expected main");
+		let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
+			.minified(true)
+			.generate(&settings, &glsl_main)
+			.expect("Expected GLSL generation");
+		assert_string_contains!(glsl, "shared uint32_t cached[8];");
+
+		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			.expect("Expected mesh workgroup fixture to link for HLSL");
+		let hlsl_main = hlsl_program.get_main().expect("Expected main");
+		let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
+			.minified(true)
+			.generate(&settings, &hlsl_main)
+			.expect("Expected HLSL generation");
+		assert_string_contains!(hlsl, "groupshared uint32_t cached[8];");
+	}
+
+	#[test]
+	fn task_and_mesh_stages_support_subgroup_intrinsics_across_all_backends() {
+		let task_source = r#"
+			payload: task_payload<u32, 32>;
+			main: fn () -> void {
+				let lane: u32 = subgroup_lane_index();
+				let mask: vec4u = subgroup_ballot(lane < 8);
+				let first: u32 = subgroup_ballot_find_lsb(mask);
+				payload[lane] = first;
+				set_task_mesh_output_count(1);
+			}
+		"#;
+		let mesh_source = r#"
+			main: fn () -> void {
+				let lane: u32 = subgroup_lane_index();
+				let count: u32 = subgroup_exclusive_count(lane < 8);
+				set_mesh_output_counts(3, count);
+				if (lane < 3) {
+					set_mesh_vertex_position(lane, vec4f(0.0, 0.0, 0.0, 1.0));
+				}
+				if (lane == 0) {
+					set_mesh_triangle(0, vec3u(0, 1, 2));
+				}
+			}
+		"#;
+		let task_settings = ShaderGenerationSettings::task(utils::Extent::line(32), 32);
+		let mesh_settings = ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32));
+		let builtins = besl::Builtins::new();
+
+		for (source, settings, expected_msl, expected_glsl, expected_hlsl) in [
+			(
+				task_source,
+				&task_settings,
+				"uint simd_lane_id [[thread_index_in_simdgroup]]",
+				"subgroupBallot(",
+				"WaveActiveBallot(",
+			),
+			(
+				mesh_source,
+				&mesh_settings,
+				"uint simd_lane_id [[thread_index_in_simdgroup]]",
+				"subgroupBallotExclusiveBitCount(",
+				"WavePrefixCountBits(",
+			),
+		] {
+			let msl = lower_fixture(source, settings);
+			assert_string_contains!(msl, expected_msl);
+
+			let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+				.expect("Expected fixture to link for GLSL");
+			let glsl_main = glsl_program.get_main().expect("Expected main");
+			let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
+				.minified(true)
+				.generate(settings, &glsl_main)
+				.expect("Expected GLSL generation");
+			assert_string_contains!(glsl, expected_glsl);
+
+			let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+				.expect("Expected fixture to link for HLSL");
+			let hlsl_main = hlsl_program.get_main().expect("Expected main");
+			let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
+				.minified(true)
+				.generate(settings, &hlsl_main)
+				.expect("Expected HLSL generation");
+			assert_string_contains!(hlsl, expected_hlsl);
+		}
 	}
 
 	#[compio::test]

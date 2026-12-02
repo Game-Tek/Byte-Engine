@@ -66,7 +66,6 @@ pub(super) enum ScalarUnaryOperator {
 	Radians,
 	InverseSqrt,
 	Log2,
-	Fwidth,
 	/// The index of the lowest set bit of a `u32`, or `u32::MAX` when no bit is set.
 	FindLsb,
 	/// The number of set bits of a `u32`.

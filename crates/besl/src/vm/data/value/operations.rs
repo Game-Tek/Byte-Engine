@@ -487,7 +487,6 @@ pub(crate) fn apply_scalar_unary(operator: ScalarUnaryOperator, value: &Value) -
 			Unary::Radians => value.to_radians(),
 			Unary::InverseSqrt => 1.0 / value.sqrt(),
 			Unary::Log2 => value.log2(),
-			Unary::Fwidth => 0.0,
 			_ => unreachable!("Conversions, the bit intrinsics, and the prefix operators are matched above"),
 		}),
 	}
@@ -511,7 +510,7 @@ fn apply_sign_or_bit_flip(operator: ScalarUnaryOperator, value: &Value) -> Resul
 	flip!(scalars: [U8, U16, U32, I32], vecs: [Vec2U16, Vec4U16, Vec2I, Vec2U, Vec3U, Vec4U])
 }
 
-pub(in super::super) fn map_float_value(value: &Value, map: impl Fn(f32) -> f32) -> Result<Value, VmError> {
+pub(crate) fn map_float_value(value: &Value, map: impl Fn(f32) -> f32) -> Result<Value, VmError> {
 	macro_rules! map_f {
 		(f32: [$($f:ident),+], f16: [$($h:ident),+]) => {
 			match value {

@@ -1,0 +1,1 @@
+{"name":"Transparent SSR Composite","kind":{"type":"raster","shaders":["byte_engine/rendering/visibility/deferred-vertex.besl","byte_engine/rendering/visibility/transparent-ssr-composite.besl"],"attachments":[{"format":"rg11b10_float","blend":"additive"}],"cull_mode":"none","depth_write":false}}

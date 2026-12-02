@@ -10,12 +10,12 @@
 
 use utils::Extent;
 
-use super::super::materials::features::UberVariant;
-use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
-use super::super::scene::MaterialEvaluation;
 use super::super::layout::set_layouts;
 use super::super::layout::shader_data::MaterialEvaluationPushConstant;
+use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES};
+use super::super::materials::features::UberVariant;
 use super::super::materials::shader_generator::UBER_WORKGROUP;
+use super::super::scene::MaterialEvaluation;
 use super::deferred::DeferredEvaluation;
 use super::visibility::VisibilityPhase;
 use super::{IndirectDiffuseSource, Pipelines};
@@ -198,6 +198,8 @@ pub(super) struct ScreenSpaceLighting {
 	pub(super) ssgi: bool,
 	/// The source that wrote the indirect diffuse images, if one did.
 	pub(super) indirect_diffuse: Option<IndirectDiffuseSource>,
+	/// Whether any active opaque material scatters below its surface, gating `subsurface_albedo` writes.
+	pub(super) subsurface_active: bool,
 }
 
 /// The `MaterialEvaluationPass` struct shades every evaluation slot's pixel list into the lit target.
@@ -242,9 +244,16 @@ impl MaterialEvaluationPass {
 		extent: Extent,
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
-		lighting_pipeline: Option<ghi::PipelineHandle>,
+		lighting_pipeline: Option<(ghi::PipelineHandle, Option<ghi::PipelineHandle>)>,
+		transparent_ssr: Option<([ghi::PipelineHandle; 2], [ghi::CounterHandle; 2])>,
 	) -> impl RenderPassFunction + use<'a> {
-		let deferred = self.deferred.zip(lighting_pipeline).filter(|_| phase == VisibilityPhase::Opaque);
+		let deferred = self.deferred.as_ref().map(DeferredEvaluation::handles);
+		let deferred_opaque = deferred
+			.zip(lighting_pipeline)
+			.filter(|_| phase == VisibilityPhase::Opaque);
+		let deferred_transparent = deferred
+			.zip(transparent_ssr)
+			.filter(|_| phase == VisibilityPhase::Transparent);
 		let descriptor_sets = [
 			self.base_descriptor_set,
 			self.visibility_descriptor_set,
@@ -252,6 +261,7 @@ impl MaterialEvaluationPass {
 			self.directional_shadows_descriptor_set,
 		];
 		let clears_background = lists.is_none() && phase == VisibilityPhase::Opaque;
+		let subsurface_active = screen_space_lighting.subsurface_active;
 		// The push constant's ambient occlusion and SSGI flags, and its indirect diffuse source.
 		let flags = [
 			u32::from(screen_space_lighting.ambient_occlusion),
@@ -278,7 +288,7 @@ impl MaterialEvaluationPass {
 				label.write_str(phase.label())?;
 				label.write_str(" Material Evaluation")
 			});
-			if let Some((deferred, lighting_pipeline)) = deferred {
+			if let Some((deferred, (lighting_pipeline, local_lighting_pipeline))) = deferred_opaque {
 				let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
 				// The uber shaders read no evaluation index.
 				let push_constant = MaterialEvaluationPushConstant::new(
@@ -287,14 +297,39 @@ impl MaterialEvaluationPass {
 					camera_view as u32,
 					shown.first_slot,
 					shown.views,
+					subsurface_active,
 				);
 				deferred.record(
 					c,
 					extent,
 					active.map(|evaluation| evaluation.pipeline),
 					lighting_pipeline,
+					local_lighting_pipeline,
 					descriptor_sets,
 					push_constant,
+				);
+				c.end_region();
+				return;
+			}
+			if let Some((deferred, (ssr_pipelines, ssr_counters))) = deferred_transparent {
+				let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
+				let push_constant = MaterialEvaluationPushConstant::new(
+					0,
+					[ambient_occlusion, ssgi, indirect_diffuse],
+					camera_view as u32,
+					shown.first_slot,
+					shown.views,
+					subsurface_active,
+				);
+				deferred.record_transparent(
+					c,
+					extent,
+					active.map(|evaluation| evaluation.pipeline),
+					descriptor_sets,
+					push_constant,
+					camera_view as u32,
+					ssr_pipelines,
+					ssr_counters,
 				);
 				c.end_region();
 				return;
@@ -318,6 +353,7 @@ impl MaterialEvaluationPass {
 							camera_view as u32,
 							shown.first_slot,
 							shown.views,
+							subsurface_active,
 						),
 					);
 					match lists {

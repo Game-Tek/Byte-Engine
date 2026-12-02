@@ -174,6 +174,8 @@ scenarios! {
 
 	render_triangle_pixels =>
 		run(|context, queue_handle| raster::render_triangle(context, queue_handle, raster::TriangleDraw::Mesh));
+	#[cfg(target_os = "windows")]
+	storage_swapchain_keeps_raster_writes => run(raster::storage_swapchain_keeps_raster_writes);
 	render_triangle_with_indirect_draw =>
 		run(|context, queue_handle| raster::render_triangle(context, queue_handle, raster::TriangleDraw::Indirect));
 	#[cfg(target_os = "macos")]

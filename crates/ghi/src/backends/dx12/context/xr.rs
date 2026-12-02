@@ -138,7 +138,8 @@ impl Device {
 	///
 	/// The images take no storage writes; the swapchain's proxy image takes them, and presentation copies it in, as
 	/// for a window.
-	pub(super) fn bind_xr_view(&mut self, view: usize) -> SwapchainHandle {
+	#[cfg_attr(not(feature = "xr"), allow(unused_variables))]
+	pub(super) fn bind_xr_view(&mut self, view: usize, uses: Uses) -> SwapchainHandle {
 		#[cfg(feature = "xr")]
 		{
 			let created = self.xr_session().map(|session| {
@@ -176,7 +177,7 @@ impl Device {
 				next_image_index: 0,
 				present_mode: PresentationModes::FIFO,
 				image: None,
-				proxy_uses: Uses::empty(),
+				proxy_uses: uses,
 				proxy_resource_uses: Uses::empty(),
 				backbuffers,
 				acquired_image_indices: [0; 8],

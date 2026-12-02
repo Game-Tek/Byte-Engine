@@ -13,6 +13,13 @@ impl Device {
 				Some((Some(image_handle), resource))
 			}
 			ImageOrSwapchain::Swapchain(swapchain_handle) => {
+				// Presentation copies the storage proxy over the backbuffer. Blend into that same frame copy so
+				// the draw loads the scene and its result reaches both readback and presentation.
+				if self.swapchains[swapchain_handle.index() as usize].proxy_uses.contains(Uses::Storage) {
+					let image = self.get_swapchain_image(swapchain_handle, Uses::RenderTarget).0;
+					let resource = self.ensure_image_resource_for_sequence(image.into(), sequence_index)?;
+					return Some((Some(image.into()), resource));
+				}
 				let resource = self.swapchain_backbuffer_resource(swapchain_handle, sequence_index)?;
 				let resource_key = Self::native_resource_key(&resource);
 				let shown_state = self.swapchains[swapchain_handle.index() as usize].shown_state();
@@ -79,8 +86,13 @@ impl Device {
 				}
 				image_format
 			}
-			ImageOrSwapchain::Swapchain(_) => {
-				let format = attachment.format.unwrap_or(Formats::BGRAsRGB);
+			ImageOrSwapchain::Swapchain(handle) => {
+				let swapchain = &self.swapchains[handle.index() as usize];
+				// Only a native XR image is sRGB. Windows and the storage proxy use the advertised UNORM format.
+				let format = attachment.format.unwrap_or_else(|| match swapchain.native {
+					Native::XrView(_) if !swapchain.proxy_uses.contains(Uses::Storage) => Formats::BGRAsRGB,
+					_ => self.swapchain_format(),
+				});
 				assert!(
 					matches!(format, Formats::BGRAu8 | Formats::BGRAsRGB),
 					"Unsupported DX12 swapchain attachment format. The most likely cause is that the backbuffer view is not BGRA8 UNORM or BGRA8 sRGB. See https://learn.microsoft.com/en-us/windows-hardware/drivers/display/fully-typed-back-buffers-casting."

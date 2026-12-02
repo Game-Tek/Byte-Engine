@@ -1,6 +1,49 @@
 use super::common::*;
 use super::*;
 
+/// Clears a storage-backed window through a raster attachment and reads the final frame as the inspector does.
+#[cfg(target_os = "windows")]
+pub(super) fn storage_swapchain_keeps_raster_writes(device: &mut impl ghi::context::Context, queue: QueueHandle) {
+	use ghi::platform::window::{App, Features};
+
+	let extent = Extent::square(64);
+	let mut app = App::new("GHI presentation test").unwrap();
+	let window = app.create_window("Raster overlay", extent, Features::BACKGROUND).unwrap();
+	let swapchain = device.bind(
+		ghi::context::SwapchainTarget::Window {
+			handles: &app.os_handles(window).unwrap(),
+			presentation_mode: PresentationModes::Inmediate,
+			desired_image_count: None,
+			fallback_extent: extent,
+		},
+		Uses::RenderTarget | Uses::Storage | Uses::TransferSource,
+	);
+	let frames = Frames::new(device, queue);
+	let frame = FrameRequest::new(0, frames.synchronizer);
+	let acquired = device.acquire_swapchain_image(frame, swapchain).unwrap();
+	let keys = [acquired.present_key()];
+	// A midtone distinguishes the default UNORM view from an sRGB view. Green occupies the same byte in BGRA and RGBA.
+	let color = RGBAu8 { g: 64, ..BLACK };
+	let mut copy = None;
+	device.queue(queue).execute(Some(frame), &[], frames.synchronizer, |execution| {
+		execution.record_with_present_keys(frames.commands, &keys, |recording| {
+			let attachment = AttachmentInformation::new(
+				swapchain,
+				Layouts::RenderTarget,
+				LoadOp::Clear(clear_color(color)),
+				StoreOp::Store,
+			);
+			recording.start_render_pass(acquired.extent(), &[attachment]).end_render_pass();
+			copy = Some(recording.transfer_texture(swapchain.into()).unwrap());
+		});
+		keys
+	});
+	let pixels = read_pixels(device, copy.unwrap());
+	assert_eq!(pixels.len(), (acquired.extent().width() * acquired.extent().height()) as usize);
+	assert!(pixels.iter().all(|pixel| *pixel == color));
+	device.destroy_swapchain(swapchain);
+}
+
 /// The `TriangleDraw` enum selects the draw command a reference-triangle test records.
 pub(super) enum TriangleDraw {
 	/// Draws an indexed mesh.

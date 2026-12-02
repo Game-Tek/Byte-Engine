@@ -979,7 +979,7 @@ pub(crate) struct Swapchain {
 	present_mode: PresentationModes,
 	/// The proxy image that the engine renders into; each frame sequence resolves it to its own native resource.
 	image: Option<ImageHandle>,
-	/// The uses requested for the proxy image so far.
+	/// The swapchain's declared uses plus any additional uses requested for its proxy.
 	proxy_uses: Uses,
 	proxy_resource_uses: Uses,
 	backbuffers: [Option<ID3D12Resource>; 8],
@@ -1746,7 +1746,7 @@ impl crate::context::Context for Device {
 		}
 	}
 
-	fn bind(&mut self, target: crate::context::SwapchainTarget<'_>, _uses: crate::Uses) -> crate::SwapchainHandle {
+	fn bind(&mut self, target: crate::context::SwapchainTarget<'_>, uses: crate::Uses) -> crate::SwapchainHandle {
 		let (window_os_handles, presentation_mode, desired_image_count, fallback_extent) = match target {
 			crate::context::SwapchainTarget::Window {
 				handles,
@@ -1754,7 +1754,7 @@ impl crate::context::Context for Device {
 				desired_image_count,
 				fallback_extent,
 			} => (handles, presentation_mode, desired_image_count, fallback_extent),
-			crate::context::SwapchainTarget::XrView(view) => return self.bind_xr_view(view),
+			crate::context::SwapchainTarget::XrView(view) => return self.bind_xr_view(view, uses),
 		};
 		let extent = Self::query_window_extent(window_os_handles, fallback_extent);
 		let image_count = swapchain_image_count(self.frames, desired_image_count);
@@ -1828,7 +1828,7 @@ impl crate::context::Context for Device {
 			next_image_index: 0,
 			present_mode: presentation_mode,
 			image: None,
-			proxy_uses: Uses::empty(),
+			proxy_uses: uses,
 			proxy_resource_uses: Uses::empty(),
 			backbuffers: std::array::from_fn(|_| None),
 			acquired_image_indices: [0; 8],

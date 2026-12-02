@@ -138,7 +138,8 @@ serde = { version = "1.0.219", features = ["derive"] }
 log = "0.4.26"
 env_logger = "0.11.10"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"], optional = true }
-neo_frizbee = { version = "0.13.3", default-features = false, features = ["std"], optional = true }
+# `safe_read` stops the SIMD search from reading past the end of the text, which AddressSanitizer rejects.
+neo_frizbee = { version = "0.13.3", default-features = false, features = ["std", "safe_read"], optional = true }
 oxhttp = { version = "0.3.1", default-features = false, features = ["server"] }
 tracing = { version = "0.1.41" }
 tracing-log = { version = "0.2.0", optional = true }

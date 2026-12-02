@@ -879,15 +879,19 @@ mod tests {
 				.map(|parameter| parameter.value().to_owned())
 		};
 
+		// Paths join with the platform's separator, and only a path with a drive is absolute on Windows.
+		let in_cache = |relative: &str| Some(cache.join(relative).to_string_lossy().into_owned());
+
 		let defaulted = resolve_cache_parameters(Vec::new(), cache);
-		assert_eq!(path(&defaulted).as_deref(), Some("/caches/game/pipelines.cache"));
+		assert_eq!(path(&defaulted), in_cache("pipelines.cache"));
 		assert_eq!(defaulted.get_parameter("cache.path").unwrap().value(), "/caches/game");
 
 		let relative = resolve_cache_parameters(vec![Parameter::new("render.pipeline-cache.path", "gpu/a.cache")], cache);
-		assert_eq!(path(&relative).as_deref(), Some("/caches/game/gpu/a.cache"));
+		assert_eq!(path(&relative), in_cache("gpu/a.cache"));
 
-		let absolute = resolve_cache_parameters(vec![Parameter::new("render.pipeline-cache.path", "/tmp/a.cache")], cache);
-		assert_eq!(path(&absolute).as_deref(), Some("/tmp/a.cache"));
+		let elsewhere = std::env::temp_dir().join("a.cache").to_string_lossy().into_owned();
+		let absolute = resolve_cache_parameters(vec![Parameter::new("render.pipeline-cache.path", &elsewhere)], cache);
+		assert_eq!(path(&absolute), Some(elsewhere));
 
 		let disabled = resolve_cache_parameters(
 			vec![

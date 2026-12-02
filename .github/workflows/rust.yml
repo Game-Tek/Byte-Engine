@@ -19,12 +19,15 @@ jobs:
         include:
           - os: blacksmith-2vcpu-ubuntu-2404
             platform: linux
+            target: x86_64-unknown-linux-gnu
             rustflags: "-C target-feature=+aes,+sse2"
           - os: blacksmith-2vcpu-windows-2025
             platform: windows
+            target: x86_64-pc-windows-msvc
             rustflags: "-C target-feature=+aes,+sse2"
           - os: blacksmith-6vcpu-macos-latest
             platform: macos
+            target: aarch64-apple-darwin
             rustflags: "-C target-feature=+aes,+neon"
     runs-on: ${{ matrix.os }}
     env:
@@ -128,17 +131,37 @@ jobs:
           }
         }
         Add-Content $env:GITHUB_ENV "BYTE_ENGINE_DIRECTSTORAGE_PATH=$directStorageBin"
+    - name: Put the AddressSanitizer runtime on PATH (Windows)
+      if: matrix.platform == 'windows'
+      shell: powershell
+      run: |
+        # MSVC links sanitized binaries against its dynamic AddressSanitizer runtime, which isn't on PATH by default.
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        $runtime = Get-ChildItem (Join-Path $vs "VC\Tools\MSVC\*\bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll") | Select-Object -Last 1
+        if (-not $runtime) {
+          throw "clang_rt.asan_dynamic-x86_64.dll was not found under '$vs'. Install the Visual Studio 'C++ AddressSanitizer' component."
+        }
+        Add-Content $env:GITHUB_PATH $runtime.DirectoryName
     - name: Install nextest
       uses: taiki-e/install-action@nextest
     - name: Build and test
       # The default Nextest profile excludes the native GHI rendering binary.
       # BELD is an opt-in feature of resource-management, so its tests and lints need it named.
-      run: cargo nextest run --workspace --cargo-profile ${{ matrix.profile }} --no-default-features --features ${{ matrix.feature }},byte-engine-resource-management/beld
+      # The tests run under AddressSanitizer. Naming the target keeps the sanitizer out of build scripts and proc
+      # macros, which run on the host. The sanitizer about doubles stack frames, so test threads get 8 MiB instead
+      # of 2 MiB, the stack the BESL lexer's nesting limit is sized for.
+      env:
+        RUSTFLAGS: ${{ matrix.rustflags }} -Zsanitizer=address
+        RUST_MIN_STACK: 8388608
+      run: cargo nextest run --workspace --target ${{ matrix.target }} --cargo-profile ${{ matrix.profile }} --no-default-features --features ${{ matrix.feature }},byte-engine-resource-management/beld
     - name: Build and test the engine without the headed runtime
       # The resource-management tests take the engine with its default features, so every workspace build includes
       # `headed`. Selecting the engine alone is the only build that leaves it out, as a dedicated server does.
       if: matrix.feature == 'network'
-      run: cargo nextest run -p byte-engine --cargo-profile ${{ matrix.profile }} --no-default-features --features network
+      env:
+        RUSTFLAGS: ${{ matrix.rustflags }} -Zsanitizer=address
+        RUST_MIN_STACK: 8388608
+      run: cargo nextest run -p byte-engine --target ${{ matrix.target }} --cargo-profile ${{ matrix.profile }} --no-default-features --features network
     - name: Run documentation tests
       if: matrix.platform == 'linux' && matrix.profile == 'dev' && matrix.feature == 'headed'
       run: cargo test --doc --workspace --no-default-features --features headed,byte-engine-resource-management/beld

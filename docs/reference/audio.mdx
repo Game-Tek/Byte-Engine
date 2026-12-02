@@ -76,6 +76,7 @@ and interface sounds.
 | No microphone | A scene without a microphone renders its positioned playbacks silent; their timelines keep advancing, so they're in place once a microphone is created. Non-diegetic playbacks aren't affected. |
 | Scenes | The world and every scene `create_scene` returns are heard at once, each positioned playback through its own scene's microphone. |
 | Kinds | A binaural microphone is a pair of ears: positioned playbacks are attenuated by distance and panned across the speakers as [spatialization](#spatialization) describes. |
+| Front | A microphone's front is the horizontal angle it hears as ahead, as [spatialization](#spatialization) describes. It's 0 unless set. |
 
 ## Spatialization
 
@@ -85,7 +86,8 @@ equal average of its channels.
 | Property | Value |
 | --- | --- |
 | Distance | OpenAL 1.1's inverse distance clamped model, with a reference distance of 1 m, a rolloff factor of 1, and no maximum distance: the gain at distance `d` is `1 / (1 + (max(d, 1) - 1))`, so 1 within 1 m, 0.5 at 2 m, and 0.1 at 10 m. |
-| Direction | The source's azimuth in the microphone's horizontal plane, with the microphone's +Z ahead and +X to the right, in the [engine's axes](/docs/reference/conventions#axes). Elevation isn't heard. A source closer than 0.1 mm to the microphone's vertical axis is heard straight ahead. |
+| Direction | The azimuth of the source's offset past the microphone's front, in the microphone's horizontal plane, with the microphone's +Z ahead and +X to the right, in the [engine's axes](/docs/reference/conventions#axes). Elevation isn't heard. A source whose offset past the front is closer than 0.1 mm to the microphone's vertical axis is heard straight ahead. |
+| Front | The front's `angle` is centered on the microphone's +Z. A source at lateral offset `x` and depth `z` is panned by the direction of `(e, z)`, where `e = sign(x) · max(|x| − max(z, 0) · tan(angle / 2), 0)` is how far it lies outside the angle. A source inside the angle is heard straight ahead, and one outside it turns toward the side it lies on, reaching the side when it's level with the microphone. Behind the microphone, every source pans by its own azimuth. The front changes only the direction: distance is measured from the microphone. An angle of 0 pans every source by its own azimuth. |
 | Mono | Distance only. |
 | Stereo | Equal-power panning on the lateral position `p`, the sine of the azimuth: with `θ = (p + 1) · π / 4`, left is `cos θ` and right is `sin θ`. A source straight ahead or behind plays at about 0.707 on each side. |
 | 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the ITU-R BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |

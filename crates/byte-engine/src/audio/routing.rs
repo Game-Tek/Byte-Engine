@@ -20,7 +20,7 @@ use crate::{
 		microphone::Microphone,
 		sample_loader::AudioLoadSource,
 		sound_volume::SoundVolume,
-		spatial::Placement,
+		spatial::{Front, Placement},
 		speaker::Speaker,
 		voice::{VOICE_CAPACITY, Voice},
 	},
@@ -71,9 +71,13 @@ pub(crate) struct AudioWorkerLink {
 enum Ear {
 	/// The scene has no microphone, so its positioned playbacks are silent.
 	Deaf,
-	/// A microphone at `position`, with the inverse of its orientation to bring directions into its space. One without
-	/// a transform listens from the world origin, facing +Z.
-	At { inverse: Orientation, position: Point },
+	/// A microphone at `position`, with the inverse of its orientation to bring directions into its space, and its
+	/// front. One without a transform listens from the world origin, facing +Z.
+	At {
+		inverse: Orientation,
+		position: Point,
+		front: Front,
+	},
 }
 
 impl Ear {
@@ -81,7 +85,11 @@ impl Ear {
 	fn hears(self, emitter: Point) -> Placement {
 		match self {
 			Self::Deaf => Placement::Silent,
-			Self::At { inverse, position } => Placement::At(inverse.rotate_vector(emitter - position).to_array()),
+			Self::At {
+				inverse,
+				position,
+				front,
+			} => Placement::at(inverse.rotate_vector(emitter - position).to_array(), front),
 		}
 	}
 
@@ -89,7 +97,7 @@ impl Ear {
 	/// heard: at full gain inside, fading linearly to silence `volume`'s fade distance past its surface, its left
 	/// channel arriving from its own −X side.
 	fn hears_volume(self, transform: &Transform, volume: SoundVolume) -> Placement {
-		let Self::At { inverse, position } = self else {
+		let Self::At { inverse, position, .. } = self else {
 			// Silent, but around, so the playback keeps both of its channels for when a microphone appears.
 			return Placement::Around {
 				gain: 0.0,
@@ -124,8 +132,8 @@ struct SceneAudio {
 	volumes: DefaultListener<CreateMessage<SoundVolume>>,
 	speaker_creations: DefaultListener<CreateMessage<Speaker>>,
 	deletions: DefaultListener<DeleteMessage>,
-	/// The newest microphone's handle.
-	microphone: Option<Handle>,
+	/// The newest microphone's handle and settings.
+	microphone: Option<(Handle, Microphone)>,
 	/// Where the microphone listens from, worked out once per tick.
 	ear: Ear,
 	/// The sound volumes published under live handles, which playbacks spawned under them fill.
@@ -154,16 +162,18 @@ impl SceneAudio {
 	fn listen(&mut self, transforms: &ShownTransforms) {
 		self.ear = match self.microphone {
 			None => Ear::Deaf,
-			Some(microphone) => match transforms.get(microphone) {
-				Some(pose) => Ear::At {
-					inverse: pose.get_orientation().inverse(),
-					position: pose.get_position(),
-				},
-				None => Ear::At {
-					inverse: Orientation::default(),
-					position: Point::origin(),
-				},
-			},
+			Some((handle, microphone)) => {
+				let (inverse, position) = transforms
+					.get(handle)
+					.map_or((Orientation::default(), Point::origin()), |pose| {
+						(pose.get_orientation().inverse(), pose.get_position())
+					});
+				Ear::At {
+					inverse,
+					position,
+					front: microphone.front,
+				}
+			}
 		};
 	}
 }
@@ -272,7 +282,7 @@ impl AudioRouter {
 
 		for scene in 0..self.scenes.len() {
 			while let Some(message) = self.scenes[scene].microphones.read() {
-				self.scenes[scene].microphone = Some(message.handle());
+				self.scenes[scene].microphone = Some((message.handle(), message.into_data()));
 			}
 			self.scenes[scene].listen(transforms);
 			while let Some(message) = self.scenes[scene].volumes.read() {
@@ -298,7 +308,10 @@ impl AudioRouter {
 			// Deletions come after spawns, so a playback spawned and deleted in one tick stops.
 			while let Some(message) = self.scenes[scene].deletions.read() {
 				let handle = message.into_handle();
-				if self.scenes[scene].microphone == Some(handle) {
+				if self.scenes[scene]
+					.microphone
+					.is_some_and(|(microphone, _)| microphone == handle)
+				{
 					self.scenes[scene].microphone = None;
 					self.scenes[scene].ear = Ear::Deaf;
 				}
@@ -544,14 +557,14 @@ mod tests {
 			.create(AudioGraphAsset::new("sfx/hum.audiograph"))
 			.with(at(2.0, 0.0, 0.0));
 
-		let [Placement::At(position)] = placements(&rig.tick())[..] else {
+		let [Placement::At { distance, direction }] = placements(&rig.tick())[..] else {
 			panic!("expected one positioned start");
 		};
 
 		// A quarter turn about +Y faces the microphone along +X, so a source on +X is straight ahead.
-		for (actual, expected) in position.into_iter().zip([0.0, 0.0, 2.0]) {
-			assert_float_eq!(actual, expected, "{position:?}");
-		}
+		assert_float_eq!(distance, 2.0);
+		assert_float_eq!(direction[0], 0.0, "{direction:?}");
+		assert_float_eq!(direction[1], 1.0, "{direction:?}");
 		// Nothing moved, so the next tick places nothing.
 		assert!(placements(&rig.tick()).is_empty());
 	}
@@ -564,19 +577,37 @@ mod tests {
 		rig.world.create(AudioGraphAsset::new("sfx/step.audiograph").through(character));
 
 		// It starts where the speaker stands, with no transform of its own.
-		let [Placement::At(start)] = placements(&rig.tick())[..] else {
+		let [Placement::At { distance: start, .. }] = placements(&rig.tick())[..] else {
 			panic!("expected one positioned start");
 		};
-		assert_float_eq!(start[2], 3.0, "{start:?}");
+		assert_float_eq!(start, 3.0);
 
 		// The speaker walks on, and the sound goes with it.
 		rig.world
 			.channel::<TransformationUpdate>()
 			.send(TransformationUpdate::new(character, at(0.0, 0.0, 5.0)));
-		let [Placement::At(moved)] = placements(&rig.tick())[..] else {
+		let [Placement::At { distance: moved, .. }] = placements(&rig.tick())[..] else {
 			panic!("expected the playback to follow its speaker");
 		};
-		assert_float_eq!(moved[2], 5.0, "{moved:?}");
+		assert_float_eq!(moved, 5.0);
+	}
+
+	#[test]
+	fn a_microphone_front_centers_sources_in_view_without_changing_their_distance() {
+		let mut rig = Rig::new();
+		rig.world
+			.create(Microphone::binaural().with_front(math::Degrees::new(90.0)))
+			.with(at(0.0, 0.0, 0.0));
+		// 45° to the right, on the edge of a 90° front.
+		rig.world
+			.create(AudioGraphAsset::new("sfx/hum.audiograph"))
+			.with(at(3.0, 0.0, 3.0));
+
+		let [Placement::At { distance, direction }] = placements(&rig.tick())[..] else {
+			panic!("expected one positioned start");
+		};
+		assert_float_eq!(distance, 18.0_f32.sqrt());
+		assert_float_eq!(direction[0], 0.0, "{direction:?}");
 	}
 
 	#[test]
@@ -651,7 +682,13 @@ mod tests {
 			.create(AudioGraphAsset::new("sfx/hum.audiograph"))
 			.with(at(0.0, 0.0, 3.0));
 
-		assert_eq!(placements(&rig.tick()), [Placement::At([0.0, 0.0, 3.0])]);
+		assert_eq!(
+			placements(&rig.tick()),
+			[Placement::At {
+				distance: 3.0,
+				direction: [0.0, 1.0]
+			}]
+		);
 
 		rig.world.channel::<DeleteMessage>().send(DeleteMessage::new(microphone));
 

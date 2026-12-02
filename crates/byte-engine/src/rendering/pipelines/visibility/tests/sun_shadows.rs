@@ -453,7 +453,7 @@ pub(super) fn run_sun_visibility_program(
 	descriptors.bind_texture("directional_shadow_min_depth_pyramid", &mut shadow_minimum_pyramid);
 	descriptors.bind_texture("directional_shadow_max_depth_pyramid", &mut shadow_cells);
 	descriptors.bind_texture("directional_shadow_max_depth_pyramid_reduced", &mut shadow_maximum_pyramid);
-	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
+	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, [pixel[0] / 2, pixel[1] / 2]);
 	let _ = trace;
 	rgba(&output, pixel)
 }

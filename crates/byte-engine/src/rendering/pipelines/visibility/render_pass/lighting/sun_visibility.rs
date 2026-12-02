@@ -356,7 +356,8 @@ impl SunVisibilityPass {
 				} else {
 					self.resolve_to_visibility_sets
 				},
-				extent,
+				// One thread resolves a 2x2 pixel quad (8x8 workgroup covers 16x16 pixels).
+				extent: Extent::new(extent.width().div_ceil(2), extent.height().div_ceil(2), 1),
 				workgroup: Extent::new(8, 8, 1),
 			},
 			trace: trace.map(|pipeline| ComputeStage {

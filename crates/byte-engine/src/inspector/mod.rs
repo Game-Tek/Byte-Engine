@@ -29,6 +29,7 @@ use crate::{
 		execution::thread::Events,
 	},
 	gameplay::Name,
+	input::{Action, Types},
 	core::metrics::Metrics,
 	simulation::space::TransformationUpdate,
 };
@@ -330,15 +331,18 @@ impl DefaultInspector {
 		watch(&self.properties, name, &channel);
 	}
 
-	/// Returns current factory-created entities that have a transform, filtered by an exact Rust type or attached name.
+	/// Returns current factory-created entities that have a transform or are input actions, filtered by an exact Rust
+	/// type or attached name.
 	pub fn entities(&self, entity_type: Option<&str>, name: Option<&str>) -> Vec<InspectedEntity> {
-		// TEMPORARY PATCH: list only entities with a `transform` property instead of the whole factory catalog.
-		// The catalog keeps every factory-created handle, including short-lived messages such as physics ray
+		// TEMPORARY PATCH: list only entities with a `transform` or an `action` property instead of the whole factory
+		// catalog. The catalog keeps every factory-created handle, including short-lived messages such as physics ray
 		// queries and their responses, so scanning it made each query slower the longer the application ran.
-		// This hides entities without a transform, such as input actions. Remove it once the catalog retires
-		// message handles; see the Inspector catalog item in todo.md.
+		// This hides other entities without a transform. Remove it once the catalog retires message handles; see the
+		// Inspector catalog item in todo.md.
 		let mut handles = self.properties.handles("transform");
+		handles.extend(self.properties.handles("action"));
 		handles.sort_unstable_by_key(|handle| handle.id());
+		handles.dedup();
 		let mut entities: Vec<_> = handles
 			.into_iter()
 			.filter_map(|handle| self.message_observer.entity(handle))
@@ -402,6 +406,16 @@ impl DefaultInspector {
 fn watch_properties(messages: &MessageScope, properties: &Arc<Properties>, observer: &MessageObserver) {
 	watch(properties, "name", &messages.channel::<CreateMessage<Name>>());
 	watch(properties, "transform", &messages.channel::<TransformationUpdate>());
+	// The value type an action takes, which a `TriggerAction` post must match.
+	let record = properties.add::<InspectedAction>("action");
+	messages.channel::<CreateMessage<Action>>().watch(move |creation| {
+		record(
+			creation.handle(),
+			InspectedAction {
+				r#type: creation.data().r#type,
+			},
+		)
+	});
 	// Each light property is named after the level kind whose payload it has.
 	#[cfg(feature = "headed")]
 	{
@@ -418,6 +432,15 @@ fn watch_properties(messages: &MessageScope, properties: &Arc<Properties>, obser
 		deleted.forget(*deletion.handle());
 		observer.forget_entity(*deletion.handle());
 	});
+}
+
+/// The `InspectedAction` struct is what the inspector lists about an input action, under its `action` property, and
+/// what checks a `TriggerAction` posted to it.
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct InspectedAction {
+	/// The type of value the action takes, as the `type` tag of a `TriggerAction` payload.
+	#[serde(rename = "type")]
+	pub(super) r#type: Types,
 }
 
 /// Tracks the property `name` from the creations on `channel`: each one is the entity's latest value.

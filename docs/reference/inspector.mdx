@@ -46,10 +46,10 @@ in `.ndjson`.
 
 ## Entities and messages
 
-The entity query lists every factory-created handle that has a `transform`
-property, with its types and the properties the inspector has observed since
-it started. It filters by exact type or name. Entities without a transform,
-such as input actions, aren't listed; this limit is temporary.
+The entity query lists every factory-created handle that has a `transform` or
+an `action` property, with its types and the properties the inspector has
+observed since it started. It filters by exact type or name. Other entities
+without a transform aren't listed; this limit is temporary.
 
 The properties are open: an application adds its own, each under the name it
 registers, and its value is the latest one an entity published, in the shape
@@ -61,6 +61,7 @@ its type serializes to. Every application has these:
 | `transform` | The latest transform published for the entity, in the `TransformationUpdate` payload's shape: `position` and `scale` as three numbers, `orientation` as four. |
 | `camera` | The latest camera settings published for the entity, in the `CameraUpdate` payload's shape. |
 | `point_light`, `cone_light`, `directional_light` | The latest settings published for the light the entity is, as authored, in its update message's payload shape. |
+| `action` | For an input action created after the inspector started, `type`: the type of value it takes, as the `type` tag of an input value, such as `Vector3`. |
 | `mesh` | The latest mesh published for the entity: `resource`, the stored mesh's resource ID, when it draws one stored mesh, or an empty object for generated geometry and for copies drawn as one mesh. |
 
 A property is present only when the entity has it. Because `transform`,
@@ -78,7 +79,7 @@ Every application accepts these:
 | `CameraUpdate` | Camera settings, as the camera payload table describes. | Replaces every setting of the camera the entity is, from the next frame on. |
 | `PointLightUpdate`, `ConeLightUpdate`, `DirectionalLightUpdate` | A light's settings, as the level's [`point_light`, `cone_light`, and `directional_light` kinds](/docs/reference/levels#kinds) write them. | Replaces every setting of the light of that kind the entity is, from the next frame on. |
 | `Delete`, `Destroy` | Null. | Deletes and retires the entity. |
-| `TriggerAction` | An input value tagged by its kind, such as a float. | Publishes an action event as if from a device. The target is the action's handle, found by name in the entity query. |
+| `TriggerAction` | An input value tagged by its kind, such as a float. | Publishes an action event as if from a device. The target is the action's handle, found by name in the entity query. A target without an `action` property, or a value whose `type` isn't the action's, rejects the message. |
 
 A missing field of a `TransformationUpdate` or `CameraUpdate` payload takes
 its default, and an unknown field rejects the message. A light's payload takes

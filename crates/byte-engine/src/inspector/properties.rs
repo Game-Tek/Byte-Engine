@@ -9,7 +9,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{any::Any, collections::HashMap, sync::Arc};
 
 use serde::Serialize;
 use utils::sync::{Mutex, RwLock};
@@ -18,7 +18,7 @@ use super::InspectedEntity;
 use crate::core::handle::Handle;
 
 /// The `Table` trait is one property's latest values, by entity, read without knowing their type.
-trait Table: Send + Sync {
+trait Table: Any + Send + Sync {
 	/// Appends this property's values to a handle-sorted entity snapshot.
 	fn read(&self, name: &'static str, entities: &mut [InspectedEntity]);
 	/// Appends the handle of every entity that has a value of this property.
@@ -30,7 +30,7 @@ trait Table: Send + Sync {
 /// The `Typed` struct is one property's latest values, in their own type.
 struct Typed<T>(Mutex<HashMap<Handle, T>>);
 
-impl<T: Serialize + Send + Sync> Table for Typed<T> {
+impl<T: Serialize + Send + Sync + 'static> Table for Typed<T> {
 	fn read(&self, name: &'static str, entities: &mut [InspectedEntity]) {
 		let values = self.0.lock();
 		let append = |entity: &mut InspectedEntity, value: &T| match serde_json::to_value(value) {
@@ -100,6 +100,15 @@ impl Properties {
 		for (name, table) in self.tables.read().iter() {
 			table.read(name, entities);
 		}
+	}
+
+	/// Returns the entity's latest value of the property `name`, or `None` when it has none or the property holds
+	/// values of another type than `T`.
+	pub(super) fn get<T: Clone + 'static>(&self, name: &str, handle: Handle) -> Option<T> {
+		let tables = self.tables.read();
+		let (_, table) = tables.iter().find(|(registered, _)| *registered == name)?;
+		let table: &dyn Any = table.as_ref();
+		table.downcast_ref::<Typed<T>>()?.0.lock().get(&handle).cloned()
 	}
 
 	/// Returns the handle of every entity that has a value of the property `name`, in no order, or nothing when no

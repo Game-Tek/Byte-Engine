@@ -387,7 +387,7 @@ impl GraphicsApplication {
 					for message_type in [DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE] {
 						inspector.register_message(message_type, scope.channel::<DeleteMessage>());
 					}
-					inspector.register_message(TRIGGER_ACTION_MESSAGE_TYPE, action_events);
+					inspector.register_actions(action_events);
 					let inspector = EntityHandle::from(inspector);
 					let screenshot_broker = inspector.screenshot_broker();
 					let inspector_events = inspector.event_signal();
@@ -2002,7 +2002,7 @@ use crate::{
 	inspector::{
 		CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
 		DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
-		TRANSFORMATION_UPDATE_MESSAGE_TYPE, TRIGGER_ACTION_MESSAGE_TYPE, http::HttpInspectorServer,
+		TRANSFORMATION_UPDATE_MESSAGE_TYPE, http::HttpInspectorServer,
 	},
 	core::metrics::TickClock,
 	rendering::{

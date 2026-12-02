@@ -43,7 +43,7 @@
 			"get": {
 				"operationId": "listEntities",
 				"summary": "List entities",
-				"description": "Returns factory-created entities known to the shared message bus. Each result includes the numeric handle used as a message target, every complete Rust type name associated with the entity, and a `properties` object with each value the inspector tracks for it. Use either `type` or its compatibility alias `class` to filter by one complete Rust type name, and `name` to filter by an exact attached name.",
+				"description": "Returns factory-created entities known to the shared message bus that have a transform or are input actions. Each result includes the numeric handle used as a message target, every complete Rust type name associated with the entity, and a `properties` object with each value the inspector tracks for it. Use either `type` or its compatibility alias `class` to filter by one complete Rust type name, and `name` to filter by an exact attached name.",
 				"tags": ["Inspection"],
 				"parameters": [
 					{
@@ -371,7 +371,7 @@
 			"post": {
 				"operationId": "postMessage",
 				"summary": "Post a message",
-				"description": "Publishes one registered targeted message to the running application. Query `GET /messages/types` first to discover the accepted protocol names and JSON payload shapes. The request object must contain exactly `type`, `target`, and `payload`. To trigger a named action, resolve its target with `GET /entities?name=<action>` and post `TriggerAction` with a matching input value.",
+				"description": "Publishes one registered targeted message to the running application. Query `GET /messages/types` first to discover the accepted protocol names and JSON payload shapes. The request object must contain exactly `type`, `target`, and `payload`. To trigger a named action, resolve its target with `GET /entities?name=<action>` and post `TriggerAction` with a value of the type its `action` property names; any other value is rejected.",
 				"tags": ["Control"],
 				"requestBody": {
 					"required": true,
@@ -419,7 +419,7 @@
 						"description": "The message was accepted and published."
 					},
 					"400": {
-						"description": "The envelope, message type, target, or reflected payload is invalid.",
+						"description": "The envelope, message type, target, or reflected payload is invalid, or a `TriggerAction` targets no input action or carries a value of another type than the action takes.",
 						"content": {
 							"text/plain": {
 								"schema": {
@@ -1325,6 +1325,18 @@
 							"directional_light": {
 								"$ref": "#/components/schemas/DirectionalLightPayload",
 								"description": "Latest settings published for the directional light the entity is, as authored, in the `DirectionalLightUpdate` payload's shape, so a client can change one field and post the whole value back."
+							},
+							"action": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["type"],
+								"description": "For an input action created after the inspector started, what a `TriggerAction` post to it must carry.",
+								"properties": {
+									"type": {
+										"enum": ["Boolean", "Unicode", "Float", "Integer", "Rgba", "Vector2", "Vector3", "Quaternion", "Circle", "Sphere"],
+										"description": "The type of value the action takes, as the `type` tag of an `InputValue`."
+									}
+								}
 							}
 						}
 					}
@@ -1562,7 +1574,7 @@
 						"type": "integer",
 						"minimum": 1,
 						"maximum": 4294967295,
-						"description": "Action handle returned by `GET /entities?name=<action>`."
+						"description": "Action handle returned by `GET /entities?name=<action>`, which lists the action with an `action` property."
 					},
 					"payload": {
 						"$ref": "#/components/schemas/InputValue"
@@ -1570,7 +1582,7 @@
 				}
 			},
 			"InputValue": {
-				"description": "A reflected action value. The variant must match the action's declared type.",
+				"description": "A reflected action value. The variant must match the `type` of the target's `action` property, or the post is rejected.",
 				"oneOf": [
 					{
 						"type": "object",

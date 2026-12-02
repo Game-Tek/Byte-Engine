@@ -67,6 +67,8 @@ ReflectionParameters: struct {
 	max_roughness: f32,
 	// The min depth pyramid's last mip, the coarsest a reflection ray climbs to.
 	last_pyramid_level: u32,
+	// Rounds the record up to 16 bytes on every backend, as Metal's matrix alignment already does.
+	_padding: u32,
 }
 
 // The backdrop's light blends between pixels, so a refracted lookup moves smoothly. Its depth reads the pixel it falls

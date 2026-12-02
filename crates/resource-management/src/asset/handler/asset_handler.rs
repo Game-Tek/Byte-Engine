@@ -91,6 +91,8 @@ pub enum LoadErrors {
 	PrimaryStoredAsResource,
 	/// A dependency matches an excluded pattern, so it is never baked.
 	DependencyExcluded,
+	/// A [`ResourceValidator`](crate::asset::validation::ResourceValidator) rejected a resource before it was stored.
+	ValidationFailed,
 	/// The asset is baked from a resource that is baked from the asset.
 	DependencyCycle,
 	/// The process had no free file handle to open a source with.
@@ -132,6 +134,7 @@ impl LoadErrors {
 			Self::PrimaryStoredAsResource => "The asset handler stored the primary resource as one of its other resources.",
 			Self::DependencyExcluded => "A dependency of the source asset matches `assets.exclude`, so it is never baked.",
 			Self::DependencyCycle => "The asset depends on a resource that depends on the asset.",
+			Self::ValidationFailed => "A project resource validator rejected the baked resource.",
 			Self::OutOfFileHandles => "The process ran out of file handles, so a source file could not be opened.",
 		}
 	}
@@ -156,6 +159,9 @@ impl LoadErrors {
 			}
 			Self::DependencyCycle => {
 				"Remove one reference of the cycle, which the warning before this error names, such as a material that names itself as its parent."
+			}
+			Self::ValidationFailed => {
+				"Change the source asset so the resource passes the validator named in the resource trace."
 			}
 			Self::OutOfFileHandles => {
 				"Raise the open file limit before you start the application, such as with `ulimit -n 10240`. If it happens again with a high limit, the engine leaks files."
@@ -629,8 +635,20 @@ impl<'a> BakeContext<'a> {
 		self.commit(transaction, resource).await
 	}
 
-	/// Commits `resource` once its transaction wrote the declared payload, and records it.
+	/// Validates `resource`, then commits it once its transaction wrote the declared payload, and records it.
 	async fn commit(
+		&self,
+		transaction: resource::ResourceTransaction<'_>,
+		resource: ProcessedAsset,
+	) -> Result<SerializableResource, LoadErrors> {
+		// Incremental transactions store bytes uncompressed, so the reserved size is the decoded payload size. The
+		// handler has already written the payload; dropping a rejected transaction discards it, so nothing is published.
+		self.validate(&resource, transaction.expected_size())?;
+		self.commit_validated(transaction, resource).await
+	}
+
+	/// Commits a resource that already passed the project validators, and records it.
+	async fn commit_validated(
 		&self,
 		transaction: resource::ResourceTransaction<'_>,
 		resource: ProcessedAsset,
@@ -713,6 +731,8 @@ impl<'a> BakeContext<'a> {
 
 	/// Stores `resource` with `data` and records it.
 	async fn store(&self, resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
+		self.validate(&resource, data.len())?;
+
 		let stored = self
 			.asset_manager
 			.resource_storage_backend
@@ -729,6 +749,9 @@ impl<'a> BakeContext<'a> {
 		resource: ProcessedAsset,
 		data: T,
 	) -> Result<SerializableResource, LoadErrors> {
+		// Validate the decoded size before CPU compression changes what the transaction reserves.
+		self.validate(&resource, data.buf_len())?;
+
 		let id = ResourceId::new(resource.id());
 		let storage = self.asset_manager.resource_storage_backend.as_ref();
 		let transaction = resource::storage_backend::write_complete_owned_resource(
@@ -740,7 +763,20 @@ impl<'a> BakeContext<'a> {
 		.await
 		.map_err(|_| LoadErrors::FailedToStore)?;
 
-		self.commit(transaction, resource).await
+		self.commit_validated(transaction, resource).await
+	}
+
+	/// Runs the project validators on a resource before it is stored, and records a rejection in this bake's trace.
+	fn validate(&self, resource: &ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
+		for validator in &self.asset_manager.resource_validators {
+			if let Err(message) = validator.validate(resource, payload_size) {
+				self.error(format_args!("Rejected resource '{}'. {message}", resource.id()));
+
+				return Err(LoadErrors::ValidationFailed);
+			}
+		}
+
+		Ok(())
 	}
 
 	/// Rejects a primary store whose resource ID differs from the requested asset.

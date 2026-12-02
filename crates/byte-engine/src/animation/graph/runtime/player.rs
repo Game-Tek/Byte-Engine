@@ -83,12 +83,15 @@ impl RuntimeMotion {
 	}
 
 	/// Returns the phase at which a state's clip reaches `point`, or `None` when a frame point names a clip without a
-	/// frame rate.
+	/// frame rate, an event point a clip without the event, or the point is [`ClipTime::Synced`], which only
+	/// [`Self::synced_phase`] places. An event point reaches its first occurrence; see [`Self::phases_of`] for all.
 	fn phase_of(&self, samples: &[ClipBinding], point: ClipPoint) -> Option<f32> {
 		let sample = &samples[point.clip];
 		let seconds = match point.time {
 			ClipTime::Seconds(seconds) => seconds,
 			ClipTime::Frame(frame) => frame as f32 / sample.frame_rate.or_else(|| warn_no_frame_rate(sample))?,
+			ClipTime::Event(event) => return sample.events.iter().find(|mark| mark.event == event).map(|mark| mark.phase),
+			ClipTime::Synced => return None,
 		};
 		if seconds > sample.duration {
 			warn_past_clip_end(sample, seconds);
@@ -100,22 +103,60 @@ impl RuntimeMotion {
 		})
 	}
 
-	/// Returns the points of the named clip that weighs the most, the first named among equals, so a route that names
-	/// frames on several clips of a blend follows the clip that plays the most.
-	fn points_of_heaviest<'points>(&self, points: &'points [ClipPoint]) -> impl Iterator<Item = &'points ClipPoint> {
-		let heaviest = self.heaviest(points);
-		points.iter().filter(move |point| Some(point.clip) == heaviest)
+	/// Returns every phase at which a state's clip reaches `point`: each occurrence of an event point's event, or the
+	/// one phase [`Self::phase_of`] gives.
+	fn phases_of<'s>(&self, samples: &'s [ClipBinding], point: ClipPoint) -> impl Iterator<Item = f32> + 's {
+		let (single, event) = match point.time {
+			ClipTime::Event(event) => (None, Some(event)),
+			_ => (self.phase_of(samples, point), None),
+		};
+		let marks = event.map_or(&[][..], |_| &samples[point.clip].events[..]);
+		single.into_iter().chain(
+			marks
+				.iter()
+				.filter(move |mark| Some(mark.event) == event)
+				.map(|mark| mark.phase),
+		)
 	}
 
-	/// Returns the named clip of `points` that weighs the most, the first named among equals.
-	fn heaviest(&self, points: &[ClipPoint]) -> Option<usize> {
-		points.iter().map(|point| point.clip).reduce(|best, clip| {
-			if self.weight_of(clip) > self.weight_of(best) {
-				clip
-			} else {
-				best
-			}
-		})
+	/// Returns whether playback of `point`'s clip can reach `point`: a clip reaches an event point only when it has the
+	/// event, and no clip reaches a synced point, which only places an entry.
+	fn reaches(samples: &[ClipBinding], point: &ClipPoint) -> bool {
+		match point.time {
+			ClipTime::Event(event) => samples[point.clip].events.iter().any(|mark| mark.event == event),
+			ClipTime::Synced => false,
+			ClipTime::Frame(_) | ClipTime::Seconds(_) => true,
+		}
+	}
+
+	/// Returns the points that the named clip weighing the most among those that can reach their points reaches, the
+	/// first named among equals, so a route that names points on several clips of a blend follows the clip that plays
+	/// the most.
+	fn points_of_heaviest<'points>(
+		&self,
+		samples: &'points [ClipBinding],
+		points: &'points [ClipPoint],
+	) -> impl Iterator<Item = &'points ClipPoint> {
+		let heaviest = self.heaviest(samples, points);
+		points
+			.iter()
+			.filter(move |point| Some(point.clip) == heaviest && Self::reaches(samples, point))
+	}
+
+	/// Returns the named clip of `points` that weighs the most among those that can reach their points, the first named
+	/// among equals.
+	fn heaviest(&self, samples: &[ClipBinding], points: &[ClipPoint]) -> Option<usize> {
+		points
+			.iter()
+			.filter(|point| Self::reaches(samples, point))
+			.map(|point| point.clip)
+			.reduce(|best, clip| {
+				if self.weight_of(clip) > self.weight_of(best) {
+					clip
+				} else {
+					best
+				}
+			})
 	}
 
 	/// Returns how much the clip at `clip` contributes, zero when it doesn't play.
@@ -126,21 +167,130 @@ impl RuntimeMotion {
 			.map_or(0.0, |(_, weight)| weight)
 	}
 
+	/// Returns the clip that weighs the most, the first among equals, with its weight: the clip that fires the motion's
+	/// events and places its sync position.
+	fn leading_clip(&self) -> Option<(usize, f32)> {
+		self.weights
+			.iter()
+			.reduce(|best, sample| if sample.1 > best.1 { sample } else { best })
+	}
+
 	/// Returns how long playback takes from now to reach the earliest of `points`, with that point, or `None` when it
 	/// reaches none, like a one-shot already past them.
 	fn time_until(&self, samples: &[ClipBinding], points: &[ClipPoint]) -> Option<(MediaTime, ClipPoint)> {
 		let (ahead, point) = self
-			.points_of_heaviest(points)
-			.filter_map(|point| {
-				let ahead = self.phase_of(samples, *point)? - self.phase;
+			.points_of_heaviest(samples, points)
+			.flat_map(|point| self.phases_of(samples, *point).map(move |phase| (phase, *point)))
+			.filter_map(|(phase, point)| {
+				let ahead = phase - self.phase;
 				let ahead = match self.playback {
 					AnimationPlayback::Loop => Some(ahead.rem_euclid(1.0)),
 					AnimationPlayback::Once => (ahead >= 0.0).then_some(ahead),
 				}?;
-				Some((ahead, *point))
+				Some((ahead, point))
 			})
 			.min_by(|(left, _), (right, _)| left.total_cmp(right))?;
 		Some((MediaTime::from_seconds_f32(ahead * self.duration(samples)), point))
+	}
+
+	/// Returns where playback stands between the events of its [leading clip](Self::leading_clip), which a route
+	/// entering [in sync](/docs/reference/animation#sync) places its target at, or `None` when that clip has no events.
+	fn sync_position(&self, samples: &[ClipBinding]) -> Option<SyncPosition> {
+		let (clip, _) = self.leading_clip()?;
+		let marks = &samples[clip].events;
+		let (first, last) = (marks.first()?, marks.last()?);
+		// A route that waited for an event starts at it, a rounding error either side of its phase.
+		const AT: f32 = 1.0e-4;
+		let previous = marks.iter().rev().find(|mark| mark.phase <= self.phase + AT);
+		let next = marks.iter().find(|mark| mark.phase > self.phase + AT);
+		// A loop's events wrap around its end, so they are always found, a cycle earlier or later.
+		let (previous, next) = match self.playback {
+			AnimationPlayback::Loop => (
+				Some(previous.map_or((last, last.phase - 1.0), |mark| (mark, mark.phase))),
+				Some(next.map_or((first, first.phase + 1.0), |mark| (mark, mark.phase))),
+			),
+			AnimationPlayback::Once => (previous.map(|mark| (mark, mark.phase)), next.map(|mark| (mark, mark.phase))),
+		};
+		let duration = self.duration(samples);
+		Some(match (previous, next) {
+			(Some((previous, start)), Some((next, end))) => SyncPosition::Between {
+				previous: previous.event,
+				next: next.event,
+				fraction: if end > start {
+					((self.phase - start) / (end - start)).clamp(0.0, 1.0)
+				} else {
+					0.0
+				},
+				since: (self.phase - start).max(0.0) * duration,
+				until: (end - self.phase).max(0.0) * duration,
+			},
+			(Some((previous, start)), None) => SyncPosition::After {
+				previous: previous.event,
+				since: (self.phase - start).max(0.0) * duration,
+			},
+			(None, Some((next, end))) => SyncPosition::Before {
+				next: next.event,
+				until: (end - self.phase).max(0.0) * duration,
+			},
+			(None, None) => return None,
+		})
+	}
+
+	/// Returns the phase at which clip `clip` of this motion stands where `position` says, or `None` when the clip has
+	/// none of the position's events. See the [animation reference](/docs/reference/animation#sync) for the rules.
+	fn synced_phase(&self, samples: &[ClipBinding], clip: usize, position: SyncPosition) -> Option<f32> {
+		let marks = &samples[clip].events;
+		let looping = self.playback == AnimationPlayback::Loop;
+		let duration = self.duration(samples);
+		let wrap = |phase: f32| {
+			if looping {
+				phase.rem_euclid(1.0)
+			} else {
+				phase.clamp(0.0, 1.0)
+			}
+		};
+		let to_phase = |seconds: f32| if duration > 0.0 { seconds / duration } else { 0.0 };
+		// The phase `seconds` after the first occurrence of `event`.
+		let after = |event: AnimationEventId, seconds: f32| {
+			let mark = marks.iter().find(|mark| mark.event == event)?;
+			Some(wrap(mark.phase + to_phase(seconds)))
+		};
+		// The phase `seconds` before the first occurrence of `event`, or a one-shot's start when that is earlier.
+		let before = |event: AnimationEventId, seconds: f32| {
+			let mark = marks.iter().find(|mark| mark.event == event)?;
+			Some(wrap(mark.phase - to_phase(seconds)))
+		};
+		match position {
+			// A one-shot keeps as much of its lead-in as it can: its first `next` comes when the source's would.
+			SyncPosition::Between {
+				previous,
+				next,
+				since,
+				until,
+				..
+			} if !looping => before(next, until).or_else(|| after(previous, since)),
+			SyncPosition::Between {
+				previous,
+				next,
+				fraction,
+				since,
+				until,
+			} => {
+				// The first `previous` whose next event is `next`, wrapping around the loop's end.
+				let pair = marks.iter().enumerate().find_map(|(index, mark)| {
+					let following = marks
+						.get(index + 1)
+						.map_or((&marks[0], marks[0].phase + 1.0), |following| (following, following.phase));
+					(mark.event == previous && following.0.event == next).then_some((mark.phase, following.1))
+				});
+				match pair {
+					Some((start, end)) => Some(wrap(start + fraction * (end - start))),
+					None => after(previous, since).or_else(|| before(next, until)),
+				}
+			}
+			SyncPosition::After { previous, since } => after(previous, since),
+			SyncPosition::Before { next, until } => before(next, until),
+		}
 	}
 
 	fn is_finished(&self) -> bool {
@@ -163,11 +313,7 @@ impl RuntimeMotion {
 	/// passed. `wraps` is what that advance returned and `first` whether it was the motion's first.
 	fn fire(&self, samples: &[ClipBinding], wraps: usize, first: bool, scale: f32, events: &mut StepEvents) {
 		// The first clip among equals wins, as for route points.
-		let Some((clip, weight)) = self
-			.weights
-			.iter()
-			.reduce(|best, sample| if sample.1 > best.1 { sample } else { best })
-		else {
+		let Some((clip, weight)) = self.leading_clip() else {
 			return;
 		};
 		// A matched state starts at a frame a search found, which fires nothing.
@@ -205,6 +351,25 @@ impl RuntimeMotion {
 			}
 		}
 	}
+}
+
+/// The `SyncPosition` enum says where a motion stands between its events, so a route can start its target at the same
+/// place between the same events; see the [animation reference](/docs/reference/animation#sync).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SyncPosition {
+	/// A `fraction` of the way from `previous` to `next`, `since` seconds after the one and `until` seconds before the
+	/// other.
+	Between {
+		previous: AnimationEventId,
+		next: AnimationEventId,
+		fraction: f32,
+		since: f32,
+		until: f32,
+	},
+	/// Past the last event of a clip played once.
+	After { previous: AnimationEventId, since: f32 },
+	/// Before the first event of a clip played once.
+	Before { next: AnimationEventId, until: f32 },
 }
 
 /// Reports a frame point on a clip that does not record its frame rate, which the point then never reaches.
@@ -1381,7 +1546,9 @@ impl ReadyAnimationGraphPlayer {
 			return;
 		}
 		let (target, duration, origin) = (route.target, route.duration, route.origin);
-		let destination = self.start_motion(graph, target, route.entry, Entering::AtStepStart, evaluation);
+		// A copy, since starting the motion borrows the player.
+		let source = transition.destination;
+		let destination = self.start_motion(graph, target, route.entry, Some(&source), Entering::AtStepStart, evaluation);
 		let Playback::Transitioning(transition) = std::mem::replace(&mut self.playback, Playback::AwaitingInitial) else {
 			unreachable!("only a blend in progress can be redirected");
 		};
@@ -1523,13 +1690,15 @@ impl ReadyAnimationGraphPlayer {
 	}
 
 	/// Starts the motion of `target`, a blend at its space's position or a round robin at its next clip, at the `entry`
-	/// point of its heaviest named clip or at its beginning. A matched state starts at the frame its search finds,
-	/// measuring the latest poses as `entering` says.
+	/// point of its heaviest named clip or at its beginning. Synced entry points place it where `source`, the motion the
+	/// route leaves, stands between its events, before any other point. A matched state starts at the frame its search
+	/// finds, measuring the latest poses as `entering` says.
 	fn start_motion(
 		&mut self,
 		graph: &AnimationGraph,
 		target: AnimationStateId,
 		entry: &[ClipPoint],
+		source: Option<&RuntimeMotion>,
 		entering: Entering,
 		evaluation: &mut Evaluation<'_, '_>,
 	) -> RuntimeMotion {
@@ -1538,8 +1707,28 @@ impl ReadyAnimationGraphPlayer {
 		if let Some(clip) = self.turns.take(&state.motion) {
 			runtime.weights = BlendWeights::single(clip);
 		}
-		let entry = runtime.points_of_heaviest(entry).next().copied();
-		if let Some(phase) = entry.and_then(|entry| runtime.phase_of(runtime.samples(graph), entry)) {
+		let samples = runtime.samples(graph);
+		let synced = || {
+			let position = source?.sync_position(source?.samples(graph))?;
+			// The heaviest clip that places the position, the first named among equals.
+			entry
+				.iter()
+				.filter(|point| point.time == ClipTime::Synced)
+				.filter_map(|point| Some((point.clip, runtime.synced_phase(samples, point.clip, position)?)))
+				.reduce(|best, candidate| {
+					if runtime.weight_of(candidate.0) > runtime.weight_of(best.0) {
+						candidate
+					} else {
+						best
+					}
+				})
+				.map(|(_, phase)| phase)
+		};
+		let authored = || {
+			let entry = runtime.points_of_heaviest(samples, entry).next().copied()?;
+			runtime.phase_of(samples, entry)
+		};
+		if let Some(phase) = synced().or_else(authored) {
 			runtime.phase = phase;
 			runtime.previous_phase = phase;
 		}
@@ -1590,7 +1779,7 @@ impl ReadyAnimationGraphPlayer {
 			root_motion: played,
 			interval: delta - leftover,
 		};
-		let mut destination = self.start_motion(graph, target, entry, entering, evaluation);
+		let mut destination = self.start_motion(graph, target, entry, Some(&source), entering, evaluation);
 
 		let root_motion = if blend == MediaTime::ZERO {
 			let samples = destination.samples(graph);
@@ -1654,7 +1843,18 @@ impl ReadyAnimationGraphPlayer {
 		if !evaluation.motion_ready(target) || wait != RoutePoints::None {
 			return;
 		}
-		let destination = self.start_motion(graph, target, graph.points(entry), Entering::AtStepStart, evaluation);
+		let source = match &self.playback {
+			Playback::Playing(active, _) => Some(*active),
+			_ => None,
+		};
+		let destination = self.start_motion(
+			graph,
+			target,
+			graph.points(entry),
+			source.as_ref(),
+			Entering::AtStepStart,
+			evaluation,
+		);
 
 		// A route of zero length cuts to its target, so only the target plays this frame.
 		if duration > MediaTime::ZERO {
@@ -1712,21 +1912,29 @@ impl ReadyAnimationGraphPlayer {
 		}
 		let routes = &graph.states[source].transitions;
 		let first = routes.iter().find(|edge| edge.destination == requested)?;
-		if !first.matching_frames {
+		if !first.matching {
 			return Some(route);
 		}
 		routes
 			.iter()
 			.enumerate()
-			.filter(|(_, edge)| edge.destination == requested && edge.matching_frames)
+			.filter(|(_, edge)| edge.destination == requested && edge.matching)
 			.filter(|(_, edge)| {
+				let samples = active.samples(graph);
+				// A route fits a clip it names a point on that the clip reaches, like an event the clip has.
+				let fits = |route: &StateTransition, clip: usize| {
+					route
+						.wait
+						.iter()
+						.any(|point| point.clip == clip && RuntimeMotion::reaches(samples, point))
+				};
 				active.weights.iter().all(|(clip, weight)| {
 					weight <= 1.0e-3
-						|| edge.wait.iter().any(|point| point.clip == clip)
+						|| fits(edge, clip)
 						|| !routes
 							.iter()
-							.filter(|other| other.matching_frames && other.destination == requested)
-							.any(|other| other.wait.iter().any(|point| point.clip == clip))
+							.filter(|other| other.matching && other.destination == requested)
+							.any(|other| fits(other, clip))
 				})
 			})
 			.filter_map(|(index, edge)| {

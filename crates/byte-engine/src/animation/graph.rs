@@ -124,7 +124,7 @@ impl AnimationClip {
 
 struct StateTransition {
 	/// Competes with other matching routes by wait time; every fitted, contributing source clip must have frames.
-	matching_frames: bool,
+	matching: bool,
 	// `target` may be an internal one-shot state, while `destination` is the
 	// persistent state requested by client code.
 	target: AnimationStateId,
@@ -281,6 +281,8 @@ pub struct AnimationGraph {
 	initial: AnimationStateId,
 	/// How many round-robin states the graph has, which sizes each player's [`RoundRobinTurns`].
 	round_robins: usize,
+	/// The name of every event a route point names, which the data stream reports the point by.
+	event_names: Box<[(AnimationEventId, Box<str>)]>,
 	/// Clip data resolved against the canonical skeleton, which every player of the graph shares; `None` until the
 	/// initial clip is resident.
 	binding: Option<runtime::GraphBinding>,
@@ -312,6 +314,7 @@ impl AnimationGraph {
 				transitions: Vec::new(),
 				any_state_routes: Vec::new(),
 				round_robins: 0,
+				event_names: Vec::new(),
 				errors: Vec::new(),
 			})),
 		}
@@ -472,6 +475,8 @@ struct AnimationGraphBuilderData {
 	any_state_routes: Vec<(AnimationStateId, MediaTime)>,
 	/// How many round-robin states were built, which numbers their slots.
 	round_robins: usize,
+	/// The name of every event a route point names, which the data stream reports the point by.
+	event_names: Vec<(AnimationEventId, Box<str>)>,
 	/// Problems found while authoring, like a rejected blend or a route point naming a clip its state does not play,
 	/// which [`AnimationGraphBuilder::build`] reports, the first one first.
 	errors: Vec<AnimationGraphBuildError>,
@@ -503,6 +508,30 @@ impl AnimationGraphBuilderData {
 			});
 		}
 		index.map(|clip| ClipPoint { clip, time })
+	}
+}
+
+impl AnimationGraphBuilderData {
+	/// Places `time` on every clip of `state`, recording an error for [`AnimationGraphBuilder::build`] when the state
+	/// is matched, whose clips are known only once it plays.
+	fn every_clip_point(&mut self, state: AnimationStateId, time: ClipTime) -> impl Iterator<Item = ClipPoint> + use<> {
+		let clips = if matches!(self.states[state.index].motion, StateMotion::Matched { .. }) {
+			self.errors
+				.push(AnimationGraphBuildError::RoutePointOnMatchedState { state: state.index });
+			0
+		} else {
+			self.states[state.index].motion.clips().len()
+		};
+		(0..clips).map(move |clip| ClipPoint { clip, time })
+	}
+
+	/// Returns the event called `name`, remembering its name for the data stream.
+	fn event(&mut self, name: &str) -> AnimationEventId {
+		let event = AnimationEventId::named(name);
+		if !self.event_names.iter().any(|(known, _)| *known == event) {
+			self.event_names.push((event, name.into()));
+		}
+		event
 	}
 }
 
@@ -591,7 +620,7 @@ pub struct AnimationGraphState<'builder> {
 
 /// The `AnimationGraphTransitionBuilder` struct assigns a clip to a route between two states.
 pub struct AnimationGraphTransitionBuilder<'builder> {
-	matching_frames: bool,
+	matching: bool,
 	source: AnimationGraphState<'builder>,
 	target: AnimationGraphState<'builder>,
 	wait: Vec<ClipPoint>,
@@ -600,7 +629,9 @@ pub struct AnimationGraphTransitionBuilder<'builder> {
 
 /// The `AnimationGraphTransitionConditionBuilder` struct holds unfinished one-shot route authoring so callers can choose its interruption policy.
 pub struct AnimationGraphTransitionConditionBuilder<'builder> {
-	matching_frames: bool,
+	matching: bool,
+	/// Whether the one-shot starts in sync with the route's source instead of at its beginning.
+	synced: bool,
 	source: AnimationGraphState<'builder>,
 	target: AnimationGraphState<'builder>,
 	motion: AnimationMotion,
@@ -736,7 +767,7 @@ impl<'builder> AnimationGraphSpace<'builder> {
 		let mut data = self.data.borrow_mut();
 		let data = data.as_mut().expect("the animation graph has already been built");
 		data.spaces[self.index].transitions.push(StateTransition {
-			matching_frames: false,
+			matching: false,
 			target: target.id,
 			destination: target.id,
 			duration: inertialization,
@@ -761,7 +792,7 @@ impl<'builder> AnimationGraphState<'builder> {
 			"animation graph states must use the same builder"
 		);
 		AnimationGraphTransitionBuilder {
-			matching_frames: false,
+			matching: false,
 			source: self,
 			target,
 			wait: Vec::new(),
@@ -775,20 +806,32 @@ impl<'builder> AnimationGraphState<'builder> {
 		let builder = builder.as_mut().expect("the animation graph has already been built");
 		builder.clip_point(self.id, clip, time)
 	}
+
+	/// Places a moment on every clip of this state for a route point, with the event called `event` when given.
+	fn every_clip_point(self, event: Option<&str>) -> Vec<ClipPoint> {
+		let mut builder = self.data.borrow_mut();
+		let builder = builder.as_mut().expect("the animation graph has already been built");
+		let time = match event {
+			Some(name) => ClipTime::Event(builder.event(name)),
+			None => ClipTime::Synced,
+		};
+		builder.every_clip_point(self.id, time).collect()
+	}
 }
 
 impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 	/// Makes this route one of several fitted alternatives to the same destination, so a single request, such as
 	/// idle, picks the stop that fits the playing blend soonest, like a stop off either foot.
 	///
-	/// An alternative is eligible only when it names frames on every contributing source clip that any alternative
-	/// names frames on; clips no alternative names don't constrain the choice. The eligible alternative whose frame
-	/// comes first wins, and equal times keep authoring order. While the source blends in, the route waits for it to
-	/// settle instead of taking a route of its space.
+	/// An alternative is eligible only when it names wait points on every contributing source clip that any
+	/// alternative names points on; clips no alternative names don't constrain the choice, and an event point names
+	/// only the clips that have the event. The eligible alternative whose point comes first wins, and equal times keep
+	/// authoring order. While the source blends in, the route waits for it to settle instead of taking a route of its
+	/// space.
 	///
-	/// Next, name the clips' frames with [`Self::at_frames`], then assign the stop with [`Self::with`].
-	pub fn matching_frames(mut self) -> Self {
-		self.matching_frames = true;
+	/// Next, name the points with [`Self::at_event`] or [`Self::at_frames`], then assign the stop with [`Self::with`].
+	pub fn matching(mut self) -> Self {
+		self.matching = true;
 		self
 	}
 
@@ -815,6 +858,16 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 		self
 	}
 
+	/// Waits for the source's playback to reach the next occurrence of the [event](crate::animation::event) `event`,
+	/// like a foot landing, in its clip that weighs the most among those that have it. Use it instead of frames
+	/// wherever the moment is an event of the clips, so the route follows the clips when they change.
+	///
+	/// A clip without the event never reaches the point, and a fitted alternative fits only the clips that have it.
+	pub fn at_event(mut self, event: &str) -> Self {
+		self.wait.extend(self.source.every_clip_point(Some(event)));
+		self
+	}
+
 	/// Waits for the source's playback to reach `time` into its clip, for clips without an authored frame rate. The
 	/// source must play one clip.
 	pub fn at_time(mut self, time: MediaTime) -> Self {
@@ -831,6 +884,17 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 	/// picks the frame, the first named among equals.
 	pub fn entering_at_frame(mut self, clip: &str, frame: u32) -> Self {
 		self.entry.extend(self.target.point(Some(clip), ClipTime::Frame(frame)));
+		self
+	}
+
+	/// Starts the target [in sync](/docs/reference/animation#sync) with the source: as far between two of its events
+	/// as the source is between the same events, like a loop picked up on the foot the source last landed on. On a
+	/// route that plays a one-shot through [`Self::with`], the target starts so once the one-shot hands over.
+	///
+	/// A target that can't place the source's position starts at the frame [`Self::entering_at_frame`] names, or at its
+	/// beginning.
+	pub fn entering_synced(mut self) -> Self {
+		self.entry.extend(self.target.every_clip_point(None));
 		self
 	}
 
@@ -859,7 +923,7 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 		builder.transitions.push((
 			self.source.id,
 			StateTransition {
-				matching_frames: self.matching_frames,
+				matching: self.matching,
 				target: self.target.id,
 				destination: self.target.id,
 				duration: inertialization,
@@ -880,7 +944,8 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 	/// off in.
 	pub fn with(self, motion: impl Into<AnimationMotion>) -> AnimationGraphTransitionConditionBuilder<'builder> {
 		AnimationGraphTransitionConditionBuilder {
-			matching_frames: self.matching_frames,
+			matching: self.matching,
+			synced: false,
 			source: self.source,
 			target: self.target,
 			motion: motion.into(),
@@ -897,6 +962,14 @@ impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
 	/// ends, which hides small pose mismatches between the two clips. Without it the target starts immediately.
 	pub fn exit(mut self, inertialization: MediaTime) -> Self {
 		self.completion_blend = inertialization;
+		self
+	}
+
+	/// Starts the one-shot [in sync](/docs/reference/animation#sync) with the route's source, like a stop whose next
+	/// foot lands when the walk's would. It skips only as much of its beginning as that takes, and a one-shot that
+	/// can't place the source's position starts at its beginning.
+	pub fn playing_synced(mut self) -> Self {
+		self.synced = true;
 		self
 	}
 
@@ -967,18 +1040,23 @@ impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
 			self.completion_blend,
 		);
 		builder.states[id.index].completion_entry = self.entry.into();
+		let entry = if self.synced {
+			builder.every_clip_point(id, ClipTime::Synced).collect()
+		} else {
+			Box::default()
+		};
 		builder.states[id.index].completion_turn = self.turn;
 		builder.states[id.index].interruptible = can_interrupt_transition;
 		builder.transitions.push((
 			self.source.id,
 			StateTransition {
-				matching_frames: self.matching_frames,
+				matching: self.matching,
 				target: id,
 				destination: self.target.id,
 				duration: inertialization,
 				can_interrupt_transition,
 				wait: self.wait.into(),
-				entry: Box::default(),
+				entry,
 			},
 		));
 		AnimationGraphState {
@@ -1121,6 +1199,7 @@ impl AnimationGraphBuilder {
 		Ok(AnimationGraph {
 			id: self.graph,
 			round_robins: data.round_robins,
+			event_names: data.event_names.into(),
 			binding: None,
 			bound_at: 0,
 			states: data.states,
@@ -1328,7 +1407,7 @@ pub use runtime::{
 };
 
 use super::{
-	RootMotionDelta,
+	AnimationEventId, RootMotionDelta,
 	blend::{BlendSpaceError, BlendWeights, blend_local_poses},
 	inertialization::PoseInertializer,
 	matching::search::{Found, PackedDatabase, Playing, search},

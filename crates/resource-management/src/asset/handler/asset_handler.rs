@@ -633,8 +633,9 @@ impl<'a> BakeContext<'a> {
 	async fn commit(
 		&self,
 		transaction: resource::ResourceTransaction<'_>,
-		resource: ProcessedAsset,
+		mut resource: ProcessedAsset,
 	) -> Result<SerializableResource, LoadErrors> {
+		self.post_process(&mut resource)?;
 		let stored = transaction
 			.commit(resource, self.allocator)
 			.await
@@ -712,7 +713,8 @@ impl<'a> BakeContext<'a> {
 	}
 
 	/// Stores `resource` with `data` and records it.
-	async fn store(&self, resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
+	async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
+		self.post_process(&mut resource)?;
 		let stored = self
 			.asset_manager
 			.resource_storage_backend
@@ -741,6 +743,22 @@ impl<'a> BakeContext<'a> {
 		.map_err(|_| LoadErrors::FailedToStore)?;
 
 		self.commit(transaction, resource).await
+	}
+
+	/// Runs the manager's post-processes of `resource`'s class over it, in installation order, and records their
+	/// identities as an input of this bake.
+	///
+	/// [`Self::store`] and [`Self::commit`] call it, the two places every stored resource passes through, so no
+	/// handler can skip it. The setting is recorded even when the class has no post-process, so installing the first
+	/// one makes the resource stale.
+	fn post_process(&self, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
+		self.setting(&post_process_setting(resource.class()));
+		for post_process in &self.asset_manager.post_processes {
+			if post_process.class() == resource.class() {
+				post_process.process(self, resource)?;
+			}
+		}
+		Ok(())
 	}
 
 	/// Rejects a primary store whose resource ID differs from the requested asset.
@@ -1068,6 +1086,7 @@ use crate::asset::{
 	AssetStorageBytes, BEADType, ResourceId, StorageBackend as _,
 	bake_memory::BakeAllocator,
 	manager::{AssetManager, BakeDispatch, PrimaryStored},
+	post_process::post_process_setting,
 	provenance::{BakeInput, MISSING_RESOURCE, resource_fingerprint, upsert_input},
 	storage_backend::AssetVersion,
 };

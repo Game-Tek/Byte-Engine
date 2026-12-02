@@ -130,16 +130,17 @@ struct Route<'a> {
 struct Wait<'a> {
 	clip: ClipName<'a>,
 	weight: f32,
-	point: Option<Point>,
+	point: Option<Point<'a>>,
 	starts_in: Option<f32>,
 }
 
-/// A wait point as authored, which serializes as `{"frame": n}` or `{"seconds": s}`.
+/// A wait point as authored, which serializes as `{"frame": n}`, `{"seconds": s}`, or `{"event": name}`.
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Point {
+enum Point<'a> {
 	Frame(u32),
 	Seconds(f32),
+	Event(&'a str),
 }
 
 #[derive(Serialize)]
@@ -216,14 +217,22 @@ impl<'a> Route<'a> {
 impl<'a> Wait<'a> {
 	/// Describes the wait of a route that waits for `points` of the playing `motion`.
 	fn new(graph: &'a AnimationGraph, motion: &'a RuntimeMotion, points: &[ClipPoint]) -> Option<Self> {
-		let clip = motion.heaviest(points)?;
-		let next = motion.time_until(motion.samples(graph), points);
+		let samples = motion.samples(graph);
+		let clip = motion.heaviest(samples, points)?;
+		let next = motion.time_until(samples, points);
 		Some(Self {
-			clip: ClipName(&motion.samples(graph)[clip].resource_id),
+			clip: ClipName(&samples[clip].resource_id),
 			weight: motion.weight_of(clip),
-			point: next.map(|(_, point)| match point.time {
-				ClipTime::Frame(frame) => Point::Frame(frame),
-				ClipTime::Seconds(seconds) => Point::Seconds(seconds),
+			point: next.and_then(|(_, point)| match point.time {
+				ClipTime::Frame(frame) => Some(Point::Frame(frame)),
+				ClipTime::Seconds(seconds) => Some(Point::Seconds(seconds)),
+				ClipTime::Event(event) => graph
+					.event_names
+					.iter()
+					.find(|(known, _)| *known == event)
+					.map(|(_, name)| Point::Event(name)),
+				// Synced points place entries, which no route waits for.
+				ClipTime::Synced => None,
 			}),
 			starts_in: next.map(|(time, _)| time.as_seconds_f32()),
 		})

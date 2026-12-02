@@ -194,6 +194,30 @@ A request's velocity and facing are in the entity's object space when it's
 sent. The player holds them and turns them back by each step's root motion
 yaw, so a request sent once keeps its direction in the world.
 
+## Foot contacts and sync points
+
+`FootContacts`, in `animation/foot_contacts.rs`, is a bake
+[post-process](/docs/develop/resource-management/assets#post-processes) that an
+application installs for animations. It samples each clip with `sample_tracks`,
+the sampler playback uses, and walks the skeleton's parents once a frame into a
+buffer it reuses, so a landing falls on the pose playback shows. It lives in
+the engine crate for the same reason the motion database bake does. Its
+landings join the clip's authored events, so playback, the event channel, and
+routes treat them alike.
+
+The contact test is the standard mocap labelling: a foot is planted while it's
+both low and slow, as Holden et al. label their training data. The ground
+height, the release factor that keeps a planted foot planted until it rises
+higher, and the defaults are this engine's own choices. They were fitted
+against the 214 landings measured by hand for the third-person sandbox's 91
+clips: every baked landing falls within two frames of a measured one.
+
+Routes use the events the binding already placed on each clip's phases. A wait
+for an event takes its next occurrence in the heaviest clip that has it. A
+synced entry measures where the source's leading clip stands between its
+events and finds the same place in the target, after Unreal Engine's sync
+markers. Neither allocates nor reads event names.
+
 ## Rules a change must keep
 
 1. Evaluation only reads the pool, the graph, and the binding. Whatever changes
@@ -222,6 +246,12 @@ yaw, so a request sent once keeps its direction in the world.
     between, as it advances, into a buffer it owns that holds the step's events.
     The binding places each clip's events on its phases once, so a step neither
     allocates nor reads event names.
+11. Foot contacts sample a clip as playback does, with `sample_tracks`. Change
+    the contact rule or its defaults after the reference, and measure the
+    baked landings against hand-measured ones again.
+12. A route's event waits and synced entries read the marks the binding placed,
+    so they neither allocate nor read event names, and a clip without the event
+    never reaches an event wait.
 
 ## Tests and benchmarks
 
@@ -234,6 +264,8 @@ yaw, so a request sent once keeps its direction in the world.
 | The playback tests in `animation/graph/runtime/player/tests.rs` | 6, and the playback rules of the reference |
 | `the_search_finds_what_comparing_every_candidate_finds` | 7 |
 | The event tests in `animation/system.rs` | 10, and the Events section of the reference |
+| The tests in `animation/foot_contacts.rs` | 11, and the Foot contacts section of the reference |
+| `event_routes_*`, `synced_*`, and `matching_routes_on_events_*` in `animation/graph/runtime/player/tests.rs` | 12, and the Sync section of the reference |
 | The tests in `animation/matching/tests.rs` and `animation/graph/runtime/player/matched.rs` | 9, and the Motion databases and Matched states sections of the reference |
 | `characters_*` benchmarks | 3, 4, 6, 8 |
 | `active_pose`, `active_root_motion`, and `inertialized_transition` benchmarks | The cost of one player by skeleton size |

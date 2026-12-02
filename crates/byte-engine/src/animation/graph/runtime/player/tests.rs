@@ -1,12 +1,12 @@
 use resource_management::{
 	Reference,
 	resources::{
-		geometry::animation::{Animation, NodeTrack, RotationCurve, TranslationCurve},
+		geometry::animation::{Animation, ClipEvent, NodeTrack, RotationCurve, TranslationCurve},
 		geometry::skeleton::{LocalTransform, Skeleton},
 	},
 };
 
-use super::super::tests::{packed_test_animation_bytes, test_animation, test_motion, test_motion_from};
+use super::super::tests::{TEST_FRAME_RATE, packed_test_animation_bytes, test_animation, test_motion, test_motion_from};
 use super::*;
 use crate::{MediaTime, animation::test_node};
 
@@ -406,27 +406,27 @@ fn matching_routes_choose_the_earliest_supported_stop_and_keep_the_blend_positio
 	let idle = space.state("idle").with(AnimationClip::looping("idle.animation"));
 	let forward_only = walk
 		.to(idle)
-		.matching_frames()
+		.matching()
 		.at_frames("forward.animation", [4])
 		.with(AnimationClip::once("stop.animation"))
 		.anytime(MediaTime::ZERO);
 	let _late = walk
 		.to(idle)
-		.matching_frames()
+		.matching()
 		.at_frames("forward.animation", [8])
 		.at_frames("side.animation", [8])
 		.with(AnimationClip::once("stop.animation"))
 		.anytime(MediaTime::ZERO);
 	let early = walk
 		.to(idle)
-		.matching_frames()
+		.matching()
 		.at_frames("forward.animation", [5])
 		.at_frames("side.animation", [5])
 		.with(AnimationClip::once("stop.animation"))
 		.anytime(MediaTime::ZERO);
 	let _tie = walk
 		.to(idle)
-		.matching_frames()
+		.matching()
 		.at_frames("forward.animation", [5])
 		.at_frames("side.animation", [5])
 		.with(AnimationClip::once("stop.animation"))
@@ -1093,7 +1093,7 @@ fn one_shots_take_their_completions_matching_routes_without_waiting() {
 		.with(AnimationClip::once("start.animation"))
 		.anytime(MediaTime::ZERO);
 	walk.to(idle)
-		.matching_frames()
+		.matching()
 		.at_frames("walk.animation", [9])
 		.anytime(MediaTime::ZERO);
 	let mut graph = builder.build(idle).expect("graph should build");
@@ -1776,4 +1776,235 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 
 	assert_eq!(wrapped.local_pose[3].translation, math::Vector::new(5.0, 102.5, 0.0));
 	assert_ne!(wrapped.local_pose[3].rotation, LocalTransform::identity().rotation);
+}
+
+/// Packs a one-second clip at [`TEST_FRAME_RATE`] that moves its root from the origin to `end` along
+/// x, with each of `events` at its time in seconds.
+fn clip_with_events(name: &str, end: f32, events: &[(&str, f32)]) -> PackedAnimationData {
+	PackedAnimationData::from_resource(Animation {
+		name: Some(name.into()),
+		skeleton: Reference::in_memory(
+			"test.skeleton",
+			Skeleton {
+				nodes: vec![test_node(Some("root"), None, LocalTransform::identity())],
+				root_bone: None,
+			},
+		),
+		duration: 1.0,
+		frame_rate: Some(TEST_FRAME_RATE),
+		tracks: vec![NodeTrack {
+			node: 0,
+			translation: Some(TranslationCurve::Linear {
+				times: vec![0.0, 1.0],
+				values: vec![math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(end, 0.0, 0.0)],
+			}),
+			rotation: None,
+			scale: None,
+		}],
+		root_displacement: None,
+		events: events
+			.iter()
+			.map(|&(name, time)| ClipEvent { name: name.into(), time })
+			.collect(),
+	})
+}
+
+#[test]
+fn event_routes_wait_for_the_next_occurrence_of_their_event() {
+	let mut pool = pool_with(vec![
+		(
+			"idle.animation",
+			clip_with_events("idle", 1.0, &[("foot.left", 0.3), ("foot.right", 0.7)]),
+		),
+		("walk.animation", test_animation("walk", 4.0)),
+	]);
+	let builder = AnimationGraph::builder();
+	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+	let run = builder.state("run").with(AnimationClip::looping("walk.animation"));
+	idle.to(walk).at_event("foot.right").anytime(MediaTime::ZERO);
+	idle.to(run).at_event("foot.none").anytime(MediaTime::ZERO);
+	let mut graph = builder.build(idle).expect("graph should build");
+	let mut player = pool.create_player(&graph, None);
+	let millis = |time: Option<MediaTime>| time.map(|time| (time.as_seconds_f32() * 1000.0).round() as i64);
+
+	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
+	ready(player.advance(&mut graph, MediaTime::from_millis(400), idle.id(), &mut pool));
+	assert_eq!(millis(player.time_until_route(&graph, walk.id())), Some(300));
+	assert_eq!(
+		player.time_until_route(&graph, run.id()),
+		None,
+		"a clip without the event never reaches it"
+	);
+
+	// Past the event, the loop's next cycle has it again.
+	ready(player.advance(&mut graph, MediaTime::from_millis(400), idle.id(), &mut pool));
+	assert_eq!(millis(player.time_until_route(&graph, walk.id())), Some(900));
+	ready(player.advance(&mut graph, MediaTime::from_millis(800), walk.id(), &mut pool));
+	assert_eq!(player.state(), Some(idle.id()), "the route must wait for the event");
+	assert_eq!(player.waiting_for(), Some(walk.id()));
+	ready(player.advance(&mut graph, MediaTime::from_millis(200), walk.id(), &mut pool));
+	assert_eq!(player.state(), Some(walk.id()));
+}
+
+#[test]
+fn synced_routes_enter_their_target_where_the_source_stands_between_its_events() {
+	let left_right = [("foot.left", 0.2), ("foot.right", 0.6)];
+	let mut pool = pool_with(vec![
+		("walk.animation", clip_with_events("walk", 1.0, &left_right)),
+		(
+			"paired.animation",
+			clip_with_events("paired", 4.0, &[("foot.left", 0.1), ("foot.right", 0.3)]),
+		),
+		("lefty.animation", clip_with_events("lefty", 4.0, &[("foot.left", 0.5)])),
+		("plain.animation", test_animation("plain", 4.0)),
+		("bare.animation", test_animation("bare", 4.0)),
+	]);
+	let builder = AnimationGraph::builder();
+	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+	let paired = builder.state("paired").with(AnimationClip::looping("paired.animation"));
+	let lefty = builder.state("lefty").with(AnimationClip::looping("lefty.animation"));
+	let plain = builder.state("plain").with(AnimationClip::looping("plain.animation"));
+	let bare = builder.state("bare").with(AnimationClip::looping("bare.animation"));
+	walk.to(paired).entering_synced().anytime(MediaTime::ZERO);
+	walk.to(lefty).entering_synced().anytime(MediaTime::ZERO);
+	walk.to(plain)
+		.entering_synced()
+		.entering_at_frame("plain.animation", 5)
+		.anytime(MediaTime::ZERO);
+	walk.to(bare).entering_synced().anytime(MediaTime::ZERO);
+	let mut graph = builder.build(walk).expect("graph should build");
+
+	// Each clip moves its root linearly, so where the target starts shows as its root's x: 4 at its end.
+	for (played, target, expected, why) in [
+		(
+			400,
+			paired.id(),
+			0.8,
+			"halfway from the left foot to the right one: 0.1 + 0.5 × 0.2",
+		),
+		(
+			800,
+			paired.id(),
+			4.0 * (0.3 + 0.8 / 3.0),
+			"a third of the way from the right foot to the next left one, wrapping the loop",
+		),
+		(
+			400,
+			lefty.id(),
+			2.8,
+			"without the pair, as long after the left foot: 0.5 + 0.2",
+		),
+		(400, plain.id(), 2.0, "without the events, at the entry frame"),
+		(400, bare.id(), 0.0, "without the events or an entry frame, at the start"),
+	] {
+		let mut player = pool.create_player(&graph, None);
+		ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
+		ready(player.advance(&mut graph, MediaTime::from_millis(played), walk.id(), &mut pool));
+		let entered = ready(player.advance(&mut graph, MediaTime::ZERO, target, &mut pool)).local_pose[0];
+		assert_eq!(player.state(), Some(target), "{why}");
+		assert!(
+			(entered.translation.x() - expected).abs() < 1.0e-3,
+			"{why}: {} instead of {expected}",
+			entered.translation.x()
+		);
+	}
+}
+
+#[test]
+fn synced_one_shots_keep_as_much_of_their_lead_in_as_the_source_allows() {
+	// The walk stands 0.2 s past its left foot and 0.2 s before its right one when the stop starts.
+	for (synced, stop_events, expected, why) in [
+		(
+			true,
+			[("foot.left", 0.1), ("foot.right", 0.5)],
+			0.3,
+			"0.2 s before the stop's right foot",
+		),
+		(
+			true,
+			[("foot.right", 0.1), ("foot.left", 0.5)],
+			0.0,
+			"the stop's right foot comes sooner than the walk's, so it starts at its start",
+		),
+		(
+			false,
+			[("foot.left", 0.1), ("foot.right", 0.5)],
+			0.0,
+			"unsynced, at its start",
+		),
+	] {
+		let mut pool = pool_with(vec![
+			(
+				"walk.animation",
+				clip_with_events("walk", 1.0, &[("foot.left", 0.2), ("foot.right", 0.6)]),
+			),
+			("stop.animation", clip_with_events("stop", 1.0, &stop_events)),
+			("idle.animation", test_animation("idle", 0.0)),
+		]);
+		let builder = AnimationGraph::builder();
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+		let stop = walk.to(idle).with(AnimationClip::once("stop.animation"));
+		let stop = if synced { stop.playing_synced() } else { stop }.anytime(MediaTime::ZERO);
+		let mut graph = builder.build(walk).expect("graph should build");
+		let mut player = pool.create_player(&graph, None);
+
+		ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
+		ready(player.advance(&mut graph, MediaTime::from_millis(400), walk.id(), &mut pool));
+		let entered = ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool)).local_pose[0];
+		assert_eq!(player.state(), Some(stop.id()));
+		// The stop moves its root 1 over its second, so where it starts shows as its root's x.
+		assert!(
+			(entered.translation.x() - expected).abs() < 1.0e-3,
+			"{why}: {} instead of {expected}",
+			entered.translation.x()
+		);
+	}
+}
+
+#[test]
+fn matching_routes_on_events_fit_only_the_clips_that_have_them() {
+	let mut pool = pool_with(vec![
+		(
+			"stepping.animation",
+			clip_with_events("stepping", 1.0, &[("foot.left", 0.3), ("foot.right", 0.8)]),
+		),
+		("gliding.animation", test_animation("gliding", 1.0)),
+		("idle.animation", test_animation("idle", 0.0)),
+		("stop.animation", test_animation("stop", 1.0)),
+	]);
+	let builder = AnimationGraph::builder();
+	let walk = builder.state("walk").linear(
+		AnimationBlend::new()
+			.sample(0.0, AnimationClip::looping("stepping.animation"))
+			.sample(1.0, AnimationClip::looping("gliding.animation")),
+	);
+	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+	let left = walk
+		.to(idle)
+		.matching()
+		.at_event("foot.left")
+		.with(AnimationClip::once("stop.animation"))
+		.anytime(MediaTime::ZERO);
+	let right = walk
+		.to(idle)
+		.matching()
+		.at_event("foot.right")
+		.with(AnimationClip::once("stop.animation"))
+		.anytime(MediaTime::ZERO);
+	let mut graph = builder.build(walk).expect("graph should build");
+
+	// The gliding clip weighs the most but has no events, so it neither constrains the choice nor places the waits.
+	for (played, expected, wait) in [(500, right.id(), 300), (100, left.id(), 200)] {
+		let mut player = pool.create_player(&graph, None);
+		ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at(0.75), &mut pool));
+		ready(player.advance(&mut graph, MediaTime::from_millis(played), walk.id().at(0.75), &mut pool));
+		let millis = player
+			.time_until_route(&graph, idle.id())
+			.map(|time| (time.as_seconds_f32() * 1000.0).round() as i64);
+		assert_eq!(millis, Some(wait), "after {played} ms");
+		ready(player.advance(&mut graph, MediaTime::from_millis(wait + 50), idle.id(), &mut pool));
+		assert_eq!(player.state(), Some(expected), "after {played} ms");
+	}
 }

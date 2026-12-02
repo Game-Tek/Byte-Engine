@@ -145,27 +145,36 @@ if let Some(update) = playback {
 ```
 
 To let one idle request choose the earliest fitted stop, author several routes
-to that idle with `matching_frames()`. Each route lists the source clips its
-stop fits. The graph checks the playing blend's clips and chooses the route
-whose next fitted frame comes first:
+to that idle with `matching()`. Each route waits for a foot to land, named by
+an event of the walk clips, and plays the stop that starts on that foot. The
+graph checks the playing blend's clips and chooses the route whose next
+landing comes first:
 
 ```rust
 walk.to(idle)
-	.matching_frames()
-	.at_frames("walk.animation", [5, 20])
+	.matching()
+	.at_event("foot.left")
 	.with(AnimationClip::once("stop-left.animation"))
+	.playing_synced()
 	.anytime(blend);
 walk.to(idle)
-	.matching_frames()
-	.at_frames("walk.animation", [12, 28])
+	.matching()
+	.at_event("foot.right")
 	.with(AnimationClip::once("stop-right.animation"))
+	.playing_synced()
 	.anytime(blend);
 ```
 
+`playing_synced` skips as much of the stop's beginning as it takes for its
+next landing to come when the walk's would, so the feet don't pop. On a route without a one-shot,
+`entering_synced` does the same for the target, like a start that hands over
+to the walk loop on the foot it last landed on. Where clips have no events,
+`at_frames` and `entering_at_frame` name frames instead.
+
 Request idle when movement stops. The graph keeps the blend position, waits for
-the fitted frame, plays the chosen stop, and enters idle, so your code doesn't
-track feet. Clips that no alternative fits, such as a blend's idle center,
-don't restrict the choice. Equal wait times keep authoring order.
+the landing, plays the chosen stop, and enters idle, so your code doesn't
+track feet. Clips that no alternative fits, such as a blend's idle center without
+landings, don't restrict the choice. Equal wait times keep authoring order.
 
 A one-shot built with `when` plays to its end whatever you request next, so a
 jump or a turn needs one request to start and none to protect it. Routes built
@@ -188,6 +197,28 @@ the source file. For `walk.fbx`, write `walk.fbx.bead`:
 
 Count frames at the clip's own frame rate, or use `seconds` for glTF clips,
 which record no frame rate. Every graph that plays the clip gets its events.
+
+To find foot landings without measuring them, bake them: install
+`FootContacts` in your baking configuration and name each foot bone and the
+event it lands with. Every animation the asset manager bakes then gets those
+events, whichever format it comes from:
+
+```rust
+fn configure_baking(manager: &mut AssetManager, parameters: &[Parameter]) {
+	graphics::configure_default_baking(manager, parameters);
+	manager.add_post_process(FootContacts::new([
+		("LeftFoot", "foot.left"),
+		("RightFoot", "foot.right"),
+	]));
+}
+```
+
+Pass this function wherever you passed `configure_default_baking`, so a debug
+run and a BELD bake give the same events. Changing the bones or thresholds
+rebakes the animations. If a landing comes out early or late, tune the
+thresholds with `with_thresholds`; the
+[reference](/docs/reference/animation#foot-contacts) gives the rule and its
+defaults.
 
 Then listen on the world's `AnimationEvent` channel and read it right after
 `animation.step`, as you read root motion. Compare each event with an
@@ -241,4 +272,5 @@ let the chain follow the animation again.
 - [`animation::graph`](/docs/api/latest/byte_engine/animation/graph)
 - [`animation::RootMotionDelta`](/docs/api/latest/byte_engine/animation/RootMotionDelta)
 - [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/AnimationEventId)
+- [`animation::FootContacts`](/docs/api/latest/byte_engine/animation/FootContacts)
 - [`animation::system::AnimationEvent`](/docs/api/latest/byte_engine/animation/system/AnimationEvent)

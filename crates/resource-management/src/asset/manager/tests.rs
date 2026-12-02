@@ -1472,3 +1472,214 @@ async fn dropping_the_manager_after_its_bakes_releases_the_interceptor() {
 
 	assert!(received.is_disconnected(), "no bake should still hold the interceptor");
 }
+
+/// The `Marked` struct is a model a post-process can visibly change: each post-process that sees it adds its mark.
+#[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct Marked {
+	marks: Vec<String>,
+}
+
+impl Model for Marked {
+	fn get_class() -> &'static str {
+		"Marked"
+	}
+}
+
+/// The `MarkedAssetHandler` struct bakes `.marked` sources into [`Marked`] resources through every store path: a
+/// source line `part` stores a `#part` resource besides the primary, and `owned` stores the primary through the
+/// owned-payload path, which commits a transaction, instead of `store_primary`. Other sources store a
+/// [`TestResource`] when they contain `plain`.
+#[derive(Default)]
+struct MarkedAssetHandler {
+	invocations: AtomicUsize,
+}
+
+impl AssetHandler for MarkedAssetHandler {
+	fn can_handle(&self, id: &str) -> bool {
+		id == "marked"
+	}
+
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		self.invocations.fetch_add(1, Ordering::SeqCst);
+		let source = context.resolve(id).await?;
+		let script = String::from_utf8(source.to_vec()).map_err(|_| LoadErrors::FailedToProcess)?;
+		let marked = || Marked {
+			marks: vec!["baked".to_string()],
+		};
+
+		if script.contains("part") {
+			let part = format!("{}#part", id.as_ref());
+			context
+				.store_resource(ProcessedAsset::new(ResourceId::new(&part), marked()), &[])
+				.await?;
+		}
+		if script.contains("plain") {
+			return context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await;
+		}
+		if script.contains("owned") {
+			return context
+				.store_primary_owned(ProcessedAsset::new(id, marked()), b"payload".to_vec())
+				.await;
+		}
+		context.store_primary(ProcessedAsset::new(id, marked()), &[]).await
+	}
+}
+
+/// The `Mark` struct is a post-process that adds `mark` to every [`Marked`] resource, or fails the bake when `mark`
+/// is `fail`. Its identity is `identity`.
+struct Mark {
+	mark: &'static str,
+	identity: u64,
+}
+
+impl PostProcess for Mark {
+	type Model = Marked;
+
+	fn identity(&self) -> u64 {
+		self.identity
+	}
+
+	fn process(&self, _: &BakeContext<'_>, _: ResourceId<'_>, model: &mut Marked) -> Result<(), LoadErrors> {
+		if self.mark == "fail" {
+			return Err(LoadErrors::FailedToProcess);
+		}
+		model.marks.push(self.mark.to_string());
+		Ok(())
+	}
+}
+
+/// Builds a manager with [`MarkedAssetHandler`] over `storage`, after `configure` installs post-processes.
+fn marked_over(
+	(sources, resources): (Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>),
+	configure: impl FnOnce(&mut AssetManager),
+) -> AssetManager {
+	let mut manager = AssetManager::from_boxed(sources, resources);
+	manager.add_asset_handler(MarkedAssetHandler::default());
+	configure(&mut manager);
+	manager
+}
+
+/// Returns the marks the stored [`Marked`] resource `id` carries.
+async fn stored_marks(manager: &AssetManager, id: &str) -> Vec<String> {
+	let (resource, _) = manager
+		.memory_storage()
+		.read(ResourceId::new(id))
+		.await
+		.unwrap_or_else(|| panic!("'{id}' should be stored"));
+	crate::from_slice::<Marked>(resource.resource()).unwrap().marks
+}
+
+fn marked_bakes(manager: &AssetManager) -> usize {
+	manager.handler_as::<MarkedAssetHandler>().invocations.load(Ordering::SeqCst)
+}
+
+#[r#async::test]
+async fn a_post_process_changes_every_resource_of_its_class_whichever_way_it_is_stored() {
+	let manager = marked_over(
+		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
+		|manager| {
+			manager.add_post_process(Mark {
+				mark: "first",
+				identity: 1,
+			});
+			manager.add_post_process(Mark {
+				mark: "second",
+				identity: 2,
+			});
+		},
+	);
+	manager.test_sources().add_file("borrowed.marked", b"part");
+	manager.test_sources().add_file("owned.marked", b"owned");
+
+	manager.bake("borrowed.marked").await.unwrap();
+	manager.bake("owned.marked").await.unwrap();
+
+	let expected = ["baked", "first", "second"];
+	assert_eq!(stored_marks(&manager, "borrowed.marked").await, expected, "the primary store");
+	assert_eq!(
+		stored_marks(&manager, "borrowed.marked#part").await,
+		expected,
+		"another resource of the bake"
+	);
+	assert_eq!(stored_marks(&manager, "owned.marked").await, expected, "the transaction path");
+}
+
+#[r#async::test]
+async fn a_post_process_skips_resources_of_other_classes() {
+	let manager = marked_over(
+		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
+		|manager| {
+			manager.add_post_process(Mark {
+				mark: "fail",
+				identity: 1,
+			})
+		},
+	);
+	manager.test_sources().add_file("plain.marked", b"plain");
+
+	manager
+		.bake("plain.marked")
+		.await
+		.expect("a failing post-process of another class should not run");
+}
+
+#[r#async::test]
+async fn a_post_process_that_fails_fails_the_bake_and_stores_nothing() {
+	let manager = marked_over(
+		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
+		|manager| {
+			manager.add_post_process(Mark {
+				mark: "fail",
+				identity: 1,
+			})
+		},
+	);
+	manager.test_sources().add_file("source.marked", b"");
+
+	let result = manager.bake("source.marked").await;
+
+	assert_eq!(
+		result,
+		Err(LoadMessages::FailedToBake {
+			asset: "source.marked".to_string(),
+			error: LoadErrors::FailedToProcess,
+		})
+	);
+	assert!(manager.memory_storage().get_resources().is_empty());
+}
+
+#[r#async::test]
+async fn a_post_process_installed_or_reconfigured_makes_its_class_stale() {
+	let mut stores: Option<(Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>)> = Some((
+		Box::new({
+			let sources = TestStorageBackend::new();
+			sources.add_file("source.marked", b"");
+			sources.add_file("plain.marked", b"plain");
+			sources
+		}),
+		Box::new(MemoryStorageBackend::new()),
+	));
+	// Each run is a new manager over the stores the last run baked into, with the post-processes `identities` name.
+	let mut run = async |identities: &[u64]| {
+		let manager = marked_over(stores.take().unwrap(), |manager| {
+			for &identity in identities {
+				manager.add_post_process(Mark { mark: "mark", identity });
+			}
+		});
+		manager.bake_if_stale("source.marked").await.unwrap();
+		let marked = marked_bakes(&manager);
+		manager.bake_if_stale("plain.marked").await.unwrap();
+		let bakes = (marked, marked_bakes(&manager) - marked);
+		stores = Some(manager.into_storage());
+		bakes
+	};
+
+	assert_eq!(run(&[]).await, (1, 1));
+	assert_eq!(run(&[]).await, (0, 0), "nothing changed");
+	assert_eq!(run(&[1]).await, (1, 0), "installing the first post-process of a class");
+	assert_eq!(run(&[1]).await, (0, 0), "the same post-process");
+	assert_eq!(run(&[2]).await, (1, 0), "a reconfigured post-process");
+	assert_eq!(run(&[2, 1]).await, (1, 0), "an added post-process");
+	assert_eq!(run(&[1, 2]).await, (1, 0), "reordered post-processes");
+	assert_eq!(run(&[]).await, (1, 0), "removed post-processes");
+}

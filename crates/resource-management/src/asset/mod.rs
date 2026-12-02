@@ -18,6 +18,7 @@ pub mod bake_state;
 pub mod handler;
 pub mod intercept;
 pub mod manager;
+pub mod post_process;
 pub mod provenance;
 pub mod workers;
 

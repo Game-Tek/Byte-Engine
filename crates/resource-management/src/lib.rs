@@ -56,6 +56,7 @@ pub mod tools;
 pub mod types;
 
 pub use asset::handler::{AssetHandler, BakeContext};
+pub use asset::post_process::PostProcess;
 #[cfg(debug_assertions)]
 pub use asset::{ResourceTrace, ResourceTraceItem, ResourceTraceLevel};
 #[cfg(feature = "gpu-processing")]
@@ -159,6 +160,22 @@ impl ProcessedAsset {
 			#[cfg(debug_assertions)]
 			references: unique_references(resource.references()),
 			compression: resource::ResourceCompressionPolicy::Enabled,
+		}
+	}
+
+	/// Replaces the metadata with `model`, keeping the ID, streams, and compression policy, so a
+	/// [post-process](crate::PostProcess) can change a resource a handler already serialized.
+	pub(crate) fn replace_model<T: Model>(&mut self, model: T) {
+		debug_assert_eq!(
+			T::get_class(),
+			self.class,
+			"a post-process replaced a resource with a model of another class"
+		);
+		self.resource = to_vec(&model).unwrap();
+		self.queryable_properties = model.queryable_properties(&self.id);
+		#[cfg(debug_assertions)]
+		{
+			self.references = unique_references(model.references());
 		}
 	}
 

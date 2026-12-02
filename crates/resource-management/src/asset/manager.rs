@@ -20,6 +20,8 @@ pub struct AssetManager {
 	pub(in crate::asset) besl_builtins: besl::Builtins,
 	/// The caller that receives the intermediate products a bake emits, if any asked for them.
 	pub(in crate::asset) interceptor: Option<Box<dyn BakeInterceptor>>,
+	/// The post-processes every stored resource of their class goes through, in installation order.
+	pub(in crate::asset) post_processes: Vec<Box<dyn DynPostProcess>>,
 	storage_backend: Box<dyn DynStorageBackend>,
 	pub(in crate::asset) resource_storage_backend: Box<dyn DynResourceStorageBackend>,
 	/// The bake of each ID that runs now, which later requests for the ID wait on instead of baking it again.
@@ -203,6 +205,7 @@ impl AssetManager {
 			shader_compiler: Box::new(PlatformShaderCompilerAdapter::new()),
 			besl_builtins: besl::Builtins::new(),
 			interceptor: None,
+			post_processes: Vec::new(),
 			storage_backend,
 			resource_storage_backend,
 			in_flight_bakes: Mutex::new(HashMap::with_capacity_and_hasher(32, Default::default())),
@@ -413,6 +416,23 @@ impl AssetManager {
 	#[cfg(test)]
 	pub(crate) fn set_shader_compiler<C: ShaderCompiler + 'static>(&mut self, compiler: C) {
 		self.shader_compiler = Box::new(compiler);
+	}
+
+	/// Installs a post-process that every resource of its model's class goes through after a handler bakes it and
+	/// before it is stored, after the post-processes of the class installed before it.
+	///
+	/// Install it in the application's baking configuration, before calling [`Self::with_workers`]. Its identity is
+	/// an input of every resource of the class, so installing or reconfiguring it makes them stale.
+	pub fn add_post_process<P: PostProcess>(&mut self, post_process: P) {
+		let post_process: Box<dyn DynPostProcess> = Box::new(post_process);
+		let setting = post_process_setting(post_process.class());
+		// Fold the identities of the class's post-processes in order, so reordering them is a change too.
+		let fingerprint = self.setting(&setting);
+		// A fixed-seed hash, so the fingerprint is the same in every run that installs the same post-processes.
+		let mut hasher = utils::hash::FxHasher::with_seed(0x70_6f_73_74);
+		std::hash::Hash::hash(&(fingerprint, post_process.identity()), &mut hasher);
+		self.declare_setting(&setting, std::hash::Hasher::finish(&hasher));
+		self.post_processes.push(post_process);
 	}
 
 	/// Installs the interceptor that receives the intermediate products bakes emit, such as the BESL source of every
@@ -1802,7 +1822,7 @@ use super::{
 	workers::AssetWorkers,
 };
 use crate::{
-	Model, ProcessedAsset, ReferenceModel,
+	Model, PostProcess, ProcessedAsset, ReferenceModel,
 	asset::{
 		self, DynStorageBackend, ResourceId,
 		handler::{
@@ -1810,6 +1830,7 @@ use crate::{
 			STORE_SETTING, program_generator_setting,
 		},
 		intercept::BakeInterceptor,
+		post_process::{DynPostProcess, post_process_setting},
 		provenance::{BakeInput, MISSING_RESOURCE, Provenance, resource_fingerprint, set_fingerprint},
 		storage_backend::{AssetVersion, VersionChange},
 	},

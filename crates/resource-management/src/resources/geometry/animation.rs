@@ -370,16 +370,24 @@ impl AnimationModel {
 	/// Importers call it once [`Self::tracks`] target [`Self::skeleton`], after the skeleton is stored, so a clip that
 	/// shares another file's skeleton measures that skeleton's root bone.
 	pub(crate) fn measure_root_displacement(&mut self) -> Result<(), String> {
-		let skeleton = crate::from_slice::<SkeletonModel>(&self.skeleton.resource).map_err(|error| {
-			format!(
-				"Animation skeleton could not be read. The most likely cause is that '{}' contains invalid skeleton metadata: {error}. Bake the skeleton again.",
-				self.skeleton.id().as_str()
-			)
-		})?;
+		let skeleton = self.skeleton_model()?;
 		self.root_displacement = skeleton
 			.root_bone
 			.map(|root_bone| root_displacement(&skeleton.nodes, root_bone, &self.tracks));
 		Ok(())
+	}
+}
+
+impl AnimationModel {
+	/// Returns the skeleton the clip animates, as baked into the clip, for bake steps that measure the clip's motion,
+	/// like a [post-process](crate::PostProcess) that finds where the feet land.
+	pub fn skeleton_model(&self) -> Result<SkeletonModel, String> {
+		crate::from_slice::<SkeletonModel>(&self.skeleton.resource).map_err(|error| {
+			format!(
+				"Animation skeleton could not be read. The most likely cause is that '{}' contains invalid skeleton metadata: {error}. Bake the skeleton again.",
+				self.skeleton.id().as_str()
+			)
+		})
 	}
 }
 

@@ -179,10 +179,19 @@ A handler holds no service it bakes with. The asset manager owns one instance of
 | `ProgramTransform` | `AssetManager::set_program_transform` | `BakeContext::program_transform` | None; standalone shaders link unchanged |
 | `ShaderCompiler` | `AssetManager::set_shader_compiler`, in tests only | `BakeContext::compile_prepared` | The platform compiler |
 | `BakeInterceptor` | `AssetManager::set_interceptor` | `BakeContext::intercept` | None |
+| `PostProcess` | `AssetManager::add_post_process` | None; every store runs it | None |
 
 `configure_default_baking` installs the engine's services and handlers. The debug runtime and BELD both receive the application's configuration function and differ only in storage, so keep every setup step in that function. A step taken in only one of them makes a debug run and a release bake produce different resources.
 
 Every shader takes the same two steps. `BakeContext::prepare_shader` links, reflects, and lowers it, which needs no platform toolchain. `BakeContext::compile_prepared` then emits its BESL and compiles it with the manager's `ShaderCompiler`, which covers only the toolchain step. Shaders whose ID hashes their lowered source, the generated material shaders and the assembled evaluation shaders, take the steps apart, so they can name the shader in between. `BakeContext::compile_shader` takes both at once for a shader whose ID is known up front. A test compiler therefore replaces the toolchain for every shader, but every test program must still link and lower for its stage.
+
+## Post-processes
+
+A [post-process](/docs/reference/assets#post-processes) is a `PostProcess` for one `Model`. `BakeContext::store` and `BakeContext::commit` are the two places every stored resource passes through, and both call `BakeContext::post_process` before writing. It records the setting `post_process:<Class>` as an input of the bake, then deserializes the metadata, runs each post-process of the class, and writes the model back with `ProcessedAsset::replace_model`. It records the setting even when the class has no post-process, so installing the first one makes earlier resources stale. `AssetManager::add_post_process` folds each post-process's `identity` into that setting.
+
+Keep the hook in those two functions. A handler that writes to the store any other way skips post-processes. On the commit path the payload is already written, which is why a post-process changes only metadata.
+
+The `a_post_process_…` tests in `manager/tests.rs` guard where it runs, its freshness, and its failure.
 
 ## Intercept intermediate products
 

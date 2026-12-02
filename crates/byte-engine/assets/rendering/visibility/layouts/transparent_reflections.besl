@@ -1,0 +1,20 @@
+// The descriptor set for half-resolution deferred transparent reflections: the transparent uber shader exports each
+// 2x2 block's reflection ray, geometric normal, specular weight, and roughness; `transparent-ssr-trace.besl` traces
+// screen-space reflections at half resolution into `reflection_output`; and `transparent-ssr-composite.besl`
+// additively upsamples `reflection_output_sampled` onto `Lit`.
+// `rendering/pipelines/visibility/render_pass/deferred.rs` creates it and binds its resources by these names.
+
+transparent_reflection_linear: sampler<{ filter: linear, mip_filter: nearest, address: clamp }>;
+
+TransparentReflections: layer {
+	// Half-resolution packed octahedral reflection direction in xy and octahedral geometric normal in zw.
+	reflection_ray: descriptor<{ type: StorageImage<rgba16f>, binding: 0, access: read_write }>;
+	// Half-resolution pre-exposed specular weight (`specular_weight * source_alpha * exposure`) in rgb and roughness in w.
+	reflection_specular: descriptor<{ type: StorageImage<rgba16f>, binding: 1, access: read_write }>;
+	// Half-resolution traced specular radiance in rgb and 1.0 valid mask in w (0.0 on empty pixels).
+	reflection_output: descriptor<{ type: StorageImage<rgba16f>, binding: 2, access: write }>;
+	// Sampled view of `reflection_output` for bilinear upsampling in the composite pass.
+	reflection_output_sampled: descriptor<{ type: Texture2D, binding: 3, access: read, sampler: transparent_reflection_linear }>;
+	// Full-resolution reverse-Z scene depth (including the transparent layer) for world-position reconstruction.
+	visibility_depth: descriptor<{ type: Texture2D, binding: 4, access: read }>;
+}

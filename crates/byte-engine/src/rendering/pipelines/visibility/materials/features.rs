@@ -33,13 +33,15 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 /// material evaluation run them.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
-/// The raster pipelines and the vertex shader of `deferred` material evaluation's render pass, named as their assets'
-/// stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
-pub(crate) const DEFERRED_PIPELINES: [&str; 4] = [
+/// The raster and compute pipelines and the vertex shader of `deferred` material evaluation's render pass, named as
+/// their assets' stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
+pub(crate) const DEFERRED_PIPELINES: [&str; 6] = [
 	"deferred-surface",
 	"deferred-lighting",
 	"deferred-transparent",
 	"deferred-vertex",
+	"transparent-ssr-trace",
+	"transparent-ssr-composite",
 ];
 
 /// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,

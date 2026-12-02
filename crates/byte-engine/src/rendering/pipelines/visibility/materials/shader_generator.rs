@@ -148,9 +148,31 @@ const LIGHTING_MODULES: [&str; 6] = [
 	"::byte_engine::rendering::visibility::layouts::gbuffer",
 ];
 
-const MODULE_SETS: [&[&str]; 5] = [
+/// The layers the deferred transparent uber shader takes: material evaluation's sets plus the half-resolution
+/// transparent reflection buffers.
+const TRANSPARENT_LAYERS: [(&str, &str); 5] = [
+	MATERIAL_EVALUATION_LAYERS[0],
+	MATERIAL_EVALUATION_LAYERS[1],
+	MATERIAL_EVALUATION_LAYERS[2],
+	MATERIAL_EVALUATION_LAYERS[3],
+	("transparent_reflections", "TransparentReflections"),
+];
+
+/// The modules the deferred transparent uber shader brings in: material evaluation's, and the module that declares
+/// `TransparentReflections`.
+const TRANSPARENT_MODULES: [&str; 6] = [
+	MATERIAL_EVALUATION_MODULES[0],
+	MATERIAL_EVALUATION_MODULES[1],
+	MATERIAL_EVALUATION_MODULES[2],
+	MATERIAL_EVALUATION_MODULES[3],
+	MATERIAL_EVALUATION_MODULES[4],
+	"::byte_engine::rendering::visibility::layouts::transparent_reflections",
+];
+
+const MODULE_SETS: [&[&str]; 6] = [
 	&MATERIAL_EVALUATION_MODULES,
 	&LIGHTING_MODULES,
+	&TRANSPARENT_MODULES,
 	&COVERAGE_MODULES,
 	&MATERIAL_HIT_MODULES,
 	&DISPLACEMENT_MODULES,
@@ -340,19 +362,23 @@ impl VisibilityShaderGenerator {
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_SOURCE));
 		} else {
-			statements.extend(material_lighting_statements(self.features, transparent_fragment));
+			statements.extend(material_lighting_statements(
+				self.features,
+				transparent_fragment,
+				transparent_fragment,
+			));
 		}
 		// The arms and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
 		// of a left-out feature goes from the whole program.
 		self.features.remove_left_out_code(&mut statements);
 
 		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
-		let mut root = layered_program(
-			main,
-			&MATERIAL_EVALUATION_LAYERS,
-			&MATERIAL_EVALUATION_MODULES,
-			modules.get(&MATERIAL_EVALUATION_MODULES),
-		)?;
+		let (layers, module_paths): (&[(&str, &str)], &[&str]) = if transparent_fragment {
+			(&TRANSPARENT_LAYERS, &TRANSPARENT_MODULES)
+		} else {
+			(&MATERIAL_EVALUATION_LAYERS, &MATERIAL_EVALUATION_MODULES)
+		};
+		let mut root = layered_program(main, layers, module_paths, modules.get(module_paths))?;
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 		if surface_shader {
 			root.add(deferred_gbuffer_outputs());
@@ -377,7 +403,7 @@ impl VisibilityShaderGenerator {
 			Node::literal_expression("false"),
 		)];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
-		statements.extend(material_lighting_statements(self.features, true));
+		statements.extend(material_lighting_statements(self.features, true, false));
 		self.features.remove_left_out_code(&mut statements);
 
 		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);

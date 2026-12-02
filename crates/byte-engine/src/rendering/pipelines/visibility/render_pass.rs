@@ -383,6 +383,14 @@ stage_counters! {
 	backdrop: "backdrop",
 	/// The transparent layer's visibility draw, material prepasses, and material evaluation.
 	transparent: "transparent",
+	/// The transparent layer's visibility buffer rasterization.
+	transparent_visibility: "transparent-visibility",
+	/// The transparent layer's material evaluation.
+	transparent_evaluation: "transparent-evaluation",
+	/// The transparent layer's half-resolution screen-space reflection trace.
+	transparent_ssr_trace: "transparent-ssr-trace",
+	/// The transparent layer's additive reflection upsample onto `Lit`.
+	transparent_ssr_composite: "transparent-ssr-composite",
 }
 
 /// The `SinkTargets` struct names the render-graph images a sink gives the visibility pass.
@@ -836,9 +844,9 @@ impl VisibilityRenderPass {
 				visibility_descriptor_set: visibility_buffer_descriptor_set,
 				descriptor_set: material_evaluation_descriptor_set,
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
-				deferred: targets
-					.gbuffer
-					.map(|gbuffer| deferred::DeferredEvaluation::new(context, gbuffer, targets.lit, targets.depth)),
+				deferred: targets.gbuffer.map(|gbuffer| {
+					deferred::DeferredEvaluation::new(context, &pipeline_manager, gbuffer, targets.lit, targets.depth)
+				}),
 			},
 			material_prepasses,
 			ambient_occlusion: AmbientOcclusionPasses::new(
@@ -1145,6 +1153,13 @@ impl VisibilityRenderPass {
 			.material_prepasses
 			.as_ref()
 			.map(|prepasses| prepasses.evaluation_dispatches);
+		let transparent_ssr_pipelines = optional_pipelines(
+			self.material_evaluation.deferred.as_ref(),
+			|deferred| deferred.transparent_ssr_pipelines(pipeline_manager),
+		)?;
+		if let Some(deferred) = &self.material_evaluation.deferred {
+			deferred.resize_transparent_reflections(frame, sink.extent());
+		}
 		let opaque_materials = self.material_evaluation.prepare(
 			camera_view,
 			&render_info.opaque_evaluations,
@@ -1155,6 +1170,7 @@ impl VisibilityRenderPass {
 			screen_space_lighting,
 			material_debug_views,
 			lighting_pipeline,
+			None,
 		);
 		let transparent_materials = self.material_evaluation.prepare(
 			camera_view,
@@ -1166,6 +1182,15 @@ impl VisibilityRenderPass {
 			screen_space_lighting,
 			material_debug_views,
 			None,
+			transparent_ssr_pipelines.map(|pipelines| {
+				(
+					pipelines,
+					[
+						self.stage_counters.transparent_ssr_trace,
+						self.stage_counters.transparent_ssr_composite,
+					],
+				)
+			}),
 		);
 		// Prepare the background last: it may record one-time work, such as building lookup tables, that would be
 		// lost if this pass gave up on the frame after it. A background still compiling leaves the sky black for this
@@ -1401,11 +1426,13 @@ impl VisibilityRenderPass {
 			// normal depth testing select the nearest surface before source-over evaluation.
 			if draws_transparent {
 				c.counter(counters.transparent, |c| {
-					draw(c, VisibilityPhase::Transparent, OcclusionPhase::Test);
+					c.counter(counters.transparent_visibility, |c| {
+						draw(c, VisibilityPhase::Transparent, OcclusionPhase::Test);
+					});
 					if let Some((prepasses, pipelines)) = material_prepasses {
 						prepasses.record(c, extent, pipelines, VisibilityPhase::Transparent);
 					}
-					transparent_materials(c);
+					c.counter(counters.transparent_evaluation, &transparent_materials);
 				});
 				// A blended surface the transparent layer drew at a queried pixel is in front of the opaque one.
 				if let Some(queries) = &screen_queries {

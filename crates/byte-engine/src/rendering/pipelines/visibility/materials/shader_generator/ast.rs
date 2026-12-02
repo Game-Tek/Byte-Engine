@@ -165,7 +165,7 @@ pub(super) fn material_evaluation_suffix_statements(
 ) -> Vec<Node<'static>> {
 	let mut statements = material_normal_statements(features);
 	statements.extend(material_surface_resolve_statements(visibility_features));
-	statements.extend(material_lighting_statements(visibility_features, false));
+	statements.extend(material_lighting_statements(visibility_features, false, false));
 	if !features.writes_transmission {
 		remove_statements_reading(&mut statements, "transmission");
 	}
@@ -227,8 +227,14 @@ pub(super) fn lit_fragment_output(location: u8) -> Node<'static> {
 pub(super) fn material_lighting_statements(
 	visibility_features: VisibilityFeatures,
 	fragment_output: bool,
+	deferred_transparent_ssr: bool,
 ) -> Vec<Node<'static>> {
 	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_SOURCE);
+	statements.extend(parse_besl_statements(if deferred_transparent_ssr {
+		MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE
+	} else {
+		MATERIAL_REFLECTION_INLINE_SOURCE
+	}));
 	statements.extend(parse_besl_statements(if fragment_output {
 		MATERIAL_LIT_FRAGMENT_OUTPUT_SOURCE
 	} else {

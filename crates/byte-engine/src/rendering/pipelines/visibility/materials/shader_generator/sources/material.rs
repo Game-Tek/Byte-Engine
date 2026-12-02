@@ -1180,8 +1180,22 @@ material_evaluation_suffix: fn () -> void {
 	if (subsurface_scatters) {
 		diffuse = vec3f(emission);
 	}
-	// Everything but the reflected light is known before the trace, so only these sums stay live through the march.
+	// Everything but the reflected light is known before the trace, so fold transmission and horizon occlusion here
+	// instead of keeping `transmission`, `specular_reflectance`, and `geometric_normal` live across the ray march.
 	let direct_and_diffuse: vec3f = diffuse + specular;
+	// Light crossing the surface reaches the viewer where the surface reflects none, so the reflected and the
+	// transmitted light never add to more than the light they share. A material that writes no transmission drops this
+	// statement.
+	direct_and_diffuse = direct_and_diffuse + transmission * (vec3f(1.0, 1.0, 1.0) - specular_reflectance);
+	// A normal map can tilt the mirror direction toward or past the surface the geometry has, where the environment
+	// can't be seen. See `horizon_occlusion`.
+	let environment_specular_weight: f32 = specular_occlusion * horizon_occlusion(reflection_direction, geometric_normal);
+}
+"#;
+
+/// Evaluates screen-space and environment specular reflections inline and produces pre-exposed `lit` radiance.
+pub(crate) const MATERIAL_REFLECTION_INLINE_SOURCE: &str = r#"
+material_reflection_inline: fn () -> void {
 	// Screen-space reflections replace the environment where the mirror ray finds visible geometry, with its light
 	// blurred to the width of the roughness's cone. Up to `max_roughness` the ray traces, and over the last 0.2 below
 	// it the reflection fades back to the prefiltered environment. A reflection that points into the geometric surface
@@ -1200,24 +1214,52 @@ material_evaluation_suffix: fn () -> void {
 		);
 	}
 	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - f32(roughness)) * 5.0, 0.0, 1.0);
-	// Sample the environment after the screen-space trace so its radiance does not stay live through the march.
-	let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
-		* material_evaluation.lighting_data.environment_intensity;
-	// A normal map can tilt the mirror direction toward or past the surface the geometry has, where the environment
-	// can't be seen. See `horizon_occlusion`.
-	let environment_specular: vec3f = reflection_radiance
-		* (specular_occlusion * horizon_occlusion(reflection_direction, geometric_normal));
+	// Sample the environment after the screen-space trace so its radiance does not stay live through the march, and
+	// skip the cubemap fetch altogether where a clean screen-space hit replaces it completely.
+	let environment_specular: vec3f = vec3f(0.0, 0.0, 0.0);
+	if (reflection_weight < 1.0) {
+		let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
+			* material_evaluation.lighting_data.environment_intensity;
+		environment_specular = reflection_radiance * environment_specular_weight;
+	}
 	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
 		+ vec3f(screen_space_reflection.x, screen_space_reflection.y, screen_space_reflection.z) * reflection_weight;
 	// Pre-expose: store light already multiplied by the camera exposure, so real-world intensities such as a
 	// 100,000 lux sun on a glossy surface stay within the half-float range of the lit map.
 	let lit: vec3f = (direct_and_diffuse + specular_weight * specular_radiance) * material_evaluation.lighting_data.exposure;
-	// Light crossing the surface reaches the viewer where the surface reflects none, so the reflected and the
-	// transmitted light never add to more than the light they share. A material that writes no transmission drops this
-	// statement.
-	lit = lit
-		+ transmission * (vec3f(1.0, 1.0, 1.0) - specular_reflectance) * material_evaluation.lighting_data.exposure;
 	// Only the irradiance debug view reads this; a bake without debug views leaves it dead.
+	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
+}
+"#;
+
+/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, and roughness for the
+/// dedicated half-resolution transparent SSR pass, leaving specular reflection out of `lit` so the composite pass adds
+/// it afterward.
+pub(crate) const MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE: &str = r#"
+material_reflection_deferred_transparent: fn () -> void {
+	if (((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0) {
+		let half_pixel: vec2u = vec2u(pixel_coordinates.x >> 1, pixel_coordinates.y >> 1);
+		let oct_reflection: vec2f = octahedral_encode(reflection_direction);
+		let oct_normal: vec2f = octahedral_encode(geometric_normal);
+		write(
+			transparent_reflections.reflection_ray,
+			half_pixel,
+			vec4f(oct_reflection.x, oct_reflection.y, oct_normal.x, oct_normal.y)
+		);
+		let reflection_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
+		let specular_scale: f32 = reflection_alpha * material_evaluation.lighting_data.exposure;
+		write(
+			transparent_reflections.reflection_specular,
+			half_pixel,
+			vec4f(
+				specular_weight.x * specular_scale,
+				specular_weight.y * specular_scale,
+				specular_weight.z * specular_scale,
+				f32(roughness)
+			)
+		);
+	}
+	let lit: vec3f = direct_and_diffuse * material_evaluation.lighting_data.exposure;
 	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
 }
 "#;

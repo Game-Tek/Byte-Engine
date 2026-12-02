@@ -76,6 +76,8 @@ layouts! {
 	MATERIAL_EVALUATION, "layouts::material_evaluation::MaterialEvaluation";
 	/// The per-sink set the deferred lighting shader reads the G-buffer's attachments through.
 	GBUFFER, "layouts::gbuffer::GBuffer";
+	/// The per-sink set of half-resolution deferred transparent reflections.
+	TRANSPARENT_REFLECTIONS, "layouts::transparent_reflections::TransparentReflections";
 	/// The screen view constants at half the sink resolution, which the min depth pyramid, ambient occlusion, and backdrop
 	/// passes share.
 	HALF_RESOLUTION_VIEW, "layouts::half_resolution_view::HalfResolutionView";

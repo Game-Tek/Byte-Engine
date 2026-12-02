@@ -243,12 +243,15 @@ impl MaterialEvaluationPass {
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
 		lighting_pipeline: Option<ghi::PipelineHandle>,
+		transparent_ssr: Option<([ghi::PipelineHandle; 2], [ghi::CounterHandle; 2])>,
 	) -> impl RenderPassFunction + use<'a> {
-		let deferred = self.deferred;
+		let deferred = self.deferred.as_ref().map(DeferredEvaluation::handles);
 		let deferred_opaque = deferred
 			.zip(lighting_pipeline)
 			.filter(|_| phase == VisibilityPhase::Opaque);
-		let deferred_transparent = deferred.filter(|_| phase == VisibilityPhase::Transparent);
+		let deferred_transparent = deferred
+			.zip(transparent_ssr)
+			.filter(|_| phase == VisibilityPhase::Transparent);
 		let descriptor_sets = [
 			self.base_descriptor_set,
 			self.visibility_descriptor_set,
@@ -303,7 +306,7 @@ impl MaterialEvaluationPass {
 				c.end_region();
 				return;
 			}
-			if let Some(deferred) = deferred_transparent {
+			if let Some((deferred, (ssr_pipelines, ssr_counters))) = deferred_transparent {
 				let [ambient_occlusion, ssgi, indirect_diffuse] = flags;
 				let push_constant = MaterialEvaluationPushConstant::new(
 					0,
@@ -318,6 +321,9 @@ impl MaterialEvaluationPass {
 					active.map(|evaluation| evaluation.pipeline),
 					descriptor_sets,
 					push_constant,
+					camera_view as u32,
+					ssr_pipelines,
+					ssr_counters,
 				);
 				c.end_region();
 				return;

@@ -21,6 +21,9 @@ struct MaterialStage<'a> {
 	features: MaterialReconstructionFeatures,
 	/// Whether the stage shades a ray tracing hit rather than a pixel.
 	hit: bool,
+	/// Whether texture reads for the current surface channel should use anisotropic filtering (`base_color` and
+	/// `normal`) or isotropic explicit-LOD filtering (`roughness`, `occlusion`, `metalness`, etc.).
+	anisotropic: bool,
 }
 
 impl<'a> MaterialStage<'a> {
@@ -166,6 +169,19 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 		let [along_x, along_y] = coordinates
 			.differences
 			.expect("The material stage measures how position and texture coordinates change across the pixel.");
+
+		if !self.anisotropic && !self.hit {
+			return Ok(Node::call(
+				"sample_material_isotropic",
+				vec![
+					Node::member_expression("scene"),
+					material_texture(Node::member_expression("material"), slot),
+					coordinates.value,
+					along_x,
+					along_y,
+				],
+			));
+		}
 
 		Ok(Node::call(
 			"sample_texture_2d_array_grad",
@@ -407,12 +423,16 @@ pub(super) fn material_body<'a>(
 			parameters,
 			features: MaterialReconstructionFeatures::default(),
 			hit: false,
+			anisotropic: true,
 		},
 	);
 	let mut statements = Vec::with_capacity(graph.nodes().len() + 6);
 
 	let base_color = value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR)?;
 	let base_color = lowering.addressable(base_color);
+	// Auxiliary channels (opacity, metalness, roughness, occlusion, emission, transmission, translucency, subsurface)
+	// sample isotropically via explicit mip LOD to avoid anisotropic filtering overhead on scalar/auxiliary maps.
+	lowering.stage().anisotropic = false;
 	let opacity = value_or_default(&mut lowering, surface.opacity, bemx::Surface::DEFAULT_OPACITY)?;
 	let albedo = Node::call(
 		"vec4f",
@@ -468,6 +488,7 @@ pub(super) fn material_body<'a>(
 	}
 
 	if let Some(normal) = surface.normal {
+		lowering.stage().anisotropic = true;
 		let tangent = match lowering.tangent_normal(normal)? {
 			// A normal map already holds the normal in the tangent frame the suffix rotates it out of.
 			Some(tangent) => tangent.syntax,
@@ -516,6 +537,7 @@ pub(super) fn material_hit_body<'a>(
 			parameters,
 			features: MaterialReconstructionFeatures::default(),
 			hit: true,
+			anisotropic: true,
 		},
 	);
 	let mut statements = Vec::with_capacity(graph.nodes().len() + 3);

@@ -152,13 +152,14 @@ material_evaluation_gbuffer: fn () -> void {
 	// Bits 0-6 of the scattering alpha hold the lightmap's environment visibility in 126 steps, or 127 where no
 	// lightmap lights the pixel; bit 7 marks a pixel that scatters below its surface.
 	let scattering_code: f32 = 127.0;
-	if (push_constant.indirect_diffuse == 3) {
+	if (push_constant.indirect_diffuse == 1) {
+		indirect = gbuffer_pack_normal(vec3f(base_normal), 0.0);
+	}
+	if (lightmap_enabled) {
 		indirect = gbuffer_pack_shared_exponent(vec3f(lightmap_light.x, lightmap_light.y, lightmap_light.z) * exposure);
 		if (lightmap_light.w >= 0.0) {
 			scattering_code = round(lightmap_light.w * 126.0);
 		}
-	} else if (push_constant.indirect_diffuse == 1) {
-		indirect = gbuffer_pack_normal(vec3f(base_normal), 0.0);
 	}
 	surface_indirect = indirect;
 	if (subsurface_scatters) {
@@ -212,14 +213,16 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	// Only the indirect diffuse sources read the indirect attachment: lightmaps their light and SSGI the interpolated
 	// vertex normal. Surfel and probe GI weigh their history against the geometric normal, so they read none.
 	let base_normal: vec3f16 = vec3f16(geometric_normal);
+	let lightmap_enabled: bool = push_constant.indirect_diffuse == 3;
 	let lightmap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
-	if (push_constant.indirect_diffuse == 3) {
+	if (lightmap_enabled) {
 		let environment_code: u32 = scattering_code & 127;
 		if (environment_code != 127) {
 			let light: vec3f = gbuffer_unpack_shared_exponent(load(gbuffer.surface_indirect).x) / exposure;
 			lightmap_light = vec4f(light.x, light.y, light.z, f32(environment_code) / 126.0);
 		}
-	} else if (push_constant.indirect_diffuse == 1) {
+	}
+	if (push_constant.indirect_diffuse == 1) {
 		base_normal = vec3f16(gbuffer_unpack_normal(load(gbuffer.surface_indirect).x));
 	}
 

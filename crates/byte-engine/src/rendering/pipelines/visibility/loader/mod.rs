@@ -584,7 +584,7 @@ pub(super) fn coarse_first_level(extent: [u32; 3], mip_count: u32) -> u32 {
 pub(crate) fn material_sampler() -> ghi::resources::sampler::Builder {
 	ghi::resources::sampler::Builder::new()
 		.addressing_mode(ghi::SamplerAddressingModes::Repeat)
-		.anisotropy(16.0)
+		.anisotropy(4.0)
 }
 
 /// Returns whether an image can safely provide the normalized Type C IES intensity-map contract.

@@ -43,9 +43,9 @@ MaterialEvaluations: struct {
 	evaluation_indices: u32[1024],
 }
 
-// Material textures repeat outside their bounds. Anisotropic filtering keeps surfaces seen at grazing angles, like
-// floors, sharp instead of blurring them to the mip their steepest direction needs.
-material_texel: sampler<{ address: repeat, anisotropy: 16 }>;
+// Material textures repeat outside their bounds. 4x anisotropic filtering keeps albedo and normal maps sharp at
+// grazing angles while keeping texture-cache pressure bounded; auxiliary maps sample isotropically via explicit LOD.
+material_texel: sampler<{ address: repeat, anisotropy: 4 }>;
 // IES profiles and lightmap rectangles end at their image's edges, which must not wrap to the opposite side.
 clamped_texel: sampler<{ address: clamp }>;
 

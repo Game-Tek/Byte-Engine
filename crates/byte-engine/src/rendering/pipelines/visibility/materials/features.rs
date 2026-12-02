@@ -629,6 +629,9 @@ impl VisibilityFeatures {
 				remove_statements_reading(statements, member);
 			}
 		}
+		if !self.baked_gi {
+			remove_statements_reading(statements, "lightmap_");
+		}
 	}
 
 	/// Returns the [`MaterialEvaluationMode::tile_threshold`] of the project's mode.

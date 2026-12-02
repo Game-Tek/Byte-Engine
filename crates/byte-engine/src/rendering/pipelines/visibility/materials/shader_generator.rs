@@ -1062,6 +1062,7 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 	let sample_texture = sample_texture_intrinsic();
 	// Helpers are listed in dependency order: each one only calls helpers declared above it.
 	let helpers = [
+		SAMPLE_MATERIAL_ISOTROPIC_SOURCE,
 		U16_TO_U32_SOURCE,
 		DECODE_F16_VEC2_SOURCE,
 		DECODE_OCTAHEDRAL_NORMAL_SOURCE,

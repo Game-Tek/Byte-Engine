@@ -94,12 +94,15 @@ WORK_RANGES: const u32 = 10;
 // The words that hold the ranges at the start of the work buffer, before the first work item.
 WORK_HEADER: const u32 = 20;
 
-// One vertex of a meshlet, stored in the meshlet's own order so a mesh stage reads a meshlet's vertices in a row.
+// One vertex of a meshlet, stored in the meshlet's own order (16 bytes, 128-bit aligned) so mesh stages and material
+// evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or separate attribute streams.
 // `position` holds the object-space position as UNORM16 components within the level's sphere: x and y in
-// `position.x`, low half first, and z in the low half of `position.y`. `uv` is the vertex's UV.
+// `position.x`, low half first, and z in the low half of `position.y`. `uv` is the vertex's UV, and `normal` is its
+// octahedrally encoded unit normal.
 MeshletVertex: struct {
 	position: vec2u,
 	uv: vec2f16,
+	normal: vec2u16,
 }
 
 // `Meshlet::counts` flag of a meshlet whose vertices are in the meshlet vertex buffer.

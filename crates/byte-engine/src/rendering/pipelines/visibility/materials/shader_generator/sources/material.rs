@@ -216,13 +216,47 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let material: Material = scene.materials.materials[mesh.material & MESH_MATERIAL_MASK];
 
 	let primitive_index_base: u32 = (meshlet.triangle_offset + meshlet_triangle_index) * 3;
-	let triangle_vertex_indices: u32[3] = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
-	// Every lane sets up its own triangle. Lanes of one SIMD group often share a triangle, but a region that only a
-	// leader lane runs issues the same instructions as one every lane runs, so sharing the setup through ballots and
-	// broadcasts only added their own cost: material evaluation ran 3 % faster without it (2026-10-05).
-	let position0: vec3f = scene.vertex_positions[triangle_vertex_indices[0]];
-	let position1: vec3f = scene.vertex_positions[triangle_vertex_indices[1]];
-	let position2: vec3f = scene.vertex_positions[triangle_vertex_indices[2]];
+	let use_local_vertices: bool = draws_local_vertices(mesh.level, meshlet.counts);
+	let triangle_vertex_indices: u32[3] = u32[3](0, 0, 0);
+	let position0: vec3f = vec3f(0.0, 0.0, 0.0);
+	let position1: vec3f = vec3f(0.0, 0.0, 0.0);
+	let position2: vec3f = vec3f(0.0, 0.0, 0.0);
+	let encoded_normal0: vec2u16 = vec2u16(0, 0);
+	let encoded_normal1: vec2u16 = vec2u16(0, 0);
+	let encoded_normal2: vec2u16 = vec2u16(0, 0);
+	let encoded_uv0: vec2f16 = vec2f16(0.0, 0.0);
+	let encoded_uv1: vec2f16 = vec2f16(0.0, 0.0);
+	let encoded_uv2: vec2f16 = vec2f16(0.0, 0.0);
+	// Non-deformed meshlets pack quantized position, UV, and octahedral normal into 16-byte `meshlet_vertices`
+	// records in meshlet-local order: 3 coalesced 128-bit loads replace `vertex_indices` + 3 scattered attribute
+	// buffers (positions, normals, UVs). Deformed instances fall back to the indexed vertex streams.
+	if (use_local_vertices) {
+		let local_base: u32 = meshlet.primitive_offset;
+		let p0: u32 = u32(scene.primitive_indices[primitive_index_base]);
+		let p1: u32 = u32(scene.primitive_indices[primitive_index_base + 1]);
+		let p2: u32 = u32(scene.primitive_indices[primitive_index_base + 2]);
+		let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
+		let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
+		let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
+		let level_sphere: vec4f = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].bounding_sphere;
+		position0 = meshlet_vertex_position_in_sphere(local0, level_sphere);
+		position1 = meshlet_vertex_position_in_sphere(local1, level_sphere);
+		position2 = meshlet_vertex_position_in_sphere(local2, level_sphere);
+		encoded_normal0 = local0.normal;
+		encoded_normal1 = local1.normal;
+		encoded_normal2 = local2.normal;
+		encoded_uv0 = local0.uv;
+		encoded_uv1 = local1.uv;
+		encoded_uv2 = local2.uv;
+	} else {
+		triangle_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+		position0 = scene.vertex_positions[triangle_vertex_indices[0]];
+		position1 = scene.vertex_positions[triangle_vertex_indices[1]];
+		position2 = scene.vertex_positions[triangle_vertex_indices[2]];
+		encoded_normal0 = scene.vertex_normals[triangle_vertex_indices[0]];
+		encoded_normal1 = scene.vertex_normals[triangle_vertex_indices[1]];
+		encoded_normal2 = scene.vertex_normals[triangle_vertex_indices[2]];
+	}
 	let model_space_vertex_positions: vec4f[3] = vec4f[3](
 		vec4f(position0.x, position0.y, position0.z, 1.0),
 		vec4f(position1.x, position1.y, position1.z, 1.0),
@@ -231,9 +265,9 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	// Octahedral decoding leaves a normal shorter than one. Interpolation below weights the normals as they are,
 	// so they are made unit length first.
 	let model_space_vertex_normals: vec3f[3] = vec3f[3](
-		normalize(decode_octahedral_normal(scene.vertex_normals[triangle_vertex_indices[0]])),
-		normalize(decode_octahedral_normal(scene.vertex_normals[triangle_vertex_indices[1]])),
-		normalize(decode_octahedral_normal(scene.vertex_normals[triangle_vertex_indices[2]]))
+		normalize(decode_octahedral_normal(encoded_normal0)),
+		normalize(decode_octahedral_normal(encoded_normal1)),
+		normalize(decode_octahedral_normal(encoded_normal2))
 	);
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
 	let model: mat4x3f = mesh.model;
@@ -539,11 +573,16 @@ material_evaluation_blended_sun: fn () -> void {
 
 pub(crate) const MATERIAL_EVALUATION_UV_SOURCE: &str = r#"
 material_evaluation_uv: fn () -> void {
-	// Runtime UVs use half-float storage and are expanded only for materials that sample them. They are interpolated,
-	// with their one-pixel differences, from the barycentrics of the prefix.
-	let vertex_uv0: vec2f = decode_f16_vec2(scene.vertex_uvs[triangle_vertex_indices[0]]);
-	let uv_edge1: vec2f = decode_f16_vec2(scene.vertex_uvs[triangle_vertex_indices[1]]) - vertex_uv0;
-	let uv_edge2: vec2f = decode_f16_vec2(scene.vertex_uvs[triangle_vertex_indices[2]]) - vertex_uv0;
+	// Runtime UVs use half-float storage and are expanded only for materials that sample them. Non-deformed meshlets
+	// already loaded `encoded_uv0..2` from `meshlet_vertices`; only deformed instances read `scene.vertex_uvs`.
+	if (!use_local_vertices) {
+		encoded_uv0 = scene.vertex_uvs[triangle_vertex_indices[0]];
+		encoded_uv1 = scene.vertex_uvs[triangle_vertex_indices[1]];
+		encoded_uv2 = scene.vertex_uvs[triangle_vertex_indices[2]];
+	}
+	let vertex_uv0: vec2f = decode_f16_vec2(encoded_uv0);
+	let uv_edge1: vec2f = decode_f16_vec2(encoded_uv1) - vertex_uv0;
+	let uv_edge2: vec2f = decode_f16_vec2(encoded_uv2) - vertex_uv0;
 	let vertex_uv: vec2f = vertex_uv0 + barycentric.x * uv_edge1 + barycentric.y * uv_edge2;
 	// A jittered frame scales the differences down to read one texture level finer. The tangent frame only reads
 	// their directions, which the scale keeps.
@@ -658,19 +697,24 @@ sample_ies_profile: fn (
 /// light the same values.
 pub(crate) const MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE: &str = r#"
 material_evaluation_surface_resolve: fn () -> void {
-	// Below zero in alpha, no lightmap lights the pixel.
+	// Below zero in alpha, no lightmap lights the pixel. Every `lightmap_*` statement is stripped when `baked_gi` is off.
+	let lightmap_enabled: bool = push_constant.indirect_diffuse == 3;
 	let lightmap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
 	if (!transparent) {
-		if (push_constant.indirect_diffuse == 3) {
+		if (lightmap_enabled) {
 			// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
 			// branch samples `lightmaps`, so a project without lightmaps drops it.
 			let lightmap_slot: u32 = (mesh.level >> 26) & 31;
 			if (lightmap_slot != 0) {
+				let lightmap_vertex_indices: u32[3] = triangle_vertex_indices;
+				if (use_local_vertices) {
+					lightmap_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+				}
 				// UNORM16 lightmap UVs, interpolated like the texture coordinates, then placed in the instance's rectangle.
 				let lightmap_scale: f32 = 1.0 / 65535.0;
-				let lightmap_encoded0: vec2u16 = scene.vertex_lightmap_uvs[triangle_vertex_indices[0]];
-				let lightmap_encoded1: vec2u16 = scene.vertex_lightmap_uvs[triangle_vertex_indices[1]];
-				let lightmap_encoded2: vec2u16 = scene.vertex_lightmap_uvs[triangle_vertex_indices[2]];
+				let lightmap_encoded0: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[0]];
+				let lightmap_encoded1: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[1]];
+				let lightmap_encoded2: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[2]];
 				let lightmap_uv0: vec2f = vec2f(f32(u32(lightmap_encoded0.x)), f32(u32(lightmap_encoded0.y))) * lightmap_scale;
 				let lightmap_uv1: vec2f = vec2f(f32(u32(lightmap_encoded1.x)), f32(u32(lightmap_encoded1.y))) * lightmap_scale;
 				let lightmap_uv2: vec2f = vec2f(f32(u32(lightmap_encoded2.x)), f32(u32(lightmap_encoded2.y))) * lightmap_scale;
@@ -743,7 +787,7 @@ material_evaluation_suffix_direct: fn () -> void {
 	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
 	let adds_environment_diffuse: bool = true;
 	if (!transparent) {
-		if (push_constant.indirect_diffuse == 3) {
+		if (lightmap_enabled) {
 			// A lit instance's lightmap light, which the surface resolve read, replaces the environment's diffuse light.
 			// Its alpha is the share of the texel's paths that reached the environment, which occludes its reflections as
 			// the rays' hit fraction does for the other sources, or below zero where no lightmap lights the pixel.
@@ -752,7 +796,8 @@ material_evaluation_suffix_direct: fn () -> void {
 				adds_environment_diffuse = false;
 				environment_visibility = lightmap_light.w;
 			}
-		} else if (push_constant.indirect_diffuse != 0) {
+		}
+		if (push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3) {
 			// SSGI and surfel GI both store their light in view space at half resolution. The pixel's own surface picks
 			// the history texels that lie on it. Alpha is the fraction of rays that hit, so the rest reach the
 			// environment.
@@ -1321,6 +1366,25 @@ material_lit_fragment_output: fn () -> void {
 
 // Computes the projected receiver plane so cone PCF compares each texel against the depth at that texel's center.
 // Returning no correction for a degenerate projection keeps the existing bias as a safe fallback.
+
+/// Samples a non-albedo, non-normal material texture (roughness, occlusion, metalness, opacity, translucency, etc.)
+/// isotropically via explicit mip LOD so scalar/auxiliary maps bypass anisotropic filtering on `scene.textures`.
+pub(crate) const SAMPLE_MATERIAL_ISOTROPIC_SOURCE: &str = r#"
+sample_material_isotropic: fn (
+	scene: Scene,
+	texture_index: u32,
+	uv: vec2f,
+	uv_derivative_x: vec2f,
+	uv_derivative_y: vec2f
+) -> vec4f {
+	let tex_size_u: vec2u = texture_size(scene.textures[texture_index]);
+	let tex_size: vec2f = vec2f(f32(tex_size_u.x), f32(tex_size_u.y));
+	let ddx: vec2f = uv_derivative_x * tex_size;
+	let ddy: vec2f = uv_derivative_y * tex_size;
+	let lod: f32 = 0.5 * log2(max(max(dot(ddx, ddx), dot(ddy, ddy)), 1.0));
+	return texture_lod(scene.textures[texture_index], uv, lod);
+}
+"#;
 
 pub(crate) const U16_TO_U32_SOURCE: &str = "u16_to_u32: fn (value: u16) -> u32 { return u32(value); }";
 

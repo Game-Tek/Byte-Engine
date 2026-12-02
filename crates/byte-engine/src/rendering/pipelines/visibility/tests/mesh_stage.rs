@@ -167,7 +167,7 @@ pub(super) fn assert_triangle_mesh_program(
 			.write(base_vertex as usize + index, Value::Vec3F(indexed))
 			.expect("mesh vertex");
 		if let Some(meshlet_vertices) = &mut meshlet_vertices {
-			let vertex = ShaderMeshletVertex::new(position, LEVEL_SPHERE, [0; 4]);
+			let vertex = ShaderMeshletVertex::new(position, LEVEL_SPHERE, [0; 4], [0; 2]);
 			meshlet_vertices
 				.write(Place::from(index).member("position"), Value::Vec2U(vertex.position))
 				.expect("meshlet vertex");

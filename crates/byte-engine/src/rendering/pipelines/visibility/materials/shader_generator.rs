@@ -33,7 +33,8 @@ use self::ast::*;
 use self::sources::*;
 use super::super::VisibilityFeatures;
 use super::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant,
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode,
+	UBER_MATERIAL_SHADERS, UberVariant,
 };
 use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
@@ -349,10 +350,13 @@ impl VisibilityShaderGenerator {
 			});
 		}
 		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
+		// Deferred opaque surface shaders omit `discard` so hardware Early-Z stays active without helper-lane kill.
 		material_arms.push(MatchArm {
 			patterns: vec![MatchPattern::Wildcard],
-			statements: if surface_shader || transparent_fragment {
+			statements: if transparent_fragment {
 				parse_besl_statements(DISCARD_SOURCE)
+			} else if surface_shader {
+				Vec::new()
 			} else {
 				vec![Node::return_void()]
 			},
@@ -366,6 +370,7 @@ impl VisibilityShaderGenerator {
 				self.features,
 				transparent_fragment,
 				transparent_fragment,
+				true,
 			));
 		}
 		// The arms and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
@@ -403,7 +408,30 @@ impl VisibilityShaderGenerator {
 			Node::literal_expression("false"),
 		)];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
-		statements.extend(material_lighting_statements(self.features, true, false));
+		statements.extend(material_lighting_statements(self.features, true, false, false));
+		self.features.remove_left_out_code(&mut statements);
+
+		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
+		let mut root = layered_program(main, &LIGHTING_LAYERS, &LIGHTING_MODULES, modules.get(&LIGHTING_MODULES))?;
+		root.add(self.common.iter().chain(&self.scope).cloned().collect());
+		root.add(vec![lit_fragment_output(
+			super::super::render_pass::GBUFFER_ATTACHMENTS as u8,
+		)]);
+		Ok(root)
+	}
+
+	/// Builds the additive deferred local-lights shader: evaluates clustered point and cone lights (and their shadow
+	/// filters) from the same on-tile G-buffer, drawn after [`Self::lighting_program`] only on frames with local
+	/// lights.
+	pub(crate) fn lighting_local_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
+		let mut statements = vec![Node::let_assignment(
+			"transparent",
+			"bool",
+			Node::literal_expression("false"),
+		)];
+		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE));
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE));
+		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_OUTPUT_SOURCE));
 		self.features.remove_left_out_code(&mut statements);
 
 		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
@@ -566,6 +594,8 @@ enum AssembledShader {
 	Evaluation(UberVariant),
 	/// The deferred lighting shader; see [`LIGHTING_SHADER`].
 	Lighting,
+	/// The additive deferred local-lights shader; see [`LIGHTING_LOCAL_SHADER`].
+	LightingLocal,
 	/// The coverage shader of a masked raster pass; see [`COVERAGE_SHADERS`].
 	Coverage(CoveragePass),
 	/// The displacement shader; see [`DISPLACEMENT_SHADER`].
@@ -583,6 +613,9 @@ impl AssembledShader {
 		}
 		if id == LIGHTING_SHADER {
 			return Ok(Self::Lighting);
+		}
+		if id == LIGHTING_LOCAL_SHADER {
+			return Ok(Self::LightingLocal);
 		}
 		match COVERAGE_SHADERS.iter().position(|shader| *shader == id) {
 			Some(0) => Ok(Self::Coverage(CoveragePass::Visibility)),
@@ -818,7 +851,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Evaluation(variant) if variant.transparent => AlphaMode::Blend,
 			AssembledShader::Evaluation(_) => return Ok(query),
 			// The lighting shader holds no arm, so any query serves; it keys no material.
-			AssembledShader::Lighting => return Ok(query),
+			AssembledShader::Lighting | AssembledShader::LightingLocal => return Ok(query),
 			// The query value leaves out the cutoff, so any cutoff names every masked variant.
 			AssembledShader::Coverage(_) => AlphaMode::Mask(0.0),
 			// A material of any alpha mode can displace; the key leaves out the ones that don't.
@@ -849,7 +882,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 				.graph
 				.displaces()
 				.then(|| displacement_arm_key(material.identity, static_values)),
-			AssembledShader::Lighting => None,
+			AssembledShader::Lighting | AssembledShader::LightingLocal => None,
 		})
 	}
 
@@ -879,6 +912,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Lighting => (
 				self.lighting_program(modules)?,
 				ShaderGenerationSettings::fragment().name("deferred_material_lighting".to_string()),
+			),
+			AssembledShader::LightingLocal => (
+				self.lighting_local_program(modules)?,
+				ShaderGenerationSettings::fragment().name("deferred_material_lighting_local".to_string()),
 			),
 			AssembledShader::Coverage(pass) => {
 				let name = match pass {
@@ -1016,6 +1053,7 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 			]
 			.into_iter()
 			.chain(MATERIAL_DEBUG_VIEW_MEMBERS.iter().map(|member| Node::member(member, "bool")))
+			.chain(std::iter::once(Node::member("subsurface_active", "bool")))
 			.collect(),
 		),
 	];

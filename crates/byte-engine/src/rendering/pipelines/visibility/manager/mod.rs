@@ -494,6 +494,8 @@ struct LoadedMaterial {
 	texture_indices: Vec<u32>,
 	/// Whether the material's graph reads the opaque scene behind its surface.
 	reads_backdrop: bool,
+	/// Whether the material's graph sets `subsurface_radius`.
+	scatters: bool,
 }
 
 /// The `UberShader` struct is one phase's compiled uber material evaluation shader, which evaluates the materials whose

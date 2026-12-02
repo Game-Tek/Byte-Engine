@@ -108,15 +108,20 @@ gbuffer_position_derivative: fn (
 }
 "#;
 
-/// Starts a deferred fragment shader: its pixel and the arm key of the material covering it. Pixels with no surface
-/// discard immediately; for transparent shaders, the arm membership match discards opaque pixels afterward.
+/// Starts a deferred fragment shader: its pixel and the arm key of the material covering it.
+///
+/// For opaque surface shaders, hardware Early-Z (`depth_compare = not_equal` against `0.0`) already rejects all sky
+/// pixels before the fragment runs, so no `discard` is emitted. Transparent shaders have no depth test against the
+/// background and discard pixels without an instance.
 pub(crate) const MATERIAL_EVALUATION_FRAGMENT_SOURCE: &str = r#"
 material_evaluation_fragment: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
 	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
-	if (instance_index == 4294967295) {
-		discard;
+	if (transparent) {
+		if (instance_index == 4294967295) {
+			discard;
+		}
 	}
 	let mesh: Mesh = scene.meshes[instance_index];
 	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
@@ -163,25 +168,16 @@ material_evaluation_gbuffer: fn () -> void {
 }
 "#;
 
-/// Starts the lighting shader's fragment: it reads the G-buffer at its pixel into the values the lighting suffix
-/// reads, under the names a monolithic shader gives them. A background pixel writes what the uber shader of the opaque
-/// phase writes there and returns.
+/// Starts the primary deferred lighting shader's fragment: reads the G-buffer at its pixel into the values the
+/// lighting suffix reads, under the names a monolithic shader gives them.
 ///
-/// The position comes back from the depth through the view's inverse projection. Its change to the next pixel in x
-/// and in y, which local shadows filter over, is where those pixels' rays cross the triangle's plane, see
-/// [`GBUFFER_POSITION_DERIVATIVE_SOURCE`], so it matches the change a monolithic shader interpolates across the
-/// triangle.
+/// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) rejects all sky pixels before the fragment runs, so no
+/// `discard` is emitted. Local lights and their shadow derivatives live in [`MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE`].
 pub(crate) const MATERIAL_LIGHTING_PREFIX_SOURCE: &str = r#"
 material_lighting_prefix: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
-	if (depth == 0.0) {
-		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
-		write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
-		discard;
-	}
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
 
 	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
@@ -209,22 +205,6 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	let V_material: vec3f16 = vec3f16(V);
 
-	// Only local lights' shadow filters read the derivatives, so a frame without local lights skips their four
-	// projections and six divisions. The branch is uniform across the draw. On the Sponza hall view at 4K, which has no
-	// local lights, building them anyway cost 0.27 ms of the lighting draw (2026-11-29).
-	let position_derivative_x: vec3f = vec3f(0.0, 0.0, 0.0);
-	let position_derivative_y: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (material_evaluation.lighting_data.light_count > material_evaluation.lighting_data.directional_light_count) {
-		position_derivative_x = gbuffer_position_derivative(
-			inverse_view_projection, vec2f(nc.x + 2.0 / f32(image_extent.x), nc.y), depth, world_space_vertex_position,
-			geometric_normal
-		);
-		position_derivative_y = gbuffer_position_derivative(
-			inverse_view_projection, vec2f(nc.x, nc.y + 2.0 / f32(image_extent.y)), depth, world_space_vertex_position,
-			geometric_normal
-		);
-	}
-
 	let surface_scattering: vec4f = load(gbuffer.surface_scattering);
 	let scattering_code: u32 = u32(round(surface_scattering.w * 255.0));
 	let translucency: vec3f16 = vec3f16(vec3f(surface_scattering.x, surface_scattering.y, surface_scattering.z));
@@ -251,5 +231,85 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	}
 	// Only blended surfaces filter their own sun shadows.
 	let first_sun_visibility: f16 = 1.0;
+}
+"#;
+
+/// Starts the additive deferred local-lights shader: unpacks the G-buffer fields needed by clustered point and cone
+/// lights, rebuilds world position and screen-space position derivatives for local shadow filters, and seeds the BRDF
+/// constants and accumulators before [`super::material::MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE`].
+pub(crate) const MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE: &str = r#"
+material_lighting_local_prefix: fn (input: StageInput) -> void {
+	let pixel_coordinates: vec2u = input.pixel;
+	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
+	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
+
+	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
+	let albedo_rgb: vec3f16 = vec3f16(vec3f(surface_albedo.x, surface_albedo.y, surface_albedo.z));
+	let metalness: f16 = f16(surface_albedo.w);
+	let packed_normal: u32 = load(gbuffer.surface_normal).x;
+	let normal: vec3f16 = vec3f16(gbuffer_unpack_normal(packed_normal));
+	let roughness: f16 = f16(gbuffer_unpack_share(packed_normal));
+	let packed_geometry: u32 = load(gbuffer.surface_geometry).x;
+	let geometric_normal: vec3f = gbuffer_unpack_normal(packed_geometry);
+
+	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
+	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
+	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);
+	let world_space_vertex_position: vec3f = vec3f(homogeneous_position.x, homogeneous_position.y, homogeneous_position.z)
+		/ homogeneous_position.w;
+	let perspective_w: f32 = 1.0 / homogeneous_position.w;
+	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
+	let V: vec3f = normalize(camera_position - world_space_vertex_position);
+	let V_material: vec3f16 = vec3f16(V);
+
+	let position_derivative_x: vec3f = gbuffer_position_derivative(
+		inverse_view_projection, vec2f(nc.x + 2.0 / f32(image_extent.x), nc.y), depth, world_space_vertex_position,
+		geometric_normal
+	);
+	let position_derivative_y: vec3f = gbuffer_position_derivative(
+		inverse_view_projection, vec2f(nc.x, nc.y + 2.0 / f32(image_extent.y)), depth, world_space_vertex_position,
+		geometric_normal
+	);
+
+	let surface_scattering: vec4f = load(gbuffer.surface_scattering);
+	let scattering_code: u32 = u32(round(surface_scattering.w * 255.0));
+	let translucency: vec3f16 = vec3f16(vec3f(surface_scattering.x, surface_scattering.y, surface_scattering.z));
+	let subsurface_scatters: bool = scattering_code >= 128;
+	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
+	if (subsurface_scatters) {
+		diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+	}
+
+	let one_minus_metalness: f16 = f16(1.0) - metalness;
+	let F0: vec3f16 = vec3f16(0.04, 0.04, 0.04) * one_minus_metalness + albedo_rgb * metalness;
+	let NdotV: f16 = max(dot(normal, V_material), f16(0.0));
+	let light_lobe_alpha: f32 = max(f32(roughness) * f32(roughness), 0.002025);
+	let adjusted_roughness: f16 = roughness + 1.0;
+	let geometry_k: f16 = adjusted_roughness * adjusted_roughness / 8.0;
+	let geometry_view: f16 = NdotV / (NdotV * (1.0 - geometry_k) + geometry_k);
+	let view_brdf: vec2f16 = environment_brdf(NdotV, roughness);
+	let view_diffuse_transmission: f16 = clamp(f16(1.0) - (f16(0.04) * view_brdf.x + view_brdf.y), f16(0.0), f16(1.0));
+	let direct_diffuse_normalization: f16 = f16(1.0) / (f16(3.14159265359) * (f16(1.0) - average_specular_albedo(roughness)));
+	let direct_diffuse_albedo: vec3f16 = one_minus_metalness * view_diffuse_transmission * diffuse_albedo_rgb * direct_diffuse_normalization;
+	let direct_translucency: vec3f16 = one_minus_metalness * view_diffuse_transmission * translucency * direct_diffuse_normalization;
+	let passes_light: bool = max(max(translucency.x, translucency.y), translucency.z) > 0.0;
+
+	let diffuse: vec3f = vec3f(0.0, 0.0, 0.0);
+	let specular: vec3f = vec3f(0.0, 0.0, 0.0);
+	let total_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
+}
+"#;
+
+/// Finishes the additive deferred local-lights shader: adds local diffuse light into `subsurface_diffuse` and
+/// `diffuse_radiance_map` where needed, and outputs pre-exposed local radiance to `lit_output` for hardware additive
+/// blending into `Lit`.
+pub(crate) const MATERIAL_LIGHTING_LOCAL_OUTPUT_SOURCE: &str = r#"
+material_lighting_local_output: fn () -> void {
+	let exposure: f32 = material_evaluation.lighting_data.exposure;
+	if (subsurface_scatters) {
+		diffuse = diffuse * vec3f(diffuse_albedo_rgb);
+	}
+	let lit: vec3f = (diffuse + specular) * exposure;
+	lit_output = vec4f(lit.x, lit.y, lit.z, 0.0);
 }
 "#;

@@ -50,7 +50,7 @@ ssgi_surface_weight: fn (
 	// A 1% plane-distance sigma (10,000) with a stored normal, or a 2% relative-depth sigma (1,250) without one.
 	// Both cases share one exponential instead of each taking its own.
 	let exponent: f32 = if (has_normal) { plane_distance * plane_distance * 10000.0 } else { relative_delta * relative_delta * 1250.0 };
-	return (if (has_normal) { f32(normal_agreement) } else { 1.0 }) * exp(-exponent);
+	return (if (has_normal) { f32(normal_agreement) } else { 1.0 }) * exp2(-exponent * 1.44269504);
 }
 "#;
 
@@ -193,7 +193,7 @@ sample_screen_space_indirect_diffuse: fn (
 		let slope: f32 = first_slope + slope_step.x * f32(tap % 2) + slope_step.y * f32(tap / 2);
 		let plane_distance: f32 = z * slope - plane_offset;
 		plane_distances[tap] = plane_distance;
-		on_plane = on_plane && z > 0.0 && abs(plane_distance) < 0.005;
+		on_plane = on_plane && z > 0.0 && abs(plane_distance) < 0.01;
 	}
 	if (on_plane) {
 		// The history is bound with a linear sampler; texel centers sit at half-texel offsets.

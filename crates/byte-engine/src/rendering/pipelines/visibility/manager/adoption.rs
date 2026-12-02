@@ -104,8 +104,12 @@ impl VisibilityPipelineManager {
 					self.displacement_arms.abandon();
 					error!("The displacement shader is unavailable: {error}");
 				}
-				VisibilityLoaderEvent::LightingShaderReady { pipeline } => {
+				VisibilityLoaderEvent::LightingShaderReady {
+					pipeline,
+					local_pipeline,
+				} => {
 					self.scene.render_info.lighting_pipeline = Some(pipeline);
+					self.scene.render_info.local_lighting_pipeline = Some(local_pipeline);
 				}
 				VisibilityLoaderEvent::LightingShaderUnavailable { error } => {
 					error!("The deferred lighting shader is unavailable, so no frame draws: {error}");
@@ -308,6 +312,7 @@ impl VisibilityPipelineManager {
 			parameters,
 			hit_group,
 			reads_backdrop,
+			scatters,
 			..
 		} = material;
 		for shading in [&mut self.surfel_shading, &mut self.probe_shading].into_iter().flatten() {
@@ -353,6 +358,7 @@ impl VisibilityPipelineManager {
 			displacement,
 			texture_indices,
 			reads_backdrop,
+			scatters,
 		});
 		self.materials_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 	}
@@ -516,12 +522,14 @@ impl VisibilityPipelineManager {
 		if self.settings.features().material_evaluation.assembles_materials() {
 			// Each phase's uber shader evaluates every ready material, so it reads the backdrop when any of them does.
 			let mut reads_backdrop = false;
+			let mut scatters = false;
 			for material in self.loaded_materials.iter().flatten() {
 				if let MaterialEvaluator::Arm(key) = material.evaluation
 					&& self.availability.is_key_ready(&Availability::Material(material.index))
 				{
 					self.material_evaluations[material.index as usize] = key;
 					reads_backdrop |= material.reads_backdrop;
+					scatters |= material.scatters;
 				}
 			}
 			let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
@@ -548,6 +556,7 @@ impl VisibilityPipelineManager {
 					index: variant.evaluation_index(),
 					pipeline: shader.pipeline,
 					reads_backdrop,
+					scatters,
 				});
 			}
 			return;
@@ -585,6 +594,7 @@ impl VisibilityPipelineManager {
 				pipeline,
 				// Materials that share a pipeline share their program, so the first one speaks for the slot.
 				reads_backdrop: first.reads_backdrop,
+				scatters: first.scatters,
 			});
 		}
 	}

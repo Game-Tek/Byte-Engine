@@ -557,14 +557,19 @@ pub(crate) struct MaterialEvaluationPushConstant {
 
 impl MaterialEvaluationPushConstant {
 	/// Describes one evaluation dispatch: its slot, which of ambient occlusion, SSGI, and indirect diffuse it reads, the
-	/// sink's camera view, and the debug views it shows from the pool slot `debug_view_first_slot` on.
+	/// sink's camera view, the debug views it shows from the pool slot `debug_view_first_slot` on, and whether any
+	/// subsurface scattering material is active in this frame.
 	pub(crate) fn new(
 		evaluation_index: u32,
 		[ambient_occlusion, ssgi, indirect_diffuse]: [u32; 3],
 		camera_view: u32,
 		debug_view_first_slot: u32,
 		debug_views: u8,
+		subsurface_active: bool,
 	) -> Self {
+		let flags = debug_views
+			| (u8::from(subsurface_active)
+				<< super::super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len());
 		Self {
 			evaluation_index,
 			ambient_occlusion,
@@ -572,7 +577,7 @@ impl MaterialEvaluationPushConstant {
 			indirect_diffuse,
 			camera_view,
 			debug_view_first_slot,
-			debug_views,
+			debug_views: flags,
 			_padding: [0; 3],
 		}
 	}

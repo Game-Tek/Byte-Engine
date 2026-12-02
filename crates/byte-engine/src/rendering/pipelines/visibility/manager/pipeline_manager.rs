@@ -236,6 +236,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			self.scene
 				.write_lighting(frame, shadow_for, exposure, self.environment.intensity(), &ies_scales)
 		});
+		self.scene.render_info.has_local_lights = self.scene.has_local_lights();
 		let shadow_work = ShadowWork {
 			suns: shadows.suns.clone(),
 			cascade_resolution: self.settings.directional_shadow_map_resolution,

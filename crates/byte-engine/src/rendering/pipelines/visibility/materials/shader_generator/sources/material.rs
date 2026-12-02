@@ -707,29 +707,32 @@ material_evaluation_surface_resolve: fn () -> void {
 			* burley_transmittance(subsurface_thickness, burley_distance(subsurface_radius, albedo_rgb));
 	}
 	// A subsurface pixel leaves what the subsurface pass needs to shape its spread and color the result. Every other
-	// opaque pixel marks itself as not scattering, so the pass needs no clear.
-	if (subsurface_scatters) {
-		let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
-		write(
-			material_evaluation.subsurface_shape,
-			pixel_coordinates,
-			vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
-		);
-		write(
-			material_evaluation.subsurface_albedo,
-			pixel_coordinates,
-			vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
-		);
-	} else {
-		if (!transparent) {
-			write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+	// opaque pixel marks itself as not scattering when a frame has subsurface materials; when none are active, the
+	// subsurface pass does not run and these 62 MB/frame storage writes are skipped.
+	if (push_constant.subsurface_active) {
+		if (subsurface_scatters) {
+			let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
+			write(
+				material_evaluation.subsurface_shape,
+				pixel_coordinates,
+				vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
+			);
+			write(
+				material_evaluation.subsurface_albedo,
+				pixel_coordinates,
+				vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
+			);
+		} else {
+			if (!transparent) {
+				write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+			}
 		}
 	}
 }
 "#;
 
-pub(crate) const MATERIAL_EVALUATION_SUFFIX_SOURCE: &str = r#"
-material_evaluation_suffix: fn () -> void {
+pub(crate) const MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE: &str = r#"
+material_evaluation_suffix_direct: fn () -> void {
 	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. Ambient
 	// occlusion and the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
 	// either may be off.
@@ -866,7 +869,6 @@ material_evaluation_suffix: fn () -> void {
 			* (material_evaluation.lighting_data.environment_intensity * environment_visibility * f32(occlusion));
 	}
 	let specular: vec3f = vec3f(0.0, 0.0, 0.0);
-	let light_count: u32 = material_evaluation.lighting_data.light_count;
 	// The light table lists its directional lights first. Every pixel visits all of them, so this loop is uniform
 	// across the dispatch and reads no cluster: a scene lit only by suns never runs the cluster lookup below.
 	let directional_light_count: u32 = material_evaluation.lighting_data.directional_light_count;
@@ -955,11 +957,21 @@ material_evaluation_suffix: fn () -> void {
 			total_irradiance = total_irradiance + irradiance;
 		}
 	}
+}
+"#;
 
+/// Evaluates the clustered local lights (point and cone) affecting this pixel, accumulating into `diffuse`, `specular`,
+/// and `total_irradiance`. Monolithic and transparent shaders inline this right after the sun loop; deferred mode moves
+/// it into a separate additive lighting draw (`material-lighting-local.uber`) so zero-local-light scenes never pay its
+/// register footprint.
+pub(crate) const MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE: &str = r#"
+material_evaluation_local_lights: fn () -> void {
+	let local_light_count: u32 = material_evaluation.lighting_data.light_count;
+	let local_directional_light_count: u32 = material_evaluation.lighting_data.directional_light_count;
 	// Local lights come after the suns. Visit only the ones the light-cluster pass bucketed into this pixel's cluster:
 	// 16 columns, 8 rows, and 24 depth slices that grow exponentially with view depth. Each cluster stores one bit per
 	// light-table entry, and never a sun's.
-	if (light_count > directional_light_count) {
+	if (local_light_count > local_directional_light_count) {
 		let cluster_column: u32 = u32(min((f32(pixel_coordinates.x) + 0.5) * 16.0 / f32(image_extent.x), 15.0));
 		let cluster_row: u32 = u32(min((f32(pixel_coordinates.y) + 0.5) * 8.0 / f32(image_extent.y), 7.0));
 		let cluster_slice: u32 = u32(clamp(
@@ -968,9 +980,9 @@ material_evaluation_suffix: fn () -> void {
 			23.0
 		));
 		let cluster_mask_base: u32 = ((cluster_slice * 8 + cluster_row) * 16 + cluster_column) * 32;
-		let cluster_mask_word_count: u32 = (light_count + 31) >> 5;
+		let cluster_mask_word_count: u32 = (local_light_count + 31) >> 5;
 
-		for (let mask_word: u32 = directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
+		for (let mask_word: u32 = local_directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
 			// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
 			for (
 				let light_bits: u32 = material_evaluation.light_cluster_masks.words[cluster_mask_base + mask_word];
@@ -1097,7 +1109,11 @@ material_evaluation_suffix: fn () -> void {
 			}
 		}
 	}
+}
+"#;
 
+pub(crate) const MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE: &str = r#"
+material_evaluation_suffix_final: fn () -> void {
 	// The half-precision view vector the lights above used. Keeping the f32 one live through the light loop for this
 	// alone made material evaluation 1.7 % slower (2026-10-05), and it already bends the mirror ray no more than the
 	// half-precision material normal does.

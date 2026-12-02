@@ -35,9 +35,10 @@ pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "mat
 
 /// The raster and compute pipelines and the vertex shader of `deferred` material evaluation's render pass, named as
 /// their assets' stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
-pub(crate) const DEFERRED_PIPELINES: [&str; 6] = [
+pub(crate) const DEFERRED_PIPELINES: [&str; 7] = [
 	"deferred-surface",
 	"deferred-lighting",
+	"deferred-lighting-local",
 	"deferred-transparent",
 	"deferred-vertex",
 	"transparent-ssr-trace",
@@ -312,12 +313,16 @@ pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[2];
 /// with the uber shaders, though it holds no material's arm.
 pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[7];
 
+/// The ID of the deferred local-lights shader, drawn additively after [`LIGHTING_SHADER`] only when a frame has local
+/// lights, keeping the local-light shadow filters out of the primary lighting shader's register footprint.
+pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[8];
+
 /// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`].
 const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1;
 
 /// Every assembled shader: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`], which every mode bakes, then the
-/// [`UBER_MATERIAL_SHADERS`], then the [`LIGHTING_SHADER`].
-const ASSEMBLED_SHADERS: [&str; 8] = [
+/// [`UBER_MATERIAL_SHADERS`], then [`LIGHTING_SHADER`] and [`LIGHTING_LOCAL_SHADER`].
+const ASSEMBLED_SHADERS: [&str; 9] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/displacement.uber",
@@ -326,6 +331,7 @@ const ASSEMBLED_SHADERS: [&str; 8] = [
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
 	"byte_engine/rendering/visibility/material-lighting.uber",
+	"byte_engine/rendering/visibility/material-lighting-local.uber",
 ];
 
 /// The `VisibilityFeatures` struct records which optional visibility features a project builds into its shaders.
@@ -1066,6 +1072,7 @@ mod tests {
 		for asset in [
 			"deferred-surface.pipeline",
 			"deferred-lighting.pipeline",
+			"deferred-lighting-local.pipeline",
 			"deferred-transparent.pipeline",
 			"deferred-vertex.besl",
 		] {
@@ -1083,7 +1090,12 @@ mod tests {
 		);
 		assert_eq!(
 			deferred.assembled_resources(),
-			[&every_mode[..], &UBER_MATERIAL_SHADERS[..], &[LIGHTING_SHADER]].concat()
+			[
+				&every_mode[..],
+				&UBER_MATERIAL_SHADERS[..],
+				&[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]
+			]
+			.concat()
 		);
 	}
 

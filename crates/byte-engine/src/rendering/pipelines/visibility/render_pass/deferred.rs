@@ -27,6 +27,9 @@ pub(crate) const GBUFFER_ATTACHMENTS: usize = 6;
 /// the fragment.
 pub(crate) const LIGHTING_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-lighting.pipeline";
 
+/// The additive raster pipeline the local-lights shader draws with, after [`LIGHTING_PIPELINE`] when local lights exist.
+pub(crate) const LIGHTING_LOCAL_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-lighting-local.pipeline";
+
 /// The raster pipeline the surface shaders draw with; the loader gives each one its surface shader as the fragment.
 pub(crate) const SURFACE_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-surface.pipeline";
 
@@ -175,6 +178,7 @@ impl DeferredHandles {
 		extent: utils::Extent,
 		surfaces: impl IntoIterator<Item = ghi::PipelineHandle>,
 		lighting_pipeline: ghi::PipelineHandle,
+		local_lighting_pipeline: Option<ghi::PipelineHandle>,
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
 		push_constant: super::super::layout::shader_data::MaterialEvaluationPushConstant,
 	) {
@@ -215,11 +219,18 @@ impl DeferredHandles {
 			bound.draw(3, 1, 0, 0);
 		}
 		render_pass.read_attachments(&[0, 1, 2, 3, 4, 5]);
-		let bound = render_pass.bind_raster_pipeline(lighting_pipeline);
 		let [scene, visibility, evaluation, shadows] = descriptor_sets;
-		bound.bind_descriptor_sets(&[scene, visibility, evaluation, shadows, self.gbuffer_descriptor_set]);
+		let lighting_sets = [scene, visibility, evaluation, shadows, self.gbuffer_descriptor_set];
+		let bound = render_pass.bind_raster_pipeline(lighting_pipeline);
+		bound.bind_descriptor_sets(&lighting_sets);
 		bound.write_push_constant(0, push_constant);
 		bound.draw(3, 1, 0, 0);
+		if let Some(local_pipeline) = local_lighting_pipeline {
+			let bound = render_pass.bind_raster_pipeline(local_pipeline);
+			bound.bind_descriptor_sets(&lighting_sets);
+			bound.write_push_constant(0, push_constant);
+			bound.draw(3, 1, 0, 0);
+		}
 		render_pass.end_render_pass();
 	}
 

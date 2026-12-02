@@ -202,7 +202,8 @@ use lighting::sun_visibility::SunVisibilityPass;
 use self::backdrop::BackdropPass;
 pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
 pub(crate) use self::deferred::{
-	GBUFFER_ATTACHMENTS, LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
+	GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
+	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
 	TRANSPARENT_PIPELINE as DEFERRED_TRANSPARENT_PIPELINE, create_gbuffer_targets,
 };
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
@@ -1022,9 +1023,17 @@ impl VisibilityRenderPass {
 			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
-		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipeline.
+		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipelines.
 		let lighting_pipeline = match &self.material_evaluation.deferred {
-			Some(_) => Some(render_info.lighting_pipeline?),
+			Some(_) => {
+				let primary = render_info.lighting_pipeline?;
+				let local = if render_info.has_local_lights {
+					Some(render_info.local_lighting_pipeline?)
+				} else {
+					None
+				};
+				Some((primary, local))
+			}
 			None => None,
 		};
 		let material_prepasses = match &self.material_prepasses {
@@ -1081,9 +1090,15 @@ impl VisibilityRenderPass {
 		);
 		let ambient_occlusion =
 			ambient_occlusion_pipelines.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
+		let subsurface_active = self.subsurface.is_some()
+			&& render_info
+				.opaque_evaluations
+				.iter()
+				.any(|evaluation| evaluation.scatters && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index));
 		let subsurface = self
 			.subsurface
 			.as_ref()
+			.filter(|_| subsurface_active)
 			.zip(subsurface_pipelines)
 			.map(|(subsurface, pipelines)| subsurface.prepare(frame, sink, pipelines));
 		let velocity = velocity_pipelines.and_then(|pipelines| self.velocity.prepare(frame, sink, history, pipelines));
@@ -1148,6 +1163,7 @@ impl VisibilityRenderPass {
 				// Lightmaps need no pass: material evaluation reads them itself.
 				(None, None, None) => indirect_diffuse.filter(|source| *source == IndirectDiffuseSource::Baked),
 			},
+			subsurface_active,
 		};
 		let pixel_lists = self
 			.material_prepasses

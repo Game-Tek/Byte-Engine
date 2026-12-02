@@ -30,6 +30,11 @@ pub(super) fn deferred_material_evaluation_produces_valid_besl() {
 		.lighting_program(&modules)
 		.expect("the lighting program should generate");
 	besl::lex(&builtins, lighting).unwrap_or_else(|error| panic!("the lighting program should link: {error:?}"));
+	let lighting_local = material_generator_with(deferred_features())
+		.lighting_local_program(&modules)
+		.expect("the local lighting program should generate");
+	besl::lex(&builtins, lighting_local)
+		.unwrap_or_else(|error| panic!("the local lighting program should link: {error:?}"));
 }
 
 /// Verifies deferred opaque materials (both translucent and non-translucent) share the single opaque surface shader
@@ -242,4 +247,8 @@ pub(super) fn deferred_programs_never_touch_lit_map_storage_image() {
 		.lighting_program(&modules)
 		.expect("the lighting program should generate");
 	assert_no_lit_map("deferred lighting", lighting);
+	let lighting_local = material_generator_with(deferred_features())
+		.lighting_local_program(&modules)
+		.expect("the local lighting program should generate");
+	assert_no_lit_map("deferred lighting local", lighting_local);
 }

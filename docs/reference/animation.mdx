@@ -60,6 +60,44 @@ without a curve contributes its rest value.
 The translation divided by the duration is the clip's average speed. For a
 looping clip, the displacement is the travel of one full loop.
 
+### Foot contacts
+
+The foot-contact [post-process](/docs/reference/assets#post-processes) adds
+an event to a clip at each frame where a foot lands. An application installs
+it in its baking configuration with a list of feet, each a bone name and the
+event name its landings get, such as `LeftFoot` and `foot.left`. The landings
+then play as [events](#events), and routes can [sync](#routes) on them, like
+authored events.
+
+The post-process samples the clip at each frame, `i / frame_rate` seconds for
+`i` from 0 while the time is at most the duration, or at 30 frames per second
+when the clip has no frame rate. At each frame it takes every foot bone's
+object-space position, [sampled](#sampling) as for the root displacement.
+
+| Rule | Behavior |
+| --- | --- |
+| Ground | The foot's lowest height over the clip, along +Y. |
+| Speed | The distance the foot moves between the frames on either side, divided by their time apart. The first and last frames use the one neighbour they have. |
+| Contact | A foot out of contact comes into contact at a frame where it's at most the height threshold above its ground and moves at most the speed threshold. A foot in contact stays in contact while it's within both thresholds multiplied by the release factor. A foot in contact at the first frame stays in contact under the same rule. |
+| Landing | A frame where a foot comes into contact, when the contact lasts at least the minimum number of frames. A clip that starts with a foot in contact has no landing of that foot at its first frame. |
+| Event | One event per landing, named as the foot's event, at the landing frame's time. Baked events join the clip's authored events, sorted by time; events at the same time keep authored events first. |
+| Missing bone | A foot whose bone the clip's skeleton doesn't have gets no events. |
+
+| Setting | Default |
+| --- | --- |
+| Height threshold | 0.03 object-space units |
+| Speed threshold | 0.9 object-space units per second |
+| Release factor | 1.5; at least 1 |
+| Minimum contact frames | 1 |
+
+The release factor keeps a planted foot that slides or lifts a little, as in a
+stop, from landing twice. The defaults reproduce hand-measured landings of
+motion-captured clips in metres at 30 frames per second to within two frames.
+
+Positions are in object space, where the foot of a clip with root motion stays
+still while it's planted. A clip played in place has no root travel, so its
+planted feet slide in object space and land late or not at all.
+
 ## Sampling
 
 Sampling a clip at a time in seconds produces a local pose for every node of
@@ -343,13 +381,46 @@ source and target, in the order the graph is built, is named `Walk -> Stop 2`;
 each later one takes the next number.
 
 A wait point is a frame on the source clip, frames on one or more clips of a
-blend, or a time. When a route names frames on several clips of a blend, it
-waits for the frames of the named clip that weighs the most; between clips of
-equal weight, the first named wins. Frames count at the clip's authored frame
-rate; a clip without a frame rate never reaches a frame point. A route can also
-enter the target at a frame instead of its start. When it names frames on
-several clips of a blend, the named clip that weighs the most where the target
-starts picks the frame, by the same rule.
+blend, a time, or an event. When a route names frames on several clips of a
+blend, it waits for the frames of the named clip that weighs the most; between
+clips of equal weight, the first named wins. Frames count at the clip's
+authored frame rate; a clip without a frame rate never reaches a frame point.
+An event point names every occurrence of an [event](#events) in each of the
+source's clips: the route waits for the next occurrence in the clip that weighs
+the most among those that have the event, by the same rule. A clip without the
+event never reaches the point.
+
+A route can also enter the target at a frame instead of its start. When it
+names frames on several clips of a blend, the named clip that weighs the most
+where the target starts picks the frame, by the same rule.
+
+<a id="sync"></a>
+A route can instead enter the target in sync with the source, so the two line
+up at their events, like the same foot landing. Events are the sync points: any
+event name can be one. The source's position is taken from its clip that
+weighs the most, the one that [fires](#events) its events, when the route
+starts:
+
+| Position | When |
+| --- | --- |
+| Between `p` and `n`, a fraction `f` of the way | The source's last event at or before its phase is `p` and its next one after is `n`. On a looping clip, the events wrap around its end. |
+| `s` seconds after `p` | A clip played once is past its last event `p`. |
+| `s` seconds before `n` | A clip played once hasn't reached its first event `n`. |
+
+The target starts in the clip that weighs the most among those that can place
+the position, by the same rule as frames:
+
+| Rule | Behavior |
+| --- | --- |
+| Pair | A looping target, between `p` and `n`: the target's first event `p` whose next event is `n`, wrapping around its end. It starts a fraction `f` of the way from that `p` to that `n`. |
+| Lead-in | A target played once, between `p` and `n` or before `n`: it starts `s` seconds before its first `n`, where `s` is how long the source takes to reach its `n`, or at its start when that time is before it. So a one-shot keeps as much of its beginning as it can. |
+| One event | After `p`, or without the pair or the `n` the rules above need: the target starts `s` seconds after its first `p`, where `s` is how long the source played since its `p`. Failing that, a looping target starts `s` seconds before its first `n`, wrapping around its end. |
+| Fallback | When no clip can place the position, the target starts at the route's entry frame, or at its start. |
+
+On a route that plays a one-shot, entering in sync applies where the target
+starts once the one-shot hands over, like entering at a frame. The one-shot
+itself can start in sync with the route's source, like a stop that picks up on
+the foot the walk just landed on.
 
 <a id="route-order"></a>
 Routes resolve in this order. A persistent state ignores a request for itself,
@@ -365,14 +436,15 @@ redirected along anytime routes, of its destination state or that state's
 space, and any-state routes, and never toward a one-shot.
 
 A route can be a fitted alternative: one of several routes from a state to the
-same destination, each fitting the source clips it names wait frames in. When
+same destination, each fitting the source clips it names wait points in. A
+route fits a clip by an event point only when the clip has the event. When
 the first route from the state to the requested destination is a fitted
 alternative, the alternatives compete:
 
 | Rule | Behavior |
 | --- | --- |
 | Eligibility | An alternative is eligible when it fits every source clip that contributes more than 0.001 weight and that any alternative fits. Clips that no alternative fits don't restrict the choice. |
-| Choice | The eligible alternative whose next wait frame comes first wins. Equal times keep the order the graph is built in. |
+| Choice | The eligible alternative whose next wait point comes first wins. Equal times keep the order the graph is built in. |
 | Blending in | While the source blends in, fitted alternatives wait for it to settle instead of falling back to a route from its space. |
 | One-shots | While a one-shot plays, a request resolved from its completion state's alternatives takes the first one without waiting, since their frames name moments of a state that isn't playing. |
 
@@ -472,6 +544,7 @@ nothing.
 | Wraps | A looping motion that wraps fires each event once per crossing, so an advance across several cycles fires each event once for each cycle it crosses, in playback order. |
 | End | A clip played once fires the events at its end when it reaches its end, and nothing after. |
 | Blends | Only the clip that weighs the most fires; between clips of equal weight, the first in the state's order wins. This is the rule [wait points](#routes) follow. |
+| Sync | Events also place a route's [sync](#sync) entry, whether or not anything listens for them. |
 | Transitions | Of the two motions a transition advances, only the one that weighs more fires: the source until half the transition's duration has elapsed, the destination from then on. |
 | Hand-over | The motion that hands over fires up to the hand-over, and the next state fires for the rest of the step, so one step can post events of both. |
 | Matched states | The playing clip fires as it plays. Switching to a frame a search found fires nothing, neither the events skipped nor those at the found frame. |
@@ -614,7 +687,7 @@ A wait:
 | --- | --- | --- |
 | `clip` | String | The named clip whose wait points the route follows: the one that weighs the most, as [Routes](#routes) specifies. |
 | `weight` | Number | That clip's weight in the playing state, which is 0 for a clip that doesn't play. |
-| `point` | Point or null | The wait point of that clip the playing state reaches next; null when it reaches none, like a one-shot past all of them. A point is `{"frame": n}` or `{"seconds": s}`, as authored. |
+| `point` | Point or null | The wait point of that clip the playing state reaches next; null when it reaches none, like a one-shot past all of them. A point is `{"frame": n}`, `{"seconds": s}`, or `{"event": name}`, as authored. |
 | `starts_in` | Number or null | How long the playing state plays before it reaches `point`; null with it. |
 
 A match:

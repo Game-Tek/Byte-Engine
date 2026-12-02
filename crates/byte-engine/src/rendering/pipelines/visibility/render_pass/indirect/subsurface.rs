@@ -9,11 +9,11 @@ use ghi::context::ContextCreate as _;
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
+use super::super::Pipelines;
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
-use super::super::{ComputeStage, Pipelines};
-use crate::rendering::shaders::lookup_textures::blue_noise_slice;
-use crate::rendering::pipelines::visibility::materials::features::SUBSURFACE_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::SUBSURFACE_PIPELINES;
+use crate::rendering::shaders::lookup_textures::blue_noise_slice;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The `SubsurfaceTargets` struct holds the full-size images opaque material evaluation leaves for the subsurface pass.
@@ -59,10 +59,56 @@ struct SubsurfaceShaderParameters {
 	rotates: u32,
 }
 
+/// The `SubsurfaceStage` struct holds one frame's prepared fullscreen additive raster pass for [`SubsurfacePass`].
+pub(in super::super) struct SubsurfaceStage {
+	pipeline: ghi::PipelineHandle,
+	descriptor_set: ghi::DescriptorSetHandle,
+	lit: ghi::BaseImageHandle,
+	depth: ghi::BaseImageHandle,
+	extent: Extent,
+}
+
+impl SubsurfaceStage {
+	/// Records the fullscreen additive subsurface pass over `lit`, using `depth` read-only for Early-Z sky rejection.
+	pub(in super::super) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
+		use ghi::submission::command_buffer::{
+			BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+			CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
+		};
+
+		let attachments = [
+			ghi::AttachmentInformation::new(
+				self.lit,
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Load,
+				ghi::StoreOp::Store,
+			)
+			.format(crate::rendering::SCENE_COLOR_FORMAT),
+			ghi::AttachmentInformation::new(
+				self.depth,
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Load,
+				ghi::StoreOp::Discard,
+			)
+			.format(ghi::Formats::Depth32)
+			.read_only(),
+		];
+		c.start_region(|label| label.write_str("Subsurface"));
+		let render_pass = c.start_render_pass(self.extent, &attachments);
+		let bound = render_pass.bind_raster_pipeline(self.pipeline);
+		bound.bind_descriptor_sets(&[self.descriptor_set]);
+		bound.draw(3, 1, 0, 0);
+		render_pass.end_render_pass();
+		c.end_region();
+	}
+}
+
 /// The `SubsurfacePass` struct spreads the diffuse light of a sink's subsurface pixels after opaque material
 /// evaluation.
 pub(in super::super) struct SubsurfacePass {
 	descriptor_set: ghi::DescriptorSetHandle,
+	lit: ghi::BaseImageHandle,
+	depth: ghi::BaseImageHandle,
 	/// The full-resolution camera constants the pass rebuilds view-space distances with.
 	view_data: ghi::BufferHandle<ScreenViewData>,
 	parameters: ghi::BufferHandle<SubsurfaceShaderParameters>,
@@ -78,8 +124,8 @@ impl SubsurfacePass {
 		self.pipelines.resolve(pipeline_manager)
 	}
 
-	/// Binds this frame's `depth`, the `targets` material evaluation writes, the `lit` image the pass adds to, and the
-	/// engine's `blue_noise`, which turns each pixel's disk while the sink is jittered.
+	/// Binds this frame's `depth`, the `targets` material evaluation writes, and the engine's `blue_noise`, which turns
+	/// each pixel's disk while the sink is jittered. The pass adds scattered light into `lit` as a color attachment.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
@@ -97,7 +143,6 @@ impl SubsurfacePass {
 				set.texture("diffuse_light", targets.diffuse),
 				set.texture("profile_scale", targets.shape),
 				set.texture("albedo_root", targets.albedo),
-				set.image("lit_map", lit),
 				set.buffer("parameters", parameters),
 				set.texture("blue_noise", blue_noise),
 			]
@@ -105,20 +150,22 @@ impl SubsurfacePass {
 
 		Self {
 			descriptor_set,
+			lit: lit.into(),
+			depth,
 			view_data,
 			parameters,
 			pipelines: Pipelines::request(pipeline_manager, SUBSURFACE_PIPELINES),
 		}
 	}
 
-	/// Uploads this frame's full-resolution camera constants and returns the dispatch, which records after opaque
+	/// Uploads this frame's full-resolution camera constants and returns the raster stage, which records after opaque
 	/// material evaluation.
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
 		[pipeline]: [ghi::PipelineHandle; 1],
-	) -> ComputeStage<1> {
+	) -> SubsurfaceStage {
 		let extent = sink.extent();
 		*frame.map(self.view_data) = screen_view_data(sink, extent);
 		*frame.map(self.parameters) = SubsurfaceShaderParameters {
@@ -126,12 +173,12 @@ impl SubsurfacePass {
 			rotates: sink.is_jittered() as u32,
 		};
 
-		ComputeStage {
-			label: "Subsurface",
+		SubsurfaceStage {
 			pipeline,
-			descriptor_sets: [self.descriptor_set],
+			descriptor_set: self.descriptor_set,
+			lit: self.lit,
+			depth: self.depth,
 			extent,
-			workgroup: Extent::new(8, 8, 1),
 		}
 	}
 }

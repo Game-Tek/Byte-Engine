@@ -212,10 +212,12 @@ pub(crate) fn validate_workgroup_storage_stage(
 	stage: &Stages,
 	order: &[besl::NodeId],
 ) -> Result<(), ()> {
-	if matches!(stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Tile { .. })
-		|| !order
-			.iter()
-			.any(|node| matches!(program[node].node(), besl::Nodes::Workgroup { .. }))
+	if matches!(
+		stage,
+		Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. } | Stages::Tile { .. }
+	) || !order
+		.iter()
+		.any(|node| matches!(program[node].node(), besl::Nodes::Workgroup { .. }))
 	{
 		Ok(())
 	} else {

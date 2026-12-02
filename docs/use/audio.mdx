@@ -74,6 +74,25 @@ camera, so sounds pan across the speakers and fade with distance as the view mov
 let camera: Handle = app.world().create(Camera::new()).with(Microphone::binaural()).handle();
 ```
 
+By default a sound pans by its own direction, so a sound near the edge of the view plays mostly from that side.
+Give the microphone a front angle that covers the view to keep everything on screen centered and pan only what's off
+screen to the sides:
+
+```rust
+// The horizontal angle the camera sees, from its vertical field of view and the window's aspect ratio.
+let half_vertical = camera.vertical_fov().to_radians().value() / 2.0;
+let horizontal = Radians::new(2.0 * (half_vertical.tan() * aspect_ratio).atan()).to_degrees();
+let microphone = Microphone::binaural().with_front(horizontal);
+```
+
+<Callout type="info" title="Cover the view">
+Set the front angle to the camera's horizontal field of view. Players expect what they see to sound in front of them, and what they don't see to
+sound from the sides, so a front that matches the view sounds most natural.
+</Callout>
+
+The front changes only where a sound pans, never how loud it is: distance is still measured from the microphone.
+See [the front](/docs/reference/audio#spatialization) for the exact rule.
+
 Then publish the sound with a transform, in the same tick:
 
 ```rust

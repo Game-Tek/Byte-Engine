@@ -11,13 +11,14 @@
 use facet::{Facet, ScalarType};
 use serde_json::Value;
 
-use super::DefaultInspector;
+use super::{DefaultInspector, InspectedAction};
 use super::shape::describe_json_shape;
 use crate::core::{
 	messaging::channel::{Channel, DefaultChannel},
 	handle::Handle,
 	messaging::targeted_message::TargetedMessage,
 };
+use crate::input::{self, ActionEvent, Types};
 
 type SerializableMessagePoster = Box<dyn Fn(Handle, &str) -> Result<(), String> + Send + Sync + 'static>;
 
@@ -72,6 +73,53 @@ impl DefaultInspector {
 		M: TargetedMessage + Clone + Send + Sync + 'static,
 		M::Payload: Facet<'static>,
 	{
+		self.register_checked_message(message_type, channel, |_, _| Ok(()));
+	}
+
+	/// Registers `TriggerAction`, which posts a value to an input action as if a device had produced it, on `channel`,
+	/// the channel the application reads [`ActionEvent`]s from.
+	///
+	/// A post must target an action created after the inspector, which [`Self::entities`] lists with its `action`
+	/// property, and carry a value of the type the action takes. Any other post fails, so application code never
+	/// reads a value of a type it didn't declare.
+	#[expect(
+		clippy::disallowed_types,
+		reason = "The message bus keeps the check as a `'static` closure, and it reads the property tables the inspector keeps writing, so it shares the inspector's `Arc` of them"
+	)]
+	pub fn register_actions(&self, channel: DefaultChannel<ActionEvent>) {
+		let properties = std::sync::Arc::clone(&self.properties);
+		self.register_checked_message(TRIGGER_ACTION_MESSAGE_TYPE, channel, move |target, value: &input::Value| {
+			let action = properties.get::<InspectedAction>("action", target).ok_or_else(|| {
+				format!(
+					"Inspector action trigger was rejected. The most likely cause is that handle {} isn't an input action created after the inspector started. Find the action's handle with `GET /entities?name=<action name>`.",
+					target.id()
+				)
+			})?;
+			let posted = Types::from(*value);
+			if posted != action.r#type {
+				return Err(format!(
+					"Inspector action trigger was rejected. The most likely cause is that action {} takes {} values, not {}. Post a payload whose `type` is `{}`.",
+					target.id(),
+					action.r#type.tag(),
+					posted.tag(),
+					action.r#type.tag()
+				));
+			}
+			Ok(())
+		});
+	}
+
+	/// Registers `message_type` like [`Self::register_message`], refusing a post when `check` rejects its target and
+	/// payload.
+	fn register_checked_message<M>(
+		&self,
+		message_type: &'static str,
+		channel: DefaultChannel<M>,
+		check: impl Fn(Handle, &M::Payload) -> Result<(), String> + Send + Sync + 'static,
+	) where
+		M: TargetedMessage + Clone + Send + Sync + 'static,
+		M::Payload: Facet<'static>,
+	{
 		let mut messages = self.serializable_messages.write();
 		assert!(
 			!message_type.is_empty() && !messages.contains_key(message_type),
@@ -93,6 +141,7 @@ impl DefaultInspector {
 							"Inspector message payload is invalid. The most likely cause is that '{message_type}' payload does not match its reflected shape: {error}"
 						)
 					})?;
+					check(target, &payload)?;
 					channel.send(M::from_handle_and_payload(target, payload));
 					// Terminal posts retire the handle from diagnostics, as the inspector's deletion watcher does.
 					if M::ENDS_TARGET_LIFECYCLE {
@@ -153,7 +202,9 @@ mod tests {
 			messaging::message_bus::MessageBus,
 			messaging::message_observer::MessageObserver,
 		},
-		input::{ActionEvent, SeatHandle, Value as InputValue},
+		core::Creator as _,
+		gameplay::Name,
+		input::{Action, ActionEvent, SeatHandle, Types, Value as InputValue},
 		inspector::DefaultInspector,
 		core::metrics::Metrics,
 		simulation::space::{Transform, TransformationUpdate},
@@ -347,33 +398,75 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn reflected_action_values_publish_canonical_action_events() {
+	/// Creates an inspector with `TriggerAction` registered, a `Float` action named `Throttle` created after it, and a
+	/// listener on the channel actions publish on.
+	fn action_inspector() -> (DefaultInspector, Handle, DefaultListener<ActionEvent>) {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
-		let inspector_messages = message_bus.new_scope("action-inspector-test");
+		let world = message_bus.new_scope("action-inspector-test");
 		let action_events = message_bus.new_scope("action-event-test").channel::<ActionEvent>();
-		let mut listener = action_events.listener();
+		let listener = action_events.listener();
 		let inspector = DefaultInspector::new(
 			crate::core::standalone::channel(),
 			Configuration::new(),
-			inspector_messages,
+			world.clone(),
 			Arc::new(Metrics::new()),
 		);
-		inspector.register_message(TRIGGER_ACTION_MESSAGE_TYPE, action_events);
-		let target = crate::core::standalone::factory().create(());
+		inspector.register_actions(action_events);
+		let action: Handle = world
+			.create(Action::new("Throttle", &[], Types::Float))
+			.with(Name::new("Throttle"))
+			.handle();
+		(inspector, action, listener)
+	}
+
+	#[test]
+	fn reflected_action_values_publish_canonical_action_events() {
+		let (inspector, action, mut listener) = action_inspector();
 
 		inspector
 			.post_message(
 				TRIGGER_ACTION_MESSAGE_TYPE,
-				target,
-				&serde_json::json!({ "type": "Float", "value": 1.0 }).to_string(),
+				action,
+				&json!({ "type": "Float", "value": 1.0 }).to_string(),
 			)
 			.expect("post reflected action event");
 
 		let event = listener.read().expect("posted action event");
 		assert_eq!(event.seat_handle(), SeatHandle::stub());
-		assert_eq!(event.handle(), target);
+		assert_eq!(event.handle(), action);
 		assert_eq!(event.value(), InputValue::Float(1.0));
+	}
+
+	#[test]
+	fn action_triggers_of_another_type_or_target_are_refused_and_never_reach_the_application() {
+		let (inspector, action, mut listener) = action_inspector();
+		let not_an_action = crate::core::standalone::factory().create(());
+
+		let mistyped = inspector.post_message(
+			TRIGGER_ACTION_MESSAGE_TYPE,
+			action,
+			&json!({ "type": "Boolean", "value": true }).to_string(),
+		);
+		let untargeted = inspector.post_message(
+			TRIGGER_ACTION_MESSAGE_TYPE,
+			not_an_action,
+			&json!({ "type": "Float", "value": 1.0 }).to_string(),
+		);
+
+		let error = mistyped.expect_err("a Boolean posted to a Float action is refused");
+		assert!(error.contains("takes Float values, not Boolean"), "{error}");
+		assert!(untargeted.is_err(), "a handle that is no action is refused");
+		assert!(listener.read().is_none(), "a refused post publishes nothing");
+	}
+
+	#[test]
+	fn entity_queries_list_actions_by_name_with_the_type_they_take() {
+		let (inspector, action, _listener) = action_inspector();
+
+		let actions = inspector.entities(None, Some("Throttle"));
+
+		assert_eq!(actions.iter().map(|entity| entity.handle()).collect::<Vec<_>>(), [action]);
+		assert_eq!(actions[0].property("action"), Some(&json!({ "type": "Float" })));
 	}
 }

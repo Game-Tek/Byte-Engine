@@ -440,11 +440,16 @@ pub(super) struct ClipPoint {
 }
 
 /// The `ClipTime` enum places a [`ClipPoint`] by frame number, counted from the clip's first frame at its authored
-/// frame rate, or by seconds for clips without one.
+/// frame rate, by seconds for clips without one, or by the clip's events.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ClipTime {
 	Frame(u32),
 	Seconds(f32),
+	/// Every occurrence of the event in the clip; a clip without the event never reaches it.
+	Event(crate::animation::AnimationEventId),
+	/// Where the route's source stands between its events, placed between the same events of this clip; see the
+	/// [animation reference](/docs/reference/animation#sync).
+	Synced,
 }
 
 /// The `BlendPositions` struct remembers the last position a player was given for each space of its graph.

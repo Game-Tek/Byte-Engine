@@ -31,6 +31,8 @@ pub enum PipelineKind {
 		fill_mode: FillMode,
 		#[serde(default = "default_depth_write")]
 		depth_write: bool,
+		#[serde(default)]
+		depth_compare: DepthCompare,
 	},
 	/// A screen pass whose shader is a `Tile` stage shader. The pass that runs it supplies its outputs' formats, which
 	/// the pipeline is compiled for on platforms that run the shader as a tile function.
@@ -124,6 +126,8 @@ pub enum BlendMode {
 	Alpha,
 	/// Source-over blending for color the shader already multiplied by its alpha.
 	Premultiplied,
+	/// Additive blending (`src + dst`) for both color and alpha.
+	Additive,
 }
 
 #[derive(
@@ -162,6 +166,30 @@ pub enum FillMode {
 
 const fn default_depth_write() -> bool {
 	true
+}
+
+/// Depth comparison function for raster pipelines, matching `ghi::resources::pipelines::raster::DepthCompare`.
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	Default,
+	PartialEq,
+	Eq,
+	serde::Serialize,
+	serde::Deserialize,
+	rkyv::Archive,
+	rkyv::Serialize,
+	rkyv::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DepthCompare {
+	#[default]
+	GreaterEqual,
+	Equal,
+	NotEqual,
+	Greater,
+	Always,
 }
 
 super::super::impl_direct_resource!(

@@ -1,0 +1,325 @@
+// Traces half-resolution screen-space reflections for deferred transparent surfaces, blending with the prefiltered
+// environment specular cubemap and writing pre-exposed reflected radiance to `transparent_reflections.reflection_output`.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+use ::byte_engine::rendering::visibility::layouts::visibility_buffer::*;
+use ::byte_engine::rendering::visibility::layouts::material_evaluation::*;
+use ::byte_engine::rendering::visibility::layouts::transparent_reflections::*;
+
+push_constant: push_constant {
+	camera_view: u32,
+}
+
+reflection_cell_exit: fn (cell: vec2f, cell_size: f32, boundary: vec2f, exit_offset: vec2f, inverse_delta: vec2f) -> f32 {
+	let plane: vec2f = (cell + boundary) * cell_size + exit_offset;
+	return min(plane.x * inverse_delta.x, plane.y * inverse_delta.y);
+}
+
+reflection_world_fraction: fn (screen_fraction: f32, start_z: f32, end_z: f32) -> f32 {
+	return screen_fraction * start_z / ((1.0 - screen_fraction) * end_z + screen_fraction * start_z);
+}
+
+reflection_history_depth_error: fn (material_evaluation: MaterialEvaluation, device_depth: f32, hit_depth: f32) -> f32 {
+	if (device_depth == 0.0) {
+		return 1000000000.0;
+	}
+	let pixel_depth: f32 = material_evaluation.reflection_parameters.previous_depth_unproject_numerator
+		/ (device_depth + material_evaluation.reflection_parameters.previous_depth_unproject_denominator_offset);
+	return abs(pixel_depth - hit_depth);
+}
+
+reflection_history_radiance: fn (material_evaluation: MaterialEvaluation, world_position: vec3f, hit_level: u32, light_level: f32) -> vec4f {
+	let miss: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let clip: vec4f = material_evaluation.reflection_parameters.world_to_previous_clip * vec4f(
+		world_position.x,
+		world_position.y,
+		world_position.z,
+		1.0
+	);
+	if (clip.w <= 0.0) {
+		return miss;
+	}
+	let unfolded_uv: vec2f = vec2f(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
+	if (unfolded_uv.x < -1.0 || unfolded_uv.x > 2.0 || unfolded_uv.y < -1.0 || unfolded_uv.y > 2.0) {
+		return miss;
+	}
+	let uv: vec2f = vec2f(
+		min(abs(unfolded_uv.x), 2.0 - abs(unfolded_uv.x)),
+		min(abs(unfolded_uv.y), 2.0 - abs(unfolded_uv.y))
+	);
+	let lit_extent: vec2u = texture_size(material_evaluation.previous_lit);
+	let inv_lit_extent: vec2f = vec2f(1.0 / f32(lit_extent.x), 1.0 / f32(lit_extent.y));
+	let base_x: f32 = floor(uv.x * f32(lit_extent.x) - 0.5);
+	let base_y: f32 = floor(uv.y * f32(lit_extent.y) - 0.5);
+	let x0: u32 = u32(clamp(base_x, 0.0, f32(lit_extent.x - 1)));
+	let x1: u32 = u32(clamp(base_x + 1.0, 0.0, f32(lit_extent.x - 1)));
+	let y0: u32 = u32(clamp(base_y, 0.0, f32(lit_extent.y - 1)));
+	let y1: u32 = u32(clamp(base_y + 1.0, 0.0, f32(lit_extent.y - 1)));
+	let depth_quad: vec4f = gather(
+		material_evaluation.previous_depth,
+		vec2f((base_x + 1.0) * inv_lit_extent.x, (base_y + 1.0) * inv_lit_extent.y)
+	);
+	let tolerance: f32 = 0.05 * f32(1 << hit_level) * clip.w;
+	let best_error: f32 = tolerance;
+	let best_texel: vec2u = vec2u(x0, y0);
+	let error_0: f32 = reflection_history_depth_error(material_evaluation, depth_quad.w, clip.w);
+	if (error_0 < best_error) {
+		best_error = error_0;
+	}
+	let error_1: f32 = reflection_history_depth_error(material_evaluation, depth_quad.z, clip.w);
+	if (error_1 < best_error) {
+		best_error = error_1;
+		best_texel = vec2u(x1, y0);
+	}
+	let error_2: f32 = reflection_history_depth_error(material_evaluation, depth_quad.x, clip.w);
+	if (error_2 < best_error) {
+		best_error = error_2;
+		best_texel = vec2u(x0, y1);
+	}
+	let error_3: f32 = reflection_history_depth_error(material_evaluation, depth_quad.y, clip.w);
+	if (error_3 < best_error) {
+		best_error = error_3;
+		best_texel = vec2u(x1, y1);
+	}
+	if (best_error >= tolerance) {
+		return miss;
+	}
+	let color: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	if (light_level >= 1.0) {
+		color = texture_lod(material_evaluation.previous_lit_pyramid, uv, light_level - 1.0);
+	} else {
+		color = fetch(material_evaluation.previous_lit, best_texel);
+		if (light_level > 0.0) {
+			color = mix(color, texture_lod(material_evaluation.previous_lit_pyramid, uv, 0.0), light_level);
+		}
+	}
+	let radiance: vec3f = vec3f(color.x, color.y, color.z) / material_evaluation.reflection_parameters.previous_exposure;
+	if (is_finite(radiance.x + radiance.y + radiance.z) == false) {
+		return miss;
+	}
+	return vec4f(max(radiance.x, 0.0), max(radiance.y, 0.0), max(radiance.z, 0.0), 1.0);
+}
+
+trace_screen_space_reflection: fn (
+	material_evaluation: MaterialEvaluation,
+	position: vec3f,
+	normal: vec3f,
+	direction: vec3f,
+	view_depth: f32,
+	roughness: f32,
+	view_projection: mat4f
+) -> vec4f {
+	let miss: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	if (material_evaluation.reflection_parameters.history_valid == 0) {
+		return miss;
+	}
+	let direction_clip: vec4f = view_projection * vec4f(direction.x, direction.y, direction.z, 0.0);
+	let facing_fade: f32 = clamp(1.0 + 2.0 * direction_clip.w, 0.0, 1.0);
+	if (facing_fade == 0.0) {
+		return miss;
+	}
+	let origin: vec3f = position + normal * (view_depth * 0.002);
+	let max_distance: f32 = 32.0;
+	let ray_length: f32 = max_distance;
+	let start_clip: vec4f = view_projection * vec4f(origin.x, origin.y, origin.z, 1.0);
+	let end_clip: vec4f = start_clip + direction_clip * ray_length;
+	let minimum_z: f32 = start_clip.w * 0.05;
+	if (end_clip.w < minimum_z) {
+		let kept_fraction: f32 = (start_clip.w - minimum_z) / (start_clip.w - end_clip.w);
+		end_clip = mix(start_clip, end_clip, kept_fraction);
+		ray_length = ray_length * kept_fraction;
+	}
+	let inverse_start_z: f32 = 1.0 / start_clip.w;
+	let inverse_far_z: f32 = 1.0 / end_clip.w;
+	let origin_uv: vec2f = vec2f(0.5 + 0.5 * start_clip.x * inverse_start_z, 0.5 - 0.5 * start_clip.y * inverse_start_z);
+	let far_uv: vec2f = vec2f(0.5 + 0.5 * end_clip.x * inverse_far_z, 0.5 - 0.5 * end_clip.y * inverse_far_z);
+	let mirror_reach: f32 = 0.5;
+	let path: vec2f = far_uv - origin_uv;
+	let exit_fraction: f32 = 1.0;
+	if (path.x > 0.0) {
+		exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.x) / path.x);
+	} else if (path.x < 0.0) {
+		exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.x) / path.x);
+	}
+	if (path.y > 0.0) {
+		exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.y) / path.y);
+	} else if (path.y < 0.0) {
+		exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.y) / path.y);
+	}
+	if (exit_fraction <= 0.0) {
+		return miss;
+	}
+	ray_length = ray_length * reflection_world_fraction(exit_fraction, start_clip.w, end_clip.w);
+	let inverse_end_z: f32 = mix(inverse_start_z, inverse_far_z, exit_fraction);
+	let end_z: f32 = 1.0 / inverse_end_z;
+
+	let extent: vec2u = texture_size(material_evaluation.depth_pyramid);
+	let texel_extent: vec2f = vec2f(f32(extent.x), f32(extent.y));
+	let start: vec2f = origin_uv * texel_extent;
+	let delta: vec2f = (mix(origin_uv, far_uv, exit_fraction) - origin_uv) * texel_extent;
+	let inverse_delta_z: f32 = inverse_end_z - inverse_start_z;
+	let inverse_delta: vec2f = vec2f(
+		if (delta.x != 0.0) { 1.0 / delta.x } else { 1000000000.0 },
+		if (delta.y != 0.0) { 1.0 / delta.y } else { 1000000000.0 }
+	);
+	let inverse_delta_z_reciprocal: f32 = if (inverse_delta_z != 0.0) { 1.0 / inverse_delta_z } else { 0.0 };
+	let boundary: vec2f = vec2f(if (delta.x >= 0.0) { 1.0 } else { 0.0 }, if (delta.y >= 0.0) { 1.0 } else { 0.0 });
+	let exit_offset: vec2f = vec2f(
+		if (delta.x >= 0.0) { 0.005 } else { -0.005 },
+		if (delta.y >= 0.0) { 0.005 } else { -0.005 }
+	) - start;
+	let alpha: f32 = roughness * roughness;
+	let alpha_squared: f32 = alpha * alpha;
+	let cone_cosine: f32 = pow(0.244, alpha_squared / (2.0 - alpha_squared));
+	let cone_slope: f32 = 2.0 * sqrt((1.0 - cone_cosine) / (1.0 + cone_cosine));
+	let cone_radius_rate: f32 = cone_slope * (sqrt(cone_slope * cone_slope + 4.0) - cone_slope) * 0.25;
+	let delta_length: f32 = length(delta);
+	let cone_cells_rate: f32 = 2.0 * cone_radius_rate * delta_length;
+	let t: f32 = reflection_cell_exit(vec2f(floor(start.x), floor(start.y)), 1.0, boundary, exit_offset, inverse_delta);
+	let level: u32 = 0;
+	let was_in_front: bool = false;
+	let behind_steps: u32 = 0;
+	let hit: bool = false;
+	let max_steps: u32 = material_evaluation.reflection_parameters.max_steps;
+	let last_level: u32 = material_evaluation.reflection_parameters.last_pyramid_level;
+	for (let iteration: u32 = 0; iteration < max_steps; iteration = iteration + 1) {
+		if (t >= 1.0) {
+			break;
+		}
+		let position: vec2f = start + delta * t;
+		let inverse_z: f32 = inverse_start_z + inverse_delta_z * t;
+		let cell_size: f32 = uint_bits_to_float((127 + level) << 23);
+		let inverse_cell_size: f32 = uint_bits_to_float((127 - level) << 23);
+		let cell: vec2f = vec2f(floor(position.x * inverse_cell_size), floor(position.y * inverse_cell_size));
+		let texel_scale: vec4f = material_evaluation.reflection_parameters.pyramid_inverse_extents[level];
+		let scene_z: f32 = texture_lod(
+			material_evaluation.depth_pyramid,
+			vec2f(
+				fma(cell.x, texel_scale.x, texel_scale.z),
+				fma(cell.y, texel_scale.y, texel_scale.w)
+			),
+			f32(level)
+		).x;
+		if (scene_z == 0.0 || scene_z * inverse_z > 1.0) {
+			was_in_front = true;
+			behind_steps = 0;
+			let exit_t: f32 = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
+			if (scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0) {
+				t = exit_t;
+				level = min(level + 1, last_level);
+				continue;
+			}
+			t = (1.0 / scene_z - inverse_start_z) * inverse_delta_z_reciprocal;
+			if (level == 0 || cell_size <= cone_cells_rate * t) {
+				hit = true;
+				break;
+			}
+			level = level - 1;
+			continue;
+		}
+		if (level > 0) {
+			level = level - 1;
+			continue;
+		}
+		if (was_in_front && fma(scene_z, 1.02, 0.05) * inverse_z > 1.0) {
+			hit = true;
+			break;
+		}
+		was_in_front = false;
+		behind_steps = behind_steps + 1;
+		if (behind_steps > 2) {
+			let stride_level: u32 = min(behind_steps - 2, last_level);
+			let stride: f32 = uint_bits_to_float((127 + stride_level) << 23);
+			let inverse_stride: f32 = uint_bits_to_float((127 - stride_level) << 23);
+			let stride_cell: vec2f = vec2f(floor(position.x * inverse_stride), floor(position.y * inverse_stride));
+			t = reflection_cell_exit(stride_cell, stride, boundary, exit_offset, inverse_delta);
+		} else {
+			t = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
+		}
+	}
+	if (hit == false) {
+		return miss;
+	}
+
+	let mip_zero_scale: vec4f = material_evaluation.reflection_parameters.pyramid_inverse_extents[0];
+	let hit_uv: vec2f = (start + delta * t) * vec2f(mip_zero_scale.x, mip_zero_scale.y);
+	let hit_distance: f32 = ray_length * reflection_world_fraction(t, start_clip.w, end_z);
+	let cone_radius: f32 = cone_radius_rate * delta_length * t * 2.0;
+	let light_level: f32 = min(log2(max(cone_radius, 1.0)), 6.0);
+	let radiance: vec4f = reflection_history_radiance(material_evaluation, origin + direction * hit_distance, level, light_level);
+	if (radiance.w == 0.0) {
+		return miss;
+	}
+	let outside_distance: f32 = max(max(max(-hit_uv.x, hit_uv.x - 1.0), max(-hit_uv.y, hit_uv.y - 1.0)), 0.0);
+	let mirror_fade: f32 = clamp((mirror_reach - outside_distance) / (0.5 * mirror_reach), 0.0, 1.0);
+	let distance_fade: f32 = clamp((max_distance - hit_distance) / (0.25 * max_distance), 0.0, 1.0);
+	return vec4f(radiance.x, radiance.y, radiance.z, facing_fade * mirror_fade * distance_fade);
+}
+
+horizon_occlusion: fn (reflection: vec3f, geometric_normal: vec3f) -> f32 {
+	let horizon: f32 = clamp(1.0 + 1.3 * dot(reflection, geometric_normal), 0.0, 1.0);
+	return horizon * horizon;
+}
+
+main: fn (
+	input: StageInput,
+	scene: Scene,
+	visibility_buffer: VisibilityBuffer,
+	material_evaluation: MaterialEvaluation,
+	transparent_reflections: TransparentReflections
+) -> void {
+	let half_pixel: vec2u = input.thread_id;
+	let half_extent: vec2u = image_size(transparent_reflections.reflection_output);
+	if (half_pixel.x >= half_extent.x || half_pixel.y >= half_extent.y) {
+		return;
+	}
+	let full_extent: vec2u = image_size(visibility_buffer.instance_index);
+	let full_pixel: vec2u = vec2u(min(half_pixel.x * 2, full_extent.x - 1), min(half_pixel.y * 2, full_extent.y - 1));
+	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, full_pixel);
+	if (instance_index == 4294967295) {
+		write(transparent_reflections.reflection_output, half_pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+		return;
+	}
+	let ray_data: vec4f = image_load(transparent_reflections.reflection_ray, half_pixel);
+	let spec_data: vec4f = image_load(transparent_reflections.reflection_specular, half_pixel);
+	let reflection_direction: vec3f = octahedral_decode(vec2f(ray_data.x, ray_data.y));
+	let geometric_normal: vec3f = octahedral_decode(vec2f(ray_data.z, ray_data.w));
+	let roughness: f32 = spec_data.w;
+	let specular_weight: vec3f = vec3f(spec_data.x, spec_data.y, spec_data.z);
+
+	let depth: f32 = fetch(transparent_reflections.visibility_depth, full_pixel).x;
+	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
+	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(full_pixel, full_extent);
+	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);
+	let world_position: vec3f = vec3f(homogeneous_position.x, homogeneous_position.y, homogeneous_position.z)
+		/ homogeneous_position.w;
+	let perspective_w: f32 = 1.0 / homogeneous_position.w;
+
+	let max_reflection_roughness: f32 = material_evaluation.reflection_parameters.max_roughness;
+	let screen_space_reflection: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	if (roughness < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0) {
+		screen_space_reflection = trace_screen_space_reflection(
+			material_evaluation,
+			world_position,
+			geometric_normal,
+			reflection_direction,
+			perspective_w,
+			roughness,
+			scene.views.views[push_constant.camera_view].view_projection
+		);
+	}
+	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - roughness) * 5.0, 0.0, 1.0);
+	let environment_specular: vec3f = vec3f(0.0, 0.0, 0.0);
+	if (reflection_weight < 1.0) {
+		let specular_level: f32 = clamp(roughness, 0.0, 1.0) * 7.0;
+		let env_sample: vec4f = texture_lod(material_evaluation.environment_specular, reflection_direction, specular_level);
+		let env_radiance: vec3f = vec3f(env_sample.x, env_sample.y, env_sample.z)
+			* material_evaluation.lighting_data.environment_intensity;
+		environment_specular = env_radiance * horizon_occlusion(reflection_direction, geometric_normal);
+	}
+	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
+		+ vec3f(screen_space_reflection.x, screen_space_reflection.y, screen_space_reflection.z) * reflection_weight;
+	let reflected: vec3f = specular_weight * specular_radiance;
+	write(transparent_reflections.reflection_output, half_pixel, vec4f(reflected.x, reflected.y, reflected.z, 1.0));
+}

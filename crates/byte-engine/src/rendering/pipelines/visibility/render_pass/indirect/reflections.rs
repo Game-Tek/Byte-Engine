@@ -18,7 +18,7 @@ use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
 use super::super::min_depth_pyramid::{depth_unprojection, mip_count, mip_inverse_extents};
-use super::super::{ComputeStage, Pipelines, SinkHistory};
+use super::super::{Pipelines, RenderPassFunction, SinkHistory};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::layout::shader_data::ReflectionShaderParameters;
@@ -27,11 +27,17 @@ use crate::rendering::{PipelineManagerClient, SetBinder};
 /// The reflection light pyramid's mips: half the lit image's size down to one sixty-fourth, light levels 1 through 6.
 const LIGHT_PYRAMID_MIP_COUNT: u32 = 6;
 
+/// The number of fused two-mip level passes after mip zero: `(1+2)`, `(3+4)`, and `(5)`.
+const LIGHT_PYRAMID_LEVEL_PASSES: usize = (LIGHT_PYRAMID_MIP_COUNT as usize - 1).div_ceil(2);
+
 /// The smallest side the pyramid's first mip may have: each mip halves it, and the last one must keep a texel.
 const MIN_LIGHT_PYRAMID_SIDE: u32 = 1 << (LIGHT_PYRAMID_MIP_COUNT - 1);
 
-/// The workgroup the pyramid's passes dispatch, as their `.bead` files declare it.
-const LIGHT_PYRAMID_WORKGROUP: Extent = Extent::square(8);
+/// The workgroup the pyramid's first pass dispatches, as `reflection-light-pyramid.besl.bead` declares it.
+const LIGHT_PYRAMID_FIRST_WORKGROUP: Extent = Extent::square(8);
+
+/// The workgroup the pyramid's fused level pass dispatches, as `reflection-light-pyramid-level.besl.bead` declares it.
+const LIGHT_PYRAMID_LEVEL_WORKGROUP: Extent = Extent::square(16);
 
 /// The `ReflectionSettings` struct holds the runtime controls of screen-space reflection rays, which the visibility
 /// pipeline manager applies to every sink.
@@ -68,7 +74,11 @@ impl ReflectionSettings {
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
 		Setting {
 			name: "max-steps",
-			accepts: Accepts::Whole { min: 1, max: 64, step: 1 },
+			accepts: Accepts::Whole {
+				min: 1,
+				max: 64,
+				step: 1,
+			},
 			value: |settings| Read::Whole(settings.max_steps),
 			apply: |settings, read| {
 				Ok(Self {
@@ -105,9 +115,11 @@ pub(in super::super) struct ScreenSpaceReflections {
 	parameters: ghi::BufferHandle<ReflectionShaderParameters>,
 	/// The previous frame's light, blurred into mips of half the lit image's size and below.
 	light_pyramid: ghi::ImageHandle,
-	/// The set the first mip is built from the lit image through, then one per later mip.
-	light_pyramid_sets: [ghi::DescriptorSetHandle; LIGHT_PYRAMID_MIP_COUNT as usize],
-	/// The first mip's pipeline, then the later mips'.
+	/// The set that builds mip zero from the previous frame's lit image.
+	first_mip_set: ghi::DescriptorSetHandle,
+	/// One set per fused two-mip level pass (`[0->1,2]`, `[2->3,4]`, `[4->5]`).
+	level_sets: [ghi::DescriptorSetHandle; LIGHT_PYRAMID_LEVEL_PASSES],
+	/// The first mip's pipeline, then the fused later mips'.
 	pipelines: Pipelines<2>,
 }
 
@@ -134,28 +146,34 @@ impl ScreenSpaceReflections {
 				.mip_levels(LIGHT_PYRAMID_MIP_COUNT)
 				.copies(ghi::Copies::PerFrame),
 		);
-		// The first mip filters the previous frame's light; every later one the mip above it.
-		let light_pyramid_sets = std::array::from_fn(|mip| {
-			if mip == 0 {
-				set_layouts::create_set(
-					context,
-					set_layouts::REFLECTION_LIGHT_PYRAMID,
-					"Reflection Light Pyramid Descriptor Set",
-					|set| [set.texture_with_frame("source_light", lit, -1), set.image_mip("level", light_pyramid, 0)],
-				)
-			} else {
-				set_layouts::create_set(
-					context,
-					set_layouts::REFLECTION_LIGHT_PYRAMID_LEVEL,
-					"Reflection Light Pyramid Level Descriptor Set",
-					|set| {
-						[
-							set.image_mip("source_level", light_pyramid, mip as u32 - 1),
-							set.image_mip("level", light_pyramid, mip as u32),
-						]
-					},
-				)
-			}
+		// The first mip filters the previous frame's light; each fused level pass builds up to two mips from the mip above.
+		let first_mip_set = set_layouts::create_set(
+			context,
+			set_layouts::REFLECTION_LIGHT_PYRAMID,
+			"Reflection Light Pyramid Descriptor Set",
+			|set| {
+				[
+					set.texture_with_frame("source_light", lit, -1),
+					set.image_mip("level", light_pyramid, 0),
+				]
+			},
+		);
+		let level_sets = std::array::from_fn(|pass| {
+			let source_mip = (pass as u32) * 2;
+			let level_a = source_mip + 1;
+			let level_b = (source_mip + 2).min(LIGHT_PYRAMID_MIP_COUNT - 1);
+			set_layouts::create_set(
+				context,
+				set_layouts::REFLECTION_LIGHT_PYRAMID_LEVEL,
+				"Reflection Light Pyramid Level Descriptor Set",
+				|set| {
+					[
+						set.image_mip("source_level", light_pyramid, source_mip),
+						set.image_mip("level_a", light_pyramid, level_a),
+						set.image_mip("level_b", light_pyramid, level_b),
+					]
+				},
+			)
 		});
 		// The layout fixes every image's sampler: `reflection_texel` reads the texel under a coordinate and mirrors the
 		// image past the screen's edge.
@@ -170,7 +188,8 @@ impl ScreenSpaceReflections {
 		Self {
 			parameters,
 			light_pyramid,
-			light_pyramid_sets,
+			first_mip_set,
+			level_sets,
 			pipelines: Pipelines::request(
 				pipeline_manager,
 				["reflection-light-pyramid", "reflection-light-pyramid-level"],
@@ -185,9 +204,8 @@ impl ScreenSpaceReflections {
 	}
 
 	/// Uploads this frame's reprojection into the previous frame's lit image and depth, the texel scales of the
-	/// depth pyramid of a sink of `sink_extent`, and the rays' `settings`, and returns the passes that build the
-	/// reflection light pyramid with `pipelines`, from [`Self::pipelines`], in recording order. Record them before
-	/// material evaluation.
+	/// depth pyramid of a sink of `sink_extent`, and the rays' `settings`, and returns a recorder that builds the
+	/// reflection light pyramid with `pipelines`, from [`Self::pipelines`]. Record it before material evaluation.
 	///
 	/// `history` describes the previous frame's images, or is `None` when they do not hold this sink's data. Without
 	/// it every ray misses, material evaluation keeps the environment, and no pyramid is built.
@@ -198,7 +216,7 @@ impl ScreenSpaceReflections {
 		history: Option<SinkHistory>,
 		settings: ReflectionSettings,
 		[first_pipeline, level_pipeline]: [ghi::PipelineHandle; 2],
-	) -> Option<[ComputeStage; LIGHT_PYRAMID_MIP_COUNT as usize]> {
+	) -> Option<impl RenderPassFunction + use<>> {
 		// Graphics APIs reject an image with more mips than its largest side can halve into, so a sink a few pixels
 		// wide gets a padded pyramid; nothing it shows is large enough to read the padding.
 		let half_extent = sink_extent.scaled_down(2);
@@ -225,16 +243,29 @@ impl ScreenSpaceReflections {
 			})
 			.unwrap_or_default();
 		history?;
-		Some(std::array::from_fn(|mip| ComputeStage {
-			label: if mip == 0 {
-				"Reflection Light Pyramid"
-			} else {
-				"Reflection Light Pyramid Level"
-			},
-			pipeline: if mip == 0 { first_pipeline } else { level_pipeline },
-			descriptor_sets: [self.light_pyramid_sets[mip]],
-			extent: pyramid_extent.mip(mip as u32),
-			workgroup: LIGHT_PYRAMID_WORKGROUP,
-		}))
+		let first_mip_set = self.first_mip_set;
+		let level_sets = self.level_sets;
+		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
+			use ghi::submission::command_buffer::{
+				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+			};
+			c.start_region(|label| label.write_str("Reflection Light Pyramid"));
+			let c = c.bind_compute_pipeline(first_pipeline);
+			c.bind_descriptor_sets(&[first_mip_set]);
+			c.dispatch(ghi::DispatchExtent::new(pyramid_extent, LIGHT_PYRAMID_FIRST_WORKGROUP));
+
+			let c = c.bind_compute_pipeline(level_pipeline);
+			for (pass, set) in level_sets.into_iter().enumerate() {
+				let first_mip = 1 + (pass as u32) * 2;
+				let write_second = u32::from(first_mip + 1 < LIGHT_PYRAMID_MIP_COUNT);
+				c.bind_descriptor_sets(&[set]);
+				c.write_push_constant(0, [write_second]);
+				c.dispatch(ghi::DispatchExtent::new(
+					pyramid_extent.mip(first_mip),
+					LIGHT_PYRAMID_LEVEL_WORKGROUP,
+				));
+			}
+			c.end_region();
+		})
 	}
 }

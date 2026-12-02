@@ -581,7 +581,15 @@ resolve_blended_sun_shadow: fn (
 	world_space_position_derivative_y: vec3f,
 	geometric_normal: vec3f
 ) -> f32 {
-	if (sun >= shadows.sun_parameters.sun_count || shadows.sun_parameters.virtual_shadows != 0) {
+	if (sun >= shadows.sun_parameters.sun_count) {
+		return 1.0;
+	}
+	if (shadows.sun_parameters.virtual_shadows != 0) {
+		return 1.0;
+	}
+	let first_view: u32 = sun * 4 + 1;
+	// Surfaces past the last cascade receive no sun shadow: exit before loading any cascade matrix.
+	if (view_depth >= scene.views.views[first_view + 3].far) {
 		return 1.0;
 	}
 	// The suns' directions are in view space, where the contact-shadow trace marches them.
@@ -590,13 +598,20 @@ resolve_blended_sun_shadow: fn (
 	let normal_offset: vec3f = directional_shadow_normal_offset(
 		geometric_normal, dot(view_normal, vec3f(sun_direction.x, sun_direction.y, sun_direction.z))
 	);
-	let first_view: u32 = sun * 4 + 1;
 	let shadow_map_width: f32 = f32(texture_size(shadows.directional_shadow_map).x);
-	// The resolve computes each cascade's scales once per workgroup. A pixel list has no workgroup to share them with.
-	let view_projection0: mat4f = scene.views.views[first_view].view_projection;
-	let view_projection1: mat4f = scene.views.views[first_view + 1].view_projection;
-	let view_projection2: mat4f = scene.views.views[first_view + 2].view_projection;
-	let view_projection3: mat4f = scene.views.views[first_view + 3].view_projection;
+	// Compute each cascade's scales one view at a time so only one matrix's rows stay live instead of four `mat4f`s.
+	let vp: mat4f = scene.views.views[first_view].view_projection;
+	let tpm0: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
+	let dpm0: f32 = directional_shadow_depth_per_meter(vp);
+	vp = scene.views.views[first_view + 1].view_projection;
+	let tpm1: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
+	let dpm1: f32 = directional_shadow_depth_per_meter(vp);
+	vp = scene.views.views[first_view + 2].view_projection;
+	let tpm2: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
+	let dpm2: f32 = directional_shadow_depth_per_meter(vp);
+	vp = scene.views.views[first_view + 3].view_projection;
+	let tpm3: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
+	let dpm3: f32 = directional_shadow_depth_per_meter(vp);
 	return sample_directional_shadow(
 		scene, shadows,
 		shadows.directional_shadow_map,
@@ -604,24 +619,15 @@ resolve_blended_sun_shadow: fn (
 		first_view + 1,
 		first_view + 2,
 		first_view + 3,
-		vec4f(
-			directional_shadow_texels_per_meter(view_projection0, shadow_map_width),
-			directional_shadow_texels_per_meter(view_projection1, shadow_map_width),
-			directional_shadow_texels_per_meter(view_projection2, shadow_map_width),
-			directional_shadow_texels_per_meter(view_projection3, shadow_map_width)
-		),
-		vec4f(
-			directional_shadow_depth_per_meter(view_projection0),
-			directional_shadow_depth_per_meter(view_projection1),
-			directional_shadow_depth_per_meter(view_projection2),
-			directional_shadow_depth_per_meter(view_projection3)
-		),
+		vec4f(tpm0, tpm1, tpm2, tpm3),
+		vec4f(dpm0, dpm1, dpm2, dpm3),
 		sun_direction.w,
 		world_space_position,
 		view_depth,
 		world_space_position_derivative_x,
 		world_space_position_derivative_y,
-		normal_offset
+		normal_offset,
+		0.0
 	);
 }
 "#;

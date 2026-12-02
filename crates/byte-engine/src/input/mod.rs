@@ -79,6 +79,9 @@ use mapping::trigger::InputValue;
 
 /// The [`Types`] enum identifies the value representation accepted by input
 /// triggers and actions.
+///
+/// It serializes as the `type` tag of a reflected [`Value`], such as `"Vector3"`, so an inspector client can build a
+/// `TriggerAction` payload an action accepts.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 // Match Value's discriminator order so runtime type checks need no remapping table.
 pub enum Types {
@@ -265,6 +268,30 @@ impl Value {
 	}
 }
 
+impl Types {
+	/// Returns the `type` tag a reflected [`Value`] of this type carries, such as `Vector3`.
+	pub(crate) fn tag(self) -> &'static str {
+		match self {
+			Types::Boolean => "Boolean",
+			Types::Unicode => "Unicode",
+			Types::Float => "Float",
+			Types::Int => "Integer",
+			Types::Rgba => "Rgba",
+			Types::Vector2 => "Vector2",
+			Types::Vector3 => "Vector3",
+			Types::Quaternion => "Quaternion",
+			Types::Circle => "Circle",
+			Types::Sphere => "Sphere",
+		}
+	}
+}
+
+impl serde::Serialize for Types {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(self.tag())
+	}
+}
+
 impl From<Value> for Types {
 	fn from(val: Value) -> Self {
 		match val {
@@ -337,11 +364,20 @@ pub trait Extract<T: InputValue> {
 	fn extract(&self) -> T;
 }
 
+/// Panics because an action's value was read as another type than it carries.
+fn wrong_type(expected: Types, value: &Value) -> ! {
+	panic!(
+		"An input value could not be read as {}. The most likely cause is that the code reads an action of type {} as another type. Read it as the type the action was declared with in `Action::new`.",
+		expected.tag(),
+		Types::from(*value).tag()
+	)
+}
+
 impl Extract<bool> for Value {
 	fn extract(&self) -> bool {
 		match self {
 			Value::Bool(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Boolean, value),
 		}
 	}
 }
@@ -350,7 +386,7 @@ impl Extract<f32> for Value {
 	fn extract(&self) -> f32 {
 		match self {
 			Value::Float(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Float, value),
 		}
 	}
 }
@@ -359,7 +395,7 @@ impl Extract<math::Quaternion> for Value {
 	fn extract(&self) -> math::Quaternion {
 		match self {
 			Value::Quaternion(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Quaternion, value),
 		}
 	}
 }
@@ -368,7 +404,7 @@ impl Extract<Axis2> for Value {
 	fn extract(&self) -> Axis2 {
 		match self {
 			Value::Vector2(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Vector2, value),
 		}
 	}
 }
@@ -377,7 +413,7 @@ impl Extract<Axis3> for Value {
 	fn extract(&self) -> Axis3 {
 		match self {
 			Value::Vector3(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Vector3, value),
 		}
 	}
 }
@@ -386,7 +422,7 @@ impl Extract<Circle> for Value {
 	fn extract(&self) -> Circle {
 		match self {
 			Value::Circle(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Circle, value),
 		}
 	}
 }
@@ -395,7 +431,7 @@ impl Extract<Sphere> for Value {
 	fn extract(&self) -> Sphere {
 		match self {
 			Value::Sphere(value) => *value,
-			_ => panic!("Wrong type"),
+			value => wrong_type(Types::Sphere, value),
 		}
 	}
 }

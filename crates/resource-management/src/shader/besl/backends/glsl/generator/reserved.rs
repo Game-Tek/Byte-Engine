@@ -78,7 +78,7 @@ fn is_builtin_function(name: &str) -> bool {
 			| "any" | "asin"
 			| "atan" | "ceil"
 			| "clamp" | "cos"
-			| "cross" | "degrees"
+			| "cross" | "dFdx" | "dFdy" | "degrees"
 			| "distance"
 			| "dot" | "exp"
 			| "exp2" | "faceforward"

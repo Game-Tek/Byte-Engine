@@ -263,9 +263,13 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 	workgroup_barrier();
 
 	// Lanes 0-63 reduce the 16x16 half-resolution depths to 8x8 quarter-resolution ones, kept after them.
+	let level_2_extent: vec2u = image_size(depth_pyramid.reduced_depth_2);
 	if (lane < 64) {
 		let level_coordinate: vec2u = vec2u(lane % 8, lane / 8);
-		let source_index: u32 = level_coordinate.y * 2 * DEPTH_PYRAMID_WORKGROUP_WIDTH + level_coordinate.x * 2;
+		let output_coordinate: vec2u = workgroup_origin / vec2u(2, 2) + level_coordinate;
+		let lx: u32 = level_coordinate.x * 2;
+		let ly: u32 = level_coordinate.y * 2;
+		let source_index: u32 = ly * DEPTH_PYRAMID_WORKGROUP_WIDTH + lx;
 		let level_2_depth: f32 = nearest_nonzero(
 			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
 			nearest_nonzero(
@@ -273,11 +277,25 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 				shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH + 1]
 			)
 		);
+		// Fold any odd leftover column/row of mip 0 that lies inside this 16x16 workgroup.
+		let extra_x: bool = output_coordinate.x + 1 == level_2_extent.x && (level_1_extent.x & 1) == 1 && lx + 2 < 16;
+		let extra_y: bool = output_coordinate.y + 1 == level_2_extent.y && (level_1_extent.y & 1) == 1 && ly + 2 < 16;
+		if (extra_x) {
+			level_2_depth = nearest_nonzero(
+				level_2_depth,
+				nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH + 2])
+			);
+		}
+		if (extra_y) {
+			let row2: u32 = source_index + 2 * DEPTH_PYRAMID_WORKGROUP_WIDTH;
+			level_2_depth = nearest_nonzero(level_2_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
+			if (extra_x) {
+				level_2_depth = nearest_nonzero(level_2_depth, shared_depth[row2 + 2]);
+			}
+		}
 		shared_depth[DEPTH_PYRAMID_LEVEL_2_OFFSET + lane] = level_2_depth;
 
-		let output_coordinate: vec2u = workgroup_origin / vec2u(2, 2) + level_coordinate;
-		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_2);
-		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
+		if (output_coordinate.x < level_2_extent.x && output_coordinate.y < level_2_extent.y) {
 			write(depth_pyramid.reduced_depth_2, output_coordinate, vec4f(level_2_depth, 0.0, 0.0, 1.0));
 		}
 	}
@@ -288,34 +306,68 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 	workgroup_barrier();
 
 	// Lanes 0-15 reduce the quarter-resolution depths to 4x4 eighth-resolution ones.
+	let level_3_extent: vec2u = image_size(depth_pyramid.reduced_depth_3);
 	if (lane < 16) {
 		let level_coordinate: vec2u = vec2u(lane % 4, lane / 4);
-		let source_index: u32 = DEPTH_PYRAMID_LEVEL_2_OFFSET + level_coordinate.y * 2 * 8 + level_coordinate.x * 2;
+		let output_coordinate: vec2u = workgroup_origin / vec2u(4, 4) + level_coordinate;
+		let lx: u32 = level_coordinate.x * 2;
+		let ly: u32 = level_coordinate.y * 2;
+		let source_index: u32 = DEPTH_PYRAMID_LEVEL_2_OFFSET + ly * 8 + lx;
 		let level_3_depth: f32 = nearest_nonzero(
 			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
 			nearest_nonzero(shared_depth[source_index + 8], shared_depth[source_index + 9])
 		);
+		let extra_x: bool = output_coordinate.x + 1 == level_3_extent.x && (level_2_extent.x & 1) == 1 && lx + 2 < 8;
+		let extra_y: bool = output_coordinate.y + 1 == level_3_extent.y && (level_2_extent.y & 1) == 1 && ly + 2 < 8;
+		if (extra_x) {
+			level_3_depth = nearest_nonzero(
+				level_3_depth,
+				nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + 10])
+			);
+		}
+		if (extra_y) {
+			let row2: u32 = source_index + 16;
+			level_3_depth = nearest_nonzero(level_3_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
+			if (extra_x) {
+				level_3_depth = nearest_nonzero(level_3_depth, shared_depth[row2 + 2]);
+			}
+		}
 		shared_depth[DEPTH_PYRAMID_LEVEL_3_OFFSET + lane] = level_3_depth;
-		let output_coordinate: vec2u = workgroup_origin / vec2u(4, 4) + level_coordinate;
-		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_3);
-		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
+		if (output_coordinate.x < level_3_extent.x && output_coordinate.y < level_3_extent.y) {
 			write(depth_pyramid.reduced_depth_3, output_coordinate, vec4f(level_3_depth, 0.0, 0.0, 1.0));
 		}
 	}
 	workgroup_barrier();
 
 	// The two coarsest mips, whose large cells let reflection rays skip open space, take four lanes and then one.
+	let level_4_extent: vec2u = image_size(depth_pyramid.reduced_depth_4);
 	if (lane < 4) {
 		let level_coordinate: vec2u = vec2u(lane % 2, lane / 2);
-		let source_index: u32 = DEPTH_PYRAMID_LEVEL_3_OFFSET + level_coordinate.y * 2 * 4 + level_coordinate.x * 2;
+		let output_coordinate: vec2u = workgroup_origin / vec2u(8, 8) + level_coordinate;
+		let lx: u32 = level_coordinate.x * 2;
+		let ly: u32 = level_coordinate.y * 2;
+		let source_index: u32 = DEPTH_PYRAMID_LEVEL_3_OFFSET + ly * 4 + lx;
 		let level_4_depth: f32 = nearest_nonzero(
 			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
 			nearest_nonzero(shared_depth[source_index + 4], shared_depth[source_index + 5])
 		);
+		let extra_x: bool = output_coordinate.x + 1 == level_4_extent.x && (level_3_extent.x & 1) == 1 && lx + 2 < 4;
+		let extra_y: bool = output_coordinate.y + 1 == level_4_extent.y && (level_3_extent.y & 1) == 1 && ly + 2 < 4;
+		if (extra_x) {
+			level_4_depth = nearest_nonzero(
+				level_4_depth,
+				nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + 6])
+			);
+		}
+		if (extra_y) {
+			let row2: u32 = source_index + 8;
+			level_4_depth = nearest_nonzero(level_4_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
+			if (extra_x) {
+				level_4_depth = nearest_nonzero(level_4_depth, shared_depth[row2 + 2]);
+			}
+		}
 		shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + lane] = level_4_depth;
-		let output_coordinate: vec2u = workgroup_origin / vec2u(8, 8) + level_coordinate;
-		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_4);
-		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
+		if (output_coordinate.x < level_4_extent.x && output_coordinate.y < level_4_extent.y) {
 			write(depth_pyramid.reduced_depth_4, output_coordinate, vec4f(level_4_depth, 0.0, 0.0, 1.0));
 		}
 	}

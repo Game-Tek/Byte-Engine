@@ -174,6 +174,17 @@ impl Instruction {
 	}
 }
 
+/// The `ScreenDerivativeKind` enum selects which 2x2 pixel quad derivative a fragment invocation evaluates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScreenDerivativeKind {
+	/// Horizontal finite difference across the 2x2 pixel quad: `v(x | 1, y) - v(x & !1, y)`.
+	Dfdx,
+	/// Vertical finite difference across the 2x2 pixel quad: `v(x, y | 1) - v(x, y & !1)`.
+	Dfdy,
+	/// Manhattan derivative magnitude across the 2x2 pixel quad: `|dfdx(v)| + |dfdy(v)|`.
+	Fwidth,
+}
+
 /// The `ColdInstruction` enum holds infrequent or wide VM operations out-of-line from the 16-byte [`Instruction`] stream.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ColdInstruction {
@@ -302,6 +313,13 @@ pub(super) enum ColdInstruction {
 		register: usize,
 		value: usize,
 		mask: usize,
+	},
+	/// Evaluates a 2x2 pixel quad derivative (`dfdx`, `dfdy`, or `fwidth`) across peer lanes in `run_workgroup`,
+	/// or returns zero in single-lane execution.
+	ScreenDerivative {
+		register: usize,
+		value: usize,
+		kind: ScreenDerivativeKind,
 	},
 	WorkgroupBarrier,
 }

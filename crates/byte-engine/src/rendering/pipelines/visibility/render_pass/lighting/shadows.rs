@@ -10,13 +10,13 @@ use ghi::context::ContextCreate as _;
 use smallvec::SmallVec;
 use utils::Extent;
 
+use super::super::super::geometry::mesh_dispatch::PhaseDispatches;
+use super::super::super::layout::shader_data::ShaderViewData;
 use super::super::super::layout::{
 	CONE_SHADOW_MAP_FORMAT, DIRECTIONAL_SHADOW_MAP_FORMAT, LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_DIRECTIONAL_SHADOW_COUNT,
 	POINT_SHADOW_FACE_COUNT, POINT_SHADOW_MAP_FORMAT, SHADOW_CASCADE_COUNT, local_shadow_map_resolution,
 };
 use super::super::super::loader::CoveragePipelines;
-use super::super::super::geometry::mesh_dispatch::PhaseDispatches;
-use super::super::super::layout::shader_data::ShaderViewData;
 use super::super::super::shadows::shadow_selection::{ShadowLayout, SunShadow};
 use super::super::super::shadows::shadow_updates::{ShadowDraw, ShadowDraws, ShadowImage};
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
@@ -45,8 +45,6 @@ const _: () = assert!(
 /// Mip count of the packed cascade depth pyramids: the first level through the last.
 const DIRECTIONAL_SHADOW_DEPTH_PYRAMID_MIP_COUNT: u32 =
 	DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL - DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL + 1;
-/// The pyramids' levels past the first, each built from the one before it by its own stage.
-const DIRECTIONAL_SHADOW_DEPTH_PYRAMID_REDUCED_LEVELS: usize = DIRECTIONAL_SHADOW_DEPTH_PYRAMID_MIP_COUNT as usize - 1;
 /// Shadow-map texels on each side of one cell of the pyramids' first level.
 pub(crate) const DIRECTIONAL_SHADOW_DEPTH_CELL_SIZE: u32 = 1 << DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL;
 /// The cascade resolution must be a multiple of this many texels: the first level's base pass reduces 16-texel rows of
@@ -220,13 +218,11 @@ pub(crate) fn receiver_fit_shader_data(
 /// image per size class, so each light's map has the size its class gives it.
 pub(crate) struct ShadowMaps {
 	depth_pyramid_descriptor_set: ghi::DescriptorSetHandle,
-	/// One set per level past the pyramids' first, each reading the level before it.
-	depth_pyramid_level_descriptor_sets: [ghi::DescriptorSetHandle; DIRECTIONAL_SHADOW_DEPTH_PYRAMID_REDUCED_LEVELS],
 	directional_pipelines: Pipelines<2>,
 	/// Cone and point maps share one perspective depth format, so they share these pipelines.
 	local_pipelines: Pipelines<2>,
-	/// The first level's pipeline, then the one that reduces each later level.
-	depth_pyramid_pipelines: Pipelines<2>,
+	/// Single-pass directional shadow depth pyramid pipeline (builds mips 0, 1, and 2 in one dispatch).
+	depth_pyramid_pipeline: Pipelines<1>,
 	pub(crate) directional: ghi::BaseImageHandle,
 	/// One max-depth cell per [`DIRECTIONAL_SHADOW_DEPTH_CELL_SIZE`] texels of each cascade, one layer's cells below
 	/// the previous layer's, with a mip per level through [`DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL`].
@@ -315,35 +311,18 @@ impl ShadowMaps {
 					set.sampled("source_depth", directional, source_sampler),
 					set.image_mip("reduced_max_depth", directional_max_depth_pyramid, 0),
 					set.image_mip("reduced_min_depth", directional_min_depth_pyramid, 0),
+					set.image_mip("reduced_max_depth_1", directional_max_depth_pyramid, 1),
+					set.image_mip("reduced_min_depth_1", directional_min_depth_pyramid, 1),
+					set.image_mip("reduced_max_depth_2", directional_max_depth_pyramid, 2),
+					set.image_mip("reduced_min_depth_2", directional_min_depth_pyramid, 2),
 				]
 			},
 		);
-		// Level `n` past the first reads mip `n - 1` of both pyramids and writes mip `n`.
-		let depth_pyramid_level_descriptor_sets = std::array::from_fn(|index| {
-			let (source, target) = (index as u32, index as u32 + 1);
-			set_layouts::create_set(
-				context,
-				set_layouts::SHADOW_DEPTH_PYRAMID_LEVEL,
-				"Directional Shadow Depth Pyramid Level Descriptor Set",
-				|set| {
-					[
-						set.image_mip("source_max_depth", directional_max_depth_pyramid, source),
-						set.image_mip("source_min_depth", directional_min_depth_pyramid, source),
-						set.image_mip("level_max_depth", directional_max_depth_pyramid, target),
-						set.image_mip("level_min_depth", directional_min_depth_pyramid, target),
-					]
-				},
-			)
-		});
 		Self {
 			depth_pyramid_descriptor_set,
-			depth_pyramid_level_descriptor_sets,
 			directional_pipelines: Pipelines::sides(pipeline_manager, "directional-shadow"),
 			local_pipelines: Pipelines::sides(pipeline_manager, "cone-shadow"),
-			depth_pyramid_pipelines: Pipelines::request(
-				pipeline_manager,
-				["directional-shadow-depth-pyramid", "directional-shadow-depth-pyramid-level"],
-			),
+			depth_pyramid_pipeline: Pipelines::request(pipeline_manager, ["directional-shadow-depth-pyramid"]),
 			directional,
 			directional_max_depth_pyramid,
 			directional_min_depth_pyramid,
@@ -398,11 +377,11 @@ impl ShadowMaps {
 			self.local_pipelines.resolve(pipeline_manager)?,
 			coverage.map(|coverage| coverage.local),
 		);
-		let [depth_pyramid_pipeline, depth_pyramid_level_pipeline] = self.depth_pyramid_pipelines.resolve(pipeline_manager)?;
+		let [depth_pyramid_pipeline] = self.depth_pyramid_pipeline.resolve(pipeline_manager)?;
 		// The layout counts only the suns that draw cascades, none under virtual shadow maps.
 		let cascade_count = SHADOW_CASCADE_COUNT * work.suns.len().min(work.layout.suns);
 		let runs = shadow_runs(&work.draws);
-		// One thread per 4x4 texel block: each SIMD-width workgroup reduces four by two cells, four threads per cell.
+		// One thread per 4x4 texel block: each 8x8 workgroup covers one 32x32 tile and writes mips 0, 1, and 2.
 		let depth_pyramid = ComputeStage {
 			label: "Directional Shadow Depth Pyramid",
 			pipeline: depth_pyramid_pipeline,
@@ -411,20 +390,8 @@ impl ShadowMaps {
 				work.cascade_resolution / 4,
 				work.cascade_resolution / 4 * cascade_count as u32,
 			),
-			workgroup: Extent::new(8, 4, 1),
+			workgroup: Extent::square(8),
 		};
-		// Each later level halves the one before it, one thread per cell of the drawn cascades.
-		let first_level_cells = work.cascade_resolution / DIRECTIONAL_SHADOW_DEPTH_CELL_SIZE;
-		let depth_pyramid_levels: [_; DIRECTIONAL_SHADOW_DEPTH_PYRAMID_REDUCED_LEVELS] = std::array::from_fn(|index| {
-			let cells = first_level_cells >> (index + 1);
-			ComputeStage {
-				label: "Directional Shadow Depth Pyramid Level",
-				pipeline: depth_pyramid_level_pipeline,
-				descriptor_sets: [self.depth_pyramid_level_descriptor_sets[index]],
-				extent: Extent::rectangle(cells, cells * cascade_count as u32),
-				workgroup: Extent::new(8, 8, 1),
-			}
-		});
 		let (directional, cone, point) = (self.directional, self.cone, self.point);
 		let directional_extent = Extent::square(work.cascade_resolution);
 		// Normalized device x spans two units across a map.
@@ -520,6 +487,7 @@ impl ShadowMaps {
 					count,
 					minimum_caster_extent,
 					extent.width() as f32,
+					extent,
 				);
 				c.end_render_pass();
 				c.end_region();
@@ -536,7 +504,6 @@ impl ShadowMaps {
 			if cascade_count > 0 {
 				c.counter(counters.shadow_depth_pyramid, |c| {
 					record_compute_stages(c, None, &[depth_pyramid]);
-					record_compute_stages(c, None, &depth_pyramid_levels);
 				});
 			}
 		})
@@ -567,7 +534,8 @@ impl CascadeFitPass {
 		pipeline_manager: &PipelineManagerClient,
 		views: ghi::BaseBufferHandle,
 	) -> Self {
-		let receiver_fit_parameters = context.build_buffer(super::super::frame_buffer("Directional Shadow Receiver Fit Parameters"));
+		let receiver_fit_parameters =
+			context.build_buffer(super::super::frame_buffer("Directional Shadow Receiver Fit Parameters"));
 		let device_buffer = |name, uses| ghi::resources::buffer::Builder::new(ghi::Uses::Storage | uses).name(name);
 		let receiver_bounds = context.build_buffer(device_buffer(
 			"Directional Shadow Receiver Bounds",

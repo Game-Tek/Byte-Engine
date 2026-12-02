@@ -192,7 +192,10 @@ impl<'p> Generator<'p> {
 		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, order)?;
 		let intrinsic_requirements = intrinsic_requirements(program, order);
 		if intrinsic_requirements.uses_subgroup_intrinsics
-			&& !matches!(shader_compilation_settings.stage, Stages::Compute { .. })
+			&& !matches!(
+				shader_compilation_settings.stage,
+				Stages::Compute { .. } | Stages::Tile { .. } | Stages::Task { .. } | Stages::Mesh { .. }
+			)
 		{
 			return Err(());
 		}
@@ -229,13 +232,24 @@ impl<'p> Generator<'p> {
 				main_function_node,
 				intrinsic_requirements.uses_simd_lane_id,
 			),
-			Stages::Tile { tile, local_size } => {
-				self.generate_tile_shader(&mut string, order, main_function_node, tile, local_size.width())
-			}
+			Stages::Tile { tile, local_size } => self.generate_tile_shader(
+				&mut string,
+				order,
+				main_function_node,
+				tile,
+				local_size.width(),
+				intrinsic_requirements.uses_simd_lane_id,
+			),
 			Stages::Task {
 				maximum_mesh_threadgroups,
 				..
-			} => self.generate_task_shader(&mut string, order, main_function_node, maximum_mesh_threadgroups),
+			} => self.generate_task_shader(
+				&mut string,
+				order,
+				main_function_node,
+				maximum_mesh_threadgroups,
+				intrinsic_requirements.uses_simd_lane_id,
+			),
 			Stages::Mesh {
 				maximum_vertices,
 				maximum_primitives,
@@ -247,6 +261,7 @@ impl<'p> Generator<'p> {
 				maximum_vertices,
 				maximum_primitives,
 				intrinsic_requirements.uses_render_target_array_index,
+				intrinsic_requirements.uses_simd_lane_id,
 			),
 			Stages::RayGeneration => self.generate_ray_generation_shader(&mut string, order, main_function_node),
 			Stages::ClosestHit => self.generate_closest_hit_shader(&mut string, order, main_function_node)?,

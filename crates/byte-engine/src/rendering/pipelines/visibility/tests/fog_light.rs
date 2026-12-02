@@ -194,7 +194,11 @@ pub(super) fn run_fog_light(
 }
 
 /// Returns a sun of `lux` lux whose light travels along `travel`, shadowed from view 1 when `shadowed`.
-pub(super) fn fog_light_sun(lux: f32, travel: math::UnitVector, shadowed: bool) -> super::super::layout::shader_data::LightData {
+pub(super) fn fog_light_sun(
+	lux: f32,
+	travel: math::UnitVector,
+	shadowed: bool,
+) -> super::super::layout::shader_data::LightData {
 	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, Lights, PhotometricIntensity};
 
 	let sun = Lights::Direction(
@@ -212,8 +216,8 @@ pub(super) fn fog_light_sun(lux: f32, travel: math::UnitVector, shadowed: bool) 
 	} else {
 		super::super::shadows::shadow_selection::LightShadow::None
 	};
-	let transform =
-		crate::simulation::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
+	let transform = crate::simulation::space::Transform::from_position(math::Point::origin())
+		.rotation(math::orientation_from_direction(travel));
 	super::super::scene::light_data(&sun, &transform, shadow, None)
 }
 
@@ -338,9 +342,14 @@ pub(super) fn fog_light_of_a_sun_follows_its_blinds() {
 			.and_then(|light| light.with_blinds(1.0))
 			.expect("physical directional light"),
 		);
-		let transform =
-			crate::simulation::space::Transform::from_position(math::Point::origin()).rotation(math::orientation_from_direction(travel));
-		super::super::scene::light_data(&light, &transform, super::super::shadows::shadow_selection::LightShadow::None, None)
+		let transform = crate::simulation::space::Transform::from_position(math::Point::origin())
+			.rotation(math::orientation_from_direction(travel));
+		super::super::scene::light_data(
+			&light,
+			&transform,
+			super::super::shadows::shadow_selection::LightShadow::None,
+			None,
+		)
 	};
 	// Isotropic fog, so only the blinds depend on the angle. The camera looks along +Z.
 	let fog = uniform_fog(density, 0.0, 1);
@@ -594,7 +603,11 @@ pub(super) fn light_cluster_fixture_light(cone: bool) -> crate::rendering::light
 
 /// Runs the light-cluster pass for one cluster, seen by [`fixture_camera`] at an aspect ratio of one, and returns its
 /// first two mask words.
-pub(super) fn run_light_clusters(lights: &[super::super::layout::shader_data::LightData], exposure: f32, cluster: u32) -> [u32; 2] {
+pub(super) fn run_light_clusters(
+	lights: &[super::super::layout::shader_data::LightData],
+	exposure: f32,
+	cluster: u32,
+) -> [u32; 2] {
 	let program = asset!("light-clusters.besl");
 	let parameters = super::super::layout::shader_data::LightClusterParameters::from(fixture_camera(1.0));
 	let mut cluster_parameters = program.buffer("light_cluster_parameters");

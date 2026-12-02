@@ -44,8 +44,9 @@ pub(crate) enum Placement {
 	NonDiegetic,
 	/// A positioned source in a scene without a microphone, heard nowhere.
 	Silent,
-	/// A positioned source at this position in its microphone's space: +X right, +Y up, +Z ahead, in meters.
-	At([f32; 3]),
+	/// A positioned source `distance` meters from its microphone, panned toward the horizontal unit `direction`,
+	/// `(x, z)` with +X right and +Z ahead, which [`Placement::at`] takes past the microphone's front.
+	At { distance: f32, direction: [f32; 2] },
 	/// A sound volume heard from all around at `gain`, its stereo sample's left channel arriving from `left`, a
 	/// horizontal unit direction `(x, z)` in its microphone's space, and its right channel from the opposite side. A
 	/// volume in a scene without a microphone is around at gain 0, so it keeps both of its channels.
@@ -53,9 +54,49 @@ pub(crate) enum Placement {
 }
 
 impl Placement {
+	/// Returns where a point source at `position` in its microphone's space, +X right, +Y up, +Z ahead, in meters, is
+	/// heard by a microphone whose front is `front`: its distance from the microphone, and its direction past the
+	/// front.
+	pub(crate) fn at(position: [f32; 3], front: Front) -> Self {
+		let [x, _, z] = position;
+		// Only the part of the lateral offset outside the front pans, so a source inside it is heard straight ahead.
+		let past = (x.abs() - front.half_width(z)).max(0.0).copysign(x);
+		Self::At {
+			distance: <Vector>::from_array(position).length(),
+			direction: direction([past, 0.0, z]),
+		}
+	}
+
 	/// Returns whether the playback follows its transform, so its placement can move while it plays.
 	pub(crate) const fn is_positioned(self) -> bool {
 		!matches!(self, Self::NonDiegetic)
+	}
+}
+
+/// The `Front` struct is the horizontal angle a microphone hears as ahead, so a front that covers the view keeps
+/// what's on screen centered and pans what's off screen to the sides.
+///
+/// Set it through [`Microphone::with_front`](super::Microphone::with_front); [`Placement::at`] applies it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Front {
+	/// How far the front reaches to each side per meter ahead: the tangent of half its angle.
+	slope: f32,
+}
+
+impl Front {
+	/// A front of no angle, which pans every source by its own direction.
+	pub(crate) const POINT: Self = Self { slope: 0.0 };
+
+	/// Creates a front `angle` radians wide, centered ahead, like a view. Angles below 0 and from π on are clamped.
+	pub(crate) fn new(angle: f32) -> Self {
+		Self {
+			slope: (angle.clamp(0.0, std::f32::consts::PI - 1e-3) / 2.0).tan(),
+		}
+	}
+
+	/// Returns how far the front reaches to each side at depth `z`; behind the microphone it reaches nowhere.
+	fn half_width(self, z: f32) -> f32 {
+		z.max(0.0) * self.slope
 	}
 }
 
@@ -132,7 +173,7 @@ impl Pan {
 /// Returns how many input channels a playback mixes from: a point source or a mono output mixes the sample's channels
 /// averaged into one, and a non-diegetic or volume stereo sample on a stereo or 5.1 output keeps both.
 pub(crate) const fn mix_inputs(layout: ChannelLayout, placement: Placement, sample_channels: usize) -> usize {
-	let point = matches!(placement, Placement::At(_) | Placement::Silent);
+	let point = matches!(placement, Placement::At { .. } | Placement::Silent);
 	if point || sample_channels == 1 || matches!(layout, ChannelLayout::Mono) {
 		1
 	} else {
@@ -154,9 +195,8 @@ pub(crate) fn pan(layout: ChannelLayout, placement: Placement, sample_channels: 
 				Pan::of(&[(0, FRONT_LEFT, 1.0), (1, FRONT_RIGHT, 1.0)])
 			}
 		},
-		Placement::At(position) => {
-			let gain = attenuation(<Vector>::from_array(position).length());
-			let direction = direction(position);
+		Placement::At { distance, direction } => {
+			let gain = attenuation(distance);
 			match layout {
 				ChannelLayout::Mono => Pan::of(&[(0, 0, gain)]),
 				ChannelLayout::Stereo => {
@@ -325,27 +365,50 @@ mod tests {
 		assert_eq!(center(ChannelLayout::FivePointOne, 1), Pan::of(&[(0, 2, 1.0)]));
 		assert_eq!(center(ChannelLayout::FivePointOne, 2), Pan::of(&[(0, 0, 1.0), (1, 1, 1.0)]));
 		assert_eq!(mix_inputs(ChannelLayout::Mono, Placement::NonDiegetic, 2), 1);
-		assert_eq!(mix_inputs(ChannelLayout::Stereo, Placement::At([0.0; 3]), 2), 1);
+		assert_eq!(mix_inputs(ChannelLayout::Stereo, Placement::at([0.0; 3], Front::POINT), 2), 1);
 	}
 
 	#[test]
 	fn positioned_sources_pan_by_direction_and_fade_by_distance() {
-		let right = pan(ChannelLayout::Stereo, Placement::At([2.0, 0.0, 0.0]), 1);
+		let right = pan(ChannelLayout::Stereo, Placement::at([2.0, 0.0, 0.0], Front::POINT), 1);
 
 		assert_float_eq!(right.as_slice()[0].gain, 0.0);
 		assert_float_eq!(right.as_slice()[1].gain, 0.5);
 
-		let ahead = pan(ChannelLayout::FivePointOne, Placement::At([0.0, 0.0, 10.0]), 2);
+		let ahead = pan(ChannelLayout::FivePointOne, Placement::at([0.0, 0.0, 10.0], Front::POINT), 2);
 		let center: f32 = ahead.as_slice().iter().filter(|tap| tap.speaker == FRONT_CENTER).map(|tap| tap.gain).sum();
 
 		assert_float_eq!(center, 0.1);
 
 		// Straight above has no horizontal direction, so it's heard straight ahead.
-		let above = pan(ChannelLayout::Stereo, Placement::At([0.0, 1.0, 0.0]), 1);
+		let above = pan(ChannelLayout::Stereo, Placement::at([0.0, 1.0, 0.0], Front::POINT), 1);
 
 		assert_float_eq!(above.as_slice()[0].gain, CENTER_GAIN);
 		assert_float_eq!(above.as_slice()[1].gain, CENTER_GAIN);
 		assert_eq!(pan(ChannelLayout::Stereo, Placement::Silent, 1).as_slice(), &[]);
+	}
+
+	#[test]
+	fn a_front_centers_sources_inside_its_angle_and_pans_the_rest_by_how_far_out_they_lie() {
+		let front = Front::new(std::f32::consts::FRAC_PI_2);
+		let direction = |position| match Placement::at(position, front) {
+			Placement::At { direction, .. } => direction,
+			placement => panic!("expected a point source, got {placement:?}"),
+		};
+
+		// Inside the 90° front, even near its edge, a source is heard straight ahead.
+		assert_float_eq!(direction([2.9, 0.0, 3.0])[0], 0.0);
+		// Past its edge, only the offset outside it pans: 1 m out at 3 m ahead.
+		let past = direction([4.0, 0.0, 3.0]);
+		assert_float_eq!(past[0], 1.0 / 10.0_f32.sqrt());
+		// Level with the microphone, a source is fully on its side; behind, it pans by its own azimuth.
+		assert_float_eq!(direction([-2.0, 0.0, 0.0])[0], -1.0);
+		assert_float_eq!(direction([1.0, 0.0, -1.0])[0], std::f32::consts::FRAC_1_SQRT_2);
+		// The distance stays the microphone's.
+		let Placement::At { distance, .. } = Placement::at([4.0, 0.0, 3.0], front) else {
+			unreachable!()
+		};
+		assert_float_eq!(distance, 5.0);
 	}
 
 	/// The gain `pan` sends from `input` to `speaker`.

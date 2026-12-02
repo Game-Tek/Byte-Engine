@@ -185,8 +185,12 @@ directional_light: fn (
 	let blinds: u32 = u32(fog_light.lighting_data.lights[light_index].blinds);
 	let scattering: f32 = phase(fog_light, facing) * blinds_weight(blinds, facing);
 	let first_view: u32 = fog_light.lighting_data.lights[light_index].shadow_view_0;
+	if (first_view == 0) {
+		return scattering * (1.0 - full_transmittance);
+	}
 	// A sun under virtual shadow maps has no cascades, and lights its fog unshadowed for now.
-	if (first_view == 0 || fog_light.lighting_data.lights[light_index].virtual_shadow != 0) {
+	// The bake strips this check when virtual shadow maps are disabled.
+	if (fog_light.lighting_data.lights[light_index].virtual_shadow != 0) {
 		return scattering * (1.0 - full_transmittance);
 	}
 	// The shadow reaches the far end of the last cascade along the camera's view axis.

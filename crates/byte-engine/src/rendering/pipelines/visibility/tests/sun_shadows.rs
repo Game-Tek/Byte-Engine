@@ -95,10 +95,12 @@ pub(super) fn run_contact_shadow_program(
 		.map(|texel| [gtao_fixture_device_depth(texel[0]), 0.0, 0.0, 1.0])
 		.collect::<Vec<_>>();
 	let mut depth = Texture::from_texels(extent, extent, &device_depth);
+	let mut sun_input = Texture::from_texels(extent, extent, &vec![[1.0, 1.0, 1.0, 1.0]; (extent * extent) as usize]);
 	let mut output = empty_image(extent, extent);
 	let mut descriptors = program.bindings();
 	descriptors.bind_buffer("contact_shadow_parameters", &mut parameters);
 	descriptors.bind_texture("contact_shadow_depth", &mut depth);
+	descriptors.bind_texture("sun_visibility_input", &mut sun_input);
 	descriptors.bind_image("contact_shadow_output", &mut output);
 	// The trace's lanes share the workgroup's depth tile, so the pixel runs with its whole workgroup.
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
@@ -258,7 +260,8 @@ pub(super) fn a_project_that_shadows_one_sun_bakes_no_later_suns() {
 	assert_eq!(resolve_of(1)[..2], [1.0, 0.0]);
 }
 
-/// Verifies that a project without contact shadows bakes a sun visibility resolve that never reads the trace.
+/// Verifies that the shadow-map resolve (`sun-visibility.besl`) never binds or reads contact-shadow trace data
+/// (contact shadows now run after it to skip shadow-map umbra pixels).
 #[test]
 pub(super) fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 	let builtins = besl::Builtins::new();
@@ -266,108 +269,74 @@ pub(super) fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
-	let reaches_trace = |features| {
-		let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(&asset_source!("sun-visibility.besl"));
-		let root = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source))
-			.expect("sun visibility should link");
-		let main = root.get_main().expect("sun visibility should contain main");
+	let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(&asset_source!("sun-visibility.besl"));
+	let root = besl::lex(
+		&builtins,
+		CommonShaderGenerator::with_features(super::super::VisibilityFeatures::default()).transform(source),
+	)
+	.expect("sun visibility should link");
+	let main = root.get_main().expect("sun visibility should contain main");
+	assert!(
+		!resource_management::shader::graph::dependency_order(&root, &main)
+			.iter()
+			.any(|node| root.name(*node) == Some("contact_shadow_trace")),
+		"sun-visibility.besl should not read contact_shadow_trace; contact-shadows runs after it to skip umbra."
+	);
+}
+
+/// Verifies that when virtual shadow maps are disabled (the default), baking strips all VSM code and bindings from
+/// `sun-visibility.besl` and `meshlet-task.besl`, and excludes every VSM pipeline asset; when enabled, they remain.
+#[test]
+pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled() {
+	let builtins = besl::Builtins::new();
+	use resource_management::shader::program::ProgramTransform;
+
+	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
+
+	let reaches = |shader: &str, features, symbol: &str| {
+		let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(shader);
+		let root =
+			besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source)).expect("shader should link");
+		let main = root.get_main().expect("shader should contain main");
 		resource_management::shader::graph::dependency_order(&root, &main)
 			.iter()
-			.any(|node| root.name(*node) == Some("contact_shadow_trace"))
+			.any(|node| root.name(*node) == Some(symbol))
 	};
 
-	assert!(
-		reaches_trace(super::super::VisibilityFeatures::default()),
-		"Contact shadows should read the trace."
-	);
-	assert!(
-		!reaches_trace(super::super::VisibilityFeatures {
-			contact_shadows: false,
-			..Default::default()
-		}),
-		"The resolve read the trace without contact shadows. The most likely cause is a trace read in `sun-visibility.besl` outside a block that reads `contact_shadows`."
-	);
-}
+	let cascades = super::super::VisibilityFeatures::default();
+	let virtual_enabled = super::super::VisibilityFeatures {
+		virtual_shadows: true,
+		..Default::default()
+	};
 
-/// The `SunVisibilityGeometry` struct holds the visibility buffer and geometry of the floor scene with the low wall: one
-/// identity instance whose only meshlet holds a floor triangle and a wall triangle, and the triangle each pixel sees.
-/// The resolve takes each receiver's plane and normal from them.
-pub(super) struct SunVisibilityGeometry {
-	pub(super) meshes: besl::vm::Buffer,
-	pub(super) meshlets: besl::vm::Buffer,
-	pub(super) mesh_levels: besl::vm::Buffer,
-	pub(super) positions: besl::vm::Buffer,
-	pub(super) vertex_indices: besl::vm::Buffer,
-	pub(super) primitive_indices: besl::vm::Buffer,
-	pub(super) triangle_indices: Texture,
-	pub(super) instance_indices: Texture,
-}
-
-impl SunVisibilityGeometry {
-	/// Builds the floor scene's geometry for `program`. Triangle zero lies on the floor and triangle one on the wall.
-	pub(super) fn new(program: &ExecutableProgram) -> Self {
-		let extent = CONTACT_SHADOW_EXTENT;
-		let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-		meshes
-			.write(Place::from(0).member("model"), Value::Mat4x3F(IDENTITY_AFFINE_MATRIX))
-			.expect("mesh model matrix");
-		let floor_y = -CONTACT_SHADOW_CAMERA_HEIGHT;
-		let vertices = [
-			[0.0, floor_y, 0.0],
-			[1.0, floor_y, 0.0],
-			[0.0, floor_y, 1.0],
-			[0.0, 0.0, CONTACT_SHADOW_WALL_Z],
-			[1.0, 0.0, CONTACT_SHADOW_WALL_Z],
-			[0.0, 1.0, CONTACT_SHADOW_WALL_Z],
-		];
-		let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
-		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
-		let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, vertices.len());
-		for (index, vertex) in vertices.into_iter().enumerate() {
-			positions.write(index, Value::Vec3F(vertex)).expect("scene vertex");
-			vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
-			primitive_indices
-				.write(index, Value::U8(index as u8))
-				.expect("triangle index");
-		}
-		let mut meshlets = program.array_buffer(MESHLETS, 1);
-		let meshlet = ShaderMeshletData::new(0, 0, [6, 2], [0.0; 4], [0.0; 4], [0.0, 0.0, 1.0], 2.0);
-		write_meshlet(&mut meshlets, 0, meshlet);
-		// The instance draws level zero, whose vertices start at the first.
-		let mesh_levels = program.array_buffer(MESH_LEVELS, 1);
-		let mut triangle_indices = Texture::new(extent, extent).expect("triangle index fixture");
-		let instance_indices = instance_texture(extent, |_| 0);
-		for y in 0..extent {
-			for x in 0..extent {
-				let wall = contact_shadow_scene_depth([x, y], true) == CONTACT_SHADOW_WALL_Z;
-				triangle_indices
-					.write_u32([x, y], u32::from(wall))
-					.expect("triangle index texel");
-			}
-		}
-		Self {
-			meshes,
-			meshlets,
-			mesh_levels,
-			positions,
-			vertex_indices,
-			primitive_indices,
-			triangle_indices,
-			instance_indices,
-		}
+	let sun_visibility = asset_source!("sun-visibility.besl");
+	for symbol in ["sample_virtual_shadow", "sampled_page_table", "sampled_pool", "sampled_frame"] {
+		assert!(
+			!reaches(&sun_visibility, cascades, symbol),
+			"sun-visibility.besl still reaches `{symbol}` when virtual_shadows is disabled."
+		);
+		assert!(
+			reaches(&sun_visibility, virtual_enabled, symbol),
+			"sun-visibility.besl should reach `{symbol}` when virtual_shadows is enabled."
+		);
 	}
 
-	/// Binds the geometry and the visibility buffer to the resolve's slots.
-	pub(super) fn bind<'a>(&'a mut self, descriptors: &mut DescriptorBindings<'a>) {
-		descriptors.bind_buffer(MESH_DATA, &mut self.meshes);
-		descriptors.bind_buffer(MESHLETS, &mut self.meshlets);
-		descriptors.bind_buffer(MESH_LEVELS, &mut self.mesh_levels);
-		descriptors.bind_buffer(VERTEX_POSITIONS, &mut self.positions);
-		descriptors.bind_buffer(VERTEX_INDICES, &mut self.vertex_indices);
-		descriptors.bind_buffer(PRIMITIVE_INDICES, &mut self.primitive_indices);
-		descriptors.bind_image("primitive_index", &mut self.triangle_indices);
-		descriptors.bind_image(INSTANCE_INDEX, &mut self.instance_indices);
+	let meshlet_task = asset_source!("meshlet-task.besl");
+	for symbol in ["sphere_covers_dirty_pages", "page_hierarchy"] {
+		assert!(
+			!reaches(&meshlet_task, cascades, symbol),
+			"meshlet-task.besl still reaches `{symbol}` when virtual_shadows is disabled."
+		);
+		assert!(
+			reaches(&meshlet_task, virtual_enabled, symbol),
+			"meshlet-task.besl should reach `{symbol}` when virtual_shadows is enabled."
+		);
 	}
+
+	assert!(cascades.excludes("byte_engine/rendering/visibility/virtual-shadow-mark.pipeline"));
+	assert!(cascades.excludes("byte_engine/rendering/visibility/virtual-shadow-mesh.besl"));
+	assert!(!virtual_enabled.excludes("byte_engine/rendering/visibility/virtual-shadow-mark.pipeline"));
+	assert!(!virtual_enabled.excludes("byte_engine/rendering/visibility/virtual-shadow-mesh.besl"));
 }
 
 /// Runs the sun visibility resolve at one pixel of the floor scene with the low wall, over a contact-shadow trace whose
@@ -433,7 +402,9 @@ pub(super) fn run_sun_visibility_program(
 		("view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 		("inverse_view", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 	] {
-		views.write(Place::from(camera_view).member(member), value).expect("camera view");
+		views
+			.write(Place::from(camera_view).member(member), value)
+			.expect("camera view");
 	}
 	if camera_view != 0 {
 		// The first sink's camera, a meter behind the sink's own, places every receiver a meter off.
@@ -472,21 +443,18 @@ pub(super) fn run_sun_visibility_program(
 		parameters.write(member, value).expect("sun visibility parameters");
 	}
 	let mut depth = Texture::from_texels(extent, extent, &device_depth);
-	let mut trace = Texture::from_texels(extent, extent, &trace);
 	let mut output = empty_image(extent, extent);
-	let mut geometry = SunVisibilityGeometry::new(&program);
 	let mut descriptors = program.bindings();
-	geometry.bind(&mut descriptors);
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_texture("visibility_depth", &mut depth);
 	descriptors.bind_image("sun_visibility_output", &mut output);
-	descriptors.bind_texture("contact_shadow_trace", &mut trace);
 	descriptors.bind_buffer("sun_visibility_parameters", &mut parameters);
 	descriptors.bind_texture("directional_shadow_map", &mut shadow_map);
 	descriptors.bind_texture("directional_shadow_min_depth_pyramid", &mut shadow_minimum_pyramid);
 	descriptors.bind_texture("directional_shadow_max_depth_pyramid", &mut shadow_cells);
 	descriptors.bind_texture("directional_shadow_max_depth_pyramid_reduced", &mut shadow_maximum_pyramid);
-	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
+	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, [pixel[0] / 2, pixel[1] / 2]);
+	let _ = trace;
 	rgba(&output, pixel)
 }
 
@@ -545,74 +513,83 @@ pub(super) fn contact_shadows_darken_the_floor_just_in_front_of_a_low_wall() {
 	}
 }
 
-/// Verifies the sun visibility resolve turns the contact trace's pixel dither into a smooth value on the floor, and
-/// keeps a shadowed floor from darkening the top edge of the wall in front of it. The sun's own map is empty, so it
-/// shadows nothing.
+/// Verifies that contact shadows skip pixels already in shadow-map umbra (`sun_visibility_input == 0`) without
+/// contaminating adjacent lit pixels, and do not bleed across depth edges (floor behind wall vs wall top edge).
 #[test]
 pub(super) fn sun_visibility_smooths_contact_dither_without_crossing_depth_edges() {
-	let column = CONTACT_SHADOW_EXTENT / 2;
-	// The floor seven units away lies behind the wall, several rows above it on screen.
-	let open_floor_row = (0..CONTACT_SHADOW_EXTENT)
-		.find(|&row| (6.9..7.1).contains(&contact_shadow_floor_z(row)))
-		.expect("a floor row near seven units");
-	let checkerboard = |x: u32, y: u32, _: f32| ((x + y) % 2) as f32;
-	let smoothed = [0, 1].map(|step| run_sun_visibility(checkerboard, false, [column + step, open_floor_row]));
-	assert!(
-		smoothed.iter().all(|value| (0.3..0.7).contains(value)) && (smoothed[0] - smoothed[1]).abs() < 0.3,
-		"Expected the filter to smooth a checkerboard of zeros and ones, got {smoothed:?}."
-	);
-
-	// The wall's top row borders the floor far behind it. Only the floor is shadowed.
-	let wall_top_row = (0..CONTACT_SHADOW_EXTENT)
+	let extent = CONTACT_SHADOW_EXTENT;
+	let column = extent / 2;
+	// The wall's top row borders the floor far behind it. A ray toward the sun behind the wall darkens the floor
+	// just in front of the wall, while the wall's top edge stays lit.
+	let wall_top_row = (0..extent)
 		.find(|&row| contact_shadow_scene_depth([column, row], true) == CONTACT_SHADOW_WALL_Z)
 		.expect("a wall row");
-	let shadowed_floor = |_, _, z| if z == CONTACT_SHADOW_WALL_Z { 1.0 } else { 0.0 };
-	let wall_edge = run_sun_visibility(shadowed_floor, false, [column, wall_top_row]);
-	assert_eq!(wall_edge, 1.0, "The floor behind the wall darkened the wall's top edge.");
-}
+	let wall_edge = run_contact_shadows(true, [0.0, 1.0, 1.0], [column, wall_top_row]);
+	assert_eq!(wall_edge, 1.0, "The shadowed floor darkened the wall's top edge.");
 
-/// Verifies the sun visibility resolve averages the contact trace over the pixels next to a pixel and no further, so a
-/// change in one pixel's trace, such as camera jitter makes in grass, stays a pixel wide for temporal antialiasing to
-/// average.
-#[test]
-pub(super) fn sun_visibility_spreads_one_pixels_trace_no_further_than_its_neighbors() {
-	let column = CONTACT_SHADOW_EXTENT / 2;
-	let row = (0..CONTACT_SHADOW_EXTENT)
-		.find(|&row| (6.9..7.1).contains(&contact_shadow_floor_z(row)))
-		.expect("a floor row near seven units");
-	let shadowed_at = |offset: u32| move |x: u32, y: u32, _: f32| if [x, y] == [column + offset, row] { 0.0 } else { 1.0 };
-
-	let neighbor = run_sun_visibility(shadowed_at(1), false, [column, row]);
-	let two_away = run_sun_visibility(shadowed_at(2), false, [column, row]);
-
-	assert!(
-		neighbor < 1.0,
-		"Expected the shadowed neighbor to darken the pixel, got {neighbor}."
+	// Umbra early-out: when sun_visibility_input is 0 at a lit floor pixel, contact-shadows outputs 0 directly.
+	let program = asset!("contact-shadows.besl");
+	let open_floor_row = floor_row_at(3.0, CONTACT_SHADOW_WALL_Z - 0.3);
+	let mut parameters = program.buffer("contact_shadow_parameters");
+	let len = 2.0f32.sqrt();
+	parameters
+		.write(Place::from("suns").at(0), Value::Vec4F([0.0, 1.0 / len, 1.0 / len, 0.0]))
+		.expect("contact shadow parameters");
+	for (member, value) in [
+		("max_distance", Value::F32(CONTACT_SHADOW_TEST_DISTANCE)),
+		("sun_count", Value::U32(1)),
+		("later_suns", Value::U32(0)),
+		("pixel_to_ray", Value::Vec4F(fixture_pixel_to_ray(extent, extent))),
+		("depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
+		("depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
+	] {
+		parameters.write(member, value).expect("contact shadow parameters");
+	}
+	let device_depth: Vec<[f32; 4]> = contact_shadow_linear_depth(false)
+		.iter()
+		.map(|texel| [gtao_fixture_device_depth(texel[0]), 0.0, 0.0, 1.0])
+		.collect();
+	let mut depth = Texture::from_texels(extent, extent, &device_depth);
+	let mut sun_input = Texture::from_texels(
+		extent,
+		extent,
+		&(0..extent * extent)
+			.map(|idx| {
+				let (x, y) = (idx % extent, idx / extent);
+				if [x, y] == [column, open_floor_row] {
+					[0.0, 0.0, 0.0, 1.0]
+				} else {
+					[1.0, 1.0, 1.0, 1.0]
+				}
+			})
+			.collect::<Vec<_>>(),
 	);
-	assert_eq!(two_away, 1.0, "A pixel two away changed the pixel's contact shadow.");
+	let mut output = empty_image(extent, extent);
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("contact_shadow_parameters", &mut parameters);
+	descriptors.bind_texture("contact_shadow_depth", &mut depth);
+	descriptors.bind_texture("sun_visibility_input", &mut sun_input);
+	descriptors.bind_image("contact_shadow_output", &mut output);
+	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, [column, open_floor_row]);
+	assert_eq!(rgba(&output, [column, open_floor_row])[0], 0.0);
+	assert_eq!(rgba(&output, [column + 1, open_floor_row])[0], 1.0);
 }
 
 /// Verifies the sun visibility resolve filters the shadow map: the floor just in front of the low wall, which the
-/// sun's rays over the wall cannot reach, is shadowed even where the contact trace is clear, while the floor further
-/// from the wall stays lit, and a clear shadow map still leaves the contact shadow to darken the floor.
+/// sun's rays over the wall cannot reach, is shadowed, while the floor further from the wall stays lit.
 #[test]
 pub(super) fn sun_visibility_shadows_the_floor_the_wall_hides_from_the_sun() {
 	let column = CONTACT_SHADOW_EXTENT / 2;
-	// The wall shadows the quarter meter of floor before it, z from 3.75 to 4, and the filter reaches one pixel, a few
-	// centimeters, so rows a decimeter inside either side of the shadow's edge resolve fully.
 	let shadowed_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.2, CONTACT_SHADOW_WALL_Z - 0.05);
 	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
 	let clear = |_, _, _| 1.0;
 
 	assert_eq!(run_sun_visibility(clear, true, [column, shadowed_row]), 0.0);
-	// The tent's weights sum to one only up to rounding, so a filtered lit receiver may fall short of one by a unit in
-	// the last place.
 	let lit = run_sun_visibility(clear, true, [column, lit_row]);
 	assert!(
 		(lit - 1.0).abs() <= 0.000001,
 		"Expected the floor away from the wall to be lit, got {lit}."
 	);
-	assert_eq!(run_sun_visibility(|_, _, _| 0.0, false, [column, lit_row]), 0.0);
 
 	// A sun in a later slot resolves its own cascades, the shadow-map layers and views after the earlier suns', into its
 	// own channel, while an earlier sun over an empty map stays lit.
@@ -634,7 +611,14 @@ pub(super) fn sun_visibility_places_pixels_with_its_sinks_camera() {
 	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
 	let second_sink = super::super::layout::CAMERA_VIEW_OFFSET + 1;
 	let resolve = |row| {
-		run_sun_visibility_program(&asset!("sun-visibility.besl"), |_, _, _| 1.0, true, [column, row], 0, second_sink)[0]
+		run_sun_visibility_program(
+			&asset!("sun-visibility.besl"),
+			|_, _, _| 1.0,
+			true,
+			[column, row],
+			0,
+			second_sink,
+		)[0]
 	};
 
 	assert_eq!(resolve(shadowed_row), 0.0);
@@ -700,6 +684,12 @@ pub(super) fn uploaded_light(
 	position: math::Point,
 	direction: math::UnitVector,
 ) -> super::super::layout::shader_data::LightData {
-	let transform = crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
-	super::super::scene::light_data(&light, &transform, super::super::shadows::shadow_selection::LightShadow::None, None)
+	let transform =
+		crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
+	super::super::scene::light_data(
+		&light,
+		&transform,
+		super::super::shadows::shadow_selection::LightShadow::None,
+		None,
+	)
 }

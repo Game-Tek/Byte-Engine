@@ -133,8 +133,9 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 	}
 	let tile_turn: u32 = workgroup_origin.x / SURFEL_RESOLVE_WORKGROUP_WIDTH + workgroup_origin.y / SURFEL_RESOLVE_WORKGROUP_WIDTH
 		+ surfel_gi_set.surfel_parameters.frame_index;
+	// Gather per-lane on weak history rather than forcing the entire subgroup to full-rate gather on one foliage-edge pixel.
 	let gathers: bool = tile_turn % SURFEL_RESOLVE_INTERVAL == 0
-		|| subgroup_ballot_any(subgroup_ballot(surface && reprojected.confidence < SURFEL_RESOLVE_WEAK_HISTORY));
+		|| reprojected.confidence < SURFEL_RESOLVE_WEAK_HISTORY;
 
 	// The trusted light of the surfels that see the pixel and its trusted weight, and their coverage: their weights by
 	// distance, facing, and visibility alone. The surfels the pixel lies hidden from, by their radial depth, add up
@@ -190,8 +191,14 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 				continue;
 			}
 			let surfel_normal: vec3f = decode_surfel_normal(record.normal);
+			let facing: f32 = dot(surfel_normal, normal);
+			if (facing <= 0.0) {
+				continue;
+			}
 			let distance: f32 = surfel_distance(surfel_offset, surfel_normal);
-			let facing: f32 = max(0.0, dot(surfel_normal, normal));
+			if (distance >= reach) {
+				continue;
+			}
 			let weight: f32 = (1.0 - smoothstep(0.0, reach, distance)) * facing;
 			coverage = coverage + weight;
 			scoring_coverage = scoring_coverage + (1.0 - smoothstep(0.0, record.radius, distance)) * facing;
@@ -202,10 +209,7 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 			} else if (weight > second) {
 				second = weight;
 			}
-			let visibility: f32 = 1.0;
-			if (weight > 0.0) {
-				visibility = surfel_occlusion(surfel_gi_set, surfel, record, surfel_normal, world_position, clearance);
-			}
+			let visibility: f32 = surfel_occlusion(surfel_gi_set, surfel, record, surfel_normal, world_position, clearance);
 			let visible: f32 = weight * visibility;
 			let trusted: f32 = visible * record.weight;
 			light = light + vec4f(record.irradiance) * trusted;

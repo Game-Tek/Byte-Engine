@@ -58,7 +58,6 @@ impl SubsurfaceFixture {
 		let mut diffuse = Texture::from_texels(side, side, &texels(&self.diffuse, 1.0));
 		let mut scale = Texture::from_texels(side, side, &texels(&self.scale, 0.0));
 		let mut albedo = Texture::from_texels(side, side, &albedo_root);
-		let mut lit = Texture::from_texels(side, side, &texels(&self.lit, 1.0));
 		let mut parameters = program.buffer("parameters");
 		parameters
 			.write("noise_slice", Value::U32(self.turn_slice.unwrap_or(0)))
@@ -73,12 +72,15 @@ impl SubsurfaceFixture {
 		descriptors.bind_texture("diffuse_light", &mut diffuse);
 		descriptors.bind_texture("profile_scale", &mut scale);
 		descriptors.bind_texture("albedo_root", &mut albedo);
-		descriptors.bind_image("lit_map", &mut lit);
 		descriptors.bind_buffer("parameters", &mut parameters);
 		descriptors.bind_texture("blue_noise", &mut blue_noise);
-		run_workgroup_containing::<TILE_WORKGROUP_SIZE>(program, descriptors, TILE_WORKGROUP_WIDTH, coordinate);
-		let [r, g, b, _] = rgba(&lit, coordinate);
-		[r, g, b]
+		run_at(program, &mut descriptors, coordinate);
+		let base = self.lit[(coordinate[1] * side + coordinate[0]) as usize];
+		match descriptors.output(0) {
+			Some(Value::Vec4F([r, g, b, _])) => [base[0] + r, base[1] + g, base[2] + b],
+			None => base,
+			other => panic!("unexpected subsurface fragment output: {other:?}"),
+		}
 	}
 }
 

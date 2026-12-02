@@ -45,7 +45,9 @@ pub(super) fn record_compute_stages<const N: usize>(
 	region: Option<&'static str>,
 	stages: &[ComputeStage<N>],
 ) {
-	use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+	use ghi::submission::command_buffer::{
+		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+	};
 
 	if stages.is_empty() {
 		return;
@@ -130,7 +132,8 @@ pub(super) fn opaque_layer_pipelines(
 /// narrowest instance, in normalized device units across x, that orthographic views draw; pass zero for perspective
 /// views and to draw every size. `view_texels` is how many texels span each view's square target, for shadow views,
 /// which draw each instance at the coarsest detail level their texels show; pass zero for the camera's views, which
-/// draw the level each instance record names. Call it inside a render pass whose attachments hold `view_count` layers, one unlayered
+/// draw the level each instance record names. `viewport` is the render target's pixel extent, which mesh shaders use
+/// for per-triangle subpixel culling. Call it inside a render pass whose attachments hold `view_count` layers, one unlayered
 /// target for one view, or no attachments when the fragment stage writes through atomics, as the virtual shadow page
 /// draw does.
 pub(super) fn record_meshlet_dispatches(
@@ -142,6 +145,7 @@ pub(super) fn record_meshlet_dispatches(
 	view_count: usize,
 	minimum_caster_extent: f32,
 	view_texels: f32,
+	viewport: Extent,
 ) {
 	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
 
@@ -171,6 +175,8 @@ pub(super) fn record_meshlet_dispatches(
 						minimum_caster_extent.to_bits(),
 						shared_lanes,
 						view_texels.to_bits(),
+						(viewport.width() as f32).to_bits(),
+						(viewport.height() as f32).to_bits(),
 					],
 				);
 				c.dispatch_meshes_indirect(dispatch.records, range as usize);
@@ -179,28 +185,58 @@ pub(super) fn record_meshlet_dispatches(
 	}
 }
 
+pub(crate) use indirect::ambient_occlusion::gtao::GtaoSettings;
 use indirect::ambient_occlusion::{AmbientOcclusionEvaluation, AmbientOcclusionPasses};
+use indirect::probe_gi::ProbeResolvePass;
+pub(crate) use indirect::reflections::ReflectionSettings;
+use indirect::reflections::ScreenSpaceReflections;
+use indirect::ssgi::SsgiPass;
+use indirect::subsurface::SubsurfacePass;
+use indirect::surfel_gi::SurfelResolvePass;
+use lighting::fog_light::FogLightPass;
+pub(crate) use lighting::fog_light::create_fog_light_target;
+use lighting::light_clusters::LightClusterPass;
+use lighting::shadows::CascadeFitPass;
+use lighting::sun_visibility::SunVisibilityPass;
+
+use self::backdrop::BackdropPass;
+pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
+pub(crate) use self::deferred::{
+	GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
+	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
+	TRANSPARENT_PIPELINE as DEFERRED_TRANSPARENT_PIPELINE, create_gbuffer_targets,
+};
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
 #[cfg(test)]
 pub(crate) use self::indirect::ambient_occlusion::cortao::{
 	CortaoShaderParameters, bent_normal_lookup_table, cortao_shader_parameters, occluder_lookup_table,
 };
-pub(crate) use indirect::ambient_occlusion::gtao::GtaoSettings;
 pub(crate) use self::indirect::ambient_occlusion::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTargets, AmbientOcclusionTechnique,
 	create_ambient_occlusion_targets,
 };
-use self::backdrop::BackdropPass;
-pub(crate) use self::deferred::{
-	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
+pub(crate) use self::indirect::probe_gi::{
+	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeFrame,
+	ProbeGiSettings, ProbeSchedule, ProbeVolume,
 };
-pub(crate) use self::backdrop::{BackdropTargets, create_backdrop_targets};
-use lighting::fog_light::FogLightPass;
-pub(crate) use lighting::fog_light::create_fog_light_target;
+pub(crate) use self::indirect::ray_hits::{RayHits, RayTracing};
+pub(crate) use self::indirect::ssgi::{
+	IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets,
+};
+pub(crate) use self::indirect::subsurface::{SubsurfaceTargets, create_subsurface_targets};
+pub(crate) use self::indirect::surfel_gi::{
+	DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET, MAX_SURFEL_RAY_BUDGET, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP,
+	SurfelFrame, SurfelGiSettings, SurfelLight, SurfelPool, SurfelPoolCounts, SurfelTargets, create_surfel_targets,
+};
 #[cfg(test)]
 pub(crate) use self::lighting::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
-use lighting::light_clusters::LightClusterPass;
+pub(crate) use self::lighting::shadows::{
+	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
+	ShadowMaps, ShadowWork, SunCascades,
+};
+pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
+pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};
 use self::min_depth_pyramid::MinDepthPyramidPass;
 // Only the layout tests compare the record with the stride its layer reflects.
@@ -208,53 +244,28 @@ use self::min_depth_pyramid::MinDepthPyramidPass;
 pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
-use indirect::probe_gi::ProbeResolvePass;
-pub(crate) use self::indirect::probe_gi::{
-	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeFrame,
-	ProbeGiSettings, ProbeSchedule, ProbeVolume,
-};
-pub(crate) use self::indirect::ray_hits::{RayHits, RayTracing};
-pub(crate) use indirect::reflections::ReflectionSettings;
-use indirect::reflections::ScreenSpaceReflections;
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
-use lighting::shadows::CascadeFitPass;
-pub(crate) use self::lighting::shadows::{
-	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
-	ShadowMaps, ShadowWork, SunCascades,
-};
-use indirect::ssgi::SsgiPass;
-pub(crate) use self::indirect::ssgi::{IndirectDiffuseTargets, create_diffuse_radiance_target, create_indirect_diffuse_targets};
-use indirect::subsurface::SubsurfacePass;
-pub(crate) use self::indirect::subsurface::{SubsurfaceTargets, create_subsurface_targets};
-use lighting::sun_visibility::SunVisibilityPass;
-pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
-use indirect::surfel_gi::SurfelResolvePass;
-pub(crate) use self::indirect::surfel_gi::{
-	DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET, MAX_SURFEL_RAY_BUDGET, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP,
-	SurfelFrame, SurfelGiSettings, SurfelLight, SurfelPool, SurfelPoolCounts, SurfelTargets, create_surfel_targets,
-};
 use self::velocity::VelocityPass;
 #[cfg(test)]
 pub(crate) use self::velocity::{VelocityShaderParameters, velocity_shader_parameters};
 pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
-pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::visibility::{VisibilityPass, VisibilityPhase};
 #[cfg(test)]
 pub(crate) use self::{
+	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
 	min_depth_pyramid::screen_view_data,
 	occlusion::{MAX_DEPTH_PYRAMID_HEIGHT, MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH},
-	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
 };
 use super::geometry::acceleration_structures::AccelerationStructureWork;
 use super::geometry::displacement::DisplacementPass;
-use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
-use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
 use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
-use super::scene::RenderInfo;
+use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
 use super::layout::shader_data::LightingData;
-use super::geometry::skinning::SkinningPass;
+use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
+use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
+use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassFunction};
@@ -373,6 +384,14 @@ stage_counters! {
 	backdrop: "backdrop",
 	/// The transparent layer's visibility draw, material prepasses, and material evaluation.
 	transparent: "transparent",
+	/// The transparent layer's visibility buffer rasterization.
+	transparent_visibility: "transparent-visibility",
+	/// The transparent layer's material evaluation.
+	transparent_evaluation: "transparent-evaluation",
+	/// The transparent layer's half-resolution screen-space reflection trace.
+	transparent_ssr_trace: "transparent-ssr-trace",
+	/// The transparent layer's additive reflection upsample onto `Lit`.
+	transparent_ssr_composite: "transparent-ssr-composite",
 }
 
 /// The `SinkTargets` struct names the render-graph images a sink gives the visibility pass.
@@ -759,7 +778,6 @@ impl VisibilityRenderPass {
 			.chain(shadow_maps.local_map_writes(evaluation, depth_sampler))
 			.collect::<Vec<_>>();
 		writes.extend([
-			evaluation.image("lit_map", targets.lit),
 			evaluation.buffer("lighting_data", lighting_data),
 			evaluation.sampled("ao", targets.ambient_occlusion.ambient_occlusion, linear_sampler),
 			evaluation.sampled(
@@ -777,6 +795,12 @@ impl VisibilityRenderPass {
 			visibility.image("instance_index", targets.instance_index),
 			evaluation.image("reactive_map", targets.velocity.reactive),
 		]);
+		// In deferred mode, lighting, subsurface, and transparents all write `Lit` as a render-target attachment, so
+		// `Lit` is created without `Uses::Storage` (keeping Apple Silicon hardware lossless compression) and `lit_map`
+		// is left unbound.
+		if targets.gbuffer.is_none() {
+			writes.push(evaluation.image("lit_map", targets.lit));
+		}
 		// Without SSGI the shaders leave out `diffuse_radiance_map`, so nothing is bound there.
 		writes.extend(
 			targets
@@ -799,8 +823,6 @@ impl VisibilityRenderPass {
 			&pipeline_manager,
 			base_descriptor_set,
 			depth,
-			targets.primitive_index,
-			targets.instance_index,
 			shadow_maps,
 			virtual_shadow_maps,
 			targets.sun_visibility,
@@ -823,9 +845,9 @@ impl VisibilityRenderPass {
 				visibility_descriptor_set: visibility_buffer_descriptor_set,
 				descriptor_set: material_evaluation_descriptor_set,
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
-				deferred: targets
-					.gbuffer
-					.map(|gbuffer| deferred::DeferredEvaluation::new(context, gbuffer, targets.depth)),
+				deferred: targets.gbuffer.map(|gbuffer| {
+					deferred::DeferredEvaluation::new(context, &pipeline_manager, gbuffer, targets.lit, targets.depth)
+				}),
 			},
 			material_prepasses,
 			ambient_occlusion: AmbientOcclusionPasses::new(
@@ -1001,9 +1023,17 @@ impl VisibilityRenderPass {
 			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
-		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipeline.
+		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipelines.
 		let lighting_pipeline = match &self.material_evaluation.deferred {
-			Some(_) => Some(render_info.lighting_pipeline?),
+			Some(_) => {
+				let primary = render_info.lighting_pipeline?;
+				let local = if render_info.has_local_lights {
+					Some(render_info.local_lighting_pipeline?)
+				} else {
+					None
+				};
+				Some((primary, local))
+			}
 			None => None,
 		};
 		let material_prepasses = match &self.material_prepasses {
@@ -1058,11 +1088,17 @@ impl VisibilityRenderPass {
 			contact_shadow_pipeline,
 			sun_visibility_pipeline,
 		);
-		let ambient_occlusion = ambient_occlusion_pipelines
-			.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
+		let ambient_occlusion =
+			ambient_occlusion_pipelines.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
+		let subsurface_active = self.subsurface.is_some()
+			&& render_info
+				.opaque_evaluations
+				.iter()
+				.any(|evaluation| evaluation.scatters && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index));
 		let subsurface = self
 			.subsurface
 			.as_ref()
+			.filter(|_| subsurface_active)
 			.zip(subsurface_pipelines)
 			.map(|(subsurface, pipelines)| subsurface.prepare(frame, sink, pipelines));
 		let velocity = velocity_pipelines.and_then(|pipelines| self.velocity.prepare(frame, sink, history, pipelines));
@@ -1127,11 +1163,19 @@ impl VisibilityRenderPass {
 				// Lightmaps need no pass: material evaluation reads them itself.
 				(None, None, None) => indirect_diffuse.filter(|source| *source == IndirectDiffuseSource::Baked),
 			},
+			subsurface_active,
 		};
 		let pixel_lists = self
 			.material_prepasses
 			.as_ref()
 			.map(|prepasses| prepasses.evaluation_dispatches);
+		let transparent_ssr_pipelines = optional_pipelines(
+			self.material_evaluation.deferred.as_ref(),
+			|deferred| deferred.transparent_ssr_pipelines(pipeline_manager),
+		)?;
+		if let Some(deferred) = &self.material_evaluation.deferred {
+			deferred.resize_transparent_reflections(frame, sink.extent());
+		}
 		let opaque_materials = self.material_evaluation.prepare(
 			camera_view,
 			&render_info.opaque_evaluations,
@@ -1142,6 +1186,7 @@ impl VisibilityRenderPass {
 			screen_space_lighting,
 			material_debug_views,
 			lighting_pipeline,
+			None,
 		);
 		let transparent_materials = self.material_evaluation.prepare(
 			camera_view,
@@ -1153,6 +1198,15 @@ impl VisibilityRenderPass {
 			screen_space_lighting,
 			material_debug_views,
 			None,
+			transparent_ssr_pipelines.map(|pipelines| {
+				(
+					pipelines,
+					[
+						self.stage_counters.transparent_ssr_trace,
+						self.stage_counters.transparent_ssr_composite,
+					],
+				)
+			}),
 		);
 		// Prepare the background last: it may record one-time work, such as building lookup tables, that would be
 		// lost if this pass gave up on the frame after it. A background still compiling leaves the sky black for this
@@ -1305,8 +1359,10 @@ impl VisibilityRenderPass {
 			// maps and their pyramid, which both orders above record before it.
 			// Each dispatch also times itself, without a barrier, so the overlap stays.
 			c.counter(counters.screen_space, |c| {
-				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
-					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
+				if let Some(sun_visibility) = &sun_visibility {
+					c.counter(counters.sun_visibility_resolve, |c| {
+						record_compute_stages(c, None, &[sun_visibility.resolve])
+					});
 				}
 				match ambient_occlusion.map(|stages| stages.evaluation) {
 					Some(AmbientOcclusionEvaluation::Gtao(evaluate)) => {
@@ -1330,10 +1386,9 @@ impl VisibilityRenderPass {
 				if let Some(resolve) = &probe_resolve {
 					c.counter(counters.probe_resolve, |c| record_compute_stages(c, None, &[*resolve]));
 				}
-				if let Some(sun_visibility) = &sun_visibility {
-					c.counter(counters.sun_visibility_resolve, |c| {
-						record_compute_stages(c, None, &[sun_visibility.resolve])
-					});
+				// Contact shadows run after the shadow-map resolve so umbra pixels skip the ray march completely.
+				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
+					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
 				}
 				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
 					c.counter(counters.ambient_occlusion_blur, |c| {
@@ -1359,8 +1414,8 @@ impl VisibilityRenderPass {
 				}
 			});
 			// Material evaluation's reflections read the previous frame's light blurred into the pyramid.
-			if let Some(stages) = &reflection_light_pyramid {
-				c.counter(counters.reflection_light_pyramid, |c| record_compute_stages(c, None, stages));
+			if let Some(record) = &reflection_light_pyramid {
+				c.counter(counters.reflection_light_pyramid, record);
 			}
 			// The march reads the shadow maps and the opaque depth, which every order above records before it.
 			if let Some(stages) = &fog_light {
@@ -1370,9 +1425,7 @@ impl VisibilityRenderPass {
 			// Subsurface pixels add their spread diffuse light before the background and the backdrop copy, so blended
 			// surfaces see it behind them.
 			if let Some(stage) = &subsurface {
-				c.counter(counters.subsurface, |c| {
-					record_compute_stages(c, None, std::slice::from_ref(stage))
-				});
+				c.counter(counters.subsurface, |c| stage.record(c));
 			}
 			// The background fills pixels no opaque surface covered, so transparent surfaces composite over it.
 			if let Some(background) = background_command {
@@ -1389,11 +1442,13 @@ impl VisibilityRenderPass {
 			// normal depth testing select the nearest surface before source-over evaluation.
 			if draws_transparent {
 				c.counter(counters.transparent, |c| {
-					draw(c, VisibilityPhase::Transparent, OcclusionPhase::Test);
+					c.counter(counters.transparent_visibility, |c| {
+						draw(c, VisibilityPhase::Transparent, OcclusionPhase::Test);
+					});
 					if let Some((prepasses, pipelines)) = material_prepasses {
 						prepasses.record(c, extent, pipelines, VisibilityPhase::Transparent);
 					}
-					transparent_materials(c);
+					c.counter(counters.transparent_evaluation, &transparent_materials);
 				});
 				// A blended surface the transparent layer drew at a queried pixel is in front of the opaque one.
 				if let Some(queries) = &screen_queries {

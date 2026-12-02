@@ -19,9 +19,9 @@ use super::super::super::min_depth_pyramid::{MinDepthPyramidPass, ScreenViewData
 use super::super::super::{ComputeStage, Pipelines};
 use super::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
 use crate::configuration::{Accepts, Read, Setting};
-use crate::rendering::shaders::lookup_textures::create_lookup_texture;
-use crate::rendering::pipelines::visibility::materials::features::CORTAO_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::CORTAO_PIPELINES;
+use crate::rendering::shaders::lookup_textures::create_lookup_texture;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The hemisphere rays the trace counts, one bit each in a texel of the occluder table.

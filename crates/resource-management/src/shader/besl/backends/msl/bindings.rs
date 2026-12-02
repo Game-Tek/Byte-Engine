@@ -333,6 +333,7 @@ impl<'p> Generator<'p> {
 		main_function_node: &besl::NodeId,
 		push_constant: Option<&besl::NodeId>,
 		workgroups: &[&besl::NodeId],
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
@@ -346,6 +347,10 @@ impl<'p> Generator<'p> {
 		string.push_str("ushort2 _besl_tile_thread [[thread_position_in_threadgroup]]");
 		self.emit_separator(string);
 		string.push_str("uint2 _besl_tile_group [[threadgroup_position_in_grid]]");
+		if uses_simd_lane_id {
+			self.emit_separator(string);
+			string.push_str("uint simd_lane_id [[thread_index_in_simdgroup]]");
+		}
 		self.emit_separator(string);
 		let _ = write!(
 			string,
@@ -457,6 +462,7 @@ impl<'p> Generator<'p> {
 		task_payloads: &[&besl::NodeId],
 		workgroups: &[&besl::NodeId],
 		maximum_mesh_threadgroups: u32,
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
@@ -484,6 +490,10 @@ impl<'p> Generator<'p> {
 		string.push_str("uint thread_position [[thread_position_in_grid]]");
 		self.emit_separator(string);
 		string.push_str("uint thread_index [[thread_index_in_threadgroup]]");
+		if uses_simd_lane_id {
+			self.emit_separator(string);
+			string.push_str("uint simd_lane_id [[thread_index_in_simdgroup]]");
+		}
 		if !task_payloads.is_empty() {
 			self.emit_separator(string);
 			string.push_str("object_data ObjectPayload& payload [[payload]]");
@@ -504,8 +514,10 @@ impl<'p> Generator<'p> {
 		has_resources: bool,
 		push_constant: Option<&besl::NodeId>,
 		has_task_payload: bool,
+		workgroups: &[&besl::NodeId],
 		maximum_vertices: u32,
 		maximum_primitives: u32,
+		uses_simd_lane_id: bool,
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
@@ -530,6 +542,10 @@ impl<'p> Generator<'p> {
 		string.push_str("uint threadgroup_position [[threadgroup_position_in_grid]]");
 		self.emit_separator(string);
 		string.push_str("uint thread_index [[thread_index_in_threadgroup]]");
+		if uses_simd_lane_id {
+			self.emit_separator(string);
+			string.push_str("uint simd_lane_id [[thread_index_in_simdgroup]]");
+		}
 		if has_task_payload {
 			self.emit_separator(string);
 			string.push_str("const object_data ObjectPayload& payload [[payload]]");
@@ -542,6 +558,7 @@ impl<'p> Generator<'p> {
 
 		ShaderFormatting::new(self.minified).push_block_start(string);
 
+		self.emit_compute_workgroup_declarations(string, workgroups);
 		self.emit_statement_block(string, statements, 1);
 
 		self.emit_block_end(string);
@@ -695,6 +712,7 @@ impl<'p> Generator<'p> {
 			let Some(mesh) = &self.mesh_stage_context else {
 				return;
 			};
+			let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
 			if mesh.has_push_constant {
 				push(string, format_args!("constant PushConstant& "), &"push_constant");
 			}
@@ -707,8 +725,19 @@ impl<'p> Generator<'p> {
 			}
 			push(string, format_args!("uint "), &"threadgroup_position");
 			push(string, format_args!("uint "), &"thread_index");
+			if uses_simd_lane_id {
+				push(string, format_args!("uint "), &"simd_lane_id");
+			}
 			if mesh.has_task_payload {
 				push(string, format_args!("const object_data ObjectPayload& "), &"payload");
+			}
+			for workgroup in &mesh.workgroups {
+				let pointer = if workgroup.count.is_some() { "*" } else { "&" };
+				push(
+					string,
+					format_args!("threadgroup {}{pointer} ", workgroup.msl_type),
+					&Self::identifier(self.program.text(workgroup.name)),
+				);
 			}
 			push(
 				string,
@@ -719,6 +748,7 @@ impl<'p> Generator<'p> {
 				&"out_mesh",
 			);
 		} else if let Some(task) = &self.task_stage_context {
+			let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
 			if task.has_push_constant {
 				push(string, format_args!("constant PushConstant& "), &"push_constant");
 			}
@@ -734,6 +764,9 @@ impl<'p> Generator<'p> {
 			}
 			push(string, format_args!("uint "), &"thread_position");
 			push(string, format_args!("uint "), &"thread_index");
+			if uses_simd_lane_id {
+				push(string, format_args!("uint "), &"simd_lane_id");
+			}
 			for workgroup in &task.workgroups {
 				let pointer = if workgroup.count.is_some() { "*" } else { "&" };
 				push(

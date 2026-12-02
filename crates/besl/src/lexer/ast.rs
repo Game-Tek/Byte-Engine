@@ -837,7 +837,7 @@ const INTRINSICS: [&str; 55] = [
 ];
 
 /// The component-wise float intrinsics that take one value and return its type, declared for every float type.
-const UNARY_FLOAT_INTRINSICS: [&str; 17] = [
+const UNARY_FLOAT_INTRINSICS: [&str; 19] = [
 	"abs(value: T) -> T",
 	"sign(value: T) -> T",
 	"sqrt(value: T) -> T",
@@ -855,6 +855,8 @@ const UNARY_FLOAT_INTRINSICS: [&str; 17] = [
 	"round(value: T) -> T",
 	"fract(value: T) -> T",
 	"fwidth(value: T) -> T",
+	"dfdx(value: T) -> T",
+	"dfdy(value: T) -> T",
 ];
 
 /// The intrinsics that read the invocation: its coordinates, and for ray tracing stages the launch point or the hit

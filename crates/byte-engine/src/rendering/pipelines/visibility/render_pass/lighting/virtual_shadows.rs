@@ -108,7 +108,8 @@ impl VirtualShadowMaps {
 		};
 		// A disabled map binds its buffers but never records, so one record each is enough.
 		let records = if enabled { instance_capacity as usize } else { 1 };
-		let device = |name| ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination).name(name);
+		let device =
+			|name| ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination).name(name);
 		let page_table = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Page Table"));
 		let page_owners = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Page Owners"));
 		let page_origins = context.build_buffer::<[f32; TABLE_ENTRIES]>(device("Virtual Shadow Page Origins"));
@@ -117,7 +118,8 @@ impl VirtualShadowMaps {
 		// The free and unvisited counts, then each list.
 		let page_lists = context.build_buffer::<[u32; 2 + 2 * TABLE_ENTRIES]>(device("Virtual Shadow Page Lists"));
 		let dispatches = context.build_buffer::<Dispatches>(
-			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Virtual Shadow Page Dispatches"),
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect)
+				.name("Virtual Shadow Page Dispatches"),
 		);
 		let page_hierarchy = context
 			.build_buffer::<[u32]>(device("Virtual Shadow Page Hierarchy").length(VIRTUAL_SHADOW_LEVELS * HIERARCHY_ENTRIES));
@@ -130,9 +132,12 @@ impl VirtualShadowMaps {
 		// Depth codes in 32-bit texels, which the page draw writes through atomics.
 		let pool: ghi::BaseImageHandle = context
 			.build_image(
-				ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::Storage | ghi::Uses::Atomic | ghi::Uses::Image)
-					.name("Virtual Shadow Pool")
-					.extent(Extent::square(pages_per_row * VIRTUAL_SHADOW_PAGE_TEXELS)),
+				ghi::resources::image::Builder::new(
+					ghi::Formats::U32,
+					ghi::Uses::Storage | ghi::Uses::Atomic | ghi::Uses::Image,
+				)
+				.name("Virtual Shadow Pool")
+				.extent(Extent::square(pages_per_row * VIRTUAL_SHADOW_PAGE_TEXELS)),
 			)
 			.into();
 
@@ -318,6 +323,7 @@ impl VirtualShadowMaps {
 					VIRTUAL_SHADOW_LEVELS,
 					minimum_caster_extent,
 					VIRTUAL_SHADOW_RESOLUTION as f32,
+					Extent::square(VIRTUAL_SHADOW_RESOLUTION),
 				);
 				r.end_render_pass();
 				c.end_region();

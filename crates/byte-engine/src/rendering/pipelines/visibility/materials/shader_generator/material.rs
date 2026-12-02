@@ -21,6 +21,9 @@ struct MaterialStage<'a> {
 	features: MaterialReconstructionFeatures,
 	/// Whether the stage shades a ray tracing hit rather than a pixel.
 	hit: bool,
+	/// Whether texture reads for the current surface channel should use anisotropic filtering (`base_color` and
+	/// `normal`) or isotropic explicit-LOD filtering (`roughness`, `occlusion`, `metalness`, etc.).
+	anisotropic: bool,
 }
 
 impl<'a> MaterialStage<'a> {
@@ -167,6 +170,19 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 			.differences
 			.expect("The material stage measures how position and texture coordinates change across the pixel.");
 
+		if !self.anisotropic && !self.hit {
+			return Ok(Node::call(
+				"sample_material_isotropic",
+				vec![
+					Node::member_expression("scene"),
+					material_texture(Node::member_expression("material"), slot),
+					coordinates.value,
+					along_x,
+					along_y,
+				],
+			));
+		}
+
 		Ok(Node::call(
 			"sample_texture_2d_array_grad",
 			vec![
@@ -213,14 +229,12 @@ impl<'a> Stage<'a> for CoverageStage<'a> {
 			Node::accessor(scene_member("materials"), Node::member_expression("materials")),
 			Node::sentence(vec![Node::member_expression("material_index")]),
 		);
-		// A raster fragment samples with the derivatives the rasterizer computes.
+		// Sample isotropically with explicit mip LOD so masked alpha-test bypasses 16x anisotropy on `scene.textures`.
 		Ok(Node::call(
-			"sample",
+			"coverage_sample",
 			vec![
-				Node::accessor(
-					scene_member("textures"),
-					Node::sentence(vec![material_texture(material, slot)]),
-				),
+				Node::member_expression("scene"),
+				material_texture(material, slot),
 				coordinates.value,
 			],
 		))
@@ -409,12 +423,16 @@ pub(super) fn material_body<'a>(
 			parameters,
 			features: MaterialReconstructionFeatures::default(),
 			hit: false,
+			anisotropic: true,
 		},
 	);
 	let mut statements = Vec::with_capacity(graph.nodes().len() + 6);
 
 	let base_color = value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR)?;
 	let base_color = lowering.addressable(base_color);
+	// Auxiliary channels (opacity, metalness, roughness, occlusion, emission, transmission, translucency, subsurface)
+	// sample isotropically via explicit mip LOD to avoid anisotropic filtering overhead on scalar/auxiliary maps.
+	lowering.stage().anisotropic = false;
 	let opacity = value_or_default(&mut lowering, surface.opacity, bemx::Surface::DEFAULT_OPACITY)?;
 	let albedo = Node::call(
 		"vec4f",
@@ -470,6 +488,7 @@ pub(super) fn material_body<'a>(
 	}
 
 	if let Some(normal) = surface.normal {
+		lowering.stage().anisotropic = true;
 		let tangent = match lowering.tangent_normal(normal)? {
 			// A normal map already holds the normal in the tangent frame the suffix rotates it out of.
 			Some(tangent) => tangent.syntax,
@@ -518,6 +537,7 @@ pub(super) fn material_hit_body<'a>(
 			parameters,
 			features: MaterialReconstructionFeatures::default(),
 			hit: true,
+			anisotropic: true,
 		},
 	);
 	let mut statements = Vec::with_capacity(graph.nodes().len() + 3);

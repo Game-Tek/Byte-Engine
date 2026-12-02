@@ -471,6 +471,19 @@ impl<'a> Compiler<'a> {
 					mask,
 				}))
 			}
+			"dfdx" | "dfdy" | "fwidth" => {
+				let value = self.compile_value_expression(&arguments[0], &return_type)?;
+				let kind = match name {
+					"dfdx" => ScreenDerivativeKind::Dfdx,
+					"dfdy" => ScreenDerivativeKind::Dfdy,
+					_ => ScreenDerivativeKind::Fwidth,
+				};
+				Ok(self.emit_cold_to(|register| ColdInstruction::ScreenDerivative {
+					register,
+					value,
+					kind,
+				}))
+			}
 			_ => Err(VmError::UnsupportedExpression {
 				message: format!("Unsupported intrinsic `{}`", name),
 			}),
@@ -700,7 +713,6 @@ fn unary_intrinsic_op(name: &str) -> Option<ScalarUnaryOperator> {
 		"radians" => ScalarUnaryOperator::Radians,
 		"inversesqrt" => ScalarUnaryOperator::InverseSqrt,
 		"log2" => ScalarUnaryOperator::Log2,
-		"fwidth" => ScalarUnaryOperator::Fwidth,
 		"find_lsb" => ScalarUnaryOperator::FindLsb,
 		_ => return None,
 	})

@@ -65,3 +65,103 @@ pub(super) fn depth_pyramid_level_edges_rewrite_only_the_last_column_and_row() {
 		}
 	}
 }
+
+/// Verifies the single-pass `depth-pyramid-tail.besl` patches odd-edge leftovers of `source_level` from `edge_source`
+/// and reduces all remaining mips down to 1x1 in one 16x16 workgroup, matching repeated `nearest_nonzero` reductions.
+#[test]
+pub(super) fn depth_pyramid_tail_reduces_full_tail_and_patches_source_edges_in_one_pass() {
+	let program = asset!("depth-pyramid-tail.besl");
+	let nearest = |a: f32, b: f32| match (a == 0.0, b == 0.0) {
+		(true, _) => b,
+		(_, true) => a,
+		_ => a.min(b),
+	};
+	let reduce_cpu = |src: &[f32], sw: u32, sh: u32| -> (Vec<f32>, u32, u32) {
+		let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+		let mut out = vec![0.0f32; (dw * dh) as usize];
+		for y in 0..dh {
+			for x in 0..dw {
+				let fx = x * 2;
+				let fy = y * 2;
+				let lx = if x + 1 == dw { sw - 1 } else { fx + 1 };
+				let ly = if y + 1 == dh { sh - 1 } else { fy + 1 };
+				let mut d = 0.0f32;
+				for sy in fy..=ly {
+					for sx in fx..=lx {
+						d = nearest(d, src[(sy * sw + sx) as usize]);
+					}
+				}
+				out[(y * dw + x) as usize] = d;
+			}
+		}
+		(out, dw, dh)
+	};
+
+	// Edge source 20x11 (odd height) -> source_level 10x5 -> tail mips 5x2, 2x1, 1x1 (3 tail levels).
+	let (ew, eh) = (20u32, 11u32);
+	let edge_src: Vec<f32> = (0..ew * eh)
+		.map(|i| if i % 7 == 0 { 0.0 } else { 1.0 + ((i * 13) % 41) as f32 })
+		.collect();
+	let (expected_src, sw, sh) = reduce_cpu(&edge_src, ew, eh);
+	// Corrupt the last row of source_level to verify `fix_source_edges` recomputes and writes it back from edge_source.
+	let mut initial_src = expected_src.clone();
+	for x in 0..sw {
+		initial_src[((sh - 1) * sw + x) as usize] = 999.0;
+	}
+
+	let to_tex = |data: &[f32], w: u32, h: u32| {
+		let texels: Vec<[f32; 4]> = data.iter().map(|&d| [d, 0.0, 0.0, 1.0]).collect();
+		Texture::from_texels(w, h, &texels)
+	};
+	let mut edge_tex = to_tex(&edge_src, ew, eh);
+	let mut src_tex = to_tex(&initial_src, sw, sh);
+	let mut tail_texs = [
+		empty_image(5, 2),
+		empty_image(2, 1),
+		empty_image(1, 1),
+		empty_image(1, 1),
+		empty_image(1, 1),
+		empty_image(1, 1),
+		empty_image(1, 1),
+		empty_image(1, 1),
+	];
+
+	let mut push_constant = program.push_constant_buffer();
+	push_constant.write("tail_levels", Value::U32(3)).expect("tail_levels");
+	push_constant
+		.write("fix_source_edges", Value::U32(1))
+		.expect("fix_source_edges");
+	let mut descriptors = program.bindings();
+	descriptors.bind_image("edge_source", &mut edge_tex);
+	descriptors.bind_image("source_level", &mut src_tex);
+	for (i, tex) in tail_texs.iter_mut().enumerate() {
+		descriptors.bind_image(format!("level_{i}").as_str(), tex);
+	}
+	descriptors.bind_push_constant(&mut push_constant);
+	run_workgroup_containing::<256>(&program, descriptors, 16, [0, 0]);
+
+	// Source level's corrupted last row must be repaired to match `expected_src`.
+	for y in 0..sh {
+		for x in 0..sw {
+			assert_eq!(rgba(&src_tex, [x, y])[0], expected_src[(y * sw + x) as usize]);
+		}
+	}
+	// Each tail mip must match CPU reduction down to 1x1.
+	let mut cur = expected_src;
+	let (mut cw, mut ch) = (sw, sh);
+	for (level, tex) in tail_texs.iter().take(3).enumerate() {
+		let (next, nw, nh) = reduce_cpu(&cur, cw, ch);
+		for y in 0..nh {
+			for x in 0..nw {
+				assert_eq!(
+					rgba(tex, [x, y])[0],
+					next[(y * nw + x) as usize],
+					"tail level {level} at ({x}, {y})"
+				);
+			}
+		}
+		cur = next;
+		cw = nw;
+		ch = nh;
+	}
+}

@@ -76,6 +76,8 @@ layouts! {
 	MATERIAL_EVALUATION, "layouts::material_evaluation::MaterialEvaluation";
 	/// The per-sink set the deferred lighting shader reads the G-buffer's attachments through.
 	GBUFFER, "layouts::gbuffer::GBuffer";
+	/// The per-sink set of half-resolution deferred transparent reflections.
+	TRANSPARENT_REFLECTIONS, "layouts::transparent_reflections::TransparentReflections";
 	/// The screen view constants at half the sink resolution, which the min depth pyramid, ambient occlusion, and backdrop
 	/// passes share.
 	HALF_RESOLUTION_VIEW, "layouts::half_resolution_view::HalfResolutionView";
@@ -93,6 +95,8 @@ layouts! {
 	/// The set each min depth pyramid mip past the first pass's, and the edges of the first pass's, are reduced from the
 	/// mip above through.
 	DEPTH_PYRAMID_LEVEL, "layouts::depth_pyramid::DepthPyramidLevel";
+	/// The set the single-pass min depth pyramid tail reduces up to eight mips down to 1x1 through.
+	DEPTH_PYRAMID_TAIL, "layouts::depth_pyramid::DepthPyramidTail";
 	/// The per-sink set the reflection light pyramid's first mip is built from the previous frame's lit image through.
 	REFLECTION_LIGHT_PYRAMID, "layouts::reflection_light_pyramid::ReflectionLightPyramid";
 	/// The set each later mip of the reflection light pyramid is built from the one above it through.

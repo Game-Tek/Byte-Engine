@@ -1015,7 +1015,10 @@ fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
 				let uv: [u8; 4] = bytemuck::pod_read_unaligned(
 					&backing[streams.uvs.start + vertex * VERTEX_UV_BUFFER_STRIDE as usize..][..4],
 				);
-				let local = ShaderMeshletVertex::new(position, level.bounding_sphere, uv);
+				let normal: [u16; 2] = bytemuck::pod_read_unaligned(
+					&backing[streams.normals.start + vertex * VERTEX_NORMAL_BUFFER_STRIDE as usize..][..4],
+				);
+				let local = ShaderMeshletVertex::new(position, level.bounding_sphere, uv, normal);
 				backing[streams.meshlet_vertices.start + entry * VERTEX_STRIDE..][..VERTEX_STRIDE]
 					.copy_from_slice(bytemuck::bytes_of(&local));
 			}
@@ -1567,6 +1570,7 @@ mod tests {
 			let meshlets: Vec<ShaderMeshletData> = bytemuck::pod_collect_to_vec(&bytes[streams.meshlets.clone()]);
 			let indices: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes[streams.vertex_indices.clone()]);
 			let positions: Vec<[f32; 3]> = bytemuck::pod_collect_to_vec(&bytes[streams.positions.clone()]);
+			let normals: Vec<[u16; 2]> = bytemuck::pod_collect_to_vec(&bytes[streams.normals.clone()]);
 			let uvs: Vec<[u8; 4]> = bytemuck::pod_collect_to_vec(&bytes[streams.uvs.clone()]);
 			let local: Vec<ShaderMeshletVertex> = bytemuck::pod_collect_to_vec(&bytes[streams.meshlet_vertices.clone()]);
 
@@ -1588,6 +1592,7 @@ mod tests {
 						assert!((decoded - exact).abs() <= tolerance, "{decoded} is not {exact}");
 					}
 					assert_eq!(vertex.uv, uvs[source]);
+					assert_eq!(vertex.normal, normals[source]);
 				}
 			}
 		});

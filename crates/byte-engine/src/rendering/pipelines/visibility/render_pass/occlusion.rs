@@ -27,15 +27,15 @@ pub(crate) const MAX_DEPTH_PYRAMID_HEIGHT: u32 = 256;
 /// Mip zero through the 2x1 level. `meshlet-task.besl` spells the last level as `OCCLUSION_PYRAMID_LAST_LEVEL`.
 pub(crate) const MAX_DEPTH_PYRAMID_MIP_COUNT: u32 = 9;
 const _: () = assert!(MAX_DEPTH_PYRAMID_WIDTH >> (MAX_DEPTH_PYRAMID_MIP_COUNT - 1) == 2);
-/// The build's first stage seeds mip zero in 16x16 blocks and reduces each block through workgroup memory to one
-/// texel of mip four, so mip zero must be whole blocks; the second stage takes mip four, 32x16, to the top in one
-/// 16x8 workgroup. `hiz-base.besl` and `hiz-tail.besl` spell these shapes.
-const BASE_LEVELS: usize = 5;
-const BASE_BLOCK: u32 = 16;
+/// The build's first stage seeds mip zero in 8x8 blocks (2,048 workgroups) and reduces each block through subgroup
+/// shuffles to one texel of mip three (64x32); the second stage takes mip three to the 2x1 top in one 16x8 workgroup.
+/// `hiz-base.besl` and `hiz-tail.besl` spell these shapes.
+const BASE_LEVELS: usize = 4;
+const BASE_BLOCK: u32 = 8;
 const _: () =
 	assert!(MAX_DEPTH_PYRAMID_WIDTH.is_multiple_of(BASE_BLOCK) && MAX_DEPTH_PYRAMID_HEIGHT.is_multiple_of(BASE_BLOCK));
 const _: () =
-	assert!(MAX_DEPTH_PYRAMID_WIDTH >> (BASE_LEVELS - 1) == 32 && MAX_DEPTH_PYRAMID_HEIGHT >> (BASE_LEVELS - 1) == 16);
+	assert!(MAX_DEPTH_PYRAMID_WIDTH >> (BASE_LEVELS - 1) == 64 && MAX_DEPTH_PYRAMID_HEIGHT >> (BASE_LEVELS - 1) == 32);
 
 /// The pyramid's levels, as `layouts/hiz_base.besl` and `layouts/hiz_tail.besl` name the image each one is written
 /// through. The base stage writes the first [`BASE_LEVELS`] and the tail stage the rest.
@@ -109,8 +109,9 @@ impl OcclusionCulling {
 				.name("Occlusion Visibility")
 				.length(meshlet_groups as usize),
 		);
-		let kept_meshlets = context
-			.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Kept Meshlets"));
+		let kept_meshlets = context.build_buffer(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Kept Meshlets"),
+		);
 		let kept_meshlets_readback = context.build_buffer(super::readback_buffer("Kept Meshlets Readback"));
 		let descriptor_set =
 			set_layouts::create_set(context, set_layouts::OCCLUSION, "Occlusion Culling Descriptor Set", |set| {
@@ -197,8 +198,8 @@ impl OcclusionCulling {
 				label: "Max Depth Pyramid Tail",
 				pipeline: tail,
 				descriptor_sets: [tail_set],
-				extent: Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT).mip(BASE_LEVELS as u32),
-				workgroup: Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT).mip(BASE_LEVELS as u32),
+				extent: Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT).mip(BASE_LEVELS as u32 + 1),
+				workgroup: Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT).mip(BASE_LEVELS as u32 + 1),
 			},
 		];
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {

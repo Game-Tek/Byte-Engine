@@ -8,6 +8,22 @@ impl crate::submission::command_buffer::RasterizationRenderPassMode for CommandB
 		self.record_pipeline_bind(vk::PipelineBindPoint::GRAPHICS, pipeline_handle)
 	}
 
+	#[allow(unreachable_code)]
+	fn bind_tile_pipeline(
+		&mut self,
+		_: graphics_hardware_interface::PipelineHandle,
+	) -> &mut (
+		impl crate::submission::command_buffer::BoundPipelineLayoutMode
+		+ crate::submission::command_buffer::RasterizationRenderPassMode
+	) {
+		crate::resources::pipelines::tile::unsupported("Vulkan");
+		self
+	}
+
+	fn dispatch_tile_threads(&mut self) {
+		crate::resources::pipelines::tile::unsupported("Vulkan");
+	}
+
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[crate::BufferDescriptor]) {
 		let handles = buffer_descriptors
 			.iter()

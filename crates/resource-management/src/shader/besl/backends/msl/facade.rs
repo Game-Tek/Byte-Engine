@@ -128,6 +128,7 @@ pub(crate) struct MeshStageContext {
 	/// Mesh output fields in declaration order, each with whether it belongs to `VertexOutput` instead of
 	/// `PrimitiveOutput`.
 	pub(crate) mesh_output_fields: Vec<(bool, String)>,
+	pub(crate) workgroups: Vec<StageWorkgroup>,
 	pub(crate) maximum_vertices: u32,
 	pub(crate) maximum_primitives: u32,
 }
@@ -147,16 +148,19 @@ pub(crate) struct StageWorkgroup {
 	pub(crate) count: Option<usize>,
 }
 
-/// The `TileStageContext` struct carries what a tile function's writes need: its tile, and its outputs, whose count
-/// decides whether a write must keep the other outputs of the pixel.
+/// The `TileStageContext` struct carries what a tile function's imageblock reads and writes need: its tile size, its
+/// thread count, the number of distinct color members in `_besl_tile_outputs` (which decides whether a write must keep
+/// the other members of the pixel), and the imageblock member name of each `InputAttachment` binding.
 #[derive(Clone, Debug)]
 pub(crate) struct TileStageContext {
 	/// Pixels along each edge of a tile.
 	pub(crate) tile: u32,
 	/// Threads along each edge of a tile.
 	pub(crate) threads: u32,
-	/// How many outputs the shader writes.
-	pub(crate) output_count: usize,
+	/// Total distinct color fields in `_besl_tile_outputs` (outputs plus non-overlapping input attachments).
+	pub(crate) imageblock_field_count: usize,
+	/// Maps each reachable `InputAttachment` binding node to its member name in `_besl_tile_outputs`.
+	pub(crate) input_attachment_fields: Vec<(besl::NodeId, String)>,
 }
 
 #[derive(Clone, Debug)]

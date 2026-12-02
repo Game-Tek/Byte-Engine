@@ -1213,6 +1213,11 @@ pub mod benchmarks {
 		voice::Voice,
 	};
 
+	/// A point source at `position` in its microphone's space, heard by a microphone without a front.
+	fn point(position: [f32; 3]) -> Placement {
+		Placement::at(position, spatial::Front::POINT)
+	}
+
 	pub const PERIOD_SIZE: usize = 256;
 
 	/// The `AudioGraphBenchmark` enum selects one representative runtime graph and the output it mixes into.
@@ -1260,8 +1265,8 @@ pub mod benchmarks {
 					(ChannelLayout::Mono, 1, Placement::NonDiegetic)
 				}
 				StereoMusic => (ChannelLayout::Stereo, 2, Placement::NonDiegetic),
-				PositionedStereo => (ChannelLayout::Stereo, 2, Placement::At([3.0, 0.0, 4.0])),
-				PositionedFivePointOne | PairCrossingRamp => (ChannelLayout::FivePointOne, 1, Placement::At([3.0, 0.0, 4.0])),
+				PositionedStereo => (ChannelLayout::Stereo, 2, point([3.0, 0.0, 4.0])),
+				PositionedFivePointOne | PairCrossingRamp => (ChannelLayout::FivePointOne, 1, point([3.0, 0.0, 4.0])),
 				AmbientVolume => (
 					ChannelLayout::FivePointOne,
 					2,
@@ -1296,8 +1301,7 @@ pub mod benchmarks {
 			let sample = AudioSampleLease::for_benchmark(source_rate, channels, &samples);
 			let mix_inputs = spatial::mix_inputs(layout, placement, channels);
 			let pan = spatial::pan(layout, placement, channels);
-			let crossing = matches!(benchmark, PairCrossingRamp)
-				.then_some([Placement::At([3.0, 0.0, 4.0]), Placement::At([4.0, 0.0, -3.0])]);
+			let crossing = matches!(benchmark, PairCrossingRamp).then_some([point([3.0, 0.0, 4.0]), point([4.0, 0.0, -3.0])]);
 			let mut state = Self {
 				player: AudioGraphPlayer::new(Voice::new(0, 0), sample, render_plan, pan, mix_inputs, Gains::new(pan)),
 				layout,
@@ -1365,6 +1369,11 @@ mod tests {
 		spatial::{self, Placement},
 		voice::Voice,
 	};
+
+	/// A point source at `position` in its microphone's space, heard by a microphone without a front.
+	fn point(position: [f32; 3]) -> Placement {
+		Placement::at(position, spatial::Front::POINT)
+	}
 
 	#[derive(Clone)]
 	struct ConstantGenerator {
@@ -1791,13 +1800,13 @@ mod tests {
 
 	#[test]
 	fn positioned_stereo_plays_as_one_point() {
-		let mut player = one_shot(ChannelLayout::Stereo, Placement::At([0.0, 0.0, 2.0]), 2, &stereo(1, 1.0, 0.0), []);
+		let mut player = one_shot(ChannelLayout::Stereo, point([0.0, 0.0, 2.0]), 2, &stereo(1, 1.0, 0.0), []);
 		let gain = 0.5 * 0.5 * std::f32::consts::FRAC_1_SQRT_2;
 
 		assert_samples_close(render_frames::<2>(&mut player, 1).as_flattened(), &[gain, gain]);
 
 		// Processed stereo averages its planar runs the same way.
-		let placement = Placement::At([0.0, 0.0, 2.0]);
+		let placement = point([0.0, 0.0, 2.0]);
 		let mut processed = one_shot(ChannelLayout::Stereo, placement, 2, &stereo(1, 1.0, 0.0), [AudioProcessor::Gain(1.0)]);
 
 		assert_samples_close(render_frames::<2>(&mut processed, 1).as_flattened(), &[gain, gain]);
@@ -1834,7 +1843,7 @@ mod tests {
 
 		player
 			.gains
-			.retarget(spatial::pan(ChannelLayout::Stereo, Placement::At([0.0, 0.0, 1.0]), 1));
+			.retarget(spatial::pan(ChannelLayout::Stereo, point([0.0, 0.0, 1.0]), 1));
 		let heard = render_frames::<2>(&mut player, 2);
 
 		assert!(heard[1][0] > 0.0);
@@ -1843,8 +1852,8 @@ mod tests {
 
 	#[test]
 	fn crossing_into_another_speaker_pair_fades_one_pair_out_and_the_other_in() {
-		let mut gains = Gains::new(spatial::pan(ChannelLayout::FivePointOne, Placement::At([0.0, 0.0, 1.0]), 1));
-		gains.retarget(spatial::pan(ChannelLayout::FivePointOne, Placement::At([0.0, 0.0, -1.0]), 1));
+		let mut gains = Gains::new(spatial::pan(ChannelLayout::FivePointOne, point([0.0, 0.0, 1.0]), 1));
+		gains.retarget(spatial::pan(ChannelLayout::FivePointOne, point([0.0, 0.0, -1.0]), 1));
 
 		let period = gains.period(4);
 

@@ -9,7 +9,7 @@ impl<'p> Generator<'p> {
 			besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
 				intrinsic, arguments, ..
 			}) => match program.name(*intrinsic) {
-				Some("output_extent") => true,
+				Some("output_extent" | "load") => true,
 				Some("write") => arguments
 					.first()
 					.and_then(|node| besl::referenced_output(program, node))

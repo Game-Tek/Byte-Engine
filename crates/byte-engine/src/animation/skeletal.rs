@@ -1,7 +1,7 @@
 use math::AffineMatrix;
 use resource_management::resources::{
-	geometry::animation::{Animation, Curve, CurveComponents},
-	geometry::skeleton::{LocalTransform, Skeleton},
+	geometry::animation::{Animation, Curve, CurveComponents, NodeTrack},
+	geometry::skeleton::{LocalTransform, Skeleton, SkeletonNode},
 };
 
 use super::math::{CurveInterpolation, CurveValue, KeySpan, interpolate};
@@ -13,11 +13,18 @@ use super::math::{CurveInterpolation, CurveValue, KeySpan, interpolate};
 /// Next, blend or inertialize the local pose before calling
 /// [`write_global_pose`].
 pub fn sample_local_pose(animation: &Animation, time: f32, output: &mut Vec<LocalTransform>) {
-	let source_skeleton = animation.skeleton.resource();
-	output.clear();
-	output.extend(source_skeleton.nodes.iter().map(|node| node.rest_local));
+	sample_tracks(&animation.skeleton.resource().nodes, &animation.tracks, time, output);
+}
 
-	for track in &animation.tracks {
+/// Samples `tracks` at `time` into a complete local pose of the skeleton `nodes` form, as [`sample_local_pose`]
+/// does for a solved clip.
+///
+/// Bake steps use it on a clip model, whose skeleton isn't solved yet.
+pub(crate) fn sample_tracks(nodes: &[SkeletonNode], tracks: &[NodeTrack], time: f32, output: &mut Vec<LocalTransform>) {
+	output.clear();
+	output.extend(nodes.iter().map(|node| node.rest_local));
+
+	for track in tracks {
 		let Some(local) = output.get_mut(track.node as usize) else {
 			continue;
 		};

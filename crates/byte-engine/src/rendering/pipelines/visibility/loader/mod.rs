@@ -36,7 +36,7 @@ use utils::Extent;
 use utils::hash::{HashMap, HashSet};
 
 use super::materials::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UberVariant,
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UberVariant,
 };
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, MeshData, PreparedLevels, PreparedMesh,
@@ -236,6 +236,8 @@ pub(crate) struct ResidentMaterial {
 	/// Whether the material's graph reads the opaque scene behind its surface, which the transparent phase copies only
 	/// for such materials.
 	pub(crate) reads_backdrop: bool,
+	/// Whether the material's graph sets `subsurface_radius`.
+	pub(crate) scatters: bool,
 }
 
 /// The `DynamicParameter` struct is one value parameter of a material that the application can change at runtime.
@@ -372,9 +374,10 @@ pub(crate) enum VisibilityResident {
 		keys: Box<[u32]>,
 		pipeline: PipelineRef,
 	},
-	/// The deferred lighting pipeline, which may still be compiling.
+	/// The deferred lighting pipelines (primary and additive local lights), which may still be compiling.
 	LightingShader {
 		pipeline: PipelineRef,
+		local_pipeline: PipelineRef,
 	},
 }
 
@@ -434,9 +437,10 @@ pub(crate) enum VisibilityLoaderEvent {
 	DisplacementShaderUnavailable {
 		error: LoadError,
 	},
-	/// The deferred lighting shader compiled.
+	/// The deferred lighting shaders compiled.
 	LightingShaderReady {
 		pipeline: ghi::PipelineHandle,
+		local_pipeline: ghi::PipelineHandle,
 	},
 	/// The deferred lighting shader failed to load or compile. A deferred bake draws no frame without it.
 	LightingShaderUnavailable {
@@ -517,7 +521,7 @@ pub(crate) struct VisibilityLoaderClient {
 	/// The latest displacement shader, until its pipeline compiles.
 	displacement_shader: Option<UberShaderPublication>,
 	/// The deferred lighting pipeline, until it compiles.
-	lighting_shader: Option<PipelineRef>,
+	lighting_shader: Option<[PipelineRef; 2]>,
 	/// Reports rebaked material variants, so their materials load again.
 	resource_updates: resource_management::resource::ResourceUpdateListener,
 	/// Variants a rebake replaced while their materials were still loading, so each loads again once it is resident.
@@ -580,7 +584,7 @@ pub(super) fn coarse_first_level(extent: [u32; 3], mip_count: u32) -> u32 {
 pub(crate) fn material_sampler() -> ghi::resources::sampler::Builder {
 	ghi::resources::sampler::Builder::new()
 		.addressing_mode(ghi::SamplerAddressingModes::Repeat)
-		.anisotropy(16.0)
+		.anisotropy(4.0)
 }
 
 /// Returns whether an image can safely provide the normalized Type C IES intensity-map contract.
@@ -863,8 +867,11 @@ impl VisibilityLoaderClient {
 						self.displacement_shader = Some(UberShaderPublication { keys, pipeline });
 						continue;
 					}
-					VisibilityResident::LightingShader { pipeline } => {
-						self.lighting_shader = Some(pipeline);
+					VisibilityResident::LightingShader {
+						pipeline,
+						local_pipeline,
+					} => {
+						self.lighting_shader = Some([pipeline, local_pipeline]);
 						continue;
 					}
 					VisibilityResident::Texture {
@@ -977,14 +984,16 @@ impl VisibilityLoaderClient {
 				}
 			}
 		}
-		if let Some(pipeline) = self.lighting_shader {
-			match pipelines.state(pipeline) {
-				PipelineState::Pending => {}
-				PipelineState::Ready(pipeline) => {
-					events.push(VisibilityLoaderEvent::LightingShaderReady { pipeline });
+		if let Some([primary, local]) = self.lighting_shader {
+			match (pipelines.state(primary), pipelines.state(local)) {
+				(PipelineState::Ready(pipeline), PipelineState::Ready(local_pipeline)) => {
+					events.push(VisibilityLoaderEvent::LightingShaderReady {
+						pipeline,
+						local_pipeline,
+					});
 					self.lighting_shader = None;
 				}
-				PipelineState::Failed => {
+				(PipelineState::Failed, _) | (_, PipelineState::Failed) => {
 					events.push(VisibilityLoaderEvent::LightingShaderUnavailable {
 						error: LoadError(
 							"Its pipeline failed to compile. The most likely cause is a lighting feature whose code the platform compiler rejects. Check the shader compilation errors logged above, fix that feature's lighting code, and bake again.".to_string(),
@@ -992,6 +1001,7 @@ impl VisibilityLoaderClient {
 					});
 					self.lighting_shader = None;
 				}
+				_ => {}
 			}
 		}
 		if let Some((_, requested)) = &self.coverage_shaders {
@@ -1350,6 +1360,10 @@ impl VisibilityLoader {
 		} = describe_material(&id, variant)?;
 		let material = variant.material.resource();
 		let reads_backdrop = material.program.reads_backdrop;
+		let scatters = material
+			.program
+			.graph()
+			.is_ok_and(|graph| graph.surface().subsurface_radius.is_some());
 		// A material bakes its evaluation shader, then a closest-hit shader when the project traces rays.
 		let shader_of = |stage| {
 			material
@@ -1383,7 +1397,11 @@ impl VisibilityLoader {
 				MaterialEvaluator::Arm(uber_arm_key(
 					material.program.identity,
 					variant.static_values().flatten().copied(),
-					UberVariant::new(matches!(alpha_mode, AlphaMode::Blend), material.program.translucent),
+					UberVariant::for_material(
+						self.material_evaluation,
+						matches!(alpha_mode, AlphaMode::Blend),
+						material.program.translucent,
+					),
 				))
 			}
 		};
@@ -1418,6 +1436,7 @@ impl VisibilityLoader {
 			parameters,
 			hit_group,
 			reads_backdrop,
+			scatters,
 		}))
 	}
 
@@ -1433,10 +1452,15 @@ impl VisibilityLoader {
 			))
 		})?;
 		let assembled = reference.resource();
-		// A deferred bake's opaque shaders are surface shaders, which draw the G-buffer in the deferred render pass.
-		let pipeline = if self.material_evaluation == MaterialEvaluationMode::Deferred && !variant.transparent {
-			self.pipeline_manager
-				.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader)
+		// A deferred bake draws both its opaque surface shaders and its transparent shaders as fragments so `Lit` stays
+		// a pure render target without storage-image writes.
+		let pipeline = if self.material_evaluation == MaterialEvaluationMode::Deferred {
+			let base = if variant.transparent {
+				super::render_pass::DEFERRED_TRANSPARENT_PIPELINE
+			} else {
+				super::render_pass::DEFERRED_SURFACE_PIPELINE
+			};
+			self.pipeline_manager.request_pipeline_with_fragment(base, &assembled.shader)
 		} else {
 			// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
 			self.pipeline_manager
@@ -1487,18 +1511,34 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads the deferred lighting shader and requests its raster pipeline, which draws it after the surface shaders in
-	/// the deferred render pass.
+	/// Loads the deferred lighting shaders (primary and additive local lights) and requests their raster pipelines,
+	/// which draw after the surface shaders in the deferred render pass.
 	async fn load_lighting_shader(&self) -> Result<VisibilityResident, LoadError> {
 		let reference: Reference<AssembledShader> = self.resource_manager.request(LIGHTING_SHADER).await.map_err(|error| {
 			LoadError(format!(
 				"Visibility could not load {LIGHTING_SHADER}. The most likely cause is resources baked with `render.material-evaluation` set to another mode. Bake them again with `render.material-evaluation` set to `deferred`. Request error: {error}"
 			))
 		})?;
+		let local_reference: Reference<AssembledShader> = self
+			.resource_manager
+			.request(LIGHTING_LOCAL_SHADER)
+			.await
+			.map_err(|error| {
+				LoadError(format!(
+					"Visibility could not load {LIGHTING_LOCAL_SHADER}. The most likely cause is resources baked before deferred local lights were split into their own shader. Bake them again with `render.material-evaluation` set to `deferred`. Request error: {error}"
+				))
+			})?;
 		let pipeline = self
 			.pipeline_manager
 			.request_pipeline_with_fragment(super::render_pass::DEFERRED_LIGHTING_PIPELINE, &reference.resource().shader);
-		Ok(VisibilityResident::LightingShader { pipeline })
+		let local_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
+			super::render_pass::DEFERRED_LIGHTING_LOCAL_PIPELINE,
+			&local_reference.resource().shader,
+		);
+		Ok(VisibilityResident::LightingShader {
+			pipeline,
+			local_pipeline,
+		})
 	}
 
 	/// Loads both coverage shaders and requests every masked raster pipeline: each pass's solid pipelines with a

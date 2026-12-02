@@ -305,7 +305,10 @@ impl AmbientOcclusionPasses {
 	) -> AmbientOcclusionStages {
 		let evaluation = match pipelines.technique {
 			TechniquePipelines::Gtao(settings, handles) => AmbientOcclusionEvaluation::Gtao(
-				self.gtao.as_ref().expect("GTAO pipelines resolve only with its pass").prepare(frame, sink, settings, handles),
+				self.gtao
+					.as_ref()
+					.expect("GTAO pipelines resolve only with its pass")
+					.prepare(frame, sink, settings, handles),
 			),
 			TechniquePipelines::Cortao(settings, handles) => AmbientOcclusionEvaluation::Cortao(
 				self.cortao
@@ -356,7 +359,8 @@ impl AmbientOcclusionDenoisePass {
 		view_descriptor_set: ghi::DescriptorSetHandle,
 		targets: AmbientOcclusionTargets,
 	) -> Self {
-		let depth_sampler = context.build_sampler(super::super::border_sampler().max_lod((MIN_DEPTH_PYRAMID_MIP_COUNT - 1) as f32));
+		let depth_sampler =
+			context.build_sampler(super::super::border_sampler().max_lod((MIN_DEPTH_PYRAMID_MIP_COUNT - 1) as f32));
 		let ao_sampler = context.build_sampler(super::super::border_sampler());
 		let blur_descriptor_set = set_layouts::create_set(
 			context,
@@ -395,7 +399,11 @@ impl AmbientOcclusionDenoisePass {
 	}
 
 	/// Returns this frame's two-stage recording for `sink`.
-	pub(in super::super) fn stages(&self, sink: &Sink, [blur, upscale]: [ghi::PipelineHandle; 2]) -> AmbientOcclusionDenoiseStages {
+	pub(in super::super) fn stages(
+		&self,
+		sink: &Sink,
+		[blur, upscale]: [ghi::PipelineHandle; 2],
+	) -> AmbientOcclusionDenoiseStages {
 		let extent = sink.extent();
 		AmbientOcclusionDenoiseStages {
 			blur: ComputeStage {

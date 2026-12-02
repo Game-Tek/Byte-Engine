@@ -1,13 +1,14 @@
-// The descriptor set of the last occlusion-pyramid pass: the level it reduces and the four levels it writes.
+// The descriptor set of the last occlusion-pyramid pass: mip three and the five levels it reduces it into.
 
 HizTail: layer {
-	// Builds the last four levels of the camera's occlusion-culling pyramid, from its 32x16 mip four down to the 2x1 top,
-	// in one 16x8 workgroup: each thread reduces one 2x2 block of mip four to a texel of mip five, kept in workgroup
-	// memory, and the workgroup reduces those in place through the remaining levels. The levels below hold 16-bit floats
-	// rounded toward the far plane, and the minimum of such values is one of them, so every level here is exact.
+	// Builds the last five levels of the camera's occlusion-culling pyramid, from its 64x32 mip three down to the 2x1
+	// top, in one 16x8 workgroup: each thread reduces a 4x4 block of mip three to four texels of mip four and one texel
+	// of mip five, then reduces mip five through subgroup shuffles and a single workgroup barrier to mips six through
+	// eight. The levels below hold 16-bit floats rounded toward the far plane, so every minimum here is exact.
 	source_level: descriptor<{ type: StorageImage<r16f>, binding: 0, access: read }>;
-	level_5: descriptor<{ type: StorageImage<r16f>, binding: 1, access: write }>;
-	level_6: descriptor<{ type: StorageImage<r16f>, binding: 2, access: write }>;
-	level_7: descriptor<{ type: StorageImage<r16f>, binding: 3, access: write }>;
-	level_8: descriptor<{ type: StorageImage<r16f>, binding: 4, access: write }>;
+	level_4: descriptor<{ type: StorageImage<r16f>, binding: 1, access: write }>;
+	level_5: descriptor<{ type: StorageImage<r16f>, binding: 2, access: write }>;
+	level_6: descriptor<{ type: StorageImage<r16f>, binding: 3, access: write }>;
+	level_7: descriptor<{ type: StorageImage<r16f>, binding: 4, access: write }>;
+	level_8: descriptor<{ type: StorageImage<r16f>, binding: 5, access: write }>;
 }

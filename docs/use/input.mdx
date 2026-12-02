@@ -116,10 +116,13 @@ Raw devices stay behind the collector.
 ## Trigger actions from the inspector
 
 An inspector-triggered action must be created through `GraphicsApplication::world`
-and have a `Name` so tools can find its target through the entity query endpoint.
+after the application starts its inspector, and have a `Name` so tools can find
+its target through the entity query endpoint. The query lists the action with an
+`action` property that names the type of value it takes, such as `Vector3`.
 
 The message endpoint accepts a `TriggerAction` message containing the target and
-a value that matches the action's type. The inspector publishes the canonical
+a value of that type. It rejects any other value with a `400` response, so your
+code never reads a value of a type the action doesn't declare. The inspector publishes the canonical
 `ActionEvent` directly to the same channel used by physical input. The message-type
 endpoint describes the supported value variants and their payload shapes.
 

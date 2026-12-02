@@ -192,6 +192,8 @@ pub struct AttachmentInformation {
 	pub(crate) first_layer: u32,
 	/// The number of array layers available to shader-selected render-target indices.
 	pub(crate) layer_count: Option<std::num::NonZeroU32>,
+	/// Whether the render pass only reads this depth attachment, allowing simultaneous shader reads alongside depth testing.
+	pub(crate) read_only: bool,
 }
 
 impl AttachmentInformation {
@@ -209,6 +211,7 @@ impl AttachmentInformation {
 			layer: None,
 			first_layer: 0,
 			layer_count: None,
+			read_only: false,
 		}
 	}
 
@@ -231,6 +234,20 @@ impl AttachmentInformation {
 	/// viewed as either linear UNORM or sRGB. The selected format must match the active raster pipeline.
 	pub fn format(mut self, format: Formats) -> Self {
 		self.format = Some(format);
+		self
+	}
+
+	/// Marks a depth attachment read-only for the pass, allowing simultaneous shader reads alongside hardware depth testing.
+	///
+	/// A read-only depth attachment must keep its prior contents via [`LoadOp::Load`] and write nothing back via
+	/// [`StoreOp::Discard`]. Every pipeline bound in the pass must disable depth writes
+	/// ([`crate::resources::pipelines::raster::Builder::depth_write`]).
+	pub fn read_only(mut self) -> Self {
+		assert!(
+			self.load == LoadOp::Load && self.store == StoreOp::Discard,
+			"Invalid read-only depth attachment. The most likely cause is attaching a read-only depth image with a clear, discard load, or store. Pass LoadOp::Load and StoreOp::Discard."
+		);
+		self.read_only = true;
 		self
 	}
 

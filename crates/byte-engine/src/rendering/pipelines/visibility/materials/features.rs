@@ -12,8 +12,8 @@ use besl::parser::{ElseBranch, Expressions, Node, Nodes};
 use resource_management::parameters::Parameters;
 use resource_management::shader::program::ProgramTransform;
 
-use crate::rendering::shaders::common_shader_generator::common_shader_module;
 use crate::rendering::debug::debug_views::DEBUG_VIEWS_ENABLED_PARAMETER;
+use crate::rendering::shaders::common_shader_generator::common_shader_module;
 
 /// The subtree of the parameters the features, and the rest of rendering, are read from.
 pub const RENDER_PARAMETERS: &str = "render";
@@ -33,9 +33,17 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 /// material evaluation run them.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
-/// The raster pipelines and the vertex shader of `deferred` material evaluation's render pass, named as their assets'
-/// stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
-pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-vertex"];
+/// The raster and compute pipelines and the vertex shader of `deferred` material evaluation's render pass, named as
+/// their assets' stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
+pub(crate) const DEFERRED_PIPELINES: [&str; 7] = [
+	"deferred-surface",
+	"deferred-lighting",
+	"deferred-lighting-local",
+	"deferred-transparent",
+	"deferred-vertex",
+	"transparent-ssr-trace",
+	"transparent-ssr-composite",
+];
 
 /// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
 /// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
@@ -57,6 +65,22 @@ pub(crate) const SSGI_PIPELINES: [&str; 2] = ["ssgi-trace", "ssgi-temporal"];
 
 /// The spreading pipeline, named as `Pipelines::request` takes it.
 pub(crate) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];
+
+/// The compute and raster pipelines and shaders only virtual shadow maps use, named as their assets' stems.
+pub(crate) const VIRTUAL_SHADOW_PIPELINES: [&str; 12] = [
+	"virtual-shadow-free",
+	"virtual-shadow-invalidate",
+	"virtual-shadow-mark",
+	"virtual-shadow-find-free",
+	"virtual-shadow-allocate",
+	"virtual-shadow-clear",
+	"virtual-shadow-hierarchy",
+	"virtual-shadow-cells",
+	"virtual-shadow",
+	"double-sided-virtual-shadow",
+	"virtual-shadow-mesh",
+	"virtual-shadow-fragment",
+];
 
 /// The surfel GI compute pipelines, named as `Pipelines::request` takes them: the frame-wide grid stages, the trace,
 /// the support check, the estimate update, and the allocation of the hits' spawns, in recording order, then each sink's
@@ -240,6 +264,14 @@ impl UberVariant {
 		}
 	}
 
+	/// Returns the variant that shades a material in `mode`, given whether it is blended (`transparent`) and
+	/// `translucent`. In [`MaterialEvaluationMode::Deferred`], opaque surface shaders only write the G-buffer (no
+	/// lighting), so all opaque materials share one surface draw (`Self::BACKGROUND`) regardless of translucency.
+	pub(crate) const fn for_material(mode: MaterialEvaluationMode, transparent: bool, translucent: bool) -> Self {
+		let split_translucent = transparent || !matches!(mode, MaterialEvaluationMode::Deferred);
+		Self::new(transparent, translucent && split_translucent)
+	}
+
 	/// Returns the variant whose shader holds the arm `key` of a material of the transparent phase when `transparent`
 	/// is set, of the opaque one otherwise. The key's lowest bit marks a translucent material; see
 	/// [`super::shader_generator::uber_arm_key`].
@@ -281,12 +313,16 @@ pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[2];
 /// with the uber shaders, though it holds no material's arm.
 pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[7];
 
+/// The ID of the deferred local-lights shader, drawn additively after [`LIGHTING_SHADER`] only when a frame has local
+/// lights, keeping the local-light shadow filters out of the primary lighting shader's register footprint.
+pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[8];
+
 /// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`].
 const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1;
 
 /// Every assembled shader: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`], which every mode bakes, then the
-/// [`UBER_MATERIAL_SHADERS`], then the [`LIGHTING_SHADER`].
-const ASSEMBLED_SHADERS: [&str; 8] = [
+/// [`UBER_MATERIAL_SHADERS`], then [`LIGHTING_SHADER`] and [`LIGHTING_LOCAL_SHADER`].
+const ASSEMBLED_SHADERS: [&str; 9] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/displacement.uber",
@@ -295,6 +331,7 @@ const ASSEMBLED_SHADERS: [&str; 8] = [
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
 	"byte_engine/rendering/visibility/material-lighting.uber",
+	"byte_engine/rendering/visibility/material-lighting-local.uber",
 ];
 
 /// The `VisibilityFeatures` struct records which optional visibility features a project builds into its shaders.
@@ -326,6 +363,9 @@ pub struct VisibilityFeatures {
 	pub baked_gi: bool,
 	/// Whether the sun visibility resolve multiplies in the contact-shadow trace.
 	pub contact_shadows: bool,
+	/// Whether virtual shadow maps are built into the project's shaders and pipelines. When false (the default cascade
+	/// technique), virtual shadow sampling, page marking/drawing, and `OCCLUSION_PAGES` task culling are stripped.
+	pub virtual_shadows: bool,
 	/// Whether subsurface materials spread their diffuse light beneath their surface, through material evaluation's
 	/// subsurface outputs and the subsurface pass after it.
 	pub subsurface: bool,
@@ -369,6 +409,8 @@ impl Default for VisibilityFeatures {
 			probe_gi: false,
 			baked_gi: false,
 			contact_shadows: true,
+			// Cascades are the default directional shadow technique; only projects selecting `virtual` build VSM code.
+			virtual_shadows: false,
 			// Its targets and pass cost every frame, so only projects that draw skin or wax build it in.
 			subsurface: false,
 			// Most scenes have one sun, and code for more costs every pixel of the sun visibility resolve.
@@ -407,6 +449,15 @@ impl VisibilityFeatures {
 			probe_gi: built_in(PROBE_GI_ENABLED_PARAMETER, defaults.probe_gi),
 			baked_gi: built_in(BAKED_GI_ENABLED_PARAMETER, defaults.baked_gi),
 			contact_shadows: built_in(CONTACT_SHADOWS_ENABLED_PARAMETER, defaults.contact_shadows),
+			virtual_shadows: parameters
+				.get_parameter(super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER)
+				.map_or(defaults.virtual_shadows, |parameter| {
+					parameter
+						.value()
+						.parse::<super::super::DirectionalShadowTechnique>()
+						.unwrap_or_else(|error| panic!("{error}"))
+						== super::super::DirectionalShadowTechnique::Virtual
+				}),
 			subsurface: built_in(SUBSURFACE_ENABLED_PARAMETER, defaults.subsurface),
 			shadowed_suns: parameters
 				.get_parameter(DIRECTIONAL_LIGHTS_MAX_PARAMETER)
@@ -466,7 +517,7 @@ impl VisibilityFeatures {
 	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
 	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
 	/// its own.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 19] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 22] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
@@ -511,6 +562,15 @@ impl VisibilityFeatures {
 				&CONTACT_SHADOW_PIPELINES,
 				self.contact_shadows,
 			),
+			// Virtual shadow sampling (`virtual_shadows` / `virtual_shadow`) and task page culling (`OCCLUSION_PAGES`).
+			(
+				"virtual_shadows",
+				"visibility/",
+				&VIRTUAL_SHADOW_PIPELINES,
+				self.virtual_shadows,
+			),
+			("virtual_shadow", "visibility/", &[], self.virtual_shadows),
+			("OCCLUSION_PAGES", "visibility/", &[], self.virtual_shadows),
 			// Material evaluation's subsurface outputs and images all start with this prefix.
 			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
 			// The sun visibility resolve and the contact-shadow trace resolve the suns after the first in blocks that read
@@ -568,6 +628,9 @@ impl VisibilityFeatures {
 			if !built_in {
 				remove_statements_reading(statements, member);
 			}
+		}
+		if !self.baked_gi {
+			remove_statements_reading(statements, "lightmap_");
 		}
 	}
 
@@ -628,6 +691,17 @@ impl ProgramTransform for CommonShaderGenerator {
 		// A feature's code sits in `main`; helpers it alone calls drop out because backends emit only what `main` reaches.
 		if let Some(besl::parser::Nodes::Function { statements, .. }) = root.get_mut("main").map(|main| main.node_mut()) {
 			self.features.remove_left_out_code(statements);
+		}
+		// Virtual shadow guards also live inside shared sun-shadow and fog helpers.
+		if !self.features.virtual_shadows
+			&& let Nodes::Scope { children, .. } = root.node_mut()
+		{
+			for child in children {
+				if let Nodes::Function { statements, .. } = child.node_mut() {
+					remove_statements_reading(statements, "virtual_shadows");
+					remove_statements_reading(statements, "virtual_shadow");
+				}
+			}
 		}
 		root.add(self.module.to_vec());
 		// The material prepasses compile for the project's tile threshold; a shader that never reads the constant drops
@@ -960,6 +1034,7 @@ mod tests {
 			probe_gi: false,
 			baked_gi: false,
 			contact_shadows: false,
+			virtual_shadows: false,
 			subsurface: false,
 			shadowed_suns: 1,
 			debug_views: false,
@@ -997,7 +1072,13 @@ mod tests {
 			assert!(uber.excludes(&id), "asset: {asset}");
 			assert!(deferred.excludes(&id), "asset: {asset}");
 		}
-		for asset in ["deferred-surface.pipeline", "deferred-lighting.pipeline", "deferred-vertex.besl"] {
+		for asset in [
+			"deferred-surface.pipeline",
+			"deferred-lighting.pipeline",
+			"deferred-lighting-local.pipeline",
+			"deferred-transparent.pipeline",
+			"deferred-vertex.besl",
+		] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
@@ -1012,7 +1093,12 @@ mod tests {
 		);
 		assert_eq!(
 			deferred.assembled_resources(),
-			[&every_mode[..], &UBER_MATERIAL_SHADERS[..], &[LIGHTING_SHADER]].concat()
+			[
+				&every_mode[..],
+				&UBER_MATERIAL_SHADERS[..],
+				&[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]
+			]
+			.concat()
 		);
 	}
 
@@ -1024,7 +1110,10 @@ mod tests {
 		let identities = ["pipelines", "pipeline-tiles", "uber", "deferred"].map(|value| mode(value).generator_identity());
 
 		for (index, identity) in identities.iter().enumerate() {
-			assert!(!identities[index + 1..].contains(identity), "Mode {index} shares its identity.");
+			assert!(
+				!identities[index + 1..].contains(identity),
+				"Mode {index} shares its identity."
+			);
 		}
 	}
 

@@ -69,6 +69,21 @@ baked, by BELD or by a development build of the application.
 | Stored resources | Excluding an asset doesn't remove a resource baked before. A release build, which never bakes, still loads it. |
 | No patterns | Without `assets.exclude`, or with an empty array, nothing is excluded. |
 
+## Post-processes
+
+A post-process derives extra data for one class of resource, such as
+`Animation`, after any handler bakes it and before the store writes it. The
+application installs post-processes in its baking configuration, so a debug run
+and a BELD bake apply the same ones. The engine installs none by default.
+
+| Rule | Behavior |
+| --- | --- |
+| Scope | A post-process sees every resource of its class that a bake stores: the requested resource, the other resources the bake stores, such as a model's `#skeleton`, and every part of a container. Whichever source format the resource comes from, it applies the same way. |
+| Order | The post-processes of a class run in the order they were installed. Each sees what the ones before it changed. |
+| Metadata | A post-process changes the resource's metadata, never its binary payload. |
+| Failure | A post-process that fails fails the bake, and the resource isn't stored. |
+| Freshness | Every resource records the post-processes of its class as an input. Installing, removing, or reconfiguring a post-process of a class makes every resource of that class stale. |
+
 ## Source formats
 
 The standard graphics setup bakes these formats:

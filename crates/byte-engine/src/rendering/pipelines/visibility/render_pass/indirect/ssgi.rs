@@ -19,9 +19,9 @@ use utils::Extent;
 
 use super::super::min_depth_pyramid::MinDepthPyramidPass;
 use super::super::{ComputeStage, Pipelines, SinkHistory};
-use crate::rendering::shaders::lookup_textures::BLUE_NOISE_SLICES;
-use crate::rendering::pipelines::visibility::materials::features::SSGI_PIPELINES;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::pipelines::visibility::materials::features::SSGI_PIPELINES;
+use crate::rendering::shaders::lookup_textures::BLUE_NOISE_SLICES;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The render-graph name of the diffuse light leaving opaque surfaces, which rays sample one frame later.

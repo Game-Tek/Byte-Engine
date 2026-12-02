@@ -193,17 +193,48 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			"image_load_u32" => "$i0.read($1$l0).x",
 			"fetch" if arguments.len() == 3 => "$0.read($1$,$2)",
 			"fetch" => "$0.read($1)",
+			// A tile shader reads an input attachment from the implicit imageblock at the thread's offset inside the
+			// tile; an `r32ui` attachment is a `uint` member widened to the `vec4u` `load` returns.
+			"load" if self.tile_stage_context.is_some() => {
+				let tile_context = self.tile_stage_context.as_ref().unwrap();
+				let tile = tile_context.tile;
+				let binding = besl::referenced_binding(program, &arguments[0]).expect(
+					"Tile `load` argument does not reference a binding. The most likely cause is a non-attachment argument bypassing BESL validation.",
+				);
+				let field = tile_context
+					.input_attachment_fields
+					.iter()
+					.find_map(|(node, member)| (*node == binding).then_some(member.as_str()))
+					.expect(
+						"Tile `load` argument is missing from the implicit imageblock. The most likely cause is an input attachment not collected by collect_argument_sets.",
+					);
+				let widen_u32 = program.name(*return_type) == Some("vec4u");
+				if widen_u32 {
+					string.push_str("uint4(");
+				}
+				let _ = write!(
+					string,
+					"tile_block.read(ushort2(gid.xy-threadgroup_position.xy*{tile}u)).{field}"
+				);
+				if widen_u32 {
+					string.push_str(",0u,0u,0u)");
+				}
+				""
+			}
 			// The entry point received the attachment's value at the fragment's pixel as a `[[color(n)]]` parameter; an
 			// `r32ui` one is a `uint`, which `load` widens to the `vec4u` it returns.
 			"load" if program.name(*return_type) == Some("vec4u") => "uint4($0,0u,0u,0u)",
 			"load" => "$0",
 			"texture_size" | "image_size" => "uint2($i0.get_width(),$i0.get_height())",
 			// A tile output lives in the tile's imageblock, which holds only this tile, so the write skips pixels outside
-			// the tile and past the outputs' extent. With one output the pixel's struct is the output; with several, the
-			// write keeps the pixel's other outputs.
+			// the tile and past the outputs' extent. With one imageblock field the pixel's struct is the output; with
+			// several outputs or input attachments, the write preserves the pixel's other imageblock fields.
 			"write" if self.tile_stage_context.is_some() && besl::referenced_output(program, &arguments[0]).is_some() => {
 				let tile = self.tile_stage_context.as_ref().map_or(1, |tile| tile.tile);
-				let keeps_others = self.tile_stage_context.as_ref().is_some_and(|tile| tile.output_count > 1);
+				let keeps_others = self
+					.tile_stage_context
+					.as_ref()
+					.is_some_and(|tile| tile.imageblock_field_count > 1);
 				string.push_str("{uint2 _besl_pixel=");
 				self.emit_node_string(string, &arguments[1]);
 				let _ = write!(

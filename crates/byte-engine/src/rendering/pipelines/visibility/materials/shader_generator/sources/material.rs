@@ -216,13 +216,47 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let material: Material = scene.materials.materials[mesh.material & MESH_MATERIAL_MASK];
 
 	let primitive_index_base: u32 = (meshlet.triangle_offset + meshlet_triangle_index) * 3;
-	let triangle_vertex_indices: u32[3] = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
-	// Every lane sets up its own triangle. Lanes of one SIMD group often share a triangle, but a region that only a
-	// leader lane runs issues the same instructions as one every lane runs, so sharing the setup through ballots and
-	// broadcasts only added their own cost: material evaluation ran 3 % faster without it (2026-10-05).
-	let position0: vec3f = scene.vertex_positions[triangle_vertex_indices[0]];
-	let position1: vec3f = scene.vertex_positions[triangle_vertex_indices[1]];
-	let position2: vec3f = scene.vertex_positions[triangle_vertex_indices[2]];
+	let use_local_vertices: bool = draws_local_vertices(mesh.level, meshlet.counts);
+	let triangle_vertex_indices: u32[3] = u32[3](0, 0, 0);
+	let position0: vec3f = vec3f(0.0, 0.0, 0.0);
+	let position1: vec3f = vec3f(0.0, 0.0, 0.0);
+	let position2: vec3f = vec3f(0.0, 0.0, 0.0);
+	let encoded_normal0: vec2u16 = vec2u16(0, 0);
+	let encoded_normal1: vec2u16 = vec2u16(0, 0);
+	let encoded_normal2: vec2u16 = vec2u16(0, 0);
+	let encoded_uv0: vec2f16 = vec2f16(0.0, 0.0);
+	let encoded_uv1: vec2f16 = vec2f16(0.0, 0.0);
+	let encoded_uv2: vec2f16 = vec2f16(0.0, 0.0);
+	// Non-deformed meshlets pack quantized position, UV, and octahedral normal into 16-byte `meshlet_vertices`
+	// records in meshlet-local order: 3 coalesced 128-bit loads replace `vertex_indices` + 3 scattered attribute
+	// buffers (positions, normals, UVs). Deformed instances fall back to the indexed vertex streams.
+	if (use_local_vertices) {
+		let local_base: u32 = meshlet.primitive_offset;
+		let p0: u32 = u32(scene.primitive_indices[primitive_index_base]);
+		let p1: u32 = u32(scene.primitive_indices[primitive_index_base + 1]);
+		let p2: u32 = u32(scene.primitive_indices[primitive_index_base + 2]);
+		let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
+		let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
+		let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
+		let level_sphere: vec4f = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].bounding_sphere;
+		position0 = meshlet_vertex_position_in_sphere(local0, level_sphere);
+		position1 = meshlet_vertex_position_in_sphere(local1, level_sphere);
+		position2 = meshlet_vertex_position_in_sphere(local2, level_sphere);
+		encoded_normal0 = local0.normal;
+		encoded_normal1 = local1.normal;
+		encoded_normal2 = local2.normal;
+		encoded_uv0 = local0.uv;
+		encoded_uv1 = local1.uv;
+		encoded_uv2 = local2.uv;
+	} else {
+		triangle_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+		position0 = scene.vertex_positions[triangle_vertex_indices[0]];
+		position1 = scene.vertex_positions[triangle_vertex_indices[1]];
+		position2 = scene.vertex_positions[triangle_vertex_indices[2]];
+		encoded_normal0 = scene.vertex_normals[triangle_vertex_indices[0]];
+		encoded_normal1 = scene.vertex_normals[triangle_vertex_indices[1]];
+		encoded_normal2 = scene.vertex_normals[triangle_vertex_indices[2]];
+	}
 	let model_space_vertex_positions: vec4f[3] = vec4f[3](
 		vec4f(position0.x, position0.y, position0.z, 1.0),
 		vec4f(position1.x, position1.y, position1.z, 1.0),
@@ -231,9 +265,9 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	// Octahedral decoding leaves a normal shorter than one. Interpolation below weights the normals as they are,
 	// so they are made unit length first.
 	let model_space_vertex_normals: vec3f[3] = vec3f[3](
-		normalize(decode_octahedral_normal(scene.vertex_normals[triangle_vertex_indices[0]])),
-		normalize(decode_octahedral_normal(scene.vertex_normals[triangle_vertex_indices[1]])),
-		normalize(decode_octahedral_normal(scene.vertex_normals[triangle_vertex_indices[2]]))
+		normalize(decode_octahedral_normal(encoded_normal0)),
+		normalize(decode_octahedral_normal(encoded_normal1)),
+		normalize(decode_octahedral_normal(encoded_normal2))
 	);
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
 	let model: mat4x3f = mesh.model;
@@ -539,11 +573,16 @@ material_evaluation_blended_sun: fn () -> void {
 
 pub(crate) const MATERIAL_EVALUATION_UV_SOURCE: &str = r#"
 material_evaluation_uv: fn () -> void {
-	// Runtime UVs use half-float storage and are expanded only for materials that sample them. They are interpolated,
-	// with their one-pixel differences, from the barycentrics of the prefix.
-	let vertex_uv0: vec2f = decode_f16_vec2(scene.vertex_uvs[triangle_vertex_indices[0]]);
-	let uv_edge1: vec2f = decode_f16_vec2(scene.vertex_uvs[triangle_vertex_indices[1]]) - vertex_uv0;
-	let uv_edge2: vec2f = decode_f16_vec2(scene.vertex_uvs[triangle_vertex_indices[2]]) - vertex_uv0;
+	// Runtime UVs use half-float storage and are expanded only for materials that sample them. Non-deformed meshlets
+	// already loaded `encoded_uv0..2` from `meshlet_vertices`; only deformed instances read `scene.vertex_uvs`.
+	if (!use_local_vertices) {
+		encoded_uv0 = scene.vertex_uvs[triangle_vertex_indices[0]];
+		encoded_uv1 = scene.vertex_uvs[triangle_vertex_indices[1]];
+		encoded_uv2 = scene.vertex_uvs[triangle_vertex_indices[2]];
+	}
+	let vertex_uv0: vec2f = decode_f16_vec2(encoded_uv0);
+	let uv_edge1: vec2f = decode_f16_vec2(encoded_uv1) - vertex_uv0;
+	let uv_edge2: vec2f = decode_f16_vec2(encoded_uv2) - vertex_uv0;
 	let vertex_uv: vec2f = vertex_uv0 + barycentric.x * uv_edge1 + barycentric.y * uv_edge2;
 	// A jittered frame scales the differences down to read one texture level finer. The tangent frame only reads
 	// their directions, which the scale keeps.
@@ -658,19 +697,24 @@ sample_ies_profile: fn (
 /// light the same values.
 pub(crate) const MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE: &str = r#"
 material_evaluation_surface_resolve: fn () -> void {
-	// Below zero in alpha, no lightmap lights the pixel.
+	// Below zero in alpha, no lightmap lights the pixel. Every `lightmap_*` statement is stripped when `baked_gi` is off.
+	let lightmap_enabled: bool = push_constant.indirect_diffuse == 3;
 	let lightmap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
 	if (!transparent) {
-		if (push_constant.indirect_diffuse == 3) {
+		if (lightmap_enabled) {
 			// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
 			// branch samples `lightmaps`, so a project without lightmaps drops it.
 			let lightmap_slot: u32 = (mesh.level >> 26) & 31;
 			if (lightmap_slot != 0) {
+				let lightmap_vertex_indices: u32[3] = triangle_vertex_indices;
+				if (use_local_vertices) {
+					lightmap_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+				}
 				// UNORM16 lightmap UVs, interpolated like the texture coordinates, then placed in the instance's rectangle.
 				let lightmap_scale: f32 = 1.0 / 65535.0;
-				let lightmap_encoded0: vec2u16 = scene.vertex_lightmap_uvs[triangle_vertex_indices[0]];
-				let lightmap_encoded1: vec2u16 = scene.vertex_lightmap_uvs[triangle_vertex_indices[1]];
-				let lightmap_encoded2: vec2u16 = scene.vertex_lightmap_uvs[triangle_vertex_indices[2]];
+				let lightmap_encoded0: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[0]];
+				let lightmap_encoded1: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[1]];
+				let lightmap_encoded2: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[2]];
 				let lightmap_uv0: vec2f = vec2f(f32(u32(lightmap_encoded0.x)), f32(u32(lightmap_encoded0.y))) * lightmap_scale;
 				let lightmap_uv1: vec2f = vec2f(f32(u32(lightmap_encoded1.x)), f32(u32(lightmap_encoded1.y))) * lightmap_scale;
 				let lightmap_uv2: vec2f = vec2f(f32(u32(lightmap_encoded2.x)), f32(u32(lightmap_encoded2.y))) * lightmap_scale;
@@ -707,29 +751,32 @@ material_evaluation_surface_resolve: fn () -> void {
 			* burley_transmittance(subsurface_thickness, burley_distance(subsurface_radius, albedo_rgb));
 	}
 	// A subsurface pixel leaves what the subsurface pass needs to shape its spread and color the result. Every other
-	// opaque pixel marks itself as not scattering, so the pass needs no clear.
-	if (subsurface_scatters) {
-		let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
-		write(
-			material_evaluation.subsurface_shape,
-			pixel_coordinates,
-			vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
-		);
-		write(
-			material_evaluation.subsurface_albedo,
-			pixel_coordinates,
-			vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
-		);
-	} else {
-		if (!transparent) {
-			write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+	// opaque pixel marks itself as not scattering when a frame has subsurface materials; when none are active, the
+	// subsurface pass does not run and these 62 MB/frame storage writes are skipped.
+	if (push_constant.subsurface_active) {
+		if (subsurface_scatters) {
+			let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
+			write(
+				material_evaluation.subsurface_shape,
+				pixel_coordinates,
+				vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
+			);
+			write(
+				material_evaluation.subsurface_albedo,
+				pixel_coordinates,
+				vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
+			);
+		} else {
+			if (!transparent) {
+				write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+			}
 		}
 	}
 }
 "#;
 
-pub(crate) const MATERIAL_EVALUATION_SUFFIX_SOURCE: &str = r#"
-material_evaluation_suffix: fn () -> void {
+pub(crate) const MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE: &str = r#"
+material_evaluation_suffix_direct: fn () -> void {
 	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. Ambient
 	// occlusion and the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
 	// either may be off.
@@ -740,7 +787,7 @@ material_evaluation_suffix: fn () -> void {
 	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
 	let adds_environment_diffuse: bool = true;
 	if (!transparent) {
-		if (push_constant.indirect_diffuse == 3) {
+		if (lightmap_enabled) {
 			// A lit instance's lightmap light, which the surface resolve read, replaces the environment's diffuse light.
 			// Its alpha is the share of the texel's paths that reached the environment, which occludes its reflections as
 			// the rays' hit fraction does for the other sources, or below zero where no lightmap lights the pixel.
@@ -749,7 +796,8 @@ material_evaluation_suffix: fn () -> void {
 				adds_environment_diffuse = false;
 				environment_visibility = lightmap_light.w;
 			}
-		} else if (push_constant.indirect_diffuse != 0) {
+		}
+		if (push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3) {
 			// SSGI and surfel GI both store their light in view space at half resolution. The pixel's own surface picks
 			// the history texels that lie on it. Alpha is the fraction of rays that hit, so the rest reach the
 			// environment.
@@ -803,8 +851,11 @@ material_evaluation_suffix: fn () -> void {
 		}
 	}
 	// Environment maps store arbitrary units; the intensity calibrates them to the lux their Environment requests.
+	// Skip the irradiance cubemap fetch on near-black albedo surfaces (e.g. water) and pure metals unless translucent.
 	let indirect_diffuse_radiance: vec3f = screen_space_irradiance;
-	if (adds_environment_diffuse) {
+	let has_diffuse_response: bool = max(f32(albedo.x), max(f32(albedo.y), f32(albedo.z))) * (1.0 - f32(metalness)) > 0.0001
+		|| max(f32(translucency.x), max(f32(translucency.y), f32(translucency.z))) > 0.0;
+	if (adds_environment_diffuse && has_diffuse_response) {
 		indirect_diffuse_radiance = indirect_diffuse_radiance
 			+ sample_environment_irradiance(material_evaluation, vec3f(normal)) * (material_evaluation.lighting_data.environment_intensity * environment_visibility);
 	}
@@ -863,7 +914,6 @@ material_evaluation_suffix: fn () -> void {
 			* (material_evaluation.lighting_data.environment_intensity * environment_visibility * f32(occlusion));
 	}
 	let specular: vec3f = vec3f(0.0, 0.0, 0.0);
-	let light_count: u32 = material_evaluation.lighting_data.light_count;
 	// The light table lists its directional lights first. Every pixel visits all of them, so this loop is uniform
 	// across the dispatch and reads no cluster: a scene lit only by suns never runs the cluster lookup below.
 	let directional_light_count: u32 = material_evaluation.lighting_data.directional_light_count;
@@ -952,11 +1002,21 @@ material_evaluation_suffix: fn () -> void {
 			total_irradiance = total_irradiance + irradiance;
 		}
 	}
+}
+"#;
 
+/// Evaluates the clustered local lights (point and cone) affecting this pixel, accumulating into `diffuse`, `specular`,
+/// and `total_irradiance`. Monolithic and transparent shaders inline this right after the sun loop; deferred mode moves
+/// it into a separate additive lighting draw (`material-lighting-local.uber`) so zero-local-light scenes never pay its
+/// register footprint.
+pub(crate) const MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE: &str = r#"
+material_evaluation_local_lights: fn () -> void {
+	let local_light_count: u32 = material_evaluation.lighting_data.light_count;
+	let local_directional_light_count: u32 = material_evaluation.lighting_data.directional_light_count;
 	// Local lights come after the suns. Visit only the ones the light-cluster pass bucketed into this pixel's cluster:
 	// 16 columns, 8 rows, and 24 depth slices that grow exponentially with view depth. Each cluster stores one bit per
 	// light-table entry, and never a sun's.
-	if (light_count > directional_light_count) {
+	if (local_light_count > local_directional_light_count) {
 		let cluster_column: u32 = u32(min((f32(pixel_coordinates.x) + 0.5) * 16.0 / f32(image_extent.x), 15.0));
 		let cluster_row: u32 = u32(min((f32(pixel_coordinates.y) + 0.5) * 8.0 / f32(image_extent.y), 7.0));
 		let cluster_slice: u32 = u32(clamp(
@@ -965,9 +1025,9 @@ material_evaluation_suffix: fn () -> void {
 			23.0
 		));
 		let cluster_mask_base: u32 = ((cluster_slice * 8 + cluster_row) * 16 + cluster_column) * 32;
-		let cluster_mask_word_count: u32 = (light_count + 31) >> 5;
+		let cluster_mask_word_count: u32 = (local_light_count + 31) >> 5;
 
-		for (let mask_word: u32 = directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
+		for (let mask_word: u32 = local_directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
 			// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
 			for (
 				let light_bits: u32 = material_evaluation.light_cluster_masks.words[cluster_mask_base + mask_word];
@@ -1094,7 +1154,11 @@ material_evaluation_suffix: fn () -> void {
 			}
 		}
 	}
+}
+"#;
 
+pub(crate) const MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE: &str = r#"
+material_evaluation_suffix_final: fn () -> void {
 	// The half-precision view vector the lights above used. Keeping the f32 one live through the light loop for this
 	// alone made material evaluation 1.7 % slower (2026-10-05), and it already bends the mirror ray no more than the
 	// half-precision material normal does.
@@ -1177,8 +1241,22 @@ material_evaluation_suffix: fn () -> void {
 	if (subsurface_scatters) {
 		diffuse = vec3f(emission);
 	}
-	// Everything but the reflected light is known before the trace, so only these sums stay live through the march.
+	// Everything but the reflected light is known before the trace, so fold transmission and horizon occlusion here
+	// instead of keeping `transmission`, `specular_reflectance`, and `geometric_normal` live across the ray march.
 	let direct_and_diffuse: vec3f = diffuse + specular;
+	// Light crossing the surface reaches the viewer where the surface reflects none, so the reflected and the
+	// transmitted light never add to more than the light they share. A material that writes no transmission drops this
+	// statement.
+	direct_and_diffuse = direct_and_diffuse + transmission * (vec3f(1.0, 1.0, 1.0) - specular_reflectance);
+	// A normal map can tilt the mirror direction toward or past the surface the geometry has, where the environment
+	// can't be seen. See `horizon_occlusion`.
+	let environment_specular_weight: f32 = specular_occlusion * horizon_occlusion(reflection_direction, geometric_normal);
+}
+"#;
+
+/// Evaluates screen-space and environment specular reflections inline and produces pre-exposed `lit` radiance.
+pub(crate) const MATERIAL_REFLECTION_INLINE_SOURCE: &str = r#"
+material_reflection_inline: fn () -> void {
 	// Screen-space reflections replace the environment where the mirror ray finds visible geometry, with its light
 	// blurred to the width of the roughness's cone. Up to `max_roughness` the ray traces, and over the last 0.2 below
 	// it the reflection fades back to the prefiltered environment. A reflection that points into the geometric surface
@@ -1197,25 +1275,60 @@ material_evaluation_suffix: fn () -> void {
 		);
 	}
 	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - f32(roughness)) * 5.0, 0.0, 1.0);
-	// Sample the environment after the screen-space trace so its radiance does not stay live through the march.
-	let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
-		* material_evaluation.lighting_data.environment_intensity;
-	// A normal map can tilt the mirror direction toward or past the surface the geometry has, where the environment
-	// can't be seen. See `horizon_occlusion`.
-	let environment_specular: vec3f = reflection_radiance
-		* (specular_occlusion * horizon_occlusion(reflection_direction, geometric_normal));
+	// Sample the environment after the screen-space trace so its radiance does not stay live through the march, and
+	// skip the cubemap fetch altogether where a clean screen-space hit replaces it completely.
+	let environment_specular: vec3f = vec3f(0.0, 0.0, 0.0);
+	if (reflection_weight < 1.0) {
+		let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
+			* material_evaluation.lighting_data.environment_intensity;
+		environment_specular = reflection_radiance * environment_specular_weight;
+	}
 	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
 		+ vec3f(screen_space_reflection.x, screen_space_reflection.y, screen_space_reflection.z) * reflection_weight;
 	// Pre-expose: store light already multiplied by the camera exposure, so real-world intensities such as a
 	// 100,000 lux sun on a glossy surface stay within the half-float range of the lit map.
 	let lit: vec3f = (direct_and_diffuse + specular_weight * specular_radiance) * material_evaluation.lighting_data.exposure;
-	// Light crossing the surface reaches the viewer where the surface reflects none, so the reflected and the
-	// transmitted light never add to more than the light they share. A material that writes no transmission drops this
-	// statement.
-	lit = lit
-		+ transmission * (vec3f(1.0, 1.0, 1.0) - specular_reflectance) * material_evaluation.lighting_data.exposure;
 	// Only the irradiance debug view reads this; a bake without debug views leaves it dead.
 	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
+}
+"#;
+
+/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, and roughness for the
+/// dedicated half-resolution transparent SSR pass, leaving specular reflection out of `lit` so the composite pass adds
+/// it afterward.
+pub(crate) const MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE: &str = r#"
+material_reflection_deferred_transparent: fn () -> void {
+	if (((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0) {
+		let half_pixel: vec2u = vec2u(pixel_coordinates.x >> 1, pixel_coordinates.y >> 1);
+		let oct_reflection: vec2f = octahedral_encode(reflection_direction);
+		let oct_normal: vec2f = octahedral_encode(geometric_normal);
+		write(
+			transparent_reflections.reflection_ray,
+			half_pixel,
+			vec4f(oct_reflection.x, oct_reflection.y, oct_normal.x, oct_normal.y)
+		);
+		let reflection_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
+		let specular_scale: f32 = reflection_alpha * material_evaluation.lighting_data.exposure;
+		write(
+			transparent_reflections.reflection_specular,
+			half_pixel,
+			vec4f(
+				specular_weight.x * specular_scale,
+				specular_weight.y * specular_scale,
+				specular_weight.z * specular_scale,
+				f32(roughness)
+			)
+		);
+	}
+	let lit: vec3f = direct_and_diffuse * material_evaluation.lighting_data.exposure;
+	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
+}
+"#;
+
+/// Writes the lit pixel from a compute material evaluation shader into `lit_map`, compositing over the existing pixel
+/// in the transparent phase.
+pub(crate) const MATERIAL_LIT_STORAGE_OUTPUT_SOURCE: &str = r#"
+material_lit_storage_output: fn () -> void {
 	let output_color: vec4f = vec4f(lit.x, lit.y, lit.z, 1.0);
 	if (transparent) {
 		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
@@ -1234,8 +1347,44 @@ material_evaluation_suffix: fn () -> void {
 }
 "#;
 
+/// Writes the lit pixel from a raster fragment shader into the `lit_output` color attachment, letting hardware
+/// premultiplied blending composite the transparent phase directly in tile memory.
+pub(crate) const MATERIAL_LIT_FRAGMENT_OUTPUT_SOURCE: &str = r#"
+material_lit_fragment_output: fn () -> void {
+	if (transparent) {
+		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
+		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
+		// more. The cap keeps a little history under opaque blends, which steadies their edges. The visibility buffer
+		// holds one blended layer, so each pixel has one blended surface to write.
+		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
+		lit_output = vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha);
+	} else {
+		lit_output = vec4f(lit.x, lit.y, lit.z, 1.0);
+	}
+}
+"#;
+
 // Computes the projected receiver plane so cone PCF compares each texel against the depth at that texel's center.
 // Returning no correction for a degenerate projection keeps the existing bias as a safe fallback.
+
+/// Samples a non-albedo, non-normal material texture (roughness, occlusion, metalness, opacity, translucency, etc.)
+/// isotropically via explicit mip LOD so scalar/auxiliary maps bypass anisotropic filtering on `scene.textures`.
+pub(crate) const SAMPLE_MATERIAL_ISOTROPIC_SOURCE: &str = r#"
+sample_material_isotropic: fn (
+	scene: Scene,
+	texture_index: u32,
+	uv: vec2f,
+	uv_derivative_x: vec2f,
+	uv_derivative_y: vec2f
+) -> vec4f {
+	let tex_size_u: vec2u = texture_size(scene.textures[texture_index]);
+	let tex_size: vec2f = vec2f(f32(tex_size_u.x), f32(tex_size_u.y));
+	let ddx: vec2f = uv_derivative_x * tex_size;
+	let ddy: vec2f = uv_derivative_y * tex_size;
+	let lod: f32 = 0.5 * log2(max(max(dot(ddx, ddx), dot(ddy, ddy)), 1.0));
+	return texture_lod(scene.textures[texture_index], uv, lod);
+}
+"#;
 
 pub(crate) const U16_TO_U32_SOURCE: &str = "u16_to_u32: fn (value: u16) -> u32 { return u32(value); }";
 

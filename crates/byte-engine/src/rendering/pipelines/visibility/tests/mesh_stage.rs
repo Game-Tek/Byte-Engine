@@ -158,7 +158,7 @@ pub(super) fn assert_triangle_mesh_program(
 	let vertex_count = base_vertex as usize + 6;
 	let mut positions = program.array_buffer(VERTEX_POSITIONS, vertex_count);
 	const LEVEL_SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 2.0];
-	let corners = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+	let corners = [[-1.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, -1.0, 0.0]];
 	let mut meshlet_vertices = local_vertices.then(|| program.array_buffer(MESHLET_VERTICES, FIXTURE_TABLE_LENGTH));
 	for (index, position) in corners.into_iter().enumerate() {
 		// The indexed vertices lie elsewhere when the meshlet keeps its own.
@@ -270,8 +270,8 @@ pub(super) fn assert_triangle_mesh_program(
 			if local_vertices { 0.0001 } else { 0.00001 },
 		);
 	}
-	// The fixture triangle winds counterclockwise as an identity model shows it. Back-face culling decides by winding, so
-	// a model that changes the winding on screen would hide the other side.
+	// The fixture triangle winds clockwise in Y-up NDC (`FaceWinding::Clockwise`) as an identity model shows it.
+	// Back-face culling decides by winding, so a model that changes the winding on screen would hide the other side.
 	let triangle = mesh_outputs.triangle(0).expect("mesh triangle output");
 	let mut sorted = triangle;
 	sorted.sort_unstable();
@@ -279,7 +279,7 @@ pub(super) fn assert_triangle_mesh_program(
 	let [a, b, c] = triangle.map(|index| mesh_outputs.vertex_position(index as usize).expect("mesh vertex output"));
 	let screen_area =
 		(b[0] / b[3] - a[0] / a[3]) * (c[1] / c[3] - a[1] / a[3]) - (c[0] / c[3] - a[0] / a[3]) * (b[1] / b[3] - a[1] / a[3]);
-	assert!(screen_area > 0.0, "the triangle {triangle:?} winds clockwise on screen");
+	assert!(screen_area < 0.0, "the triangle {triangle:?} winds counterclockwise in NDC");
 	if let Some(expected) = expected_render_target_array_index {
 		assert_eq!(mesh_outputs.render_target_array_index(0), Some(expected));
 	}
@@ -333,7 +333,7 @@ pub(super) fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
 		} else {
 			(MeshView::CAMERA, None, 0.0)
 		};
-		let triangle = |mirror: f32| [[-1.0, -1.0], [1.0, -1.0], [0.0, 1.0]].map(|[x, y]| [mirror * x + shift, y, 0.0, 1.0]);
+		let triangle = |mirror: f32| [[-1.0, -1.0], [0.0, 1.0], [1.0, -1.0]].map(|[x, y]| [mirror * x + shift, y, 0.0, 1.0]);
 		let draws = |view, model, base_vertex, mirror, local_vertices| {
 			assert_triangle_mesh_program(
 				program(stage),
@@ -459,7 +459,7 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 
 /// The corners of each triangle of [`run_meshlet_group`]'s first meshlet; the second's lie 0.25 units to the right so
 /// both remain inside the unit clip frustum.
-pub(super) const GROUP_CORNERS: [[f32; 2]; 3] = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+pub(super) const GROUP_CORNERS: [[f32; 2]; 3] = [[-0.5, -0.5], [0.0, 0.5], [0.5, -0.5]];
 
 /// Verifies one mesh grid draws every meshlet of its group: each one's vertices after the earlier ones', its triangles
 /// naming them there, and each triangle marked with its own meshlet and its place in it. A grid also draws the
@@ -611,26 +611,26 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 	// Viewport 100x100: NDC x in [-1, 1] maps to pixel px = (x + 1) * 50.
 	// Pixel center at px = 50.5 -> x = 0.01; gap between 50.5 and 51.5 is px in [50.6, 51.4] -> x in [0.012, 0.028].
 	let vertices = [
-		// 0..3: visible front-facing triangle (det > 0)
+		// 0..3: visible front-facing triangle (clockwise in Y-up NDC, det < 0)
 		[-0.5, -0.5, 0.5],
-		[0.5, -0.5, 0.5],
 		[0.0, 0.5, 0.5],
+		[0.5, -0.5, 0.5],
 		// 3..6: frustum-outside right (x > w)
 		[1.5, -0.5, 0.5],
-		[2.5, -0.5, 0.5],
 		[2.0, 0.5, 0.5],
+		[2.5, -0.5, 0.5],
 		// 6..9: zero-area collinear
 		[-0.2, 0.0, 0.5],
 		[0.0, 0.0, 0.5],
 		[0.2, 0.0, 0.5],
 		// 9..12: subpixel triangle strictly between pixel centers 50.5 and 51.5 (px in [50.6, 50.9])
 		[0.012, 0.012, 0.5],
-		[0.018, 0.012, 0.5],
 		[0.015, 0.018, 0.5],
+		[0.018, 0.012, 0.5],
 		// 12..15: tiny triangle covering pixel center (50.5, 50.5) (px in [50.4, 50.6] -> x in [0.008, 0.012])
 		[0.008, 0.008, 0.5],
-		[0.012, 0.008, 0.5],
 		[0.010, 0.012, 0.5],
+		[0.012, 0.008, 0.5],
 	];
 	let triangles = [
 		[0, 1, 2],    // tri 0: visible front-facing -> KEEP

@@ -387,12 +387,13 @@ triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, 
 	if (((m0 | m1 | m2) & 64) != 0) {
 		return true;
 	}
+	// Front-facing triangles wind clockwise in Y-up NDC (`FaceWinding::Clockwise`), so their signed area `det` is negative.
 	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
 	if ((mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0) {
 		if (det == 0.0) {
 			return false;
 		}
-	} else if (det <= 0.0) {
+	} else if (det >= 0.0) {
 		return false;
 	}
 	if (viewport.x > 0.0 && viewport.y > 0.0) {
@@ -426,12 +427,13 @@ triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewp
 	let p0: vec2f = vec2f(c0.x, c0.y) / c0.w;
 	let p1: vec2f = vec2f(c1.x, c1.y) / c1.w;
 	let p2: vec2f = vec2f(c2.x, c2.y) / c2.w;
+	// Front-facing triangles wind clockwise in Y-up NDC (`FaceWinding::Clockwise`), so their signed area `det` is negative.
 	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
 	if ((mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0) {
 		if (det == 0.0) {
 			return false;
 		}
-	} else if (det <= 0.0) {
+	} else if (det >= 0.0) {
 		return false;
 	}
 	if (viewport.x > 0.0 && viewport.y > 0.0) {

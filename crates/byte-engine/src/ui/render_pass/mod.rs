@@ -398,8 +398,13 @@ impl UiRenderPass {
 		// Only draws write it and the composite only reads it, so it takes no storage usage and Metal keeps it compressed.
 		// The name outlives the builder, which keeps it for the alias below; a sink builds its pass once.
 		let layer_name: &'static str = format!("{name} layer").leak();
+		// A layer presented on its own clears to opaque black. Every composited layer clears to transparent black.
+		let layer_is_frame = scene.is_none() && !render_pass_builder.is_terminal();
+		let clear_color = if layer_is_frame { RGBA::new(0.0, 0.0, 0.0, 1.0) } else { RGBA::transparent() };
 		let main_attachment = render_pass_builder.create_persistent_render_target(
-			ghi::resources::image::Builder::new(MAIN_ATTACHMENT_FORMAT, ghi::Uses::RenderTarget | ghi::Uses::Image).name(layer_name),
+			ghi::resources::image::Builder::new(MAIN_ATTACHMENT_FORMAT, ghi::Uses::RenderTarget | ghi::Uses::Image)
+				.name(layer_name)
+				.optimized_clear_value(ghi::ClearValue::Color(clear_color)),
 		);
 		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
 		let [
@@ -582,7 +587,6 @@ impl UiRenderPass {
 		// A scene-linear `main` holds too few bits for the UI's colors, and its format isn't a blend pipeline's, so over
 		// one the pass composites into a new image in the layer's format. So does the terminal pass of a sink with no
 		// `main`, which must replace `main` to receive the sink's final target.
-		let in_place = !render_pass_builder.is_terminal();
 		let presentation = match (over, scene_image) {
 			(Some(main), _) => {
 				// The final target has the swapchain's format, which the same blend is built for.
@@ -608,7 +612,7 @@ impl UiRenderPass {
 					main,
 				}
 			}
-			(None, None) if in_place => {
+			(None, None) if layer_is_frame => {
 				render_pass_builder.alias(layer_name, "main");
 				Presentation::Layer
 			}

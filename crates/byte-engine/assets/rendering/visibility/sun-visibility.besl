@@ -339,15 +339,9 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	let edge1: vec3f = inverse_view * vec4f(view_dy.x, view_dy.y, view_dy.z, 0.0);
 	let view_normal: vec3f = normalize(cross(view_dx, view_dy));
 	let normal: vec3f = inverse_view * vec4f(view_normal.x, view_normal.y, view_normal.z, 0.0);
-	// Each sun's shadow-map visibility in its channel. Material evaluation never reads an unused slot's channel, so
-	// it stays zero and leaves the fully-shadowed test below to the used ones.
-	//
-	// The first sun resolves outside any loop, and the bake removes the loop over the later suns from a project that
-	// shadows one sun. The receiver's position, edges, and normal then die inside that one resolve, where its filter
-	// needs their registers. Behind a loop they stay live for the next sun, and the compiler spills them to the stack
-	// on every pixel. A project that shadows more suns compiles the resolve twice and pays that spill.
-	// Interleaved gradient noise per pixel rotates the soft penumbra disk and dithers cascade transitions.
-	let dither: f32 = fract(52.9829189 * fract(0.06711056 * pixel_f.x + 0.00583715 * pixel_f.y));
+	// Temporally animated interleaved gradient noise rotates the 4-gather PCF disk and dithers cascade transitions.
+	let noise_offset: f32 = 5.588238 * f32(sun_visibility.sun_visibility_parameters.noise_slice);
+	let dither: f32 = fract(52.9829189 * fract(0.06711056 * (pixel_f.x + noise_offset) + 0.00583715 * (pixel_f.y + noise_offset)));
 	let suns: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	suns.x = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, 0, world_position, view_position, edge0, edge1, normal, view_normal, dither);
 	if (sun_visibility.sun_visibility_parameters.later_suns != 0) {

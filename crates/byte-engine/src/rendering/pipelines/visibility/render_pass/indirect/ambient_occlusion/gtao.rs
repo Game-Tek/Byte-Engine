@@ -37,8 +37,8 @@ impl GtaoSettings {
 		Self {
 			built_in,
 			radius: 1.0,
-			samples_per_ray: 4,
-			radial_rays: 6,
+			samples_per_ray: 3,
+			radial_rays: 4,
 		}
 	}
 

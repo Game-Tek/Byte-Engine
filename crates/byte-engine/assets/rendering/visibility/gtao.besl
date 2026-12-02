@@ -20,6 +20,7 @@ NormalDelta: struct {
 RadiusData: struct {
 	screen_radius: f32,
 	inverse_world_radius: f32,
+	world_radius_sq: f32,
 	fade: f32,
 }
 
@@ -192,9 +193,11 @@ compute_radius_data: fn (view: HalfResolutionView, gtao_set: Gtao, linear_depth:
 	let pixels_per_unit: f32 = view.half_resolution_view.projection_pixels_y / max(linear_depth, 0.0001);
 	let ideal_screen_radius: f32 = gtao_set.gtao_parameters.radius * pixels_per_unit;
 	let screen_radius: f32 = clamp(ideal_screen_radius, GTAO_MIN_EFFECTIVE_RADIUS_PIXELS, GTAO_MAX_RADIUS_PIXELS);
+	let world_radius: f32 = screen_radius / pixels_per_unit;
 	return RadiusData(
 		screen_radius,
 		pixels_per_unit / screen_radius,
+		world_radius * world_radius,
 		smoothstep(0.0, GTAO_MIN_RADIUS_PIXELS, ideal_screen_radius)
 	);
 }
@@ -238,7 +241,8 @@ update_horizon: fn (
 	center_ray: vec2f,
 	center_z: f32,
 	view_vector: vec3f,
-	inverse_radius: f32
+	inverse_radius: f32,
+	world_radius_sq: f32
 ) -> f32 {
 	if (sample_linear_depth == 0.0 || (sample_position.x == pixel_position.x && sample_position.y == pixel_position.y)) {
 		return previous_horizon;
@@ -246,12 +250,12 @@ update_horizon: fn (
 
 	let delta: vec3f = view_position_delta(view, sample_position - pixel_position, sample_linear_depth, center_ray, center_z);
 	let distance_sq: f32 = dot(delta, delta);
-	let inverse_distance: f32 = inversesqrt(distance_sq);
-	let normalized_distance: f32 = distance_sq * inverse_distance * inverse_radius;
-	if (distance_sq <= 0.00001 || normalized_distance > 1.0) {
+	if (distance_sq <= 0.00001 || distance_sq >= world_radius_sq) {
 		return previous_horizon;
 	}
 
+	let inverse_distance: f32 = inversesqrt(distance_sq);
+	let normalized_distance: f32 = distance_sq * inverse_distance * inverse_radius;
 	let horizon: f32 = dot(delta, view_vector) * inverse_distance - GTAO_BIAS;
 	let weight: f32 = clamp((1.0 - normalized_distance) * GTAO_FALLOFF_SCALE, 0.0, 1.0);
 	return max(previous_horizon, mix(low_horizon, horizon, weight));
@@ -292,7 +296,14 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 		write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
 		return;
 	}
+	// The unit vector from the pixel's surface point toward the camera, which every slice contains.
+	let view_vector: vec3f = normalize(vec3f(0.0 - center_ray.x * center_z, 0.0 - center_ray.y * center_z, 0.0 - center_z));
 	let radius: RadiusData = compute_radius_data(view, gtao_set, center_linear_depth);
+	if (radius.fade <= 0.005) {
+		write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+		write(gtao_set.bent_normal_output, pixel, encode_bent_normal(normal, view_vector));
+		return;
+	}
 	let samples_per_ray: u32 = clamp(gtao_set.gtao_parameters.samples_per_ray, GTAO_MIN_SAMPLES_PER_RAY, GTAO_MAX_SAMPLES_PER_RAY);
 	let radial_rays: u32 = clamp(gtao_set.gtao_parameters.radial_rays, GTAO_MIN_RADIAL_RAYS, GTAO_MAX_RADIAL_RAYS);
 	let ray_pairs: u32 = radial_rays / 2;
@@ -308,8 +319,6 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	let axis_rotation: vec2f = sincos(GTAO_PI / f32(ray_pairs));
 	let total_visibility: f32 = 0.0;
 	let bent_normal: vec3f = vec3f(0.0, 0.0, 0.0);
-	// The unit vector from the pixel's surface point toward the camera, which every slice contains.
-	let view_vector: vec3f = normalize(vec3f(0.0 - center_ray.x * center_z, 0.0 - center_ray.y * center_z, 0.0 - center_z));
 	let maximum_position: vec2f = vec2f(f32(extent.x - 1), f32(extent.y - 1));
 	let level_scales: LevelScales = LevelScales(
 		level_position_scale(extent, 0),
@@ -323,8 +332,8 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 		let negative_index: u32 = axis_index + ray_pairs;
 		// Each side shifts the sample offset along the golden-ratio sequence, which keeps it blue across the image and
 		// decorrelates the sides.
-		let positive_noise: f32 = fract(noise.y + f32(axis_index) * GTAO_GOLDEN);
-		let negative_noise: f32 = fract(noise.y + f32(negative_index) * GTAO_GOLDEN);
+		let positive_base: f32 = (0.5 + fract(noise.y + f32(axis_index) * GTAO_GOLDEN) * 0.5) * inverse_samples_per_ray;
+		let negative_base: f32 = (0.5 + fract(noise.y + f32(negative_index) * GTAO_GOLDEN) * 0.5) * inverse_samples_per_ray;
 		let scaled_axis_direction: vec2f = axis_direction * radius.screen_radius;
 
 		// The slice is the plane through the view vector and the view-space direction a positive screen step takes at
@@ -357,12 +366,10 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 		let positive_horizon: f32 = positive_low;
 		let negative_horizon: f32 = negative_low;
 
-		for (let step: u32 = 1; step <= samples_per_ray; step = step + 1) {
-			let step_f: f32 = f32(step);
-			let positive_step_noise: f32 = fract(positive_noise + step_f * GTAO_GOLDEN);
-			let negative_step_noise: f32 = fract(negative_noise + step_f * GTAO_GOLDEN);
-			let positive_ratio: f32 = (step_f - 0.5 + positive_step_noise * 0.5) * inverse_samples_per_ray;
-			let negative_ratio: f32 = (step_f - 0.5 + negative_step_noise * 0.5) * inverse_samples_per_ray;
+		for (let step: u32 = 0; step < samples_per_ray; step = step + 1) {
+			let step_offset: f32 = f32(step) * inverse_samples_per_ray;
+			let positive_ratio: f32 = positive_base + step_offset;
+			let negative_ratio: f32 = negative_base + step_offset;
 			let positive_sample: SamplePoint = sample_point(pixel_position, maximum_position, scaled_axis_direction, positive_ratio);
 			let negative_sample: SamplePoint = sample_point(
 				pixel_position,
@@ -385,7 +392,8 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 				center_ray,
 				center_z,
 				view_vector,
-				radius.inverse_world_radius
+				radius.inverse_world_radius,
+				radius.world_radius_sq
 			);
 			negative_horizon = update_horizon(
 				view,
@@ -397,22 +405,19 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 				center_ray,
 				center_z,
 				view_vector,
-				radius.inverse_world_radius
+				radius.inverse_world_radius,
+				radius.world_radius_sq
 			);
 		}
 
-		// The horizon angles, kept within the hemisphere around the projected normal.
-		let h0: f32 = n + max(0.0 - fast_acos(negative_horizon) - n, 0.0 - GTAO_HALF_PI);
-		let h1: f32 = n + min(fast_acos(positive_horizon) - n, GTAO_HALF_PI);
-		// Every angle the integrals take is a multiple of h plus or minus n, so the sines and cosines of h0 and h1, with
-		// those of n, give them all through the double- and triple-angle and angle-addition identities. That replaces
-		// nine trigonometric calls per slice with two.
-		let horizon_0: vec2f = sincos(h0);
-		let horizon_1: vec2f = sincos(h1);
-		let s0: f32 = horizon_0.x;
-		let c0: f32 = horizon_0.y;
-		let s1: f32 = horizon_1.x;
-		let c1: f32 = horizon_1.y;
+		// Each horizon is already clamped to the surface tangent (`sin_n` / `-sin_n`), so `c0` and `c1` are directly
+		// `cos(h0)` and `cos(h1)` and `s0`/`s1` follow from `sqrt(1 - c^2)` with no `sincos` calls.
+		let c0: f32 = clamp(negative_horizon, 0.0 - 1.0, 1.0);
+		let c1: f32 = clamp(positive_horizon, 0.0 - 1.0, 1.0);
+		let s0: f32 = 0.0 - sqrt(max(1.0 - c0 * c0, 0.0));
+		let s1: f32 = sqrt(max(1.0 - c1 * c1, 0.0));
+		let h0: f32 = 0.0 - fast_acos(c0);
+		let h1: f32 = fast_acos(c1);
 		// sin 2h = 2 s c and cos 2h = c² − s²; sin 3h = s (3 − 4 s²) and cos 3h = c (4 c² − 3).
 		let double_sin_0: f32 = 2.0 * s0 * c0;
 		let double_cos_0: f32 = c0 * c0 - s0 * s0;

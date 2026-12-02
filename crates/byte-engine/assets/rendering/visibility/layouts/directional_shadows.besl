@@ -161,23 +161,19 @@ sample_directional_shadow_penumbra_dithered: fn (
 		return lit / ((weight_x0 + weight_x1 + weight_x2 + weight_x3) * (weight_y0 + weight_y1 + weight_y2 + weight_y3));
 	}
 
-	// Soft penumbra path: 4 antipodal pairs (8 bilinear-PCF gathers = 32 shadow texels) on a stratified disk.
-	// Antipodal symmetry guarantees 0.5 on straight shadow edges at any angle; non-axis-aligned base angles
-	// (22.5, 67.5, 112.5, 157.5 deg) avoid resonating with shadow-map texel staircases, and disk_radius = radius - 0.5
-	// keeps every 2x2 quad within `radius` texels of the receiver (inside the 10-texel cascade edge margin).
+	// Soft penumbra path: 2 antipodal pairs (4 bilinear-PCF gathers = 16 shadow texels) on a stratified disk,
+	// rotated per pixel and frame by `dither` so TAA accumulates across frames. Antipodal symmetry guarantees 0.5
+	// on straight shadow edges at any angle, and orthogonal base angles (22.5, 112.5 deg) at inner/outer rings avoid
+	// texel-staircase resonance while keeping every 2x2 quad within `radius` texels of the receiver.
 	let disk_radius: f32 = radius - 0.5;
 	let sc: vec2f = sincos(dither * 6.2831853);
 	let cos_a: f32 = sc.y;
 	let sin_a: f32 = sc.x;
 	let lit: f32 = 0.0;
-	for (let pair: u32 = 0; pair < 4; pair = pair + 1) {
-		let base: vec2f = vec2f(0.32664074, 0.13529903);
+	for (let pair: u32 = 0; pair < 2; pair = pair + 1) {
+		let base: vec2f = vec2f(0.652542, 0.304285);
 		if (pair == 1) {
-			base = vec2f(0.23434517, 0.56575810);
-		} else if (pair == 2) {
-			base = vec2f(0.0 - 0.30253759, 0.73039234);
-		} else if (pair == 3) {
-			base = vec2f(0.0 - 0.86420977, 0.35796747);
+			base = vec2f(0.0 - 0.253643, 0.946607);
 		}
 		let offset: vec2f = vec2f(base.x * cos_a - base.y * sin_a, base.x * sin_a + base.y * cos_a) * disk_radius;
 		let pos_p: vec2f = shadow_texel_position + offset;
@@ -201,7 +197,7 @@ sample_directional_shadow_penumbra_dithered: fn (
 		let bot_neg: f32 = mix(step(d_neg.x, z_neg + step_y), step(d_neg.y, z_neg + step_x + step_y), f_neg.x);
 		lit = lit + mix(top_pos, bot_pos, f_pos.y) + mix(top_neg, bot_neg, f_neg.y);
 	}
-	return lit * 0.125;
+	return lit * 0.25;
 }
 
 // Deterministic entry point for tests and callers without a per-pixel dither.

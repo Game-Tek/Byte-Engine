@@ -20,7 +20,7 @@ ContactShadowRay: struct {
 }
 
 // The most samples one ray takes. A ray shorter than this many pixels takes one sample per pixel it crosses.
-CONTACT_SHADOW_MAX_STEP_COUNT: const f32 = 8.0;
+CONTACT_SHADOW_MAX_STEP_COUNT: const f32 = 6.0;
 // Screen-space reach in pixels. It bounds the march cost for pixels close to the camera.
 CONTACT_SHADOW_MAX_SCREEN_DISTANCE: const f32 = 64.0;
 // A ray is blocked only while it is less than this far behind the depth buffer.
@@ -33,7 +33,7 @@ CONTACT_SHADOW_PLANE_TOLERANCE: const f32 = 0.005;
 // Plane tolerance for 2x2 quad smoothing of the dithered trace.
 CONTACT_SHADOW_FILTER_PLANE_TOLERANCE: const f32 = 0.02;
 // Bisection steps that locate where a ray crossed behind the depth buffer between two march steps.
-CONTACT_SHADOW_REFINEMENT_STEPS: const u32 = 2;
+CONTACT_SHADOW_REFINEMENT_STEPS: const u32 = 1;
 // Occluders that the ray reaches past this fraction of its length cast a weaker shadow, down to none at its end.
 CONTACT_SHADOW_FADE_START: const f32 = 0.5;
 
@@ -44,6 +44,8 @@ interleaved_gradient_noise: fn (pixel: vec2f) -> f32 {
 
 // Per tile pixel: 1/z of the view depth, or zero where no surface was drawn or outside the image.
 shared_inverse_depth: workgroup<f32, 144>;
+// Nonzero if any pixel in the 8x8 tile is a lit surface needing a contact-shadow march (skips 80 halo loads otherwise).
+tile_has_lit: workgroup<atomicu32>;
 
 CONTACT_SHADOW_WORKGROUP_WIDTH: const u32 = 8;
 CONTACT_SHADOW_WORKGROUP_SIZE: const u32 = 64;
@@ -78,10 +80,11 @@ view_position: fn (contact_shadows: ContactShadows, pixel: vec2f, z: f32) -> vec
 }
 
 // Projects a view-space position to continuous pixel coordinates, where integers are pixel centers.
-project_to_pixel: fn (contact_shadows: ContactShadows, position: vec3f) -> vec2f {
+project_to_pixel: fn (contact_shadows: ContactShadows, position: vec3f, inv_ray_mul: vec2f) -> vec2f {
 	let pixel_to_ray: vec4f = contact_shadows.contact_shadow_parameters.pixel_to_ray;
-	let ray: vec2f = vec2f(position.x / position.z, position.y / position.z);
-	return (ray - vec2f(pixel_to_ray.z, pixel_to_ray.w)) / vec2f(pixel_to_ray.x, pixel_to_ray.y);
+	let inv_z: f32 = 1.0 / position.z;
+	let ray: vec2f = vec2f(position.x * inv_z, position.y * inv_z);
+	return (ray - vec2f(pixel_to_ray.z, pixel_to_ray.w)) * inv_ray_mul;
 }
 
 ray_pixel: fn (ray: ContactShadowRay, fraction: f32) -> vec2f {
@@ -161,7 +164,8 @@ trace_contact_shadow: fn (
 	direction: vec3f,
 	extent: vec2u,
 	tile_min: vec2f,
-	inv_numerator: f32
+	inv_numerator: f32,
+	inv_ray_mul: vec2f
 ) -> f32 {
 	if (dot(surface_plane, direction) >= 0.0) {
 		return 1.0;
@@ -173,9 +177,13 @@ trace_contact_shadow: fn (
 		ray_length = (minimum_z - origin.z) / direction.z;
 	}
 	let end: vec3f = origin + direction * ray_length;
-	let end_pixel: vec2f = project_to_pixel(contact_shadows, end);
+	let end_pixel: vec2f = project_to_pixel(contact_shadows, end, inv_ray_mul);
 	let inverse_end_z: f32 = 1.0 / end.z;
 	let screen_length: f32 = distance(end_pixel, pixel_f);
+	// Sub-pixel rays on distant geometry cannot cross a neighboring pixel center.
+	if (screen_length < 0.75) {
+		return 1.0;
+	}
 	if (screen_length > CONTACT_SHADOW_MAX_SCREEN_DISTANCE) {
 		let kept_fraction: f32 = CONTACT_SHADOW_MAX_SCREEN_DISTANCE / screen_length;
 		end_pixel = mix(pixel_f, end_pixel, kept_fraction);
@@ -239,6 +247,23 @@ sun_direction: fn (contact_shadows: ContactShadows, sun: u32) -> vec3f {
 	return vec3f(direction.x, direction.y, direction.z);
 }
 
+// Maps a linear halo index `0..80` to its slot in the 12x12 tile around the 8x8 interior:
+// 0..24 top two rows, 24..48 bottom two rows, 48..64 left two columns, 64..80 right two columns.
+halo_tile_index: fn (halo: u32) -> u32 {
+	if (halo < 24) {
+		return halo;
+	}
+	if (halo < 48) {
+		return (halo - 24) + 10 * CONTACT_SHADOW_TILE_WIDTH;
+	}
+	let side: u32 = halo - 48;
+	if (side < 16) {
+		return (2 + side / 2) * CONTACT_SHADOW_TILE_WIDTH + (side & 1);
+	}
+	let right: u32 = side - 16;
+	return (2 + right / 2) * CONTACT_SHADOW_TILE_WIDTH + 10 + (right & 1);
+}
+
 main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(contact_shadows.contact_shadow_output);
@@ -248,26 +273,57 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 		lane / CONTACT_SHADOW_WORKGROUP_WIDTH
 	);
 	let inv_numerator: f32 = 1.0 / contact_shadows.contact_shadow_parameters.depth_unproject_numerator;
-	// The 64 lanes load the 144 tile pixels in three rounds.
 	let workgroup_origin: vec2u = pixel - local;
-	let third_tile_index: u32 = lane + 2 * CONTACT_SHADOW_WORKGROUP_SIZE;
-	load_tile_inverse_depth(contact_shadows, workgroup_origin, extent, lane, inv_numerator);
-	load_tile_inverse_depth(contact_shadows, workgroup_origin, extent, lane + CONTACT_SHADOW_WORKGROUP_SIZE, inv_numerator);
-	if (third_tile_index < CONTACT_SHADOW_TILE_SIZE) {
-		load_tile_inverse_depth(contact_shadows, workgroup_origin, extent, third_tile_index, inv_numerator);
+	let center_index: u32 = (local.y + 2) * CONTACT_SHADOW_TILE_WIDTH + local.x + 2;
+	let in_bounds: bool = pixel.x < extent.x && pixel.y < extent.y;
+	if (lane == 0) {
+		atomic_store(tile_has_lit, 0);
+	}
+	let center_inverse_z: f32 = 0.0;
+	let suns: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let needs_trace: bool = false;
+	if (in_bounds) {
+		center_inverse_z = fetch_inverse_depth(contact_shadows, pixel, inv_numerator);
+		if (center_inverse_z != 0.0) {
+			suns = fetch(contact_shadows.sun_visibility_input, pixel);
+			needs_trace = max(max(suns.x, suns.y), max(suns.z, suns.w)) > 0.0;
+		}
+	}
+	shared_inverse_depth[center_index] = center_inverse_z;
+	workgroup_barrier();
+	if (needs_trace) {
+		atomic_store(tile_has_lit, 1);
 	}
 	workgroup_barrier();
 
-	guard_image_bounds(contact_shadows.contact_shadow_output, pixel);
-	let center_index: u32 = (local.y + 2) * CONTACT_SHADOW_TILE_WIDTH + local.x + 2;
-	let center_inverse_z: f32 = shared_inverse_depth[center_index];
+	// Tiles that are 100% sky or 100% shadow-map umbra skip all 80 halo depth fetches and the ray march.
+	if (atomic_load(tile_has_lit) == 0) {
+		if (!in_bounds) {
+			return;
+		}
+		if (center_inverse_z == 0.0) {
+			write(contact_shadows.contact_shadow_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+		} else {
+			write(contact_shadows.contact_shadow_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+		}
+		return;
+	}
+
+	// Only tiles with at least one lit pixel load the 80-texel 2-pixel halo around the already-loaded 8x8 interior.
+	load_tile_inverse_depth(contact_shadows, workgroup_origin, extent, halo_tile_index(lane), inv_numerator);
+	if (lane < 16) {
+		load_tile_inverse_depth(contact_shadows, workgroup_origin, extent, halo_tile_index(lane + CONTACT_SHADOW_WORKGROUP_SIZE), inv_numerator);
+	}
+	workgroup_barrier();
+
+	if (!in_bounds) {
+		return;
+	}
 	if (center_inverse_z == 0.0) {
 		write(contact_shadows.contact_shadow_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
 		return;
 	}
-	// Umbra early-out: skip surface-gradient reconstruction, ray march, and bisection when shadow-map visibility is 0.
-	let suns: vec4f = fetch(contact_shadows.sun_visibility_input, pixel);
-	if (max(max(suns.x, suns.y), max(suns.z, suns.w)) <= 0.0) {
+	if (!needs_trace) {
 		write(contact_shadows.contact_shadow_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
 		return;
 	}
@@ -280,15 +336,16 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 		inverse_depth_gradient(center_index, CONTACT_SHADOW_TILE_WIDTH)
 	);
 	let pixel_to_ray: vec4f = contact_shadows.contact_shadow_parameters.pixel_to_ray;
+	let inv_ray_mul: vec2f = vec2f(1.0 / pixel_to_ray.x, 1.0 / pixel_to_ray.y);
 	let view_ray: vec2f = pixel_f * vec2f(pixel_to_ray.x, pixel_to_ray.y) + vec2f(pixel_to_ray.z, pixel_to_ray.w);
-	let plane_slope: vec2f = surface_gradient / vec2f(pixel_to_ray.x, pixel_to_ray.y);
+	let plane_slope: vec2f = surface_gradient * inv_ray_mul;
 	let surface_plane: vec3f = vec3f(plane_slope.x, plane_slope.y, center_inverse_z - dot(plane_slope, view_ray));
 
 	let trace: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
 	if (suns.x > 0.0) {
 		trace.x = trace_contact_shadow(
 			contact_shadows, pixel_f, center_z, center_inverse_z, surface_gradient, surface_plane,
-			sun_direction(contact_shadows, 0), extent, tile_min, inv_numerator
+			sun_direction(contact_shadows, 0), extent, tile_min, inv_numerator, inv_ray_mul
 		);
 	}
 	if (contact_shadows.contact_shadow_parameters.later_suns != 0) {
@@ -296,19 +353,19 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 		if (sun_count > 1 && suns.y > 0.0) {
 			trace.y = trace_contact_shadow(
 				contact_shadows, pixel_f, center_z, center_inverse_z, surface_gradient, surface_plane,
-				sun_direction(contact_shadows, 1), extent, tile_min, inv_numerator
+				sun_direction(contact_shadows, 1), extent, tile_min, inv_numerator, inv_ray_mul
 			);
 		}
 		if (sun_count > 2 && suns.z > 0.0) {
 			trace.z = trace_contact_shadow(
 				contact_shadows, pixel_f, center_z, center_inverse_z, surface_gradient, surface_plane,
-				sun_direction(contact_shadows, 2), extent, tile_min, inv_numerator
+				sun_direction(contact_shadows, 2), extent, tile_min, inv_numerator, inv_ray_mul
 			);
 		}
 		if (sun_count > 3 && suns.w > 0.0) {
 			trace.w = trace_contact_shadow(
 				contact_shadows, pixel_f, center_z, center_inverse_z, surface_gradient, surface_plane,
-				sun_direction(contact_shadows, 3), extent, tile_min, inv_numerator
+				sun_direction(contact_shadows, 3), extent, tile_min, inv_numerator, inv_ray_mul
 			);
 		}
 	}

@@ -502,7 +502,7 @@ pub(super) fn gtao_writes_white_for_background_and_expected_recessed_foreground_
 	let mut foreground_depth = [[0.75, 0.0, 0.0, 1.0]; 25];
 	foreground_depth[12] = [0.35, 0.0, 0.0, 1.0];
 	let foreground = run_gtao_fixture(&program, 5, 5, &foreground_depth, [2, 2], (1.0, 6, 8));
-	assert_rgba_close(foreground.ao, [0.039396644, 0.039396644, 0.039396644, 1.0], 0.00001);
+	assert_rgba_close(foreground.ao, [0.03850454, 0.03850454, 0.03850454, 1.0], 0.00001);
 
 	let disabled = run_gtao_fixture(&program, 5, 5, &foreground_depth, [2, 2], (0.0, 1, 2));
 	assert_rgba_close(disabled.ao, [1.0, 1.0, 1.0, 1.0], 0.00001);

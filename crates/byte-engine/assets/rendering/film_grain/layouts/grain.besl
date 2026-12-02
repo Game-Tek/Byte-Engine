@@ -46,19 +46,22 @@ GRAIN_NOISE_MARGIN: const u32 = 68;
 // GRAIN_NOISE_MARGIN is a whole number of them.
 GRAIN_CELL: const u32 = 4;
 
-// Returns the draw at `position`, a pixel plus GRAIN_NOISE_MARGIN, for the frame `seed` picks: the sum of four uniform
-// draws minus 2, so mean 0 and variance 1/3, close to Gaussian. Pixels outside the image have draws too, so a blur
+// Returns the draw at `(x, y)` given a pre-hashed row `y_hash = grain_hash(y ^ seed)`: the sum of four 8-bit uniform
+// draws minus 2, so mean 0 and variance ~1/3, close to Gaussian. Pixels outside the image have draws too, so a blur
 // needs no edge handling.
 //
 // The noise a pixel takes is its draw, minus the mean of its cell's 16 draws, plus `grain_cell_mean` of its cell. That
 // noise is as white as the draws, with the same variance, and a cell's mean is one draw instead of 16, which is what
 // keeps the wide blur's ring of cells cheap. This construction is the engine's own, not cinegrain2's.
+grain_draw_row: fn (x: u32, y_hash: u32) -> f32 {
+	let h: u32 = grain_hash(x ^ y_hash);
+	// Four 8-bit draws, each centered in its interval so their mean is exactly 1/2.
+	let sum: f32 = f32(h & 255) + f32((h >> 8) & 255) + f32((h >> 16) & 255) + f32(h >> 24);
+	return (sum + 2.0) * 0.00390625 - 2.0;
+}
+
 grain_draw: fn (position: vec2u, seed: u32) -> f32 {
-	let first: u32 = grain_hash(position.x ^ grain_hash(position.y ^ seed));
-	let second: u32 = grain_hash(first);
-	// Four 16-bit draws, each centered in its interval so their mean is exactly 1/2.
-	let sum: f32 = f32(first & 65535) + f32(first >> 16) + f32(second & 65535) + f32(second >> 16);
-	return (sum + 2.0) / 65536.0 - 2.0;
+	return grain_draw_row(position.x, grain_hash(position.y ^ seed));
 }
 
 // Returns the mean of the noise in the cell whose first position is `first`: a draw of the cell's own, from a seed

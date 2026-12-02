@@ -19,7 +19,7 @@ result: output<vec4f, 0>;
 
 // The top-level texels under one tile's pixels: one under each lane's 2x2 block, plus the one-texel ring that
 // bilinear filtering reaches.
-shared_top_level: workgroup<vec4f, 324>;
+shared_top_level: workgroup<vec4f16, 324>;
 
 HALF_FLOAT_MAX: const f32 = 65504.0;
 BLOOM_WORKGROUP_WIDTH: const u32 = 16;
@@ -42,7 +42,7 @@ region_coordinate: fn (origin: u32, region: u32, extent: u32) -> u32 {
 
 // Builds the top-level texel at region cell `cell`. Every lane builds one, so the tent's taps fold into four bilinear
 // reads wherever the radius allows.
-climb: fn (climb_set: Climb, region_origin: vec2u, cell: vec2u, top_size: vec2u) -> vec4f {
+climb: fn (climb_set: Climb, region_origin: vec2u, cell: vec2u, top_size: vec2u) -> vec3f {
 	let texel: vec2u = vec2u(
 		region_coordinate(region_origin.x, cell.x, top_size.x),
 		region_coordinate(region_origin.y, cell.y, top_size.y)
@@ -50,36 +50,37 @@ climb: fn (climb_set: Climb, region_origin: vec2u, cell: vec2u, top_size: vec2u)
 	let uv: vec2f = level_uv(texel, top_size);
 	let same_weight: vec4f = bloom_parameters.same_weight[0];
 	let low_weight: vec4f = bloom_parameters.low_weight[0];
-	let climbed: vec3f = same_level(climb_set, uv) * vec3f(same_weight.x, same_weight.y, same_weight.z)
+	return same_level(climb_set, uv) * vec3f(same_weight.x, same_weight.y, same_weight.z)
 		+ folded_tent(climb_set, uv, bloom_parameters.filter[0].x) * vec3f(low_weight.x, low_weight.y, low_weight.z);
-	return vec4f(climbed.x, climbed.y, climbed.z, 0.0);
 }
 
-// Filters the region bilinearly under pixel `pixel` into the glow and moves `scatter` of each channel of the pixel's
-// scene color into it.
-composite_pixel: fn (pixel: vec2u, scene: vec4f, result_size: vec2f, top_size: vec2f, region_origin: vec2u, scatter: vec3f) -> vec4f {
-	// The pixel's center in top-level texels, measured from the region's first texel center, as a sampler would place
-	// it before filtering.
-	let position: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) / result_size * top_size
-		- vec2f(f32(region_origin.x), f32(region_origin.y))
-		+ vec2f(0.5, 0.5);
-	let cell_x: f32 = floor(position.x);
-	let cell_y: f32 = floor(position.y);
-	let fraction_x: f32 = position.x - cell_x;
-	let fraction_y: f32 = position.y - cell_y;
-	let index: u32 = min(u32(cell_y), BLOOM_REGION_LAST_CELL) * BLOOM_REGION_WIDTH + min(u32(cell_x), BLOOM_REGION_LAST_CELL);
-	let top: vec4f = shared_top_level[index] * (1.0 - fraction_x) + shared_top_level[index + 1] * fraction_x;
-	let bottom: vec4f = shared_top_level[index + BLOOM_REGION_WIDTH] * (1.0 - fraction_x)
-		+ shared_top_level[index + BLOOM_REGION_WIDTH + 1] * fraction_x;
-	let bloom: vec4f = top * (1.0 - fraction_y) + bottom * fraction_y;
-	let final_color: vec3f = vec3f(scene.x, scene.y, scene.z) * (vec3f(1.0, 1.0, 1.0) - scatter)
-		+ vec3f(bloom.x, bloom.y, bloom.z);
+// Blends `bloom` into `scene`, moving `1 - keep` of each channel into the glow and holding the result to half-float range.
+blend_pixel: fn (scene: vec4f, bloom: vec3f, keep: vec3f) -> vec4f {
+	let final_color: vec3f = vec3f(scene.x, scene.y, scene.z) * keep + bloom;
 	return vec4f(
 		min(final_color.x, HALF_FLOAT_MAX),
 		min(final_color.y, HALF_FLOAT_MAX),
 		min(final_color.z, HALF_FLOAT_MAX),
 		1.0
 	);
+}
+
+// Filters the region bilinearly under pixel `pixel` into the glow and moves `1 - keep` of each channel of the pixel's
+// scene color into it.
+composite_pixel: fn (pixel: vec2u, scene: vec4f, scale: vec2f, origin_offset: vec2f, keep: vec3f) -> vec4f {
+	// The pixel's center in top-level texels, measured from the region's first texel center, as a sampler would place
+	// it before filtering.
+	let position: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) * scale + origin_offset;
+	let cell_x: f32 = floor(position.x);
+	let cell_y: f32 = floor(position.y);
+	let fraction_x: f32 = position.x - cell_x;
+	let fraction_y: f32 = position.y - cell_y;
+	let index: u32 = min(u32(cell_y), BLOOM_REGION_LAST_CELL) * BLOOM_REGION_WIDTH + min(u32(cell_x), BLOOM_REGION_LAST_CELL);
+	let top: vec4f = vec4f(shared_top_level[index]) * (1.0 - fraction_x) + vec4f(shared_top_level[index + 1]) * fraction_x;
+	let bottom: vec4f = vec4f(shared_top_level[index + BLOOM_REGION_WIDTH]) * (1.0 - fraction_x)
+		+ vec4f(shared_top_level[index + BLOOM_REGION_WIDTH + 1]) * fraction_x;
+	let bloom: vec4f = top * (1.0 - fraction_y) + bottom * fraction_y;
+	return blend_pixel(scene, vec3f(bloom.x, bloom.y, bloom.z), keep);
 }
 
 // Writes the 2x2 block of pixels whose first is `base`, skipping those past the right or bottom edge of a `size` image.
@@ -127,7 +128,7 @@ main: fn(input: StageInput, climb_set: Climb) -> void {
 	// The top-level texel under the tile's first pixel; the region starts one texel before it.
 	let region_origin: vec2u = input.thread_id - lane_position;
 	let own_cell: vec2u = lane_position + vec2u(1, 1);
-	let own: vec4f = climb(climb_set, region_origin, own_cell, top_size);
+	let own: vec3f = climb(climb_set, region_origin, own_cell, top_size);
 	if (lane < BLOOM_RING_TEXELS) {
 		let ring_cell: vec2u = vec2u(BLOOM_REGION_LAST, lane - 51);
 		if (lane < 18) {
@@ -137,27 +138,56 @@ main: fn(input: StageInput, climb_set: Climb) -> void {
 		} else if (lane < 52) {
 			ring_cell = vec2u(0, lane - 35);
 		}
-		shared_top_level[ring_cell.y * BLOOM_REGION_WIDTH + ring_cell.x] = climb(climb_set, region_origin, ring_cell, top_size);
+		let ring_value: vec3f = climb(climb_set, region_origin, ring_cell, top_size);
+		shared_top_level[ring_cell.y * BLOOM_REGION_WIDTH + ring_cell.x] = vec4f16(ring_value.x, ring_value.y, ring_value.z, 0.0);
 	}
-	shared_top_level[own_cell.y * BLOOM_REGION_WIDTH + own_cell.x] = own;
+	let center: u32 = own_cell.y * BLOOM_REGION_WIDTH + own_cell.x;
+	shared_top_level[center] = vec4f16(own.x, own.y, own.z, 0.0);
 	workgroup_barrier();
 
 	// Partial edge tiles must take part in building the region before returning.
 	if (base.x >= result_size.x || base.y >= result_size.y) {
 		return;
 	}
-	let result_extent: vec2f = vec2f(f32(result_size.x), f32(result_size.y));
-	let top_extent: vec2f = vec2f(f32(top_size.x), f32(top_size.y));
 	let top_left: vec4f = fetch(scene_texture, base);
 	let top_right: vec4f = fetch(scene_texture, vec2u(right, base.y));
 	let bottom_left: vec4f = fetch(scene_texture, vec2u(base.x, below));
 	let bottom_right: vec4f = fetch(scene_texture, vec2u(right, below));
+	let keep: vec3f = vec3f(1.0, 1.0, 1.0) - scatter;
+	if (top_size.x * 2 == result_size.x && top_size.y * 2 == result_size.y) {
+		// Exact half-res: the 2x2 block sits at fixed (0.25, 0.75) offsets around `own`, reading 8 neighbors instead of 16.
+		let tl: vec4f = vec4f(shared_top_level[center - BLOOM_REGION_WIDTH - 1]);
+		let tc: vec4f = vec4f(shared_top_level[center - BLOOM_REGION_WIDTH]);
+		let tr: vec4f = vec4f(shared_top_level[center - BLOOM_REGION_WIDTH + 1]);
+		let ml: vec4f = vec4f(shared_top_level[center - 1]);
+		let mr: vec4f = vec4f(shared_top_level[center + 1]);
+		let bl: vec4f = vec4f(shared_top_level[center + BLOOM_REGION_WIDTH - 1]);
+		let bc: vec4f = vec4f(shared_top_level[center + BLOOM_REGION_WIDTH]);
+		let br: vec4f = vec4f(shared_top_level[center + BLOOM_REGION_WIDTH + 1]);
+		let top_l: vec3f = vec3f(tl.x, tl.y, tl.z) * 0.25 + vec3f(tc.x, tc.y, tc.z) * 0.75;
+		let top_r: vec3f = vec3f(tc.x, tc.y, tc.z) * 0.75 + vec3f(tr.x, tr.y, tr.z) * 0.25;
+		let mid_l: vec3f = vec3f(ml.x, ml.y, ml.z) * 0.25 + own * 0.75;
+		let mid_r: vec3f = own * 0.75 + vec3f(mr.x, mr.y, mr.z) * 0.25;
+		let bot_l: vec3f = vec3f(bl.x, bl.y, bl.z) * 0.25 + vec3f(bc.x, bc.y, bc.z) * 0.75;
+		let bot_r: vec3f = vec3f(bc.x, bc.y, bc.z) * 0.75 + vec3f(br.x, br.y, br.z) * 0.25;
+		write_block(
+			base,
+			result_size,
+			blend_pixel(top_left, top_l * 0.25 + mid_l * 0.75, keep),
+			blend_pixel(top_right, top_r * 0.25 + mid_r * 0.75, keep),
+			blend_pixel(bottom_left, mid_l * 0.75 + bot_l * 0.25, keep),
+			blend_pixel(bottom_right, mid_r * 0.75 + bot_r * 0.25, keep)
+		);
+		return;
+	}
+	let scale: vec2f = vec2f(f32(top_size.x), f32(top_size.y)) / vec2f(f32(result_size.x), f32(result_size.y));
+	let origin_offset: vec2f = vec2f(0.5, 0.5) - vec2f(f32(region_origin.x), f32(region_origin.y));
 	write_block(
 		base,
 		result_size,
-		composite_pixel(base, top_left, result_extent, top_extent, region_origin, scatter),
-		composite_pixel(vec2u(right, base.y), top_right, result_extent, top_extent, region_origin, scatter),
-		composite_pixel(vec2u(base.x, below), bottom_left, result_extent, top_extent, region_origin, scatter),
-		composite_pixel(vec2u(right, below), bottom_right, result_extent, top_extent, region_origin, scatter)
+		composite_pixel(base, top_left, scale, origin_offset, keep),
+		composite_pixel(vec2u(right, base.y), top_right, scale, origin_offset, keep),
+		composite_pixel(vec2u(base.x, below), bottom_left, scale, origin_offset, keep),
+		composite_pixel(vec2u(right, below), bottom_right, scale, origin_offset, keep)
 	);
 }

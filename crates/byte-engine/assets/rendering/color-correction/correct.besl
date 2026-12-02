@@ -73,22 +73,26 @@ correction_tone: fn(lightness: f32, contrast: f32, shadows: f32, highlights: f32
 		return lightness;
 	}
 	if (u < p) {
-		// Lifting may steepen the curve at black up to 3 times; deepening stops where it turns flat.
-		let lift: f32 = shadows;
-		if (shadows > 0.0) {
-			lift = 2.0 * shadows;
+		if (shadows != 0.0) {
+			// Lifting may steepen the curve at black up to 3 times; deepening stops where it turns flat.
+			let lift: f32 = shadows;
+			if (shadows > 0.0) {
+				lift = 2.0 * shadows;
+			}
+			let below: f32 = 1.0 - u / p;
+			u = u + lift * u * below * below;
 		}
-		let below: f32 = 1.0 - u / p;
-		u = u + lift * u * below * below;
-	} else {
+	} else if (highlights != 0.0) {
 		// The bump over 16 is y²(1 − y)². Scaled by 3 (t − p), the curve's slope stays between 0.42 and 1.58.
 		u = u + highlights * 3.0 * (t - p) * 0.0625 * correction_bump(u, p, t);
 	}
-	let curved: f32 = 0.0;
-	if (u <= p) {
-		curved = p * pow(u / p, contrast);
-	} else {
-		curved = 1.0 - (1.0 - p) * pow((1.0 - u) / (1.0 - p), contrast);
+	let curved: f32 = u;
+	if (contrast != 1.0) {
+		if (u <= p) {
+			curved = p * pow(u / p, contrast);
+		} else {
+			curved = 1.0 - (1.0 - p) * pow((1.0 - u) / (1.0 - p), contrast);
+		}
 	}
 	return CORRECTION_BLACK + range * curved;
 }
@@ -103,30 +107,49 @@ pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, correction: ColorCorre
 	let largest: f32 = max(encoded.x, max(encoded.y, encoded.z));
 	let smallest: f32 = min(encoded.x, min(encoded.y, encoded.z));
 	let lightness: f32 = 0.5 * (largest + smallest);
-	let offsets: vec3f = encoded - vec3f(lightness, lightness, lightness);
 
 	let contrast: f32 = correction.correction_parameters.look.x;
 	let saturation: f32 = correction.correction_parameters.look.y;
 	let density: f32 = correction.correction_parameters.look.z;
-	let curved_lightness: f32 = correction_tone(lightness, contrast, correction.correction_parameters.tone.x, correction.correction_parameters.tone.y);
-	let contrasted: vec3f = vec3f(curved_lightness, curved_lightness, curved_lightness) + offsets;
+	let shadows: f32 = correction.correction_parameters.tone.x;
+	let highlights: f32 = correction.correction_parameters.tone.y;
+	let highlight_split: f32 = correction.correction_parameters.tone.z;
+	let shadow_split: f32 = correction.correction_parameters.tone.w;
+
+	let curved_lightness: f32 = lightness;
+	if (contrast != 1.0 || shadows != 0.0 || highlights != 0.0) {
+		curved_lightness = correction_tone(lightness, contrast, shadows, highlights);
+	}
+	let delta_lightness: f32 = curved_lightness - lightness;
+	let toned: vec3f = encoded + vec3f(delta_lightness, delta_lightness, delta_lightness);
+	let toned_largest: f32 = largest + delta_lightness;
+	let toned_lightness: f32 = curved_lightness;
 
 	// The split tone weighs one density offset by where the pixel sits: toward the split hue in the highlights, the
 	// opposite way in the shadows, and less the more color the pixel already has.
-	let highlight_mask: f32 = correction_bump(curved_lightness, CORRECTION_PIVOT, CORRECTION_SPLIT_END);
-	let shadow_mask: f32 = correction_bump(curved_lightness, CORRECTION_BLACK, CORRECTION_PIVOT);
-	let spread: f32 = (largest - smallest) / CORRECTION_SPLIT_PROTECTION;
-	let protection: f32 = 1.0 / (1.0 + spread * spread);
-	let split_weight: f32 = protection * (highlight_mask * correction.correction_parameters.tone.z - shadow_mask * correction.correction_parameters.tone.w);
-	let toned: vec3f = contrasted + vec3f(correction.correction_parameters.split.x, correction.correction_parameters.split.y, correction.correction_parameters.split.z) * split_weight;
+	if (highlight_split != 0.0 || shadow_split != 0.0) {
+		let split_term: f32 = 0.0;
+		if (curved_lightness < CORRECTION_PIVOT) {
+			split_term = 0.0 - correction_bump(curved_lightness, CORRECTION_BLACK, CORRECTION_PIVOT) * shadow_split;
+		} else {
+			split_term = correction_bump(curved_lightness, CORRECTION_PIVOT, CORRECTION_SPLIT_END) * highlight_split;
+		}
+		if (split_term != 0.0) {
+			let spread: f32 = (largest - smallest) / CORRECTION_SPLIT_PROTECTION;
+			let split_weight: f32 = split_term / (1.0 + spread * spread);
+			toned = toned + vec3f(correction.correction_parameters.split.x, correction.correction_parameters.split.y, correction.correction_parameters.split.z) * split_weight;
+			toned_largest = max(toned.x, max(toned.y, toned.z));
+			toned_lightness = 0.5 * (toned_largest + min(toned.x, min(toned.y, toned.z)));
+		}
+	}
 
-	// Saturation reads the lightness and offsets again, as the split tone moved them. The largest offset is the largest
-	// channel's, so density 1 pivots on that channel and leaves it unchanged.
-	let toned_largest: f32 = max(toned.x, max(toned.y, toned.z));
-	let toned_lightness: f32 = 0.5 * (toned_largest + min(toned.x, min(toned.y, toned.z)));
-	let pivot: f32 = toned_lightness + density * (toned_largest - toned_lightness);
-	let pivot_rgb: vec3f = vec3f(pivot, pivot, pivot);
-	let saturated: vec3f = pivot_rgb + (toned - pivot_rgb) * saturation;
+	// Saturation scales offsets around a pivot that `density` moves from the lightness to the largest channel.
+	let saturated: vec3f = toned;
+	if (saturation != 1.0) {
+		let pivot: f32 = toned_lightness + density * (toned_largest - toned_lightness);
+		let pivot_rgb: vec3f = vec3f(pivot, pivot, pivot);
+		saturated = pivot_rgb + (toned - pivot_rgb) * saturation;
+	}
 
 	let linear: vec3f = correction_transform(correction.correction_parameters.from_working_x, correction.correction_parameters.from_working_y, correction.correction_parameters.from_working_z, acescct_to_acescg(saturated));
 	let result_rgb: vec3f = max(linear, vec3f(0.0, 0.0, 0.0));

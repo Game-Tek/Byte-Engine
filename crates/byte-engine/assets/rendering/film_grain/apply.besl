@@ -27,19 +27,19 @@ GRAIN_LANES: const u32 = 256;
 // The narrow region's stride: the tile plus a ring of whole cells that holds the largest narrow radius, 8, on each
 // side.
 NARROW_STRIDE: const u32 = 32;
-shared_noise: workgroup<f32, 1024>;
+shared_noise: workgroup<f16, 1024>;
 // The narrow region's rows blurred, one value per row and tile column.
-shared_narrow_rows: workgroup<f32, 512>;
+shared_narrow_rows: workgroup<f16, 512>;
 
 // The cells a tile's pixels filter between: its four, plus one on each side for the bilinear filter.
 WIDE_CELLS: const u32 = 6;
 // The wide region's stride: those cells plus a ring of the largest wide radius, 16, on each side.
 WIDE_STRIDE: const u32 = 38;
-shared_cells: workgroup<f32, 1444>;
+shared_cells: workgroup<f16, 1444>;
 // The wide region's rows blurred, one value per row and filtered cell column.
-shared_wide_rows: workgroup<f32, 228>;
+shared_wide_rows: workgroup<f16, 228>;
 // The blurred cells the pixels filter between.
-shared_wide: workgroup<f32, 36>;
+shared_wide: workgroup<f16, 36>;
 
 // Returns the step from `low` to `high` that `luma` has taken, eased with a smooth step.
 zone_step: fn (luma: f32, low: f32, high: f32) -> f32 {
@@ -51,12 +51,14 @@ zone_step: fn (luma: f32, low: f32, high: f32) -> f32 {
 zone_weight: fn (luma: f32) -> f32 {
 	let zones: vec4f = parameters.zone_weights;
 	let l: f32 = clamp(luma, 0.0, 1.0);
-	let weight: f32 = mix(zones.z, zones.w, zone_step(l, 0.30, 0.60));
+	let weight: f32 = 0.0;
 	if (l <= 0.13) {
 		weight = mix(zones.x, zones.y, zone_step(l, 0.0, 0.13));
 	} else if (l <= 0.30) {
 		weight = mix(zones.y, zones.z, zone_step(l, 0.13, 0.30));
-	} else if (l > 0.60) {
+	} else if (l <= 0.60) {
+		weight = mix(zones.z, zones.w, zone_step(l, 0.30, 0.60));
+	} else {
 		weight = mix(zones.w, parameters.white_weight, zone_step(l, 0.60, 1.0));
 	}
 	return max(weight, 0.0);
@@ -70,12 +72,15 @@ main: fn(input: StageInput) -> void {
 	let tile_origin: vec2u = pixel - local;
 	let seed: u32 = parameters.seed;
 	let narrow_falloff: f32 = parameters.narrow_falloff;
+	let narrow_step: f32 = narrow_falloff * narrow_falloff;
 	let narrow_radius: u32 = parameters.narrow_radius;
 	let narrow_span: u32 = GRAIN_TILE + 2 * narrow_radius;
 	// The narrow region is whole cells: the tile's four and the `narrow_ring` pixels of cells its blur reaches.
 	let narrow_ring: u32 = GRAIN_CELL * ((narrow_radius + GRAIN_CELL - 1) / GRAIN_CELL);
 	let narrow_cells: u32 = (GRAIN_TILE + 2 * narrow_ring) / GRAIN_CELL;
+	let narrow_cell_count: u32 = narrow_cells * narrow_cells;
 	let wide_falloff: f32 = parameters.wide_falloff;
+	let wide_step: f32 = wide_falloff * wide_falloff;
 	let wide_radius: u32 = parameters.wide_radius;
 	let wide_span: u32 = WIDE_CELLS + 2 * wide_radius;
 	// The noise positions of the two regions' first cells: `narrow_ring` pixels before the tile, and one cell plus
@@ -84,89 +89,129 @@ main: fn(input: StageInput) -> void {
 	let wide_offset: u32 = GRAIN_NOISE_MARGIN - GRAIN_CELL * (1 + wide_radius);
 	let wide_origin: vec2u = tile_origin + vec2u(wide_offset, wide_offset);
 
-	// Both regions' noise, in one phase. The narrow region has at most 64 cells, so one lane builds each: it draws the
-	// cell's 16 pixels, then shifts them so their mean is the cell's.
-	if (lane < narrow_cells * narrow_cells) {
+	// Both regions' noise, in one phase. Lanes `0..narrow_cell_count` build each 4x4 narrow cell in registers (avoiding
+	// TGSM read-modify-write), while the wide cells start on the remaining lanes so both overlap when few cells exist.
+	if (lane < narrow_cell_count) {
 		let first: vec2u = vec2u(lane % narrow_cells, lane / narrow_cells) * vec2u(GRAIN_CELL, GRAIN_CELL);
+		let cell_pos: vec2u = narrow_origin + first;
+		let y0: u32 = grain_hash(cell_pos.y ^ seed);
+		let y1: u32 = grain_hash((cell_pos.y + 1) ^ seed);
+		let y2: u32 = grain_hash((cell_pos.y + 2) ^ seed);
+		let y3: u32 = grain_hash((cell_pos.y + 3) ^ seed);
+		let r0: vec4f = vec4f(
+			grain_draw_row(cell_pos.x, y0),
+			grain_draw_row(cell_pos.x + 1, y0),
+			grain_draw_row(cell_pos.x + 2, y0),
+			grain_draw_row(cell_pos.x + 3, y0)
+		);
+		let r1: vec4f = vec4f(
+			grain_draw_row(cell_pos.x, y1),
+			grain_draw_row(cell_pos.x + 1, y1),
+			grain_draw_row(cell_pos.x + 2, y1),
+			grain_draw_row(cell_pos.x + 3, y1)
+		);
+		let r2: vec4f = vec4f(
+			grain_draw_row(cell_pos.x, y2),
+			grain_draw_row(cell_pos.x + 1, y2),
+			grain_draw_row(cell_pos.x + 2, y2),
+			grain_draw_row(cell_pos.x + 3, y2)
+		);
+		let r3: vec4f = vec4f(
+			grain_draw_row(cell_pos.x, y3),
+			grain_draw_row(cell_pos.x + 1, y3),
+			grain_draw_row(cell_pos.x + 2, y3),
+			grain_draw_row(cell_pos.x + 3, y3)
+		);
+		let sum: f32 = (r0.x + r0.y + r0.z + r0.w) + (r1.x + r1.y + r1.z + r1.w)
+			+ (r2.x + r2.y + r2.z + r2.w) + (r3.x + r3.y + r3.z + r3.w);
+		let shift: f32 = grain_cell_mean(cell_pos, seed) - sum * 0.0625;
 		let base: u32 = first.y * NARROW_STRIDE + first.x;
-		let sum: f32 = 0.0;
-		for (let y: u32 = 0; y < GRAIN_CELL; y = y + 1) {
-			for (let x: u32 = 0; x < GRAIN_CELL; x = x + 1) {
-				let draw: f32 = grain_draw(narrow_origin + first + vec2u(x, y), seed);
-				shared_noise[base + y * NARROW_STRIDE + x] = draw;
-				sum = sum + draw;
-			}
-		}
-		let shift: f32 = grain_cell_mean(narrow_origin + first, seed) - sum * 0.0625;
-		for (let y: u32 = 0; y < GRAIN_CELL; y = y + 1) {
-			for (let x: u32 = 0; x < GRAIN_CELL; x = x + 1) {
-				shared_noise[base + y * NARROW_STRIDE + x] = shared_noise[base + y * NARROW_STRIDE + x] + shift;
-			}
-		}
+		shared_noise[base] = f16(r0.x + shift);
+		shared_noise[base + 1] = f16(r0.y + shift);
+		shared_noise[base + 2] = f16(r0.z + shift);
+		shared_noise[base + 3] = f16(r0.w + shift);
+		shared_noise[base + NARROW_STRIDE] = f16(r1.x + shift);
+		shared_noise[base + NARROW_STRIDE + 1] = f16(r1.y + shift);
+		shared_noise[base + NARROW_STRIDE + 2] = f16(r1.z + shift);
+		shared_noise[base + NARROW_STRIDE + 3] = f16(r1.w + shift);
+		shared_noise[base + 2 * NARROW_STRIDE] = f16(r2.x + shift);
+		shared_noise[base + 2 * NARROW_STRIDE + 1] = f16(r2.y + shift);
+		shared_noise[base + 2 * NARROW_STRIDE + 2] = f16(r2.z + shift);
+		shared_noise[base + 2 * NARROW_STRIDE + 3] = f16(r2.w + shift);
+		shared_noise[base + 3 * NARROW_STRIDE] = f16(r3.x + shift);
+		shared_noise[base + 3 * NARROW_STRIDE + 1] = f16(r3.y + shift);
+		shared_noise[base + 3 * NARROW_STRIDE + 2] = f16(r3.z + shift);
+		shared_noise[base + 3 * NARROW_STRIDE + 3] = f16(r3.w + shift);
 	}
-	for (let index: u32 = lane; index < wide_span * wide_span; index = index + GRAIN_LANES) {
+	let wide_lane: u32 = (lane + GRAIN_LANES - narrow_cell_count) % GRAIN_LANES;
+	for (let index: u32 = wide_lane; index < wide_span * wide_span; index = index + GRAIN_LANES) {
 		let region: vec2u = vec2u(index % wide_span, index / wide_span);
-		shared_cells[region.y * WIDE_STRIDE + region.x] = grain_cell_mean(wide_origin + region * vec2u(GRAIN_CELL, GRAIN_CELL), seed);
+		shared_cells[region.y * WIDE_STRIDE + region.x] = f16(grain_cell_mean(wide_origin + region * vec2u(GRAIN_CELL, GRAIN_CELL), seed));
 	}
 	workgroup_barrier();
 
 	// Both regions' rows.
 	for (let index: u32 = lane; index < narrow_span * GRAIN_TILE; index = index + GRAIN_LANES) {
 		let center: u32 = (index / GRAIN_TILE + narrow_ring - narrow_radius) * NARROW_STRIDE + index % GRAIN_TILE + narrow_ring;
-		let sum: f32 = shared_noise[center];
+		let sum: f32 = f32(shared_noise[center]);
 		let weight: f32 = 1.0;
 		let ratio: f32 = narrow_falloff;
 		for (let distance: u32 = 1; distance <= narrow_radius; distance = distance + 1) {
 			weight = weight * ratio;
-			ratio = ratio * narrow_falloff * narrow_falloff;
-			sum = sum + (shared_noise[center - distance] + shared_noise[center + distance]) * weight;
+			ratio = ratio * narrow_step;
+			sum = sum + (f32(shared_noise[center - distance]) + f32(shared_noise[center + distance])) * weight;
 		}
-		shared_narrow_rows[index] = sum;
+		shared_narrow_rows[index] = f16(sum);
 	}
 	for (let index: u32 = lane; index < wide_span * WIDE_CELLS; index = index + GRAIN_LANES) {
 		let center: u32 = (index / WIDE_CELLS) * WIDE_STRIDE + index % WIDE_CELLS + wide_radius;
-		let sum: f32 = shared_cells[center];
+		let sum: f32 = f32(shared_cells[center]);
 		let weight: f32 = 1.0;
 		let ratio: f32 = wide_falloff;
 		for (let distance: u32 = 1; distance <= wide_radius; distance = distance + 1) {
 			weight = weight * ratio;
-			ratio = ratio * wide_falloff * wide_falloff;
-			sum = sum + (shared_cells[center - distance] + shared_cells[center + distance]) * weight;
+			ratio = ratio * wide_step;
+			sum = sum + (f32(shared_cells[center - distance]) + f32(shared_cells[center + distance])) * weight;
 		}
-		shared_wide_rows[index] = sum;
+		shared_wide_rows[index] = f16(sum);
 	}
 	workgroup_barrier();
 
-	// The wide region's columns, for the cells the pixels filter between.
+	// Overlap the 36-lane wide column blur with every lane's scene fetch and narrow column blur, which only read
+	// `shared_narrow_rows` and do not depend on `shared_wide`.
+	let in_bounds: bool = pixel.x < extent.x && pixel.y < extent.y;
+	let color: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
+	if (in_bounds) {
+		color = fetch(scene_texture, pixel);
+	}
 	if (lane < WIDE_CELLS * WIDE_CELLS) {
 		let center: u32 = (lane / WIDE_CELLS + wide_radius) * WIDE_CELLS + lane % WIDE_CELLS;
-		let sum: f32 = shared_wide_rows[center];
+		let sum: f32 = f32(shared_wide_rows[center]);
 		let weight: f32 = 1.0;
 		let ratio: f32 = wide_falloff;
 		for (let distance: u32 = 1; distance <= wide_radius; distance = distance + 1) {
 			weight = weight * ratio;
-			ratio = ratio * wide_falloff * wide_falloff;
-			sum = sum + (shared_wide_rows[center - distance * WIDE_CELLS] + shared_wide_rows[center + distance * WIDE_CELLS]) * weight;
+			ratio = ratio * wide_step;
+			sum = sum + (f32(shared_wide_rows[center - distance * WIDE_CELLS]) + f32(shared_wide_rows[center + distance * WIDE_CELLS])) * weight;
 		}
-		shared_wide[lane] = sum;
+		shared_wide[lane] = f16(sum);
 	}
-	workgroup_barrier();
-
-	// Partial edge tiles must take part in building the regions before returning.
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
-	}
-	let color: vec4f = fetch(scene_texture, pixel);
 
 	// The narrow part: this pixel's column.
 	let center: u32 = (local.y + narrow_radius) * GRAIN_TILE + local.x;
-	let sum: f32 = shared_narrow_rows[center];
+	let sum: f32 = f32(shared_narrow_rows[center]);
 	let weight: f32 = 1.0;
 	let ratio: f32 = narrow_falloff;
 	for (let distance: u32 = 1; distance <= narrow_radius; distance = distance + 1) {
 		weight = weight * ratio;
-		ratio = ratio * narrow_falloff * narrow_falloff;
-		sum = sum + (shared_narrow_rows[center - distance * GRAIN_TILE] + shared_narrow_rows[center + distance * GRAIN_TILE]) * weight;
+		ratio = ratio * narrow_step;
+		sum = sum + (f32(shared_narrow_rows[center - distance * GRAIN_TILE]) + f32(shared_narrow_rows[center + distance * GRAIN_TILE])) * weight;
+	}
+	workgroup_barrier();
+
+	// Partial edge tiles must take part in building the regions before returning.
+	if (!in_bounds) {
+		return;
 	}
 
 	// The wide part, filtered bilinearly between cell centers, as a sampler would filter the quarter-resolution image.
@@ -177,8 +222,8 @@ main: fn(input: StageInput) -> void {
 	let fraction_x: f32 = position.x - cell_x;
 	let fraction_y: f32 = position.y - cell_y;
 	let cell: u32 = u32(cell_y) * WIDE_CELLS + u32(cell_x);
-	let top: f32 = mix(shared_wide[cell], shared_wide[cell + 1], fraction_x);
-	let bottom: f32 = mix(shared_wide[cell + WIDE_CELLS], shared_wide[cell + WIDE_CELLS + 1], fraction_x);
+	let top: f32 = mix(f32(shared_wide[cell]), f32(shared_wide[cell + 1]), fraction_x);
+	let bottom: f32 = mix(f32(shared_wide[cell + WIDE_CELLS]), f32(shared_wide[cell + WIDE_CELLS + 1]), fraction_x);
 	let wide: f32 = mix(top, bottom, fraction_y);
 
 	let grain: f32 = sum * parameters.narrow_scale - wide * parameters.wide_scale;

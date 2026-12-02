@@ -91,6 +91,8 @@ pub enum LoadErrors {
 	PrimaryStoredAsResource,
 	/// A dependency matches an excluded pattern, so it is never baked.
 	DependencyExcluded,
+	/// A [`ResourceValidator`](crate::asset::validation::ResourceValidator) rejected a resource before it was stored.
+	ValidationFailed,
 	/// The asset is baked from a resource that is baked from the asset.
 	DependencyCycle,
 	/// The process had no free file handle to open a source with.
@@ -132,6 +134,7 @@ impl LoadErrors {
 			Self::PrimaryStoredAsResource => "The asset handler stored the primary resource as one of its other resources.",
 			Self::DependencyExcluded => "A dependency of the source asset matches `assets.exclude`, so it is never baked.",
 			Self::DependencyCycle => "The asset depends on a resource that depends on the asset.",
+			Self::ValidationFailed => "A project resource validator rejected the baked resource.",
 			Self::OutOfFileHandles => "The process ran out of file handles, so a source file could not be opened.",
 		}
 	}
@@ -156,6 +159,9 @@ impl LoadErrors {
 			}
 			Self::DependencyCycle => {
 				"Remove one reference of the cycle, which the warning before this error names, such as a material that names itself as its parent."
+			}
+			Self::ValidationFailed => {
+				"Change the source asset so the resource passes the validator named in the resource trace."
 			}
 			Self::OutOfFileHandles => {
 				"Raise the open file limit before you start the application, such as with `ulimit -n 10240`. If it happens again with a high limit, the engine leaks files."
@@ -629,13 +635,26 @@ impl<'a> BakeContext<'a> {
 		self.commit(transaction, resource).await
 	}
 
-	/// Commits `resource` once its transaction wrote the declared payload, and records it.
+	/// Post-processes and validates `resource`, then commits it once its transaction wrote the declared payload, and
+	/// records it.
 	async fn commit(
 		&self,
 		transaction: resource::ResourceTransaction<'_>,
 		mut resource: ProcessedAsset,
 	) -> Result<SerializableResource, LoadErrors> {
 		self.post_process(&mut resource)?;
+		// Incremental transactions store bytes uncompressed, so the reserved size is the decoded payload size. The
+		// handler has already written the payload; dropping a rejected transaction discards it, so nothing is published.
+		self.validate(&resource, transaction.expected_size())?;
+		self.commit_validated(transaction, resource).await
+	}
+
+	/// Commits a resource that already passed the project validators, and records it.
+	async fn commit_validated(
+		&self,
+		transaction: resource::ResourceTransaction<'_>,
+		resource: ProcessedAsset,
+	) -> Result<SerializableResource, LoadErrors> {
 		let stored = transaction
 			.commit(resource, self.allocator)
 			.await
@@ -714,7 +733,10 @@ impl<'a> BakeContext<'a> {
 
 	/// Stores `resource` with `data` and records it.
 	async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
+		// Post-processes change the resource first, so validators judge what is stored.
 		self.post_process(&mut resource)?;
+		self.validate(&resource, data.len())?;
+
 		let stored = self
 			.asset_manager
 			.resource_storage_backend
@@ -728,9 +750,13 @@ impl<'a> BakeContext<'a> {
 	/// Stores `resource` with the owned `data`, moving large buffers directly into asynchronous file writes.
 	async fn store_owned<T: compio::buf::IoBuf>(
 		&self,
-		resource: ProcessedAsset,
+		mut resource: ProcessedAsset,
 		data: T,
 	) -> Result<SerializableResource, LoadErrors> {
+		self.post_process(&mut resource)?;
+		// Validate the decoded size before CPU compression changes what the transaction reserves.
+		self.validate(&resource, data.buf_len())?;
+
 		let id = ResourceId::new(resource.id());
 		let storage = self.asset_manager.resource_storage_backend.as_ref();
 		let transaction = resource::storage_backend::write_complete_owned_resource(
@@ -742,14 +768,27 @@ impl<'a> BakeContext<'a> {
 		.await
 		.map_err(|_| LoadErrors::FailedToStore)?;
 
-		self.commit(transaction, resource).await
+		self.commit_validated(transaction, resource).await
+	}
+
+	/// Runs the project validators on a resource before it is stored, and records a rejection in this bake's trace.
+	fn validate(&self, resource: &ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
+		for validator in &self.asset_manager.resource_validators {
+			if let Err(message) = validator.validate(resource, payload_size) {
+				self.error(format_args!("Rejected resource '{}'. {message}", resource.id()));
+
+				return Err(LoadErrors::ValidationFailed);
+			}
+		}
+
+		Ok(())
 	}
 
 	/// Runs the manager's post-processes of `resource`'s class over it, in installation order, and records their
 	/// identities as an input of this bake.
 	///
-	/// [`Self::store`] and [`Self::commit`] call it, the two places every stored resource passes through, so no
-	/// handler can skip it. The setting is recorded even when the class has no post-process, so installing the first
+	/// [`Self::store`], [`Self::store_owned`], and [`Self::commit`] call it, before the project validators, the places
+	/// every stored resource passes through, so no handler can skip it. The setting is recorded even when the class has no post-process, so installing the first
 	/// one makes the resource stale.
 	fn post_process(&self, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
 		self.setting(&post_process_setting(resource.class()));

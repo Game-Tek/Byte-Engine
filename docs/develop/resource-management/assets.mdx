@@ -121,6 +121,19 @@ The run is a guard: a bake ends `ok` only through `BakeRun::succeeded`, and drop
 Reports go out while the tracker's lock is held, so they arrive in order; a slow reporter stalls bakes rather than skipping a state. Without a reporter, the tracker does nothing, so BELD and tests pay nothing.
 The engine's reporter writes each state to the `bakes` [debug data stream](/docs/reference/resource-management#bake-stream), which the console's bakes view reads. Its tests check the states a capturing reporter receives, not the tracker's internals.
 
+## Validate resources
+
+A `ResourceValidator`, registered with `AssetManager::add_resource_validator`, lets a project reject resources that break its own rules, such as a size limit.
+`BakeContext` runs the validators on every store path before it publishes a resource, so a rejected resource is never stored:
+
+- `store_primary`, `store_resource`, `store_part`, and their `_owned` variants validate the decoded payload size before writing anything.
+- `commit_primary` and `commit_resource` validate after a streamed handler wrote its payload into the transaction, because the metadata exists only after processing. A rejected transaction is dropped, which discards the payload.
+- A validator sees the `ProcessedAsset` and the payload size, never the payload bytes, so streamed writes don't buffer.
+- A rejection records an error in the resource trace and fails the bake with `LoadErrors::ValidationFailed`. A rejected dependency fails its parent.
+- Resources reused as current aren't validated again. Force a rebuild to check an existing store against a new rule.
+
+`validators_reject_oversized_resources_on_every_store_path_without_storing_them` in `manager/tests.rs` guards these rules.
+
 ## Processing
 
 Asset processing turns source data into engine data.

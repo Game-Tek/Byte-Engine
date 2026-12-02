@@ -20,6 +20,7 @@ pub mod intercept;
 pub mod manager;
 pub mod post_process;
 pub mod provenance;
+pub mod validation;
 pub mod workers;
 
 #[cfg(debug_assertions)]

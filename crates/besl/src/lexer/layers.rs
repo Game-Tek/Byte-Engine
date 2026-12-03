@@ -324,3 +324,52 @@ pub fn place_descriptors(program: &mut Program) -> Result<(), LexError> {
 
 	Ok(())
 }
+
+/// Collapses every placed descriptor binding of `program` into descriptor set 0, preserving set and slot order.
+///
+/// Fused shaders gather several independent step layers whose descriptor names are already guaranteed distinct; placing
+/// them in one set avoids exceeding Vulkan's four-set minimum and lets every backend bind one descriptor set for the
+/// whole fused pass.
+impl Program<'_> {
+	pub fn flatten_descriptor_sets(&mut self) {
+		let mut placed = Vec::<(u32, u32, NodeId)>::new();
+		for index in 0..self.node_count() {
+			let id = NodeId::from_index(index);
+			if let Nodes::Binding {
+				slot,
+				placement: Some(placement),
+				..
+			} = self[id].node()
+			{
+				placed.push((placement.set, *slot, id));
+			}
+		}
+		placed.sort_by_key(|&(set, slot, _)| (set, slot));
+
+		let mut next = Placement::default();
+		for (new_slot, (_, _, id)) in placed.into_iter().enumerate() {
+			let (count, takes_sampler) = match self[id].node() {
+				Nodes::Binding { r#type, count, .. } => (
+					count.map_or(1, |count| count.get()),
+					matches!(r#type, BindingTypes::CombinedImageSampler { sampler: None, .. }),
+				),
+				_ => continue,
+			};
+			if let Nodes::Binding {
+				slot,
+				layout,
+				placement,
+				..
+			} = self[id].node_mut()
+			{
+				*slot = new_slot as u32;
+				*layout = None;
+				*placement = Some(next);
+			}
+			next.resource += count;
+			if takes_sampler {
+				next.sampler += count;
+			}
+		}
+	}
+}

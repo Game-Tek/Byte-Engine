@@ -5,13 +5,13 @@
 //! changes the picture's density multiplicatively, with a five-zone equalizer over luma. Install it with
 //! `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass`.
 
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
+use ghi::submission::frame::Frame as _;
 
 use crate::{
 	core::Entity,
 	rendering::{
 		Sink,
-		render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_tile},
+		render_pass::{RenderFeature, RenderPassBuilder, simple_tile},
 	},
 };
 
@@ -219,7 +219,7 @@ fn downscale_retention(size: f32, height: u32) -> f32 {
 /// runtime with `render.pass.film-grain`.
 pub struct FilmGrainPass {
 	settings: FilmGrainPassSettings,
-	apply_pass: simple_tile::Pass,
+	resources: [simple_tile::Resource; 1],
 	parameters: ghi::BufferHandle<FilmGrainShaderData>,
 	frame: u32,
 }
@@ -228,7 +228,7 @@ impl Entity for FilmGrainPass {}
 
 /// The `FilmGrain` struct registers film grain with the settings every sink's [`FilmGrainPass`] draws with.
 ///
-/// Register it with `crate::rendering::Renderer::add_render_pass`, or with
+/// Register it with `crate::rendering::Renderer::add_pixel_step` and [`FilmGrainPass::PIPELINE`], or with
 /// `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass`.
 pub struct FilmGrain {
 	pub settings: FilmGrainPassSettings,
@@ -247,63 +247,38 @@ impl RenderFeature for FilmGrain {
 }
 
 impl FilmGrainPass {
-	/// Creates the grain pass with `settings` and remaps `main` for downstream passes.
+	/// The step's own pipeline, which fusions name it by.
+	pub const PIPELINE: &'static str = "byte_engine/rendering/film_grain/apply.pipeline";
+
+	/// Creates the grain step with `settings`.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: FilmGrainPassSettings) -> Self {
-		let source = render_pass_builder.read_from("main");
-		let main_format = render_pass_builder.format_of("main");
-		let output = render_pass_builder
-			.create_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Film Grain"));
-
 		let parameters = render_pass_builder.create_parameters("Film Grain Parameters");
-		let context = render_pass_builder.context();
-		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-
-		let apply_pass = render_pass_builder.tile_pipeline(
-			"Film Grain Apply",
-			"byte_engine/rendering/film_grain/apply.pipeline",
-			&[output.format()],
-		)
-		.bind(
-			"Film Grain Apply Descriptor Set",
-			&[
-				simple_tile::Resource::combined_image_sampler("scene_texture", source, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::buffer("parameters", parameters),
-			],
-			&[simple_tile::Output::new("result", output)],
-		);
-
 		Self {
 			settings,
-			apply_pass,
+			resources: [simple_tile::Resource::buffer("grain_parameters", parameters)],
 			parameters,
 			frame: 0,
 		}
 	}
 }
 
-impl RenderPass<FilmGrain> for FilmGrainPass {
-	fn prepare<'a>(
-		&mut self,
-		_feature: &mut FilmGrain,
-		frame: &mut ghi::implementation::Frame,
-		sink: &Sink,
-		frame_allocator: &'a bumpalo::Bump,
-	) -> Option<RenderPassReturn<'a>> {
-		// No grain, or a shader still compiling, records nothing, which leaves `main` unchanged.
-		let apply = (self.settings.level > 0.0).then(|| self.apply_pass.ready(frame)).flatten()?;
+impl crate::rendering::render_pass::pixel_steps::PixelStep<FilmGrain> for FilmGrainPass {
+	fn output(&self) -> &'static str {
+		"Film Grain"
+	}
+
+	fn resources(&self) -> &[simple_tile::Resource] {
+		&self.resources
+	}
+
+	fn prepare(&mut self, _feature: &mut FilmGrain, frame: &mut ghi::implementation::Frame, sink: &Sink) -> bool {
+		if self.settings.level <= 0.0 {
+			return false;
+		}
 		let extent = sink.extent();
 		self.frame = self.frame.wrapping_add(1);
 		*frame.map(self.parameters) = film_grain_shader_data(&self.settings, extent.height(), self.frame);
-
-		Some(crate::rendering::render_pass::allocate_render_command(
-			frame_allocator,
-			move |command_buffer| {
-				command_buffer.region(
-					|label| label.write_str("Film Grain"),
-					|command_buffer| apply.record(command_buffer, extent),
-				);
-			},
-		))
+		true
 	}
 }
 
@@ -312,20 +287,19 @@ mod tests {
 	use besl::vm::{Texture, Value};
 
 	use super::*;
-	use crate::rendering::{
-		render_pass::simple_compute,
-		shaders::shader_vm_test::{asset_source, compile, empty_image, rgba, tile_config, tile_lanes, tiles},
+	use crate::rendering::shaders::shader_vm_test::{
+		compile, empty_image, link_pixel_chain, rgba, tile_config, tile_lanes, tiles,
 	};
 
 	/// The tile and lanes per side of the grain pass, as `apply.besl.bead` declares them.
 	const TILE: u32 = 16;
 
-	/// Runs the grain shader over a `size` by `size` scene with the constants `data`, as `FilmGrainPass` records it.
+	/// Runs the grain pixel step over a `size` by `size` scene with the constants `data`, as `FilmGrainPass` records it.
 	fn grain(size: u32, scene: &[[f32; 4]], data: &FilmGrainShaderData) -> Texture {
 		let builtins = besl::Builtins::new();
-		let linked = simple_compute::compile_test_program(&builtins, &asset_source("film_grain/apply.besl"));
+		let linked = link_pixel_chain(&builtins, &["film_grain/apply.besl"]);
 		let program = compile(&linked);
-		let mut parameters = program.buffer("parameters");
+		let mut parameters = program.buffer("grain_parameters");
 		for (name, value) in [
 			("zone_weights", Value::Vec4F(data.zone_weights)),
 			("white_weight", Value::F32(data.white_weight)),
@@ -347,9 +321,9 @@ mod tests {
 		let mut result = empty_image(size, size);
 		for position in tiles(TILE, [size, size]) {
 			let mut descriptors = program.bindings();
-			descriptors.bind_texture("scene_texture", &mut scene);
+			descriptors.bind_texture("source", &mut scene);
 			descriptors.bind_output_image(0, &mut result);
-			descriptors.bind_buffer("parameters", &mut parameters);
+			descriptors.bind_buffer("grain_parameters", &mut parameters);
 			program
 				.run_workgroup(
 					&mut descriptors,

@@ -1,0 +1,9 @@
+{
+	"$schema": "../../schemas/fusion.schema.json",
+	"name": "Color Correction, Baked Grading, and Film Grain",
+	"steps": [
+		"byte_engine/rendering/color-correction/correct.pipeline",
+		"byte_engine/rendering/color-grading/baked.pipeline",
+		"byte_engine/rendering/film_grain/apply.pipeline"
+	]
+}

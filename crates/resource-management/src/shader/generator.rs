@@ -74,6 +74,8 @@ impl Stages {
 pub struct Settings {
 	pub(crate) stage: Stages,
 	pub(crate) name: String,
+	/// Whether to collapse every placed descriptor set into set 0 before reflection and lowering.
+	pub(crate) flatten_sets: bool,
 }
 
 /// The `ShaderFormatting` struct provides shared text formatting rules for shader generators.
@@ -535,11 +537,19 @@ impl Settings {
 		Settings {
 			stage,
 			name: "shader".to_string(),
+			flatten_sets: false,
 		}
 	}
 
 	pub fn name(mut self, name: String) -> Self {
 		self.name = name;
+		self
+	}
+
+	/// Collapses all placed descriptor sets into set 0, used by fused pixel chains whose step layers have distinct
+	/// descriptor names.
+	pub(crate) fn flatten_sets(mut self, flatten_sets: bool) -> Self {
+		self.flatten_sets = flatten_sets;
 		self
 	}
 }

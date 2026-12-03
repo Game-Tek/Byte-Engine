@@ -199,55 +199,49 @@ impl BloomPassSettings {
 	}
 }
 
-/// The `BloomPass` struct creates a reusable pre-tonemap glow stage that can feed later post-processing.
+/// The render-graph target holding the finished half-resolution bloom pyramid that [`BloomCompositePass`] blends onto `main`.
+pub(crate) const BLOOM_PYRAMID_TARGET: &str = "Bloom Pyramid";
+
+/// The `BloomPass` struct builds the half-resolution glow pyramid from HDR `main`, leaving `main` untouched so
+/// [`BloomCompositePass`] can blend the glow in the same fused tile pass as color correction, grading, and grain.
 ///
 /// It models the lens's point spread function: it moves a share of every pixel's light into a long, faint tail and
 /// adds none, so highlights glow over darker neighbors instead of growing brighter. Film halation, a halo of a set
-/// radius per channel, rides the same pyramid as per-channel level weights, so it costs no extra pass. The pass prefilters the HDR `main`
-/// target into a half-resolution pyramid with Jimenez's 13-tap filter, using a brightness-weighted average on the
-/// first level so single bright texels do not flicker, then climbs back up with a tent blur per level, weighting each
-/// level by its share of the tail and halo. The prefilter weighs each pixel of a block, or reads each block with one
-/// bilinear tap, as [`BloomPassSettings::pixel_weights`] says; the two are separate pipelines, because one shader
-/// branching between them costs both their registers. The last climb and the blend into the scene share one dispatch, so the top level never
-/// reaches memory. The prefilter and the composite, the two steps at the sink's half and full resolution, are tile
-/// shaders, so where the platform runs tile functions their targets stay losslessly compressed. The smaller levels run
-/// as compute dispatches in one encoder: each tile pass is a render pass of its own, which costs more than a small level
-/// saves. Install it after the passes that write scene light and before tone mapping. Toggle it at runtime with the
-/// `render.pass.bloom` parameter, and choose the prefilter with `render.bloom.pixel-weights`.
+/// radius per channel, rides the same pyramid as per-channel level weights, so it costs no extra pass. The pass
+/// prefilters the HDR `main` target into a half-resolution pyramid with Jimenez's 13-tap filter, using a
+/// brightness-weighted average on the first level so single bright texels do not flicker, then climbs back up with a
+/// tent blur per level into [`BLOOM_PYRAMID_TARGET`]. Install it with
+/// `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass`, which pairs it with
+/// [`BloomComposite`]. Toggle the pyramid with `render.pass.bloom` and choose the prefilter with
+/// `render.bloom.pixel-weights`.
 pub struct BloomPass {
-	/// One buffer per climb, indexed by the level it builds. The prefilter reads level `0`'s, the composite's.
+	/// One buffer per climb, indexed by the level it builds. The prefilter reads level `0`'s.
 	parameters: Vec<ghi::BufferHandle<BloomShaderData>>,
 	/// The prefilter that weighs each pixel of a block, and the one that reads each block with one bilinear tap.
 	extract_passes: [simple_tile::Pass; 2],
 	downsample_passes: Vec<simple_compute::Pass>,
 	upsample_passes: Vec<simple_compute::Pass>,
-	/// Builds the top level from the one below it and adds it onto the scene.
-	composite_pass: simple_tile::Pass,
 	/// The number of pyramid levels, each a render target the renderer sizes with the sink.
 	level_count: usize,
-	/// The GPU counters of the extract, downsample, upsample, and composite stages, reported as `stage.bloom-<stage>`.
-	counters: [ghi::CounterHandle; 4],
+	/// The GPU counters of the extract, downsample, and upsample stages, reported as `stage.bloom-<stage>`.
+	counters: [ghi::CounterHandle; 3],
 }
 
 impl Entity for BloomPass {}
 
 impl BloomPass {
-	/// Creates a bloom pass whose pyramid `settings` size, and remaps `main` for downstream passes.
+	/// Creates a bloom pyramid pass whose levels `settings` size, writing the finished half-resolution glow to
+	/// [`BLOOM_PYRAMID_TARGET`] without replacing `main`.
 	// Keep the paired downsample and upsample resource graph together so level indices remain symmetric.
 	#[allow(clippy::too_many_lines)]
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: BloomPassSettings) -> Self {
 		let source = render_pass_builder.read_from("main");
-		let main_format = render_pass_builder.format_of("main");
-		// The builder gives the replacement for `main` the uses a tile pass writes it with.
-		let output = render_pass_builder
-			.create_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Bloom Output"));
 
 		let level_count = settings.resolved_level_count();
-		// The prefilter writes the first level as a tile output and compute dispatches write the rest.
+		// The prefilter writes the first downsample level as a tile output and compute dispatches write the rest.
 		let output_uses = simple_tile::output_uses(render_pass_builder.context());
 		// Each pyramid level halves the previous one, starting at half the sink resolution.
-		let mut pyramid_target = |name, level: usize| -> ghi::BaseImageHandle {
-			let write_uses = if level == 0 { output_uses } else { ghi::Uses::Storage };
+		let mut pyramid_target = |name, level: usize, write_uses: ghi::Uses| -> ghi::BaseImageHandle {
 			render_pass_builder
 				.create_scaled_render_target(
 					ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Image | write_uses).name(name),
@@ -265,27 +259,33 @@ impl BloomPass {
 		][..level_count]
 			.iter()
 			.enumerate()
-			.map(|(level, name)| pyramid_target(name, level))
+			.map(|(level, name)| pyramid_target(name, level, if level == 0 { output_uses } else { ghi::Uses::Storage }))
 			.collect::<Vec<_>>();
-		// Every level between the top and the coarsest is climbed into its own image. The coarsest level has nothing
-		// below it, and the composite builds the top level in workgroup memory.
-		let upsample_images = ["Bloom Upsample 1", "Bloom Upsample 2", "Bloom Upsample 3", "Bloom Upsample 4"]
-			[..level_count.saturating_sub(2)]
+		// Every level below the coarsest is climbed into its own image, ending at level 0 (`BLOOM_PYRAMID_TARGET`).
+		// A one-level pyramid still climbs level 0 to apply its per-channel weight into `BLOOM_PYRAMID_TARGET`.
+		let upsample_count = level_count.saturating_sub(1).max(1);
+		let upsample_images = [
+			BLOOM_PYRAMID_TARGET,
+			"Bloom Upsample 1",
+			"Bloom Upsample 2",
+			"Bloom Upsample 3",
+			"Bloom Upsample 4",
+		][..upsample_count]
 			.iter()
 			.enumerate()
-			.map(|(index, name)| pyramid_target(name, index + 1))
+			.map(|(level, name)| pyramid_target(name, level, ghi::Uses::Storage))
 			.collect::<Vec<_>>();
 		// The image that holds a level's finished glow: the coarsest level as downsampled, the others as climbed.
 		let finished = |level: usize| {
 			if level == level_count - 1 {
 				downsample_images[level]
 			} else {
-				upsample_images[level - 1]
+				upsample_images[level]
 			}
 		};
 
-		// Every level but the coarsest is climbed, and a one-level pyramid still composites its top.
-		let parameters = (0..level_count.saturating_sub(1).max(1))
+		// Every level but the coarsest is climbed, and a one-level pyramid still weights its top.
+		let parameters = (0..upsample_count)
 			.map(|_| render_pass_builder.create_parameters("Bloom Parameters"))
 			.collect::<Vec<_>>();
 		let sampler = render_pass_builder.context().build_sampler(ghi::resources::sampler::Builder::new());
@@ -303,11 +303,6 @@ impl BloomPass {
 		let upsample_pipeline = render_pass_builder.compute_pipeline(
 			"Bloom Upsample",
 			"byte_engine/rendering/bloom/upsample.pipeline",
-		);
-		let composite_pipeline = render_pass_builder.tile_pipeline(
-			"Bloom Upsample Composite",
-			"byte_engine/rendering/bloom/upsample-composite.pipeline",
-			&[output.format()],
 		);
 
 		let extract_passes = extract_pipelines.map(|pipeline| {
@@ -338,50 +333,33 @@ impl BloomPass {
 			})
 			.collect::<Vec<_>>();
 
-		let upsample_passes = (1..level_count.saturating_sub(1))
+		let upsample_passes = (0..upsample_count)
 			.rev()
 			.map(|level| {
+				// A one-level pyramid has nothing below level 0; its climb weights `low_resolution_texture` by zero.
+				let below = if level + 1 < level_count {
+					finished(level + 1)
+				} else {
+					downsample_images[0]
+				};
 				upsample_pipeline.bind(
 					"Bloom Upsample Descriptor Set",
 					&[
-						simple_compute::Resource::combined_image_sampler(
-							"low_resolution_texture",
-							finished(level + 1),
-							sampler,
-							ghi::Layouts::Read,
-						),
+						simple_compute::Resource::combined_image_sampler("low_resolution_texture", below, sampler, ghi::Layouts::Read),
 						simple_compute::Resource::combined_image_sampler(
 							"high_resolution_texture",
 							downsample_images[level],
 							sampler,
 							ghi::Layouts::Read,
 						),
-						simple_compute::Resource::image("result_texture", upsample_images[level - 1]),
+						simple_compute::Resource::image("result_texture", upsample_images[level]),
 						simple_compute::Resource::buffer("bloom_parameters", parameters[level]),
 					],
 				)
 			})
 			.collect::<Vec<_>>();
 
-		// A one-level pyramid has nothing below its top; its climb weights the level bound there by zero.
-		let below_top = if level_count == 1 { downsample_images[0] } else { finished(1) };
-		let composite_pass = composite_pipeline.bind(
-			"Bloom Upsample Composite Descriptor Set",
-			&[
-				simple_tile::Resource::combined_image_sampler("scene_texture", source, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::combined_image_sampler("low_resolution_texture", below_top, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::combined_image_sampler(
-					"high_resolution_texture",
-					downsample_images[0],
-					sampler,
-					ghi::Layouts::Read,
-				),
-				simple_tile::Resource::buffer("bloom_parameters", parameters[0]),
-			],
-			&[simple_tile::Output::new("result", output)],
-		);
-
-		let counters = ["bloom-extract", "bloom-downsample", "bloom-upsample", "bloom-composite"]
+		let counters = ["bloom-extract", "bloom-downsample", "bloom-upsample"]
 			.map(|name| render_pass_builder.create_gpu_counter(name));
 
 		Self {
@@ -389,7 +367,6 @@ impl BloomPass {
 			extract_passes,
 			downsample_passes,
 			upsample_passes,
-			composite_pass,
 			level_count,
 			counters,
 		}
@@ -414,16 +391,18 @@ impl RenderPass<Bloom> for BloomPass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
 		let settings = feature.settings();
+		if settings.scatter <= 0.0 {
+			return None;
+		}
 		let extract_pass = self.extract_passes[usize::from(!settings.pixel_weights)].ready(frame)?;
 		let downsample_passes = simple_compute::ready_all(&mut self.downsample_passes, frame, frame_allocator)?;
 		let upsample_passes = simple_compute::ready_all(&mut self.upsample_passes, frame, frame_allocator)?;
-		let composite_pass = self.composite_pass.ready(frame)?;
 		let extent = sink.extent();
 
 		self.write_parameters(frame, settings, extent.height());
 
-		let level_count = self.level_count;
-		let [extract_counter, downsample_counter, upsample_counter, composite_counter] = self.counters;
+		let upsample_count = self.level_count.saturating_sub(1).max(1);
+		let [extract_counter, downsample_counter, upsample_counter] = self.counters;
 
 		Some(crate::rendering::render_pass::allocate_render_command(
 			frame_allocator,
@@ -431,12 +410,12 @@ impl RenderPass<Bloom> for BloomPass {
 				command_buffer.region(
 					|label| label.write_str("Bloom"),
 					|command_buffer| {
-						// The tile passes run over their output's extent, and the compute dispatches over one lane per texel.
+						// The tile pass runs over its output's extent, and the compute dispatches over one lane per texel.
 						command_buffer.counter(extract_counter, |command_buffer| {
 							extract_pass.record(command_buffer, bloom_extent(extent, 0))
 						});
 
-						// A pyramid too short to climb records no downsample or upsample, so their counters stay unwritten.
+						// A one-level pyramid records no downsample, so its counter stays unwritten.
 						if !downsample_passes.is_empty() {
 							command_buffer.counter(downsample_counter, |command_buffer| {
 								for (index, pass) in downsample_passes.iter().enumerate() {
@@ -445,21 +424,86 @@ impl RenderPass<Bloom> for BloomPass {
 							});
 						}
 
-						if !upsample_passes.is_empty() {
-							command_buffer.counter(upsample_counter, |command_buffer| {
-								for (level, pass) in (1..level_count.saturating_sub(1)).rev().zip(upsample_passes.iter()) {
-									pass.record(command_buffer, bloom_extent(extent, level));
-								}
-							});
-						}
-
-						command_buffer.counter(composite_counter, |command_buffer| {
-							composite_pass.record(command_buffer, extent)
+						command_buffer.counter(upsample_counter, |command_buffer| {
+							for (level, pass) in (0..upsample_count).rev().zip(upsample_passes.iter()) {
+								pass.record(command_buffer, bloom_extent(extent, level));
+							}
 						});
 					},
 				);
 			},
 		))
+	}
+}
+
+/// The `BloomComposite` struct registers the fusible pixel step that blends [`BLOOM_PYRAMID_TARGET`] onto `main`.
+///
+/// Installed automatically right after [`Bloom`] by `GraphicsApplication::setup_bloom_render_pass`, so bloom
+/// compositing fuses into the same full-resolution tile pass as color correction, color grading, and film grain.
+pub struct BloomComposite {
+	pub settings: BloomPassSettings,
+}
+
+impl RenderFeature for BloomComposite {
+	type Pass = BloomCompositePass;
+
+	fn name(&self) -> &'static str {
+		"bloom"
+	}
+
+	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> BloomCompositePass {
+		BloomCompositePass::new(builder, self.settings)
+	}
+}
+
+/// The `BloomCompositePass` struct is the [`crate::rendering::render_pass::pixel_steps::PixelStep`] that blends
+/// [`BLOOM_PYRAMID_TARGET`] onto `main`.
+pub struct BloomCompositePass {
+	settings: BloomPassSettings,
+	level_count: usize,
+	resources: [simple_tile::Resource; 2],
+	parameters: ghi::BufferHandle<BloomShaderData>,
+}
+
+impl Entity for BloomCompositePass {}
+
+impl BloomCompositePass {
+	/// The step's own pipeline, which fusions name it by.
+	pub const PIPELINE: &'static str = "byte_engine/rendering/bloom/blend.pipeline";
+
+	/// Creates the bloom composite step reading [`BLOOM_PYRAMID_TARGET`].
+	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: BloomPassSettings) -> Self {
+		let pyramid = render_pass_builder.read_from(BLOOM_PYRAMID_TARGET);
+		let parameters = render_pass_builder.create_parameters("Bloom Composite Parameters");
+		let sampler = render_pass_builder.context().build_sampler(ghi::resources::sampler::Builder::new());
+		Self {
+			settings,
+			level_count: settings.resolved_level_count(),
+			resources: [
+				simple_tile::Resource::combined_image_sampler("bloom_texture", pyramid, sampler, ghi::Layouts::Read),
+				simple_tile::Resource::buffer("bloom_parameters", parameters),
+			],
+			parameters,
+		}
+	}
+}
+
+impl crate::rendering::render_pass::pixel_steps::PixelStep<BloomComposite> for BloomCompositePass {
+	fn output(&self) -> &'static str {
+		"Bloom Output"
+	}
+
+	fn resources(&self) -> &[simple_tile::Resource] {
+		&self.resources
+	}
+
+	fn prepare(&mut self, _feature: &mut BloomComposite, frame: &mut ghi::implementation::Frame, sink: &Sink) -> bool {
+		if self.settings.scatter <= 0.0 {
+			return false;
+		}
+		let weights = self.settings.level_weights(self.level_count, sink.extent().height());
+		*frame.map(self.parameters) = BloomShaderData::climb(self.settings, &weights, 0, self.level_count);
+		true
 	}
 }
 

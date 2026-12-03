@@ -17,10 +17,10 @@
 
 use ::byte_engine::rendering::film_grain::layouts::grain::*;
 
-scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
-// A tile output, so the replacement for `main` this writes needs no shader-write usage and stays losslessly compressed.
-result: output<vec4f, 0>;
-parameters: descriptor<{ type: FilmGrainParameters, binding: 1, access: read, memory: constant }>;
+// The grain step's one resource, its parameters, named apart from other pixel steps' parameter buffers.
+FilmGrain: layer {
+	grain_parameters: descriptor<{ type: FilmGrainParameters, binding: 0, access: read, memory: constant }>;
+}
 
 GRAIN_TILE: const u32 = 16;
 GRAIN_LANES: const u32 = 256;
@@ -48,8 +48,7 @@ zone_step: fn (luma: f32, low: f32, high: f32) -> f32 {
 }
 
 // Returns the equalizer's grain weight at display-encoded `luma`.
-zone_weight: fn (luma: f32) -> f32 {
-	let zones: vec4f = parameters.zone_weights;
+zone_weight: fn (luma: f32, zones: vec4f, white_weight: f32) -> f32 {
 	let l: f32 = clamp(luma, 0.0, 1.0);
 	let weight: f32 = 0.0;
 	if (l <= 0.13) {
@@ -59,29 +58,28 @@ zone_weight: fn (luma: f32) -> f32 {
 	} else if (l <= 0.60) {
 		weight = mix(zones.z, zones.w, zone_step(l, 0.30, 0.60));
 	} else {
-		weight = mix(zones.w, parameters.white_weight, zone_step(l, 0.60, 1.0));
+		weight = mix(zones.w, white_weight, zone_step(l, 0.60, 1.0));
 	}
 	return max(weight, 0.0);
 }
 
-main: fn(input: StageInput) -> void {
-	let lane: u32 = input.thread_idx;
-	let pixel: vec2u = input.thread_id;
-	let extent: vec2u = input.extent;
-	let local: vec2u = pixel % vec2u(GRAIN_TILE, GRAIN_TILE);
-	let tile_origin: vec2u = pixel - local;
-	let seed: u32 = parameters.seed;
-	let narrow_falloff: f32 = parameters.narrow_falloff;
+// Applies two-band scanned film grain to one display-encoded pixel using the tile's shared noise buffers.
+pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, grain_layer: FilmGrain) -> vec4f {
+	let local: vec2u = coordinate % vec2u(GRAIN_TILE, GRAIN_TILE);
+	let lane: u32 = local.y * GRAIN_TILE + local.x;
+	let tile_origin: vec2u = coordinate - local;
+	let seed: u32 = grain_layer.grain_parameters.seed;
+	let narrow_falloff: f32 = grain_layer.grain_parameters.narrow_falloff;
 	let narrow_step: f32 = narrow_falloff * narrow_falloff;
-	let narrow_radius: u32 = parameters.narrow_radius;
+	let narrow_radius: u32 = grain_layer.grain_parameters.narrow_radius;
 	let narrow_span: u32 = GRAIN_TILE + 2 * narrow_radius;
 	// The narrow region is whole cells: the tile's four and the `narrow_ring` pixels of cells its blur reaches.
 	let narrow_ring: u32 = GRAIN_CELL * ((narrow_radius + GRAIN_CELL - 1) / GRAIN_CELL);
 	let narrow_cells: u32 = (GRAIN_TILE + 2 * narrow_ring) / GRAIN_CELL;
 	let narrow_cell_count: u32 = narrow_cells * narrow_cells;
-	let wide_falloff: f32 = parameters.wide_falloff;
+	let wide_falloff: f32 = grain_layer.grain_parameters.wide_falloff;
 	let wide_step: f32 = wide_falloff * wide_falloff;
-	let wide_radius: u32 = parameters.wide_radius;
+	let wide_radius: u32 = grain_layer.grain_parameters.wide_radius;
 	let wide_span: u32 = WIDE_CELLS + 2 * wide_radius;
 	// The noise positions of the two regions' first cells: `narrow_ring` pixels before the tile, and one cell plus
 	// `wide_radius` cells before the tile's first cell.
@@ -177,13 +175,7 @@ main: fn(input: StageInput) -> void {
 	}
 	workgroup_barrier();
 
-	// Overlap the 36-lane wide column blur with every lane's scene fetch and narrow column blur, which only read
-	// `shared_narrow_rows` and do not depend on `shared_wide`.
-	let in_bounds: bool = pixel.x < extent.x && pixel.y < extent.y;
-	let color: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
-	if (in_bounds) {
-		color = fetch(scene_texture, pixel);
-	}
+	// Overlap the 36-lane wide column blur with every lane's narrow column blur, which only reads `shared_narrow_rows`.
 	if (lane < WIDE_CELLS * WIDE_CELLS) {
 		let center: u32 = (lane / WIDE_CELLS + wide_radius) * WIDE_CELLS + lane % WIDE_CELLS;
 		let sum: f32 = f32(shared_wide_rows[center]);
@@ -210,8 +202,8 @@ main: fn(input: StageInput) -> void {
 	workgroup_barrier();
 
 	// Partial edge tiles must take part in building the regions before returning.
-	if (!in_bounds) {
-		return;
+	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
+		return color;
 	}
 
 	// The wide part, filtered bilinearly between cell centers, as a sampler would filter the quarter-resolution image.
@@ -226,8 +218,9 @@ main: fn(input: StageInput) -> void {
 	let bottom: f32 = mix(f32(shared_wide[cell + WIDE_CELLS]), f32(shared_wide[cell + WIDE_CELLS + 1]), fraction_x);
 	let wide: f32 = mix(top, bottom, fraction_y);
 
-	let grain: f32 = sum * parameters.narrow_scale - wide * parameters.wide_scale;
+	let grain: f32 = sum * grain_layer.grain_parameters.narrow_scale - wide * grain_layer.grain_parameters.wide_scale;
 	let luma: f32 = dot(vec3f(color.x, color.y, color.z), vec3f(0.2126, 0.7152, 0.0722));
-	let density: f32 = exp(parameters.amplitude * zone_weight(luma) * grain);
-	write(result, pixel, vec4f(max(color.x * density, 0.0), max(color.y * density, 0.0), max(color.z * density, 0.0), color.w));
+	let w: f32 = zone_weight(luma, grain_layer.grain_parameters.zone_weights, grain_layer.grain_parameters.white_weight);
+	let density: f32 = exp(grain_layer.grain_parameters.amplitude * w * grain);
+	return vec4f(max(color.x * density, 0.0), max(color.y * density, 0.0), max(color.z * density, 0.0), color.w);
 }

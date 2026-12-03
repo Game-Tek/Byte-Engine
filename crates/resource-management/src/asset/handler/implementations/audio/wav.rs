@@ -138,7 +138,7 @@ impl AssetHandler for WAVAssetHandler {
 		r#type == "wav"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 
 		let (description, pcm_data) = Self::decode_wav(&data).map_err(|_| LoadErrors::FailedToProcess)?;
@@ -150,7 +150,7 @@ impl AssetHandler for WAVAssetHandler {
 			.await
 			.map_err(|_| LoadErrors::FailedToStore)?;
 
-		context.commit_primary(transaction, asset).await
+		context.commit(transaction, asset).await.map(drop)
 	}
 }
 
@@ -275,5 +275,3 @@ fn wav_bit_depth(bits_per_sample: u16) -> Option<BitDepths> {
 		_ => None,
 	}
 }
-
-use crate::asset::handler::PrimaryStored;

@@ -60,7 +60,7 @@ impl AssetHandler for LightmapAssetHandler {
 	}
 
 	/// Parses the file, bakes what it lights, traces its light on the GPU, and stores the image and the lightmap.
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let invalid = |cause: &str| {
 			context.error(format_args!(
@@ -192,18 +192,17 @@ impl AssetHandler for LightmapAssetHandler {
 				.await?;
 			let image_id = format!("{}#page{index}", id.as_ref());
 			let (asset, data) = image.into_asset(ResourceId::new(&image_id));
-			pages.push(context.store_resource(asset, &data).await?.into());
+			pages.push(context.store(asset, &data).await?.into());
 		}
 		let lightmap = LightmapModel {
 			holder,
 			pages,
 			instances: traced.instances,
 		};
-		context.store_primary(ProcessedAsset::new(id, lightmap), &[]).await
+		context.store(ProcessedAsset::new(id, lightmap), &[]).await.map(drop)
 	}
 }
 
-use resource_management::asset::handler::PrimaryStored;
 
 /// Loads the payload of the baked level `id`, which `level` refers to, or returns the most likely cause of why it can't.
 pub(crate) async fn load_level(mut level: Reference<Level>, id: &str) -> Result<(Level, Vec<u8>), String> {

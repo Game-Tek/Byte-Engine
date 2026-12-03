@@ -90,7 +90,7 @@ impl AssetHandler for LUTAssetHandler {
 		matches!(r#type, "lut" | "cube")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 
 		// The source bytes borrow the bake allocator, so parsing stays in this task.
@@ -114,7 +114,7 @@ impl AssetHandler for LUTAssetHandler {
 		};
 		let (resource, data) = process_lut(url, description, entries)?;
 
-		context.store_primary_owned(resource, data).await
+		context.store_owned(resource, data).await.map(drop)
 	}
 }
 
@@ -607,7 +607,6 @@ use super::super::{
 	shaders::besl::{chain_program, load_pixel_chain},
 	handler::{AssetHandler, BakeContext, LoadErrors, SHADER_CODE_SETTING},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::{
 	asset::BEADType,
 	processing::processors::lut::{LutDescription, process_lut},

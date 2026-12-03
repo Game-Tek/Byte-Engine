@@ -62,10 +62,10 @@ The ignored `worker_throughput_scales_with_the_worker_count` benchmark in `manag
 An `AssetHandler` bakes one family of source files. The asset manager selects a
 handler from the asset type or extension.
 
-Handlers store the requested resource through their `BakeContext` after all generated dependencies are ready.
-`BakeContext::store_primary` returns a `PrimaryStored` token, and `AssetHandler::bake` must return it, so a handler that forgets to store the requested resource doesn't compile.
-`BakeContext::store_resource` stores the other resources a bake produces and rejects the requested ID, so it's never a second way to store the primary.
-A handler that bakes a whole container for a request of any of its parts, such as a fusion whose request may name its fused shader, stores every part with `BakeContext::store_part` and returns the token the requested part gave.
+Handlers store every resource a bake produces through their `BakeContext`, with `store`, `store_owned`, or `commit`, after its generated dependencies are ready.
+The calls treat every resource alike: a handler never says which one answers the request.
+The manager checks that afterwards: a bake that returns without storing a resource under the requested ID fails with `LoadErrors::RequestedNotStored`, and the trace explains why.
+So a handler that bakes a whole container for a request of any of its parts, such as a fusion whose request may name its fused shader, just stores every part.
 The context keeps source resolution, recursive baking, allocator-aware resource writes, and storage errors consistent across formats.
 Each stored resource contains typed metadata plus the binary payload that consumers later upload, stream, decode, or play.
 
@@ -126,8 +126,8 @@ The engine's reporter writes each state to the `bakes` [debug data stream](/docs
 A `ResourceValidator`, registered with `AssetManager::add_resource_validator`, lets a project reject resources that break its own rules, such as a size limit.
 `BakeContext` runs the validators on every store path before it publishes a resource, so a rejected resource is never stored:
 
-- `store_primary`, `store_resource`, `store_part`, and their `_owned` variants validate the decoded payload size before writing anything.
-- `commit_primary` and `commit_resource` validate after a streamed handler wrote its payload into the transaction, because the metadata exists only after processing. A rejected transaction is dropped, which discards the payload.
+- `store` and `store_owned` validate the decoded payload size before writing anything.
+- `commit` validates after a streamed handler wrote its payload into the transaction, because the metadata exists only after processing. A rejected transaction is dropped, which discards the payload.
 - A validator sees the `ProcessedAsset` and the payload size, never the payload bytes, so streamed writes don't buffer.
 - A rejection records an error in the resource trace and fails the bake with `LoadErrors::ValidationFailed`. A rejected dependency fails its parent.
 - Resources reused as current aren't validated again. Force a rebuild to check an existing store against a new rule.

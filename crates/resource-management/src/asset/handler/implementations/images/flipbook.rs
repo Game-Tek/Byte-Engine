@@ -15,7 +15,7 @@ impl AssetHandler for FlipbookAssetHandler {
 		r#type == "flipbook"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let source: FlipbookSource = serde_json::from_slice(&source).map_err(|error| {
 			log::error!(
@@ -42,7 +42,7 @@ impl AssetHandler for FlipbookAssetHandler {
 			images,
 		};
 
-		context.store_primary(ProcessedAsset::new(id, flipbook), &[]).await
+		context.store(ProcessedAsset::new(id, flipbook), &[]).await.map(drop)
 	}
 }
 
@@ -132,4 +132,3 @@ mod tests {
 	}
 }
 
-use crate::asset::handler::PrimaryStored;

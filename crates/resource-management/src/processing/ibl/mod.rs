@@ -68,7 +68,7 @@ impl IBLGenerator {
 		url: ResourceId<'_>,
 		extent: Extent,
 		rgba16f: &[u8],
-	) -> Result<crate::asset::handler::PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		#[cfg(feature = "gpu-ibl")]
 		if let Some(worker) = &self.gpu_worker {
 			// The worker owns a copy of the source while the bake is in flight. The baked maps come back in the result.
@@ -111,7 +111,7 @@ async fn store_baked_image(
 	context: BakeContext<'_>,
 	url: ResourceId<'_>,
 	baked: BakedImageIBL<impl Allocator>,
-) -> Result<crate::asset::handler::PrimaryStored, LoadErrors> {
+) -> Result<(), LoadErrors> {
 	let image = Image {
 		format: Formats::RGBA16F,
 		gamma: Gamma::Linear,
@@ -124,7 +124,7 @@ async fn store_baked_image(
 
 	let asset = ProcessedAsset::new(url, image).with_streams(baked.streams);
 
-	context.store_primary(asset, &baked.data).await
+	context.store(asset, &baked.data).await.map(drop)
 }
 
 use std::alloc::Allocator;

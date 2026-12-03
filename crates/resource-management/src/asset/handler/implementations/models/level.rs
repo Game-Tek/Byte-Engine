@@ -63,7 +63,7 @@ impl AssetHandler for LevelAssetHandler {
 		self.merge_threshold.map_or(0, |threshold| threshold as u64 + 1)
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let report = |cause: String| {
 			log::error!("Level '{}' could not be baked. {cause}", id.as_ref());
@@ -85,7 +85,7 @@ impl AssetHandler for LevelAssetHandler {
 		let entities = cluster_entities(entities, id.as_ref(), &merges);
 		let LaidOut { level, payload, .. } = lay_out(&entities, None).map_err(report)?;
 
-		context.store_primary_owned(ProcessedAsset::new(id, level), payload).await
+		context.store_owned(ProcessedAsset::new(id, level), payload).await.map(drop)
 	}
 }
 
@@ -205,7 +205,7 @@ async fn bake_cluster(
 		.await
 		.map_err(|_| UNSTORED.to_string())?;
 	context
-		.commit_resource(transaction, ProcessedAsset::new(id, model).with_streams(streams))
+		.commit(transaction, ProcessedAsset::new(id, model).with_streams(streams))
 		.await
 		.map(|_| ())
 		.map_err(|_| UNSTORED.to_string())
@@ -1015,7 +1015,7 @@ mod tests {
 			&'a self,
 			context: asset::handler::BakeContext<'a>,
 			id: crate::ResourceId<'a>,
-		) -> Result<asset::handler::PrimaryStored, asset::handler::LoadErrors> {
+		) -> Result<(), asset::handler::LoadErrors> {
 			use crate::processing::processors::mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
 			use crate::types::{VertexComponent, VertexSemantics};
 
@@ -1333,5 +1333,3 @@ mod tests {
 		}
 	}
 }
-
-use crate::asset::handler::PrimaryStored;

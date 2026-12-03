@@ -896,7 +896,7 @@ mod debug_tests {
 		ProcessedAsset, ResourceId,
 		asset::{
 			ResourceTraceLevel,
-			handler::{AssetHandler, BakeContext, LoadErrors, PrimaryStored},
+			handler::{AssetHandler, BakeContext, LoadErrors},
 			manager::AssetManager,
 			storage_backend::{FileStorageBackend, tests::TestStorageBackend as AssetTestStorageBackend},
 		},
@@ -913,7 +913,7 @@ mod debug_tests {
 			matches!(extension, "besl" | "test")
 		}
 
-		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 			context.resolve(id).await?;
 			// The tests only request missing sources, so a bake never gets past the read.
 			Err(LoadErrors::FailedToProcess)
@@ -935,13 +935,13 @@ mod debug_tests {
 			extension == "test"
 		}
 
-		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 			self.invocations.fetch_add(1, Ordering::SeqCst);
 
 			let source = context.resolve(id).await?;
 
 			context
-				.store_primary(
+				.store(
 					ProcessedAsset::new(
 						id,
 						Shader {
@@ -959,6 +959,7 @@ mod debug_tests {
 					&source,
 				)
 				.await
+				.map(drop)
 		}
 	}
 
@@ -967,7 +968,7 @@ mod debug_tests {
 			extension == "test"
 		}
 
-		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 			self.invocations.fetch_add(1, Ordering::SeqCst);
 
 			self.started
@@ -983,7 +984,7 @@ mod debug_tests {
 				.expect("test release announcement should remain open");
 
 			context
-				.store_primary(
+				.store(
 					ProcessedAsset::new(
 						id,
 						Shader {
@@ -1001,6 +1002,7 @@ mod debug_tests {
 					&[],
 				)
 				.await
+				.map(drop)
 		}
 	}
 

@@ -12,7 +12,7 @@ impl AssetHandler for BESLShaderAssetHandler {
 		has_sidecar
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let spec = context.load_sidecar(id).await?;
 		let source = std::str::from_utf8(&source).map_err(|_| LoadErrors::FailedToProcess)?;
@@ -48,7 +48,7 @@ impl AssetHandler for BESLShaderAssetHandler {
 				.compile_shader(program, settings.name(id.as_ref().to_string()))
 				.await
 				.map_err(compile_error)?;
-			return context.store_primary_owned(ProcessedAsset::new(id, shader), bytes).await;
+			return context.store_owned(ProcessedAsset::new(id, shader), bytes).await.map(drop);
 		}
 
 		let modules = read_module_files(&context, id, source).await.map_err(compile_error)?;
@@ -61,7 +61,7 @@ impl AssetHandler for BESLShaderAssetHandler {
 			.await
 			.map_err(compile_error)?;
 
-		context.store_primary_owned(ProcessedAsset::new(id, shader), bytes).await
+		context.store_owned(ProcessedAsset::new(id, shader), bytes).await.map(drop)
 	}
 }
 
@@ -1104,7 +1104,6 @@ use super::super::{
 	BEADType, ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::shader::program::ProgramTransform;
 use crate::{
 	ProcessedAsset,

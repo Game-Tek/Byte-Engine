@@ -8,7 +8,7 @@ impl AssetHandler for PipelineAssetHandler {
 		r#type == "pipeline"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await.inspect_err(|error| {
 			if error.blames_source() {
 				context.error(format_args!(
@@ -45,7 +45,7 @@ impl AssetHandler for PipelineAssetHandler {
 			}
 		}
 
-		context.store_primary(ProcessedAsset::new(id, pipeline), &[]).await
+		context.store(ProcessedAsset::new(id, pipeline), &[]).await.map(drop)
 	}
 }
 
@@ -53,7 +53,6 @@ use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::{
 	ProcessedAsset,
 	resources::shading::material::Shader,

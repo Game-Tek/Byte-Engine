@@ -30,7 +30,7 @@ impl AssetHandler for FusionAssetHandler {
 		r#type == "fusion"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let fail = |message: String| {
 			context.error(format_args!("{message} See {}.", crate::online_docs_url(FUSION_DOCS_PATH)));
 			LoadErrors::FailedToProcess
@@ -138,8 +138,8 @@ impl AssetHandler for FusionAssetHandler {
 			.compile_prepared(&shader_id, prepared)
 			.await
 			.map_err(|error| fail(format!("Fusion '{fusion_id}' could not be compiled: {error}")))?;
-		let (_, shader_stored) = context
-			.store_part_owned(ProcessedAsset::new(ResourceId::new(&shader_id), shader), bytes)
+		context
+			.store_owned(ProcessedAsset::new(ResourceId::new(&shader_id), shader), bytes)
 			.await?;
 
 		let pipeline = Pipeline {
@@ -151,13 +151,10 @@ impl AssetHandler for FusionAssetHandler {
 				push_constants: vec![PushConstantRange { offset: 0, size: 4 }],
 			},
 		};
-		let (_, pipeline_stored) = context
-			.store_part(ProcessedAsset::new(ResourceId::new(&fusion_id), pipeline), &[])
-			.await?;
-
-		shader_stored
-			.or(pipeline_stored)
-			.ok_or_else(|| crate::asset::missing_fragment(context, id))
+		context
+			.store(ProcessedAsset::new(ResourceId::new(&fusion_id), pipeline), &[])
+			.await
+			.map(drop)
 	}
 }
 
@@ -392,4 +389,3 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, exposure: Exposure) -
 	}
 }
 
-use crate::asset::handler::PrimaryStored;

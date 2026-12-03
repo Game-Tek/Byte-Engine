@@ -27,11 +27,11 @@ impl AssetHandler for SvgAssetHandler {
 		matches!(r#type, "svg" | "image/svg+xml")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 
 		match vector(&data) {
-			Ok(vector) => context.store_primary(ProcessedAsset::new(url, vector), &[]).await,
+			Ok(vector) => context.store(ProcessedAsset::new(url, vector), &[]).await.map(drop),
 			Err(problem) => {
 				context.error(format_args!("Vector image '{}' could not be baked. {problem}", url.as_ref()));
 				Err(LoadErrors::FailedToProcess)
@@ -685,4 +685,3 @@ mod tests {
 	}
 }
 
-use crate::asset::handler::PrimaryStored;

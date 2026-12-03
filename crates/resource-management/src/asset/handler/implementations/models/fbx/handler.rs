@@ -175,7 +175,7 @@ impl FBXAssetHandler {
 		spec: Option<&asset::BEADType>,
 		data: &[u8],
 		texture_index: usize,
-	) -> Result<PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		let scene = load_fbx_scene_with(data, source_id.as_ref(), true).map_err(|error| {
 			context.error(format_args!("Failed to import FBX asset '{}': {error}", url.as_ref()));
 
@@ -220,7 +220,7 @@ impl AssetHandler for FBXAssetHandler {
 		u64::from(self.lightmap_uvs)
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let allocator = context.allocator();
 
 		// Resolve the container base so animation fragments never become part of the source filename.
@@ -270,8 +270,9 @@ impl AssetHandler for FBXAssetHandler {
 			let key = generated_material_key_for_id(&scene, spec.as_ref(), url, allocator)
 				.ok_or_else(|| missing_generated_material(context, url))?;
 
-			let (_, primary) = resolve_fbx_materials(context, spec.as_ref(), source_id, &scene, &[key]).await?;
-			return primary.ok_or_else(|| missing_generated_material(context, url));
+			return resolve_fbx_materials(context, spec.as_ref(), source_id, &scene, &[key])
+				.await
+				.map(drop);
 		}
 
 		if let ContainerRequest::Skeleton | ContainerRequest::Animation(_) = request {
@@ -286,8 +287,9 @@ impl AssetHandler for FBXAssetHandler {
 
 			let ContainerRequest::Animation(fragment) = request else {
 				return context
-					.store_primary(ProcessedAsset::new(url, imported_skeleton.model), &[])
-					.await;
+					.store(ProcessedAsset::new(url, imported_skeleton.model), &[])
+					.await
+					.map(drop);
 			};
 
 			let (skeleton, source_to_skeleton) =
@@ -310,7 +312,7 @@ impl AssetHandler for FBXAssetHandler {
 				LoadErrors::FailedToProcess
 			})?;
 
-			return context.store_primary(ProcessedAsset::new(url, animation), &[]).await;
+			return context.store(ProcessedAsset::new(url, animation), &[]).await.map(drop);
 		}
 
 		let imported_skeleton = (scene.meshes.iter().any(|mesh| !mesh.skin_deformers.is_empty())
@@ -375,9 +377,9 @@ impl AssetHandler for FBXAssetHandler {
 				// Every stage's materials, in stage order, which is the order the primitives' slots follow.
 				let mut materials = Vec::new();
 				for stage in &stages {
-					let (variants, _) =
-						resolve_fbx_materials(context, spec.as_ref(), source_id, stage.scene, stage.material_keys).await?;
-					materials.extend(variants);
+					materials.extend(
+						resolve_fbx_materials(context, spec.as_ref(), source_id, stage.scene, stage.material_keys).await?,
+					);
 				}
 				Ok::<_, LoadErrors>(materials)
 			},
@@ -416,5 +418,3 @@ impl AssetHandler for FBXAssetHandler {
 		commit_mesh(context, url, mesh, &materials).await
 	}
 }
-
-use crate::asset::handler::PrimaryStored;

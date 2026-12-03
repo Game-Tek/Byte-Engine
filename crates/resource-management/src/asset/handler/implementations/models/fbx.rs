@@ -25,7 +25,6 @@ mod tests {
 		load_fbx_scene, matrix_to_affine, remap_triangle_corners, resolve_fbx_texture_path, select_fbx_skin, skin_weights,
 		used_material_keys,
 	};
-	use crate::asset::handler::PrimaryStored;
 	#[cfg(debug_assertions)]
 	use crate::{
 		ProcessedAsset,
@@ -132,9 +131,9 @@ mod tests {
 			resource_type == "variant"
 		}
 
-		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 			context
-				.store_primary(
+				.store(
 					ProcessedAsset::new(
 						id,
 						VariantModel {
@@ -154,6 +153,7 @@ mod tests {
 					&[],
 				)
 				.await
+				.map(drop)
 		}
 	}
 

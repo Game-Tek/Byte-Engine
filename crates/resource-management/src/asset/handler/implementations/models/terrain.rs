@@ -35,7 +35,7 @@ impl AssetHandler for TerrainAssetHandler {
 
 	/// Reads the terrain asset and its height map, measures the whole node tree, and stores either every node's mesh and
 	/// the terrain, or the one node's mesh a fragment names.
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let terrain_id = url.get_base();
 		let request = match url.get_fragment() {
 			None => None,
@@ -109,7 +109,7 @@ impl AssetHandler for TerrainAssetHandler {
 			}
 			let (node, mesh) = nodes.process(&mut NodeGeometry::new(), key).map_err(report)?;
 			let resource = ProcessedAsset::new(ResourceId::new(&node.mesh), mesh.mesh).with_streams(mesh.stream_descriptions);
-			return context.store_primary_owned(resource, mesh.buffer).await;
+			return context.store_owned(resource, mesh.buffer).await.map(drop);
 		}
 
 		let keys = layout.keys().collect::<Vec<_>>();
@@ -131,7 +131,7 @@ impl AssetHandler for TerrainAssetHandler {
 			levels: layout.levels().to_vec(),
 			nodes: terrain_nodes,
 		};
-		context.store_primary(ProcessedAsset::new(url, terrain), &[]).await
+		context.store(ProcessedAsset::new(url, terrain), &[]).await.map(drop)
 	}
 }
 
@@ -141,7 +141,7 @@ const NODES_PER_THREAD: usize = 4;
 /// Stores a node's processed mesh under `id`, for a bake of the whole terrain.
 async fn store_mesh(context: BakeContext<'_>, id: &str, mesh: ProcessedMesh) -> Result<(), LoadErrors> {
 	let resource = ProcessedAsset::new(ResourceId::new(id), mesh.mesh).with_streams(mesh.stream_descriptions);
-	context.store_resource_owned(resource, mesh.buffer).await.map(|_| ())
+	context.store_owned(resource, mesh.buffer).await.map(|_| ())
 }
 
 /// The `NodeMeshes` struct holds what every node's mesh shares, so the threads that build meshes take only keys.
@@ -491,4 +491,3 @@ const HEIGHT_MAP_DOCS_PATH: &str = "reference/terrain#height-maps";
 const NODE_TREE_DOCS_PATH: &str = "reference/terrain#node-tree";
 const RESOURCES_DOCS_PATH: &str = "reference/terrain#resources";
 
-use crate::asset::handler::PrimaryStored;

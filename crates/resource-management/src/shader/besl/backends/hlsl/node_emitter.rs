@@ -385,7 +385,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		}
 
 		if !right_is_member
-			&& !self.hlsl_buffer_member_is_array(left)
+			&& !self.hlsl_member_is_array(left)
 			&& self
 				.node_type_name(left)
 				.as_deref()

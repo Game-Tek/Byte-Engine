@@ -252,6 +252,21 @@ mod tests {
 				&[],
 			),
 			(
+				"workgroup-matrix-array",
+				r#"
+				cache: workgroup<mat4f, 8>;
+				matrices: descriptor<{ type: mat4f[], binding: 0, access: read }>;
+				results: descriptor<{ type: vec4f[], binding: 1, access: write }>;
+				main: fn () -> void {
+					let slot: u32 = thread_idx() % 8;
+					cache[slot] = matrices[slot];
+					results[slot] = cache[slot][2];
+				}
+				"#,
+				&["cache[slot]=besl_binding_matrices[slot];", "transpose(cache[slot])[2]"],
+				&[],
+			),
+			(
 				// Size queries are values anywhere an expression is.
 				"size-query-expressions",
 				r#"

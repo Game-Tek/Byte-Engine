@@ -127,6 +127,8 @@ pub enum AudioPlayError {
 	},
 	/// The requested audio format is not supported by the active backend.
 	UnsupportedFormat,
+	/// The backend could not move playback to a new output device after a device change.
+	DeviceSwitchFailed,
 }
 
 impl std::fmt::Display for AudioPlayError {
@@ -144,11 +146,66 @@ impl std::fmt::Display for AudioPlayError {
 				formatter,
 				"Audio playback format is unsupported. The most likely cause is that the requested channel count or bit depth is unavailable on this backend."
 			),
+			Self::DeviceSwitchFailed => write!(
+				formatter,
+				"Audio output device switch failed. The most likely cause is that the new output device rejected the playback stream format."
+			),
 		}
 	}
 }
 
 impl std::error::Error for AudioPlayError {}
+
+/// The `OutputDevice` struct describes an audio output endpoint an application can offer the player, for example in a
+/// settings menu.
+///
+/// Pass `id` to [`AudioHardwareInterface::set_output_device`] to route playback to it. `id` stays the same across
+/// reconnects and reboots, so it can be saved in settings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OutputDevice {
+	/// The persistent identifier of the device.
+	pub id: String,
+	/// The human-readable name of the device.
+	pub name: String,
+}
+
+/// An error that prevents listing or selecting output devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioDeviceError {
+	/// The active backend cannot list or select output devices.
+	Unsupported,
+	/// No connected output device has the requested identifier.
+	NotFound,
+	/// The backend found the device but could not move playback to it.
+	SwitchFailed,
+	/// The backend could not read the device list from the system.
+	QueryFailed,
+}
+
+impl std::fmt::Display for AudioDeviceError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Unsupported => write!(
+				formatter,
+				"Audio output device selection is unsupported. The most likely cause is that this platform backend does not implement device listing or switching yet."
+			),
+			Self::NotFound => write!(
+				formatter,
+				"Audio output device not found. The most likely cause is that the device was disconnected or the identifier was saved on another machine."
+			),
+			Self::SwitchFailed => write!(
+				formatter,
+				"Audio output device switch failed. The most likely cause is that the device rejected the playback stream format."
+			),
+			Self::QueryFailed => write!(
+				formatter,
+				"Audio output device listing failed. The most likely cause is that the system audio service is unavailable or restarting."
+			),
+		}
+	}
+}
+
+impl std::error::Error for AudioDeviceError {}
 
 /// The `WritePlayFunction` trait lets clients write audio into a hardware-owned buffer.
 pub trait WritePlayFunction = FnOnce(Streams);
@@ -184,8 +241,28 @@ pub trait AudioHardwareInterface {
 
 	/// Writes audio data to a hardware buffer and submits it for playback.
 	///
-	/// Returns the number of submitted frames.
+	/// Returns the number of submitted frames. Backends that follow device changes apply pending ones here, on the
+	/// calling thread.
 	fn play(&mut self, wpf: impl WritePlayFunction) -> Result<usize, AudioPlayError>;
+
+	/// Lists the connected output devices that can play audio.
+	///
+	/// Backends that cannot list devices return [`AudioDeviceError::Unsupported`].
+	fn output_devices() -> Result<Vec<OutputDevice>, AudioDeviceError>
+	where
+		Self: Sized,
+	{
+		Err(AudioDeviceError::Unsupported)
+	}
+
+	/// Routes playback to the output device with the given [`OutputDevice::id`], or follows the system default output
+	/// when `None`.
+	///
+	/// Backends that cannot select devices return [`AudioDeviceError::Unsupported`].
+	fn set_output_device(&mut self, device: Option<&str>) -> Result<(), AudioDeviceError> {
+		let _ = device;
+		Err(AudioDeviceError::Unsupported)
+	}
 }
 
 /// The `ChannelLayout` enum names the speaker layouts a stream can carry, so the engine mixes for the speakers the

@@ -24,6 +24,28 @@ audio worker and the sample pool. To play a file, follow
 | No device | When no device opens, or the device stops accepting audio, the engine logs a warning and plays silently at the device's pace: every playback keeps its timing and ends at its real length. Headless builds compile and validate graphs but never play them. |
 | Underruns | Counted by the device and reported in the log. |
 
+## Output devices
+
+An output device is identified by an `id` that stays the same across
+reconnects and reboots, so it can be saved in settings, and shown with a
+`name`. `output_devices` lists the connected devices that can play audio; on
+macOS the `id` is the Core Audio device UID.
+
+| Rule | Behavior |
+| --- | --- |
+| Choosing | Publishing an `AudioOutput` on the world chooses the device: `AudioOutput::device(id)` pins playback to that device, and `AudioOutput::system_default()` follows the system default output. The latest publication wins and applies at the next device period. |
+| Default | Audio starts following the system default output. When the default changes, or the device in use disappears, playback moves to the new default. |
+| Pinned | Playback stays on the pinned device until another `AudioOutput` is published. When the pinned device disconnects, the pin is cleared and playback follows the system default. |
+| Unknown device | An `id` that isn't connected, or that can't play audio, is reported in the log and leaves playback where it is. |
+| Format | Moving to another device keeps the layout and sample rate audio opened with; the platform converts them for the new device. Audio already queued for the old device plays on the new one. |
+| Failed switch | A device that can't take the stream counts as a lost device: playback continues silently, as [No device](#output) describes. |
+
+| Platform | Listing and choosing devices | Following the system default |
+| --- | --- | --- |
+| macOS | Yes | Yes |
+| Windows | Not yet: listing fails as unsupported, and a published `AudioOutput` is reported in the log. | No. Playback stays on the device audio opened with. |
+| Linux | Not yet: listing fails as unsupported, and a published `AudioOutput` is reported in the log. | No. Playback stays on the device audio opened with. |
+
 ## Sources
 
 A generator is a procedural source that renders samples on request at the
@@ -279,4 +301,5 @@ amount of memory.
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
 - [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
+- [`AudioOutput`](/docs/api/latest/byte_engine/audio/AudioOutput)
 - [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)

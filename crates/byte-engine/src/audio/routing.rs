@@ -18,6 +18,7 @@ use crate::{
 		channel::{AudioChannel, CHANNEL_CAPACITY, MASTER, MASTER_CHANNEL},
 		graph::{AudioGraphAsset, AudioGraphFactory, CompiledAudioGraph},
 		microphone::Microphone,
+		output::AudioOutput,
 		sample_loader::AudioLoadSource,
 		sound_volume::SoundVolume,
 		spatial::{Front, Placement},
@@ -57,6 +58,8 @@ pub(crate) enum AudioCommand {
 	/// Moves a positioned voice: to a position in its microphone's space, or silent when its scene has none.
 	Place { voice: Voice, placement: Placement },
 	ChannelVolume { channel: u8, volume: f32 },
+	/// Plays on the output device with this identifier, or follows the system default output when `None`.
+	OutputDevice(Option<String>),
 }
 
 /// The `AudioWorkerLink` struct is the audio worker's end of its routes to the router: commands in, finished voices
@@ -207,6 +210,7 @@ struct ChannelRoute {
 pub(crate) struct AudioRouter {
 	scenes: SmallVec<[SceneAudio; 2]>,
 	channels: DefaultListener<CreateMessage<AudioChannel>>,
+	outputs: DefaultListener<CreateMessage<AudioOutput>>,
 	/// Every channel name used so far; `master` is index 0.
 	channel_routes: HashMap<Cow<'static, str>, ChannelRoute>,
 	/// How many channel indices are handed out, `master`'s included.
@@ -239,6 +243,7 @@ impl AudioRouter {
 			Self {
 				scenes,
 				channels: world.factory::<AudioChannel>().listener(),
+				outputs: world.factory::<AudioOutput>().listener(),
 				channel_routes,
 				channel_count: 1,
 				playbacks: StableVec::with_capacity(VOICE_CAPACITY),
@@ -258,8 +263,8 @@ impl AudioRouter {
 		self.scenes.push(SceneAudio::new(scene));
 	}
 
-	/// Routes the tick's new playbacks, channel volumes, and deletions, then places every positioned playback that
-	/// moved.
+	/// Routes the tick's new playbacks, channel volumes, output device choices, and deletions, then places every
+	/// positioned playback that moved.
 	///
 	/// Call it once per tick, after `transforms` adopted the tick's transforms, so a playback spawned with one is
 	/// positioned.
@@ -278,6 +283,15 @@ impl AudioRouter {
 					volume: channel.volume,
 				});
 			}
+		}
+
+		// Only the latest choice matters; the worker switches devices once.
+		let mut output = None;
+		while let Some(message) = self.outputs.read() {
+			output = Some(message.into_data().device);
+		}
+		if let Some(device) = output {
+			let _ = self.commands.send(AudioCommand::OutputDevice(device));
 		}
 
 		for scene in 0..self.scenes.len() {
@@ -459,6 +473,7 @@ mod tests {
 			channel::{AudioChannel, CHANNEL_CAPACITY, MASTER_CHANNEL},
 			graph::AudioGraphAsset,
 			microphone::Microphone,
+			output::AudioOutput,
 			sound_volume::SoundVolume,
 			spatial::Placement,
 			speaker::Speaker,
@@ -693,6 +708,30 @@ mod tests {
 		rig.world.channel::<DeleteMessage>().send(DeleteMessage::new(microphone));
 
 		assert_eq!(placements(&rig.tick()), [Placement::Silent]);
+	}
+
+	/// The output device choices among `commands`.
+	fn output_choices(commands: Vec<AudioCommand>) -> Vec<Option<String>> {
+		commands
+			.into_iter()
+			.filter_map(|command| match command {
+				AudioCommand::OutputDevice(device) => Some(device),
+				_ => None,
+			})
+			.collect()
+	}
+
+	#[test]
+	fn only_the_latest_output_choice_of_a_tick_reaches_the_worker() {
+		let mut rig = Rig::new();
+		rig.world.create(AudioOutput::device("speakers"));
+		rig.world.create(AudioOutput::system_default());
+
+		assert_eq!(output_choices(rig.tick()), [None]);
+		assert!(output_choices(rig.tick()).is_empty());
+
+		rig.world.create(AudioOutput::device("headphones"));
+		assert_eq!(output_choices(rig.tick()), [Some("headphones".to_string())]);
 	}
 
 	#[test]

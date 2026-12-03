@@ -1,7 +1,7 @@
 use ahi::{
 	self, Device, Silent,
 	audio_hardware_interface::{
-		AudioHardwareInterface, AudioPlayError, ChannelLayout, HardwareParameters, Streams, WritePlayFunction,
+		AudioDeviceError, AudioHardwareInterface, AudioPlayError, ChannelLayout, HardwareParameters, Streams, WritePlayFunction,
 	},
 };
 
@@ -221,6 +221,34 @@ impl DefaultAudioSystem {
 		}
 	}
 
+	/// Plays on the output device with this identifier, or follows the system default output when `None`.
+	///
+	/// An unknown device leaves playback where it is. A device that can't take the stream makes playback continue
+	/// silently, as when the device is lost.
+	pub(crate) fn set_output_device(&mut self, device: Option<&str>) {
+		let Output::Device(output) = &mut self.output else {
+			log::warn!(
+				"Audio output device was not changed. The most likely cause is that audio already plays silently after losing its device; restart the application to hear audio again."
+			);
+			return;
+		};
+		match output.set_output_device(device) {
+			Ok(()) => {}
+			Err(AudioDeviceError::SwitchFailed) => self.fall_back_to_silent(&AudioDeviceError::SwitchFailed),
+			Err(error) => log::warn!("Audio output device was not changed: {error}"),
+		}
+	}
+
+	/// Replaces a device that stopped accepting periods with a silent output of the same format, so playbacks keep
+	/// their timing.
+	fn fall_back_to_silent(&mut self, error: &dyn std::fmt::Display) {
+		log::error!(
+			"Audio playback lost its device and continues silently. The most likely cause is that the audio device was removed or failed: {error} Restart the application to hear audio again."
+		);
+		let period_size = self.mix_buffer.len() / self.layout.channel_count();
+		self.output = Output::Silent(Silent::with_period(self.mixer.sample_rate, self.layout, period_size));
+	}
+
 	/// Sets the volume of `channel`; a change to `master` reaches every playback.
 	pub(crate) fn set_channel_volume(&mut self, channel: u8, volume: f32) {
 		self.channel_volumes[usize::from(channel)] = volume;
@@ -357,11 +385,7 @@ impl DefaultAudioSystem {
 		let frames = match played {
 			Ok(frames) => frames,
 			Err(error) => {
-				log::error!(
-					"Audio playback lost its device and continues silently. The most likely cause is that the audio device was removed or failed: {error} Restart the application to hear audio again."
-				);
-				let period_size = self.mix_buffer.len() / self.layout.channel_count();
-				self.output = Output::Silent(Silent::with_period(self.mixer.sample_rate, self.layout, period_size));
+				self.fall_back_to_silent(&error);
 				return;
 			}
 		};

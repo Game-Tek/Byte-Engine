@@ -177,11 +177,28 @@ Volumes are linear factors: `0` mutes and `1` plays as authored. `master` scales
 Audio follows the device's speakers: mono, stereo, or 5.1. To force one, pass `--audio.speakers=stereo` or set
 `audio.speakers` in `config.json` to `mono`, `stereo`, or `5.1`.
 
+## Choose the output device
+
+Audio plays on the system default output and moves with it when the player plugs in headphones or picks another
+device. To let the player choose, list the devices and publish an `AudioOutput`:
+
+```rust
+for device in audio::output_devices()? {
+	println!("{}: {}", device.name, device.id);
+}
+app.world().create(AudioOutput::device(saved_id));
+app.world().create(AudioOutput::system_default());
+```
+
+Save the `id` in the player's settings: it stays the same across reconnects and reboots. Device choice works on macOS;
+the [audio reference](/docs/reference/audio#output-devices) lists the rules and platforms.
+
 ## Rust API
 
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
 - [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
+- [`AudioOutput`](/docs/api/latest/byte_engine/audio/AudioOutput)
 - [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)
 - [`SoundVolume`](/docs/api/latest/byte_engine/audio/SoundVolume)
 - [`Speaker`](/docs/api/latest/byte_engine/audio/Speaker)

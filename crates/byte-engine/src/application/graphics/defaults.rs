@@ -193,6 +193,7 @@ impl GraphicsApplication {
 							}
 							AudioCommand::Place { voice, placement } => audio_system.place_voice(voice, placement),
 							AudioCommand::ChannelVolume { channel, volume } => audio_system.set_channel_volume(channel, volume),
+							AudioCommand::OutputDevice(device) => audio_system.set_output_device(device.as_deref()),
 						}
 					}
 

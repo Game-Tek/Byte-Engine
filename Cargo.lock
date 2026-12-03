@@ -287,7 +287,9 @@ dependencies = [
  "alsa",
  "log",
  "objc2-audio-toolbox",
+ "objc2-core-audio",
  "objc2-core-audio-types",
+ "objc2-core-foundation",
  "windows 0.62.2",
 ]
 

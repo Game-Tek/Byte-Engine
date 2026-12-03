@@ -80,6 +80,8 @@
 
 ## Audio and input
 
+- Implement runtime audio output device switching on Windows (`crates/ahi/src/os/win32.rs`): list devices with `IMMDeviceEnumerator`, follow the default through `IMMNotificationClient`, reopen the WASAPI client on `AUDCLNT_E_DEVICE_INVALIDATED`, and implement `output_devices`/`set_output_device` per `docs/reference/audio.mdx`.
+- Implement runtime audio output device switching on Linux (`crates/ahi/src/os/linux.rs`): list ALSA PCM hints, reopen the PCM on selection, decide how to follow the default (PipeWire/PulseAudio default sink), and implement `output_devices`/`set_output_device` per `docs/reference/audio.mdx`.
 - Resolve named input triggers to handles during action registration and index device classes and triggers by name.
 - Decide how modifier keys behave across input sinks: a sink that captures `Ctrl` currently claims it, so a later sink's `Ctrl+S` no longer resolves. Consider modifier-only controls that sinks read without claiming.
 - Input bindings: add action sets or contexts with priorities beyond one sink per consumer, composites (four keys to one 2D vector), hold and tap interactions, dead-zone processors, per-seat bindings for local multiplayer, and a warning when two actions in one sink share a trigger.

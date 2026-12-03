@@ -20,12 +20,14 @@ pub(crate) mod tests {
 	/// Instructions one invocation may execute, well above what encoding one block takes.
 	const INSTRUCTION_LIMIT: usize = 200_000_000;
 
-	/// Encodes an RGBA8 image by running the BC7 kernel once per block in the BESL VM.
-	pub(crate) fn encode_in_vm(width: u32, height: u32, rgba: &[u8]) -> Vec<[u8; 16]> {
+	/// Encodes an RGBA8 image by running a block encoder kernel once per block in the BESL VM.
+	///
+	/// `kernel` binds the resources and push constant [`BC7_ENCODER`] does, as every GPU block encoder does.
+	pub(crate) fn encode_with_kernel_in_vm(kernel: &str, width: u32, height: u32, rgba: &[u8]) -> Vec<[u8; 16]> {
 		let builtins = besl::Builtins::new();
 		let program =
-			besl::compile_to_besl(BC7_ENCODER, besl::Program::new(&builtins)).expect("The BC7 kernel should parse and link");
-		let executable = ExecutableProgram::compile(&program).expect("The BC7 kernel should compile for the VM");
+			besl::compile_to_besl(kernel, besl::Program::new(&builtins)).expect("The block kernel should parse and link");
+		let executable = ExecutableProgram::compile(&program).expect("The block kernel should compile for the VM");
 
 		let mut texture = Texture::new(width, height).expect("The source texture should have a valid size");
 		for (index, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
@@ -66,7 +68,7 @@ pub(crate) mod tests {
 				};
 				executable
 					.run_lane(&mut descriptors, &config, lane)
-					.expect("The BC7 kernel should encode the block");
+					.expect("The block kernel should encode the block");
 			}
 		}
 
@@ -285,7 +287,7 @@ pub(crate) mod tests {
 	fn assert_matches_cpu_profile(width: u32, height: u32, rgba: &[u8], channels: usize) {
 		let kernel = psnr(
 			rgba,
-			&decode_image(width, height, &encode_in_vm(width, height, rgba)),
+			&decode_image(width, height, &encode_with_kernel_in_vm(BC7_ENCODER, width, height, rgba)),
 			channels,
 		);
 		let cpu = psnr(
@@ -311,7 +313,7 @@ pub(crate) mod tests {
 		] {
 			let rgba = color.repeat(16);
 
-			let decoded = decode_image(4, 4, &encode_in_vm(4, 4, &rgba));
+			let decoded = decode_image(4, 4, &encode_with_kernel_in_vm(BC7_ENCODER, 4, 4, &rgba));
 
 			for texel in decoded.as_chunks::<4>().0 {
 				assert!(
@@ -333,7 +335,7 @@ pub(crate) mod tests {
 		let (width, height) = (16, 8);
 		let rgba = test_image(width, height, false);
 
-		let decoded = decode_image(width, height, &encode_in_vm(width, height, &rgba));
+		let decoded = decode_image(width, height, &encode_with_kernel_in_vm(BC7_ENCODER, width, height, &rgba));
 
 		assert!(decoded.as_chunks::<4>().0.iter().all(|texel| texel[3] == 255));
 		assert_matches_cpu_profile(width, height, &rgba, 3);
@@ -352,7 +354,7 @@ pub(crate) mod tests {
 		let (width, height) = (5, 3);
 		let rgba = test_image(width, height, false);
 
-		assert_eq!(encode_in_vm(width, height, &rgba).len(), 2);
+		assert_eq!(encode_with_kernel_in_vm(BC7_ENCODER, width, height, &rgba).len(), 2);
 		assert_matches_cpu_profile(width, height, &rgba, 3);
 	}
 }

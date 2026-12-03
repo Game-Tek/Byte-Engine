@@ -1,0 +1,92 @@
+// Encodes the red and green channels of RGBA8 texels into BC5 blocks, one 4x4 block per invocation.
+//
+// Each channel is stored as its own BC4 block with the search of Intel's ISPC texture compressor: the endpoints are
+// the channel's smallest and largest values in the block, and every texel takes the nearest of the eight-entry
+// palette between them. Blue and alpha are never read.
+
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+blocks: descriptor<{ type: vec4u[], binding: 1, access: write }>;
+
+push_constant: push_constant {
+	// Size of the source level in texels. Blocks that cross its edges repeat the last row and column.
+	width: u32,
+	height: u32,
+	// Size of the level in blocks. Invocations outside it do nothing.
+	blocks_x: u32,
+	blocks_y: u32,
+	// Index in `blocks` of the level's first block, so one buffer can hold a whole mip chain.
+	first_block: u32,
+}
+
+// Returns the 3-bit palette index of a channel value, given the block's low endpoint and the steps per unit between
+// the endpoints.
+palette_index: fn (value: f32, low: f32, scale: f32) -> u32 {
+	// Steps from the low endpoint toward the high one. `value - low` lies between 0 and the range, so the rounded step
+	// lies between 0 and 7 without a clamp, and truncation rounds down because the sum is positive.
+	let step: u32 = u32((value - low) * scale + 0.5);
+	// The eight-entry palette lists the high endpoint, then the low one, then the six values between them from high to
+	// low. stb_dxt's mapping turns step 7 into index 0, step 0 into index 1, and step `s` between them into `8 - s`.
+	let index: u32 = (8 - step) & 7;
+	return if (index < 2) { index ^ 1 } else { index };
+}
+
+// Encodes one channel of the block's 16 texels as a BC4 block and returns its two little-endian words. `low` and
+// `high` are the channel's smallest and largest value in the block.
+encode_channel: fn (values: f32[16], low: f32, high: f32) -> vec2u {
+	// A uniform channel still needs a range to divide by, which ISPC widens to 0.1. Its texels then all project onto
+	// the low endpoint, which stores the same value as the high one. Texel values are whole numbers, so any other
+	// range is at least 1 and `max` keeps it.
+	let scale: f32 = 7.0 / max(high - low, 0.1);
+
+	// Three index bits per texel, texels 0 to 7 in the first word and 8 to 15 in the second.
+	let first_indices: u32 = 0;
+	let second_indices: u32 = 0;
+	for (let texel: u32 = 0; texel < 8; texel = texel + 1) {
+		first_indices = first_indices | (palette_index(values[texel], low, scale) << (texel * 3));
+		second_indices = second_indices | (palette_index(values[texel + 8], low, scale) << (texel * 3));
+	}
+
+	// The high endpoint comes first, which selects the eight-entry palette, then the low one and the 48 index bits.
+	let first: u32 = u32(high) | (u32(low) << 8) | (first_indices << 16);
+	let second: u32 = (first_indices >> 16) | (second_indices << 8);
+	return vec2u(first, second);
+}
+
+main: fn (input: StageInput) -> void {
+	let block: vec2u = input.thread_id;
+	if (block.x >= push_constant.blocks_x || block.y >= push_constant.blocks_y) {
+		return;
+	}
+
+	// The block's four columns and rows, clamped once to repeat the level's last column and row past its edges.
+	let left: u32 = block.x * 4;
+	let top: u32 = block.y * 4;
+	let columns: vec4u = min(vec4u(left, left + 1, left + 2, left + 3), vec4u(push_constant.width - 1, push_constant.width - 1, push_constant.width - 1, push_constant.width - 1));
+	let rows: vec4u = min(vec4u(top, top + 1, top + 2, top + 3), vec4u(push_constant.height - 1, push_constant.height - 1, push_constant.height - 1, push_constant.height - 1));
+
+	// Reads red and green in 0 to 255 units, and tracks each channel's endpoints as the texels arrive.
+	let red: f32[16] = f32[16](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+	let green: f32[16] = f32[16](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+	let red_low: f32 = 255.0;
+	let red_high: f32 = 0.0;
+	let green_low: f32 = 255.0;
+	let green_high: f32 = 0.0;
+	for (let row: u32 = 0; row < 4; row = row + 1) {
+		for (let column: u32 = 0; column < 4; column = column + 1) {
+			let texel: vec4f = fetch(source, vec2u(columns[column], rows[row]));
+			let r: f32 = floor(texel.x * 255.0 + 0.5);
+			let g: f32 = floor(texel.y * 255.0 + 0.5);
+			red[row * 4 + column] = r;
+			green[row * 4 + column] = g;
+			red_low = min(red_low, r);
+			red_high = max(red_high, r);
+			green_low = min(green_low, g);
+			green_high = max(green_high, g);
+		}
+	}
+
+	// The red block comes first, then the green one.
+	let red_block: vec2u = encode_channel(red, red_low, red_high);
+	let green_block: vec2u = encode_channel(green, green_low, green_high);
+	blocks[push_constant.first_block + block.y * push_constant.blocks_x + block.x] = vec4u(red_block.x, red_block.y, green_block.x, green_block.y);
+}

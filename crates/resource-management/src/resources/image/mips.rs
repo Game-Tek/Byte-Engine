@@ -9,6 +9,8 @@ use utils::{
 use crate::types::{Formats, Gamma};
 
 #[cfg(any(test, feature = "gpu-mips"))]
+pub(crate) mod bc5;
+#[cfg(any(test, feature = "gpu-mips"))]
 pub(crate) mod bc7;
 mod encoding;
 #[cfg(feature = "gpu-mips")]
@@ -49,9 +51,9 @@ pub enum MipGenerator {
 	///
 	/// Keep this path even though bakes normally use the GPU: it bakes wherever GPU setup or a GPU request
 	/// fails, it's what bakes and tests use on machines without a compatible GPU, and its `intel_tex_2` encoder is the
-	/// reference the GPU BC7 encoder's quality is measured against.
+	/// reference the GPU BC5 and BC7 encoders are measured against.
 	Cpu,
-	/// Filters and BC7-compresses on the offline GPU worker.
+	/// Filters and BC5- or BC7-compresses on the offline GPU worker.
 	#[cfg(feature = "gpu-mips")]
 	Gpu(gpu::MaterialMipGenerator),
 }

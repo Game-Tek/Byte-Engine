@@ -1030,6 +1030,19 @@ mod tests {
 		compile(&shader, "besl-ray-queries");
 	}
 
+	/// Verifies the GPU mip worker's block encoder kernels lower to GLSL that glslang compiles, since only Vulkan runs
+	/// them as GLSL and the Mac never compiles it.
+	#[test]
+	fn block_encoder_kernels_lower_to_glsl() {
+		use crate::resources::image::mips::{bc5::BC5_ENCODER, bc7::BC7_ENCODER};
+
+		for (name, source) in [("bc5-encoder", BC5_ENCODER), ("bc7-encoder", BC7_ENCODER)] {
+			let shader = lower_fixture(source, &ShaderGenerationSettings::compute(utils::Extent::square(8)));
+
+			compile(&shader, name);
+		}
+	}
+
 	/// Compiles generated GLSL to SPIR-V on Linux so a lowering that glslang rejects fails the test.
 	fn compile(shader: &str, name: &str) {
 		#[cfg(target_os = "linux")]

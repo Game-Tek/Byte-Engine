@@ -10,8 +10,8 @@
 pub enum GPUMipError {
 	/// The shared GPU worker could not set up the mip processor or serve the request.
 	Worker(GpuWorkerError),
-	/// The request is outside what the GPU path serves, such as a 16-bit format or BC7 without its kernel; the CPU path
-	/// serves it.
+	/// The request is outside what the GPU path serves, such as a 16-bit format or a block format without its kernel; the
+	/// CPU path serves it.
 	UnsupportedRequest,
 	UploadSizeMismatch {
 		expected: usize,
@@ -28,7 +28,7 @@ impl fmt::Display for GPUMipError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Worker(error) => error.describe("mip", formatter),
-			Self::UnsupportedRequest => formatter.write_str("GPU mip request is unsupported. The most likely cause is a 16-bit filtering format, buffers that don't match the request's extent, or a BC7 request after the BC7 kernel failed to compile."),
+			Self::UnsupportedRequest => formatter.write_str("GPU mip request is unsupported. The most likely cause is a 16-bit filtering format, buffers that don't match the request's extent, or a BC5 or BC7 request after its encoder kernel failed to compile."),
 			Self::UploadSizeMismatch { expected, got } => write!(formatter, "GPU mip base level has the wrong size: expected {expected}, got {got}. The most likely cause is base level bytes that don't match the request's extent. Pass width × height × 4 bytes of RGBA8 texels."),
 			Self::ReadbackSizeMismatch { expected, got } => write!(formatter, "GPU mip readback has the wrong size: expected {expected}, got {got}. The most likely cause is incomplete texture readback."),
 			Self::GPUExecution => formatter.write_str("GPU mip generation failed. The most likely cause is a graphics backend validation or command-execution error."),
@@ -44,7 +44,7 @@ impl From<GpuWorkerError> for GPUMipError {
 	}
 }
 
-/// The `MaterialMipGenerator` struct moves texture mip filtering and BC7 compression onto the GPU.
+/// The `MaterialMipGenerator` struct moves texture mip filtering and BC5 and BC7 compression onto the GPU.
 ///
 /// Install it on the image processor as [`crate::resources::image::mips::MipGenerator::Gpu`]. Requests it can't serve report
 /// [`GPUMipError::UnsupportedRequest`], and the generator's caller falls back to the CPU path for those and for failed
@@ -72,8 +72,8 @@ impl MaterialMipGenerator {
 	///
 	/// The contract is that of [`crate::resources::image::mips::MipGenerator::encode_mip_chain`]. The GPU filters RGBA8
 	/// levels, so 16-bit filtering formats and mismatched buffer sizes return [`GPUMipError::UnsupportedRequest`] at
-	/// once. BC7 chains come back encoded; other formats come back as filtered levels that are encoded here. The call
-	/// suspends while the worker serves the request instead of blocking the runtime thread.
+	/// once. BC5 and BC7 chains come back encoded; other formats come back as filtered levels that are encoded here. The
+	/// call suspends while the worker serves the request instead of blocking the runtime thread.
 	pub(super) async fn encode_mip_chain(
 		&self,
 		claim: &GpuClaim,
@@ -90,7 +90,7 @@ impl MaterialMipGenerator {
 		if filtering_format(output_format) != Formats::RGBA8 || !sizes_match {
 			return Err(GPUMipError::UnsupportedRequest);
 		}
-		let gpu_encodes = encodes_on_gpu(output_format);
+		let gpu_encodes = BlockEncoding::of(output_format).is_some();
 		// Without GPU compression a lone texel has no lower levels, so there is nothing to submit.
 		if !gpu_encodes && width <= 1 && height <= 1 {
 			encode_levels(output_format, width, height, 4, base_level, &[], output);
@@ -154,18 +154,47 @@ impl MaterialMipGenerator {
 	}
 }
 
-/// Returns whether the GPU encodes chains of `format` itself, instead of reading filtered levels back for the CPU.
-fn encodes_on_gpu(format: Formats) -> bool {
-	matches!(format, Formats::BC7 | Formats::BC7SRGB)
+/// The `BlockEncoding` enum names the block formats the GPU encodes itself, instead of reading filtered levels back for
+/// the CPU to encode.
+///
+/// [`GPUMipProcessor`] keeps one encoder kernel per encoding, and each pyramid binds its levels once per encoding, so
+/// both arrays are indexed by `encoding as usize`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockEncoding {
+	BC7,
+	BC5,
+}
+
+impl BlockEncoding {
+	/// How many encodings there are, which sizes the per-encoding arrays.
+	const COUNT: usize = 2;
+
+	/// Returns the encoding the GPU stores chains of `format` with, or `None` when the CPU encodes them.
+	fn of(format: Formats) -> Option<Self> {
+		match format {
+			Formats::BC7 | Formats::BC7SRGB => Some(Self::BC7),
+			// The CPU path stores the same unsigned blocks for both, so the GPU does too.
+			Formats::BC5 | Formats::BC5SNORM => Some(Self::BC5),
+			_ => None,
+		}
+	}
+
+	/// Returns the encoder kernel's name in tools and its BESL source.
+	fn kernel(self) -> (&'static str, &'static str) {
+		match self {
+			Self::BC7 => ("GPU material BC7 encoding", BC7_ENCODER),
+			Self::BC5 => ("GPU material BC5 encoding", BC5_ENCODER),
+		}
+	}
 }
 
 /// The `GPUMipProcessor` struct owns the thread-confined compute context used for offline filtering and compression.
 pub struct GPUMipProcessor {
 	gpu: OwnedContext,
 	mip_kernel: ComputeKernel,
-	/// The BC7 pipeline, compiled on the first BC7 request. `Some(None)` records a failed compilation, after which BC7
-	/// requests are unsupported and take the CPU path.
-	block_kernel: Option<Option<ComputeKernel>>,
+	/// Each encoding's encoder pipeline, compiled on the first request of that encoding. `Some(None)` records a failed
+	/// compilation, after which that encoding's requests are unsupported and take the CPU path.
+	block_kernels: [Option<Option<ComputeKernel>>; BlockEncoding::COUNT],
 	queue: ghi::QueueHandle,
 	sampler: ghi::SamplerHandle,
 	/// Pyramids, each idle or bound to one request of the batch being recorded. An extent gains another pyramid only
@@ -177,7 +206,7 @@ pub struct GPUMipProcessor {
 /// The `Output` enum records where a recorded request's result lands, so it can be collected once the workload
 /// finished.
 enum Output {
-	/// The BC7 block buffer holds the encoded chain.
+	/// The block buffer holds the encoded chain.
 	Blocks(ghi::BufferHandle<[[u32; 4]]>),
 	/// The readbacks hold the filtered levels, one per level below the base.
 	Levels(Vec<ghi::TextureCopyHandle>),
@@ -207,17 +236,17 @@ impl GPUMipProcessor {
 		Ok(Self {
 			gpu,
 			mip_kernel,
-			block_kernel: None,
+			block_kernels: [None, None],
 			queue,
 			sampler,
 			scratch: Vec::new(),
 		})
 	}
 
-	/// Returns the BC7 kernel, compiling it on first use, or `None` when it can't be compiled.
-	fn block_kernel(&mut self) -> Option<ComputeKernel> {
+	/// Returns the encoder kernel of `encoding`, compiling it on first use, or `None` when it can't be compiled.
+	fn block_kernel(&mut self, encoding: BlockEncoding) -> Option<ComputeKernel> {
 		let context = &mut self.gpu.context;
-		self.block_kernel
+		self.block_kernels[encoding as usize]
 			.get_or_insert_with(|| {
 				let resources = [
 					ghi::ShaderResourceDescriptor::single(
@@ -232,17 +261,20 @@ impl GPUMipProcessor {
 					)
 					.buffer_stride(BLOCK_BYTES as u32),
 				];
+				let (label, source) = encoding.kernel();
 				create_besl_compute_kernel(
 					context,
-					"GPU material BC7 encoding",
-					BC7_ENCODER,
-					Extent::square(BC7_WORKGROUP_SIZE),
+					label,
+					source,
+					Extent::square(BLOCK_WORKGROUP_SIZE),
 					resources,
 					std::mem::size_of::<BlockPushConstants>(),
 				)
 				.map_err(GPUMipError::from)
 				.inspect_err(|error| {
-					log::warn!("GPU BC7 encoder is unavailable; BC7 textures filter and compress on the CPU. {error}")
+					log::warn!(
+						"GPU {encoding:?} encoder is unavailable; {encoding:?} textures filter on the GPU and compress on the CPU. {error}"
+					)
 				})
 				.ok()
 			})
@@ -268,16 +300,19 @@ impl GPUMipProcessor {
 	}
 
 	/// Validates one request, takes an idle pyramid of its extent, and writes its base level into the pyramid's upload
-	/// buffer. Returns the pyramid, with the BC7 kernel when the GPU encodes the chain.
+	/// buffer. Returns the pyramid, with the encoding and its kernel when the GPU encodes the chain.
 	fn prepare(
 		&mut self,
 		&(width, height, _, format): &(u32, u32, Gamma, Formats),
 		base: &[u8],
-	) -> Result<(usize, Option<ComputeKernel>), GPUMipError> {
-		let block_kernel = match encodes_on_gpu(format).then(|| self.block_kernel()) {
-			// The kernel's failure was logged once when it was compiled; the caller takes the CPU path quietly.
-			Some(None) => return Err(GPUMipError::UnsupportedRequest),
-			kernel => kernel.flatten(),
+	) -> Result<(usize, Option<(BlockEncoding, ComputeKernel)>), GPUMipError> {
+		let block_kernel = match BlockEncoding::of(format) {
+			Some(encoding) => match self.block_kernel(encoding) {
+				Some(kernel) => Some((encoding, kernel)),
+				// The kernel's failure was logged once when it was compiled; the caller takes the CPU path quietly.
+				None => return Err(GPUMipError::UnsupportedRequest),
+			},
+			None => None,
 		};
 		let layout = upload_layout(width, height);
 		if base.len() != layout.compact_size {
@@ -290,10 +325,21 @@ impl GPUMipProcessor {
 
 		let context = &mut self.gpu.context;
 		let scratch = &mut self.scratch[scratch_index];
-		if let Some(kernel) = &block_kernel
-			&& scratch.blocks.is_none()
-		{
-			scratch.blocks = Some(create_block_scratch(context, &kernel.layout, self.sampler, scratch));
+		if let Some((encoding, kernel)) = &block_kernel {
+			// Every encoding writes 16-byte blocks, so the pyramid's encodings share one block buffer, while each binds
+			// the levels with its own kernel's layout.
+			let (width, height) = (scratch.width, scratch.height);
+			let blocks = scratch.blocks.get_or_insert_with(|| BlockScratch {
+				buffer: create_block_buffer(context, width, height),
+				levels: [None, None],
+			});
+			if blocks.levels[*encoding as usize].is_none() {
+				let buffer = blocks.buffer;
+				let levels = bind_block_levels(context, &kernel.layout, self.sampler, scratch, buffer);
+				if let Some(blocks) = &mut scratch.blocks {
+					blocks.levels[*encoding as usize] = Some(levels);
+				}
+			}
 		}
 		// SAFETY: The pyramid is idle, so no submitted work reads its upload buffer, and the mapping ends here.
 		let upload = unsafe { context.map_unsynchronized(scratch.upload) }.into_bytes();
@@ -303,12 +349,12 @@ impl GPUMipProcessor {
 	}
 }
 
-/// Records one request on its pyramid: the base level's upload, the filter dispatches, and then either the BC7
-/// dispatches into the block buffer or one readback per filtered level.
+/// Records one request on its pyramid: the base level's upload, the filter dispatches, and then either the block
+/// encoder's dispatches into the block buffer or one readback per filtered level.
 fn record_request(
 	recording: &mut ghi::implementation::CommandBufferRecording<'_>,
 	mip_kernel: &ComputeKernel,
-	block_kernel: Option<&ComputeKernel>,
+	block_kernel: Option<&(BlockEncoding, ComputeKernel)>,
 	scratch: &GPUMipScratch,
 	gamma: Gamma,
 ) -> Result<Output, GPUMipError> {
@@ -334,14 +380,17 @@ fn record_request(
 			Extent::rectangle(8, 8),
 		));
 	}
-	if let Some((kernel, blocks)) = block_kernel.zip(scratch.blocks.as_ref()) {
-		for level in &blocks.levels {
+	if let Some(((encoding, kernel), blocks)) = block_kernel.zip(scratch.blocks.as_ref()) {
+		let levels = blocks.levels[*encoding as usize].as_deref().expect(
+			"A GPU pyramid's levels are unbound for the request's block encoding. The most likely cause is a request recorded without being prepared.",
+		);
+		for level in levels {
 			let command = recording.bind_compute_pipeline(kernel.pipeline);
 			command.bind_descriptor_sets(&[level.descriptor_set]);
 			command.write_push_constant(0, level.push_constants);
 			command.dispatch(ghi::DispatchExtent::new(
 				Extent::rectangle(level.push_constants.blocks_x, level.push_constants.blocks_y),
-				Extent::square(BC7_WORKGROUP_SIZE),
+				Extent::square(BLOCK_WORKGROUP_SIZE),
 			));
 		}
 		return Ok(Output::Blocks(blocks.buffer));
@@ -387,7 +436,7 @@ fn collect_output(
 impl GpuProcessor for GPUMipProcessor {
 	/// The base level's width and height, its gamma, and the stored format of the chain.
 	type Request = (u32, u32, Gamma, Formats);
-	/// The encoded chain for BC7, or the filtered levels below the base level back to back.
+	/// The encoded chain for BC5 and BC7, or the filtered levels below the base level back to back.
 	type Result = Result<Vec<u8>, GPUMipError>;
 
 	/// Enough to fill the GPU with small textures in one workload, while bounding how many pyramids one extent can
@@ -451,7 +500,7 @@ struct GPUMipScratch {
 	/// The base level's rows, padded to the copy pitch, which each request copies into `base_image`.
 	upload: ghi::BufferHandle<[u8]>,
 	levels: Vec<GPUMipScratchLevel>,
-	/// The BC7 output and bindings, created on the first BC7 request for this extent.
+	/// The block encoders' output and bindings, created on the first BC5 or BC7 request for this extent.
 	blocks: Option<BlockScratch>,
 	/// Whether a request of the batch being recorded uses this pyramid.
 	busy: bool,
@@ -467,13 +516,16 @@ struct GPUMipScratchLevel {
 	height: u32,
 }
 
-/// The `BlockScratch` struct holds the buffer every level of a pyramid writes its BC7 blocks to.
+/// The `BlockScratch` struct holds the buffer every level of a pyramid writes its encoded blocks to, whichever block
+/// format the request stores.
 struct BlockScratch {
 	buffer: ghi::BufferHandle<[[u32; 4]]>,
-	levels: Vec<BlockScratchLevel>,
+	/// Each encoding's bindings of the pyramid's levels, base level first, created on the first request of that encoding
+	/// for this extent.
+	levels: [Option<Vec<BlockScratchLevel>>; BlockEncoding::COUNT],
 }
 
-/// The `BlockScratchLevel` struct binds one level of the pyramid as the source of a BC7 dispatch.
+/// The `BlockScratchLevel` struct binds one level of the pyramid as the source of a block encoder dispatch.
 #[derive(Clone, Copy)]
 struct BlockScratchLevel {
 	descriptor_set: ghi::DescriptorSetHandle,
@@ -546,28 +598,35 @@ fn create_scratch(
 	}
 }
 
-/// Allocates the block buffer for a pyramid and binds every level, base level first, as a BC7 source.
-fn create_block_scratch(
+/// Allocates the buffer a `width` by `height` pyramid's block encoders write its chain to.
+fn create_block_buffer(context: &mut ghi::implementation::Context, width: u32, height: u32) -> ghi::BufferHandle<[[u32; 4]]> {
+	// BC5 and BC7 chains are the same size, since both store 16 bytes per 4x4 block.
+	let chain_size = encoded_mip_chain_size(Formats::BC7, Extent::rectangle(width, height))
+		.expect("A GPU pyramid's extent should fit a block-compressed chain");
+	context.build_buffer::<[[u32; 4]]>(
+		ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
+			.name("Material blocks")
+			.host_access(ghi::HostAccess::Read)
+			.length(chain_size / BLOCK_BYTES),
+	)
+}
+
+/// Binds every level of a pyramid, base level first, as the source of a block encoder whose kernel reads sets of
+/// `layout`, writing to `buffer`.
+fn bind_block_levels(
 	context: &mut ghi::implementation::Context,
 	layout: &ghi::DescriptorSetLayout,
 	sampler: ghi::SamplerHandle,
 	scratch: &GPUMipScratch,
-) -> BlockScratch {
-	let chain_size = encoded_mip_chain_size(Formats::BC7, Extent::rectangle(scratch.width, scratch.height))
-		.expect("A GPU pyramid's extent should fit a BC7 chain");
-	let buffer = context.build_buffer::<[[u32; 4]]>(
-		ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
-			.name("Material BC7 blocks")
-			.host_access(ghi::HostAccess::Read)
-			.length(chain_size / BLOCK_BYTES),
-	);
+	buffer: ghi::BufferHandle<[[u32; 4]]>,
+) -> Vec<BlockScratchLevel> {
 	// Each level's blocks follow the previous level's, which is the stored chain layout.
 	let images = std::iter::once(scratch.base_image).chain(scratch.levels.iter().map(|level| level.image));
 	let mut first_block = 0;
-	let levels = images
+	images
 		.zip(mip_extents(scratch.width, scratch.height))
 		.map(|(image, (width, height))| {
-			let descriptor_set = context.create_descriptor_set(Some("Material BC7 level"), layout);
+			let descriptor_set = context.create_descriptor_set(Some("Material block level"), layout);
 			context.write(&[
 				ghi::DescriptorWrite::combined_image_sampler(descriptor_set, SOURCE_SLOT, image, sampler, ghi::Layouts::Read),
 				ghi::DescriptorWrite::buffer(descriptor_set, OUTPUT_SLOT, buffer.into()),
@@ -586,15 +645,14 @@ fn create_block_scratch(
 				push_constants,
 			}
 		})
-		.collect();
-	BlockScratch { buffer, levels }
+		.collect()
 }
 
-/// Bytes in one BC7 block.
+/// Bytes in one BC5 or BC7 block.
 const BLOCK_BYTES: usize = 16;
 
-/// The workgroup size [`BC7_ENCODER`] is compiled and dispatched with, in blocks.
-const BC7_WORKGROUP_SIZE: u32 = 8;
+/// The workgroup size every block encoder is compiled and dispatched with, in blocks.
+const BLOCK_WORKGROUP_SIZE: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -606,7 +664,8 @@ struct PushConstants {
 	srgb: u32,
 }
 
-/// The `BlockPushConstants` struct mirrors the push constant of [`BC7_ENCODER`], field for field in declaration order.
+/// The `BlockPushConstants` struct mirrors the push constant every block encoder declares, [`BC5_ENCODER`] and
+/// [`BC7_ENCODER`] alike, field for field in declaration order.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct BlockPushConstants {
@@ -704,8 +763,8 @@ use smallvec::SmallVec;
 use utils::Extent;
 
 use super::{
-	bc7::BC7_ENCODER, encode_levels, encoded_mip_chain_size, filtering_format, mip_extents, packed_lower_levels_size,
-	stores_filtering_texels,
+	bc5::BC5_ENCODER, bc7::BC7_ENCODER, encode_levels, encoded_mip_chain_size, filtering_format, mip_extents,
+	packed_lower_levels_size, stores_filtering_texels,
 };
 use crate::{
 	processing::gpu_worker::{
@@ -714,3 +773,70 @@ use crate::{
 	},
 	types::{Formats, Gamma},
 };
+
+#[cfg(test)]
+mod tests {
+	use utils::Extent;
+
+	use super::MaterialMipGenerator;
+	use crate::{
+		resources::image::mips::{
+			bc7::tests::{decode_image, psnr, test_image},
+			encode_levels, encoded_mip_chain_size,
+		},
+		types::{Formats, Gamma},
+	};
+
+	/// Encodes a chain of `format` on the GPU.
+	async fn encode_on_gpu(generator: &MaterialMipGenerator, format: Formats, width: u32, height: u32, base: &[u8]) -> Vec<u8> {
+		let mut chain =
+			vec![0; encoded_mip_chain_size(format, Extent::rectangle(width, height)).expect("BC chains have a size")];
+		let claim = generator.claim().await;
+		generator
+			.encode_mip_chain(&claim, format, Gamma::Linear, width, height, base, &mut chain)
+			.await
+			.expect("the GPU should encode the chain");
+		chain
+	}
+
+	#[crate::r#async::test]
+	async fn bc5_chains_encode_as_the_cpu_encodes_the_gpu_filtered_levels() {
+		let Ok(generator) = MaterialMipGenerator::try_with_default_gpu() else {
+			eprintln!("No GPU for offline mip generation; the GPU BC5 encoder is covered by its BESL VM tests only.");
+			return;
+		};
+		// Odd sides give every level partial edge blocks.
+		let (width, height) = (37, 21);
+		let base = test_image(width, height, true);
+		let extent = Extent::rectangle(width, height);
+
+		// The GPU filters the levels; the CPU encodes the same filtered levels as the reference.
+		let mut filtered = vec![0; encoded_mip_chain_size(Formats::RGBA8, extent).expect("RGBA8 chains have a size")];
+		filtered[..base.len()].copy_from_slice(&base);
+		let claim = generator.claim().await;
+		generator
+			.filter_mip_chain_in_place(&claim, Formats::RGBA8, Gamma::Linear, width, height, &mut filtered)
+			.await
+			.expect("the GPU should filter the chain");
+		drop(claim);
+		let mut cpu = vec![0; encoded_mip_chain_size(Formats::BC5, extent).expect("BC5 chains have a size")];
+		encode_levels(Formats::BC5, width, height, 4, &base, &filtered[base.len()..], &mut cpu);
+
+		assert_eq!(encode_on_gpu(&generator, Formats::BC5, width, height, &base).await, cpu);
+
+		// A BC7 chain of the same extent shares the pyramid's block buffer and binds its levels with its own kernel,
+		// and BC5 chains encoded after it keep theirs.
+		let bc7 = encode_on_gpu(&generator, Formats::BC7, width, height, &base).await;
+		let base_blocks = (width.div_ceil(4) * height.div_ceil(4)) as usize;
+		let decoded = decode_image(width, height, &bc7.as_chunks::<16>().0[..base_blocks]);
+		let mut cpu_bc7 = vec![0; bc7.len()];
+		encode_levels(Formats::BC7, width, height, 4, &base, &filtered[base.len()..], &mut cpu_bc7);
+		let cpu_decoded = decode_image(width, height, &cpu_bc7.as_chunks::<16>().0[..base_blocks]);
+		let (gpu_psnr, cpu_psnr) = (psnr(&base, &decoded, 4), psnr(&base, &cpu_decoded, 4));
+		assert!(
+			gpu_psnr > cpu_psnr - 0.25,
+			"the BC7 chain should encode its own base level: {gpu_psnr:.2} dB on the GPU, {cpu_psnr:.2} dB on the CPU"
+		);
+		assert_eq!(encode_on_gpu(&generator, Formats::BC5, width, height, &base).await, cpu);
+	}
+}

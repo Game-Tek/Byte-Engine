@@ -1801,6 +1801,19 @@ mod tests {
 		compile_dxil(&shader, "besl-ray-queries", ShaderTypes::Compute);
 	}
 
+	/// Verifies the GPU mip worker's block encoder kernels lower to HLSL that DXC compiles, since only DX12 runs them as
+	/// HLSL and the Mac never compiles it.
+	#[test]
+	fn block_encoder_kernels_lower_to_hlsl() {
+		use crate::resources::image::mips::{bc5::BC5_ENCODER, bc7::BC7_ENCODER};
+
+		for (name, source) in [("bc5-encoder", BC5_ENCODER), ("bc7-encoder", BC7_ENCODER)] {
+			let shader = lower_fixture(source, &ShaderGenerationSettings::compute(utils::Extent::square(8)));
+
+			compile_dxil(&shader, name, ShaderTypes::Compute);
+		}
+	}
+
 	/// Compiles generated HLSL with DXC on Windows so a lowering that DXC rejects fails the test.
 	fn compile_dxil(shader: &str, name: &str, stage: ShaderTypes) {
 		#[cfg(target_os = "windows")]

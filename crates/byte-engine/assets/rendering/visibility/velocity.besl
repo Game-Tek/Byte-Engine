@@ -56,10 +56,10 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
 	let ndc: vec2f = vec2f(center.x / extent.x * 2.0 - 1.0, 1.0 - center.y / extent.y * 2.0);
 	let device_depth: f32 = fetch(velocity.depth, pixel).x;
-	let instance_index: u32 = image_load_u32(velocity.instance_index, pixel);
+	let visibility_id: u32 = image_load_u32(velocity.visibility, pixel);
 
 	// The background shows directions, which move only as the camera turns.
-	if (instance_index == 4294967295 || device_depth <= 0.0) {
+	if (visibility_id == VISIBILITY_EMPTY || device_depth <= 0.0) {
 		let previous_clip: vec4f = velocity.parameters.background_to_previous_clip * vec4f(ndc.x, ndc.y, 0.0, 1.0);
 		let motion: vec2f = center - velocity.parameters.jitter - clip_to_pixel(previous_clip, extent);
 		let far: f32 = velocity.parameters.far;
@@ -70,6 +70,9 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let world_h: vec4f = velocity.parameters.clip_to_world * vec4f(ndc.x, ndc.y, device_depth, 1.0);
 	let point: vec3f = vec3f(world_h.x, world_h.y, world_h.z) / world_h.w;
 
+	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
+	let work_item: u32 = visible_work_item(scene, visibility_id);
+	let instance_index: u32 = work_item_instance(work_item);
 	let mesh: Mesh = scene.meshes[instance_index];
 	let is_deformed: bool = (mesh.level & MESH_FLAG_DEFORMED) != 0;
 	let previous_model: mat4x3f = mesh.model;
@@ -83,7 +86,7 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	}
 
 	// Static mesh fast path (~99.9% of scene pixels): reproject `point` directly from the depth buffer without
-	// chasing primitive_index -> meshlets -> mesh_levels -> primitive_indices -> vertex_indices -> vertex_positions.
+	// chasing the work item -> mesh_levels -> meshlets -> primitive_indices -> vertex_indices -> vertex_positions.
 	if (!is_deformed && !model_moved) {
 		let current_clip: vec4f = velocity.parameters.current_view_projection * vec4f(point.x, point.y, point.z, 1.0);
 		let previous_clip: vec4f = velocity.parameters.previous_view_projection * vec4f(point.x, point.y, point.z, 1.0);
@@ -93,11 +96,11 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	}
 
 	// Dynamic (moving rigid or skinned) mesh path: reconstruct triangle barycentrics to track vertex motion.
-	let triangle_meshlet_indices: u32 = image_load_u32(velocity.primitive_index, pixel);
-	let meshlet: Meshlet = scene.meshlets[triangle_meshlet_indices >> 8];
-	let primitive_index_base: u32 = (meshlet.triangle_offset + (triangle_meshlet_indices & 255)) * 3;
+	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
+	let meshlet: Meshlet = scene.meshlets[level.first_meshlet + visible_meshlet(visibility_id, work_item)];
+	let primitive_index_base: u32 = (meshlet.triangle_offset + visibility_triangle(visibility_id)) * 3;
 	let vertex_index_base: u32 = meshlet.primitive_offset;
-	let vertex_base: u32 = instance_vertex_base(mesh.level, mesh.surface.x, scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].vertex_base);
+	let vertex_base: u32 = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
 	let index0: u32 = vertex_base + u32(scene.vertex_indices[vertex_index_base + u32(scene.primitive_indices[primitive_index_base])]);
 	let index1: u32 = vertex_base + u32(scene.vertex_indices[vertex_index_base + u32(scene.primitive_indices[primitive_index_base + 1])]);
 	let index2: u32 = vertex_base + u32(scene.vertex_indices[vertex_index_base + u32(scene.primitive_indices[primitive_index_base + 2])]);

@@ -13,14 +13,18 @@ pub(super) mod builders;
 /// first meshlet, so this bounds each primitive rather than the scene. See [`super::geometry::GeometryCapacity`] for the
 /// scene-wide geometry limits.
 pub(crate) const MAX_INSTANCE_MESHLETS: usize = resource_management::resources::geometry::mesh::MAX_LEVEL_MESHLETS;
-/// Scene-wide meshlets the visibility buffer can address: it stores a meshlet index above an 8-bit triangle index.
-pub(crate) const MAX_ADDRESSABLE_MESHLETS: usize = 1 << 24;
 /// Resident detail levels an instance record can name: it stores the level below its 9 flag and lightmap bits. See
 /// [`super::geometry::GeometryCapacity::levels`].
 pub(crate) const MAX_ADDRESSABLE_LEVELS: usize = 1 << 23;
 /// Instances a mesh dispatch work item can address: it stores the instance above a 7-bit meshlet chunk. See
 /// [`super::scene::InstanceCapacity`] for how many the pipeline holds.
 pub(crate) const MAX_ADDRESSABLE_INSTANCES: usize = 1 << 25;
+/// Mesh dispatch work items the camera's visibility IDs can address: an ID stores its workgroup's first item, counted
+/// from the first after the work header, above a shared-workgroup bit, a 5-bit lane, and a 7-bit triangle index. See
+/// `VISIBILITY_KEY_SHIFT` in `visibility/layouts/scene_records.besl`.
+pub(crate) const MAX_MESHLET_GROUPS: u32 = 1 << (u32::BITS - VISIBILITY_KEY_SHIFT);
+/// The bit an ID's work item key starts at. Match `VISIBILITY_KEY_SHIFT` in `visibility/layouts/scene_records.besl`.
+pub(crate) const VISIBILITY_KEY_SHIFT: u32 = 13;
 pub(crate) const MAX_MATERIALS: usize = 1024;
 /// One bit per material evaluation slot; a set bit means a material of that slot has at least one active instance in
 /// the mask's phase this frame. There are never more slots than materials. See [`super::scene::MaterialEvaluation`].

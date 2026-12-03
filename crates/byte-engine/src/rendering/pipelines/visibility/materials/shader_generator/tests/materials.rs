@@ -972,15 +972,16 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 	];
 	for (threshold_index, listed_tiles, slot_of, groups, reversed) in cases {
 		let executable = &executables[threshold_index];
-		let mut instances = Texture::new(WIDTH, HEIGHT).unwrap();
-		let mut triangles = Texture::new(WIDTH, HEIGHT).unwrap();
+		let mut visibility = Texture::new(WIDTH, HEIGHT).unwrap();
 		let mut listed_pixels = Vec::new();
 		let mut idle_threads = 0;
 		for y in 0..HEIGHT {
 			for x in 0..WIDTH {
 				let slot = slot_of(x, y);
-				instances.write_u32([x, y], slot.unwrap_or(u32::MAX)).unwrap();
-				triangles.write_u32([x, y], 0).unwrap();
+				// Mesh `slot` draws the pixel, as triangle zero of its meshlet zero.
+				visibility
+					.write_u32([x, y], instance_visibility(slot.unwrap_or(u32::MAX)))
+					.unwrap();
 				if listed_tiles.contains(&[x / 8, y / 8]) {
 					idle_threads += u32::from(slot != Some(0));
 				} else if slot == Some(0) {
@@ -1005,6 +1006,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		let mut mapping = executable.buffer("pixel_mapping");
 		let mut claims = executable.buffer("material_claims");
 		let mut meshes = executable.array_buffer("meshes", 2);
+		let mut work = identity_work(executable, 2);
 		let mut evaluations = executable.buffer("material_evaluations");
 		for (member, value) in [
 			("material_tiles", tiles),
@@ -1044,8 +1046,8 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			descriptors.bind_buffer("material_claims", &mut claims);
 			descriptors.bind_buffer("meshes", &mut meshes);
 			descriptors.bind_buffer("material_evaluations", &mut evaluations);
-			descriptors.bind_image("primitive_index", &mut triangles);
-			descriptors.bind_image("instance_index", &mut instances);
+			descriptors.bind_buffer("mesh_dispatch_work", &mut work);
+			descriptors.bind_image("visibility", &mut visibility);
 			descriptors.bind_push_constant(&mut push_constant);
 			descriptors.bind_buffer("results", &mut results);
 			let lanes: [besl::vm::Lane; 128] = std::array::from_fn(|lane| besl::vm::Lane {

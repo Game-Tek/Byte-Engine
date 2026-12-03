@@ -35,7 +35,7 @@ decode_octahedral_normal: fn (encoded: vec2u16) -> vec3f {
 /// - Below 64, a tile can hold other slots' pixels, and a thread whose pixel isn't this slot's is idle too. An idle
 ///   thread claims the slot's next pixel, until the pixels run out.
 ///
-/// Every shape reads the instance image once, at one place, after the thread has its pixel. A second read on a path
+/// Every shape reads the visibility image once, at one place, after the thread has its pixel. A second read on a path
 /// the compiler can't rule out duplicates the code after it.
 pub(crate) const MATERIAL_EVALUATION_LIST_SOURCE: &str = r#"
 material_evaluation_list: fn (input: StageInput) -> void {
@@ -46,14 +46,15 @@ material_evaluation_list: fn (input: StageInput) -> void {
 	let evaluation_index: u32 = push_constant.evaluation_index;
 	let offset: u32 = visibility_buffer.material_offset.material_offset[evaluation_index];
 	let pixels: u32 = visibility_buffer.material_count.material_pixels[evaluation_index];
-	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
+	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	// The thread's entry among the list's pixels, which start after its tiles, and the pixel of its tile when it has
-	// one. Below 64, the slot test also reads the tile pixel's instance.
+	// one. Below 64, the slot test also reads the tile pixel's visibility ID and decodes its work item.
 	let pixel_entry: u32 = group * 128 + lane;
 	let first_pixel: u32 = 0;
 	let pixel_coordinates: vec2u = vec2u(0, 0);
 	let tile_pixel: bool = false;
-	let instance_index: u32 = 4294967295;
+	let visibility_id: u32 = VISIBILITY_EMPTY;
+	let work_item: u32 = 0;
 	if (tile_threshold <= 64) {
 		let tiles: u32 = visibility_buffer.material_count.material_tiles[evaluation_index];
 		first_pixel = tiles;
@@ -77,14 +78,16 @@ material_evaluation_list: fn (input: StageInput) -> void {
 				let raw_tile: vec2u = vec2u(u32(packed_tile.x), u32(packed_tile.y));
 				let slot_pixel: vec2u = vec2u((raw_tile.x - 1) * 8 + lane % 8, (raw_tile.y - 1) * 8 + (lane % 64) / 8);
 				if (raw_tile.x != 0 && raw_tile.y != 0 && slot_pixel.x < image_extent.x && slot_pixel.y < image_extent.y) {
-					let tile_instance: u32 = image_load_u32(visibility_buffer.instance_index, slot_pixel);
+					let tile_id: u32 = image_load_u32(visibility_buffer.visibility, slot_pixel);
 					// A tile holds the pixels of every slot that covers part of it; only this slot's are this
 					// dispatch's to write.
-					if (tile_instance != 4294967295) {
-						if (scene.material_evaluations.evaluation_indices[scene.meshes[tile_instance].material & MESH_MATERIAL_MASK] == evaluation_index) {
+					if (tile_id != VISIBILITY_EMPTY) {
+						let tile_item: u32 = visible_work_item(scene, tile_id);
+						if (scene.material_evaluations.evaluation_indices[scene.meshes[work_item_instance(tile_item)].material & MESH_MATERIAL_MASK] == evaluation_index) {
 							pixel_coordinates = slot_pixel;
 							tile_pixel = true;
-							instance_index = tile_instance;
+							visibility_id = tile_id;
+							work_item = tile_item;
 						}
 					}
 				}
@@ -127,11 +130,13 @@ material_evaluation_list: fn (input: StageInput) -> void {
 			return;
 		}
 	}
-	// Only the slot test below 64 reads an instance before this, so in the other shapes the compiler folds the test
-	// away and every thread reads it here.
-	if (instance_index == 4294967295) {
-		instance_index = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
+	// Only the slot test below 64 reads an ID before this, so in the other shapes the compiler folds the test away and
+	// every thread reads it here. A listed pixel always holds a drawn triangle.
+	if (visibility_id == VISIBILITY_EMPTY) {
+		visibility_id = image_load_u32(visibility_buffer.visibility, pixel_coordinates);
+		work_item = visible_work_item(scene, visibility_id);
 	}
+	let instance_index: u32 = work_item_instance(work_item);
 	let mesh: Mesh = scene.meshes[instance_index];
 }
 "#;
@@ -172,12 +177,12 @@ material_evaluation_tile_window: fn (input: StageInput) -> void {
 pub(crate) const MATERIAL_EVALUATION_TILE_SOURCE: &str = r#"
 material_evaluation_tile: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.thread_id;
-	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
+	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	if (pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y) {
 		return;
 	}
-	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
-	if (instance_index == 4294967295) {
+	let visibility_id: u32 = image_load_u32(visibility_buffer.visibility, pixel_coordinates);
+	if (visibility_id == VISIBILITY_EMPTY) {
 		if (clears_background) {
 			let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 			write(material_evaluation.lit_map, pixel_coordinates, zero);
@@ -186,6 +191,9 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 		}
 		return;
 	}
+	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
+	let work_item: u32 = visible_work_item(scene, visibility_id);
+	let instance_index: u32 = work_item_instance(work_item);
 	let mesh: Mesh = scene.meshes[instance_index];
 	// The arm key of the pixel's material, which selects its surface code below.
 	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
@@ -204,12 +212,13 @@ material_evaluation_tile_kind: fn () -> void {
 
 /// Rebuilds the pixel's surface from the visibility buffer: its triangle, perspective-correct barycentrics and their
 /// one-pixel differences, position, normal, and view vector. A pixel source declares `pixel_coordinates`,
-/// `image_extent`, `instance_index`, and `mesh` first.
+/// `image_extent`, `visibility_id`, `work_item`, `instance_index`, and `mesh` first.
 pub(crate) const MATERIAL_EVALUATION_PREFIX_SOURCE: &str = r#"
 material_evaluation_prefix: fn (input: StageInput) -> void {
-	let triangle_meshlet_indices: u32 = image_load_u32(visibility_buffer.primitive_index, pixel_coordinates);
-	let meshlet_triangle_index: u32 = triangle_meshlet_indices & 255;
-	let meshlet_index: u32 = triangle_meshlet_indices >> 8;
+	// The camera draws the level the instance record names, so the work item and the lane give the meshlet in it.
+	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
+	let meshlet_triangle_index: u32 = visibility_triangle(visibility_id);
+	let meshlet_index: u32 = level.first_meshlet + visible_meshlet(visibility_id, work_item);
 	let meshlet: Meshlet = scene.meshlets[meshlet_index];
 	// Materials of one slot run the same program and differ only in the textures they bind, so the texture slots come
 	// from the pixel's own material. Pixel mapping groups pixels by tile, so neighboring lanes usually share it.
@@ -238,7 +247,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 		let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
 		let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
 		let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
-		let level_sphere: vec4f = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].bounding_sphere;
+		let level_sphere: vec4f = level.bounding_sphere;
 		position0 = meshlet_vertex_position_in_sphere(local0, level_sphere);
 		position1 = meshlet_vertex_position_in_sphere(local1, level_sphere);
 		position2 = meshlet_vertex_position_in_sphere(local2, level_sphere);

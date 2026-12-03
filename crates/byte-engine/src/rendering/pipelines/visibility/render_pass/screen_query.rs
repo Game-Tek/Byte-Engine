@@ -23,10 +23,11 @@ pub(crate) const NO_INSTANCE: u32 = u32::MAX;
 /// The `ScreenQueryPass` struct reads one sink's visibility buffer at the pixels the frame's screen scene queries name,
 /// so the CPU can answer them once the frame completes.
 ///
-/// Create it with the sink's instance identifier target. Each frame with queries, call [`Self::prepare`] and record
+/// Create it with the sink's visibility ID target. Each frame with queries, call [`Self::prepare`] and record
 /// the returned stages around the transparent layer; two frames later, read what they found with [`Self::read`].
 pub(crate) struct ScreenQueryPass {
-	descriptor_sets: [ghi::DescriptorSetHandle; 1],
+	/// The base set, whose work items decode the visibility IDs, then the query set.
+	descriptor_sets: [ghi::DescriptorSetHandle; 2],
 	/// The opaque read, then the blended read.
 	pipelines: Pipelines<2>,
 	/// The queried pixels, one copy per frame in flight, written by the CPU when the frame takes them.
@@ -42,17 +43,19 @@ pub(crate) struct ScreenQueryPass {
 /// one, then [`Self::copy`] last.
 #[derive(Clone, Copy)]
 pub(crate) struct ScreenQueryStages {
-	pub(super) opaque: ComputeStage,
-	pub(super) blended: ComputeStage,
+	pub(super) opaque: ComputeStage<2>,
+	pub(super) blended: ComputeStage<2>,
 	pub(super) copy: ghi::BufferCopyDescriptor,
 }
 
 impl ScreenQueryPass {
-	/// Binds `instance_index`, the sink's visibility buffer of instance identifiers, and requests the read pipelines.
+	/// Binds `visibility`, the sink's visibility IDs, which the reads decode into instances through the work items of
+	/// `base_descriptor_set`, and requests the read pipelines.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
-		instance_index: ghi::BaseImageHandle,
+		base_descriptor_set: ghi::DescriptorSetHandle,
+		visibility: ghi::BaseImageHandle,
 	) -> Self {
 		let points = context.build_buffer(super::frame_buffer("Screen Query Points"));
 		let instances = context.build_buffer(
@@ -65,12 +68,12 @@ impl ScreenQueryPass {
 				[
 					set.buffer("points", points),
 					set.buffer("instances", instances),
-					set.image("instance_index", instance_index),
+					set.image("visibility", visibility),
 				]
 			});
 
 		Self {
-			descriptor_sets: [descriptor_set],
+			descriptor_sets: [base_descriptor_set, descriptor_set],
 			pipelines: Pipelines::request(pipeline_manager, ["screen-query", "screen-query-blended"]),
 			points,
 			instances,

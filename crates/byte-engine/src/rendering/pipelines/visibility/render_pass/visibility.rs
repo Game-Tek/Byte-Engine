@@ -1,4 +1,5 @@
-//! Rasterizes meshlets into the visibility buffer: per-pixel triangle and instance identifiers plus depth.
+//! Rasterizes meshlets into the visibility buffer: a per-pixel visibility ID, which names the drawn triangle through the
+//! frame's mesh dispatch work items, plus depth.
 
 use utils::Extent;
 
@@ -32,8 +33,7 @@ pub(super) struct VisibilityPass {
 	/// The solid pipelines, one-sided then double-sided, which runs without back-face culling. The masked ones, which run
 	/// the alpha test, come from the coverage shaders.
 	pub(super) pipelines: Pipelines<2>,
-	pub(super) primitive_index: ghi::BaseImageHandle,
-	pub(super) instance_index: ghi::BaseImageHandle,
+	pub(super) visibility: ghi::BaseImageHandle,
 	pub(super) depth: ghi::BaseImageHandle,
 }
 
@@ -70,21 +70,18 @@ impl VisibilityPass {
 		};
 
 		let continues_early_pass = occlusion == OcclusionPhase::Late;
-		let identifier = |image| {
+		let attachments = [
 			ghi::AttachmentInformation::new(
-				image,
+				self.visibility,
 				ghi::Layouts::RenderTarget,
 				if continues_early_pass {
 					ghi::LoadOp::Load
 				} else {
+					// `VISIBILITY_EMPTY`, which no drawn triangle's ID equals.
 					ghi::LoadOp::Clear(ghi::ClearValue::Integer(u32::MAX, 0, 0, 0))
 				},
 				ghi::StoreOp::Store,
-			)
-		};
-		let attachments = [
-			identifier(self.primitive_index),
-			identifier(self.instance_index),
+			),
 			ghi::AttachmentInformation::new(
 				self.depth,
 				ghi::Layouts::RenderTarget,

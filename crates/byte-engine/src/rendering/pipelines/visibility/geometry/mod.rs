@@ -37,7 +37,7 @@ pub(crate) use self::prepare::{
 	encode_octahedral_unit_vector,
 };
 use super::layout::{
-	MAX_ADDRESSABLE_LEVELS, MAX_ADDRESSABLE_MESHLETS, MAX_INSTANCE_MESHLETS, NO_COARSER_LEVEL, RuntimeVertexLightmapUv,
+	MAX_ADDRESSABLE_LEVELS, MAX_INSTANCE_MESHLETS, NO_COARSER_LEVEL, RuntimeVertexLightmapUv,
 	RuntimeVertexNormal, RuntimeVertexUv, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex,
 	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE,
 };
@@ -106,12 +106,6 @@ impl GeometryCapacity {
 		if let Some((stream, _)) = streams.iter().find(|(_, capacity)| *capacity == 0) {
 			return Err(format!(
 				"Geometry capacity was not set. The most likely cause is that the {stream} capacity is zero; every geometry buffer needs at least one element."
-			));
-		}
-		if self.meshlets as usize > MAX_ADDRESSABLE_MESHLETS {
-			return Err(format!(
-				"Geometry capacity was not set. The most likely cause is that {} meshlets exceed the {MAX_ADDRESSABLE_MESHLETS} the visibility buffer can address.",
-				self.meshlets
 			));
 		}
 		if self.levels as usize > MAX_ADDRESSABLE_LEVELS {

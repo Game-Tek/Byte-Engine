@@ -226,7 +226,7 @@ animation steps once per frame.
 | Pass | Name | Writes | Place it |
 | --- | --- | --- | --- |
 | Simple scene pipeline | `PipelineManager` | `main`, `depth` | As the scene pipeline, for prototyping. |
-| Visibility scene pipeline | `VisibilityPipelineManager` | `main`, `depth`, primitive and instance IDs | Before the deferred tasks thread starts. |
+| Visibility scene pipeline | `VisibilityPipelineManager` | `main`, `depth`, visibility IDs | Before the deferred tasks thread starts. |
 | Particles | `ParticleManager` | `main` | After the scene pipeline, before the deferred tasks thread starts. |
 | Atmosphere sky | `atmosphere sky` | The scene color where depth is 0, in the top `screen_height` of the rows | As the scene background. Black when bypassed or without a directional light. |
 | Sky environment | `atmosphere sky` | The [sky environment](#sky-environment)'s cubes | Comes with the atmosphere sky, and is enabled or bypassed with it. Holds its last maps when bypassed. |
@@ -609,6 +609,7 @@ first sink is the first sink of that scene.
 | Meshlet | 64 vertices and 124 triangles |
 | Meshlets per primitive instance | 4,096 |
 | Instances drawn per frame | Set by the `render.instances.*` parameters, at most 33,554,432; the rest are left out with one warning |
+| Meshlet groups per frame | Set by `render.instances.meshlet-group-capacity`, at most 524,288 |
 | Materials, bindless textures | 1,024 each |
 | Resident IES profiles | 64 distinct profiles; lights that share a profile share its slot |
 | Resident lightmap pages | 31; a lightmap has at most 15, so a lightmap that replaces another loads while the one it replaces still lights the scene |
@@ -1300,7 +1301,7 @@ its cost alone: it can include time other dispatches ran alongside it.
 | `Velocity` | Full size, 16-bit float, written only in a frame where an enabled pass of the sink reads it. Red and green: the pixel's position less the position the same surface point had in the previous frame, in pixels, with x growing right and y growing down, both under the views without [jitter](#jitter). Each mesh moves by its previous and current shown transforms, and each deformed mesh by its vertices in the previous frame and this one; a mesh's first frame uses its current transform and vertices for both, and in the first frame after one that didn't write `Velocity`, every mesh uses its current transform for both. Blue and alpha: the point's linear view depth in the previous frame and in this one. The transparent phase leaves them the opaque surface's. Where depth is 0, the direction's motion under the previous and current camera orientation, and blue and alpha the far plane's distance. The previous frame's copy can be read. |
 | `Reactive` | Full size, 8-bit, written in the frames that write `Velocity`. How little a temporal pass trusts its history at each pixel, from 0 to 1: 0 where only opaque surfaces show, otherwise min(α, 0.9) for the coverage α of the nearest blended surface drawn there. |
 | `Backdrop Color`, `Backdrop Depth` | The opaque scene's light and positive linear view depth, full size, as they stood before the transparent phase, which `scenecolor` and `sceneposition` read. |
-| `Primitive Index`, `Instance Index` | 32-bit IDs per pixel. |
+| `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It is valid only within the frame that drew it. |
 | `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |
 | `Diffuse Radiance` | Full-size diffuse light that opaque surfaces leave for the next frame's SSGI rays. It exists only when `render.ssgi.enabled` is `true`. |

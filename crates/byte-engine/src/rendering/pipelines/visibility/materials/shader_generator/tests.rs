@@ -10,7 +10,7 @@ use resource_management::shader::program::{
 
 use super::super::super::tests::{
 	GTAO_DEPTH_NUMERATOR, GTAO_DEPTH_OFFSET, SSGI_CONTACT_WALL_Z, SSGI_WALL_NORMAL, gtao_fixture_device_depth,
-	ssgi_contact_images, ssgi_floor_depth, ssgi_projection, ssgi_ray_at,
+	identity_work, instance_visibility, ssgi_contact_images, ssgi_floor_depth, ssgi_projection, ssgi_ray_at,
 };
 use super::*;
 use crate::rendering::shaders::shader_vm_test::{column_major, compile, run_at, with_engine_modules};

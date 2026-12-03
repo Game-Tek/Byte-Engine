@@ -23,11 +23,14 @@ pub(super) fn run_screen_query(
 	for (index, value) in previous.into_iter().enumerate() {
 		instances.write(index, Value::U32(value)).expect("previous instance");
 	}
-	let mut texture = instance_texture(4, instance);
+	let mut texture = visibility_texture(4, instance);
+	// The fixture's instances reach 115, so the work items name that many.
+	let mut work = identity_work(&program, 128);
 	let mut descriptors = program.bindings();
 	descriptors.bind_buffer("points", &mut point_buffer);
 	descriptors.bind_buffer("instances", &mut instances);
-	descriptors.bind_image(INSTANCE_INDEX, &mut texture);
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut work);
+	descriptors.bind_image(VISIBILITY, &mut texture);
 	for lane in 0..16 {
 		program
 			.run_lane(

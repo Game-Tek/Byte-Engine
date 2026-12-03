@@ -402,8 +402,8 @@ pub(crate) struct SinkTargets {
 	/// The scene's reverse-Z depth, one copy per frame in flight. Reflection rays read the previous frame's copy to find
 	/// the pixel that saw their hit.
 	pub(crate) depth: ghi::ImageHandle,
-	pub(crate) primitive_index: ghi::BaseImageHandle,
-	pub(crate) instance_index: ghi::BaseImageHandle,
+	/// The visibility IDs, one per pixel, which name each pixel's triangle through the frame's mesh dispatch work items.
+	pub(crate) visibility: ghi::BaseImageHandle,
 	/// The half-resolution indirect diffuse light and its normals, which SSGI, surfel GI, or probe GI writes.
 	pub(crate) indirect_diffuse: IndirectDiffuseTargets,
 	/// The diffuse light that opaque material evaluation writes for next frame's SSGI rays, present when the project
@@ -708,7 +708,7 @@ impl VisibilityRenderPass {
 				base_descriptor_set,
 				visibility,
 				material_evaluation_descriptor_set,
-				targets.instance_index,
+				targets.visibility,
 			)
 		});
 		let linear_sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
@@ -768,7 +768,7 @@ impl VisibilityRenderPass {
 			depth,
 			targets.backdrop,
 		);
-		let screen_query = ScreenQueryPass::new(context, &pipeline_manager, targets.instance_index);
+		let screen_query = ScreenQueryPass::new(context, &pipeline_manager, base_descriptor_set, targets.visibility);
 		// The debug target pool, which the shown views write; see `MATERIAL_DEBUG_VIEWS`.
 		let mut writes = evaluation
 			.image_elements(
@@ -791,8 +791,7 @@ impl VisibilityRenderPass {
 			evaluation.sampled("indirect_diffuse_normals", targets.indirect_diffuse.normals, depth_sampler),
 			evaluation.buffer("half_resolution_view", min_depth_pyramid.view_data),
 			evaluation.sampled("sun_visibility", targets.sun_visibility.visibility, depth_sampler),
-			visibility.image("primitive_index", targets.primitive_index),
-			visibility.image("instance_index", targets.instance_index),
+			visibility.image("visibility", targets.visibility),
 			evaluation.image("reactive_map", targets.velocity.reactive),
 		]);
 		// In deferred mode, lighting, subsurface, and transparents all write `Lit` as a render-target attachment, so
@@ -834,8 +833,7 @@ impl VisibilityRenderPass {
 			visibility: VisibilityPass {
 				descriptor_sets: [base_descriptor_set, occlusion.descriptor_set],
 				pipelines: Pipelines::sides(&pipeline_manager, "visibility"),
-				primitive_index: targets.primitive_index,
-				instance_index: targets.instance_index,
+				visibility: targets.visibility,
 				depth,
 			},
 			occlusion,
@@ -883,8 +881,7 @@ impl VisibilityRenderPass {
 				&pipeline_manager,
 				base_descriptor_set,
 				depth,
-				targets.primitive_index,
-				targets.instance_index,
+				targets.visibility,
 				previous_vertex_positions,
 				targets.velocity,
 				instance_capacity,

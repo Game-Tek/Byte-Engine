@@ -1,30 +1,27 @@
 // Draws the groups of meshlets the task stage kept into the visibility buffer, for masked materials: each triangle's
-// instance, its meshlet and place in it, and the material word and UV the coverage shader's alpha test reads. Other materials draw with
-// `visibility-mesh.besl`, which passes no UV.
+// visibility ID, which names the lane that culled its meshlet and its place in it, and the material word and UV the
+// coverage shader's alpha test reads. Other materials draw with `visibility-mesh.besl`, which passes no UV.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 
 // The task stage's kept meshlets, in groups that each fill one mesh grid. `scene_records` gives the format.
 meshlet_instances: task_payload<u32, 97>;
-// The instance, once per vertex: every vertex of a meshlet shares it, and a grid has half as many vertices as
-// triangles. Integers aren't interpolated, so each triangle reads it whole.
-out_instance_index: vertex_output<u32, 0, 128>;
-// The instance's material word, the same way, so the fragments find their material without reading the instance
-// record. The coverage shader's interface sorts its fields by name, which sets these locations.
-out_material_word: vertex_output<u32, 1, 128>;
-out_primitive_index: output<u32, 2, 252>;
+// The instance's material word, once per vertex, so the fragments find their material without reading the instance
+// record: every vertex of a meshlet shares it, and a grid has half as many vertices as triangles. Integers aren't
+// interpolated, so each triangle reads it whole. The coverage shader's interface sorts its fields by name, which sets
+// these locations.
+out_material_word: vertex_output<u32, 0, 128>;
 // One UV per vertex, interpolated across each triangle for the alpha test.
-out_uv: vertex_output<vec2f16, 3, 128>;
+out_uv: vertex_output<vec2f16, 1, 128>;
+out_visibility: output<u32, 2, 252>;
 
 // Per-entry metadata loaded once by threads 0..entry_count so the vertex and two triangle passes read from TGSM
 // instead of re-reading Mesh, MeshLevel, and Meshlet from device memory three times per thread.
-cached_entry: workgroup<u32, 8>;
-cached_instance: workgroup<u32, 8>;
 cached_mesh_level: workgroup<u32, 8>;
 cached_material: workgroup<u32, 8>;
 cached_vertex_base: workgroup<u32, 8>;
-cached_meshlet_index: workgroup<u32, 8>;
+cached_draw_key: workgroup<u32, 8>;
 cached_primitive_offset: workgroup<u32, 8>;
 cached_triangle_offset: workgroup<u32, 8>;
 cached_meshlet_counts: workgroup<u32, 8>;
@@ -88,12 +85,11 @@ main: fn(scene: Scene) -> void {
 		let meshlet: Meshlet = scene.meshlets[meshlet_index];
 		let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
 		let is_local: bool = draws_local_vertices(mesh.level, meshlet.counts);
-		cached_entry[thread] = entry;
-		cached_instance[thread] = instance_index;
 		cached_mesh_level[thread] = mesh.level;
 		cached_material[thread] = mesh.material;
 		cached_vertex_base[thread] = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
-		cached_meshlet_index[thread] = meshlet_index;
+		// The ID names the lane, so readers find the meshlet through the work item the lane read above.
+		cached_draw_key[thread] = visibility_draw_key(work, lane);
 		cached_primitive_offset[thread] = meshlet.primitive_offset;
 		cached_triangle_offset[thread] = meshlet.triangle_offset;
 		cached_meshlet_counts[thread] = meshlet.counts;
@@ -182,7 +178,7 @@ main: fn(scene: Scene) -> void {
 			u32(cached_outcode[tri0.x]), u32(cached_outcode[tri0.y]), u32(cached_outcode[tri0.z]),
 			mesh_level0, viewport
 		);
-		prim0 = (cached_meshlet_index[first_slot] << 8) | ((thread - first_start) & 255);
+		prim0 = cached_draw_key[first_slot] | (thread - first_start);
 	}
 	let mask0: vec4u = subgroup_ballot(keep0);
 	let count0: u32 = subgroup_ballot_count(mask0);
@@ -213,7 +209,7 @@ main: fn(scene: Scene) -> void {
 			u32(cached_outcode[tri1.x]), u32(cached_outcode[tri1.y]), u32(cached_outcode[tri1.z]),
 			mesh_level1, viewport
 		);
-		prim1 = (cached_meshlet_index[second_slot] << 8) | ((second - second_start) & 255);
+		prim1 = cached_draw_key[second_slot] | (second - second_start);
 	}
 	let mask1: vec4u = subgroup_ballot(keep1);
 	let count1: u32 = subgroup_ballot_count(mask1);
@@ -238,15 +234,14 @@ main: fn(scene: Scene) -> void {
 	if (thread < vertex_count) {
 		set_mesh_vertex_position(thread, clip_position);
 		out_uv[thread] = uv;
-		out_instance_index[thread] = cached_instance[vertex_slot];
 		out_material_word[thread] = cached_material[vertex_slot];
 	}
 	if (keep0) {
 		set_mesh_triangle(out_idx0, tri0);
-		out_primitive_index[out_idx0] = prim0;
+		out_visibility[out_idx0] = prim0;
 	}
 	if (keep1) {
 		set_mesh_triangle(out_idx1, tri1);
-		out_primitive_index[out_idx1] = prim1;
+		out_visibility[out_idx1] = prim1;
 	}
 }

@@ -210,8 +210,8 @@ impl SunVisibilityPass {
 	/// Wires the depth images, the shadow maps, and the targets, and requests the trace and resolve pipelines.
 	///
 	/// `base_descriptor_set` is the sink's base visibility set, whose views the resolve reads the cascades from. The trace
-	/// marches the opaque layer's `depth`, which the resolve also reads. `primitive_index` and `instance_index` are the visibility buffer, from which the resolve takes each receiver's
-	/// triangle. `shadow_maps` holds the sun's cascades and their depth pyramid. Without `contact_shadows`, the trace
+	/// marches the opaque layer's `depth`, which the resolve also reads, and from which it rebuilds each receiver's
+	/// surface. `shadow_maps` holds the sun's cascades and their depth pyramid. Without `contact_shadows`, the trace
 	/// pipeline is not requested.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,

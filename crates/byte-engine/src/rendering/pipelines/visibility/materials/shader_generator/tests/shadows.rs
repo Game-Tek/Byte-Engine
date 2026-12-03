@@ -530,8 +530,10 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	}
 	inputs[7].write(Place::from("material_pixels").at(0), Value::U32(1)).unwrap();
 	inputs[9].write(0, Value::Vec2U16([1, 1])).unwrap();
-	let mut triangles = Texture::new(1, 1).unwrap();
-	let mut instances = Texture::new(1, 1).unwrap();
+	// The pixel shows triangle zero of meshlet zero of instance zero.
+	let mut visibility = Texture::new(1, 1).unwrap();
+	visibility.write_u32([0, 0], instance_visibility(0)).unwrap();
+	let mut work = identity_work(&executable, 1);
 	let mut push_constant = executable.push_constant_buffer();
 	let mut results = executable.buffer("results");
 	// Reversing the winding must not move the ray origin into a visible double-sided surface.
@@ -545,8 +547,8 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 		for (name, input) in names.into_iter().zip(&mut inputs) {
 			descriptors.bind_buffer(name, input);
 		}
-		descriptors.bind_image("primitive_index", &mut triangles);
-		descriptors.bind_image("instance_index", &mut instances);
+		descriptors.bind_buffer("mesh_dispatch_work", &mut work);
+		descriptors.bind_image("visibility", &mut visibility);
 		descriptors.bind_push_constant(&mut push_constant);
 		descriptors.bind_buffer("results", &mut results);
 		run_at(&executable, &mut descriptors, [0, 0]);

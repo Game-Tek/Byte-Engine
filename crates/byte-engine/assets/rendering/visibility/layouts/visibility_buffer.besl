@@ -1,6 +1,7 @@
-// The descriptor set material evaluation reads the visibility buffer and its lists through: which triangle of which
-// instance covers each pixel, and the pixels each evaluation slot shades, or its 8x8 tiles followed by its other
-// pixels. The material dispatch passes write the same buffers through `material_dispatch.besl`.
+// The descriptor set material evaluation reads the visibility buffer and its lists through: the visibility ID of the
+// triangle that covers each pixel, which `scene.besl`'s `visible_work_item` decodes, and the pixels each evaluation
+// slot shades, or its 8x8 tiles followed by its other pixels. The material dispatch passes write the same buffers
+// through `material_dispatch.besl`.
 
 // Each evaluation slot's list: how many of its entries are tiles and how many are pixels, which follow the tiles, and
 // how many threads the tiles leave free to shade the pixels.
@@ -31,7 +32,6 @@ VisibilityBuffer: layer {
 	material_count: descriptor<{ type: MaterialCounts, binding: 0, access: read, memory: device }>;
 	material_offset: descriptor<{ type: MaterialOffsets, binding: 1, access: read, memory: device }>;
 	pixel_mapping: descriptor<{ type: PixelCoordinates, binding: 2, access: read, memory: device }>;
-	primitive_index: descriptor<{ type: StorageImage<r32ui>, binding: 3, access: read }>;
-	instance_index: descriptor<{ type: StorageImage<r32ui>, binding: 4, access: read }>;
-	material_claims: descriptor<{ type: MaterialClaims, binding: 5, access: read_write, memory: device }>;
+	visibility: descriptor<{ type: StorageImage<r32ui>, binding: 3, access: read }>;
+	material_claims: descriptor<{ type: MaterialClaims, binding: 4, access: read_write, memory: device }>;
 }

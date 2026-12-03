@@ -507,11 +507,9 @@ impl PipelineManager for VisibilityPipelineManager {
 				.optimized_clear_value(ghi::ClearValue::Depth(0.0)),
 			1,
 		);
-		let primitive_index = render_pass_builder.create_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Primitive Index"),
-		);
-		let instance_index = render_pass_builder.create_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Instance Index"),
+		// One 32-bit visibility ID per pixel, which names the drawn triangle through the frame's work items.
+		let visibility = render_pass_builder.create_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Visibility"),
 		);
 		render_pass_builder.alias("Depth", "depth");
 		render_pass_builder.alias("Lit", "main");
@@ -561,8 +559,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			SinkTargets {
 				lit,
 				depth,
-				primitive_index: primitive_index.into(),
-				instance_index: instance_index.into(),
+				visibility: visibility.into(),
 				indirect_diffuse,
 				diffuse_radiance,
 				surfels,

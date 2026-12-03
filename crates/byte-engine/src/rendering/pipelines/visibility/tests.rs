@@ -6,7 +6,7 @@ use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs,
 use super::geometry::mesh_dispatch::MeshDispatchWorkItem;
 use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
 use super::layout::shader_data::{MESH_FLAG_DEFORMED, MESH_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
-use super::layout::{MESHLET_LOCAL_VERTICES, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
+use super::layout::{MESHLET_LOCAL_VERTICES, VISIBILITY_KEY_SHIFT, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
 use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
@@ -26,7 +26,10 @@ const MATERIAL_OFFSET: &str = "material_offset_buffer";
 const MATERIAL_OFFSET_SCRATCH: &str = "material_offset_scratch_buffer";
 const MATERIAL_DISPATCH: &str = "material_evaluation_dispatches";
 const PIXEL_MAPPING: &str = "pixel_mapping_buffer";
-const INSTANCE_INDEX: &str = "instance_index";
+const VISIBILITY: &str = "visibility";
+/// The visibility ID's flag of a workgroup whose lanes each have a work item of their own, which `scene_records.besl`
+/// spells `VISIBILITY_SHARED`.
+const VISIBILITY_SHARED: u32 = 1 << (VISIBILITY_KEY_SHIFT - 1);
 const LIT: &str = "lit_map";
 const DIFFUSE_RADIANCE_HISTORY: &str = "diffuse_radiance_map";
 const SUBSURFACE_ALBEDO: &str = "subsurface_albedo";
@@ -150,20 +153,47 @@ fn read_vec2u16(buffer: &besl::vm::Buffer, index: usize) -> [u16; 2] {
 	buffer.read_as::<[u16; 2]>(index).expect("VM vec2u16 array element")
 }
 
-/// Verifies the visibility fragment preserves the mesh-stage identifiers consumed by later compute passes.
+/// Returns the visibility ID a mesh stage writes for triangle `triangle` of the meshlet `lane` of the workgroup at work
+/// item `key` (counted after the header) culled, as `visibility_draw_key` in `scene_records.besl` packs it.
+pub(super) fn visibility_id(key: u32, shared: bool, lane: u32, triangle: u32) -> u32 {
+	let shared = if shared { VISIBILITY_SHARED } else { 0 };
+	(key << VISIBILITY_KEY_SHIFT) | shared | (lane << 7) | triangle
+}
+
+/// Returns the visibility ID of triangle zero of meshlet zero of `instance` under [`identity_work`]'s items, or
+/// `u32::MAX`, the empty ID, for `u32::MAX`. Fixtures that place instances per pixel write these.
+pub(super) fn instance_visibility(instance: u32) -> u32 {
+	if instance == u32::MAX {
+		return u32::MAX;
+	}
+	visibility_id(instance, true, 0, 0)
+}
+
+/// Creates the `mesh_dispatch_work` buffer of `program` whose item `n` after the header names meshlet zero of instance
+/// `n`, for the first `instances` instances, so [`instance_visibility`] IDs decode to their instance.
+pub(super) fn identity_work(program: &ExecutableProgram, instances: usize) -> Buffer {
+	let mut work = program.array_buffer(MESH_DISPATCH_WORK, WORK_HEADER + instances);
+	for instance in 0..instances {
+		work.write(
+			WORK_HEADER + instance,
+			Value::U32(MeshDispatchWorkItem::new(instance as u32, 0).packed),
+		)
+		.expect("VM work item");
+	}
+	work
+}
+
+/// Verifies the visibility fragment preserves the mesh stage's visibility ID, which later compute passes decode.
 #[test]
-fn visibility_fragment_main_forwards_primitive_and_instance_identifiers() {
+fn visibility_fragment_main_forwards_the_visibility_id() {
 	let program = asset!("visibility-fragment.besl");
-	let instance_input = Value::U32(37);
-	let primitive_input = Value::U32(0x0102_03ab);
+	let id = visibility_id(0x7_1234, true, 17, 101);
 
 	let mut descriptors = program.bindings();
-	descriptors.set_input(0, instance_input);
-	descriptors.set_input(1, primitive_input);
+	descriptors.set_input(0, Value::U32(id));
 	program.run_main(&mut descriptors).expect("visibility fragment execution");
 
-	assert_eq!(descriptors.output(0).expect("primitive output"), Value::U32(0x0102_03ab));
-	assert_eq!(descriptors.output(1).expect("instance output"), Value::U32(37));
+	assert_eq!(descriptors.output(0).expect("visibility output"), Value::U32(id));
 }
 
 /// Verifies every visibility pass compiles with the platform shader compiler, past BESL linking.

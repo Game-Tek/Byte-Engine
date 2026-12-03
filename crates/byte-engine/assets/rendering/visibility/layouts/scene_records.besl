@@ -329,6 +329,58 @@ lane_meshlet: fn (work: u32, item: u32, lane: u32) -> u32 {
 	return (item & 127) * 32 + lane;
 }
 
+// Returns the instance a work item names: the bits above the item's low 7, which name its chunk or meshlet.
+work_item_instance: fn (item: u32) -> u32 {
+	return item >> 7;
+}
+
+// The camera's visibility ID: one 32-bit word per pixel that names the lane which culled the drawn meshlet and the
+// triangle's place in it. Bits 13-31 hold the key, the workgroup's first work item counted from the first after
+// `WORK_HEADER`. Bit 12 is `VISIBILITY_SHARED` when each lane has a work item of its own, bits 7-11 hold the lane,
+// and bits 0-6 the triangle. `visibility_work` and `visibility_lane` give back the payload's work word and lane, so an
+// ID decodes with `lane_work_index` and `lane_meshlet` like the mesh stage that drew it, while the frame's work items
+// last.
+// A pixel nothing was drawn at. Its triangle field is 127, which no meshlet reaches.
+VISIBILITY_EMPTY: const u32 = 4294967295;
+VISIBILITY_SHARED: const u32 = 4096;
+VISIBILITY_KEY_SHIFT: const u32 = 13;
+VISIBILITY_LANE_SHIFT: const u32 = 7;
+
+// Returns the visibility ID of triangle zero of `lane`'s meshlet, from the payload's work word. A mesh stage adds the
+// triangle's index in its meshlet.
+visibility_draw_key: fn (work: u32, lane: u32) -> u32 {
+	let id: u32 = (lane_work_index(work, 0) - WORK_HEADER) << VISIBILITY_KEY_SHIFT;
+	if ((work & MESHLET_WORK_SHARED) != 0) {
+		id = id | VISIBILITY_SHARED;
+	}
+	return id | (lane << VISIBILITY_LANE_SHIFT);
+}
+
+// Returns the payload work word of the workgroup that drew a visibility ID, undoing `visibility_draw_key`.
+visibility_work: fn (id: u32) -> u32 {
+	let work: u32 = WORK_HEADER + (id >> VISIBILITY_KEY_SHIFT);
+	if ((id & VISIBILITY_SHARED) != 0) {
+		work = work | MESHLET_WORK_SHARED;
+	}
+	return work;
+}
+
+// Returns the lane that culled a visibility ID's meshlet.
+visibility_lane: fn (id: u32) -> u32 {
+	return (id >> VISIBILITY_LANE_SHIFT) & 31;
+}
+
+// Returns the index of a visibility ID's triangle within its meshlet.
+visibility_triangle: fn (id: u32) -> u32 {
+	return id & 127;
+}
+
+// Returns a visibility ID's meshlet, counted from its level's first, from the ID's work item. The camera draws the
+// level the instance record names, so the caller adds that level's `first_meshlet`.
+visible_meshlet: fn (id: u32, item: u32) -> u32 {
+	return lane_meshlet(visibility_work(id), item, visibility_lane(id));
+}
+
 // Returns whether a masked surface covers a fragment whose `opacity` changes by `opacity_width` across one pixel, for
 // the material's `cutoff` and a `threshold` from 0 to 1: 0.5 for the fixed cutoff, or blue noise in a jittered frame.
 // The anti-aliased alpha test (Golus, "Anti-aliased Alpha Test", 2017) ramps `sharp` from 0 to 1 over that one pixel's

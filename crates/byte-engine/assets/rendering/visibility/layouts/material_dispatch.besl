@@ -38,6 +38,6 @@ MaterialDispatch: layer {
 	material_offset_scratch_buffer: descriptor<{ type: MaterialOffsetScratch, binding: 2, access: read_write, memory: device }>;
 	material_evaluation_dispatches: descriptor<{ type: MaterialEvaluationDispatches, binding: 3, access: read_write, memory: device }>;
 	pixel_mapping_buffer: descriptor<{ type: PixelMapping, binding: 4, access: write, memory: device }>;
-	// The instance under each pixel, from the visibility buffer.
-	instance_index: descriptor<{ type: StorageImage<r32ui>, binding: 5, access: read }>;
+	// The visibility ID of the triangle under each pixel, which `scene.besl`'s `visible_work_item` decodes.
+	visibility: descriptor<{ type: StorageImage<r32ui>, binding: 5, access: read }>;
 }

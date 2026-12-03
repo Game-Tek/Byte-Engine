@@ -8,9 +8,9 @@ use utils::Extent;
 use super::super::layout::ShaderMeshletData;
 use super::super::render_pass::{VelocityShaderParameters, velocity_shader_parameters};
 use super::{
-	FIXTURE_TABLE_LENGTH, IDENTITY_AFFINE_MATRIX, MESH_DATA, MESH_LEVELS, MESHLETS, PRIMITIVE_INDICES, TILE_WORKGROUP_SIZE,
-	TILE_WORKGROUP_WIDTH, VERTEX_INDICES, VERTEX_POSITIONS, asset_program, instance_texture, run_workgroup_containing,
-	write_meshlet,
+	FIXTURE_TABLE_LENGTH, IDENTITY_AFFINE_MATRIX, MESH_DATA, MESH_DISPATCH_WORK, MESH_LEVELS, MESHLETS, PRIMITIVE_INDICES,
+	TILE_WORKGROUP_SIZE, TILE_WORKGROUP_WIDTH, VERTEX_INDICES, VERTEX_POSITIONS, VISIBILITY, asset_program, identity_work,
+	visibility_texture, run_workgroup_containing, write_meshlet,
 };
 use crate::rendering::shaders::shader_vm_test::{asset_source, compile, empty_image, rgba};
 use crate::rendering::{Sink, View};
@@ -128,8 +128,9 @@ fn run_velocity_after(
 		EXTENT,
 		&vec![[device_depth, 0.0, 0.0, 1.0]; (EXTENT * EXTENT) as usize],
 	);
-	let mut triangle_indices = Texture::new(EXTENT, EXTENT).expect("triangle index fixture");
-	let mut instance_indices = instance_texture(EXTENT, |_| 0);
+	// Every pixel shows triangle zero of meshlet zero of instance zero.
+	let mut visibility = visibility_texture(EXTENT, |_| 0);
+	let mut work = identity_work(&program, 1);
 	let mut output = empty_image(EXTENT, EXTENT);
 	let mut reactive = empty_image(EXTENT, EXTENT);
 
@@ -144,8 +145,8 @@ fn run_velocity_after(
 	descriptors.bind_buffer("previous_models", &mut previous_models);
 	descriptors.bind_buffer("previous_vertex_positions", &mut previous_positions);
 	descriptors.bind_texture("depth", &mut depth);
-	descriptors.bind_image("primitive_index", &mut triangle_indices);
-	descriptors.bind_image("instance_index", &mut instance_indices);
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut work);
+	descriptors.bind_image(VISIBILITY, &mut visibility);
 	descriptors.bind_image("velocity_output", &mut output);
 	descriptors.bind_image("reactive_output", &mut reactive);
 	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);

@@ -112,17 +112,20 @@ gbuffer_position_derivative: fn (
 ///
 /// For opaque surface shaders, hardware Early-Z (`depth_compare = not_equal` against `0.0`) already rejects all sky
 /// pixels before the fragment runs, so no `discard` is emitted. Transparent shaders have no depth test against the
-/// background and discard pixels without an instance.
+/// background and discard pixels without a drawn triangle.
 pub(crate) const MATERIAL_EVALUATION_FRAGMENT_SOURCE: &str = r#"
 material_evaluation_fragment: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
-	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
-	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, pixel_coordinates);
+	let image_extent: vec2u = image_size(visibility_buffer.visibility);
+	let visibility_id: u32 = image_load_u32(visibility_buffer.visibility, pixel_coordinates);
 	if (transparent) {
-		if (instance_index == 4294967295) {
+		if (visibility_id == VISIBILITY_EMPTY) {
 			discard;
 		}
 	}
+	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
+	let work_item: u32 = visible_work_item(scene, visibility_id);
+	let instance_index: u32 = work_item_instance(work_item);
 	let mesh: Mesh = scene.meshes[instance_index];
 	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
 }
@@ -177,7 +180,7 @@ material_evaluation_gbuffer: fn () -> void {
 pub(crate) const MATERIAL_LIGHTING_PREFIX_SOURCE: &str = r#"
 material_lighting_prefix: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
-	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
+	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
 
@@ -243,7 +246,7 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 pub(crate) const MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE: &str = r#"
 material_lighting_local_prefix: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
-	let image_extent: vec2u = image_size(visibility_buffer.primitive_index);
+	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
 
 	let surface_albedo: vec4f = load(gbuffer.surface_albedo);

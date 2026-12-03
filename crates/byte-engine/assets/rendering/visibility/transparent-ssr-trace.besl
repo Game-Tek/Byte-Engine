@@ -274,10 +274,10 @@ main: fn (
 	if (half_pixel.x >= half_extent.x || half_pixel.y >= half_extent.y) {
 		return;
 	}
-	let full_extent: vec2u = image_size(visibility_buffer.instance_index);
+	let full_extent: vec2u = image_size(visibility_buffer.visibility);
 	let full_pixel: vec2u = vec2u(min(half_pixel.x * 2, full_extent.x - 1), min(half_pixel.y * 2, full_extent.y - 1));
-	let instance_index: u32 = image_load_u32(visibility_buffer.instance_index, full_pixel);
-	if (instance_index == 4294967295) {
+	let visibility_id: u32 = image_load_u32(visibility_buffer.visibility, full_pixel);
+	if (visibility_id == VISIBILITY_EMPTY) {
 		write(transparent_reflections.reflection_output, half_pixel, vec4f(0.0, 0.0, 0.0, 0.0));
 		return;
 	}

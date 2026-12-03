@@ -15,7 +15,7 @@ use utils::{AvailabilityHandle, StableVec, StableVecHandle};
 use super::geometry::displacement::DisplacementDispatch;
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
-	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, SHADOW_CASCADE_COUNT,
+	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, MAX_MESHLET_GROUPS, SHADOW_CASCADE_COUNT,
 	VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
@@ -179,7 +179,7 @@ pub struct InstanceCapacity {
 	pub instances: u32,
 	/// Work items for the task workgroups that cull meshlets, 32 to a workgroup. An instance takes one item per 32
 	/// meshlets of the detail level it draws, or one per meshlet when the level has 8 or fewer, so a scene of small
-	/// meshes needs up to 8 for each instance.
+	/// meshes needs up to 8 for each instance. At most [`MAX_MESHLET_GROUPS`], which the visibility IDs can address.
 	pub meshlet_groups: u32,
 }
 
@@ -200,6 +200,12 @@ impl InstanceCapacity {
 			return Err(
 				"Instance capacity was not set. The most likely cause is that the instance or meshlet group capacity is zero; each table needs at least one element.".to_owned(),
 			);
+		}
+		if self.meshlet_groups > MAX_MESHLET_GROUPS {
+			return Err(format!(
+				"Instance capacity was not set. The most likely cause is that {} meshlet groups exceed the {MAX_MESHLET_GROUPS} the visibility IDs can address.",
+				self.meshlet_groups
+			));
 		}
 		if self.instances as usize > MAX_ADDRESSABLE_INSTANCES {
 			return Err(format!(
@@ -474,6 +480,19 @@ mod tests {
 
 	use super::*;
 	use crate::rendering::lighting::lights::{DirectionalLight, LightColor, PhotometricIntensity, PointLight};
+
+	/// Verifies the meshlet group capacity stops at the work items a visibility ID's key can name.
+	#[test]
+	fn meshlet_groups_stop_at_what_visibility_ids_address() {
+		let capacity = |meshlet_groups| InstanceCapacity {
+			meshlet_groups,
+			..InstanceCapacity::default()
+		};
+
+		assert!(capacity(MAX_MESHLET_GROUPS).validate().is_ok());
+		assert!(capacity(MAX_MESHLET_GROUPS + 1).validate().is_err());
+		assert!(InstanceCapacity::default().validate().is_ok());
+	}
 
 	#[test]
 	fn ies_light_data_rotates_the_c0_tangent_with_the_retained_transform() {

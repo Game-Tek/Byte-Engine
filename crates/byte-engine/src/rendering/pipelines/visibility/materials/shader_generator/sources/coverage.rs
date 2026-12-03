@@ -19,21 +19,19 @@ coverage_sample: fn (scene: Scene, texture_index: u32, uv: vec2f) -> vec4f {
 }
 "#;
 
-/// The masked visibility pass's fragment, which writes the primitive and instance it keeps.
+/// The masked visibility pass's fragment, which writes the visibility ID of the triangle it keeps.
 pub(crate) const COVERAGE_VISIBILITY_SOURCE: &str = r#"
 coverage_visibility: fn (
 	input: StageInput,
-	// The mesh stage writes the instance, its material word, and the UV once per vertex, and the primitive once per
+	// The mesh stage writes the instance's material word and the UV once per vertex, and the visibility ID once per
 	// primitive.
 	pipeline_input: interface {
-		instance_index: u32,
 		material_word: u32,
-		primitive_index: primitive<u32>,
 		uv: vec2f16,
+		visibility: primitive<u32>,
 	},
 ) -> output {
-	primitive_index: u32,
-	instance_index: u32,
+	visibility: u32,
 } {
 	let material_word: u32 = pipeline_input.material_word;
 	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
@@ -53,8 +51,7 @@ coverage_visibility: fn (
 		discard;
 	}
 	return {
-		primitive_index: pipeline_input.primitive_index,
-		instance_index: pipeline_input.instance_index,
+		visibility: pipeline_input.visibility,
 	};
 }
 "#;

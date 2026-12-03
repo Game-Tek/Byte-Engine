@@ -578,7 +578,7 @@ impl VisibilityShaderGenerator {
 /// The `CoveragePass` enum names the masked raster passes a coverage shader is the fragment of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoveragePass {
-	/// The masked visibility pass, whose fragment writes the primitive and instance it keeps.
+	/// The masked visibility pass, whose fragment writes the visibility ID of the triangle it keeps.
 	Visibility,
 	/// The masked shadow passes, whose fragment writes only depth.
 	Depth,

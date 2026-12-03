@@ -1,17 +1,13 @@
 main: fn (
 	input: StageInput,
-	// The mesh stage writes the instance once per vertex, the same for every vertex of a triangle, and the primitive
-	// once per primitive.
+	// The mesh stage writes the visibility ID once per primitive; see `VISIBILITY_EMPTY`.
 	pipeline_input: interface {
-		instance_index: u32,
-		primitive_index: primitive<u32>,
+		visibility: primitive<u32>,
 	},
 ) -> output {
-	primitive_index: u32,
-	instance_index: u32,
+	visibility: u32,
 } {
 	return {
-		primitive_index: pipeline_input.primitive_index,
-		instance_index: pipeline_input.instance_index,
+		visibility: pipeline_input.visibility,
 	};
 }

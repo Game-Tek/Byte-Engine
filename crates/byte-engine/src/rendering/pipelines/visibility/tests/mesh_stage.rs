@@ -44,50 +44,60 @@ pub(super) enum MeshAttributes {
 	/// The instance's material word at location 0 and the UV at location 1, which the masked shadow passes' alpha test
 	/// reads.
 	MaterialAndUv,
-	/// The instance and the primitive at locations 0 and 1, which the visibility pass writes.
-	InstanceAndPrimitive,
-	/// The instance, its material word, the primitive, and the UV at locations 0 to 3, which the masked visibility pass
-	/// writes and tests.
-	InstanceMaterialPrimitiveAndUv,
+	/// The visibility ID at location 0, which the visibility pass writes.
+	Visibility,
+	/// The instance's material word, the UV, and the visibility ID at locations 0 to 2, which the masked visibility pass
+	/// tests and writes.
+	MaterialUvAndVisibility,
 }
 
 impl MeshAttributes {
 	/// Returns whether the stage reads UVs to pass on.
 	pub(super) fn has_uv(self) -> bool {
-		matches!(self, Self::MaterialAndUv | Self::InstanceMaterialPrimitiveAndUv)
+		matches!(self, Self::MaterialAndUv | Self::MaterialUvAndVisibility)
 	}
 
 	/// Returns how many attribute locations the stage writes.
 	pub(super) fn locations(self) -> u8 {
 		match self {
 			Self::None => 0,
-			Self::MaterialAndUv | Self::InstanceAndPrimitive => 2,
-			Self::InstanceMaterialPrimitiveAndUv => 4,
+			Self::Visibility => 1,
+			Self::MaterialAndUv => 2,
+			Self::MaterialUvAndVisibility => 3,
 		}
-	}
-
-	/// Returns the location of the instance, if the stage passes it.
-	pub(super) fn instance_location(self) -> Option<usize> {
-		matches!(self, Self::InstanceAndPrimitive | Self::InstanceMaterialPrimitiveAndUv).then_some(0)
 	}
 
 	/// Returns the location of the instance's material word, if the stage passes it.
 	pub(super) fn material_location(self) -> Option<usize> {
-		match self {
-			Self::MaterialAndUv => Some(0),
-			Self::InstanceMaterialPrimitiveAndUv => Some(1),
-			Self::None | Self::InstanceAndPrimitive => None,
-		}
+		matches!(self, Self::MaterialAndUv | Self::MaterialUvAndVisibility).then_some(0)
 	}
 
-	/// Returns the location of each triangle's meshlet and place in it, if the stage marks them.
-	pub(super) fn primitive_location(self) -> Option<usize> {
+	/// Returns the location of each triangle's visibility ID, if the stage marks it.
+	pub(super) fn visibility_location(self) -> Option<usize> {
 		match self {
-			Self::InstanceAndPrimitive => Some(1),
-			Self::InstanceMaterialPrimitiveAndUv => Some(2),
+			Self::Visibility => Some(0),
+			Self::MaterialUvAndVisibility => Some(2),
 			Self::None | Self::MaterialAndUv => None,
 		}
 	}
+}
+
+/// The work item the mesh-stage fixtures' workgroup starts at, counted after the work header, which their visibility
+/// IDs carry as their key.
+const FIXTURE_WORK_KEY: u32 = 5;
+/// The payload work word of the mesh-stage fixtures' workgroup: a chunk workgroup at `FIXTURE_WORK_KEY`.
+const FIXTURE_WORK: u32 = WORK_HEADER as u32 + FIXTURE_WORK_KEY;
+
+/// Returns the mesh-stage fixtures' work buffer: one item, at `FIXTURE_WORK`, naming the fixture instance's first
+/// chunk of meshlets.
+fn fixture_work(program: &ExecutableProgram) -> Buffer {
+	let mut work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
+	work.write(
+		FIXTURE_WORK as usize,
+		Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
+	)
+	.expect("mesh dispatch work");
+	work
 }
 
 /// The material word of the fixture instance in mesh-stage tests, which the masked stages pass on unchanged.
@@ -217,18 +227,11 @@ pub(super) fn assert_triangle_mesh_program(
 			.expect("mesh float push constant");
 	}
 	let payload = [group_entry(0, view.view_offset, view.level_steps, true)];
-	// The workgroup's one work item names the fixture instance's first chunk of meshlets.
-	let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
-	mesh_dispatch_work
-		.write(
-			0,
-			Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
-		)
-		.expect("mesh dispatch work");
+	let mut mesh_dispatch_work = fixture_work(&program);
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, 0));
+	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
 	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_DATA, &mut meshes);
@@ -283,22 +286,17 @@ pub(super) fn assert_triangle_mesh_program(
 	if let Some(expected) = expected_render_target_array_index {
 		assert_eq!(mesh_outputs.render_target_array_index(0), Some(expected));
 	}
-	if let Some(location) = attributes.instance_location() {
-		assert_eq!(
-			out_attributes[location].clone().expect("mesh output"),
-			Value::U32(FIXTURE_INSTANCE_INDEX as u32)
-		);
-	}
 	if let Some(location) = attributes.material_location() {
 		assert_eq!(
 			out_attributes[location].clone().expect("mesh output"),
 			Value::U32(FIXTURE_MATERIAL_WORD)
 		);
 	}
-	if let Some(location) = attributes.primitive_location() {
+	// The workgroup's one chunk item names the fixture meshlet on lane zero, as its first triangle.
+	if let Some(location) = attributes.visibility_location() {
 		assert_eq!(
 			out_attributes[location].clone().expect("mesh output"),
-			Value::U32((FIXTURE_MESHLET_INDEX as u32) << 8)
+			Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 0))
 		);
 	}
 }
@@ -320,8 +318,8 @@ pub(super) fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
 		_ => asset!("masked-shadow-mesh.besl"),
 	};
 	let attributes = [
-		MeshAttributes::InstanceAndPrimitive,
-		MeshAttributes::InstanceMaterialPrimitiveAndUv,
+		MeshAttributes::Visibility,
+		MeshAttributes::MaterialUvAndVisibility,
 		MeshAttributes::None,
 		MeshAttributes::MaterialAndUv,
 	];
@@ -404,13 +402,7 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + meshlet, record);
 	}
-	let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
-	mesh_dispatch_work
-		.write(
-			0,
-			Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
-		)
-		.expect("mesh dispatch work");
+	let mut mesh_dispatch_work = fixture_work(&program);
 	let mut push_constant = program.push_constant_buffer();
 	for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 		push_constant.write(member, Value::U32(0)).expect("mesh push constant");
@@ -426,7 +418,7 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, 0));
+	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
 	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_DATA, &mut meshes);
@@ -447,7 +439,7 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 	program
 		.run_workgroup(&mut descriptors, &config(), &lanes)
 		.expect("production mesh shader execution");
-	let out_attributes = (0..MeshAttributes::InstanceMaterialPrimitiveAndUv.locations())
+	let out_attributes = (0..MeshAttributes::MaterialUvAndVisibility.locations())
 		.map(|location| {
 			(0..total)
 				.map(|element| descriptors.output_element(location, element))
@@ -480,11 +472,10 @@ pub(super) fn visibility_mesh_main_draws_every_triangle_of_its_group() {
 		[[0, 1, 2], [3, 4, 5]]
 	);
 	for triangle in 0..2 {
-		assert_eq!(attributes[0][triangle], Some(Value::U32(FIXTURE_INSTANCE_INDEX as u32)));
-		// Each triangle is the first of its own meshlet.
+		// Each triangle is the first of its own meshlet, which lane `triangle` of the chunk culled.
 		assert_eq!(
 			attributes[2][triangle],
-			Some(Value::U32((FIXTURE_MESHLET_INDEX as u32 + triangle as u32) << 8))
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, triangle as u32, 0)))
 		);
 	}
 
@@ -501,9 +492,7 @@ pub(super) fn visibility_mesh_main_draws_every_triangle_of_its_group() {
 		assert_eq!(mesh_outputs.triangle(triangle).expect("mesh triangle output"), [3, 4, 5]);
 		assert_eq!(
 			attributes[2][triangle],
-			Some(Value::U32(
-				((FIXTURE_MESHLET_INDEX as u32 + 1) << 8) | (triangle - FULL) as u32
-			))
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 1, (triangle - FULL) as u32)))
 		);
 	}
 }
@@ -553,13 +542,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			2.0,
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, record);
-		let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
-		mesh_dispatch_work
-			.write(
-				0,
-				Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
-			)
-			.expect("mesh dispatch work");
+		let mut mesh_dispatch_work = fixture_work(&program);
 		let mut push_constant = program.push_constant_buffer();
 		for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 			push_constant.write(member, Value::U32(0)).expect("mesh push constant");
@@ -579,7 +562,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 		let payload = [group_entry(0, 0, 0, true)];
 		let mut mesh_outputs = MeshOutputs::new();
 		let mut descriptors = program.bindings();
-		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, 0));
+		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
 		descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
 		descriptors.bind_buffer(VIEWS, &mut views);
 		descriptors.bind_buffer(MESH_DATA, &mut meshes);
@@ -601,7 +584,8 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			.run_workgroup(&mut descriptors, &config(), &lanes)
 			.expect("visibility mesh shader execution");
 		let all_prim_ids: Vec<_> = (0..triangles.len())
-			.map(|index| descriptors.output_element(1, index))
+			// The visibility ID is the stage's only output, at location 0.
+			.map(|index| descriptors.output_element(0, index))
 			.collect();
 		drop(descriptors);
 		let prim_ids = all_prim_ids[..mesh_outputs.primitive_count() as usize].to_vec();
@@ -647,8 +631,8 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 	assert_eq!(
 		prims,
 		vec![
-			Some(Value::U32((FIXTURE_MESHLET_INDEX as u32) << 8)),
-			Some(Value::U32(((FIXTURE_MESHLET_INDEX as u32) << 8) | 5)),
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 0))),
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 5))),
 		]
 	);
 
@@ -658,9 +642,9 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 	assert_eq!(
 		prims_ds,
 		vec![
-			Some(Value::U32((FIXTURE_MESHLET_INDEX as u32) << 8)),
-			Some(Value::U32(((FIXTURE_MESHLET_INDEX as u32) << 8) | 1)),
-			Some(Value::U32(((FIXTURE_MESHLET_INDEX as u32) << 8) | 5)),
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 0))),
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 1))),
+			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 5))),
 		]
 	);
 
@@ -752,3 +736,95 @@ pub(super) fn mesh_work_draws_what_fits_the_work_buffer() {
 
 /// The side of the square image the subsurface fixtures shade.
 pub(super) const SUBSURFACE_FIXTURE_SIDE: u32 = 16;
+
+/// Verifies `scene.besl`'s decode finds the instance, the meshlet, and the triangle a visibility ID names through the
+/// work items, for a chunk's lane, a lane of a shared workgroup, and the largest key an ID holds. Each instance's level
+/// carries flags above its index, which the decode masks off.
+#[test]
+pub(super) fn visibility_ids_decode_to_the_meshlet_every_kind_of_workgroup_drew() {
+	const DECODE_SOURCE: &str = r#"
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+
+DecodeInputs: struct {
+	ids: u32[3],
+}
+
+DecodeResults: struct {
+	values: u32[9],
+}
+
+Decode: layer {
+	inputs: descriptor<{ type: DecodeInputs, binding: 0, access: read, memory: device }>;
+	results: descriptor<{ type: DecodeResults, binding: 1, access: read_write, memory: device }>;
+}
+
+main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
+	let index: u32 = input.thread_idx;
+	let id: u32 = decode.inputs.ids[index];
+	let item: u32 = visible_work_item(scene, id);
+	let instance: u32 = work_item_instance(item);
+	let level: MeshLevel = scene.mesh_levels[scene.meshes[instance].level & MESH_LEVEL_MASK];
+	decode.results.values[index * 3] = instance;
+	decode.results.values[index * 3 + 1] = level.first_meshlet + visible_meshlet(id, item);
+	decode.results.values[index * 3 + 2] = visibility_triangle(id);
+}
+"#;
+	let program = compile(&asset_program(&besl::Builtins::new(), DECODE_SOURCE));
+	let largest_key = super::super::layout::MAX_MESHLET_GROUPS - 1;
+	// (key, shared, lane, triangle, the work item's index after the header, its instance and chunk or meshlet, the
+	// instance's level and that level's first meshlet, and the meshlet the ID names, counted from the first of all)
+	let cases = [
+		(3, false, 17, 5, 3, (9, 2), (1, 1000), 1000 + 2 * 32 + 17),
+		(40, true, 6, 0, 46, (4, 7), (2, 200), 200 + 7),
+		(largest_key, false, 31, 123, largest_key, (2, 127), (0, 0), 127 * 32 + 31),
+	];
+	let mut work = program.array_buffer(MESH_DISPATCH_WORK, WORK_HEADER + largest_key as usize + 1);
+	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
+	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
+	let mut inputs = program.buffer("inputs");
+	for (index, (key, shared, lane, triangle, item, (instance, chunk), (level, first_meshlet), _)) in
+		cases.into_iter().enumerate()
+	{
+		work.write(
+			WORK_HEADER + item as usize,
+			Value::U32(MeshDispatchWorkItem::new(instance, chunk).packed),
+		)
+		.expect("VM work item");
+		meshes
+			.write(
+				Place::from(instance as usize).member("level"),
+				Value::U32(level | MESH_FLAG_DOUBLE_SIDED),
+			)
+			.expect("VM mesh level");
+		mesh_levels
+			.write(Place::from(level as usize).member("first_meshlet"), Value::U32(first_meshlet))
+			.expect("VM level first meshlet");
+		inputs
+			.write(Place::from("ids").at(index), Value::U32(visibility_id(key, shared, lane, triangle)))
+			.expect("VM visibility ID");
+	}
+	let mut results = program.buffer("results");
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut work);
+	descriptors.bind_buffer(MESH_DATA, &mut meshes);
+	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer("inputs", &mut inputs);
+	descriptors.bind_buffer("results", &mut results);
+	let lanes: Vec<Lane> = (0..cases.len() as u32)
+		.map(|thread_idx| Lane {
+			thread_idx,
+			..Lane::default()
+		})
+		.collect();
+	run_workgroup(&program, descriptors, &lanes);
+
+	for (index, (_, _, _, triangle, _, (instance, _), _, meshlet)) in cases.into_iter().enumerate() {
+		let decoded = [0, 1, 2].map(|field| {
+			results
+				.read_as::<u32>(Place::from("values").at(index * 3 + field))
+				.expect("VM decoded field")
+		});
+		assert_eq!(decoded, [instance, meshlet, triangle], "case {index}");
+	}
+}

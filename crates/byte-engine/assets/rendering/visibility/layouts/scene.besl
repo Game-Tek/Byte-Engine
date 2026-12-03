@@ -91,3 +91,9 @@ Scene: layer {
 	// reads its cutoff noise here.
 	blue_noise: descriptor<{ type: Texture2D, binding: 19, access: read, sampler: clamped_texel }>;
 }
+
+// Returns the work item that names the meshlet a visibility ID's lane culled. `id` must not be `VISIBILITY_EMPTY`;
+// `work_item_instance` gives the item's instance and `visible_meshlet` its meshlet.
+visible_work_item: fn (scene: Scene, id: u32) -> u32 {
+	return scene.mesh_dispatch_work[lane_work_index(visibility_work(id), visibility_lane(id))];
+}

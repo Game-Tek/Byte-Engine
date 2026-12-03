@@ -73,15 +73,16 @@ pub(super) fn morton_tile(number: u32) -> [u32; 2] {
 pub(super) fn run_material_count(
 	program: &ExecutableProgram,
 	tables: &mut PrepassTables,
-	instance_indices: &mut Texture,
+	visibility_ids: &mut Texture,
 	material_counts: &mut besl::vm::Buffer,
 	group: u32,
 ) {
 	let mut descriptors = program.bindings();
 	descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
 	descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
+	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut tables.work);
 	descriptors.bind_buffer(MATERIAL_COUNT, material_counts);
-	descriptors.bind_image(INSTANCE_INDEX, instance_indices);
+	descriptors.bind_image(VISIBILITY, visibility_ids);
 	run_workgroup_containing::<QUAD_SIZE>(program, descriptors, QUAD_WIDTH, [group * QUAD_WIDTH, 0]);
 }
 
@@ -89,10 +90,10 @@ pub(super) fn run_material_count(
 pub(super) fn count_pixels(
 	program: &ExecutableProgram,
 	tables: &mut PrepassTables,
-	instance_indices: &mut Texture,
+	visibility_ids: &mut Texture,
 ) -> besl::vm::Buffer {
 	let mut material_counts = program.buffer(MATERIAL_COUNT);
-	run_material_count(program, tables, instance_indices, &mut material_counts, 0);
+	run_material_count(program, tables, visibility_ids, &mut material_counts, 0);
 	material_counts
 }
 
@@ -129,7 +130,7 @@ impl MappingRun {
 		program: &ExecutableProgram,
 		tables: &mut PrepassTables,
 		material_offset_scratch: &mut besl::vm::Buffer,
-		instance_indices: &mut Texture,
+		visibility_ids: &mut Texture,
 		phase: u32,
 		group: u32,
 	) {
@@ -139,9 +140,10 @@ impl MappingRun {
 		let mut descriptors = program.bindings();
 		descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
 		descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
+		descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut tables.work);
 		descriptors.bind_buffer(MATERIAL_OFFSET_SCRATCH, material_offset_scratch);
 		descriptors.bind_buffer(PIXEL_MAPPING, &mut self.pixel_mapping);
-		descriptors.bind_image(INSTANCE_INDEX, instance_indices);
+		descriptors.bind_image(VISIBILITY, visibility_ids);
 		descriptors.bind_image(LIT, lit);
 		descriptors.bind_image(DIFFUSE_RADIANCE_HISTORY, diffuse_radiance);
 		descriptors.bind_image(SUBSURFACE_ALBEDO, subsurface_albedo);
@@ -156,12 +158,12 @@ pub(super) fn run_pixel_mapping(
 	program: &ExecutableProgram,
 	tables: &mut PrepassTables,
 	material_offset_scratch: &mut besl::vm::Buffer,
-	instance_indices: &mut Texture,
+	visibility_ids: &mut Texture,
 	width: u32,
 	phase: u32,
 ) -> (besl::vm::Buffer, [Texture; 3]) {
 	let mut run = MappingRun::new(program, width);
-	run.run(program, tables, material_offset_scratch, instance_indices, phase, 0);
+	run.run(program, tables, material_offset_scratch, visibility_ids, phase, 0);
 	(run.pixel_mapping, run.images)
 }
 
@@ -169,6 +171,8 @@ pub(super) fn run_pixel_mapping(
 pub(super) struct PrepassTables {
 	meshes: besl::vm::Buffer,
 	evaluations: besl::vm::Buffer,
+	/// Work items whose item `n` names instance `n`, which the prepasses decode visibility IDs through.
+	work: besl::vm::Buffer,
 }
 
 /// Creates the tables of a material prepass test, where mesh `i` uses the `i`th of `materials` and every material is
@@ -186,7 +190,8 @@ pub(super) fn mesh_materials_in_evaluations(
 ) -> PrepassTables {
 	let materials = materials.into_iter().collect::<Vec<_>>();
 	// A quad of 256 distinct materials needs a mesh for each.
-	let mut meshes = program.array_buffer(MESH_DATA, materials.len().max(FIXTURE_TABLE_LENGTH));
+	let mesh_count = materials.len().max(FIXTURE_TABLE_LENGTH);
+	let mut meshes = program.array_buffer(MESH_DATA, mesh_count);
 	let mut evaluations = program.buffer(MATERIAL_EVALUATIONS);
 	for (mesh_index, material_index) in materials.into_iter().enumerate() {
 		meshes
@@ -196,16 +201,21 @@ pub(super) fn mesh_materials_in_evaluations(
 			.write(material_index as usize, Value::U32(evaluation(material_index)))
 			.expect("VM material evaluation");
 	}
-	PrepassTables { meshes, evaluations }
+	PrepassTables {
+		meshes,
+		evaluations,
+		work: identity_work(program, mesh_count),
+	}
 }
 
-/// Fills a square instance-index image where texel `lane` holds `instance(lane)`.
-pub(super) fn instance_texture(width: u32, instance: impl Fn(usize) -> u32) -> Texture {
-	let mut texture = Texture::new(width, width).expect("instance index fixture");
+/// Fills a square visibility image where texel `lane` holds the ID of instance `instance(lane)` under the prepass
+/// tables' work items (see [`instance_visibility`]), or the empty ID for `u32::MAX`.
+pub(super) fn visibility_texture(width: u32, instance: impl Fn(usize) -> u32) -> Texture {
+	let mut texture = Texture::new(width, width).expect("visibility fixture");
 	for lane in 0..(width * width) as usize {
 		texture
-			.write_u32([lane as u32 % width, lane as u32 / width], instance(lane))
-			.expect("instance index texel");
+			.write_u32([lane as u32 % width, lane as u32 / width], instance_visibility(instance(lane)))
+			.expect("visibility texel");
 	}
 	texture
 }
@@ -302,9 +312,9 @@ pub(super) fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid
 
 	// Three visible instances span two materials; the remaining texel is the renderer's empty-pixel sentinel.
 	let mut tables = mesh_materials(&material_count_program, [2, 5, 2]);
-	let mut instance_indices = instance_texture(2, |texel| [0, 1, u32::MAX, 2][texel]);
+	let mut visibility_ids = visibility_texture(2, |texel| [0, 1, u32::MAX, 2][texel]);
 
-	let mut material_counts = count_pixels(&material_count_program, &mut tables, &mut instance_indices);
+	let mut material_counts = count_pixels(&material_count_program, &mut tables, &mut visibility_ids);
 	assert_eq!(read_slot(&material_counts, PIXELS, 2), 2);
 	assert_eq!(read_slot(&material_counts, PIXELS, 5), 1);
 	assert_eq!(read_slot(&material_counts, PIXELS, 0), 0);
@@ -327,7 +337,7 @@ pub(super) fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid
 		&pixel_mapping_program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		2,
 		0,
 	);
@@ -352,9 +362,9 @@ pub(super) fn materials_sharing_an_evaluation_slot_share_one_pixel_list() {
 		_ => 1,
 	});
 	// Texel 0 shows material 4, texel 1 material 6, and texels 2 and 3 material 9.
-	let mut instance_indices = instance_texture(2, |texel| [0, 1, 2, 2][texel]);
+	let mut visibility_ids = visibility_texture(2, |texel| [0, 1, 2, 2][texel]);
 
-	let mut counts = count_pixels(&material_count_program, &mut tables, &mut instance_indices);
+	let mut counts = count_pixels(&material_count_program, &mut tables, &mut visibility_ids);
 	assert_eq!(read_slot(&counts, PIXELS, 0), 3);
 	assert_eq!(read_slot(&counts, PIXELS, 1), 1);
 	for material in [4, 6, 9] {
@@ -371,7 +381,7 @@ pub(super) fn materials_sharing_an_evaluation_slot_share_one_pixel_list() {
 	assert_eq!(read_vec3u(&dispatches, 0), [1, 1, 1]);
 	assert_eq!(read_vec3u(&dispatches, 1), [1, 1, 1]);
 
-	let (pixel_mapping, _) = run_pixel_mapping(&pixel_mapping_program, &mut tables, &mut scratch, &mut instance_indices, 2, 0);
+	let (pixel_mapping, _) = run_pixel_mapping(&pixel_mapping_program, &mut tables, &mut scratch, &mut visibility_ids, 2, 0);
 	// Slot 0's list holds the pixels of both of its materials, in tile rank order; slot 1's holds material 6's pixel.
 	let mut shared = (0..3).map(|index| read_vec2u16(&pixel_mapping, index)).collect::<Vec<_>>();
 	shared.sort_unstable();
@@ -387,13 +397,13 @@ pub(super) fn pixel_mapping_maps_a_coherent_tile_once() {
 	let program = prepass("pixel-mapping.besl");
 	let mut tables = mesh_materials(&program, [7]);
 	let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
-	let mut instance_indices = instance_texture(QUAD_WIDTH, |_| 0);
+	let mut visibility_ids = visibility_texture(QUAD_WIDTH, |_| 0);
 
 	let (pixel_mapping, _) = run_pixel_mapping(
 		&program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		QUAD_WIDTH,
 		0,
 	);
@@ -433,13 +443,13 @@ pub(super) fn pixel_mapping_zeroes_uncovered_pixels_in_the_opaque_phase_only() {
 		let mut tables = mesh_materials(&program, [3]);
 		for (phase, uncovered_light) in [(0, [0.0; 4]), (1, STALE_LIGHT)] {
 			let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
-			let mut instance_indices = instance_texture(2, |texel| instances[texel]);
+			let mut visibility_ids = visibility_texture(2, |texel| instances[texel]);
 			let mut run = MappingRun::new(&program, 2);
 			run.run(
 				&program,
 				&mut tables,
 				&mut material_offset_scratch,
-				&mut instance_indices,
+				&mut visibility_ids,
 				phase,
 				0,
 			);
@@ -465,9 +475,9 @@ pub(super) fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 	let count_program = prepass("material-count.besl");
 	let mapping_program = prepass("pixel-mapping.besl");
 	let mut tables = mesh_materials(&count_program, 0..QUAD_SIZE as u32);
-	let mut instance_indices = instance_texture(QUAD_WIDTH, |lane| lane as u32);
+	let mut visibility_ids = visibility_texture(QUAD_WIDTH, |lane| lane as u32);
 
-	let counts = count_pixels(&count_program, &mut tables, &mut instance_indices);
+	let counts = count_pixels(&count_program, &mut tables, &mut visibility_ids);
 	let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
 	for material_index in 0..QUAD_SIZE {
 		assert_eq!(
@@ -487,7 +497,7 @@ pub(super) fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 		&mapping_program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		QUAD_WIDTH,
 		0,
 	);
@@ -531,13 +541,13 @@ pub(super) fn pixel_mapping_maps_shared_materials_exactly_once() {
 	// Horizontal pairs of texels share a material, so one subgroup ranks several pixels of most materials.
 	let material_of = |texel: usize| (texel / 2) % MATERIALS;
 	let width = QUAD_WIDTH as usize;
-	let mut instance_indices = instance_texture(QUAD_WIDTH, |texel| material_of(texel) as u32);
+	let mut visibility_ids = visibility_texture(QUAD_WIDTH, |texel| material_of(texel) as u32);
 
 	let (pixel_mapping, _) = run_pixel_mapping(
 		&program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		QUAD_WIDTH,
 		0,
 	);
@@ -570,9 +580,9 @@ pub(super) fn pixel_mapping_maps_shared_materials_exactly_once() {
 pub(super) fn material_count_subgroup_aggregation_counts_a_coherent_tile_once_per_partition() {
 	let program = prepass("material-count.besl");
 	let mut tables = mesh_materials(&program, [7]);
-	let mut instance_indices = instance_texture(QUAD_WIDTH, |_| 0);
+	let mut visibility_ids = visibility_texture(QUAD_WIDTH, |_| 0);
 
-	let material_counts = count_pixels(&program, &mut tables, &mut instance_indices);
+	let material_counts = count_pixels(&program, &mut tables, &mut visibility_ids);
 
 	assert_eq!(read_slot(&material_counts, PIXELS, 7), QUAD_SIZE as u32);
 }
@@ -587,7 +597,7 @@ pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 	// Tile (0, 0) shows material 0 in its left half and material 1 in its right half, except for one uncovered row;
 	// the quad's other tiles show nothing.
 	let width = 2 * QUAD_WIDTH;
-	let mut instance_indices = instance_texture(width, |texel| {
+	let mut visibility_ids = visibility_texture(width, |texel| {
 		let (x, y) = (texel as u32 % width, texel as u32 / width);
 		match (x, y) {
 			(8.., _) | (_, 7..) => u32::MAX,
@@ -600,12 +610,12 @@ pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 	write_slot(&mut material_offset_scratch, TILE_CURSOR, 1, 5);
 	let mut run = MappingRun::new(&mapping_program, width);
 	// Workgroup 0 covers the quad of tiles (0, 0), (1, 0), (0, 1), and (1, 1).
-	run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
+	run_material_count(&count_program, &mut tables, &mut visibility_ids, &mut counts, 0);
 	run.run(
 		&mapping_program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		0,
 		0,
 	);
@@ -652,7 +662,7 @@ pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 	// Tile (0, 0) shows material 0 in its six left columns, 48 pixels, and material 1 in its two right ones, 16 pixels;
 	// the quad's other tiles show nothing.
 	let width = QUAD_WIDTH;
-	let mut instance_indices = instance_texture(width, |texel| {
+	let mut visibility_ids = visibility_texture(width, |texel| {
 		let (x, y) = (texel as u32 % width, texel as u32 / width);
 		match (x, y) {
 			(8.., _) | (_, 8..) => u32::MAX,
@@ -661,7 +671,7 @@ pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 	});
 
 	let mut counts = count_program.buffer(MATERIAL_COUNT);
-	run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
+	run_material_count(&count_program, &mut tables, &mut visibility_ids, &mut counts, 0);
 	assert_eq!(
 		[PIXELS, TILES, IDLE_THREADS].map(|member| read_slot(&counts, member, 0)),
 		[0, 1, 16],
@@ -681,7 +691,7 @@ pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 		&mapping_program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		0,
 		0,
 	);
@@ -722,16 +732,16 @@ pub(super) fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entri
 		let mapping_program = prepass_for("pixel-mapping.besl", kind);
 		for (name, instance_of) in quads {
 			let mut tables = mesh_materials(&count_program, [0, 1]);
-			let mut instance_indices = instance_texture(QUAD_WIDTH, |texel| instance_of(texel as u32 % QUAD_WIDTH));
+			let mut visibility_ids = visibility_texture(QUAD_WIDTH, |texel| instance_of(texel as u32 % QUAD_WIDTH));
 			let mut counts = count_program.buffer(MATERIAL_COUNT);
-			run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
+			run_material_count(&count_program, &mut tables, &mut visibility_ids, &mut counts, 0);
 			let mut material_offset_scratch = mapping_program.buffer(MATERIAL_OFFSET_SCRATCH);
 			let mut run = MappingRun::new(&mapping_program, QUAD_WIDTH);
 			run.run(
 				&mapping_program,
 				&mut tables,
 				&mut material_offset_scratch,
-				&mut instance_indices,
+				&mut visibility_ids,
 				0,
 				0,
 			);
@@ -773,10 +783,10 @@ pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_q
 		_ => u32::from(!(x < 3 && y == 8)),
 	};
 	let width = QUAD_WIDTH;
-	let mut instance_indices = instance_texture(width, |texel| material_of(texel as u32 % width, texel as u32 / width));
+	let mut visibility_ids = visibility_texture(width, |texel| material_of(texel as u32 % width, texel as u32 / width));
 
 	let mut counts = count_program.buffer(MATERIAL_COUNT);
-	run_material_count(&count_program, &mut tables, &mut instance_indices, &mut counts, 0);
+	run_material_count(&count_program, &mut tables, &mut visibility_ids, &mut counts, 0);
 	assert_eq!(
 		[TILES, PIXELS, IDLE_THREADS].map(|member| read_slot(&counts, member, 0)),
 		[2, 8, 0],
@@ -798,7 +808,7 @@ pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_q
 		&mapping_program,
 		&mut tables,
 		&mut material_offset_scratch,
-		&mut instance_indices,
+		&mut visibility_ids,
 		0,
 		0,
 	);
@@ -845,7 +855,7 @@ pub(super) fn prepasses_walk_each_block_in_morton_order() {
 	let mut tables = mesh_materials(&program, [0]);
 	// Two blocks side by side, all one material.
 	let width = 128;
-	let mut instance_indices = instance_texture(width, |_| 0);
+	let mut visibility_ids = visibility_texture(width, |_| 0);
 	let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
 	let mut run = MappingRun::new(&program, width);
 	// The 16 workgroups of the first block, then the first of the second.
@@ -856,7 +866,7 @@ pub(super) fn prepasses_walk_each_block_in_morton_order() {
 			&program,
 			&mut tables,
 			&mut material_offset_scratch,
-			&mut instance_indices,
+			&mut visibility_ids,
 			0,
 			group,
 		);

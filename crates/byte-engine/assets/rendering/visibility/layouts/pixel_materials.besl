@@ -57,16 +57,17 @@ material_dispatch_pixel: fn (tile: vec2u, thread_idx: u32) -> vec2u {
 }
 
 // Returns the evaluation slot of the surface at `coord`, or `NO_EVALUATION` when no surface covers it or it lies
-// outside the instance image.
+// outside the visibility image.
 material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispatch, coord: vec2u) -> u32 {
-	let extent: vec2u = image_size(material_dispatch.instance_index);
+	let extent: vec2u = image_size(material_dispatch.visibility);
 	if (coord.x >= extent.x || coord.y >= extent.y) {
 		return NO_EVALUATION;
 	}
-	let pixel_instance_index: u32 = image_load_u32(material_dispatch.instance_index, coord);
-	if (pixel_instance_index == 4294967295) {
+	let visibility_id: u32 = image_load_u32(material_dispatch.visibility, coord);
+	if (visibility_id == VISIBILITY_EMPTY) {
 		return NO_EVALUATION;
 	}
+	let pixel_instance_index: u32 = work_item_instance(visible_work_item(scene, visibility_id));
 	return scene.material_evaluations.evaluation_indices[scene.meshes[pixel_instance_index].material & MESH_MATERIAL_MASK];
 }
 

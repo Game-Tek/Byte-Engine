@@ -79,7 +79,7 @@ impl MaterialPrepasses {
 	/// Creates the buffers the prepasses write and material evaluation reads, binds them in the sink's visibility buffer
 	/// set, and requests the prepass pipelines.
 	///
-	/// `instance_index` is the sink's instance target, which the prepasses read the pixels' materials from. Next, call
+	/// `visibility_ids` is the sink's visibility ID target, which the prepasses find the pixels' materials through. Next, call
 	/// [`Self::record`] each frame, and pass [`Self::evaluation_dispatches`] to [`MaterialEvaluationPass::prepare`].
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
@@ -87,7 +87,7 @@ impl MaterialPrepasses {
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		visibility: SetBinder<'_>,
 		material_evaluation_descriptor_set: ghi::DescriptorSetHandle,
-		instance_index: ghi::BaseImageHandle,
+		visibility_ids: ghi::BaseImageHandle,
 	) -> Self {
 		use ghi::context::{Context as _, ContextCreate as _};
 
@@ -118,7 +118,7 @@ impl MaterialPrepasses {
 					set.buffer("material_offset_scratch_buffer", material_offset_scratch),
 					set.buffer("material_evaluation_dispatches", evaluation_dispatches),
 					set.buffer("pixel_mapping_buffer", pixel_mapping),
-					set.image("instance_index", instance_index),
+					set.image("visibility", visibility_ids),
 				]
 			},
 		);

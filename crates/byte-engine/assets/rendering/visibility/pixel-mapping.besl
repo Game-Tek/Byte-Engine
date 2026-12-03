@@ -123,7 +123,7 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 	// A pixel no opaque surface covered belongs to no evaluation, so nothing later writes its color or diffuse radiance
 	// history. Zeroing them here, where the opaque phase visits every pixel, keeps the background and the next frame's
 	// rays from reading light of an older frame. The transparent phase leaves the opaque phase's and the background's results in place.
-	let extent: vec2u = image_size(material_dispatch.instance_index);
+	let extent: vec2u = image_size(material_dispatch.visibility);
 	if (evaluation_index == NO_EVALUATION && push_constant.phase == 0 && coord.x < extent.x && coord.y < extent.y) {
 		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 		write(material_evaluation.lit_map, coord, zero);

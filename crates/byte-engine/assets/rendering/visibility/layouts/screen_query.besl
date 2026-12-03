@@ -1,10 +1,14 @@
-// The descriptor set of the screen scene query reads, which find the instance under each queried pixel of one sink.
+// The descriptor set of the screen scene query reads, which find the instance under each queried pixel of one sink by
+// decoding the visibility ID there through the scene's work items.
 // The reads run after the opaque layer and again after the transparent layer, so a blended surface in front of the
 // opaque scene replaces what the first read found.
 
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+
 // The most queries one sink reads in a frame.
 SCREEN_QUERY_CAPACITY: const u32 = 16;
-// The visibility buffer's value where no surface was drawn, and the answer for a point outside the sink.
+// The answer where no surface was drawn, and for a point outside the sink.
 NO_INSTANCE: const u32 = 4294967295;
 
 // The queried pixels, from the sink's top-left pixel. Unused entries hold points outside every sink.
@@ -20,16 +24,21 @@ ScreenQueryInstances: struct {
 ScreenQuery: layer {
 	points: descriptor<{ type: ScreenQueryPoints, binding: 0, access: read, memory: device }>;
 	instances: descriptor<{ type: ScreenQueryInstances, binding: 1, access: read_write, memory: device }>;
-	// The instance under each pixel, from the visibility buffer.
-	instance_index: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: read }>;
+	// The visibility ID of the triangle under each pixel, which `scene.besl`'s `visible_work_item` decodes.
+	visibility: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: read }>;
 }
 
-// Returns the instance the visibility buffer holds at query `query`'s pixel, or `NO_INSTANCE` for a point outside it.
-instance_at_query: fn (screen_query: ScreenQuery, query: u32) -> u32 {
+// Returns the instance drawn at query `query`'s pixel, or `NO_INSTANCE` where nothing was drawn or for a point outside
+// the visibility buffer.
+instance_at_query: fn (scene: Scene, screen_query: ScreenQuery, query: u32) -> u32 {
 	let point: vec2u = screen_query.points.points[query];
-	let extent: vec2u = image_size(screen_query.instance_index);
+	let extent: vec2u = image_size(screen_query.visibility);
 	if (point.x >= extent.x || point.y >= extent.y) {
 		return NO_INSTANCE;
 	}
-	return image_load_u32(screen_query.instance_index, point);
+	let visibility_id: u32 = image_load_u32(screen_query.visibility, point);
+	if (visibility_id == VISIBILITY_EMPTY) {
+		return NO_INSTANCE;
+	}
+	return work_item_instance(visible_work_item(scene, visibility_id));
 }

@@ -123,19 +123,15 @@ impl MappingRun {
 		}
 	}
 
-	/// Runs workgroup `group` of the first block row of `program`, the pixel mapping, in visibility `phase`, zero for
-	/// opaque and one for transparent.
+	/// Runs workgroup `group` of the first block row of `program`, the pixel mapping.
 	fn run(
 		&mut self,
 		program: &ExecutableProgram,
 		tables: &mut PrepassTables,
 		material_offset_scratch: &mut besl::vm::Buffer,
 		visibility_ids: &mut Texture,
-		phase: u32,
 		group: u32,
 	) {
-		let mut push_constant = program.push_constant_buffer();
-		push_constant.write("phase", Value::U32(phase)).expect("pixel mapping phase");
 		let [lit, diffuse_radiance, subsurface_albedo] = &mut self.images;
 		let mut descriptors = program.bindings();
 		descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
@@ -147,23 +143,20 @@ impl MappingRun {
 		descriptors.bind_image(LIT, lit);
 		descriptors.bind_image(DIFFUSE_RADIANCE_HISTORY, diffuse_radiance);
 		descriptors.bind_image(SUBSURFACE_ALBEDO, subsurface_albedo);
-		descriptors.bind_push_constant(&mut push_constant);
 		run_workgroup_containing::<QUAD_SIZE>(program, descriptors, QUAD_WIDTH, [group * QUAD_WIDTH, 0]);
 	}
 }
 
-/// Runs the first workgroup of `program`, the pixel mapping, over the square instance-index image of `width` texels
-/// in visibility `phase`.
+/// Runs the first workgroup of `program`, the pixel mapping, over the square instance-index image of `width` texels.
 pub(super) fn run_pixel_mapping(
 	program: &ExecutableProgram,
 	tables: &mut PrepassTables,
 	material_offset_scratch: &mut besl::vm::Buffer,
 	visibility_ids: &mut Texture,
 	width: u32,
-	phase: u32,
 ) -> (besl::vm::Buffer, [Texture; 3]) {
 	let mut run = MappingRun::new(program, width);
-	run.run(program, tables, material_offset_scratch, visibility_ids, phase, 0);
+	run.run(program, tables, material_offset_scratch, visibility_ids, 0);
 	(run.pixel_mapping, run.images)
 }
 
@@ -339,7 +332,6 @@ pub(super) fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid
 		&mut material_offset_scratch,
 		&mut visibility_ids,
 		2,
-		0,
 	);
 	assert_eq!(read_vec2u16(&pixel_mapping, 0), [1, 1]);
 	assert_eq!(read_vec2u16(&pixel_mapping, 1), [2, 2]);
@@ -381,7 +373,7 @@ pub(super) fn materials_sharing_an_evaluation_slot_share_one_pixel_list() {
 	assert_eq!(read_vec3u(&dispatches, 0), [1, 1, 1]);
 	assert_eq!(read_vec3u(&dispatches, 1), [1, 1, 1]);
 
-	let (pixel_mapping, _) = run_pixel_mapping(&pixel_mapping_program, &mut tables, &mut scratch, &mut visibility_ids, 2, 0);
+	let (pixel_mapping, _) = run_pixel_mapping(&pixel_mapping_program, &mut tables, &mut scratch, &mut visibility_ids, 2);
 	// Slot 0's list holds the pixels of both of its materials, in tile rank order; slot 1's holds material 6's pixel.
 	let mut shared = (0..3).map(|index| read_vec2u16(&pixel_mapping, index)).collect::<Vec<_>>();
 	shared.sort_unstable();
@@ -405,7 +397,6 @@ pub(super) fn pixel_mapping_maps_a_coherent_tile_once() {
 		&mut material_offset_scratch,
 		&mut visibility_ids,
 		QUAD_WIDTH,
-		0,
 	);
 
 	let width = QUAD_WIDTH as usize;
@@ -431,38 +422,29 @@ pub(super) fn pixel_mapping_maps_a_coherent_tile_once() {
 	);
 }
 
-/// Verifies the opaque phase zeroes the lit target and both histories only where no surface was drawn, and the
-/// transparent phase leaves every pixel as it found it, whichever kind of list is written.
+/// Verifies pixel mapping zeroes the lit target and both histories only where no surface was drawn, whichever kind of
+/// list is written.
 #[test]
-pub(super) fn pixel_mapping_zeroes_uncovered_pixels_in_the_opaque_phase_only() {
+pub(super) fn pixel_mapping_zeroes_uncovered_pixels_only() {
 	// Texel 0 is covered by instance 0; the other three hold the renderer's empty-pixel sentinel.
 	let instances = [0, u32::MAX, u32::MAX, u32::MAX];
 
 	for kind in [ListKind::Pixels, ListKind::Tiles(1), ListKind::Tiles(32), ListKind::Tiles(64)] {
 		let program = prepass_for("pixel-mapping.besl", kind);
 		let mut tables = mesh_materials(&program, [3]);
-		for (phase, uncovered_light) in [(0, [0.0; 4]), (1, STALE_LIGHT)] {
-			let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
-			let mut visibility_ids = visibility_texture(2, |texel| instances[texel]);
-			let mut run = MappingRun::new(&program, 2);
-			run.run(
-				&program,
-				&mut tables,
-				&mut material_offset_scratch,
-				&mut visibility_ids,
-				phase,
-				0,
-			);
+		let mut material_offset_scratch = program.buffer(MATERIAL_OFFSET_SCRATCH);
+		let mut visibility_ids = visibility_texture(2, |texel| instances[texel]);
+		let mut run = MappingRun::new(&program, 2);
+		run.run(&program, &mut tables, &mut material_offset_scratch, &mut visibility_ids, 0);
 
-			for image in &run.images {
-				assert_eq!(
-					rgba(image, [0, 0]),
-					STALE_LIGHT,
-					"Phase {phase} touched the covered pixel, which material evaluation writes ({kind:?})."
-				);
-				for coord in [[1, 0], [0, 1], [1, 1]] {
-					assert_eq!(rgba(image, coord), uncovered_light, "Phase {phase} at {coord:?} ({kind:?}).");
-				}
+		for image in &run.images {
+			assert_eq!(
+				rgba(image, [0, 0]),
+				STALE_LIGHT,
+				"Pixel mapping touched the covered pixel, which material evaluation writes ({kind:?})."
+			);
+			for coord in [[1, 0], [0, 1], [1, 1]] {
+				assert_eq!(rgba(image, coord), [0.0; 4], "Pixel {coord:?} ({kind:?}).");
 			}
 		}
 	}
@@ -499,7 +481,6 @@ pub(super) fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 		&mut material_offset_scratch,
 		&mut visibility_ids,
 		QUAD_WIDTH,
-		0,
 	);
 
 	for material_index in 0..QUAD_SIZE {
@@ -549,7 +530,6 @@ pub(super) fn pixel_mapping_maps_shared_materials_exactly_once() {
 		&mut material_offset_scratch,
 		&mut visibility_ids,
 		QUAD_WIDTH,
-		0,
 	);
 
 	for material_index in 0..MATERIALS {
@@ -616,7 +596,6 @@ pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 		&mut tables,
 		&mut material_offset_scratch,
 		&mut visibility_ids,
-		0,
 		0,
 	);
 
@@ -693,7 +672,6 @@ pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 		&mut material_offset_scratch,
 		&mut visibility_ids,
 		0,
-		0,
 	);
 
 	assert_eq!(read_vec2u16(&run.pixel_mapping, 0), [1, 1], "Slot 0 lists the wrong tile.");
@@ -742,7 +720,6 @@ pub(super) fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entri
 				&mut tables,
 				&mut material_offset_scratch,
 				&mut visibility_ids,
-				0,
 				0,
 			);
 
@@ -810,7 +787,6 @@ pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_q
 		&mut material_offset_scratch,
 		&mut visibility_ids,
 		0,
-		0,
 	);
 
 	assert_eq!(
@@ -867,7 +843,6 @@ pub(super) fn prepasses_walk_each_block_in_morton_order() {
 			&mut tables,
 			&mut material_offset_scratch,
 			&mut visibility_ids,
-			0,
 			group,
 		);
 	}

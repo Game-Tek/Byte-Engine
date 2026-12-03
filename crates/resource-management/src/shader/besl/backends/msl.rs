@@ -788,7 +788,7 @@ mod tests {
 				true,
 				STRUCTURAL_POSITION_VERTEX,
 				&[
-					"struct VertexOutput{float4 position [[position]];float2 _besl_interface_uv",
+					"struct VertexOutput{float4 position [[position, invariant]];float2 _besl_interface_uv",
 					"float4 position=float4(float(_besl_stage_vertex_index),0.0,0.0,1.0);",
 					"out.position=_besl_interface_position;",
 				],
@@ -1251,7 +1251,7 @@ mod tests {
 		);
 		assert_string_contains!(
 			mesh,
-			"struct VertexOutput{float4 position [[position]];float2 uv [[user(locn2)]];};"
+			"struct VertexOutput{float4 position [[position, invariant]];float2 uv [[user(locn2)]];};"
 		);
 		assert_string_contains!(
 			mesh,
@@ -1671,7 +1671,7 @@ mod tests {
 		assert_string_contains!(shader, "struct VertexInput{float3 in_position [[attribute(0)]];};");
 		assert_string_contains!(
 			shader,
-			"struct VertexOutput{float4 position [[position]];uint out_instance_index [[flat]] [[user(locn0)]];};"
+			"struct VertexOutput{float4 position [[position, invariant]];uint out_instance_index [[flat]] [[user(locn0)]];};"
 		);
 		assert_string_contains!(
 			shader,

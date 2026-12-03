@@ -172,6 +172,8 @@ attachments:
 | Name | Signature | Explanation |
 | --- | --- | --- |
 | `fwidth` | `fwidth(f32 value) -> f32` | Returns the sum of the absolute horizontal and vertical derivatives. The VM returns deterministic `0.0` because it doesn't execute neighboring fragment lanes. |
+| `dfdx` | `dfdx(T value) -> T` | Returns how `value` changes from this pixel to the next one to the right, within the fragment's 2 × 2 pixel quad. |
+| `dfdy` | `dfdy(T value) -> T` | Returns how `value` changes from this pixel to the next one down, within the fragment's 2 × 2 pixel quad: window y grows down. |
 | `load` | `load(InputAttachment) -> vec4f`; `load(InputAttachment<r32ui>) -> vec4u` | Returns the value an earlier draw of the render pass wrote to an [input attachment](/docs/reference/besl/interface#input-attachments) at the fragment's pixel. An `r32ui` attachment returns its texel in `x`. |
 
 `discard` is a fragment-oriented statement, not an intrinsic. See

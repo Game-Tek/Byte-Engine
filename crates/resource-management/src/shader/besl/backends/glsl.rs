@@ -588,6 +588,7 @@ mod tests {
 				true,
 				STRUCTURAL_POSITION_VERTEX,
 				vec![
+					"invariant gl_Position;".into(),
 					"vec4 position=vec4(float(uint(gl_VertexIndex)),0.0,0.0,1.0);".into(),
 					"gl_Position=position;".into(),
 				],
@@ -882,6 +883,7 @@ mod tests {
 
 		let shader = lower_fixture(script, &ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128)));
 		assert_string_contains!(shader, "SetMeshOutputsEXT(4,2);");
+		assert_string_contains!(shader, "out gl_MeshPerVertexEXT{invariant vec4 gl_Position;}gl_MeshVerticesEXT[];");
 		assert_string_contains!(shader, "gl_MeshVerticesEXT[0].gl_Position = vec4(1.0,2.0,3.0,1.0);");
 		assert_string_contains!(shader, "gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0,1,2);");
 		assert_string_contains!(shader, "gl_MeshPrimitivesEXT[0].gl_Layer = int(3);");

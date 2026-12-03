@@ -70,29 +70,23 @@ declare a specialization constant and branch on it. The loader sets its value
 for each material, and the platform compiler removes the unused side when it
 creates the pipeline. One baked shader still serves every material.
 
-The transparent phase works this way:
+A material's static values work this way:
 
-1. The generator declares the constant with an id reserved in
-   `visibility/layout.rs`:
+1. The generator declares one constant for each value variable, at an id
+   reserved for the variable's position in `visibility/layout.rs`:
 
    ```rust
-   Node::specialization("transparent", "bool", TRANSPARENT_SPECIALIZATION_ID)
+   Node::specialization(&parameter.name, bemx::besl::type_name(r#type), material_variable_specialization_id(index))
    ```
 
-2. The generated BESL branches on it like any other value:
+2. The generated BESL reads the constant like any other value, so the
+   platform compiler folds every expression that depends only on it.
+
+3. The loader passes each static value at the same id when it requests the
+   pipeline:
 
    ```rust
-   if (transparent) {
-   	occlusion_factor = f16(sample_directional_shadow(/* … */));
-   } else {
-   	occlusion_factor = f16(fetch(sun_visibility, pixel_coordinates).x);
-   }
-   ```
-
-3. The loader passes the value at the same id when it requests the pipeline:
-
-   ```rust
-   SpecializationMapEntry::new(TRANSPARENT_SPECIALIZATION_ID, matches!(alpha_mode, AlphaMode::Blend))
+   SpecializationConstant { id: material_variable_specialization_id(index), value }
    ```
 
 The pipeline manager compiles one pipeline per distinct shader and

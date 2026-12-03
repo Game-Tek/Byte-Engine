@@ -1,1 +1,0 @@
-{"name":"Deferred Transparent","kind":{"type":"raster","shaders":["byte_engine/rendering/visibility/deferred-vertex.besl"],"push_constants":[{"offset":0,"size":28}],"attachments":[{"format":"rg11b10_float","blend":"premultiplied"}],"cull_mode":"none","depth_write":false}}

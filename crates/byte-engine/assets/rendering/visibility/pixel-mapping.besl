@@ -3,18 +3,12 @@
 // slot's pixels of its other tiles take entries in its pixels; each slot of a quad takes its tiles, and its pixels, in
 // one run each, in tile order. The bake declares `TILE_THRESHOLD`; above 64 it lists no tile, so the lists hold
 // pixels. Entries store coordinates plus one, so zero never names a pixel or tile.
-//
-// `phase` is the visibility phase being mapped: zero for the opaque layer, one for the transparent layer.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
 use ::byte_engine::rendering::visibility::layouts::pixel_materials::*;
 use ::byte_engine::rendering::visibility::layouts::material_evaluation::*;
-
-push_constant: push_constant {
-	phase: u32,
-}
 
 // Where each histogram entry's run of pixels starts in its slot's list.
 tile_mapping_bases: workgroup<u32, 256>;
@@ -122,9 +116,9 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 
 	// A pixel no opaque surface covered belongs to no evaluation, so nothing later writes its color or diffuse radiance
 	// history. Zeroing them here, where the opaque phase visits every pixel, keeps the background and the next frame's
-	// rays from reading light of an older frame. The transparent phase leaves the opaque phase's and the background's results in place.
+	// rays from reading light of an older frame.
 	let extent: vec2u = image_size(material_dispatch.visibility);
-	if (evaluation_index == NO_EVALUATION && push_constant.phase == 0 && coord.x < extent.x && coord.y < extent.y) {
+	if (evaluation_index == NO_EVALUATION && coord.x < extent.x && coord.y < extent.y) {
 		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 		write(material_evaluation.lit_map, coord, zero);
 		write(material_evaluation.diffuse_radiance_map, coord, zero);

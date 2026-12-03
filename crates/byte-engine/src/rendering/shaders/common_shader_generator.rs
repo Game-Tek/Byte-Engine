@@ -1,15 +1,6 @@
 // Keeping the shared helpers in portable BESL makes their VM tests exercise the
 // same implementation that every graphics backend lowers for production use.
 const COMMON_SHADER_SOURCE: &str = r#"
-	source_over: fn (source: vec4f, destination: vec4f) -> vec4f {
-		let inverse_alpha: f32 = 1.0 - source.w;
-		let source_rgb: vec3f = vec3f(source.x, source.y, source.z);
-		let destination_rgb: vec3f = vec3f(destination.x, destination.y, destination.z);
-		let color: vec3f = source_rgb + destination_rgb * inverse_alpha;
-		let alpha: f32 = source.w + destination.w * inverse_alpha;
-		return vec4f(color.x, color.y, color.z, alpha);
-	}
-
 	sign_not_zero: fn (value: f32) -> f32 {
 		if (value < 0.0) {
 			return 0.0 - 1.0;
@@ -210,13 +201,12 @@ mod tests {
 		}
 	}
 
-	/// Verifies premultiplied source-over composition, the interleaved gradient noise and its 64-frame period, the
-	/// octahedral mapping, and the raster mapping of pixel centers through the VM.
+	/// Verifies the interleaved gradient noise and its 64-frame period, the octahedral mapping, and the raster mapping of
+	/// pixel centers through the VM.
 	#[test]
 	fn common_helpers_execute_with_expected_vm_results() {
 		let source = r#"
 			main: fn () -> void {
-				results.composited = source_over(vec4f(0.2, 0.05, 0.025, 0.25), vec4f(0.2, 0.4, 0.6, 0.5));
 				results.noise = interleaved_gradient_noise(10, 20, 1);
 				results.periodic_noise = interleaved_gradient_noise(10, 20, 65);
 				results.oct_encoded = octahedral_encode(vec3f(0.0, 0.0, 1.0));
@@ -227,7 +217,6 @@ mod tests {
 			}
 		"#;
 		let members = [
-			("composited", "vec4f"),
 			("noise", "f32"),
 			("periodic_noise", "f32"),
 			("oct_encoded", "vec2f"),
@@ -270,7 +259,6 @@ mod tests {
 		let (x, y) = (10.0 + frame_offset, 20.0 + frame_offset);
 		let expected_noise = (52.982_918_f32 * (0.06711056_f32 * x + 0.00583715 * y).fract()).fract();
 		for (name, expected) in [
-			("composited", vec![0.35, 0.35, 0.475, 0.625]),
 			("noise", vec![expected_noise]),
 			("periodic_noise", vec![expected_noise]),
 			("oct_encoded", vec![0.5, 0.5]),

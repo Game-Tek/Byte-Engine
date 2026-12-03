@@ -1,5 +1,5 @@
-// Copies the opaque scene's light for the blended materials that read it; render_pass/backdrop.rs says why. The light
-// is copied as it is, already multiplied by exposure.
+// Copies the opaque scene's light at half resolution for the blended materials that read it; render_pass/backdrop.rs
+// says why. The light is copied as it is, already multiplied by exposure.
 
 use ::byte_engine::rendering::visibility::layouts::backdrop::*;
 
@@ -10,5 +10,12 @@ main: fn (input: StageInput, backdrop: Backdrop) -> void {
 		return;
 	}
 
-	write(backdrop.color, pixel, fetch(backdrop.source_lit, pixel));
+	// The texel's center is the corner the 2 x 2 light pixels it covers share, where a bilinear read weighs each of
+	// them a quarter: a box filter in one read.
+	let source_extent: vec2u = texture_size(backdrop.source_lit);
+	let uv: vec2f = vec2f(
+		f32(pixel.x * 2 + 1) / f32(source_extent.x),
+		f32(pixel.y * 2 + 1) / f32(source_extent.y)
+	);
+	write(backdrop.color, pixel, texture_lod(backdrop.source_lit, uv, 0.0));
 }

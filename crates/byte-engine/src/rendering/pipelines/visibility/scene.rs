@@ -101,7 +101,8 @@ pub(crate) enum OwnVertices {
 /// gives equal requests one pipeline, so they share it automatically. The material prepasses bucket every pixel by
 /// its material's slot in [`super::layout::MATERIAL_EVALUATIONS_BINDING`], and the dispatch reads each pixel's own
 /// material record for its textures. Material evaluation records one dispatch per entry of
-/// [`RenderInfo::opaque_evaluations`] and [`RenderInfo::transparent_evaluations`].
+/// [`RenderInfo::opaque_evaluations`], and the transparent phase one forward draw per entry of
+/// [`RenderInfo::transparent_evaluations`].
 #[derive(Clone)]
 pub(crate) struct MaterialEvaluation {
 	/// The debug label: the first material's name, and how many more share the dispatch.

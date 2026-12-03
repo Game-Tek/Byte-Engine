@@ -57,7 +57,8 @@ use super::render_pass::{
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
 	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
 	create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
-	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
+	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_transparent_reflection_targets,
+	create_velocity_targets,
 };
 use super::geometry::residency::MeshResidencies;
 use super::scene::{
@@ -998,8 +999,9 @@ impl VisibilityPipelineManager {
 		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
 		let blue_noise = create_blue_noise_texture(context, queue);
 		let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
-		if settings.features().material_evaluation.assembles_materials() {
-			loader.request_uber_shaders();
+		// Every mode draws the transparent phase with its uber shaders; only the uber modes shade the opaque one with them.
+		for variant in UberVariant::ALL.into_iter().filter(|variant| variant.loads_in(settings.features().material_evaluation)) {
+			loader.request_uber_shader(variant);
 		}
 		if settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
 			loader.request_lighting_shader();
@@ -1157,7 +1159,7 @@ impl VisibilityPipelineManager {
 			posed_uv_copies_recorded: false,
 			loaded_materials: Vec::new(),
 			uber_shaders: [None, None, None, None],
-			uber_shaders_loading: [settings.features().material_evaluation.assembles_materials(); 4],
+			uber_shaders_loading: UberVariant::ALL.map(|variant| variant.loads_in(settings.features().material_evaluation)),
 			coverage_arms: PublishedArms::LOADING,
 			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),

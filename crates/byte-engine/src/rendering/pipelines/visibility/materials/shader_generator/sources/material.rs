@@ -1303,10 +1303,10 @@ material_reflection_inline: fn () -> void {
 "#;
 
 /// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, roughness, and the blended
-/// surface's reverse-Z depth for the dedicated half-resolution transparent SSR pass, leaving specular reflection out of `lit` so the composite pass adds
-/// it afterward.
-pub(crate) const MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE: &str = r#"
-material_reflection_deferred_transparent: fn () -> void {
+/// surface's reverse-Z depth for the transparent phase's half-resolution reflection trace, leaving specular reflection
+/// out of `lit` so the composite adds it afterward.
+pub(crate) const MATERIAL_REFLECTION_TRANSPARENT_SOURCE: &str = r#"
+material_reflection_transparent: fn () -> void {
 	if (((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0) {
 		let half_pixel: vec2u = vec2u(pixel_coordinates.x >> 1, pixel_coordinates.y >> 1);
 		let oct_reflection: vec2f = octahedral_encode(reflection_direction);
@@ -1339,25 +1339,11 @@ material_reflection_deferred_transparent: fn () -> void {
 }
 "#;
 
-/// Writes the lit pixel from a compute material evaluation shader into `lit_map`, compositing over the existing pixel
-/// in the transparent phase.
+/// Writes the lit pixel from an opaque compute material evaluation shader into `lit_map`.
 pub(crate) const MATERIAL_LIT_STORAGE_OUTPUT_SOURCE: &str = r#"
 material_lit_storage_output: fn () -> void {
-	let output_color: vec4f = vec4f(lit.x, lit.y, lit.z, 1.0);
-	if (transparent) {
-		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
-		let destination_color: vec4f = image_load(material_evaluation.lit_map, pixel_coordinates);
-		output_color = source_over(
-			vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha),
-			destination_color
-		);
-		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
-		// more. The cap keeps a little history under opaque blends, which steadies their edges. The visibility buffer
-		// holds one blended layer, so each pixel has one blended surface to write.
-		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
-	}
 	// The next frame's reflection rays read this light, highlights included, at the pixels their hits land on.
-	write(material_evaluation.lit_map, pixel_coordinates, output_color);
+	write(material_evaluation.lit_map, pixel_coordinates, vec4f(lit.x, lit.y, lit.z, 1.0));
 }
 "#;
 
@@ -1368,8 +1354,8 @@ material_lit_fragment_output: fn () -> void {
 	if (transparent) {
 		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
 		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
-		// more. The cap keeps a little history under opaque blends, which steadies their edges. The visibility buffer
-		// holds one blended layer, so each pixel has one blended surface to write.
+		// more. The cap keeps a little history under opaque blends, which steadies their edges. The depth test keeps one
+		// blended surface at each pixel, so each pixel has one to write.
 		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
 		lit_output = vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha);
 	} else {

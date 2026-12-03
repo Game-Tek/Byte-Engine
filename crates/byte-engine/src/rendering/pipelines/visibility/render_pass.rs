@@ -15,6 +15,7 @@ mod materials;
 mod min_depth_pyramid;
 mod occlusion;
 mod screen_query;
+mod transparent;
 mod velocity;
 mod visibility;
 
@@ -123,6 +124,10 @@ pub(super) fn opaque_layer_pipelines(
 	]
 }
 
+/// Clears a visibility ID attachment to `VISIBILITY_EMPTY` (see `layouts/scene_records.besl`), which no drawn
+/// triangle's ID equals, so a pixel no draw covers reads as empty.
+pub(super) const VISIBILITY_CLEAR: ghi::LoadOp = ghi::LoadOp::Clear(ghi::ClearValue::Integer(u32::MAX, 0, 0, 0));
+
 /// Records one mesh dispatch per non-empty work range and batch of up to [`MAX_TASK_VIEWS`] views. The batches draw
 /// `view_count` packed views from `view_base` into consecutive layers from zero.
 ///
@@ -146,6 +151,7 @@ pub(super) fn record_meshlet_dispatches(
 	minimum_caster_extent: f32,
 	view_texels: f32,
 	viewport: Extent,
+	evaluation: Option<MaterialEvaluationPushConstant>,
 ) {
 	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
 
@@ -158,6 +164,11 @@ pub(super) fn record_meshlet_dispatches(
 		};
 		let c = c.bind_raster_pipeline(pipeline);
 		c.bind_descriptor_sets(descriptor_sets);
+		// A forward fragment shader reads material evaluation's push constant after the draw's; see
+		// `MESHLET_DRAW_PUSH_CONSTANT_SIZE`.
+		if let Some(evaluation) = evaluation {
+			c.write_push_constant(MESHLET_DRAW_PUSH_CONSTANT_SIZE, evaluation);
+		}
 		// The large instances' workgroups, then the ones small instances' meshlets share. The GPU counted both, so a
 		// range without work dispatches no workgroups.
 		for shared_lanes in [0, 1] {
@@ -204,8 +215,9 @@ pub(crate) use self::backdrop::create_backdrop_target;
 pub(crate) use self::deferred::{
 	GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
 	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
-	TRANSPARENT_PIPELINE as DEFERRED_TRANSPARENT_PIPELINE, create_gbuffer_targets,
+	create_gbuffer_targets,
 };
+pub(crate) use self::transparent::{TRANSPARENT_FORWARD_PIPELINE, TRANSPARENT_LIT_ATTACHMENT, create_transparent_reflection_targets};
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
 #[cfg(test)]
@@ -250,7 +262,8 @@ use self::velocity::VelocityPass;
 #[cfg(test)]
 pub(crate) use self::velocity::{VelocityShaderParameters, velocity_shader_parameters};
 pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
-use self::visibility::{VisibilityLayer, VisibilityPass, VisibilityPhase};
+use self::transparent::{TransparentPass, TransparentReflectionTargets, TransparentTargets};
+use self::visibility::VisibilityPass;
 #[cfg(test)]
 pub(crate) use self::{
 	lighting::shadows::{ReceiverFitShaderData, receiver_fit_shader_data},
@@ -262,9 +275,10 @@ use super::geometry::displacement::DisplacementPass;
 use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
 use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
-use super::layout::shader_data::LightingData;
+use super::layout::shader_data::{LightingData, MaterialEvaluationPushConstant};
+use super::materials::shader_generator::MESHLET_DRAW_PUSH_CONSTANT_SIZE;
 use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
-use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
+use super::materials::features::VisibilityFeatures;
 use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
 use crate::configuration::{Accepts, Read, Setting};
@@ -382,15 +396,13 @@ stage_counters! {
 	background: "background",
 	/// The copy of the opaque scene that blended materials read behind their surfaces.
 	backdrop: "backdrop",
-	/// The transparent layer's visibility draw, material prepasses, and material evaluation.
+	/// The transparent phase: its render pass and its reflections.
 	transparent: "transparent",
-	/// The transparent layer's visibility buffer rasterization.
-	transparent_visibility: "transparent-visibility",
-	/// The transparent layer's material evaluation.
-	transparent_evaluation: "transparent-evaluation",
-	/// The transparent layer's half-resolution screen-space reflection trace.
+	/// The transparent phase's render pass: the depth copy, the depth prepass, and the forward shading.
+	transparent_draw: "transparent-draw",
+	/// The blended surfaces' half-resolution screen-space reflection trace.
 	transparent_ssr_trace: "transparent-ssr-trace",
-	/// The transparent layer's additive reflection upsample onto `Lit`.
+	/// The blended surfaces' additive reflection upsample onto `Lit`.
 	transparent_ssr_composite: "transparent-ssr-composite",
 }
 
@@ -406,6 +418,11 @@ pub(crate) struct SinkTargets {
 	pub(crate) visibility: ghi::BaseImageHandle,
 	/// The transient depth the transparent draw resolves its nearest blended surface in, so `depth` stays opaque.
 	pub(crate) transparent_depth: ghi::BaseImageHandle,
+	/// The transient visibility IDs of the transparent draw, which a frame without screen queries draws instead of
+	/// `visibility`, so it stores none.
+	pub(crate) transparent_visibility: ghi::BaseImageHandle,
+	/// The half-resolution images of the transparent reflections.
+	pub(crate) transparent_reflections: TransparentReflectionTargets,
 	/// The half-resolution indirect diffuse light and its normals, which SSGI, surfel GI, or probe GI writes.
 	pub(crate) indirect_diffuse: IndirectDiffuseTargets,
 	/// The diffuse light that opaque material evaluation writes for next frame's SSGI rays, present when the project
@@ -636,6 +653,7 @@ pub(crate) struct VisibilityRenderPass {
 	cascade_fit: CascadeFitPass,
 	light_clusters: LightClusterPass,
 	visibility: VisibilityPass,
+	transparent: TransparentPass,
 	occlusion: OcclusionCulling,
 	/// Absent in the uber material evaluation mode, whose uber shaders find each pixel's material themselves.
 	material_prepasses: Option<MaterialPrepasses>,
@@ -764,7 +782,6 @@ impl VisibilityRenderPass {
 			context,
 			&pipeline_manager,
 			evaluation,
-			depth_sampler,
 			targets.lit,
 			targets.backdrop,
 		);
@@ -833,12 +850,33 @@ impl VisibilityRenderPass {
 			cascade_fit,
 			light_clusters,
 			visibility: VisibilityPass::new(
-				context,
 				&pipeline_manager,
 				[base_descriptor_set, occlusion.descriptor_set],
 				targets.visibility,
 				depth,
-				targets.transparent_depth,
+			),
+			transparent: TransparentPass::new(
+				context,
+				&pipeline_manager,
+				TransparentTargets {
+					lit: targets.lit,
+					depth: targets.depth,
+					visibility: targets.visibility,
+					transient_visibility: targets.transparent_visibility,
+					depth_copy: targets.transparent_depth,
+					reflections: targets.transparent_reflections,
+				},
+				[
+					base_descriptor_set,
+					occlusion.descriptor_set,
+					material_evaluation_descriptor_set,
+					sun_visibility.directional_shadows_descriptor_set,
+				],
+				[
+					stage_counters.transparent_draw,
+					stage_counters.transparent_ssr_trace,
+					stage_counters.transparent_ssr_composite,
+				],
 			),
 			occlusion,
 			material_evaluation: MaterialEvaluationPass {
@@ -848,7 +886,7 @@ impl VisibilityRenderPass {
 				descriptor_set: material_evaluation_descriptor_set,
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
 				deferred: targets.gbuffer.map(|gbuffer| {
-					deferred::DeferredEvaluation::new(context, &pipeline_manager, gbuffer, targets.lit, targets.depth)
+					deferred::DeferredEvaluation::new(context, gbuffer, targets.lit, targets.depth)
 				}),
 			},
 			material_prepasses,
@@ -1170,44 +1208,15 @@ impl VisibilityRenderPass {
 			.material_prepasses
 			.as_ref()
 			.map(|prepasses| prepasses.evaluation_dispatches);
-		let transparent_ssr_pipelines = optional_pipelines(
-			self.material_evaluation.deferred.as_ref(),
-			|deferred| deferred.transparent_ssr_pipelines(pipeline_manager),
-		)?;
-		if let Some(deferred) = &self.material_evaluation.deferred {
-			deferred.resize_transparent_reflections(frame, sink.extent());
-		}
 		let opaque_materials = self.material_evaluation.prepare(
 			camera_view,
 			&render_info.opaque_evaluations,
 			&render_info.opaque_evaluation_mask,
-			VisibilityPhase::Opaque,
 			pixel_lists,
 			sink.extent(),
 			screen_space_lighting,
 			material_debug_views,
 			lighting_pipeline,
-			None,
-		);
-		let transparent_materials = self.material_evaluation.prepare(
-			camera_view,
-			&render_info.transparent_evaluations,
-			&render_info.transparent_evaluation_mask,
-			VisibilityPhase::Transparent,
-			pixel_lists,
-			sink.extent(),
-			screen_space_lighting,
-			material_debug_views,
-			None,
-			transparent_ssr_pipelines.map(|pipelines| {
-				(
-					pipelines,
-					[
-						self.stage_counters.transparent_ssr_trace,
-						self.stage_counters.transparent_ssr_composite,
-					],
-				)
-			}),
 		);
 		// Prepare the background last: it may record one-time work, such as building lookup tables, that would be
 		// lost if this pass gave up on the frame after it. A background still compiling leaves the sky black for this
@@ -1217,21 +1226,36 @@ impl VisibilityRenderPass {
 		// and recorded first: surfel and probe rays and material evaluation all read it.
 		let environment = frame_work.and_then(|_| background.prepare_environment(frame, sink, frame_allocator));
 		let extent = sink.extent();
-		// Blended materials read the scene behind them only from the copy, so it runs only in frames that draw one.
-		let reads_backdrop = !dispatches.transparent.is_empty()
-			&& render_info.transparent_evaluations.iter().any(|evaluation| {
-				evaluation.reads_backdrop && evaluation_is_active(&render_info.transparent_evaluation_mask, evaluation.index)
-			});
+		// The transparent phase draws with the transparent uber shaders its instances use. Blended materials read the
+		// scene behind them only from the backdrop copy, so it runs only in frames that draw one that does, and the
+		// transparent phase waits for it while its pipeline compiles.
+		let mut transparent_shaders = smallvec::SmallVec::<[ghi::PipelineHandle; 2]>::new();
+		let mut reads_backdrop = false;
+		if !dispatches.transparent.is_empty() {
+			for evaluation in &render_info.transparent_evaluations {
+				if evaluation_is_active(&render_info.transparent_evaluation_mask, evaluation.index) {
+					transparent_shaders.push(evaluation.pipeline);
+					reads_backdrop |= evaluation.reads_backdrop;
+				}
+			}
+		}
 		let backdrop = reads_backdrop
 			.then(|| self.backdrop.prepare(pipeline_manager, extent))
 			.flatten();
-		// The transparent phase waits for the copies it reads, of the light and of the depth, while their pipelines
-		// compile.
-		let transparent_layer = self
-			.visibility
-			.depth_copy_pipeline(pipeline_manager)
-			.filter(|_| !dispatches.transparent.is_empty() && (backdrop.is_some() || !reads_backdrop))
-			.map(|depth_copy| VisibilityLayer::Transparent { depth_copy });
+		let transparent = if !transparent_shaders.is_empty() && (backdrop.is_some() || !reads_backdrop) {
+			self.transparent.prepare(
+				pipeline_manager,
+				transparent_shaders,
+				// The transparent uber shaders read no evaluation index.
+				screen_space_lighting.push_constant(0, camera_view, material_debug_views),
+				dispatches.transparent,
+				camera_view,
+				extent,
+				screen_queries.is_some(),
+			)
+		} else {
+			None
+		};
 		// Each stage records its counter only when it records commands, so an idle stage reports no time.
 		let counters = self.stage_counters;
 		let skinning = skinning.filter(|_| !render_info.skinning_dispatches.is_empty());
@@ -1321,28 +1345,25 @@ impl VisibilityRenderPass {
 
 			// The opaque layer establishes the depth and color retained by every later transparent primitive. Its early
 			// pass draws what was unoccluded last frame, and the late pass draws what that depth does not hide.
-			let draw = |c: &mut ghi::implementation::CommandBufferRecording, layer| {
-				self.visibility.record(c, camera_view, extent, layer, dispatches, visibility_pipelines);
+			let draw = |c: &mut ghi::implementation::CommandBufferRecording, occlusion| {
+				self.visibility.record(c, camera_view, extent, occlusion, dispatches, visibility_pipelines);
 			};
-			c.counter(counters.visibility_early, |c| {
-				draw(c, VisibilityLayer::Opaque(OcclusionPhase::Early))
-			});
+			c.counter(counters.visibility_early, |c| draw(c, OcclusionPhase::Early));
 			c.counter(counters.max_depth_pyramid, &max_depth_pyramid);
-			c.counter(counters.visibility_late, |c| {
-				draw(c, VisibilityLayer::Opaque(OcclusionPhase::Late))
-			});
-			// The transparent layer clears the instance identifiers, so the queries read the opaque layer's now.
+			c.counter(counters.visibility_late, |c| draw(c, OcclusionPhase::Late));
+			// The transparent phase writes the blended layer's identifiers in frames with queries, so the queries read
+			// the opaque layer's now.
 			if let Some(queries) = &screen_queries {
 				record_compute_stages(c, None, &[queries.opaque]);
 			}
 			if let Some((prepasses, pipelines)) = material_prepasses {
 				c.counter(counters.material_prepasses, |c| {
-					prepasses.record(c, extent, pipelines, VisibilityPhase::Opaque)
+					prepasses.record(c, extent, pipelines)
 				});
 			}
 			// The min depth pyramid also finds the directional shadow receiver bounds the cascade fit shrinks to.
 			c.counter(counters.min_depth_pyramid, &min_depth_pyramid);
-			// Velocity reads the opaque layer's visibility buffer, which the transparent layer later overwrites.
+			// Velocity reads the opaque layer's visibility buffer, which the transparent phase may later overwrite.
 			if let Some(stages) = &velocity {
 				c.counter(counters.velocity, |c| record_compute_stages(c, None, stages));
 			}
@@ -1443,20 +1464,11 @@ impl VisibilityRenderPass {
 					record_compute_stages(c, None, std::slice::from_ref(stage))
 				});
 			}
-			// The visibility buffer holds one transparent layer. The phase copies the opaque depth into its transient
-			// depth, then resolves every blend primitive there with the hardware depth test, which selects the nearest
-			// surface before source-over evaluation and leaves the opaque depth the opaque layer's.
-			if let Some(transparent_layer) = transparent_layer {
-				c.counter(counters.transparent, |c| {
-					c.counter(counters.transparent_visibility, |c| {
-						draw(c, transparent_layer);
-					});
-					if let Some((prepasses, pipelines)) = material_prepasses {
-						prepasses.record(c, extent, pipelines, VisibilityPhase::Transparent);
-					}
-					c.counter(counters.transparent_evaluation, &transparent_materials);
-				});
-				// A blended surface the transparent layer drew at a queried pixel is in front of the opaque one.
+			// The blended surfaces draw forward in one render pass, which resolves the nearest one at each pixel in a
+			// transient copy of the opaque depth and shades only its fragments; see `render_pass/transparent.rs`.
+			if let Some(transparent) = &transparent {
+				c.counter(counters.transparent, |c| transparent.record(c));
+				// A blended surface the transparent phase drew at a queried pixel is in front of the opaque one.
 				if let Some(queries) = &screen_queries {
 					record_compute_stages(c, None, &[queries.blended]);
 				}

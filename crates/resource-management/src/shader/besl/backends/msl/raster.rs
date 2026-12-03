@@ -236,7 +236,8 @@ impl<'p> Generator<'p> {
 		self.emit_named_struct_start(string, "VertexOutput");
 
 		formatting.push_indentation(string, 1);
-		string.push_str("float4 position [[position]]");
+		// Raster positions are invariant, see `-fpreserve-invariance`.
+		string.push_str("float4 position [[position, invariant]]");
 		formatting.push_statement_end(string);
 
 		for output in outputs {
@@ -814,7 +815,8 @@ impl<'p> Generator<'p> {
 		let formatting = ShaderFormatting::new(self.minified);
 		self.emit_named_struct_start(string, "VertexOutput");
 		formatting.push_indentation(string, 1);
-		string.push_str("float4 position [[position]]");
+		// Raster positions are invariant, see `-fpreserve-invariance`.
+		string.push_str("float4 position [[position, invariant]]");
 		formatting.push_statement_end(string);
 		self.emit_mesh_output_fields(string, outputs, true);
 		self.emit_struct_declaration_end(string);

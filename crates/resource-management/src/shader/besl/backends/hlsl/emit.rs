@@ -11,7 +11,8 @@ impl<'p> Generator<'p> {
 		let formatting = ShaderFormatting::new(self.minified);
 		self.emit_named_struct_start(string, "VertexOutput");
 		formatting.push_indentation(string, 1);
-		string.push_str("float4 position : SV_Position");
+		// Raster positions are invariant, so a second draw over the same triangles reaches the depth a first one wrote.
+		string.push_str("precise float4 position : SV_Position");
 		formatting.push_statement_end(string);
 		self.emit_mesh_output_fields(string, true);
 		self.emit_struct_declaration_end(string);
@@ -145,13 +146,18 @@ impl<'p> Generator<'p> {
 			let type_name = Self::translate_type(besl_type);
 			let vertex = matches!(self.stage, Stages::Vertex);
 			let layer = vertex && besl::is_render_target_array_index_output(program.text(*name));
+			let position = vertex && besl::is_position_output(program.text(*name));
 			// The layer is a system value the rasterizer reads, never interpolates, so it takes no interpolation mode.
 			if !layer && self.stage.interpolates_outputs() && is_integer_besl_type(besl_type) {
 				string.push_str("nointerpolation ");
 			}
 			string.push_str("out ");
+			// Raster positions are invariant, so a second draw over the same triangles reaches the depth a first one wrote.
+			if position {
+				string.push_str("precise ");
+			}
 			let _ = write!(string, "{} {}", type_name, Self::identifier(program.text(*name)));
-			if vertex && besl::is_position_output(program.text(*name)) {
+			if position {
 				string.push_str(" : SV_Position");
 			} else if layer {
 				string.push_str(" : SV_RenderTargetArrayIndex");

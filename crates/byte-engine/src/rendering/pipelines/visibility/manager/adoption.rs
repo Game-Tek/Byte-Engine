@@ -509,8 +509,9 @@ impl VisibilityPipelineManager {
 	/// one per material. A
 	/// material that isn't ready keeps [`NO_EVALUATION`]; no admitted instance uses it.
 	///
-	/// In the uber mode, each phase's list holds its uber shaders alone, the translucent materials' after the others',
-	/// and a ready material's table entry holds its arm key, which its shader matches.
+	/// The transparent phase's list, and in the uber modes the opaque phase's too, holds the phase's uber shaders alone,
+	/// the translucent materials' after the others', and a ready material's table entry holds its arm key, which its
+	/// shader matches.
 	pub(super) fn rebuild_material_lists(&mut self) {
 		let render_info = &mut self.scene.render_info;
 		render_info.opaque_evaluations.clear();
@@ -519,46 +520,48 @@ impl VisibilityPipelineManager {
 		self.materials_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 		// An instance's evaluation slot comes from these lists.
 		self.instances_stale = true;
+		// Each phase's uber shader evaluates every ready material keyed into it, so it reads the backdrop when any of them
+		// does. Every mode keys blended materials into the transparent phase's uber shaders.
+		let mut reads_backdrop = false;
+		let mut scatters = false;
+		for material in self.loaded_materials.iter().flatten() {
+			if let MaterialEvaluator::Arm(key) = material.evaluation
+				&& self.availability.is_key_ready(&Availability::Material(material.index))
+			{
+				self.material_evaluations[material.index as usize] = key;
+				reads_backdrop |= material.reads_backdrop;
+				scatters |= material.scatters;
+			}
+		}
+		let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
+		// `UberVariant::ALL` lists each phase's translucent shader after its other one. A shader the mode doesn't
+		// load stays `None`.
+		for variant in UberVariant::ALL {
+			// Deferred opaque surface shaders only write the G-buffer, so all opaque materials share one draw.
+			if deferred && !variant.transparent && variant.translucent {
+				continue;
+			}
+			let Some(shader) = &self.uber_shaders[variant.index()] else {
+				continue;
+			};
+			// The opaque phase's translucent shader leaves the background to the other one, so it waits for it.
+			if variant.translucent && !variant.transparent && self.uber_shaders[UberVariant::BACKGROUND.index()].is_none() {
+				continue;
+			}
+			let evaluations = if variant.transparent {
+				&mut render_info.transparent_evaluations
+			} else {
+				&mut render_info.opaque_evaluations
+			};
+			evaluations.push(MaterialEvaluation {
+				name: shader.name.clone(),
+				index: variant.evaluation_index(),
+				pipeline: shader.pipeline,
+				reads_backdrop,
+				scatters,
+			});
+		}
 		if self.settings.features().material_evaluation.assembles_materials() {
-			// Each phase's uber shader evaluates every ready material, so it reads the backdrop when any of them does.
-			let mut reads_backdrop = false;
-			let mut scatters = false;
-			for material in self.loaded_materials.iter().flatten() {
-				if let MaterialEvaluator::Arm(key) = material.evaluation
-					&& self.availability.is_key_ready(&Availability::Material(material.index))
-				{
-					self.material_evaluations[material.index as usize] = key;
-					reads_backdrop |= material.reads_backdrop;
-					scatters |= material.scatters;
-				}
-			}
-			let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
-			// `UberVariant::ALL` lists each phase's translucent shader after its other one.
-			for variant in UberVariant::ALL {
-				// Deferred opaque surface shaders only write the G-buffer, so all opaque materials share one draw.
-				if deferred && !variant.transparent && variant.translucent {
-					continue;
-				}
-				let Some(shader) = &self.uber_shaders[variant.index()] else {
-					continue;
-				};
-				// The opaque phase's translucent shader leaves the background to the other one, so it waits for it.
-				if variant.translucent && !variant.transparent && self.uber_shaders[UberVariant::BACKGROUND.index()].is_none() {
-					continue;
-				}
-				let evaluations = if variant.transparent {
-					&mut render_info.transparent_evaluations
-				} else {
-					&mut render_info.opaque_evaluations
-				};
-				evaluations.push(MaterialEvaluation {
-					name: shader.name.clone(),
-					index: variant.evaluation_index(),
-					pipeline: shader.pipeline,
-					reads_backdrop,
-					scatters,
-				});
-			}
 			return;
 		}
 		// The availability graph combines pipeline and texture readiness before a material reaches an evaluation.
@@ -578,14 +581,9 @@ impl VisibilityPipelineManager {
 			for (_, material) in materials {
 				self.material_evaluations[material.index as usize] = evaluation_index;
 			}
-			// The loader specializes every pipeline for its material's phase, so a slot belongs to one phase.
+			// Only opaque materials have pipelines of their own.
 			let (pipeline, first) = materials[0];
-			let evaluations = if matches!(first.alpha_mode, AlphaMode::Blend) {
-				&mut render_info.transparent_evaluations
-			} else {
-				&mut render_info.opaque_evaluations
-			};
-			evaluations.push(MaterialEvaluation {
+			render_info.opaque_evaluations.push(MaterialEvaluation {
 				name: match materials.len() {
 					1 => first.name.clone(),
 					count => format!("{} and {} more", first.name, count - 1).into(),

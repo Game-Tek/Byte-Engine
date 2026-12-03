@@ -1,10 +1,11 @@
-// The descriptor set for half-resolution deferred transparent reflections: the transparent uber shader exports each
-// 2x2 block's reflection ray, geometric normal, specular weight, roughness, and depth; `transparent-ssr-trace.besl` traces
+// The descriptor set of the half-resolution transparent reflections: the transparent shaders export each 2x2 block's
+// reflection ray, geometric normal, specular weight, roughness, and depth; `transparent-ssr-trace.besl` traces
 // screen-space reflections at half resolution into `reflection_output`; and `transparent-ssr-composite.besl`
 // additively upsamples `reflection_output_sampled` onto `Lit`.
-// `rendering/pipelines/visibility/render_pass/deferred.rs` creates it and binds its resources by these names.
+// `rendering/pipelines/visibility/render_pass/transparent.rs` creates it and binds its resources by these names.
 
 transparent_reflection_linear: sampler<{ filter: linear, mip_filter: nearest, address: clamp }>;
+transparent_reflection_texel: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }>;
 
 TransparentReflections: layer {
 	// Half-resolution packed octahedral reflection direction in xy and octahedral geometric normal in zw.
@@ -16,6 +17,9 @@ TransparentReflections: layer {
 	// Sampled view of `reflection_output` for bilinear upsampling in the composite pass.
 	reflection_output_sampled: descriptor<{ type: Texture2D, binding: 3, access: read, sampler: transparent_reflection_linear }>;
 	// Half-resolution reverse-Z depth of the blended surface at each block's first pixel, which the trace rebuilds the
-	// surface's position from. `Depth` holds the opaque layer behind it, so it can't serve.
+	// surface's position from, or zero where no blended surface covers that pixel: the transparent phase clears it
+	// before it draws. `Depth` holds the opaque layer behind it, so it can't serve.
 	reflection_depth: descriptor<{ type: StorageImage<r32f>, binding: 4, access: read_write }>;
+	// `Depth`, the opaque layer's reversed depth, which the composite keeps reflections behind.
+	opaque_depth: descriptor<{ type: Texture2D, binding: 5, access: read, sampler: transparent_reflection_texel }>;
 }

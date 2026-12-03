@@ -471,7 +471,7 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	root.add(
 		common_shader_module()
 			.into_iter()
-			.chain(visibility_shader_module(false))
+			.chain(visibility_shader_module(false, false))
 			.collect(),
 	);
 	root.add(vec![results_binding(

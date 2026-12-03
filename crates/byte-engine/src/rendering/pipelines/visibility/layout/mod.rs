@@ -48,11 +48,6 @@ pub(crate) const MAX_MATERIAL_PARAMETERS: usize = 16384;
 pub(crate) const MAX_LIGHTS: usize = 1024;
 pub(crate) const MAX_PIXEL_MAPPING_ENTRIES: usize = 3840 * 2160;
 
-/// The specialization constant that compiles a material evaluation pipeline for the transparent phase.
-///
-/// The opaque and transparent phases light and write pixels differently, and a runtime flag would compile the
-/// transparent path's shadow-map filtering into every opaque pipeline. The loader sets it from the variant's alpha mode.
-pub(crate) const TRANSPARENT_SPECIALIZATION_ID: u32 = 0;
 /// The specialization constant that compiles a material evaluation pipeline for the project's kind of material list,
 /// `tile_threshold`: pixel lists, lists of whole tiles, or lists of tiles that leave threads to other pixels.
 ///

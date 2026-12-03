@@ -516,6 +516,11 @@ impl PipelineManager for VisibilityPipelineManager {
 			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil)
 				.name("Transparent Depth"),
 		);
+		// The blended layer's visibility IDs, which only a frame that takes screen queries stores to `Visibility`.
+		let transparent_visibility = render_pass_builder.create_transient_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget).name("Transparent Visibility"),
+		);
+		let transparent_reflections = create_transparent_reflection_targets(render_pass_builder);
 		render_pass_builder.alias("Depth", "depth");
 		render_pass_builder.alias("Lit", "main");
 		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
@@ -566,6 +571,8 @@ impl PipelineManager for VisibilityPipelineManager {
 				depth,
 				visibility: visibility.into(),
 				transparent_depth: transparent_depth.into(),
+				transparent_visibility: transparent_visibility.into(),
+				transparent_reflections,
 				indirect_diffuse,
 				diffuse_radiance,
 				surfels,

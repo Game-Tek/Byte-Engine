@@ -40,7 +40,7 @@ use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
 	LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES,
 	MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES, MIN_LOCAL_SHADOW_MAP_RESOLUTION, TILE_THRESHOLD_SPECIALIZATION_ID,
-	TRANSPARENT_SPECIALIZATION_ID, material_variable_specialization_id,
+	material_variable_specialization_id,
 };
 use crate::rendering::shaders::common_shader_generator::common_shader_module;
 
@@ -149,31 +149,51 @@ const LIGHTING_MODULES: [&str; 6] = [
 	"::byte_engine::rendering::visibility::layouts::gbuffer",
 ];
 
-/// The layers the deferred transparent uber shader takes: material evaluation's sets plus the half-resolution
-/// transparent reflection buffers.
-const TRANSPARENT_LAYERS: [(&str, &str); 5] = [
+/// The layers a transparent shader takes, which the transparent phase draws forward after `meshlet-task.besl` and
+/// `forward-mesh.besl`: the scene and occlusion sets the task stage binds first, material evaluation's sets, and the
+/// half-resolution transparent reflection images the shader exports each block's reflection ray to. It reads no
+/// visibility buffer: the rasterizer gives it its surface.
+const FORWARD_LAYERS: [(&str, &str); 5] = [
 	MATERIAL_EVALUATION_LAYERS[0],
-	MATERIAL_EVALUATION_LAYERS[1],
+	("occlusion", "Occlusion"),
 	MATERIAL_EVALUATION_LAYERS[2],
 	MATERIAL_EVALUATION_LAYERS[3],
 	("transparent_reflections", "TransparentReflections"),
 ];
 
-/// The modules the deferred transparent uber shader brings in: material evaluation's, and the module that declares
-/// `TransparentReflections`.
-const TRANSPARENT_MODULES: [&str; 6] = [
+/// The modules a transparent shader brings in: the modules that declare [`FORWARD_LAYERS`].
+const FORWARD_MODULES: [&str; 6] = [
 	MATERIAL_EVALUATION_MODULES[0],
 	MATERIAL_EVALUATION_MODULES[1],
-	MATERIAL_EVALUATION_MODULES[2],
+	"::byte_engine::rendering::visibility::layouts::occlusion",
 	MATERIAL_EVALUATION_MODULES[3],
 	MATERIAL_EVALUATION_MODULES[4],
 	"::byte_engine::rendering::visibility::layouts::transparent_reflections",
 ];
 
+/// The members the meshlet task and mesh stages read from the push constant, in order, which a transparent shader's
+/// push constant starts with because a raster pipeline's stages share one; see `forward-mesh.besl`. Material
+/// evaluation's members follow, at [`MESHLET_DRAW_PUSH_CONSTANT_SIZE`].
+const MESHLET_DRAW_PUSH_CONSTANT_MEMBERS: [(&str, &str); 10] = [
+	("work_range", "u32"),
+	("view_base", "u32"),
+	("layer_base", "u32"),
+	("view_count", "u32"),
+	("occlusion_phase", "u32"),
+	("minimum_caster_extent", "f32"),
+	("shared_lanes", "u32"),
+	("view_texels", "f32"),
+	("viewport_width", "f32"),
+	("viewport_height", "f32"),
+];
+
+/// The bytes of [`MESHLET_DRAW_PUSH_CONSTANT_MEMBERS`], where a transparent shader's material evaluation members start.
+pub(in super::super) const MESHLET_DRAW_PUSH_CONSTANT_SIZE: u32 = MESHLET_DRAW_PUSH_CONSTANT_MEMBERS.len() as u32 * 4;
+
 const MODULE_SETS: [&[&str]; 6] = [
 	&MATERIAL_EVALUATION_MODULES,
 	&LIGHTING_MODULES,
-	&TRANSPARENT_MODULES,
+	&FORWARD_MODULES,
 	&COVERAGE_MODULES,
 	&MATERIAL_HIT_MODULES,
 	&DISPLACEMENT_MODULES,
@@ -222,6 +242,8 @@ pub struct VisibilityShaderGenerator {
 	/// The scope of the evaluation shaders the project's material evaluation mode builds. An uber shader's also
 	/// declares the tile's workgroup window and reads indirect diffuse light from it.
 	scope: [Node<'static>; 2],
+	/// The scope of the transparent shaders, whose push constant starts with the meshlet draw's members.
+	forward_scope: [Node<'static>; 2],
 	hit_scope: [Node<'static>; 2],
 	features: VisibilityFeatures,
 }
@@ -240,14 +262,16 @@ impl VisibilityShaderGenerator {
 	pub fn with_features(features: VisibilityFeatures) -> Self {
 		Self {
 			common: common_shader_module(),
-			scope: visibility_shader_module(features.material_evaluation == MaterialEvaluationMode::Uber),
+			scope: visibility_shader_module(features.material_evaluation == MaterialEvaluationMode::Uber, false),
+			forward_scope: visibility_shader_module(false, true),
 			hit_scope: material_hit_module(),
 			features,
 		}
 	}
 
-	/// Builds the uber material evaluation shader of `variant`: one compute program that shades every pixel of the
-	/// variant's phase whose material has one of `arms`, in 8 x 8-pixel tiles.
+	/// Builds the uber material evaluation shader of `variant`: for the opaque phase, one compute program that shades
+	/// every pixel of the variant's phase whose material has one of `arms`, in 8 x 8-pixel tiles; for the transparent
+	/// phase, one fragment program that shades the blended surfaces the transparent phase draws forward.
 	///
 	/// A phase's translucent materials have a shader apart from its other materials, so only their pixels run the code
 	/// that lights a surface from its far side. Pass each shader the arms [`uber_arm_key`] keys for its variant.
@@ -257,8 +281,13 @@ impl VisibilityShaderGenerator {
 	/// computes what that material's specialized pipeline computes. The opaque phase's tiles share the indirect
 	/// diffuse history texels they read through workgroup memory.
 	///
-	/// Call it on a generator built for [`MaterialEvaluationMode::Uber`], whose scope declares the tile window. Compile it
-	/// with 8 × 8-thread workgroups; the bake does so through [`ProgramGenerator::generate_assembled`].
+	/// A transparent shader takes its surface from the rasterizer instead, see [`MATERIAL_FORWARD_PREFIX_SOURCE`], and
+	/// every mode bakes it. Its fragments blend into `Lit` and export each 2 x 2 block's reflection ray for the
+	/// transparent reflection trace.
+	///
+	/// Build the opaque shaders on a generator for [`MaterialEvaluationMode::Uber`], whose scope declares the tile
+	/// window, or [`MaterialEvaluationMode::Deferred`]. The bake compiles each shader for its stage through
+	/// [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn uber_program<'a>(
 		&self,
 		variant: UberVariant,
@@ -267,10 +296,8 @@ impl VisibilityShaderGenerator {
 	) -> Result<Node<'a>, String> {
 		let transparent = variant.transparent;
 		let deferred = self.features.material_evaluation == MaterialEvaluationMode::Deferred;
-		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer; its transparent
-		// shaders are fragment shaders that premultiplied-blend directly into `Lit` so `Lit` needs no storage writes.
+		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer.
 		let surface_shader = !transparent && deferred;
-		let transparent_fragment = transparent && deferred;
 		let bodies = arms
 			.iter()
 			.map(|arm| {
@@ -305,14 +332,25 @@ impl VisibilityShaderGenerator {
 				Node::literal_expression(if variant.translucent { "1" } else { "0" }),
 			));
 		}
-		if surface_shader || transparent_fragment {
+		// A transparent shader's `main` takes the forward fragment function's parameters, the interface its mesh stage
+		// writes, and starts with its statements.
+		let mut params = vec![Node::parameter("input", "StageInput")];
+		if transparent {
+			let mut forward = parse_besl_function(MATERIAL_FORWARD_FRAGMENT_SOURCE);
+			let besl::parser::Nodes::Function { params: forward_params, statements: forward_statements, .. } = forward.node_mut()
+			else {
+				unreachable!("The forward fragment source defines a function.");
+			};
+			params = std::mem::take(forward_params);
+			statements.append(forward_statements);
+		} else if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
 		} else {
-			statements.extend(material_evaluation_tile_statements(transparent));
+			statements.extend(material_evaluation_tile_statements());
 		}
 		if transparent {
-			// The instance target still holds the opaque layer where no blend surface was drawn. Those pixels skip
-			// reconstructing a surface the transparent phase does not shade.
+			// Both transparent shaders draw every blended instance, so a fragment whose material has its arm in the
+			// other one leaves before it reconstructs its surface.
 			let mut membership = Vec::new();
 			if !arms.is_empty() {
 				membership.push(MatchArm {
@@ -322,16 +360,12 @@ impl VisibilityShaderGenerator {
 			}
 			membership.push(MatchArm {
 				patterns: vec![MatchPattern::Wildcard],
-				statements: if transparent_fragment {
-					parse_besl_statements(DISCARD_SOURCE)
-				} else {
-					vec![Node::return_void()]
-				},
+				statements: parse_besl_statements(DISCARD_SOURCE),
 			});
 			statements.push(Node::r#match(Node::member_expression("material_arm"), membership));
 		}
 		// Texture coordinates and the tangent frame are reconstructed once, before the arms, for every arm that reads them.
-		statements.extend(material_surface_statements(features));
+		statements.extend(material_surface_statements(features, transparent));
 		// Before the arms, so the shadow filter competes with no material's outputs. The opaque phase's literal
 		// `transparent` drops the resolve and keeps only the declaration the suffix names.
 		statements.extend(material_blended_sun_statements());
@@ -353,7 +387,7 @@ impl VisibilityShaderGenerator {
 		// Deferred opaque surface shaders omit `discard` so hardware Early-Z stays active without helper-lane kill.
 		material_arms.push(MatchArm {
 			patterns: vec![MatchPattern::Wildcard],
-			statements: if transparent_fragment {
+			statements: if transparent {
 				parse_besl_statements(DISCARD_SOURCE)
 			} else if surface_shader {
 				Vec::new()
@@ -366,29 +400,30 @@ impl VisibilityShaderGenerator {
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_SOURCE));
 		} else {
-			statements.extend(material_lighting_statements(
-				self.features,
-				transparent_fragment,
-				transparent_fragment,
-				true,
-			));
+			statements.extend(material_lighting_statements(self.features, transparent, transparent, true));
 		}
 		// The arms and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
-		// of a left-out feature goes from the whole program.
-		self.features.remove_left_out_code(&mut statements);
-
-		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
-		let (layers, module_paths): (&[(&str, &str)], &[&str]) = if transparent_fragment {
-			(&TRANSPARENT_LAYERS, &TRANSPARENT_MODULES)
+		// of a left-out feature goes from the whole program. No lightmap lights a blended surface, and the lightmap
+		// reads need the triangle the forward shader doesn't rebuild, so it leaves baked GI out.
+		let visibility_features = if transparent {
+			VisibilityFeatures { baked_gi: false, ..self.features }
 		} else {
-			(&MATERIAL_EVALUATION_LAYERS, &MATERIAL_EVALUATION_MODULES)
+			self.features
+		};
+		visibility_features.remove_left_out_code(&mut statements);
+
+		let main = Node::function("main", params, "void", statements);
+		let (layers, module_paths, scope): (&[(&str, &str)], &[&str], _) = if transparent {
+			(&FORWARD_LAYERS, &FORWARD_MODULES, &self.forward_scope)
+		} else {
+			(&MATERIAL_EVALUATION_LAYERS, &MATERIAL_EVALUATION_MODULES, &self.scope)
 		};
 		let mut root = layered_program(main, layers, module_paths, modules.get(module_paths))?;
-		root.add(self.common.iter().chain(&self.scope).cloned().collect());
+		root.add(self.common.iter().chain(scope).cloned().collect());
 		if surface_shader {
 			root.add(deferred_gbuffer_outputs());
-		} else if transparent_fragment {
-			root.add(vec![lit_fragment_output(0)]);
+		} else if transparent {
+			root.add(vec![lit_fragment_output(super::super::render_pass::TRANSPARENT_LIT_ATTACHMENT)]);
 		}
 
 		Ok(root)
@@ -627,28 +662,20 @@ impl AssembledShader {
 	}
 }
 
-/// Returns the specialization constants of a material variant's evaluation shader: the phase, at
-/// [`TRANSPARENT_SPECIALIZATION_ID`], the project's [`VisibilityFeatures::tile_threshold`], at
+/// Returns the specialization constants of a material variant's evaluation shader: the project's
+/// [`VisibilityFeatures::tile_threshold`], at
 /// [`TILE_THRESHOLD_SPECIALIZATION_ID`], and the [`hit_specializations`].
 ///
 /// The loader specializes evaluation pipelines with these constants, and a DX12 bake compiles a variant for each set
 /// through [`ProgramGenerator::specializations`], so both read them here.
 pub(crate) fn evaluation_specializations(
-	alpha_mode: AlphaMode,
 	tile_threshold: u32,
 	variable_values: &[Option<&[f32]>],
 ) -> Vec<SpecializationConstant> {
-	[
-		SpecializationConstant {
-			id: TRANSPARENT_SPECIALIZATION_ID,
-			value: SpecializationValue::Bool(matches!(alpha_mode, AlphaMode::Blend)),
-		},
-		SpecializationConstant {
-			id: TILE_THRESHOLD_SPECIALIZATION_ID,
-			value: SpecializationValue::U32(tile_threshold),
-		},
-	]
-	.into_iter()
+	std::iter::once(SpecializationConstant {
+		id: TILE_THRESHOLD_SPECIALIZATION_ID,
+		value: SpecializationValue::U32(tile_threshold),
+	})
 	.chain(hit_specializations(variable_values))
 	.collect()
 }
@@ -783,8 +810,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		}
 		let (body, features) = material::material_body(graph, parameters).map_err(|error| error.to_string())?;
 
-		let mut statements = material_evaluation_prefix_statements(features);
-		// The phase is a specialization constant here, so the opaque pipeline compiles the resolve away.
+		// A material's own pipeline shades the opaque phase only; the transparent phase draws its uber shaders forward.
+		// The literal phase compiles the blended paths of the shared sources away.
+		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
+		statements.extend(material_evaluation_prefix_statements(features));
 		statements.extend(material_blended_sun_statements());
 		statements.extend(body);
 		statements.extend(material_evaluation_suffix_statements(features, self.features));
@@ -806,12 +835,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			modules.get(&MATERIAL_EVALUATION_MODULES),
 		)?;
 
-		// The suffix branches on `transparent`; each phase's pipeline compiles only its own path. Static value parameters
-		// are specialization constants, dynamic ones are read from `material_parameters`, and texture parameters reach
+		// Static value parameters are specialization constants, dynamic ones are read from `material_parameters`, and texture parameters reach
 		// the program as slots of `material.textures`. The list source branches on the project's tile threshold, which
 		// folds to one kind of list's path.
 		let mut declarations = vec![
-			Node::specialization("transparent", "bool", TRANSPARENT_SPECIALIZATION_ID),
 			Node::specialization("tile_threshold", "u32", TILE_THRESHOLD_SPECIALIZATION_ID),
 		];
 		declarations.extend(static_parameter_specializations(parameters));
@@ -830,15 +857,11 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 
 	/// Returns the [`evaluation_specializations`] for material evaluation, and the [`hit_specializations`] for the
 	/// closest-hit shader.
-	fn specializations(
-		&self,
-		alpha_mode: AlphaMode,
-		variable_values: &[Option<&[f32]>],
-	) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
+	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
 		vec![
 			(
 				ShaderTypes::Compute,
-				evaluation_specializations(alpha_mode, self.features.tile_threshold(), variable_values),
+				evaluation_specializations(self.features.tile_threshold(), variable_values),
 			),
 			(ShaderTypes::ClosestHit, hit_specializations(variable_values)),
 		]
@@ -901,8 +924,9 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					if variant.transparent { "transparent" } else { "opaque" },
 					if variant.translucent { "_translucent" } else { "" }
 				);
-				// A deferred bake draws both its opaque surface shaders and its transparent shaders as fragments.
-				let settings = if self.features.material_evaluation == MaterialEvaluationMode::Deferred {
+				// The transparent phase draws its shaders forward, and a deferred bake draws its opaque surface shaders,
+				// as fragments.
+				let settings = if variant.transparent || self.features.material_evaluation == MaterialEvaluationMode::Deferred {
 					ShaderGenerationSettings::fragment()
 				} else {
 					ShaderGenerationSettings::compute(UBER_WORKGROUP)
@@ -1022,8 +1046,9 @@ fn material_hit_module<'a>() -> [Node<'a>; 2] {
 ///
 /// The helpers take the layers of [`MATERIAL_EVALUATION_LAYERS`] they read as parameters, and the records they read
 /// come from those layers' modules, which [`VisibilityShaderGenerator`] attaches to every material's program. An uber shader's scope, `tile`, also declares the
-/// tile's workgroup window of indirect diffuse texels and the helpers that read it.
-pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2] {
+/// tile's workgroup window of indirect diffuse texels and the helpers that read it. A transparent shader's scope,
+/// `forward`, starts its push constant with [`MESHLET_DRAW_PUSH_CONSTANT_MEMBERS`].
+pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) -> [Node<'a>; 2] {
 	let structs = vec![
 		Node::r#struct(
 			"TriangleInterpolation",
@@ -1040,21 +1065,24 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 		// nonzero when SSGI lit the frame, so its next frame's rays need this frame's diffuse light.
 		// `camera_view` is the sink's camera in the scene's views, which every pixel is rebuilt and shaded from; see
 		// `layout::CAMERA_VIEW_OFFSET`. `debug_view_first_slot` is the pool slot of the first shown debug view, and one `bool` per
-		// `MATERIAL_DEBUG_VIEWS` entry says whether to write it. The phase is the `transparent` specialization instead,
-		// so each phase's pipeline compiles only its own path. `MaterialEvaluationPushConstant` mirrors it.
+		// `MATERIAL_DEBUG_VIEWS` entry says whether to write it. `MaterialEvaluationPushConstant` mirrors it. A forward
+		// shader's push constant starts with the meshlet draw's, which its mesh stage reads.
 		Node::push_constant(
-			[
-				Node::member("evaluation_index", "u32"),
-				Node::member("ambient_occlusion", "u32"),
-				Node::member("ssgi", "u32"),
-				Node::member("indirect_diffuse", "u32"),
-				Node::member("camera_view", "u32"),
-				Node::member("debug_view_first_slot", "u32"),
-			]
-			.into_iter()
-			.chain(MATERIAL_DEBUG_VIEW_MEMBERS.iter().map(|member| Node::member(member, "bool")))
-			.chain(std::iter::once(Node::member("subsurface_active", "bool")))
-			.collect(),
+			MESHLET_DRAW_PUSH_CONSTANT_MEMBERS
+				.iter()
+				.filter(|_| forward)
+				.map(|&(name, r#type)| Node::member(name, r#type))
+				.chain([
+					Node::member("evaluation_index", "u32"),
+					Node::member("ambient_occlusion", "u32"),
+					Node::member("ssgi", "u32"),
+					Node::member("indirect_diffuse", "u32"),
+					Node::member("camera_view", "u32"),
+					Node::member("debug_view_first_slot", "u32"),
+				])
+				.chain(MATERIAL_DEBUG_VIEW_MEMBERS.iter().map(|member| Node::member(member, "bool")))
+				.chain(std::iter::once(Node::member("subsurface_active", "bool")))
+				.collect(),
 		),
 	];
 

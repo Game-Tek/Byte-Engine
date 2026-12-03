@@ -1,21 +1,23 @@
-// Additively upsamples half-resolution deferred transparent reflections onto `Lit`, masking strictly to transparent
-// pixels so reflections never bleed across silhouettes onto opaque surfaces.
+// Additively upsamples the half-resolution transparent reflections onto `Lit`. A pixel takes its block's reflection
+// only where the opaque scene isn't nearer than the block's blended surface, so reflections never land on opaque
+// surfaces in front of the glass or water they belong to.
 
-use ::byte_engine::rendering::visibility::layouts::scene_records::*;
-use ::byte_engine::rendering::visibility::layouts::visibility_buffer::*;
 use ::byte_engine::rendering::visibility::layouts::transparent_reflections::*;
 
 main: fn (
 	input: StageInput,
-	visibility_buffer: VisibilityBuffer,
 	transparent_reflections: TransparentReflections
 ) -> output { lit_output: vec4f } {
 	let pixel: vec2u = input.pixel;
-	let visibility_id: u32 = image_load_u32(visibility_buffer.visibility, pixel);
 	let result: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (visibility_id != VISIBILITY_EMPTY) {
-		let extent: vec2u = image_size(visibility_buffer.visibility);
+	let half_extent: vec2u = image_size(transparent_reflections.reflection_depth);
+	let block: vec2u = vec2u(min(pixel.x >> 1, half_extent.x - 1), min(pixel.y >> 1, half_extent.y - 1));
+	let blended_depth: f32 = image_load(transparent_reflections.reflection_depth, block).x;
+	// Reversed depth grows toward the camera; zero marks a block no blended surface covers.
+	if (blended_depth != 0.0 && fetch(transparent_reflections.opaque_depth, pixel).x <= blended_depth) {
+		let extent: vec2u = texture_size(transparent_reflections.opaque_depth);
 		let uv: vec2f = vec2f((f32(pixel.x) + 0.5) / f32(extent.x), (f32(pixel.y) + 0.5) / f32(extent.y));
+		// Blocks that traced nothing hold zero weight, so the weight renormalizes the blend between blocks.
 		let sampled: vec4f = texture_lod(transparent_reflections.reflection_output_sampled, uv, 0.0);
 		if (sampled.w > 0.001) {
 			let inv_w: f32 = 1.0 / sampled.w;

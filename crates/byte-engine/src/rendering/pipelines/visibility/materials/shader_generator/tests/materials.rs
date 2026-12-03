@@ -418,7 +418,13 @@ pub(super) async fn uber_material_evaluation_lowers_to_the_platform_shader_langu
 			.push((variant, besl::lex(&builtins, program).expect("the uber program should link")));
 	});
 	for (variant, mut root) in programs.into_inner() {
-		let settings = ShaderGenerationSettings::compute(utils::Extent::square(8)).name("uber_material_evaluation".to_string());
+		// The transparent phase draws its shaders forward, as fragments; the opaque phase dispatches its shaders.
+		let settings = if variant.transparent {
+			ShaderGenerationSettings::fragment()
+		} else {
+			ShaderGenerationSettings::compute(utils::Extent::square(8))
+		}
+		.name("uber_material_evaluation".to_string());
 		PlatformShaderCompiler::new()
 			.generate(&PlatformToolchain::new(), &settings, &mut root)
 			.await
@@ -847,7 +853,7 @@ pub(super) fn cone_shadow_receiver_plane_depth_gradient_executes_in_the_besl_vm(
 /// Verifies an evaluation pipeline is specialized for its phase, the project's tile threshold, and its static values,
 /// each at its reserved ID, and a closest-hit shader for its static values alone, at the same IDs.
 #[test]
-pub(super) fn evaluation_specializations_hold_the_phase_the_tile_threshold_and_the_static_values() {
+pub(super) fn evaluation_specializations_hold_the_tile_threshold_and_the_static_values() {
 	let values: [Option<&[f32]>; 3] = [Some(&[0.5]), None, Some(&[1.0, 2.0, 3.0])];
 	let variables = [
 		SpecializationConstant {
@@ -862,12 +868,8 @@ pub(super) fn evaluation_specializations_hold_the_phase_the_tile_threshold_and_t
 
 	assert_eq!(hit_specializations(&values), variables);
 	assert_eq!(
-		evaluation_specializations(AlphaMode::Blend, 64, &values),
+		evaluation_specializations(64, &values),
 		[
-			SpecializationConstant {
-				id: TRANSPARENT_SPECIALIZATION_ID,
-				value: SpecializationValue::Bool(true),
-			},
 			SpecializationConstant {
 				id: TILE_THRESHOLD_SPECIALIZATION_ID,
 				value: SpecializationValue::U32(64),
@@ -929,7 +931,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 	root.add(
 		common_shader_module()
 			.into_iter()
-			.chain(visibility_shader_module(false))
+			.chain(visibility_shader_module(false, false))
 			.collect(),
 	);
 	// The counts are atomic, so the results buffer is read-write.

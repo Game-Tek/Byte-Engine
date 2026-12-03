@@ -57,11 +57,17 @@ backend:
 
 | Interface field | Vulkan GLSL | HLSL | MSL |
 | --- | --- | --- | --- |
-| `position` | `gl_Position` | `SV_Position` | `[[position]]` |
+| `position` | `invariant gl_Position` | `precise SV_Position` | `[[position, invariant]]` |
 | `render_target_array_index` | `gl_Layer` | `SV_RenderTargetArrayIndex` | `[[render_target_array_index]]` |
 
 Only a vertex stage returns `render_target_array_index`. On Vulkan, it needs the
 `shaderOutputLayer` device feature.
+
+A raster position is invariant, in vertex and mesh stages alike: two shaders
+that compute a position with the same statements from the same inputs compute
+it as the platform's invariance rules require, even when the rest of the two
+shaders differs. Metal libraries compile with invariance preserved, as
+`[[invariant]]` requires.
 
 An `output` record describes final fragment attachments. Declaration order sets
 the color attachment locations, starting at `0`.

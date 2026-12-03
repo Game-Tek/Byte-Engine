@@ -323,7 +323,11 @@ impl<'p> Generator<'p> {
 					glsl_block,
 					"layout(triangles,max_vertices={maximum_vertices},max_primitives={maximum_primitives}) out;"
 				);
+				// Raster positions are invariant, so a second draw over the same triangles reaches the depth a first one wrote.
+				glsl_block.push_str("out gl_MeshPerVertexEXT{invariant vec4 gl_Position;}gl_MeshVerticesEXT[];\n");
 			}
+			// Raster positions are invariant, so a second draw over the same triangles reaches the depth a first one wrote.
+			Stages::Vertex => glsl_block.push_str("invariant gl_Position;\n"),
 			_ => {}
 		}
 

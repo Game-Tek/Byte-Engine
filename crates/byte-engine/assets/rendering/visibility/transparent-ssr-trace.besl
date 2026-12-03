@@ -1,9 +1,10 @@
-// Traces half-resolution screen-space reflections for deferred transparent surfaces, blending with the prefiltered
-// environment specular cubemap and writing pre-exposed reflected radiance to `transparent_reflections.reflection_output`.
+// Traces half-resolution screen-space reflections for the blended surfaces the transparent phase drew, blending with the
+// prefiltered environment specular cubemap and writing pre-exposed reflected radiance to
+// `transparent_reflections.reflection_output`. A block whose first pixel no blended surface covers keeps the depth of
+// zero the render pass cleared it to, and traces nothing.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
-use ::byte_engine::rendering::visibility::layouts::visibility_buffer::*;
 use ::byte_engine::rendering::visibility::layouts::material_evaluation::*;
 use ::byte_engine::rendering::visibility::layouts::transparent_reflections::*;
 
@@ -265,7 +266,6 @@ horizon_occlusion: fn (reflection: vec3f, geometric_normal: vec3f) -> f32 {
 main: fn (
 	input: StageInput,
 	scene: Scene,
-	visibility_buffer: VisibilityBuffer,
 	material_evaluation: MaterialEvaluation,
 	transparent_reflections: TransparentReflections
 ) -> void {
@@ -274,13 +274,14 @@ main: fn (
 	if (half_pixel.x >= half_extent.x || half_pixel.y >= half_extent.y) {
 		return;
 	}
-	let full_extent: vec2u = image_size(visibility_buffer.visibility);
-	let full_pixel: vec2u = vec2u(min(half_pixel.x * 2, full_extent.x - 1), min(half_pixel.y * 2, full_extent.y - 1));
-	let visibility_id: u32 = image_load_u32(visibility_buffer.visibility, full_pixel);
-	if (visibility_id == VISIBILITY_EMPTY) {
+	// The sky's reversed depth is zero too, and no blended surface lies there.
+	let depth: f32 = image_load(transparent_reflections.reflection_depth, half_pixel).x;
+	if (depth == 0.0) {
 		write(transparent_reflections.reflection_output, half_pixel, vec4f(0.0, 0.0, 0.0, 0.0));
 		return;
 	}
+	let full_extent: vec2u = texture_size(transparent_reflections.opaque_depth);
+	let full_pixel: vec2u = vec2u(min(half_pixel.x * 2, full_extent.x - 1), min(half_pixel.y * 2, full_extent.y - 1));
 	let ray_data: vec4f = image_load(transparent_reflections.reflection_ray, half_pixel);
 	let spec_data: vec4f = image_load(transparent_reflections.reflection_specular, half_pixel);
 	let reflection_direction: vec3f = octahedral_decode(vec2f(ray_data.x, ray_data.y));
@@ -288,7 +289,6 @@ main: fn (
 	let roughness: f32 = spec_data.w;
 	let specular_weight: vec3f = vec3f(spec_data.x, spec_data.y, spec_data.z);
 
-	let depth: f32 = image_load(transparent_reflections.reflection_depth, half_pixel).x;
 	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(full_pixel, full_extent);
 	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);

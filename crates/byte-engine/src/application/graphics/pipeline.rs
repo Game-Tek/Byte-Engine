@@ -309,8 +309,12 @@ impl GraphicsApplication {
 	/// remapped `main` output. Use `render.pass.bloom` to enable or bypass it at runtime, and `render.bloom.pixel-weights`
 	/// to choose how its prefilter averages the scene.
 	pub fn setup_bloom_render_pass(&mut self, settings: BloomPassSettings) {
+		use rendering::render_passes::camera_effects::bloom::{BloomComposite, BloomCompositePass};
+
 		let bloom = Bloom::new(settings, self.configure("render.bloom."));
 		self.renderer.add_render_pass(bloom, rendering::SinkScope::All);
+		self.renderer
+			.add_pixel_step(BloomCompositePass::PIPELINE, BloomComposite { settings });
 	}
 
 	/// Installs depth of field for every current and future render sink.
@@ -385,10 +389,10 @@ impl GraphicsApplication {
 	/// none of them smooths the grain away, and before [`GraphicsApplication::setup_ui_render_pass`], so the UI stays clean. Use
 	/// `render.pass.film-grain` to enable or bypass it at runtime.
 	pub fn setup_film_grain_render_pass(&mut self, settings: rendering::render_passes::camera_effects::film_grain::FilmGrainPassSettings) {
-		self.renderer.add_render_pass(
-			rendering::render_passes::camera_effects::film_grain::FilmGrain { settings },
-			rendering::SinkScope::All,
-		);
+		use rendering::render_passes::camera_effects::film_grain::{FilmGrain, FilmGrainPass};
+
+		self.renderer
+			.add_pixel_step(FilmGrainPass::PIPELINE, FilmGrain { settings });
 	}
 
 	/// Installs exposure, white balance, tone curve, split tone, and saturation correction for every render sink.

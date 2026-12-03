@@ -472,6 +472,30 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn post_process_fusion_chains_link_and_flatten_to_one_set() {
+		let builtins = besl::Builtins::new();
+		for chain in [
+			&[
+				"bloom/blend.besl",
+				"color-correction/correct.besl",
+				"color-grading/baked.besl",
+				"film_grain/apply.besl",
+			][..],
+			&[
+				"height-fog.besl",
+				"bloom/blend.besl",
+				"color-correction/correct.besl",
+				"color-grading/baked.besl",
+				"film_grain/apply.besl",
+			][..],
+		] {
+			let mut linked = link_pixel_chain(&builtins, chain);
+			linked.flatten_descriptor_sets();
+			assert!(linked.get_main().is_some(), "chain {chain:?} should have a generated `main`");
+		}
+	}
+
 	/// The longest matching fusion takes the steps, a pass between steps ends their run, a fusion matches only its
 	/// steps in order, and a step no fusion takes runs alone.
 	#[test]

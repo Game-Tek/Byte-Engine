@@ -122,7 +122,9 @@ impl AssetHandler for FusionAssetHandler {
 			.map_err(|error| fail(format!("Fusion '{fusion_id}' could not be generated: {error}")))?;
 		let program = chain_program(&wrapper, &modules, context.program_transform())
 			.map_err(|error| fail(format!("Fusion '{fusion_id}' could not be generated: {error}")))?;
-		let settings = ShaderGenerationSettings::tile(tile, local_size).name(shader_id.clone());
+		let settings = ShaderGenerationSettings::tile(tile, local_size)
+			.name(shader_id.clone())
+			.flatten_sets(true);
 		let prepared = context.prepare_shader(program, &settings).map_err(|error| {
 			fail(format!(
 				"Fusion '{fusion_id}' could not be linked: {error} The most likely cause is two steps whose shaders declare the same name. Rename one of them."

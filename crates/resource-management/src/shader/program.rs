@@ -319,11 +319,22 @@ impl ShaderCompiler for PlatformShaderCompilerAdapter {
 /// platform runs it as, which differs from `stage` only for a `Tile` shader on a platform without tile functions.
 ///
 /// `name` names the layout of the descriptors the shader declares itself; layers name their own by their paths.
+#[cfg(test)]
 pub(crate) fn prepare_shader<'b>(
 	builtins: &'b besl::Builtins,
 	parsed: besl::parser::Node<'_>,
 	name: &str,
 	stage: Stages,
+) -> Result<(besl::Program<'b>, ShaderInterface, Stages), String> {
+	prepare_shader_with_options(builtins, parsed, name, stage, false)
+}
+
+fn prepare_shader_with_options<'b>(
+	builtins: &'b besl::Builtins,
+	parsed: besl::parser::Node<'_>,
+	name: &str,
+	stage: Stages,
+	flatten_sets: bool,
 ) -> Result<(besl::Program<'b>, ShaderInterface, Stages), String> {
 	let mut program = besl::lex(builtins, parsed).map_err(|error| {
 		format!("Failed to link BESL source ({error:?}). The most likely cause is an unresolved or invalid shader declaration.")
@@ -332,6 +343,10 @@ pub(crate) fn prepare_shader<'b>(
 	program.get_main().ok_or_else(|| {
 		"Missing BESL main function. The most likely cause is that the shader does not declare `main`.".to_string()
 	})?;
+
+	if flatten_sets {
+		program.flatten_descriptor_sets();
+	}
 
 	// A tile shader's outputs are reflected first. Platforms without tile functions then turn them into storage images,
 	// which the set evaluation below reflects as one more set.
@@ -382,10 +397,12 @@ pub(crate) fn prepare_besl_shader(
 	parsed: besl::parser::Node<'_>,
 	settings: &ShaderGenerationSettings,
 ) -> Result<PreparedBeslShader, String> {
-	let (mut program, mut interface, stage) = prepare_shader(builtins, parsed, &settings.name, settings.stage)?;
+	let (mut program, mut interface, stage) =
+		prepare_shader_with_options(builtins, parsed, &settings.name, settings.stage, settings.flatten_sets)?;
 	let settings = ShaderGenerationSettings {
 		stage,
 		name: settings.name.clone(),
+		flatten_sets: settings.flatten_sets,
 	};
 	let mut lowered = PlatformShaderCompiler::new().lower(&settings, &mut program)?;
 	if let Some(tile) = &mut interface.tile {

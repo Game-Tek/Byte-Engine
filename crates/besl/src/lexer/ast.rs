@@ -19,6 +19,11 @@ impl NodeId {
 	pub(crate) fn index(self) -> usize {
 		self.0 as usize
 	}
+
+	/// Reconstructs a node id from its dense position in its program.
+	pub(crate) fn from_index(index: usize) -> Self {
+		Self(index as u32)
+	}
 }
 
 /// The `Name` struct is an identifier interned in one [`Program`], such as a function, type, member, or local name.
@@ -342,6 +347,11 @@ impl<'b> Program<'b> {
 	}
 
 	/// Moves `node` into the program and returns its id. The node is not reachable until a container holds the id;
+	/// Returns the number of nodes in the program, matching the dense indices of [`NodeId`].
+	pub(crate) fn node_count(&self) -> usize {
+		self.nodes.len()
+	}
+
 	/// see [`Node::add_child`].
 	pub fn add(&mut self, mut node: Node) -> NodeId {
 		// A buffer whose only member is a fixed array is stored as a flat array binding, so every backend handles one

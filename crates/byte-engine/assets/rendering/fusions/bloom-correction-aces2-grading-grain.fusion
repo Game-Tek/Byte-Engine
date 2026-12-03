@@ -1,0 +1,10 @@
+{
+	"$schema": "../../schemas/fusion.schema.json",
+	"name": "Bloom, Color Correction, ACES 2 Grading, and Film Grain",
+	"steps": [
+		"byte_engine/rendering/bloom/blend.pipeline",
+		"byte_engine/rendering/color-correction/correct.pipeline",
+		"byte_engine/rendering/color-grading/aces2.pipeline",
+		"byte_engine/rendering/film_grain/apply.pipeline"
+	]
+}

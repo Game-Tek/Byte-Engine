@@ -90,13 +90,17 @@ pub fn wrapper(steps: &[&str], modules: &[LoadedModule]) -> Result<String, Strin
 			steps.len()
 		));
 	}
-	let layers = steps
+	let steps_info = steps
 		.iter()
 		.enumerate()
-		.map(|(index, source)| step_layer(index, source, modules))
+		.map(|(index, source)| inspect_step(index, source, modules))
 		.collect::<Result<Vec<_>, _>>()?;
 	// Backends emit every descriptor by its own name, so no two steps' layers may share one.
-	let descriptors = layers.iter().flatten().flat_map(|(_, names)| names).collect::<Vec<_>>();
+	let descriptors = steps_info
+		.iter()
+		.filter_map(|info| info.layer.as_ref())
+		.flat_map(|(_, names)| names)
+		.collect::<Vec<_>>();
 	if let Some(name) = descriptors
 		.iter()
 		.enumerate()
@@ -108,50 +112,71 @@ pub fn wrapper(steps: &[&str], modules: &[LoadedModule]) -> Result<String, Strin
 		));
 	}
 
-	let paths = layers
-		.into_iter()
-		.map(|layer| layer.map(|(path, _)| path))
-		.collect::<Vec<_>>();
-	Ok(wrapper_source(&paths))
+	Ok(wrapper_source(&steps_info))
 }
 
-/// Writes the wrapper's source for steps that take `layers`, by index: the path of each step's layer type, if any.
-fn wrapper_source(layers: &[Option<String>]) -> String {
+/// The `StepInfo` struct records what one pixel shader in a chain needs from the generated wrapper.
+struct StepInfo {
+	layer: Option<(String, Vec<String>)>,
+	/// Whether the step declares `workgroup` storage and therefore requires every lane of a partial edge tile to enter
+	/// it uniformly for workgroup barriers.
+	uses_workgroup: bool,
+}
+
+/// Writes the wrapper's source for `steps`, in order.
+fn wrapper_source(steps: &[StepInfo]) -> String {
 	use std::fmt::Write as _;
 
-	let masked = layers.len() > 1;
-	let mut source = declarations(layers.len());
+	let masked = steps.len() > 1;
+	let has_workgroup = steps.iter().any(|step| step.uses_workgroup);
+	let mut source = declarations(steps.len());
 	source.push_str("\nsource: descriptor<{ type: Texture2D, binding: 0, access: read }>;\nresult: output<vec4f, 0>;\n");
 	if masked {
 		source.push_str("push_constant: push_constant {\n\tsteps: u32,\n}\n");
 	}
 
 	source.push_str("\nmain: fn (input: StageInput");
-	for (index, layer) in layers.iter().enumerate() {
-		if let Some(layer) = layer {
+	for (index, step) in steps.iter().enumerate() {
+		if let Some((layer, _)) = &step.layer {
 			let _ = write!(source, ", layer_{index}: {layer}");
 		}
 	}
-	source.push_str(
-		") -> void {\n\tlet coordinate: vec2u = input.thread_id;\n\tlet extent: vec2u = input.extent;\n\tif (coordinate.x >= extent.x || coordinate.y >= extent.y) {\n\t\treturn;\n\t}\n\tlet color: vec4f = fetch(source, coordinate);\n",
-	);
-	for (index, layer) in layers.iter().enumerate() {
-		let layer = layer.as_ref().map_or(String::new(), |_| format!(", layer_{index}"));
+	source.push_str(") -> void {\n\tlet coordinate: vec2u = input.thread_id;\n\tlet extent: vec2u = input.extent;\n");
+	if has_workgroup {
+		source.push_str(
+			"\tlet in_bounds: bool = coordinate.x < extent.x && coordinate.y < extent.y;\n\tlet color: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);\n\tif (in_bounds) {\n\t\tcolor = fetch(source, coordinate);\n\t}\n",
+		);
+	} else {
+		source.push_str(
+			"\tif (coordinate.x >= extent.x || coordinate.y >= extent.y) {\n\t\treturn;\n\t}\n\tlet color: vec4f = fetch(source, coordinate);\n",
+		);
+	}
+	for (index, step) in steps.iter().enumerate() {
+		let layer = step.layer.as_ref().map_or(String::new(), |_| format!(", layer_{index}"));
 		let call = format!(
 			"color = step_{index}::{}(color, coordinate, extent{layer});",
 			ENTRY_NAMES[index]
 		);
+		let guarded_call = if has_workgroup && !step.uses_workgroup {
+			format!("if (in_bounds) {{ {call} }}")
+		} else {
+			call
+		};
 		if masked {
 			let _ = writeln!(
 				source,
-				"\tif ((push_constant.steps & {}) != 0) {{\n\t\t{call}\n\t}}",
+				"\tif ((push_constant.steps & {}) != 0) {{\n\t\t{guarded_call}\n\t}}",
 				1u32 << index
 			);
 		} else {
-			let _ = writeln!(source, "\t{call}");
+			let _ = writeln!(source, "\t{guarded_call}");
 		}
 	}
-	source.push_str("\twrite(result, coordinate, color);\n}\n");
+	if has_workgroup {
+		source.push_str("\tif (in_bounds) {\n\t\twrite(result, coordinate, color);\n\t}\n}\n");
+	} else {
+		source.push_str("\twrite(result, coordinate, color);\n}\n");
+	}
 	source
 }
 
@@ -209,9 +234,9 @@ fn top_level<'n, 'a>(program: &'n Node<'a>) -> &'n [Node<'a>] {
 	}
 }
 
-/// Checks that step `index`, whose shader source is `source`, follows the pixel shader rules, and returns the path its
-/// layer type has from the chain's wrapper with the names of the layer's descriptors, or `None` when it takes no layer.
-fn step_layer(index: usize, source: &str, modules: &[LoadedModule]) -> Result<Option<(String, Vec<String>)>, String> {
+/// Checks that step `index`, whose shader source is `source`, follows the pixel shader rules, and returns its layer
+/// metadata and whether it declares workgroup storage.
+fn inspect_step(index: usize, source: &str, modules: &[LoadedModule]) -> Result<StepInfo, String> {
 	let invalid = |problem: &str, fix: &str| {
 		format!(
 			"Step {index} of a pixel chain {problem} The most likely cause is a step shader that doesn't follow the pixel shader rules. {fix} See {}.",
@@ -227,11 +252,7 @@ fn step_layer(index: usize, source: &str, modules: &[LoadedModule]) -> Result<Op
 	if let Some(own) = declarations.iter().find(|node| {
 		matches!(
 			node.node(),
-			Nodes::Binding { .. }
-				| Nodes::Descriptor { .. }
-				| Nodes::Output { .. }
-				| Nodes::PushConstant { .. }
-				| Nodes::Workgroup { .. }
+			Nodes::Binding { .. } | Nodes::Descriptor { .. } | Nodes::Output { .. } | Nodes::PushConstant { .. }
 		)
 	}) {
 		return Err(invalid(
@@ -239,6 +260,9 @@ fn step_layer(index: usize, source: &str, modules: &[LoadedModule]) -> Result<Op
 			"Move the resource into the layer `pixel` takes.",
 		));
 	}
+	let uses_workgroup = declarations
+		.iter()
+		.any(|node| matches!(node.node(), Nodes::Workgroup { .. }));
 
 	let Some(Nodes::Function { params, return_type, .. }) =
 		declarations.iter().find(|node| node.name() == Some("pixel")).map(Node::node)
@@ -271,7 +295,10 @@ fn step_layer(index: usize, source: &str, modules: &[LoadedModule]) -> Result<Op
 		));
 	}
 	let Some(Some(layer)) = types.get(3) else {
-		return Ok(None);
+		return Ok(StepInfo {
+			layer: None,
+			uses_workgroup,
+		});
 	};
 
 	let (path, members) = resolve_layer(index, layer, declarations, modules).ok_or_else(|| {
@@ -281,7 +308,10 @@ fn step_layer(index: usize, source: &str, modules: &[LoadedModule]) -> Result<Op
 		)
 	})?;
 	match members {
-		LayerMembers::Descriptors(names) => Ok(Some((path, names))),
+		LayerMembers::Descriptors(names) => Ok(StepInfo {
+			layer: Some((path, names)),
+			uses_workgroup,
+		}),
 		LayerMembers::Empty => Err(invalid(
 			&format!("takes `{layer}`, which has no descriptors."),
 			"Add the step's descriptors to the layer, or leave the layer out of `pixel`.",
@@ -429,6 +459,28 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, grain: Grain) -> vec4
 		let (wrapper, _) = assemble(&[HALVE_STEP], read).expect("one step should assemble");
 		assert!(!wrapper.contains("push_constant"), "one step needs no step mask:\n{wrapper}");
 		link(&builtins, &[HALVE_STEP]).expect("one step should link");
+	}
+
+	#[test]
+	fn workgroup_step_links_with_uniform_control_flow_and_flattens_to_one_set() {
+		const WORKGROUP_STEP: &str = r#"
+scratch: workgroup<f32, 256>;
+pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u) -> vec4f {
+	let lane: u32 = (coordinate.y % 16) * 16 + (coordinate.x % 16);
+	scratch[lane] = color.x;
+	workgroup_barrier();
+	return vec4f(scratch[lane], color.y, color.z, color.w);
+}
+"#;
+		let builtins = besl::Builtins::new();
+		let (wrapper, _) = assemble(&[LUT_STEP, GRAIN_STEP, WORKGROUP_STEP], read).expect("workgroup chain should assemble");
+		assert!(wrapper.contains("let in_bounds: bool"), "expected barrier-safe wrapper:\n{wrapper}");
+		let mut linked = link(&builtins, &[LUT_STEP, GRAIN_STEP, WORKGROUP_STEP]).expect("workgroup chain should link");
+		linked.flatten_descriptor_sets();
+		let sets = crate::shader::besl::evaluation::collect_set_nodes(&linked, &linked.root())
+			.expect("flattened bindings should reflect");
+		assert_eq!(sets.len(), 1, "flattened fusion should occupy one descriptor set");
+		assert_eq!(sets[0].nodes.len(), 4, "source + lut_texture + parameters + grain");
 	}
 
 	/// Verifies each chain the backends can't fuse into one shader is rejected with the error that names its fault.

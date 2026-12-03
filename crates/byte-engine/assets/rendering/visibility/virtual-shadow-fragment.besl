@@ -14,18 +14,18 @@ main: fn (
 	occlusion: Occlusion,
 	pages: VirtualShadowPages,
 	pipeline_input: interface {
-		level: u32,
-		texel: vec3f,
+		out_level: u32,
+		out_texel: vec3f,
 	},
 ) -> void {
-	let texel: vec2u = vec2u(u32(pipeline_input.texel.x), u32(pipeline_input.texel.y));
+	let texel: vec2u = vec2u(u32(pipeline_input.out_texel.x), u32(pipeline_input.out_texel.y));
 	let page: vec2u = vec2u(texel.x / VIRTUAL_SHADOW_PAGE_TEXELS, texel.y / VIRTUAL_SHADOW_PAGE_TEXELS);
-	let slot: u32 = virtual_shadow_slot(pages.page_frame.origin_pages[pipeline_input.level], pipeline_input.level, page);
+	let slot: u32 = virtual_shadow_slot(pages.page_frame.origin_pages[pipeline_input.out_level], pipeline_input.out_level, page);
 	let entry: u32 = atomic_load(pages.page_table.entries[slot]);
 	if ((entry & (PAGE_ALLOCATED | PAGE_DIRTY)) != (PAGE_ALLOCATED | PAGE_DIRTY)) {
 		return;
 	}
 	let physical: vec2u = virtual_shadow_physical_origin(pages.page_frame.pool_pages_per_row, entry & PAGE_PHYSICAL_MASK)
 		+ vec2u(texel.x % VIRTUAL_SHADOW_PAGE_TEXELS, texel.y % VIRTUAL_SHADOW_PAGE_TEXELS);
-	image_atomic_max(pages.pool, physical, encode_virtual_shadow_depth(pipeline_input.texel.z));
+	image_atomic_max(pages.pool, physical, encode_virtual_shadow_depth(pipeline_input.out_texel.z));
 }

@@ -23,6 +23,11 @@ use crate::types::{AlphaMode, ShaderTypes};
 /// renderer.
 /// Generators write node values with [`bemx::besl::Lowering`].
 pub trait ProgramGenerator: Send + Sync {
+	/// Returns the producer asset to link against when this generator bakes a raster fragment.
+	fn raster_producer(&self) -> Option<&str> {
+		None
+	}
+
 	/// Returns a fingerprint of everything that decides what the generator builds besides a material's graph and
 	/// parameters and the module files it brings in: its code and its configuration, such as the features it builds in.
 	///
@@ -341,6 +346,35 @@ pub(crate) fn prepare_shader<'b>(
 	};
 	let stage = PlatformShaderLanguage::current_platform().lower_stage(stage, name, &mut program)?;
 
+	// Reflect the declarations that reach the entry point, using the same dependency walk as the backends.
+	let raster_main = matches!(stage, Stages::Vertex | Stages::Mesh { .. } | Stages::Fragment)
+		.then(|| program.get_main().unwrap());
+	let varyings = raster_main
+		.into_iter()
+		.flat_map(|main| crate::shader::generator::ordered_shader_nodes(&program, &main, "BESL"))
+		.filter_map(|node| {
+			let (name, format, location, per_primitive) = match (stage, program[&node].node()) {
+				(Stages::Vertex | Stages::Mesh { .. }, besl::Nodes::Output { name, format, location, per_vertex, .. }) =>
+					(*name, *format, *location, matches!(stage, Stages::Mesh { .. }) && !*per_vertex),
+				(Stages::Fragment, besl::Nodes::Input { name, format, location, per_primitive }) =>
+					(*name, *format, *location, *per_primitive),
+				_ => return None,
+			};
+			let name = program.text(name);
+			if besl::is_position_output(name)
+				|| besl::is_render_target_array_index_output(name)
+				|| matches!(name, besl::PIXEL_BUILTIN | besl::PRIMITIVE_INDEX_BUILTIN)
+			{
+				return None;
+			}
+			Some(crate::resources::shading::material::RasterVarying {
+				name: name.to_owned(),
+				format: program.name(format)?.to_owned(),
+				location,
+				per_primitive,
+			})
+		})
+		.collect();
 	let evaluation = ProgramEvaluation::from_program(&mut program)?;
 	let ray_payload = evaluation.ray_payload().cloned();
 	let sets = evaluation
@@ -352,6 +386,7 @@ pub(crate) fn prepare_shader<'b>(
 	Ok((
 		program,
 		ShaderInterface {
+			varyings,
 			workgroup_size: stage.local_size().map(|local_size| local_size.as_tuple()),
 			sets,
 			ray_payload,
@@ -401,6 +436,19 @@ pub(crate) fn prepare_besl_shader(
 }
 
 impl PreparedBeslShader {
+	/// Checks a paired fragment against its producer and applies the producer's register layout before DXC runs.
+	pub(crate) fn link_fragment(&mut self, producer: &Shader) -> Result<(), String> {
+		self.interface.validate_fragment_inputs(producer)?;
+		if PlatformShaderLanguage::current_platform().is_hlsl() {
+			crate::shader::besl::backends::hlsl::link_fragment_inputs(
+				&mut self.lowered.source,
+				&self.interface.varyings,
+				&producer.interface.varyings,
+			);
+		}
+		Ok(())
+	}
+
 	/// Keeps `source`, the BESL the shader was prepared from, so a bake interceptor can receive it with the binary.
 	pub(crate) fn keep_source(&mut self, source: Option<String>) {
 		self.source = source;

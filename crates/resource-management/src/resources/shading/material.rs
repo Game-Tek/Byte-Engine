@@ -573,6 +573,8 @@ fn layout_identity(bindings: &[Binding]) -> u64 {
 /// descriptor set layouts it declares.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShaderInterface {
+	/// Named vertex or mesh outputs and fragment inputs, excluding hardware built-ins.
+	pub varyings: Vec<RasterVarying>,
 	pub workgroup_size: Option<(u32, u32, u32)>,
 	/// The descriptor set layouts the shader declares: one per layer with descriptors its `main` takes, in parameter
 	/// order, then its own.
@@ -583,6 +585,16 @@ pub struct ShaderInterface {
 	pub ray_payload: Option<crate::shader::besl::evaluation::RayPayload>,
 	/// The tile and the outputs of a `Tile` shader; `None` for every other stage.
 	pub tile: Option<TileInterface>,
+}
+
+/// The `RasterVarying` struct preserves a named raster interface slot across shader baking.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct RasterVarying {
+	pub name: String,
+	pub format: String,
+	pub location: u8,
+	/// Mesh shaders emit per-primitive outputs after their per-vertex outputs.
+	pub per_primitive: bool,
 }
 
 /// The `TileInterface` struct records what a render pass needs to run a `Tile` shader: the tile it runs on and the
@@ -622,9 +634,31 @@ pub struct TileOutput {
 }
 
 impl ShaderInterface {
+	/// Checks that every fragment varying has a same-named output of the same type in the producer.
+	pub(crate) fn validate_fragment_inputs(&self, producer: &Shader) -> Result<(), String> {
+		for input in &self.varyings {
+			if !producer.interface.varyings.iter().any(|output| {
+				output.link_name() == input.link_name() && output.format == input.format && output.per_primitive == input.per_primitive
+			}) {
+				return Err(format!(
+					"Fragment input '{}' of type '{}' cannot link to '{}'. The most likely cause is a missing or incompatible producer output. Declare a matching output in the producer or change the fragment input.",
+					input.name, input.format, producer.id
+				));
+			}
+		}
+		Ok(())
+	}
+
 	/// Returns every binding of every set, the flat interface a backend without native per-layout sets consumes.
 	pub fn bindings(&self) -> impl Iterator<Item = &Binding> {
 		self.sets.iter().flat_map(|set| &set.bindings)
+	}
+}
+
+impl RasterVarying {
+	/// Returns the authored varying name, without the prefix BESL adds when flattening an interface.
+	pub(crate) fn link_name(&self) -> &str {
+		self.name.strip_prefix("_besl_interface_").unwrap_or(&self.name)
 	}
 }
 

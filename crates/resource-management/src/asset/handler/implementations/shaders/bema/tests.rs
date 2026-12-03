@@ -32,6 +32,7 @@ impl ShaderCompiler for TestShaderCompiler {
 					id: id.to_string(),
 					stage: shader.stage(),
 					interface: ShaderInterface {
+						varyings: Vec::new(),
 						workgroup_size: Some((128, 0, 0)),
 						sets: vec![SetInterface::with_bindings(
 							"material",

@@ -948,6 +948,7 @@ mod debug_tests {
 							id: id.to_string(),
 							stage: ShaderTypes::Compute,
 							interface: ShaderInterface {
+								varyings: Vec::new(),
 								workgroup_size: None,
 								sets: Vec::new(),
 								ray_payload: None,
@@ -990,6 +991,7 @@ mod debug_tests {
 							id: id.to_string(),
 							stage: ShaderTypes::Compute,
 							interface: ShaderInterface {
+								varyings: Vec::new(),
 								workgroup_size: None,
 								sets: Vec::new(),
 								ray_payload: None,

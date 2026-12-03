@@ -3,15 +3,15 @@ main: fn (
 	// The mesh stage writes the instance once per vertex, the same for every vertex of a triangle, and the primitive
 	// once per primitive.
 	pipeline_input: interface {
-		instance_index: u32,
-		primitive_index: primitive<u32>,
+		out_instance_index: u32,
+		out_primitive_index: primitive<u32>,
 	},
 ) -> output {
 	primitive_index: u32,
 	instance_index: u32,
 } {
 	return {
-		primitive_index: pipeline_input.primitive_index,
-		instance_index: pipeline_input.instance_index,
+		primitive_index: pipeline_input.out_primitive_index,
+		instance_index: pipeline_input.out_instance_index,
 	};
 }

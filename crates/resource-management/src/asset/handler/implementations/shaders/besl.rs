@@ -501,6 +501,7 @@ mod tests {
 						id: id.to_string(),
 						stage: shader.stage(),
 						interface: ShaderInterface {
+							varyings: Vec::new(),
 							workgroup_size: Some((8, 8, 1)),
 							sets: vec![SetInterface::with_bindings(
 								"passes/resolve.besl",

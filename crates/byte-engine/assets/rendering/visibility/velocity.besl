@@ -1,5 +1,5 @@
 // Writes each pixel's velocity: where its surface point shows this frame less where it showed in the previous frame,
-// both under the views without jitter, in pixels, and the point's previous linear view depth.
+// both under the views without jitter, in pixels.
 //
 // The point comes from the opaque layer's depth under the jittered view the scene rasterized through. Its barycentrics
 // on the triangle the visibility buffer names place it on the same triangle as this frame and the previous frame posed
@@ -62,8 +62,7 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	if (visibility_id == VISIBILITY_EMPTY || device_depth <= 0.0) {
 		let previous_clip: vec4f = velocity.parameters.background_to_previous_clip * vec4f(ndc.x, ndc.y, 0.0, 1.0);
 		let motion: vec2f = center - velocity.parameters.jitter - clip_to_pixel(previous_clip, extent);
-		let far: f32 = velocity.parameters.far;
-		write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, far, far));
+		write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, 0.0, 0.0));
 		return;
 	}
 
@@ -91,7 +90,7 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 		let current_clip: vec4f = velocity.parameters.current_view_projection * vec4f(point.x, point.y, point.z, 1.0);
 		let previous_clip: vec4f = velocity.parameters.previous_view_projection * vec4f(point.x, point.y, point.z, 1.0);
 		let motion: vec2f = clip_to_pixel(current_clip, extent) - clip_to_pixel(previous_clip, extent);
-		write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, previous_clip.w, current_clip.w));
+		write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, 0.0, 0.0));
 		return;
 	}
 
@@ -128,6 +127,5 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let current_clip: vec4f = velocity.parameters.current_view_projection * vec4f(current_point.x, current_point.y, current_point.z, 1.0);
 	let previous_clip: vec4f = velocity.parameters.previous_view_projection * vec4f(previous_point.x, previous_point.y, previous_point.z, 1.0);
 	let motion: vec2f = clip_to_pixel(current_clip, extent) - clip_to_pixel(previous_clip, extent);
-	let depth_clip: vec4f = velocity.parameters.current_view_projection * vec4f(point.x, point.y, point.z, 1.0);
-	write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, previous_clip.w, depth_clip.w));
+	write(velocity.velocity_output, pixel, vec4f(motion.x, motion.y, 0.0, 0.0));
 }

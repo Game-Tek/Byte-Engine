@@ -288,6 +288,9 @@ pub(crate) fn validate_raster_builtins(program: &besl::Program, stage: &Stages, 
 			besl::Nodes::Output { name, format, .. } if besl::is_render_target_array_index_output(program.text(*name)) => {
 				(vertex, format, "u32")
 			}
+			besl::Nodes::Output { name, format, .. } if besl::is_fragment_depth_output(program.text(*name)) => {
+				(matches!(stage, Stages::Fragment), format, "f32")
+			}
 			_ => continue,
 		};
 		if !in_stage || program.name(*format) != Some(expected) {

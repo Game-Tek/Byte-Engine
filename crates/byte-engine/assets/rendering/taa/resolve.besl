@@ -5,8 +5,9 @@
 // - The velocity comes from the nearest surface of the 3 x 3 pixels around the pixel (FSR 2, INSIDE), so the edge of
 //   a moving object follows the object instead of the background behind it.
 // - History that falls off screen, or that something stood in front of in the previous frame, is dropped: the
-//   previous frame's depth around the reprojected point must reach the surface's previous depth (FSR 2). Both are the
-//   opaque layer's, from `Velocity`, because blended surfaces later overwrite `Depth` without moving the velocity.
+//   previous frame's depth around the reprojected point must reach the surface's previous depth (FSR 2). Both come
+//   from `Depth`, which holds the opaque layer all frame: the surface's previous depth is its current depth reprojected
+//   as if it stood still, so a surface moving away fast can lose its history.
 // - The history is clipped toward the center of the current neighborhood's box in YCoCg (Pedersen, INSIDE), the box
 //   being the variance box μ ± γσ (Salvi, GDC 2016) inside the 3 x 3 minimum and maximum.
 // - The history's weight falls with the luma difference (INSIDE) as a pixel starts to move, with speed, for a young
@@ -23,13 +24,20 @@
 // of its own.
 
 TaaParameters: struct {
+	// Row 3 of the previous view-projection times the inverse of this frame's jittered one. Dotted with a render pixel's
+	// (ndc x, ndc y, device depth, 1) and scaled by its linear depth, it gives the linear depth the surface had in the
+	// previous frame, had it stood still.
+	previous_depth_row: vec4f,
+	// This frame's and the previous frame's reversed device depth to linear depth, as x / (d + y).
+	depth_unproject: vec2f,
+	previous_depth_unproject: vec2f,
 	// The history's least and greatest weight, and the variance box's half-width in standard deviations.
 	feedback_min: f32,
 	feedback_max: f32,
 	variance_gamma: f32,
 	// This frame's exposure scale over the previous frame's, which brings the history to this frame's exposure.
 	exposure_ratio: f32,
-	// The render extent, which `scene_texture`, both velocities, and `reactive` have.
+	// The render extent, which `scene_texture`, `velocity`, both depths, and `reactive` have.
 	render_width: f32,
 	render_height: f32,
 	// The frame's jitter in render pixels, x right and y down: a render pixel's sample lies at its center less this.
@@ -50,16 +58,17 @@ TaaParameters: struct {
 }
 
 scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
-// rg: motion in pixels; b and a: the opaque surface's previous and current linear depth.
+// rg: motion in pixels.
 velocity: descriptor<{ type: Texture2D, binding: 1, access: read }>;
-// The previous frame's `Velocity`, whose alpha holds that frame's opaque linear depth.
-previous_velocity: descriptor<{ type: Texture2D, binding: 2, access: read }>;
-reactive: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+// This frame's and the previous frame's opaque reversed device depth.
+depth: descriptor<{ type: Texture2D, binding: 2, access: read }>;
+previous_depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+reactive: descriptor<{ type: Texture2D, binding: 4, access: read }>;
 // The previous frame's history, read through a linear filter by the Catmull-Rom taps.
-history: descriptor<{ type: Texture2D, binding: 4, access: read }>;
-parameters: descriptor<{ type: TaaParameters, binding: 5, access: read, memory: constant }>;
+history: descriptor<{ type: Texture2D, binding: 5, access: read }>;
+parameters: descriptor<{ type: TaaParameters, binding: 6, access: read, memory: constant }>;
 // The renderer's debug target pool, which the shown debug views write; see `debug_views.rs`.
-debug_view_targets: descriptor<{ type: StorageImage, binding: 6, access: write, count: 15 }>;
+debug_view_targets: descriptor<{ type: StorageImage, binding: 7, access: write, count: 15 }>;
 // The replacement for `main`.
 result: output<vec4f, 0>;
 // This frame's history: the result in rgb and the frame count over 255 in alpha.
@@ -85,7 +94,7 @@ TAA_TILE: const u32 = 16;
 TAA_SHARED_SIDE: const u32 = 18;
 TAA_SHARED_COUNT: const u32 = 324;
 
-// Cooperatively cached 18 x 18 neighborhood for native-scale frames: xyz holds weighted YCoCg and w holds `velocity.w`.
+// Cooperatively cached 18 x 18 neighborhood for native-scale frames: xyz holds weighted YCoCg and w the device depth.
 shared_tile: workgroup<vec4f, 324>;
 
 // Returns `color` in YCoCg, divided by 1 + its luma.
@@ -183,8 +192,8 @@ main: fn (input: StageInput) -> void {
 			);
 			let texel: vec4f = fetch(scene_texture, coord);
 			let weighted: vec3f = weigh(vec3f(texel.x, texel.y, texel.z));
-			let depth: f32 = fetch(velocity, coord).w;
-			shared_tile[slot] = vec4f(weighted.x, weighted.y, weighted.z, depth);
+			let device_depth: f32 = fetch(depth, coord).x;
+			shared_tile[slot] = vec4f(weighted.x, weighted.y, weighted.z, device_depth);
 		}
 		workgroup_barrier();
 	}
@@ -201,12 +210,13 @@ main: fn (input: StageInput) -> void {
 	let sample_weight: f32 = 1.0;
 	let current_alpha: f32 = 1.0;
 
-	// The neighborhood's moments in weighted YCoCg, and the nearest surface among the same 3 x 3 pixels.
+	// The neighborhood's moments in weighted YCoCg, and the nearest surface among the same 3 x 3 pixels: the largest
+	// reversed depth, which every sample exceeds.
 	let first_moment: vec3f = vec3f(0.0, 0.0, 0.0);
 	let second_moment: vec3f = vec3f(0.0, 0.0, 0.0);
 	let minimum: vec3f = vec3f(HALF_FLOAT_MAX, HALF_FLOAT_MAX, HALF_FLOAT_MAX);
 	let maximum: vec3f = vec3f(0.0 - HALF_FLOAT_MAX, 0.0 - HALF_FLOAT_MAX, 0.0 - HALF_FLOAT_MAX);
-	let nearest_depth: f32 = HALF_FLOAT_MAX;
+	let nearest_depth: f32 = -1.0;
 	let nearest_pixel: vec2u = pixel;
 	let current_weighted: vec3f = vec3f(0.0, 0.0, 0.0);
 
@@ -225,7 +235,7 @@ main: fn (input: StageInput) -> void {
 				second_moment = second_moment + weighted * weighted;
 				minimum = min(minimum, weighted);
 				maximum = max(maximum, weighted);
-				if (entry.w < nearest_depth) {
+				if (entry.w > nearest_depth) {
 					nearest_depth = entry.w;
 					nearest_dx = dx;
 					nearest_dy = dy;
@@ -266,8 +276,8 @@ main: fn (input: StageInput) -> void {
 				filtered = filtered + weighted * neighbor_weight;
 				filter_total = filter_total + neighbor_weight;
 			}
-			let neighbor_depth: f32 = fetch(velocity, neighbor).w;
-			if (neighbor_depth < nearest_depth) {
+			let neighbor_depth: f32 = fetch(depth, neighbor).x;
+			if (neighbor_depth > nearest_depth) {
 				nearest_depth = neighbor_depth;
 				nearest_pixel = neighbor;
 			}
@@ -288,21 +298,37 @@ main: fn (input: StageInput) -> void {
 	let off_screen: bool = previous_position.x < 0.0 || previous_position.y < 0.0
 		|| previous_position.x > size.x || previous_position.y > size.y;
 
-	// The farthest of the 4 previous depth texels around the reprojected point, which a surface still visible from
-	// there reaches. A still native-scale pixel lands directly on its own previous texel.
+	// History that lands off screen is dropped anyway, so only on-screen history tests for disocclusion.
 	let disoccluded: bool = false;
 	if (!off_screen) {
+		// The surface's previous linear depth: its current depth reprojected into the previous view, or the previous far
+		// plane for the background, whose reversed depth is 0.
+		let previous_unproject: vec2f = parameters.previous_depth_unproject;
+		let surface_previous_z: f32 = previous_unproject.x / previous_unproject.y;
+		if (nearest_depth > 0.0) {
+			let nearest_ndc: vec2f = vec2f(
+				(f32(nearest_pixel.x) + 0.5) / render_size.x * 2.0 - 1.0,
+				1.0 - (f32(nearest_pixel.y) + 0.5) / render_size.y * 2.0
+			);
+			let linear_z: f32 = parameters.depth_unproject.x / (nearest_depth + parameters.depth_unproject.y);
+			surface_previous_z = dot(parameters.previous_depth_row, vec4f(nearest_ndc.x, nearest_ndc.y, nearest_depth, 1.0)) * linear_z;
+		}
+		// The farthest of the 4 previous depth texels around the reprojected point, which a surface still visible from
+		// there reaches: the smallest reversed depth. A still native-scale pixel lands directly on its own previous texel.
+		let farthest_depth: f32 = 1.0;
 		if (native_scale && abs(motion_xy.x) < 0.001 && abs(motion_xy.y) < 0.001) {
-			disoccluded = fetch(previous_velocity, pixel).w < DISOCCLUSION_DEPTH_SHARE * motion.z;
+			farthest_depth = fetch(previous_depth, pixel).x;
 		} else {
 			let corner: vec2f = floor(previous_position * scale - vec2f(0.5, 0.5));
-			let farthest: f32 = 0.0;
 			for (let index: u32 = 0; index < 4; index = index + 1) {
 				let tap: vec2u = clamped_texel(corner + vec2f(f32(index % 2), f32(index / 2)), render_size);
-				farthest = max(farthest, fetch(previous_velocity, tap).w);
+				farthest_depth = min(farthest_depth, fetch(previous_depth, tap).x);
 			}
-			disoccluded = farthest < DISOCCLUSION_DEPTH_SHARE * motion.z;
 		}
+		// `numerator / (farthest_depth + offset) < share * surface_previous_z`, multiplied through by the positive
+		// `farthest_depth + offset` so the test needs no divide.
+		disoccluded = previous_unproject.x
+			< DISOCCLUSION_DEPTH_SHARE * surface_previous_z * (farthest_depth + previous_unproject.y);
 	}
 
 	let feedback: f32 = 0.0;

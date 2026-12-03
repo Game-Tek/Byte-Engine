@@ -128,6 +128,22 @@ pub fn is_position_output(name: &str) -> bool {
 	matches!(name, "position" | STRUCTURAL_POSITION_OUTPUT)
 }
 
+/// Names the fragment `output` record field that replaces the fragment's depth instead of writing a color attachment.
+///
+/// It takes no color location, and each graphics backend writes it to its native depth output.
+pub const FRAGMENT_DEPTH_FIELD: &str = "depth";
+
+/// Names the collision-free semantic output used for a structural fragment [`FRAGMENT_DEPTH_FIELD`] field.
+pub const STRUCTURAL_FRAGMENT_DEPTH_OUTPUT: &str = "_besl_output_depth";
+
+/// Reports whether an emitted output name carries the fragment's native depth.
+///
+/// Backends call this where they declare fragment outputs, to write the output to their depth builtin instead of a
+/// color attachment.
+pub fn is_fragment_depth_output(name: &str) -> bool {
+	name == STRUCTURAL_FRAGMENT_DEPTH_OUTPUT
+}
+
 /// Reports whether an emitted output name carries the native render target array layer.
 ///
 /// Backends call this where they call [`is_position_output`], to write the output to their layer builtin instead of a

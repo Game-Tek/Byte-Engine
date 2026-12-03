@@ -92,6 +92,8 @@ pub(super) enum StageValue {
 	Position,
 	/// The render target array layer a vertex stage returns.
 	RenderTargetArrayIndex,
+	/// The depth a fragment stage returns in place of the rasterized one.
+	FragmentDepth,
 }
 
 impl StageValue {
@@ -105,6 +107,7 @@ impl StageValue {
 			StageValue::PrimitiveIndex => "primitive_index".to_string(),
 			StageValue::Position => "position".to_string(),
 			StageValue::RenderTargetArrayIndex => "render_target_array_index".to_string(),
+			StageValue::FragmentDepth => "depth".to_string(),
 		}
 	}
 }

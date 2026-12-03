@@ -66,6 +66,27 @@ Only a vertex stage returns `render_target_array_index`. On Vulkan, it needs the
 An `output` record describes final fragment attachments. Declaration order sets
 the color attachment locations, starting at `0`.
 
+A `depth: f32` field of a fragment `output` record replaces the depth the
+rasterizer computed for the fragment, from `0.0` to `1.0`: the depth test
+compares it, and a fragment that passes writes it to the depth attachment. It
+isn't a color attachment, so the color fields take their locations as if it
+weren't declared. Its type is `f32`; another type is an error. A draw whose
+fragment stage returns it can't reject fragments before shading them, so return
+it only from draws that need it, such as a full-screen draw that fills a depth
+attachment from a depth image:
+
+```rust
+main: fn (input: StageInput, source: DepthSource) -> output { depth: f32 } {
+	return { depth: fetch(source.depth, input.pixel).x };
+}
+```
+
+| Output field | Vulkan GLSL | HLSL | MSL |
+| --- | --- | --- | --- |
+| `depth` | `gl_FragDepth` | `SV_Depth` | `[[depth(any)]]` |
+
+In VM tests, a run that returns it reports the value as the fragment's depth.
+
 Keep explicit top-level `input<TYPE, LOCATION>` declarations for vertex-buffer
 attributes. Task payloads and mutable mesh output arrays also keep their
 dedicated declarations:

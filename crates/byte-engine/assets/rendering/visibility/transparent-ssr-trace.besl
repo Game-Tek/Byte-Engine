@@ -288,7 +288,7 @@ main: fn (
 	let roughness: f32 = spec_data.w;
 	let specular_weight: vec3f = vec3f(spec_data.x, spec_data.y, spec_data.z);
 
-	let depth: f32 = fetch(transparent_reflections.visibility_depth, full_pixel).x;
+	let depth: f32 = image_load(transparent_reflections.reflection_depth, half_pixel).x;
 	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(full_pixel, full_extent);
 	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);

@@ -217,6 +217,8 @@ impl<'a> Compiler<'a> {
 					StageValue::Position
 				} else if crate::is_render_target_array_index_output(output_name) {
 					StageValue::RenderTargetArrayIndex
+				} else if crate::is_fragment_depth_output(output_name) {
+					StageValue::FragmentDepth
 				} else {
 					StageValue::Output(*location)
 				};

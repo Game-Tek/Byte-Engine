@@ -68,6 +68,8 @@ layouts! {
 	SCENE, "layouts::scene::Scene";
 	/// The camera occlusion culling set the task stage reads. See [`super::super::render_pass::occlusion`].
 	OCCLUSION, "layouts::occlusion::Occlusion";
+	/// The per-sink set the depth copy reads the opaque depth through, to fill the transparent phase's depth.
+	DEPTH_COPY, "layouts::depth_copy::DepthCopy";
 	/// The per-sink set the material dispatch passes count, sort, and list pixels through.
 	MATERIAL_DISPATCH, "layouts::material_dispatch::MaterialDispatch";
 	/// The per-sink set material evaluation reads the visibility buffer and its pixel lists through.

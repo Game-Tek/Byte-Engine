@@ -56,7 +56,7 @@ use super::render_pass::{
 	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing, ReflectionSettings,
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
 	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
-	create_backdrop_targets, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
+	create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
 	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_velocity_targets,
 };
 use super::geometry::residency::MeshResidencies;

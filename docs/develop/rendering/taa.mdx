@@ -66,7 +66,7 @@ which `engine` holds to 0.5 through 1 and a vendor upscaler to the device's rang
   the sink holds it, in pixels with y down: negating either axis doubled every edge into a grid of seams once the scale
   dropped below 1, while at scale 1 the error stays under a pixel and hides. Depth is reversed. The pre-exposure is the exposure relative to the frame MetalFX last reset on: MetalFX divides the color by it and keeps half-float history, so the full exposure of a sunlit scene, about 2⁻¹⁵, overflowed it and posterized the image. MetalFX keeps its own history,
   so it resets whenever the frame before didn't run MetalFX at the same extents. MetalFX takes the engine's
-  `RGBu11u11u10` color and the `RGBA16F` velocity as they are.
+  `RGBu11u11u10` color and the `RG16F` velocity as they are.
 
 ## Velocity
 
@@ -88,22 +88,30 @@ The previous frame's state stays on the GPU:
 - **Skinned positions.** Skinning copies each posed vertex's old position to `previous_vertex_positions` before writing
   the new one.
 
-The background moves by the camera's turn alone, and takes the far plane as its previous depth, so the disocclusion
-test catches background pixels that geometry covered in the previous frame.
+The background moves by the camera's turn alone.
+
+`Velocity` holds motion alone, in two 16-bit channels. The depths the resolve compares come from `Depth`, which holds
+the opaque layer all frame because the transparent phase never writes it; see
+[the transparent phase](/docs/develop/rendering/visibility/transparent-phase#opaque-depth-stays-opaque).
 
 ## The resolve
 
 `taa/resolve.besl` is one tile pass that writes `main` and the history. It runs at the output extent and reads the
-scene, both velocities, and `Reactive` at the render extent, so the same pass antialiases at scale 1 and upscales
+scene, `Velocity`, `Reactive`, and the current and previous `Depth` at the render extent, so the same pass antialiases at scale 1 and upscales
 below it. Its steps follow published methods, ordered by how much ghosting each prevents:
 
 1. **Nearest-depth velocity dilation** (FSR 2; Pedersen, *Temporal Reprojection Anti-Aliasing in INSIDE*, 2016). The
    edge of a moving object reprojects with the object's motion, not the background's, which is the largest single
    source of trails.
-2. **Depth disocclusion** (FSR 2). The farthest of the 4 previous depth texels around the reprojected point must reach
-   99 % of the surface's previous depth. Otherwise something stood in front of it, and its history is dropped. Both
-   depths come from `Velocity`, which keeps a copy per frame, because the transparent layer overwrites `Depth` without
-   moving the velocity: comparing against `Depth` dropped the history under every blended surface.
+2. **Depth disocclusion** (FSR 2). The farthest of the 4 previous `Depth` texels around the reprojected point, as
+   linear depths, must reach 99 % of the surface's previous depth. Otherwise something stood in front of it, and its
+   history is dropped. The surface's previous depth is the dilated pixel's point, rebuilt from `Depth` under this
+   frame's jittered view, as the previous frame's view sees it: `TaaShaderData::previous_depth_row` is the depth row of
+   the previous view-projection times this frame's inverse, so the shader takes one dot product and one division. That
+   holds the surface still, as FSR 2's reconstructed previous depth does: exact under any camera motion, and short for
+   a surface that moved away from the camera, which loses its history once it moves more than 1 % of its depth in a
+   frame. The background takes the previous far plane, so the test catches background pixels that geometry covered in
+   the previous frame.
 3. **Variance clipping toward the box center in YCoCg** (Salvi, *An Excursion in Temporal Supersampling*, Game Developers Conference 2016;
    Pedersen). The box is μ ± γσ of the 3 × 3 neighborhood, inside its minimum and maximum, with γ = 1.
 4. **Feedback.** INSIDE's luma weight between feedback 0.88 and 0.97, phased in as a pixel's motion grows to 2 pixels
@@ -168,8 +176,9 @@ offset per frame, which a low-discrepancy sequence covers most evenly.
   `Sink::jittered_view` and keeps the projection's off-center terms. Built without jitter, each frame's positions were
   off by that frame's jitter, and the shadows the sun visibility pass looked up from them shook.
 - **Keep the velocity convention.** `Velocity` holds this frame's position less the previous frame's, in pixels, x
-  right and y down, and the opaque surface's previous and current linear depth in blue and alpha.
-- **Read the visibility buffer before the transparent layer.** The velocity stage records before the transparent draw.
+  right and y down, and nothing else.
+- **Read the visibility buffer before the transparent layer.** The velocity stage records before the transparent draw,
+  which clears the visibility IDs for the blended layer.
 - **Clear `Reactive` wherever velocity runs.** Only blended surfaces raise it.
 - **Reset on frames whose history isn't this sink's.** A resize or a bypass resets the history.
 - **Keep the noise still without jitter.** Passes without history read blue noise slice 0 unless the sink is jittered.

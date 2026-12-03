@@ -550,6 +550,13 @@ mod tests {
 				&[],
 			),
 			(
+				"fragment-depth-output",
+				false,
+				FRAGMENT_DEPTH_OUTPUT_FRAGMENT,
+				vec!["gl_FragDepth=0.25;".into(), "layout(location=0)out vec4 _besl_output_color;".into()],
+				&["out float _besl_output_depth"],
+			),
+			(
 				"primitive-index",
 				false,
 				PRIMITIVE_INDEX_FRAGMENT,

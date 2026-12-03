@@ -244,13 +244,30 @@ fn normalize_return_type<'tree, 'source>(
 			docs = crate::online_docs_url(RASTER_ENTRY_DOCS_PATH)
 		)));
 	}
-	for (attachment, field) in fields.iter().enumerate() {
+	if *role == parser::RecordRole::Output
+		&& let Some(field) = fields.iter().find(|field| field.name == crate::FRAGMENT_DEPTH_FIELD)
+		&& !matches!(field.type_name, parser::TypeName::Named("f32"))
+	{
+		return Err(LexError::invalid(format!(
+			"main returns `{name}: {type_name}`. The most likely cause is a depth declared with another type, but `{name}` replaces the fragment's depth, which every backend writes as an `f32`. Declare `{name}` as `f32`. See {docs}.",
+			name = field.name,
+			type_name = field.type_name,
+			docs = crate::online_docs_url(RASTER_ENTRY_DOCS_PATH)
+		)));
+	}
+	// Builtin output fields write no color attachment, so the color fields count their locations without them.
+	let mut colors_before = 0usize;
+	for field in fields {
 		let location = match role {
 			// Builtin fields write native outputs, which take no varying location; the VM routes them by name.
 			parser::RecordRole::Interface if is_builtin_interface_field(field.name) => 0,
 			parser::RecordRole::Interface => interface_location(fields, field.name, true)?,
+			parser::RecordRole::Output if is_builtin_output_field(field.name) => 0,
 			parser::RecordRole::Output => {
-				u8::try_from(attachment).map_err(|_| entry_error("An output record cannot contain more than 256 fields"))?
+				let location =
+					u8::try_from(colors_before).map_err(|_| entry_error("An output record cannot contain more than 256 fields"))?;
+				colors_before += 1;
+				location
 			}
 		};
 		let symbol = program.intern(&output_symbol(*role, field.name));
@@ -291,6 +308,10 @@ fn interface_location(fields: &[parser::TypeField<'_>], name: &str, exclude_buil
 /// Reports whether a vertex interface field writes a native raster output instead of a varying.
 fn is_builtin_interface_field(name: &str) -> bool {
 	matches!(name, "position" | crate::RENDER_TARGET_ARRAY_INDEX_FIELD)
+}
+
+fn is_builtin_output_field(name: &str) -> bool {
+	name == crate::FRAGMENT_DEPTH_FIELD
 }
 
 fn validate_unique_type_fields(fields: &[parser::TypeField<'_>], context: &str) -> Result<(), LexError> {
@@ -531,6 +552,7 @@ fn output_symbol(role: parser::RecordRole, field_name: &str) -> String {
 			crate::STRUCTURAL_RENDER_TARGET_ARRAY_INDEX_OUTPUT.to_string()
 		}
 		(parser::RecordRole::Interface, _) => interface_symbol(field_name),
+		(parser::RecordRole::Output, crate::FRAGMENT_DEPTH_FIELD) => crate::STRUCTURAL_FRAGMENT_DEPTH_OUTPUT.to_string(),
 		(parser::RecordRole::Output, _) => format!("{OUTPUT_SYMBOL_PREFIX}{field_name}"),
 	}
 }

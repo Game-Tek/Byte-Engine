@@ -1,6 +1,7 @@
-// The vertex stage of `deferred` material evaluation's draws: the surface shaders' and the lighting shader's. No buffer
-// is bound: three vertices make one triangle that covers the whole sink, with corners at (-1, 1), (3, 1), and (-1, -3)
-// in clip space. The fragments read their pixel from their stage input, so the triangle passes nothing else.
+// The vertex stage of full-screen draws: `deferred` material evaluation's surface and lighting shaders, and the depth
+// copy that fills the transparent phase's depth attachment. No buffer is bound: three vertices make one triangle that
+// covers the whole sink, with corners at (-1, 1), (3, 1), and (-1, -3) in clip space. The fragments read their pixel
+// from their stage input, so the triangle passes nothing else.
 
 main: fn (input: StageInput) -> interface { position: vec4f } {
 	let corner: vec2f = vec2f(f32((input.vertex_index << 1) & 2), f32(input.vertex_index & 2));

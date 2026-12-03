@@ -17,7 +17,7 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
-use super::super::min_depth_pyramid::{depth_unprojection, mip_count, mip_inverse_extents};
+use super::super::min_depth_pyramid::{mip_count, mip_inverse_extents};
 use super::super::{Pipelines, RenderPassFunction, SinkHistory};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
@@ -227,7 +227,7 @@ impl ScreenSpaceReflections {
 		frame.resize_image(self.light_pyramid.into(), pyramid_extent);
 		*frame.map(self.parameters) = history
 			.map(|history| {
-				let (numerator, denominator_offset) = depth_unprojection(&history.view);
+				let (numerator, denominator_offset) = history.view.depth_unprojection();
 				ReflectionShaderParameters {
 					world_to_previous_clip: history.view.view_projection().into(),
 					previous_exposure: history.exposure,

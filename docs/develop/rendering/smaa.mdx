@@ -26,7 +26,8 @@ Where the sink has a `depth` target, depth edges lower the threshold, as the ref
 scale of 1 instead of 2: the reference raises the threshold away from depth edges to keep texture detail sharp, and the
 engine only lowers it on them, so it never finds fewer edges than color alone. The depth test is a ratio, because the
 reference's absolute difference doesn't fit reverse-Z depth. A sink without depth binds `main` in its place and clears
-the `predicated` push constant, and the shader never reads it.
+the `predicated` push constant, and the shader never reads it. `depth` holds the opaque layer, so the edge of a
+blended surface counts only by its color.
 
 The resolve does its edge searches in three steps, each ending at a workgroup barrier:
 

@@ -597,8 +597,9 @@ pub(super) fn coverage_shaders_reject_opacity_that_reads_unavailable_values() {
 	}
 }
 
-/// Verifies `sceneposition` rebuilds the world position of the backdrop from its linear depth through the screen view
-/// constants and the camera's inverse view, at the screen's middle and off it, and at a wide aspect ratio.
+/// Verifies `sceneposition` rebuilds the world position of the backdrop from its reverse-Z depth through the screen
+/// view constants and the camera's inverse view, at the screen's middle and off it, at a wide aspect ratio, and on the
+/// sky, which lies on the far plane.
 #[test]
 pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	let executable = compile_with(
@@ -606,11 +607,12 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 		main: fn (input: StageInput, material_evaluation: MaterialEvaluation, scene: Scene) -> void {
 			results.centre = backdrop_position(material_evaluation, scene.views.views[0].inverse_view, vec2f(0.5, 0.5));
 			results.corner = backdrop_position(material_evaluation, scene.views.views[0].inverse_view, vec2f(0.75, 0.25));
+			results.sky = backdrop_position(material_evaluation, scene.views.views[0].inverse_view, vec2f(0.25, 0.75));
 		}
 		"#,
 		vec![
 			parse_besl_function(BACKDROP_POSITION_SOURCE),
-			results_binding(members("vec3f", &["centre", "corner"]), 0),
+			results_binding(members("vec3f", &["centre", "corner", "sky"]), 0),
 		],
 	);
 	// A vertical field of view of 90 degrees reaches one unit up per unit of depth, and an aspect ratio of two twice as
@@ -620,6 +622,9 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	screen_view.write("pixel_to_ray_mul", Value::Vec2F([1.0, -1.0])).unwrap();
 	screen_view.write("pixel_to_ray_add", Value::Vec2F([-1.5, 0.5])).unwrap();
 	screen_view.write("view_z_sign", Value::F32(1.0)).unwrap();
+	// Depth unprojects as 1 / (d + 1/128): the far plane lies 128 units away, and 4 units lie at d = 1/4 - 1/128.
+	screen_view.write("depth_unproject_numerator", Value::F32(1.0)).unwrap();
+	screen_view.write("depth_unproject_denominator_offset", Value::F32(1.0 / 128.0)).unwrap();
 	let mut views = executable.buffer("views");
 	views
 		.write(
@@ -627,7 +632,9 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]),
 		)
 		.unwrap();
-	let mut depth = Texture::from_texels(2, 2, &[[4.0, 0.0, 0.0, 1.0]; 4]);
+	// The bottom-left texel shows the sky, whose reverse-Z depth is 0.
+	let surface = [0.25 - 1.0 / 128.0, 0.0, 0.0, 1.0];
+	let mut depth = Texture::from_texels(2, 2, &[surface, surface, [0.0; 4], surface]);
 	let mut results = executable.buffer("results");
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer("views", &mut views);
@@ -636,7 +643,11 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
 
-	for (name, expected) in [("centre", [10.0, 0.0, 4.0]), ("corner", [14.0, 2.0, 4.0])] {
+	for (name, expected) in [
+		("centre", [10.0, 0.0, 4.0]),
+		("corner", [14.0, 2.0, 4.0]),
+		("sky", [-118.0, -64.0, 128.0]),
+	] {
 		let Value::Vec3F(actual) = results.read(name).expect("backdrop position") else {
 			panic!("Unexpected backdrop position type.");
 		};

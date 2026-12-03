@@ -777,6 +777,13 @@ mod tests {
 				&[],
 			),
 			(
+				"fragment-depth-output",
+				false,
+				FRAGMENT_DEPTH_OUTPUT_FRAGMENT,
+				&["float _besl_output_depth [[depth(any)]];", "float4 _besl_output_color [[color(0)]];"],
+				&["[[color(1)]]"],
+			),
+			(
 				"structural-position",
 				true,
 				STRUCTURAL_POSITION_VERTEX,
@@ -1630,11 +1637,10 @@ mod tests {
 	#[test]
 	fn fragment_builtin_stage_io_lowers_to_msl_semantics() {
 		let shader = lower_fixture(
-			"front_facing: input<bool, 0>; depth: output<f32, 0>; stencil: output<u32, 1>; sample_mask: output<u32, 2>; main: fn () -> void { front_facing; depth; stencil; sample_mask; }",
+			"front_facing: input<bool, 0>; stencil: output<u32, 1>; sample_mask: output<u32, 2>; main: fn () -> void { front_facing; stencil; sample_mask; }",
 			&ShaderGenerationSettings::fragment(),
 		);
 		assert_string_contains!(shader, "struct FragmentInput{};");
-		assert_string_contains!(shader, "float depth [[depth(any)]];");
 		assert_string_contains!(shader, "uint stencil [[stencil]];");
 		assert_string_contains!(shader, "uint sample_mask [[sample_mask]];");
 		assert_string_contains!(shader, "bool front_facing [[front_facing]]");

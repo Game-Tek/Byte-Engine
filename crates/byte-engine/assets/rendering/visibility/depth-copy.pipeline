@@ -1,0 +1,1 @@
+{"name":"Depth Copy","kind":{"type":"raster","shaders":["byte_engine/rendering/visibility/deferred-vertex.besl","byte_engine/rendering/visibility/depth-copy.besl"],"attachments":[{"format":"u32","writes":false},{"format":"depth32"}],"cull_mode":"none","depth_write":true,"depth_compare":"always"}}

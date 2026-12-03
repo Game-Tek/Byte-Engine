@@ -32,6 +32,39 @@ fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals(
 	assert_eq!(descriptors.render_target_array_index(), Some(3));
 }
 
+/// Verifies a fragment's returned `depth` is the fragment's depth, not a color attachment: the color declared after it
+/// still lands at location 0.
+#[test]
+fn fragment_depth_output_is_the_fragment_depth_not_a_color() {
+	let builtins = besl::Builtins::new();
+	let program = compile_to_besl(
+		r#"
+		main: fn () -> output { depth: f32, color: vec4f } {
+			return { depth: 0.25, color: vec4f(1.0, 0.0, 0.0, 1.0) };
+		}
+		"#,
+		besl::Program::new(&builtins),
+	)
+	.expect("Expected depth fragment source to link");
+	let executable = ExecutableProgram::compile(&program).expect("Expected depth fragment source to compile");
+	let mut descriptors = executable.bindings();
+	executable.run_main(&mut descriptors).expect("Expected depth fragment execution");
+
+	assert_eq!(descriptors.fragment_depth(), Some(0.25));
+	assert_eq!(descriptors.output(0), Some(Value::Vec4F([1.0, 0.0, 0.0, 1.0])));
+}
+
+/// Verifies a fragment `depth` of another type than `f32` fails to link, since every backend writes depth as one float.
+#[test]
+fn fragment_depth_output_must_be_f32() {
+	let builtins = besl::Builtins::new();
+	let result = compile_to_besl(
+		"main: fn () -> output { depth: u32 } { return { depth: 1 }; }",
+		besl::Program::new(&builtins),
+	);
+	assert!(result.is_err(), "A `u32` depth should fail to link.");
+}
+
 #[test]
 fn stage_input_primitive_index_reads_the_builtin_primitive_index_slot() {
 	let builtins = besl::Builtins::new();

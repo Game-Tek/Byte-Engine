@@ -495,6 +495,11 @@ impl<'a> DescriptorBindings<'a> {
 		self.stage_value(StageValue::RenderTargetArrayIndex, 0)?.try_into().ok()
 	}
 
+	/// Returns the `depth` a run of a fragment shader returned, or `None` when no run returned one.
+	pub fn fragment_depth(&self) -> Option<f32> {
+		self.stage_value(StageValue::FragmentDepth, 0)?.try_into().ok()
+	}
+
 	fn set_stage_input(&mut self, input: StageValue, value: Value) {
 		*self.stage_elements(input, 1) = vec![Some(value)];
 	}

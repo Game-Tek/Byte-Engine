@@ -1105,6 +1105,13 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			} if self.stage.interpolates_outputs() && name == *output_name && besl::is_position_output(program.text(name)) => {
 				string.push_str("gl_Position");
 			}
+			besl::Nodes::Output {
+				name: output_name,
+				count: None,
+				..
+			} if matches!(self.stage, Stages::Fragment) && name == *output_name && besl::is_fragment_depth_output(program.text(name)) => {
+				string.push_str("gl_FragDepth");
+			}
 			// Every task payload array is a member of the one payload variable.
 			besl::Nodes::TaskPayload { .. } => {
 				let _ = write!(string, "{}.", mesh_shading::TASK_PAYLOAD);
@@ -1218,12 +1225,16 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				count,
 				per_vertex,
 			} => {
-				// The position and the layer are written to `gl_Position` and `gl_Layer`, which need no declaration.
+				// The position, the layer, and the fragment depth are written to `gl_Position`, `gl_Layer`, and
+				// `gl_FragDepth`, which need no declaration.
 				if count.is_none()
 					&& self.stage.interpolates_outputs()
 					&& (besl::is_position_output(program.text(*name))
 						|| besl::is_render_target_array_index_output(program.text(*name)))
 				{
+					return;
+				}
+				if count.is_none() && matches!(self.stage, Stages::Fragment) && besl::is_fragment_depth_output(program.text(*name)) {
 					return;
 				}
 				let format = &program[format];

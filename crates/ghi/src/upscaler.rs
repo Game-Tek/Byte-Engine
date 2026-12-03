@@ -132,7 +132,7 @@ impl fmt::Display for UpscalerError {
 			),
 			Self::Rejected { name } => write!(
 				formatter,
-				"The temporal upscaler '{name}' could not be built. The most likely cause is a format the device's upscaler doesn't take, or an input-to-output scale outside `Context::temporal_upscaler_scale_range`. Use RGBA16F color and motion, Depth32 depth, and a scale inside that range."
+				"The temporal upscaler '{name}' could not be built. The most likely cause is a format the device's upscaler doesn't take, or an input-to-output scale outside `Context::temporal_upscaler_scale_range`. Use RGBA16F color, RG16F motion, Depth32 depth, and a scale inside that range."
 			),
 		}
 	}

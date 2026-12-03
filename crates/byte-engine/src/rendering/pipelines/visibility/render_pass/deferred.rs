@@ -59,6 +59,8 @@ pub(super) struct DeferredEvaluation {
 	gbuffer_descriptor_set: ghi::DescriptorSetHandle,
 	transparent_reflection_ray: ghi::ImageHandle,
 	transparent_reflection_specular: ghi::ImageHandle,
+	/// The blended surface's reverse-Z depth at each block, which the transparent SSR trace rebuilds its position from.
+	transparent_reflection_depth: ghi::ImageHandle,
 	transparent_reflection_output: ghi::ImageHandle,
 	transparent_reflections_descriptor_set: ghi::DescriptorSetHandle,
 	transparent_ssr_pipelines: Pipelines<2>,
@@ -93,18 +95,22 @@ impl DeferredEvaluation {
 			}
 			writes
 		});
-		let build_half = |context: &mut ghi::implementation::Context, name, uses| {
+		let build_half = |context: &mut ghi::implementation::Context, name, format, uses| {
 			context.build_image(
-				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, uses)
+				ghi::resources::image::Builder::new(format, uses)
 					.name(name)
 					.extent(utils::Extent::square(1)),
 			)
 		};
-		let transparent_reflection_ray = build_half(context, "Transparent Reflection Ray", ghi::Uses::Storage);
-		let transparent_reflection_specular = build_half(context, "Transparent Reflection Specular", ghi::Uses::Storage);
+		let transparent_reflection_ray = build_half(context, "Transparent Reflection Ray", ghi::Formats::RGBA16F, ghi::Uses::Storage);
+		let transparent_reflection_specular = build_half(context, "Transparent Reflection Specular", ghi::Formats::RGBA16F, ghi::Uses::Storage);
+		// The blended surface's depth, which the trace rebuilds its position from.
+		let transparent_reflection_depth =
+			build_half(context, "Transparent Reflection Depth", ghi::Formats::R32F, ghi::Uses::Storage);
 		let transparent_reflection_output = build_half(
 			context,
 			"Transparent Reflection Output",
+			ghi::Formats::RGBA16F,
 			ghi::Uses::Storage | ghi::Uses::Image,
 		);
 		let transparent_reflections_descriptor_set = set_layouts::create_set(
@@ -117,7 +123,7 @@ impl DeferredEvaluation {
 					set.image("reflection_specular", transparent_reflection_specular),
 					set.image("reflection_output", transparent_reflection_output),
 					set.texture("reflection_output_sampled", transparent_reflection_output),
-					set.sampled("visibility_depth", depth, point_sampler),
+					set.image("reflection_depth", transparent_reflection_depth),
 				]
 			},
 		);
@@ -128,6 +134,7 @@ impl DeferredEvaluation {
 			gbuffer_descriptor_set,
 			transparent_reflection_ray,
 			transparent_reflection_specular,
+			transparent_reflection_depth,
 			transparent_reflection_output,
 			transparent_reflections_descriptor_set,
 			transparent_ssr_pipelines: Pipelines::request(
@@ -151,6 +158,7 @@ impl DeferredEvaluation {
 		let half_extent = extent.scaled_down(2);
 		frame.resize_image(self.transparent_reflection_ray.into(), half_extent);
 		frame.resize_image(self.transparent_reflection_specular.into(), half_extent);
+		frame.resize_image(self.transparent_reflection_depth.into(), half_extent);
 		frame.resize_image(self.transparent_reflection_output.into(), half_extent);
 	}
 

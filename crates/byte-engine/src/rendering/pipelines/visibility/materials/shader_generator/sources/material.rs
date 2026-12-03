@@ -1302,8 +1302,8 @@ material_reflection_inline: fn () -> void {
 }
 "#;
 
-/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, and roughness for the
-/// dedicated half-resolution transparent SSR pass, leaving specular reflection out of `lit` so the composite pass adds
+/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, roughness, and the blended
+/// surface's reverse-Z depth for the dedicated half-resolution transparent SSR pass, leaving specular reflection out of `lit` so the composite pass adds
 /// it afterward.
 pub(crate) const MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE: &str = r#"
 material_reflection_deferred_transparent: fn () -> void {
@@ -1328,6 +1328,11 @@ material_reflection_deferred_transparent: fn () -> void {
 				f32(roughness)
 			)
 		);
+		// The trace rebuilds the surface's position from its depth, which `Depth`, the opaque layer's, doesn't hold.
+		// Reverse-Z device depth is `numerator / w - offset`, and the prefix already interpolated 1/w at this pixel.
+		let surface_depth: f32 = material_evaluation.half_resolution_view.depth_unproject_numerator * inverse_w_at_pixel
+			- material_evaluation.half_resolution_view.depth_unproject_denominator_offset;
+		write(transparent_reflections.reflection_depth, half_pixel, vec4f(surface_depth, 0.0, 0.0, 0.0));
 	}
 	let lit: vec3f = direct_and_diffuse * material_evaluation.lighting_data.exposure;
 	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;

@@ -19,7 +19,7 @@ use utils::Extent;
 use crate::{
 	configuration::{Accepts, ConfigurationPort, Read, Setting},
 	rendering::{
-		DebugViews, ShownDebugViews, Sink,
+		DebugViews, ShownDebugViews, Sink, View,
 		debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
 		render_pass::{
 			PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, allocate_render_command, simple_tile,
@@ -209,6 +209,12 @@ impl RenderFeature for Taa {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct TaaShaderData {
+	/// Row 3 of the previous view-projection times the inverse of this frame's jittered one; see
+	/// [`previous_depth_row`].
+	pub(crate) previous_depth_row: [f32; 4],
+	/// This frame's and the previous frame's [depth unprojection](View::depth_unprojection).
+	pub(crate) depth_unproject: [f32; 2],
+	pub(crate) previous_depth_unproject: [f32; 2],
 	pub(crate) feedback_min: f32,
 	pub(crate) feedback_max: f32,
 	pub(crate) variance_gamma: f32,
@@ -263,6 +269,8 @@ struct PreviousFrame {
 	/// The exposure scale of the frame the upscaler's history started on, which its pre-exposure is relative to.
 	history_exposure: f32,
 	technique: TemporalTechnique,
+	/// The view without jitter, which the history's depth reprojects through.
+	view: View,
 }
 
 /// The `UpscalerImages` struct holds what a vendor upscaler needs from the sink's targets, read once when the pass is
@@ -273,6 +281,8 @@ struct UpscalerImages {
 	color_format: ghi::Formats,
 	depth: ghi::BaseImageHandle,
 	motion: ghi::BaseImageHandle,
+	/// The format of `Velocity`, which the upscaler reads its motion from.
+	motion_format: ghi::Formats,
 	reactive: ghi::BaseImageHandle,
 	output: ghi::BaseImageHandle,
 	output_format: ghi::Formats,
@@ -315,6 +325,7 @@ impl TaaPass {
 				color_format: main_format,
 				depth: depth.into(),
 				motion: velocity.into(),
+				motion_format: render_pass_builder.format_of("Velocity"),
 				reactive: reactive.into(),
 				output: upscaled,
 				output_format: output.format(),
@@ -349,7 +360,8 @@ impl TaaPass {
 			&[
 				simple_tile::Resource::combined_image_sampler("scene_texture", source, nearest, read),
 				simple_tile::Resource::combined_image_sampler("velocity", velocity, nearest, read),
-				simple_tile::Resource::previous_frame("previous_velocity", velocity, nearest),
+				simple_tile::Resource::combined_image_sampler("depth", depth, nearest, read),
+				simple_tile::Resource::previous_frame("previous_depth", depth, nearest),
 				simple_tile::Resource::combined_image_sampler("reactive", reactive, nearest, read),
 				simple_tile::Resource::previous_frame("history", history, linear),
 				simple_tile::Resource::buffer("parameters", parameters),
@@ -400,7 +412,7 @@ impl TaaPass {
 		let builder = ghi::upscaler::Builder::new(
 			render_extent,
 			output_extent,
-			[images.color_format, ghi::Formats::Depth32, VELOCITY_FORMAT],
+			[images.color_format, ghi::Formats::Depth32, images.motion_format],
 			images.output_format,
 		)
 		.name("TAA MetalFX")
@@ -424,9 +436,6 @@ impl TaaPass {
 		}
 	}
 }
-
-/// The format of `Velocity`, which a vendor upscaler reads its motion from.
-const VELOCITY_FORMAT: ghi::Formats = ghi::Formats::RGBA16F;
 
 /// Logs that the device can't run the requested `metalfx` technique, so the pass resolves with the engine's own.
 fn log_unsupported_technique() {
@@ -499,6 +508,7 @@ impl RenderPass<Taa> for TaaPass {
 			exposure_scale: sink.exposure_scale(),
 			history_exposure: sink.exposure_scale(),
 			technique,
+			view: sink.view(),
 		};
 		let command = match (technique, self.upscaler_images) {
 			(TemporalTechnique::MetalFx, Some(images)) => {
@@ -515,12 +525,10 @@ impl RenderPass<Taa> for TaaPass {
 			_ => {
 				let command = self.resolve_pass.prepare(frame, sink, frame_allocator)?;
 				// The engine's history is usable only after a frame the engine itself resolved from the same extents.
-				let history = previous
-					.filter(|previous| {
-						(previous.technique, previous.render_extent, previous.output_extent)
-							== (TemporalTechnique::Engine, sink.render_extent(), sink.output_extent())
-					})
-					.map(|previous| previous.exposure_scale);
+				let history = previous.filter(|previous| {
+					(previous.technique, previous.render_extent, previous.output_extent)
+						== (TemporalTechnique::Engine, sink.render_extent(), sink.output_extent())
+				});
 				*frame.map(self.parameters) = taa_shader_data(
 					&settings,
 					sink,
@@ -562,16 +570,24 @@ impl RenderPass<Taa> for TaaPass {
 	}
 }
 
-/// Builds one sink's resolve constants from `settings`, where `history_exposure` is the exposure scale of the frame
-/// the history holds, or `None` when the history holds nothing usable.
+/// Builds one sink's resolve constants from `settings`, where `history` is the frame the history holds, or `None`
+/// when the history holds nothing usable.
 fn taa_shader_data(
 	settings: &TaaPassSettings,
 	sink: &Sink,
-	history_exposure: Option<f32>,
+	history: Option<PreviousFrame>,
 	shown: ShownDebugViews,
 ) -> TaaShaderData {
 	let render_extent = sink.render_extent();
+	let history_exposure = history.map(|history| history.exposure_scale);
+	// Without a history the reprojection is never read, so the current view stands in for the previous one.
+	let previous_view = history.map_or(sink.view(), |history| history.view);
+	let (numerator, offset) = sink.view().depth_unprojection();
+	let (previous_numerator, previous_offset) = previous_view.depth_unprojection();
 	TaaShaderData {
+		previous_depth_row: previous_depth_row(sink.jittered_view(), previous_view),
+		depth_unproject: [numerator, offset],
+		previous_depth_unproject: [previous_numerator, previous_offset],
 		feedback_min: settings.feedback_min,
 		feedback_max: settings.feedback_max,
 		variance_gamma: settings.variance_gamma,
@@ -591,19 +607,30 @@ fn taa_shader_data(
 	}
 }
 
+/// Returns row 3 of `previous`'s view-projection times the inverse of `current`'s, the view `Depth` rasterized through.
+///
+/// `current`'s inverse view-projection takes a pixel's (ndc, d, 1) to the world point divided by its linear depth, and
+/// row 3 of a perspective view-projection gives the point's linear depth in that view. So the row dotted with
+/// (ndc, d, 1) and scaled by the linear depth is the depth the point had in `previous`. Jitter shears only x and y, so
+/// the previous view's jitter changes nothing.
+fn previous_depth_row(current: View, previous: View) -> [f32; 4] {
+	let matrix = previous.view_projection() * math::inverse(current.view_projection());
+	// Matrices index row by row.
+	[matrix[12], matrix[13], matrix[14], matrix[15]]
+}
+
 #[cfg(test)]
 mod tests {
 	use besl::vm::{Texture, Value};
 	use math::{Degrees, Point, UnitVector};
 
 	use super::*;
-	use crate::rendering::View;
 	use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, compile_source, empty_image, rgba, tile_config, tile_lanes};
 
 	const RESOLVE_BESL: &str = include_str!("../../../../assets/rendering/taa/resolve.besl");
 	const SIDE: u32 = 8;
 	const PIXEL: [u32; 2] = [4, 4];
-	/// The depth of the surface every fixture pixel shows, this frame and the previous one.
+	/// The linear depth of the wall every fixture pixel shows, facing the camera.
 	const SURFACE_Z: f32 = 2.0;
 
 	/// The shader declares one `bool` member per debug view, consecutive and in the order the Rust list declares them.
@@ -618,7 +645,7 @@ mod tests {
 	}
 
 	/// The `Fixture` struct holds one resolve's inputs over a square image: the current frame, given per render pixel,
-	/// and uniform velocity, depths, reactive mask, and history.
+	/// a wall at [`SURFACE_Z`] with uniform motion, and uniform previous depth, reactive mask, and history.
 	struct Fixture {
 		/// The side of the render extent, which the current frame, velocities, and reactive mask have. The history and
 		/// the result have [`SIDE`].
@@ -626,11 +653,15 @@ mod tests {
 		/// The frame's jitter, in render pixels.
 		jitter: [f32; 2],
 		current: Vec<[f32; 4]>,
-		/// The motion in pixels and the surface's previous linear depth.
-		velocity: [f32; 3],
+		/// The motion in pixels.
+		velocity: [f32; 2],
+		/// A render pixel that shows a surface 1 m away instead of the wall, and its motion.
+		nearer: Option<([u32; 2], [f32; 2])>,
 		reactive: f32,
 		/// The previous frame's linear depth at every pixel.
 		previous_z: f32,
+		/// How far along its view axis the camera moved since the previous frame.
+		camera_step: f32,
 		/// The history's color and frame count.
 		history: ([f32; 3], u32),
 		reset: bool,
@@ -644,9 +675,11 @@ mod tests {
 				render_side: SIDE,
 				jitter: [0.0; 2],
 				current: vec![[color[0], color[1], color[2], 1.0]; (SIDE * SIDE) as usize],
-				velocity: [0.0, 0.0, SURFACE_Z],
+				velocity: [0.0; 2],
+				nearer: None,
 				reactive: 0.0,
 				previous_z: SURFACE_Z,
+				camera_step: 0.0,
 				history: (history, frames),
 				reset: false,
 			}
@@ -675,22 +708,32 @@ mod tests {
 		/// Runs the resolve at [`PIXEL`] and returns the result and the history it writes.
 		fn run(&self) -> ([f32; 4], [f32; 4]) {
 			let program = compile_source(RESOLVE_BESL);
-			let view = View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::origin(), UnitVector::z_axis());
+			// The camera looks down +z; the previous frame's stood `camera_step` behind this one's.
+			let camera = |z: f32| View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::new(0.0, 0.0, z), UnitVector::z_axis());
+			let view = camera(0.0);
 			let side = self.render_side;
 			let sink = Sink::new(view, Extent::rectangle(SIDE, SIDE), 0)
 				.with_render_scale(side as f32 / SIDE as f32)
 				.with_jitter(self.jitter)
 				.with_exposure_scale(1.0)
 				.at_output();
-			let history_exposure = (!self.reset).then_some(1.0);
-			let data = taa_shader_data(
-				&TaaPassSettings::default(),
-				&sink,
-				history_exposure,
-				ShownDebugViews::default(),
-			);
+			let previous_view = camera(-self.camera_step);
+			let history = (!self.reset).then_some(PreviousFrame {
+				render_extent: sink.render_extent(),
+				output_extent: sink.output_extent(),
+				exposure_scale: 1.0,
+				history_exposure: 1.0,
+				technique: TemporalTechnique::Engine,
+				view: previous_view,
+			});
+			let data = taa_shader_data(&TaaPassSettings::default(), &sink, history, ShownDebugViews::default());
+			// Reversed device depth of linear depth `z` under a view's depth unprojection.
+			let device = |[numerator, offset]: [f32; 2], z: f32| numerator / z - offset;
 			let mut parameters = program.buffer("parameters");
 			for (name, value) in [
+				("previous_depth_row", Value::Vec4F(data.previous_depth_row)),
+				("depth_unproject", Value::Vec2F(data.depth_unproject)),
+				("previous_depth_unproject", Value::Vec2F(data.previous_depth_unproject)),
 				("feedback_min", Value::F32(data.feedback_min)),
 				("feedback_max", Value::F32(data.feedback_max)),
 				("variance_gamma", Value::F32(data.variance_gamma)),
@@ -707,9 +750,17 @@ mod tests {
 			let sized = |side: u32, texel: [f32; 4]| Texture::from_texels(side, side, &vec![texel; (side * side) as usize]);
 			let uniform = |texel: [f32; 4]| sized(side, texel);
 			let mut scene = Texture::from_texels(side, side, &self.current);
-			let [vx, vy, vz] = self.velocity;
-			let mut velocity = uniform([vx, vy, vz, SURFACE_Z]);
-			let mut previous_velocity = uniform([0.0, 0.0, 0.0, self.previous_z]);
+			let [vx, vy] = self.velocity;
+			let mut velocity_texels = vec![[vx, vy, 0.0, 0.0]; (side * side) as usize];
+			let mut depth_texels = vec![[device(data.depth_unproject, SURFACE_Z), 0.0, 0.0, 0.0]; (side * side) as usize];
+			if let Some(([x, y], [mx, my])) = self.nearer {
+				let index = (y * side + x) as usize;
+				velocity_texels[index] = [mx, my, 0.0, 0.0];
+				depth_texels[index][0] = device(data.depth_unproject, 1.0);
+			}
+			let mut velocity = Texture::from_texels(side, side, &velocity_texels);
+			let mut depth = Texture::from_texels(side, side, &depth_texels);
+			let mut previous_depth = uniform([device(data.previous_depth_unproject, self.previous_z), 0.0, 0.0, 0.0]);
 			let mut reactive = uniform([self.reactive, 0.0, 0.0, 0.0]);
 			let ([hr, hg, hb], frames) = self.history;
 			let mut history = sized(SIDE, [hr, hg, hb, frames as f32 / 255.0]);
@@ -718,7 +769,8 @@ mod tests {
 			let mut descriptors = program.bindings();
 			descriptors.bind_texture("scene_texture", &mut scene);
 			descriptors.bind_texture("velocity", &mut velocity);
-			descriptors.bind_texture("previous_velocity", &mut previous_velocity);
+			descriptors.bind_texture("depth", &mut depth);
+			descriptors.bind_texture("previous_depth", &mut previous_depth);
 			descriptors.bind_texture("reactive", &mut reactive);
 			descriptors.bind_texture("history", &mut history);
 			descriptors.bind_buffer("parameters", &mut parameters);
@@ -764,7 +816,6 @@ mod tests {
 	fn rejected_history_leaves_the_current_color() {
 		let nearer = Fixture {
 			previous_z: 3.0,
-			velocity: [0.0, 0.0, 3.0],
 			..Fixture::still(LIGHT, BETWEEN, 100)
 		};
 		let (_, history) = nearer.checkered(DARK, LIGHT).run();
@@ -775,7 +826,7 @@ mod tests {
 			..fixture()
 		};
 		let off_screen = Fixture {
-			velocity: [6.0, 0.0, SURFACE_Z],
+			velocity: [6.0, 0.0],
 			..fixture()
 		};
 		// Something 1 m away stood in front of the surface, 2 m away, in the previous frame.
@@ -793,6 +844,36 @@ mod tests {
 			assert_eq!(history[3], 0.0, "{name}");
 		}
 		assert_gray(reactive.run().0, LIGHT[0]);
+	}
+
+	/// A still wall that the camera backs away from was nearer in the previous frame, and keeps its history: the
+	/// surface's previous depth is its current depth reprojected into the previous view. Something nearer than that
+	/// reprojected depth still drops the history.
+	#[test]
+	fn a_still_wall_keeps_its_history_while_the_camera_moves() {
+		let backing_away = Fixture {
+			camera_step: -0.5,
+			previous_z: SURFACE_Z - 0.5,
+			..Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT)
+		};
+		assert!(backing_away.run().1[3] > 0.0);
+		let occluded = Fixture {
+			camera_step: -0.5,
+			previous_z: SURFACE_Z - 0.6,
+			..Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT)
+		};
+		assert_eq!(occluded.run().1[3], 0.0);
+	}
+
+	/// The motion comes from the nearest surface around the pixel, so the edge of a moving object follows the object: a
+	/// nearer neighbor whose motion leaves the screen drops the pixel's history, though the wall under it stands still.
+	#[test]
+	fn the_nearest_neighbor_moves_the_pixel() {
+		let fixture = Fixture {
+			nearer: Some(([PIXEL[0] + 1, PIXEL[1]], [6.0, 0.0])),
+			..Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT)
+		};
+		assert_eq!(fixture.run().1[3], 0.0);
 	}
 
 	/// A still pixel whose jittered samples swap between two colors every frame, as grass and its shadow do, settles
@@ -822,7 +903,7 @@ mod tests {
 	fn a_moving_pixel_follows_a_changed_color_sooner() {
 		let still = Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT);
 		let moving = Fixture {
-			velocity: [2.0, 0.0, SURFACE_Z],
+			velocity: [2.0, 0.0],
 			..Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT)
 		};
 		let (still, moving) = (still.run().0, moving.run().0);
@@ -915,6 +996,7 @@ mod tests {
 			color_format: ghi::Formats::RGBu11u11u10,
 			depth: image(2),
 			motion: image(3),
+			motion_format: ghi::Formats::RG16F,
 			reactive: image(4),
 			output: image(5),
 			output_format: ghi::Formats::RGBu11u11u10,
@@ -931,6 +1013,7 @@ mod tests {
 			exposure_scale: 0.5,
 			history_exposure: 0.5,
 			technique,
+			view: View::identity(),
 		};
 
 		let (inputs, history_exposure) = upscaler_inputs(

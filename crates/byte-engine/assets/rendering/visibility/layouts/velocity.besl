@@ -19,8 +19,6 @@ VelocityParameters: struct {
 	jitter: vec2f,
 	// The instance table's capacity, which the model store copies.
 	instance_capacity: u32,
-	// The far plane's distance, which the background's previous depth takes.
-	far: f32,
 	// 1 when the previous frame stored its models, 0 when it skipped the stage and the store holds an older frame's.
 	previous_models_valid: u32,
 }
@@ -39,10 +37,9 @@ Velocity: layer {
 	previous_models: descriptor<{ type: mat4x3f[], binding: 3, access: read_write, memory: device }>;
 	// Each posed skinned vertex's previous position, as skinning keeps it.
 	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 4, access: read, memory: device }>;
-	// rg: this frame's position less the previous frame's, in pixels; b and a: the previous frame's and this frame's
-	// linear view depth of the opaque surface, the far plane for the background. The transparent layer overwrites
-	// `Depth` later, so temporal passes compare opaque depth through these instead.
-	velocity_output: descriptor<{ type: StorageImage<rgba16f>, binding: 5, access: write }>;
+	// This frame's position less the previous frame's, in pixels. Temporal passes read depth from `Depth`, which the
+	// transparent phase leaves as the opaque layer's.
+	velocity_output: descriptor<{ type: StorageImage<rg16f>, binding: 5, access: write }>;
 	// The reactive mask, which the stage clears for the transparent phase and the particles to raise.
 	reactive_output: descriptor<{ type: StorageImage<r8>, binding: 6, access: write }>;
 }

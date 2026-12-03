@@ -155,6 +155,8 @@ impl<'p> Generator<'p> {
 				string.push_str(" : SV_Position");
 			} else if layer {
 				string.push_str(" : SV_RenderTargetArrayIndex");
+			} else if matches!(self.stage, Stages::Fragment) && besl::is_fragment_depth_output(program.text(*name)) {
+				string.push_str(" : SV_Depth");
 			} else {
 				let semantic = if matches!(self.stage, Stages::Fragment) {
 					"SV_Target"

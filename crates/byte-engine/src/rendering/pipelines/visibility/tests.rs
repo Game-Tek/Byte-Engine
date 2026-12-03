@@ -196,6 +196,20 @@ fn visibility_fragment_main_forwards_the_visibility_id() {
 	assert_eq!(descriptors.output(0).expect("visibility output"), Value::U32(id));
 }
 
+/// Verifies the depth copy returns the source depth under each fragment's pixel as the fragment's depth, so the
+/// transparent phase's depth starts as the opaque layer's.
+#[test]
+fn depth_copy_returns_the_source_depth_as_the_fragment_depth() {
+	let program = asset!("depth-copy.besl");
+	let mut depth = Texture::from_texels(2, 1, &[[0.25, 0.0, 0.0, 1.0], [0.75, 0.0, 0.0, 1.0]]);
+	for (pixel, expected) in [([0, 0], 0.25), ([1, 0], 0.75)] {
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source_depth", &mut depth);
+		run_at(&program, &mut descriptors, pixel);
+		assert_eq!(descriptors.fragment_depth(), Some(expected), "The depth copied at pixel {pixel:?}");
+	}
+}
+
 /// Verifies every visibility pass compiles with the platform shader compiler, past BESL linking.
 ///
 /// Each entry's settings mirror the asset's `.bead` file.
@@ -233,6 +247,11 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		(
 			"visibility_fragment",
 			asset_source!("visibility-fragment.besl"),
+			Settings::fragment(),
+		),
+		(
+			"depth_copy",
+			asset_source!("depth-copy.besl"),
 			Settings::fragment(),
 		),
 		(

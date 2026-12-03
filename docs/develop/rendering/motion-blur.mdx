@@ -34,7 +34,8 @@ three stages, each inside its own GPU counter:
   the 3 × 3 tiles around it into `neighbor_max`.
 - **Gather** (`gather.besl`, a tile pass that writes `main`'s replacement). A pixel whose neighborhood blur is under
   half a pixel passes through. Otherwise it takes the configured taps along the neighborhood blur and weighs each
-  with the paper's soft depth compare, cones, and cylinders.
+  with the paper's soft depth compare, cones, and cylinders. The compare reads `Depth`, the opaque layer, as linear
+  view depth through the view's depth unprojection, so a blended surface blurs with the surface behind it.
 
 Blur vectors in the tile buffers are already scaled by the shutter and held to the radius, so `Velocity` itself
 stays the raw motion of a frame, which temporal antialiasing needs.

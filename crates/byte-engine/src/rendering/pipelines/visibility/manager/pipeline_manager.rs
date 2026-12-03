@@ -511,6 +511,11 @@ impl PipelineManager for VisibilityPipelineManager {
 		let visibility = render_pass_builder.create_render_target(
 			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Visibility"),
 		);
+		// The transparent draw's nearest blended surface, resolved in tile memory so it never writes `Depth`.
+		let transparent_depth = render_pass_builder.create_transient_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil)
+				.name("Transparent Depth"),
+		);
 		render_pass_builder.alias("Depth", "depth");
 		render_pass_builder.alias("Lit", "main");
 		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
@@ -526,7 +531,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let sun_visibility = create_sun_visibility_targets(render_pass_builder, self.settings.features().shadowed_suns);
 		let ambient_occlusion = create_ambient_occlusion_targets(render_pass_builder);
 		let fog_light = create_fog_light_target(render_pass_builder);
-		let backdrop = create_backdrop_targets(render_pass_builder);
+		let backdrop = create_backdrop_target(render_pass_builder);
 		let subsurface = self
 			.settings
 			.features()
@@ -560,6 +565,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				lit,
 				depth,
 				visibility: visibility.into(),
+				transparent_depth: transparent_depth.into(),
 				indirect_diffuse,
 				diffuse_radiance,
 				surfels,

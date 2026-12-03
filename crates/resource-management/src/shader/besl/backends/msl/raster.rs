@@ -217,7 +217,7 @@ impl<'p> Generator<'p> {
 				Self::identifier(program.text(*name))
 			);
 			match program.text(*name) {
-				"depth" => string.push_str(" [[depth(any)]]"),
+				name if besl::is_fragment_depth_output(name) => string.push_str(" [[depth(any)]]"),
 				"stencil" => string.push_str(" [[stencil]]"),
 				"sample_mask" => string.push_str(" [[sample_mask]]"),
 				_ => {

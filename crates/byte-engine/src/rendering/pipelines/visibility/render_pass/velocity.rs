@@ -25,8 +25,8 @@ pub(crate) const REACTIVE_TARGET: &str = "Reactive";
 /// The `VelocityTargets` struct holds the images the velocity stage writes, which temporal passes read by name.
 #[derive(Clone, Copy)]
 pub(crate) struct VelocityTargets {
-	/// Each pixel's motion and its opaque surface's previous and current depth, named [`VELOCITY_TARGET`], with a copy
-	/// per frame in flight so temporal passes read the previous frame's depth.
+	/// Each pixel's motion, named [`VELOCITY_TARGET`]. Temporal passes read depth from `Depth`, which the transparent
+	/// phase leaves as the opaque layer's.
 	pub(crate) velocity: ghi::BaseImageHandle,
 	/// How little temporal passes trust their history at each pixel, named [`REACTIVE_TARGET`].
 	pub(crate) reactive: ghi::BaseImageHandle,
@@ -41,16 +41,10 @@ pub(crate) fn create_velocity_targets(
 	let uses = ghi::Uses::Storage | ghi::Uses::Image;
 	let reactive = render_pass_builder
 		.create_render_target(ghi::resources::image::Builder::new(ghi::Formats::R8UNORM, uses).name(REACTIVE_TARGET));
-	// RGBA16F is required—all four channels are actively read, and keeping them packed avoids a second texture fetch:
-	// - rg: screen-space motion in render pixels (TAA reprojection, motion blur, vendor temporal upscalers).
-	// - b: previous-frame linear view depth of the current opaque surface (TAA disocclusion check).
-	// - a: current-frame opaque linear view depth (TAA 3x3 closest-depth dilation, motion blur soft depth weighting,
-	//   and—via the 1-frame history—TAA's previous-frame opaque depth lookup, since the transparent pass overwrites
-	//   `Depth` later).
-	let velocity = render_pass_builder.create_history_target(
-		ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, uses).name(VELOCITY_TARGET),
-		1,
-	);
+	// Motion in render pixels, the one value no other target holds: temporal passes and motion blur take depth from
+	// `Depth`, and nothing reads the previous frame's motion.
+	let velocity = render_pass_builder
+		.create_render_target(ghi::resources::image::Builder::new(ghi::Formats::RG16F, uses).name(VELOCITY_TARGET));
 	VelocityTargets {
 		velocity: velocity.into(),
 		reactive: reactive.into(),
@@ -69,11 +63,9 @@ pub(crate) struct VelocityShaderParameters {
 	pub(crate) background_to_previous_clip: ghi::pod::Mat4f,
 	pub(crate) jitter: [f32; 2],
 	pub(crate) instance_capacity: u32,
-	pub(crate) far: f32,
 	/// `1` when the previous frame's model store ran, so the previous models hold that frame's; `0` makes every
 	/// instance stand where it stands now.
 	pub(crate) previous_models_valid: u32,
-	pub(crate) _padding: [u32; 3],
 }
 
 /// The `VelocityPass` struct writes a sink's per-pixel motion while an enabled pass reads it, so temporal passes find
@@ -194,9 +186,7 @@ pub(crate) fn velocity_shader_parameters(
 		background_to_previous_clip: background_to_previous_clip(jittered, previous).into(),
 		jitter: sink.jitter(),
 		instance_capacity,
-		far: sink.view().far(),
 		previous_models_valid: previous_models_valid as u32,
-		_padding: [0; 3],
 	}
 }
 

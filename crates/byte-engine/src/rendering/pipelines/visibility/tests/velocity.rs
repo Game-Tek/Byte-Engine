@@ -1,5 +1,5 @@
-//! The velocity stage's contract: each pixel's motion since the previous frame, without jitter, in pixels, and the
-//! surface's previous linear depth. See the `Velocity` target in the rendering reference.
+//! The velocity stage's contract: each pixel's motion since the previous frame, without jitter, in pixels. See the
+//! `Velocity` target in the rendering reference.
 
 use besl::vm::{Place, Texture, Value};
 use math::{Degrees, Point, UnitVector};
@@ -80,7 +80,6 @@ fn run_velocity_after(
 		("background_to_previous_clip", matrix(parameters.background_to_previous_clip)),
 		("jitter", Value::Vec2F(parameters.jitter)),
 		("instance_capacity", Value::U32(parameters.instance_capacity)),
-		("far", Value::F32(parameters.far)),
 		("previous_models_valid", Value::U32(parameters.previous_models_valid)),
 	] {
 		parameter_buffer.write(member, value).expect("velocity parameters");
@@ -157,7 +156,7 @@ fn sink(jitter: [f32; 2]) -> Sink {
 	Sink::new(camera(), Extent::rectangle(EXTENT, EXTENT), 0).with_jitter(jitter)
 }
 
-/// A still camera and a still wall give no motion, whatever the jitter, and the wall's previous depth.
+/// A still camera and a still wall give no motion, whatever the jitter.
 #[test]
 fn a_still_scene_has_no_velocity_under_any_jitter() {
 	for jitter in [[0.25, -0.125], [-0.375, 0.4]] {
@@ -165,10 +164,6 @@ fn a_still_scene_has_no_velocity_under_any_jitter() {
 		assert!(
 			velocity[0].abs() < 1e-3 && velocity[1].abs() < 1e-3,
 			"{jitter:?}: {velocity:?}"
-		);
-		assert!(
-			(velocity[2] - WALL_Z).abs() < 1e-3 && (velocity[3] - WALL_Z).abs() < 1e-3,
-			"{velocity:?}"
 		);
 	}
 }

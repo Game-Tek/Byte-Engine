@@ -9,6 +9,8 @@ MotionBlurParameters: struct {
 	max_radius: f32,
 	// How many tiles make one row and one column of the tile buffers.
 	tiles: vec2u,
+	// Turns the reversed device depth `d` of `Depth` into linear view depth, as x / (d + y).
+	depth_unproject: vec2f,
 	// The noise offset of this frame.
 	noise_offset: f32,
 	// The most taps one pixel gathers.

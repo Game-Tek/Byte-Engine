@@ -7,7 +7,7 @@
 
 use ::byte_engine::rendering::motion_blur::layouts::parameters::*;
 
-// rg: each pixel's motion since the previous frame, in pixels; a: its linear view depth. See the `Velocity` target.
+// rg: each pixel's motion since the previous frame, in pixels. See the `Velocity` target.
 velocity_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 parameters: descriptor<{ type: MotionBlurParameters, binding: 1, access: read, memory: constant }>;
 tile_max: descriptor<{ type: TileVelocities, binding: 2, access: write }>;

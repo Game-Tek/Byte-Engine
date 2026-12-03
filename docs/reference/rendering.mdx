@@ -237,7 +237,7 @@ animation steps once per frame.
 | Lens flare | `lens-flare` | `Lens Flare Output` | Before bloom and tone mapping. |
 | Bloom | `bloom` | `Bloom Output` | After everything that writes scene light, before tone mapping. |
 | Antialiasing | `smaa` | `SMAA Output`, `SMAA Edges` | After the `main` to filter, before sharp overlays. Reads `depth` when the sink has one; see [SMAA](#smaa). |
-| Temporal antialiasing | `taa` | `TAA Output`, `TAA History`, and, where the device has a vendor upscaler, `TAA Upscaled` | After the scene, particles, and height fog, before depth of field, motion blur, lens flare, bloom, and tone mapping. In place of SMAA, not with it. While enabled, it asks for [jitter](#jitter), reads `Velocity` and `Reactive`, and, with the `metalfx` technique, reads `Depth` and upscales by the [render scale](#render-scale). Needs the visibility pipeline. |
+| Temporal antialiasing | `taa` | `TAA Output`, `TAA History`, and, where the device has a vendor upscaler, `TAA Upscaled` | After the scene, particles, and height fog, before depth of field, motion blur, lens flare, bloom, and tone mapping. In place of SMAA, not with it. While enabled, it asks for [jitter](#jitter), reads `Velocity`, `Reactive`, and `Depth`, and, with the `metalfx` technique, upscales by the [render scale](#render-scale). Needs the visibility pipeline. |
 | AgX, ACES, Hable, and sRGB display | `agx`, `aces`, `hable`, `srgb-display` | Their named outputs | As the tone mapper, before creating a window. The sRGB display pass needs float input and suits SDR scenes without a tone mapper. |
 | Color correction | `color-correction` | `Color Correction` | After everything that writes scene light, before a LUT and tone mapping. |
 | Color grading | `lut`, `aces-color-grading`, `aces2-color-grading`, `dwg-color-grading`, `baked-color-grading` | Their named outputs | After scene-linear effects. `lut` goes before tone mapping; the ACES, ACES 2.0, and DaVinci passes end in display color, so they take the tone mapper's place, and so does the baked pass when its table was baked through one of their shaders. |
@@ -388,9 +388,10 @@ b<sub>s</sub> for the blur diameters at p and s.
 
 The `motion-blur` pass blurs each pixel p of `main` along the motion of the
 surfaces around it, as a shutter open for part of the frame would. It reads
-`main` and `Velocity`, so camera turns, camera moves, moving meshes, and skinned
+`main`, `Velocity`, and `Depth`, so camera turns, camera moves, moving meshes, and skinned
 meshes all blur. The terms use d for the distance in pixels from p to a tap s,
-and z for a pixel's current linear view depth in `Velocity`.
+and z for a pixel's linear view depth in `Depth`, the far plane's distance where
+`Depth` is 0.
 
 | Term | Definition |
 | --- | --- |
@@ -554,8 +555,8 @@ use.
 
 #### Engine resolve
 
-The `engine` technique reads `main`, the current and previous `Velocity`, and
-`Reactive` at the render extent, and its own history at the output extent, and
+The `engine` technique reads `main`, `Velocity`, `Reactive`, and the current
+and previous `Depth` at the render extent, and its own history at the output extent, and
 writes `main` at the output extent. At [render scale](#render-scale) 1 the two
 extents are one, and each pixel is its own nearest sample. In this table, a
 pixel is an output pixel, a render pixel is a pixel of the render extent, s is
@@ -568,11 +569,14 @@ operation happens on weighted color, c / (1 + Y), in YCoCg, where Y is luma.
 | Nearest sample | The render pixel whose sample lies nearest the render position. A render pixel's sample lies at its center less the frame's [jitter](#jitter), so the nearest sample is the render pixel that holds the render position plus the jitter, held inside the render extent. |
 | Current color | At render scale 1, the nearest sample's color. Below it, the colors of the nearest sample and the 8 render pixels around it, held inside the render extent, each in the blend's weighted YCoCg and weighed by exp(−2.29 d²) for the distance d, in pixels, from the pixel's center to that sample; the sum is divided by the sum of the weights. |
 | Sample weight β | 1 at render scale 1. Below it, exp(−2.29 d²), for the distance d, in pixels, from the pixel's center to the nearest sample. |
-| Dilated velocity | The `Velocity` of the render pixel, among the 3 × 3 around the nearest sample, whose current linear depth in `Velocity` is least, divided by s, so it's in pixels. |
+| Linear depth | A `Depth` value d as positive view depth under the frame's own view: n f / ((f − n) d + n), for its near plane n and far plane f, so the far plane's distance where d is 0. |
+| Dilated pixel | The render pixel, among the 3 × 3 around the nearest sample, whose `Depth` is largest: the nearest surface. |
+| Dilated velocity | The dilated pixel's `Velocity`, divided by s, so it's in pixels. |
+| Surface's previous depth | The linear view depth, under the previous frame's view, of the point the dilated pixel's `Depth` places at its center under this frame's view, as if the point stood still; the previous frame's far plane distance where that `Depth` is 0. |
 | Previous position | The pixel's center less its dilated velocity. |
 | History sample | The history at the previous position, read with a 5-tap Catmull-Rom filter (B = 0, C = 0.5), times the ratio of this frame's exposure scale to the previous frame's. |
 | Off screen | The previous position lies outside the sink. |
-| Disoccluded | The farthest of the current linear depths in the previous frame's `Velocity`, at the 4 render pixels around the previous position times s, is less than 0.99 times the previous linear depth in `Velocity`. Something stood in front of the surface in the previous frame. |
+| Disoccluded | The farthest of the previous frame's `Depth`, as linear depths under that frame's view, at the 4 render pixels around the previous position times s, is less than 0.99 times the surface's previous depth. Something stood in front of the surface in the previous frame. A surface that moved away from the camera by more than 1 % of its depth since the previous frame also counts, since the test takes it as still. |
 | Neighborhood box | Over the 3 × 3 render pixels around the nearest sample: the mean μ and standard deviation σ of each channel. The box spans max(minimum, μ − γσ) to min(maximum, μ + γσ) per channel, for variance gamma γ. |
 | Clipped history | The history sample moved along the line toward the box's center until it lies within the box. A sample already inside is unchanged. |
 | Luma weight | w = (1 − \|Y<sub>c</sub> − Y<sub>h</sub>\| / max(Y<sub>c</sub>, Y<sub>h</sub>, 0.2))², for the current luma Y<sub>c</sub> and the clipped history's luma Y<sub>h</sub>. |
@@ -1297,10 +1301,10 @@ its cost alone: it can include time other dispatches ran alongside it.
 | Target | Content |
 | --- | --- |
 | `Lit`, aliased `main` | Scene color, full size. Reflections read the previous frame's copy. |
-| `Depth`, aliased `depth` | Reversed depth, full size. Reflections read the previous frame's copy. |
-| `Velocity` | Full size, 16-bit float, written only in a frame where an enabled pass of the sink reads it. Red and green: the pixel's position less the position the same surface point had in the previous frame, in pixels, with x growing right and y growing down, both under the views without [jitter](#jitter). Each mesh moves by its previous and current shown transforms, and each deformed mesh by its vertices in the previous frame and this one; a mesh's first frame uses its current transform and vertices for both, and in the first frame after one that didn't write `Velocity`, every mesh uses its current transform for both. Blue and alpha: the point's linear view depth in the previous frame and in this one. The transparent phase leaves them the opaque surface's. Where depth is 0, the direction's motion under the previous and current camera orientation, and blue and alpha the far plane's distance. The previous frame's copy can be read. |
+| `Depth`, aliased `depth` | Reversed depth of the opaque layer, full size, for the whole frame: the transparent phase tests blended surfaces against it but doesn't write it. Passes after the transparent phase, such as height fog, depth of field, SMAA, particles, and reflections, see the opaque surface behind a blended one. Reflections and temporal antialiasing read the previous frame's copy. |
+| `Velocity` | Full size, two 16-bit float channels, written only in a frame where an enabled pass of the sink reads it. Red and green: the pixel's position less the position the same surface point had in the previous frame, in pixels, with x growing right and y growing down, both under the views without [jitter](#jitter). Each mesh moves by its previous and current shown transforms, and each deformed mesh by its vertices in the previous frame and this one; a mesh's first frame uses its current transform and vertices for both, and in the first frame after one that didn't write `Velocity`, every mesh uses its current transform for both. Where depth is 0, the direction's motion under the previous and current camera orientation. The surface is the opaque one: the transparent phase leaves `Velocity` as it was. |
 | `Reactive` | Full size, 8-bit, written in the frames that write `Velocity`. How little a temporal pass trusts its history at each pixel, from 0 to 1: 0 where only opaque surfaces show, otherwise min(α, 0.9) for the coverage α of the nearest blended surface drawn there. |
-| `Backdrop Color`, `Backdrop Depth` | The opaque scene's light and positive linear view depth, full size, as they stood before the transparent phase, which `scenecolor` and `sceneposition` read. |
+| `Backdrop Color` | The opaque scene's light, full size, as it stood before the transparent phase, which `scenecolor` reads. `sceneposition` reads `Depth`, which the transparent phase leaves as it was. |
 | `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It is valid only within the frame that drew it. |
 | `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |

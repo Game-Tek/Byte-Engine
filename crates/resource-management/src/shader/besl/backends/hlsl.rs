@@ -596,6 +596,13 @@ mod tests {
 				&[],
 			),
 			(
+				"fragment-depth-output",
+				ShaderTypes::Fragment,
+				FRAGMENT_DEPTH_OUTPUT_FRAGMENT,
+				&["out float _besl_output_depth : SV_Depth", "out float4 _besl_output_color : SV_Target0"],
+				&["SV_Target1"],
+			),
+			(
 				"structural-position",
 				ShaderTypes::Vertex,
 				STRUCTURAL_POSITION_VERTEX,

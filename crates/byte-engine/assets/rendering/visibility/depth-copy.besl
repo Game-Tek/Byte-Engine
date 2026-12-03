@@ -1,0 +1,9 @@
+// Fills the bound depth attachment with `source_depth`, one texel per pixel, under the full-screen triangle of
+// `deferred-vertex.besl`. The pipeline writes depth for every fragment and no color, so later draws of the render pass
+// test and write against the copy with the hardware depth test. See the transparent phase design note.
+
+use ::byte_engine::rendering::visibility::layouts::depth_copy::*;
+
+main: fn (input: StageInput, depth_copy: DepthCopy) -> output { depth: f32 } {
+	return { depth: fetch(depth_copy.source_depth, input.pixel).x };
+}

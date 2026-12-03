@@ -1,0 +1,11 @@
+// The descriptor set of the depth copy draw, which fills a depth attachment from a depth image so later draws in the
+// same render pass test against it in hardware. The transparent phase copies the opaque `Depth` into its transient
+// `Transparent Depth` with it. `rendering/pipelines/visibility/render_pass/visibility.rs` creates it.
+
+// The fragment reads the exact depth texel under it.
+depth_copy_texel: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }>;
+
+DepthCopy: layer {
+	// The reversed device depth to copy, the size of the render pass.
+	source_depth: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: depth_copy_texel }>;
+}

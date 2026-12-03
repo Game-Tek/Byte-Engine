@@ -307,9 +307,15 @@ impl Context {
 					copy: resource_frame_index as u8,
 				}
 			}
-			crate::resources::descriptors::WriteData::Swapchain(swapchain_handle) => Descriptor::Swapchain {
-				handle: crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index()),
-			},
+			crate::resources::descriptors::WriteData::Swapchain(swapchain_handle) => {
+				assert!(
+					!self.swapchains[swapchain_handle.index() as usize].direct_drawable,
+					"Metal swapchain cannot be bound into a descriptor set. The most likely cause is binding a swapchain created without `Uses::Storage` or `Uses::Image`. Include `Uses::Storage` or `Uses::Image` in `Context::bind` when shaders access the swapchain through descriptors.",
+				);
+				Descriptor::Swapchain {
+					handle: crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index()),
+				}
+			}
 		}
 	}
 

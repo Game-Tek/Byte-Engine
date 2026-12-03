@@ -128,7 +128,9 @@ impl CommandBufferRecording<'_> {
 				color_formats.push(surface.format);
 			}
 			let target = view.as_ref().unwrap_or(&surface.texture);
-			// Attachment tracking retains the texture, but a layer view is a separate object nothing else retains.
+			// Direct drawables are not tracked by `retain_tracked_use`, so retain them on this command buffer now.
+			self.retain_surface_drawable(surface.resource);
+			// Attachment tracking retains managed images, but a layer view is a separate object nothing else retains.
 			if let Some(view) = view {
 				self.command_buffer.retain_allocation(&**view);
 			}
@@ -161,7 +163,7 @@ impl CommandBufferRecording<'_> {
 		self.begin_encoder(
 			ActiveEncoder::Render(render_pass),
 			"Render",
-			attachments.iter().map(|(_, surface, _)| surface.image),
+			attachments.iter().map(|(_, surface, _)| surface.resource),
 		);
 
 		let stages = if tile_config.is_some() {
@@ -172,7 +174,7 @@ impl CommandBufferRecording<'_> {
 		self.track_render_attachments(
 			attachments
 				.iter()
-				.map(|(attachment, surface, _)| (*attachment, surface.image)),
+				.map(|(attachment, surface, _)| (*attachment, surface)),
 			stages,
 		);
 
@@ -244,8 +246,9 @@ impl CommandBufferRecording<'_> {
 		let surface = self
 			.surface(source, frame_offset)
 			.ok_or(crate::TextureTransferError::InvalidSource)?;
+		let resource_use = surface.resource_use(None, mtl::MTLStages::Blit, crate::AccessPolicies::READ);
 		let Surface {
-			image,
+			resource,
 			texture: source_texture,
 			format,
 			extent,
@@ -278,13 +281,8 @@ impl CommandBufferRecording<'_> {
 		}
 
 		let transfer_encoder = self.ensure_compute_encoder().clone();
-		self.consume_resources([synchronization::MetalResourceUse::image(
-			image,
-			Some(0),
-			None,
-			mtl::MTLStages::Blit,
-			crate::AccessPolicies::READ,
-		)]);
+		self.retain_surface_drawable(resource);
+		self.consume_resources([resource_use]);
 		// Hazard tracking never sees the staging buffer, so the command retains it here.
 		self.command_buffer.retain_allocation(&*staging);
 		// SAFETY: The layout admits only single-layer sources, and the readback buffer holds every depth slice of the
@@ -739,6 +737,7 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 				surface.format,
 				tile.outputs[index],
 			);
+			self.retain_surface_drawable(surface.resource);
 			// Tile pipelines have at most eight outputs, all of them color.
 			attach(
 				&rpd,
@@ -761,12 +760,12 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		self.begin_encoder(
 			ActiveEncoder::Render(RenderPass::new(encoder, extent)),
 			"Tile",
-			surfaces.iter().map(|surface| surface.image),
+			surfaces.iter().map(|surface| surface.resource),
 		);
 
 		// Tile functions reach the attachments at the tile stage, and the load and store actions at the fragment stage.
 		self.track_render_attachments(
-			outputs.iter().zip(&surfaces).map(|(output, surface)| (output, surface.image)),
+			outputs.iter().zip(&surfaces),
 			mtl::MTLStages::Fragment | mtl::MTLStages::Tile,
 		);
 

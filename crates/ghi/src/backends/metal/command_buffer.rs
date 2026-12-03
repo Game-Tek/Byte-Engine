@@ -48,20 +48,42 @@ struct AppliedDescriptorBinding {
 /// The panic message for a surface a command needs but cannot resolve.
 pub(super) const MISSING_SURFACE: &str = "Missing Metal surface. The most likely cause is that an image handle came from another context, or that a swapchain was used before this frame acquired it at a nonzero extent.";
 
+/// The `SurfaceResource` enum identifies whether a resolved [`Surface`] is backed by a managed image or directly by
+/// a swapchain's acquired drawable.
+#[derive(Clone, Copy)]
+pub(super) enum SurfaceResource {
+	Image(ImageHandle),
+	Drawable(crate::resources::swapchain::SwapchainHandle),
+}
+
 /// The `Surface` struct is the texture a command reaches through an image or swapchain handle.
 ///
-/// It is a frame image or a swapchain's image for the frame sequence; commands never reach a drawable directly.
-/// Resolve one with [`CommandBufferRecording::surface`] and describe each access to its `image` with
-/// [`MetalResourceUse::image`](synchronization::MetalResourceUse::image); consuming that use retains the texture.
+/// It is a frame image, a swapchain's proxy image, or a direct-to-drawable swapchain's acquired drawable. Resolve one
+/// with [`CommandBufferRecording::surface`] and describe accesses through [`Self::resource_use`].
 pub(super) struct Surface {
-	/// The image behind the texture.
-	pub(super) image: ImageHandle,
+	/// The managed image or direct swapchain drawable behind the texture.
+	pub(super) resource: SurfaceResource,
 	pub(super) texture: Retained<ProtocolObject<dyn mtl::MTLTexture>>,
 	pub(super) format: crate::Formats,
 	pub(super) extent: Extent,
 	pub(super) array_layers: u32,
 	/// The uses the texture was created with. A swapchain's surfaces report the swapchain's uses.
 	pub(super) uses: crate::Uses,
+}
+
+impl Surface {
+	/// Builds the hazard-tracking use for accessing this surface's base mip at `layer`.
+	pub(super) fn resource_use(
+		&self,
+		layer: Option<u32>,
+		stages: mtl::MTLStages,
+		access: crate::AccessPolicies,
+	) -> synchronization::MetalResourceUse {
+		match self.resource {
+			SurfaceResource::Image(image) => synchronization::MetalResourceUse::image(image, Some(0), layer, stages, access),
+			SurfaceResource::Drawable(_) => synchronization::MetalResourceUse::drawable(&self.texture, stages, access),
+		}
+	}
 }
 
 /// The `ActiveEncoder` enum holds the one native encoder a recording writes into at a time.

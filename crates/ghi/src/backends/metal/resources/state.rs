@@ -347,8 +347,13 @@ impl Synchronizer {
 pub(crate) struct Swapchain {
 	pub layer: Retained<CAMetalLayer>,
 	pub view: Retained<NSView>,
-	/// The image each frame sequence renders into, which presentation copies to a drawable. A sequence gets its
-	/// image the first time it acquires the swapchain at a nonzero extent.
+	/// Whether frames render directly into [`Self::drawables`] instead of [`Self::images`] when a drawable is acquired.
+	///
+	/// Enabled whenever the swapchain's [`Self::uses`] exclude descriptor-bound shader access (`Storage` and `Image`),
+	/// avoiding the offscreen backing allocation and presentation copy.
+	pub direct_drawable: bool,
+	/// The proxy image each frame sequence renders into when [`Self::direct_drawable`] is `false` or when an immediate
+	/// window yields no drawable. A sequence gets its image the first time it falls back at a nonzero extent.
 	pub images: [Option<ImageHandle>; MAX_FRAMES_IN_FLIGHT],
 	pub uses: crate::Uses,
 	pub extent: Extent,
@@ -363,9 +368,9 @@ pub(crate) struct Swapchain {
 	/// keeps `None` here and holds frames apart through its link instead.
 	pub present_interval: Option<std::time::Duration>,
 	/// The display link that hands out this swapchain's drawables, for a display-synced swapchain. Without one, as for
-	/// an immediate swapchain, presentation takes drawables with `nextDrawable` instead.
+	/// an immediate swapchain, drawables come from `nextDrawable` instead.
 	pub display_link: Option<super::super::presentation::display_link::DisplayLink>,
-	/// The drawable each frame sequence took from the display link when it acquired the swapchain, which that
-	/// sequence's presentation copies into and presents.
+	/// The drawable each frame sequence acquired for this frame: rendered into directly when [`Self::direct_drawable`]
+	/// is `true`, or copied into at presentation otherwise.
 	pub drawables: [Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>; MAX_FRAMES_IN_FLIGHT],
 }

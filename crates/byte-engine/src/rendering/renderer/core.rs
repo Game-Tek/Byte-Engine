@@ -1596,6 +1596,12 @@ impl Renderer {
 
 		match window {
 			Ok((window, handles, window_extent)) => {
+				// Tile passes write the swapchain as a render attachment on platforms with tile functions, so only
+				// debug views (which tile through compute) or compute-backed tile platforms need `Storage`.
+				let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::TransferSource;
+				if !self.context.supports_tile_functions() || self.debug_view_settings.enabled {
+					swapchain_uses |= ghi::Uses::Storage;
+				}
 				let swapchain_handle = self.context.bind(
 					ghi::context::SwapchainTarget::Window {
 						handles: &handles,
@@ -1603,7 +1609,7 @@ impl Renderer {
 						desired_image_count: self.swapchain_images,
 						fallback_extent: window_extent,
 					},
-					ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource,
+					swapchain_uses,
 				);
 				if self.present_interval.is_some() {
 					self.context.set_present_interval(swapchain_handle, self.present_interval);

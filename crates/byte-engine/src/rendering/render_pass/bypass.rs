@@ -1,6 +1,6 @@
 use crate::rendering::{
 	Sink,
-	render_pass::{MainRenderTarget, RenderPassReturn, simple_compute, simple_tile},
+	render_pass::{MainRenderTarget, RenderPassReturn, simple_tile},
 };
 
 /// The `ImageBypassPass` struct copies one image into another so the `main` chain keeps flowing past a pass that
@@ -9,30 +9,25 @@ use crate::rendering::{
 /// `RenderPassBuilder::create_main_render_target` builds one for a replacement that can't be the incoming `main`'s
 /// image, which the renderer records in a frame the pass records nothing. The renderer also builds one to present
 /// scene color when no post-scene pass replaces `main`.
+///
+/// Uses a tile shader (`simple_tile`) so platforms with tile functions write the destination as a render attachment
+/// without requiring `Uses::Storage`, while other platforms run the same shader as compute.
 pub(crate) struct ImageBypassPass {
-	render_pass: Copy,
-}
-
-/// The `Copy` enum holds the pass that copies: a compute shader that writes a storage image, or a tile shader that
-/// writes a render target, which keeps the destination free of shader-write usage.
-enum Copy {
-	Compute(simple_compute::Pass),
-	Tile(simple_tile::Pass),
+	render_pass: simple_tile::Pass,
 }
 
 impl ImageBypassPass {
-	const PIPELINE: &'static str = "byte_engine/rendering/blit/image.pipeline";
 	const TILE_PIPELINE: &'static str = "byte_engine/rendering/blit/image-tile.pipeline";
 
-	/// Starts the shared copy shader before a sink needs its forwarding pass.
+	/// Starts the shared tile copy shader before a sink needs its forwarding pass.
 	pub(crate) fn request_pipeline(manager: &crate::rendering::PipelineManagerClient) {
-		manager.request_pipeline(Self::PIPELINE);
+		manager.request_pipeline(Self::TILE_PIPELINE);
 	}
 
-	/// Creates a tile copy from the pass input to the replacement for `main` that downstream passes consume.
+	/// Creates a tile copy from the pass input to the destination target that downstream passes or presentation consume.
 	///
-	/// The replacement needs [`simple_tile::output_uses`], which `RenderPassBuilder::create_main_render_target`
-	/// gives it.
+	/// The destination needs [`simple_tile::output_uses`], which `RenderPassBuilder::create_main_render_target`
+	/// and the swapchain give it.
 	pub(crate) fn forwarding(
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		source: impl Into<ghi::BaseImageHandle>,
@@ -50,30 +45,7 @@ impl ImageBypassPass {
 			&[simple_tile::Output::new("result", destination)],
 		);
 
-		Self {
-			render_pass: Copy::Tile(render_pass),
-		}
-	}
-
-	/// Creates a compute copy from the pass input to the output consumed by downstream passes.
-	pub(crate) fn new(
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
-		source: impl Into<ghi::BaseImageHandle>,
-		destination: impl Into<ghi::ImageOrSwapchain>,
-	) -> Self {
-		let source = source.into();
-		let pipeline = simple_compute::Pipeline::compile(pipeline_manager, "Render Pass Bypass", Self::PIPELINE);
-		let render_pass = pipeline.bind(
-			"Render Pass Bypass Descriptor Set",
-			&[
-				simple_compute::Resource::image("source", source),
-				simple_compute::Resource::image("result", destination),
-			],
-		);
-
-		Self {
-			render_pass: Copy::Compute(render_pass),
-		}
+		Self { render_pass }
 	}
 
 	/// Prepares the forwarding copy for the current sink.
@@ -83,10 +55,7 @@ impl ImageBypassPass {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
-		match &mut self.render_pass {
-			Copy::Compute(render_pass) => render_pass.prepare(frame, sink, frame_allocator),
-			Copy::Tile(render_pass) => render_pass.prepare(frame, sink, frame_allocator),
-		}
+		self.render_pass.prepare(frame, sink, frame_allocator)
 	}
 }
 

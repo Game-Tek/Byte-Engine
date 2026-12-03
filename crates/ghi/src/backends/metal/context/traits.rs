@@ -120,12 +120,14 @@ impl crate::context::Context for Context {
 		layer.setDevice(Some(&self.device));
 		layer.setPixelFormat(utils::to_pixel_format(SWAPCHAIN_FORMAT));
 
+		let (direct_drawable, framebuffer_only) = swapchain_drawable_policy(uses);
+
 		// Display-synced swapchains take drawables from a display link; see [`crate::backends::metal::presentation::display_link`]. The tick
 		// holds one from acquisition until it presents, so a third drawable lets the link hand one out while another is
-		// on screen. Immediate swapchains, which unattended runs bind for windows never shown, use `nextDrawable`, since
-		// a link fires only for a layer on screen.
+		// on screen. Immediate direct-to-drawable swapchains also acquire ahead of rendering, so three drawables keep
+		// two frames in flight without blocking on the on-screen drawable.
 		let (display_sync_enabled, drawable_count) = match presentation_mode {
-			graphics_hardware_interface::PresentationModes::Inmediate => (false, 2),
+			graphics_hardware_interface::PresentationModes::Inmediate => (false, if direct_drawable { 3 } else { 2 }),
 			graphics_hardware_interface::PresentationModes::FIFO | graphics_hardware_interface::PresentationModes::Mailbox => {
 				(true, 3)
 			}
@@ -135,9 +137,7 @@ impl crate::context::Context for Context {
 		// A value other than 2 or 3 causes an exception
 		layer.setMaximumDrawableCount(drawable_count);
 
-		// Frames render into per-sequence images and presentation blits them into the drawable, so the drawable is
-		// never a render target and cannot be framebuffer-only.
-		layer.setFramebufferOnly(false);
+		layer.setFramebufferOnly(framebuffer_only);
 
 		window_os_handles.view.setWantsLayer(true);
 		window_os_handles.view.setLayer(Some(layer.as_super()));
@@ -156,6 +156,7 @@ impl crate::context::Context for Context {
 		self.swapchains.push(Swapchain {
 			layer,
 			view: window_os_handles.view.clone(),
+			direct_drawable,
 			images: [None; MAX_FRAMES_IN_FLIGHT],
 			uses,
 			extent,
@@ -640,5 +641,49 @@ impl crate::context::ContextCreate for Context {
 		Ok(crate::upscaler::TemporalUpscalerHandle::from_index(
 			self.upscalers.len() as u64 - 1,
 		))
+	}
+}
+
+/// Decides whether a Metal swapchain with `uses` renders directly into drawables and whether its layer can stay
+/// framebuffer-only.
+///
+/// Swapchains accessed only as render attachments (and optionally read back as transfer sources) render directly into
+/// the layer's drawable, skipping the offscreen backing image and presentation copy. Storage or sampled uses bind into
+/// persistent descriptor sets, which need a stable per-sequence proxy image.
+fn swapchain_drawable_policy(uses: crate::Uses) -> (bool, bool) {
+	let direct_drawable = !uses.intersects(crate::Uses::Storage | crate::Uses::Image);
+	let framebuffer_only = direct_drawable
+		&& !uses.intersects(
+			crate::Uses::TransferSource
+				| crate::Uses::TransferDestination
+				| crate::Uses::BlitSource
+				| crate::Uses::BlitDestination,
+		);
+	(direct_drawable, framebuffer_only)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn swapchain_drawable_policy_enables_direct_rendering_when_uses_allow() {
+		assert_eq!(swapchain_drawable_policy(crate::Uses::RenderTarget), (true, true));
+		assert_eq!(
+			swapchain_drawable_policy(crate::Uses::RenderTarget | crate::Uses::TransferSource),
+			(true, false)
+		);
+		assert_eq!(
+			swapchain_drawable_policy(crate::Uses::RenderTarget | crate::Uses::Storage),
+			(false, false)
+		);
+		assert_eq!(
+			swapchain_drawable_policy(crate::Uses::RenderTarget | crate::Uses::Image),
+			(false, false)
+		);
+		assert_eq!(
+			swapchain_drawable_policy(crate::Uses::RenderTarget | crate::Uses::Storage | crate::Uses::TransferSource),
+			(false, false)
+		);
 	}
 }

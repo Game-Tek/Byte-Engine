@@ -38,7 +38,11 @@ impl DebugMeshRenderPass {
 		let depth_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/debug/depth.pipeline");
 		let overlay_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/debug/overlay.pipeline");
 		let working_color_handle = ghi::BaseImageHandle::from(working_color);
-		let source_copy = render_pass_builder.bypass_copy(source, working_color_handle);
+		let working_color_target = crate::rendering::render_pass::MainRenderTarget::new(
+			working_color_handle.into(),
+			crate::rendering::SCENE_COLOR_FORMAT,
+		);
+		let source_copy = render_pass_builder.bypass_copy(source, working_color_target);
 		let output_copy = render_pass_builder.bypass_copy(working_color_handle, output);
 
 		Self {

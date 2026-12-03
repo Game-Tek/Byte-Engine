@@ -1,3 +1,4 @@
+use objc2_foundation::NSAutoreleasePool;
 use objc2_metal::MTLTexture as _;
 
 use super::super::*;
@@ -7,41 +8,66 @@ impl Context {
 	///
 	/// A display-synced swapchain takes the update its display link delivered during the window event wait, keeps its
 	/// drawable for the sequence's presentation, and reports when the frame will be shown. It returns `None` when no
-	/// update arrived; see [`crate::context::Context::swapchain_ready`]. An immediate swapchain takes its drawable at
-	/// submission instead; see [`crate::backends::metal::Frame::execute_finished_batch`].
-	/// Either way, frames render into the sequence's swapchain image, which presentation copies into the drawable.
+	/// update arrived; see [`crate::context::Context::swapchain_ready`]. When [`Swapchain::direct_drawable`] is `true`,
+	/// an immediate swapchain also takes its drawable here so commands render directly into it, falling back to a proxy
+	/// image only if Core Animation yields no drawable (such as for an unshown background window). Otherwise frames
+	/// render into the sequence's proxy image, which presentation copies into the drawable.
 	pub(crate) fn acquire_swapchain_image_for_sequence(
 		&mut self,
 		sequence_index: u8,
 		swapchain_handle: graphics_hardware_interface::SwapchainHandle,
 	) -> Option<crate::submission::frame::SwapchainAcquisition> {
-		// Update the layer extent here so drawables taken at submission already have the frame's size.
+		// Update the layer extent here so drawables taken at acquisition or submission already have the frame's size.
 		// update_layer_extent only calls setDrawableSize when the size actually changed, avoiding unnecessary drawable
 		// pool invalidation.
 		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
+		swapchain.drawables[sequence_index as usize] = None;
 		let extent = update_layer_extent(&swapchain.layer, &swapchain.view);
 		swapchain.extent = extent;
-
-		// A zero-sized window has nothing to render, and Metal cannot create an empty texture.
-		if extent.width() > 0 && extent.height() > 0 {
-			self.update_swapchain_images(swapchain_handle, extent);
-		}
+		let direct_drawable = swapchain.direct_drawable;
+		let nonzero_extent = extent.width() > 0 && extent.height() > 0;
 
 		// A display-linked swapchain keeps the drawable for the sequence's presentation. A drawable handed out before the
-		// window resized has the old extent, which the presentation copy cannot take, so it is released and the frame
-		// skipped; the link hands out one at the new extent on the next refresh.
-		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
-		let target_present_time = match &swapchain.display_link {
-			Some(display_link) if extent.width() > 0 && extent.height() > 0 => {
-				let update = display_link.take().filter(|update| {
-					let texture = update.drawable().texture();
-					texture.width() as u32 == extent.width() && texture.height() as u32 == extent.height()
-				})?;
-				swapchain.drawables[sequence_index as usize] = Some(update.drawable());
-				host_time_to_instant(update.targetPresentationTimestamp())
+		// window resized has the old extent, so it is released and the frame skipped; the link hands out one at the new
+		// extent on the next refresh.
+		let mut needs_proxy_images = !direct_drawable && nonzero_extent;
+		let target_present_time = if nonzero_extent {
+			match &swapchain.display_link {
+				Some(display_link) => {
+					let update = display_link.take().filter(|update| {
+						let texture = update.drawable().texture();
+						texture.width() as u32 == extent.width() && texture.height() as u32 == extent.height()
+					})?;
+					swapchain.drawables[sequence_index as usize] = Some(update.drawable());
+					host_time_to_instant(update.targetPresentationTimestamp())
+				}
+				None if direct_drawable => {
+					// SAFETY: The pool is created and drained on this thread, so the drawable's autoreleased reference
+					// does not outlive this scope and only the returned `Retained` keeps it from the layer's pool.
+					let drawable = {
+						let _pool = unsafe { NSAutoreleasePool::new() };
+						swapchain.layer.nextDrawable().filter(|drawable| {
+							let texture = drawable.texture();
+							texture.width() as u32 == extent.width() && texture.height() as u32 == extent.height()
+						})
+					};
+					match drawable {
+						Some(drawable) => swapchain.drawables[sequence_index as usize] = Some(drawable),
+						None => needs_proxy_images = true,
+					}
+					None
+				}
+				None => None,
 			}
-			_ => None,
+		} else {
+			None
 		};
+
+		// A zero-sized window has nothing to render, and Metal cannot create an empty texture.
+		if needs_proxy_images {
+			self.update_swapchain_images(swapchain_handle, extent);
+		}
+		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
 
 		let bits = swapchain.last_presented_time.load(std::sync::atomic::Ordering::Acquire);
 		// While nothing new reaches the screen, as when the window is minimized, the presented time stays the same.

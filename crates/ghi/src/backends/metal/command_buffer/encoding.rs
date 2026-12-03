@@ -253,7 +253,11 @@ impl CommandBufferRecording<'_> {
 						synchronization::MetalResourceUse::image(image, None, None, stages, access)
 					}
 					Descriptor::Swapchain { handle } => {
-						let image = self.swapchain_surface(handle).expect(MISSING_SURFACE).image;
+						let SurfaceResource::Image(image) = self.swapchain_surface(handle).expect(MISSING_SURFACE).resource else {
+							unreachable!(
+								"Direct-to-drawable Metal swapchain bound into a descriptor set. Descriptor writes reject direct-drawable swapchains."
+							);
+						};
 						synchronization::MetalResourceUse::image(image, None, None, stages, access)
 					}
 					Descriptor::TopLevelAccelerationStructure { handle, copy } => {
@@ -382,14 +386,13 @@ impl CommandBufferRecording<'_> {
 	/// command of the pass records.
 	pub(super) fn track_render_attachments<'a>(
 		&mut self,
-		attachments: impl IntoIterator<Item = (&'a graphics_hardware_interface::AttachmentInformation, ImageHandle)>,
+		attachments: impl IntoIterator<Item = (&'a graphics_hardware_interface::AttachmentInformation, &'a Surface)>,
 		stages: mtl::MTLStages,
 	) {
 		let mut initial_uses = SmallVec::<[synchronization::MetalResourceUse; 8]>::new();
 		let mut final_uses = SmallVec::<[synchronization::MetalResourceUse; 8]>::new();
-		for (attachment, image) in attachments {
-			let resource_use =
-				|access| synchronization::MetalResourceUse::image(image, Some(0), attachment.layer, stages, access);
+		for (attachment, surface) in attachments {
+			let resource_use = |access| surface.resource_use(attachment.layer, stages, access);
 			if attachment.read_only {
 				// A read-only depth attachment is never written by the pass, so simultaneous shader reads share READ access with zero hazard.
 				initial_uses.push(resource_use(crate::AccessPolicies::READ));
@@ -460,7 +463,7 @@ impl CommandBufferRecording<'_> {
 		self.begin_encoder(
 			ActiveEncoder::Render(RenderPass::new(encoder, extent)),
 			"Clear",
-			images.iter().map(|(handle, _)| *handle),
+			images.iter().map(|(handle, _)| SurfaceResource::Image(*handle)),
 		);
 		self.consume_resources(images.iter().map(|(handle, _)| {
 			synchronization::MetalResourceUse::image(

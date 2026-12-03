@@ -1196,14 +1196,14 @@ impl<'a> RenderPassBuilder<'a> {
 		simple_tile::Pipeline::compile(&self.pipeline_manager, label, pipeline_id, outputs)
 	}
 
-	/// Creates a compute copy from `source` to `destination`, for a pass that forwards its input when it records
-	/// nothing.
+	/// Creates a tile copy from `source` to `destination`, for a pass that forwards its input when it records
+	/// nothing or presents scene color directly into a sink's final target.
 	pub(crate) fn bypass_copy(
 		&self,
 		source: impl Into<ghi::BaseImageHandle>,
-		destination: impl Into<ghi::ImageOrSwapchain>,
+		destination: MainRenderTarget,
 	) -> ImageBypassPass {
-		ImageBypassPass::new(&self.pipeline_manager, source, destination)
+		ImageBypassPass::forwarding(&self.pipeline_manager, source, destination)
 	}
 
 	/// Returns a client for requesting pipelines shared by renderer dependants.

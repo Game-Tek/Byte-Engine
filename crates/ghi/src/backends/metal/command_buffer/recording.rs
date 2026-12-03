@@ -148,7 +148,7 @@ impl<'a> CommandBufferRecording<'a> {
 		&self,
 		encoder: &ProtocolObject<dyn mtl::MTL4CommandEncoder>,
 		kind: &str,
-		targets: impl IntoIterator<Item = ImageHandle>,
+		targets: impl IntoIterator<Item = SurfaceResource>,
 	) -> usize {
 		use std::fmt::Write as _;
 
@@ -164,7 +164,10 @@ impl<'a> CommandBufferRecording<'a> {
 		}
 		for (index, target) in targets.into_iter().enumerate() {
 			let _ = label.write_str(if index == 0 { " → " } else { ", " });
-			let name = self.device.images.resource(target).name.as_deref().unwrap_or("Unnamed Image");
+			let name = match target {
+				SurfaceResource::Image(image) => self.device.images.resource(image).name.as_deref().unwrap_or("Unnamed Image"),
+				SurfaceResource::Drawable(_) => "Drawable",
+			};
 			let _ = label.write_str(name);
 		}
 		encoder.setLabel(Some(&NSString::from_str(label.as_str())));
@@ -236,7 +239,7 @@ impl<'a> CommandBufferRecording<'a> {
 		&mut self,
 		mut encoder: ActiveEncoder,
 		_kind: &str,
-		_targets: impl IntoIterator<Item = ImageHandle>,
+		_targets: impl IntoIterator<Item = SurfaceResource>,
 	) {
 		assert!(
 			self.encoder.is_none(),
@@ -635,11 +638,24 @@ impl<'a> CommandBufferRecording<'a> {
 		}
 	}
 
-	/// Returns the surface a swapchain renders into this frame, which is its image for the frame sequence.
+	/// Returns the surface a swapchain renders into this frame: its acquired drawable directly when
+	/// [`Swapchain::direct_drawable`] is enabled and a drawable was acquired, or its proxy image otherwise.
 	///
 	/// The surface reports the swapchain's uses. Returns `None` in the same cases as [`Self::surface`].
 	pub(super) fn swapchain_surface(&self, handle: crate::resources::swapchain::SwapchainHandle) -> Option<Surface> {
 		let swapchain = self.device.swapchains.get(handle.index() as usize)?;
+		if swapchain.direct_drawable
+			&& let Some(drawable) = &swapchain.drawables[self.sequence_index as usize]
+		{
+			return Some(Surface {
+				resource: SurfaceResource::Drawable(handle),
+				texture: drawable.texture(),
+				format: SWAPCHAIN_FORMAT,
+				extent: swapchain.extent,
+				array_layers: 1,
+				uses: swapchain.uses,
+			});
+		}
 		let image = swapchain.images[self.sequence_index as usize]?;
 		Some(Surface {
 			uses: swapchain.uses,
@@ -647,11 +663,21 @@ impl<'a> CommandBufferRecording<'a> {
 		})
 	}
 
+	/// Retains the swapchain drawable backing `resource` on the current command buffer so Metal keeps it alive until
+	/// GPU completion.
+	pub(super) fn retain_surface_drawable(&mut self, resource: SurfaceResource) {
+		if let SurfaceResource::Drawable(handle) = resource
+			&& let Some(drawable) = &self.device.swapchains[handle.index() as usize].drawables[self.sequence_index as usize]
+		{
+			self.command_buffer.retain_drawable(drawable.as_ref());
+		}
+	}
+
 	/// Returns the surface of one frame-local image.
 	fn image_surface(&self, handle: ImageHandle) -> Surface {
 		let image = self.device.images.resource(handle);
 		Surface {
-			image: handle,
+			resource: SurfaceResource::Image(handle),
 			texture: image.texture.clone(),
 			format: image.description.format,
 			extent: image.description.extent,

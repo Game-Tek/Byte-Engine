@@ -87,13 +87,12 @@ impl<'a> Frame<'a> {
 		self.device
 	}
 
-	/// Submits the frame's command buffers, then copies each presented swapchain's image into a drawable and presents it.
+	/// Submits the frame's command buffers, presents any direct-to-drawable swapchains directly, and copies each
+	/// proxy-backed swapchain's image into a drawable before presenting it.
 	///
-	/// Frames render into swapchain images rather than drawables, so their commands are committed before any drawable
-	/// is taken. A display-synced swapchain took its drawable from its display link when it was acquired, so it
-	/// presents without waiting. An immediate swapchain takes one with `nextDrawable` here, after the commit, so the GPU
-	/// renders this frame while the CPU waits, and only the small resolve command waits on the display, through
-	/// `waitForDrawable`.
+	/// Direct-to-drawable swapchains already rendered into their acquired drawable, so the queue waits on those
+	/// drawables before submitting the render batch and signals/presents them right after without a resolve copy.
+	/// Proxy-backed swapchains commit their render commands first and then run a small `"Present Resolve"` copy.
 	pub(crate) fn execute_finished_batch(
 		&mut self,
 		command_buffers: SmallVec<[super::super::FinishedCommandBuffer; 4]>,
@@ -102,6 +101,7 @@ impl<'a> Frame<'a> {
 	) {
 		let synchronizer =
 			context::synchronizer_for_sequence(&self.device.synchronizers, synchronizer, self.frame_key.sequence_index);
+		let sequence_index = self.frame_key.sequence_index as usize;
 
 		let mut native_commands = SmallVec::<[queue::NativeCommand; 4]>::new();
 		let mut submitted_readbacks = SmallVec::<[graphics_hardware_interface::TextureCopyHandle; 8]>::new();
@@ -123,10 +123,41 @@ impl<'a> Frame<'a> {
 			submitted_builds.push(builds);
 		}
 
+		// Partition presented swapchains into those rendered directly into their drawable and those needing a proxy
+		// copy. A direct swapchain with no acquired drawable (such as an unshown background window) has nothing to
+		// present and must not block on `nextDrawable` again.
+		let mut direct_drawables = SmallVec::<[(graphics_hardware_interface::PresentKey, Retained<ProtocolObject<dyn CAMetalDrawable>>); 4]>::new();
+		let mut proxy_keys = SmallVec::<[graphics_hardware_interface::PresentKey; 4]>::new();
+		for &present_key in present_keys {
+			let swapchain = &mut self.device.swapchains[present_key.swapchain.index() as usize];
+			if swapchain.direct_drawable {
+				if let Some(drawable) = swapchain.drawables[sequence_index].take() {
+					direct_drawables.push((present_key, drawable));
+				}
+			} else {
+				proxy_keys.push(present_key);
+			}
+		}
+
 		let rendered = !native_commands.is_empty();
-		if rendered {
-			let submitted =
-				self.device.queues[self.queue_handle.index() as usize].submit_batch(self.queue_handle, native_commands);
+		if rendered || !direct_drawables.is_empty() {
+			let stored_queue = &mut self.device.queues[self.queue_handle.index() as usize];
+			if !rendered {
+				let mut command =
+					stored_queue.acquire_native_command(Some("Direct Present"), self.device.settings.debug_labels);
+				for (_, drawable) in &direct_drawables {
+					command.retain_drawable(drawable);
+				}
+				native_commands.push(command);
+			}
+			for (_, drawable) in &direct_drawables {
+				stored_queue.queue.waitForDrawable(drawable.as_ref());
+			}
+			let submitted = stored_queue.submit_batch(self.queue_handle, native_commands);
+			for (present_key, drawable) in &direct_drawables {
+				let swapchain = &self.device.swapchains[present_key.swapchain.index() as usize];
+				present_drawable(stored_queue, swapchain, drawable.as_ref());
+			}
 			for handle in &submitted_readbacks {
 				self.device.texture_readbacks.mark_submitted(*handle, Some(synchronizer));
 			}
@@ -140,9 +171,9 @@ impl<'a> Frame<'a> {
 			self.device.synchronizers.resource_mut(synchronizer).signal(submitted);
 		}
 
-		let submitted = match self.present(present_keys) {
+		let submitted = match self.present(&proxy_keys) {
 			Some(submitted) => submitted,
-			None if rendered => return,
+			None if rendered || !direct_drawables.is_empty() => return,
 			// An empty command still gives a frame that submitted nothing a completion point.
 			None => {
 				let stored_queue = &mut self.device.queues[self.queue_handle.index() as usize];
@@ -153,11 +184,14 @@ impl<'a> Frame<'a> {
 		self.device.synchronizers.resource_mut(synchronizer).signal(submitted);
 	}
 
-	/// Takes a drawable for each presented swapchain, copies the frame's swapchain image into it, and presents it.
+	/// Takes a drawable for each proxy-backed swapchain, copies the frame's swapchain image into it, and presents it.
 	///
 	/// The drawable is the one the display link handed out at acquisition, or for an immediate swapchain a new one from
 	/// `nextDrawable`. Returns the submitted resolve, or `None` when no swapchain had a drawable to present.
 	fn present(&mut self, present_keys: &[graphics_hardware_interface::PresentKey]) -> Option<queue::SubmittedBatch> {
+		if present_keys.is_empty() {
+			return None;
+		}
 		let sequence_index = self.frame_key.sequence_index as usize;
 		let present_drawables = present_keys
 			.iter()
@@ -201,19 +235,29 @@ impl<'a> Frame<'a> {
 		}
 		let submitted = stored_queue.submit_batch(self.queue_handle, [command].into_iter().collect());
 		for (present_key, drawable) in &present_drawables {
-			stored_queue.resource_tracker.forget_drawable(drawable.texture().as_ref());
-			let drawable: &ProtocolObject<dyn mtl::MTLDrawable> = drawable.as_ref();
-			stored_queue.queue.signalDrawable(drawable);
 			let swapchain = &self.device.swapchains[present_key.swapchain.index() as usize];
-			record_presented_time(drawable, swapchain.last_presented_time.clone());
-			match swapchain.present_interval {
-				// Metal schedules the drawable for the first refresh after the interval since the previous present.
-				Some(interval) => drawable.presentAfterMinimumDuration(interval.as_secs_f64()),
-				None => drawable.present(),
-			}
+			present_drawable(stored_queue, swapchain, drawable.as_ref());
 		}
 
 		Some(submitted)
+	}
+}
+
+/// Signals, records presentation timing for, and presents `drawable` on `stored_queue` after the command buffer writing
+/// it has been submitted.
+fn present_drawable(
+	stored_queue: &mut queue::StoredQueue,
+	swapchain: &Swapchain,
+	drawable: &ProtocolObject<dyn CAMetalDrawable>,
+) {
+	stored_queue.resource_tracker.forget_drawable(drawable.texture().as_ref());
+	let drawable: &ProtocolObject<dyn mtl::MTLDrawable> = drawable.as_ref();
+	stored_queue.queue.signalDrawable(drawable);
+	record_presented_time(drawable, swapchain.last_presented_time.clone());
+	match swapchain.present_interval {
+		// Metal schedules the drawable for the first refresh after the interval since the previous present.
+		Some(interval) => drawable.presentAfterMinimumDuration(interval.as_secs_f64()),
+		None => drawable.present(),
 	}
 }
 

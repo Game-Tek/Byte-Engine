@@ -32,13 +32,13 @@ impl AssetHandler for PrefabAssetHandler {
 		0
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let (prefab, payload) = bake_prefab(&source).map_err(|cause| {
 			log::error!("Prefab '{}' could not be baked. {cause}", id.as_ref());
 			LoadErrors::FailedToProcess
 		})?;
-		context.store_primary_owned(ProcessedAsset::new(id, prefab), payload).await
+		context.store_owned(ProcessedAsset::new(id, prefab), payload).await.map(drop)
 	}
 }
 
@@ -197,5 +197,3 @@ mod tests {
 		}
 	}
 }
-
-use crate::asset::handler::PrimaryStored;

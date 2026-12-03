@@ -149,7 +149,7 @@ impl BEMAAssetHandler {
 		context: BakeContext<'a>,
 		url: ResourceId<'a>,
 		asset: &Value,
-	) -> Result<PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		let invalid = |problem: &str| report_invalid(context, "material", url, problem);
 
 		// The domain picks the renderer, and so the generator, that turns the graph into a shader.
@@ -214,7 +214,7 @@ impl BEMAAssetHandler {
 			program,
 		};
 
-		context.store_primary(ProcessedAsset::new(url, resource), &[]).await
+		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
 
 	/// Bakes one material variant by resolving its inherited parameters.
@@ -222,7 +222,7 @@ impl BEMAAssetHandler {
 		context: BakeContext<'a>,
 		url: ResourceId<'a>,
 		asset: &Value,
-	) -> Result<PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		let parent_material_url = asset["parent"].as_str().ok_or(LoadErrors::FailedToProcess)?;
 		let material = context.bake_dependency(parent_material_url).await?;
 		let authored_variables = asset["variables"].as_array().ok_or(LoadErrors::FailedToProcess)?;
@@ -236,7 +236,7 @@ impl BEMAAssetHandler {
 		};
 		let resource = variant_model(context, material, &value_of, asset, VariantSource::File, &invalid).await?;
 
-		context.store_primary(ProcessedAsset::new(url, resource), &[]).await
+		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
 
 	/// Bakes the assembled evaluation shader `url`, a `.uber` resource with no asset behind it, from every material
@@ -245,7 +245,7 @@ impl BEMAAssetHandler {
 	/// The generator decides from `url` and each material which variants the shader evaluates. Variants are baked as
 	/// dependencies, so editing one of their sources makes the shader stale. The compiled shader is stored under an ID
 	/// derived from its platform source, so an unchanged material set reuses it.
-	async fn bake_assembled<'a>(&self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake_assembled<'a>(&self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let fail = |error: String| {
 			context.error(shader_compilation_error_message(url.as_ref(), &error));
 			LoadErrors::FailedToProcess
@@ -321,7 +321,7 @@ impl BEMAAssetHandler {
 		store_generated_shader(context, &shader_id, prepared).await?;
 
 		let resource = AssembledShader { shader: shader_id, keys };
-		context.store_primary(ProcessedAsset::new(url, resource), &[]).await
+		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
 
 	/// Compiles, for DX12, one DXIL variant of every material shader for each distinct set of specialization constants
@@ -335,7 +335,7 @@ impl BEMAAssetHandler {
 		&self,
 		context: BakeContext<'a>,
 		url: ResourceId<'a>,
-	) -> Result<PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		let fail = |error: String| {
 			context.error(shader_compilation_error_message(url.as_ref(), &error));
 			LoadErrors::FailedToProcess
@@ -433,8 +433,9 @@ impl BEMAAssetHandler {
 
 		let shaders = gathered.keys().map(|shader| shader.to_string()).collect();
 		context
-			.store_primary(ProcessedAsset::new(url, SpecializedShaders { shaders }), &[])
+			.store(ProcessedAsset::new(url, SpecializedShaders { shaders }), &[])
 			.await
+			.map(drop)
 	}
 
 	/// Reads the material's BEMX graph, generates its programs, and compiles and stores their shaders: the material's
@@ -660,7 +661,7 @@ impl AssetHandler for BEMAAssetHandler {
 		matches!(r#type, "bema" | "uber" | "variants")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		// Assembled shaders and shader variants have no asset: the renderer names them, and the bake gathers them from
 		// the stored materials.
 		match url.get_asset_type() {
@@ -745,8 +746,7 @@ impl MaterialSource {
 /// Bounds concurrent BEAD material override bakes.
 const OVERRIDE_BAKE_CONCURRENCY: usize = 8;
 
-/// Resolves the variants of a container's materials, in the order given, with the token of the requested primary
-/// resource when the bake asked for one of the generated materials.
+/// Resolves the variants of a container's materials, in the order given.
 ///
 /// glTF and FBX importers call this once per container. Overrides bake as dependencies, inline variants resolve their
 /// files and bake their parents, and the other materials are generated through [`store_generated_materials`]; all three
@@ -758,7 +758,7 @@ pub(crate) async fn resolve_container_materials(
 	container_id: ResourceId<'_>,
 	image_ids: &[String],
 	materials: Vec<MaterialSource>,
-) -> Result<(Vec<ReferenceModel<VariantModel>>, Option<PrimaryStored>), LoadErrors> {
+) -> Result<Vec<ReferenceModel<VariantModel>>, LoadErrors> {
 	/// Which of the three lists below holds each material, in material order.
 	#[derive(Clone, Copy)]
 	enum Origin {
@@ -800,11 +800,10 @@ pub(crate) async fn resolve_container_materials(
 	)
 	.await;
 
-	let (generated, primary) = generated?;
-	let (mut overridden, mut inline, mut generated) = (overridden?.into_iter(), inline?.into_iter(), generated.into_iter());
+	let (mut overridden, mut inline, mut generated) = (overridden?.into_iter(), inline?.into_iter(), generated?.into_iter());
 
 	// Put the variants back in material order.
-	let variants = origins
+	origins
 		.into_iter()
 		.map(|origin| match origin {
 			Origin::Override => overridden.next(),
@@ -812,13 +811,10 @@ pub(crate) async fn resolve_container_materials(
 			Origin::Generated => generated.next(),
 		})
 		.collect::<Option<Vec<_>>>()
-		.ok_or(LoadErrors::FailedToProcess)?;
-
-	Ok((variants, primary))
+		.ok_or(LoadErrors::FailedToProcess)
 }
 
-/// Generates and stores the variants of a container's generated materials, in the order given, with the token of the
-/// requested primary resource when it is one of them.
+/// Generates and stores the variants of a container's generated materials, in the order given.
 ///
 /// Every image the materials sample bakes once, as its own dependency, while materials whose graphs match share one
 /// compiled shader.
@@ -827,9 +823,9 @@ async fn store_generated_materials(
 	container_id: ResourceId<'_>,
 	image_ids: &[String],
 	materials: Vec<GeneratedMaterial>,
-) -> Result<(Vec<ReferenceModel<VariantModel>>, Option<PrimaryStored>), LoadErrors> {
+) -> Result<Vec<ReferenceModel<VariantModel>>, LoadErrors> {
 	if materials.is_empty() {
-		return Ok((Vec::new(), None));
+		return Ok(Vec::new());
 	}
 
 	// Imported materials are scene surfaces.
@@ -865,7 +861,6 @@ async fn store_generated_materials(
 	let (images, shaders) = (images?, shaders?);
 
 	let mut variants = Vec::with_capacity(materials.len());
-	let mut primary = None;
 
 	for (generated, (shaders, program)) in materials.into_iter().zip(shaders) {
 		let variables = generated
@@ -889,23 +884,21 @@ async fn store_generated_materials(
 			})
 			.collect();
 
-		let (variant, stored) = store_generated_variant(context, generated, shaders, program, variables).await?;
-		primary = primary.or(stored);
-		variants.push(variant);
+		variants.push(store_generated_variant(context, generated, shaders, program, variables).await?);
 	}
 
-	Ok((variants, primary))
+	Ok(variants)
 }
 
 /// Stores one generated material, which evaluates with `shaders` and keeps `program` for the assembled shaders, and its
-/// variant, with the token of the requested primary resource when the bake asked for either.
+/// variant.
 async fn store_generated_variant(
 	context: BakeContext<'_>,
 	GeneratedMaterial { base_id, material }: GeneratedMaterial,
 	shaders: Vec<ReferenceModel<Shader>>,
 	program: MaterialProgram,
 	variables: Vec<VariantVariableModel>,
-) -> Result<(ReferenceModel<VariantModel>, Option<PrimaryStored>), LoadErrors> {
+) -> Result<ReferenceModel<VariantModel>, LoadErrors> {
 	let (alpha_mode, double_sided) = (material.alpha_mode, material.double_sided);
 
 	let model = MaterialModel {
@@ -920,8 +913,8 @@ async fn store_generated_variant(
 	};
 
 	let material_id = format!("{base_id}.material");
-	let (model, material_primary) = context
-		.store_part(ProcessedAsset::new(ResourceId::new(&material_id), model), &[])
+	let model = context
+		.store(ProcessedAsset::new(ResourceId::new(&material_id), model), &[])
 		.await?;
 
 	let variant = VariantModel {
@@ -933,11 +926,11 @@ async fn store_generated_variant(
 	};
 
 	let variant_id = format!("{base_id}.variant");
-	let (variant, variant_primary) = context
-		.store_part(ProcessedAsset::new(ResourceId::new(&variant_id), variant), &[])
+	let variant = context
+		.store(ProcessedAsset::new(ResourceId::new(&variant_id), variant), &[])
 		.await?;
 
-	Ok((variant.into(), material_primary.or(variant_primary)))
+	Ok(variant.into())
 }
 
 /// Declares the texture parameters a generated material binds: one per image, named by slot.
@@ -1316,7 +1309,6 @@ use super::super::{
 	manager::AssetManager,
 	store_model, store_model_owned,
 };
-use crate::asset::handler::PrimaryStored;
 use crate::asset::handler::implementations::shaders::besl::shader_compilation_error_message;
 use crate::formats::bemx::{self, import::ImportedMaterial, material_texture_parameter_name, material_texture_slot};
 use crate::resource::storage_backend::Query;

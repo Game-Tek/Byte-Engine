@@ -1217,7 +1217,7 @@ impl<'s> AssetWorkers<'s> {
 			workers: self,
 			asset_storage_backend: &tracking_storage_backend,
 			allocator,
-			primary_id: id,
+			requested: id,
 			outputs: &outputs,
 			ancestors,
 			forced,
@@ -1225,23 +1225,32 @@ impl<'s> AssetWorkers<'s> {
 
 		context.setting(&asset_handler.setting_name());
 
-		// The handler returns the token only `store_primary` and `commit_primary` give out, so it can't succeed without
-		// storing the requested resource.
-		let result = match asset_handler.bake(context, id).await {
-			Ok(PrimaryStored(())) => Ok(()),
+		// The handler stores every resource it produces alike, so the request is answered only when one of them has the
+		// requested ID. That ID leaves the outputs, which list only the other resources the request's record owns.
+		let result = asset_handler.bake(context, id).await.and_then(|()| {
+			let mut outputs = outputs.lock();
+			let index = outputs
+				.binary_search_by(|output| output.as_str().cmp(id.as_ref()))
+				.map_err(|_| LoadErrors::RequestedNotStored)?;
+			outputs.remove(index);
+			Ok(())
+		});
+
+		let result = match result {
+			Ok(()) => Ok(()),
 			Err(LoadErrors::FailedToStore) => {
 				#[cfg(debug_assertions)]
 				self.manager.resource_trace.record(
 					id,
 					ResourceTraceLevel::Error,
-					"Failed to store the requested resource. The resource storage backend likely rejected the primary resource write."
+					"Failed to store the requested resource. The resource storage backend likely rejected a resource write."
 						.to_string(),
 				);
 
 				Err(LoadMessages::FailedToStore {
 					asset: id.to_string(),
 					error: format!(
-						"Failed to store asset {:#?}. The resource storage backend likely rejected the primary resource write.",
+						"Failed to store asset {:#?}. The resource storage backend likely rejected a resource write.",
 						id
 					),
 				})
@@ -1741,13 +1750,6 @@ impl BakeDispatch for AssetWorkers<'_> {
 		Box::pin(AssetWorkers::query_matches(self, query, origin.rebind(self.manager)))
 	}
 }
-
-/// The `PrimaryStored` struct proves that a bake stored the resource it was asked for.
-///
-/// Only [`BakeContext::store_primary`], [`BakeContext::store_primary_owned`], and [`BakeContext::commit_primary`] create
-/// one, and [`AssetHandler::bake`] returns it, so a handler can't report success without storing its primary resource.
-#[must_use = "Return the token from `AssetHandler::bake`; it proves the primary resource was stored."]
-pub struct PrimaryStored(pub(in crate::asset) ());
 
 /// The `InputCheck` enum says how one recorded input of a bake stands now.
 enum InputCheck {

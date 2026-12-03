@@ -14,7 +14,7 @@ impl AssetHandler for EXRAssetHandler {
 	}
 
 	/// Decodes one EXR and stores its linear image without environment lighting maps.
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(url).await?;
 
 		// Decoded EXR pixels are already linear, so only the semantic comes from the file name.
@@ -62,7 +62,7 @@ impl AssetHandler for EXRAssetHandler {
 			.await?;
 		let (asset, data) = image.into_asset(url);
 
-		context.store_primary(asset, &data).await
+		context.store(asset, &data).await.map(drop)
 	}
 }
 
@@ -180,7 +180,6 @@ use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::{
 	asset::{IMAGE_SETTINGS_KEY, image_settings},
 	processing::processors::image::{

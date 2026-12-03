@@ -175,7 +175,7 @@ impl ImageProcessor {
 		url: ResourceId<'_>,
 		extent: Extent,
 		rgba16f: &[u8],
-	) -> Result<crate::asset::handler::PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		self.ibl.generate_and_store(context, url, extent, rgba16f).await
 	}
 

@@ -34,7 +34,7 @@ impl AssetHandler for IESAssetHandler {
 			|| r#type.eq_ignore_ascii_case("application/x-ies")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(url).await?;
 
 		let profile = parse_ies(&source).map_err(|error| {
@@ -70,7 +70,7 @@ impl AssetHandler for IESAssetHandler {
 		image.image.photometry = Some(ImagePhotometry { intensity_scale_candela });
 		let (asset, data) = image.into_asset(url);
 
-		context.store_primary(asset, &data).await
+		context.store(asset, &data).await.map(drop)
 	}
 }
 
@@ -787,5 +787,3 @@ TILT=NONE
 		assert!((first_texel - (20.0 / 180.0)).abs() < 0.001);
 	}
 }
-
-use crate::asset::handler::PrimaryStored;

@@ -569,7 +569,7 @@ impl<'f> ContainerRequest<'f> {
 	}
 }
 
-/// Writes a processed container mesh into resource storage and commits it as the requested primary resource.
+/// Writes a processed container mesh into resource storage and commits it.
 ///
 /// `materials` holds the resolved material of each slot the mesh's primitives reference.
 pub(crate) async fn commit_mesh(
@@ -577,7 +577,7 @@ pub(crate) async fn commit_mesh(
 	url: ResourceId<'_>,
 	mesh: crate::processing::processors::mesh::MeshProcessorSession,
 	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
-) -> Result<handler::PrimaryStored, handler::LoadErrors> {
+) -> Result<(), handler::LoadErrors> {
 	let mut transaction = context.begin_resource(url, mesh.payload_size(materials)).await?;
 	let (mesh, stream_descriptions) = mesh
 		.finish_into_resource(materials, &mut transaction)
@@ -585,11 +585,12 @@ pub(crate) async fn commit_mesh(
 		.map_err(|_| handler::LoadErrors::FailedToStore)?;
 
 	context
-		.commit_primary(
+		.commit(
 			transaction,
 			crate::ProcessedAsset::new(url, mesh).with_streams(stream_descriptions),
 		)
 		.await
+		.map(drop)
 }
 
 /// Stores one generated model and returns the serialized reference used by its parent resource.
@@ -600,7 +601,7 @@ pub(crate) async fn store_model<M: crate::Model>(
 	data: &[u8],
 ) -> Result<crate::ReferenceModel<M>, handler::LoadErrors> {
 	context
-		.store_resource(crate::ProcessedAsset::new(ResourceId::new(id), model), data)
+		.store(crate::ProcessedAsset::new(ResourceId::new(id), model), data)
 		.await
 		.map(Into::into)
 }
@@ -613,7 +614,7 @@ pub(crate) async fn store_model_owned<M: crate::Model, T: compio::buf::IoBuf>(
 	data: T,
 ) -> Result<crate::ReferenceModel<M>, handler::LoadErrors> {
 	context
-		.store_resource_owned(crate::ProcessedAsset::new(ResourceId::new(id), model), data)
+		.store_owned(crate::ProcessedAsset::new(ResourceId::new(id), model), data)
 		.await
 		.map(Into::into)
 }
@@ -628,7 +629,7 @@ pub(crate) async fn store_imported_image(
 	semantic: Semantic,
 	spec: Option<&BEADType>,
 	source: ImageSource<'_>,
-) -> Result<handler::PrimaryStored, handler::LoadErrors> {
+) -> Result<(), handler::LoadErrors> {
 	let gamma = gamma_from_semantic(semantic);
 	let settings = image_settings(&context, id, spec, MODEL_IMAGE_SETTINGS_KEY, semantic)?;
 	let image = context
@@ -637,7 +638,7 @@ pub(crate) async fn store_imported_image(
 		.await?;
 	let (resource, data) = image.into_asset(id);
 
-	context.store_primary(resource, &data).await
+	context.store(resource, &data).await.map(drop)
 }
 
 /// Tells whether `url` names the material or variant a container generates under `base_id`.

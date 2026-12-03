@@ -11,7 +11,7 @@ impl AssetHandler for EnvironmentMapAssetHandler {
 	}
 
 	/// Resolves the authored source image, converts high-precision samples to linear RGBA16F, and stores its IBL maps.
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let manifest = context.resolve(url).await?;
 
 		let source_id = parse_environment_source(&manifest).map_err(|cause| {
@@ -108,7 +108,6 @@ mod tests {
 	use exr::prelude::{SpecificChannels, WritableImage as _};
 
 	use super::EnvironmentMapAssetHandler;
-	use crate::asset::handler::PrimaryStored;
 	use crate::{
 		asset::{
 			ResourceId,
@@ -135,7 +134,7 @@ mod tests {
 			self.inner.can_handle(r#type)
 		}
 
-		async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+		async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 			self.bakes.fetch_add(1, Ordering::Relaxed);
 			self.inner.bake(context, url).await
 		}
@@ -405,5 +404,4 @@ use super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::processing::processors::image::decode_rgba16f_in;

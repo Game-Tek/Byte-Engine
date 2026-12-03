@@ -6,7 +6,7 @@ pub use source::{AudioDescription, AudioSink};
 ///
 /// The producer may lend canonical interleaved PCM to [`AudioSink`] or append
 /// decoded planar blocks. After processing, pass the returned bytes to
-/// [`crate::asset::handler::BakeContext::store_primary`].
+/// [`crate::asset::handler::BakeContext::store`].
 pub fn process_audio<'source>(
 	id: ResourceId<'_>,
 	description: AudioDescription,

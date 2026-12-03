@@ -88,7 +88,7 @@ impl GLTFAssetHandler {
 		spec: Option<&serde_json::Value>,
 		gltf: &'a gltf::Gltf,
 		buffers: &[Cow<'_, [u8]>],
-	) -> Result<PrimaryStored, LoadErrors> {
+	) -> Result<(), LoadErrors> {
 		let settings = mesh_settings(spec, self.lightmap_uvs).map_err(|error| {
 			log::error!(
 				"Failed to read glTF mesh settings '{}': {error}. The most likely cause is a mistyped `lods` or `lightmap_uvs` object in the asset's BEAD file.",
@@ -190,7 +190,7 @@ impl GLTFAssetHandler {
 		)
 		.await;
 
-		let ((materials, _), mesh) = (materials?, mesh?);
+		let (materials, mesh) = (materials?, mesh?);
 		commit_mesh(context, url, mesh, &materials).await
 	}
 }
@@ -205,7 +205,7 @@ impl AssetHandler for GLTFAssetHandler {
 		u64::from(self.lightmap_uvs)
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		// Resolve the container base so generated skeleton and animation fragments never become part of the source filename.
 		let base = url.get_base();
 
@@ -250,7 +250,7 @@ impl AssetHandler for GLTFAssetHandler {
 				})?;
 				declare_root_bone(&context, spec.as_ref(), &mut graph.skeleton)?;
 
-				return context.store_primary(ProcessedAsset::new(url, graph.skeleton), &[]).await;
+				return context.store(ProcessedAsset::new(url, graph.skeleton), &[]).await.map(drop);
 			}
 			// A material fragment bakes that one generated material, its shader, and the images it samples, without
 			// the mesh.
@@ -258,8 +258,9 @@ impl AssetHandler for GLTFAssetHandler {
 				let material = generated_material_for_id(&gltf, spec.as_ref(), url)
 					.ok_or_else(|| missing_generated_material(context, url))?;
 
-				let (_, primary) = resolve_gltf_materials(context, spec.as_ref(), source_id, &gltf, &[material]).await?;
-				return primary.ok_or_else(|| missing_generated_material(context, url));
+				return resolve_gltf_materials(context, spec.as_ref(), source_id, &gltf, &[material])
+					.await
+					.map(drop);
 			}
 			ContainerRequest::Image(fragment) => {
 				let image = image_for_gltf_fragment(&gltf, fragment).ok_or(LoadErrors::FailedToProcess)?;
@@ -323,8 +324,6 @@ impl AssetHandler for GLTFAssetHandler {
 			LoadErrors::FailedToProcess
 		})?;
 
-		context.store_primary(ProcessedAsset::new(url, animation), &[]).await
+		context.store(ProcessedAsset::new(url, animation), &[]).await.map(drop)
 	}
 }
-
-use crate::asset::handler::PrimaryStored;

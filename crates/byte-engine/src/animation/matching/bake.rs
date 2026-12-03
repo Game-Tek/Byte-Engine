@@ -25,7 +25,7 @@ impl AssetHandler for MotionDatabaseAssetHandler {
 	}
 
 	/// Parses the file, bakes and samples its clips, and stores the database they form.
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let invalid = |cause: &str| {
 			context.error(format_args!(
@@ -61,7 +61,7 @@ impl AssetHandler for MotionDatabaseAssetHandler {
 			));
 			LoadErrors::FailedToProcess
 		})?;
-		context.store_primary(ProcessedAsset::new(id, database), &[]).await
+		context.store(ProcessedAsset::new(id, database), &[]).await.map(drop)
 	}
 }
 
@@ -206,5 +206,3 @@ mod tests {
 		}
 	}
 }
-
-use resource_management::asset::handler::PrimaryStored;

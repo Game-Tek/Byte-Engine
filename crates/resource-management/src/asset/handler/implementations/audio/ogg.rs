@@ -38,7 +38,7 @@ impl AssetHandler for OGGAssetHandler {
 		r#type == "ogg"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 
 		// The decoder lends each planar block until the next decode call, so the
@@ -46,8 +46,8 @@ impl AssetHandler for OGGAssetHandler {
 		let (asset, data) = Self::decode_ogg(url, &data, BitDepths::Sixteen)?;
 
 		match data {
-			Cow::Borrowed(data) => context.store_primary(asset, data).await,
-			Cow::Owned(data) => context.store_primary_owned(asset, data).await,
+			Cow::Borrowed(data) => context.store(asset, data).await.map(drop),
+			Cow::Owned(data) => context.store_owned(asset, data).await.map(drop),
 		}
 	}
 }
@@ -108,7 +108,6 @@ use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::{
 	ProcessedAsset,
 	processing::processors::audio::{AudioDescription, process_audio},

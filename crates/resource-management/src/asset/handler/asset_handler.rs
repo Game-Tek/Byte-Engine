@@ -19,15 +19,9 @@ pub trait AssetHandler {
 		0
 	}
 
-	/// Bakes the source `url` names and stores its primary resource, whose [`PrimaryStored`] token it returns.
-	///
-	/// Store the primary resource with [`BakeContext::store_primary`], [`BakeContext::store_primary_owned`], or
-	/// [`BakeContext::commit_primary`]; those are the only ways to get the token.
-	fn bake<'a>(
-		&'a self,
-		context: BakeContext<'a>,
-		url: ResourceId<'a>,
-	) -> impl Future<Output = Result<PrimaryStored, LoadErrors>>;
+	/// Bakes the source `url` names and stores every resource it produces through `context`, which must include one
+	/// under `url`.
+	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> impl Future<Output = Result<(), LoadErrors>>;
 }
 
 /// The `DynAssetHandler` trait lets the asset manager keep handlers of different types in one list.
@@ -44,7 +38,7 @@ pub trait DynAssetHandler: Send + Sync {
 	/// Returns the name of the setting that holds [`Self::identity`], which names the handler's type.
 	fn setting_name(&self) -> String;
 
-	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> BoxedFuture<'a, Result<PrimaryStored, LoadErrors>>;
+	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> BoxedFuture<'a, Result<(), LoadErrors>>;
 
 	/// Returns the handler as [`std::any::Any`], so a test reads what its own handler recorded.
 	#[cfg(test)]
@@ -68,7 +62,7 @@ impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 		format!("handler:{}", std::any::type_name::<T>())
 	}
 
-	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> BoxedFuture<'a, Result<PrimaryStored, LoadErrors>> {
+	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> BoxedFuture<'a, Result<(), LoadErrors>> {
 		Box::pin(AssetHandler::bake(self, context, url))
 	}
 
@@ -85,10 +79,8 @@ pub enum LoadErrors {
 	AssetCouldNotBeLoaded,
 	UnsupportedType,
 	FailedToStore,
-	PrimaryResourceIdMismatch,
-	/// The handler stored its primary resource through a path for other resources, such as
-	/// [`BakeContext::store_resource`].
-	PrimaryStoredAsResource,
+	/// The handler returned without storing a resource under the requested ID.
+	RequestedNotStored,
 	/// A dependency matches an excluded pattern, so it is never baked.
 	DependencyExcluded,
 	/// A [`ResourceValidator`](crate::asset::validation::ResourceValidator) rejected a resource before it was stored.
@@ -130,8 +122,7 @@ impl LoadErrors {
 			Self::AssetCouldNotBeLoaded => "The source asset could not be loaded.",
 			Self::UnsupportedType => "The source asset type is unsupported.",
 			Self::FailedToStore => "The baked resource could not be stored.",
-			Self::PrimaryResourceIdMismatch => "The asset handler stored the primary resource under a different ID.",
-			Self::PrimaryStoredAsResource => "The asset handler stored the primary resource as one of its other resources.",
+			Self::RequestedNotStored => "The asset handler finished without storing the requested resource.",
 			Self::DependencyExcluded => "A dependency of the source asset matches `assets.exclude`, so it is never baked.",
 			Self::DependencyCycle => "The asset depends on a resource that depends on the asset.",
 			Self::ValidationFailed => "A project resource validator rejected the baked resource.",
@@ -150,9 +141,8 @@ impl LoadErrors {
 			}
 			Self::UnsupportedType => "Use a supported asset type or register an asset handler for it.",
 			Self::FailedToStore => "Check that the resource destination is writable, then retry.",
-			Self::PrimaryResourceIdMismatch => "Store the primary resource under the requested asset ID.",
-			Self::PrimaryStoredAsResource => {
-				"Store the primary resource with `store_primary`, `store_primary_owned`, or `commit_primary`."
+			Self::RequestedNotStored => {
+				"Request an ID the asset bakes, such as a fragment its container lists; `beld bake --dry-run --format json` shows them."
 			}
 			Self::DependencyExcluded => {
 				"Stop using the excluded dependency, which the warning before this error names, or remove its pattern from `assets.exclude`."
@@ -272,10 +262,11 @@ pub struct BakeContext<'a> {
 	pub(in crate::asset) workers: &'a dyn BakeDispatch,
 	pub(in crate::asset) asset_storage_backend: &'a TrackingStorageBackend<'a>,
 	pub(in crate::asset) allocator: &'a BakeAllocator<'a>,
-	pub(in crate::asset) primary_id: ResourceId<'a>,
-	/// The IDs of the resources this bake stored besides the primary one, sorted.
+	/// The ID this bake was asked for.
+	pub(in crate::asset) requested: ResourceId<'a>,
+	/// The IDs of the resources this bake stored, sorted.
 	pub(in crate::asset) outputs: &'a Mutex<Vec<String>>,
-	/// The IDs waiting on this bake, outermost first, ending with the primary ID. A dependency of this bake never
+	/// The IDs waiting on this bake, outermost first, ending with the requested ID. A dependency of this bake never
 	/// waits on one of them.
 	pub(in crate::asset) ancestors: &'a [String],
 	/// Whether this bake belongs to a forced rebuild, so its dependencies are rebuilt too.
@@ -319,7 +310,7 @@ impl<'a> BakeContext<'a> {
 
 		#[cfg(debug_assertions)]
 		self.asset_manager.resource_trace.record(
-			self.primary_id,
+			self.requested,
 			match level {
 				log::Level::Error => ResourceTraceLevel::Error,
 				log::Level::Warn => ResourceTraceLevel::Warn,
@@ -423,7 +414,7 @@ impl<'a> BakeContext<'a> {
 
 		let requests = ids.iter().map(|id| async move {
 			// A resource this bake stored itself is read as stored: asking for it would wait on this very bake.
-			let own = id == self.primary_id.as_ref() || self.outputs.lock().binary_search(id).is_ok();
+			let own = id == self.requested.as_ref() || self.outputs.lock().binary_search(id).is_ok();
 			if !own && let Err(error) = self.workers.bake(id, mode, self.dependency_origin()).await {
 				self.record_dependency(id, MISSING_RESOURCE);
 				return Err(dependency_load_error(error));
@@ -597,10 +588,10 @@ impl<'a> BakeContext<'a> {
 	/// Reserves exact resource storage before a processor starts writing its payload.
 	///
 	/// This incremental authoring path always stores bytes uncompressed. Use
-	/// [`Self::store_resource`] when the complete payload is available.
+	/// [`Self::store`] when the complete payload is available.
 	///
 	/// Write exactly `size` bytes through [`resource::ResourceTransaction::write_all`], then pass the
-	/// transaction to [`Self::commit_primary`] or [`Self::commit_resource`].
+	/// transaction to [`Self::commit`].
 	pub async fn begin_resource(
 		&self,
 		id: ResourceId<'_>,
@@ -613,31 +604,11 @@ impl<'a> BakeContext<'a> {
 			.map_err(|_| LoadErrors::FailedToStore)
 	}
 
-	/// Commits the requested primary resource after its transaction has written the declared payload.
-	pub async fn commit_primary(
-		&self,
-		transaction: resource::ResourceTransaction<'_>,
-		resource: ProcessedAsset,
-	) -> Result<PrimaryStored, LoadErrors> {
-		self.ensure_primary(&resource)?;
-		self.commit(transaction, resource).await?;
-		Ok(PrimaryStored(()))
-	}
-
-	/// Commits one of the other resources this bake produces, such as a mesh's material, and returns its metadata for
-	/// parent resources to reference. Commit the requested resource with [`Self::commit_primary`].
-	pub async fn commit_resource(
-		&self,
-		transaction: resource::ResourceTransaction<'_>,
-		resource: ProcessedAsset,
-	) -> Result<SerializableResource, LoadErrors> {
-		self.ensure_not_primary(&resource)?;
-		self.commit(transaction, resource).await
-	}
-
-	/// Post-processes and validates `resource`, then commits it once its transaction wrote the declared payload, and
-	/// records it.
-	async fn commit(
+	/// Commits a resource of this bake once its transaction wrote the declared payload, and returns its metadata for
+	/// parent resources to reference.
+	///
+	/// Post-processes and validates `resource` first; a rejected transaction is dropped, which discards its payload.
+	pub async fn commit(
 		&self,
 		transaction: resource::ResourceTransaction<'_>,
 		mut resource: ProcessedAsset,
@@ -663,76 +634,9 @@ impl<'a> BakeContext<'a> {
 		Ok(self.record_stored(stored))
 	}
 
-	/// Stores the requested resource after all of its generated dependencies are ready, and returns the token
-	/// [`AssetHandler::bake`] returns.
-	pub async fn store_primary(&self, resource: ProcessedAsset, data: &[u8]) -> Result<PrimaryStored, LoadErrors> {
-		self.ensure_primary(&resource)?;
-		self.store(resource, data).await?;
-		Ok(PrimaryStored(()))
-	}
-
-	/// Stores an owned primary payload and moves large buffers directly into asynchronous file writes.
-	pub async fn store_primary_owned<T: compio::buf::IoBuf>(
-		&self,
-		resource: ProcessedAsset,
-		data: T,
-	) -> Result<PrimaryStored, LoadErrors> {
-		self.ensure_primary(&resource)?;
-		self.store_owned(resource, data).await?;
-		Ok(PrimaryStored(()))
-	}
-
-	/// Stores one of the other resources this bake produces and returns its metadata for parent resources to reference.
-	/// Store the requested resource with [`Self::store_primary`].
-	pub async fn store_resource(&self, resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
-		self.ensure_not_primary(&resource)?;
-		self.store(resource, data).await
-	}
-
-	/// Stores one of the other resources this bake produces from an owned payload.
-	pub async fn store_resource_owned<T: compio::buf::IoBuf>(
-		&self,
-		resource: ProcessedAsset,
-		data: T,
-	) -> Result<SerializableResource, LoadErrors> {
-		self.ensure_not_primary(&resource)?;
-		self.store_owned(resource, data).await
-	}
-
-	/// Stores one resource of a container bake, any of which the request may name, and returns its metadata with the
-	/// requested primary's token when `resource` is that primary.
-	///
-	/// A handler that bakes a whole container for a request of any of its parts, such as a fusion whose request may
-	/// name its fused shader, stores every part through this or [`Self::store_part_owned`] and returns the one token
-	/// it got from [`AssetHandler::bake`].
-	pub async fn store_part(
-		&self,
-		resource: ProcessedAsset,
-		data: &[u8],
-	) -> Result<(SerializableResource, Option<PrimaryStored>), LoadErrors> {
-		let primary = self.is_primary(&resource);
-		let stored = self.store(resource, data).await?;
-		Ok((stored, primary))
-	}
-
-	/// Stores one resource of a container bake from an owned payload; see [`Self::store_part`].
-	pub async fn store_part_owned<T: compio::buf::IoBuf>(
-		&self,
-		resource: ProcessedAsset,
-		data: T,
-	) -> Result<(SerializableResource, Option<PrimaryStored>), LoadErrors> {
-		let primary = self.is_primary(&resource);
-		let stored = self.store_owned(resource, data).await?;
-		Ok((stored, primary))
-	}
-
-	/// Returns the requested primary's token when `resource` is that primary.
-	fn is_primary(&self, resource: &ProcessedAsset) -> Option<PrimaryStored> {
-		(resource.id() == self.primary_id.as_ref()).then_some(PrimaryStored(()))
-	}
-
-	/// Stores `resource` with `data` and records it.
-	async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
+	/// Stores a resource of this bake, the requested one or any other it produces, such as a mesh's material, and
+	/// returns its metadata for parent resources to reference.
+	pub async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
 		// Post-processes change the resource first, so validators judge what is stored.
 		self.post_process(&mut resource)?;
 		self.validate(&resource, data.len())?;
@@ -747,8 +651,8 @@ impl<'a> BakeContext<'a> {
 		Ok(self.record_stored(stored))
 	}
 
-	/// Stores `resource` with the owned `data`, moving large buffers directly into asynchronous file writes.
-	async fn store_owned<T: compio::buf::IoBuf>(
+	/// Stores a resource of this bake from an owned payload, moving large buffers directly into asynchronous file writes.
+	pub async fn store_owned<T: compio::buf::IoBuf>(
 		&self,
 		mut resource: ProcessedAsset,
 		data: T,
@@ -800,29 +704,9 @@ impl<'a> BakeContext<'a> {
 		Ok(())
 	}
 
-	/// Rejects a primary store whose resource ID differs from the requested asset.
-	fn ensure_primary(&self, resource: &ProcessedAsset) -> Result<(), LoadErrors> {
-		if resource.id() == self.primary_id.as_ref() {
-			Ok(())
-		} else {
-			Err(LoadErrors::PrimaryResourceIdMismatch)
-		}
-	}
-
-	/// Rejects storing the requested asset through a path for other resources, which gives no [`PrimaryStored`].
-	fn ensure_not_primary(&self, resource: &ProcessedAsset) -> Result<(), LoadErrors> {
-		if resource.id() == self.primary_id.as_ref() {
-			Err(LoadErrors::PrimaryStoredAsResource)
-		} else {
-			Ok(())
-		}
-	}
-
-	/// Records `stored` as stored by this manager, and as an output of this bake unless it is the primary resource.
+	/// Records `stored` as stored by this manager and as an output of this bake.
 	fn record_stored(&self, stored: SerializableResource) -> SerializableResource {
-		if stored.id() != self.primary_id.as_ref() {
-			self.record_output(stored.id());
-		}
+		self.record_output(stored.id());
 		// The store decides how an image's payload is encoded, so its options are an input of every bake that stores one.
 		if stored.class() == "Image" {
 			self.setting(STORE_SETTING);
@@ -832,11 +716,9 @@ impl<'a> BakeContext<'a> {
 		stored
 	}
 
-	/// Records `id` as a resource this bake stored besides the primary one, keeping the list sorted.
+	/// Records `id` as a resource this bake stored, keeping the list sorted. The manager checks the requested ID is
+	/// among them once the bake returns.
 	fn record_output(&self, id: &str) {
-		if id == self.primary_id.as_ref() {
-			return;
-		}
 		let mut outputs = self.outputs.lock();
 		if let Err(index) = outputs.binary_search_by(|existing| existing.as_str().cmp(id)) {
 			outputs.insert(index, id.to_string());
@@ -1087,7 +969,7 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 impl resource::StorageBackend for RecordingStorage<'_> {}
 
 /// The error of a write through the reader a handler reads stored resources with.
-const READ_ONLY_DURING_BAKE: &str = "The resource store is read-only through a bake's reads. The most likely cause is a handler that stores or deletes through a resource manager it got from `BakeContext::with_resource_thread`. Store resources with `BakeContext::store_resource`.";
+const READ_ONLY_DURING_BAKE: &str = "The resource store is read-only through a bake's reads. The most likely cause is a handler that stores or deletes through a resource manager it got from `BakeContext::with_resource_thread`. Store resources with `BakeContext::store`.";
 
 /// Returns the setting that holds the identity of the manager's [`ProgramGenerator`] for the material domain `domain`.
 pub(crate) fn program_generator_setting(domain: &str) -> String {
@@ -1124,7 +1006,7 @@ use crate::asset::resource_trace::ResourceTraceLevel;
 use crate::asset::{
 	AssetStorageBytes, BEADType, ResourceId, StorageBackend as _,
 	bake_memory::BakeAllocator,
-	manager::{AssetManager, BakeDispatch, PrimaryStored},
+	manager::{AssetManager, BakeDispatch},
 	post_process::post_process_setting,
 	provenance::{BakeInput, MISSING_RESOURCE, resource_fingerprint, upsert_input},
 	storage_backend::AssetVersion,

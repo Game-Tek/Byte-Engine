@@ -10,7 +10,7 @@ impl AssetHandler for FontAssetHandler {
 		matches!(r#type, "ttf" | "otf" | "font/ttf" | "font/otf")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 
 		// The payload is the file itself, so a font the UI can't parse must fail here instead of at its first frame.
@@ -22,7 +22,7 @@ impl AssetHandler for FontAssetHandler {
 			return Err(LoadErrors::FailedToProcess);
 		}
 
-		context.store_primary(ProcessedAsset::new(url, Font {}), &data).await
+		context.store(ProcessedAsset::new(url, Font {}), &data).await.map(drop)
 	}
 }
 
@@ -108,5 +108,4 @@ use super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::{ProcessedAsset, resources::font::Font};

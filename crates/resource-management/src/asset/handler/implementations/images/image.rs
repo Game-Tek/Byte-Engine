@@ -10,7 +10,7 @@ impl AssetHandler for ImageAssetHandler {
 		matches!(r#type, "png" | "jpg" | "jpeg" | "Image" | "image/png" | "image/jpeg")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 
 		let allocator = context.allocator();
@@ -58,7 +58,7 @@ impl AssetHandler for ImageAssetHandler {
 			.await?;
 		let (asset, data) = image.into_asset(url);
 
-		context.store_primary(asset, &data).await
+		context.store(asset, &data).await.map(drop)
 	}
 }
 
@@ -407,7 +407,6 @@ use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::asset::handler::PrimaryStored;
 use crate::{
 	asset::{IMAGE_SETTINGS_KEY, image_settings},
 	processing::processors::image::{

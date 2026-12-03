@@ -43,7 +43,7 @@ impl AssetHandler for VersionedAssetHandler {
 		id == "test"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		self.invocations.fetch_add(1, Ordering::SeqCst);
 
 		let source = context.resolve(id).await?;
@@ -59,7 +59,10 @@ impl AssetHandler for VersionedAssetHandler {
 			_ => {}
 		}
 
-		context.store_primary(ProcessedAsset::new(id, TestResource {}), &source).await
+		context
+			.store(ProcessedAsset::new(id, TestResource {}), &source)
+			.await
+			.map(drop)
 	}
 }
 
@@ -109,7 +112,7 @@ impl AssetHandler for DelayedDependencyAssetHandler {
 		id == "parent" || id == "test"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		if id.get_extension() == "parent" {
 			self.started
 				.lock()
@@ -126,7 +129,7 @@ impl AssetHandler for DelayedDependencyAssetHandler {
 			context.bake_dependency::<TestResource>("child.test").await?;
 		}
 
-		context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await
+		context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
 	}
 }
 
@@ -135,12 +138,12 @@ impl AssetHandler for BatchedDependencyAssetHandler {
 		id == "batch"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let dependencies = vec!["first.test".to_string(), "second.test".to_string()];
 
 		context.bake_dependencies::<TestResource>(&dependencies, 2).await?;
 
-		context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await
+		context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
 	}
 }
 
@@ -149,7 +152,7 @@ impl AssetHandler for CoordinatingAssetHandler {
 		id == "test"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let invocation = self.invocations.fetch_add(1, Ordering::SeqCst);
 
 		self.started[invocation]
@@ -169,7 +172,7 @@ impl AssetHandler for CoordinatingAssetHandler {
 		if self.fail {
 			Err(LoadErrors::FailedToProcess)
 		} else {
-			context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await
+			context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
 		}
 	}
 }
@@ -216,30 +219,25 @@ impl AssetHandler for TestAssetHandler {
 		id == "test"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		match id.get_base().as_ref() {
-			"example.test" => context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await,
+			"example.test" => context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop),
 			"messages.test" => {
 				context.info("Imported test metadata.");
 
 				context.warn(format_args!("Discarded {} optional test value.", 1));
 
-				context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await
+				context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
 			}
 			"failed.test" => {
 				context.error("Test resource is malformed. The most likely cause is the intentionally invalid fixture data.");
 
 				Err(LoadErrors::FailedToProcess)
 			}
-			"stored-as-resource.test" => context
-				.store_resource(ProcessedAsset::new(id, TestResource {}), &[])
+			"mismatched.test" => context
+				.store(ProcessedAsset::new(ResourceId::new("other.test"), TestResource {}), &[])
 				.await
-				.map(|_| PrimaryStored(())),
-			"mismatched.test" => {
-				context
-					.store_primary(ProcessedAsset::new(ResourceId::new("other.test"), TestResource {}), &[])
-					.await
-			}
+				.map(drop),
 			_ => Err(LoadErrors::AssetCouldNotBeLoaded),
 		}
 	}
@@ -250,9 +248,12 @@ impl AssetHandler for CompoundBeadAssetHandler {
 		asset_type.eq_ignore_ascii_case("environment.bead")
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
-		context.store_primary(ProcessedAsset::new(id, TestResource {}), &source).await
+		context
+			.store(ProcessedAsset::new(id, TestResource {}), &source)
+			.await
+			.map(drop)
 	}
 }
 
@@ -338,7 +339,7 @@ async fn compound_bead_sources_are_discoverable_and_dispatch_without_claiming_si
 	asset_manager
 		.bake("studio.environment.bead")
 		.await
-		.expect("the compound BEAD handler must receive the primary declaration");
+		.expect("the compound BEAD handler must receive the requested declaration");
 
 	let data = asset_manager
 		.memory_storage()
@@ -640,7 +641,7 @@ async fn stale_sources_names_only_the_changed_and_removed_sources() {
 /// any bake graph from source files: `dep <id>` bakes a dependency, `try <id>` bakes one and carries on when it
 /// fails, `setting <name>` reads a setting, `query` gathers every stored `TestVariant`, `list <pattern>` lists
 /// sources, `load <id>` reads a stored resource through the bake's resource manager, `out <fragment>` stores
-/// another resource, `variant` stores the primary as a `TestVariant`,
+/// another resource, `variant` stores the requested resource as a `TestVariant`,
 /// `payload <text>` sets the stored bytes, `wait <milliseconds>` sleeps, and `fail` fails the bake. A line that starts with `at <fragment>` only
 /// runs for the ID with that fragment, or with `at -` for the ID without one. Other lines do nothing.
 #[derive(Default)]
@@ -663,7 +664,7 @@ impl AssetHandler for ScriptedAssetHandler {
 		id == "script"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		*self.invocations.lock().entry(id.to_string()).or_default() += 1;
 
 		let base = id.get_base();
@@ -709,7 +710,7 @@ impl AssetHandler for ScriptedAssetHandler {
 				"out" => {
 					let output = format!("{}#{argument}", base.as_ref());
 					context
-						.store_resource(
+						.store(
 							ProcessedAsset::new(ResourceId::new(&output), TestResource {}),
 							argument.as_bytes(),
 						)
@@ -728,7 +729,7 @@ impl AssetHandler for ScriptedAssetHandler {
 		} else {
 			ProcessedAsset::new(id, TestResource {})
 		};
-		context.store_primary(asset, payload.as_bytes()).await
+		context.store(asset, payload.as_bytes()).await.map(drop)
 	}
 }
 
@@ -1375,25 +1376,8 @@ async fn bakes_that_store_or_fail_reach_the_bake_reporter() {
 }
 
 #[r#async::test]
-async fn a_handler_cannot_store_its_primary_as_another_resource() {
+async fn a_bake_that_stores_no_resource_under_the_requested_id_fails() {
 	let asset_manager = test_asset_manager(TestStorageBackend::new());
-
-	let result = asset_manager.bake("stored-as-resource.test").await;
-
-	assert_eq!(
-		result,
-		Err(LoadMessages::FailedToBake {
-			asset: "stored-as-resource.test".to_string(),
-			error: LoadErrors::PrimaryStoredAsResource,
-		})
-	);
-	assert!(asset_manager.memory_storage().get_resources().is_empty());
-}
-
-#[r#async::test]
-async fn handler_cannot_store_a_different_resource_as_the_primary() {
-	let asset_manager = test_asset_manager(TestStorageBackend::new());
-	let resource_storage_backend = asset_manager.memory_storage();
 
 	let result = asset_manager.bake("mismatched.test").await;
 
@@ -1401,10 +1385,10 @@ async fn handler_cannot_store_a_different_resource_as_the_primary() {
 		result,
 		Err(LoadMessages::FailedToBake {
 			asset: "mismatched.test".to_string(),
-			error: LoadErrors::PrimaryResourceIdMismatch,
+			error: LoadErrors::RequestedNotStored,
 		})
 	);
-	assert!(resource_storage_backend.get_resources().is_empty());
+	assert!(asset_manager.resource_trace().has_error(ResourceId::new("mismatched.test")));
 }
 
 /// The `Products` struct sends what a bake intercepted to a test, which checks that the manager lets go of it.
@@ -1484,8 +1468,8 @@ impl Model for Marked {
 }
 
 /// The `MarkedAssetHandler` struct bakes `.marked` sources into [`Marked`] resources through every store path: a
-/// source line `part` stores a `#part` resource besides the primary, and `owned` stores the primary through the
-/// owned-payload path, which commits a transaction, instead of `store_primary`. Other sources store a
+/// source line `part` stores a `#part` resource besides the requested one, and `owned` stores the requested one through
+/// the owned-payload path, which commits a transaction, instead of `store`. Other sources store a
 /// [`TestResource`] when they contain `plain`.
 #[derive(Default)]
 struct MarkedAssetHandler {
@@ -1497,7 +1481,7 @@ impl AssetHandler for MarkedAssetHandler {
 		id == "marked"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		self.invocations.fetch_add(1, Ordering::SeqCst);
 		let source = context.resolve(id).await?;
 		let script = String::from_utf8(source.to_vec()).map_err(|_| LoadErrors::FailedToProcess)?;
@@ -1508,18 +1492,19 @@ impl AssetHandler for MarkedAssetHandler {
 		if script.contains("part") {
 			let part = format!("{}#part", id.as_ref());
 			context
-				.store_resource(ProcessedAsset::new(ResourceId::new(&part), marked()), &[])
+				.store(ProcessedAsset::new(ResourceId::new(&part), marked()), &[])
 				.await?;
 		}
 		if script.contains("plain") {
-			return context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await;
+			return context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop);
 		}
 		if script.contains("owned") {
 			return context
-				.store_primary_owned(ProcessedAsset::new(id, marked()), b"payload".to_vec())
-				.await;
+				.store_owned(ProcessedAsset::new(id, marked()), b"payload".to_vec())
+				.await
+				.map(drop);
 		}
-		context.store_primary(ProcessedAsset::new(id, marked()), &[]).await
+		context.store(ProcessedAsset::new(id, marked()), &[]).await.map(drop)
 	}
 }
 
@@ -1593,7 +1578,11 @@ async fn a_post_process_changes_every_resource_of_its_class_whichever_way_it_is_
 	manager.bake("owned.marked").await.unwrap();
 
 	let expected = ["baked", "first", "second"];
-	assert_eq!(stored_marks(&manager, "borrowed.marked").await, expected, "the primary store");
+	assert_eq!(
+		stored_marks(&manager, "borrowed.marked").await,
+		expected,
+		"the requested store"
+	);
 	assert_eq!(
 		stored_marks(&manager, "borrowed.marked#part").await,
 		expected,
@@ -1693,7 +1682,7 @@ impl AssetHandler for PayloadAssetHandler {
 		id == "payload"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let base = id.get_base();
 		let mut parts = base.as_ref().split('.');
 		let size_or_parent = parts.next().unwrap_or_default();
@@ -1701,19 +1690,19 @@ impl AssetHandler for PayloadAssetHandler {
 		if size_or_parent == "parent" {
 			context.bake_dependency::<TestResource>("2048.slice.payload").await?;
 
-			return context.store_primary(ProcessedAsset::new(id, TestResource {}), &[]).await;
+			return context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop);
 		}
 
 		let data = vec![0u8; size_or_parent.parse().expect("the fixture ID should start with a byte count")];
 		let resource = ProcessedAsset::new(id, TestResource {});
 
 		match parts.next() {
-			Some("slice") => context.store_primary(resource, &data).await,
-			Some("owned") => context.store_primary_owned(resource, data).await,
+			Some("slice") => context.store(resource, &data).await.map(drop),
+			Some("owned") => context.store_owned(resource, data).await.map(drop),
 			_ => {
 				let mut transaction = context.begin_resource(id, data.len()).await?;
 				transaction.write_all(&data).await.map_err(|_| LoadErrors::FailedToStore)?;
-				context.commit_primary(transaction, resource).await
+				context.commit(transaction, resource).await.map(drop)
 			}
 		}
 	}

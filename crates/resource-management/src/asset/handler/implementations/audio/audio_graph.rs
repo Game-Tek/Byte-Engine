@@ -22,14 +22,14 @@ impl AssetHandler for AudioGraphAssetHandler {
 		r#type == "audiograph"
 	}
 
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<PrimaryStored, LoadErrors> {
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(id).await?;
 		let graph = bake_audio_graph(id.as_ref(), &source).map_err(|cause| {
 			log::error!("Audio graph '{}' could not be baked. {cause}", id.as_ref());
 			LoadErrors::FailedToProcess
 		})?;
 
-		context.store_primary(ProcessedAsset::new(id, graph), &[]).await
+		context.store(ProcessedAsset::new(id, graph), &[]).await.map(drop)
 	}
 }
 
@@ -301,5 +301,3 @@ impl Baker<'_> {
 
 #[cfg(test)]
 mod tests;
-
-use crate::asset::handler::PrimaryStored;

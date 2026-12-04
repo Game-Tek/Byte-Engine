@@ -138,6 +138,14 @@ nearest sample, so the neighborhood box covers a wider area of the output than a
 On the quarry at 3840 × 2036 and scale 0.67, an M4 drew a frame in 36.7 to 37.1 ms with `engine` and 39.7 to 40.1 ms
 with `metalfx`, as GPU `frame` p50 over interleaved runs.
 
+Each 16 × 16 workgroup loads the render pixels its 3 × 3 neighborhoods read into workgroup memory once, weighed once,
+at every scale. At a scale of at most 1 the nearest samples of 16 output pixels span at most 16 render pixels on each
+axis, so 18 × 18 hold them all. The history read waits only on the dilated velocity, ahead of the disocclusion test,
+and the 4 previous depths come from one gather. Until 2026-12 only scale 1 shared the tile; below it, every output
+pixel fetched and weighed its own 9 render pixels, so at 0.67 each render pixel was fetched and weighed about 20
+times. On the quarry at scale 0.67 the tile took the `taa` pass from 3.71 to 3.13 ms and the frame's median from
+29.34 to 28.77 ms, over 6 interleaved rounds (2026-12-04).
+
 The history's frame count, kept in its alpha, is the one combination of the engine's own: FSR keeps a comparable
 count in a separate image. The 1 % disocclusion margin is also the engine's own choice.
 
@@ -189,6 +197,8 @@ offset per frame, which a low-discrepancy sequence covers most evenly.
   and drops its history. Contact shadows traced at half resolution from the nearest of each 2 × 2 pixels' depths:
   on grass, which blade was nearest changed with the jitter, and whole blocks flickered. They now trace every pixel
   and filter 3 × 3 pixels.
+- **Keep the render scale at most 1.** The resolve's shared tile holds a 16 × 16 output tile's neighborhoods only
+  while the render extent is no larger than the output extent. `taa_shader_data` asserts it.
 - **Size by the node's extent.** A pass reads `Sink::extent`, never the window's size, so it works on either side of
   the upscaler. Only the upscaling pass reads both `Sink::render_extent` and `Sink::output_extent`.
 - **Upscale once per sink.** At most one pass calls `create_output_main_render_target`.

@@ -89,12 +89,17 @@ DEBUG_VELOCITY_SCALE: const f32 = 16.0;
 // The debug frame count view's full scale, in frames.
 DEBUG_FRAMES_SCALE: const f32 = 32.0;
 HALF_FLOAT_MAX: const f32 = 65504.0;
-// Tile size and shared 1-pixel halo dimensions for cooperative 3 x 3 neighborhood caching at native scale.
+// A workgroup resolves a 16 x 16 tile of output pixels. At a render scale of at most 1, their nearest samples span at
+// most 16 render pixels on each axis, so with the 3 x 3 neighborhood around each, 18 x 18 render pixels hold every
+// texel the tile reads.
 TAA_TILE: const u32 = 16;
 TAA_SHARED_SIDE: const u32 = 18;
 TAA_SHARED_COUNT: const u32 = 324;
+// The largest offset of a pixel's nearest sample from the tile's first one, on each axis.
+TAA_LAST_SAMPLE: const u32 = 15;
 
-// Cooperatively cached 18 x 18 neighborhood for native-scale frames: xyz holds weighted YCoCg and w the device depth.
+// The tile's render pixels, loaded once and weighed once for all 256 pixels that read them: xyz holds weighted YCoCg
+// and w the device depth.
 shared_tile: workgroup<vec4f, 324>;
 
 // Returns `color` in YCoCg, divided by 1 + its luma.
@@ -122,6 +127,13 @@ lerp: fn (a: f32, b: f32, t: f32) -> f32 {
 clamped_texel: fn (position: vec2f, size: vec2f) -> vec2u {
 	let held: vec2f = clamp(position, vec2f(0.0, 0.0), size - vec2f(1.0, 1.0));
 	return vec2u(u32(held.x), u32(held.y));
+}
+
+// Returns the render pixel whose sample lies nearest the output pixel `pixel`'s center: the one that holds the center's
+// render position plus the jitter, held inside the render extent.
+nearest_sample: fn (pixel: vec2u, scale: vec2f, jitter: vec2f, render_size: vec2f) -> vec2u {
+	let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
+	return clamped_texel(center * scale + jitter, render_size);
 }
 
 // Moves `point` along the line toward `center` until it lies inside the box `center` ± `extent`.
@@ -176,116 +188,99 @@ main: fn (input: StageInput) -> void {
 	let tile_origin: vec2u = pixel - local;
 	let render_size: vec2f = vec2f(parameters.render_width, parameters.render_height);
 	let render_extent: vec2u = vec2u(u32(render_size.x), u32(render_size.y));
+	let size: vec2f = vec2f(f32(extent.x), f32(extent.y));
+	let inv_size: vec2f = vec2f(1.0 / size.x, 1.0 / size.y);
+	// A division, not a product with `inv_size`, so the scale is exactly 1 when the two extents are one.
+	let scale: vec2f = render_size / size;
+	let inv_scale: vec2f = vec2f(1.0 / scale.x, 1.0 / scale.y);
+	let jitter: vec2f = vec2f(parameters.jitter_x, parameters.jitter_y);
 	let native_scale: bool = parameters.sample_falloff == 0.0
 		&& render_extent.x == extent.x
 		&& render_extent.y == extent.y
 		&& abs(parameters.jitter_x) < 0.5
 		&& abs(parameters.jitter_y) < 0.5;
-	if (native_scale) {
-		let max_coord: vec2u = vec2u(render_extent.x - 1, render_extent.y - 1);
-		for (let slot: u32 = lane; slot < TAA_SHARED_COUNT; slot = slot + 256) {
-			let sx: u32 = slot % TAA_SHARED_SIDE;
-			let sy: u32 = slot / TAA_SHARED_SIDE;
-			let coord: vec2u = vec2u(
-				min(max(tile_origin.x + sx, 1) - 1, max_coord.x),
-				min(max(tile_origin.y + sy, 1) - 1, max_coord.y)
-			);
-			let texel: vec4f = fetch(scene_texture, coord);
-			let weighted: vec3f = weigh(vec3f(texel.x, texel.y, texel.z));
-			let device_depth: f32 = fetch(depth, coord).x;
-			shared_tile[slot] = vec4f(weighted.x, weighted.y, weighted.z, device_depth);
-		}
-		workgroup_barrier();
+
+	// Slot (x, y) of the shared tile holds the render pixel (x - 1, y - 1) from the tile's first nearest sample, held
+	// inside the render extent. Every lane loads, so no fetch or weighing repeats for the neighbors pixels share; at
+	// render scale 0.67 each render pixel was fetched and weighed about 20 times otherwise.
+	let tile_sample: vec2u = nearest_sample(tile_origin, scale, jitter, render_size);
+	let max_coord: vec2u = vec2u(render_extent.x - 1, render_extent.y - 1);
+	for (let slot: u32 = lane; slot < TAA_SHARED_COUNT; slot = slot + 256) {
+		let sx: u32 = slot % TAA_SHARED_SIDE;
+		let sy: u32 = slot / TAA_SHARED_SIDE;
+		let coord: vec2u = vec2u(
+			min(max(tile_sample.x + sx, 1) - 1, max_coord.x),
+			min(max(tile_sample.y + sy, 1) - 1, max_coord.y)
+		);
+		let texel: vec4f = fetch(scene_texture, coord);
+		let weighted: vec3f = weigh(vec3f(texel.x, texel.y, texel.z));
+		let device_depth: f32 = fetch(depth, coord).x;
+		shared_tile[slot] = vec4f(weighted.x, weighted.y, weighted.z, device_depth);
 	}
+	workgroup_barrier();
 	if (pixel.x >= extent.x || pixel.y >= extent.y) {
 		return;
 	}
-	let size: vec2f = vec2f(f32(extent.x), f32(extent.y));
-	let inv_size: vec2f = vec2f(1.0 / size.x, 1.0 / size.y);
 	let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
-	let scale: vec2f = render_size * inv_size;
-	let inv_scale: vec2f = vec2f(1.0 / scale.x, 1.0 / scale.y);
-	let jitter: vec2f = vec2f(parameters.jitter_x, parameters.jitter_y);
-	let sample: vec2u = pixel;
+	let sample: vec2u = nearest_sample(pixel, scale, jitter, render_size);
+	// The nearest samples only grow along the tile, by at most `TAA_LAST_SAMPLE`; the `min` keeps a rounding slip from
+	// reading past the shared tile.
+	let sample_slot: vec2u = min(sample - tile_sample, vec2u(TAA_LAST_SAMPLE, TAA_LAST_SAMPLE));
+	let current_alpha: f32 = fetch(scene_texture, sample).w;
+	let falloff: f32 = parameters.sample_falloff;
 	let sample_weight: f32 = 1.0;
-	let current_alpha: f32 = 1.0;
+	if (falloff > 0.0) {
+		let sample_offset: vec2f = (vec2f(f32(sample.x) + 0.5, f32(sample.y) + 0.5) - jitter) * inv_scale - center;
+		sample_weight = exp(0.0 - falloff * dot(sample_offset, sample_offset));
+	}
 
-	// The neighborhood's moments in weighted YCoCg, and the nearest surface among the same 3 x 3 pixels: the largest
-	// reversed depth, which every sample exceeds.
+	// The neighborhood's moments in weighted YCoCg, and the nearest surface among the same 3 x 3 render pixels: the
+	// largest reversed depth, which every sample exceeds.
 	let first_moment: vec3f = vec3f(0.0, 0.0, 0.0);
 	let second_moment: vec3f = vec3f(0.0, 0.0, 0.0);
 	let minimum: vec3f = vec3f(HALF_FLOAT_MAX, HALF_FLOAT_MAX, HALF_FLOAT_MAX);
 	let maximum: vec3f = vec3f(0.0 - HALF_FLOAT_MAX, 0.0 - HALF_FLOAT_MAX, 0.0 - HALF_FLOAT_MAX);
 	let nearest_depth: f32 = -1.0;
-	let nearest_pixel: vec2u = pixel;
-	let current_weighted: vec3f = vec3f(0.0, 0.0, 0.0);
-
-	if (native_scale) {
-		let center_slot: u32 = (local.y + 1) * TAA_SHARED_SIDE + (local.x + 1);
-		let center_entry: vec4f = shared_tile[center_slot];
-		current_weighted = vec3f(center_entry.x, center_entry.y, center_entry.z);
-		let nearest_dx: u32 = 1;
-		let nearest_dy: u32 = 1;
-		for (let dy: u32 = 0; dy < 3; dy = dy + 1) {
-			let row_base: u32 = (local.y + dy) * TAA_SHARED_SIDE + local.x;
-			for (let dx: u32 = 0; dx < 3; dx = dx + 1) {
-				let entry: vec4f = shared_tile[row_base + dx];
-				let weighted: vec3f = vec3f(entry.x, entry.y, entry.z);
-				first_moment = first_moment + weighted;
-				second_moment = second_moment + weighted * weighted;
-				minimum = min(minimum, weighted);
-				maximum = max(maximum, weighted);
-				if (entry.w > nearest_depth) {
-					nearest_depth = entry.w;
-					nearest_dx = dx;
-					nearest_dy = dy;
-				}
-			}
-		}
-		nearest_pixel = vec2u(
-			min(max(pixel.x + nearest_dx, 1), render_extent.x) - 1,
-			min(max(pixel.y + nearest_dy, 1), render_extent.y) - 1
-		);
-	} else {
-		sample = clamped_texel(center * scale + jitter, render_size);
-		nearest_pixel = sample;
-		if (parameters.sample_falloff > 0.0) {
-			let sample_offset: vec2f = (vec2f(f32(sample.x) + 0.5, f32(sample.y) + 0.5) - jitter) * inv_scale - center;
-			sample_weight = exp(0.0 - parameters.sample_falloff * dot(sample_offset, sample_offset));
-		}
-		let filtered: vec3f = vec3f(0.0, 0.0, 0.0);
-		let filter_total: f32 = 0.0;
-		for (let index: u32 = 0; index < 9; index = index + 1) {
-			let neighbor: vec2u = vec2u(
-				min(max(sample.x + index % 3, 1), render_extent.x) - 1,
-				min(max(sample.y + index / 3, 1), render_extent.y) - 1
-			);
-			let neighbor_color: vec4f = fetch(scene_texture, neighbor);
-			let weighted: vec3f = weigh(vec3f(neighbor_color.x, neighbor_color.y, neighbor_color.z));
-			if (index == 4) {
-				current_weighted = weighted;
-				current_alpha = neighbor_color.w;
-			}
+	let nearest_dx: u32 = 1;
+	let nearest_dy: u32 = 1;
+	let filtered: vec3f = vec3f(0.0, 0.0, 0.0);
+	let filter_total: f32 = 0.0;
+	for (let dy: u32 = 0; dy < 3; dy = dy + 1) {
+		let row_base: u32 = (sample_slot.y + dy) * TAA_SHARED_SIDE + sample_slot.x;
+		for (let dx: u32 = 0; dx < 3; dx = dx + 1) {
+			let entry: vec4f = shared_tile[row_base + dx];
+			let weighted: vec3f = vec3f(entry.x, entry.y, entry.z);
 			first_moment = first_moment + weighted;
 			second_moment = second_moment + weighted * weighted;
 			minimum = min(minimum, weighted);
 			maximum = max(maximum, weighted);
-			if (parameters.sample_falloff > 0.0) {
+			if (falloff > 0.0) {
+				// The neighbor's own sample, held inside the render extent as its slot is.
+				let neighbor: vec2u = vec2u(
+					min(max(sample.x + dx, 1), render_extent.x) - 1,
+					min(max(sample.y + dy, 1), render_extent.y) - 1
+				);
 				let neighbor_offset: vec2f = (vec2f(f32(neighbor.x) + 0.5, f32(neighbor.y) + 0.5) - jitter) * inv_scale - center;
-				let neighbor_weight: f32 = exp(0.0 - parameters.sample_falloff * dot(neighbor_offset, neighbor_offset));
+				let neighbor_weight: f32 = exp(0.0 - falloff * dot(neighbor_offset, neighbor_offset));
 				filtered = filtered + weighted * neighbor_weight;
 				filter_total = filter_total + neighbor_weight;
 			}
-			let neighbor_depth: f32 = fetch(depth, neighbor).x;
-			if (neighbor_depth > nearest_depth) {
-				nearest_depth = neighbor_depth;
-				nearest_pixel = neighbor;
+			if (entry.w > nearest_depth) {
+				nearest_depth = entry.w;
+				nearest_dx = dx;
+				nearest_dy = dy;
 			}
 		}
-		if (parameters.sample_falloff > 0.0) {
-			current_weighted = filtered / filter_total;
-		}
 	}
+	let center_entry: vec4f = shared_tile[(sample_slot.y + 1) * TAA_SHARED_SIDE + sample_slot.x + 1];
+	let current_weighted: vec3f = vec3f(center_entry.x, center_entry.y, center_entry.z);
+	if (falloff > 0.0) {
+		current_weighted = filtered / filter_total;
+	}
+	let nearest_pixel: vec2u = vec2u(
+		min(max(sample.x + nearest_dx, 1), render_extent.x) - 1,
+		min(max(sample.y + nearest_dy, 1), render_extent.y) - 1
+	);
 	let mean: vec3f = first_moment * (1.0 / 9.0);
 	let deviation: vec3f = sqrt(max(second_moment * (1.0 / 9.0) - mean * mean, vec3f(0.0, 0.0, 0.0)));
 	let box_minimum: vec3f = max(minimum, mean - parameters.variance_gamma * deviation);
@@ -297,6 +292,14 @@ main: fn (input: StageInput) -> void {
 	let previous_position: vec2f = center - motion_xy;
 	let off_screen: bool = previous_position.x < 0.0 || previous_position.y < 0.0
 		|| previous_position.x > size.x || previous_position.y > size.y;
+
+	// The history read waits only on the velocity: it is issued before the disocclusion test, so its fetches overlap the
+	// previous depth's instead of waiting on the test's result. A disoccluded pixel discards it.
+	let keeps_history: bool = parameters.reset == 0 && !off_screen;
+	let history_sample: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	if (keeps_history) {
+		history_sample = sample_history(previous_position, size, inv_size);
+	}
 
 	// History that lands off screen is dropped anyway, so only on-screen history tests for disocclusion.
 	let disoccluded: bool = false;
@@ -319,11 +322,11 @@ main: fn (input: StageInput) -> void {
 		if (native_scale && abs(motion_xy.x) < 0.001 && abs(motion_xy.y) < 0.001) {
 			farthest_depth = fetch(previous_depth, pixel).x;
 		} else {
+			// One gather reads the 4 texels around the reprojected point: the coordinate sits on the corner they share,
+			// half a texel from any other 2 x 2 block, and the clamping sampler holds them inside the render extent.
 			let corner: vec2f = floor(previous_position * scale - vec2f(0.5, 0.5));
-			for (let index: u32 = 0; index < 4; index = index + 1) {
-				let tap: vec2u = clamped_texel(corner + vec2f(f32(index % 2), f32(index / 2)), render_size);
-				farthest_depth = min(farthest_depth, fetch(previous_depth, tap).x);
-			}
+			let quad: vec4f = gather(previous_depth, (corner + vec2f(1.0, 1.0)) / render_size);
+			farthest_depth = min(min(quad.x, quad.y), min(quad.z, quad.w));
 		}
 		// `numerator / (farthest_depth + offset) < share * surface_previous_z`, multiplied through by the positive
 		// `farthest_depth + offset` so the test needs no divide.
@@ -334,8 +337,7 @@ main: fn (input: StageInput) -> void {
 	let feedback: f32 = 0.0;
 	let frames: f32 = 0.0;
 	let clipped: vec3f = current_weighted;
-	if (parameters.reset == 0 && !off_screen && !disoccluded) {
-		let history_sample: vec4f = sample_history(previous_position, size, inv_size);
+	if (keeps_history && !disoccluded) {
 		let history_color: vec3f = vec3f(history_sample.x, history_sample.y, history_sample.z) * parameters.exposure_ratio;
 		let box_center: vec3f = (box_minimum + box_maximum) * 0.5;
 		let box_extent: vec3f = max((box_maximum - box_minimum) * 0.5, vec3f(0.0, 0.0, 0.0));

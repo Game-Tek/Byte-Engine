@@ -2,7 +2,7 @@
 // channel `s`. Contact shadows run afterward and multiply in screen-space occlusion while skipping pixels already in
 // shadow-map umbra. Material evaluation multiplies each sun by one channel of one fetch of the result.
 //
-// Each 8x8 workgroup cooperatively loads the 10x10 `visibility_depth` tile (with a 1-pixel halo) into workgroup memory
+// Each 8x8 workgroup cooperatively loads the 18x18 `visibility_depth` tile (with a 1-pixel halo) into workgroup memory
 // before the cascade-scale barrier, and reconstructs each pixel's receiver plane and normal from minimum-difference
 // depth neighbors. This avoids chasing the 6-hop visibility-buffer triangle path while preserving creases and
 // silhouettes.

@@ -579,6 +579,13 @@ fn taa_shader_data(
 	shown: ShownDebugViews,
 ) -> TaaShaderData {
 	let render_extent = sink.render_extent();
+	// The resolve's shared tile holds the render pixels of a 16 x 16 output tile only while the render extent is no
+	// larger than the output extent; `ENGINE_SCALES` ends at 1.
+	debug_assert!(
+		render_extent.width() <= sink.output_extent().width() && render_extent.height() <= sink.output_extent().height(),
+		"TAA render extent {render_extent:?} exceeds the output extent {:?}. The most likely cause is a render scale above 1. Hold `render.taa.scale` to at most 1.",
+		sink.output_extent()
+	);
 	let history_exposure = history.map(|history| history.exposure_scale);
 	// Without a history the reprojection is never read, so the current view stands in for the previous one.
 	let previous_view = history.map_or(sink.view(), |history| history.view);

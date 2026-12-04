@@ -342,6 +342,19 @@ A change to the proof must keep:
 - Virtual shadow maps' own proof, `virtual_shadow_occluder_distance`, which is
   conservative and reads its cells once.
 
+## Flat quads share one resolve
+
+The sun visibility resolve runs one thread per 2 × 2 quad. A quad whose four
+depths lie within 0.5 % of each other takes one cascade choice, one blocker
+search, and one penumbra estimate for all four pixels; any other quad resolves
+its pixels one after another, each with the whole chain. Ground seen at a
+grazing angle fails the 0.5 % test from about 10 meters out, though it's flat.
+Accepting every quad whose reversed depth is affine across it and the pixel on
+each side, the test a plane passes, left the image the same on the quarry and
+cost more than it saved: the resolve took 1.29 ms against 1.27 ms (2026-12-04).
+There, water and detailed rock cover most of the screen, so few quads are flat
+ground. Measure a change to the test on a view that is mostly ground.
+
 ## The first sun resolves outside the loop
 
 A project shadows one sun unless `render.lights.directional.max` asks for

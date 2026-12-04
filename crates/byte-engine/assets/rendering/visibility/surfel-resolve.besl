@@ -165,24 +165,28 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 		// the next surfel's record and clearance, and the index of the one after, before it tests the current one. The
 		// last entry is read again past the end, which keeps every read inside the cell's list.
 		let last_entry: u32 = max(end, start + 1) - 1;
-		let next_surfel: u32 = NO_SURFEL;
-		let following_surfel: u32 = NO_SURFEL;
+		// Entries carry SURFEL_ENTRY_OWN_CELL above the slot, which says whether the surfel's center lies in this cell.
+		let next_entry: u32 = NO_SURFEL;
+		let following_entry: u32 = NO_SURFEL;
 		let next_record: SurfelRecord = SurfelRecord(vec3f(0.0, 0.0, 0.0), 0.0, 0, 0.0, vec4f16(0.0, 0.0, 0.0, 0.0));
 		let next_clearance: f32 = 0.0;
 		if (end > start) {
-			next_surfel = surfel_gi_set.surfel_cell_entries[start];
-			following_surfel = surfel_gi_set.surfel_cell_entries[min(start + 1, last_entry)];
-			next_record = surfel_gi_set.surfel_records[next_surfel];
-			next_clearance = surfel_gi_set.surfel_clearances[next_surfel];
+			next_entry = surfel_gi_set.surfel_cell_entries[start];
+			following_entry = surfel_gi_set.surfel_cell_entries[min(start + 1, last_entry)];
+			let first: u32 = next_entry & SURFEL_SLOT_MASK;
+			next_record = surfel_gi_set.surfel_records[first];
+			next_clearance = surfel_gi_set.surfel_clearances[first];
 		}
 		for (let entry: u32 = start; entry < end; entry = entry + 1) {
-			let surfel: u32 = next_surfel;
+			let surfel: u32 = next_entry & SURFEL_SLOT_MASK;
+			let own_cell: bool = (next_entry & SURFEL_ENTRY_OWN_CELL) != 0;
 			let record: SurfelRecord = next_record;
 			let clearance: f32 = next_clearance;
-			next_surfel = following_surfel;
+			next_entry = following_entry;
+			let next_surfel: u32 = next_entry & SURFEL_SLOT_MASK;
 			next_record = surfel_gi_set.surfel_records[next_surfel];
 			next_clearance = surfel_gi_set.surfel_clearances[next_surfel];
-			following_surfel = surfel_gi_set.surfel_cell_entries[min(entry + 2, last_entry)];
+			following_entry = surfel_gi_set.surfel_cell_entries[min(entry + 2, last_entry)];
 			// A cell lists surfels that reach any of its points, and most of them reach only part of it. The squished
 			// distance is never shorter than the straight one, so a surfel this far away weighs nothing here.
 			let surfel_offset: vec3f = world_position - record.position;
@@ -221,13 +225,14 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 				best_light_weight = trusted;
 				best_surfel = surfel;
 			}
-			// A pixel keeps the surfels of its own cell alive while the cell is not crowded. Votes only grow during the
-			// resolve, so a pixel that finds the vote already cast skips the read-modify-write, which every pixel of
-			// the tile would otherwise queue on the same surfel.
+			// A pixel keeps the surfels of its own cell alive while the cell is not crowded; the entry's flag says which
+			// they are, without a read of the surfel's state. Votes only grow during the resolve, so a pixel that finds
+			// the vote already cast skips the read-modify-write, which every pixel of the tile would otherwise queue on
+			// the same surfel.
 			if (
 				cell_count <= SURFEL_CROWDED_CELL
 				&& facing > SURFEL_KEEP_ALIVE_FACING
-				&& surfel_gi_set.surfel_states[surfel].cell == cell
+				&& own_cell
 				&& atomic_load(surfel_gi_set.surfel_states[surfel].touched) < 5
 			) {
 				atomic_max(surfel_gi_set.surfel_states[surfel].touched, 5);

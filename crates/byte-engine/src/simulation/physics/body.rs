@@ -16,6 +16,7 @@ pub struct Body {
 	pub(crate) elasticity: f32,
 	pub(crate) friction: f32,
 	pub(crate) rotates: bool,
+	pub(crate) gravity: bool,
 }
 
 impl Body {
@@ -37,6 +38,7 @@ impl Body {
 			elasticity: 0.1,
 			friction: 0.5,
 			rotates: true,
+			gravity: body_type == BodyTypes::Dynamic,
 		}
 	}
 
@@ -70,6 +72,15 @@ impl Body {
 		Self { rotates, ..self }
 	}
 
+	/// Returns this payload with gravity pulling the body or not. Gravity starts on for a
+	/// [`BodyTypes::Dynamic`] body and off for the others.
+	///
+	/// Turn it on for a [`BodyTypes::Kinematic`] character so that it falls when nothing holds it up and keeps to
+	/// the ground as it walks down. Turn it off for a dynamic body that floats.
+	pub fn with_gravity(self, gravity: bool) -> Self {
+		Self { gravity, ..self }
+	}
+
 	/// Returns how this body responds to simulation.
 	pub fn body_type(&self) -> BodyTypes {
 		self.body_type
@@ -86,7 +97,14 @@ impl Body {
 pub enum BodyTypes {
 	/// Ignores forces and collision resolution.
 	Static,
-	/// Ignores forces but participates in collision resolution.
+	/// Moves where its author sends it, sliding along static and kinematic bodies in its way, and pushes dynamic
+	/// bodies aside without being pushed back.
+	///
+	/// Use it for a character that animation or input moves: create the body with
+	/// [`Body::with_rotation`] off and, for one that walks, [`Body::with_gravity`] on. The first
+	/// [`crate::simulation::space::transform::TransformationUpdate`] places it; send each later one as the
+	/// position it should move to, and read back the transform that the physics step publishes for it, which is
+	/// where it got to.
 	Kinematic,
 	/// Responds to forces and collision resolution.
 	Dynamic,

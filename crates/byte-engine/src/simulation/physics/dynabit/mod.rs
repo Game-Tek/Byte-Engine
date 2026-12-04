@@ -5,6 +5,7 @@ pub mod world;
 pub mod body;
 mod constraint;
 pub mod contact;
+mod kinematic;
 mod recycle;
 mod sleep;
 mod solver;

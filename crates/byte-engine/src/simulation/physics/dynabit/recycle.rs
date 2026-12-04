@@ -230,6 +230,7 @@ mod tests {
 			elasticity: 0.0,
 			friction: 0.5,
 			rotates: true,
+			gravity: true,
 			handle: crate::core::standalone::factory::<()>().create(()),
 			rest: Default::default(),
 		}

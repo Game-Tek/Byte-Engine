@@ -77,6 +77,11 @@
 ## Physics
 
 - Group contacts by time of impact or use collision substeps so every body is not advanced once per contact.
+- Kinematic movement (`crates/byte-engine/src/simulation/physics/dynabit/kinematic.rs`): add a step-up height so characters climb stairs and curbs, and make the walkable slope a `Body` property that also stops a body sliding up steeper slopes; specify both in `docs/reference/physics.mdx` first.
+- Kinematic movement: find obstacles through the broad phase instead of scanning every body's bounds for each kinematic body.
+- Kinematic movement: let an impulse on a kinematic body with gravity set its fall speed, so a character can jump through physics instead of only in its animation.
+- Kinematic movement: push dynamic bodies a kinematic body walks into with an impulse weighted by its mass, instead of leaving them to the overlap correction of a body without mass.
+- third_person sandbox: pull the orbit camera in when a wall is between it and the character (spring arm), from a ray or sphere cast.
 
 ## Audio and input
 

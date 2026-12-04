@@ -1,0 +1,81 @@
+---
+title: Keep a character out of walls
+description: Give a character a kinematic capsule that physics stops at walls, slides along them, and keeps on the ground, and move the character from where physics left it.
+icon: PersonStanding
+---
+
+A character that animation or input moves walks through walls unless something
+stops it. Give it a kinematic body: you tell physics where the character
+should go each tick, and physics moves the capsule there as far as the walls
+allow, slides it along them, and keeps it on the ground. You then carry on
+from where physics left it.
+
+## Give the character a kinematic capsule
+
+Create the character with a kinematic `Body` whose shape is an upright
+capsule. Turn rotation off so the capsule stays upright while the character
+turns, and turn gravity on so it falls off ledges and follows the ground down:
+
+```rust
+let character = app.world()
+	.create(RenderableMesh::resource("characters/hero.glb"))
+	.with(
+		Body::new(
+			BodyTypes::Kinematic,
+			Shapes::capsule(0.35, 1.8, Point::new(0.0, 0.9, 0.0)),
+		)
+		.with_rotation(false)
+		.with_gravity(true),
+	)
+	.handle();
+```
+
+Create the `Physics` system before the character, as for any body.
+
+## Place it, then send where it should go
+
+The first transformation update you send for the character places it. Every
+later one is where it should go. Send one each tick with the position your
+movement or root motion asks for:
+
+```rust
+let target = position + step;
+app.world()
+	.channel::<TransformationUpdate>()
+	.send(TransformationUpdate::new(character, Transform::new(target, scale, orientation)));
+```
+
+The orientation and scale apply as you send them. Only the position is
+checked against the walls.
+
+## Move on from where physics left it
+
+Step physics after everything that sends transforms for the tick. The step
+publishes the character's transform where the move left it, on the same
+channel, even when a wall held it in place. Listen on that channel, and before
+you work out the next move, take the last update for the character:
+
+```rust
+let mut transforms = app.world().channel::<TransformationUpdate>().listener();
+
+// Each tick, before adding this tick's movement:
+while let Some(update) = transforms.read() {
+	if update.handle() == character {
+		position = update.transform().get_position();
+	}
+}
+```
+
+When physics had nothing to move, the last update is the one you sent, so the
+position stays as it was. Keep the height physics gives the character instead
+of setting your own, so gravity and the ground decide it.
+
+## Rust API
+
+- [`Body`](/docs/api/latest/byte_engine/simulation/physics/body/Body)
+- [`BodyTypes`](/docs/api/latest/byte_engine/simulation/physics/body/BodyTypes)
+- [`Shapes`](/docs/api/latest/byte_engine/simulation/physics/collider/Shapes)
+- [`Physics`](/docs/api/latest/byte_engine/simulation/physics/Physics)
+
+For the rules a kinematic move follows, see
+[Kinematic movement](/docs/reference/physics#kinematic-movement).

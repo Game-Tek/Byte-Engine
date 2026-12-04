@@ -20,6 +20,7 @@ use crate::{
 			body::{PhysicsBody, Rest, intersect, takes_search},
 			constraint::Constraints,
 			contact::{Contact, ContactPart, Contacts, Mobility},
+			kinematic::Mover,
 			recycle::{self, Manifold, ManifoldPart},
 			sleep::{Sleep, WAKE_SPEED},
 			solver::{self, ContactSolver, WideContact},
@@ -95,6 +96,14 @@ pub struct World {
 	/// step until the next one. The pairs' contacts are not recycled, because the constraint can press the bodies
 	/// into each other however little they move, and the pairs make islands of the bodies that sleep together.
 	held: Vec<[usize; 2]>,
+	/// What the world keeps between steps about each kinematic body, in the order they were created, so that they
+	/// move in that order.
+	movers: Vec<Mover>,
+	/// The slots of the bodies that a kinematic body may meet in its move. Empty between uses, and kept so that
+	/// finding them does not allocate.
+	obstacles: Vec<u32>,
+	/// Working storage for the sweeps of kinematic bodies.
+	scratch: ContactScratch,
 }
 
 impl World {
@@ -133,6 +142,9 @@ impl World {
 			created: Vec::new(),
 			manifolds: Vec::new(),
 			held: Vec::new(),
+			movers: Vec::new(),
+			obstacles: Vec::new(),
+			scratch: ContactScratch::default(),
 		}
 	}
 
@@ -241,7 +253,9 @@ impl World {
 	///
 	/// The world's [`StepLanes`] decide from the number of bodies how many of `alley`'s lanes run the step; the
 	/// other lanes stay asleep. A step they give one lane runs on the calling thread, because waking a lane would
-	/// cost more than it saves. Every running lane runs the same step:
+	/// cost more than it saves. Before the lanes start, the calling thread moves every kinematic body that has a new
+	/// target or falls, sliding it along the static and kinematic bodies in its way, and publishes where each ends.
+	/// Every running lane then runs the same step:
 	///
 	/// 1. Every lane applies gravity to its share of the bodies, gives the solver what it needs of them, and works
 	///    out the bounds they sweep through.
@@ -261,7 +275,7 @@ impl World {
 	///    velocities, moves them, and publishes their transforms.
 	///
 	/// A step leaves out the bodies that sleep, and a step of a world in which no body with mass is awake does
-	/// nothing. After a step, the bodies that have come to rest go to sleep. See [`Self::set_sleeping`].
+	/// nothing after moving the kinematic bodies. After a step, the bodies that have come to rest go to sleep. See [`Self::set_sleeping`].
 	///
 	/// Contacts are prepared and solved in the same order whatever the number of lanes, so the simulation does not
 	/// depend on it. The order transforms are published in does: each lane publishes the bodies of its share in slot
@@ -278,6 +292,7 @@ impl World {
 	) {
 		// Listeners belong to the calling thread, so messages are adopted before the lanes start.
 		self.adopt_updates(transforms_rx);
+		self.move_kinematic(time.delta().as_seconds_f32(), transforms_tx);
 		self.wake_disturbed();
 		self.step(time, transforms_tx, alley);
 		self.answer_ray_queries();
@@ -399,6 +414,33 @@ impl World {
 			});
 	}
 
+	/// Moves every kinematic body that has a target or falls, in the order they were created, by `seconds` of
+	/// gravity and toward its target, and publishes where each ends to `transforms_tx`. Notes where each was and
+	/// is, so that the step wakes the bodies sleeping near there.
+	fn move_kinematic(&mut self, seconds: f32, transforms_tx: &impl Channel<TransformationUpdate>) {
+		for mover in 0..self.movers.len() {
+			let mover = &mut self.movers[mover];
+			let Some(&index) = self.handles_to_bodies.get(&mover.handle) else {
+				continue;
+			};
+			let bodies = self.bodies.get_mut();
+			let (obstacles, scratch) = (&mut self.obstacles, &mut self.scratch);
+			let Some(at) = mover.advance(index.index(), bodies, self.gravity, seconds, obstacles, scratch) else {
+				continue;
+			};
+			let body = &mut bodies[index];
+			let before = body.bounds();
+			body.position = at;
+			let transform = Transform::new(at, body.scale, body.orientation);
+			transforms_tx.send(TransformationUpdate::new(body.handle, transform));
+			let (handle, after) = (body.handle, body.bounds());
+			if self.sleep.asleep() != 0 {
+				self.disturb(handle, [before, after]);
+				self.wake(index.index());
+			}
+		}
+	}
+
 	/// Registers created bodies and constraints, and applies authored transforms to the bodies they target.
 	fn adopt_updates(&mut self, transforms_rx: &mut impl Listener<TransformationUpdate>) {
 		self.created.clear();
@@ -428,6 +470,17 @@ impl World {
 			let body = &mut self.bodies.get_mut()[index];
 			let transform = message.transform();
 			let placed = (transform.get_position(), transform.get_orientation(), transform.scale());
+			// A kinematic body that has been placed turns as it is told, and moves toward the position in the next step.
+			if body.body_type == BodyTypes::Kinematic
+				&& let Some(mover) = self.movers.iter_mut().find(|mover| mover.handle == handle)
+			{
+				if mover.placed {
+					(body.orientation, body.scale) = (placed.1, placed.2);
+					mover.target = (placed.0 != body.position).then_some(placed.0);
+					continue;
+				}
+				mover.placed = true;
+			}
 			// A transform that says where the body already is moves nothing, so it wakes nothing.
 			if placed == (body.position, body.orientation, body.scale) {
 				continue;
@@ -494,7 +547,7 @@ impl World {
 					*stirs = moving;
 				}
 			}
-			if body.body_type == BodyTypes::Dynamic {
+			if body.body_type == BodyTypes::Dynamic && body.gravity {
 				body.apply_linear_impulse(self.gravity * body.mass() * seconds);
 			}
 			taken.take(slot, body);
@@ -693,6 +746,7 @@ impl World {
 			elasticity,
 			friction,
 			rotates,
+			gravity,
 		} = body;
 		debug_assert!(
 			body_type != BodyTypes::Dynamic || (mass.is_finite() && mass > 0.0),
@@ -712,9 +766,13 @@ impl World {
 			elasticity,
 			friction,
 			rotates,
+			gravity,
 			handle,
 			rest: Rest::default(),
 		});
+		if body_type == BodyTypes::Kinematic {
+			self.movers.push(Mover::new(handle));
+		}
 		// The slot may have held another body, whose contacts the solver still remembers.
 		self.solver.forget(index.index());
 		self.handles_to_bodies.insert(handle, index);
@@ -748,6 +806,7 @@ impl World {
 			self.wake(index.index());
 		}
 		self.handles_to_bodies.remove(&handle);
+		self.movers.retain(|mover| mover.handle != handle);
 		self.bodies.get_mut().remove(index)
 	}
 }

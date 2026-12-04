@@ -5,7 +5,7 @@ use math::Orientation;
 use super::*;
 use crate::{
 	core::{messaging::channel::DefaultChannel, factory::Factory},
-	simulation::physics::{LocalSpace, Resistance, collider::Shapes},
+	simulation::physics::{LocalSpace, Resistance, collider::Shapes, dynabit::kinematic::SKIN},
 };
 
 fn test_handle() -> Handle {
@@ -41,6 +41,7 @@ fn make_ground_body() -> PhysicsBody {
 		elasticity: 0.0,
 		friction: 0.0,
 		rotates: false,
+		gravity: true,
 		handle: test_handle(),
 		rest: Rest::default(),
 	}
@@ -60,6 +61,7 @@ fn make_dynamic_sphere_body(position: math::Point, linear_velocity: Vector, radi
 		elasticity: 0.0,
 		friction: 0.0,
 		rotates: true,
+		gravity: true,
 		handle: test_handle(),
 		rest: Rest::default(),
 	}
@@ -1897,4 +1899,129 @@ fn boxes_stacked_on_a_slope_that_friction_holds_them_on_stay_where_they_are() {
 		let slid = (body.position - settled).length();
 		assert!(slid <= 0.01, "box {layer} slid {slid} in ten seconds");
 	}
+}
+
+/// Returns a kinematic capsule shaped like a character, upright, with its feet at its origin.
+fn character(gravity: bool) -> Body {
+	Body::new(BodyTypes::Kinematic, Shapes::capsule(0.35, 1.8, math::Point::new(0.0, 0.9, 0.0)))
+		.with_rotation(false)
+		.with_gravity(gravity)
+}
+
+/// Creates a static wall four meters tall and wide, half a meter thick, whose side that faces down `axis` is
+/// 1.75 meters from the origin along it.
+fn spawn_wall(scene: &Scene, axis: usize) -> Handle {
+	let mut half_sizes = [2.0, 2.0, 2.0];
+	half_sizes[axis] = 0.25;
+	let mut middle = [0.0; 3];
+	middle[axis] = 2.0;
+	scene.spawn(
+		Body::new(BodyTypes::Static, Shapes::cube(Vector::new(half_sizes[0], half_sizes[1], half_sizes[2]))),
+		math::Point::new(middle[0], middle[1], middle[2]),
+	)
+}
+
+/// Where a character's origin stops in front of a wall that [`spawn_wall`] made, along that wall's axis: the wall's
+/// side, less the capsule's radius and the skin.
+const BEFORE_WALL: f32 = 1.75 - 0.35 - SKIN;
+
+#[test]
+fn a_kinematic_body_stops_one_skin_short_of_a_wall_in_its_way_and_publishes_where_it_stopped() {
+	let mut scene = Scene::new(1);
+	spawn_wall(&scene, 0);
+	let walker = scene.spawn(character(false), math::Point::origin());
+	scene.run(1);
+
+	scene.place(walker, math::Point::new(5.0, 0.0, 0.0));
+	assert_eq!(scene.run(1), [walker]);
+	let stopped = scene.body(walker).position;
+	assert!((stopped.x() - BEFORE_WALL).abs() <= 0.002, "the body stopped at {}", stopped.x());
+	assert_eq!((stopped.y(), stopped.z()), (0.0, 0.0));
+
+	// Sent into the wall again, it stays where it is, and the step still says where that is.
+	scene.place(walker, math::Point::new(5.0, 0.0, 0.0));
+	assert_eq!(scene.run(1), [walker]);
+	assert_eq!(scene.body(walker).position, stopped);
+}
+
+#[test]
+fn a_kinematic_body_slides_along_a_wall_it_meets_at_an_angle() {
+	let mut scene = Scene::new(1);
+	spawn_wall(&scene, 0);
+	let walker = scene.spawn(character(false), math::Point::origin());
+	scene.run(1);
+
+	scene.place(walker, math::Point::new(3.0, 0.0, 3.0));
+	scene.run(1);
+	// The wall takes away the part of the move into it, and the body keeps all of the part along it.
+	let slid = scene.body(walker).position;
+	assert!((slid.x() - BEFORE_WALL).abs() <= 0.01, "the body stopped at x {}", slid.x());
+	assert!((slid.z() - 3.0).abs() <= 0.001, "the body slid to z {}", slid.z());
+}
+
+#[test]
+fn a_kinematic_body_sent_into_an_inside_corner_passes_through_neither_wall() {
+	let mut scene = Scene::new(1);
+	spawn_wall(&scene, 0);
+	spawn_wall(&scene, 2);
+	let walker = scene.spawn(character(false), math::Point::origin());
+	scene.run(1);
+
+	for target in [math::Point::new(3.0, 0.0, 3.0), math::Point::new(3.0, 0.0, 2.0), math::Point::new(2.0, 0.0, 3.0)] {
+		scene.place(walker, target);
+		scene.run(1);
+		let at = scene.body(walker).position;
+		// The capsule's side reaches no further than either wall's.
+		let reaches = |along: f32| along + 0.35 <= 1.75;
+		assert!(reaches(at.x()) && reaches(at.z()), "the body is at {at:?}");
+	}
+}
+
+#[test]
+fn a_kinematic_body_with_gravity_falls_to_the_ground_and_one_without_stays() {
+	let mut scene = Scene::on_ground(1);
+	let falling = scene.spawn(character(true), math::Point::new(0.0, 2.0, 0.0));
+	let floating = scene.spawn(character(false), math::Point::new(3.0, 2.0, 0.0));
+
+	scene.run(120);
+	assert!((scene.height(falling) - SKIN).abs() <= 0.002, "the body fell to {}", scene.height(falling));
+	assert_eq!(scene.height(floating), 2.0);
+	// On the ground, it stays put without a target, and no step has to move it.
+	assert!(scene.run(10).is_empty());
+}
+
+#[test]
+fn a_kinematic_body_with_gravity_walks_off_a_ledge_and_falls() {
+	let mut scene = Scene::on_ground(1);
+	// A one-meter platform; the body starts standing in its top, and is pushed out onto it.
+	scene.spawn(
+		Body::new(BodyTypes::Static, Shapes::cube(Vector::new(1.0, 0.5, 1.0))),
+		math::Point::new(0.0, 0.5, 0.0),
+	);
+	let walker = scene.spawn(character(true), math::Point::new(0.0, 1.0, 0.0));
+	scene.place(walker, math::Point::new(0.0, 0.9, 0.0));
+	scene.run(10);
+	assert!((scene.height(walker) - (1.0 + SKIN)).abs() <= 0.002, "the body stands at {}", scene.height(walker));
+
+	scene.place(walker, math::Point::new(3.0, scene.height(walker), 0.0));
+	scene.run(120);
+	assert!((scene.height(walker) - SKIN).abs() <= 0.002, "the body fell to {}", scene.height(walker));
+	assert_eq!(scene.body(walker).position.x(), 3.0);
+}
+
+#[test]
+fn a_kinematic_body_is_placed_where_its_first_transform_says_and_moves_out_of_what_it_is_in() {
+	let mut scene = Scene::new(1);
+	scene.spawn(
+		Body::new(BodyTypes::Static, Shapes::cube(Vector::new(0.5, 0.5, 0.5))),
+		math::Point::new(0.0, 1.0, 0.0),
+	);
+	let walker = scene.spawn(character(false), math::Point::new(0.2, 0.0, 0.0));
+	scene.run(1);
+	assert_eq!(scene.body(walker).position, math::Point::new(0.2, 0.0, 0.0));
+	assert!(overlap(&scene.world) > 0.0);
+
+	scene.place(walker, math::Point::new(0.3, 0.0, 0.0));
+	scene.run(1);
+	assert_eq!(overlap(&scene.world), 0.0, "the body is still in the box at {:?}", scene.body(walker).position);
 }

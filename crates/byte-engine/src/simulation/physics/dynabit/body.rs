@@ -39,6 +39,8 @@ pub struct PhysicsBody {
 	/// Whether contacts turn the body and its shape follows its orientation. See
 	/// [`crate::simulation::physics::Body::with_rotation`].
 	pub(crate) rotates: bool,
+	/// Whether gravity pulls the body. See [`crate::simulation::physics::Body::with_gravity`].
+	pub(crate) gravity: bool,
 	pub(crate) handle: Handle,
 	/// Whether the world simulates the body or lets it sleep.
 	pub(crate) rest: Rest,
@@ -320,6 +322,40 @@ impl PhysicsBody {
 		)
 	}
 
+	/// Returns how far along `travel` the body's shape, moved straight from `from`, first touches `other`'s shape,
+	/// as a share of `travel` from zero to one, and `other`'s outward normal there.
+	///
+	/// Returns `None` when the shapes don't touch along the way, or touch where the move doesn't take this shape
+	/// further into `other`'s. A kinematic body's move calls this for every obstacle near its path, and stops at the
+	/// nearest. The share can fall a little short of where the shapes touch, never beyond it.
+	pub(crate) fn sweep(
+		&self,
+		from: Point,
+		travel: Vector,
+		other: &PhysicsBody,
+		scratch: &mut ContactScratch,
+	) -> Option<(f32, UnitVector)> {
+		let place = |share: f32| (Placement::at(self, from + travel * share), Placement::of(other));
+		let closing_speed = |toward_other: UnitVector| toward_other.dot(travel);
+		let (share, nearest, ..) = advance_until_touching(place, travel.length(), closing_speed, 1.0, scratch)?;
+		// Shapes that already touch where the move starts only stop it if it presses them together.
+		(closing_speed(nearest.normal()) > 0.0).then(|| (share, -nearest.normal()))
+	}
+
+	/// Returns where the body's shape, placed at `at`, touches `other`'s shape, with this shape first in the
+	/// intersection. Shapes that are apart by no more than `within` get an intersection with a negative depth.
+	///
+	/// A kinematic body's move calls this to push the body out of the obstacles it starts in.
+	pub(crate) fn contact_at(
+		&self,
+		at: Point,
+		other: &PhysicsBody,
+		within: f32,
+		scratch: &mut ContactScratch,
+	) -> Option<Intersection> {
+		Placement::at(self, at).contact_with(&Placement::of(other), within, scratch)
+	}
+
 	/// Returns the most that any point of the body's shape moves in a second, by its linear velocity and its spin
 	/// together.
 	pub(crate) fn speed(&self) -> f32 {
@@ -429,48 +465,77 @@ fn meeting_contacts(
 	// However the bodies are turned, and along whatever direction, no point of one approaches a point of the other
 	// faster than this.
 	let top_speed = (a.linear_velocity - b.linear_velocity).length() + a.spin_speed(None) + b.spin_speed(None);
-	let (mut placed_a, mut placed_b) = (Placement::of(a), Placement::of(b));
-	let mut time = 0.0;
-	for advance in 0..=ADVANCES {
-		// Shapes that are further apart than the bodies can come in what is left of the step do not meet in it,
-		// which GJK tells sooner than how far apart they are. Shapes whose cores share a place without any volume
-		// between them have no direction to meet along.
-		let Some(nearest) = placed_a.contact_with(&placed_b, top_speed * (dt - time), scratch) else {
-			return;
-		};
-		let gap = -nearest.depth();
-		// Bodies that are still apart after the last advance may meet in what is left of the step. Their contact lets
-		// them come as near as they are known to get, which may hold them a little short of each other until the
-		// next step, and never lets them pass.
-		if gap <= TOUCH_GAP || advance == ADVANCES {
-			let first = contacts.len();
-			hold_at_features(contacts, (i, j), (&placed_a, &placed_b), nearest, held_at_corners);
-			// Contacts are solved from where the bodies are now, so each point moves back with its body.
-			let (now_a, now_b) = (Placement::of(a), Placement::of(b));
-			for contact in &mut contacts[first..] {
-				contact.toi = time;
-				contact.a.point = now_a.to_world(placed_a.to_shape_point(contact.a.point));
-				contact.b.point = now_b.to_world(placed_b.to_shape_point(contact.b.point));
-			}
-			return;
+	let place = |time: f32| {
+		if time == 0.0 {
+			(Placement::of(a), Placement::of(b))
+		} else {
+			(Placement::after(a, time), Placement::after(b, time))
 		}
+	};
+	// The gap closes no faster than the bodies approach along it, added to the most their spins can move a point of
+	// each that way. The direction stays as it is while the bodies turn, so this holds for as long as it takes to
+	// close the gap.
+	let closing_speed = |toward_b: UnitVector| {
+		toward_b.dot(a.linear_velocity - b.linear_velocity) + a.spin_speed(Some(toward_b)) + b.spin_speed(Some(toward_b))
+	};
+	let Some((time, nearest, placed_a, placed_b)) = advance_until_touching(place, top_speed, closing_speed, dt, scratch)
+	else {
+		return;
+	};
+	let first = contacts.len();
+	hold_at_features(contacts, (i, j), (&placed_a, &placed_b), nearest, held_at_corners);
+	// Contacts are solved from where the bodies are now, so each point moves back with its body.
+	let (now_a, now_b) = (Placement::of(a), Placement::of(b));
+	for contact in &mut contacts[first..] {
+		contact.toi = time;
+		contact.a.point = now_a.to_world(placed_a.to_shape_point(contact.a.point));
+		contact.b.point = now_b.to_world(placed_b.to_shape_point(contact.b.point));
+	}
+}
 
-		// The gap closes no faster than the bodies approach along it, added to the most their spins can move a point
-		// of each that way. The direction stays as it is while the bodies turn, so this holds for as long as it
-		// takes to close the gap.
-		let toward_b = nearest.normal();
-		let closing_speed =
-			toward_b.dot(a.linear_velocity - b.linear_velocity) + a.spin_speed(Some(toward_b)) + b.spin_speed(Some(toward_b));
-		// Bodies that do not approach along the gap get no nearer, and neither do bodies with a velocity that is not
-		// a number.
-		if closing_speed.is_nan() || closing_speed <= 0.0 {
-			return;
+/// Moves two shapes toward each other by conservative advancement until they touch, and returns when they touch,
+/// where, and where each shape is then.
+///
+/// `place` places both shapes at a time from zero to `end`. No point of one approaches the other faster than
+/// `top_speed`, and `closing_speed` bounds how fast they approach along a direction from the first shape toward the
+/// second. GJK tells how far apart the shapes are and along which direction, the speeds bound how fast that gap can
+/// close, and so the shapes can be moved on for the time that takes at least without passing through each other.
+/// That repeats from where it leaves them until they touch or `end` comes.
+///
+/// Returns `None` when the shapes don't meet by `end`. Shapes that touch at the start meet at time zero. Shapes that
+/// are still apart after the last advance are returned where they are known to get, which may hold them a little
+/// short of each other, and never lets them pass.
+#[inline]
+fn advance_until_touching<'a>(
+	place: impl Fn(f32) -> (Placement<'a>, Placement<'a>),
+	top_speed: f32,
+	closing_speed: impl Fn(UnitVector) -> f32,
+	end: f32,
+	scratch: &mut ContactScratch,
+) -> Option<(f32, Intersection, Placement<'a>, Placement<'a>)> {
+	let mut time = 0.0;
+	let mut advance = 0;
+	loop {
+		let (placed_a, placed_b) = place(time);
+		// Shapes that are further apart than they can come in what is left of the time do not meet in it, which GJK
+		// tells sooner than how far apart they are. Shapes whose cores share a place without any volume between them
+		// have no direction to meet along.
+		let nearest = placed_a.contact_with(&placed_b, top_speed * (end - time), scratch)?;
+		let gap = -nearest.depth();
+		if gap <= TOUCH_GAP || advance == ADVANCES {
+			return Some((time, nearest, placed_a, placed_b));
 		}
-		time += gap / closing_speed;
-		if time.is_nan() || time > dt {
-			return;
+		// Shapes that do not approach along the gap get no nearer, and neither do shapes with a speed that is not a
+		// number.
+		let closing = closing_speed(nearest.normal());
+		if closing.is_nan() || closing <= 0.0 {
+			return None;
 		}
-		(placed_a, placed_b) = (Placement::after(a, time), Placement::after(b, time));
+		time += gap / closing;
+		if time.is_nan() || time > end {
+			return None;
+		}
+		advance += 1;
 	}
 }
 
@@ -647,6 +712,15 @@ impl<'a> Placement<'a> {
 		Self {
 			shape: &body.collision_shape,
 			position: body.position,
+			axes: body.turns_shape().then(|| body.orientation.axes()),
+		}
+	}
+
+	/// Places the shape of `body` at `position`, turned the way the body is now.
+	fn at(body: &'a PhysicsBody, position: Point) -> Self {
+		Self {
+			shape: &body.collision_shape,
+			position,
 			axes: body.turns_shape().then(|| body.orientation.axes()),
 		}
 	}
@@ -856,6 +930,7 @@ mod tests {
 			elasticity: 0.0,
 			friction: 1.0,
 			rotates: false,
+			gravity: true,
 			handle: crate::core::standalone::factory::<()>().create(()),
 			rest: Rest::default(),
 		}

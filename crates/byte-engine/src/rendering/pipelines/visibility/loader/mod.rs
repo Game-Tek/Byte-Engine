@@ -1495,9 +1495,10 @@ impl VisibilityLoader {
 			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
 				assembled.shader.clone(),
 				Vec::new(),
+				// The frame's chunk count, which `DisplacementPass::record` pushes.
 				vec![ghi::resources::pipelines::PushConstantRange::new(
 					0,
-					std::mem::size_of::<super::geometry::displacement::DisplacementDispatch>() as u32,
+					std::mem::size_of::<u32>() as u32,
 				)],
 			));
 		Ok(VisibilityResident::DisplacementShader {

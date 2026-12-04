@@ -12,7 +12,6 @@ use smallvec::SmallVec;
 use utils::hash::HashMap;
 use utils::{AvailabilityHandle, StableVec, StableVecHandle};
 
-use super::geometry::displacement::DisplacementDispatch;
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
 	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, MAX_MESHLET_GROUPS, SHADOW_CASCADE_COUNT,
@@ -131,8 +130,9 @@ pub struct RenderInfo {
 	/// How many slots of the instance table hold records: the scene's entity slots, up to the table's capacity.
 	pub(crate) instance_slots: u32,
 	pub(crate) skinning_dispatches: Vec<SkinningDispatch>,
-	/// One dispatch per displaced instance, which the displacement pass records after skinning.
-	pub(crate) displacement_dispatches: Vec<DisplacementDispatch>,
+	/// The chunks of this frame's displaced instances, which the displacement pass moves in one dispatch after
+	/// skinning.
+	pub(crate) displacement_chunks: u32,
 	/// Copies of new deformed ranges' rest UVs, which neither skinning nor displacement writes. They're recorded before
 	/// the skinning dispatches, and kept across frames until a frame records them.
 	pub(crate) posed_uv_copies: Vec<ghi::BufferCopyDescriptor>,

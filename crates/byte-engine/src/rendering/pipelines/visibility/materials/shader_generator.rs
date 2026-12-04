@@ -123,7 +123,8 @@ const DISPLACEMENT_MODULES: [&str; 3] = [
 	"::byte_engine::rendering::visibility::layouts::displacement",
 ];
 
-/// The threads of a displacement shader workgroup, one vertex each.
+/// The threads of a displacement shader workgroup, one vertex each. Matches `DISPLACEMENT_CHUNK_VERTICES` in
+/// `layouts/displacement.besl`.
 pub(crate) const DISPLACEMENT_WORKGROUP: u32 = 64;
 
 /// The module sets the generator's programs bring in, which a bake reads from the project's assets; see
@@ -534,9 +535,9 @@ impl VisibilityShaderGenerator {
 	/// material's `displacement`, with one arm per material of `arms`.
 	///
 	/// The arms compute only `displacement`, from the material's static values, its dynamic values, its textures, and
-	/// the vertex's rest position, normal, and UV. The render pass dispatches it once per displaced instance with a
-	/// [`super::super::geometry::displacement::DisplacementDispatch`] push constant. Compile it with [`DISPLACEMENT_WORKGROUP`]; the bake
-	/// does so through [`ProgramGenerator::generate_assembled`].
+	/// the vertex's rest position, normal, and UV. The render pass dispatches it once per frame for every displaced
+	/// instance, each a [`super::super::geometry::displacement::DisplacementDispatch`] it reads through the chunk table.
+	/// Compile it with [`DISPLACEMENT_WORKGROUP`]; the bake does so through [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn displacement_program<'a>(
 		&self,
 		arms: &'a [AssembledArm<'a>],
@@ -573,7 +574,7 @@ impl VisibilityShaderGenerator {
 			DISPLACEMENT_ARMS_POSITION,
 			Node::r#match(
 				Node::accessor(
-					Node::member_expression("push_constant"),
+					Node::member_expression("dispatch"),
 					Node::member_expression("displacement_arm"),
 				),
 				material_arms,
@@ -585,20 +586,8 @@ impl VisibilityShaderGenerator {
 			&DISPLACEMENT_MODULES,
 			modules.get(&DISPLACEMENT_MODULES),
 		)?;
-		// `DisplacementDispatch` mirrors this push constant.
-		let push_constant = Node::push_constant(
-			[
-				"source_vertex_base",
-				"destination_vertex_base",
-				"vertex_count",
-				"instance_index",
-				"displacement_arm",
-				"previous",
-			]
-			.into_iter()
-			.map(|member| Node::member(member, "u32"))
-			.collect(),
-		);
+		// `DisplacementPass::record` pushes the frame's chunk count.
+		let push_constant = Node::push_constant(vec![Node::member("chunk_count", "u32")]);
 		let mut children = vec![push_constant];
 		children.extend([DECODE_OCTAHEDRAL_NORMAL_SOURCE, OBJECT_OFFSET_SOURCE].map(parse_besl_function));
 		root.add(self.common.to_vec());

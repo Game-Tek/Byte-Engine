@@ -25,7 +25,7 @@ use utils::hash::{HashMap, HashSet};
 use utils::{AvailabilityGraph, Extent, StableVec};
 
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
-use super::geometry::displacement::{DisplacementDispatch, DisplacementPass, DisplacementPrevious};
+use super::geometry::displacement::{DisplacementDispatch, DisplacementFrame, DisplacementPass, DisplacementPrevious};
 use super::materials::features::{
 	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode, RENDER_PARAMETERS,
 	UberVariant, VisibilityFeatures,
@@ -827,6 +827,8 @@ pub struct VisibilityPipelineManager {
 	skinning_pass: SkinningPass,
 	skinning_frame: SkinningFrame,
 	displacement_pass: DisplacementPass,
+	/// This frame's displaced instances, which [`DisplacementPass::upload`] writes for the displacement pass.
+	displacement_frame: DisplacementFrame,
 	/// The resident streams, whose vertex ranges deformed instances take and give back.
 	geometry: GeometryHandles,
 	/// Whether the last frame recorded the pending UV copies of new posed ranges, so the next one drops them.
@@ -1159,6 +1161,7 @@ impl VisibilityPipelineManager {
 			skinning_pass,
 			skinning_frame: SkinningFrame::default(),
 			displacement_pass,
+			displacement_frame: DisplacementFrame::default(),
 			geometry,
 			posed_uv_copies_recorded: false,
 			loaded_materials: Vec::new(),
@@ -1724,8 +1727,9 @@ impl VisibilityPipelineManager {
 			render_info.posed_uv_copies.clear();
 		}
 		render_info.skinning_dispatches.clear();
-		render_info.displacement_dispatches.clear();
+		render_info.displacement_chunks = 0;
 		self.skinning_frame.clear();
+		self.displacement_frame.clear();
 		if self.deformed.is_empty() {
 			return (0..0, 0..0);
 		}
@@ -1807,30 +1811,32 @@ impl VisibilityPipelineManager {
 					}
 				}
 				// Displacement moves what skinning posed in place, or else the drawn level's rest vertices into the range.
+				// An instance the displacement pass has no room for keeps its rest shape; the frame logged why.
 				let displaced = deferred
 					.displacement
-					.filter(|_| self.scene.render_info.displacement_pipeline.is_some());
-				if let Some(displacement) = displaced {
-					let previous = if posed {
-						DisplacementPrevious::FromSkinning
-					} else if entity.displaced {
-						DisplacementPrevious::FromRange
-					} else {
-						DisplacementPrevious::IsCurrent
-					};
-					self.scene.render_info.displacement_dispatches.push(DisplacementDispatch {
-						source_vertex_base: if posed { range.start } else { deferred.vertex_base },
-						destination_vertex_base: range.start,
-						vertex_count: if posed {
-							vertex_count
+					.filter(|_| self.scene.render_info.displacement_pipeline.is_some())
+					.filter(|displacement| {
+						let previous = if posed {
+							DisplacementPrevious::FromSkinning
+						} else if entity.displaced {
+							DisplacementPrevious::FromRange
 						} else {
-							deferred.vertex_count.min(vertex_count)
-						},
-						instance_index: deferred.slot,
-						displacement_arm: displacement.arm,
-						previous: previous as u32,
+							DisplacementPrevious::IsCurrent
+						};
+						self.displacement_frame.push(DisplacementDispatch {
+							source_vertex_base: if posed { range.start } else { deferred.vertex_base },
+							destination_vertex_base: range.start,
+							vertex_count: if posed {
+								vertex_count
+							} else {
+								deferred.vertex_count.min(vertex_count)
+							},
+							instance_index: deferred.slot,
+							displacement_arm: displacement.arm,
+							previous: previous as u32,
+							first_chunk: 0,
+						})
 					});
-				}
 				entity.displaced = displaced.is_some();
 				// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
 				match (posed, displaced) {
@@ -1855,6 +1861,8 @@ impl VisibilityPipelineManager {
 					.is_some_and(|entity| entity.skinning.is_some())
 		});
 		self.skinning_frame.upload(frame, &self.skinning_pass);
+		self.displacement_pass.upload(frame, &self.displacement_frame);
+		self.scene.render_info.displacement_chunks = self.displacement_frame.chunk_count();
 		(rewritten, moved)
 	}
 

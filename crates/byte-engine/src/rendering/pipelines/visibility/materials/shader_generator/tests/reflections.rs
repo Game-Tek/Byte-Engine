@@ -821,6 +821,9 @@ fn displacement_shader_keeps_only_displacing_materials() {
 /// placed twice its size at x = 10, and checks the moved object-space position, the previous position it keeps, and
 /// the rest normal it copies into the instance's range.
 ///
+/// The vertex is the instance's 68th, in its second chunk, which is the second chunk of the grid's second row, so the
+/// thread reaches it only through the row length, the chunk table, and the instance's first chunk.
+///
 /// The material sways along world x by `amplitude * gust * sin(time + x) * height`, with the object-space height, and
 /// lifts along the world normal by `lift`, so the world offset turns back into object space through the model's scale
 /// of two.
@@ -839,8 +842,11 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		compile(&besl::lex(&builtins, program).expect("the displacement program should link"))
 	});
 
-	const VERTICES: usize = 8;
-	let (source, destination) = (1u32, 5u32);
+	const VERTICES: usize = 80;
+	// The thread's vertex in the instance, the fourth of its second chunk.
+	let local = 64 + 3;
+	let (source_base, destination_base) = (1u32, 10u32);
+	let (source, destination) = (source_base + local, destination_base + local);
 	let rest = [1.0, 2.0, 0.0];
 	let normal = super::super::super::super::geometry::encode_octahedral_unit_vector((0.0, 0.0, 1.0));
 	let mut positions = executable.array_buffer("vertex_positions", VERTICES);
@@ -877,17 +883,30 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	let mut frame = executable.buffer("frame");
 	frame.write("time", Value::F32(time)).unwrap();
 
-	let mut push_constant = executable.push_constant_buffer();
+	// The instance is the frame's second record and starts the grid's second row, whose second chunk holds the vertex.
+	let (record, first_chunk) = (
+		1u32,
+		super::super::super::super::geometry::displacement::DISPLACEMENT_CHUNKS_PER_ROW,
+	);
+	let mut dispatches = executable.array_buffer("displacement_dispatches", 2);
 	for (field, value) in [
-		("source_vertex_base", source),
-		("destination_vertex_base", destination),
-		("vertex_count", 1),
+		("source_vertex_base", source_base),
+		("destination_vertex_base", destination_base),
+		("vertex_count", local + 1),
 		("instance_index", 0),
 		("displacement_arm", 7),
 		("previous", super::super::super::super::geometry::displacement::DisplacementPrevious::FromRange as u32),
+		("first_chunk", first_chunk),
 	] {
-		push_constant.write(field, Value::U32(value)).unwrap();
+		dispatches
+			.write(Place::from(record as usize).member(field), Value::U32(value))
+			.unwrap();
 	}
+	let chunk_count = first_chunk + 2;
+	let mut chunks = executable.array_buffer("displacement_chunks", chunk_count as usize);
+	chunks.write(first_chunk as usize + 1, Value::U32(record)).unwrap();
+	let mut push_constant = executable.push_constant_buffer();
+	push_constant.write("chunk_count", Value::U32(chunk_count)).unwrap();
 
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer("vertex_positions", &mut positions);
@@ -897,8 +916,18 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	descriptors.bind_buffer("meshes", &mut meshes);
 	descriptors.bind_buffer("material_parameters", &mut parameters);
 	descriptors.bind_buffer("frame", &mut frame);
+	descriptors.bind_buffer("displacement_dispatches", &mut dispatches);
+	descriptors.bind_buffer("displacement_chunks", &mut chunks);
 	descriptors.bind_push_constant(&mut push_constant);
-	run_at(&executable, &mut descriptors, [0, 0]);
+	// The fourth thread of the second row's second workgroup of 64.
+	let lane = besl::vm::Lane {
+		thread_id: [64 + 3, 1],
+		thread_idx: 3,
+		..besl::vm::Lane::default()
+	};
+	executable
+		.run_lane(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), lane)
+		.expect("the displacement shader should run in the VM");
 
 	let world = [12.0f32, 4.0, 0.0];
 	// The height is the rest vertex's object-space y, not its world-space one.

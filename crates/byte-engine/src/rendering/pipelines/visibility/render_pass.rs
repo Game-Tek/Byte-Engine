@@ -1261,7 +1261,7 @@ impl VisibilityRenderPass {
 		// Each stage records its counter only when it records commands, so an idle stage reports no time.
 		let counters = self.stage_counters;
 		let skinning = skinning.filter(|_| !render_info.skinning_dispatches.is_empty());
-		let displacement = displacement.filter(|_| !render_info.displacement_dispatches.is_empty());
+		let displacement = displacement.filter(|_| render_info.displacement_chunks != 0);
 		let scene_set = self.visibility.descriptor_sets[0];
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
@@ -1284,7 +1284,7 @@ impl VisibilityRenderPass {
 			// Displacement moves what skinning posed, so it records after it.
 			if let Some((pass, pipeline)) = displacement {
 				c.counter(counters.displacement, |c| {
-					pass.record(c, scene_set, &render_info.displacement_dispatches, pipeline)
+					pass.record(c, scene_set, render_info.displacement_chunks, pipeline)
 				});
 			}
 			// Every pass below that draws meshlets dispatches the work this builds.

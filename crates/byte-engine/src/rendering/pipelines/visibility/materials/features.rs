@@ -368,7 +368,7 @@ pub struct VisibilityFeatures {
 	pub probe_gi: bool,
 	/// Whether lightmaps BELD bakes from levels reach material evaluation, and meshes bake the lightmap UVs they need.
 	pub baked_gi: bool,
-	/// Whether the sun visibility resolve multiplies in the contact-shadow trace.
+	/// Whether the contact-shadow trace runs after the sun visibility resolve and multiplies its rays into the result.
 	pub contact_shadows: bool,
 	/// Whether virtual shadow maps are built into the project's shaders and pipelines. When false (the default cascade
 	/// technique), virtual shadow sampling, page marking/drawing, and `OCCLUSION_PAGES` task culling are stripped.

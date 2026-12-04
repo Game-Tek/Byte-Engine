@@ -1,7 +1,6 @@
 //! Positive linear view depth, reduced into a nearest-surface pyramid that screen-space passes share.
 //!
-//! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::contact_shadows::ContactShadowPass`],
-//! [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::indirect::ssgi::SsgiPass`] read
+//! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::indirect::ssgi::SsgiPass`] read
 //! [`MinDepthPyramidPass::min_depth_pyramid`] and [`MinDepthPyramidPass::view_data`].
 
 use ghi::context::ContextCreate as _;

@@ -852,13 +852,13 @@ foot on a floor. `render.contact-shadows.enabled` turns them on, and
 
 | Rule | Value |
 | --- | --- |
-| Rays | One per pixel of every opaque surface and each shadowed sun the surface faces, from the pixel's depth toward the sun, at most the reach in world units and 64 pixels on screen. |
+| Rays | One per pixel of every opaque surface and each shadowed sun the surface faces and its shadow map doesn't fully shadow, from the pixel's depth toward the sun, at most the reach in world units and 64 pixels on screen. |
 | Facing | A surface faces a sun when the sun lies on the camera's side of the plane through the pixel's depth and its neighbors' depths. A surface that faces away casts no ray and gets no contact shadow from that sun. |
-| Samples | One per pixel the ray crosses on screen, at least 1 and at most 16, evenly spaced along the ray and moved by the march offset. |
-| Blocking | A ray is blocked where it passes less than 5 cm plus 2 % of its depth behind the depth of another surface. Blocks past half the reach count less, down to none at its end. |
+| Samples | One per pixel the ray crosses on screen, at least 1 and at most 6, evenly spaced along the ray and moved by the march offset. A ray shorter than 0.75 pixels on screen takes none and is clear. |
+| Blocking | A ray is blocked where it passes more than 0.2 % of the pixel's depth, and less than 5 cm plus 2 % of its own depth, behind the depth of another surface. Blocks past half the reach count less, down to none at its end. |
+| Crossing | At the first blocked sample after a clear one, one bisection between the two finds where the ray crossed behind the surface. That point's depth sets the 5 cm plus 2 % limit and where along the reach the block counts less. |
 | March offset on frame k | Interleaved gradient noise at the pixel p + 5.588238 × j on both axes, where j is the [blue noise](#blue-noise) slice for frame k. |
-| Filter | The mean of the 3 × 3 pixels around the pixel, each weighed by 1 − e / 0.02, held to 0 through 1, where e is the distance of its depth from the pixel's surface plane relative to the pixel's depth. Without a weight above 0, the shadow map alone shadows the pixel. |
-| Result | The sun's shadow-map visibility times the filtered contact visibility. |
+| Result | The sun's shadow-map visibility times the pixel's own contact visibility, with no filter across pixels. |
 
 ### Materials
 
@@ -1333,7 +1333,7 @@ its cost alone: it can include time other dispatches ran alongside it.
 | `Reactive` | Full size, 8-bit, written in the frames that write `Velocity`. How little a temporal pass trusts its history at each pixel, from 0 to 1: 0 where only opaque surfaces show, otherwise min(α, 0.9) for the coverage α of the nearest blended surface drawn there. |
 | `Backdrop Color` | The opaque scene's light as it stood before the transparent phase, which `scenecolor` reads bilinearly, at half size: each texel holds the mean of the 2 × 2 `Lit` pixels it covers. `sceneposition` reads `Depth`, which the transparent phase leaves as it was. |
 | `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It holds the opaque layer, except in a frame that takes [screen scene queries](#screen-scene-queries): there the transparent phase replaces it with the blended layer's IDs, and `0xFFFFFFFF` where the layer covers nothing. It is valid only within the frame that drew it. |
-| `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
+| `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and, with [contact shadows](#contact-shadows), the shadow-map visibility the contact-shadow trace multiplies its rays into, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |
 | `Diffuse Radiance` | Full-size diffuse light that opaque surfaces leave for the next frame's SSGI rays. It exists only when `render.ssgi.enabled` is `true`. |
 | `Ambient Occlusion`, `Ambient Occlusion Raw`, `Ambient Occlusion Blur` | Ambient occlusion, full size, and its half-size evaluation and denoised intermediate; no usable data on frames no technique runs. |

@@ -430,7 +430,8 @@ pub(crate) struct SinkTargets {
 	pub(crate) diffuse_radiance: Option<ghi::ImageHandle>,
 	/// Surfel GI's own images, present when the frame has a [`SurfelPool`] that surfel GI can light this sink from.
 	pub(crate) surfels: Option<SurfelTargets>,
-	/// The sun's contact shadows, which opaque material evaluation multiplies into the sun's shadow.
+	/// The sun visibility images. Opaque material evaluation multiplies each shadowed sun by its channel of
+	/// [`SunVisibilityTargets::visibility`].
 	pub(crate) sun_visibility: SunVisibilityTargets,
 	/// The ambient occlusion the selected technique writes and opaque material evaluation reads.
 	pub(crate) ambient_occlusion: AmbientOcclusionTargets,

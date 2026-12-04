@@ -7,9 +7,9 @@
 //! the pass resolves, so the material shader still resolves the map for them itself.
 //!
 //! The contact shadow fills the gaps the shadow map cannot resolve where objects touch, such as under a foot on a
-//! floor: each pixel marches a short ray toward the sun through the depth buffer and records how much visible geometry
-//! blocks it. The resolve smooths that dithered trace over each pixel's 3x3 neighbors on its surface and multiplies it
-//! by the shadow map's visibility. The trace runs per pixel, not per block of pixels, so the changes camera jitter
+//! floor. The trace runs after the resolve and reads its shadow-map visibility, so a pixel in umbra marches nothing.
+//! Every other pixel marches a short ray toward the sun through the depth buffer and multiplies how much of it stays
+//! clear into the shadow-map visibility. The trace runs per pixel, not per block of pixels, so the changes camera jitter
 //! makes in detail finer than a pixel stay a pixel wide, where temporal antialiasing averages them.
 
 use ghi::context::ContextCreate as _;
@@ -78,15 +78,15 @@ impl ContactShadowSettings {
 /// The render-graph name of the full-resolution result: per sun slot, one where that sun reaches the pixel, falling
 /// toward zero where its shadow map or visible geometry blocks it. Material evaluation reads it for every shadowed sun.
 pub(crate) const SUN_VISIBILITY_TARGET: &str = "Sun Visibility";
-/// The render-graph name of the unfiltered contact-shadow trace, which the resolve reads. Capture it to debug the trace
-/// alone.
+/// The render-graph name of the shadow-map visibility the resolve writes when contact shadows are on, which the
+/// contact-shadow trace reads. Capture it to see the shadow map without contact shadows.
 pub(crate) const CONTACT_SHADOW_TRACE_TARGET: &str = "Contact Shadow Trace";
 
-/// The `SunVisibilityTargets` struct holds the image the contact-shadow trace writes and the image the resolve writes,
-/// so the visibility pass can hand them to [`SunVisibilityPass::new`] and bind the result in material evaluation.
+/// The `SunVisibilityTargets` struct holds the image between the resolve and the contact-shadow trace and the final
+/// result, so the visibility pass can hand them to [`SunVisibilityPass::new`] and bind the result in material evaluation.
 #[derive(Clone, Copy)]
 pub(crate) struct SunVisibilityTargets {
-	/// The unfiltered contact-shadow trace, named [`CONTACT_SHADOW_TRACE_TARGET`].
+	/// The shadow-map visibility the trace reads, named [`CONTACT_SHADOW_TRACE_TARGET`]. Unused without contact shadows.
 	pub(crate) trace: ghi::BaseImageHandle,
 	/// The result material evaluation reads, named [`SUN_VISIBILITY_TARGET`].
 	pub(crate) visibility: ghi::BaseImageHandle,
@@ -134,14 +134,14 @@ pub(crate) struct SunVisibilityShaderParameters {
 	pub(crate) max_distance: f32,
 	/// How many sun slots hold a shadowed sun.
 	pub(crate) sun_count: u32,
-	/// Nonzero when the resolve multiplies in the contact-shadow trace this frame.
+	/// Nonzero when the contact-shadow trace runs this frame. Neither shader reads it.
 	pub(crate) contact_shadows: u32,
 	/// Nonzero when the sun samples its virtual shadow map instead of cascades.
 	pub(crate) virtual_shadows: u32,
 	/// Turn reversed device depth `d` into view depth as `numerator / (d + offset)`.
 	pub(crate) depth_unproject_numerator: f32,
 	pub(crate) depth_unproject_denominator_offset: f32,
-	/// Offsets the trace's march noise; see [`blue_noise_slice`].
+	/// Offsets the trace's march noise and the resolve's filter dither; see [`blue_noise_slice`].
 	pub(crate) noise_slice: u32,
 	/// Nonzero when a sun slot after the first holds a shadowed sun. The bake removes every block that reads it from a
 	/// project that shadows one sun.
@@ -372,13 +372,13 @@ impl SunVisibilityPass {
 }
 
 /// The `SunVisibilityStages` struct holds one frame's two sun visibility dispatches, so the visibility pass can record
-/// the trace alongside the other screen-space passes' first stages and the resolve, which reads it, alongside their
-/// second stages.
+/// the resolve with the other screen-space passes' first stages and the trace, which reads it, with their second
+/// stages.
 #[derive(Clone, Copy)]
 pub(in super::super) struct SunVisibilityStages {
-	/// The contact-shadow trace, absent when contact shadows are off; it reads only the depth.
+	/// The contact-shadow trace, absent when contact shadows are off; it reads the depth and the resolve's output.
 	pub(in super::super) trace: Option<ComputeStage<1>>,
-	/// The full-resolution resolve; it reads the trace, the shadow maps, and their pyramids.
+	/// The full-resolution resolve; it reads the depth, the shadow maps, and their pyramids.
 	pub(in super::super) resolve: ComputeStage<4>,
 }
 

@@ -26,8 +26,7 @@ SunVisibilityParameters: struct {
 	max_distance: f32,
 	// How many sun slots hold a shadowed sun. Slot `s` writes channel `s` of every output.
 	sun_count: u32,
-	// Nonzero when the contact-shadow trace ran this frame. The bake removes every block that reads it when the
-	// project leaves contact shadows out, which also drops the trace binding.
+	// Nonzero when the contact-shadow trace runs this frame, after the resolve. Neither shader reads it.
 	contact_shadows: u32,
 	// Nonzero when the sun samples its virtual shadow map instead of cascades. Contact shadows read no further than
 	// `contact_shadows`.
@@ -35,7 +34,8 @@ SunVisibilityParameters: struct {
 	// Turn reversed device depth d into view depth as numerator / (d + offset).
 	depth_unproject_numerator: f32,
 	depth_unproject_denominator_offset: f32,
-	// Offsets the contact-shadow trace's march noise; the resolve does not read it.
+	// Offsets the contact-shadow trace's march noise and the resolve's filter dither, which change per frame only while
+	// temporal antialiasing averages the frames.
 	noise_slice: u32,
 	// Nonzero when a sun slot after the first holds a shadowed sun. The bake removes every block that reads it when the
 	// project shadows one sun, so the first sun's resolve is the only one compiled.

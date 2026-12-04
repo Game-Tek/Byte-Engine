@@ -1,11 +1,14 @@
 // Marks the pixels whose short ray toward a sun is blocked by visible geometry, one channel per shadowed sun slot,
 // multiplying the result into the shadow-map visibility written by `sun-visibility.besl`.
 //
-// Runs AFTER `sun-visibility.besl` so every pixel already in shadow-map umbra (suns <= 0) skips the entire ray march,
-// surface-gradient reconstruction, and bisection. Lit/penumbra pixels march up to 8 steps + 2 bisections (reusing the
-// 12x12 workgroup depth tile for nearby taps, rejecting in-front steps without division, and tracking `behind_penetration`
-// to avoid a post-bisection re-fetch), then smooth the dithered trace across each 2x2 plane-aware quad via subgroup
-// shuffles with zero barriers or extra shared memory.
+// Runs after `sun-visibility.besl` so every pixel already in shadow-map umbra (suns <= 0) skips the ray march, the
+// surface-gradient reconstruction, and the bisection. Lit and penumbra pixels march up to 6 steps and 1 bisection,
+// reusing the 12x12 workgroup depth tile for nearby taps, rejecting in-front steps without a division, and keeping
+// `behind_penetration` so the bisection needs no fetch afterward. Nothing filters the trace across pixels: the march
+// offset changes every frame, and temporal antialiasing averages it.
+//
+// The march keeps a dispatch of its own with one thread per pixel. Folding it into the resolve, whose threads each
+// resolve a 2x2 quad, made the frame slower; `docs/develop/rendering/visibility/shadow-maps.mdx` records the measurement.
 
 use ::byte_engine::rendering::visibility::layouts::contact_shadows::*;
 
@@ -30,8 +33,6 @@ CONTACT_SHADOW_THICKNESS_SCALE: const f32 = 0.02;
 CONTACT_SHADOW_BIAS_SCALE: const f32 = 0.002;
 // A depth sample within this relative distance of the pixel's own surface plane belongs to that surface.
 CONTACT_SHADOW_PLANE_TOLERANCE: const f32 = 0.005;
-// Plane tolerance for 2x2 quad smoothing of the dithered trace.
-CONTACT_SHADOW_FILTER_PLANE_TOLERANCE: const f32 = 0.02;
 // Bisection steps that locate where a ray crossed behind the depth buffer between two march steps.
 CONTACT_SHADOW_REFINEMENT_STEPS: const u32 = 1;
 // Occluders that the ray reaches past this fraction of its length cast a weaker shadow, down to none at its end.
@@ -216,7 +217,7 @@ trace_contact_shadow: fn (
 		}
 		previous_in_front = false;
 
-		// Bisect 2 steps and track `behind_penetration` directly so no post-bisection re-fetch is needed.
+		// Bisect between the last clear step and this one, keeping `behind_penetration` so nothing is fetched again.
 		let front: f32 = previous_fraction;
 		let behind: f32 = fraction;
 		let behind_penetration: f32 = step_penetration;

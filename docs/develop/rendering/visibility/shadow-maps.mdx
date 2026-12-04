@@ -382,17 +382,21 @@ A change to the resolve must keep:
 ## Contact shadows trace only what can show
 
 The [contact shadow](/docs/reference/rendering#contact-shadows) trace runs for
-every opaque pixel, so its fixed cost matters more than its worst case. Three
+every opaque pixel, so its fixed cost matters more than its worst case. Four
 choices keep it low:
 
 - **One sample per pixel crossed.** A ray takes as many samples as the pixels
-  it crosses on screen, from 1 to 16 (McGuire and Mara, *Efficient GPU
-  Screen-Space Ray Tracing*, 2014). At a reach of 0.1 meters a ray is shorter
-  than 16 pixels past a few meters from the camera, and 16 samples there read
-  the same few texels again.
+  it crosses on screen, from 1 to 6, and one bisection where it first passes
+  behind a surface (McGuire and Mara, *Efficient GPU Screen-Space Ray
+  Tracing*, 2014). At a reach of 0.1 meters a ray is shorter than 6 pixels past
+  a few meters from the camera, and more samples there read the same few texels
+  again.
+- **No ray in umbra.** The trace runs after the shadow-map resolve and reads
+  its result, so a pixel the shadow map fully shadows from a sun marches no ray
+  toward it, and a tile of 8 × 8 such pixels loads no depth beyond its own.
 - **A shared depth tile.** Each 8 × 8 workgroup loads the 1/z of the 12 × 12
   pixels its surface gradients read into workgroup memory, so a pixel's slope
-  costs no fetch of its own.
+  and a ray's first samples cost no fetch of their own.
 - **No ray from a surface that faces away.** The slope gives the pixel's plane,
   and a pixel whose plane faces away from a sun marches no ray toward it. The
   slope is atyuwen's depth-buffer reconstruction (*Accurate Normal
@@ -404,10 +408,14 @@ A change to the trace must keep:
 
 - One trace per pixel, never per block, as
   [temporal antialiasing](/docs/develop/rendering/taa) requires.
-- The trace ahead of the resolve, recorded with the first stages of the other
-  screen-space passes, so the GPU overlaps them.
-- The march offset one step wide. The resolve's 3 × 3 mean turns it into a
-  smooth ramp only while each 3 × 3 block covers a whole step.
+- The trace in its own dispatch with one thread per pixel, recorded after the
+  resolve and beside the other screen-space passes, so the GPU overlaps them.
+  Folding the march into the resolve, whose threads each resolve a 2 × 2 quad,
+  made every thread march four rays in turn. On the quarry scene at render
+  scale 0.67 the frame took 29.32 ms against 28.71 ms with the separate trace,
+  and the screen-space passes 5.25 ms against 4.69 ms (2026-12-04).
+- The march offset one step wide and new each frame. With no filter across
+  pixels, temporal antialiasing averages the offset into a smooth ramp.
 - `contact_shadows_cast_no_ray_from_a_surface_that_faces_away_from_the_sun`
   and `contact_shadows_darken_the_floor_just_in_front_of_a_low_wall` passing.
 

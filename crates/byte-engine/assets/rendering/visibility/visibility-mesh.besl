@@ -6,7 +6,7 @@ use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 
 // The task stage's kept meshlets, in groups that each fill one mesh grid. `scene_records` gives the format.
-meshlet_instances: task_payload<u32, 97>;
+meshlet_instances: task_payload<u32, 513>;
 out_visibility: output<u32, 0, 252>;
 
 // Per-entry metadata loaded once by threads 0..entry_count so the vertex and two triangle passes read from TGSM
@@ -64,22 +64,17 @@ main: fn(scene: Scene) -> void {
 		let index: u32 = group_start + thread;
 		let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
 		let lane: u32 = entry_lane(entry);
-		let item: u32 = scene.mesh_dispatch_work[lane_work_index(work, lane)];
-		let instance_index: u32 = item >> 7;
+		// The task stage resolved the lane's instance, the level the entry's view draws, and the entry's meshlet, so the
+		// three records load at once.
+		let instance_index: u32 = meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane];
 		let mesh: Mesh = scene.meshes[instance_index];
-		// The task stage chose the level this view draws the instance at: so many steps along the levels' links.
-		let level_steps: u32 = entry_level_steps(entry);
-		let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
-		for (let step: u32 = 0; step < level_steps; step = step + 1) {
-			level = scene.mesh_levels[level.coarser];
-		}
-		let meshlet_index: u32 = level.first_meshlet + lane_meshlet(work, item, lane);
-		let meshlet: Meshlet = scene.meshlets[meshlet_index];
+		let level: MeshLevel = scene.mesh_levels[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
+		let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
 		let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
 		let is_local: bool = draws_local_vertices(mesh.level, meshlet.counts);
 		cached_mesh_level[thread] = mesh.level;
 		cached_vertex_base[thread] = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
-		// The ID names the lane, so readers find the meshlet through the work item the lane read above.
+		// The ID names the lane, so readers find the meshlet through the lane's work item.
 		cached_draw_key[thread] = visibility_draw_key(work, lane);
 		cached_primitive_offset[thread] = meshlet.primitive_offset;
 		cached_triangle_offset[thread] = meshlet.triangle_offset;

@@ -10,8 +10,8 @@ pub(super) struct MeshView {
 	pub(super) layer_base: u32,
 	pub(super) view_offset: u32,
 	pub(super) view_projection: [f32; 16],
-	/// How many levels coarser than the instance's own the task stage chose for the view. The fixture's geometry is
-	/// then that coarser level's, and the levels before it name no vertices of it.
+	/// How many levels coarser than the instance's own the task stage chose for the view, whose record the payload
+	/// names. The fixture's geometry is then that coarser level's, and the levels before it name no vertices of it.
 	pub(super) level_steps: u32,
 }
 
@@ -97,18 +97,6 @@ const FIXTURE_WORK_KEY: u32 = 5;
 /// The payload work word of the mesh-stage fixtures' workgroup: a chunk workgroup at `FIXTURE_WORK_KEY`.
 const FIXTURE_WORK: u32 = WORK_HEADER as u32 + FIXTURE_WORK_KEY;
 
-/// Returns the mesh-stage fixtures' work buffer: one item, at `FIXTURE_WORK`, naming the fixture instance's first
-/// chunk of meshlets.
-fn fixture_work(program: &ExecutableProgram) -> Buffer {
-	let mut work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
-	work.write(
-		FIXTURE_WORK as usize,
-		Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
-	)
-	.expect("mesh dispatch work");
-	work
-}
-
 /// The material word of the fixture instance in mesh-stage tests, which the masked stages pass on unchanged.
 pub(super) const FIXTURE_MATERIAL_WORD: u32 = 0x8000_0005;
 
@@ -147,8 +135,9 @@ pub(super) fn assert_triangle_mesh_program(
 		)
 		.expect("fixture mesh material");
 	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
-	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names. The levels
-	// before it name the same meshlet over vertices that aren't the triangle's, within a sphere without extent.
+	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names, and the payload
+	// names its record. The levels before it name the same meshlet over vertices that aren't the triangle's, within a
+	// sphere without extent, so a stage that drew the instance's own level would miss the triangle.
 	let drawn_level = ShaderMeshLevel {
 		bounding_sphere: [0.0, 0.0, 0.0, 2.0],
 		first_meshlet: FIXTURE_MESHLET_INDEX as u32,
@@ -238,13 +227,19 @@ pub(super) fn assert_triangle_mesh_program(
 			.write(member, Value::F32(0.0))
 			.expect("mesh float push constant");
 	}
-	let payload = [group_entry(0, view.view_offset, view.level_steps, true)];
-	let mut mesh_dispatch_work = fixture_work(&program);
+	let drawn_record = match view.level_steps {
+		0 => FIXTURE_LEVEL_INDEX,
+		steps => coarser_level_record(steps as usize - 1),
+	};
+	let payload = [PayloadEntry {
+		entry: group_entry(0, view.view_offset, true),
+		meshlet: FIXTURE_MESHLET_INDEX,
+		level: drawn_record,
+	}];
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
-	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_DATA, &mut meshes);
 	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
@@ -475,7 +470,6 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + meshlet, record);
 	}
-	let mut mesh_dispatch_work = fixture_work(&program);
 	let mut push_constant = program.push_constant_buffer();
 	for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 		push_constant.write(member, Value::U32(0)).expect("mesh push constant");
@@ -487,12 +481,15 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 			.expect("mesh float push constant");
 	}
 	// The lanes that kept the two meshlets, as one group.
-	let payload = [group_entry(0, 0, 0, false), group_entry(1, 0, 0, true)];
+	let payload = [0, 1].map(|lane| PayloadEntry {
+		entry: group_entry(lane, 0, lane == 1),
+		meshlet: FIXTURE_MESHLET_INDEX + lane as usize,
+		level: FIXTURE_LEVEL_INDEX,
+	});
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
-	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_DATA, &mut meshes);
 	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
@@ -615,8 +612,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			2.0,
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, record);
-		let mut mesh_dispatch_work = fixture_work(&program);
-		let mut push_constant = program.push_constant_buffer();
+			let mut push_constant = program.push_constant_buffer();
 		for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 			push_constant.write(member, Value::U32(0)).expect("mesh push constant");
 		}
@@ -632,11 +628,14 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			.write("viewport_height", Value::F32(viewport[1]))
 			.expect("viewport height");
 
-		let payload = [group_entry(0, 0, 0, true)];
+		let payload = [PayloadEntry {
+			entry: group_entry(0, 0, true),
+			meshlet: FIXTURE_MESHLET_INDEX,
+			level: FIXTURE_LEVEL_INDEX,
+		}];
 		let mut mesh_outputs = MeshOutputs::new();
 		let mut descriptors = program.bindings();
-		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
-		descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 		descriptors.bind_buffer(VIEWS, &mut views);
 		descriptors.bind_buffer(MESH_DATA, &mut meshes);
 		descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);

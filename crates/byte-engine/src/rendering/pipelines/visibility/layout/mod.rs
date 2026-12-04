@@ -372,7 +372,7 @@ pub(crate) struct ShaderMeshLevel {
 pub(crate) const NO_COARSER_LEVEL: u32 = u32::MAX;
 const _: () = assert!(
 	resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS == 8,
-	"Update `MAX_LEVEL_STEPS` and the three bits each view's level steps take in the task payload, in `scene_records.besl`, when the levels a primitive can hold change."
+	"Update `MAX_LEVEL_STEPS` and the three bits each view's level steps take in the task stage's packed word, in `scene_records.besl`, when the levels a primitive can hold change."
 );
 
 impl Default for ShaderMeshLevel {

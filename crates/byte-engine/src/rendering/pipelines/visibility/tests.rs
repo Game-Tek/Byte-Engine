@@ -59,6 +59,14 @@ const MESHLET_INSTANCE_BITS: u32 = 12;
 const VIEW_OFFSET_SHIFT: u32 = MESHLET_INSTANCE_BITS;
 /// The task payload word that holds the workgroup's work, after the 96 words of packed 12-bit entries and group starts.
 const PAYLOAD_WORK_WORD: usize = 96;
+/// The first task payload word of each lane's instance, by lane.
+const PAYLOAD_INSTANCES: usize = 97;
+/// The first task payload word of each entry's meshlet, by entry.
+const PAYLOAD_MESHLETS: usize = 129;
+/// The first task payload word of each entry's level record, by entry.
+const PAYLOAD_LEVELS: usize = 321;
+/// The words of a task payload.
+const PAYLOAD_WORDS: usize = 513;
 /// The flag of a payload's work word whose lanes each have a work item of their own.
 const PAYLOAD_WORK_SHARED: u32 = 1 << 31;
 /// The flag of the last 12-bit payload entry of a group.

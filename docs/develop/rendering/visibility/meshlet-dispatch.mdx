@@ -50,7 +50,9 @@ level and each view's culling.
    detail level each view draws the lane's instance at; see
    [Shadow views pick their own level](#shadow-views-pick-their-own-level).
    Each kept meshlet and view becomes a payload entry that names its lane, its
-   view, and its vertex and triangle counts.
+   view, and its vertex and triangle counts. Next to the entries, the payload
+   holds what the lane already read: each lane's instance, and each entry's
+   meshlet and the level record its view draws.
 4. After the lanes finish, lane 0 forms the groups: each takes the next entry
    while the group stays within one grid's vertices and triangles. It rewrites
    the counts as the group's running totals, marks each group's last entry,
@@ -58,8 +60,11 @@ level and each view's culling.
 5. A mesh shader draws one group with 128 threads. Each thread walks the
    group's entries to find the one that holds its vertex and the ones that
    hold its two triangles, the triangle of its index and the one 128 after
-   it, then reads each entry's instance and meshlet through the work items,
-   and the level the entry's view draws through the lane's level steps.
+   it. One thread for each entry loads the entry's `Mesh`, `MeshLevel`, and
+   `Meshlet` from the indices the payload holds, all three at once. Reading
+   them through the work items again cost four reads that each waited on the
+   one before, and a shadow view's level steps added one more for each step,
+   while all 128 threads waited at the barrier after them.
 
 `layouts/scene_records.besl` specifies the payload words and holds the
 functions that decode them, which the task shader and the five mesh shaders
@@ -140,11 +145,11 @@ own construction:
   bias, or to zero while a level is forced. The camera's passes push zero
   texels. A zero in either, a posed skinned instance, or a level without a
   link skips the walk.
-- **The payload carries the choice.** Each lane writes its level steps, three
-  bits for each view of the batch, in payload words 193 through 224. The mesh
-  shaders follow that many links from the instance's level. They don't repeat
-  the error test: a task stage and a mesh stage that rounded it differently
-  would disagree on which level a meshlet index belongs to.
+- **The payload carries the choice.** Each entry names the record of the
+  level its view draws, and the meshlet of that level. The mesh shaders draw
+  what the payload names and don't repeat the error test: a task stage and a
+  mesh stage that rounded it differently would disagree on which level a
+  meshlet index belongs to.
 - **Each level culls with its own sphere.** A level's sphere holds its own
   meshlets, so the task shader tests a view's instance and decodes its
   meshlets' spheres with the sphere of the level that view draws.
@@ -217,9 +222,9 @@ indexed vertices for a meshlet without the mark and for a posed instance.
   `scene_records.besl` must equal `maximum_vertices` and `maximum_primitives`
   in the mesh shaders' `.bead` files.
 - **Level steps follow links that exist.** The task shader counts a step
-  only after it read a link other than `NO_COARSER_LEVEL`, and the mesh
-  shaders follow exactly the steps it counted. A primitive holds at most
-  eight levels, so a view's steps fit three bits; `layout.rs` asserts it.
+  only after it read a link other than `NO_COARSER_LEVEL`, and hands the
+  mesh shaders the record it reached. A primitive holds at most eight levels,
+  so a view's steps fit three bits; `layout.rs` asserts it.
 - **The camera's views take no steps.** The visibility ID has no room for
   level steps, so every reader takes the meshlet from the level the instance
   record names, and the camera must draw that level.

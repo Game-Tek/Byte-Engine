@@ -172,8 +172,8 @@ material_evaluation_tile_window: fn (input: StageInput) -> void {
 
 /// Picks the pixel a thread of an uber evaluation shader shades: its own pixel of the 8 x 8 tile its workgroup
 /// covers. A pixel no surface covers returns; the shader that sets `clears_background`, one of the opaque phase's,
-/// first writes the zeros the per-material mode's pixel mapping writes, so the background and the next frame's rays
-/// never read light of an older frame there. The surface prefix follows.
+/// first writes what the per-material mode's pixel mapping writes there: zeros, so the background and the next frame's
+/// rays never read light of an older frame, and the background's motion. The surface prefix follows.
 pub(crate) const MATERIAL_EVALUATION_TILE_SOURCE: &str = r#"
 material_evaluation_tile: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.thread_id;
@@ -188,6 +188,17 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 			write(material_evaluation.lit_map, pixel_coordinates, zero);
 			write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
 			write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
+			// No evaluation writes the background's motion, so this shader writes it and clears its reactive mask.
+			if (material_evaluation.motion_parameters.writes_motion != 0) {
+				let motion: vec2f = background_motion(
+					material_evaluation.motion_parameters.background_to_previous_clip,
+					material_evaluation.motion_parameters.jitter,
+					pixel_coordinates,
+					vec2f(f32(image_extent.x), f32(image_extent.y))
+				);
+				write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
+				write(material_evaluation.reactive_map, pixel_coordinates, zero);
+			}
 		}
 		return;
 	}
@@ -348,6 +359,48 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let geometric_normal: vec3f = normalize(cross(world_edge1, world_edge2));
 	if (dot(geometric_normal, V) < 0.0) {
 		geometric_normal = geometric_normal * (0.0 - 1.0);
+	}
+}
+"#;
+
+/// Writes an opaque pixel's motion since the previous frame to `Velocity` and clears its reactive mask, in a frame where
+/// an enabled pass reads `Velocity`. It runs right after [`MATERIAL_EVALUATION_PREFIX_SOURCE`], which rebuilt the
+/// triangle, so its values are dead before the material code runs.
+///
+/// Both points come from the pixel's barycentrics: the current one on the prefix's jittered clip corners, the previous
+/// one on the previous frame's posed vertices, turned by the transform the previous frame stored, so rounding moves
+/// both alike and a still surface shows no motion. See the temporal antialiasing design note.
+pub(crate) const MATERIAL_EVALUATION_MOTION_SOURCE: &str = r#"
+material_evaluation_motion: fn () -> void {
+	if (material_evaluation.motion_parameters.writes_motion != 0) {
+		let model_point: vec3f = position0 + barycentric.x * (position1 - position0) + barycentric.y * (position2 - position0);
+		let previous_model_point: vec3f = model_point;
+		// Skinning and displacement keep each deformed vertex's previous position; deformed instances read the indexed
+		// streams, so the triangle's vertex indices are set.
+		if ((mesh.level & MESH_FLAG_DEFORMED) != 0) {
+			let previous0: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[0]];
+			let previous1: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[1]];
+			let previous2: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[2]];
+			previous_model_point = previous0 + barycentric.x * (previous1 - previous0) + barycentric.y * (previous2 - previous0);
+		}
+		// The jittered clip positions of the triangle's corners are linear in its points, so the same barycentrics place
+		// the point on them; the previous frame's stored transform turns it in one product.
+		let jittered_clip: vec4f = clip_vertex_position0 + barycentric.x * (clip_vertex_position1 - clip_vertex_position0)
+			+ barycentric.y * (clip_vertex_position2 - clip_vertex_position0);
+		let clip_before: mat4f = previous_clip_from_model(
+			material_evaluation.motion_parameters.previous_transforms_valid,
+			material_evaluation.previous_clip_transforms[instance_index],
+			material_evaluation.motion_parameters.previous_view_projection,
+			model
+		);
+		let motion: vec2f = surface_motion(
+			jittered_clip,
+			material_evaluation.motion_parameters.jitter,
+			clip_before * vec4f(previous_model_point.x, previous_model_point.y, previous_model_point.z, 1.0),
+			vec2f(f32(image_extent.x), f32(image_extent.y))
+		);
+		write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
+		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
 	}
 }
 "#;

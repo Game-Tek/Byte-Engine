@@ -80,14 +80,15 @@ const MATERIAL_EVALUATION_LAYERS: [(&str, &str); 4] = [
 	("directional_shadows", "DirectionalShadows"),
 ];
 
-/// The modules a material-evaluation shader brings in: the scene records, and the modules that declare
-/// [`MATERIAL_EVALUATION_LAYERS`].
-const MATERIAL_EVALUATION_MODULES: [&str; 5] = [
+/// The modules a material-evaluation shader brings in: the scene records, the motion functions every writer of
+/// `Velocity` shares, and the modules that declare [`MATERIAL_EVALUATION_LAYERS`].
+const MATERIAL_EVALUATION_MODULES: [&str; 6] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
 	"::byte_engine::rendering::visibility::layouts::visibility_buffer",
 	"::byte_engine::rendering::visibility::layouts::material_evaluation",
 	"::byte_engine::rendering::visibility::layouts::directional_shadows",
+	"::byte_engine::rendering::visibility::layouts::velocity",
 ];
 
 /// The layers every material closest-hit shader's `main` takes: the scene and ray-traced scene sets, which the surfel
@@ -141,12 +142,13 @@ const LIGHTING_LAYERS: [(&str, &str); 5] = [
 
 /// The modules the deferred lighting shader brings in: material evaluation's, and the module that declares the
 /// G-buffer layer.
-const LIGHTING_MODULES: [&str; 6] = [
+const LIGHTING_MODULES: [&str; 7] = [
 	MATERIAL_EVALUATION_MODULES[0],
 	MATERIAL_EVALUATION_MODULES[1],
 	MATERIAL_EVALUATION_MODULES[2],
 	MATERIAL_EVALUATION_MODULES[3],
 	MATERIAL_EVALUATION_MODULES[4],
+	MATERIAL_EVALUATION_MODULES[5],
 	"::byte_engine::rendering::visibility::layouts::gbuffer",
 ];
 
@@ -163,12 +165,13 @@ const FORWARD_LAYERS: [(&str, &str); 5] = [
 ];
 
 /// The modules a transparent shader brings in: the modules that declare [`FORWARD_LAYERS`].
-const FORWARD_MODULES: [&str; 6] = [
+const FORWARD_MODULES: [&str; 7] = [
 	MATERIAL_EVALUATION_MODULES[0],
 	MATERIAL_EVALUATION_MODULES[1],
 	"::byte_engine::rendering::visibility::layouts::occlusion",
 	MATERIAL_EVALUATION_MODULES[3],
 	MATERIAL_EVALUATION_MODULES[4],
+	MATERIAL_EVALUATION_MODULES[5],
 	"::byte_engine::rendering::visibility::layouts::transparent_reflections",
 ];
 

@@ -30,6 +30,10 @@ pub(crate) const LIGHTING_LOCAL_PIPELINE: &str = "byte_engine/rendering/visibili
 /// The raster pipeline the surface shaders draw with; the loader gives each one its surface shader as the fragment.
 pub(crate) const SURFACE_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-surface.pipeline";
 
+/// The raster pipeline that writes the background's motion, named as [`super::Pipelines::request`] takes it. Its
+/// depth test passes only where no surface was drawn, the pixels every other draw of the pass skips.
+const BACKGROUND_PIPELINES: [&str; 1] = ["deferred-background"];
+
 /// Creates a sink's G-buffer: one transient image per attachment, which the deferred render pass alone uses.
 pub(crate) fn create_gbuffer_targets(
 	render_pass_builder: &mut RenderPassBuilder<'_>,
@@ -50,6 +54,8 @@ pub(super) struct DeferredEvaluation {
 	lit: ghi::BaseImageHandle,
 	depth: ghi::BaseImageHandle,
 	gbuffer_descriptor_set: ghi::DescriptorSetHandle,
+	/// The pipeline that writes the background's motion; see [`BACKGROUND_PIPELINES`].
+	background: super::Pipelines<1>,
 }
 
 /// The `DeferredHandles` struct copies the GPU handles [`DeferredEvaluation`] needs during command recording.
@@ -66,6 +72,7 @@ impl DeferredEvaluation {
 	/// set, and keeps `lit` as the color attachment for deferred lighting.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
 		lit: ghi::ImageHandle,
 		depth: ghi::ImageHandle,
@@ -83,7 +90,16 @@ impl DeferredEvaluation {
 			lit: lit.into(),
 			depth: depth.into(),
 			gbuffer_descriptor_set,
+			background: super::Pipelines::request(pipeline_manager, BACKGROUND_PIPELINES),
 		}
+	}
+
+	/// Returns the compiled pipeline that writes the background's motion, or `None` while it is still compiling.
+	pub(super) fn background_pipeline(
+		&self,
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+	) -> Option<ghi::PipelineHandle> {
+		self.background.resolve(pipeline_manager).map(|[pipeline]| pipeline)
 	}
 
 	/// Returns a `Copy` snapshot of the handles needed while recording commands.
@@ -102,7 +118,8 @@ impl DeferredHandles {
 	/// Records the deferred render pass over `extent`: attaches the transient G-buffer, `Lit` as color attachment 6
 	/// (cleared to zero so sky pixels need no shader write), and the scene's reverse-Z depth buffer read-only so
 	/// hardware Early-Z (`depth_compare = NotEqual` against `z = 0.0`) rejects all sky pixels across every surface
-	/// draw and the lighting draw.
+	/// draw and the lighting draw. `background`, in a frame that writes motion, draws last and runs only at those sky
+	/// pixels.
 	pub(super) fn record(
 		&self,
 		c: &mut ghi::implementation::CommandBufferRecording,
@@ -110,6 +127,7 @@ impl DeferredHandles {
 		surfaces: impl IntoIterator<Item = ghi::PipelineHandle>,
 		lighting_pipeline: ghi::PipelineHandle,
 		local_lighting_pipeline: Option<ghi::PipelineHandle>,
+		background: Option<ghi::PipelineHandle>,
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
 		push_constant: super::super::layout::shader_data::MaterialEvaluationPushConstant,
 	) {
@@ -159,6 +177,12 @@ impl DeferredHandles {
 		if let Some(local_pipeline) = local_lighting_pipeline {
 			let bound = render_pass.bind_raster_pipeline(local_pipeline);
 			bound.bind_descriptor_sets(&lighting_sets);
+			bound.write_push_constant(0, push_constant);
+			bound.draw(3, 1, 0, 0);
+		}
+		if let Some(background) = background {
+			let bound = render_pass.bind_raster_pipeline(background);
+			bound.bind_descriptor_sets(&descriptor_sets);
 			bound.write_push_constant(0, push_constant);
 			bound.draw(3, 1, 0, 0);
 		}

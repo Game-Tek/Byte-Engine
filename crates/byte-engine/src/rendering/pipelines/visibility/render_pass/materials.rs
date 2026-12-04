@@ -252,8 +252,9 @@ impl MaterialEvaluationPass {
 	/// opaque instance is active, because it also writes the background's zeros, which pixel mapping writes in the list
 	/// modes. Every pixel is rebuilt and shaded from the sink's camera at `camera_view` in the scene's views.
 	///
-	/// In a deferred bake, `lighting_pipeline` is the compiled lighting pipeline and the evaluations are surface
-	/// shaders: the phase records the deferred render pass instead, see [`DeferredEvaluation::record`].
+	/// In a deferred bake, `lighting_pipeline` holds the compiled lighting pipelines and, in a frame that writes motion,
+	/// the background's, and the evaluations are surface shaders: the phase records the deferred render pass instead,
+	/// see [`DeferredEvaluation::record`].
 	pub(super) fn prepare<'a>(
 		&self,
 		camera_view: usize,
@@ -263,7 +264,7 @@ impl MaterialEvaluationPass {
 		extent: Extent,
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
-		lighting_pipeline: Option<(ghi::PipelineHandle, Option<ghi::PipelineHandle>)>,
+		lighting_pipeline: Option<(ghi::PipelineHandle, Option<ghi::PipelineHandle>, Option<ghi::PipelineHandle>)>,
 	) -> impl RenderPassFunction + use<'a> {
 		let deferred = self.deferred.as_ref().map(DeferredEvaluation::handles).zip(lighting_pipeline);
 		let descriptor_sets = [
@@ -288,13 +289,14 @@ impl MaterialEvaluationPass {
 						|| evaluation_is_active(active_evaluations, evaluation.index)
 				});
 			c.start_region(|label| label.write_str("Opaque Material Evaluation"));
-			if let Some((deferred, (lighting_pipeline, local_lighting_pipeline))) = deferred {
+			if let Some((deferred, (lighting_pipeline, local_lighting_pipeline, background))) = deferred {
 				deferred.record(
 					c,
 					extent,
 					active.map(|evaluation| evaluation.pipeline),
 					lighting_pipeline,
 					local_lighting_pipeline,
+					background,
 					descriptor_sets,
 					// The uber shaders read no evaluation index.
 					screen_space_lighting.push_constant(0, camera_view, shown),

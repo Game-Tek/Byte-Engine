@@ -110,6 +110,11 @@ pub(super) fn material_surface_statements(features: MaterialReconstructionFeatur
 		(MATERIAL_EVALUATION_PREFIX_SOURCE, MATERIAL_EVALUATION_UV_SOURCE)
 	};
 	let mut statements = parse_besl_statements(prefix);
+	// Opaque evaluation writes the pixel's motion while the triangle it rebuilt is still live; the forward shaders draw
+	// the blended layer, which `Velocity` doesn't hold.
+	if !forward {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_MOTION_SOURCE));
+	}
 	if features.needs_uv() {
 		statements.extend(parse_besl_statements(uv));
 	}

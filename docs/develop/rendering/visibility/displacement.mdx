@@ -109,7 +109,7 @@ without its record changing.
 - Keep `UNBOUNDED_DEFORMATION` for posed skinned instances only; a displaced
   one has a bound.
 - Write the previous positions in every frame that moves an instance, so the
-  velocity stage measures this frame's motion.
+  motion material evaluation writes is this frame's.
 - Record one displacement dispatch per frame. Give a new per-instance value a
   field of `DisplacementDispatch`, not a dispatch or a push constant of its own.
 - Keep the constants and records in `layouts/displacement.besl` equal to

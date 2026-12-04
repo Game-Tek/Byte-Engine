@@ -1306,15 +1306,15 @@ metric when it runs: `skinning`, `displacement`, `shadow-maps`, `shadow-depth-py
 `light-clusters`, `acceleration-structures`, `surfel-grid`, `surfel-trace`,
 `surfel-validate`, `surfel-integrate`, `probe-schedule`, `probe-trace`, `probe-update`,
 `visibility-early`, `max-depth-pyramid`, `visibility-late`,
-`material-prepasses`, `min-depth-pyramid`, `velocity`, `cascade-fit`, `virtual-shadow-maps`, `screen-space`,
-`fog-light`, `material-evaluation`, `subsurface`, `background`, `backdrop`, and `transparent`. Only the first sink
+`material-prepasses`, `min-depth-pyramid`, `cascade-fit`, `virtual-shadow-maps`, `screen-space`,
+`fog-light`, `material-evaluation`, `velocity`, `subsurface`, `background`, `backdrop`, and `transparent`. Only the first sink
 records the ray tracing, surfel, and probe stages: the surfel stages in a frame
 that surfel GI lights, the probe stages in a frame that probe GI lights, and
 `acceleration-structures` in either. `material-prepasses` runs only when `render.material-evaluation` is
 `pipelines` or `pipeline-tiles`, and lists only the opaque phase's pixels. `subsurface` runs only when `render.subsurface.enabled` was `true`
 at startup. `backdrop` runs only in a frame that draws transparent surfaces
 while a loaded blended material reads `scenecolor` or `sceneposition`.
-`velocity` runs only in a frame where an enabled pass of the sink reads `Velocity`, such as [temporal antialiasing](#temporal-antialiasing) or [motion blur](#motion-blur).
+`velocity` keeps each instance's transform to clip space for the next frame's `Velocity`, and runs only in a frame where an enabled pass of the sink reads `Velocity`, such as [temporal antialiasing](#temporal-antialiasing) or [motion blur](#motion-blur). `material-evaluation` writes `Velocity` and clears `Reactive` in that frame, and `material-prepasses` writes them where no surface shows.
 
 `shadow-depth-pyramid` and `cascade-fit` run only with cascades, and
 `virtual-shadow-maps` only with virtual shadow maps, in a frame with a shadowed

@@ -4,7 +4,7 @@ description: Learn how jitter, velocity, the reactive mask, and the temporal ant
 icon: Layers
 ---
 
-Read this page before you change the `taa` pass, `render_passes/taa.rs`, the `taa/` shaders, the velocity stage in
+Read this page before you change the `taa` pass, `render_passes/taa.rs`, the `taa/` shaders, the motion writers in
 `pipelines/visibility/render_pass/velocity.rs`, jitter in `sink.rs` and `renderer/core.rs`, or the engine's blue
 noise. What these produce is specified under [Jitter](/docs/reference/rendering#jitter),
 [Temporal antialiasing](/docs/reference/rendering#temporal-antialiasing),
@@ -70,25 +70,39 @@ which `engine` holds to 0.5 through 1 and a vendor upscaler to the device's rang
 
 ## Velocity
 
-The velocity stage runs after the depth pyramid, while the visibility buffer still holds the opaque layer; the
-transparent layer overwrites it later. For each pixel it rebuilds the surface point from depth under the jittered view,
-takes its barycentrics on the triangle the visibility buffer names, and places the same barycentrics on the triangle as
-this frame and the previous frame posed and placed it. Rigid and skinned motion share that path. Both points come from
-the same barycentrics, never the current one from depth, so rounding in them moves both alike: on a thin triangle, or a
-pixel whose depth misses its triangle, a still surface measured from depth showed motion of tens of pixels.
+Opaque material evaluation writes each surface pixel's motion, right after it rebuilds the pixel's triangle and
+barycentrics from the visibility buffer. The rebuild already turned the triangle's corners to jittered clip space, and
+clip space is linear in the triangle's points, so the barycentrics place the current point there; the motion takes the
+frame's jitter off after the divide. The same barycentrics place the previous point on the previous frame's posed
+vertices in model space, and one product with the transform the previous frame stored for the instance, its view
+without jitter times its model, turns it to the previous clip space. Rigid and skinned motion share that path. Both
+points come from the same barycentrics, never the current one from the pixel's center or from depth, so rounding in
+them moves both alike: on a thin triangle, or a pixel whose depth misses its triangle, a still surface measured from
+depth showed motion of tens of pixels.
+
+A separate velocity pass would walk every pixel's visibility ID to its work item, instance, and triangle again, which
+evaluation has just done. Writing the motion right after the rebuild also frees its registers before the material
+code runs.
+
+Pixels without a surface move by the camera's turn alone. Each evaluation mode writes them where it already visits the
+background: pixel mapping in `pipelines` and `pipeline-tiles`, the opaque uber shader that clears the background in
+`uber`, and in `deferred` a full-screen draw in the deferred render pass whose depth test passes only where `Depth`
+holds 0. So every pixel's motion is written once, by the shader that evaluates it or by its mode's background writer,
+and the same shader clears its `Reactive`. All of them read `writes_motion` in `MotionParameters`, which is 0 in a
+frame where no enabled pass reads `Velocity`.
 
 The previous frame's state stays on the GPU:
 
-- **Model matrices.** A second dispatch copies each instance's model matrix into a GPU-only buffer after the velocity
-  is written, by the instance's slot, which stays the same across frames. A zero matrix means the instance has no
-  previous frame. When the previous frame skipped the stage, the buffer holds an older frame's matrices, so
-  `previous_models_valid` is 0 and every instance counts as still for one frame. `SinkHistory::read_targets` tells
-  the stage whether the previous frame read `Velocity`. The instance table's previous-frame copy can't serve instead: the CPU writes it for the next frame
-  while the GPU may still read it.
+- **Instance transforms.** The transform store, a dispatch after opaque material evaluation, writes each instance's
+  model-to-clip transform, the view without jitter times its model, into a GPU-only buffer by the instance's slot,
+  which stays the same across frames. Storing the product instead of the model saves each pixel a matrix product. A
+  zero first column means the instance has no previous frame, and evaluation turns its current model by the previous
+  view instead. When the previous frame skipped the stage, the buffer holds an older frame's transforms, so
+  `previous_transforms_valid` is 0 and every instance counts as still for one frame. `SinkHistory::read_targets` tells
+  whether the previous frame read `Velocity`. The instance table's previous-frame copy can't serve instead: the CPU
+  writes it for the next frame while the GPU may still read it.
 - **Skinned positions.** Skinning copies each posed vertex's old position to `previous_vertex_positions` before writing
   the new one.
-
-The background moves by the camera's turn alone.
 
 `Velocity` holds motion alone, in two 16-bit channels. The depths the resolve compares come from `Depth`, which holds
 the opaque layer all frame because the transparent phase never writes it; see
@@ -177,17 +191,19 @@ offset per frame, which a low-discrepancy sequence covers most evenly.
 
 ## Rules a change must keep
 
-- **Reproject without jitter.** `Sink::view` never includes the jitter. Velocity uses the views without jitter on both
-  frames, so a still scene has zero velocity whatever the jitter.
+- **Reproject without jitter.** `Sink::view` never includes the jitter. Velocity takes the jitter off the current
+  position and stores the previous transforms without it, so a still scene has zero velocity whatever the jitter.
 - **Rebuild positions with jitter.** A pass that turns a pixel and its depth back into a position uses the jittered
   view, because the depth was rasterized through it. `screen_view_data` builds the screen-space passes' constants from
   `Sink::jittered_view` and keeps the projection's off-center terms. Built without jitter, each frame's positions were
   off by that frame's jitter, and the shadows the sun visibility pass looked up from them shook.
 - **Keep the velocity convention.** `Velocity` holds this frame's position less the previous frame's, in pixels, x
   right and y down, and nothing else.
-- **Read the visibility buffer before the transparent layer.** The velocity stage records before the transparent draw,
-  which clears the visibility IDs for the blended layer.
-- **Clear `Reactive` wherever velocity runs.** Only blended surfaces raise it.
+- **Write motion where the pixel is shaded.** Opaque evaluation writes a surface pixel's motion, and each evaluation
+  mode's background writer writes the rest, so no pixel is written twice and none is missed. A new evaluation mode
+  brings its own background writer.
+- **Clear `Reactive` wherever motion is written.** Only blended surfaces raise it.
+- **Keep the motion maths in `layouts/velocity.besl`.** Every writer calls its functions, so they agree.
 - **Reset on frames whose history isn't this sink's.** A resize or a bypass resets the history.
 - **Keep the noise still without jitter.** Passes without history read blue noise slice 0 unless the sink is jittered.
 - **Keep the masked cutoff fixed without jitter.** A frame without jitter writes `FIXED_CUTOFF`, and the threshold
@@ -207,8 +223,9 @@ offset per frame, which a low-discrepancy sequence covers most evenly.
 ## Tests
 
 - `renderer::core` tests the jitter sequence, and `view` tests the pixel offset.
-- `tests/velocity.rs` runs `velocity.besl` in the BESL VM: a still scene under jitter, a moving wall, a moving camera,
-  and an instance's first frame.
+- `tests/velocity.rs` runs the motion functions of `layouts/velocity.besl` in the BESL VM: a still scene under jitter,
+  a moving wall, a moving camera, an instance's first frame, and a turning camera's background.
+- `tests/material_mapping.rs` checks that pixel mapping writes the background's motion and clears its `Reactive`.
 - The skinning VM test checks that skinning keeps the replaced position.
 - `lookup_textures.rs` checks the blue noise's value counts, its spatial and temporal spectra, and, among the ignored
   tests, that the committed texture matches its generator. Regenerate it with
@@ -224,5 +241,6 @@ offset per frame, which a low-discrepancy sequence covers most evenly.
 
 ## Measure a change
 
-The visibility pipeline times the velocity stage as `stage.velocity`, and the pass reports `pass.taa`. Read them as
+Motion costs time inside `stage.material-evaluation` and `stage.material-prepasses`; `stage.velocity` times only the
+transform store. The pass reports `pass.taa`. Read them as
 [Measure performance](/docs/develop#measure-performance) describes, with `--render.ghi.features.counters=true`.

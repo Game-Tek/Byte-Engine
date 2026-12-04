@@ -1,8 +1,10 @@
 //! Velocity: where each pixel's surface point showed in the previous frame, which temporal passes reproject through.
 //!
-//! [`VelocityPass`] writes the `Velocity` target from the opaque layer, after the depth pyramid and before the
-//! transparent layer reuses the visibility buffer. It runs while an enabled pass of the sink reads `Velocity`, such as
-//! temporal antialiasing or motion blur; see the temporal antialiasing design note.
+//! Opaque material evaluation writes the `Velocity` target's surface pixels, and each evaluation mode's background
+//! writer the rest, all through the functions of `layouts/velocity.besl`. [`MotionState`] owns what they read across
+//! frames: this frame's [`MotionParameters`], and the previous frame's model-to-clip transforms, which its transform
+//! store keeps after evaluation. Motion is written while an enabled pass of the sink reads `Velocity`, such as temporal
+//! antialiasing or motion blur; see the temporal antialiasing design note.
 
 use ghi::context::ContextCreate as _;
 use ghi::submission::frame::Frame as _;
@@ -13,16 +15,16 @@ use super::{ComputeStage, Pipelines, SinkHistory};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::{PipelineManagerClient, Sink, TargetId, View};
 
-/// The velocity and model store pipelines, named as [`Pipelines::request`] takes them.
-const VELOCITY_PIPELINES: [&str; 2] = ["velocity", "velocity-models"];
+/// The transform store pipeline, named as [`Pipelines::request`] takes it.
+const MOTION_PIPELINES: [&str; 1] = ["velocity-models"];
 
-/// The name of the target the velocity stage writes, which temporal passes read.
+/// The name of the target material evaluation writes motion to, which temporal passes read.
 pub(crate) const VELOCITY_TARGET: &str = "Velocity";
 
-/// The name of the reactive mask, which the velocity stage clears and blended surfaces raise.
+/// The name of the reactive mask, which the writers of motion clear and blended surfaces raise.
 pub(crate) const REACTIVE_TARGET: &str = "Reactive";
 
-/// The `VelocityTargets` struct holds the images the velocity stage writes, which temporal passes read by name.
+/// The `VelocityTargets` struct holds the images the writers of motion write, which temporal passes read by name.
 #[derive(Clone, Copy)]
 pub(crate) struct VelocityTargets {
 	/// Each pixel's motion, named [`VELOCITY_TARGET`]. Temporal passes read depth from `Depth`, which the transparent
@@ -34,7 +36,7 @@ pub(crate) struct VelocityTargets {
 	pub(crate) id: TargetId,
 }
 
-/// Creates the velocity stage's targets for the sink that `render_pass_builder` sets up.
+/// Creates the motion targets for the sink that `render_pass_builder` sets up.
 pub(crate) fn create_velocity_targets(
 	render_pass_builder: &mut crate::rendering::render_pass::RenderPassBuilder<'_>,
 ) -> VelocityTargets {
@@ -52,143 +54,144 @@ pub(crate) fn create_velocity_targets(
 	}
 }
 
-/// The `VelocityShaderParameters` struct carries one frame's camera constants, as `VelocityParameters` in
-/// `layouts/velocity.besl` declares them.
+/// The `MotionParameters` struct carries one frame's camera constants for every writer of motion, as
+/// `MotionParameters` in `layouts/velocity.besl` declares them.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct VelocityShaderParameters {
-	pub(crate) clip_to_world: ghi::pod::Mat4f,
+pub(crate) struct MotionParameters {
 	pub(crate) current_view_projection: ghi::pod::Mat4f,
 	pub(crate) previous_view_projection: ghi::pod::Mat4f,
 	pub(crate) background_to_previous_clip: ghi::pod::Mat4f,
 	pub(crate) jitter: [f32; 2],
-	/// How many slots of the instance table hold records, whose models the model store copies.
+	/// How many slots of the instance table hold records, whose transforms the transform store keeps.
 	pub(crate) instance_slots: u32,
-	/// `1` when the previous frame's model store ran, so the previous models hold that frame's; `0` makes every
+	/// `1` when the previous frame's transform store ran, so the previous transforms hold that frame's; `0` makes every
 	/// instance stand where it stands now.
-	pub(crate) previous_models_valid: u32,
+	pub(crate) previous_transforms_valid: u32,
+	/// `1` while an enabled pass reads `Velocity`; every writer skips its writes otherwise.
+	pub(crate) writes_motion: u32,
+	_padding: [u32; 3],
 }
 
-/// The `VelocityPass` struct writes a sink's per-pixel motion while an enabled pass reads it, so temporal passes find
+/// The `MotionState` struct owns what the writers of a sink's motion read across frames, so temporal passes find
 /// where each pixel's surface was in the previous frame and motion blur smears it along its motion.
-pub(super) struct VelocityPass {
+///
+/// Material evaluation binds [`Self::parameters`] and [`Self::previous_clip_transforms`]. Each frame, call [`Self::prepare`]
+/// before recording, and record the transform store it returns after opaque material evaluation.
+pub(super) struct MotionState {
 	/// The scene set, then the velocity set.
 	descriptor_sets: [ghi::DescriptorSetHandle; 2],
-	parameters: ghi::BufferHandle<VelocityShaderParameters>,
+	parameters: ghi::BufferHandle<MotionParameters>,
+	previous_clip_transforms: ghi::BufferHandle<[ghi::pod::Mat4f]>,
 	/// The velocity target's identity, which the sink reports readers of.
 	target: TargetId,
-	pipelines: Pipelines<2>,
+	pipelines: Pipelines<1>,
 }
 
-impl VelocityPass {
-	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+impl MotionState {
+	/// Returns the transform store's compiled pipeline, or `None` while it is still compiling, which holds the frame back.
 	pub(super) fn pipelines(
 		&self,
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
-	) -> Option<[ghi::PipelineHandle; 2]> {
+	) -> Option<[ghi::PipelineHandle; 1]> {
 		self.pipelines.resolve(pipeline_manager)
 	}
 
-	/// Binds the opaque layer's `depth` and visibility buffer, the skinned vertices' `previous_vertex_positions`, and
-	/// the `targets` the pass writes. `instance_capacity` sizes the previous model matrices it keeps.
+	/// Creates the parameters and the previous model-to-clip transforms, which `instance_capacity` sizes, and the set the
+	/// transform store reads and writes them through, after `scene_descriptor_set`.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		scene_descriptor_set: ghi::DescriptorSetHandle,
-		depth: ghi::BaseImageHandle,
-		visibility: ghi::BaseImageHandle,
-		previous_vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
-		targets: VelocityTargets,
+		target: TargetId,
 		instance_capacity: u32,
 	) -> Self {
-		let parameters = context.build_buffer(super::frame_buffer("Velocity Parameters"));
-		// Only the GPU writes the previous models, so one copy serves every frame: each frame's velocity reads what the
-		// previous frame's model store left before its own store replaces it.
-		let previous_models = context.build_buffer::<[ghi::pod::Mat4x3f]>(
+		let parameters = context.build_buffer(super::frame_buffer("Motion Parameters"));
+		// Only the GPU writes the previous transforms, so one copy serves every frame: each frame's evaluation reads what
+		// the previous frame's transform store left before its own store replaces it.
+		let previous_clip_transforms = context.build_buffer::<[ghi::pod::Mat4f]>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
-				.name("Velocity Previous Models")
+				.name("Motion Previous Clip Transforms")
 				.length(instance_capacity as usize),
 		);
 		let descriptor_set = set_layouts::create_set(context, set_layouts::VELOCITY, "Velocity Descriptor Set", |set| {
 			[
-				set.buffer("parameters", parameters),
-				set.texture("depth", depth),
-				set.image("visibility", visibility),
-				set.buffer("previous_models", previous_models),
-				set.buffer("previous_vertex_positions", previous_vertex_positions),
-				set.image("velocity_output", targets.velocity),
-				set.image("reactive_output", targets.reactive),
+				set.buffer("motion_parameters", parameters),
+				set.buffer("previous_clip_transforms", previous_clip_transforms),
 			]
 		});
 		Self {
 			descriptor_sets: [scene_descriptor_set, descriptor_set],
 			parameters,
-			target: targets.id,
-			pipelines: Pipelines::request(pipeline_manager, VELOCITY_PIPELINES),
+			previous_clip_transforms,
+			target,
+			pipelines: Pipelines::request(pipeline_manager, MOTION_PIPELINES),
 		}
 	}
 
-	/// Reports whether an enabled pass of `sink` reads the velocity this frame, so the stage runs.
+	/// The frame's camera constants, which every writer of motion binds.
+	pub(super) fn parameters(&self) -> ghi::BufferHandle<MotionParameters> {
+		self.parameters
+	}
+
+	/// The previous frame's model-to-clip transforms, by instance slot, which material evaluation binds.
+	pub(super) fn previous_clip_transforms(&self) -> ghi::BufferHandle<[ghi::pod::Mat4f]> {
+		self.previous_clip_transforms
+	}
+
+	/// Reports whether an enabled pass of `sink` reads the velocity this frame, so motion is written.
 	pub(super) fn is_read(&self, sink: &Sink) -> bool {
 		sink.reads(self.target)
 	}
 
-	/// Uploads this frame's camera constants and returns the velocity dispatch and the model store after it, or `None`
-	/// while no enabled pass reads the velocity. `history` holds the previous frame's view, or is `None` when there's
-	/// none, which gives the camera no motion. The model store copies the models of the first `instance_slots` records.
-	/// When the previous frame didn't run the stage, its model store kept models from an older frame, so every instance
-	/// counts as still.
+	/// Uploads this frame's camera constants and returns the transform store, `transforms`, which is `None` while no
+	/// enabled pass reads the velocity, which the constants tell the writers too. `history` holds the previous frame's view, or is `None` when
+	/// there's none, which gives the camera no motion. The transform store keeps the transforms of the first
+	/// `instance_slots` records. When the previous frame wrote no motion, its store kept an older frame's, so every
+	/// instance counts as still.
 	pub(super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
 		history: Option<SinkHistory>,
 		instance_slots: u32,
-		[velocity, models]: [ghi::PipelineHandle; 2],
-	) -> Option<[ComputeStage<2>; 2]> {
-		if !self.is_read(sink) {
-			return None;
-		}
+		transforms: Option<[ghi::PipelineHandle; 1]>,
+	) -> Option<ComputeStage<2>> {
 		let previous = history.map_or(sink.view(), |history| history.view);
-		let previous_models_valid = history.is_some_and(|history| history.read_targets.contains(self.target));
-		*frame.map(self.parameters) = velocity_shader_parameters(sink, previous, instance_slots, previous_models_valid);
-		Some([
-			ComputeStage {
-				label: "Velocity",
-				pipeline: velocity,
-				descriptor_sets: self.descriptor_sets,
-				extent: sink.extent(),
-				workgroup: Extent::new(8, 8, 1),
-			},
-			ComputeStage {
-				label: "Velocity Models",
-				pipeline: models,
-				descriptor_sets: self.descriptor_sets,
-				// A scene without records still dispatches one thread, which copies nothing.
-				extent: Extent::new(instance_slots.max(1), 1, 1),
-				workgroup: Extent::new(64, 1, 1),
-			},
-		])
+		let previous_transforms_valid = history.is_some_and(|history| history.read_targets.contains(self.target));
+		*frame.map(self.parameters) =
+			motion_parameters(sink, previous, instance_slots, previous_transforms_valid, transforms.is_some());
+		let [transforms] = transforms?;
+		Some(ComputeStage {
+			label: "Velocity Transforms",
+			pipeline: transforms,
+			descriptor_sets: self.descriptor_sets,
+			// A scene without records still dispatches one thread, which stores nothing.
+			extent: Extent::new(instance_slots.max(1), 1, 1),
+			workgroup: Extent::new(64, 1, 1),
+		})
 	}
 }
 
-/// Builds the velocity stage's constants for `sink`, whose previous frame rendered from `previous`, without jitter.
-/// `previous_models_valid` says whether the previous frame stored its models.
-pub(crate) fn velocity_shader_parameters(
+/// Builds the motion writers' constants for `sink`, whose previous frame rendered from `previous`, without jitter.
+/// `previous_transforms_valid` says whether the previous frame stored its transforms, and `writes_motion` whether the writers
+/// write this frame.
+pub(crate) fn motion_parameters(
 	sink: &Sink,
 	previous: View,
 	instance_slots: u32,
-	previous_models_valid: bool,
-) -> VelocityShaderParameters {
-	let jittered = sink.jittered_view();
-	VelocityShaderParameters {
-		clip_to_world: inverse(jittered.view_projection()).into(),
+	previous_transforms_valid: bool,
+	writes_motion: bool,
+) -> MotionParameters {
+	MotionParameters {
 		current_view_projection: sink.view().view_projection().into(),
 		previous_view_projection: previous.view_projection().into(),
-		background_to_previous_clip: background_to_previous_clip(jittered, previous).into(),
+		background_to_previous_clip: background_to_previous_clip(sink.jittered_view(), previous).into(),
 		jitter: sink.jitter(),
 		instance_slots,
-		previous_models_valid: previous_models_valid as u32,
+		previous_transforms_valid: previous_transforms_valid as u32,
+		writes_motion: writes_motion as u32,
+		_padding: [0; 3],
 	}
 }
 

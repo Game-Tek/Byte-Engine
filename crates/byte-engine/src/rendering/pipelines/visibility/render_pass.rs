@@ -258,9 +258,9 @@ use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
-use self::velocity::VelocityPass;
+use self::velocity::MotionState;
 #[cfg(test)]
-pub(crate) use self::velocity::{VelocityShaderParameters, velocity_shader_parameters};
+pub(crate) use self::velocity::{MotionParameters, motion_parameters};
 pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
 use self::transparent::{TransparentPass, TransparentReflectionTargets, TransparentTargets};
 use self::visibility::VisibilityPass;
@@ -391,7 +391,7 @@ stage_counters! {
 	material_evaluation: "material-evaluation",
 	/// The spread of subsurface pixels' diffuse light.
 	subsurface: "subsurface",
-	/// Each pixel's motion since the previous frame, and the store of the model matrices it moved from.
+	/// Each pixel's motion since the previous frame, and the store of the model-to-clip transforms it moved from.
 	velocity: "velocity",
 	background: "background",
 	/// The copy of the opaque scene that blended materials read behind their surfaces.
@@ -670,7 +670,7 @@ pub(crate) struct VisibilityRenderPass {
 	probe_resolve: Option<ProbeResolvePass>,
 	/// Absent when the project left subsurface scattering out of its shaders.
 	subsurface: Option<SubsurfacePass>,
-	velocity: VelocityPass,
+	velocity: MotionState,
 	reflections: ScreenSpaceReflections,
 	backdrop: BackdropPass,
 	/// Reads the visibility buffer at the pixels of the sink's screen scene queries.
@@ -694,8 +694,8 @@ impl VisibilityRenderPass {
 	/// pipelines. Surfel GI lights the sink when `targets` holds surfel images, and `probe_gi` tells whether the frame
 	/// has a [`ProbeVolume`] that probe GI can light this sink from. `blue_noise` is the texture the screen-space
 	/// passes draw their per-pixel random numbers from, and `cortao_tables` the lookup tables CORTAO reads, present
-	/// when the project built CORTAO in. The velocity stage reads skinned vertices'
-	/// `previous_vertex_positions` and keeps `instance_capacity` previous model matrices.
+	/// when the project built CORTAO in. Material evaluation reads deformed vertices'
+	/// `previous_vertex_positions` for motion, and keeps `instance_capacity` previous model-to-clip transforms.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: PipelineManagerClient,
@@ -715,6 +715,14 @@ impl VisibilityRenderPass {
 		previous_vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
 		instance_capacity: u32,
 	) -> Self {
+		// Material evaluation binds the motion state's buffers, so it exists before the evaluation set is written.
+		let velocity = MotionState::new(
+			context,
+			&pipeline_manager,
+			base_descriptor_set,
+			targets.velocity.id,
+			instance_capacity,
+		);
 		let visibility_buffer_layout = set_layouts::layout(set_layouts::VISIBILITY_BUFFER);
 		let visibility_buffer_descriptor_set = visibility_buffer_layout.create_set(context, "Visibility Buffer Descriptor Set");
 		let material_evaluation_layout = set_layouts::layout(set_layouts::MATERIAL_EVALUATION);
@@ -811,6 +819,10 @@ impl VisibilityRenderPass {
 			evaluation.sampled("sun_visibility", targets.sun_visibility.visibility, depth_sampler),
 			visibility.image("visibility", targets.visibility),
 			evaluation.image("reactive_map", targets.velocity.reactive),
+			evaluation.image("velocity_map", targets.velocity.velocity),
+			evaluation.buffer("motion_parameters", velocity.parameters()),
+			evaluation.buffer("previous_clip_transforms", velocity.previous_clip_transforms()),
+			evaluation.buffer("previous_vertex_positions", previous_vertex_positions),
 			// Blended materials read the opaque depth behind them in place; the layer fixes its point sampler.
 			evaluation.texture("backdrop_depth", depth),
 		]);
@@ -887,7 +899,7 @@ impl VisibilityRenderPass {
 				descriptor_set: material_evaluation_descriptor_set,
 				directional_shadows_descriptor_set: sun_visibility.directional_shadows_descriptor_set,
 				deferred: targets.gbuffer.map(|gbuffer| {
-					deferred::DeferredEvaluation::new(context, gbuffer, targets.lit, targets.depth)
+					deferred::DeferredEvaluation::new(context, &pipeline_manager, gbuffer, targets.lit, targets.depth)
 				}),
 			},
 			material_prepasses,
@@ -919,16 +931,7 @@ impl VisibilityRenderPass {
 			subsurface: targets
 				.subsurface
 				.map(|subsurface| SubsurfacePass::new(context, &pipeline_manager, depth, targets.lit, subsurface, blue_noise)),
-			velocity: VelocityPass::new(
-				context,
-				&pipeline_manager,
-				base_descriptor_set,
-				depth,
-				targets.visibility,
-				previous_vertex_positions,
-				targets.velocity,
-				instance_capacity,
-			),
+			velocity,
 			reflections,
 			backdrop,
 			screen_query,
@@ -1063,16 +1066,22 @@ impl VisibilityRenderPass {
 			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
-		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipelines.
+		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipelines, nor write the
+		// background's motion without its pipeline in a frame that reads it.
 		let lighting_pipeline = match &self.material_evaluation.deferred {
-			Some(_) => {
+			Some(deferred) => {
 				let primary = render_info.lighting_pipeline?;
 				let local = if render_info.has_local_lights {
 					Some(render_info.local_lighting_pipeline?)
 				} else {
 					None
 				};
-				Some((primary, local))
+				let background = if self.velocity.is_read(sink) {
+					Some(deferred.background_pipeline(pipeline_manager)?)
+				} else {
+					None
+				};
+				Some((primary, local, background))
 			}
 			None => None,
 		};
@@ -1107,7 +1116,7 @@ impl VisibilityRenderPass {
 		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(pipeline_manager, ambient_occlusion)?;
 		let subsurface_pipelines =
 			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
-		// Velocity runs only while an enabled pass reads it, so only then does its pipeline hold the frame back.
+		// Motion is written only while an enabled pass reads it, so only then does the transform store hold the frame back.
 		let velocity_pipelines =
 			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.is_read(sink)), |velocity| {
 				velocity.pipelines(pipeline_manager)
@@ -1141,8 +1150,10 @@ impl VisibilityRenderPass {
 			.filter(|_| subsurface_active)
 			.zip(subsurface_pipelines)
 			.map(|(subsurface, pipelines)| subsurface.prepare(frame, sink, pipelines));
-		let velocity = velocity_pipelines
-			.and_then(|pipelines| self.velocity.prepare(frame, sink, history, render_info.instance_slots, pipelines));
+		// The constants are written every frame, since they tell the writers of motion whether to write.
+		let velocity = self
+			.velocity
+			.prepare(frame, sink, history, render_info.instance_slots, velocity_pipelines);
 		// SSGI history exists only if SSGI also lit last frame: another source leaves no diffuse radiance for its rays.
 		let ssgi_history = history.filter(|history| history.indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace));
 		let ssgi = ssgi
@@ -1365,10 +1376,6 @@ impl VisibilityRenderPass {
 			}
 			// The min depth pyramid also finds the directional shadow receiver bounds the cascade fit shrinks to.
 			c.counter(counters.min_depth_pyramid, &min_depth_pyramid);
-			// Velocity reads the opaque layer's visibility buffer, which the transparent phase may later overwrite.
-			if let Some(stages) = &velocity {
-				c.counter(counters.velocity, |c| record_compute_stages(c, None, stages));
-			}
 			// The virtual shadow map's pages follow this sink's receivers, so they are marked and drawn once its depth
 			// exists, before the sun visibility resolve samples them. The recording times itself.
 			if let Some(virtual_shadows) = &virtual_shadows {
@@ -1450,6 +1457,10 @@ impl VisibilityRenderPass {
 				c.counter(counters.fog_light, |c| record_compute_stages(c, None, stages));
 			}
 			c.counter(counters.material_evaluation, &opaque_materials);
+			// Opaque evaluation read the previous frame's transforms for this frame's motion, so the store replaces them now.
+			if let Some(stage) = &velocity {
+				c.counter(counters.velocity, |c| record_compute_stages(c, None, std::slice::from_ref(stage)));
+			}
 			// Subsurface pixels add their spread diffuse light before the background and the backdrop copy, so blended
 			// surfaces see it behind them.
 			if let Some(stage) = &subsurface {

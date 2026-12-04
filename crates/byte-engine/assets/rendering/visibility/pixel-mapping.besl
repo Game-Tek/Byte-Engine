@@ -9,6 +9,7 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
 use ::byte_engine::rendering::visibility::layouts::pixel_materials::*;
 use ::byte_engine::rendering::visibility::layouts::material_evaluation::*;
+use ::byte_engine::rendering::visibility::layouts::velocity::*;
 
 // Where each histogram entry's run of pixels starts in its slot's list.
 tile_mapping_bases: workgroup<u32, 256>;
@@ -116,12 +117,23 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 
 	// A pixel no opaque surface covered belongs to no evaluation, so nothing later writes its color or diffuse radiance
 	// history. Zeroing them here, where the opaque phase visits every pixel, keeps the background and the next frame's
-	// rays from reading light of an older frame.
+	// rays from reading light of an older frame. No evaluation writes its motion either, so this pass writes the
+	// background's and clears its reactive mask.
 	let extent: vec2u = image_size(material_dispatch.visibility);
 	if (evaluation_index == NO_EVALUATION && coord.x < extent.x && coord.y < extent.y) {
 		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 		write(material_evaluation.lit_map, coord, zero);
 		write(material_evaluation.diffuse_radiance_map, coord, zero);
 		write(material_evaluation.subsurface_albedo, coord, zero);
+		if (material_evaluation.motion_parameters.writes_motion != 0) {
+			let motion: vec2f = background_motion(
+				material_evaluation.motion_parameters.background_to_previous_clip,
+				material_evaluation.motion_parameters.jitter,
+				coord,
+				vec2f(f32(extent.x), f32(extent.y))
+			);
+			write(material_evaluation.velocity_map, coord, vec4f(motion.x, motion.y, 0.0, 0.0));
+			write(material_evaluation.reactive_map, coord, zero);
+		}
 	}
 }

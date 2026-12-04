@@ -44,8 +44,8 @@ stays the raw motion of a frame, which temporal antialiasing needs.
 
 The pass reads `Velocity` through `RenderPassBuilder::read_from`, which records the read. The renderer gathers, for
 each sink and frame, the targets that the sink's enabled passes read, and hands them to the scene pipelines through
-`Sink::with_read_targets`. The visibility pipeline's velocity stage runs only when `Sink::reads` reports its target.
-Bypassing motion blur and temporal antialiasing therefore removes the velocity stage's cost too.
+`Sink::with_read_targets`. The visibility pipeline writes motion and keeps the previous frame's instance transforms
+only when `Sink::reads` reports its target. Bypassing motion blur and temporal antialiasing therefore removes that cost too.
 
 ## Rules a change must keep
 
@@ -54,9 +54,9 @@ Bypassing motion blur and temporal antialiasing therefore removes the velocity s
   together.
 - **Blur is half the shutter's motion.** The gather spreads taps from −N to +N, so the blur vector is half the
   motion the shutter covers; scaling by the whole motion doubles the smear.
-- **Keep `Velocity` raw.** Scale by the shutter in the motion blur shaders, never in the velocity stage.
+- **Keep `Velocity` raw.** Scale by the shutter in the motion blur shaders, never where motion is written.
 - **Keep the subgroup shuffles in `main`.** The BESL VM runs shuffles only where every lane reaches them together.
-- **Read velocity only through the builder.** A pass that binds `Velocity` without `read_from` leaves the stage off.
+- **Read velocity only through the builder.** A pass that binds `Velocity` without `read_from` finds it unwritten.
 - **Read render-extent targets through the render pixel.** The pass runs after the upscaling pass, at the output
   extent, while `Velocity` and `Depth` keep the render extent. Every read of them goes through `render_pixel`, and
   every motion through `output_motion`, which turns render pixels into output pixels. Until 2026-12, the pass read
@@ -70,4 +70,4 @@ shutter pass through, a pan mixes two halves across their edge, a moving object 
 still object stays sharp over a moving background, the tile max keeps the longest blur held to the radius, and a
 half-scale `Velocity` blurs the output tile over it by its motion in output pixels. On
 macOS each shader also lowers through the platform compiler. `pipelines/visibility/tests/velocity.rs` checks that a
-frame after a skipped velocity stage counts meshes as still.
+frame after one that wrote no motion counts meshes as still.

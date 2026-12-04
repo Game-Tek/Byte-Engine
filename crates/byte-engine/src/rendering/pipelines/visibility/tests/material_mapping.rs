@@ -97,15 +97,17 @@ pub(super) fn count_pixels(
 	material_counts
 }
 
-/// The light an older frame left in the lit target, the diffuse radiance history, and the subsurface albedo before
-/// pixel mapping runs.
+/// The light an older frame left in the lit target, the diffuse radiance history, the subsurface albedo, `Velocity`,
+/// and `Reactive` before pixel mapping runs.
 pub(super) const STALE_LIGHT: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 
 /// The `MappingRun` struct holds what a pixel-mapping test writes: the lists, and the lit target, the diffuse radiance
-/// history, and the subsurface albedo, which start full of [`STALE_LIGHT`] at the instance image's size.
+/// history, the subsurface albedo, `Velocity`, and `Reactive`, which start full of [`STALE_LIGHT`] at the instance
+/// image's size. The camera stands still without jitter, so the background's motion is zero.
 pub(super) struct MappingRun {
 	pixel_mapping: besl::vm::Buffer,
-	images: [Texture; 3],
+	motion_parameters: besl::vm::Buffer,
+	images: [Texture; 5],
 }
 
 impl MappingRun {
@@ -119,6 +121,7 @@ impl MappingRun {
 		});
 		Self {
 			pixel_mapping: program.buffer(PIXEL_MAPPING),
+			motion_parameters: still_motion_parameters(program, width),
 			images,
 		}
 	}
@@ -132,7 +135,7 @@ impl MappingRun {
 		visibility_ids: &mut Texture,
 		group: u32,
 	) {
-		let [lit, diffuse_radiance, subsurface_albedo] = &mut self.images;
+		let [lit, diffuse_radiance, subsurface_albedo, velocity, reactive] = &mut self.images;
 		let mut descriptors = program.bindings();
 		descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
 		descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
@@ -143,8 +146,23 @@ impl MappingRun {
 		descriptors.bind_image(LIT, lit);
 		descriptors.bind_image(DIFFUSE_RADIANCE_HISTORY, diffuse_radiance);
 		descriptors.bind_image(SUBSURFACE_ALBEDO, subsurface_albedo);
+		descriptors.bind_image("velocity_map", velocity);
+		descriptors.bind_image("reactive_map", reactive);
+		descriptors.bind_buffer("motion_parameters", &mut self.motion_parameters);
 		run_workgroup_containing::<QUAD_SIZE>(program, descriptors, QUAD_WIDTH, [group * QUAD_WIDTH, 0]);
 	}
+}
+
+/// Returns the motion parameters of a camera that stands still without jitter over a square image of `width` pixels,
+/// in which a writer of motion writes zero motion.
+fn still_motion_parameters(program: &ExecutableProgram, width: u32) -> besl::vm::Buffer {
+	use math::{Degrees, Point, UnitVector};
+
+	let camera =
+		crate::rendering::View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::origin(), UnitVector::z_axis());
+	let sink = crate::rendering::Sink::new(camera, utils::Extent::rectangle(width, width), 0);
+	let parameters = super::super::render_pass::motion_parameters(&sink, camera, 1, true, true);
+	super::velocity::motion_parameter_buffer(program, parameters)
 }
 
 /// Runs the first workgroup of `program`, the pixel mapping, over the square instance-index image of `width` texels.
@@ -154,7 +172,7 @@ pub(super) fn run_pixel_mapping(
 	material_offset_scratch: &mut besl::vm::Buffer,
 	visibility_ids: &mut Texture,
 	width: u32,
-) -> (besl::vm::Buffer, [Texture; 3]) {
+) -> (besl::vm::Buffer, [Texture; 5]) {
 	let mut run = MappingRun::new(program, width);
 	run.run(program, tables, material_offset_scratch, visibility_ids, 0);
 	(run.pixel_mapping, run.images)
@@ -422,8 +440,9 @@ pub(super) fn pixel_mapping_maps_a_coherent_tile_once() {
 	);
 }
 
-/// Verifies pixel mapping zeroes the lit target and both histories only where no surface was drawn, whichever kind of
-/// list is written.
+/// Verifies pixel mapping zeroes the lit target and both histories, and writes the background's motion and clears its
+/// reactive mask, only where no surface was drawn, whichever kind of list is written. The camera stands still, so the
+/// background's motion is zero.
 #[test]
 pub(super) fn pixel_mapping_zeroes_uncovered_pixels_only() {
 	// Texel 0 is covered by instance 0; the other three hold the renderer's empty-pixel sentinel.

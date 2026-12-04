@@ -57,11 +57,17 @@ Bypassing motion blur and temporal antialiasing therefore removes the velocity s
 - **Keep `Velocity` raw.** Scale by the shutter in the motion blur shaders, never in the velocity stage.
 - **Keep the subgroup shuffles in `main`.** The BESL VM runs shuffles only where every lane reaches them together.
 - **Read velocity only through the builder.** A pass that binds `Velocity` without `read_from` leaves the stage off.
+- **Read render-extent targets through the render pixel.** The pass runs after the upscaling pass, at the output
+  extent, while `Velocity` and `Depth` keep the render extent. Every read of them goes through `render_pixel`, and
+  every motion through `output_motion`, which turns render pixels into output pixels. Until 2026-12, the pass read
+  them at output coordinates: at render scale 0.67 each pixel took the motion and depth of a pixel up and to the
+  left of its own, a third too short, and the right and bottom third of the tiles found no blur at all.
 
 ## Tests
 
 `render_passes/motion_blur.rs` runs the three shaders in the BESL VM on a two-tile image: a still image and a closed
 shutter pass through, a pan mixes two halves across their edge, a moving object blurs over a still background, a
-still object stays sharp over a moving background, and the tile max keeps the longest blur held to the radius. On
+still object stays sharp over a moving background, the tile max keeps the longest blur held to the radius, and a
+half-scale `Velocity` blurs the output tile over it by its motion in output pixels. On
 macOS each shader also lowers through the platform compiler. `pipelines/visibility/tests/velocity.rs` checks that a
 frame after a skipped velocity stage counts meshes as still.

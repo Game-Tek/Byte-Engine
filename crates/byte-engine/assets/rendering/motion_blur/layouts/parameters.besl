@@ -9,6 +9,10 @@ MotionBlurParameters: struct {
 	max_radius: f32,
 	// How many tiles make one row and one column of the tile buffers.
 	tiles: vec2u,
+	// The output extent, which `main` and the tiles cover. The pass runs after the upscaling pass.
+	extent: vec2u,
+	// The render extent over the output extent, on each axis: `Velocity` and `Depth` have the render extent.
+	render_scale: vec2f,
 	// Turns the reversed device depth `d` of `Depth` into linear view depth, as x / (d + y).
 	depth_unproject: vec2f,
 	// The noise offset of this frame.
@@ -31,11 +35,23 @@ TileVelocities: struct {
 // The side of the square tiles, in pixels, which bounds the longest blur.
 MOTION_BLUR_TILE_WIDTH: const u32 = 32;
 
-// Returns the blur of a pixel whose `Velocity` texel is `texel`: half its motion over the shutter, from the pixel to
-// either end of the blur, no longer than the longest blur.
+// Returns the pixel of `Velocity` and `Depth` under the center of output pixel `pixel`. `render_scale` is the
+// parameters' member of that name.
+render_pixel: fn (pixel: vec2u, render_scale: vec2f) -> vec2u {
+	let position: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5) * render_scale;
+	return vec2u(u32(position.x), u32(position.y));
+}
+
+// Returns the motion of a `Velocity` texel, which is in render pixels, in output pixels.
+output_motion: fn (texel: vec4f, render_scale: vec2f) -> vec2f {
+	return vec2f(texel.x / render_scale.x, texel.y / render_scale.y);
+}
+
+// Returns the blur of a pixel whose motion in output pixels is `motion`: half its motion over the shutter, from the
+// pixel to either end of the blur, no longer than the longest blur.
 // `shutter_fraction` and `max_radius` are the parameters' members of those names.
-blur_vector: fn (texel: vec4f, shutter_fraction: f32, max_radius: f32) -> vec2f {
-	let blur: vec2f = vec2f(texel.x, texel.y) * (0.5 * shutter_fraction);
+blur_vector: fn (motion: vec2f, shutter_fraction: f32, max_radius: f32) -> vec2f {
+	let blur: vec2f = motion * (0.5 * shutter_fraction);
 	let squared_length: f32 = dot(blur, blur);
 	if (squared_length > max_radius * max_radius) {
 		return blur * (max_radius * inversesqrt(squared_length));

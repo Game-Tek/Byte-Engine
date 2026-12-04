@@ -145,6 +145,11 @@ struct MotionBlurShaderData {
 	max_radius: f32,
 	/// How many tiles make one row and one column of the tile buffers.
 	tiles: [u32; 2],
+	/// The output extent, which `main` and the tiles cover.
+	extent: [u32; 2],
+	/// The render extent over the output extent on each axis, which `Velocity` and `Depth` have; see
+	/// [`Sink::render_extent`].
+	render_scale: [f32; 2],
 	/// Turns `Depth`'s reversed device depth into linear view depth; see [`crate::rendering::View::depth_unprojection`].
 	depth_unproject: [f32; 2],
 	/// Shifts the gather's interleaved gradient noise each frame.
@@ -314,6 +319,7 @@ impl RenderPass<MotionBlur> for MotionBlurPass {
 			&settings,
 			fraction,
 			tiles,
+			(extent, sink.render_extent()),
 			sink.view().depth_unprojection(),
 			self.frame,
 			shown,
@@ -353,12 +359,14 @@ fn shutter_fraction(shutter: MediaTime, frame_interval: MediaTime) -> f32 {
 	}
 }
 
-/// Builds one sink's blur constants for a frame whose shutter covers `fraction` of the motion over `tiles` tiles,
-/// whose view unprojects depth through `depth_unprojection`, writing the `shown` debug views.
+/// Builds one sink's blur constants for a frame whose shutter covers `fraction` of the motion over `tiles` tiles of the
+/// output extent, whose `Velocity` and `Depth` have the render extent, and whose view unprojects depth through
+/// `depth_unprojection`, writing the `shown` debug views.
 fn motion_blur_shader_data(
 	settings: &MotionBlurPassSettings,
 	fraction: f32,
 	tiles: [u32; 2],
+	(output_extent, render_extent): (Extent, Extent),
 	(numerator, offset): (f32, f32),
 	frame: u32,
 	shown: ShownDebugViews,
@@ -367,6 +375,11 @@ fn motion_blur_shader_data(
 		shutter_fraction: fraction,
 		max_radius: settings.max_blur_radius.clamp(0.0, TILE_WIDTH as f32),
 		tiles,
+		extent: [output_extent.width(), output_extent.height()],
+		render_scale: [
+			render_extent.width() as f32 / output_extent.width() as f32,
+			render_extent.height() as f32 / output_extent.height() as f32,
+		],
 		depth_unproject: [numerator, offset],
 		// The noise shifts by this much per frame and repeats after 64 frames.
 		noise_offset: 5.588_238 * (frame % 64) as f32,
@@ -482,13 +495,15 @@ mod tests {
 		.depth_unprojection()
 	}
 
-	/// Writes the shared constants of a frame whose shutter covers `fraction` of the motion into `parameters`.
-	fn write_parameters(parameters: &mut besl::vm::Buffer, fraction: f32) {
+	/// Writes the shared constants of a frame whose shutter covers `fraction` of the motion into `parameters`, for an
+	/// output of [`WIDTH`] by [`HEIGHT`] over `Velocity` and `Depth` of `render_extent`.
+	fn write_parameters(parameters: &mut besl::vm::Buffer, fraction: f32, render_extent: Extent) {
 		let tiles = [WIDTH.div_ceil(TILE_WIDTH), HEIGHT.div_ceil(TILE_WIDTH)];
 		let data = motion_blur_shader_data(
 			&MotionBlurPassSettings::default(),
 			fraction,
 			tiles,
+			(Extent::rectangle(WIDTH, HEIGHT), render_extent),
 			depth_unprojection(),
 			1,
 			ShownDebugViews::default(),
@@ -497,6 +512,8 @@ mod tests {
 			("shutter_fraction", Value::F32(data.shutter_fraction)),
 			("max_radius", Value::F32(data.max_radius)),
 			("tiles", Value::Vec2U(data.tiles)),
+			("extent", Value::Vec2U(data.extent)),
+			("render_scale", Value::Vec2F(data.render_scale)),
 			("depth_unproject", Value::Vec2F(data.depth_unproject)),
 			("noise_offset", Value::F32(data.noise_offset)),
 			("taps", Value::U32(data.taps)),
@@ -515,11 +532,12 @@ mod tests {
 		))
 	}
 
-	/// Runs the tile max over a `Velocity` image whose every row is `columns`, and returns each tile's longest blur.
-	fn tile_max(velocity: &mut besl::vm::Texture, fraction: f32) -> Vec<[f32; 2]> {
+	/// Runs the tile max over `velocity`, a `Velocity` image of `render_extent`, for an output of [`WIDTH`] by
+	/// [`HEIGHT`], and returns each tile's longest blur.
+	fn tile_max(velocity: &mut besl::vm::Texture, fraction: f32, render_extent: Extent) -> Vec<[f32; 2]> {
 		let program = program("motion_blur/tile-max.besl");
 		let mut parameters = program.buffer("parameters");
-		write_parameters(&mut parameters, fraction);
+		write_parameters(&mut parameters, fraction, render_extent);
 		let mut tile_max = program.buffer("tile_max");
 		let tiles = [WIDTH.div_ceil(TILE_WIDTH), HEIGHT.div_ceil(TILE_WIDTH)];
 		for tile_y in 0..tiles[1] {
@@ -561,11 +579,12 @@ mod tests {
 			HEIGHT,
 			&row(&|column| [numerator / column.depth - offset, 0.0, 0.0, 0.0]),
 		);
-		let tiles = tile_max(&mut velocity, fraction);
+		let full = Extent::rectangle(WIDTH, HEIGHT);
+		let tiles = tile_max(&mut velocity, fraction, full);
 
 		let neighbor_program = program("motion_blur/neighbor-max.besl");
 		let mut parameters = neighbor_program.buffer("parameters");
-		write_parameters(&mut parameters, fraction);
+		write_parameters(&mut parameters, fraction, full);
 		let mut tile_max = neighbor_program.buffer("tile_max");
 		for (index, value) in tiles.iter().enumerate() {
 			tile_max.write(index, Value::Vec2F(*value)).expect("A tile max value");
@@ -585,7 +604,7 @@ mod tests {
 
 		let gather = program("motion_blur/gather.besl");
 		let mut gather_parameters = gather.buffer("parameters");
-		write_parameters(&mut gather_parameters, fraction);
+		write_parameters(&mut gather_parameters, fraction, full);
 		let mut gather_neighbors = gather.buffer("neighbor_max");
 		for index in 0..tiles.len() {
 			let value = neighbor_max.read(index).expect("A neighbor max value");
@@ -691,11 +710,29 @@ mod tests {
 			.flat_map(|_| columns.iter().map(|column| [column.motion[0], column.motion[1], 1.0, 1.0]))
 			.collect();
 		let mut velocity = Texture::from_texels(WIDTH, HEIGHT, &row);
-		let tiles = tile_max(&mut velocity, 0.5);
+		let tiles = tile_max(&mut velocity, 0.5, Extent::rectangle(WIDTH, HEIGHT));
 		let close = |actual: [f32; 2], expected: [f32; 2]| {
 			(actual[0] - expected[0]).abs() < 1e-4 && (actual[1] - expected[1]).abs() < 1e-4
 		};
 		assert!(close(tiles[0], [1.5, -0.5]), "{:?}", tiles[0]);
 		assert!(close(tiles[1], [32.0, 0.0]), "{:?}", tiles[1]);
+	}
+
+	/// After an upscaling pass, `Velocity` has the render extent and its motion is in render pixels, while the tiles
+	/// cover the output. At render scale 0.5, a render pixel moving 6 render pixels is 12 output pixels of motion,
+	/// and it blurs the tile of the output pixels over it, not the tile its render coordinates would name.
+	#[test]
+	fn tile_max_reads_a_render_extent_velocity_in_output_pixels() {
+		let render = Extent::rectangle(WIDTH / 2, HEIGHT / 2);
+		let mut texels = vec![[0.0, 0.0, 1.0, 1.0]; (render.width() * render.height()) as usize];
+		// Render column 20 lies under output columns 40 and 41, in the second tile.
+		for row in 0..render.height() {
+			texels[(row * render.width() + 20) as usize] = [6.0, 0.0, 1.0, 1.0];
+		}
+		let mut velocity = Texture::from_texels(render.width(), render.height(), &texels);
+		let tiles = tile_max(&mut velocity, 0.5, render);
+		assert_eq!(tiles[0], [0.0, 0.0]);
+		// 12 output pixels over a shutter of half the frame, halved to reach either end: 3 pixels.
+		assert!((tiles[1][0] - 3.0).abs() < 1e-4 && tiles[1][1].abs() < 1e-4, "{:?}", tiles[1]);
 	}
 }

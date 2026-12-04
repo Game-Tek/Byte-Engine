@@ -389,15 +389,19 @@ b<sub>s</sub> for the blur diameters at p and s.
 The `motion-blur` pass blurs each pixel p of `main` along the motion of the
 surfaces around it, as a shutter open for part of the frame would. It reads
 `main`, `Velocity`, and `Depth`, so camera turns, camera moves, moving meshes, and skinned
-meshes all blur. The terms use d for the distance in pixels from p to a tap s,
-and z for a pixel's linear view depth in `Depth`, the far plane's distance where
-`Depth` is 0.
+meshes all blur. The pass runs after the upscaling pass, so `main` has the
+output extent while `Velocity` and `Depth` have the
+[render extent](#render-scale). The terms use pixels of `main`, d for the
+distance in pixels from p to a tap s, and z for the linear view depth in
+`Depth` at a pixel's render pixel, the far plane's distance where `Depth` is 0.
 
 | Term | Definition |
 | --- | --- |
 | Shutter fraction f | The shutter time over the sink's frame interval, held to 0 to 1; 0 when the frame interval is unknown. |
+| Render pixel | The pixel of `Velocity` and `Depth` that holds a pixel's center times the render extent over the output extent, on each axis. At render scale 1 it's the pixel itself. |
+| Motion | The render pixel's `Velocity` motion times the output extent over the render extent, on each axis, so it's in pixels of `main`. |
 | Maximum blur radius R | The pass's maximum, held to 0 to 32 pixels. |
-| Blur v | The pixel's `Velocity` motion times f / 2, shortened to length R when longer. It reaches from the pixel to either end of its blur. |
+| Blur v | The pixel's motion times f / 2, shortened to length R when longer. It reaches from the pixel to either end of its blur. |
 | Blur length l | \|v\|, at least 0.5. |
 | Tile | Each 32 × 32 pixel square, counted from the top-left corner; the last row and column of tiles may be partial. |
 | Tile maximum | The longest v among the tile's pixels; the first of them when two are as long. |

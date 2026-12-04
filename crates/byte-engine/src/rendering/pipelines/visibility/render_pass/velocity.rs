@@ -62,7 +62,8 @@ pub(crate) struct VelocityShaderParameters {
 	pub(crate) previous_view_projection: ghi::pod::Mat4f,
 	pub(crate) background_to_previous_clip: ghi::pod::Mat4f,
 	pub(crate) jitter: [f32; 2],
-	pub(crate) instance_capacity: u32,
+	/// How many slots of the instance table hold records, whose models the model store copies.
+	pub(crate) instance_slots: u32,
 	/// `1` when the previous frame's model store ran, so the previous models hold that frame's; `0` makes every
 	/// instance stand where it stands now.
 	pub(crate) previous_models_valid: u32,
@@ -74,7 +75,6 @@ pub(super) struct VelocityPass {
 	/// The scene set, then the velocity set.
 	descriptor_sets: [ghi::DescriptorSetHandle; 2],
 	parameters: ghi::BufferHandle<VelocityShaderParameters>,
-	instance_capacity: u32,
 	/// The velocity target's identity, which the sink reports readers of.
 	target: TargetId,
 	pipelines: Pipelines<2>,
@@ -123,7 +123,6 @@ impl VelocityPass {
 		Self {
 			descriptor_sets: [scene_descriptor_set, descriptor_set],
 			parameters,
-			instance_capacity,
 			target: targets.id,
 			pipelines: Pipelines::request(pipeline_manager, VELOCITY_PIPELINES),
 		}
@@ -136,13 +135,15 @@ impl VelocityPass {
 
 	/// Uploads this frame's camera constants and returns the velocity dispatch and the model store after it, or `None`
 	/// while no enabled pass reads the velocity. `history` holds the previous frame's view, or is `None` when there's
-	/// none, which gives the camera no motion. When the previous frame didn't run the stage, its model store kept models
-	/// from an older frame, so every instance counts as still.
+	/// none, which gives the camera no motion. The model store copies the models of the first `instance_slots` records.
+	/// When the previous frame didn't run the stage, its model store kept models from an older frame, so every instance
+	/// counts as still.
 	pub(super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
 		history: Option<SinkHistory>,
+		instance_slots: u32,
 		[velocity, models]: [ghi::PipelineHandle; 2],
 	) -> Option<[ComputeStage<2>; 2]> {
 		if !self.is_read(sink) {
@@ -150,7 +151,7 @@ impl VelocityPass {
 		}
 		let previous = history.map_or(sink.view(), |history| history.view);
 		let previous_models_valid = history.is_some_and(|history| history.read_targets.contains(self.target));
-		*frame.map(self.parameters) = velocity_shader_parameters(sink, previous, self.instance_capacity, previous_models_valid);
+		*frame.map(self.parameters) = velocity_shader_parameters(sink, previous, instance_slots, previous_models_valid);
 		Some([
 			ComputeStage {
 				label: "Velocity",
@@ -163,7 +164,8 @@ impl VelocityPass {
 				label: "Velocity Models",
 				pipeline: models,
 				descriptor_sets: self.descriptor_sets,
-				extent: Extent::new(self.instance_capacity, 1, 1),
+				// A scene without records still dispatches one thread, which copies nothing.
+				extent: Extent::new(instance_slots.max(1), 1, 1),
 				workgroup: Extent::new(64, 1, 1),
 			},
 		])
@@ -175,7 +177,7 @@ impl VelocityPass {
 pub(crate) fn velocity_shader_parameters(
 	sink: &Sink,
 	previous: View,
-	instance_capacity: u32,
+	instance_slots: u32,
 	previous_models_valid: bool,
 ) -> VelocityShaderParameters {
 	let jittered = sink.jittered_view();
@@ -185,7 +187,7 @@ pub(crate) fn velocity_shader_parameters(
 		previous_view_projection: previous.view_projection().into(),
 		background_to_previous_clip: background_to_previous_clip(jittered, previous).into(),
 		jitter: sink.jitter(),
-		instance_capacity,
+		instance_slots,
 		previous_models_valid: previous_models_valid as u32,
 	}
 }

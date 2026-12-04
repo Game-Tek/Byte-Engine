@@ -32,8 +32,8 @@ use super::materials::features::{
 };
 use super::geometry::{GeometryCapacity, GeometryHandles, allocate_vertices};
 use super::geometry::instance_rebuild::{
-	Admission, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances, instance_phase,
-	rebuild_instances, rebuild_lanes,
+	Admission, Deferred, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances,
+	instance_phase, rebuild_instances, rebuild_lanes,
 };
 use super::layout::{
 	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
@@ -897,6 +897,10 @@ pub struct VisibilityPipelineManager {
 	traced_primitives: Vec<TracedPrimitive>,
 	/// What each instance rebuild lane lists, kept so frames reuse the room.
 	rebuild_scratch: Vec<LaneScratch>,
+	/// The instances [`Self::deform_instances`] finishes every frame, in slot order: the skinned and displaced ones,
+	/// and for one frame those that wait for their parameter block. A rebuild fills it, and following replaces the
+	/// entries it picks again.
+	deformed: Vec<Deferred>,
 	/// Whether the warning that a ray-traced GI technique can't light frames on this device was reported while one stays
 	/// selected.
 	reported_surfel_gi_fallback: bool,
@@ -1197,6 +1201,7 @@ impl VisibilityPipelineManager {
 			probe_shading,
 			traced_primitives: Vec::new(),
 			rebuild_scratch: Vec::new(),
+			deformed: Vec::new(),
 			reported_surfel_gi_fallback: false,
 			contact_shadow,
 			reflections,
@@ -1563,12 +1568,10 @@ impl VisibilityPipelineManager {
 	/// brought up to date by picking again only the ones whose pick expired; an entity that can't be followed
 	/// rebuilds them all after all.
 	///
-	/// Returns what changed in the kept instances, which the caller copies to the frame's buffers. Its `outdated` says
-	/// the next frame must rebuild: an instance had to be finished in order, as a posed skinned instance is every
-	/// frame.
+	/// Returns what changed in the kept instances, which the caller copies to the frame's buffers. The instances that
+	/// need finishing go to [`Self::deformed`]; next, call [`Self::deform_instances`], which every frame does.
 	fn update_active_instances(
 		&mut self,
-		frame: &mut ghi::implementation::Frame,
 		lod_view: Option<LodView>,
 		follow: bool,
 		alley: &mut Alley,
@@ -1659,6 +1662,13 @@ impl VisibilityPipelineManager {
 				},
 			);
 			if !followed.outdated {
+				// A picked-again instance replaces its entry, or joins the list where its slot goes.
+				for picked in self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred) {
+					match self.deformed.binary_search_by_key(&picked.slot, |deformed| deformed.slot) {
+						Ok(index) => self.deformed[index] = *picked,
+						Err(index) => self.deformed.insert(index, *picked),
+					}
+				}
 				self.mesh_residencies
 					.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
 				return followed;
@@ -1666,10 +1676,6 @@ impl VisibilityPipelineManager {
 		}
 
 		render_info.clear_active_instances();
-		if std::mem::take(&mut self.posed_uv_copies_recorded) {
-			render_info.posed_uv_copies.clear();
-		}
-		self.skinning_frame.clear();
 		let (phases, masks) = outputs(render_info);
 		let left_out = rebuild_instances(
 			alley,
@@ -1684,126 +1690,172 @@ impl VisibilityPipelineManager {
 				kept: &mut self.instance_kept,
 			},
 		);
-		let mesh_data = &mut self.instance_records;
-
-		// Finish, in slot order, the instances whose parameter block or skin changes shared state.
-		for deferred in self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred) {
-			let entity = self
-				.scene
-				.render_entities
-				.get_slot_mut(deferred.slot as usize)
-				.expect("a deferred instance's entity is in the scene");
-			let shader_mesh = &mut mesh_data[deferred.slot as usize];
-			shader_mesh.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh.material_index()));
-			let pose = entity
-				.skinning
-				.as_ref()
-				.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
-			if pose.is_none() && deferred.displacement.is_none() {
-				continue;
-			}
-			// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
-			// holds the most.
-			let vertex_count = match (&entity.skinning, pose) {
-				(Some(skin), Some(_)) => skin.vertex_count,
-				_ => entity.lods.levels()[0].vertex_count,
-			};
-			// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
-			// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
-			if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
-				entity.own_vertices = allocate_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
-					.map_or(OwnVertices::Unavailable, OwnVertices::Allocated);
-				// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them once.
-				if let OwnVertices::Allocated(range) = &entity.own_vertices {
-					let uv_stride = VERTEX_UV_BUFFER_STRIDE as usize;
-					self.scene.render_info.posed_uv_copies.push(ghi::BufferCopyDescriptor::new(
-						self.geometry.vertex_uvs.into(),
-						deferred.vertex_base as usize * uv_stride,
-						self.geometry.vertex_uvs.into(),
-						range.start as usize * uv_stride,
-						deferred.vertex_count.min(vertex_count) as usize * uv_stride,
-					));
-				}
-			}
-			let OwnVertices::Allocated(range) = &entity.own_vertices else {
-				continue;
-			};
-			let mut posed = false;
-			if let (Some(skin), Some(pose)) = (&entity.skinning, pose) {
-				assert_eq!(
-					pose.len(),
-					skin.skeleton_node_count as usize,
-					"Visibility skin pose has the wrong matrix count. The most likely cause is that the pose was written for a different skeleton."
-				);
-				// The entity's mesh stays resident while the entity is in the scene, so its binding is there.
-				let binding = self
-					.loader
-					.mesh(entity.mesh)
-					.and_then(|mesh| mesh.skins.get(skin.skin as usize))
-					.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
-				if let Some((palette_base, kind)) =
-					self.skinning_frame
-						.palette(entity.handle, (entity.mesh, skin.skin), binding, pose)
-				{
-					self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
-						source_vertex_base: skin.source_vertex_offset,
-						destination_vertex_base: range.start,
-						palette_base,
-						palette_count: binding.entries.len() as u32,
-						vertex_count: skin.vertex_count,
-						palette_kind: kind as u32,
-					});
-					posed = true;
-				}
-			}
-			// Displacement moves what skinning posed in place, or else the drawn level's rest vertices into the range.
-			let displaced = deferred
-				.displacement
-				.filter(|_| self.scene.render_info.displacement_pipeline.is_some());
-			if let Some(displacement) = displaced {
-				let previous = if posed {
-					DisplacementPrevious::FromSkinning
-				} else if entity.displaced {
-					DisplacementPrevious::FromRange
-				} else {
-					DisplacementPrevious::IsCurrent
-				};
-				self.scene.render_info.displacement_dispatches.push(DisplacementDispatch {
-					source_vertex_base: if posed { range.start } else { deferred.vertex_base },
-					destination_vertex_base: range.start,
-					vertex_count: if posed {
-						vertex_count
-					} else {
-						deferred.vertex_count.min(vertex_count)
-					},
-					instance_index: deferred.slot,
-					displacement_arm: displacement.arm,
-					previous: previous as u32,
-				});
-			}
-			entity.displaced = displaced.is_some();
-			// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
-			match (posed, displaced) {
-				(true, _) => shader_mesh.set_own_vertices(range.start, None),
-				(false, Some(displacement)) => shader_mesh.set_own_vertices(range.start, Some(displacement.bound)),
-				(false, None) => {}
-			}
-		}
+		self.scene.render_info.instance_slots = self.instance_kept.len() as u32;
+		self.deformed.clear();
+		self.deformed
+			.extend(self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred).copied());
 		crate::rendering::warn_once(&mut self.reported_limits[2], left_out > 0, || {
 			format!(
 				"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
 			)
 		});
-		self.skinning_frame.upload(frame, &self.skinning_pass);
 		self.mesh_residencies
 			.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
 		Followed {
 			records: 0..self.instance_kept.len(),
 			relisted: true,
-			// An instance finished here changes every frame, as a posed one does, or was given its parameter block
-			// just now, which the next rebuild records. Either way the next frame can't keep these instances.
-			outdated: self.rebuild_scratch.iter().any(|lane| !lane.deferred.is_empty()),
+			outdated: false,
 		}
+	}
+
+	/// Finishes the instances in [`Self::deformed`], in slot order: gives each its parameter block, and records the
+	/// skinning and displacement dispatches that move the vertices of the posed and displaced ones, which change every
+	/// frame. Instances that only waited for their parameter block leave the list.
+	///
+	/// Returns the slots whose records changed, which every frame sequence's copy of the instance table takes, and the
+	/// slots of the instances whose vertices moved, from the first to one past the last.
+	fn deform_instances(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+	) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+		let render_info = &mut self.scene.render_info;
+		// The last recorded frame copied the new ranges' UVs.
+		if std::mem::take(&mut self.posed_uv_copies_recorded) {
+			render_info.posed_uv_copies.clear();
+		}
+		render_info.skinning_dispatches.clear();
+		render_info.displacement_dispatches.clear();
+		self.skinning_frame.clear();
+		if self.deformed.is_empty() {
+			return (0..0, 0..0);
+		}
+		let _span = debug_span!("Visibility::deform_instances", instances = self.deformed.len()).entered();
+		let mesh_data = &mut self.instance_records;
+		let mut rewritten = 0..0;
+		let mut moved = 0..0;
+		for deferred in &self.deformed {
+			let slot = deferred.slot as usize;
+			let entity = self
+				.scene
+				.render_entities
+				.get_slot_mut(slot)
+				.expect("a deferred instance's entity is in the scene");
+			let shader_mesh = &mut mesh_data[slot];
+			let before = *shader_mesh;
+			// Every way out of this block leaves the record finished; the comparison after it says whether it changed.
+			'finish: {
+				shader_mesh.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh.material_index()));
+				let pose = entity
+					.skinning
+					.as_ref()
+					.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
+				if pose.is_none() && deferred.displacement.is_none() {
+					break 'finish;
+				}
+				// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
+				// holds the most.
+				let vertex_count = match (&entity.skinning, pose) {
+					(Some(skin), Some(_)) => skin.vertex_count,
+					_ => entity.lods.levels()[0].vertex_count,
+				};
+				// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
+				// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
+				if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
+					entity.own_vertices = allocate_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
+						.map_or(OwnVertices::Unavailable, OwnVertices::Allocated);
+					// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them once.
+					if let OwnVertices::Allocated(range) = &entity.own_vertices {
+						let uv_stride = VERTEX_UV_BUFFER_STRIDE as usize;
+						self.scene.render_info.posed_uv_copies.push(ghi::BufferCopyDescriptor::new(
+							self.geometry.vertex_uvs.into(),
+							deferred.vertex_base as usize * uv_stride,
+							self.geometry.vertex_uvs.into(),
+							range.start as usize * uv_stride,
+							deferred.vertex_count.min(vertex_count) as usize * uv_stride,
+						));
+					}
+				}
+				let OwnVertices::Allocated(range) = &entity.own_vertices else {
+					break 'finish;
+				};
+				let mut posed = false;
+				if let (Some(skin), Some(pose)) = (&entity.skinning, pose) {
+					assert_eq!(
+						pose.len(),
+						skin.skeleton_node_count as usize,
+						"Visibility skin pose has the wrong matrix count. The most likely cause is that the pose was written for a different skeleton."
+					);
+					// The entity's mesh stays resident while the entity is in the scene, so its binding is there.
+					let binding = self
+						.loader
+						.mesh(entity.mesh)
+						.and_then(|mesh| mesh.skins.get(skin.skin as usize))
+						.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
+					if let Some((palette_base, kind)) =
+						self.skinning_frame
+							.palette(entity.handle, (entity.mesh, skin.skin), binding, pose)
+					{
+						self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
+							source_vertex_base: skin.source_vertex_offset,
+							destination_vertex_base: range.start,
+							palette_base,
+							palette_count: binding.entries.len() as u32,
+							vertex_count: skin.vertex_count,
+							palette_kind: kind as u32,
+						});
+						posed = true;
+					}
+				}
+				// Displacement moves what skinning posed in place, or else the drawn level's rest vertices into the range.
+				let displaced = deferred
+					.displacement
+					.filter(|_| self.scene.render_info.displacement_pipeline.is_some());
+				if let Some(displacement) = displaced {
+					let previous = if posed {
+						DisplacementPrevious::FromSkinning
+					} else if entity.displaced {
+						DisplacementPrevious::FromRange
+					} else {
+						DisplacementPrevious::IsCurrent
+					};
+					self.scene.render_info.displacement_dispatches.push(DisplacementDispatch {
+						source_vertex_base: if posed { range.start } else { deferred.vertex_base },
+						destination_vertex_base: range.start,
+						vertex_count: if posed {
+							vertex_count
+						} else {
+							deferred.vertex_count.min(vertex_count)
+						},
+						instance_index: deferred.slot,
+						displacement_arm: displacement.arm,
+						previous: previous as u32,
+					});
+				}
+				entity.displaced = displaced.is_some();
+				// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
+				match (posed, displaced) {
+					(true, _) => shader_mesh.set_own_vertices(range.start, None),
+					(false, Some(displacement)) => shader_mesh.set_own_vertices(range.start, Some(displacement.bound)),
+					(false, None) => {}
+				}
+				if posed || displaced.is_some() {
+					moved = range_union(moved, slot..slot + 1);
+				}
+			}
+			if bytemuck::bytes_of(&*shader_mesh) != bytemuck::bytes_of(&before) {
+				rewritten = range_union(rewritten, slot..slot + 1);
+			}
+		}
+		// Only skinned and displaced instances deform again; the rest have their parameter block now.
+		let entities = &self.scene.render_entities;
+		self.deformed.retain(|deferred| {
+			deferred.displacement.is_some()
+				|| entities
+					.get_slot(deferred.slot as usize)
+					.is_some_and(|entity| entity.skinning.is_some())
+		});
+		self.skinning_frame.upload(frame, &self.skinning_pass);
+		(rewritten, moved)
 	}
 
 	/// Returns each shadowed sun's cascades, fitted to the camera frustum, by sun slot, and the view every map of

@@ -128,6 +128,8 @@ pub struct RenderInfo {
 	/// the alpha test, which also stops the GPU from discarding hidden surfaces early.
 	pub(crate) double_sided_masked_instances: Vec<Instance>,
 	pub(crate) transparent_instances: Vec<Instance>,
+	/// How many slots of the instance table hold records: the scene's entity slots, up to the table's capacity.
+	pub(crate) instance_slots: u32,
 	pub(crate) skinning_dispatches: Vec<SkinningDispatch>,
 	/// One dispatch per displaced instance, which the displacement pass records after skinning.
 	pub(crate) displacement_dispatches: Vec<DisplacementDispatch>,
@@ -160,8 +162,6 @@ impl RenderInfo {
 		self.double_sided_instances.clear();
 		self.double_sided_masked_instances.clear();
 		self.transparent_instances.clear();
-		self.skinning_dispatches.clear();
-		self.displacement_dispatches.clear();
 		self.opaque_evaluation_mask.fill(0);
 		self.transparent_evaluation_mask.fill(0);
 	}

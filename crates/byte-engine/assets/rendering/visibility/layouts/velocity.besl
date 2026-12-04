@@ -17,8 +17,8 @@ VelocityParameters: struct {
 	background_to_previous_clip: mat4f,
 	// The jitter this frame rasterized through, in pixels, x right and y down.
 	jitter: vec2f,
-	// The instance table's capacity, which the model store copies.
-	instance_capacity: u32,
+	// How many slots of the instance table hold records, whose models the model store copies.
+	instance_slots: u32,
 	// 1 when the previous frame stored its models, 0 when it skipped the stage and the store holds an older frame's.
 	previous_models_valid: u32,
 }

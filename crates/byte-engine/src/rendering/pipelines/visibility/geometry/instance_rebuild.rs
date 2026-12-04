@@ -10,7 +10,8 @@
 //!
 //! A rebuild reads the scene's entities, their loaded resources and materials, and the detail view. The visibility
 //! manager rebuilds only on a frame after one of those changed, once for each frame sequence's copy of the instance
-//! table, and otherwise draws the instances it has. A frame that defers an instance is never repeated.
+//! table, and otherwise draws the instances it has. The deferred instances it lists go to the manager, which deforms the
+//! skinned and displaced ones every frame without a rebuild.
 
 use std::ops::Range;
 
@@ -136,7 +137,8 @@ impl Kept {
 pub(in super::super) struct LaneScratch {
 	phases: [Vec<Instance>; PHASES],
 	traced: Vec<TracedPrimitive>,
-	/// The instances whose deformation or parameter block the caller finishes, in slot order.
+	/// The instances whose deformation or parameter block the caller finishes, in slot order. A rebuild lists every one
+	/// of its slots; following lists only the ones it picked again.
 	pub(in super::super) deferred: Vec<Deferred>,
 	masks: [ActiveEvaluationMask; 2],
 	/// The slots whose records [`follow_instances`] changed, from the first to one past the last.
@@ -336,6 +338,7 @@ where
 		.expect("Instances were followed without a camera. The most likely cause is a frame without a sink that follows a detail view instead of rebuilding.");
 	let scratch = &mut *share.scratch;
 	scratch.traced.clear();
+	scratch.deferred.clear();
 	scratch.rewritten = 0..0;
 	scratch.outdated = false;
 	for (offset, slot) in share.slots.clone().enumerate() {
@@ -357,8 +360,8 @@ where
 			continue;
 		};
 		let picked = pick(entity, admission, slot, sources);
-		// An instance that needs finishing in order is beyond a patch.
-		scratch.outdated |= picked.deferred.is_some();
+		// The caller finishes the instance again from its new pick: the record below no longer holds its own vertices.
+		scratch.deferred.extend(picked.deferred);
 		if bytemuck::bytes_of(&share.meshes[offset]) != bytemuck::bytes_of(&picked.record) {
 			if picked.traced && share.meshes[offset].model != picked.record.model {
 				scratch.traced.push(TracedPrimitive {

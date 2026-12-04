@@ -79,7 +79,7 @@ fn run_velocity_after(
 		("previous_view_projection", matrix(parameters.previous_view_projection)),
 		("background_to_previous_clip", matrix(parameters.background_to_previous_clip)),
 		("jitter", Value::Vec2F(parameters.jitter)),
-		("instance_capacity", Value::U32(parameters.instance_capacity)),
+		("instance_slots", Value::U32(parameters.instance_slots)),
 		("previous_models_valid", Value::U32(parameters.previous_models_valid)),
 	] {
 		parameter_buffer.write(member, value).expect("velocity parameters");

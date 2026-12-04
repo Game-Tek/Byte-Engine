@@ -251,6 +251,13 @@ indexed vertices for a meshlet without the mark and for a posed instance.
   `instance_rebuild.rs`, picks again only the instances whose kept pick no
   longer holds and rewrites their records. An instance that moved gives up
   its pick with `Kept::release`. Only a rebuild changes the lists.
+- **Deforming an instance never rebuilds the table.** The manager keeps the
+  skinned and displaced instances in a list, in slot order. A rebuild fills
+  the list, and following updates the entries it picks again. Every frame,
+  `deform_instances`, in `manager/mod.rs`, records each instance's
+  skinning and displacement dispatches from that list. It rewrites only the
+  records whose parameter block or own vertices changed. An instance that
+  waited only for its parameter block leaves the list once it has one.
 - **Every meshlet pipeline declares the task shader's push constants.** The
   `.pipeline` files give their size.
 

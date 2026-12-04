@@ -1140,7 +1140,8 @@ impl VisibilityRenderPass {
 			.filter(|_| subsurface_active)
 			.zip(subsurface_pipelines)
 			.map(|(subsurface, pipelines)| subsurface.prepare(frame, sink, pipelines));
-		let velocity = velocity_pipelines.and_then(|pipelines| self.velocity.prepare(frame, sink, history, pipelines));
+		let velocity = velocity_pipelines
+			.and_then(|pipelines| self.velocity.prepare(frame, sink, history, render_info.instance_slots, pipelines));
 		// SSGI history exists only if SSGI also lit last frame: another source leaves no diffuse radiance for its rays.
 		let ssgi_history = history.filter(|history| history.indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace));
 		let ssgi = ssgi

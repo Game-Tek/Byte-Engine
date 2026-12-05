@@ -1829,22 +1829,25 @@ impl VisibilityPipelineManager {
 				// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
 				if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
 					entity.own_vertices = allocate_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
-						.map_or(OwnVertices::Unavailable, OwnVertices::Allocated);
-					// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them once.
-					if let OwnVertices::Allocated(range) = &entity.own_vertices {
-						let uv_stride = VERTEX_UV_BUFFER_STRIDE as usize;
-						self.scene.render_info.posed_uv_copies.push(ghi::BufferCopyDescriptor::new(
-							self.geometry.vertex_uvs.into(),
-							deferred.vertex_base as usize * uv_stride,
-							self.geometry.vertex_uvs.into(),
-							range.start as usize * uv_stride,
-							deferred.vertex_count.min(vertex_count) as usize * uv_stride,
-						));
-					}
+						.map_or(OwnVertices::Unavailable, |range| OwnVertices::Allocated { range, uvs: 0 });
 				}
-				let OwnVertices::Allocated(range) = &entity.own_vertices else {
+				let OwnVertices::Allocated { range, uvs } = &mut entity.own_vertices else {
 					break 'finish;
 				};
+				// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them. A
+				// level's vertices start with every coarser level's, so a finer level drawn later copies only the ones it adds.
+				let drawn = deferred.vertex_count.min(vertex_count);
+				if drawn > *uvs {
+					let uv_stride = VERTEX_UV_BUFFER_STRIDE as usize;
+					self.scene.render_info.posed_uv_copies.push(ghi::BufferCopyDescriptor::new(
+						self.geometry.vertex_uvs.into(),
+						(deferred.vertex_base + *uvs) as usize * uv_stride,
+						self.geometry.vertex_uvs.into(),
+						(range.start + *uvs) as usize * uv_stride,
+						(drawn - *uvs) as usize * uv_stride,
+					));
+					*uvs = drawn;
+				}
 				let mut posed = false;
 				if let (Some(skin), Some(pose)) = (&entity.skinning, pose) {
 					assert_eq!(

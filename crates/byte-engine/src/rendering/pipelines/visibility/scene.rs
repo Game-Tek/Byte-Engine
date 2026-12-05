@@ -87,8 +87,9 @@ pub(crate) struct RenderSkin {
 pub(crate) enum OwnVertices {
 	/// Not drawn deformed yet, so it holds no range.
 	Unallocated,
-	/// Holds this range until the instance is removed.
-	Allocated(std::ops::Range<u32>),
+	/// Holds `range` until the instance is removed. Its first `uvs` vertices hold the rest UVs copied beside the
+	/// deformed positions and normals.
+	Allocated { range: std::ops::Range<u32>, uvs: u32 },
 	/// The vertex capacity couldn't hold its range when it was first deformed, so it draws in its rest pose.
 	Unavailable,
 }
@@ -353,14 +354,16 @@ impl VisibilityScene {
 		self.skinning_poses.remove(&handle);
 		for render_entity_handle in primitives {
 			if let Some(RenderEntity {
-				own_vertices: OwnVertices::Allocated(range),
+				own_vertices: OwnVertices::Allocated { range, .. },
 				..
 			}) = self.render_entities.remove(render_entity_handle)
 			{
-				let start = range.start as usize * super::layout::VERTEX_UV_BUFFER_STRIDE as usize;
+				// A finer level's UVs land past the range's start, so every copy into the range is dropped.
+				let stride = super::layout::VERTEX_UV_BUFFER_STRIDE as usize;
+				let uvs = range.start as usize * stride..range.end as usize * stride;
 				self.render_info
 					.posed_uv_copies
-					.retain(|copy| copy.destination_offset != start);
+					.retain(|copy| !uvs.contains(&copy.destination_offset));
 				release(range);
 			}
 		}

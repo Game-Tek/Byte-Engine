@@ -58,11 +58,11 @@ const RECORDS_SOURCES: bool = cfg!(debug_assertions);
 fn metal_build_arguments() -> &'static [&'static str] {
 	// Every shader compiles as MSL 4.1, the version the GHI compiles source shaders at, whatever the SDK defaults to.
 	// Preserve line tables and source when recording sources. Omit them in release builds to keep the compiled library
-	// smaller.
+	// smaller. Raster positions are `[[invariant]]`, which takes effect only when the library preserves invariance.
 	if RECORDS_SOURCES {
-		&["-std=metal4.1", "-gline-tables-only", "-frecord-sources=yes"]
+		&["-std=metal4.1", "-fpreserve-invariance", "-gline-tables-only", "-frecord-sources=yes"]
 	} else {
-		&["-std=metal4.1"]
+		&["-std=metal4.1", "-fpreserve-invariance"]
 	}
 }
 

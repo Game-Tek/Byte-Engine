@@ -10,8 +10,8 @@ pub(super) struct MeshView {
 	pub(super) layer_base: u32,
 	pub(super) view_offset: u32,
 	pub(super) view_projection: [f32; 16],
-	/// How many levels coarser than the instance's own the task stage chose for the view. The fixture's geometry is
-	/// then that coarser level's, and the levels before it name no vertices of it.
+	/// How many levels coarser than the instance's own the task stage chose for the view, whose record the payload
+	/// names. The fixture's geometry is then that coarser level's, and the levels before it name no vertices of it.
 	pub(super) level_steps: u32,
 }
 
@@ -49,12 +49,20 @@ pub(super) enum MeshAttributes {
 	/// The instance's material word, the UV, and the visibility ID at locations 0 to 2, which the masked visibility pass
 	/// tests and writes.
 	MaterialUvAndVisibility,
+	/// The instance at location 0, then each vertex's world normal, UV, and world position, which the transparent
+	/// uber shaders shade forward with.
+	Forward,
 }
 
 impl MeshAttributes {
 	/// Returns whether the stage reads UVs to pass on.
 	pub(super) fn has_uv(self) -> bool {
-		matches!(self, Self::MaterialAndUv | Self::MaterialUvAndVisibility)
+		matches!(self, Self::MaterialAndUv | Self::MaterialUvAndVisibility | Self::Forward)
+	}
+
+	/// Returns whether the stage reads normals to pass on.
+	pub(super) fn has_normals(self) -> bool {
+		self == Self::Forward
 	}
 
 	/// Returns how many attribute locations the stage writes.
@@ -64,6 +72,7 @@ impl MeshAttributes {
 			Self::Visibility => 1,
 			Self::MaterialAndUv => 2,
 			Self::MaterialUvAndVisibility => 3,
+			Self::Forward => 4,
 		}
 	}
 
@@ -77,7 +86,7 @@ impl MeshAttributes {
 		match self {
 			Self::Visibility => Some(0),
 			Self::MaterialUvAndVisibility => Some(2),
-			Self::None | Self::MaterialAndUv => None,
+			Self::None | Self::MaterialAndUv | Self::Forward => None,
 		}
 	}
 }
@@ -88,23 +97,12 @@ const FIXTURE_WORK_KEY: u32 = 5;
 /// The payload work word of the mesh-stage fixtures' workgroup: a chunk workgroup at `FIXTURE_WORK_KEY`.
 const FIXTURE_WORK: u32 = WORK_HEADER as u32 + FIXTURE_WORK_KEY;
 
-/// Returns the mesh-stage fixtures' work buffer: one item, at `FIXTURE_WORK`, naming the fixture instance's first
-/// chunk of meshlets.
-fn fixture_work(program: &ExecutableProgram) -> Buffer {
-	let mut work = program.array_buffer(MESH_DISPATCH_WORK, FIXTURE_TABLE_LENGTH);
-	work.write(
-		FIXTURE_WORK as usize,
-		Value::U32(MeshDispatchWorkItem::new(FIXTURE_INSTANCE_INDEX as u32, 0).packed),
-	)
-	.expect("mesh dispatch work");
-	work
-}
-
 /// The material word of the fixture instance in mesh-stage tests, which the masked stages pass on unchanged.
 pub(super) const FIXTURE_MATERIAL_WORD: u32 = 0x8000_0005;
 
 /// Executes one production mesh main over one triangle meshlet placed by `model` and verifies its complete output
-/// contract, including that the triangle winds on screen as it does under an identity model.
+/// contract, including that the triangle winds on screen as it does under an identity model. Returns the clip position
+/// of each vertex.
 ///
 /// With `local_vertices`, the meshlet keeps its vertices in the meshlet vertex buffer and the indexed vertices hold
 /// other positions, so the stage must read the meshlet's own.
@@ -117,7 +115,7 @@ pub(super) fn assert_triangle_mesh_program(
 	expected_render_target_array_index: Option<u32>,
 	attributes: MeshAttributes,
 	local_vertices: bool,
-) {
+) -> [[f32; 4]; 3] {
 	let mut views = program.buffer(VIEWS);
 	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
 	let mirrored = super::super::layout::shader_data::model_mirrored_flag(ghi::pod::Mat4x3f::new(
@@ -137,8 +135,9 @@ pub(super) fn assert_triangle_mesh_program(
 		)
 		.expect("fixture mesh material");
 	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
-	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names. The levels
-	// before it name the same meshlet over vertices that aren't the triangle's, within a sphere without extent.
+	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names, and the payload
+	// names its record. The levels before it name the same meshlet over vertices that aren't the triangle's, within a
+	// sphere without extent, so a stage that drew the instance's own level would miss the triangle.
 	let drawn_level = ShaderMeshLevel {
 		bounding_sphere: [0.0, 0.0, 0.0, 2.0],
 		first_meshlet: FIXTURE_MESHLET_INDEX as u32,
@@ -185,6 +184,8 @@ pub(super) fn assert_triangle_mesh_program(
 	}
 	// A stage that passes no attributes reads no UVs, so its program keeps no UV binding.
 	let mut vertex_uvs = attributes.has_uv().then(|| program.array_buffer(VERTEX_UVS, vertex_count));
+	// The zero encoding decodes to a normal along +z, which no model of the fixtures turns away from the camera.
+	let mut vertex_normals = attributes.has_normals().then(|| program.array_buffer(VERTEX_NORMALS, vertex_count));
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 3);
 	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, 3);
 	for index in 0..3 {
@@ -226,13 +227,19 @@ pub(super) fn assert_triangle_mesh_program(
 			.write(member, Value::F32(0.0))
 			.expect("mesh float push constant");
 	}
-	let payload = [group_entry(0, view.view_offset, view.level_steps, true)];
-	let mut mesh_dispatch_work = fixture_work(&program);
+	let drawn_record = match view.level_steps {
+		0 => FIXTURE_LEVEL_INDEX,
+		steps => coarser_level_record(steps as usize - 1),
+	};
+	let payload = [PayloadEntry {
+		entry: group_entry(0, view.view_offset, true),
+		meshlet: FIXTURE_MESHLET_INDEX,
+		level: drawn_record,
+	}];
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
-	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_DATA, &mut meshes);
 	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
@@ -242,6 +249,9 @@ pub(super) fn assert_triangle_mesh_program(
 	}
 	if let Some(vertex_uvs) = &mut vertex_uvs {
 		descriptors.bind_buffer(VERTEX_UVS, vertex_uvs);
+	}
+	if let Some(vertex_normals) = &mut vertex_normals {
+		descriptors.bind_buffer(VERTEX_NORMALS, vertex_normals);
 	}
 	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
 	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
@@ -262,6 +272,10 @@ pub(super) fn assert_triangle_mesh_program(
 	let out_attributes = (0..attributes.locations())
 		.map(|location| descriptors.output_element(location, 0))
 		.collect::<Vec<_>>();
+	// The forward stage's world position of each vertex, at location 3.
+	let world_positions = (attributes == MeshAttributes::Forward)
+		.then(|| std::array::from_fn::<_, 3, _>(|index| descriptors.output_element(3, index)));
+	drop(descriptors);
 
 	assert_eq!(mesh_outputs.vertex_count(), 3);
 	assert_eq!(mesh_outputs.primitive_count(), 1);
@@ -299,6 +313,26 @@ pub(super) fn assert_triangle_mesh_program(
 			Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 0))
 		);
 	}
+	if let Some(world_positions) = world_positions {
+		assert_eq!(
+			out_attributes[0].clone().expect("mesh output"),
+			Value::U32(FIXTURE_INSTANCE_INDEX as u32)
+		);
+		// The model places the corners in the world, and the camera's identity view projection keeps them there.
+		for (index, (corner, written)) in corners.into_iter().zip(world_positions).enumerate() {
+			let [x, y, z] = corner;
+			let world = [
+				model[0] * x + model[3] * y + model[6] * z + model[9],
+				model[1] * x + model[4] * y + model[7] * z + model[10],
+				model[2] * x + model[5] * y + model[8] * z + model[11],
+			];
+			let Some(Value::Vec3F(written)) = written else {
+				panic!("The forward mesh stage wrote no world position for vertex {index}.");
+			};
+			assert_rgba_close([written[0], written[1], written[2], 1.0], [world[0], world[1], world[2], 1.0], 0.0001);
+		}
+	}
+	std::array::from_fn(|index| mesh_outputs.vertex_position(index).expect("mesh vertex output"))
 }
 
 /// Verifies each mesh stage's output contract over one triangle meshlet. The camera's stages draw view zero, and the
@@ -356,6 +390,40 @@ pub(super) fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
 	}
 }
 
+/// Verifies the forward mesh stage places every vertex exactly where the visibility mesh stage does, bit for bit, and
+/// passes the instance and each vertex's world position on. The transparent phase draws its blended meshlets with both
+/// and keeps the second draw's fragments only where their depth equals the first's.
+#[test]
+pub(super) fn forward_mesh_places_vertices_as_the_visibility_mesh_does() {
+	// A model that mirrors x and moves the triangle, so every column of the model reaches the positions.
+	const MOVED_MIRRORING: [f32; 12] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.125, -0.25, 0.5];
+	for (model, mirror, shift) in [(IDENTITY_AFFINE_MATRIX, 1.0, [0.0; 3]), (MOVED_MIRRORING, -1.0, [0.125, -0.25, 0.5])] {
+		let triangle =
+			[[-1.0, -1.0], [0.0, 1.0], [1.0, -1.0]].map(|[x, y]| [mirror * x + shift[0], y + shift[1], shift[2], 1.0]);
+		for local_vertices in [false, true] {
+			let draw = |program, attributes| {
+				assert_triangle_mesh_program(
+					program,
+					MeshView::CAMERA,
+					model,
+					0,
+					triangle,
+					None,
+					attributes,
+					local_vertices,
+				)
+			};
+			let visibility = draw(asset!("visibility-mesh.besl"), MeshAttributes::Visibility);
+			let forward = draw(asset!("forward-mesh.besl"), MeshAttributes::Forward);
+			assert_eq!(
+				visibility.map(|position| position.map(f32::to_bits)),
+				forward.map(|position| position.map(f32::to_bits)),
+				"The forward mesh stage moved a vertex (local vertices: {local_vertices})."
+			);
+		}
+	}
+}
+
 /// Runs the masked visibility mesh stage over one group of two meshlets, the second beside the first, each over three
 /// vertices of its own, which hold `triangles[0]` and `triangles[1]` triangles naming those vertices. Runs the lanes
 /// `0..threads` and returns the mesh outputs and, for each attribute location, the value the stage wrote for every
@@ -402,7 +470,6 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + meshlet, record);
 	}
-	let mut mesh_dispatch_work = fixture_work(&program);
 	let mut push_constant = program.push_constant_buffer();
 	for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 		push_constant.write(member, Value::U32(0)).expect("mesh push constant");
@@ -414,12 +481,15 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 			.expect("mesh float push constant");
 	}
 	// The lanes that kept the two meshlets, as one group.
-	let payload = [group_entry(0, 0, 0, false), group_entry(1, 0, 0, true)];
+	let payload = [0, 1].map(|lane| PayloadEntry {
+		entry: group_entry(lane, 0, lane == 1),
+		meshlet: FIXTURE_MESHLET_INDEX + lane as usize,
+		level: FIXTURE_LEVEL_INDEX,
+	});
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
-	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_DATA, &mut meshes);
 	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
@@ -542,8 +612,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			2.0,
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, record);
-		let mut mesh_dispatch_work = fixture_work(&program);
-		let mut push_constant = program.push_constant_buffer();
+			let mut push_constant = program.push_constant_buffer();
 		for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 			push_constant.write(member, Value::U32(0)).expect("mesh push constant");
 		}
@@ -559,11 +628,14 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			.write("viewport_height", Value::F32(viewport[1]))
 			.expect("viewport height");
 
-		let payload = [group_entry(0, 0, 0, true)];
+		let payload = [PayloadEntry {
+			entry: group_entry(0, 0, true),
+			meshlet: FIXTURE_MESHLET_INDEX,
+			level: FIXTURE_LEVEL_INDEX,
+		}];
 		let mut mesh_outputs = MeshOutputs::new();
 		let mut descriptors = program.bindings();
-		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_WORK));
-		descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
+		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 		descriptors.bind_buffer(VIEWS, &mut views);
 		descriptors.bind_buffer(MESH_DATA, &mut meshes);
 		descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);

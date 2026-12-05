@@ -12,7 +12,6 @@ use smallvec::SmallVec;
 use utils::hash::HashMap;
 use utils::{AvailabilityHandle, StableVec, StableVecHandle};
 
-use super::geometry::displacement::DisplacementDispatch;
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
 	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, MAX_MESHLET_GROUPS, SHADOW_CASCADE_COUNT,
@@ -102,7 +101,8 @@ pub(crate) enum OwnVertices {
 /// gives equal requests one pipeline, so they share it automatically. The material prepasses bucket every pixel by
 /// its material's slot in [`super::layout::MATERIAL_EVALUATIONS_BINDING`], and the dispatch reads each pixel's own
 /// material record for its textures. Material evaluation records one dispatch per entry of
-/// [`RenderInfo::opaque_evaluations`] and [`RenderInfo::transparent_evaluations`].
+/// [`RenderInfo::opaque_evaluations`], and the transparent phase one forward draw per entry of
+/// [`RenderInfo::transparent_evaluations`].
 #[derive(Clone)]
 pub(crate) struct MaterialEvaluation {
 	/// The debug label: the first material's name, and how many more share the dispatch.
@@ -128,9 +128,12 @@ pub struct RenderInfo {
 	/// the alpha test, which also stops the GPU from discarding hidden surfaces early.
 	pub(crate) double_sided_masked_instances: Vec<Instance>,
 	pub(crate) transparent_instances: Vec<Instance>,
+	/// How many slots of the instance table hold records: the scene's entity slots, up to the table's capacity.
+	pub(crate) instance_slots: u32,
 	pub(crate) skinning_dispatches: Vec<SkinningDispatch>,
-	/// One dispatch per displaced instance, which the displacement pass records after skinning.
-	pub(crate) displacement_dispatches: Vec<DisplacementDispatch>,
+	/// The chunks of this frame's displaced instances, which the displacement pass moves in one dispatch after
+	/// skinning.
+	pub(crate) displacement_chunks: u32,
 	/// Copies of new deformed ranges' rest UVs, which neither skinning nor displacement writes. They're recorded before
 	/// the skinning dispatches, and kept across frames until a frame records them.
 	pub(crate) posed_uv_copies: Vec<ghi::BufferCopyDescriptor>,
@@ -162,8 +165,6 @@ impl RenderInfo {
 		self.double_sided_instances.clear();
 		self.double_sided_masked_instances.clear();
 		self.transparent_instances.clear();
-		self.skinning_dispatches.clear();
-		self.displacement_dispatches.clear();
 		self.opaque_evaluation_mask.fill(0);
 		self.transparent_evaluation_mask.fill(0);
 	}

@@ -10,7 +10,7 @@ ContactShadowParameters: struct {
 	max_distance: f32,
 	// How many sun slots hold a shadowed sun.
 	sun_count: u32,
-	// The resolve's switches, which the trace does not read.
+	// Switches the trace does not read; they keep this struct's layout equal to the resolve's.
 	contact_shadows: u32,
 	virtual_shadows: u32,
 	// Turn reversed device depth d into view depth as numerator / (d + offset).

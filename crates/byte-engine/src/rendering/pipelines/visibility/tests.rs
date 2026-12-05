@@ -40,6 +40,7 @@ const OCCLUSION_PYRAMID: &str = "occlusion_pyramid";
 const OCCLUSION_VISIBILITY: &str = "occlusion_visibility";
 const VERTEX_POSITIONS: &str = "vertex_positions";
 const VERTEX_UVS: &str = "vertex_uvs";
+const VERTEX_NORMALS: &str = "vertex_normals";
 const VERTEX_INDICES: &str = "vertex_indices";
 const PRIMITIVE_INDICES: &str = "primitive_indices";
 const MESHLETS: &str = "meshlets";
@@ -58,6 +59,14 @@ const MESHLET_INSTANCE_BITS: u32 = 12;
 const VIEW_OFFSET_SHIFT: u32 = MESHLET_INSTANCE_BITS;
 /// The task payload word that holds the workgroup's work, after the 96 words of packed 12-bit entries and group starts.
 const PAYLOAD_WORK_WORD: usize = 96;
+/// The first task payload word of each lane's instance, by lane.
+const PAYLOAD_INSTANCES: usize = 97;
+/// The first task payload word of each entry's meshlet, by entry.
+const PAYLOAD_MESHLETS: usize = 129;
+/// The first task payload word of each entry's level record, by entry.
+const PAYLOAD_LEVELS: usize = 321;
+/// The words of a task payload.
+const PAYLOAD_WORDS: usize = 513;
 /// The flag of a payload's work word whose lanes each have a work item of their own.
 const PAYLOAD_WORK_SHARED: u32 = 1 << 31;
 /// The flag of the last 12-bit payload entry of a group.
@@ -89,7 +98,7 @@ const TILE_WORKGROUP_SIZE: usize = 64;
 /// Returns the program rather than its `main`, because the program owns every function it calls.
 fn asset_program<'b>(builtins: &'b besl::Builtins, source: &str) -> besl::Program<'b> {
 	let mut root = crate::rendering::shaders::shader_vm_test::with_engine_modules(source);
-	// Baking gives every standalone shader the common helpers, such as `source_over`.
+	// Baking gives every standalone shader the common helpers, such as `octahedral_encode`.
 	root.add(crate::rendering::shaders::common_shader_generator::common_shader_module().to_vec());
 	let program = besl::lex(builtins, root)
 		.expect("Failed to link a visibility shader asset. The most likely cause is an invalid shader declaration.");
@@ -196,6 +205,20 @@ fn visibility_fragment_main_forwards_the_visibility_id() {
 	assert_eq!(descriptors.output(0).expect("visibility output"), Value::U32(id));
 }
 
+/// Verifies the depth copy returns the source depth under each fragment's pixel as the fragment's depth, so the
+/// transparent phase's depth starts as the opaque layer's.
+#[test]
+fn depth_copy_returns_the_source_depth_as_the_fragment_depth() {
+	let program = asset!("depth-copy.besl");
+	let mut depth = Texture::from_texels(2, 1, &[[0.25, 0.0, 0.0, 1.0], [0.75, 0.0, 0.0, 1.0]]);
+	for (pixel, expected) in [([0, 0], 0.25), ([1, 0], 0.75)] {
+		let mut descriptors = program.bindings();
+		descriptors.bind_texture("source_depth", &mut depth);
+		run_at(&program, &mut descriptors, pixel);
+		assert_eq!(descriptors.fragment_depth(), Some(expected), "The depth copied at pixel {pixel:?}");
+	}
+}
+
 /// Verifies every visibility pass compiles with the platform shader compiler, past BESL linking.
 ///
 /// Each entry's settings mirror the asset's `.bead` file.
@@ -235,6 +258,20 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			asset_source!("visibility-fragment.besl"),
 			Settings::fragment(),
 		),
+		(
+			"depth_copy",
+			asset_source!("depth-copy.besl"),
+			Settings::fragment(),
+		),
+		// The transparent phase's forward mesh stage, which feeds the transparent uber shaders.
+		("forward_mesh", asset_source!("forward-mesh.besl"), mesh()),
+		("transparent_ssr_trace", asset_source!("transparent-ssr-trace.besl"), tile()),
+		(
+			"transparent_ssr_composite",
+			asset_source!("transparent-ssr-composite.besl"),
+			Settings::fragment(),
+		),
+		("backdrop", asset_source!("backdrop.besl"), tile()),
 		(
 			"material_offset",
 			asset_source!("material-offset.besl"),
@@ -391,7 +428,7 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		),
 	] {
 		let mut root = crate::rendering::shaders::shader_vm_test::with_engine_modules(&source);
-		// Baking gives every standalone shader the common helpers, such as `source_over`.
+		// Baking gives every standalone shader the common helpers, such as `octahedral_encode`.
 		root.add(crate::rendering::shaders::common_shader_generator::common_shader_module().to_vec());
 		// The bake also declares the tile threshold the material prepasses read.
 		root.add(vec![super::VisibilityFeatures::default().tile_threshold_constant()]);

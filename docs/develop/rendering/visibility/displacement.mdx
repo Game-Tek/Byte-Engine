@@ -46,8 +46,7 @@ moved ones.
 
 The bake assembles one displacement shader, `displacement.uber`, with an arm per
 displacing material, keyed by `displacement_arm_key` as coverage shaders key
-masked materials. Each dispatch pushes the instance, its vertex ranges, and its
-material's arm. A displacing material becomes drawable only once the published
+masked materials. A displacing material becomes drawable only once the published
 shader holds its arm; a development build bakes the shader again when one
 arrives that it lacks.
 
@@ -57,6 +56,34 @@ attribute reconstruction free of material code. Evaluating the displacement
 inline in the mesh shaders, as Unreal's World Position Offset does, would need
 no range, at the price of per-material arms in every stage that reads a
 vertex.
+
+## One dispatch moves every displaced instance
+
+The pass records one dispatch per frame, whatever the number of displaced
+instances. Separate dispatches would each write the resident streams, so the
+GPU would wait for one to finish before it starts the next, and a field of
+small foliage instances would run one short dispatch after another. On the
+quarry scene, moving to one dispatch took the displacement stage from 1.58 ms
+to 1.51 ms and the frame from 27.82 ms to 27.72 ms (M4, 6 interleaved
+rounds, 2026-12-04).
+
+Each frame, `DisplacementFrame` lists a `DisplacementDispatch` per displaced
+instance: its vertex ranges, its material's arm, where its previous positions
+come from, and its first chunk. A chunk is the 64 vertices one workgroup
+moves, and an instance's chunks follow the previous instance's. The pass
+uploads the records and a chunk table, which holds the record of each chunk,
+and dispatches one workgroup per chunk. A workgroup reads its record through
+the table, which is the same for all its threads, so a thread reaches its
+vertex in two loads, without searching the records. Each instance's last chunk
+leaves the threads past its vertex count idle.
+
+The grid is two-dimensional because Vulkan and DirectX 12 guarantee only
+65,535 workgroups in each dimension. A row holds
+`DISPLACEMENT_CHUNKS_PER_ROW` chunks, so a chunk's index is its row times the
+row length plus its workgroup in the row. The records and the table have fixed
+capacities, `MAX_DISPLACEMENT_INSTANCES` and `MAX_DISPLACEMENT_CHUNKS`; an
+instance past either keeps drawing its rest shape, and the first frame that
+drops one logs an error.
 
 ## Culling grows bounds instead of keeping everything
 
@@ -82,7 +109,13 @@ without its record changing.
 - Keep `UNBOUNDED_DEFORMATION` for posed skinned instances only; a displaced
   one has a bound.
 - Write the previous positions in every frame that moves an instance, so the
-  velocity stage measures this frame's motion.
+  motion material evaluation writes is this frame's.
+- Record one displacement dispatch per frame. Give a new per-instance value a
+  field of `DisplacementDispatch`, not a dispatch or a push constant of its own.
+- Keep the constants and records in `layouts/displacement.besl` equal to
+  their Rust mirrors: `DISPLACEMENT_CHUNK_VERTICES` to `DISPLACEMENT_WORKGROUP`
+  in `shader_generator.rs`, and `DISPLACEMENT_CHUNKS_PER_ROW`, the buffer
+  lengths, and `DisplacementDispatch` to those in `geometry/displacement.rs`.
 - Leave displaced instances out of the ray-traced scene, whose acceleration
   structures hold their rest shape.
 
@@ -91,7 +124,11 @@ without its record changing.
 - The displacement tests in `shader_generator/tests.rs` check that the shader
   links, compiles through the platform compiler, refuses inputs a vertex
   lacks, keeps only displacing materials, and, in the BESL VM, moves a vertex
-  of a scaled, translated instance to the expected object-space position.
+  of a scaled, translated instance to the expected object-space position,
+  reaching it through the chunk table.
+- The tests in `geometry/displacement.rs` check that each instance's chunks
+  follow the previous instance's, that the table names each chunk's record,
+  and that an instance past either capacity is refused.
 - `task_main_culls_displaced_instances_by_bounds_grown_by_their_displacement_bound`
   in `visibility/tests.rs` checks the grown culling.
 - The BEMA handler's `displacement_needs_a_bound` and the MaterialX

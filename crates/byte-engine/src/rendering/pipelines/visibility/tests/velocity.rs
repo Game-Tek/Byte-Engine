@@ -1,27 +1,76 @@
-//! The velocity stage's contract: each pixel's motion since the previous frame, without jitter, in pixels, and the
-//! surface's previous linear depth. See the `Velocity` target in the rendering reference.
+//! The motion contract every writer of `Velocity` shares: each pixel's motion since the previous frame, without jitter,
+//! in pixels. Material evaluation and each mode's background writer call the functions of `layouts/velocity.besl`,
+//! which these tests run in the BESL VM. See the `Velocity` target in the rendering reference.
 
-use besl::vm::{Place, Texture, Value};
+use besl::vm::{ExecutableProgram, Value};
 use math::{Degrees, Point, UnitVector};
 use utils::Extent;
 
-use super::super::layout::ShaderMeshletData;
-use super::super::render_pass::{VelocityShaderParameters, velocity_shader_parameters};
-use super::{
-	FIXTURE_TABLE_LENGTH, IDENTITY_AFFINE_MATRIX, MESH_DATA, MESH_DISPATCH_WORK, MESH_LEVELS, MESHLETS, PRIMITIVE_INDICES,
-	TILE_WORKGROUP_SIZE, TILE_WORKGROUP_WIDTH, VERTEX_INDICES, VERTEX_POSITIONS, VISIBILITY, asset_program, identity_work,
-	visibility_texture, run_workgroup_containing, write_meshlet,
-};
-use crate::rendering::shaders::shader_vm_test::{asset_source, compile, empty_image, rgba};
+use super::super::render_pass::{MotionParameters, motion_parameters};
+use super::{FIXTURE_TABLE_LENGTH, IDENTITY_AFFINE_MATRIX};
+use crate::rendering::shaders::shader_vm_test::{compile, empty_image, link_program, rgba, run_at};
 use crate::rendering::{Sink, View};
 
 const EXTENT: u32 = 8;
 /// The depth of the wall the fixture camera faces, in meters.
 const WALL_Z: f32 = 2.0;
 
+/// A stand-in for a writer of motion: the surface motion of one model-space point of an instance in red and green,
+/// as material evaluation computes it from the transform the transform store kept in the previous frame, and the
+/// background motion of the pixel in blue and alpha, as the background writers compute it.
+const MOTION_TEST_SOURCE: &str = r#"
+use ::byte_engine::rendering::visibility::layouts::velocity::*;
+
+MotionFixture: struct {
+	model: mat4x3f,
+	stored_model: mat4x3f,
+	jittered_view_projection: mat4f,
+	model_point: vec3f,
+}
+
+MotionTest: layer {
+	motion_parameters: descriptor<{ type: MotionParameters, binding: 0, access: read }>;
+	fixture: descriptor<{ type: MotionFixture, binding: 1, access: read }>;
+	motion_output: descriptor<{ type: StorageImage, binding: 2, access: write }>;
+}
+
+main: fn (input: StageInput, test: MotionTest) -> void {
+	let extent: vec2f = vec2f(8.0, 8.0);
+	let point: vec3f = test.fixture.model_point;
+	let model_point: vec4f = vec4f(point.x, point.y, point.z, 1.0);
+	// The previous frame's transform store turned the stored model by that frame's view.
+	let stored: mat4f = clip_from_model(test.motion_parameters.previous_view_projection, test.fixture.stored_model);
+	let clip_before: mat4f = previous_clip_from_model(
+		test.motion_parameters.previous_transforms_valid,
+		stored,
+		test.motion_parameters.previous_view_projection,
+		test.fixture.model
+	);
+	let world_point: vec3f = test.fixture.model * model_point;
+	let surface: vec2f = surface_motion(
+		test.fixture.jittered_view_projection * vec4f(world_point.x, world_point.y, world_point.z, 1.0),
+		test.motion_parameters.jitter,
+		clip_before * model_point,
+		extent
+	);
+	let background: vec2f = background_motion(
+		test.motion_parameters.background_to_previous_clip,
+		test.motion_parameters.jitter,
+		input.thread_id,
+		extent
+	);
+	write(test.motion_output, input.thread_id, vec4f(surface.x, surface.y, background.x, background.y));
+}
+"#;
+
 /// The fixture camera at the origin, looking along +Z.
 fn camera() -> View {
 	View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::origin(), UnitVector::z_axis())
+}
+
+/// The fixture camera moved 0.1 m right of [`camera`].
+fn camera_moved_right() -> View {
+	View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::new(0.1, 0.0, 0.0), UnitVector::z_axis())
 }
 
 /// Where `view` shows the world point `point` on the fixture image, in pixels, x right and y down.
@@ -37,209 +86,180 @@ fn matrix(value: ghi::pod::Mat4f) -> Value {
 	Value::Mat4F(bytemuck::cast(columns))
 }
 
-/// Returns the wall's affine model matrix, translated by `offset`.
+/// Returns the buffer bound as `motion_parameters` in `program`, holding `parameters`.
+pub(super) fn motion_parameter_buffer(program: &ExecutableProgram, parameters: MotionParameters) -> besl::vm::Buffer {
+	let mut buffer = program.buffer("motion_parameters");
+	for (member, value) in [
+		("current_view_projection", matrix(parameters.current_view_projection)),
+		("previous_view_projection", matrix(parameters.previous_view_projection)),
+		("background_to_previous_clip", matrix(parameters.background_to_previous_clip)),
+		("jitter", Value::Vec2F(parameters.jitter)),
+		("instance_slots", Value::U32(parameters.instance_slots)),
+		("previous_transforms_valid", Value::U32(parameters.previous_transforms_valid)),
+		("writes_motion", Value::U32(parameters.writes_motion)),
+	] {
+		buffer.write(member, value).expect("motion parameters");
+	}
+	buffer
+}
+
+/// Returns an affine model matrix translated by `offset`.
 fn translated(offset: [f32; 3]) -> [f32; 12] {
 	let mut model = IDENTITY_AFFINE_MATRIX;
 	model[9..12].copy_from_slice(&offset);
 	model
 }
 
-/// Runs the velocity stage at `pixel` over a wall at [`WALL_Z`] that fills the image, drawn with the model translated by
-/// `model_offset` this frame and by `previous_offset` in the previous frame, from `sink` whose previous frame rendered
-/// from `previous`. A `None` previous offset leaves the previous model zero, as an instance's first frame has it.
-fn run_velocity(
-	sink: &Sink,
-	previous: View,
-	model_offset: [f32; 3],
-	previous_offset: Option<[f32; 3]>,
-	pixel: [u32; 2],
-) -> [f32; 4] {
-	run_velocity_after(sink, previous, model_offset, previous_offset, true, WALL_Z, pixel)
-}
-
-/// Runs [`run_velocity`] for a frame whose previous frame stored its models when `previous_models_valid` holds, and
-/// skipped the velocity stage otherwise, with every pixel's depth at view depth `depth_z`.
-fn run_velocity_after(
-	sink: &Sink,
-	previous: View,
-	model_offset: [f32; 3],
-	previous_offset: Option<[f32; 3]>,
-	previous_models_valid: bool,
-	depth_z: f32,
-	pixel: [u32; 2],
-) -> [f32; 4] {
-	let builtins = besl::Builtins::new();
-	let program = compile(&asset_program(&builtins, &asset_source("visibility/velocity.besl")));
-	let parameters: VelocityShaderParameters =
-		velocity_shader_parameters(sink, previous, FIXTURE_TABLE_LENGTH as u32, previous_models_valid);
-	let mut parameter_buffer = program.buffer("parameters");
-	for (member, value) in [
-		("clip_to_world", matrix(parameters.clip_to_world)),
-		("current_view_projection", matrix(parameters.current_view_projection)),
-		("previous_view_projection", matrix(parameters.previous_view_projection)),
-		("background_to_previous_clip", matrix(parameters.background_to_previous_clip)),
-		("jitter", Value::Vec2F(parameters.jitter)),
-		("instance_capacity", Value::U32(parameters.instance_capacity)),
-		("far", Value::F32(parameters.far)),
-		("previous_models_valid", Value::U32(parameters.previous_models_valid)),
-	] {
-		parameter_buffer.write(member, value).expect("velocity parameters");
-	}
-
-	// One triangle, far wider than the view, on the plane z = WALL_Z in object space.
-	let vertices = [[-50.0, -50.0, WALL_Z], [50.0, -50.0, WALL_Z], [0.0, 50.0, WALL_Z]];
-	let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
-	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
-	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, vertices.len());
-	for (index, vertex) in vertices.into_iter().enumerate() {
-		positions.write(index, Value::Vec3F(vertex)).expect("wall vertex");
-		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
-		primitive_indices
-			.write(index, Value::U8(index as u8))
-			.expect("triangle index");
-	}
-	let mut meshlets = program.array_buffer(MESHLETS, 1);
-	write_meshlet(
-		&mut meshlets,
-		0,
-		ShaderMeshletData::new(0, 0, [3, 1], [0.0; 4], [0.0; 4], [0.0, 0.0, -1.0], 2.0),
-	);
-	let mut mesh_levels = program.array_buffer(MESH_LEVELS, 1);
-	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-	meshes
-		.write(Place::from(0).member("model"), Value::Mat4x3F(translated(model_offset)))
-		.expect("mesh model matrix");
-	let mut previous_models = program.array_buffer("previous_models", FIXTURE_TABLE_LENGTH);
-	if let Some(offset) = previous_offset {
-		previous_models
-			.write(0, Value::Mat4x3F(translated(offset)))
-			.expect("previous model");
-	}
-	let mut previous_positions = program.array_buffer("previous_vertex_positions", vertices.len());
-
-	// The wall moves along x and y only, so its depth stays WALL_Z, and the jittered view gives every pixel the same
-	// device depth.
-	let device_depth = {
-		let clip = sink.jittered_view().view_projection() * maths_rs::Vec4f::new(0.0, 0.0, depth_z, 1.0);
-		clip.z / clip.w
-	};
-	let mut depth = Texture::from_texels(
-		EXTENT,
-		EXTENT,
-		&vec![[device_depth, 0.0, 0.0, 1.0]; (EXTENT * EXTENT) as usize],
-	);
-	// Every pixel shows triangle zero of meshlet zero of instance zero.
-	let mut visibility = visibility_texture(EXTENT, |_| 0);
-	let mut work = identity_work(&program, 1);
-	let mut output = empty_image(EXTENT, EXTENT);
-	let mut reactive = empty_image(EXTENT, EXTENT);
-
-	let mut descriptors = program.bindings();
-	descriptors.bind_buffer("parameters", &mut parameter_buffer);
-	descriptors.bind_buffer(MESH_DATA, &mut meshes);
-	descriptors.bind_buffer(MESHLETS, &mut meshlets);
-	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
-	descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
-	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
-	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
-	descriptors.bind_buffer("previous_models", &mut previous_models);
-	descriptors.bind_buffer("previous_vertex_positions", &mut previous_positions);
-	descriptors.bind_texture("depth", &mut depth);
-	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut work);
-	descriptors.bind_image(VISIBILITY, &mut visibility);
-	descriptors.bind_image("velocity_output", &mut output);
-	descriptors.bind_image("reactive_output", &mut reactive);
-	run_workgroup_containing::<TILE_WORKGROUP_SIZE>(&program, descriptors, TILE_WORKGROUP_WIDTH, pixel);
-	rgba(&output, pixel)
-}
-
 fn sink(jitter: [f32; 2]) -> Sink {
 	Sink::new(camera(), Extent::rectangle(EXTENT, EXTENT), 0).with_jitter(jitter)
 }
 
-/// A still camera and a still wall give no motion, whatever the jitter, and the wall's previous depth.
+/// The `Frame` struct names one fixture frame: the sink and the view its previous frame rendered from, the instance's
+/// model this frame and the one the previous frame's transform store turned, and whether the store holds the previous
+/// frame's transforms.
+struct Frame {
+	sink: Sink,
+	previous: View,
+	model_offset: [f32; 3],
+	/// `None` leaves the stored model zero, as an instance's first frame has it.
+	stored_offset: Option<[f32; 3]>,
+	previous_transforms_valid: bool,
+}
+
+impl Frame {
+	/// A frame of `sink` after one from `previous`, with an instance that stood still at the origin.
+	fn still(sink: Sink, previous: View) -> Self {
+		Self {
+			sink,
+			previous,
+			model_offset: [0.0; 3],
+			stored_offset: Some([0.0; 3]),
+			previous_transforms_valid: true,
+		}
+	}
+
+	/// Runs the stand-in at `pixel` for the model-space point `point` and returns its surface motion and its
+	/// background motion.
+	fn run(&self, point: [f32; 3], pixel: [u32; 2]) -> ([f32; 2], [f32; 2]) {
+		let builtins = besl::Builtins::new();
+		let program = compile(&link_program(&builtins, MOTION_TEST_SOURCE, "the motion test shader"));
+		let parameters = motion_parameters(
+			&self.sink,
+			self.previous,
+			FIXTURE_TABLE_LENGTH as u32,
+			self.previous_transforms_valid,
+			true,
+		);
+		let mut parameter_buffer = motion_parameter_buffer(&program, parameters);
+		let mut fixture = program.buffer("fixture");
+		fixture
+			.write("model", Value::Mat4x3F(translated(self.model_offset)))
+			.expect("model");
+		fixture
+			.write("stored_model", Value::Mat4x3F(self.stored_offset.map_or([0.0; 12], translated)))
+			.expect("stored model");
+		fixture
+			.write("jittered_view_projection", matrix(self.sink.jittered_view().view_projection().into()))
+			.expect("jittered view projection");
+		fixture.write("model_point", Value::Vec3F(point)).expect("model point");
+		let mut output = empty_image(EXTENT, EXTENT);
+
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer("motion_parameters", &mut parameter_buffer);
+		descriptors.bind_buffer("fixture", &mut fixture);
+		descriptors.bind_image("motion_output", &mut output);
+		run_at(&program, &mut descriptors, pixel);
+		let [surface_x, surface_y, background_x, background_y] = rgba(&output, pixel);
+		([surface_x, surface_y], [background_x, background_y])
+	}
+}
+
+/// Asserts `motion` is `expected` within a thousandth of a pixel.
+fn assert_motion(motion: [f32; 2], expected: [f32; 2]) {
+	assert!(
+		(motion[0] - expected[0]).abs() < 1e-3 && (motion[1] - expected[1]).abs() < 1e-3,
+		"expected {expected:?}, found {motion:?}"
+	);
+}
+
+/// A still camera and a still wall give no motion, whatever the jitter, at the surface and on the background.
 #[test]
 fn a_still_scene_has_no_velocity_under_any_jitter() {
 	for jitter in [[0.25, -0.125], [-0.375, 0.4]] {
-		let velocity = run_velocity(&sink(jitter), camera(), [0.0; 3], Some([0.0; 3]), [3, 5]);
-		assert!(
-			velocity[0].abs() < 1e-3 && velocity[1].abs() < 1e-3,
-			"{jitter:?}: {velocity:?}"
-		);
-		assert!(
-			(velocity[2] - WALL_Z).abs() < 1e-3 && (velocity[3] - WALL_Z).abs() < 1e-3,
-			"{velocity:?}"
-		);
+		let (surface, background) = Frame::still(sink(jitter), camera()).run([0.3, -0.2, WALL_Z], [3, 5]);
+		assert_motion(surface, [0.0, 0.0]);
+		assert_motion(background, [0.0, 0.0]);
 	}
 }
 
-/// A wall that moved 0.1 m right since the previous frame moves each pixel by where the camera shows that step.
+/// A wall that moved 0.1 m right since the previous frame moves its points by where the camera shows that step.
 #[test]
 fn a_moving_wall_moves_its_pixels_by_its_projected_step() {
-	let pixel = [4, 4];
-	let velocity = run_velocity(&sink([0.2, 0.3]), camera(), [0.1, 0.0, 0.0], Some([0.0; 3]), pixel);
-	// The surface point under the pixel, found without jitter, and where it stood in the previous frame.
+	let frame = Frame {
+		model_offset: [0.1, 0.0, 0.0],
+		..Frame::still(sink([0.2, 0.3]), camera())
+	};
+	let (surface, _) = frame.run([0.0, 0.0, WALL_Z], [4, 4]);
 	let step = pixel_of(camera(), [0.1, 0.0, WALL_Z])[0] - pixel_of(camera(), [0.0, 0.0, WALL_Z])[0];
 	assert!(step > 0.1, "{step}");
-	assert!((velocity[0] - step).abs() < 1e-3, "expected {step}, found {velocity:?}");
-	assert!(velocity[1].abs() < 1e-3, "{velocity:?}");
+	assert_motion(surface, [step, 0.0]);
 }
 
-/// An instance's first frame, which has no previous model yet, stands where it stands now. After a frame that skipped
-/// the stage, the stored models are an older frame's, so a moved wall counts as still.
+/// An instance's first frame, which has no previous model yet, stands where it stands now. After a frame that wrote no
+/// motion, the stored transforms are an older frame's, so a moved wall counts as still.
 #[test]
 fn an_instance_without_a_previous_model_has_no_velocity() {
-	let first_frame = run_velocity(&sink([0.2, 0.3]), camera(), [0.1, 0.0, 0.0], None, [4, 4]);
-	let after_skip = run_velocity_after(
-		&sink([0.0, 0.0]),
-		camera(),
-		[0.1, 0.0, 0.0],
-		Some([0.0; 3]),
-		false,
-		WALL_Z,
-		[4, 4],
-	);
-	for velocity in [first_frame, after_skip] {
-		assert!(velocity[0].abs() < 1e-3 && velocity[1].abs() < 1e-3, "{velocity:?}");
+	let moved = Frame {
+		model_offset: [0.1, 0.0, 0.0],
+		..Frame::still(sink([0.2, 0.3]), camera())
+	};
+	let first_frame = Frame {
+		stored_offset: None,
+		..moved
+	};
+	let after_no_motion = Frame {
+		previous_transforms_valid: false,
+		..Frame {
+			model_offset: [0.1, 0.0, 0.0],
+			..Frame::still(sink([0.0, 0.0]), camera())
+		}
+	};
+	for frame in [first_frame, after_no_motion] {
+		assert_motion(frame.run([0.0, 0.0, WALL_Z], [4, 4]).0, [0.0, 0.0]);
 	}
 }
 
-/// A static mesh reprojects directly from the depth buffer (skipping visibility-buffer triangle chasing): a still
-/// camera gives zero motion at any depth, and a moving camera moves each pixel by the projected motion of its depth.
+/// A camera that stepped 0.1 m left moves a still wall's points right by the projected step at their depth, and the
+/// background, which shows directions, not at all.
 #[test]
-fn depth_off_the_triangle_takes_the_triangle_motion() {
-	let previous = View::new_perspective(
-		Degrees::new(60.0),
-		1.0,
-		0.1,
-		100.0,
-		Point::new(0.1, 0.0, 0.0),
-		UnitVector::z_axis(),
-	);
-	let pixel = [1, 6];
-	let far_z = WALL_Z * 3.0;
-	let far_moved = run_velocity_after(&sink([0.0, 0.0]), previous, [0.0; 3], Some([0.0; 3]), true, far_z, pixel);
-	let expected_step = pixel_of(camera(), [0.1, 0.0, far_z])[0] - pixel_of(camera(), [0.0, 0.0, far_z])[0];
-	assert!(
-		(far_moved[0] - expected_step).abs() < 1e-3 && far_moved[1].abs() < 1e-3,
-		"expected {expected_step}, got {far_moved:?}"
-	);
-	let still = run_velocity_after(&sink([0.0, 0.0]), camera(), [0.0; 3], Some([0.0; 3]), true, far_z, pixel);
-	assert!(still[0].abs() < 1e-3 && still[1].abs() < 1e-3, "{still:?}");
+fn a_moving_camera_moves_still_pixels_by_their_depth() {
+	for depth in [WALL_Z, WALL_Z * 3.0] {
+		let (surface, background) = Frame::still(sink([0.0, 0.0]), camera_moved_right()).run([0.0, 0.0, depth], [4, 4]);
+		let step = pixel_of(camera(), [0.1, 0.0, depth])[0] - pixel_of(camera(), [0.0, 0.0, depth])[0];
+		assert_motion(surface, [step, 0.0]);
+		assert_motion(background, [0.0, 0.0]);
+	}
 }
 
-/// A camera that stepped 0.1 m left moves a still wall's pixels right by the same projected step.
+/// A camera that turned moves the background by where the previous camera showed each pixel's direction.
 #[test]
-fn a_moving_camera_moves_still_pixels() {
-	let previous = View::new_perspective(
+fn a_turning_camera_moves_the_background() {
+	let turned = View::new_perspective(
 		Degrees::new(60.0),
 		1.0,
 		0.1,
 		100.0,
-		Point::new(0.1, 0.0, 0.0),
-		UnitVector::z_axis(),
+		Point::origin(),
+		math::Vector::new(0.1, 0.0, 1.0).normalized().unwrap(),
 	);
-	let velocity = run_velocity(&sink([0.0, 0.0]), previous, [0.0; 3], Some([0.0; 3]), [4, 4]);
-	let step = pixel_of(camera(), [0.1, 0.0, WALL_Z])[0] - pixel_of(camera(), [0.0, 0.0, WALL_Z])[0];
-	assert!((velocity[0] - step).abs() < 1e-3, "expected {step}, found {velocity:?}");
+	let pixel = [4, 4];
+	let (_, background) = Frame::still(sink([0.0, 0.0]), turned).run([0.0, 0.0, WALL_Z], pixel);
+	// The direction through the pixel's center, far along it, as the previous camera showed it.
+	let center = [pixel[0] as f32 + 0.5, pixel[1] as f32 + 0.5];
+	let ndc = [center[0] / EXTENT as f32 * 2.0 - 1.0, 1.0 - center[1] / EXTENT as f32 * 2.0];
+	let far = math::inverse(camera().view_projection()) * maths_rs::Vec4f::new(ndc[0], ndc[1], 1.0e-6, 1.0);
+	let direction = [far.x / far.w, far.y / far.w, far.z / far.w];
+	let shown_before = pixel_of(turned, direction);
+	assert_motion(background, [center[0] - shown_before[0], center[1] - shown_before[1]]);
+	assert!(background[0].abs() > 0.1, "{background:?}");
 }

@@ -108,7 +108,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		};
 		self.instances_lod_view = lod_view;
 		if self.instances_stale || moved || std::mem::take(&mut self.instances_moved) {
-			let updated = self.update_active_instances(frame, lod_view, !self.instances_stale, alley);
+			let updated = self.update_active_instances(lod_view, !self.instances_stale, alley);
 			self.instances_stale = updated.outdated;
 			self.virtual_shadow_changes = range_union(self.virtual_shadow_changes.clone(), updated.records.clone());
 			for stale in &mut self.stale_records {
@@ -121,6 +121,16 @@ impl PipelineManager for VisibilityPipelineManager {
 			// Nothing the instances are made from changed, so the frame draws the ones it has.
 			self.mesh_residencies
 				.repeat_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
+		}
+		// Skinned and displaced instances move their vertices every frame, without a rebuild. Their bounds change with
+		// them, so the virtual shadow map's pages over them are drawn again.
+		let (rewritten, moved) = self.deform_instances(frame);
+		self.virtual_shadow_changes = range_union(
+			self.virtual_shadow_changes.clone(),
+			range_union(rewritten.clone(), moved),
+		);
+		for stale in &mut self.stale_records {
+			*stale = range_union(stale.clone(), rewritten.clone());
 		}
 		// Every frame sequence has its own copy of the instance table, so each takes what changed since its last frame.
 		let stale = std::mem::replace(&mut self.stale_records[sequence], 0..0);
@@ -517,6 +527,16 @@ impl PipelineManager for VisibilityPipelineManager {
 		let visibility = render_pass_builder.create_render_target(
 			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Visibility"),
 		);
+		// The transparent draw's nearest blended surface, resolved in tile memory so it never writes `Depth`.
+		let transparent_depth = render_pass_builder.create_transient_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil)
+				.name("Transparent Depth"),
+		);
+		// The blended layer's visibility IDs, which only a frame that takes screen queries stores to `Visibility`.
+		let transparent_visibility = render_pass_builder.create_transient_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget).name("Transparent Visibility"),
+		);
+		let transparent_reflections = create_transparent_reflection_targets(render_pass_builder);
 		render_pass_builder.alias("Depth", "depth");
 		render_pass_builder.alias("Lit", "main");
 		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
@@ -532,7 +552,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let sun_visibility = create_sun_visibility_targets(render_pass_builder, self.settings.features().shadowed_suns);
 		let ambient_occlusion = create_ambient_occlusion_targets(render_pass_builder);
 		let fog_light = create_fog_light_target(render_pass_builder);
-		let backdrop = create_backdrop_targets(render_pass_builder);
+		let backdrop = create_backdrop_target(render_pass_builder);
 		let subsurface = self
 			.settings
 			.features()
@@ -567,6 +587,9 @@ impl PipelineManager for VisibilityPipelineManager {
 				lit,
 				depth,
 				visibility: visibility.into(),
+				transparent_depth: transparent_depth.into(),
+				transparent_visibility: transparent_visibility.into(),
+				transparent_reflections,
 				indirect_diffuse,
 				diffuse_radiance,
 				surfels,

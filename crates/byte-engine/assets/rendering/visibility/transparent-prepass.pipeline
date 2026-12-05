@@ -1,0 +1,1 @@
+{"name":"Transparent Prepass","kind":{"type":"raster","shaders":["byte_engine/rendering/visibility/meshlet-task.besl","byte_engine/rendering/visibility/visibility-mesh.besl","byte_engine/rendering/visibility/visibility-fragment.besl"],"push_constants":[{"offset":0,"size":40}],"attachments":[{"format":"u32"},{"format":"rg11b10_float","writes":false},{"format":"depth32"}]}}

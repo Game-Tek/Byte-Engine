@@ -379,7 +379,7 @@ impl BEMAAssetHandler {
 				let values = variant.variable_values().collect::<Vec<_>>();
 				Ok((
 					shaders.iter().map(|(stage, id)| (*stage, id.as_str())).collect(),
-					generator.specializations(variant.alpha_mode, &values),
+					generator.specializations(&values),
 				))
 			})
 			.collect::<Result<Vec<_>, LoadErrors>>()?;

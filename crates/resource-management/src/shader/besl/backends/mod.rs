@@ -247,6 +247,15 @@ const FRAGMENT_PIXEL_FRAGMENT: &str = r#"
 	}
 "#;
 
+/// A fragment that returns its depth before its color, which every backend must write to its native depth output
+/// while the color keeps location 0.
+#[cfg(test)]
+const FRAGMENT_DEPTH_OUTPUT_FRAGMENT: &str = r#"
+	main: fn (input: StageInput) -> output { depth: f32, color: vec4f } {
+		return { depth: 0.25, color: vec4f(1.0, 0.0, 0.0, 1.0) };
+	}
+"#;
+
 /// A compute shader that reads one layer of a `StorageImageArray` and writes another, with its size and bounds guard,
 /// which every backend must lower to one native 2D-array image.
 #[cfg(test)]

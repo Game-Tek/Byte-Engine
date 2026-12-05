@@ -81,25 +81,17 @@ impl MaterialReconstructionFeatures {
 /// before the material body runs.
 pub(super) fn material_evaluation_prefix_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
 	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_LIST_SOURCE);
-	statements.extend(material_surface_statements(features));
+	statements.extend(material_surface_statements(features, false));
 	statements
 }
 
-/// Statements that start an uber evaluation shader's thread: the opaque phase's workgroup window of indirect diffuse
-/// texels, then the thread's own pixel of its tile and the arm key of its material, `material_arm`. An opaque shader's
-/// thread then returns at a pixel the phase's other shader shades; `translucent_arm_bit` and `clears_background` are
-/// declared first.
-pub(super) fn material_evaluation_tile_statements(transparent: bool) -> Vec<Node<'static>> {
-	let mut statements = Vec::new();
-	// Only opaque surfaces read indirect diffuse light, so only the opaque shader loads the window and waits for it.
-	if !transparent {
-		statements.extend(material_evaluation_tile_window_statements());
-	}
+/// Statements that start an opaque uber shader's thread: the workgroup window of indirect diffuse texels, then the
+/// thread's own pixel of its tile and the arm key of its material, `material_arm`. The thread then returns at a pixel
+/// the other opaque shader shades; `translucent_arm_bit` and `clears_background` are declared first.
+pub(super) fn material_evaluation_tile_statements() -> Vec<Node<'static>> {
+	let mut statements = material_evaluation_tile_window_statements();
 	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TILE_SOURCE));
-	// The transparent phase's shaders return by their arms instead: the pixels they skip include the opaque layer's.
-	if !transparent {
-		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TILE_KIND_SOURCE));
-	}
+	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TILE_KIND_SOURCE));
 	statements
 }
 
@@ -108,12 +100,23 @@ pub(super) fn material_evaluation_tile_window_statements() -> Vec<Node<'static>>
 	parse_besl_statements(MATERIAL_EVALUATION_TILE_WINDOW_SOURCE)
 }
 
-/// Statements that reconstruct the pixel's surface from the visibility buffer, the attributes `features` asks for,
-/// and the material outputs' defaults. A pixel source runs first.
-pub(super) fn material_surface_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
-	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_PREFIX_SOURCE);
+/// Statements that rebuild the pixel's surface, the attributes `features` asks for, and the material outputs' defaults.
+/// `forward` picks the forward shader's prefix, which reads the rasterizer's interpolated attributes, over the one that
+/// reconstructs them from the visibility buffer after a pixel source.
+pub(super) fn material_surface_statements(features: MaterialReconstructionFeatures, forward: bool) -> Vec<Node<'static>> {
+	let (prefix, uv) = if forward {
+		(MATERIAL_FORWARD_PREFIX_SOURCE, MATERIAL_FORWARD_UV_SOURCE)
+	} else {
+		(MATERIAL_EVALUATION_PREFIX_SOURCE, MATERIAL_EVALUATION_UV_SOURCE)
+	};
+	let mut statements = parse_besl_statements(prefix);
+	// Opaque evaluation writes the pixel's motion while the triangle it rebuilt is still live; the forward shaders draw
+	// the blended layer, which `Velocity` doesn't hold.
+	if !forward {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_MOTION_SOURCE));
+	}
 	if features.needs_uv() {
-		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_UV_SOURCE));
+		statements.extend(parse_besl_statements(uv));
 	}
 	if features.needs_tangent_frame() {
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TANGENT_SOURCE));
@@ -223,12 +226,13 @@ pub(super) fn lit_fragment_output(location: u8) -> Node<'static> {
 /// Statements that light the material outputs and write the shown debug views, without the code of every feature
 /// `visibility_features` leaves out. An uber shader's scope reads the indirect diffuse taps from its tile window.
 /// When `fragment_output` is `true`, the lit color is written to the `lit_output` fragment attachment instead of the
-/// `lit_map` storage image. When `include_local_lights` is `false`, the clustered local-light loop is omitted because
-/// deferred mode evaluates local lights in a separate additive draw.
+/// `lit_map` storage image. When `transparent_reflections` is `true`, the specular reflection is left out of the lit
+/// color and handed to the transparent phase's half-resolution trace instead. When `include_local_lights` is `false`,
+/// the clustered local-light loop is omitted because deferred mode evaluates local lights in a separate additive draw.
 pub(super) fn material_lighting_statements(
 	visibility_features: VisibilityFeatures,
 	fragment_output: bool,
-	deferred_transparent_ssr: bool,
+	transparent_reflections: bool,
 	include_local_lights: bool,
 ) -> Vec<Node<'static>> {
 	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE);
@@ -236,8 +240,8 @@ pub(super) fn material_lighting_statements(
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE));
 	}
 	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE));
-	statements.extend(parse_besl_statements(if deferred_transparent_ssr {
-		MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE
+	statements.extend(parse_besl_statements(if transparent_reflections {
+		MATERIAL_REFLECTION_TRANSPARENT_SOURCE
 	} else {
 		MATERIAL_REFLECTION_INLINE_SOURCE
 	}));

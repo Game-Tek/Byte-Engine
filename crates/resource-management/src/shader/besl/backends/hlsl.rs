@@ -596,11 +596,18 @@ mod tests {
 				&[],
 			),
 			(
+				"fragment-depth-output",
+				ShaderTypes::Fragment,
+				FRAGMENT_DEPTH_OUTPUT_FRAGMENT,
+				&["out float _besl_output_depth : SV_Depth", "out float4 _besl_output_color : SV_Target0"],
+				&["SV_Target1"],
+			),
+			(
 				"structural-position",
 				ShaderTypes::Vertex,
 				STRUCTURAL_POSITION_VERTEX,
 				&[
-					"out float4 _besl_interface_position : SV_Position",
+					"out precise float4 _besl_interface_position : SV_Position",
 					"float4 position=float4(float(_besl_stage_vertex_index),0.0,0.0,1.0);",
 					"_besl_interface_position=position;",
 				],
@@ -1233,7 +1240,7 @@ mod tests {
 		);
 		assert_string_contains!(
 			shader,
-			"struct VertexOutput{float4 position : SV_Position;float2 out_uv : TEXCOORD2;};"
+			"struct VertexOutput{precise float4 position : SV_Position;float2 out_uv : TEXCOORD2;};"
 		);
 		assert_string_contains!(
 			shader,
@@ -1269,7 +1276,7 @@ mod tests {
 			&ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32)),
 		);
 		assert_string_contains!(shader, "struct ObjectPayload{uint32_t meshlet_indices[32];};");
-		assert_string_contains!(shader, "struct VertexOutput{float4 position : SV_Position;};");
+		assert_string_contains!(shader, "struct VertexOutput{precise float4 position : SV_Position;};");
 		assert_string_contains!(shader, "struct PrimitiveOutput{");
 		assert_string_contains!(shader, "uint32_t render_target_array_index : SV_RenderTargetArrayIndex;");
 		assert_string_contains!(shader, "nointerpolation uint32_t out_instance_index : TEXCOORD0;");

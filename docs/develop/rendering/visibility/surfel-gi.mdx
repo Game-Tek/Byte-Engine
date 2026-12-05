@@ -113,6 +113,13 @@ pass stores the shells it picked in the surfel's state, and `surfel-scatter`
 visits the same cells in the same order and lists the same shells, so every
 count the scan reads matches the entries the scatter writes.
 
+An entry holds the surfel's slot in its low 24 bits. In the cell of the
+surfel's center, the scatter also sets `SURFEL_ENTRY_OWN_CELL`. The resolve
+keeps a cell's own surfels alive while the cell isn't crowded, and the flag
+tells it which they are without a read of each surfel's state, a read that
+waited on the entry read before it. Every reader of the lists masks the slot
+with `SURFEL_SLOT_MASK`.
+
 The limit used to stop the walk after the first 32 cells in grid order: the
 finer cascade first, then by z, y, and x. A surfel near a cascade's corner,
 which can reach 75 cells, then lost the cells along one edge of its disc,

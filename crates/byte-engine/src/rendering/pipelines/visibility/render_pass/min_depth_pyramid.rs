@@ -1,7 +1,6 @@
 //! Positive linear view depth, reduced into a nearest-surface pyramid that screen-space passes share.
 //!
-//! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::contact_shadows::ContactShadowPass`],
-//! [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::indirect::ssgi::SsgiPass`] read
+//! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::indirect::ssgi::SsgiPass`] read
 //! [`MinDepthPyramidPass::min_depth_pyramid`] and [`MinDepthPyramidPass::view_data`].
 
 use ghi::context::ContextCreate as _;
@@ -170,7 +169,7 @@ pub(crate) fn screen_view_data(sink: &Sink, extent: Extent) -> ScreenViewData {
 		width > 0.0 && height > 0.0 && projection_x > 0.0 && projection_y > 0.0,
 		"Screen-space camera constants are invalid. The most likely cause is an empty target or a non-perspective sink."
 	);
-	let (depth_unproject_numerator, depth_unproject_denominator_offset) = depth_unprojection(&view);
+	let (depth_unproject_numerator, depth_unproject_denominator_offset) = view.depth_unprojection();
 	ScreenViewData {
 		pixel_to_ray_mul: [2.0 / (width * projection_x), -2.0 / (height * projection_y)],
 		pixel_to_ray_add: [
@@ -183,20 +182,6 @@ pub(crate) fn screen_view_data(sink: &Sink, extent: Extent) -> ScreenViewData {
 		depth_unproject_numerator,
 		depth_unproject_denominator_offset,
 	}
-}
-
-/// Returns the constants that turn `view`'s reversed device depth `d` into positive view depth, as
-/// `numerator / (d + denominator_offset)`, in that order.
-pub(crate) fn depth_unprojection(view: &crate::rendering::targets::view::View) -> (f32, f32) {
-	let near = view.near();
-	let far = view.far();
-	debug_assert!(
-		near > 0.0 && far > near,
-		"Depth unprojection constants are invalid. The most likely cause is a non-perspective view."
-	);
-	let clip_range = far - near;
-	// projection_matrix() maps z to depth as a + b / z. These constants reconstruct positive z as b / (depth - a).
-	(near * far / clip_range, near / clip_range)
 }
 
 /// The `MinDepthPyramidPass` struct owns the min depth pyramid that every half-resolution screen-space pass samples.

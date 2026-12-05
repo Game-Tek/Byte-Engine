@@ -52,11 +52,6 @@ pub(crate) const MAX_DECALS: usize = 256;
 pub(crate) const NO_DECAL_TEXTURE: u32 = u32::MAX;
 pub(crate) const MAX_PIXEL_MAPPING_ENTRIES: usize = 3840 * 2160;
 
-/// The specialization constant that compiles a material evaluation pipeline for the transparent phase.
-///
-/// The opaque and transparent phases light and write pixels differently, and a runtime flag would compile the
-/// transparent path's shadow-map filtering into every opaque pipeline. The loader sets it from the variant's alpha mode.
-pub(crate) const TRANSPARENT_SPECIALIZATION_ID: u32 = 0;
 /// The specialization constant that compiles a material evaluation pipeline for the project's kind of material list,
 /// `tile_threshold`: pixel lists, lists of whole tiles, or lists of tiles that leave threads to other pixels.
 ///
@@ -384,7 +379,7 @@ pub(crate) struct ShaderMeshLevel {
 pub(crate) const NO_COARSER_LEVEL: u32 = u32::MAX;
 const _: () = assert!(
 	resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS == 8,
-	"Update `MAX_LEVEL_STEPS` and the three bits each view's level steps take in the task payload, in `scene_records.besl`, when the levels a primitive can hold change."
+	"Update `MAX_LEVEL_STEPS` and the three bits each view's level steps take in the task stage's packed word, in `scene_records.besl`, when the levels a primitive can hold change."
 );
 
 impl Default for ShaderMeshLevel {

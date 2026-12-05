@@ -1,63 +1,150 @@
 ---
 title: Transparent phase
-description: Understand how blended surfaces shade over the opaque scene, why the scene behind them is copied first, and the rules a change to the transparent phase must keep.
+description: Understand how blended surfaces draw forward over the opaque scene, shade each pixel once without touching opaque depth, and the rules a change to the transparent phase must keep.
 icon: Layers
 ---
 
-Read this page before you change how blended materials shade, the backdrop
-their graphs read, or how `transmission` reaches the lit image. What a graph
-can read is specified under
+Read this page before you change how blended materials draw or shade, the
+backdrop their graphs read, their reflections, or how `transmission` reaches
+the lit image. What the phase draws is specified under
+[transparent phase](/docs/reference/rendering#transparent-phase), what a graph
+can read under
 [values and geometry](/docs/reference/bemx#values-and-geometry), and the
 `backdrop` stage and its targets under
 [stages and targets](/docs/reference/rendering#stages-and-targets).
 
-## One layer, shaded in compute
+## One layer, drawn forward
 
-The transparent phase draws every blended instance into the visibility buffer
-together, so depth testing keeps the nearest blended surface at each pixel.
-Material evaluation then shades that one layer and composites it over `Lit`
-with source-over blending. Surfaces behind the nearest blended one aren't
-shaded: a frame holds one transparent layer, not a sorted stack.
+A frame holds one blended layer: at each pixel, the nearest blended surface
+the opaque scene doesn't hide. Surfaces behind it aren't shaded, so a frame
+holds no sorted stack.
+
+The phase draws that layer forward in every material evaluation mode, in one
+render pass that `TransparentPass` in `render_pass/transparent.rs` records:
+
+1. **Depth copy.** `depth-copy.besl` fills `Transparent Depth` with `Depth`
+   over one fullscreen triangle.
+2. **Depth prepass.** The blended meshlets draw with the visibility mesh and
+   fragment stages into `Transparent Depth`, testing `GreaterEqual` under
+   reversed depth and writing it. Each pixel ends with the depth of its
+   nearest blended surface.
+3. **Forward shading.** The blended meshlets draw again, with
+   `forward-mesh.besl` and each transparent uber shader the frame's instances
+   use as the fragment stage. The pipeline tests `GreaterEqual` and writes no
+   depth, so only the fragments of the nearest surface run, and each pixel is
+   shaded once. Hardware premultiplied blending composites them over `Lit`.
+
+The visibility buffer path rebuilt every blended pixel's triangle in compute
+after a full-screen set of prepasses. Drawing forward needs neither: the
+rasterizer interpolates the world position, normal, and texture coordinates,
+and the quad differences, `dfdx` and `dfdy`, give the derivatives. The
+uber shaders keep their arms and coverage rules, so the loader and the
+manager treat the transparent shaders the same in every mode.
+
+The prepass is what keeps the pixel count to one shaded fragment a pixel.
+Without it, every blended fragment the opaque scene doesn't hide would run the
+material and the lighting, and the overdraw of a water plane seen at a grazing
+angle would multiply the cost.
+
+## The two draws must agree on depth
+
+The forward draw keeps a fragment only where its depth is at least the depth
+the prepass left, so both draws must rasterize the nearest surface at the same
+depth. They use different mesh stages, so:
+
+- `forward-mesh.besl` computes the clip position with the same statements, in
+  the same order, as `visibility-mesh.besl`.
+- Every backend marks raster positions invariant: `invariant gl_Position` in
+  GLSL, `precise` in HLSL, and `[[position, invariant]]` in MSL, whose
+  libraries compile with invariance preserved. See
+  [stage interface](/docs/reference/besl/interface).
+
+The test is `GreaterEqual`, near-or-equal under reversed depth, and not
+`Equal`, because invariance doesn't make the two depths agree bit for bit on
+every device. On the M4 the mesh stages still differ by a rounding step at
+some pixels, and `Equal` dropped those pixels, a grid of holes across a water
+plane. A fragment of a farther blended surface still fails the test, because
+its depth is below the nearest one's. Unreal's base pass tests near-or-equal
+after its depth prepass for the same reason.
+
+The forward draw culls and picks detail levels as the prepass does, because
+both run the same task stage over the same work, so a meshlet the prepass
+drew is one the forward draw draws.
+
+## Opaque depth stays opaque
+
+`Transparent Depth` is a transient depth attachment the pass never loads or
+stores: on Metal it lives only in tile memory, and on Vulkan the driver may
+allocate it lazily. `Depth` is never an attachment of the transparent phase.
+
+So `Depth` holds the opaque layer for the whole frame, and nothing has to save
+it first: `Velocity` carries motion alone, temporal antialiasing and motion
+blur read `Depth` directly, and `sceneposition` reads it in place of a copy.
+This is the convention most engines keep, Unreal's among them: scene depth is
+opaque, and blended surfaces test against it without writing it. Passes after
+the transparent phase, such as height fog, depth of field, SMAA, and the
+particles, see the opaque surface behind a blended one.
+
+The copy writes depth from the fragment, so that one triangle runs without
+early depth testing. The prepass and the forward draws keep early depth
+testing and Apple's hidden surface removal, because their fragment shaders
+neither discard by depth nor write it.
+
+The visibility attachment of the pass is a transient `Transparent Visibility`
+in most frames. Screen queries need the blended layer's IDs, so a frame that
+takes them attaches `Visibility` instead and stores it, after the queries of
+the opaque layer have read it.
 
 ## Sun shadows
 
 A blended surface lies in front of the depth the sun visibility resolve reads,
 so its shader filters the sun's cascades itself, with the resolve's own code.
 See [sun penumbrae](/docs/develop/rendering/visibility/shadow-maps#sun-penumbrae-read-every-texel-under-their-filter).
-Under virtual shadow maps it gets no sun shadow.
+Under virtual shadow maps it gets no sun shadow. No lightmap lights a blended
+surface, and the forward shader leaves the lightmap code out.
+
+## Reflections
+
+A blended surface's screen-space reflection is traced at a quarter of its
+pixels, in every mode:
+
+1. The forward shader leaves specular reflection out of its color. At the
+   top-left pixel of each 2 × 2 block it covers, it writes the block's mirror
+   ray, roughness, specular weight, and reversed depth to half-resolution
+   images.
+2. `transparent-ssr-trace.besl` traces a block only where its depth isn't
+   zero. The render pass clears the depth image each frame first, so a block
+   no blended surface covers costs one read.
+3. `transparent-ssr-composite.besl` adds the traced light at every pixel of a
+   traced block where `Depth` isn't nearer than the block's blended surface,
+   reading the result bilinearly between blocks.
 
 ## The backdrop
 
 A blended graph reads the opaque scene behind it at any screen position,
 because refraction looks up the scene at an offset from the pixel. `Lit` can't
-serve those reads: the transparent dispatch writes `Lit` at its own pixel while
-other threads read it at theirs, and no order between the threads holds. So
-`BackdropPass` in `render_pass/backdrop.rs` copies the scene first, after the
-opaque layer and the scene background and before the transparent visibility
-draw, which overwrites `Depth` with the nearest blended surface:
+serve those reads: the forward draw blends into it. So `BackdropPass` in
+`render_pass/backdrop.rs` copies `Lit` into `Backdrop Color` first, after the
+opaque layer and the scene background.
 
-- `Backdrop Color` holds `Lit`, already multiplied by exposure, in the same
-  format.
-- `Backdrop Depth` holds positive linear view depth in `R32F`, so the sky,
-  reversed depth 0, becomes the view's far depth.
+The copy is half the size of `Lit`. One bilinear read at the corner four `Lit`
+pixels share averages them, so each texel is their mean, and the stage reads
+it bilinearly, so a refracted read stays smooth. Depth needs no copy: the
+transparent phase never writes `Depth`, so material evaluation binds it as
+`backdrop_depth` itself.
 
-`backdrop.besl` writes both from one read of each source per pixel. The stage
-in `shader_generator/material.rs` samples `Backdrop Color` bilinearly and
-divides it by the exposure, so `scenecolor` holds light in `emission` units.
-`sceneposition` scales the view ray at its screen position by the linear depth
-and turns it into world space with the camera's `inverse_view`. The ray comes
-from the same screen view constants the copy unprojects depth with, the ones
-material evaluation binds as `half_resolution_view`, so both follow one projection.
+The stage in `shader_generator/material.rs` samples `Backdrop Color`
+bilinearly and divides it by the exposure, so `scenecolor` holds light in
+`emission` units. `sceneposition` turns `Depth` into positive linear view
+depth, so the sky, reversed depth 0, becomes the view's far depth, scales the
+view ray at its screen position by it, and turns it into world space with the
+camera's `inverse_view`.
 
-The copy costs a full-resolution read and write of color and depth, so it runs
-only in a frame that admits an instance of a blended material that reads the
-backdrop. The bake records that for each material in its program's
-`reads_backdrop`, and `rebuild_material_lists` gives each transparent
-`MaterialEvaluation` the flag of its materials; the render pass checks the
-flagged evaluations against the frame's transparent evaluation mask. While the
-copy's pipeline compiles, the transparent phase waits, as it does for its own
-pipelines, instead of reading stale images. A material that reads no backdrop
-node lowers to no read of the targets.
+The copy runs only in a frame that admits an instance of a blended material
+that reads the backdrop. The bake records that for each material in its
+program's `reads_backdrop`, and `rebuild_material_lists` gives each transparent
+`MaterialEvaluation` the flag of its materials. While the copy's pipeline
+compiles, the transparent phase waits instead of reading stale images.
 
 ## Transmission
 
@@ -70,24 +157,46 @@ runs the addition: the generator removes the statements that read it otherwise.
 
 ## Rules a change must keep
 
-- **Copy before the transparent draw.** `Backdrop Depth` must hold the opaque
-  depth, which the transparent visibility draw overwrites.
-- **Read the backdrop, never `Lit`, at another pixel.** Reading `Lit` anywhere
-  but the thread's own pixel in the transparent dispatch races its writes.
+- **Never write `Depth` from the transparent phase.** Velocity, temporal
+  antialiasing, motion blur, and `sceneposition` read it as the opaque layer.
+- **Shade only the nearest surface.** Keep the depth prepass before the
+  forward draws, and keep the forward pipeline at `GreaterEqual` without depth
+  writes. Removing either shades every unhidden blended fragment, and `Equal`
+  drops the pixels where the two draws round differently.
+- **Place vertices identically in both draws.** Compute the forward mesh
+  stage's clip position with the visibility mesh stage's statements, and keep
+  raster positions invariant in every backend.
+- **Keep the blended fragment shaders free of depth writes.** A depth write
+  turns off early depth testing and hidden surface removal for every blended
+  fragment.
+- **Copy `Lit` before the transparent draw, and read the backdrop, never
+  `Lit`, at another pixel.** The forward draw blends into `Lit`.
 - **Keep the backdrop to blended materials.** The bake rejects any other
   material that reads `scenecolor` or `sceneposition`, because nothing has
   copied the scene when the opaque phase shades.
+- **Clear the reflection depth every frame.** The trace and the composite
+  skip a block by its zero depth.
 - **Share one Fresnel term.** Weight `transmission` by the reflectance that
   weights reflected light, so a change to the BRDF changes both.
 
 ## Tests that guard it
 
+- The mesh stage tests check, in the BESL VM, that `forward-mesh.besl` places
+  every vertex bit for bit where `visibility-mesh.besl` does, under mirrored
+  and moved models and with local vertices, and that it passes on the
+  instance and each vertex's world position.
+- The visibility generator tests check that both transparent uber shaders link
+  and lower to the platform shader language as fragment shaders, with arms
+  and without any.
+- The backend tests check that every backend marks raster positions
+  invariant.
+- The visibility tests check that the forward mesh stage, the reflection
+  trace and composite, the depth copy, and the backdrop copy lower to the
+  platform shader language; that the depth copy returns the depth under each
+  pixel as the fragment's depth; and that the backdrop holds the mean of each
+  2 × 2 block of `Lit`.
 - The BEMX lowering tests check, in the BESL VM, that the backdrop nodes read
   what the stage hands them, at their default and computed screen positions.
-- The visibility generator tests check that a blended graph reading the
-  backdrop and writing `transmission` links and lowers to the platform shader
-  language, and that the masked coverage stage rejects the backdrop.
 - The material handler tests check that an opaque material, and a variant that
   turns a blended parent opaque, fail to bake when their graph reads the
   backdrop.
-- The set layout tests check that the backdrop pass's records match its layer.

@@ -471,7 +471,7 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	root.add(
 		common_shader_module()
 			.into_iter()
-			.chain(visibility_shader_module(false))
+			.chain(visibility_shader_module(false, false))
 			.collect(),
 	);
 	root.add(vec![results_binding(
@@ -536,6 +536,8 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	let mut work = identity_work(&executable, 1);
 	let mut push_constant = executable.push_constant_buffer();
 	let mut results = executable.buffer("results");
+	// Zeroed parameters leave `writes_motion` at 0: the frame writes no motion, so the prefix's motion block skips.
+	let mut motion_parameters = executable.buffer("motion_parameters");
 	// Reversing the winding must not move the ray origin into a visible double-sided surface.
 	let double_sided = super::super::super::super::layout::shader_data::MESH_FLAG_DOUBLE_SIDED;
 	for (flags, indices) in [(0, [0, 1, 2]), (double_sided, [0, 1, 2]), (double_sided, [0, 2, 1])] {
@@ -551,6 +553,7 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 		descriptors.bind_image("visibility", &mut visibility);
 		descriptors.bind_push_constant(&mut push_constant);
 		descriptors.bind_buffer("results", &mut results);
+		descriptors.bind_buffer("motion_parameters", &mut motion_parameters);
 		run_at(&executable, &mut descriptors, [0, 0]);
 		assert_eq!(results.read("surface").unwrap(), Value::Vec3F([0.0, 0.0, -1.0]));
 		assert!(

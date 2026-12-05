@@ -237,7 +237,7 @@ animation steps once per frame.
 | Lens flare | `lens-flare` | `Lens Flare Output` | Before bloom and tone mapping. |
 | Bloom | `bloom` | `Bloom Output` | After everything that writes scene light, before tone mapping. |
 | Antialiasing | `smaa` | `SMAA Output`, `SMAA Edges` | After the `main` to filter, before sharp overlays. Reads `depth` when the sink has one; see [SMAA](#smaa). |
-| Temporal antialiasing | `taa` | `TAA Output`, `TAA History`, and, where the device has a vendor upscaler, `TAA Upscaled` | After the scene, particles, and height fog, before depth of field, motion blur, lens flare, bloom, and tone mapping. In place of SMAA, not with it. While enabled, it asks for [jitter](#jitter), reads `Velocity` and `Reactive`, and, with the `metalfx` technique, reads `Depth` and upscales by the [render scale](#render-scale). Needs the visibility pipeline. |
+| Temporal antialiasing | `taa` | `TAA Output`, `TAA History`, and, where the device has a vendor upscaler, `TAA Upscaled` | After the scene, particles, and height fog, before depth of field, motion blur, lens flare, bloom, and tone mapping. In place of SMAA, not with it. While enabled, it asks for [jitter](#jitter), reads `Velocity`, `Reactive`, and `Depth`, and, with the `metalfx` technique, upscales by the [render scale](#render-scale). Needs the visibility pipeline. |
 | AgX, ACES, Hable, and sRGB display | `agx`, `aces`, `hable`, `srgb-display` | Their named outputs | As the tone mapper, before creating a window. The sRGB display pass needs float input and suits SDR scenes without a tone mapper. |
 | Color correction | `color-correction` | `Color Correction` | After everything that writes scene light, before a LUT and tone mapping. |
 | Color grading | `lut`, `aces-color-grading`, `aces2-color-grading`, `dwg-color-grading`, `baked-color-grading` | Their named outputs | After scene-linear effects. `lut` goes before tone mapping; the ACES, ACES 2.0, and DaVinci passes end in display color, so they take the tone mapper's place, and so does the baked pass when its table was baked through one of their shaders. |
@@ -388,15 +388,20 @@ b<sub>s</sub> for the blur diameters at p and s.
 
 The `motion-blur` pass blurs each pixel p of `main` along the motion of the
 surfaces around it, as a shutter open for part of the frame would. It reads
-`main` and `Velocity`, so camera turns, camera moves, moving meshes, and skinned
-meshes all blur. The terms use d for the distance in pixels from p to a tap s,
-and z for a pixel's current linear view depth in `Velocity`.
+`main`, `Velocity`, and `Depth`, so camera turns, camera moves, moving meshes, and skinned
+meshes all blur. The pass runs after the upscaling pass, so `main` has the
+output extent while `Velocity` and `Depth` have the
+[render extent](#render-scale). The terms use pixels of `main`, d for the
+distance in pixels from p to a tap s, and z for the linear view depth in
+`Depth` at a pixel's render pixel, the far plane's distance where `Depth` is 0.
 
 | Term | Definition |
 | --- | --- |
 | Shutter fraction f | The shutter time over the sink's frame interval, held to 0 to 1; 0 when the frame interval is unknown. |
+| Render pixel | The pixel of `Velocity` and `Depth` that holds a pixel's center times the render extent over the output extent, on each axis. At render scale 1 it's the pixel itself. |
+| Motion | The render pixel's `Velocity` motion times the output extent over the render extent, on each axis, so it's in pixels of `main`. |
 | Maximum blur radius R | The pass's maximum, held to 0 to 32 pixels. |
-| Blur v | The pixel's `Velocity` motion times f / 2, shortened to length R when longer. It reaches from the pixel to either end of its blur. |
+| Blur v | The pixel's motion times f / 2, shortened to length R when longer. It reaches from the pixel to either end of its blur. |
 | Blur length l | \|v\|, at least 0.5. |
 | Tile | Each 32 × 32 pixel square, counted from the top-left corner; the last row and column of tiles may be partial. |
 | Tile maximum | The longest v among the tile's pixels; the first of them when two are as long. |
@@ -554,8 +559,8 @@ use.
 
 #### Engine resolve
 
-The `engine` technique reads `main`, the current and previous `Velocity`, and
-`Reactive` at the render extent, and its own history at the output extent, and
+The `engine` technique reads `main`, `Velocity`, `Reactive`, and the current
+and previous `Depth` at the render extent, and its own history at the output extent, and
 writes `main` at the output extent. At [render scale](#render-scale) 1 the two
 extents are one, and each pixel is its own nearest sample. In this table, a
 pixel is an output pixel, a render pixel is a pixel of the render extent, s is
@@ -568,11 +573,14 @@ operation happens on weighted color, c / (1 + Y), in YCoCg, where Y is luma.
 | Nearest sample | The render pixel whose sample lies nearest the render position. A render pixel's sample lies at its center less the frame's [jitter](#jitter), so the nearest sample is the render pixel that holds the render position plus the jitter, held inside the render extent. |
 | Current color | At render scale 1, the nearest sample's color. Below it, the colors of the nearest sample and the 8 render pixels around it, held inside the render extent, each in the blend's weighted YCoCg and weighed by exp(−2.29 d²) for the distance d, in pixels, from the pixel's center to that sample; the sum is divided by the sum of the weights. |
 | Sample weight β | 1 at render scale 1. Below it, exp(−2.29 d²), for the distance d, in pixels, from the pixel's center to the nearest sample. |
-| Dilated velocity | The `Velocity` of the render pixel, among the 3 × 3 around the nearest sample, whose current linear depth in `Velocity` is least, divided by s, so it's in pixels. |
+| Linear depth | A `Depth` value d as positive view depth under the frame's own view: n f / ((f − n) d + n), for its near plane n and far plane f, so the far plane's distance where d is 0. |
+| Dilated pixel | The render pixel, among the 3 × 3 around the nearest sample, whose `Depth` is largest: the nearest surface. |
+| Dilated velocity | The dilated pixel's `Velocity`, divided by s, so it's in pixels. |
+| Surface's previous depth | The linear view depth, under the previous frame's view, of the point the dilated pixel's `Depth` places at its center under this frame's view, as if the point stood still; the previous frame's far plane distance where that `Depth` is 0. |
 | Previous position | The pixel's center less its dilated velocity. |
 | History sample | The history at the previous position, read with a 5-tap Catmull-Rom filter (B = 0, C = 0.5), times the ratio of this frame's exposure scale to the previous frame's. |
 | Off screen | The previous position lies outside the sink. |
-| Disoccluded | The farthest of the current linear depths in the previous frame's `Velocity`, at the 4 render pixels around the previous position times s, is less than 0.99 times the previous linear depth in `Velocity`. Something stood in front of the surface in the previous frame. |
+| Disoccluded | The farthest of the previous frame's `Depth`, as linear depths under that frame's view, at the 4 render pixels around the previous position times s, is less than 0.99 times the surface's previous depth. Something stood in front of the surface in the previous frame. A surface that moved away from the camera by more than 1 % of its depth since the previous frame also counts, since the test takes it as still. |
 | Neighborhood box | Over the 3 × 3 render pixels around the nearest sample: the mean μ and standard deviation σ of each channel. The box spans max(minimum, μ − γσ) to min(maximum, μ + γσ) per channel, for variance gamma γ. |
 | Clipped history | The history sample moved along the line toward the box's center until it lies within the box. A sample already inside is unchanged. |
 | Luma weight | w = (1 − \|Y<sub>c</sub> − Y<sub>h</sub>\| / max(Y<sub>c</sub>, Y<sub>h</sub>, 0.2))², for the current luma Y<sub>c</sub> and the clipped history's luma Y<sub>h</sub>. |
@@ -667,7 +675,7 @@ below test the sphere against a view or a page.
 | Culling groups | Meshlets are culled 32 at a time. An instance that draws more than 8 meshlets has groups of its own, one for each 32 of its meshlets. The meshlets of smaller instances fill groups together, in instance order. |
 | Shared draws | The meshlets a group keeps are drawn together while they fit: consecutive kept meshlets share one draw of up to 128 vertices and 252 triangles, two full meshlets. They may belong to different instances, and to different views of one shadow batch. A meshlet that doesn't fit starts the next draw. |
 | Capacity | Each culling group of a large instance, and each meshlet of a small one, takes one of the `render.instances.meshlet-group-capacity` groups. |
-| Meshlet vertices | With `render.geometry.meshlet-vertices` on, the camera and shadow passes draw each meshlet from its own copy of its vertices' positions and UVs. A position there is rounded to 16 bits on each axis within its detail level's bounding sphere, so it lies within the sphere's radius over 65,535 of the vertex. Shading, rays, and lightmaps read the exact vertices. An instance that receives poses is drawn from its own posed vertices. |
+| Meshlet vertices | With `render.geometry.meshlet-vertices` on, the camera and shadow passes draw each meshlet from its own copy of its vertices' positions, UVs, and normals, and material evaluation shades from the same copy. A position there is rounded to 16 bits on each axis within its detail level's bounding sphere, so it lies within the sphere's radius over 65,535 of the vertex. Rays and lightmaps read the exact vertices. An instance that receives poses is drawn from its own posed vertices. |
 
 `render.directional-shadows.technique` selects how directional lights cast
 shadows: `cascades`, the default, follows the rules below, and `virtual`
@@ -688,7 +696,7 @@ follows [virtual shadow maps](#virtual-shadow-maps).
 | Penumbra cascade | Among the cascades from the receiver's own up to the one after the cascade its occluders are searched in that hold the receiver, the one where the penumbra's width w, in its texels, makes the larger of 2 / w and w / 6 least; the lower-numbered one where two tie. A penumbra of no width counts as 0.1 millimeters. |
 | Penumbra filter | A tent over every texel whose center lies within the radius of the receiver on both axes. The radius is the penumbra's width in the penumbra cascade's texels, at least 2 and at most 8. Each texel weighs the radius less its center's distance from the receiver, on each axis, and the weights are normalized to sum to 1. |
 | Cascade fade | The candidates split at a width of √12 texels, where 2 / w and w / 6 are equal: those narrower and those at least that wide. Where the best candidate of the other side than the penumbra cascade's has less than 1.5 times the penumbra cascade's larger of 2 / w and w / 6, the result mixes the two cascades' results. The penumbra cascade's share is that ratio less 0.5: half where the two are equal, all of it at 1.5. Candidates on the penumbra cascade's own side never mix with it. |
-| Blended receivers | A blended surface is a receiver like an opaque one: the same search, proofs, penumbra filter, and cascade fade, at the surface the transparent phase draws. It gets no [contact shadow](#contact-shadows). |
+| Blended receivers | A blended surface is a receiver like an opaque one: the same search, proofs, penumbra filter, and cascade fade, at the surface the [transparent phase](#transparent-phase) draws. It gets no [contact shadow](#contact-shadows). |
 
 ### Terrains
 
@@ -848,13 +856,13 @@ foot on a floor. `render.contact-shadows.enabled` turns them on, and
 
 | Rule | Value |
 | --- | --- |
-| Rays | One per pixel of every opaque surface and each shadowed sun the surface faces, from the pixel's depth toward the sun, at most the reach in world units and 64 pixels on screen. |
+| Rays | One per pixel of every opaque surface and each shadowed sun the surface faces and its shadow map doesn't fully shadow, from the pixel's depth toward the sun, at most the reach in world units and 64 pixels on screen. |
 | Facing | A surface faces a sun when the sun lies on the camera's side of the plane through the pixel's depth and its neighbors' depths. A surface that faces away casts no ray and gets no contact shadow from that sun. |
-| Samples | One per pixel the ray crosses on screen, at least 1 and at most 16, evenly spaced along the ray and moved by the march offset. |
-| Blocking | A ray is blocked where it passes less than 5 cm plus 2 % of its depth behind the depth of another surface. Blocks past half the reach count less, down to none at its end. |
+| Samples | One per pixel the ray crosses on screen, at least 1 and at most 6, evenly spaced along the ray and moved by the march offset. A ray shorter than 0.75 pixels on screen takes none and is clear. |
+| Blocking | A ray is blocked where it passes more than 0.2 % of the pixel's depth, and less than 5 cm plus 2 % of its own depth, behind the depth of another surface. Blocks past half the reach count less, down to none at its end. |
+| Crossing | At the first blocked sample after a clear one, one bisection between the two finds where the ray crossed behind the surface. That point's depth sets the 5 cm plus 2 % limit and where along the reach the block counts less. |
 | March offset on frame k | Interleaved gradient noise at the pixel p + 5.588238 × j on both axes, where j is the [blue noise](#blue-noise) slice for frame k. |
-| Filter | The mean of the 3 × 3 pixels around the pixel, each weighed by 1 − e / 0.02, held to 0 through 1, where e is the distance of its depth from the pixel's surface plane relative to the pixel's depth. Without a weight above 0, the shadow map alone shadows the pixel. |
-| Result | The sun's shadow-map visibility times the filtered contact visibility. |
+| Result | The sun's shadow-map visibility times the pixel's own contact visibility, with no filter across pixels. |
 
 ### Materials
 
@@ -874,20 +882,21 @@ in `pipelines` mode, and into the shader of its phase and kind in `uber` mode.
 | Variables | Programs that differ only in textures or dynamic values share one pipeline and one dispatch; each distinct set of static scalar and vector values takes its own. Texture variables take slots in declaration order, up to 16. Dynamic values number at most 16384 in all, counting every loaded material's and every entity's own. |
 | Layers | Every material evaluation shader takes the scene, visibility buffer, material evaluation, and directional shadows layers, and every closest-hit shader the scene and ray-traced scene layers. |
 
-`render.material-evaluation` chooses how material evaluation runs. Every mode
-shades every pixel with the same surface and lighting, up to the precision of
-the deferred G-buffer:
+`render.material-evaluation` chooses how the opaque phase's material evaluation
+runs; every mode draws the [transparent phase](#transparent-phase) the same
+way. Every mode shades every pixel with the same surface and lighting, up to
+the precision of the deferred G-buffer:
 
 | Mode | Shaders | Work per phase |
 | --- | --- | --- |
 | `pipelines` | One evaluation shader per material program, specialized per set of static values | The material prepasses list each pipeline's pixels, then each pipeline shades its list. |
 | `pipeline-tiles` | One evaluation shader per material program, as in `pipelines`, baked for tile lists and their threshold | The material prepasses list, for each pipeline, the 8 × 8-pixel tiles that pass the tile threshold below and its pixels of the other tiles, then each pipeline shades its pixels of its tiles and its other pixels. |
 | `uber` | One shader per phase and kind that holds every material variant of that phase and kind in the bake as one arm | One pass over the sink in 8 × 8-pixel tiles for each shader the frame uses, without material prepasses. |
-| `deferred` | In the opaque phase, the two `uber` opaque shaders as surface shaders, and one lighting shader. The transparent phase runs as in `uber`. | One render pass over the sink: each surface shader writes the [G-buffer](#deferred-g-buffer) of its materials' pixels, then the lighting shader lights every pixel from it. |
+| `deferred` | In the opaque phase, the two `uber` opaque shaders as surface shaders, and one lighting shader. | One render pass over the sink: each surface shader writes the [G-buffer](#deferred-g-buffer) of its materials' pixels, then the lighting shader lights every pixel from it. |
 
 | Uber rule | Value |
 | --- | --- |
-| Kinds | Each phase has two shaders: one for [translucent materials](#translucent-materials) and one for the rest. A material has an arm in exactly one of the four. |
+| Kinds | Each phase has two shaders: one for [translucent materials](#translucent-materials) and one for the rest. A material has an arm in exactly one of the four. Every mode bakes the transparent phase's two; `uber` and `deferred` also bake the opaque phase's. |
 | Arms | One per distinct program, set of static values, phase, and kind. Variants that differ only in textures or dynamic values share an arm. |
 | Coverage | A material is drawn once the published shader of its phase and kind holds its arm. A development build bakes the shader again when a material baked after it arrives, because the stored materials are an input of the shader; a release build logs one error for each material missing from the bake and doesn't draw it. |
 | Background | The opaque pass of the materials that aren't translucent writes zero to `Lit`, and to `Diffuse Radiance` when the project builds SSGI in, at every pixel no opaque surface covers. It runs every frame. |
@@ -898,7 +907,7 @@ the deferred G-buffer:
 | --- | --- |
 | Order | The prepasses walk the sink in blocks of 64 × 64 pixels, row by row from the top left. Inside a block, they walk its 8 × 8-pixel tiles in Morton order: the bits of a tile's index alternate between its column and its row, the column's first. Each pipeline's list follows that order: among the four tiles of a 16 × 16-pixel quad, the pipeline's listed tiles follow it, and so do its other pixels, tile by tile. Pixels of one tile, and quads the prepasses reach at once, may land in any order among themselves. |
 | Tile threshold | Under `pipeline-tiles`, a pipeline's list holds a tile when the pipeline covers at least `render.material-tiles.threshold` of the tile's 64 pixels, and holds each of the pipeline's pixels in its other tiles on its own. At 1, the list holds every tile that holds any of the pipeline's pixels and no pixel on its own; at 64, only the tiles the pipeline covers whole. |
-| Shading | Each phase shades each pixel a pipeline covers once, through its tile or on its own, whatever the threshold. |
+| Shading | The opaque phase shades each pixel a pipeline covers once, through its tile or on its own, whatever the threshold. |
 | Bake | Each mode bakes its own material shaders and prepasses, so switching between `pipelines` and `pipeline-tiles`, or changing the threshold under `pipeline-tiles`, makes every material stale. |
 
 #### Deferred G-buffer
@@ -1016,6 +1025,32 @@ With a = 0 the pixel keeps its surface:
 | Level of detail | A decal image is sampled at the level its coordinates' change across the pixel selects, like a BEMX `image` node. |
 | Phase | Decals change opaque pixels only. Blended materials and the background take none. |
 | Clusters | Each sink's view splits into the light clusters' 16 columns, 8 rows, and 24 depth slices, and each cluster lists the decals whose boxes overlap it. A pixel reads only the decals of its cluster. |
+
+### Transparent phase
+
+The transparent phase draws the blended surfaces over `Lit` after the opaque
+phase and the scene background, in every material evaluation mode.
+
+| Rule | Value |
+| --- | --- |
+| Layer | One blended layer: at each pixel, the nearest blended surface the opaque scene doesn't hide. Blended surfaces behind it aren't drawn there. |
+| Hidden | A blended surface is hidden where the opaque depth is nearer, under the same depth test as the opaque layer's. |
+| Shading | Each pixel of the layer is shaded once, by the transparent shader of its material's kind, from the surface the rasterizer interpolates across the triangle: position, normal, and texture coordinates. Derivatives are the differences between the pixels of a 2 × 2 quad. |
+| Shaders | The transparent phase's two `uber` shaders, in every mode, under the uber rules for arms and coverage. |
+| Culling | Blended instances cull and choose their detail level as the camera's visibility pass does, and draw with back-face culling. |
+| Compositing | Premultiplied source-over: `Lit` becomes the surface's light times its alpha α, plus `Lit` times 1 − α. |
+| Reactive | Each pixel of the layer writes min(α, 0.9) to `Reactive`. |
+
+A blended surface reflects as an opaque one does, but its screen-space
+reflection is traced once for each 2 × 2-pixel block, from the block's
+top-left pixel, and only where the layer covers that pixel:
+
+| Reflection rule | Value |
+| --- | --- |
+| Ray | The mirror ray, roughness, and specular weight of the block's top-left pixel, from the blended surface there. |
+| Trace | The [screen-space reflection](#reflections) rules, at half resolution. |
+| Result | The traced light, read bilinearly between blocks, is added to `Lit` at each pixel of a traced block where the opaque depth isn't nearer than the block's blended surface. |
+| Environment | Where the trace finds nothing, the prefiltered environment, by the same weights as an opaque pixel. |
 
 ### Translucent materials
 
@@ -1314,15 +1349,15 @@ metric when it runs: `skinning`, `displacement`, `shadow-maps`, `shadow-depth-py
 `light-clusters`, `acceleration-structures`, `surfel-grid`, `surfel-trace`,
 `surfel-validate`, `surfel-integrate`, `probe-schedule`, `probe-trace`, `probe-update`,
 `visibility-early`, `max-depth-pyramid`, `visibility-late`,
-`material-prepasses`, `min-depth-pyramid`, `velocity`, `cascade-fit`, `virtual-shadow-maps`, `screen-space`,
-`fog-light`, `material-evaluation`, `subsurface`, `background`, `backdrop`, and `transparent`. Only the first sink
+`material-prepasses`, `min-depth-pyramid`, `cascade-fit`, `virtual-shadow-maps`, `screen-space`,
+`fog-light`, `material-evaluation`, `velocity`, `subsurface`, `background`, `backdrop`, and `transparent`. Only the first sink
 records the ray tracing, surfel, and probe stages: the surfel stages in a frame
 that surfel GI lights, the probe stages in a frame that probe GI lights, and
 `acceleration-structures` in either. `material-prepasses` runs only when `render.material-evaluation` is
-`pipelines` or `pipeline-tiles`. `subsurface` runs only when `render.subsurface.enabled` was `true`
+`pipelines` or `pipeline-tiles`, and lists only the opaque phase's pixels. `subsurface` runs only when `render.subsurface.enabled` was `true`
 at startup. `backdrop` runs only in a frame that draws transparent surfaces
 while a loaded blended material reads `scenecolor` or `sceneposition`.
-`velocity` runs only in a frame where an enabled pass of the sink reads `Velocity`, such as [temporal antialiasing](#temporal-antialiasing) or [motion blur](#motion-blur).
+`velocity` keeps each instance's transform to clip space for the next frame's `Velocity`, and runs only in a frame where an enabled pass of the sink reads `Velocity`, such as [temporal antialiasing](#temporal-antialiasing) or [motion blur](#motion-blur). `material-evaluation` writes `Velocity` and clears `Reactive` in that frame, and `material-prepasses` writes them where no surface shows.
 
 `shadow-depth-pyramid` and `cascade-fit` run only with cascades, and
 `virtual-shadow-maps` only with virtual shadow maps, in a frame with a shadowed
@@ -1340,12 +1375,12 @@ its cost alone: it can include time other dispatches ran alongside it.
 | Target | Content |
 | --- | --- |
 | `Lit`, aliased `main` | Scene color, full size. Reflections read the previous frame's copy. |
-| `Depth`, aliased `depth` | Reversed depth, full size. Reflections read the previous frame's copy. |
-| `Velocity` | Full size, 16-bit float, written only in a frame where an enabled pass of the sink reads it. Red and green: the pixel's position less the position the same surface point had in the previous frame, in pixels, with x growing right and y growing down, both under the views without [jitter](#jitter). Each mesh moves by its previous and current shown transforms, and each deformed mesh by its vertices in the previous frame and this one; a mesh's first frame uses its current transform and vertices for both, and in the first frame after one that didn't write `Velocity`, every mesh uses its current transform for both. Blue and alpha: the point's linear view depth in the previous frame and in this one. The transparent phase leaves them the opaque surface's. Where depth is 0, the direction's motion under the previous and current camera orientation, and blue and alpha the far plane's distance. The previous frame's copy can be read. |
+| `Depth`, aliased `depth` | Reversed depth of the opaque layer, full size, for the whole frame: the transparent phase tests blended surfaces against it but doesn't write it. Passes after the transparent phase, such as height fog, depth of field, SMAA, particles, and reflections, see the opaque surface behind a blended one. Reflections and temporal antialiasing read the previous frame's copy. |
+| `Velocity` | Full size, two 16-bit float channels, written only in a frame where an enabled pass of the sink reads it. Red and green: the pixel's position less the position the same surface point had in the previous frame, in pixels, with x growing right and y growing down, both under the views without [jitter](#jitter). Each mesh moves by its previous and current shown transforms, and each deformed mesh by its vertices in the previous frame and this one; a mesh's first frame uses its current transform and vertices for both, and in the first frame after one that didn't write `Velocity`, every mesh uses its current transform for both. Where depth is 0, the direction's motion under the previous and current camera orientation. The surface is the opaque one: the transparent phase leaves `Velocity` as it was. |
 | `Reactive` | Full size, 8-bit, written in the frames that write `Velocity`. How little a temporal pass trusts its history at each pixel, from 0 to 1: 0 where only opaque surfaces show, otherwise min(α, 0.9) for the coverage α of the nearest blended surface drawn there. |
-| `Backdrop Color`, `Backdrop Depth` | The opaque scene's light and positive linear view depth, full size, as they stood before the transparent phase, which `scenecolor` and `sceneposition` read. |
-| `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It is valid only within the frame that drew it. |
-| `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and its [contact shadow](#contact-shadows) trace, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
+| `Backdrop Color` | The opaque scene's light as it stood before the transparent phase, which `scenecolor` reads bilinearly, at half size: each texel holds the mean of the 2 × 2 `Lit` pixels it covers. `sceneposition` reads `Depth`, which the transparent phase leaves as it was. |
+| `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It holds the opaque layer, except in a frame that takes [screen scene queries](#screen-scene-queries): there the transparent phase replaces it with the blended layer's IDs, and `0xFFFFFFFF` where the layer covers nothing. It is valid only within the frame that drew it. |
+| `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and, with [contact shadows](#contact-shadows), the shadow-map visibility the contact-shadow trace multiplies its rays into, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |
 | `Diffuse Radiance` | Full-size diffuse light that opaque surfaces leave for the next frame's SSGI rays. It exists only when `render.ssgi.enabled` is `true`. |
 | `Ambient Occlusion`, `Ambient Occlusion Raw`, `Ambient Occlusion Blur` | Ambient occlusion, full size, and its half-size evaluation and denoised intermediate; no usable data on frames no technique runs. |

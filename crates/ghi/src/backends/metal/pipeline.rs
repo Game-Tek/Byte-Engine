@@ -760,6 +760,8 @@ impl crate::device::Device for Factory {
 				.flatten();
 				let options = mtl::MTLCompileOptions::new();
 				options.setLanguageVersion(LANGUAGE_VERSION);
+				// Raster positions are `[[invariant]]`, which takes effect only when the library preserves invariance.
+				options.setPreserveInvariance(true);
 				let library = self
 					.device
 					.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))

@@ -1,5 +1,38 @@
-// The descriptor set of the displacement pass: the resident vertex streams it moves each displaced instance's range
-// of. The pass binds the scene set first, and reads the instance, its material, and its textures from there.
+// The descriptor set of the displacement pass: the frame's displaced instances, the chunks it moves them in, and the
+// resident vertex streams it moves each instance's range of. The pass binds the scene set first, and reads the
+// instance, its material, and its textures from there.
+
+// The vertices one workgroup moves. Matches `DISPLACEMENT_WORKGROUP` in `shader_generator.rs`.
+DISPLACEMENT_CHUNK_VERTICES: const u32 = 64;
+// The chunks in one row of the dispatch grid, which keeps each dimension under the 65,535 workgroups every backend
+// supports. Matches `DISPLACEMENT_CHUNKS_PER_ROW` in `geometry/displacement.rs`.
+DISPLACEMENT_CHUNKS_PER_ROW: const u32 = 32768;
+
+// One displaced instance. Mirrors `DisplacementDispatch` in `geometry/displacement.rs`.
+DisplacementDispatch: struct {
+	// The first rest vertex: the instance's drawn level, or its own range when skinning posed it there.
+	source_vertex_base: u32,
+	// The first vertex of the instance's own range, which every later stage reads.
+	destination_vertex_base: u32,
+	vertex_count: u32,
+	// The instance's record, which holds its model and its material.
+	instance_index: u32,
+	// The material's arm in the displacement shader.
+	displacement_arm: u32,
+	// Where the previous positions come from: 0 skinning kept them, 1 the range holds them, 2 the vertex didn't move.
+	previous: u32,
+	// The instance's first chunk; its chunks follow the previous instance's.
+	first_chunk: u32,
+}
+
+DisplacementDispatches: struct {
+	values: DisplacementDispatch[16384],
+}
+
+// The displaced instance of each chunk, an index into `displacement_dispatches`.
+DisplacementChunks: struct {
+	values: u32[262144],
+}
 
 DisplacementVertices: layer {
 	// The resident positions, sized by the geometry capacity. The pass reads each vertex's rest position, the level's
@@ -10,4 +43,8 @@ DisplacementVertices: layer {
 	vertex_normals: descriptor<{ type: vec2u16[], binding: 1, access: read_write, memory: device }>;
 	// Each moved vertex's position in the previous frame, which the velocity stage reads.
 	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 2, access: write, memory: device }>;
+	// This frame's displaced instances, which the CPU writes.
+	displacement_dispatches: descriptor<{ type: DisplacementDispatches, binding: 3, access: read, memory: device }>;
+	// This frame's chunk table, which the CPU writes.
+	displacement_chunks: descriptor<{ type: DisplacementChunks, binding: 4, access: read, memory: device }>;
 }

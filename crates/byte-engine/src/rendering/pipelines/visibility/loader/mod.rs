@@ -703,12 +703,10 @@ impl VisibilityLoaderClient {
 		self.client.request(VisibilityLoadRequest::IesProfile(id));
 	}
 
-	/// Requests every uber material evaluation shader. Each reaches the renderer as
+	/// Requests the uber material evaluation shader of `variant`. It reaches the renderer as
 	/// [`VisibilityLoaderEvent::UberShaderReady`] once its pipeline compiles.
-	pub(crate) fn request_uber_shaders(&mut self) {
-		for variant in UberVariant::ALL {
-			self.client.request(VisibilityLoadRequest::UberShader { variant });
-		}
+	pub(crate) fn request_uber_shader(&mut self, variant: UberVariant) {
+		self.client.request(VisibilityLoadRequest::UberShader { variant });
 	}
 
 	/// Requests both coverage shaders. They reach the renderer as [`VisibilityLoaderEvent::CoverageShadersReady`] once
@@ -1378,10 +1376,12 @@ impl VisibilityLoader {
 				.find(|shader| shader.resource().stage == stage)
 				.map(|shader| shader.id().to_string())
 		};
-		// The pipelines mode compiles the material's own evaluation shader. The uber mode keys the material into the
-		// uber shader of its phase, which the bake built from the same program and static values.
+		// The pipelines modes compile an opaque material's own evaluation shader. Every other material is keyed into the
+		// uber shader of its phase, which the bake built from the same program and static values: every mode draws the
+		// transparent phase with its uber shaders.
+		let blended = matches!(alpha_mode, AlphaMode::Blend);
 		let evaluation = match self.material_evaluation {
-			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
+			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } if !blended => {
 				let Some(shader_id) = shader_of(resource_management::types::ShaderTypes::Compute) else {
 					return Err(LoadError(format!(
 						"Visibility material shader is missing for {id}. The most likely cause is that the material was baked with `render.material-evaluation` set to `uber`. Bake it again with `beld bake --force`."
@@ -1398,16 +1398,12 @@ impl VisibilityLoader {
 					),
 				))
 			}
-			MaterialEvaluationMode::Uber | MaterialEvaluationMode::Deferred => {
+			_ => {
 				// The bake keys the material by the stored variant's static values, which solving keeps.
 				MaterialEvaluator::Arm(uber_arm_key(
 					material.program.identity,
 					variant.static_values().flatten().copied(),
-					UberVariant::for_material(
-						self.material_evaluation,
-						matches!(alpha_mode, AlphaMode::Blend),
-						material.program.translucent,
-					),
+					UberVariant::for_material(self.material_evaluation, blended, material.program.translucent),
 				))
 			}
 		};
@@ -1458,15 +1454,14 @@ impl VisibilityLoader {
 			))
 		})?;
 		let assembled = reference.resource();
-		// A deferred bake draws both its opaque surface shaders and its transparent shaders as fragments so `Lit` stays
-		// a pure render target without storage-image writes.
-		let pipeline = if self.material_evaluation == MaterialEvaluationMode::Deferred {
-			let base = if variant.transparent {
-				super::render_pass::DEFERRED_TRANSPARENT_PIPELINE
-			} else {
-				super::render_pass::DEFERRED_SURFACE_PIPELINE
-			};
-			self.pipeline_manager.request_pipeline_with_fragment(base, &assembled.shader)
+		// The transparent phase draws its shaders forward, and a deferred bake draws its opaque surface shaders, as the
+		// fragments of raster pipelines.
+		let pipeline = if variant.transparent {
+			self.pipeline_manager
+				.request_pipeline_with_fragment(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader)
+		} else if self.material_evaluation == MaterialEvaluationMode::Deferred {
+			self.pipeline_manager
+				.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader)
 		} else {
 			// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
 			self.pipeline_manager
@@ -1506,9 +1501,10 @@ impl VisibilityLoader {
 			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
 				assembled.shader.clone(),
 				Vec::new(),
+				// The frame's chunk count, which `DisplacementPass::record` pushes.
 				vec![ghi::resources::pipelines::PushConstantRange::new(
 					0,
-					std::mem::size_of::<super::geometry::displacement::DisplacementDispatch>() as u32,
+					std::mem::size_of::<u32>() as u32,
 				)],
 			));
 		Ok(VisibilityResident::DisplacementShader {
@@ -1720,7 +1716,7 @@ fn evaluation_specialization_map(
 	tile_threshold: u32,
 ) -> Vec<ghi::resources::pipelines::SpecializationMapEntry> {
 	let values = variant.variable_values().collect::<Vec<_>>();
-	evaluation_specializations(variant.alpha_mode, tile_threshold, &values)
+	evaluation_specializations(tile_threshold, &values)
 		.iter()
 		.map(specialization_entry)
 		.collect()

@@ -230,6 +230,19 @@ impl View {
 		self.far
 	}
 
+	/// Returns the constants that turn this view's reversed device depth `d` into positive view depth, as
+	/// `numerator / (d + denominator_offset)`, in that order. Shaders that read `Depth` and need distances, such as
+	/// temporal antialiasing and motion blur, take them as parameters.
+	pub fn depth_unprojection(&self) -> (f32, f32) {
+		debug_assert!(
+			self.near > 0.0 && self.far > self.near,
+			"Depth unprojection constants are invalid. The most likely cause is a non-perspective view. Unproject depth only through perspective views."
+		);
+		let clip_range = self.far - self.near;
+		// The projection maps z to depth as a + b / z. These constants reconstruct positive z as b / (depth - a).
+		(self.near * self.far / clip_range, self.near / clip_range)
+	}
+
 	/// Returns the horizontal field of view, the vertical one scaled by the aspect ratio, and the vertical one.
 	pub fn fov(&self) -> [f32; 2] {
 		[self.y_fov.value() * self.aspect_ratio, self.y_fov.value()]

@@ -60,6 +60,9 @@ NO_SURFEL: const u32 = 4294967295;
 // above them.
 SURFEL_SLOT_BITS: const u32 = 24;
 SURFEL_SLOT_MASK: const u32 = 16777215;
+// A cell entry names its surfel's slot in its low SURFEL_SLOT_BITS bits, and sets this flag in the cell that holds the
+// surfel's center, so the resolve keeps a cell's own surfels alive without reading their states.
+SURFEL_ENTRY_OWN_CELL: const u32 = 2147483648;
 // The rays a surfel asks for each frame: a settled one SURFEL_RAYS, a young one SURFEL_YOUNG_RAYS until it received
 // SURFEL_WARM_UP_RAYS rays, and one whose light keeps changing past SURFEL_UNSETTLED_INCONSISTENCY,
 // SURFEL_UNSETTLED_RAYS. Young and unsettled surfels ask in the priority class, whose rays the budget grants first.
@@ -281,7 +284,7 @@ SurfelGi: layer {
 	// Each scan workgroup's total, which the partial pass turns into an exclusive scan.
 	surfel_scan_partials: descriptor<{ type: u32[], binding: 7, access: read_write }>;
 	// The cell lists, each a run of cell entries, SURFEL_LISTING_LIMIT entries for each pool slot. Each list starts with
-	// the surfels near its cell's center.
+	// the surfels near its cell's center. An entry is a slot, flagged with SURFEL_ENTRY_OWN_CELL in the surfel's own cell.
 	surfel_cell_entries: descriptor<{ type: u32[], binding: 8, access: read_write }>;
 	// The rays each slot wants this frame: the priority class's for every slot, then the regular class's. A slot asks in
 	// one class.

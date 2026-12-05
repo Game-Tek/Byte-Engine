@@ -79,44 +79,35 @@ pub(super) fn screen_query_blended_read_keeps_the_opaque_instance_where_nothing_
 	assert_eq!(&instances[..2], &[9, 41]);
 }
 
-/// Verifies the backdrop copy keeps the opaque scene's light as it is and turns reversed device depth into linear view
-/// depth, with the sky at the view's far depth, which `sceneposition` rebuilds positions from.
+/// Verifies the half-resolution backdrop holds, at each texel, the mean of the 2 x 2 pixels of the opaque scene's light
+/// it covers, which blended materials read behind them.
 #[test]
-pub(super) fn backdrop_copies_light_and_linearizes_depth() {
+pub(super) fn backdrop_averages_each_block_of_light() {
 	let program = asset!("backdrop.besl");
-	let surface_depth = 3.0;
-	let lit = [[0.25, 0.5, 2.0, 1.0], [4.0, 3.0, 1.0, 1.0]];
-	let depth = [
-		[gtao_fixture_device_depth(surface_depth), 0.0, 0.0, 1.0],
+	// Two 2 x 2 blocks, side by side, with different light in each pixel.
+	let lit = [
+		[0.25, 0.5, 2.0, 1.0],
+		[4.0, 3.0, 1.0, 1.0],
+		[1.0, 1.0, 1.0, 1.0],
 		[0.0, 0.0, 0.0, 1.0],
+		[0.75, 1.5, 0.0, 1.0],
+		[0.0, 1.0, 3.0, 1.0],
+		[3.0, 3.0, 3.0, 1.0],
+		[8.0, 0.0, 4.0, 1.0],
 	];
 
-	let mut view = half_resolution_view_data(&program, 2, 1);
-	let mut source_lit = Texture::from_texels(2, 1, &lit);
-	let mut source_depth = Texture::from_texels(2, 1, &depth);
+	let mut source_lit = Texture::from_texels(4, 2, &lit);
 	let mut color = empty_image(2, 1);
-	let mut linear_depth = empty_image(2, 1);
 	let mut descriptors = program.bindings();
-	descriptors.bind_buffer(HALF_RESOLUTION_VIEW, &mut view);
 	descriptors.bind_texture("source_lit", &mut source_lit);
-	descriptors.bind_texture("source_depth", &mut source_depth);
 	descriptors.bind_image("color", &mut color);
-	descriptors.bind_image("depth", &mut linear_depth);
 	for pixel in [[0, 0], [1, 0]] {
 		run_at(&program, &mut descriptors, pixel);
 	}
 
-	for x in 0..2 {
-		assert_rgba_close(rgba(&color, [x, 0]), lit[x as usize], 0.00001);
+	for x in 0..2usize {
+		let block = [lit[2 * x], lit[2 * x + 1], lit[4 + 2 * x], lit[4 + 2 * x + 1]];
+		let mean = std::array::from_fn(|channel| block.iter().map(|texel| texel[channel]).sum::<f32>() / 4.0);
+		assert_rgba_close(rgba(&color, [x as u32, 0]), mean, 0.00001);
 	}
-	assert!(
-		(rgba(&linear_depth, [0, 0])[0] - surface_depth).abs() < 0.001,
-		"Expected the surface's linear depth {surface_depth}, found {:?}",
-		rgba(&linear_depth, [0, 0])
-	);
-	assert!(
-		(rgba(&linear_depth, [1, 0])[0] - GTAO_FAR).abs() < 0.01,
-		"Expected the sky at the far depth {GTAO_FAR}, found {:?}",
-		rgba(&linear_depth, [1, 0])
-	);
 }

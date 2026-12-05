@@ -102,18 +102,14 @@ pub trait ProgramGenerator: Send + Sync {
 	/// Returns the specialization constants a material variant gives each shader of its material, by the shader's
 	/// stage, for every stage whose program declares some.
 	///
-	/// `alpha_mode` is the variant's, and `variable_values` holds, for each of its variables in declaration order, the
-	/// components of the value when it is static, or `None` for a dynamic value or an image, as
+	/// `variable_values` holds, for each of its variables in declaration order, the components of the value when it is
+	/// static, or `None` for a dynamic value or an image, as
 	/// [`VariantModel::variable_values`] gives them. The renderer specializes the material's shaders with the same
 	/// constants when it draws the variant. On DX12, which has no specialization constants, the bake compiles one
 	/// variant of each shader for every distinct set the variants in the store give it; see `SHADER_VARIANTS`. A
 	/// generator whose programs declare no specialization constants keeps the default.
-	fn specializations(
-		&self,
-		alpha_mode: AlphaMode,
-		variable_values: &[Option<&[f32]>],
-	) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
-		let _ = (alpha_mode, variable_values);
+	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
+		let _ = variable_values;
 		Vec::new()
 	}
 

@@ -1,0 +1,274 @@
+// Draws the groups of meshlets the task stage kept for forward shading: the transparent phase's second draw, which
+// shades the nearest blended surface its first draw, `visibility-mesh.besl`, left in depth. Each vertex passes its
+// world position, normal, and UV, and each triangle its instance, to the material's fragment shader.
+//
+// The clip position is computed with the statements `visibility-mesh.besl` computes it with, from the same inputs, and
+// raster positions are invariant, so both draws reach the same depth, and this one's near-or-equal test keeps the
+// nearest surface's fragments. Keep the two in step.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+
+// The task stage's kept meshlets, in groups that each fill one mesh grid. `scene_records` gives the format.
+meshlet_instances: task_payload<u32, 513>;
+// Fragment interface locations follow the field names in order: instance, normal, uv, world_position.
+out_instance: output<u32, 0, 252>;
+out_normal: vertex_output<vec3f, 1, 128>;
+out_uv: vertex_output<vec2f16, 2, 128>;
+out_world_position: vertex_output<vec3f, 3, 128>;
+
+// Per-entry metadata loaded once by threads 0..entry_count so the vertex and two triangle passes read from TGSM
+// instead of re-reading Mesh, MeshLevel, and Meshlet from device memory three times per thread.
+cached_mesh_level: workgroup<u32, 8>;
+cached_vertex_base: workgroup<u32, 8>;
+cached_primitive_offset: workgroup<u32, 8>;
+cached_triangle_offset: workgroup<u32, 8>;
+cached_meshlet_counts: workgroup<u32, 8>;
+// Precomposed `view_projection * model` (with bounding-sphere dequantization folded in for local meshlet vertices), the
+// clip transform `visibility-mesh.besl` caches.
+cached_mvp: workgroup<mat4f, 8>;
+// The instance each triangle passes on, its model transform, which places the varyings in the world, and the drawn
+// level's bounding sphere, which local meshlet vertices are quantized within. Loaded once per entry, so vertex threads
+// read them from TGSM.
+cached_instance: workgroup<u32, 8>;
+cached_model: workgroup<mat4x3f, 8>;
+cached_sphere: workgroup<vec4f, 8>;
+// Precomputed vertex NDC coordinates and 7-bit clip outcodes (1,152 B vs 2,048 B for vec4f clip) so triangle threads
+// cull without repeating 1/w divisions or frustum plane compares per triangle.
+cached_ndc: workgroup<vec2f, 128>;
+cached_outcode: workgroup<u8, 128>;
+surviving_triangles: workgroup<atomicu32>;
+
+// The task stage's batch layout. The camera's visibility pass draws one view into an unlayered target.
+push_constant: push_constant {
+	work_range: u32,
+	view_base: u32,
+	layer_base: u32,
+	view_count: u32,
+	occlusion_phase: u32,
+	minimum_caster_extent: f32,
+	shared_lanes: u32,
+	view_texels: f32,
+	viewport_width: f32,
+	viewport_height: f32,
+}
+
+// Decodes an octahedral normal, as material evaluation's `decode_octahedral_normal` does.
+decode_octahedral_normal: fn (encoded: vec2u16) -> vec3f {
+	let octahedral: vec2f = vec2f(f32(u32(encoded.x)), f32(u32(encoded.y))) * 0.00003051804379339284
+		- vec2f(1.0, 1.0);
+	let normal_z: f32 = 1.0 - abs(octahedral.x) - abs(octahedral.y);
+	let fold: f32 = max(0.0 - normal_z, 0.0);
+	return vec3f(
+		octahedral.x - (step(0.0, octahedral.x) * 2.0 - 1.0) * fold,
+		octahedral.y - (step(0.0, octahedral.y) * 2.0 - 1.0) * fold,
+		normal_z
+	);
+}
+
+main: fn(scene: Scene) -> void {
+	let group: u32 = threadgroup_position();
+	let work: u32 = meshlet_instances[MESHLET_PAYLOAD_WORK];
+	let thread: u32 = thread_idx();
+	let group_start: u32 = group_first_entry(meshlet_instances[group]);
+
+	let entry_count: u32 = 0;
+	for (let slot: u32 = 0; slot < MAX_GROUP_ENTRIES; slot = slot + 1) {
+		let index: u32 = group_start + slot;
+		let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
+		entry_count = slot + 1;
+		if ((entry & MESHLET_ENTRY_ENDS_GROUP) != 0) {
+			break;
+		}
+	}
+
+	// Load each entry's Mesh, MeshLevel, and Meshlet metadata once into TGSM.
+	if (thread == 0) {
+		atomic_store(surviving_triangles, 0);
+	}
+	if (thread < entry_count) {
+		let index: u32 = group_start + thread;
+		let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
+		let lane: u32 = entry_lane(entry);
+		// The task stage resolved the lane's instance, the level the entry's view draws, and the entry's meshlet, so the
+		// three records load at once.
+		let instance_index: u32 = meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane];
+		let mesh: Mesh = scene.meshes[instance_index];
+		let level: MeshLevel = scene.mesh_levels[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
+		let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
+		let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
+		let is_local: bool = draws_local_vertices(mesh.level, meshlet.counts);
+		cached_mesh_level[thread] = mesh.level;
+		cached_vertex_base[thread] = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
+		cached_primitive_offset[thread] = meshlet.primitive_offset;
+		cached_triangle_offset[thread] = meshlet.triangle_offset;
+		cached_meshlet_counts[thread] = meshlet.counts;
+		cached_mvp[thread] = entry_mvp(view_projection, mesh.model, level.bounding_sphere, is_local);
+		cached_instance[thread] = instance_index;
+		cached_model[thread] = mesh.model;
+		cached_sphere[thread] = level.bounding_sphere;
+	}
+	workgroup_barrier();
+
+	// Find the entries that hold this thread's vertex and two triangles among the group's, and the group's totals.
+	// Each entry's vertices and triangles follow those of the entries before it, and its triangles name its own
+	// vertices. A grid emits up to twice as many triangles as it has threads, so each thread draws the triangle of its
+	// index and the one MESH_THREADS after it.
+	let vertex_slot: u32 = 0;
+	let vertex_start: u32 = 0;
+	let first_slot: u32 = 0;
+	let first_start: u32 = 0;
+	let first_vertex_start: u32 = 0;
+	let second_slot: u32 = 0;
+	let second_start: u32 = 0;
+	let second_vertex_start: u32 = 0;
+	let second: u32 = thread + MESH_THREADS;
+	let vertex_count: u32 = 0;
+	let triangle_count: u32 = 0;
+	for (let local_slot: u32 = 0; local_slot < entry_count; local_slot = local_slot + 1) {
+		let counts: u32 = cached_meshlet_counts[local_slot];
+		let next_vertex_count: u32 = vertex_count + (counts & 255);
+		let next_triangle_count: u32 = triangle_count + ((counts >> 8) & 255);
+		if (thread >= vertex_count && thread < next_vertex_count) {
+			vertex_slot = local_slot;
+			vertex_start = vertex_count;
+		}
+		if (thread >= triangle_count && thread < next_triangle_count) {
+			first_slot = local_slot;
+			first_start = triangle_count;
+			first_vertex_start = vertex_count;
+		}
+		if (second >= triangle_count && second < next_triangle_count) {
+			second_slot = local_slot;
+			second_start = triangle_count;
+			second_vertex_start = vertex_count;
+		}
+		vertex_count = next_vertex_count;
+		triangle_count = next_triangle_count;
+	}
+
+	let clip_position: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
+	let world_position: vec3f = vec3f(0.0, 0.0, 0.0);
+	let world_normal: vec3f = vec3f(0.0, 0.0, 1.0);
+	let vertex_uv: vec2f16 = vec2f16(0.0, 0.0);
+	if (thread < vertex_count) {
+		// A meshlet's vertices lie in a row in the meshlet vertex buffer when it keeps them there. Otherwise, and for a
+		// posed instance, each is looked up through its index.
+		let meshlet_vertex: u32 = cached_primitive_offset[vertex_slot] + thread - vertex_start;
+		let vertex_position: vec3f = vec3f(0.0, 0.0, 0.0);
+		// The model-space position, normal, and UV the varyings carry.
+		let model_position: vec3f = vec3f(0.0, 0.0, 0.0);
+		let encoded_normal: vec2u16 = vec2u16(0, 0);
+		if (draws_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot])) {
+			let local: MeshletVertex = scene.meshlet_vertices[meshlet_vertex];
+			vertex_position = meshlet_vertex_raw_position(local);
+			model_position = meshlet_vertex_position_in_sphere(local, cached_sphere[vertex_slot]);
+			encoded_normal = local.normal;
+			vertex_uv = local.uv;
+		} else {
+			// A posed instance's record points at its own range, which skinning wrote this frame.
+			let vertex_index: u32 = cached_vertex_base[vertex_slot] + u32(scene.vertex_indices[meshlet_vertex]);
+			vertex_position = scene.vertex_positions[vertex_index];
+			model_position = vertex_position;
+			encoded_normal = scene.vertex_normals[vertex_index];
+			vertex_uv = scene.vertex_uvs[vertex_index];
+		}
+		clip_position = cached_mvp[vertex_slot] * vec4f(vertex_position.x, vertex_position.y, vertex_position.z, 1.0);
+		let model: mat4x3f = cached_model[vertex_slot];
+		world_position = model * vec4f(model_position.x, model_position.y, model_position.z, 1.0);
+		// Octahedral decoding leaves a normal shorter than one; the fragment normalizes what it interpolates.
+		world_normal = transform_normal(model[0], model[1], model[2], decode_octahedral_normal(encoded_normal));
+		cached_outcode[thread] = vertex_clip_outcode(clip_position);
+		let inv_w: f32 = 1.0 / max(clip_position.w, 0.000001);
+		cached_ndc[thread] = vec2f(clip_position.x * inv_w, clip_position.y * inv_w);
+	}
+	workgroup_barrier();
+
+	let viewport: vec2f = vec2f(push_constant.viewport_width, push_constant.viewport_height);
+
+	let keep0: bool = false;
+	let tri0: vec3u = vec3u(0, 0, 0);
+	let prim0: u32 = 0;
+	if (thread < triangle_count) {
+		let first_index: u32 = (cached_triangle_offset[first_slot] + thread - first_start) * 3;
+		// A triangle names its meshlet's vertices, which follow the vertices of the group's earlier entries.
+		let raw0: vec3u = vec3u(
+			u32(scene.primitive_indices[first_index]),
+			u32(scene.primitive_indices[first_index + 1]),
+			u32(scene.primitive_indices[first_index + 2])
+		) + vec3u(first_vertex_start, first_vertex_start, first_vertex_start);
+		let mesh_level0: u32 = cached_mesh_level[first_slot];
+		tri0 = instance_triangle(mesh_level0, raw0);
+		keep0 = triangle_ndc_is_visible(
+			cached_ndc[tri0.x], cached_ndc[tri0.y], cached_ndc[tri0.z],
+			u32(cached_outcode[tri0.x]), u32(cached_outcode[tri0.y]), u32(cached_outcode[tri0.z]),
+			mesh_level0, viewport
+		);
+		prim0 = cached_instance[first_slot];
+	}
+	let mask0: vec4u = subgroup_ballot(keep0);
+	let count0: u32 = subgroup_ballot_count(mask0);
+	let out_idx0: u32 = 0;
+	if (count0 != 0) {
+		let leader0: u32 = subgroup_ballot_find_lsb(mask0);
+		let base0: u32 = 0;
+		if (subgroup_lane_index() == leader0) {
+			base0 = atomic_add(surviving_triangles, count0);
+		}
+		out_idx0 = subgroup_broadcast_u32(base0, leader0) + subgroup_exclusive_count(keep0);
+	}
+
+	let keep1: bool = false;
+	let tri1: vec3u = vec3u(0, 0, 0);
+	let prim1: u32 = 0;
+	if (second < triangle_count) {
+		let first_index: u32 = (cached_triangle_offset[second_slot] + second - second_start) * 3;
+		let raw1: vec3u = vec3u(
+			u32(scene.primitive_indices[first_index]),
+			u32(scene.primitive_indices[first_index + 1]),
+			u32(scene.primitive_indices[first_index + 2])
+		) + vec3u(second_vertex_start, second_vertex_start, second_vertex_start);
+		let mesh_level1: u32 = cached_mesh_level[second_slot];
+		tri1 = instance_triangle(mesh_level1, raw1);
+		keep1 = triangle_ndc_is_visible(
+			cached_ndc[tri1.x], cached_ndc[tri1.y], cached_ndc[tri1.z],
+			u32(cached_outcode[tri1.x]), u32(cached_outcode[tri1.y]), u32(cached_outcode[tri1.z]),
+			mesh_level1, viewport
+		);
+		prim1 = cached_instance[second_slot];
+	}
+	let mask1: vec4u = subgroup_ballot(keep1);
+	let count1: u32 = subgroup_ballot_count(mask1);
+	let out_idx1: u32 = 0;
+	if (count1 != 0) {
+		let leader1: u32 = subgroup_ballot_find_lsb(mask1);
+		let base1: u32 = 0;
+		if (subgroup_lane_index() == leader1) {
+			base1 = atomic_add(surviving_triangles, count1);
+		}
+		out_idx1 = subgroup_broadcast_u32(base1, leader1) + subgroup_exclusive_count(keep1);
+	}
+
+	workgroup_barrier();
+	let surviving_count: u32 = atomic_load(surviving_triangles);
+	if (surviving_count == 0) {
+		set_mesh_output_counts(0, 0);
+		return;
+	}
+	set_mesh_output_counts(vertex_count, surviving_count);
+
+	if (thread < vertex_count) {
+		set_mesh_vertex_position(thread, clip_position);
+		out_normal[thread] = world_normal;
+		out_uv[thread] = vertex_uv;
+		out_world_position[thread] = world_position;
+	}
+	if (keep0) {
+		set_mesh_triangle(out_idx0, tri0);
+		out_instance[out_idx0] = prim0;
+	}
+	if (keep1) {
+		set_mesh_triangle(out_idx1, tri1);
+		out_instance[out_idx1] = prim1;
+	}
+}

@@ -118,7 +118,7 @@ four names, and `render.lights.directional.max` and
 | `render.surfel-gi.enabled` | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](/docs/reference/rendering#indirect-diffuse-light). |
 | `render.probe-gi.enabled` | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](/docs/reference/rendering#probe-gi). |
 | `render.baked-gi.enabled` | `false` | [Lightmap UVs](/docs/reference/assets#lightmap-uvs) in mesh bakes, closest-hit shaders for the [lightmap bake](/docs/reference/assets#lightmaps), and lightmap reads in material shaders, which makes `baked` a `render.gi.technique` value. See [lightmaps](/docs/reference/rendering#lightmaps). |
-| `render.contact-shadows.enabled` | `true` | The contact-shadow trace in the sun visibility resolve and its pipeline. |
+| `render.contact-shadows.enabled` | `true` | The contact-shadow trace pipeline. |
 | `render.lights.directional.max` | `1` | How many directional lights cast shadows, 1 through 4. At 1, the sun visibility resolve and the contact-shadow trace hold the code for one sun; a higher count adds the code for the suns after the first. Any other value stops the application at startup. See [shadow maps](/docs/reference/rendering#shadow-maps). |
 | `render.subsurface.enabled` | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](/docs/reference/rendering#subsurface-scattering). |
 | `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
@@ -133,8 +133,8 @@ Every value here is validated, and a bad one stops startup.
 | `render.shadow-maps.budget-mb` | Positive MiB | 128 | Shadow-map memory shared by every shadow-casting light. |
 | `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](/docs/reference/rendering#shadow-map-updates). |
 | `render.geometry.vertex-capacity` | Positive count | 262,144 | Scene-wide vertices: every resident mesh's, plus each posed skinned instance's own. |
-| `render.geometry.vertex-index-capacity` | Positive count | 524,288 | Meshlet-local vertex indices. With `render.geometry.meshlet-vertices` on, each also takes a 12-byte meshlet vertex. |
-| `render.geometry.meshlet-vertices` | `true` or `false` | `true` | Keeps every meshlet's vertex positions and UVs in the meshlet's own order, which the visibility pipeline [draws from](/docs/reference/rendering#the-visibility-pipeline). `false` saves that memory and draws from the indexed vertices. |
+| `render.geometry.vertex-index-capacity` | Positive count | 524,288 | Meshlet-local vertex indices. With `render.geometry.meshlet-vertices` on, each also takes a 16-byte meshlet vertex. |
+| `render.geometry.meshlet-vertices` | `true` or `false` | `true` | Keeps every meshlet's vertex positions, UVs, and normals in the meshlet's own order, which the visibility pipeline [draws from](/docs/reference/rendering#the-visibility-pipeline). `false` saves that memory and draws from the indexed vertices. |
 | `render.geometry.triangle-capacity` | Positive count | 524,288 | Triangles. |
 | `render.geometry.meshlet-capacity` | Positive count | 8,192 | Meshlets. |
 | `render.geometry.level-capacity` | 1 through 16,777,216 | 4,096 | Resident detail levels: one per level of a primitive whose geometry is loaded. |

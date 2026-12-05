@@ -6,9 +6,9 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::occlusion::*;
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
-// Compact payload of 97 words (388 bytes): 96 words holding up to 192 packed 12-bit entries plus up to 96 group
-// start indices, followed by the workgroup's work word. `scene_records` gives the format.
-meshlet_instances: task_payload<u32, 97>;
+// The payload of 513 words: up to 192 packed 12-bit entries and up to 96 group start indices, the workgroup's work word,
+// and the instance, meshlet, and level record each entry draws. `scene_records` gives the format.
+meshlet_instances: task_payload<u32, 513>;
 visible_count: workgroup<atomicu32>;
 // The late pass's unoccluded meshlets, one bit per lane.
 unoccluded_meshlets: workgroup<atomicu32>;
@@ -338,6 +338,8 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	}
 	let instance_index: u32 = item >> 7;
 	let relative_meshlet_index: u32 = lane_meshlet(work, item, lane);
+	// The mesh stage loads the lane's instance from here instead of reading the work item again.
+	meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane] = instance_index;
 
 	let mesh: Mesh = scene.meshes[instance_index];
 	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
@@ -484,27 +486,31 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	let loaded_steps: u32 = MAX_LEVEL_STEPS + 1;
 	let has_meshlet: bool = false;
 	let meshlet: Meshlet = Meshlet(0, 0, 0, 0, vec2u(0, 0));
+	// The loaded meshlet's index into the scene's meshlets and its level's record, which each kept entry hands on.
+	let meshlet_index: u32 = 0;
+	let level_index: u32 = 0;
 	let vertex_count: u32 = 0;
 	let triangle_count: u32 = 0;
 	let object_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let world_meshlet_sphere: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
 		let emit: bool = false;
-		let emit_steps: u32 = 0;
 		if (lane_active) {
 			let visible: bool = (instance_views & (1 << view_offset)) != 0;
 			let steps: u32 = view_level_steps(level_steps, view_offset);
-			emit_steps = steps;
 			if (visible && steps != loaded_steps) {
 				loaded_steps = steps;
 				// The steps follow links the walk above found, so each names a resident level.
+				level_index = mesh.level & MESH_LEVEL_MASK;
 				let view_level: MeshLevel = level;
 				for (let step: u32 = 0; step < steps; step = step + 1) {
-					view_level = scene.mesh_levels[view_level.coarser];
+					level_index = view_level.coarser;
+					view_level = scene.mesh_levels[level_index];
 				}
 				has_meshlet = relative_meshlet_index < view_level.meshlet_count;
 				if (has_meshlet) {
-					meshlet = scene.meshlets[view_level.first_meshlet + relative_meshlet_index];
+					meshlet_index = view_level.first_meshlet + relative_meshlet_index;
+					meshlet = scene.meshlets[meshlet_index];
 					vertex_count = meshlet.counts & 255;
 					triangle_count = (meshlet.counts >> 8) & 255;
 					object_sphere = meshlet_sphere(meshlet.bounds, view_level.bounding_sphere);
@@ -560,8 +566,12 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 			let payload_base: u32 = subgroup_broadcast_u32(base_index, leader);
 			let slot_offset: u32 = subgroup_exclusive_count(emit);
 			if (emit) {
-				// Stage the kept entry with its view, level steps, and counts in TGSM before packing groups.
-				staged_entries[payload_base + slot_offset] = staged_meshlet_entry(lane, view_offset, emit_steps, vertex_count, triangle_count);
+				// Stage the kept entry with its view and counts in TGSM before packing groups, which keeps entries in
+				// this order, and hand on the records it draws at the same index.
+				let entry_index: u32 = payload_base + slot_offset;
+				staged_entries[entry_index] = staged_meshlet_entry(lane, view_offset, vertex_count, triangle_count);
+				meshlet_instances[MESHLET_PAYLOAD_MESHLETS + entry_index] = meshlet_index;
+				meshlet_instances[MESHLET_PAYLOAD_LEVELS + entry_index] = level_index;
 			}
 		}
 	}

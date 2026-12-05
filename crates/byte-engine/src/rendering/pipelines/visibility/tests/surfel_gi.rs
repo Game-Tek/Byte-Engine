@@ -33,6 +33,10 @@ const SCAN_GROUP_ELEMENTS: u32 = 1024;
 /// The workgroup of every one-dimensional surfel pass.
 const WORKGROUP_SIZE: u32 = 256;
 const NO_SURFEL: u32 = u32::MAX;
+/// The bits of a cell entry that name its surfel's slot.
+const SLOT_MASK: u32 = (1 << 24) - 1;
+/// The flag of a cell entry in the cell that holds its surfel's center.
+const ENTRY_OWN_CELL: u32 = 1 << 31;
 const TTL: u32 = 500;
 const KILL: u32 = 255;
 /// The fixture pools' ray budget, which covers every young surfel of [`CAPACITY`]'s worth of tests.
@@ -438,9 +442,22 @@ impl SurfelSet {
 
 	/// Returns the slots the grid lists in `cell`, in the order of its list.
 	fn listed(&self, cell: u32) -> Vec<u32> {
+		self.entries_of(cell).map(|entry| entry & SLOT_MASK).collect()
+	}
+
+	/// Returns the slots the grid lists in `cell` as the cell that holds their center.
+	fn listed_as_own(&self, cell: u32) -> Vec<u32> {
+		self.entries_of(cell)
+			.filter(|entry| entry & ENTRY_OWN_CELL != 0)
+			.map(|entry| entry & SLOT_MASK)
+			.collect()
+	}
+
+	/// Returns the raw entries of `cell`'s list: slots, flagged in their own cell.
+	fn entries_of(&self, cell: u32) -> impl Iterator<Item = u32> + '_ {
 		let start = read_u32(&self.scan, cell as usize);
 		let end = read_u32(&self.scan, cell as usize + 1);
-		(start..end).map(|entry| read_u32(&self.entries, entry as usize)).collect()
+		(start..end).map(|entry| read_u32(&self.entries, entry as usize))
 	}
 
 	/// Makes the surfel in `slot` settled: its estimate holds [`SETTLED_RECEIVED`] rays, so it traces [`SETTLED_RAYS`]

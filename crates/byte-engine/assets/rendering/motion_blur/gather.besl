@@ -5,7 +5,10 @@
 // surfaces all blur. A pixel samples along the longest blur of its 3x3 tile neighborhood, which the neighbor max
 // holds, so blur from a moving object outside the pixel reaches it. Each tap counts as much as it plausibly covers the
 // pixel: a tap in front of the pixel by how far its own blur reaches, a tap behind it by how far the pixel's blur
-// reaches, and both by where the two blurs overlap. The depths come from the `Velocity` target's alpha.
+// reaches, and both by where the two blurs overlap. The depths come from `Depth`, the opaque layer's, linearized.
+//
+// The pass runs after the upscaling pass, at the output extent, while `Velocity` and `Depth` keep the render extent:
+// each pixel and tap reads the render pixel under it, and its motion is scaled to output pixels.
 //
 // The taps spread evenly over the blur, from one end to the other, all shifted by one random offset per pixel from
 // interleaved gradient noise, which turns banding between the taps into fine noise.
@@ -13,14 +16,16 @@
 use ::byte_engine::rendering::motion_blur::layouts::parameters::*;
 
 scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
-// rg: each pixel's motion since the previous frame, in pixels; a: its linear view depth. See the `Velocity` target.
+// rg: each render pixel's motion since the previous frame, in render pixels. See the `Velocity` target.
 velocity_texture: descriptor<{ type: Texture2D, binding: 1, access: read }>;
-parameters: descriptor<{ type: MotionBlurParameters, binding: 2, access: read, memory: constant }>;
-neighbor_max: descriptor<{ type: TileVelocities, binding: 3, access: read }>;
+// The opaque layer's reversed device depth. See the `Depth` target.
+depth_texture: descriptor<{ type: Texture2D, binding: 2, access: read }>;
+parameters: descriptor<{ type: MotionBlurParameters, binding: 3, access: read, memory: constant }>;
+neighbor_max: descriptor<{ type: TileVelocities, binding: 4, access: read }>;
 // A tile output, so the replacement for `main` this writes needs no shader-write usage and stays losslessly compressed.
 result: output<vec4f, 0>;
 // The renderer's debug target pool, which the shown debug views write; see `debug_views.rs`.
-debug_view_targets: descriptor<{ type: StorageImage, binding: 4, access: write, count: 15 }>;
+debug_view_targets: descriptor<{ type: StorageImage, binding: 5, access: write, count: 15 }>;
 
 HALF_FLOAT_MAX: const f32 = 65504.0;
 // Below this blur length, in pixels, the shutter adds nothing the image can show, so the pixel passes through. The
@@ -30,6 +35,12 @@ MIN_BLUR_LENGTH: const f32 = 0.5;
 // McGuire et al. suggest 1 mm to 10 cm of scene depth.
 SOFT_DEPTH_EXTENT: const f32 = 0.1;
 INV_SOFT_DEPTH_EXTENT: const f32 = 10.0;
+
+// Returns the linear view depth of the render pixel `render`, from `Depth` through `unproject`, the parameters'
+// `depth_unproject`, which callers load once above their loops.
+linear_depth: fn (render: vec2u, unproject: vec2f) -> f32 {
+	return unproject.x / (fetch(depth_texture, render).x + unproject.y);
+}
 
 // Returns how much a surface at view depth `depth_b` lies in front of one at `depth_a`: 1 when it is nearer, falling
 // to 0 once it is `SOFT_DEPTH_EXTENT` farther.
@@ -64,18 +75,22 @@ main: fn (input: StageInput) -> void {
 	let neighborhood_length: f32 = length(neighborhood);
 	let scene: vec4f = fetch(scene_texture, pixel);
 	let max_radius: f32 = parameters.max_radius;
+	let render_scale: vec2f = parameters.render_scale;
+	let render: vec2u = render_pixel(pixel, render_scale);
 
 	// Shown views write consecutive slots in the order the pass declares them. Keeping each debug fetch inside its
 	// own `if (parameters.debug_view_*)` lets the bake strip all of them when debug views are disabled, so still tiles
 	// never touch `velocity_texture`.
 	let slot: u32 = parameters.debug_view_first_slot;
 	if (parameters.debug_view_velocity) {
-		let debug_blur: vec2f = blur_vector(fetch(velocity_texture, pixel), parameters.shutter_fraction, max_radius);
+		let debug_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
+		let debug_blur: vec2f = blur_vector(debug_motion, parameters.shutter_fraction, max_radius);
 		write_blur_view(slot, pixel, debug_blur, max_radius);
 		slot = slot + 1;
 	}
 	if (parameters.debug_view_blur_length) {
-		let debug_blur: vec2f = blur_vector(fetch(velocity_texture, pixel), parameters.shutter_fraction, max_radius);
+		let debug_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
+		let debug_blur: vec2f = blur_vector(debug_motion, parameters.shutter_fraction, max_radius);
 		let fraction: f32 = length(debug_blur) / max(max_radius, 1.0);
 		write(debug_view_targets[slot], pixel, vec4f(fraction, fraction, fraction, 1.0));
 		slot = slot + 1;
@@ -89,12 +104,13 @@ main: fn (input: StageInput) -> void {
 		return;
 	}
 
-	let center_texel: vec4f = fetch(velocity_texture, pixel);
+	let center_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
 	let half_shutter: f32 = 0.5 * parameters.shutter_fraction;
 
-	let center_length: f32 = max(min(length(vec2f(center_texel.x, center_texel.y)) * half_shutter, max_radius), MIN_BLUR_LENGTH);
+	let center_length: f32 = max(min(length(center_motion) * half_shutter, max_radius), MIN_BLUR_LENGTH);
 	let inv_center_length: f32 = 1.0 / center_length;
-	let center_depth: f32 = center_texel.w;
+	let depth_unproject: vec2f = parameters.depth_unproject;
+	let center_depth: f32 = linear_depth(render, depth_unproject);
 	let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
 	// The pixel itself counts as a blur of its own length covers it.
 	let total: f32 = inv_center_length;
@@ -114,11 +130,13 @@ main: fn (input: StageInput) -> void {
 		let point: vec2f = center + neighborhood * t;
 		let tap_pixel: vec2u = vec2u(min(u32(max(point.x, 0.0)), max_x), min(u32(max(point.y, 0.0)), max_y));
 		let distance: f32 = abs(t) * neighborhood_length;
-		let tap_texel: vec4f = fetch(velocity_texture, tap_pixel);
-		let tap_length: f32 = max(min(length(vec2f(tap_texel.x, tap_texel.y)) * half_shutter, max_radius), MIN_BLUR_LENGTH);
+		let tap_render: vec2u = render_pixel(tap_pixel, render_scale);
+		let tap_motion: vec2f = output_motion(fetch(velocity_texture, tap_render), render_scale);
+		let tap_length: f32 = max(min(length(tap_motion) * half_shutter, max_radius), MIN_BLUR_LENGTH);
 		// The tap in front blurs over the pixel by its own reach; the tap behind shows through the pixel's blur.
-		let in_front: f32 = soft_depth_compare(center_depth, tap_texel.w);
-		let behind: f32 = soft_depth_compare(tap_texel.w, center_depth);
+		let tap_depth: f32 = linear_depth(tap_render, depth_unproject);
+		let in_front: f32 = soft_depth_compare(center_depth, tap_depth);
+		let behind: f32 = soft_depth_compare(tap_depth, center_depth);
 		let weight: f32 = in_front * cone(distance, 1.0 / tap_length)
 			+ behind * cone(distance, inv_center_length)
 			+ cylinder(distance, tap_length) * cylinder(distance, center_length) * 2.0;

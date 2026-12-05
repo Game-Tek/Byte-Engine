@@ -111,7 +111,7 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, sur
 		let best_contribution: f32 = 0.0;
 		let best_surfel: u32 = NO_SURFEL;
 		for (let entry: u32 = start; entry < end; entry = entry + 1) {
-			let surfel: u32 = surfel_gi_set.surfel_cell_entries[entry];
+			let surfel: u32 = surfel_gi_set.surfel_cell_entries[entry] & SURFEL_SLOT_MASK;
 			// As in the resolve, the record and clearance are read together, and a surfel farther away than its lookup
 			// radius weighs nothing.
 			let record: SurfelRecord = surfel_gi_set.surfel_records[surfel];

@@ -85,6 +85,35 @@ pub(super) fn surfel_grid_lists_the_surfels_near_each_cells_center_first() {
 	}
 }
 
+/// Verifies the grid flags each surfel's entry in the cell that holds its center, and in no other cell that lists it,
+/// so the resolve keeps a cell's own surfels alive by the flag.
+#[test]
+pub(super) fn surfel_grid_flags_each_surfel_in_its_own_cell_only() {
+	let passes = SurfelPasses::new();
+	let mut set = SurfelSet::new(&passes);
+	// A row of surfels a quarter cell apart, none on a cell boundary, so each lists in its neighbors' cells too.
+	let position = |slot: u32| [0.51 + 0.05 * slot as f32, 0.1, 0.5];
+	for slot in 0..8 {
+		set.place(slot, position(slot), UP);
+	}
+	passes.run_grid(&mut set);
+
+	let mut own_cells = vec![Vec::new(); 8];
+	let mut listings = [0u32; 8];
+	for cell in 0..CELL_COUNT {
+		for slot in set.listed(cell) {
+			listings[slot as usize] += 1;
+		}
+		for slot in set.listed_as_own(cell) {
+			own_cells[slot as usize].push(cell);
+		}
+	}
+	for slot in 0..8 {
+		assert!(listings[slot as usize] > 1, "surfel {slot} should reach more cells than its own");
+		assert_eq!(own_cells[slot as usize], [cell_of(position(slot))], "surfel {slot}'s own cells");
+	}
+}
+
 /// Verifies a crowded cell charges its untouched surfels rent until they reach the end of their life, while a lone
 /// surfel of the same age and a crowded surfel that pixels vote for live on, and that every dead surfel's slot,
 /// including one a despawn vote killed, goes on the free stack.

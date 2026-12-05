@@ -123,7 +123,7 @@ its code and skips its pipelines:
 | --- | --- | --- |
 | `render.gtao.enabled` | Nothing in material shaders while CORTAO stays built in; otherwise their ambient occlusion | `gtao`, and `ambient-occlusion-blur-x` and `ambient-occlusion-upscale` unless CORTAO is built in |
 | `render.ssgi.enabled` | SSGI lighting and its diffuse light output in material shaders | `ssgi-trace`, `ssgi-temporal` |
-| `render.contact-shadows.enabled` | The contact-shadow filter in `sun-visibility.besl` | `contact-shadows` |
+| `render.contact-shadows.enabled` | Nothing | `contact-shadows` |
 
 `render.lights.directional.max` works the same way with a count. At 1, the
 default, BELD bakes `sun-visibility.besl` and `contact-shadows.besl` with the

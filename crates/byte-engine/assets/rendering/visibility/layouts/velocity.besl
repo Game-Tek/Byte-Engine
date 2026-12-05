@@ -1,14 +1,12 @@
-// The descriptor set of the velocity stage: its camera constants, the opaque layer's depth and visibility buffer, the
-// model matrices and skinned positions the previous frame drew with, and the velocity it writes. The scene layer, which
-// both stage shaders take before this one, holds the instance table and the vertex streams.
-// `rendering/pipelines/visibility/render_pass/velocity.rs` creates it and binds its resources by these names.
+// What every writer of `Velocity` shares: the frame's camera constants, the motion functions, and the descriptor set
+// of the transform store, which keeps each instance's model-to-clip transform for the next frame's motion. Material
+// evaluation writes each surface pixel's motion, and each evaluation mode's background writer the rest; see the
+// temporal antialiasing design note. `rendering/pipelines/visibility/render_pass/velocity.rs` creates the set and binds
+// its resources by these names.
 
-// Packed by `VelocityShaderParameters` in `render_pass/velocity.rs`.
-VelocityParameters: struct {
-	// Maps a pixel's normalized device coordinates and reverse-Z depth, under the jittered view the scene rasterized
-	// through, to world space before the division by w.
-	clip_to_world: mat4f,
-	// This frame's world-to-clip transform without jitter.
+// Packed by `MotionParameters` in `render_pass/velocity.rs`.
+MotionParameters: struct {
+	// This frame's world-to-clip transform without jitter, which the transform store applies to each model.
 	current_view_projection: mat4f,
 	// The previous frame's world-to-clip transform without jitter.
 	previous_view_projection: mat4f,
@@ -17,32 +15,69 @@ VelocityParameters: struct {
 	background_to_previous_clip: mat4f,
 	// The jitter this frame rasterized through, in pixels, x right and y down.
 	jitter: vec2f,
-	// The instance table's capacity, which the model store copies.
-	instance_capacity: u32,
-	// The far plane's distance, which the background's previous depth takes.
-	far: f32,
-	// 1 when the previous frame stored its models, 0 when it skipped the stage and the store holds an older frame's.
-	previous_models_valid: u32,
+	// How many slots of the instance table hold records, whose transforms the transform store keeps.
+	instance_slots: u32,
+	// 1 when the previous frame stored its transforms, 0 when it wrote no motion and the store holds an older frame's.
+	previous_transforms_valid: u32,
+	// 1 while an enabled pass reads `Velocity`; every writer skips its writes otherwise.
+	writes_motion: u32,
+	_padding_0: u32,
+	_padding_1: u32,
+	_padding_2: u32,
 }
 
-// The stage fetches exact depth texels.
-velocity_texel: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }>;
+// Returns where clip position `clip` lands on an image of `extent` pixels, x right and y down.
+clip_to_pixel: fn (clip: vec4f, extent: vec2f) -> vec2f {
+	let ndc: vec2f = vec2f(clip.x, clip.y) / clip.w;
+	return vec2f((ndc.x * 0.5 + 0.5) * extent.x, (0.5 - ndc.y * 0.5) * extent.y);
+}
+
+// Returns the transform from `model`'s space to the clip space of `view_projection`. The transform store keeps it for
+// each instance, so the next frame's motion turns a point to the previous clip in one product.
+clip_from_model: fn (view_projection: mat4f, model: mat4x3f) -> mat4f {
+	return mat4f(
+		view_projection * vec4f(model[0].x, model[0].y, model[0].z, 0.0),
+		view_projection * vec4f(model[1].x, model[1].y, model[1].z, 0.0),
+		view_projection * vec4f(model[2].x, model[2].y, model[2].z, 0.0),
+		view_projection * vec4f(model[3].x, model[3].y, model[3].z, 1.0)
+	);
+}
+
+// Returns the transform the previous frame turned an instance's model-space points to clip space with: the stored one,
+// unless the store holds no frame of it, which `MotionParameters::previous_transforms_valid` of 0 says. A stored
+// transform with a zero first column marks an instance with no previous frame, which stands where it stands now, so its
+// current `model` goes through the previous frame's `previous_view_projection`.
+previous_clip_from_model: fn (
+	previous_transforms_valid: u32,
+	stored: mat4f,
+	previous_view_projection: mat4f,
+	model: mat4x3f
+) -> mat4f {
+	if (previous_transforms_valid != 0 && dot(stored[0], stored[0]) != 0.0) {
+		return stored;
+	}
+	return clip_from_model(previous_view_projection, model);
+}
+
+// Returns a surface point's motion on an image of `extent` pixels: where this frame shows it, `jittered_clip` less the
+// frame's `jitter`, less where the previous frame showed it, `previous_clip`. Build both clip positions from the same
+// barycentrics, so rounding in them moves both alike.
+surface_motion: fn (jittered_clip: vec4f, jitter: vec2f, previous_clip: vec4f, extent: vec2f) -> vec2f {
+	return clip_to_pixel(jittered_clip, extent) - jitter - clip_to_pixel(previous_clip, extent);
+}
+
+// Returns the motion of a pixel no surface covers on an image of `extent` pixels, from the frame's
+// `background_to_previous_clip` and `jitter`. It shows a direction, which moves only as the camera turns.
+background_motion: fn (background_to_previous_clip: mat4f, jitter: vec2f, pixel: vec2u, extent: vec2f) -> vec2f {
+	let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
+	let ndc: vec2f = vec2f(center.x / extent.x * 2.0 - 1.0, 1.0 - center.y / extent.y * 2.0);
+	let previous_clip: vec4f = background_to_previous_clip * vec4f(ndc.x, ndc.y, 0.0, 1.0);
+	return center - jitter - clip_to_pixel(previous_clip, extent);
+}
 
 Velocity: layer {
-	parameters: descriptor<{ type: VelocityParameters, binding: 0, access: read }>;
-	// Reversed device depth of the opaque layer, full size.
-	depth: descriptor<{ type: Texture2D, binding: 1, access: read, sampler: velocity_texel }>;
-	// The visibility buffer, as `visibility_buffer.besl` declares it: each pixel's visibility ID.
-	visibility: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: read }>;
-	// Each instance's model matrix as the previous frame drew it, by instance index. The model store copies this frame's
-	// after the velocity is written. A zero matrix marks an instance with no previous frame yet.
-	previous_models: descriptor<{ type: mat4x3f[], binding: 3, access: read_write, memory: device }>;
-	// Each posed skinned vertex's previous position, as skinning keeps it.
-	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 4, access: read, memory: device }>;
-	// rg: this frame's position less the previous frame's, in pixels; b and a: the previous frame's and this frame's
-	// linear view depth of the opaque surface, the far plane for the background. The transparent layer overwrites
-	// `Depth` later, so temporal passes compare opaque depth through these instead.
-	velocity_output: descriptor<{ type: StorageImage<rgba16f>, binding: 5, access: write }>;
-	// The reactive mask, which the stage clears for the transparent phase and the particles to raise.
-	reactive_output: descriptor<{ type: StorageImage<r8>, binding: 6, access: write }>;
+	motion_parameters: descriptor<{ type: MotionParameters, binding: 0, access: read, memory: constant }>;
+	// Each instance's model-to-clip transform as the previous frame drew it, by instance index. The transform store
+	// writes this frame's after opaque material evaluation read them.
+	previous_clip_transforms: descriptor<{ type: mat4f[], binding: 1, access: read_write, memory: device }>;
 }

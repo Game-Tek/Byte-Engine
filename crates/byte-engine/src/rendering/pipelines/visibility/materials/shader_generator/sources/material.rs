@@ -172,8 +172,8 @@ material_evaluation_tile_window: fn (input: StageInput) -> void {
 
 /// Picks the pixel a thread of an uber evaluation shader shades: its own pixel of the 8 x 8 tile its workgroup
 /// covers. A pixel no surface covers returns; the shader that sets `clears_background`, one of the opaque phase's,
-/// first writes the zeros the per-material mode's pixel mapping writes, so the background and the next frame's rays
-/// never read light of an older frame there. The surface prefix follows.
+/// first writes what the per-material mode's pixel mapping writes there: zeros, so the background and the next frame's
+/// rays never read light of an older frame, and the background's motion. The surface prefix follows.
 pub(crate) const MATERIAL_EVALUATION_TILE_SOURCE: &str = r#"
 material_evaluation_tile: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.thread_id;
@@ -188,6 +188,17 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 			write(material_evaluation.lit_map, pixel_coordinates, zero);
 			write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
 			write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
+			// No evaluation writes the background's motion, so this shader writes it and clears its reactive mask.
+			if (material_evaluation.motion_parameters.writes_motion != 0) {
+				let motion: vec2f = background_motion(
+					material_evaluation.motion_parameters.background_to_previous_clip,
+					material_evaluation.motion_parameters.jitter,
+					pixel_coordinates,
+					vec2f(f32(image_extent.x), f32(image_extent.y))
+				);
+				write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
+				write(material_evaluation.reactive_map, pixel_coordinates, zero);
+			}
 		}
 		return;
 	}
@@ -348,6 +359,48 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let geometric_normal: vec3f = normalize(cross(world_edge1, world_edge2));
 	if (dot(geometric_normal, V) < 0.0) {
 		geometric_normal = geometric_normal * (0.0 - 1.0);
+	}
+}
+"#;
+
+/// Writes an opaque pixel's motion since the previous frame to `Velocity` and clears its reactive mask, in a frame where
+/// an enabled pass reads `Velocity`. It runs right after [`MATERIAL_EVALUATION_PREFIX_SOURCE`], which rebuilt the
+/// triangle, so its values are dead before the material code runs.
+///
+/// Both points come from the pixel's barycentrics: the current one on the prefix's jittered clip corners, the previous
+/// one on the previous frame's posed vertices, turned by the transform the previous frame stored, so rounding moves
+/// both alike and a still surface shows no motion. See the temporal antialiasing design note.
+pub(crate) const MATERIAL_EVALUATION_MOTION_SOURCE: &str = r#"
+material_evaluation_motion: fn () -> void {
+	if (material_evaluation.motion_parameters.writes_motion != 0) {
+		let model_point: vec3f = position0 + barycentric.x * (position1 - position0) + barycentric.y * (position2 - position0);
+		let previous_model_point: vec3f = model_point;
+		// Skinning and displacement keep each deformed vertex's previous position; deformed instances read the indexed
+		// streams, so the triangle's vertex indices are set.
+		if ((mesh.level & MESH_FLAG_DEFORMED) != 0) {
+			let previous0: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[0]];
+			let previous1: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[1]];
+			let previous2: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[2]];
+			previous_model_point = previous0 + barycentric.x * (previous1 - previous0) + barycentric.y * (previous2 - previous0);
+		}
+		// The jittered clip positions of the triangle's corners are linear in its points, so the same barycentrics place
+		// the point on them; the previous frame's stored transform turns it in one product.
+		let jittered_clip: vec4f = clip_vertex_position0 + barycentric.x * (clip_vertex_position1 - clip_vertex_position0)
+			+ barycentric.y * (clip_vertex_position2 - clip_vertex_position0);
+		let clip_before: mat4f = previous_clip_from_model(
+			material_evaluation.motion_parameters.previous_transforms_valid,
+			material_evaluation.previous_clip_transforms[instance_index],
+			material_evaluation.motion_parameters.previous_view_projection,
+			model
+		);
+		let motion: vec2f = surface_motion(
+			jittered_clip,
+			material_evaluation.motion_parameters.jitter,
+			clip_before * vec4f(previous_model_point.x, previous_model_point.y, previous_model_point.z, 1.0),
+			vec2f(f32(image_extent.x), f32(image_extent.y))
+		);
+		write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
+		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
 	}
 }
 "#;
@@ -1313,11 +1366,11 @@ material_reflection_inline: fn () -> void {
 }
 "#;
 
-/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, and roughness for the
-/// dedicated half-resolution transparent SSR pass, leaving specular reflection out of `lit` so the composite pass adds
-/// it afterward.
-pub(crate) const MATERIAL_REFLECTION_DEFERRED_TRANSPARENT_SOURCE: &str = r#"
-material_reflection_deferred_transparent: fn () -> void {
+/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, roughness, and the blended
+/// surface's reverse-Z depth for the transparent phase's half-resolution reflection trace, leaving specular reflection
+/// out of `lit` so the composite adds it afterward.
+pub(crate) const MATERIAL_REFLECTION_TRANSPARENT_SOURCE: &str = r#"
+material_reflection_transparent: fn () -> void {
 	if (((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0) {
 		let half_pixel: vec2u = vec2u(pixel_coordinates.x >> 1, pixel_coordinates.y >> 1);
 		let oct_reflection: vec2f = octahedral_encode(reflection_direction);
@@ -1339,31 +1392,22 @@ material_reflection_deferred_transparent: fn () -> void {
 				f32(roughness)
 			)
 		);
+		// The trace rebuilds the surface's position from its depth, which `Depth`, the opaque layer's, doesn't hold.
+		// Reverse-Z device depth is `numerator / w - offset`, and the prefix already interpolated 1/w at this pixel.
+		let surface_depth: f32 = material_evaluation.half_resolution_view.depth_unproject_numerator * inverse_w_at_pixel
+			- material_evaluation.half_resolution_view.depth_unproject_denominator_offset;
+		write(transparent_reflections.reflection_depth, half_pixel, vec4f(surface_depth, 0.0, 0.0, 0.0));
 	}
 	let lit: vec3f = direct_and_diffuse * material_evaluation.lighting_data.exposure;
 	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
 }
 "#;
 
-/// Writes the lit pixel from a compute material evaluation shader into `lit_map`, compositing over the existing pixel
-/// in the transparent phase.
+/// Writes the lit pixel from an opaque compute material evaluation shader into `lit_map`.
 pub(crate) const MATERIAL_LIT_STORAGE_OUTPUT_SOURCE: &str = r#"
 material_lit_storage_output: fn () -> void {
-	let output_color: vec4f = vec4f(lit.x, lit.y, lit.z, 1.0);
-	if (transparent) {
-		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
-		let destination_color: vec4f = image_load(material_evaluation.lit_map, pixel_coordinates);
-		output_color = source_over(
-			vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha),
-			destination_color
-		);
-		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
-		// more. The cap keeps a little history under opaque blends, which steadies their edges. The visibility buffer
-		// holds one blended layer, so each pixel has one blended surface to write.
-		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
-	}
 	// The next frame's reflection rays read this light, highlights included, at the pixels their hits land on.
-	write(material_evaluation.lit_map, pixel_coordinates, output_color);
+	write(material_evaluation.lit_map, pixel_coordinates, vec4f(lit.x, lit.y, lit.z, 1.0));
 }
 "#;
 
@@ -1374,8 +1418,8 @@ material_lit_fragment_output: fn () -> void {
 	if (transparent) {
 		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
 		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
-		// more. The cap keeps a little history under opaque blends, which steadies their edges. The visibility buffer
-		// holds one blended layer, so each pixel has one blended surface to write.
+		// more. The cap keeps a little history under opaque blends, which steadies their edges. The depth test keeps one
+		// blended surface at each pixel, so each pixel has one to write.
 		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
 		lit_output = vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha);
 	} else {

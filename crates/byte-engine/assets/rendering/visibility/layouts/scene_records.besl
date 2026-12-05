@@ -232,8 +232,8 @@ transform_normal: fn (column0: vec3f, column1: vec3f, column2: vec3f, normal: ve
 	return column0 * normal.x + column1 * normal.y + column2 * normal.z;
 }
 
-// How the meshlet task stage hands a workgroup's kept meshlets to its mesh stage, through a compact payload of 97
-// words (388 bytes).
+// How the meshlet task stage hands a workgroup's kept meshlets to its mesh stage, through a payload of 513 words
+// (2,052 bytes).
 //
 // Words 0 to 95 hold up to 192 kept entries, two 12-bit entries per word in bits 0-11 and 12-23, plus up to 96 group
 // start indices in bits 24-31 (word `g` holds the first entry index of group `g`). Every meshlet has at most 64
@@ -243,14 +243,24 @@ transform_normal: fn (column0: vec3f, column1: vec3f, column2: vec3f, normal: ve
 // Each 12-bit entry holds:
 // - bits 0-4: task workgroup lane (0-31)
 // - bits 5-7: view offset into the dispatch's batch (0-5)
-// - bits 8-10: level steps coarser than the instance's own level for that view (0-7)
+// - bits 8-10: zero
 // - bit 11: `MESHLET_ENTRY_ENDS_GROUP`, marking the last entry of its group
 //
 // Word 96 is the workgroup's work: the index of its first work item in bits 0-30, and bit 31 set when each lane has a
 // work item of its own, which names the lane's instance above its low 7 bits and its meshlet in them. Otherwise the
-// workgroup has one item, which names an instance and a chunk of 32 of its meshlets, one for each lane.
+// workgroup has one item, which names an instance and a chunk of 32 of its meshlets, one for each lane. The visibility
+// ID carries the work word and the lane, so readers of the ID find the meshlet through the work items.
+//
+// The task stage already read the records the work items lead to, so it hands their indices on, and a mesh stage loads
+// an entry's `Mesh`, `MeshLevel`, and `Meshlet` at once instead of following the chain from the work item again:
+// - words 97 to 128: each lane's instance, by lane
+// - words 129 to 320: each entry's meshlet, an index into the scene's meshlets, by entry
+// - words 321 to 512: each entry's level record, the level its view draws, by entry
 MESHLET_MAX_ENTRIES: const u32 = 192;
 MESHLET_PAYLOAD_WORK: const u32 = 96;
+MESHLET_PAYLOAD_INSTANCES: const u32 = 97;
+MESHLET_PAYLOAD_MESHLETS: const u32 = 129;
+MESHLET_PAYLOAD_LEVELS: const u32 = 321;
 // The most levels a view steps down: a primitive has at most eight.
 MAX_LEVEL_STEPS: const u32 = 7;
 MESHLET_WORK_SHARED: const u32 = 2147483648;
@@ -268,10 +278,10 @@ MESH_THREADS: const u32 = 128;
 EMPTY_WORK_ITEM: const u32 = 4294967295;
 
 // Packs a kept meshlet's metadata and counts into one 32-bit workgroup staging word before group packing:
-// bits 0-10 hold the 11-bit entry header (lane, view_offset, level_steps), bits 11-17 hold `vertex_count - 1`, and
-// bits 18-25 hold `triangle_count - 1`.
-staged_meshlet_entry: fn (lane: u32, view_offset: u32, level_steps: u32, vertex_count: u32, triangle_count: u32) -> u32 {
-	return lane | (view_offset << 5) | (level_steps << 8) | ((vertex_count - 1) << 11) | ((triangle_count - 1) << 18);
+// bits 0-10 hold the 11-bit entry header (lane, view_offset), bits 11-17 hold `vertex_count - 1`, and bits 18-25 hold
+// `triangle_count - 1`.
+staged_meshlet_entry: fn (lane: u32, view_offset: u32, vertex_count: u32, triangle_count: u32) -> u32 {
+	return lane | (view_offset << 5) | ((vertex_count - 1) << 11) | ((triangle_count - 1) << 18);
 }
 
 // Unpacks one 12-bit payload entry at `index` (0-191) from payload word `meshlet_instances[index >> 1]`.
@@ -285,11 +295,6 @@ entry_lane: fn (entry: u32) -> u32 {
 
 entry_view_offset: fn (entry: u32) -> u32 {
 	return (entry >> 5) & 7;
-}
-
-// Returns how many levels coarser than its instance's level the entry's view draws, from the 12-bit payload entry.
-entry_level_steps: fn (entry: u32) -> u32 {
-	return (entry >> 8) & 7;
 }
 
 // Returns how many levels coarser than its instance's level the view `view_offset` steps into the batch draws a

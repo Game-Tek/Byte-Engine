@@ -33,18 +33,16 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 /// material evaluation run them.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
-/// The raster and compute pipelines and the vertex shader of `deferred` material evaluation's render pass, named as
-/// their assets' stems, with the decal-cluster pass whose masks only the deferred surface shaders read. Only
-/// [`MaterialEvaluationMode::Deferred`] draws them.
-pub(crate) const DEFERRED_PIPELINES: [&str; 8] = [
+/// The raster pipelines of `deferred` material evaluation's render pass, named as their assets' stems, with the
+/// decal-cluster pass whose masks only the deferred surface shaders read. Only [`MaterialEvaluationMode::Deferred`]
+/// draws them. Their full-screen vertex shader, `deferred-vertex`, stays in every bake, because the depth copy,
+/// subsurface scattering, and the transparent reflection composite draw with it too.
+pub(crate) const DEFERRED_PIPELINES: [&str; 5] = [
 	"decal-clusters",
 	"deferred-surface",
 	"deferred-lighting",
 	"deferred-lighting-local",
-	"deferred-transparent",
-	"deferred-vertex",
-	"transparent-ssr-trace",
-	"transparent-ssr-composite",
+	"deferred-background",
 ];
 
 /// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
@@ -224,10 +222,10 @@ impl std::str::FromStr for MaterialEvaluationMode {
 	}
 }
 
-/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`], which
-/// [`MaterialEvaluationMode::Uber`] and [`MaterialEvaluationMode::Deferred`] use; in the latter the opaque ones are the
-/// surface shaders that write the G-buffer. They are resources with no asset behind them: the bake assembles each from
-/// every material variant of its kind the store holds.
+/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`]. Every mode draws the
+/// transparent ones forward; [`MaterialEvaluationMode::Uber`] and [`MaterialEvaluationMode::Deferred`] also use the
+/// opaque ones, which in the latter are the surface shaders that write the G-buffer. They are resources with no asset
+/// behind them: the bake assembles each from every material variant of its kind the store holds.
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
 	ASSEMBLED_SHADERS[3],
 	ASSEMBLED_SHADERS[4],
@@ -251,12 +249,13 @@ pub(crate) struct UberVariant {
 }
 
 impl UberVariant {
-	/// Every variant, in the order of [`UBER_MATERIAL_SHADERS`] and of [`Self::index`].
+	/// Every variant, in the order of [`UBER_MATERIAL_SHADERS`] and of [`Self::index`]: the transparent phase's, which
+	/// every mode bakes, then the opaque phase's, each phase's translucent shader after its other one.
 	pub(crate) const ALL: [Self; 4] = [
-		Self::new(false, false),
 		Self::new(true, false),
-		Self::new(false, true),
 		Self::new(true, true),
+		Self::new(false, false),
+		Self::new(false, true),
 	];
 
 	pub(crate) const fn new(transparent: bool, translucent: bool) -> Self {
@@ -281,9 +280,16 @@ impl UberVariant {
 		Self::new(transparent, key & 1 != 0)
 	}
 
+	/// Returns whether a project in `mode` loads the variant's shader: every mode draws the transparent phase with its
+	/// shaders, and only the modes that [assemble materials](MaterialEvaluationMode::assembles_materials) shade the
+	/// opaque phase with them.
+	pub(crate) const fn loads_in(self, mode: MaterialEvaluationMode) -> bool {
+		self.transparent || mode.assembles_materials()
+	}
+
 	/// Returns the variant's position in [`Self::ALL`].
 	pub(crate) const fn index(self) -> usize {
-		self.transparent as usize + 2 * self.translucent as usize
+		2 * !self.transparent as usize + self.translucent as usize
 	}
 
 	/// The shader that writes the background: the opaque phase's shader of the materials that are not translucent.
@@ -319,19 +325,25 @@ pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[7];
 /// lights, keeping the local-light shadow filters out of the primary lighting shader's register footprint.
 pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[8];
 
-/// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`].
-const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1;
+/// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`], the [`DISPLACEMENT_SHADER`], and the
+/// transparent [`UBER_MATERIAL_SHADERS`].
+const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 3;
 
-/// Every assembled shader: the [`COVERAGE_SHADERS`] and the [`DISPLACEMENT_SHADER`], which every mode bakes, then the
-/// [`UBER_MATERIAL_SHADERS`], then [`LIGHTING_SHADER`] and [`LIGHTING_LOCAL_SHADER`].
+/// How many assembled shaders [`MaterialEvaluationMode::Uber`] bakes: those of every mode, then the opaque
+/// [`UBER_MATERIAL_SHADERS`].
+const UBER_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len();
+
+/// Every assembled shader: the [`COVERAGE_SHADERS`], the [`DISPLACEMENT_SHADER`], and the transparent
+/// [`UBER_MATERIAL_SHADERS`], which every mode bakes, then the opaque ones, then [`LIGHTING_SHADER`] and
+/// [`LIGHTING_LOCAL_SHADER`].
 const ASSEMBLED_SHADERS: [&str; 9] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/displacement.uber",
-	"byte_engine/rendering/visibility/material-evaluation-opaque.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
-	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
+	"byte_engine/rendering/visibility/material-evaluation-opaque.uber",
+	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-lighting.uber",
 	"byte_engine/rendering/visibility/material-lighting-local.uber",
 ];
@@ -363,7 +375,7 @@ pub struct VisibilityFeatures {
 	pub probe_gi: bool,
 	/// Whether lightmaps BELD bakes from levels reach material evaluation, and meshes bake the lightmap UVs they need.
 	pub baked_gi: bool,
-	/// Whether the sun visibility resolve multiplies in the contact-shadow trace.
+	/// Whether the contact-shadow trace runs after the sun visibility resolve and multiplies its rays into the result.
 	pub contact_shadows: bool,
 	/// Whether virtual shadow maps are built into the project's shaders and pipelines. When false (the default cascade
 	/// technique), virtual shadow sampling, page marking/drawing, and `OCCLUSION_PAGES` task culling are stripped.
@@ -619,7 +631,7 @@ impl VisibilityFeatures {
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
 				&ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS]
 			}
-			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS + UBER_MATERIAL_SHADERS.len()],
+			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS[..UBER_MODE_SHADERS],
 			MaterialEvaluationMode::Deferred => &ASSEMBLED_SHADERS,
 		}
 	}
@@ -1078,26 +1090,32 @@ mod tests {
 			"deferred-surface.pipeline",
 			"deferred-lighting.pipeline",
 			"deferred-lighting-local.pipeline",
-			"deferred-transparent.pipeline",
-			"deferred-vertex.besl",
+			"deferred-background.pipeline",
+			"deferred-background.besl",
 		] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
 			assert!(!deferred.excludes(&id), "asset: {asset}");
 		}
-		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER]].concat();
+		// Every mode draws the transparent phase forward with the transparent uber shaders.
+		let shaders = |transparent: bool| -> Vec<&str> {
+			UberVariant::ALL
+				.iter()
+				.filter(|variant| variant.transparent == transparent)
+				.map(|variant| variant.shader())
+				.collect()
+		};
+		let (transparent, opaque) = (shaders(true), shaders(false));
+		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER], &transparent[..]].concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);
 		assert_eq!(pipeline_tiles.assembled_resources(), every_mode);
-		assert_eq!(
-			uber.assembled_resources(),
-			[&every_mode[..], &UBER_MATERIAL_SHADERS[..]].concat()
-		);
+		assert_eq!(uber.assembled_resources(), [&every_mode[..], &opaque[..]].concat());
 		assert_eq!(
 			deferred.assembled_resources(),
 			[
 				&every_mode[..],
-				&UBER_MATERIAL_SHADERS[..],
+				&opaque[..],
 				&[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]
 			]
 			.concat()

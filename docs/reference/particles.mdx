@@ -73,7 +73,10 @@ Emissive particles add their light to the scene. They neither hide what's
 behind them nor hide each other, and the depth of the scene hides them.
 
 Lit particles are opaque on both faces. They hide what's behind them, each
-other, and emissive particles, and they appear in the scene's depth. The
+other, and emissive particles, and they appear in the scene's depth and in its
+`Velocity`, so motion blur and temporal antialiasing treat them like the rest of
+the scene. Their motion follows their current velocity and tumble, so on the
+frame a particle bounces, its motion follows the velocity it leaves with. The
 light they reflect is the albedo times the sum of:
 
 - the scene's sun, by the cosine between the face and the sun, without shadows

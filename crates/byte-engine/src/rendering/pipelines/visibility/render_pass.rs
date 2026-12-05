@@ -262,7 +262,7 @@ pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQu
 use self::velocity::MotionState;
 #[cfg(test)]
 pub(crate) use self::velocity::{MotionParameters, motion_parameters};
-pub(crate) use self::velocity::{VelocityTargets, create_velocity_targets};
+pub(crate) use self::velocity::{VELOCITY_TARGET, VelocityTargets, create_velocity_targets};
 use self::transparent::{TransparentPass, TransparentReflectionTargets, TransparentTargets};
 use self::visibility::VisibilityPass;
 #[cfg(test)]

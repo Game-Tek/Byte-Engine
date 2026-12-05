@@ -38,6 +38,7 @@ pub use materials::features::{
 };
 pub use geometry::GeometryCapacity;
 pub(crate) use geometry::GeometryHandles;
+pub(crate) use render_pass::VELOCITY_TARGET;
 pub(crate) use loader::spawn as spawn_loader;
 pub use manager::{
 	DIRECTIONAL_SHADOW_DISTANCE_PARAMETER, DIRECTIONAL_SHADOW_FITTING_PARAMETER, DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER,

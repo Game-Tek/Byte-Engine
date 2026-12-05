@@ -25,11 +25,22 @@ pub struct ParticleSystem {
 	pub simulate_pipeline: String,
 	/// The ID of the raster pipeline that draws this system's particles.
 	pub draw_pipeline: String,
+	/// The ID of the raster pipeline that draws this system's particles and also writes their motion into a sink's
+	/// `Velocity`, between its color and depth attachments. Only lit systems have one: emissive particles leave the
+	/// motion of what is behind them.
+	pub motion_draw_pipeline: Option<String>,
 }
 
 super::super::impl_direct_resource!(ParticleSystem, "ParticleSystem", references = particle_system_references);
 
-/// Lists the simulate pipeline, then the draw pipeline.
+/// Lists the simulate pipeline, the draw pipeline, then the motion draw pipeline when the system has one.
 fn particle_system_references(system: &ParticleSystem) -> Vec<&str> {
-	vec![system.simulate_pipeline.as_str(), system.draw_pipeline.as_str()]
+	[
+		Some(system.simulate_pipeline.as_str()),
+		Some(system.draw_pipeline.as_str()),
+		system.motion_draw_pipeline.as_deref(),
+	]
+	.into_iter()
+	.flatten()
+	.collect()
 }

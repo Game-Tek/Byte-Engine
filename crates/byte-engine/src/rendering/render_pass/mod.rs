@@ -895,6 +895,13 @@ impl<'a> RenderPassBuilder<'a> {
 		RenderToResult { image, format }
 	}
 
+	/// Returns an existing image for writing by this render pass, or `None` when no earlier pass created it, such as a
+	/// target only one scene pipeline writes.
+	pub fn try_render_to(&mut self, name: &'a str) -> Option<RenderToResult> {
+		self.images.get_image_index(name, self.sink_id)?;
+		Some(self.render_to(name))
+	}
+
 	/// Creates a transferable render-target image and returns it for writing by this render pass.
 	pub fn create_render_target(&mut self, builder: ghi::resources::image::Builder<'a>) -> RenderToResult {
 		self.create_scaled_render_target(builder, 1)

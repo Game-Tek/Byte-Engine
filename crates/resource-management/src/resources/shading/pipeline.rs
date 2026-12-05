@@ -111,6 +111,7 @@ pub enum Format {
 	Rgba8Srgb,
 	Rgba16Unorm,
 	Rgba16Float,
+	Rg16Float,
 	Rg11b10Float,
 	Depth16,
 	Depth32,

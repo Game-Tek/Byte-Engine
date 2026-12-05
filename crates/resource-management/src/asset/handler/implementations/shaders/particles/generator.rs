@@ -14,9 +14,8 @@ use super::schema::{ColorStop, InitializeModule, ParticleSystemSource, RenderSou
 
 /// Threads per simulation workgroup.
 pub(crate) const SIMULATION_WORKGROUP_SIZE: u32 = 64;
-/// The bytes of the draw pipeline's push constant: a view-projection matrix, the camera position and exposure, and the
-/// sun's direction and illuminance.
-pub(crate) const DRAW_PUSH_CONSTANT_SIZE: u32 = 112;
+/// The bytes of the draw pipelines' push constant: the index of the drawing sink's `ParticleView` in the `views` buffer.
+pub(crate) const DRAW_PUSH_CONSTANT_SIZE: u32 = 4;
 /// The steps per second a particle's aging rate is stored in, 16 bits of `packed`.
 const DECAY_STEPS: f32 = 1024.0;
 
@@ -368,9 +367,56 @@ main: fn (input: StageInput) -> void {{
 	)
 }
 
+/// Declarations every draw stage shares with the renderer: one `ParticleView` per sink, which
+/// `rendering/particles/shader_data.rs` writes as `ParticleViewData`, and the push constant that picks one.
+///
+/// `view_projection` is the sink's jittered world-to-clip transform and `previous_view_projection` the previous
+/// frame's without jitter. `jitter` and `extent`, in render pixels, turn the two into motion the way the visibility
+/// pipeline's `Velocity` writers do.
+const VIEW_DECLARATIONS: &str = "ParticleView: struct {
+	view_projection: mat4f,
+	previous_view_projection: mat4f,
+	camera_position: vec3f,
+	exposure: f32,
+	sun_direction: vec4f,
+	sun_illuminance: vec4f,
+	jitter: vec2f,
+	extent: vec2f,
+}
+
+views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
+
+push_constant: push_constant {
+	view: u32,
+}
+";
+
+/// Returns code that places the corner `corner` of a chip whose particle has `life` left, has lived `seconds`, and is
+/// centered at `center`. It declares the chip's `right`, `up`, and `world_position`, each name led by `prefix`, so the
+/// motion vertex program can place the chip again where it was a frame earlier.
+fn chip_pose(prefix: &str, life: &str, seconds: &str, center: &str, [smallest, largest]: [f32; 2], shrink: f32) -> String {
+	// Without a shrink the chip keeps its size until it dies.
+	let shrink_scale = if shrink > 0.0 {
+		format!("clamp({life} * {}, 0.0, 1.0)", literal(1.0 / shrink))
+	} else {
+		"1.0".to_string()
+	};
+	format!(
+		"	let {prefix}edge: f32 = mix({smallest}, {largest}, unit(chip)) * {shrink_scale};
+	let {prefix}turn: vec2f = sincos(start_angle + rate * {seconds});
+	let {prefix}right: vec3f = rotate(vec3f(1.0, 0.0, 0.0), axis, {prefix}turn);
+	let {prefix}up: vec3f = rotate(vec3f(0.0, 1.0, 0.0), axis, {prefix}turn);
+	let {prefix}world_position: vec3f = {center} + {prefix}right * ({prefix}edge * (corner.x - 0.5)) + {prefix}up * ({prefix}edge * (corner.y - 0.5));
+",
+		smallest = literal(smallest),
+		largest = literal(largest),
+	)
+}
+
 /// Generates the vertex program of a validated system, which expands each particle into a quad of its shape and
-/// gives the quad its color.
-pub(crate) fn vertex_program(system: &ParticleSystemSource) -> String {
+/// gives the quad its color. With `motion`, the program also returns each corner's motion since the previous frame,
+/// in render pixels; only lit chips draw with motion.
+pub(crate) fn vertex_program(system: &ParticleSystemSource, motion: bool) -> String {
 	let shape = match system.render.shape {
 		Shape::Streak { width, stretch } => format!(
 			"	// The streak covers the distance the particle travels in its stretch time, so faster particles draw longer.
@@ -408,38 +454,40 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource) -> String {
 			size = literal(size),
 		),
 		Shape::Chip {
-			size: [smallest, largest],
+			size,
 			spin: [slowest, fastest],
 			shrink,
 		} => {
-			// Without a shrink the chip keeps its size until it dies.
-			let shrink_scale = if shrink > 0.0 {
-				format!("clamp(particle.life * {}, 0.0, 1.0)", literal(1.0 / shrink))
-			} else {
-				"1.0".to_string()
-			};
-			format!(
+			let mut code = format!(
 				"	// The particle's random byte picks the chip's size, tumble axis, rate, and starting angle, which then hold
 	// for its whole life, however the simulation repacks it.
 	let chip: u32 = hash((particle.packed >> 8) & 255);
-	let edge: f32 = mix({smallest}, {largest}, unit(chip)) * {shrink_scale};
 	let rate: f32 = mix({slowest}, {fastest}, unit(hash(chip + 1)));
 	let axis_z: f32 = 1.0 - 2.0 * unit(hash(chip + 2));
 	let axis_around: vec2f = sincos(6.2831853 * unit(hash(chip + 3)));
 	let axis_ring: f32 = sqrt(max(1.0 - axis_z * axis_z, 0.0));
 	let axis: vec3f = vec3f(axis_ring * axis_around.y, axis_ring * axis_around.x, axis_z);
+	let start_angle: f32 = 6.2831853 * unit(hash(chip + 4));
 	// Seconds lived are the life lost so far over the life lost per second.
-	let seconds: f32 = (1.0 - particle.life) * DECAY_STEPS / f32(particle.packed >> 16);
-	let turn: vec2f = sincos(6.2831853 * unit(hash(chip + 4)) + rate * seconds);
-	let right: vec3f = rotate(vec3f(1.0, 0.0, 0.0), axis, turn);
-	let up: vec3f = rotate(vec3f(0.0, 1.0, 0.0), axis, turn);
-	let world_position: vec3f = center + right * (edge * (corner.x - 0.5)) + up * (edge * (corner.y - 0.5));
-",
-				smallest = literal(smallest),
-				largest = literal(largest),
+	let decay: f32 = f32(particle.packed >> 16) / DECAY_STEPS;
+	let seconds: f32 = (1.0 - particle.life) / decay;
+{pose}",
 				slowest = literal(slowest),
 				fastest = literal(fastest),
-			)
+				pose = chip_pose("", "particle.life", "seconds", "center", size, shrink),
+			);
+			if motion {
+				let _ = write!(
+					code,
+					"	// A frame earlier the particle stood one simulated step back along its velocity and was that much younger.
+	let previous_center: vec3f = center - velocity * frame.delta_time;
+	let previous_life: f32 = min(particle.life + decay * frame.delta_time, 1.0);
+	let previous_seconds: f32 = max(seconds - frame.delta_time, 0.0);
+{}",
+					chip_pose("previous_", "previous_life", "previous_seconds", "previous_center", size, shrink)
+				);
+			}
+			code
 		}
 	};
 
@@ -447,7 +495,7 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource) -> String {
 		Shading::Emissive { color } => (String::new(), color_gradient(color)),
 		Shading::Lit { albedo } => (
 			format!(
-				"irradiance: descriptor<{{ type: TextureCube, binding: 2, access: read }}>;
+				"irradiance: descriptor<{{ type: TextureCube, binding: 3, access: read }}>;
 
 DECAY_STEPS: const f32 = {decay_steps};
 
@@ -466,8 +514,8 @@ rotate: fn (value: vec3f, axis: vec3f, turn: vec2f) -> vec3f {{
 		normal = vec3f(0.0, 0.0, 0.0) - normal;
 	}}
 	// Lambertian reflection of the sun, unshadowed, and of the environment, whose cube holds irradiance over pi.
-	let sun_direction: vec3f = vec3f(push_constant.sun_direction.x, push_constant.sun_direction.y, push_constant.sun_direction.z);
-	let sun: vec3f = vec3f(push_constant.sun_illuminance.x, push_constant.sun_illuminance.y, push_constant.sun_illuminance.z)
+	let sun_direction: vec3f = vec3f(view.sun_direction.x, view.sun_direction.y, view.sun_direction.z);
+	let sun: vec3f = vec3f(view.sun_illuminance.x, view.sun_illuminance.y, view.sun_illuminance.z)
 		* (max(dot(normal, sun_direction), 0.0) * 0.3183099);
 	let environment: vec4f = texture_lod(irradiance, normal, 0.0);
 	let color: vec3f = {albedo} * (sun + vec3f(environment.x, environment.y, environment.z));
@@ -477,6 +525,27 @@ rotate: fn (value: vec3f, axis: vec3f, turn: vec2f) -> vec3f {{
 		),
 	};
 
+	// The motion is the corner's place this frame, less the jitter, less its place a frame earlier, as the visibility
+	// pipeline's `Velocity` writers compute it.
+	let (motion_declarations, motion_output, motion_code, motion_value) = if motion {
+		(
+			"
+// Returns where clip position `clip` lands on an image of `extent` pixels, x right and y down.
+clip_to_pixel: fn (clip: vec4f, extent: vec2f) -> vec2f {
+	let ndc: vec2f = vec2f(clip.x, clip.y) / clip.w;
+	return vec2f((ndc.x * 0.5 + 0.5) * extent.x, (0.5 - ndc.y * 0.5) * extent.y);
+}
+",
+			", motion: vec2f",
+			"	let previous_clip: vec4f = view.previous_view_projection * vec4f(previous_world_position.x, previous_world_position.y, previous_world_position.z, 1.0);
+	let motion: vec2f = clip_to_pixel(position, view.extent) - view.jitter - clip_to_pixel(previous_clip, view.extent);
+",
+			", motion",
+		)
+	} else {
+		("", "", "", "")
+	};
+
 	format!(
 		"// Generated from a `.particles` asset. Draws each live particle as a quad. No vertex buffer is bound: six vertices
 // pull one particle from the half of the particle buffer the simulation just filled.
@@ -484,17 +553,11 @@ rotate: fn (value: vec3f, axis: vec3f, turn: vec2f) -> vec3f {{
 {SHARED_DECLARATIONS}
 frame: descriptor<{{ type: ParticleFrame, binding: 0, access: read }}>;
 particles: descriptor<{{ type: Particle[], binding: 1, access: read }}>;
-{declarations}
-// Every system declares the whole push constant, which all of them share; emissive systems ignore the sun.
-push_constant: push_constant {{
-	view_projection: mat4f,
-	camera_position: vec3f,
-	exposure: f32,
-	sun_direction: vec4f,
-	sun_illuminance: vec4f,
-}}
-
-main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f }} {{
+// Every system declares the same views and push constant, which all of them share; emissive systems ignore the sun.
+{VIEW_DECLARATIONS}
+{declarations}{motion_declarations}
+main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f{motion_output} }} {{
+	let view: ParticleView = views[push_constant.view];
 	let particle: Particle = particles[frame.side * frame.capacity + input.vertex_index / 6];
 	// Two triangles: x runs from the tail to the head and y across the quad.
 	let corner_index: u32 = input.vertex_index % 6;
@@ -502,12 +565,12 @@ main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, u
 
 	let center: vec3f = particle.position;
 	let velocity: vec3f = particle.velocity;
-	let to_camera: vec3f = push_constant.camera_position - center;
-{shape}	let position: vec4f = push_constant.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
-
+	let to_camera: vec3f = view.camera_position - center;
+{shape}	let position: vec4f = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
+{motion_code}
 	let age: f32 = 1.0 - clamp(particle.life, 0.0, 1.0);
 {color}
-	return {{ position, radiance: color * push_constant.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0) }};
+	return {{ position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0){motion_value} }};
 }}
 ",
 	)
@@ -535,8 +598,19 @@ fn color_gradient(stops: &[ColorStop]) -> String {
 	code
 }
 
-/// Generates the fragment program that shades one particle quad of `render`.
-pub(crate) fn fragment_program(render: &RenderSource) -> String {
+/// Generates the fragment program that shades one particle quad of `render`. With `motion`, it also writes the motion
+/// the vertex stage computed into the second color attachment.
+pub(crate) fn fragment_program(render: &RenderSource, motion: bool) -> String {
+	if motion {
+		return "// Generated from a `.particles` asset. Lit particles are opaque, and the vertex stage already lit the whole flat
+// quad and placed it a frame earlier, so the fragment only writes that light and that motion.
+main: fn (pipeline_input: interface { radiance: vec3f, uv: vec2f, motion: vec2f }) -> output { color_attachment: vec4f, motion: vec2f } {
+	let radiance: vec3f = pipeline_input.radiance;
+	return { color_attachment: vec4f(radiance.x, radiance.y, radiance.z, 1.0), motion: pipeline_input.motion };
+}
+"
+		.to_string();
+	}
 	if let Shading::Lit { .. } = render.shading {
 		return "// Generated from a `.particles` asset. Lit particles are opaque, and the vertex stage already lit the whole flat
 // quad, so the fragment only writes that light.

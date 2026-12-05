@@ -11,12 +11,15 @@ the [.particles reference](/docs/reference/particles).
 
 ## How a system runs
 
-Baking turns one `.particles` file into three generated shaders and two pipelines:
+Baking turns one `.particles` file into three generated shaders and two pipelines, plus a motion draw for lit
+systems:
 
 - a simulation kernel, which spawns new particles, applies the update modules, moves every particle, and packs the
   survivors into the other half of a ping-pong buffer
 - a vertex program, which expands each particle into a quad of the system's shape and gives it its color
 - a fragment program, which writes that color
+- for lit systems, a motion vertex and fragment program and a `#draw-motion` pipeline, which also write each
+  particle's motion into the scene's `Velocity`
 
 Modules only fill in steps of one fixed kernel shape, with their values baked in as constants, so a system runs no
 code for modules it doesn't list.
@@ -26,7 +29,9 @@ Each frame, the renderer's `ParticleManager`:
 1. writes each active system's frame data: spawn runs, spawning emitters' transforms, and the collision view
 2. runs every system's prepare pass, which sizes the simulation's indirect dispatch
 3. runs every system's simulation
-4. draws every system for every sink in one render pass over the scene's `main` and `depth`
+4. draws every system for every sink over the scene's `main` and `depth`: when the sink reads `Velocity`, lit systems
+   draw with their motion pipeline in a pass that also writes `Velocity`, and emissive systems follow in a pass
+   without it
 
 Only one sink simulates per frame, and every sink draws the same particles.
 
@@ -53,8 +58,19 @@ it. The light is the sink's sun, unshadowed, plus the irradiance cube of the env
 generates. Without one, a black cube stands in. The renderer draws lit systems before emissive ones, so added light
 never lands on what a chip drawn later would hide.
 
-Lit particles draw after the scene pipeline, so they get no shadows, local lights, ambient occlusion, or velocity.
-Temporal antialiasing can ghost them.
+Lit particles draw after the scene pipeline, so they get no shadows, local lights, or ambient occlusion.
+
+## Motion
+
+Lit particles write motion in the same units and convention as the visibility pipeline's `Velocity`: render pixels,
+from where a point was last frame to where it is now, without this frame's jitter. A particle's previous position is
+its position less its velocity times the frame's simulated step, and its previous tumble and shrink are those of its
+age one step earlier. The motion vertex program projects each corner both ways and the rasterizer interpolates the
+motion between them. On the frame a particle bounces, its motion follows the velocity it leaves with, not the one it
+arrived with.
+
+Emissive particles write no motion: they add light over whatever the scene wrote, so the motion under them stays the
+motion of the surface behind.
 
 ## Collision
 
@@ -76,7 +92,10 @@ that frame.
 - `ParticleFrame` in the generator's shared declarations, the header in `prepare.besl`, and `ParticleFrameData` in
   `rendering/particles/shader_data.rs` describe the same bytes. The size assertions in `shader_data.rs` guard the Rust
   side.
-- Every draw pipeline declares the same push constant, which the renderer writes once per sink for every system.
+- Every draw pipeline declares the same `views` buffer and the same push constant, the index of the sink's view in
+  that buffer. `ParticleView` in the generator and `ParticleViewData` in `shader_data.rs` describe the same bytes.
+- A lit system's draw and motion pipelines produce the same color and depth, so a sink with `Velocity` and one
+  without show the same particles.
 - The renderer binds only what a system's shaders declare. `ParticleSystem::lit` and `ParticleSystem::collides` tell
   it which optional bindings a system has.
 - A shape works only with the shading the reference pairs it with. Validation rejects every other pair before the

@@ -61,11 +61,22 @@ pub(crate) struct ShaderParticle {
 	pub(crate) packed: u32,
 }
 
-/// The `ParticlePushConstants` struct places one camera's particle draw.
+/// How many sinks draw particles with their own view in one frame. The `views` buffer holds one [`ParticleViewData`]
+/// for each.
+pub(crate) const MAX_PARTICLE_VIEWS: usize = 8;
+
+/// The `ParticleViewData` struct places one sink's particle draws: where its camera looks this frame and looked the
+/// previous one, so lit particles write motion, and the light lit particles take.
+///
+/// Every draw pipeline reads its sink's record from the `views` buffer, at the index the `ParticleDrawPushConstants`
+/// give.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct ParticlePushConstants {
+pub(crate) struct ParticleViewData {
+	/// This frame's world-to-clip transform, with the sink's jitter, which particles rasterize through.
 	pub(crate) view_projection: Mat4f,
+	/// The previous frame's world-to-clip transform, without jitter.
+	pub(crate) previous_view_projection: Mat4f,
 	pub(crate) camera_position: Vec3f,
 	/// The camera exposure as a linear factor.
 	pub(crate) exposure: f32,
@@ -73,10 +84,24 @@ pub(crate) struct ParticlePushConstants {
 	pub(crate) sun_direction: Vec4f,
 	/// The sun's RGB illuminance in lux in `xyz`, or zero without a sun.
 	pub(crate) sun_illuminance: Vec4f,
+	/// The jitter this frame rasterizes through, in render pixels, x right and y down.
+	pub(crate) jitter: [f32; 2],
+	/// The sink's render extent in pixels, which motion is measured on.
+	pub(crate) extent: [f32; 2],
+}
+
+/// The `ParticleDrawPushConstants` struct picks the sink whose [`ParticleViewData`] a draw reads.
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ParticleDrawPushConstants {
+	/// The index of the sink's record in the `views` buffer.
+	pub(crate) view: u32,
 }
 
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, spawns) == 32);
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, emitters) == 32 + 8 * MAX_EMITTERS);
 const _: () = assert!(size_of::<ShaderParticle>() == 32);
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, world_to_pixel) == 32 + 8 * MAX_EMITTERS + 48 * MAX_EMITTERS);
-const _: () = assert!(size_of::<ParticlePushConstants>() == 112);
+const _: () = assert!(size_of::<ParticleViewData>() == 192);
+const _: () = assert!(std::mem::offset_of!(ParticleViewData, sun_direction) == 144);
+const _: () = assert!(size_of::<ParticleDrawPushConstants>() == 4);

@@ -44,9 +44,11 @@ pub(crate) fn create_velocity_targets(
 	let reactive = render_pass_builder
 		.create_render_target(ghi::resources::image::Builder::new(ghi::Formats::R8UNORM, uses).name(REACTIVE_TARGET));
 	// Motion in render pixels, the one value no other target holds: temporal passes and motion blur take depth from
-	// `Depth`, and nothing reads the previous frame's motion.
-	let velocity = render_pass_builder
-		.create_render_target(ghi::resources::image::Builder::new(ghi::Formats::RG16F, uses).name(VELOCITY_TARGET));
+	// `Depth`, and nothing reads the previous frame's motion. Lit particles draw their motion into it as a color
+	// attachment after material evaluation wrote the scene's.
+	let velocity = render_pass_builder.create_render_target(
+		ghi::resources::image::Builder::new(ghi::Formats::RG16F, uses | ghi::Uses::RenderTarget).name(VELOCITY_TARGET),
+	);
 	VelocityTargets {
 		velocity: velocity.into(),
 		reactive: reactive.into(),

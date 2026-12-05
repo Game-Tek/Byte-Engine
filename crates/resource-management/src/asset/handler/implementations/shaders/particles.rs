@@ -24,7 +24,9 @@ use crate::{
 ///
 /// Baking `effects/sparks.particles` stores the [`ParticleSystem`] under that ID, its generated shaders under
 /// `effects/sparks.particles#shaders/simulate`, `#shaders/vertex`, and `#shaders/fragment`, and the pipelines named by
-/// [`ParticleSystem::simulate_pipeline`] and [`ParticleSystem::draw_pipeline`]. Requesting any of them bakes them all.
+/// [`ParticleSystem::simulate_pipeline`] and [`ParticleSystem::draw_pipeline`]. A lit system also stores
+/// `#shaders/vertex-motion`, `#shaders/fragment-motion`, and [`ParticleSystem::motion_draw_pipeline`]. Requesting any
+/// of them bakes them all.
 pub struct ParticleSystemAssetHandler;
 
 impl AssetHandler for ParticleSystemAssetHandler {
@@ -47,8 +49,13 @@ impl AssetHandler for ParticleSystemAssetHandler {
 				LoadErrors::FailedToProcess
 			})?;
 
+		// Lit particles are opaque: they replace the scene color and write depth, so they hide each other and what is
+		// behind them, and they also bake a draw that writes their motion. Emissive particles add their light and test
+		// depth without writing it.
+		let lit = matches!(system.render.shading, schema::Shading::Lit { .. });
+
 		let shader = |stage: &str| format!("{container}#shaders/{stage}");
-		let stages = [
+		let mut stages = vec![
 			(
 				"simulate",
 				generator::simulate_program(&system),
@@ -56,19 +63,31 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			),
 			(
 				"vertex",
-				generator::vertex_program(&system),
+				generator::vertex_program(&system, false),
 				ShaderGenerationSettings::vertex(),
 			),
 			(
 				"fragment",
-				generator::fragment_program(&system.render),
+				generator::fragment_program(&system.render, false),
 				ShaderGenerationSettings::fragment(),
 			),
 		];
+		if lit {
+			stages.push((
+				"vertex-motion",
+				generator::vertex_program(&system, true),
+				ShaderGenerationSettings::vertex(),
+			));
+			stages.push((
+				"fragment-motion",
+				generator::fragment_program(&system.render, true),
+				ShaderGenerationSettings::fragment(),
+			));
+		}
 
 		// The stages are independent, so their platform compiles overlap. Storing them in stage order keeps the stored
 		// resources and the reported error the same as compiling one stage at a time.
-		let compiled = utils::r#async::join_all(stages.map(|(stage, source, settings)| async move {
+		let compiled = utils::r#async::join_all(stages.into_iter().map(|(stage, source, settings)| async move {
 			let id = shader(stage);
 			let result = match parse_besl_source(&source) {
 				Ok(program) => context.compile_shader(program, settings.name(id.clone())).await,
@@ -90,59 +109,72 @@ impl AssetHandler for ParticleSystemAssetHandler {
 				.await?;
 		}
 
-		// Lit particles are opaque: they replace the scene color and write depth, so they hide each other and what is
-		// behind them. Emissive particles add their light and test depth without writing it.
-		let lit = matches!(system.render.shading, schema::Shading::Lit { .. });
 		let (blend, depth_write) = if lit {
 			(BlendMode::None, true)
 		} else {
 			(BlendMode::Premultiplied, false)
 		};
+		let color = Attachment {
+			format: Format::Rg11b10Float,
+			layer: None,
+			blend,
+			writes: true,
+		};
+		let depth = Attachment {
+			format: Format::Depth32,
+			layer: None,
+			blend: BlendMode::None,
+			writes: true,
+		};
+		// Every draw shares one push constant and one rasterizer state; only the shaders and attachments differ.
+		let raster = |vertex: &str, fragment: &str, attachments: Vec<Attachment>| PipelineKind::Raster {
+			shaders: vec![shader(vertex), shader(fragment)],
+			push_constants: vec![PushConstantRange {
+				offset: 0,
+				size: generator::DRAW_PUSH_CONSTANT_SIZE,
+			}],
+			vertex_elements: Vec::new(),
+			attachments,
+			face_winding: FaceWinding::default(),
+			cull_mode: CullMode::None,
+			fill_mode: FillMode::Solid,
+			depth_write,
+			depth_compare: Default::default(),
+		};
 
 		let simulate_pipeline = format!("{container}#simulate");
 		let draw_pipeline = format!("{container}#draw");
-		for (id, kind) in [
+		let motion_draw_pipeline = lit.then(|| format!("{container}#draw-motion"));
+		let mut pipelines = vec![
 			(
-				&simulate_pipeline,
+				simulate_pipeline.clone(),
 				PipelineKind::Compute {
 					shader: shader("simulate"),
 					push_constants: Vec::new(),
 				},
 			),
 			(
-				&draw_pipeline,
-				PipelineKind::Raster {
-					shaders: vec![shader("vertex"), shader("fragment")],
-					push_constants: vec![PushConstantRange {
-						offset: 0,
-						size: generator::DRAW_PUSH_CONSTANT_SIZE,
-					}],
-					vertex_elements: Vec::new(),
-					attachments: vec![
-						Attachment {
-							format: Format::Rg11b10Float,
-							layer: None,
-							blend,
-							writes: true,
-						},
-						Attachment {
-							format: Format::Depth32,
-							layer: None,
-							blend: BlendMode::None,
-							writes: true,
-						},
-					],
-					face_winding: FaceWinding::default(),
-					cull_mode: CullMode::None,
-					fill_mode: FillMode::Solid,
-					depth_write,
-					depth_compare: Default::default(),
-				},
+				draw_pipeline.clone(),
+				raster("vertex", "fragment", vec![color, depth]),
 			),
-		] {
+		];
+		if let Some(id) = &motion_draw_pipeline {
+			// The motion attachment sits between color and depth, where the fragment's second output lands.
+			let motion = Attachment {
+				format: Format::Rg16Float,
+				layer: None,
+				blend: BlendMode::None,
+				writes: true,
+			};
+			pipelines.push((
+				id.clone(),
+				raster("vertex-motion", "fragment-motion", vec![color, motion, depth]),
+			));
+		}
+		for (id, kind) in pipelines {
 			context
 				.store(
-					ProcessedAsset::new(ResourceId::new(id), Pipeline { name: id.clone(), kind }),
+					ProcessedAsset::new(ResourceId::new(&id), Pipeline { name: id.clone(), kind }),
 					&[],
 				)
 				.await?;
@@ -157,6 +189,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			collides: system.collides(),
 			simulate_pipeline,
 			draw_pipeline,
+			motion_draw_pipeline,
 		};
 		context
 			.store(ProcessedAsset::new(ResourceId::new(container), system), &[])

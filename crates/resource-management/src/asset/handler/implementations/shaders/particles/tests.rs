@@ -10,7 +10,7 @@ use crate::{
 	resources::{
 		shading::material::{Shader, ShaderArtifact, ShaderInterface},
 		shading::particle_system::ParticleSystem,
-		shading::pipeline::{Pipeline, PipelineKind},
+		shading::pipeline::{Format, Pipeline, PipelineKind},
 	},
 	shader::program::{PreparedBeslShader, ShaderCompiler},
 };
@@ -143,6 +143,7 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 			collides: false,
 			simulate_pipeline: "effects/sparks.particles#simulate".to_string(),
 			draw_pipeline: "effects/sparks.particles#draw".to_string(),
+			motion_draw_pipeline: None,
 		}
 	);
 
@@ -180,6 +181,33 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 		panic!("the debris draw pipeline should be a raster pipeline");
 	};
 	assert!(depth_write, "opaque chips should write depth");
+
+	// Lit chips also draw their motion into the sink's `Velocity`, between color and depth.
+	let motion_id = debris
+		.resource()
+		.motion_draw_pipeline
+		.as_ref()
+		.expect("a lit system should name a motion draw pipeline");
+	let motion_draw = resource_manager
+		.request::<Pipeline>(motion_id)
+		.await
+		.expect("the debris motion draw pipeline should be stored");
+	let PipelineKind::Raster {
+		shaders, attachments, ..
+	} = &motion_draw.resource().kind
+	else {
+		panic!("the debris motion draw pipeline should be a raster pipeline");
+	};
+	assert!(matches!(
+		attachments.iter().map(|attachment| attachment.format).collect::<Vec<_>>()[..],
+		[Format::Rg11b10Float, Format::Rg16Float, Format::Depth32]
+	));
+	for id in shaders {
+		resource_manager
+			.request::<Shader>(id)
+			.await
+			.unwrap_or_else(|error| panic!("motion pipeline shader '{id}' should be stored: {error:?}"));
+	}
 }
 
 /// Verifies systems the kernels cannot run fail to bake instead of producing broken shaders.

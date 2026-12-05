@@ -19,8 +19,8 @@ file. To place a system in the world, follow [Add particles](/docs/use/particles
 | `spawn` | `rate` in particles per second and `burst` per publish, for emitters that don't set their own. |
 | `initialize` | Modules that place and launch new particles in the emitter's space. Their results add up. |
 | `update` | Modules that change every live particle each frame, in order. |
-| `render.shape` | The camera-facing quad each particle draws as. |
-| `render.color` | The light a particle emits over its life, in nits, as stops interpolated by age from 0 to 1. |
+| `render.shape` | The quad each particle draws as. |
+| `render.shading` | How a particle gets its color: the light it emits, or the light it reflects. |
 
 ## Modules
 
@@ -31,13 +31,56 @@ file. To place a system in the world, follow [Add particles](/docs/use/particles
 | `cone` | `initialize` | `angle`: the half angle around local +Z, in radians. `speed`: the slowest and fastest launch speed, in meters per second. |
 | `acceleration` | `update` | `value`: a world-space acceleration in meters per second squared, such as gravity or wind. |
 | `drag` | `update` | `coefficient`: the fraction of speed lost per second at low speed. |
+| `collide` | `update` | `restitution`: the fraction of speed into a surface that a particle keeps as it bounces off, from 0 to 1. `friction`: the fraction of speed along a surface that a particle loses at each contact, from 0 to 1. `thickness`: how far behind a surface, in meters, a particle still counts as touching it. |
+
+### Collision
+
+A `collide` module bounces particles off the surfaces the first view of the
+scene sees, through that view's depth. A particle that's behind the visible
+surface by less than `thickness` touches it. A particle that touches a surface:
+
+1. moves back onto the surface along the view ray
+2. keeps `restitution` of its speed into the surface, now pointing out of it
+3. keeps `1 - friction` of its speed along the surface
+
+The surface faces the direction that the depth changes least steeply around
+the particle. A particle doesn't collide when it's outside the view, in front
+of every surface, or farther behind one than `thickness`. Particles collide
+with what the view shows, so a surface that the view doesn't see, or that
+something in front of it hides, doesn't stop them.
 
 ## Shapes
 
-| Shape | Fields |
+| Shape | Shading | Fields |
+| --- | --- | --- |
+| `streak` | `emissive` | `width` in meters, and `stretch`: how many seconds of travel the streak shows behind the particle. |
+| `billboard` | `emissive` | `size`: a round sprite's diameter in meters. |
+| `chip` | `lit` | `size`: the smallest and largest edge of a square chip, in meters. `spin`: the slowest and fastest tumble, in radians per second. `shrink`: the fraction of its life, from 0 to 1, over which a chip shrinks to nothing before it dies. |
+
+A shape works only with the shading its row names; any other pair fails to
+bake. `streak` and `billboard` quads face the camera. A `chip` is a square that
+tumbles about a random axis through its center. Each chip keeps its own size,
+axis, and tumble rate, drawn from 256 choices, for its whole life.
+
+## Shading
+
+| Shading | Fields |
 | --- | --- |
-| `streak` | `width` in meters, and `stretch`: how many seconds of travel the streak shows behind the particle. |
-| `billboard` | `size`: a round sprite's diameter in meters. |
+| `emissive` | `color`: the light a particle emits over its life, in nits, as stops interpolated by age from 0 to 1. Each stop is an `age` and a `radiance`. |
+| `lit` | `albedo`: the fraction of red, green, and blue light the particle reflects, each from 0 to 1. |
+
+Emissive particles add their light to the scene. They neither hide what's
+behind them nor hide each other, and the depth of the scene hides them.
+
+Lit particles are opaque on both faces. They hide what's behind them, each
+other, and emissive particles, and they appear in the scene's depth. The
+light they reflect is the albedo times the sum of:
+
+- the scene's sun, by the cosine between the face and the sun, without shadows
+- the environment the scene background generates, such as the atmosphere's, as its irradiance around the face
+
+A scene without a sun, or whose background generates no environment, leaves that term out. An environment the
+scene selects for its own lighting doesn't light particles.
 
 ## What baking produces
 

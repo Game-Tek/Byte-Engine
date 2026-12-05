@@ -45,6 +45,8 @@ pub struct ParticleManager {
 	prepare_pipeline: PipelineRef,
 	/// Each sink's color and depth attachments, by sink id.
 	sink_attachments: SmallVec<[(usize, [ghi::AttachmentInformation; 2]); 4]>,
+	/// What lit and colliding systems read, made with the first sink. `None` until a sink exists.
+	shared: Option<SharedImages>,
 	/// Simulated seconds. Retirement and idleness are measured on this clock, which hitches slow down like particles.
 	simulated_time: f64,
 	last_frame_time: Option<MediaTime>,
@@ -100,6 +102,8 @@ struct SystemPool {
 	prepare_sets: PublishedSets,
 	simulate_sets: PublishedSets,
 	draw_sets: PublishedSets,
+	/// The environment cube `draw_sets` were made with, for lit systems. A different cube makes them again.
+	draw_environment: Option<ghi::BaseImageHandle>,
 	frame_data: ghi::BufferHandle<ParticleFrameData>,
 	particles: ghi::BufferHandle<[ShaderParticle]>,
 	draws: ghi::BufferHandle<[[u32; 4]; 2]>,
@@ -122,6 +126,17 @@ enum Slot {
 	Retiring(f64),
 }
 
+/// The `SharedImages` struct holds the images every lit or colliding system reads, whichever sink draws it.
+#[derive(Clone, Copy)]
+struct SharedImages {
+	/// The depth of the first sink particles draw for, the collision view, which `collide` modules bounce off.
+	collision_depth: ghi::BaseImageHandle,
+	/// A black cube that lights lit particles while the scene background generates no environment.
+	no_environment: ghi::BaseImageHandle,
+	/// Samples the collision depth and the environment.
+	sampler: ghi::SamplerHandle,
+}
+
 /// The `PoolFrame` struct is what one system's commands need in a frame.
 #[derive(Clone, Copy)]
 struct PoolFrame {
@@ -133,6 +148,8 @@ struct PoolFrame {
 	draws: ghi::BufferHandle<[[u32; 4]; 2]>,
 	dispatch: ghi::BufferHandle<[[u32; 3]; 1]>,
 	side: u32,
+	/// Opaque systems draw before additive ones, so additive light never lands on what a chip later hides.
+	lit: bool,
 }
 
 impl ParticleManager {
@@ -152,6 +169,7 @@ impl ParticleManager {
 			prepare_pipeline: pipeline_manager.request_pipeline("byte_engine/rendering/particles/prepare.pipeline"),
 			pipeline_manager,
 			sink_attachments: SmallVec::new(),
+			shared: None,
 			simulated_time: 0.0,
 			last_frame_time: None,
 			seed: 0,
@@ -298,6 +316,7 @@ impl SystemPool {
 			prepare_sets: PublishedSets::default(),
 			simulate_sets: PublishedSets::default(),
 			draw_sets: PublishedSets::default(),
+			draw_environment: None,
 			frame_data,
 			particles,
 			draws,
@@ -378,7 +397,7 @@ impl PipelineManager for ParticleManager {
 		transforms: &ShownTransforms,
 		_alley: &mut crate::core::execution::alley::Alley,
 		time: MediaTime,
-		_background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		let mut commands = SmallVec::new();
 		self.adopt_messages(transforms);
@@ -405,6 +424,22 @@ impl PipelineManager for ParticleManager {
 		}
 
 		self.seed = self.seed.wrapping_add(1);
+		let Some(shared) = self.shared else {
+			return commands;
+		};
+		// Lit particles take the environment the scene background generates, such as the atmosphere's.
+		let environment = background
+			.environment_maps()
+			.map_or(shared.no_environment, |maps| maps.irradiance);
+		let depth = Resource::combined_image_sampler("depth", shared.collision_depth, shared.sampler, ghi::Layouts::Read);
+		let irradiance = Resource::combined_image_sampler("irradiance", environment, shared.sampler, ghi::Layouts::Read);
+		// The first sink with attachments this frame simulates. Particles collide only when it is the collision view,
+		// whose depth the simulation sets were made with.
+		let simulating_sink = sinks
+			.iter()
+			.find(|sink| self.sink_attachments.iter().any(|(sink_id, _)| *sink_id == sink.index()));
+		let collision = simulating_sink.filter(|sink| self.sink_attachments.first().map(|(sink_id, _)| *sink_id) == Some(sink.index()));
+		let collision_frame = collision_frame(collision);
 		// Every active pool draws for each sink with attachments, so such a sink decides up front whether this frame
 		// records anything and advances the pools.
 		let records = sinks
@@ -429,6 +464,17 @@ impl PipelineManager for ParticleManager {
 				Resource::buffer("draws", pool.draws),
 				Resource::buffer("dispatch", pool.dispatch),
 			);
+			let lit = pool.system.lit;
+			// Shaders declare only what they read: the depth when the system collides, the environment when it is lit.
+			let simulate_resources = [frame_data, particles, draws, depth];
+			let simulate_resources = &simulate_resources[..3 + usize::from(pool.system.collides)];
+			let draw_resources = [frame_data, particles, irradiance];
+			let draw_resources = &draw_resources[..2 + usize::from(lit)];
+			// A new environment needs new sets.
+			if lit && pool.draw_environment != Some(environment) {
+				pool.draw_environment = Some(environment);
+				pool.draw_sets = PublishedSets::default();
+			}
 			let (Some(prepare_sets), Some(simulate_sets), Some(draw_sets)) = (
 				pool.prepare_sets.get(
 					frame,
@@ -442,29 +488,23 @@ impl PipelineManager for ParticleManager {
 					&self.pipeline_manager,
 					pool.simulate_pipeline,
 					"Particle Simulate Descriptor Set",
-					&[frame_data, particles, draws],
+					simulate_resources,
 				),
 				pool.draw_sets.get(
 					frame,
 					&self.pipeline_manager,
 					pool.draw_pipeline,
 					"Particle Draw Descriptor Set",
-					&[frame_data, particles],
+					draw_resources,
 				),
 			) else {
 				continue;
 			};
 			// The simulation reads the half the last one filled and packs survivors into the other.
 			let side = pool.side ^ 1;
-			let spawn_total = write_frame_data(
-				pool,
-				index,
-				&mut self.emitters,
-				frame.map(pool.frame_data),
-				side,
-				delta_time,
-				self.seed,
-			);
+			let data = frame.map(pool.frame_data);
+			(data.world_to_pixel, data.pixel_to_world, data.camera_position) = collision_frame;
+			let spawn_total = write_frame_data(pool, index, &mut self.emitters, data, side, delta_time, self.seed);
 			// New particles keep the system busy until the longest-lived of them dies. With nothing alive and nothing
 			// new, the system has no GPU work. Its buffers then hold stale particles, so its next simulation must start
 			// from empty.
@@ -485,6 +525,7 @@ impl PipelineManager for ParticleManager {
 				draws: pool.draws,
 				dispatch: pool.dispatch,
 				side,
+				lit,
 			});
 			// A frame that records nothing leaves the live particles in the half they were in.
 			if records {
@@ -495,20 +536,33 @@ impl PipelineManager for ParticleManager {
 		if pools.is_empty() {
 			return commands;
 		}
+		pools.sort_by_key(|pool| !pool.lit);
 		let pools: &'a [PoolFrame] = pools.into_bump_slice();
+		let simulating_sink = simulating_sink.map(Sink::index);
 
 		for sink in sinks {
 			let Some(&(_, attachments)) = self.sink_attachments.iter().find(|(sink_id, _)| *sink_id == sink.index()) else {
 				continue;
 			};
 			let camera = sink.view().eye();
+			let (sun_direction, sun_illuminance) = sink.sun().map_or(
+				(ghi::pod::Vec4f::new(0.0, 1.0, 0.0, 0.0), ghi::pod::Vec4f::new(0.0, 0.0, 0.0, 0.0)),
+				|sun| {
+					(
+						ghi::pod::Vec4f::new(sun.direction.x(), sun.direction.y(), sun.direction.z(), 0.0),
+						ghi::pod::Vec4f::new(sun.illuminance.x, sun.illuminance.y, sun.illuminance.z, 0.0),
+					)
+				},
+			);
 			let push_constants = ParticlePushConstants {
 				view_projection: sink.view_projection().into(),
 				camera_position: ghi::pod::Vec3f::new(camera.x, camera.y, camera.z),
 				exposure: sink.exposure_scale(),
+				sun_direction,
+				sun_illuminance,
 			};
-			// Every sink sees the same particles, so only the first recorded one simulates them.
-			let simulates = commands.is_empty();
+			// Every sink sees the same particles, so only one simulates them.
+			let simulates = simulating_sink == Some(sink.index());
 			let extent = sink.extent();
 
 			let command = allocate_render_command(frame_allocator, move |c| {
@@ -545,15 +599,54 @@ impl PipelineManager for ParticleManager {
 		commands
 	}
 
-	/// Records which images particles draw into for a new sink: the scene's `main` color and `depth`.
+	/// Records which images particles draw into for a new sink: the scene's `main` color and `depth`. The first sink's
+	/// depth is also what particles collide with.
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
 		let color = render_pass_builder.render_to("main");
-		let depth = render_pass_builder.read_from("depth");
-		// Particles test against the scene's depth without writing it, so they hide behind geometry and never hide
-		// each other.
-		let attachments = [color.into(), depth.into()].map(|image: ghi::ImageOrSwapchain| {
+		// Lit particles write depth, so they hide each other; emissive ones only test it, so they hide behind geometry.
+		let depth: ghi::BaseImageHandle = render_pass_builder.render_to("depth").into();
+		if self.shared.is_none() {
+			let queue = render_pass_builder.queue();
+			let context = render_pass_builder.context();
+			// Opaque black faces stand in for the environment until the scene background generates one.
+			const FACE: [u8; 4] = [0, 0, 0, u8::MAX];
+			let no_environment = crate::rendering::shaders::lookup_textures::create_lookup_texture(
+				context,
+				queue,
+				ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image)
+					.name("Particle Environment Fallback")
+					.extent(Extent::square(1))
+					.cube_compatible(),
+				[FACE; 6].as_flattened(),
+			);
+			self.shared = Some(SharedImages {
+				collision_depth: depth,
+				no_environment: no_environment.into(),
+				sampler: context.build_sampler(ghi::resources::sampler::Builder::new()),
+			});
+		}
+		let attachments = [color.into(), ghi::ImageOrSwapchain::Image(depth)].map(|image: ghi::ImageOrSwapchain| {
 			ghi::AttachmentInformation::new(image, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
 		});
 		self.sink_attachments.push((sink_id, attachments));
 	}
+}
+
+/// Returns what a simulation needs from `view`, the collision view, to bounce particles off its depth: the matrices
+/// between world positions and its pixels, and its eye with `w` set to `1`. Without a collision view this frame, `w`
+/// is `0` and particles fly through everything.
+fn collision_frame(view: Option<&Sink>) -> (ghi::pod::Mat4f, ghi::pod::Mat4f, ghi::pod::Vec4f) {
+	let Some(sink) = view else {
+		let identity: ghi::pod::Mat4f = math::Matrix::identity().into();
+		return (identity, identity, ghi::pod::Vec4f::new(0.0, 0.0, 0.0, 0.0));
+	};
+	let view = sink.view();
+	let pixel_to_ndc = crate::rendering::lighting::fog::pixel_to_ndc(sink.render_extent());
+	let view_projection = view.view_projection();
+	let eye = view.eye();
+	(
+		(math::inverse(pixel_to_ndc) * view_projection).into(),
+		(math::inverse(view_projection) * pixel_to_ndc).into(),
+		ghi::pod::Vec4f::new(eye.x, eye.y, eye.z, 1.0),
+	)
 }

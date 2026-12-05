@@ -70,6 +70,16 @@ pub(crate) enum UpdateModule {
 	Acceleration { value: [f32; 3] },
 	/// Slows particles by `coefficient`, the fraction of speed they lose per second at low speed.
 	Drag { coefficient: f32 },
+	/// Bounces particles off the surfaces the first view sees, through that view's depth, such as debris landing on a
+	/// floor.
+	Collide {
+		/// The fraction of speed into a surface a particle keeps as it bounces off, from 0 to 1.
+		restitution: f32,
+		/// The fraction of speed along a surface a particle loses at each contact, from 0 to 1.
+		friction: f32,
+		/// How far behind a visible surface, in meters, a particle still counts as touching it.
+		thickness: f32,
+	},
 }
 
 /// The `RenderSource` struct sets how a particle looks.
@@ -77,11 +87,27 @@ pub(crate) enum UpdateModule {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RenderSource {
 	pub(crate) shape: Shape,
-	/// The light a particle emits over its life, as stops interpolated linearly by age.
-	pub(crate) color: Vec<ColorStop>,
+	pub(crate) shading: Shading,
 }
 
-/// The `Shape` enum chooses the camera-facing quad each particle draws as.
+/// The `Shading` enum chooses where a particle's color comes from: light it emits, which glows over the scene, or
+/// light it reflects, which lets particles such as debris look solid.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Shading {
+	/// Adds light to the scene without hiding it.
+	Emissive {
+		/// The light a particle emits over its life, as stops interpolated linearly by age.
+		color: Vec<ColorStop>,
+	},
+	/// Opaque on both faces, lit by the scene's sun and environment.
+	Lit {
+		/// The fraction of red, green, and blue light the particle reflects.
+		albedo: [f32; 3],
+	},
+}
+
+/// The `Shape` enum chooses the quad each particle draws as.
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Shape {
@@ -94,6 +120,16 @@ pub(crate) enum Shape {
 	},
 	/// A round sprite of `size` meters across.
 	Billboard { size: f32 },
+	/// A square that tumbles about a random axis, for solid fragments such as debris. Each chip keeps its own size,
+	/// axis, and tumble rate for its whole life.
+	Chip {
+		/// The smallest and largest edge, in meters.
+		size: [f32; 2],
+		/// The slowest and fastest tumble, in radians per second.
+		spin: [f32; 2],
+		/// The fraction of its life over which a chip shrinks to nothing before it dies, so it never pops out.
+		shrink: f32,
+	},
 }
 
 /// The `ColorStop` struct is the emitted light at one point of a particle's life.
@@ -145,6 +181,15 @@ impl ParticleSystemSource {
 					}
 				}
 				UpdateModule::Drag { coefficient } => non_negative("drag `coefficient`", *coefficient)?,
+				UpdateModule::Collide {
+					restitution,
+					friction,
+					thickness,
+				} => {
+					fraction("collide `restitution`", *restitution)?;
+					fraction("collide `friction`", *friction)?;
+					positive("collide `thickness`", *thickness)?;
+				}
 			}
 		}
 		match self.render.shape {
@@ -153,22 +198,50 @@ impl ParticleSystemSource {
 				non_negative("streak `stretch`", stretch)?;
 			}
 			Shape::Billboard { size } => positive("billboard `size`", size)?,
-		}
-		if self.render.color.is_empty() {
-			return Err("`render.color` needs at least one stop.".to_string());
-		}
-		let mut previous_age = f32::NEG_INFINITY;
-		for stop in &self.render.color {
-			if !(0.0..=1.0).contains(&stop.age) || stop.age <= previous_age {
-				return Err("`render.color` stop ages must increase strictly from 0 to 1.".to_string());
-			}
-			previous_age = stop.age;
-			for component in stop.radiance {
-				non_negative("color stop `radiance`", component)?;
+			Shape::Chip { size, spin, shrink } => {
+				size.iter().try_for_each(|&edge| positive("chip `size`", edge))?;
+				increasing("chip `size`", size)?;
+				spin.iter().try_for_each(|&rate| non_negative("chip `spin`", rate))?;
+				increasing("chip `spin`", spin)?;
+				fraction("chip `shrink`", shrink)?;
 			}
 		}
-		Ok(())
+		match (&self.render.shape, &self.render.shading) {
+			(Shape::Streak { .. } | Shape::Billboard { .. }, Shading::Emissive { color }) => validate_color(color),
+			(Shape::Chip { .. }, Shading::Lit { albedo }) => albedo.iter().try_for_each(|&part| fraction("lit `albedo`", part)),
+			(Shape::Chip { .. }, Shading::Emissive { .. }) => {
+				Err("a `chip` shape needs `lit` shading, because chips are opaque.".to_string())
+			}
+			(Shape::Streak { .. } | Shape::Billboard { .. }, Shading::Lit { .. }) => {
+				Err("`lit` shading needs the `chip` shape, because streaks and billboards fade at their edges.".to_string())
+			}
+		}
 	}
+
+	/// Whether any update module bounces particles off the scene's depth, so the simulation reads it.
+	pub(crate) fn collides(&self) -> bool {
+		self.update
+			.iter()
+			.any(|module| matches!(module, UpdateModule::Collide { .. }))
+	}
+}
+
+/// Rejects emissive color stops that are empty, out of order, or negative.
+fn validate_color(stops: &[ColorStop]) -> Result<(), String> {
+	if stops.is_empty() {
+		return Err("`render.shading.color` needs at least one stop.".to_string());
+	}
+	let mut previous_age = f32::NEG_INFINITY;
+	for stop in stops {
+		if !(0.0..=1.0).contains(&stop.age) || stop.age <= previous_age {
+			return Err("`render.shading.color` stop ages must increase strictly from 0 to 1.".to_string());
+		}
+		previous_age = stop.age;
+		for component in stop.radiance {
+			non_negative("color stop `radiance`", component)?;
+		}
+	}
+	Ok(())
 }
 
 fn non_negative(name: &str, value: f32) -> Result<(), String> {
@@ -184,5 +257,21 @@ fn positive(name: &str, value: f32) -> Result<(), String> {
 		Ok(())
 	} else {
 		Err(format!("{name} must be a finite value above zero."))
+	}
+}
+
+fn fraction(name: &str, value: f32) -> Result<(), String> {
+	if (0.0..=1.0).contains(&value) {
+		Ok(())
+	} else {
+		Err(format!("{name} must be between 0 and 1."))
+	}
+}
+
+fn increasing(name: &str, [low, high]: [f32; 2]) -> Result<(), String> {
+	if low <= high {
+		Ok(())
+	} else {
+		Err(format!("{name} must list its smaller value first."))
 	}
 }

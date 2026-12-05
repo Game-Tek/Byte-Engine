@@ -61,7 +61,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			),
 			(
 				"fragment",
-				generator::fragment_program(&system.render.shape),
+				generator::fragment_program(&system.render),
 				ShaderGenerationSettings::fragment(),
 			),
 		];
@@ -90,6 +90,15 @@ impl AssetHandler for ParticleSystemAssetHandler {
 				.await?;
 		}
 
+		// Lit particles are opaque: they replace the scene color and write depth, so they hide each other and what is
+		// behind them. Emissive particles add their light and test depth without writing it.
+		let lit = matches!(system.render.shading, schema::Shading::Lit { .. });
+		let (blend, depth_write) = if lit {
+			(BlendMode::None, true)
+		} else {
+			(BlendMode::Premultiplied, false)
+		};
+
 		let simulate_pipeline = format!("{container}#simulate");
 		let draw_pipeline = format!("{container}#draw");
 		for (id, kind) in [
@@ -109,12 +118,11 @@ impl AssetHandler for ParticleSystemAssetHandler {
 						size: generator::DRAW_PUSH_CONSTANT_SIZE,
 					}],
 					vertex_elements: Vec::new(),
-					// Particles add their light to the scene color and test against scene depth without writing it.
 					attachments: vec![
 						Attachment {
 							format: Format::Rg11b10Float,
 							layer: None,
-							blend: BlendMode::Premultiplied,
+							blend,
 							writes: true,
 						},
 						Attachment {
@@ -127,7 +135,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 					face_winding: FaceWinding::default(),
 					cull_mode: CullMode::None,
 					fill_mode: FillMode::Solid,
-					depth_write: false,
+					depth_write,
 					depth_compare: Default::default(),
 				},
 			),
@@ -145,6 +153,8 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			longest_life: generator::longest_life(&system),
 			rate: system.spawn.rate,
 			burst: system.spawn.burst,
+			lit,
+			collides: system.collides(),
 			simulate_pipeline,
 			draw_pipeline,
 		};

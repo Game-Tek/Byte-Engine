@@ -1,0 +1,91 @@
+---
+title: Particles
+description: Learn how GPU particle systems are baked, simulated, collided, and drawn, and what a change to them must keep true.
+icon: Sparkles
+---
+
+Read this page before you change the `.particles` asset handler in
+`crates/resource-management/src/asset/handler/implementations/shaders/particles`, the renderer's
+`rendering/particles` module, or `assets/rendering/particles/prepare.besl`. The `.particles` format is specified in
+the [.particles reference](/docs/reference/particles).
+
+## How a system runs
+
+Baking turns one `.particles` file into three generated shaders and two pipelines:
+
+- a simulation kernel, which spawns new particles, applies the update modules, moves every particle, and packs the
+  survivors into the other half of a ping-pong buffer
+- a vertex program, which expands each particle into a quad of the system's shape and gives it its color
+- a fragment program, which writes that color
+
+Modules only fill in steps of one fixed kernel shape, with their values baked in as constants, so a system runs no
+code for modules it doesn't list.
+
+Each frame, the renderer's `ParticleManager`:
+
+1. writes each active system's frame data: spawn runs, spawning emitters' transforms, and the collision view
+2. runs every system's prepare pass, which sizes the simulation's indirect dispatch
+3. runs every system's simulation
+4. draws every system for every sink in one render pass over the scene's `main` and `depth`
+
+Only one sink simulates per frame, and every sink draws the same particles.
+
+## The particle record
+
+A particle is 32 bytes on every backend: position, life, velocity, and `packed`. `packed` holds:
+
+| Bits | Holds |
+| --- | --- |
+| 0 to 7 | The emitter slot, below the 256 slots a system has. |
+| 8 to 15 | A random byte drawn at spawn. |
+| 16 to 31 | The life lost per second, in 1/1024 steps. |
+
+The simulation repacks survivors every frame, so a particle's index changes. Anything that must stay the same for a
+particle's whole life, such as a chip's size and tumble, comes from the random byte, never from the index.
+
+## Shading and draw order
+
+Emissive systems write premultiplied color with zero alpha, so they add light, need no sorting, and test depth
+without writing it.
+
+Lit systems are opaque. They write depth and are lit in the vertex stage: a chip is flat, so one normal lights all of
+it. The light is the sink's sun, unshadowed, plus the irradiance cube of the environment the scene background
+generates. Without one, a black cube stands in. The renderer draws lit systems before emissive ones, so added light
+never lands on what a chip drawn later would hide.
+
+Lit particles draw after the scene pipeline, so they get no shadows, local lights, ambient occlusion, or velocity.
+Temporal antialiasing can ghost them.
+
+## Collision
+
+A `collide` module bounces particles off the depth of the first sink particles were created for, the collision view.
+This is the screen-space particle collision Chris Tchou describes in his Game Developers Conference 2011 talk *Halo Reach Effects Tech*.
+
+After a particle moves, the simulation projects it into the collision view. When the particle is behind the surface
+at its pixel by less than the module's thickness, the simulation moves it back onto the surface along the view ray
+and reflects its velocity off the surface normal. The normal crosses the surface steps to the closer neighbor on each
+axis, so a particle at an object's edge takes the object's normal instead of a slope across the gap behind it.
+
+The frame data carries the collision view's `world_to_pixel` and `pixel_to_world` matrices, built from the same pixel
+mapping as height fog, so the kernel needs no knowledge of a backend's clip-space conventions. When the sink that
+simulates isn't the collision view, the renderer writes `0` in the camera position's `w` and particles don't collide
+that frame.
+
+## Rules a change must keep
+
+- `ParticleFrame` in the generator's shared declarations, the header in `prepare.besl`, and `ParticleFrameData` in
+  `rendering/particles/shader_data.rs` describe the same bytes. The size assertions in `shader_data.rs` guard the Rust
+  side.
+- Every draw pipeline declares the same push constant, which the renderer writes once per sink for every system.
+- The renderer binds only what a system's shaders declare. `ParticleSystem::lit` and `ParticleSystem::collides` tell
+  it which optional bindings a system has.
+- A shape works only with the shading the reference pairs it with. Validation rejects every other pair before the
+  generator runs.
+
+## Tests
+
+The tests in the asset handler's `particles/tests.rs` bake systems and run their generated simulation in the BESL VM:
+
+- `new_particles_pack_their_slot_and_a_random_byte` guards the packed layout.
+- `colliding_particles_bounce_off_the_depth_surface` guards the collision response against a flat depth image.
+- `systems_that_cannot_run_are_rejected` guards validation, including the shape and shading pairs.

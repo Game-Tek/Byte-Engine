@@ -10,19 +10,97 @@
 
 use std::fmt::Write as _;
 
-use super::schema::{ColorStop, InitializeModule, ParticleSystemSource, Shape, UpdateModule};
+use super::schema::{ColorStop, InitializeModule, ParticleSystemSource, RenderSource, Shading, Shape, UpdateModule};
 
 /// Threads per simulation workgroup.
 pub(crate) const SIMULATION_WORKGROUP_SIZE: u32 = 64;
-/// The bytes of the draw pipeline's push constant: a view-projection matrix and the camera position and exposure.
-pub(crate) const DRAW_PUSH_CONSTANT_SIZE: u32 = 80;
+/// The bytes of the draw pipeline's push constant: a view-projection matrix, the camera position and exposure, and the
+/// sun's direction and illuminance.
+pub(crate) const DRAW_PUSH_CONSTANT_SIZE: u32 = 112;
 /// The steps per second a particle's aging rate is stored in, 16 bits of `packed`.
 const DECAY_STEPS: f32 = 1024.0;
 
 /// Declarations the simulation and vertex stages share with the renderer.
 ///
-/// A particle takes 32 bytes on every backend. `packed` holds the emitter slot in its low 16 bits and the life lost per second, in [`DECAY_STEPS`]
-/// steps, in its high 16 bits.
+/// A particle takes 32 bytes on every backend. `packed` holds the emitter slot in its low 8 bits, a random byte that
+/// stays with the particle in the next 8, and the life lost per second, in [`DECAY_STEPS`] steps, in its high 16 bits.
+///
+/// The frame ends with what collision needs from the first view: `world_to_pixel` takes a world position to that
+/// view's pixel coordinate and reverse-Z depth before the division by w, `pixel_to_world` undoes it, and
+/// `camera_position` is the view's eye.
+/// PCG hashing shared by the simulation, which draws new particles' random values, and the chip vertex stage, which
+/// expands a particle's random byte into its size and tumble.
+const HASH_FUNCTIONS: &str = "// Melissa O'Neill's PCG RXS-M-XS variant, used as a hash by Mark Jarzynski and Marc Olano:
+// https://jcgt.org/published/0009/03/02/
+// https://www.pcg-random.org/paper.html
+hash: fn (value: u32) -> u32 {
+	let state: u32 = value * 747796405 + 2891336453;
+	let word: u32 = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
+	return (word >> 22) ^ word;
+}
+
+// Maps a hash to [0, 1) using its 24 high bits, which a float holds exactly.
+unit: fn (value: u32) -> f32 {
+	return f32(value >> 8) / 16777216.0;
+}
+";
+
+/// Declarations and functions a `collide` module adds to the simulation: the first view's depth and the surface it
+/// shows around a texel.
+///
+/// The surface's normal comes from the neighbor on each axis whose surface lies closest, so a particle at the edge of
+/// an object takes the object's normal instead of a slope across the gap behind it. This is the screen-space particle
+/// collision of Chris Tchou, \"Halo Reach Effects Tech\", GDC 2011.
+const COLLISION_DECLARATIONS: &str = "depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+
+// Returns the world position the first view shows at `texel`, whose reverse-Z depth is `surface_depth`.
+collision_point: fn (texel: vec2u, surface_depth: f32) -> vec3f {
+	let world: vec4f = frame.pixel_to_world * vec4f(f32(texel.x), f32(texel.y), surface_depth, 1.0);
+	return vec3f(world.x, world.y, world.z) * (1.0 / world.w);
+}
+
+// Returns the surface step from `surface` across one texel, toward whichever of the neighbors `before` and `after`
+// lies closer. A neighbor that shows the sky, or that is the texel itself at the image's edge, is never chosen over a
+// surface.
+collision_edge: fn (surface: vec3f, before: vec2u, after: vec2u) -> vec3f {
+	let before_depth: f32 = fetch(depth, before).x;
+	let after_depth: f32 = fetch(depth, after).x;
+	let from_before: vec3f = surface - collision_point(before, max(before_depth, 0.000001));
+	let toward_after: vec3f = collision_point(after, max(after_depth, 0.000001)) - surface;
+	let before_length: f32 = dot(from_before, from_before);
+	let after_length: f32 = dot(toward_after, toward_after);
+	if (before_depth <= 0.0 || before_length < 0.0000000001) {
+		before_length = 1000000000000000000000000.0;
+	}
+	if (after_depth <= 0.0 || after_length < 0.0000000001) {
+		after_length = 1000000000000000000000000.0;
+	}
+	if (after_length < before_length) {
+		return toward_after;
+	}
+	return from_before;
+}
+
+// Returns the unit normal, facing `camera`, of the surface the first view shows at `texel` of an image of `extent`,
+// where it shows the point `surface`. A texel with no usable neighbor faces the camera.
+collision_normal: fn (texel: vec2u, extent: vec2u, surface: vec3f, camera: vec3f) -> vec3f {
+	let last: vec2u = extent - vec2u(1, 1);
+	let left: vec2u = vec2u(max(texel.x, 1) - 1, texel.y);
+	let right: vec2u = vec2u(min(texel.x + 1, last.x), texel.y);
+	let up: vec2u = vec2u(texel.x, max(texel.y, 1) - 1);
+	let down: vec2u = vec2u(texel.x, min(texel.y + 1, last.y));
+	let normal: vec3f = cross(collision_edge(surface, left, right), collision_edge(surface, up, down));
+	if (dot(normal, normal) < 0.000000000001) {
+		normal = camera - surface;
+	}
+	normal = normalize(normal);
+	if (dot(normal, camera - surface) < 0.0) {
+		normal = vec3f(0.0, 0.0, 0.0) - normal;
+	}
+	return normal;
+}
+";
+
 const SHARED_DECLARATIONS: &str = "Spawn: struct {
 	first: u32,
 	emitter: u32,
@@ -43,6 +121,9 @@ ParticleFrame: struct {
 	padding: u32,
 	spawns: Spawn[256],
 	emitters: Emitter[256],
+	world_to_pixel: mat4f,
+	pixel_to_world: mat4f,
+	camera_position: vec4f,
 }
 
 Particle: struct {
@@ -113,15 +194,63 @@ pub(crate) fn simulate_program(system: &ParticleSystemSource) -> String {
 		};
 	}
 
+	// The particle's own random byte, which the chip shape expands into its size and tumble.
+	let random_byte = next_random;
+
+	// Forces change the velocity before the particle moves; collisions fix up where the move took it.
 	let mut update = String::new();
-	for module in &system.update {
+	let mut collide = String::new();
+	for (index, module) in system.update.iter().enumerate() {
 		let _ = match module {
 			UpdateModule::Acceleration { value } => writeln!(update, "		velocity = velocity + {} * step;", vector(*value)),
 			UpdateModule::Drag { coefficient } => {
 				writeln!(update, "		velocity = velocity / (1.0 + {} * step);", literal(*coefficient))
 			}
+			UpdateModule::Collide {
+				restitution,
+				friction,
+				thickness,
+			} => write!(
+				collide,
+				"		// A particle just behind the surface the first view shows at its pixel touches that surface.
+		let c{index}_pixel: vec4f = frame.world_to_pixel * vec4f(position.x, position.y, position.z, 1.0);
+		let c{index}_extent: vec2u = texture_size(depth);
+		// The renderer clears the camera's w on frames whose depth belongs to another view.
+		if (c{index}_pixel.w > 0.0 && frame.camera_position.w > 0.0) {{
+			// Pixel centers sit on whole coordinates, so rounding picks the texel the particle covers.
+			let c{index}_x: f32 = c{index}_pixel.x / c{index}_pixel.w + 0.5;
+			let c{index}_y: f32 = c{index}_pixel.y / c{index}_pixel.w + 0.5;
+			if (c{index}_x >= 0.0 && c{index}_y >= 0.0 && c{index}_x < f32(c{index}_extent.x) && c{index}_y < f32(c{index}_extent.y)) {{
+				let c{index}_texel: vec2u = vec2u(u32(c{index}_x), u32(c{index}_y));
+				let c{index}_depth: f32 = fetch(depth, c{index}_texel).x;
+				// Reverse Z leaves the sky at depth 0: there is nothing to hit.
+				if (c{index}_depth > 0.0) {{
+					let c{index}_surface: vec3f = collision_point(c{index}_texel, c{index}_depth);
+					let c{index}_camera: vec3f = vec3f(frame.camera_position.x, frame.camera_position.y, frame.camera_position.z);
+					let c{index}_distance: f32 = length(position - c{index}_camera);
+					let c{index}_surface_distance: f32 = length(c{index}_surface - c{index}_camera);
+					let c{index}_behind: f32 = c{index}_distance - c{index}_surface_distance;
+					if (c{index}_behind > 0.0 && c{index}_behind < {thickness}) {{
+						let c{index}_normal: vec3f = collision_normal(c{index}_texel, c{index}_extent, c{index}_surface, c{index}_camera);
+						// Back onto the surface along the view ray, then out of it.
+						position = c{index}_camera + (position - c{index}_camera) * (c{index}_surface_distance / c{index}_distance);
+						let c{index}_into: f32 = dot(velocity, c{index}_normal);
+						if (c{index}_into < 0.0) {{
+							let c{index}_normal_velocity: vec3f = c{index}_normal * c{index}_into;
+							velocity = (velocity - c{index}_normal_velocity) * {keep_along} - c{index}_normal_velocity * {restitution};
+						}}
+					}}
+				}}
+			}}
+		}}
+",
+				thickness = literal(*thickness),
+				keep_along = literal(1.0 - friction),
+				restitution = literal(*restitution),
+			),
 		};
 	}
+	let collision_declarations = if system.collides() { COLLISION_DECLARATIONS } else { "" };
 
 	format!(
 		"// Generated from a `.particles` asset. Spawns this frame's new particles, advances every live particle, and
@@ -136,26 +265,13 @@ ParticleDraws: struct {{
 frame: descriptor<{{ type: ParticleFrame, binding: 0, access: read }}>;
 particles: descriptor<{{ type: Particle[], binding: 1, access: read_write }}>;
 draws: descriptor<{{ type: ParticleDraws, binding: 2, access: read_write }}>;
-
+{collision_declarations}
 group_count: workgroup<atomicu32>;
 group_base: workgroup<atomicu32>;
 
 DECAY_STEPS: const f32 = {decay_steps};
 
-// Melissa O'Neill's PCG RXS-M-XS variant, used as a hash by Mark Jarzynski and Marc Olano:
-// https://jcgt.org/published/0009/03/02/
-// https://www.pcg-random.org/paper.html
-hash: fn (value: u32) -> u32 {{
-	let state: u32 = value * 747796405 + 2891336453;
-	let word: u32 = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
-	return (word >> 22) ^ word;
-}}
-
-// Maps a hash to [0, 1) using its 24 high bits, which a float holds exactly.
-unit: fn (value: u32) -> f32 {{
-	return f32(value >> 8) / 16777216.0;
-}}
-
+{HASH_FUNCTIONS}
 main: fn (input: StageInput) -> void {{
 	let index: u32 = input.thread_id.x;
 	let previous: u32 = (frame.side + 1) % 2;
@@ -213,7 +329,7 @@ main: fn (input: StageInput) -> void {{
 		position = frame.emitters[slot].model * vec4f(offset.x, offset.y, offset.z, 1.0);
 		velocity = frame.emitters[slot].model * vec4f(launch.x, launch.y, launch.z, 0.0);
 		life = 1.0;
-		packed = slot | (decay_steps << 16);
+		packed = slot | ((hash(seed + {random_byte}) & 255) << 8) | (decay_steps << 16);
 		// Each particle was born at a random moment of the frame, so a steady stream does not leave in clumps.
 		step = frame.delta_time * unit(hash(seed + 1));
 	}}
@@ -221,7 +337,7 @@ main: fn (input: StageInput) -> void {{
 	let keep: bool = false;
 	if (life > 0.0) {{
 {update}		position = position + velocity * step;
-		life = life - f32(packed >> 16) / DECAY_STEPS * step;
+{collide}		life = life - f32(packed >> 16) / DECAY_STEPS * step;
 		keep = life > 0.0;
 	}}
 
@@ -252,7 +368,8 @@ main: fn (input: StageInput) -> void {{
 	)
 }
 
-/// Generates the vertex program of a validated system, which expands each particle into a quad of its shape.
+/// Generates the vertex program of a validated system, which expands each particle into a quad of its shape and
+/// gives the quad its color.
 pub(crate) fn vertex_program(system: &ParticleSystemSource) -> String {
 	let shape = match system.render.shape {
 		Shape::Streak { width, stretch } => format!(
@@ -290,20 +407,91 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource) -> String {
 ",
 			size = literal(size),
 		),
+		Shape::Chip {
+			size: [smallest, largest],
+			spin: [slowest, fastest],
+			shrink,
+		} => {
+			// Without a shrink the chip keeps its size until it dies.
+			let shrink_scale = if shrink > 0.0 {
+				format!("clamp(particle.life * {}, 0.0, 1.0)", literal(1.0 / shrink))
+			} else {
+				"1.0".to_string()
+			};
+			format!(
+				"	// The particle's random byte picks the chip's size, tumble axis, rate, and starting angle, which then hold
+	// for its whole life, however the simulation repacks it.
+	let chip: u32 = hash((particle.packed >> 8) & 255);
+	let edge: f32 = mix({smallest}, {largest}, unit(chip)) * {shrink_scale};
+	let rate: f32 = mix({slowest}, {fastest}, unit(hash(chip + 1)));
+	let axis_z: f32 = 1.0 - 2.0 * unit(hash(chip + 2));
+	let axis_around: vec2f = sincos(6.2831853 * unit(hash(chip + 3)));
+	let axis_ring: f32 = sqrt(max(1.0 - axis_z * axis_z, 0.0));
+	let axis: vec3f = vec3f(axis_ring * axis_around.y, axis_ring * axis_around.x, axis_z);
+	// Seconds lived are the life lost so far over the life lost per second.
+	let seconds: f32 = (1.0 - particle.life) * DECAY_STEPS / f32(particle.packed >> 16);
+	let turn: vec2f = sincos(6.2831853 * unit(hash(chip + 4)) + rate * seconds);
+	let right: vec3f = rotate(vec3f(1.0, 0.0, 0.0), axis, turn);
+	let up: vec3f = rotate(vec3f(0.0, 1.0, 0.0), axis, turn);
+	let world_position: vec3f = center + right * (edge * (corner.x - 0.5)) + up * (edge * (corner.y - 0.5));
+",
+				smallest = literal(smallest),
+				largest = literal(largest),
+				slowest = literal(slowest),
+				fastest = literal(fastest),
+			)
+		}
+	};
+
+	let (declarations, color) = match &system.render.shading {
+		Shading::Emissive { color } => (String::new(), color_gradient(color)),
+		Shading::Lit { albedo } => (
+			format!(
+				"irradiance: descriptor<{{ type: TextureCube, binding: 2, access: read }}>;
+
+DECAY_STEPS: const f32 = {decay_steps};
+
+{HASH_FUNCTIONS}
+// Turns `value` about the unit `axis` by the angle whose sine and cosine `turn` holds, by Rodrigues' formula.
+rotate: fn (value: vec3f, axis: vec3f, turn: vec2f) -> vec3f {{
+	return value * turn.y + cross(axis, value) * turn.x + axis * (dot(axis, value) * (1.0 - turn.y));
+}}
+",
+				decay_steps = literal(DECAY_STEPS),
+			),
+			format!(
+				"	// A chip is flat, so one normal lights all of it. Both faces are lit as the face the camera sees.
+	let normal: vec3f = normalize(cross(right, up));
+	if (dot(normal, to_camera) < 0.0) {{
+		normal = vec3f(0.0, 0.0, 0.0) - normal;
+	}}
+	// Lambertian reflection of the sun, unshadowed, and of the environment, whose cube holds irradiance over pi.
+	let sun_direction: vec3f = vec3f(push_constant.sun_direction.x, push_constant.sun_direction.y, push_constant.sun_direction.z);
+	let sun: vec3f = vec3f(push_constant.sun_illuminance.x, push_constant.sun_illuminance.y, push_constant.sun_illuminance.z)
+		* (max(dot(normal, sun_direction), 0.0) * 0.3183099);
+	let environment: vec4f = texture_lod(irradiance, normal, 0.0);
+	let color: vec3f = {albedo} * (sun + vec3f(environment.x, environment.y, environment.z));
+",
+				albedo = vector(*albedo),
+			),
+		),
 	};
 
 	format!(
-		"// Generated from a `.particles` asset. Draws each live particle as a camera-facing quad. No vertex buffer is
-// bound: six vertices pull one particle from the half of the particle buffer the simulation just filled.
+		"// Generated from a `.particles` asset. Draws each live particle as a quad. No vertex buffer is bound: six vertices
+// pull one particle from the half of the particle buffer the simulation just filled.
 
 {SHARED_DECLARATIONS}
 frame: descriptor<{{ type: ParticleFrame, binding: 0, access: read }}>;
 particles: descriptor<{{ type: Particle[], binding: 1, access: read }}>;
-
+{declarations}
+// Every system declares the whole push constant, which all of them share; emissive systems ignore the sun.
 push_constant: push_constant {{
 	view_projection: mat4f,
 	camera_position: vec3f,
 	exposure: f32,
+	sun_direction: vec4f,
+	sun_illuminance: vec4f,
 }}
 
 main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f }} {{
@@ -322,7 +510,6 @@ main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, u
 	return {{ position, radiance: color * push_constant.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0) }};
 }}
 ",
-		color = color_gradient(&system.render.color),
 	)
 }
 
@@ -348,13 +535,24 @@ fn color_gradient(stops: &[ColorStop]) -> String {
 	code
 }
 
-/// Generates the fragment program that shades one particle quad of `shape`.
-pub(crate) fn fragment_program(shape: &Shape) -> String {
-	let coverage = match shape {
+/// Generates the fragment program that shades one particle quad of `render`.
+pub(crate) fn fragment_program(render: &RenderSource) -> String {
+	if let Shading::Lit { .. } = render.shading {
+		return "// Generated from a `.particles` asset. Lit particles are opaque, and the vertex stage already lit the whole flat
+// quad, so the fragment only writes that light.
+main: fn (pipeline_input: interface { radiance: vec3f, uv: vec2f }) -> output { color_attachment: vec4f } {
+	let radiance: vec3f = pipeline_input.radiance;
+	return { color_attachment: vec4f(radiance.x, radiance.y, radiance.z, 1.0) };
+}
+"
+		.to_string();
+	}
+	let coverage = match render.shape {
 		// Soft across the streak and solid along it.
 		Shape::Streak { .. } => "1.0 - pipeline_input.uv.y * pipeline_input.uv.y",
 		// A round sprite that fades to its edge.
 		Shape::Billboard { .. } => "max(1.0 - dot(pipeline_input.uv, pipeline_input.uv), 0.0)",
+		Shape::Chip { .. } => unreachable!("Validation pairs the chip shape with lit shading only."),
 	};
 	format!(
 		"// Generated from a `.particles` asset. The output is premultiplied with zero alpha, so particles add their light

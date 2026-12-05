@@ -2,7 +2,7 @@
 //! `assets/rendering/particles/prepare.besl` and in the kernels resource management generates from `.particles`
 //! assets.
 
-use ghi::pod::{Mat4f, Mat4x3f, Vec3f};
+use ghi::pod::{Mat4f, Mat4x3f, Vec3f, Vec4f};
 
 /// How many emitters of one system can be alive, or have particles in flight, at once.
 pub(crate) const MAX_EMITTERS: usize = 256;
@@ -38,9 +38,20 @@ pub(crate) struct ParticleFrameData {
 	pub(crate) spawns: [ShaderSpawn; MAX_EMITTERS],
 	/// Each emitter slot's transform.
 	pub(crate) emitters: [Mat4x3f; MAX_EMITTERS],
+	/// Takes a world position to the collision view's pixel coordinate and reverse-Z depth, before the division by w.
+	pub(crate) world_to_pixel: Mat4f,
+	/// Takes a pixel coordinate and reverse-Z depth of the collision view back to a world position, before the
+	/// division by w.
+	pub(crate) pixel_to_world: Mat4f,
+	/// The collision view's eye in `xyz`, and in `w` `1` when the simulation can read that view's depth this frame,
+	/// `0` when particles must not collide.
+	pub(crate) camera_position: Vec4f,
 }
 
 /// The `ShaderParticle` struct sizes one particle in the GPU-only particle buffer; the CPU never reads it.
+///
+/// `packed` holds the emitter slot in its low 8 bits, a random byte that stays with the particle in the next 8, and the
+/// life lost per second, in 1/1024 steps, in its high 16 bits.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ShaderParticle {
@@ -58,9 +69,14 @@ pub(crate) struct ParticlePushConstants {
 	pub(crate) camera_position: Vec3f,
 	/// The camera exposure as a linear factor.
 	pub(crate) exposure: f32,
+	/// The direction toward the sun in `xyz`, for lit particles.
+	pub(crate) sun_direction: Vec4f,
+	/// The sun's RGB illuminance in lux in `xyz`, or zero without a sun.
+	pub(crate) sun_illuminance: Vec4f,
 }
 
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, spawns) == 32);
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, emitters) == 32 + 8 * MAX_EMITTERS);
 const _: () = assert!(size_of::<ShaderParticle>() == 32);
-const _: () = assert!(size_of::<ParticlePushConstants>() == 80);
+const _: () = assert!(std::mem::offset_of!(ParticleFrameData, world_to_pixel) == 32 + 8 * MAX_EMITTERS + 48 * MAX_EMITTERS);
+const _: () = assert!(size_of::<ParticlePushConstants>() == 112);

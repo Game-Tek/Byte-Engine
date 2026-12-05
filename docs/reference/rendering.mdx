@@ -227,7 +227,7 @@ animation steps once per frame.
 | --- | --- | --- | --- |
 | Simple scene pipeline | `PipelineManager` | `main`, `depth` | As the scene pipeline, for prototyping. |
 | Visibility scene pipeline | `VisibilityPipelineManager` | `main`, `depth`, visibility IDs | Before the deferred tasks thread starts. |
-| Particles | `ParticleManager` | `main` | After the scene pipeline, before the deferred tasks thread starts. |
+| Particles | `ParticleManager` | `main` and, for lit particles, `depth` | After the scene pipeline, before the deferred tasks thread starts. Later passes that read `depth`, such as height fog and depth of field, see lit particles. |
 | Atmosphere sky | `atmosphere sky` | The scene color where depth is 0, in the top `screen_height` of the rows | As the scene background. Black when bypassed or without a directional light. |
 | Sky environment | `atmosphere sky` | The [sky environment](#sky-environment)'s cubes | Comes with the atmosphere sky, and is enabled or bypassed with it. Holds its last maps when bypassed. |
 | Height fog | `exponential-height-fog` | `Exponential Height Fog` | After the scene and particles, before lens flare, bloom, and tone mapping. |

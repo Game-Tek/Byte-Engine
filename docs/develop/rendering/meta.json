@@ -21,6 +21,7 @@
 		"taa",
 		"depth-of-field",
 		"motion-blur",
+		"particles",
 		"ray-tracing",
 		"shader-variants",
 		"descriptor-sets",

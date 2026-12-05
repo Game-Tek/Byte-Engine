@@ -1,10 +1,10 @@
 ---
 title: Add particles
-description: Place GPU particle systems such as sparks, embers, or smoke in the world.
+description: Place GPU particle systems such as sparks, smoke, or debris in the world.
 icon: Sparkles
 ---
 
-Use a `.particles` file to describe an effect such as sparks, embers, or smoke, and a `ParticleEmitter` to place it
+Use a `.particles` file to describe an effect such as sparks, smoke, or debris, and a `ParticleEmitter` to place it
 in the world. Particles live and move entirely on the GPU, and a system costs nothing on frames without live particles.
 
 ## Set up particles
@@ -14,7 +14,7 @@ and before `GraphicsApplication::launch_deferred_tasks_thread`:
 
 ```rust
 app.setup_pbr_visibility_shading_render_pipeline();
-app.setup_particles();
+app.setup_particles(SceneId::WORLD);
 ```
 
 ## Place an emitter
@@ -50,10 +50,13 @@ code for modules it doesn't list. For editor completion, point `"$schema"` at th
 	],
 	"render": {
 		"shape": { "type": "streak", "width": 0.008, "stretch": 0.02 },
-		"color": [
-			{ "age": 0.0, "radiance": [50000.0, 40000.0, 30000.0] },
-			{ "age": 1.0, "radiance": [0.0, 0.0, 0.0] }
-		]
+		"shading": {
+			"type": "emissive",
+			"color": [
+				{ "age": 0.0, "radiance": [50000.0, 40000.0, 30000.0] },
+				{ "age": 1.0, "radiance": [0.0, 0.0, 0.0] }
+			]
+		}
 	}
 }
 ```
@@ -62,10 +65,53 @@ Every field, module, and shape is defined in the
 [.particles reference](/docs/reference/particles), together with what baking the
 file produces.
 
-Particles add their light to the scene, so they don't need sorting and never hide each other. They hide behind scene
-geometry.
+Emissive particles add their light to the scene, so they don't need sorting and never hide each other. They hide
+behind scene geometry.
+
+## Throw debris where a ray hits
+
+To throw chips off a surface that a shot hits, write a burst-only system of lit chips that bounce off the scene:
+
+```json
+{
+	"capacity": 4096,
+	"lifetime": [1.5, 3.0],
+	"spawn": { "rate": 0, "burst": 24 },
+	"initialize": [
+		{ "type": "sphere", "radius": 0.02 },
+		{ "type": "cone", "angle": 0.9, "speed": [2.0, 6.0] }
+	],
+	"update": [
+		{ "type": "acceleration", "value": [0.0, -9.81, 0.0] },
+		{ "type": "drag", "coefficient": 0.3 },
+		{ "type": "collide", "restitution": 0.35, "friction": 0.4, "thickness": 0.15 }
+	],
+	"render": {
+		"shape": { "type": "chip", "size": [0.01, 0.035], "spin": [4.0, 20.0], "shrink": 0.2 },
+		"shading": { "type": "lit", "albedo": [0.45, 0.43, 0.4] }
+	}
+}
+```
+
+Then create an emitter where the `RayHit` landed, with its local +Z along the surface normal so the cone sprays away
+from the surface:
+
+```rust
+world
+	.create(ParticleEmitter::new("debris.particles"))
+	.with(Transform::new(hit.point(), Scale::identity(), orientation_from_direction(hit.normal())));
+```
+
+The burst spawns once the system has loaded, so keep the emitter's handle until then. Keeping the last few handles
+and deleting the oldest when you create a new one works well: particles already in flight finish their lives after
+you delete their emitter.
+
+Lit chips are opaque and take the light of the scene's sun and environment, so they look solid against the surface
+they came from. The `collide` module bounces them off what the camera sees, so chips that leave the view, or fall
+behind something that hides the floor, fall through it.
 
 ## Rust API
 
 - [`rendering` module](/docs/api/latest/byte_engine/rendering)
 - [`application::graphics` module](/docs/api/latest/byte_engine/application/graphics)
+- [`simulation::physics` module](/docs/api/latest/byte_engine/simulation/physics)

@@ -1,6 +1,6 @@
 //! Bakes `.particles` assets and runs their generated kernels in the BESL VM and the platform shader compiler.
 
-use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Value};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Texture, Value};
 
 use super::{ParticleSystemAssetHandler, generator, schema::ParticleSystemSource};
 use crate::{
@@ -23,7 +23,10 @@ const SPARKS: &str = r#"{
 	"initialize": [{ "type": "cone", "angle": 0.45102681, "speed": [2.0, 4.0] }],
 	"render": {
 		"shape": { "type": "streak", "width": 0.01, "stretch": 0.02 },
-		"color": [{ "age": 0.0, "radiance": [100.0, 50.0, 10.0] }, { "age": 1.0, "radiance": [0.0, 0.0, 0.0] }]
+		"shading": {
+			"type": "emissive",
+			"color": [{ "age": 0.0, "radiance": [100.0, 50.0, 10.0] }, { "age": 1.0, "radiance": [0.0, 0.0, 0.0] }]
+		}
 	}
 }"#;
 
@@ -35,13 +38,31 @@ const SMOKE: &str = r#"{
 	"update": [{ "type": "acceleration", "value": [0.5, 1.0, 0.0] }, { "type": "drag", "coefficient": 1.5 }],
 	"render": {
 		"shape": { "type": "billboard", "size": 0.4 },
-		"color": [{ "age": 0.0, "radiance": [2.0, 2.0, 2.0] }, { "age": 0.5, "radiance": [1.0, 1.0, 1.0] }, { "age": 1.0, "radiance": [0.0, 0.0, 0.0] }]
+		"shading": {
+			"type": "emissive",
+			"color": [{ "age": 0.0, "radiance": [2.0, 2.0, 2.0] }, { "age": 0.5, "radiance": [1.0, 1.0, 1.0] }, { "age": 1.0, "radiance": [0.0, 0.0, 0.0] }]
+		}
+	}
+}"#;
+
+/// Debris: lit chips with no forces that bounce off the view's depth, keeping half their speed into a surface and three
+/// quarters of their speed along it.
+const DEBRIS: &str = r#"{
+	"capacity": 4096,
+	"lifetime": [1.0, 1.0],
+	"spawn": { "burst": 24 },
+	"initialize": [{ "type": "cone", "angle": 0.9, "speed": [2.0, 6.0] }],
+	"update": [{ "type": "collide", "restitution": 0.5, "friction": 0.25, "thickness": 0.5 }],
+	"render": {
+		"shape": { "type": "chip", "size": [0.01, 0.03], "spin": [4.0, 20.0], "shrink": 0.2 },
+		"shading": { "type": "lit", "albedo": [0.4, 0.38, 0.35] }
 	}
 }"#;
 
 const FRAME_SLOT: ResourceSlot = ResourceSlot::new(0);
 const PARTICLES_SLOT: ResourceSlot = ResourceSlot::new(1);
 const DRAWS_SLOT: ResourceSlot = ResourceSlot::new(2);
+const DEPTH_SLOT: ResourceSlot = ResourceSlot::new(3);
 const INSTRUCTION_LIMIT: usize = 4_000_000;
 const CAPACITY: usize = 4096;
 /// Emitter slot 3 sits at (1, 2, 3) and fires along +Z.
@@ -92,9 +113,14 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 	let resources = MemoryStorageBackend::new();
 	assets.add_file("effects/sparks.particles", SPARKS.as_bytes());
 	assets.add_file("effects/smoke.particles", SMOKE.as_bytes());
+	assets.add_file("effects/debris.particles", DEBRIS.as_bytes());
 
 	let manager = asset_manager(assets, resources);
-	for id in ["effects/sparks.particles#draw", "effects/smoke.particles"] {
+	for id in [
+		"effects/sparks.particles#draw",
+		"effects/smoke.particles",
+		"effects/debris.particles",
+	] {
 		manager
 			.bake(id)
 			.await
@@ -113,6 +139,8 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 			longest_life: 1.0,
 			rate: 100.0,
 			burst: 0,
+			lit: false,
+			collides: false,
 			simulate_pipeline: "effects/sparks.particles#simulate".to_string(),
 			draw_pipeline: "effects/sparks.particles#draw".to_string(),
 		}
@@ -138,6 +166,20 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 			.await
 			.unwrap_or_else(|error| panic!("pipeline shader '{id}' should be stored: {error:?}"));
 	}
+
+	let debris = resource_manager
+		.request::<ParticleSystem>("effects/debris.particles")
+		.await
+		.expect("the baked debris system should be requested");
+	assert!(debris.resource().lit && debris.resource().collides);
+	let debris_draw = resource_manager
+		.request::<Pipeline>(&debris.resource().draw_pipeline)
+		.await
+		.expect("the debris draw pipeline should be stored");
+	let PipelineKind::Raster { depth_write, .. } = &debris_draw.resource().kind else {
+		panic!("the debris draw pipeline should be a raster pipeline");
+	};
+	assert!(depth_write, "opaque chips should write depth");
 }
 
 /// Verifies systems the kernels cannot run fail to bake instead of producing broken shaders.
@@ -147,6 +189,25 @@ async fn systems_that_cannot_run_are_rejected() {
 		("empty", SPARKS.replace("\"capacity\": 4096", "\"capacity\": 0")),
 		("unknown module", SPARKS.replace("\"cone\"", "\"vortex\"")),
 		("unsorted colors", SPARKS.replace("\"age\": 1.0", "\"age\": 0.0")),
+		(
+			"a chip that glows",
+			DEBRIS.replace(
+				r#"{ "type": "lit", "albedo": [0.4, 0.38, 0.35] }"#,
+				r#"{ "type": "emissive", "color": [{ "age": 0.0, "radiance": [1.0, 1.0, 1.0] }] }"#,
+			),
+		),
+		(
+			"a lit streak",
+			DEBRIS.replace(
+				r#""type": "chip", "size": [0.01, 0.03], "spin": [4.0, 20.0], "shrink": 0.2"#,
+				r#""type": "streak", "width": 0.01, "stretch": 0.02"#,
+			),
+		),
+		(
+			"a bounce that gains speed",
+			DEBRIS.replace("\"restitution\": 0.5", "\"restitution\": 1.5"),
+		),
+		("chips that grow smaller", DEBRIS.replace("[0.01, 0.03]", "[0.03, 0.01]")),
 	] {
 		let assets = AssetTestStorageBackend::new();
 		assets.add_file("bad.particles", source.as_bytes());
@@ -224,6 +285,11 @@ impl FrameBuffers {
 
 	/// Runs the first simulation workgroup.
 	fn simulate(&mut self, simulate: &ExecutableProgram) {
+		self.simulate_with_depth(simulate, None);
+	}
+
+	/// Runs the first simulation workgroup, with `depth` as the view's depth for a system that collides.
+	fn simulate_with_depth(&mut self, simulate: &ExecutableProgram, depth: Option<&mut Texture>) {
 		let config = ExecutionConfig {
 			instruction_limit: INSTRUCTION_LIMIT,
 			call_depth_limit: 128,
@@ -238,9 +304,24 @@ impl FrameBuffers {
 		descriptors.bind_buffer(FRAME_SLOT, &mut self.frame);
 		descriptors.bind_buffer(PARTICLES_SLOT, &mut self.particles);
 		descriptors.bind_buffer(DRAWS_SLOT, &mut self.draws);
+		if let Some(depth) = depth {
+			descriptors.bind_texture(DEPTH_SLOT, depth);
+		}
 		simulate
 			.run_workgroup(&mut descriptors, &config, &lanes)
 			.expect("Failed to run the generated particle simulation in the BESL VM.");
+	}
+
+	/// Returns the packed slot, random byte, and aging rate of the particle at `index` in `side`'s half.
+	fn packed(&self, side: usize, index: usize) -> u32 {
+		match self
+			.particles
+			.read(Place::from(side * CAPACITY + index).member("packed"))
+			.expect("particle packing")
+		{
+			Value::U32(packed) => packed,
+			value => panic!("Unexpected packing value: {value:?}."),
+		}
 	}
 
 	fn vertex_count(&self, side: usize) -> u32 {
@@ -351,4 +432,91 @@ fn spent_particles_are_dropped_and_survivors_packed() {
 		assert_eq!(position, [x, 0.5, 0.0]);
 		assert!((life - expected_life).abs() < 1e-5, "particle at {x} has {life} life left");
 	}
+}
+
+/// Verifies every new particle keeps its emitter's slot and its aging rate beside a random byte, and that the random
+/// bytes differ between particles, so chips spawned together don't share one size and tumble.
+#[test]
+fn new_particles_pack_their_slot_and_a_random_byte() {
+	let simulate = simulation(SPARKS);
+	let mut buffers = FrameBuffers::new(&simulate, 0);
+	buffers.frame.write("reset", Value::U32(1)).expect("reset");
+	buffers.spawn(64);
+
+	buffers.simulate(&simulate);
+
+	let mut bytes = std::collections::HashSet::new();
+	for index in 0..64 {
+		let packed = buffers.packed(0, index);
+		assert_eq!(packed & 255, EMITTER_SLOT as u32, "particle {index} lost its emitter slot");
+		// A one-second life loses all 1024 steps per second.
+		assert_eq!(packed >> 16, 1024, "particle {index} lost its aging rate");
+		bytes.insert((packed >> 8) & 255);
+	}
+	assert!(bytes.len() > 32, "64 particles drew only {} random bytes", bytes.len());
+}
+
+/// Verifies a particle just behind the visible surface lands on it and bounces off with the authored restitution and
+/// friction, while particles in front of the surface or farther behind it than the thickness fly on.
+///
+/// The view looks down `-Z` from 10 meters up at a 4x4 image of the plane `z = 0`: each meter of `x` and `y` is one
+/// pixel, and reverse-Z depth is `0.5 + z / 10`.
+#[test]
+fn colliding_particles_bounce_off_the_depth_surface() {
+	let simulate = simulation(DEBRIS);
+	let mut buffers = FrameBuffers::new(&simulate, 1);
+	#[rustfmt::skip]
+	let (world_to_pixel, pixel_to_world) = (
+		[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 2.0, 2.0, 0.5, 1.0],
+		[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, -2.0, -2.0, -5.0, 1.0],
+	);
+	for (member, value) in [
+		("world_to_pixel", Value::Mat4F(world_to_pixel)),
+		("pixel_to_world", Value::Mat4F(pixel_to_world)),
+		("camera_position", Value::Vec4F([0.0, 0.0, 10.0, 1.0])),
+	] {
+		buffers.frame.write(member, value).expect("collision frame member");
+	}
+	// Particles at x = -1, 0, and 1: in front of the plane, just behind it, and farther behind it than the thickness.
+	for (index, z) in [0.3f32, -0.1, -1.0].into_iter().enumerate() {
+		for (member, value) in [
+			("position", Value::Vec3F([index as f32 - 1.0, 0.0, z])),
+			("velocity", Value::Vec3F([1.0, 0.0, -2.0])),
+			("life", Value::F32(1.0)),
+			("packed", Value::U32(EMITTER_SLOT as u32 | (1024 << 16))),
+		] {
+			buffers
+				.particles
+				.write(Place::from(index).member(member), value)
+				.expect("particle member");
+		}
+	}
+	buffers.draws.write(0, Value::U32(3 * 6)).expect("previous draw count");
+	let mut depth = Texture::from_texels(4, 4, &[[0.5, 0.0, 0.0, 0.0]; 16]);
+
+	buffers.simulate_with_depth(&simulate, Some(&mut depth));
+
+	let mut particles: Vec<_> = (0..3).map(|index| buffers.particle(1, index)).collect();
+	particles.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+	let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+	let [(front, front_velocity, _), (hit, hit_velocity, _), (deep, deep_velocity, _)] = particles[..] else {
+		panic!("three particles should survive");
+	};
+	assert!(
+		close(front, [-1.0, 0.0, 0.3]) && close(front_velocity, [1.0, 0.0, -2.0]),
+		"{front:?} {front_velocity:?}"
+	);
+	// Half of the 2 m/s into the plane comes back out, and a quarter of the speed along it is lost.
+	assert!(
+		close(hit, [0.0, 0.0, 0.0]),
+		"the hit particle should rest on the plane: {hit:?}"
+	);
+	assert!(
+		close(hit_velocity, [0.75, 0.0, 1.0]),
+		"the hit particle bounced at {hit_velocity:?}"
+	);
+	assert!(
+		close(deep, [1.0, 0.0, -1.0]) && close(deep_velocity, [1.0, 0.0, -2.0]),
+		"{deep:?} {deep_velocity:?}"
+	);
 }

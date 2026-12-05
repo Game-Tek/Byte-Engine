@@ -27,28 +27,18 @@
     "update": {
       "description": "Steps that change every live particle each frame, in order.",
       "type": "array",
-      "items": { "oneOf": [{ "$ref": "#/$defs/acceleration" }, { "$ref": "#/$defs/drag" }] }
+      "items": { "oneOf": [{ "$ref": "#/$defs/acceleration" }, { "$ref": "#/$defs/drag" }, { "$ref": "#/$defs/collide" }] }
     },
     "render": {
       "type": "object",
-      "required": ["shape", "color"],
+      "required": ["shape", "shading"],
       "additionalProperties": false,
       "properties": {
-        "shape": { "oneOf": [{ "$ref": "#/$defs/streak" }, { "$ref": "#/$defs/billboard" }] },
-        "color": {
-          "description": "The light a particle emits over its life. Stop ages increase strictly from 0 to 1.",
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "object",
-            "required": ["age", "radiance"],
-            "additionalProperties": false,
-            "properties": {
-              "age": { "description": "The fraction of its life the particle has lived.", "type": "number", "minimum": 0, "maximum": 1 },
-              "radiance": { "description": "Linear sRGB luminance in nits.", "type": "array", "items": { "type": "number", "minimum": 0 }, "minItems": 3, "maxItems": 3 }
-            }
-          }
-        }
+        "shape": {
+          "description": "The quad each particle draws as. Streaks and billboards need emissive shading; chips need lit shading.",
+          "oneOf": [{ "$ref": "#/$defs/streak" }, { "$ref": "#/$defs/billboard" }, { "$ref": "#/$defs/chip" }]
+        },
+        "shading": { "description": "Where a particle's color comes from.", "oneOf": [{ "$ref": "#/$defs/emissive" }, { "$ref": "#/$defs/lit" }] }
       }
     }
   },
@@ -96,6 +86,18 @@
       "additionalProperties": false,
       "properties": { "type": { "const": "drag" }, "coefficient": { "type": "number", "minimum": 0 } }
     },
+    "collide": {
+      "description": "Bounces particles off the surfaces the first view sees, through its depth.",
+      "type": "object",
+      "required": ["type", "restitution", "friction", "thickness"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "collide" },
+        "restitution": { "description": "The fraction of speed into a surface a particle keeps as it bounces off.", "$ref": "#/$defs/fraction" },
+        "friction": { "description": "The fraction of speed along a surface a particle loses at each contact.", "$ref": "#/$defs/fraction" },
+        "thickness": { "description": "How far behind a visible surface, in meters, a particle still counts as touching it.", "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
     "streak": {
       "description": "A camera-facing streak along the particle's velocity.",
       "type": "object",
@@ -113,6 +115,52 @@
       "required": ["type", "size"],
       "additionalProperties": false,
       "properties": { "type": { "const": "billboard" }, "size": { "description": "Meters across.", "type": "number", "exclusiveMinimum": 0 } }
-    }
+    },
+    "chip": {
+      "description": "A square that tumbles about a random axis, for solid fragments such as debris.",
+      "type": "object",
+      "required": ["type", "size", "spin", "shrink"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "chip" },
+        "size": { "description": "The smallest and largest edge, in meters.", "$ref": "#/$defs/range" },
+        "spin": { "description": "The slowest and fastest tumble, in radians per second.", "$ref": "#/$defs/range" },
+        "shrink": { "description": "The fraction of its life over which a chip shrinks to nothing before it dies.", "$ref": "#/$defs/fraction" }
+      }
+    },
+    "emissive": {
+      "description": "Adds light to the scene without hiding it.",
+      "type": "object",
+      "required": ["type", "color"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "emissive" },
+        "color": {
+          "description": "The light a particle emits over its life. Stop ages increase strictly from 0 to 1.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["age", "radiance"],
+            "additionalProperties": false,
+            "properties": {
+              "age": { "description": "The fraction of its life the particle has lived.", "type": "number", "minimum": 0, "maximum": 1 },
+              "radiance": { "description": "Linear sRGB luminance in nits.", "type": "array", "items": { "type": "number", "minimum": 0 }, "minItems": 3, "maxItems": 3 }
+            }
+          }
+        }
+      }
+    },
+    "lit": {
+      "description": "Opaque on both faces, lit by the scene's sun and environment.",
+      "type": "object",
+      "required": ["type", "albedo"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "lit" },
+        "albedo": { "description": "The fraction of red, green, and blue light reflected.", "type": "array", "items": { "$ref": "#/$defs/fraction" }, "minItems": 3, "maxItems": 3 }
+      }
+    },
+    "fraction": { "type": "number", "minimum": 0, "maximum": 1 }
   }
 }

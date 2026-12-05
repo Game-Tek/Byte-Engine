@@ -271,7 +271,7 @@ impl FogLayerShaderData {
 
 /// Returns the matrix that takes a pixel's integer coordinate to the normalized device coordinates of its center,
 /// whose y points up, for an image of `extent`. The z and w components pass through.
-fn pixel_to_ndc(extent: utils::Extent) -> math::Matrix {
+pub(crate) fn pixel_to_ndc(extent: utils::Extent) -> math::Matrix {
 	use maths_rs::Vec4f;
 
 	let (width, height) = (extent.width() as f32, extent.height() as f32);

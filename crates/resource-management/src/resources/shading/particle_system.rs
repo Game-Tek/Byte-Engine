@@ -16,6 +16,11 @@ pub struct ParticleSystem {
 	pub rate: f32,
 	/// Particles spawned once when an emitter that does not set its own burst is published.
 	pub burst: u32,
+	/// Whether the particles are opaque and lit by the scene, so the renderer draws them before additive systems and
+	/// binds the scene's environment for them.
+	pub lit: bool,
+	/// Whether the simulation bounces particles off the first view's depth, so the renderer binds that depth for it.
+	pub collides: bool,
 	/// The ID of the compute pipeline that spawns, moves, and packs this system's particles.
 	pub simulate_pipeline: String,
 	/// The ID of the raster pipeline that draws this system's particles.

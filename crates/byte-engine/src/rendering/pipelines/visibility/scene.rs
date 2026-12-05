@@ -23,12 +23,13 @@ use super::geometry::lod::MeshLods;
 use super::geometry::renderables::Renderables;
 use super::geometry::residency::ResidencySlot;
 use super::layout::shader_data::{
-	IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE, ShaderFrame, ShaderMesh,
-	ShaderViewData,
+	DecalData, DecalTable, IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE,
+	ShaderFrame, ShaderMesh, ShaderViewData,
 };
 use super::shadows::shadow_selection::{LightShadow, sun_cascade_view};
 use super::geometry::skinning::SkinningDispatch;
 use crate::core::handle::Handle;
+use crate::rendering::Decal;
 use crate::rendering::lighting::lights::Lights;
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::simulation::space::transform::Transform;
@@ -149,6 +150,8 @@ pub struct RenderInfo {
 	pub(crate) local_lighting_pipeline: Option<ghi::PipelineHandle>,
 	/// Whether this frame's light table contains any point or cone lights (non-directional).
 	pub(crate) has_local_lights: bool,
+	/// How many decals this frame's decal table holds. The decal-cluster pass runs only when it isn't zero.
+	pub(crate) decal_count: u32,
 }
 
 impl RenderInfo {
@@ -227,6 +230,11 @@ pub struct VisibilityScene {
 	pub(crate) lights: StableVec<(Handle, Lights, Transform)>,
 	/// Light slots grouped by light handle.
 	pub(crate) light_handles: HashMap<Handle, SmallVec<[StableVecHandle; 1]>>,
+	/// Every decal the world created and hasn't deleted, with its transform, oldest first: later decals apply over
+	/// earlier ones.
+	pub(crate) decals: Vec<SceneDecal>,
+	/// The decal table the decal-cluster pass and the deferred surface shaders read, one copy per frame in flight.
+	pub(crate) decal_table: ghi::BufferHandle<DecalTable>,
 	/// The layout of [`Self::descriptor_set`], reflected from [`super::layout::set_layouts::SCENE`].
 	pub(crate) layout: crate::rendering::SetLayout,
 	/// The scene descriptor set every visibility pass binds.
@@ -270,6 +278,9 @@ impl VisibilityScene {
 		update_instances(lights, &mut self.lights, |(_, _, light_transform)| {
 			*light_transform = transform.clone();
 		});
+		if let Some(decal) = self.decals.iter_mut().find(|decal| decal.handle == handle) {
+			decal.transform = transform.clone();
+		}
 	}
 
 	/// Registers a light and records its slot, or replaces the light of the same shape its handle already has, where
@@ -286,6 +297,40 @@ impl VisibilityScene {
 		}
 		let slot = self.lights.push((handle, light, Transform::default()));
 		self.light_handles.entry(handle).or_default().push(slot);
+	}
+
+	/// Registers a decal after every decal before it, or replaces the decal its handle already has, in its place: a
+	/// decal created again under its handle is an update of its settings.
+	pub(crate) fn add_decal(&mut self, handle: Handle, decal: Decal) {
+		if let Some(existing) = self.decals.iter_mut().find(|existing| existing.handle == handle) {
+			existing.decal = decal;
+			return;
+		}
+		self.decals.push(SceneDecal {
+			handle,
+			decal,
+			transform: Transform::default(),
+		});
+	}
+
+	/// Removes the decal registered for `handle`, if any, keeping the others in creation order.
+	pub(crate) fn remove_decal(&mut self, handle: Handle) {
+		self.decals.retain(|decal| decal.handle != handle);
+	}
+
+	/// Uploads the decals whose images `textures` resolves into this frame's decal table, oldest first, and returns how
+	/// many it holds. `textures` returns a decal's albedo and normal slots, or `None` while an image isn't resident.
+	pub(crate) fn write_decals(
+		&self,
+		frame: &mut ghi::implementation::Frame,
+		textures: impl Fn(&Decal) -> Option<(u32, u32)>,
+	) -> u32 {
+		let table = frame.map(self.decal_table);
+		table.write(self.decals.iter().filter_map(|scene_decal| {
+			let (albedo_texture, normal_texture) = textures(&scene_decal.decal)?;
+			Some(decal_data(&scene_decal.decal, &scene_decal.transform, albedo_texture, normal_texture))
+		}));
+		table.count
 	}
 
 	/// Retains one global transform per skeleton node for the renderable identified by `handle`.
@@ -462,6 +507,24 @@ fn shader_vec3(value: maths_rs::Vec3f) -> ghi::pod::Vec3f {
 fn light_reach(color: maths_rs::Vec3f) -> f32 {
 	let reach = (color.x.max(color.y).max(color.z) / LIGHT_REACH_THRESHOLD_LUX).sqrt();
 	if reach.is_finite() { reach } else { 0.0 }
+}
+
+/// The `SceneDecal` struct is one decal the visibility scene keeps between frames.
+pub(crate) struct SceneDecal {
+	pub(crate) handle: Handle,
+	pub(crate) decal: Decal,
+	pub(crate) transform: Transform,
+}
+
+/// Builds one GPU decal record from a decal, its transform, and the texture slots of its images.
+pub(crate) fn decal_data(decal: &Decal, transform: &Transform, albedo_texture: u32, normal_texture: u32) -> DecalData {
+	DecalData {
+		decal_to_world: transform.get_matrix().into(),
+		albedo_texture,
+		normal_texture,
+		roughness: decal.roughness,
+		_padding: 0,
+	}
 }
 
 /// Applies one update to every live scene slot registered for one handle.

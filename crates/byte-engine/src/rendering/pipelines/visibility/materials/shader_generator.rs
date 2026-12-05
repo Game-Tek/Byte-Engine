@@ -82,12 +82,13 @@ const MATERIAL_EVALUATION_LAYERS: [(&str, &str); 4] = [
 
 /// The modules a material-evaluation shader brings in: the scene records, and the modules that declare
 /// [`MATERIAL_EVALUATION_LAYERS`].
-const MATERIAL_EVALUATION_MODULES: [&str; 5] = [
+const MATERIAL_EVALUATION_MODULES: [&str; 6] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
 	"::byte_engine::rendering::visibility::layouts::visibility_buffer",
 	"::byte_engine::rendering::visibility::layouts::material_evaluation",
 	"::byte_engine::rendering::visibility::layouts::directional_shadows",
+	"::byte_engine::rendering::visibility::layouts::decals",
 ];
 
 /// The layers every material closest-hit shader's `main` takes: the scene and ray-traced scene sets, which the surfel
@@ -140,12 +141,13 @@ const LIGHTING_LAYERS: [(&str, &str); 5] = [
 
 /// The modules the deferred lighting shader brings in: material evaluation's, and the module that declares the
 /// G-buffer layer.
-const LIGHTING_MODULES: [&str; 6] = [
+const LIGHTING_MODULES: [&str; 7] = [
 	MATERIAL_EVALUATION_MODULES[0],
 	MATERIAL_EVALUATION_MODULES[1],
 	MATERIAL_EVALUATION_MODULES[2],
 	MATERIAL_EVALUATION_MODULES[3],
 	MATERIAL_EVALUATION_MODULES[4],
+	MATERIAL_EVALUATION_MODULES[5],
 	"::byte_engine::rendering::visibility::layouts::gbuffer",
 ];
 
@@ -161,12 +163,13 @@ const TRANSPARENT_LAYERS: [(&str, &str); 5] = [
 
 /// The modules the deferred transparent uber shader brings in: material evaluation's, and the module that declares
 /// `TransparentReflections`.
-const TRANSPARENT_MODULES: [&str; 6] = [
+const TRANSPARENT_MODULES: [&str; 7] = [
 	MATERIAL_EVALUATION_MODULES[0],
 	MATERIAL_EVALUATION_MODULES[1],
 	MATERIAL_EVALUATION_MODULES[2],
 	MATERIAL_EVALUATION_MODULES[3],
 	MATERIAL_EVALUATION_MODULES[4],
+	MATERIAL_EVALUATION_MODULES[5],
 	"::byte_engine::rendering::visibility::layouts::transparent_reflections",
 ];
 
@@ -362,6 +365,10 @@ impl VisibilityShaderGenerator {
 			},
 		});
 		statements.push(Node::r#match(Node::member_expression("material_arm"), material_arms));
+		// Decals change the material's outputs before the surface resolve reads the albedo and the G-buffer packs them.
+		if surface_shader {
+			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DECALS_SOURCE));
+		}
 		statements.extend(material_surface_resolve_statements(self.features));
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_SOURCE));
@@ -1112,6 +1119,9 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool) -> [Node<'a>; 2
 		GBUFFER_PACK_SHARED_EXPONENT_SOURCE,
 		GBUFFER_UNPACK_SHARED_EXPONENT_SOURCE,
 		GBUFFER_POSITION_DERIVATIVE_SOURCE,
+		LIGHT_CLUSTER_OF_PIXEL_SOURCE,
+		DECAL_BOX_POSITION_SOURCE,
+		DECAL_ANGLE_FADE_SOURCE,
 	];
 
 	let mut children = structs;

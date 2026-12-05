@@ -27,7 +27,8 @@ use utils::{AvailabilityGraph, Extent, StableVec};
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
 use super::geometry::displacement::{DisplacementDispatch, DisplacementPass, DisplacementPrevious};
 use super::materials::features::{
-	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode, RENDER_PARAMETERS,
+	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode,
+	RENDER_PARAMETERS,
 	UberVariant, VisibilityFeatures,
 };
 use super::geometry::{GeometryCapacity, GeometryHandles, allocate_vertices};
@@ -37,7 +38,7 @@ use super::geometry::instance_rebuild::{
 };
 use super::layout::{
 	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
-	MAX_BINDLESS_TEXTURES, MAX_LIGHTMAPS, MAX_SINK_CAMERAS, SHADOW_VIEW_COUNT, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS,
+	MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, NO_DECAL_TEXTURE, MAX_SINK_CAMERAS, SHADOW_VIEW_COUNT, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS,
 	NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
@@ -91,6 +92,7 @@ use crate::core::{
 	handle::Handle,
 };
 use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
+use crate::rendering::Decal;
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
@@ -763,6 +765,7 @@ pub struct VisibilityPipelineManager {
 	cone_light_listener: DefaultListener<CreateMessage<ConeLight>>,
 	directional_light_listener: DefaultListener<CreateMessage<DirectionalLight>>,
 	point_light_listener: DefaultListener<CreateMessage<PointLight>>,
+	decal_listener: DefaultListener<CreateMessage<Decal>>,
 	mesh_listener: DefaultListener<CreateMessage<RenderableMesh>>,
 	terrain_listener: DefaultListener<CreateMessage<RenderableTerrain>>,
 	/// Every renderable terrain, the nodes each one draws, and when each node mesh was last needed.
@@ -844,6 +847,9 @@ pub struct VisibilityPipelineManager {
 	displacement_arms: PublishedArms,
 	/// Calibrated IES profile textures that completed their GPU upload, keyed by resource ID.
 	loaded_ies_profiles: HashMap<String, IesProfileTexture>,
+	/// The `textures` slot of every material texture that completed its GPU upload, keyed by resource ID, which decals
+	/// name their images by.
+	resident_textures: HashMap<String, u32>,
 	availability: AvailabilityGraph<Availability>,
 	environment: EnvironmentState,
 	/// The startup limits and shadow coverage.
@@ -916,8 +922,12 @@ pub struct VisibilityPipelineManager {
 	/// The source that lit the previous frame's indirect diffuse light in every recorded sink, which decides whose
 	/// history their images hold.
 	recorded_indirect_diffuse: Option<IndirectDiffuseSource>,
-	/// Whether the light-count and shadow-budget warnings were reported while their limit stays exceeded.
+	/// Whether the light-count, shadow-budget, and left-out-feature warnings were reported while their condition holds.
 	reported_limits: [bool; 3],
+	/// Whether the warning that the scene holds more than [`MAX_DECALS`] decals was reported while it does.
+	reported_decal_overflow: bool,
+	/// Whether the warning that decals exist outside `deferred` material evaluation was reported while they do.
+	reported_decal_mode: bool,
 	pub(crate) scene: VisibilityScene,
 	/// Each sink's visibility render pass, by sink id.
 	sink_states: Vec<SinkState>,
@@ -1026,6 +1036,7 @@ impl VisibilityPipelineManager {
 		let instances = settings.instance_capacity.instances as usize;
 		let meshes_buffer = context.build_buffer(host_buffer("Visibility Meshes Data", ghi::Uses::empty()).length(instances));
 		let lighting_data = context.build_buffer(host_buffer("Lighting Data", copied));
+		let decal_table = context.build_buffer(host_buffer("Decal Table", ghi::Uses::empty()));
 		let scene_layout = set_layouts::layout(set_layouts::SCENE);
 		let descriptor_set = scene_layout.create_set(context, "Scene Descriptor Set");
 		let mesh_work = MeshWork::new(
@@ -1116,6 +1127,7 @@ impl VisibilityPipelineManager {
 			cone_light_listener: world.factory::<ConeLight>().listener(),
 			directional_light_listener: world.factory::<DirectionalLight>().listener(),
 			point_light_listener: world.factory::<PointLight>().listener(),
+			decal_listener: world.factory::<Decal>().listener(),
 			mesh_listener: world.factory::<RenderableMesh>().listener(),
 			terrain_listener: world.factory::<RenderableTerrain>().listener(),
 			terrains: TerrainStreams::default(),
@@ -1161,6 +1173,7 @@ impl VisibilityPipelineManager {
 			coverage_arms: PublishedArms::LOADING,
 			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),
+			resident_textures: HashMap::default(),
 			availability: AvailabilityGraph::with_capacity(
 				instances + MAX_MATERIALS + MAX_BINDLESS_TEXTURES,
 				instances + MAX_MATERIALS * MAX_MATERIAL_TEXTURES,
@@ -1206,12 +1219,16 @@ impl VisibilityPipelineManager {
 			surfel_exposure: 1.0,
 			recorded_indirect_diffuse: None,
 			reported_limits: [false; 3],
+			reported_decal_overflow: false,
+			reported_decal_mode: false,
 			scene: VisibilityScene {
 				render_entities: StableVec::new(),
 				skinning_poses: HashMap::default(),
 				renderables: Default::default(),
 				lights: StableVec::new(),
 				light_handles: HashMap::default(),
+				decals: Vec::with_capacity(MAX_DECALS),
+				decal_table,
 				layout: scene_layout,
 				descriptor_set,
 				views_buffer,
@@ -1261,6 +1278,7 @@ impl VisibilityPipelineManager {
 			let handle = message.into_handle();
 			self.terrains.remove(handle, &mut changes);
 			self.scene.remove_light(handle);
+			self.scene.remove_decal(handle);
 			// A deleted renderable also drops the material parameters set on it.
 			self.remove_mesh_instance(handle);
 			self.material_parameters.forget_entity(handle);
@@ -1290,6 +1308,51 @@ impl VisibilityPipelineManager {
 		if let Some(transform) = transforms.get(handle) {
 			self.scene.update_transform(handle, transform, |_| {});
 		}
+	}
+
+	/// Adds one decal where its handle is shown and requests its images, which it waits for before it draws.
+	fn create_decal(&mut self, handle: Handle, decal: Decal, transforms: &ShownTransforms) {
+		self.loader.request_texture(decal.albedo.clone());
+		if let Some(normal) = &decal.normal {
+			self.loader.request_texture(normal.clone());
+		}
+		self.scene.add_decal(handle, decal);
+		if let Some(transform) = transforms.get(handle) {
+			self.scene.update_transform(handle, transform, |_| {});
+		}
+	}
+
+	/// Writes this frame's decal table from the decals whose images are resident, and returns how many it holds.
+	///
+	/// It warns once while more decals exist than the table holds, and once while decals exist in a mode that doesn't
+	/// draw them.
+	fn write_decals(&mut self, frame: &mut ghi::implementation::Frame) -> u32 {
+		let decals = self.scene.decals.len();
+		crate::rendering::warn_once(&mut self.reported_decal_overflow, decals > MAX_DECALS, || {
+			format!(
+				"Drew only the first {MAX_DECALS} of the scene's {decals} decals. The most likely cause is that the application creates decals without deleting old ones. Delete the oldest decal's handle when you create a new one, for example by keeping the last 64 handles in a ring. See {}.",
+				crate::online_docs_url("use/decals#place-a-decal")
+			)
+		});
+		let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
+		crate::rendering::warn_once(&mut self.reported_decal_mode, decals > 0 && !deferred, || {
+			format!(
+				"Decals were not drawn. The most likely cause is that `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` isn't `deferred`, the only material evaluation that draws decals. Set it to `deferred` in `config.json`, then bake again. See {}.",
+				crate::online_docs_url("use/decals#turn-on-deferred-material-evaluation")
+			)
+		});
+		if !deferred {
+			return 0;
+		}
+		let resident = &self.resident_textures;
+		self.scene.write_decals(frame, |decal| {
+			let albedo = *resident.get(&decal.albedo)?;
+			let normal = match &decal.normal {
+				Some(normal) => *resident.get(normal)?,
+				None => NO_DECAL_TEXTURE,
+			};
+			Some((albedo, normal))
+		})
 	}
 
 	/// Selects an environment and requests its baked lighting resources.

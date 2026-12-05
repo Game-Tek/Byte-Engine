@@ -34,8 +34,10 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
 /// The raster and compute pipelines and the vertex shader of `deferred` material evaluation's render pass, named as
-/// their assets' stems. Only [`MaterialEvaluationMode::Deferred`] draws them.
-pub(crate) const DEFERRED_PIPELINES: [&str; 7] = [
+/// their assets' stems, with the decal-cluster pass whose masks only the deferred surface shaders read. Only
+/// [`MaterialEvaluationMode::Deferred`] draws them.
+pub(crate) const DEFERRED_PIPELINES: [&str; 8] = [
+	"decal-clusters",
 	"deferred-surface",
 	"deferred-lighting",
 	"deferred-lighting-local",

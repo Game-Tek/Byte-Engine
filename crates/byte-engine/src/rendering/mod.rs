@@ -20,6 +20,7 @@ pub mod lighting;
 
 /// Retained wireframe geometry for renderer and gameplay diagnostics.
 pub mod debug;
+pub mod decal;
 pub mod device;
 
 pub mod particles;
@@ -44,6 +45,7 @@ pub mod targets;
 
 
 pub use targets::camera::{Camera, CameraUpdate};
+pub use decal::Decal;
 pub use debug::{DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape};
 pub use debug::debug_views::{DebugViewCatalog, DebugViews, ShownDebugViews};
 pub use device::GraphicsDevice;

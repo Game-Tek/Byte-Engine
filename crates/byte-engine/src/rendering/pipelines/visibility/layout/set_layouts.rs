@@ -114,6 +114,8 @@ layouts! {
 	/// The set the directional shadow cascade fit rewrites the scene's cascade views through.
 	CASCADE_FIT, "layouts::cascade_fit::CascadeFit";
 	LIGHT_CLUSTERS, "layouts::light_clusters::LightClusters";
+	/// The per-sink set the decal-cluster pass buckets the decal table into the light clusters' grid through.
+	DECAL_CLUSTERS, "layouts::decal_clusters::DecalClusters";
 	/// The per-sink set the fog light tile pass and march read the light table, the shadow maps, and the fog through.
 	FOG_LIGHT, "layouts::fog_light::FogLight";
 	SKINNING, "layouts::skinning::Skinning";
@@ -172,7 +174,7 @@ mod tests {
 	use super::super::super::layout::{ShaderMeshLevel, ShaderMeshletData};
 	use super::super::super::render_pass::{CortaoShaderParameters, FogLightShaderParameters, ScreenViewData};
 	use super::super::shader_data::{
-		LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame, ShaderMesh, ShaderViewData,
+		DecalTable, LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame, ShaderMesh, ShaderViewData,
 	};
 	use super::*;
 
@@ -188,6 +190,8 @@ mod tests {
 			(SCENE, "mesh_levels", size_of::<ShaderMeshLevel>()),
 			(MATERIAL_EVALUATION, "lighting_data", size_of::<LightingData>()),
 			(LIGHT_CLUSTERS, "lighting_data", size_of::<LightingData>()),
+			(DECAL_CLUSTERS, "decal_table", size_of::<DecalTable>()),
+			(MATERIAL_EVALUATION, "decal_table", size_of::<DecalTable>()),
 			(FOG_LIGHT, "lighting_data", size_of::<LightingData>()),
 			(FOG_LIGHT, "parameters", size_of::<FogLightShaderParameters>()),
 			(CORTAO_PREPASS, "parameters", size_of::<CortaoShaderParameters>()),

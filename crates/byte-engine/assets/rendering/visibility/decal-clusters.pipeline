@@ -1,0 +1,1 @@
+{"name":"Decal Clusters","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/decal-clusters.besl"}}

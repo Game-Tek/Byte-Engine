@@ -4,6 +4,7 @@
 // `rendering/pipelines/visibility/render_pass.rs` creates it and binds its resources by these names.
 
 use ::byte_engine::rendering::visibility::layouts::screen_view::*;
+use ::byte_engine::rendering::visibility::layouts::decals::*;
 
 Light: struct {
 	position: vec3f,
@@ -127,13 +128,17 @@ MaterialEvaluation: layer {
 	// The previous frame's light blurred into the reflection light pyramid: mip 0 is half the lit image's size, and
 	// each mip after it half the one before. Reflections wider than a pixel read it. See `reflections.rs`.
 	previous_lit_pyramid: descriptor<{ type: Texture2D, binding: 23, access: read, sampler: reflection_light }>;
+	// The frame's decals and the decal-cluster pass's masks, which the deferred surface shaders blend into the surface
+	// before they write the G-buffer. See `decals.besl`.
+	decal_table: descriptor<{ type: DecalTable, binding: 24, access: read, memory: device }>;
+	decal_cluster_masks: descriptor<{ type: DecalClusterMasks, binding: 25, access: read, memory: device }>;
 	// One image per power-of-two size class of cone maps and point cube faces, from 128 texels per side up to 2048. A
 	// light reads the image of its `shadow_size_class`. Arrayed bindings take `count` flat slots, so they sit past every
 	// other binding of the layers a shader takes with this one.
-	cone_shadow_maps: descriptor<{ type: Texture2DArray, binding: 24, access: read, count: 5 }>;
-	point_shadow_maps: descriptor<{ type: TextureCubeArray, binding: 25, access: read, count: 5 }>;
+	cone_shadow_maps: descriptor<{ type: Texture2DArray, binding: 26, access: read, count: 5 }>;
+	point_shadow_maps: descriptor<{ type: TextureCubeArray, binding: 27, access: read, count: 5 }>;
 	// The renderer's debug target pool, which the shown debug views of material evaluation write; see `debug_views.rs`.
 	// An arrayed binding takes `count` flat slots, so it sits past every other binding of the layers a
 	// shader takes with this one.
-	debug_view_targets: descriptor<{ type: StorageImage, binding: 26, access: write, count: 15 }>;
+	debug_view_targets: descriptor<{ type: StorageImage, binding: 28, access: write, count: 15 }>;
 }

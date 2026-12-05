@@ -1,0 +1,67 @@
+---
+title: Place decals
+description: Mark surfaces with images such as bullet holes, scorch marks, or graffiti that follow the shape of the scene.
+icon: Stamp
+---
+
+Use a `Decal` to put an image on whatever surfaces lie inside a box, such as a bullet hole where a shot landed. A decal
+changes the surface's color, roughness, and normal before it's lit, so it takes the scene's light and shadows like the
+surface under it.
+
+## Turn on deferred material evaluation
+
+Decals draw only in the `deferred` material evaluation mode. Set it in your project's `config.json`, so both the
+asset baker and your application read it:
+
+```json
+{
+	"render": {
+		"material-evaluation": "deferred"
+	}
+}
+```
+
+Changing the mode makes every material stale, so bake again before you run the application. In the other modes the
+scene draws without decals, and the renderer logs a warning while a decal exists.
+
+## Place a decal
+
+Create a `Decal` that names an image, together with a `Transform`. The transform's scale is the size of the box, and
+the decal projects along the box's local −Z axis, so point the transform's +Z axis out of the surface:
+
+```rust
+use byte_engine::math::orientation_from_direction;
+use byte_engine::rendering::Decal;
+
+let transform = Transform::new(
+	hit.point(),
+	Scale::new(0.12, 0.12, 0.1),
+	orientation_from_direction(hit.normal()),
+);
+world.create(Decal::new("decals/hole.png").roughness(0.9)).with(transform);
+```
+
+The image's alpha says how much of the decal covers each point. Give the image a transparent border: decal images
+repeat outside their bounds. Add a tangent-space normal map with `Decal::normal`. Surfaces that the decal meets at a
+grazing angle, or that face away from it, stay unchanged.
+
+To remove a decal, send a `DeleteMessage` for its handle. A scene shows at most 256 decals, so delete old ones as you
+add new ones, for example by keeping the handles of the last 64 in a ring:
+
+```rust
+holes.push_back(handle);
+if holes.len() > 64 {
+	if let Some(oldest) = holes.pop_front() {
+		world.channel::<DeleteMessage>().send(DeleteMessage::new(oldest));
+	}
+}
+```
+
+How coverage, blending, and order work is defined in the
+[decals reference](/docs/reference/rendering#decals).
+
+## Rust API
+
+- [`Decal`](/docs/api/latest/byte_engine/rendering/struct.Decal)
+- [`DeleteMessage`](/docs/api/latest/byte_engine/core/messaging/message/struct.DeleteMessage)
+- [`rendering` module](/docs/api/latest/byte_engine/rendering)

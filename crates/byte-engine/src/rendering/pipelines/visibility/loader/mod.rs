@@ -691,6 +691,12 @@ impl VisibilityLoaderClient {
 		Some(lods)
 	}
 
+	/// Requests a texture by resource ID outside any material, such as a decal's image. It reaches the renderer as a
+	/// [`VisibilityLoaderEvent::TextureReady`] in [`TextureArray::Material`], unless a material already loaded it.
+	pub(crate) fn request_texture(&mut self, id: String) {
+		self.client.request(VisibilityLoadRequest::Texture(id));
+	}
+
 	/// Requests a light's IES intensity profile. It reaches the renderer as a [`VisibilityLoaderEvent::TextureReady`] in
 	/// [`TextureArray::IesProfile`].
 	pub(crate) fn request_ies_profile(&mut self, id: String) {

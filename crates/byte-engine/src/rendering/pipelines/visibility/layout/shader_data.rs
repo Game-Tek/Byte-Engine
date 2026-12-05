@@ -5,7 +5,7 @@
 
 use ghi::pod::{Mat4f, Mat4x3f, Vec3f};
 
-use super::super::layout::{LIGHT_CLUSTER_SLICES, MAX_LIGHTS, MAX_MATERIAL_TEXTURES, RuntimeUnitVector};
+use super::super::layout::{LIGHT_CLUSTER_SLICES, MAX_DECALS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES, RuntimeUnitVector};
 use crate::rendering::View;
 
 /// The `ShaderMesh` struct is one entry of the per-frame instance table read by culling, rasterization, and material
@@ -363,6 +363,47 @@ pub struct LightingData {
 	/// The linear factor that brings the environment map to the illuminance its [`crate::rendering::Environment`] requests.
 	pub environment_intensity: f32,
 	pub lights: [LightData; MAX_LIGHTS],
+}
+
+/// The `DecalData` struct is one decal record the decal-cluster pass and the deferred surface shaders read.
+///
+/// `decal_to_world` maps the decal's box, the cube from -0.5 to 0.5, into world space. A transform rotates and scales
+/// but never shears, so its columns are the box's axes, each as long as the box is along it: a shader finds a point's
+/// box coordinate along an axis as its dot product with the axis over the axis's squared length, without an inverse.
+/// The textures are slots in the scene set's `textures`; `normal_texture` is
+/// [`NO_DECAL_TEXTURE`](super::super::layout::NO_DECAL_TEXTURE) for a decal without a normal image.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DecalData {
+	pub(crate) decal_to_world: Mat4x3f,
+	pub(crate) albedo_texture: u32,
+	pub(crate) normal_texture: u32,
+	pub(crate) roughness: f32,
+	pub(crate) _padding: u32,
+}
+
+/// The `DecalTable` struct is the frame's decal table, in the order decals apply, uploaded once per frame.
+///
+/// Only the first `count` decals are current; shaders never read past them. Fill it with [`Self::write`].
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DecalTable {
+	pub(crate) count: u32,
+	pub(crate) _padding: [u32; 3],
+	pub(crate) decals: [DecalData; MAX_DECALS],
+}
+
+impl DecalTable {
+	/// Writes the first [`MAX_DECALS`] of `decals` into the table in order and sets the count. Entries past it keep
+	/// what they held, since no shader reads them.
+	pub(crate) fn write(&mut self, decals: impl Iterator<Item = DecalData>) {
+		let mut count = 0;
+		for (slot, decal) in self.decals.iter_mut().zip(decals) {
+			*slot = decal;
+			count += 1;
+		}
+		self.count = count;
+	}
 }
 
 /// The `LightClusterParameters` struct describes how one sink's view frustum splits into light clusters.

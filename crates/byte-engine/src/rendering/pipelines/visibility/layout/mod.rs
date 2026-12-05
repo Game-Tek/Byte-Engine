@@ -46,6 +46,10 @@ pub(crate) const MAX_LIGHTMAP_PAGES: usize = MAX_LIGHTMAPS / 2;
 pub(crate) const MAX_MATERIAL_PARAMETERS: usize = 16384;
 /// The size of the scene light table. Light bucketing keeps per-pixel cost proportional to the lights near each pixel.
 pub(crate) const MAX_LIGHTS: usize = 1024;
+/// The size of the scene decal table. Decal bucketing keeps per-pixel cost proportional to the decals near each pixel.
+pub(crate) const MAX_DECALS: usize = 256;
+/// The bindless texture slot a decal without a normal image names.
+pub(crate) const NO_DECAL_TEXTURE: u32 = u32::MAX;
 pub(crate) const MAX_PIXEL_MAPPING_ENTRIES: usize = 3840 * 2160;
 
 /// The specialization constant that compiles a material evaluation pipeline for the transparent phase.
@@ -147,6 +151,9 @@ pub(crate) const LIGHT_CLUSTER_COUNT: usize = (LIGHT_CLUSTER_COLUMNS * LIGHT_CLU
 /// Each cluster stores one bit per light-table entry.
 pub(crate) const LIGHT_CLUSTER_MASK_WORDS: usize = MAX_LIGHTS / u32::BITS as usize;
 pub(crate) const LIGHT_CLUSTER_MASK_WORD_COUNT: usize = LIGHT_CLUSTER_COUNT * LIGHT_CLUSTER_MASK_WORDS;
+/// Decal clusters are the light clusters, and each stores one bit per decal-table entry.
+pub(crate) const DECAL_CLUSTER_MASK_WORDS: usize = MAX_DECALS / u32::BITS as usize;
+pub(crate) const DECAL_CLUSTER_MASK_WORD_COUNT: usize = LIGHT_CLUSTER_COUNT * DECAL_CLUSTER_MASK_WORDS;
 
 /* Runtime vertex formats */
 

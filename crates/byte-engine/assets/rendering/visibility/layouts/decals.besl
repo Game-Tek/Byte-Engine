@@ -1,0 +1,35 @@
+// The scene's decal table, as the visibility pipeline uploads it (`DecalTable` in `shader_data.rs`), and the decal
+// masks the decal-cluster pass writes for each light cluster. This layer declares types only; a layer module that uses
+// it, such as `decal_clusters.besl` or `material_evaluation.besl`, declares the buffers that hold them. The rendering
+// reference's decals specify what a decal does.
+
+// The texture slot of a decal without a normal image.
+NO_DECAL_TEXTURE: const u32 = 4294967295;
+// Each light cluster stores one bit per decal-table entry in this many words.
+DECAL_CLUSTER_MASK_WORDS: const u32 = 8;
+
+// One decal of the table.
+Decal: struct {
+	// Maps the decal's box, the cube from -0.5 to 0.5, into world space. A transform never shears, so the first three
+	// columns are the box's axes, each as long as the box is along it, and the fourth is its center.
+	decal_to_world: mat4x3f,
+	// Slots in the scene set's `textures`.
+	albedo_texture: u32,
+	normal_texture: u32,
+	roughness: f32,
+	_padding: u32,
+}
+
+DecalTable: struct {
+	// The decals the table holds, in the order they apply; entries past it are stale.
+	decal_count: u32,
+	_padding_0: u32,
+	_padding_1: u32,
+	_padding_2: u32,
+	decals: Decal[256],
+}
+
+// One bit per decal-table entry for every light cluster, `DECAL_CLUSTER_MASK_WORDS` words a cluster.
+DecalClusterMasks: struct {
+	words: u32[24576],
+}

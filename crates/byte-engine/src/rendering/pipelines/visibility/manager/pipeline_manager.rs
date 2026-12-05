@@ -21,6 +21,9 @@ impl PipelineManager for VisibilityPipelineManager {
 		while let Some(message) = self.point_light_listener.read() {
 			self.create_light(message.handle(), message.into_data().into(), transforms);
 		}
+		while let Some(message) = self.decal_listener.read() {
+			self.create_decal(message.handle(), message.into_data(), transforms);
+		}
 		while let Some(message) = self.mesh_listener.read() {
 			self.request_mesh(message.handle(), message.into_data(), transforms);
 		}
@@ -134,6 +137,9 @@ impl PipelineManager for VisibilityPipelineManager {
 		}
 		let dispatches = self.mesh_work.dispatches();
 
+		// Decals blend into the surfaces the deferred surface shaders write, so every sink reads one table.
+		let decal_count = debug_span!("Visibility::write_decals").in_scope(|| self.write_decals(frame));
+		self.scene.render_info.decal_count = decal_count;
 		crate::rendering::warn_once(&mut self.reported_limits[0], self.scene.lights.len() > MAX_LIGHTS, || {
 			format!(
 				"Too many lights for the visibility pipeline. The most likely cause is that the scene contains more than {MAX_LIGHTS} lights."
@@ -556,6 +562,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			self.scene.descriptor_set,
 			self.scene.views_buffer.into(),
 			self.scene.lighting_data,
+			self.scene.decal_table,
 			SinkTargets {
 				lit,
 				depth,

@@ -1,5 +1,6 @@
-//! The direct lighting passes: shadows, sun visibility, virtual shadow maps, light clusters, and fog lighting.
+//! The direct lighting passes: shadows, sun visibility, virtual shadow maps, light and decal clusters, and fog lighting.
 
+pub(super) mod decal_clusters;
 pub(super) mod fog_light;
 pub(super) mod light_clusters;
 pub(super) mod shadows;

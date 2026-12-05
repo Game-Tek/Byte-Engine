@@ -55,6 +55,8 @@ pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
 	"visibility/layouts/cortao.besl",
 	"visibility/layouts/cortao_common.besl",
 	"visibility/layouts/cortao_prepass.besl",
+	"visibility/layouts/decal_clusters.besl",
+	"visibility/layouts/decals.besl",
 	"visibility/layouts/depth_pyramid.besl",
 	"visibility/layouts/directional_shadows.besl",
 	"visibility/layouts/displacement.besl",

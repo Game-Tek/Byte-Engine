@@ -290,6 +290,11 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			Settings::compute(Extent::line(super::layout::LIGHT_CLUSTER_MASK_WORDS as u32)),
 		),
 		(
+			"decal_clusters",
+			asset_source!("decal-clusters.besl"),
+			Settings::compute(Extent::line(super::layout::DECAL_CLUSTER_MASK_WORDS as u32)),
+		),
+		(
 			"fog_light_tiles",
 			asset_source!("fog-light-tiles.besl"),
 			Settings::compute(Extent::line(32)),
@@ -532,6 +537,7 @@ const FOG_LIGHT_TILE_COLUMNS: u32 = 32;
 
 mod ambient_occlusion;
 mod cascades;
+mod decal_clusters;
 mod depth_pyramid_level;
 mod fog_light;
 mod material_mapping;

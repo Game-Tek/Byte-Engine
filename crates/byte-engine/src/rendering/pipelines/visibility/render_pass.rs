@@ -195,6 +195,7 @@ use indirect::subsurface::SubsurfacePass;
 use indirect::surfel_gi::SurfelResolvePass;
 use lighting::fog_light::FogLightPass;
 pub(crate) use lighting::fog_light::create_fog_light_target;
+use lighting::decal_clusters::DecalClusterPass;
 use lighting::light_clusters::LightClusterPass;
 use lighting::shadows::CascadeFitPass;
 use lighting::sun_visibility::SunVisibilityPass;
@@ -262,7 +263,7 @@ use super::geometry::displacement::DisplacementPass;
 use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
 use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
-use super::layout::shader_data::LightingData;
+use super::layout::shader_data::{DecalTable, LightingData};
 use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
 use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
 use super::scene::RenderInfo;
@@ -325,6 +326,8 @@ stage_counters! {
 	/// The virtual shadow map's page passes and page draw.
 	virtual_shadow_maps: "virtual-shadow-maps",
 	light_clusters: "light-clusters",
+	/// The decals bucketed into the light clusters, in frames with decals under `deferred` material evaluation.
+	decal_clusters: "decal-clusters",
 	visibility_early: "visibility-early",
 	/// The farthest-depth pyramid that occlusion culling tests meshlets against.
 	max_depth_pyramid: "max-depth-pyramid",
@@ -633,6 +636,8 @@ pub(crate) struct VisibilityRenderPass {
 	pipeline_manager: PipelineManagerClient,
 	cascade_fit: CascadeFitPass,
 	light_clusters: LightClusterPass,
+	/// Present only under `deferred` material evaluation, whose surface shaders blend decals.
+	decal_clusters: Option<DecalClusterPass>,
 	visibility: VisibilityPass,
 	occlusion: OcclusionCulling,
 	/// Absent in the uber material evaluation mode, whose uber shaders find each pixel's material themselves.
@@ -681,6 +686,7 @@ impl VisibilityRenderPass {
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		views_buffer: ghi::BaseBufferHandle,
 		lighting_data: ghi::BufferHandle<LightingData>,
+		decal_table: ghi::BufferHandle<DecalTable>,
 		targets: SinkTargets,
 		shadow_maps: &ShadowMaps,
 		virtual_shadow_maps: &VirtualShadowMaps,
@@ -750,6 +756,9 @@ impl VisibilityRenderPass {
 		let probe_resolve =
 			probe_gi.then(|| ProbeResolvePass::new(context, &min_depth_pyramid, targets.indirect_diffuse, &debug_views));
 		let light_clusters = LightClusterPass::new(context, &pipeline_manager, lighting_data, evaluation);
+		let decal_clusters = (features.material_evaluation == MaterialEvaluationMode::Deferred).then(|| {
+			DecalClusterPass::new(context, &pipeline_manager, decal_table, light_clusters.parameters(), evaluation)
+		});
 		let reflections = ScreenSpaceReflections::new(
 			context,
 			&pipeline_manager,
@@ -830,6 +839,7 @@ impl VisibilityRenderPass {
 		Self {
 			cascade_fit,
 			light_clusters,
+			decal_clusters,
 			visibility: VisibilityPass {
 				descriptor_sets: [base_descriptor_set, occlusion.descriptor_set],
 				pipelines: Pipelines::sides(&pipeline_manager, "visibility"),
@@ -1052,6 +1062,8 @@ impl VisibilityRenderPass {
 		let fitted_suns = receiver_fit.len() as u32;
 		let fits_receivers = fitted_suns > 0;
 		let [light_cluster_pipeline] = self.light_clusters.pipelines(pipeline_manager)?;
+		let decal_cluster_pipelines =
+			optional_pipelines(self.decal_clusters.as_ref(), |decal_clusters| decal_clusters.pipelines(pipeline_manager))?;
 		let min_depth_pyramid_pipelines = self.min_depth_pyramid.pipelines(pipeline_manager)?;
 		let reflection_light_pyramid_pipelines = self.reflections.pipelines(pipeline_manager)?;
 		let max_depth_pyramid = self.occlusion.prepare(pipeline_manager)?;
@@ -1073,6 +1085,10 @@ impl VisibilityRenderPass {
 		let ssgi = self.ssgi.as_ref().filter(|_| lit_by_ssgi);
 		let ssgi_pipelines = optional_pipelines(ssgi, |ssgi| ssgi.pipelines(pipeline_manager))?;
 		let light_clusters = self.light_clusters.prepare(frame, sink, light_cluster_pipeline);
+		let decal_clusters = match (&self.decal_clusters, decal_cluster_pipelines) {
+			(Some(decal_clusters), Some([pipeline])) => decal_clusters.prepare(pipeline, render_info.decal_count),
+			_ => None,
+		};
 		let min_depth_pyramid = self
 			.min_depth_pyramid
 			.prepare(frame, sink, min_depth_pyramid_pipelines, fitted_suns);
@@ -1267,6 +1283,10 @@ impl VisibilityRenderPass {
 			}
 			// Both material evaluation layers read the clusters, and nothing before them does.
 			c.counter(counters.light_clusters, &light_clusters);
+			// The deferred surface shaders read the decal masks, which bucket into the clusters the line above laid out.
+			if let Some(decal_clusters) = &decal_clusters {
+				c.counter(counters.decal_clusters, decal_clusters);
+			}
 			// The frame-wide surfel work reads nothing the raster below writes, so recording it first lets the GPU
 			// overlap the two.
 			if let Some(work) = &acceleration_structures {

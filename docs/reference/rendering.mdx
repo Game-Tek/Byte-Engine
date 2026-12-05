@@ -974,6 +974,49 @@ A BEMX `time` node reads the frame clock's elapsed time in seconds, the clock
 every pipeline manager receives for the frame. Every pass of a frame reads the
 same time.
 
+### Decals
+
+A decal is a box that changes the surface of every opaque pixel inside it before
+the pixel is lit. Only `deferred` [material evaluation](#materials) draws
+decals; the other modes draw the scene without them and log one warning while a
+decal exists.
+
+The box is the cube from −0.5 to 0.5 on each axis of the decal's local space,
+placed by its [transform](/docs/reference/world#transforms): the scale is the
+box's size. A decal projects along its local −Z axis onto the surfaces in the
+box. A pixel's decal coordinates p are its world position in that local space,
+and it reads the decal's images at u = p.x + 0.5 and v = 0.5 − p.y, so the top
+of an image lies toward +Y. Images repeat outside their bounds, as material
+textures do, so give a decal's images transparent edges.
+
+| Field | Accepts | Default |
+| --- | --- | --- |
+| Albedo image | An image resource. Red, green, and blue are the base colour; alpha is the coverage | Required |
+| Normal image | An image resource holding a tangent-space normal, as glTF normal maps do: red along +X, green along +Y, blue along +Z | None, which keeps the surface's normal |
+| Roughness | A number from 0 to 1 | 0.5 |
+
+For each decal that holds a pixel, the coverage is a = α × f. Here α is the
+albedo image's alpha, and f = clamp((c − 0.2) × 4, 0, 1) for c, the cosine
+between the triangle's geometric normal and the decal's +Z axis. Surfaces that
+face away from the decal or that it meets at a grazing angle take none of it.
+With a = 0 the pixel keeps its surface:
+
+| Property | After the decal |
+| --- | --- |
+| `albedo` | mix(albedo, decal albedo, a), in linear colour. Alpha, the opacity, is unchanged |
+| `roughness` | mix(roughness, decal roughness, a) |
+| `normal` | normalize(mix(normal, n, a)), where n is the decal's normal image turned into world space by the decal's +X and +Y axes laid onto the surface. Unchanged without a normal image |
+| Every other property | Unchanged |
+
+| Decal rule | Value |
+| --- | --- |
+| Order | Decals apply in the order they were created; a later decal applies over an earlier one. A decal created again under its handle keeps its place. |
+| Limit | 256 decals in a scene. The ones created after the first 256 that remain aren't drawn, and one warning is logged. |
+| Images | A decal draws once its albedo image, and its normal image if it has one, are resident. Its images take slots among the 1,024 material textures. |
+| Level of detail | A decal image is sampled at the level its coordinates' change across the pixel selects, like a BEMX `image` node. |
+| Phase | Decals change opaque pixels only. Blended materials and the background take none. |
+| Clusters | Each sink's view splits into the light clusters' 16 columns, 8 rows, and 24 depth slices, and each cluster lists the decals whose boxes overlap it. A pixel reads only the decals of its cluster. |
+
 ### Translucent materials
 
 A material whose graph sets the BEMX

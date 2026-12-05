@@ -122,6 +122,47 @@ pub(super) fn gbuffer_normals_and_shares_round_trip_within_their_quantization_in
 	);
 }
 
+/// Verifies a decal's box maps its corners and inner points to their coordinates in the cube from -0.5 to 0.5, for a
+/// turned box of a different size along each axis, and that the angle fade takes none of a decal at a cosine of 0.2
+/// and below, all of it above 0.45, and half halfway, as the rendering reference's decals specify.
+#[test]
+pub(super) fn decal_boxes_map_into_the_unit_cube_and_fade_at_grazing_angles_in_the_besl_vm() {
+	let results = run_helper_test(
+		r#"
+		main: fn () -> void {
+			// A box centered at (1, 2, 3), 2 m along its X axis, 0.5 m along Y, and 0.1 m along Z, turned 90 degrees about
+			// world Z, so its X axis runs along world +Y and its Y axis along world -X.
+			let decal_to_world: mat4x3f = mat4x3f(
+				vec3f(0.0, 2.0, 0.0),
+				vec3f(0.0 - 0.5, 0.0, 0.0),
+				vec3f(0.0, 0.0, 0.1),
+				vec3f(1.0, 2.0, 3.0)
+			);
+			let corner: vec3f = decal_box_position(decal_to_world, vec3f(0.75, 3.0, 3.05));
+			let inner: vec3f = decal_box_position(decal_to_world, vec3f(1.0, 1.5, 3.0));
+			results.corner_error = length(corner - vec3f(0.5, 0.5, 0.5));
+			results.inner_error = length(inner - vec3f(0.0 - 0.25, 0.0, 0.0));
+			results.fade_at_edge = decal_angle_fade(0.2);
+			results.fade_halfway = decal_angle_fade(0.325);
+			results.fade_full = decal_angle_fade(0.5);
+			results.fade_away = decal_angle_fade(0.0 - 1.0);
+		}
+		"#,
+		&mut [],
+		&[DECAL_BOX_POSITION_SOURCE, DECAL_ANGLE_FADE_SOURCE],
+		members(
+			"f32",
+			&["corner_error", "inner_error", "fade_at_edge", "fade_halfway", "fade_full", "fade_away"],
+		),
+	);
+	assert!(read_f32(&results, "corner_error") < 0.00001, "A box corner landed off the cube's corner.");
+	assert!(read_f32(&results, "inner_error") < 0.00001, "A point inside the box landed off its cube coordinates.");
+	assert_eq!(read_f32(&results, "fade_at_edge"), 0.0);
+	assert!((read_f32(&results, "fade_halfway") - 0.5).abs() < 0.00001);
+	assert_eq!(read_f32(&results, "fade_full"), 1.0);
+	assert_eq!(read_f32(&results, "fade_away"), 0.0);
+}
+
 /// Verifies the G-buffer's shared-exponent light keeps every channel within half a mantissa step, from a
 /// hundred-thousandth up to the format's largest value, and clamps above that and below zero as `RGB9E5` does. A step
 /// is 1/256 of the largest channel, except below 2^-15, where the exponent is at its least and a step is 2^-24.

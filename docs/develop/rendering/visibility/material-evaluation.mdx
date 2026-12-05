@@ -392,6 +392,42 @@ The layout is in the
 monolithic evaluation shaders call it after the material body, and the
 deferred lighting shader calls it after reading the G-buffer.
 
+## Decals blend before the G-buffer
+
+[Decals](/docs/reference/rendering#decals) are clustered decals, as Sousa,
+Kasyan, and Schulz describe for id Tech 6 in "The devil is in the details"
+(SIGGRAPH 2016):
+
+1. The manager keeps every `Decal` with its transform, in creation order, and
+   writes the ones whose images are resident into the decal table each frame.
+   The table is in `layouts/decals.besl`, and the host record is `DecalData`.
+2. The decal-cluster pass, `decal-clusters.besl`, runs after the light-cluster
+   pass on the same 16 × 8 × 24 grid and with the same parameters. It writes
+   one bit per decal for every cluster whose bounds overlap the decal box's
+   view-space bounds.
+3. Each deferred surface shader runs the decal block,
+   `MATERIAL_EVALUATION_DECALS_SOURCE`, after the material's arm and before the
+   surface resolve. The block walks its cluster's bits in table order, moves the
+   pixel's position into each decal's box, and blends `albedo`, `roughness`,
+   and `normal`.
+
+The G-buffer packs the normal and the roughness into one 32-bit word, so
+fixed-function blending can't mix a decal into it. A decal draw that read the
+G-buffer and wrote it back needs a read and a write of one attachment in a
+draw, which GHI doesn't offer and Direct3D 12 can't do without
+rasterizer-ordered views. Blending in the surface shader needs neither: the
+values are still unpacked half floats there. Running before the surface resolve
+lets subsurface scattering and the diffuse albedo see the decal's albedo too.
+
+The table stores each box's local-to-world matrix and no inverse. Its columns
+are the box's axes, each as long as the box is along it, so a point's
+coordinate along an axis is its dot product with the axis over the axis's
+squared length. That holds because a transform rotates and scales but never
+shears.
+
+Only `deferred` mode runs the block. The other modes would need the same block
+before the lighting statements of the compute evaluation shaders.
+
 ## Rules a change must keep
 
 - **Change the shared pieces.** Every mode builds from the same statement
@@ -469,6 +505,13 @@ deferred lighting shader calls it after reading the G-buffer.
   attachments, Metal's limit. A new surface value
   replaces or packs into an existing attachment, or is resolved by the surface
   shader before it's stored.
+- **Blend decals before the surface resolve.** The decal block changes the
+  material's unpacked outputs. Don't move it after `MATERIAL_EVALUATION_GBUFFER_SOURCE`
+  packs them, and don't let the surface resolve read the albedo before it.
+- **Keep the decal grid the light grid.** The cluster passes find a cluster's
+  bounds through `light_cluster_bounds`, and the surface shaders find a pixel's
+  cluster through `light_cluster_of_pixel`. Change the grid in both together,
+  so local lights and decals keep the cluster the passes filled.
 - **Keep one masking mechanism.** Imported and authored materials reach the
   masked passes only through their graph's `opacity`. Don't add a second
   path for one kind of material.
@@ -496,6 +539,11 @@ deferred lighting shader calls it after reading the G-buffer.
   within their quantization, that a surface lit through the G-buffer gets the
   `Lit` the monolithic shader gives it within that quantization, and that the
   deferred lighting shader reaches no meshlet or material resources.
+- The visibility generator tests also check, in the BESL VM, that a decal box
+  maps its corners to the unit cube's and that the angle fade is full facing
+  the box and zero edge-on or facing away.
+- The decal cluster test checks, in the BESL VM, that each cluster's mask holds
+  exactly the decals whose boxes overlap it, across mask words.
 - The features tests check that each mode keeps its own engine assets and names
   its assembled resources, that each mode bakes its own shaders, and that an
   unknown mode is rejected.

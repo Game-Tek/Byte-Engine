@@ -64,6 +64,12 @@ impl LightClusterPass {
 		}
 	}
 
+	/// Returns the buffer this pass uploads the sink's cluster grid into, which the decal-cluster pass buckets decals
+	/// into too.
+	pub(in super::super) fn parameters(&self) -> ghi::BufferHandle<LightClusterParameters> {
+		self.parameters
+	}
+
 	/// Uploads this frame's cluster layout for `sink` and returns the bucketing recording.
 	pub(in super::super) fn prepare(
 		&self,

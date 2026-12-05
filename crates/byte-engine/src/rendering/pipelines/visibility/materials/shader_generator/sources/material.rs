@@ -1014,6 +1014,18 @@ material_evaluation_suffix_direct: fn () -> void {
 }
 "#;
 
+/// Returns the index of the light cluster that holds a pixel at view depth `perspective_w`: 16 columns, 8 rows, and 24
+/// depth slices that grow exponentially with depth, the grid the light-cluster pass fills. Local lights and decals both
+/// find their cluster masks through it.
+pub(crate) const LIGHT_CLUSTER_OF_PIXEL_SOURCE: &str = r#"
+light_cluster_of_pixel: fn (pixel: vec2u, extent: vec2u, perspective_w: f32, near: f32, depth_slice_scale: f32) -> u32 {
+	let column: u32 = u32(min((f32(pixel.x) + 0.5) * 16.0 / f32(extent.x), 15.0));
+	let row: u32 = u32(min((f32(pixel.y) + 0.5) * 8.0 / f32(extent.y), 7.0));
+	let slice: u32 = u32(clamp(floor(log2(perspective_w / near) * depth_slice_scale), 0.0, 23.0));
+	return (slice * 8 + row) * 16 + column;
+}
+"#;
+
 /// Evaluates the clustered local lights (point and cone) affecting this pixel, accumulating into `diffuse`, `specular`,
 /// and `total_irradiance`. Monolithic and transparent shaders inline this right after the sun loop; deferred mode moves
 /// it into a separate additive lighting draw (`material-lighting-local.uber`) so zero-local-light scenes never pay its
@@ -1026,14 +1038,13 @@ material_evaluation_local_lights: fn () -> void {
 	// 16 columns, 8 rows, and 24 depth slices that grow exponentially with view depth. Each cluster stores one bit per
 	// light-table entry, and never a sun's.
 	if (local_light_count > local_directional_light_count) {
-		let cluster_column: u32 = u32(min((f32(pixel_coordinates.x) + 0.5) * 16.0 / f32(image_extent.x), 15.0));
-		let cluster_row: u32 = u32(min((f32(pixel_coordinates.y) + 0.5) * 8.0 / f32(image_extent.y), 7.0));
-		let cluster_slice: u32 = u32(clamp(
-			floor(log2(perspective_w / material_evaluation.light_cluster_parameters.near) * material_evaluation.light_cluster_parameters.depth_slice_scale),
-			0.0,
-			23.0
-		));
-		let cluster_mask_base: u32 = ((cluster_slice * 8 + cluster_row) * 16 + cluster_column) * 32;
+		let cluster_mask_base: u32 = light_cluster_of_pixel(
+			pixel_coordinates,
+			image_extent,
+			perspective_w,
+			material_evaluation.light_cluster_parameters.near,
+			material_evaluation.light_cluster_parameters.depth_slice_scale
+		) * 32;
 		let cluster_mask_word_count: u32 = (local_light_count + 31) >> 5;
 
 		for (let mask_word: u32 = local_directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {

@@ -1,0 +1,41 @@
+use ::byte_engine::rendering::visibility::layouts::decals::*;
+use ::byte_engine::rendering::visibility::layouts::light_clusters::*;
+use ::byte_engine::rendering::visibility::layouts::decal_clusters::*;
+
+// Buckets the decal table into one cluster: each thread tests 32 decals and writes the mask word that holds their bits.
+// A decal lands in a cluster when its box's view-space bounds overlap the cluster's.
+main: fn (input: StageInput, decal_clusters: DecalClusters) -> void {
+	let cluster: u32 = threadgroup_position();
+	let word: u32 = input.thread_idx;
+	let bounds: LightClusterBounds = light_cluster_bounds(
+		decal_clusters.light_cluster_parameters.edge_slopes,
+		decal_clusters.light_cluster_parameters.near,
+		decal_clusters.light_cluster_parameters.depth_slice_scale,
+		cluster
+	);
+	let view: mat4x3f = decal_clusters.light_cluster_parameters.view;
+
+	let decal_count: u32 = decal_clusters.decal_table.decal_count;
+	let first_decal: u32 = word * 32;
+	let one: u32 = 1;
+	let mask: u32 = 0;
+	for (let bit: u32 = 0; bit < 32 && first_decal + bit < decal_count; bit = bit + 1) {
+		let decal_to_world: mat4x3f = decal_clusters.decal_table.decals[first_decal + bit].decal_to_world;
+		// The box's center and its half axes in view space. The box spans the center plus or minus the sum of the half
+		// axes' absolute components along each view axis.
+		let center: vec3f = view * vec4f(decal_to_world[3].x, decal_to_world[3].y, decal_to_world[3].z, 1.0);
+		let axis_x: vec3f = view * vec4f(decal_to_world[0].x, decal_to_world[0].y, decal_to_world[0].z, 0.0);
+		let axis_y: vec3f = view * vec4f(decal_to_world[1].x, decal_to_world[1].y, decal_to_world[1].z, 0.0);
+		let axis_z: vec3f = view * vec4f(decal_to_world[2].x, decal_to_world[2].y, decal_to_world[2].z, 0.0);
+		let extent: vec3f = (abs(axis_x) + abs(axis_y) + abs(axis_z)) * 0.5;
+		let decal_min: vec3f = center - extent;
+		let decal_max: vec3f = center + extent;
+		let overlaps: bool = decal_min.x <= bounds.box_max.x && decal_max.x >= bounds.box_min.x
+			&& decal_min.y <= bounds.box_max.y && decal_max.y >= bounds.box_min.y
+			&& decal_min.z <= bounds.box_max.z && decal_max.z >= bounds.box_min.z;
+		if (overlaps) {
+			mask = mask | (one << bit);
+		}
+	}
+	decal_clusters.decal_cluster_masks.words[cluster * DECAL_CLUSTER_MASK_WORDS + word] = mask;
+}

@@ -250,6 +250,8 @@ impl VisibilityPipelineManager {
 			self.adopt_ies_profile(id, index, photometry);
 			return false;
 		}
+		// Decals name their images by ID, and a material may have loaded one before any decal asked for it.
+		self.resident_textures.insert(id, index);
 		let texture = self.availability.get_or_insert(Availability::Texture(index), false);
 		// A finer image replacing a coarse one changes no material's readiness, so the material lists stay.
 		if self.availability.is_ready(texture) {

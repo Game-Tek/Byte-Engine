@@ -189,8 +189,8 @@ index, then the position that index names. With
 `GeometryCapacity::meshlet_vertices` on, which is the default, the loader also
 writes each meshlet's vertices in the meshlet's own order, as one
 `ShaderMeshletVertex` for each vertex index: the position, rounded to 16 bits
-within the level's sphere, and the UV. A mesh thread then reads its vertex
-directly, and a meshlet's vertices lie in a row.
+within the level's sphere, the UV, and the octahedral normal. A mesh thread
+then reads its vertex directly, and a meshlet's vertices lie in a row.
 
 `write_meshlet_vertices`, in `geometry/prepare.rs`, fills the stream from the
 prepared mesh's other streams, so resource and generated meshes both
@@ -294,7 +294,8 @@ indexed vertices for a meshlet without the mark and for a posed instance.
   the visibility ID's round trip.
 - `meshlet_vertices_repeat_each_meshlets_vertices_in_its_own_order`, in
   `geometry/prepare.rs`, covers the stream, and
-  `mesh_stages_read_a_meshlets_own_vertices` covers the four mesh shaders
-  reading it.
+  `mesh_stages_emit_the_triangle_and_metadata_of_their_view` and
+  `forward_mesh_places_vertices_as_the_visibility_mesh_does` cover the mesh
+  shaders reading it.
 - `visibility_assets_lower_to_the_platform_shader_language` compiles the
   shaders with the platform compiler.

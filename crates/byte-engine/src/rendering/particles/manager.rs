@@ -1,6 +1,6 @@
 use ghi::submission::command_buffer::{
-	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-	CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
+	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording,
+	CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 };
 use ghi::context::ContextCreate as _;
 use ghi::submission::frame::Frame as _;
@@ -646,34 +646,14 @@ impl PipelineManager for ParticleManager {
 
 						// While the sink's motion is read, lit systems whose motion draw is ready draw first, in a pass
 						// that also writes `Velocity`; every other system then draws over color and depth alone.
-						let moving = |pool: &PoolFrame| velocity.is_some() && pool.motion_draw.is_some();
-						if let Some(velocity) = velocity
-							&& pools.iter().any(moving)
-						{
+						let moving = |pool: &PoolFrame| pool.motion_draw.filter(|_| velocity.is_some());
+						if let Some(velocity) = velocity {
 							let [color, depth] = attachments;
-							let motion_attachments = [color, velocity, depth];
-							let render_pass = c.start_render_pass(extent, &motion_attachments);
-							for pool in pools {
-								let Some((pipeline, sets)) = pool.motion_draw else {
-									continue;
-								};
-								let c = render_pass.bind_raster_pipeline(pipeline);
-								c.bind_descriptor_sets(&sets.handles());
-								c.write_push_constant(0, push_constants);
-								c.draw_indirect(pool.draws, pool.side as usize);
-							}
-							render_pass.end_render_pass();
+							draw_pass(c, extent, &[color, velocity, depth], push_constants, pools, moving);
 						}
-						if pools.iter().any(|pool| !moving(pool)) {
-							let render_pass = c.start_render_pass(extent, &attachments);
-							for pool in pools.iter().filter(|pool| !moving(pool)) {
-								let c = render_pass.bind_raster_pipeline(pool.draw);
-								c.bind_descriptor_sets(&pool.draw_sets.handles());
-								c.write_push_constant(0, push_constants);
-								c.draw_indirect(pool.draws, pool.side as usize);
-							}
-							render_pass.end_render_pass();
-						}
+						draw_pass(c, extent, &attachments, push_constants, pools, |pool| {
+							moving(pool).is_none().then_some((pool.draw, pool.draw_sets))
+						});
 					},
 				);
 			});
@@ -736,6 +716,32 @@ impl PipelineManager for ParticleManager {
 			previous_view: None,
 		});
 	}
+}
+
+/// Records one render pass over `attachments` that draws each pool `draw` picks a pipeline and sets for, and records
+/// nothing when it picks none.
+fn draw_pass(
+	c: &mut impl CommandBufferRecording,
+	extent: Extent,
+	attachments: &[ghi::AttachmentInformation],
+	push_constants: ParticleDrawPushConstants,
+	pools: &[PoolFrame],
+	draw: impl Fn(&PoolFrame) -> Option<(ghi::PipelineHandle, PipelineSets)>,
+) {
+	if !pools.iter().any(|pool| draw(pool).is_some()) {
+		return;
+	}
+	let render_pass = c.start_render_pass(extent, attachments);
+	for pool in pools {
+		let Some((pipeline, sets)) = draw(pool) else {
+			continue;
+		};
+		let c = render_pass.bind_raster_pipeline(pipeline);
+		c.bind_descriptor_sets(&sets.handles());
+		c.write_push_constant(0, push_constants);
+		c.draw_indirect(pool.draws, pool.side as usize);
+	}
+	render_pass.end_render_pass();
 }
 
 /// Returns what a simulation needs from `view`, the collision view, to bounce particles off its depth: the matrices

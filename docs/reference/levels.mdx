@@ -47,6 +47,20 @@ the referenced entity's handle. Baking rejects a reference to an `id` the file
 doesn't define, and a `$entity` object with another field or a value that isn't
 a string.
 
+## Resource references
+
+A payload names a resource with an object that has one field, `$resource`,
+whose value is the resource's ID, such as
+`{ "$resource": "props/crate.glb" }`. Baking stores each distinct ID once as a
+[link](/docs/reference/resource-management#links) of the level, so baking the
+level starts the bake of every resource its payloads reference. The spawned
+component receives the same object: a kind reads the ID from its `$resource`
+field. Baking rejects a `$resource` object with another field, a value that
+isn't a string, or an empty value.
+
+A resource ID written as a plain string is only a string: baking doesn't start
+its bake. The engine's kinds reject a plain string where they take a resource.
+
 ## Kinds
 
 A kind is a name that the application's spawner maps to one component type. An
@@ -61,8 +75,8 @@ these:
 | `directional_light` | `color`, `intensity`, and optionally `angular_radius` in radians and [`blinds`](/docs/reference/lighting#blinds). | A directional light; see [lighting](/docs/reference/lighting). |
 | `point_light` | `color`, `intensity`, and optionally `shadow_near`, `shadow_far`, and [`blinds`](/docs/reference/lighting#blinds). | A point light. |
 | `cone_light` | `color`, `intensity`, `inner_angle` and `outer_angle` as half angles in radians from the transform's +Z, and optionally `shadow_near`, `shadow_far`, and [`blinds`](/docs/reference/lighting#blinds). | A cone light. |
-| `lightmap` | The ID of a [lightmap](/docs/reference/assets#lightmaps) baked from this level. | A lightmap, which lights the meshes of the same spawn; see [lightmaps](#lightmaps). |
-| `terrain` | The ID of a [terrain](/docs/reference/terrain) asset. | A renderable terrain; see [terrains](/docs/reference/rendering#terrains). |
+| `lightmap` | A [resource reference](#resource-references) to a [lightmap](/docs/reference/assets#lightmaps) baked from this level. | A lightmap, which lights the meshes of the same spawn; see [lightmaps](#lightmaps). |
+| `terrain` | A [resource reference](#resource-references) to a [terrain](/docs/reference/terrain) asset. | A renderable terrain; see [terrains](/docs/reference/rendering#terrains). |
 | `body` | `type`, `shape`, and optionally `mass`, `velocity`, `elasticity`, `friction`, and `rotates`. | A [physics body](/docs/reference/physics). |
 | `navigation_area` | `walkable` or `obstacle`, holding `half_extents` as `[x, z]` in meters. | A [navigation area](/docs/reference/navigation). |
 | `waypoint` | An empty object, `{}`. | A [waypoint](#waypoints). |
@@ -74,10 +88,10 @@ A `transform` field that's missing takes the identity's value.
 
 | Source | Fields |
 | --- | --- |
-| `resource` | A mesh resource ID. |
-| `box` | `half_extents` as `[x, y, z]`, and optionally `material`, a material resource ID, and `meter_uvs`, which tiles textures once per meter. |
+| `resource` | A [resource reference](#resource-references) to a mesh. |
+| `box` | `half_extents` as `[x, y, z]`, and optionally `material`, a [resource reference](#resource-references) to a material, and `meter_uvs`, which tiles textures once per meter. |
 | `sphere` | `radius`. |
-| `capsule` | `radius`, `height` with the caps included, and optionally `material`. |
+| `capsule` | `radius`, `height` with the caps included, and optionally `material`, as for `box`. |
 
 ### Lights
 
@@ -140,8 +154,9 @@ The engine's kinds reject fields they don't define. An application kind accepts 
 | Class | `Level`. |
 | Order | Entities are stored parents first, otherwise in file order. |
 | Payloads | Stored parsed, so spawning reads no text. Baking doesn't know the application's kinds, so it doesn't check a payload against its kind: a payload that doesn't fit fails the spawn. The one exception is [merged placements](#merged-placements), which read `mesh` and `transform` when merging is on. |
-| Rejected | Unknown fields, empty or repeated `id`s, a `$parameter` reference, an instance without a `resource`, an unknown `parent`, parents that form a cycle, a kind repeated in one entity, an empty kind name, an unknown or malformed entity reference, and numbers JSON can't represent. |
-| Dependencies | Resource IDs in payloads aren't baked with the level, so changing a referenced resource doesn't bake the level again. A mesh the level [merges](#merged-placements) is the exception: it's baked with the level, and changing it bakes the level again, since its geometry is baked into the clusters. |
+| Rejected | Unknown fields, empty or repeated `id`s, a `$parameter` reference, an instance without a `resource`, an unknown `parent`, parents that form a cycle, a kind repeated in one entity, an empty kind name, an unknown or malformed entity reference, a malformed resource reference, and numbers JSON can't represent. |
+| Links | Every [resource reference](#resource-references) and every instance's prefab is a [link](/docs/reference/resource-management#links): baking the level starts their bakes and doesn't wait for them, and changing one of them doesn't bake the level again. |
+| Dependencies | A mesh the level [merges](#merged-placements) is baked with the level, and changing it bakes the level again, since its geometry is baked into the clusters. Nothing else is. |
 
 ### Merged placements
 
@@ -156,7 +171,7 @@ Every copy of a cluster belongs to one mesh, so the copies change
 
 | Rule | Behavior |
 | --- | --- |
-| Placement | An entity with no `id` whose components are `mesh` with a `resource` source and, optionally, `transform`. An entity with any other field or component isn't a placement. |
+| Placement | An entity with no `id` whose components are `mesh` with a `resource` source that holds a [resource reference](#resource-references) and, optionally, `transform`. An entity with any other field or component isn't a placement. |
 | Group | The placements that share a mesh resource and a `parent`. |
 | Threshold | A group merges when it has more placements than the threshold the application sets. A smaller group keeps its entities. |
 | Clusters | A merged group splits into clusters of placements that lie near each other. A cluster holds at most as many placements as copies of the mesh fit one primitive: 65,536 vertices, and 4,096 meshlets at full [detail](/docs/reference/assets#detail-levels), for the primitive of the mesh that fits the fewest. |

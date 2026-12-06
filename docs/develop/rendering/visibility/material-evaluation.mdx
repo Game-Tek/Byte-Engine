@@ -206,6 +206,15 @@ shader through `ResourceManager::rebake` when a ready material's arm is
 missing. Only one rebake per shader runs at a time, and the shader's arrival
 checks the materials again.
 
+A bake that stores another compiled shader removes the one it replaces. While
+materials keep arriving, such as when a level's linked meshes bake in the
+background, the renderer can still request a compiled shader that a newer bake
+has already replaced. The material handler answers a request for a compiled
+shader's own ID, an `.uber` ID with a fragment, with `RequestedNotStored` and
+an info log, and doesn't try to bake it, because only the bake of the whole
+`.uber` resource stores it. The newer `AssembledShader` names the shader that
+replaced it, so the renderer loads that one instead.
+
 ## Translucent materials take their own shaders
 
 A material whose graph sets `translucency` lights its surface from the far

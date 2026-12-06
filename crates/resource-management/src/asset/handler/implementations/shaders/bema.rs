@@ -246,6 +246,18 @@ impl BEMAAssetHandler {
 	/// dependencies, so editing one of their sources makes the shader stale. The compiled shader is stored under an ID
 	/// derived from its platform source, so an unchanged material set reuses it.
 	async fn bake_assembled<'a>(&self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
+		// A compiled shader is only stored by the bake of its whole `.uber` resource. Its own ID reaches this handler
+		// when a later bake of that resource replaced it, such as one that a newly stored material started while the
+		// renderer still asked for the shader. The renderer requests the shader the newer bake names, so this request
+		// was overtaken, not broken.
+		if url.get_fragment().is_some() {
+			log::info!(
+				"Shader '{}' is no longer stored. The most likely cause is a newer bake of '{base}' that replaced it after a material was stored. Request '{base}' again for the shader it names now.",
+				url.as_ref(),
+				base = url.get_base().as_ref()
+			);
+			return Err(LoadErrors::RequestedNotStored);
+		}
 		let fail = |error: String| {
 			context.error(shader_compilation_error_message(url.as_ref(), &error));
 			LoadErrors::FailedToProcess
@@ -690,9 +702,6 @@ fn closest_hit_material_stage(name: &str) -> ShaderGenerationSettings {
 /// Bounds concurrent generated-material shader compiles so platform compiler processes do not oversubscribe the machine.
 const GENERATED_SHADER_COMPILE_CONCURRENCY: usize = 4;
 
-/// Bounds concurrent texture bakes so decoded images and compression buffers stay within a predictable memory footprint.
-const TEXTURE_BAKE_CONCURRENCY: usize = 8;
-
 /// The `GeneratedMaterial` struct describes one importer material whose shader, textures, and variant are generated.
 pub(crate) struct GeneratedMaterial {
 	/// The material and variant are stored as `<base_id>.material` and `<base_id>.variant`.
@@ -816,8 +825,8 @@ pub(crate) async fn resolve_container_materials(
 
 /// Generates and stores the variants of a container's generated materials, in the order given.
 ///
-/// Every image the materials sample bakes once, as its own dependency, while materials whose graphs match share one
-/// compiled shader.
+/// Every image the materials sample is linked once, so its bake starts here and the variants don't wait for it, while
+/// materials whose graphs match share one compiled shader.
 async fn store_generated_materials(
 	context: BakeContext<'_>,
 	container_id: ResourceId<'_>,
@@ -831,34 +840,19 @@ async fn store_generated_materials(
 	// Imported materials are scene surfaces.
 	let generator = context.program_generator(WORLD_DOMAIN)?;
 
-	let mut baked_images = Vec::new();
+	// Each sampled image is linked once, in first-use order, however many materials sample it.
+	let mut linked_images: Vec<(u32, Link)> = Vec::new();
 
 	for &image_index in materials.iter().flat_map(|generated| &generated.material.images) {
-		if !baked_images.contains(&image_index) {
-			baked_images.push(image_index);
+		if !linked_images.iter().any(|(linked, _)| *linked == image_index) {
+			let id = image_ids.get(image_index as usize).ok_or(LoadErrors::FailedToProcess)?;
+			linked_images.push((image_index, context.link(id)));
 		}
 	}
 
-	let baked_image_ids = baked_images
-		.iter()
-		.map(|&image_index| {
-			image_ids
-				.get(image_index as usize)
-				.cloned()
-				.ok_or(LoadErrors::FailedToProcess)
-		})
-		.collect::<Result<Vec<_>, _>>()?;
-
 	let imported = materials.iter().map(|generated| &generated.material).collect::<Vec<_>>();
 
-	// Texture bakes and shader compiles do not depend on each other, so they run together.
-	let (images, shaders) = std::future::join!(
-		context.bake_dependencies::<Image>(&baked_image_ids, TEXTURE_BAKE_CONCURRENCY),
-		store_generated_shaders(context, generator, container_id, &imported),
-	)
-	.await;
-
-	let (images, shaders) = (images?, shaders?);
+	let shaders = store_generated_shaders(context, generator, container_id, &imported).await?;
 
 	let mut variants = Vec::with_capacity(materials.len());
 
@@ -869,11 +863,11 @@ async fn store_generated_materials(
 			.iter()
 			.enumerate()
 			.map(|(slot, image_index)| {
-				let image = baked_images
+				let image = linked_images
 					.iter()
-					.position(|baked| baked == image_index)
-					.map(|position| images[position].clone())
-					.expect("every sampled image was baked");
+					.find(|(linked, _)| linked == image_index)
+					.map(|(_, link)| link.clone())
+					.expect("every sampled image was linked");
 
 				VariantVariableModel {
 					name: material_texture_parameter_name(slot),
@@ -1245,7 +1239,7 @@ async fn resolve_value(
 			format!("the `float` value {value} is not a number. The most likely cause is a quoted number or a color name.")
 		}),
 		"Texture2D" => match value.as_str() {
-			Some(image) => Ok(ValueModel::Image(context.bake_dependency(image).await?)),
+			Some(image) => Ok(ValueModel::Image(context.link(image))),
 			None => Err(format!(
 				"the `Texture2D` value {value} is not an asset ID. The most likely cause is a value written for another data type."
 			)),
@@ -1312,13 +1306,12 @@ use super::super::{
 use crate::asset::handler::implementations::shaders::besl::shader_compilation_error_message;
 use crate::formats::bemx::{self, import::ImportedMaterial, material_texture_parameter_name, material_texture_slot};
 use crate::resource::storage_backend::Query;
-use crate::resources::image::Image;
 use crate::shader::program::{
 	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, PreparedBeslShader, ProgramGenerator, ProgramModules,
 	uses,
 };
 use crate::{
-	ProcessedAsset, ReferenceModel, asset,
+	Link, ProcessedAsset, ReferenceModel, asset,
 	r#async::spawn_cpu_task,
 	online_docs_url, resource,
 	resources::shading::material::{

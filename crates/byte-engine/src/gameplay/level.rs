@@ -48,6 +48,9 @@ use crate::{
 /// The field that turns a payload object into a reference to another entity of the level.
 const ENTITY_REFERENCE: &str = "$entity";
 
+/// The field that turns a payload object into a reference to a resource, which the level links.
+const RESOURCE_REFERENCE: &str = "$resource";
+
 /// The kind the spawner reads itself, since it places every entity relative to its spawn.
 const TRANSFORM: &str = "transform";
 
@@ -88,6 +91,30 @@ impl EntityRef {
 	/// Returns the handle the referenced entity spawned with.
 	pub fn handle(self) -> Handle {
 		Handle::from_id(self.entity.get())
+	}
+}
+
+/// The `ResourceRef` struct lets a kind's payload name a resource, so baking the level starts the resource's bake.
+///
+/// Use it as a field of a payload type passed to [`Spawner::register_with`] wherever the kind takes a resource ID, and
+/// request the resource with [`Self::id`] in the system that uses it. A level writes it as
+/// `{ "$resource": "<resource ID>" }`. See [resource references](/docs/reference/levels#resource-references).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRef {
+	#[serde(rename = "$resource")]
+	id: String,
+}
+
+impl ResourceRef {
+	/// Returns the ID of the referenced resource.
+	pub fn id(&self) -> &str {
+		&self.id
+	}
+
+	/// Returns the ID of the referenced resource, for a component that keeps it.
+	pub fn into_id(self) -> String {
+		self.id
 	}
 }
 
@@ -207,24 +234,27 @@ impl Loaded {
 
 	/// Requests from `resources` every prefab that the held levels' and prefabs' instances place and that isn't held.
 	///
-	/// Each prefab loads once, however many instances place it.
+	/// Each prefab loads once, however many instances place it. The prefabs one level or prefab places load at once,
+	/// since baking it already started their bakes.
 	pub async fn complete(mut self, resources: &ResourceManager) -> Result<Self, String> {
 		// Templates are visited in the order they were added, so a newly loaded prefab's instances are visited too.
 		let mut next = 0;
 		while next < self.templates.len() {
-			let missing = self.templates[next]
-				.level
-				.instances
-				.iter()
-				.map(|instance| instance.resource.clone())
-				.filter(|id| !self.indices.contains_key(id))
-				.collect::<Vec<_>>();
-			for id in missing {
-				if self.indices.contains_key(&id) {
-					continue;
+			let mut missing = Vec::<&str>::new();
+			for instance in &self.templates[next].level.instances {
+				let id = instance.resource.as_str();
+				if !self.indices.contains_key(id) && !missing.contains(&id) {
+					missing.push(id);
 				}
-				let (prefab, payload) = request::<Prefab>(resources, &id).await?;
-				self.insert(prefab_template(id, prefab, payload));
+			}
+			let prefabs = utils::r#async::try_join_all(missing.into_iter().map(|id| async move {
+				request::<Prefab>(resources, id)
+					.await
+					.map(|(prefab, payload)| prefab_template(id.to_string(), prefab, payload))
+			}))
+			.await?;
+			for template in prefabs {
+				self.insert(template);
 			}
 			next += 1;
 		}

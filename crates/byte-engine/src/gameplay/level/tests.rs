@@ -262,6 +262,7 @@ fn engine_kinds_read_the_payloads_the_reference_specifies() {
 #[cfg(feature = "headed")]
 #[test]
 fn rendering_kinds_read_the_payloads_the_reference_specifies() {
+	use crate::rendering::scene::renderable::mesh::MeshSource;
 	use crate::rendering::{ConeLight, DirectionalLight, PointLight, RenderableMesh, RenderableTerrain};
 
 	let world = MessageScope::standalone("world");
@@ -275,8 +276,8 @@ fn rendering_kinds_read_the_payloads_the_reference_specifies() {
 		&spawner(),
 		&world,
 		r#"{ entities: [
-			{ components: { mesh: { resource: "props/crate.glb" } } },
-			{ components: { mesh: { box: { half_extents: [1, 0.5, 1], material: "floor.bema", meter_uvs: true } } } },
+			{ components: { mesh: { resource: { "$resource": "props/crate.glb" } } } },
+			{ components: { mesh: { box: { half_extents: [1, 0.5, 1], material: { "$resource": "floor.bema" }, meter_uvs: true } } } },
 			{ components: { mesh: { sphere: { radius: 0.5 } } } },
 			{ components: { mesh: { capsule: { radius: 0.3, height: 1.8 } } } },
 			{ components: { directional_light: { color: { kelvin: 6500 }, intensity: { illuminance: { lux: 100000 } }, angular_radius: 0.0047 } } },
@@ -284,12 +285,14 @@ fn rendering_kinds_read_the_payloads_the_reference_specifies() {
 			{ components: { point_light: { color: { kelvin: 3000 }, intensity: { ies: { profile: "lamp.ies", dimmer: 0.5 } }, shadow_far: 12 } } },
 			{ components: { cone_light: { color: { kelvin: 4000 }, intensity: { luminous_intensity: { candela: 900 } }, inner_angle: 0.3, outer_angle: 0.5, shadow_near: 0.2, shadow_far: 20, blinds: 1 } } },
 			{ components: { cone_light: { color: { kelvin: 4000 }, intensity: { ies: { profile: "spot.ies", dimmer: 1 } }, inner_angle: 0.6, outer_angle: 0.8 } } },
-			{ components: { terrain: "valley.terrain.bead" } },
+			{ components: { terrain: { "$resource": "valley.terrain.bead" } } },
 		] }"#,
 	)
 	.unwrap();
 
-	assert_eq!(drain(&mut meshes).len(), 4);
+	let meshes = drain(&mut meshes);
+	assert_eq!(meshes.len(), 4);
+	assert!(matches!(meshes[0].1.source(), MeshSource::Resource(id) if &**id == "props/crate.glb"));
 	let terrains = drain(&mut terrains);
 	assert_eq!(terrains.len(), 1);
 	assert_eq!(&**terrains[0].1.resource_id(), "valley.terrain.bead");
@@ -321,6 +324,24 @@ fn rendering_kinds_read_the_payloads_the_reference_specifies() {
 		profiled.emission.ies_profile().map(|profile| profile.resource_id()),
 		Some("spot.ies")
 	);
+}
+
+#[cfg(feature = "headed")]
+#[test]
+fn a_resource_named_by_a_plain_string_fails_the_spawn() {
+	for (kind, payload) in [
+		("mesh", r#"mesh: { resource: "props/crate.glb" }"#),
+		("box material", r#"mesh: { box: { half_extents: [1, 1, 1], material: "floor.bema" } }"#),
+		("lightmap", r#"lightmap: "arena.lightmap.bead""#),
+		("terrain", r#"terrain: "valley.terrain.bead""#),
+	] {
+		let world = MessageScope::standalone("world");
+		let source = format!("{{ entities: [{{ components: {{ {payload} }} }}] }}");
+		assert!(
+			spawn(&spawner(), &world, &source).is_err(),
+			"a {kind} named by a plain string should fail the spawn"
+		);
+	}
 }
 
 #[cfg(feature = "headed")]

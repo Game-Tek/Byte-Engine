@@ -10,7 +10,7 @@
 //! them and stores each cluster as a mesh of its own, and [`cluster_entities`] rewrites them to draw the cluster
 //! meshes. The default handler merges nothing: a cluster is one mesh with one detail level, which shows as popping.
 use std::{
-	collections::{BTreeMap, HashMap},
+	collections::{BTreeMap, BTreeSet, HashMap},
 	ops::Range,
 };
 
@@ -19,7 +19,7 @@ use super::super::{
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
 use crate::{
-	ProcessedAsset,
+	Link, Model as _, ProcessedAsset,
 	processing::processors::mesh::{
 		BakedPrimitive, MeshProcessorSession, Placement, RepeatedPrimitive, cluster_placements, copies_that_fit,
 	},
@@ -84,8 +84,21 @@ impl AssetHandler for LevelAssetHandler {
 		}
 		let entities = cluster_entities(entities, id.as_ref(), &merges);
 		let LaidOut { level, payload, .. } = lay_out(&entities, None).map_err(report)?;
+		start_linked_bakes(&context, &level);
 
 		context.store_owned(ProcessedAsset::new(id, level), payload).await.map(drop)
+	}
+}
+
+/// Starts the bake of every resource `level` links and of every prefab its instances place, without waiting for them,
+/// so they bake while the level is stored and spawned.
+pub(in super::super) fn start_linked_bakes(context: &BakeContext<'_>, level: &Level) {
+	// Instances repeat their prefab, so link each ID once instead of once per placement.
+	let mut ids = level.references();
+	ids.sort_unstable();
+	ids.dedup();
+	for id in ids {
+		context.link(id);
 	}
 }
 
@@ -269,7 +282,12 @@ fn cluster_entities(entities: Vec<EntitySource>, level: &str, merges: &[(MergeGr
 	let mut result = Vec::with_capacity(entities.len());
 	for ((entity, clusters), merged) in entities.into_iter().zip(clusters_at).zip(merged) {
 		result.extend(clusters.into_iter().flatten().map(|number| {
-			let source = Object(vec![("resource".to_string(), Value::String(cluster_mesh_id(level, number)))]);
+			// The level stores its own cluster meshes, so linking them starts no bake.
+			let reference = Object(vec![(
+				RESOURCE_REFERENCE.to_string(),
+				Value::String(cluster_mesh_id(level, number)),
+			)]);
+			let source = Object(vec![("resource".to_string(), Value::Object(reference))]);
 			EntitySource {
 				id: None,
 				parent: entity.parent.clone(),
@@ -300,10 +318,13 @@ fn static_placement(entity: &EntitySource) -> Option<(&str, Placement)> {
 	let Value::Object(Object(source)) = mesh? else {
 		return None;
 	};
-	let [(source, Value::String(resource))] = source.as_slice() else {
+	let [(source, Value::Object(Object(reference)))] = source.as_slice() else {
 		return None;
 	};
-	(source == "resource").then_some((resource.as_str(), placement(transform)?))
+	let [(marker, Value::String(resource))] = reference.as_slice() else {
+		return None;
+	};
+	(source == "resource" && marker == RESOURCE_REFERENCE).then_some((resource.as_str(), placement(transform)?))
 }
 
 /// Returns how a `transform` payload places its entity, where a missing payload or field takes the identity's value.
@@ -442,7 +463,9 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 		entity: Some(&entity),
 		parameters: names.as_ref(),
 	};
-	let kinds = group_kinds(entities, &order, &references)?;
+	// Every resource the payloads and values reference, so the level links each once.
+	let mut resources = BTreeSet::new();
+	let kinds = group_kinds(entities, &order, &references, &mut resources)?;
 
 	// Instances' parameters and the prefab's defaults share one token stream, so a value is an offset into it.
 	let mut values = TokenWriter::default();
@@ -451,7 +474,7 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 			.iter()
 			.map(|(name, value)| {
 				let offset = values.offset() as u32;
-				write_value(&mut values, value, &References::default())
+				write_value(&mut values, value, &References::default(), &mut resources)
 					.map_err(|cause| format!("The most likely cause is that the default of parameter '{name}' {cause}"))?;
 				Ok(NamedValue {
 					name: name.clone(),
@@ -483,7 +506,7 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 					entity: None,
 					parameters: names.as_ref(),
 				};
-				write_value(&mut values, value, &references).map_err(|cause| {
+				write_value(&mut values, value, &references, &mut resources).map_err(|cause| {
 					format!(
 						"The most likely cause is that parameter '{name}' of the `prefab` of {} {cause}",
 						describe(entities, index)
@@ -556,6 +579,7 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 			instances,
 			values,
 			value_strings,
+			resources: resources.into_iter().map(Link::new).collect(),
 		},
 		payload,
 		defaults,
@@ -663,6 +687,7 @@ fn group_kinds<'s>(
 	entities: &'s [EntitySource],
 	order: &[usize],
 	references: &References<'_>,
+	resources: &mut BTreeSet<&'s str>,
 ) -> Result<BTreeMap<&'s str, KindColumn>, String> {
 	let mut kinds = BTreeMap::<&str, KindColumn>::new();
 	for (spawn_index, &index) in order.iter().enumerate() {
@@ -682,7 +707,7 @@ fn group_kinds<'s>(
 				column.runs.push(column.values.offset() as u32);
 			}
 			column.entities.push(spawn_index as u32);
-			write_value(&mut column.values, value, references).map_err(|cause| {
+			write_value(&mut column.values, value, references, resources).map_err(|cause| {
 				format!(
 					"The most likely cause is that the `{kind}` component of {} {cause}",
 					describe(entities, index)
@@ -693,10 +718,16 @@ fn group_kinds<'s>(
 	Ok(kinds)
 }
 
-/// Appends `value` to `writer` as tokens, writing `$entity` and `$parameter` objects as references.
+/// Appends `value` to `writer` as tokens, writing `$entity`, `$parameter`, and `$resource` objects as references, and
+/// adds the ID of each resource it references to `resources`.
 ///
 /// The error completes a sentence about the value.
-fn write_value(writer: &mut TokenWriter, value: &Value, references: &References<'_>) -> Result<(), String> {
+fn write_value<'v>(
+	writer: &mut TokenWriter,
+	value: &'v Value,
+	references: &References<'_>,
+	resources: &mut BTreeSet<&'v str>,
+) -> Result<(), String> {
 	match value {
 		Value::Null => writer.write(Token::Null),
 		Value::Bool(value) => writer.write(Token::Bool(*value)),
@@ -707,17 +738,12 @@ fn write_value(writer: &mut TokenWriter, value: &Value, references: &References<
 		Value::Sequence(values) => {
 			writer.write(Token::SequenceStart);
 			for value in values {
-				write_value(writer, value, references)?;
+				write_value(writer, value, references, resources)?;
 			}
 			writer.write(Token::SequenceEnd);
 		}
 		Value::Object(Object(fields)) => {
-			if fields.iter().any(|(key, _)| key == ENTITY_REFERENCE) {
-				let [(_, Value::String(id))] = fields.as_slice() else {
-					return Err(format!(
-						"holds a malformed entity reference. Write it as an object with only `{ENTITY_REFERENCE}`, set to an entity's id."
-					));
-				};
+			if let Some(id) = reference(fields, ENTITY_REFERENCE, "entity", "an entity's id")? {
 				let entity = references
 					.entity
 					.ok_or_else(|| "holds an entity reference where none can stand. Write the value itself.".to_string())?;
@@ -729,18 +755,13 @@ fn write_value(writer: &mut TokenWriter, value: &Value, references: &References<
 				writer.write(Token::Entity(index));
 				return Ok(());
 			}
-			if fields.iter().any(|(key, _)| key == PARAMETER_REFERENCE) {
-				let [(_, Value::String(name))] = fields.as_slice() else {
-					return Err(format!(
-						"holds a malformed parameter reference. Write it as an object with only `{PARAMETER_REFERENCE}`, set to a parameter's name."
-					));
-				};
+			if let Some(name) = reference(fields, PARAMETER_REFERENCE, "parameter", "a parameter's name")? {
 				let parameters = references.parameters.ok_or_else(|| {
 					format!(
 						"refers to parameter '{name}' where no parameter can stand. Only a prefab's components and instances refer to parameters; write the value itself."
 					)
 				})?;
-				let index = parameters.get(name.as_str()).ok_or_else(|| {
+				let index = parameters.get(name).ok_or_else(|| {
 					format!(
 						"refers to parameter '{name}', which the prefab doesn't declare. Fix the reference or add the parameter to `parameters`."
 					)
@@ -748,10 +769,20 @@ fn write_value(writer: &mut TokenWriter, value: &Value, references: &References<
 				writer.write(Token::Parameter(*index));
 				return Ok(());
 			}
+			if let Some(id) = reference(fields, RESOURCE_REFERENCE, "resource", "a resource's ID")? {
+				if id.is_empty() {
+					return Err(format!(
+						"holds a resource reference with an empty ID. Set `{RESOURCE_REFERENCE}` to the ID of the resource it names."
+					));
+				}
+				resources.insert(id);
+				writer.write(Token::Resource(id));
+				return Ok(());
+			}
 			writer.write(Token::ObjectStart);
 			for (key, value) in fields {
 				writer.write(Token::Key(key));
-				write_value(writer, value, references)?;
+				write_value(writer, value, references, resources)?;
 			}
 			writer.write(Token::ObjectEnd);
 		}
@@ -759,13 +790,32 @@ fn write_value(writer: &mut TokenWriter, value: &Value, references: &References<
 	Ok(())
 }
 
+/// Returns the string an object holding the field `marker` refers to, or `None` for an object without it. An object
+/// with the field and anything else, or with a field that isn't a string, is a malformed `noun` reference.
+fn reference<'v>(fields: &'v [(String, Value)], marker: &str, noun: &str, target: &str) -> Result<Option<&'v str>, String> {
+	if !fields.iter().any(|(key, _)| key == marker) {
+		return Ok(None);
+	}
+	let [(_, Value::String(value))] = fields else {
+		return Err(format!(
+			"holds a malformed {noun} reference. Write it as an object with only `{marker}`, set to {target}."
+		));
+	};
+	Ok(Some(value))
+}
+
 /// Appends `value` to `writer` as tokens, where no entity or parameter can be referred to.
+///
+/// A resource reference is written, but nothing links it, since the value isn't part of a bake.
 pub(in super::super) fn write_plain_value(writer: &mut TokenWriter, value: &Value) -> Result<(), String> {
-	write_value(writer, value, &References::default())
+	write_value(writer, value, &References::default(), &mut BTreeSet::new())
 }
 
 /// The field that turns an object into a reference to another entity of the level.
 const ENTITY_REFERENCE: &str = "$entity";
+
+/// The field that turns an object into a reference to a resource, which the level links.
+const RESOURCE_REFERENCE: &str = "$resource";
 
 /// The field that turns an object into a reference to a parameter of the prefab.
 const PARAMETER_REFERENCE: &str = "$parameter";
@@ -1076,11 +1126,11 @@ mod tests {
 		let mut source = String::from("{ entities: [\n");
 		for index in 0..count {
 			source += &format!(
-				"{{ components: {{ mesh: {{ resource: \"leaf.leaf\" }}, transform: {{ position: [{index}, 0, 0] }} }} }},\n"
+				"{{ components: {{ mesh: {{ resource: {{ \"$resource\": \"leaf.leaf\" }} }}, transform: {{ position: [{index}, 0, 0] }} }} }},\n"
 			);
 		}
-		source += "{ id: \"marked\", components: { mesh: { resource: \"leaf.leaf\" } } },\n";
-		source += "{ components: { mesh: { resource: \"leaf.leaf\" }, name: \"named\" } },\n] }";
+		source += "{ id: \"marked\", components: { mesh: { resource: { \"$resource\": \"leaf.leaf\" } } } },\n";
+		source += "{ components: { mesh: { resource: { \"$resource\": \"leaf.leaf\" } }, name: \"named\" } },\n] }";
 		assets.add_file("arena.level", source.as_bytes());
 		assets.add_file("leaf.leaf", b"");
 		let mut asset_manager = asset_manager(assets, resources);
@@ -1150,7 +1200,7 @@ mod tests {
 		let [
 			Token::ObjectStart,
 			Token::Key("resource"),
-			Token::String(id),
+			Token::Resource(id),
 			Token::ObjectEnd,
 		] = payload
 		else {
@@ -1296,6 +1346,57 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn resource_references_are_stored_once_as_links_that_bake_with_the_level() {
+		let assets = asset::storage_backend::tests::TestStorageBackend::new();
+		let resources = resource::storage_backend::MemoryStorageBackend::new();
+		// Two entities place one mesh, and a third names a resource that can't bake.
+		assets.add_file(
+			"arena.level",
+			br#"{ entities: [
+				{ components: { mesh: { resource: { "$resource": "leaf.leaf" } } } },
+				{ components: { mesh: { resource: { "$resource": "leaf.leaf" } }, tag: { "$resource": "absent.leaf" } } },
+			] }"#,
+		);
+		assets.add_file("leaf.leaf", b"");
+		let mut asset_manager = asset_manager(assets, resources);
+		asset_manager.add_asset_handler(LeafHandler);
+		asset_manager
+			.bake("arena.level")
+			.await
+			.expect("a level should bake whatever its linked resources do");
+		let resources = ResourceManager::from_boxed(asset_manager.into_storage().1);
+		let mut level = resources
+			.request::<Level>("arena.level")
+			.await
+			.expect("a baked level should be requested");
+		let payload = level
+			.load(ReadTargetsMut::backing_storage())
+			.await
+			.expect("a baked level's payload should load")
+			.buffer()
+			.expect("a level payload is one buffer")
+			.to_vec();
+		let level = level.into_resource();
+
+		let links = level.resources.iter().map(|link| link.id().as_ref().to_string()).collect::<Vec<_>>();
+		assert_eq!(links, ["absent.leaf", "leaf.leaf"]);
+		assert_eq!(
+			mesh_payloads(&level, &payload)[0],
+			[
+				Token::ObjectStart,
+				Token::Key("resource"),
+				Token::Resource("leaf.leaf"),
+				Token::ObjectEnd,
+			]
+		);
+		// Nothing requested the mesh but the level, which linked it.
+		resources
+			.request::<Mesh>("leaf.leaf")
+			.await
+			.expect("baking the level should bake the meshes it links");
+	}
+
+	#[r#async::test]
 	async fn levels_that_break_the_format_are_rejected() {
 		for (problem, source) in [
 			("unknown file field", r#"{ entities: [], extra: 1 }"#),
@@ -1325,6 +1426,18 @@ mod tests {
 			(
 				"reference that isn't a string",
 				r#"{ entities: [{ components: { follow: { "$entity": 0 } } }] }"#,
+			),
+			(
+				"resource reference with another field",
+				r#"{ entities: [{ components: { mesh: { resource: { "$resource": "a.glb", b: 1 } } } }] }"#,
+			),
+			(
+				"resource reference that isn't a string",
+				r#"{ entities: [{ components: { mesh: { resource: { "$resource": 0 } } } }] }"#,
+			),
+			(
+				"empty resource reference",
+				r#"{ entities: [{ components: { mesh: { resource: { "$resource": "" } } } }] }"#,
 			),
 			("non-finite number", r#"{ entities: [{ components: { scale: NaN } }] }"#),
 			("not JSON5", r#"{ entities: [ "#),

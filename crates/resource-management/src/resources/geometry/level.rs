@@ -14,6 +14,11 @@
 //! - for each kind, where every [`RUN`]-th payload starts in its tokens, as little-endian `u32` byte offsets, so
 //!   runs of payloads decode on separate threads;
 //! - the values that instances set and that a prefab defaults its parameters to, as tokens, with their own strings.
+//!
+//! A resource reference is a token too, naming its ID among the strings, and the model lists every resource the
+//! tokens reference as a [`Link`], so baking the level starts their bakes.
+
+use crate::Link;
 
 /// The `Level` struct lets an application spawn a level's entities from pre-parsed sections instead of text.
 ///
@@ -35,6 +40,8 @@ pub struct Level {
 	pub values: Section,
 	/// The distinct strings and keys of [`Self::values`], read with [`Self::value_strings`].
 	pub value_strings: Section,
+	/// Every distinct resource the payloads and values reference with a [`Token::Resource`], in ascending order of ID.
+	pub resources: Vec<Link>,
 }
 
 /// The `LevelInstance` struct names the prefab one entity places, so a spawner loads it and spawns it under the entity.
@@ -58,9 +65,10 @@ pub struct NamedValue {
 
 super::super::impl_direct_resource!(Level, "Level", references = instance_resources);
 
-/// Returns the prefabs a level's instances place, so tools can follow them.
+/// Returns the prefabs a level's instances place, then the resources its payloads reference, so tools can follow them.
 fn instance_resources(level: &Level) -> Vec<&str> {
-	level.instances.iter().map(|instance| instance.resource.as_str()).collect()
+	let instances = level.instances.iter().map(|instance| instance.resource.as_str());
+	instances.chain(level.resources.iter().map(|link| link.id().as_str())).collect()
 }
 
 /// The `LevelKind` struct locates every component of one kind, so a spawner decodes them all in one pass.
@@ -211,6 +219,8 @@ pub enum Token<'a> {
 	Entity(u32),
 	/// A reference to the prefab parameter with this index, which stands for the parameter's value.
 	Parameter(u32),
+	/// A reference to the resource with this ID, which the level or prefab [links](Link).
+	Resource(&'a str),
 }
 
 // One byte tags each token; the tag order is the encoding and must not change without a store version bump.
@@ -228,6 +238,7 @@ const KEY: u8 = 10;
 const OBJECT_END: u8 = 11;
 const ENTITY: u8 = 12;
 const PARAMETER: u8 = 13;
+const RESOURCE: u8 = 14;
 
 /// The `TokenWriter` struct encodes one kind's payloads, storing each distinct string once.
 #[derive(Default)]
@@ -269,6 +280,7 @@ impl TokenWriter {
 				self.bytes.push(PARAMETER);
 				self.bytes.extend_from_slice(&index.to_le_bytes());
 			}
+			Token::Resource(id) => self.write_string(RESOURCE, id),
 		}
 	}
 
@@ -360,6 +372,7 @@ impl<'a, 's> Tokens<'a, 's> {
 			OBJECT_END => Token::ObjectEnd,
 			ENTITY => Token::Entity(u32::from_le_bytes(self.take()?)),
 			PARAMETER => Token::Parameter(u32::from_le_bytes(self.take()?)),
+			RESOURCE => Token::Resource(self.text()?),
 			_ => return Err(MalformedTokens),
 		})
 	}

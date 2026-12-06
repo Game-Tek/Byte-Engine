@@ -21,7 +21,7 @@ entity refers to it or belongs to it:
 			id: "frame",
 			components: {
 				transform: { position: [2, 0, 4] },
-				mesh: { resource: "props/door_frame.glb" },
+				mesh: { resource: { "$resource": "props/door_frame.glb" } },
 				body: { type: "static", shape: { cube: { half_extents: [0.1, 1, 0.5] } } },
 			},
 		},
@@ -30,7 +30,7 @@ entity refers to it or belongs to it:
 			parent: "frame",
 			components: {
 				transform: { position: [2, 0, 4.5] },
-				mesh: { resource: "props/door.glb" },
+				mesh: { resource: { "$resource": "props/door.glb" } },
 				body: { type: "dynamic", shape: { cube: { half_extents: [0.05, 1, 0.45] } }, mass: 20 },
 			},
 		},
@@ -49,6 +49,10 @@ entity refers to it or belongs to it:
 }
 ```
 
+Name each resource a component uses, such as a mesh, with a `{ "$resource": "<ID>" }` object, as the meshes above do.
+Baking the level then starts baking those resources too, without waiting for them, so a large level's meshes bake
+at once while the level spawns.
+
 A `parent` only groups entities: deleting the frame deletes the door, but moving the frame doesn't move the door.
 Every transform is a world transform. The [.level reference](/docs/reference/levels) lists every field and kind.
 
@@ -61,7 +65,7 @@ To scatter a mesh that never moves, such as grass or rocks, write one entity for
 `transform`, and no `id`:
 
 ```json5
-{ components: { mesh: { resource: "grass.glb" }, transform: { position: [12, 0, 4], scale: [1.2, 1.2, 1.2] } } },
+{ components: { mesh: { resource: { "$resource": "grass.glb" } }, transform: { position: [12, 0, 4], scale: [1.2, 1.2, 1.2] } } },
 ```
 
 Each copy is an entity of its own, and picks its own detail level. The renderer culls small copies together and

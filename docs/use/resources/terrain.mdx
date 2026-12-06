@@ -82,7 +82,7 @@ let valley = app
 A level spawns the same entity from its `terrain` kind:
 
 ```json5
-{ components: { terrain: "terrain/valley.terrain.bead", transform: { position: [-2048, 0, -2048] } } }
+{ components: { terrain: { "$resource": "terrain/valley.terrain.bead" }, transform: { position: [-2048, 0, -2048] } } }
 ```
 
 The renderer then loads the nodes the camera needs: fine nodes near the

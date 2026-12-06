@@ -9,14 +9,15 @@ use serde::de::{
 	value::{BorrowedStrDeserializer, MapDeserializer},
 };
 
-use super::ENTITY_REFERENCE;
+use super::{ENTITY_REFERENCE, RESOURCE_REFERENCE};
 
 /// The `TokenDeserializer` struct reads a run of one kind's payloads in turn, each through the payload type's
 /// `Deserialize`.
 ///
 /// An entity reference reads as the object `{ "$entity": handle }`, which [`super::EntityRef`] decodes, with the
-/// handle counted from the spawn's first entity. A parameter reference reads as the value the spawn gives that
-/// parameter. Strings are borrowed from the payload.
+/// handle counted from the spawn's first entity. A resource reference reads as the object `{ "$resource": id }`,
+/// which [`super::ResourceRef`] decodes. A parameter reference reads as the value the spawn gives that parameter.
+/// Strings are borrowed from the payload.
 pub(super) struct TokenDeserializer<'p, 's> {
 	tokens: Tokens<'p, 's>,
 	peeked: Option<Token<'p>>,
@@ -143,6 +144,10 @@ impl<'de> de::Deserializer<'de> for &mut TokenDeserializer<'de, '_> {
 			Token::Entity(index) => {
 				let handle = self.first_entity.checked_add(index).ok_or_else(malformed)?;
 				let reference = std::iter::once((ENTITY_REFERENCE, u64::from(handle)));
+				visitor.visit_map(MapDeserializer::<_, Error>::new(reference))
+			}
+			Token::Resource(id) => {
+				let reference = std::iter::once((RESOURCE_REFERENCE, BorrowedStrDeserializer::new(id)));
 				visitor.visit_map(MapDeserializer::<_, Error>::new(reference))
 			}
 			Token::Parameter(index) => de::Deserializer::deserialize_any(&mut self.parameter(index)?, visitor),

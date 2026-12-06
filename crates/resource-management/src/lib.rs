@@ -65,6 +65,7 @@ pub use resource::model::Model;
 pub use resource::model::{QueryableProperty, QueryableValue};
 pub use resource::reference::Reference;
 pub use resource::reference::ReferenceModel;
+pub use resource::reference::Link;
 pub use resource::Resource;
 pub use resource::resource_manager::{RequestError, ResourceManager};
 pub use resource_id::ResourceId;

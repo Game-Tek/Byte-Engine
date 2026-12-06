@@ -194,7 +194,7 @@ fn asset(entity: &Value) -> Option<Pick> {
 		(Asset::Prefab(prefab.to_owned()), prefab)
 	} else {
 		let mesh = entity.pointer("/components/mesh")?;
-		let resource = mesh.get("resource").and_then(Value::as_str);
+		let resource = mesh.pointer("/resource/$resource").and_then(Value::as_str);
 		let shape = mesh.as_object().and_then(|source| source.keys().next()).map(String::as_str);
 		(Asset::Mesh(mesh.clone()), resource.or(shape).unwrap_or("mesh"))
 	};
@@ -252,7 +252,7 @@ mod tests {
 
 	#[test]
 	fn an_entity_places_its_prefab_or_its_whole_mesh_by_its_name() {
-		let crate_mesh = json!({ "resource": "props/crate.glb", "material": "wood.bema" });
+		let crate_mesh = json!({ "resource": { "$resource": "props/crate.glb" }, "material": "wood.bema" });
 		let mesh = asset(&json!({ "components": { "name": "Crate", "mesh": crate_mesh } }));
 		assert_eq!(
 			mesh,

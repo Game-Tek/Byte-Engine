@@ -94,7 +94,8 @@ All other spawning rules are the [level's](/docs/reference/levels#spawning).
 | Rule | Behavior |
 | --- | --- |
 | Class | `Prefab`. |
-| Instances | A level or prefab stores each instance's `resource` and `parameters`. It doesn't bake the prefab it names, so changing the prefab doesn't bake the level again; the next spawn uses the prefab's latest bake. |
+| Instances | A level or prefab stores each instance's `resource` and `parameters`. The prefab is a [link](/docs/reference/resource-management#links): baking the level starts its bake and doesn't wait for it, and changing the prefab doesn't bake the level again; the next spawn uses the prefab's latest bake. |
+| Resource references | A prefab's payloads, parameter defaults, and instance parameters name resources with [resource references](/docs/reference/levels#resource-references), which the prefab links as a level does. |
 | Rejected | Everything a level rejects, plus the parameter rules above and an instance without a `resource`. |
 
 ## Limits

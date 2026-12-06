@@ -41,7 +41,7 @@ fn level_source() -> String {
 	for prop in 0..PROPS {
 		let (x, z) = ((prop % 256) as f32 * 2.5, (prop / 256) as f32 * 2.5);
 		source.push_str(&format!(
-			"{{ components: {{ transform: {{ position: [{x}, 0.5, {z}] }}, body: {{ type: \"static\", shape: {{ cube: {{ half_extents: [0.5, 0.5, 0.5] }} }} }}, mesh: {{ resource: \"props/crate.glb\" }}, tag: {{ value: {prop} }} }} }},\n"
+			"{{ components: {{ transform: {{ position: [{x}, 0.5, {z}] }}, body: {{ type: \"static\", shape: {{ cube: {{ half_extents: [0.5, 0.5, 0.5] }} }} }}, mesh: {{ resource: {{ \"$resource\": \"props/crate.glb\" }} }}, tag: {{ value: {prop} }} }} }},\n"
 		));
 	}
 	source.push_str("] }");
@@ -94,7 +94,7 @@ fn single_kind_source(component: &str) -> String {
 		let payload = match component {
 			"transform" => format!("transform: {{ position: [{x}, 0.5, {z}] }}"),
 			"body" => "body: { type: \"static\", shape: { cube: { half_extents: [0.5, 0.5, 0.5] } } }".to_string(),
-			"mesh" => "mesh: { resource: \"props/crate.glb\" }".to_string(),
+			"mesh" => "mesh: { resource: { \"$resource\": \"props/crate.glb\" } }".to_string(),
 			"tag" => format!("tag: {{ value: {prop} }}"),
 			_ => String::new(),
 		};

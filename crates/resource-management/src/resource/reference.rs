@@ -232,3 +232,34 @@ impl<T: Model> ReferenceModel<T> {
 		T::get_class()
 	}
 }
+
+/// The `Link` struct lets a resource name another resource without waiting for that resource's bake.
+///
+/// A handler gets one from [`BakeContext::link`](crate::BakeContext::link), which starts the named resource's bake
+/// and returns at once, and stores it in its model where it only needs the ID, such as the image a material variant
+/// samples. A link isn't an input of the bake that stores it, and solving a model leaves its links as IDs. See
+/// [links](/docs/reference/resource-management#links).
+///
+/// Next, request the linked resource through [`ResourceManager::request`](crate::ResourceManager::request) with
+/// [`Self::id`] when your system needs it.
+#[derive(
+	Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[serde(transparent)]
+pub struct Link {
+	id: String,
+}
+
+impl Link {
+	/// Names `id` without starting its bake, for a model laid out apart from its bake, such as a level's links, whose
+	/// handler then starts each one with [`BakeContext::link`](crate::BakeContext::link). Every other link comes from
+	/// that call, so every stored link had its bake started.
+	pub(crate) fn new(id: impl Into<String>) -> Self {
+		Self { id: id.into() }
+	}
+
+	/// Returns the ID of the linked resource.
+	pub fn id(&self) -> ResourceId<'_> {
+		ResourceId::new(&self.id)
+	}
+}

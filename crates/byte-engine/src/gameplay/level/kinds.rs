@@ -226,6 +226,7 @@ mod rendering {
 	use serde::Deserialize;
 
 	use super::positive;
+	use crate::gameplay::ResourceRef;
 	use crate::rendering::{
 		Lightmap, RenderableMesh, RenderableTerrain,
 		mesh::generator::{BoxMeshGenerator, CapsuleMeshGenerator, SphereMeshGenerator},
@@ -235,11 +236,11 @@ mod rendering {
 	#[derive(Deserialize)]
 	#[serde(rename_all = "snake_case", deny_unknown_fields)]
 	pub(super) enum MeshPayload {
-		Resource(String),
+		Resource(ResourceRef),
 		Box {
 			half_extents: [f32; 3],
 			#[serde(default)]
-			material: Option<String>,
+			material: Option<ResourceRef>,
 			#[serde(default)]
 			meter_uvs: bool,
 		},
@@ -250,13 +251,13 @@ mod rendering {
 			radius: f32,
 			height: f32,
 			#[serde(default)]
-			material: Option<String>,
+			material: Option<ResourceRef>,
 		},
 	}
 
 	pub(super) fn mesh(mesh: MeshPayload) -> Result<RenderableMesh, String> {
 		Ok(match mesh {
-			MeshPayload::Resource(id) => RenderableMesh::resource(id),
+			MeshPayload::Resource(mesh) => RenderableMesh::resource(mesh.into_id()),
 			MeshPayload::Box {
 				half_extents: [x, y, z],
 				material,
@@ -269,7 +270,7 @@ mod rendering {
 				);
 				let mut generator = BoxMeshGenerator::from_size(size);
 				if let Some(material) = material {
-					generator = generator.with_material(material);
+					generator = generator.with_material(material.into_id());
 				}
 				if meter_uvs {
 					generator = generator.with_meter_uvs();
@@ -286,26 +287,20 @@ mod rendering {
 			} => {
 				let mut generator = CapsuleMeshGenerator::new(positive(radius, "radius")?, positive(height, "height")?);
 				if let Some(material) = material {
-					generator = generator.with_material(material);
+					generator = generator.with_material(material.into_id());
 				}
 				RenderableMesh::generated(Box::new(generator))
 			}
 		})
 	}
 
-	/// Turns the ID a `lightmap` kind names into the component that loads it.
-	pub(super) fn lightmap(resource_id: String) -> Result<Lightmap, String> {
-		if resource_id.is_empty() {
-			return Err("the lightmap ID is empty. Name the `.lightmap.bead` asset baked from this level".to_string());
-		}
-		Ok(Lightmap::new(resource_id))
+	/// Turns the lightmap a `lightmap` kind references into the component that loads it.
+	pub(super) fn lightmap(lightmap: ResourceRef) -> Result<Lightmap, String> {
+		Ok(Lightmap::new(lightmap.into_id()))
 	}
 
-	/// Turns the ID a `terrain` kind names into the component that draws it.
-	pub(super) fn terrain(resource_id: String) -> Result<RenderableTerrain, String> {
-		if resource_id.is_empty() {
-			return Err("the terrain ID is empty. Name the `.terrain.bead` asset to draw".to_string());
-		}
-		Ok(RenderableTerrain::resource(resource_id))
+	/// Turns the terrain a `terrain` kind references into the component that draws it.
+	pub(super) fn terrain(terrain: ResourceRef) -> Result<RenderableTerrain, String> {
+		Ok(RenderableTerrain::resource(terrain.into_id()))
 	}
 }

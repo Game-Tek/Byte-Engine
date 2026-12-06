@@ -1,8 +1,7 @@
 use serde::Serialize;
 
 use crate::{
-	Reference, ReferenceModel, Solver, resource,
-	resources::image::Image,
+	Link, Reference, ReferenceModel, Solver, resource,
 	resource::solver::SolveError,
 	types::{AlphaMode, ShaderTypes},
 };
@@ -20,7 +19,7 @@ pub struct Material {
 	/// the renderer of that domain draws it.
 	pub domain: String,
 
-	pub parameters: Vec<Parameter>,
+	pub parameters: Vec<ParameterModel>,
 
 	/// The program the material's surface code is generated from, which the shaders a renderer assembles at the end of
 	/// a bake, such as the masked passes' coverage shaders, read.
@@ -140,8 +139,7 @@ impl crate::StoredModel for MaterialModel {
 			} = crate::from_slice(&gr.resource).map_err(|e| SolveError::DeserializationFailed(e.to_string()))?;
 
 			let resolved_shaders = super::super::solve_all(shaders, storage_backend).await?;
-			let resolved_parameters = super::super::solve_all(parameters, storage_backend).await?;
-
+			
 			Ok(Reference::from_stored(
 				gr,
 				Material {
@@ -150,7 +148,7 @@ impl crate::StoredModel for MaterialModel {
 					alpha_mode,
 					shaders: resolved_shaders,
 					domain,
-					parameters: resolved_parameters,
+					parameters,
 					program,
 				},
 				reader,
@@ -174,51 +172,20 @@ impl crate::StoredModel for MaterialModel {
 // 	}
 // }
 
-#[derive(Debug, serde::Serialize)]
-pub struct VariantVariable {
-	pub name: String,
-	pub r#type: String,
-	pub value: Value,
-	/// Whether the application can change the value at runtime. A dynamic value is the default the renderer starts
-	/// from; a static one is compiled into the material's program.
-	pub dynamic: bool,
-}
-
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct VariantVariableModel {
 	pub name: String,
 	pub r#type: String,
 	pub value: ValueModel,
-	/// Whether the application can change the value at runtime; see [`VariantVariable::dynamic`].
+	/// Whether the application can change the value at runtime. A dynamic value is the default the renderer starts
+	/// from; a static one is compiled into the material's program.
 	pub dynamic: bool,
-}
-
-impl<'de> Solver<'de, VariantVariable> for VariantVariableModel {
-	fn solve(
-		self,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
-	) -> crate::r#async::BoxedFuture<'de, Result<VariantVariable, SolveError>> {
-		crate::r#async::future(async move {
-			Ok(VariantVariable {
-				name: self.name,
-				r#type: self.r#type,
-				value: match self.value {
-					ValueModel::Scalar(scalar) => Value::Scalar(scalar),
-					ValueModel::Vector2(vector) => Value::Vector2(vector),
-					ValueModel::Vector3(vector) => Value::Vector3(vector),
-					ValueModel::Vector4(vector) => Value::Vector4(vector),
-					ValueModel::Image(image) => Value::Image(image.solve(storage_backend).await?),
-				},
-				dynamic: self.dynamic,
-			})
-		})
-	}
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct Variant {
 	pub material: Reference<Material>,
-	pub variables: Vec<VariantVariable>,
+	pub variables: Vec<VariantVariableModel>,
 	/// How the material's `opacity` covers the surface, which the variant may change from its material's.
 	pub alpha_mode: AlphaMode,
 	/// Whether both faces of the surface are drawn, which the variant may change from its material's.
@@ -253,18 +220,7 @@ impl Variant {
 	/// a dynamic value or an image. A program generator reads it to list the variant's specialization constants, which
 	/// are numbered by the variable's position; it equals [`VariantModel::variable_values`] of the stored variant.
 	pub fn variable_values(&self) -> impl Iterator<Item = Option<&[f32]>> {
-		self.variables.iter().map(|variable| {
-			if variable.dynamic {
-				return None;
-			}
-			match &variable.value {
-				Value::Scalar(value) => Some(std::slice::from_ref(value)),
-				Value::Vector2(value) => Some(value.as_slice()),
-				Value::Vector3(value) => Some(value.as_slice()),
-				Value::Vector4(value) => Some(value.as_slice()),
-				Value::Image(_) => None,
-			}
-		})
+		static_components(&self.variables)
 	}
 }
 
@@ -278,19 +234,25 @@ impl VariantModel {
 	/// Returns the components of each variable's value when it is static, by variable; see
 	/// [`Variant::variable_values`].
 	pub fn variable_values(&self) -> impl Iterator<Item = Option<&[f32]>> {
-		self.variables.iter().map(|variable| {
-			if variable.dynamic {
-				return None;
-			}
-			match &variable.value {
-				ValueModel::Scalar(value) => Some(std::slice::from_ref(value)),
-				ValueModel::Vector2(value) => Some(value.as_slice()),
-				ValueModel::Vector3(value) => Some(value.as_slice()),
-				ValueModel::Vector4(value) => Some(value.as_slice()),
-				ValueModel::Image(_) => None,
-			}
-		})
+		static_components(&self.variables)
 	}
+}
+
+/// Returns, for each variable in declaration order, the components of its value when it is static, or `None` for a
+/// dynamic value or an image.
+fn static_components(variables: &[VariantVariableModel]) -> impl Iterator<Item = Option<&[f32]>> {
+	variables.iter().map(|variable| {
+		if variable.dynamic {
+			return None;
+		}
+		match &variable.value {
+			ValueModel::Scalar(value) => Some(std::slice::from_ref(value)),
+			ValueModel::Vector2(value) => Some(value.as_slice()),
+			ValueModel::Vector3(value) => Some(value.as_slice()),
+			ValueModel::Vector4(value) => Some(value.as_slice()),
+			ValueModel::Image(_) => None,
+		}
+	})
 }
 
 impl crate::Resource for Variant {
@@ -351,13 +313,12 @@ impl crate::StoredModel for VariantModel {
 			} = crate::from_slice(&gr.resource).map_err(|e| SolveError::DeserializationFailed(e.to_string()))?;
 
 			let material = material.solve(storage_backend).await?;
-			let resolved_variables = super::super::solve_all(variables, storage_backend).await?;
-
+			
 			Ok(Reference::from_stored(
 				gr,
 				Variant {
 					material,
-					variables: resolved_variables,
+					variables,
 					alpha_mode,
 					double_sided,
 					displacement_bound,
@@ -792,31 +753,14 @@ pub struct RenderModel {
 	pub pass: String,
 }
 
-#[derive(Debug, serde::Serialize)]
-pub enum Value {
-	Scalar(f32),
-	Vector2([f32; 2]),
-	Vector3([f32; 3]),
-	Vector4([f32; 4]),
-	Image(Reference<Image>),
-}
-
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ValueModel {
 	Scalar(f32),
 	Vector2([f32; 2]),
 	Vector3([f32; 3]),
 	Vector4([f32; 4]),
-	Image(ReferenceModel<Image>),
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct Parameter {
-	pub r#type: String,
-	pub name: String,
-	pub value: Value,
-	/// Whether the application can change the value at runtime; see [`VariantVariable::dynamic`].
-	pub dynamic: bool,
+	/// The image to sample. It's a [`Link`], so a material doesn't wait for its images to bake.
+	Image(Link),
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -824,34 +768,12 @@ pub struct ParameterModel {
 	pub r#type: String,
 	pub name: String,
 	pub value: ValueModel,
-	/// Whether the application can change the value at runtime; see [`VariantVariable::dynamic`].
+	/// Whether the application can change the value at runtime; see [`VariantVariableModel::dynamic`].
 	pub dynamic: bool,
-}
-
-impl<'de> Solver<'de, Parameter> for ParameterModel {
-	fn solve(
-		self,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
-	) -> crate::r#async::BoxedFuture<'de, Result<Parameter, SolveError>> {
-		crate::r#async::future(async move {
-			Ok(Parameter {
-				r#type: self.r#type,
-				name: self.name,
-				value: match self.value {
-					ValueModel::Scalar(scalar) => Value::Scalar(scalar),
-					ValueModel::Vector2(vector) => Value::Vector2(vector),
-					ValueModel::Vector3(vector) => Value::Vector3(vector),
-					ValueModel::Vector4(vector) => Value::Vector4(vector),
-					ValueModel::Image(image) => Value::Image(image.solve(storage_backend).await?),
-				},
-				dynamic: self.dynamic,
-			})
-		})
-	}
 }
 
 #[derive(Debug, serde::Serialize)]
 pub enum Property {
-	Factor(Value),
+	Factor(ValueModel),
 	Texture(String),
 }

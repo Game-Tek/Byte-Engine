@@ -475,12 +475,13 @@ impl ProgramGenerator for AssemblingTestGenerator {
 	fn generate_assembled<'a>(
 		&self,
 		_: &str,
-		_: &'a [super::AssembledArm<'a>],
+		arms: &'a [super::AssembledArm<'a>],
 		_: &'a super::ProgramModules,
 	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
+		// The entry point is named for the arm count, so a shader with another set of arms compiles to another ID.
 		Ok((
 			besl::parser::Node::root_with_children(vec![besl::parser::Node::main_function(Vec::new())]),
-			ShaderGenerationSettings::compute(utils::Extent::square(8)).name("assembled".to_string()),
+			ShaderGenerationSettings::compute(utils::Extent::square(8)).name(format!("assembled_{}", arms.len())),
 		))
 	}
 }
@@ -581,6 +582,49 @@ async fn assembled_shaders_hold_one_arm_per_distinct_material() {
 	let grown = assembled_keys(&resource_storage_backend);
 	assert_eq!(grown.len(), 3, "keys: {grown:?}");
 	assert!(keys.iter().all(|key| grown.contains(key)), "keys: {keys:?}, grown: {grown:?}");
+}
+
+/// A material stored after an assembled shader's bake replaces its compiled shader on the next bake, so a request
+/// for the replaced shader, such as one the renderer made before that bake, fails as not stored.
+#[r#async::test]
+async fn a_replaced_assembled_shader_is_not_stored() {
+	let colors = ["\"White\"", "[0.5, 0.25, 1.0, 1.0]"];
+	let asset_manager = assembling_asset_manager(&colors, false);
+	let resource_storage_backend = asset_manager.memory_storage();
+	let shader_of = || {
+		let assembled = resource_storage_backend
+			.get_resource(ResourceId::new("shaders.uber"))
+			.expect("Expected the assembled shader");
+		crate::from_slice::<super::AssembledShader>(&assembled.resource)
+			.expect("Expected an assembled shader model")
+			.shader
+	};
+
+	bake_variants(&asset_manager, 1).await;
+	asset_manager
+		.bake_if_stale("shaders.uber")
+		.await
+		.expect("Failed to bake the assembled shader");
+	let replaced = shader_of();
+
+	bake_variants(&asset_manager, 2).await;
+	asset_manager
+		.bake_if_stale("shaders.uber")
+		.await
+		.expect("Failed to bake the assembled shader again");
+	assert_ne!(shader_of(), replaced, "a new arm changes the compiled shader");
+
+	let result = asset_manager.bake_if_stale(&replaced).await;
+	assert!(
+		matches!(
+			result,
+			Err(crate::asset::manager::LoadMessages::FailedToBake {
+				error: crate::asset::handler::LoadErrors::RequestedNotStored,
+				..
+			})
+		),
+		"{result:?}"
+	);
 }
 
 /// A renderer that assembles its evaluation shaders keys their arms by the stored variant's static values, and finds

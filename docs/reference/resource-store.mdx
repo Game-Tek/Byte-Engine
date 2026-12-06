@@ -179,8 +179,9 @@ has none.
 | Class | References |
 | --- | --- |
 | `Mesh` | Its skeleton and its material variants. |
-| `Variant` | Its material and every image a variable's value names. |
-| `Material` | Its shaders and every image a parameter's value names. |
+| `Variant` | Its material and every image a variable's value links. |
+| `Material` | Its shaders and every image a parameter's value links. |
+| `Level`, `Prefab` | Every prefab its instances place, then every resource its payloads reference, each as stored. |
 | `Animation` | Its skeleton. |
 | `Flipbook` | Its images. |
 | `MotionDatabase` | Its clips. |
@@ -219,8 +220,8 @@ incompatible and leaves the directory unchanged in every build.
 | `ShaderVariants` | For each variant, its specialization constants sorted by ID, and the byte offset and size of its DXIL. | The DXIL of every variant, one after another. | None | None |
 | `SpecializedShaders` | The IDs of the shaders a `ShaderVariants` is stored for, in ascending order. | None | None | None |
 | `Flipbook` | Frames per second and images. | None | None | Its images. |
-| `Material` | Double-sidedness, alpha mode, coverage, shaders, render model, parameters. | None | None | Its shaders and parameter images. |
-| `Variant` | Parent material, variable values, alpha mode. | None | None | Its material. |
+| `Material` | Double-sidedness, alpha mode, coverage, shaders, render model, parameters; an image parameter holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its shaders; parameter images are linked, not loaded with it. |
+| `Variant` | Parent material, variable values, alpha mode; an image value holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its material; images are linked, not loaded with it. |
 | `Mesh` | Optional skeleton, skin bindings, vertex components, streams, material variants by reference, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
 | `Skeleton` | Nodes with optional names, parents, and rest transforms. | None | None | None |
 | `Animation` | Optional name, skeleton, duration, optional frame rate, per-node curves. | None; curves live in the metadata. | None | Its skeleton. |

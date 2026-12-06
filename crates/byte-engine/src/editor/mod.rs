@@ -1329,7 +1329,7 @@ impl Editor {
 				);
 				(Some(light), light.kind, settings)
 			}
-			_ => (None, "mesh", serde_json::json!({ "resource": entry.label })),
+			_ => (None, "mesh", serde_json::json!({ "resource": { "$resource": entry.label } })),
 		};
 		self.carry_spawned(app, entry.name(), light, kind, settings, held);
 	}

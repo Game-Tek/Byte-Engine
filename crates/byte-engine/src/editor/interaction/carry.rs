@@ -120,7 +120,7 @@ pub(crate) fn placed(position: Point, light: Option<&Light>) -> Transform {
 }
 
 /// Returns the source of a level of one entity named `name` at `transform`, holding the component `kind` with the
-/// payload `settings`, such as a mesh's `{ "resource": … }` or a light's.
+/// payload `settings`, such as a mesh's `{ "resource": { "$resource": … } }` or a light's.
 pub(crate) fn level_source(name: &str, transform: &Transform, kind: &str, settings: serde_json::Value) -> String {
 	serde_json::json!({
 		"entities": [{
@@ -169,11 +169,11 @@ mod tests {
 	#[test]
 	fn the_spawned_level_holds_one_named_entity_with_its_component() {
 		let transform = Transform::from_position(Point::new(1.0, 0.0, 2.0));
-		let settings = serde_json::json!({ "resource": "props/crate.glb" });
+		let settings = serde_json::json!({ "resource": { "$resource": "props/crate.glb" } });
 		let source: serde_json::Value = serde_json::from_str(&level_source("crate", &transform, "mesh", settings)).unwrap();
 		let components = &source["entities"][0]["components"];
 		assert_eq!(components["name"], "crate");
-		assert_eq!(components["mesh"]["resource"], "props/crate.glb");
+		assert_eq!(components["mesh"]["resource"]["$resource"], "props/crate.glb");
 		assert_eq!(components["transform"]["position"], serde_json::json!([1.0, 0.0, 2.0]));
 	}
 

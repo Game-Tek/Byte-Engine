@@ -20,7 +20,7 @@
       }
     },
     "entities": {
-      "description": "The entities of the prefab, in any order. Payloads can refer to a parameter with { \"$parameter\": name }.",
+      "description": "The entities of the prefab, in any order. Payloads can refer to a parameter with { \"$parameter\": name } and to a resource with { \"$resource\": id }.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/entity"

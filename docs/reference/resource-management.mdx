@@ -34,7 +34,8 @@ an asset on demand or prepares it before packaging:
 3. The handler converts source-format data into engine-format metadata and a
    binary payload.
 4. Resource storage publishes the processed result.
-5. The caller receives a typed reference with its dependencies resolved.
+5. The caller receives a typed reference with its dependencies resolved. A
+   [link](#links) stays an ID, which the caller requests when it needs it.
 6. The consuming system reads or streams the payload when it needs the data.
 
 This boundary keeps source-format parsing out of runtime systems. A renderer can
@@ -76,6 +77,27 @@ Resource storage owns persistence and publication. It can choose a physical
 layout or encoding without changing the resource's decoded identity or the
 typed contract seen by consumers.
 
+## Links
+
+A resource names another resource in one of two ways:
+
+| Way | The bake | The stored resource holds | Solving the resource |
+| --- | --- | --- | --- |
+| Dependency | Waits until the named resource is current and reads it. | The named resource's ID and what the bake read of it. | Solves the named resource too. |
+| Link | Starts the named resource's bake and doesn't wait for it. | The named resource's ID only. | Leaves the ID for the consumer to request. |
+
+A resource links what it only needs the ID of, such as the textures of a
+material variant or the meshes a level places. A link follows these rules:
+
+| Rule | Behavior |
+| --- | --- |
+| Start | Baking the linking resource starts the bake of every resource it links, unless that resource is current. A resource the linking bake stores itself isn't baked again. |
+| Waiting | The linking bake finishes without waiting for any linked bake. A request for a linked resource waits for its bake, as any request does. |
+| Failure | A linked bake that fails doesn't fail the linking bake. The request for the linked resource fails. |
+| Freshness | A link isn't an [input](#inputs). Changing a linked resource leaves the linking resource current. |
+| Forcing | A [forced](#requests) request doesn't force the bakes its resource only links. |
+| Release builds | Nothing bakes, so a link names a resource the packaged store already holds. |
+
 ## Freshness
 
 A stored resource is **current** when every input its bake observed still has
@@ -114,7 +136,8 @@ An input is a key and a fingerprint. The key's prefix names its kind.
 | `setting:<name>` | Reads a setting. | The value declared under that name, or zero when none is. | The declared value changes, or the name is no longer declared. |
 
 Checking a `resource` or `query` input first makes the resources it names
-current, which can bake them.
+current, which can bake them. A [link](#links) isn't an input, so checking a
+resource never checks what it links.
 
 ### Settings
 
@@ -145,8 +168,9 @@ debug build resets the store, and a release build refuses to open it.
 | --- | --- |
 | A current resource | Nothing is baked. |
 | A stale resource | The resources its inputs name are made current, then it bakes. |
-| A forced resource | It bakes, and so does every resource its bake uses, each once for the run, whatever their provenance says. No other resource bakes. |
+| A forced resource | It bakes, and so does every resource its bake uses, each once for the run, whatever their provenance says. The resources it links bake only when they're stale. No other resource bakes. |
 | A resource of an [excluded](/docs/reference/assets#excluded-assets) asset | The request fails. A query doesn't match the resource. |
+| A resource that a running bake already stored, before that bake ends | The request waits for that bake to end, then is answered as for any resource that bake stores. It doesn't bake the resource by its own ID. A query can match such a resource while the bake that stores it still runs. |
 
 ## Development and release
 

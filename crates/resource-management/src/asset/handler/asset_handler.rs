@@ -386,6 +386,25 @@ impl<'a> BakeContext<'a> {
 		fingerprint
 	}
 
+	/// Starts making the resource `id` current on the asset workers and returns a [`Link`] to it at once, for a model
+	/// that only stores the ID, such as the image a material variant samples or a mesh a level places.
+	///
+	/// This bake doesn't wait for the linked bake, doesn't record the linked resource as an input, and isn't failed by
+	/// it. A resource this bake stores itself isn't baked again. When the bake reads the resource's contents, call
+	/// [`Self::bake_dependency`] instead. See [links](/docs/reference/resource-management#links).
+	pub fn link(&self, id: &str) -> Link {
+		if !self.stores(id) {
+			self.workers.link(id.to_owned(), self.requested.as_ref());
+		}
+		Link::new(id)
+	}
+
+	/// Returns whether this bake stores `id` itself: the requested ID, or a resource it already stored. Asking the
+	/// workers for one would wait on this very bake.
+	fn stores(&self, id: &str) -> bool {
+		id == self.requested.as_ref() || self.outputs.lock().binary_search_by(|output| output.as_str().cmp(id)).is_ok()
+	}
+
 	/// Bakes a referenced source asset on the asset workers when necessary and returns its stored model.
 	///
 	/// Concurrent calls from one handler bake on separate workers, each in its own arena.
@@ -413,9 +432,8 @@ impl<'a> BakeContext<'a> {
 		};
 
 		let requests = ids.iter().map(|id| async move {
-			// A resource this bake stored itself is read as stored: asking for it would wait on this very bake.
-			let own = id == self.requested.as_ref() || self.outputs.lock().binary_search(id).is_ok();
-			if !own && let Err(error) = self.workers.bake(id, mode, self.dependency_origin()).await {
+			// A resource this bake stored itself is read as stored.
+			if !self.stores(id) && let Err(error) = self.workers.bake(id, mode, self.dependency_origin()).await {
 				self.record_dependency(id, MISSING_RESOURCE);
 				return Err(dependency_load_error(error));
 			}
@@ -720,8 +738,16 @@ impl<'a> BakeContext<'a> {
 	/// among them once the bake returns.
 	fn record_output(&self, id: &str) {
 		let mut outputs = self.outputs.lock();
-		if let Err(index) = outputs.binary_search_by(|existing| existing.as_str().cmp(id)) {
-			outputs.insert(index, id.to_string());
+		let Err(index) = outputs.binary_search_by(|existing| existing.as_str().cmp(id)) else {
+			return;
+		};
+		outputs.insert(index, id.to_string());
+		// Until this bake records its outputs, a request for one waits on this bake; see `running_outputs`.
+		if id != self.requested.as_ref() {
+			self.asset_manager
+				.running_outputs
+				.lock()
+				.insert(id.to_owned(), self.requested.as_ref().to_owned());
 		}
 	}
 
@@ -1012,7 +1038,7 @@ use crate::asset::{
 	storage_backend::AssetVersion,
 };
 use crate::{
-	Model, ProcessedAsset, Reference, ReferenceModel, SerializableResource, StoredModel, asset,
+	Link, Model, ProcessedAsset, Reference, ReferenceModel, SerializableResource, StoredModel, asset,
 	r#async::BoxedFuture,
 	processing::processors::image::ImageProcessor,
 	resource,

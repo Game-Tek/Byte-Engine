@@ -26,7 +26,7 @@ use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
 	image::{Image as ResourceImage, ImagePhotometry},
 	geometry::lightmap::{Lightmap as ResourceLightmap, LightmapInstance},
-	shading::material::{AssembledShader, Value, Variant as ResourceVariant},
+	shading::material::{AssembledShader, ValueModel, Variant as ResourceVariant},
 	geometry::mesh::Mesh,
 	geometry::terrain::Terrain,
 };
@@ -1820,7 +1820,7 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 		.variables
 		.iter()
 		.map(|parameter| match &parameter.value {
-			Value::Image(image) => Some(image.id().to_string()),
+			ValueModel::Image(image) => Some(image.id().to_string()),
 			_ => None,
 		})
 		.collect();
@@ -1853,18 +1853,20 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 }
 
 /// Returns a variant's dynamic parameters with the values it gives them, in declaration order.
-fn dynamic_parameters(variables: &[resource_management::resources::shading::material::VariantVariable]) -> Box<[DynamicParameter]> {
+fn dynamic_parameters(
+	variables: &[resource_management::resources::shading::material::VariantVariableModel],
+) -> Box<[DynamicParameter]> {
 	variables
 		.iter()
 		.filter(|variable| variable.dynamic)
 		.filter_map(|variable| {
 			let default = match &variable.value {
-				Value::Scalar(value) => (*value).into(),
-				Value::Vector2(value) => (*value).into(),
-				Value::Vector3(value) => (*value).into(),
-				Value::Vector4(value) => (*value).into(),
+				ValueModel::Scalar(value) => (*value).into(),
+				ValueModel::Vector2(value) => (*value).into(),
+				ValueModel::Vector3(value) => (*value).into(),
+				ValueModel::Vector4(value) => (*value).into(),
 				// The material handler never bakes a dynamic texture.
-				Value::Image(_) => return None,
+				ValueModel::Image(_) => return None,
 			};
 			Some(DynamicParameter {
 				name: variable.name.clone(),

@@ -849,13 +849,7 @@ async fn references_are_stored_with_the_resource_and_removed_with_it() {
 		variant.variables.push(VariantVariableModel {
 			name: name.to_string(),
 			r#type: "Texture2D".to_string(),
-			value: ValueModel::Image(crate::ReferenceModel::new_serialized(
-				"textures/albedo.png",
-				0,
-				0,
-				Vec::new(),
-				None,
-			)),
+			value: ValueModel::Image(crate::Link::new("textures/albedo.png")),
 			dynamic: false,
 		});
 	}

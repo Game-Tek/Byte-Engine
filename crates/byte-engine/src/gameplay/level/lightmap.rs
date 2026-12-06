@@ -8,8 +8,8 @@ use resource_management::{
 		image::Image,
 		geometry::level::Level,
 		geometry::lightmap::LightmapModel,
-		shading::material::{Shader, VariantModel},
-		geometry::mesh::MeshModel,
+		shading::material::{Shader, ValueModel, Variant, VariantModel},
+		geometry::mesh::{Mesh, MeshModel},
 		shading::pipeline::Pipeline,
 	},
 	types::Gamma,
@@ -100,7 +100,36 @@ impl AssetHandler for LightmapAssetHandler {
 			}
 		}
 		context.bake_dependencies::<MeshModel>(&meshes, 8).await?;
+		// A mesh's variants bake with it, and the trace reads them too.
+		for mesh in &meshes {
+			let mesh = context
+				.request::<Mesh>(mesh)
+				.await
+				.map_err(|_| invalid(&format!("that the mesh '{mesh}' isn't baked")))?;
+			for variant in &mesh.resource().materials {
+				let variant = variant.id();
+				if !materials.iter().any(|known| known == variant.as_ref()) {
+					materials.push(variant.to_string());
+				}
+			}
+		}
 		context.bake_dependencies::<VariantModel>(&materials, 8).await?;
+		// A variant only links its images, so they may still be baking; the trace reads them, so make them current.
+		let mut textures = Vec::new();
+		for variant in &materials {
+			let variant = context
+				.request::<Variant>(variant)
+				.await
+				.map_err(|_| invalid(&format!("that the material '{variant}' isn't baked")))?;
+			for variable in &variant.resource().variables {
+				if let ValueModel::Image(image) = &variable.value
+					&& !textures.iter().any(|known: &String| known == image.id().as_ref())
+				{
+					textures.push(image.id().to_string());
+				}
+			}
+		}
+		context.bake_dependencies::<Image>(&textures, 8).await?;
 		if let Some(environment) = &bead.environment {
 			context.bake_dependency::<Image>(environment).await?;
 		}
@@ -318,8 +347,8 @@ mod tests {
 	const LEVEL: &str = r#"{ entities: [
 		{ components: { name: "sun", directional_light: { color: { kelvin: 5500 }, intensity: { illuminance: { lux: 1000 } } } } },
 		{ components: { transform: { position: [0, 0, 2] }, mesh: { box: { half_extents: [1, 1, 1] } } } },
-		{ components: { mesh: { resource: "crate.glb" }, team: 3 } },
-		{ components: { lightmap: "arena.lightmap.bead" } },
+		{ components: { mesh: { resource: { "$resource": "crate.glb" } }, team: 3 } },
+		{ components: { lightmap: { "$resource": "arena.lightmap.bead" } } },
 	] }"#;
 
 	#[test]

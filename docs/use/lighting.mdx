@@ -508,14 +508,14 @@ Vulkan. The application that reads the lightmap doesn't.
    ```json5
    {
      entities: [
-       { components: { mesh: { resource: "sponza/Sponza.gltf" } } },
+       { components: { mesh: { resource: { "$resource": "sponza/Sponza.gltf" } } } },
        {
          components: {
            transform: { orientation: [0.604, 0.302, 0, 0.738] },
            directional_light: { color: { kelvin: 6000 }, intensity: { illuminance: { lux: 100000 } } },
          },
        },
-       { components: { lightmap: "sponza.lightmap.bead" } },
+       { components: { lightmap: { "$resource": "sponza.lightmap.bead" } } },
      ],
    }
    ```

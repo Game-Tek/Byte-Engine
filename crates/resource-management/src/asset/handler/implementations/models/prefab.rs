@@ -6,7 +6,7 @@
 use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
-	models::level::{EntitySource, LaidOut, Object, Value, lay_out, parse, write_plain_value},
+	models::level::{EntitySource, LaidOut, Object, Value, lay_out, parse, start_linked_bakes, write_plain_value},
 };
 use crate::{
 	ProcessedAsset,
@@ -38,6 +38,7 @@ impl AssetHandler for PrefabAssetHandler {
 			log::error!("Prefab '{}' could not be baked. {cause}", id.as_ref());
 			LoadErrors::FailedToProcess
 		})?;
+		start_linked_bakes(&context, &prefab.level);
 		context.store_owned(ProcessedAsset::new(id, prefab), payload).await.map(drop)
 	}
 }

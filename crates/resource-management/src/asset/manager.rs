@@ -28,6 +28,10 @@ pub struct AssetManager {
 	pub(in crate::asset) resource_storage_backend: Box<dyn DynResourceStorageBackend>,
 	/// The bake of each ID that runs now, which later requests for the ID wait on instead of baking it again.
 	in_flight_bakes: Mutex<HashMap<String, announcement::Announcement<Result<BakeOutcome, LoadMessages>>>>,
+	/// The ID of the running bake that stored each resource, until that bake records it. A query can find such a
+	/// resource before its record says who stores it, so a request for it waits on this bake instead of baking it by
+	/// its own ID.
+	pub(in crate::asset) running_outputs: Mutex<HashMap<String, String>>,
 	bake_memory_budget: Option<BakeMemoryBudget>,
 	/// The bakes running and ended, reported to the reporter set with [`AssetManager::set_bake_reporter`].
 	bakes: BakeTracker,
@@ -74,11 +78,11 @@ pub struct AssetManager {
 pub(crate) enum BakeOrigin<'b> {
 	/// A bake requested through [`AssetWorkers`]; it waits for memory admission and makes its outputs durable.
 	Root,
-	/// A root the manager checks again after source files changed. It is a [`Self::Root`], except that the change that
-	/// asked for it already discarded the earlier freshness checks, once for every root it checks. Only development
-	/// builds watch sources.
-	#[cfg_attr(not(debug_assertions), allow(dead_code))]
-	Recheck,
+	/// A root that nobody waits on, started by something that already discarded the earlier freshness checks: a root
+	/// the manager checks again after source files changed, or a resource a bake [links](crate::Link). It is a
+	/// [`Self::Root`], except that it keeps the checks, so a level that links a thousand meshes doesn't check each
+	/// dependency a thousand times.
+	Background,
 	/// A dependency of a running bake or freshness check; it shares the parent's memory lease and leaves durability
 	/// to the root. `ancestors` are the IDs waiting on it, outermost first, which it never waits on in turn.
 	Dependency {
@@ -97,7 +101,7 @@ impl<'b> BakeOrigin<'b> {
 	fn rebind<'c>(self, manager: &'c AssetManager) -> BakeOrigin<'c> {
 		match self {
 			BakeOrigin::Root => BakeOrigin::Root,
-			BakeOrigin::Recheck => BakeOrigin::Recheck,
+			BakeOrigin::Background => BakeOrigin::Background,
 			BakeOrigin::Dependency { memory, ancestors } => BakeOrigin::Dependency {
 				memory: memory.and_then(|lease| Some(lease.rebind(manager.bake_memory_budget.as_ref()?))),
 				ancestors,
@@ -212,6 +216,7 @@ impl AssetManager {
 			storage_backend,
 			resource_storage_backend,
 			in_flight_bakes: Mutex::new(HashMap::with_capacity_and_hasher(32, Default::default())),
+			running_outputs: Mutex::new(HashMap::default()),
 			bake_memory_budget: None,
 			bakes: BakeTracker::default(),
 			roots_in_flight: AtomicUsize::new(0),
@@ -707,6 +712,31 @@ impl Drop for InFlightBakeCleanup<'_> {
 	}
 }
 
+/// The `RunningOutputsCleanup` struct forgets which resources a bake stored once it ends, whether it recorded them,
+/// failed, or was cancelled, so later requests for them read their records instead of waiting on it.
+struct RunningOutputsCleanup<'m> {
+	manager: &'m AssetManager,
+	producer: &'m str,
+	/// What the bake stored, which are the only entries it can have added.
+	outputs: &'m Mutex<Vec<String>>,
+}
+
+impl Drop for RunningOutputsCleanup<'_> {
+	fn drop(&mut self) {
+		let outputs = self.outputs.lock();
+		if outputs.is_empty() {
+			return;
+		}
+		let mut running = self.manager.running_outputs.lock();
+		for output in outputs.iter() {
+			// Another bake may have stored the same ID since; its entry stays.
+			if running.get(output).is_some_and(|producer| producer == self.producer) {
+				running.remove(output);
+			}
+		}
+	}
+}
+
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct HotReloadState {
@@ -877,7 +907,7 @@ impl<'s> AssetWorkers<'s> {
 	async fn reload_resource(self, id: String) {
 		// Enter the shared bake registry so a resource several changed roots use is rebuilt once.
 		let current = self
-			.dispatch_bake_in_scope(&id, BakeMode::IfStale, BakeOrigin::Recheck)
+			.dispatch_bake_in_scope(&id, BakeMode::IfStale, BakeOrigin::Background)
 			.await
 			.is_ok();
 
@@ -961,24 +991,25 @@ impl<'s> AssetWorkers<'s> {
 			});
 		}
 
+		// A resource that a running bake already stored has no record of who stores it yet, so baking its own ID would
+		// bake it again or fail. Wait for that bake to record it, unless that bake is waiting on this request.
+		let listener = (self.manager.running_outputs.lock().get(id))
+			.filter(|producer| !origin.waits_on(producer))
+			.and_then(|producer| self.manager.in_flight_listener(producer));
+		if let Some(listener) = listener {
+			let _ = listener.listen().await;
+		}
+
 		// What the store held when this request came, which the bake that answers it must have seen.
 		let requested_at = self.manager.store_generation.load(Ordering::Acquire);
 
-		// Bind the listener first so the registry lock is released before waiting on the leader.
-		let listener = self
-			.manager
-			.in_flight_bakes
-			.lock()
-			.get(id)
-			.map(announcement::Announcement::listener);
-
-		if let Some(notification) = listener
+		if let Some(notification) = self.manager.in_flight_listener(id)
 			&& let Some(result) = self.follow(id, notification, requested_at).await
 		{
 			return result;
 		}
 
-		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Recheck);
+		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Background);
 
 		// Without a caller's promise that sources hold still, each root request starts from fresh checks. A running
 		// watcher is no such promise: it only brings a check forward, so the next request finds a change it missed.
@@ -1006,11 +1037,11 @@ impl<'s> AssetWorkers<'s> {
 		origin: BakeOrigin<'s>,
 		requested_at: u64,
 	) -> Result<BakeOutcome, LoadMessages> {
-		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Recheck);
+		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Background);
 
 		let (dependency_memory, mut ancestors) = match origin {
 			BakeOrigin::Dependency { memory, ancestors } => (memory, ancestors),
-			BakeOrigin::Root | BakeOrigin::Recheck => (None, Vec::new()),
+			BakeOrigin::Root | BakeOrigin::Background => (None, Vec::new()),
 		};
 		ancestors.push(id.to_owned());
 		// Retry followers whose leader observed an older store, retaining the root admission rule.
@@ -1206,6 +1237,12 @@ impl<'s> AssetWorkers<'s> {
 		// Everything the handler observes during this invocation becomes the provenance of what it stores.
 		let inputs = Mutex::new(Vec::new());
 		let outputs = Mutex::new(Vec::new());
+		// Dropped when the bake returns, after the record of its outputs is written, or when it ends in any other way.
+		let _running_outputs = RunningOutputsCleanup {
+			manager: self.manager,
+			producer: id.as_ref(),
+			outputs: &outputs,
+		};
 
 		let tracking_storage_backend = TrackingStorageBackend {
 			inner: self.manager.storage_backend.as_ref(),
@@ -1283,7 +1320,8 @@ impl<'s> AssetWorkers<'s> {
 
 		result?;
 
-		let outputs = outputs.into_inner();
+		// A copy, since the running-outputs guard still reads the list to forget it once the record is written.
+		let outputs = outputs.lock().clone();
 		let mut inputs = inputs.into_inner();
 		// What the bake read back of its own resources is no input: it is the result.
 		inputs.retain(
@@ -1593,6 +1631,12 @@ impl AssetManager {
 		Ok((ids, fingerprint))
 	}
 
+	/// Returns a listener on the running bake of `id`, if one runs. The registry lock is released before it returns, so
+	/// the caller can wait on the listener.
+	fn in_flight_listener(&self, id: &str) -> Option<announcement::Listener<Result<BakeOutcome, LoadMessages>>> {
+		self.in_flight_bakes.lock().get(id).map(announcement::Announcement::listener)
+	}
+
 	/// Registers one requested resource before it is submitted to a worker.
 	fn register_bake(&self, id: &str) -> InFlightBakeRole<'_> {
 		let mut registry = self.in_flight_bakes.lock();
@@ -1729,6 +1773,9 @@ pub(crate) trait BakeDispatch {
 		query: &'b crate::resource::storage_backend::Query,
 		origin: BakeOrigin<'b>,
 	) -> BoxedFuture<'b, Result<(Vec<String>, u64), ()>>;
+
+	/// Makes `id`, which the resource `linker` links, current on the workers without anyone waiting for it.
+	fn link(&self, id: String, linker: &str);
 }
 
 impl BakeDispatch for AssetWorkers<'_> {
@@ -1748,6 +1795,22 @@ impl BakeDispatch for AssetWorkers<'_> {
 		origin: BakeOrigin<'b>,
 	) -> BoxedFuture<'b, Result<(Vec<String>, u64), ()>> {
 		Box::pin(AssetWorkers::query_matches(self, query, origin.rebind(self.manager)))
+	}
+
+	fn link(&self, id: String, linker: &str) {
+		let linker = linker.to_owned();
+		// Nobody waits on the bake: whoever requests the resource follows it, and the workers finish it before they stop.
+		drop(self.spawn(move |workers| async move {
+			let result = workers.dispatch_bake_in_scope(&id, BakeMode::IfStale, BakeOrigin::Background).await;
+			// The dispatch already warned about an excluded asset.
+			if let Err(error) = result
+				&& !matches!(error, LoadMessages::Excluded { .. })
+			{
+				log::warn!(
+					"Resource '{id}', which '{linker}' links, could not be baked: {error:?}. The most likely cause is an error its own bake reports, or a wrong ID in '{linker}'. Fix the errors the bake of '{id}' reports, or the ID in '{linker}'."
+				);
+			}
+		}));
 	}
 }
 

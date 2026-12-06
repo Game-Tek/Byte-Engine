@@ -37,6 +37,8 @@
             "body": { "$ref": "#/$defs/body" },
             "navigation_area": { "$ref": "#/$defs/navigation_area" },
             "hinge": { "$ref": "#/$defs/hinge" },
+            "lightmap": { "description": "A lightmap baked from this level.", "$ref": "#/$defs/resource_reference" },
+            "terrain": { "description": "A terrain asset to draw.", "$ref": "#/$defs/resource_reference" },
             "waypoint": { "description": "Marks the entity's transform as a view tools can go to.", "type": "object", "additionalProperties": false }
           }
         }
@@ -63,6 +65,13 @@
       "additionalProperties": false,
       "properties": { "$entity": { "type": "string", "minLength": 1 } }
     },
+    "resource_reference": {
+      "description": "A resource, by ID. Baking the level starts the resource's bake.",
+      "type": "object",
+      "required": ["$resource"],
+      "additionalProperties": false,
+      "properties": { "$resource": { "type": "string", "minLength": 1 } }
+    },
     "transform": {
       "description": "A transform relative to the spawn's placement, which is the world unless the application places the spawn. A missing field takes the identity's value.",
       "type": "object",
@@ -76,7 +85,7 @@
     "mesh": {
       "description": "A mesh resource or a generated shape.",
       "oneOf": [
-        { "type": "object", "required": ["resource"], "additionalProperties": false, "properties": { "resource": { "description": "A mesh resource ID.", "type": "string", "minLength": 1 } } },
+        { "type": "object", "required": ["resource"], "additionalProperties": false, "properties": { "resource": { "description": "A mesh resource.", "$ref": "#/$defs/resource_reference" } } },
         {
           "type": "object", "required": ["box"], "additionalProperties": false,
           "properties": {
@@ -84,7 +93,7 @@
               "type": "object", "required": ["half_extents"], "additionalProperties": false,
               "properties": {
                 "half_extents": { "$ref": "#/$defs/extents3" },
-                "material": { "description": "A material resource ID.", "type": "string" },
+                "material": { "description": "A material resource.", "$ref": "#/$defs/resource_reference" },
                 "meter_uvs": { "description": "Tiles textures once per meter.", "type": "boolean" }
               }
             }
@@ -99,7 +108,7 @@
           "properties": {
             "capsule": {
               "type": "object", "required": ["radius", "height"], "additionalProperties": false,
-              "properties": { "radius": { "$ref": "#/$defs/length" }, "height": { "$ref": "#/$defs/length" }, "material": { "type": "string" } }
+              "properties": { "radius": { "$ref": "#/$defs/length" }, "height": { "$ref": "#/$defs/length" }, "material": { "$ref": "#/$defs/resource_reference" } }
             }
           }
         }

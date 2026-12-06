@@ -639,11 +639,12 @@ async fn stale_sources_names_only_the_changed_and_removed_sources() {
 
 /// The `ScriptedAssetHandler` struct bakes `.script` sources whose lines say what the bake does, so a test builds
 /// any bake graph from source files: `dep <id>` bakes a dependency, `try <id>` bakes one and carries on when it
-/// fails, `setting <name>` reads a setting, `query` gathers every stored `TestVariant`, `list <pattern>` lists
-/// sources, `load <id>` reads a stored resource through the bake's resource manager, `out <fragment>` stores
-/// another resource, `variant` stores the requested resource as a `TestVariant`,
-/// `payload <text>` sets the stored bytes, `wait <milliseconds>` sleeps, and `fail` fails the bake. A line that starts with `at <fragment>` only
-/// runs for the ID with that fragment, or with `at -` for the ID without one. Other lines do nothing.
+/// fails, `link <id>` links a resource, `setting <name>` reads a setting, `query` gathers every stored
+/// `TestVariant`, `list <pattern>` lists sources, `load <id>` reads a stored resource through the bake's resource
+/// manager, `out <fragment>` stores another resource, `variant` stores the requested resource as a `TestVariant`,
+/// `payload <text>` sets the stored bytes, `wait <milliseconds>` sleeps, and `fail` fails the bake. A line that
+/// starts with `at <fragment>` only runs for the ID with that fragment, or with `at -` for the ID without one.
+/// Other lines do nothing.
 #[derive(Default)]
 struct ScriptedAssetHandler {
 	/// How many times each ID was baked.
@@ -689,6 +690,9 @@ impl AssetHandler for ScriptedAssetHandler {
 				}
 				"try" => {
 					let _ = context.bake_dependency::<TestResource>(argument).await;
+				}
+				"link" => {
+					context.link(argument);
 				}
 				"setting" => {
 					context.setting(argument);
@@ -790,6 +794,113 @@ impl Scripted {
 	async fn stored(&self, id: &str) -> bool {
 		self.resources().read(ResourceId::new(id)).await.is_some()
 	}
+}
+
+/// A query can find a resource that another bake stored while that bake still runs, before its record says who stores
+/// it. A request for the resource waits for that bake instead of baking the resource by its own ID.
+#[r#async::test]
+async fn a_resource_a_running_bake_stored_waits_for_that_bake() {
+	let scripted = Scripted::new();
+	// Baking the part by its own ID fails, so only the container's bake can store it.
+	scripted
+		.sources()
+		.add_file("container.script", b"at - out part\nat - wait 500\nat part fail");
+
+	let part = scripted.manager.with_workers(async |workers| {
+		let container = workers.bake_if_stale("container.script");
+		let part = async {
+			// Ask once the container stored the part and still runs.
+			while !scripted.stored("container.script#part").await {
+				compio::time::sleep(Duration::from_millis(5)).await;
+			}
+			workers.bake_if_stale("container.script#part").await
+		};
+		let (container, part) = std::future::join!(container, part).await;
+		container.unwrap();
+		part
+	});
+
+	assert!(part.is_ok(), "{part:?}");
+	assert_eq!(scripted.bakes("container.script#part"), 0, "the part is the container's to store");
+}
+
+#[r#async::test]
+async fn a_linked_resource_bakes_without_the_linker_waiting_for_it() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("parent.script", b"link child.script");
+	// Long enough that the parent returns first even on a busy machine.
+	scripted.sources().add_file("child.script", b"wait 1500");
+
+	let child_stored_when_parent_returned = scripted
+		.manager
+		.with_workers(async |workers| {
+			workers.bake_if_stale("parent.script").await.unwrap();
+			scripted.stored("child.script").await
+		});
+
+	assert!(!child_stored_when_parent_returned, "the parent should not wait for what it links");
+	assert!(scripted.stored("child.script").await, "the workers finish the linked bake before they stop");
+}
+
+#[r#async::test]
+async fn a_linked_resource_is_not_an_input_of_the_linker() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("parent.script", b"link child.script");
+	scripted.sources().add_file("child.script", b"payload first");
+
+	scripted.manager.bake_if_stale("parent.script").await.unwrap();
+	scripted.sources().add_file("child.script", b"payload second");
+	scripted.manager.bake_if_stale("parent.script").await.unwrap();
+
+	assert_eq!(scripted.bakes("parent.script"), 1, "a changed link leaves the linker current");
+	scripted.manager.bake_if_stale("child.script").await.unwrap();
+	assert_eq!(scripted.bakes("child.script"), 2, "a request for the linked resource bakes it again");
+}
+
+#[r#async::test]
+async fn a_linked_resource_that_fails_leaves_the_linker_baked() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("parent.script", b"link child.script");
+	scripted.sources().add_file("child.script", b"fail");
+
+	scripted.manager.bake_if_stale("parent.script").await.unwrap();
+
+	assert!(scripted.stored("parent.script").await);
+	assert!(!scripted.stored("child.script").await);
+}
+
+#[r#async::test]
+async fn a_resource_two_bakes_link_bakes_once() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("first.script", b"link child.script");
+	scripted.sources().add_file("second.script", b"link child.script");
+	scripted.sources().add_file("child.script", b"wait 50");
+
+	scripted.manager.with_workers(async |workers| {
+		let (first, second) = std::future::join!(
+			workers.bake_if_stale("first.script"),
+			workers.bake_if_stale("second.script")
+		)
+		.await;
+		first.unwrap();
+		second.unwrap();
+	});
+
+	assert_eq!(scripted.bakes("child.script"), 1);
+}
+
+#[r#async::test]
+async fn a_forced_rebuild_does_not_force_what_it_links() {
+	let first = Scripted::new();
+	first.sources().add_file("parent.script", b"link child.script");
+	first.sources().add_file("child.script", b"payload child");
+	first.manager.bake_if_stale("parent.script").await.unwrap();
+
+	let forced = first.next(|_| {});
+	forced.manager.rebuild("parent.script").await.unwrap();
+
+	assert_eq!(forced.bakes("parent.script"), 1);
+	assert_eq!(forced.bakes("child.script"), 0, "a current linked resource isn't baked again");
 }
 
 #[r#async::test]

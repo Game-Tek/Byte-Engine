@@ -280,7 +280,7 @@ fn material_layout(
 	id: &str,
 	material: &resource_management::resources::shading::material::Material,
 ) -> Result<UiMaterialLayout, String> {
-	use resource_management::resources::shading::material::Value;
+	use resource_management::resources::shading::material::ValueModel;
 
 	let docs = crate::online_docs_url(UI_MATERIAL_DOCS_PATH);
 	if material.domain != UI_DOMAIN {
@@ -303,11 +303,11 @@ fn material_layout(
 		.iter()
 		.filter_map(|parameter| {
 			let value = match parameter.value {
-				Value::Scalar(value) => value.into(),
-				Value::Vector2(value) => value.into(),
-				Value::Vector3(value) => value.into(),
-				Value::Vector4(value) => value.into(),
-				Value::Image(_) => return None,
+				ValueModel::Scalar(value) => value.into(),
+				ValueModel::Vector2(value) => value.into(),
+				ValueModel::Vector3(value) => value.into(),
+				ValueModel::Vector4(value) => value.into(),
+				ValueModel::Image(_) => return None,
 			};
 			Some((parameter.name.clone(), value))
 		})

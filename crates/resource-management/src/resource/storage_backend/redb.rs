@@ -968,9 +968,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 			return Ok(None);
 		};
 
-		crate::from_slice::<(String, Provenance)>(record.value())
-			.map(|(_, provenance)| Some(provenance))
-			.map_err(|error| provenance_error("read", &error))
+		decode_provenance(record.value()).map(|(_, provenance)| Some(provenance))
 	}
 
 	#[cfg(debug_assertions)]
@@ -1070,7 +1068,11 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		hasher.finish()
 	}
 
-	fn write_provenance(&self, id: crate::ResourceId<'_>, provenance: &Provenance) -> Result<(), String> {
+	fn update_provenance(
+		&self,
+		id: crate::ResourceId<'_>,
+		update: &mut dyn FnMut(&mut Provenance) -> bool,
+	) -> Result<(), String> {
 		let mut write = match &self.db {
 			RedbDatabase::Writable(db) => db.begin_write().map_err(|error| provenance_error("write", &error))?,
 			RedbDatabase::ReadOnly(_) => {
@@ -1084,20 +1086,13 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		write
 			.set_durability(redb::Durability::None)
 			.map_err(|error| provenance_error("write", &error))?;
-		let key = ResourceId::from(id.as_ref());
 		{
 			let mut table = write
 				.open_table(RESOURCE_PROVENANCE_TABLE)
 				.map_err(|error| provenance_error("write", &error))?;
-			if provenance.is_empty() {
-				table.remove(&key).map_err(|error| provenance_error("write", &error))?;
-			} else {
-				// The ID is kept with the record because a bake that didn't finish has no resource record to name it.
-				let serialized =
-					crate::to_vec(&(id.to_string(), provenance.clone())).map_err(|error| provenance_error("write", &error))?;
-				table
-					.insert(&key, serialized.as_slice())
-					.map_err(|error| provenance_error("write", &error))?;
+			if !update_provenance_in(&mut table, id.as_ref(), update)? {
+				drop(table);
+				return write.abort().map_err(|error| provenance_error("write", &error));
 			}
 		}
 
@@ -1174,6 +1169,8 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 		output: ResourceWriteOutput,
 		allocator: &dyn std::alloc::Allocator,
 	) -> Result<SerializableResource, ()> {
+		let mut resource = resource;
+		let producer = resource.take_producer();
 		let hash = output.hash();
 		let size = output.size();
 		let prepared_stored_size = output.stored_size();
@@ -1253,6 +1250,16 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 				let _ = packed_offsets.remove(&resource_id);
 			}
 			insert_indexes(&mut class_table, &mut property_table, &resource, resource_id.0);
+
+			// In the same write as the resource, so a query never finds it before the records that tie it to its producer.
+			if let Some(producer) = &producer {
+				let mut provenance_table = write.open_table(RESOURCE_PROVENANCE_TABLE).map_err(|_| ())?;
+				update_provenance_in(&mut provenance_table, resource.id(), &mut |record| record.add_producer(producer))
+					.and_then(|_| {
+						update_provenance_in(&mut provenance_table, producer, &mut |record| record.add_output(resource.id()))
+					})
+					.map_err(|error| log::warn!("{error}"))?;
+			}
 
 			#[cfg(debug_assertions)]
 			{
@@ -1632,7 +1639,39 @@ fn store_open_error(base_path: &Path, action: &'static str, error: impl Into<red
 	}
 }
 
-/// Creates a consistent storage error for one REDB clear step.
+/// Applies `update` to the record of `id` in `table`, starting from an empty one, and removes a record it leaves
+/// empty. Returns whether `update` changed the record; an unchanged one isn't written. Inside one write transaction,
+/// so no other write lands between the read and the write back.
+fn update_provenance_in(
+	table: &mut redb::Table<[u8; 16], &[u8]>,
+	id: &str,
+	update: &mut dyn FnMut(&mut Provenance) -> bool,
+) -> Result<bool, String> {
+	let key = ResourceId::from(id);
+	let (stored_id, mut record) = match table.get(&key).map_err(|error| provenance_error("read", &error))? {
+		Some(stored) => decode_provenance(stored.value())?,
+		None => (id.to_owned(), Provenance::default()),
+	};
+	if !update(&mut record) {
+		return Ok(false);
+	}
+	if record.is_empty() {
+		table.remove(&key).map_err(|error| provenance_error("write", &error))?;
+	} else {
+		// The ID is kept with the record because a bake that didn't finish has no resource record to name it.
+		let serialized = crate::to_vec(&(stored_id, record)).map_err(|error| provenance_error("write", &error))?;
+		table
+			.insert(&key, serialized.as_slice())
+			.map_err(|error| provenance_error("write", &error))?;
+	}
+	Ok(true)
+}
+
+/// Decodes a stored provenance record into the ID it was written for and the record.
+fn decode_provenance(bytes: &[u8]) -> Result<(String, Provenance), String> {
+	crate::from_slice(bytes).map_err(|error| provenance_error("read", &error))
+}
+
 /// Builds the error for a provenance record that couldn't be read or written.
 fn provenance_error(action: &str, error: &dyn std::fmt::Display) -> String {
 	format!(

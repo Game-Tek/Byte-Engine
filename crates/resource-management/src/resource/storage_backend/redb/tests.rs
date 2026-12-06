@@ -184,6 +184,37 @@ async fn clear_removes_all_resources_and_keeps_each_storage_mode_reusable() {
 	}
 }
 
+#[crate::r#async::test]
+async fn a_resource_stored_with_a_producer_is_tied_to_it_in_both_records() {
+	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
+		let backend = backend_with_mode(storage_mode);
+		let id = crate::ResourceId::new("model.fbx#materials/0.variant");
+		// Another bake already stores the resource, and its record says so.
+		backend
+			.update_provenance(id, &mut |record| record.add_producer("other.fbx"))
+			.unwrap();
+
+		for _ in 0..2 {
+			let mut resource = ProcessedAsset::new(
+				id,
+				MockMaterialModel {
+					group: "opaque".into(),
+					tag: "variant".into(),
+				},
+			);
+			resource.set_producer("model.fbx");
+			backend.store(resource, b"variant").await.unwrap();
+		}
+
+		let record = backend.read_provenance(id).unwrap().unwrap();
+		assert_eq!(record.producers(), ["model.fbx", "other.fbx"]);
+		let producer = backend.read_provenance(crate::ResourceId::new("model.fbx")).unwrap().unwrap();
+		assert_eq!(producer.outputs(), [id.as_ref()]);
+
+		std::fs::remove_dir_all(&backend.base_path).unwrap();
+	}
+}
+
 #[test]
 fn direct_texture_selection_excludes_environment_images() {
 	use crate::{

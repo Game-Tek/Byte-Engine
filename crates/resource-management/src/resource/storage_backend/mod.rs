@@ -143,10 +143,12 @@ pub trait WriteStorageBackend: Sync + Send {
 		0
 	}
 
-	/// Replaces what the store remembers about how `id` came to be stored. An empty record removes it.
+	/// Changes what the store remembers about how `id` came to be stored, starting from an empty record when it
+	/// remembers nothing. No other change to the record lands between reading it and writing it back. `update` returns
+	/// whether it changed the record, and an unchanged record isn't written. A record it leaves empty is removed.
 	///
 	/// The record needs no resource with that ID. [`Self::delete`] removes it with the resource.
-	fn write_provenance(&self, id: ResourceId<'_>, provenance: &Provenance) -> Result<(), String>;
+	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String>;
 
 	/// Replaces development-time bake messages without creating a resource entry.
 	#[cfg(debug_assertions)]
@@ -177,7 +179,7 @@ pub trait DynWriteStorageBackend: Send + Sync {
 		data: &'a [u8],
 		allocator: &'a dyn std::alloc::Allocator,
 	) -> BoxedFuture<'a, Result<SerializableResource, ()>>;
-	fn write_provenance(&self, id: ResourceId<'_>, provenance: &Provenance) -> Result<(), String>;
+	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String>;
 	fn settings_fingerprint(&self) -> u64;
 	#[cfg(debug_assertions)]
 	fn replace_trace(&self, _: ResourceId<'_>, _: &[crate::ResourceTraceItem]) -> Result<(), String> {
@@ -360,8 +362,8 @@ impl<T: WriteStorageBackend> DynWriteStorageBackend for T {
 		Box::pin(WriteStorageBackend::store_in(self, resource, data, allocator))
 	}
 
-	fn write_provenance(&self, id: ResourceId<'_>, provenance: &Provenance) -> Result<(), String> {
-		WriteStorageBackend::write_provenance(self, id, provenance)
+	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String> {
+		WriteStorageBackend::update_provenance(self, id, update)
 	}
 
 	fn settings_fingerprint(&self) -> u64 {

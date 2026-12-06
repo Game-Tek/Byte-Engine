@@ -79,6 +79,7 @@ fn stored_asset(metadata: &[u8]) -> ProcessedAsset {
 		#[cfg(debug_assertions)]
 		references: Vec::new(),
 		compression: crate::resource::ResourceCompressionPolicy::Enabled,
+		producer: None,
 	}
 }
 
@@ -206,13 +207,8 @@ impl WriteStorageBackend for MemoryStorageBackend {
 		}
 	}
 
-	fn write_provenance(&self, id: ResourceId<'_>, provenance: &Provenance) -> Result<(), String> {
-		let mut records = self.provenance.lock();
-		if provenance.is_empty() {
-			records.remove(id.as_ref());
-		} else {
-			records.insert(id.to_string(), provenance.clone());
-		}
+	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String> {
+		update_record(&mut self.provenance.lock(), id.as_ref(), update);
 		Ok(())
 	}
 
@@ -237,7 +233,9 @@ impl ResourceTransactionCommit for MemoryStorageBackend {
 		output: ResourceWriteOutput,
 		allocator: &dyn std::alloc::Allocator,
 	) -> Result<SerializableResource, ()> {
+		let mut resource = resource;
 		let id = resource.id().to_string();
+		let producer = resource.take_producer();
 		let hash = output.hash();
 		let size = output.size();
 		let stored_size = output.stored_size();
@@ -246,12 +244,37 @@ impl ResourceTransactionCommit for MemoryStorageBackend {
 		let container = resource.into_serializable(hash, size, stored_size, encoding);
 		let serialized_container = crate::to_vec_in(&container, allocator).map_err(|_| ())?;
 
-		self.resources
-			.lock()
-			.insert(id, (serialized_container.to_vec().into(), data.into_boxed_slice()));
+		let stored = (serialized_container.to_vec().into(), data.into_boxed_slice());
+
+		// The records lock first and stay locked, so a reader that finds the resource finds them too.
+		let records = producer.as_ref().map(|producer| {
+			let mut records = self.provenance.lock();
+			update_record(&mut records, &id, &mut |record| record.add_producer(producer));
+			update_record(&mut records, producer, &mut |record| record.add_output(&id));
+			records
+		});
+		self.resources.lock().insert(id, stored);
+		drop(records);
 
 		Ok(container)
 	}
 }
 
 impl StorageBackend for MemoryStorageBackend {}
+
+/// Applies `update` to the record of `id` in `records`, starting from an empty one, and removes a record it leaves empty.
+fn update_record(records: &mut HashMap<String, Provenance>, id: &str, update: &mut dyn FnMut(&mut Provenance) -> bool) {
+	match records.get_mut(id) {
+		Some(record) => {
+			if update(record) && record.is_empty() {
+				records.remove(id);
+			}
+		}
+		None => {
+			let mut record = Provenance::default();
+			if update(&mut record) && !record.is_empty() {
+				records.insert(id.to_owned(), record);
+			}
+		}
+	}
+}

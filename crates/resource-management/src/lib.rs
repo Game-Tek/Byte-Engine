@@ -143,6 +143,9 @@ pub struct ProcessedAsset {
 	#[cfg(debug_assertions)]
 	references: Vec<String>,
 	compression: resource::ResourceCompressionPolicy,
+	/// The ID of the bake that stores this resource besides the one it was asked for, if any. The store records it in
+	/// the same write that publishes the resource; see [`Self::take_producer`].
+	producer: Option<String>,
 }
 
 impl ProcessedAsset {
@@ -161,6 +164,7 @@ impl ProcessedAsset {
 			#[cfg(debug_assertions)]
 			references: unique_references(resource.references()),
 			compression: resource::ResourceCompressionPolicy::Enabled,
+			producer: None,
 		}
 	}
 
@@ -184,6 +188,22 @@ impl ProcessedAsset {
 	#[cfg(debug_assertions)]
 	pub(crate) fn references(&self) -> &[String] {
 		&self.references
+	}
+
+	/// Names `producer` as the bake that stores this resource as one of its other outputs.
+	///
+	/// A query can find the resource as soon as it is stored, so the record that sends a request for it to its
+	/// producer must appear with it, not when the producer's bake ends.
+	pub(crate) fn set_producer(&mut self, producer: &str) {
+		self.producer = Some(producer.to_owned());
+	}
+
+	/// Takes the ID of the bake that stores this resource besides the one it was asked for, if any.
+	///
+	/// A storage backend records it in the same write that publishes the resource: the producer among the resource's
+	/// producers, and the resource among the producer's outputs.
+	pub fn take_producer(&mut self) -> Option<String> {
+		self.producer.take()
 	}
 
 	/// Returns the stable ID that storage must publish for this resource.
@@ -247,6 +267,7 @@ impl ProcessedAsset {
 			#[cfg(debug_assertions)]
 			references: Vec::new(),
 			compression: resource::ResourceCompressionPolicy::Enabled,
+			producer: None,
 		}
 	}
 

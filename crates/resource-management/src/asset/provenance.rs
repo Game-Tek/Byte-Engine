@@ -106,6 +106,20 @@ pub(crate) fn upsert_input(inputs: &mut Vec<BakeInput>, input: BakeInput) {
 	}
 }
 
+/// Inserts `id` into the sorted `ids` unless it is there already, and returns whether it inserted it.
+///
+/// Lists of IDs in a record, and the outputs a running bake collects, stay sorted and hold each ID once, so readers
+/// look an ID up with a binary search.
+pub(crate) fn insert_sorted(ids: &mut Vec<String>, id: &str) -> bool {
+	match ids.binary_search_by(|existing| existing.as_str().cmp(id)) {
+		Ok(_) => false,
+		Err(index) => {
+			ids.insert(index, id.to_owned());
+			true
+		}
+	}
+}
+
 /// The `Provenance` struct is what the resource store remembers about how one resource ID came to be stored, so
 /// the asset manager can decide whether to bake it again and which resources to remove.
 ///
@@ -118,7 +132,8 @@ pub struct Provenance {
 	/// The inputs the ID's latest bake observed, sorted by key. `None` when the ID was never baked by request, or
 	/// when its latest bake didn't finish.
 	pub(crate) inputs: Option<Vec<BakeInput>>,
-	/// The IDs of the other resources the ID's latest bake stored, sorted.
+	/// The IDs of the other resources the ID's latest bake stored, sorted. Each is added as it's stored, so a bake that
+	/// didn't finish still lists what it stored.
 	pub(crate) outputs: Vec<String>,
 	/// The IDs whose bakes store this resource as one of their outputs, sorted.
 	pub(crate) producers: Vec<String>,
@@ -138,6 +153,16 @@ impl Provenance {
 	/// Returns the IDs whose bakes store this resource.
 	pub fn producers(&self) -> &[String] {
 		&self.producers
+	}
+
+	/// Adds `producer` to the bakes that store this resource. Returns whether it wasn't listed yet.
+	pub(crate) fn add_producer(&mut self, producer: &str) -> bool {
+		insert_sorted(&mut self.producers, producer)
+	}
+
+	/// Adds `output` to the other resources the ID's bake stored. Returns whether it wasn't listed yet.
+	pub(crate) fn add_output(&mut self, output: &str) -> bool {
+		insert_sorted(&mut self.outputs, output)
 	}
 
 	/// Returns whether the record says nothing, so it need not be stored.

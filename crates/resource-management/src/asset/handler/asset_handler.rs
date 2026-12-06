@@ -599,6 +599,9 @@ impl<'a> BakeContext<'a> {
 		}
 		let (resource, _) = self.asset_manager.resource_storage_backend.read(id).await?;
 		self.record_output(resource.id());
+		if resource.id() != self.requested.as_ref() {
+			self.asset_manager.add_reused_output(self.requested.as_ref(), resource.id());
+		}
 
 		Some(resource)
 	}
@@ -631,10 +634,9 @@ impl<'a> BakeContext<'a> {
 		transaction: resource::ResourceTransaction<'_>,
 		mut resource: ProcessedAsset,
 	) -> Result<SerializableResource, LoadErrors> {
-		self.post_process(&mut resource)?;
 		// Incremental transactions store bytes uncompressed, so the reserved size is the decoded payload size. The
 		// handler has already written the payload; dropping a rejected transaction discards it, so nothing is published.
-		self.validate(&resource, transaction.expected_size())?;
+		self.prepare(&mut resource, transaction.expected_size())?;
 		self.commit_validated(transaction, resource).await
 	}
 
@@ -655,9 +657,7 @@ impl<'a> BakeContext<'a> {
 	/// Stores a resource of this bake, the requested one or any other it produces, such as a mesh's material, and
 	/// returns its metadata for parent resources to reference.
 	pub async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
-		// Post-processes change the resource first, so validators judge what is stored.
-		self.post_process(&mut resource)?;
-		self.validate(&resource, data.len())?;
+		self.prepare(&mut resource, data.len())?;
 
 		let stored = self
 			.asset_manager
@@ -675,9 +675,8 @@ impl<'a> BakeContext<'a> {
 		mut resource: ProcessedAsset,
 		data: T,
 	) -> Result<SerializableResource, LoadErrors> {
-		self.post_process(&mut resource)?;
 		// Validate the decoded size before CPU compression changes what the transaction reserves.
-		self.validate(&resource, data.buf_len())?;
+		self.prepare(&mut resource, data.buf_len())?;
 
 		let id = ResourceId::new(resource.id());
 		let storage = self.asset_manager.resource_storage_backend.as_ref();
@@ -691,6 +690,17 @@ impl<'a> BakeContext<'a> {
 		.map_err(|_| LoadErrors::FailedToStore)?;
 
 		self.commit_validated(transaction, resource).await
+	}
+
+	/// Readies a resource of this bake to be stored: runs its post-processes, names this bake as its producer when it
+	/// isn't the requested resource, and runs the project validators on the result.
+	fn prepare(&self, resource: &mut ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
+		// Post-processes change the resource first, so validators judge what is stored.
+		self.post_process(resource)?;
+		if resource.id() != self.requested.as_ref() {
+			resource.set_producer(self.requested.as_ref());
+		}
+		self.validate(resource, payload_size)
 	}
 
 	/// Runs the project validators on a resource before it is stored, and records a rejection in this bake's trace.
@@ -709,9 +719,9 @@ impl<'a> BakeContext<'a> {
 	/// Runs the manager's post-processes of `resource`'s class over it, in installation order, and records their
 	/// identities as an input of this bake.
 	///
-	/// [`Self::store`], [`Self::store_owned`], and [`Self::commit`] call it, before the project validators, the places
-	/// every stored resource passes through, so no handler can skip it. The setting is recorded even when the class has no post-process, so installing the first
-	/// one makes the resource stale.
+	/// [`Self::store`], [`Self::store_owned`], and [`Self::commit`] call it through `prepare`, before the project
+	/// validators, the places every stored resource passes through, so no handler can skip it. The setting is recorded
+	/// even when the class has no post-process, so installing the first one makes the resource stale.
 	fn post_process(&self, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
 		self.setting(&post_process_setting(resource.class()));
 		for post_process in &self.asset_manager.post_processes {
@@ -737,18 +747,7 @@ impl<'a> BakeContext<'a> {
 	/// Records `id` as a resource this bake stored, keeping the list sorted. The manager checks the requested ID is
 	/// among them once the bake returns.
 	fn record_output(&self, id: &str) {
-		let mut outputs = self.outputs.lock();
-		let Err(index) = outputs.binary_search_by(|existing| existing.as_str().cmp(id)) else {
-			return;
-		};
-		outputs.insert(index, id.to_string());
-		// Until this bake records its outputs, a request for one waits on this bake; see `running_outputs`.
-		if id != self.requested.as_ref() {
-			self.asset_manager
-				.running_outputs
-				.lock()
-				.insert(id.to_owned(), self.requested.as_ref().to_owned());
-		}
+		insert_sorted(&mut self.outputs.lock(), id);
 	}
 
 	pub(crate) fn asset_storage_backend(&self) -> &'a dyn asset::DynStorageBackend {
@@ -987,7 +986,11 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 		async { Err(()) }
 	}
 
-	fn write_provenance(&self, _: ResourceId<'_>, _: &crate::asset::Provenance) -> Result<(), String> {
+	fn update_provenance(
+		&self,
+		_: ResourceId<'_>,
+		_: &mut dyn FnMut(&mut crate::asset::Provenance) -> bool,
+	) -> Result<(), String> {
 		Err(READ_ONLY_DURING_BAKE.to_string())
 	}
 }
@@ -1034,7 +1037,7 @@ use crate::asset::{
 	bake_memory::BakeAllocator,
 	manager::{AssetManager, BakeDispatch},
 	post_process::post_process_setting,
-	provenance::{BakeInput, MISSING_RESOURCE, resource_fingerprint, upsert_input},
+	provenance::{BakeInput, MISSING_RESOURCE, insert_sorted, resource_fingerprint, upsert_input},
 	storage_backend::AssetVersion,
 };
 use crate::{

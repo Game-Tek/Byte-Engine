@@ -1006,6 +1006,20 @@ async fn a_resource_its_bake_no_longer_stores_is_removed() {
 }
 
 #[r#async::test]
+async fn a_resource_a_failed_bake_stored_is_removed_once_its_bake_no_longer_stores_it() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("container.script", b"out part\nfail");
+
+	assert!(scripted.manager.bake_if_stale("container.script").await.is_err());
+	assert!(scripted.stored("container.script#part").await);
+
+	scripted.sources().add_file("container.script", b"");
+	scripted.manager.bake_if_stale("container.script").await.unwrap();
+
+	assert!(!scripted.stored("container.script#part").await);
+}
+
+#[r#async::test]
 async fn a_resource_two_bakes_store_stays_until_neither_stores_it() {
 	let scripted = Scripted::new();
 	scripted.sources().add_file("shared.script", b"out skeleton");

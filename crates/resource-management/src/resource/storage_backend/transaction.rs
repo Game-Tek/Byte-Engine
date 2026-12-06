@@ -169,6 +169,11 @@ where
 pub(super) trait ResourceTransactionCommit: Sync {
 	fn abort_resource(&self, _reservation: ResourceReservation) {}
 
+	/// Publishes `resource` with the payload `output` wrote.
+	///
+	/// When the resource has a [producer](ProcessedAsset::take_producer), the same write lists the producer among the
+	/// resource's producers and the resource among the producer's outputs, so no read finds the resource before the
+	/// records that tie it to the bake that stored it.
 	fn commit_resource(
 		&self,
 		resource_id: ResourceId,

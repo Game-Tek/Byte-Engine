@@ -152,8 +152,8 @@ have no resource. Deleting a resource deletes its record.
 | Field | Content |
 | --- | --- |
 | Inputs | The [inputs](/docs/reference/resource-management#inputs) the ID's latest finished bake observed, sorted by key. Absent when the ID was never baked by request or its latest bake didn't finish. |
-| Outputs | The IDs of the other resources that bake stored, sorted. |
-| Producers | The IDs whose bakes store this resource, sorted. |
+| Outputs | The IDs of the other resources that bake stored, sorted. Each is added in the same write that stores it, so a bake that ends without finishing still lists what it stored. |
+| Producers | The IDs whose bakes store this resource, sorted. A bake's ID is added in the same write that stores the resource, so a read or query never finds the resource without it. |
 
 ## Queries
 

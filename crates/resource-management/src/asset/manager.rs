@@ -28,10 +28,6 @@ pub struct AssetManager {
 	pub(in crate::asset) resource_storage_backend: Box<dyn DynResourceStorageBackend>,
 	/// The bake of each ID that runs now, which later requests for the ID wait on instead of baking it again.
 	in_flight_bakes: Mutex<HashMap<String, announcement::Announcement<Result<BakeOutcome, LoadMessages>>>>,
-	/// The ID of the running bake that stored each resource, until that bake records it. A query can find such a
-	/// resource before its record says who stores it, so a request for it waits on this bake instead of baking it by
-	/// its own ID.
-	pub(in crate::asset) running_outputs: Mutex<HashMap<String, String>>,
 	bake_memory_budget: Option<BakeMemoryBudget>,
 	/// The bakes running and ended, reported to the reporter set with [`AssetManager::set_bake_reporter`].
 	bakes: BakeTracker,
@@ -42,8 +38,6 @@ pub struct AssetManager {
 	unflushed: AtomicBool,
 	/// The fingerprint of every declared setting, by name. See [`AssetManager::declare_setting`].
 	settings: HashMap<String, u64>,
-	/// Serializes the records of which bake stores which resource, which several bakes can change at once.
-	provenance_lock: Mutex<()>,
 	/// Counts the times source files may have changed. A freshness check holds until the count moves.
 	epoch: AtomicU64,
 	/// Whether sources hold still for this manager's whole life, so no request discards earlier checks.
@@ -216,13 +210,11 @@ impl AssetManager {
 			storage_backend,
 			resource_storage_backend,
 			in_flight_bakes: Mutex::new(HashMap::with_capacity_and_hasher(32, Default::default())),
-			running_outputs: Mutex::new(HashMap::default()),
 			bake_memory_budget: None,
 			bakes: BakeTracker::default(),
 			roots_in_flight: AtomicUsize::new(0),
 			unflushed: AtomicBool::new(false),
 			settings: HashMap::from_iter([(SHADER_CODE_SETTING.to_owned(), shader_code_fingerprint())]),
-			provenance_lock: Mutex::new(()),
 			epoch: AtomicU64::new(0),
 			verify_once: false,
 			store_generation: AtomicU64::new(0),
@@ -712,31 +704,6 @@ impl Drop for InFlightBakeCleanup<'_> {
 	}
 }
 
-/// The `RunningOutputsCleanup` struct forgets which resources a bake stored once it ends, whether it recorded them,
-/// failed, or was cancelled, so later requests for them read their records instead of waiting on it.
-struct RunningOutputsCleanup<'m> {
-	manager: &'m AssetManager,
-	producer: &'m str,
-	/// What the bake stored, which are the only entries it can have added.
-	outputs: &'m Mutex<Vec<String>>,
-}
-
-impl Drop for RunningOutputsCleanup<'_> {
-	fn drop(&mut self) {
-		let outputs = self.outputs.lock();
-		if outputs.is_empty() {
-			return;
-		}
-		let mut running = self.manager.running_outputs.lock();
-		for output in outputs.iter() {
-			// Another bake may have stored the same ID since; its entry stays.
-			if running.get(output).is_some_and(|producer| producer == self.producer) {
-				running.remove(output);
-			}
-		}
-	}
-}
-
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct HotReloadState {
@@ -991,19 +958,18 @@ impl<'s> AssetWorkers<'s> {
 			});
 		}
 
-		// A resource that a running bake already stored has no record of who stores it yet, so baking its own ID would
-		// bake it again or fail. Wait for that bake to record it, unless that bake is waiting on this request.
-		let listener = (self.manager.running_outputs.lock().get(id))
-			.filter(|producer| !origin.waits_on(producer))
-			.and_then(|producer| self.manager.in_flight_listener(producer));
-		if let Some(listener) = listener {
-			let _ = listener.listen().await;
-		}
-
 		// What the store held when this request came, which the bake that answers it must have seen.
 		let requested_at = self.manager.store_generation.load(Ordering::Acquire);
 
-		if let Some(notification) = self.manager.in_flight_listener(id)
+		// Bind the listener first so the registry lock is released before waiting on the leader.
+		let listener = self
+			.manager
+			.in_flight_bakes
+			.lock()
+			.get(id)
+			.map(announcement::Announcement::listener);
+
+		if let Some(notification) = listener
 			&& let Some(result) = self.follow(id, notification, requested_at).await
 		{
 			return result;
@@ -1237,12 +1203,6 @@ impl<'s> AssetWorkers<'s> {
 		// Everything the handler observes during this invocation becomes the provenance of what it stores.
 		let inputs = Mutex::new(Vec::new());
 		let outputs = Mutex::new(Vec::new());
-		// Dropped when the bake returns, after the record of its outputs is written, or when it ends in any other way.
-		let _running_outputs = RunningOutputsCleanup {
-			manager: self.manager,
-			producer: id.as_ref(),
-			outputs: &outputs,
-		};
 
 		let tracking_storage_backend = TrackingStorageBackend {
 			inner: self.manager.storage_backend.as_ref(),
@@ -1320,8 +1280,7 @@ impl<'s> AssetWorkers<'s> {
 
 		result?;
 
-		// A copy, since the running-outputs guard still reads the list to forget it once the record is written.
-		let outputs = outputs.lock().clone();
+		let outputs = outputs.into_inner();
 		let mut inputs = inputs.into_inner();
 		// What the bake read back of its own resources is no input: it is the result.
 		inputs.retain(
@@ -1631,12 +1590,6 @@ impl AssetManager {
 		Ok((ids, fingerprint))
 	}
 
-	/// Returns a listener on the running bake of `id`, if one runs. The registry lock is released before it returns, so
-	/// the caller can wait on the listener.
-	fn in_flight_listener(&self, id: &str) -> Option<announcement::Listener<Result<BakeOutcome, LoadMessages>>> {
-		self.in_flight_bakes.lock().get(id).map(announcement::Announcement::listener)
-	}
-
 	/// Registers one requested resource before it is submitted to a worker.
 	fn register_bake(&self, id: &str) -> InFlightBakeRole<'_> {
 		let mut registry = self.in_flight_bakes.lock();
@@ -1686,69 +1639,62 @@ impl AssetManager {
 		}
 	}
 
-	/// Writes what the store remembers about how `id` came to be stored.
-	fn write_provenance(&self, id: &str, provenance: &Provenance) {
-		if let Err(error) = self
-			.resource_storage_backend
-			.write_provenance(ResourceId::new(id), provenance)
-		{
+	/// Changes what the store remembers about how `id` came to be stored, in one step no other change interleaves with.
+	/// `update` returns whether it changed the record.
+	fn update_provenance(&self, id: &str, update: &mut dyn FnMut(&mut Provenance) -> bool) {
+		if let Err(error) = self.resource_storage_backend.update_provenance(ResourceId::new(id), update) {
 			log::warn!("{error}");
 		}
+	}
+
+	/// Ties `output`, which the bake of `producer` reuses instead of storing, to that bake: the producer among the
+	/// output's producers and the output among the producer's outputs, as the store does for a resource it stores.
+	pub(in crate::asset) fn add_reused_output(&self, producer: &str, output: &str) {
+		// A rebake reuses what its previous bake already tied, so it reads first and writes nothing.
+		if self
+			.read_provenance(output)
+			.is_some_and(|record| record.producers.binary_search_by(|id| id.as_str().cmp(producer)).is_ok())
+		{
+			return;
+		}
+		self.update_provenance(producer, &mut |record| record.add_output(output));
+		self.update_provenance(output, &mut |record| record.add_producer(producer));
 	}
 
 	/// Marks the bake of `id` as unfinished before its handler runs, so a bake that fails or is interrupted after
 	/// storing some of its resources leaves `id` stale instead of a mix that counts as current.
 	fn begin_provenance(&self, id: &str) {
-		let _guard = self.provenance_lock.lock();
-
-		if let Some(mut provenance) = self.read_provenance(id)
-			&& provenance.inputs.take().is_some()
-		{
-			self.write_provenance(id, &provenance);
+		if self.read_provenance(id).is_some_and(|provenance| provenance.inputs.is_some()) {
+			self.update_provenance(id, &mut |record| record.inputs.take().is_some());
 		}
 	}
 
 	/// Records the finished bake of `id`: what it observed and which other resources it stored. Returns the resources
 	/// the previous bake of `id` stored that no bake stores anymore, for the caller to remove.
-	fn commit_provenance(&self, id: &str, inputs: Vec<BakeInput>, outputs: Vec<String>) -> Vec<String> {
-		// Several bakes can store the same resource, such as a skeleton a mesh and its clips share, so their records of
-		// who stores it change under one lock.
-		let _guard = self.provenance_lock.lock();
-
-		let previous = self.read_provenance(id).unwrap_or_default();
+	///
+	/// The store already tied each output to `id` when it stored it, so the record lists the previous bake's outputs
+	/// and this one's. Each record changes in one step, so bakes that share an output can finish at once.
+	fn commit_provenance(&self, id: &str, mut inputs: Vec<BakeInput>, mut outputs: Vec<String>) -> Vec<String> {
+		// Only bakes of `id` change its outputs, and one runs at a time.
+		let previous = self.read_provenance(id).map(|provenance| provenance.outputs).unwrap_or_default();
 		let mut orphans = Vec::new();
 
-		for output in outputs.iter().filter(|output| !previous.outputs.contains(output)) {
-			let mut record = self.read_provenance(output).unwrap_or_default();
-
-			if let Err(index) = record.producers.binary_search_by(|producer| producer.as_str().cmp(id)) {
-				record.producers.insert(index, id.to_owned());
-
-				self.write_provenance(output, &record);
-			}
+		for output in previous.iter().filter(|output| outputs.binary_search(output).is_err()) {
+			self.update_provenance(output, &mut |record| {
+				record.producers.retain(|producer| producer != id);
+				// A resource that was also baked by request keeps its own record and stays.
+				if record.producers.is_empty() && record.inputs.is_none() {
+					orphans.push(output.clone());
+				}
+				true
+			});
 		}
 
-		for output in previous.outputs.iter().filter(|output| !outputs.contains(output)) {
-			let mut record = self.read_provenance(output).unwrap_or_default();
-
-			record.producers.retain(|producer| producer != id);
-
-			// A resource that was also baked by request keeps its own record and stays.
-			if record.producers.is_empty() && record.inputs.is_none() {
-				orphans.push(output.clone());
-			} else {
-				self.write_provenance(output, &record);
-			}
-		}
-
-		self.write_provenance(
-			id,
-			&Provenance {
-				inputs: Some(inputs),
-				outputs,
-				producers: previous.producers,
-			},
-		);
+		self.update_provenance(id, &mut |record| {
+			record.inputs = Some(std::mem::take(&mut inputs));
+			record.outputs = std::mem::take(&mut outputs);
+			true
+		});
 
 		orphans
 	}

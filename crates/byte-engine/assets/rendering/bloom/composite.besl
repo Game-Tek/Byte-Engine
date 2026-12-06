@@ -4,13 +4,12 @@
 // is held to the half-float range: a scene texel already near it would otherwise overflow to infinity on store.
 
 use ::byte_engine::rendering::bloom::layouts::parameters::*;
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
 
 scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 bloom_texture: descriptor<{ type: Texture2D, binding: 1, access: read }>;
 bloom_parameters: descriptor<{ type: BloomParameters, binding: 2, access: read, memory: constant }>;
 result: output<vec4f, 0>;
-
-HALF_FLOAT_MAX: const f32 = 65504.0;
 
 main: fn(input: StageInput) -> void {
 	let coord: vec2u = input.thread_id;

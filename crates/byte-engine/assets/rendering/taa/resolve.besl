@@ -23,6 +23,8 @@
 // and weighs the result by how near the nearest one lies, so over the jitter's cycle every output pixel gets samples
 // of its own.
 
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
+
 TaaParameters: struct {
 	// Row 3 of the previous view-projection times the inverse of this frame's jittered one. Dotted with a render pixel's
 	// (ndc x, ndc y, device depth, 1) and scaled by its linear depth, it gives the linear depth the surface had in the
@@ -88,7 +90,6 @@ LUMA_FLOOR: const f32 = 0.2;
 DEBUG_VELOCITY_SCALE: const f32 = 16.0;
 // The debug frame count view's full scale, in frames.
 DEBUG_FRAMES_SCALE: const f32 = 32.0;
-HALF_FLOAT_MAX: const f32 = 65504.0;
 // A workgroup resolves a 16 x 16 tile of output pixels. At a render scale of at most 1, their nearest samples span at
 // most 16 render pixels on each axis, so with the 3 x 3 neighborhood around each, 18 x 18 render pixels hold every
 // texel the tile reads.

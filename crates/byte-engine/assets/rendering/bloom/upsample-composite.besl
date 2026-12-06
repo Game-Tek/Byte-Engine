@@ -12,6 +12,7 @@
 
 use ::byte_engine::rendering::bloom::layouts::parameters::*;
 use ::byte_engine::rendering::bloom::layouts::climb::*;
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
 
 scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 bloom_parameters: descriptor<{ type: BloomParameters, binding: 1, access: read, memory: constant }>;
@@ -21,7 +22,6 @@ result: output<vec4f, 0>;
 // bilinear filtering reaches.
 shared_top_level: workgroup<vec4f16, 324>;
 
-HALF_FLOAT_MAX: const f32 = 65504.0;
 BLOOM_WORKGROUP_WIDTH: const u32 = 16;
 // Pixels each lane writes along each axis; one top-level texel lies under each lane's block.
 BLOOM_LANE_WIDTH: const u32 = 2;

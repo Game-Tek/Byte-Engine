@@ -1,12 +1,11 @@
 use ::byte_engine::rendering::layouts::color::*;
 
+// Stephen Hill's fitted ACES approximation, `ACESFitted` in Baking Lab, built from the color layout's `aces_fitted_*`
+// helpers. It maps scene-linear sRGB to display-linear sRGB in [0, 1].
+//
 // The fitted curve is a ratio of two polynomials, so an infinite input, which a floating-point scene holds where a
 // highlight overflowed, would give infinity over infinity, NaN, and show as black. Holding the input to the half-float
 // range keeps the curve finite near its limit of about 1.0165, which the output clamp maps to white.
-HALF_FLOAT_MAX: const f32 = 65504.0;
-
-// Stephen Hill's fitted ACES approximation, `ACESFitted` in Baking Lab, built from the color layout's `aces_fitted_*`
-// helpers. It maps scene-linear sRGB to display-linear sRGB in [0, 1].
 aces_fitted: fn(input_color: vec3f) -> vec3f {
 	let color: vec3f = clamp(input_color, splat3(0.0), splat3(HALF_FLOAT_MAX));
 	color = aces_fitted_output(aces_fitted_rrt_odt(aces_fitted_input(color)));

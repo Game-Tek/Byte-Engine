@@ -4,14 +4,13 @@
 // field and holding the result to the half-float range so a scene texel near it stays finite.
 
 use ::byte_engine::rendering::bloom::layouts::parameters::*;
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
 
 // The bloom composite step's resources, named apart from other pixel steps' descriptors.
 BloomBlend: layer {
 	bloom_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 	bloom_parameters: descriptor<{ type: BloomParameters, binding: 1, access: read, memory: constant }>;
 }
-
-HALF_FLOAT_MAX: const f32 = 65504.0;
 
 // Blends the half-resolution bloom glow into one scene-linear pixel and preserves half-float finiteness.
 pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, bloom_layer: BloomBlend) -> vec4f {

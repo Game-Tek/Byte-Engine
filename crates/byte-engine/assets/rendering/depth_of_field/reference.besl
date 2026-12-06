@@ -7,6 +7,8 @@
 // changes in the scene, such as meshes that finish streaming in, fades in instead of staying out. A share of 1 starts
 // the mean over without reading it, which also skips whatever the images held before.
 
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
+
 DepthOfFieldReferenceParameters: struct {
 	// This frame's share of the mean, from 0 to 1.
 	weight: f32,
@@ -20,8 +22,6 @@ mean_blue: descriptor<{ type: StorageImage<r32f>, binding: 3, access: read_write
 parameters: descriptor<{ type: DepthOfFieldReferenceParameters, binding: 4, access: read, memory: constant }>;
 // A tile output, so the replacement for `main` this writes needs no shader-write usage and stays losslessly compressed.
 result: output<vec4f, 0>;
-
-HALF_FLOAT_MAX: const f32 = 65504.0;
 
 main: fn (input: StageInput) -> void {
 	let pixel: vec2u = input.thread_id;

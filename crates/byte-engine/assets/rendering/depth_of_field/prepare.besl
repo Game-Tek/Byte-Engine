@@ -14,6 +14,7 @@
 // of the rendering reference.
 
 use ::byte_engine::rendering::depth_of_field::layouts::parameters::*;
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
 
 scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 depth_texture: descriptor<{ type: Texture2D, binding: 1, access: read }>;
@@ -37,7 +38,6 @@ shared_level_2: workgroup<vec4f16, 16>;
 
 DEPTH_OF_FIELD_TILE_WIDTH: const u32 = 16;
 REACH_STEPS_PER_PIXEL: const f32 = 64.0;
-HALF_FLOAT_MAX: const f32 = 65504.0;
 // The blur diameter, in pixels, at which the debug view reaches full brightness.
 DEBUG_FULL_SCALE: const f32 = 32.0;
 

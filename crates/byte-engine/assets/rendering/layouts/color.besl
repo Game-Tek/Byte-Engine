@@ -1,5 +1,10 @@
 // Color space conversions shared by the tone mapping and color grading passes.
 
+// The largest finite half float. Passes hold scene-linear color to it so a value that overflowed to infinity stays
+// finite in half-float targets and in curves that divide by their input. Declare it only here: a fusion links its
+// steps into one program, which may declare a name only once.
+HALF_FLOAT_MAX: const f32 = 65504.0;
+
 splat3: fn(value: f32) -> vec3f {
 	return vec3f(value, value, value);
 }

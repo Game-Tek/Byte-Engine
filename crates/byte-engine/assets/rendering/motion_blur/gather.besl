@@ -14,6 +14,7 @@
 // interleaved gradient noise, which turns banding between the taps into fine noise.
 
 use ::byte_engine::rendering::motion_blur::layouts::parameters::*;
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
 
 scene_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
 // rg: each render pixel's motion since the previous frame, in render pixels. See the `Velocity` target.
@@ -27,7 +28,6 @@ result: output<vec4f, 0>;
 // The renderer's debug target pool, which the shown debug views write; see `debug_views.rs`.
 debug_view_targets: descriptor<{ type: StorageImage, binding: 5, access: write, count: 15 }>;
 
-HALF_FLOAT_MAX: const f32 = 65504.0;
 // Below this blur length, in pixels, the shutter adds nothing the image can show, so the pixel passes through. The
 // filter also holds every pixel's own blur at least this long, as McGuire et al. do, so its weights stay finite.
 MIN_BLUR_LENGTH: const f32 = 0.5;

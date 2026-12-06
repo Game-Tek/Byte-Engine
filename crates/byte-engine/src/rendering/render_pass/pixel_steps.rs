@@ -472,27 +472,38 @@ mod tests {
 		}
 	}
 
+	/// Every fusion the engine ships links as one program, so its steps declare no name twice between them.
 	#[test]
-	fn post_process_fusion_chains_link_and_flatten_to_one_set() {
+	fn every_engine_fusion_links_and_flattens_to_one_set() {
 		let builtins = besl::Builtins::new();
-		for chain in [
-			&[
-				"bloom/blend.besl",
-				"color-correction/correct.besl",
-				"color-grading/baked.besl",
-				"film_grain/apply.besl",
-			][..],
-			&[
-				"height-fog.besl",
-				"bloom/blend.besl",
-				"color-correction/correct.besl",
-				"color-grading/baked.besl",
-				"film_grain/apply.besl",
-			][..],
-		] {
-			let mut linked = link_pixel_chain(&builtins, chain);
+		let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+		let read_json = |path: &std::path::Path| -> serde_json::Value {
+			serde_json::from_str(&std::fs::read_to_string(path).expect("a readable asset")).expect("an asset in JSON")
+		};
+		let fusions = std::fs::read_dir(assets.join("rendering/fusions"))
+			.expect("the engine's fusions directory")
+			.map(|entry| entry.expect("a fusion directory entry").path())
+			.filter(|path| path.extension().is_some_and(|extension| extension == "fusion"))
+			.collect::<Vec<_>>();
+		assert!(!fusions.is_empty(), "the engine should ship fusions");
+		for fusion in fusions {
+			// A fusion lists step pipeline ids, `byte_engine/` and a path under `assets`; `link_pixel_chain` takes each
+			// pipeline's shader, relative to `rendering/`.
+			let shaders = read_json(&fusion)["steps"]
+				.as_array()
+				.expect("a fusion's steps")
+				.iter()
+				.map(|step| {
+					let pipeline = step.as_str().and_then(|id| id.strip_prefix("byte_engine/")).expect("an engine pipeline id");
+					let shader = read_json(&assets.join(pipeline))["kind"]["shader"].as_str().map(str::to_string);
+					let shader = shader.expect("a tile step's shader id");
+					shader.strip_prefix("byte_engine/rendering/").expect("an engine shader").to_string()
+				})
+				.collect::<Vec<_>>();
+			let shaders = shaders.iter().map(String::as_str).collect::<Vec<_>>();
+			let mut linked = link_pixel_chain(&builtins, &shaders);
 			linked.flatten_descriptor_sets();
-			assert!(linked.get_main().is_some(), "chain {chain:?} should have a generated `main`");
+			assert!(linked.get_main().is_some(), "{fusion:?} should have a generated `main`");
 		}
 	}
 

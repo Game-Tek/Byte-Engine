@@ -20,12 +20,12 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::light_table::*;
 use ::byte_engine::rendering::layouts::fog::*;
 use ::byte_engine::rendering::visibility::layouts::fog_light::*;
+use ::byte_engine::rendering::layouts::color::HALF_FLOAT_MAX;
 
 // The side of the tiling blue-noise texture, `BLUE_NOISE_SIDE` in `lookup_textures.rs`.
 BLUE_NOISE_SIDE: const u32 = 64;
 // The cosine of the widest cone the march clips its rays to, 80 degrees; wider cones keep their reach's sphere.
 CONE_CLIP_COSINE: const f32 = 0.1736;
-HALF_FLOAT_MAX: const f32 = 65504.0;
 
 // Returns the density of the fog `t` meters along the ray in x, and the transmittance from the camera to there in y.
 // `first` and `second` are the layers' parts of the ray, from `layer_segment`.

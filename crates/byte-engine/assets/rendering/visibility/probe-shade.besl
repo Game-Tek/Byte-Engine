@@ -22,36 +22,57 @@ probe_direct_light: fn (probe_gi_set: ProbeGi, ray_traced_scene: RayTracedScene,
 	let shadow_origin: vec3f = position + normal * PROBE_HIT_OFFSET;
 	let light: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let index: u32 = 0; index < probe_gi_set.probe_lighting_data.light_count; index = index + 1) {
-		if (probe_gi_set.probe_lighting_data.lights[index].type == DIRECTIONAL_LIGHT) {
-			// A sun keeps the direction its light travels in `position`.
-			let toward_sun: vec3f = -probe_gi_set.probe_lighting_data.lights[index].position;
-			let sun_cosine: f32 = dot(normal, toward_sun);
-			if (sun_cosine > 0.0) {
-				if (!trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_sun, 0.0, PROBE_RAY_LENGTH)) {
-					light = light + probe_gi_set.probe_lighting_data.lights[index].color * (sun_cosine / 3.14159265359);
+		when probe_gi_set.probe_lighting_data.lights[index].type == DIRECTIONAL_LIGHT {
+			true => {
+				// A sun keeps the direction its light travels in `position`.
+				let toward_sun: vec3f = -probe_gi_set.probe_lighting_data.lights[index].position;
+				let sun_cosine: f32 = dot(normal, toward_sun);
+				when sun_cosine > 0.0 {
+					true => {
+						when !trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_sun, 0.0, PROBE_RAY_LENGTH) {
+							true => {
+								light = light + probe_gi_set.probe_lighting_data.lights[index].color * (sun_cosine / 3.14159265359);
+							}
+							false => {}
+						}
+					}
+					false => {}
 				}
+				continue;
 			}
-			continue;
+			false => {}
 		}
 		let to_light: vec3f = probe_gi_set.probe_lighting_data.lights[index].position - position;
 		let distance_squared: f32 = dot(to_light, to_light);
 		let reach: f32 = probe_gi_set.probe_lighting_data.lights[index].reach;
-		if (distance_squared <= 0.0 || distance_squared >= reach * reach) {
-			continue;
+		when distance_squared <= 0.0 || distance_squared >= reach * reach {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let distance: f32 = sqrt(distance_squared);
 		let toward_light: vec3f = to_light * (1.0 / distance);
 		let cosine: f32 = dot(normal, toward_light);
 		let falloff: f32 = 1.0 / distance_squared;
-		if (probe_gi_set.probe_lighting_data.lights[index].type == CONE_LIGHT) {
-			let cone: vec2f = probe_gi_set.probe_lighting_data.lights[index].cone_cosines;
-			let along: f32 = 0.0 - dot(probe_gi_set.probe_lighting_data.lights[index].direction, toward_light);
-			falloff = falloff * clamp((along - cone.y) / (cone.x - cone.y), 0.0, 1.0);
-		}
-		if (cosine > 0.0 && falloff > 0.0) {
-			if (!trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_light, 0.0, distance - PROBE_HIT_OFFSET)) {
-				light = light + probe_gi_set.probe_lighting_data.lights[index].color * (falloff * cosine / 3.14159265359);
+		when probe_gi_set.probe_lighting_data.lights[index].type == CONE_LIGHT {
+			true => {
+				let cone: vec2f = probe_gi_set.probe_lighting_data.lights[index].cone_cosines;
+				let along: f32 = 0.0 - dot(probe_gi_set.probe_lighting_data.lights[index].direction, toward_light);
+				falloff = falloff * clamp((along - cone.y) / (cone.x - cone.y), 0.0, 1.0);
 			}
+			false => {}
+		}
+		when cosine > 0.0 && falloff > 0.0 {
+			true => {
+				when !trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_light, 0.0, distance - PROBE_HIT_OFFSET) {
+					true => {
+						light = light + probe_gi_set.probe_lighting_data.lights[index].color * (falloff * cosine / 3.14159265359);
+					}
+					false => {}
+				}
+			}
+			false => {}
 		}
 	}
 	return light;
@@ -59,8 +80,11 @@ probe_direct_light: fn (probe_gi_set: ProbeGi, ray_traced_scene: RayTracedScene,
 
 main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, probe_volume: ProbeVolume, probe_gi_set: ProbeGi, ray_hits: RayHits) -> void {
 	let index: u32 = input.launch_index.x;
-	if (index >= ray_hits.ray_hit_sort.hit_count) {
-		return;
+	when index >= ray_hits.ray_hit_sort.hit_count {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let ray: u32 = ray_hits.ray_sorted_hits[index];
 	let hit: Hit = kept_ray_hit(ray_hits, ray);
@@ -68,25 +92,34 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, pro
 		hit,
 		HitSurface(vec3f16(0.0, 0.0, 0.0), 0, vec3f(0.0, 0.0, 0.0), vec3f16(0.0, 0.0, 1.0))
 	);
-	if (surface.front_face == 0) {
-		probe_gi_set.probe_ray_results[ray] = ProbeRayResult(vec3f(0.0, 0.0, 0.0), -hit.distance);
-		return;
+	when surface.front_face == 0 {
+		true => {
+			probe_gi_set.probe_ray_results[ray] = ProbeRayResult(vec3f(0.0, 0.0, 0.0), -hit.distance);
+			return;
+		}
+		false => {}
 	}
 	let radiance: vec3f = surface.emission;
 	let albedo: vec3f = vec3f(surface.albedo);
 	// A black surface reflects nothing, so it needs no light.
-	if (albedo.x + albedo.y + albedo.z > 0.0) {
-		let position: vec3f = hit.origin + hit.direction * hit.distance;
-		let normal: vec3f = normalize(vec3f(surface.normal));
-		// The light reaching the hit as irradiance over π, which the albedo turns into reflected radiance.
-		let light: vec3f = probe_direct_light(probe_gi_set, ray_traced_scene, position, normal);
-		// The volume as the last update left it. Where no cascade reaches, or the finest that does has no light around
-		// the hit yet, the hit gets the direct light alone, rather than sky that walls may hide.
-		let bounce: vec4f = probe_volume_lookup(probe_volume, position, normal, -hit.direction, false);
-		if (bounce.w >= 0.0) {
-			light = light + vec3f(bounce.x, bounce.y, bounce.z) * PROBE_BOUNCE_ENERGY;
+	when albedo.x + albedo.y + albedo.z > 0.0 {
+		true => {
+			let position: vec3f = hit.origin + hit.direction * hit.distance;
+			let normal: vec3f = normalize(vec3f(surface.normal));
+			// The light reaching the hit as irradiance over π, which the albedo turns into reflected radiance.
+			let light: vec3f = probe_direct_light(probe_gi_set, ray_traced_scene, position, normal);
+			// The volume as the last update left it. Where no cascade reaches, or the finest that does has no light around
+			// the hit yet, the hit gets the direct light alone, rather than sky that walls may hide.
+			let bounce: vec4f = probe_volume_lookup(probe_volume, position, normal, -hit.direction, false);
+			when bounce.w >= 0.0 {
+				true => {
+					light = light + vec3f(bounce.x, bounce.y, bounce.z) * PROBE_BOUNCE_ENERGY;
+				}
+				false => {}
+			}
+			radiance = radiance + albedo * light;
 		}
-		radiance = radiance + albedo * light;
+		false => {}
 	}
 	probe_gi_set.probe_ray_results[ray] = ProbeRayResult(
 		clamp(radiance, vec3f(0.0, 0.0, 0.0), vec3f(PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE)),

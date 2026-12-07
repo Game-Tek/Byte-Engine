@@ -400,8 +400,11 @@ surfel_cell_reach: fn (surfel_gi_set: SurfelGi, position: vec3f, normal: vec3f, 
 // the shell of the lookup radius it starts in, nearest first, or SURFEL_LISTING_BUCKETS when the surfel doesn't reach
 // it.
 surfel_listing_bucket: fn (reach: f32, lookup_radius: f32) -> u32 {
-	if (reach >= lookup_radius) {
-		return SURFEL_LISTING_BUCKETS;
+	when reach >= lookup_radius {
+		true => {
+			return SURFEL_LISTING_BUCKETS;
+		}
+		false => {}
 	}
 	return min(u32(reach / lookup_radius * f32(SURFEL_LISTING_BUCKETS)), SURFEL_LISTING_BUCKETS - 1);
 }
@@ -444,8 +447,11 @@ surfel_wanted_rays: fn (surfel_gi_set: SurfelGi, slot: u32) -> u32 {
 // the class's `wanted` rays. Returns NO_SURFEL when the window leaves the ray out.
 surfel_window_ray: fn (index: u32, wanted: u32, cursor: u32, granted: u32) -> u32 {
 	let ray: u32 = (index + wanted - cursor) % wanted;
-	if (ray < granted) {
-		return ray;
+	when ray < granted {
+		true => {
+			return ray;
+		}
+		false => {}
 	}
 	return NO_SURFEL;
 }
@@ -453,8 +459,11 @@ surfel_window_ray: fn (index: u32, wanted: u32, cursor: u32, granted: u32) -> u3
 // Returns where a class's next window starts: after the `granted` rays of the window at `cursor`, wrapped around the
 // class's `wanted` rays, or zero when the class wants none.
 surfel_next_cursor: fn (cursor: u32, granted: u32, wanted: u32) -> u32 {
-	if (wanted == 0) {
-		return 0;
+	when wanted == 0 {
+		true => {
+			return 0;
+		}
+		false => {}
 	}
 	return (cursor + granted) % wanted;
 }
@@ -464,13 +473,16 @@ surfel_next_cursor: fn (cursor: u32, granted: u32, wanted: u32) -> u32 {
 // wraps around them; the frame's rays list the priority window first, then the regular one. The scatter, the trace, and
 // the integrate pass all find a ray's place with this.
 surfel_granted_ray: fn (surfel_gi_set: SurfelGi, slot: u32, sample: u32) -> u32 {
-	if (surfel_gi_set.surfel_ray_wants[slot] != 0) {
-		return surfel_window_ray(
-			surfel_gi_set.surfel_scan[SURFEL_CELL_COUNT + slot] - surfel_gi_set.surfel_pool.cell_entries + sample,
-			surfel_gi_set.surfel_pool.priority_wanted,
-			surfel_gi_set.surfel_pool.priority_cursor,
-			surfel_gi_set.surfel_pool.priority_rays
-		);
+	when surfel_gi_set.surfel_ray_wants[slot] != 0 {
+		true => {
+			return surfel_window_ray(
+				surfel_gi_set.surfel_scan[SURFEL_CELL_COUNT + slot] - surfel_gi_set.surfel_pool.cell_entries + sample,
+				surfel_gi_set.surfel_pool.priority_wanted,
+				surfel_gi_set.surfel_pool.priority_cursor,
+				surfel_gi_set.surfel_pool.priority_rays
+			);
+		}
+		false => {}
 	}
 	let regular_ray: u32 = surfel_window_ray(
 		surfel_gi_set.surfel_scan[SURFEL_CELL_COUNT + surfel_gi_set.surfel_parameters.surfel_capacity + slot]
@@ -481,8 +493,11 @@ surfel_granted_ray: fn (surfel_gi_set: SurfelGi, slot: u32, sample: u32) -> u32 
 		surfel_gi_set.surfel_pool.regular_cursor,
 		surfel_gi_set.surfel_pool.regular_rays
 	);
-	if (regular_ray == NO_SURFEL) {
-		return NO_SURFEL;
+	when regular_ray == NO_SURFEL {
+		true => {
+			return NO_SURFEL;
+		}
+		false => {}
 	}
 	return surfel_gi_set.surfel_pool.priority_rays + regular_ray;
 }
@@ -502,10 +517,13 @@ surfel_trust: fn (rays: f32) -> f32 {
 encode_surfel_normal: fn (normal: vec3f) -> u32 {
 	let length_l1: f32 = abs(normal.x) + abs(normal.y) + abs(normal.z);
 	let projected: vec2f = vec2f(normal.x / length_l1, normal.y / length_l1);
-	if (normal.z < 0.0) {
-		// The lower hemisphere folds into the corners. `step` picks the positive direction at zero.
-		let swapped: vec2f = vec2f(projected.y, projected.x);
-		projected = (vec2f(1.0, 1.0) - abs(swapped)) * (step(vec2f(0.0, 0.0), projected) * 2.0 - 1.0);
+	when normal.z < 0.0 {
+		true => {
+			// The lower hemisphere folds into the corners. `step` picks the positive direction at zero.
+			let swapped: vec2f = vec2f(projected.y, projected.x);
+			projected = (vec2f(1.0, 1.0) - abs(swapped)) * (step(vec2f(0.0, 0.0), projected) * 2.0 - 1.0);
+		}
+		false => {}
 	}
 	let unit: vec2f = clamp(projected * 0.5 + vec2f(0.5, 0.5), vec2f(0.0, 0.0), vec2f(1.0, 1.0));
 	let x: u32 = u32(unit.x * 65535.0 + 0.5);
@@ -517,10 +535,13 @@ encode_surfel_normal: fn (normal: vec3f) -> u32 {
 decode_surfel_normal: fn (encoded: u32) -> vec3f {
 	let pair: vec2f = vec2f(f32(encoded & 65535), f32(encoded >> 16)) / 65535.0 * 2.0 - vec2f(1.0, 1.0);
 	let z: f32 = 1.0 - abs(pair.x) - abs(pair.y);
-	if (z < 0.0) {
-		let swapped: vec2f = vec2f(pair.y, pair.x);
-		let folded: vec2f = (vec2f(1.0, 1.0) - abs(swapped)) * (step(vec2f(0.0, 0.0), pair) * 2.0 - 1.0);
-		return normalize(vec3f(folded.x, folded.y, z));
+	when z < 0.0 {
+		true => {
+			let swapped: vec2f = vec2f(pair.y, pair.x);
+			let folded: vec2f = (vec2f(1.0, 1.0) - abs(swapped)) * (step(vec2f(0.0, 0.0), pair) * 2.0 - 1.0);
+			return normalize(vec3f(folded.x, folded.y, z));
+		}
+		false => {}
 	}
 	return normalize(vec3f(pair.x, pair.y, z));
 }
@@ -553,23 +574,35 @@ surfel_hemisphere_to_square: fn (direction: vec3f) -> vec2f {
 	// The concentric map's four sectors, each a quarter turn around the disk.
 	let a: f32 = 0.0;
 	let b: f32 = 0.0;
-	if (angle >= 0.0 - quarter && angle < quarter) {
-		a = radius;
-		b = radius * angle / quarter;
-	} else if (angle >= quarter && angle < 3.0 * quarter) {
-		b = radius;
-		a = radius * (2.0 - angle / quarter);
-	} else if (angle >= 0.0 - 3.0 * quarter && angle < 0.0 - quarter) {
-		b = 0.0 - radius;
-		a = b * (2.0 - (angle + 4.0 * quarter) / quarter);
-	} else {
-		// The left sector straddles the angle's wrap at a half turn.
-		a = 0.0 - radius;
-		let unwrapped: f32 = angle - 4.0 * quarter;
-		if (angle < 0.0) {
-			unwrapped = angle + 4.0 * quarter;
+	when angle >= 0.0 - quarter && angle < quarter {
+		true => {
+			a = radius;
+			b = radius * angle / quarter;
 		}
-		b = a * unwrapped / quarter;
+		false => when angle >= quarter && angle < 3.0 * quarter {
+			true => {
+				b = radius;
+				a = radius * (2.0 - angle / quarter);
+			}
+			false => when angle >= 0.0 - 3.0 * quarter && angle < 0.0 - quarter {
+				true => {
+					b = 0.0 - radius;
+					a = b * (2.0 - (angle + 4.0 * quarter) / quarter);
+				}
+				false => {
+					// The left sector straddles the angle's wrap at a half turn.
+					a = 0.0 - radius;
+					let unwrapped: f32 = angle - 4.0 * quarter;
+					when angle < 0.0 {
+						true => {
+							unwrapped = angle + 4.0 * quarter;
+						}
+						false => {}
+					}
+					b = a * unwrapped / quarter;
+				}
+			}
+		}
 	}
 	return vec2f(clamp(a * 0.5 + 0.5, 0.0, 1.0), clamp(b * 0.5 + 0.5, 0.0, 1.0));
 }
@@ -637,11 +670,14 @@ surfel_moment_clearance: fn (moments: vec4f) -> f32 {
 	let b3: f32 = normalized.b3;
 	let variance: f32 = max(0.0, b2 - b1 * b1);
 	let clearance: f32 = b1 - sqrt(variance) * SURFEL_OCCLUSION_SKIP_DEVIATIONS;
-	if (variance > 0.0001) {
-		let linear: f32 = b3 - b1 * b2;
-		let constant: f32 = b1 * b3 - b2 * b2;
-		let discriminant: f32 = max(0.0, linear * linear - 4.0 * variance * constant);
-		clearance = max(clearance, (linear - sqrt(discriminant)) / (2.0 * variance));
+	when variance > 0.0001 {
+		true => {
+			let linear: f32 = b3 - b1 * b2;
+			let constant: f32 = b1 * b3 - b2 * b2;
+			let discriminant: f32 = max(0.0, linear * linear - 4.0 * variance * constant);
+			clearance = max(clearance, (linear - sqrt(discriminant)) / (2.0 * variance));
+		}
+		false => {}
 	}
 	return clearance * normalized.scale * 0.999;
 }
@@ -651,12 +687,18 @@ surfel_moment_clearance: fn (moments: vec4f) -> f32 {
 // with grazing-angle light-bleed reduction).
 surfel_moment_visibility: fn (moments: vec4f, distance: f32, cosine: f32) -> f32 {
 	// A cell no ray reached hides nothing.
-	if (moments.w == 0.0) {
-		return 1.0;
+	when moments.w == 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let mean: f32 = max(0.0, moments.x);
-	if (distance <= mean) {
-		return 1.0;
+	when distance <= mean {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let diff: f32 = distance - mean;
 	let variance: f32 = max(moments.y - mean * mean, 0.000001 * mean * mean);
@@ -680,15 +722,21 @@ surfel_occlusion: fn (surfel_gi_set: SurfelGi, slot: u32, record: SurfelRecord, 
 	let inverse_distance: f32 = inversesqrt(max(distance_squared, 0.00000001));
 	let distance: f32 = distance_squared * inverse_distance;
 	// Every direction is clear that near, so no wall can stand between the surfel and the point.
-	if (distance <= 0.0001 || distance < clearance) {
-		return 1.0;
+	when distance <= 0.0001 || distance < clearance {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let local: vec3f = surfel_to_local(orthonormal_basis(normal), normal, offset * inverse_distance);
 	// A point below the surfel's plane takes the cell of the nearest direction on its horizon.
 	let horizon: vec3f = vec3f(local.x, local.y, max(local.z, 0.0));
 	let length_squared: f32 = dot(horizon, horizon);
-	if (length_squared <= 0.00000001) {
-		return 1.0;
+	when length_squared <= 0.00000001 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let direction: vec3f = horizon * inversesqrt(length_squared);
 	let position_in_cells: vec2f = surfel_hemisphere_to_depth_square(direction) * f32(SURFEL_DEPTH_SIDE) - vec2f(0.5, 0.5);
@@ -706,13 +754,16 @@ surfel_occlusion: fn (surfel_gi_set: SurfelGi, slot: u32, record: SurfelRecord, 
 	let cell_2: vec4f = surfel_gi_set.surfel_depths[row_1 + x_0];
 	let cell_3: vec4f = surfel_gi_set.surfel_depths[row_1 + x_1];
 	// Cells no ray reached yet take no part.
-	let share_0: f32 = if (cell_0.w != 0.0) { (1.0 - fraction_x) * (1.0 - fraction_y) } else { 0.0 };
-	let share_1: f32 = if (cell_1.w != 0.0) { fraction_x * (1.0 - fraction_y) } else { 0.0 };
-	let share_2: f32 = if (cell_2.w != 0.0) { (1.0 - fraction_x) * fraction_y } else { 0.0 };
-	let share_3: f32 = if (cell_3.w != 0.0) { fraction_x * fraction_y } else { 0.0 };
+	let share_0: f32 = when cell_0.w != 0.0 { true => { (1.0 - fraction_x) * (1.0 - fraction_y) } false => { 0.0 } };
+	let share_1: f32 = when cell_1.w != 0.0 { true => { fraction_x * (1.0 - fraction_y) } false => { 0.0 } };
+	let share_2: f32 = when cell_2.w != 0.0 { true => { (1.0 - fraction_x) * fraction_y } false => { 0.0 } };
+	let share_3: f32 = when cell_3.w != 0.0 { true => { fraction_x * fraction_y } false => { 0.0 } };
 	let total: f32 = share_0 + share_1 + share_2 + share_3;
-	if (total < 0.00000001) {
-		return 1.0;
+	when total < 0.00000001 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let moments: vec4f = cell_0 * share_0 + cell_1 * share_1 + cell_2 * share_2 + cell_3 * share_3;
 	return surfel_moment_visibility(moments * (1.0 / total), distance, direction.z);
@@ -723,15 +774,21 @@ surfel_occlusion: fn (surfel_gi_set: SurfelGi, slot: u32, record: SurfelRecord, 
 surfel_take_slot: fn (surfel_gi_set: SurfelGi) -> u32 {
 	let capacity: u32 = surfel_gi_set.surfel_parameters.surfel_capacity;
 	let top: u32 = atomic_sub(surfel_gi_set.surfel_pool.free_count, 1);
-	if (top != 0 && top <= capacity) {
-		return surfel_gi_set.surfel_free[top - 1];
+	when top != 0 && top <= capacity {
+		true => {
+			return surfel_gi_set.surfel_free[top - 1];
+		}
+		false => {}
 	}
 	// The stack was empty: undo the take, and use a slot no surfel has used yet.
 	atomic_add(surfel_gi_set.surfel_pool.free_count, 1);
 	let unused: u32 = atomic_add(surfel_gi_set.surfel_pool.high_water, 1);
-	if (unused >= capacity) {
-		atomic_sub(surfel_gi_set.surfel_pool.high_water, 1);
-		return NO_SURFEL;
+	when unused >= capacity {
+		true => {
+			atomic_sub(surfel_gi_set.surfel_pool.high_water, 1);
+			return NO_SURFEL;
+		}
+		false => {}
 	}
 	return unused;
 }

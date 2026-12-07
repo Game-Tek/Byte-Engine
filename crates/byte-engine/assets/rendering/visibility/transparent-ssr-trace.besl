@@ -22,8 +22,11 @@ reflection_world_fraction: fn (screen_fraction: f32, start_z: f32, end_z: f32) -
 }
 
 reflection_history_depth_error: fn (material_evaluation: MaterialEvaluation, device_depth: f32, hit_depth: f32) -> f32 {
-	if (device_depth == 0.0) {
-		return 1000000000.0;
+	when device_depth == 0.0 {
+		true => {
+			return 1000000000.0;
+		}
+		false => {}
 	}
 	let pixel_depth: f32 = material_evaluation.reflection_parameters.previous_depth_unproject_numerator
 		/ (device_depth + material_evaluation.reflection_parameters.previous_depth_unproject_denominator_offset);
@@ -38,12 +41,18 @@ reflection_history_radiance: fn (material_evaluation: MaterialEvaluation, world_
 		world_position.z,
 		1.0
 	);
-	if (clip.w <= 0.0) {
-		return miss;
+	when clip.w <= 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let unfolded_uv: vec2f = vec2f(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
-	if (unfolded_uv.x < -1.0 || unfolded_uv.x > 2.0 || unfolded_uv.y < -1.0 || unfolded_uv.y > 2.0) {
-		return miss;
+	when unfolded_uv.x < -1.0 || unfolded_uv.x > 2.0 || unfolded_uv.y < -1.0 || unfolded_uv.y > 2.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let uv: vec2f = vec2f(
 		min(abs(unfolded_uv.x), 2.0 - abs(unfolded_uv.x)),
@@ -65,39 +74,63 @@ reflection_history_radiance: fn (material_evaluation: MaterialEvaluation, world_
 	let best_error: f32 = tolerance;
 	let best_texel: vec2u = vec2u(x0, y0);
 	let error_0: f32 = reflection_history_depth_error(material_evaluation, depth_quad.w, clip.w);
-	if (error_0 < best_error) {
-		best_error = error_0;
+	when error_0 < best_error {
+		true => {
+			best_error = error_0;
+		}
+		false => {}
 	}
 	let error_1: f32 = reflection_history_depth_error(material_evaluation, depth_quad.z, clip.w);
-	if (error_1 < best_error) {
-		best_error = error_1;
-		best_texel = vec2u(x1, y0);
+	when error_1 < best_error {
+		true => {
+			best_error = error_1;
+			best_texel = vec2u(x1, y0);
+		}
+		false => {}
 	}
 	let error_2: f32 = reflection_history_depth_error(material_evaluation, depth_quad.x, clip.w);
-	if (error_2 < best_error) {
-		best_error = error_2;
-		best_texel = vec2u(x0, y1);
+	when error_2 < best_error {
+		true => {
+			best_error = error_2;
+			best_texel = vec2u(x0, y1);
+		}
+		false => {}
 	}
 	let error_3: f32 = reflection_history_depth_error(material_evaluation, depth_quad.y, clip.w);
-	if (error_3 < best_error) {
-		best_error = error_3;
-		best_texel = vec2u(x1, y1);
+	when error_3 < best_error {
+		true => {
+			best_error = error_3;
+			best_texel = vec2u(x1, y1);
+		}
+		false => {}
 	}
-	if (best_error >= tolerance) {
-		return miss;
+	when best_error >= tolerance {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let color: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (light_level >= 1.0) {
-		color = texture_lod(material_evaluation.previous_lit_pyramid, uv, light_level - 1.0);
-	} else {
-		color = fetch(material_evaluation.previous_lit, best_texel);
-		if (light_level > 0.0) {
-			color = mix(color, texture_lod(material_evaluation.previous_lit_pyramid, uv, 0.0), light_level);
+	when light_level >= 1.0 {
+		true => {
+			color = texture_lod(material_evaluation.previous_lit_pyramid, uv, light_level - 1.0);
+		}
+		false => {
+			color = fetch(material_evaluation.previous_lit, best_texel);
+			when light_level > 0.0 {
+				true => {
+					color = mix(color, texture_lod(material_evaluation.previous_lit_pyramid, uv, 0.0), light_level);
+				}
+				false => {}
+			}
 		}
 	}
 	let radiance: vec3f = vec3f(color.x, color.y, color.z) / material_evaluation.reflection_parameters.previous_exposure;
-	if (is_finite(radiance.x + radiance.y + radiance.z) == false) {
-		return miss;
+	when is_finite(radiance.x + radiance.y + radiance.z) == false {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	return vec4f(max(radiance.x, 0.0), max(radiance.y, 0.0), max(radiance.z, 0.0), 1.0);
 }
@@ -112,13 +145,19 @@ trace_screen_space_reflection: fn (
 	view_projection: mat4f
 ) -> vec4f {
 	let miss: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (material_evaluation.reflection_parameters.history_valid == 0) {
-		return miss;
+	when material_evaluation.reflection_parameters.history_valid == 0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let direction_clip: vec4f = view_projection * vec4f(direction.x, direction.y, direction.z, 0.0);
 	let facing_fade: f32 = clamp(1.0 + 2.0 * direction_clip.w, 0.0, 1.0);
-	if (facing_fade == 0.0) {
-		return miss;
+	when facing_fade == 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let origin: vec3f = position + normal * (view_depth * 0.002);
 	let max_distance: f32 = 32.0;
@@ -126,10 +165,13 @@ trace_screen_space_reflection: fn (
 	let start_clip: vec4f = view_projection * vec4f(origin.x, origin.y, origin.z, 1.0);
 	let end_clip: vec4f = start_clip + direction_clip * ray_length;
 	let minimum_z: f32 = start_clip.w * 0.05;
-	if (end_clip.w < minimum_z) {
-		let kept_fraction: f32 = (start_clip.w - minimum_z) / (start_clip.w - end_clip.w);
-		end_clip = mix(start_clip, end_clip, kept_fraction);
-		ray_length = ray_length * kept_fraction;
+	when end_clip.w < minimum_z {
+		true => {
+			let kept_fraction: f32 = (start_clip.w - minimum_z) / (start_clip.w - end_clip.w);
+			end_clip = mix(start_clip, end_clip, kept_fraction);
+			ray_length = ray_length * kept_fraction;
+		}
+		false => {}
 	}
 	let inverse_start_z: f32 = 1.0 / start_clip.w;
 	let inverse_far_z: f32 = 1.0 / end_clip.w;
@@ -138,18 +180,33 @@ trace_screen_space_reflection: fn (
 	let mirror_reach: f32 = 0.5;
 	let path: vec2f = far_uv - origin_uv;
 	let exit_fraction: f32 = 1.0;
-	if (path.x > 0.0) {
-		exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.x) / path.x);
-	} else if (path.x < 0.0) {
-		exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.x) / path.x);
+	when path.x > 0.0 {
+		true => {
+			exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.x) / path.x);
+		}
+		false => when path.x < 0.0 {
+			true => {
+				exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.x) / path.x);
+			}
+			false => {}
+		}
 	}
-	if (path.y > 0.0) {
-		exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.y) / path.y);
-	} else if (path.y < 0.0) {
-		exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.y) / path.y);
+	when path.y > 0.0 {
+		true => {
+			exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.y) / path.y);
+		}
+		false => when path.y < 0.0 {
+			true => {
+				exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.y) / path.y);
+			}
+			false => {}
+		}
 	}
-	if (exit_fraction <= 0.0) {
-		return miss;
+	when exit_fraction <= 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	ray_length = ray_length * reflection_world_fraction(exit_fraction, start_clip.w, end_clip.w);
 	let inverse_end_z: f32 = mix(inverse_start_z, inverse_far_z, exit_fraction);
@@ -161,14 +218,14 @@ trace_screen_space_reflection: fn (
 	let delta: vec2f = (mix(origin_uv, far_uv, exit_fraction) - origin_uv) * texel_extent;
 	let inverse_delta_z: f32 = inverse_end_z - inverse_start_z;
 	let inverse_delta: vec2f = vec2f(
-		if (delta.x != 0.0) { 1.0 / delta.x } else { 1000000000.0 },
-		if (delta.y != 0.0) { 1.0 / delta.y } else { 1000000000.0 }
+		when delta.x != 0.0 { true => { 1.0 / delta.x } false => { 1000000000.0 } },
+		when delta.y != 0.0 { true => { 1.0 / delta.y } false => { 1000000000.0 } }
 	);
-	let inverse_delta_z_reciprocal: f32 = if (inverse_delta_z != 0.0) { 1.0 / inverse_delta_z } else { 0.0 };
-	let boundary: vec2f = vec2f(if (delta.x >= 0.0) { 1.0 } else { 0.0 }, if (delta.y >= 0.0) { 1.0 } else { 0.0 });
+	let inverse_delta_z_reciprocal: f32 = when inverse_delta_z != 0.0 { true => { 1.0 / inverse_delta_z } false => { 0.0 } };
+	let boundary: vec2f = vec2f(when delta.x >= 0.0 { true => { 1.0 } false => { 0.0 } }, when delta.y >= 0.0 { true => { 1.0 } false => { 0.0 } });
 	let exit_offset: vec2f = vec2f(
-		if (delta.x >= 0.0) { 0.005 } else { -0.005 },
-		if (delta.y >= 0.0) { 0.005 } else { -0.005 }
+		when delta.x >= 0.0 { true => { 0.005 } false => { -0.005 } },
+		when delta.y >= 0.0 { true => { 0.005 } false => { -0.005 } }
 	) - start;
 	let alpha: f32 = roughness * roughness;
 	let alpha_squared: f32 = alpha * alpha;
@@ -185,8 +242,11 @@ trace_screen_space_reflection: fn (
 	let max_steps: u32 = material_evaluation.reflection_parameters.max_steps;
 	let last_level: u32 = material_evaluation.reflection_parameters.last_pyramid_level;
 	for (let iteration: u32 = 0; iteration < max_steps; iteration = iteration + 1) {
-		if (t >= 1.0) {
-			break;
+		when t >= 1.0 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 		let position: vec2f = start + delta * t;
 		let inverse_z: f32 = inverse_start_z + inverse_delta_z * t;
@@ -202,45 +262,66 @@ trace_screen_space_reflection: fn (
 			),
 			f32(level)
 		).x;
-		if (scene_z == 0.0 || scene_z * inverse_z > 1.0) {
-			was_in_front = true;
-			behind_steps = 0;
-			let exit_t: f32 = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
-			if (scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0) {
-				t = exit_t;
-				level = min(level + 1, last_level);
+		when scene_z == 0.0 || scene_z * inverse_z > 1.0 {
+			true => {
+				was_in_front = true;
+				behind_steps = 0;
+				let exit_t: f32 = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
+				when scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0 {
+					true => {
+						t = exit_t;
+						level = min(level + 1, last_level);
+						continue;
+					}
+					false => {}
+				}
+				t = (1.0 / scene_z - inverse_start_z) * inverse_delta_z_reciprocal;
+				when level == 0 || cell_size <= cone_cells_rate * t {
+					true => {
+						hit = true;
+						break;
+					}
+					false => {}
+				}
+				level = level - 1;
 				continue;
 			}
-			t = (1.0 / scene_z - inverse_start_z) * inverse_delta_z_reciprocal;
-			if (level == 0 || cell_size <= cone_cells_rate * t) {
+			false => {}
+		}
+		when level > 0 {
+			true => {
+				level = level - 1;
+				continue;
+			}
+			false => {}
+		}
+		when was_in_front && fma(scene_z, 1.02, 0.05) * inverse_z > 1.0 {
+			true => {
 				hit = true;
 				break;
 			}
-			level = level - 1;
-			continue;
-		}
-		if (level > 0) {
-			level = level - 1;
-			continue;
-		}
-		if (was_in_front && fma(scene_z, 1.02, 0.05) * inverse_z > 1.0) {
-			hit = true;
-			break;
+			false => {}
 		}
 		was_in_front = false;
 		behind_steps = behind_steps + 1;
-		if (behind_steps > 2) {
-			let stride_level: u32 = min(behind_steps - 2, last_level);
-			let stride: f32 = uint_bits_to_float((127 + stride_level) << 23);
-			let inverse_stride: f32 = uint_bits_to_float((127 - stride_level) << 23);
-			let stride_cell: vec2f = vec2f(floor(position.x * inverse_stride), floor(position.y * inverse_stride));
-			t = reflection_cell_exit(stride_cell, stride, boundary, exit_offset, inverse_delta);
-		} else {
-			t = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
+		when behind_steps > 2 {
+			true => {
+				let stride_level: u32 = min(behind_steps - 2, last_level);
+				let stride: f32 = uint_bits_to_float((127 + stride_level) << 23);
+				let inverse_stride: f32 = uint_bits_to_float((127 - stride_level) << 23);
+				let stride_cell: vec2f = vec2f(floor(position.x * inverse_stride), floor(position.y * inverse_stride));
+				t = reflection_cell_exit(stride_cell, stride, boundary, exit_offset, inverse_delta);
+			}
+			false => {
+				t = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
+			}
 		}
 	}
-	if (hit == false) {
-		return miss;
+	when hit == false {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 
 	let mip_zero_scale: vec4f = material_evaluation.reflection_parameters.pyramid_inverse_extents[0];
@@ -249,8 +330,11 @@ trace_screen_space_reflection: fn (
 	let cone_radius: f32 = cone_radius_rate * delta_length * t * 2.0;
 	let light_level: f32 = min(log2(max(cone_radius, 1.0)), 6.0);
 	let radiance: vec4f = reflection_history_radiance(material_evaluation, origin + direction * hit_distance, level, light_level);
-	if (radiance.w == 0.0) {
-		return miss;
+	when radiance.w == 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let outside_distance: f32 = max(max(max(-hit_uv.x, hit_uv.x - 1.0), max(-hit_uv.y, hit_uv.y - 1.0)), 0.0);
 	let mirror_fade: f32 = clamp((mirror_reach - outside_distance) / (0.5 * mirror_reach), 0.0, 1.0);
@@ -271,14 +355,20 @@ main: fn (
 ) -> void {
 	let half_pixel: vec2u = input.thread_id;
 	let half_extent: vec2u = image_size(transparent_reflections.reflection_output);
-	if (half_pixel.x >= half_extent.x || half_pixel.y >= half_extent.y) {
-		return;
+	when half_pixel.x >= half_extent.x || half_pixel.y >= half_extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	// The sky's reversed depth is zero too, and no blended surface lies there.
 	let depth: f32 = image_load(transparent_reflections.reflection_depth, half_pixel).x;
-	if (depth == 0.0) {
-		write(transparent_reflections.reflection_output, half_pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
+	when depth == 0.0 {
+		true => {
+			write(transparent_reflections.reflection_output, half_pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 	let full_extent: vec2u = texture_size(transparent_reflections.opaque_depth);
 	let full_pixel: vec2u = vec2u(min(half_pixel.x * 2, full_extent.x - 1), min(half_pixel.y * 2, full_extent.y - 1));
@@ -298,25 +388,31 @@ main: fn (
 
 	let max_reflection_roughness: f32 = material_evaluation.reflection_parameters.max_roughness;
 	let screen_space_reflection: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (roughness < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0) {
-		screen_space_reflection = trace_screen_space_reflection(
-			material_evaluation,
-			world_position,
-			geometric_normal,
-			reflection_direction,
-			perspective_w,
-			roughness,
-			scene.views.views[push_constant.camera_view].view_projection
-		);
+	when roughness < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0 {
+		true => {
+			screen_space_reflection = trace_screen_space_reflection(
+				material_evaluation,
+				world_position,
+				geometric_normal,
+				reflection_direction,
+				perspective_w,
+				roughness,
+				scene.views.views[push_constant.camera_view].view_projection
+			);
+		}
+		false => {}
 	}
 	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - roughness) * 5.0, 0.0, 1.0);
 	let environment_specular: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (reflection_weight < 1.0) {
-		let specular_level: f32 = clamp(roughness, 0.0, 1.0) * 7.0;
-		let env_sample: vec4f = texture_lod(material_evaluation.environment_specular, reflection_direction, specular_level);
-		let env_radiance: vec3f = vec3f(env_sample.x, env_sample.y, env_sample.z)
-			* material_evaluation.lighting_data.environment_intensity;
-		environment_specular = env_radiance * horizon_occlusion(reflection_direction, geometric_normal);
+	when reflection_weight < 1.0 {
+		true => {
+			let specular_level: f32 = clamp(roughness, 0.0, 1.0) * 7.0;
+			let env_sample: vec4f = texture_lod(material_evaluation.environment_specular, reflection_direction, specular_level);
+			let env_radiance: vec3f = vec3f(env_sample.x, env_sample.y, env_sample.z)
+				* material_evaluation.lighting_data.environment_intensity;
+			environment_specular = env_radiance * horizon_occlusion(reflection_direction, geometric_normal);
+		}
+		false => {}
 	}
 	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
 		+ vec3f(screen_space_reflection.x, screen_space_reflection.y, screen_space_reflection.z) * reflection_weight;

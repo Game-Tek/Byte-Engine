@@ -212,8 +212,8 @@ impl<'a> Compiler<'a> {
 		}
 	}
 
-	/// Compiles a plain-value `if`, such as `if (index < count) { values[index] } else { 0.0 }`, so that only the
-	/// selected branch runs, as it does on the GPU, which lets a branch read what the condition guards. Both branches
+	/// Compiles a plain-value `when` on a `bool`, such as `when index < count { true => values[index], false => 0.0 }`,
+	/// so that only the selected branch runs, as it does on the GPU, which lets a branch read what the condition guards. Both branches
 	/// store into one destination register.
 	fn compile_ternary(
 		&mut self,

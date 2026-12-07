@@ -57,35 +57,44 @@ main: fn(scene: Scene) -> void {
 		let index: u32 = group_start + slot;
 		let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
 		entry_count = slot + 1;
-		if ((entry & MESHLET_ENTRY_ENDS_GROUP) != 0) {
-			break;
+		when (entry & MESHLET_ENTRY_ENDS_GROUP) != 0 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 	}
 
 	// Load each entry's Mesh, MeshLevel, and Meshlet metadata once into TGSM.
-	if (thread == 0) {
-		atomic_store(surviving_triangles, 0);
+	when thread == 0 {
+		true => {
+			atomic_store(surviving_triangles, 0);
+		}
+		false => {}
 	}
-	if (thread < entry_count) {
-		let index: u32 = group_start + thread;
-		let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
-		let lane: u32 = entry_lane(entry);
-		// The task stage resolved the lane's instance, the level the entry's view draws, and the entry's meshlet, so the
-		// three records load at once.
-		let instance_index: u32 = meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane];
-		let mesh: Mesh = scene.meshes[instance_index];
-		let level: MeshLevel = scene.mesh_levels[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
-		let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
-		let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
-		let is_local: bool = draws_local_vertices(mesh.level, meshlet.counts);
-		cached_entry[thread] = entry;
-		cached_mesh_level[thread] = mesh.level;
-		cached_material[thread] = mesh.material;
-		cached_vertex_base[thread] = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
-		cached_primitive_offset[thread] = meshlet.primitive_offset;
-		cached_triangle_offset[thread] = meshlet.triangle_offset;
-		cached_meshlet_counts[thread] = meshlet.counts;
-		cached_mvp[thread] = entry_mvp(view_projection, mesh.model, level.bounding_sphere, is_local);
+	when thread < entry_count {
+		true => {
+			let index: u32 = group_start + thread;
+			let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
+			let lane: u32 = entry_lane(entry);
+			// The task stage resolved the lane's instance, the level the entry's view draws, and the entry's meshlet, so the
+			// three records load at once.
+			let instance_index: u32 = meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane];
+			let mesh: Mesh = scene.meshes[instance_index];
+			let level: MeshLevel = scene.mesh_levels[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
+			let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
+			let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
+			let is_local: bool = draws_local_vertices(mesh.level, meshlet.counts);
+			cached_entry[thread] = entry;
+			cached_mesh_level[thread] = mesh.level;
+			cached_material[thread] = mesh.material;
+			cached_vertex_base[thread] = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
+			cached_primitive_offset[thread] = meshlet.primitive_offset;
+			cached_triangle_offset[thread] = meshlet.triangle_offset;
+			cached_meshlet_counts[thread] = meshlet.counts;
+			cached_mvp[thread] = entry_mvp(view_projection, mesh.model, level.bounding_sphere, is_local);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
@@ -108,19 +117,28 @@ main: fn(scene: Scene) -> void {
 		let counts: u32 = cached_meshlet_counts[local_slot];
 		let next_vertex_count: u32 = vertex_count + (counts & 255);
 		let next_triangle_count: u32 = triangle_count + ((counts >> 8) & 255);
-		if (thread >= vertex_count && thread < next_vertex_count) {
-			vertex_slot = local_slot;
-			vertex_start = vertex_count;
+		when thread >= vertex_count && thread < next_vertex_count {
+			true => {
+				vertex_slot = local_slot;
+				vertex_start = vertex_count;
+			}
+			false => {}
 		}
-		if (thread >= triangle_count && thread < next_triangle_count) {
-			first_slot = local_slot;
-			first_start = triangle_count;
-			first_vertex_start = vertex_count;
+		when thread >= triangle_count && thread < next_triangle_count {
+			true => {
+				first_slot = local_slot;
+				first_start = triangle_count;
+				first_vertex_start = vertex_count;
+			}
+			false => {}
 		}
-		if (second >= triangle_count && second < next_triangle_count) {
-			second_slot = local_slot;
-			second_start = triangle_count;
-			second_vertex_start = vertex_count;
+		when second >= triangle_count && second < next_triangle_count {
+			true => {
+				second_slot = local_slot;
+				second_start = triangle_count;
+				second_vertex_start = vertex_count;
+			}
+			false => {}
 		}
 		vertex_count = next_vertex_count;
 		triangle_count = next_triangle_count;
@@ -128,25 +146,31 @@ main: fn(scene: Scene) -> void {
 
 	let uv: vec2f16 = vec2f16(0.0, 0.0);
 	let clip_position: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
-	if (thread < vertex_count) {
-		// A meshlet's vertices lie in a row in the meshlet vertex buffer when it keeps them there. Otherwise, and for a
-		// posed instance, each is looked up through its index.
-		let meshlet_vertex: u32 = cached_primitive_offset[vertex_slot] + thread - vertex_start;
-		let vertex_position: vec3f = vec3f(0.0, 0.0, 0.0);
-		if (draws_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot])) {
-			let local: MeshletVertex = scene.meshlet_vertices[meshlet_vertex];
-			vertex_position = meshlet_vertex_raw_position(local);
-			uv = local.uv;
-		} else {
-			// A posed instance's record points at its own range, which skinning wrote this frame.
-			let vertex_index: u32 = cached_vertex_base[vertex_slot] + u32(scene.vertex_indices[meshlet_vertex]);
-			vertex_position = scene.vertex_positions[vertex_index];
-			uv = scene.vertex_uvs[vertex_index];
+	when thread < vertex_count {
+		true => {
+			// A meshlet's vertices lie in a row in the meshlet vertex buffer when it keeps them there. Otherwise, and for a
+			// posed instance, each is looked up through its index.
+			let meshlet_vertex: u32 = cached_primitive_offset[vertex_slot] + thread - vertex_start;
+			let vertex_position: vec3f = vec3f(0.0, 0.0, 0.0);
+			when draws_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot]) {
+				true => {
+					let local: MeshletVertex = scene.meshlet_vertices[meshlet_vertex];
+					vertex_position = meshlet_vertex_raw_position(local);
+					uv = local.uv;
+				}
+				false => {
+					// A posed instance's record points at its own range, which skinning wrote this frame.
+					let vertex_index: u32 = cached_vertex_base[vertex_slot] + u32(scene.vertex_indices[meshlet_vertex]);
+					vertex_position = scene.vertex_positions[vertex_index];
+					uv = scene.vertex_uvs[vertex_index];
+				}
+			}
+			clip_position = cached_mvp[vertex_slot] * vec4f(vertex_position.x, vertex_position.y, vertex_position.z, 1.0);
+			cached_outcode[thread] = vertex_clip_outcode(clip_position);
+			let inv_w: f32 = 1.0 / max(clip_position.w, 0.000001);
+			cached_ndc[thread] = vec2f(clip_position.x * inv_w, clip_position.y * inv_w);
 		}
-		clip_position = cached_mvp[vertex_slot] * vec4f(vertex_position.x, vertex_position.y, vertex_position.z, 1.0);
-		cached_outcode[thread] = vertex_clip_outcode(clip_position);
-		let inv_w: f32 = 1.0 / max(clip_position.w, 0.000001);
-		cached_ndc[thread] = vec2f(clip_position.x * inv_w, clip_position.y * inv_w);
+		false => {}
 	}
 	workgroup_barrier();
 
@@ -155,85 +179,115 @@ main: fn(scene: Scene) -> void {
 	let keep0: bool = false;
 	let tri0: vec3u = vec3u(0, 0, 0);
 	let layer0: u32 = 0;
-	if (thread < triangle_count) {
-		let first_index: u32 = (cached_triangle_offset[first_slot] + thread - first_start) * 3;
-		// A triangle names its meshlet's vertices, which follow the vertices of the group's earlier entries.
-		let raw0: vec3u = vec3u(
-			u32(scene.primitive_indices[first_index]),
-			u32(scene.primitive_indices[first_index + 1]),
-			u32(scene.primitive_indices[first_index + 2])
-		) + vec3u(first_vertex_start, first_vertex_start, first_vertex_start);
-		let mesh_level0: u32 = cached_mesh_level[first_slot];
-		tri0 = instance_triangle(mesh_level0, raw0);
-		keep0 = triangle_ndc_is_visible(
-			cached_ndc[tri0.x], cached_ndc[tri0.y], cached_ndc[tri0.z],
-			u32(cached_outcode[tri0.x]), u32(cached_outcode[tri0.y]), u32(cached_outcode[tri0.z]),
-			mesh_level0, viewport
-		);
-		layer0 = push_constant.layer_base + entry_view_offset(cached_entry[first_slot]);
+	when thread < triangle_count {
+		true => {
+			let first_index: u32 = (cached_triangle_offset[first_slot] + thread - first_start) * 3;
+			// A triangle names its meshlet's vertices, which follow the vertices of the group's earlier entries.
+			let raw0: vec3u = vec3u(
+				u32(scene.primitive_indices[first_index]),
+				u32(scene.primitive_indices[first_index + 1]),
+				u32(scene.primitive_indices[first_index + 2])
+			) + vec3u(first_vertex_start, first_vertex_start, first_vertex_start);
+			let mesh_level0: u32 = cached_mesh_level[first_slot];
+			tri0 = instance_triangle(mesh_level0, raw0);
+			keep0 = triangle_ndc_is_visible(
+				cached_ndc[tri0.x], cached_ndc[tri0.y], cached_ndc[tri0.z],
+				u32(cached_outcode[tri0.x]), u32(cached_outcode[tri0.y]), u32(cached_outcode[tri0.z]),
+				mesh_level0, viewport
+			);
+			layer0 = push_constant.layer_base + entry_view_offset(cached_entry[first_slot]);
+		}
+		false => {}
 	}
 	let mask0: vec4u = subgroup_ballot(keep0);
 	let count0: u32 = subgroup_ballot_count(mask0);
 	let out_idx0: u32 = 0;
-	if (count0 != 0) {
-		let leader0: u32 = subgroup_ballot_find_lsb(mask0);
-		let base0: u32 = 0;
-		if (subgroup_lane_index() == leader0) {
-			base0 = atomic_add(surviving_triangles, count0);
+	when count0 != 0 {
+		true => {
+			let leader0: u32 = subgroup_ballot_find_lsb(mask0);
+			let base0: u32 = 0;
+			when subgroup_lane_index() == leader0 {
+				true => {
+					base0 = atomic_add(surviving_triangles, count0);
+				}
+				false => {}
+			}
+			out_idx0 = subgroup_broadcast_u32(base0, leader0) + subgroup_exclusive_count(keep0);
 		}
-		out_idx0 = subgroup_broadcast_u32(base0, leader0) + subgroup_exclusive_count(keep0);
+		false => {}
 	}
 
 	let keep1: bool = false;
 	let tri1: vec3u = vec3u(0, 0, 0);
 	let layer1: u32 = 0;
-	if (second < triangle_count) {
-		let first_index: u32 = (cached_triangle_offset[second_slot] + second - second_start) * 3;
-		let raw1: vec3u = vec3u(
-			u32(scene.primitive_indices[first_index]),
-			u32(scene.primitive_indices[first_index + 1]),
-			u32(scene.primitive_indices[first_index + 2])
-		) + vec3u(second_vertex_start, second_vertex_start, second_vertex_start);
-		let mesh_level1: u32 = cached_mesh_level[second_slot];
-		tri1 = instance_triangle(mesh_level1, raw1);
-		keep1 = triangle_ndc_is_visible(
-			cached_ndc[tri1.x], cached_ndc[tri1.y], cached_ndc[tri1.z],
-			u32(cached_outcode[tri1.x]), u32(cached_outcode[tri1.y]), u32(cached_outcode[tri1.z]),
-			mesh_level1, viewport
-		);
-		layer1 = push_constant.layer_base + entry_view_offset(cached_entry[second_slot]);
+	when second < triangle_count {
+		true => {
+			let first_index: u32 = (cached_triangle_offset[second_slot] + second - second_start) * 3;
+			let raw1: vec3u = vec3u(
+				u32(scene.primitive_indices[first_index]),
+				u32(scene.primitive_indices[first_index + 1]),
+				u32(scene.primitive_indices[first_index + 2])
+			) + vec3u(second_vertex_start, second_vertex_start, second_vertex_start);
+			let mesh_level1: u32 = cached_mesh_level[second_slot];
+			tri1 = instance_triangle(mesh_level1, raw1);
+			keep1 = triangle_ndc_is_visible(
+				cached_ndc[tri1.x], cached_ndc[tri1.y], cached_ndc[tri1.z],
+				u32(cached_outcode[tri1.x]), u32(cached_outcode[tri1.y]), u32(cached_outcode[tri1.z]),
+				mesh_level1, viewport
+			);
+			layer1 = push_constant.layer_base + entry_view_offset(cached_entry[second_slot]);
+		}
+		false => {}
 	}
 	let mask1: vec4u = subgroup_ballot(keep1);
 	let count1: u32 = subgroup_ballot_count(mask1);
 	let out_idx1: u32 = 0;
-	if (count1 != 0) {
-		let leader1: u32 = subgroup_ballot_find_lsb(mask1);
-		let base1: u32 = 0;
-		if (subgroup_lane_index() == leader1) {
-			base1 = atomic_add(surviving_triangles, count1);
+	when count1 != 0 {
+		true => {
+			let leader1: u32 = subgroup_ballot_find_lsb(mask1);
+			let base1: u32 = 0;
+			when subgroup_lane_index() == leader1 {
+				true => {
+					base1 = atomic_add(surviving_triangles, count1);
+				}
+				false => {}
+			}
+			out_idx1 = subgroup_broadcast_u32(base1, leader1) + subgroup_exclusive_count(keep1);
 		}
-		out_idx1 = subgroup_broadcast_u32(base1, leader1) + subgroup_exclusive_count(keep1);
+		false => {}
 	}
 
 	workgroup_barrier();
 	let surviving_count: u32 = atomic_load(surviving_triangles);
-	if (surviving_count == 0) {
-		set_mesh_output_counts(0, 0);
-		return;
+	when surviving_count == 0 {
+		true => {
+			set_mesh_output_counts(0, 0);
+			return;
+		}
+		false => {}
 	}
 	set_mesh_output_counts(vertex_count, surviving_count);
 
-	if (thread < vertex_count) {
-		set_mesh_vertex_position(thread, clip_position);
-		out_uv[thread] = uv;
-		out_material_word[thread] = cached_material[vertex_slot];
+	when thread < vertex_count {
+		true => {
+			set_mesh_vertex_position(thread, clip_position);
+			out_uv[thread] = uv;
+			out_material_word[thread] = cached_material[vertex_slot];
+		}
+		false => {}
 	}
-	if (keep0) {
-		set_mesh_triangle(out_idx0, tri0);
-		set_mesh_primitive_render_target_array_index(out_idx0, layer0);
+	when keep0 {
+		true => {
+			set_mesh_triangle(out_idx0, tri0);
+			set_mesh_primitive_render_target_array_index(out_idx0, layer0);
+		}
+		false => {}
 	}
-	if (keep1) {
-		set_mesh_triangle(out_idx1, tri1);
-		set_mesh_primitive_render_target_array_index(out_idx1, layer1);
+	when keep1 {
+		true => {
+			set_mesh_triangle(out_idx1, tri1);
+			set_mesh_primitive_render_target_array_index(out_idx1, layer1);
+		}
+		false => {}
 	}
 }

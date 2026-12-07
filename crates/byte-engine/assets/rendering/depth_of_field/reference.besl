@@ -26,20 +26,26 @@ result: output<vec4f, 0>;
 main: fn (input: StageInput) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = input.extent;
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	// A texel at the half-float limit would turn the mean infinite.
 	let texel: vec4f = fetch(scene_texture, pixel);
 	let scene: vec3f = vec3f(min(texel.x, HALF_FLOAT_MAX), min(texel.y, HALF_FLOAT_MAX), min(texel.z, HALF_FLOAT_MAX));
 	let mean: vec3f = scene;
-	if (parameters.weight < 1.0) {
-		let previous: vec3f = vec3f(
-			image_load(mean_red, pixel).x,
-			image_load(mean_green, pixel).x,
-			image_load(mean_blue, pixel).x
-		);
-		mean = previous + (scene - previous) * parameters.weight;
+	when parameters.weight < 1.0 {
+		true => {
+			let previous: vec3f = vec3f(
+				image_load(mean_red, pixel).x,
+				image_load(mean_green, pixel).x,
+				image_load(mean_blue, pixel).x
+			);
+			mean = previous + (scene - previous) * parameters.weight;
+		}
+		false => {}
 	}
 	write(mean_red, pixel, vec4f(mean.x, 0.0, 0.0, 1.0));
 	write(mean_green, pixel, vec4f(mean.y, 0.0, 0.0, 1.0));

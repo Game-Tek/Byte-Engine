@@ -255,7 +255,7 @@ mod tests {
 				&[],
 			),
 			(
-				// `scale` ran before the `match`, so it is captured before the switch that sets the match's value.
+				// `scale` ran before the `when`, so it is captured before the switch that sets the `when`'s value.
 				"branch-values",
 				BRANCH_VALUES,
 				vec![
@@ -266,18 +266,18 @@ mod tests {
 				&[],
 			),
 			(
-				// The inner `break` sets both flags, so it leaves both switches and then the loop.
-				"match",
+				// A `when` on a `bool` is an `if`, so its `break` sets only the switch's flag, which then leaves the loop.
+				"when",
 				r#"
 				main: fn () -> void {
 					let n: u32 = 0;
 					let flag: bool = n < 1;
 					let signed: i32 = 0;
 					for (let i: u32 = 0; i < 4; i = i + 1) {
-						match i {
+						when i {
 							0 => n = 1,
 							1 | 2 => {
-								match flag {
+								when flag {
 									true => break,
 									false => continue,
 								}
@@ -285,14 +285,14 @@ mod tests {
 							_ => {}
 						}
 					}
-					match signed {
+					when signed {
 						-2147483648 => n = 2,
 						_ => n = 3,
 					}
 				}
 				"#,
 				vec![
-					"{bool besl_match_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{{bool besl_match_break_1=false;switch(uint(flag)){case 1u:{besl_match_break_1=true;break;break;}default:{continue;break;}}if(besl_match_break_1){besl_match_break_0=true;break;}};break;}default:{break;}}if(besl_match_break_0){break;}}".into(),
+					"{bool besl_when_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{if(flag){besl_when_break_0=true;break;}else{continue;};break;}default:{break;}}if(besl_when_break_0){break;}}".into(),
 					"switch(signed){case (-2147483647-1):{n=2;break;}default:{n=3;break;}}".into(),
 				],
 				&[],
@@ -307,10 +307,10 @@ mod tests {
 				main: fn (input: StageInput) -> void {
 					let item: u32 = input.thread_id.x;
 					let flag: bool = bodies[item].bits > 3;
-					bodies[item].bits = ~bodies[item].bits ^ (if (flag) { 1 } else { 2 });
+					bodies[item].bits = ~bodies[item].bits ^ (when flag { true => { 1 } false => { 2 } });
 					bodies[item].velocity = - -bodies[item].velocity - -bodies[item].velocity;
-					bodies[item].weight = if (!flag) { bodies[item].weight } else { 1.0 };
-					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (if (flag) { bodies[item].color } else { bodies[item].color });
+					bodies[item].weight = when !flag { true => { bodies[item].weight } false => { 1.0 } };
+					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (when flag { true => { bodies[item].color } false => { bodies[item].color } });
 				}
 				"#,
 				vec![
@@ -438,8 +438,11 @@ mod tests {
 					let one: f16 = f16(1.0);
 					let fused: f16 = fma(one, one, one);
 					let fused_vector: vec3f16 = fma(vec3f16(one, one, one), vec3f16(one, one, one), vec3f16(one, one, one));
-					if (is_nan(zero / zero) || is_infinite(one / zero) || is_finite(fused) || is_normal(fused_vector.x)) {
-						atomic_store(unsigned_value, 0);
+					when is_nan(zero / zero) || is_infinite(one / zero) || is_finite(fused) || is_normal(fused_vector.x) {
+						true => {
+							atomic_store(unsigned_value, 0);
+						}
+						false => {}
 					}
 				}
 				"#,
@@ -1035,8 +1038,11 @@ mod tests {
 				let hit: Hit = intersect(scene.scene, 1, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0);
 				let rebuilt: Hit = Hit(hit.record, hit.distance, 0, 0, 0, vec2f(0.0, 0.0), origin, vec3f(0.0, 0.0, 1.0));
 				let surface: SurfaceHit = SurfaceHit(vec3f(rebuilt.barycentrics.x, 0.0, 0.0), rebuilt.distance);
-				if (trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0)) {
-					surface.distance = 0.0;
+				when trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0) {
+					true => {
+						surface.distance = 0.0;
+					}
+					false => {}
 				}
 				scene.surfaces[input.thread_id.x] = surface;
 			}

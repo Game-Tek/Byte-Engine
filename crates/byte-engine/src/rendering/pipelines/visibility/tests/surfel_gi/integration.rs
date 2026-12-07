@@ -416,11 +416,17 @@ main: fn () -> void {
 			let back: vec2f = surfel_hemisphere_to_square(direction);
 			results.round_trip_error = max(results.round_trip_error, max(abs(back.x - point.x), abs(back.y - point.y)));
 			results.length_error = max(results.length_error, abs(length(direction) - 1.0));
-			if (direction.z < 0.0) {
-				results.below_horizon = results.below_horizon + 1;
+			when direction.z < 0.0 {
+				true => {
+					results.below_horizon = results.below_horizon + 1;
+				}
+				false => {}
 			}
-			if (direction.z > 0.5) {
-				results.upper_half = results.upper_half + 1;
+			when direction.z > 0.5 {
+				true => {
+					results.upper_half = results.upper_half + 1;
+				}
+				false => {}
 			}
 		}
 	}

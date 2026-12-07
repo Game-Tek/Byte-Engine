@@ -33,8 +33,11 @@ reflection_world_fraction: fn (screen_fraction: f32, start_z: f32, end_z: f32) -
 // from the pixel's reversed device depth. The background, at zero, is never close.
 pub(crate) const REFLECTION_HISTORY_DEPTH_ERROR_SOURCE: &str = r#"
 reflection_history_depth_error: fn (material_evaluation: MaterialEvaluation, device_depth: f32, hit_depth: f32) -> f32 {
-	if (device_depth == 0.0) {
-		return 1.0;
+	when device_depth == 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	// The previous camera's clip w is its view depth, which the pixel's device depth unprojects to.
 	let pixel_depth: f32 = material_evaluation.reflection_parameters.previous_depth_unproject_numerator
@@ -66,13 +69,19 @@ reflection_history_radiance: fn (material_evaluation: MaterialEvaluation, world_
 		world_position.z,
 		1.0
 	);
-	if (clip.w <= 0.0) {
-		return miss;
+	when clip.w <= 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let unfolded_uv: vec2f = vec2f(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
 	// Only one mirrored copy lies around the screen; folding further would read unrelated pixels.
-	if (unfolded_uv.x < -1.0 || unfolded_uv.x > 2.0 || unfolded_uv.y < -1.0 || unfolded_uv.y > 2.0) {
-		return miss;
+	when unfolded_uv.x < -1.0 || unfolded_uv.x > 2.0 || unfolded_uv.y < -1.0 || unfolded_uv.y > 2.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	let uv: vec2f = vec2f(
 		min(abs(unfolded_uv.x), 2.0 - abs(unfolded_uv.x)),
@@ -99,43 +108,67 @@ reflection_history_radiance: fn (material_evaluation: MaterialEvaluation, world_
 	let best_error: f32 = tolerance;
 	let best_texel: vec2u = vec2u(x0, y0);
 	let error_0: f32 = reflection_history_depth_error(material_evaluation, depth_quad.w, clip.w);
-	if (error_0 < best_error) {
-		best_error = error_0;
+	when error_0 < best_error {
+		true => {
+			best_error = error_0;
+		}
+		false => {}
 	}
 	let error_1: f32 = reflection_history_depth_error(material_evaluation, depth_quad.z, clip.w);
-	if (error_1 < best_error) {
-		best_error = error_1;
-		best_texel = vec2u(x1, y0);
+	when error_1 < best_error {
+		true => {
+			best_error = error_1;
+			best_texel = vec2u(x1, y0);
+		}
+		false => {}
 	}
 	let error_2: f32 = reflection_history_depth_error(material_evaluation, depth_quad.x, clip.w);
-	if (error_2 < best_error) {
-		best_error = error_2;
-		best_texel = vec2u(x0, y1);
+	when error_2 < best_error {
+		true => {
+			best_error = error_2;
+			best_texel = vec2u(x0, y1);
+		}
+		false => {}
 	}
 	let error_3: f32 = reflection_history_depth_error(material_evaluation, depth_quad.y, clip.w);
-	if (error_3 < best_error) {
-		best_error = error_3;
-		best_texel = vec2u(x1, y1);
+	when error_3 < best_error {
+		true => {
+			best_error = error_3;
+			best_texel = vec2u(x1, y1);
+		}
+		false => {}
 	}
-	if (best_error >= tolerance) {
-		return miss;
+	when best_error >= tolerance {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	// A cone a pixel wide or narrower reads the pixel whose depth matched; a wider one the blurred light around the
 	// hit, trilinearly; between them the two blend, so the blur grows without a step.
 	let color: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (light_level >= 1.0) {
-		color = texture_lod(material_evaluation.previous_lit_pyramid, uv, light_level - 1.0);
-	} else {
-		color = fetch(material_evaluation.previous_lit, best_texel);
-		if (light_level > 0.0) {
-			color = mix(color, texture_lod(material_evaluation.previous_lit_pyramid, uv, 0.0), light_level);
+	when light_level >= 1.0 {
+		true => {
+			color = texture_lod(material_evaluation.previous_lit_pyramid, uv, light_level - 1.0);
+		}
+		false => {
+			color = fetch(material_evaluation.previous_lit, best_texel);
+			when light_level > 0.0 {
+				true => {
+					color = mix(color, texture_lod(material_evaluation.previous_lit_pyramid, uv, 0.0), light_level);
+				}
+				false => {}
+			}
 		}
 	}
 	// The lit image holds light already multiplied by last frame's exposure, which keeps highlights in range.
 	let radiance: vec3f = vec3f(color.x, color.y, color.z) / material_evaluation.reflection_parameters.previous_exposure;
 	// One non-finite texel would otherwise spread through every later frame's reflections.
-	if (is_finite(radiance.x + radiance.y + radiance.z) == false) {
-		return miss;
+	when is_finite(radiance.x + radiance.y + radiance.z) == false {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	return vec4f(max(radiance.x, 0.0), max(radiance.y, 0.0), max(radiance.z, 0.0), 1.0);
 }
@@ -158,15 +191,21 @@ trace_screen_space_reflection: fn (
 	view_projection: mat4f
 ) -> vec4f {
 	let miss: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (material_evaluation.reflection_parameters.history_valid == 0) {
-		return miss;
+	when material_evaluation.reflection_parameters.history_valid == 0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	// View depth changes along the ray at this rate per world unit. A ray heading toward the camera can only reach
 	// the sides of objects that face away from the camera, which the depth buffer does not hold, so it fades out.
 	let direction_clip: vec4f = view_projection * vec4f(direction.x, direction.y, direction.z, 0.0);
 	let facing_fade: f32 = clamp(1.0 + 2.0 * direction_clip.w, 0.0, 1.0);
-	if (facing_fade == 0.0) {
-		return miss;
+	when facing_fade == 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 
 	// Move the origin off the surface, relative to its distance, so the first steps do not hit the start pixel.
@@ -179,10 +218,13 @@ trace_screen_space_reflection: fn (
 	let end_clip: vec4f = start_clip + direction_clip * ray_length;
 	// Stop rays in front of the camera plane so every step keeps a positive depth.
 	let minimum_z: f32 = start_clip.w * 0.05;
-	if (end_clip.w < minimum_z) {
-		let kept_fraction: f32 = (start_clip.w - minimum_z) / (start_clip.w - end_clip.w);
-		end_clip = mix(start_clip, end_clip, kept_fraction);
-		ray_length = ray_length * kept_fraction;
+	when end_clip.w < minimum_z {
+		true => {
+			let kept_fraction: f32 = (start_clip.w - minimum_z) / (start_clip.w - end_clip.w);
+			end_clip = mix(start_clip, end_clip, kept_fraction);
+			ray_length = ray_length * kept_fraction;
+		}
+		false => {}
 	}
 	// The path's two ends' inverse depths, which project them and interpolate depth along it, each taken once.
 	let inverse_start_z: f32 = 1.0 / start_clip.w;
@@ -198,18 +240,33 @@ trace_screen_space_reflection: fn (
 	let mirror_reach: f32 = 0.5;
 	let path: vec2f = far_uv - origin_uv;
 	let exit_fraction: f32 = 1.0;
-	if (path.x > 0.0) {
-		exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.x) / path.x);
-	} else if (path.x < 0.0) {
-		exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.x) / path.x);
+	when path.x > 0.0 {
+		true => {
+			exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.x) / path.x);
+		}
+		false => when path.x < 0.0 {
+			true => {
+				exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.x) / path.x);
+			}
+			false => {}
+		}
 	}
-	if (path.y > 0.0) {
-		exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.y) / path.y);
-	} else if (path.y < 0.0) {
-		exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.y) / path.y);
+	when path.y > 0.0 {
+		true => {
+			exit_fraction = min(exit_fraction, (1.0 + mirror_reach - origin_uv.y) / path.y);
+		}
+		false => when path.y < 0.0 {
+			true => {
+				exit_fraction = min(exit_fraction, (-mirror_reach - origin_uv.y) / path.y);
+			}
+			false => {}
+		}
 	}
-	if (exit_fraction <= 0.0) {
-		return miss;
+	when exit_fraction <= 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	// Screen position and 1/z are both linear along the projected ray, so cutting both at the same fraction keeps the
 	// ray on its line.
@@ -237,16 +294,16 @@ trace_screen_space_reflection: fn (
 	// A path that does not move along an axis never reaches that axis's cell planes, and one whose depth stays put
 	// never meets a cell's nearest depth.
 	let inverse_delta: vec2f = vec2f(
-		if (delta.x != 0.0) { 1.0 / delta.x } else { 1000000000.0 },
-		if (delta.y != 0.0) { 1.0 / delta.y } else { 1000000000.0 }
+		when delta.x != 0.0 { true => { 1.0 / delta.x } false => { 1000000000.0 } },
+		when delta.y != 0.0 { true => { 1.0 / delta.y } false => { 1000000000.0 } }
 	);
-	let inverse_delta_z_reciprocal: f32 = if (inverse_delta_z != 0.0) { 1.0 / inverse_delta_z } else { 0.0 };
+	let inverse_delta_z_reciprocal: f32 = when inverse_delta_z != 0.0 { true => { 1.0 / inverse_delta_z } false => { 0.0 } };
 	// Which side of a cell the ray leaves through, and the hair past it the exit lies at, less the start, are the same
 	// for every cell of the ray.
-	let boundary: vec2f = vec2f(if (delta.x >= 0.0) { 1.0 } else { 0.0 }, if (delta.y >= 0.0) { 1.0 } else { 0.0 });
+	let boundary: vec2f = vec2f(when delta.x >= 0.0 { true => { 1.0 } false => { 0.0 } }, when delta.y >= 0.0 { true => { 1.0 } false => { 0.0 } });
 	let exit_offset: vec2f = vec2f(
-		if (delta.x >= 0.0) { 0.005 } else { -0.005 },
-		if (delta.y >= 0.0) { 0.005 } else { -0.005 }
+		when delta.x >= 0.0 { true => { 0.005 } false => { -0.005 } },
+		when delta.y >= 0.0 { true => { 0.005 } false => { -0.005 } }
 	) - start;
 	// The reflection cone, after Uludag: the aperture of a Phong lobe, `acos(0.244^(1 / (n + 1)))`, whose exponent is the
 	// Blinn-Phong equivalent of the GGX `alpha`, Karis's `n = 2 / alpha^2 - 2`, so `1 / (n + 1)` is
@@ -283,8 +340,11 @@ trace_screen_space_reflection: fn (
 	// solving for where it meets the cell's depth, the thickness test multiplies inverse depths, and each mip's texel
 	// scale comes from `reflection_parameters`. Only a ray that meets a cell's depth divides, to move onto it.
 	for (let iteration: u32 = 0; iteration < max_steps; iteration = iteration + 1) {
-		if (t >= 1.0) {
-			break;
+		when t >= 1.0 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 		let position: vec2f = start + delta * t;
 		let inverse_z: f32 = inverse_start_z + inverse_delta_z * t;
@@ -306,50 +366,71 @@ trace_screen_space_reflection: fn (
 		let exit_t: f32 = reflection_cell_exit(cell, cell_size, boundary, exit_offset, inverse_delta);
 		// Background holds zero depth and nothing to hit. Comparing inverse depths, `scene_z * inverse_z > 1`, needs
 		// no division.
-		if (scene_z == 0.0 || scene_z * inverse_z > 1.0) {
-			was_in_front = true;
-			behind_steps = 0;
-			// Still in front where it leaves the cell, the ray passes over it, and the next mip may hold open space.
-			// Depth is linear along the path, so between the two tests the ray stays in front too.
-			if (scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0) {
-				t = exit_t;
-				level = min(level + 1, last_level);
+		when scene_z == 0.0 || scene_z * inverse_z > 1.0 {
+			true => {
+				was_in_front = true;
+				behind_steps = 0;
+				// Still in front where it leaves the cell, the ray passes over it, and the next mip may hold open space.
+				// Depth is linear along the path, so between the two tests the ray stays in front too.
+				when scene_z == 0.0 || scene_z * (inverse_start_z + inverse_delta_z * exit_t) > 1.0 {
+					true => {
+						t = exit_t;
+						level = min(level + 1, last_level);
+						continue;
+					}
+					false => {}
+				}
+				// The ray, heading away from the camera, meets the cell's nearest depth inside it: move onto it.
+				t = (1.0 / scene_z - inverse_start_z) * inverse_delta_z_reciprocal;
+				when level == 0 || cell_size <= cone_cells_rate * t {
+					true => {
+						hit = true;
+						break;
+					}
+					false => {}
+				}
+				level = level - 1;
 				continue;
 			}
-			// The ray, heading away from the camera, meets the cell's nearest depth inside it: move onto it.
-			t = (1.0 / scene_z - inverse_start_z) * inverse_delta_z_reciprocal;
-			if (level == 0 || cell_size <= cone_cells_rate * t) {
-				hit = true;
-				break;
-			}
-			level = level - 1;
-			continue;
+			false => {}
 		}
-		if (level > 0) {
-			level = level - 1;
-			continue;
+		when level > 0 {
+			true => {
+				level = level - 1;
+				continue;
+			}
+			false => {}
 		}
 		// The depth buffer stores only front faces. A ray further behind a surface than this passed behind the object.
 		// The ray's depth is under `0.05 + 1.02 * scene_z` exactly where that times its inverse depth exceeds one, which
 		// needs no division.
-		if (was_in_front && fma(scene_z, 1.02, 0.05) * inverse_z > 1.0) {
-			hit = true;
-			break;
+		when was_in_front && fma(scene_z, 1.02, 0.05) * inverse_z > 1.0 {
+			true => {
+				hit = true;
+				break;
+			}
+			false => {}
 		}
 		was_in_front = false;
 		behind_steps = behind_steps + 1;
-		if (behind_steps > 2) {
-			let stride_level: u32 = min(behind_steps - 2, last_level);
-			let stride: f32 = uint_bits_to_float((127 + stride_level) << 23);
-			let inverse_stride: f32 = uint_bits_to_float((127 - stride_level) << 23);
-			let stride_cell: vec2f = vec2f(floor(position.x * inverse_stride), floor(position.y * inverse_stride));
-			t = reflection_cell_exit(stride_cell, stride, boundary, exit_offset, inverse_delta);
-		} else {
-			t = exit_t;
+		when behind_steps > 2 {
+			true => {
+				let stride_level: u32 = min(behind_steps - 2, last_level);
+				let stride: f32 = uint_bits_to_float((127 + stride_level) << 23);
+				let inverse_stride: f32 = uint_bits_to_float((127 - stride_level) << 23);
+				let stride_cell: vec2f = vec2f(floor(position.x * inverse_stride), floor(position.y * inverse_stride));
+				t = reflection_cell_exit(stride_cell, stride, boundary, exit_offset, inverse_delta);
+			}
+			false => {
+				t = exit_t;
+			}
 		}
 	}
-	if (hit == false) {
-		return miss;
+	when hit == false {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 
 	let mip_zero_scale: vec4f = material_evaluation.reflection_parameters.pyramid_inverse_extents[0];
@@ -360,8 +441,11 @@ trace_screen_space_reflection: fn (
 	let cone_radius: f32 = cone_radius_rate * delta_length * t * 2.0;
 	let light_level: f32 = min(log2(max(cone_radius, 1.0)), 6.0);
 	let radiance: vec4f = reflection_history_radiance(material_evaluation, origin + direction * hit_distance, level, light_level);
-	if (radiance.w == 0.0) {
-		return miss;
+	when radiance.w == 0.0 {
+		true => {
+			return miss;
+		}
+		false => {}
 	}
 	// Fade hits in the outer half of the mirrored band and near the end of the ray's reach, so reflections do not
 	// end in a hard line where the mirrored copy or the ray runs out. Hits on screen and just past its edge keep

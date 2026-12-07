@@ -10,12 +10,18 @@ SKY_MIN_SUN_TRANSMITTANCE: const f32 = 0.0625;
 // horizon. Straight down has no heading, so it takes the horizon toward +X.
 full_sky_direction: fn (direction: vec3f, up: vec3f) -> vec3f {
 	let elevation: f32 = dot(direction, up);
-	if (elevation >= 0.0) {
-		return direction;
+	when elevation >= 0.0 {
+		true => {
+			return direction;
+		}
+		false => {}
 	}
 	let heading: vec3f = direction - up * elevation;
-	if (length(heading) < 0.0001) {
-		heading = vec3f(1.0, 0.0, 0.0) - up * up.x;
+	when length(heading) < 0.0001 {
+		true => {
+			heading = vec3f(1.0, 0.0, 0.0) - up * up.x;
+		}
+		false => {}
 	}
 	return normalize(heading);
 }

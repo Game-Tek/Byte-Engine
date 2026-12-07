@@ -25,8 +25,11 @@ main: fn (input: StageInput, ray_hits: RayHits) -> void {
 	// An inclusive scan of the thread totals.
 	for (let distance: u32 = 1; distance < HIT_SORT_WORKGROUP_SIZE; distance = distance * 2) {
 		let earlier: u32 = 0;
-		if (thread >= distance) {
-			earlier = thread_totals[thread - distance];
+		when thread >= distance {
+			true => {
+				earlier = thread_totals[thread - distance];
+			}
+			false => {}
 		}
 		workgroup_barrier();
 		thread_totals[thread] = thread_totals[thread] + earlier;
@@ -38,7 +41,10 @@ main: fn (input: StageInput, ray_hits: RayHits) -> void {
 	ray_hits.ray_hit_sort.offsets[first + 1] = offset + values.x;
 	ray_hits.ray_hit_sort.offsets[first + 2] = offset + values.x + values.y;
 	ray_hits.ray_hit_sort.offsets[first + 3] = offset + values.x + values.y + values.z;
-	if (thread == HIT_SORT_WORKGROUP_SIZE - 1) {
-		ray_hits.ray_hit_sort.hit_count = thread_totals[thread];
+	when thread == HIT_SORT_WORKGROUP_SIZE - 1 {
+		true => {
+			ray_hits.ray_hit_sort.hit_count = thread_totals[thread];
+		}
+		false => {}
 	}
 }

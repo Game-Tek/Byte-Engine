@@ -77,14 +77,20 @@ main: fn (input: StageInput) -> void {
 	let origin: vec3f = get_camera_position();
 	let planet_center: vec3f = get_planet_center();
 	let local_up: vec3f = normalize(origin - planet_center);
-	if (should_skip_below_horizon() && dot(direction, local_up) < 0.0) {
-		write(sky_view_lut, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
-		return;
+	when should_skip_below_horizon() && dot(direction, local_up) < 0.0 {
+		true => {
+			write(sky_view_lut, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 	let atmosphere_roots: vec2f = atmosphere_ray_sphere_roots(origin, direction, planet_center, get_atmosphere_radius());
-	if (atmosphere_roots.x > atmosphere_roots.y || atmosphere_roots.y <= 0.0) {
-		write(sky_view_lut, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
-		return;
+	when atmosphere_roots.x > atmosphere_roots.y || atmosphere_roots.y <= 0.0 {
+		true => {
+			write(sky_view_lut, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 
 	let atmosphere_start: f32 = max(0.0, atmosphere_roots.x);

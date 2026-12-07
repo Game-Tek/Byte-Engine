@@ -14,8 +14,11 @@ main: fn (input: StageInput, pyramid: ReflectionLightPyramid) -> void {
 	let coordinate: vec2u = input.thread_id;
 	let extent: vec2u = image_size(pyramid.level);
 	// The dispatch rounds up to whole workgroups, so threads past the level write nothing.
-	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
-		return;
+	when coordinate.x >= extent.x || coordinate.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let source_extent: vec2u = texture_size(pyramid.source_light);
 	let uv: vec2f = (vec2f(f32(coordinate.x), f32(coordinate.y)) + vec2f(0.5, 0.5)) / vec2f(f32(extent.x), f32(extent.y));

@@ -27,7 +27,7 @@ palette_index: fn (value: f32, low: f32, scale: f32) -> u32 {
 	// The eight-entry palette lists the high endpoint, then the low one, then the six values between them from high to
 	// low. stb_dxt's mapping turns step 7 into index 0, step 0 into index 1, and step `s` between them into `8 - s`.
 	let index: u32 = (8 - step) & 7;
-	return if (index < 2) { index ^ 1 } else { index };
+	return when index < 2 { true => { index ^ 1 } false => { index } };
 }
 
 // Encodes one channel of the block's 16 texels as a BC4 block and returns its two little-endian words. `low` and
@@ -54,8 +54,11 @@ encode_channel: fn (values: f32[16], low: f32, high: f32) -> vec2u {
 
 main: fn (input: StageInput) -> void {
 	let block: vec2u = input.thread_id;
-	if (block.x >= push_constant.blocks_x || block.y >= push_constant.blocks_y) {
-		return;
+	when block.x >= push_constant.blocks_x || block.y >= push_constant.blocks_y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	// The block's four columns and rows, clamped once to repeat the level's last column and row past its edges.

@@ -491,7 +491,7 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 		Nodes::Member { r#type, .. } | Nodes::Parameter { r#type, .. } => find_descendant(program, r#type, child_name, mode),
 		Nodes::Function { params, statements, .. } => find_in_function(program, params, statements, child_name, mode),
 		// Control-flow statements own their block scopes, so later statements never see declarations inside them.
-		Nodes::Conditional { .. } | Nodes::Match { .. } | Nodes::ForLoop { .. } => None,
+		Nodes::Conditional { .. } | Nodes::When { .. } | Nodes::ForLoop { .. } => None,
 		Nodes::Expression(expression) => find_in_expression(program, expression, child_name, mode),
 		Nodes::Binding {
 			r#type: BindingTypes::Buffer { members },
@@ -1310,7 +1310,7 @@ fn instantiate_intrinsic_node(program: &mut Program, node: &NodeId, instantiatio
 			});
 			Node::conditional(condition, statements, else_branch)
 		}
-		Nodes::Match {
+		Nodes::When {
 			scrutinee,
 			r#type,
 			arms,
@@ -1319,13 +1319,13 @@ fn instantiate_intrinsic_node(program: &mut Program, node: &NodeId, instantiatio
 			let scrutinee = instantiate_intrinsic_node(program, scrutinee, instantiation);
 			let arms = arms
 				.iter()
-				.map(|arm| MatchArm {
+				.map(|arm| WhenArm {
 					values: arm.values.clone(),
 					statements: instantiate_intrinsic_block(program, &arm.statements, instantiation),
 				})
 				.collect();
 			let default = instantiate_intrinsic_block(program, default, instantiation);
-			Node::r#match(scrutinee, *r#type, arms, default)
+			Node::when(scrutinee, *r#type, arms, default)
 		}
 		Nodes::ForLoop {
 			initializer,

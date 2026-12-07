@@ -177,9 +177,12 @@ probe_octahedral_encode: fn (direction: vec3f) -> vec2f {
 	let length_l1: f32 = abs(direction.x) + abs(direction.y) + abs(direction.z);
 	let x: f32 = direction.x / length_l1;
 	let y: f32 = direction.y / length_l1;
-	if (direction.z < 0.0) {
-		// `step` picks the positive side at zero.
-		return vec2f((1.0 - abs(y)) * (step(0.0, x) * 2.0 - 1.0), (1.0 - abs(x)) * (step(0.0, y) * 2.0 - 1.0));
+	when direction.z < 0.0 {
+		true => {
+			// `step` picks the positive side at zero.
+			return vec2f((1.0 - abs(y)) * (step(0.0, x) * 2.0 - 1.0), (1.0 - abs(x)) * (step(0.0, y) * 2.0 - 1.0));
+		}
+		false => {}
 	}
 	return vec2f(x, y);
 }
@@ -187,12 +190,15 @@ probe_octahedral_encode: fn (direction: vec3f) -> vec2f {
 // Returns the unit direction at the point `square` of the octahedron's square.
 probe_octahedral_decode: fn (square: vec2f) -> vec3f {
 	let z: f32 = 1.0 - abs(square.x) - abs(square.y);
-	if (z < 0.0) {
-		return normalize(vec3f(
-			(1.0 - abs(square.y)) * (step(0.0, square.x) * 2.0 - 1.0),
-			(1.0 - abs(square.x)) * (step(0.0, square.y) * 2.0 - 1.0),
-			z
-		));
+	when z < 0.0 {
+		true => {
+			return normalize(vec3f(
+				(1.0 - abs(square.y)) * (step(0.0, square.x) * 2.0 - 1.0),
+				(1.0 - abs(square.x)) * (step(0.0, square.y) * 2.0 - 1.0),
+				z
+			));
+		}
+		false => {}
 	}
 	return normalize(vec3f(square.x, square.y, z));
 }
@@ -271,49 +277,64 @@ probe_cascade_lookup: fn (probe_volume: ProbeVolume, cascade: u32, position: vec
 		let trilinear: f32 = (steps.x * alpha.x + (1.0 - steps.x) * (1.0 - alpha.x))
 			* (steps.y * alpha.y + (1.0 - steps.y) * (1.0 - alpha.y))
 			* (steps.z * alpha.z + (1.0 - steps.z) * (1.0 - alpha.z));
-		if (record.state == PROBE_STATE_UNSET) {
-			missing = missing + trilinear;
+		when record.state == PROBE_STATE_UNSET {
+			true => {
+				missing = missing + trilinear;
+			}
+			false => {}
 		}
-		if (record.state == PROBE_STATE_ACTIVE) {
-			let probe_position: vec3f = (window.start + local) * window.spacing + record.offset;
-			// A smooth backface term: a probe behind the surface counts less, but not zero, so a point between probes
-			// that all lie behind it still gets light.
-			let toward_probe: vec3f = normalize(probe_position - position);
-			let facing: f32 = (dot(toward_probe, normal) + 1.0) * 0.5;
-			let weight: f32 = facing * facing + 0.2;
-			// Chebyshev's bound on how much of the probe's view toward the point ends before it.
-			let from_probe: vec3f = biased - probe_position;
-			let distance: f32 = min(length(from_probe), distance_limit);
-			let moments: vec4f = texture_lod(
-				probe_volume.probe_distance,
-				probe_atlas_uv(slot, from_probe * (1.0 / max(length(from_probe), 0.0001)), PROBE_DISTANCE_SIDE, PROBE_DISTANCE_TILE, distance_extent),
-				0.0
-			);
-			let visibility: f32 = 1.0;
-			if (distance > moments.x) {
-				let variance: f32 = abs(moments.x * moments.x - moments.y);
-				let excess: f32 = distance - moments.x;
-				visibility = variance / max(variance + excess * excess, 0.000001);
-				visibility = visibility * visibility * visibility;
+		when record.state == PROBE_STATE_ACTIVE {
+			true => {
+				let probe_position: vec3f = (window.start + local) * window.spacing + record.offset;
+				// A smooth backface term: a probe behind the surface counts less, but not zero, so a point between probes
+				// that all lie behind it still gets light.
+				let toward_probe: vec3f = normalize(probe_position - position);
+				let facing: f32 = (dot(toward_probe, normal) + 1.0) * 0.5;
+				let weight: f32 = facing * facing + 0.2;
+				// Chebyshev's bound on how much of the probe's view toward the point ends before it.
+				let from_probe: vec3f = biased - probe_position;
+				let distance: f32 = min(length(from_probe), distance_limit);
+				let moments: vec4f = texture_lod(
+					probe_volume.probe_distance,
+					probe_atlas_uv(slot, from_probe * (1.0 / max(length(from_probe), 0.0001)), PROBE_DISTANCE_SIDE, PROBE_DISTANCE_TILE, distance_extent),
+					0.0
+				);
+				let visibility: f32 = 1.0;
+				when distance > moments.x {
+					true => {
+						let variance: f32 = abs(moments.x * moments.x - moments.y);
+						let excess: f32 = distance - moments.x;
+						visibility = variance / max(variance + excess * excess, 0.000001);
+						visibility = visibility * visibility * visibility;
+					}
+					false => {}
+				}
+				weight = weight * max(visibility, 0.05);
+				weight = max(weight, 0.000001);
+				// Crushing small weights hides the light that leaks through walls the visibility test misses.
+				when weight < PROBE_CRUSH_THRESHOLD {
+					true => {
+						weight = weight * weight * weight / (PROBE_CRUSH_THRESHOLD * PROBE_CRUSH_THRESHOLD);
+					}
+					false => {}
+				}
+				weight = weight * trilinear;
+				let irradiance: vec4f = texture_lod(
+					probe_volume.probe_irradiance,
+					probe_atlas_uv(slot, normal, PROBE_IRRADIANCE_SIDE, PROBE_IRRADIANCE_TILE, irradiance_extent),
+					0.0
+				);
+				light = light + irradiance * weight;
+				total = total + weight;
 			}
-			weight = weight * max(visibility, 0.05);
-			weight = max(weight, 0.000001);
-			// Crushing small weights hides the light that leaks through walls the visibility test misses.
-			if (weight < PROBE_CRUSH_THRESHOLD) {
-				weight = weight * weight * weight / (PROBE_CRUSH_THRESHOLD * PROBE_CRUSH_THRESHOLD);
-			}
-			weight = weight * trilinear;
-			let irradiance: vec4f = texture_lod(
-				probe_volume.probe_irradiance,
-				probe_atlas_uv(slot, normal, PROBE_IRRADIANCE_SIDE, PROBE_IRRADIANCE_TILE, irradiance_extent),
-				0.0
-			);
-			light = light + irradiance * weight;
-			total = total + weight;
+			false => {}
 		}
 	}
-	if (total > 0.000001) {
-		return ProbeLookup(light * (1.0 / total), total, 1.0 - missing);
+	when total > 0.000001 {
+		true => {
+			return ProbeLookup(light * (1.0 / total), total, 1.0 - missing);
+		}
+		false => {}
 	}
 	return ProbeLookup(vec4f(0.0, 0.0, 0.0, 0.0), 0.0, 0.0);
 }
@@ -332,26 +353,44 @@ probe_volume_lookup: fn (probe_volume: ProbeVolume, position: vec3f, normal: vec
 	let light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let remaining: f32 = 1.0;
 	for (let cascade: u32 = 0; cascade < PROBE_CASCADES; cascade = cascade + 1) {
-		if (remaining <= 0.001) {
-			break;
-		}
-		let share: f32 = probe_cascade_share(probe_volume, cascade, position);
-		if (share > 0.0) {
-			let lookup: ProbeLookup = probe_cascade_lookup(probe_volume, cascade, position, normal, view);
-			if (lookup.weight > 0.0) {
-				let taken: f32 = share;
-				if (hand_off) {
-					taken = share * lookup.coverage;
-				}
-				light = light + lookup.light * (remaining * taken);
-				remaining = remaining * (1.0 - taken);
-			} else if (!hand_off) {
+		when remaining <= 0.001 {
+			true => {
 				break;
 			}
+			false => {}
+		}
+		let share: f32 = probe_cascade_share(probe_volume, cascade, position);
+		when share > 0.0 {
+			true => {
+				let lookup: ProbeLookup = probe_cascade_lookup(probe_volume, cascade, position, normal, view);
+				when lookup.weight > 0.0 {
+					true => {
+						let taken: f32 = share;
+						when hand_off {
+							true => {
+								taken = share * lookup.coverage;
+							}
+							false => {}
+						}
+						light = light + lookup.light * (remaining * taken);
+						remaining = remaining * (1.0 - taken);
+					}
+					false => when !hand_off {
+						true => {
+							break;
+						}
+						false => {}
+					}
+				}
+			}
+			false => {}
 		}
 	}
-	if (remaining > 0.999) {
-		return vec4f(0.0, 0.0, 0.0, -1.0);
+	when remaining > 0.999 {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, -1.0);
+		}
+		false => {}
 	}
 	return light * (1.0 / (1.0 - remaining));
 }

@@ -26,7 +26,7 @@ splits material evaluation into pieces, and each mode takes the pieces it needs:
   same sources; see [The material lists](#the-material-lists).
 - **Uber.** The tile source reads the pixel from the thread's position in an
   8 × 8 workgroup and the material from the pixel's instance. Each shader
-  holds a `match` with one arm per material, and one dispatch of it covers the
+  holds a `when` with one arm per material, and one dispatch of it covers the
   sink. The opaque phase has two shaders: one for its translucent materials and
   one for the rest.
 
@@ -252,7 +252,7 @@ one fragment for the masked visibility pass and one for the masked shadow
 passes. Both query only masked variants, by their indexed `alpha_mode`, so an
 opaque material never reaches either shader's inputs.
 
-`coverage_program` in `visibility/shader_generator.rs` splices a `match` on the
+`coverage_program` in `visibility/shader_generator.rs` splices a `when` on the
 material table entry's `coverage_arm` into the fragment sources in
 `shader_generator/sources/coverage.rs`. Each arm lowers only what `opacity`
 reaches, through `CoverageStage` in `shader_generator/material.rs`, which

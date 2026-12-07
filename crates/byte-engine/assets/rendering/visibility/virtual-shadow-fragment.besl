@@ -22,8 +22,11 @@ main: fn (
 	let page: vec2u = vec2u(texel.x / VIRTUAL_SHADOW_PAGE_TEXELS, texel.y / VIRTUAL_SHADOW_PAGE_TEXELS);
 	let slot: u32 = virtual_shadow_slot(pages.page_frame.origin_pages[pipeline_input.level], pipeline_input.level, page);
 	let entry: u32 = atomic_load(pages.page_table.entries[slot]);
-	if ((entry & (PAGE_ALLOCATED | PAGE_DIRTY)) != (PAGE_ALLOCATED | PAGE_DIRTY)) {
-		return;
+	when (entry & (PAGE_ALLOCATED | PAGE_DIRTY)) != (PAGE_ALLOCATED | PAGE_DIRTY) {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let physical: vec2u = virtual_shadow_physical_origin(pages.page_frame.pool_pages_per_row, entry & PAGE_PHYSICAL_MASK)
 		+ vec2u(texel.x % VIRTUAL_SHADOW_PAGE_TEXELS, texel.y % VIRTUAL_SHADOW_PAGE_TEXELS);

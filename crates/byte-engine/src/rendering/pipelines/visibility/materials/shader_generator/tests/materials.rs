@@ -516,8 +516,11 @@ pub(super) fn masked_coverage_ramps_over_one_pixel_around_the_cutoff_in_the_besl
 	let results = run_helper_test(
 		r#"
 		covered: fn (opacity: f32, cutoff: f32, opacity_width: f32, threshold: f32) -> f32 {
-			if (masked_coverage(opacity, cutoff, opacity_width, threshold)) {
-				return 1.0;
+			when masked_coverage(opacity, cutoff, opacity_width, threshold) {
+				true => {
+					return 1.0;
+				}
+				false => {}
 			}
 			return 0.0;
 		}

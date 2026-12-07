@@ -19,9 +19,12 @@ main: fn (input: StageInput) -> void {
 			- vec3f(parameters.planet_center.x, parameters.planet_center.y, parameters.planet_center.z)
 	);
 	let skips_below_horizon: bool = parameters.misc.y > 0.5;
-	if (skips_below_horizon && dot(direction, up) < 0.0) {
-		write(result[face], texel, vec4f(0.0, 0.0, 0.0, 1.0));
-		return;
+	when skips_below_horizon && dot(direction, up) < 0.0 {
+		true => {
+			write(result[face], texel, vec4f(0.0, 0.0, 0.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 	let sky: vec4f = texture_lod(sky_view_lut, octahedral_encode(full_sky_direction(direction, up)));
 	write(result[face], texel, vec4f(

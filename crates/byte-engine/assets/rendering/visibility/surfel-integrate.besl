@@ -60,15 +60,18 @@ surfel_guide_learn: fn (surfel_gi_set: SurfelGi, guide: u32, point: vec2f, light
 	for (let corner: u32 = 0; corner < 4; corner = corner + 1) {
 		let x: f32 = first_x + f32(corner & 1);
 		let y: f32 = first_y + f32(corner >> 1);
-		if (x >= 0.0 && y >= 0.0 && x < f32(SURFEL_GUIDE_SIDE) && y < f32(SURFEL_GUIDE_SIDE)) {
-			let share_x: f32 = 1.0 - fraction_x + (2.0 * fraction_x - 1.0) * f32(corner & 1);
-			let share_y: f32 = 1.0 - fraction_y + (2.0 * fraction_y - 1.0) * f32(corner >> 1);
-			let index: u32 = guide + u32(y) * SURFEL_GUIDE_SIDE + u32(x);
-			let previous: f32 = f32(surfel_gi_set.surfel_guides[index]);
-			let next: f16 = f16(mix(previous, light * share_x * share_y, SURFEL_GUIDE_RATE));
-			surfel_gi_set.surfel_guides[index] = next;
-			// The sum follows the stored cells, so rounding never makes it drift from them.
-			change = change + f32(next) - previous;
+		when x >= 0.0 && y >= 0.0 && x < f32(SURFEL_GUIDE_SIDE) && y < f32(SURFEL_GUIDE_SIDE) {
+			true => {
+				let share_x: f32 = 1.0 - fraction_x + (2.0 * fraction_x - 1.0) * f32(corner & 1);
+				let share_y: f32 = 1.0 - fraction_y + (2.0 * fraction_y - 1.0) * f32(corner >> 1);
+				let index: u32 = guide + u32(y) * SURFEL_GUIDE_SIDE + u32(x);
+				let previous: f32 = f32(surfel_gi_set.surfel_guides[index]);
+				let next: f16 = f16(mix(previous, light * share_x * share_y, SURFEL_GUIDE_RATE));
+				surfel_gi_set.surfel_guides[index] = next;
+				// The sum follows the stored cells, so rounding never makes it drift from them.
+				change = change + f32(next) - previous;
+			}
+			false => {}
 		}
 	}
 	return change;
@@ -82,13 +85,19 @@ surfel_depth_learn: fn (surfel_gi_set: SurfelGi, depth: u32, direction: vec3f, d
 	let second: f32 = first * first;
 	let moments: vec4f = vec4f(first, second, second * first, second * second);
 	let previous: vec4f = surfel_gi_set.surfel_depths[index];
-	if (previous.w == 0.0) {
-		surfel_gi_set.surfel_depths[index] = moments;
-		return;
+	when previous.w == 0.0 {
+		true => {
+			surfel_gi_set.surfel_depths[index] = moments;
+			return;
+		}
+		false => {}
 	}
 	let rate: f32 = SURFEL_DEPTH_NEARER_RATE;
-	if (first > previous.x) {
-		rate = SURFEL_DEPTH_FARTHER_RATE;
+	when first > previous.x {
+		true => {
+			rate = SURFEL_DEPTH_FARTHER_RATE;
+		}
+		false => {}
 	}
 	let next: vec4f = previous + (moments - previous) * rate;
 	// Blending can leave moments no distribution has, which the occlusion test can't read.
@@ -154,8 +163,11 @@ surfel_msme: fn (estimate: SurfelIrradiance, sample: vec4f, short_blend: f32, ev
 
 main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let slot: u32 = input.thread_id.x;
-	if (slot >= surfel_gi_set.surfel_parameters.surfel_capacity || surfel_gi_set.surfel_states[slot].life == 0) {
-		return;
+	when slot >= surfel_gi_set.surfel_parameters.surfel_capacity || surfel_gi_set.surfel_states[slot].life == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let estimate: SurfelIrradiance = surfel_gi_set.surfel_irradiance[slot];
 	// Keep the estimator's state usable whatever a slot held before.
@@ -184,35 +196,47 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let mass: f32 = estimate.guide_mass;
 	for (let sample: u32 = 0; sample < wanted; sample = sample + 1) {
 		let ray: u32 = surfel_granted_ray(surfel_gi_set, slot, sample);
-		if (ray != NO_SURFEL) {
-			let result: SurfelRayResult = surfel_gi_set.surfel_ray_results[ray];
-			let hit: f32 = step(0.0, result.distance);
-			let point: vec2f = surfel_unpack_square(result.direction);
-			let local: vec3f = surfel_square_to_hemisphere(point);
-			// A hit brings back what the shade pass found there, and a miss the environment's light from its direction.
-			let found: vec3f = result.radiance;
-			if (hit == 0.0) {
-				let sky: vec4f = texture_lod(
-					surfel_gi_set.surfel_environment_specular,
-					basis_to_world(basis, normal, local),
-					SURFEL_SKY_LEVEL
-				);
-				found = vec3f(sky.x, sky.y, sky.z) * surfel_gi_set.surfel_parameters.environment_intensity;
+		when ray != NO_SURFEL {
+			true => {
+				let result: SurfelRayResult = surfel_gi_set.surfel_ray_results[ray];
+				let hit: f32 = step(0.0, result.distance);
+				let point: vec2f = surfel_unpack_square(result.direction);
+				let local: vec3f = surfel_square_to_hemisphere(point);
+				// A hit brings back what the shade pass found there, and a miss the environment's light from its direction.
+				let found: vec3f = result.radiance;
+				when hit == 0.0 {
+					true => {
+						let sky: vec4f = texture_lod(
+							surfel_gi_set.surfel_environment_specular,
+							basis_to_world(basis, normal, local),
+							SURFEL_SKY_LEVEL
+						);
+						found = vec3f(sky.x, sky.y, sky.z) * surfel_gi_set.surfel_parameters.environment_intensity;
+					}
+					false => {}
+				}
+				// Each ray's weight turns the mixture it was drawn from back into the cosine-weighted distribution, whose
+				// plain average estimates irradiance over π.
+				sum = sum + found * result.weight;
+				samples = samples + 1.0;
+				when (result.flags & SURFEL_RAY_GUIDED) == 0 {
+					true => {
+						cosine_rays = cosine_rays + 1.0;
+						cosine_hits = cosine_hits + hit;
+					}
+					false => {}
+				}
+				when (result.flags & SURFEL_RAY_BACK_FACE) != 0 {
+					true => {
+						back_faces = back_faces + 1.0;
+					}
+					false => {}
+				}
+				let luminance: f32 = found.x * 0.2126 + found.y * 0.7152 + found.z * 0.0722;
+				mass = mass + surfel_guide_learn(surfel_gi_set, guide, point, luminance * surfel_gi_set.surfel_parameters.exposure * local.z);
+				surfel_depth_learn(surfel_gi_set, depth, local, mix(reach, min(result.distance, reach), hit));
 			}
-			// Each ray's weight turns the mixture it was drawn from back into the cosine-weighted distribution, whose
-			// plain average estimates irradiance over π.
-			sum = sum + found * result.weight;
-			samples = samples + 1.0;
-			if ((result.flags & SURFEL_RAY_GUIDED) == 0) {
-				cosine_rays = cosine_rays + 1.0;
-				cosine_hits = cosine_hits + hit;
-			}
-			if ((result.flags & SURFEL_RAY_BACK_FACE) != 0) {
-				back_faces = back_faces + 1.0;
-			}
-			let luminance: f32 = found.x * 0.2126 + found.y * 0.7152 + found.z * 0.0722;
-			mass = mass + surfel_guide_learn(surfel_gi_set, guide, point, luminance * surfel_gi_set.surfel_parameters.exposure * local.z);
-			surfel_depth_learn(surfel_gi_set, depth, local, mix(reach, min(result.distance, reach), hit));
+			false => {}
 		}
 	}
 	estimate.guide_mass = max(mass, 0.0);
@@ -221,63 +245,81 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let clearance: f32 = SURFEL_RAY_LENGTH;
 	for (let cell: u32 = 0; cell < SURFEL_DEPTH_CELLS; cell = cell + 1) {
 		let moments: vec4f = surfel_gi_set.surfel_depths[depth + cell];
-		if (moments.w != 0.0) {
-			clearance = min(clearance, surfel_moment_clearance(moments));
+		when moments.w != 0.0 {
+			true => {
+				clearance = min(clearance, surfel_moment_clearance(moments));
+			}
+			false => {}
 		}
 	}
 	surfel_gi_set.surfel_clearances[slot] = clearance;
-	if (samples > 0.0) {
-		let light: f32 = surfel_gi_set.surfel_parameters.exposure / samples;
-		// Given which distribution drew each ray, the cosine-weighted ones are plain cosine-weighted samples, so the
-		// share of them that hit estimates the hit fraction without bias.
-		let hit_fraction: f32 = estimate.mean.w;
-		if (cosine_rays > 0.0) {
-			hit_fraction = cosine_hits / cosine_rays;
+	when samples > 0.0 {
+		true => {
+			let light: f32 = surfel_gi_set.surfel_parameters.exposure / samples;
+			// Given which distribution drew each ray, the cosine-weighted ones are plain cosine-weighted samples, so the
+			// share of them that hit estimates the hit fraction without bias.
+			let hit_fraction: f32 = estimate.mean.w;
+			when cosine_rays > 0.0 {
+				true => {
+					hit_fraction = cosine_hits / cosine_rays;
+				}
+				false => {}
+			}
+			let frame_sample: vec4f = vec4f(sum.x * light, sum.y * light, sum.z * light, hit_fraction);
+			let previous: SurfelIrradiance = estimate;
+			// The rays the long mean held fade with the frames since its last update, so whatever the cadence, rays older
+			// than about SURFEL_MEMORY_FRAMES frames weigh little.
+			let elapsed: u32 = surfel_gi_set.surfel_parameters.frame_index - estimate.updated;
+			let held: f32 = estimate.count * exp(-f32(elapsed) / SURFEL_MEMORY_FRAMES);
+			let total: f32 = held + samples;
+			when estimate.rays < SURFEL_MATURE_RAYS {
+				true => {
+					// A young surfel averages its rays evenly, its parent's prior included, so its estimate settles without lag
+					// and its own rays outweigh what it copied as they arrive.
+					let blend: f32 = samples / total;
+					estimate.mean = estimate.mean + (frame_sample - estimate.mean) * blend;
+					estimate.short_mean = estimate.short_mean + (frame_sample - estimate.short_mean) * blend;
+					estimate.variance = estimate.variance + (vec4f(1.0, 1.0, 1.0, 1.0) - estimate.variance) * blend;
+					estimate.blend = 1.0;
+					estimate.inconsistency = max(estimate.inconsistency, 1.0);
+				}
+				false => {
+					// More rays this frame make its average a steadier sample, so the short window follows it faster.
+					estimate = surfel_msme(
+						estimate,
+						frame_sample,
+						clamp(1.0 - exp(-samples / 12.5), 0.01, 0.1),
+						samples / total
+					);
+				}
+			}
+			when cosine_rays == 0.0 {
+				true => {
+					// A frame whose rays all came from the guide leaves the hit fraction's estimate as it was. Which rays the
+					// guide draws doesn't depend on what they find, so skipping these frames biases nothing.
+					estimate.mean = vec4f(estimate.mean.x, estimate.mean.y, estimate.mean.z, previous.mean.w);
+					estimate.short_mean = vec4f(
+						estimate.short_mean.x,
+						estimate.short_mean.y,
+						estimate.short_mean.z,
+						previous.short_mean.w
+					);
+					estimate.variance = vec4f(estimate.variance.x, estimate.variance.y, estimate.variance.z, previous.variance.w);
+				}
+				false => {}
+			}
+			estimate.count = total;
+			estimate.rays = min(estimate.rays + samples, SURFEL_MAX_RAYS);
+			estimate.updated = surfel_gi_set.surfel_parameters.frame_index;
+			estimate.buried = mix(estimate.buried, back_faces / samples, samples / (samples + SURFEL_BURIED_RAYS));
+			when estimate.rays >= SURFEL_BURIED_MIN_RAYS && estimate.buried > SURFEL_BURIED_SHARE {
+				true => {
+					surfel_lose(surfel_gi_set, slot);
+				}
+				false => {}
+			}
 		}
-		let frame_sample: vec4f = vec4f(sum.x * light, sum.y * light, sum.z * light, hit_fraction);
-		let previous: SurfelIrradiance = estimate;
-		// The rays the long mean held fade with the frames since its last update, so whatever the cadence, rays older
-		// than about SURFEL_MEMORY_FRAMES frames weigh little.
-		let elapsed: u32 = surfel_gi_set.surfel_parameters.frame_index - estimate.updated;
-		let held: f32 = estimate.count * exp(-f32(elapsed) / SURFEL_MEMORY_FRAMES);
-		let total: f32 = held + samples;
-		if (estimate.rays < SURFEL_MATURE_RAYS) {
-			// A young surfel averages its rays evenly, its parent's prior included, so its estimate settles without lag
-			// and its own rays outweigh what it copied as they arrive.
-			let blend: f32 = samples / total;
-			estimate.mean = estimate.mean + (frame_sample - estimate.mean) * blend;
-			estimate.short_mean = estimate.short_mean + (frame_sample - estimate.short_mean) * blend;
-			estimate.variance = estimate.variance + (vec4f(1.0, 1.0, 1.0, 1.0) - estimate.variance) * blend;
-			estimate.blend = 1.0;
-			estimate.inconsistency = max(estimate.inconsistency, 1.0);
-		} else {
-			// More rays this frame make its average a steadier sample, so the short window follows it faster.
-			estimate = surfel_msme(
-				estimate,
-				frame_sample,
-				clamp(1.0 - exp(-samples / 12.5), 0.01, 0.1),
-				samples / total
-			);
-		}
-		if (cosine_rays == 0.0) {
-			// A frame whose rays all came from the guide leaves the hit fraction's estimate as it was. Which rays the
-			// guide draws doesn't depend on what they find, so skipping these frames biases nothing.
-			estimate.mean = vec4f(estimate.mean.x, estimate.mean.y, estimate.mean.z, previous.mean.w);
-			estimate.short_mean = vec4f(
-				estimate.short_mean.x,
-				estimate.short_mean.y,
-				estimate.short_mean.z,
-				previous.short_mean.w
-			);
-			estimate.variance = vec4f(estimate.variance.x, estimate.variance.y, estimate.variance.z, previous.variance.w);
-		}
-		estimate.count = total;
-		estimate.rays = min(estimate.rays + samples, SURFEL_MAX_RAYS);
-		estimate.updated = surfel_gi_set.surfel_parameters.frame_index;
-		estimate.buried = mix(estimate.buried, back_faces / samples, samples / (samples + SURFEL_BURIED_RAYS));
-		if (estimate.rays >= SURFEL_BURIED_MIN_RAYS && estimate.buried > SURFEL_BURIED_SHARE) {
-			surfel_lose(surfel_gi_set, slot);
-		}
+		false => {}
 	}
 	surfel_gi_set.surfel_irradiance[slot] = estimate;
 

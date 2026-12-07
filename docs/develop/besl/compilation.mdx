@@ -429,7 +429,7 @@ it:
   array with braces.
 
 A call runs exactly when BESL evaluates the expression, so both work in `&&`,
-`||`, `if` values, and `for` headers, where moving the work into a statement
+`||`, `when` values, and `for` headers, where moving the work into a statement
 before the expression would change when it runs. DXC inlines the functions.
 `atomic_calls_run_where_besl_evaluates_them` and
 `array_constructors_inside_expressions_call_a_constructor_function` guard

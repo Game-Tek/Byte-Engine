@@ -142,57 +142,87 @@ diagonal_candidate: fn(pixel_position: vec2f, extent: vec2u) -> bool {
 diagonal_weights: fn(pixel_position: vec2f, edge: vec2f16, extent: vec2u) -> vec2f16 {
 	let result: vec2f16 = vec2f16(0.0, 0.0);
 	let left: vec4f16 = vec4f16(0.0, 0.0, 0.0, 0.0);
-	if (edge.x > 0.0) {
-		left = search_diagonal_1(pixel_position, vec2f(0.0 - 1.0, 1.0), extent);
+	when edge.x > 0.0 {
+		true => {
+			left = search_diagonal_1(pixel_position, vec2f(0.0 - 1.0, 1.0), extent);
+		}
+		false => {}
 	}
 	let right: vec4f16 = search_diagonal_1(pixel_position, vec2f(1.0, 0.0 - 1.0), extent);
 	let left_distance: f16 = left.x;
-	if (left.w > SMAA_DIAGONAL_CONTINUATION) {
-		left_distance = left_distance + 1.0;
+	when left.w > SMAA_DIAGONAL_CONTINUATION {
+		true => {
+			left_distance = left_distance + 1.0;
+		}
+		false => {}
 	}
-	if (left_distance + right.x > 2.0) {
-		let left_coordinate: vec2f = pixel_position + vec2f(0.0 - f32(left_distance), f32(left_distance));
-		let right_coordinate: vec2f = pixel_position + vec2f(f32(right.x), 0.0 - f32(right.x));
-		let left_a: vec2f16 = sample_edges_pixel(left_coordinate + vec2f(0.0 - 1.0, 0.0), extent);
-		let left_b: vec2f16 = sample_edges_pixel(left_coordinate, extent);
-		let right_a: vec2f16 = sample_edges_pixel(right_coordinate + vec2f(1.0, 0.0), extent);
-		let right_b: vec2f16 = sample_edges_pixel(right_coordinate + vec2f(1.0, 0.0 - 1.0), extent);
-		let crossing_left: f16 = 2.0 * left_a.y + left_b.x;
-		let crossing_right: f16 = 2.0 * right_a.y + right_b.x;
-		if (left.y < SMAA_DIAGONAL_CONTINUATION) {
-			crossing_left = 0.0;
+	when left_distance + right.x > 2.0 {
+		true => {
+			let left_coordinate: vec2f = pixel_position + vec2f(0.0 - f32(left_distance), f32(left_distance));
+			let right_coordinate: vec2f = pixel_position + vec2f(f32(right.x), 0.0 - f32(right.x));
+			let left_a: vec2f16 = sample_edges_pixel(left_coordinate + vec2f(0.0 - 1.0, 0.0), extent);
+			let left_b: vec2f16 = sample_edges_pixel(left_coordinate, extent);
+			let right_a: vec2f16 = sample_edges_pixel(right_coordinate + vec2f(1.0, 0.0), extent);
+			let right_b: vec2f16 = sample_edges_pixel(right_coordinate + vec2f(1.0, 0.0 - 1.0), extent);
+			let crossing_left: f16 = 2.0 * left_a.y + left_b.x;
+			let crossing_right: f16 = 2.0 * right_a.y + right_b.x;
+			when left.y < SMAA_DIAGONAL_CONTINUATION {
+				true => {
+					crossing_left = 0.0;
+				}
+				false => {}
+			}
+			when right.y < SMAA_DIAGONAL_CONTINUATION {
+				true => {
+					crossing_right = 0.0;
+				}
+				false => {}
+			}
+			result = result + area_diagonal(vec2f16(left_distance, right.x), vec2f16(crossing_left, crossing_right));
 		}
-		if (right.y < SMAA_DIAGONAL_CONTINUATION) {
-			crossing_right = 0.0;
-		}
-		result = result + area_diagonal(vec2f16(left_distance, right.x), vec2f16(crossing_left, crossing_right));
+		false => {}
 	}
 
 	let upper_left: vec4f16 = search_diagonal_2(pixel_position, vec2f(0.0 - 1.0, 0.0 - 1.0), extent);
 	let lower_right: vec4f16 = vec4f16(0.0, 0.0, 0.0, 0.0);
-	if (sample_edges_pixel(pixel_position + vec2f(1.0, 0.0), extent).x > 0.0) {
-		lower_right = search_diagonal_2(pixel_position, vec2f(1.0, 1.0), extent);
+	when sample_edges_pixel(pixel_position + vec2f(1.0, 0.0), extent).x > 0.0 {
+		true => {
+			lower_right = search_diagonal_2(pixel_position, vec2f(1.0, 1.0), extent);
+		}
+		false => {}
 	}
 	let right_distance: f16 = lower_right.x;
-	if (lower_right.w > SMAA_DIAGONAL_CONTINUATION) {
-		right_distance = right_distance + 1.0;
+	when lower_right.w > SMAA_DIAGONAL_CONTINUATION {
+		true => {
+			right_distance = right_distance + 1.0;
+		}
+		false => {}
 	}
-	if (upper_left.x + right_distance > 2.0) {
-		let left_coordinate: vec2f = pixel_position + vec2f(0.0 - f32(upper_left.x), 0.0 - f32(upper_left.x));
-		let right_coordinate: vec2f = pixel_position + vec2f(f32(right_distance), f32(right_distance));
-		let left_a: vec2f16 = sample_edges_pixel(left_coordinate + vec2f(0.0 - 1.0, 0.0), extent);
-		let left_b: vec2f16 = sample_edges_pixel(left_coordinate + vec2f(0.0, 0.0 - 1.0), extent);
-		let right_edge: vec2f16 = sample_edges_pixel(right_coordinate + vec2f(1.0, 0.0), extent);
-		let crossing_left: f16 = 2.0 * left_a.y + left_b.x;
-		let crossing_right: f16 = 2.0 * right_edge.y + right_edge.x;
-		if (upper_left.y < SMAA_DIAGONAL_CONTINUATION) {
-			crossing_left = 0.0;
+	when upper_left.x + right_distance > 2.0 {
+		true => {
+			let left_coordinate: vec2f = pixel_position + vec2f(0.0 - f32(upper_left.x), 0.0 - f32(upper_left.x));
+			let right_coordinate: vec2f = pixel_position + vec2f(f32(right_distance), f32(right_distance));
+			let left_a: vec2f16 = sample_edges_pixel(left_coordinate + vec2f(0.0 - 1.0, 0.0), extent);
+			let left_b: vec2f16 = sample_edges_pixel(left_coordinate + vec2f(0.0, 0.0 - 1.0), extent);
+			let right_edge: vec2f16 = sample_edges_pixel(right_coordinate + vec2f(1.0, 0.0), extent);
+			let crossing_left: f16 = 2.0 * left_a.y + left_b.x;
+			let crossing_right: f16 = 2.0 * right_edge.y + right_edge.x;
+			when upper_left.y < SMAA_DIAGONAL_CONTINUATION {
+				true => {
+					crossing_left = 0.0;
+				}
+				false => {}
+			}
+			when lower_right.y < SMAA_DIAGONAL_CONTINUATION {
+				true => {
+					crossing_right = 0.0;
+				}
+				false => {}
+			}
+			let area: vec2f16 = area_diagonal(vec2f16(upper_left.x, right_distance), vec2f16(crossing_left, crossing_right));
+			result = result + vec2f16(area.y, area.x);
 		}
-		if (lower_right.y < SMAA_DIAGONAL_CONTINUATION) {
-			crossing_right = 0.0;
-		}
-		let area: vec2f16 = area_diagonal(vec2f16(upper_left.x, right_distance), vec2f16(crossing_left, crossing_right));
-		result = result + vec2f16(area.y, area.x);
+		false => {}
 	}
 	return result;
 }
@@ -257,11 +287,17 @@ area_orthogonal: fn(distance: vec2f16, edge_a: f16, edge_b: f16) -> vec2f16 {
 horizontal_corners: fn(value: vec2f16, left_coord: vec2f, right_coord: vec2f, distance: vec2f16, extent: vec2u) -> vec2f16 {
 	let left_nearer: f16 = 0.0;
 	let right_nearer: f16 = 0.0;
-	if (distance.x <= distance.y) {
-		left_nearer = 1.0;
+	when distance.x <= distance.y {
+		true => {
+			left_nearer = 1.0;
+		}
+		false => {}
 	}
-	if (distance.y <= distance.x) {
-		right_nearer = 1.0;
+	when distance.y <= distance.x {
+		true => {
+			right_nearer = 1.0;
+		}
+		false => {}
 	}
 	let divisor: f16 = left_nearer + right_nearer;
 	let left_rounding: f16 = (1.0 - SMAA_CORNER_ROUNDING) * left_nearer / divisor;
@@ -276,11 +312,17 @@ horizontal_corners: fn(value: vec2f16, left_coord: vec2f, right_coord: vec2f, di
 vertical_corners: fn(value: vec2f16, top_coord: vec2f, bottom_coord: vec2f, distance: vec2f16, extent: vec2u) -> vec2f16 {
 	let top_nearer: f16 = 0.0;
 	let bottom_nearer: f16 = 0.0;
-	if (distance.x <= distance.y) {
-		top_nearer = 1.0;
+	when distance.x <= distance.y {
+		true => {
+			top_nearer = 1.0;
+		}
+		false => {}
 	}
-	if (distance.y <= distance.x) {
-		bottom_nearer = 1.0;
+	when distance.y <= distance.x {
+		true => {
+			bottom_nearer = 1.0;
+		}
+		false => {}
 	}
 	let divisor: f16 = top_nearer + bottom_nearer;
 	let top_rounding: f16 = (1.0 - SMAA_CORNER_ROUNDING) * top_nearer / divisor;
@@ -298,11 +340,17 @@ vertical_corners: fn(value: vec2f16, top_coord: vec2f, bottom_coord: vec2f, dist
 north_weights_at: fn(coordinate: vec2u, extent: vec2u, edge: vec2f16) -> vec3f16 {
 	let pixel_position: vec2f = vec2f(f32(coordinate.x), f32(coordinate.y));
 	let diagonal: vec2f16 = vec2f16(0.0, 0.0);
-	if (diagonal_candidate(pixel_position, extent)) {
-		diagonal = diagonal_weights(pixel_position, edge, extent);
+	when diagonal_candidate(pixel_position, extent) {
+		true => {
+			diagonal = diagonal_weights(pixel_position, edge, extent);
+		}
+		false => {}
 	}
-	if (diagonal.x + diagonal.y > 0.0) {
-		return vec3f16(diagonal.x, diagonal.y, 1.0);
+	when diagonal.x + diagonal.y > 0.0 {
+		true => {
+			return vec3f16(diagonal.x, diagonal.y, 1.0);
+		}
+		false => {}
 	}
 	let left_start: vec2f = pixel_position + vec2f(0.0 - 0.25, 0.0 - 0.125);
 	let right_start: vec2f = pixel_position + vec2f(1.25, 0.0 - 0.125);
@@ -354,8 +402,11 @@ unpack_weight_component: fn(value: u32, shift: u32) -> f16 {
 // Clamps a positive tile offset to reproduce Clamp sampling beyond the image edge.
 clamp_tile_add: fn(origin: u32, offset: u32, extent: u32) -> u32 {
 	let maximum: u32 = extent - 1;
-	if (offset > maximum - origin) {
-		return maximum;
+	when offset > maximum - origin {
+		true => {
+			return maximum;
+		}
+		false => {}
 	}
 	return origin + offset;
 }
@@ -377,8 +428,11 @@ main: fn(input: StageInput) -> void {
 	);
 	let lane: u32 = input.thread_idx;
 
-	if (lane == 0) {
-		atomic_store(job_count, 0);
+	when lane == 0 {
+		true => {
+			atomic_store(job_count, 0);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
@@ -390,14 +444,20 @@ main: fn(input: StageInput) -> void {
 		north_weights[index] = 0;
 		west_weights[index] = 0;
 		let edge: vec2f16 = edge_flags_at(weight_coordinate_at(workgroup_origin, index, extent));
-		if (edge.y > 0.0) {
-			let slot: u32 = atomic_add(job_count, 1);
-			jobs[slot] = index;
+		when edge.y > 0.0 {
+			true => {
+				let slot: u32 = atomic_add(job_count, 1);
+				jobs[slot] = index;
+			}
+			false => {}
 		}
 		// Resolve reads only the north weights of the bottom look-ahead row.
-		if (edge.x > 0.0 && index / SMAA_WEIGHT_TILE_WIDTH < SMAA_RESOLVE_WORKGROUP_HEIGHT) {
-			let slot: u32 = atomic_add(job_count, 1);
-			jobs[slot] = index | SMAA_WEST_JOB;
+		when edge.x > 0.0 && index / SMAA_WEIGHT_TILE_WIDTH < SMAA_RESOLVE_WORKGROUP_HEIGHT {
+			true => {
+				let slot: u32 = atomic_add(job_count, 1);
+				jobs[slot] = index | SMAA_WEST_JOB;
+			}
+			false => {}
 		}
 	}
 	workgroup_barrier();
@@ -407,41 +467,59 @@ main: fn(input: StageInput) -> void {
 		let job: u32 = jobs[slot];
 		let index: u32 = job & SMAA_JOB_INDEX_MASK;
 		let weight_coordinate: vec2u = weight_coordinate_at(workgroup_origin, index, extent);
-		if ((job & SMAA_WEST_JOB) != 0) {
-			west_weights[index] = pack_weight_pair(west_weights_at(weight_coordinate, extent));
-		} else {
-			let north: vec3f16 = north_weights_at(weight_coordinate, extent, edge_flags_at(weight_coordinate));
-			let diagonal_flag: u32 = 0;
-			if (north.z > 0.0) {
-				diagonal_flag = SMAA_DIAGONAL_FLAG;
+		when (job & SMAA_WEST_JOB) != 0 {
+			true => {
+				west_weights[index] = pack_weight_pair(west_weights_at(weight_coordinate, extent));
 			}
-			north_weights[index] = pack_weight_pair(vec2f16(north.x, north.y)) | diagonal_flag;
+			false => {
+				let north: vec3f16 = north_weights_at(weight_coordinate, extent, edge_flags_at(weight_coordinate));
+				let diagonal_flag: u32 = 0;
+				when north.z > 0.0 {
+					true => {
+						diagonal_flag = SMAA_DIAGONAL_FLAG;
+					}
+					false => {}
+				}
+				north_weights[index] = pack_weight_pair(vec2f16(north.x, north.y)) | diagonal_flag;
+			}
 		}
 	}
 	workgroup_barrier();
 
-	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
-		return;
+	when coordinate.x >= extent.x || coordinate.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let local: vec2u = coordinate - workgroup_origin;
 	let center: u32 = local.y * SMAA_WEIGHT_TILE_WIDTH + local.x;
 	let right_index: u32 = center + 1;
 	let center_north: u32 = north_weights[center];
 	let right: f16 = 0.0;
-	if ((north_weights[right_index] & SMAA_DIAGONAL_FLAG) == 0) {
-		right = unpack_weight_component(west_weights[right_index], 8);
+	when (north_weights[right_index] & SMAA_DIAGONAL_FLAG) == 0 {
+		true => {
+			right = unpack_weight_component(west_weights[right_index], 8);
+		}
+		false => {}
 	}
 	let top: f16 = unpack_weight_component(north_weights[center + SMAA_WEIGHT_TILE_WIDTH], 8);
 	let bottom: f16 = unpack_weight_component(center_north, 0);
 	let left: f16 = 0.0;
-	if ((center_north & SMAA_DIAGONAL_FLAG) == 0) {
-		left = unpack_weight_component(west_weights[center], 0);
+	when (center_north & SMAA_DIAGONAL_FLAG) == 0 {
+		true => {
+			left = unpack_weight_component(west_weights[center], 0);
+		}
+		false => {}
 	}
 	let total: f16 = right + top + bottom + left;
-	if (total < f16(0.00001)) {
-		// An exact texel read avoids filtering work for the overwhelmingly common no-edge path.
-		write(result, coordinate, fetch(source, coordinate));
-		return;
+	when total < f16(0.00001) {
+		true => {
+			// An exact texel read avoids filtering work for the overwhelmingly common no-edge path.
+			write(result, coordinate, fetch(source, coordinate));
+			return;
+		}
+		false => {}
 	}
 
 	// Source UVs and color remain f32 at the sampling boundary. The four weights,
@@ -454,16 +532,19 @@ main: fn(input: StageInput) -> void {
 	let second_offset: vec2f = vec2f(0.0, 0.0);
 	let first_weight: f16 = 0.0;
 	let second_weight: f16 = 0.0;
-	if (horizontal) {
-		first_offset = vec2f(f32(right), 0.0);
-		second_offset = vec2f(0.0 - f32(left), 0.0);
-		first_weight = right;
-		second_weight = left;
-	} else {
-		first_offset = vec2f(0.0, f32(top));
-		second_offset = vec2f(0.0, 0.0 - f32(bottom));
-		first_weight = top;
-		second_weight = bottom;
+	when horizontal {
+		true => {
+			first_offset = vec2f(f32(right), 0.0);
+			second_offset = vec2f(0.0 - f32(left), 0.0);
+			first_weight = right;
+			second_weight = left;
+		}
+		false => {
+			first_offset = vec2f(0.0, f32(top));
+			second_offset = vec2f(0.0, 0.0 - f32(bottom));
+			first_weight = top;
+			second_weight = bottom;
+		}
 	}
 	let normalization: f16 = first_weight + second_weight;
 	let color_a: vec4f = texture_lod(source, texcoord + first_offset * pixel_size);

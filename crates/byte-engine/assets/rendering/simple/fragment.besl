@@ -1,5 +1,5 @@
 palette_color: fn(index: u32) -> vec3f {
-	match index {
+	when index {
 		1 => return vec3f(0.20, 0.70, 0.95),
 		2 => return vec3f(0.35, 0.85, 0.35),
 		3 => return vec3f(0.95, 0.75, 0.20),

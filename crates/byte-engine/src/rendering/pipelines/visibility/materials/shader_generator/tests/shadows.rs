@@ -346,8 +346,11 @@ pub(super) fn directional_shadow_penumbra_follows_a_shallow_edge_in_the_besl_vm(
 pub(super) fn directional_shadow_cascades_scale_fit_and_hold_receivers_in_the_besl_vm() {
 	// Declared after the helper it calls, which a declaration can only use once it is declared.
 	const HOLDS: &str = "holds: fn (projection: mat4f, position: vec3f) -> u32 {
-		if (directional_shadow_cascade_holds(projection, position, 2048.0)) {
-			return 1;
+		when directional_shadow_cascade_holds(projection, position, 2048.0) {
+			true => {
+				return 1;
+			}
+			false => {}
 		}
 		return 0;
 	}";
@@ -675,7 +678,7 @@ pub(super) fn point_shadow_face_taps_decide_like_general_taps_in_the_besl_vm() {
 	let results = run_helper_test(
 		r#"
 		test_light_to_surface: fn (receiver: u32) -> vec3f {
-			match receiver {
+			when receiver {
 				1 => return vec3f(-2.0, -0.2, 0.5),
 				2 => return vec3f(0.25, 2.0, -0.6),
 				3 => return vec3f(-0.3, -2.0, 0.45),
@@ -689,7 +692,7 @@ pub(super) fn point_shadow_face_taps_decide_like_general_taps_in_the_besl_vm() {
 
 		// Receiver six's derivatives span no plane, which `point_shadow_receiver_plane_normal` reports as zero.
 		test_receiver_plane_normal: fn (receiver: u32) -> vec3f {
-			match receiver {
+			when receiver {
 				1 => return normalize(vec3f(0.85, 0.35, -0.3)),
 				2 => return normalize(vec3f(0.3, -0.85, 0.4)),
 				3 => return normalize(vec3f(-0.35, 0.85, 0.3)),
@@ -716,8 +719,11 @@ pub(super) fn point_shadow_face_taps_decide_like_general_taps_in_the_besl_vm() {
 					let receiver_plane_normal: vec3f = test_receiver_plane_normal(receiver);
 					let center_direction: vec3f = light_to_surface / sqrt(dot(light_to_surface, light_to_surface));
 					let reference: vec3f = vec3f(0.0, 1.0, 0.0);
-					if (abs(center_direction.y) > 0.99) {
-						reference = vec3f(0.0, 0.0, 1.0);
+					when abs(center_direction.y) > 0.99 {
+						true => {
+							reference = vec3f(0.0, 0.0, 1.0);
+						}
+						false => {}
 					}
 					let tangent: vec3f = normalize(cross(reference, center_direction));
 					let bitangent: vec3f = cross(center_direction, tangent);
@@ -738,13 +744,19 @@ pub(super) fn point_shadow_face_taps_decide_like_general_taps_in_the_besl_vm() {
 					for (let tap: u32 = 0; tap < 8; tap = tap + 1) {
 						let general: f32 = sample_point_shadow_tap(point_shadow_map, resolution, 0, center_direction, tangent, bitangent, light_to_surface, receiver_plane_normal, near, far, point_shadow_poisson_offset(tap), rotation);
 						let face: f32 = sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, 1.0 / plane_distance, inverse_center_face_distance, near, far, point_shadow_map, resolution, 0, point_shadow_poisson_offset(tap), rotation);
-						if (general != face) {
-							mismatches = mismatches + 1.0;
+						when general != face {
+							true => {
+								mismatches = mismatches + 1.0;
+							}
+							false => {}
 						}
-						if (receiver < 6) {
-							lit_inside_faces = lit_inside_faces + general;
-						} else {
-							lit_fallbacks = lit_fallbacks + general;
+						when receiver < 6 {
+							true => {
+								lit_inside_faces = lit_inside_faces + general;
+							}
+							false => {
+								lit_fallbacks = lit_fallbacks + general;
+							}
 						}
 					}
 				}

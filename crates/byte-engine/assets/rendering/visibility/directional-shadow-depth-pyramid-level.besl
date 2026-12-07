@@ -6,8 +6,11 @@ main: fn (input: StageInput, level: ShadowDepthPyramidLevel) -> void {
 	let cell: vec2u = input.thread_id;
 	let extent: vec2u = image_size(level.level_max_depth);
 	// The dispatch rounds up to whole workgroups, so threads past the level write nothing.
-	if (cell.x >= extent.x || cell.y >= extent.y) {
-		return;
+	when cell.x >= extent.x || cell.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let source: vec2u = cell * vec2u(2, 2);
 	let maximum_depth: f32 = max(

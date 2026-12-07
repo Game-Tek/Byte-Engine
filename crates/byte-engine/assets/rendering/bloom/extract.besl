@@ -61,9 +61,12 @@ main: fn(input: StageInput) -> void {
 	let odd_01: vec4f = block(source_origin, own_tile + vec2u(1, 3), source_size, ceiling);
 	let odd_11: vec4f = block(source_origin, own_tile + vec2u(3, 3), source_size, ceiling);
 	let ring_first_block: vec4f = block(source_origin, ring_first, source_size, ceiling);
-	if (lane + BLOOM_WORKGROUP_LANES < BLOOM_RING_BLOCKS) {
-		let ring_second: vec2u = ring_tile(lane + BLOOM_WORKGROUP_LANES);
-		store_ring(lane + BLOOM_WORKGROUP_LANES, ring_second, block(source_origin, ring_second, source_size, ceiling));
+	when lane + BLOOM_WORKGROUP_LANES < BLOOM_RING_BLOCKS {
+		true => {
+			let ring_second: vec2u = ring_tile(lane + BLOOM_WORKGROUP_LANES);
+			store_ring(lane + BLOOM_WORKGROUP_LANES, ring_second, block(source_origin, ring_second, source_size, ceiling));
+		}
+		false => {}
 	}
 	store_own(own, even_00, even_10, even_01, even_11, odd_00, odd_10, odd_01, odd_11);
 	store_ring(lane, ring_first, ring_first_block);
@@ -71,17 +74,29 @@ main: fn(input: StageInput) -> void {
 
 	// Partial edge tiles must take part in the cooperative load before skipping the texels past the edge.
 	let result_size: vec2u = input.extent;
-	if (base.x >= result_size.x || base.y >= result_size.y) {
-		return;
+	when base.x >= result_size.x || base.y >= result_size.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	write(result, base, filtered(local, threshold, soft_knee));
-	if (base.x + 1 < result_size.x) {
-		write(result, base + vec2u(1, 0), filtered(local + vec2u(1, 0), threshold, soft_knee));
-	}
-	if (base.y + 1 < result_size.y) {
-		write(result, base + vec2u(0, 1), filtered(local + vec2u(0, 1), threshold, soft_knee));
-		if (base.x + 1 < result_size.x) {
-			write(result, base + vec2u(1, 1), filtered(local + vec2u(1, 1), threshold, soft_knee));
+	when base.x + 1 < result_size.x {
+		true => {
+			write(result, base + vec2u(1, 0), filtered(local + vec2u(1, 0), threshold, soft_knee));
 		}
+		false => {}
+	}
+	when base.y + 1 < result_size.y {
+		true => {
+			write(result, base + vec2u(0, 1), filtered(local + vec2u(0, 1), threshold, soft_knee));
+			when base.x + 1 < result_size.x {
+				true => {
+					write(result, base + vec2u(1, 1), filtered(local + vec2u(1, 1), threshold, soft_knee));
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 }

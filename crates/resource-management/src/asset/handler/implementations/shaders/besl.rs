@@ -743,8 +743,11 @@ mod tests {
 				workgroup_barrier();
 				let pixel: vec2u = input.thread_id * vec2u(2, 2);
 				let extent: vec2u = input.extent;
-				if (pixel.x >= extent.x || pixel.y >= extent.y) {
-					return;
+				when pixel.x >= extent.x || pixel.y >= extent.y {
+					true => {
+						return;
+					}
+					false => {}
 				}
 				write(color, pixel, shared_values[63 - input.thread_idx]);
 				write(glow, pixel, vec4f(1.0, 0.0, 0.0, 1.0));

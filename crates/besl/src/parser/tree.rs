@@ -21,40 +21,20 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use crate::sampler::SamplerState;
 
-/// The `ElseBranch` enum keeps `else if` chains distinct from plain `else` blocks,
-/// so later stages can lower each form by structure. See [`Nodes::Conditional`].
+/// The `WhenArm` struct holds one `pattern => body` arm of a `when`, as written in source.
+/// The lexer checks and normalizes it into a [`crate::WhenArm`]. See [`Nodes::When`].
 #[derive(Clone, Debug)]
-pub enum ElseBranch<'a> {
-	/// An `else { ... }` block.
-	Block(Vec<Node<'a>>),
-	/// An `else if` link. The node is always a [`Nodes::Conditional`].
-	If(Box<Node<'a>>),
-}
-
-impl<'a> ElseBranch<'a> {
-	/// Returns the branch as a mutable statement list. An `else if` link is one conditional statement.
-	pub fn statements_mut(&mut self) -> &mut [Node<'a>] {
-		match self {
-			Self::Block(statements) => statements,
-			Self::If(conditional) => std::slice::from_mut(conditional),
-		}
-	}
-}
-
-/// The `MatchArm` struct holds one `pattern => body` arm of a `match` statement, as written in source.
-/// The lexer checks and normalizes it into a [`crate::MatchArm`]. See [`Nodes::Match`].
-#[derive(Clone, Debug)]
-pub struct MatchArm<'a> {
+pub struct WhenArm<'a> {
 	/// The alternatives of an or-pattern such as `1 | 2`. A single pattern is a one-element list.
-	pub patterns: Vec<MatchPattern<'a>>,
+	pub patterns: Vec<WhenPattern<'a>>,
 	/// The arm body. An expression arm such as `0 => n = 1,` is one [`Expressions::Yield`] of that expression, the same
 	/// as the block `0 => { n = 1 }`.
 	pub statements: Vec<Node<'a>>,
 }
 
-/// The `MatchPattern` enum lists the pattern forms a `match` arm can test a scalar against.
+/// The `WhenPattern` enum lists the pattern forms a `when` arm can test a scalar against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatchPattern<'a> {
+pub enum WhenPattern<'a> {
 	/// A literal such as `3`, `true`, or `-1`. `negative` records a leading `-`.
 	Literal { value: &'a str, negative: bool },
 	/// The `_` pattern, which matches every value.
@@ -235,23 +215,12 @@ impl<'a> Node<'a> {
 		}
 	}
 
-	/// Builds a `match` statement. The lexer rejects matches that don't cover every scrutinee value.
-	pub fn r#match(scrutinee: Node<'a>, arms: Vec<MatchArm<'a>>) -> Node<'a> {
+	/// Builds a `when`. The lexer rejects a `when` that doesn't cover every scrutinee value.
+	pub fn when(scrutinee: Node<'a>, arms: Vec<WhenArm<'a>>) -> Node<'a> {
 		Node {
-			node: Nodes::Match {
+			node: Nodes::When {
 				scrutinee: Box::new(scrutinee),
 				arms,
-			},
-		}
-	}
-
-	/// Builds an `if` statement. Pass `None` as `else_branch` for an `if` without an `else` branch.
-	pub fn conditional(condition: Node<'a>, statements: Vec<Node<'a>>, else_branch: Option<ElseBranch<'a>>) -> Node<'a> {
-		Node {
-			node: Nodes::Conditional {
-				condition: Box::new(condition),
-				statements,
-				else_branch,
 			},
 		}
 	}
@@ -567,7 +536,7 @@ impl<'a> Node<'a> {
 			Nodes::Struct { name, .. } => Some(name),
 			Nodes::Member { name, .. } => Some(name),
 			Nodes::Function { name, .. } => Some(name),
-			Nodes::Conditional { .. } | Nodes::Match { .. } | Nodes::ForLoop { .. } => None,
+			Nodes::When { .. } | Nodes::ForLoop { .. } => None,
 			Nodes::Binding { name, .. } => Some(name),
 			Nodes::Descriptor { name, .. } => Some(name),
 			Nodes::Sampler { name, .. } => Some(name),
@@ -699,19 +668,12 @@ pub enum Nodes<'a> {
 		/// the function implements a signature another module declares. `None` names the function's own module.
 		types: Option<Vec<&'a str>>,
 	},
-	/// An `if`, with an optional `else` or `else if` branch. As a statement its blocks run for their effects. As an
-	/// operand, such as `let x: f32 = if (c) { a } else { b };`, each block ends in the value it yields; see
-	/// [`Expressions::Yield`].
-	Conditional {
-		condition: Box<Node<'a>>,
-		statements: Vec<Node<'a>>,
-		else_branch: Option<ElseBranch<'a>>,
-	},
-	/// A `match` over a scalar value. It runs the first arm whose pattern matches. Like [`Nodes::Conditional`], it is a
-	/// statement or, as an operand, a value its arms yield.
-	Match {
+	/// A `when` over a scalar value, BESL's only branch. It runs the first arm whose pattern matches. As a statement its
+	/// arms run for their effects. As an operand, such as `let x: f32 = when c { true => a, false => b };`, each arm
+	/// ends in the value it yields; see [`Expressions::Yield`].
+	When {
 		scrutinee: Box<Node<'a>>,
-		arms: Vec<MatchArm<'a>>,
+		arms: Vec<WhenArm<'a>>,
 	},
 	ForLoop {
 		initializer: Box<Node<'a>>,
@@ -836,8 +798,8 @@ pub enum Expressions<'a> {
 		operator: crate::UnaryOperators,
 		operand: Box<Node<'a>>,
 	},
-	/// The value a block ends with: its last expression, written without `;`, as in Rust. The blocks of an `if` or
-	/// `match` used as a value yield one. At the end of a statement block, the lexer accepts it only when it produces
+	/// The value a block ends with: its last expression, written without `;`, as in Rust. The arms of a `when` used
+	/// as a value yield one. At the end of a statement block, the lexer accepts it only when it produces
 	/// nothing, such as an assignment.
 	Yield {
 		value: Box<Node<'a>>,
@@ -896,7 +858,7 @@ pub(super) enum Atoms<'a> {
 	Unary {
 		operator: crate::UnaryOperators,
 	},
-	/// An `if` or `match` used as an operand. It is a whole operand, so precedence treats it like a group.
+	/// A `when` used as an operand. It is a whole operand, so precedence treats it like a group.
 	Branch(Node<'a>),
 	VariableDeclaration {
 		name: &'a str,

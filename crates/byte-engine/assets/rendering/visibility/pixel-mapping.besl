@@ -30,26 +30,41 @@ map_quad_entries: fn (
 	threshold: u32
 ) -> void {
 	let split: TileHistogramSplit = tile_histogram_split(tile_pixels, threshold);
-	if (split.tiles != 0) {
-		let tile_entry: u32 = atomic_add(material_dispatch.material_offset_scratch_buffer.material_tile_cursor[slot], split.tiles);
-		for (let tile_child: u32 = 0; tile_child < 4; tile_child = tile_child + 1) {
-			if (tile_histogram_lists_tile((tile_pixels >> (tile_child * 8)) & 255, threshold)) {
-				if (tile_entry < PIXEL_MAPPING_CAPACITY) {
-					let listed_tile: vec2u = material_dispatch_tile(thread_id, tile_child);
-					material_dispatch.pixel_mapping_buffer.pixel_mapping[tile_entry] = vec2u16(listed_tile.x + 1, listed_tile.y + 1);
+	when split.tiles != 0 {
+		true => {
+			let tile_entry: u32 = atomic_add(material_dispatch.material_offset_scratch_buffer.material_tile_cursor[slot], split.tiles);
+			for (let tile_child: u32 = 0; tile_child < 4; tile_child = tile_child + 1) {
+				when tile_histogram_lists_tile((tile_pixels >> (tile_child * 8)) & 255, threshold) {
+					true => {
+						when tile_entry < PIXEL_MAPPING_CAPACITY {
+							true => {
+								let listed_tile: vec2u = material_dispatch_tile(thread_id, tile_child);
+								material_dispatch.pixel_mapping_buffer.pixel_mapping[tile_entry] = vec2u16(listed_tile.x + 1, listed_tile.y + 1);
+							}
+							false => {}
+						}
+						tile_entry = tile_entry + 1;
+					}
+					false => {}
 				}
-				tile_entry = tile_entry + 1;
 			}
 		}
+		false => {}
 	}
-	if (split.pixels != 0) {
-		tile_mapping_bases[entry] = atomic_add(
-			material_dispatch.material_offset_scratch_buffer.material_pixel_cursor[slot],
-			split.pixels
-		);
+	when split.pixels != 0 {
+		true => {
+			tile_mapping_bases[entry] = atomic_add(
+				material_dispatch.material_offset_scratch_buffer.material_pixel_cursor[slot],
+				split.pixels
+			);
+		}
+		false => {}
 	}
-	if (threshold <= 64) {
-		atomic_store(tile_histogram_counts[entry], split.starts);
+	when threshold <= 64 {
+		true => {
+			atomic_store(tile_histogram_counts[entry], split.starts);
+		}
+		false => {}
 	}
 }
 
@@ -69,50 +84,80 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 	// workgroup takes one branch, and its barriers.
 	let packed_rank: u32 = NO_EVALUATION;
 	let quad_slot: u32 = atomic_load(tile_quad_votes[0]);
-	if (quad_slot == QUAD_MIXED) {
-		// At a threshold of 1 every tile a slot covers is listed, so no pixel needs a rank.
-		packed_rank = tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, TILE_THRESHOLD > 1);
-		workgroup_barrier();
-		// One thread per occupied histogram entry reserves the quad's entries in its slot's list.
-		let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
-		if (tile_pixels != 0) {
-			map_quad_entries(
-				input.thread_id,
-				material_dispatch,
-				atomic_load(tile_histogram_keys[input.thread_idx]),
-				input.thread_idx,
-				tile_pixels,
-				TILE_THRESHOLD
-			);
-		}
-		if (TILE_THRESHOLD > 1) {
+	when quad_slot == QUAD_MIXED {
+		true => {
+			// At a threshold of 1 every tile a slot covers is listed, so no pixel needs a rank.
+			packed_rank = tile_histogram_add(evaluation_index, child, TILE_THRESHOLD, TILE_THRESHOLD > 1);
 			workgroup_barrier();
+			// One thread per occupied histogram entry reserves the quad's entries in its slot's list.
+			let tile_pixels: u32 = tile_histogram_tile_pixels(input.thread_idx);
+			when tile_pixels != 0 {
+				true => {
+					map_quad_entries(
+						input.thread_id,
+						material_dispatch,
+						atomic_load(tile_histogram_keys[input.thread_idx]),
+						input.thread_idx,
+						tile_pixels,
+						TILE_THRESHOLD
+					);
+				}
+				false => {}
+			}
+			when TILE_THRESHOLD > 1 {
+				true => {
+					workgroup_barrier();
+				}
+				false => {}
+			}
 		}
-	} else if (quad_slot != NO_EVALUATION) {
-		// A quad of one slot reserves from its first thread, as histogram entry 0. A tile list lists all four of its
-		// tiles, so no pixel writes; a pixel list's pixels rank by thread, which is tile order.
-		if (input.thread_idx == 0) {
-			map_quad_entries(input.thread_id, material_dispatch, quad_slot, 0, tile_quad_pixels(TILE_THRESHOLD), TILE_THRESHOLD);
-		}
-		if (TILE_THRESHOLD > 64) {
-			packed_rank = input.thread_idx << 8;
-			workgroup_barrier();
+		false => when quad_slot != NO_EVALUATION {
+			true => {
+				// A quad of one slot reserves from its first thread, as histogram entry 0. A tile list lists all four of its
+				// tiles, so no pixel writes; a pixel list's pixels rank by thread, which is tile order.
+				when input.thread_idx == 0 {
+					true => {
+						map_quad_entries(input.thread_id, material_dispatch, quad_slot, 0, tile_quad_pixels(TILE_THRESHOLD), TILE_THRESHOLD);
+					}
+					false => {}
+				}
+				when TILE_THRESHOLD > 64 {
+					true => {
+						packed_rank = input.thread_idx << 8;
+						workgroup_barrier();
+					}
+					false => {}
+				}
+			}
+			false => {}
 		}
 	}
 
 	// A pixel without an evaluation has no rank, and a pixel of a listed tile has no run; neither writes anything.
-	if (packed_rank != NO_EVALUATION) {
-		let entry: u32 = packed_rank & 255;
-		let start: u32 = 0;
-		if (TILE_THRESHOLD <= 64) {
-			start = (atomic_load(tile_histogram_counts[entry]) >> (child * 8)) & 255;
-		}
-		if (start != 255) {
-			let pixel_mapping_index: u32 = tile_mapping_bases[entry] + start + (packed_rank >> 8);
-			if (pixel_mapping_index < PIXEL_MAPPING_CAPACITY) {
-				material_dispatch.pixel_mapping_buffer.pixel_mapping[pixel_mapping_index] = vec2u16(coord.x + 1, coord.y + 1);
+	when packed_rank != NO_EVALUATION {
+		true => {
+			let entry: u32 = packed_rank & 255;
+			let start: u32 = 0;
+			when TILE_THRESHOLD <= 64 {
+				true => {
+					start = (atomic_load(tile_histogram_counts[entry]) >> (child * 8)) & 255;
+				}
+				false => {}
+			}
+			when start != 255 {
+				true => {
+					let pixel_mapping_index: u32 = tile_mapping_bases[entry] + start + (packed_rank >> 8);
+					when pixel_mapping_index < PIXEL_MAPPING_CAPACITY {
+						true => {
+							material_dispatch.pixel_mapping_buffer.pixel_mapping[pixel_mapping_index] = vec2u16(coord.x + 1, coord.y + 1);
+						}
+						false => {}
+					}
+				}
+				false => {}
 			}
 		}
+		false => {}
 	}
 
 	// A pixel no opaque surface covered belongs to no evaluation, so nothing later writes its color or diffuse radiance
@@ -120,20 +165,26 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 	// rays from reading light of an older frame. No evaluation writes its motion either, so this pass writes the
 	// background's and clears its reactive mask.
 	let extent: vec2u = image_size(material_dispatch.visibility);
-	if (evaluation_index == NO_EVALUATION && coord.x < extent.x && coord.y < extent.y) {
-		let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		write(material_evaluation.lit_map, coord, zero);
-		write(material_evaluation.diffuse_radiance_map, coord, zero);
-		write(material_evaluation.subsurface_albedo, coord, zero);
-		if (material_evaluation.motion_parameters.writes_motion != 0) {
-			let motion: vec2f = background_motion(
-				material_evaluation.motion_parameters.background_to_previous_clip,
-				material_evaluation.motion_parameters.jitter,
-				coord,
-				vec2f(f32(extent.x), f32(extent.y))
-			);
-			write(material_evaluation.velocity_map, coord, vec4f(motion.x, motion.y, 0.0, 0.0));
-			write(material_evaluation.reactive_map, coord, zero);
+	when evaluation_index == NO_EVALUATION && coord.x < extent.x && coord.y < extent.y {
+		true => {
+			let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			write(material_evaluation.lit_map, coord, zero);
+			write(material_evaluation.diffuse_radiance_map, coord, zero);
+			write(material_evaluation.subsurface_albedo, coord, zero);
+			when material_evaluation.motion_parameters.writes_motion != 0 {
+				true => {
+					let motion: vec2f = background_motion(
+						material_evaluation.motion_parameters.background_to_previous_clip,
+						material_evaluation.motion_parameters.jitter,
+						coord,
+						vec2f(f32(extent.x), f32(extent.y))
+					);
+					write(material_evaluation.velocity_map, coord, vec4f(motion.x, motion.y, 0.0, 0.0));
+					write(material_evaluation.reactive_map, coord, zero);
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 }

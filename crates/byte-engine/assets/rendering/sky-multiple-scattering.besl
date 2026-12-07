@@ -55,8 +55,11 @@ main: fn (input: StageInput) -> void {
 			let ray_length: f32 = max(0.0, atmosphere_roots.y);
 			let ground_roots: vec2f = atmosphere_ray_sphere_roots(origin, direction, planet_center, ground_radius);
 			let hits_ground: bool = ground_roots.x <= ground_roots.y && ground_roots.x > 0.0;
-			if (hits_ground) {
-				ray_length = ground_roots.x;
+			when hits_ground {
+				true => {
+					ray_length = ground_roots.x;
+				}
+				false => {}
 			}
 
 			let throughput: vec3f = vec3f(1.0, 1.0, 1.0);
@@ -94,20 +97,23 @@ main: fn (input: StageInput) -> void {
 			}
 
 			// The ground reflects the sunlight that reaches it back into the atmosphere.
-			if (hits_ground) {
-				let ground_position: vec3f = origin + direction * ray_length;
-				let ground_normal: vec3f = normalize(ground_position - planet_center);
-				let sun_cosine: f32 = max(dot(ground_normal, sun_direction), 0.0);
-				let ground_sun_uv: vec2f = atmosphere_transmittance_uv(
-					ground_position,
-					sun_direction,
-					planet_center,
-					ground_radius,
-					atmosphere_radius
-				);
-				let sampled_ground_sun: vec4f = texture_lod(transmittance_lut, ground_sun_uv);
-				let ground_transmittance_to_sun: vec3f = vec3f(sampled_ground_sun.x, sampled_ground_sun.y, sampled_ground_sun.z);
-				second_order = second_order + throughput * ground_transmittance_to_sun * (sun_cosine * get_ground_albedo() / pi);
+			when hits_ground {
+				true => {
+					let ground_position: vec3f = origin + direction * ray_length;
+					let ground_normal: vec3f = normalize(ground_position - planet_center);
+					let sun_cosine: f32 = max(dot(ground_normal, sun_direction), 0.0);
+					let ground_sun_uv: vec2f = atmosphere_transmittance_uv(
+						ground_position,
+						sun_direction,
+						planet_center,
+						ground_radius,
+						atmosphere_radius
+					);
+					let sampled_ground_sun: vec4f = texture_lod(transmittance_lut, ground_sun_uv);
+					let ground_transmittance_to_sun: vec3f = vec3f(sampled_ground_sun.x, sampled_ground_sun.y, sampled_ground_sun.z);
+					second_order = second_order + throughput * ground_transmittance_to_sun * (sun_cosine * get_ground_albedo() / pi);
+				}
+				false => {}
 			}
 		}
 	}

@@ -15,35 +15,53 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 	let group: u32 = threadgroup_position();
 	let lane: u32 = input.thread_idx;
 	let entry: u32 = group * WORK_GROUP_ENTRIES + lane;
-	if (lane == 0) {
-		atomic_store(group_totals[0], 0);
-		atomic_store(group_totals[1], 0);
-	}
-	workgroup_barrier();
-
-	if (entry < push_constant.entry_count) {
-		let items: u32 = 0;
-		let instance: u32 = work_build.instance_list[entry];
-		if (instance != EMPTY_WORK_ITEM) {
-			let mesh: Mesh = work_build.meshes[instance];
-			if ((mesh.level & MESH_FLAG_HIDDEN) == 0) {
-				let meshlets: u32 = work_build.mesh_levels[mesh.level & MESH_LEVEL_MASK].meshlet_count;
-				if (meshlets > SHARED_INSTANCE_MESHLETS) {
-					// A large instance takes a workgroup for every 32 of its meshlets.
-					items = (meshlets + 31) / 32;
-					atomic_add(group_totals[0], items);
-				} else {
-					// A small instance's meshlets each take a lane of a workgroup they share.
-					items = meshlets << 16;
-					atomic_add(group_totals[1], meshlets);
-				}
-			}
+	when lane == 0 {
+		true => {
+			atomic_store(group_totals[0], 0);
+			atomic_store(group_totals[1], 0);
 		}
-		work_build.entry_items[entry] = items;
+		false => {}
+	}
+	workgroup_barrier();
+
+	when entry < push_constant.entry_count {
+		true => {
+			let items: u32 = 0;
+			let instance: u32 = work_build.instance_list[entry];
+			when instance != EMPTY_WORK_ITEM {
+				true => {
+					let mesh: Mesh = work_build.meshes[instance];
+					when (mesh.level & MESH_FLAG_HIDDEN) == 0 {
+						true => {
+							let meshlets: u32 = work_build.mesh_levels[mesh.level & MESH_LEVEL_MASK].meshlet_count;
+							when meshlets > SHARED_INSTANCE_MESHLETS {
+								true => {
+									// A large instance takes a workgroup for every 32 of its meshlets.
+									items = (meshlets + 31) / 32;
+									atomic_add(group_totals[0], items);
+								}
+								false => {
+									// A small instance's meshlets each take a lane of a workgroup they share.
+									items = meshlets << 16;
+									atomic_add(group_totals[1], meshlets);
+								}
+							}
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			work_build.entry_items[entry] = items;
+		}
+		false => {}
 	}
 
 	workgroup_barrier();
-	if (lane == 0) {
-		work_build.group_items[group] = vec2u(atomic_load(group_totals[0]), atomic_load(group_totals[1]));
+	when lane == 0 {
+		true => {
+			work_build.group_items[group] = vec2u(atomic_load(group_totals[0]), atomic_load(group_totals[1]));
+		}
+		false => {}
 	}
 }

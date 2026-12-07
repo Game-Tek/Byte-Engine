@@ -74,7 +74,7 @@ pub struct Generator<'p> {
 	minified: bool,
 	/// The stage being generated, which decides interpolation qualifiers and workgroup storage support.
 	stage: Stages,
-	match_break_depth: Option<usize>,
+	when_break_depth: Option<usize>,
 	/// The program's `task_payload` arrays, in declaration order, which become the members of one payload struct.
 	task_payloads: Vec<besl::NodeId>,
 	/// One bit per set position whose pipeline index constant is already declared.
@@ -92,7 +92,7 @@ impl<'p> Generator<'p> {
 			program,
 			minified: !cfg!(debug_assertions), // Minify by default in release mode
 			stage: Stages::Vertex,
-			match_break_depth: None,
+			when_break_depth: None,
 			task_payloads: Vec::new(),
 			declared_sets: 0,
 			declared_parameter_textures: 0,
@@ -863,8 +863,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 		}
 		string.push(')');
 	}
-	fn match_break_depth(&mut self) -> &mut Option<usize> {
-		&mut self.match_break_depth
+	fn when_break_depth(&mut self) -> &mut Option<usize> {
+		&mut self.when_break_depth
 	}
 	fn is_reserved_identifier(name: &str) -> bool {
 		reserved::is_reserved(name)

@@ -21,14 +21,20 @@ main: fn (input: StageInput) -> void {
 	let origin: vec3f = planet_center + vec3f(0.0, altitude, 0.0);
 	let direction: vec3f = vec3f(sqrt(max(0.0, 1.0 - zenith_cosine * zenith_cosine)), zenith_cosine, 0.0);
 	let atmosphere_roots: vec2f = atmosphere_ray_sphere_roots(origin, direction, planet_center, atmosphere_radius);
-	if (atmosphere_roots.x > atmosphere_roots.y || atmosphere_roots.y <= 0.0) {
-		write(transmittance_lut, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-		return;
+	when atmosphere_roots.x > atmosphere_roots.y || atmosphere_roots.y <= 0.0 {
+		true => {
+			write(transmittance_lut, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 	let ground_roots: vec2f = atmosphere_ray_sphere_roots(origin, direction, planet_center, ground_radius);
-	if (ground_roots.x <= ground_roots.y && ground_roots.y > 0.0 && zenith_cosine < 0.0) {
-		write(transmittance_lut, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
-		return;
+	when ground_roots.x <= ground_roots.y && ground_roots.y > 0.0 && zenith_cosine < 0.0 {
+		true => {
+			write(transmittance_lut, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 
 	let distance_through_atmosphere: f32 = atmosphere_roots.y;

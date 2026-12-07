@@ -55,86 +55,128 @@ material_evaluation_list: fn (input: StageInput) -> void {
 	let tile_pixel: bool = false;
 	let visibility_id: u32 = VISIBILITY_EMPTY;
 	let work_item: u32 = 0;
-	if (tile_threshold <= 64) {
-		let tiles: u32 = visibility_buffer.material_count.material_tiles[evaluation_index];
-		first_pixel = tiles;
-		let tile_entry: u32 = group * 2 + lane / 64;
-		if (tile_threshold == 64) {
-			// Only a tile wholly of this slot reaches the list, so every pixel of it lies inside the image and is this
-			// dispatch's to write. The threads after the tiles' take the pixels at their distance from them.
-			if (tile_entry < tiles) {
-				let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
-				pixel_coordinates = vec2u(
-					(u32(packed_tile.x) - 1) * 8 + lane % 8,
-					(u32(packed_tile.y) - 1) * 8 + (lane % 64) / 8
-				);
-				tile_pixel = true;
-			} else {
-				pixel_entry = pixel_entry - tiles * 64;
-			}
-		} else {
-			if (tile_entry < tiles) {
-				let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
-				let raw_tile: vec2u = vec2u(u32(packed_tile.x), u32(packed_tile.y));
-				let slot_pixel: vec2u = vec2u((raw_tile.x - 1) * 8 + lane % 8, (raw_tile.y - 1) * 8 + (lane % 64) / 8);
-				if (raw_tile.x != 0 && raw_tile.y != 0 && slot_pixel.x < image_extent.x && slot_pixel.y < image_extent.y) {
-					let tile_id: u32 = image_load_u32(visibility_buffer.visibility, slot_pixel);
-					// A tile holds the pixels of every slot that covers part of it; only this slot's are this
-					// dispatch's to write.
-					if (tile_id != VISIBILITY_EMPTY) {
-						let tile_item: u32 = visible_work_item(scene, tile_id);
-						if (scene.material_evaluations.evaluation_indices[scene.meshes[work_item_instance(tile_item)].material & MESH_MATERIAL_MASK] == evaluation_index) {
-							pixel_coordinates = slot_pixel;
+	when tile_threshold <= 64 {
+		true => {
+			let tiles: u32 = visibility_buffer.material_count.material_tiles[evaluation_index];
+			first_pixel = tiles;
+			let tile_entry: u32 = group * 2 + lane / 64;
+			when tile_threshold == 64 {
+				true => {
+					// Only a tile wholly of this slot reaches the list, so every pixel of it lies inside the image and is this
+					// dispatch's to write. The threads after the tiles' take the pixels at their distance from them.
+					when tile_entry < tiles {
+						true => {
+							let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
+							pixel_coordinates = vec2u(
+								(u32(packed_tile.x) - 1) * 8 + lane % 8,
+								(u32(packed_tile.y) - 1) * 8 + (lane % 64) / 8
+							);
 							tile_pixel = true;
-							visibility_id = tile_id;
-							work_item = tile_item;
+						}
+						false => {
+							pixel_entry = pixel_entry - tiles * 64;
 						}
 					}
 				}
-			}
-			// Every thread of the subgroup reaches the claim, so each idle thread takes one pixel. One atomic reserves
-			// the subgroup's pixels, and each idle thread takes the next after the idle threads before it. A claim past
-			// the slot's pixels finds no entry below and returns.
-			let idle: bool = !tile_pixel;
-			let idle_mask: vec4u = subgroup_ballot(idle);
-			let idle_rank: u32 = subgroup_exclusive_count(idle);
-			let claim_base: u32 = 0;
-			if (subgroup_ballot_any(idle_mask)) {
-				let leader: u32 = subgroup_ballot_find_lsb(idle_mask);
-				let leader_base: u32 = 0;
-				if (subgroup_lane_index() == leader) {
-					leader_base = atomic_add(
-						visibility_buffer.material_claims.material_claims[evaluation_index],
-						subgroup_ballot_count(idle_mask)
-					);
+				false => {
+					when tile_entry < tiles {
+						true => {
+							let packed_tile: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + tile_entry];
+							let raw_tile: vec2u = vec2u(u32(packed_tile.x), u32(packed_tile.y));
+							let slot_pixel: vec2u = vec2u((raw_tile.x - 1) * 8 + lane % 8, (raw_tile.y - 1) * 8 + (lane % 64) / 8);
+							when raw_tile.x != 0 && raw_tile.y != 0 && slot_pixel.x < image_extent.x && slot_pixel.y < image_extent.y {
+								true => {
+									let tile_id: u32 = image_load_u32(visibility_buffer.visibility, slot_pixel);
+									// A tile holds the pixels of every slot that covers part of it; only this slot's are this
+									// dispatch's to write.
+									when tile_id != VISIBILITY_EMPTY {
+										true => {
+											let tile_item: u32 = visible_work_item(scene, tile_id);
+											when scene.material_evaluations.evaluation_indices[scene.meshes[work_item_instance(tile_item)].material & MESH_MATERIAL_MASK] == evaluation_index {
+												true => {
+													pixel_coordinates = slot_pixel;
+													tile_pixel = true;
+													visibility_id = tile_id;
+													work_item = tile_item;
+												}
+												false => {}
+											}
+										}
+										false => {}
+									}
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+					// Every thread of the subgroup reaches the claim, so each idle thread takes one pixel. One atomic reserves
+					// the subgroup's pixels, and each idle thread takes the next after the idle threads before it. A claim past
+					// the slot's pixels finds no entry below and returns.
+					let idle: bool = !tile_pixel;
+					let idle_mask: vec4u = subgroup_ballot(idle);
+					let idle_rank: u32 = subgroup_exclusive_count(idle);
+					let claim_base: u32 = 0;
+					when subgroup_ballot_any(idle_mask) {
+						true => {
+							let leader: u32 = subgroup_ballot_find_lsb(idle_mask);
+							let leader_base: u32 = 0;
+							when subgroup_lane_index() == leader {
+								true => {
+									leader_base = atomic_add(
+										visibility_buffer.material_claims.material_claims[evaluation_index],
+										subgroup_ballot_count(idle_mask)
+									);
+								}
+								false => {}
+							}
+							claim_base = subgroup_broadcast_u32(leader_base, leader);
+						}
+						false => {}
+					}
+					pixel_entry = claim_base + idle_rank;
 				}
-				claim_base = subgroup_broadcast_u32(leader_base, leader);
 			}
-			pixel_entry = claim_base + idle_rank;
 		}
+		false => {}
 	}
-	if (!tile_pixel) {
-		if (pixel_entry >= pixels) {
-			return;
+	when !tile_pixel {
+		true => {
+			when pixel_entry >= pixels {
+				true => {
+					return;
+				}
+				false => {}
+			}
+			let packed_coordinates: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + first_pixel + pixel_entry];
+			let raw_coordinates: vec2u = vec2u(
+				u32(packed_coordinates.x),
+				u32(packed_coordinates.y)
+			);
+			when raw_coordinates.x == 0 || raw_coordinates.y == 0 {
+				true => {
+					return;
+				}
+				false => {}
+			}
+			pixel_coordinates = raw_coordinates - vec2u(1, 1);
+			when pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y {
+				true => {
+					return;
+				}
+				false => {}
+			}
 		}
-		let packed_coordinates: vec2u16 = visibility_buffer.pixel_mapping.pixel_mapping[offset + first_pixel + pixel_entry];
-		let raw_coordinates: vec2u = vec2u(
-			u32(packed_coordinates.x),
-			u32(packed_coordinates.y)
-		);
-		if (raw_coordinates.x == 0 || raw_coordinates.y == 0) {
-			return;
-		}
-		pixel_coordinates = raw_coordinates - vec2u(1, 1);
-		if (pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y) {
-			return;
-		}
+		false => {}
 	}
 	// Only the slot test below 64 reads an ID before this, so in the other shapes the compiler folds the test away and
 	// every thread reads it here. A listed pixel always holds a drawn triangle.
-	if (visibility_id == VISIBILITY_EMPTY) {
-		visibility_id = image_load_u32(visibility_buffer.visibility, pixel_coordinates);
-		work_item = visible_work_item(scene, visibility_id);
+	when visibility_id == VISIBILITY_EMPTY {
+		true => {
+			visibility_id = image_load_u32(visibility_buffer.visibility, pixel_coordinates);
+			work_item = visible_work_item(scene, visibility_id);
+		}
+		false => {}
 	}
 	let instance_index: u32 = work_item_instance(work_item);
 	let mesh: Mesh = scene.meshes[instance_index];
@@ -151,20 +193,26 @@ material_evaluation_list: fn (input: StageInput) -> void {
 /// pixels read no window. Every thread reaches the barrier, those past the image's edge too.
 pub(crate) const MATERIAL_EVALUATION_TILE_WINDOW_SOURCE: &str = r#"
 material_evaluation_tile_window: fn (input: StageInput) -> void {
-	if (push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3) {
-		if (input.thread_idx < 36) {
-			let window_extent: vec2u = texture_size(material_evaluation.indirect_diffuse_history);
-			let window_origin: vec2u = indirect_diffuse_window_origin(input.thread_id, image_size(material_evaluation.lit_map), window_extent);
-			let window_texel: vec2u = vec2u(
-				min(window_origin.x + input.thread_idx % 6, window_extent.x - 1),
-				min(window_origin.y + input.thread_idx / 6, window_extent.y - 1)
-			);
-			// The same three images, at the same precision, as the taps of `sample_screen_space_indirect_diffuse`.
-			tile_indirect_depths[input.thread_idx] = fetch(material_evaluation.depth_pyramid, window_texel).x;
-			let window_normal: vec4f = fetch(material_evaluation.indirect_diffuse_normals, window_texel);
-			tile_indirect_normals[input.thread_idx] = vec2f(window_normal.x, window_normal.y);
-			tile_indirect_lights[input.thread_idx] = fetch(material_evaluation.indirect_diffuse_history, window_texel);
+	when push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3 {
+		true => {
+			when input.thread_idx < 36 {
+				true => {
+					let window_extent: vec2u = texture_size(material_evaluation.indirect_diffuse_history);
+					let window_origin: vec2u = indirect_diffuse_window_origin(input.thread_id, image_size(material_evaluation.lit_map), window_extent);
+					let window_texel: vec2u = vec2u(
+						min(window_origin.x + input.thread_idx % 6, window_extent.x - 1),
+						min(window_origin.y + input.thread_idx / 6, window_extent.y - 1)
+					);
+					// The same three images, at the same precision, as the taps of `sample_screen_space_indirect_diffuse`.
+					tile_indirect_depths[input.thread_idx] = fetch(material_evaluation.depth_pyramid, window_texel).x;
+					let window_normal: vec4f = fetch(material_evaluation.indirect_diffuse_normals, window_texel);
+					tile_indirect_normals[input.thread_idx] = vec2f(window_normal.x, window_normal.y);
+					tile_indirect_lights[input.thread_idx] = fetch(material_evaluation.indirect_diffuse_history, window_texel);
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	workgroup_barrier();
 }
@@ -178,29 +226,41 @@ pub(crate) const MATERIAL_EVALUATION_TILE_SOURCE: &str = r#"
 material_evaluation_tile: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.thread_id;
 	let image_extent: vec2u = image_size(visibility_buffer.visibility);
-	if (pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y) {
-		return;
+	when pixel_coordinates.x >= image_extent.x || pixel_coordinates.y >= image_extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let visibility_id: u32 = image_load_u32(visibility_buffer.visibility, pixel_coordinates);
-	if (visibility_id == VISIBILITY_EMPTY) {
-		if (clears_background) {
-			let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-			write(material_evaluation.lit_map, pixel_coordinates, zero);
-			write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
-			write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
-			// No evaluation writes the background's motion, so this shader writes it and clears its reactive mask.
-			if (material_evaluation.motion_parameters.writes_motion != 0) {
-				let motion: vec2f = background_motion(
-					material_evaluation.motion_parameters.background_to_previous_clip,
-					material_evaluation.motion_parameters.jitter,
-					pixel_coordinates,
-					vec2f(f32(image_extent.x), f32(image_extent.y))
-				);
-				write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
-				write(material_evaluation.reactive_map, pixel_coordinates, zero);
+	when visibility_id == VISIBILITY_EMPTY {
+		true => {
+			when clears_background {
+				true => {
+					let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+					write(material_evaluation.lit_map, pixel_coordinates, zero);
+					write(material_evaluation.diffuse_radiance_map, pixel_coordinates, zero);
+					write(material_evaluation.subsurface_albedo, pixel_coordinates, zero);
+					// No evaluation writes the background's motion, so this shader writes it and clears its reactive mask.
+					when material_evaluation.motion_parameters.writes_motion != 0 {
+						true => {
+							let motion: vec2f = background_motion(
+								material_evaluation.motion_parameters.background_to_previous_clip,
+								material_evaluation.motion_parameters.jitter,
+								pixel_coordinates,
+								vec2f(f32(image_extent.x), f32(image_extent.y))
+							);
+							write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
+							write(material_evaluation.reactive_map, pixel_coordinates, zero);
+						}
+						false => {}
+					}
+				}
+				false => {}
 			}
+			return;
 		}
-		return;
+		false => {}
 	}
 	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
 	let work_item: u32 = visible_work_item(scene, visibility_id);
@@ -215,8 +275,11 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 /// lowest bit of this shader's arm keys, which `uber_arm_key` sets for translucent materials alone.
 pub(crate) const MATERIAL_EVALUATION_TILE_KIND_SOURCE: &str = r#"
 material_evaluation_tile_kind: fn () -> void {
-	if ((material_arm & 1) != translucent_arm_bit) {
-		return;
+	when (material_arm & 1) != translucent_arm_bit {
+		true => {
+			return;
+		}
+		false => {}
 	}
 }
 "#;
@@ -250,32 +313,35 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	// Non-deformed meshlets pack quantized position, UV, and octahedral normal into 16-byte `meshlet_vertices`
 	// records in meshlet-local order: 3 coalesced 128-bit loads replace `vertex_indices` + 3 scattered attribute
 	// buffers (positions, normals, UVs). Deformed instances fall back to the indexed vertex streams.
-	if (use_local_vertices) {
-		let local_base: u32 = meshlet.primitive_offset;
-		let p0: u32 = u32(scene.primitive_indices[primitive_index_base]);
-		let p1: u32 = u32(scene.primitive_indices[primitive_index_base + 1]);
-		let p2: u32 = u32(scene.primitive_indices[primitive_index_base + 2]);
-		let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
-		let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
-		let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
-		let level_sphere: vec4f = level.bounding_sphere;
-		position0 = meshlet_vertex_position_in_sphere(local0, level_sphere);
-		position1 = meshlet_vertex_position_in_sphere(local1, level_sphere);
-		position2 = meshlet_vertex_position_in_sphere(local2, level_sphere);
-		encoded_normal0 = local0.normal;
-		encoded_normal1 = local1.normal;
-		encoded_normal2 = local2.normal;
-		encoded_uv0 = local0.uv;
-		encoded_uv1 = local1.uv;
-		encoded_uv2 = local2.uv;
-	} else {
-		triangle_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
-		position0 = scene.vertex_positions[triangle_vertex_indices[0]];
-		position1 = scene.vertex_positions[triangle_vertex_indices[1]];
-		position2 = scene.vertex_positions[triangle_vertex_indices[2]];
-		encoded_normal0 = scene.vertex_normals[triangle_vertex_indices[0]];
-		encoded_normal1 = scene.vertex_normals[triangle_vertex_indices[1]];
-		encoded_normal2 = scene.vertex_normals[triangle_vertex_indices[2]];
+	when use_local_vertices {
+		true => {
+			let local_base: u32 = meshlet.primitive_offset;
+			let p0: u32 = u32(scene.primitive_indices[primitive_index_base]);
+			let p1: u32 = u32(scene.primitive_indices[primitive_index_base + 1]);
+			let p2: u32 = u32(scene.primitive_indices[primitive_index_base + 2]);
+			let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
+			let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
+			let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
+			let level_sphere: vec4f = level.bounding_sphere;
+			position0 = meshlet_vertex_position_in_sphere(local0, level_sphere);
+			position1 = meshlet_vertex_position_in_sphere(local1, level_sphere);
+			position2 = meshlet_vertex_position_in_sphere(local2, level_sphere);
+			encoded_normal0 = local0.normal;
+			encoded_normal1 = local1.normal;
+			encoded_normal2 = local2.normal;
+			encoded_uv0 = local0.uv;
+			encoded_uv1 = local1.uv;
+			encoded_uv2 = local2.uv;
+		}
+		false => {
+			triangle_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+			position0 = scene.vertex_positions[triangle_vertex_indices[0]];
+			position1 = scene.vertex_positions[triangle_vertex_indices[1]];
+			position2 = scene.vertex_positions[triangle_vertex_indices[2]];
+			encoded_normal0 = scene.vertex_normals[triangle_vertex_indices[0]];
+			encoded_normal1 = scene.vertex_normals[triangle_vertex_indices[1]];
+			encoded_normal2 = scene.vertex_normals[triangle_vertex_indices[2]];
+		}
 	}
 	let model_space_vertex_positions: vec4f[3] = vec4f[3](
 		vec4f(position0.x, position0.y, position0.z, 1.0),
@@ -347,8 +413,11 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	// Only double-sided materials rasterize back faces, so only they need the check.
-	if ((mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0) {
-		N = facing_normal(N, V, world_edge1, world_edge2);
+	when (mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+		true => {
+			N = facing_normal(N, V, world_edge1, world_edge2);
+		}
+		false => {}
 	}
 	// Shading reads the view vector and the interpolated normal at half precision. The triangle normal below stays
 	// at full precision for reflection visibility and the world-space ray offset.
@@ -357,8 +426,11 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	// Reflection visibility and ray offsets follow the triangle plane, not its interpolated shading normals.
 	// Point toward the camera so a visible back face of a double-sided surface offsets into the visible half-space.
 	let geometric_normal: vec3f = normalize(cross(world_edge1, world_edge2));
-	if (dot(geometric_normal, V) < 0.0) {
-		geometric_normal = geometric_normal * (0.0 - 1.0);
+	when dot(geometric_normal, V) < 0.0 {
+		true => {
+			geometric_normal = geometric_normal * (0.0 - 1.0);
+		}
+		false => {}
 	}
 }
 "#;
@@ -372,35 +444,41 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 /// both alike and a still surface shows no motion. See the temporal antialiasing design note.
 pub(crate) const MATERIAL_EVALUATION_MOTION_SOURCE: &str = r#"
 material_evaluation_motion: fn () -> void {
-	if (material_evaluation.motion_parameters.writes_motion != 0) {
-		let model_point: vec3f = position0 + barycentric.x * (position1 - position0) + barycentric.y * (position2 - position0);
-		let previous_model_point: vec3f = model_point;
-		// Skinning and displacement keep each deformed vertex's previous position; deformed instances read the indexed
-		// streams, so the triangle's vertex indices are set.
-		if ((mesh.level & MESH_FLAG_DEFORMED) != 0) {
-			let previous0: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[0]];
-			let previous1: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[1]];
-			let previous2: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[2]];
-			previous_model_point = previous0 + barycentric.x * (previous1 - previous0) + barycentric.y * (previous2 - previous0);
+	when material_evaluation.motion_parameters.writes_motion != 0 {
+		true => {
+			let model_point: vec3f = position0 + barycentric.x * (position1 - position0) + barycentric.y * (position2 - position0);
+			let previous_model_point: vec3f = model_point;
+			// Skinning and displacement keep each deformed vertex's previous position; deformed instances read the indexed
+			// streams, so the triangle's vertex indices are set.
+			when (mesh.level & MESH_FLAG_DEFORMED) != 0 {
+				true => {
+					let previous0: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[0]];
+					let previous1: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[1]];
+					let previous2: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[2]];
+					previous_model_point = previous0 + barycentric.x * (previous1 - previous0) + barycentric.y * (previous2 - previous0);
+				}
+				false => {}
+			}
+			// The jittered clip positions of the triangle's corners are linear in its points, so the same barycentrics place
+			// the point on them; the previous frame's stored transform turns it in one product.
+			let jittered_clip: vec4f = clip_vertex_position0 + barycentric.x * (clip_vertex_position1 - clip_vertex_position0)
+				+ barycentric.y * (clip_vertex_position2 - clip_vertex_position0);
+			let clip_before: mat4f = previous_clip_from_model(
+				material_evaluation.motion_parameters.previous_transforms_valid,
+				material_evaluation.previous_clip_transforms[instance_index],
+				material_evaluation.motion_parameters.previous_view_projection,
+				model
+			);
+			let motion: vec2f = surface_motion(
+				jittered_clip,
+				material_evaluation.motion_parameters.jitter,
+				clip_before * vec4f(previous_model_point.x, previous_model_point.y, previous_model_point.z, 1.0),
+				vec2f(f32(image_extent.x), f32(image_extent.y))
+			);
+			write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
+			write(material_evaluation.reactive_map, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
 		}
-		// The jittered clip positions of the triangle's corners are linear in its points, so the same barycentrics place
-		// the point on them; the previous frame's stored transform turns it in one product.
-		let jittered_clip: vec4f = clip_vertex_position0 + barycentric.x * (clip_vertex_position1 - clip_vertex_position0)
-			+ barycentric.y * (clip_vertex_position2 - clip_vertex_position0);
-		let clip_before: mat4f = previous_clip_from_model(
-			material_evaluation.motion_parameters.previous_transforms_valid,
-			material_evaluation.previous_clip_transforms[instance_index],
-			material_evaluation.motion_parameters.previous_view_projection,
-			model
-		);
-		let motion: vec2f = surface_motion(
-			jittered_clip,
-			material_evaluation.motion_parameters.jitter,
-			clip_before * vec4f(previous_model_point.x, previous_model_point.y, previous_model_point.z, 1.0),
-			vec2f(f32(image_extent.x), f32(image_extent.y))
-		);
-		write(material_evaluation.velocity_map, pixel_coordinates, vec4f(motion.x, motion.y, 0.0, 0.0));
-		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+		false => {}
 	}
 }
 "#;
@@ -414,8 +492,11 @@ material_evaluation_motion: fn () -> void {
 pub(crate) const FACING_NORMAL_SOURCE: &str = r#"
 facing_normal: fn (normal: vec3f, to_camera: vec3f, surface_vector0: vec3f, surface_vector1: vec3f) -> vec3f {
 	let surface_normal: vec3f = cross(surface_vector0, surface_vector1);
-	if (dot(surface_normal, to_camera) * dot(surface_normal, normal) < 0.0) {
-		return normal * (0.0 - 1.0);
+	when dot(surface_normal, to_camera) * dot(surface_normal, normal) < 0.0 {
+		true => {
+			return normal * (0.0 - 1.0);
+		}
+		false => {}
 	}
 	return normal;
 }
@@ -482,8 +563,11 @@ pub(crate) const FAST_ACOS_SOURCE: &str = r#"
 fast_acos: fn (x: f32) -> f32 {
 	let magnitude: f32 = abs(x);
 	let result: f32 = (1.57079632679 - 0.156583 * magnitude) * sqrt(1.0 - magnitude);
-	if (x < 0.0) {
-		return 3.14159265359 - result;
+	when x < 0.0 {
+		true => {
+			return 3.14159265359 - result;
+		}
+		false => {}
 	}
 	return result;
 }
@@ -508,12 +592,18 @@ cone_specular_occlusion: fn (bent_normal: vec3f, reflection: vec3f, visibility: 
 	// The cap of the smaller cone, which is all the two can share.
 	let smaller_cap: f32 = 6.28318530718 * (1.0 - max(visibility_cos, lobe_cos));
 	let shared: f32 = 0.0;
-	if (separation <= difference) {
-		shared = smaller_cap;
-	} else {
-		if (separation < visibility_angle + lobe_angle) {
-			let overlap: f32 = 1.0 - clamp((separation - difference) / max(visibility_angle + lobe_angle - difference, 0.0001), 0.0, 1.0);
-			shared = smoothstep(0.0, 1.0, overlap) * smaller_cap;
+	when separation <= difference {
+		true => {
+			shared = smaller_cap;
+		}
+		false => {
+			when separation < visibility_angle + lobe_angle {
+				true => {
+					let overlap: f32 = 1.0 - clamp((separation - difference) / max(visibility_angle + lobe_angle - difference, 0.0001), 0.0, 1.0);
+					shared = smoothstep(0.0, 1.0, overlap) * smaller_cap;
+				}
+				false => {}
+			}
 		}
 	}
 	return clamp(shared / (6.28318530718 * (1.0 - lobe_cos)), 0.0, 1.0);
@@ -623,12 +713,15 @@ direct_specular: fn (
 pub(crate) const MATERIAL_EVALUATION_BLENDED_SUN_SOURCE: &str = r#"
 material_evaluation_blended_sun: fn () -> void {
 	let first_sun_visibility: f16 = 1.0;
-	if (transparent) {
-		first_sun_visibility = f16(resolve_blended_sun_shadow(
-			scene, directional_shadows, 0,
-			world_space_vertex_position, perspective_w,
-			position_derivative_x, position_derivative_y, geometric_normal
-		));
+	when transparent {
+		true => {
+			first_sun_visibility = f16(resolve_blended_sun_shadow(
+				scene, directional_shadows, 0,
+				world_space_vertex_position, perspective_w,
+				position_derivative_x, position_derivative_y, geometric_normal
+			));
+		}
+		false => {}
 	}
 }
 "#;
@@ -637,10 +730,13 @@ pub(crate) const MATERIAL_EVALUATION_UV_SOURCE: &str = r#"
 material_evaluation_uv: fn () -> void {
 	// Runtime UVs use half-float storage and are expanded only for materials that sample them. Non-deformed meshlets
 	// already loaded `encoded_uv0..2` from `meshlet_vertices`; only deformed instances read `scene.vertex_uvs`.
-	if (!use_local_vertices) {
-		encoded_uv0 = scene.vertex_uvs[triangle_vertex_indices[0]];
-		encoded_uv1 = scene.vertex_uvs[triangle_vertex_indices[1]];
-		encoded_uv2 = scene.vertex_uvs[triangle_vertex_indices[2]];
+	when !use_local_vertices {
+		true => {
+			encoded_uv0 = scene.vertex_uvs[triangle_vertex_indices[0]];
+			encoded_uv1 = scene.vertex_uvs[triangle_vertex_indices[1]];
+			encoded_uv2 = scene.vertex_uvs[triangle_vertex_indices[2]];
+		}
+		false => {}
 	}
 	let vertex_uv0: vec2f = decode_f16_vec2(encoded_uv0);
 	let uv_edge1: vec2f = decode_f16_vec2(encoded_uv1) - vertex_uv0;
@@ -762,77 +858,104 @@ material_evaluation_surface_resolve: fn () -> void {
 	// Below zero in alpha, no lightmap lights the pixel. Every `lightmap_*` statement is stripped when `baked_gi` is off.
 	let lightmap_enabled: bool = push_constant.indirect_diffuse == 3;
 	let lightmap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
-	if (!transparent) {
-		if (lightmap_enabled) {
-			// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
-			// branch samples `lightmaps`, so a project without lightmaps drops it.
-			let lightmap_slot: u32 = (mesh.level >> 26) & 31;
-			if (lightmap_slot != 0) {
-				let lightmap_vertex_indices: u32[3] = triangle_vertex_indices;
-				if (use_local_vertices) {
-					lightmap_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+	when !transparent {
+		true => {
+			when lightmap_enabled {
+				true => {
+					// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
+					// branch samples `lightmaps`, so a project without lightmaps drops it.
+					let lightmap_slot: u32 = (mesh.level >> 26) & 31;
+					when lightmap_slot != 0 {
+						true => {
+							let lightmap_vertex_indices: u32[3] = triangle_vertex_indices;
+							when use_local_vertices {
+								true => {
+									lightmap_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+								}
+								false => {}
+							}
+							// UNORM16 lightmap UVs, interpolated like the texture coordinates, then placed in the instance's rectangle.
+							let lightmap_scale: f32 = 1.0 / 65535.0;
+							let lightmap_encoded0: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[0]];
+							let lightmap_encoded1: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[1]];
+							let lightmap_encoded2: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[2]];
+							let lightmap_uv0: vec2f = vec2f(f32(u32(lightmap_encoded0.x)), f32(u32(lightmap_encoded0.y))) * lightmap_scale;
+							let lightmap_uv1: vec2f = vec2f(f32(u32(lightmap_encoded1.x)), f32(u32(lightmap_encoded1.y))) * lightmap_scale;
+							let lightmap_uv2: vec2f = vec2f(f32(u32(lightmap_encoded2.x)), f32(u32(lightmap_encoded2.y))) * lightmap_scale;
+							let lightmap_uv: vec2f = lightmap_uv0 + barycentric.x * (lightmap_uv1 - lightmap_uv0)
+								+ barycentric.y * (lightmap_uv2 - lightmap_uv0);
+							// The instance's rectangle, as 0.16 fixed-point scale and offset fractions of the lightmap.
+							let rectangle_scale: f32 = 1.0 / 65536.0;
+							let lightmap_texel_uv: vec2f = vec2f(
+								lightmap_uv.x * f32(mesh.surface.x & 65535) + f32(mesh.surface.y & 65535),
+								lightmap_uv.y * f32(mesh.surface.x >> 16) + f32(mesh.surface.y >> 16)
+							) * rectangle_scale;
+							// The lightmap has one level, so zero derivatives read it.
+							let lightmap_texel: vec4f = sample_texture_2d_array_grad(
+								scene.lightmaps, lightmap_slot - 1, lightmap_texel_uv, vec2f(0.0, 0.0), vec2f(0.0, 0.0)
+							);
+							// The bake stored irradiance over π in nits, not pre-exposed, holding the environment's light its paths
+							// reached, and in alpha the share of the paths that reached the environment.
+							lightmap_light = vec4f(lightmap_texel.x, lightmap_texel.y, lightmap_texel.z, clamp(lightmap_texel.w, 0.0, 1.0));
+						}
+						false => {}
+					}
 				}
-				// UNORM16 lightmap UVs, interpolated like the texture coordinates, then placed in the instance's rectangle.
-				let lightmap_scale: f32 = 1.0 / 65535.0;
-				let lightmap_encoded0: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[0]];
-				let lightmap_encoded1: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[1]];
-				let lightmap_encoded2: vec2u16 = scene.vertex_lightmap_uvs[lightmap_vertex_indices[2]];
-				let lightmap_uv0: vec2f = vec2f(f32(u32(lightmap_encoded0.x)), f32(u32(lightmap_encoded0.y))) * lightmap_scale;
-				let lightmap_uv1: vec2f = vec2f(f32(u32(lightmap_encoded1.x)), f32(u32(lightmap_encoded1.y))) * lightmap_scale;
-				let lightmap_uv2: vec2f = vec2f(f32(u32(lightmap_encoded2.x)), f32(u32(lightmap_encoded2.y))) * lightmap_scale;
-				let lightmap_uv: vec2f = lightmap_uv0 + barycentric.x * (lightmap_uv1 - lightmap_uv0)
-					+ barycentric.y * (lightmap_uv2 - lightmap_uv0);
-				// The instance's rectangle, as 0.16 fixed-point scale and offset fractions of the lightmap.
-				let rectangle_scale: f32 = 1.0 / 65536.0;
-				let lightmap_texel_uv: vec2f = vec2f(
-					lightmap_uv.x * f32(mesh.surface.x & 65535) + f32(mesh.surface.y & 65535),
-					lightmap_uv.y * f32(mesh.surface.x >> 16) + f32(mesh.surface.y >> 16)
-				) * rectangle_scale;
-				// The lightmap has one level, so zero derivatives read it.
-				let lightmap_texel: vec4f = sample_texture_2d_array_grad(
-					scene.lightmaps, lightmap_slot - 1, lightmap_texel_uv, vec2f(0.0, 0.0), vec2f(0.0, 0.0)
-				);
-				// The bake stored irradiance over π in nits, not pre-exposed, holding the environment's light its paths
-				// reached, and in alpha the share of the paths that reached the environment.
-				lightmap_light = vec4f(lightmap_texel.x, lightmap_texel.y, lightmap_texel.z, clamp(lightmap_texel.w, 0.0, 1.0));
+				false => {}
 			}
 		}
+		false => {}
 	}
 	let albedo_rgb: vec3f16 = vec3f16(albedo.x, albedo.y, albedo.z);
 	// Whether this pixel's diffuse light scatters; a transparent subsurface material doesn't.
 	let subsurface_scatters: bool = !transparent && subsurface_radius.x >= f16(0.0);
 	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
-	if (subsurface_scatters) {
-		diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+	when subsurface_scatters {
+		true => {
+			diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+		}
+		false => {}
 	}
 	// Light on the far side of a subsurface material crosses its thickness, losing what the scattering profile
 	// carries elsewhere, and enters weighted like the near side's light. A transparent subsurface material doesn't
 	// scatter, so the share it passes is the full albedo's.
-	if (subsurface_thickness >= f16(0.0)) {
-		translucency = diffuse_albedo_rgb
-			* burley_transmittance(subsurface_thickness, burley_distance(subsurface_radius, albedo_rgb));
+	when subsurface_thickness >= f16(0.0) {
+		true => {
+			translucency = diffuse_albedo_rgb
+				* burley_transmittance(subsurface_thickness, burley_distance(subsurface_radius, albedo_rgb));
+		}
+		false => {}
 	}
 	// A subsurface pixel leaves what the subsurface pass needs to shape its spread and color the result. Every other
 	// opaque pixel marks itself as not scattering when a frame has subsurface materials; when none are active, the
 	// subsurface pass does not run and these 62 MB/frame storage writes are skipped.
-	if (push_constant.subsurface_active) {
-		if (subsurface_scatters) {
-			let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
-			write(
-				material_evaluation.subsurface_shape,
-				pixel_coordinates,
-				vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
-			);
-			write(
-				material_evaluation.subsurface_albedo,
-				pixel_coordinates,
-				vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
-			);
-		} else {
-			if (!transparent) {
-				write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+	when push_constant.subsurface_active {
+		true => {
+			when subsurface_scatters {
+				true => {
+					let subsurface_distance: vec3f16 = burley_distance(subsurface_radius, albedo_rgb);
+					write(
+						material_evaluation.subsurface_shape,
+						pixel_coordinates,
+						vec4f(f32(subsurface_distance.x), f32(subsurface_distance.y), f32(subsurface_distance.z), 0.0)
+					);
+					write(
+						material_evaluation.subsurface_albedo,
+						pixel_coordinates,
+						vec4f(f32(diffuse_albedo_rgb.x), f32(diffuse_albedo_rgb.y), f32(diffuse_albedo_rgb.z), 1.0)
+					);
+				}
+				false => {
+					when !transparent {
+						true => {
+							write(material_evaluation.subsurface_albedo, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 0.0));
+						}
+						false => {}
+					}
+				}
 			}
 		}
+		false => {}
 	}
 }
 "#;
@@ -848,78 +971,105 @@ material_evaluation_suffix_direct: fn () -> void {
 	let screen_space_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
 	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
 	let adds_environment_diffuse: bool = true;
-	if (!transparent) {
-		if (lightmap_enabled) {
-			// A lit instance's lightmap light, which the surface resolve read, replaces the environment's diffuse light.
-			// Its alpha is the share of the texel's paths that reached the environment, which occludes its reflections as
-			// the rays' hit fraction does for the other sources, or below zero where no lightmap lights the pixel.
-			if (lightmap_light.w >= 0.0) {
-				screen_space_irradiance = vec3f(lightmap_light.x, lightmap_light.y, lightmap_light.z);
-				adds_environment_diffuse = false;
-				environment_visibility = lightmap_light.w;
+	when !transparent {
+		true => {
+			when lightmap_enabled {
+				true => {
+					// A lit instance's lightmap light, which the surface resolve read, replaces the environment's diffuse light.
+					// Its alpha is the share of the texel's paths that reached the environment, which occludes its reflections as
+					// the rays' hit fraction does for the other sources, or below zero where no lightmap lights the pixel.
+					when lightmap_light.w >= 0.0 {
+						true => {
+							screen_space_irradiance = vec3f(lightmap_light.x, lightmap_light.y, lightmap_light.z);
+							adds_environment_diffuse = false;
+							environment_visibility = lightmap_light.w;
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			when push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3 {
+				true => {
+					// SSGI and surfel GI both store their light in view space at half resolution. The pixel's own surface picks
+					// the history texels that lie on it. Alpha is the fraction of rays that hit, so the rest reach the
+					// environment.
+					// The surface in view space, made here so neither stays live through the material body.
+					let view_space_surface_position: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(
+						world_space_vertex_position.x,
+						world_space_vertex_position.y,
+						world_space_vertex_position.z,
+						1.0
+					);
+					// Surfel GI's ray-traced light is tested against the triangle's plane, with the nearest-depth fallback for
+					// a surface thinner than a history texel; SSGI's against the shading normal.
+					let surfel_gi: bool = push_constant.indirect_diffuse == 2;
+					let reconstruction_normal: vec3f = vec3f(base_normal);
+					when surfel_gi {
+						true => {
+							reconstruction_normal = geometric_normal;
+						}
+						false => {}
+					}
+					let view_space_normal: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(
+						reconstruction_normal.x,
+						reconstruction_normal.y,
+						reconstruction_normal.z,
+						0.0
+					);
+					let screen_space_indirect: vec4f = sample_screen_space_indirect_diffuse(
+						material_evaluation,
+						pixel_coordinates, image_extent, view_space_surface_position, view_space_normal, surfel_gi
+					);
+					// Both sources carry pre-exposed light through half-float images. Undo that scale before combining it
+					// with physical lighting, so the final exposure below applies exactly once.
+					screen_space_irradiance = vec3f(screen_space_indirect.x, screen_space_indirect.y, screen_space_indirect.z)
+						/ material_evaluation.lighting_data.exposure;
+					// Filter rounding can push the hit fraction past one. The clamp keeps the base of the specular fit's pow nonnegative.
+					environment_visibility = clamp(1.0 - screen_space_indirect.w, 0.0, 1.0);
+				}
+				false => {}
+			}
+			// The value 2 means surfel GI lit the frame, and its rays gathered the environment's light where they missed.
+			when push_constant.indirect_diffuse == 2 {
+				true => {
+					adds_environment_diffuse = false;
+				}
+				false => {}
+			}
+			when push_constant.ambient_occlusion != 0 {
+				true => {
+					let ambient_visibility: f32 = fetch(material_evaluation.ao, pixel_coordinates).x;
+					// Surfel, probe, and lightmap light already holds the occlusion their rays found, and `environment_visibility`
+					// is still the share of them that reached the environment, so ambient occlusion adds only what it finds beyond that.
+					when push_constant.indirect_diffuse == 2 || !adds_environment_diffuse {
+						true => {
+							screen_space_irradiance = screen_space_irradiance
+								* traced_light_occlusion(ambient_visibility, environment_visibility);
+						}
+						false => {}
+					}
+					// Both passes estimate the same visibility, so multiplying them would darken an occluder they both see
+					// twice. The smaller one keeps an occluder that only one of them resolves, such as a crease below SSGI's
+					// half resolution.
+					environment_visibility = min(environment_visibility, ambient_visibility);
+				}
+				false => {}
 			}
 		}
-		if (push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3) {
-			// SSGI and surfel GI both store their light in view space at half resolution. The pixel's own surface picks
-			// the history texels that lie on it. Alpha is the fraction of rays that hit, so the rest reach the
-			// environment.
-			// The surface in view space, made here so neither stays live through the material body.
-			let view_space_surface_position: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(
-				world_space_vertex_position.x,
-				world_space_vertex_position.y,
-				world_space_vertex_position.z,
-				1.0
-			);
-			// Surfel GI's ray-traced light is tested against the triangle's plane, with the nearest-depth fallback for
-			// a surface thinner than a history texel; SSGI's against the shading normal.
-			let surfel_gi: bool = push_constant.indirect_diffuse == 2;
-			let reconstruction_normal: vec3f = vec3f(base_normal);
-			if (surfel_gi) {
-				reconstruction_normal = geometric_normal;
-			}
-			let view_space_normal: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(
-				reconstruction_normal.x,
-				reconstruction_normal.y,
-				reconstruction_normal.z,
-				0.0
-			);
-			let screen_space_indirect: vec4f = sample_screen_space_indirect_diffuse(
-				material_evaluation,
-				pixel_coordinates, image_extent, view_space_surface_position, view_space_normal, surfel_gi
-			);
-			// Both sources carry pre-exposed light through half-float images. Undo that scale before combining it
-			// with physical lighting, so the final exposure below applies exactly once.
-			screen_space_irradiance = vec3f(screen_space_indirect.x, screen_space_indirect.y, screen_space_indirect.z)
-				/ material_evaluation.lighting_data.exposure;
-			// Filter rounding can push the hit fraction past one. The clamp keeps the base of the specular fit's pow nonnegative.
-			environment_visibility = clamp(1.0 - screen_space_indirect.w, 0.0, 1.0);
-		}
-		// The value 2 means surfel GI lit the frame, and its rays gathered the environment's light where they missed.
-		if (push_constant.indirect_diffuse == 2) {
-			adds_environment_diffuse = false;
-		}
-		if (push_constant.ambient_occlusion != 0) {
-			let ambient_visibility: f32 = fetch(material_evaluation.ao, pixel_coordinates).x;
-			// Surfel, probe, and lightmap light already holds the occlusion their rays found, and `environment_visibility`
-			// is still the share of them that reached the environment, so ambient occlusion adds only what it finds beyond that.
-			if (push_constant.indirect_diffuse == 2 || !adds_environment_diffuse) {
-				screen_space_irradiance = screen_space_irradiance
-					* traced_light_occlusion(ambient_visibility, environment_visibility);
-			}
-			// Both passes estimate the same visibility, so multiplying them would darken an occluder they both see
-			// twice. The smaller one keeps an occluder that only one of them resolves, such as a crease below SSGI's
-			// half resolution.
-			environment_visibility = min(environment_visibility, ambient_visibility);
-		}
+		false => {}
 	}
 	// Environment maps store arbitrary units; the intensity calibrates them to the lux their Environment requests.
 	// Skip the irradiance cubemap fetch on near-black albedo surfaces (e.g. water) and pure metals unless translucent.
 	let indirect_diffuse_radiance: vec3f = screen_space_irradiance;
 	let has_diffuse_response: bool = max(f32(albedo.x), max(f32(albedo.y), f32(albedo.z))) * (1.0 - f32(metalness)) > 0.0001
 		|| max(f32(translucency.x), max(f32(translucency.y), f32(translucency.z))) > 0.0;
-	if (adds_environment_diffuse && has_diffuse_response) {
-		indirect_diffuse_radiance = indirect_diffuse_radiance
-			+ sample_environment_irradiance(material_evaluation, vec3f(normal)) * (material_evaluation.lighting_data.environment_intensity * environment_visibility);
+	when adds_environment_diffuse && has_diffuse_response {
+		true => {
+			indirect_diffuse_radiance = indirect_diffuse_radiance
+				+ sample_environment_irradiance(material_evaluation, vec3f(normal)) * (material_evaluation.lighting_data.environment_intensity * environment_visibility);
+		}
+		false => {}
 	}
 	// The irradiance debug view sums every light's irradiance onto the indirect one; nothing else reads the sum, so a
 	// bake without debug views drops it with the gated additions below.
@@ -970,10 +1120,13 @@ material_evaluation_suffix_direct: fn () -> void {
 	let passes_light: bool = max(max(translucency.x, translucency.y), translucency.z) > 0.0;
 	// The environment lights the far side too, even where surfel GI or a lightmap holds its light for the near side:
 	// they, like screen-space and ray-traced light, gather the near side only, so they add nothing here.
-	if (passes_light) {
-		diffuse = diffuse + vec3f(indirect_translucency)
-			* sample_environment_irradiance(material_evaluation, vec3f(0.0, 0.0, 0.0) - vec3f(normal))
-			* (material_evaluation.lighting_data.environment_intensity * environment_visibility * f32(occlusion));
+	when passes_light {
+		true => {
+			diffuse = diffuse + vec3f(indirect_translucency)
+				* sample_environment_irradiance(material_evaluation, vec3f(0.0, 0.0, 0.0) - vec3f(normal))
+				* (material_evaluation.lighting_data.environment_intensity * environment_visibility * f32(occlusion));
+		}
+		false => {}
 	}
 	let specular: vec3f = vec3f(0.0, 0.0, 0.0);
 	// The light table lists its directional lights first. Every pixel visits all of them, so this loop is uniform
@@ -982,8 +1135,11 @@ material_evaluation_suffix_direct: fn () -> void {
 	// The sun visibility pass resolved every sun's shadow map and contact shadows for every opaque pixel, sun slot `s`
 	// in channel `s`, so the pixel's texel is read once for all of its suns.
 	let suns_visibility: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
-	if (!transparent && directional_light_count != 0) {
-		suns_visibility = fetch(material_evaluation.sun_visibility, pixel_coordinates);
+	when !transparent && directional_light_count != 0 {
+		true => {
+			suns_visibility = fetch(material_evaluation.sun_visibility, pixel_coordinates);
+		}
+		false => {}
 	}
 	for (let light_index: u32 = 0; light_index < directional_light_count; light_index = light_index + 1) {
 		// A sun keeps the direction its light travels in `position`.
@@ -992,8 +1148,11 @@ material_evaluation_suffix_direct: fn () -> void {
 		// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
 		let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
 		let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
-		if (blinds_weight <= 0.0) {
-			continue;
+		when blinds_weight <= 0.0 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 
 		let L_material: vec3f16 = vec3f16(L);
@@ -1001,54 +1160,87 @@ material_evaluation_suffix_direct: fn () -> void {
 		// side, where it lights only a surface that passes light.
 		let light_cosine: f16 = dot(normal, L_material);
 		let NdotL: f16 = max(light_cosine, f16(0.0));
-		if (passes_light && light_cosine < 0.0) {
-			NdotL = f16(0.0) - light_cosine;
+		when passes_light && light_cosine < 0.0 {
+			true => {
+				NdotL = f16(0.0) - light_cosine;
+			}
+			false => {}
 		}
-		if (NdotL <= 0.0) {
-			continue;
+		when NdotL <= 0.0 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 
 		let occlusion_factor: f16 = 1.0;
 		let shadow_view0: u32 = material_evaluation.lighting_data.lights[light_index].shadow_views[0];
-		if (shadow_view0 != 0) {
-			if (!transparent) {
-				let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-				let sun_visibility_value: f32 = suns_visibility.x;
-				if (sun_slot == 1) {
-					sun_visibility_value = suns_visibility.y;
-				} else if (sun_slot == 2) {
-					sun_visibility_value = suns_visibility.z;
-				} else if (sun_slot == 3) {
-					sun_visibility_value = suns_visibility.w;
-				}
-				occlusion_factor = f16(sun_visibility_value);
-			} else {
-				// The first shadowed sun's visibility was resolved before the material body.
-				occlusion_factor = first_sun_visibility;
-				// The bake removes this block from a project that shadows one sun, so its shaders hold one resolve.
-				if (directional_shadows.sun_parameters.later_suns != 0) {
-					let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-					if (sun_slot != 0) {
-						occlusion_factor = f16(resolve_blended_sun_shadow(
-							scene, directional_shadows, sun_slot,
-							world_space_vertex_position, perspective_w,
-							position_derivative_x, position_derivative_y, geometric_normal
-						));
+		when shadow_view0 != 0 {
+			true => {
+				when !transparent {
+					true => {
+						let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
+						let sun_visibility_value: f32 = suns_visibility.x;
+						when sun_slot == 1 {
+							true => {
+								sun_visibility_value = suns_visibility.y;
+							}
+							false => when sun_slot == 2 {
+								true => {
+									sun_visibility_value = suns_visibility.z;
+								}
+								false => when sun_slot == 3 {
+									true => {
+										sun_visibility_value = suns_visibility.w;
+									}
+									false => {}
+								}
+							}
+						}
+						occlusion_factor = f16(sun_visibility_value);
+					}
+					false => {
+						// The first shadowed sun's visibility was resolved before the material body.
+						occlusion_factor = first_sun_visibility;
+						// The bake removes this block from a project that shadows one sun, so its shaders hold one resolve.
+						when directional_shadows.sun_parameters.later_suns != 0 {
+							true => {
+								let sun_slot: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
+								when sun_slot != 0 {
+									true => {
+										occlusion_factor = f16(resolve_blended_sun_shadow(
+											scene, directional_shadows, sun_slot,
+											world_space_vertex_position, perspective_w,
+											position_derivative_x, position_derivative_y, geometric_normal
+										));
+									}
+									false => {}
+								}
+							}
+							false => {}
+						}
 					}
 				}
+				when occlusion_factor == 0.0 {
+					true => {
+						continue;
+					}
+					false => {}
+				}
 			}
-			if (occlusion_factor == 0.0) {
-				continue;
-			}
+			false => {}
 		}
 		let attenuation: f32 = blinds_weight;
 
 		// Light that crossed the surface left its specular share on the far face, so it adds diffuse light only.
-		if (passes_light && light_cosine < 0.0) {
-			diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
-				* material_evaluation.lighting_data.lights[light_index].color
-				* (attenuation * f32(NdotL * occlusion_factor));
-			continue;
+		when passes_light && light_cosine < 0.0 {
+			true => {
+				diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
+					* material_evaluation.lighting_data.lights[light_index].color
+					* (attenuation * f32(NdotL * occlusion_factor));
+				continue;
+			}
+			false => {}
 		}
 
 		let local_specular: vec3f = direct_specular(
@@ -1060,8 +1252,11 @@ material_evaluation_suffix_direct: fn () -> void {
 		diffuse = diffuse + vec3f(local_diffuse) * irradiance;
 		specular = specular + local_specular * irradiance;
 		// The irradiance view of `MATERIAL_DEBUG_VIEWS`.
-		if (push_constant.debug_view_irradiance) {
-			total_irradiance = total_irradiance + irradiance;
+		when push_constant.debug_view_irradiance {
+			true => {
+				total_irradiance = total_irradiance + irradiance;
+			}
+			false => {}
 		}
 	}
 }
@@ -1090,142 +1285,187 @@ material_evaluation_local_lights: fn () -> void {
 	// Local lights come after the suns. Visit only the ones the light-cluster pass bucketed into this pixel's cluster:
 	// 16 columns, 8 rows, and 24 depth slices that grow exponentially with view depth. Each cluster stores one bit per
 	// light-table entry, and never a sun's.
-	if (local_light_count > local_directional_light_count) {
-		let cluster_mask_base: u32 = light_cluster_of_pixel(
-			pixel_coordinates,
-			image_extent,
-			perspective_w,
-			material_evaluation.light_cluster_parameters.near,
-			material_evaluation.light_cluster_parameters.depth_slice_scale
-		) * 32;
-		let cluster_mask_word_count: u32 = (local_light_count + 31) >> 5;
+	when local_light_count > local_directional_light_count {
+		true => {
+			let cluster_mask_base: u32 = light_cluster_of_pixel(
+				pixel_coordinates,
+				image_extent,
+				perspective_w,
+				material_evaluation.light_cluster_parameters.near,
+				material_evaluation.light_cluster_parameters.depth_slice_scale
+			) * 32;
+			let cluster_mask_word_count: u32 = (local_light_count + 31) >> 5;
 
-		for (let mask_word: u32 = local_directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
-			// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
-			for (
-				let light_bits: u32 = material_evaluation.light_cluster_masks.words[cluster_mask_base + mask_word];
-				light_bits != 0;
-				light_bits = light_bits & (light_bits - 1)
-			) {
-				let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
-				let light_type: u32 = material_evaluation.lighting_data.lights[light_index].type;
-				let light_position: vec3f = material_evaluation.lighting_data.lights[light_index].position;
-				let surface_to_light: vec3f = light_position - world_space_vertex_position;
-				let distance_squared: f32 = dot(surface_to_light, surface_to_light);
-				if (distance_squared <= 0.0) {
-					continue;
-				}
-				let L: vec3f = surface_to_light * inversesqrt(distance_squared);
-				let attenuation: f32 = 1.0 / distance_squared;
-
-				// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
-				// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
-				let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
-				let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
-				if (blinds_weight <= 0.0) {
-					continue;
-				}
-
-				let L_material: vec3f16 = vec3f16(L);
-				// The cosine of the light on the side of the surface it lights. A negative cosine puts the light on the far
-				// side, where it lights only a surface that passes light.
-				let light_cosine: f16 = dot(normal, L_material);
-				let NdotL: f16 = max(light_cosine, f16(0.0));
-				if (passes_light && light_cosine < 0.0) {
-					NdotL = f16(0.0) - light_cosine;
-				}
-				if (NdotL <= 0.0) {
-					continue;
-				}
-
-				let occlusion_factor: f16 = 1.0;
-				// The cheap factors come first: the cone's falloff, then the IES profile's one texel. Either can drop the
-				// light, and then the shadow filter, which reads eight or sixteen texels, never runs.
-				if (light_type == 1) {
-					let cone_direction: vec3f16 = vec3f16(material_evaluation.lighting_data.lights[light_index].direction);
-					let cone_cosine: f16 = dot(cone_direction, vec3f16(0.0, 0.0, 0.0) - L_material);
-					let cone_factor: f16 = f16(cone_attenuation(
-						f32(cone_cosine),
-						material_evaluation.lighting_data.lights[light_index].cone_cosines.x,
-						material_evaluation.lighting_data.lights[light_index].cone_cosines.y
-					));
-					if (cone_factor <= 0.0) {
-						continue;
+			for (let mask_word: u32 = local_directional_light_count >> 5; mask_word < cluster_mask_word_count; mask_word = mask_word + 1) {
+				// Each pass takes the lowest remaining light and clears its bit, so `continue` moves on to the next light.
+				for (
+					let light_bits: u32 = material_evaluation.light_cluster_masks.words[cluster_mask_base + mask_word];
+					light_bits != 0;
+					light_bits = light_bits & (light_bits - 1)
+				) {
+					let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
+					let light_type: u32 = material_evaluation.lighting_data.lights[light_index].type;
+					let light_position: vec3f = material_evaluation.lighting_data.lights[light_index].position;
+					let surface_to_light: vec3f = light_position - world_space_vertex_position;
+					let distance_squared: f32 = dot(surface_to_light, surface_to_light);
+					when distance_squared <= 0.0 {
+						true => {
+							continue;
+						}
+						false => {}
 					}
-					attenuation = attenuation * f32(cone_factor);
-				}
-				if (material_evaluation.lighting_data.lights[light_index].ies_profile != 4294967295) {
-					let emission_direction: vec3f = vec3f(0.0, 0.0, 0.0) - L;
-					let profile_axis: vec3f = material_evaluation.lighting_data.lights[light_index].direction;
-					let intensity_factor: f32 = sample_ies_profile(
-						scene,
-						material_evaluation.lighting_data.lights[light_index].ies_profile,
-						emission_direction,
-						profile_axis,
-						material_evaluation.lighting_data.lights[light_index].ies_c0_tangent
+					let L: vec3f = surface_to_light * inversesqrt(distance_squared);
+					let attenuation: f32 = 1.0 / distance_squared;
+
+					// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
+					// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
+					let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
+					let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
+					when blinds_weight <= 0.0 {
+						true => {
+							continue;
+						}
+						false => {}
+					}
+
+					let L_material: vec3f16 = vec3f16(L);
+					// The cosine of the light on the side of the surface it lights. A negative cosine puts the light on the far
+					// side, where it lights only a surface that passes light.
+					let light_cosine: f16 = dot(normal, L_material);
+					let NdotL: f16 = max(light_cosine, f16(0.0));
+					when passes_light && light_cosine < 0.0 {
+						true => {
+							NdotL = f16(0.0) - light_cosine;
+						}
+						false => {}
+					}
+					when NdotL <= 0.0 {
+						true => {
+							continue;
+						}
+						false => {}
+					}
+
+					let occlusion_factor: f16 = 1.0;
+					// The cheap factors come first: the cone's falloff, then the IES profile's one texel. Either can drop the
+					// light, and then the shadow filter, which reads eight or sixteen texels, never runs.
+					when light_type == 1 {
+						true => {
+							let cone_direction: vec3f16 = vec3f16(material_evaluation.lighting_data.lights[light_index].direction);
+							let cone_cosine: f16 = dot(cone_direction, vec3f16(0.0, 0.0, 0.0) - L_material);
+							let cone_factor: f16 = f16(cone_attenuation(
+								f32(cone_cosine),
+								material_evaluation.lighting_data.lights[light_index].cone_cosines.x,
+								material_evaluation.lighting_data.lights[light_index].cone_cosines.y
+							));
+							when cone_factor <= 0.0 {
+								true => {
+									continue;
+								}
+								false => {}
+							}
+							attenuation = attenuation * f32(cone_factor);
+						}
+						false => {}
+					}
+					when material_evaluation.lighting_data.lights[light_index].ies_profile != 4294967295 {
+						true => {
+							let emission_direction: vec3f = vec3f(0.0, 0.0, 0.0) - L;
+							let profile_axis: vec3f = material_evaluation.lighting_data.lights[light_index].direction;
+							let intensity_factor: f32 = sample_ies_profile(
+								scene,
+								material_evaluation.lighting_data.lights[light_index].ies_profile,
+								emission_direction,
+								profile_axis,
+								material_evaluation.lighting_data.lights[light_index].ies_c0_tangent
+							);
+							when intensity_factor <= 0.0 {
+								true => {
+									continue;
+								}
+								false => {}
+							}
+							attenuation = attenuation * intensity_factor;
+						}
+						false => {}
+					}
+					let shadow_view_index: u32 = material_evaluation.lighting_data.lights[light_index].shadow_views[0];
+					when shadow_view_index != 0 {
+						true => {
+							let shadow_layer: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
+							let shadow_size_class: u32 = material_evaluation.lighting_data.lights[light_index].shadow_size_class;
+							when light_type == 0 {
+								true => {
+									// Size class `c` holds cube faces of `128 << c` texels per side; `shadow_layer` is the cube.
+									occlusion_factor = f16(sample_point_shadow(
+										scene,
+										material_evaluation.point_shadow_maps[shadow_size_class],
+										f32(128 << shadow_size_class),
+										shadow_view_index,
+										shadow_layer,
+										world_space_vertex_position,
+										light_position,
+										position_derivative_x,
+										position_derivative_y
+									));
+								}
+								false => when light_type == 1 {
+									true => {
+										occlusion_factor = f16(sample_cone_shadow(
+											scene,
+											material_evaluation.cone_shadow_maps[shadow_size_class],
+											shadow_view_index,
+											shadow_layer,
+											world_space_vertex_position,
+											position_derivative_x,
+											position_derivative_y
+										));
+									}
+									false => {}
+								}
+							}
+							when occlusion_factor == 0.0 {
+								true => {
+									continue;
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+
+					attenuation = attenuation * blinds_weight;
+
+					// Light that crossed the surface left its specular share on the far face, so it adds diffuse light only.
+					when passes_light && light_cosine < 0.0 {
+						true => {
+							diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
+								* material_evaluation.lighting_data.lights[light_index].color
+								* (attenuation * f32(NdotL * occlusion_factor));
+							continue;
+						}
+						false => {}
+					}
+
+					let local_specular: vec3f = direct_specular(
+						normal, V_material, L_material, NdotV, NdotL, F0, light_lobe_alpha, geometry_k, geometry_view
 					);
-					if (intensity_factor <= 0.0) {
-						continue;
+					let local_diffuse: vec3f16 = direct_diffuse_albedo * diffuse_transmission(NdotL, roughness);
+					let light_color: vec3f = material_evaluation.lighting_data.lights[light_index].color;
+					let irradiance: vec3f = light_color * (attenuation * f32(NdotL * occlusion_factor));
+					diffuse = diffuse + vec3f(local_diffuse) * irradiance;
+					specular = specular + local_specular * irradiance;
+					// The irradiance view of `MATERIAL_DEBUG_VIEWS`.
+					when push_constant.debug_view_irradiance {
+						true => {
+							total_irradiance = total_irradiance + irradiance;
+						}
+						false => {}
 					}
-					attenuation = attenuation * intensity_factor;
-				}
-				let shadow_view_index: u32 = material_evaluation.lighting_data.lights[light_index].shadow_views[0];
-				if (shadow_view_index != 0) {
-					let shadow_layer: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-					let shadow_size_class: u32 = material_evaluation.lighting_data.lights[light_index].shadow_size_class;
-					if (light_type == 0) {
-						// Size class `c` holds cube faces of `128 << c` texels per side; `shadow_layer` is the cube.
-						occlusion_factor = f16(sample_point_shadow(
-							scene,
-							material_evaluation.point_shadow_maps[shadow_size_class],
-							f32(128 << shadow_size_class),
-							shadow_view_index,
-							shadow_layer,
-							world_space_vertex_position,
-							light_position,
-							position_derivative_x,
-							position_derivative_y
-						));
-					} else if (light_type == 1) {
-						occlusion_factor = f16(sample_cone_shadow(
-							scene,
-							material_evaluation.cone_shadow_maps[shadow_size_class],
-							shadow_view_index,
-							shadow_layer,
-							world_space_vertex_position,
-							position_derivative_x,
-							position_derivative_y
-						));
-					}
-					if (occlusion_factor == 0.0) {
-						continue;
-					}
-				}
-
-				attenuation = attenuation * blinds_weight;
-
-				// Light that crossed the surface left its specular share on the far face, so it adds diffuse light only.
-				if (passes_light && light_cosine < 0.0) {
-					diffuse = diffuse + vec3f(direct_translucency * diffuse_transmission(NdotL, roughness))
-						* material_evaluation.lighting_data.lights[light_index].color
-						* (attenuation * f32(NdotL * occlusion_factor));
-					continue;
-				}
-
-				let local_specular: vec3f = direct_specular(
-					normal, V_material, L_material, NdotV, NdotL, F0, light_lobe_alpha, geometry_k, geometry_view
-				);
-				let local_diffuse: vec3f16 = direct_diffuse_albedo * diffuse_transmission(NdotL, roughness);
-				let light_color: vec3f = material_evaluation.lighting_data.lights[light_index].color;
-				let irradiance: vec3f = light_color * (attenuation * f32(NdotL * occlusion_factor));
-				diffuse = diffuse + vec3f(local_diffuse) * irradiance;
-				specular = specular + local_specular * irradiance;
-				// The irradiance view of `MATERIAL_DEBUG_VIEWS`.
-				if (push_constant.debug_view_irradiance) {
-					total_irradiance = total_irradiance + irradiance;
 				}
 			}
 		}
+		false => {}
 	}
 }
 "#;
@@ -1247,25 +1487,34 @@ material_evaluation_suffix_final: fn () -> void {
 	// A subsurface pixel leaves its diffuse light, less emission, for the subsurface pass to spread; the surface resolve
 	// wrote what the pass needs to shape the spread and color the result. SSGI rays then read the light the pixel would
 	// leave unscattered: the other square root of the albedo, applied in place.
-	if (subsurface_scatters) {
-		let subsurface_light: vec3f = diffuse - vec3f(emission);
-		let subsurface_exposed: vec3f = subsurface_light * material_evaluation.lighting_data.exposure;
-		write(
-			material_evaluation.subsurface_diffuse,
-			pixel_coordinates,
-			vec4f(subsurface_exposed.x, subsurface_exposed.y, subsurface_exposed.z, 1.0)
-		);
-		diffuse = vec3f(emission) + subsurface_light * vec3f(diffuse_albedo_rgb);
-	}
-	if (!transparent) {
-		if (push_constant.ssgi != 0) {
-			let diffuse_radiance: vec3f = diffuse * material_evaluation.lighting_data.exposure;
+	when subsurface_scatters {
+		true => {
+			let subsurface_light: vec3f = diffuse - vec3f(emission);
+			let subsurface_exposed: vec3f = subsurface_light * material_evaluation.lighting_data.exposure;
 			write(
-				material_evaluation.diffuse_radiance_map,
+				material_evaluation.subsurface_diffuse,
 				pixel_coordinates,
-				vec4f(diffuse_radiance.x, diffuse_radiance.y, diffuse_radiance.z, perspective_w)
+				vec4f(subsurface_exposed.x, subsurface_exposed.y, subsurface_exposed.z, 1.0)
 			);
+			diffuse = vec3f(emission) + subsurface_light * vec3f(diffuse_albedo_rgb);
 		}
+		false => {}
+	}
+	when !transparent {
+		true => {
+			when push_constant.ssgi != 0 {
+				true => {
+					let diffuse_radiance: vec3f = diffuse * material_evaluation.lighting_data.exposure;
+					write(
+						material_evaluation.diffuse_radiance_map,
+						pixel_coordinates,
+						vec4f(diffuse_radiance.x, diffuse_radiance.y, diffuse_radiance.z, perspective_w)
+					);
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 	// Visibility covers the cosine-weighted hemisphere, but a reflection gathers light from a lobe around the mirror
 	// direction that narrows as roughness falls: keep the share of that lobe the open directions let through.
@@ -1276,34 +1525,40 @@ material_evaluation_suffix_final: fn () -> void {
 	// bent normal, which is read only here, after the light loop, so neither its fetch nor its frame stays live through
 	// the lights, and rough pixels never read it.
 	let specular_occlusion: f32 = 0.0;
-	if (f32(roughness) >= 0.4) {
-		specular_occlusion = lagarde_specular_occlusion(f32(NdotV), environment_visibility, f32(roughness_alpha));
-	} else {
-		// Without ambient occlusion, the shading normal stands in for the mean open direction.
-		let bent_normal: vec3f = vec3f(normal);
-		if (!transparent && push_constant.ambient_occlusion != 0) {
-			// The half-resolution bent normal blends between texels. Its technique stores its two components across
-			// the view vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to
-			// world space, where the view's up axis and V rebuild it. The bent normal lies in the hemisphere around V,
-			// which gives its third component.
-			let encoded_bent_normal: vec4f = texture_lod(
-				material_evaluation.ambient_occlusion_bent_normal,
-				vec2f(
-					(f32(pixel_coordinates.x) + 0.5) / f32(image_extent.x),
-					(f32(pixel_coordinates.y) + 0.5) / f32(image_extent.y)
-				),
-				0.0
-			);
-			let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
-			let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
-			let view_up: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
-			let frame_t: vec3f = normalize(cross(view_up, V));
-			let frame_b: vec3f = cross(V, frame_t);
-			bent_normal = normalize(
-				frame_t * bent_x + frame_b * bent_y + V * sqrt(max(1.0 - bent_x * bent_x - bent_y * bent_y, 0.0))
-			);
+	when f32(roughness) >= 0.4 {
+		true => {
+			specular_occlusion = lagarde_specular_occlusion(f32(NdotV), environment_visibility, f32(roughness_alpha));
 		}
-		specular_occlusion = cone_specular_occlusion(bent_normal, reflection_direction, environment_visibility, f32(roughness_alpha));
+		false => {
+			// Without ambient occlusion, the shading normal stands in for the mean open direction.
+			let bent_normal: vec3f = vec3f(normal);
+			when !transparent && push_constant.ambient_occlusion != 0 {
+				true => {
+					// The half-resolution bent normal blends between texels. Its technique stores its two components across
+					// the view vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to
+					// world space, where the view's up axis and V rebuild it. The bent normal lies in the hemisphere around V,
+					// which gives its third component.
+					let encoded_bent_normal: vec4f = texture_lod(
+						material_evaluation.ambient_occlusion_bent_normal,
+						vec2f(
+							(f32(pixel_coordinates.x) + 0.5) / f32(image_extent.x),
+							(f32(pixel_coordinates.y) + 0.5) / f32(image_extent.y)
+						),
+						0.0
+					);
+					let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
+					let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
+					let view_up: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
+					let frame_t: vec3f = normalize(cross(view_up, V));
+					let frame_b: vec3f = cross(V, frame_t);
+					bent_normal = normalize(
+						frame_t * bent_x + frame_b * bent_y + V * sqrt(max(1.0 - bent_x * bent_x - bent_y * bent_y, 0.0))
+					);
+				}
+				false => {}
+			}
+			specular_occlusion = cone_specular_occlusion(bent_normal, reflection_direction, environment_visibility, f32(roughness_alpha));
+		}
 	}
 	// The split-sum reflectance toward the viewer, and the weight of reflected light, with the material occlusion that
 	// applies to indirect light.
@@ -1311,8 +1566,11 @@ material_evaluation_suffix_final: fn () -> void {
 	let specular_weight: vec3f = specular_reflectance * f32(occlusion);
 	// The subsurface pass adds a subsurface pixel's diffuse light once it has spread it, so the lit image holds only
 	// the light that doesn't scatter.
-	if (subsurface_scatters) {
-		diffuse = vec3f(emission);
+	when subsurface_scatters {
+		true => {
+			diffuse = vec3f(emission);
+		}
+		false => {}
 	}
 	// Everything but the reflected light is known before the trace, so fold transmission and horizon occlusion here
 	// instead of keeping `transmission`, `specular_reflectance`, and `geometric_normal` live across the ray march.
@@ -1336,25 +1594,31 @@ material_reflection_inline: fn () -> void {
 	// would only find the surface itself.
 	let max_reflection_roughness: f32 = material_evaluation.reflection_parameters.max_roughness;
 	let screen_space_reflection: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (f32(roughness) < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0) {
-		screen_space_reflection = trace_screen_space_reflection(
-			material_evaluation,
-			world_space_vertex_position,
-			geometric_normal,
-			reflection_direction,
-			perspective_w,
-			f32(roughness),
-			scene.views.views[push_constant.camera_view].view_projection
-		);
+	when f32(roughness) < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0 {
+		true => {
+			screen_space_reflection = trace_screen_space_reflection(
+				material_evaluation,
+				world_space_vertex_position,
+				geometric_normal,
+				reflection_direction,
+				perspective_w,
+				f32(roughness),
+				scene.views.views[push_constant.camera_view].view_projection
+			);
+		}
+		false => {}
 	}
 	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - f32(roughness)) * 5.0, 0.0, 1.0);
 	// Sample the environment after the screen-space trace so its radiance does not stay live through the march, and
 	// skip the cubemap fetch altogether where a clean screen-space hit replaces it completely.
 	let environment_specular: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (reflection_weight < 1.0) {
-		let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
-			* material_evaluation.lighting_data.environment_intensity;
-		environment_specular = reflection_radiance * environment_specular_weight;
+	when reflection_weight < 1.0 {
+		true => {
+			let reflection_radiance: vec3f = sample_environment_specular(material_evaluation, reflection_direction, f32(roughness))
+				* material_evaluation.lighting_data.environment_intensity;
+			environment_specular = reflection_radiance * environment_specular_weight;
+		}
+		false => {}
 	}
 	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
 		+ vec3f(screen_space_reflection.x, screen_space_reflection.y, screen_space_reflection.z) * reflection_weight;
@@ -1371,32 +1635,35 @@ material_reflection_inline: fn () -> void {
 /// out of `lit` so the composite adds it afterward.
 pub(crate) const MATERIAL_REFLECTION_TRANSPARENT_SOURCE: &str = r#"
 material_reflection_transparent: fn () -> void {
-	if (((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0) {
-		let half_pixel: vec2u = vec2u(pixel_coordinates.x >> 1, pixel_coordinates.y >> 1);
-		let oct_reflection: vec2f = octahedral_encode(reflection_direction);
-		let oct_normal: vec2f = octahedral_encode(geometric_normal);
-		write(
-			transparent_reflections.reflection_ray,
-			half_pixel,
-			vec4f(oct_reflection.x, oct_reflection.y, oct_normal.x, oct_normal.y)
-		);
-		let reflection_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
-		let specular_scale: f32 = reflection_alpha * material_evaluation.lighting_data.exposure;
-		write(
-			transparent_reflections.reflection_specular,
-			half_pixel,
-			vec4f(
-				specular_weight.x * specular_scale,
-				specular_weight.y * specular_scale,
-				specular_weight.z * specular_scale,
-				f32(roughness)
-			)
-		);
-		// The trace rebuilds the surface's position from its depth, which `Depth`, the opaque layer's, doesn't hold.
-		// Reverse-Z device depth is `numerator / w - offset`, and the prefix already interpolated 1/w at this pixel.
-		let surface_depth: f32 = material_evaluation.half_resolution_view.depth_unproject_numerator * inverse_w_at_pixel
-			- material_evaluation.half_resolution_view.depth_unproject_denominator_offset;
-		write(transparent_reflections.reflection_depth, half_pixel, vec4f(surface_depth, 0.0, 0.0, 0.0));
+	when ((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0 {
+		true => {
+			let half_pixel: vec2u = vec2u(pixel_coordinates.x >> 1, pixel_coordinates.y >> 1);
+			let oct_reflection: vec2f = octahedral_encode(reflection_direction);
+			let oct_normal: vec2f = octahedral_encode(geometric_normal);
+			write(
+				transparent_reflections.reflection_ray,
+				half_pixel,
+				vec4f(oct_reflection.x, oct_reflection.y, oct_normal.x, oct_normal.y)
+			);
+			let reflection_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
+			let specular_scale: f32 = reflection_alpha * material_evaluation.lighting_data.exposure;
+			write(
+				transparent_reflections.reflection_specular,
+				half_pixel,
+				vec4f(
+					specular_weight.x * specular_scale,
+					specular_weight.y * specular_scale,
+					specular_weight.z * specular_scale,
+					f32(roughness)
+				)
+			);
+			// The trace rebuilds the surface's position from its depth, which `Depth`, the opaque layer's, doesn't hold.
+			// Reverse-Z device depth is `numerator / w - offset`, and the prefix already interpolated 1/w at this pixel.
+			let surface_depth: f32 = material_evaluation.half_resolution_view.depth_unproject_numerator * inverse_w_at_pixel
+				- material_evaluation.half_resolution_view.depth_unproject_denominator_offset;
+			write(transparent_reflections.reflection_depth, half_pixel, vec4f(surface_depth, 0.0, 0.0, 0.0));
+		}
+		false => {}
 	}
 	let lit: vec3f = direct_and_diffuse * material_evaluation.lighting_data.exposure;
 	let exposed_irradiance: vec3f = total_irradiance * material_evaluation.lighting_data.exposure;
@@ -1415,15 +1682,18 @@ material_lit_storage_output: fn () -> void {
 /// premultiplied blending composite the transparent phase directly in tile memory.
 pub(crate) const MATERIAL_LIT_FRAGMENT_OUTPUT_SOURCE: &str = r#"
 material_lit_fragment_output: fn () -> void {
-	if (transparent) {
-		let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
-		// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
-		// more. The cap keeps a little history under opaque blends, which steadies their edges. The depth test keeps one
-		// blended surface at each pixel, so each pixel has one to write.
-		write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
-		lit_output = vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha);
-	} else {
-		lit_output = vec4f(lit.x, lit.y, lit.z, 1.0);
+	when transparent {
+		true => {
+			let source_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
+			// Blended light has no velocity of its own, so temporal antialiasing trusts its history less where it covers
+			// more. The cap keeps a little history under opaque blends, which steadies their edges. The depth test keeps one
+			// blended surface at each pixel, so each pixel has one to write.
+			write(material_evaluation.reactive_map, pixel_coordinates, vec4f(min(source_alpha, 0.9), 0.0, 0.0, 0.0));
+			lit_output = vec4f(lit.x * source_alpha, lit.y * source_alpha, lit.z * source_alpha, source_alpha);
+		}
+		false => {
+			lit_output = vec4f(lit.x, lit.y, lit.z, 1.0);
+		}
 	}
 }
 "#;

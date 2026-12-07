@@ -93,16 +93,22 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 	let local: vec2u = vec2u(input.thread_idx % CORTAO_WORKGROUP_SIDE, input.thread_idx / CORTAO_WORKGROUP_SIDE);
 	let pixel: vec2u = input.thread_id - local + cortao_deinterleave(input.thread_idx);
 	let extent: vec2u = image_size(cortao_set.ao_output);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	let center_packed: u32 = fetch(cortao_set.packed, pixel).x;
 	// The sky is fully open, and its bent normal is the view vector: zero across it.
-	if (center_packed == 0) {
-		write(cortao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-		write(cortao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
-		return;
+	when center_packed == 0 {
+		true => {
+			write(cortao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+			write(cortao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 	let linear_depth: f32 = uint_bits_to_float(center_packed);
 	let uv: vec2f = vec2f((f32(pixel.x) + 0.5) / f32(extent.x), (f32(pixel.y) + 0.5) / f32(extent.y));
@@ -113,8 +119,11 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 	// camera.
 	let stored_normal: vec3f = decode_stored_normal(fetch(cortao_set.normals, pixel));
 	let normal: vec3f = vec3f(stored_normal.x, stored_normal.y, -stored_normal.z);
-	if (dot(stored_normal, stored_normal) == 0.0) {
-		normal = view_direction;
+	when dot(stored_normal, stored_normal) == 0.0 {
+		true => {
+			normal = view_direction;
+		}
+		false => {}
 	}
 
 	// Three random numbers per pixel: the spiral's turn, how far each sample sits between its inner and outer radius,
@@ -144,8 +153,11 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 	// pixels, which cancels some of its error.
 	let circle_right: vec3f = cortao_basis_first(view_direction);
 	let circle_up: vec3f = cortao_basis_second(view_direction);
-	if ((random_x & 1) == 0) {
-		circle_right = -circle_right;
+	when (random_x & 1) == 0 {
+		true => {
+			circle_right = -circle_right;
+		}
+		false => {}
 	}
 	// A sample's 2D offset becomes a view-space point on the circle, then a texture coordinate. The turn and the radius
 	// fold into the circle's axes, and the projection into all three columns, so each sample costs three multiply-adds.
@@ -178,35 +190,44 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 		// Only a sample inside the search hemisphere occludes. The sky and reads past the screen have a depth of zero,
 		// which lies at the camera, outside it.
 		let distance_squared: f32 = dot(to_sample, to_sample);
-		if (distance_squared < radius * radius && dot(to_sample, normal) > 0.0) {
-			let inverse_distance: f32 = inversesqrt(distance_squared);
-			let direction: vec3f = to_sample * inverse_distance;
-			let sample_normal: vec3f = cortao_unpack_normal(sample_packed);
-			// A surface seen at a grazing angle covers less of the screen than it would face on, so its occluder grows
-			// to make up for it, up to a limit.
-			let slope_compensation: f32 = inversesqrt(max(dot(sample_normal, view_direction), CORTAO_MIN_SLOPE_COSINE));
-			// The occluder's radius as a chord on the unit sphere around the pixel.
-			let occluder_radius: f32 = (radius * scale.x) * (slope_compensation * inverse_distance);
-			if (dot(sample_normal, direction) < CORTAO_BACKFACE_THRESHOLD) {
-				// The occluder faces the pixel: move it one radius into its own surface, so a flat surface doesn't
-				// occlude itself.
-				let inset: f32 = -occluder_radius / max(1.0 - occluder_radius * occluder_radius * 0.5, 0.000001);
-				direction = normalize(direction + sample_normal * inset);
-			} else {
-				// The occluder faces away, as the back of a thin surface does. It can grow again, against light leaking
-				// through.
-				occluder_radius = occluder_radius * mix(1.0, slope_compensation, CORTAO_BACKFACE_BOOST);
-			}
+		when distance_squared < radius * radius && dot(to_sample, normal) > 0.0 {
+			true => {
+				let inverse_distance: f32 = inversesqrt(distance_squared);
+				let direction: vec3f = to_sample * inverse_distance;
+				let sample_normal: vec3f = cortao_unpack_normal(sample_packed);
+				// A surface seen at a grazing angle covers less of the screen than it would face on, so its occluder grows
+				// to make up for it, up to a limit.
+				let slope_compensation: f32 = inversesqrt(max(dot(sample_normal, view_direction), CORTAO_MIN_SLOPE_COSINE));
+				// The occluder's radius as a chord on the unit sphere around the pixel.
+				let occluder_radius: f32 = (radius * scale.x) * (slope_compensation * inverse_distance);
+				when dot(sample_normal, direction) < CORTAO_BACKFACE_THRESHOLD {
+					true => {
+						// The occluder faces the pixel: move it one radius into its own surface, so a flat surface doesn't
+						// occlude itself.
+						let inset: f32 = -occluder_radius / max(1.0 - occluder_radius * occluder_radius * 0.5, 0.000001);
+						direction = normalize(direction + sample_normal * inset);
+					}
+					false => {
+						// The occluder faces away, as the back of a thin surface does. It can grow again, against light leaking
+						// through.
+						occluder_radius = occluder_radius * mix(1.0, slope_compensation, CORTAO_BACKFACE_BOOST);
+					}
+				}
 
-			let ray_space: vec3f = vec3f(dot(direction, tangent), dot(direction, bitangent), dot(direction, normal));
-			// The sphere map has no texel for the direction straight into the surface.
-			if (ray_space.z > -0.99) {
-				let map_scale: f32 = inversesqrt(ray_space.z * 8.0 + 8.0);
-				blocked = blocked | texture_lod(
-					cortao_set.occluders,
-					vec3f(ray_space.x * map_scale + 0.5, ray_space.y * map_scale + 0.5, occluder_radius * CORTAO_RADIUS_TO_TABLE)
-				).x;
+				let ray_space: vec3f = vec3f(dot(direction, tangent), dot(direction, bitangent), dot(direction, normal));
+				// The sphere map has no texel for the direction straight into the surface.
+				when ray_space.z > -0.99 {
+					true => {
+						let map_scale: f32 = inversesqrt(ray_space.z * 8.0 + 8.0);
+						blocked = blocked | texture_lod(
+							cortao_set.occluders,
+							vec3f(ray_space.x * map_scale + 0.5, ray_space.y * map_scale + 0.5, occluder_radius * CORTAO_RADIUS_TO_TABLE)
+						).x;
+					}
+					false => {}
+				}
 			}
+			false => {}
 		}
 	}
 

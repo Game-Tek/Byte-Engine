@@ -53,8 +53,11 @@ previous_clip_from_model: fn (
 	previous_view_projection: mat4f,
 	model: mat4x3f
 ) -> mat4f {
-	if (previous_transforms_valid != 0 && dot(stored[0], stored[0]) != 0.0) {
-		return stored;
+	when previous_transforms_valid != 0 && dot(stored[0], stored[0]) != 0.0 {
+		true => {
+			return stored;
+		}
+		false => {}
 	}
 	return clip_from_model(previous_view_projection, model);
 }

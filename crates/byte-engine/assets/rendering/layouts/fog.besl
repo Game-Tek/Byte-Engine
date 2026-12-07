@@ -25,11 +25,17 @@ LEVEL_RAY_EXPONENT: const f32 = 0.01;
 // result is empty when its start is not below its end.
 clip_to_slab: fn (range: vec2f, direction: f32, low: f32, high: f32) -> vec2f {
 	// A ray parallel to the slab stays inside it, where the camera is, or outside it for its whole length.
-	if (abs(direction) < 0.000001) {
-		if (low > 0.0 || high < 0.0) {
-			return vec2f(0.0, 0.0);
+	when abs(direction) < 0.000001 {
+		true => {
+			when low > 0.0 || high < 0.0 {
+				true => {
+					return vec2f(0.0, 0.0);
+				}
+				false => {}
+			}
+			return range;
 		}
-		return range;
+		false => {}
 	}
 	let reciprocal: f32 = 1.0 / direction;
 	let first: f32 = low * reciprocal;
@@ -43,17 +49,26 @@ clip_to_slab: fn (range: vec2f, direction: f32, low: f32, high: f32) -> vec2f {
 // closed form: the clipped part is one straight segment. An unused or missed layer fills nothing.
 layer_segment: fn (layer: FogLayer, direction: vec3f, distance: f32) -> vec4f {
 	// Every pixel takes the same branch here, so skipping an unused layer costs nothing.
-	if (layer.shape.x <= 0.0) {
-		return vec4f(0.0, 0.0, 0.0, 0.0);
-	}
-	let range: vec2f = vec2f(0.0, distance);
-	if (layer.shape.w > 0.5) {
-		range = clip_to_slab(range, direction.x, layer.bounds_min.x, layer.bounds_max.x);
-		range = clip_to_slab(range, direction.y, layer.bounds_min.y, layer.bounds_max.y);
-		range = clip_to_slab(range, direction.z, layer.bounds_min.z, layer.bounds_max.z);
-		if (range.y <= range.x) {
+	when layer.shape.x <= 0.0 {
+		true => {
 			return vec4f(0.0, 0.0, 0.0, 0.0);
 		}
+		false => {}
+	}
+	let range: vec2f = vec2f(0.0, distance);
+	when layer.shape.w > 0.5 {
+		true => {
+			range = clip_to_slab(range, direction.x, layer.bounds_min.x, layer.bounds_max.x);
+			range = clip_to_slab(range, direction.y, layer.bounds_min.y, layer.bounds_max.y);
+			range = clip_to_slab(range, direction.z, layer.bounds_min.z, layer.bounds_max.z);
+			when range.y <= range.x {
+				true => {
+					return vec4f(0.0, 0.0, 0.0, 0.0);
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 	// Along the ray the density is density · e^(exponent − rate · t).
 	let rate: f32 = layer.shape.y * direction.y;
@@ -68,13 +83,19 @@ segment_fog: fn (segment: vec4f, t: f32) -> vec2f {
 	let change: f32 = segment.w * span;
 	let end_density: f32 = segment.z * exp(min(0.0 - change, MAX_EXPONENT));
 	let density: f32 = 0.0;
-	if (t >= segment.x && t <= segment.y) {
-		density = end_density;
+	when t >= segment.x && t <= segment.y {
+		true => {
+			density = end_density;
+		}
+		false => {}
 	}
 	// The density's integral is the difference of the two ends over the rate.
-	if (abs(change) < LEVEL_RAY_EXPONENT) {
-		// span · (1 − e^-change) / change, expanded to second order.
-		return vec2f(density, segment.z * span * (1.0 - change * 0.5 + change * change / 6.0));
+	when abs(change) < LEVEL_RAY_EXPONENT {
+		true => {
+			// span · (1 − e^-change) / change, expanded to second order.
+			return vec2f(density, segment.z * span * (1.0 - change * 0.5 + change * change / 6.0));
+		}
+		false => {}
 	}
 	return vec2f(density, (segment.z - end_density) / segment.w);
 }

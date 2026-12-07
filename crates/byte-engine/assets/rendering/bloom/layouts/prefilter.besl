@@ -78,30 +78,48 @@ weighted_average: fn (a: vec4f, b: vec4f, c: vec4f, d: vec4f) -> vec3f {
 // Returns the tile coordinate of ring block `index`: the even ring's top row, bottom row, left column, and right column,
 // then the odd blocks' left column and top row.
 ring_tile: fn (index: u32) -> vec2u {
-	if (index < 18) {
-		return vec2u(index * 2, 0);
+	when index < 18 {
+		true => {
+			return vec2u(index * 2, 0);
+		}
+		false => {}
 	}
-	if (index < 36) {
-		return vec2u((index - 18) * 2, BLOOM_EVEN_RING_LAST * 2);
+	when index < 36 {
+		true => {
+			return vec2u((index - 18) * 2, BLOOM_EVEN_RING_LAST * 2);
+		}
+		false => {}
 	}
-	if (index < 52) {
-		return vec2u(0, (index - 35) * 2);
+	when index < 52 {
+		true => {
+			return vec2u(0, (index - 35) * 2);
+		}
+		false => {}
 	}
-	if (index < 68) {
-		return vec2u(BLOOM_EVEN_RING_LAST * 2, (index - 51) * 2);
+	when index < 68 {
+		true => {
+			return vec2u(BLOOM_EVEN_RING_LAST * 2, (index - 51) * 2);
+		}
+		false => {}
 	}
-	if (index < 85) {
-		return vec2u(1, (index - 68) * 2 + 1);
+	when index < 85 {
+		true => {
+			return vec2u(1, (index - 68) * 2 + 1);
+		}
+		false => {}
 	}
 	return vec2u((index - 84) * 2 + 1, 1);
 }
 
 // Stores ring block `index`, whose tile coordinate is `tile`, into the even or odd grid.
 store_ring: fn (index: u32, tile: vec2u, block: vec4f) -> void {
-	if (index < BLOOM_EVEN_RING_BLOCKS) {
-		shared_even_blocks[(tile.y / 2) * BLOOM_EVEN_WIDTH + tile.x / 2] = vec4f16(block);
-	} else {
-		shared_odd_blocks[(tile.y / 2) * BLOOM_ODD_WIDTH + tile.x / 2] = vec4f16(block);
+	when index < BLOOM_EVEN_RING_BLOCKS {
+		true => {
+			shared_even_blocks[(tile.y / 2) * BLOOM_EVEN_WIDTH + tile.x / 2] = vec4f16(block);
+		}
+		false => {
+			shared_odd_blocks[(tile.y / 2) * BLOOM_ODD_WIDTH + tile.x / 2] = vec4f16(block);
+		}
 	}
 }
 

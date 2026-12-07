@@ -39,9 +39,12 @@ SSGI_DISOCCLUSION_TOLERANCE: const f32 = 0.05;
 // on a floor, both have the same depth, but the boot's normal and its distance from the floor's plane differ.
 // Without normals, it compares depth only.
 surface_weight: fn (center_normal: vec3f, center_position: vec3f, tap_normal: vec3f, tap_position: vec3f) -> f32 {
-	if (dot(center_normal, center_normal) == 0.0 || dot(tap_normal, tap_normal) == 0.0) {
-		let relative_delta: f32 = (tap_position.z - center_position.z) / center_position.z;
-		return exp(0.0 - relative_delta * relative_delta * SSGI_FILTER_INVERSE_DEPTH_VARIANCE);
+	when dot(center_normal, center_normal) == 0.0 || dot(tap_normal, tap_normal) == 0.0 {
+		true => {
+			let relative_delta: f32 = (tap_position.z - center_position.z) / center_position.z;
+			return exp(0.0 - relative_delta * relative_delta * SSGI_FILTER_INVERSE_DEPTH_VARIANCE);
+		}
+		false => {}
 	}
 	let plane_distance: f32 = dot(center_normal, tap_position - center_position) / center_position.z;
 	return normal_agreement(center_normal, tap_normal)
@@ -64,8 +67,11 @@ spatial_estimate: fn (local: vec2u, center_position: vec3f, center_normal: vec3f
 			// Tap (0, 0) is two texels above and left of the center. Taps past the image edge repeat the edge texel.
 			let tap_index: u32 = (local.y + y_offset) * SSGI_TEMPORAL_TILE_WIDTH + local.x + x_offset;
 			let tap_position: vec4f = tile_positions[tap_index];
-			if (tap_position.z == 0.0) {
-				continue;
+			when tap_position.z == 0.0 {
+				true => {
+					continue;
+				}
+				false => {}
 			}
 			let tap_normal: vec4f = tile_normals[tap_index];
 			let weight: f32 = SSGI_FILTER_WEIGHTS[x_offset] * SSGI_FILTER_WEIGHTS[y_offset]
@@ -107,10 +113,13 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tem
 			+ screen_trace.screen_view.pixel_to_ray_add;
 		tile_positions[tile_index] = vec4f(ray.x * z, ray.y * z, z, 0.0);
 		// A texel without a surface keeps zero depth and never counts as a tap, so nothing reads its normal or ray.
-		if (z != 0.0) {
-			let normal: vec3f = decode_stored_normal(fetch(ssgi_temporal.surface_normals, coordinate));
-			tile_normals[tile_index] = vec4f(normal.x, normal.y, normal.z, 0.0);
-			tile_radiance[tile_index] = fetch(ssgi_temporal.raw_radiance, coordinate);
+		when z != 0.0 {
+			true => {
+				let normal: vec3f = decode_stored_normal(fetch(ssgi_temporal.surface_normals, coordinate));
+				tile_normals[tile_index] = vec4f(normal.x, normal.y, normal.z, 0.0);
+				tile_radiance[tile_index] = fetch(ssgi_temporal.raw_radiance, coordinate);
+			}
+			false => {}
 		}
 	}
 	workgroup_barrier();
@@ -118,9 +127,12 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tem
 	guard_image_bounds(ssgi_temporal.history_output, pixel);
 	let center_index: u32 = (local.y + SSGI_FILTER_RADIUS) * SSGI_TEMPORAL_TILE_WIDTH + local.x + SSGI_FILTER_RADIUS;
 	let center: vec4f = tile_positions[center_index];
-	if (center.z == 0.0) {
-		write(ssgi_temporal.history_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
+	when center.z == 0.0 {
+		true => {
+			write(ssgi_temporal.history_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 
 	let center_position: vec3f = vec3f(center.x, center.y, center.z);
@@ -134,9 +146,12 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tem
 	let clip: vec4f = ssgi_set.ssgi_parameters.current_view_to_previous_clip
 		* vec4f(center_position.x, center_position.y, center_position.z, 1.0);
 	// History is selected with a branch, not weighted by zero, because an unwritten history texel may hold NaN.
-	if (ssgi_set.ssgi_parameters.history_valid == 0 || clip.w <= 0.0) {
-		write(ssgi_temporal.history_output, pixel, estimate);
-		return;
+	when ssgi_set.ssgi_parameters.history_valid == 0 || clip.w <= 0.0 {
+		true => {
+			write(ssgi_temporal.history_output, pixel, estimate);
+			return;
+		}
+		false => {}
 	}
 
 	// Reprojects history from the four texels around the reprojected point, weighted bilinearly. A texel counts only
@@ -156,19 +171,28 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tem
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let tap_x: f32 = base_x + f32(tap % 2);
 		let tap_y: f32 = base_y + f32(tap / 2);
-		if (tap_x < 0.0 || tap_y < 0.0 || tap_x >= f32(extent.x) || tap_y >= f32(extent.y)) {
-			continue;
+		when tap_x < 0.0 || tap_y < 0.0 || tap_x >= f32(extent.x) || tap_y >= f32(extent.y) {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let coordinate: vec2u = vec2u(u32(tap_x), u32(tap_y));
 		let previous_z: f32 = fetch(ssgi_temporal.previous_depth_pyramid, coordinate).x;
-		if (previous_z == 0.0 || abs(previous_z - clip.w) > clip.w * SSGI_DISOCCLUSION_TOLERANCE) {
-			continue;
+		when previous_z == 0.0 || abs(previous_z - clip.w) > clip.w * SSGI_DISOCCLUSION_TOLERANCE {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let bilinear: f32 = mix(1.0 - fraction_x, fraction_x, f32(tap % 2)) * mix(1.0 - fraction_y, fraction_y, f32(tap / 2));
 		let weight: f32 = bilinear
 			* normal_agreement(previous_center_normal, decode_stored_normal(fetch(ssgi_temporal.previous_surface_normals, coordinate)));
-		if (weight <= 0.0) {
-			continue;
+		when weight <= 0.0 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		// Both estimates must use this frame's exposure. Alpha remains the fraction of rays that hit.
 		let history: vec4f = fetch(ssgi_temporal.previous_history, coordinate);
@@ -177,9 +201,12 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tem
 		history_weight = history_weight + weight;
 	}
 	// Without a matching texel this surface was hidden or off screen last frame.
-	if (history_weight < 0.001) {
-		write(ssgi_temporal.history_output, pixel, estimate);
-		return;
+	when history_weight < 0.001 {
+		true => {
+			write(ssgi_temporal.history_output, pixel, estimate);
+			return;
+		}
+		false => {}
 	}
 	write(ssgi_temporal.history_output, pixel, mix(estimate, history_sum * (1.0 / history_weight), SSGI_HISTORY_WEIGHT));
 }

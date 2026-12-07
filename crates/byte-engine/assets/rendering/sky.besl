@@ -40,8 +40,11 @@ main: fn (input: StageInput) -> void {
 	let depth_uv: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) / vec2f(f32(extent.x), f32(extent.y));
 	let depth: f32 = texture_lod(depth_texture, depth_uv).x;
 	// Surfaces keep their color; transparent ones composite over the sky after this pass.
-	if (depth > 0.000001) {
-		return;
+	when depth > 0.000001 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	let direction: vec3f = reconstruct_view_direction(pixel, extent);
@@ -51,8 +54,11 @@ main: fn (input: StageInput) -> void {
 	let elevation: f32 = dot(direction, local_up);
 	// Below the horizon the background keeps the black the scene cleared it to, or, for a full sky, shows the sky at
 	// the horizon in the same heading instead of the planet.
-	if (should_skip_below_horizon() && elevation < 0.0) {
-		return;
+	when should_skip_below_horizon() && elevation < 0.0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let sky_direction: vec3f = full_sky_direction(direction, local_up);
 
@@ -70,22 +76,25 @@ main: fn (input: StageInput) -> void {
 		cosine_theta
 	);
 	let sun_radiance: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (sun_disk > 0.0) {
-		let transmittance_uv: vec2f = atmosphere_transmittance_uv(
-			camera_position,
-			sun_direction,
-			planet_center,
-			get_ground_radius(),
-			get_atmosphere_radius()
-		);
-		let sampled_transmittance: vec4f = texture_lod(transmittance_lut, transmittance_uv);
-		let transmittance: vec3f = vec3f(sampled_transmittance.x, sampled_transmittance.y, sampled_transmittance.z);
-		// The light's radiance is already the sunlight that reaches the camera, so the disk shows it undimmed. It
-		// fades only where the air passes less than the limit the sky divides by, as the sun sets.
-		sun_radiance = sun_disk
-			* transmittance
-			/ max(transmittance, vec3f(SKY_MIN_SUN_TRANSMITTANCE, SKY_MIN_SUN_TRANSMITTANCE, SKY_MIN_SUN_TRANSMITTANCE))
-			* vec3f(parameters.sun_disk_radiance.x, parameters.sun_disk_radiance.y, parameters.sun_disk_radiance.z);
+	when sun_disk > 0.0 {
+		true => {
+			let transmittance_uv: vec2f = atmosphere_transmittance_uv(
+				camera_position,
+				sun_direction,
+				planet_center,
+				get_ground_radius(),
+				get_atmosphere_radius()
+			);
+			let sampled_transmittance: vec4f = texture_lod(transmittance_lut, transmittance_uv);
+			let transmittance: vec3f = vec3f(sampled_transmittance.x, sampled_transmittance.y, sampled_transmittance.z);
+			// The light's radiance is already the sunlight that reaches the camera, so the disk shows it undimmed. It
+			// fades only where the air passes less than the limit the sky divides by, as the sun sets.
+			sun_radiance = sun_disk
+				* transmittance
+				/ max(transmittance, vec3f(SKY_MIN_SUN_TRANSMITTANCE, SKY_MIN_SUN_TRANSMITTANCE, SKY_MIN_SUN_TRANSMITTANCE))
+				* vec3f(parameters.sun_disk_radiance.x, parameters.sun_disk_radiance.y, parameters.sun_disk_radiance.z);
+		}
+		false => {}
 	}
 	// Keep atmosphere and sun radiance linear and unclamped for the final tonemap pass.
 	let sky: vec3f = sky_scattering + sun_radiance;

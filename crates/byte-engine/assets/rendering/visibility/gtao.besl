@@ -76,11 +76,17 @@ GTAO_BLUE_NOISE_SIDE: const u32 = 64;
 // least an eighth of a texel from either edge, and positions past a mip's edge clamp to its last texel.
 hierarchical_depth: fn (gtao_set: Gtao, position: vec2f, level: f32, level_scales: LevelScales) -> f32 {
 	let position_scale: vec2f = level_scales.level_0;
-	if (level == 1.0) {
-		position_scale = level_scales.level_1;
+	when level == 1.0 {
+		true => {
+			position_scale = level_scales.level_1;
+		}
+		false => {}
 	}
-	if (level == 2.0) {
-		position_scale = level_scales.level_2;
+	when level == 2.0 {
+		true => {
+			position_scale = level_scales.level_2;
+		}
+		false => {}
 	}
 	return texture_lod(gtao_set.depth_pyramid, (position + vec2f(0.5, 0.5)) * position_scale, level).x;
 }
@@ -116,8 +122,11 @@ normal_delta: fn (
 	center_ray: vec2f,
 	center_z: f32
 ) -> NormalDelta {
-	if (sample_depth == 0.0 || (sample_coord.x == center_coord.x && sample_coord.y == center_coord.y)) {
-		return NormalDelta(vec3f(0.0, 0.0, 0.0), false);
+	when sample_depth == 0.0 || (sample_coord.x == center_coord.x && sample_coord.y == center_coord.y) {
+		true => {
+			return NormalDelta(vec3f(0.0, 0.0, 0.0), false);
+		}
+		false => {}
 	}
 	let delta_pixel: vec2f = vec2f(f32(sample_coord.x) - f32(center_coord.x), f32(sample_coord.y) - f32(center_coord.y));
 	return NormalDelta(view_position_delta(view, delta_pixel, sample_depth, center_ray, center_z), true);
@@ -127,11 +136,17 @@ normal_delta: fn (
 // candidate initially points left or up, so selecting it requires negation.
 nearer_oriented_delta: fn (positive: NormalDelta, negative: NormalDelta) -> NormalDelta {
 	let positive_is_nearer: bool = dot(positive.value, positive.value) <= dot(negative.value, negative.value);
-	if (positive.valid && (negative.valid == false || positive_is_nearer)) {
-		return positive;
+	when positive.valid && (negative.valid == false || positive_is_nearer) {
+		true => {
+			return positive;
+		}
+		false => {}
 	}
-	if (negative.valid) {
-		return NormalDelta(vec3f(0.0, 0.0, 0.0) - negative.value, true);
+	when negative.valid {
+		true => {
+			return NormalDelta(vec3f(0.0, 0.0, 0.0) - negative.value, true);
+		}
+		false => {}
 	}
 	return NormalDelta(vec3f(0.0, 0.0, 0.0), false);
 }
@@ -140,8 +155,11 @@ nearer_oriented_delta: fn (positive: NormalDelta, negative: NormalDelta) -> Norm
 // stable at grazing angles where a per-pixel face-forward dot becomes ambiguous.
 camera_facing_normal_winding: fn (view: HalfResolutionView) -> f32 {
 	let winding_test: f32 = (0.0 - view.half_resolution_view.view_z_sign) * view.half_resolution_view.pixel_to_ray_mul.x * view.half_resolution_view.pixel_to_ray_mul.y;
-	if (winding_test < 0.0) {
-		return 0.0 - 1.0;
+	when winding_test < 0.0 {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
 	}
 	return 1.0;
 }
@@ -171,8 +189,11 @@ reconstruct_normal: fn (
 
 	// Without two reliable tangents, returning zero suppresses AO instead of
 	// inventing a camera-ray normal with unrelated geometry.
-	if (dx.valid == false || dy.valid == false) {
-		return vec3f(0.0, 0.0, 0.0);
+	when dx.valid == false || dy.valid == false {
+		true => {
+			return vec3f(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 
 	let dx_length_sq: f32 = dot(dx.value, dx.value);
@@ -182,8 +203,11 @@ reconstruct_normal: fn (
 	// cross squared divided by the tangent-length product is sin squared of
 	// the angle between the derivatives. Compare without performing division.
 	let tangent_product: f32 = dx_length_sq * dy_length_sq;
-	if (normal_length_sq <= tangent_product * GTAO_NORMAL_SIN_SQ_EPSILON) {
-		return vec3f(0.0, 0.0, 0.0);
+	when normal_length_sq <= tangent_product * GTAO_NORMAL_SIN_SQ_EPSILON {
+		true => {
+			return vec3f(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 
 	return unnormalized * inversesqrt(normal_length_sq);
@@ -223,8 +247,11 @@ sample_point: fn (
 fast_acos: fn (x: f32) -> f32 {
 	let magnitude: f32 = abs(x);
 	let result: f32 = (GTAO_HALF_PI - 0.156583 * magnitude) * sqrt(1.0 - magnitude);
-	if (x < 0.0) {
-		return GTAO_PI - result;
+	when x < 0.0 {
+		true => {
+			return GTAO_PI - result;
+		}
+		false => {}
 	}
 	return result;
 }
@@ -244,14 +271,20 @@ update_horizon: fn (
 	inverse_radius: f32,
 	world_radius_sq: f32
 ) -> f32 {
-	if (sample_linear_depth == 0.0 || (sample_position.x == pixel_position.x && sample_position.y == pixel_position.y)) {
-		return previous_horizon;
+	when sample_linear_depth == 0.0 || (sample_position.x == pixel_position.x && sample_position.y == pixel_position.y) {
+		true => {
+			return previous_horizon;
+		}
+		false => {}
 	}
 
 	let delta: vec3f = view_position_delta(view, sample_position - pixel_position, sample_linear_depth, center_ray, center_z);
 	let distance_sq: f32 = dot(delta, delta);
-	if (distance_sq <= 0.00001 || distance_sq >= world_radius_sq) {
-		return previous_horizon;
+	when distance_sq <= 0.00001 || distance_sq >= world_radius_sq {
+		true => {
+			return previous_horizon;
+		}
+		false => {}
 	}
 
 	let inverse_distance: f32 = inversesqrt(distance_sq);
@@ -264,8 +297,11 @@ update_horizon: fn (
 main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(gtao_set.ao_output);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	// Two gathers read the pixel and its four edge neighbors in mip zero: the first the quad that ends at the pixel, and
 	// the second the quad that starts at it. The sampler clamps neighbors past the image edge to the edge.
@@ -274,10 +310,13 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	let upper_left: vec4f = gather(gtao_set.depth_pyramid, pixel_position * inverse_extent);
 	let lower_right: vec4f = gather(gtao_set.depth_pyramid, (pixel_position + vec2f(1.0, 1.0)) * inverse_extent);
 	let center_linear_depth: f32 = upper_left.y;
-	if (center_linear_depth == 0.0) {
-		write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-		write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
-		return;
+	when center_linear_depth == 0.0 {
+		true => {
+			write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+			write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 
 	let center_ray: vec2f = fma(pixel_position, view.half_resolution_view.pixel_to_ray_mul, view.half_resolution_view.pixel_to_ray_add);
@@ -291,18 +330,24 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 		center_z
 	);
 	// Without a normal, the bent normal is the view vector: zero across it.
-	if (dot(normal, normal) == 0.0) {
-		write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-		write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
-		return;
+	when dot(normal, normal) == 0.0 {
+		true => {
+			write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+			write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 	// The unit vector from the pixel's surface point toward the camera, which every slice contains.
 	let view_vector: vec3f = normalize(vec3f(0.0 - center_ray.x * center_z, 0.0 - center_ray.y * center_z, 0.0 - center_z));
 	let radius: RadiusData = compute_radius_data(view, gtao_set, center_linear_depth);
-	if (radius.fade <= 0.005) {
-		write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-		write(gtao_set.bent_normal_output, pixel, encode_bent_normal(normal, view_vector));
-		return;
+	when radius.fade <= 0.005 {
+		true => {
+			write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+			write(gtao_set.bent_normal_output, pixel, encode_bent_normal(normal, view_vector));
+			return;
+		}
+		false => {}
 	}
 	let samples_per_ray: u32 = clamp(gtao_set.gtao_parameters.samples_per_ray, GTAO_MIN_SAMPLES_PER_RAY, GTAO_MAX_SAMPLES_PER_RAY);
 	let radial_rays: u32 = clamp(gtao_set.gtao_parameters.radial_rays, GTAO_MIN_RADIAL_RAYS, GTAO_MAX_RADIAL_RAYS);
@@ -352,13 +397,19 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 		// The projected normal's angle `n` from the view vector.
 		let cos_n: f32 = clamp(dot(projected_normal, view_vector) * inverse_projected_length, 0.0, 1.0);
 		let n: f32 = fast_acos(cos_n);
-		if (dot(orthogonal_direction, projected_normal) < 0.0) {
-			n = 0.0 - n;
+		when dot(orthogonal_direction, projected_normal) < 0.0 {
+			true => {
+				n = 0.0 - n;
+			}
+			false => {}
 		}
 		// sin n from cos n, which avoids a sine; n and sin n share the sign of the normal's lean.
 		let sin_n: f32 = sqrt(1.0 - cos_n * cos_n);
-		if (n < 0.0) {
-			sin_n = 0.0 - sin_n;
+		when n < 0.0 {
+			true => {
+				sin_n = 0.0 - sin_n;
+			}
+			false => {}
 		}
 		// Each side starts at the surface's tangent, a quarter turn from the normal: cos(n + π/2) and cos(n − π/2).
 		let positive_low: f32 = 0.0 - sin_n;

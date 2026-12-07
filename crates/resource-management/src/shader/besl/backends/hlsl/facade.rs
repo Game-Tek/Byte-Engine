@@ -28,7 +28,7 @@ pub struct Generator<'p> {
 	pub(crate) constructed_arrays: HashSet<String>,
 	/// Names written in place of nodes while an atomic helper's body is emitted: the helper's parameters.
 	pub(crate) substitutions: HashMap<besl::NodeId, String>,
-	pub(crate) match_break_depth: Option<usize>,
+	pub(crate) when_break_depth: Option<usize>,
 	/// The window that holds each `u8` member; see [`Generator::plan_byte_windows`].
 	pub(crate) byte_windows: HashMap<besl::NodeId, ByteWindowSlot>,
 }
@@ -75,7 +75,7 @@ impl<'p> Generator<'p> {
 			helpers: String::new(),
 			constructed_arrays: HashSet::default(),
 			substitutions: HashMap::default(),
-			match_break_depth: None,
+			when_break_depth: None,
 			byte_windows,
 		}
 	}

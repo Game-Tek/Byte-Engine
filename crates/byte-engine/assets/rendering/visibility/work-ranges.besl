@@ -25,10 +25,10 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 	let first_item: u32 = WORK_HEADER;
 	for (let phase: u32 = 0; phase < 5; phase = phase + 1) {
 		let end_group: u32 = push_constant.opaque_end;
-		if (phase == 1) { end_group = push_constant.masked_end; }
-		if (phase == 2) { end_group = push_constant.double_sided_end; }
-		if (phase == 3) { end_group = push_constant.double_sided_masked_end; }
-		if (phase == 4) { end_group = push_constant.transparent_end; }
+		when phase == 1 { true => { end_group = push_constant.masked_end; } false => {} }
+		when phase == 2 { true => { end_group = push_constant.double_sided_end; } false => {} }
+		when phase == 3 { true => { end_group = push_constant.double_sided_masked_end; } false => {} }
+		when phase == 4 { true => { end_group = push_constant.transparent_end; } false => {} }
 
 		// Sum a contiguous run per lane. Empty runs contribute zero, including in an empty phase.
 		let run: u32 = (end_group - first_group + RANGE_LANES - 1) / RANGE_LANES;
@@ -43,8 +43,11 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 		// Scan chunks and shared items together. Each step reads the previous step before any lane overwrites it.
 		for (let distance: u32 = 1; distance < RANGE_LANES; distance = distance * 2) {
 			let earlier: vec2u = vec2u(0, 0);
-			if (lane >= distance) {
-				earlier = lane_totals[lane - distance];
+			when lane >= distance {
+				true => {
+					earlier = lane_totals[lane - distance];
+				}
+				false => {}
 			}
 			workgroup_barrier();
 			lane_totals[lane] = lane_totals[lane] + earlier;
@@ -64,29 +67,35 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 		// Shared items fill whole workgroups of 32 lanes, the last one padded with empty items.
 		let shared_groups: u32 = (phase_counts.y + 31) / 32;
 		let item_count: u32 = phase_counts.x + shared_groups * 32;
-		if (lane == 0) {
-			// Dispatch only chunks and complete shared groups that fit in the buffer.
-			let drawn_chunks: u32 = min(phase_counts.x, push_constant.capacity - first_item);
-			let shared_room: u32 = 0;
-			if (shared_base < push_constant.capacity) {
-				shared_room = (push_constant.capacity - shared_base) / 32;
-			}
-			let drawn_shared: u32 = min(shared_groups, shared_room);
-			for (let item: u32 = shared_base + phase_counts.y; item < shared_base + drawn_shared * 32; item = item + 1) {
-				work_build.work_items[item] = EMPTY_WORK_ITEM;
-			}
+		when lane == 0 {
+			true => {
+				// Dispatch only chunks and complete shared groups that fit in the buffer.
+				let drawn_chunks: u32 = min(phase_counts.x, push_constant.capacity - first_item);
+				let shared_room: u32 = 0;
+				when shared_base < push_constant.capacity {
+					true => {
+						shared_room = (push_constant.capacity - shared_base) / 32;
+					}
+					false => {}
+				}
+				let drawn_shared: u32 = min(shared_groups, shared_room);
+				for (let item: u32 = shared_base + phase_counts.y; item < shared_base + drawn_shared * 32; item = item + 1) {
+					work_build.work_items[item] = EMPTY_WORK_ITEM;
+				}
 
-			let range: u32 = phase * 2;
-			work_build.work_items[range * 2] = first_item;
-			work_build.work_items[range * 2 + 1] = drawn_chunks;
-			work_build.work_items[range * 2 + 2] = shared_base;
-			work_build.work_items[range * 2 + 3] = drawn_shared;
-			work_build.work_dispatches[range * 3] = drawn_chunks;
-			work_build.work_dispatches[range * 3 + 1] = 1;
-			work_build.work_dispatches[range * 3 + 2] = 1;
-			work_build.work_dispatches[range * 3 + 3] = drawn_shared;
-			work_build.work_dispatches[range * 3 + 4] = 1;
-			work_build.work_dispatches[range * 3 + 5] = 1;
+				let range: u32 = phase * 2;
+				work_build.work_items[range * 2] = first_item;
+				work_build.work_items[range * 2 + 1] = drawn_chunks;
+				work_build.work_items[range * 2 + 2] = shared_base;
+				work_build.work_items[range * 2 + 3] = drawn_shared;
+				work_build.work_dispatches[range * 3] = drawn_chunks;
+				work_build.work_dispatches[range * 3 + 1] = 1;
+				work_build.work_dispatches[range * 3 + 2] = 1;
+				work_build.work_dispatches[range * 3 + 3] = drawn_shared;
+				work_build.work_dispatches[range * 3 + 4] = 1;
+				work_build.work_dispatches[range * 3 + 5] = 1;
+			}
+			false => {}
 		}
 
 		first_item = min(first_item + item_count, push_constant.capacity);

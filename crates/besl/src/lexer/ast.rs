@@ -968,7 +968,7 @@ impl Node {
 		}
 	}
 
-	/// Builds an `if` statement. Pass `None` as `else_branch` for an `if` without an `else` branch.
+	/// Builds a two-way branch on a `bool`. Pass `None` as `else_branch` for a branch without an `else`.
 	pub fn conditional(condition: NodeId, statements: Vec<NodeId>, else_branch: Option<ElseBranch>) -> Node {
 		Node {
 			node: Nodes::Conditional {
@@ -979,12 +979,12 @@ impl Node {
 		}
 	}
 
-	/// Builds a `match` statement over a scalar `scrutinee` of type `type`.
+	/// Builds a `when` over an integer `scrutinee` of type `type`.
 	/// The labels of `arms` must be distinct, and `default` runs for every value no arm lists.
 	/// Use [`crate::compile_to_besl`] to build it from source, which checks and normalizes Rust `match` semantics.
-	pub fn r#match(scrutinee: NodeId, r#type: NodeId, arms: Vec<MatchArm>, default: Vec<NodeId>) -> Node {
+	pub fn when(scrutinee: NodeId, r#type: NodeId, arms: Vec<WhenArm>, default: Vec<NodeId>) -> Node {
 		Node {
-			node: Nodes::Match {
+			node: Nodes::When {
 				scrutinee,
 				r#type,
 				arms,
@@ -1337,7 +1337,7 @@ pub enum BindingTypes {
 }
 
 /// The `ElseBranch` enum keeps `else if` chains distinct from plain `else` blocks,
-/// so backends can lower each form by structure. See [`Nodes::Conditional`].
+/// so backends can write a `when` nested in a `false` arm as `else if`. See [`Nodes::Conditional`].
 #[derive(Clone, Debug)]
 pub enum ElseBranch {
 	/// An `else { ... }` block.
@@ -1357,11 +1357,11 @@ impl ElseBranch {
 	}
 }
 
-/// The `MatchArm` struct holds one case of a [`Nodes::Match`], so backends can lower it to a `switch` case.
+/// The `WhenArm` struct holds one case of a [`Nodes::When`], so backends can lower it to a `switch` case.
 #[derive(Clone, Debug)]
-pub struct MatchArm {
+pub struct WhenArm {
 	/// The scalar values that select this arm. `bool` values are `0` and `1`.
-	/// Labels are distinct across the arms of one match.
+	/// Labels are distinct across the arms of one `when`.
 	pub values: Vec<i64>,
 	pub statements: Vec<NodeId>,
 }
@@ -1423,21 +1423,23 @@ pub enum Nodes {
 		/// calls are written with `?`.
 		bails: bool,
 	},
-	/// An `if` statement, with an optional `else` or `else if` branch.
+	/// A two-way branch on a `bool`, with an optional `else` or `else if` branch. The lexer builds it from a `when` on
+	/// a `bool`, so backends write it as `if`/`else` instead of a `switch`, and from the guards it adds around hoisted
+	/// statements, such as those of `&&` and `||`.
 	Conditional {
 		condition: NodeId,
 		statements: Vec<NodeId>,
 		else_branch: Option<ElseBranch>,
 	},
-	/// A `match` statement over a `bool` or integer value.
+	/// A `when` over an integer value, or over a `bool` when no `true` or `false` arm comes before a `_` one.
 	///
 	/// The lexer resolves Rust's first-match-wins rule, so the arms' values are distinct and `default` holds the
 	/// statements for every other value. Lower it to a `switch` whose `default` case runs `default`.
-	Match {
+	When {
 		scrutinee: NodeId,
 		/// The scrutinee's type. It is `bool`, `u8`, `u16`, `u32`, or `i32`.
 		r#type: NodeId,
-		arms: Vec<MatchArm>,
+		arms: Vec<WhenArm>,
 		default: Vec<NodeId>,
 	},
 	ForLoop {
@@ -1566,12 +1568,12 @@ impl Nodes {
 			.chain(self.branch_children())
 	}
 
-	/// Iterates every part of a branching statement: the condition, then the `if` and `else` statements of a
-	/// [`Nodes::Conditional`], or the scrutinee, then the arm and default statements of a [`Nodes::Match`].
+	/// Iterates every part of a branching statement: the condition, then the two branches' statements of a
+	/// [`Nodes::Conditional`], or the scrutinee, then the arm and default statements of a [`Nodes::When`].
 	/// Use it in AST walkers that treat every part of a branch alike, so they don't list its fields by hand.
 	/// Returns an empty iterator for other nodes.
 	pub fn branch_children(&self) -> impl Iterator<Item = &NodeId> {
-		let (head, statements, arms, tail): (_, &[_], &[MatchArm], &[_]) = match self {
+		let (head, statements, arms, tail): (_, &[_], &[WhenArm], &[_]) = match self {
 			Nodes::Conditional {
 				condition,
 				statements,
@@ -1582,7 +1584,7 @@ impl Nodes {
 				&[],
 				else_branch.as_ref().map_or(&[], ElseBranch::statements),
 			),
-			Nodes::Match {
+			Nodes::When {
 				scrutinee,
 				arms,
 				default,
@@ -1708,10 +1710,10 @@ pub enum Expressions {
 		operator: UnaryOperators,
 		operand: NodeId,
 	},
-	/// The value of an `if`/`else` whose branches are plain values: `if_true` when the `bool` `condition` holds, and
-	/// `if_false` otherwise. Only the selected operand is evaluated, so backends write it as their `?:` operator. The
-	/// lexer builds it from `if (condition) { if_true } else { if_false }`; an `if` whose branches run statements is
-	/// lowered to statements instead.
+	/// The value of a `when` on a `bool` whose arms are plain values: `if_true` when `condition` holds, and `if_false`
+	/// otherwise. Only the selected operand is evaluated, so backends write it as their `?:` operator. The lexer builds
+	/// it from `when condition { true => if_true, false => if_false }`; a `when` whose arms run statements is lowered to
+	/// statements instead.
 	Ternary {
 		condition: NodeId,
 		if_true: NodeId,

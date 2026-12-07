@@ -44,11 +44,17 @@ RECEIVER_BOUNDS_LIMIT: const f32 = 1.99;
 
 // Keeps the nearest geometry while allowing zero to remain the background sentinel.
 nearest_nonzero: fn (a: f32, b: f32) -> f32 {
-	if (a == 0.0) {
-		return b;
+	when a == 0.0 {
+		true => {
+			return b;
+		}
+		false => {}
 	}
-	if (b == 0.0) {
-		return a;
+	when b == 0.0 {
+		true => {
+			return a;
+		}
+		false => {}
 	}
 	return min(a, b);
 }
@@ -78,17 +84,29 @@ merge_tile_bounds: fn (fitted_box: u32, lower: vec3f, upper: vec3f) -> void {
 // Returns the cascade whose slice holds a camera-space distance, or NO_CASCADE past the last one.
 receiver_cascade: fn (depth_pyramid: DepthPyramid, distance: f32) -> u32 {
 	let splits: vec4f = depth_pyramid.receiver_fit.split_far;
-	if (distance < splits.x) {
-		return 0;
+	when distance < splits.x {
+		true => {
+			return 0;
+		}
+		false => {}
 	}
-	if (distance < splits.y) {
-		return 1;
+	when distance < splits.y {
+		true => {
+			return 1;
+		}
+		false => {}
 	}
-	if (distance < splits.z) {
-		return 2;
+	when distance < splits.z {
+		true => {
+			return 2;
+		}
+		false => {}
 	}
-	if (distance < splits.w) {
-		return 3;
+	when distance < splits.w {
+		true => {
+			return 3;
+		}
+		false => {}
 	}
 	return NO_CASCADE;
 }
@@ -102,7 +120,7 @@ depth_quad: fn (depth_pyramid: DepthPyramid, corner: vec2u, extent: vec2u) -> ve
 // Returns where a thread's pixel `index` lies from its first pixel: the quad, then the last column, the last row, and
 // their corner, which only threads at an odd extent's edge fill.
 pixel_offset: fn (index: u32) -> vec2u {
-	match index {
+	when index {
 		1 => return vec2u(1, 0),
 		2 => return vec2u(0, 1),
 		3 => return vec2u(1, 1),
@@ -119,48 +137,63 @@ pixel_offset: fn (index: u32) -> vec2u {
 // the combiners, and returns its fitted box, or NO_CASCADE when `fits` is false or no pixel is a receiver.
 fold_thread_box: fn (depth_pyramid: DepthPyramid, sun: u32, fits: bool, lane: u32, first_pixel: vec2u, pixel_depths: f32[9]) -> u32 {
 	let cascade: u32 = NO_CASCADE;
-	if (fits) {
-		let lower: vec3f = vec3f(0.0, 0.0, 0.0);
-		let upper: vec3f = vec3f(0.0, 0.0, 0.0);
-		for (let index: u32 = 0; index < DEPTH_PYRAMID_PIXELS_PER_THREAD; index = index + 1) {
-			let depth: f32 = pixel_depths[index];
-			// Zero depth is the sky, which receives no shadow.
-			if (depth != 0.0) {
-				let distance: f32 = depth_pyramid.receiver_fit.depth_unproject.x / (depth + depth_pyramid.receiver_fit.depth_unproject.y);
-				let pixel_cascade: u32 = receiver_cascade(depth_pyramid, distance);
-				if (pixel_cascade != NO_CASCADE) {
-					let pixel_box: u32 = sun * 4 + pixel_cascade;
-					let pixel: vec2u = first_pixel + pixel_offset(index);
-					let ray_x: f32 = f32(pixel.x) * depth_pyramid.receiver_fit.pixel_to_ray.x + depth_pyramid.receiver_fit.pixel_to_ray.z;
-					let ray_y: f32 = f32(pixel.y) * depth_pyramid.receiver_fit.pixel_to_ray.y + depth_pyramid.receiver_fit.pixel_to_ray.w;
-					let view_position: vec4f = vec4f(ray_x * distance, ray_y * distance, distance, 1.0);
-					let first_row: u32 = pixel_box * 3;
-					let position: vec3f = vec3f(
-						dot(depth_pyramid.receiver_fit.view_to_cascade_rows[first_row], view_position),
-						dot(depth_pyramid.receiver_fit.view_to_cascade_rows[first_row + 1], view_position),
-						dot(depth_pyramid.receiver_fit.view_to_cascade_rows[first_row + 2], view_position)
-					);
-					// A thread's pixels almost always share a cascade, so it merges only when the cascade changes.
-					if (pixel_box != cascade) {
-						if (cascade != NO_CASCADE) {
-							merge_tile_bounds(cascade, lower, upper);
+	when fits {
+		true => {
+			let lower: vec3f = vec3f(0.0, 0.0, 0.0);
+			let upper: vec3f = vec3f(0.0, 0.0, 0.0);
+			for (let index: u32 = 0; index < DEPTH_PYRAMID_PIXELS_PER_THREAD; index = index + 1) {
+				let depth: f32 = pixel_depths[index];
+				// Zero depth is the sky, which receives no shadow.
+				when depth != 0.0 {
+					true => {
+						let distance: f32 = depth_pyramid.receiver_fit.depth_unproject.x / (depth + depth_pyramid.receiver_fit.depth_unproject.y);
+						let pixel_cascade: u32 = receiver_cascade(depth_pyramid, distance);
+						when pixel_cascade != NO_CASCADE {
+							true => {
+								let pixel_box: u32 = sun * 4 + pixel_cascade;
+								let pixel: vec2u = first_pixel + pixel_offset(index);
+								let ray_x: f32 = f32(pixel.x) * depth_pyramid.receiver_fit.pixel_to_ray.x + depth_pyramid.receiver_fit.pixel_to_ray.z;
+								let ray_y: f32 = f32(pixel.y) * depth_pyramid.receiver_fit.pixel_to_ray.y + depth_pyramid.receiver_fit.pixel_to_ray.w;
+								let view_position: vec4f = vec4f(ray_x * distance, ray_y * distance, distance, 1.0);
+								let first_row: u32 = pixel_box * 3;
+								let position: vec3f = vec3f(
+									dot(depth_pyramid.receiver_fit.view_to_cascade_rows[first_row], view_position),
+									dot(depth_pyramid.receiver_fit.view_to_cascade_rows[first_row + 1], view_position),
+									dot(depth_pyramid.receiver_fit.view_to_cascade_rows[first_row + 2], view_position)
+								);
+								// A thread's pixels almost always share a cascade, so it merges only when the cascade changes.
+								when pixel_box != cascade {
+									true => {
+										when cascade != NO_CASCADE {
+											true => {
+												merge_tile_bounds(cascade, lower, upper);
+											}
+											false => {}
+										}
+										cascade = pixel_box;
+										lower = position;
+										upper = position;
+									}
+									false => {}
+								}
+								lower = min(lower, position);
+								upper = max(upper, position);
+							}
+							false => {}
 						}
-						cascade = pixel_box;
-						lower = position;
-						upper = position;
 					}
-					lower = min(lower, position);
-					upper = max(upper, position);
+					false => {}
 				}
 			}
+			let first_bound: u32 = lane * 6;
+			shared_box_bounds[first_bound] = lower.x;
+			shared_box_bounds[first_bound + 1] = lower.y;
+			shared_box_bounds[first_bound + 2] = lower.z;
+			shared_box_bounds[first_bound + 3] = upper.x;
+			shared_box_bounds[first_bound + 4] = upper.y;
+			shared_box_bounds[first_bound + 5] = upper.z;
 		}
-		let first_bound: u32 = lane * 6;
-		shared_box_bounds[first_bound] = lower.x;
-		shared_box_bounds[first_bound + 1] = lower.y;
-		shared_box_bounds[first_bound + 2] = lower.z;
-		shared_box_bounds[first_bound + 3] = upper.x;
-		shared_box_bounds[first_bound + 4] = upper.y;
-		shared_box_bounds[first_bound + 5] = upper.z;
+		false => {}
 	}
 	return cascade;
 }
@@ -173,32 +206,44 @@ combine_thread_boxes: fn (lane: u32) -> void {
 	for (let entry: u32 = 0; entry < DEPTH_PYRAMID_WORKGROUP_SIZE / DEPTH_PYRAMID_BOX_COMBINERS; entry = entry + 1) {
 		let thread: u32 = lane * (DEPTH_PYRAMID_WORKGROUP_SIZE / DEPTH_PYRAMID_BOX_COMBINERS) + entry;
 		let entry_cascade: u32 = shared_box_cascade[thread];
-		if (entry_cascade != NO_CASCADE) {
-			let first_bound: u32 = thread * 6;
-			let entry_lower: vec3f = vec3f(
-				shared_box_bounds[first_bound],
-				shared_box_bounds[first_bound + 1],
-				shared_box_bounds[first_bound + 2]
-			);
-			let entry_upper: vec3f = vec3f(
-				shared_box_bounds[first_bound + 3],
-				shared_box_bounds[first_bound + 4],
-				shared_box_bounds[first_bound + 5]
-			);
-			if (entry_cascade != combined_cascade) {
-				if (combined_cascade != NO_CASCADE) {
-					merge_tile_bounds(combined_cascade, lower, upper);
+		when entry_cascade != NO_CASCADE {
+			true => {
+				let first_bound: u32 = thread * 6;
+				let entry_lower: vec3f = vec3f(
+					shared_box_bounds[first_bound],
+					shared_box_bounds[first_bound + 1],
+					shared_box_bounds[first_bound + 2]
+				);
+				let entry_upper: vec3f = vec3f(
+					shared_box_bounds[first_bound + 3],
+					shared_box_bounds[first_bound + 4],
+					shared_box_bounds[first_bound + 5]
+				);
+				when entry_cascade != combined_cascade {
+					true => {
+						when combined_cascade != NO_CASCADE {
+							true => {
+								merge_tile_bounds(combined_cascade, lower, upper);
+							}
+							false => {}
+						}
+						combined_cascade = entry_cascade;
+						lower = entry_lower;
+						upper = entry_upper;
+					}
+					false => {}
 				}
-				combined_cascade = entry_cascade;
-				lower = entry_lower;
-				upper = entry_upper;
+				lower = min(lower, entry_lower);
+				upper = max(upper, entry_upper);
 			}
-			lower = min(lower, entry_lower);
-			upper = max(upper, entry_upper);
+			false => {}
 		}
 	}
-	if (combined_cascade != NO_CASCADE) {
-		merge_tile_bounds(combined_cascade, lower, upper);
+	when combined_cascade != NO_CASCADE {
+		true => {
+			merge_tile_bounds(combined_cascade, lower, upper);
+		}
+		false => {}
 	}
 }
 
@@ -208,8 +253,11 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 	let receiver_bounds_count: u32 = fitted_suns * RECEIVER_BOUNDS_PER_SUN;
 	// A thread whose pixels span two cascades merges its first box before the combiners run, so the zeroing is complete
 	// before any thread starts.
-	if (lane < receiver_bounds_count) {
-		atomic_store(tile_bounds[lane], 0);
+	when lane < receiver_bounds_count {
+		true => {
+			atomic_store(tile_bounds[lane], 0);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
@@ -231,19 +279,28 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 	let pixel_depths: f32[9] = f32[9](quad.w, quad.z, quad.x, quad.y, 0.0, 0.0, 0.0, 0.0, 0.0);
 	let last_column: bool = first_pixel.x + 3 == source_extent.x;
 	let last_row: bool = first_pixel.y + 3 == source_extent.y;
-	if (last_column) {
-		let column_quad: vec4f = depth_quad(depth_pyramid, first_pixel + vec2u(2, 1), source_extent);
-		pixel_depths[4] = column_quad.z;
-		pixel_depths[5] = column_quad.y;
-	}
-	if (last_row) {
-		let row_quad: vec4f = depth_quad(depth_pyramid, first_pixel + vec2u(1, 2), source_extent);
-		pixel_depths[6] = row_quad.x;
-		pixel_depths[7] = row_quad.y;
-		if (last_column) {
-			let corner_quad: vec4f = depth_quad(depth_pyramid, first_pixel + vec2u(2, 2), source_extent);
-			pixel_depths[8] = corner_quad.y;
+	when last_column {
+		true => {
+			let column_quad: vec4f = depth_quad(depth_pyramid, first_pixel + vec2u(2, 1), source_extent);
+			pixel_depths[4] = column_quad.z;
+			pixel_depths[5] = column_quad.y;
 		}
+		false => {}
+	}
+	when last_row {
+		true => {
+			let row_quad: vec4f = depth_quad(depth_pyramid, first_pixel + vec2u(1, 2), source_extent);
+			pixel_depths[6] = row_quad.x;
+			pixel_depths[7] = row_quad.y;
+			when last_column {
+				true => {
+					let corner_quad: vec4f = depth_quad(depth_pyramid, first_pixel + vec2u(2, 2), source_extent);
+					pixel_depths[8] = corner_quad.y;
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 
 	// Reversed depth makes the maximum of the source texels the nearest surface, and zero stays the sky.
@@ -253,8 +310,11 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 	}
 	let nearest_depth: f32 = linearize_depth(view, nearest_source_depth);
 	shared_depth[lane] = nearest_depth;
-	if (in_range) {
-		write(depth_pyramid.reduced_depth_1, level_1_coordinate, vec4f(nearest_depth, 0.0, 0.0, 1.0));
+	when in_range {
+		true => {
+			write(depth_pyramid.reduced_depth_1, level_1_coordinate, vec4f(nearest_depth, 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 
 	// The first sun's boxes fold while the half-resolution depths reduce, behind the barriers the reduction needs
@@ -264,141 +324,204 @@ main: fn (input: StageInput, view: HalfResolutionView, depth_pyramid: DepthPyram
 
 	// Lanes 0-63 reduce the 16x16 half-resolution depths to 8x8 quarter-resolution ones, kept after them.
 	let level_2_extent: vec2u = image_size(depth_pyramid.reduced_depth_2);
-	if (lane < 64) {
-		let level_coordinate: vec2u = vec2u(lane % 8, lane / 8);
-		let output_coordinate: vec2u = workgroup_origin / vec2u(2, 2) + level_coordinate;
-		let lx: u32 = level_coordinate.x * 2;
-		let ly: u32 = level_coordinate.y * 2;
-		let source_index: u32 = ly * DEPTH_PYRAMID_WORKGROUP_WIDTH + lx;
-		let level_2_depth: f32 = nearest_nonzero(
-			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
-			nearest_nonzero(
-				shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH],
-				shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH + 1]
-			)
-		);
-		// Fold any odd leftover column/row of mip 0 that lies inside this 16x16 workgroup.
-		let extra_x: bool = output_coordinate.x + 1 == level_2_extent.x && (level_1_extent.x & 1) == 1 && lx + 2 < 16;
-		let extra_y: bool = output_coordinate.y + 1 == level_2_extent.y && (level_1_extent.y & 1) == 1 && ly + 2 < 16;
-		if (extra_x) {
-			level_2_depth = nearest_nonzero(
-				level_2_depth,
-				nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH + 2])
+	when lane < 64 {
+		true => {
+			let level_coordinate: vec2u = vec2u(lane % 8, lane / 8);
+			let output_coordinate: vec2u = workgroup_origin / vec2u(2, 2) + level_coordinate;
+			let lx: u32 = level_coordinate.x * 2;
+			let ly: u32 = level_coordinate.y * 2;
+			let source_index: u32 = ly * DEPTH_PYRAMID_WORKGROUP_WIDTH + lx;
+			let level_2_depth: f32 = nearest_nonzero(
+				nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
+				nearest_nonzero(
+					shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH],
+					shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH + 1]
+				)
 			);
-		}
-		if (extra_y) {
-			let row2: u32 = source_index + 2 * DEPTH_PYRAMID_WORKGROUP_WIDTH;
-			level_2_depth = nearest_nonzero(level_2_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
-			if (extra_x) {
-				level_2_depth = nearest_nonzero(level_2_depth, shared_depth[row2 + 2]);
+			// Fold any odd leftover column/row of mip 0 that lies inside this 16x16 workgroup.
+			let extra_x: bool = output_coordinate.x + 1 == level_2_extent.x && (level_1_extent.x & 1) == 1 && lx + 2 < 16;
+			let extra_y: bool = output_coordinate.y + 1 == level_2_extent.y && (level_1_extent.y & 1) == 1 && ly + 2 < 16;
+			when extra_x {
+				true => {
+					level_2_depth = nearest_nonzero(
+						level_2_depth,
+						nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + DEPTH_PYRAMID_WORKGROUP_WIDTH + 2])
+					);
+				}
+				false => {}
+			}
+			when extra_y {
+				true => {
+					let row2: u32 = source_index + 2 * DEPTH_PYRAMID_WORKGROUP_WIDTH;
+					level_2_depth = nearest_nonzero(level_2_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
+					when extra_x {
+						true => {
+							level_2_depth = nearest_nonzero(level_2_depth, shared_depth[row2 + 2]);
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			shared_depth[DEPTH_PYRAMID_LEVEL_2_OFFSET + lane] = level_2_depth;
+
+			when output_coordinate.x < level_2_extent.x && output_coordinate.y < level_2_extent.y {
+				true => {
+					write(depth_pyramid.reduced_depth_2, output_coordinate, vec4f(level_2_depth, 0.0, 0.0, 1.0));
+				}
+				false => {}
 			}
 		}
-		shared_depth[DEPTH_PYRAMID_LEVEL_2_OFFSET + lane] = level_2_depth;
-
-		if (output_coordinate.x < level_2_extent.x && output_coordinate.y < level_2_extent.y) {
-			write(depth_pyramid.reduced_depth_2, output_coordinate, vec4f(level_2_depth, 0.0, 0.0, 1.0));
-		}
+		false => {}
 	}
 	// Meanwhile sixteen lanes each combine sixteen threads' boxes, so the tile's bounds take few contended atomics.
-	if (fitted_suns != 0 && lane < DEPTH_PYRAMID_BOX_COMBINERS) {
-		combine_thread_boxes(lane);
+	when fitted_suns != 0 && lane < DEPTH_PYRAMID_BOX_COMBINERS {
+		true => {
+			combine_thread_boxes(lane);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
 	// Lanes 0-15 reduce the quarter-resolution depths to 4x4 eighth-resolution ones.
 	let level_3_extent: vec2u = image_size(depth_pyramid.reduced_depth_3);
-	if (lane < 16) {
-		let level_coordinate: vec2u = vec2u(lane % 4, lane / 4);
-		let output_coordinate: vec2u = workgroup_origin / vec2u(4, 4) + level_coordinate;
-		let lx: u32 = level_coordinate.x * 2;
-		let ly: u32 = level_coordinate.y * 2;
-		let source_index: u32 = DEPTH_PYRAMID_LEVEL_2_OFFSET + ly * 8 + lx;
-		let level_3_depth: f32 = nearest_nonzero(
-			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
-			nearest_nonzero(shared_depth[source_index + 8], shared_depth[source_index + 9])
-		);
-		let extra_x: bool = output_coordinate.x + 1 == level_3_extent.x && (level_2_extent.x & 1) == 1 && lx + 2 < 8;
-		let extra_y: bool = output_coordinate.y + 1 == level_3_extent.y && (level_2_extent.y & 1) == 1 && ly + 2 < 8;
-		if (extra_x) {
-			level_3_depth = nearest_nonzero(
-				level_3_depth,
-				nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + 10])
+	when lane < 16 {
+		true => {
+			let level_coordinate: vec2u = vec2u(lane % 4, lane / 4);
+			let output_coordinate: vec2u = workgroup_origin / vec2u(4, 4) + level_coordinate;
+			let lx: u32 = level_coordinate.x * 2;
+			let ly: u32 = level_coordinate.y * 2;
+			let source_index: u32 = DEPTH_PYRAMID_LEVEL_2_OFFSET + ly * 8 + lx;
+			let level_3_depth: f32 = nearest_nonzero(
+				nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
+				nearest_nonzero(shared_depth[source_index + 8], shared_depth[source_index + 9])
 			);
-		}
-		if (extra_y) {
-			let row2: u32 = source_index + 16;
-			level_3_depth = nearest_nonzero(level_3_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
-			if (extra_x) {
-				level_3_depth = nearest_nonzero(level_3_depth, shared_depth[row2 + 2]);
+			let extra_x: bool = output_coordinate.x + 1 == level_3_extent.x && (level_2_extent.x & 1) == 1 && lx + 2 < 8;
+			let extra_y: bool = output_coordinate.y + 1 == level_3_extent.y && (level_2_extent.y & 1) == 1 && ly + 2 < 8;
+			when extra_x {
+				true => {
+					level_3_depth = nearest_nonzero(
+						level_3_depth,
+						nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + 10])
+					);
+				}
+				false => {}
+			}
+			when extra_y {
+				true => {
+					let row2: u32 = source_index + 16;
+					level_3_depth = nearest_nonzero(level_3_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
+					when extra_x {
+						true => {
+							level_3_depth = nearest_nonzero(level_3_depth, shared_depth[row2 + 2]);
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			shared_depth[DEPTH_PYRAMID_LEVEL_3_OFFSET + lane] = level_3_depth;
+			when output_coordinate.x < level_3_extent.x && output_coordinate.y < level_3_extent.y {
+				true => {
+					write(depth_pyramid.reduced_depth_3, output_coordinate, vec4f(level_3_depth, 0.0, 0.0, 1.0));
+				}
+				false => {}
 			}
 		}
-		shared_depth[DEPTH_PYRAMID_LEVEL_3_OFFSET + lane] = level_3_depth;
-		if (output_coordinate.x < level_3_extent.x && output_coordinate.y < level_3_extent.y) {
-			write(depth_pyramid.reduced_depth_3, output_coordinate, vec4f(level_3_depth, 0.0, 0.0, 1.0));
-		}
+		false => {}
 	}
 	workgroup_barrier();
 
 	// The two coarsest mips, whose large cells let reflection rays skip open space, take four lanes and then one.
 	let level_4_extent: vec2u = image_size(depth_pyramid.reduced_depth_4);
-	if (lane < 4) {
-		let level_coordinate: vec2u = vec2u(lane % 2, lane / 2);
-		let output_coordinate: vec2u = workgroup_origin / vec2u(8, 8) + level_coordinate;
-		let lx: u32 = level_coordinate.x * 2;
-		let ly: u32 = level_coordinate.y * 2;
-		let source_index: u32 = DEPTH_PYRAMID_LEVEL_3_OFFSET + ly * 4 + lx;
-		let level_4_depth: f32 = nearest_nonzero(
-			nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
-			nearest_nonzero(shared_depth[source_index + 4], shared_depth[source_index + 5])
-		);
-		let extra_x: bool = output_coordinate.x + 1 == level_4_extent.x && (level_3_extent.x & 1) == 1 && lx + 2 < 4;
-		let extra_y: bool = output_coordinate.y + 1 == level_4_extent.y && (level_3_extent.y & 1) == 1 && ly + 2 < 4;
-		if (extra_x) {
-			level_4_depth = nearest_nonzero(
-				level_4_depth,
-				nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + 6])
+	when lane < 4 {
+		true => {
+			let level_coordinate: vec2u = vec2u(lane % 2, lane / 2);
+			let output_coordinate: vec2u = workgroup_origin / vec2u(8, 8) + level_coordinate;
+			let lx: u32 = level_coordinate.x * 2;
+			let ly: u32 = level_coordinate.y * 2;
+			let source_index: u32 = DEPTH_PYRAMID_LEVEL_3_OFFSET + ly * 4 + lx;
+			let level_4_depth: f32 = nearest_nonzero(
+				nearest_nonzero(shared_depth[source_index], shared_depth[source_index + 1]),
+				nearest_nonzero(shared_depth[source_index + 4], shared_depth[source_index + 5])
 			);
-		}
-		if (extra_y) {
-			let row2: u32 = source_index + 8;
-			level_4_depth = nearest_nonzero(level_4_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
-			if (extra_x) {
-				level_4_depth = nearest_nonzero(level_4_depth, shared_depth[row2 + 2]);
+			let extra_x: bool = output_coordinate.x + 1 == level_4_extent.x && (level_3_extent.x & 1) == 1 && lx + 2 < 4;
+			let extra_y: bool = output_coordinate.y + 1 == level_4_extent.y && (level_3_extent.y & 1) == 1 && ly + 2 < 4;
+			when extra_x {
+				true => {
+					level_4_depth = nearest_nonzero(
+						level_4_depth,
+						nearest_nonzero(shared_depth[source_index + 2], shared_depth[source_index + 6])
+					);
+				}
+				false => {}
+			}
+			when extra_y {
+				true => {
+					let row2: u32 = source_index + 8;
+					level_4_depth = nearest_nonzero(level_4_depth, nearest_nonzero(shared_depth[row2], shared_depth[row2 + 1]));
+					when extra_x {
+						true => {
+							level_4_depth = nearest_nonzero(level_4_depth, shared_depth[row2 + 2]);
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + lane] = level_4_depth;
+			when output_coordinate.x < level_4_extent.x && output_coordinate.y < level_4_extent.y {
+				true => {
+					write(depth_pyramid.reduced_depth_4, output_coordinate, vec4f(level_4_depth, 0.0, 0.0, 1.0));
+				}
+				false => {}
 			}
 		}
-		shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + lane] = level_4_depth;
-		if (output_coordinate.x < level_4_extent.x && output_coordinate.y < level_4_extent.y) {
-			write(depth_pyramid.reduced_depth_4, output_coordinate, vec4f(level_4_depth, 0.0, 0.0, 1.0));
-		}
+		false => {}
 	}
 	workgroup_barrier();
-	if (lane == 0) {
-		let level_5_depth: f32 = nearest_nonzero(
-			nearest_nonzero(shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET], shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 1]),
-			nearest_nonzero(shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 2], shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 3])
-		);
-		let output_coordinate: vec2u = workgroup_origin / vec2u(16, 16);
-		let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_5);
-		if (output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y) {
-			write(depth_pyramid.reduced_depth_5, output_coordinate, vec4f(level_5_depth, 0.0, 0.0, 1.0));
+	when lane == 0 {
+		true => {
+			let level_5_depth: f32 = nearest_nonzero(
+				nearest_nonzero(shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET], shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 1]),
+				nearest_nonzero(shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 2], shared_depth[DEPTH_PYRAMID_LEVEL_4_OFFSET + 3])
+			);
+			let output_coordinate: vec2u = workgroup_origin / vec2u(16, 16);
+			let output_extent: vec2u = image_size(depth_pyramid.reduced_depth_5);
+			when output_coordinate.x < output_extent.x && output_coordinate.y < output_extent.y {
+				true => {
+					write(depth_pyramid.reduced_depth_5, output_coordinate, vec4f(level_5_depth, 0.0, 0.0, 1.0));
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 
 	// Every later sun folds and combines its boxes in turn.
 	for (let sun: u32 = 1; sun < fitted_suns; sun = sun + 1) {
 		shared_box_cascade[lane] = fold_thread_box(depth_pyramid, sun, in_range, lane, first_pixel, pixel_depths);
 		workgroup_barrier();
-		if (lane < DEPTH_PYRAMID_BOX_COMBINERS) {
-			combine_thread_boxes(lane);
+		when lane < DEPTH_PYRAMID_BOX_COMBINERS {
+			true => {
+				combine_thread_boxes(lane);
+			}
+			false => {}
 		}
 		workgroup_barrier();
 	}
 
 	// The tile's boxes, complete since the barrier after the last combiners, join the frame's.
-	if (lane < receiver_bounds_count) {
-		let bound: u32 = atomic_load(tile_bounds[lane]);
-		if (bound != 0) {
-			atomic_max(depth_pyramid.receiver_bounds.bounds[lane], bound);
+	when lane < receiver_bounds_count {
+		true => {
+			let bound: u32 = atomic_load(tile_bounds[lane]);
+			when bound != 0 {
+				true => {
+					atomic_max(depth_pyramid.receiver_bounds.bounds[lane], bound);
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 }

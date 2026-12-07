@@ -68,8 +68,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 	fn minified(&self) -> bool {
 		self.minified
 	}
-	fn match_break_depth(&mut self) -> &mut Option<usize> {
-		&mut self.match_break_depth
+	fn when_break_depth(&mut self) -> &mut Option<usize> {
+		&mut self.when_break_depth
 	}
 	fn is_reserved_identifier(name: &str) -> bool {
 		super::reserved::is_reserved(name)

@@ -60,12 +60,18 @@ material_dispatch_pixel: fn (tile: vec2u, thread_idx: u32) -> vec2u {
 // outside the visibility image.
 material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispatch, coord: vec2u) -> u32 {
 	let extent: vec2u = image_size(material_dispatch.visibility);
-	if (coord.x >= extent.x || coord.y >= extent.y) {
-		return NO_EVALUATION;
+	when coord.x >= extent.x || coord.y >= extent.y {
+		true => {
+			return NO_EVALUATION;
+		}
+		false => {}
 	}
 	let visibility_id: u32 = image_load_u32(material_dispatch.visibility, coord);
-	if (visibility_id == VISIBILITY_EMPTY) {
-		return NO_EVALUATION;
+	when visibility_id == VISIBILITY_EMPTY {
+		true => {
+			return NO_EVALUATION;
+		}
+		false => {}
 	}
 	let pixel_instance_index: u32 = work_item_instance(visible_work_item(scene, visibility_id));
 	return scene.material_evaluations.evaluation_indices[scene.meshes[pixel_instance_index].material & MESH_MATERIAL_MASK];
@@ -75,8 +81,11 @@ material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispa
 tile_histogram_clear: fn (thread_idx: u32) -> void {
 	atomic_store(tile_histogram_keys[thread_idx], NO_EVALUATION);
 	atomic_store(tile_histogram_counts[thread_idx], 0);
-	if (thread_idx == 0) {
-		atomic_store(tile_quad_votes[0], QUAD_UNVOTED);
+	when thread_idx == 0 {
+		true => {
+			atomic_store(tile_quad_votes[0], QUAD_UNVOTED);
+		}
+		false => {}
 	}
 }
 
@@ -91,22 +100,34 @@ tile_histogram_clear: fn (thread_idx: u32) -> void {
 tile_quad_vote: fn (key: u32) -> void {
 	let first: u32 = subgroup_broadcast_u32(key, 0);
 	let vote: u32 = first;
-	if (subgroup_ballot_any(subgroup_ballot(key != first))) {
-		vote = QUAD_MIXED;
-	}
-	if (subgroup_lane_index() == 0) {
-		let found: u32 = atomic_compare_exchange(tile_quad_votes[0], QUAD_UNVOTED, vote);
-		if (found != QUAD_UNVOTED && found != vote) {
-			atomic_store(tile_quad_votes[0], QUAD_MIXED);
+	when subgroup_ballot_any(subgroup_ballot(key != first)) {
+		true => {
+			vote = QUAD_MIXED;
 		}
+		false => {}
+	}
+	when subgroup_lane_index() == 0 {
+		true => {
+			let found: u32 = atomic_compare_exchange(tile_quad_votes[0], QUAD_UNVOTED, vote);
+			when found != QUAD_UNVOTED && found != vote {
+				true => {
+					atomic_store(tile_quad_votes[0], QUAD_MIXED);
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 }
 
 // Returns the tile pixels of a quad every pixel of which shows one slot, as `tile_histogram_tile_pixels` would count
 // them: 64 in each tile's byte, or 256 for the whole quad in pixel lists.
 tile_quad_pixels: fn (threshold: u32) -> u32 {
-	if (threshold > 64) {
-		return 256;
+	when threshold > 64 {
+		true => {
+			return 256;
+		}
+		false => {}
 	}
 	// 0x40404040.
 	return 1077952576;
@@ -133,46 +154,67 @@ tile_histogram_add: fn (key: u32, child: u32, threshold: u32, ranks: bool) -> u3
 		let leader_lane: u32 = subgroup_ballot_find_lsb(remaining);
 		let leader_key: u32 = subgroup_broadcast_u32(key, leader_lane);
 		let leader_child: u32 = 0;
-		if (threshold <= 64) {
-			leader_child = subgroup_broadcast_u32(child, leader_lane);
+		when threshold <= 64 {
+			true => {
+				leader_child = subgroup_broadcast_u32(child, leader_lane);
+			}
+			false => {}
 		}
 		let matches: bool = key == leader_key && (threshold > 64 || child == leader_child);
 		let matching: vec4u = subgroup_ballot(matches);
 		let leader_run: u32 = NO_EVALUATION;
 
-		if (subgroup_lane_index() == leader_lane) {
-			let shift: u32 = leader_child * 8;
-			let matching_count: u32 = subgroup_ballot_count(matching);
-			// The histogram has an entry for every slot a quad can hold, so the probe always ends at the slot's entry.
-			for (
-				let probe: u32 = 0;
-				probe < MATERIAL_DISPATCH_ENTRIES && leader_run == NO_EVALUATION;
-				probe = probe + 1
-			) {
-				let entry: u32 = (leader_key + probe) & 255;
-				let found: u32 = atomic_load(tile_histogram_keys[entry]);
-				// Most later leaders find an established key and avoid a contended compare-exchange. An empty entry is
-				// claimed, unless another leader claims it first.
-				if (found == NO_EVALUATION) {
-					found = atomic_compare_exchange(tile_histogram_keys[entry], NO_EVALUATION, leader_key);
-				}
-				if (found == NO_EVALUATION || found == leader_key) {
-					let earlier: u32 = atomic_add(tile_histogram_counts[entry], matching_count << shift) >> shift;
-					if (threshold <= 64) {
-						earlier = earlier & 255;
+		when subgroup_lane_index() == leader_lane {
+			true => {
+				let shift: u32 = leader_child * 8;
+				let matching_count: u32 = subgroup_ballot_count(matching);
+				// The histogram has an entry for every slot a quad can hold, so the probe always ends at the slot's entry.
+				for (
+					let probe: u32 = 0;
+					probe < MATERIAL_DISPATCH_ENTRIES && leader_run == NO_EVALUATION;
+					probe = probe + 1
+				) {
+					let entry: u32 = (leader_key + probe) & 255;
+					let found: u32 = atomic_load(tile_histogram_keys[entry]);
+					// Most later leaders find an established key and avoid a contended compare-exchange. An empty entry is
+					// claimed, unless another leader claims it first.
+					when found == NO_EVALUATION {
+						true => {
+							found = atomic_compare_exchange(tile_histogram_keys[entry], NO_EVALUATION, leader_key);
+						}
+						false => {}
 					}
-					leader_run = (earlier << 8) | entry;
+					when found == NO_EVALUATION || found == leader_key {
+						true => {
+							let earlier: u32 = atomic_add(tile_histogram_counts[entry], matching_count << shift) >> shift;
+							when threshold <= 64 {
+								true => {
+									earlier = earlier & 255;
+								}
+								false => {}
+							}
+							leader_run = (earlier << 8) | entry;
+						}
+						false => {}
+					}
 				}
 			}
+			false => {}
 		}
 
-		if (ranks) {
-			let run: u32 = subgroup_broadcast_u32(leader_run, leader_lane);
-			// Every lane takes part in the count, so it stays a collective of the whole subgroup.
-			let earlier_matching: u32 = subgroup_exclusive_count(matches);
-			if (matches) {
-				packed_rank = run + (earlier_matching << 8);
+		when ranks {
+			true => {
+				let run: u32 = subgroup_broadcast_u32(leader_run, leader_lane);
+				// Every lane takes part in the count, so it stays a collective of the whole subgroup.
+				let earlier_matching: u32 = subgroup_exclusive_count(matches);
+				when matches {
+					true => {
+						packed_rank = run + (earlier_matching << 8);
+					}
+					false => {}
+				}
 			}
+			false => {}
 		}
 
 		remaining = subgroup_ballot_and_not(remaining, matching);
@@ -183,8 +225,11 @@ tile_histogram_add: fn (key: u32, child: u32, threshold: u32, ranks: bool) -> u3
 // Returns the pixels histogram entry `entry` counted for its slot, one byte a tile, or for the whole quad in pixel
 // lists, or zero when the entry holds no slot.
 tile_histogram_tile_pixels: fn (entry: u32) -> u32 {
-	if (atomic_load(tile_histogram_keys[entry]) == NO_EVALUATION) {
-		return 0;
+	when atomic_load(tile_histogram_keys[entry]) == NO_EVALUATION {
+		true => {
+			return 0;
+		}
+		false => {}
 	}
 	return atomic_load(tile_histogram_counts[entry]);
 }
@@ -202,8 +247,11 @@ tile_histogram_lists_tile: fn (pixels: u32, threshold: u32) -> bool {
 // pixels. Both the count and mapping passes split quads here, so they agree on every list. A pixel list's entry counts
 // the whole quad, which is all pixels, starting at the run's base.
 tile_histogram_split: fn (tile_pixels: u32, threshold: u32) -> TileHistogramSplit {
-	if (threshold > 64) {
-		return TileHistogramSplit(0, 0, tile_pixels, 0);
+	when threshold > 64 {
+		true => {
+			return TileHistogramSplit(0, 0, tile_pixels, 0);
+		}
+		false => {}
 	}
 	let tiles: u32 = 0;
 	let idle_threads: u32 = 0;
@@ -211,13 +259,16 @@ tile_histogram_split: fn (tile_pixels: u32, threshold: u32) -> TileHistogramSpli
 	let starts: u32 = 0;
 	for (let child: u32 = 0; child < 4; child = child + 1) {
 		let child_pixels: u32 = (tile_pixels >> (child * 8)) & 255;
-		if (tile_histogram_lists_tile(child_pixels, threshold)) {
-			tiles = tiles + 1;
-			idle_threads = idle_threads + 64 - child_pixels;
-			starts = starts | (255 << (child * 8));
-		} else {
-			starts = starts | (pixels << (child * 8));
-			pixels = pixels + child_pixels;
+		when tile_histogram_lists_tile(child_pixels, threshold) {
+			true => {
+				tiles = tiles + 1;
+				idle_threads = idle_threads + 64 - child_pixels;
+				starts = starts | (255 << (child * 8));
+			}
+			false => {
+				starts = starts | (pixels << (child * 8));
+				pixels = pixels + child_pixels;
+			}
 		}
 	}
 	return TileHistogramSplit(tiles, idle_threads, pixels, starts);

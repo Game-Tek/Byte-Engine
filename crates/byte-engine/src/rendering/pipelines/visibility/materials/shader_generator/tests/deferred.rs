@@ -71,23 +71,41 @@ pub(super) fn gbuffer_normals_and_shares_round_trip_within_their_quantization_in
 			// A Fibonacci sphere covers every octant evenly; the axes and diagonals lie on the octahedron's seams.
 			for (let index: u32 = 0; index < 518; index = index + 1) {
 				let normal: vec3f = vec3f(0.0, 0.0, 1.0);
-				if (index < 512) {
-					let z: f32 = 1.0 - (f32(index) + 0.5) / 256.0;
-					let radius: f32 = sqrt(max(1.0 - z * z, 0.0));
-					let angle: f32 = f32(index) * 2.39996322973;
-					normal = vec3f(radius * cos(angle), radius * sin(angle), z);
-				} else if (index == 512) {
-					normal = vec3f(1.0, 0.0, 0.0);
-				} else if (index == 513) {
-					normal = vec3f(0.0, 0.0 - 1.0, 0.0);
-				} else if (index == 514) {
-					normal = vec3f(0.0, 0.0, 0.0 - 1.0);
-				} else if (index == 515) {
-					normal = normalize(vec3f(1.0, 1.0, 0.0 - 1.0));
-				} else if (index == 516) {
-					normal = normalize(vec3f(0.0 - 1.0, 0.0, 0.0 - 0.000001));
-				} else {
-					normal = normalize(vec3f(0.0 - 1.0, 0.0 - 1.0, 0.0));
+				when index < 512 {
+					true => {
+						let z: f32 = 1.0 - (f32(index) + 0.5) / 256.0;
+						let radius: f32 = sqrt(max(1.0 - z * z, 0.0));
+						let angle: f32 = f32(index) * 2.39996322973;
+						normal = vec3f(radius * cos(angle), radius * sin(angle), z);
+					}
+					false => when index == 512 {
+						true => {
+							normal = vec3f(1.0, 0.0, 0.0);
+						}
+						false => when index == 513 {
+							true => {
+								normal = vec3f(0.0, 0.0 - 1.0, 0.0);
+							}
+							false => when index == 514 {
+								true => {
+									normal = vec3f(0.0, 0.0, 0.0 - 1.0);
+								}
+								false => when index == 515 {
+									true => {
+										normal = normalize(vec3f(1.0, 1.0, 0.0 - 1.0));
+									}
+									false => when index == 516 {
+										true => {
+											normal = normalize(vec3f(0.0 - 1.0, 0.0, 0.0 - 0.000001));
+										}
+										false => {
+											normal = normalize(vec3f(0.0 - 1.0, 0.0 - 1.0, 0.0));
+										}
+									}
+								}
+							}
+						}
+					}
 				}
 				let share: f32 = f32(index % 97) / 96.0;
 				let packed: u32 = gbuffer_pack_normal(normal, share);

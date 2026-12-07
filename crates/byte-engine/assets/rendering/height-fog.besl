@@ -37,8 +37,11 @@ Fog: layer {
 // Returns the depth-aware weight of a march texel whose alpha is `texel_distance` for a pixel whose alpha would be
 // `distance`, both log2(1 + meters), or zero for a texel nothing was marched into.
 march_weight: fn (bilinear: f32, texel_distance: f32, distance: f32) -> f32 {
-	if (texel_distance <= 0.0) {
-		return 0.0;
+	when texel_distance <= 0.0 {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	return bilinear / (0.01 + 16.0 * abs(texel_distance - distance));
 }
@@ -50,16 +53,22 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, fog_layer: Fog) -> ve
 	// Background pixels hold no surface. Reverse Z puts the near plane at depth 1, which still gives their direction.
 	let is_surface: bool = depth > 0.000001;
 	let ray_depth: f32 = 1.0;
-	if (is_surface) {
-		ray_depth = depth;
+	when is_surface {
+		true => {
+			ray_depth = depth;
+		}
+		false => {}
 	}
 	let offset: vec4f = fog_layer.fog_parameters.pixel_to_camera_offset * vec4f(f32(coordinate.x), f32(coordinate.y), ray_depth, 1.0);
 	let ray: vec3f = vec3f(offset.x, offset.y, offset.z) * (1.0 / offset.w);
 	let ray_length: f32 = length(ray);
 	let direction: vec3f = ray * (1.0 / ray_length);
 	let distance: f32 = BACKGROUND_DISTANCE;
-	if (is_surface) {
-		distance = ray_length;
+	when is_surface {
+		true => {
+			distance = ray_length;
+		}
+		false => {}
 	}
 
 	let fog: f32 = 1.0 - exp(0.0 - fog_optical_depth(fog_layer.fog_parameters.layers[0], fog_layer.fog_parameters.layers[1], direction, distance));
@@ -88,21 +97,27 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, fog_layer: Fog) -> ve
 	// The sky's light is the same everywhere along the ray: the fog shows it in proportion to how much of the view it
 	// hides.
 	let light: vec3f = vec3f(fog_layer.fog_parameters.ambient_inscattering.x, fog_layer.fog_parameters.ambient_inscattering.y, fog_layer.fog_parameters.ambient_inscattering.z) * opacity;
-	if (total_weight > 0.0) {
-		let marched: vec4f = (top_left * top_left_weight + top_right * top_right_weight + bottom_left * bottom_left_weight
-			+ bottom_right * bottom_right_weight) * (1.0 / total_weight);
-		// The march gathered the light of the whole fog, which the maximum opacity scales down with the rest.
-		let opacity_scale: f32 = 1.0;
-		if (fog > 0.0) {
-			opacity_scale = opacity / fog;
+	when total_weight > 0.0 {
+		true => {
+			let marched: vec4f = (top_left * top_left_weight + top_right * top_right_weight + bottom_left * bottom_left_weight
+				+ bottom_right * bottom_right_weight) * (1.0 / total_weight);
+			// The march gathered the light of the whole fog, which the maximum opacity scales down with the rest.
+			let opacity_scale: f32 = 1.0;
+			when fog > 0.0 {
+				true => {
+					opacity_scale = opacity / fog;
+				}
+				false => {}
+			}
+			light = light + vec3f(marched.x, marched.y, marched.z) * opacity_scale;
 		}
-		light = light + vec3f(marched.x, marched.y, marched.z) * opacity_scale;
-	} else {
-		// The phase function's angular part is (1 + g² − 2g cos θ)^-3/2.
-		let sun_direction: vec3f = vec3f(fog_layer.fog_parameters.sun_direction.x, fog_layer.fog_parameters.sun_direction.y, fog_layer.fog_parameters.sun_direction.z);
-		let phase_root: f32 = inversesqrt(fog_layer.fog_parameters.scattering.x - fog_layer.fog_parameters.scattering.y * dot(direction, sun_direction));
-		light = light + vec3f(fog_layer.fog_parameters.sun_inscattering.x, fog_layer.fog_parameters.sun_inscattering.y, fog_layer.fog_parameters.sun_inscattering.z)
-			* (phase_root * phase_root * phase_root * opacity);
+		false => {
+			// The phase function's angular part is (1 + g² − 2g cos θ)^-3/2.
+			let sun_direction: vec3f = vec3f(fog_layer.fog_parameters.sun_direction.x, fog_layer.fog_parameters.sun_direction.y, fog_layer.fog_parameters.sun_direction.z);
+			let phase_root: f32 = inversesqrt(fog_layer.fog_parameters.scattering.x - fog_layer.fog_parameters.scattering.y * dot(direction, sun_direction));
+			light = light + vec3f(fog_layer.fog_parameters.sun_inscattering.x, fog_layer.fog_parameters.sun_inscattering.y, fog_layer.fog_parameters.sun_inscattering.z)
+				* (phase_root * phase_root * phase_root * opacity);
+		}
 	}
 	let color: vec3f = vec3f(scene.x, scene.y, scene.z);
 	let fogged: vec3f = color * (1.0 - opacity) + light;

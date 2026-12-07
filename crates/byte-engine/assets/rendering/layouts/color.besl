@@ -10,8 +10,11 @@ splat3: fn(value: f32) -> vec3f {
 }
 
 linear_srgb_channel_to_srgb: fn(channel: f32) -> f32 {
-	if (channel <= 0.0031308) {
-		return 12.92 * channel;
+	when channel <= 0.0031308 {
+		true => {
+			return 12.92 * channel;
+		}
+		false => {}
 	}
 	return 1.055 * pow(channel, 1.0 / 2.4) - 0.055;
 }

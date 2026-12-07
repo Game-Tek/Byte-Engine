@@ -728,7 +728,7 @@ pub(super) fn describe_node(node: &Nodes) -> &'static str {
 		Nodes::Member { .. } => "member",
 		Nodes::Function { .. } => "function",
 		Nodes::Conditional { .. } => "conditional",
-		Nodes::Match { .. } => "match",
+		Nodes::When { .. } => "match",
 		Nodes::ForLoop { .. } => "for loop",
 		Nodes::Specialization { .. } => "specialization",
 		Nodes::Expression(_) => "expression",

@@ -7,8 +7,11 @@ use ::byte_engine::rendering::visibility::layouts::velocity::*;
 
 main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	let instance: u32 = input.thread_id.x;
-	if (instance >= velocity.motion_parameters.instance_slots) {
-		return;
+	when instance >= velocity.motion_parameters.instance_slots {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	velocity.previous_clip_transforms[instance] = clip_from_model(
 		velocity.motion_parameters.current_view_projection,

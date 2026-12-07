@@ -32,26 +32,41 @@ main: fn (input: StageInput, light_clusters: LightClusters) -> void {
 		let light_type: u32 = light_clusters.lighting_data.lights[light_index].type;
 		// Directional lights reach every pixel, and material evaluation lights it with them before it reads its cluster,
 		// so no cluster lists them.
-		if (light_type == DIRECTIONAL_LIGHT) {
-			continue;
+		when light_type == DIRECTIONAL_LIGHT {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let radius: f32 = light_clusters.lighting_data.lights[light_index].reach * reach_scale;
-		if (radius > 0.0) {
-			let center: vec3f = light_clusters.lighting_data.lights[light_index].position;
-			// A narrow cone fits in the sphere through its apex and the rim of its cap. Past a 45 degree half angle
-			// that sphere grows larger than the ball around the apex, so wide cones keep the ball.
-			if (light_type == CONE_LIGHT) {
-				let outer_cosine: f32 = light_clusters.lighting_data.lights[light_index].cone_cosines.y;
-				let squared_cosine: f32 = outer_cosine * outer_cosine;
-				if (outer_cosine > 0.0 && squared_cosine > 0.5) {
-					radius = radius / (2.0 * squared_cosine);
-					center = center + light_clusters.lighting_data.lights[light_index].direction * radius;
+		when radius > 0.0 {
+			true => {
+				let center: vec3f = light_clusters.lighting_data.lights[light_index].position;
+				// A narrow cone fits in the sphere through its apex and the rim of its cap. Past a 45 degree half angle
+				// that sphere grows larger than the ball around the apex, so wide cones keep the ball.
+				when light_type == CONE_LIGHT {
+					true => {
+						let outer_cosine: f32 = light_clusters.lighting_data.lights[light_index].cone_cosines.y;
+						let squared_cosine: f32 = outer_cosine * outer_cosine;
+						when outer_cosine > 0.0 && squared_cosine > 0.5 {
+							true => {
+								radius = radius / (2.0 * squared_cosine);
+								center = center + light_clusters.lighting_data.lights[light_index].direction * radius;
+							}
+							false => {}
+						}
+					}
+					false => {}
+				}
+				let view_center: vec3f = light_clusters.light_cluster_parameters.view * vec4f(center.x, center.y, center.z, 1.0);
+				when squared_distance_to_box(view_center, bounds.box_min, bounds.box_max) <= radius * radius {
+					true => {
+						mask = mask | (one << bit);
+					}
+					false => {}
 				}
 			}
-			let view_center: vec3f = light_clusters.light_cluster_parameters.view * vec4f(center.x, center.y, center.z, 1.0);
-			if (squared_distance_to_box(view_center, bounds.box_min, bounds.box_max) <= radius * radius) {
-				mask = mask | (one << bit);
-			}
+			false => {}
 		}
 	}
 	light_clusters.light_cluster_masks.words[cluster * LIGHT_CLUSTER_MASK_WORDS + word] = mask;

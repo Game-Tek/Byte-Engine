@@ -142,8 +142,11 @@ clip_toward_center: fn (point: vec3f, center: vec3f, extent: vec3f) -> vec3f {
 	let offset: vec3f = point - center;
 	let units: vec3f = abs(offset / max(extent, vec3f(0.000001, 0.000001, 0.000001)));
 	let largest: f32 = max(units.x, max(units.y, units.z));
-	if (largest > 1.0) {
-		return center + offset / largest;
+	when largest > 1.0 {
+		true => {
+			return center + offset / largest;
+		}
+		false => {}
 	}
 	return point;
 }
@@ -154,8 +157,11 @@ clip_toward_center: fn (point: vec3f, center: vec3f, extent: vec3f) -> vec3f {
 sample_history: fn (position: vec2f, size: vec2f, inv_size: vec2f) -> vec4f {
 	let center: vec2f = floor(position - vec2f(0.5, 0.5)) + vec2f(0.5, 0.5);
 	let f: vec2f = position - center;
-	if (abs(f.x) < 0.001 && abs(f.y) < 0.001) {
-		return max(fetch(history, clamped_texel(center, size)), vec4f(0.0, 0.0, 0.0, 0.0));
+	when abs(f.x) < 0.001 && abs(f.y) < 0.001 {
+		true => {
+			return max(fetch(history, clamped_texel(center, size)), vec4f(0.0, 0.0, 0.0, 0.0));
+		}
+		false => {}
 	}
 	let f2: vec2f = f * f;
 	let w0: vec2f = f * (vec2f(-0.5, -0.5) + f * (vec2f(1.0, 1.0) - 0.5 * f));
@@ -219,8 +225,11 @@ main: fn (input: StageInput) -> void {
 		shared_tile[slot] = vec4f(weighted.x, weighted.y, weighted.z, device_depth);
 	}
 	workgroup_barrier();
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
 	let sample: vec2u = nearest_sample(pixel, scale, jitter, render_size);
@@ -230,9 +239,12 @@ main: fn (input: StageInput) -> void {
 	let current_alpha: f32 = fetch(scene_texture, sample).w;
 	let falloff: f32 = parameters.sample_falloff;
 	let sample_weight: f32 = 1.0;
-	if (falloff > 0.0) {
-		let sample_offset: vec2f = (vec2f(f32(sample.x) + 0.5, f32(sample.y) + 0.5) - jitter) * inv_scale - center;
-		sample_weight = exp(0.0 - falloff * dot(sample_offset, sample_offset));
+	when falloff > 0.0 {
+		true => {
+			let sample_offset: vec2f = (vec2f(f32(sample.x) + 0.5, f32(sample.y) + 0.5) - jitter) * inv_scale - center;
+			sample_weight = exp(0.0 - falloff * dot(sample_offset, sample_offset));
+		}
+		false => {}
 	}
 
 	// The neighborhood's moments in weighted YCoCg, and the nearest surface among the same 3 x 3 render pixels: the
@@ -255,28 +267,37 @@ main: fn (input: StageInput) -> void {
 			second_moment = second_moment + weighted * weighted;
 			minimum = min(minimum, weighted);
 			maximum = max(maximum, weighted);
-			if (falloff > 0.0) {
-				// The neighbor's own sample, held inside the render extent as its slot is.
-				let neighbor: vec2u = vec2u(
-					min(max(sample.x + dx, 1), render_extent.x) - 1,
-					min(max(sample.y + dy, 1), render_extent.y) - 1
-				);
-				let neighbor_offset: vec2f = (vec2f(f32(neighbor.x) + 0.5, f32(neighbor.y) + 0.5) - jitter) * inv_scale - center;
-				let neighbor_weight: f32 = exp(0.0 - falloff * dot(neighbor_offset, neighbor_offset));
-				filtered = filtered + weighted * neighbor_weight;
-				filter_total = filter_total + neighbor_weight;
+			when falloff > 0.0 {
+				true => {
+					// The neighbor's own sample, held inside the render extent as its slot is.
+					let neighbor: vec2u = vec2u(
+						min(max(sample.x + dx, 1), render_extent.x) - 1,
+						min(max(sample.y + dy, 1), render_extent.y) - 1
+					);
+					let neighbor_offset: vec2f = (vec2f(f32(neighbor.x) + 0.5, f32(neighbor.y) + 0.5) - jitter) * inv_scale - center;
+					let neighbor_weight: f32 = exp(0.0 - falloff * dot(neighbor_offset, neighbor_offset));
+					filtered = filtered + weighted * neighbor_weight;
+					filter_total = filter_total + neighbor_weight;
+				}
+				false => {}
 			}
-			if (entry.w > nearest_depth) {
-				nearest_depth = entry.w;
-				nearest_dx = dx;
-				nearest_dy = dy;
+			when entry.w > nearest_depth {
+				true => {
+					nearest_depth = entry.w;
+					nearest_dx = dx;
+					nearest_dy = dy;
+				}
+				false => {}
 			}
 		}
 	}
 	let center_entry: vec4f = shared_tile[(sample_slot.y + 1) * TAA_SHARED_SIDE + sample_slot.x + 1];
 	let current_weighted: vec3f = vec3f(center_entry.x, center_entry.y, center_entry.z);
-	if (falloff > 0.0) {
-		current_weighted = filtered / filter_total;
+	when falloff > 0.0 {
+		true => {
+			current_weighted = filtered / filter_total;
+		}
+		false => {}
 	}
 	let nearest_pixel: vec2u = vec2u(
 		min(max(sample.x + nearest_dx, 1), render_extent.x) - 1,
@@ -298,66 +319,81 @@ main: fn (input: StageInput) -> void {
 	// previous depth's instead of waiting on the test's result. A disoccluded pixel discards it.
 	let keeps_history: bool = parameters.reset == 0 && !off_screen;
 	let history_sample: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (keeps_history) {
-		history_sample = sample_history(previous_position, size, inv_size);
+	when keeps_history {
+		true => {
+			history_sample = sample_history(previous_position, size, inv_size);
+		}
+		false => {}
 	}
 
 	// History that lands off screen is dropped anyway, so only on-screen history tests for disocclusion.
 	let disoccluded: bool = false;
-	if (!off_screen) {
-		// The surface's previous linear depth: its current depth reprojected into the previous view, or the previous far
-		// plane for the background, whose reversed depth is 0.
-		let previous_unproject: vec2f = parameters.previous_depth_unproject;
-		let surface_previous_z: f32 = previous_unproject.x / previous_unproject.y;
-		if (nearest_depth > 0.0) {
-			let nearest_ndc: vec2f = vec2f(
-				(f32(nearest_pixel.x) + 0.5) / render_size.x * 2.0 - 1.0,
-				1.0 - (f32(nearest_pixel.y) + 0.5) / render_size.y * 2.0
-			);
-			let linear_z: f32 = parameters.depth_unproject.x / (nearest_depth + parameters.depth_unproject.y);
-			surface_previous_z = dot(parameters.previous_depth_row, vec4f(nearest_ndc.x, nearest_ndc.y, nearest_depth, 1.0)) * linear_z;
+	when !off_screen {
+		true => {
+			// The surface's previous linear depth: its current depth reprojected into the previous view, or the previous far
+			// plane for the background, whose reversed depth is 0.
+			let previous_unproject: vec2f = parameters.previous_depth_unproject;
+			let surface_previous_z: f32 = previous_unproject.x / previous_unproject.y;
+			when nearest_depth > 0.0 {
+				true => {
+					let nearest_ndc: vec2f = vec2f(
+						(f32(nearest_pixel.x) + 0.5) / render_size.x * 2.0 - 1.0,
+						1.0 - (f32(nearest_pixel.y) + 0.5) / render_size.y * 2.0
+					);
+					let linear_z: f32 = parameters.depth_unproject.x / (nearest_depth + parameters.depth_unproject.y);
+					surface_previous_z = dot(parameters.previous_depth_row, vec4f(nearest_ndc.x, nearest_ndc.y, nearest_depth, 1.0)) * linear_z;
+				}
+				false => {}
+			}
+			// The farthest of the 4 previous depth texels around the reprojected point, which a surface still visible from
+			// there reaches: the smallest reversed depth. A still native-scale pixel lands directly on its own previous texel.
+			let farthest_depth: f32 = 1.0;
+			when native_scale && abs(motion_xy.x) < 0.001 && abs(motion_xy.y) < 0.001 {
+				true => {
+					farthest_depth = fetch(previous_depth, pixel).x;
+				}
+				false => {
+					// One gather reads the 4 texels around the reprojected point: the coordinate sits on the corner they share,
+					// half a texel from any other 2 x 2 block, and the clamping sampler holds them inside the render extent.
+					let corner: vec2f = floor(previous_position * scale - vec2f(0.5, 0.5));
+					let quad: vec4f = gather(previous_depth, (corner + vec2f(1.0, 1.0)) / render_size);
+					farthest_depth = min(min(quad.x, quad.y), min(quad.z, quad.w));
+				}
+			}
+			// `numerator / (farthest_depth + offset) < share * surface_previous_z`, multiplied through by the positive
+			// `farthest_depth + offset` so the test needs no divide.
+			disoccluded = previous_unproject.x
+				< DISOCCLUSION_DEPTH_SHARE * surface_previous_z * (farthest_depth + previous_unproject.y);
 		}
-		// The farthest of the 4 previous depth texels around the reprojected point, which a surface still visible from
-		// there reaches: the smallest reversed depth. A still native-scale pixel lands directly on its own previous texel.
-		let farthest_depth: f32 = 1.0;
-		if (native_scale && abs(motion_xy.x) < 0.001 && abs(motion_xy.y) < 0.001) {
-			farthest_depth = fetch(previous_depth, pixel).x;
-		} else {
-			// One gather reads the 4 texels around the reprojected point: the coordinate sits on the corner they share,
-			// half a texel from any other 2 x 2 block, and the clamping sampler holds them inside the render extent.
-			let corner: vec2f = floor(previous_position * scale - vec2f(0.5, 0.5));
-			let quad: vec4f = gather(previous_depth, (corner + vec2f(1.0, 1.0)) / render_size);
-			farthest_depth = min(min(quad.x, quad.y), min(quad.z, quad.w));
-		}
-		// `numerator / (farthest_depth + offset) < share * surface_previous_z`, multiplied through by the positive
-		// `farthest_depth + offset` so the test needs no divide.
-		disoccluded = previous_unproject.x
-			< DISOCCLUSION_DEPTH_SHARE * surface_previous_z * (farthest_depth + previous_unproject.y);
+		false => {}
 	}
 
 	let feedback: f32 = 0.0;
 	let frames: f32 = 0.0;
 	let clipped: vec3f = current_weighted;
-	if (keeps_history && !disoccluded) {
-		let history_color: vec3f = vec3f(history_sample.x, history_sample.y, history_sample.z) * parameters.exposure_ratio;
-		let box_center: vec3f = (box_minimum + box_maximum) * 0.5;
-		let box_extent: vec3f = max((box_maximum - box_minimum) * 0.5, vec3f(0.0, 0.0, 0.0));
-		clipped = clip_toward_center(weigh(history_color), box_center, box_extent);
+	when keeps_history && !disoccluded {
+		true => {
+			let history_color: vec3f = vec3f(history_sample.x, history_sample.y, history_sample.z) * parameters.exposure_ratio;
+			let box_center: vec3f = (box_minimum + box_maximum) * 0.5;
+			let box_extent: vec3f = max((box_maximum - box_minimum) * 0.5, vec3f(0.0, 0.0, 0.0));
+			clipped = clip_toward_center(weigh(history_color), box_center, box_extent);
 
-		let current_luma: f32 = current_weighted.x / max(1.0 - current_weighted.x, 0.0000001);
-		let history_luma: f32 = clipped.x / max(1.0 - clipped.x, 0.0000001);
-		let difference: f32 = abs(current_luma - history_luma) / max(max(current_luma, history_luma), LUMA_FLOOR);
-		let similarity: f32 = (1.0 - difference) * (1.0 - difference);
-		// A still pixel's samples differ from its history only by the jitter, which the history should average, so the
-		// luma difference lowers the history's weight only as the pixel moves.
-		let speed: f32 = length(motion_xy);
-		let luma_feedback: f32 = lerp(parameters.feedback_min, parameters.feedback_max, similarity);
-		feedback = lerp(parameters.feedback_max, luma_feedback, clamp(speed / SLOW_SPEED, 0.0, 1.0));
-		feedback = lerp(feedback, parameters.feedback_min, clamp((speed - SLOW_SPEED) / (FAST_SPEED - SLOW_SPEED), 0.0, 1.0));
-		let history_frames: f32 = round(history_sample.w * MAX_FRAME_COUNT);
-		feedback = min(feedback, history_frames / (history_frames + 1.0));
-		feedback = feedback * (1.0 - fetch(reactive, sample).x);
-		frames = min(history_frames + 1.0, MAX_FRAME_COUNT);
+			let current_luma: f32 = current_weighted.x / max(1.0 - current_weighted.x, 0.0000001);
+			let history_luma: f32 = clipped.x / max(1.0 - clipped.x, 0.0000001);
+			let difference: f32 = abs(current_luma - history_luma) / max(max(current_luma, history_luma), LUMA_FLOOR);
+			let similarity: f32 = (1.0 - difference) * (1.0 - difference);
+			// A still pixel's samples differ from its history only by the jitter, which the history should average, so the
+			// luma difference lowers the history's weight only as the pixel moves.
+			let speed: f32 = length(motion_xy);
+			let luma_feedback: f32 = lerp(parameters.feedback_min, parameters.feedback_max, similarity);
+			feedback = lerp(parameters.feedback_max, luma_feedback, clamp(speed / SLOW_SPEED, 0.0, 1.0));
+			feedback = lerp(feedback, parameters.feedback_min, clamp((speed - SLOW_SPEED) / (FAST_SPEED - SLOW_SPEED), 0.0, 1.0));
+			let history_frames: f32 = round(history_sample.w * MAX_FRAME_COUNT);
+			feedback = min(feedback, history_frames / (history_frames + 1.0));
+			feedback = feedback * (1.0 - fetch(reactive, sample).x);
+			frames = min(history_frames + 1.0, MAX_FRAME_COUNT);
+		}
+		false => {}
 	}
 
 	// A sample far from the pixel's center says less about it, so the history keeps more of its weight.
@@ -367,29 +403,47 @@ main: fn (input: StageInput) -> void {
 
 	// The debug views write consecutive pool slots in declaration order.
 	let slot: u32 = parameters.debug_view_first_slot;
-	if (parameters.debug_view_velocity) {
-		let scaled: vec2f = clamp(motion_xy / DEBUG_VELOCITY_SCALE, vec2f(-1.0, -1.0), vec2f(1.0, 1.0));
-		write(debug_view_targets[slot], pixel, vec4f(scaled.x * 0.5 + 0.5, scaled.y * 0.5 + 0.5, 0.0, 1.0));
-		slot = slot + 1;
-	}
-	if (parameters.debug_view_disocclusion) {
-		let marks: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
-		if (off_screen) {
-			marks[0] = 1.0;
+	when parameters.debug_view_velocity {
+		true => {
+			let scaled: vec2f = clamp(motion_xy / DEBUG_VELOCITY_SCALE, vec2f(-1.0, -1.0), vec2f(1.0, 1.0));
+			write(debug_view_targets[slot], pixel, vec4f(scaled.x * 0.5 + 0.5, scaled.y * 0.5 + 0.5, 0.0, 1.0));
+			slot = slot + 1;
 		}
-		if (disoccluded) {
-			marks[1] = 1.0;
+		false => {}
+	}
+	when parameters.debug_view_disocclusion {
+		true => {
+			let marks: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
+			when off_screen {
+				true => {
+					marks[0] = 1.0;
+				}
+				false => {}
+			}
+			when disoccluded {
+				true => {
+					marks[1] = 1.0;
+				}
+				false => {}
+			}
+			write(debug_view_targets[slot], pixel, marks);
+			slot = slot + 1;
 		}
-		write(debug_view_targets[slot], pixel, marks);
-		slot = slot + 1;
+		false => {}
 	}
-	if (parameters.debug_view_reactive) {
-		let mask: f32 = fetch(reactive, sample).x;
-		write(debug_view_targets[slot], pixel, vec4f(mask, mask, mask, 1.0));
-		slot = slot + 1;
+	when parameters.debug_view_reactive {
+		true => {
+			let mask: f32 = fetch(reactive, sample).x;
+			write(debug_view_targets[slot], pixel, vec4f(mask, mask, mask, 1.0));
+			slot = slot + 1;
+		}
+		false => {}
 	}
-	if (parameters.debug_view_frames) {
-		let shown: f32 = min(frames / DEBUG_FRAMES_SCALE, 1.0);
-		write(debug_view_targets[slot], pixel, vec4f(shown, shown, shown, 1.0));
+	when parameters.debug_view_frames {
+		true => {
+			let shown: f32 = min(frames / DEBUG_FRAMES_SCALE, 1.0);
+			write(debug_view_targets[slot], pixel, vec4f(shown, shown, shown, 1.0));
+		}
+		false => {}
 	}
 }

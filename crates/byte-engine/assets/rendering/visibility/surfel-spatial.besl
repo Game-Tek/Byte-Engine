@@ -131,8 +131,11 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 		let l: vec4f = fetch(surfel_spatial.surfel_temporal_history, coord);
 		shared_light[idx] = vec4f16(f16(l.x), f16(l.y), f16(l.z), f16(l.w));
 	}
-	if (lane == 0) {
-		atomic_store(shared_need_fallback[0], 0);
+	when lane == 0 {
+		true => {
+			atomic_store(shared_need_fallback[0], 0);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
@@ -147,162 +150,219 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 	let around_weight: f32 = 0.0;
 	let inv_z: f32 = 0.0;
 
-	if (active) {
-		let center_confidence: f32 = shared_confidence[center_tile_idx];
-		let center_h: vec4f16 = shared_light[center_tile_idx];
-		let center: vec4f = vec4f(f32(center_h.x), f32(center_h.y), f32(center_h.z), f32(center_h.w));
-		let normal_h: vec2f16 = shared_normal[center_tile_idx];
-		let normal: vec3f = decode_stored_normal(vec4f(f32(normal_h.x), f32(normal_h.y), 0.0, 0.0));
-		let has_normal: bool = dot(normal, normal) != 0.0;
-		let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
-		let position: vec3f = view_position(screen_trace, pixel_f, z);
-		inv_z = 1.0 / z;
+	when active {
+		true => {
+			let center_confidence: f32 = shared_confidence[center_tile_idx];
+			let center_h: vec4f16 = shared_light[center_tile_idx];
+			let center: vec4f = vec4f(f32(center_h.x), f32(center_h.y), f32(center_h.z), f32(center_h.w));
+			let normal_h: vec2f16 = shared_normal[center_tile_idx];
+			let normal: vec3f = decode_stored_normal(vec4f(f32(normal_h.x), f32(normal_h.y), 0.0, 0.0));
+			let has_normal: bool = dot(normal, normal) != 0.0;
+			let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
+			let position: vec3f = view_position(screen_trace, pixel_f, z);
+			inv_z = 1.0 / z;
 
-		let confident: f32 = clamp(center_confidence / SURFEL_SPATIAL_FULL_CONFIDENCE, 0.0, 1.0);
-		let radius: f32 = sqrt(mix(
-			SURFEL_SPATIAL_FAR_RADIUS * SURFEL_SPATIAL_FAR_RADIUS,
-			SURFEL_SPATIAL_NEAR_RADIUS * SURFEL_SPATIAL_NEAR_RADIUS,
-			confident
-		));
-		// Skip exp() on confident pixels (confident >= 0.5 always yields SURFEL_SPATIAL_MIN_TAPS = 2).
-		let taps: u32 = SURFEL_SPATIAL_MIN_TAPS;
-		if (confident < 0.5) {
-			let lack: f32 = 1.0 - confident;
-			taps = clamp(u32(exp(2.77258872 * lack * lack)), SURFEL_SPATIAL_MIN_TAPS, SURFEL_SPATIAL_TAPS);
-		}
-
-		filtered = surfel_crunch(center) * center_confidence;
-		filtered_weight = center_confidence;
-		around = center * center_confidence;
-		around_weight = center_confidence;
-
-		let tile_min_x: f32 = f32(wg_origin.x) - 1.0;
-		let tile_min_y: f32 = f32(wg_origin.y) - 1.0;
-		let tile_max_x: f32 = tile_min_x + f32(SURFEL_SPATIAL_TILE_SIDE);
-		let tile_max_y: f32 = tile_min_y + f32(SURFEL_SPATIAL_TILE_SIDE);
-		let extent_f: vec2f = vec2f(f32(extent.x), f32(extent.y));
-
-		for (let tap: u32 = 1; tap < taps; tap = tap + 1) {
-			let tap_pos: vec2f = pixel_f + SURFEL_SPIRAL_OFFSETS[tap - 1] * radius;
-			let tap_x: f32 = floor(tap_pos.x + 0.5);
-			let tap_y: f32 = floor(tap_pos.y + 0.5);
-			if (tap_x < 0.0 || tap_y < 0.0 || tap_x >= extent_f.x || tap_y >= extent_f.y) {
-				continue;
-			}
-			let tap_z: f32 = 0.0;
-			let tap_confidence: f32 = 0.0;
-			let tap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-			let tap_stored_normal: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-			if (tap_x >= tile_min_x && tap_y >= tile_min_y && tap_x < tile_max_x && tap_y < tile_max_y) {
-				let tidx: u32 = u32(tap_y - tile_min_y) * SURFEL_SPATIAL_TILE_SIDE + u32(tap_x - tile_min_x);
-				tap_z = shared_z[tidx];
-				tap_confidence = shared_confidence[tidx];
-				if (tap_z == 0.0 || tap_confidence <= 0.0) {
-					continue;
+			let confident: f32 = clamp(center_confidence / SURFEL_SPATIAL_FULL_CONFIDENCE, 0.0, 1.0);
+			let radius: f32 = sqrt(mix(
+				SURFEL_SPATIAL_FAR_RADIUS * SURFEL_SPATIAL_FAR_RADIUS,
+				SURFEL_SPATIAL_NEAR_RADIUS * SURFEL_SPATIAL_NEAR_RADIUS,
+				confident
+			));
+			// Skip exp() on confident pixels (confident >= 0.5 always yields SURFEL_SPATIAL_MIN_TAPS = 2).
+			let taps: u32 = SURFEL_SPATIAL_MIN_TAPS;
+			when confident < 0.5 {
+				true => {
+					let lack: f32 = 1.0 - confident;
+					taps = clamp(u32(exp(2.77258872 * lack * lack)), SURFEL_SPATIAL_MIN_TAPS, SURFEL_SPATIAL_TAPS);
 				}
-				let lh: vec4f16 = shared_light[tidx];
-				tap_light = vec4f(f32(lh.x), f32(lh.y), f32(lh.z), f32(lh.w));
-				let nh: vec2f16 = shared_normal[tidx];
-				tap_stored_normal = vec4f(f32(nh.x), f32(nh.y), 0.0, 0.0);
-			} else {
-				let coordinate: vec2u = vec2u(u32(tap_x), u32(tap_y));
-				tap_z = fetch(screen_trace.depth_pyramid, coordinate).x;
-				tap_confidence = fetch(surfel_spatial.surfel_temporal_weights, coordinate).x;
-				if (tap_z == 0.0 || tap_confidence <= 0.0) {
-					continue;
+				false => {}
+			}
+
+			filtered = surfel_crunch(center) * center_confidence;
+			filtered_weight = center_confidence;
+			around = center * center_confidence;
+			around_weight = center_confidence;
+
+			let tile_min_x: f32 = f32(wg_origin.x) - 1.0;
+			let tile_min_y: f32 = f32(wg_origin.y) - 1.0;
+			let tile_max_x: f32 = tile_min_x + f32(SURFEL_SPATIAL_TILE_SIDE);
+			let tile_max_y: f32 = tile_min_y + f32(SURFEL_SPATIAL_TILE_SIDE);
+			let extent_f: vec2f = vec2f(f32(extent.x), f32(extent.y));
+
+			for (let tap: u32 = 1; tap < taps; tap = tap + 1) {
+				let tap_pos: vec2f = pixel_f + SURFEL_SPIRAL_OFFSETS[tap - 1] * radius;
+				let tap_x: f32 = floor(tap_pos.x + 0.5);
+				let tap_y: f32 = floor(tap_pos.y + 0.5);
+				when tap_x < 0.0 || tap_y < 0.0 || tap_x >= extent_f.x || tap_y >= extent_f.y {
+					true => {
+						continue;
+					}
+					false => {}
 				}
-				tap_light = fetch(surfel_spatial.surfel_temporal_history, coordinate);
-				tap_stored_normal = fetch(surfel_spatial.surfel_spatial_normals, coordinate);
+				let tap_z: f32 = 0.0;
+				let tap_confidence: f32 = 0.0;
+				let tap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+				let tap_stored_normal: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+				when tap_x >= tile_min_x && tap_y >= tile_min_y && tap_x < tile_max_x && tap_y < tile_max_y {
+					true => {
+						let tidx: u32 = u32(tap_y - tile_min_y) * SURFEL_SPATIAL_TILE_SIDE + u32(tap_x - tile_min_x);
+						tap_z = shared_z[tidx];
+						tap_confidence = shared_confidence[tidx];
+						when tap_z == 0.0 || tap_confidence <= 0.0 {
+							true => {
+								continue;
+							}
+							false => {}
+						}
+						let lh: vec4f16 = shared_light[tidx];
+						tap_light = vec4f(f32(lh.x), f32(lh.y), f32(lh.z), f32(lh.w));
+						let nh: vec2f16 = shared_normal[tidx];
+						tap_stored_normal = vec4f(f32(nh.x), f32(nh.y), 0.0, 0.0);
+					}
+					false => {
+						let coordinate: vec2u = vec2u(u32(tap_x), u32(tap_y));
+						tap_z = fetch(screen_trace.depth_pyramid, coordinate).x;
+						tap_confidence = fetch(surfel_spatial.surfel_temporal_weights, coordinate).x;
+						when tap_z == 0.0 || tap_confidence <= 0.0 {
+							true => {
+								continue;
+							}
+							false => {}
+						}
+						tap_light = fetch(surfel_spatial.surfel_temporal_history, coordinate);
+						tap_stored_normal = fetch(surfel_spatial.surfel_spatial_normals, coordinate);
+					}
+				}
+
+				let falloff: f32 = SURFEL_SPIRAL_FALLOFF[tap - 1];
+				let depth_weight: f32 = fast_gaussian((tap_z - z) * inv_z * SURFEL_SPATIAL_DEPTH_SCALE);
+				let around_w: f32 = depth_weight * falloff * tap_confidence;
+				around = around + tap_light * around_w;
+				around_weight = around_weight + around_w;
+
+				let surface: f32 = depth_weight;
+				when has_normal {
+					true => {
+						let tap_position: vec3f = view_position(screen_trace, vec2f(tap_x, tap_y), tap_z);
+						let tap_normal: vec3f = decode_stored_normal(tap_stored_normal);
+						let plane_d: f32 = dot(normal, tap_position - position) * inv_z * SURFEL_SPATIAL_PLANE_SCALE;
+						surface = normal_agreement(normal, tap_normal) * fast_gaussian(plane_d);
+					}
+					false => {}
+				}
+				let weight: f32 = surface * falloff * tap_confidence;
+				filtered = filtered + surfel_crunch(tap_light) * weight;
+				filtered_weight = filtered_weight + weight;
 			}
 
-			let falloff: f32 = SURFEL_SPIRAL_FALLOFF[tap - 1];
-			let depth_weight: f32 = fast_gaussian((tap_z - z) * inv_z * SURFEL_SPATIAL_DEPTH_SCALE);
-			let around_w: f32 = depth_weight * falloff * tap_confidence;
-			around = around + tap_light * around_w;
-			around_weight = around_weight + around_w;
-
-			let surface: f32 = depth_weight;
-			if (has_normal) {
-				let tap_position: vec3f = view_position(screen_trace, vec2f(tap_x, tap_y), tap_z);
-				let tap_normal: vec3f = decode_stored_normal(tap_stored_normal);
-				let plane_d: f32 = dot(normal, tap_position - position) * inv_z * SURFEL_SPATIAL_PLANE_SCALE;
-				surface = normal_agreement(normal, tap_normal) * fast_gaussian(plane_d);
+			when around_weight <= 0.0001 {
+				true => {
+					atomic_or(shared_need_fallback[0], 1);
+				}
+				false => {}
 			}
-			let weight: f32 = surface * falloff * tap_confidence;
-			filtered = filtered + surfel_crunch(tap_light) * weight;
-			filtered_weight = filtered_weight + weight;
 		}
-
-		if (around_weight <= 0.0001) {
-			atomic_or(shared_need_fallback[0], 1);
-		}
+		false => {}
 	}
 	workgroup_barrier();
 
 	// Cooperative workgroup-shared fallback rings: only runs when at least one active pixel in the 8x8 workgroup
 	// found no known light on its spiral. Lanes 0..47 sample 1 ring tap each (3 fetches/lane instead of 144/thread).
-	if (atomic_load(shared_need_fallback[0]) != 0) {
-		if (lane < SURFEL_SPATIAL_FALLBACK_TOTAL) {
-			let ring: u32 = lane / SURFEL_SPATIAL_FALLBACK_TAPS;
-			let tap: u32 = lane % SURFEL_SPATIAL_FALLBACK_TAPS;
-			let ring_radius: f32 = (SURFEL_SPATIAL_FAR_RADIUS * 2.0 + 4.0) * f32(1 << ring);
-			let dir: vec2f = SURFEL_RING_DIRS[(ring & 1) * SURFEL_SPATIAL_FALLBACK_TAPS + tap];
-			let wg_center: vec2f = vec2f(f32(wg_origin.x) + 3.5, f32(wg_origin.y) + 3.5);
-			let tap_x: f32 = floor(wg_center.x + dir.x * ring_radius + 0.5);
-			let tap_y: f32 = floor(wg_center.y + dir.y * ring_radius + 0.5);
-			let valid: bool = tap_x >= 0.0 && tap_y >= 0.0 && tap_x < f32(extent.x) && tap_y < f32(extent.y);
-			let meta: vec2f = vec2f(0.0, 0.0);
-			let rlight: vec4f16 = vec4f16(f16(0.0), f16(0.0), f16(0.0), f16(0.0));
-			if (valid) {
-				let coord: vec2u = vec2u(u32(tap_x), u32(tap_y));
-				let rz: f32 = fetch(screen_trace.depth_pyramid, coord).x;
-				let rc: f32 = fetch(surfel_spatial.surfel_temporal_weights, coord).x;
-				if (rz != 0.0 && rc > 0.0) {
-					meta = vec2f(rz, rc);
-					let rl: vec4f = fetch(surfel_spatial.surfel_temporal_history, coord);
-					rlight = vec4f16(f16(rl.x), f16(rl.y), f16(rl.z), f16(rl.w));
-				}
-			}
-			shared_ring_meta[lane] = meta;
-			shared_ring_light[lane] = rlight;
-		}
-		workgroup_barrier();
-
-		if (active && around_weight <= 0.0001) {
-			for (let ring: u32 = 0; ring < SURFEL_SPATIAL_FALLBACK_RINGS; ring = ring + 1) {
-				let ring_base: u32 = ring * SURFEL_SPATIAL_FALLBACK_TAPS;
-				for (let tap: u32 = 0; tap < SURFEL_SPATIAL_FALLBACK_TAPS; tap = tap + 1) {
-					let meta: vec2f = shared_ring_meta[ring_base + tap];
-					if (meta.y <= 0.0) {
-						continue;
+	when atomic_load(shared_need_fallback[0]) != 0 {
+		true => {
+			when lane < SURFEL_SPATIAL_FALLBACK_TOTAL {
+				true => {
+					let ring: u32 = lane / SURFEL_SPATIAL_FALLBACK_TAPS;
+					let tap: u32 = lane % SURFEL_SPATIAL_FALLBACK_TAPS;
+					let ring_radius: f32 = (SURFEL_SPATIAL_FAR_RADIUS * 2.0 + 4.0) * f32(1 << ring);
+					let dir: vec2f = SURFEL_RING_DIRS[(ring & 1) * SURFEL_SPATIAL_FALLBACK_TAPS + tap];
+					let wg_center: vec2f = vec2f(f32(wg_origin.x) + 3.5, f32(wg_origin.y) + 3.5);
+					let tap_x: f32 = floor(wg_center.x + dir.x * ring_radius + 0.5);
+					let tap_y: f32 = floor(wg_center.y + dir.y * ring_radius + 0.5);
+					let valid: bool = tap_x >= 0.0 && tap_y >= 0.0 && tap_x < f32(extent.x) && tap_y < f32(extent.y);
+					let meta: vec2f = vec2f(0.0, 0.0);
+					let rlight: vec4f16 = vec4f16(f16(0.0), f16(0.0), f16(0.0), f16(0.0));
+					when valid {
+						true => {
+							let coord: vec2u = vec2u(u32(tap_x), u32(tap_y));
+							let rz: f32 = fetch(screen_trace.depth_pyramid, coord).x;
+							let rc: f32 = fetch(surfel_spatial.surfel_temporal_weights, coord).x;
+							when rz != 0.0 && rc > 0.0 {
+								true => {
+									meta = vec2f(rz, rc);
+									let rl: vec4f = fetch(surfel_spatial.surfel_temporal_history, coord);
+									rlight = vec4f16(f16(rl.x), f16(rl.y), f16(rl.z), f16(rl.w));
+								}
+								false => {}
+							}
+						}
+						false => {}
 					}
-					let depth_weight: f32 = fast_gaussian((meta.x - z) * inv_z * SURFEL_SPATIAL_DEPTH_SCALE);
-					let weight: f32 = (depth_weight + SURFEL_SPATIAL_FALLBACK_ANY_DEPTH) * meta.y;
-					let lh: vec4f16 = shared_ring_light[ring_base + tap];
-					around = around + vec4f(f32(lh.x), f32(lh.y), f32(lh.z), f32(lh.w)) * weight;
-					around_weight = around_weight + weight;
+					shared_ring_meta[lane] = meta;
+					shared_ring_light[lane] = rlight;
 				}
-				if (around_weight > 0.0001) {
-					break;
+				false => {}
+			}
+			workgroup_barrier();
+
+			when active && around_weight <= 0.0001 {
+				true => {
+					for (let ring: u32 = 0; ring < SURFEL_SPATIAL_FALLBACK_RINGS; ring = ring + 1) {
+						let ring_base: u32 = ring * SURFEL_SPATIAL_FALLBACK_TAPS;
+						for (let tap: u32 = 0; tap < SURFEL_SPATIAL_FALLBACK_TAPS; tap = tap + 1) {
+							let meta: vec2f = shared_ring_meta[ring_base + tap];
+							when meta.y <= 0.0 {
+								true => {
+									continue;
+								}
+								false => {}
+							}
+							let depth_weight: f32 = fast_gaussian((meta.x - z) * inv_z * SURFEL_SPATIAL_DEPTH_SCALE);
+							let weight: f32 = (depth_weight + SURFEL_SPATIAL_FALLBACK_ANY_DEPTH) * meta.y;
+							let lh: vec4f16 = shared_ring_light[ring_base + tap];
+							around = around + vec4f(f32(lh.x), f32(lh.y), f32(lh.z), f32(lh.w)) * weight;
+							around_weight = around_weight + weight;
+						}
+						when around_weight > 0.0001 {
+							true => {
+								break;
+							}
+							false => {}
+						}
+					}
 				}
+				false => {}
 			}
 		}
+		false => {}
 	}
 
-	if (!in_bounds) {
-		return;
+	when !in_bounds {
+		true => {
+			return;
+		}
+		false => {}
 	}
-	if (z == 0.0) {
-		write(surfel_spatial.surfel_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
+	when z == 0.0 {
+		true => {
+			write(surfel_spatial.surfel_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 	let light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (filtered_weight > 0.0001) {
-		light = surfel_uncrunch(filtered * (1.0 / filtered_weight));
+	when filtered_weight > 0.0001 {
+		true => {
+			light = surfel_uncrunch(filtered * (1.0 / filtered_weight));
+		}
+		false => {}
 	}
 	let fallback: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);
-	if (around_weight > 0.0001) {
-		fallback = around * (1.0 / around_weight);
+	when around_weight > 0.0001 {
+		true => {
+			fallback = around * (1.0 / around_weight);
+		}
+		false => {}
 	}
 	write(
 		surfel_spatial.surfel_output,

@@ -142,15 +142,18 @@ entry_mvp: fn (view_projection: mat4f, model: mat4x3f, sphere: vec4f, local_vert
 	let c1: vec4f = view_projection * vec4f(model[1].x, model[1].y, model[1].z, 0.0);
 	let c2: vec4f = view_projection * vec4f(model[2].x, model[2].y, model[2].z, 0.0);
 	let c3: vec4f = view_projection * vec4f(model[3].x, model[3].y, model[3].z, 1.0);
-	if (local_vertices) {
-		let step: f32 = (2.0 * sphere.w) / 65535.0;
-		let ox: f32 = sphere.x - sphere.w;
-		let oy: f32 = sphere.y - sphere.w;
-		let oz: f32 = sphere.z - sphere.w;
-		c3 = c3 + c0 * ox + c1 * oy + c2 * oz;
-		c0 = c0 * step;
-		c1 = c1 * step;
-		c2 = c2 * step;
+	when local_vertices {
+		true => {
+			let step: f32 = (2.0 * sphere.w) / 65535.0;
+			let ox: f32 = sphere.x - sphere.w;
+			let oy: f32 = sphere.y - sphere.w;
+			let oz: f32 = sphere.z - sphere.w;
+			c3 = c3 + c0 * ox + c1 * oy + c2 * oz;
+			c0 = c0 * step;
+			c1 = c1 * step;
+			c2 = c2 * step;
+		}
+		false => {}
 	}
 	return mat4f(c0, c1, c2, c3);
 }
@@ -165,8 +168,11 @@ draws_local_vertices: fn (mesh_level: u32, meshlet_counts: u32) -> bool {
 // Returns the first vertex of an instance whose `Mesh::level` word is `mesh_level`: its own deformed range,
 // `posed_vertex_base`, when it is deformed, else its level's `level_vertex_base`.
 instance_vertex_base: fn (mesh_level: u32, posed_vertex_base: u32, level_vertex_base: u32) -> u32 {
-	if ((mesh_level & MESH_FLAG_DEFORMED) != 0) {
-		return posed_vertex_base;
+	when (mesh_level & MESH_FLAG_DEFORMED) != 0 {
+		true => {
+			return posed_vertex_base;
+		}
+		false => {}
 	}
 	return level_vertex_base;
 }
@@ -175,8 +181,11 @@ instance_vertex_base: fn (mesh_level: u32, posed_vertex_base: u32, level_vertex_
 // `MESH_FLAG_MIRRORED` on CPU, so swapping two vertices keeps the mesh's outside facing front without computing a 3x3
 // determinant per triangle.
 instance_triangle: fn (mesh_level: u32, triangle: vec3u) -> vec3u {
-	if ((mesh_level & MESH_FLAG_MIRRORED) != 0) {
-		return vec3u(triangle.x, triangle.z, triangle.y);
+	when (mesh_level & MESH_FLAG_MIRRORED) != 0 {
+		true => {
+			return vec3u(triangle.x, triangle.z, triangle.y);
+		}
+		false => {}
 	}
 	return triangle;
 }
@@ -196,8 +205,11 @@ deformation_is_unbounded: fn (mesh_level: u32, surface: vec2u) -> bool {
 // level's bounds: its displacement bound when displacement moved it, and zero otherwise. Test
 // `deformation_is_unbounded` first; an unbounded instance has no such distance.
 deformation_bound: fn (mesh_level: u32, surface: vec2u) -> f32 {
-	if ((mesh_level & MESH_FLAG_DEFORMED) == 0 || surface.y == UNBOUNDED_DEFORMATION) {
-		return 0.0;
+	when (mesh_level & MESH_FLAG_DEFORMED) == 0 || surface.y == UNBOUNDED_DEFORMATION {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	return f32(surface.y) * 0.001;
 }
@@ -223,8 +235,11 @@ transform_normal: fn (column0: vec3f, column1: vec3f, column2: vec3f, normal: ve
 	let cofactor1: vec3f = cross(column2, column0);
 	let cofactor2: vec3f = cross(column0, column1);
 	let determinant: f32 = dot(column0, cofactor0);
-	if (abs(determinant) > 0.00000001) {
-		return (cofactor0 * normal.x + cofactor1 * normal.y + cofactor2 * normal.z) / determinant;
+	when abs(determinant) > 0.00000001 {
+		true => {
+			return (cofactor0 * normal.x + cofactor1 * normal.y + cofactor2 * normal.z) / determinant;
+		}
+		false => {}
 	}
 
 	// A singular matrix has no inverse, so it turns the normal like a direction, which keeps its usable axes instead of
@@ -320,16 +335,22 @@ group_first_entry: fn (word: u32) -> u32 {
 
 // Returns the index of the work item that names `lane`'s meshlet, from the payload's work word.
 lane_work_index: fn (work: u32, lane: u32) -> u32 {
-	if ((work & MESHLET_WORK_SHARED) != 0) {
-		return (work & 2147483647) + lane;
+	when (work & MESHLET_WORK_SHARED) != 0 {
+		true => {
+			return (work & 2147483647) + lane;
+		}
+		false => {}
 	}
 	return work;
 }
 
 // Returns `lane`'s meshlet, counted from its level's first, from the payload's work word and the lane's work item.
 lane_meshlet: fn (work: u32, item: u32, lane: u32) -> u32 {
-	if ((work & MESHLET_WORK_SHARED) != 0) {
-		return item & 127;
+	when (work & MESHLET_WORK_SHARED) != 0 {
+		true => {
+			return item & 127;
+		}
+		false => {}
 	}
 	return (item & 127) * 32 + lane;
 }
@@ -355,8 +376,11 @@ VISIBILITY_LANE_SHIFT: const u32 = 7;
 // triangle's index in its meshlet.
 visibility_draw_key: fn (work: u32, lane: u32) -> u32 {
 	let id: u32 = (lane_work_index(work, 0) - WORK_HEADER) << VISIBILITY_KEY_SHIFT;
-	if ((work & MESHLET_WORK_SHARED) != 0) {
-		id = id | VISIBILITY_SHARED;
+	when (work & MESHLET_WORK_SHARED) != 0 {
+		true => {
+			id = id | VISIBILITY_SHARED;
+		}
+		false => {}
 	}
 	return id | (lane << VISIBILITY_LANE_SHIFT);
 }
@@ -364,8 +388,11 @@ visibility_draw_key: fn (work: u32, lane: u32) -> u32 {
 // Returns the payload work word of the workgroup that drew a visibility ID, undoing `visibility_draw_key`.
 visibility_work: fn (id: u32) -> u32 {
 	let work: u32 = WORK_HEADER + (id >> VISIBILITY_KEY_SHIFT);
-	if ((id & VISIBILITY_SHARED) != 0) {
-		work = work | MESHLET_WORK_SHARED;
+	when (id & VISIBILITY_SHARED) != 0 {
+		true => {
+			work = work | MESHLET_WORK_SHARED;
+		}
+		false => {}
 	}
 	return work;
 }
@@ -401,26 +428,47 @@ masked_coverage: fn (opacity: f32, cutoff: f32, opacity_width: f32, threshold: f
 // (`-w <= x <= w`, `-w <= y <= w`, `0 <= z <= w`, `w > 0`).
 triangle_clip_outcode: fn (c: vec4f) -> u32 {
 	let mask: u32 = 0;
-	if (c.x < 0.0 - c.w) {
-		mask = mask | 1;
+	when c.x < 0.0 - c.w {
+		true => {
+			mask = mask | 1;
+		}
+		false => {}
 	}
-	if (c.x > c.w) {
-		mask = mask | 2;
+	when c.x > c.w {
+		true => {
+			mask = mask | 2;
+		}
+		false => {}
 	}
-	if (c.y < 0.0 - c.w) {
-		mask = mask | 4;
+	when c.y < 0.0 - c.w {
+		true => {
+			mask = mask | 4;
+		}
+		false => {}
 	}
-	if (c.y > c.w) {
-		mask = mask | 8;
+	when c.y > c.w {
+		true => {
+			mask = mask | 8;
+		}
+		false => {}
 	}
-	if (c.z < 0.0) {
-		mask = mask | 16;
+	when c.z < 0.0 {
+		true => {
+			mask = mask | 16;
+		}
+		false => {}
 	}
-	if (c.z > c.w) {
-		mask = mask | 32;
+	when c.z > c.w {
+		true => {
+			mask = mask | 32;
+		}
+		false => {}
 	}
-	if (c.w <= 0.0) {
-		mask = mask | 64;
+	when c.w <= 0.0 {
+		true => {
+			mask = mask | 64;
+		}
+		false => {}
 	}
 	return mask;
 }
@@ -432,8 +480,11 @@ triangle_clip_outcode: fn (c: vec4f) -> u32 {
 // Returns the 6 frustum outcode bits plus bit 6 (64) when `c.w <= 0.0` so each vertex computes its outcode once.
 vertex_clip_outcode: fn (c: vec4f) -> u8 {
 	let mask: u32 = triangle_clip_outcode(c);
-	if (c.w <= 0.0) {
-		mask = mask | 64;
+	when c.w <= 0.0 {
+		true => {
+			mask = mask | 64;
+		}
+		false => {}
 	}
 	return u8(mask);
 }
@@ -441,35 +492,56 @@ vertex_clip_outcode: fn (c: vec4f) -> u8 {
 // Per-triangle visibility test using precomputed vertex NDC coordinates and 7-bit outcodes (computed once per vertex
 // in TGSM instead of 6x per shared vertex).
 triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, m2: u32, mesh_level: u32, viewport: vec2f) -> bool {
-	if ((m0 & m1 & m2 & 63) != 0) {
-		return false;
+	when (m0 & m1 & m2 & 63) != 0 {
+		true => {
+			return false;
+		}
+		false => {}
 	}
-	if (((m0 | m1 | m2) & 64) != 0) {
-		return true;
+	when ((m0 | m1 | m2) & 64) != 0 {
+		true => {
+			return true;
+		}
+		false => {}
 	}
 	// Front-facing triangles wind clockwise in Y-up NDC (`FaceWinding::Clockwise`), so their signed area `det` is negative.
 	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
-	if ((mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0) {
-		if (det == 0.0) {
-			return false;
+	when (mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+		true => {
+			when det == 0.0 {
+				true => {
+					return false;
+				}
+				false => {}
+			}
 		}
-	} else if (det >= 0.0) {
-		return false;
+		false => when det >= 0.0 {
+			true => {
+				return false;
+			}
+			false => {}
+		}
 	}
-	if (viewport.x > 0.0 && viewport.y > 0.0) {
-		let half_vp: vec2f = viewport * 0.5;
-		let s0: vec2f = (p0 + vec2f(1.0, 1.0)) * half_vp;
-		let s1: vec2f = (p1 + vec2f(1.0, 1.0)) * half_vp;
-		let s2: vec2f = (p2 + vec2f(1.0, 1.0)) * half_vp;
-		let bbox_min: vec2f = min(min(s0, s1), s2);
-		let bbox_max: vec2f = max(max(s0, s1), s2);
-		// Pixel centers sit at `k + 0.5`. Expand by 1/256 px to stay conservative under 8-bit hardware subpixel snap.
-		let snap_guard: f32 = 0.00390625;
-		let min_px: vec2f = bbox_min - vec2f(0.5 + snap_guard, 0.5 + snap_guard);
-		let max_px: vec2f = bbox_max - vec2f(0.5 - snap_guard, 0.5 - snap_guard);
-		if (floor(max_px.x) < ceil(min_px.x) || floor(max_px.y) < ceil(min_px.y)) {
-			return false;
+	when viewport.x > 0.0 && viewport.y > 0.0 {
+		true => {
+			let half_vp: vec2f = viewport * 0.5;
+			let s0: vec2f = (p0 + vec2f(1.0, 1.0)) * half_vp;
+			let s1: vec2f = (p1 + vec2f(1.0, 1.0)) * half_vp;
+			let s2: vec2f = (p2 + vec2f(1.0, 1.0)) * half_vp;
+			let bbox_min: vec2f = min(min(s0, s1), s2);
+			let bbox_max: vec2f = max(max(s0, s1), s2);
+			// Pixel centers sit at `k + 0.5`. Expand by 1/256 px to stay conservative under 8-bit hardware subpixel snap.
+			let snap_guard: f32 = 0.00390625;
+			let min_px: vec2f = bbox_min - vec2f(0.5 + snap_guard, 0.5 + snap_guard);
+			let max_px: vec2f = bbox_max - vec2f(0.5 - snap_guard, 0.5 - snap_guard);
+			when floor(max_px.x) < ceil(min_px.x) || floor(max_px.y) < ceil(min_px.y) {
+				true => {
+					return false;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	return true;
 }
@@ -478,38 +550,59 @@ triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewp
 	let m0: u32 = triangle_clip_outcode(c0);
 	let m1: u32 = triangle_clip_outcode(c1);
 	let m2: u32 = triangle_clip_outcode(c2);
-	if ((m0 & m1 & m2) != 0) {
-		return false;
+	when (m0 & m1 & m2) != 0 {
+		true => {
+			return false;
+		}
+		false => {}
 	}
-	if (c0.w <= 0.0 || c1.w <= 0.0 || c2.w <= 0.0) {
-		return true;
+	when c0.w <= 0.0 || c1.w <= 0.0 || c2.w <= 0.0 {
+		true => {
+			return true;
+		}
+		false => {}
 	}
 	let p0: vec2f = vec2f(c0.x, c0.y) / c0.w;
 	let p1: vec2f = vec2f(c1.x, c1.y) / c1.w;
 	let p2: vec2f = vec2f(c2.x, c2.y) / c2.w;
 	// Front-facing triangles wind clockwise in Y-up NDC (`FaceWinding::Clockwise`), so their signed area `det` is negative.
 	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
-	if ((mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0) {
-		if (det == 0.0) {
-			return false;
+	when (mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+		true => {
+			when det == 0.0 {
+				true => {
+					return false;
+				}
+				false => {}
+			}
 		}
-	} else if (det >= 0.0) {
-		return false;
+		false => when det >= 0.0 {
+			true => {
+				return false;
+			}
+			false => {}
+		}
 	}
-	if (viewport.x > 0.0 && viewport.y > 0.0) {
-		let half_vp: vec2f = viewport * 0.5;
-		let s0: vec2f = (p0 + vec2f(1.0, 1.0)) * half_vp;
-		let s1: vec2f = (p1 + vec2f(1.0, 1.0)) * half_vp;
-		let s2: vec2f = (p2 + vec2f(1.0, 1.0)) * half_vp;
-		let bbox_min: vec2f = min(min(s0, s1), s2);
-		let bbox_max: vec2f = max(max(s0, s1), s2);
-		// Pixel centers sit at `k + 0.5`. Expand by 1/256 px to stay conservative under 8-bit hardware subpixel snap.
-		let snap_guard: f32 = 0.00390625;
-		let min_px: vec2f = bbox_min - vec2f(0.5 + snap_guard, 0.5 + snap_guard);
-		let max_px: vec2f = bbox_max - vec2f(0.5 - snap_guard, 0.5 - snap_guard);
-		if (floor(max_px.x) < ceil(min_px.x) || floor(max_px.y) < ceil(min_px.y)) {
-			return false;
+	when viewport.x > 0.0 && viewport.y > 0.0 {
+		true => {
+			let half_vp: vec2f = viewport * 0.5;
+			let s0: vec2f = (p0 + vec2f(1.0, 1.0)) * half_vp;
+			let s1: vec2f = (p1 + vec2f(1.0, 1.0)) * half_vp;
+			let s2: vec2f = (p2 + vec2f(1.0, 1.0)) * half_vp;
+			let bbox_min: vec2f = min(min(s0, s1), s2);
+			let bbox_max: vec2f = max(max(s0, s1), s2);
+			// Pixel centers sit at `k + 0.5`. Expand by 1/256 px to stay conservative under 8-bit hardware subpixel snap.
+			let snap_guard: f32 = 0.00390625;
+			let min_px: vec2f = bbox_min - vec2f(0.5 + snap_guard, 0.5 + snap_guard);
+			let max_px: vec2f = bbox_max - vec2f(0.5 - snap_guard, 0.5 - snap_guard);
+			when floor(max_px.x) < ceil(min_px.x) || floor(max_px.y) < ceil(min_px.y) {
+				true => {
+					return false;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	return true;
 }

@@ -64,7 +64,7 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 				return_type,
 				..
 			} => params.iter().chain(statements).chain([return_type]).for_each(&mut visit),
-			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::Match { .. }) => {
+			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
 				branch.branch_children().for_each(&mut visit)
 			}
 			besl::Nodes::ForLoop {

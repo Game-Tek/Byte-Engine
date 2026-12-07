@@ -9,7 +9,7 @@
 
 use crate::lexer::BufferMemoryClass;
 use crate::parser::{
-	BindingResource, ElseBranch, Expressions, MatchArm, MatchPattern, Node, Nodes, RecordField, SignaturePart,
+	BindingResource, Expressions, WhenArm, WhenPattern, Node, Nodes, RecordField, SignaturePart,
 };
 use crate::sampler::SamplerState;
 
@@ -36,7 +36,7 @@ struct Writer {
 /// The end of a descriptor declaration, after its last property.
 const DESCRIPTOR_END: &str = " }>;\n";
 
-/// The precedence of operands that never need parentheses: names, literals, calls, groups, and `if`/`match` values.
+/// The precedence of operands that never need parentheses: names, literals, calls, groups, and `when` values.
 const OPERAND: u8 = 0;
 /// The precedence of member access and indexing, the tightest binding.
 const ACCESS: u8 = 1;
@@ -274,7 +274,7 @@ impl Writer {
 				self.expression(value, OPERAND);
 				self.out.push_str(";\n");
 			}
-			Nodes::Expression(_) | Nodes::Conditional { .. } | Nodes::Match { .. } | Nodes::ForLoop { .. } => {
+			Nodes::Expression(_) | Nodes::When { .. } | Nodes::ForLoop { .. } => {
 				self.statement(node);
 			}
 		}
@@ -359,8 +359,7 @@ impl Writer {
 	fn statement(&mut self, node: &Node<'_>) {
 		match node.node() {
 			// Blocks end the statement themselves; a block's value has no `;`.
-			Nodes::Conditional { .. }
-			| Nodes::Match { .. }
+			Nodes::When { .. }
 			| Nodes::ForLoop { .. }
 			| Nodes::Expression(Expressions::Yield { .. }) => {
 				self.line();
@@ -392,39 +391,18 @@ impl Writer {
 	/// Writes `node` as an expression without parentheses around it.
 	fn unparenthesized(&mut self, node: &Node<'_>) {
 		match node.node() {
-			Nodes::Conditional {
-				condition,
-				statements,
-				else_branch,
-			} => {
-				self.out.push_str("if (");
-				self.expression(condition, OPERAND);
-				self.out.push_str(") ");
-				self.block(statements);
-				match else_branch {
-					Some(ElseBranch::Block(statements)) => {
-						self.out.push_str(" else ");
-						self.block(statements);
-					}
-					Some(ElseBranch::If(conditional)) => {
-						self.out.push_str(" else ");
-						self.unparenthesized(conditional);
-					}
-					None => {}
-				}
-			}
-			Nodes::Match { scrutinee, arms } => {
-				self.out.push_str("match ");
+			Nodes::When { scrutinee, arms } => {
+				self.out.push_str("when ");
 				self.expression(scrutinee, OPERAND);
 				self.out.push_str(" {\n");
 				self.depth += 1;
-				for MatchArm { patterns, statements } in arms {
+				for WhenArm { patterns, statements } in arms {
 					self.line();
 					self.separated(patterns, " | ", |writer, pattern| match pattern {
-						MatchPattern::Literal { value, negative } => {
+						WhenPattern::Literal { value, negative } => {
 							writer.push_display(format_args!("{}{value}", if *negative { "-" } else { "" }));
 						}
-						MatchPattern::Wildcard => writer.out.push('_'),
+						WhenPattern::Wildcard => writer.out.push('_'),
 					});
 					// A block body needs no comma after it, and means the same as the expression arm it may stand for.
 					self.out.push_str(" => ");
@@ -617,31 +595,34 @@ mod tests {
 				let scaled: f32 = (intensity + bias) * -2.0 - intensity / bias % 3.0;
 				let grouped: f32 = intensity - (bias - scaled);
 				let lobe: u32 = kind << 2 | kind & 3 ^ ~kind;
-				match lobe {
+				when lobe {
 					0 => lobe = 1,
 					1 | 2 => { lobe = 2; }
 					-1 => lobe = 4,
 					_ => lobe = 3,
 				}
-				let weight: f32 = match lobe {
+				let weight: f32 = when lobe {
 					0 => 0.1,
 					_ => {
 						let squared: f32 = scaled * scaled;
 						squared * 0.5
 					}
 				};
-				let shade: f32 = if (scaled > 0.0 && !(bias < 1.0) || kind != 2) { 1.0 } else if (bias == 0.0) { 0.5 } else { 0.25 };
+				let shade: f32 = when scaled > 0.0 && !(bias < 1.0) || kind != 2 { true => { 1.0 } false => when bias == 0.0 { true => { 0.5 } false => { 0.25 } } };
 				let total: f32 = 0.0;
 				let values: f32[3] = f32[3](1.0, 2.0, 3.0);
 				for (let i: u32 = 0; i < 3; i = i + 1) {
-					if (i >= 2) {
-						break;
-					} else {
-						continue;
+					when i >= 2 {
+						true => {
+							break;
+						}
+						false => {
+							continue;
+						}
 					}
 					values[i] = values[i] * - -weight;
 				}
-				return total - shade * values[kind].x + if (kind <= 1) { 1.0 } else { 2.0 };
+				return total - shade * values[kind].x + when kind <= 1 { true => { 1.0 } false => { 2.0 } };
 			}
 			"#,
 		);
@@ -652,16 +633,22 @@ mod tests {
 		assert_round_trips(
 			r#"
 			coverage: fn (opacity: f32) -> f32 | () {
-				if (opacity < 0.5) {
-					return ();
+				when opacity < 0.5 {
+					true => {
+						return ();
+					}
+					false => {}
 				}
 				return opacity;
 			}
 
 			main: fn (pipeline_input: interface { uv: vec2f, id: primitive<u32> }) -> output { color: vec4f, depth: f32 } | () {
 				let color: vec4f = vec4f(pipeline_input.uv.x, pipeline_input.uv.y, 0.0, 1.0);
-				if (color.x < 0.0) {
-					return ();
+				when color.x < 0.0 {
+					true => {
+						return ();
+					}
+					false => {}
 				}
 				let opacity: f32 = coverage(color.w)?;
 				return { color, depth: opacity };

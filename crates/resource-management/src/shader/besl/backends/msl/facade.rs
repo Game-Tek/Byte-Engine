@@ -41,7 +41,7 @@ pub struct Generator<'p> {
 	/// `out` instead of nothing.
 	pub(crate) in_fragment_output_body: bool,
 	pub(crate) packed_mat4x3_members: Vec<besl::NodeId>,
-	pub(crate) match_break_depth: Option<usize>,
+	pub(crate) when_break_depth: Option<usize>,
 	/// The hidden kernel values each emitted function needs, analyzed once per shader before emission.
 	pub(crate) hidden_contexts: HashMap<besl::NodeId, HiddenContext>,
 	/// The program's descriptor sets by position, each with every binding of its layout in slot order, or `None` for
@@ -236,7 +236,7 @@ impl<'p> Generator<'p> {
 			in_stage_interface_struct: false,
 			in_fragment_output_body: false,
 			packed_mat4x3_members: Vec::new(),
-			match_break_depth: None,
+			when_break_depth: None,
 			hidden_contexts: HashMap::default(),
 			argument_sets: Vec::new(),
 			binding_sets: HashMap::default(),
@@ -312,7 +312,7 @@ fn analyze_hidden_context(
 				statements,
 				..
 			} => params.iter().any(&mut visit) || visit(return_type) || statements.iter().any(&mut visit),
-			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::Match { .. }) => branch.branch_children().any(&mut visit),
+			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => branch.branch_children().any(&mut visit),
 			besl::Nodes::ForLoop {
 				initializer,
 				condition,

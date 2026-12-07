@@ -7,8 +7,11 @@ use ::byte_engine::rendering::visibility::layouts::surfel_gi::*;
 
 main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let group: u32 = input.threadgroup_position;
-	if (group == 0) {
-		return;
+	when group == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let offset: u32 = surfel_gi_set.surfel_scan_partials[group];
 	let first: u32 = group * SURFEL_SCAN_GROUP_ELEMENTS + input.thread_idx * 4;

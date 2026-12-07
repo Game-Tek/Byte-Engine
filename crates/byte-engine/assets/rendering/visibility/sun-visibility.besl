@@ -47,11 +47,17 @@ virtual_shadow_receiver: fn (
 
 // Returns one of the three candidate levels' values: `first` for offset zero, then `second`, then `third`.
 virtual_shadow_candidate: fn (offset: u32, first: vec3f, second: vec3f, third: vec3f) -> vec3f {
-	if (offset == 0) {
-		return first;
+	when offset == 0 {
+		true => {
+			return first;
+		}
+		false => {}
 	}
-	if (offset == 1) {
-		return second;
+	when offset == 1 {
+		true => {
+			return second;
+		}
+		false => {}
 	}
 	return third;
 }
@@ -73,8 +79,11 @@ sample_virtual_shadow: fn (
 	let camera: vec4f = sampling.sampled_frame.camera;
 	let constants: vec4f = sampling.sampled_frame.constants;
 	let distance: f32 = length(world_space_position - vec3f(camera.x, camera.y, camera.z));
-	if (distance >= camera.w) {
-		return 1.0;
+	when distance >= camera.w {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let first_level: u32 = virtual_shadow_receiver_level(constants, distance);
 	let last_level: u32 = min(first_level + 2, VIRTUAL_SHADOW_LEVELS - 1);
@@ -86,13 +95,19 @@ sample_virtual_shadow: fn (
 	let depth_level: u32 = VIRTUAL_SHADOW_LEVELS;
 	for (let level: u32 = first_level; level <= last_level; level = level + 1) {
 		let receiver: vec3f = virtual_shadow_candidate(level - first_level, receiver0, receiver1, receiver2);
-		if (virtual_shadow_level_holds(sampling, level, vec2f(receiver.x, receiver.y), receiver.z)) {
-			held = held | (1 << (level - first_level));
-			depth_level = min(depth_level, level);
+		when virtual_shadow_level_holds(sampling, level, vec2f(receiver.x, receiver.y), receiver.z) {
+			true => {
+				held = held | (1 << (level - first_level));
+				depth_level = min(depth_level, level);
+			}
+			false => {}
 		}
 	}
-	if (held == 0) {
-		return 1.0;
+	when held == 0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 
 	// The blocker search runs in the first level where occluders up to two meters above the receiver cast penumbrae
@@ -100,12 +115,18 @@ sample_virtual_shadow: fn (
 	// receiver's level when that one doesn't hold it.
 	let search_level: u32 = last_level;
 	for (let level: u32 = last_level; level > depth_level; level = level - 1) {
-		if (2.0 * angular_radius_tangent * virtual_shadow_texels_per_meter(constants, level - 1) <= 12.0) {
-			search_level = level - 1;
+		when 2.0 * angular_radius_tangent * virtual_shadow_texels_per_meter(constants, level - 1) <= 12.0 {
+			true => {
+				search_level = level - 1;
+			}
+			false => {}
 		}
 	}
-	if ((held & (1 << (search_level - first_level))) == 0) {
-		search_level = depth_level;
+	when (held & (1 << (search_level - first_level))) == 0 {
+		true => {
+			search_level = depth_level;
+		}
+		false => {}
 	}
 	let search_receiver: vec3f = virtual_shadow_candidate(search_level - first_level, receiver0, receiver1, receiver2);
 	let texels: f32 = f32(VIRTUAL_SHADOW_RESOLUTION);
@@ -115,13 +136,22 @@ sample_virtual_shadow: fn (
 	let occluder_distance: f32 = virtual_shadow_occluder_distance(
 		sampling, search_level, vec2f(search_receiver.x, search_receiver.y), search_receiver.z, search_gradient
 	);
-	if (search_level == depth_level) {
-		if (occluder_distance <= 0.0 - 2.0) {
-			return 0.0;
+	when search_level == depth_level {
+		true => {
+			when occluder_distance <= 0.0 - 2.0 {
+				true => {
+					return 0.0;
+				}
+				false => {}
+			}
+			when occluder_distance < 0.0 {
+				true => {
+					return 1.0;
+				}
+				false => {}
+			}
 		}
-		if (occluder_distance < 0.0) {
-			return 1.0;
-		}
+		false => {}
 	}
 
 	// The penumbra filters in the candidate that holds the receiver where clamping its width to the tent's two to
@@ -135,67 +165,103 @@ sample_virtual_shadow: fn (
 	let wide_level: u32 = VIRTUAL_SHADOW_LEVELS;
 	let wide_misfit: f32 = 100000000.0;
 	for (let level: u32 = depth_level; level <= last_filter_level; level = level + 1) {
-		if ((held & (1 << (level - first_level))) != 0) {
-			let width: f32 = fitted_penumbra_meters * virtual_shadow_texels_per_meter(constants, level);
-			let misfit: f32 = max(2.0 / width, width / 6.0);
-			if (width * width < 12.0) {
-				if (misfit < narrow_misfit) {
-					narrow_level = level;
-					narrow_misfit = misfit;
+		when (held & (1 << (level - first_level))) != 0 {
+			true => {
+				let width: f32 = fitted_penumbra_meters * virtual_shadow_texels_per_meter(constants, level);
+				let misfit: f32 = max(2.0 / width, width / 6.0);
+				when width * width < 12.0 {
+					true => {
+						when misfit < narrow_misfit {
+							true => {
+								narrow_level = level;
+								narrow_misfit = misfit;
+							}
+							false => {}
+						}
+					}
+					false => when misfit < wide_misfit {
+						true => {
+							wide_level = level;
+							wide_misfit = misfit;
+						}
+						false => {}
+					}
 				}
-			} else if (misfit < wide_misfit) {
-				wide_level = level;
-				wide_misfit = misfit;
 			}
+			false => {}
 		}
 	}
 	let filter_level: u32 = wide_level;
 	let filter_misfit: f32 = wide_misfit;
 	let partner_level: u32 = narrow_level;
 	let partner_misfit: f32 = narrow_misfit;
-	if (narrow_misfit < wide_misfit || (narrow_misfit == wide_misfit && narrow_level < wide_level)) {
-		filter_level = narrow_level;
-		filter_misfit = narrow_misfit;
-		partner_level = wide_level;
-		partner_misfit = wide_misfit;
+	when narrow_misfit < wide_misfit || (narrow_misfit == wide_misfit && narrow_level < wide_level) {
+		true => {
+			filter_level = narrow_level;
+			filter_misfit = narrow_misfit;
+			partner_level = wide_level;
+			partner_misfit = wide_misfit;
+		}
+		false => {}
 	}
 	let filter_share: f32 = 1.0;
 	let sampled_levels: u32 = 1;
-	if (partner_level != VIRTUAL_SHADOW_LEVELS) {
-		filter_share = min(partner_misfit / filter_misfit - 0.5, 1.0);
-		if (filter_share < 1.0) {
-			sampled_levels = 2;
+	when partner_level != VIRTUAL_SHADOW_LEVELS {
+		true => {
+			filter_share = min(partner_misfit / filter_misfit - 0.5, 1.0);
+			when filter_share < 1.0 {
+				true => {
+					sampled_levels = 2;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	let lit: f32 = 0.0;
 	for (let sampled: u32 = 0; sampled < sampled_levels; sampled = sampled + 1) {
 		let level: u32 = filter_level;
 		let share: f32 = filter_share;
-		if (sampled == 1) {
-			level = partner_level;
-			share = 1.0 - filter_share;
+		when sampled == 1 {
+			true => {
+				level = partner_level;
+				share = 1.0 - filter_share;
+			}
+			false => {}
 		}
 		let receiver: vec3f = virtual_shadow_candidate(level - first_level, receiver0, receiver1, receiver2);
 		let gradient: vec2f = search_gradient;
-		if (level != search_level) {
-			gradient = directional_shadow_receiver_gradient(
-				scene.views.views[1 + level].view_projection, surface_vector0, surface_vector1
-			) / texels;
+		when level != search_level {
+			true => {
+				gradient = directional_shadow_receiver_gradient(
+					scene.views.views[1 + level].view_projection, surface_vector0, surface_vector1
+				) / texels;
+			}
+			false => {}
 		}
 		// A level other than the search's proves the receiver lit or shadowed itself where it can, since a thin occluder
 		// or gap can vanish at the search's resolution.
 		let proven: f32 = 0.0;
-		if (occluder_distance <= 0.0 && level != search_level) {
-			proven = virtual_shadow_occluder_distance(sampling, level, vec2f(receiver.x, receiver.y), receiver.z, gradient);
+		when occluder_distance <= 0.0 && level != search_level {
+			true => {
+				proven = virtual_shadow_occluder_distance(sampling, level, vec2f(receiver.x, receiver.y), receiver.z, gradient);
+			}
+			false => {}
 		}
 		let level_lit: f32 = 0.0;
-		if (proven == 0.0 - 1.0) {
-			level_lit = 1.0;
-		} else if (proven != 0.0 - 2.0) {
-			level_lit = virtual_shadow_penumbra(
-				sampling, level, vec2f(receiver.x, receiver.y), receiver.z, gradient,
-				penumbra_meters * virtual_shadow_texels_per_meter(constants, level)
-			);
+		when proven == 0.0 - 1.0 {
+			true => {
+				level_lit = 1.0;
+			}
+			false => when proven != 0.0 - 2.0 {
+				true => {
+					level_lit = virtual_shadow_penumbra(
+						sampling, level, vec2f(receiver.x, receiver.y), receiver.z, gradient,
+						penumbra_meters * virtual_shadow_texels_per_meter(constants, level)
+					);
+				}
+				false => {}
+			}
 		}
 		lit = lit + share * level_lit;
 	}
@@ -229,10 +295,13 @@ resolve_sun_shadow: fn (
 		sun_visibility.sun_visibility_parameters.suns[sun].x, sun_visibility.sun_visibility_parameters.suns[sun].y, sun_visibility.sun_visibility_parameters.suns[sun].z
 	)));
 	// Under virtual shadow maps the one shadowed sun samples its pages instead of cascades.
-	if (sun_visibility.sun_visibility_parameters.virtual_shadows != 0) {
-		return sample_virtual_shadow(
-			scene, sampling, sun_visibility.sun_visibility_parameters.suns[sun].w, world_position, edge0, edge1, normal_offset
-		);
+	when sun_visibility.sun_visibility_parameters.virtual_shadows != 0 {
+		true => {
+			return sample_virtual_shadow(
+				scene, sampling, sun_visibility.sun_visibility_parameters.suns[sun].w, world_position, edge0, edge1, normal_offset
+			);
+		}
+		false => {}
 	}
 	let first_cascade: u32 = sun * 4;
 	return sample_directional_shadow(
@@ -271,8 +340,11 @@ sun_dither: fn (pixel_f: vec2f, noise_offset: f32) -> f32 {
 
 // Writes one pixel of a 2x2 quad if it lies inside `extent`.
 write_sun_pixel: fn (sun_visibility: SunVisibility, pixel: vec2u, extent: vec2u, value: vec4f) -> void {
-	if (pixel.x < extent.x && pixel.y < extent.y) {
-		write(sun_visibility.sun_visibility_output, pixel, value);
+	when pixel.x < extent.x && pixel.y < extent.y {
+		true => {
+			write(sun_visibility.sun_visibility_output, pixel, value);
+		}
+		false => {}
 	}
 }
 
@@ -290,13 +362,19 @@ resolve_single_pixel: fn (
 	inverse_view: mat4x3f,
 	noise_offset: f32
 ) -> void {
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let device_depth: f32 = shared_depth_tile[tile_slot];
-	if (device_depth == 0.0) {
-		write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-		return;
+	when device_depth == 0.0 {
+		true => {
+			write(sun_visibility.sun_visibility_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 	let center_z: f32 = sun_linear_depth(sun_visibility, device_depth);
 	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
@@ -306,32 +384,56 @@ resolve_single_pixel: fn (
 	let up_d: f32 = shared_depth_tile[tile_slot - 18];
 	let down_d: f32 = shared_depth_tile[tile_slot + 18];
 	let left_diff: f32 = abs(left_d - device_depth);
-	if (left_d == 0.0 || pixel.x == 0) {
-		left_diff = 1000000000.0;
+	when left_d == 0.0 || pixel.x == 0 {
+		true => {
+			left_diff = 1000000000.0;
+		}
+		false => {}
 	}
 	let right_diff: f32 = abs(right_d - device_depth);
-	if (right_d == 0.0 || pixel.x + 1 >= extent.x) {
-		right_diff = 1000000000.0;
+	when right_d == 0.0 || pixel.x + 1 >= extent.x {
+		true => {
+			right_diff = 1000000000.0;
+		}
+		false => {}
 	}
 	let view_dx: vec3f = sun_view_position(sun_visibility, pixel_f + vec2f(1.0, 0.0), center_z) - view_position;
-	if (right_diff <= left_diff && right_diff < 1000000000.0) {
-		view_dx = sun_view_position(sun_visibility, pixel_f + vec2f(1.0, 0.0), sun_linear_depth(sun_visibility, right_d)) - view_position;
-	} else if (left_diff < 1000000000.0) {
-		view_dx = view_position - sun_view_position(sun_visibility, pixel_f - vec2f(1.0, 0.0), sun_linear_depth(sun_visibility, left_d));
+	when right_diff <= left_diff && right_diff < 1000000000.0 {
+		true => {
+			view_dx = sun_view_position(sun_visibility, pixel_f + vec2f(1.0, 0.0), sun_linear_depth(sun_visibility, right_d)) - view_position;
+		}
+		false => when left_diff < 1000000000.0 {
+			true => {
+				view_dx = view_position - sun_view_position(sun_visibility, pixel_f - vec2f(1.0, 0.0), sun_linear_depth(sun_visibility, left_d));
+			}
+			false => {}
+		}
 	}
 	let up_diff: f32 = abs(up_d - device_depth);
-	if (up_d == 0.0 || pixel.y == 0) {
-		up_diff = 1000000000.0;
+	when up_d == 0.0 || pixel.y == 0 {
+		true => {
+			up_diff = 1000000000.0;
+		}
+		false => {}
 	}
 	let down_diff: f32 = abs(down_d - device_depth);
-	if (down_d == 0.0 || pixel.y + 1 >= extent.y) {
-		down_diff = 1000000000.0;
+	when down_d == 0.0 || pixel.y + 1 >= extent.y {
+		true => {
+			down_diff = 1000000000.0;
+		}
+		false => {}
 	}
 	let view_dy: vec3f = sun_view_position(sun_visibility, pixel_f + vec2f(0.0, 1.0), center_z) - view_position;
-	if (down_diff <= up_diff && down_diff < 1000000000.0) {
-		view_dy = sun_view_position(sun_visibility, pixel_f + vec2f(0.0, 1.0), sun_linear_depth(sun_visibility, down_d)) - view_position;
-	} else if (up_diff < 1000000000.0) {
-		view_dy = view_position - sun_view_position(sun_visibility, pixel_f - vec2f(0.0, 1.0), sun_linear_depth(sun_visibility, up_d));
+	when down_diff <= up_diff && down_diff < 1000000000.0 {
+		true => {
+			view_dy = sun_view_position(sun_visibility, pixel_f + vec2f(0.0, 1.0), sun_linear_depth(sun_visibility, down_d)) - view_position;
+		}
+		false => when up_diff < 1000000000.0 {
+			true => {
+				view_dy = view_position - sun_view_position(sun_visibility, pixel_f - vec2f(0.0, 1.0), sun_linear_depth(sun_visibility, up_d));
+			}
+			false => {}
+		}
 	}
 	let world_position: vec3f = inverse_view * vec4f(view_position.x, view_position.y, view_position.z, 1.0);
 	let edge0: vec3f = inverse_view * vec4f(view_dx.x, view_dx.y, view_dx.z, 0.0);
@@ -341,10 +443,13 @@ resolve_single_pixel: fn (
 	let dither: f32 = sun_dither(pixel_f, noise_offset);
 	let suns: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	suns.x = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, 0, world_position, view_position, edge0, edge1, normal, view_normal, dither);
-	if (resolve_later) {
-		for (let sun: u32 = 1; sun < sun_count; sun = sun + 1) {
-			suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal, dither);
+	when resolve_later {
+		true => {
+			for (let sun: u32 = 1; sun < sun_count; sun = sun + 1) {
+				suns[sun] = resolve_sun_shadow(scene, sun_visibility, sampling, shadows, sun, world_position, view_position, edge0, edge1, normal, view_normal, dither);
+			}
 		}
+		false => {}
 	}
 	write(sun_visibility.sun_visibility_output, pixel, suns);
 }
@@ -365,18 +470,24 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	}
 	let sun_count: u32 = sun_visibility.sun_visibility_parameters.sun_count;
 	// One lane per cascade of every sun computes its scales once per workgroup; views 1 onward hold the cascades.
-	if (input.thread_idx < sun_count * 4) {
-		let cascade_view_projection: mat4f = scene.views.views[input.thread_idx + 1].view_projection;
-		shared_cascade_texels_per_meter[input.thread_idx] = directional_shadow_texels_per_meter(
-			cascade_view_projection, f32(texture_size(shadows.directional_shadow_map).x)
-		);
-		shared_cascade_depth_per_meter[input.thread_idx] = directional_shadow_depth_per_meter(cascade_view_projection);
+	when input.thread_idx < sun_count * 4 {
+		true => {
+			let cascade_view_projection: mat4f = scene.views.views[input.thread_idx + 1].view_projection;
+			shared_cascade_texels_per_meter[input.thread_idx] = directional_shadow_texels_per_meter(
+				cascade_view_projection, f32(texture_size(shadows.directional_shadow_map).x)
+			);
+			shared_cascade_depth_per_meter[input.thread_idx] = directional_shadow_depth_per_meter(cascade_view_projection);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
 	let base: vec2u = vec2u(quad.x * 2, quad.y * 2);
-	if (base.x >= extent.x || base.y >= extent.y) {
-		return;
+	when base.x >= extent.x || base.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let s00: u32 = (local.y * 2 + 1) * 18 + (local.x * 2 + 1);
 	let d00: f32 = shared_depth_tile[s00];
@@ -384,77 +495,92 @@ main: fn (input: StageInput, scene: Scene, sun_visibility: SunVisibility, sampli
 	let d01: f32 = shared_depth_tile[s00 + 18];
 	let d11: f32 = shared_depth_tile[s00 + 19];
 	// Sky quad early-out: skip all surface reconstruction and shadow work.
-	if (max(max(d00, d10), max(d01, d11)) == 0.0) {
-		let one: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
-		write_sun_pixel(sun_visibility, base, extent, one);
-		write_sun_pixel(sun_visibility, vec2u(base.x + 1, base.y), extent, one);
-		write_sun_pixel(sun_visibility, vec2u(base.x, base.y + 1), extent, one);
-		write_sun_pixel(sun_visibility, vec2u(base.x + 1, base.y + 1), extent, one);
-		return;
+	when max(max(d00, d10), max(d01, d11)) == 0.0 {
+		true => {
+			let one: vec4f = vec4f(1.0, 1.0, 1.0, 1.0);
+			write_sun_pixel(sun_visibility, base, extent, one);
+			write_sun_pixel(sun_visibility, vec2u(base.x + 1, base.y), extent, one);
+			write_sun_pixel(sun_visibility, vec2u(base.x, base.y + 1), extent, one);
+			write_sun_pixel(sun_visibility, vec2u(base.x + 1, base.y + 1), extent, one);
+			return;
+		}
+		false => {}
 	}
 
 	let inverse_view: mat4x3f = scene.views.views[sun_visibility.sun_visibility_parameters.camera_view].inverse_view;
 	let noise_offset: f32 = 5.588238 * f32(sun_visibility.sun_visibility_parameters.noise_slice);
 	let resolve_later: bool = false;
-	if (sun_visibility.sun_visibility_parameters.later_suns != 0) {
-		resolve_later = true;
+	when sun_visibility.sun_visibility_parameters.later_suns != 0 {
+		true => {
+			resolve_later = true;
+		}
+		false => {}
 	}
 
-	// Virtual shadow maps resolve per pixel; keep standalone `if (virtual_shadows != 0)` so bake strips it cleanly.
-	if (sun_visibility.sun_visibility_parameters.virtual_shadows != 0) {
-		resolve_single_pixel(scene, sun_visibility, sampling, shadows, base, s00, extent, sun_count, resolve_later, inverse_view, noise_offset);
-		resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y), s00 + 1, extent, sun_count, resolve_later, inverse_view, noise_offset);
-		resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x, base.y + 1), s00 + 18, extent, sun_count, resolve_later, inverse_view, noise_offset);
-		resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y + 1), s00 + 19, extent, sun_count, resolve_later, inverse_view, noise_offset);
-		return;
+	// Virtual shadow maps resolve per pixel; keep standalone `when virtual_shadows != 0` so bake strips it cleanly.
+	when sun_visibility.sun_visibility_parameters.virtual_shadows != 0 {
+		true => {
+			resolve_single_pixel(scene, sun_visibility, sampling, shadows, base, s00, extent, sun_count, resolve_later, inverse_view, noise_offset);
+			resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y), s00 + 1, extent, sun_count, resolve_later, inverse_view, noise_offset);
+			resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x, base.y + 1), s00 + 18, extent, sun_count, resolve_later, inverse_view, noise_offset);
+			resolve_single_pixel(scene, sun_visibility, sampling, shadows, vec2u(base.x + 1, base.y + 1), s00 + 19, extent, sun_count, resolve_later, inverse_view, noise_offset);
+			return;
+		}
+		false => {}
 	}
 
 	// Planar 2x2 quad fast path (single-sun cascaded shadows): share surface reconstruction and the coarse pyramid
 	// blocker search across all 4 pixels when the quad lies on one continuous surface (within 0.5% depth).
 	let d_min: f32 = min(min(d00, d10), min(d01, d11));
-	if (d_min > 0.0 && base.x + 1 < extent.x && base.y + 1 < extent.y && !resolve_later) {
-		let z00: f32 = sun_linear_depth(sun_visibility, d00);
-		let z10: f32 = sun_linear_depth(sun_visibility, d10);
-		let z01: f32 = sun_linear_depth(sun_visibility, d01);
-		let z11: f32 = sun_linear_depth(sun_visibility, d11);
-		let z_min: f32 = min(min(z00, z10), min(z01, z11));
-		let z_max: f32 = max(max(z00, z10), max(z01, z11));
-		if (z_max - z_min <= 0.005 * z_min) {
-			let p00_f: vec2f = vec2f(f32(base.x), f32(base.y));
-			let v00: vec3f = sun_view_position(sun_visibility, p00_f, z00);
-			let v10: vec3f = sun_view_position(sun_visibility, p00_f + vec2f(1.0, 0.0), z10);
-			let v01: vec3f = sun_view_position(sun_visibility, p00_f + vec2f(0.0, 1.0), z01);
-			let view_dx: vec3f = v10 - v00;
-			let view_dy: vec3f = v01 - v00;
-			let world_position: vec3f = inverse_view * vec4f(v00.x, v00.y, v00.z, 1.0);
-			let edge0: vec3f = inverse_view * vec4f(view_dx.x, view_dx.y, view_dx.z, 0.0);
-			let edge1: vec3f = inverse_view * vec4f(view_dy.x, view_dy.y, view_dy.z, 0.0);
-			let view_normal: vec3f = normalize(cross(view_dx, view_dy));
-			let normal: vec3f = inverse_view * vec4f(view_normal.x, view_normal.y, view_normal.z, 0.0);
-			let normal_offset: vec3f = directional_shadow_normal_offset(normal, dot(view_normal, vec3f(
-				sun_visibility.sun_visibility_parameters.suns[0].x,
-				sun_visibility.sun_visibility_parameters.suns[0].y,
-				sun_visibility.sun_visibility_parameters.suns[0].z
-			)));
-			let dithers: vec4f = vec4f(
-				sun_dither(p00_f, noise_offset),
-				sun_dither(p00_f + vec2f(1.0, 0.0), noise_offset),
-				sun_dither(p00_f + vec2f(0.0, 1.0), noise_offset),
-				sun_dither(p00_f + vec2f(1.0, 1.0), noise_offset)
-			);
-			let vis: vec4f = sample_directional_shadow_quad(
-				scene, shadows, shadows.directional_shadow_map, 1, 2, 3, 4,
-				vec4f(shared_cascade_texels_per_meter[0], shared_cascade_texels_per_meter[1], shared_cascade_texels_per_meter[2], shared_cascade_texels_per_meter[3]),
-				vec4f(shared_cascade_depth_per_meter[0], shared_cascade_depth_per_meter[1], shared_cascade_depth_per_meter[2], shared_cascade_depth_per_meter[3]),
-				sun_visibility.sun_visibility_parameters.suns[0].w,
-				world_position, abs(v00.z), edge0, edge1, normal_offset, dithers
-			);
-			write(sun_visibility.sun_visibility_output, base, vec4f(vis.x, 0.0, 0.0, 0.0));
-			write(sun_visibility.sun_visibility_output, vec2u(base.x + 1, base.y), vec4f(vis.y, 0.0, 0.0, 0.0));
-			write(sun_visibility.sun_visibility_output, vec2u(base.x, base.y + 1), vec4f(vis.z, 0.0, 0.0, 0.0));
-			write(sun_visibility.sun_visibility_output, vec2u(base.x + 1, base.y + 1), vec4f(vis.w, 0.0, 0.0, 0.0));
-			return;
+	when d_min > 0.0 && base.x + 1 < extent.x && base.y + 1 < extent.y && !resolve_later {
+		true => {
+			let z00: f32 = sun_linear_depth(sun_visibility, d00);
+			let z10: f32 = sun_linear_depth(sun_visibility, d10);
+			let z01: f32 = sun_linear_depth(sun_visibility, d01);
+			let z11: f32 = sun_linear_depth(sun_visibility, d11);
+			let z_min: f32 = min(min(z00, z10), min(z01, z11));
+			let z_max: f32 = max(max(z00, z10), max(z01, z11));
+			when z_max - z_min <= 0.005 * z_min {
+				true => {
+					let p00_f: vec2f = vec2f(f32(base.x), f32(base.y));
+					let v00: vec3f = sun_view_position(sun_visibility, p00_f, z00);
+					let v10: vec3f = sun_view_position(sun_visibility, p00_f + vec2f(1.0, 0.0), z10);
+					let v01: vec3f = sun_view_position(sun_visibility, p00_f + vec2f(0.0, 1.0), z01);
+					let view_dx: vec3f = v10 - v00;
+					let view_dy: vec3f = v01 - v00;
+					let world_position: vec3f = inverse_view * vec4f(v00.x, v00.y, v00.z, 1.0);
+					let edge0: vec3f = inverse_view * vec4f(view_dx.x, view_dx.y, view_dx.z, 0.0);
+					let edge1: vec3f = inverse_view * vec4f(view_dy.x, view_dy.y, view_dy.z, 0.0);
+					let view_normal: vec3f = normalize(cross(view_dx, view_dy));
+					let normal: vec3f = inverse_view * vec4f(view_normal.x, view_normal.y, view_normal.z, 0.0);
+					let normal_offset: vec3f = directional_shadow_normal_offset(normal, dot(view_normal, vec3f(
+						sun_visibility.sun_visibility_parameters.suns[0].x,
+						sun_visibility.sun_visibility_parameters.suns[0].y,
+						sun_visibility.sun_visibility_parameters.suns[0].z
+					)));
+					let dithers: vec4f = vec4f(
+						sun_dither(p00_f, noise_offset),
+						sun_dither(p00_f + vec2f(1.0, 0.0), noise_offset),
+						sun_dither(p00_f + vec2f(0.0, 1.0), noise_offset),
+						sun_dither(p00_f + vec2f(1.0, 1.0), noise_offset)
+					);
+					let vis: vec4f = sample_directional_shadow_quad(
+						scene, shadows, shadows.directional_shadow_map, 1, 2, 3, 4,
+						vec4f(shared_cascade_texels_per_meter[0], shared_cascade_texels_per_meter[1], shared_cascade_texels_per_meter[2], shared_cascade_texels_per_meter[3]),
+						vec4f(shared_cascade_depth_per_meter[0], shared_cascade_depth_per_meter[1], shared_cascade_depth_per_meter[2], shared_cascade_depth_per_meter[3]),
+						sun_visibility.sun_visibility_parameters.suns[0].w,
+						world_position, abs(v00.z), edge0, edge1, normal_offset, dithers
+					);
+					write(sun_visibility.sun_visibility_output, base, vec4f(vis.x, 0.0, 0.0, 0.0));
+					write(sun_visibility.sun_visibility_output, vec2u(base.x + 1, base.y), vec4f(vis.y, 0.0, 0.0, 0.0));
+					write(sun_visibility.sun_visibility_output, vec2u(base.x, base.y + 1), vec4f(vis.z, 0.0, 0.0, 0.0));
+					write(sun_visibility.sun_visibility_output, vec2u(base.x + 1, base.y + 1), vec4f(vis.w, 0.0, 0.0, 0.0));
+					return;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 
 	// Non-planar silhouette / edge / multi-sun quad: resolve each pixel individually.

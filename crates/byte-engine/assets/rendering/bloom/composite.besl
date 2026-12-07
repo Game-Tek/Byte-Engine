@@ -14,15 +14,21 @@ result: output<vec4f, 0>;
 main: fn(input: StageInput) -> void {
 	let coord: vec2u = input.thread_id;
 	let result_size: vec2u = input.extent;
-	if (coord.x >= result_size.x || coord.y >= result_size.y) {
-		return;
+	when coord.x >= result_size.x || coord.y >= result_size.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let uv: vec2f = (vec2f(f32(coord.x), f32(coord.y)) + vec2f(0.5, 0.5)) / vec2f(f32(result_size.x), f32(result_size.y));
 	let scene: vec4f = texture_lod(scene_texture, uv);
 	let intensity: f32 = bloom_parameters.prefilter[0].z;
-	if (intensity <= 0.0) {
-		write(result, coord, scene);
-		return;
+	when intensity <= 0.0 {
+		true => {
+			write(result, coord, scene);
+			return;
+		}
+		false => {}
 	}
 	let bloom: vec4f = texture_lod(bloom_texture, uv);
 	let final_color: vec3f = vec3f(scene.x, scene.y, scene.z) + vec3f(bloom.x, bloom.y, bloom.z) * intensity;

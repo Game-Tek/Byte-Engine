@@ -25,8 +25,11 @@ motion_warp: fn (ui: Ui, motion: u32, pixel: vec2f, t: f32) -> vec2f {
 	let m10: f32 = scale.z * t;
 	let m11: f32 = 1.0 + scale.w * t;
 	let determinant: f32 = m00 * m11 - m01 * m10;
-	if (abs(determinant) < 0.000001) {
-		return center + unturned;
+	when abs(determinant) < 0.000001 {
+		true => {
+			return center + unturned;
+		}
+		false => {}
 	}
 	return center + vec2f(m11 * unturned.x - m01 * unturned.y, m00 * unturned.y - m10 * unturned.x) / determinant;
 }
@@ -38,17 +41,23 @@ motion_warp: fn (ui: Ui, motion: u32, pixel: vec2f, t: f32) -> vec2f {
 moving_edge_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
 	let rect: vec4f = ui.primitives[index].a;
-	if (kind == 3) {
-		let bounds: vec4f = ui.primitives[index].bounds;
-		let size: vec2f = vec2f(
-			(bounds.z - bounds.x) / max(rect.z - rect.x, 0.000001),
-			(bounds.w - bounds.y) / max(rect.w - rect.y, 0.000001)
-		);
-		rect = vec4f(bounds.x - rect.x * size.x, bounds.y - rect.y * size.y, size.x, size.y);
-	} else {
-		let shape: u32 = ui.primitives[index].data0;
-		if (kind > 1 || has_radii(shape) || has_stroke(shape)) {
-			return 1.0;
+	when kind == 3 {
+		true => {
+			let bounds: vec4f = ui.primitives[index].bounds;
+			let size: vec2f = vec2f(
+				(bounds.z - bounds.x) / max(rect.z - rect.x, 0.000001),
+				(bounds.w - bounds.y) / max(rect.w - rect.y, 0.000001)
+			);
+			rect = vec4f(bounds.x - rect.x * size.x, bounds.y - rect.y * size.y, size.x, size.y);
+		}
+		false => {
+			let shape: u32 = ui.primitives[index].data0;
+			when kind > 1 || has_radii(shape) || has_stroke(shape) {
+				true => {
+					return 1.0;
+				}
+				false => {}
+			}
 		}
 	}
 	let origin: vec2f = vec2f(rect.x, rect.y);
@@ -72,8 +81,11 @@ texture_coordinate: fn (ui: Ui, index: u32, pixel: vec2f) -> vec2f {
 covers_through_shutter: fn (ui: Ui, index: u32, pixel: vec2f, translation: vec2f) -> bool {
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
 	let shape: u32 = ui.primitives[index].data0;
-	if (kind > 1 || has_stroke(shape)) {
-		return false;
+	when kind > 1 || has_stroke(shape) {
+		true => {
+			return false;
+		}
+		false => {}
 	}
 	let rect: vec4f = ui.primitives[index].a;
 	let radii: vec4f = vec4f(ui.primitives[index].radii);
@@ -108,17 +120,26 @@ main: fn(pipeline_input: interface {
 	// the record's sample count, at the middle of equal shares of the shutter. A shadow is as soft as its
 	// sigma. A fill a translation keeps covering needs one sample, at mid shutter.
 	let softness: f32 = 1.0;
-	if (kind == 10 || kind == 11) {
-		softness = max(f32(ui.primitives[index].sides.x), 1.0);
+	when kind == 10 || kind == 11 {
+		true => {
+			softness = max(f32(ui.primitives[index].sides.x), 1.0);
+		}
+		false => {}
 	}
 	let samples: u32 = u32(clamp(ceil(record.y / softness), 1.0, max(record.z, 1.0)));
 	let first: f32 = 0.5 / f32(samples);
 	let translates: bool = record.x == 0.0 && scale.x == 0.0 && scale.y == 0.0 && scale.z == 0.0 && scale.w == 0.0;
-	if (translates) {
-		if (covers_through_shutter(ui, index, pixel, vec2f(placement.z, placement.w))) {
-			samples = 1;
-			first = 0.5;
+	when translates {
+		true => {
+			when covers_through_shutter(ui, index, pixel, vec2f(placement.z, placement.w)) {
+				true => {
+					samples = 1;
+					first = 0.5;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 
 	let backdrop: bool = kind == 1 || kind == 7 || kind == 9;
@@ -130,15 +151,21 @@ main: fn(pipeline_input: interface {
 		// A translation, which is what scrolling and sliding are, is undone by one subtraction. Only a turn or a
 		// change of size pays for the warp's sine, cosine, and inverse.
 		let point: vec2f = pixel - vec2f(placement.z, placement.w) * t;
-		if (!translates) {
-			point = motion_warp(ui, motion, pixel, t);
+		when !translates {
+			true => {
+				point = motion_warp(ui, motion, pixel, t);
+			}
+			false => {}
 		}
 		// A backdrop blur's backdrop stays where it is while its shape moves. Anything else samples where its turn
 		// carries the moved point: the turn's linear part applied to how far the point moved from this pixel.
 		let point_backdrop: vec2f = pipeline_input.backdrop_position;
-		if (!backdrop) {
-			let moved: vec2f = point - pixel;
-			point_backdrop = point_backdrop + vec2f(turn.x * moved.x - turn.y * moved.y, turn.y * moved.x + turn.x * moved.y);
+		when !backdrop {
+			true => {
+				let moved: vec2f = point - pixel;
+				point_backdrop = point_backdrop + vec2f(turn.x * moved.x - turn.y * moved.y, turn.y * moved.x + turn.x * moved.y);
+			}
+			false => {}
 		}
 		let shaded: vec4f = shade(
 			ui,
@@ -162,8 +189,11 @@ main: fn(pipeline_input: interface {
 	}
 	// The layer blends the color by its alpha, so the average color is weighted by coverage.
 	let color_attachment: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (coverage > 0.0) {
-		color_attachment = vec4f(color.x / coverage, color.y / coverage, color.z / coverage, coverage / f32(samples));
+	when coverage > 0.0 {
+		true => {
+			color_attachment = vec4f(color.x / coverage, color.y / coverage, color.z / coverage, coverage / f32(samples));
+		}
+		false => {}
 	}
 
 	return { color_attachment };

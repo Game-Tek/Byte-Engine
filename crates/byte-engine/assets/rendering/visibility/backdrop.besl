@@ -6,8 +6,11 @@ use ::byte_engine::rendering::visibility::layouts::backdrop::*;
 main: fn (input: StageInput, backdrop: Backdrop) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(backdrop.color);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	// The texel's center is the corner the 2 x 2 light pixels it covers share, where a bilinear read weighs each of

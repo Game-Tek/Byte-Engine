@@ -34,8 +34,11 @@ main: fn () -> void {
 	let previous: u32 = (frame.side + 1) % 2;
 	// A reset frame ignores the previous half, which holds no particles yet.
 	let alive: u32 = 0;
-	if (frame.reset == 0) {
-		alive = atomic_load(draws.values[previous * 4]) / 6;
+	when frame.reset == 0 {
+		true => {
+			alive = atomic_load(draws.values[previous * 4]) / 6;
+		}
+		false => {}
 	}
 	let emitted: u32 = min(frame.spawn_total, frame.capacity - alive);
 	dispatch.group_count = vec3u((alive + emitted + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE, 1, 1);

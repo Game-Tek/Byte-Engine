@@ -26,9 +26,12 @@ main: fn (input: StageInput) -> void {
 	let cell_extent: vec2u = vec2u(max(extent.x / side, 1), max(extent.y / side, 1));
 	let cell: vec2u = vec2u(min(pixel.x / cell_extent.x, side - 1), min(pixel.y / cell_extent.y, side - 1));
 	let index: u32 = cell.y * side + cell.x;
-	if (index >= parameters.count) {
-		write(result, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
-		return;
+	when index >= parameters.count {
+		true => {
+			write(result, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
+			return;
+		}
+		false => {}
 	}
 	// The block of slot texels this pixel stands for, clamped to the slot, which is sink-sized.
 	let origin: vec2u = vec2u((pixel.x - cell.x * cell_extent.x) * side, (pixel.y - cell.y * cell_extent.y) * side);

@@ -1,8 +1,11 @@
 
 linear_srgb_channel_to_srgb: fn(channel: f32) -> f32 {
 	let bounded: f32 = clamp(channel, 0.0, 1.0);
-	if (bounded <= 0.0031308) {
-		return 12.92 * bounded;
+	when bounded <= 0.0031308 {
+		true => {
+			return 12.92 * bounded;
+		}
+		false => {}
 	}
 	return 1.055 * pow(bounded, 1.0 / 2.4) - 0.055;
 }

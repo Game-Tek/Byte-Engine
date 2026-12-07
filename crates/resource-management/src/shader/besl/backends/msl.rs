@@ -113,10 +113,10 @@ mod tests {
 				main: fn (input: StageInput) -> void {
 					let item: u32 = input.thread_id.x;
 					let flag: bool = bodies[item].bits > 3;
-					bodies[item].bits = ~bodies[item].bits ^ (if (flag) { 1 } else { 2 });
+					bodies[item].bits = ~bodies[item].bits ^ (when flag { true => { 1 } false => { 2 } });
 					bodies[item].velocity = - -bodies[item].velocity - -bodies[item].velocity;
-					bodies[item].weight = if (!flag) { bodies[item].weight } else { 1.0 };
-					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (if (flag) { bodies[item].color } else { bodies[item].color });
+					bodies[item].weight = when !flag { true => { bodies[item].weight } false => { 1.0 } };
+					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (when flag { true => { bodies[item].color } false => { bodies[item].color } });
 				}
 				"#,
 				&[
@@ -396,8 +396,11 @@ mod tests {
 				}
 				main: fn () -> void {
 					let lane_index: u32 = lane();
-					if (lane_index == ordinary()) {
-						lane_index;
+					when lane_index == ordinary() {
+						true => {
+							lane_index;
+						}
+						false => {}
 					}
 				}
 				"#,
@@ -417,7 +420,7 @@ mod tests {
 				&[],
 			),
 			(
-				// `scale` ran before the `match`, so it is captured before the switch that sets the match's value.
+				// `scale` ran before the `when`, so it is captured before the switch that sets the `when`'s value.
 				"branch-values",
 				BRANCH_VALUES,
 				&[
@@ -431,7 +434,7 @@ mod tests {
 				"match",
 				MATCH_IN_LOOP,
 				&[
-					"{bool besl_match_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{besl_match_break_0=true;break;break;}default:{break;}}if(besl_match_break_0){break;}}",
+					"{bool besl_when_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{besl_when_break_0=true;break;break;}default:{break;}}if(besl_when_break_0){break;}}",
 					"switch(uint(small)){case 65535u:{n=2;break;}default:{n=3;break;}}",
 				],
 				&[],
@@ -519,8 +522,11 @@ mod tests {
 					let one: f16 = f16(1.0);
 					let fused: f16 = fma(one, one, one);
 					let fused_vector: vec3f16 = fma(vec3f16(one, one, one), vec3f16(one, one, one), vec3f16(one, one, one));
-					if (is_nan(zero / zero) || is_infinite(one / zero) || is_finite(fused) || is_normal(fused_vector.x)) {
-						atomic_store(unsigned_value, 0);
+					when is_nan(zero / zero) || is_infinite(one / zero) || is_finite(fused) || is_normal(fused_vector.x) {
+						true => {
+							atomic_store(unsigned_value, 0);
+						}
+						false => {}
 					}
 				}
 				"#,
@@ -615,9 +621,12 @@ mod tests {
 					let leader: u32 = subgroup_ballot_find_lsb(mask);
 					let value: u32 = subgroup_broadcast_u32(thread_idx(), leader);
 					let neighbor: f32 = subgroup_shuffle_xor_f32(f32(value), 1);
-					if (subgroup_ballot_any(mask)) {
-						scratch[0] = subgroup_ballot_count(subgroup_ballot_and_not(mask, subgroup_ballot(value == 0))) + u32(neighbor);
-						scratch[0] = subgroup_exclusive_count(value == 0);
+					when subgroup_ballot_any(mask) {
+						true => {
+							scratch[0] = subgroup_ballot_count(subgroup_ballot_and_not(mask, subgroup_ballot(value == 0))) + u32(neighbor);
+							scratch[0] = subgroup_exclusive_count(value == 0);
+						}
+						false => {}
 					}
 				}
 				"#,
@@ -874,10 +883,13 @@ mod tests {
 			output: descriptor<{ type: Output, binding: 0, access: read_write }>;
 
 			main: fn () -> void {
-				if (transparent) {
-					output.values[0] = 1;
-				} else {
-					output.values[0] = fallback;
+				when transparent {
+					true => {
+						output.values[0] = 1;
+					}
+					false => {
+						output.values[0] = fallback;
+					}
 				}
 			}
 			"#,
@@ -1500,8 +1512,11 @@ mod tests {
 			cached: workgroup<u32, 8>;
 			main: fn () -> void {
 				let t: u32 = thread_idx();
-				if (t < 8) {
-					cached[t] = t;
+				when t < 8 {
+					true => {
+						cached[t] = t;
+					}
+					false => {}
 				}
 				workgroup_barrier();
 				set_mesh_output_counts(3, 1);
@@ -1551,11 +1566,17 @@ mod tests {
 				let lane: u32 = subgroup_lane_index();
 				let count: u32 = subgroup_exclusive_count(lane < 8);
 				set_mesh_output_counts(3, count);
-				if (lane < 3) {
-					set_mesh_vertex_position(lane, vec4f(0.0, 0.0, 0.0, 1.0));
+				when lane < 3 {
+					true => {
+						set_mesh_vertex_position(lane, vec4f(0.0, 0.0, 0.0, 1.0));
+					}
+					false => {}
 				}
-				if (lane == 0) {
-					set_mesh_triangle(0, vec3u(0, 1, 2));
+				when lane == 0 {
+					true => {
+						set_mesh_triangle(0, vec3u(0, 1, 2));
+					}
+					false => {}
 				}
 			}
 		"#;
@@ -1953,8 +1974,11 @@ mod tests {
 				let hit: Hit = intersect(scene, 1, origin, vec3f(0.0, 0.0, 1.0), 0.0, 100.0);
 				hits[item] = Hit(hit.record, hit.distance, hit.custom_index, hit.geometry_index, hit.primitive_index, hit.barycentrics, hit.origin, hit.direction);
 				occluded[item] = 0;
-				if (trace_occlusion(scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, hit.distance)) {
-					occluded[item] = 1;
+				when trace_occlusion(scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, hit.distance) {
+					true => {
+						occluded[item] = 1;
+					}
+					false => {}
 				}
 			}
 			"#,

@@ -1,4 +1,4 @@
-//! Tests of branches, loops, matches, calls, and evaluation order.
+//! Tests of `when` branches, loops, calls, and evaluation order.
 
 use super::*;
 
@@ -33,8 +33,11 @@ fn a_value_helper_that_does_not_bail_returns_its_value_through_question_mark() {
 	let builtins = crate::Builtins::new();
 	let script = r#"
 	opacity_or_bail: fn (opacity: f32) -> f32 | () {
-		if (opacity < 0.5) {
-			return ();
+		when opacity < 0.5 {
+			true => {
+				return ();
+			}
+			false => {}
 		}
 		return opacity * 2.0;
 	}
@@ -98,37 +101,37 @@ fn discard_is_no_longer_a_keyword() {
 }
 
 #[test]
-fn loops_branches_and_matches_take_the_expected_paths() {
+fn loops_and_whens_take_the_expected_paths() {
 	let builtins = crate::Builtins::new();
 	let cases = [
 		// `continue` skips the rest of the body for i = 2..4.
 		(
-			"for (let i: u32 = 0; i <= 4; i = i + 1) { if (i >= 2) { continue; } sum = sum + i; }",
+			"for (let i: u32 = 0; i <= 4; i = i + 1) { when i >= 2 { true => { continue; } false => {} } sum = sum + i; }",
 			1,
 		),
-		// i = 0 takes the if branch, i = 1..2 the else-if branch, and i = 3..4 the else branch.
+		// i = 0 takes the outer `true` arm, i = 1..2 the nested `true` arm, and i = 3..4 the nested `false` arm.
 		(
-			"for (let i: u32 = 0; i <= 4; i = i + 1) { if (i < 1) { sum = sum + 1; } else if (i < 3) { sum = sum + 10; } else { sum = sum + 100; } }",
+			"for (let i: u32 = 0; i <= 4; i = i + 1) { when i < 1 { true => { sum = sum + 1; } false => when i < 3 { true => { sum = sum + 10; } false => { sum = sum + 100; } } } }",
 			221,
 		),
 		// i = 0 takes the first arm, i = 1..2 the second, and i = 3..5 the wildcard. The `2` arm is unreachable.
 		(
-			"for (let i: u32 = 0; i < 6; i = i + 1) { match i { 0 => sum = sum + 1, 1 | 2 => { sum = sum + 10; } 2 => sum = sum + 1000, _ => sum = sum + 100, } }",
+			"for (let i: u32 = 0; i < 6; i = i + 1) { when i { 0 => sum = sum + 1, 1 | 2 => { sum = sum + 10; } 2 => sum = sum + 1000, _ => sum = sum + 100, } }",
 			321,
 		),
-		// `break` and `continue` inside a match arm act on the enclosing loop, so only i = 0 and i = 2 reach its end.
+		// `break` and `continue` inside a `when` arm act on the enclosing loop, so only i = 0 and i = 2 reach its end.
 		(
-			"for (let i: u32 = 0; i < 10; i = i + 1) { match i { 1 => continue, 3 => { break; } _ => {} } sum = sum + 1; }",
+			"for (let i: u32 = 0; i < 10; i = i + 1) { when i { 1 => continue, 3 => { break; } _ => {} } sum = sum + 1; }",
 			2,
 		),
-		// A `bool` match needs no `_` when it covers both values.
+		// A `bool` `when` needs no `_` when it covers both values.
 		(
-			"let signed: i32 = 7; for (let i: u32 = 0; i < 3; i = i + 1) { match i < 1 { true => sum = sum + 1, false => sum = sum + 10, } } match signed { -1 => sum = sum + 1000, 7 => sum = sum + 100, _ => {} }",
+			"let signed: i32 = 7; for (let i: u32 = 0; i < 3; i = i + 1) { when i < 1 { true => sum = sum + 1, false => sum = sum + 10, } } when signed { -1 => sum = sum + 1000, 7 => sum = sum + 100, _ => {} }",
 			121,
 		),
 		// `break` leaves only the innermost loop: each outer iteration counts two inner iterations, then its own ten.
 		(
-			"for (let i: u32 = 0; i < 3; i = i + 1) { for (let j: u32 = 0; j < 10; j = j + 1) { if (j == 2) { break; } sum = sum + 1; } sum = sum + 10; }",
+			"for (let i: u32 = 0; i < 3; i = i + 1) { for (let j: u32 = 0; j < 10; j = j + 1) { when j == 2 { true => { break; } false => {} } sum = sum + 1; } sum = sum + 10; }",
 			36,
 		),
 	];
@@ -174,11 +177,11 @@ fn execution_limit_stops_an_infinite_loop() {
 /// Verifies that branches with statements yield their value wherever an expression can stand, and that only the
 /// taken branch runs its statements.
 #[test]
-fn if_and_match_values_run_their_statements_only_in_the_taken_branch() {
+fn when_values_run_their_statements_only_in_the_taken_branch() {
 	let builtins = crate::Builtins::new();
 	let script = r#"
 	pick: fn (selector: u32, value: f32) -> f32 {
-		return match selector {
+		return when selector {
 			0 => value,
 			1 | 2 => {
 				let doubled: f32 = value * 2.0;
@@ -193,16 +196,19 @@ fn if_and_match_values_run_their_statements_only_in_the_taken_branch() {
 		let four: u32 = 4;
 		let count: u32 = 0;
 		// The run fails on division by zero, so the branch not taken must not run.
-		let quotient: u32 = if (zero == 0) {
-			count = count + 1;
-			four / 2
-		} else {
-			count = count + 10;
-			four / zero
+		let quotient: u32 = when zero == 0 {
+			true => {
+				count = count + 1;
+				four / 2
+			}
+			false => {
+				count = count + 10;
+				four / zero
+			}
 		};
 		result.quotient = quotient;
 		result.count = count;
-		result.lobe = match four {
+		result.lobe = when four {
 			0 => 1,
 			3 | 4 => {
 				let base: u32 = four * 10;
@@ -212,24 +218,27 @@ fn if_and_match_values_run_their_statements_only_in_the_taken_branch() {
 		};
 		result.picked = pick(2, 1.5);
 		result.fallback = pick(9, 1.5);
-		result.argument = pick(if (four > 2) { let selector: u32 = zero; selector } else { 1 }, 3.0);
-		result.sum = 1.0 + if (four < 2) { 0.0 } else { let side: f32 = 2.0; side * side };
-		result.nested = if (four > 1) {
-			match zero {
-				0 => {
-					let seven: u32 = 6;
-					seven + 1
+		result.argument = pick(when four > 2 { true => { let selector: u32 = zero; selector } false => { 1 } }, 3.0);
+		result.sum = 1.0 + when four < 2 { true => { 0.0 } false => { let side: f32 = 2.0; side * side } };
+		result.nested = when four > 1 {
+			true => {
+				when zero {
+					0 => {
+						let seven: u32 = 6;
+						seven + 1
+					}
+					_ => 0,
 				}
-				_ => 0,
 			}
-		} else {
-			100
+			false => {
+				100
+			}
 		};
-		result.chain = if (four < 2) { 1 } else if (four < 5) { let next: u32 = four + 1; next * 2 } else { 3 };
-		result.y = if (zero == 0) { vec2f(1.0, 2.0) } else { vec2f(3.0, 4.0) }.y;
+		result.chain = when four < 2 { true => { 1 } false => when four < 5 { true => { let next: u32 = four + 1; next * 2 } false => { 3 } } };
+		result.y = when zero == 0 { true => { vec2f(1.0, 2.0) } false => { vec2f(3.0, 4.0) } }.y;
 		let total: u32 = 0;
 		for (let i: u32 = 0; i < 6; i = i + 1) {
-			let step: u32 = match i {
+			let step: u32 = when i {
 				1 => {
 					continue;
 				}
@@ -291,19 +300,19 @@ fn values_with_statements_keep_left_to_right_order() {
 		let zero: u32 = 0;
 		let four: u32 = 4;
 		let y: u32 = 1;
-		result.sum = y + if (zero == 0) { y = 2; 10 } else { 0 };
+		result.sum = y + when zero == 0 { true => { y = 2; 10 } false => { 0 } };
 		result.after = y;
 		let a: u32 = 5;
-		result.call = combine(a, match zero { _ => { a = 7; 1 } });
+		result.call = combine(a, when zero { _ => { a = 7; 1 } });
 		// The index runs before the stored value, so the store lands at the old index.
 		let values: u32[2] = u32[2](0, 0);
 		let i: u32 = 0;
-		values[i] = match zero { _ => { i = i + 1; 5 } };
+		values[i] = when zero { _ => { i = i + 1; 5 } };
 		result.first = values[0];
 		result.second = values[1];
 		// The run fails on division by zero, so the right sides must not run.
-		result.and = if (zero != 0 && match zero { _ => { let q: u32 = four / zero; q > 1 } }) { 1 } else { 2 };
-		result.or = if (zero == 0 || match zero { _ => { let q: u32 = four / zero; q > 1 } }) { 3 } else { 4 };
+		result.and = when zero != 0 && when zero { _ => { let q: u32 = four / zero; q > 1 } } { true => { 1 } false => { 2 } };
+		result.or = when zero == 0 || when zero { _ => { let q: u32 = four / zero; q > 1 } } { true => { 3 } false => { 4 } };
 	}
 	"#;
 	let program = buffer_root(

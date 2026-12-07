@@ -16,36 +16,57 @@ scene_direct_light: fn (ray_traced_scene: RayTracedScene, lights: SceneLights, p
 	let shadow_origin: vec3f = position + normal * offset;
 	let light: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let index: u32 = 0; index < lights.lighting_data.light_count; index = index + 1) {
-		if (lights.lighting_data.lights[index].type == DIRECTIONAL_LIGHT) {
-			// A sun keeps the direction its light travels in `position`.
-			let toward_sun: vec3f = -lights.lighting_data.lights[index].position;
-			let sun_cosine: f32 = dot(normal, toward_sun);
-			if (sun_cosine > 0.0) {
-				if (!trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_sun, 0.0, ray_length)) {
-					light = light + lights.lighting_data.lights[index].color * (sun_cosine / 3.14159265359);
+		when lights.lighting_data.lights[index].type == DIRECTIONAL_LIGHT {
+			true => {
+				// A sun keeps the direction its light travels in `position`.
+				let toward_sun: vec3f = -lights.lighting_data.lights[index].position;
+				let sun_cosine: f32 = dot(normal, toward_sun);
+				when sun_cosine > 0.0 {
+					true => {
+						when !trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_sun, 0.0, ray_length) {
+							true => {
+								light = light + lights.lighting_data.lights[index].color * (sun_cosine / 3.14159265359);
+							}
+							false => {}
+						}
+					}
+					false => {}
 				}
+				continue;
 			}
-			continue;
+			false => {}
 		}
 		let to_light: vec3f = lights.lighting_data.lights[index].position - position;
 		let distance_squared: f32 = dot(to_light, to_light);
 		let reach: f32 = lights.lighting_data.lights[index].reach;
-		if (distance_squared <= 0.0 || distance_squared >= reach * reach) {
-			continue;
+		when distance_squared <= 0.0 || distance_squared >= reach * reach {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let distance: f32 = sqrt(distance_squared);
 		let toward_light: vec3f = to_light * (1.0 / distance);
 		let cosine: f32 = dot(normal, toward_light);
 		let falloff: f32 = 1.0 / distance_squared;
-		if (lights.lighting_data.lights[index].type == CONE_LIGHT) {
-			let cone: vec2f = lights.lighting_data.lights[index].cone_cosines;
-			let along: f32 = 0.0 - dot(lights.lighting_data.lights[index].direction, toward_light);
-			falloff = falloff * clamp((along - cone.y) / (cone.x - cone.y), 0.0, 1.0);
-		}
-		if (cosine > 0.0 && falloff > 0.0) {
-			if (!trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_light, 0.0, distance - offset)) {
-				light = light + lights.lighting_data.lights[index].color * (falloff * cosine / 3.14159265359);
+		when lights.lighting_data.lights[index].type == CONE_LIGHT {
+			true => {
+				let cone: vec2f = lights.lighting_data.lights[index].cone_cosines;
+				let along: f32 = 0.0 - dot(lights.lighting_data.lights[index].direction, toward_light);
+				falloff = falloff * clamp((along - cone.y) / (cone.x - cone.y), 0.0, 1.0);
 			}
+			false => {}
+		}
+		when cosine > 0.0 && falloff > 0.0 {
+			true => {
+				when !trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_light, 0.0, distance - offset) {
+					true => {
+						light = light + lights.lighting_data.lights[index].color * (falloff * cosine / 3.14159265359);
+					}
+					false => {}
+				}
+			}
+			false => {}
 		}
 	}
 	return light;

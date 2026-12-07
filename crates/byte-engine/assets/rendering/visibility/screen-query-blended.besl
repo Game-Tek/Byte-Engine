@@ -6,11 +6,17 @@ use ::byte_engine::rendering::visibility::layouts::screen_query::*;
 
 main: fn (input: StageInput, scene: Scene, screen_query: ScreenQuery) -> void {
 	let query: u32 = input.thread_idx;
-	if (query >= SCREEN_QUERY_CAPACITY) {
-		return;
+	when query >= SCREEN_QUERY_CAPACITY {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let instance: u32 = instance_at_query(scene, screen_query, query);
-	if (instance != NO_INSTANCE) {
-		screen_query.instances.instances[query] = instance;
+	when instance != NO_INSTANCE {
+		true => {
+			screen_query.instances.instances[query] = instance;
+		}
+		false => {}
 	}
 }

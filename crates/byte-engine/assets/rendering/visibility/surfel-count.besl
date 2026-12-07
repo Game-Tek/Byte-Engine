@@ -19,13 +19,19 @@ use ::byte_engine::rendering::visibility::layouts::surfel_gi::*;
 // Adds rent for a cell that lists `count` surfels: one frame per 10 surfels past SURFEL_CROWDED_CELL, and the square
 // of that excess over 32 once the cell holds twice as many.
 surfel_rent: fn (count: u32) -> u32 {
-	if (count <= SURFEL_CROWDED_CELL) {
-		return 0;
+	when count <= SURFEL_CROWDED_CELL {
+		true => {
+			return 0;
+		}
+		false => {}
 	}
 	let excess: u32 = count - SURFEL_CROWDED_CELL;
 	let rent: u32 = excess / 10;
-	if (count > SURFEL_CROWDED_CELL * 2) {
-		rent = rent + excess * excess / 32;
+	when count > SURFEL_CROWDED_CELL * 2 {
+		true => {
+			rent = rent + excess * excess / 32;
+		}
+		false => {}
 	}
 	return rent;
 }
@@ -38,33 +44,48 @@ surfel_economy: fn (surfel_gi_set: SurfelGi, slot: u32) -> bool {
 	surfel_gi_set.surfel_ray_wants[slot] = 0;
 	surfel_gi_set.surfel_ray_wants[capacity + slot] = 0;
 	let life: u32 = surfel_gi_set.surfel_states[slot].life;
-	if (life == 0) {
-		return false;
+	when life == 0 {
+		true => {
+			return false;
+		}
+		false => {}
 	}
 
 	// The strongest vote since the last frame, which also resets it for the next one.
 	let income: u32 = atomic_exchange(surfel_gi_set.surfel_states[slot].touched, 0);
 	let cell: u32 = surfel_gi_set.surfel_states[slot].cell;
 	let age_step: u32 = 1;
-	if (cell != NO_SURFEL) {
-		age_step = age_step + surfel_rent(surfel_gi_set.surfel_scan[cell + 1] - surfel_gi_set.surfel_scan[cell]);
+	when cell != NO_SURFEL {
+		true => {
+			age_step = age_step + surfel_rent(surfel_gi_set.surfel_scan[cell + 1] - surfel_gi_set.surfel_scan[cell]);
+		}
+		false => {}
 	}
 	// A vote stops a surfel from aging, but never makes it younger.
 	let age: u32 = life - 1;
-	if (age_step > income) {
-		age = age + (age_step - income);
+	when age_step > income {
+		true => {
+			age = age + (age_step - income);
+		}
+		false => {}
 	}
-	if (income == SURFEL_KILL || age >= SURFEL_TTL) {
-		surfel_gi_set.surfel_states[slot].life = 0;
-		let top: u32 = atomic_add(surfel_gi_set.surfel_pool.free_count, 1);
-		surfel_gi_set.surfel_free[top] = slot;
-		atomic_add(surfel_gi_set.surfel_pool.recycled, 1);
-		return false;
+	when income == SURFEL_KILL || age >= SURFEL_TTL {
+		true => {
+			surfel_gi_set.surfel_states[slot].life = 0;
+			let top: u32 = atomic_add(surfel_gi_set.surfel_pool.free_count, 1);
+			surfel_gi_set.surfel_free[top] = slot;
+			atomic_add(surfel_gi_set.surfel_pool.recycled, 1);
+			return false;
+		}
+		false => {}
 	}
 	surfel_gi_set.surfel_states[slot].life = age + 1;
 	atomic_add(surfel_gi_set.surfel_pool.alive, 1);
-	if (surfel_gi_set.surfel_states[slot].bounce != 0) {
-		atomic_add(surfel_gi_set.surfel_pool.bounced, 1);
+	when surfel_gi_set.surfel_states[slot].bounce != 0 {
+		true => {
+			atomic_add(surfel_gi_set.surfel_pool.bounced, 1);
+		}
+		false => {}
 	}
 
 	// A young surfel traces many rays until it received SURFEL_WARM_UP_RAYS, well past the SURFEL_MATURE_RAYS at which
@@ -73,14 +94,23 @@ surfel_economy: fn (surfel_gi_set: SurfelGi, slot: u32) -> bool {
 	// light changes faster than its estimate follows traces more than a settled one. Both ask in the priority class,
 	// whose rays come first, when the camera saw their surface. A surfel a ray's hit spawned lights only what other rays hit, so its rays take
 	// their turns in the regular class, young or not, and never take rays from the surfaces the camera sees.
-	if (surfel_gi_set.surfel_states[slot].bounce != 0) {
-		surfel_gi_set.surfel_ray_wants[capacity + slot] = SURFEL_RAYS;
-	} else if (surfel_gi_set.surfel_irradiance[slot].rays < SURFEL_WARM_UP_RAYS) {
-		surfel_gi_set.surfel_ray_wants[slot] = SURFEL_YOUNG_RAYS;
-	} else if (surfel_gi_set.surfel_irradiance[slot].inconsistency > SURFEL_UNSETTLED_INCONSISTENCY) {
-		surfel_gi_set.surfel_ray_wants[slot] = SURFEL_UNSETTLED_RAYS;
-	} else {
-		surfel_gi_set.surfel_ray_wants[capacity + slot] = SURFEL_RAYS;
+	when surfel_gi_set.surfel_states[slot].bounce != 0 {
+		true => {
+			surfel_gi_set.surfel_ray_wants[capacity + slot] = SURFEL_RAYS;
+		}
+		false => when surfel_gi_set.surfel_irradiance[slot].rays < SURFEL_WARM_UP_RAYS {
+			true => {
+				surfel_gi_set.surfel_ray_wants[slot] = SURFEL_YOUNG_RAYS;
+			}
+			false => when surfel_gi_set.surfel_irradiance[slot].inconsistency > SURFEL_UNSETTLED_INCONSISTENCY {
+				true => {
+					surfel_gi_set.surfel_ray_wants[slot] = SURFEL_UNSETTLED_RAYS;
+				}
+				false => {
+					surfel_gi_set.surfel_ray_wants[capacity + slot] = SURFEL_RAYS;
+				}
+			}
+		}
 	}
 	surfel_gi_set.surfel_records[slot].radius = surfel_radius(surfel_gi_set, surfel_gi_set.surfel_records[slot].position);
 	return true;
@@ -94,11 +124,17 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	// changed. The others hold zero, so the slot's sum over two shuffles is the first thread's verdict. Every thread of
 	// the subgroup takes part in the shuffles, so none returns before the last one.
 	let lives: f32 = 0.0;
-	if (lane == 0 && in_pool) {
-		// Nested, so no shading language with eager `&&` runs the economy on every thread.
-		if (surfel_economy(surfel_gi_set, slot)) {
-			lives = 1.0;
+	when lane == 0 && in_pool {
+		true => {
+			// Nested, so no shading language with eager `&&` runs the economy on every thread.
+			when surfel_economy(surfel_gi_set, slot) {
+				true => {
+					lives = 1.0;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	let pair: f32 = lives + subgroup_shuffle_xor_f32(lives, 1);
 	let alive: bool = pair + subgroup_shuffle_xor_f32(pair, 2) != 0.0;
@@ -108,12 +144,15 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let lookup_radius: f32 = 0.0;
 	let cascades: vec2u = vec2u(0, 0);
 	let cascade_count: u32 = 0;
-	if (alive) {
-		position = surfel_gi_set.surfel_records[slot].position;
-		normal = decode_surfel_normal(surfel_gi_set.surfel_records[slot].normal);
-		lookup_radius = surfel_radius(surfel_gi_set, position) * SURFEL_LOOKUP_SCALE;
-		cascades = surfel_cascades(surfel_gi_set, position);
-		cascade_count = if (cascades.x == cascades.y) { 1 } else { 2 };
+	when alive {
+		true => {
+			position = surfel_gi_set.surfel_records[slot].position;
+			normal = decode_surfel_normal(surfel_gi_set.surfel_records[slot].normal);
+			lookup_radius = surfel_radius(surfel_gi_set, position) * SURFEL_LOOKUP_SCALE;
+			cascades = surfel_cascades(surfel_gi_set, position);
+			cascade_count = when cascades.x == cascades.y { true => { 1 } false => { 2 } };
+		}
+		false => {}
 	}
 
 	// First count the cells the surfel reaches in each listing bucket, then list the nearest buckets that fit the limit.
@@ -121,7 +160,7 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	// exactly the cells counted here.
 	let buckets: u32[8] = u32[8](0, 0, 0, 0, 0, 0, 0, 0);
 	for (let pass: u32 = 0; pass < cascade_count; pass = pass + 1) {
-		let cascade: u32 = if (pass == 0) { cascades.x } else { cascades.y };
+		let cascade: u32 = when pass == 0 { true => { cascades.x } false => { cascades.y } };
 		let range: SurfelCellRange = surfel_cell_range(surfel_gi_set, position, lookup_radius, cascade);
 		let height: u32 = u32(range.last.y) - u32(range.first.y) + 1;
 		let rows: u32 = height * (u32(range.last.z) - u32(range.first.z) + 1);
@@ -131,8 +170,11 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 			for (let x: u32 = u32(range.first.x); x <= u32(range.last.x); x = x + 1) {
 				let reach: f32 = surfel_cell_reach(surfel_gi_set, position, normal, vec3f(f32(x), f32(y), f32(z)), cascade);
 				let bucket: u32 = surfel_listing_bucket(reach, lookup_radius);
-				if (bucket < SURFEL_LISTING_BUCKETS) {
-					buckets[bucket] = buckets[bucket] + 1;
+				when bucket < SURFEL_LISTING_BUCKETS {
+					true => {
+						buckets[bucket] = buckets[bucket] + 1;
+					}
+					false => {}
 				}
 			}
 		}
@@ -147,17 +189,23 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 		let own: f32 = f32(buckets[bucket]);
 		let two: f32 = own + subgroup_shuffle_xor_f32(own, 1);
 		let cells: u32 = u32(two + subgroup_shuffle_xor_f32(two, 2));
-		if (listing == bucket && listed + cells <= SURFEL_LISTING_LIMIT) {
-			listed = listed + cells;
-			listing = bucket + 1;
+		when listing == bucket && listed + cells <= SURFEL_LISTING_LIMIT {
+			true => {
+				listed = listed + cells;
+				listing = bucket + 1;
+			}
+			false => {}
 		}
 	}
-	if (alive && lane == 0) {
-		surfel_gi_set.surfel_states[slot].listing = listing;
+	when alive && lane == 0 {
+		true => {
+			surfel_gi_set.surfel_states[slot].listing = listing;
+		}
+		false => {}
 	}
 
 	for (let pass: u32 = 0; pass < cascade_count; pass = pass + 1) {
-		let cascade: u32 = if (pass == 0) { cascades.x } else { cascades.y };
+		let cascade: u32 = when pass == 0 { true => { cascades.x } false => { cascades.y } };
 		let range: SurfelCellRange = surfel_cell_range(surfel_gi_set, position, lookup_radius, cascade);
 		let height: u32 = u32(range.last.y) - u32(range.first.y) + 1;
 		let rows: u32 = height * (u32(range.last.z) - u32(range.first.z) + 1);
@@ -167,8 +215,11 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 			for (let x: u32 = u32(range.first.x); x <= u32(range.last.x); x = x + 1) {
 				let cell_coordinates: vec3f = vec3f(f32(x), f32(y), f32(z));
 				let reach: f32 = surfel_cell_reach(surfel_gi_set, position, normal, cell_coordinates, cascade);
-				if (surfel_listing_bucket(reach, lookup_radius) < listing) {
-					atomic_add(surfel_gi_set.surfel_cells.counts[surfel_cell_index(cell_coordinates, cascade)], 1);
+				when surfel_listing_bucket(reach, lookup_radius) < listing {
+					true => {
+						atomic_add(surfel_gi_set.surfel_cells.counts[surfel_cell_index(cell_coordinates, cascade)], 1);
+					}
+					false => {}
 				}
 			}
 		}

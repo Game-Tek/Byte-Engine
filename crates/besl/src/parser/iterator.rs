@@ -42,7 +42,7 @@ pub(super) trait ParserIterator<'a> {
 }
 
 /// The deepest chain of nested parses the parser accepts. Each dispatch to alternative parsers, statement, block,
-/// `match`, match arm, and module goes one level deeper, so a nested `if` takes two levels and a binary operator three.
+/// `when`, `when` arm, and module goes one level deeper, so a nested `when` takes two levels and a binary operator three.
 /// Parsing recurses once per level, and in an unoptimized build a 2 MiB thread stack overflows past about 400 levels
 /// of nested statements. The deepest program the linker's nesting limit accepts takes about 190 levels.
 const MAX_NESTING_DEPTH: u32 = 256;
@@ -150,10 +150,10 @@ fn is_identifier_char(character: char) -> bool {
 }
 
 fn is_identifier(value: &str) -> bool {
-	// `if`, `match`, and `for` start statements or values, so a name like `if` would read `if (c)` as a call.
+	// `when` and `for` start statements or values, so a name like `when` would make `when c { ... }` ambiguous.
 	if matches!(
 		value,
-		"struct" | "fn" | "let" | "return" | "const" | "match" | "if" | "for" | "else" | "mod" | "use"
+		"struct" | "fn" | "let" | "return" | "const" | "when" | "for" | "mod" | "use"
 	) {
 		return false;
 	}

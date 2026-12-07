@@ -418,23 +418,7 @@ fn rewrite_node<'a>(node: &mut parser::Node<'a>, context: &EntryContext<'_, 'a>)
 	}
 
 	match node.node_mut() {
-		parser::Nodes::Conditional {
-			condition,
-			statements,
-			else_branch,
-		} => {
-			rewrite_node(condition, context)?;
-			*statements = rewrite_statements(std::mem::take(statements), context, false)?;
-			match else_branch {
-				Some(parser::ElseBranch::Block(statements)) => {
-					*statements = rewrite_statements(std::mem::take(statements), context, false)?;
-				}
-				Some(parser::ElseBranch::If(conditional)) => rewrite_node(conditional, context)?,
-				None => {}
-			}
-			Ok(())
-		}
-		parser::Nodes::Match { scrutinee, arms } => {
+		parser::Nodes::When { scrutinee, arms } => {
 			rewrite_node(scrutinee, context)?;
 			for arm in arms {
 				arm.statements = rewrite_statements(std::mem::take(&mut arm.statements), context, false)?;
@@ -481,7 +465,7 @@ fn rewrite_expression<'a>(expression: &mut parser::Expressions<'a>, context: &En
 		parser::Expressions::RecordLiteral { .. } => Err(entry_error(
 			"Record literals are contextual values and can appear only directly after return",
 		)),
-		// A block's final value can read contextual parameters too, such as `if (c) { input.uv } else { … }`.
+		// A block's final value can read contextual parameters too, such as `when c { true => input.uv, false => … }`.
 		parser::Expressions::Macro { body, .. }
 		| parser::Expressions::Return { value: Some(body) }
 		| parser::Expressions::Yield { value: body } => rewrite_node(body, context),

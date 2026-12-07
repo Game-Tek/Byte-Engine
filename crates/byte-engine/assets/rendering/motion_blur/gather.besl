@@ -67,8 +67,11 @@ write_blur_view: fn (slot: u32, pixel: vec2u, blur: vec2f, max_radius: f32) -> v
 main: fn (input: StageInput) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = input.extent;
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let tile: vec2u = pixel / vec2u(MOTION_BLUR_TILE_WIDTH, MOTION_BLUR_TILE_WIDTH);
 	let neighborhood: vec2f = neighbor_max.values[tile.y * parameters.tiles.x + tile.x];
@@ -79,29 +82,41 @@ main: fn (input: StageInput) -> void {
 	let render: vec2u = render_pixel(pixel, render_scale);
 
 	// Shown views write consecutive slots in the order the pass declares them. Keeping each debug fetch inside its
-	// own `if (parameters.debug_view_*)` lets the bake strip all of them when debug views are disabled, so still tiles
+	// own `when parameters.debug_view_*` lets the bake strip all of them when debug views are disabled, so still tiles
 	// never touch `velocity_texture`.
 	let slot: u32 = parameters.debug_view_first_slot;
-	if (parameters.debug_view_velocity) {
-		let debug_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
-		let debug_blur: vec2f = blur_vector(debug_motion, parameters.shutter_fraction, max_radius);
-		write_blur_view(slot, pixel, debug_blur, max_radius);
-		slot = slot + 1;
+	when parameters.debug_view_velocity {
+		true => {
+			let debug_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
+			let debug_blur: vec2f = blur_vector(debug_motion, parameters.shutter_fraction, max_radius);
+			write_blur_view(slot, pixel, debug_blur, max_radius);
+			slot = slot + 1;
+		}
+		false => {}
 	}
-	if (parameters.debug_view_blur_length) {
-		let debug_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
-		let debug_blur: vec2f = blur_vector(debug_motion, parameters.shutter_fraction, max_radius);
-		let fraction: f32 = length(debug_blur) / max(max_radius, 1.0);
-		write(debug_view_targets[slot], pixel, vec4f(fraction, fraction, fraction, 1.0));
-		slot = slot + 1;
+	when parameters.debug_view_blur_length {
+		true => {
+			let debug_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);
+			let debug_blur: vec2f = blur_vector(debug_motion, parameters.shutter_fraction, max_radius);
+			let fraction: f32 = length(debug_blur) / max(max_radius, 1.0);
+			write(debug_view_targets[slot], pixel, vec4f(fraction, fraction, fraction, 1.0));
+			slot = slot + 1;
+		}
+		false => {}
 	}
-	if (parameters.debug_view_neighbor_max) {
-		write_blur_view(slot, pixel, neighborhood, max_radius);
+	when parameters.debug_view_neighbor_max {
+		true => {
+			write_blur_view(slot, pixel, neighborhood, max_radius);
+		}
+		false => {}
 	}
 
-	if (neighborhood_length < MIN_BLUR_LENGTH) {
-		write(result, pixel, scene);
-		return;
+	when neighborhood_length < MIN_BLUR_LENGTH {
+		true => {
+			write(result, pixel, scene);
+			return;
+		}
+		false => {}
 	}
 
 	let center_motion: vec2f = output_motion(fetch(velocity_texture, render), render_scale);

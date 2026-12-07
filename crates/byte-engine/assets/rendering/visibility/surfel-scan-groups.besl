@@ -14,16 +14,22 @@ thread_totals: workgroup<u32, 256>;
 
 // Returns scan element `index`, resetting a cell's count as it reads it.
 scan_element: fn (surfel_gi_set: SurfelGi, index: u32) -> u32 {
-	if (index < SURFEL_CELL_COUNT) {
-		let count: u32 = atomic_exchange(surfel_gi_set.surfel_cells.counts[index], 0);
-		atomic_store(surfel_gi_set.surfel_cells.fill[index], count);
-		atomic_store(surfel_gi_set.surfel_cells.front[index], 0);
-		return count;
+	when index < SURFEL_CELL_COUNT {
+		true => {
+			let count: u32 = atomic_exchange(surfel_gi_set.surfel_cells.counts[index], 0);
+			atomic_store(surfel_gi_set.surfel_cells.fill[index], count);
+			atomic_store(surfel_gi_set.surfel_cells.front[index], 0);
+			return count;
+		}
+		false => {}
 	}
 	// The wanted rays list the priority class's for every slot, then the regular class's, in scan order.
 	let want: u32 = index - SURFEL_CELL_COUNT;
-	if (want < surfel_gi_set.surfel_parameters.surfel_capacity * 2) {
-		return surfel_gi_set.surfel_ray_wants[want];
+	when want < surfel_gi_set.surfel_parameters.surfel_capacity * 2 {
+		true => {
+			return surfel_gi_set.surfel_ray_wants[want];
+		}
+		false => {}
 	}
 	return 0;
 }
@@ -40,8 +46,11 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	// it. Every thread reads before any thread writes, so each step needs two barriers.
 	for (let distance: u32 = 1; distance < SURFEL_SCAN_WORKGROUP_SIZE; distance = distance * 2) {
 		let earlier: u32 = 0;
-		if (thread >= distance) {
-			earlier = thread_totals[thread - distance];
+		when thread >= distance {
+			true => {
+				earlier = thread_totals[thread - distance];
+			}
+			false => {}
 		}
 		workgroup_barrier();
 		thread_totals[thread] = thread_totals[thread] + earlier;
@@ -53,7 +62,10 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	surfel_gi_set.surfel_scan[first + 1] = offset + values.x;
 	surfel_gi_set.surfel_scan[first + 2] = offset + values.x + values.y;
 	surfel_gi_set.surfel_scan[first + 3] = offset + values.x + values.y + values.z;
-	if (thread == SURFEL_SCAN_WORKGROUP_SIZE - 1) {
-		surfel_gi_set.surfel_scan_partials[input.threadgroup_position] = thread_totals[thread];
+	when thread == SURFEL_SCAN_WORKGROUP_SIZE - 1 {
+		true => {
+			surfel_gi_set.surfel_scan_partials[input.threadgroup_position] = thread_totals[thread];
+		}
+		false => {}
 	}
 }

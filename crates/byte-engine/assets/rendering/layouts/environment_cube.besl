@@ -12,16 +12,31 @@ environment_cube_direction: fn (face: u32, texel: vec2u, size: vec2u) -> vec3f {
 	let u: f32 = 2.0 * (f32(texel.x) + 0.5) / f32(size.x) - 1.0;
 	let v: f32 = 2.0 * (f32(texel.y) + 0.5) / f32(size.y) - 1.0;
 	let direction: vec3f = vec3f(0.0 - u, 0.0 - v, 0.0 - 1.0);
-	if (face == 0) {
-		direction = vec3f(1.0, 0.0 - v, 0.0 - u);
-	} else if (face == 1) {
-		direction = vec3f(0.0 - 1.0, 0.0 - v, u);
-	} else if (face == 2) {
-		direction = vec3f(u, 1.0, v);
-	} else if (face == 3) {
-		direction = vec3f(u, 0.0 - 1.0, 0.0 - v);
-	} else if (face == 4) {
-		direction = vec3f(u, 0.0 - v, 1.0);
+	when face == 0 {
+		true => {
+			direction = vec3f(1.0, 0.0 - v, 0.0 - u);
+		}
+		false => when face == 1 {
+			true => {
+				direction = vec3f(0.0 - 1.0, 0.0 - v, u);
+			}
+			false => when face == 2 {
+				true => {
+					direction = vec3f(u, 1.0, v);
+				}
+				false => when face == 3 {
+					true => {
+						direction = vec3f(u, 0.0 - 1.0, 0.0 - v);
+					}
+					false => when face == 4 {
+						true => {
+							direction = vec3f(u, 0.0 - v, 1.0);
+						}
+						false => {}
+					}
+				}
+			}
+		}
 	}
 	return normalize(direction);
 }

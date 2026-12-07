@@ -68,14 +68,23 @@ collision_edge: fn (surface: vec3f, before: vec2u, after: vec2u) -> vec3f {
 	let toward_after: vec3f = collision_point(after, max(after_depth, 0.000001)) - surface;
 	let before_length: f32 = dot(from_before, from_before);
 	let after_length: f32 = dot(toward_after, toward_after);
-	if (before_depth <= 0.0 || before_length < 0.0000000001) {
-		before_length = 1000000000000000000000000.0;
+	when before_depth <= 0.0 || before_length < 0.0000000001 {
+		true => {
+			before_length = 1000000000000000000000000.0;
+		}
+		false => {}
 	}
-	if (after_depth <= 0.0 || after_length < 0.0000000001) {
-		after_length = 1000000000000000000000000.0;
+	when after_depth <= 0.0 || after_length < 0.0000000001 {
+		true => {
+			after_length = 1000000000000000000000000.0;
+		}
+		false => {}
 	}
-	if (after_length < before_length) {
-		return toward_after;
+	when after_length < before_length {
+		true => {
+			return toward_after;
+		}
+		false => {}
 	}
 	return from_before;
 }
@@ -89,12 +98,18 @@ collision_normal: fn (texel: vec2u, extent: vec2u, surface: vec3f, camera: vec3f
 	let up: vec2u = vec2u(texel.x, max(texel.y, 1) - 1);
 	let down: vec2u = vec2u(texel.x, min(texel.y + 1, last.y));
 	let normal: vec3f = cross(collision_edge(surface, left, right), collision_edge(surface, up, down));
-	if (dot(normal, normal) < 0.000000000001) {
-		normal = camera - surface;
+	when dot(normal, normal) < 0.000000000001 {
+		true => {
+			normal = camera - surface;
+		}
+		false => {}
 	}
 	normal = normalize(normal);
-	if (dot(normal, camera - surface) < 0.0) {
-		normal = vec3f(0.0, 0.0, 0.0) - normal;
+	when dot(normal, camera - surface) < 0.0 {
+		true => {
+			normal = vec3f(0.0, 0.0, 0.0) - normal;
+		}
+		false => {}
 	}
 	return normal;
 }
@@ -215,32 +230,47 @@ pub(crate) fn simulate_program(system: &ParticleSystemSource) -> String {
 		let c{index}_pixel: vec4f = frame.world_to_pixel * vec4f(position.x, position.y, position.z, 1.0);
 		let c{index}_extent: vec2u = texture_size(depth);
 		// The renderer clears the camera's w on frames whose depth belongs to another view.
-		if (c{index}_pixel.w > 0.0 && frame.camera_position.w > 0.0) {{
-			// Pixel centers sit on whole coordinates, so rounding picks the texel the particle covers.
-			let c{index}_x: f32 = c{index}_pixel.x / c{index}_pixel.w + 0.5;
-			let c{index}_y: f32 = c{index}_pixel.y / c{index}_pixel.w + 0.5;
-			if (c{index}_x >= 0.0 && c{index}_y >= 0.0 && c{index}_x < f32(c{index}_extent.x) && c{index}_y < f32(c{index}_extent.y)) {{
-				let c{index}_texel: vec2u = vec2u(u32(c{index}_x), u32(c{index}_y));
-				let c{index}_depth: f32 = fetch(depth, c{index}_texel).x;
-				// Reverse Z leaves the sky at depth 0: there is nothing to hit.
-				if (c{index}_depth > 0.0) {{
-					let c{index}_surface: vec3f = collision_point(c{index}_texel, c{index}_depth);
-					let c{index}_camera: vec3f = vec3f(frame.camera_position.x, frame.camera_position.y, frame.camera_position.z);
-					let c{index}_distance: f32 = length(position - c{index}_camera);
-					let c{index}_surface_distance: f32 = length(c{index}_surface - c{index}_camera);
-					let c{index}_behind: f32 = c{index}_distance - c{index}_surface_distance;
-					if (c{index}_behind > 0.0 && c{index}_behind < {thickness}) {{
-						let c{index}_normal: vec3f = collision_normal(c{index}_texel, c{index}_extent, c{index}_surface, c{index}_camera);
-						// Back onto the surface along the view ray, then out of it.
-						position = c{index}_camera + (position - c{index}_camera) * (c{index}_surface_distance / c{index}_distance);
-						let c{index}_into: f32 = dot(velocity, c{index}_normal);
-						if (c{index}_into < 0.0) {{
-							let c{index}_normal_velocity: vec3f = c{index}_normal * c{index}_into;
-							velocity = (velocity - c{index}_normal_velocity) * {keep_along} - c{index}_normal_velocity * {restitution};
+		when c{index}_pixel.w > 0.0 && frame.camera_position.w > 0.0 {{
+			true => {{
+				// Pixel centers sit on whole coordinates, so rounding picks the texel the particle covers.
+				let c{index}_x: f32 = c{index}_pixel.x / c{index}_pixel.w + 0.5;
+				let c{index}_y: f32 = c{index}_pixel.y / c{index}_pixel.w + 0.5;
+				when c{index}_x >= 0.0 && c{index}_y >= 0.0 && c{index}_x < f32(c{index}_extent.x) && c{index}_y < f32(c{index}_extent.y) {{
+					true => {{
+						let c{index}_texel: vec2u = vec2u(u32(c{index}_x), u32(c{index}_y));
+						let c{index}_depth: f32 = fetch(depth, c{index}_texel).x;
+						// Reverse Z leaves the sky at depth 0: there is nothing to hit.
+						when c{index}_depth > 0.0 {{
+							true => {{
+								let c{index}_surface: vec3f = collision_point(c{index}_texel, c{index}_depth);
+								let c{index}_camera: vec3f = vec3f(frame.camera_position.x, frame.camera_position.y, frame.camera_position.z);
+								let c{index}_distance: f32 = length(position - c{index}_camera);
+								let c{index}_surface_distance: f32 = length(c{index}_surface - c{index}_camera);
+								let c{index}_behind: f32 = c{index}_distance - c{index}_surface_distance;
+								when c{index}_behind > 0.0 && c{index}_behind < {thickness} {{
+									true => {{
+										let c{index}_normal: vec3f = collision_normal(c{index}_texel, c{index}_extent, c{index}_surface, c{index}_camera);
+										// Back onto the surface along the view ray, then out of it.
+										position = c{index}_camera + (position - c{index}_camera) * (c{index}_surface_distance / c{index}_distance);
+										let c{index}_into: f32 = dot(velocity, c{index}_normal);
+										when c{index}_into < 0.0 {{
+											true => {{
+												let c{index}_normal_velocity: vec3f = c{index}_normal * c{index}_into;
+												velocity = (velocity - c{index}_normal_velocity) * {keep_along} - c{index}_normal_velocity * {restitution};
+											}}
+											false => {{}}
+										}}
+									}}
+									false => {{}}
+								}}
+							}}
+							false => {{}}
 						}}
 					}}
+					false => {{}}
 				}}
 			}}
+			false => {{}}
 		}}
 ",
 				thickness = literal(*thickness),
@@ -275,14 +305,20 @@ main: fn (input: StageInput) -> void {{
 	let index: u32 = input.thread_id.x;
 	let previous: u32 = (frame.side + 1) % 2;
 	let alive: u32 = 0;
-	if (frame.reset == 0) {{
-		alive = atomic_load(draws.values[previous * 4]) / 6;
+	when frame.reset == 0 {{
+		true => {{
+			alive = atomic_load(draws.values[previous * 4]) / 6;
+		}}
+		false => {{}}
 	}}
 	// The same clamp as the prepare pass, so both agree on how many particles this dispatch covers.
 	let emitted: u32 = min(frame.spawn_total, frame.capacity - alive);
 
-	if (input.thread_idx == 0) {{
-		atomic_store(group_count, 0);
+	when input.thread_idx == 0 {{
+		true => {{
+			atomic_store(group_count, 0);
+		}}
+		false => {{}}
 	}}
 	workgroup_barrier();
 
@@ -292,72 +328,99 @@ main: fn (input: StageInput) -> void {{
 	let packed: u32 = 0;
 	let step: f32 = frame.delta_time;
 
-	if (index < alive) {{
-		let particle: Particle = particles[previous * frame.capacity + index];
-		position = particle.position;
-		velocity = particle.velocity;
-		life = particle.life;
-		packed = particle.packed;
-	}} else if (index < alive + emitted) {{
-		let spawn_index: u32 = index - alive;
-
-		// The last spawn run that starts at or before this particle owns it. 256 runs need at most 8 halvings.
-		let low: u32 = 0;
-		let high: u32 = frame.spawn_count;
-		for (let halving: u32 = 0; halving < 8; halving = halving + 1) {{
-			if (high - low > 1) {{
-				let middle: u32 = (low + high) / 2;
-				if (frame.spawns[middle].first <= spawn_index) {{
-					low = middle;
-				}} else {{
-					high = middle;
-				}}
-			}}
+	when index < alive {{
+		true => {{
+			let particle: Particle = particles[previous * frame.capacity + index];
+			position = particle.position;
+			velocity = particle.velocity;
+			life = particle.life;
+			packed = particle.packed;
 		}}
-		let slot: u32 = frame.spawns[low].emitter;
-		let seed: u32 = hash(spawn_index ^ hash(frame.seed));
+		false => when index < alive + emitted {{
+			true => {{
+				let spawn_index: u32 = index - alive;
 
-		// Modules work in the emitter's space; its transform moves, turns, and scales the result.
-		let offset: vec3f = vec3f(0.0, 0.0, 0.0);
-		let launch: vec3f = vec3f(0.0, 0.0, 0.0);
-{initialize}
-		let lifetime: f32 = mix({lifetime_min}, {lifetime_max}, unit(hash(seed)));
-		// Validated lifetimes keep this between 1 and what 16 bits hold, so no particle lives forever.
-		let decay_steps: u32 = u32(DECAY_STEPS / lifetime);
+				// The last spawn run that starts at or before this particle owns it. 256 runs need at most 8 halvings.
+				let low: u32 = 0;
+				let high: u32 = frame.spawn_count;
+				for (let halving: u32 = 0; halving < 8; halving = halving + 1) {{
+					when high - low > 1 {{
+						true => {{
+							let middle: u32 = (low + high) / 2;
+							when frame.spawns[middle].first <= spawn_index {{
+								true => {{
+									low = middle;
+								}}
+								false => {{
+									high = middle;
+								}}
+							}}
+						}}
+						false => {{}}
+					}}
+				}}
+				let slot: u32 = frame.spawns[low].emitter;
+				let seed: u32 = hash(spawn_index ^ hash(frame.seed));
 
-		position = frame.emitters[slot].model * vec4f(offset.x, offset.y, offset.z, 1.0);
-		velocity = frame.emitters[slot].model * vec4f(launch.x, launch.y, launch.z, 0.0);
-		life = 1.0;
-		packed = slot | ((hash(seed + {random_byte}) & 255) << 8) | (decay_steps << 16);
-		// Each particle was born at a random moment of the frame, so a steady stream does not leave in clumps.
-		step = frame.delta_time * unit(hash(seed + 1));
+				// Modules work in the emitter's space; its transform moves, turns, and scales the result.
+				let offset: vec3f = vec3f(0.0, 0.0, 0.0);
+				let launch: vec3f = vec3f(0.0, 0.0, 0.0);
+		{initialize}
+				let lifetime: f32 = mix({lifetime_min}, {lifetime_max}, unit(hash(seed)));
+				// Validated lifetimes keep this between 1 and what 16 bits hold, so no particle lives forever.
+				let decay_steps: u32 = u32(DECAY_STEPS / lifetime);
+
+				position = frame.emitters[slot].model * vec4f(offset.x, offset.y, offset.z, 1.0);
+				velocity = frame.emitters[slot].model * vec4f(launch.x, launch.y, launch.z, 0.0);
+				life = 1.0;
+				packed = slot | ((hash(seed + {random_byte}) & 255) << 8) | (decay_steps << 16);
+				// Each particle was born at a random moment of the frame, so a steady stream does not leave in clumps.
+				step = frame.delta_time * unit(hash(seed + 1));
+			}}
+			false => {{}}
+		}}
 	}}
 
 	let keep: bool = false;
-	if (life > 0.0) {{
-{update}		position = position + velocity * step;
-{collide}		life = life - f32(packed >> 16) / DECAY_STEPS * step;
-		keep = life > 0.0;
+	when life > 0.0 {{
+		true => {{
+	{update}		position = position + velocity * step;
+	{collide}		life = life - f32(packed >> 16) / DECAY_STEPS * step;
+			keep = life > 0.0;
+		}}
+		false => {{}}
 	}}
 
 	let local_index: u32 = 0;
-	if (keep) {{
-		local_index = atomic_add(group_count, 1);
+	when keep {{
+		true => {{
+			local_index = atomic_add(group_count, 1);
+		}}
+		false => {{}}
 	}}
 	workgroup_barrier();
 
 	// One global atomic per workgroup reserves the group's survivors and grows the draw at the same time.
-	if (input.thread_idx == 0) {{
-		let count: u32 = atomic_load(group_count);
-		if (count > 0) {{
-			atomic_store(group_base, atomic_add(draws.values[frame.side * 4], count * 6) / 6);
+	when input.thread_idx == 0 {{
+		true => {{
+			let count: u32 = atomic_load(group_count);
+			when count > 0 {{
+				true => {{
+					atomic_store(group_base, atomic_add(draws.values[frame.side * 4], count * 6) / 6);
+				}}
+				false => {{}}
+			}}
 		}}
+		false => {{}}
 	}}
 	workgroup_barrier();
 
-	if (keep) {{
-		let destination: u32 = frame.side * frame.capacity + atomic_load(group_base) + local_index;
-		particles[destination] = Particle(position, life, velocity, packed);
+	when keep {{
+		true => {{
+			let destination: u32 = frame.side * frame.capacity + atomic_load(group_base) + local_index;
+			particles[destination] = Particle(position, life, velocity, packed);
+		}}
+		false => {{}}
 	}}
 }}
 ",
@@ -423,13 +486,19 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource, motion: bool) -> Str
 	let trail: vec3f = velocity * {stretch};
 	let trail_length: f32 = length(trail);
 	let axis: vec3f = vec3f(0.0, 1.0, 0.0);
-	if (trail_length > 0.00001) {{
-		axis = trail / trail_length;
+	when trail_length > 0.00001 {{
+		true => {{
+			axis = trail / trail_length;
+		}}
+		false => {{}}
 	}}
 	// A particle moving straight at the camera has no screen-space direction, so any perpendicular will do.
 	let across: vec3f = cross(axis, to_camera);
-	if (dot(across, across) < 0.00000001) {{
-		across = cross(axis, vec3f(1.0, 0.0, 0.0));
+	when dot(across, across) < 0.00000001 {{
+		true => {{
+			across = cross(axis, vec3f(1.0, 0.0, 0.0));
+		}}
+		false => {{}}
 	}}
 	across = normalize(across);
 	// Half a width of cap on each end keeps slow particles round instead of collapsing to a line.
@@ -444,8 +513,11 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource, motion: bool) -> Str
 		Shape::Billboard { size } => format!(
 			"	// Any up direction works for a round sprite; fall back when looking straight along the first choice.
 	let right: vec3f = cross(to_camera, vec3f(0.0, 1.0, 0.0));
-	if (dot(right, right) < 0.00000001) {{
-		right = cross(to_camera, vec3f(1.0, 0.0, 0.0));
+	when dot(right, right) < 0.00000001 {{
+		true => {{
+			right = cross(to_camera, vec3f(1.0, 0.0, 0.0));
+		}}
+		false => {{}}
 	}}
 	right = normalize(right);
 	let up: vec3f = normalize(cross(right, to_camera));
@@ -510,8 +582,11 @@ rotate: fn (value: vec3f, axis: vec3f, turn: vec2f) -> vec3f {{
 			format!(
 				"	// A chip is flat, so one normal lights all of it. Both faces are lit as the face the camera sees.
 	let normal: vec3f = normalize(cross(right, up));
-	if (dot(normal, to_camera) < 0.0) {{
-		normal = vec3f(0.0, 0.0, 0.0) - normal;
+	when dot(normal, to_camera) < 0.0 {{
+		true => {{
+			normal = vec3f(0.0, 0.0, 0.0) - normal;
+		}}
+		false => {{}}
 	}}
 	// Lambertian reflection of the sun, unshadowed, and of the environment, whose cube holds irradiance over pi.
 	let sun_direction: vec3f = vec3f(view.sun_direction.x, view.sun_direction.y, view.sun_direction.z);
@@ -585,8 +660,11 @@ fn color_gradient(stops: &[ColorStop]) -> String {
 		let change = std::array::from_fn(|component| to.radiance[component] - from.radiance[component]);
 		let _ = write!(
 			code,
-			"	if (age > {start}) {{
-		color = {from} + {change} * clamp((age - {start}) * {inverse_span}, 0.0, 1.0);
+			"	when age > {start} {{
+		true => {{
+			color = {from} + {change} * clamp((age - {start}) * {inverse_span}, 0.0, 1.0);
+		}}
+		false => {{}}
 	}}
 ",
 			start = literal(from.age),

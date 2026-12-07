@@ -275,10 +275,10 @@ macro_rules! material_debug_views {
 		const MATERIAL_DEBUG_VIEW_SOURCE: &str = concat!(
 			"material_evaluation_debug_views: fn () -> void {\n\tlet debug_view_next_slot: u32 = push_constant.debug_view_first_slot;\n",
 			$(
-				"\t// ", $name, "\n\tif (push_constant.debug_view_", $name,
-				") {\n\t\twrite(material_evaluation.debug_view_targets[debug_view_next_slot], pixel_coordinates, ",
+				"\t// ", $name, "\n\twhen push_constant.debug_view_", $name,
+				" {\n\t\ttrue => {\n\t\t\twrite(material_evaluation.debug_view_targets[debug_view_next_slot], pixel_coordinates, ",
 				$color,
-				");\n\t\tdebug_view_next_slot = debug_view_next_slot + 1;\n\t}\n",
+				");\n\t\t\tdebug_view_next_slot = debug_view_next_slot + 1;\n\t\t}\n\t\tfalse => {}\n\t}\n",
 			)+
 			"}\n",
 		);

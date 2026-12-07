@@ -39,36 +39,57 @@ surfel_direct_light: fn (ray_traced_scene: RayTracedScene, surfel_gi_set: Surfel
 	let shadow_origin: vec3f = position + normal * SURFEL_HIT_OFFSET;
 	let light: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let index: u32 = 0; index < surfel_gi_set.surfel_lighting_data.light_count; index = index + 1) {
-		if (surfel_gi_set.surfel_lighting_data.lights[index].type == DIRECTIONAL_LIGHT) {
-			// A sun keeps the direction its light travels in `position`.
-			let toward_sun: vec3f = -surfel_gi_set.surfel_lighting_data.lights[index].position;
-			let sun_cosine: f32 = dot(normal, toward_sun);
-			if (sun_cosine > 0.0) {
-				if (!trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_sun, 0.0, SURFEL_RAY_LENGTH)) {
-					light = light + surfel_gi_set.surfel_lighting_data.lights[index].color * (sun_cosine / 3.14159265359);
+		when surfel_gi_set.surfel_lighting_data.lights[index].type == DIRECTIONAL_LIGHT {
+			true => {
+				// A sun keeps the direction its light travels in `position`.
+				let toward_sun: vec3f = -surfel_gi_set.surfel_lighting_data.lights[index].position;
+				let sun_cosine: f32 = dot(normal, toward_sun);
+				when sun_cosine > 0.0 {
+					true => {
+						when !trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_sun, 0.0, SURFEL_RAY_LENGTH) {
+							true => {
+								light = light + surfel_gi_set.surfel_lighting_data.lights[index].color * (sun_cosine / 3.14159265359);
+							}
+							false => {}
+						}
+					}
+					false => {}
 				}
+				continue;
 			}
-			continue;
+			false => {}
 		}
 		let to_light: vec3f = surfel_gi_set.surfel_lighting_data.lights[index].position - position;
 		let distance_squared: f32 = dot(to_light, to_light);
 		let reach: f32 = surfel_gi_set.surfel_lighting_data.lights[index].reach;
-		if (distance_squared <= 0.0 || distance_squared >= reach * reach) {
-			continue;
+		when distance_squared <= 0.0 || distance_squared >= reach * reach {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let distance: f32 = sqrt(distance_squared);
 		let toward_light: vec3f = to_light * (1.0 / distance);
 		let cosine: f32 = dot(normal, toward_light);
 		let falloff: f32 = 1.0 / distance_squared;
-		if (surfel_gi_set.surfel_lighting_data.lights[index].type == CONE_LIGHT) {
-			let cone: vec2f = surfel_gi_set.surfel_lighting_data.lights[index].cone_cosines;
-			let along: f32 = 0.0 - dot(surfel_gi_set.surfel_lighting_data.lights[index].direction, toward_light);
-			falloff = falloff * clamp((along - cone.y) / (cone.x - cone.y), 0.0, 1.0);
-		}
-		if (cosine > 0.0 && falloff > 0.0) {
-			if (!trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_light, 0.0, distance - SURFEL_HIT_OFFSET)) {
-				light = light + surfel_gi_set.surfel_lighting_data.lights[index].color * (falloff * cosine / 3.14159265359);
+		when surfel_gi_set.surfel_lighting_data.lights[index].type == CONE_LIGHT {
+			true => {
+				let cone: vec2f = surfel_gi_set.surfel_lighting_data.lights[index].cone_cosines;
+				let along: f32 = 0.0 - dot(surfel_gi_set.surfel_lighting_data.lights[index].direction, toward_light);
+				falloff = falloff * clamp((along - cone.y) / (cone.x - cone.y), 0.0, 1.0);
 			}
+			false => {}
+		}
+		when cosine > 0.0 && falloff > 0.0 {
+			true => {
+				when !trace_occlusion(ray_traced_scene.scene_structure, 255, shadow_origin, toward_light, 0.0, distance - SURFEL_HIT_OFFSET) {
+					true => {
+						light = light + surfel_gi_set.surfel_lighting_data.lights[index].color * (falloff * cosine / 3.14159265359);
+					}
+					false => {}
+				}
+			}
+			false => {}
 		}
 	}
 	return light;
@@ -76,8 +97,11 @@ surfel_direct_light: fn (ray_traced_scene: RayTracedScene, surfel_gi_set: Surfel
 
 main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, surfel_gi_set: SurfelGi, ray_hits: RayHits) -> void {
 	let index: u32 = input.launch_index.x;
-	if (index >= ray_hits.ray_hit_sort.hit_count) {
-		return;
+	when index >= ray_hits.ray_hit_sort.hit_count {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let ray: u32 = ray_hits.ray_sorted_hits[index];
 	let hit: Hit = kept_ray_hit(ray_hits, ray);
@@ -87,80 +111,105 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, sur
 	);
 	let radiance: vec3f = surface.emission;
 	let albedo: vec3f = vec3f(surface.albedo);
-	if (surface.front_face == 0) {
-		// The ray saw into a surface from behind, which the integrate pass counts toward its surfel lying inside
-		// geometry.
-		surfel_gi_set.surfel_ray_results[ray].flags = surfel_gi_set.surfel_ray_results[ray].flags | SURFEL_RAY_BACK_FACE;
-	} else if (albedo.x + albedo.y + albedo.z > 0.0) {
-		// A black surface reflects nothing, so it needs no light.
-		let position: vec3f = hit.origin + hit.direction * hit.distance;
-		let normal: vec3f = normalize(vec3f(surface.normal));
-		// The light reaching the hit as irradiance over π, which the albedo turns into reflected radiance.
-		let light: vec3f = surfel_direct_light(ray_traced_scene, surfel_gi_set, position, normal);
-
-		// The surfels around the hit hold the light that reached them last frame, pre-exposed, from the sky and from
-		// other surfaces. A hit where no surfel lies yet gets none, as in webgiya, rather than sky that walls may hide.
-		// Radial depth hides a surfel on the other side of a wall from the hit, as it does from a pixel, so light doesn't
-		// bounce through walls. Each surfel's light counts as far as lookups trust it, so a new surfel fades in.
-		let cell: u32 = surfel_cell_of(surfel_gi_set, position);
-		let start: u32 = surfel_gi_set.surfel_scan[cell];
-		let cell_count: u32 = surfel_gi_set.surfel_scan[cell + 1] - start;
-		let end: u32 = start + min(cell_count, SURFEL_HIT_LOOKUP_LIMIT);
-		let gathered: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let coverage: f32 = 0.0;
-		let best_contribution: f32 = 0.0;
-		let best_surfel: u32 = NO_SURFEL;
-		for (let entry: u32 = start; entry < end; entry = entry + 1) {
-			let surfel: u32 = surfel_gi_set.surfel_cell_entries[entry] & SURFEL_SLOT_MASK;
-			// As in the resolve, the record and clearance are read together, and a surfel farther away than its lookup
-			// radius weighs nothing.
-			let record: SurfelRecord = surfel_gi_set.surfel_records[surfel];
-			let clearance: f32 = surfel_gi_set.surfel_clearances[surfel];
-			let surfel_offset: vec3f = position - record.position;
-			let reach: f32 = record.radius * SURFEL_LOOKUP_SCALE;
-			if (dot(surfel_offset, surfel_offset) >= reach * reach) {
-				continue;
-			}
-			let surfel_normal: vec3f = decode_surfel_normal(record.normal);
-			let distance: f32 = surfel_distance(surfel_offset, surfel_normal);
-			let weight: f32 = (1.0 - smoothstep(0.0, reach, distance)) * max(0.0, dot(surfel_normal, normal));
-			if (weight > 0.0) {
-				weight = weight * surfel_occlusion(surfel_gi_set, surfel, record, surfel_normal, position, clearance);
-			}
-			let contribution: vec4f = vec4f(record.irradiance) * (weight * record.weight);
-			gathered = gathered + contribution;
-			coverage = coverage + weight;
-			let luminance: f32 = contribution.x * 0.2126 + contribution.y * 0.7152 + contribution.z * 0.0722;
-			if (luminance > best_contribution) {
-				best_contribution = luminance;
-				best_surfel = surfel;
-			}
+	when surface.front_face == 0 {
+		true => {
+			// The ray saw into a surface from behind, which the integrate pass counts toward its surfel lying inside
+			// geometry.
+			surfel_gi_set.surfel_ray_results[ray].flags = surfel_gi_set.surfel_ray_results[ray].flags | SURFEL_RAY_BACK_FACE;
 		}
-		if (best_surfel != NO_SURFEL && best_contribution > 0.01) {
-			atomic_max(surfel_gi_set.surfel_states[best_surfel].touched, u32(min(best_contribution * SURFEL_HIT_IMPORTANCE, SURFEL_HIT_IMPORTANCE)));
-		}
-		let blended: vec4f = gathered * (1.0 / max(coverage, SURFEL_HIT_MIN_COVERAGE));
-		light = light + vec3f(blended.x, blended.y, blended.z) * (1.0 / surfel_gi_set.surfel_parameters.previous_exposure);
-		radiance = radiance + albedo * light;
+		false => when albedo.x + albedo.y + albedo.z > 0.0 {
+			true => {
+				// A black surface reflects nothing, so it needs no light.
+				let position: vec3f = hit.origin + hit.direction * hit.distance;
+				let normal: vec3f = normalize(vec3f(surface.normal));
+				// The light reaching the hit as irradiance over π, which the albedo turns into reflected radiance.
+				let light: vec3f = surfel_direct_light(ray_traced_scene, surfel_gi_set, position, normal);
 
-		// An uncovered hit asks for a surfel, once per grid cell a frame, while the cell isn't crowded. Only the rays of
-		// surfels the camera saw ask, so requests from later bounces never take the pool's slots from the surfaces
-		// that matter most, and the pool keeps a share of its slots for the camera's own spawns.
-		let caster: u32 = surfel_gi_set.surfel_rays[ray] & SURFEL_SLOT_MASK;
-		if (
-			coverage < SURFEL_HIT_SPAWN_COVERAGE
-			&& cell_count < SURFEL_CROWDED_CELL
-			&& surfel_gi_set.surfel_states[caster].bounce == 0
-		) {
-			// The first hit to claim the cell this frame asks. A claim holds the frame index plus one, so the zeros a
-			// new pool starts with claim nothing.
-			let claim: u32 = surfel_gi_set.surfel_parameters.frame_index + 1;
-			if (atomic_exchange(surfel_gi_set.surfel_cells.claims[cell], claim) != claim) {
-				let request: u32 = atomic_add(surfel_gi_set.surfel_pool.hit_spawns, 1);
-				if (request < SURFEL_MAX_HIT_SPAWNS) {
-					surfel_gi_set.surfel_hit_spawns[request] = SurfelHitSpawn(position, encode_surfel_normal(normal));
+				// The surfels around the hit hold the light that reached them last frame, pre-exposed, from the sky and from
+				// other surfaces. A hit where no surfel lies yet gets none, as in webgiya, rather than sky that walls may hide.
+				// Radial depth hides a surfel on the other side of a wall from the hit, as it does from a pixel, so light doesn't
+				// bounce through walls. Each surfel's light counts as far as lookups trust it, so a new surfel fades in.
+				let cell: u32 = surfel_cell_of(surfel_gi_set, position);
+				let start: u32 = surfel_gi_set.surfel_scan[cell];
+				let cell_count: u32 = surfel_gi_set.surfel_scan[cell + 1] - start;
+				let end: u32 = start + min(cell_count, SURFEL_HIT_LOOKUP_LIMIT);
+				let gathered: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+				let coverage: f32 = 0.0;
+				let best_contribution: f32 = 0.0;
+				let best_surfel: u32 = NO_SURFEL;
+				for (let entry: u32 = start; entry < end; entry = entry + 1) {
+					let surfel: u32 = surfel_gi_set.surfel_cell_entries[entry] & SURFEL_SLOT_MASK;
+					// As in the resolve, the record and clearance are read together, and a surfel farther away than its lookup
+					// radius weighs nothing.
+					let record: SurfelRecord = surfel_gi_set.surfel_records[surfel];
+					let clearance: f32 = surfel_gi_set.surfel_clearances[surfel];
+					let surfel_offset: vec3f = position - record.position;
+					let reach: f32 = record.radius * SURFEL_LOOKUP_SCALE;
+					when dot(surfel_offset, surfel_offset) >= reach * reach {
+						true => {
+							continue;
+						}
+						false => {}
+					}
+					let surfel_normal: vec3f = decode_surfel_normal(record.normal);
+					let distance: f32 = surfel_distance(surfel_offset, surfel_normal);
+					let weight: f32 = (1.0 - smoothstep(0.0, reach, distance)) * max(0.0, dot(surfel_normal, normal));
+					when weight > 0.0 {
+						true => {
+							weight = weight * surfel_occlusion(surfel_gi_set, surfel, record, surfel_normal, position, clearance);
+						}
+						false => {}
+					}
+					let contribution: vec4f = vec4f(record.irradiance) * (weight * record.weight);
+					gathered = gathered + contribution;
+					coverage = coverage + weight;
+					let luminance: f32 = contribution.x * 0.2126 + contribution.y * 0.7152 + contribution.z * 0.0722;
+					when luminance > best_contribution {
+						true => {
+							best_contribution = luminance;
+							best_surfel = surfel;
+						}
+						false => {}
+					}
+				}
+				when best_surfel != NO_SURFEL && best_contribution > 0.01 {
+					true => {
+						atomic_max(surfel_gi_set.surfel_states[best_surfel].touched, u32(min(best_contribution * SURFEL_HIT_IMPORTANCE, SURFEL_HIT_IMPORTANCE)));
+					}
+					false => {}
+				}
+				let blended: vec4f = gathered * (1.0 / max(coverage, SURFEL_HIT_MIN_COVERAGE));
+				light = light + vec3f(blended.x, blended.y, blended.z) * (1.0 / surfel_gi_set.surfel_parameters.previous_exposure);
+				radiance = radiance + albedo * light;
+
+				// An uncovered hit asks for a surfel, once per grid cell a frame, while the cell isn't crowded. Only the rays of
+				// surfels the camera saw ask, so requests from later bounces never take the pool's slots from the surfaces
+				// that matter most, and the pool keeps a share of its slots for the camera's own spawns.
+				let caster: u32 = surfel_gi_set.surfel_rays[ray] & SURFEL_SLOT_MASK;
+				when coverage < SURFEL_HIT_SPAWN_COVERAGE
+					&& cell_count < SURFEL_CROWDED_CELL
+					&& surfel_gi_set.surfel_states[caster].bounce == 0 {
+					true => {
+						// The first hit to claim the cell this frame asks. A claim holds the frame index plus one, so the zeros a
+						// new pool starts with claim nothing.
+						let claim: u32 = surfel_gi_set.surfel_parameters.frame_index + 1;
+						when atomic_exchange(surfel_gi_set.surfel_cells.claims[cell], claim) != claim {
+							true => {
+								let request: u32 = atomic_add(surfel_gi_set.surfel_pool.hit_spawns, 1);
+								when request < SURFEL_MAX_HIT_SPAWNS {
+									true => {
+										surfel_gi_set.surfel_hit_spawns[request] = SurfelHitSpawn(position, encode_surfel_normal(normal));
+									}
+									false => {}
+								}
+							}
+							false => {}
+						}
+					}
+					false => {}
 				}
 			}
+			false => {}
 		}
 	}
 	// The trace wrote the rest of the ray's result.

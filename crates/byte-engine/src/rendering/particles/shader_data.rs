@@ -88,6 +88,11 @@ pub(crate) struct ParticleViewData {
 	pub(crate) jitter: [f32; 2],
 	/// The sink's render extent in pixels, which motion is measured on.
 	pub(crate) extent: [f32; 2],
+	/// The constants that turn the sink's reversed depth `d` into positive view depth as `x / (d + y)`, which soft
+	/// emissive particles fade against. See [`crate::rendering::View::depth_unprojection`].
+	pub(crate) depth_unprojection: [f32; 2],
+	/// Rounds the record up to the 16-byte alignment its matrices give it in the `views` array.
+	pub(crate) _padding: [f32; 2],
 }
 
 /// The `ParticleDrawPushConstants` struct picks the sink whose [`ParticleViewData`] a draw reads.
@@ -102,6 +107,7 @@ const _: () = assert!(std::mem::offset_of!(ParticleFrameData, spawns) == 32);
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, emitters) == 32 + 8 * MAX_EMITTERS);
 const _: () = assert!(size_of::<ShaderParticle>() == 32);
 const _: () = assert!(std::mem::offset_of!(ParticleFrameData, world_to_pixel) == 32 + 8 * MAX_EMITTERS + 48 * MAX_EMITTERS);
-const _: () = assert!(size_of::<ParticleViewData>() == 192);
+const _: () = assert!(size_of::<ParticleViewData>() == 208);
+const _: () = assert!(std::mem::offset_of!(ParticleViewData, depth_unprojection) == 192);
 const _: () = assert!(std::mem::offset_of!(ParticleViewData, sun_direction) == 144);
 const _: () = assert!(size_of::<ParticleDrawPushConstants>() == 4);

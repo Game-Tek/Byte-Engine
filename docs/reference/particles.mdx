@@ -67,11 +67,25 @@ axis, and tumble rate, drawn from 256 choices, for its whole life.
 
 | Shading | Fields |
 | --- | --- |
-| `emissive` | `color`: the light a particle emits over its life, in nits, as stops interpolated by age from 0 to 1. Each stop is an `age` and a `radiance`. |
+| `emissive` | `color`: the light a particle emits over its life, in nits, as stops interpolated by age from 0 to 1. Each stop is an `age` and a `radiance`. `depth_offset` and `softness`: see [Depth offset and softness](#depth-offset-and-softness). |
 | `lit` | `albedo`: the fraction of red, green, and blue light the particle reflects, each from 0 to 1. |
 
 Emissive particles add their light to the scene. They neither hide what's
 behind them nor hide each other, and the depth of the scene hides them.
+
+### Depth offset and softness
+
+Two optional `emissive` fields decide how the scene's depth hides a particle,
+so a sprite that sits on a surface isn't cut along a straight line where it
+meets that surface.
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `depth_offset` | How much closer to the camera, in meters, each point of the particle is when the scene's depth hides it. The particle keeps its place and size on screen. A surface nearer to the camera than the offset point still hides it. | 0 |
+| `softness` | The distance, in meters, over which the particle fades out as the scene surface behind a pixel comes nearer to the particle's offset point. A particle is fully visible where that surface is `softness` or more behind the offset point, and invisible where that surface reaches the offset point or comes in front of it. With 0, the scene's depth hides the particle at once. | 0 |
+
+Both are 0 or more. Distances are measured along the view direction. The
+offset never brings a point closer than a tenth of its distance to the camera.
 
 Lit particles are opaque on both faces. They hide what's behind them, each
 other, and emissive particles, and they appear in the scene's depth and in its

@@ -137,6 +137,14 @@ pub(crate) enum Shading {
 	Emissive {
 		/// The light a particle emits over its life, as stops interpolated linearly by age.
 		color: Vec<ColorStop>,
+		/// How much closer to the camera, in meters, the particle is when the scene's depth hides it, so a sprite
+		/// sitting on a surface isn't cut where it meets it.
+		#[serde(default)]
+		depth_offset: f32,
+		/// The distance, in meters, over which the particle fades out as the scene surface behind it comes nearer.
+		/// Zero hides it at once.
+		#[serde(default)]
+		softness: f32,
 	},
 	/// Opaque on both faces, lit by the scene's sun and environment.
 	Lit {
@@ -245,7 +253,18 @@ impl ParticleSystemSource {
 			}
 		}
 		match (&self.render.shape, &self.render.shading) {
-			(Shape::Streak { .. } | Shape::Billboard { .. }, Shading::Emissive { color }) => validate_color(color),
+			(
+				Shape::Streak { .. } | Shape::Billboard { .. },
+				Shading::Emissive {
+					color,
+					depth_offset,
+					softness,
+				},
+			) => {
+				non_negative("emissive `depth_offset`", *depth_offset)?;
+				non_negative("emissive `softness`", *softness)?;
+				validate_color(color)
+			}
 			(Shape::Chip { .. }, Shading::Lit { albedo }) => albedo.iter().try_for_each(|&part| fraction("lit `albedo`", part)),
 			(Shape::Chip { .. }, Shading::Emissive { .. }) => {
 				Err("a `chip` shape needs `lit` shading, because chips are opaque.".to_string())

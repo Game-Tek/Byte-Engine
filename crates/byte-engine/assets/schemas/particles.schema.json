@@ -148,6 +148,8 @@
       "additionalProperties": false,
       "properties": {
         "type": { "const": "emissive" },
+        "depth_offset": { "description": "How much closer to the camera, in meters, the particle is when the scene's depth hides it. It keeps its place and size on screen.", "type": "number", "minimum": 0, "default": 0 },
+        "softness": { "description": "The distance, in meters, over which the particle fades out as the scene surface behind it comes nearer. 0 hides it at once.", "type": "number", "minimum": 0, "default": 0 },
         "color": {
           "description": "The light a particle emits over its life. Stop ages increase strictly from 0 to 1.",
           "type": "array",

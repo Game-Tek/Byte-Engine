@@ -29,9 +29,10 @@ Each frame, the renderer's `ParticleManager`:
 1. writes each active system's frame data: spawn runs, spawning emitters' transforms, and the collision view
 2. runs every system's prepare pass, which sizes the simulation's indirect dispatch
 3. runs every system's simulation
-4. draws every system for every sink over the scene's `main` and `depth`: when the sink reads `Velocity`, lit systems
-   draw with their motion pipeline in a pass that also writes `Velocity`, and emissive systems follow in a pass
-   without it
+4. draws every system for every sink over the scene's `main` and `depth`, in up to three passes:
+   - lit systems whose motion pipeline is ready, while the sink reads `Velocity`, in a pass that also writes it
+   - the other lit systems, over color and a writable depth
+   - emissive systems, over color and a read-only depth, which their fragments can sample as well
 
 Only one sink simulates per frame, and every sink draws the same particles.
 
@@ -60,6 +61,23 @@ never lands on what a chip drawn later would hide.
 
 Lit particles draw after the scene pipeline, so they get no shadows, local lights, or ambient occlusion.
 
+## Depth offset and soft fade
+
+Emissive systems attach the sink's depth read-only, which lets the fragment sample the same image it tests against.
+GHI's `AttachmentInformation::read_only` keeps the image in a layout both uses accept, as the visibility pipeline's
+subsurface pass does. The render graph only records that the pass writes `depth`, which covers both uses.
+
+`depth_offset` is the camera offset technique: the vertex stage projects each corner again, moved toward the camera by
+the offset, and keeps that depth with the unmoved corner's screen position, so the depth test sees the sprite closer
+without changing its size. The offset stops at nine tenths of the distance to the camera, so no corner reaches it.
+
+`softness` is the soft particles technique Tristan Lorach describes in *Soft Particles* (NVIDIA, 2007). The vertex stage
+passes the corner's view depth, after the offset, which is the clip position's `w`. The fragment reads the scene's
+depth at its pixel, turns it into view depth with the sink's `depth_unprojection`, and scales its premultiplied color
+and alpha by the gap between the two over the softness, clamped to 0 and 1. Every emissive draw declares the scene
+depth at binding 3, whether it fades or not, so every emissive system has the same bindings. Each sink has its own
+depth, so emissive pools keep one draw set per sink.
+
 ## Flipbooks
 
 A flipbook's frames are the layers of one `BC7SRGB` texture array with premultiplied alpha. One array lets every
@@ -72,9 +90,8 @@ generated stages as constants. The vertex stage turns the particle's age, or its
 into a frame position and passes the two layers and the blend fraction to the fragment as flat interface values. No
 particle record field stores a frame. The billboard's height is its `size` times the frame's aspect ratio.
 
-The fragment samples the array at draw binding 3, the binding lit systems use for `irradiance`. Validation allows a
-flipbook only on emissive systems, so the two never meet. A stage numbers its bindings from 0, so the fragment also
-declares the shared bindings 0 to 2. The vertex stage declares the flipbook too, without reading it, so both stages
+The fragment samples the array at draw binding 4, after the scene depth at 3. Validation allows a flipbook only on
+emissive systems. A stage numbers its bindings from 0, so the fragment also declares the shared bindings 0 to 3. The vertex stage declares the flipbook too, without reading it, so both stages
 describe the same descriptor set and the pipeline merges them into one.
 
 The renderer samples the array with its own sampler, which reaches every mip. The shared particle sampler stops at
@@ -89,7 +106,7 @@ compresses them into one layered image.
 ## Motion
 
 Lit particles write motion in the same units and convention as the visibility pipeline's `Velocity`: render pixels,
-from where a point was last frame to where it is now, without this frame's jitter. A particle's previous position is
+from where a point was last frame to where it sits now, without this frame's jitter. A particle's previous position is
 its position less its velocity times the frame's simulated step, and its previous tumble and shrink are those of its
 age one step earlier. The motion vertex program projects each corner both ways and the rasterizer interpolates the
 motion between them. On the frame a particle bounces, its motion follows the velocity it leaves with, not the one it
@@ -122,6 +139,7 @@ that frame.
   that buffer. `ParticleView` in the generator and `ParticleViewData` in `shader_data.rs` describe the same bytes.
 - A lit system's draw and motion pipelines produce the same color and depth, so a sink with `Velocity` and one
   without show the same particles.
+- Emissive draws never write depth. Their pass attaches it read-only, and GHI rejects a depth-writing pipeline there.
 - The renderer binds only what a system's shaders declare. `ParticleSystem::lit` and `ParticleSystem::collides` tell
   it which optional bindings a system has.
 - A shape works only with the shading the reference pairs it with. Validation rejects every other pair before the

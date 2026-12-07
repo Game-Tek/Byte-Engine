@@ -432,16 +432,19 @@ main: fn (input: StageInput) -> void {{
 	)
 }
 
-/// The draw binding of a system's flipbook image. Lit systems bind `irradiance` there instead; only emissive systems
-/// have a flipbook, so the two never meet and the draw bindings stay contiguous.
-pub(crate) const FLIPBOOK_BINDING: u32 = 3;
+/// The draw binding of the drawing sink's scene depth, which emissive systems test their softness against. Lit
+/// systems bind `irradiance` there instead.
+const SCENE_DEPTH_BINDING: u32 = 3;
+/// The draw binding of a system's flipbook image, after the scene depth. Only emissive systems have a flipbook.
+pub(crate) const FLIPBOOK_BINDING: u32 = 4;
 
 /// Declarations every draw stage shares with the renderer: one `ParticleView` per sink, which
 /// `rendering/particles/shader_data.rs` writes as `ParticleViewData`, and the push constant that picks one.
 ///
 /// `view_projection` is the sink's jittered world-to-clip transform and `previous_view_projection` the previous
 /// frame's without jitter. `jitter` and `extent`, in render pixels, turn the two into motion the way the visibility
-/// pipeline's `Velocity` writers do.
+/// pipeline's `Velocity` writers do. `depth_unprojection` turns the sink's reversed depth `d` into positive view depth
+/// as `x / (d + y)`.
 const VIEW_DECLARATIONS: &str = "ParticleView: struct {
 	view_projection: mat4f,
 	previous_view_projection: mat4f,
@@ -451,6 +454,7 @@ const VIEW_DECLARATIONS: &str = "ParticleView: struct {
 	sun_illuminance: vec4f,
 	jitter: vec2f,
 	extent: vec2f,
+	depth_unprojection: vec2f,
 }
 
 views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
@@ -631,15 +635,8 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource, flipbook: Option<Fli
 
 	let (declarations, color) = match &system.render.shading {
 		// A pipeline merges its stages' descriptor sets only when they declare the same bindings, so the vertex stage
-		// declares the flipbook the fragment samples, though it never reads it.
-		Shading::Emissive { color } => (
-			if flipbook.is_some() {
-				format!("flipbook: descriptor<{{ type: Texture2DArray, binding: {FLIPBOOK_BINDING}, access: read }}>;\n")
-			} else {
-				String::new()
-			},
-			color_gradient(color),
-		),
+		// declares the scene depth and flipbook the fragment samples, though it never reads them.
+		Shading::Emissive { color, .. } => (emissive_declarations(flipbook.is_some()), color_gradient(color)),
 		Shading::Lit { albedo } => (
 			format!(
 				"irradiance: descriptor<{{ type: TextureCube, binding: 3, access: read }}>;
@@ -696,6 +693,32 @@ clip_to_pixel: fn (clip: vec4f, extent: vec2f) -> vec2f {
 		("", "", "", "")
 	};
 
+	// Emissive particles pass the view depth the scene's depth hides them at, which their fragment fades against. A
+	// depth offset moves that depth toward the camera without moving the corner on screen.
+	let (depth_output, depth_code, depth_value) = match system.render.shading {
+		Shading::Emissive { depth_offset, .. } if depth_offset > 0.0 => (
+			", view_depth: f32",
+			format!(
+				"	// The offset stops short of the camera, so a particle right in front of it keeps a positive depth.
+	let toward_camera: vec3f = normalize(to_camera) * min({offset}, length(to_camera) * 0.9);
+	let offset_world: vec3f = world_position + toward_camera;
+	let offset_clip: vec4f = view.view_projection * vec4f(offset_world.x, offset_world.y, offset_world.z, 1.0);
+	position = vec4f(position.x, position.y, offset_clip.z / offset_clip.w * position.w, position.w);
+	// A perspective clip position's w is its view depth.
+	let view_depth: f32 = offset_clip.w;
+",
+				offset = literal(depth_offset),
+			),
+			", view_depth",
+		),
+		Shading::Emissive { .. } => (
+			", view_depth: f32",
+			"	let view_depth: f32 = position.w;\n".to_string(),
+			", view_depth",
+		),
+		Shading::Lit { .. } => ("", String::new(), ""),
+	};
+
 	// A flipbook passes the two layers the fragment mixes. Every vertex of a quad computes the same values.
 	let (flipbook_output, flipbook_code, flipbook_value) = match (&system.render.flipbook, flipbook) {
 		(Some(playback), Some(frames)) => (
@@ -716,7 +739,7 @@ particles: descriptor<{{ type: Particle[], binding: 1, access: read }}>;
 // Every system declares the same views and push constant, which all of them share; emissive systems ignore the sun.
 {VIEW_DECLARATIONS}
 {declarations}{motion_declarations}
-main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f{motion_output}{flipbook_output} }} {{
+main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f{motion_output}{depth_output}{flipbook_output} }} {{
 	let view: ParticleView = views[push_constant.view];
 	let particle: Particle = particles[frame.side * frame.capacity + input.vertex_index / 6];
 	// Two triangles: x runs from the tail to the head and y across the quad.
@@ -727,10 +750,10 @@ main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, u
 	let velocity: vec3f = particle.velocity;
 	let to_camera: vec3f = view.camera_position - center;
 {shape}	let position: vec4f = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
-{motion_code}
+{motion_code}{depth_code}
 	let age: f32 = 1.0 - clamp(particle.life, 0.0, 1.0);
 {color}{flipbook_code}
-	return {{ position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0){motion_value}{flipbook_value} }};
+	return {{ position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0){motion_value}{depth_value}{flipbook_value} }};
 }}
 ",
 	)
@@ -784,51 +807,92 @@ main: fn (pipeline_input: interface { radiance: vec3f, uv: vec2f }) -> output { 
 "
 		.to_string();
 	}
-	let coverage = match render.shape {
-		// Soft across the streak and solid along it.
-		Shape::Streak { .. } => "1.0 - pipeline_input.uv.y * pipeline_input.uv.y",
-		// A round sprite that fades to its edge.
-		Shape::Billboard { .. } => "max(1.0 - dot(pipeline_input.uv, pipeline_input.uv), 0.0)",
-		Shape::Chip { .. } => unreachable!("Validation pairs the chip shape with lit shading only."),
+	let Shading::Emissive { softness, .. } = render.shading else {
+		unreachable!("Lit shading returned above.");
 	};
-	if let Some(playback) = &render.flipbook {
-		let mix = if playback.blend {
-			"mix(sample(flipbook[pipeline_input.first_layer], uv), sample(flipbook[pipeline_input.second_layer], uv), pipeline_input.frame_blend)"
-		} else {
-			"sample(flipbook[pipeline_input.first_layer], uv)"
-		};
-		return format!(
-			"// Generated from a `.particles` asset. The flipbook frame is premultiplied, so its color times the particle's light
-// adds to the scene, and its alpha times the opacity hides what is behind the particle.
+	// The emissive output is premultiplied: color is the light a particle adds, and alpha how much it hides.
+	let (flipbook_input, shade) = match &render.flipbook {
+		Some(playback) => {
+			let mix = if playback.blend {
+				"mix(sample(flipbook[pipeline_input.first_layer], uv), sample(flipbook[pipeline_input.second_layer], uv), pipeline_input.frame_blend)"
+			} else {
+				"sample(flipbook[pipeline_input.first_layer], uv)"
+			};
+			(
+				", first_layer: u32, second_layer: u32, frame_blend: f32",
+				format!(
+					"	// The flipbook frame is premultiplied, so its color times the particle's light adds to the scene, and its
+	// alpha times the opacity hides what is behind the particle. The quad's corners run from -1 to 1 with y up; the
+	// frame's rows run down.
+	let uv: vec2f = vec2f(pipeline_input.uv.x * 0.5 + 0.5, 0.5 - pipeline_input.uv.y * 0.5);
+	let frame: vec4f = {mix};
+	let radiance: vec3f = pipeline_input.radiance * vec3f(frame.x, frame.y, frame.z);
+	let color: vec4f = vec4f(radiance.x, radiance.y, radiance.z, frame.w * {opacity});
+",
+					opacity = literal(playback.opacity),
+				),
+			)
+		}
+		None => {
+			let coverage = match render.shape {
+				// Soft across the streak and solid along it.
+				Shape::Streak { .. } => "1.0 - pipeline_input.uv.y * pipeline_input.uv.y",
+				// A round sprite that fades to its edge.
+				Shape::Billboard { .. } => "max(1.0 - dot(pipeline_input.uv, pipeline_input.uv), 0.0)",
+				Shape::Chip { .. } => unreachable!("Validation pairs the chip shape with lit shading only."),
+			};
+			(
+				"",
+				format!(
+					"	// Zero alpha: the particle adds its light without hiding what is behind it, so particles need no sorting.
+	let radiance: vec3f = pipeline_input.radiance * ({coverage});
+	let color: vec4f = vec4f(radiance.x, radiance.y, radiance.z, 0.0);
+"
+				),
+			)
+		}
+	};
+	// Soft particles (Lorach, "Soft Particles", NVIDIA 2007): the particle fades out as the scene surface behind the
+	// pixel comes within `softness` of it, instead of the depth test cutting it along a line.
+	let fade = if softness > 0.0 {
+		format!(
+			"	let view: ParticleView = views[push_constant.view];
+	let scene_depth: f32 = view.depth_unprojection.x / (fetch(depth, input.pixel).x + view.depth_unprojection.y);
+	let fade: f32 = clamp((scene_depth - pipeline_input.view_depth) * {inverse_softness}, 0.0, 1.0);
+	return {{ color_attachment: color * fade }};
+",
+			inverse_softness = literal(1.0 / softness),
+		)
+	} else {
+		"	return { color_attachment: color };\n".to_string()
+	};
+	format!(
+		"// Generated from a `.particles` asset. Emissive particles test the scene's depth without writing it.
 
-// A stage numbers its bindings from 0, so the fragment declares the draw's shared bindings before the flipbook.
+// A stage numbers its bindings from 0, so the fragment declares the draw's shared bindings before its own.
 {SHARED_DECLARATIONS}
 frame: descriptor<{{ type: ParticleFrame, binding: 0, access: read }}>;
 particles: descriptor<{{ type: Particle[], binding: 1, access: read }}>;
 {VIEW_DECLARATIONS}
-flipbook: descriptor<{{ type: Texture2DArray, binding: {FLIPBOOK_BINDING}, access: read }}>;
-
-main: fn (pipeline_input: interface {{ radiance: vec3f, uv: vec2f, first_layer: u32, second_layer: u32, frame_blend: f32 }}) -> output {{ color_attachment: vec4f }} {{
-	// The quad's corners run from -1 to 1 with y up; the frame's rows run down.
-	let uv: vec2f = vec2f(pipeline_input.uv.x * 0.5 + 0.5, 0.5 - pipeline_input.uv.y * 0.5);
-	let frame: vec4f = {mix};
-	let radiance: vec3f = pipeline_input.radiance * vec3f(frame.x, frame.y, frame.z);
-	return {{ color_attachment: vec4f(radiance.x, radiance.y, radiance.z, frame.w * {opacity}) }};
-}}
+{declarations}
+main: fn (input: StageInput, pipeline_input: interface {{ radiance: vec3f, uv: vec2f, view_depth: f32{flipbook_input} }}) -> output {{ color_attachment: vec4f }} {{
+{shade}{fade}}}
 ",
-			opacity = literal(playback.opacity),
+		declarations = emissive_declarations(render.flipbook.is_some()),
+	)
+}
+
+/// Returns the draw bindings emissive systems declare after the shared ones: the drawing sink's scene depth, and the
+/// flipbook when the system has one.
+fn emissive_declarations(flipbook: bool) -> String {
+	let mut declarations = format!("depth: descriptor<{{ type: Texture2D, binding: {SCENE_DEPTH_BINDING}, access: read }}>;\n");
+	if flipbook {
+		let _ = writeln!(
+			declarations,
+			"flipbook: descriptor<{{ type: Texture2DArray, binding: {FLIPBOOK_BINDING}, access: read }}>;"
 		);
 	}
-	format!(
-		"// Generated from a `.particles` asset. The output is premultiplied with zero alpha, so particles add their light
-// to the scene without hiding it or needing to be sorted.
-main: fn (pipeline_input: interface {{ radiance: vec3f, uv: vec2f }}) -> output {{ color_attachment: vec4f }} {{
-	let coverage: f32 = {coverage};
-	let radiance: vec3f = pipeline_input.radiance * coverage;
-	return {{ color_attachment: vec4f(radiance.x, radiance.y, radiance.z, 0.0) }};
-}}
-"
-	)
+	declarations
 }
 
 /// Writes a float as a BESL literal, which needs a decimal point, no exponent, and no unary minus.

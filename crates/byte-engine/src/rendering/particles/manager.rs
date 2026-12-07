@@ -107,7 +107,8 @@ struct SystemPool {
 	/// pipeline reads the pool's buffers through its own shader's descriptors, so its sets exist once it is published.
 	prepare_sets: PublishedSets,
 	simulate_sets: PublishedSets,
-	draw_sets: PublishedSets,
+	/// The draw sets of each sink, by its index in the views buffer: emissive draws read that sink's depth.
+	draw_sets: [PublishedSets; MAX_PARTICLE_VIEWS],
 	motion_draw_sets: PublishedSets,
 	/// The environment cube the draw sets were made with, for lit systems. A different cube makes them again.
 	draw_environment: Option<ghi::BaseImageHandle>,
@@ -139,8 +140,13 @@ enum Slot {
 #[derive(Clone, Copy)]
 struct SinkTargets {
 	sink_id: usize,
-	/// The scene's `main` color and `depth`.
+	/// The scene's `main` color and `depth`, which lit particles write.
 	attachments: [ghi::AttachmentInformation; 2],
+	/// The scene's `depth` as emissive particles attach it: tested, never written, so their fragments can also sample
+	/// it through `depth`.
+	read_only_depth: ghi::AttachmentInformation,
+	/// The scene's `depth`, which soft emissive particles fade against.
+	depth: ghi::BaseImageHandle,
 	/// The sink's `Velocity` and its identity, which [`Sink::reads`] answers for, when the scene pipeline made one.
 	velocity: Option<(TargetId, ghi::AttachmentInformation)>,
 	/// The view the sink drew particles with in its last frame, which lit particles' motion starts from.
@@ -169,7 +175,8 @@ struct PoolFrame {
 	motion_draw: Option<(ghi::PipelineHandle, PipelineSets)>,
 	prepare_sets: PipelineSets,
 	simulate_sets: PipelineSets,
-	draw_sets: PipelineSets,
+	/// The draw sets of each sink drawing this frame, by its index in the views buffer.
+	draw_sets: [PipelineSets; MAX_PARTICLE_VIEWS],
 	draws: ghi::BufferHandle<[[u32; 4]; 2]>,
 	dispatch: ghi::BufferHandle<[[u32; 3]; 1]>,
 	side: u32,
@@ -348,7 +355,7 @@ impl SystemPool {
 			system,
 			prepare_sets: PublishedSets::default(),
 			simulate_sets: PublishedSets::default(),
-			draw_sets: PublishedSets::default(),
+			draw_sets: Default::default(),
 			motion_draw_sets: PublishedSets::default(),
 			draw_environment: None,
 			flipbook: flipbook.map(|image| frame.intern_image(image).into()),
@@ -466,7 +473,8 @@ impl PipelineManager for ParticleManager {
 		let environment = background
 			.environment_maps()
 			.map_or(shared.no_environment, |maps| maps.irradiance);
-		let depth = Resource::combined_image_sampler("depth", shared.collision_depth, shared.sampler, ghi::Layouts::Read);
+		let collision_depth =
+			Resource::combined_image_sampler("depth", shared.collision_depth, shared.sampler, ghi::Layouts::Read);
 		let irradiance = Resource::combined_image_sampler("irradiance", environment, shared.sampler, ghi::Layouts::Read);
 		let views = Resource::buffer("views", shared.views);
 		// The first sink with attachments this frame simulates. Particles collide only when it is the collision view,
@@ -479,9 +487,14 @@ impl PipelineManager for ParticleManager {
 		let collision_frame = collision_frame(collision);
 		// Every active pool draws for each sink with attachments, so such a sink decides up front whether this frame
 		// records anything and advances the pools.
-		let records = sinks
+		let drawing_views: SmallVec<[(usize, ghi::BaseImageHandle); MAX_PARTICLE_VIEWS]> = sinks
 			.iter()
-			.any(|sink| self.sink_targets.iter().any(|targets| targets.sink_id == sink.index()));
+			.filter_map(|sink| {
+				let view_index = self.sink_targets.iter().position(|targets| targets.sink_id == sink.index())?;
+				Some((view_index, self.sink_targets[view_index].depth))
+			})
+			.collect();
+		let records = !drawing_views.is_empty();
 		// The frame arena holds the active pools; it allocates on the first push, so idle frames allocate nothing.
 		let mut pools = bumpalo::collections::Vec::new_in(frame_allocator);
 		for (index, entry) in self.systems.iter_mut().enumerate() {
@@ -503,36 +516,59 @@ impl PipelineManager for ParticleManager {
 			);
 			let lit = pool.system.lit;
 			// Shaders declare only what they read: the depth when the system collides, the environment when it is lit.
-			let simulate_resources = [frame_data, particles, draws, depth];
+			let simulate_resources = [frame_data, particles, draws, collision_depth];
 			let simulate_resources = &simulate_resources[..3 + usize::from(pool.system.collides)];
-			// Lit systems read the environment and flipbook systems their frames, at the same binding; never both.
-			let draw_image = if lit {
-				Some(irradiance)
-			} else {
-				pool.flipbook
-					.map(|image| Resource::combined_image_sampler("flipbook", image, shared.sampler, ghi::Layouts::Read))
+			// Lit systems read the environment. Emissive systems read the drawing sink's depth, then their flipbook's
+			// frames when they have one.
+			let flipbook = pool
+				.flipbook
+				.map(|image| Resource::combined_image_sampler("flipbook", image, shared.sampler, ghi::Layouts::Read));
+			let draw_resources = |sink_depth: ghi::BaseImageHandle| {
+				let resources = if lit {
+					[frame_data, particles, views, irradiance, irradiance]
+				} else {
+					let depth = Resource::combined_image_sampler("depth", sink_depth, shared.sampler, ghi::Layouts::Read);
+					[frame_data, particles, views, depth, flipbook.unwrap_or(depth)]
+				};
+				(resources, 4 + usize::from(!lit && flipbook.is_some()))
 			};
-			let draw_resources = [frame_data, particles, views, draw_image.unwrap_or(irradiance)];
-			let draw_resources = &draw_resources[..3 + usize::from(draw_image.is_some())];
 			// A new environment needs new sets.
 			if lit && pool.draw_environment != Some(environment) {
 				pool.draw_environment = Some(environment);
-				pool.draw_sets = PublishedSets::default();
+				pool.draw_sets = Default::default();
 				pool.motion_draw_sets = PublishedSets::default();
 			}
 			// Sinks that read no motion draw without it, so a motion pipeline that isn't published yet holds nothing back.
 			let motion_draw = pool.motion_draw_pipeline.and_then(|motion_pipeline| {
 				let pipeline = self.pipeline_manager.pipeline(motion_pipeline)?;
+				// Lit draws read no sink's depth, so one set serves every sink.
+				let (resources, count) = draw_resources(shared.collision_depth);
 				let sets = pool.motion_draw_sets.get(
 					frame,
 					&self.pipeline_manager,
 					motion_pipeline,
 					"Particle Motion Draw Descriptor Set",
-					draw_resources,
+					&resources[..count],
 				)?;
 				Some((pipeline, sets))
 			});
-			let (Some(prepare_sets), Some(simulate_sets), Some(draw_sets)) = (
+			// Every sink drawing this frame needs its draw sets; a pool waits until all of them exist.
+			let mut draw_sets = [PipelineSets::default(); MAX_PARTICLE_VIEWS];
+			let drawn = drawing_views.iter().all(|&(view_index, sink_depth)| {
+				let (resources, count) = draw_resources(sink_depth);
+				pool.draw_sets[view_index]
+					.get(
+						frame,
+						&self.pipeline_manager,
+						pool.draw_pipeline,
+						"Particle Draw Descriptor Set",
+						&resources[..count],
+					)
+					.map(|sets| draw_sets[view_index] = sets)
+					.is_some()
+			});
+			let (true, Some(prepare_sets), Some(simulate_sets)) = (
+				drawn,
 				pool.prepare_sets.get(
 					frame,
 					&self.pipeline_manager,
@@ -546,13 +582,6 @@ impl PipelineManager for ParticleManager {
 					pool.simulate_pipeline,
 					"Particle Simulate Descriptor Set",
 					simulate_resources,
-				),
-				pool.draw_sets.get(
-					frame,
-					&self.pipeline_manager,
-					pool.draw_pipeline,
-					"Particle Draw Descriptor Set",
-					draw_resources,
 				),
 			) else {
 				continue;
@@ -605,6 +634,7 @@ impl PipelineManager for ParticleManager {
 			};
 			let targets = &mut self.sink_targets[view_index];
 			let attachments = targets.attachments;
+			let read_only_depth = targets.read_only_depth;
 			// Lit particles draw their motion only while an enabled pass reads it.
 			let velocity = targets
 				.velocity
@@ -634,6 +664,8 @@ impl PipelineManager for ParticleManager {
 				sun_illuminance,
 				jitter: sink.jitter(),
 				extent: [render_extent.width() as f32, render_extent.height() as f32],
+				depth_unprojection: sink.view().depth_unprojection().into(),
+				_padding: [0.0; 2],
 			};
 			let push_constants = ParticleDrawPushConstants { view: view_index as u32 };
 			// Every sink sees the same particles, so only one simulates them.
@@ -658,15 +690,19 @@ impl PipelineManager for ParticleManager {
 							}
 						}
 
-						// While the sink's motion is read, lit systems whose motion draw is ready draw first, in a pass
-						// that also writes `Velocity`; every other system then draws over color and depth alone.
+						// Lit systems draw first and write depth. While the sink's motion is read, those whose motion
+						// draw is ready draw in a pass that also writes `Velocity`, and the rest over color and depth
+						// alone. Emissive systems then test the depth read-only, which lets them sample it too.
 						let moving = |pool: &PoolFrame| pool.motion_draw.filter(|_| velocity.is_some());
+						let [color, depth] = attachments;
 						if let Some(velocity) = velocity {
-							let [color, depth] = attachments;
 							draw_pass(c, extent, &[color, velocity, depth], push_constants, pools, moving);
 						}
 						draw_pass(c, extent, &attachments, push_constants, pools, |pool| {
-							moving(pool).is_none().then_some((pool.draw, pool.draw_sets))
+							(pool.lit && moving(pool).is_none()).then_some((pool.draw, pool.draw_sets[view_index]))
+						});
+						draw_pass(c, extent, &[color, read_only_depth], push_constants, pools, |pool| {
+							(!pool.lit).then_some((pool.draw, pool.draw_sets[view_index]))
 						});
 					},
 				);
@@ -686,7 +722,8 @@ impl PipelineManager for ParticleManager {
 			return;
 		}
 		let color = render_pass_builder.render_to("main");
-		// Lit particles write depth, so they hide each other; emissive ones only test it, so they hide behind geometry.
+		// Lit particles write depth, so they hide each other; emissive ones only test it, so they hide behind geometry,
+		// and soft ones also sample it. The render graph tracks only that the pass writes the image, which covers both.
 		let depth: ghi::BaseImageHandle = render_pass_builder.render_to("depth").into();
 		let velocity = render_pass_builder.try_render_to(VELOCITY_TARGET).map(|velocity| {
 			(
@@ -729,6 +766,14 @@ impl PipelineManager for ParticleManager {
 		self.sink_targets.push(SinkTargets {
 			sink_id,
 			attachments: [attach(color.into()), attach(ghi::ImageOrSwapchain::Image(depth))],
+			read_only_depth: ghi::AttachmentInformation::new(
+				ghi::ImageOrSwapchain::Image(depth),
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Load,
+				ghi::StoreOp::Discard,
+			)
+			.read_only(),
+			depth,
 			velocity: velocity.map(|(id, image)| (id, attach(ghi::ImageOrSwapchain::Image(image)))),
 			previous_view: None,
 		});

@@ -42,6 +42,8 @@ const SMOKE: &str = r#"{
 		"shape": { "type": "billboard", "size": 0.4 },
 		"shading": {
 			"type": "emissive",
+			"depth_offset": 0.2,
+			"softness": 0.3,
 			"color": [{ "age": 0.0, "radiance": [2.0, 2.0, 2.0] }, { "age": 0.5, "radiance": [1.0, 1.0, 1.0] }, { "age": 1.0, "radiance": [0.0, 0.0, 0.0] }]
 		}
 	}
@@ -116,7 +118,7 @@ const FIRE: &str = r#"{
 	"initialize": [{ "type": "sphere", "radius": 0.2 }],
 	"render": {
 		"shape": { "type": "billboard", "size": 0.5 },
-		"shading": { "type": "emissive", "color": [{ "age": 0.0, "radiance": [4.0, 2.0, 1.0] }] },
+		"shading": { "type": "emissive", "softness": 0.25, "color": [{ "age": 0.0, "radiance": [4.0, 2.0, 1.0] }] },
 		"flipbook": { "asset": "fx/fire.flipbook", PLAYBACK }
 	}
 }"#;
@@ -307,6 +309,18 @@ async fn systems_that_cannot_run_are_rejected() {
 				.replace("PLAYBACK", r#""playback": "life""#),
 		),
 		("an opacity above 1", FIRE.replace("PLAYBACK", r#""opacity": 1.5"#)),
+		(
+			"a negative softness",
+			SMOKE.replace("\"softness\": 0.3", "\"softness\": -0.3"),
+		),
+		(
+			"a negative depth offset",
+			SMOKE.replace("\"depth_offset\": 0.2", "\"depth_offset\": -0.2"),
+		),
+		(
+			"a lit chip with a depth offset",
+			DEBRIS.replace(r#""type": "lit","#, r#""type": "lit", "depth_offset": 0.1,"#),
+		),
 		("a missing flipbook", FIRE.replace("fx/fire.flipbook", "fx/none.flipbook").replace("PLAYBACK", r#""blend": true"#)),
 	] {
 		let assets = AssetTestStorageBackend::new();

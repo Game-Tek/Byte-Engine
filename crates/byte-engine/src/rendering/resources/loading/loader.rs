@@ -16,9 +16,12 @@ use std::{
 };
 
 use ghi::{
-	submission::command_buffer::CommandBufferRecording as _,
 	context::{Context as _, ContextCreate as _},
 	io::{ResourceIoContext as _, ResourceIoQueue as _, ResourceIoTicket as _},
+	submission::{
+		command_buffer::CommandBufferRecording as _,
+		queue::{FrameRequest, Queue as _, QueueExecution as _},
+	},
 };
 use resource_management::parameters::Parameters;
 use smallvec::SmallVec;
@@ -67,6 +70,14 @@ impl Loader {
 	/// - `batch-window`: Milliseconds a batch collects uploads before the loader submits it. Defaults to 4.
 	pub fn new(device: &GraphicsDevice, parameters: impl Parameters) -> Self {
 		let mut context = device.create_context();
+		let queue = device.copy_queue();
+		context.set_frames_in_flight(ghi::MAX_FRAMES_IN_FLIGHT as u8);
+		let copy_slots = std::array::from_fn(|_| {
+			(
+				context.queue(queue).create_command_buffer(Some("Loader Batch")),
+				context.create_synchronizer(Some("Loader Batch"), false),
+			)
+		});
 		let (staging_buffer, staging, staging_worker) =
 			UploadStagingArena::create(&mut context, STAGING_BYTE_COUNT, "Loader Staging Buffer");
 		// Native I/O stays optional so devices without it still load staged textures.
@@ -90,7 +101,11 @@ impl Loader {
 		Self {
 			batcher: Batcher {
 				context,
-				queue: device.copy_queue(),
+				queue,
+				copy_slots,
+				next_copy_slot: 0,
+				copy_frame_index: 0,
+				in_flight: VecDeque::with_capacity(ghi::MAX_FRAMES_IN_FLIGHT),
 				staging_buffer,
 				staging,
 				io_queue,
@@ -256,12 +271,25 @@ struct NativeRead {
 	reply: oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>,
 }
 
+/// One staged upload's images, staging lease, and reply channel held while its GPU copy batch is in flight.
+type StagedAnswer = (
+	SmallVec<[ghi::ImageHandle; 2]>,
+	StagingLease,
+	oneshot::Sender<SmallVec<[ghi::implementation::DetachedImage; 2]>>,
+);
+
 /// The `Batcher` struct is the running half of a [`Loader`]: it collects uploads, submits them in batches, and
 /// answers the lanes once they landed.
 pub(super) struct Batcher {
 	context: ghi::implementation::Context,
 	/// The copy queue every batch runs on.
 	queue: ghi::QueueHandle,
+	/// Pre-allocated command buffer and synchronizer per ring slot for non-blocking staged copy batches.
+	copy_slots: [(ghi::CommandBufferHandle, ghi::SynchronizerHandle); ghi::MAX_FRAMES_IN_FLIGHT],
+	next_copy_slot: usize,
+	copy_frame_index: u64,
+	/// Submitted staged copy batches awaiting GPU completion, oldest first.
+	in_flight: VecDeque<(usize, SmallVec<[StagedAnswer; 16]>)>,
 	staging_buffer: ghi::BaseBufferHandle,
 	pub(super) staging: Arc<UploadStagingArena>,
 	io_queue: Option<ghi::implementation::ResourceIoQueue>,
@@ -293,7 +321,8 @@ impl Batcher {
 		let mut open = true;
 		loop {
 			// Sleep until a lane uploads while nothing waits; otherwise check again by the next deadline.
-			let request = if self.pending.is_empty() && self.reads.is_empty() {
+			let mut timed_out = false;
+			let request = if self.pending.is_empty() && self.reads.is_empty() && self.in_flight.is_empty() {
 				if !self.cached_files.is_empty() {
 					match requests.recv_timeout(IO_FILE_CACHE_IDLE_TIMEOUT) {
 						Ok(request) => Some(request),
@@ -314,21 +343,27 @@ impl Batcher {
 					Some(request)
 				}
 			} else {
-				// Native reads finish on their own, so they're checked every poll interval.
+				// Native reads and in-flight staged copies finish on their own, so check again by the next deadline.
 				let window_left = self.batch_window.saturating_sub(opened.elapsed());
-				let timeout = match (self.pending.is_empty(), self.reads.is_empty()) {
+				let timeout = match (self.pending.is_empty(), self.reads.is_empty() && self.in_flight.is_empty()) {
 					(true, _) => POLL_INTERVAL,
 					(false, true) => window_left,
 					(false, false) => window_left.min(POLL_INTERVAL),
 				};
 				if !open {
-					// No lane is left to send anything, and a closed channel returns at once; only native reads still run.
-					std::thread::sleep(timeout);
+					// No lane is left to send anything; drain in-flight copies and sleep briefly while native reads run.
+					self.drain_in_flight();
+					if !self.reads.is_empty() {
+						std::thread::sleep(timeout);
+					}
 					None
 				} else {
 					match requests.recv_timeout(timeout) {
 						Ok(request) => Some(request),
-						Err(flume::RecvTimeoutError::Timeout) => None,
+						Err(flume::RecvTimeoutError::Timeout) => {
+							timed_out = true;
+							None
+						}
 						Err(flume::RecvTimeoutError::Disconnected) => {
 							open = false;
 							None
@@ -344,11 +379,20 @@ impl Batcher {
 			}
 
 			self.finish_reads();
+			let in_flight_uploads: usize = self.in_flight.iter().map(|(_, answers)| answers.len()).sum();
 			// Each busy lane waits on at most one upload of its own, so this many uploads means none can join.
-			let every_lane_waits = self.pending.len() + self.reads.len() >= self.busy_lanes.load(Ordering::Acquire);
+			let every_lane_waits =
+				self.pending.len() + self.reads.len() + in_flight_uploads >= self.busy_lanes.load(Ordering::Acquire);
 			let due = opened.elapsed() >= self.batch_window || self.staging.is_exhausted() || every_lane_waits || !open;
 			if !self.pending.is_empty() && due {
 				self.dispatch();
+			}
+			// Retire the oldest in-flight staged copy when staging is exhausted, lanes are waiting on it, no new
+			// requests arrived during the coalesce timeout, or shutdown began.
+			if !self.in_flight.is_empty()
+				&& (self.staging.is_exhausted() || (self.pending.is_empty() && every_lane_waits) || timed_out || !open)
+			{
+				self.retire_oldest();
 			}
 		}
 	}
@@ -408,19 +452,51 @@ impl Batcher {
 		}
 		self.pending = pending;
 
+		if self.in_flight.len() == ghi::MAX_FRAMES_IN_FLIGHT {
+			self.retire_oldest();
+		}
+		let slot = self.next_copy_slot;
+		self.next_copy_slot = (slot + 1) % ghi::MAX_FRAMES_IN_FLIGHT;
+		let frame_index = self.copy_frame_index;
+		self.copy_frame_index += 1;
+		let (command_buffer, synchronizer) = self.copy_slots[slot];
+
 		let (buffer_copies, image_copies) = (&self.buffer_copies, &self.image_copies);
-		self.context.record(self.queue, Some("Loader Batch"), |recording| {
-			recording.copy_buffers(buffer_copies);
-			recording.copy_buffer_to_images(image_copies);
-		});
+		self.context.queue(self.queue).execute(
+			Some(FrameRequest::new(frame_index, synchronizer)),
+			&[],
+			synchronizer,
+			|execution| {
+				execution.record(command_buffer, |recording| {
+					recording.copy_buffers(buffer_copies);
+					recording.copy_buffer_to_images(image_copies);
+				});
+				[]
+			},
+		);
 		self.image_copies.clear();
 		self.buffer_copies.clear();
+		self.in_flight.push_back((slot, answers));
+	}
 
-		// The copies landed, so the staging goes back to the arena and the images can leave the context.
+	/// Waits for the oldest in-flight staged copy batch, releases its staging leases, and answers its lanes.
+	fn retire_oldest(&mut self) {
+		let Some((slot, answers)) = self.in_flight.pop_front() else {
+			return;
+		};
+		let (_, synchronizer) = self.copy_slots[slot];
+		self.context.wait_for_synchronizer(synchronizer);
 		for (images, staging, reply) in answers {
 			drop(staging);
 			let images = images.into_iter().map(|image| self.context.export_image(image)).collect();
 			let _ = reply.send(images);
+		}
+	}
+
+	/// Retires every in-flight staged copy batch in submission order.
+	fn drain_in_flight(&mut self) {
+		while !self.in_flight.is_empty() {
+			self.retire_oldest();
 		}
 	}
 

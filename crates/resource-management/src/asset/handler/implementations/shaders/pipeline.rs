@@ -67,7 +67,7 @@ impl AssetHandler for PipelineAssetHandler {
 						let mut prepared = context.prepare_shader(program, &settings).map_err(fail)?;
 						prepared.link_fragment(producer).map_err(fail)?;
 						let (shader, bytes) = context.compile_prepared(&linked_id, prepared).await.map_err(fail)?;
-						context.store_resource_owned(ProcessedAsset::new(ResourceId::new(&linked_id), shader), bytes).await?;
+						context.store_owned(ProcessedAsset::new(ResourceId::new(&linked_id), shader), bytes).await?;
 						shaders[index] = linked_id;
 					}
 				}

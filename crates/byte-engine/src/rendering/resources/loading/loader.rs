@@ -21,7 +21,7 @@ use ghi::{
 };
 use resource_management::parameters::Parameters;
 use smallvec::SmallVec;
-use utils::Extent;
+use utils::{Extent, r#async::oneshot};
 
 use crate::rendering::{
 	GraphicsDevice,
@@ -31,7 +31,7 @@ use crate::rendering::{
 /// How long a batch collects uploads before the loader submits it, unless staging runs out first.
 const DEFAULT_BATCH_WINDOW: Duration = Duration::from_millis(4);
 /// How often the loader checks native reads while they run.
-const POLL_INTERVAL: Duration = Duration::from_micros(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// The staging capacity that every lane of every pipeline shares.
 const STAGING_BYTE_COUNT: usize = 32 * 1024 * 1024;
 
@@ -51,7 +51,7 @@ pub struct Loader {
 	pub(super) batcher: Batcher,
 	staging_worker: UploadStagingWorker,
 	/// Cloned into every lane, and dropped when the loader starts so the channel closes once the last lane is gone.
-	pub(super) uploads: kanal::AsyncSender<UploadRequest>,
+	pub(super) uploads: flume::Sender<UploadRequest>,
 }
 
 impl Loader {
@@ -80,7 +80,7 @@ impl Loader {
 			.map_or(DEFAULT_BATCH_WINDOW, |milliseconds| {
 				Duration::from_secs_f64(milliseconds / 1000.0)
 			});
-		let (uploads, requests) = kanal::unbounded_async();
+		let (uploads, requests) = flume::unbounded();
 
 		Self {
 			batcher: Batcher {
@@ -225,7 +225,7 @@ pub(super) enum UploadRequest {
 	Staged(StagedUpload),
 	NativeImage {
 		upload: NativeImageUpload,
-		reply: kanal::Sender<Result<ghi::implementation::DetachedImage, String>>,
+		reply: oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>,
 	},
 }
 
@@ -234,7 +234,7 @@ pub(super) struct StagedUpload {
 	pub(super) staging: StagingLease,
 	pub(super) images: SmallVec<[ImageUpload; 2]>,
 	pub(super) buffers: SmallVec<[BufferRegion; 16]>,
-	pub(super) reply: kanal::Sender<SmallVec<[ghi::implementation::DetachedImage; 2]>>,
+	pub(super) reply: oneshot::Sender<SmallVec<[ghi::implementation::DetachedImage; 2]>>,
 }
 
 /// The `NativeRead` struct keeps what one submitted native image upload owns until its ticket is terminal.
@@ -245,7 +245,7 @@ struct NativeRead {
 	ticket: ghi::implementation::ResourceIoTicket,
 	/// The image's name, which reports name the texture by.
 	name: String,
-	reply: kanal::Sender<Result<ghi::implementation::DetachedImage, String>>,
+	reply: oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>,
 }
 
 /// The `Batcher` struct is the running half of a [`Loader`]: it collects uploads, submits them in batches, and
@@ -257,7 +257,7 @@ pub(super) struct Batcher {
 	staging_buffer: ghi::BaseBufferHandle,
 	pub(super) staging: Arc<UploadStagingArena>,
 	io_queue: Option<ghi::implementation::ResourceIoQueue>,
-	requests: kanal::AsyncReceiver<UploadRequest>,
+	requests: flume::Receiver<UploadRequest>,
 	/// How many lanes are loading a resource right now, across every pipeline.
 	pub(super) busy_lanes: Arc<AtomicUsize>,
 	batch_window: Duration,
@@ -279,7 +279,6 @@ impl Batcher {
 	/// thread's answer, not while the GPU copies.
 	fn run(mut self) {
 		let requests = self.requests.clone();
-		let requests = requests.as_sync();
 		let mut opened = Instant::now();
 		let mut open = true;
 		loop {
@@ -301,20 +300,19 @@ impl Batcher {
 				if !open {
 					// No lane is left to send anything, and a closed channel returns at once; only native reads still run.
 					std::thread::sleep(timeout);
-				}
-				match requests.recv_timeout(timeout) {
-					Ok(request) => Some(request),
-					Err(kanal::ReceiveErrorTimeout::Timeout) => None,
-					Err(_) => {
-						open = false;
-						None
+					None
+				} else {
+					match requests.recv_timeout(timeout) {
+						Ok(request) => Some(request),
+						Err(flume::RecvTimeoutError::Timeout) => None,
+						Err(flume::RecvTimeoutError::Disconnected) => {
+							open = false;
+							None
+						}
 					}
 				}
 			};
-			for request in request
-				.into_iter()
-				.chain(std::iter::from_fn(|| requests.try_recv().ok().flatten()))
-			{
+			for request in request.into_iter().chain(requests.try_iter()) {
 				if self.pending.is_empty() {
 					opened = Instant::now();
 				}
@@ -336,7 +334,7 @@ impl Batcher {
 		match request {
 			UploadRequest::Staged(upload) => self.pending.push(upload),
 			UploadRequest::NativeImage { upload, reply } => {
-				if let Err(error) = self.submit_native(upload, reply.clone()) {
+				if let Err((reply, error)) = self.submit_native(upload, reply) {
 					let _ = reply.send(Err(error));
 				}
 			}
@@ -406,7 +404,8 @@ impl Batcher {
 	fn finish_reads(&mut self) {
 		let mut index = 0;
 		while index < self.reads.len() {
-			if self.reads[index].ticket.status() == ghi::io::ResourceIoStatus::Pending {
+			let status = self.reads[index].ticket.status();
+			if status == ghi::io::ResourceIoStatus::Pending {
 				index += 1;
 				continue;
 			}
@@ -418,7 +417,13 @@ impl Batcher {
 				reply,
 			} = self.reads.swap_remove(index);
 			let image = self.context.export_image(image);
-			let result = ticket.wait();
+			// Skip blocking `ticket.wait()` when the command buffer already reported completion; only call `wait()` on
+			// error/cancellation to retrieve the backend error detail.
+			let result = if status == ghi::io::ResourceIoStatus::Complete {
+				Ok(())
+			} else {
+				ticket.wait()
+			};
 			if let Some(queue) = &mut self.io_queue {
 				queue.close_file(file);
 			}
@@ -440,25 +445,32 @@ impl Batcher {
 	fn submit_native(
 		&mut self,
 		upload: NativeImageUpload,
-		reply: kanal::Sender<Result<ghi::implementation::DetachedImage, String>>,
-	) -> Result<(), String> {
+		reply: oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>,
+	) -> Result<(), (oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>, String)> {
 		let name = upload.description.name.as_str();
-		let queue = self.io_queue.as_mut().ok_or_else(|| {
-			format!(
-				"Texture native I/O is unavailable for {name}. The most likely cause is that the device has no native storage queue."
-			)
-		})?;
-		let file = queue
-			.open_file(
-				ghi::io::ResourceIoFileDescriptor::new(&upload.path)
-					.compression(upload.compression)
-					.name(name),
-			)
-			.map_err(|error| {
+		let Some(queue) = self.io_queue.as_mut() else {
+			return Err((
+				reply,
 				format!(
-					"Texture I/O file could not be opened for {name}. The most likely cause is missing or unreadable native backing storage. {error}"
-				)
-			})?;
+					"Texture native I/O is unavailable for {name}. The most likely cause is that the device has no native storage queue."
+				),
+			));
+		};
+		let file = match queue.open_file(
+			ghi::io::ResourceIoFileDescriptor::new(&upload.path)
+				.compression(upload.compression)
+				.name(name),
+		) {
+			Ok(file) => file,
+			Err(error) => {
+				return Err((
+					reply,
+					format!(
+						"Texture I/O file could not be opened for {name}. The most likely cause is missing or unreadable native backing storage. {error}"
+					),
+				));
+			}
+		};
 		let image = self.context.build_image(upload.description.builder());
 		let format = upload.description.format;
 		let requests = upload
@@ -500,8 +512,11 @@ impl Batcher {
 				// Nothing will fill the image or read the file, so free both.
 				queue.close_file(file);
 				drop(self.context.export_image(image));
-				Err(format!(
-					"Texture I/O submission failed for {name}. The most likely cause is an unsupported request or unavailable native queue. {error}"
+				Err((
+					reply,
+					format!(
+						"Texture I/O submission failed for {name}. The most likely cause is an unsupported request or unavailable native queue. {error}"
+					),
 				))
 			}
 		}

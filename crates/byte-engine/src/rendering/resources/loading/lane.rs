@@ -9,12 +9,13 @@ use std::{
 	collections::HashSet,
 	hash::Hash,
 	sync::{
-		Arc, Mutex,
+		Arc,
 		atomic::{AtomicUsize, Ordering},
 	},
 };
 
 use smallvec::SmallVec;
+use utils::{r#async::oneshot, sync::Mutex};
 
 use super::loader::{BufferRegion, ImageUpload, NativeImageUpload, StagedUpload, UploadRequest};
 use super::upload_staging::{StagingLease, UploadStagingArena};
@@ -180,7 +181,7 @@ impl<P: LoadPipeline + ?Sized> Clone for Queues<P> {
 pub struct LoaderLane<P: LoadPipeline + ?Sized> {
 	pipeline: Arc<P>,
 	staging: Arc<UploadStagingArena>,
-	uploads: kanal::AsyncSender<UploadRequest>,
+	uploads: flume::Sender<UploadRequest>,
 	/// Raised while this lane loads a resource, so the loader knows when waiting cannot collect more uploads.
 	busy_lanes: Arc<AtomicUsize>,
 	/// Keys the pipeline's lanes load or loaded. A failed key leaves it so the resource can be requested again.
@@ -257,16 +258,16 @@ impl<P: LoadPipeline> LoaderLane<P> {
 	}
 
 	/// Sends one upload to the loader and waits for its result without blocking other lanes.
-	async fn send<T>(&self, upload: impl FnOnce(kanal::Sender<T>) -> UploadRequest) -> Result<T, LoadError> {
-		let (reply, result) = kanal::bounded_async(1);
+	async fn send<T>(&self, upload: impl FnOnce(oneshot::Sender<T>) -> UploadRequest) -> Result<T, LoadError> {
+		let (reply, result) = oneshot::channel();
 		let stopped = || {
 			LoadError(
 				"The loader stopped before finishing an upload. The most likely cause is that the application is shutting down."
 					.to_string(),
 			)
 		};
-		self.uploads.send(upload(reply.to_sync())).await.map_err(|_| stopped())?;
-		result.recv().await.map_err(|_| stopped())
+		self.uploads.send(upload(reply)).map_err(|_| stopped())?;
+		result.await.map_err(|_| stopped())
 	}
 
 	/// Serves requests until the client is dropped.
@@ -312,13 +313,7 @@ impl<P: LoadPipeline> LoaderLane<P> {
 	/// Returns `false` once the client is gone, so the lane stops.
 	async fn serve(&mut self, Submission { key, request, reload }: Submission<P>) -> bool {
 		// The client and every lane send to the same queues, so coalesce here. A reload still records its key.
-		if !self
-			.registry
-			.lock()
-			.unwrap_or_else(|error| error.into_inner())
-			.insert(key.clone())
-			&& !reload
-		{
+		if !self.registry.lock().insert(key.clone()) && !reload {
 			return true;
 		}
 		let pipeline = self.pipeline.clone();
@@ -326,7 +321,7 @@ impl<P: LoadPipeline> LoaderLane<P> {
 		let result = pipeline.load(request, self).await;
 		self.busy_lanes.fetch_sub(1, Ordering::AcqRel);
 		if result.is_err() {
-			self.registry.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
+			self.registry.lock().remove(&key);
 		}
 		self.results.send((key, result)).await.is_ok()
 	}
@@ -342,7 +337,7 @@ impl<P: LoadPipeline> LoaderLane<P> {
 )]
 pub(super) fn spawn_lanes<P: LoadPipeline>(
 	staging: &Arc<UploadStagingArena>,
-	uploads: &kanal::AsyncSender<UploadRequest>,
+	uploads: &flume::Sender<UploadRequest>,
 	busy_lanes: &Arc<AtomicUsize>,
 	pipeline: P,
 	lane_count: usize,
@@ -430,13 +425,13 @@ mod tests {
 		}
 
 		async fn load(&self, job: Job, lane: &mut LoaderLane<Self>) -> Result<u32, LoadError> {
-			self.log.lock().unwrap().push(Step::Start(job.id));
+			self.log.lock().push(Step::Start(job.id));
 			if let Some(dependency) = job.dependency {
 				lane.request(*dependency);
 			}
 			// A closed gate releases the load too, so a finished test leaves no lane waiting.
 			let _ = job.gate.recv().await;
-			self.log.lock().unwrap().push(Step::Finish(job.id));
+			self.log.lock().push(Step::Finish(job.id));
 			Ok(job.id)
 		}
 	}
@@ -449,7 +444,7 @@ mod tests {
 	) -> (LoaderClient<GatedPipeline>, Vec<LoaderLane<GatedPipeline>>) {
 		// The lanes never stage bytes. Leaking the buffer keeps it alive for as long as any lane holds the arena.
 		let (staging, _worker) = UploadStagingArena::new_for_test(Box::leak(Box::new([0u8; 64])));
-		let (uploads, _) = kanal::unbounded_async();
+		let (uploads, _) = flume::unbounded();
 		let (queues, inbox) = Queues::<GatedPipeline>::new();
 		let (results, result_receiver) = kanal::bounded_async(64);
 		let lanes = spawn_lanes(
@@ -562,7 +557,7 @@ mod tests {
 		/// Returns the jobs that started and didn't finish, in id order.
 		fn running(&self) -> Vec<u32> {
 			let mut running = Vec::new();
-			for step in self.log.lock().unwrap().iter() {
+			for step in self.log.lock().iter() {
 				match *step {
 					Step::Start(id) => running.push(id),
 					Step::Finish(id) => running.retain(|running| *running != id),
@@ -575,7 +570,7 @@ mod tests {
 		/// Returns the most jobs that ran at once so far.
 		fn peak(&self) -> usize {
 			let (mut running, mut peak) = (0, 0);
-			for step in self.log.lock().unwrap().iter() {
+			for step in self.log.lock().iter() {
 				match step {
 					Step::Start(_) => {
 						running += 1;

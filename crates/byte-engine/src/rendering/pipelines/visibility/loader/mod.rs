@@ -64,10 +64,10 @@ use crate::rendering::{Query, Resource};
 pub(crate) const IBL_SPECULAR_LEVEL_COUNT: usize =
 	resource_management::resources::image::IBL_PREFILTERED_SPECULAR_MIP_COUNT as usize;
 
-const VISIBILITY_LANE_COUNT: usize = 4;
+const VISIBILITY_LANE_COUNT: usize = 8;
 /// How many of the [`VISIBILITY_LANE_COUNT`] lanes also load finer mesh levels, full mip chains, and lightmaps, so
 /// the other two are always free for what a scene can't draw without.
-const VISIBILITY_BACKGROUND_LANE_COUNT: usize = 2;
+const VISIBILITY_BACKGROUND_LANE_COUNT: usize = 6;
 /// The largest side, in texels, of the mips a material texture loads before its full chain, so its materials draw
 /// while full chains load. See [`coarse_first_level`].
 const COARSE_TEXTURE_EXTENT: u32 = 128;

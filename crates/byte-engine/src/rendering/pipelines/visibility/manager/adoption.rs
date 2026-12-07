@@ -16,17 +16,9 @@ impl VisibilityPipelineManager {
 	) {
 		let mut events = std::mem::take(&mut self.resource_events);
 		self.loader.update(frame, &mut events);
-		// Every event changes what some instance draws: a mesh, a level, a material, a texture, or a lightmap. A level
-		// that arrives or leaves changes only its own primitive's instances, which are picked again without a rebuild.
-		if events.iter().any(|event| {
-			!matches!(
-				event,
-				VisibilityLoaderEvent::MeshLevelsLoaded { .. } | VisibilityLoaderEvent::MeshLevelsUnavailable { .. }
-			)
-		}) {
-			self.instances_changed();
-		}
-		// Material readiness changes rebuild the material lists once, after every event of the frame.
+		// Only events that change entity or material admission need an instance rebuild; texture mip refinements
+		// rewrite their bindless slot without changing any instance record.
+		let mut instances_changed = false;
 		let mut materials_changed = false;
 		for event in events.drain(..) {
 			match event {
@@ -43,6 +35,7 @@ impl VisibilityPipelineManager {
 					for handle in self.scene.renderables.mesh_ready(key) {
 						self.add_renderable(handle, key, model_of(handle, transforms));
 					}
+					instances_changed = true;
 				}
 				VisibilityLoaderEvent::MeshLevelsLoaded { key, primitives } => {
 					for levels in &primitives {
@@ -92,6 +85,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::CoverageShadersUnavailable { error } => {
 					self.coverage_arms.abandon();
+					instances_changed = true;
 					error!("The coverage shaders of the masked passes are unavailable: {error}");
 				}
 				VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline } => {
@@ -102,6 +96,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::DisplacementShaderUnavailable { error } => {
 					self.displacement_arms.abandon();
+					instances_changed = true;
 					error!("The displacement shader is unavailable: {error}");
 				}
 				VisibilityLoaderEvent::LightingShaderReady {
@@ -141,6 +136,7 @@ impl VisibilityPipelineManager {
 								}
 							}
 							self.refresh_instance_lightmaps();
+							instances_changed = true;
 						}
 						// A lightmap the world stopped naming while it loaded is never bound.
 						None => {
@@ -165,6 +161,7 @@ impl VisibilityPipelineManager {
 					self.terrains.adopt(&id, terrain, &mut changes);
 					self.apply_terrain_changes(&mut changes, transforms);
 					self.terrain_changes = changes;
+					instances_changed = true;
 				}
 				VisibilityLoaderEvent::MeshUnavailable { key, error } => {
 					// Nothing will make the mesh resident, so its renderables stop waiting; creating one again requests it again.
@@ -172,6 +169,9 @@ impl VisibilityPipelineManager {
 					while let Some(handle) = self.scene.renderables.waiter(key) {
 						self.remove_mesh_instance(handle);
 						dropped += 1;
+					}
+					if dropped > 0 {
+						instances_changed = true;
 					}
 					warn!(
 						"Visibility mesh {key:?} could not be loaded, so its {dropped} renderables are not drawn. The most likely cause is a missing or invalid mesh asset. Fix the asset, then create the renderables again. {error}"
@@ -188,6 +188,9 @@ impl VisibilityPipelineManager {
 		self.loader.delete_replaced_images(frame);
 		if materials_changed {
 			self.rebuild_material_lists();
+		}
+		if instances_changed || materials_changed {
+			self.instances_changed();
 		}
 		// The generated environment lights the scene until the scene selects one, from the frame after its first fill, so
 		// nothing reads its maps before they hold light.

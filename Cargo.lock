@@ -256,6 +256,7 @@ dependencies = [
  "facet",
  "facet-json",
  "flate2",
+ "flume",
  "fontdue",
  "half",
  "hashbrown 0.17.1",

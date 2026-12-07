@@ -20,10 +20,16 @@ use crate::io::{
 	validate_source_range,
 };
 
-/// The `ResourceIoQueue` struct owns a Metal I/O command queue and its opened source files.
+/// How many native Metal I/O queues a concurrent [`ResourceIoQueue`] shards across so compressed file
+/// decompression runs in parallel across CPU cores instead of funneling through one serial lane.
+const CONCURRENT_QUEUE_SHARDS: usize = 4;
+
+/// The `ResourceIoQueue` struct owns one or more Metal I/O command queues and their opened source files.
 pub struct ResourceIoQueue {
 	device: Retained<ProtocolObject<dyn mtl::MTLDevice>>,
-	queue: Retained<ProtocolObject<dyn mtl::MTLIOCommandQueue>>,
+	/// One queue for serial mode, or [`CONCURRENT_QUEUE_SHARDS`] round-robin queues for concurrent mode.
+	queues: Vec<Retained<ProtocolObject<dyn mtl::MTLIOCommandQueue>>>,
+	next_queue: usize,
 	/// Source files registered with this queue.
 	files: FileSlots<Retained<ProtocolObject<dyn MTLIOFileHandle>>>,
 	debug_labels: bool,
@@ -68,16 +74,25 @@ impl ResourceIoQueue {
 		}
 
 		let device = context.device.clone();
-		let queue = device
-			.newIOCommandQueueWithDescriptor_error(&native_descriptor)
-			.map_err(|error| ResourceIoError::QueueCreation(native_error_message(&error)))?;
-		if context.settings.debug_labels {
-			queue.setLabel(descriptor.name.map(NSString::from_str).as_deref());
+		let shard_count = match descriptor.queue_type {
+			ResourceIoQueueType::Concurrent => CONCURRENT_QUEUE_SHARDS,
+			ResourceIoQueueType::Serial => 1,
+		};
+		let mut queues = Vec::with_capacity(shard_count);
+		for _ in 0..shard_count {
+			let queue = device
+				.newIOCommandQueueWithDescriptor_error(&native_descriptor)
+				.map_err(|error| ResourceIoError::QueueCreation(native_error_message(&error)))?;
+			if context.settings.debug_labels {
+				queue.setLabel(descriptor.name.map(NSString::from_str).as_deref());
+			}
+			queues.push(queue);
 		}
 
 		Ok(Self {
 			device,
-			queue,
+			queues,
+			next_queue: 0,
 			files: FileSlots::new(),
 			debug_labels: context.settings.debug_labels,
 		})
@@ -237,7 +252,9 @@ impl crate::io::ResourceIoQueue for ResourceIoQueue {
 		if requests.is_empty() {
 			return Err(ResourceIoError::EmptyBatch);
 		}
-		let command_buffer = self.queue.commandBuffer();
+		let queue = &self.queues[self.next_queue];
+		self.next_queue = (self.next_queue + 1) % self.queues.len();
+		let command_buffer = queue.commandBuffer();
 		if self.debug_labels {
 			command_buffer.setLabel(name.map(NSString::from_str).as_deref());
 		}

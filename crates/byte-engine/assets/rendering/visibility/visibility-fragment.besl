@@ -2,12 +2,12 @@ main: fn (
 	input: StageInput,
 	// The mesh stage writes the visibility ID once per primitive; see `VISIBILITY_EMPTY`.
 	pipeline_input: interface {
-		visibility: primitive<u32>,
+		out_visibility: primitive<u32>,
 	},
 ) -> output {
 	visibility: u32,
 } {
 	return {
-		visibility: pipeline_input.visibility,
+		visibility: pipeline_input.out_visibility,
 	};
 }

@@ -6,6 +6,7 @@
 )]
 
 use std::{
+	collections::VecDeque,
 	path::PathBuf,
 	sync::{
 		Arc,
@@ -32,6 +33,10 @@ use crate::rendering::{
 const DEFAULT_BATCH_WINDOW: Duration = Duration::from_millis(4);
 /// How often the loader checks native reads while they run.
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// How long idle native I/O file handles stay cached for back-to-back mip refinements before being closed.
+const IO_FILE_CACHE_IDLE_TIMEOUT: Duration = Duration::from_millis(100);
+/// Maximum number of idle native I/O file handles retained between progressive mip loads.
+const MAX_CACHED_IO_FILES: usize = 160;
 /// The staging capacity that every lane of every pipeline shares.
 const STAGING_BYTE_COUNT: usize = 32 * 1024 * 1024;
 
@@ -94,6 +99,7 @@ impl Loader {
 				batch_window,
 				pending: Vec::new(),
 				reads: Vec::new(),
+				cached_files: VecDeque::new(),
 				image_copies: Vec::new(),
 				buffer_copies: Vec::new(),
 			},
@@ -240,7 +246,9 @@ pub(super) struct StagedUpload {
 /// The `NativeRead` struct keeps what one submitted native image upload owns until its ticket is terminal.
 struct NativeRead {
 	image: ghi::ImageHandle,
-	/// The file the reads come from, closed once they finish so open files don't pile up past the process's limit.
+	/// The file the reads come from, returned to [`Batcher::cached_files`] or closed once they finish.
+	path: PathBuf,
+	compression: ghi::io::ResourceIoCompression,
 	file: ghi::io::ResourceIoFileHandle,
 	ticket: ghi::implementation::ResourceIoTicket,
 	/// The image's name, which reports name the texture by.
@@ -265,6 +273,8 @@ pub(super) struct Batcher {
 	pending: Vec<StagedUpload>,
 	/// Native image reads that haven't finished.
 	reads: Vec<NativeRead>,
+	/// Idle native I/O file handles cached briefly so coarse→full mip loads reuse the opened decompression context.
+	cached_files: VecDeque<(PathBuf, ghi::io::ResourceIoCompression, ghi::io::ResourceIoFileHandle)>,
 	/// Copy lists rebuilt for every batch. They keep their storage so collecting a batch allocates nothing.
 	image_copies: Vec<ghi::BufferImageCopyDescriptor>,
 	buffer_copies: Vec<ghi::BufferCopyDescriptor>,
@@ -284,11 +294,25 @@ impl Batcher {
 		loop {
 			// Sleep until a lane uploads while nothing waits; otherwise check again by the next deadline.
 			let request = if self.pending.is_empty() && self.reads.is_empty() {
-				// Once every lane is gone the channel is closed, so this returns at once.
-				let Ok(request) = requests.recv() else {
-					return;
-				};
-				Some(request)
+				if !self.cached_files.is_empty() {
+					match requests.recv_timeout(IO_FILE_CACHE_IDLE_TIMEOUT) {
+						Ok(request) => Some(request),
+						Err(flume::RecvTimeoutError::Timeout) => {
+							self.close_cached_files();
+							continue;
+						}
+						Err(flume::RecvTimeoutError::Disconnected) => {
+							self.close_cached_files();
+							return;
+						}
+					}
+				} else {
+					// Once every lane is gone the channel is closed, so this returns at once.
+					let Ok(request) = requests.recv() else {
+						return;
+					};
+					Some(request)
+				}
 			} else {
 				// Native reads finish on their own, so they're checked every poll interval.
 				let window_left = self.batch_window.saturating_sub(opened.elapsed());
@@ -411,6 +435,8 @@ impl Batcher {
 			}
 			let NativeRead {
 				image,
+				path,
+				compression,
 				file,
 				ticket,
 				name,
@@ -424,7 +450,9 @@ impl Batcher {
 			} else {
 				ticket.wait()
 			};
-			if let Some(queue) = &mut self.io_queue {
+			if result.is_ok() && self.io_queue.is_some() {
+				self.return_cached_file(path, compression, file);
+			} else if let Some(queue) = &mut self.io_queue {
 				queue.close_file(file);
 			}
 			let result = match result {
@@ -440,14 +468,57 @@ impl Batcher {
 		}
 	}
 
-	/// Creates the image for a native upload, opens its file, and submits one read per mip on the native I/O queue,
-	/// which [`Self::finish_reads`] answers on `reply` once they finish.
+	/// Checks out a cached native file handle for `(path, compression)` if one is idle.
+	fn take_cached_file(
+		&mut self,
+		path: &std::path::Path,
+		compression: ghi::io::ResourceIoCompression,
+	) -> Option<ghi::io::ResourceIoFileHandle> {
+		let index = self
+			.cached_files
+			.iter()
+			.position(|(cached_path, cached_compression, _)| {
+				cached_path == path && *cached_compression == compression
+			})?;
+		self.cached_files.remove(index).map(|(_, _, handle)| handle)
+	}
+
+	/// Keeps a finished native file handle briefly for a follow-up mip refinement, evicting the oldest if at capacity.
+	fn return_cached_file(
+		&mut self,
+		path: PathBuf,
+		compression: ghi::io::ResourceIoCompression,
+		file: ghi::io::ResourceIoFileHandle,
+	) {
+		if self.cached_files.len() >= MAX_CACHED_IO_FILES
+			&& let Some((_, _, oldest)) = self.cached_files.pop_front()
+			&& let Some(queue) = &mut self.io_queue
+		{
+			queue.close_file(oldest);
+		}
+		self.cached_files.push_back((path, compression, file));
+	}
+
+	/// Closes every cached idle native file handle so steady-state execution holds no extra file descriptors.
+	fn close_cached_files(&mut self) {
+		if let Some(queue) = &mut self.io_queue {
+			for (_, _, file) in self.cached_files.drain(..) {
+				queue.close_file(file);
+			}
+		} else {
+			self.cached_files.clear();
+		}
+	}
+
+	/// Creates the image for a native upload, opens its file (or reuses a cached handle), and submits one read per mip
+	/// on the native I/O queue, which [`Self::finish_reads`] answers on `reply` once they finish.
 	fn submit_native(
 		&mut self,
 		upload: NativeImageUpload,
 		reply: oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>,
 	) -> Result<(), (oneshot::Sender<Result<ghi::implementation::DetachedImage, String>>, String)> {
 		let name = upload.description.name.as_str();
+		let cached = self.take_cached_file(&upload.path, upload.compression);
 		let Some(queue) = self.io_queue.as_mut() else {
 			return Err((
 				reply,
@@ -456,20 +527,23 @@ impl Batcher {
 				),
 			));
 		};
-		let file = match queue.open_file(
-			ghi::io::ResourceIoFileDescriptor::new(&upload.path)
-				.compression(upload.compression)
-				.name(name),
-		) {
-			Ok(file) => file,
-			Err(error) => {
-				return Err((
-					reply,
-					format!(
-						"Texture I/O file could not be opened for {name}. The most likely cause is missing or unreadable native backing storage. {error}"
-					),
-				));
-			}
+		let file = match cached {
+			Some(file) => file,
+			None => match queue.open_file(
+				ghi::io::ResourceIoFileDescriptor::new(&upload.path)
+					.compression(upload.compression)
+					.name(name),
+			) {
+				Ok(file) => file,
+				Err(error) => {
+					return Err((
+						reply,
+						format!(
+							"Texture I/O file could not be opened for {name}. The most likely cause is missing or unreadable native backing storage. {error}"
+						),
+					));
+				}
+			},
 		};
 		let image = self.context.build_image(upload.description.builder());
 		let format = upload.description.format;
@@ -501,6 +575,8 @@ impl Batcher {
 			Ok(ticket) => {
 				self.reads.push(NativeRead {
 					image,
+					path: upload.path,
+					compression: upload.compression,
 					file,
 					ticket,
 					name: upload.description.name,

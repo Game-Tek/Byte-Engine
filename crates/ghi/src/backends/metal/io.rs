@@ -20,14 +20,16 @@ use crate::io::{
 	validate_source_range,
 };
 
-/// How many native Metal I/O queues a concurrent [`ResourceIoQueue`] shards across so compressed file
-/// decompression runs in parallel across CPU cores instead of funneling through one serial lane.
-const CONCURRENT_QUEUE_SHARDS: usize = 4;
+/// Maximum number of native Metal I/O queues a concurrent [`ResourceIoQueue`] shards across so compressed file
+/// decompression scales across CPU cores instead of funneling through one serial lane.
+const MAX_CONCURRENT_QUEUE_SHARDS: usize = 8;
+/// Fallback shard count if [`std::thread::available_parallelism`] is unavailable.
+const DEFAULT_CONCURRENT_QUEUE_SHARDS: usize = 4;
 
 /// The `ResourceIoQueue` struct owns one or more Metal I/O command queues and their opened source files.
 pub struct ResourceIoQueue {
 	device: Retained<ProtocolObject<dyn mtl::MTLDevice>>,
-	/// One queue for serial mode, or [`CONCURRENT_QUEUE_SHARDS`] round-robin queues for concurrent mode.
+	/// One queue for serial mode, or up to [`MAX_CONCURRENT_QUEUE_SHARDS`] round-robin queues for concurrent mode.
 	queues: Vec<Retained<ProtocolObject<dyn mtl::MTLIOCommandQueue>>>,
 	next_queue: usize,
 	/// Source files registered with this queue.
@@ -75,7 +77,10 @@ impl ResourceIoQueue {
 
 		let device = context.device.clone();
 		let shard_count = match descriptor.queue_type {
-			ResourceIoQueueType::Concurrent => CONCURRENT_QUEUE_SHARDS,
+			ResourceIoQueueType::Concurrent => std::thread::available_parallelism()
+				.map_or(DEFAULT_CONCURRENT_QUEUE_SHARDS, |cores| {
+					cores.get().clamp(1, MAX_CONCURRENT_QUEUE_SHARDS)
+				}),
 			ResourceIoQueueType::Serial => 1,
 		};
 		let mut queues = Vec::with_capacity(shard_count);

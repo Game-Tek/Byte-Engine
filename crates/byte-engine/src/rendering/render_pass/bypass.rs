@@ -19,11 +19,6 @@ pub(crate) struct ImageBypassPass {
 impl ImageBypassPass {
 	const TILE_PIPELINE: &'static str = "byte_engine/rendering/blit/image-tile.pipeline";
 
-	/// Starts the shared tile copy shader before a sink needs its forwarding pass.
-	pub(crate) fn request_pipeline(manager: &crate::rendering::PipelineManagerClient) {
-		manager.request_pipeline(Self::TILE_PIPELINE);
-	}
-
 	/// Creates a tile copy from the pass input to the destination target that downstream passes or presentation consume.
 	///
 	/// The destination needs [`simple_tile::output_uses`], which `RenderPassBuilder::create_main_render_target`

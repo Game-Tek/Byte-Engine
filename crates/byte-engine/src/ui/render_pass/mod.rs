@@ -357,7 +357,6 @@ impl UiRenderPass {
 		// Sinks are created after this request, so whether one has a scene under the UI is not known yet.
 		let layer_composite_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/layer-composite.pipeline");
 		let layer_over_pipeline = pipeline_manager.request_pipeline(LAYER_OVER_PIPELINE);
-		crate::rendering::render_pass::bypass::ImageBypassPass::request_pipeline(pipeline_manager);
 		[
 			pipeline,
 			clear_pipeline,
@@ -542,7 +541,13 @@ impl UiRenderPass {
 				.into()
 		});
 		let main_attachment_image: ghi::BaseImageHandle = main_attachment.into();
-		let scene_image = scene;
+		// On platforms with tile functions, a direct-to-drawable swapchain is created without `Uses::Storage` and
+		// cannot be bound into compute descriptor sets. Fall back to layer-only blur resolution while keeping
+		// `Presentation::Over` blending directly onto the swapchain render target.
+		let scene_image = match scene {
+			Some(ghi::ImageOrSwapchain::Swapchain(_)) if context.supports_tile_functions() => None,
+			other => other,
+		};
 		// Without a scene the composites place the layer over black, so their sets have no scene binding.
 		let (composite_layer, composite_pipeline) = match scene_image {
 			Some(_) => (UI_COMPOSITE_LAYER, scene_composite_pipeline),

@@ -233,6 +233,7 @@ fn direct_texture_selection_excludes_environment_images() {
 		format: Formats::RGBA8,
 		gamma: Gamma::Linear,
 		extent: [4, 4, 0],
+		array_layers: 1,
 		mip_count: 1,
 		cpu_readable: false,
 		ibl: None,

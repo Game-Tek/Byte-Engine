@@ -1776,8 +1776,9 @@ fn is_gpu_texture(policy: ResourceGpuCompressionPolicy, class: &str, metadata: &
 		&& crate::from_slice::<crate::resources::image::Image>(metadata).is_ok_and(|image| {
 			image.ibl.is_none()
 				&& !image.cpu_readable
+				// DirectStorage blocks address one layer's rows, so layered images keep a CPU encoding there.
 				&& (policy != ResourceGpuCompressionPolicy::DirectStorageGDeflate
-					|| crate::resource::gpu_payload::supports_format(image.format))
+					|| (crate::resource::gpu_payload::supports_format(image.format) && image.array_layers <= 1))
 		})
 }
 

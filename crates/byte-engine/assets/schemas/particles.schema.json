@@ -38,7 +38,20 @@
           "description": "The quad each particle draws as. Streaks and billboards need emissive shading; chips need lit shading.",
           "oneOf": [{ "$ref": "#/$defs/streak" }, { "$ref": "#/$defs/billboard" }, { "$ref": "#/$defs/chip" }]
         },
-        "shading": { "description": "Where a particle's color comes from.", "oneOf": [{ "$ref": "#/$defs/emissive" }, { "$ref": "#/$defs/lit" }] }
+        "shading": { "description": "Where a particle's color comes from.", "oneOf": [{ "$ref": "#/$defs/emissive" }, { "$ref": "#/$defs/lit" }] },
+        "flipbook": {
+          "description": "A flipbook whose frames animate each particle's sprite. Needs the billboard shape and emissive shading.",
+          "type": "object",
+          "required": ["asset"],
+          "additionalProperties": false,
+          "properties": {
+            "asset": { "description": "The flipbook's asset ID: a .flipbook, .mov, or .mp4 file.", "type": "string", "minLength": 1 },
+            "playback": { "description": "life plays the flipbook once over each particle's life; rate plays it at its frames per second and loops.", "enum": ["life", "rate"], "default": "life" },
+            "random_start": { "description": "With rate playback, starts each particle at one of 256 evenly spaced points in the flipbook.", "type": "boolean", "default": false },
+            "blend": { "description": "Cross-fades between a frame and the next.", "type": "boolean", "default": true },
+            "opacity": { "description": "How much a frame's alpha hides what's behind the particle, from 0 to 1.", "type": "number", "minimum": 0, "maximum": 1, "default": 0 }
+          }
+        }
       }
     }
   },

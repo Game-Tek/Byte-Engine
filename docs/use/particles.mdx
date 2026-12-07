@@ -110,6 +110,54 @@ Lit chips are opaque and take the light of the scene's sun and environment, so t
 they came from. The `collide` module bounces them off what the camera sees, so chips that leave the view, or fall
 behind something that hides the floor, fall through it.
 
+## Animate particles with a video
+
+To play a filmed or simulated effect, such as a dust puff or an explosion, on each particle, give a billboard system
+a flipbook. Export the effect from your tool as a `.mov` with alpha, put it beside the `.particles` file, and name it
+in `render.flipbook`:
+
+```json
+{
+	"$schema": "byte_engine/schemas/particles.schema.json",
+	"capacity": 64,
+	"lifetime": [2.1, 2.1],
+	"spawn": { "rate": 0, "burst": 1 },
+	"initialize": [],
+	"render": {
+		"shape": { "type": "billboard", "size": 0.9 },
+		"shading": { "type": "emissive", "color": [{ "age": 0.0, "radiance": [2.6, 2.5, 2.3] }] },
+		"flipbook": { "asset": "Powder_Hits_03.mov", "playback": "life", "opacity": 0.9 }
+	}
+}
+```
+
+With `life` playback, each particle plays the whole clip once over its life, so set `lifetime` to the clip's length
+to play it at its own speed. Use `rate` playback with `random_start` for a looping effect such as fire, where
+particles shouldn't all show the same frame.
+
+Pick the export codec for the platforms that bake your assets:
+
+- **PNG** keeps alpha and bakes on every platform. Choose it when you can.
+- **ProRes 4444** keeps alpha but bakes only on macOS.
+- **H.264** and **High Efficiency Video Coding (HEVC)** bake on macOS and Windows, but Windows drops alpha, so use them for opaque effects.
+
+Tag the video Rec. 709 or sRGB, so its colors arrive unchanged.
+
+The particle emits the frame's color times its `radiance`, so match the radiance to the scene's light: about 2.5 nits
+for a white surface under a 10 lux sun. Raise `opacity` toward 1 for dust and smoke that hide what's behind them, and
+leave it at 0 for fire and sparks that only add light.
+
+A long or large clip bakes slowly. To keep part of the clip, change its rate, or store smaller frames, add a
+`flipbook` key to the video's sidecar, such as `Powder_Hits_03.mov.bead`:
+
+```json
+{ "flipbook": { "start": 0, "end": 30, "frames_per_second": 24, "max_extent": 256 } }
+```
+
+The billboard keeps the frame's aspect ratio: it's `size` wide and as tall as the frame's shape makes it. For every
+setting and the codecs each platform bakes, see [Flipbooks](/docs/reference/particles#flipbooks) and
+[Video files](/docs/reference/assets#video-files).
+
 ## Rust API
 
 - [`rendering` module](/docs/api/latest/byte_engine/rendering)

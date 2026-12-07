@@ -60,6 +60,32 @@ never lands on what a chip drawn later would hide.
 
 Lit particles draw after the scene pipeline, so they get no shadows, local lights, or ambient occlusion.
 
+## Flipbooks
+
+A flipbook's frames are the layers of one `BC7SRGB` texture array with premultiplied alpha. One array lets every
+particle show its own frame, and lets a fragment cross-fade between two frames, from one binding. A video decoder
+can't do either: it hands out frames in order for one stream. The bake decodes the video once, so the GPU never runs
+a video decoder.
+
+The system's bake bakes the flipbook first and builds the frame count, the rate, and the frame aspect ratio into the
+generated stages as constants. The vertex stage turns the particle's age, or its seconds alive plus its random byte,
+into a frame position and passes the two layers and the blend fraction to the fragment as flat interface values. No
+particle record field stores a frame. The billboard's height is its `size` times the frame's aspect ratio.
+
+The fragment samples the array at draw binding 3, the binding lit systems use for `irradiance`. Validation allows a
+flipbook only on emissive systems, so the two never meet. A stage numbers its bindings from 0, so the fragment also
+declares the shared bindings 0 to 2. The vertex stage declares the flipbook too, without reading it, so both stages
+describe the same descriptor set and the pipeline merges them into one.
+
+The renderer samples the array with its own sampler, which reaches every mip. The shared particle sampler stops at
+mip 0.
+
+Video sources decode in `processing/processors/video`. A PNG track decodes on every platform: the QuickTime sample
+table locates each frame, and the `image` crate decodes it. Other codecs go to AVFoundation on macOS or Media
+Foundation on Windows. Each reader returns straight-alpha RGBA8 frames one at a time. The frame layer in
+`processing/processors/flipbook.rs` picks, scales, and premultiplies them, and `ImageProcessor::process_layers_in`
+compresses them into one layered image.
+
 ## Motion
 
 Lit particles write motion in the same units and convention as the visibility pipeline's `Velocity`: render pixels,
@@ -100,6 +126,9 @@ that frame.
   it which optional bindings a system has.
 - A shape works only with the shading the reference pairs it with. Validation rejects every other pair before the
   generator runs.
+- A flipbook's vertex and fragment stages declare identical draw bindings. A binding only the fragment declares splits
+  the set, and the pipeline fails to adopt with a duplicate binding name.
+- Flipbook frames are stored premultiplied, and the fragment never multiplies color by alpha again.
 
 ## Tests
 
@@ -108,3 +137,9 @@ The tests in the asset handler's `particles/tests.rs` bake systems and run their
 - `new_particles_pack_their_slot_and_a_random_byte` guards the packed layout.
 - `colliding_particles_bounce_off_the_depth_surface` guards the collision response against a flat depth image.
 - `systems_that_cannot_run_are_rejected` guards validation, including the shape and shading pairs.
+- `a_flipbook_system_bakes_its_flipbook_and_draw_stages_that_link` bakes each playback mode and checks that the
+  generated stages lex and link.
+
+The video readers' tests in `processing/processors/video` write their clips at test time: PNG tracks on every
+platform, and ProRes 4444 and H.264 through AVAssetWriter on macOS. Media Foundation has no test that runs on
+Windows yet.

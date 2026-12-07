@@ -136,6 +136,8 @@ pub struct ImageDescription {
 	pub format: ghi::Formats,
 	pub extent: Extent,
 	pub mip_levels: u32,
+	/// How many same-sized layers the image holds, such as a flipbook's frames. Ignored when [`Self::cube`] is set.
+	pub array_layers: u32,
 	/// Whether the image has six layers that shaders sample as a cube.
 	pub cube: bool,
 }
@@ -152,7 +154,13 @@ impl ImageDescription {
 		.name(&self.name)
 		.extent(self.extent)
 		.mip_levels(self.mip_levels);
-		if self.cube { builder.cube_compatible() } else { builder }
+		if self.cube {
+			builder.cube_compatible()
+		} else if self.array_layers > 1 {
+			builder.array_layers(std::num::NonZeroU32::new(self.array_layers))
+		} else {
+			builder
+		}
 	}
 }
 
@@ -203,6 +211,8 @@ pub struct NativeImageRegion {
 	/// The physical offset and size of the region's independent block, for APIs that load blocks.
 	pub stored: Option<(u64, usize)>,
 	pub mip_level: u32,
+	/// The layer the region fills.
+	pub array_layer: u32,
 	/// The first texel row of the mip the region fills.
 	pub first_row: u32,
 	/// The texels the region fills, starting at `first_row`.
@@ -464,7 +474,7 @@ impl Batcher {
 				Ok(ghi::io::ResourceIoImageLoad::new(
 					source,
 					image,
-					0,
+					region.array_layer,
 					region.mip_level,
 					region.extent,
 					layout.bytes_per_row,

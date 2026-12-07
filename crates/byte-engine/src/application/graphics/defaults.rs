@@ -326,6 +326,7 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	asset_manager.add_asset_handler(PipelineAssetHandler);
 	asset_manager.add_asset_handler(FusionAssetHandler);
 	asset_manager.add_asset_handler(FlipbookAssetHandler);
+	asset_manager.add_asset_handler(VideoFlipbookAssetHandler);
 	asset_manager.add_asset_handler(LevelAssetHandler::default());
 	asset_manager.add_asset_handler(PrefabAssetHandler);
 	asset_manager.add_asset_handler(AudioGraphAssetHandler);
@@ -385,7 +386,7 @@ use resource_management::{
 			environment::EnvironmentMapAssetHandler,
 			images::exr::EXRAssetHandler,
 			models::fbx::FBXAssetHandler,
-			images::flipbook::FlipbookAssetHandler,
+			images::flipbook::{FlipbookAssetHandler, VideoFlipbookAssetHandler},
 			font::FontAssetHandler,
 			shaders::fusion::FusionAssetHandler,
 			models::gltf::GLTFAssetHandler,

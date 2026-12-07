@@ -44,7 +44,7 @@ pub async fn load_texture<P: LoadPipeline>(
 	lane: &LoaderLane<P>,
 ) -> Result<ghi::implementation::DetachedImage, LoadError> {
 	let failed = |stage: &str, error: &dyn std::fmt::Display| LoadError(format!("Texture {stage} failed for {name}. {error}"));
-	// The baker writes 2D images whose mip count fits their extent.
+	// The baker writes 2D images, each with one or more layers, whose mip count fits their extent.
 	let image = reference.resource();
 	let [width, height, _] = image.extent;
 	let mip_count = image.mip_count.max(1);
@@ -57,12 +57,14 @@ pub async fn load_texture<P: LoadPipeline>(
 		extent: Extent::rectangle(width, height).mip(first_level),
 		mip_count: mip_count - first_level,
 		first_level,
+		layers: image.array_layers.max(1),
 	};
 	let description = ImageDescription {
 		name: name.to_owned(),
 		format: metadata.format,
 		extent: metadata.extent,
 		mip_levels: metadata.mip_count,
+		array_layers: metadata.layers,
 		cube: false,
 	};
 
@@ -107,6 +109,8 @@ struct TextureMetadata {
 	mip_count: u32,
 	/// The resource mip that becomes the image's base level, which names the stream each image level reads.
 	first_level: u32,
+	/// The image's layers. Each level's stream holds every layer, compact and in layer order.
+	layers: u32,
 }
 
 /// The `NativeTextureUpload` struct retains a persisted GPU source and the reference whose stream table locates each mip.
@@ -136,23 +140,28 @@ impl NativeTextureUpload {
 		let mut regions = SmallVec::new();
 		for mip_level in 0..metadata.mip_count {
 			let name = MipStreamName::new(metadata.first_level + mip_level);
-			let decoded_offset = match self.reference.streams() {
+			let (decoded_offset, level_size) = match self.reference.streams() {
 				Some(streams) => streams
 					.iter()
 					.find(|stream| stream.name() == name.as_str())
-					.map(StreamDescription::offset)
+					.map(|stream| (stream.offset(), stream.size()))
 					.ok_or(TexturePreparationError::Streams)?,
-				// Only a single-level resource may store its one level without a stream table.
-				None if metadata.mip_count == 1 && metadata.first_level == 0 => 0,
+				// Only a single-level, single-layer resource may store its one level without a stream table.
+				None if metadata.mip_count == 1 && metadata.first_level == 0 && metadata.layers == 1 => (0, 0),
 				None => return Err(TexturePreparationError::Streams),
 			};
-			regions.push(NativeImageRegion {
-				file_offset: decoded_offset,
-				stored: None,
-				mip_level,
-				first_row: 0,
-				extent: metadata.extent.mip(mip_level),
-			});
+			// A level's stream holds its layers compact and back to back, so each layer starts a layer's size later.
+			let layer_size = level_size / metadata.layers as usize;
+			for array_layer in 0..metadata.layers {
+				regions.push(NativeImageRegion {
+					file_offset: decoded_offset + array_layer as usize * layer_size,
+					stored: None,
+					mip_level,
+					array_layer,
+					first_row: 0,
+					extent: metadata.extent.mip(mip_level),
+				});
+			}
 		}
 		Ok(regions)
 	}
@@ -188,6 +197,8 @@ fn block_regions(
 			file_offset: 0,
 			stored: Some((block.stored_offset, block.stored_size as usize)),
 			mip_level,
+			// The store keeps layered images out of block-addressed payloads, so every block fills layer 0.
+			array_layer: 0,
 			first_row: block.row_origin,
 			extent: Extent::rectangle(extent.width(), block.row_count),
 		});
@@ -324,7 +335,8 @@ async fn prepare_staged_texture(
 	let mut layouts = SmallVec::<[TextureUploadLayout; 16]>::new();
 	let mut upload_byte_count = 0usize;
 	for level in 0..metadata.mip_count {
-		let layout = TextureUploadLayout::new(metadata.format, metadata.extent.mip(level), 1, upload_byte_count)
+		let layout =
+			TextureUploadLayout::new(metadata.format, metadata.extent.mip(level), metadata.layers as usize, upload_byte_count)
 			.ok_or(TexturePreparationError::Layout)?;
 		upload_byte_count = upload_byte_count
 			.checked_add(layout.copy.padded_size)
@@ -463,6 +475,7 @@ mod tests {
 			extent: Extent::rectangle(16, 8).mip(first_level),
 			mip_count: 3 - first_level,
 			first_level,
+			layers: 1,
 		}
 	}
 

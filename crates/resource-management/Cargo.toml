@@ -83,8 +83,16 @@ sysinfo = { version = "0.37.2", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 shaderc = "0.10.1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Video sources decode through AVFoundation, which uses VideoToolbox's hardware decoders where the codec allows.
+objc2 = "0.6.3"
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-av-foundation = { version = "0.3.2", features = ["AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVMediaFormat", "AVVideoSettings", "objc2-core-foundation", "objc2-core-media", "objc2-core-video"] }
+objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime", "CMFormatDescription", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D_Dxc", "Win32_System_Com"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D_Dxc", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 
 [lints]
 workspace = true
@@ -92,6 +100,11 @@ workspace = true
 [dev-dependencies]
 # The BELD tests bake with the engine's default setup, as an application's BELD does.
 byte-engine = { path = "../byte-engine" }
+
+# Tests write their video fixtures with AVAssetWriter instead of keeping video files in the repository.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-av-foundation = { version = "0.3.2", features = ["AVAssetWriter", "AVAssetWriterInput"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFDictionary"] }
 
 [[test]]
 name = "beld_bake"

@@ -95,7 +95,8 @@ the store's image compression is on, a plain image resource, one without
 image-based lighting data and not marked
 [`cpu_readable`](/docs/reference/assets#settings), skips CPU compression and is stored in the store's GPU
 encoding instead: Metal I/O LZ4 or DirectStorage GDeflate. DirectStorage can't load three-channel formats, so
-`RGB8` and `RGB16` images keep a CPU encoding in a DirectStorage store. Reading a GPU-encoded resource through a CPU
+`RGB8` and `RGB16` images keep a CPU encoding in a DirectStorage store, and so do images with more than one
+layer. Reading a GPU-encoded resource through a CPU
 target fails. In files mode, a payload file whose length differs from the recorded stored size is treated as corrupt
 and isn't read.
 
@@ -183,11 +184,11 @@ has none.
 | `Material` | Its shaders and every image a parameter's value links. |
 | `Level`, `Prefab` | Every prefab its instances place, then every resource its payloads reference, each as stored. |
 | `Animation` | Its skeleton. |
-| `Flipbook` | Its images. |
+| `Flipbook` | Its frame image. |
 | `MotionDatabase` | Its clips. |
 | `Lightmap` | Its image. |
 | `Pipeline` | Its shaders, then, for a fused pipeline, its step pipelines. |
-| `ParticleSystem` | Its simulate and draw pipelines. |
+| `ParticleSystem` | Its simulate and draw pipelines, then its flipbook. |
 | Every other class | None. |
 
 ## Version marker
@@ -211,15 +212,15 @@ incompatible and leaves the directory unchanged in every build.
 | Class | Model | Payload | Streams | Dependencies |
 | --- | --- | --- | --- | --- |
 | `Audio` | Bit depth of 8, 16, 24, or 32; channel count; sample rate; frame count. | Interleaved little-endian PCM. | None | None |
-| `Image` | Format, gamma, extent, mip count, whether the texels stay readable by the application, optional image-based lighting maps, optional photometry. | Texels. | `mip[N]` per level; `ibl.diffuse_irradiance.mip[0]` and `ibl.prefiltered_specular.mip[0..8)` for environment maps. | None |
+| `Image` | Format, gamma, extent, layer count, mip count, whether the texels stay readable by the application, optional image-based lighting maps, optional photometry. | Texels. | `mip[N]` per level, holding every layer of that level in layer order; `ibl.diffuse_irradiance.mip[0]` and `ibl.prefiltered_specular.mip[0..8)` for environment maps. | None |
 | `Font` | None. | The TrueType or OpenType font file. | None | None |
 | `Lut` | One- or three-dimensional, size, domain minimum and maximum. | Little-endian float RGB triplets, `size` or `size³` of them. | None | None |
 | `Pipeline` | Name and kind: `compute`, `raster`, `tile`, or `fused`, which also lists its step pipelines. | None | None | Its shaders, by ID. |
-| `ParticleSystem` | Capacity, longest life, rate, burst, simulate and draw pipeline IDs. | None | None | Its pipelines and shaders. |
+| `ParticleSystem` | Capacity, longest life, rate, burst, simulate and draw pipeline IDs, optional flipbook. | None | None | Its pipelines and shaders, and its flipbook. |
 | `Shader` | ID, stage, interface, and artifact kind. | The compiled artifact. | None | None |
 | `ShaderVariants` | For each variant, its specialization constants sorted by ID, and the byte offset and size of its DXIL. | The DXIL of every variant, one after another. | None | None |
 | `SpecializedShaders` | The IDs of the shaders a `ShaderVariants` is stored for, in ascending order. | None | None | None |
-| `Flipbook` | Frames per second and images. | None | None | Its images. |
+| `Flipbook` | Frames per second and the frame image, whose layers are the frames and whose layer count is the frame count. | None | None | Its frame image. |
 | `Material` | Double-sidedness, alpha mode, coverage, shaders, render model, parameters; an image parameter holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its shaders; parameter images are linked, not loaded with it. |
 | `Variant` | Parent material, variable values, alpha mode; an image value holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its material; images are linked, not loaded with it. |
 | `Mesh` | Optional skeleton, skin bindings, vertex components, streams, material variants by reference, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
@@ -231,7 +232,8 @@ incompatible and leaves the directory unchanged in every build.
 Image formats: `BC5`, `BC5SNORM`, `RG8`, `RG16`, `R16F`, `RGB8`, `RGBA8`,
 `BC7`, `RGB16`, `RGBA16`, `BC7SRGB`, `RGBA16F`, and `RGBA8SRGB`, with linear
 or sRGB gamma. An environment map is an image with image-based lighting maps;
-there is no separate class.
+there is no separate class. An image has one layer unless it holds a
+flipbook's frames.
 
 Shader stages: vertex, fragment, compute, task, mesh, ray generation, closest
 hit, any hit, intersection, miss, and callable. Artifacts: SPIR-V, HLSL, MSL,

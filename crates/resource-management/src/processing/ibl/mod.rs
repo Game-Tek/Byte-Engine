@@ -116,6 +116,7 @@ async fn store_baked_image(
 		format: Formats::RGBA16F,
 		gamma: Gamma::Linear,
 		extent: baked.root_extent,
+		array_layers: 1,
 		mip_count: 1,
 		cpu_readable: false,
 		ibl: Some(baked.ibl),

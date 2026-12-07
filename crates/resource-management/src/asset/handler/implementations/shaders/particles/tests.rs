@@ -3,12 +3,14 @@
 use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Texture, Value};
 
 use super::{ParticleSystemAssetHandler, generator, schema::ParticleSystemSource};
+use crate::asset::handler::implementations::images::flipbook::FlipbookAssetHandler;
 use crate::{
 	asset::{manager::AssetManager, storage_backend::tests::TestStorageBackend as AssetTestStorageBackend},
 	r#async,
 	resource::{resource_manager::ResourceManager, storage_backend::MemoryStorageBackend},
 	resources::{
 		shading::material::{Shader, ShaderArtifact, ShaderInterface},
+		image::flipbook::Flipbook,
 		shading::particle_system::ParticleSystem,
 		shading::pipeline::{Format, Pipeline, PipelineKind},
 	},
@@ -102,7 +104,39 @@ fn asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBacken
 	let mut asset_manager = AssetManager::new(assets, resources);
 	asset_manager.set_shader_compiler(LinkingCompiler);
 	asset_manager.add_asset_handler(ParticleSystemAssetHandler);
+	asset_manager.add_asset_handler(FlipbookAssetHandler);
 	asset_manager
+}
+
+/// Fire that animates its billboards with a flipbook, `PLAYBACK` replaced by the playback fields under test.
+const FIRE: &str = r#"{
+	"capacity": 256,
+	"lifetime": [1.0, 2.0],
+	"initialize": [{ "type": "sphere", "radius": 0.2 }],
+	"render": {
+		"shape": { "type": "billboard", "size": 0.5 },
+		"shading": { "type": "emissive", "color": [{ "age": 0.0, "radiance": [4.0, 2.0, 1.0] }] },
+		"flipbook": { "asset": "fx/fire.flipbook", PLAYBACK }
+	}
+}"#;
+
+/// Encodes a solid 4×4 RGBA8 PNG to stand in for one flipbook frame.
+fn frame_png() -> Vec<u8> {
+	crate::asset::handler::implementations::models::gltf::generated_rgba8_png(4, 4, &[255, 128, 0, 200].repeat(16))
+}
+
+/// Returns assets holding a three-frame `fx/fire.flipbook` and the fire system with `playback`.
+fn fire_assets(playback: &str) -> AssetTestStorageBackend {
+	let assets = AssetTestStorageBackend::new();
+	for frame in ["fx/fire0.png", "fx/fire1.png", "fx/fire2.png"] {
+		assets.add_file(frame, &frame_png());
+	}
+	assets.add_file(
+		"fx/fire.flipbook",
+		br#"{ "frames_per_second": 24, "images": ["fx/fire0.png", "fx/fire1.png", "fx/fire2.png"] }"#,
+	);
+	assets.add_file("effects/fire.particles", FIRE.replace("PLAYBACK", playback).as_bytes());
+	assets
 }
 
 /// Verifies requesting one generated pipeline bakes the whole system, and that its pipelines name its shaders. The
@@ -144,6 +178,7 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 			simulate_pipeline: "effects/sparks.particles#simulate".to_string(),
 			draw_pipeline: "effects/sparks.particles#draw".to_string(),
 			motion_draw_pipeline: None,
+			flipbook: None,
 		}
 	);
 
@@ -210,6 +245,35 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 	}
 }
 
+/// Verifies a flipbook system bakes its flipbook first and names it, and that every playback generates draw stages
+/// that link.
+#[r#async::test]
+async fn a_flipbook_system_bakes_its_flipbook_and_draw_stages_that_link() {
+	for playback in [
+		r#""playback": "life""#,
+		r#""playback": "life", "blend": false"#,
+		r#""playback": "rate", "random_start": true, "opacity": 1.0"#,
+		r#""playback": "rate", "blend": false"#,
+	] {
+		let manager = asset_manager(fire_assets(playback), MemoryStorageBackend::new());
+		manager
+			.bake("effects/fire.particles")
+			.await
+			.unwrap_or_else(|error| panic!("fire with {playback} should bake: {error:?}"));
+		let resources = ResourceManager::from_boxed(manager.into_storage().1);
+		let system = resources
+			.request::<ParticleSystem>("effects/fire.particles")
+			.await
+			.expect("the baked particle system should be requested");
+		assert_eq!(system.resource().flipbook.as_deref(), Some("fx/fire.flipbook"));
+		let flipbook = resources
+			.request::<Flipbook>("fx/fire.flipbook")
+			.await
+			.expect("the system's flipbook should be baked");
+		assert_eq!(flipbook.resource().image.resource().array_layers, 3);
+	}
+}
+
 /// Verifies systems the kernels cannot run fail to bake instead of producing broken shaders.
 #[r#async::test]
 async fn systems_that_cannot_run_are_rejected() {
@@ -236,6 +300,13 @@ async fn systems_that_cannot_run_are_rejected() {
 			DEBRIS.replace("\"restitution\": 0.5", "\"restitution\": 1.5"),
 		),
 		("chips that grow smaller", DEBRIS.replace("[0.01, 0.03]", "[0.03, 0.01]")),
+		(
+			"a flipbook on a streak",
+			FIRE.replace(r#""type": "billboard", "size": 0.5"#, r#""type": "streak", "width": 0.01, "stretch": 0.02"#)
+				.replace("PLAYBACK", r#""playback": "life""#),
+		),
+		("an opacity above 1", FIRE.replace("PLAYBACK", r#""opacity": 1.5"#)),
+		("a missing flipbook", FIRE.replace("fx/fire.flipbook", "fx/none.flipbook").replace("PLAYBACK", r#""blend": true"#)),
 	] {
 		let assets = AssetTestStorageBackend::new();
 		assets.add_file("bad.particles", source.as_bytes());

@@ -120,6 +120,7 @@ pub(crate) async fn load_environment_maps<P: LoadPipeline>(
 			format,
 			extent,
 			mip_levels,
+			array_layers: 6,
 			cube: true,
 		},
 		regions,

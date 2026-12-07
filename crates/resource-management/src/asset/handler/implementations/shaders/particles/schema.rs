@@ -88,6 +88,44 @@ pub(crate) enum UpdateModule {
 pub(crate) struct RenderSource {
 	pub(crate) shape: Shape,
 	pub(crate) shading: Shading,
+	/// A flipbook whose frames animate each particle's sprite, or `None` for the shape's analytic coverage.
+	#[serde(default)]
+	pub(crate) flipbook: Option<FlipbookPlayback>,
+}
+
+/// The `FlipbookPlayback` struct chooses which flipbook a particle shows and how its frames advance over the particle's
+/// life.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FlipbookPlayback {
+	/// The asset ID of the flipbook: a `.flipbook`, `.mov`, or `.mp4` file.
+	pub(crate) asset: String,
+	#[serde(default)]
+	pub(crate) playback: Playback,
+	/// With [`Playback::Rate`], starts each particle at one of 256 evenly spaced points in the flipbook.
+	#[serde(default)]
+	pub(crate) random_start: bool,
+	/// Cross-fades from each frame to the next instead of switching at once.
+	#[serde(default = "default_blend")]
+	pub(crate) blend: bool,
+	/// How much a frame's alpha hides what is behind the particle, from 0, which only adds light, to 1.
+	#[serde(default)]
+	pub(crate) opacity: f32,
+}
+
+fn default_blend() -> bool {
+	true
+}
+
+/// The `Playback` enum chooses what drives a particle's flipbook frame.
+#[derive(serde::Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Playback {
+	/// Plays the whole flipbook once over the particle's life.
+	#[default]
+	Life,
+	/// Plays at the flipbook's frame rate and loops.
+	Rate,
 }
 
 /// The `Shading` enum chooses where a particle's color comes from: light it emits, which glows over the scene, or
@@ -215,7 +253,17 @@ impl ParticleSystemSource {
 			(Shape::Streak { .. } | Shape::Billboard { .. }, Shading::Lit { .. }) => {
 				Err("`lit` shading needs the `chip` shape, because streaks and billboards fade at their edges.".to_string())
 			}
+		}?;
+		if let Some(flipbook) = &self.render.flipbook {
+			if !matches!((&self.render.shape, &self.render.shading), (Shape::Billboard { .. }, Shading::Emissive { .. })) {
+				return Err("`render.flipbook` needs the `billboard` shape and `emissive` shading.".to_string());
+			}
+			if flipbook.asset.is_empty() {
+				return Err("`render.flipbook.asset` must name a flipbook.".to_string());
+			}
+			fraction("flipbook `opacity`", flipbook.opacity)?;
 		}
+		Ok(())
 	}
 
 	/// Whether any update module bounces particles off the scene's depth, so the simulation reads it.

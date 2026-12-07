@@ -10,7 +10,7 @@ use utils::Extent;
 use utils::hash::HashMap;
 
 use super::emitter::ParticleEmitter;
-use super::loader::ParticleSystemLoader;
+use super::loader::{LoadedParticleSystem, ParticleSystemLoader};
 use super::shader_data::{
 	MAX_EMITTERS, MAX_PARTICLE_VIEWS, ParticleDrawPushConstants, ParticleFrameData, ParticleViewData, ShaderParticle,
 	ShaderSpawn,
@@ -111,6 +111,8 @@ struct SystemPool {
 	motion_draw_sets: PublishedSets,
 	/// The environment cube the draw sets were made with, for lit systems. A different cube makes them again.
 	draw_environment: Option<ghi::BaseImageHandle>,
+	/// The flipbook's frames, which the draw samples, for systems with a flipbook.
+	flipbook: Option<ghi::BaseImageHandle>,
 	frame_data: ghi::BufferHandle<ParticleFrameData>,
 	particles: ghi::BufferHandle<[ShaderParticle]>,
 	draws: ghi::BufferHandle<[[u32; 4]; 2]>,
@@ -154,7 +156,7 @@ struct SharedResources {
 	collision_depth: ghi::BaseImageHandle,
 	/// A black cube that lights lit particles while the scene background generates no environment.
 	no_environment: ghi::BaseImageHandle,
-	/// Samples the collision depth and the environment.
+	/// Samples the collision depth, the environment, and flipbook frames, through every mip an image has.
 	sampler: ghi::SamplerHandle,
 }
 
@@ -313,7 +315,11 @@ impl ParticleManager {
 
 impl SystemPool {
 	/// Creates the buffers of one loaded system and requests its generated pipelines.
-	fn new(frame: &mut ghi::implementation::Frame, pipeline_manager: &PipelineManagerClient, system: ParticleSystem) -> Self {
+	fn new(
+		frame: &mut ghi::implementation::Frame,
+		pipeline_manager: &PipelineManagerClient,
+		LoadedParticleSystem { system, flipbook }: LoadedParticleSystem,
+	) -> Self {
 		let frame_data = frame.build_buffer(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Particle Frame")
@@ -345,6 +351,7 @@ impl SystemPool {
 			draw_sets: PublishedSets::default(),
 			motion_draw_sets: PublishedSets::default(),
 			draw_environment: None,
+			flipbook: flipbook.map(|image| frame.intern_image(image).into()),
 			frame_data,
 			particles,
 			draws,
@@ -498,8 +505,15 @@ impl PipelineManager for ParticleManager {
 			// Shaders declare only what they read: the depth when the system collides, the environment when it is lit.
 			let simulate_resources = [frame_data, particles, draws, depth];
 			let simulate_resources = &simulate_resources[..3 + usize::from(pool.system.collides)];
-			let draw_resources = [frame_data, particles, views, irradiance];
-			let draw_resources = &draw_resources[..3 + usize::from(lit)];
+			// Lit systems read the environment and flipbook systems their frames, at the same binding; never both.
+			let draw_image = if lit {
+				Some(irradiance)
+			} else {
+				pool.flipbook
+					.map(|image| Resource::combined_image_sampler("flipbook", image, shared.sampler, ghi::Layouts::Read))
+			};
+			let draw_resources = [frame_data, particles, views, draw_image.unwrap_or(irradiance)];
+			let draw_resources = &draw_resources[..3 + usize::from(draw_image.is_some())];
 			// A new environment needs new sets.
 			if lit && pool.draw_environment != Some(environment) {
 				pool.draw_environment = Some(environment);
@@ -703,7 +717,10 @@ impl PipelineManager for ParticleManager {
 				),
 				collision_depth: depth,
 				no_environment: no_environment.into(),
-				sampler: context.build_sampler(ghi::resources::sampler::Builder::new()),
+				// Unclamped, so the flipbook's frames filter through their whole mip chain; depth and irradiance have one mip.
+				sampler: context.build_sampler(
+					ghi::resources::sampler::Builder::new().max_lod(ghi::resources::sampler::UNCLAMPED_MAX_LOD),
+				),
 			});
 		}
 		let attach = |image: ghi::ImageOrSwapchain| {

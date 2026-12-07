@@ -1989,6 +1989,7 @@ mod tests {
 			format: Formats::R16F,
 			gamma: Gamma::Linear,
 			extent: [721, 361, 0],
+			array_layers: 1,
 			mip_count: 1,
 			cpu_readable: false,
 			ibl: None,

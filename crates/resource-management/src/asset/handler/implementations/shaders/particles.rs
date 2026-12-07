@@ -12,6 +12,7 @@ use super::super::{
 };
 use crate::{
 	resources::{
+		image::{Image, flipbook::FlipbookModel},
 		shading::particle_system::ParticleSystem,
 		shading::pipeline::{
 			Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange,
@@ -54,6 +55,27 @@ impl AssetHandler for ParticleSystemAssetHandler {
 		// depth without writing it.
 		let lit = matches!(system.render.shading, schema::Shading::Lit { .. });
 
+		// The draw stages bake the flipbook's frame count and rate in, so the flipbook bakes first.
+		let flipbook = match &system.render.flipbook {
+			Some(playback) => {
+				let reference = context.bake_dependency::<FlipbookModel>(&playback.asset).await.inspect_err(|_| {
+					context.error(format_args!(
+						"Particle system '{container}' flipbook '{}' could not be baked. The most likely cause is a missing or invalid flipbook asset. Check `render.flipbook.asset`.",
+						playback.asset
+					));
+				})?;
+				let model: FlipbookModel = crate::from_slice(&reference.resource).map_err(|_| LoadErrors::FailedToProcess)?;
+				let image: Image = crate::from_slice(&model.image.resource).map_err(|_| LoadErrors::FailedToProcess)?;
+				let [width, height, _] = image.extent;
+				Some(generator::FlipbookFrames {
+					frames: image.array_layers,
+					frames_per_second: model.frames_per_second,
+					aspect: height as f32 / width.max(1) as f32,
+				})
+			}
+			None => None,
+		};
+
 		let shader = |stage: &str| format!("{container}#shaders/{stage}");
 		let mut stages = vec![
 			(
@@ -63,7 +85,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			),
 			(
 				"vertex",
-				generator::vertex_program(&system, false),
+				generator::vertex_program(&system, flipbook, false),
 				ShaderGenerationSettings::vertex(),
 			),
 			(
@@ -75,7 +97,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 		if lit {
 			stages.push((
 				"vertex-motion",
-				generator::vertex_program(&system, true),
+				generator::vertex_program(&system, flipbook, true),
 				ShaderGenerationSettings::vertex(),
 			));
 			stages.push((
@@ -190,6 +212,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			simulate_pipeline,
 			draw_pipeline,
 			motion_draw_pipeline,
+			flipbook: system.render.flipbook.as_ref().map(|playback| playback.asset.clone()),
 		};
 		context
 			.store(ProcessedAsset::new(ResourceId::new(container), system), &[])

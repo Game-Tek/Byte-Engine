@@ -73,10 +73,13 @@ pub struct ImagePhotometry {
 /// image therefore stores `[width, height, 0]`.
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone)]
 pub struct Image {
-	// pub compression: Option<CompressionSchemes>,
 	pub format: Formats,
 	pub gamma: Gamma,
 	pub extent: [u32; 3],
+	/// Number of layers of the same extent and format. Every image has one, except a flipbook's frame image, which
+	/// holds one layer per frame. Each `mip[N]` stream stores every layer of level `N`, in layer order.
+	#[serde(default = "default_array_layers")]
+	pub array_layers: u32,
 	/// Number of mip levels stored in the accompanying data buffer, including the base level.
 	#[serde(default = "default_mip_count")]
 	pub mip_count: u32,
@@ -114,6 +117,7 @@ mod tests {
 			format: Formats::BC7SRGB,
 			gamma: Gamma::SRGB,
 			extent: [8, 4, 0],
+			array_layers: 1,
 			mip_count: 4,
 			cpu_readable: false,
 			ibl: Some(ImageIBL {
@@ -165,6 +169,7 @@ mod tests {
 			format: Formats::RGBA8,
 			gamma: Gamma::Linear,
 			extent: [1, 1, 0],
+			array_layers: 1,
 			mip_count: 1,
 			cpu_readable: false,
 			ibl: None,

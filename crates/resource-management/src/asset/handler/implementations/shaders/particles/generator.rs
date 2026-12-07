@@ -10,7 +10,9 @@
 
 use std::fmt::Write as _;
 
-use super::schema::{ColorStop, InitializeModule, ParticleSystemSource, RenderSource, Shading, Shape, UpdateModule};
+use super::schema::{
+	ColorStop, FlipbookPlayback, InitializeModule, ParticleSystemSource, Playback, RenderSource, Shading, Shape, UpdateModule,
+};
 
 /// Threads per simulation workgroup.
 pub(crate) const SIMULATION_WORKGROUP_SIZE: u32 = 64;
@@ -367,6 +369,10 @@ main: fn (input: StageInput) -> void {{
 	)
 }
 
+/// The draw binding of a system's flipbook image. Lit systems bind `irradiance` there instead; only emissive systems
+/// have a flipbook, so the two never meet and the draw bindings stay contiguous.
+pub(crate) const FLIPBOOK_BINDING: u32 = 3;
+
 /// Declarations every draw stage shares with the renderer: one `ParticleView` per sink, which
 /// `rendering/particles/shader_data.rs` writes as `ParticleViewData`, and the push constant that picks one.
 ///
@@ -413,10 +419,68 @@ fn chip_pose(prefix: &str, life: &str, seconds: &str, center: &str, [smallest, l
 	)
 }
 
+/// The `FlipbookFrames` struct holds what the generated draw stages need to know about a system's baked flipbook.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FlipbookFrames {
+	/// The number of frames, which is the flipbook image's layer count. Never zero.
+	pub(crate) frames: u32,
+	/// The flipbook's playback rate. Never zero.
+	pub(crate) frames_per_second: u32,
+	/// A frame's height over its width, which sets a billboard's height from its width.
+	pub(crate) aspect: f32,
+}
+
+/// Returns vertex code that picks the two flipbook layers a particle shows and how far it is from the first to the
+/// second, as `first_layer`, `second_layer`, and `frame_blend`. It reads `age`, and `particle` for `rate` playback.
+fn flipbook_frame(playback: &FlipbookPlayback, frames: FlipbookFrames) -> String {
+	let count = literal(frames.frames as f32);
+	let last = frames.frames - 1;
+	let mut code = match playback.playback {
+		// The whole flipbook spans the particle's life, and the last frame holds once it is reached.
+		Playback::Life => format!(
+			"	let frame_position: f32 = min(age * {count}, {last_position});
+	let first_frame: f32 = floor(frame_position);
+	let first_layer: u32 = u32(first_frame);
+	let second_layer: u32 = min(first_layer + 1, {last});
+",
+			last_position = literal(last as f32),
+		),
+		Playback::Rate => {
+			// The random byte offsets the start by up to one whole loop, in 256 steps.
+			let start = if playback.random_start {
+				format!(" + f32((particle.packed >> 8) & 255) * {}", literal(frames.frames as f32 / 256.0))
+			} else {
+				String::new()
+			};
+			format!(
+				"	// Seconds lived are the life lost so far over the life lost per second.
+	let frame_decay: f32 = f32(particle.packed >> 16) / {decay_steps};
+	let looped: f32 = ((1.0 - particle.life) / frame_decay) * {fps}{start};
+	let frame_position: f32 = looped - floor(looped / {count}) * {count};
+	let first_frame: f32 = floor(frame_position);
+	let first_layer: u32 = min(u32(first_frame), {last});
+	let second_layer: u32 = (first_layer + 1) % {frames};
+",
+				decay_steps = literal(DECAY_STEPS),
+				fps = literal(frames.frames_per_second as f32),
+				frames = frames.frames,
+			)
+		}
+	};
+	code.push_str(if playback.blend {
+		"	let frame_blend: f32 = frame_position - first_frame;
+"
+	} else {
+		"	let frame_blend: f32 = 0.0;
+"
+	});
+	code
+}
+
 /// Generates the vertex program of a validated system, which expands each particle into a quad of its shape and
 /// gives the quad its color. With `motion`, the program also returns each corner's motion since the previous frame,
 /// in render pixels; only lit chips draw with motion.
-pub(crate) fn vertex_program(system: &ParticleSystemSource, motion: bool) -> String {
+pub(crate) fn vertex_program(system: &ParticleSystemSource, flipbook: Option<FlipbookFrames>, motion: bool) -> String {
 	let shape = match system.render.shape {
 		Shape::Streak { width, stretch } => format!(
 			"	// The streak covers the distance the particle travels in its stretch time, so faster particles draw longer.
@@ -449,9 +513,11 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource, motion: bool) -> Str
 	}}
 	right = normalize(right);
 	let up: vec3f = normalize(cross(right, to_camera));
-	let world_position: vec3f = center + right * ({size} * (corner.x - 0.5)) + up * ({size} * (corner.y - 0.5));
+	let world_position: vec3f = center + right * ({size} * (corner.x - 0.5)) + up * ({height} * (corner.y - 0.5));
 ",
 			size = literal(size),
+			// A flipbook frame keeps its aspect ratio, so the quad is as tall as the frame is for its width.
+			height = literal(flipbook.map_or(size, |frames| size * frames.aspect)),
 		),
 		Shape::Chip {
 			size,
@@ -492,7 +558,16 @@ pub(crate) fn vertex_program(system: &ParticleSystemSource, motion: bool) -> Str
 	};
 
 	let (declarations, color) = match &system.render.shading {
-		Shading::Emissive { color } => (String::new(), color_gradient(color)),
+		// A pipeline merges its stages' descriptor sets only when they declare the same bindings, so the vertex stage
+		// declares the flipbook the fragment samples, though it never reads it.
+		Shading::Emissive { color } => (
+			if flipbook.is_some() {
+				format!("flipbook: descriptor<{{ type: Texture2DArray, binding: {FLIPBOOK_BINDING}, access: read }}>;\n")
+			} else {
+				String::new()
+			},
+			color_gradient(color),
+		),
 		Shading::Lit { albedo } => (
 			format!(
 				"irradiance: descriptor<{{ type: TextureCube, binding: 3, access: read }}>;
@@ -546,6 +621,16 @@ clip_to_pixel: fn (clip: vec4f, extent: vec2f) -> vec2f {
 		("", "", "", "")
 	};
 
+	// A flipbook passes the two layers the fragment mixes. Every vertex of a quad computes the same values.
+	let (flipbook_output, flipbook_code, flipbook_value) = match (&system.render.flipbook, flipbook) {
+		(Some(playback), Some(frames)) => (
+			", first_layer: u32, second_layer: u32, frame_blend: f32",
+			flipbook_frame(playback, frames),
+			", first_layer, second_layer, frame_blend",
+		),
+		_ => ("", String::new(), ""),
+	};
+
 	format!(
 		"// Generated from a `.particles` asset. Draws each live particle as a quad. No vertex buffer is bound: six vertices
 // pull one particle from the half of the particle buffer the simulation just filled.
@@ -556,7 +641,7 @@ particles: descriptor<{{ type: Particle[], binding: 1, access: read }}>;
 // Every system declares the same views and push constant, which all of them share; emissive systems ignore the sun.
 {VIEW_DECLARATIONS}
 {declarations}{motion_declarations}
-main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f{motion_output} }} {{
+main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, uv: vec2f{motion_output}{flipbook_output} }} {{
 	let view: ParticleView = views[push_constant.view];
 	let particle: Particle = particles[frame.side * frame.capacity + input.vertex_index / 6];
 	// Two triangles: x runs from the tail to the head and y across the quad.
@@ -569,8 +654,8 @@ main: fn (input: StageInput) -> interface {{ position: vec4f, radiance: vec3f, u
 {shape}	let position: vec4f = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
 {motion_code}
 	let age: f32 = 1.0 - clamp(particle.life, 0.0, 1.0);
-{color}
-	return {{ position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0){motion_value} }};
+{color}{flipbook_code}
+	return {{ position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0){motion_value}{flipbook_value} }};
 }}
 ",
 	)
@@ -628,6 +713,34 @@ main: fn (pipeline_input: interface { radiance: vec3f, uv: vec2f }) -> output { 
 		Shape::Billboard { .. } => "max(1.0 - dot(pipeline_input.uv, pipeline_input.uv), 0.0)",
 		Shape::Chip { .. } => unreachable!("Validation pairs the chip shape with lit shading only."),
 	};
+	if let Some(playback) = &render.flipbook {
+		let mix = if playback.blend {
+			"mix(sample(flipbook[pipeline_input.first_layer], uv), sample(flipbook[pipeline_input.second_layer], uv), pipeline_input.frame_blend)"
+		} else {
+			"sample(flipbook[pipeline_input.first_layer], uv)"
+		};
+		return format!(
+			"// Generated from a `.particles` asset. The flipbook frame is premultiplied, so its color times the particle's light
+// adds to the scene, and its alpha times the opacity hides what is behind the particle.
+
+// A stage numbers its bindings from 0, so the fragment declares the draw's shared bindings before the flipbook.
+{SHARED_DECLARATIONS}
+frame: descriptor<{{ type: ParticleFrame, binding: 0, access: read }}>;
+particles: descriptor<{{ type: Particle[], binding: 1, access: read }}>;
+{VIEW_DECLARATIONS}
+flipbook: descriptor<{{ type: Texture2DArray, binding: {FLIPBOOK_BINDING}, access: read }}>;
+
+main: fn (pipeline_input: interface {{ radiance: vec3f, uv: vec2f, first_layer: u32, second_layer: u32, frame_blend: f32 }}) -> output {{ color_attachment: vec4f }} {{
+	// The quad's corners run from -1 to 1 with y up; the frame's rows run down.
+	let uv: vec2f = vec2f(pipeline_input.uv.x * 0.5 + 0.5, 0.5 - pipeline_input.uv.y * 0.5);
+	let frame: vec4f = {mix};
+	let radiance: vec3f = pipeline_input.radiance * vec3f(frame.x, frame.y, frame.z);
+	return {{ color_attachment: vec4f(radiance.x, radiance.y, radiance.z, frame.w * {opacity}) }};
+}}
+",
+			opacity = literal(playback.opacity),
+		);
+	}
 	format!(
 		"// Generated from a `.particles` asset. The output is premultiplied with zero alpha, so particles add their light
 // to the scene without hiding it or needing to be sorted.

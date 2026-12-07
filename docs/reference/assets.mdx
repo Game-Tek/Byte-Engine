@@ -98,6 +98,7 @@ The standard graphics setup bakes these formats:
 - `.pipeline` GPU pipeline descriptions
 - `.fusion` lists of pixel step pipelines that bake into one fused pipeline
 - `.flipbook` image sequences with a playback rate
+- `.mov` and `.mp4` videos, which bake into [flipbooks](#video-files)
 - `.particles` [GPU particle systems](/docs/reference/particles), which bake into generated shaders and pipelines
 - `.terrain.bead` [terrains](/docs/reference/terrain), which bake a height map into a tree of node meshes
 - LUT assets
@@ -120,15 +121,63 @@ trailing commas so later edits produce smaller diffs. Read the
 
 ## Flipbooks
 
+A flipbook is a sequence of frames played at a fixed rate. It bakes from a
+`.flipbook` image list or from a video file. Either source produces a
+`Flipbook` resource that holds the frame rate, the frame count, and one layered
+image, `<ID>#frames`, with one layer per frame in playback order.
+
+### Image lists
+
 A `.flipbook` file is a JSON5 object with these fields:
 
 | Field | Value |
 | --- | --- |
-| `frames_per_second` | The playback rate. |
-| `images` | The image asset IDs, in playback order. |
+| `frames_per_second` | The playback rate, above 0. |
+| `images` | The image asset IDs, in playback order. At least one. |
 
-Baking a flipbook bakes its images and produces a `Flipbook` resource whose
-images are in playback order.
+Every listed image must be a PNG or JPEG file with the same width and height,
+or the flipbook fails to bake. The frames keep their size and are stored like
+[video frames](#video-files): premultiplied, in `BC7SRGB`, with a full mip chain.
+The images' own sidecars don't apply.
+
+### Video files
+
+A `.mov` or `.mp4` file bakes as a flipbook. The codecs it can use depend on the
+platform that bakes it:
+
+| Platform | Codecs | Alpha |
+| --- | --- | --- |
+| Every platform | PNG | Kept |
+| macOS | ProRes 4444, ProRes 422, High Efficiency Video Coding (HEVC), H.264 | ProRes 4444 and HEVC with alpha keep it |
+| Windows | H.264, HEVC | Never kept; every frame is opaque |
+
+A PNG video stores each frame as a whole PNG image, which the engine decodes
+itself, losslessly. Other codecs decode with the baking platform's media
+framework, so Linux bakes only PNG videos.
+
+A video whose codec the baking platform can't decode fails to bake with an error
+that names the codec. The first video track is used; audio and other tracks are
+ignored. The `flipbook` key of the video's [sidecar](#sidecars) holds these
+settings:
+
+| Setting | Value | Default |
+| --- | --- | --- |
+| `start` | The first frame to keep, counted from 0. | 0 |
+| `end` | The frame after the last frame to keep. Past the last frame, it means the last frame. | The whole clip |
+| `frames_per_second` | The rate to resample the kept frames to, above 0. Output frame `i` is the source frame at time `i / frames_per_second` from `start`, the nearest one at or before that time. | The video's nominal rate, rounded to the nearest whole frame |
+| `max_extent` | The largest width and height of a frame, in pixels, from 4 to 4096. | 512 |
+
+Unknown keys fail the bake. A range that keeps no frame fails the bake.
+
+Every frame is scaled down, keeping its aspect ratio, until neither side is
+larger than `max_extent`, then each side is rounded up to a multiple of 4.
+Frames are never scaled up. Color is stored with its alpha premultiplied, in
+`BC7SRGB` with a full mip chain.
+
+Frame colors are read as the file encodes them and stored as sRGB. Rec. 709
+shares sRGB's primaries, so a video tagged Rec. 709 or sRGB keeps its colors. A
+video tagged with another color space, or with none, can shift saturated
+colors.
 
 ## Detail levels
 
@@ -583,6 +632,7 @@ Only these handlers read sidecars:
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
+| `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
 | PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
 | `.lut`, `.cube` | `lut` | The request to bake the table through a pixel shader, as listed under [Color lookup tables](#color-lookup-tables). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `asset.<material name>` | The variant to use for that material: an authored `.bema` variant or one written in the sidecar, as listed under [Material bindings](#material-bindings). |

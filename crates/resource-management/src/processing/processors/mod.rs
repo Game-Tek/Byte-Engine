@@ -3,6 +3,8 @@
 //! Each submodule is one concrete processor that asset handlers call after decoding their source format.
 
 pub mod audio;
+pub mod flipbook;
+pub mod video;
 pub mod image;
 pub mod lut;
 pub mod mesh;

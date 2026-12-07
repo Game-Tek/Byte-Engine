@@ -226,6 +226,59 @@ impl ImageProcessor {
 		self.process(semantic, gamma, settings, decoded, allocator).await
 	}
 
+	/// Processes same-sized layers into one layered image, such as a flipbook's frames.
+	///
+	/// `layers` yields each layer's pixels in layer order. Each layer is processed as [`Self::process_owned_in`] would
+	/// process it alone, and its levels are then placed in the layered image, whose `mip[N]` stream holds level `N` of
+	/// every layer in layer order (see [`layered_streams`]). Layers are pulled one at a time, so a decoder that yields
+	/// frames in order keeps only one decoded frame alive. Name the result with [`ProcessedImage::into_asset`].
+	///
+	/// Fails when `layers` yields nothing or a layer's extent differs from the first layer's.
+	pub async fn process_layers_in<A: Allocator + Clone>(
+		&self,
+		semantic: Semantic,
+		gamma: Gamma,
+		settings: ImageProcessorSettings,
+		layers: impl Iterator<Item = Result<OwnedImageSource<A>, LoadErrors>>,
+		allocator: A,
+	) -> Result<ProcessedImage<A>, LoadErrors> {
+		let mut first: Option<(Image, Vec<StreamDescription>)> = None;
+		// Each layer's encoded chain is kept until the layer count is known, then interleaved by level. The layer's
+		// mip-generator claim is dropped right after it's processed, so held layers never stall the generator.
+		let mut chains: Vec<Vec<u8, A>> = Vec::new();
+		for layer in layers {
+			let layer = layer?;
+			let processed = self
+				.process_owned_in(semantic, gamma, settings, || Ok(layer), allocator.clone())
+				.await?;
+			match &first {
+				Some((image, _)) if image.extent != processed.image.extent => return Err(LoadErrors::FailedToProcess),
+				Some(_) => {}
+				None => first = Some((processed.image.clone(), processed.streams.clone())),
+			}
+			chains.push(processed.data);
+		}
+		let (mut image, layer_streams) = first.ok_or(LoadErrors::FailedToProcess)?;
+		let layer_count = chains.len();
+		image.array_layers = u32::try_from(layer_count).map_err(|_| LoadErrors::FailedToProcess)?;
+
+		let streams = layered_streams(&layer_streams, layer_count);
+		let size = streams.last().map_or(0, |stream| stream.offset() + stream.size());
+		let mut data = Vec::with_capacity_in(size, allocator);
+		for level in &layer_streams {
+			for chain in &chains {
+				data.extend_from_slice(&chain[level.offset()..level.offset() + level.size()]);
+			}
+		}
+
+		Ok(ProcessedImage {
+			image,
+			streams,
+			data,
+			claim: None,
+		})
+	}
+
 	/// Returns the capacity a decoder should reserve for an owned source so [`Self::process_owned_in`] stores the
 	/// image in it without copying or reallocating, or `None` when the image won't be stored in the source buffer.
 	///
@@ -321,6 +374,7 @@ impl ImageProcessor {
 		let image = Image {
 			format: output_format,
 			extent: extent.as_array(),
+			array_layers: 1,
 			gamma,
 			mip_count: streams.len() as u32,
 			cpu_readable: settings.cpu_readable,
@@ -463,6 +517,17 @@ impl<A: Allocator> SourceBytes<'_, A> {
 			Self::Owned(data) => data,
 		}
 	}
+}
+
+/// Returns the streams of a layered image whose every layer stores the levels `layer_streams` describe.
+///
+/// Stream `mip[N]` of the result holds level `N` of all `layer_count` layers back to back, in layer order, so a level
+/// uploads to every layer with one contiguous read.
+pub fn layered_streams(layer_streams: &[StreamDescription], layer_count: usize) -> Vec<StreamDescription> {
+	layer_streams
+		.iter()
+		.map(|level| StreamDescription::new(level.name(), level.size() * layer_count, level.offset() * layer_count))
+		.collect()
 }
 
 /// Returns one stream per stored level of an `extent` image in `format`, base level first and without padding, and

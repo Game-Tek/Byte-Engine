@@ -29,16 +29,22 @@ pub struct ParticleSystem {
 	/// `Velocity`, between its color and depth attachments. Only lit systems have one: emissive particles leave the
 	/// motion of what is behind them.
 	pub motion_draw_pipeline: Option<String>,
+	/// The ID of the [`crate::resources::image::flipbook::Flipbook`] whose frames the draw pipeline samples, or `None`
+	/// when the particles draw the shape's own coverage. Load its image as a texture array and bind it as `flipbook`.
+	#[serde(default)]
+	pub flipbook: Option<String>,
 }
 
 super::super::impl_direct_resource!(ParticleSystem, "ParticleSystem", references = particle_system_references);
 
-/// Lists the simulate pipeline, the draw pipeline, then the motion draw pipeline when the system has one.
+/// Lists the simulate pipeline, the draw pipeline, the motion draw pipeline when the system has one, then the flipbook
+/// when it has one.
 fn particle_system_references(system: &ParticleSystem) -> Vec<&str> {
 	[
 		Some(system.simulate_pipeline.as_str()),
 		Some(system.draw_pipeline.as_str()),
 		system.motion_draw_pipeline.as_deref(),
+		system.flipbook.as_deref(),
 	]
 	.into_iter()
 	.flatten()

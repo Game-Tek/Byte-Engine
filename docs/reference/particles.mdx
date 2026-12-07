@@ -1,6 +1,6 @@
 ---
 title: .particles files
-description: Look up the fields, modules, and shapes of a .particles file, and the resources that baking one produces.
+description: Look up the fields, modules, shapes, and flipbooks of a .particles file, and the resources that baking one produces.
 icon: Sparkles
 ---
 
@@ -21,6 +21,7 @@ file. To place a system in the world, follow [Add particles](/docs/use/particles
 | `update` | Modules that change every live particle each frame, in order. |
 | `render.shape` | The quad each particle draws as. |
 | `render.shading` | How a particle gets its color: the light it emits, or the light it reflects. |
+| `render.flipbook` | Optional. A [flipbook](#flipbooks) that animates each particle's sprite. |
 
 ## Modules
 
@@ -85,6 +86,37 @@ light they reflect is the albedo times the sum of:
 A scene without a sun, or whose background generates no environment, leaves that term out. An environment the
 scene selects for its own lighting doesn't light particles.
 
+## Flipbooks
+
+`render.flipbook` draws each particle as a frame of a
+[flipbook](/docs/reference/assets#flipbooks), such as one baked from a video. It
+works only with the `billboard` shape and `emissive` shading; any other pair
+fails to bake.
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `asset` | The flipbook's asset ID: a `.flipbook`, `.mov`, or `.mp4` file. | Required |
+| `playback` | `life` plays the whole flipbook once over each particle's life. `rate` plays it at the flipbook's frames per second and loops. | `life` |
+| `random_start` | With `rate` playback, starts each particle at one of 256 evenly spaced points in the flipbook instead of its first frame. | `false` |
+| `blend` | Cross-fades between a frame and the next, instead of switching at once. | `true` |
+| `opacity` | How much a frame's alpha hides what's behind the particle, from 0 to 1. | 0 |
+
+A particle's frame position is `age × frames` with `life` playback, where `age`
+runs from 0 to 1, and `seconds × frames_per_second` with `rate` playback,
+plus the random start. With `life`, the last frame holds at the end of life;
+with `rate`, the position wraps to the frame count. With `blend`, the particle
+mixes the frame at the floor of its position with the next frame by the
+fraction of the position; the frame after the last is the first with `rate`
+and the last with `life`.
+
+The flipbook's frame covers the billboard, which stays `size` wide and is as
+tall as the frame's aspect ratio makes it. The particle emits the frame's color times
+its `color` gradient, and the frame's alpha, which is premultiplied, scales the
+light it emits. With `opacity` 0 the particle adds its light, like any emissive
+particle. With `opacity` 1 it also hides what's behind it by the frame's alpha,
+like smoke. Particles still don't hide each other in a consistent order, and
+the depth of the scene still hides them.
+
 ## What baking produces
 
 Baking `effects/sparks.particles` stores:
@@ -93,4 +125,4 @@ Baking `effects/sparks.particles` stores:
 - the `effects/sparks.particles#simulate` and `effects/sparks.particles#draw` pipelines
 - their generated shaders under `effects/sparks.particles#shaders/`
 
-Requesting any of them bakes them all. An invalid file fails to bake with a message that names the field.
+A system with a flipbook also bakes its flipbook. Requesting any of them bakes them all. An invalid file fails to bake with a message that names the field.

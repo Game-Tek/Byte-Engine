@@ -851,6 +851,7 @@ mod tests {
 			format: Formats::RGBA8,
 			gamma: Gamma::Linear,
 			extent: [1, 1, 0],
+			array_layers: 1,
 			mip_count: 1,
 			cpu_readable: false,
 			ibl: None,
@@ -858,7 +859,7 @@ mod tests {
 		};
 		let flipbook = FlipbookModel {
 			frames_per_second: 12,
-			images: vec![ReferenceModel::new("frames.image", 0, 0, &image, None)],
+			image: ReferenceModel::new("frames.image", 0, 0, &image, None),
 		};
 
 		storage

@@ -1,0 +1,65 @@
+// Counts an 8-bit opacity channel histogram for one mip level, or clears the histogram buffer before a request.
+//
+// Bind the mip level as a `Texture2D` at slot 0 and the per-pyramid histogram as a `Histogram` storage buffer at
+// slot 1. When `clear_count` is non-zero, the dispatch zeroes `histogram.bins[0..clear_count]` and ignores `source`.
+
+Histogram: struct {
+	bins: atomicu32[4096],
+}
+
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+histogram: descriptor<{ type: Histogram, binding: 1, access: read_write }>;
+
+push_constant: push_constant {
+	width: u32,
+	height: u32,
+	// 0 for red (standalone opacity maps), 3 for alpha (RGBA cut-outs).
+	channel: u32,
+	// Offset in `histogram.bins` where this level's 256 bins begin (level_index * 256).
+	level_offset: u32,
+	// Non-zero clears `histogram.bins[0..clear_count]` instead of sampling `source`.
+	clear_count: u32,
+}
+
+// Per-workgroup histogram so each 16x16 tile merges into global memory at most once per bin.
+local_bins: workgroup<atomicu32, 256>;
+
+main: fn (input: StageInput) -> void {
+	when push_constant.clear_count != 0 {
+		true => {
+			let index: u32 = input.thread_id.x;
+			when index < push_constant.clear_count {
+				true => {
+					atomic_store(histogram.bins[index], 0);
+				}
+				false => {}
+			}
+			return;
+		}
+		false => {}
+	}
+
+	let lane: u32 = input.thread_idx;
+	atomic_store(local_bins[lane], 0);
+	workgroup_barrier();
+
+	let pixel: vec2u = input.thread_id;
+	when pixel.x < push_constant.width && pixel.y < push_constant.height {
+		true => {
+			let texel: vec4f = fetch(source, pixel);
+			let sample: f32 = when push_constant.channel == 0 { true => { texel.x } false => { texel.w } };
+			let bin: u32 = min(u32(floor(sample * 255.0 + 0.5)), 255);
+			atomic_add(local_bins[bin], 1);
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	let count: u32 = atomic_load(local_bins[lane]);
+	when count != 0 {
+		true => {
+			atomic_add(histogram.bins[push_constant.level_offset + lane], count);
+		}
+		false => {}
+	}
+}

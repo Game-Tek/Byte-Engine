@@ -1,0 +1,97 @@
+// Scales one mip level's opacity channel in place so its coverage at `cutoff` matches the base level's coverage.
+//
+// Mirrors `keep_unorm_coverage` in `mips.rs`: thread 0 of each workgroup solves the exact threshold from the 256-bin
+// histograms computed by `coverage_histogram.besl`, then every thread scales its texel's opacity channel and clamps it
+// to stay on its side of `cutoff`.
+
+Histogram: struct {
+	bins: u32[4096],
+}
+
+target: descriptor<{ type: StorageImage<rgba8>, binding: 0, access: read_write }>;
+histogram: descriptor<{ type: Histogram, binding: 1, access: read }>;
+
+push_constant: push_constant {
+	width: u32,
+	height: u32,
+	// 0 for red (standalone opacity maps), 3 for alpha (RGBA cut-outs).
+	channel: u32,
+	// Offset in `histogram.bins` where this level's 256 bins begin (level_index * 256).
+	level_offset: u32,
+	// Smallest 8-bit sample (1..=255) that passes the alpha cutoff.
+	cutoff: u32,
+	// Total texels in the base level (level 0).
+	base_texels: u32,
+}
+
+shared_threshold: workgroup<atomicu32, 1>;
+
+main: fn (input: StageInput) -> void {
+	when input.thread_idx == 0 {
+		true => {
+			let base_passing: u32 = 0;
+			for (let bin: u32 = push_constant.cutoff; bin < 256; bin = bin + 1) {
+				base_passing = base_passing + histogram.bins[bin];
+			}
+			let level_texels: u32 = push_constant.width * push_constant.height;
+			let share: f32 = f32(base_passing) / f32(push_constant.base_texels);
+			let target_count: u32 = u32(floor(share * f32(level_texels) + 0.5));
+
+			// Smallest threshold in 1..=256 whose passing count is at most `target_count`, then compare with `low - 1`.
+			let low: u32 = 256;
+			let passing_low: u32 = 0;
+			let passing_below: u32 = 0;
+			let above: u32 = 0;
+			for (let step: u32 = 0; step < 255; step = step + 1) {
+				let bin: u32 = 255 - step;
+				above = above + histogram.bins[push_constant.level_offset + bin];
+				when above <= target_count {
+					true => {
+						low = bin;
+						passing_low = above;
+					}
+					false => {
+						when bin == low - 1 {
+							true => {
+								passing_below = above;
+							}
+							false => {}
+						}
+					}
+				}
+			}
+			let threshold: u32 = when low > 1 && passing_below - target_count < target_count - passing_low {
+				true => { low - 1 }
+				false => { low }
+			};
+			atomic_store(shared_threshold[0], threshold);
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	let pixel: vec2u = input.thread_id;
+	when pixel.x >= push_constant.width || pixel.y >= push_constant.height {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let threshold: u32 = atomic_load(shared_threshold[0]);
+	let factor: f32 = f32(push_constant.cutoff) / f32(threshold);
+	let texel: vec4f = image_load(target, pixel);
+	let sample: f32 = when push_constant.channel == 0 { true => { texel.x } false => { texel.w } };
+	let value: u32 = min(u32(floor(sample * 255.0 + 0.5)), 255);
+	let raw_scaled: u32 = min(u32(floor(f32(value) * factor + 0.5)), 255);
+	let scaled: u32 = when value >= threshold {
+		true => { max(raw_scaled, push_constant.cutoff) }
+		false => { min(raw_scaled, push_constant.cutoff - 1) }
+	};
+	let normalized: f32 = f32(scaled) / 255.0;
+	let out_texel: vec4f = when push_constant.channel == 0 {
+		true => { vec4f(normalized, texel.y, texel.z, texel.w) }
+		false => { vec4f(texel.x, texel.y, texel.z, normalized) }
+	};
+	write(target, pixel, out_texel);
+}

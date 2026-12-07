@@ -271,12 +271,7 @@ impl ImageProcessor {
 			}
 		}
 
-		Ok(ProcessedImage {
-			image,
-			streams,
-			data,
-			claim: None,
-		})
+		Ok(ProcessedImage { image, streams, data })
 	}
 
 	/// Returns the capacity a decoder should reserve for an owned source so [`Self::process_owned_in`] stores the
@@ -304,13 +299,79 @@ impl ImageProcessor {
 			.flatten()
 	}
 
-	/// Processes the source that `source` describes and hands over, once the image can be processed soon.
+	/// Attempts to decode an RGBA8 base level directly into a GPU upload staging buffer and run mip generation,
+	/// optional alpha coverage preservation, and BC5/BC7 block compression on the GPU with zero intermediate CPU pixel
+	/// buffers.
 	///
-	/// An image that gets a mip chain first waits for a place at the mip generator, and `source` runs only once it
-	/// holds one, so the pixels it decodes or the copies the processor makes never wait for the GPU. Uncompressed,
-	/// unpacked images store their base level as converted from the source, or as the owned source itself, and filter
-	/// every lower level from the one before it inside the stored buffer. Packed and block-compressed images filter a
-	/// canonical copy of the source and encode each level into the stored buffer.
+	/// Returns `Ok(None)` when the image doesn't take the GPU direct block-compression path (for instance, when the CPU
+	/// mip generator is active, the output format is uncompressed or packed, or the upload row pitch is padded).
+	pub async fn try_process_direct_rgba8(
+		&self,
+		semantic: Semantic,
+		gamma: Gamma,
+		settings: ImageProcessorSettings,
+		extent: Extent,
+		decode_rgba8: impl FnOnce(&mut [u8]) -> Result<(), LoadErrors>,
+	) -> Result<Option<ProcessedImage<std::alloc::Global>>, LoadErrors> {
+		#[cfg(not(feature = "gpu-mips"))]
+		{
+			let _ = (semantic, gamma, settings, extent, decode_rgba8);
+			Ok(None)
+		}
+		#[cfg(feature = "gpu-mips")]
+		{
+			let MipGenerator::Gpu(generator) = &self.mips else {
+				return Ok(None);
+			};
+			if !settings.mips || channel_packing_for_semantic(semantic).is_some() {
+				return Ok(None);
+			}
+			let layout = SourceLayout {
+				extent,
+				channels: SourceChannels::RGBA,
+				encoding: SourceEncoding::U8,
+			};
+			let Some(output_format) = layout.output_format(semantic, gamma, settings.compression) else {
+				return Ok(None);
+			};
+			if !crate::resources::image::mips::gpu::MaterialMipGenerator::supports_direct_block_encode(output_format) {
+				return Ok(None);
+			}
+			let Some((streams, expected_size)) = stored_levels(output_format, extent, true) else {
+				return Ok(None);
+			};
+			let Ok(mut lease) = generator.acquire_upload(extent.width(), extent.height()).await else {
+				return Ok(None);
+			};
+			if !lease.is_compact() {
+				return Ok(None);
+			}
+			decode_rgba8(lease.bytes_mut())?;
+			let coverage = coverage_request(semantic, settings);
+			let data = match generator.submit_upload(lease, output_format, gamma, coverage).await {
+				Ok(bytes) if bytes.len() == expected_size => bytes,
+				Ok(_) => return Ok(None),
+				Err(_) => return Ok(None),
+			};
+			let image = Image {
+				format: output_format,
+				extent: extent.as_array(),
+				array_layers: 1,
+				gamma,
+				mip_count: streams.len() as u32,
+				cpu_readable: settings.cpu_readable,
+				ibl: None,
+				photometry: None,
+			};
+			Ok(Some(ProcessedImage { image, streams, data }))
+		}
+	}
+
+	/// Processes the source that `source` describes and hands over.
+	///
+	/// Uncompressed, unpacked images store their base level as converted from the source, or as the owned source itself,
+	/// and filter every lower level from the one before it inside the stored buffer. Packed and block-compressed images
+	/// filter a canonical copy of the source and encode each level into the stored buffer.
 	async fn process<'a, A: Allocator + Clone>(
 		&self,
 		semantic: Semantic,
@@ -319,15 +380,13 @@ impl ImageProcessor {
 		source: impl FnOnce() -> Result<(SourceLayout, SourceBytes<'a, A>), LoadErrors>,
 		allocator: A,
 	) -> Result<ProcessedImage<A>, LoadErrors> {
-		// The image keeps the claim until its payload is stored; see `ImagePayload`.
-		let claim = if settings.mips { Some(self.mips.claim().await) } else { None };
 		let (layout, bytes) = source()?;
 		let extent = layout.extent;
 		let output_format = layout
 			.output_format(semantic, gamma, settings.compression)
 			.ok_or(LoadErrors::FailedToProcess)?;
 		let (streams, size) = stored_levels(output_format, extent, settings.mips).ok_or(LoadErrors::FailedToProcess)?;
-		let mips = claim.as_ref().map(|claim| (&self.mips, claim));
+		let mips = settings.mips.then_some(&self.mips);
 		let coverage = coverage_request(semantic, settings);
 
 		let data = if layout.stores_in_place(semantic, output_format) {
@@ -343,9 +402,8 @@ impl ImageProcessor {
 			};
 			// Only the lower levels are new bytes; they reuse the reserved capacity after the base level.
 			data.resize(size, 0);
-			if let Some((mips, claim)) = mips {
+			if let Some(mips) = mips {
 				mips.filter_mip_chain_in_place(
-					claim,
 					output_format,
 					gamma,
 					extent.width(),
@@ -381,12 +439,7 @@ impl ImageProcessor {
 			ibl: None,
 			photometry: None,
 		};
-		Ok(ProcessedImage {
-			image,
-			streams,
-			data,
-			claim,
-		})
+		Ok(ProcessedImage { image, streams, data })
 	}
 }
 
@@ -410,18 +463,13 @@ pub struct ProcessedImage<A: Allocator> {
 	/// The stored levels back to back. It's a vector, not a boxed slice, so a buffer reserved larger than the image
 	/// isn't shrunk, which would copy it in the bake arena.
 	pub data: Vec<u8, A>,
-	/// The image's place at the mip generator, kept until its payload is stored.
-	claim: Option<MipClaim>,
 }
 
 impl<A: Allocator> ProcessedImage<A> {
 	/// Names the image `id` and returns the asset and payload to pass to a [`crate::asset::handler::BakeContext`]
 	/// store call.
 	pub fn into_asset(self, id: ResourceId<'_>) -> (ProcessedAsset, ImagePayload<A>) {
-		let payload = ImagePayload {
-			data: self.data,
-			_claim: self.claim,
-		};
+		let payload = ImagePayload { data: self.data };
 		(ProcessedAsset::new(id, self.image).with_streams(self.streams), payload)
 	}
 }
@@ -429,11 +477,8 @@ impl<A: Allocator> ProcessedImage<A> {
 /// The `ImagePayload` struct holds a processed image's stored levels until a handler has stored them.
 ///
 /// Pass it to a [`crate::asset::handler::BakeContext`] store call as `&payload`, and drop it once the call returns.
-/// It keeps the image's place at the [`MipGenerator`] until then, so images waiting to be stored still count against
-/// the images in flight, and memory stays bounded when storing is slower than encoding.
 pub struct ImagePayload<A: Allocator> {
 	data: Vec<u8, A>,
-	_claim: Option<MipClaim>,
 }
 
 impl<A: Allocator> std::ops::Deref for ImagePayload<A> {
@@ -556,7 +601,7 @@ async fn encode_levels_in<A: Allocator + Clone>(
 	output_format: Formats,
 	size: usize,
 	allocator: A,
-	mips: Option<(&MipGenerator, &MipClaim)>,
+	mips: Option<&MipGenerator>,
 	coverage: Option<Coverage>,
 ) -> Result<Vec<u8, A>, LoadErrors> {
 	let extent = source.extent;
@@ -576,9 +621,8 @@ async fn encode_levels_in<A: Allocator + Clone>(
 
 	let mut data = Vec::with_capacity_in(size, allocator.clone());
 	data.resize(size, 0);
-	if let Some((mips, claim)) = mips {
+	if let Some(mips) = mips {
 		mips.encode_mip_chain(
-			claim,
 			output_format,
 			gamma,
 			extent.width(),
@@ -1177,7 +1221,7 @@ use crate::{
 	resources::{
 		image::Image,
 		image::mips::{
-			Coverage, MipClaim, MipGenerator, encode_level_in, encoded_mip_level_size, filtering_format, mip_extents,
+			Coverage, MipGenerator, encode_level_in, encoded_mip_level_size, filtering_format, mip_extents,
 			stores_filtering_texels,
 		},
 	},

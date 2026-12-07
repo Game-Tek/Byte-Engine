@@ -20,6 +20,35 @@ impl AssetHandler for ImageAssetHandler {
 		let spec = context.load_sidecar(url).await?;
 		let settings = image_settings(&context, url, spec.as_ref(), IMAGE_SETTINGS_KEY, semantic)?;
 
+		// Fast path: decode JPEGs directly as RGBA8 into a mapped GPU upload staging buffer, avoiding intermediate
+		// RGB8/RGBA8 CPU buffers and canonicalization copies.
+		if matches!(url.get_asset_type(), "jpg" | "jpeg" | "image/jpeg") {
+			let options = zune_jpeg::zune_core::options::DecoderOptions::new_fast()
+				.jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
+			let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+				zune_jpeg::zune_core::bytestream::ZCursor::new(data.as_ref()),
+				options,
+			);
+			if decoder.decode_headers().is_ok()
+				&& let Some((width, height)) = decoder.dimensions()
+			{
+				let extent = Extent::rectangle(width as u32, height as u32);
+				let gamma = gamma_from_semantic(semantic);
+				if let Some(image) = context
+					.image_processor()
+					.try_process_direct_rgba8(semantic, gamma, settings, extent, |dst| {
+						decoder.decode_into(dst).map_err(|_| LoadErrors::FailedToProcess)
+					})
+					.await?
+				{
+					// Release the compressed source bytes before writing the baked payload to storage.
+					drop(data);
+					let (asset, payload) = image.into_asset(url);
+					return context.store(asset, &payload).await.map(drop);
+				}
+			}
+		}
+
 		let (decoder, header) = SourceDecoder::open(url.get_asset_type(), &data, semantic).inspect_err(|_| {
 			context.error(format_args!(
 				"Image '{}' could not be decoded. The most likely cause is malformed data or a file extension that doesn't match its contents. Re-export the image as PNG or JPEG with the matching extension.",

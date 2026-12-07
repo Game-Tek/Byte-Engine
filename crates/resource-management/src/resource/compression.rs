@@ -110,10 +110,27 @@ pub(crate) fn prepare(
 	let segments = || boundaries.windows(2).map(|window| window[0]..window[1]);
 	let block_count = boundaries.len() - 1;
 
-	// Every segment's encoder bound is reserved up front, so compressing one segment never reallocates the output.
-	let Some(maximum_size) = segments().try_fold(
+	// Probe compressibility before allocating the output buffer so incompressible payloads (such as dense BC5/BC7
+	// textures) pay zero heap allocation and zero memcpy.
+	let try_compress: smallvec::SmallVec<[bool; 16]> = segments()
+		.map(|segment| segment.len() >= MINIMUM_COMPRESSION_SIZE && probe_suggests_savings(&data[segment]))
+		.collect();
+	if !try_compress.iter().any(|&candidate| candidate) {
+		return None;
+	}
+
+	// Only reserve the 110% encoder bound for segments we will actually attempt to compress; raw segments need exact
+	// length only.
+	let Some(maximum_size) = segments().zip(&try_compress).try_fold(
 		BLOCK_COUNT_SIZE.checked_add(BLOCK_ENTRY_SIZE.checked_mul(block_count)?)?,
-		|total, segment| total.checked_add(maximum_compressed_size(segment.len())?),
+		|total, (segment, &compress)| {
+			let needed = if compress {
+				maximum_compressed_size(segment.len())?
+			} else {
+				segment.len()
+			};
+			total.checked_add(needed)
+		},
 	) else {
 		log::warn!(
 			"Resource compression was skipped. The most likely cause is that the complete payload is too large for this platform. Store the resource with `ResourceCompressionPolicy::Disabled`."
@@ -131,9 +148,9 @@ pub(crate) fn prepare(
 	payload.extend_from_slice(&u32::try_from(block_count).ok()?.to_le_bytes());
 	payload.resize(BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * block_count, 0);
 	let mut compressed_any = false;
-	for (index, segment) in segments().enumerate() {
+	for (index, (segment, compress)) in segments().zip(try_compress).enumerate() {
 		let decoded_size = segment.len();
-		let stored_size = append_block(&mut payload, &data[segment]);
+		let stored_size = append_block(&mut payload, &data[segment], compress);
 		compressed_any |= stored_size != decoded_size;
 
 		let entry = BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * index;
@@ -170,13 +187,10 @@ fn segment_boundaries(size: usize, streams: Option<&[StreamDescription]>) -> Vec
 
 /// Appends one segment's block to `payload` and returns its stored size.
 ///
-/// The block is LZ4 when the segment passes the size, probe, and savings rules, and the segment's raw bytes otherwise.
-/// `payload` must already have capacity for the segment's encoder bound.
-fn append_block(payload: &mut Vec<u8>, segment: &[u8]) -> usize {
-	if segment.len() >= MINIMUM_COMPRESSION_SIZE
-		&& probe_suggests_savings(segment)
-		&& let Some(bound) = maximum_compressed_size(segment.len())
-	{
+/// The block is LZ4 when `compress` is set and compression saves enough bytes, and the segment's raw bytes otherwise.
+/// `payload` must already have capacity for the segment's encoder bound when `compress` is set.
+fn append_block(payload: &mut Vec<u8>, segment: &[u8], compress: bool) -> usize {
+	if compress && let Some(bound) = maximum_compressed_size(segment.len()) {
 		let start = payload.len();
 		payload.resize(start + bound, 0);
 		if let Ok(size) = lz4_flex::block::compress_into(segment, &mut payload[start..])

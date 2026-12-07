@@ -352,21 +352,8 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 ///
 /// [`configure_default_baking`] installs it with [`AssetManager::set_image_processor`].
 pub fn default_image_processor() -> ImageProcessor {
-	let mips = MaterialMipGenerator::try_with_default_gpu()
-		.map(MipGenerator::Gpu)
-		.unwrap_or_else(|error| {
-			log::warn!(
-				"GPU texture mip setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
-			);
-			MipGenerator::Cpu
-		});
-
-	let ibl = IBLGenerator::try_with_default_gpu().unwrap_or_else(|error| {
-		log::warn!(
-			"GPU environment-map setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
-		);
-		IBLGenerator::new()
-	});
+	let mips = MipGenerator::Gpu(MaterialMipGenerator::lazy_default_gpu());
+	let ibl = IBLGenerator::with_lazy_default_gpu();
 
 	ImageProcessor::new(mips, ibl)
 }

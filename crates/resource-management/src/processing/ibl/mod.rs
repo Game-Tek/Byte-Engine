@@ -10,10 +10,22 @@ pub mod gpu;
 /// generation automatically falls back to the CPU implementation when an individual bake fails.
 #[derive(Default)]
 pub struct IBLGenerator {
-	/// The worker thread that owns the GPU processor, so asset handlers on the shared pool await bakes instead of
-	/// blocking a pool thread.
+	/// The worker thread that owns the GPU processor, initialized eagerly or lazily on first environment-map bake.
 	#[cfg(feature = "gpu-ibl")]
-	gpu_worker: Option<GpuWorker<gpu::GPUIBLProcessor>>,
+	gpu_worker: utils::sync::Mutex<IBLWorkerState>,
+}
+
+#[cfg(feature = "gpu-ibl")]
+#[derive(Default)]
+enum IBLWorkerState {
+	#[default]
+	CpuOnly,
+	LazyDefaultGpu,
+	#[expect(
+		clippy::disallowed_types,
+		reason = "Lazily initialized GPU IBL worker shared across concurrent environment-map bakes without holding the init mutex across awaits"
+	)]
+	Ready(std::sync::Arc<GpuWorker<gpu::GPUIBLProcessor>>),
 }
 
 impl IBLGenerator {
@@ -31,7 +43,10 @@ impl IBLGenerator {
 		initialize: impl FnOnce() -> Result<gpu::GPUIBLProcessor, gpu::GPUIBLBakeError> + Send + 'static,
 	) -> Result<Self, gpu::GPUIBLBakeError> {
 		Ok(Self {
-			gpu_worker: Some(GpuWorker::spawn("GPU Environment Map Worker", initialize)?),
+			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(std::sync::Arc::new(GpuWorker::spawn(
+				"GPU Environment Map Worker",
+				initialize,
+			)?))),
 		})
 	}
 
@@ -61,6 +76,15 @@ impl IBLGenerator {
 		Self::with_gpu_processor_factory(gpu::GPUIBLProcessor::try_new)
 	}
 
+	/// Creates an IBL generator that defers creating its GPU device and worker thread until the first environment-map
+	/// bake, falling back to CPU generation if GPU setup fails.
+	#[cfg(feature = "gpu-ibl")]
+	pub fn with_lazy_default_gpu() -> Self {
+		Self {
+			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::LazyDefaultGpu),
+		}
+	}
+
 	/// Generates IBL textures from one decoded RGBA16F image and stores the complete image resource.
 	pub async fn generate_and_store(
 		&self,
@@ -70,21 +94,39 @@ impl IBLGenerator {
 		rgba16f: &[u8],
 	) -> Result<(), LoadErrors> {
 		#[cfg(feature = "gpu-ibl")]
-		if let Some(worker) = &self.gpu_worker {
-			// The worker owns a copy of the source while the bake is in flight. The baked maps come back in the result.
-			let claim = worker.claim().await;
-			let baked = (worker.submit(&claim, extent, rgba16f.to_vec()).await)
-				.unwrap_or_else(|_| Err(crate::GpuWorkerError::Unavailable.into()));
-			// The result has left the worker, so its place can serve another bake while this one is stored.
-			drop(claim);
-			match baked {
-				Ok(baked) => {
-					context.debug("Generated environment maps on the GPU.");
-					return store_baked_image(context, url, baked).await;
+		{
+			let worker = {
+				let mut state = self.gpu_worker.lock();
+				if matches!(*state, IBLWorkerState::LazyDefaultGpu) {
+					match GpuWorker::spawn("GPU Environment Map Worker", gpu::GPUIBLProcessor::try_new) {
+						Ok(worker) => *state = IBLWorkerState::Ready(std::sync::Arc::new(worker)),
+						Err(error) => {
+							log::warn!(
+								"GPU environment-map setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
+							);
+							*state = IBLWorkerState::CpuOnly;
+						}
+					}
 				}
-				Err(error) => context.warn(format!(
-					"GPU environment-map generation failed; using the CPU fallback. The most likely cause is an unavailable or unsupported GPU path. Error: {error}"
-				)),
+				match &*state {
+					IBLWorkerState::Ready(worker) => Some(std::sync::Arc::clone(worker)),
+					IBLWorkerState::CpuOnly | IBLWorkerState::LazyDefaultGpu => None,
+				}
+			};
+			if let Some(worker) = worker {
+				let claim = worker.claim().await;
+				let baked = (worker.submit(&claim, extent, rgba16f.to_vec()).await)
+					.unwrap_or_else(|_| Err(crate::GpuWorkerError::Unavailable.into()));
+				drop(claim);
+				match baked {
+					Ok(baked) => {
+						context.debug("Generated environment maps on the GPU.");
+						return store_baked_image(context, url, baked).await;
+					}
+					Err(error) => context.warn(format!(
+						"GPU environment-map generation failed; using the CPU fallback. The most likely cause is an unavailable or unsupported GPU path. Error: {error}"
+					)),
+				}
 			}
 		}
 
@@ -101,7 +143,7 @@ impl IBLGenerator {
 	#[cfg(all(test, feature = "gpu-ibl"))]
 	pub(crate) fn unavailable_for_test() -> Self {
 		Self {
-			gpu_worker: Some(GpuWorker::unavailable()),
+			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(std::sync::Arc::new(GpuWorker::unavailable()))),
 		}
 	}
 }

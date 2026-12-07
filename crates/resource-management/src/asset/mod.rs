@@ -939,6 +939,25 @@ pub async fn read_asset_from_source<'a>(
 pub(crate) fn path_has_exact_case(base: &std::path::Path, relative: &str) -> std::io::Result<bool> {
 	use std::path::Component;
 
+	// Fast path: on case-insensitive filesystems, `canonicalize` returns the exact on-disk casing in one syscall
+	// instead of enumerating every directory along the path with `read_dir`. If all relative components are normal and
+	// match the canonical suffix byte-for-byte, the casing is exact; symlinks and mismatches fall through below.
+	let relative_path = std::path::Path::new(relative);
+	if relative_path.components().all(|component| matches!(component, Component::Normal(_))) {
+		match std::fs::canonicalize(base.join(relative_path)) {
+			Ok(canonical) => {
+				let mut expected = relative_path.components().rev();
+				let mut actual = canonical.components().rev();
+				let exact = expected.by_ref().all(|want| actual.next() == Some(want));
+				if exact {
+					return Ok(true);
+				}
+			}
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+			Err(_) => {}
+		}
+	}
+
 	let mut directory = base.to_path_buf();
 
 	for component in std::path::Path::new(relative).components() {

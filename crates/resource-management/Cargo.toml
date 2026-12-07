@@ -55,6 +55,7 @@ base64 = "0.13.1"
 urlencoding = "2.1.3"
 ufbx = "0.11.2"
 image = { version = "0.25.10", default-features = false, features = ["ff", "hdr", "jpeg", "png", "pnm", "tiff"] }
+zune-jpeg = "0.5.15"
 meshopt = "0.6.2"
 serde = "1.0.219"
 # Floats such as bake durations must read back exactly as they were written.

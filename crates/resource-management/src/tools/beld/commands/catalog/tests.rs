@@ -21,6 +21,7 @@ pub(in crate::tools::beld::commands) fn image(
 		format,
 		gamma: Gamma::SRGB,
 		extent: [4, 4, 1],
+		array_layers: 1,
 		mip_count: 1,
 		cpu_readable: false,
 		ibl: None,

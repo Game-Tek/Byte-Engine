@@ -12,6 +12,8 @@ use crate::types::{Formats, Gamma};
 pub(crate) mod bc5;
 #[cfg(any(test, feature = "gpu-mips"))]
 pub(crate) mod bc7;
+#[cfg(feature = "gpu-mips")]
+pub(crate) mod coverage;
 mod encoding;
 #[cfg(feature = "gpu-mips")]
 pub mod gpu;
@@ -58,45 +60,16 @@ pub enum MipGenerator {
 	Gpu(gpu::MaterialMipGenerator),
 }
 
-/// The `MipClaim` struct holds an image's place at its [`MipGenerator`], from before the image's pixels exist until its
-/// chain is encoded.
-///
-/// The image processor takes one with [`MipGenerator::claim`] before it allocates an image, so images wait for the GPU
-/// while they hold no memory, instead of queueing at the GPU with their pixels decoded. The CPU generator has no queue,
-/// so its claims never wait.
-pub(crate) struct MipClaim {
-	#[cfg(feature = "gpu-mips")]
-	gpu: Option<crate::processing::gpu_worker::GpuClaim>,
-}
-
 impl MipGenerator {
-	/// Waits until the generator can take another image soon, and returns the claim its chain is encoded under.
-	///
-	/// Claim before allocating the image's pixels, and keep the claim until the chain is encoded. Never await another
-	/// bake while holding it.
-	pub(crate) async fn claim(&self) -> MipClaim {
-		match self {
-			Self::Cpu => MipClaim {
-				#[cfg(feature = "gpu-mips")]
-				gpu: None,
-			},
-			#[cfg(feature = "gpu-mips")]
-			Self::Gpu(generator) => MipClaim {
-				gpu: Some(generator.claim().await),
-			},
-		}
-	}
-
 	/// Filters `base_level` down to one texel and writes every level, base level first, into `output` encoded as
 	/// `output_format`.
 	///
 	/// `base_level` holds `width` by `height` texels in the [`filtering_format`] of `output_format`. `output` holds
-	/// exactly [`encoded_mip_chain_size`] bytes, and each level directly follows the one before it. `claim` comes from
-	/// [`Self::claim`]. With `coverage`, each level below the base keeps the base level's coverage. The GPU path awaits
-	/// its worker without blocking the calling runtime thread.
+	/// exactly [`encoded_mip_chain_size`] bytes, and each level directly follows the one before it. With `coverage`,
+	/// each level below the base keeps the base level's coverage. The GPU path awaits its worker without blocking the
+	/// calling runtime thread.
 	pub(crate) async fn encode_mip_chain(
 		&self,
-		claim: &MipClaim,
 		output_format: Formats,
 		gamma: Gamma,
 		width: u32,
@@ -105,15 +78,10 @@ impl MipGenerator {
 		output: &mut [u8],
 		coverage: Option<Coverage>,
 	) -> Result<(), MipGenerationError> {
-		// The CPU path has no queue, so only the GPU path reads the claim.
-		#[cfg(not(feature = "gpu-mips"))]
-		let _ = claim;
-		// The GPU encodes the levels it filters before the CPU could scale them, so chains that keep coverage stay on the
-		// CPU.
 		#[cfg(feature = "gpu-mips")]
-		if let (Self::Gpu(generator), Some(claim), None) = (self, &claim.gpu, coverage) {
+		if let Self::Gpu(generator) = self {
 			match generator
-				.encode_mip_chain(claim, output_format, gamma, width, height, base_level, output)
+				.encode_mip_chain(output_format, gamma, width, height, base_level, output, coverage)
 				.await
 			{
 				Ok(()) => return Ok(()),
@@ -158,11 +126,9 @@ impl MipGenerator {
 	/// This is the copy-free form of [`Self::encode_mip_chain`] for formats that [`stores_filtering_texels`]: the
 	/// stored base level is the filtering surface, so each level filters straight from the previous one in place, with
 	/// no separate base or lower-level buffers. `chain` holds exactly [`encoded_mip_chain_size`] bytes, and only its
-	/// base level needs to be written. `claim` comes from [`Self::claim`]. With `coverage`, each level below the base
-	/// keeps the base level's coverage.
+	/// base level needs to be written. With `coverage`, each level below the base keeps the base level's coverage.
 	pub(crate) async fn filter_mip_chain_in_place(
 		&self,
-		claim: &MipClaim,
 		format: Formats,
 		gamma: Gamma,
 		width: u32,
@@ -182,13 +148,11 @@ impl MipGenerator {
 			});
 		}
 
-		#[cfg(not(feature = "gpu-mips"))]
-		let _ = claim;
 		#[cfg(feature = "gpu-mips")]
-		let filtered = match (self, &claim.gpu) {
-			(Self::Gpu(generator), Some(claim)) => {
+		let filtered = match self {
+			Self::Gpu(generator) => {
 				match generator
-					.filter_mip_chain_in_place(claim, format, gamma, width, height, chain)
+					.filter_mip_chain_in_place(format, gamma, width, height, chain, coverage)
 					.await
 				{
 					Ok(()) => true,
@@ -202,17 +166,18 @@ impl MipGenerator {
 					}
 				}
 			}
-			_ => false,
+			Self::Cpu => false,
 		};
 		#[cfg(not(feature = "gpu-mips"))]
 		let filtered = false;
 
+		if filtered {
+			return Ok(());
+		}
+
 		let bytes_per_pixel = format.texel_bytes().ok_or(MipGenerationError::UnsupportedFormat(format))?;
 		let (base_level, lower_levels) = chain.split_at_mut(width as usize * height as usize * bytes_per_pixel);
-		if !filtered {
-			filter_lower_levels(format, gamma, width, height, base_level, lower_levels)?;
-		}
-		// Coverage scales levels that are already filtered, so it applies the same way to either filter's output.
+		filter_lower_levels(format, gamma, width, height, base_level, lower_levels)?;
 		if let Some(coverage) = coverage {
 			keep_coverage(format, width, height, base_level, lower_levels, coverage)?;
 		}

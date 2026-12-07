@@ -414,6 +414,7 @@ dependencies = [
  "usvg",
  "vorbis_rs",
  "windows 0.62.2",
+ "zune-jpeg",
 ]
 
 [[package]]

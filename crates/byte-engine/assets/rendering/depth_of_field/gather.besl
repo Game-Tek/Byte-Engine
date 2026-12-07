@@ -147,8 +147,11 @@ ring_uv_offset: fn (index: u32, cos_x: f32, sin_x: f32, cos_y: f32, sin_y: f32) 
 gather_ring: fn (level: Texture2D, ring: u32, uv: vec2f, inverse_extent: vec2f, center: f32, center_reach: f32, search: f32, rotation: vec2f, jitter: f32) -> vec4f {
 	let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let inner: f32 = RING_INNER_RADIUS[ring];
-	if (inner >= search) {
-		return sum;
+	when inner >= search {
+		true => {
+			return sum;
+		}
+		false => {}
 	}
 	// Each ring takes the noise shifted by the golden ratio, so neighboring rings' radii don't move together; the
 	// square root spreads the radii evenly over the ring's area.
@@ -212,8 +215,11 @@ main: fn (input: StageInput) -> void {
 	let origin: vec2u = pixel - local;
 	let extent: vec2u = texture_size(source_level_0);
 	let last: vec2u = extent - vec2u(1, 1);
-	if (lane == 0) {
-		atomic_store(search_reach[0], 0);
+	when lane == 0 {
+		true => {
+			atomic_store(search_reach[0], 0);
+		}
+		false => {}
 	}
 
 	// Compute the tile's search reach first so completely sharp tiles (`search <= 1.0`) skip staging the 22x22 halo,
@@ -222,18 +228,27 @@ main: fn (input: StageInput) -> void {
 	let tiles: vec2u = (extent + vec2u(DEPTH_OF_FIELD_TILE_WIDTH - 1, DEPTH_OF_FIELD_TILE_WIDTH - 1)) / DEPTH_OF_FIELD_TILE_WIDTH;
 	workgroup_barrier();
 	let needed: f32 = 0.0;
-	if (lane < NEIGHBOR_TILES) {
-		let offset: vec2u = vec2u(lane % NEIGHBOR_WIDTH, lane / NEIGHBOR_WIDTH);
-		let neighbor: vec2u = tile + offset;
-		// Neighbors before the first tile wrap to huge values and fail the bound test like those past the last.
-		if (neighbor.x >= HALO && neighbor.y >= HALO && neighbor.x - HALO < tiles.x && neighbor.y - HALO < tiles.y) {
-			let index: u32 = (neighbor.y - HALO) * parameters.tiles_per_row + neighbor.x - HALO;
-			let neighbor_reach: f32 = tile_reaches.values[index] + 0.5;
-			let gap: vec2f = vec2f(tile_gap(offset.x), tile_gap(offset.y)) * f32(DEPTH_OF_FIELD_TILE_WIDTH);
-			if (neighbor_reach >= length(gap)) {
-				needed = neighbor_reach;
+	when lane < NEIGHBOR_TILES {
+		true => {
+			let offset: vec2u = vec2u(lane % NEIGHBOR_WIDTH, lane / NEIGHBOR_WIDTH);
+			let neighbor: vec2u = tile + offset;
+			// Neighbors before the first tile wrap to huge values and fail the bound test like those past the last.
+			when neighbor.x >= HALO && neighbor.y >= HALO && neighbor.x - HALO < tiles.x && neighbor.y - HALO < tiles.y {
+				true => {
+					let index: u32 = (neighbor.y - HALO) * parameters.tiles_per_row + neighbor.x - HALO;
+					let neighbor_reach: f32 = tile_reaches.values[index] + 0.5;
+					let gap: vec2f = vec2f(tile_gap(offset.x), tile_gap(offset.y)) * f32(DEPTH_OF_FIELD_TILE_WIDTH);
+					when neighbor_reach >= length(gap) {
+						true => {
+							needed = neighbor_reach;
+						}
+						false => {}
+					}
+				}
+				false => {}
 			}
 		}
+		false => {}
 	}
 	// The widest of each aligned group of 16 lanes from lane shuffles, then one atomic per group; every lane takes
 	// part in the shuffles, and only the first four groups hold neighbors.
@@ -241,17 +256,26 @@ main: fn (input: StageInput) -> void {
 	needed = max(needed, subgroup_shuffle_xor_f32(needed, 2));
 	needed = max(needed, subgroup_shuffle_xor_f32(needed, 4));
 	needed = max(needed, subgroup_shuffle_xor_f32(needed, 8));
-	if (lane < NEIGHBOR_TILES && lane % DEPTH_OF_FIELD_TILE_WIDTH == 0) {
-		atomic_max(search_reach[0], u32(ceil(needed * REACH_STEPS_PER_PIXEL)));
+	when lane < NEIGHBOR_TILES && lane % DEPTH_OF_FIELD_TILE_WIDTH == 0 {
+		true => {
+			atomic_max(search_reach[0], u32(ceil(needed * REACH_STEPS_PER_PIXEL)));
+		}
+		false => {}
 	}
 	workgroup_barrier();
 	let search: f32 = f32(atomic_load(search_reach[0])) / REACH_STEPS_PER_PIXEL;
-	if (search <= 1.0) {
-		if (pixel.x < extent.x && pixel.y < extent.y) {
-			let texel: vec4f = fetch(source_level_0, pixel);
-			write(result, pixel, vec4f(texel.x, texel.y, texel.z, 0.0));
+	when search <= 1.0 {
+		true => {
+			when pixel.x < extent.x && pixel.y < extent.y {
+				true => {
+					let texel: vec4f = fetch(source_level_0, pixel);
+					write(result, pixel, vec4f(texel.x, texel.y, texel.z, 0.0));
+				}
+				false => {}
+			}
+			return;
 		}
-		return;
+		false => {}
 	}
 
 	// Stage the tile and its halo, clamped to the image like the sampler; each lane reads up to two texels, both
@@ -267,12 +291,18 @@ main: fn (input: StageInput) -> void {
 		vec2u(min(max(origin.x + second % SHARED_WIDTH, HALO) - HALO, last.x), min(max(origin.y + second / SHARED_WIDTH, HALO) - HALO, last.y))
 	);
 	shared_texel[first] = vec4f16(first_texel);
-	if (lane + WORKGROUP_LANES < SHARED_TEXELS) {
-		shared_texel[second] = vec4f16(second_texel);
+	when lane + WORKGROUP_LANES < SHARED_TEXELS {
+		true => {
+			shared_texel[second] = vec4f16(second_texel);
+		}
+		false => {}
 	}
 	workgroup_barrier();
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	// The inner taps, one per pixel within 3.5 pixels, from shared memory, in groups by distance. A group is skipped
@@ -284,101 +314,113 @@ main: fn (input: StageInput) -> void {
 	let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let texel_0: vec4f = vec4f(shared_texel[window + 69]);
 	sum = sum + inner_tap(texel_0, 0.0, center, center_reach);
-	if (search > 1.0) {
-		let texel_1: vec4f = vec4f(shared_texel[window + 47]);
-		let texel_2: vec4f = vec4f(shared_texel[window + 68]);
-		let texel_3: vec4f = vec4f(shared_texel[window + 70]);
-		let texel_4: vec4f = vec4f(shared_texel[window + 91]);
-		let texel_5: vec4f = vec4f(shared_texel[window + 46]);
-		let texel_6: vec4f = vec4f(shared_texel[window + 48]);
-		let texel_7: vec4f = vec4f(shared_texel[window + 90]);
-		let texel_8: vec4f = vec4f(shared_texel[window + 92]);
-		sum = sum + inner_tap(texel_1, 1.0, center, center_reach);
-		sum = sum + inner_tap(texel_2, 1.0, center, center_reach);
-		sum = sum + inner_tap(texel_3, 1.0, center, center_reach);
-		sum = sum + inner_tap(texel_4, 1.0, center, center_reach);
-		sum = sum + inner_tap(texel_5, 1.414214, center, center_reach);
-		sum = sum + inner_tap(texel_6, 1.414214, center, center_reach);
-		sum = sum + inner_tap(texel_7, 1.414214, center, center_reach);
-		sum = sum + inner_tap(texel_8, 1.414214, center, center_reach);
+	when search > 1.0 {
+		true => {
+			let texel_1: vec4f = vec4f(shared_texel[window + 47]);
+			let texel_2: vec4f = vec4f(shared_texel[window + 68]);
+			let texel_3: vec4f = vec4f(shared_texel[window + 70]);
+			let texel_4: vec4f = vec4f(shared_texel[window + 91]);
+			let texel_5: vec4f = vec4f(shared_texel[window + 46]);
+			let texel_6: vec4f = vec4f(shared_texel[window + 48]);
+			let texel_7: vec4f = vec4f(shared_texel[window + 90]);
+			let texel_8: vec4f = vec4f(shared_texel[window + 92]);
+			sum = sum + inner_tap(texel_1, 1.0, center, center_reach);
+			sum = sum + inner_tap(texel_2, 1.0, center, center_reach);
+			sum = sum + inner_tap(texel_3, 1.0, center, center_reach);
+			sum = sum + inner_tap(texel_4, 1.0, center, center_reach);
+			sum = sum + inner_tap(texel_5, 1.414214, center, center_reach);
+			sum = sum + inner_tap(texel_6, 1.414214, center, center_reach);
+			sum = sum + inner_tap(texel_7, 1.414214, center, center_reach);
+			sum = sum + inner_tap(texel_8, 1.414214, center, center_reach);
+		}
+		false => {}
 	}
-	if (search > 2.0) {
-		let texel_9: vec4f = vec4f(shared_texel[window + 25]);
-		let texel_10: vec4f = vec4f(shared_texel[window + 67]);
-		let texel_11: vec4f = vec4f(shared_texel[window + 71]);
-		let texel_12: vec4f = vec4f(shared_texel[window + 113]);
-		let texel_13: vec4f = vec4f(shared_texel[window + 24]);
-		let texel_14: vec4f = vec4f(shared_texel[window + 26]);
-		let texel_15: vec4f = vec4f(shared_texel[window + 45]);
-		let texel_16: vec4f = vec4f(shared_texel[window + 49]);
-		let texel_17: vec4f = vec4f(shared_texel[window + 89]);
-		let texel_18: vec4f = vec4f(shared_texel[window + 93]);
-		let texel_19: vec4f = vec4f(shared_texel[window + 112]);
-		let texel_20: vec4f = vec4f(shared_texel[window + 114]);
-		sum = sum + inner_tap(texel_9, 2.0, center, center_reach);
-		sum = sum + inner_tap(texel_10, 2.0, center, center_reach);
-		sum = sum + inner_tap(texel_11, 2.0, center, center_reach);
-		sum = sum + inner_tap(texel_12, 2.0, center, center_reach);
-		sum = sum + inner_tap(texel_13, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_14, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_15, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_16, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_17, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_18, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_19, 2.236068, center, center_reach);
-		sum = sum + inner_tap(texel_20, 2.236068, center, center_reach);
+	when search > 2.0 {
+		true => {
+			let texel_9: vec4f = vec4f(shared_texel[window + 25]);
+			let texel_10: vec4f = vec4f(shared_texel[window + 67]);
+			let texel_11: vec4f = vec4f(shared_texel[window + 71]);
+			let texel_12: vec4f = vec4f(shared_texel[window + 113]);
+			let texel_13: vec4f = vec4f(shared_texel[window + 24]);
+			let texel_14: vec4f = vec4f(shared_texel[window + 26]);
+			let texel_15: vec4f = vec4f(shared_texel[window + 45]);
+			let texel_16: vec4f = vec4f(shared_texel[window + 49]);
+			let texel_17: vec4f = vec4f(shared_texel[window + 89]);
+			let texel_18: vec4f = vec4f(shared_texel[window + 93]);
+			let texel_19: vec4f = vec4f(shared_texel[window + 112]);
+			let texel_20: vec4f = vec4f(shared_texel[window + 114]);
+			sum = sum + inner_tap(texel_9, 2.0, center, center_reach);
+			sum = sum + inner_tap(texel_10, 2.0, center, center_reach);
+			sum = sum + inner_tap(texel_11, 2.0, center, center_reach);
+			sum = sum + inner_tap(texel_12, 2.0, center, center_reach);
+			sum = sum + inner_tap(texel_13, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_14, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_15, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_16, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_17, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_18, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_19, 2.236068, center, center_reach);
+			sum = sum + inner_tap(texel_20, 2.236068, center, center_reach);
+		}
+		false => {}
 	}
-	if (search > 2.828427) {
-		let texel_21: vec4f = vec4f(shared_texel[window + 23]);
-		let texel_22: vec4f = vec4f(shared_texel[window + 27]);
-		let texel_23: vec4f = vec4f(shared_texel[window + 111]);
-		let texel_24: vec4f = vec4f(shared_texel[window + 115]);
-		let texel_25: vec4f = vec4f(shared_texel[window + 3]);
-		let texel_26: vec4f = vec4f(shared_texel[window + 66]);
-		let texel_27: vec4f = vec4f(shared_texel[window + 72]);
-		let texel_28: vec4f = vec4f(shared_texel[window + 135]);
-		let texel_29: vec4f = vec4f(shared_texel[window + 2]);
-		let texel_30: vec4f = vec4f(shared_texel[window + 4]);
-		let texel_31: vec4f = vec4f(shared_texel[window + 44]);
-		let texel_32: vec4f = vec4f(shared_texel[window + 50]);
-		let texel_33: vec4f = vec4f(shared_texel[window + 88]);
-		let texel_34: vec4f = vec4f(shared_texel[window + 94]);
-		let texel_35: vec4f = vec4f(shared_texel[window + 134]);
-		let texel_36: vec4f = vec4f(shared_texel[window + 136]);
-		sum = sum + inner_tap(texel_21, 2.828427, center, center_reach);
-		sum = sum + inner_tap(texel_22, 2.828427, center, center_reach);
-		sum = sum + inner_tap(texel_23, 2.828427, center, center_reach);
-		sum = sum + inner_tap(texel_24, 2.828427, center, center_reach);
-		sum = sum + inner_tap(texel_25, 3.0, center, center_reach);
-		sum = sum + inner_tap(texel_26, 3.0, center, center_reach);
-		sum = sum + inner_tap(texel_27, 3.0, center, center_reach);
-		sum = sum + inner_tap(texel_28, 3.0, center, center_reach);
-		sum = sum + inner_tap(texel_29, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_30, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_31, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_32, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_33, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_34, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_35, 3.162278, center, center_reach);
-		sum = sum + inner_tap(texel_36, 3.162278, center, center_reach);
+	when search > 2.828427 {
+		true => {
+			let texel_21: vec4f = vec4f(shared_texel[window + 23]);
+			let texel_22: vec4f = vec4f(shared_texel[window + 27]);
+			let texel_23: vec4f = vec4f(shared_texel[window + 111]);
+			let texel_24: vec4f = vec4f(shared_texel[window + 115]);
+			let texel_25: vec4f = vec4f(shared_texel[window + 3]);
+			let texel_26: vec4f = vec4f(shared_texel[window + 66]);
+			let texel_27: vec4f = vec4f(shared_texel[window + 72]);
+			let texel_28: vec4f = vec4f(shared_texel[window + 135]);
+			let texel_29: vec4f = vec4f(shared_texel[window + 2]);
+			let texel_30: vec4f = vec4f(shared_texel[window + 4]);
+			let texel_31: vec4f = vec4f(shared_texel[window + 44]);
+			let texel_32: vec4f = vec4f(shared_texel[window + 50]);
+			let texel_33: vec4f = vec4f(shared_texel[window + 88]);
+			let texel_34: vec4f = vec4f(shared_texel[window + 94]);
+			let texel_35: vec4f = vec4f(shared_texel[window + 134]);
+			let texel_36: vec4f = vec4f(shared_texel[window + 136]);
+			sum = sum + inner_tap(texel_21, 2.828427, center, center_reach);
+			sum = sum + inner_tap(texel_22, 2.828427, center, center_reach);
+			sum = sum + inner_tap(texel_23, 2.828427, center, center_reach);
+			sum = sum + inner_tap(texel_24, 2.828427, center, center_reach);
+			sum = sum + inner_tap(texel_25, 3.0, center, center_reach);
+			sum = sum + inner_tap(texel_26, 3.0, center, center_reach);
+			sum = sum + inner_tap(texel_27, 3.0, center, center_reach);
+			sum = sum + inner_tap(texel_28, 3.0, center, center_reach);
+			sum = sum + inner_tap(texel_29, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_30, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_31, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_32, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_33, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_34, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_35, 3.162278, center, center_reach);
+			sum = sum + inner_tap(texel_36, 3.162278, center, center_reach);
+		}
+		false => {}
 	}
 
 	// The rings beyond start at radius 3.5; skip blue-noise fetch, cos/sin, and all 7 ring checks when no blur reaches them.
 	let rings: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (search > RING_INNER_RADIUS[0]) {
-		let noise: vec4f = fetch(blue_noise, vec2u(pixel.x % BLUE_NOISE_SIDE, pixel.y % BLUE_NOISE_SIDE));
-		let angle: f32 = noise.x * 0.392699082;
-		let rotation: vec2f = vec2f(cos(angle), sin(angle));
-		let inverse_extent: vec2f = vec2f(1.0 / f32(extent.x), 1.0 / f32(extent.y));
-		let uv: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) * inverse_extent;
-		rings = gather_ring(source_level_0, 0, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		rings = rings + gather_ring(source_level_1, 1, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		rings = rings + gather_ring(source_level_1, 2, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		rings = rings + gather_ring(source_level_2, 3, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		rings = rings + gather_ring(source_level_2, 4, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		rings = rings + gather_ring(source_level_3, 5, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		rings = rings + gather_ring(source_level_3, 6, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
-		sum = sum + rings;
+	when search > RING_INNER_RADIUS[0] {
+		true => {
+			let noise: vec4f = fetch(blue_noise, vec2u(pixel.x % BLUE_NOISE_SIDE, pixel.y % BLUE_NOISE_SIDE));
+			let angle: f32 = noise.x * 0.392699082;
+			let rotation: vec2f = vec2f(cos(angle), sin(angle));
+			let inverse_extent: vec2f = vec2f(1.0 / f32(extent.x), 1.0 / f32(extent.y));
+			let uv: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) * inverse_extent;
+			rings = gather_ring(source_level_0, 0, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			rings = rings + gather_ring(source_level_1, 1, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			rings = rings + gather_ring(source_level_1, 2, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			rings = rings + gather_ring(source_level_2, 3, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			rings = rings + gather_ring(source_level_2, 4, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			rings = rings + gather_ring(source_level_3, 5, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			rings = rings + gather_ring(source_level_3, 6, uv, inverse_extent, center, center_reach, search, rotation, noise.y);
+			sum = sum + rings;
+		}
+		false => {}
 	}
 
 	// The pixel's own tap covers at least half of it, so the sum of weights is never 0.

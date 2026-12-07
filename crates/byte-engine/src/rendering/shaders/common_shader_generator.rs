@@ -2,8 +2,11 @@
 // same implementation that every graphics backend lowers for production use.
 const COMMON_SHADER_SOURCE: &str = r#"
 	sign_not_zero: fn (value: f32) -> f32 {
-		if (value < 0.0) {
-			return 0.0 - 1.0;
+		when value < 0.0 {
+			true => {
+				return 0.0 - 1.0;
+			}
+			false => {}
 		}
 		return 1.0;
 	}
@@ -12,11 +15,14 @@ const COMMON_SHADER_SOURCE: &str = r#"
 		let denominator: f32 = abs(direction.x) + abs(direction.y) + abs(direction.z);
 		let unit: vec3f = direction / max(denominator, 0.000001);
 		let encoded: vec2f = vec2f(unit.x, unit.y);
-		if (unit.z < 0.0) {
-			encoded = vec2f(
-				(1.0 - abs(unit.y)) * sign_not_zero(unit.x),
-				(1.0 - abs(unit.x)) * sign_not_zero(unit.y)
-			);
+		when unit.z < 0.0 {
+			true => {
+				encoded = vec2f(
+					(1.0 - abs(unit.y)) * sign_not_zero(unit.x),
+					(1.0 - abs(unit.x)) * sign_not_zero(unit.y)
+				);
+			}
+			false => {}
 		}
 		return encoded * 0.5 + vec2f(0.5, 0.5);
 	}
@@ -26,12 +32,18 @@ const COMMON_SHADER_SOURCE: &str = r#"
 		let direction: vec3f = vec3f(encoded.x, encoded.y, 1.0 - abs(encoded.x) - abs(encoded.y));
 		let fold: f32 = clamp(0.0 - direction.z, 0.0, 1.0);
 		let x_adjustment: f32 = 0.0 - fold;
-		if (direction.x < 0.0) {
-			x_adjustment = fold;
+		when direction.x < 0.0 {
+			true => {
+				x_adjustment = fold;
+			}
+			false => {}
 		}
 		let y_adjustment: f32 = 0.0 - fold;
-		if (direction.y < 0.0) {
-			y_adjustment = fold;
+		when direction.y < 0.0 {
+			true => {
+				y_adjustment = fold;
+			}
+			false => {}
 		}
 		return normalize(vec3f(direction.x + x_adjustment, direction.y + y_adjustment, direction.z));
 	}
@@ -46,8 +58,11 @@ const COMMON_SHADER_SOURCE: &str = r#"
 		let b: f32 = dot(offset, direction);
 		let c: f32 = dot(offset, offset) - radius * radius;
 		let discriminant: f32 = b * b - c;
-		if (discriminant < 0.0) {
-			return vec2f(1.0, 0.0);
+		when discriminant < 0.0 {
+			true => {
+				return vec2f(1.0, 0.0);
+			}
+			false => {}
 		}
 		let root: f32 = sqrt(discriminant);
 		return vec2f((0.0 - b) - root, (0.0 - b) + root);
@@ -62,8 +77,11 @@ const COMMON_SHADER_SOURCE: &str = r#"
 		ozone_strength: f32
 	) -> vec3f {
 		let altitude: f32 = length(sample_position - planet_center) - ground_radius;
-		if (altitude < 0.0) {
-			return vec3f(0.0, 0.0, 0.0);
+		when altitude < 0.0 {
+			true => {
+				return vec3f(0.0, 0.0, 0.0);
+			}
+			false => {}
 		}
 		let rayleigh: f32 = exp((0.0 - altitude) / rayleigh_scale_height);
 		let mie: f32 = exp((0.0 - altitude) / mie_scale_height);

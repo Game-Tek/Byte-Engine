@@ -11,8 +11,11 @@ neighbor_max: descriptor<{ type: TileVelocities, binding: 2, access: write }>;
 main: fn (input: StageInput) -> void {
 	let tile: vec2u = input.thread_id;
 	let tiles: vec2u = parameters.tiles;
-	if (tile.x >= tiles.x || tile.y >= tiles.y) {
-		return;
+	when tile.x >= tiles.x || tile.y >= tiles.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let longest: vec2f = vec2f(0.0, 0.0);
 	// Neighbors past the image's edge clamp to the edge tiles, which the 3x3 already holds.

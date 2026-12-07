@@ -6,12 +6,12 @@ mod bools;
 mod entry;
 mod layers;
 mod lowering;
-mod matching;
+mod when;
 mod resolution;
 mod samplers;
 
 pub use ast::{
-	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, MatchArm, Name,
+	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Name,
 	Node, NodeId, NodeMap, NodeSet, Nodes, Placement, Program, UnsignedTexels,
 };
 pub(crate) use ast::{FLOAT_INPUT_ATTACHMENT, UNSIGNED_INPUT_ATTACHMENT, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
@@ -886,24 +886,24 @@ mod tests {
 
 	// TODO: test function with body with missing close brace
 
-	/// A match lexes to distinct labels and one default, following Rust's first-match-wins rule.
+	/// A `when` lexes to distinct labels and one default, following Rust's first-match-wins rule.
 	#[test]
-	fn match_resolves_unreachable_patterns() {
+	fn when_resolves_unreachable_patterns() {
 		let builtins = crate::Builtins::new();
 		let program = crate::compile_to_besl(
-			"main: fn () -> void { let n: u32 = 0; match n { 0 | 1 => n = 1, 1 | 2 => n = 2, 0 => n = 3, 3 | _ => n = 4, 4 => n = 5 } }",
+			"main: fn () -> void { let n: u32 = 0; when n { 0 | 1 => n = 1, 1 | 2 => n = 2, 0 => n = 3, 3 | _ => n = 4, 4 => n = 5 } }",
 			crate::Program::new(&builtins),
 		)
-		.expect("Expected the match to lex");
+		.expect("Expected the `when` to lex");
 		let main = program.get_child(program.root(), "main").expect("Expected main");
 		let Nodes::Function { statements, .. } = program[main].node() else {
 			panic!("Expected function");
 		};
-		let Nodes::Match {
+		let Nodes::When {
 			r#type, arms, default, ..
 		} = program[statements[1]].node()
 		else {
-			panic!("Expected match");
+			panic!("Expected a `when`");
 		};
 
 		assert_eq!(program.name(*r#type), Some("u32"));
@@ -1170,25 +1170,25 @@ mod tests {
 				vec!["UndeclaredName"],
 			),
 			// A statement block's last expression without `;` must not produce a value that would be silently lost.
-			("main: fn () -> void { let x: u32 = 1; if (true) { x } }".into(), vec![]),
+			("main: fn () -> void { let x: u32 = 1; when true { true => { x } false => {} } }".into(), vec![]),
 			("get: fn () -> u32 { let x: u32 = 1; x } main: fn () -> void {}".into(), vec![]),
 			(
 				"one: fn () -> u32 { return 1; } get: fn () -> u32 { one() } main: fn () -> void {}".into(),
 				vec![],
 			),
-			("main: fn () -> void { let x: u32 = 1; match x { 0 => x, _ => {} } }".into(), vec![]),
+			("main: fn () -> void { let x: u32 = 1; when x { 0 => x, _ => {} } }".into(), vec![]),
 			// A value whose branches run statements needs a statement to run them before. A `for` condition or update
 			// runs on every iteration and a constant runs nowhere.
 			(
-				"main: fn () -> void { for (let i: u32 = 0; i < match i { _ => 2 }; i = i + 1) {} }".into(),
+				"main: fn () -> void { for (let i: u32 = 0; i < when i { _ => 2 }; i = i + 1) {} }".into(),
 				vec![],
 			),
 			(
-				"main: fn () -> void { for (let i: u32 = 0; i < 2; i = i + if (true) { let one: u32 = 1; one } else { 2 }) {} }"
+				"main: fn () -> void { for (let i: u32 = 0; i < 2; i = i + when true { true => { let one: u32 = 1; one } false => { 2 } }) {} }"
 					.into(),
 				vec![],
 			),
-			("LIMIT: const u32 = u32(match 1 { _ => 2 }); main: fn () -> void {}".into(), vec![]),
+			("LIMIT: const u32 = u32(when 1 { _ => 2 }); main: fn () -> void {}".into(), vec![]),
 			// Bool members.
 			(
 				"Flags: struct { values: bool[4] } main: fn () -> void {}".into(),
@@ -1256,35 +1256,36 @@ mod tests {
 		// Declarations inside a block stay in that block.
 		for block in [
 			"",
-			"if (true) { let leaked: u32 = 1; }",
-			"if (true) {} else { let leaked: u32 = 1; }",
-			"if (true) {} else if (true) { let leaked: u32 = 1; }",
-			"match 1 { 0 => { let leaked: u32 = 1; } _ => {} }",
-			"match 1 { 0 => {} _ => { let leaked: u32 = 1; } }",
+			"when true { true => { let leaked: u32 = 1; } false => {} }",
+			"when true { true => {} false => { let leaked: u32 = 1; } }",
+			"when true { true => {} false => when true { true => { let leaked: u32 = 1; } false => {} } }",
+			"when 1 { 0 => { let leaked: u32 = 1; } _ => {} }",
+			"when 1 { 0 => {} _ => { let leaked: u32 = 1; } }",
 			"for (let leaked: u32 = 0; leaked < 1; leaked = leaked + 1) {}",
 			"for (let i: u32 = 0; i < 1; i = i + 1) { let leaked: u32 = 1; }",
-			"let x: u32 = if (true) { let leaked: u32 = 1; leaked } else { 2 };",
-			"let x: u32 = match 1 { 0 => { let leaked: u32 = 1; leaked } _ => 2 };",
+			"let x: u32 = when true { true => { let leaked: u32 = 1; leaked } false => 2 };",
+			"let x: u32 = when 1 { 0 => { let leaked: u32 = 1; leaked } _ => 2 };",
 		] {
 			cases.push((format!("main: fn () -> void {{ {block} leaked = 2; }}"), vec![]));
 		}
-		// `break` and `continue` need an enclosing loop, even in a match arm that can never run, and each branch of an
-		// `if` or `match` value must end in a value or leave with control flow, and an `if` value needs an `else`.
+		// `break` and `continue` need an enclosing loop, even in an arm that can never run, each arm of a `when` value
+		// must end in a value or leave with control flow, and a `when` on a `bool` must cover both values.
 		for statement in [
 			"break;",
-			"if (true) { continue; }",
-			"match true { _ => {} false => break }",
-			"match 1 { 0 => {} _ => { match 2 { _ => continue } } }",
-			"let x: u32 = if (true) { break; } else { 1 };",
-			"let x: u32 = match 1 { 0 => { continue; } _ => 1 };",
-			"let x: u32 = if (true) { 1 };",
-			"let x: u32 = if (true) { 1; } else { 2 };",
-			"let x: u32 = match 1 { 0 => {} _ => 2 };",
-			"let x: u32 = if (true) { return; } else { return; };",
+			"when true { true => { continue; } false => {} }",
+			"when true { _ => {} false => break }",
+			"when 1 { 0 => {} _ => { when 2 { _ => continue } } }",
+			"let x: u32 = when true { true => { break; } false => 1 };",
+			"let x: u32 = when 1 { 0 => { continue; } _ => 1 };",
+			"let x: u32 = when true { true => 1 };",
+			"when true { true => {} }",
+			"let x: u32 = when true { true => { 1; } false => 2 };",
+			"let x: u32 = when 1 { 0 => {} _ => 2 };",
+			"let x: u32 = when true { true => { return; } false => { return; } };",
 		] {
 			cases.push((format!("main: fn () -> void {{ {statement} }}"), vec![]));
 		}
-		// A match must cover every scrutinee value with patterns of the scrutinee's type.
+		// A `when` must cover every value of what it branches on, with patterns of that value's type.
 		for (scrutinee, arms) in [
 			("0", "0 => {} 1 => {}"),
 			("0", ""),
@@ -1295,7 +1296,7 @@ mod tests {
 			("u16(0)", "65536 => {} _ => {}"),
 			("1.0", "_ => {}"),
 		] {
-			cases.push((format!("main: fn () -> void {{ match {scrutinee} {{ {arms} }} }}"), vec![]));
+			cases.push((format!("main: fn () -> void {{ when {scrutinee} {{ {arms} }} }}"), vec![]));
 		}
 
 		for (source, expected) in cases {
@@ -1319,13 +1320,13 @@ mod tests {
 			"shade: fn (pixel: vec2u) -> u32 { return pixel.x + pixel.y; } main: fn (input: StageInput) -> output { id: u32 } { let pixel: vec2u = input.pixel; return { id: shade(pixel) }; }",
 			// Short scalar arrays lower to vectors, so they stay valid return types, and any array stays a valid parameter.
 			"pass: fn (values: vec4f[16]) -> u32[4] { return u32[4](1, 2, 3, 4); } main: fn () -> void {}",
-			"main: fn () -> void { let x: u32 = 1; if (true) { x = 2 } }",
-			"main: fn () -> void { let x: u32 = 1; match x { 0 => x = 2, _ => {} } }",
-			"get: fn () -> u32 { let x: u32 = 1; if (true) { return x } return 0; } main: fn () -> void {}",
-			// A plain `if` value can run in a loop condition.
-			"main: fn () -> void { for (let i: u32 = 0; i < if (true) { 2 } else { 3 }; i = i + 1) {} }",
-			// A structural `main` can return an `if` value whose branches read its contextual inputs.
-			"main: fn (pipeline_input: interface { uv: vec2f }) -> output { color: vec4f } { return { color: if (pipeline_input.uv.x > 0.5) { let red: f32 = pipeline_input.uv.y; vec4f(red, 0.0, 0.0, 1.0) } else { vec4f(pipeline_input.uv.x, 0.0, 0.0, 1.0) } }; }",
+			"main: fn () -> void { let x: u32 = 1; when true { true => { x = 2 } false => {} } }",
+			"main: fn () -> void { let x: u32 = 1; when x { 0 => x = 2, _ => {} } }",
+			"get: fn () -> u32 { let x: u32 = 1; when true { true => { return x } false => {} } return 0; } main: fn () -> void {}",
+			// A `when` on a `bool` whose arms are plain values can run in a loop condition.
+			"main: fn () -> void { for (let i: u32 = 0; i < when true { true => { 2 } false => { 3 } }; i = i + 1) {} }",
+			// A structural `main` can return a `when` value whose arms read its contextual inputs.
+			"main: fn (pipeline_input: interface { uv: vec2f }) -> output { color: vec4f } { return { color: when pipeline_input.uv.x > 0.5 { true => { let red: f32 = pipeline_input.uv.y; vec4f(red, 0.0, 0.0, 1.0) } false => { vec4f(pipeline_input.uv.x, 0.0, 0.0, 1.0) } } }; }",
 			// Matrix products expose their vector result to later overload resolution.
 			"main: fn () -> void { let model: mat4x3f = mat4x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 0.0)); let transformed: vec3f = normalize(model * vec4f(1.0, 2.0, 3.0, 1.0)); let scaled: vec3f = normalize(2.0 * transformed); }",
 			// Bool members link in locals, constructors, and indexed places.
@@ -1334,8 +1335,8 @@ mod tests {
 		.map(String::from)
 		.to_vec();
 		for body in [
-			"match i { _ => {} 1 => break }",
-			"let x: u32 = if (i == 0) { continue; } else { i };",
+			"when i { _ => {} 1 => break }",
+			"let x: u32 = when i == 0 { true => { continue; } false => i };",
 		] {
 			sources.push(format!(
 				"main: fn () -> void {{ for (let i: u32 = 0; i < 1; i = i + 1) {{ {body} }} }}"
@@ -1346,7 +1347,7 @@ mod tests {
 			("u16(0)", "65535 => {} _ => {}"),
 			("0 < 1", "false => {} _ => {}"),
 		] {
-			sources.push(format!("main: fn () -> void {{ match {scrutinee} {{ {arms} }} }}"));
+			sources.push(format!("main: fn () -> void {{ when {scrutinee} {{ {arms} }} }}"));
 		}
 		sources.extend(RUNTIME_ARRAY_ELEMENTS.map(runtime_array_source));
 		for operation in ATOMICS {

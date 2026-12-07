@@ -483,19 +483,19 @@ fn intrinsics_and_operators_compute_their_results() {
 			("u32", "find_lsb(top)", Value::U32(31)),
 			("u32", "find_lsb(40)", Value::U32(3)),
 			("u32", "find_lsb(1)", Value::U32(0)),
-			("u32", "if (is_nan(zero_f16 / zero_f16)) { 1 } else { 0 }", Value::U32(1)),
-			("u32", "if (is_infinite(one_f16 / zero_f16)) { 1 } else { 0 }", Value::U32(1)),
+			("u32", "when is_nan(zero_f16 / zero_f16) { true => { 1 } false => { 0 } }", Value::U32(1)),
+			("u32", "when is_infinite(one_f16 / zero_f16) { true => { 1 } false => { 0 } }", Value::U32(1)),
 			(
 				"u32",
-				"if (is_finite(one_f16) && is_normal(one_f16)) { 1 } else { 0 }",
+				"when is_finite(one_f16) && is_normal(one_f16) { true => { 1 } false => { 0 } }",
 				Value::U32(1),
 			),
 			(
 				"u32",
-				"if (is_nan(0.0 / 0.0) && is_infinite(1.0 / 0.0)) { 1 } else { 0 }",
+				"when is_nan(0.0 / 0.0) && is_infinite(1.0 / 0.0) { true => { 1 } false => { 0 } }",
 				Value::U32(1),
 			),
-			("u32", "if (is_finite(1.0) && is_normal(1.0)) { 1 } else { 0 }", Value::U32(1)),
+			("u32", "when is_finite(1.0) && is_normal(1.0) { true => { 1 } false => { 0 } }", Value::U32(1)),
 			// `^` binds tighter than `|` and looser than `&`.
 			("u32", "mask ^ 10", Value::U32(6)),
 			("u32", "1 | mask ^ 6 & 3", Value::U32(1 | (12 ^ (6 & 3)))),
@@ -505,21 +505,21 @@ fn intrinsics_and_operators_compute_their_results() {
 			// Negation binds tighter than the product.
 			("f32", "-x * 2.0", Value::F32(-5.0)),
 			("vec3f", "-vec3f(1.0, -2.0, 3.0)", Value::Vec3F([-1.0, 2.0, -3.0])),
-			("u32", "if (!(one == 1)) { 10 } else { 20 }", Value::U32(20)),
+			("u32", "when !(one == 1) { true => { 10 } false => { 20 } }", Value::U32(20)),
 			// A run fails on division by zero, so these pass only when the branch or right side that divides by zero
 			// doesn't run.
-			("u32", "if (zero != 0) { four / zero } else { 7 }", Value::U32(7)),
-			("u32", "four / (if (zero == 0) { four } else { zero })", Value::U32(1)),
+			("u32", "when zero != 0 { true => { four / zero } false => { 7 } }", Value::U32(7)),
+			("u32", "four / (when zero == 0 { true => { four } false => { zero } })", Value::U32(1)),
 			(
 				"u32",
-				"if (four < 2) { 10 } else if (four < 5) { 20 } else { 30 }",
+				"when four < 2 { true => { 10 } false => when four < 5 { true => { 20 } false => { 30 } } }",
 				Value::U32(20),
 			),
-			("f32", "if (four > 3 || zero > 1) { 1.5 } else { 2.5 }", Value::F32(1.5)),
-			("u32", "if (zero != 0 && four / zero > 1) { 1 } else { 2 }", Value::U32(2)),
-			("u32", "if (zero == 0 || four / zero > 1) { 3 } else { 4 }", Value::U32(3)),
-			("u32", "if (zero == 0 && four / 2 > 1) { 5 } else { 6 }", Value::U32(5)),
-			("u32", "if (zero != 0 || four / 2 > 3) { 7 } else { 8 }", Value::U32(8)),
+			("f32", "when four > 3 || zero > 1 { true => { 1.5 } false => { 2.5 } }", Value::F32(1.5)),
+			("u32", "when zero != 0 && four / zero > 1 { true => { 1 } false => { 2 } }", Value::U32(2)),
+			("u32", "when zero == 0 || four / zero > 1 { true => { 3 } false => { 4 } }", Value::U32(3)),
+			("u32", "when zero == 0 && four / 2 > 1 { true => { 5 } false => { 6 } }", Value::U32(5)),
+			("u32", "when zero != 0 || four / 2 > 3 { true => { 7 } false => { 8 } }", Value::U32(8)),
 		],
 	);
 }
@@ -581,8 +581,11 @@ fn bool_members_pack_into_bits_in_declaration_order() {
 			flags.a = flags.b;
 			flags.b = false;
 			let local: Flags = Flags(true, false, 7, flags.c);
-			if (local.a && !local.b && local.c) {
-				flags.value = local.value;
+			when local.a && !local.b && local.c {
+				true => {
+					flags.value = local.value;
+				}
+				false => {}
 			}
 			many.f8 = true;
 			many.f0 = local.a;

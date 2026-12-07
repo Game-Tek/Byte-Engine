@@ -246,8 +246,11 @@ mod tests {
 		main: fn (input: StageInput) -> void {
 			let pixel: vec2u = input.thread_id;
 			let extent: vec2u = input.extent;
-			if (pixel.x >= extent.x || pixel.y >= extent.y) {
-				return;
+			when pixel.x >= extent.x || pixel.y >= extent.y {
+				true => {
+					return;
+				}
+				false => {}
 			}
 			write(result, pixel, fetch(source, pixel));
 		}

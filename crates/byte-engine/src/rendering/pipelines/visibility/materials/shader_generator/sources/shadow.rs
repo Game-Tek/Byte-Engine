@@ -36,8 +36,11 @@ shadow_receiver_plane_depth_gradient: fn (
 	);
 	let shadow_uv_determinant: f32 = shadow_uv_derivative_x.x * shadow_uv_derivative_y.y
 		- shadow_uv_derivative_y.x * shadow_uv_derivative_x.y;
-	if (abs(shadow_uv_determinant) <= 0.0000000001) {
-		return vec2f(0.0, 0.0);
+	when abs(shadow_uv_determinant) <= 0.0000000001 {
+		true => {
+			return vec2f(0.0, 0.0);
+		}
+		false => {}
 	}
 	return vec2f(
 		(light_ndc_derivative_x.z * shadow_uv_derivative_y.y
@@ -93,7 +96,7 @@ cone_shadow_tent_texel: fn (
 	let weight: f32 = (2.0 - abs(offset.x + 0.5 - receiver_offset.x)) * (2.0 - abs(offset.y + 0.5 - receiver_offset.y));
 	let inside: bool = offset.x >= inside_low.x && offset.y >= inside_low.y && offset.x < inside_high.x && offset.y < inside_high.y;
 	let tap_depth: f32 = first_depth + depth_step.x * offset.x + depth_step.y * offset.y;
-	return lit + weight * (if (inside && tap_depth >= 0.0) { step(stored_depth, tap_depth) } else { 1.0 });
+	return lit + weight * (when inside && tap_depth >= 0.0 { true => { step(stored_depth, tap_depth) } false => { 1.0 } });
 }
 "#;
 
@@ -203,8 +206,11 @@ sample_cone_shadow: fn (
 		world_space_position_derivative_y
 	);
 	let surface_depth: f32 = surface_light_ndc_position.z + surface_depth_bias;
-	if (surface_depth < 0.0 || surface_depth > 1.0) {
-		return 1.0;
+	when surface_depth < 0.0 || surface_depth > 1.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 
 	let shadow_map_extent: vec2u = texture_size(shadow_map);
@@ -235,12 +241,18 @@ point_shadow_occlusion: fn (
 	near: f32,
 	far: f32
 ) -> f32 {
-	if (face_distance <= near || closest_depth <= 0.0) {
-		return 1.0;
+	when face_distance <= near || closest_depth <= 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
-	if (face_distance >= far) {
-		// The cube projection has no valid receiver depth at or beyond its far plane.
-		return 1.0;
+	when face_distance >= far {
+		true => {
+			// The cube projection has no valid receiver depth at or beyond its far plane.
+			return 1.0;
+		}
+		false => {}
 	}
 	return step(closest_depth, receiver_depth + 2.0 / 65535.0);
 }
@@ -253,12 +265,18 @@ point_shadow_receiver_vector: fn (
 	receiver_plane_normal: vec3f
 ) -> vec3f {
 	let ray_alignment: f32 = dot(receiver_plane_normal, sample_direction);
-	if (abs(ray_alignment) <= 0.000001) {
-		return center_receiver_vector;
+	when abs(ray_alignment) <= 0.000001 {
+		true => {
+			return center_receiver_vector;
+		}
+		false => {}
 	}
 	let intersection_distance: f32 = dot(receiver_plane_normal, center_receiver_vector) / ray_alignment;
-	if (intersection_distance <= 0.0) {
-		return center_receiver_vector;
+	when intersection_distance <= 0.0 {
+		true => {
+			return center_receiver_vector;
+		}
+		false => {}
 	}
 	return sample_direction * intersection_distance;
 }
@@ -272,8 +290,11 @@ point_shadow_receiver_plane_normal: fn (
 ) -> vec3f {
 	let receiver_plane_normal: vec3f = cross(position_derivative_x, position_derivative_y);
 	let length_squared: f32 = dot(receiver_plane_normal, receiver_plane_normal);
-	if (length_squared <= 0.0) {
-		return vec3f(0.0, 0.0, 0.0);
+	when length_squared <= 0.0 {
+		true => {
+			return vec3f(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 	return receiver_plane_normal * inversesqrt(length_squared);
 }
@@ -290,29 +311,53 @@ point_shadow_texel_direction: fn (sample_direction: vec3f, shadow_map_resolution
 	);
 	let face: u32 = 0;
 	let face_coordinate: vec2f = vec2f(0.0, 0.0);
-	if (absolute_direction.x >= absolute_direction.y && absolute_direction.x >= absolute_direction.z) {
-		if (sample_direction.x >= 0.0) {
-			face = 0;
-			face_coordinate = vec2f(0.0 - sample_direction.z, 0.0 - sample_direction.y) / absolute_direction.x;
-		} else if (sample_direction.x < 0.0) {
-			face = 1;
-			face_coordinate = vec2f(sample_direction.z, 0.0 - sample_direction.y) / absolute_direction.x;
+	when absolute_direction.x >= absolute_direction.y && absolute_direction.x >= absolute_direction.z {
+		true => {
+			when sample_direction.x >= 0.0 {
+				true => {
+					face = 0;
+					face_coordinate = vec2f(0.0 - sample_direction.z, 0.0 - sample_direction.y) / absolute_direction.x;
+				}
+				false => when sample_direction.x < 0.0 {
+					true => {
+						face = 1;
+						face_coordinate = vec2f(sample_direction.z, 0.0 - sample_direction.y) / absolute_direction.x;
+					}
+					false => {}
+				}
+			}
 		}
-	} else if (absolute_direction.y >= absolute_direction.z) {
-		if (sample_direction.y >= 0.0) {
-			face = 2;
-			face_coordinate = vec2f(sample_direction.x, sample_direction.z) / absolute_direction.y;
-		} else if (sample_direction.y < 0.0) {
-			face = 3;
-			face_coordinate = vec2f(sample_direction.x, 0.0 - sample_direction.z) / absolute_direction.y;
-		}
-	} else {
-		if (sample_direction.z >= 0.0) {
-			face = 4;
-			face_coordinate = vec2f(sample_direction.x, 0.0 - sample_direction.y) / absolute_direction.z;
-		} else if (sample_direction.z < 0.0) {
-			face = 5;
-			face_coordinate = vec2f(0.0 - sample_direction.x, 0.0 - sample_direction.y) / absolute_direction.z;
+		false => when absolute_direction.y >= absolute_direction.z {
+			true => {
+				when sample_direction.y >= 0.0 {
+					true => {
+						face = 2;
+						face_coordinate = vec2f(sample_direction.x, sample_direction.z) / absolute_direction.y;
+					}
+					false => when sample_direction.y < 0.0 {
+						true => {
+							face = 3;
+							face_coordinate = vec2f(sample_direction.x, 0.0 - sample_direction.z) / absolute_direction.y;
+						}
+						false => {}
+					}
+				}
+			}
+			false => {
+				when sample_direction.z >= 0.0 {
+					true => {
+						face = 4;
+						face_coordinate = vec2f(sample_direction.x, 0.0 - sample_direction.y) / absolute_direction.z;
+					}
+					false => when sample_direction.z < 0.0 {
+						true => {
+							face = 5;
+							face_coordinate = vec2f(0.0 - sample_direction.x, 0.0 - sample_direction.y) / absolute_direction.z;
+						}
+						false => {}
+					}
+				}
+			}
 		}
 	}
 
@@ -325,7 +370,7 @@ point_shadow_texel_direction: fn (sample_direction: vec3f, shadow_map_resolution
 		- vec2f(1.0, 1.0);
 	// Face zero keeps the initial direction.
 	let snapped_direction: vec3f = vec3f(1.0, 0.0 - texel_center.y, 0.0 - texel_center.x);
-	match face {
+	when face {
 		1 => snapped_direction = vec3f(0.0 - 1.0, 0.0 - texel_center.y, texel_center.x),
 		2 => snapped_direction = vec3f(texel_center.x, 1.0, texel_center.y),
 		3 => snapped_direction = vec3f(texel_center.x, 0.0 - 1.0, 0.0 - texel_center.y),
@@ -375,13 +420,19 @@ sample_point_shadow_tap: fn (
 pub(crate) const POINT_SHADOW_FACE_NORMAL_SOURCE: &str = r#"
 point_shadow_face_normal: fn (direction: vec3f) -> vec3f {
 	let absolute_direction: vec3f = vec3f(abs(direction.x), abs(direction.y), abs(direction.z));
-	if (absolute_direction.x >= absolute_direction.y && absolute_direction.x >= absolute_direction.z) {
-		return vec3f(if (direction.x >= 0.0) { 1.0 } else { -1.0 }, 0.0, 0.0);
+	when absolute_direction.x >= absolute_direction.y && absolute_direction.x >= absolute_direction.z {
+		true => {
+			return vec3f(when direction.x >= 0.0 { true => { 1.0 } false => { -1.0 } }, 0.0, 0.0);
+		}
+		false => {}
 	}
-	if (absolute_direction.y >= absolute_direction.z) {
-		return vec3f(0.0, if (direction.y >= 0.0) { 1.0 } else { -1.0 }, 0.0);
+	when absolute_direction.y >= absolute_direction.z {
+		true => {
+			return vec3f(0.0, when direction.y >= 0.0 { true => { 1.0 } false => { -1.0 } }, 0.0);
+		}
+		false => {}
 	}
-	return vec3f(0.0, 0.0, if (direction.z >= 0.0) { 1.0 } else { -1.0 });
+	return vec3f(0.0, 0.0, when direction.z >= 0.0 { true => { 1.0 } false => { -1.0 } });
 }
 "#;
 
@@ -426,15 +477,18 @@ sample_point_shadow_face_tap: fn (
 	let ray_alignment: f32 = dot(receiver_plane_normal, vec3f(texel_center.x, texel_center.y, 1.0));
 	let meets_plane: bool = ray_alignment * ray_alignment > 0.000000000001 * (1.0 + dot(texel_center, texel_center))
 		&& ray_alignment * receiver_plane_distance > 0.0;
-	let inverse_face_distance: f32 = if (meets_plane) {
-		ray_alignment * inverse_receiver_plane_distance
-	} else {
-		inverse_center_face_distance
+	let inverse_face_distance: f32 = when meets_plane {
+		true => {
+			ray_alignment * inverse_receiver_plane_distance
+		}
+		false => {
+			inverse_center_face_distance
+		}
 	};
 	// As in `point_shadow_occlusion`, a tap whose face distance lies outside the shadow's range is lit. A receiver depth of
 	// two lies in front of every stored depth.
 	let in_range: bool = inverse_face_distance * near < 1.0 && inverse_face_distance * far > 1.0;
-	let receiver_depth: f32 = if (in_range) { (near * far * inverse_face_distance - near) / (far - near) + 2.0 / 65535.0 } else { 2.0 };
+	let receiver_depth: f32 = when in_range { true => { (near * far * inverse_face_distance - near) / (far - near) + 2.0 / 65535.0 } false => { 2.0 } };
 	let closest_depth: f32 = texture_cube_array_lod(
 		shadow_map,
 		face_normal + face_u * texel_center.x + face_v * texel_center.y,
@@ -448,7 +502,7 @@ sample_point_shadow_face_tap: fn (
 // Returns tap `tap`, from zero to seven, of the eight-tap Poisson disk that point shadows rotate per receiver.
 pub(crate) const POINT_SHADOW_POISSON_OFFSET_SOURCE: &str = r#"
 point_shadow_poisson_offset: fn (tap: u32) -> vec2f16 {
-	match tap {
+	when tap {
 		1 => return vec2f16(0.170019, -0.040254),
 		2 => return vec2f16(-0.299417, 0.791925),
 		3 => return vec2f16(0.645680, 0.493210),
@@ -480,8 +534,11 @@ sample_point_shadow: fn (
 ) -> f32 {
 	let light_to_surface: vec3f = world_space_position - light_position;
 	let distance_squared: f32 = dot(light_to_surface, light_to_surface);
-	if (distance_squared <= 0.0) {
-		return 1.0;
+	when distance_squared <= 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	// Only the light view's depth range is read, not its whole record.
 	let near: f32 = scene.views.views[shadow_view_index].near;
@@ -490,8 +547,11 @@ sample_point_shadow: fn (
 	let center_direction: vec3f = light_to_surface / receiver_distance;
 	let pcf_rotation: vec2f16 = compute_shadow_rotation(point_shadow_texel_direction(center_direction, shadow_map_resolution));
 	let reference: vec3f = vec3f(0.0, 1.0, 0.0);
-	if (abs(center_direction.y) > 0.99) {
-		reference = vec3f(0.0, 0.0, 1.0);
+	when abs(center_direction.y) > 0.99 {
+		true => {
+			reference = vec3f(0.0, 0.0, 1.0);
+		}
+		false => {}
 	}
 	let tangent: vec3f = normalize(cross(reference, center_direction));
 	let bitangent: vec3f = cross(center_direction, tangent);
@@ -514,47 +574,50 @@ sample_point_shadow: fn (
 	// another component by at most 4.25 / resolution. A receiver whose gaps both exceed 5.12 / resolution, 0.005 at 1024
 	// texels, keeps every tap on its face.
 	let face_gap: f32 = 5.12 / shadow_map_resolution;
-	if (face_center.z - abs(face_center.x) > face_gap && face_center.z - abs(face_center.y) > face_gap) {
-		let face_tangent: vec3f = vec3f(dot(tangent, face_u), dot(tangent, face_v), dot(tangent, face_normal));
-		let face_bitangent: vec3f = vec3f(dot(bitangent, face_u), dot(bitangent, face_v), dot(bitangent, face_normal));
-		let face_plane_normal: vec3f = vec3f(
-			dot(receiver_plane_normal, face_u),
-			dot(receiver_plane_normal, face_v),
-			dot(receiver_plane_normal, face_normal)
-		);
-		let plane_distance: f32 = dot(receiver_plane_normal, light_to_surface);
-		let inverse_plane_distance: f32 = 1.0 / plane_distance;
-		let inverse_center_face_distance: f32 = 1.0
-			/ max(max(abs(light_to_surface.x), abs(light_to_surface.y)), abs(light_to_surface.z));
-		// The taps are written out, so their eight cube reads are in flight together.
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(0), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(1), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(2), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(3), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(4), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(5), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(6), pcf_rotation);
-		occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(7), pcf_rotation);
-	} else {
-		// One pass per set bit, like the light loop. The compiler cannot count these passes, so this rare path stays a
-		// compact loop. Written out, its eight taps doubled the kernel's spill and added reloads to the light loop, which made
-		// material evaluation 0.3 % slower by day, when no point light runs; counted loops compiled to light-loop reloads
-		// too (2026-10-06).
-		for (let taps: u32 = 255; taps != 0; taps = taps & (taps - 1)) {
-			occlusion = occlusion + sample_point_shadow_tap(
-				shadow_map,
-				shadow_map_resolution,
-				shadow_cube_index,
-				center_direction,
-				tangent,
-				bitangent,
-				light_to_surface,
-				receiver_plane_normal,
-				near,
-				far,
-				point_shadow_poisson_offset(find_lsb(taps)),
-				pcf_rotation
+	when face_center.z - abs(face_center.x) > face_gap && face_center.z - abs(face_center.y) > face_gap {
+		true => {
+			let face_tangent: vec3f = vec3f(dot(tangent, face_u), dot(tangent, face_v), dot(tangent, face_normal));
+			let face_bitangent: vec3f = vec3f(dot(bitangent, face_u), dot(bitangent, face_v), dot(bitangent, face_normal));
+			let face_plane_normal: vec3f = vec3f(
+				dot(receiver_plane_normal, face_u),
+				dot(receiver_plane_normal, face_v),
+				dot(receiver_plane_normal, face_normal)
 			);
+			let plane_distance: f32 = dot(receiver_plane_normal, light_to_surface);
+			let inverse_plane_distance: f32 = 1.0 / plane_distance;
+			let inverse_center_face_distance: f32 = 1.0
+				/ max(max(abs(light_to_surface.x), abs(light_to_surface.y)), abs(light_to_surface.z));
+			// The taps are written out, so their eight cube reads are in flight together.
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(0), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(1), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(2), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(3), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(4), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(5), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(6), pcf_rotation);
+			occlusion = occlusion + sample_point_shadow_face_tap(face_u, face_v, face_normal, face_center, face_tangent, face_bitangent, face_plane_normal, plane_distance, inverse_plane_distance, inverse_center_face_distance, near, far, shadow_map, shadow_map_resolution, shadow_cube_index, point_shadow_poisson_offset(7), pcf_rotation);
+		}
+		false => {
+			// One pass per set bit, like the light loop. The compiler cannot count these passes, so this rare path stays a
+			// compact loop. Written out, its eight taps doubled the kernel's spill and added reloads to the light loop, which made
+			// material evaluation 0.3 % slower by day, when no point light runs; counted loops compiled to light-loop reloads
+			// too (2026-10-06).
+			for (let taps: u32 = 255; taps != 0; taps = taps & (taps - 1)) {
+				occlusion = occlusion + sample_point_shadow_tap(
+					shadow_map,
+					shadow_map_resolution,
+					shadow_cube_index,
+					center_direction,
+					tangent,
+					bitangent,
+					light_to_surface,
+					receiver_plane_normal,
+					near,
+					far,
+					point_shadow_poisson_offset(find_lsb(taps)),
+					pcf_rotation
+				);
+			}
 		}
 	}
 	return occlusion / 8.0;
@@ -581,16 +644,25 @@ resolve_blended_sun_shadow: fn (
 	world_space_position_derivative_y: vec3f,
 	geometric_normal: vec3f
 ) -> f32 {
-	if (sun >= shadows.sun_parameters.sun_count) {
-		return 1.0;
+	when sun >= shadows.sun_parameters.sun_count {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
-	if (shadows.sun_parameters.virtual_shadows != 0) {
-		return 1.0;
+	when shadows.sun_parameters.virtual_shadows != 0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let first_view: u32 = sun * 4 + 1;
 	// Surfaces past the last cascade receive no sun shadow: exit before loading any cascade matrix.
-	if (view_depth >= scene.views.views[first_view + 3].far) {
-		return 1.0;
+	when view_depth >= scene.views.views[first_view + 3].far {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	// The suns' directions are in view space, where the contact-shadow trace marches them.
 	let view_normal: vec3f = scene.views.views[push_constant.camera_view].view * vec4f(geometric_normal.x, geometric_normal.y, geometric_normal.z, 0.0);

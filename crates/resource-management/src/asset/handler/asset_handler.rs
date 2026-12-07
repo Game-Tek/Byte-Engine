@@ -973,7 +973,11 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 		Err(READ_ONLY_DURING_BAKE.to_string())
 	}
 
-	async fn delete<'a>(&'a self, _: ResourceId<'a>) -> Result<(), String> {
+	async fn delete<'a>(
+		&'a self,
+		_: ResourceId<'a>,
+		_: &'a mut dyn FnMut(&mut crate::asset::Provenance) -> bool,
+	) -> Result<bool, String> {
 		Err(READ_ONLY_DURING_BAKE.to_string())
 	}
 

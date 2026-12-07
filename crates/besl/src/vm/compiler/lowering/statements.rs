@@ -15,7 +15,7 @@ impl<'a> Compiler<'a> {
 				let else_branch = else_branch.clone();
 				self.compile_conditional(&condition, &statements, else_branch.as_ref())
 			}
-			Nodes::Match {
+			Nodes::When {
 				scrutinee,
 				r#type,
 				arms,
@@ -25,7 +25,7 @@ impl<'a> Compiler<'a> {
 				let r#type = *r#type;
 				let arms = arms.clone();
 				let default = default.clone();
-				self.compile_match(&scrutinee, &r#type, &arms, &default)
+				self.compile_when(&scrutinee, &r#type, &arms, &default)
 			}
 			Nodes::ForLoop {
 				initializer,
@@ -74,8 +74,8 @@ impl<'a> Compiler<'a> {
 				self.emit(Instruction::Jump { target: u32::MAX });
 				Ok(())
 			}
-			Nodes::Expression(Expressions::Discard) => {
-				self.emit_cold(ColdInstruction::Discard);
+			Nodes::Expression(Expressions::Bail { .. }) => {
+				self.emit_cold(ColdInstruction::Bail);
 				Ok(())
 			}
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
@@ -90,7 +90,7 @@ impl<'a> Compiler<'a> {
 				let arguments = arguments.clone();
 				self.compile_intrinsic_call_statement(&intrinsic, &arguments)
 			}
-			// A declaration without a value is a temporary the lexer hoisted for an `if` or `match` value; every branch that
+			// A declaration without a value is a temporary the lexer hoisted for a `when` value; every branch that
 			// reaches its read stores to it first.
 			Nodes::Expression(Expressions::VariableDeclaration { name, r#type }) => {
 				let name = self.program.text(*name);
@@ -154,13 +154,13 @@ impl<'a> Compiler<'a> {
 		Ok(())
 	}
 
-	/// Lowers a `match` to one `Switch` instruction followed by the arm bodies.
-	/// Each body ends by jumping past the others, since `match` arms never fall through.
-	pub(super) fn compile_match(
+	/// Lowers a `when` on an integer to one `Switch` instruction followed by the arm bodies.
+	/// Each body ends by jumping past the others, since `when` arms never fall through.
+	pub(super) fn compile_when(
 		&mut self,
 		scrutinee: &NodeId,
 		r#type: &NodeId,
-		arms: &[crate::MatchArm],
+		arms: &[crate::WhenArm],
 		default: &[NodeId],
 	) -> Result<(), VmError> {
 		let value_type = resolve_value_type(self.program, r#type)?;

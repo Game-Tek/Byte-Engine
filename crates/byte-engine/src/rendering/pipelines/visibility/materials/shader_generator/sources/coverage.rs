@@ -2,7 +2,7 @@
 //!
 //! Each reads the instance's material word, which the mesh stage passes, its table index, and the vertex UV under the names
 //! `CoverageStage` lowers `opacity` against, starts `opacity` at 1, runs the arm of the material's `coverage_arm`, and
-//! leaves out the fragment where `opacity` falls below the material's cutoff. The generator inserts the arms' `match`
+//! bails out of the fragment where `opacity` falls below the material's cutoff. The generator inserts the arms' `when`
 //! right before the cutoff test. The visibility pass dithers the cutoff in a jittered frame, as the masked cutoff in the
 //! rendering reference specifies; the shadow passes keep it fixed.
 
@@ -32,7 +32,7 @@ coverage_visibility: fn (
 	},
 ) -> output {
 	visibility: u32,
-} {
+} | () {
 	let material_word: u32 = pipeline_input.material_word;
 	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
@@ -42,13 +42,19 @@ coverage_visibility: fn (
 	// instead of reading the blue-noise texture per masked fragment.
 	let threshold: f32 = 0.5;
 	let noise_slice: u32 = scene.frame.noise_slice;
-	if (noise_slice != 4294967295) {
-		let offset: f32 = f32(noise_slice) * 5.588238;
-		let p: vec2f = vec2f(f32(input.thread_id.x) + offset, f32(input.thread_id.y) + offset);
-		threshold = fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+	when noise_slice != 4294967295 {
+		true => {
+			let offset: f32 = f32(noise_slice) * 5.588238;
+			let p: vec2f = vec2f(f32(input.thread_id.x) + offset, f32(input.thread_id.y) + offset);
+			threshold = fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+		}
+		false => {}
 	}
-	if (!masked_coverage(opacity, scene.materials.materials[material_index].alpha_cutoff, fwidth(opacity), threshold)) {
-		discard;
+	when !masked_coverage(opacity, scene.materials.materials[material_index].alpha_cutoff, fwidth(opacity), threshold) {
+		true => {
+			return ();
+		}
+		false => {}
 	}
 	return {
 		visibility: pipeline_input.visibility,
@@ -65,14 +71,17 @@ coverage_depth: fn (
 		material_word: u32,
 		uv: vec2f16,
 	},
-) -> void {
+) -> void | () {
 	let material_word: u32 = pipeline_input.material_word;
 	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
 	let vertex_uv: vec2f = vec2f(pipeline_input.uv);
 	let opacity: f32 = 1.0;
-	if (opacity < scene.materials.materials[material_index].alpha_cutoff) {
-		discard;
+	when opacity < scene.materials.materials[material_index].alpha_cutoff {
+		true => {
+			return ();
+		}
+		false => {}
 	}
 }
 "#;

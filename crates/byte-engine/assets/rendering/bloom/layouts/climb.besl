@@ -68,8 +68,11 @@ tent: fn (climb_set: Climb, uv: vec2f, radius: f32) -> vec3f {
 // fold into four, two along each axis; past it they no longer share texels, so each is read on its own. Folding trades
 // five reads for the arithmetic that places the four, which pays where every lane builds its own texel.
 folded_tent: fn (climb_set: Climb, uv: vec2f, radius: f32) -> vec3f {
-	if (radius > 1.0) {
-		return tent(climb_set, uv, radius);
+	when radius > 1.0 {
+		true => {
+			return tent(climb_set, uv, radius);
+		}
+		false => {}
 	}
 	let low_extent: vec2u = texture_size(climb_set.low_resolution_texture);
 	let low_size: vec2f = vec2f(f32(low_extent.x), f32(low_extent.y));

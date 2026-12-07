@@ -12,8 +12,11 @@ push_constant: push_constant {
 // a backdrop blur resolves only the pixels its kernel reads.
 main: fn(input: StageInput, composite: Composite) -> void {
 	let local_coordinate: vec2u = input.thread_id;
-	if (local_coordinate.x >= push_constant.extent.x || local_coordinate.y >= push_constant.extent.y) {
-		return;
+	when local_coordinate.x >= push_constant.extent.x || local_coordinate.y >= push_constant.extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let coordinate: vec2u = local_coordinate + push_constant.origin;
 	guard_image_bounds(composite.layer, coordinate);

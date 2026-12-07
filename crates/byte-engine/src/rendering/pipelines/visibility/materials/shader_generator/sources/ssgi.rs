@@ -13,15 +13,18 @@
 // keep both in sync with `encode_stored_normal` there.
 pub(crate) const SSGI_STORED_NORMAL_SOURCE: &str = r#"
 ssgi_stored_normal: fn (stored: vec2f16) -> vec3f16 {
-	if (stored.x == 0.0 && stored.y == 0.0) {
-		return vec3f16(0.0, 0.0, 0.0);
+	when stored.x == 0.0 && stored.y == 0.0 {
+		true => {
+			return vec3f16(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 	let z: f16 = f16(1.0) - abs(stored.x) - abs(stored.y);
 	let fold: f16 = max(-z, f16(0.0));
 	// The positive direction at zero matches the trace's encoder.
 	let normal: vec3f16 = vec3f16(
-		stored.x - (if (stored.x >= 0.0) { fold } else { -fold }),
-		stored.y - (if (stored.y >= 0.0) { fold } else { -fold }),
+		stored.x - (when stored.x >= 0.0 { true => { fold } false => { -fold } }),
+		stored.y - (when stored.y >= 0.0 { true => { fold } false => { -fold } }),
 		z
 	);
 	return normalize(normal);
@@ -49,8 +52,8 @@ ssgi_surface_weight: fn (
 	let normal_agreement: f16 = clamp((dot(normal, tap_normal) - f16(0.7)) * f16(5.0), f16(0.0), f16(1.0));
 	// A 1% plane-distance sigma (10,000) with a stored normal, or a 2% relative-depth sigma (1,250) without one.
 	// Both cases share one exponential instead of each taking its own.
-	let exponent: f32 = if (has_normal) { plane_distance * plane_distance * 10000.0 } else { relative_delta * relative_delta * 1250.0 };
-	return (if (has_normal) { f32(normal_agreement) } else { 1.0 }) * exp2(-exponent * 1.44269504);
+	let exponent: f32 = when has_normal { true => { plane_distance * plane_distance * 10000.0 } false => { relative_delta * relative_delta * 1250.0 } };
+	return (when has_normal { true => { f32(normal_agreement) } false => { 1.0 } }) * exp2(-exponent * 1.44269504);
 }
 "#;
 
@@ -112,23 +115,32 @@ weigh_screen_space_indirect_diffuse: fn (
 		sum = sum + vec4f(lights[tap] * f16(weight));
 		total_weight = total_weight + weight;
 	}
-	if (total_weight > 0.00001) {
-		return sum * (1.0 / total_weight);
+	when total_weight > 0.00001 {
+		true => {
+			return sum * (1.0 / total_weight);
+		}
+		false => {}
 	}
 	let nearest: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (nearest_fallback) {
-		// The relative depth difference of the nearest tap so far. A texel without a surface has zero depth and is
-		// never chosen.
-		let nearest_delta: f32 = 0.0;
-		let found: bool = false;
-		for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
-			let delta: f32 = abs(depths[tap] * inverse_depth - 1.0);
-			if (depths[tap] > 0.0 && (!found || delta < nearest_delta)) {
-				nearest = vec4f(lights[tap]);
-				nearest_delta = delta;
-				found = true;
+	when nearest_fallback {
+		true => {
+			// The relative depth difference of the nearest tap so far. A texel without a surface has zero depth and is
+			// never chosen.
+			let nearest_delta: f32 = 0.0;
+			let found: bool = false;
+			for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
+				let delta: f32 = abs(depths[tap] * inverse_depth - 1.0);
+				when depths[tap] > 0.0 && (!found || delta < nearest_delta) {
+					true => {
+						nearest = vec4f(lights[tap]);
+						nearest_delta = delta;
+						found = true;
+					}
+					false => {}
+				}
 			}
 		}
+		false => {}
 	}
 	return nearest;
 }
@@ -195,9 +207,12 @@ sample_screen_space_indirect_diffuse: fn (
 		plane_distances[tap] = plane_distance;
 		on_plane = on_plane && z > 0.0 && abs(plane_distance) < 0.01;
 	}
-	if (on_plane) {
-		// The history is bound with a linear sampler; texel centers sit at half-texel offsets.
-		return sample(material_evaluation.indirect_diffuse_history, (source_position + vec2f(0.5, 0.5)) / vec2f(f32(source_extent.x), f32(source_extent.y)));
+	when on_plane {
+		true => {
+			// The history is bound with a linear sampler; texel centers sit at half-texel offsets.
+			return sample(material_evaluation.indirect_diffuse_history, (source_position + vec2f(0.5, 0.5)) / vec2f(f32(source_extent.x), f32(source_extent.y)));
+		}
+		false => {}
 	}
 	let zero_pair: vec2f16 = vec2f16(0.0, 0.0);
 	let stored_normals: vec2f16[4] = vec2f16[4](zero_pair, zero_pair, zero_pair, zero_pair);

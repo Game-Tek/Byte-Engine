@@ -212,8 +212,8 @@ impl<'a> Compiler<'a> {
 		}
 	}
 
-	/// Compiles a plain-value `if`, such as `if (index < count) { values[index] } else { 0.0 }`, so that only the
-	/// selected branch runs, as it does on the GPU, which lets a branch read what the condition guards. Both branches
+	/// Compiles a plain-value `when` on a `bool`, such as `when index < count { true => values[index], false => 0.0 }`,
+	/// so that only the selected branch runs, as it does on the GPU, which lets a branch read what the condition guards. Both branches
 	/// store into one destination register.
 	fn compile_ternary(
 		&mut self,
@@ -495,8 +495,8 @@ impl<'a> Compiler<'a> {
 			Nodes::Expression(Expressions::Break) => Err(VmError::UnsupportedExpression {
 				message: "`break` is only valid as a statement".to_string(),
 			}),
-			Nodes::Expression(Expressions::Discard) => Err(VmError::UnsupportedExpression {
-				message: "`discard` is only valid as a statement".to_string(),
+			Nodes::Expression(Expressions::Bail { .. }) => Err(VmError::UnsupportedExpression {
+				message: "`return ()` is only valid as a statement".to_string(),
 			}),
 			Nodes::Expression(other) => Err(VmError::UnsupportedExpression {
 				message: format!("Unsupported value expression: {:?}", other),

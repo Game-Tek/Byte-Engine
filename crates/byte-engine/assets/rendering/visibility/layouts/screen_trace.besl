@@ -33,8 +33,11 @@ project_to_pixel: fn (screen_trace: ScreenTrace, position: vec3f) -> vec2f {
 // Returns the error of predicting the center depth by extending the line through two neighbors on one side, in 1/z.
 // 1/z is linear across the screen on a plane, so a side on the center's own surface predicts it exactly.
 side_error: fn (center_z: f32, near_z: f32, far_z: f32) -> f32 {
-	if (near_z == 0.0 || far_z == 0.0) {
-		return 1000000.0;
+	when near_z == 0.0 || far_z == 0.0 {
+		true => {
+			return 1000000.0;
+		}
+		false => {}
 	}
 	return abs(2.0 / near_z - 1.0 / far_z - 1.0 / center_z);
 }
@@ -43,8 +46,11 @@ side_error: fn (center_z: f32, near_z: f32, far_z: f32) -> f32 {
 neighbor_depth: fn (screen_trace: ScreenTrace, pixel: vec2u, offset_x: f32, offset_y: f32, extent: vec2u) -> f32 {
 	let x: f32 = f32(pixel.x) + offset_x;
 	let y: f32 = f32(pixel.y) + offset_y;
-	if (x < 0.0 || y < 0.0 || x >= f32(extent.x) || y >= f32(extent.y)) {
-		return 0.0;
+	when x < 0.0 || y < 0.0 || x >= f32(extent.x) || y >= f32(extent.y) {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	return fetch(screen_trace.depth_pyramid, vec2u(u32(x), u32(y))).x;
 }
@@ -66,11 +72,17 @@ axis_tangent: fn (
 ) -> vec3f {
 	let positive_error: f32 = side_error(center_position.z, positive_z, positive_far_z);
 	let negative_error: f32 = side_error(center_position.z, negative_z, negative_far_z);
-	if (positive_z != 0.0 && (positive_error <= negative_error || negative_z == 0.0)) {
-		return view_position(screen_trace, pixel + axis, positive_z) - center_position;
+	when positive_z != 0.0 && (positive_error <= negative_error || negative_z == 0.0) {
+		true => {
+			return view_position(screen_trace, pixel + axis, positive_z) - center_position;
+		}
+		false => {}
 	}
-	if (negative_z != 0.0) {
-		return center_position - view_position(screen_trace, pixel - axis, negative_z);
+	when negative_z != 0.0 {
+		true => {
+			return center_position - view_position(screen_trace, pixel - axis, negative_z);
+		}
+		false => {}
 	}
 	return vec3f(0.0, 0.0, 0.0);
 }
@@ -80,13 +92,19 @@ tangent_normal: fn (dx: vec3f, dy: vec3f, center_position: vec3f) -> vec3f {
 	let unnormalized: vec3f = cross(dx, dy);
 	let normal_length_sq: f32 = dot(unnormalized, unnormalized);
 	let tangent_product: f32 = dot(dx, dx) * dot(dy, dy);
-	if (tangent_product == 0.0 || normal_length_sq <= tangent_product * NORMAL_SIN_SQ_EPSILON) {
-		return vec3f(0.0, 0.0, 0.0);
+	when tangent_product == 0.0 || normal_length_sq <= tangent_product * NORMAL_SIN_SQ_EPSILON {
+		true => {
+			return vec3f(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 	let normal: vec3f = unnormalized * inversesqrt(normal_length_sq);
 	// Visible surfaces face the camera at the origin, which fixes the winding of the cross product.
-	if (dot(normal, center_position) > 0.0) {
-		return vec3f(0.0, 0.0, 0.0) - normal;
+	when dot(normal, center_position) > 0.0 {
+		true => {
+			return vec3f(0.0, 0.0, 0.0) - normal;
+		}
+		false => {}
 	}
 	return normal;
 }
@@ -95,14 +113,20 @@ tangent_normal: fn (dx: vec3f, dy: vec3f, center_position: vec3f) -> vec3f {
 // evaluation's `ssgi_stored_normal` decodes it as `decode_stored_normal` does.
 encode_stored_normal: fn (normal: vec3f) -> vec4f {
 	let length: f32 = abs(normal.x) + abs(normal.y) + abs(normal.z);
-	if (length == 0.0) {
-		return vec4f(0.0, 0.0, 0.0, 0.0);
+	when length == 0.0 {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 	let projected: vec2f = vec2f(normal.x, normal.y) * (1.0 / length);
-	if (normal.z < 0.0) {
-		// The lower hemisphere folds into the corners. `step` picks the positive direction at zero.
-		let swapped: vec2f = vec2f(projected.y, projected.x);
-		projected = (vec2f(1.0, 1.0) - abs(swapped)) * (step(vec2f(0.0, 0.0), projected) * 2.0 - 1.0);
+	when normal.z < 0.0 {
+		true => {
+			// The lower hemisphere folds into the corners. `step` picks the positive direction at zero.
+			let swapped: vec2f = vec2f(projected.y, projected.x);
+			projected = (vec2f(1.0, 1.0) - abs(swapped)) * (step(vec2f(0.0, 0.0), projected) * 2.0 - 1.0);
+		}
+		false => {}
 	}
 	return vec4f(projected.x, projected.y, 0.0, 0.0);
 }
@@ -111,8 +135,11 @@ encode_stored_normal: fn (normal: vec3f) -> vec4f {
 // marks a texel without a normal. That pair encodes +z, which points away from the camera and so is never a stored
 // normal.
 decode_stored_normal: fn (stored: vec4f) -> vec3f {
-	if (stored.x == 0.0 && stored.y == 0.0) {
-		return vec3f(0.0, 0.0, 0.0);
+	when stored.x == 0.0 && stored.y == 0.0 {
+		true => {
+			return vec3f(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 	let z: f32 = 1.0 - abs(stored.x) - abs(stored.y);
 	let fold: f32 = max(0.0 - z, 0.0);
@@ -128,8 +155,11 @@ decode_stored_normal: fn (stored: vec4f) -> vec3f {
 // Returns one for normals within about 25 degrees of each other, falling to zero past about 45 degrees. A missing
 // normal agrees with any other, so depth decides alone.
 normal_agreement: fn (a: vec3f, b: vec3f) -> f32 {
-	if (dot(a, a) == 0.0 || dot(b, b) == 0.0) {
-		return 1.0;
+	when dot(a, a) == 0.0 || dot(b, b) == 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	return clamp((dot(a, b) - NORMAL_REJECT_COSINE) / (NORMAL_ACCEPT_COSINE - NORMAL_REJECT_COSINE), 0.0, 1.0);
 }

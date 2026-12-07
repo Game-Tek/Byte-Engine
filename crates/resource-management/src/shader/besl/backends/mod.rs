@@ -66,8 +66,11 @@ const RAY_GENERATION_FIXTURE: &str = r#"
 		let origin: vec3f = vec3f(f32(input.launch_index.x) * constants.push_constant.scale, 0.0, 0.0);
 		let hit: Hit = intersect(scene.scene, 255, origin, vec3f(0.0, 0.0, 2.0), 0.0, 100.0);
 		let surface: SurfaceHit = shade(hit);
-		if (trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 100.0)) {
-			surface.distance = surface.distance + f32(input.launch_size.x);
+		when trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 100.0) {
+			true => {
+				surface.distance = surface.distance + f32(input.launch_size.x);
+			}
+			false => {}
 		}
 		scene.surfaces[input.launch_index.x] = surface;
 	}
@@ -107,17 +110,26 @@ const TASK_PAYLOAD_FIXTURE: &str = r#"
 	dispatch_visible_meshlets: fn () -> void {
 		let position: u32 = thread_position();
 		let lane: u32 = thread_idx();
-		if (lane == 0) {
-			atomic_store(visible_count, 0);
+		when lane == 0 {
+			true => {
+				atomic_store(visible_count, 0);
+			}
+			false => {}
 		}
 		workgroup_barrier();
-		if (position < 32) {
-			let payload_index: u32 = atomic_add(visible_count, 1);
-			visible_meshlets[payload_index] = meshlets.values[push_constant.base_meshlet + position];
+		when position < 32 {
+			true => {
+				let payload_index: u32 = atomic_add(visible_count, 1);
+				visible_meshlets[payload_index] = meshlets.values[push_constant.base_meshlet + position];
+			}
+			false => {}
 		}
 		workgroup_barrier();
-		if (lane == 0) {
-			set_task_mesh_output_count(atomic_load(visible_count));
+		when lane == 0 {
+			true => {
+				set_task_mesh_output_count(atomic_load(visible_count));
+			}
+			false => {}
 		}
 	}
 
@@ -138,14 +150,20 @@ const MESH_PAYLOAD_FIXTURE: &str = r#"
 		let lane: u32 = thread_idx();
 		let meshlet_index: u32 = visible_meshlets[threadgroup_position()];
 		set_mesh_output_counts(3, 1);
-		if (lane < 3) {
-			set_mesh_vertex_position(lane, vec4f(f32(lane), 0.0, 0.0, 1.0));
+		when lane < 3 {
+			true => {
+				set_mesh_vertex_position(lane, vec4f(f32(lane), 0.0, 0.0, 1.0));
+			}
+			false => {}
 		}
-		if (lane < 1) {
-			set_mesh_triangle(0, vec3u(0, 1, 2));
-			out_primitive_index[0] = meshlet_index;
-			set_mesh_primitive_render_target_array_index(0, 2);
-			out_instance_index[0] = meshlet_index;
+		when lane < 1 {
+			true => {
+				set_mesh_triangle(0, vec3u(0, 1, 2));
+				out_primitive_index[0] = meshlet_index;
+				set_mesh_primitive_render_target_array_index(0, 2);
+				out_instance_index[0] = meshlet_index;
+			}
+			false => {}
 		}
 	}
 "#;
@@ -194,6 +212,51 @@ const LAYERED_VERTEX: &str = r#"
 		let layer: u32 = input.instance_index;
 		let uv: vec2f = vec2f(0.0, 0.0);
 		return { position, render_target_array_index: layer, uv };
+	}
+"#;
+
+/// Bails out of the fragment directly from `main`, from a `void` helper, and from helpers that return a scalar and a
+/// struct, so every backend's exit after the platform discard is exercised.
+#[cfg(test)]
+const BAIL_OUT_FRAGMENT: &str = r#"
+	Shade: struct { color: vec3f, alpha: f32 }
+	shade_or_bail: fn (uv: vec2f) -> Shade | () {
+		when uv.y > 1.0 {
+			true => {
+				return ();
+			}
+			false => {}
+		}
+		return Shade(vec3f(uv.x, uv.y, 0.0), 1.0);
+	}
+	coverage: fn (opacity: f32) -> f32 | () {
+		when opacity < 0.5 {
+			true => {
+				return ();
+			}
+			false => {}
+		}
+		return opacity;
+	}
+	cutoff: fn (opacity: f32) -> void | () {
+		when opacity < 0.25 {
+			true => {
+				return ();
+			}
+			false => {}
+		}
+	}
+	main: fn (pipeline_input: interface { uv: vec2f }) -> output { color: vec4f } | () {
+		when pipeline_input.uv.x < 0.0 {
+			true => {
+				return ();
+			}
+			false => {}
+		}
+		cutoff(pipeline_input.uv.y)?;
+		let opacity: f32 = coverage(pipeline_input.uv.x)?;
+		let shade: Shade = shade_or_bail(pipeline_input.uv)?;
+		return { color: vec4f(shade.color.x, shade.color.y, shade.color.z, opacity * shade.alpha) };
 	}
 "#;
 
@@ -321,10 +384,13 @@ const SUBGROUP_COMPUTE: &str = r#"
 		let value: u32 = subgroup_broadcast_u32(thread_idx(), leader);
 		let neighbor: f32 = subgroup_shuffle_xor_f32(f32(value), 1);
 		let remaining: vec4u = subgroup_ballot_and_not(mask, subgroup_ballot(value == 0));
-		if (subgroup_ballot_any(remaining)) {
-			let count: u32 = subgroup_ballot_count(remaining) + subgroup_exclusive_count(value == 0);
-			count;
-			neighbor;
+		when subgroup_ballot_any(remaining) {
+			true => {
+				let count: u32 = subgroup_ballot_count(remaining) + subgroup_exclusive_count(value == 0);
+				count;
+				neighbor;
+			}
+			false => {}
 		}
 	}
 "#;
@@ -381,17 +447,23 @@ const SHORT_SCALAR_ARRAYS: &str = r#"
 	}
 "#;
 
-/// Chains `else if` and `else` branches.
+/// Chains `when`s in `false` arms, which lower to `else if` and `else`.
 #[cfg(test)]
 const ELSE_CHAIN: &str = r#"
 	main: fn () -> void {
 		let n: u32 = 0;
-		if (n < 1) {
-			n = 2;
-		} else if (n < 4) {
-			n = 3;
-		} else {
-			n = 4;
+		when n < 1 {
+			true => {
+				n = 2;
+			}
+			false => when n < 4 {
+				true => {
+					n = 3;
+				}
+				false => {
+					n = 4;
+				}
+			}
 		}
 	}
 "#;
@@ -452,14 +524,14 @@ const GROUPED_ACCESSOR_BASES: &str = r#"
 	}
 "#;
 
-/// Uses an `if` and a `match` whose branches run statements, so the lexer hoists each in front of its statement, and a
-/// left operand that runs before the `match` is captured first.
+/// Uses a `when` on a `bool` and one on an integer whose arms run statements, so the lexer hoists each in front of its
+/// statement, and a left operand that runs before the integer `when` is captured first.
 #[cfg(test)]
 const BRANCH_VALUES: &str = r#"
 	main: fn () -> void {
 		let n: u32 = 3;
 		let scale: f32 = 2.0;
-		let weight: f32 = scale * match n {
+		let weight: f32 = scale * when n {
 			0 => 0.5,
 			1 | 2 => {
 				let half_scale: f32 = scale * 0.5;
@@ -467,11 +539,14 @@ const BRANCH_VALUES: &str = r#"
 			}
 			_ => 1.0,
 		};
-		let shade: f32 = if (n > 1) {
-			let lit: f32 = weight * weight;
-			lit
-		} else {
-			0.0
+		let shade: f32 = when n > 1 {
+			true => {
+				let lit: f32 = weight * weight;
+				lit
+			}
+			false => {
+				0.0
+			}
 		};
 		shade;
 	}
@@ -484,13 +559,13 @@ const MATCH_IN_LOOP: &str = r#"
 		let n: u32 = 0;
 		let small: u16 = u16(n);
 		for (let i: u32 = 0; i < 4; i = i + 1) {
-			match i {
+			when i {
 				0 => n = 1,
 				1 | 2 => break,
 				_ => {}
 			}
 		}
-		match small {
+		when small {
 			65535 => n = 2,
 			_ => n = 3,
 		}

@@ -118,8 +118,8 @@ mod tests {
 	#[test]
 	fn test_comparison_and_logical_operators() {
 		assert_tokens(
-			"main: fn () -> void { if (a >= b || c != d && e <= f && g > h) { continue; } }",
-			"main : fn ( ) -> void { if ( a >= b || c != d && e <= f && g > h ) { continue ; } }",
+			"main: fn () -> void { when a >= b || c != d && e <= f && g > h { true => { continue; } false => {} } }",
+			"main : fn ( ) -> void { when a >= b || c != d && e <= f && g > h { true => { continue ; } false => { } } }",
 		);
 	}
 

@@ -241,22 +241,28 @@ with views keep running its shader.
 
 ### Writing a view
 
-Every write is behind a conditional that tests the view's `bool` member. Shown views write consecutive slots in
+Every write is behind a `when` that tests the view's `bool` member. Shown views write consecutive slots in
 view order, so a view writes the first slot plus the number of shown views before it, which a running slot local
 counts:
 
 ```besl
 // The blur length view writes the slot after the velocity view's when both are shown.
 let blur_length_slot: u32 = parameters.debug_view_first_slot;
-if (parameters.debug_view_velocity) {
-	blur_length_slot = blur_length_slot + 1;
+when parameters.debug_view_velocity {
+	true => {
+		blur_length_slot = blur_length_slot + 1;
+	}
+	false => {}
 }
-if (parameters.debug_view_velocity) {
-	write(
-		debug_view_targets[parameters.debug_view_first_slot],
-		pixel,
-		vec4f(scaled_velocity.x * 0.5 + 0.5, scaled_velocity.y * 0.5 + 0.5, 0.5, 1.0)
-	);
+when parameters.debug_view_velocity {
+	true => {
+		write(
+			debug_view_targets[parameters.debug_view_first_slot],
+			pixel,
+			vec4f(scaled_velocity.x * 0.5 + 0.5, scaled_velocity.y * 0.5 + 0.5, 0.5, 1.0)
+		);
+	}
+	false => {}
 }
 ```
 

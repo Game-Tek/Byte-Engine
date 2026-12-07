@@ -523,7 +523,7 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 				build_bindings(program, statement, state);
 			}
 		}
-		branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::Match { .. }) => {
+		branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
 			for child in branch.branch_children() {
 				build_bindings(program, child, state);
 			}
@@ -594,7 +594,7 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 			besl::Expressions::Literal { .. }
 			| besl::Expressions::Continue
 			| besl::Expressions::Break
-			| besl::Expressions::Discard => {}
+			| besl::Expressions::Bail { .. } => {}
 		},
 		besl::Nodes::Binding { slot, layout, .. } => {
 			let duplicate = state.nodes.iter().any(|collected| {

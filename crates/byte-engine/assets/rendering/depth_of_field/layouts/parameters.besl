@@ -27,14 +27,20 @@ TileReaches: struct {
 blur_diameter: fn (circle_of_confusion: f32, limits: vec2f) -> f32 {
 	let knee: f32 = limits.y * 0.5;
 	let magnitude: f32 = abs(circle_of_confusion);
-	if (magnitude > knee) {
-		let excess: f32 = (magnitude - knee) / knee;
-		// tanh(x) = 1 − 2 / (e^2x + 1); a very large excess overflows e^2x to infinity, which still gives 1.
-		magnitude = knee + knee * (1.0 - 2.0 / (exp(2.0 * excess) + 1.0));
+	when magnitude > knee {
+		true => {
+			let excess: f32 = (magnitude - knee) / knee;
+			// tanh(x) = 1 − 2 / (e^2x + 1); a very large excess overflows e^2x to infinity, which still gives 1.
+			magnitude = knee + knee * (1.0 - 2.0 / (exp(2.0 * excess) + 1.0));
+		}
+		false => {}
 	}
 	magnitude = max(magnitude, limits.x);
-	if (circle_of_confusion < 0.0) {
-		return 0.0 - magnitude;
+	when circle_of_confusion < 0.0 {
+		true => {
+			return 0.0 - magnitude;
+		}
+		false => {}
 	}
 	return magnitude;
 }

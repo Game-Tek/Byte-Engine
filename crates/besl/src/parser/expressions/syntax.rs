@@ -33,6 +33,12 @@ pub(crate) fn parse_keywords<'i, 'a: 'i>(
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("return")?;
 
+	// `return ()` bails out of the fragment. `return (value)` is a grouped value, so only the empty pair is a bail-out.
+	if next_unit(&mut iterator) {
+		expressions.push(Atoms::Bail);
+		return Ok(iterator);
+	}
+
 	expressions.push(Atoms::Keyword);
 
 	if *iterator
@@ -62,15 +68,6 @@ pub(crate) fn parse_break<'i, 'a: 'i>(
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("break")?;
 	expressions.push(Atoms::Break);
-	Ok(iterator)
-}
-
-pub(crate) fn parse_discard<'i, 'a: 'i>(
-	mut iterator: Tokens<'i, 'a>,
-	expressions: &mut Vec<Atoms<'a>>,
-) -> ExpressionParserResult<'i, 'a> {
-	iterator.next_str("discard")?;
-	expressions.push(Atoms::Discard);
 	Ok(iterator)
 }
 
@@ -234,21 +231,18 @@ pub(crate) fn parse_unary<'i, 'a: 'i>(
 		.map_err(|error| error.claimed(|| format!("Expected a value after the prefix operator `{token}`.")))
 }
 
-/// Parses an `if` or `match` used as a value, such as `if (c) { a } else { b }`, as one whole operand. The lexer
-/// checks that every branch ends in a value; see [`Expressions::Yield`].
+/// Parses a `when` used as a value, such as `when c { true => a, false => b }`, as one whole operand. The lexer
+/// checks that every arm ends in a value; see [`Expressions::Yield`].
 pub(crate) fn parse_branch_value<'i, 'a: 'i>(
 	iterator: Tokens<'i, 'a>,
 	expressions: &mut Vec<Atoms<'a>>,
 ) -> ExpressionParserResult<'i, 'a> {
-	let (branch, iterator) = match iterator.as_slice().first() {
-		Some(&"if") => parse_conditional(iterator),
-		Some(&"match") => parse_match(iterator),
-		_ => return Err(ParsingFailReasons::NotMine),
+	if iterator.as_slice().first() != Some(&"when") {
+		return Err(ParsingFailReasons::NotMine);
 	}
-	.map_err(|error| {
+	let (branch, iterator) = parse_when(iterator).map_err(|error| {
 		error.claimed(|| {
-			"Invalid `if` or `match` value. The most likely cause is a missing parenthesis around the condition, or a missing brace."
-				.to_string()
+			"Invalid `when` value. The most likely cause is a missing brace or a missing comma between two arms.".to_string()
 		})
 	})?;
 
@@ -281,7 +275,7 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 
 	// The expression splits at its loosest atom. Binary operators group left to right, so a tie splits at the last of
 	// them. Prefix operators group right to left, so `- -x` is `-(-x)`, and a tie splits at the first. Operands,
-	// groups, calls, and `if` or `match` values are whole operands.
+	// groups, calls, and `when` values are whole operands.
 	let precedence = |atom: &Atoms<'a>| match atom {
 		Atoms::Accessor => 1,
 		Atoms::Unary { .. } => crate::lexer::UNARY_PRECEDENCE,
@@ -310,8 +304,8 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 		Atoms::Break => Node {
 			node: Nodes::Expression(Expressions::Break),
 		},
-		Atoms::Discard => Node {
-			node: Nodes::Expression(Expressions::Discard),
+		Atoms::Bail => Node {
+			node: Nodes::Expression(Expressions::Bail),
 		},
 		Atoms::Operator { operator } => Node {
 			node: Nodes::Expression(Expressions::Operator {
@@ -336,12 +330,25 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 			expression_atoms_to_node(&atoms[i + 1..]),
 		),
 		Atoms::GroupedExpression(inner) => Node::sentence(vec![expression_atoms_to_node(inner)]),
-		Atoms::FunctionCall { name, parameters } => Node {
-			node: Nodes::Expression(Expressions::Call {
-				name: name.clone(),
-				parameters: parameters.iter().map(|v| expression_atoms_to_node(v)).collect(),
-			}),
-		},
+		Atoms::FunctionCall {
+			name,
+			parameters,
+			propagates,
+		} => {
+			let call = Node {
+				node: Nodes::Expression(Expressions::Call {
+					name: name.clone(),
+					parameters: parameters.iter().map(|v| expression_atoms_to_node(v)).collect(),
+				}),
+			};
+			if *propagates {
+				Node {
+					node: Nodes::Expression(Expressions::Propagate { call: Box::new(call) }),
+				}
+			} else {
+				call
+			}
+		}
 		Atoms::Literal { value } => Node::literal_expression(*value),
 		Atoms::RecordLiteral { fields } => Node::record_literal(
 			fields
@@ -365,39 +372,12 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 	}
 }
 
-pub(crate) fn parse_conditional<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
-	iterator.next_str("if")?;
-	iterator.next_str("(")?;
-
-	let (condition, mut iterator) = parse_expression_node(&[parse_rvalue], iterator)?;
-
-	iterator.next_str(")")?;
-
-	let (statements, mut iterator) = parse_block(iterator)?;
-
-	let (else_branch, iterator) = match iterator.as_slice() {
-		["else", "if", ..] => {
-			iterator.next();
-			let (conditional, iterator) = parse_conditional(iterator)?;
-			(Some(ElseBranch::If(Box::new(conditional))), iterator)
-		}
-		["else", ..] => {
-			iterator.next();
-			let (statements, iterator) = parse_block(iterator)?;
-			(Some(ElseBranch::Block(statements)), iterator)
-		}
-		_ => (None, iterator),
-	};
-
-	Ok((Node::conditional(condition, statements, else_branch), iterator))
-}
-
-/// Parses a braced statement block, such as the body of an `if` or `else` branch. The block may end in a value
+/// Parses a braced statement block, such as the body of a `when` arm. The block may end in a value
 /// written without `;`; see [`Expressions::Yield`].
 fn parse_block<'i, 'a: 'i>(
 	iterator: Tokens<'i, 'a>,
 ) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
-	// A block nests its statements one level deeper. Statements such as `if` call back here without a dispatcher.
+	// A block nests its statements one level deeper. Statements such as `when` call back here without a dispatcher.
 	iterator.nested(|mut iterator| {
 		iterator.next_str("{")?;
 
@@ -484,21 +464,27 @@ pub(crate) fn parse_function_call<'i, 'a: 'i>(
 		}
 	}
 
+	// A `?` right after the call passes a bail-out of the called function on to the caller.
+	let propagates = iterator.as_slice().first() == Some(&"?");
+	if propagates {
+		iterator.next();
+	}
+
 	expressions.push(Atoms::FunctionCall {
 		name: function_name,
 		parameters,
+		propagates,
 	});
 
 	parse_followers(iterator, expressions)
 }
 
 /// Lists the parsers for expressions that can stand alone as a statement, such as assignments and calls.
-fn statement_expression_parsers<'i, 'a: 'i>() -> [ExpressionParser<'i, 'a>; 7] {
+fn statement_expression_parsers<'i, 'a: 'i>() -> [ExpressionParser<'i, 'a>; 6] {
 	[
 		parse_keywords,
 		parse_continue,
 		parse_break,
-		parse_discard,
 		parse_var_decl,
 		parse_function_call,
 		parse_variable,
@@ -511,13 +497,12 @@ pub(crate) fn parse_statement<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeaturePa
 }
 
 /// Parses one statement of a block or function body. Before the closing `}`, a statement may leave out its `;`:
-/// `return`, `break`, `continue`, and `discard` still end the block, and any other expression becomes the value the
+/// `return`, `return ()`, `break`, and `continue` still end the block, and any other expression becomes the value the
 /// block yields, as an [`Expressions::Yield`]. The `}` is left for the caller.
 fn parse_statement_nested<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
-	// `match`, `if`, and `for` are keywords, so syntax errors inside them are reported instead of retried as an expression.
+	// `when` and `for` are keywords, so syntax errors inside them are reported instead of retried as an expression.
 	match iterator.as_slice().first() {
-		Some(&"match") => return parse_match(iterator),
-		Some(&"if") => return parse_conditional(iterator),
+		Some(&"when") => return parse_when(iterator),
 		Some(&"for") => return parse_for_loop(iterator),
 		_ => {}
 	}
@@ -558,12 +543,12 @@ fn starts_value_only(iterator: &Tokens<'_, '_>) -> bool {
 	})
 }
 
-/// Reports whether `node` is `return`, `break`, `continue`, or `discard`, which end a block themselves instead of
+/// Reports whether `node` is `return`, `return ()`, `break`, or `continue`, which end a block themselves instead of
 /// yielding a value.
 fn is_control_flow(node: &Node<'_>) -> bool {
 	matches!(
 		node.node(),
-		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Discard)
+		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Bail)
 	)
 }
 
@@ -579,21 +564,22 @@ fn is_let(node: &Node<'_>) -> bool {
 	)
 }
 
-/// Parses a `match` one nesting level deeper. See [`parse_match_nested`].
-pub(crate) fn parse_match<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
-	iterator.nested(parse_match_nested)
+/// Parses a `when` one nesting level deeper. See [`parse_when_nested`].
+pub(crate) fn parse_when<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
+	iterator.nested(parse_when_nested)
 }
 
-/// Parses a Rust-style `match`, as a statement such as `match n { 0 => a = 1, 1 | 2 => { a = 2; } _ => {} }` or as a
-/// value such as `match n { 0 => 1.0, _ => 2.0 }`. See [`crate::lexer`] for the type and exhaustiveness checks that
-/// follow parsing.
-fn parse_match_nested<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
-	iterator.next_str("match")?;
+/// Parses a `when`, BESL's only branch, which reads like Rust's `match`: as a statement such as
+/// `when c { true => { a = 1; } false => {} }` or `when n { 0 => a = 1, 1 | 2 => { a = 2; } _ => {} }`, or as a value
+/// such as `when n { 0 => 1.0, _ => 2.0 }`. See [`crate::lexer`] for the type and exhaustiveness checks that follow
+/// parsing.
+fn parse_when_nested<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
+	iterator.next_str("when")?;
 
 	let (scrutinee, mut iterator) = parse_expression_node(&[parse_rvalue], iterator)?;
 
 	iterator.next_str("{").map_err(|_| ParsingFailReasons::BadSyntax {
-		message: "Expected `{` after the match scrutinee. The most likely cause is a missing brace before the match arms."
+		message: "Expected `{` after the value a `when` branches on. The most likely cause is a missing brace before the arms."
 			.to_string(),
 	})?;
 
@@ -604,26 +590,26 @@ fn parse_match_nested<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParser
 			break;
 		}
 
-		let (patterns, next_iterator) = parse_match_patterns(iterator)?;
+		let (patterns, next_iterator) = parse_when_patterns(iterator)?;
 		iterator = next_iterator;
 
 		iterator.next_str("=>").map_err(|_| ParsingFailReasons::BadSyntax {
-			message: "Expected `=>` after a match pattern. The most likely cause is a match guard or a pattern BESL can't match, such as a range or a binding."
+			message: "Expected `=>` after a `when` pattern. The most likely cause is a guard or a pattern BESL can't match, such as a range or a binding."
 				.to_string(),
 		})?;
 
-		let (statements, next_iterator) = parse_match_arm_body(iterator)?;
+		let (statements, next_iterator) = parse_when_arm_body(iterator)?;
 		iterator = next_iterator;
-		arms.push(MatchArm { patterns, statements });
+		arms.push(WhenArm { patterns, statements });
 	}
 
-	Ok((Node::r#match(scrutinee, arms), iterator))
+	Ok((Node::when(scrutinee, arms), iterator))
 }
 
-/// Parses the or-pattern of one match arm, such as `1 | 2`. A leading `|` is allowed, as in Rust.
-fn parse_match_patterns<'i, 'a: 'i>(
+/// Parses the or-pattern of one `when` arm, such as `1 | 2`. A leading `|` is allowed, as in Rust.
+fn parse_when_patterns<'i, 'a: 'i>(
 	mut iterator: Tokens<'i, 'a>,
-) -> Result<(Vec<MatchPattern<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
+) -> Result<(Vec<WhenPattern<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
 	if iterator.as_slice().first() == Some(&"|") {
 		iterator.next();
 	}
@@ -631,16 +617,16 @@ fn parse_match_patterns<'i, 'a: 'i>(
 	let mut patterns = Vec::new();
 	loop {
 		let pattern = match iterator.as_slice() {
-			["_", ..] => MatchPattern::Wildcard,
+			["_", ..] => WhenPattern::Wildcard,
 			["-", value, ..] if is_literal(value) => {
 				iterator.next();
-				MatchPattern::Literal { value, negative: true }
+				WhenPattern::Literal { value, negative: true }
 			}
-			[value, ..] if is_literal(value) => MatchPattern::Literal { value, negative: false },
+			[value, ..] if is_literal(value) => WhenPattern::Literal { value, negative: false },
 			[token, ..] => {
 				return Err(ParsingFailReasons::BadSyntax {
 					message: format!(
-						"Unsupported match pattern `{token}`. The most likely cause is a pattern other than a literal, `_`, or an or-pattern of those."
+						"Unsupported `when` pattern `{token}`. The most likely cause is a pattern other than a literal, `_`, or an or-pattern of those."
 					),
 				});
 			}
@@ -656,39 +642,25 @@ fn parse_match_patterns<'i, 'a: 'i>(
 	}
 }
 
-/// Parses the body of one match arm and the comma after it. A block, `if`, or `match` body doesn't need a comma, and
+/// Parses the body of one `when` arm and the comma after it. A block or `when` body doesn't need a comma, and
 /// neither does the last arm, as in Rust. An unbraced expression body is the arm's [`Expressions::Yield`], so
-/// `0 => x,` means `0 => { x }`; `return`, `break`, `continue`, `discard`, and `let` stay statements.
-fn parse_match_arm_body<'i, 'a: 'i>(
+/// `0 => x,` means `0 => { x }`; `return`, `return ()`, `break`, `continue`, and `let` stay statements.
+fn parse_when_arm_body<'i, 'a: 'i>(
 	iterator: Tokens<'i, 'a>,
 ) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
-	// An arm's body nests one level deeper. Its `match` and `if` call back here without a dispatcher.
-	iterator.nested(parse_match_arm_body_nested)
-}
-
-fn parse_match_arm_body_nested<'i, 'a: 'i>(
-	iterator: Tokens<'i, 'a>,
-) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
+	// A block or `when` body nests one level deeper through its own parser, so only an expression body adds a level
+	// here. Counting the arm too would spend three levels per `when` where a block spends one.
 	let (statements, block_like, mut iterator) = match iterator.as_slice().first() {
 		Some(&"{") => {
 			let (statements, iterator) = parse_block(iterator)?;
 			(statements, true, iterator)
 		}
-		Some(&"match" | &"if") => {
+		Some(&"when") => {
 			let (statement, iterator) = parse_statement(iterator)?;
 			(vec![statement], true, iterator)
 		}
 		_ => {
-			// As in `parse_statement`, the first token picks one parse.
-			let (body, iterator) = if starts_value_only(&iterator) {
-				let (value, iterator) = parse_expression_node(&[parse_rvalue], iterator)?;
-				(Node::r#yield(value), iterator)
-			} else {
-				match parse_expression_node(&statement_expression_parsers(), iterator)? {
-					(statement, iterator) if is_control_flow(&statement) || is_let(&statement) => (statement, iterator),
-					(value, iterator) => (Node::r#yield(value), iterator),
-				}
-			};
+			let (body, iterator) = iterator.nested(parse_when_arm_expression)?;
 			(vec![body], false, iterator)
 		}
 	};
@@ -701,13 +673,25 @@ fn parse_match_arm_body_nested<'i, 'a: 'i>(
 		_ if block_like => {}
 		_ => {
 			return Err(ParsingFailReasons::BadSyntax {
-				message: "Expected `,` after a match arm. The most likely cause is a missing comma between two arms."
+				message: "Expected `,` after a `when` arm. The most likely cause is a missing comma between two arms."
 					.to_string(),
 			});
 		}
 	}
 
 	Ok((statements, iterator))
+}
+
+/// Parses an unbraced `when` arm body. As in `parse_statement`, the first token picks one parse.
+fn parse_when_arm_expression<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
+	if starts_value_only(&iterator) {
+		let (value, iterator) = parse_expression_node(&[parse_rvalue], iterator)?;
+		return Ok((Node::r#yield(value), iterator));
+	}
+	match parse_expression_node(&statement_expression_parsers(), iterator)? {
+		(statement, iterator) if is_control_flow(&statement) || is_let(&statement) => Ok((statement, iterator)),
+		(value, iterator) => Ok((Node::r#yield(value), iterator)),
+	}
 }
 
 pub(crate) fn parse_function<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
@@ -722,7 +706,8 @@ pub(crate) fn parse_function<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Featur
 	let return_type = iterator
 		.next_path()
 		.map_err(|error| error.claimed(|| format!("Expected a return type for function {name} declaration.")))?;
-	let (return_type, mut iterator) = parse_type_name(iterator, return_type)?;
+	let (return_type, iterator) = parse_type_name(iterator, return_type)?;
+	let (return_type, mut iterator) = parse_bailing_suffix(iterator, return_type)?;
 
 	iterator
 		.next_str("{")
@@ -845,6 +830,7 @@ pub(crate) fn parse_signature<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Featu
 				iterator.next();
 				let return_type = iterator.next_path()?;
 				let (return_type, next) = parse_type_name(iterator, return_type)?;
+				let (return_type, next) = parse_bailing_suffix(next, return_type)?;
 				iterator = next;
 				return_type
 			} else {

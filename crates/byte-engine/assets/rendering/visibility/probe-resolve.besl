@@ -66,8 +66,11 @@ mark_probes: fn (probe_volume: ProbeVolume, cascade: u32, position: vec3f) -> vo
 // reads.
 view_light: fn (light: vec3f) -> vec4f {
 	let peak: f32 = max(max(light.x, light.y), light.z);
-	if (peak <= 0.0) {
-		return vec4f(0.0, 0.0, 0.0, 1.0);
+	when peak <= 0.0 {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, 1.0);
+		}
+		false => {}
 	}
 	let level: f32 = clamp((log2(peak) + PROBE_VIEW_STOPS) / PROBE_VIEW_STOPS, 0.0, 1.0);
 	let scale: f32 = level / peak;
@@ -78,11 +81,17 @@ view_light: fn (light: vec3f) -> vec4f {
 // `normal`: magenta for an unset probe, red for a buried one, and its irradiance toward `normal` for the rest, dimmed
 // toward blue for an idle one.
 probe_debug_color: fn (probe_resolve: ProbeResolve, probe_volume: ProbeVolume, slot: u32, record: ProbeRecord, normal: vec3f) -> vec4f {
-	if (record.state == PROBE_STATE_UNSET) {
-		return vec4f(1.0, 0.0, 1.0, 1.0);
+	when record.state == PROBE_STATE_UNSET {
+		true => {
+			return vec4f(1.0, 0.0, 1.0, 1.0);
+		}
+		false => {}
 	}
-	if (record.state == PROBE_STATE_BURIED) {
-		return vec4f(1.0, 0.0, 0.0, 1.0);
+	when record.state == PROBE_STATE_BURIED {
+		true => {
+			return vec4f(1.0, 0.0, 0.0, 1.0);
+		}
+		false => {}
 	}
 	let irradiance: vec4f = texture_lod(
 		probe_volume.probe_irradiance,
@@ -90,8 +99,11 @@ probe_debug_color: fn (probe_resolve: ProbeResolve, probe_volume: ProbeVolume, s
 		0.0
 	);
 	let color: vec4f = view_light(vec3f(irradiance.x, irradiance.y, irradiance.z) * probe_resolve.probe_resolve_parameters.exposure);
-	if (record.state == PROBE_STATE_IDLE) {
-		return vec4f(color.x * 0.25, color.y * 0.25, color.z * 0.25 + 0.3, 1.0);
+	when record.state == PROBE_STATE_IDLE {
+		true => {
+			return vec4f(color.x * 0.25, color.y * 0.25, color.z * 0.25 + 0.3, 1.0);
+		}
+		false => {}
 	}
 	return color;
 }
@@ -105,17 +117,21 @@ probe_sphere_color: fn (probe_resolve: ProbeResolve, probe_volume: ProbeVolume, 
 	let color: vec4f = vec4f(0.0, 0.0, 0.0, -1.0);
 	for (let step_index: u32 = 0; step_index < PROBE_DEBUG_STEPS; step_index = step_index + 1) {
 		let along: f32 = f32(step_index) * PROBE_DEBUG_STEP * window.spacing;
-		if (along > nearest) {
-			break;
+		when along > nearest {
+			true => {
+				break;
+			}
+			false => {}
 		}
 		// The probe nearest the step's point.
 		let grid: vec3f = probe_grid_position(window, origin + direction * along);
 		let local: vec3f = vec3f(floor(grid.x + 0.5), floor(grid.y + 0.5), floor(grid.z + 0.5));
-		if (
-			local.x < 0.0 || local.y < 0.0 || local.z < 0.0
-			|| local.x > f32(PROBE_GRID_X - 1) || local.y > f32(PROBE_GRID_Y - 1) || local.z > f32(PROBE_GRID_Z - 1)
-		) {
-			continue;
+		when local.x < 0.0 || local.y < 0.0 || local.z < 0.0
+			|| local.x > f32(PROBE_GRID_X - 1) || local.y > f32(PROBE_GRID_Y - 1) || local.z > f32(PROBE_GRID_Z - 1) {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let slot: u32 = probe_slot(window.start, local, 0);
 		let record: ProbeRecord = probe_volume.probe_records[slot];
@@ -124,13 +140,19 @@ probe_sphere_color: fn (probe_resolve: ProbeResolve, probe_volume: ProbeVolume, 
 		let to_origin: vec3f = origin - center;
 		let b: f32 = dot(to_origin, direction);
 		let discriminant: f32 = b * b - (dot(to_origin, to_origin) - radius * radius);
-		if (discriminant < 0.0) {
-			continue;
+		when discriminant < 0.0 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let t: f32 = -b - sqrt(discriminant);
-		if (t > 0.0 && t < nearest) {
-			nearest = t;
-			color = probe_debug_color(probe_resolve, probe_volume, slot, record, normalize(origin + direction * t - center));
+		when t > 0.0 && t < nearest {
+			true => {
+				nearest = t;
+				color = probe_debug_color(probe_resolve, probe_volume, slot, record, normalize(origin + direction * t - center));
+			}
+			false => {}
 		}
 	}
 	return color;
@@ -168,22 +190,28 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, probe_volume: ProbeVolum
 	}
 	workgroup_barrier();
 
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let center_index: u32 = (local.y + PROBE_RESOLVE_TILE_RADIUS) * PROBE_RESOLVE_TILE_WIDTH + local.x + PROBE_RESOLVE_TILE_RADIUS;
 	let center_z: f32 = tile_depth[center_index];
 	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
 	let view_normal: vec3f = vec3f(0.0, 0.0, 0.0);
 	let world_position: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (center_z != 0.0) {
-		let center_position: vec3f = view_position(screen_trace, pixel_f, center_z);
-		view_normal = tangent_normal(
-			tile_axis_tangent(screen_trace, center_index, 1, pixel_f, vec2f(1.0, 0.0), center_position),
-			tile_axis_tangent(screen_trace, center_index, PROBE_RESOLVE_TILE_WIDTH, pixel_f, vec2f(0.0, 1.0), center_position),
-			center_position
-		);
-		world_position = to_world(probe_resolve, center_position, 1.0);
+	when center_z != 0.0 {
+		true => {
+			let center_position: vec3f = view_position(screen_trace, pixel_f, center_z);
+			view_normal = tangent_normal(
+				tile_axis_tangent(screen_trace, center_index, 1, pixel_f, vec2f(1.0, 0.0), center_position),
+				tile_axis_tangent(screen_trace, center_index, PROBE_RESOLVE_TILE_WIDTH, pixel_f, vec2f(0.0, 1.0), center_position),
+				center_position
+			);
+			world_position = to_world(probe_resolve, center_position, 1.0);
+		}
+		false => {}
 	}
 	let surface: bool = dot(view_normal, view_normal) != 0.0;
 	let normal: vec3f = to_world(probe_resolve, view_normal, 0.0);
@@ -191,53 +219,83 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, probe_volume: ProbeVolum
 	let exposure: f32 = probe_resolve.probe_resolve_parameters.exposure;
 
 	let history: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (surface) {
-		let light: vec4f = probe_volume_lookup(probe_volume, world_position, normal, normalize(camera - world_position), true);
-		if (light.w >= 0.0) {
-			history = vec4f(light.x * exposure, light.y * exposure, light.z * exposure, light.w);
-		} else {
-			// No cascade reaches the pixel. It takes the environment's light as if nothing hid the sky, as material
-			// evaluation would light it without probe GI.
-			let sky: vec4f = texture_lod(probe_volume.probe_environment_irradiance, normal, 0.0);
-			let scale: f32 = probe_volume.probe_volume_parameters.environment_intensity * exposure;
-			history = vec4f(sky.x * scale, sky.y * scale, sky.z * scale, 0.0);
-		}
-		// A quarter of the pixels mark the probes they read: neighbors read the same probes.
-		if (((pixel.x | pixel.y) & 1) == 0) {
-			for (let cascade: u32 = 0; cascade < PROBE_CASCADES; cascade = cascade + 1) {
-				let share: f32 = probe_cascade_share(probe_volume, cascade, world_position);
-				if (share > 0.0) {
-					mark_probes(probe_volume, cascade, world_position);
-					// Past its blend band, the cascade lights the pixel alone.
-					if (share >= 1.0) {
-						break;
-					}
+	when surface {
+		true => {
+			let light: vec4f = probe_volume_lookup(probe_volume, world_position, normal, normalize(camera - world_position), true);
+			when light.w >= 0.0 {
+				true => {
+					history = vec4f(light.x * exposure, light.y * exposure, light.z * exposure, light.w);
+				}
+				false => {
+					// No cascade reaches the pixel. It takes the environment's light as if nothing hid the sky, as material
+					// evaluation would light it without probe GI.
+					let sky: vec4f = texture_lod(probe_volume.probe_environment_irradiance, normal, 0.0);
+					let scale: f32 = probe_volume.probe_volume_parameters.environment_intensity * exposure;
+					history = vec4f(sky.x * scale, sky.y * scale, sky.z * scale, 0.0);
 				}
 			}
+			// A quarter of the pixels mark the probes they read: neighbors read the same probes.
+			when ((pixel.x | pixel.y) & 1) == 0 {
+				true => {
+					for (let cascade: u32 = 0; cascade < PROBE_CASCADES; cascade = cascade + 1) {
+						let share: f32 = probe_cascade_share(probe_volume, cascade, world_position);
+						when share > 0.0 {
+							true => {
+								mark_probes(probe_volume, cascade, world_position);
+								// Past its blend band, the cascade lights the pixel alone.
+								when share >= 1.0 {
+									true => {
+										break;
+									}
+									false => {}
+								}
+							}
+							false => {}
+						}
+					}
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	write(probe_resolve.history_output, pixel, history);
 	write(probe_resolve.normal_output, pixel, encode_stored_normal(view_normal));
 
 	// The probe light view writes the slot after the probes view's when both are shown.
 	let light_slot: u32 = probe_resolve.probe_resolve_parameters.debug_view_first_slot;
-	if (probe_resolve.probe_resolve_parameters.debug_view_probes) {
-		light_slot = light_slot + 1;
-	}
-	if (probe_resolve.probe_resolve_parameters.debug_view_probes) {
-		let view_ray: vec3f = view_position(screen_trace, pixel_f, 1.0);
-		let direction: vec3f = normalize(to_world(probe_resolve, view_ray, 0.0));
-		let limit: f32 = 1000.0;
-		if (surface) {
-			limit = distance(world_position, camera);
+	when probe_resolve.probe_resolve_parameters.debug_view_probes {
+		true => {
+			light_slot = light_slot + 1;
 		}
-		let color: vec4f = probe_sphere_color(probe_resolve, probe_volume, camera, direction, limit);
-		if (color.w < 0.0) {
-			color = view_light(vec3f(history.x, history.y, history.z));
-		}
-		write_debug_view(probe_resolve, probe_resolve.probe_resolve_parameters.debug_view_first_slot, pixel, color);
+		false => {}
 	}
-	if (probe_resolve.probe_resolve_parameters.debug_view_probe_light) {
-		write_debug_view(probe_resolve, light_slot, pixel, view_light(vec3f(history.x, history.y, history.z)));
+	when probe_resolve.probe_resolve_parameters.debug_view_probes {
+		true => {
+			let view_ray: vec3f = view_position(screen_trace, pixel_f, 1.0);
+			let direction: vec3f = normalize(to_world(probe_resolve, view_ray, 0.0));
+			let limit: f32 = 1000.0;
+			when surface {
+				true => {
+					limit = distance(world_position, camera);
+				}
+				false => {}
+			}
+			let color: vec4f = probe_sphere_color(probe_resolve, probe_volume, camera, direction, limit);
+			when color.w < 0.0 {
+				true => {
+					color = view_light(vec3f(history.x, history.y, history.z));
+				}
+				false => {}
+			}
+			write_debug_view(probe_resolve, probe_resolve.probe_resolve_parameters.debug_view_first_slot, pixel, color);
+		}
+		false => {}
+	}
+	when probe_resolve.probe_resolve_parameters.debug_view_probe_light {
+		true => {
+			write_debug_view(probe_resolve, light_slot, pixel, view_light(vec3f(history.x, history.y, history.z)));
+		}
+		false => {}
 	}
 }

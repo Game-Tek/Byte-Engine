@@ -58,9 +58,12 @@ depth_weight: fn (sample_depth: f32, scale: f32) -> f32 {
 accumulate_edge_row: fn (sums: QuadSums, odd: bool, row_weight: f32, depths: vec3f, aos: vec3f, scales: vec4f) -> QuadSums {
 	let left_scale: f32 = scales.x;
 	let right_scale: f32 = scales.y;
-	if (odd) {
-		left_scale = scales.z;
-		right_scale = scales.w;
+	when odd {
+		true => {
+			left_scale = scales.z;
+			right_scale = scales.w;
+		}
+		false => {}
 	}
 	let lf: f32 = depth_weight(depths.x, left_scale);
 	let ln: f32 = depth_weight(depths.y, left_scale) * 3.0;
@@ -70,11 +73,14 @@ accumulate_edge_row: fn (sums: QuadSums, odd: bool, row_weight: f32, depths: vec
 	let left_w: f32 = row_weight * (lf + ln);
 	let right_ao: f32 = row_weight * (aos.y * rn + aos.z * rf);
 	let right_w: f32 = row_weight * (rn + rf);
-	if (odd) {
-		return QuadSums(
-			vec4f(sums.ao.x, sums.ao.y, sums.ao.z + left_ao, sums.ao.w + right_ao),
-			vec4f(sums.weight.x, sums.weight.y, sums.weight.z + left_w, sums.weight.w + right_w)
-		);
+	when odd {
+		true => {
+			return QuadSums(
+				vec4f(sums.ao.x, sums.ao.y, sums.ao.z + left_ao, sums.ao.w + right_ao),
+				vec4f(sums.weight.x, sums.weight.y, sums.weight.z + left_w, sums.weight.w + right_w)
+			);
+		}
+		false => {}
 	}
 	return QuadSums(
 		vec4f(sums.ao.x + left_ao, sums.ao.y + right_ao, sums.ao.z, sums.ao.w),
@@ -85,12 +91,18 @@ accumulate_edge_row: fn (sums: QuadSums, odd: bool, row_weight: f32, depths: vec
 // Writes one output pixel of the quad, unless it lies past the image. A pixel without a surface keeps full visibility,
 // and so does one whose taps all were background.
 write_output: fn (ambient_occlusion_upscale: AmbientOcclusionUpscale, coordinate: vec2u, extent: vec2u, center: f32, filtered_ao: f32, total_weight: f32) -> void {
-	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
-		return;
+	when coordinate.x >= extent.x || coordinate.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let final_ao: f32 = 1.0;
-	if (center != 0.0 && total_weight > 0.00001) {
-		final_ao = filtered_ao / total_weight;
+	when center != 0.0 && total_weight > 0.00001 {
+		true => {
+			final_ao = filtered_ao / total_weight;
+		}
+		false => {}
 	}
 	write(ambient_occlusion_upscale.ao_output, coordinate, vec4f(final_ao, 0.0, 0.0, 1.0));
 }
@@ -117,8 +129,11 @@ main: fn (input: StageInput, view: HalfResolutionView, ambient_occlusion_upscale
 
 	let extent: vec2u = image_size(ambient_occlusion_upscale.ao_output);
 	let origin: vec2u = quad * vec2u(2, 2);
-	if (origin.x >= extent.x || origin.y >= extent.y) {
-		return;
+	when origin.x >= extent.x || origin.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	// One gather reads the quad's four full-resolution depths.
@@ -127,18 +142,30 @@ main: fn (input: StageInput, view: HalfResolutionView, ambient_occlusion_upscale
 		vec2f((f32(origin.x) + 1.0) / f32(extent.x), (f32(origin.y) + 1.0) / f32(extent.y))
 	);
 	// Sky early-out: when all four pixels of the 2x2 quad are sky, write 1.0 and skip the bilateral filter.
-	if (max(max(quad_depths.x, quad_depths.y), max(quad_depths.z, quad_depths.w)) == 0.0) {
-		write(ambient_occlusion_upscale.ao_output, origin, vec4f(1.0, 0.0, 0.0, 1.0));
-		if (origin.x + 1 < extent.x) {
-			write(ambient_occlusion_upscale.ao_output, origin + vec2u(1, 0), vec4f(1.0, 0.0, 0.0, 1.0));
-		}
-		if (origin.y + 1 < extent.y) {
-			write(ambient_occlusion_upscale.ao_output, origin + vec2u(0, 1), vec4f(1.0, 0.0, 0.0, 1.0));
-			if (origin.x + 1 < extent.x) {
-				write(ambient_occlusion_upscale.ao_output, origin + vec2u(1, 1), vec4f(1.0, 0.0, 0.0, 1.0));
+	when max(max(quad_depths.x, quad_depths.y), max(quad_depths.z, quad_depths.w)) == 0.0 {
+		true => {
+			write(ambient_occlusion_upscale.ao_output, origin, vec4f(1.0, 0.0, 0.0, 1.0));
+			when origin.x + 1 < extent.x {
+				true => {
+					write(ambient_occlusion_upscale.ao_output, origin + vec2u(1, 0), vec4f(1.0, 0.0, 0.0, 1.0));
+				}
+				false => {}
 			}
+			when origin.y + 1 < extent.y {
+				true => {
+					write(ambient_occlusion_upscale.ao_output, origin + vec2u(0, 1), vec4f(1.0, 0.0, 0.0, 1.0));
+					when origin.x + 1 < extent.x {
+						true => {
+							write(ambient_occlusion_upscale.ao_output, origin + vec2u(1, 1), vec4f(1.0, 0.0, 0.0, 1.0));
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			return;
 		}
-		return;
+		false => {}
 	}
 
 	let centers: vec4f = vec4f(
@@ -154,52 +181,67 @@ main: fn (input: StageInput, view: HalfResolutionView, ambient_occlusion_upscale
 
 	// Planar fast path (~95% of non-sky quads): all four pixels share one depth scale, reducing 48 depth-weight
 	// evaluations to 21 and 4 divisions to 1.
-	if (c_min > 0.0 && (c_max - c_min) <= 0.005 * c_min) {
-		let scale: f32 = AO_UPSCALE_DEPTH_SCALE / max((c_min + c_max) * 0.5, 0.0001);
-		for (let row: u32 = 0; row < AO_UPSCALE_FOOTPRINT_ROWS; row = row + 1) {
-			let idx: u32 = base_row_offset + row * AO_UPSCALE_TILE_WIDTH;
-			let w0: f32 = depth_weight(shared_depth[idx], scale);
-			let w1: f32 = depth_weight(shared_depth[idx + 1], scale) * 3.0;
-			let w2: f32 = depth_weight(shared_depth[idx + 2], scale);
-			let ao0: f32 = shared_ao[idx] * w0;
-			let ao1: f32 = shared_ao[idx + 1] * w1;
-			let ao2: f32 = shared_ao[idx + 2] * w2;
-			let left_ao: f32 = ao0 + ao1;
-			let left_w: f32 = w0 + w1;
-			let right_ao: f32 = ao1 + ao2;
-			let right_w: f32 = w1 + w2;
-			if (row < 6) {
-				let rw: f32 = AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[row];
-				sums.ao.x = sums.ao.x + rw * left_ao;
-				sums.ao.y = sums.ao.y + rw * right_ao;
-				sums.weight.x = sums.weight.x + rw * left_w;
-				sums.weight.y = sums.weight.y + rw * right_w;
-			}
-			if (row > 0) {
-				let rw: f32 = AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[6 - row];
-				sums.ao.z = sums.ao.z + rw * left_ao;
-				sums.ao.w = sums.ao.w + rw * right_ao;
-				sums.weight.z = sums.weight.z + rw * left_w;
-				sums.weight.w = sums.weight.w + rw * right_w;
+	when c_min > 0.0 && (c_max - c_min) <= 0.005 * c_min {
+		true => {
+			let scale: f32 = AO_UPSCALE_DEPTH_SCALE / max((c_min + c_max) * 0.5, 0.0001);
+			for (let row: u32 = 0; row < AO_UPSCALE_FOOTPRINT_ROWS; row = row + 1) {
+				let idx: u32 = base_row_offset + row * AO_UPSCALE_TILE_WIDTH;
+				let w0: f32 = depth_weight(shared_depth[idx], scale);
+				let w1: f32 = depth_weight(shared_depth[idx + 1], scale) * 3.0;
+				let w2: f32 = depth_weight(shared_depth[idx + 2], scale);
+				let ao0: f32 = shared_ao[idx] * w0;
+				let ao1: f32 = shared_ao[idx + 1] * w1;
+				let ao2: f32 = shared_ao[idx + 2] * w2;
+				let left_ao: f32 = ao0 + ao1;
+				let left_w: f32 = w0 + w1;
+				let right_ao: f32 = ao1 + ao2;
+				let right_w: f32 = w1 + w2;
+				when row < 6 {
+					true => {
+						let rw: f32 = AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[row];
+						sums.ao.x = sums.ao.x + rw * left_ao;
+						sums.ao.y = sums.ao.y + rw * right_ao;
+						sums.weight.x = sums.weight.x + rw * left_w;
+						sums.weight.y = sums.weight.y + rw * right_w;
+					}
+					false => {}
+				}
+				when row > 0 {
+					true => {
+						let rw: f32 = AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[6 - row];
+						sums.ao.z = sums.ao.z + rw * left_ao;
+						sums.ao.w = sums.ao.w + rw * right_ao;
+						sums.weight.z = sums.weight.z + rw * left_w;
+						sums.weight.w = sums.weight.w + rw * right_w;
+					}
+					false => {}
+				}
 			}
 		}
-	} else {
-		// Depth-discontinuity path: each pixel in the quad uses its own hoisted depth scale.
-		let scales: vec4f = vec4f(
-			AO_UPSCALE_DEPTH_SCALE / max(centers.x, 0.0001),
-			AO_UPSCALE_DEPTH_SCALE / max(centers.y, 0.0001),
-			AO_UPSCALE_DEPTH_SCALE / max(centers.z, 0.0001),
-			AO_UPSCALE_DEPTH_SCALE / max(centers.w, 0.0001)
-		);
-		for (let row: u32 = 0; row < AO_UPSCALE_FOOTPRINT_ROWS; row = row + 1) {
-			let idx: u32 = base_row_offset + row * AO_UPSCALE_TILE_WIDTH;
-			let depths: vec3f = vec3f(shared_depth[idx], shared_depth[idx + 1], shared_depth[idx + 2]);
-			let aos: vec3f = vec3f(shared_ao[idx], shared_ao[idx + 1], shared_ao[idx + 2]);
-			if (row < 6) {
-				sums = accumulate_edge_row(sums, false, AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[row], depths, aos, scales);
-			}
-			if (row > 0) {
-				sums = accumulate_edge_row(sums, true, AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[6 - row], depths, aos, scales);
+		false => {
+			// Depth-discontinuity path: each pixel in the quad uses its own hoisted depth scale.
+			let scales: vec4f = vec4f(
+				AO_UPSCALE_DEPTH_SCALE / max(centers.x, 0.0001),
+				AO_UPSCALE_DEPTH_SCALE / max(centers.y, 0.0001),
+				AO_UPSCALE_DEPTH_SCALE / max(centers.z, 0.0001),
+				AO_UPSCALE_DEPTH_SCALE / max(centers.w, 0.0001)
+			);
+			for (let row: u32 = 0; row < AO_UPSCALE_FOOTPRINT_ROWS; row = row + 1) {
+				let idx: u32 = base_row_offset + row * AO_UPSCALE_TILE_WIDTH;
+				let depths: vec3f = vec3f(shared_depth[idx], shared_depth[idx + 1], shared_depth[idx + 2]);
+				let aos: vec3f = vec3f(shared_ao[idx], shared_ao[idx + 1], shared_ao[idx + 2]);
+				when row < 6 {
+					true => {
+						sums = accumulate_edge_row(sums, false, AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[row], depths, aos, scales);
+					}
+					false => {}
+				}
+				when row > 0 {
+					true => {
+						sums = accumulate_edge_row(sums, true, AO_UPSCALE_EVEN_VERTICAL_WEIGHTS[6 - row], depths, aos, scales);
+					}
+					false => {}
+				}
 			}
 		}
 	}

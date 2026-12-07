@@ -30,8 +30,11 @@ sample_pair: fn(backdrop_blur: BackdropBlur, uv: vec2f, texel_direction: vec2f, 
 // count is the same for every invocation, so the branches never diverge.
 main: fn(input: StageInput, backdrop_blur: BackdropBlur) -> void {
 	let local_coordinate: vec2u = input.thread_id;
-	if (local_coordinate.x >= push_constant.extent.x || local_coordinate.y >= push_constant.extent.y) {
-		return;
+	when local_coordinate.x >= push_constant.extent.x || local_coordinate.y >= push_constant.extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let coordinate: vec2u = local_coordinate + push_constant.origin;
 	guard_image_bounds(backdrop_blur.result_texture, coordinate);
@@ -41,38 +44,71 @@ main: fn(input: StageInput, backdrop_blur: BackdropBlur) -> void {
 	let texel_direction: vec2f = vec2f(push_constant.filter_data.x, push_constant.filter_data.y) * inverse_source_size;
 	let pair_count: u32 = u32(push_constant.filter_data.w);
 	let color: vec4f = texture_lod(backdrop_blur.source_texture, uv) * push_constant.filter_data.z;
-	if (pair_count > 0) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.x, push_constant.pair_weights_0_3.x);
+	when pair_count > 0 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.x, push_constant.pair_weights_0_3.x);
+		}
+		false => {}
 	}
-	if (pair_count > 1) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.y, push_constant.pair_weights_0_3.y);
+	when pair_count > 1 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.y, push_constant.pair_weights_0_3.y);
+		}
+		false => {}
 	}
-	if (pair_count > 2) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.z, push_constant.pair_weights_0_3.z);
+	when pair_count > 2 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.z, push_constant.pair_weights_0_3.z);
+		}
+		false => {}
 	}
-	if (pair_count > 3) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.w, push_constant.pair_weights_0_3.w);
+	when pair_count > 3 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_0_3.w, push_constant.pair_weights_0_3.w);
+		}
+		false => {}
 	}
-	if (pair_count > 4) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.x, push_constant.pair_weights_4_7.x);
+	when pair_count > 4 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.x, push_constant.pair_weights_4_7.x);
+		}
+		false => {}
 	}
-	if (pair_count > 5) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.y, push_constant.pair_weights_4_7.y);
+	when pair_count > 5 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.y, push_constant.pair_weights_4_7.y);
+		}
+		false => {}
 	}
-	if (pair_count > 6) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.z, push_constant.pair_weights_4_7.z);
+	when pair_count > 6 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.z, push_constant.pair_weights_4_7.z);
+		}
+		false => {}
 	}
-	if (pair_count > 7) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.w, push_constant.pair_weights_4_7.w);
+	when pair_count > 7 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_4_7.w, push_constant.pair_weights_4_7.w);
+		}
+		false => {}
 	}
-	if (pair_count > 8) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_8_10.x, push_constant.pair_weights_8_10.x);
+	when pair_count > 8 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_8_10.x, push_constant.pair_weights_8_10.x);
+		}
+		false => {}
 	}
-	if (pair_count > 9) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_8_10.y, push_constant.pair_weights_8_10.y);
+	when pair_count > 9 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_8_10.y, push_constant.pair_weights_8_10.y);
+		}
+		false => {}
 	}
-	if (pair_count > 10) {
-		color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_8_10.z, push_constant.pair_weights_8_10.z);
+	when pair_count > 10 {
+		true => {
+			color = color + sample_pair(backdrop_blur, uv, texel_direction, push_constant.pair_offsets_8_10.z, push_constant.pair_weights_8_10.z);
+		}
+		false => {}
 	}
 	write(backdrop_blur.result_texture, coordinate, color);
 }

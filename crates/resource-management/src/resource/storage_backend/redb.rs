@@ -657,13 +657,18 @@ impl ReDBStorageBackend {
 			.collect()
 	}
 
-	/// Removes one resource from the live store and returns its standalone payload path when one exists.
-	fn remove_resource_record(&self, id: crate::ResourceId<'_>) -> Result<Option<std::path::PathBuf>, String> {
+	/// Removes one resource from the live store when `decide` accepts its provenance record, read in the same
+	/// transaction. Returns whether it removed the resource, and the resource's standalone payload path when one exists.
+	fn remove_resource_record(
+		&self,
+		id: crate::ResourceId<'_>,
+		decide: &mut dyn FnMut(&mut Provenance) -> bool,
+	) -> Result<(bool, Option<std::path::PathBuf>), String> {
 		// Packed metadata changes and allocator transitions share this lock so a
 		// reader cannot lease a slot between its removal and retirement.
 		let packed_allocator = self.packed_allocator.as_ref();
 		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
-		let write = match &self.db {
+		let mut write = match &self.db {
 			RedbDatabase::Writable(db) => db
 				.begin_write()
 				.map_err(|_| "Failed to begin delete transaction".to_string())?,
@@ -671,6 +676,25 @@ impl ReDBStorageBackend {
 				return Err("Cannot delete from a read-only resources database".to_string());
 			}
 		};
+		{
+			let mut provenance = write
+				.open_table(RESOURCE_PROVENANCE_TABLE)
+				.map_err(|error| provenance_error("read", &error))?;
+			let mut delete = false;
+			update_provenance_in(&mut provenance, id.as_ref(), &mut |record| {
+				delete = decide(record);
+				true
+			})?;
+			if !delete {
+				drop(provenance);
+				// A kept record is made durable with the resources of the same bake by `persist`.
+				write
+					.set_durability(redb::Durability::None)
+					.map_err(|error| provenance_error("write", &error))?;
+				write.commit().map_err(|error| provenance_error("write", &error))?;
+				return Ok((false, None));
+			}
+		}
 		let id = ResourceId::from(id.as_ref());
 		let mut deleted_hash = None;
 		let mut deleted_encoding = ResourcePayloadEncoding::Raw;
@@ -715,11 +739,12 @@ impl ReDBStorageBackend {
 			allocator.warn_if_fragmented();
 		}
 
-		Ok(if self.storage_mode == ResourceStorageMode::Files {
+		let payload_path = if self.storage_mode == ResourceStorageMode::Files {
 			deleted_hash.map(|hash| resource_payload_path(&self.base_path, id.0, hash, deleted_encoding))
 		} else {
 			None
-		})
+		};
+		Ok((true, payload_path))
 	}
 
 	/// Clears backend tables in one transaction and retires every live packed range.
@@ -1021,14 +1046,19 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		Ok(())
 	}
 
-	async fn delete<'a>(&'a self, id: crate::ResourceId<'a>) -> Result<(), String> {
+	async fn delete<'a>(
+		&'a self,
+		id: crate::ResourceId<'a>,
+		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
+	) -> Result<bool, String> {
 		// The delete commits durably, which also makes every deferred commit before it durable.
 		self.sync_payloads().await?;
-		if let Some(payload_path) = self.remove_resource_record(id)? {
+		let (deleted, payload_path) = self.remove_resource_record(id, decide)?;
+		if let Some(payload_path) = payload_path {
 			let _ = remove_file(payload_path);
 		}
 
-		Ok(())
+		Ok(deleted)
 	}
 
 	fn cpu_compression_policy(&self, resource: &ProcessedAsset) -> ResourceCompressionPolicy {

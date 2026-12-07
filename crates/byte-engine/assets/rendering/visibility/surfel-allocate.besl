@@ -11,19 +11,28 @@ use ::byte_engine::rendering::visibility::layouts::surfel_resolve::*;
 
 main: fn (input: StageInput, surfel_gi_set: SurfelGi, surfel_resolve: SurfelResolve) -> void {
 	let tile: u32 = input.thread_id.x;
-	if (tile >= surfel_resolve.surfel_resolve_parameters.spawn_tile_count || surfel_resolve.surfel_spawns[tile].requested == 0) {
-		return;
+	when tile >= surfel_resolve.surfel_resolve_parameters.spawn_tile_count || surfel_resolve.surfel_spawns[tile].requested == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let slot: u32 = surfel_take_slot(surfel_gi_set);
-	if (slot == NO_SURFEL) {
-		return;
+	when slot == NO_SURFEL {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let request: SurfelSpawn = surfel_resolve.surfel_spawns[tile];
 	let light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let prior: f32 = 0.0;
-	if (request.parent != NO_SURFEL) {
-		light = vec4f(surfel_gi_set.surfel_records[request.parent].irradiance);
-		prior = SURFEL_PARENT_PRIOR_RAYS;
+	when request.parent != NO_SURFEL {
+		true => {
+			light = vec4f(surfel_gi_set.surfel_records[request.parent].irradiance);
+			prior = SURFEL_PARENT_PRIOR_RAYS;
+		}
+		false => {}
 	}
 	surfel_start(surfel_gi_set, slot, request.position, request.normal, light, prior, 0);
 }

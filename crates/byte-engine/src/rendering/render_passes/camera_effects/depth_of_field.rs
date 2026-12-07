@@ -551,11 +551,11 @@ mod tests {
 		let main = &main[..main.find("// The rings beyond").expect("The rings follow the inner taps.")];
 		// Each group, after the first, opens with the distance past which the search reach must extend.
 		let mut taps = Vec::new();
-		for (group, body) in main.split("if (search > ").enumerate() {
+		for (group, body) in main.split("when search > ").enumerate() {
 			let threshold: f32 = if group == 0 {
 				0.0
 			} else {
-				body[..body.find(')').expect("The group's test closes.")]
+				body[..body.find(" {").expect("The group's test opens its arms.")]
 					.parse()
 					.expect("The group tests a distance.")
 			};

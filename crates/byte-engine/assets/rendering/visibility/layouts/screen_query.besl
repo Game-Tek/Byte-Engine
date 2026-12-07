@@ -33,12 +33,18 @@ ScreenQuery: layer {
 instance_at_query: fn (scene: Scene, screen_query: ScreenQuery, query: u32) -> u32 {
 	let point: vec2u = screen_query.points.points[query];
 	let extent: vec2u = image_size(screen_query.visibility);
-	if (point.x >= extent.x || point.y >= extent.y) {
-		return NO_INSTANCE;
+	when point.x >= extent.x || point.y >= extent.y {
+		true => {
+			return NO_INSTANCE;
+		}
+		false => {}
 	}
 	let visibility_id: u32 = image_load_u32(screen_query.visibility, point);
-	if (visibility_id == VISIBILITY_EMPTY) {
-		return NO_INSTANCE;
+	when visibility_id == VISIBILITY_EMPTY {
+		true => {
+			return NO_INSTANCE;
+		}
+		false => {}
 	}
 	return work_item_instance(visible_work_item(scene, visibility_id));
 }

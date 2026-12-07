@@ -151,7 +151,7 @@ fn binding_memory_class(
 }
 
 /// The `Lexer` struct carries the state that linking one program threads through every parsed node: the lexical
-/// scope chain that name lookups search, the statements that `if` and `match` values hoist in front of the statement
+/// scope chain that name lookups search, the statements that `when` values hoist in front of the statement
 /// being linked, and the counter that keeps generated locals unique.
 ///
 /// Create it with [`Lexer::new`] over the program root, then call [`Lexer::lex`] for each top-level declaration.
@@ -176,6 +176,8 @@ pub(super) struct Lexer<'p, 'b> {
 	/// The samplers declared so far, in source order, which later texture descriptors can name. See
 	/// [`Lexer::declare_sampler`].
 	samplers: Vec<(String, crate::SamplerState)>,
+	/// Whether the call being lexed is under `?`. The call clears it before lexing its arguments.
+	propagating: bool,
 }
 
 impl<'p, 'b> Lexer<'p, 'b> {
@@ -195,6 +197,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 			next_generated_id: 0,
 			invoke: None,
 			samplers: Vec::new(),
+			propagating: false,
 		}
 	}
 
@@ -209,7 +212,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		let id = self.next_generated_id;
 		self.next_generated_id = id
 			.checked_add(1)
-			.expect("Generated local count overflowed. The most likely cause is an invalid shader with too many intrinsic calls or `if` and `match` values.");
+			.expect("Generated local count overflowed. The most likely cause is an invalid shader with too many intrinsic calls or `when` values.");
 		id
 	}
 
@@ -223,7 +226,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 	}
 
 	/// Lexes the statements of a block in order. Each statement can see the current scope and the statements before
-	/// it, and none of them stays visible after the block. Statements hoisted by `if` and `match` values come right
+	/// it, and none of them stays visible after the block. Statements hoisted by `when` values come right
 	/// before the statement that uses them.
 	fn lex_block(&mut self, statements: &[parser::Node]) -> Result<Vec<NodeId>, LexError> {
 		let length = self.scopes.len();
@@ -237,17 +240,12 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		result.map(|()| block)
 	}
 
-	/// Lexes one statement into `out`, after the statements its `if` and `match` values hoisted, and returns the
-	/// statement so the caller can make its declarations visible to later statements.
+	/// Lexes one statement into `out`, after the statements its `when` values hoisted, and returns the statement so
+	/// the caller can make its declarations visible to later statements.
 	fn lex_statement(&mut self, statement: &parser::Node, out: &mut Vec<NodeId>) -> Result<NodeId, LexError> {
 		let enclosing = self.hoisted.replace(Vec::new());
 		let lexed = match &statement.node {
-			parser::Nodes::Conditional {
-				condition,
-				statements,
-				else_branch,
-			} => self.lex_conditional_statement(condition, statements, else_branch.as_ref()),
-			parser::Nodes::Match { scrutinee, arms } => self.lex_match_statement(scrutinee, arms),
+			parser::Nodes::When { scrutinee, arms } => self.lex_when_statement(scrutinee, arms),
 			parser::Nodes::Expression(parser::Expressions::Yield { value }) => self.lex_final_statement(value),
 			_ => self.lex(statement),
 		};
@@ -258,53 +256,40 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		Ok(lexed)
 	}
 
-	/// Lexes an `if` statement. Each branch gets its own scope, so declarations in one branch are not visible in the
-	/// other.
-	fn lex_conditional_statement(
-		&mut self,
-		condition: &parser::Node,
-		statements: &[parser::Node],
-		else_branch: Option<&parser::ElseBranch>,
-	) -> Result<NodeId, LexError> {
-		let condition = self.lex(condition)?;
-		let statements = self.lex_block(statements)?;
-		let else_branch = match else_branch {
-			Some(parser::ElseBranch::Block(statements)) => Some(ElseBranch::Block(self.lex_block(statements)?)),
-			// The link's condition runs only when this one fails, so statements it hoists stay inside the `else`.
-			Some(parser::ElseBranch::If(link)) => {
-				let mut block = Vec::with_capacity(1);
-				let link = self.lex_statement(link, &mut block)?;
-				Some(if block.len() == 1 {
-					ElseBranch::If(link)
-				} else {
-					ElseBranch::Block(block)
-				})
+	/// Lexes a `when` statement. Each arm gets its own scope, so declarations in one arm are not visible in the others.
+	///
+	/// A `when` on a `bool` becomes a [`Nodes::Conditional`], so backends write `if`/`else` instead of a `switch` on the
+	/// widened value, and the VM jumps on it directly. An empty `false` arm leaves out the `else`, and a `false` arm that
+	/// holds only another such branch becomes an `else if` link.
+	fn lex_when_statement(&mut self, scrutinee: &parser::Node, arms: &[parser::WhenArm]) -> Result<NodeId, LexError> {
+		let (scrutinee, r#type, domain, arms) = self.lex_when_parts(scrutinee, arms, Self::lex_block)?;
+		let (arms, default) = when::normalize_arms(domain, arms)?;
+		let (if_true, if_false) = match when::bool_branches(domain, arms, default) {
+			Ok(branches) => branches,
+			Err((arms, default)) => {
+				return Ok(self.program.add(Node::when(scrutinee, r#type, when::when_arms(arms), default)));
 			}
-			None => None,
 		};
-
-		Ok(self.program.add(Node::conditional(condition, statements, else_branch)))
+		let else_branch = match if_false.as_slice() {
+			[] => None,
+			[link] if matches!(self.program[*link].node(), Nodes::Conditional { .. }) => Some(ElseBranch::If(*link)),
+			_ => Some(ElseBranch::Block(if_false)),
+		};
+		Ok(self.program.add(Node::conditional(scrutinee, if_true, else_branch)))
 	}
 
-	/// Lexes a `match` statement. Each arm gets its own scope, so declarations in one arm are not visible in the others.
-	fn lex_match_statement(&mut self, scrutinee: &parser::Node, arms: &[parser::MatchArm]) -> Result<NodeId, LexError> {
-		let (scrutinee, r#type, domain, arms) = self.lex_match_parts(scrutinee, arms, Self::lex_block)?;
-		let (arms, default) = matching::normalize_arms(domain, arms)?;
-		Ok(self.program.add(Node::r#match(scrutinee, r#type, arms, default)))
-	}
-
-	/// Lexes a `match`'s scrutinee, then each arm's body with `lex_arm`, and returns them with the scrutinee's type and
+	/// Lexes a `when`'s scrutinee, then each arm's body with `lex_arm`, and returns them with the scrutinee's type and
 	/// value domain. Every arm is lexed, even an unreachable one, so its errors surface as they do in Rust.
 	#[allow(clippy::type_complexity)]
-	fn lex_match_parts<T>(
+	fn lex_when_parts<T>(
 		&mut self,
 		scrutinee: &parser::Node,
-		arms: &[parser::MatchArm],
+		arms: &[parser::WhenArm],
 		mut lex_arm: impl FnMut(&mut Self, &[parser::Node]) -> Result<T, LexError>,
-	) -> Result<(NodeId, NodeId, matching::MatchDomain, Vec<(Vec<Option<i64>>, T)>), LexError> {
+	) -> Result<(NodeId, NodeId, when::WhenDomain, Vec<(Vec<Option<i64>>, T)>), LexError> {
 		let scrutinee = self.lex(scrutinee)?;
 		let r#type = infer_expression_type(self.program, &scrutinee);
-		let domain = matching::MatchDomain::of(self.program, r#type.as_ref())?;
+		let domain = when::WhenDomain::of(self.program, r#type.as_ref())?;
 		let arms = arms
 			.iter()
 			.map(|arm| {
@@ -313,7 +298,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				Ok((values.collect::<Result<_, _>>()?, body))
 			})
 			.collect::<Result<_, LexError>>()?;
-		let r#type = r#type.expect("A match domain always comes from a known type");
+		let r#type = r#type.expect("A `when` domain always comes from a known type");
 		Ok((scrutinee, r#type, domain, arms))
 	}
 
@@ -519,6 +504,11 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				params,
 				types,
 			} => {
+				// `T | ()` returns a `T`. The `| ()` only lets the function bail out, which `bails` records.
+				let (return_type, bails) = match return_type {
+					parser::TypeName::Bailing(value) => (value.as_ref(), true),
+					return_type => (return_type, false),
+				};
 				validate_return_type(name, return_type)?;
 				// A function that implements another module's signature names that module's types.
 				let types = match types {
@@ -533,7 +523,13 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				let t = resolve_type_name(self.program, &types, return_type)?;
 
 				let interned = self.program.intern(name);
-				let this: NodeId = self.program.add(Node::function(interned, Vec::new(), t, Vec::new()));
+				let this: NodeId = self.program.add(Node::new(Nodes::Function {
+					name: interned,
+					params: Vec::new(),
+					return_type: t,
+					statements: Vec::new(),
+					bails,
+				}));
 
 				self.in_scope(&this, |lexer| {
 					for param in params {
@@ -555,8 +551,8 @@ impl<'p, 'b> Lexer<'p, 'b> {
 
 				this
 			}
-			// Statements reach `lex_statement`, so an `if` or `match` here is an operand that yields a value.
-			parser::Nodes::Conditional { .. } | parser::Nodes::Match { .. } => {
+			// Statements reach `lex_statement`, so a `when` here is an operand that yields a value.
+			parser::Nodes::When { .. } => {
 				return self.lex_branch_value(parser_node, None, false);
 			}
 			parser::Nodes::ForLoop {
@@ -709,15 +705,35 @@ impl<'p, 'b> Lexer<'p, 'b> {
 					}
 					parser::Expressions::Continue | parser::Expressions::Break if self.loop_depth == 0 => {
 						return Err(LexError::invalid(
-							"`break` or `continue` outside a loop. The most likely cause is a `break` or `continue` in a function body, branch, or match arm without an enclosing `for` loop.",
+							"`break` or `continue` outside a loop. The most likely cause is a `break` or `continue` in a function body, branch, or `when` arm without an enclosing `for` loop.",
 						));
 					}
 					parser::Expressions::Continue => Node::expression(Expressions::Continue),
 					parser::Expressions::Break => Node::expression(Expressions::Break),
-					parser::Expressions::Discard => Node::expression(Expressions::Discard),
+					parser::Expressions::Bail => {
+						let Some(return_type) = self.enclosing_bailing_return_type() else {
+							return Err(LexError::invalid(
+								"`return ();` in a function that can't bail out. The most likely cause is a return type without `| ()`; write `-> T | ()` to let the function bail out of the fragment.",
+							));
+						};
+						Node::expression(Expressions::Bail { return_type })
+					}
+					parser::Expressions::Propagate { call } => {
+						if self.enclosing_bailing_return_type().is_none() {
+							return Err(LexError::invalid(
+								"`?` in a function that can't bail out. The most likely cause is a caller whose return type lacks `| ()`; write `-> T | ()` so the caller can pass the bail-out on.",
+							));
+						}
+						// The call itself checks that its function bails, and it is the value: the bail-out leaves through
+						// the platform's discard, so `?` adds no node.
+						self.propagating = true;
+						let call = self.lex(call);
+						self.propagating = false;
+						return call;
+					}
 					parser::Expressions::Accessor { left, right } => {
 						// Backends tell indexing from member access by the base's declared type, which a `?:` doesn't
-						// have, so an `if` or `match` base becomes a local.
+						// have, so a `when` base becomes a local.
 						let mut left = match yielding::branch_operand(left) {
 							Some(branch) => self.lex_branch_value(branch, None, true)?,
 							None => self.lex(left)?,
@@ -800,13 +816,18 @@ impl<'p, 'b> Lexer<'p, 'b> {
 							.collect::<Result<Vec<NodeId>, LexError>>()?,
 					}),
 					parser::Expressions::Call { name, parameters } => {
+						// Only this call is under the `?`, not the calls in its arguments.
+						let propagates = std::mem::take(&mut self.propagating);
 						let parameters = self.lex_arguments(name, parameters)?;
 						// `invoke` takes and returns the program's payload type, so it has no registered signature.
 						if matches!(name, parser::TypeName::Named(name) if *name == ray_tracing::INVOKE_INTRINSIC) {
+							validate_propagation(&ray_tracing::INVOKE_INTRINSIC, false, propagates)?;
 							let invoke = self.lex_invoke(parameters)?;
 							return Ok(self.program.add(invoke));
 						}
 						let function = resolve_call_target(self.program, &self.scopes, name, &parameters)?;
+						let bails = matches!(self.program[function].node(), Nodes::Function { bails: true, .. });
+						validate_propagation(name, bails, propagates)?;
 						match self.program[function].node() {
 							Nodes::Function { params, .. } | Nodes::Struct { fields: params, .. } => {
 								if params.len() != parameters.len() {
@@ -928,6 +949,20 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		};
 
 		Ok(node)
+	}
+}
+
+/// Checks that a call to the function `name` is written with `?` exactly when the function can bail out, so a
+/// bail-out is never ignored and `?` never follows a call that can't bail out.
+fn validate_propagation(name: &dyn std::fmt::Display, bails: bool, propagates: bool) -> Result<(), LexError> {
+	match (bails, propagates) {
+		(true, false) => Err(LexError::invalid(format!(
+			"Call to `{name}` ignores its bail-out. The most likely cause is a missing `?` after a call to a function that returns `| ()`; write `{name}(...)?` to pass the bail-out on."
+		))),
+		(false, true) => Err(LexError::invalid(format!(
+			"`?` after a call to `{name}`, which can't bail out. The most likely cause is a `?` left after the function's return type lost its `| ()`; remove the `?`."
+		))),
+		_ => Ok(()),
 	}
 }
 

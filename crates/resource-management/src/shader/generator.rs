@@ -202,7 +202,7 @@ pub(crate) fn ordered_shader_nodes(
 		!node.node().is_leaf()
 			&& !matches!(
 				node.node(),
-				besl::Nodes::Conditional { .. } | besl::Nodes::Match { .. } | besl::Nodes::ForLoop { .. }
+				besl::Nodes::Conditional { .. } | besl::Nodes::When { .. } | besl::Nodes::ForLoop { .. }
 			)
 	});
 	ordered
@@ -301,8 +301,8 @@ pub(crate) fn validate_raster_builtins(program: &besl::Program, stage: &Stages, 
 }
 
 /// Writes the name of the flag that records a loop `break` inside the arms of the flagged match at `depth`.
-fn push_match_break_flag(string: &mut String, depth: usize) {
-	let _ = write!(string, "{RESERVED_IDENTIFIER_PREFIX}match_break_{depth}");
+fn push_when_break_flag(string: &mut String, depth: usize) {
+	let _ = write!(string, "{RESERVED_IDENTIFIER_PREFIX}when_break_{depth}");
 }
 
 /// Reports whether `statement` holds a `break` that leaves a loop around it, outside any nested loop.
@@ -310,7 +310,7 @@ fn breaks_enclosing_loop(program: &besl::Program, statement: &besl::NodeId) -> b
 	match program[statement].node() {
 		besl::Nodes::Expression(besl::Expressions::Break) => true,
 		// A condition or scrutinee can't hold a `break`, so walking every branch child only finds branch statements.
-		branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::Match { .. }) => {
+		branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
 			branch.branch_children().any(|node| breaks_enclosing_loop(program, node))
 		}
 		_ => false,
@@ -668,10 +668,10 @@ pub(crate) trait NodeEmitter<'p> {
 
 	/// Returns the depth of the flagged match whose arm is being emitted, or `None` inside a loop body.
 	///
-	/// A `switch` case can't `break` its enclosing loop, so a `break` in a flagged match arm sets that match's
+	/// A `switch` case can't `break` its enclosing loop, so a `break` in a flagged `when` arm sets that `when`'s
 	/// flag instead. Backends store an `Option<usize>` field, starting at `None`, and return it here.
-	/// [`Self::emit_match_node`] and [`Self::emit_for_loop_node`] update it.
-	fn match_break_depth(&mut self) -> &mut Option<usize>;
+	/// [`Self::emit_when_node`] and [`Self::emit_for_loop_node`] update it.
+	fn when_break_depth(&mut self) -> &mut Option<usize>;
 
 	/// Appends the string representation of a BESL node to the output buffer.
 	///
@@ -724,12 +724,12 @@ pub(crate) trait NodeEmitter<'p> {
 				statements,
 				else_branch,
 			} => self.emit_conditional_node(string, condition, statements, else_branch.as_ref()),
-			besl::Nodes::Match {
+			besl::Nodes::When {
 				scrutinee,
 				r#type,
 				arms,
 				default,
-			} => self.emit_match_node(string, scrutinee, r#type, arms, default),
+			} => self.emit_when_node(string, scrutinee, r#type, arms, default),
 			besl::Nodes::ForLoop {
 				initializer,
 				condition,
@@ -811,9 +811,38 @@ pub(crate) trait NodeEmitter<'p> {
 		ShaderFormatting::new(self.minified()).push_statement_end(string);
 	}
 
+	/// Writes the platform statement that discards the fragment, without its `;`.
 	fn emit_discard(&mut self, string: &mut String) {
 		string.push_str("discard");
 	}
+
+	/// Writes `return ();`, without the final `;`: the platform discard, then the ordinary exit of a function that
+	/// returns `return_type`. The exit is needed because a discard can demote the invocation to a helper lane that keeps
+	/// running instead of ending it. See [`Self::emit_bail_exit`].
+	fn emit_bail(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		self.emit_discard(string);
+		string.push_str("; ");
+		self.emit_bail_exit(string, return_type);
+	}
+
+	/// Writes the `return` that follows the discard of a bail-out: a bare `return` from a `void` function, otherwise
+	/// the return of a zero value of `return_type`, which the caller computes with but whose effects never land.
+	fn emit_bail_exit(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		self.emit_zero_return(string, return_type);
+	}
+
+	/// Writes `return` from a function that returns `return_type`, with a zero value unless it is `void`.
+	fn emit_zero_return(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		string.push_str("return");
+		if self.program().name(*return_type) != Some("void") {
+			string.push(' ');
+			self.emit_zero_value(string, return_type);
+		}
+	}
+
+	/// Writes a zero value of the type `type`, for the return of a helper that bailed out. Every member, component,
+	/// and element is zero.
+	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId);
 
 	fn emit_function_extra_parameters(
 		&mut self,
@@ -1142,7 +1171,7 @@ pub(crate) trait NodeEmitter<'p> {
 			}
 			besl::Expressions::Continue => string.push_str("continue"),
 			besl::Expressions::Break => self.emit_break(string),
-			besl::Expressions::Discard => self.emit_discard(string),
+			besl::Expressions::Bail { return_type } => self.emit_bail(string, return_type),
 			besl::Expressions::Accessor { left, right } => self.emit_accessor_expression(string, left, right),
 		}
 	}
@@ -1195,31 +1224,31 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Emits a BESL `break`, which always leaves the innermost loop. See [`Self::match_break_depth`].
+	/// Emits a BESL `break`, which always leaves the innermost loop. See [`Self::when_break_depth`].
 	fn emit_break(&mut self, string: &mut String) {
-		if let Some(depth) = *self.match_break_depth() {
-			push_match_break_flag(string, depth);
+		if let Some(depth) = *self.when_break_depth() {
+			push_when_break_flag(string, depth);
 			string.push_str("=true");
 			self.emit_statement_end(string);
 		}
 		string.push_str("break");
 	}
 
-	/// Emits a `match` as a `switch` whose cases never fall through.
+	/// Emits a `when` on an integer as a `switch` whose cases never fall through.
 	///
 	/// When an arm holds a `break` for an enclosing loop, the `switch` is wrapped in a block with a flag.
 	/// The arm sets the flag and leaves the `switch`, and the code after it breaks the loop, as Rust does.
-	fn emit_match_node(
+	fn emit_when_node(
 		&mut self,
 		string: &mut String,
 		scrutinee: &besl::NodeId,
 		r#type: &besl::NodeId,
-		arms: &[besl::MatchArm],
+		arms: &[besl::WhenArm],
 		default: &[besl::NodeId],
 	) {
 		let program = self.program();
 		let formatting = ShaderFormatting::new(self.minified());
-		let outer_depth = *self.match_break_depth();
+		let outer_depth = *self.when_break_depth();
 		let cases = arms
 			.iter()
 			.map(|arm| (&arm.values[..], &arm.statements[..]))
@@ -1233,7 +1262,7 @@ pub(crate) trait NodeEmitter<'p> {
 		if let Some(depth) = flag_depth {
 			string.push('{');
 			string.push_str("bool ");
-			push_match_break_flag(string, depth);
+			push_when_break_flag(string, depth);
 			string.push_str("=false");
 			self.emit_statement_end(string);
 		}
@@ -1251,7 +1280,7 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 		formatting.push_block_start(string);
 
-		*self.match_break_depth() = flag_depth.or(outer_depth);
+		*self.when_break_depth() = flag_depth.or(outer_depth);
 		for (values, statements) in cases {
 			for &value in values {
 				push_switch_label(string, value, signed);
@@ -1268,12 +1297,12 @@ pub(crate) trait NodeEmitter<'p> {
 			self.emit_statement_end(string);
 			self.emit_block_end(string);
 		}
-		*self.match_break_depth() = outer_depth;
+		*self.when_break_depth() = outer_depth;
 		string.push('}');
 
 		if let Some(depth) = flag_depth {
 			string.push_str("if(");
-			push_match_break_flag(string, depth);
+			push_when_break_flag(string, depth);
 			formatting.push_block_start(string);
 			// Emitted at the outer depth, so a match nested in another flagged arm forwards the break to its flag.
 			self.emit_break(string);
@@ -1298,10 +1327,10 @@ pub(crate) trait NodeEmitter<'p> {
 		string.push(';');
 		self.emit_node(string, update);
 		formatting.push_block_start(string);
-		// A `break` in the body leaves this loop, even when the loop sits inside a match arm.
-		let outer_depth = self.match_break_depth().take();
+		// A `break` in the body leaves this loop, even when the loop sits inside a `when` arm.
+		let outer_depth = self.when_break_depth().take();
 		self.emit_function_statement_block(string, statements, 1);
-		*self.match_break_depth() = outer_depth;
+		*self.when_break_depth() = outer_depth;
 		self.emit_block_end(string);
 	}
 
@@ -1592,13 +1621,19 @@ pub mod tests {
 			main: fn () -> void {
 				let lane: u32 = thread_idx();
 				set_mesh_output_counts(3, 1);
-				if (lane < 3) {
-					set_mesh_vertex_position(lane, vec4f(f32(lane), 0.0, 0.0, 1.0));
-					out_uv[lane] = vec2f(f32(lane), 1.0);
+				when lane < 3 {
+					true => {
+						set_mesh_vertex_position(lane, vec4f(f32(lane), 0.0, 0.0, 1.0));
+						out_uv[lane] = vec2f(f32(lane), 1.0);
+					}
+					false => {}
 				}
-				if (lane < 1) {
-					set_mesh_triangle(0, vec3u(0, 1, 2));
-					out_primitive_index[0] = lane;
+				when lane < 1 {
+					true => {
+						set_mesh_triangle(0, vec3u(0, 1, 2));
+						out_primitive_index[0] = lane;
+					}
+					false => {}
 				}
 			}
 			"#,

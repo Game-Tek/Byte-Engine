@@ -510,7 +510,9 @@ impl<'p> Generator<'p> {
 			formatting.push_statement_end(string);
 			self.emit_raster_output_locals(string, outputs, 1);
 
+			self.in_fragment_output_body = true;
 			self.emit_statement_block(string, statements, 1);
+			self.in_fragment_output_body = false;
 
 			self.emit_raster_output_assignments(string, outputs, "out", 1);
 			formatting.push_indentation(string, 1);

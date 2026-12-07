@@ -8,12 +8,18 @@ use ::byte_engine::rendering::visibility::layouts::ray_hits::*;
 
 main: fn (input: StageInput, ray_hits: RayHits) -> void {
 	let ray: u32 = input.thread_id.x;
-	if (ray >= ray_hits.ray_hit_sort.rays) {
-		return;
+	when ray >= ray_hits.ray_hit_sort.rays {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let key: u32 = ray_hits.ray_hit_keys[ray];
-	if (key == NO_HIT) {
-		return;
+	when key == NO_HIT {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	ray_hits.ray_sorted_hits[ray_hits.ray_hit_sort.offsets[key >> HIT_RANK_BITS] + (key & HIT_RANK_MASK)] = ray;
 }

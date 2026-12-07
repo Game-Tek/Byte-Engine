@@ -46,14 +46,17 @@ Basis: struct {
 
 normalize_direction: fn (vector: vec3f) -> vec3f {
 	let length_squared: f32 = dot(vector, vector);
-	if (length_squared > 0.0 && !is_nan(length_squared) && !is_infinite(length_squared)) {
-		return vector * inversesqrt(length_squared);
+	when length_squared > 0.0 && !is_nan(length_squared) && !is_infinite(length_squared) {
+		true => {
+			return vector * inversesqrt(length_squared);
+		}
+		false => {}
 	}
 	return vec3f(1.0, 0.0, 0.0);
 }
 
 orthonormal_basis: fn (normal: vec3f) -> Basis {
-	let sign_value: f32 = if (normal.z >= 0.0) { 1.0 } else { -1.0 };
+	let sign_value: f32 = when normal.z >= 0.0 { true => { 1.0 } false => { -1.0 } };
 	let a: f32 = -1.0 / (sign_value + normal.z);
 	let b: f32 = normal.x * normal.y * a;
 	return Basis(
@@ -70,7 +73,7 @@ tangent_to_world: fn (local_direction: vec3f, basis: Basis, normal: vec3f) -> ve
 cubemap_texel_direction: fn (face: u32, x: u32, y: u32, face_size: u32) -> vec3f {
 	let u: f32 = 2.0 * (f32(x) + 0.5) / f32(face_size) - 1.0;
 	let v: f32 = 2.0 * (f32(y) + 0.5) / f32(face_size) - 1.0;
-	let direction: vec3f = match face {
+	let direction: vec3f = when face {
 		0 => vec3f(1.0, -v, -u),
 		1 => vec3f(-1.0, -v, u),
 		2 => vec3f(u, 1.0, v),
@@ -86,7 +89,7 @@ source_level_dimension: fn (base_dimension: u32, level: u32) -> u32 {
 }
 
 source_level_y_offset: fn (level: u32) -> u32 {
-	let offsets: vec4u = match level >> 2 {
+	let offsets: vec4u = when level >> 2 {
 		0 => push_constant.source_level_y_offsets0,
 		1 => push_constant.source_level_y_offsets1,
 		2 => push_constant.source_level_y_offsets2,
@@ -102,8 +105,11 @@ lerp_radiance: fn (a: vec3f, b: vec3f, amount: f32) -> vec3f {
 // Every caller passes a unit direction. Longitude is undefined at an exact pole, so the pole takes the seam's middle.
 project_lat_long: fn (direction: vec3f) -> vec2f {
 	let u: f32 = 0.5;
-	if (direction.x != 0.0 || direction.z != 0.0) {
-		u = atan2(direction.z, direction.x) / TAU + 0.5;
+	when direction.x != 0.0 || direction.z != 0.0 {
+		true => {
+			u = atan2(direction.z, direction.x) / TAU + 0.5;
+		}
+		false => {}
 	}
 	let v: f32 = 0.5 - asin(clamp(direction.y, -1.0, 1.0)) / PI;
 	return vec2f(u, v);
@@ -122,8 +128,8 @@ sample_lat_long_level: fn (level: u32, uv: vec2f) -> vec3f {
 	let source_x: f32 = uv.x * f32(level_width) - 0.5;
 	let x_floor: f32 = floor(source_x);
 	let x_fraction: f32 = source_x - x_floor;
-	let x0: u32 = if (x_floor < 0.0) { level_width - 1 } else { u32(x_floor) };
-	let x1: u32 = if (x0 + 1 == level_width) { 0 } else { x0 + 1 };
+	let x0: u32 = when x_floor < 0.0 { true => { level_width - 1 } false => { u32(x_floor) } };
+	let x1: u32 = when x0 + 1 == level_width { true => { 0 } false => { x0 + 1 } };
 
 	let source_y: f32 = clamp(uv.y * f32(level_height) - 0.5, 0.0, f32(level_height - 1));
 	let y0: u32 = u32(floor(source_y));
@@ -131,15 +137,24 @@ sample_lat_long_level: fn (level: u32, uv: vec2f) -> vec3f {
 	let y_fraction: f32 = source_y - f32(y0);
 
 	let top: vec3f = source_texel(x0, level_y_offset + y0);
-	if (x0 != x1) {
-		top = lerp_radiance(top, source_texel(x1, level_y_offset + y0), x_fraction);
+	when x0 != x1 {
+		true => {
+			top = lerp_radiance(top, source_texel(x1, level_y_offset + y0), x_fraction);
+		}
+		false => {}
 	}
-	if (y0 == y1) {
-		return top;
+	when y0 == y1 {
+		true => {
+			return top;
+		}
+		false => {}
 	}
 	let bottom: vec3f = source_texel(x0, level_y_offset + y1);
-	if (x0 != x1) {
-		bottom = lerp_radiance(bottom, source_texel(x1, level_y_offset + y1), x_fraction);
+	when x0 != x1 {
+		true => {
+			bottom = lerp_radiance(bottom, source_texel(x1, level_y_offset + y1), x_fraction);
+		}
+		false => {}
 	}
 	return lerp_radiance(top, bottom, y_fraction);
 }
@@ -180,8 +195,11 @@ sample_filtered_direction: fn (direction: vec3f, pdf: f32) -> vec3f {
 	let upper_level: u32 = min(lower_level + 1, last_level);
 	let blend: f32 = lod - f32(lower_level);
 	let lower: vec3f = sample_lat_long_level(lower_level, uv);
-	if (blend <= 0.0 || lower_level == upper_level) {
-		return lower;
+	when blend <= 0.0 || lower_level == upper_level {
+		true => {
+			return lower;
+		}
+		false => {}
 	}
 	return lerp_radiance(lower, sample_lat_long_level(upper_level, uv), blend);
 }
@@ -197,8 +215,11 @@ prefilter_specular: fn (normal: vec3f) -> vec3f {
 		let sample_point: vec2f = hammersley(index);
 		let cos_theta_squared: f32 = max((1.0 - sample_point.y) / (1.0 + (alpha_squared - 1.0) * sample_point.y), 0.0);
 		let normal_dot_light: f32 = 2.0 * cos_theta_squared - 1.0;
-		if (normal_dot_light <= 0.0) {
-			continue;
+		when normal_dot_light <= 0.0 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		let cos_theta: f32 = sqrt(cos_theta_squared);
 		let sin_theta: f32 = sqrt(max(1.0 - cos_theta_squared, 0.0));
@@ -209,8 +230,11 @@ prefilter_specular: fn (normal: vec3f) -> vec3f {
 		sum = sum + sample_filtered_direction(light, pdf) * normal_dot_light;
 		total_weight = total_weight + normal_dot_light;
 	}
-	if (total_weight > 0.0) {
-		return sum / total_weight;
+	when total_weight > 0.0 {
+		true => {
+			return sum / total_weight;
+		}
+		false => {}
 	}
 	return sample_lat_long_level(0, project_lat_long(normal));
 }
@@ -231,15 +255,18 @@ convolve_diffuse_irradiance: fn (normal: vec3f) -> vec3f {
 }
 
 finite_or_zero: fn (value: f32) -> f32 {
-	return if (is_nan(value) || is_infinite(value)) { 0.0 } else { value };
+	return when is_nan(value) || is_infinite(value) { true => { 0.0 } false => { value } };
 }
 
 main: fn (input: StageInput) -> void {
 	let output_index: u32 = input.thread_id.x;
 	let face_size: u32 = push_constant.output_face_size;
 	let face_pixel_count: u32 = face_size * face_size;
-	if (output_index >= face_pixel_count * 6) {
-		return;
+	when output_index >= face_pixel_count * 6 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let face: u32 = output_index / face_pixel_count;
 	let face_pixel: u32 = output_index - face * face_pixel_count;
@@ -248,12 +275,21 @@ main: fn (input: StageInput) -> void {
 
 	let normal: vec3f = cubemap_texel_direction(face, x, y, face_size);
 	let radiance: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (push_constant.mode == 0) {
-		radiance = sample_lat_long_level(0, project_lat_long(normal));
-	} else if (push_constant.mode == 1) {
-		radiance = prefilter_specular(normal);
-	} else if (push_constant.mode == 2) {
-		radiance = convolve_diffuse_irradiance(normal);
+	when push_constant.mode == 0 {
+		true => {
+			radiance = sample_lat_long_level(0, project_lat_long(normal));
+		}
+		false => when push_constant.mode == 1 {
+			true => {
+				radiance = prefilter_specular(normal);
+			}
+			false => when push_constant.mode == 2 {
+				true => {
+					radiance = convolve_diffuse_irradiance(normal);
+				}
+				false => {}
+			}
+		}
 	}
 	let sanitized: vec4f = vec4f(finite_or_zero(radiance.x), finite_or_zero(radiance.y), finite_or_zero(radiance.z), 1.0);
 	write(output_atlas, vec2u(x, push_constant.output_y_offset + face * face_size + y), sanitized);

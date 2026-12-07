@@ -8,11 +8,17 @@ use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 	let request: u32 = threadgroup_position();
 	let entry: u32 = atomic_load(pages.page_table.entries[pages.requests.slots[request]]);
-	if ((entry & PAGE_ALLOCATED) == 0) {
-		return;
+	when (entry & PAGE_ALLOCATED) == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
-	if (input.thread_idx == 0) {
-		atomic_and(pages.page_table.entries[pages.requests.slots[request]], 4294967295 - PAGE_DIRTY);
+	when input.thread_idx == 0 {
+		true => {
+			atomic_and(pages.page_table.entries[pages.requests.slots[request]], 4294967295 - PAGE_DIRTY);
+		}
+		false => {}
 	}
 	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
 	let cell: vec2u = vec2u(input.thread_idx % VIRTUAL_SHADOW_PAGE_CELLS, input.thread_idx / VIRTUAL_SHADOW_PAGE_CELLS);

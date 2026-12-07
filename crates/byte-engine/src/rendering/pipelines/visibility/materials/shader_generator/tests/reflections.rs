@@ -446,10 +446,13 @@ pub(super) fn tile_indirect_diffuse_reads_what_the_images_hold() {
 					main: fn (input: StageInput, material_evaluation: MaterialEvaluation) -> void {{
 						let pixel: vec2u = input.thread_id;
 						let extent: vec2u = image_size(material_evaluation.lit_map);
-						if (pixel.x < extent.x && pixel.y < extent.y) {{
-							let position: vec3f = vec3f(f32(pixel.x) * 0.05 - 0.5, 0.25 - f32(pixel.y) * 0.05, 2.0 + f32(pixel.x % 3));
-							let normal: vec3f = normalize(vec3f(0.1, 0.2, -1.0));
-							results.indirect[pixel.y * {full} + pixel.x] = sample_screen_space_indirect_diffuse(material_evaluation, pixel, extent, position, normal, false);
+						when pixel.x < extent.x && pixel.y < extent.y {{
+							true => {{
+								let position: vec3f = vec3f(f32(pixel.x) * 0.05 - 0.5, 0.25 - f32(pixel.y) * 0.05, 2.0 + f32(pixel.x % 3));
+								let normal: vec3f = normalize(vec3f(0.1, 0.2, -1.0));
+								results.indirect[pixel.y * {full} + pixel.x] = sample_screen_space_indirect_diffuse(material_evaluation, pixel, extent, position, normal, false);
+							}}
+							false => {{}}
 						}}
 					}}
 					"#

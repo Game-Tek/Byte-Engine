@@ -18,20 +18,29 @@ use ::byte_engine::rendering::visibility::layouts::surfel_gi::*;
 main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let slot: u32 = input.thread_id.x / SURFEL_GRID_LANES;
 	let lane: u32 = input.thread_id.x % SURFEL_GRID_LANES;
-	if (slot >= surfel_gi_set.surfel_parameters.surfel_capacity || surfel_gi_set.surfel_states[slot].life == 0) {
-		return;
+	when slot >= surfel_gi_set.surfel_parameters.surfel_capacity || surfel_gi_set.surfel_states[slot].life == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let record: SurfelRecord = surfel_gi_set.surfel_records[slot];
 	let own_cell: u32 = surfel_cell_of(surfel_gi_set, record.position);
-	if (lane == 0) {
-		surfel_gi_set.surfel_states[slot].cell = own_cell;
+	when lane == 0 {
+		true => {
+			surfel_gi_set.surfel_states[slot].cell = own_cell;
+		}
+		false => {}
 	}
 
 	let wanted: u32 = surfel_wanted_rays(surfel_gi_set, slot);
 	for (let sample: u32 = lane; sample < wanted; sample = sample + SURFEL_GRID_LANES) {
 		let ray: u32 = surfel_granted_ray(surfel_gi_set, slot, sample);
-		if (ray != NO_SURFEL) {
-			surfel_gi_set.surfel_rays[ray] = slot | (sample << SURFEL_SLOT_BITS);
+		when ray != NO_SURFEL {
+			true => {
+				surfel_gi_set.surfel_rays[ray] = slot | (sample << SURFEL_SLOT_BITS);
+			}
+			false => {}
 		}
 	}
 
@@ -40,9 +49,9 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	let lookup_radius: f32 = record.radius * SURFEL_LOOKUP_SCALE;
 	let listing: u32 = surfel_gi_set.surfel_states[slot].listing;
 	let cascades: vec2u = surfel_cascades(surfel_gi_set, record.position);
-	let cascade_count: u32 = if (cascades.x == cascades.y) { 1 } else { 2 };
+	let cascade_count: u32 = when cascades.x == cascades.y { true => { 1 } false => { 2 } };
 	for (let pass: u32 = 0; pass < cascade_count; pass = pass + 1) {
-		let cascade: u32 = if (pass == 0) { cascades.x } else { cascades.y };
+		let cascade: u32 = when pass == 0 { true => { cascades.x } false => { cascades.y } };
 		let range: SurfelCellRange = surfel_cell_range(surfel_gi_set, record.position, lookup_radius, cascade);
 		let height: u32 = u32(range.last.y) - u32(range.first.y) + 1;
 		let rows: u32 = height * (u32(range.last.z) - u32(range.first.z) + 1);
@@ -52,23 +61,35 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 			for (let x: u32 = u32(range.first.x); x <= u32(range.last.x); x = x + 1) {
 				let cell_coordinates: vec3f = vec3f(f32(x), f32(y), f32(z));
 				let reach: f32 = surfel_cell_reach(surfel_gi_set, record.position, normal, cell_coordinates, cascade);
-				if (surfel_listing_bucket(reach, lookup_radius) < listing) {
-					let cell: u32 = surfel_cell_index(cell_coordinates, cascade);
-					let entry: u32 = if (cell == own_cell) { slot | SURFEL_ENTRY_OWN_CELL } else { slot };
-					let start: u32 = surfel_gi_set.surfel_scan[cell];
-					let count: u32 = surfel_gi_set.surfel_scan[cell + 1] - start;
-					if (surfel_cell_is_near(surfel_gi_set, record.position, normal, lookup_radius, cell_coordinates, cascade)) {
-						let index: u32 = atomic_add(surfel_gi_set.surfel_cells.front[cell], 1);
-						if (index < count) {
-							surfel_gi_set.surfel_cell_entries[start + index] = entry;
-						}
-					} else {
-						// The fill before this surfel took its slot: one past the slot, from the end of the list.
-						let remaining: u32 = atomic_sub(surfel_gi_set.surfel_cells.fill[cell], 1);
-						if (remaining != 0 && remaining <= count) {
-							surfel_gi_set.surfel_cell_entries[start + remaining - 1] = entry;
+				when surfel_listing_bucket(reach, lookup_radius) < listing {
+					true => {
+						let cell: u32 = surfel_cell_index(cell_coordinates, cascade);
+						let entry: u32 = when cell == own_cell { true => { slot | SURFEL_ENTRY_OWN_CELL } false => { slot } };
+						let start: u32 = surfel_gi_set.surfel_scan[cell];
+						let count: u32 = surfel_gi_set.surfel_scan[cell + 1] - start;
+						when surfel_cell_is_near(surfel_gi_set, record.position, normal, lookup_radius, cell_coordinates, cascade) {
+							true => {
+								let index: u32 = atomic_add(surfel_gi_set.surfel_cells.front[cell], 1);
+								when index < count {
+									true => {
+										surfel_gi_set.surfel_cell_entries[start + index] = entry;
+									}
+									false => {}
+								}
+							}
+							false => {
+								// The fill before this surfel took its slot: one past the slot, from the end of the list.
+								let remaining: u32 = atomic_sub(surfel_gi_set.surfel_cells.fill[cell], 1);
+								when remaining != 0 && remaining <= count {
+									true => {
+										surfel_gi_set.surfel_cell_entries[start + remaining - 1] = entry;
+									}
+									false => {}
+								}
+							}
 						}
 					}
+					false => {}
 				}
 			}
 		}

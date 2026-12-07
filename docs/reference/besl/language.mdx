@@ -407,7 +407,7 @@ let color: vec4f = vec4f(1.0, 0.0, 1.0, 1.0);
 
 BESL expressions include literals, grouped expressions, function and intrinsic
 calls, constructors, assignments, member access, contextual record values, and
-[`if` and `match` values](#use-if-and-match-as-values):
+[`when` values](#use-when-as-a-value):
 
 ```rust
 let scaled: f32 = (value + bias) * factor;
@@ -451,12 +451,12 @@ Put a prefix operator before a value to negate it or flip it:
 | `!value` | A `bool` | The opposite `bool`. |
 | `~value` | An integer scalar or vector | The value with every bit flipped. |
 
-To pick one of two values with a `bool`, use an
-[`if` value](#use-if-and-match-as-values). BESL evaluates only the value it
+To pick one of two values with a `bool`, use a
+[`when` value](#use-when-as-a-value). BESL evaluates only the value it
 picks, so that value can read what the condition guards:
 
 ```rust
-let depth: f32 = if (index < count) { depths[index] } else { 0.0 };
+let depth: f32 = when index < count { true => depths[index], false => 0.0 };
 ```
 
 Operators bind in this order, tightest first:
@@ -483,9 +483,9 @@ deeper than what contains it. A chain of binary operators nests one level per
 operator, so `a + b + c` is two levels deep. A program that nests deeper fails
 to compile with a nesting error.
 
-Parentheses, `if` and `match` values, match arms, and modules nest too. Every
+Parentheses, `when` values, `when` arms, and modules nest too. Every
 program within the 64-level limit parses. Beyond it, a program can nest at
-least 80 match arms and at least 120 levels of each other construct. A program
+least 80 `when` arms and at least 120 levels of each other construct. A program
 that nests deeper fails to compile with a syntax error that says the syntax is
 nested too deeply.
 
@@ -514,15 +514,18 @@ instead of widening to `f32`.
 
 ## Control flow
 
-Use `if`/`else`, `match`, C-style `for`, `return`, `continue`, and `break` to control program
-flow. Use `discard` to stop a fragment invocation without producing its normal
-outputs.
+Use `when`, C-style `for`, `return`, `continue`, and `break` to control program
+flow. A fragment shader that produces no outputs for a pixel bails out with
+`return ();`; see [Bail out of a fragment](#bail-out-of-a-fragment).
 
 ```rust
 main: fn () -> void {
 	for (let i: u32 = 0; i < 4; i = i + 1) {
-		if (i >= 2) {
-			continue;
+		when i >= 2 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 	}
 	return;
@@ -535,41 +538,121 @@ element that can no longer matter:
 
 ```rust
 for (let i: u32 = 0; i < count; i = i + 1) {
-	if (values[i].key < threshold) {
-		break;
+	when values[i].key < threshold {
+		true => {
+			break;
+		}
+		false => {}
 	}
 	total = total + values[i].weight;
 }
 ```
 
-Add an `else` branch to run code when the condition is false. Chain more
-conditions with `else if`:
+BESL doesn't have `while`.
+
+`when` and `for` are keywords, so they can't name a declaration, a parameter, or
+a variable.
+
+### Bail out of a fragment
+
+A fragment shader can end without producing its outputs, so the pixel keeps
+what its attachments held. Write `| ()` after `main`'s return type and bail out
+with `return ();`:
 
 ```rust
-if (roughness < 0.25) {
-	lobe = 0;
-} else if (roughness < 0.75) {
-	lobe = 1;
-} else {
-	lobe = 2;
+main: fn (input: StageInput, subsurface: Subsurface) -> output { lit_output: vec4f } | () {
+	let depth: f32 = fetch(subsurface.depth, input.pixel).x;
+	when depth == 0.0 {
+		true => {
+			return ();
+		}
+		false => {}
+	}
+	return { lit_output: shade(subsurface, input.pixel) };
 }
 ```
 
-Variables you declare inside a branch are only visible in that branch.
-
-BESL doesn't have `while`.
-
-`if`, `else`, `match`, and `for` are keywords, so they can't name a declaration,
-a parameter, or a variable.
-
-### Match
-
-Use `match` to pick a branch by the value of a `bool`, `u8`, `u16`, `u32`, or
-`i32`. It works like Rust's `match`: BESL runs the first arm whose pattern
-matches, so later arms never see a value an earlier arm took.
+A helper that decides to bail out says so in its return type too, and the
+function that calls it passes the bail-out on with `?` after the call:
 
 ```rust
-match material_kind {
+opacity_or_bail: fn (opacity: f32, cutoff: f32) -> f32 | () {
+	when opacity < cutoff {
+		true => {
+			return ();
+		}
+		false => {}
+	}
+	return opacity;
+}
+
+cutoff_test: fn (opacity: f32, cutoff: f32) -> void | () {
+	when opacity < cutoff {
+		true => {
+			return ();
+		}
+		false => {}
+	}
+}
+
+main: fn (input: StageInput, material: Material) -> output { color: vec4f } | () {
+	cutoff_test(material.opacity, material.cutoff)?;
+	let opacity: f32 = opacity_or_bail(material.opacity, material.cutoff)?;
+	return { color: vec4f(material.color, opacity) };
+}
+```
+
+These rules apply:
+
+- `| ()` follows a function's return type and nothing else. Any return type
+  can take it, including `void` and an `output` record. `()` is the only type
+  that can follow `|`.
+- `return ();` is valid at any depth of a function whose return type ends in
+  `| ()`, and nowhere else. In a `void | ()` function, `return;` returns
+  normally.
+- `call()?` is valid only inside a function whose return type ends in `| ()`,
+  and only on a call to such a function. Its value has the callee's return
+  type without `| ()`, so `opacity_or_bail(...)?` is an `f32`. A call to a
+  function that can bail out needs `?`, so a bail-out is never ignored.
+- Only a fragment shader's `main` returns `| ()`. Any other stage's `main`
+  that does is an error, so no other stage can reach a bail-out.
+- Writes a fragment made to buffers or images before it bailed out are kept.
+
+### When
+
+`when` is BESL's only branch. It picks an arm by the value of a `bool`, `u8`,
+`u16`, `u32`, or `i32`, and works like Rust's `match`: BESL runs the first arm
+whose pattern matches, so later arms never see a value an earlier arm took.
+
+Branch on a condition by matching a `bool`:
+
+```rust
+when roughness < 0.5 {
+	true => {
+		lobe = 0;
+	}
+	false => {
+		lobe = 1;
+	}
+}
+```
+
+Pick among several conditions by nesting a `when` in the `false` arm:
+
+```rust
+when roughness < 0.25 {
+	true => lobe = 0,
+	false => when roughness < 0.75 {
+		true => lobe = 1,
+		false => lobe = 2,
+	}
+}
+```
+
+Pick among integer values with literal patterns:
+
+```rust
+when material_kind {
 	0 => lobe = 0,
 	1 | 2 => {
 		lobe = 1;
@@ -578,30 +661,40 @@ match material_kind {
 }
 ```
 
+Write the value to branch on without parentheses. It can be any expression of
+one of those types, including comparisons joined with `&&` and `||`.
+
 Write each pattern as a literal such as `3`, `-1`, or `true`, join patterns with
 `|` to share an arm, or use `_` to match every other value. Put a comma after an
-arm unless its body is a block, an `if`, or a `match`. A `match` can also produce
-a value. See [Use `if` and `match` as values](#use-if-and-match-as-values).
+arm unless its body is a block or a `when`. A `when` can also produce a value.
+See [Use `when` as a value](#use-when-as-a-value).
 
-A match must cover every value. Add a `_` arm, or for a `bool`, list both
-`true` and `false`. If an arm can't run because earlier arms cover its values,
-BESL ignores it.
+A `when` must cover every value. Add a `_` arm, or for a `bool`, list both
+`true` and `false`. Write `false => {}` when nothing should happen in that case.
+If an arm can't run because earlier arms cover its values, BESL ignores it.
 
 Inside a loop, `break` and `continue` in an arm act on the loop, as in Rust.
 Variables you declare inside an arm are only visible in that arm.
 
-BESL doesn't support match guards (`if` after a pattern), ranges, bindings, or
-matching on floating-point, vector, or struct values yet.
+A `when` on a `bool` compiles to the target language's `if`/`else`, and a
+`false` arm that holds only another `bool` `when` compiles to `else if`. A
+`when` on an integer compiles to a `switch`.
 
-### Use `if` and `match` as values
+BESL doesn't support guards, ranges, bindings, or matching on floating-point,
+vector, or struct values yet.
 
-An `if` or a `match` can produce a value, as in Rust. End each branch with its
-value, written without a `;`:
+### Use `when` as a value
+
+A `when` can produce a value, as in Rust. End each arm with its value, either
+directly after `=>` or as the last expression of a block, written without a `;`:
 
 ```rust
-let shade: f32 = if (lit) { 1.0 } else if (rim) { 0.5 } else { 0.25 };
+let shade: f32 = when lit {
+	true => 1.0,
+	false => when rim { true => 0.5, false => 0.25 },
+};
 
-let weight: f32 = match lobe {
+let weight: f32 = when lobe {
 	0 => 0.1,
 	1 | 2 => {
 		let squared: f32 = roughness * roughness;
@@ -612,24 +705,28 @@ let weight: f32 = match lobe {
 ```
 
 Use a value anywhere an expression can go, such as an operand, an argument, or a
-`return`, for example `albedo * if (lit) { 1.0 } else { 0.25 }`. As the value of
-a typed `let`, an assignment, an argument, or a `return`, it takes that type, so
-literal branches such as `1` also work for a `u8`. These rules apply:
+`return`, for example `albedo * when lit { true => 1.0, false => 0.25 }`. As the
+value of a typed `let`, an assignment, an argument, or a `return`, it takes that
+type, so literal arms such as `1` also work for a `u8`. These rules apply:
 
-- An `if` value needs an `else` branch.
-- Every branch ends in a value of the same type, or leaves with `return`,
-  `break`, `continue`, or `discard`, directly or through an `if` or `match`
-  whose branches all leave:
+- Every arm ends in a value of the same type, or leaves with `return`,
+  `return ();`, `break`, or `continue`, directly or through a `when` whose arms
+  all leave:
 
   ```rust
-  let depth: f32 = if (index < count) { depths[index] } else { return; };
+  let depth: f32 = when index < count {
+  	true => depths[index],
+  	false => {
+  		return;
+  	}
+  };
   ```
 
-- A branch can run statements before its value. Variables you declare inside a
-  branch are only visible in that branch.
-- Only the branch that's taken runs, so a branch can read what its condition
+- An arm can run statements before its value. Variables you declare inside an
+  arm are only visible in that arm.
+- Only the arm that's taken runs, so an arm can read what its condition
   guards. Evaluation stays left to right: the parts of a statement before the
-  value run first, even when the value's branches run statements.
+  value run first, even when the value's arms run statements.
 
 At the end of a block that isn't a value, a final expression without `;` must be
 an assignment or a call that returns nothing. BESL functions return with
@@ -637,18 +734,19 @@ an assignment or a call that returns nothing. BESL functions return with
 
 How a value compiles affects performance:
 
-- An `if` whose branches are only values compiles to the target language's
-  conditional operator, `?:`.
-- An `if` whose branches run statements, and every `match`, compile to a
-  temporary that an `if` or `switch` statement sets just before the statement
-  that uses it. The GPU compiler keeps the temporary in a register, so this costs
-  the same as writing the branches yourself. To keep left-to-right order, BESL
-  also copies operands that run before such a value into temporaries.
+- A `when` on a `bool` whose arms are only values compiles to the target
+  language's conditional operator, `?:`.
+- Any other `when` value compiles to a temporary that an `if` or `switch`
+  statement sets just before the statement that uses it. The GPU compiler keeps
+  the temporary in a register, so this costs the same as writing the arms
+  yourself. To keep left-to-right order, BESL also copies operands that run
+  before such a value into temporaries.
 
 A `for` loop's condition and update run on every iteration, and a constant runs
-before any statement, so they can only use an `if` whose branches are only
-values. Compute other values with a `let` first. On HLSL, an atomic that returns
-a value can't be in a branch of such an `if`; assign its result to a `let` first.
+before any statement, so they can only use a `when` on a `bool` whose arms are
+only values. Compute other values with a `let` first. On HLSL, an atomic that
+returns a value can't be in an arm of such a `when`; assign its result to a
+`let` first.
 
 Next, [declare the shader interface](/docs/reference/besl/interface) that connects
 the program to its stage and resources.

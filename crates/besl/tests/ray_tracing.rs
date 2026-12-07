@@ -214,17 +214,29 @@ fn trace_occlusion_reports_hits_within_the_interval() {
 		main: fn () -> void {
 			let origin: vec3f = vec3f(0.0, 0.0, 0.0);
 			let direction: vec3f = vec3f(0.0, 0.0, 1.0);
-			if (trace_occlusion(scene, 255, origin, direction, 0.0, 4.5)) {
-				occluded[0] = 1;
+			when trace_occlusion(scene, 255, origin, direction, 0.0, 4.5) {
+				true => {
+					occluded[0] = 1;
+				}
+				false => {}
 			}
-			if (trace_occlusion(scene, 255, origin, direction, 0.0, 5.0)) {
-				occluded[1] = 1;
+			when trace_occlusion(scene, 255, origin, direction, 0.0, 5.0) {
+				true => {
+					occluded[1] = 1;
+				}
+				false => {}
 			}
-			if (trace_occlusion(scene, 255, origin, direction, 5.0, 100.0)) {
-				occluded[2] = 1;
+			when trace_occlusion(scene, 255, origin, direction, 5.0, 100.0) {
+				true => {
+					occluded[2] = 1;
+				}
+				false => {}
 			}
-			if (trace_occlusion(scene, 255, origin, direction, 5.5, 100.0)) {
-				occluded[3] = 1;
+			when trace_occlusion(scene, 255, origin, direction, 5.5, 100.0) {
+				true => {
+					occluded[3] = 1;
+				}
+				false => {}
 			}
 		}
 		"#,
@@ -249,8 +261,11 @@ fn ray_queries_reject_an_interval_the_gpu_leaves_undefined() {
 		occluded: descriptor<{ type: u32[], binding: 1, access: write }>;
 
 		main: fn () -> void {
-			if (trace_occlusion(scene, 255, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), 2.0, 1.0)) {
-				occluded[0] = 1;
+			when trace_occlusion(scene, 255, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), 2.0, 1.0) {
+				true => {
+					occluded[0] = 1;
+				}
+				false => {}
 			}
 		}
 		"#,
@@ -372,8 +387,11 @@ fn closest_hits_that_trace_rays_are_rejected() {
 
 		main: fn (input: StageInput, payload: SurfaceHit) -> SurfaceHit {
 			let surface: SurfaceHit = payload;
-			if (trace_occlusion(scene, 255, input.ray_origin, input.ray_direction, 0.0, 1.0)) {
-				surface.distance = 0.0;
+			when trace_occlusion(scene, 255, input.ray_origin, input.ray_direction, 0.0, 1.0) {
+				true => {
+					surface.distance = 0.0;
+				}
+				false => {}
 			}
 			return surface;
 		}
@@ -391,29 +409,24 @@ fn closest_hits_that_trace_rays_are_rejected() {
 }
 
 #[test]
-fn discard_is_an_error_in_ray_tracing_shaders() {
-	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = ray_generation.array_buffer(RESULTS, 1);
-	let discarding = compile(
+fn a_bailing_main_is_an_error_in_ray_tracing_pipelines() {
+	let bailing = compile(
 		r#"
 		SurfaceHit: struct {
 			albedo: vec3f,
 			distance: f32,
 		}
 
-		main: fn (payload: SurfaceHit) -> SurfaceHit {
-			discard;
-			return payload;
+		main: fn (payload: SurfaceHit) -> SurfaceHit | () {
+			return ();
 		}
 		"#,
 	);
-	let pipeline = RayTracingPipeline::new(ray_generation, vec![discarding]).expect("Expected a valid pipeline");
-	let scene = single(vec![vec![triangle_ahead_of(0.0, 5.0)]]);
 
-	assert_eq!(
-		trace(&pipeline, &scene, &[0], 1, &mut surfaces),
-		Err(VmError::DiscardInRayTracing)
-	);
+	assert!(matches!(
+		RayTracingPipeline::new(compile(RAY_GENERATION), vec![bailing]),
+		Err(VmError::BailingRayTracingMain { hit_group: Some(0) })
+	));
 }
 
 #[test]

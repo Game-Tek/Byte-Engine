@@ -86,16 +86,22 @@ put: fn (bits: Bits, value: u32, count: u32) -> Bits {
 	let shift: u32 = bits.position & 31;
 	result.words[word] = result.words[word] | (value << shift);
 	// A field that crosses a word boundary continues in the next word.
-	if (shift + count > 32) {
-		result.words[word + 1] = result.words[word + 1] | (value >> (32 - shift));
+	when shift + count > 32 {
+		true => {
+			result.words[word + 1] = result.words[word + 1] | (value >> (32 - shift));
+		}
+		false => {}
 	}
 	result.position = bits.position + count;
 	return result;
 }
 
 index_at: fn (indices: vec2u, texel: u32) -> u32 {
-	if (texel < 8) {
-		return (indices.x >> (texel * 4)) & 15;
+	when texel < 8 {
+		true => {
+			return (indices.x >> (texel * 4)) & 15;
+		}
+		false => {}
 	}
 	return (indices.y >> ((texel - 8) * 4)) & 15;
 }
@@ -103,10 +109,13 @@ index_at: fn (indices: vec2u, texel: u32) -> u32 {
 // Sets the index of `texel`, which must still be 0.
 with_index: fn (indices: vec2u, texel: u32, index: u32) -> vec2u {
 	let result: vec2u = indices;
-	if (texel < 8) {
-		result.x = result.x | (index << (texel * 4));
-	} else {
-		result.y = result.y | (index << ((texel - 8) * 4));
+	when texel < 8 {
+		true => {
+			result.x = result.x | (index << (texel * 4));
+		}
+		false => {
+			result.y = result.y | (index << ((texel - 8) * 4));
+		}
 	}
 	return result;
 }
@@ -131,9 +140,12 @@ quantize_channel: fn (value: f32, format: Format, pbit: u32) -> u32 {
 	let scaled: f32 = value * f32((1 << bits) - 1) / 255.0;
 	let step: u32 = 1;
 	let first: u32 = 0;
-	if (format.pbits != 0) {
-		step = 2;
-		first = pbit;
+	when format.pbits != 0 {
+		true => {
+			step = 2;
+			first = pbit;
+		}
+		false => {}
 	}
 	let steps: u32 = ((1 << bits) - 1 - first) / step;
 	let guess: u32 = u32(clamp(floor((scaled - f32(first)) / f32(step) + 0.5), 0.0, f32(steps)));
@@ -142,18 +154,30 @@ quantize_channel: fn (value: f32, format: Format, pbit: u32) -> u32 {
 	let rounded: u32 = first + guess * step;
 	let best: u32 = rounded;
 	let best_error: f32 = abs(f32(expand(rounded, bits)) - value);
-	if (guess > 0) {
-		let lower_error: f32 = abs(f32(expand(rounded - step, bits)) - value);
-		if (lower_error < best_error) {
-			best = rounded - step;
-			best_error = lower_error;
+	when guess > 0 {
+		true => {
+			let lower_error: f32 = abs(f32(expand(rounded - step, bits)) - value);
+			when lower_error < best_error {
+				true => {
+					best = rounded - step;
+					best_error = lower_error;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
-	if (guess < steps) {
-		let upper_error: f32 = abs(f32(expand(rounded + step, bits)) - value);
-		if (upper_error < best_error) {
-			best = rounded + step;
+	when guess < steps {
+		true => {
+			let upper_error: f32 = abs(f32(expand(rounded + step, bits)) - value);
+			when upper_error < best_error {
+				true => {
+					best = rounded + step;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 	return best;
 }
@@ -165,16 +189,28 @@ quantize_toward: fn (value: f32, format: Format, pbit: u32, upward: bool) -> u32
 	let expanded: f32 = f32(expand(nearest, format.endpoint_bits));
 	// Stepping by 2 keeps the p-bit, which is the stored value's lowest bit.
 	let step: u32 = 1;
-	if (format.pbits != 0) {
-		step = 2;
-	}
-	if (upward) {
-		if (expanded < value && nearest + step < (1 << format.endpoint_bits)) {
-			return nearest + step;
+	when format.pbits != 0 {
+		true => {
+			step = 2;
 		}
-	} else {
-		if (expanded > value && nearest >= step) {
-			return nearest - step;
+		false => {}
+	}
+	when upward {
+		true => {
+			when expanded < value && nearest + step < (1 << format.endpoint_bits) {
+				true => {
+					return nearest + step;
+				}
+				false => {}
+			}
+		}
+		false => {
+			when expanded > value && nearest >= step {
+				true => {
+					return nearest - step;
+				}
+				false => {}
+			}
 		}
 	}
 	return nearest;
@@ -193,12 +229,18 @@ endpoint_error: fn (value: vec4f, codes: vec4u, format: Format) -> f32 {
 // argument.
 quantize_single: fn (value: vec4f, format: Format) -> vec4u {
 	let odd: vec4u = quantize_endpoint(value, format, 1);
-	if (format.pbits == 0 || format.opaque != 0) {
-		return odd;
+	when format.pbits == 0 || format.opaque != 0 {
+		true => {
+			return odd;
+		}
+		false => {}
 	}
 	let even: vec4u = quantize_endpoint(value, format, 0);
-	if (endpoint_error(value, even, format) < endpoint_error(value, odd, format)) {
-		return even;
+	when endpoint_error(value, even, format) < endpoint_error(value, odd, format) {
+		true => {
+			return even;
+		}
+		false => {}
 	}
 	return odd;
 }
@@ -224,8 +266,11 @@ fit_indices: fn (pixels: vec4f[16], low: vec4f, high: vec4f, format: Format) -> 
 	let direction: vec4f = (high - low) * format.channels;
 	let length: f32 = dot(direction, direction);
 	let scale: f32 = 0.0;
-	if (length > 0.0) {
-		scale = f32(entries - 1) / length;
+	when length > 0.0 {
+		true => {
+			scale = f32(entries - 1) / length;
+		}
+		false => {}
 	}
 
 	let result: Fit = Fit(vec2u(0, 0), 0.0);
@@ -245,29 +290,44 @@ fit_indices: fn (pixels: vec4f[16], low: vec4f, high: vec4f, format: Format) -> 
 principal_axis: fn (row0: vec4f, row1: vec4f, row2: vec4f, row3: vec4f) -> vec4f {
 	let axis: vec4f = row0;
 	let largest: f32 = row0.x;
-	if (row1.y > largest) {
-		axis = row1;
-		largest = row1.y;
+	when row1.y > largest {
+		true => {
+			axis = row1;
+			largest = row1.y;
+		}
+		false => {}
 	}
-	if (row2.z > largest) {
-		axis = row2;
-		largest = row2.z;
+	when row2.z > largest {
+		true => {
+			axis = row2;
+			largest = row2.z;
+		}
+		false => {}
 	}
-	if (row3.w > largest) {
-		axis = row3;
+	when row3.w > largest {
+		true => {
+			axis = row3;
+		}
+		false => {}
 	}
 	for (let iteration: u32 = 0; iteration < 4; iteration = iteration + 1) {
 		axis = vec4f(dot(row0, axis), dot(row1, axis), dot(row2, axis), dot(row3, axis));
 		// Rescaling keeps the iteration away from overflow; only the direction matters.
 		let magnitude: vec4f = abs(axis);
 		let size: f32 = max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w));
-		if (size > 0.0) {
-			axis = axis / size;
+		when size > 0.0 {
+			true => {
+				axis = axis / size;
+			}
+			false => {}
 		}
 	}
 	let length: f32 = dot(axis, axis);
-	if (length > 0.0) {
-		return axis * inversesqrt(length);
+	when length > 0.0 {
+		true => {
+			return axis * inversesqrt(length);
+		}
+		false => {}
 	}
 	return vec4f(0.0, 0.0, 0.0, 0.0);
 }
@@ -322,8 +382,11 @@ refine_endpoints: fn (pixels: vec4f[16], indices: vec2u, previous: Endpoints, fo
 		toward_high = toward_high + pixels[texel] * weight;
 	}
 	let determinant: f32 = low_low * high_high - low_high * low_high;
-	if (determinant < 0.0001) {
-		return previous;
+	when determinant < 0.0001 {
+		true => {
+			return previous;
+		}
+		false => {}
 	}
 	let low: vec4f = (toward_low * high_high - toward_high * low_high) / determinant;
 	let high: vec4f = (toward_high * low_low - toward_low * low_high) / determinant;
@@ -345,34 +408,49 @@ encode_uniform_subset: fn (color: vec4f, format: Format) -> Subset {
 		let high_pbit: u32 = pbits >> 1;
 		// Formats without p-bits, or opaque mode 6, allow only some pairs.
 		let allowed: bool = true;
-		if (format.pbits == 0 && pbits != 0) {
-			allowed = false;
+		when format.pbits == 0 && pbits != 0 {
+			true => {
+				allowed = false;
+			}
+			false => {}
 		}
-		if (format.opaque != 0 && pbits != 3) {
-			allowed = false;
+		when format.opaque != 0 && pbits != 3 {
+			true => {
+				allowed = false;
+			}
+			false => {}
 		}
-		if (allowed) {
-			let low: vec4u = vec4u(quantize_toward(color.x, format, low_pbit, false), quantize_toward(color.y, format, low_pbit, false), quantize_toward(color.z, format, low_pbit, false), quantize_toward(color.w, format, low_pbit, false));
-			let high: vec4u = vec4u(quantize_toward(color.x, format, high_pbit, true), quantize_toward(color.y, format, high_pbit, true), quantize_toward(color.z, format, high_pbit, true), quantize_toward(color.w, format, high_pbit, true));
-			let low_expanded: vec4f = expand_codes(low, format.endpoint_bits);
-			let high_expanded: vec4f = expand_codes(high, format.endpoint_bits);
-			for (let entry: u32 = 0; entry < entries; entry = entry + 1) {
-				let error: f32 = palette_error(color, low_expanded, high_expanded, WEIGHTS[offset + entry], format.channels);
-				if (error < best.error) {
-					best = Subset(low, high, vec2u(0, 0), error);
-					best_entry = entry;
+		when allowed {
+			true => {
+				let low: vec4u = vec4u(quantize_toward(color.x, format, low_pbit, false), quantize_toward(color.y, format, low_pbit, false), quantize_toward(color.z, format, low_pbit, false), quantize_toward(color.w, format, low_pbit, false));
+				let high: vec4u = vec4u(quantize_toward(color.x, format, high_pbit, true), quantize_toward(color.y, format, high_pbit, true), quantize_toward(color.z, format, high_pbit, true), quantize_toward(color.w, format, high_pbit, true));
+				let low_expanded: vec4f = expand_codes(low, format.endpoint_bits);
+				let high_expanded: vec4f = expand_codes(high, format.endpoint_bits);
+				for (let entry: u32 = 0; entry < entries; entry = entry + 1) {
+					let error: f32 = palette_error(color, low_expanded, high_expanded, WEIGHTS[offset + entry], format.channels);
+					when error < best.error {
+						true => {
+							best = Subset(low, high, vec2u(0, 0), error);
+							best_entry = entry;
+						}
+						false => {}
+					}
 				}
 			}
+			false => {}
 		}
 	}
 
 	// Every texel shares the entry, so it can't be an anchor with its top bit set; swapping the endpoints mirrors it.
 	let low: vec4u = best.low;
 	let high: vec4u = best.high;
-	if (best_entry >= entries / 2) {
-		low = best.high;
-		high = best.low;
-		best_entry = entries - 1 - best_entry;
+	when best_entry >= entries / 2 {
+		true => {
+			low = best.high;
+			high = best.low;
+			best_entry = entries - 1 - best_entry;
+		}
+		false => {}
 	}
 	let indices: vec2u = vec2u(0, 0);
 	for (let texel: u32 = 0; texel < 16; texel = texel + 1) {
@@ -391,8 +469,11 @@ encode_subset: fn (pixels: vec4f[16], format: Format) -> Subset {
 		let difference: vec4f = (pixels[texel] - first) * format.channels;
 		spread = spread + dot(difference, difference);
 	}
-	if (spread == 0.0) {
-		return encode_uniform_subset(first, format);
+	when spread == 0.0 {
+		true => {
+			return encode_uniform_subset(first, format);
+		}
+		false => {}
 	}
 
 	let endpoints: Endpoints = principal_endpoints(pixels, format.channels);
@@ -402,17 +483,26 @@ encode_subset: fn (pixels: vec4f[16], format: Format) -> Subset {
 		let low: vec4f = expand_codes(codes.low, format.endpoint_bits);
 		let high: vec4f = expand_codes(codes.high, format.endpoint_bits);
 		let fit: Fit = fit_indices(pixels, low, high, format);
-		if (fit.error < best.error) {
-			best = Subset(codes.low, codes.high, fit.indices, fit.error);
+		when fit.error < best.error {
+			true => {
+				best = Subset(codes.low, codes.high, fit.indices, fit.error);
+			}
+			false => {}
 		}
-		if (pass < format.refinements) {
-			endpoints = refine_endpoints(pixels, fit.indices, endpoints, format);
+		when pass < format.refinements {
+			true => {
+				endpoints = refine_endpoints(pixels, fit.indices, endpoints, format);
+			}
+			false => {}
 		}
 	}
 
 	let entries: u32 = 1 << format.index_bits;
-	if (index_at(best.indices, 0) < entries / 2) {
-		return best;
+	when index_at(best.indices, 0) < entries / 2 {
+		true => {
+			return best;
+		}
+		false => {}
 	}
 	let flipped: vec2u = vec2u(0, 0);
 	for (let texel: u32 = 0; texel < 16; texel = texel + 1) {
@@ -426,8 +516,11 @@ put_indices: fn (bits: Bits, indices: vec2u, index_bits: u32) -> Bits {
 	let result: Bits = bits;
 	for (let texel: u32 = 0; texel < 16; texel = texel + 1) {
 		let width: u32 = index_bits;
-		if (texel == 0) {
-			width = index_bits - 1;
+		when texel == 0 {
+			true => {
+				width = index_bits - 1;
+			}
+			false => {}
 		}
 		result = put(result, index_at(indices, texel), width);
 	}
@@ -452,8 +545,11 @@ pack_mode6: fn (subset: Subset) -> vec4u {
 // profile's opaque search does; blocks with transparency refine twice.
 encode_mode6: fn (pixels: vec4f[16], opaque: u32) -> Candidate {
 	let refinements: u32 = 2;
-	if (opaque != 0) {
-		refinements = 1;
+	when opaque != 0 {
+		true => {
+			refinements = 1;
+		}
+		false => {}
 	}
 	let subset: Subset = encode_subset(pixels, Format(4, 8, 1, vec4f(1.0, 1.0, 1.0, 1.0), refinements, opaque));
 	return Candidate(subset.error, pack_mode6(subset));
@@ -468,12 +564,15 @@ encode_separate_alpha: fn (pixels: vec4f[16], mode: u32, index_selection: u32) -
 	let alpha_indices: u32 = 2;
 	// The second index set is the 3-bit one in mode 4, whichever of color and alpha it holds.
 	let second_bits: u32 = 2;
-	if (mode == 4) {
-		color_bits = 5;
-		alpha_bits = 6;
-		color_indices = 2 + index_selection;
-		alpha_indices = 3 - index_selection;
-		second_bits = 3;
+	when mode == 4 {
+		true => {
+			color_bits = 5;
+			alpha_bits = 6;
+			color_indices = 2 + index_selection;
+			alpha_indices = 3 - index_selection;
+			second_bits = 3;
+		}
+		false => {}
 	}
 	// Color and alpha refine once each, as the profile's search for these modes does.
 	let color: Subset = encode_subset(pixels, Format(color_indices, color_bits, 0, vec4f(1.0, 1.0, 1.0, 0.0), 1, 0));
@@ -483,8 +582,11 @@ encode_separate_alpha: fn (pixels: vec4f[16], mode: u32, index_selection: u32) -
 	bits = put(bits, 1 << mode, mode + 1);
 	// Rotation 0 keeps alpha in the alpha channel.
 	bits = put(bits, 0, 2);
-	if (mode == 4) {
-		bits = put(bits, index_selection, 1);
+	when mode == 4 {
+		true => {
+			bits = put(bits, index_selection, 1);
+		}
+		false => {}
 	}
 	for (let channel: u32 = 0; channel < 3; channel = channel + 1) {
 		bits = put(bits, color.low[channel], color_bits);
@@ -496,9 +598,12 @@ encode_separate_alpha: fn (pixels: vec4f[16], mode: u32, index_selection: u32) -
 	// The 2-bit index set comes first. It holds color unless mode 4 selects the swap.
 	let first: Subset = color;
 	let second: Subset = alpha;
-	if (index_selection == 1) {
-		first = alpha;
-		second = color;
+	when index_selection == 1 {
+		true => {
+			first = alpha;
+			second = color;
+		}
+		false => {}
 	}
 	bits = put_indices(bits, first.indices, 2);
 	bits = put_indices(bits, second.indices, second_bits);
@@ -506,8 +611,11 @@ encode_separate_alpha: fn (pixels: vec4f[16], mode: u32, index_selection: u32) -
 }
 
 better: fn (current: Candidate, candidate: Candidate) -> Candidate {
-	if (candidate.error < current.error) {
-		return candidate;
+	when candidate.error < current.error {
+		true => {
+			return candidate;
+		}
+		false => {}
 	}
 	return current;
 }
@@ -515,12 +623,18 @@ better: fn (current: Candidate, candidate: Candidate) -> Candidate {
 // Candidates only replace a strictly better one, so the search stops as soon as a block is encoded without error.
 encode_transparent: fn (pixels: vec4f[16]) -> Candidate {
 	let best: Candidate = encode_mode6(pixels, 0);
-	if (best.error == 0.0) {
-		return best;
+	when best.error == 0.0 {
+		true => {
+			return best;
+		}
+		false => {}
 	}
 	best = better(best, encode_separate_alpha(pixels, 5, 0));
-	if (best.error == 0.0) {
-		return best;
+	when best.error == 0.0 {
+		true => {
+			return best;
+		}
+		false => {}
 	}
 	best = better(best, encode_separate_alpha(pixels, 4, 0));
 	return better(best, encode_separate_alpha(pixels, 4, 1));
@@ -536,22 +650,31 @@ texel: fn (block: vec2u, index: u32) -> vec4f {
 
 main: fn (input: StageInput) -> void {
 	let block: vec2u = input.thread_id;
-	if (block.x >= push_constant.blocks_x || block.y >= push_constant.blocks_y) {
-		return;
+	when block.x >= push_constant.blocks_x || block.y >= push_constant.blocks_y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let pixels: vec4f[16] = vec4f[16](texel(block, 0), texel(block, 1), texel(block, 2), texel(block, 3), texel(block, 4), texel(block, 5), texel(block, 6), texel(block, 7), texel(block, 8), texel(block, 9), texel(block, 10), texel(block, 11), texel(block, 12), texel(block, 13), texel(block, 14), texel(block, 15));
 
 	let opaque: bool = true;
 	for (let index: u32 = 0; index < 16; index = index + 1) {
-		if (pixels[index].w < 255.0) {
-			opaque = false;
+		when pixels[index].w < 255.0 {
+			true => {
+				opaque = false;
+			}
+			false => {}
 		}
 	}
 	let best: Candidate = Candidate(0.0, vec4u(0, 0, 0, 0));
-	if (opaque) {
-		best = encode_mode6(pixels, 1);
-	} else {
-		best = encode_transparent(pixels);
+	when opaque {
+		true => {
+			best = encode_mode6(pixels, 1);
+		}
+		false => {
+			best = encode_transparent(pixels);
+		}
 	}
 	blocks[push_constant.first_block + block.y * push_constant.blocks_x + block.x] = best.bits;
 }

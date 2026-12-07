@@ -87,57 +87,69 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 	let header: u32 = ui.primitives[primitive].header;
 	let turn: vec4f = ui.masks[primitive_mask(header)].rotation;
 	let kind: u32 = primitive_kind(header);
-	if (abs(turn.y) > 0.00001 && (kind == 0 || kind == 1 || kind == 3)) {
-		along_range = vec2f(along_range.x - 1.0, along_range.y + 1.0);
-		across_range = vec2f(across_range.x - 1.0, across_range.y + 1.0);
+	when abs(turn.y) > 0.00001 && (kind == 0 || kind == 1 || kind == 3) {
+		true => {
+			along_range = vec2f(along_range.x - 1.0, along_range.y + 1.0);
+			across_range = vec2f(across_range.x - 1.0, across_range.y + 1.0);
+		}
+		false => {}
 	}
 
 	// A curve piece holds its segment's whole cubic and which slice of it to draw.
-	if (kind == 2) {
-		let piece: u32 = curve_piece(ui.primitives[primitive].data0);
-		let count: u32 = curve_piece_count(ui.primitives[primitive].data0);
-		let t0: f32 = f32(piece) / f32(count);
-		let t1: f32 = f32(piece + 1) / f32(count);
-		let s0: vec2f = blossom(bounds, a, t0, t0, t0);
-		let s1: vec2f = blossom(bounds, a, t0, t0, t1);
-		let s2: vec2f = blossom(bounds, a, t0, t1, t1);
-		let s3: vec2f = blossom(bounds, a, t1, t1, t1);
-		// The quadratic closest to a cubic slice. Its error falls with the cube of the slice count,
-		// which the CPU picks, and it is exact for a line or a quadratic stored as a cubic.
-		let control: vec2f = ((s1 + s2) * 3.0 - s0 - s3) * 0.25;
-		curve_from = vec4f(s0.x, s0.y, control.x, control.y);
-		curve_to = s3;
+	when kind == 2 {
+		true => {
+			let piece: u32 = curve_piece(ui.primitives[primitive].data0);
+			let count: u32 = curve_piece_count(ui.primitives[primitive].data0);
+			let t0: f32 = f32(piece) / f32(count);
+			let t1: f32 = f32(piece + 1) / f32(count);
+			let s0: vec2f = blossom(bounds, a, t0, t0, t0);
+			let s1: vec2f = blossom(bounds, a, t0, t0, t1);
+			let s2: vec2f = blossom(bounds, a, t0, t1, t1);
+			let s3: vec2f = blossom(bounds, a, t1, t1, t1);
+			// The quadratic closest to a cubic slice. Its error falls with the cube of the slice count,
+			// which the CPU picks, and it is exact for a line or a quadratic stored as a cubic.
+			let control: vec2f = ((s1 + s2) * 3.0 - s0 - s3) * 0.25;
+			curve_from = vec4f(s0.x, s0.y, control.x, control.y);
+			curve_to = s3;
 
-		// Bound the slice with a box along its chord. A quadratic stays inside its control points
-		// along the chord and bulges half as far as its control point across it.
-		let chord: vec2f = s3 - s0;
-		let chord_length: f32 = length(chord);
-		if (chord_length > 0.0001) {
-			tangent = chord / chord_length;
+			// Bound the slice with a box along its chord. A quadratic stays inside its control points
+			// along the chord and bulges half as far as its control point across it.
+			let chord: vec2f = s3 - s0;
+			let chord_length: f32 = length(chord);
+			when chord_length > 0.0001 {
+				true => {
+					tangent = chord / chord_length;
+				}
+				false => {}
+			}
+			normal = vec2f(0.0 - tangent.y, tangent.x);
+			let along: f32 = dot(control - s0, tangent);
+			let across: f32 = dot(control - s0, normal) * 0.5;
+			// Half the stroke plus one pixel of anti-aliasing, which also covers a round cap.
+			let expansion: f32 = f32(ui.primitives[primitive].radii.x) + 1.0;
+			origin = s0;
+			along_range = vec2f(min(min(along, 0.0), chord_length) - expansion, max(max(along, 0.0), chord_length) + expansion);
+			across_range = vec2f(min(across, 0.0) - expansion, max(across, 0.0) + expansion);
 		}
-		normal = vec2f(0.0 - tangent.y, tangent.x);
-		let along: f32 = dot(control - s0, tangent);
-		let across: f32 = dot(control - s0, normal) * 0.5;
-		// Half the stroke plus one pixel of anti-aliasing, which also covers a round cap.
-		let expansion: f32 = f32(ui.primitives[primitive].radii.x) + 1.0;
-		origin = s0;
-		along_range = vec2f(min(min(along, 0.0), chord_length) - expansion, max(max(along, 0.0), chord_length) + expansion);
-		across_range = vec2f(min(across, 0.0) - expansion, max(across, 0.0) + expansion);
+		false => {}
 	}
 
 	// A moving primitive is shaded wherever it passed during the shutter, so its box grows to hold
 	// where its corners were when the shutter opened, plus the bow a turn gives their paths.
 	let motion: u32 = u32(ui.masks[primitive_mask(header)].corner.z);
-	if (motion != 0) {
-		let reach: vec4f = vec4f(along_range.x, along_range.y, across_range.x, across_range.y);
-		reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.x + normal * across_range.x, reach);
-		reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.y + normal * across_range.x, reach);
-		reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.y + normal * across_range.y, reach);
-		reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.x + normal * across_range.y, reach);
-		let record: vec4f = ui.masks[motion].edges;
-		let bulge: f32 = record.y * abs(record.x) * 0.125 + 1.0;
-		along_range = vec2f(reach.x - bulge, reach.y + bulge);
-		across_range = vec2f(reach.z - bulge, reach.w + bulge);
+	when motion != 0 {
+		true => {
+			let reach: vec4f = vec4f(along_range.x, along_range.y, across_range.x, across_range.y);
+			reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.x + normal * across_range.x, reach);
+			reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.y + normal * across_range.x, reach);
+			reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.y + normal * across_range.y, reach);
+			reach = swept_range(ui, motion, origin, tangent, normal, origin + tangent * along_range.x + normal * across_range.y, reach);
+			let record: vec4f = ui.masks[motion].edges;
+			let bulge: f32 = record.y * abs(record.x) * 0.125 + 1.0;
+			along_range = vec2f(reach.x - bulge, reach.y + bulge);
+			across_range = vec2f(reach.z - bulge, reach.w + bulge);
+		}
+		false => {}
 	}
 
 	let pixel_position: vec2f = origin

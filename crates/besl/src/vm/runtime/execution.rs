@@ -21,7 +21,8 @@ enum ColdProgress {
 	Advance,
 	JumpTo(usize),
 	ReturnVoid,
-	Discard,
+	/// Ends the invocation from any depth: see [`ColdInstruction::Bail`].
+	Bail,
 	SuspendWorkgroupBarrier,
 	SuspendSubgroupCollective,
 	SuspendScreenDerivative,
@@ -1065,7 +1066,8 @@ impl ExecutableProgram {
 								return Ok(FrameOutcome::Complete(None));
 							}
 						}
-						ColdProgress::Discard => {
+						// A bail-out leaves every caller too, which is what `?` at each call does.
+						ColdProgress::Bail => {
 							call_depth -= frame.call_stack.len();
 							frame.call_stack.clear();
 							state.call_depth = call_depth;
@@ -1390,14 +1392,7 @@ impl ExecutableProgram {
 					.map_or(*default, |case| cases[case].1);
 				return Ok(ColdProgress::JumpTo(target));
 			}
-			ColdInstruction::Discard => {
-				// Only fragment shaders discard, and a ray tracing invocation is never one.
-				if state.trace.is_some() {
-					return Err(VmError::DiscardInRayTracing);
-				}
-				state.discarded = true;
-				return Ok(ColdProgress::Discard);
-			}
+			ColdInstruction::Bail => return Ok(ColdProgress::Bail),
 			ColdInstruction::RayTracing(instruction) => {
 				Self::execute_ray_tracing_instruction(instruction, registers, large_values, descriptors, state)?;
 			}
@@ -1850,8 +1845,8 @@ impl ExecutableProgram {
 		state.hit = Some(hit);
 		let returned = closest_hit.execute_closest_hit(&payload_value, descriptors, state);
 		state.hit = None;
-		// Compilation makes a closest hit's main return its payload on every path, and ray tracing invocations can't
-		// discard, so the closest hit always returns a value.
+		// Compilation makes a closest hit's main return its payload on every path, and `RayTracingPipeline::new` rejects a
+		// bailing one, so the closest hit always returns a value.
 		Ok(returned?.expect("A closest hit's main returns its payload"))
 	}
 }

@@ -25,8 +25,11 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, sur
 	let phase: u32 = (SURFEL_VALIDATE_PERIOD - surfel_gi_set.surfel_parameters.frame_index % SURFEL_VALIDATE_PERIOD)
 		% SURFEL_VALIDATE_PERIOD;
 	let slot: u32 = input.thread_id.x * SURFEL_VALIDATE_PERIOD + phase;
-	if (slot >= surfel_gi_set.surfel_parameters.surfel_capacity || surfel_gi_set.surfel_states[slot].life == 0) {
-		return;
+	when slot >= surfel_gi_set.surfel_parameters.surfel_capacity || surfel_gi_set.surfel_states[slot].life == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let record: SurfelRecord = surfel_gi_set.surfel_records[slot];
 	let normal: vec3f = decode_surfel_normal(record.normal);
@@ -40,9 +43,15 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, sur
 		0.0,
 		2.0 * reach
 	);
-	if (supported) {
-		surfel_gi_set.surfel_states[slot].supported = 1;
-	} else if (surfel_gi_set.surfel_states[slot].supported != 0) {
-		surfel_lose(surfel_gi_set, slot);
+	when supported {
+		true => {
+			surfel_gi_set.surfel_states[slot].supported = 1;
+		}
+		false => when surfel_gi_set.surfel_states[slot].supported != 0 {
+			true => {
+				surfel_lose(surfel_gi_set, slot);
+			}
+			false => {}
+		}
 	}
 }

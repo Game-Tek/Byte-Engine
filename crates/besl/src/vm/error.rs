@@ -229,7 +229,11 @@ pub enum VmError {
 	RayTracingInClosestHit {
 		hit_group: usize,
 	},
-	DiscardInRayTracing,
+	/// A ray tracing pipeline's program whose `main` returns `| ()`. `hit_group` is `None` for the ray generation
+	/// program.
+	BailingRayTracingMain {
+		hit_group: Option<usize>,
+	},
 }
 
 impl VmError {
@@ -573,10 +577,13 @@ impl std::fmt::Display for VmError {
 				f,
 				"The closest hit of hit group {hit_group} calls `invoke`, `intersect`, or `trace_occlusion`. The most likely cause is a closest hit that traces rays itself, which closest-hit shaders can't do. Return what the hit needs in the payload, and trace those rays from the ray generation shader."
 			),
-			VmError::DiscardInRayTracing => write!(
-				f,
-				"`discard` ran in a ray tracing shader. The most likely cause is `discard` in a ray generation or closest-hit shader, which only fragment shaders can run. Remove `discard`, and return the payload unchanged to leave a hit unshaded."
-			),
+			VmError::BailingRayTracingMain { hit_group } => {
+				match hit_group {
+					Some(hit_group) => write!(f, "The closest hit of hit group {hit_group} ")?,
+					None => f.write_str("The ray generation shader ")?,
+				}
+				f.write_str("returns `| ()` from `main`. The most likely cause is a fragment shader's bail-out in a ray tracing shader, where only fragment shaders can bail out. Remove `| ()`, and return the payload unchanged to leave a hit unshaded.")
+			}
 		}
 	}
 }

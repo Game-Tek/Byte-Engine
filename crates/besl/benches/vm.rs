@@ -35,8 +35,11 @@ main: fn () -> void {
 	for (let i: u32 = 0; i < 64; i = i + 1) {
 		acc = acc + step;
 		let d: f32 = dot(acc, dir);
-		if (d > 10.0) {
-			acc = acc * 0.5;
+		when d > 10.0 {
+			true => {
+				acc = acc * 0.5;
+			}
+			false => {}
 		}
 	}
 	output.value = dot(acc, dir);
@@ -45,10 +48,13 @@ main: fn () -> void {
 
 const BRANCHING_CALLS_SHADER: &str = r#"
 mix_step: fn (a: f32, b: f32, t: f32) -> f32 {
-	if (t > 0.5) {
-		return a * t + b * (1.0 - t);
-	} else {
-		return b * t + a * (1.0 - t);
+	when t > 0.5 {
+		true => {
+			return a * t + b * (1.0 - t);
+		}
+		false => {
+			return b * t + a * (1.0 - t);
+		}
 	}
 }
 

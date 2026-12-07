@@ -17,11 +17,17 @@ push_constant: push_constant {
 
 // Keeps the nearest geometry while allowing zero to remain the background sentinel.
 nearest_nonzero: fn (a: f32, b: f32) -> f32 {
-	if (a == 0.0) {
-		return b;
+	when a == 0.0 {
+		true => {
+			return b;
+		}
+		false => {}
 	}
-	if (b == 0.0) {
-		return a;
+	when b == 0.0 {
+		true => {
+			return a;
+		}
+		false => {}
 	}
 	return min(a, b);
 }
@@ -30,32 +36,47 @@ main: fn (input: StageInput, pyramid: DepthPyramidLevel) -> void {
 	let extent: vec2u = image_size(pyramid.level);
 	let source_extent: vec2u = image_size(pyramid.source_level);
 	let texel: vec2u = input.thread_id;
-	if (push_constant.edges_only != 0) {
-		// The edges dispatch is one row of threads; the workgroups' other rows write nothing.
-		if (input.thread_id.y != 0) {
-			return;
-		}
-		let index: u32 = input.thread_id.x;
-		if (index < extent.x) {
-			texel = vec2u(index, extent.y - 1);
-		} else {
-			// The last row already holds the corner.
-			let row: u32 = index - extent.x;
-			if (row + 1 >= extent.y) {
-				return;
+	when push_constant.edges_only != 0 {
+		true => {
+			// The edges dispatch is one row of threads; the workgroups' other rows write nothing.
+			when input.thread_id.y != 0 {
+				true => {
+					return;
+				}
+				false => {}
 			}
-			texel = vec2u(extent.x - 1, row);
+			let index: u32 = input.thread_id.x;
+			when index < extent.x {
+				true => {
+					texel = vec2u(index, extent.y - 1);
+				}
+				false => {
+					// The last row already holds the corner.
+					let row: u32 = index - extent.x;
+					when row + 1 >= extent.y {
+						true => {
+							return;
+						}
+						false => {}
+					}
+					texel = vec2u(extent.x - 1, row);
+				}
+			}
 		}
+		false => {}
 	}
 	// The dispatch rounds up to whole workgroups, so threads past the mip, or past its edges, write nothing.
-	if (texel.x >= extent.x || texel.y >= extent.y) {
-		return;
+	when texel.x >= extent.x || texel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let first: vec2u = texel * vec2u(2, 2);
 	// The last texel of a side reaches the end of the mip above, which a mip clamped to one texel also reaches.
 	let last: vec2u = vec2u(
-		if (texel.x + 1 == extent.x) { source_extent.x - 1 } else { first.x + 1 },
-		if (texel.y + 1 == extent.y) { source_extent.y - 1 } else { first.y + 1 }
+		when texel.x + 1 == extent.x { true => { source_extent.x - 1 } false => { first.x + 1 } },
+		when texel.y + 1 == extent.y { true => { source_extent.y - 1 } false => { first.y + 1 } }
 	);
 	let depth: f32 = 0.0;
 	for (let y: u32 = first.y; y <= last.y; y = y + 1) {

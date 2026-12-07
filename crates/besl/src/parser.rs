@@ -14,7 +14,7 @@ pub(crate) use expressions::{MODULES_DOCS_PATH, ROOT_MODULES, check_module_decla
 pub(crate) use operators::UNARY_PRECEDENCE;
 pub use operators::{Operators, UnaryOperators};
 pub use tree::{
-	BindingResource, BufferMemoryClass, ElseBranch, Expressions, MatchArm, MatchPattern, Node, Nodes, ParsingFailReasons,
+	BindingResource, BufferMemoryClass, Expressions, WhenArm, WhenPattern, Node, Nodes, ParsingFailReasons,
 	RecordField, RecordRole, SignaturePart, TypeField, TypeName,
 };
 #[cfg(test)]
@@ -439,7 +439,7 @@ mod tests {
 	fn deeply_nested_unclosed_loops_return_an_error() {
 		// A statement must read its tokens once. Retrying a failed loop as a call and then as a value multiplied the work
 		// per nesting level, so this depth would never finish.
-		let source = format!("main: fn () -> void {{ {}", "for (i = if (c) { x = 0; ".repeat(64));
+		let source = format!("main: fn () -> void {{ {}", "for (i = when c { true => { x = 0; ".repeat(64));
 
 		assert!(parse(&tokenize(&source)).is_err());
 	}
@@ -450,9 +450,9 @@ mod tests {
 		let sources = [
 			format!("main: fn () -> void {{ let x: i32 = {}1; }}", "-".repeat(760)),
 			format!("main: fn () -> void {{ let x: u32 = {}; }}", vec!["1"; 1000].join(" + ")),
-			format!("main: fn () -> void {{ {}{} }}", "if (true) { ".repeat(3000), "} ".repeat(3000)),
+			format!("main: fn () -> void {{ {}{} }}", "when true { true => { ".repeat(3000), "} false => {} } ".repeat(3000)),
 			format!("main: fn () -> void {{ let x: u32 = {}1{}; }}", "(".repeat(3000), ")".repeat(3000)),
-			format!("main: fn () -> void {{ let x: u32 = {}1{}; }}", "match 0 { 0 => ".repeat(3000), ", _ => 1 }".repeat(3000)),
+			format!("main: fn () -> void {{ let x: u32 = {}1{}; }}", "when 0 { 0 => ".repeat(3000), ", _ => 1 }".repeat(3000)),
 			format!("{}x: const u32 = 1;{}", "m: mod { ".repeat(3000), " }".repeat(3000)),
 		];
 
@@ -466,12 +466,12 @@ mod tests {
 
 	#[test]
 	fn deeply_nested_block_and_arm_values_parse() {
-		// Block and match arm values that start with a name are read once, not once as a statement and again as a value.
+		// Block and arm values that start with a name are read once, not once as a statement and again as a value.
 		let depth = 32;
-		let if_values = format!("{}b{}", "a + if (c) { ".repeat(depth), " } else { b }".repeat(depth));
-		let match_values = format!("{}b{}", "match n { 0 => a + ".repeat(depth), ", _ => b }".repeat(depth));
+		let block_values = format!("{}b{}", "a + when c { true => { ".repeat(depth), " } false => { b } }".repeat(depth));
+		let arm_values = format!("{}b{}", "when n { 0 => a + ".repeat(depth), ", _ => b }".repeat(depth));
 
-		for value in [if_values, match_values] {
+		for value in [block_values, arm_values] {
 			let source = format!("main: fn () -> void {{ x = {value}; }}");
 			assert!(parse(&tokenize(&source)).is_ok(), "expected `{source}` to parse");
 		}
@@ -542,12 +542,12 @@ main: fn () -> void {
 	}
 
 	#[test]
-	fn parse_match_rejects_malformed_arms() {
+	fn parse_when_rejects_malformed_arms() {
 		for source in [
-			"main: fn () -> void { match n { 0 => break 1 => break } }",
-			"main: fn () -> void { match n { x => break, } }",
-			"main: fn () -> void { match n { 0 if n => break, } }",
-			"main: fn () -> void { match n { 0 break, } }",
+			"main: fn () -> void { when n { 0 => break 1 => break } }",
+			"main: fn () -> void { when n { x => break, } }",
+			"main: fn () -> void { when n { 0 if n => break, } }",
+			"main: fn () -> void { when n { 0 break, } }",
 		] {
 			assert!(parse(&tokenize(source)).is_err(), "`{source}` should not parse");
 		}
@@ -734,11 +734,11 @@ main: fn () -> void {
 		assert!(matches!(operand.node, Nodes::Expression(Expressions::Unary { .. })));
 	}
 
-	/// An `if` or `match` value is one whole operand, like a parenthesized expression.
+	/// A `when` value is one whole operand, like a parenthesized expression.
 	#[test]
-	fn if_and_match_values_bind_like_parenthesized_operands() {
-		// `a + if (c) { b } else { d } * 2` is `a + ((if …) * 2)`.
-		let value = assigned_value("main: fn () -> void { x = a + if (c) { b } else { d } * 2; }");
+	fn when_values_bind_like_parenthesized_operands() {
+		// `a + when c { … } * 2` is `a + ((when …) * 2)`.
+		let value = assigned_value("main: fn () -> void { x = a + when c { true => { b } false => { d } } * 2; }");
 		let Nodes::Expression(Expressions::Operator {
 			operator: Operators::Plus,
 			right,
@@ -755,41 +755,37 @@ main: fn () -> void {
 		else {
 			panic!("Expected a product, found {right:?}");
 		};
-		let Nodes::Conditional {
-			statements, else_branch, ..
-		} = &left.node
-		else {
-			panic!("Expected an `if` value, found {left:?}");
+		let Nodes::When { arms, .. } = &left.node else {
+			panic!("Expected a `when` value, found {left:?}");
 		};
-		assert!(matches!(
-			statements[..],
+		assert!(arms.iter().all(|arm| matches!(
+			arm.statements[..],
 			[Node {
 				node: Nodes::Expression(Expressions::Yield { .. })
 			}]
-		));
-		assert!(matches!(else_branch, Some(ElseBranch::Block(statements)) if statements.len() == 1));
+		)));
 
-		// A member access applies to the whole `match`, and a prefix operator to the whole `if`.
-		let value = assigned_value("main: fn () -> void { x = match n { 0 => a, _ => b }.y; }");
+		// A member access and a prefix operator apply to the whole `when`.
+		let value = assigned_value("main: fn () -> void { x = when n { 0 => a, _ => b }.y; }");
 		let Nodes::Expression(Expressions::Accessor { left, .. }) = &value.node else {
 			panic!("Expected a member access, found {value:?}");
 		};
-		assert!(matches!(left.node, Nodes::Match { .. }));
-		let value = assigned_value("main: fn () -> void { x = -if (c) { a } else { b }; }");
+		assert!(matches!(left.node, Nodes::When { .. }));
+		let value = assigned_value("main: fn () -> void { x = -when c { true => { a } false => { b } }; }");
 		let Nodes::Expression(Expressions::Unary { operand, .. }) = &value.node else {
 			panic!("Expected a negation, found {value:?}");
 		};
-		assert!(matches!(operand.node, Nodes::Conditional { .. }));
+		assert!(matches!(operand.node, Nodes::When { .. }));
 	}
 
 	/// A block's last expression without `;` is its value, while control flow stays a statement.
 	#[test]
 	fn block_values_are_final_expressions_without_a_semicolon() {
 		let value = assigned_value(
-			"main: fn () -> void { x = match n { 0 => 1.0, 1 => return y, _ => { let t: f32 = y; t * 2.0 } }; }",
+			"main: fn () -> void { x = when n { 0 => 1.0, 1 => return y, _ => { let t: f32 = y; t * 2.0 } }; }",
 		);
-		let Nodes::Match { arms, .. } = &value.node else {
-			panic!("Expected a match, found {value:?}");
+		let Nodes::When { arms, .. } = &value.node else {
+			panic!("Expected a `when`, found {value:?}");
 		};
 		let is_yield = |node: &Node| matches!(node.node, Nodes::Expression(Expressions::Yield { .. }));
 		assert!(matches!(&arms[0].statements[..], [value] if is_yield(value)));
@@ -801,12 +797,12 @@ main: fn () -> void {
 		));
 		assert!(matches!(&arms[2].statements[..], [_, value] if is_yield(value)));
 
-		let value = assigned_value("main: fn () -> void { x = if (c) { return y } else { y }; }");
-		let Nodes::Conditional { statements, .. } = &value.node else {
-			panic!("Expected an `if` value, found {value:?}");
+		let value = assigned_value("main: fn () -> void { x = when c { true => { return y } false => { y } }; }");
+		let Nodes::When { arms, .. } = &value.node else {
+			panic!("Expected a `when` value, found {value:?}");
 		};
 		assert!(matches!(
-			statements[..],
+			arms[0].statements[..],
 			[Node {
 				node: Nodes::Expression(Expressions::Return { value: Some(_) })
 			}]

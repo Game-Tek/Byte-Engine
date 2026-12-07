@@ -15,23 +15,38 @@ PROBE_GATHER_OFFSET: const u32 = 2357;
 
 main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -> void {
 	let index: u32 = input.thread_id.x;
-	if (index >= PROBE_COUNT) {
-		return;
+	when index >= PROBE_COUNT {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let offset: u32 = (probe_volume.probe_volume_parameters.frame_index % PROBE_COUNT) * PROBE_GATHER_OFFSET % PROBE_COUNT;
 	let slot: u32 = (index * PROBE_GATHER_STRIDE + offset) % PROBE_COUNT;
 	let bucket: u32 = probe_gi_set.probe_priorities[slot];
 	let threshold: u32 = probe_gi_set.probe_schedule.threshold;
-	if (bucket < threshold) {
-		return;
-	}
-	if (bucket == threshold) {
-		if (atomic_add(probe_gi_set.probe_schedule.quota_taken, 1) >= probe_gi_set.probe_schedule.quota) {
+	when bucket < threshold {
+		true => {
 			return;
 		}
+		false => {}
+	}
+	when bucket == threshold {
+		true => {
+			when atomic_add(probe_gi_set.probe_schedule.quota_taken, 1) >= probe_gi_set.probe_schedule.quota {
+				true => {
+					return;
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 	let listed: u32 = atomic_add(probe_gi_set.probe_schedule.count, 1);
-	if (listed < probe_gi_set.probe_gi_parameters.probe_budget) {
-		probe_gi_set.probe_list[listed] = slot;
+	when listed < probe_gi_set.probe_gi_parameters.probe_budget {
+		true => {
+			probe_gi_set.probe_list[listed] = slot;
+		}
+		false => {}
 	}
 }

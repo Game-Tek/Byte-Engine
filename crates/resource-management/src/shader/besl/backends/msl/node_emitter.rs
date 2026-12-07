@@ -22,14 +22,28 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 	fn minified(&self) -> bool {
 		self.minified
 	}
-	fn match_break_depth(&mut self) -> &mut Option<usize> {
-		&mut self.match_break_depth
+	fn when_break_depth(&mut self) -> &mut Option<usize> {
+		&mut self.when_break_depth
 	}
 	fn is_reserved_identifier(name: &str) -> bool {
 		super::reserved::is_reserved(name)
 	}
 	fn emit_discard(&mut self, string: &mut String) {
 		string.push_str("discard_fragment()");
+	}
+	/// A fragment entry point with outputs returns its output struct, which its body fills before the final copy, so a
+	/// bail-out in that body returns the struct as it is: the discard drops it.
+	fn emit_bail_exit(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		if self.in_fragment_output_body {
+			string.push_str("return out");
+		} else {
+			self.emit_zero_return(string, return_type);
+		}
+	}
+	/// Value-initialization with `{}` zeroes every member of any type, structs and arrays included.
+	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId) {
+		Self::emit_type_name(string, self.program.name(*r#type).unwrap_or("void"));
+		string.push_str("{}");
 	}
 	// Keep the intrinsic table contiguous because each arm defines one exact Metal lowering contract.
 	#[allow(clippy::too_many_lines)]

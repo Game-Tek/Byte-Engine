@@ -15,8 +15,11 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 		let page: vec2u = vec2u(index % VIRTUAL_SHADOW_PAGES, index / VIRTUAL_SHADOW_PAGES);
 		let entry: u32 = atomic_load(pages.page_table.entries[virtual_shadow_slot(pages.page_frame.origin_pages[level], level, page)]);
 		let dirty: u32 = 0;
-		if ((entry & (PAGE_ALLOCATED | PAGE_DIRTY)) == (PAGE_ALLOCATED | PAGE_DIRTY)) {
-			dirty = 1;
+		when (entry & (PAGE_ALLOCATED | PAGE_DIRTY)) == (PAGE_ALLOCATED | PAGE_DIRTY) {
+			true => {
+				dirty = 1;
+			}
+			false => {}
 		}
 		reduced[index] = dirty;
 		pages.page_hierarchy[base + index] = dirty;
@@ -28,17 +31,23 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 	let offset: u32 = 1024;
 	for (let mip: u32 = 1; mip < VIRTUAL_SHADOW_HIERARCHY_MIPS; mip = mip + 1) {
 		let value: u32 = 0;
-		if (lane < side * side) {
-			let x: u32 = lane % side;
-			let y: u32 = lane / side;
-			let finer: u32 = side * 2;
-			value = reduced[(2 * y) * finer + 2 * x] | reduced[(2 * y) * finer + 2 * x + 1]
-				| reduced[(2 * y + 1) * finer + 2 * x] | reduced[(2 * y + 1) * finer + 2 * x + 1];
+		when lane < side * side {
+			true => {
+				let x: u32 = lane % side;
+				let y: u32 = lane / side;
+				let finer: u32 = side * 2;
+				value = reduced[(2 * y) * finer + 2 * x] | reduced[(2 * y) * finer + 2 * x + 1]
+					| reduced[(2 * y + 1) * finer + 2 * x] | reduced[(2 * y + 1) * finer + 2 * x + 1];
+			}
+			false => {}
 		}
 		workgroup_barrier();
-		if (lane < side * side) {
-			reduced[lane] = value;
-			pages.page_hierarchy[base + offset + lane] = value;
+		when lane < side * side {
+			true => {
+				reduced[lane] = value;
+				pages.page_hierarchy[base + offset + lane] = value;
+			}
+			false => {}
 		}
 		workgroup_barrier();
 		offset = offset + side * side;

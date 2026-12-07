@@ -39,10 +39,16 @@ lightmap_cosine_direction: fn (basis: Basis, normal: vec3f, point: vec2f) -> vec
 // share a guide read its cells in frames that lie alike.
 lightmap_texel_basis: fn (normal: vec3f, axis: u32) -> Basis {
 	let reference: vec3f = vec3f(0.0, 0.0, 1.0);
-	if (axis == 0) {
-		reference = vec3f(1.0, 0.0, 0.0);
-	} else if (axis == 1) {
-		reference = vec3f(0.0, 1.0, 0.0);
+	when axis == 0 {
+		true => {
+			reference = vec3f(1.0, 0.0, 0.0);
+		}
+		false => when axis == 1 {
+			true => {
+				reference = vec3f(0.0, 1.0, 0.0);
+			}
+			false => {}
+		}
 	}
 	let tangent: vec3f = normalize(cross(reference, normal));
 	return Basis(tangent, cross(normal, tangent));
@@ -59,9 +65,12 @@ lightmap_guide_cell_mean: fn (lightmap_bake: LightmapBake, group: u32, cell: u32
 	for (let neighbor: u32 = 0; neighbor < 9; neighbor = neighbor + 1) {
 		let column: u32 = x + neighbor % 3;
 		let row: u32 = y + neighbor / 3;
-		if (column >= 1 && row >= 1 && column <= LIGHTMAP_GUIDE_SIDE && row <= LIGHTMAP_GUIDE_SIDE) {
-			sum = sum + lightmap_bake.lightmap_guide_cells[base + (row - 1) * LIGHTMAP_GUIDE_SIDE + column - 1];
-			count = count + 1.0;
+		when column >= 1 && row >= 1 && column <= LIGHTMAP_GUIDE_SIDE && row <= LIGHTMAP_GUIDE_SIDE {
+			true => {
+				sum = sum + lightmap_bake.lightmap_guide_cells[base + (row - 1) * LIGHTMAP_GUIDE_SIDE + column - 1];
+				count = count + 1.0;
+			}
+			false => {}
 		}
 	}
 	return sum / count;
@@ -83,9 +92,12 @@ lightmap_build_guide: fn (lightmap_bake: LightmapBake, group: u32) -> void {
 		for (let x: u32 = 0; x < LIGHTMAP_GUIDE_SIDE; x = x + 1) {
 			// A group whose paths brought back no light keeps the even density.
 			let share: f32 = even;
-			if (total > 0.0) {
-				let mean: f32 = lightmap_guide_cell_mean(lightmap_bake, group, y * LIGHTMAP_GUIDE_SIDE + x);
-				share = LIGHTMAP_GUIDE_EVEN_SHARE * even + (1.0 - LIGHTMAP_GUIDE_EVEN_SHARE) * mean / total;
+			when total > 0.0 {
+				true => {
+					let mean: f32 = lightmap_guide_cell_mean(lightmap_bake, group, y * LIGHTMAP_GUIDE_SIDE + x);
+					share = LIGHTMAP_GUIDE_EVEN_SHARE * even + (1.0 - LIGHTMAP_GUIDE_EVEN_SHARE) * mean / total;
+				}
+				false => {}
 			}
 			row = row + share;
 			lightmap_bake.lightmap_guides[row_base + x] = row;
@@ -110,25 +122,37 @@ lightmap_guide_warp: fn (lightmap_bake: LightmapBake, group: u32, point: vec2f) 
 	// The shares only grow, so the row is how many of the first seven cumulative shares the point lies at or past.
 	let y: u32 = 0;
 	for (let row: u32 = 0; row + 1 < LIGHTMAP_GUIDE_SIDE; row = row + 1) {
-		if (point.y >= lightmap_bake.lightmap_guides[base + row]) {
-			y = row + 1;
+		when point.y >= lightmap_bake.lightmap_guides[base + row] {
+			true => {
+				y = row + 1;
+			}
+			false => {}
 		}
 	}
 	let below_y: f32 = 0.0;
-	if (y > 0) {
-		below_y = lightmap_bake.lightmap_guides[base + y - 1];
+	when y > 0 {
+		true => {
+			below_y = lightmap_bake.lightmap_guides[base + y - 1];
+		}
+		false => {}
 	}
 	let share_y: f32 = lightmap_bake.lightmap_guides[base + y] - below_y;
 	let row_base: u32 = base + LIGHTMAP_GUIDE_SIDE + y * LIGHTMAP_GUIDE_SIDE;
 	let x: u32 = 0;
 	for (let column: u32 = 0; column + 1 < LIGHTMAP_GUIDE_SIDE; column = column + 1) {
-		if (point.x >= lightmap_bake.lightmap_guides[row_base + column]) {
-			x = column + 1;
+		when point.x >= lightmap_bake.lightmap_guides[row_base + column] {
+			true => {
+				x = column + 1;
+			}
+			false => {}
 		}
 	}
 	let below_x: f32 = 0.0;
-	if (x > 0) {
-		below_x = lightmap_bake.lightmap_guides[row_base + x - 1];
+	when x > 0 {
+		true => {
+			below_x = lightmap_bake.lightmap_guides[row_base + x - 1];
+		}
+		false => {}
 	}
 	let share_x: f32 = lightmap_bake.lightmap_guides[row_base + x] - below_x;
 	return vec3f(
@@ -148,21 +172,33 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, lig
 	let group: u32 = launch;
 	let first: u32 = launch;
 	let count: u32 = 1;
-	if (learning) {
-		if (group >= lightmap_bake.lightmap_parameters.group_count) {
-			return;
+	when learning {
+		true => {
+			when group >= lightmap_bake.lightmap_parameters.group_count {
+				true => {
+					return;
+				}
+				false => {}
+			}
+			first = lightmap_bake.lightmap_groups[group].first;
+			count = lightmap_bake.lightmap_groups[group].count;
 		}
-		first = lightmap_bake.lightmap_groups[group].first;
-		count = lightmap_bake.lightmap_groups[group].count;
-	} else if (first >= lightmap_bake.lightmap_parameters.texel_count) {
-		return;
+		false => when first >= lightmap_bake.lightmap_parameters.texel_count {
+			true => {
+				return;
+			}
+			false => {}
+		}
 	}
 	for (let member: u32 = first; member < first + count; member = member + 1) {
 		let texel_index: u32 = member;
-		if (learning) {
-			texel_index = lightmap_bake.lightmap_group_texels[member];
-		} else {
-			group = lightmap_bake.lightmap_texel_groups[texel_index];
+		when learning {
+			true => {
+				texel_index = lightmap_bake.lightmap_group_texels[member];
+			}
+			false => {
+				group = lightmap_bake.lightmap_texel_groups[texel_index];
+			}
 		}
 		let texel: LightmapTexel = lightmap_bake.lightmap_texels[texel_index];
 		let texel_basis: Basis = lightmap_texel_basis(texel.normal, lightmap_bake.lightmap_groups[group].axis);
@@ -177,33 +213,48 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, lig
 			// point is the square's corner, which maps to a direction that grazes the surface.
 			let point: vec2f = sample_r2(sample, sample_hash_combine(texel_index, 0));
 			let weight: f32 = 1.0;
-			if (!learning && learning_samples > 0) {
-				let warped: vec3f = lightmap_guide_warp(lightmap_bake, group, point);
-				point = vec2f(warped.x, warped.y);
-				weight = 1.0 / warped.z;
+			when !learning && learning_samples > 0 {
+				true => {
+					let warped: vec3f = lightmap_guide_warp(lightmap_bake, group, point);
+					point = vec2f(warped.x, warped.y);
+					weight = 1.0 / warped.z;
+				}
+				false => {}
 			}
 			let direction: vec3f = lightmap_cosine_direction(texel_basis, texel.normal, point);
 			let throughput: vec3f = vec3f(1.0, 1.0, 1.0);
 			let radiance: vec3f = vec3f(0.0, 0.0, 0.0);
 			for (let bounce: u32 = 0; bounce < lightmap_bake.lightmap_parameters.bounces; bounce = bounce + 1) {
 				let hit: Hit = intersect(ray_traced_scene.scene_structure, 255, origin, direction, 0.0, LIGHTMAP_RAY_LENGTH);
-				if (hit.distance < 0.0) {
-					if (bounce == 0) {
-						escapes = escapes + weight;
+				when hit.distance < 0.0 {
+					true => {
+						when bounce == 0 {
+							true => {
+								escapes = escapes + weight;
+							}
+							false => {}
+						}
+						let sky: vec4f = texture_lod(lightmap_bake.lightmap_environment_specular, direction, 0.0);
+						radiance = radiance + throughput * vec3f(sky.x, sky.y, sky.z) * lightmap_bake.lightmap_parameters.environment_intensity;
+						break;
 					}
-					let sky: vec4f = texture_lod(lightmap_bake.lightmap_environment_specular, direction, 0.0);
-					radiance = radiance + throughput * vec3f(sky.x, sky.y, sky.z) * lightmap_bake.lightmap_parameters.environment_intensity;
-					break;
+					false => {}
 				}
 				let surface: HitSurface = invoke(
 					hit,
 					HitSurface(vec3f16(0.0, 0.0, 0.0), 0, vec3f(0.0, 0.0, 0.0), vec3f16(0.0, 0.0, 1.0))
 				);
-				if (surface.front_face == 0) {
-					if (bounce == 0) {
-						backfaces = backfaces + weight;
+				when surface.front_face == 0 {
+					true => {
+						when bounce == 0 {
+							true => {
+								backfaces = backfaces + weight;
+							}
+							false => {}
+						}
+						break;
 					}
-					break;
+					false => {}
 				}
 				let position: vec3f = hit.origin + hit.direction * hit.distance;
 				let normal: vec3f = normalize(vec3f(surface.normal));
@@ -214,21 +265,30 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, lig
 				);
 				throughput = throughput * albedo;
 				let seed: u32 = sample_hash_combine(texel_index, bounce + 1);
-				if (bounce >= 1) {
-					let survival: f32 = max(max(albedo.x, albedo.y), albedo.z);
-					if (sample_unit(sample_hash_combine(seed, sample)) >= survival) {
-						break;
+				when bounce >= 1 {
+					true => {
+						let survival: f32 = max(max(albedo.x, albedo.y), albedo.z);
+						when sample_unit(sample_hash_combine(seed, sample)) >= survival {
+							true => {
+								break;
+							}
+							false => {}
+						}
+						throughput = throughput * (1.0 / survival);
 					}
-					throughput = throughput * (1.0 / survival);
+					false => {}
 				}
 				origin = position + normal * LIGHTMAP_HIT_OFFSET;
 				direction = lightmap_cosine_direction(orthonormal_basis(normal), normal, sample_r2(sample, seed));
 			}
-			if (learning) {
-				let cell_x: u32 = min(u32(point.x * f32(LIGHTMAP_GUIDE_SIDE)), LIGHTMAP_GUIDE_SIDE - 1);
-				let cell_y: u32 = min(u32(point.y * f32(LIGHTMAP_GUIDE_SIDE)), LIGHTMAP_GUIDE_SIDE - 1);
-				let cell: u32 = group * LIGHTMAP_GUIDE_CELLS + cell_y * LIGHTMAP_GUIDE_SIDE + cell_x;
-				lightmap_bake.lightmap_guide_cells[cell] = lightmap_bake.lightmap_guide_cells[cell] + dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+			when learning {
+				true => {
+					let cell_x: u32 = min(u32(point.x * f32(LIGHTMAP_GUIDE_SIDE)), LIGHTMAP_GUIDE_SIDE - 1);
+					let cell_y: u32 = min(u32(point.y * f32(LIGHTMAP_GUIDE_SIDE)), LIGHTMAP_GUIDE_SIDE - 1);
+					let cell: u32 = group * LIGHTMAP_GUIDE_CELLS + cell_y * LIGHTMAP_GUIDE_SIDE + cell_x;
+					lightmap_bake.lightmap_guide_cells[cell] = lightmap_bake.lightmap_guide_cells[cell] + dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+				}
+				false => {}
 			}
 			light_sum = light_sum + radiance * weight;
 		}
@@ -236,7 +296,10 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, lig
 		lightmap_bake.lightmap_accumulation[texel_index] = previous + vec4f(light_sum.x, light_sum.y, light_sum.z, backfaces);
 		lightmap_bake.lightmap_escapes[texel_index] = lightmap_bake.lightmap_escapes[texel_index] + escapes;
 	}
-	if (learning && sample_offset + lightmap_bake.lightmap_parameters.samples_per_batch >= learning_samples) {
-		lightmap_build_guide(lightmap_bake, group);
+	when learning && sample_offset + lightmap_bake.lightmap_parameters.samples_per_batch >= learning_samples {
+		true => {
+			lightmap_build_guide(lightmap_bake, group);
+		}
+		false => {}
 	}
 }

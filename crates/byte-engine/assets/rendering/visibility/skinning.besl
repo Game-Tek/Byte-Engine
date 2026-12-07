@@ -12,8 +12,11 @@ push_constant: push_constant {
 
 safe_normalize: fn(value: vec3f, fallback: vec3f) -> vec3f {
 	let length_squared: f32 = dot(value, value);
-	if (length_squared > 0.00000001) {
-		return value * inversesqrt(length_squared);
+	when length_squared > 0.00000001 {
+		true => {
+			return value * inversesqrt(length_squared);
+		}
+		false => {}
 	}
 	return fallback;
 }
@@ -31,8 +34,11 @@ dual_quaternion_translation: fn(real: vec4f, dual: vec4f) -> vec3f {
 
 antipodal_sign: fn(reference_rotation: vec4f, value: vec4f) -> f32 {
 	let alignment: f32 = dot(reference_rotation, value);
-	if (alignment < 0.0) {
-		return 0.0 - 1.0;
+	when alignment < 0.0 {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
 	}
 	return 1.0;
 }
@@ -41,24 +47,36 @@ antipodal_sign: fn(reference_rotation: vec4f, value: vec4f) -> f32 {
 // mapped to two UNORM16 components.
 encode_octahedral_normal: fn(normal: vec3f) -> vec2u16 {
 	let length: f32 = abs(normal.x) + abs(normal.y) + abs(normal.z);
-	if (length == 0.0) {
-		return vec2u16(32768, 32768);
+	when length == 0.0 {
+		true => {
+			return vec2u16(32768, 32768);
+		}
+		false => {}
 	}
 	let x: f32 = normal.x / length;
 	let y: f32 = normal.y / length;
-	if (normal.z < 0.0) {
-		// The lower hemisphere folds into the square's outer triangles, keeping each component's sign.
-		let sign_x: f32 = 1.0;
-		let sign_y: f32 = 1.0;
-		if (x < 0.0) {
-			sign_x = 0.0 - 1.0;
+	when normal.z < 0.0 {
+		true => {
+			// The lower hemisphere folds into the square's outer triangles, keeping each component's sign.
+			let sign_x: f32 = 1.0;
+			let sign_y: f32 = 1.0;
+			when x < 0.0 {
+				true => {
+					sign_x = 0.0 - 1.0;
+				}
+				false => {}
+			}
+			when y < 0.0 {
+				true => {
+					sign_y = 0.0 - 1.0;
+				}
+				false => {}
+			}
+			let folded_x: f32 = (1.0 - abs(y)) * sign_x;
+			y = (1.0 - abs(x)) * sign_y;
+			x = folded_x;
 		}
-		if (y < 0.0) {
-			sign_y = 0.0 - 1.0;
-		}
-		let folded_x: f32 = (1.0 - abs(y)) * sign_x;
-		y = (1.0 - abs(x)) * sign_y;
-		x = folded_x;
+		false => {}
 	}
 	return vec2u16(
 		u32(round(clamp(x * 0.5 + 0.5, 0.0, 1.0) * 65535.0)),
@@ -76,8 +94,11 @@ write_vertex: fn(skinning: Skinning, index: u32, position: vec3f, normal: vec3f)
 
 main: fn (input: StageInput, skinning: Skinning) -> void {
 	let local_vertex_index: u32 = input.thread_id.x;
-	if (local_vertex_index >= push_constant.vertex_count) {
-		return;
+	when local_vertex_index >= push_constant.vertex_count {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	let source_vertex_index: u32 = push_constant.source_vertex_base + local_vertex_index;
@@ -86,107 +107,141 @@ main: fn (input: StageInput, skinning: Skinning) -> void {
 	let joints: vec4u16 = skinning.source_joints[source_vertex_index];
 	let weights: vec4f = skinning.source_weights[source_vertex_index];
 	let destination_vertex_index: u32 = push_constant.destination_vertex_base + local_vertex_index;
-	if (
-		push_constant.palette_count == 0
+	when push_constant.palette_count == 0
 		|| (weights.x > 0.0 && u32(joints.x) >= push_constant.palette_count)
 		|| (weights.y > 0.0 && u32(joints.y) >= push_constant.palette_count)
 		|| (weights.z > 0.0 && u32(joints.z) >= push_constant.palette_count)
-		|| (weights.w > 0.0 && u32(joints.w) >= push_constant.palette_count)
-	) {
-		// Preserve legal output for malformed legacy assets instead of reading outside the matrix palette.
-		let fallback: vec3f = safe_normalize(source_normal, vec3f(0.0, 0.0, 1.0));
-		write_vertex(skinning, destination_vertex_index, source_position, fallback);
-		return;
+		|| (weights.w > 0.0 && u32(joints.w) >= push_constant.palette_count) {
+		true => {
+			// Preserve legal output for malformed legacy assets instead of reading outside the matrix palette.
+			let fallback: vec3f = safe_normalize(source_normal, vec3f(0.0, 0.0, 1.0));
+			write_vertex(skinning, destination_vertex_index, source_position, fallback);
+			return;
+		}
+		false => {}
 	}
 	// Zero-weight lanes may contain legacy sentinel indices. Redirect them before any palette access.
 	let joint0: u32 = 0;
 	let joint1: u32 = 0;
 	let joint2: u32 = 0;
 	let joint3: u32 = 0;
-	if (u32(joints.x) < push_constant.palette_count) {
-		joint0 = u32(joints.x);
+	when u32(joints.x) < push_constant.palette_count {
+		true => {
+			joint0 = u32(joints.x);
+		}
+		false => {}
 	}
-	if (u32(joints.y) < push_constant.palette_count) {
-		joint1 = u32(joints.y);
+	when u32(joints.y) < push_constant.palette_count {
+		true => {
+			joint1 = u32(joints.y);
+		}
+		false => {}
 	}
-	if (u32(joints.z) < push_constant.palette_count) {
-		joint2 = u32(joints.z);
+	when u32(joints.z) < push_constant.palette_count {
+		true => {
+			joint2 = u32(joints.z);
+		}
+		false => {}
 	}
-	if (u32(joints.w) < push_constant.palette_count) {
-		joint3 = u32(joints.w);
+	when u32(joints.w) < push_constant.palette_count {
+		true => {
+			joint3 = u32(joints.w);
+		}
+		false => {}
 	}
 	let total_weight: f32 = weights.x + weights.y + weights.z + weights.w;
 
 	let fallback_normal: vec3f = safe_normalize(source_normal, vec3f(0.0, 0.0, 1.0));
 	let position: vec4f = vec4f(source_position.x, source_position.y, source_position.z, 1.0);
 	let normal: vec3f = fallback_normal;
-	if (total_weight > 0.00000001) {
-		if (push_constant.palette_kind == 1) {
-			let dual0: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint0];
-			let dual1: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint1];
-			let dual2: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint2];
-			let dual3: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint3];
-			let reference_rotation: vec4f = dual0.real;
-			// The first joint with a meaningful weight sets the hemisphere the other rotations align to.
-			if (weights.x <= 0.00000001) {
-				if (weights.y > 0.00000001) {
-					reference_rotation = dual1.real;
-				} else if (weights.z > 0.00000001) {
-					reference_rotation = dual2.real;
-				} else if (weights.w > 0.00000001) {
-					reference_rotation = dual3.real;
+	when total_weight > 0.00000001 {
+		true => {
+			when push_constant.palette_kind == 1 {
+				true => {
+					let dual0: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint0];
+					let dual1: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint1];
+					let dual2: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint2];
+					let dual3: DualQuaternion = skinning.dual_quaternion_palette.values[push_constant.palette_base + joint3];
+					let reference_rotation: vec4f = dual0.real;
+					// The first joint with a meaningful weight sets the hemisphere the other rotations align to.
+					when weights.x <= 0.00000001 {
+						true => {
+							when weights.y > 0.00000001 {
+								true => {
+									reference_rotation = dual1.real;
+								}
+								false => when weights.z > 0.00000001 {
+									true => {
+										reference_rotation = dual2.real;
+									}
+									false => when weights.w > 0.00000001 {
+										true => {
+											reference_rotation = dual3.real;
+										}
+										false => {}
+									}
+								}
+							}
+						}
+						false => {}
+					}
+
+					let signed_weight0: f32 = weights.x * antipodal_sign(reference_rotation, dual0.real);
+					let signed_weight1: f32 = weights.y * antipodal_sign(reference_rotation, dual1.real);
+					let signed_weight2: f32 = weights.z * antipodal_sign(reference_rotation, dual2.real);
+					let signed_weight3: f32 = weights.w * antipodal_sign(reference_rotation, dual3.real);
+					let blended_real: vec4f = dual0.real * signed_weight0
+						+ dual1.real * signed_weight1
+						+ dual2.real * signed_weight2
+						+ dual3.real * signed_weight3;
+					let blended_dual: vec4f = dual0.dual * signed_weight0
+						+ dual1.dual * signed_weight1
+						+ dual2.dual * signed_weight2
+						+ dual3.dual * signed_weight3;
+					let real_length_squared: f32 = dot(blended_real, blended_real);
+					when real_length_squared > 0.00000001 {
+						true => {
+							let inverse_real_length: f32 = inversesqrt(real_length_squared);
+							let real: vec4f = blended_real * inverse_real_length;
+							let dual: vec4f = blended_dual * inverse_real_length;
+							let skinned_position: vec3f = rotate_by_quaternion(real, source_position)
+								+ dual_quaternion_translation(real, dual);
+							position = vec4f(skinned_position.x, skinned_position.y, skinned_position.z, 1.0);
+							normal = safe_normalize(rotate_by_quaternion(real, source_normal), fallback_normal);
+						}
+						false => {}
+					}
+				}
+				false => {
+					let matrix0: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint0];
+					let matrix1: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint1];
+					let matrix2: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint2];
+					let matrix3: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint3];
+					let inverse_total_weight: f32 = 1.0 / total_weight;
+					// Blend columns explicitly so every backend and the validation VM use the same affine matrix representation.
+					let blended_column0: vec3f = (
+						matrix0[0] * weights.x + matrix1[0] * weights.y + matrix2[0] * weights.z + matrix3[0] * weights.w
+					) * inverse_total_weight;
+					let blended_column1: vec3f = (
+						matrix0[1] * weights.x + matrix1[1] * weights.y + matrix2[1] * weights.z + matrix3[1] * weights.w
+					) * inverse_total_weight;
+					let blended_column2: vec3f = (
+						matrix0[2] * weights.x + matrix1[2] * weights.y + matrix2[2] * weights.z + matrix3[2] * weights.w
+					) * inverse_total_weight;
+					let blended_column3: vec3f = (
+						matrix0[3] * weights.x + matrix1[3] * weights.y + matrix2[3] * weights.z + matrix3[3] * weights.w
+					) * inverse_total_weight;
+					let matrix: mat4x3f = mat4x3f(blended_column0, blended_column1, blended_column2, blended_column3);
+					let skinned_position: vec3f = matrix * position;
+					position = vec4f(skinned_position.x, skinned_position.y, skinned_position.z, 1.0);
+					normal = safe_normalize(
+						transform_normal(matrix[0], matrix[1], matrix[2], source_normal),
+						fallback_normal
+					);
 				}
 			}
-
-			let signed_weight0: f32 = weights.x * antipodal_sign(reference_rotation, dual0.real);
-			let signed_weight1: f32 = weights.y * antipodal_sign(reference_rotation, dual1.real);
-			let signed_weight2: f32 = weights.z * antipodal_sign(reference_rotation, dual2.real);
-			let signed_weight3: f32 = weights.w * antipodal_sign(reference_rotation, dual3.real);
-			let blended_real: vec4f = dual0.real * signed_weight0
-				+ dual1.real * signed_weight1
-				+ dual2.real * signed_weight2
-				+ dual3.real * signed_weight3;
-			let blended_dual: vec4f = dual0.dual * signed_weight0
-				+ dual1.dual * signed_weight1
-				+ dual2.dual * signed_weight2
-				+ dual3.dual * signed_weight3;
-			let real_length_squared: f32 = dot(blended_real, blended_real);
-			if (real_length_squared > 0.00000001) {
-				let inverse_real_length: f32 = inversesqrt(real_length_squared);
-				let real: vec4f = blended_real * inverse_real_length;
-				let dual: vec4f = blended_dual * inverse_real_length;
-				let skinned_position: vec3f = rotate_by_quaternion(real, source_position)
-					+ dual_quaternion_translation(real, dual);
-				position = vec4f(skinned_position.x, skinned_position.y, skinned_position.z, 1.0);
-				normal = safe_normalize(rotate_by_quaternion(real, source_normal), fallback_normal);
-			}
-		} else {
-			let matrix0: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint0];
-			let matrix1: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint1];
-			let matrix2: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint2];
-			let matrix3: mat4x3f = skinning.matrix_palette.values[push_constant.palette_base + joint3];
-			let inverse_total_weight: f32 = 1.0 / total_weight;
-			// Blend columns explicitly so every backend and the validation VM use the same affine matrix representation.
-			let blended_column0: vec3f = (
-				matrix0[0] * weights.x + matrix1[0] * weights.y + matrix2[0] * weights.z + matrix3[0] * weights.w
-			) * inverse_total_weight;
-			let blended_column1: vec3f = (
-				matrix0[1] * weights.x + matrix1[1] * weights.y + matrix2[1] * weights.z + matrix3[1] * weights.w
-			) * inverse_total_weight;
-			let blended_column2: vec3f = (
-				matrix0[2] * weights.x + matrix1[2] * weights.y + matrix2[2] * weights.z + matrix3[2] * weights.w
-			) * inverse_total_weight;
-			let blended_column3: vec3f = (
-				matrix0[3] * weights.x + matrix1[3] * weights.y + matrix2[3] * weights.z + matrix3[3] * weights.w
-			) * inverse_total_weight;
-			let matrix: mat4x3f = mat4x3f(blended_column0, blended_column1, blended_column2, blended_column3);
-			let skinned_position: vec3f = matrix * position;
-			position = vec4f(skinned_position.x, skinned_position.y, skinned_position.z, 1.0);
-			normal = safe_normalize(
-				transform_normal(matrix[0], matrix[1], matrix[2], source_normal),
-				fallback_normal
-			);
 		}
+		false => {}
 	}
 
 	write_vertex(skinning, destination_vertex_index, vec3f(position.x, position.y, position.z), normal);

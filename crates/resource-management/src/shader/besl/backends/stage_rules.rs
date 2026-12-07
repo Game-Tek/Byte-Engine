@@ -11,6 +11,7 @@ const RAY_QUERIES_DOCS_PATH: &str = "reference/besl/intrinsics#ray-queries";
 const RAY_GENERATION_DOCS_PATH: &str = "reference/besl/intrinsics#ray-generation-stage";
 const CLOSEST_HIT_DOCS_PATH: &str = "reference/besl/intrinsics#closest-hit-stage";
 const INPUT_ATTACHMENTS_DOCS_PATH: &str = "reference/besl/interface#input-attachments";
+const BAIL_OUT_DOCS_PATH: &str = "reference/besl/language#bail-out-of-a-fragment";
 
 /// The calls that read compute invocation values, which ray tracing stages don't have.
 const COMPUTE_INVOCATION_INTRINSICS: [&str; 5] = [
@@ -32,6 +33,7 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 	};
 
 	validate_entry_point(program, stage, name, &main)?;
+	validate_bail_out(program, stage, name, &main)?;
 	if matches!(stage, Stages::ClosestHit) {
 		validate_closest_hit_descriptors(name, program)?;
 	}
@@ -48,6 +50,19 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 		violation.is_some()
 	});
 	violation.map_or(Ok(()), Err)
+}
+
+/// Rejects a `main` declared `-> T | ()` outside a fragment stage. The lexer lets only bailing functions bail out and
+/// call bailing functions, so with a non-bailing `main` no bail-out can run in another stage.
+fn validate_bail_out(program: &besl::Program, stage: Stages, name: &str, main: &besl::NodeId) -> Result<(), String> {
+	if matches!(stage, Stages::Fragment) || !matches!(program[main].node(), besl::Nodes::Function { bails: true, .. }) {
+		return Ok(());
+	}
+	Err(format!(
+		"{stage} shader `{name}` returns `| ()` from `main`. The most likely cause is fragment code moved into another stage, which has no fragment to bail out of. Remove `| ()` and the `return ();` statements, and skip the stage's work with a plain `return` instead. See {}.",
+		crate::online_docs_url(BAIL_OUT_DOCS_PATH),
+		stage = stage_name(stage),
+	))
 }
 
 /// Checks the signature that normalization leaves on a ray tracing `main`: a closest hit takes its payload and returns
@@ -206,14 +221,6 @@ fn code_violation(program: &besl::Program, stage: Stages, name: &str, node: &bes
 			}
 			call_violation(stage, name, call)
 		}
-		besl::Nodes::Expression(besl::Expressions::Discard) if matches!(stage, Stages::Tile { .. }) => Some(format!(
-			"Tile shader `{name}` uses `discard`. The most likely cause is fragment code moved into a tile shader, which has no fragment to discard. Remove `discard`, and skip the `write` instead. See {}.",
-			tile_docs()
-		)),
-		besl::Nodes::Expression(besl::Expressions::Discard) if stage.is_ray_tracing() => Some(format!(
-			"{stage_name} shader `{name}` uses `discard`. The most likely cause is fragment code moved into a ray tracing shader, which has no fragment to discard. Remove `discard`, and report the case in the payload instead. See {}.",
-			ray_tracing_docs()
-		)),
 		besl::Nodes::Workgroup {
 			name: storage, format, ..
 		} if matches!(stage, Stages::Tile { .. })
@@ -451,7 +458,19 @@ mod tests {
 				"main: fn () -> void { let id: vec2u = thread_id(); }",
 				"calls `thread_id`",
 			),
-			(Stages::RayGeneration, "main: fn () -> void { discard; }", "uses `discard`"),
+			(
+				Stages::RayGeneration,
+				"main: fn () -> void | () { return (); }",
+				"returns `| ()` from `main`",
+			),
+			(
+				Stages::Tile {
+					tile: 16,
+					local_size: utils::Extent::square(16),
+				},
+				"main: fn () -> void | () { return (); }",
+				"returns `| ()` from `main`",
+			),
 			(
 				Stages::RayGeneration,
 				"scratch: workgroup<f32, 4>; main: fn () -> void { scratch[0] = 1.0; }",

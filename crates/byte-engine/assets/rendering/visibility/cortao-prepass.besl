@@ -37,8 +37,11 @@ use ::byte_engine::rendering::visibility::layouts::cortao_prepass::*;
 main: fn (input: StageInput, screen_trace: ScreenTrace, cortao_set: CortaoPrepass) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(cortao_set.level_0);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 
 	let depth_extent: vec2u = texture_size(screen_trace.depth_pyramid);
@@ -46,43 +49,49 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, cortao_set: CortaoPrepas
 	// Zero marks the sky, in the packed image and in the stored normal.
 	let packed: u32 = 0;
 	let stored_normal: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	if (depth != 0.0) {
-		let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
-		let center_position: vec3f = view_position(screen_trace, pixel_f, depth);
-		let normal: vec3f = tangent_normal(
-			axis_tangent(
-				screen_trace,
-				pixel_f,
-				vec2f(1.0, 0.0),
-				center_position,
-				neighbor_depth(screen_trace, pixel, 1.0, 0.0, depth_extent),
-				neighbor_depth(screen_trace, pixel, -1.0, 0.0, depth_extent),
-				neighbor_depth(screen_trace, pixel, 2.0, 0.0, depth_extent),
-				neighbor_depth(screen_trace, pixel, -2.0, 0.0, depth_extent)
-			),
-			axis_tangent(
-				screen_trace,
-				pixel_f,
-				vec2f(0.0, 1.0),
-				center_position,
-				neighbor_depth(screen_trace, pixel, 0.0, 1.0, depth_extent),
-				neighbor_depth(screen_trace, pixel, 0.0, -1.0, depth_extent),
-				neighbor_depth(screen_trace, pixel, 0.0, 2.0, depth_extent),
-				neighbor_depth(screen_trace, pixel, 0.0, -2.0, depth_extent)
-			),
-			center_position
-		);
-		stored_normal = encode_stored_normal(normal);
+	when depth != 0.0 {
+		true => {
+			let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
+			let center_position: vec3f = view_position(screen_trace, pixel_f, depth);
+			let normal: vec3f = tangent_normal(
+				axis_tangent(
+					screen_trace,
+					pixel_f,
+					vec2f(1.0, 0.0),
+					center_position,
+					neighbor_depth(screen_trace, pixel, 1.0, 0.0, depth_extent),
+					neighbor_depth(screen_trace, pixel, -1.0, 0.0, depth_extent),
+					neighbor_depth(screen_trace, pixel, 2.0, 0.0, depth_extent),
+					neighbor_depth(screen_trace, pixel, -2.0, 0.0, depth_extent)
+				),
+				axis_tangent(
+					screen_trace,
+					pixel_f,
+					vec2f(0.0, 1.0),
+					center_position,
+					neighbor_depth(screen_trace, pixel, 0.0, 1.0, depth_extent),
+					neighbor_depth(screen_trace, pixel, 0.0, -1.0, depth_extent),
+					neighbor_depth(screen_trace, pixel, 0.0, 2.0, depth_extent),
+					neighbor_depth(screen_trace, pixel, 0.0, -2.0, depth_extent)
+				),
+				center_position
+			);
+			stored_normal = encode_stored_normal(normal);
 
-		// CORTAO's view space has its z axis toward the camera. Where the depths rebuild no normal, the surface is
-		// taken to face the camera.
-		let cortao_normal: vec3f = vec3f(normal.x, normal.y, -normal.z);
-		if (dot(normal, normal) == 0.0) {
-			cortao_normal = normalize(vec3f(-center_position.x, -center_position.y, center_position.z));
+			// CORTAO's view space has its z axis toward the camera. Where the depths rebuild no normal, the surface is
+			// taken to face the camera.
+			let cortao_normal: vec3f = vec3f(normal.x, normal.y, -normal.z);
+			when dot(normal, normal) == 0.0 {
+				true => {
+					cortao_normal = normalize(vec3f(-center_position.x, -center_position.y, center_position.z));
+				}
+				false => {}
+			}
+			let random: u32 = cortao_hash(cortao_seed(pixel) + cortao_set.parameters.random_seed);
+			let dither: vec2f = vec2f(f32(random & 65535), f32(random >> 16)) * (1.0 / 65535.0);
+			packed = (float_bits_to_uint(depth) & ~CORTAO_NORMAL_MASK) | cortao_pack_normal(cortao_normal, dither);
 		}
-		let random: u32 = cortao_hash(cortao_seed(pixel) + cortao_set.parameters.random_seed);
-		let dither: vec2f = vec2f(f32(random & 65535), f32(random >> 16)) * (1.0 / 65535.0);
-		packed = (float_bits_to_uint(depth) & ~CORTAO_NORMAL_MASK) | cortao_pack_normal(cortao_normal, dither);
+		false => {}
 	}
 	write_u32(cortao_set.level_0, pixel, packed);
 	write(cortao_set.normal_output, pixel, stored_normal);
@@ -98,17 +107,29 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, cortao_set: CortaoPrepas
 		let stops: u32 = ((coordinates.x ^ next.y ^ dither_x) | (coordinates.y ^ next.x ^ dither_y)) & 1;
 		coordinates = next;
 		level_extent = vec2u(max(level_extent.x >> 1, 1), max(level_extent.y >> 1, 1));
-		if (stops != 0 || coordinates.x >= level_extent.x || coordinates.y >= level_extent.y) {
-			return;
+		when stops != 0 || coordinates.x >= level_extent.x || coordinates.y >= level_extent.y {
+			true => {
+				return;
+			}
+			false => {}
 		}
-		if (level == 1) {
-			write_u32(cortao_set.level_1, coordinates, packed);
-		} else if (level == 2) {
-			write_u32(cortao_set.level_2, coordinates, packed);
-		} else if (level == 3) {
-			write_u32(cortao_set.level_3, coordinates, packed);
-		} else {
-			write_u32(cortao_set.level_4, coordinates, packed);
+		when level == 1 {
+			true => {
+				write_u32(cortao_set.level_1, coordinates, packed);
+			}
+			false => when level == 2 {
+				true => {
+					write_u32(cortao_set.level_2, coordinates, packed);
+				}
+				false => when level == 3 {
+					true => {
+						write_u32(cortao_set.level_3, coordinates, packed);
+					}
+					false => {
+						write_u32(cortao_set.level_4, coordinates, packed);
+					}
+				}
+			}
 		}
 	}
 }

@@ -83,8 +83,11 @@ surfel_history_texel: fn (surfel_temporal: SurfelTemporal, coordinate: vec2u) ->
 // saw this pixel's surface there, a depth within SURFEL_DISOCCLUSION_TOLERANCE of the reprojected point's `depth` and
 // a normal that agrees with `normal`, and zero elsewhere, which includes a texel left unread with no depth.
 surfel_history_weight: fn (texel: SurfelHistoryTexel, bilinear: f32, depth: f32, normal: vec3f) -> f32 {
-	if (texel.depth == 0.0 || abs(texel.depth - depth) > depth * SURFEL_DISOCCLUSION_TOLERANCE) {
-		return 0.0;
+	when texel.depth == 0.0 || abs(texel.depth - depth) > depth * SURFEL_DISOCCLUSION_TOLERANCE {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	return bilinear * normal_agreement(normal, decode_stored_normal(texel.normal));
 }
@@ -92,8 +95,11 @@ surfel_history_weight: fn (texel: SurfelHistoryTexel, bilinear: f32, depth: f32,
 // Returns `value` weighed by a history texel's `weight`, or nothing for a texel that doesn't count. The test, rather
 // than a product with zero, keeps out a NaN that an unwritten texel may hold.
 surfel_history_share: fn (value: vec4f, weight: f32) -> vec4f {
-	if (weight > 0.0) {
-		return value * weight;
+	when weight > 0.0 {
+		true => {
+			return value * weight;
+		}
+		false => {}
 	}
 	return vec4f(0.0, 0.0, 0.0, 0.0);
 }
@@ -119,75 +125,93 @@ surfel_temporal_reproject: fn (surfel_resolve: SurfelResolve, surfel_temporal: S
 	let clip: vec4f = surfel_resolve.surfel_resolve_parameters.current_view_to_previous_clip
 		* vec4f(position.x, position.y, position.z, 1.0);
 	// History is selected with a branch, not weighted by zero, because an unwritten history texel may hold NaN.
-	if (surfel_resolve.surfel_resolve_parameters.history_valid != 0 && clip.w > 0.0) {
-		// Both normals must use the previous camera's axes; w = 0 leaves out the camera's translation.
-		let previous_normal_4: vec4f = surfel_resolve.surfel_resolve_parameters.current_view_to_previous_view
-			* vec4f(normal.x, normal.y, normal.z, 0.0);
-		let previous_normal: vec3f = vec3f(previous_normal_4.x, previous_normal_4.y, previous_normal_4.z);
-		let uv: vec2f = vec2f(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
-		let history_position: vec2f = vec2f(uv.x * f32(extent.x) - 0.5, uv.y * f32(extent.y) - 0.5);
-		let base_x: f32 = floor(history_position.x);
-		let base_y: f32 = floor(history_position.y);
-		let fraction_x: f32 = history_position.x - base_x;
-		let fraction_y: f32 = history_position.y - base_y;
-		// Each tap's bilinear share, zero for a tap outside the image. A tap the reprojected point doesn't lean toward
-		// needs no fetches, which for a still camera is three of the four.
-		let left: f32 = if (base_x >= 0.0 && base_x < f32(extent.x)) { 1.0 - fraction_x } else { 0.0 };
-		let right: f32 = if (base_x + 1.0 >= 0.0 && base_x + 1.0 < f32(extent.x)) { fraction_x } else { 0.0 };
-		let top: f32 = if (base_y >= 0.0 && base_y < f32(extent.y)) { 1.0 - fraction_y } else { 0.0 };
-		let bottom: f32 = if (base_y + 1.0 >= 0.0 && base_y + 1.0 < f32(extent.y)) { fraction_y } else { 0.0 };
-		let bilinear: vec4f = vec4f(left * top, right * top, left * bottom, right * bottom);
-		// Every tap's fetches issue before any of them is read, so the taps' reads overlap instead of waiting on each
-		// other's depth and normal tests.
-		let x_0: u32 = u32(max(base_x, 0.0));
-		let x_1: u32 = u32(max(base_x + 1.0, 0.0));
-		let y_0: u32 = u32(max(base_y, 0.0));
-		let y_1: u32 = u32(max(base_y + 1.0, 0.0));
-		let empty: SurfelHistoryTexel = SurfelHistoryTexel(
-			vec4f(0.0, 0.0, 0.0, 0.0),
-			vec4f(0.0, 0.0, 0.0, 0.0),
-			0.0,
-			vec4f(0.0, 0.0, 0.0, 0.0)
-		);
-		let texel_0: SurfelHistoryTexel = empty;
-		let texel_1: SurfelHistoryTexel = empty;
-		let texel_2: SurfelHistoryTexel = empty;
-		let texel_3: SurfelHistoryTexel = empty;
-		if (bilinear.x >= 0.001) {
-			texel_0 = surfel_history_texel(surfel_temporal, vec2u(x_0, y_0));
+	when surfel_resolve.surfel_resolve_parameters.history_valid != 0 && clip.w > 0.0 {
+		true => {
+			// Both normals must use the previous camera's axes; w = 0 leaves out the camera's translation.
+			let previous_normal_4: vec4f = surfel_resolve.surfel_resolve_parameters.current_view_to_previous_view
+				* vec4f(normal.x, normal.y, normal.z, 0.0);
+			let previous_normal: vec3f = vec3f(previous_normal_4.x, previous_normal_4.y, previous_normal_4.z);
+			let uv: vec2f = vec2f(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
+			let history_position: vec2f = vec2f(uv.x * f32(extent.x) - 0.5, uv.y * f32(extent.y) - 0.5);
+			let base_x: f32 = floor(history_position.x);
+			let base_y: f32 = floor(history_position.y);
+			let fraction_x: f32 = history_position.x - base_x;
+			let fraction_y: f32 = history_position.y - base_y;
+			// Each tap's bilinear share, zero for a tap outside the image. A tap the reprojected point doesn't lean toward
+			// needs no fetches, which for a still camera is three of the four.
+			let left: f32 = when base_x >= 0.0 && base_x < f32(extent.x) { true => { 1.0 - fraction_x } false => { 0.0 } };
+			let right: f32 = when base_x + 1.0 >= 0.0 && base_x + 1.0 < f32(extent.x) { true => { fraction_x } false => { 0.0 } };
+			let top: f32 = when base_y >= 0.0 && base_y < f32(extent.y) { true => { 1.0 - fraction_y } false => { 0.0 } };
+			let bottom: f32 = when base_y + 1.0 >= 0.0 && base_y + 1.0 < f32(extent.y) { true => { fraction_y } false => { 0.0 } };
+			let bilinear: vec4f = vec4f(left * top, right * top, left * bottom, right * bottom);
+			// Every tap's fetches issue before any of them is read, so the taps' reads overlap instead of waiting on each
+			// other's depth and normal tests.
+			let x_0: u32 = u32(max(base_x, 0.0));
+			let x_1: u32 = u32(max(base_x + 1.0, 0.0));
+			let y_0: u32 = u32(max(base_y, 0.0));
+			let y_1: u32 = u32(max(base_y + 1.0, 0.0));
+			let empty: SurfelHistoryTexel = SurfelHistoryTexel(
+				vec4f(0.0, 0.0, 0.0, 0.0),
+				vec4f(0.0, 0.0, 0.0, 0.0),
+				0.0,
+				vec4f(0.0, 0.0, 0.0, 0.0)
+			);
+			let texel_0: SurfelHistoryTexel = empty;
+			let texel_1: SurfelHistoryTexel = empty;
+			let texel_2: SurfelHistoryTexel = empty;
+			let texel_3: SurfelHistoryTexel = empty;
+			when bilinear.x >= 0.001 {
+				true => {
+					texel_0 = surfel_history_texel(surfel_temporal, vec2u(x_0, y_0));
+				}
+				false => {}
+			}
+			when bilinear.y >= 0.001 {
+				true => {
+					texel_1 = surfel_history_texel(surfel_temporal, vec2u(x_1, y_0));
+				}
+				false => {}
+			}
+			when bilinear.z >= 0.001 {
+				true => {
+					texel_2 = surfel_history_texel(surfel_temporal, vec2u(x_0, y_1));
+				}
+				false => {}
+			}
+			when bilinear.w >= 0.001 {
+				true => {
+					texel_3 = surfel_history_texel(surfel_temporal, vec2u(x_1, y_1));
+				}
+				false => {}
+			}
+			let weight_0: f32 = surfel_history_weight(texel_0, bilinear.x, clip.w, previous_normal);
+			let weight_1: f32 = surfel_history_weight(texel_1, bilinear.y, clip.w, previous_normal);
+			let weight_2: f32 = surfel_history_weight(texel_2, bilinear.z, clip.w, previous_normal);
+			let weight_3: f32 = surfel_history_weight(texel_3, bilinear.w, clip.w, previous_normal);
+			let light_sum: vec4f = surfel_history_share(texel_0.light, weight_0)
+				+ surfel_history_share(texel_1.light, weight_1)
+				+ surfel_history_share(texel_2.light, weight_2)
+				+ surfel_history_share(texel_3.light, weight_3);
+			// The weights' confidence and variance.
+			let weights_sum: vec4f = surfel_history_share(texel_0.weights, weight_0)
+				+ surfel_history_share(texel_1.weights, weight_1)
+				+ surfel_history_share(texel_2.weights, weight_2)
+				+ surfel_history_share(texel_3.weights, weight_3);
+			let total: f32 = weight_0 + weight_1 + weight_2 + weight_3;
+			when total > 0.001 {
+				true => {
+					// Both the light and its variance move to this frame's exposure. Alpha stays the hit fraction.
+					let ratio: f32 = surfel_resolve.surfel_resolve_parameters.history_exposure_ratio;
+					let light: vec4f = light_sum * (1.0 / total);
+					history = vec4f(light.x * ratio, light.y * ratio, light.z * ratio, light.w);
+					history_variance = weights_sum.y / total * ratio * ratio;
+					// Texels that saw another surface carry no confidence, so a partly valid history counts for less.
+					history_confidence = weights_sum.x;
+				}
+				false => {}
+			}
 		}
-		if (bilinear.y >= 0.001) {
-			texel_1 = surfel_history_texel(surfel_temporal, vec2u(x_1, y_0));
-		}
-		if (bilinear.z >= 0.001) {
-			texel_2 = surfel_history_texel(surfel_temporal, vec2u(x_0, y_1));
-		}
-		if (bilinear.w >= 0.001) {
-			texel_3 = surfel_history_texel(surfel_temporal, vec2u(x_1, y_1));
-		}
-		let weight_0: f32 = surfel_history_weight(texel_0, bilinear.x, clip.w, previous_normal);
-		let weight_1: f32 = surfel_history_weight(texel_1, bilinear.y, clip.w, previous_normal);
-		let weight_2: f32 = surfel_history_weight(texel_2, bilinear.z, clip.w, previous_normal);
-		let weight_3: f32 = surfel_history_weight(texel_3, bilinear.w, clip.w, previous_normal);
-		let light_sum: vec4f = surfel_history_share(texel_0.light, weight_0)
-			+ surfel_history_share(texel_1.light, weight_1)
-			+ surfel_history_share(texel_2.light, weight_2)
-			+ surfel_history_share(texel_3.light, weight_3);
-		// The weights' confidence and variance.
-		let weights_sum: vec4f = surfel_history_share(texel_0.weights, weight_0)
-			+ surfel_history_share(texel_1.weights, weight_1)
-			+ surfel_history_share(texel_2.weights, weight_2)
-			+ surfel_history_share(texel_3.weights, weight_3);
-		let total: f32 = weight_0 + weight_1 + weight_2 + weight_3;
-		if (total > 0.001) {
-			// Both the light and its variance move to this frame's exposure. Alpha stays the hit fraction.
-			let ratio: f32 = surfel_resolve.surfel_resolve_parameters.history_exposure_ratio;
-			let light: vec4f = light_sum * (1.0 / total);
-			history = vec4f(light.x * ratio, light.y * ratio, light.z * ratio, light.w);
-			history_variance = weights_sum.y / total * ratio * ratio;
-			// Texels that saw another surface carry no confidence, so a partly valid history counts for less.
-			history_confidence = weights_sum.x;
-		}
+		false => {}
 	}
 	return SurfelHistory(history, history_confidence, history_variance);
 }
@@ -202,32 +226,41 @@ surfel_temporal_blend: fn (surfel_temporal: SurfelTemporal, pixel: vec2u, reproj
 
 	let estimate_luma: f32 = surfel_temporal_luma(estimate);
 	let history_luma: f32 = surfel_temporal_luma(history);
-	if (history_confidence > 0.0 && confidence > 0.0) {
-		let deviation: f32 = sqrt(max(history_variance, 0.0))
-			+ SURFEL_CHANGE_RELATIVE_FLOOR * history_luma
-			+ SURFEL_CHANGE_ABSOLUTE_FLOOR;
-		let change: f32 = smoothstep(
-			SURFEL_CHANGE_START,
-			SURFEL_CHANGE_FULL,
-			abs(estimate_luma - history_luma) / deviation
-		);
-		history_confidence = mix(history_confidence, min(history_confidence, 1.0), change * confidence);
+	when history_confidence > 0.0 && confidence > 0.0 {
+		true => {
+			let deviation: f32 = sqrt(max(history_variance, 0.0))
+				+ SURFEL_CHANGE_RELATIVE_FLOOR * history_luma
+				+ SURFEL_CHANGE_ABSOLUTE_FLOOR;
+			let change: f32 = smoothstep(
+				SURFEL_CHANGE_START,
+				SURFEL_CHANGE_FULL,
+				abs(estimate_luma - history_luma) / deviation
+			);
+			history_confidence = mix(history_confidence, min(history_confidence, 1.0), change * confidence);
+		}
+		false => {}
 	}
 	history_confidence = min(history_confidence, SURFEL_HISTORY_LIMIT);
 
 	let accumulated: f32 = history_confidence + confidence;
-	if (accumulated < 0.0001) {
-		// Neither this frame nor the history knows the pixel's light; the spatial pass fills it.
-		write(surfel_temporal.surfel_history_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		write(surfel_temporal.surfel_weights_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
+	when accumulated < 0.0001 {
+		true => {
+			// Neither this frame nor the history knows the pixel's light; the spatial pass fills it.
+			write(surfel_temporal.surfel_history_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(surfel_temporal.surfel_weights_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 	let blended: vec4f = (history * history_confidence + estimate * confidence) * (1.0 / accumulated);
 	// The luminance's variance around the blend: Welford's update, each frame weighed by its confidence.
 	let variance: f32 = (history_variance * history_confidence
 		+ confidence * (estimate_luma - history_luma) * (estimate_luma - surfel_temporal_luma(blended))) / accumulated;
-	if (history_confidence == 0.0) {
-		variance = SURFEL_FIRST_DEVIATION * SURFEL_FIRST_DEVIATION * estimate_luma * estimate_luma;
+	when history_confidence == 0.0 {
+		true => {
+			variance = SURFEL_FIRST_DEVIATION * SURFEL_FIRST_DEVIATION * estimate_luma * estimate_luma;
+		}
+		false => {}
 	}
 	write(surfel_temporal.surfel_history_output, pixel, blended);
 	write(surfel_temporal.surfel_weights_output, pixel, vec4f(accumulated, max(variance, 0.0), 0.0, 0.0));

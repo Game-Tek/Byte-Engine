@@ -15,12 +15,18 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 	let group: u32 = threadgroup_position();
 	let lane: u32 = input.thread_idx;
 	let entry: u32 = group * WORK_GROUP_ENTRIES + lane;
-	if (entry >= push_constant.entry_count) {
-		return;
+	when entry >= push_constant.entry_count {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let items: u32 = work_build.entry_items[entry];
-	if (items == 0) {
-		return;
+	when items == 0 {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	// The entry's items follow those of the group's earlier entries.
 	let chunk: u32 = 0;
@@ -36,14 +42,20 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 	// Each chunk item names 32 of the instance's meshlets, and each shared item one.
 	for (let index: u32 = 0; index < (items & 65535); index = index + 1) {
 		let item: u32 = first.x + chunk + index;
-		if (item < push_constant.capacity) {
-			work_build.work_items[item] = (instance << 7) | index;
+		when item < push_constant.capacity {
+			true => {
+				work_build.work_items[item] = (instance << 7) | index;
+			}
+			false => {}
 		}
 	}
 	for (let index: u32 = 0; index < (items >> 16); index = index + 1) {
 		let item: u32 = first.y + shared + index;
-		if (item < push_constant.capacity) {
-			work_build.work_items[item] = (instance << 7) | index;
+		when item < push_constant.capacity {
+			true => {
+				work_build.work_items[item] = (instance << 7) | index;
+			}
+			false => {}
 		}
 	}
 }

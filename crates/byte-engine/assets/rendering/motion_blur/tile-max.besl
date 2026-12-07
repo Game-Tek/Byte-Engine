@@ -28,9 +28,12 @@ main: fn (input: StageInput) -> void {
 	let longest: vec2f = vec2f(0.0, 0.0);
 	for (let index: u32 = 0; index < 4; index = index + 1) {
 		let pixel: vec2u = first + vec2u(index % 2, index / 2);
-		if (pixel.x < extent.x && pixel.y < extent.y) {
-			let motion: vec2f = output_motion(fetch(velocity_texture, render_pixel(pixel, render_scale)), render_scale);
-			longest = longer(longest, blur_vector(motion, parameters.shutter_fraction, parameters.max_radius));
+		when pixel.x < extent.x && pixel.y < extent.y {
+			true => {
+				let motion: vec2f = output_motion(fetch(velocity_texture, render_pixel(pixel, render_scale)), render_scale);
+				longest = longer(longest, blur_vector(motion, parameters.shutter_fraction, parameters.max_radius));
+			}
+			false => {}
 		}
 	}
 	// Each step takes the longer of this lane's blur and the one 1, 2, 4, then 8 lanes away, so every lane of a row of
@@ -39,18 +42,24 @@ main: fn (input: StageInput) -> void {
 	longest = longer(longest, vec2f(subgroup_shuffle_xor_f32(longest.x, 2), subgroup_shuffle_xor_f32(longest.y, 2)));
 	longest = longer(longest, vec2f(subgroup_shuffle_xor_f32(longest.x, 4), subgroup_shuffle_xor_f32(longest.y, 4)));
 	longest = longer(longest, vec2f(subgroup_shuffle_xor_f32(longest.x, 8), subgroup_shuffle_xor_f32(longest.y, 8)));
-	if (lane % LANES_PER_ROW == 0) {
-		row_longest[lane / LANES_PER_ROW] = longest;
+	when lane % LANES_PER_ROW == 0 {
+		true => {
+			row_longest[lane / LANES_PER_ROW] = longest;
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
-	if (lane == 0) {
-		let tile_longest: vec2f = row_longest[0];
-		for (let row: u32 = 1; row < LANES_PER_ROW; row = row + 1) {
-			tile_longest = longer(tile_longest, row_longest[row]);
+	when lane == 0 {
+		true => {
+			let tile_longest: vec2f = row_longest[0];
+			for (let row: u32 = 1; row < LANES_PER_ROW; row = row + 1) {
+				tile_longest = longer(tile_longest, row_longest[row]);
+			}
+			// Lane 0's thread is the workgroup's first, whose pixels start the tile.
+			let tile: vec2u = input.thread_id / vec2u(LANES_PER_ROW, LANES_PER_ROW);
+			tile_max.values[tile.y * parameters.tiles.x + tile.x] = tile_longest;
 		}
-		// Lane 0's thread is the workgroup's first, whose pixels start the tile.
-		let tile: vec2u = input.thread_id / vec2u(LANES_PER_ROW, LANES_PER_ROW);
-		tile_max.values[tile.y * parameters.tiles.x + tile.x] = tile_longest;
+		false => {}
 	}
 }

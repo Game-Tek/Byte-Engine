@@ -12,7 +12,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-use besl::parser::{MatchArm, MatchPattern, Node};
+use besl::parser::{Node, TypeName, WhenArm, WhenPattern};
 use resource_management::formats::bemx;
 use resource_management::parameters::Parameters;
 use resource_management::resource::storage_backend::Query;
@@ -317,7 +317,7 @@ impl VisibilityShaderGenerator {
 		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
 		let arm_patterns = || {
 			arms.iter()
-				.map(|arm| MatchPattern::Literal {
+				.map(|arm| WhenPattern::Literal {
 					value: arm.key,
 					negative: false,
 				})
@@ -361,16 +361,16 @@ impl VisibilityShaderGenerator {
 			// other one leaves before it reconstructs its surface.
 			let mut membership = Vec::new();
 			if !arms.is_empty() {
-				membership.push(MatchArm {
+				membership.push(WhenArm {
 					patterns: arm_patterns(),
 					statements: Vec::new(),
 				});
 			}
-			membership.push(MatchArm {
-				patterns: vec![MatchPattern::Wildcard],
-				statements: parse_besl_statements(DISCARD_SOURCE),
+			membership.push(WhenArm {
+				patterns: vec![WhenPattern::Wildcard],
+				statements: parse_besl_statements(BAIL_SOURCE),
 			});
-			statements.push(Node::r#match(Node::member_expression("material_arm"), membership));
+			statements.push(Node::when(Node::member_expression("material_arm"), membership));
 		}
 		// Texture coordinates and the tangent frame are reconstructed once, before the arms, for every arm that reads them.
 		statements.extend(material_surface_statements(features, transparent));
@@ -383,8 +383,8 @@ impl VisibilityShaderGenerator {
 			let mut arm_statements = static_value_declarations(arm)?;
 			arm_statements.extend(body);
 			arm_statements.extend(material_normal_statements(features));
-			material_arms.push(MatchArm {
-				patterns: vec![MatchPattern::Literal {
+			material_arms.push(WhenArm {
+				patterns: vec![WhenPattern::Literal {
 					value: arm.key,
 					negative: false,
 				}],
@@ -392,18 +392,18 @@ impl VisibilityShaderGenerator {
 			});
 		}
 		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
-		// Deferred opaque surface shaders omit `discard` so hardware Early-Z stays active without helper-lane kill.
-		material_arms.push(MatchArm {
-			patterns: vec![MatchPattern::Wildcard],
+		// Deferred opaque surface shaders never bail out, so hardware Early-Z stays active without helper-lane kill.
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Wildcard],
 			statements: if transparent {
-				parse_besl_statements(DISCARD_SOURCE)
+				parse_besl_statements(BAIL_SOURCE)
 			} else if surface_shader {
 				Vec::new()
 			} else {
 				vec![Node::return_void()]
 			},
 		});
-		statements.push(Node::r#match(Node::member_expression("material_arm"), material_arms));
+		statements.push(Node::when(Node::member_expression("material_arm"), material_arms));
 		// Decals change the material's outputs before the surface resolve reads the albedo and the G-buffer packs them.
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DECALS_SOURCE));
@@ -424,7 +424,13 @@ impl VisibilityShaderGenerator {
 		};
 		visibility_features.remove_left_out_code(&mut statements);
 
-		let main = Node::function("main", params, "void", statements);
+		// Only the transparent shaders bail out, of the fragments whose arm the other one holds.
+		let return_type = if transparent {
+			TypeName::Bailing(Box::new(TypeName::Named("void")))
+		} else {
+			TypeName::Named("void")
+		};
+		let main = Node::function("main", params, return_type, statements);
 		let (layers, module_paths, scope): (&[(&str, &str)], &[&str], _) = if transparent {
 			(&FORWARD_LAYERS, &FORWARD_MODULES, &self.forward_scope)
 		} else {
@@ -513,8 +519,8 @@ impl VisibilityShaderGenerator {
 			statements.extend(
 				material::coverage_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
 			);
-			material_arms.push(MatchArm {
-				patterns: vec![MatchPattern::Literal {
+			material_arms.push(WhenArm {
+				patterns: vec![WhenPattern::Literal {
 					value: arm.key,
 					negative: false,
 				}],
@@ -522,8 +528,8 @@ impl VisibilityShaderGenerator {
 			});
 		}
 		// The runtime draws a masked material only once both coverage shaders hold its arm, so no fragment reaches this one.
-		material_arms.push(MatchArm {
-			patterns: vec![MatchPattern::Wildcard],
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Wildcard],
 			statements: Vec::new(),
 		});
 
@@ -533,7 +539,7 @@ impl VisibilityShaderGenerator {
 		*name = "main";
 		statements.insert(
 			COVERAGE_ARMS_POSITION,
-			Node::r#match(Node::member_expression("coverage_arm"), material_arms),
+			Node::when(Node::member_expression("coverage_arm"), material_arms),
 		);
 
 		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
@@ -562,8 +568,8 @@ impl VisibilityShaderGenerator {
 			statements.extend(
 				material::displacement_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
 			);
-			material_arms.push(MatchArm {
-				patterns: vec![MatchPattern::Literal {
+			material_arms.push(WhenArm {
+				patterns: vec![WhenPattern::Literal {
 					value: arm.key,
 					negative: false,
 				}],
@@ -572,8 +578,8 @@ impl VisibilityShaderGenerator {
 		}
 		// The runtime moves an instance only once the published shader holds its material's arm, so no vertex reaches
 		// this one; it would keep the rest position.
-		material_arms.push(MatchArm {
-			patterns: vec![MatchPattern::Wildcard],
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Wildcard],
 			statements: Vec::new(),
 		});
 
@@ -583,7 +589,7 @@ impl VisibilityShaderGenerator {
 		*name = "main";
 		statements.insert(
 			DISPLACEMENT_ARMS_POSITION,
-			Node::r#match(
+			Node::when(
 				Node::accessor(
 					Node::member_expression("dispatch"),
 					Node::member_expression("displacement_arm"),

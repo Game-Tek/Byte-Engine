@@ -33,16 +33,22 @@ SMAA_EDGE_TILE_SIZE: const u32 = 361;
 cached_texels: workgroup<vec4f, 361>;
 
 clamp_subtract: fn(value: u32, offset: u32) -> u32 {
-	if (value < offset) {
-		return 0;
+	when value < offset {
+		true => {
+			return 0;
+		}
+		false => {}
 	}
 	return value - offset;
 }
 
 clamp_add: fn(value: u32, offset: u32, extent: u32) -> u32 {
 	let maximum: u32 = extent - 1;
-	if (offset > maximum - value) {
-		return maximum;
+	when offset > maximum - value {
+		true => {
+			return maximum;
+		}
+		false => {}
 	}
 	return value + offset;
 }
@@ -68,16 +74,22 @@ color_delta: fn(a: vec4f, b: vec4f) -> f32 {
 // the larger one. A ratio test reads the same on reverse-Z depth, which is proportional to 1 / z, as on linear depth,
 // so it needs no near or far plane. Two texels at depth 0, the background or a sink without depth, never pass it.
 edge_threshold: fn(a: vec4f, b: vec4f) -> f32 {
-	if (abs(a.w - b.w) > SMAA_PREDICATION_THRESHOLD * max(a.w, b.w)) {
-		return SMAA_EDGE_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH);
+	when abs(a.w - b.w) > SMAA_PREDICATION_THRESHOLD * max(a.w, b.w) {
+		true => {
+			return SMAA_EDGE_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH);
+		}
+		false => {}
 	}
 	return SMAA_EDGE_THRESHOLD;
 }
 
 // Maps a shared-tile coordinate to the clamped source coordinate it caches.
 tile_coordinate: fn(origin: u32, local: u32, halo: u32, extent: u32) -> u32 {
-	if (local < halo) {
-		return clamp_subtract(origin, halo - local);
+	when local < halo {
+		true => {
+			return clamp_subtract(origin, halo - local);
+		}
+		false => {}
 	}
 	return clamp_add(origin, local - halo, extent);
 }
@@ -105,15 +117,21 @@ main: fn(input: StageInput) -> void {
 		let color: vec3f = source_color(source_coordinate);
 		// Without predication every texel caches depth 0, which never forms a depth edge.
 		let texel_depth: f32 = 0.0;
-		if (push_constant.predicated != 0) {
-			texel_depth = fetch(depth, source_coordinate).x;
+		when push_constant.predicated != 0 {
+			true => {
+				texel_depth = fetch(depth, source_coordinate).x;
+			}
+			false => {}
 		}
 		cached_texels[index] = vec4f(color.x, color.y, color.z, texel_depth);
 	}
 	workgroup_barrier();
 
-	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
-		return;
+	when coordinate.x >= extent.x || coordinate.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let local: vec2u = coordinate - workgroup_origin + vec2u(SMAA_EDGE_HALO_LEFT_TOP, SMAA_EDGE_HALO_LEFT_TOP);
 	let center: vec4f = cached_texel_at(local);
@@ -131,11 +149,17 @@ main: fn(input: StageInput) -> void {
 	maximum_delta = max(maximum_delta, max(far_west_delta, far_north_delta));
 	let west: f32 = 0.0;
 	let north: f32 = 0.0;
-	if (west_delta >= edge_threshold(center, left) && SMAA_LOCAL_CONTRAST_FACTOR * west_delta >= maximum_delta) {
-		west = 1.0;
+	when west_delta >= edge_threshold(center, left) && SMAA_LOCAL_CONTRAST_FACTOR * west_delta >= maximum_delta {
+		true => {
+			west = 1.0;
+		}
+		false => {}
 	}
-	if (north_delta >= edge_threshold(center, top) && SMAA_LOCAL_CONTRAST_FACTOR * north_delta >= maximum_delta) {
-		north = 1.0;
+	when north_delta >= edge_threshold(center, top) && SMAA_LOCAL_CONTRAST_FACTOR * north_delta >= maximum_delta {
+		true => {
+			north = 1.0;
+		}
+		false => {}
 	}
 
 	// The RG8 target stores the west edge in red and the north edge in green, so bilinear filtering blends each alone.

@@ -32,8 +32,11 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	// An inclusive scan of the thread totals, as in the group pass.
 	for (let distance: u32 = 1; distance < SURFEL_SCAN_WORKGROUP_SIZE; distance = distance * 2) {
 		let earlier: u32 = 0;
-		if (thread >= distance) {
-			earlier = thread_totals[thread - distance];
+		when thread >= distance {
+			true => {
+				earlier = thread_totals[thread - distance];
+			}
+			false => {}
 		}
 		workgroup_barrier();
 		thread_totals[thread] = thread_totals[thread] + earlier;
@@ -48,42 +51,45 @@ main: fn (input: StageInput, surfel_gi_set: SurfelGi) -> void {
 	}
 	workgroup_barrier();
 
-	if (thread == 0) {
-		// The group pass left each element's offset inside its group; adding its group's offset finishes it.
-		let cells_end: u32 = SURFEL_CELL_COUNT;
-		let priority_end: u32 = SURFEL_CELL_COUNT + capacity;
-		let regular_end: u32 = SURFEL_CELL_COUNT + capacity * 2;
-		let cell_entries: u32 = surfel_gi_set.surfel_scan[cells_end] + surfel_gi_set.surfel_scan_partials[cells_end / SURFEL_SCAN_GROUP_ELEMENTS];
-		let priority_total: u32 = surfel_gi_set.surfel_scan[priority_end]
-			+ surfel_gi_set.surfel_scan_partials[priority_end / SURFEL_SCAN_GROUP_ELEMENTS];
-		let regular_total: u32 = surfel_gi_set.surfel_scan[regular_end]
-			+ surfel_gi_set.surfel_scan_partials[regular_end / SURFEL_SCAN_GROUP_ELEMENTS];
-		let priority_wanted: u32 = priority_total - cell_entries;
-		let regular_wanted: u32 = regular_total - priority_total;
-		surfel_gi_set.surfel_pool.cell_entries = cell_entries;
+	when thread == 0 {
+		true => {
+			// The group pass left each element's offset inside its group; adding its group's offset finishes it.
+			let cells_end: u32 = SURFEL_CELL_COUNT;
+			let priority_end: u32 = SURFEL_CELL_COUNT + capacity;
+			let regular_end: u32 = SURFEL_CELL_COUNT + capacity * 2;
+			let cell_entries: u32 = surfel_gi_set.surfel_scan[cells_end] + surfel_gi_set.surfel_scan_partials[cells_end / SURFEL_SCAN_GROUP_ELEMENTS];
+			let priority_total: u32 = surfel_gi_set.surfel_scan[priority_end]
+				+ surfel_gi_set.surfel_scan_partials[priority_end / SURFEL_SCAN_GROUP_ELEMENTS];
+			let regular_total: u32 = surfel_gi_set.surfel_scan[regular_end]
+				+ surfel_gi_set.surfel_scan_partials[regular_end / SURFEL_SCAN_GROUP_ELEMENTS];
+			let priority_wanted: u32 = priority_total - cell_entries;
+			let regular_wanted: u32 = regular_total - priority_total;
+			surfel_gi_set.surfel_pool.cell_entries = cell_entries;
 
-		// Each class's last window ended at its cursor plus its rays. Surfels come and go between frames, so a window
-		// lands near the rays that waited longest rather than exactly on them.
-		let budget: u32 = surfel_gi_set.surfel_parameters.ray_budget;
-		let priority_share: u32 = u32(f32(budget) * SURFEL_PRIORITY_SHARE);
-		let priority_rays: u32 = min(priority_wanted, max(priority_share, budget - min(budget, regular_wanted)));
-		let regular_rays: u32 = min(regular_wanted, budget - priority_rays);
-		surfel_gi_set.surfel_pool.priority_cursor = surfel_next_cursor(
-			surfel_gi_set.surfel_pool.priority_cursor,
-			surfel_gi_set.surfel_pool.priority_rays,
-			priority_wanted
-		);
-		surfel_gi_set.surfel_pool.regular_cursor = surfel_next_cursor(surfel_gi_set.surfel_pool.regular_cursor, surfel_gi_set.surfel_pool.regular_rays, regular_wanted);
-		surfel_gi_set.surfel_pool.priority_wanted = priority_wanted;
-		surfel_gi_set.surfel_pool.priority_rays = priority_rays;
-		surfel_gi_set.surfel_pool.regular_wanted = regular_wanted;
-		surfel_gi_set.surfel_pool.regular_rays = regular_rays;
+			// Each class's last window ended at its cursor plus its rays. Surfels come and go between frames, so a window
+			// lands near the rays that waited longest rather than exactly on them.
+			let budget: u32 = surfel_gi_set.surfel_parameters.ray_budget;
+			let priority_share: u32 = u32(f32(budget) * SURFEL_PRIORITY_SHARE);
+			let priority_rays: u32 = min(priority_wanted, max(priority_share, budget - min(budget, regular_wanted)));
+			let regular_rays: u32 = min(regular_wanted, budget - priority_rays);
+			surfel_gi_set.surfel_pool.priority_cursor = surfel_next_cursor(
+				surfel_gi_set.surfel_pool.priority_cursor,
+				surfel_gi_set.surfel_pool.priority_rays,
+				priority_wanted
+			);
+			surfel_gi_set.surfel_pool.regular_cursor = surfel_next_cursor(surfel_gi_set.surfel_pool.regular_cursor, surfel_gi_set.surfel_pool.regular_rays, regular_wanted);
+			surfel_gi_set.surfel_pool.priority_wanted = priority_wanted;
+			surfel_gi_set.surfel_pool.priority_rays = priority_rays;
+			surfel_gi_set.surfel_pool.regular_wanted = regular_wanted;
+			surfel_gi_set.surfel_pool.regular_rays = regular_rays;
 
-		surfel_gi_set.surfel_pool.last_alive = atomic_exchange(surfel_gi_set.surfel_pool.alive, 0);
-		surfel_gi_set.surfel_pool.last_recycled = atomic_exchange(surfel_gi_set.surfel_pool.recycled, 0);
-		surfel_gi_set.surfel_pool.last_spawned = atomic_exchange(surfel_gi_set.surfel_pool.spawned, 0);
-		surfel_gi_set.surfel_pool.last_lost = atomic_exchange(surfel_gi_set.surfel_pool.lost, 0);
-		surfel_gi_set.surfel_pool.last_hit_spawns = atomic_exchange(surfel_gi_set.surfel_pool.hit_spawns, 0);
-		surfel_gi_set.surfel_pool.last_bounced = atomic_exchange(surfel_gi_set.surfel_pool.bounced, 0);
+			surfel_gi_set.surfel_pool.last_alive = atomic_exchange(surfel_gi_set.surfel_pool.alive, 0);
+			surfel_gi_set.surfel_pool.last_recycled = atomic_exchange(surfel_gi_set.surfel_pool.recycled, 0);
+			surfel_gi_set.surfel_pool.last_spawned = atomic_exchange(surfel_gi_set.surfel_pool.spawned, 0);
+			surfel_gi_set.surfel_pool.last_lost = atomic_exchange(surfel_gi_set.surfel_pool.lost, 0);
+			surfel_gi_set.surfel_pool.last_hit_spawns = atomic_exchange(surfel_gi_set.surfel_pool.hit_spawns, 0);
+			surfel_gi_set.surfel_pool.last_bounced = atomic_exchange(surfel_gi_set.surfel_pool.bounced, 0);
+		}
+		false => {}
 	}
 }

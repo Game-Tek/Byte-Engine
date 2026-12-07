@@ -58,10 +58,13 @@ main: fn (input: StageInput, shadow_depth_pyramid: ShadowDepthPyramid) -> void {
 	minimum_depth = min(minimum_depth, subgroup_shuffle_xor_f32(minimum_depth, 1));
 	maximum_depth = max(maximum_depth, subgroup_shuffle_xor_f32(maximum_depth, 2));
 	minimum_depth = min(minimum_depth, subgroup_shuffle_xor_f32(minimum_depth, 2));
-	if ((lane & 3) == 0) {
-		let cell8: vec2u = tile * vec2u(4, 4) + cell8_local;
-		write(shadow_depth_pyramid.reduced_max_depth, cell8, vec4f(maximum_depth, 0.0, 0.0, 1.0));
-		write(shadow_depth_pyramid.reduced_min_depth, cell8, vec4f(minimum_depth, 0.0, 0.0, 1.0));
+	when (lane & 3) == 0 {
+		true => {
+			let cell8: vec2u = tile * vec2u(4, 4) + cell8_local;
+			write(shadow_depth_pyramid.reduced_max_depth, cell8, vec4f(maximum_depth, 0.0, 0.0, 1.0));
+			write(shadow_depth_pyramid.reduced_min_depth, cell8, vec4f(minimum_depth, 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 
 	// Level 1 (16x16 cells): combine 4 8x8 cells (masks 4 and 8).
@@ -69,26 +72,38 @@ main: fn (input: StageInput, shadow_depth_pyramid: ShadowDepthPyramid) -> void {
 	minimum_depth = min(minimum_depth, subgroup_shuffle_xor_f32(minimum_depth, 4));
 	maximum_depth = max(maximum_depth, subgroup_shuffle_xor_f32(maximum_depth, 8));
 	minimum_depth = min(minimum_depth, subgroup_shuffle_xor_f32(minimum_depth, 8));
-	if ((lane & 15) == 0) {
-		let cell16: vec2u = tile * vec2u(2, 2) + vec2u(c16x, c16y);
-		write(shadow_depth_pyramid.reduced_max_depth_1, cell16, vec4f(maximum_depth, 0.0, 0.0, 1.0));
-		write(shadow_depth_pyramid.reduced_min_depth_1, cell16, vec4f(minimum_depth, 0.0, 0.0, 1.0));
+	when (lane & 15) == 0 {
+		true => {
+			let cell16: vec2u = tile * vec2u(2, 2) + vec2u(c16x, c16y);
+			write(shadow_depth_pyramid.reduced_max_depth_1, cell16, vec4f(maximum_depth, 0.0, 0.0, 1.0));
+			write(shadow_depth_pyramid.reduced_min_depth_1, cell16, vec4f(minimum_depth, 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 
 	// Level 2 (32x32 cell): combine across the two 16x16 cells in each SIMD group (mask 16), then across the two SIMD groups.
 	maximum_depth = max(maximum_depth, subgroup_shuffle_xor_f32(maximum_depth, 16));
 	minimum_depth = min(minimum_depth, subgroup_shuffle_xor_f32(minimum_depth, 16));
-	if (lane == 0) {
-		shared_max[0] = maximum_depth;
-		shared_min[0] = minimum_depth;
+	when lane == 0 {
+		true => {
+			shared_max[0] = maximum_depth;
+			shared_min[0] = minimum_depth;
+		}
+		false => {}
 	}
-	if (lane == 32) {
-		shared_max[1] = maximum_depth;
-		shared_min[1] = minimum_depth;
+	when lane == 32 {
+		true => {
+			shared_max[1] = maximum_depth;
+			shared_min[1] = minimum_depth;
+		}
+		false => {}
 	}
 	workgroup_barrier();
-	if (lane == 0) {
-		write(shadow_depth_pyramid.reduced_max_depth_2, tile, vec4f(max(shared_max[0], shared_max[1]), 0.0, 0.0, 1.0));
-		write(shadow_depth_pyramid.reduced_min_depth_2, tile, vec4f(min(shared_min[0], shared_min[1]), 0.0, 0.0, 1.0));
+	when lane == 0 {
+		true => {
+			write(shadow_depth_pyramid.reduced_max_depth_2, tile, vec4f(max(shared_max[0], shared_max[1]), 0.0, 0.0, 1.0));
+			write(shadow_depth_pyramid.reduced_min_depth_2, tile, vec4f(min(shared_min[0], shared_min[1]), 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 }

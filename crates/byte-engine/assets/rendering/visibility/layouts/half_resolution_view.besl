@@ -9,8 +9,11 @@ HalfResolutionView: layer {
 
 // Returns the linear depth of a device depth. A device depth of zero stays zero.
 linearize_depth: fn (view: HalfResolutionView, depth: f32) -> f32 {
-	if (depth == 0.0) {
-		return 0.0;
+	when depth == 0.0 {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	return view.half_resolution_view.depth_unproject_numerator / (depth + view.half_resolution_view.depth_unproject_denominator_offset);
 }

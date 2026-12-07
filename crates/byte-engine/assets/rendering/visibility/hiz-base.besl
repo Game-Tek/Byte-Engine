@@ -16,10 +16,13 @@ ONE_BITS: const u32 = 1065353216;
 // Returns the nearest 16-bit float at or below `depth`, as a 32-bit value the image stores without rounding again.
 toward_far_plane: fn (depth: f32) -> f32 {
 	let rounded: f32 = f32(f16(depth));
-	if (rounded > depth) {
-		// 1023/1024 is exact in 16 bits, and scaling a 16-bit value by it lands one or two steps of its significand
-		// below, never on the value itself.
-		rounded = f32(f16(rounded * 0.9990234375));
+	when rounded > depth {
+		true => {
+			// 1023/1024 is exact in 16 bits, and scaling a 16-bit value by it lands one or two steps of its significand
+			// below, never on the value itself.
+			rounded = f32(f16(rounded * 0.9990234375));
+		}
+		false => {}
 	}
 	return rounded;
 }
@@ -56,81 +59,102 @@ main: fn (input: StageInput, hiz_base: HizBase) -> void {
 	let wg_height: u32 = wg_end_y - wg_first_y;
 
 	let seeded: f32 = 1.0;
-	if (wg_width >= 2 && wg_height >= 2) {
-		atomic_store(shared_bits[lane], ONE_BITS);
-		workgroup_barrier();
+	when wg_width >= 2 && wg_height >= 2 {
+		true => {
+			atomic_store(shared_bits[lane], ONE_BITS);
+			workgroup_barrier();
 
-		// Cooperatively gather 2x2 quads across the workgroup's source rectangle with stride-1 coalescing along X.
-		let quads_x: u32 = (wg_width + 1) / 2;
-		let quads_y: u32 = (wg_height + 1) / 2;
-		let inv_source: vec2f = vec2f(1.0 / f32(source_extent.x), 1.0 / f32(source_extent.y));
-		for (let qy: u32 = local.y; qy < quads_y; qy = qy + HIZ_BLOCK_WIDTH) {
-			let gy: u32 = min(wg_first_y + qy * 2, wg_end_y - 2);
-			let oy_lo: u32 = gy * extent.y / source_extent.y;
-			let oy_hi: u32 = ((gy + 2) * extent.y - 1) / source_extent.y;
-			for (let qx: u32 = local.x; qx < quads_x; qx = qx + HIZ_BLOCK_WIDTH) {
-				let gx: u32 = min(wg_first_x + qx * 2, wg_end_x - 2);
-				let q: vec4f = gather(hiz_base.source_depth, vec2f(f32(gx + 1), f32(gy + 1)) * inv_source);
-				let ox_lo: u32 = gx * extent.x / source_extent.x;
-				let ox_hi: u32 = ((gx + 2) * extent.x - 1) / source_extent.x;
-				if (ox_lo == ox_hi && oy_lo == oy_hi) {
-					// Interior quad: all 4 pixels map to one output texel.
-					let qmin: f32 = min(min(q.x, q.y), min(q.z, q.w));
-					let bucket: u32 = (oy_lo - block_origin.y) * HIZ_BLOCK_WIDTH + (ox_lo - block_origin.x);
-					atomic_min(shared_bits[bucket], float_bits_to_uint(qmin));
-				} else {
-					// Boundary quad: scatter each corner to the output texels it overlaps.
-					// Gather order: w=(gx, gy), z=(gx+1, gy), x=(gx, gy+1), y=(gx+1, gy+1).
-					scatter_pixel(gx, gy, q.w, block_origin, extent, source_extent);
-					scatter_pixel(gx + 1, gy, q.z, block_origin, extent, source_extent);
-					scatter_pixel(gx, gy + 1, q.x, block_origin, extent, source_extent);
-					scatter_pixel(gx + 1, gy + 1, q.y, block_origin, extent, source_extent);
+			// Cooperatively gather 2x2 quads across the workgroup's source rectangle with stride-1 coalescing along X.
+			let quads_x: u32 = (wg_width + 1) / 2;
+			let quads_y: u32 = (wg_height + 1) / 2;
+			let inv_source: vec2f = vec2f(1.0 / f32(source_extent.x), 1.0 / f32(source_extent.y));
+			for (let qy: u32 = local.y; qy < quads_y; qy = qy + HIZ_BLOCK_WIDTH) {
+				let gy: u32 = min(wg_first_y + qy * 2, wg_end_y - 2);
+				let oy_lo: u32 = gy * extent.y / source_extent.y;
+				let oy_hi: u32 = ((gy + 2) * extent.y - 1) / source_extent.y;
+				for (let qx: u32 = local.x; qx < quads_x; qx = qx + HIZ_BLOCK_WIDTH) {
+					let gx: u32 = min(wg_first_x + qx * 2, wg_end_x - 2);
+					let q: vec4f = gather(hiz_base.source_depth, vec2f(f32(gx + 1), f32(gy + 1)) * inv_source);
+					let ox_lo: u32 = gx * extent.x / source_extent.x;
+					let ox_hi: u32 = ((gx + 2) * extent.x - 1) / source_extent.x;
+					when ox_lo == ox_hi && oy_lo == oy_hi {
+						true => {
+							// Interior quad: all 4 pixels map to one output texel.
+							let qmin: f32 = min(min(q.x, q.y), min(q.z, q.w));
+							let bucket: u32 = (oy_lo - block_origin.y) * HIZ_BLOCK_WIDTH + (ox_lo - block_origin.x);
+							atomic_min(shared_bits[bucket], float_bits_to_uint(qmin));
+						}
+						false => {
+							// Boundary quad: scatter each corner to the output texels it overlaps.
+							// Gather order: w=(gx, gy), z=(gx+1, gy), x=(gx, gy+1), y=(gx+1, gy+1).
+							scatter_pixel(gx, gy, q.w, block_origin, extent, source_extent);
+							scatter_pixel(gx + 1, gy, q.z, block_origin, extent, source_extent);
+							scatter_pixel(gx, gy + 1, q.x, block_origin, extent, source_extent);
+							scatter_pixel(gx + 1, gy + 1, q.y, block_origin, extent, source_extent);
+						}
+					}
 				}
 			}
+			workgroup_barrier();
+			seeded = toward_far_plane(uint_bits_to_float(atomic_load(shared_bits[lane])));
 		}
-		workgroup_barrier();
-		seeded = toward_far_plane(uint_bits_to_float(atomic_load(shared_bits[lane])));
-	} else {
-		// Degenerate 1-pixel-wide or 1-pixel-tall source slice: scalar fallback.
-		let first_x: u32 = coordinate.x * source_extent.x / extent.x;
-		let first_y: u32 = coordinate.y * source_extent.y / extent.y;
-		let end_x: u32 = ((coordinate.x + 1) * source_extent.x + extent.x - 1) / extent.x;
-		let end_y: u32 = ((coordinate.y + 1) * source_extent.y + extent.y - 1) / extent.y;
-		let farthest: f32 = 1.0;
-		for (let y: u32 = first_y; y < end_y; y = y + 1) {
-			for (let x: u32 = first_x; x < end_x; x = x + 1) {
-				farthest = min(farthest, fetch(hiz_base.source_depth, vec2u(x, y)).x);
+		false => {
+			// Degenerate 1-pixel-wide or 1-pixel-tall source slice: scalar fallback.
+			let first_x: u32 = coordinate.x * source_extent.x / extent.x;
+			let first_y: u32 = coordinate.y * source_extent.y / extent.y;
+			let end_x: u32 = ((coordinate.x + 1) * source_extent.x + extent.x - 1) / extent.x;
+			let end_y: u32 = ((coordinate.y + 1) * source_extent.y + extent.y - 1) / extent.y;
+			let farthest: f32 = 1.0;
+			for (let y: u32 = first_y; y < end_y; y = y + 1) {
+				for (let x: u32 = first_x; x < end_x; x = x + 1) {
+					farthest = min(farthest, fetch(hiz_base.source_depth, vec2u(x, y)).x);
+				}
 			}
+			seeded = toward_far_plane(farthest);
 		}
-		seeded = toward_far_plane(farthest);
 	}
 	write(hiz_base.level_0, coordinate, vec4f(seeded, 0.0, 0.0, 1.0));
 
 	// Mip 1 (4x4): reduce each 2x2 quad in registers within the 8x4 SIMD group (zero barriers).
 	let m1: f32 = min(seeded, subgroup_shuffle_xor_f32(seeded, 1));
 	m1 = min(m1, subgroup_shuffle_xor_f32(m1, 8));
-	if ((local.x & 1) == 0 && (local.y & 1) == 0) {
-		write(hiz_base.level_1, coordinate / vec2u(2, 2), vec4f(m1, 0.0, 0.0, 1.0));
+	when (local.x & 1) == 0 && (local.y & 1) == 0 {
+		true => {
+			write(hiz_base.level_1, coordinate / vec2u(2, 2), vec4f(m1, 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 
 	// Mip 2 (2x2): reduce each 4x4 block in registers within the 8x4 SIMD group (zero barriers).
 	let m2: f32 = min(m1, subgroup_shuffle_xor_f32(m1, 2));
 	m2 = min(m2, subgroup_shuffle_xor_f32(m2, 16));
-	if ((local.x & 3) == 0 && (local.y & 3) == 0) {
-		write(hiz_base.level_2, coordinate / vec2u(4, 4), vec4f(m2, 0.0, 0.0, 1.0));
+	when (local.x & 3) == 0 && (local.y & 3) == 0 {
+		true => {
+			write(hiz_base.level_2, coordinate / vec2u(4, 4), vec4f(m2, 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 
 	// Mip 3 (1x1): reduce horizontally across each 8x4 SIMD group, then combine the two halves with one barrier.
 	let m3_half: f32 = min(m2, subgroup_shuffle_xor_f32(m2, 4));
-	if (lane == 0) {
-		shared_half[0] = m3_half;
+	when lane == 0 {
+		true => {
+			shared_half[0] = m3_half;
+		}
+		false => {}
 	}
-	if (lane == 32) {
-		shared_half[1] = m3_half;
+	when lane == 32 {
+		true => {
+			shared_half[1] = m3_half;
+		}
+		false => {}
 	}
 	workgroup_barrier();
-	if (lane == 0) {
-		let m3: f32 = min(shared_half[0], shared_half[1]);
-		write(hiz_base.level_3, block_origin / vec2u(8, 8), vec4f(m3, 0.0, 0.0, 1.0));
+	when lane == 0 {
+		true => {
+			let m3: f32 = min(shared_half[0], shared_half[1]);
+			write(hiz_base.level_3, block_origin / vec2u(8, 8), vec4f(m3, 0.0, 0.0, 1.0));
+		}
+		false => {}
 	}
 }

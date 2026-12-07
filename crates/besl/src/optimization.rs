@@ -91,7 +91,7 @@ fn cull_unreachable_statements_in_block(
 fn is_block_terminator(program: &Program, statement: &NodeId) -> bool {
 	matches!(
 		program[statement].node(),
-		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Discard)
+		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Bail { .. })
 	)
 }
 
@@ -152,7 +152,7 @@ fn collect_local_declaration_candidates(
 					collect_local_declaration_candidates(program, else_branch.statements(), candidates);
 				}
 			}
-			Nodes::Match { arms, default, .. } => {
+			Nodes::When { arms, default, .. } => {
 				for arm in arms {
 					collect_local_declaration_candidates(program, &arm.statements, candidates);
 				}
@@ -237,7 +237,7 @@ fn remove_statements_in_block(
 	changed
 }
 
-/// Applies `update` to each statement block that `node` owns, including the blocks of `else if` links and `match`
+/// Applies `update` to each statement block that `node` owns, including the blocks of `else if` links and `when`
 /// arms. Returns whether any block changed. Nodes without statement blocks are left untouched.
 ///
 /// Each block is taken out of its node while `update` runs, so `update` can read and change the rest of the program,
@@ -274,7 +274,7 @@ fn block_mut(node: &mut Nodes, index: usize) -> Option<&mut Vec<NodeId>> {
 			(1, Some(ElseBranch::Block(statements))) => Some(statements),
 			_ => None,
 		},
-		Nodes::Match { arms, default, .. } => match index.cmp(&arms.len()) {
+		Nodes::When { arms, default, .. } => match index.cmp(&arms.len()) {
 			std::cmp::Ordering::Less => Some(&mut arms[index].statements),
 			std::cmp::Ordering::Equal => Some(default),
 			std::cmp::Ordering::Greater => None,
@@ -326,7 +326,7 @@ impl<'p> EffectAnalysis<'p> {
 			// change which statements run.
 			Nodes::ForLoop { .. }
 			| Nodes::Intrinsic { .. }
-			| Nodes::Expression(Expressions::Continue | Expressions::Break | Expressions::Discard) => false,
+			| Nodes::Expression(Expressions::Continue | Expressions::Break | Expressions::Bail { .. }) => false,
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
 				parameters.iter().all(|parameter| self.is_pure(parameter)) && self.callable_is_pure(function)
 			}
@@ -691,9 +691,12 @@ mod tests {
 			&builtins,
 			r#"
 			main: fn() -> void {
-				if (true) {
-					return;
-					let x: f32 = 1.0;
+				when true {
+					true => {
+						return;
+						let x: f32 = 1.0;
+					}
+					false => {}
 				}
 			}
 		"#,

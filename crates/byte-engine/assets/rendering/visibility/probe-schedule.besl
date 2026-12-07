@@ -11,44 +11,65 @@ use ::byte_engine::rendering::visibility::layouts::probe_gi::*;
 
 main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -> void {
 	let slot: u32 = input.thread_id.x;
-	if (slot >= PROBE_COUNT) {
-		return;
+	when slot >= PROBE_COUNT {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let cascade: u32 = probe_slot_cascade(slot);
 	let coordinate: vec3f = probe_slot_coordinate(probe_volume.probe_volume_parameters.cascades[cascade].start, slot);
 	let frame: u32 = probe_volume.probe_volume_parameters.frame_index;
 	let record: ProbeRecord = probe_volume.probe_records[slot];
-	if (record.coordinate.x != coordinate.x || record.coordinate.y != coordinate.y || record.coordinate.z != coordinate.z) {
-		record = ProbeRecord(vec3f(0.0, 0.0, 0.0), PROBE_STATE_UNSET, coordinate, 0, frame, 0, 0, 0);
-		probe_volume.probe_records[slot] = record;
+	when record.coordinate.x != coordinate.x || record.coordinate.y != coordinate.y || record.coordinate.z != coordinate.z {
+		true => {
+			record = ProbeRecord(vec3f(0.0, 0.0, 0.0), PROBE_STATE_UNSET, coordinate, 0, frame, 0, 0, 0);
+			probe_volume.probe_records[slot] = record;
+		}
+		false => {}
 	}
 
 	let seen: bool = probe_seen_lately(probe_volume, slot);
 	let bucket: u32 = 0;
-	if (record.state == PROBE_STATE_UNSET) {
-		bucket = PROBE_PRIORITY_BUCKETS - 2 - cascade;
-		if (seen) {
-			bucket = PROBE_PRIORITY_BUCKETS - 1;
-		}
-		atomic_add(probe_gi_set.probe_schedule.unset, 1);
-	} else {
-		// A probe that lights what a sink sees updates eight times as often as one that lights only what it doesn't,
-		// and a probe that lights nothing an eighth as often, so it still notices geometry that moves next to it.
-		let importance: f32 = 0.125;
-		if (record.state == PROBE_STATE_ACTIVE) {
-			importance = 1.0;
-			if (seen) {
-				importance = 8.0;
+	when record.state == PROBE_STATE_UNSET {
+		true => {
+			bucket = PROBE_PRIORITY_BUCKETS - 2 - cascade;
+			when seen {
+				true => {
+					bucket = PROBE_PRIORITY_BUCKETS - 1;
+				}
+				false => {}
 			}
-			atomic_add(probe_gi_set.probe_schedule.active, 1);
-		} else if (record.state == PROBE_STATE_IDLE) {
-			atomic_add(probe_gi_set.probe_schedule.idle, 1);
-		} else {
-			atomic_add(probe_gi_set.probe_schedule.buried, 1);
+			atomic_add(probe_gi_set.probe_schedule.unset, 1);
 		}
-		let score: f32 = f32(frame - record.updated_frame) * importance;
-		// Four buckets for every doubling of the score, below the unset probes' buckets.
-		bucket = u32(min(log2(1.0 + score) * 4.0, f32(PROBE_PRIORITY_BUCKETS - 2 - PROBE_CASCADES)));
+		false => {
+			// A probe that lights what a sink sees updates eight times as often as one that lights only what it doesn't,
+			// and a probe that lights nothing an eighth as often, so it still notices geometry that moves next to it.
+			let importance: f32 = 0.125;
+			when record.state == PROBE_STATE_ACTIVE {
+				true => {
+					importance = 1.0;
+					when seen {
+						true => {
+							importance = 8.0;
+						}
+						false => {}
+					}
+					atomic_add(probe_gi_set.probe_schedule.active, 1);
+				}
+				false => when record.state == PROBE_STATE_IDLE {
+					true => {
+						atomic_add(probe_gi_set.probe_schedule.idle, 1);
+					}
+					false => {
+						atomic_add(probe_gi_set.probe_schedule.buried, 1);
+					}
+				}
+			}
+			let score: f32 = f32(frame - record.updated_frame) * importance;
+			// Four buckets for every doubling of the score, below the unset probes' buckets.
+			bucket = u32(min(log2(1.0 + score) * 4.0, f32(PROBE_PRIORITY_BUCKETS - 2 - PROBE_CASCADES)));
+		}
 	}
 	probe_gi_set.probe_priorities[slot] = bucket;
 	atomic_add(probe_gi_set.probe_schedule.histogram[bucket], 1);

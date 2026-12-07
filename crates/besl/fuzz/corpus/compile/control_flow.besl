@@ -1,8 +1,11 @@
 main: fn () -> void {
 	let sum: u32 = 0;
 	for (let i: u32 = 0; i <= 4; i = i + 1) {
-		if (i >= 2) {
-			continue;
+		when i >= 2 {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		sum = sum + i;
 	}

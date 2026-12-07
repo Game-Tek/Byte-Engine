@@ -34,7 +34,7 @@ pub use lexer::UnaryOperators;
 pub use lexer::infer_expression_type;
 
 pub use crate::lexer::{
-	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, MatchArm, Placement,
+	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Placement,
 	UnsignedTexels, place_descriptors,
 };
 pub use crate::lexer::{Builtins, Name, NodeId, NodeMap, NodeSet, Program};

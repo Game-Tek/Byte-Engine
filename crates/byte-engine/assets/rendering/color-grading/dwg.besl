@@ -17,8 +17,11 @@ dwg_to_linear_srgb: fn(color: vec3f) -> vec3f {
 }
 
 davinci_intermediate_channel: fn(value: f32) -> f32 {
-	if (value <= 0.00262409) {
-		return value * 10.44426855;
+	when value <= 0.00262409 {
+		true => {
+			return value * 10.44426855;
+		}
+		false => {}
 	}
 	let logarithm: vec3f = log2(vec3f(value + 0.0075, value + 0.0075, value + 0.0075));
 	return 0.07329248 * (logarithm.x + 7.0);
@@ -33,8 +36,11 @@ davinci_intermediate: fn(color: vec3f) -> vec3f {
 }
 
 davinci_intermediate_to_dwg_channel: fn(value: f32) -> f32 {
-	if (value <= 0.02740668) {
-		return value / 10.44426855;
+	when value <= 0.02740668 {
+		true => {
+			return value / 10.44426855;
+		}
+		false => {}
 	}
 	return exp2(value / 0.07329248 - 7.0) - 0.0075;
 }

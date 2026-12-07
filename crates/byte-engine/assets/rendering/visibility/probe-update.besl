@@ -41,8 +41,11 @@ probe_hysteresis: fn (updates: u32) -> f32 {
 // workgroup loaded. The mean of the irradiance map over every direction is the mean radiance around the probe, which
 // the mean of its rays estimates afresh; the probe restarts when the two differ by PROBE_RESTART_RATIO.
 probe_restarts: fn (updates: u32) -> bool {
-	if (updates == 0) {
-		return false;
+	when updates == 0 {
+		true => {
+			return false;
+		}
+		false => {}
 	}
 	let fresh_sum: f32 = 0.0;
 	for (let ray: u32 = 0; ray < PROBE_RAYS; ray = ray + 1) {
@@ -77,53 +80,89 @@ probe_updated_record: fn (probe_volume: ProbeVolume, slot: u32, record: ProbeRec
 	for (let ray: u32 = 0; ray < PROBE_RAYS; ray = ray + 1) {
 		let distance: f32 = rays_light[ray].w;
 		let direction: vec3f = rays_direction[ray];
-		if (distance < 0.0) {
-			backfaces = backfaces + 1;
-			if (-distance < closest_backface) {
-				closest_backface = -distance;
-				closest_backface_direction = direction;
+		when distance < 0.0 {
+			true => {
+				backfaces = backfaces + 1;
+				when -distance < closest_backface {
+					true => {
+						closest_backface = -distance;
+						closest_backface_direction = direction;
+					}
+					false => {}
+				}
 			}
-		} else if (distance < PROBE_MISS_DISTANCE * 0.5) {
-			if (distance < closest_frontface) {
-				closest_frontface = distance;
-				closest_frontface_direction = direction;
-			}
-			// A front face inside the eight cells around the probe's grid position is a surface it lights.
-			let from_grid: vec3f = position + direction * distance - grid_position;
-			if (abs(from_grid.x) < spacing && abs(from_grid.y) < spacing && abs(from_grid.z) < spacing) {
-				near_surface = true;
+			false => when distance < PROBE_MISS_DISTANCE * 0.5 {
+				true => {
+					when distance < closest_frontface {
+						true => {
+							closest_frontface = distance;
+							closest_frontface_direction = direction;
+						}
+						false => {}
+					}
+					// A front face inside the eight cells around the probe's grid position is a surface it lights.
+					let from_grid: vec3f = position + direction * distance - grid_position;
+					when abs(from_grid.x) < spacing && abs(from_grid.y) < spacing && abs(from_grid.z) < spacing {
+						true => {
+							near_surface = true;
+						}
+						false => {}
+					}
+				}
+				false => {}
 			}
 		}
 	}
 	let buried: bool = f32(backfaces) > PROBE_BURIED_SHARE * f32(PROBE_RAYS);
 	let clearance: f32 = PROBE_MIN_FRONTFACE_DISTANCE * spacing;
 	let moved: vec3f = record.offset;
-	if (buried) {
-		// Through the nearest back face, and on past it by half the clearance.
-		moved = record.offset + closest_backface_direction * (closest_backface + clearance * 0.5);
-	} else if (closest_frontface < clearance) {
-		moved = record.offset - closest_frontface_direction * (clearance - closest_frontface);
+	when buried {
+		true => {
+			// Through the nearest back face, and on past it by half the clearance.
+			moved = record.offset + closest_backface_direction * (closest_backface + clearance * 0.5);
+		}
+		false => when closest_frontface < clearance {
+			true => {
+				moved = record.offset - closest_frontface_direction * (clearance - closest_frontface);
+			}
+			false => {}
+		}
 	}
 	let reach: f32 = PROBE_MAX_OFFSET * spacing;
 	let offset: vec3f = record.offset;
 	// A probe that started over counts this update as its first.
 	let updates: u32 = min(record.updates + 1, 1000000);
-	if (restarted) {
-		updates = 1;
-	}
-	if (abs(moved.x) <= reach && abs(moved.y) <= reach && abs(moved.z) <= reach) {
-		// A probe that moved far sees a new neighborhood, so its blend starts over.
-		let shift: vec3f = moved - record.offset;
-		if (dot(shift, shift) > 0.01 * spacing * spacing) {
-			updates = 0;
+	when restarted {
+		true => {
+			updates = 1;
 		}
-		offset = moved;
+		false => {}
+	}
+	when abs(moved.x) <= reach && abs(moved.y) <= reach && abs(moved.z) <= reach {
+		true => {
+			// A probe that moved far sees a new neighborhood, so its blend starts over.
+			let shift: vec3f = moved - record.offset;
+			when dot(shift, shift) > 0.01 * spacing * spacing {
+				true => {
+					updates = 0;
+				}
+				false => {}
+			}
+			offset = moved;
+		}
+		false => {}
 	}
 	let state: u32 = PROBE_STATE_IDLE;
-	if (buried) {
-		state = PROBE_STATE_BURIED;
-	} else if (near_surface || probe_seen_lately(probe_volume, slot)) {
-		state = PROBE_STATE_ACTIVE;
+	when buried {
+		true => {
+			state = PROBE_STATE_BURIED;
+		}
+		false => when near_surface || probe_seen_lately(probe_volume, slot) {
+			true => {
+				state = PROBE_STATE_ACTIVE;
+			}
+			false => {}
+		}
 	}
 	return ProbeRecord(offset, state, record.coordinate, updates, probe_volume.probe_volume_parameters.frame_index, 0, 0, 0);
 }
@@ -133,30 +172,51 @@ probe_updated_record: fn (probe_volume: ProbeVolume, slot: u32, record: ProbeRec
 // in through the same edge, mirrored around its middle, and each corner repeats the opposite corner.
 probe_border_texel: fn (border: u32, side: u32) -> vec4u {
 	let last: u32 = side - 1;
-	if (border < side) {
-		return vec4u(1 + border, 0, last - border, 0);
+	when border < side {
+		true => {
+			return vec4u(1 + border, 0, last - border, 0);
+		}
+		false => {}
 	}
-	if (border < 2 * side) {
-		let column: u32 = border - side;
-		return vec4u(1 + column, side + 1, last - column, last);
+	when border < 2 * side {
+		true => {
+			let column: u32 = border - side;
+			return vec4u(1 + column, side + 1, last - column, last);
+		}
+		false => {}
 	}
-	if (border < 3 * side) {
-		let row: u32 = border - 2 * side;
-		return vec4u(0, 1 + row, 0, last - row);
+	when border < 3 * side {
+		true => {
+			let row: u32 = border - 2 * side;
+			return vec4u(0, 1 + row, 0, last - row);
+		}
+		false => {}
 	}
-	if (border < 4 * side) {
-		let row: u32 = border - 3 * side;
-		return vec4u(side + 1, 1 + row, last, last - row);
+	when border < 4 * side {
+		true => {
+			let row: u32 = border - 3 * side;
+			return vec4u(side + 1, 1 + row, last, last - row);
+		}
+		false => {}
 	}
 	let corner: u32 = border - 4 * side;
-	if (corner == 0) {
-		return vec4u(0, 0, last, last);
+	when corner == 0 {
+		true => {
+			return vec4u(0, 0, last, last);
+		}
+		false => {}
 	}
-	if (corner == 1) {
-		return vec4u(side + 1, 0, 0, last);
+	when corner == 1 {
+		true => {
+			return vec4u(side + 1, 0, 0, last);
+		}
+		false => {}
 	}
-	if (corner == 2) {
-		return vec4u(0, side + 1, last, 0);
+	when corner == 2 {
+		true => {
+			return vec4u(0, side + 1, last, 0);
+		}
+		false => {}
 	}
 	return vec4u(side + 1, side + 1, 0, 0);
 }
@@ -165,112 +225,160 @@ main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -
 	let lane: u32 = input.thread_idx;
 	let listed: u32 = input.thread_id.x / PROBE_UPDATE_WORKGROUP_SIZE;
 	// The whole workgroup leaves together, before any barrier.
-	if (listed >= probe_listed_count(probe_gi_set)) {
-		return;
+	when listed >= probe_listed_count(probe_gi_set) {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let slot: u32 = probe_gi_set.probe_list[listed];
 	let cascade: u32 = probe_slot_cascade(slot);
 	let spacing: f32 = probe_volume.probe_volume_parameters.cascades[cascade].spacing;
 	let record: ProbeRecord = probe_volume.probe_records[slot];
-	if (lane < PROBE_RAYS) {
-		let result: ProbeRayResult = probe_gi_set.probe_ray_results[listed * PROBE_RAYS + lane];
-		rays_light[lane] = vec4f(result.radiance.x, result.radiance.y, result.radiance.z, result.distance);
-		rays_direction[lane] = probe_ray_direction(probe_gi_set, lane);
+	when lane < PROBE_RAYS {
+		true => {
+			let result: ProbeRayResult = probe_gi_set.probe_ray_results[listed * PROBE_RAYS + lane];
+			rays_light[lane] = vec4f(result.radiance.x, result.radiance.y, result.radiance.z, result.distance);
+			rays_direction[lane] = probe_ray_direction(probe_gi_set, lane);
+		}
+		false => {}
 	}
-	if (lane < PROBE_IRRADIANCE_TEXELS) {
-		let held: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE)
-			+ vec2u(lane % PROBE_IRRADIANCE_SIDE, lane / PROBE_IRRADIANCE_SIDE)
-			+ vec2u(1, 1);
-		irradiance_texels[lane] = image_load(probe_gi_set.probe_irradiance_atlas, held);
+	when lane < PROBE_IRRADIANCE_TEXELS {
+		true => {
+			let held: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE)
+				+ vec2u(lane % PROBE_IRRADIANCE_SIDE, lane / PROBE_IRRADIANCE_SIDE)
+				+ vec2u(1, 1);
+			irradiance_texels[lane] = image_load(probe_gi_set.probe_irradiance_atlas, held);
+		}
+		false => {}
 	}
 	workgroup_barrier();
 
-	if (lane == PROBE_UPDATE_WORKGROUP_SIZE - 1) {
-		let restart: u32 = 0;
-		if (probe_restarts(record.updates)) {
-			restart = 1;
+	when lane == PROBE_UPDATE_WORKGROUP_SIZE - 1 {
+		true => {
+			let restart: u32 = 0;
+			when probe_restarts(record.updates) {
+				true => {
+					restart = 1;
+				}
+				false => {}
+			}
+			probe_restart[0] = restart;
 		}
-		probe_restart[0] = restart;
+		false => {}
 	}
 	workgroup_barrier();
 
 	let restarted: bool = probe_restart[0] != 0;
 	let hysteresis: f32 = 0.0;
-	if (!restarted) {
-		hysteresis = probe_hysteresis(record.updates);
+	when !restarted {
+		true => {
+			hysteresis = probe_hysteresis(record.updates);
+		}
+		false => {}
 	}
-	if (lane < PROBE_IRRADIANCE_TEXELS) {
-		let texel: vec2u = vec2u(lane % PROBE_IRRADIANCE_SIDE, lane / PROBE_IRRADIANCE_SIDE);
-		let direction: vec3f = probe_texel_direction(texel, PROBE_IRRADIANCE_SIDE);
-		let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let total: f32 = 0.0;
-		for (let ray: u32 = 0; ray < PROBE_RAYS; ray = ray + 1) {
-			let weight: f32 = max(0.0, dot(direction, rays_direction[ray]));
-			let light: vec4f = rays_light[ray];
-			// A miss counts as open sky; a hit on either face counts as geometry.
-			let hit: f32 = 0.0;
-			if (light.w < PROBE_MISS_DISTANCE * 0.5) {
-				hit = 1.0;
+	when lane < PROBE_IRRADIANCE_TEXELS {
+		true => {
+			let texel: vec2u = vec2u(lane % PROBE_IRRADIANCE_SIDE, lane / PROBE_IRRADIANCE_SIDE);
+			let direction: vec3f = probe_texel_direction(texel, PROBE_IRRADIANCE_SIDE);
+			let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			let total: f32 = 0.0;
+			for (let ray: u32 = 0; ray < PROBE_RAYS; ray = ray + 1) {
+				let weight: f32 = max(0.0, dot(direction, rays_direction[ray]));
+				let light: vec4f = rays_light[ray];
+				// A miss counts as open sky; a hit on either face counts as geometry.
+				let hit: f32 = 0.0;
+				when light.w < PROBE_MISS_DISTANCE * 0.5 {
+					true => {
+						hit = 1.0;
+					}
+					false => {}
+				}
+				sum = sum + vec4f(light.x, light.y, light.z, hit) * weight;
+				total = total + weight;
 			}
-			sum = sum + vec4f(light.x, light.y, light.z, hit) * weight;
-			total = total + weight;
-		}
-		let fresh: vec4f = sum * (1.0 / max(total, 0.0001));
-		let atlas_texel: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE) + texel + vec2u(1, 1);
-		// A probe's first update replaces what the atlas held, which may not even be a number yet.
-		let blended: vec4f = fresh;
-		if (hysteresis > 0.0) {
-			blended = fresh * (1.0 - hysteresis) + irradiance_texels[lane] * hysteresis;
-		}
-		write(probe_gi_set.probe_irradiance_atlas, atlas_texel, blended);
-		irradiance_texels[lane] = blended;
-	} else if (lane < PROBE_IRRADIANCE_TEXELS + PROBE_DISTANCE_TEXELS) {
-		let index: u32 = lane - PROBE_IRRADIANCE_TEXELS;
-		let texel: vec2u = vec2u(index % PROBE_DISTANCE_SIDE, index / PROBE_DISTANCE_SIDE);
-		let direction: vec3f = probe_texel_direction(texel, PROBE_DISTANCE_SIDE);
-		let limit: f32 = PROBE_DISTANCE_LIMIT * spacing;
-		let sum: vec2f = vec2f(0.0, 0.0);
-		let total: f32 = 0.0;
-		for (let ray: u32 = 0; ray < PROBE_RAYS; ray = ray + 1) {
-			let weight: f32 = pow(max(0.0, dot(direction, rays_direction[ray])), PROBE_DISTANCE_EXPONENT);
-			let distance: f32 = rays_light[ray].w;
-			if (distance < 0.0) {
-				distance = -distance * PROBE_BACKFACE_DISTANCE;
+			let fresh: vec4f = sum * (1.0 / max(total, 0.0001));
+			let atlas_texel: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE) + texel + vec2u(1, 1);
+			// A probe's first update replaces what the atlas held, which may not even be a number yet.
+			let blended: vec4f = fresh;
+			when hysteresis > 0.0 {
+				true => {
+					blended = fresh * (1.0 - hysteresis) + irradiance_texels[lane] * hysteresis;
+				}
+				false => {}
 			}
-			distance = min(distance, limit);
-			sum = sum + vec2f(distance, distance * distance) * weight;
-			total = total + weight;
+			write(probe_gi_set.probe_irradiance_atlas, atlas_texel, blended);
+			irradiance_texels[lane] = blended;
 		}
-		let atlas_texel: vec2u = probe_tile_origin(slot, PROBE_DISTANCE_TILE) + texel + vec2u(1, 1);
-		let previous: vec4f = image_load(probe_gi_set.probe_distance_atlas, atlas_texel);
-		// Without rays near its direction, a texel keeps what it held, or starts at the limit.
-		let blended: vec2f = vec2f(previous.x, previous.y);
-		if (hysteresis == 0.0) {
-			blended = vec2f(limit, limit * limit);
+		false => when lane < PROBE_IRRADIANCE_TEXELS + PROBE_DISTANCE_TEXELS {
+			true => {
+				let index: u32 = lane - PROBE_IRRADIANCE_TEXELS;
+				let texel: vec2u = vec2u(index % PROBE_DISTANCE_SIDE, index / PROBE_DISTANCE_SIDE);
+				let direction: vec3f = probe_texel_direction(texel, PROBE_DISTANCE_SIDE);
+				let limit: f32 = PROBE_DISTANCE_LIMIT * spacing;
+				let sum: vec2f = vec2f(0.0, 0.0);
+				let total: f32 = 0.0;
+				for (let ray: u32 = 0; ray < PROBE_RAYS; ray = ray + 1) {
+					let weight: f32 = pow(max(0.0, dot(direction, rays_direction[ray])), PROBE_DISTANCE_EXPONENT);
+					let distance: f32 = rays_light[ray].w;
+					when distance < 0.0 {
+						true => {
+							distance = -distance * PROBE_BACKFACE_DISTANCE;
+						}
+						false => {}
+					}
+					distance = min(distance, limit);
+					sum = sum + vec2f(distance, distance * distance) * weight;
+					total = total + weight;
+				}
+				let atlas_texel: vec2u = probe_tile_origin(slot, PROBE_DISTANCE_TILE) + texel + vec2u(1, 1);
+				let previous: vec4f = image_load(probe_gi_set.probe_distance_atlas, atlas_texel);
+				// Without rays near its direction, a texel keeps what it held, or starts at the limit.
+				let blended: vec2f = vec2f(previous.x, previous.y);
+				when hysteresis == 0.0 {
+					true => {
+						blended = vec2f(limit, limit * limit);
+					}
+					false => {}
+				}
+				when total > 0.000001 {
+					true => {
+						blended = sum * (1.0 / total) * (1.0 - hysteresis) + blended * hysteresis;
+					}
+					false => {}
+				}
+				write(probe_gi_set.probe_distance_atlas, atlas_texel, vec4f(blended.x, blended.y, 0.0, 0.0));
+				distance_texels[index] = blended;
+			}
+			false => {}
 		}
-		if (total > 0.000001) {
-			blended = sum * (1.0 / total) * (1.0 - hysteresis) + blended * hysteresis;
-		}
-		write(probe_gi_set.probe_distance_atlas, atlas_texel, vec4f(blended.x, blended.y, 0.0, 0.0));
-		distance_texels[index] = blended;
 	}
 	workgroup_barrier();
 
-	if (lane < 4 * PROBE_IRRADIANCE_SIDE + 4) {
-		let border: vec4u = probe_border_texel(lane, PROBE_IRRADIANCE_SIDE);
-		let origin: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE);
-		write(
-			probe_gi_set.probe_irradiance_atlas,
-			origin + vec2u(border.x, border.y),
-			irradiance_texels[border.w * PROBE_IRRADIANCE_SIDE + border.z]
-		);
-	} else if (lane < 4 * PROBE_IRRADIANCE_SIDE + 4 + 4 * PROBE_DISTANCE_SIDE + 4) {
-		let border: vec4u = probe_border_texel(lane - (4 * PROBE_IRRADIANCE_SIDE + 4), PROBE_DISTANCE_SIDE);
-		let origin: vec2u = probe_tile_origin(slot, PROBE_DISTANCE_TILE);
-		let moments: vec2f = distance_texels[border.w * PROBE_DISTANCE_SIDE + border.z];
-		write(probe_gi_set.probe_distance_atlas, origin + vec2u(border.x, border.y), vec4f(moments.x, moments.y, 0.0, 0.0));
-	} else if (lane == PROBE_UPDATE_WORKGROUP_SIZE - 1) {
-		// Relocation and classification read every ray, so one invocation runs them.
-		probe_volume.probe_records[slot] = probe_updated_record(probe_volume, slot, record, spacing, restarted);
+	when lane < 4 * PROBE_IRRADIANCE_SIDE + 4 {
+		true => {
+			let border: vec4u = probe_border_texel(lane, PROBE_IRRADIANCE_SIDE);
+			let origin: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE);
+			write(
+				probe_gi_set.probe_irradiance_atlas,
+				origin + vec2u(border.x, border.y),
+				irradiance_texels[border.w * PROBE_IRRADIANCE_SIDE + border.z]
+			);
+		}
+		false => when lane < 4 * PROBE_IRRADIANCE_SIDE + 4 + 4 * PROBE_DISTANCE_SIDE + 4 {
+			true => {
+				let border: vec4u = probe_border_texel(lane - (4 * PROBE_IRRADIANCE_SIDE + 4), PROBE_DISTANCE_SIDE);
+				let origin: vec2u = probe_tile_origin(slot, PROBE_DISTANCE_TILE);
+				let moments: vec2f = distance_texels[border.w * PROBE_DISTANCE_SIDE + border.z];
+				write(probe_gi_set.probe_distance_atlas, origin + vec2u(border.x, border.y), vec4f(moments.x, moments.y, 0.0, 0.0));
+			}
+			false => when lane == PROBE_UPDATE_WORKGROUP_SIZE - 1 {
+				true => {
+					// Relocation and classification read every ray, so one invocation runs them.
+					probe_volume.probe_records[slot] = probe_updated_record(probe_volume, slot, record, spacing, restarted);
+				}
+				false => {}
+			}
+		}
 	}
 }

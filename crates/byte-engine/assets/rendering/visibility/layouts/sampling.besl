@@ -32,12 +32,18 @@ square_to_disk: fn (point: vec2f) -> vec2f {
 	let b: f32 = point.y * 2.0 - 1.0;
 	let radius: f32 = 0.0;
 	let angle: f32 = 0.0;
-	if (a * a > b * b) {
-		radius = a;
-		angle = 0.785398163397 * (b / a);
-	} else if (b != 0.0) {
-		radius = b;
-		angle = 1.57079632679 - 0.785398163397 * (a / b);
+	when a * a > b * b {
+		true => {
+			radius = a;
+			angle = 0.785398163397 * (b / a);
+		}
+		false => when b != 0.0 {
+			true => {
+				radius = b;
+				angle = 1.57079632679 - 0.785398163397 * (a / b);
+			}
+			false => {}
+		}
 	}
 	return vec2f(radius * cos(angle), radius * sin(angle));
 }

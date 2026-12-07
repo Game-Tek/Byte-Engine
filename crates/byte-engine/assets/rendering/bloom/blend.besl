@@ -16,8 +16,11 @@ BloomBlend: layer {
 pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, bloom_layer: BloomBlend) -> vec4f {
 	let shares: vec4f = bloom_layer.bloom_parameters.scatter[0];
 	let scatter: vec3f = vec3f(shares.x, shares.y, shares.z);
-	if (max(max(scatter.x, scatter.y), scatter.z) <= 0.0) {
-		return color;
+	when max(max(scatter.x, scatter.y), scatter.z) <= 0.0 {
+		true => {
+			return color;
+		}
+		false => {}
 	}
 	let uv: vec2f = (vec2f(f32(coordinate.x), f32(coordinate.y)) + vec2f(0.5, 0.5)) / vec2f(f32(extent.x), f32(extent.y));
 	let glow: vec4f = texture_lod(bloom_layer.bloom_texture, uv);

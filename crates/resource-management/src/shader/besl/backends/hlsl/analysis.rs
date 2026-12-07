@@ -261,7 +261,7 @@ impl<'p> Generator<'p> {
 	/// nothing for `atomic_store`.
 	///
 	/// HLSL's `Interlocked` functions return the value they read through an out parameter, so they are statements,
-	/// while BESL atomics are expressions that may run conditionally or repeatedly: in `&&`, `||`, an `if` value, or a
+	/// while BESL atomics are expressions that may run conditionally or repeatedly: in `&&`, `||`, a `when` value, or a
 	/// `for` condition. A function call is an expression that runs exactly when BESL evaluates the atomic, so each
 	/// atomic becomes one. Its destination is rooted in a buffer or workgroup global, which the function names
 	/// directly; the destination's indices and the operands are the function's parameters, evaluated at the call. The

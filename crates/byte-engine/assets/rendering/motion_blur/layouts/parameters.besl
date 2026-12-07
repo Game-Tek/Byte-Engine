@@ -53,16 +53,22 @@ output_motion: fn (texel: vec4f, render_scale: vec2f) -> vec2f {
 blur_vector: fn (motion: vec2f, shutter_fraction: f32, max_radius: f32) -> vec2f {
 	let blur: vec2f = motion * (0.5 * shutter_fraction);
 	let squared_length: f32 = dot(blur, blur);
-	if (squared_length > max_radius * max_radius) {
-		return blur * (max_radius * inversesqrt(squared_length));
+	when squared_length > max_radius * max_radius {
+		true => {
+			return blur * (max_radius * inversesqrt(squared_length));
+		}
+		false => {}
 	}
 	return blur;
 }
 
 // Returns the longer of two blurs, `a` when they are as long.
 longer: fn (a: vec2f, b: vec2f) -> vec2f {
-	if (dot(b, b) > dot(a, a)) {
-		return b;
+	when dot(b, b) > dot(a, a) {
+		true => {
+			return b;
+		}
+		false => {}
 	}
 	return a;
 }

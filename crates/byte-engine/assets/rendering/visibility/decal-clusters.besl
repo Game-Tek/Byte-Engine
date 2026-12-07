@@ -33,8 +33,11 @@ main: fn (input: StageInput, decal_clusters: DecalClusters) -> void {
 		let overlaps: bool = decal_min.x <= bounds.box_max.x && decal_max.x >= bounds.box_min.x
 			&& decal_min.y <= bounds.box_max.y && decal_max.y >= bounds.box_min.y
 			&& decal_min.z <= bounds.box_max.z && decal_max.z >= bounds.box_min.z;
-		if (overlaps) {
-			mask = mask | (one << bit);
+		when overlaps {
+			true => {
+				mask = mask | (one << bit);
+			}
+			false => {}
 		}
 	}
 	decal_clusters.decal_cluster_masks.words[cluster * DECAL_CLUSTER_MASK_WORDS + word] = mask;

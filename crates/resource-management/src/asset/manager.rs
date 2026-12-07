@@ -1280,27 +1280,26 @@ impl<'s> AssetWorkers<'s> {
 
 		result?;
 
-		let outputs = outputs.into_inner();
+		let mut outputs = outputs.into_inner();
 		let mut inputs = inputs.into_inner();
 		// What the bake read back of its own resources is no input: it is the result.
 		inputs.retain(
 			|input| !matches!(input, BakeInput::Resource { id: read, .. } if read == id.as_ref() || outputs.contains(read)),
 		);
 
-		// The record is written last, so only a bake that stored everything counts as current.
-		let orphans = self.manager.commit_provenance(id.as_ref(), inputs, outputs);
-
-		for orphan in orphans {
-			log::info!(
-				"Removing resource '{orphan}'. The latest bake of '{}' no longer stores it.",
-				id.as_ref()
-			);
-
-			if let Err(error) = self.manager.resource_storage_backend.delete(ResourceId::new(&orphan)).await {
-				log::warn!("{error}");
-			}
-			self.manager.store_generation.fetch_add(1, Ordering::AcqRel);
+		// Only bakes of `id` change its outputs, and one runs at a time.
+		let previous = self.manager.read_provenance(id.as_ref()).map(|provenance| provenance.outputs).unwrap_or_default();
+		for output in previous.iter().filter(|output| outputs.binary_search(output).is_err()) {
+			self.manager.release_output(id.as_ref(), output).await;
 		}
+
+		// The record is written last, so only a bake that stored everything counts as current. The store already tied
+		// each output to `id` when it stored it.
+		self.manager.update_provenance(id.as_ref(), &mut |record| {
+			record.inputs = Some(std::mem::take(&mut inputs));
+			record.outputs = std::mem::take(&mut outputs);
+			true
+		});
 
 		log::trace!("Baked '{:#?}' resource in {:#?}", id, start_time.elapsed());
 		run.succeeded();
@@ -1669,34 +1668,25 @@ impl AssetManager {
 		}
 	}
 
-	/// Records the finished bake of `id`: what it observed and which other resources it stored. Returns the resources
-	/// the previous bake of `id` stored that no bake stores anymore, for the caller to remove.
-	///
-	/// The store already tied each output to `id` when it stored it, so the record lists the previous bake's outputs
-	/// and this one's. Each record changes in one step, so bakes that share an output can finish at once.
-	fn commit_provenance(&self, id: &str, mut inputs: Vec<BakeInput>, mut outputs: Vec<String>) -> Vec<String> {
-		// Only bakes of `id` change its outputs, and one runs at a time.
-		let previous = self.read_provenance(id).map(|provenance| provenance.outputs).unwrap_or_default();
-		let mut orphans = Vec::new();
-
-		for output in previous.iter().filter(|output| outputs.binary_search(output).is_err()) {
-			self.update_provenance(output, &mut |record| {
-				record.producers.retain(|producer| producer != id);
+	/// Drops the finished bake of `producer` from the producers of `output`, which that bake no longer stores, and
+	/// deletes `output` in the same write when nothing else keeps it, so a bake that stores it meanwhile keeps it.
+	async fn release_output(&self, producer: &str, output: &str) {
+		let deleted = self
+			.resource_storage_backend
+			.delete(ResourceId::new(output), &mut |record| {
+				record.producers.retain(|id| id != producer);
 				// A resource that was also baked by request keeps its own record and stays.
-				if record.producers.is_empty() && record.inputs.is_none() {
-					orphans.push(output.clone());
-				}
-				true
-			});
+				record.producers.is_empty() && record.inputs.is_none()
+			})
+			.await;
+		match deleted {
+			Ok(true) => {
+				log::info!("Removed resource '{output}'. The latest bake of '{producer}' no longer stores it.");
+				self.store_generation.fetch_add(1, Ordering::AcqRel);
+			}
+			Ok(false) => {}
+			Err(error) => log::warn!("{error}"),
 		}
-
-		self.update_provenance(id, &mut |record| {
-			record.inputs = Some(std::mem::take(&mut inputs));
-			record.outputs = std::mem::take(&mut outputs);
-			true
-		});
-
-		orphans
 	}
 }
 

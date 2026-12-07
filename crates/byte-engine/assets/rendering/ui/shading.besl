@@ -12,27 +12,33 @@ use ::byte_engine::rendering::ui::layouts::ui::*;
 box_distance: fn (centered: vec2f, half: vec2f, across: vec4f, down: vec4f, exponent: f32) -> f32 {
 	// The corner on the point's side of each axis. Value-only branches lower to selects, so nothing here diverges.
 	let right: bool = centered.x >= 0.0;
-	let top_across: f32 = if (right) { across.y } else { across.x };
-	let top_down: f32 = if (right) { down.y } else { down.x };
-	let bottom_across: f32 = if (right) { across.z } else { across.w };
-	let bottom_down: f32 = if (right) { down.z } else { down.w };
+	let top_across: f32 = when right { true => { across.y } false => { across.x } };
+	let top_down: f32 = when right { true => { down.y } false => { down.x } };
+	let bottom_across: f32 = when right { true => { across.z } false => { across.w } };
+	let bottom_down: f32 = when right { true => { down.z } false => { down.w } };
 	let bottom: bool = centered.y >= 0.0;
-	let radius_across: f32 = clamp(if (bottom) { bottom_across } else { top_across }, 0.0, half.x);
-	let radius_down: f32 = clamp(if (bottom) { bottom_down } else { top_down }, 0.0, half.y);
+	let radius_across: f32 = clamp(when bottom { true => { bottom_across } false => { top_across } }, 0.0, half.x);
+	let radius_down: f32 = clamp(when bottom { true => { bottom_down } false => { top_down } }, 0.0, half.y);
 	let edge: vec2f = abs(centered) - half;
 	let delta: vec2f = edge + vec2f(radius_across, radius_down);
-	if (delta.x <= 0.0 || delta.y <= 0.0 || radius_across < 0.0001 || radius_down < 0.0001) {
-		return max(edge.x, edge.y);
+	when delta.x <= 0.0 || delta.y <= 0.0 || radius_across < 0.0001 || radius_down < 0.0001 {
+		true => {
+			return max(edge.x, edge.y);
+		}
+		false => {}
 	}
 	let inverse_across: f32 = 1.0 / radius_across;
 	let inverse_down: f32 = 1.0 / radius_down;
 	let q: vec2f = vec2f(delta.x * inverse_across, delta.y * inverse_down);
 	// A circular or elliptical corner, which is nearly every corner, needs no power: the field is |q| - 1 and its
 	// gradient is q over the radii and |q|.
-	if (abs(exponent - 2.0) < 0.001) {
-		let length_squared: f32 = dot(q, q);
-		let slope: vec2f = vec2f(q.x * inverse_across, q.y * inverse_down);
-		return (length_squared - sqrt(length_squared)) * inversesqrt(max(dot(slope, slope), 0.000000000001));
+	when abs(exponent - 2.0) < 0.001 {
+		true => {
+			let length_squared: f32 = dot(q, q);
+			let slope: vec2f = vec2f(q.x * inverse_across, q.y * inverse_down);
+			return (length_squared - sqrt(length_squared)) * inversesqrt(max(dot(slope, slope), 0.000000000001));
+		}
+		false => {}
 	}
 	// The field's gradient holds q^(n - 1) and sum^(1 / n - 1), which are the powers the field already took divided
 	// by q and by the sum, and q times a radius is delta. Three powers serve where the plain form takes five.
@@ -53,22 +59,34 @@ rect_coverage: fn (rect: vec4f, shape: u32, radii: vec4f, sides: vec4f, pixel: v
 	let rounded: bool = has_radii(shape);
 	let stroked: bool = has_stroke(shape);
 	// A square fill has its edges on whole pixels, so the rasterizer already resolved its coverage.
-	if (!rounded && !stroked) {
-		return 1.0;
+	when !rounded && !stroked {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let centered_position: vec2f = pixel - vec2f(rect.x, rect.y) - half_size;
 	let exponent: f32 = corner_exponent(shape);
 	let fill_coverage: f32 = 1.0;
-	if (rounded) {
-		let outer: f32 = box_distance(centered_position, half_size, radii, radii, exponent);
-		fill_coverage = clamp(0.5 - outer / max(fwidth(outer), 1.0), 0.0, 1.0);
+	when rounded {
+		true => {
+			let outer: f32 = box_distance(centered_position, half_size, radii, radii, exponent);
+			fill_coverage = clamp(0.5 - outer / max(fwidth(outer), 1.0), 0.0, 1.0);
+		}
+		false => {}
 	}
-	if (!stroked) {
-		return fill_coverage;
+	when !stroked {
+		true => {
+			return fill_coverage;
+		}
+		false => {}
 	}
 	let inner_half: vec2f = vec2f(half_size.x - (sides.y + sides.w) * 0.5, half_size.y - (sides.x + sides.z) * 0.5);
-	if (inner_half.x <= 0.0 || inner_half.y <= 0.0) {
-		return fill_coverage;
+	when inner_half.x <= 0.0 || inner_half.y <= 0.0 {
+		true => {
+			return fill_coverage;
+		}
+		false => {}
 	}
 	let inner_center: vec2f = vec2f((sides.w - sides.y) * 0.5, (sides.x - sides.z) * 0.5);
 	let across: vec4f = vec4f(
@@ -96,8 +114,11 @@ shadow_erf: fn (x: f32) -> f32 {
 	let p: f32 = 1.0 + (0.278393 + (0.230389 + 0.078108 * a * a) * a) * a;
 	let p2: f32 = p * p;
 	let magnitude: f32 = 1.0 - 1.0 / (p2 * p2);
-	if (x < 0.0) {
-		return 0.0 - magnitude;
+	when x < 0.0 {
+		true => {
+			return 0.0 - magnitude;
+		}
+		false => {}
 	}
 	return magnitude;
 }
@@ -115,8 +136,8 @@ shadow_reach: fn (y: f32, corner_radius: f32, half_size: vec2f) -> f32 {
 // `scale` is 1 / (sigma sqrt(2)), which every row of a pixel shares.
 shadow_row: fn (x: f32, y: f32, scale: f32, radii: vec4f, half_size: vec2f) -> f32 {
 	let below: bool = y > 0.0;
-	let left: f32 = shadow_reach(y, if (below) { radii.w } else { radii.x }, half_size);
-	let right: f32 = shadow_reach(y, if (below) { radii.z } else { radii.y }, half_size);
+	let left: f32 = shadow_reach(y, when below { true => { radii.w } false => { radii.x } }, half_size);
+	let right: f32 = shadow_reach(y, when below { true => { radii.z } false => { radii.y } }, half_size);
 	return 0.5 * (shadow_erf((x + left) * scale) - shadow_erf((x - right) * scale));
 }
 
@@ -126,8 +147,11 @@ shadow_row: fn (x: f32, y: f32, scale: f32, radii: vec4f, half_size: vec2f) -> f
 // circular, which no blur wide enough to see can tell apart.
 shadow_coverage: fn (rect: vec4f, corner_radii: vec4f, sigma: f32, pixel: vec2f) -> f32 {
 	let half_size: vec2f = vec2f(rect.z, rect.w) * 0.5;
-	if (min(half_size.x, half_size.y) <= 0.0) {
-		return 0.0;
+	when min(half_size.x, half_size.y) <= 0.0 {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	let point: vec2f = pixel - vec2f(rect.x, rect.y) - half_size;
 	let shortest: f32 = min(half_size.x, half_size.y);
@@ -174,28 +198,37 @@ sector_coverage: fn (rect: vec4f, shape: vec4f, inset: f32, full: bool, pixel: v
 	// Anything short of a full turn is also cut by a wedge. Turned so the wedge is symmetric about
 	// the x axis, its field is the distance to the nearer boundary ray, negative inside the wedge.
 	// See Inigo Quilez, "2D distance functions": https://iquilezles.org/articles/distfunctions2d
-	if (!full) {
-		let half_sweep: f32 = max(sweep, 0.0) * 0.5;
-		let middle: f32 = shape.y + half_sweep;
-		let turn_cos: f32 = cos(middle);
-		let turn_sin: f32 = sin(middle);
-		let wedge_position: vec2f = vec2f(
-			turn_cos * centered_position.x + turn_sin * centered_position.y,
-			abs(turn_cos * centered_position.y - turn_sin * centered_position.x)
-		);
-		let edge: vec2f = vec2f(cos(half_sweep), sin(half_sweep));
-		let along_edge: f32 = clamp(dot(wedge_position, edge), 0.0, outer_radius);
-		let to_edge: vec2f = wedge_position - edge * along_edge;
-		let wedge_distance: f32 = length(to_edge);
-		if (edge.x * wedge_position.y - edge.y * wedge_position.x < 0.0) {
-			wedge_distance = 0.0 - wedge_distance;
+	when !full {
+		true => {
+			let half_sweep: f32 = max(sweep, 0.0) * 0.5;
+			let middle: f32 = shape.y + half_sweep;
+			let turn_cos: f32 = cos(middle);
+			let turn_sin: f32 = sin(middle);
+			let wedge_position: vec2f = vec2f(
+				turn_cos * centered_position.x + turn_sin * centered_position.y,
+				abs(turn_cos * centered_position.y - turn_sin * centered_position.x)
+			);
+			let edge: vec2f = vec2f(cos(half_sweep), sin(half_sweep));
+			let along_edge: f32 = clamp(dot(wedge_position, edge), 0.0, outer_radius);
+			let to_edge: vec2f = wedge_position - edge * along_edge;
+			let wedge_distance: f32 = length(to_edge);
+			when edge.x * wedge_position.y - edge.y * wedge_position.x < 0.0 {
+				true => {
+					wedge_distance = 0.0 - wedge_distance;
+				}
+				false => {}
+			}
+			field_distance = max(field_distance, wedge_distance + inset);
 		}
-		field_distance = max(field_distance, wedge_distance + inset);
+		false => {}
 	}
 
 	let fill_coverage: f32 = clamp(0.5 - field_distance, 0.0, 1.0);
-	if (stroke_width <= 0.0) {
-		return fill_coverage;
+	when stroke_width <= 0.0 {
+		true => {
+			return fill_coverage;
+		}
+		false => {}
 	}
 	let inner_coverage: f32 = clamp(0.5 - (field_distance + stroke_width), 0.0, 1.0);
 	return max(fill_coverage - inner_coverage, 0.0);
@@ -220,16 +253,25 @@ turned_edge_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	let header: u32 = ui.primitives[index].header;
 	let kind: u32 = primitive_kind(header);
 	// The record's own tests come first: they turn glyphs, curves, and paths away before any read of the mask table.
-	if (kind != 3 && (kind > 1 || has_radii(ui.primitives[index].data0))) {
-		return 1.0;
+	when kind != 3 && (kind > 1 || has_radii(ui.primitives[index].data0)) {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	// Entry zero is no mask and no turn, so only a masked primitive follows its index into the table.
 	let mask: u32 = primitive_mask(header);
-	if (mask == 0) {
-		return 1.0;
+	when mask == 0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
-	if (abs(ui.masks[mask].rotation.y) <= 0.00001) {
-		return 1.0;
+	when abs(ui.masks[mask].rotation.y) <= 0.00001 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let bounds: vec4f = ui.primitives[index].bounds;
 	let inside: vec2f = min(pixel - vec2f(bounds.x, bounds.y), vec2f(bounds.z, bounds.w) - pixel);
@@ -240,12 +282,18 @@ turned_edge_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 // Coverage left by a primitive's hard clip and feathered mask with their edges moved by `moved`,
 // as (x0, y0, x1, y1), which a moving primitive's motion record gives for a point of its shutter.
 moved_mask_coverage: fn (ui: Ui, index: u32, pixel: vec2f, moved: vec4f) -> f32 {
-	if (index == 0) {
-		return 1.0;
+	when index == 0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let clip: vec4f = ui.masks[index].clip + moved;
-	if (pixel.x < clip.x || pixel.y < clip.y || pixel.x >= clip.z || pixel.y >= clip.w) {
-		return 0.0;
+	when pixel.x < clip.x || pixel.y < clip.y || pixel.x >= clip.z || pixel.y >= clip.w {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	let mask_rect: vec4f = ui.masks[index].rect;
 	let rect: vec4f = vec4f(
@@ -254,27 +302,45 @@ moved_mask_coverage: fn (ui: Ui, index: u32, pixel: vec2f, moved: vec4f) -> f32 
 		mask_rect.z + moved.z - moved.x,
 		mask_rect.w + moved.w - moved.y
 	);
-	if (min(rect.z, rect.w) < 0.0001) {
-		return 1.0;
+	when min(rect.z, rect.w) < 0.0001 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 
 	let edges: vec4f = ui.masks[index].edges;
 	let coverage: f32 = 1.0;
-	if (edges.x >= 0.0001) {
-		coverage = coverage * smoothstep(0.0, edges.x, pixel.y - rect.y);
+	when edges.x >= 0.0001 {
+		true => {
+			coverage = coverage * smoothstep(0.0, edges.x, pixel.y - rect.y);
+		}
+		false => {}
 	}
-	if (edges.y >= 0.0001) {
-		coverage = coverage * smoothstep(0.0, edges.y, rect.x + rect.z - pixel.x);
+	when edges.y >= 0.0001 {
+		true => {
+			coverage = coverage * smoothstep(0.0, edges.y, rect.x + rect.z - pixel.x);
+		}
+		false => {}
 	}
-	if (edges.z >= 0.0001) {
-		coverage = coverage * smoothstep(0.0, edges.z, rect.y + rect.w - pixel.y);
+	when edges.z >= 0.0001 {
+		true => {
+			coverage = coverage * smoothstep(0.0, edges.z, rect.y + rect.w - pixel.y);
+		}
+		false => {}
 	}
-	if (edges.w >= 0.0001) {
-		coverage = coverage * smoothstep(0.0, edges.w, pixel.x - rect.x);
+	when edges.w >= 0.0001 {
+		true => {
+			coverage = coverage * smoothstep(0.0, edges.w, pixel.x - rect.x);
+		}
+		false => {}
 	}
 
-	if (ui.masks[index].corner.x < 0.0001) {
-		return coverage;
+	when ui.masks[index].corner.x < 0.0001 {
+		true => {
+			return coverage;
+		}
+		false => {}
 	}
 	let half_size: vec2f = vec2f(rect.z, rect.w) * 0.5;
 	let centered_position: vec2f = pixel - vec2f(rect.x, rect.y) - half_size;
@@ -297,16 +363,22 @@ mask_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 // index into `masks` in the low bits of `data0`; zero is no fade. Every other kind uses `data0` for something else.
 fade_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
-	if (kind == 0 || kind == 1 || kind == 6 || kind == 7) {
-		return mask_coverage(ui, fade_mask(ui.primitives[index].data0), pixel);
+	when kind == 0 || kind == 1 || kind == 6 || kind == 7 {
+		true => {
+			return mask_coverage(ui, fade_mask(ui.primitives[index].data0), pixel);
+		}
+		false => {}
 	}
 	return 1.0;
 }
 
 cube_root: fn (value: f32) -> f32 {
 	let root: f32 = pow(abs(value), 0.33333334);
-	if (value < 0.0) {
-		return 0.0 - root;
+	when value < 0.0 {
+		true => {
+			return 0.0 - root;
+		}
+		false => {}
 	}
 	return root;
 }
@@ -324,16 +396,19 @@ closest_parameter: fn (from: vec2f, control: vec2f, to: vec2f, pixel: vec2f) -> 
 	// The cubic is normalized by |b|^2, which loses all precision as the curve straightens. A nearly
 	// straight curve's closest point is next to the chord projection, where Newton's method on the
 	// distance derivative converges in two steps.
-	if (bb < aa * 0.001) {
-		let chord: vec2f = to - from;
-		let t: f32 = clamp((0.0 - dot(d, chord)) / max(dot(chord, chord), 0.00000001), 0.0, 1.0);
-		for (let i: u32 = 0; i < 2; i = i + 1) {
-			let tangent: vec2f = a + b * t;
-			let offset: vec2f = d + (a * 2.0 + b * t) * t;
-			let slope: f32 = max(dot(tangent, tangent) * 2.0 + dot(offset, b), 0.00000001);
-			t = clamp(t - dot(offset, tangent) / slope, 0.0, 1.0);
+	when bb < aa * 0.001 {
+		true => {
+			let chord: vec2f = to - from;
+			let t: f32 = clamp((0.0 - dot(d, chord)) / max(dot(chord, chord), 0.00000001), 0.0, 1.0);
+			for (let i: u32 = 0; i < 2; i = i + 1) {
+				let tangent: vec2f = a + b * t;
+				let offset: vec2f = d + (a * 2.0 + b * t) * t;
+				let slope: f32 = max(dot(tangent, tangent) * 2.0 + dot(offset, b), 0.00000001);
+				t = clamp(t - dot(offset, tangent) / slope, 0.0, 1.0);
+			}
+			return t;
 		}
-		return t;
+		false => {}
 	}
 
 	let kk: f32 = 1.0 / bb;
@@ -343,10 +418,13 @@ closest_parameter: fn (from: vec2f, control: vec2f, to: vec2f, pixel: vec2f) -> 
 	let p: f32 = ky - kx * kx;
 	let q: f32 = kx * (2.0 * kx * kx - 3.0 * ky) + kz;
 	let h: f32 = q * q + 4.0 * p * p * p;
-	if (h >= 0.0) {
-		// One real root.
-		let root: f32 = sqrt(h);
-		return clamp(cube_root((root - q) * 0.5) + cube_root((0.0 - root - q) * 0.5) - kx, 0.0, 1.0);
+	when h >= 0.0 {
+		true => {
+			// One real root.
+			let root: f32 = sqrt(h);
+			return clamp(cube_root((root - q) * 0.5) + cube_root((0.0 - root - q) * 0.5) - kx, 0.0, 1.0);
+		}
+		false => {}
 	}
 
 	// Three real roots. The closest point is at one of these two; the third is a local maximum.
@@ -358,8 +436,11 @@ closest_parameter: fn (from: vec2f, control: vec2f, to: vec2f, pixel: vec2f) -> 
 	let t2: f32 = clamp((0.0 - n - m) * z - kx, 0.0, 1.0);
 	let offset1: vec2f = d + (a * 2.0 + b * t1) * t1;
 	let offset2: vec2f = d + (a * 2.0 + b * t2) * t2;
-	if (dot(offset1, offset1) < dot(offset2, offset2)) {
-		return t1;
+	when dot(offset1, offset1) < dot(offset2, offset2) {
+		true => {
+			return t1;
+		}
+		false => {}
 	}
 	return t2;
 }
@@ -376,8 +457,11 @@ joint_side: fn (ui: Ui, index: u32, numerator: u32, count: u32, pixel: vec2f) ->
 	let s: f32 = 1.0 - t;
 	let joint: vec2f = c0 * (s * s * s) + c1 * (3.0 * s * s * t) + c2 * (3.0 * s * t * t) + c3 * (t * t * t);
 	let tangent: vec2f = (c1 - c0) * (s * s) + (c2 - c1) * (2.0 * s * t) + (c3 - c2) * (t * t);
-	if (dot(tangent, tangent) < 0.000000000001) {
-		tangent = c3 - c0;
+	when dot(tangent, tangent) < 0.000000000001 {
+		true => {
+			tangent = c3 - c0;
+		}
+		false => {}
 	}
 	return dot(pixel - joint, tangent);
 }
@@ -389,15 +473,27 @@ curve_coverage: fn (ui: Ui, index: u32, from: vec2f, control: vec2f, to: vec2f, 
 	let caps: u32 = curve_caps(ui.primitives[index].data0);
 
 	// A capped end also owns the pixels past it, which the clamped distance rounds off.
-	if (piece > 0 || (caps & 1) == 0) {
-		if (joint_side(ui, index, piece, count, pixel) < 0.0) {
-			return 0.0;
+	when piece > 0 || (caps & 1) == 0 {
+		true => {
+			when joint_side(ui, index, piece, count, pixel) < 0.0 {
+				true => {
+					return 0.0;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
-	if (piece + 1 < count || (caps & 2) == 0) {
-		if (joint_side(ui, index, piece + 1, count, pixel) >= 0.0) {
-			return 0.0;
+	when piece + 1 < count || (caps & 2) == 0 {
+		true => {
+			when joint_side(ui, index, piece + 1, count, pixel) >= 0.0 {
+				true => {
+					return 0.0;
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
 
 	let t: f32 = closest_parameter(from, control, to, pixel);
@@ -440,9 +536,9 @@ curve_coverage: fn (ui: Ui, index: u32, from: vec2f, control: vec2f, to: vec2f, 
 root_code: fn (y1: f32, y2: f32, y3: f32) -> u32 {
 	// One bit per control point below the ray indexes the eligibility table 0x2E74. Each bit is a select on a
 	// comparison, as the reference builds them from sign bits, so no float arithmetic or conversion is involved.
-	let first: u32 = if (y1 < 0.0) { 1 } else { 0 };
-	let second: u32 = if (y2 < 0.0) { 2 } else { 0 };
-	let third: u32 = if (y3 < 0.0) { 4 } else { 0 };
+	let first: u32 = when y1 < 0.0 { true => { 1 } false => { 0 } };
+	let second: u32 = when y2 < 0.0 { true => { 2 } false => { 0 } };
+	let third: u32 = when y3 < 0.0 { true => { 4 } false => { 0 } };
 	return (11892 >> (first | second | third)) & 257;
 }
 
@@ -461,14 +557,17 @@ crossings: fn (a1: f32, a2: f32, a3: f32, b1: f32, b2: f32, b3: f32) -> vec2f {
 	let t2: f32 = 0.0;
 
 	// A nearly linear polynomial has the single root of -2b t + c. The threshold is 1 / 65536.
-	if (abs(a_across) < 0.0000152587890625) {
-		t1 = b1 * 0.5 / b_across;
-		t2 = t1;
-	} else {
-		// One reciprocal serves both roots, as in the reference.
-		let inverse: f32 = 1.0 / a_across;
-		t1 = (b_across - d) * inverse;
-		t2 = (b_across + d) * inverse;
+	when abs(a_across) < 0.0000152587890625 {
+		true => {
+			t1 = b1 * 0.5 / b_across;
+			t2 = t1;
+		}
+		false => {
+			// One reciprocal serves both roots, as in the reference.
+			let inverse: f32 = 1.0 / a_across;
+			t1 = (b_across - d) * inverse;
+			t2 = (b_across + d) * inverse;
+		}
 	}
 
 	return vec2f((a_along * t1 - b_along * 2.0) * t1 + a1, (a_along * t2 - b_along * 2.0) * t2 + a1);
@@ -493,22 +592,34 @@ horizontal_coverage: fn (ui: Ui, header: u32, glyph: u32, coord: vec2f, pixels_p
 		let y3: f32 = p3.y - coord.y;
 
 		// Curves are sorted by descending largest x. Once one ends left of the pixel, so do the rest.
-		if (max(max(x1, x2), x3) * pixels_per_em < 0.0 - 0.5) {
-			break;
+		when max(max(x1, x2), x3) * pixels_per_em < 0.0 - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 
 		let code: u32 = root_code(y1, y2, y3);
-		if (code != 0) {
-			// Scale the crossings so that the pixel spans -0.5 to 0.5.
-			let r: vec2f = crossings(x1, x2, x3, y1, y2, y3) * pixels_per_em;
-			if ((code & 1) != 0) {
-				coverage = coverage + clamp(r.x + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+		when code != 0 {
+			true => {
+				// Scale the crossings so that the pixel spans -0.5 to 0.5.
+				let r: vec2f = crossings(x1, x2, x3, y1, y2, y3) * pixels_per_em;
+				when (code & 1) != 0 {
+					true => {
+						coverage = coverage + clamp(r.x + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+				when code > 1 {
+					true => {
+						coverage = coverage - clamp(r.y + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
 			}
-			if (code > 1) {
-				coverage = coverage - clamp(r.y + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
-			}
+			false => {}
 		}
 	}
 
@@ -534,22 +645,34 @@ vertical_coverage: fn (ui: Ui, header: u32, glyph: u32, coord: vec2f, pixels_per
 		let y3: f32 = p3.y - coord.y;
 
 		// Curves are sorted by descending largest y. Once one ends below the pixel, so do the rest.
-		if (max(max(y1, y2), y3) * pixels_per_em < 0.0 - 0.5) {
-			break;
+		when max(max(y1, y2), y3) * pixels_per_em < 0.0 - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 
 		let code: u32 = root_code(x1, x2, x3);
-		if (code != 0) {
-			let r: vec2f = crossings(y1, y2, y3, x1, x2, x3) * pixels_per_em;
-			// A vertical ray sees the opposite winding of a horizontal one, so the signs swap.
-			if ((code & 1) != 0) {
-				coverage = coverage - clamp(r.x + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+		when code != 0 {
+			true => {
+				let r: vec2f = crossings(y1, y2, y3, x1, x2, x3) * pixels_per_em;
+				// A vertical ray sees the opposite winding of a horizontal one, so the signs swap.
+				when (code & 1) != 0 {
+					true => {
+						coverage = coverage - clamp(r.x + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+				when code > 1 {
+					true => {
+						coverage = coverage + clamp(r.y + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
 			}
-			if (code > 1) {
-				coverage = coverage + clamp(r.y + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
-			}
+			false => {}
 		}
 	}
 
@@ -605,21 +728,33 @@ path_horizontal_coverage: fn (ui: Ui, header: u32, path: u32, coord: vec2f, pixe
 		let x3: f32 = p3.x - coord.x;
 		let y3: f32 = p3.y - coord.y;
 
-		if (max(max(x1, x2), x3) * pixels_per_unit < 0.0 - 0.5) {
-			break;
+		when max(max(x1, x2), x3) * pixels_per_unit < 0.0 - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 
 		let code: u32 = root_code(y1, y2, y3);
-		if (code != 0) {
-			let r: vec2f = crossings(x1, x2, x3, y1, y2, y3) * pixels_per_unit;
-			if ((code & 1) != 0) {
-				coverage = coverage + clamp(r.x + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+		when code != 0 {
+			true => {
+				let r: vec2f = crossings(x1, x2, x3, y1, y2, y3) * pixels_per_unit;
+				when (code & 1) != 0 {
+					true => {
+						coverage = coverage + clamp(r.x + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+				when code > 1 {
+					true => {
+						coverage = coverage - clamp(r.y + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
 			}
-			if (code > 1) {
-				coverage = coverage - clamp(r.y + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
-			}
+			false => {}
 		}
 	}
 
@@ -643,21 +778,33 @@ path_vertical_coverage: fn (ui: Ui, header: u32, path: u32, coord: vec2f, pixels
 		let x3: f32 = p3.x - coord.x;
 		let y3: f32 = p3.y - coord.y;
 
-		if (max(max(y1, y2), y3) * pixels_per_unit < 0.0 - 0.5) {
-			break;
+		when max(max(y1, y2), y3) * pixels_per_unit < 0.0 - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
 		}
 
 		let code: u32 = root_code(x1, x2, x3);
-		if (code != 0) {
-			let r: vec2f = crossings(y1, y2, y3, x1, x2, x3) * pixels_per_unit;
-			if ((code & 1) != 0) {
-				coverage = coverage - clamp(r.x + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+		when code != 0 {
+			true => {
+				let r: vec2f = crossings(y1, y2, y3, x1, x2, x3) * pixels_per_unit;
+				when (code & 1) != 0 {
+					true => {
+						coverage = coverage - clamp(r.x + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+				when code > 1 {
+					true => {
+						coverage = coverage + clamp(r.y + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
 			}
-			if (code > 1) {
-				coverage = coverage + clamp(r.y + 0.5, 0.0, 1.0);
-				weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
-			}
+			false => {}
 		}
 	}
 
@@ -716,11 +863,17 @@ sample_backdrop: fn(ui: Ui, pixel: vec2f, resolution_mix: f32) -> vec4f {
 	let full_uv: vec2f = pixel / vec2f(f32(full_size.x), f32(full_size.y));
 	let half_uv: vec2f = pixel / (half_texture_size * 2.0);
 	let half_texel: vec2f = vec2f(0.5, 0.5) / half_texture_size;
-	if (resolution_mix <= 0.0) {
-		return texture_lod(ui.full_blurred_texture, full_uv);
+	when resolution_mix <= 0.0 {
+		true => {
+			return texture_lod(ui.full_blurred_texture, full_uv);
+		}
+		false => {}
 	}
-	if (resolution_mix >= 1.0) {
-		return reconstruct_half_resolution(ui, half_uv, half_texel);
+	when resolution_mix >= 1.0 {
+		true => {
+			return reconstruct_half_resolution(ui, half_uv, half_texel);
+		}
+		false => {}
 	}
 	let full_blurred: vec4f = texture_lod(ui.full_blurred_texture, full_uv);
 	let half_blurred: vec4f = reconstruct_half_resolution(ui, half_uv, half_texel);
@@ -734,14 +887,20 @@ paint: fn (ui: Ui, index: u32, pixel: vec2f) -> vec4f {
 	// The record keeps its colors in half precision, which the half float layer they are drawn to can't tell from single.
 	let color: vec4f = vec4f(ui.primitives[index].color);
 	let entry: u32 = primitive_paint(ui.primitives[index].header);
-	if (entry == 0) {
-		return color;
+	when entry == 0 {
+		true => {
+			return color;
+		}
+		false => {}
 	}
 	let axis: vec4f = ui.paints[entry].axis;
 	let direction: vec2f = vec2f(axis.z - axis.x, axis.w - axis.y);
 	let length_squared: f32 = dot(direction, direction);
-	if (length_squared <= 0.0) {
-		return color;
+	when length_squared <= 0.0 {
+		true => {
+			return color;
+		}
+		false => {}
 	}
 	let offset: vec2f = vec2f(pixel.x - axis.x, pixel.y - axis.y);
 	let t: f32 = clamp(dot(offset, direction) / length_squared, 0.0, 1.0);
@@ -764,31 +923,37 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
 
 	// Image. Its color alpha holds the opacity.
-	if (kind == 3) {
-		let texel: vec4f = sample(ui.textures[ui.primitives[index].data0], uv);
-		return vec4f(texel.x, texel.y, texel.z, texel.w * f32(ui.primitives[index].color.w));
+	when kind == 3 {
+		true => {
+			let texel: vec4f = sample(ui.textures[ui.primitives[index].data0], uv);
+			return vec4f(texel.x, texel.y, texel.z, texel.w * f32(ui.primitives[index].color.w));
+		}
+		false => {}
 	}
 
 	// Backdrop blur. The shape's coverage is the source alpha.
-	if (kind == 1 || kind == 7 || kind == 9) {
-		// A backdrop blur paints no color of its own, so its resolution mix rides in the color's alpha.
-		let resolution_mix: f32 = f32(ui.primitives[index].color.w);
-		let blurred: vec4f = sample_backdrop(ui, backdrop, clamp(resolution_mix, 0.0, 1.0));
-		let shape: f32 = match kind {
-			9 => path_coverage(ui, index, pixel),
-			7 => sector_record_coverage(ui, index, pixel),
-			_ => rect_coverage(
-				ui.primitives[index].a,
-				ui.primitives[index].data0,
-				vec4f(ui.primitives[index].radii),
-				vec4f(0.0, 0.0, 0.0, 0.0),
-				pixel
-			),
-		};
-		return vec4f(blurred.x, blurred.y, blurred.z, shape);
+	when kind == 1 || kind == 7 || kind == 9 {
+		true => {
+			// A backdrop blur paints no color of its own, so its resolution mix rides in the color's alpha.
+			let resolution_mix: f32 = f32(ui.primitives[index].color.w);
+			let blurred: vec4f = sample_backdrop(ui, backdrop, clamp(resolution_mix, 0.0, 1.0));
+			let shape: f32 = when kind {
+				9 => path_coverage(ui, index, pixel),
+				7 => sector_record_coverage(ui, index, pixel),
+				_ => rect_coverage(
+					ui.primitives[index].a,
+					ui.primitives[index].data0,
+					vec4f(ui.primitives[index].radii),
+					vec4f(0.0, 0.0, 0.0, 0.0),
+					pixel
+				),
+			};
+			return vec4f(blurred.x, blurred.y, blurred.z, shape);
+		}
+		false => {}
 	}
 
-	let coverage: f32 = match kind {
+	let coverage: f32 = when kind {
 		// Outline glyph.
 		4 => glyph_coverage(ui, index, pixel),
 		// Filled path.
@@ -848,20 +1013,23 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 			// A sharp inset shadow, a highlight or a groove along an edge, cuts its hole with the element's own edge.
 			let sharp: bool = parameters.x < 0.5;
 			let shadow: f32 = 0.0;
-			if (sharp) {
-				// Its corner exponent and its one-pixel ramp: the Gaussian, raised to half a pixel and drawn with
-				// circular corners, is softer, and would leave a hairline of shadow along every edge the offset keeps.
-				let half: vec2f = vec2f(moved.z, moved.w) * 0.5;
-				let distance: f32 = box_distance(
-					pixel - vec2f(moved.x, moved.y) - half,
-					half,
-					moved_radii,
-					moved_radii,
-					corner_exponent(shape)
-				);
-				shadow = clamp(0.5 - distance, 0.0, 1.0);
-			} else {
-				shadow = shadow_coverage(moved, moved_radii, parameters.x, pixel);
+			when sharp {
+				true => {
+					// Its corner exponent and its one-pixel ramp: the Gaussian, raised to half a pixel and drawn with
+					// circular corners, is softer, and would leave a hairline of shadow along every edge the offset keeps.
+					let half: vec2f = vec2f(moved.z, moved.w) * 0.5;
+					let distance: f32 = box_distance(
+						pixel - vec2f(moved.x, moved.y) - half,
+						half,
+						moved_radii,
+						moved_radii,
+						corner_exponent(shape)
+					);
+					shadow = clamp(0.5 - distance, 0.0, 1.0);
+				}
+				false => {
+					shadow = shadow_coverage(moved, moved_radii, parameters.x, pixel);
+				}
 			}
 			// An inset shadow darkens the element's own shape around the hole. The shape is measured after the blur:
 			// measured before, the rectangle and radii the blur needs would be held across the shape's distance,
@@ -869,7 +1037,7 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 			let element: f32 = rect_coverage(rect, shape, radii, vec4f(0.0, 0.0, 0.0, 0.0), pixel);
 			// A sharp hole's edge lies on the element's own where the offset keeps it, so it's cut out as a stroke's
 			// hole is, by subtracting coverage: multiplying would leave a quarter where both edges half cover a pixel.
-			shadow = if (sharp) { max(element - shadow, 0.0) } else { element * (1.0 - shadow) };
+			shadow = when sharp { true => { max(element - shadow, 0.0) } false => { element * (1.0 - shadow) } };
 			shadow
 		}
 	};

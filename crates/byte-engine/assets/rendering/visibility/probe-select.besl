@@ -18,14 +18,20 @@ main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -
 	for (let index: u32 = 0; index < PROBE_PRIORITY_BUCKETS; index = index + 1) {
 		let bucket: u32 = PROBE_PRIORITY_BUCKETS - 1 - index;
 		let count: u32 = atomic_exchange(probe_gi_set.probe_schedule.histogram[bucket], 0);
-		if (!found) {
-			if (count >= remaining) {
-				threshold = bucket;
-				quota = remaining;
-				found = true;
-			} else {
-				remaining = remaining - count;
+		when !found {
+			true => {
+				when count >= remaining {
+					true => {
+						threshold = bucket;
+						quota = remaining;
+						found = true;
+					}
+					false => {
+						remaining = remaining - count;
+					}
+				}
 			}
+			false => {}
 		}
 	}
 	probe_gi_set.probe_schedule.threshold = threshold;

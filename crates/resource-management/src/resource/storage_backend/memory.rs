@@ -187,12 +187,25 @@ impl WriteStorageBackend for MemoryStorageBackend {
 		Ok(())
 	}
 
-	async fn delete<'a>(&'a self, id: ResourceId<'a>) -> Result<(), String> {
-		self.resources.lock().remove(id.as_ref());
-		self.provenance.lock().remove(id.as_ref());
-		#[cfg(debug_assertions)]
-		self.traces.lock().remove(id.as_ref());
-		Ok(())
+	async fn delete<'a>(
+		&'a self,
+		id: ResourceId<'a>,
+		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
+	) -> Result<bool, String> {
+		// The records lock first, as when storing, and stay locked until the resource is gone.
+		let mut records = self.provenance.lock();
+		let mut delete = false;
+		update_record(&mut records, id.as_ref(), &mut |record| {
+			delete = decide(record);
+			true
+		});
+		if delete {
+			records.remove(id.as_ref());
+			self.resources.lock().remove(id.as_ref());
+			#[cfg(debug_assertions)]
+			self.traces.lock().remove(id.as_ref());
+		}
+		Ok(delete)
 	}
 
 	fn begin_resource<'a>(

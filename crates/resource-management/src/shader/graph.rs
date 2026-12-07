@@ -64,7 +64,7 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 				return_type,
 				..
 			} => params.iter().chain(statements).chain([return_type]).for_each(&mut visit),
-			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::Match { .. }) => {
+			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
 				branch.branch_children().for_each(&mut visit)
 			}
 			besl::Nodes::ForLoop {
@@ -111,7 +111,7 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 				besl::Expressions::Literal { .. }
 				| besl::Expressions::Continue
 				| besl::Expressions::Break
-				| besl::Expressions::Discard => {}
+				| besl::Expressions::Bail { .. } => {}
 			},
 			besl::Nodes::Binding { r#type, .. } => match r#type {
 				besl::BindingTypes::Buffer { members } => members.iter().for_each(&mut visit),

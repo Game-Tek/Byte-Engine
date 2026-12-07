@@ -202,11 +202,17 @@ virtual_shadow_texels_per_meter: fn (constants: vec4f, level: u32) -> f32 {
 virtual_shadow_level_holds: fn (sampling: VirtualShadowSampling, level: u32, center: vec2f, depth: f32) -> bool {
 	let margin: f32 = 10.0 + VIRTUAL_SHADOW_RECEIVER_REACH;
 	let side: f32 = f32(VIRTUAL_SHADOW_RESOLUTION);
-	if (center.x < margin || center.y < margin || center.x > side - margin || center.y > side - margin) {
-		return false;
+	when center.x < margin || center.y < margin || center.x > side - margin || center.y > side - margin {
+		true => {
+			return false;
+		}
+		false => {}
 	}
-	if (depth < 0.0 || depth > 1.0) {
-		return false;
+	when depth < 0.0 || depth > 1.0 {
+		true => {
+			return false;
+		}
+		false => {}
 	}
 	let page_texels: f32 = f32(VIRTUAL_SHADOW_PAGE_TEXELS);
 	let first_column: u32 = u32(floor((center.x - VIRTUAL_SHADOW_RECEIVER_REACH) / page_texels));
@@ -216,8 +222,11 @@ virtual_shadow_level_holds: fn (sampling: VirtualShadowSampling, level: u32, cen
 	for (let row: u32 = first_row; row <= last_row; row = row + 1) {
 		for (let column: u32 = first_column; column <= last_column; column = column + 1) {
 			let slot: u32 = virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, vec2u(column, row));
-			if ((sampling.sampled_page_table.entries[slot] & PAGE_ALLOCATED) == 0) {
-				return false;
+			when (sampling.sampled_page_table.entries[slot] & PAGE_ALLOCATED) == 0 {
+				true => {
+					return false;
+				}
+				false => {}
 			}
 		}
 	}
@@ -231,14 +240,23 @@ virtual_shadow_page_quad: fn (sampling: VirtualShadowSampling, level: u32, first
 	let entries: vec4u = vec4u(0, 0, 0, 0);
 	let last: u32 = VIRTUAL_SHADOW_PAGES - 1;
 	entries.x = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page)];
-	if (first_page.x < last) {
-		entries.y = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(1, 0))];
+	when first_page.x < last {
+		true => {
+			entries.y = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(1, 0))];
+		}
+		false => {}
 	}
-	if (first_page.y < last) {
-		entries.z = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(0, 1))];
+	when first_page.y < last {
+		true => {
+			entries.z = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(0, 1))];
+		}
+		false => {}
 	}
-	if (first_page.x < last && first_page.y < last) {
-		entries.w = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(1, 1))];
+	when first_page.x < last && first_page.y < last {
+		true => {
+			entries.w = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(1, 1))];
+		}
+		false => {}
 	}
 	return entries;
 }
@@ -246,14 +264,23 @@ virtual_shadow_page_quad: fn (sampling: VirtualShadowSampling, level: u32, first
 // Returns which of a page quad's entries holds a texel.
 virtual_shadow_quad_entry: fn (entries: vec4u, first_page: vec2u, texel: vec2u) -> u32 {
 	let page: vec2u = vec2u(texel.x / VIRTUAL_SHADOW_PAGE_TEXELS, texel.y / VIRTUAL_SHADOW_PAGE_TEXELS);
-	if (page.y == first_page.y) {
-		if (page.x == first_page.x) {
-			return entries.x;
+	when page.y == first_page.y {
+		true => {
+			when page.x == first_page.x {
+				true => {
+					return entries.x;
+				}
+				false => {}
+			}
+			return entries.y;
 		}
-		return entries.y;
+		false => {}
 	}
-	if (page.x == first_page.x) {
-		return entries.z;
+	when page.x == first_page.x {
+		true => {
+			return entries.z;
+		}
+		false => {}
 	}
 	return entries.w;
 }
@@ -270,8 +297,11 @@ virtual_shadow_page_shift: fn (sampling: VirtualShadowSampling, physical: u32) -
 // or no page backs it, which lights every receiver.
 virtual_shadow_texel_depth: fn (sampling: VirtualShadowSampling, entries: vec4u, first_page: vec2u, texel: vec2u) -> f32 {
 	let entry: u32 = virtual_shadow_quad_entry(entries, first_page, texel);
-	if ((entry & PAGE_ALLOCATED) == 0) {
-		return 0.0 - 1.0;
+	when (entry & PAGE_ALLOCATED) == 0 {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
 	}
 	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
 	let code: u32 = image_load_u32(
@@ -279,8 +309,11 @@ virtual_shadow_texel_depth: fn (sampling: VirtualShadowSampling, entries: vec4u,
 		virtual_shadow_physical_origin(sampling.sampled_frame.pool_pages_per_row, physical)
 			+ vec2u(texel.x % VIRTUAL_SHADOW_PAGE_TEXELS, texel.y % VIRTUAL_SHADOW_PAGE_TEXELS)
 	);
-	if (code == 0) {
-		return 0.0 - 1.0;
+	when code == 0 {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
 	}
 	return decode_virtual_shadow_depth(code) - virtual_shadow_page_shift(sampling, physical);
 }
@@ -290,8 +323,11 @@ virtual_shadow_texel_depth: fn (sampling: VirtualShadowSampling, entries: vec4u,
 virtual_shadow_cell: fn (sampling: VirtualShadowSampling, entries: vec4u, first_page: vec2u, cell: vec2u) -> vec2f {
 	let texel: vec2u = vec2u(cell.x * VIRTUAL_SHADOW_CELL_TEXELS, cell.y * VIRTUAL_SHADOW_CELL_TEXELS);
 	let entry: u32 = virtual_shadow_quad_entry(entries, first_page, texel);
-	if ((entry & PAGE_ALLOCATED) == 0) {
-		return vec2f(0.0 - 1.0, 0.0 - 1.0);
+	when (entry & PAGE_ALLOCATED) == 0 {
+		true => {
+			return vec2f(0.0 - 1.0, 0.0 - 1.0);
+		}
+		false => {}
 	}
 	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
 	let local: vec2u = vec2u(
@@ -337,29 +373,47 @@ virtual_shadow_occluder_distance: fn (
 	for (let y: u32 = first_cell.y; y <= last_cell.y; y = y + 1) {
 		for (let x: u32 = first_cell.x; x <= last_cell.x; x = x + 1) {
 			let cell: vec2f = virtual_shadow_cell(sampling, entries, first_page, vec2u(x, y));
-			if (cell.y <= receiver_depth + slope) {
-				all_above = false;
-			}
-			if (cell.x > receiver_depth - slope) {
-				any_above_plane = true;
-				// The plane's depth at the cell's center, which an occluder must rise above to shade the receiver.
-				let offset: vec2f = (vec2f(f32(x), f32(y)) + vec2f(0.5, 0.5)) * cell_texels - center;
-				let plane: f32 = receiver_depth + dot(depth_gradient, offset);
-				if (cell.x > plane) {
-					blocker_sum = blocker_sum + cell.x;
-					blocker_count = blocker_count + 1.0;
+			when cell.y <= receiver_depth + slope {
+				true => {
+					all_above = false;
 				}
+				false => {}
+			}
+			when cell.x > receiver_depth - slope {
+				true => {
+					any_above_plane = true;
+					// The plane's depth at the cell's center, which an occluder must rise above to shade the receiver.
+					let offset: vec2f = (vec2f(f32(x), f32(y)) + vec2f(0.5, 0.5)) * cell_texels - center;
+					let plane: f32 = receiver_depth + dot(depth_gradient, offset);
+					when cell.x > plane {
+						true => {
+							blocker_sum = blocker_sum + cell.x;
+							blocker_count = blocker_count + 1.0;
+						}
+						false => {}
+					}
+				}
+				false => {}
 			}
 		}
 	}
-	if (all_above) {
-		return 0.0 - 2.0;
+	when all_above {
+		true => {
+			return 0.0 - 2.0;
+		}
+		false => {}
 	}
-	if (any_above_plane == false) {
-		return 0.0 - 1.0;
+	when any_above_plane == false {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
 	}
-	if (blocker_count == 0.0) {
-		return 0.0;
+	when blocker_count == 0.0 {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	return max(blocker_sum / blocker_count - receiver_depth, 0.0) * sampling.sampled_frame.constants.w;
 }
@@ -393,20 +447,26 @@ virtual_shadow_penumbra: fn (
 		let weight_y: f32 = max(radius - abs(row_offset), 0.0);
 		row_weight_sum = row_weight_sum + weight_y;
 		// The block grid reaches past the tent, so its outer rows and columns weigh nothing and read no texel.
-		if (weight_y > 0.0) {
-			column_weight_sum = 0.0;
-			let row_lit: f32 = 0.0;
-			for (let column: u32 = 0; column < side; column = column + 1) {
-				let column_offset: f32 = first_offset.x + f32(column);
-				let weight_x: f32 = max(radius - abs(column_offset), 0.0);
-				column_weight_sum = column_weight_sum + weight_x;
-				if (weight_x > 0.0) {
-					let plane: f32 = receiver_depth + depth_gradient.x * column_offset + depth_gradient.y * row_offset;
-					let stored: f32 = virtual_shadow_texel_depth(sampling, entries, first_page, first + vec2u(column, row));
-					row_lit = row_lit + weight_x * step(stored, plane);
+		when weight_y > 0.0 {
+			true => {
+				column_weight_sum = 0.0;
+				let row_lit: f32 = 0.0;
+				for (let column: u32 = 0; column < side; column = column + 1) {
+					let column_offset: f32 = first_offset.x + f32(column);
+					let weight_x: f32 = max(radius - abs(column_offset), 0.0);
+					column_weight_sum = column_weight_sum + weight_x;
+					when weight_x > 0.0 {
+						true => {
+							let plane: f32 = receiver_depth + depth_gradient.x * column_offset + depth_gradient.y * row_offset;
+							let stored: f32 = virtual_shadow_texel_depth(sampling, entries, first_page, first + vec2u(column, row));
+							row_lit = row_lit + weight_x * step(stored, plane);
+						}
+						false => {}
+					}
 				}
+				lit = lit + weight_y * row_lit;
 			}
-			lit = lit + weight_y * row_lit;
+			false => {}
 		}
 	}
 	return lit / (column_weight_sum * row_weight_sum);

@@ -30,8 +30,11 @@ main: fn (input: StageInput, material_dispatch: MaterialDispatch) -> void {
 	// it. Every thread reads before any thread writes, so each step needs two barriers.
 	for (let distance: u32 = 1; distance < MATERIAL_OFFSET_WORKGROUP_SIZE; distance = distance * 2) {
 		let earlier: u32 = 0;
-		if (thread >= distance) {
-			earlier = thread_totals[thread - distance];
+		when thread >= distance {
+			true => {
+				earlier = thread_totals[thread - distance];
+			}
+			false => {}
 		}
 		workgroup_barrier();
 		thread_totals[thread] = thread_totals[thread] + earlier;
@@ -54,8 +57,11 @@ main: fn (input: StageInput, material_dispatch: MaterialDispatch) -> void {
 		// dispatch consumes all three components for group counts.
 		let groups: u32 = (tiles + 1) / 2;
 		let spare_threads: u32 = idle_threads + groups * 128 - tiles * 64;
-		if (pixels > spare_threads) {
-			groups = groups + (pixels - spare_threads + 127) / 128;
+		when pixels > spare_threads {
+			true => {
+				groups = groups + (pixels - spare_threads + 127) / 128;
+			}
+			false => {}
 		}
 		material_dispatch.material_evaluation_dispatches.material_evaluation_dispatches[material] = vec3u(
 			min(groups, EVALUATION_DISPATCH_ROW),

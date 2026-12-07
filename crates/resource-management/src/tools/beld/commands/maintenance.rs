@@ -64,8 +64,8 @@ pub async fn delete(destination_path: String, ids: Vec<String>) -> Result<(), i3
 	let mut ok = true;
 
 	for id in ids {
-		match storage_backend.delete(ResourceId::new(&id)).await {
-			Ok(()) => {
+		match storage_backend.delete(ResourceId::new(&id), &mut |_| true).await {
+			Ok(_) => {
 				log::info!("Deleted resource '{}'", id);
 			}
 			Err(error) => {

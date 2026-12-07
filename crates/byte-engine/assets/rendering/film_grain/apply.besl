@@ -51,14 +51,23 @@ zone_step: fn (luma: f32, low: f32, high: f32) -> f32 {
 zone_weight: fn (luma: f32, zones: vec4f, white_weight: f32) -> f32 {
 	let l: f32 = clamp(luma, 0.0, 1.0);
 	let weight: f32 = 0.0;
-	if (l <= 0.13) {
-		weight = mix(zones.x, zones.y, zone_step(l, 0.0, 0.13));
-	} else if (l <= 0.30) {
-		weight = mix(zones.y, zones.z, zone_step(l, 0.13, 0.30));
-	} else if (l <= 0.60) {
-		weight = mix(zones.z, zones.w, zone_step(l, 0.30, 0.60));
-	} else {
-		weight = mix(zones.w, white_weight, zone_step(l, 0.60, 1.0));
+	when l <= 0.13 {
+		true => {
+			weight = mix(zones.x, zones.y, zone_step(l, 0.0, 0.13));
+		}
+		false => when l <= 0.30 {
+			true => {
+				weight = mix(zones.y, zones.z, zone_step(l, 0.13, 0.30));
+			}
+			false => when l <= 0.60 {
+				true => {
+					weight = mix(zones.z, zones.w, zone_step(l, 0.30, 0.60));
+				}
+				false => {
+					weight = mix(zones.w, white_weight, zone_step(l, 0.60, 1.0));
+				}
+			}
+		}
 	}
 	return max(weight, 0.0);
 }
@@ -89,57 +98,60 @@ pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, grain_layer: FilmGrain
 
 	// Both regions' noise, in one phase. Lanes `0..narrow_cell_count` build each 4x4 narrow cell in registers (avoiding
 	// TGSM read-modify-write), while the wide cells start on the remaining lanes so both overlap when few cells exist.
-	if (lane < narrow_cell_count) {
-		let first: vec2u = vec2u(lane % narrow_cells, lane / narrow_cells) * vec2u(GRAIN_CELL, GRAIN_CELL);
-		let cell_pos: vec2u = narrow_origin + first;
-		let y0: u32 = grain_hash(cell_pos.y ^ seed);
-		let y1: u32 = grain_hash((cell_pos.y + 1) ^ seed);
-		let y2: u32 = grain_hash((cell_pos.y + 2) ^ seed);
-		let y3: u32 = grain_hash((cell_pos.y + 3) ^ seed);
-		let r0: vec4f = vec4f(
-			grain_draw_row(cell_pos.x, y0),
-			grain_draw_row(cell_pos.x + 1, y0),
-			grain_draw_row(cell_pos.x + 2, y0),
-			grain_draw_row(cell_pos.x + 3, y0)
-		);
-		let r1: vec4f = vec4f(
-			grain_draw_row(cell_pos.x, y1),
-			grain_draw_row(cell_pos.x + 1, y1),
-			grain_draw_row(cell_pos.x + 2, y1),
-			grain_draw_row(cell_pos.x + 3, y1)
-		);
-		let r2: vec4f = vec4f(
-			grain_draw_row(cell_pos.x, y2),
-			grain_draw_row(cell_pos.x + 1, y2),
-			grain_draw_row(cell_pos.x + 2, y2),
-			grain_draw_row(cell_pos.x + 3, y2)
-		);
-		let r3: vec4f = vec4f(
-			grain_draw_row(cell_pos.x, y3),
-			grain_draw_row(cell_pos.x + 1, y3),
-			grain_draw_row(cell_pos.x + 2, y3),
-			grain_draw_row(cell_pos.x + 3, y3)
-		);
-		let sum: f32 = (r0.x + r0.y + r0.z + r0.w) + (r1.x + r1.y + r1.z + r1.w)
-			+ (r2.x + r2.y + r2.z + r2.w) + (r3.x + r3.y + r3.z + r3.w);
-		let shift: f32 = grain_cell_mean(cell_pos, seed) - sum * 0.0625;
-		let base: u32 = first.y * NARROW_STRIDE + first.x;
-		shared_noise[base] = f16(r0.x + shift);
-		shared_noise[base + 1] = f16(r0.y + shift);
-		shared_noise[base + 2] = f16(r0.z + shift);
-		shared_noise[base + 3] = f16(r0.w + shift);
-		shared_noise[base + NARROW_STRIDE] = f16(r1.x + shift);
-		shared_noise[base + NARROW_STRIDE + 1] = f16(r1.y + shift);
-		shared_noise[base + NARROW_STRIDE + 2] = f16(r1.z + shift);
-		shared_noise[base + NARROW_STRIDE + 3] = f16(r1.w + shift);
-		shared_noise[base + 2 * NARROW_STRIDE] = f16(r2.x + shift);
-		shared_noise[base + 2 * NARROW_STRIDE + 1] = f16(r2.y + shift);
-		shared_noise[base + 2 * NARROW_STRIDE + 2] = f16(r2.z + shift);
-		shared_noise[base + 2 * NARROW_STRIDE + 3] = f16(r2.w + shift);
-		shared_noise[base + 3 * NARROW_STRIDE] = f16(r3.x + shift);
-		shared_noise[base + 3 * NARROW_STRIDE + 1] = f16(r3.y + shift);
-		shared_noise[base + 3 * NARROW_STRIDE + 2] = f16(r3.z + shift);
-		shared_noise[base + 3 * NARROW_STRIDE + 3] = f16(r3.w + shift);
+	when lane < narrow_cell_count {
+		true => {
+			let first: vec2u = vec2u(lane % narrow_cells, lane / narrow_cells) * vec2u(GRAIN_CELL, GRAIN_CELL);
+			let cell_pos: vec2u = narrow_origin + first;
+			let y0: u32 = grain_hash(cell_pos.y ^ seed);
+			let y1: u32 = grain_hash((cell_pos.y + 1) ^ seed);
+			let y2: u32 = grain_hash((cell_pos.y + 2) ^ seed);
+			let y3: u32 = grain_hash((cell_pos.y + 3) ^ seed);
+			let r0: vec4f = vec4f(
+				grain_draw_row(cell_pos.x, y0),
+				grain_draw_row(cell_pos.x + 1, y0),
+				grain_draw_row(cell_pos.x + 2, y0),
+				grain_draw_row(cell_pos.x + 3, y0)
+			);
+			let r1: vec4f = vec4f(
+				grain_draw_row(cell_pos.x, y1),
+				grain_draw_row(cell_pos.x + 1, y1),
+				grain_draw_row(cell_pos.x + 2, y1),
+				grain_draw_row(cell_pos.x + 3, y1)
+			);
+			let r2: vec4f = vec4f(
+				grain_draw_row(cell_pos.x, y2),
+				grain_draw_row(cell_pos.x + 1, y2),
+				grain_draw_row(cell_pos.x + 2, y2),
+				grain_draw_row(cell_pos.x + 3, y2)
+			);
+			let r3: vec4f = vec4f(
+				grain_draw_row(cell_pos.x, y3),
+				grain_draw_row(cell_pos.x + 1, y3),
+				grain_draw_row(cell_pos.x + 2, y3),
+				grain_draw_row(cell_pos.x + 3, y3)
+			);
+			let sum: f32 = (r0.x + r0.y + r0.z + r0.w) + (r1.x + r1.y + r1.z + r1.w)
+				+ (r2.x + r2.y + r2.z + r2.w) + (r3.x + r3.y + r3.z + r3.w);
+			let shift: f32 = grain_cell_mean(cell_pos, seed) - sum * 0.0625;
+			let base: u32 = first.y * NARROW_STRIDE + first.x;
+			shared_noise[base] = f16(r0.x + shift);
+			shared_noise[base + 1] = f16(r0.y + shift);
+			shared_noise[base + 2] = f16(r0.z + shift);
+			shared_noise[base + 3] = f16(r0.w + shift);
+			shared_noise[base + NARROW_STRIDE] = f16(r1.x + shift);
+			shared_noise[base + NARROW_STRIDE + 1] = f16(r1.y + shift);
+			shared_noise[base + NARROW_STRIDE + 2] = f16(r1.z + shift);
+			shared_noise[base + NARROW_STRIDE + 3] = f16(r1.w + shift);
+			shared_noise[base + 2 * NARROW_STRIDE] = f16(r2.x + shift);
+			shared_noise[base + 2 * NARROW_STRIDE + 1] = f16(r2.y + shift);
+			shared_noise[base + 2 * NARROW_STRIDE + 2] = f16(r2.z + shift);
+			shared_noise[base + 2 * NARROW_STRIDE + 3] = f16(r2.w + shift);
+			shared_noise[base + 3 * NARROW_STRIDE] = f16(r3.x + shift);
+			shared_noise[base + 3 * NARROW_STRIDE + 1] = f16(r3.y + shift);
+			shared_noise[base + 3 * NARROW_STRIDE + 2] = f16(r3.z + shift);
+			shared_noise[base + 3 * NARROW_STRIDE + 3] = f16(r3.w + shift);
+		}
+		false => {}
 	}
 	let wide_lane: u32 = (lane + GRAIN_LANES - narrow_cell_count) % GRAIN_LANES;
 	for (let index: u32 = wide_lane; index < wide_span * wide_span; index = index + GRAIN_LANES) {
@@ -176,17 +188,20 @@ pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, grain_layer: FilmGrain
 	workgroup_barrier();
 
 	// Overlap the 36-lane wide column blur with every lane's narrow column blur, which only reads `shared_narrow_rows`.
-	if (lane < WIDE_CELLS * WIDE_CELLS) {
-		let center: u32 = (lane / WIDE_CELLS + wide_radius) * WIDE_CELLS + lane % WIDE_CELLS;
-		let sum: f32 = f32(shared_wide_rows[center]);
-		let weight: f32 = 1.0;
-		let ratio: f32 = wide_falloff;
-		for (let distance: u32 = 1; distance <= wide_radius; distance = distance + 1) {
-			weight = weight * ratio;
-			ratio = ratio * wide_step;
-			sum = sum + (f32(shared_wide_rows[center - distance * WIDE_CELLS]) + f32(shared_wide_rows[center + distance * WIDE_CELLS])) * weight;
+	when lane < WIDE_CELLS * WIDE_CELLS {
+		true => {
+			let center: u32 = (lane / WIDE_CELLS + wide_radius) * WIDE_CELLS + lane % WIDE_CELLS;
+			let sum: f32 = f32(shared_wide_rows[center]);
+			let weight: f32 = 1.0;
+			let ratio: f32 = wide_falloff;
+			for (let distance: u32 = 1; distance <= wide_radius; distance = distance + 1) {
+				weight = weight * ratio;
+				ratio = ratio * wide_step;
+				sum = sum + (f32(shared_wide_rows[center - distance * WIDE_CELLS]) + f32(shared_wide_rows[center + distance * WIDE_CELLS])) * weight;
+			}
+			shared_wide[lane] = f16(sum);
 		}
-		shared_wide[lane] = f16(sum);
+		false => {}
 	}
 
 	// The narrow part: this pixel's column.
@@ -202,8 +217,11 @@ pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, grain_layer: FilmGrain
 	workgroup_barrier();
 
 	// Partial edge tiles must take part in building the regions before returning.
-	if (coordinate.x >= extent.x || coordinate.y >= extent.y) {
-		return color;
+	when coordinate.x >= extent.x || coordinate.y >= extent.y {
+		true => {
+			return color;
+		}
+		false => {}
 	}
 
 	// The wide part, filtered bilinearly between cell centers, as a sampler would filter the quarter-resolution image.

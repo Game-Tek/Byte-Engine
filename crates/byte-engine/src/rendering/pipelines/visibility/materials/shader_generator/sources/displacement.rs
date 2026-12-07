@@ -5,7 +5,7 @@
 //! vertex: it reads the vertex's rest position and normal in object space, places them in the world under the names
 //! `DisplacementStage` lowers `displacement` against, runs the arm of the instance's `displacement_arm`, and writes the
 //! rest position plus the offset, turned back into object space, into the instance's own range. The generator inserts
-//! the arms' `match` at [`DISPLACEMENT_ARMS_POSITION`], right after `displacement` starts at zero.
+//! the arms' `when` at [`DISPLACEMENT_ARMS_POSITION`], right after `displacement` starts at zero.
 
 /// The displacement pass's entry point.
 ///
@@ -16,15 +16,21 @@ pub(crate) const DISPLACEMENT_SOURCE: &str = r#"
 displacement_main: fn (input: StageInput) -> void {
 	// Rows of the grid hold `DISPLACEMENT_CHUNKS_PER_ROW` chunks, and the last row ends past the frame's chunks.
 	let chunk: u32 = input.thread_id.y * DISPLACEMENT_CHUNKS_PER_ROW + input.thread_id.x / DISPLACEMENT_CHUNK_VERTICES;
-	if (chunk >= push_constant.chunk_count) {
-		return;
+	when chunk >= push_constant.chunk_count {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	// Every thread of the workgroup reads the same entry and record.
 	let dispatch: DisplacementDispatch = vertices.displacement_dispatches.values[vertices.displacement_chunks.values[chunk]];
 	// The instance's last chunk ends past its vertices.
 	let local_vertex_index: u32 = (chunk - dispatch.first_chunk) * DISPLACEMENT_CHUNK_VERTICES + input.thread_idx;
-	if (local_vertex_index >= dispatch.vertex_count) {
-		return;
+	when local_vertex_index >= dispatch.vertex_count {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let mesh: Mesh = scene.meshes[dispatch.instance_index];
 	let material_word: u32 = mesh.material;
@@ -40,14 +46,23 @@ displacement_main: fn (input: StageInput) -> void {
 	let moved_position: vec3f = object_position + object_offset(mesh.model, displacement);
 	// `DisplacementPrevious::FromRange` keeps the position the last frame moved the vertex to, and `IsCurrent` the
 	// moved one, so a first frame shows no motion. `FromSkinning` leaves what skinning kept.
-	if (dispatch.previous == 1) {
-		vertices.previous_vertex_positions[destination_vertex_index] = vertices.vertex_positions[destination_vertex_index];
+	when dispatch.previous == 1 {
+		true => {
+			vertices.previous_vertex_positions[destination_vertex_index] = vertices.vertex_positions[destination_vertex_index];
+		}
+		false => {}
 	}
-	if (dispatch.previous == 2) {
-		vertices.previous_vertex_positions[destination_vertex_index] = moved_position;
+	when dispatch.previous == 2 {
+		true => {
+			vertices.previous_vertex_positions[destination_vertex_index] = moved_position;
+		}
+		false => {}
 	}
-	if (dispatch.source_vertex_base != dispatch.destination_vertex_base) {
-		vertices.vertex_normals[destination_vertex_index] = encoded_normal;
+	when dispatch.source_vertex_base != dispatch.destination_vertex_base {
+		true => {
+			vertices.vertex_normals[destination_vertex_index] = encoded_normal;
+		}
+		false => {}
 	}
 	vertices.vertex_positions[destination_vertex_index] = moved_position;
 }
@@ -66,8 +81,11 @@ object_offset: fn (model: mat4x3f, offset: vec3f) -> vec3f {
 	let row1: vec3f = cross(model[2], model[0]);
 	let row2: vec3f = cross(model[0], model[1]);
 	let determinant: f32 = dot(model[0], row0);
-	if (abs(determinant) > 0.00000001) {
-		return vec3f(dot(row0, offset), dot(row1, offset), dot(row2, offset)) / determinant;
+	when abs(determinant) > 0.00000001 {
+		true => {
+			return vec3f(dot(row0, offset), dot(row1, offset), dot(row2, offset)) / determinant;
+		}
+		false => {}
 	}
 	// A flattened instance shows no offset along its missing axis, so it keeps its rest shape.
 	return vec3f(0.0, 0.0, 0.0);

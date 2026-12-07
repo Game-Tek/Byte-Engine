@@ -282,13 +282,14 @@ pub(super) enum ColdInstruction {
 	Texture(TextureInstruction),
 	Image(ImageInstruction),
 	/// Jumps to the target of the case whose label equals the scalar in `register`, or to `default`.
-	/// Labels are the value's 32-bit pattern, sorted for binary search. Lowers a BESL `match`.
+	/// Labels are the value's 32-bit pattern, sorted for binary search. Lowers a BESL `when` on an integer.
 	Switch {
 		register: usize,
 		cases: Box<[(u32, usize)]>,
 		default: usize,
 	},
-	Discard,
+	/// `return ();`: ends the invocation without its outputs, unwinding every caller.
+	Bail,
 	RayTracing(RayTracingInstruction),
 	/// Builds a ballot mask from every subgroup lane's `predicate`. Under workgroup scheduling it suspends the lane
 	/// until the whole subgroup arrives.

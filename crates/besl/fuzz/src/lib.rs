@@ -120,46 +120,50 @@ fn emit_statement(
 			emit_vec3_expression(source, cursor, *vec3_locals, *f32_locals, MAX_EXPRESSION_DEPTH);
 			source.push_str(";\n");
 		}
-		6 if cursor.chance(1, 3) => emit_match(source, cursor, *u32_locals, *f32_locals),
-		6 => emit_conditional(source, cursor, *u32_locals, *f32_locals),
+		6 if cursor.chance(1, 3) => emit_integer_when(source, cursor, *u32_locals, *f32_locals),
+		6 => emit_bool_when(source, cursor, *u32_locals, *f32_locals),
 		_ => emit_loop(source, cursor, statement_index, *u32_locals),
 	}
 }
 
-/// Emits a condition whose body only mutates locals declared in the surrounding function scope.
-fn emit_conditional(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize, f32_locals: usize) {
+/// Emits a `when` on a comparison whose arms only mutate locals declared in the surrounding function scope. Either arm
+/// may come first, and the `false` arm may be empty, which lowers to an `if` without an `else`.
+fn emit_bool_when(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize, f32_locals: usize) {
 	let left = cursor.choose(u32_locals);
 	let right = cursor.next();
 	let operator = ["<", "<=", ">", ">=", "==", "!="][cursor.choose(6)];
-	let _ = writeln!(source, "\tif (u{left} {operator} {right}) {{");
-	emit_conditional_branch(source, cursor, u32_locals, f32_locals);
-
-	if cursor.chance(1, 2) {
-		source.push_str("\t} else {\n");
-		emit_conditional_branch(source, cursor, u32_locals, f32_locals);
+	let _ = writeln!(source, "\twhen u{left} {operator} {right} {{");
+	let arms = if cursor.chance(1, 2) { ["true", "false"] } else { ["false", "true"] };
+	for arm in arms {
+		if arm == "false" && cursor.chance(1, 2) {
+			source.push_str("\tfalse => {}\n");
+			continue;
+		}
+		let _ = writeln!(source, "\t{arm} => {{");
+		emit_arm_statement(source, cursor, u32_locals, f32_locals);
+		source.push_str("\t}\n");
 	}
-
 	source.push_str("\t}\n");
 }
 
-/// Emits a `match` over a `u32` local whose arms reuse the conditional branch statements.
-fn emit_match(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize, f32_locals: usize) {
+/// Emits a `when` over a `u32` local whose arms reuse the arm statements.
+fn emit_integer_when(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize, f32_locals: usize) {
 	let scrutinee = cursor.choose(u32_locals);
-	let _ = writeln!(source, "\tmatch u{scrutinee} {{");
+	let _ = writeln!(source, "\twhen u{scrutinee} {{");
 	for _ in 0..=cursor.choose(3) {
 		let first = cursor.next();
 		let second = cursor.next();
 		let _ = writeln!(source, "\t{first} | {second} => {{");
-		emit_conditional_branch(source, cursor, u32_locals, f32_locals);
+		emit_arm_statement(source, cursor, u32_locals, f32_locals);
 		source.push_str("\t}\n");
 	}
 	source.push_str("\t_ => {\n");
-	emit_conditional_branch(source, cursor, u32_locals, f32_locals);
+	emit_arm_statement(source, cursor, u32_locals, f32_locals);
 	source.push_str("\t}\n\t}\n");
 }
 
-/// Emits one statement for an `if`, `else`, or `match` branch.
-fn emit_conditional_branch(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize, f32_locals: usize) {
+/// Emits one statement for a `when` arm.
+fn emit_arm_statement(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize, f32_locals: usize) {
 	if cursor.chance(1, 2) {
 		let target = cursor.choose(u32_locals);
 		let value = cursor.next();
@@ -209,24 +213,24 @@ fn emit_u32_expression(source: &mut String, cursor: &mut ByteCursor<'_>, u32_loc
 			emit_u32_expression(source, cursor, u32_locals, f32_locals, depth - 1);
 		}
 		6 => {
-			// A branch that runs a `let` is hoisted in front of its statement, which also captures the operands that
+			// An arm that runs a `let` is hoisted in front of its statement, which also captures the operands that
 			// ran before it. The name carries the depth so a nested value's `let` never shadows its own.
-			source.push_str("(if (");
+			source.push_str("(when ");
 			emit_comparison(source, cursor, u32_locals);
-			source.push_str(") { ");
+			source.push_str(" { true => { ");
 			if cursor.chance(1, 2) {
 				let _ = write!(source, "let branch{depth}: u32 = ");
 				emit_u32_expression(source, cursor, u32_locals, f32_locals, depth - 1);
 				let _ = write!(source, "; branch{depth} + ");
 			}
 			emit_u32_expression(source, cursor, u32_locals, f32_locals, depth - 1);
-			source.push_str(" } else { ");
+			source.push_str(" } false => ");
 			emit_u32_expression(source, cursor, u32_locals, f32_locals, depth - 1);
 			source.push_str(" })");
 		}
 		7 => {
-			// A `match` value is always hoisted as a `switch`.
-			let _ = write!(source, "(match u{} {{ {} => ", cursor.choose(u32_locals), cursor.next());
+			// A `when` value on an integer is always hoisted as a `switch`.
+			let _ = write!(source, "(when u{} {{ {} => ", cursor.choose(u32_locals), cursor.next());
 			emit_u32_expression(source, cursor, u32_locals, f32_locals, depth - 1);
 			source.push_str(", _ => ");
 			emit_u32_expression(source, cursor, u32_locals, f32_locals, depth - 1);
@@ -245,12 +249,12 @@ fn emit_u32_expression(source: &mut String, cursor: &mut ByteCursor<'_>, u32_loc
 			emit_f32_leaf(source, cursor, f32_locals);
 			source.push(')');
 		}
-		// Comparisons produce `bool`, so they are only emitted as `if` conditions by `emit_conditional`.
+		// Comparisons produce `bool`, so they are only emitted as what a `when` branches on.
 		_ => source.push_str("thread_idx()"),
 	}
 }
 
-/// Writes a `bool` comparison of two `u32` leaves, optionally negated, for `if` value conditions.
+/// Writes a `bool` comparison of two `u32` leaves, optionally negated, for a `when` value to branch on.
 fn emit_comparison(source: &mut String, cursor: &mut ByteCursor<'_>, u32_locals: usize) {
 	if cursor.chance(1, 3) {
 		source.push('!');
@@ -285,11 +289,11 @@ fn emit_f32_expression(source: &mut String, cursor: &mut ByteCursor<'_>, f32_loc
 			emit_f32_expression(source, cursor, f32_locals, u32_locals, depth - 1);
 		}
 		8 => {
-			source.push_str("(if (");
+			source.push_str("(when ");
 			emit_comparison(source, cursor, u32_locals);
-			source.push_str(") { ");
+			source.push_str(" { true => ");
 			emit_f32_expression(source, cursor, f32_locals, u32_locals, depth - 1);
-			source.push_str(" } else { ");
+			source.push_str(", false => ");
 			emit_f32_expression(source, cursor, f32_locals, u32_locals, depth - 1);
 			source.push_str(" })");
 		}

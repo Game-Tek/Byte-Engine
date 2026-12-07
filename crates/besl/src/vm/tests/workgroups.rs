@@ -23,10 +23,13 @@ fn compute_subgroup_collectives_partition_two_subgroups_and_preserve_masks() {
 			let removed: vec4u = subgroup_ballot((lane & 7) == 1);
 			let remaining: vec4u = subgroup_ballot_and_not(active, removed);
 
-			if (subgroup_ballot_any(remaining)) {
-				result.values[lane] = leader_lane + subgroup_ballot_count(remaining);
-				result.floats[lane] = leader_float;
-				result.lane_indices[lane] = subgroup_lane_index();
+			when subgroup_ballot_any(remaining) {
+				true => {
+					result.values[lane] = leader_lane + subgroup_ballot_count(remaining);
+					result.floats[lane] = leader_float;
+					result.lane_indices[lane] = subgroup_lane_index();
+				}
+				false => {}
 			}
 		}
 		"#,
@@ -173,9 +176,12 @@ fn compute_subgroup_collectives_reject_divergent_lanes() {
 	let executable = compile_test_program(
 		r#"
 		main: fn () -> void {
-			if (thread_idx() == 0) {
-				let mask: vec4u = subgroup_ballot(true);
-				mask;
+			when thread_idx() == 0 {
+				true => {
+					let mask: vec4u = subgroup_ballot(true);
+					mask;
+				}
+				false => {}
 			}
 		}
 		"#,
@@ -337,8 +343,11 @@ fn atomic_compare_exchange_returns_previous_value_on_success_and_failure() {
 
 		main: fn () -> void {
 			let lane: u32 = thread_idx();
-			if (lane == 0) {
-				atomic_store(shared_value, 5);
+			when lane == 0 {
+				true => {
+					atomic_store(shared_value, 5);
+				}
+				false => {}
 			}
 			workgroup_barrier();
 			result.previous[lane] = atomic_compare_exchange(shared_value, 5, 9);

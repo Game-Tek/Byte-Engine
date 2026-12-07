@@ -1174,7 +1174,7 @@ async fn a_query_bake_goes_stale_when_a_match_appears_changes_or_disappears() {
 	assert_eq!(scripted.bakes("a.script"), 2);
 	assert_eq!(scripted.bakes("gather.script"), 3, "a changed match");
 
-	crate::resource::WriteStorageBackend::delete(scripted.resources(), ResourceId::new("b.script"))
+	crate::resource::WriteStorageBackend::delete(scripted.resources(), ResourceId::new("b.script"), &mut |_| true)
 		.await
 		.unwrap();
 	scripted.manager.bake_if_stale("gather.script").await.unwrap();

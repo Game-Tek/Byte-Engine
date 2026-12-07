@@ -42,8 +42,11 @@ burley_profile: fn (distance: f32, scale: f32) -> f32 {
 
 // Returns `light / weight`, or `fallback` when no sample weighed anything.
 weighted_mean: fn (light: f32, weight: f32, fallback: f32) -> f32 {
-	if (weight > 0.0) {
-		return light / weight;
+	when weight > 0.0 {
+		true => {
+			return light / weight;
+		}
+		false => {}
 	}
 	return fallback;
 }
@@ -53,19 +56,28 @@ linear_depth: fn (subsurface: Subsurface, device_depth: f32) -> f32 {
 	return subsurface.view.depth_unproject_numerator / (device_depth + subsurface.view.depth_unproject_denominator_offset);
 }
 
-main: fn (input: StageInput, subsurface: Subsurface) -> output { lit_output: vec4f } {
+main: fn (input: StageInput, subsurface: Subsurface) -> output { lit_output: vec4f } | () {
 	let pixel: vec2u = input.pixel;
 	let extent: vec2u = texture_size(subsurface.depth);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		discard;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return ();
+		}
+		false => {}
 	}
 	let device_depth: f32 = fetch(subsurface.depth, pixel).x;
-	if (device_depth == 0.0) {
-		discard;
+	when device_depth == 0.0 {
+		true => {
+			return ();
+		}
+		false => {}
 	}
 	let albedo_root: vec4f = fetch(subsurface.albedo_root, pixel);
-	if (albedo_root.w < 0.5) {
-		discard;
+	when albedo_root.w < 0.5 {
+		true => {
+			return ();
+		}
+		false => {}
 	}
 	let center_texel: vec4f = fetch(subsurface.diffuse_light, pixel);
 	let center_light: vec3f = vec3f(center_texel.x, center_texel.y, center_texel.z);
@@ -77,50 +89,62 @@ main: fn (input: StageInput, subsurface: Subsurface) -> output { lit_output: vec
 	let pixels_per_meter: f32 = subsurface.view.projection_pixels_y / max(center_depth, 0.0001);
 
 	let spread: vec3f = center_light;
-	if (widest * burley_radius(SUBSURFACE_REACH) * pixels_per_meter >= MIN_DISK_PIXELS) {
-		let light_sum: vec3f = vec3f(0.0, 0.0, 0.0);
-		let weight_sum: vec3f = vec3f(0.0, 0.0, 0.0);
-		let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
-		let turn: f32 = 0.0;
-		if (subsurface.parameters.rotates != 0) {
-			let noise_row: u32 = pixel.y % SUBSURFACE_BLUE_NOISE_SIDE
-				+ SUBSURFACE_BLUE_NOISE_SIDE * subsurface.parameters.noise_slice;
-			turn = fetch(subsurface.blue_noise, vec2u(pixel.x % SUBSURFACE_BLUE_NOISE_SIDE, noise_row)).x * SUBSURFACE_TAU;
-		}
-		for (let index: u32 = 0; index < SUBSURFACE_SAMPLES; index = index + 1) {
-			// Equal shares of the widest channel's light, each sample at the middle of its share.
-			let share: f32 = SUBSURFACE_REACH * (f32(index) + 0.5) / f32(SUBSURFACE_SAMPLES);
-			let radius: f32 = burley_radius(share) * widest;
-			let angle: f32 = f32(index) * GOLDEN_ANGLE + turn;
-			let position: vec2f = center + vec2f(cos(angle), sin(angle)) * (radius * pixels_per_meter);
-			if (position.x < 0.0 || position.y < 0.0 || position.x >= f32(extent.x) || position.y >= f32(extent.y)) {
-				continue;
+	when widest * burley_radius(SUBSURFACE_REACH) * pixels_per_meter >= MIN_DISK_PIXELS {
+		true => {
+			let light_sum: vec3f = vec3f(0.0, 0.0, 0.0);
+			let weight_sum: vec3f = vec3f(0.0, 0.0, 0.0);
+			let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
+			let turn: f32 = 0.0;
+			when subsurface.parameters.rotates != 0 {
+				true => {
+					let noise_row: u32 = pixel.y % SUBSURFACE_BLUE_NOISE_SIDE
+						+ SUBSURFACE_BLUE_NOISE_SIDE * subsurface.parameters.noise_slice;
+					turn = fetch(subsurface.blue_noise, vec2u(pixel.x % SUBSURFACE_BLUE_NOISE_SIDE, noise_row)).x * SUBSURFACE_TAU;
+				}
+				false => {}
 			}
-			let sample_pixel: vec2u = vec2u(u32(position.x), u32(position.y));
-			// Light spreads only between pixels of subsurface materials.
-			if (fetch(subsurface.albedo_root, sample_pixel).w < 0.5) {
-				continue;
+			for (let index: u32 = 0; index < SUBSURFACE_SAMPLES; index = index + 1) {
+				// Equal shares of the widest channel's light, each sample at the middle of its share.
+				let share: f32 = SUBSURFACE_REACH * (f32(index) + 0.5) / f32(SUBSURFACE_SAMPLES);
+				let radius: f32 = burley_radius(share) * widest;
+				let angle: f32 = f32(index) * GOLDEN_ANGLE + turn;
+				let position: vec2f = center + vec2f(cos(angle), sin(angle)) * (radius * pixels_per_meter);
+				when position.x < 0.0 || position.y < 0.0 || position.x >= f32(extent.x) || position.y >= f32(extent.y) {
+					true => {
+						continue;
+					}
+					false => {}
+				}
+				let sample_pixel: vec2u = vec2u(u32(position.x), u32(position.y));
+				// Light spreads only between pixels of subsurface materials.
+				when fetch(subsurface.albedo_root, sample_pixel).w < 0.5 {
+					true => {
+						continue;
+					}
+					false => {}
+				}
+				let depth_step: f32 = linear_depth(subsurface, fetch(subsurface.depth, sample_pixel).x) - center_depth;
+				let distance: f32 = sqrt(radius * radius + depth_step * depth_step);
+				// The sample was drawn with the widest channel's profile as its density over the disk, so each channel's
+				// weight is its own profile at the sample's distance in view space over that density.
+				let density: f32 = burley_profile(radius, widest);
+				let weight: vec3f = vec3f(
+					burley_profile(distance, scale.x),
+					burley_profile(distance, scale.y),
+					burley_profile(distance, scale.z)
+				) / density;
+				let sample_light: vec4f = fetch(subsurface.diffuse_light, sample_pixel);
+				light_sum = light_sum + weight * vec3f(sample_light.x, sample_light.y, sample_light.z);
+				weight_sum = weight_sum + weight;
 			}
-			let depth_step: f32 = linear_depth(subsurface, fetch(subsurface.depth, sample_pixel).x) - center_depth;
-			let distance: f32 = sqrt(radius * radius + depth_step * depth_step);
-			// The sample was drawn with the widest channel's profile as its density over the disk, so each channel's
-			// weight is its own profile at the sample's distance in view space over that density.
-			let density: f32 = burley_profile(radius, widest);
-			let weight: vec3f = vec3f(
-				burley_profile(distance, scale.x),
-				burley_profile(distance, scale.y),
-				burley_profile(distance, scale.z)
-			) / density;
-			let sample_light: vec4f = fetch(subsurface.diffuse_light, sample_pixel);
-			light_sum = light_sum + weight * vec3f(sample_light.x, sample_light.y, sample_light.z);
-			weight_sum = weight_sum + weight;
+			// A channel whose samples all fell off the surface keeps the pixel's own light.
+			spread = vec3f(
+				weighted_mean(light_sum.x, weight_sum.x, center_light.x),
+				weighted_mean(light_sum.y, weight_sum.y, center_light.y),
+				weighted_mean(light_sum.z, weight_sum.z, center_light.z)
+			);
 		}
-		// A channel whose samples all fell off the surface keeps the pixel's own light.
-		spread = vec3f(
-			weighted_mean(light_sum.x, weight_sum.x, center_light.x),
-			weighted_mean(light_sum.y, weight_sum.y, center_light.y),
-			weighted_mean(light_sum.z, weight_sum.z, center_light.z)
-		);
+		false => {}
 	}
 
 	// The light leaves weighted by the albedo's other square root and adds into the lit attachment.

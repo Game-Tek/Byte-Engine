@@ -144,11 +144,11 @@ fn wrapper_source(steps: &[StepInfo]) -> String {
 	source.push_str(") -> void {\n\tlet coordinate: vec2u = input.thread_id;\n\tlet extent: vec2u = input.extent;\n");
 	if has_workgroup {
 		source.push_str(
-			"\tlet in_bounds: bool = coordinate.x < extent.x && coordinate.y < extent.y;\n\tlet color: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);\n\tif (in_bounds) {\n\t\tcolor = fetch(source, coordinate);\n\t}\n",
+			"\tlet in_bounds: bool = coordinate.x < extent.x && coordinate.y < extent.y;\n\tlet color: vec4f = vec4f(0.0, 0.0, 0.0, 1.0);\n\twhen in_bounds {\n\t\ttrue => {\n\t\t\tcolor = fetch(source, coordinate);\n\t\t}\n\t\tfalse => {}\n\t}\n",
 		);
 	} else {
 		source.push_str(
-			"\tif (coordinate.x >= extent.x || coordinate.y >= extent.y) {\n\t\treturn;\n\t}\n\tlet color: vec4f = fetch(source, coordinate);\n",
+			"\twhen coordinate.x >= extent.x || coordinate.y >= extent.y {\n\t\ttrue => {\n\t\t\treturn;\n\t\t}\n\t\tfalse => {}\n\t}\n\tlet color: vec4f = fetch(source, coordinate);\n",
 		);
 	}
 	for (index, step) in steps.iter().enumerate() {
@@ -158,14 +158,14 @@ fn wrapper_source(steps: &[StepInfo]) -> String {
 			ENTRY_NAMES[index]
 		);
 		let guarded_call = if has_workgroup && !step.uses_workgroup {
-			format!("if (in_bounds) {{ {call} }}")
+			format!("when in_bounds {{ true => {{ {call} }} false => {{}} }}")
 		} else {
 			call
 		};
 		if masked {
 			let _ = writeln!(
 				source,
-				"\tif ((push_constant.steps & {}) != 0) {{\n\t\t{guarded_call}\n\t}}",
+				"\twhen (push_constant.steps & {}) != 0 {{\n\t\ttrue => {{\n\t\t\t{guarded_call}\n\t\t}}\n\t\tfalse => {{}}\n\t}}",
 				1u32 << index
 			);
 		} else {
@@ -173,7 +173,7 @@ fn wrapper_source(steps: &[StepInfo]) -> String {
 		}
 	}
 	if has_workgroup {
-		source.push_str("\tif (in_bounds) {\n\t\twrite(result, coordinate, color);\n\t}\n}\n");
+		source.push_str("\twhen in_bounds {\n\t\ttrue => {\n\t\t\twrite(result, coordinate, color);\n\t\t}\n\t\tfalse => {}\n\t}\n}\n");
 	} else {
 		source.push_str("\twrite(result, coordinate, color);\n}\n");
 	}

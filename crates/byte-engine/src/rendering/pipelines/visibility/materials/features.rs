@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use besl::parser::{ElseBranch, Expressions, Node, Nodes};
+use besl::parser::{Expressions, Node, Nodes};
 use resource_management::parameters::Parameters;
 use resource_management::shader::program::ProgramTransform;
 
@@ -354,8 +354,8 @@ const ASSEMBLED_SHADERS: [&str; 9] = [
 /// pipelines to the resource store, and the runtime cannot turn it on.
 ///
 /// Shaders mark a feature's code with a statement that reads a member named after it, such as
-/// `if (push_constant.ssgi != 0) { ... }`, or for debug views any member starting with `debug_view_`, such as
-/// `if (parameters.debug_view_normals) { ... }`. The shader generators drop those statements for a left-out feature,
+/// `when push_constant.ssgi != 0 { ... }`, or for debug views any member starting with `debug_view_`, such as
+/// `when parameters.debug_view_normals { ... }`. The shader generators drop those statements for a left-out feature,
 /// so the bindings only they use are left out too.
 /// Code that serves every source of indirect diffuse light, SSGI, surfel GI, probe GI, or lightmaps, reads
 /// `indirect_diffuse` and stays while any of them is built in.
@@ -731,7 +731,7 @@ impl ProgramTransform for CommonShaderGenerator {
 /// a `let` or a `write`.
 ///
 /// A removed `let` takes the statements after it that read its local with it, so a feature's code may keep a value
-/// in a local, as in `let slot: u32 = parameters.debug_view_first_slot; if (parameters.debug_view_normals) { ... }`.
+/// in a local, as in `let slot: u32 = parameters.debug_view_first_slot; when parameters.debug_view_normals { ... }`.
 ///
 /// A conditional or loop that does not read it keeps its block, minus the statements inside that do. Backends emit
 /// only what `main` reaches, so this also drops the bindings and helpers only the removed statements used.
@@ -758,35 +758,15 @@ fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut
 	};
 
 	statements.retain_mut(|statement| match statement.node_mut() {
-		Nodes::Conditional {
-			condition,
-			statements,
-			else_branch,
-		} => {
-			if reads_any(condition, names) {
-				return false;
-			}
-			in_scope(names, statements);
-			*else_branch = match else_branch.take() {
-				Some(ElseBranch::Block(mut statements)) => {
-					in_scope(names, &mut statements);
-					Some(ElseBranch::Block(statements))
-				}
-				Some(ElseBranch::If(conditional)) => {
-					// An `else if` is one conditional: dropping it drops the whole link, as a block would be.
-					let mut link = vec![*conditional];
-					in_scope(names, &mut link);
-					link.pop().map(|conditional| ElseBranch::If(Box::new(conditional)))
-				}
-				None => None,
-			};
-			true
-		}
 		Nodes::ForLoop { statements, .. } => {
 			in_scope(names, statements);
 			true
 		}
-		Nodes::Match { arms, .. } => {
+		Nodes::When { scrutinee, arms } => {
+			// A branch on a removed value can't be decided, so it goes with the value, arms and all.
+			if reads_any(scrutinee, names) {
+				return false;
+			}
 			for arm in arms {
 				in_scope(names, &mut arm.statements);
 			}
@@ -811,18 +791,7 @@ fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut
 fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Expressions<'a>)) {
 	match node.node_mut() {
 		Nodes::Function { statements, .. } => statements.iter_mut().for_each(|statement| walk_expressions(statement, visit)),
-		Nodes::Conditional {
-			condition,
-			statements,
-			else_branch,
-		} => {
-			walk_expressions(condition, visit);
-			statements
-				.iter_mut()
-				.chain(else_branch.as_mut().map_or(&mut [][..], ElseBranch::statements_mut))
-				.for_each(|statement| walk_expressions(statement, visit));
-		}
-		Nodes::Match { scrutinee, arms } => {
+		Nodes::When { scrutinee, arms } => {
 			walk_expressions(scrutinee, visit);
 			arms.iter_mut()
 				.flat_map(|arm| &mut arm.statements)
@@ -861,7 +830,8 @@ fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Express
 				| Expressions::VariableDeclaration { .. }
 				| Expressions::Continue
 				| Expressions::Break
-				| Expressions::Discard => {}
+				| Expressions::Bail => {}
+				Expressions::Propagate { call } => walk_expressions(call, visit),
 			}
 		}
 		_ => {}

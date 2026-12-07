@@ -7,12 +7,15 @@
 pub(crate) const GBUFFER_ENCODE_OCTAHEDRAL_SOURCE: &str = r#"
 gbuffer_encode_octahedral: fn (normal: vec3f) -> vec2f {
 	let projected: vec3f = normal / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-	if (projected.z < 0.0) {
-		// The lower hemisphere folds over the diagonals onto the outer triangles of the square.
-		return vec2f(
-			(1.0 - abs(projected.y)) * (step(0.0, projected.x) * 2.0 - 1.0),
-			(1.0 - abs(projected.x)) * (step(0.0, projected.y) * 2.0 - 1.0)
-		);
+	when projected.z < 0.0 {
+		true => {
+			// The lower hemisphere folds over the diagonals onto the outer triangles of the square.
+			return vec2f(
+				(1.0 - abs(projected.y)) * (step(0.0, projected.x) * 2.0 - 1.0),
+				(1.0 - abs(projected.x)) * (step(0.0, projected.y) * 2.0 - 1.0)
+			);
+		}
+		false => {}
 	}
 	return vec2f(projected.x, projected.y);
 }
@@ -64,9 +67,12 @@ gbuffer_pack_shared_exponent: fn (light: vec3f) -> u32 {
 	let exponent: f32 = max(0.0 - 16.0, floor(log2(max(largest, 0.0000000001)))) + 16.0;
 	let scale: f32 = exp2(exponent - 24.0);
 	// Rounding can carry the largest mantissa to 512, which takes the next exponent.
-	if (floor(largest / scale + 0.5) >= 512.0) {
-		exponent = exponent + 1.0;
-		scale = scale * 2.0;
+	when floor(largest / scale + 0.5) >= 512.0 {
+		true => {
+			exponent = exponent + 1.0;
+			scale = scale * 2.0;
+		}
+		false => {}
 	}
 	let red_mantissa: u32 = u32(floor(red / scale + 0.5));
 	let green_mantissa: u32 = u32(floor(green / scale + 0.5));
@@ -101,8 +107,11 @@ gbuffer_position_derivative: fn (
 	let ray: vec3f = vec3f(far.x, far.y, far.z) / far.w - origin;
 	// A ray along the plane never crosses it. The floor keeps a grazing triangle's derivative large but finite.
 	let facing: f32 = dot(ray, plane_normal);
-	if (abs(facing) < 0.000001) {
-		facing = 0.000001;
+	when abs(facing) < 0.000001 {
+		true => {
+			facing = 0.000001;
+		}
+		false => {}
 	}
 	return origin + ray * (dot(position - origin, plane_normal) / facing) - position;
 }
@@ -111,7 +120,7 @@ gbuffer_position_derivative: fn (
 /// Starts a deferred surface shader: its pixel and the arm key of the material covering it.
 ///
 /// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) already rejects all sky pixels before the fragment
-/// runs, so no `discard` is emitted.
+/// runs, so it never bails out.
 pub(crate) const MATERIAL_EVALUATION_FRAGMENT_SOURCE: &str = r#"
 material_evaluation_fragment: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
@@ -126,10 +135,10 @@ material_evaluation_fragment: fn (input: StageInput) -> void {
 "#;
 
 /// Ends a pixel the runtime gave no arm of the surface shader. No pixel reaches it, see the uber coverage rule, but a
-/// fragment that returned would write undefined attachments, so it discards.
-pub(crate) const DISCARD_SOURCE: &str = r#"
-discard_fragment: fn () -> void {
-	discard;
+/// fragment that returned would write undefined attachments, so it bails out. Only a `main` built bailing holds it.
+pub(crate) const BAIL_SOURCE: &str = r#"
+bail_fragment: fn () -> void | () {
+	return ();
 }
 "#;
 
@@ -160,93 +169,111 @@ decal_angle_fade: fn (facing: f32) -> f32 {
 pub(crate) const MATERIAL_EVALUATION_DECALS_SOURCE: &str = r#"
 material_evaluation_decals: fn () -> void {
 	let decal_count: u32 = material_evaluation.decal_table.decal_count;
-	if (decal_count > 0) {
-		// Each light cluster keeps its own mask words, one bit per decal-table entry.
-		let decal_mask_base: u32 = light_cluster_of_pixel(
-			pixel_coordinates,
-			image_extent,
-			perspective_w,
-			material_evaluation.light_cluster_parameters.near,
-			material_evaluation.light_cluster_parameters.depth_slice_scale
-		) * DECAL_CLUSTER_MASK_WORDS;
-		let decal_word_count: u32 = (decal_count + 31) >> 5;
-		let decal_albedo: vec3f = vec3f(f32(albedo.x), f32(albedo.y), f32(albedo.z));
-		let decal_roughness: f32 = f32(roughness);
-		let decal_normal: vec3f = vec3f(normal);
-		let texture_footprint: f32 = scene.frame.texture_footprint;
-		for (let decal_word: u32 = 0; decal_word < decal_word_count; decal_word = decal_word + 1) {
-			// Each pass takes the lowest remaining decal and clears its bit, so decals apply in table order.
-			for (
-				let decal_bits: u32 = material_evaluation.decal_cluster_masks.words[decal_mask_base + decal_word];
-				decal_bits != 0;
-				decal_bits = decal_bits & (decal_bits - 1)
-			) {
-				let decal_index: u32 = decal_word * 32 + find_lsb(decal_bits);
-				let decal_to_world: mat4x3f = material_evaluation.decal_table.decals[decal_index].decal_to_world;
-				let decal_axis_x: vec3f = decal_to_world[0];
-				let decal_axis_y: vec3f = decal_to_world[1];
-				let decal_axis_z: vec3f = decal_to_world[2];
-				let decal_position: vec3f = decal_box_position(decal_to_world, world_space_vertex_position);
-				if (abs(decal_position.x) > 0.5 || abs(decal_position.y) > 0.5 || abs(decal_position.z) > 0.5) {
-					continue;
-				}
-				// Surfaces facing away from the decal, or meeting it at a grazing angle, take none of it.
-				let decal_fade: f32 = decal_angle_fade(dot(geometric_normal, normalize(decal_axis_z)));
-				if (decal_fade <= 0.0) {
-					continue;
-				}
-				let decal_scale_x: f32 = 1.0 / max(dot(decal_axis_x, decal_axis_x), 0.0000000001);
-				let decal_scale_y: f32 = 1.0 / max(dot(decal_axis_y, decal_axis_y), 0.0000000001);
-				// The top of an image lies toward +Y. The coordinates change across the pixel as the position does.
-				let decal_uv: vec2f = vec2f(decal_position.x + 0.5, 0.5 - decal_position.y);
-				let decal_uv_dx: vec2f = vec2f(
-					dot(decal_axis_x, position_derivative_x) * decal_scale_x,
-					0.0 - dot(decal_axis_y, position_derivative_x) * decal_scale_y
-				) * texture_footprint;
-				let decal_uv_dy: vec2f = vec2f(
-					dot(decal_axis_x, position_derivative_y) * decal_scale_x,
-					0.0 - dot(decal_axis_y, position_derivative_y) * decal_scale_y
-				) * texture_footprint;
-				let decal_color: vec4f = sample_texture_2d_array_grad(
-					scene.textures,
-					material_evaluation.decal_table.decals[decal_index].albedo_texture,
-					decal_uv,
-					decal_uv_dx,
-					decal_uv_dy
-				);
-				let decal_coverage: f32 = clamp(decal_color.w, 0.0, 1.0) * decal_fade;
-				if (decal_coverage <= 0.0) {
-					continue;
-				}
-				decal_albedo = mix(decal_albedo, vec3f(decal_color.x, decal_color.y, decal_color.z), decal_coverage);
-				decal_roughness = mix(decal_roughness, material_evaluation.decal_table.decals[decal_index].roughness, decal_coverage);
-				let decal_normal_texture: u32 = material_evaluation.decal_table.decals[decal_index].normal_texture;
-				if (decal_normal_texture != NO_DECAL_TEXTURE) {
-					let decal_texel: vec4f = sample_texture_2d_array_grad(
-						scene.textures, decal_normal_texture, decal_uv, decal_uv_dx, decal_uv_dy
-					);
-					// Two channels suffice for a unit vector in the upper hemisphere, so block-compressed normal maps that
-					// keep only red and green read the same.
-					let decal_xy: vec2f = vec2f(decal_texel.x, decal_texel.y) * 2.0 - vec2f(1.0, 1.0);
-					let decal_tangent_z: f32 = sqrt(max(1.0 - dot(decal_xy, decal_xy), 0.0));
-					// The box's +X and +Y axes laid onto the surface give the tangent frame.
-					let decal_tangent_direction: vec3f = decal_axis_x - decal_normal * dot(decal_normal, decal_axis_x);
-					let decal_tangent: vec3f = decal_tangent_direction
-						* inversesqrt(max(dot(decal_tangent_direction, decal_tangent_direction), 0.000000000000000000000000000001));
-					let decal_bitangent: vec3f = cross(decal_normal, decal_tangent);
-					if (dot(decal_bitangent, decal_axis_y) < 0.0) {
-						decal_bitangent = decal_bitangent * (0.0 - 1.0);
+	when decal_count > 0 {
+		true => {
+			// Each light cluster keeps its own mask words, one bit per decal-table entry.
+			let decal_mask_base: u32 = light_cluster_of_pixel(
+				pixel_coordinates,
+				image_extent,
+				perspective_w,
+				material_evaluation.light_cluster_parameters.near,
+				material_evaluation.light_cluster_parameters.depth_slice_scale
+			) * DECAL_CLUSTER_MASK_WORDS;
+			let decal_word_count: u32 = (decal_count + 31) >> 5;
+			let decal_albedo: vec3f = vec3f(f32(albedo.x), f32(albedo.y), f32(albedo.z));
+			let decal_roughness: f32 = f32(roughness);
+			let decal_normal: vec3f = vec3f(normal);
+			let texture_footprint: f32 = scene.frame.texture_footprint;
+			for (let decal_word: u32 = 0; decal_word < decal_word_count; decal_word = decal_word + 1) {
+				// Each pass takes the lowest remaining decal and clears its bit, so decals apply in table order.
+				for (
+					let decal_bits: u32 = material_evaluation.decal_cluster_masks.words[decal_mask_base + decal_word];
+					decal_bits != 0;
+					decal_bits = decal_bits & (decal_bits - 1)
+				) {
+					let decal_index: u32 = decal_word * 32 + find_lsb(decal_bits);
+					let decal_to_world: mat4x3f = material_evaluation.decal_table.decals[decal_index].decal_to_world;
+					let decal_axis_x: vec3f = decal_to_world[0];
+					let decal_axis_y: vec3f = decal_to_world[1];
+					let decal_axis_z: vec3f = decal_to_world[2];
+					let decal_position: vec3f = decal_box_position(decal_to_world, world_space_vertex_position);
+					when abs(decal_position.x) > 0.5 || abs(decal_position.y) > 0.5 || abs(decal_position.z) > 0.5 {
+						true => {
+							continue;
+						}
+						false => {}
 					}
-					let decal_surface_normal: vec3f = normalize(
-						decal_xy.x * decal_tangent + decal_xy.y * decal_bitangent + decal_tangent_z * decal_normal
+					// Surfaces facing away from the decal, or meeting it at a grazing angle, take none of it.
+					let decal_fade: f32 = decal_angle_fade(dot(geometric_normal, normalize(decal_axis_z)));
+					when decal_fade <= 0.0 {
+						true => {
+							continue;
+						}
+						false => {}
+					}
+					let decal_scale_x: f32 = 1.0 / max(dot(decal_axis_x, decal_axis_x), 0.0000000001);
+					let decal_scale_y: f32 = 1.0 / max(dot(decal_axis_y, decal_axis_y), 0.0000000001);
+					// The top of an image lies toward +Y. The coordinates change across the pixel as the position does.
+					let decal_uv: vec2f = vec2f(decal_position.x + 0.5, 0.5 - decal_position.y);
+					let decal_uv_dx: vec2f = vec2f(
+						dot(decal_axis_x, position_derivative_x) * decal_scale_x,
+						0.0 - dot(decal_axis_y, position_derivative_x) * decal_scale_y
+					) * texture_footprint;
+					let decal_uv_dy: vec2f = vec2f(
+						dot(decal_axis_x, position_derivative_y) * decal_scale_x,
+						0.0 - dot(decal_axis_y, position_derivative_y) * decal_scale_y
+					) * texture_footprint;
+					let decal_color: vec4f = sample_texture_2d_array_grad(
+						scene.textures,
+						material_evaluation.decal_table.decals[decal_index].albedo_texture,
+						decal_uv,
+						decal_uv_dx,
+						decal_uv_dy
 					);
-					decal_normal = normalize(mix(decal_normal, decal_surface_normal, decal_coverage));
+					let decal_coverage: f32 = clamp(decal_color.w, 0.0, 1.0) * decal_fade;
+					when decal_coverage <= 0.0 {
+						true => {
+							continue;
+						}
+						false => {}
+					}
+					decal_albedo = mix(decal_albedo, vec3f(decal_color.x, decal_color.y, decal_color.z), decal_coverage);
+					decal_roughness = mix(decal_roughness, material_evaluation.decal_table.decals[decal_index].roughness, decal_coverage);
+					let decal_normal_texture: u32 = material_evaluation.decal_table.decals[decal_index].normal_texture;
+					when decal_normal_texture != NO_DECAL_TEXTURE {
+						true => {
+							let decal_texel: vec4f = sample_texture_2d_array_grad(
+								scene.textures, decal_normal_texture, decal_uv, decal_uv_dx, decal_uv_dy
+							);
+							// Two channels suffice for a unit vector in the upper hemisphere, so block-compressed normal maps that
+							// keep only red and green read the same.
+							let decal_xy: vec2f = vec2f(decal_texel.x, decal_texel.y) * 2.0 - vec2f(1.0, 1.0);
+							let decal_tangent_z: f32 = sqrt(max(1.0 - dot(decal_xy, decal_xy), 0.0));
+							// The box's +X and +Y axes laid onto the surface give the tangent frame.
+							let decal_tangent_direction: vec3f = decal_axis_x - decal_normal * dot(decal_normal, decal_axis_x);
+							let decal_tangent: vec3f = decal_tangent_direction
+								* inversesqrt(max(dot(decal_tangent_direction, decal_tangent_direction), 0.000000000000000000000000000001));
+							let decal_bitangent: vec3f = cross(decal_normal, decal_tangent);
+							when dot(decal_bitangent, decal_axis_y) < 0.0 {
+								true => {
+									decal_bitangent = decal_bitangent * (0.0 - 1.0);
+								}
+								false => {}
+							}
+							let decal_surface_normal: vec3f = normalize(
+								decal_xy.x * decal_tangent + decal_xy.y * decal_bitangent + decal_tangent_z * decal_normal
+							);
+							decal_normal = normalize(mix(decal_normal, decal_surface_normal, decal_coverage));
+						}
+						false => {}
+					}
 				}
 			}
+			albedo = vec4f16(f16(decal_albedo.x), f16(decal_albedo.y), f16(decal_albedo.z), albedo.w);
+			roughness = f16(decal_roughness);
+			normal = vec3f16(decal_normal);
 		}
-		albedo = vec4f16(f16(decal_albedo.x), f16(decal_albedo.y), f16(decal_albedo.z), albedo.w);
-		roughness = f16(decal_roughness);
-		normal = vec3f16(decal_normal);
+		false => {}
 	}
 }
 "#;
@@ -267,18 +294,30 @@ material_evaluation_gbuffer: fn () -> void {
 	// Bits 0-6 of the scattering alpha hold the lightmap's environment visibility in 126 steps, or 127 where no
 	// lightmap lights the pixel; bit 7 marks a pixel that scatters below its surface.
 	let scattering_code: f32 = 127.0;
-	if (push_constant.indirect_diffuse == 1) {
-		indirect = gbuffer_pack_normal(vec3f(base_normal), 0.0);
-	}
-	if (lightmap_enabled) {
-		indirect = gbuffer_pack_shared_exponent(vec3f(lightmap_light.x, lightmap_light.y, lightmap_light.z) * exposure);
-		if (lightmap_light.w >= 0.0) {
-			scattering_code = round(lightmap_light.w * 126.0);
+	when push_constant.indirect_diffuse == 1 {
+		true => {
+			indirect = gbuffer_pack_normal(vec3f(base_normal), 0.0);
 		}
+		false => {}
+	}
+	when lightmap_enabled {
+		true => {
+			indirect = gbuffer_pack_shared_exponent(vec3f(lightmap_light.x, lightmap_light.y, lightmap_light.z) * exposure);
+			when lightmap_light.w >= 0.0 {
+				true => {
+					scattering_code = round(lightmap_light.w * 126.0);
+				}
+				false => {}
+			}
+		}
+		false => {}
 	}
 	surface_indirect = indirect;
-	if (subsurface_scatters) {
-		scattering_code = scattering_code + 128.0;
+	when subsurface_scatters {
+		true => {
+			scattering_code = scattering_code + 128.0;
+		}
+		false => {}
 	}
 	surface_scattering = vec4f(f32(translucency.x), f32(translucency.y), f32(translucency.z), scattering_code / 255.0);
 }
@@ -287,8 +326,8 @@ material_evaluation_gbuffer: fn () -> void {
 /// Starts the primary deferred lighting shader's fragment: reads the G-buffer at its pixel into the values the
 /// lighting suffix reads, under the names a monolithic shader gives them.
 ///
-/// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) rejects all sky pixels before the fragment runs, so no
-/// `discard` is emitted. Local lights and their shadow derivatives live in [`MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE`].
+/// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) rejects all sky pixels before the fragment runs, so it
+/// never bails out. Local lights and their shadow derivatives live in [`MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE`].
 pub(crate) const MATERIAL_LIGHTING_PREFIX_SOURCE: &str = r#"
 material_lighting_prefix: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
@@ -330,22 +369,34 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let base_normal: vec3f16 = vec3f16(geometric_normal);
 	let lightmap_enabled: bool = push_constant.indirect_diffuse == 3;
 	let lightmap_light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
-	if (lightmap_enabled) {
-		let environment_code: u32 = scattering_code & 127;
-		if (environment_code != 127) {
-			let light: vec3f = gbuffer_unpack_shared_exponent(load(gbuffer.surface_indirect).x) / exposure;
-			lightmap_light = vec4f(light.x, light.y, light.z, f32(environment_code) / 126.0);
+	when lightmap_enabled {
+		true => {
+			let environment_code: u32 = scattering_code & 127;
+			when environment_code != 127 {
+				true => {
+					let light: vec3f = gbuffer_unpack_shared_exponent(load(gbuffer.surface_indirect).x) / exposure;
+					lightmap_light = vec4f(light.x, light.y, light.z, f32(environment_code) / 126.0);
+				}
+				false => {}
+			}
 		}
+		false => {}
 	}
-	if (push_constant.indirect_diffuse == 1) {
-		base_normal = vec3f16(gbuffer_unpack_normal(load(gbuffer.surface_indirect).x));
+	when push_constant.indirect_diffuse == 1 {
+		true => {
+			base_normal = vec3f16(gbuffer_unpack_normal(load(gbuffer.surface_indirect).x));
+		}
+		false => {}
 	}
 
 	let albedo_rgb: vec3f16 = vec3f16(albedo.x, albedo.y, albedo.z);
 	let subsurface_scatters: bool = scattering_code >= 128;
 	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
-	if (subsurface_scatters) {
-		diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+	when subsurface_scatters {
+		true => {
+			diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+		}
+		false => {}
 	}
 	// Only blended surfaces filter their own sun shadows.
 	let first_sun_visibility: f16 = 1.0;
@@ -394,8 +445,11 @@ material_lighting_local_prefix: fn (input: StageInput) -> void {
 	let translucency: vec3f16 = vec3f16(vec3f(surface_scattering.x, surface_scattering.y, surface_scattering.z));
 	let subsurface_scatters: bool = scattering_code >= 128;
 	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
-	if (subsurface_scatters) {
-		diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+	when subsurface_scatters {
+		true => {
+			diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+		}
+		false => {}
 	}
 
 	let one_minus_metalness: f16 = f16(1.0) - metalness;
@@ -424,8 +478,11 @@ material_lighting_local_prefix: fn (input: StageInput) -> void {
 pub(crate) const MATERIAL_LIGHTING_LOCAL_OUTPUT_SOURCE: &str = r#"
 material_lighting_local_output: fn () -> void {
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
-	if (subsurface_scatters) {
-		diffuse = diffuse * vec3f(diffuse_albedo_rgb);
+	when subsurface_scatters {
+		true => {
+			diffuse = diffuse * vec3f(diffuse_albedo_rgb);
+		}
+		false => {}
 	}
 	let lit: vec3f = (diffuse + specular) * exposure;
 	lit_output = vec4f(lit.x, lit.y, lit.z, 0.0);

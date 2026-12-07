@@ -102,8 +102,11 @@ quadrilateral: fn (p: vec2f, a: vec2f, b: vec2f, c: vec2f, d: vec2f) -> f32 {
 	let s1: f32 = cross2(c - b, p - b);
 	let s2: f32 = cross2(d - c, p - c);
 	let s3: f32 = cross2(a - d, p - d);
-	if ((s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)) {
-		return 0.0 - edge;
+	when (s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0) {
+		true => {
+			return 0.0 - edge;
+		}
+		false => {}
 	}
 	return edge;
 }
@@ -166,9 +169,12 @@ ring: fn (p: vec2f, center: vec2f, u: vec2f, v: vec2f, first: f32, second: f32) 
 		let next_s: f32 = s * RING_STEP_COS + c * RING_STEP_SIN;
 		let next: vec2f = center + u * next_c + v * next_s;
 		let d: f32 = segment(p, previous, next);
-		if (d < nearest) {
-			nearest = d;
-			depth = (c + next_c) * 0.5 * first + (s + next_s) * 0.5 * second;
+		when d < nearest {
+			true => {
+				nearest = d;
+				depth = (c + next_c) * 0.5 * first + (s + next_s) * 0.5 * second;
+			}
+			false => {}
 		}
 		previous = next;
 		c = next_c;
@@ -195,29 +201,35 @@ plane: fn (p: vec2f, center: vec2f, first: vec2f, second: vec2f, first_side: f32
 
 // The color of the axis `axis`, 1 to 3, or of the center and the view ring for any other: red, Byte Engine green, and blue.
 axis_color: fn (axis: f32) -> vec3f {
-	if (axis < 0.5) { return vec3f(0.96, 0.96, 0.97); }
-	if (axis < 1.5) { return vec3f(0.95, 0.33, 0.36); }
-	if (axis < 2.5) { return vec3f(0.251, 0.847, 0.4); }
-	if (axis < 3.5) { return vec3f(0.3, 0.55, 1.0); }
+	when axis < 0.5 { true => { return vec3f(0.96, 0.96, 0.97); } false => {} }
+	when axis < 1.5 { true => { return vec3f(0.95, 0.33, 0.36); } false => {} }
+	when axis < 2.5 { true => { return vec3f(0.251, 0.847, 0.4); } false => {} }
+	when axis < 3.5 { true => { return vec3f(0.3, 0.55, 1.0); } false => {} }
 	return vec3f(0.96, 0.96, 0.97);
 }
 
 // The color of `part` on `axis`: the axis's color, lighter under the pointer or while dragged.
 part_color: fn (part: f32, axis: f32, hovered: f32, active: f32) -> vec3f {
 	let color: vec3f = axis_color(axis);
-	if (abs(part - active) < 0.5 || (active < 0.5 && abs(part - hovered) < 0.5)) {
-		return color * 0.75 + vec3f(0.25, 0.25, 0.25);
+	when abs(part - active) < 0.5 || (active < 0.5 && abs(part - hovered) < 0.5) {
+		true => {
+			return color * 0.75 + vec3f(0.25, 0.25, 0.25);
+		}
+		false => {}
 	}
 	return color;
 }
 
 // How present `part` is: less while another part is under the pointer, and less still while another is dragged.
 part_presence: fn (part: f32, hovered: f32, active: f32) -> f32 {
-	if (active > 0.5) {
-		if (abs(part - active) > 0.5) { return 0.3; }
-		return 1.0;
+	when active > 0.5 {
+		true => {
+			when abs(part - active) > 0.5 { true => { return 0.3; } false => {} }
+			return 1.0;
+		}
+		false => {}
 	}
-	if (hovered > 0.5 && abs(part - hovered) > 0.5) { return 0.55; }
+	when hovered > 0.5 && abs(part - hovered) > 0.5 { true => { return 0.55; } false => {} }
 	return 1.0;
 }
 
@@ -235,8 +247,11 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, gizmo: Gizmo) -> vec4
 	// The pixel's center, in the same continuous coordinates the editor projects to.
 	let p: vec2f = vec2f(f32(coordinate.x) + 0.5, f32(coordinate.y) + 0.5);
 	let rect: vec4f = gizmo.gizmo_parameters.rect;
-	if (p.x < rect.x || p.y < rect.y || p.x > rect.z || p.y > rect.w) {
-		return scene;
+	when p.x < rect.x || p.y < rect.y || p.x > rect.z || p.y > rect.w {
+		true => {
+			return scene;
+		}
+		false => {}
 	}
 
 	let center4: vec4f = gizmo.gizmo_parameters.center;
@@ -252,41 +267,44 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, gizmo: Gizmo) -> vec4
 	let center: vec2f = vec2f(center4.x, center4.y);
 	let color: vec3f = vec3f(scene.x, scene.y, scene.z);
 
-	if (tool > 0.5 && tool < 1.5) {
-		let xy_axes: vec4f = gizmo.gizmo_parameters.xy_axes;
-		let z_axis4: vec4f = gizmo.gizmo_parameters.z_axis;
-		let facing: vec4f = gizmo.gizmo_parameters.facing;
-		let sx: vec2f = vec2f(xy_axes.x, xy_axes.y) * RING_RADIUS;
-		let sy: vec2f = vec2f(xy_axes.z, xy_axes.w) * RING_RADIUS;
-		let sz: vec2f = vec2f(z_axis4.x, z_axis4.y) * RING_RADIUS;
-		// Each ring lies in the plane of the next two axes, in the order that turns positively around its own.
-		let x_ring: vec2f = ring(p, center, sy, sz, facing.y, facing.z);
-		let y_ring: vec2f = ring(p, center, sz, sx, facing.z, facing.x);
-		let z_ring: vec2f = ring(p, center, sx, sy, facing.x, facing.y);
+	when tool > 0.5 && tool < 1.5 {
+		true => {
+			let xy_axes: vec4f = gizmo.gizmo_parameters.xy_axes;
+			let z_axis4: vec4f = gizmo.gizmo_parameters.z_axis;
+			let facing: vec4f = gizmo.gizmo_parameters.facing;
+			let sx: vec2f = vec2f(xy_axes.x, xy_axes.y) * RING_RADIUS;
+			let sy: vec2f = vec2f(xy_axes.z, xy_axes.w) * RING_RADIUS;
+			let sz: vec2f = vec2f(z_axis4.x, z_axis4.y) * RING_RADIUS;
+			// Each ring lies in the plane of the next two axes, in the order that turns positively around its own.
+			let x_ring: vec2f = ring(p, center, sy, sz, facing.y, facing.z);
+			let y_ring: vec2f = ring(p, center, sz, sx, facing.z, facing.x);
+			let z_ring: vec2f = ring(p, center, sx, sy, facing.x, facing.y);
 
-		let view_width: f32 = RING_HALF_WIDTH;
-		if (abs(hovered - 11.0) < 0.5 || abs(active - 11.0) < 0.5) { view_width = RING_HOVER_HALF_WIDTH; }
-		let view_ring: f32 = abs(distance(p, center) - VIEW_RING_PIXELS) - view_width;
-		color = over(color, part_color(11.0, 0.0, hovered, active), coverage(view_ring) * 0.75 * part_presence(11.0, hovered, active));
+			let view_width: f32 = RING_HALF_WIDTH;
+			when abs(hovered - 11.0) < 0.5 || abs(active - 11.0) < 0.5 { true => { view_width = RING_HOVER_HALF_WIDTH; } false => {} }
+			let view_ring: f32 = abs(distance(p, center) - VIEW_RING_PIXELS) - view_width;
+			color = over(color, part_color(11.0, 0.0, hovered, active), coverage(view_ring) * 0.75 * part_presence(11.0, hovered, active));
 
-		// The rings' far halves first, faint, then their near halves over them, so near crosses over far.
-		for (let half: u32 = 0; half < 2; half = half + 1) {
-			for (let axis: u32 = 1; axis < 4; axis = axis + 1) {
-				let part: f32 = f32(axis) + 7.0;
-				let r: vec2f = x_ring;
-				if (axis == 2) { r = y_ring; }
-				if (axis == 3) { r = z_ring; }
-				let width: f32 = RING_HALF_WIDTH;
-				if (abs(hovered - part) < 0.5 || abs(active - part) < 0.5) { width = RING_HOVER_HALF_WIDTH; }
-				// How far behind the center the ring runs here, eased over a short span so the halves blend.
-				let back: f32 = clamp(0.5 + r.y * 6.0, 0.0, 1.0);
-				let share: f32 = back * RING_BACK_PRESENCE;
-				if (half == 1) { share = 1.0 - back; }
-				let presence: f32 = share * part_presence(part, hovered, active);
-				color = over(color, part_color(part, f32(axis), hovered, active), coverage(r.x - width) * presence);
+			// The rings' far halves first, faint, then their near halves over them, so near crosses over far.
+			for (let half: u32 = 0; half < 2; half = half + 1) {
+				for (let axis: u32 = 1; axis < 4; axis = axis + 1) {
+					let part: f32 = f32(axis) + 7.0;
+					let r: vec2f = x_ring;
+					when axis == 2 { true => { r = y_ring; } false => {} }
+					when axis == 3 { true => { r = z_ring; } false => {} }
+					let width: f32 = RING_HALF_WIDTH;
+					when abs(hovered - part) < 0.5 || abs(active - part) < 0.5 { true => { width = RING_HOVER_HALF_WIDTH; } false => {} }
+					// How far behind the center the ring runs here, eased over a short span so the halves blend.
+					let back: f32 = clamp(0.5 + r.y * 6.0, 0.0, 1.0);
+					let share: f32 = back * RING_BACK_PRESENCE;
+					when half == 1 { true => { share = 1.0 - back; } false => {} }
+					let presence: f32 = share * part_presence(part, hovered, active);
+					color = over(color, part_color(part, f32(axis), hovered, active), coverage(r.x - width) * presence);
+				}
 			}
+			return vec4f(color.x, color.y, color.z, scene.w);
 		}
-		return vec4f(color.x, color.y, color.z, scene.w);
+		false => {}
 	}
 
 	let x_axis: vec2f = vec2f(x_tip.x, x_tip.y) - center;
@@ -295,26 +313,29 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, gizmo: Gizmo) -> vec4
 
 	// Every shape's distance, with the arrow and dot under the pointer drawn larger.
 	let x_width: f32 = SHAFT_HALF_WIDTH;
-	if (abs(hovered - 1.0) < 0.5 || abs(active - 1.0) < 0.5) { x_width = SHAFT_HOVER_HALF_WIDTH; }
+	when abs(hovered - 1.0) < 0.5 || abs(active - 1.0) < 0.5 { true => { x_width = SHAFT_HOVER_HALF_WIDTH; } false => {} }
 	let y_width: f32 = SHAFT_HALF_WIDTH;
-	if (abs(hovered - 2.0) < 0.5 || abs(active - 2.0) < 0.5) { y_width = SHAFT_HOVER_HALF_WIDTH; }
+	when abs(hovered - 2.0) < 0.5 || abs(active - 2.0) < 0.5 { true => { y_width = SHAFT_HOVER_HALF_WIDTH; } false => {} }
 	let z_width: f32 = SHAFT_HALF_WIDTH;
-	if (abs(hovered - 3.0) < 0.5 || abs(active - 3.0) < 0.5) { z_width = SHAFT_HOVER_HALF_WIDTH; }
+	when abs(hovered - 3.0) < 0.5 || abs(active - 3.0) < 0.5 { true => { z_width = SHAFT_HOVER_HALF_WIDTH; } false => {} }
 	let radius: f32 = CENTER_RADIUS;
-	if (abs(hovered - 7.0) < 0.5 || abs(active - 7.0) < 0.5) { radius = CENTER_HOVER_RADIUS; }
+	when abs(hovered - 7.0) < 0.5 || abs(active - 7.0) < 0.5 { true => { radius = CENTER_HOVER_RADIUS; } false => {} }
 
 	// The scale tool caps its handles with squares where the move tool has arrowheads.
 	let x_arrow: f32 = 0.0;
 	let y_arrow: f32 = 0.0;
 	let z_arrow: f32 = 0.0;
-	if (tool > 1.5) {
-		x_arrow = scale_handle(p, center, vec2f(x_tip.x, x_tip.y), x_width);
-		y_arrow = scale_handle(p, center, vec2f(y_tip.x, y_tip.y), y_width);
-		z_arrow = scale_handle(p, center, vec2f(z_tip.x, z_tip.y), z_width);
-	} else {
-		x_arrow = arrow(p, center, vec2f(x_tip.x, x_tip.y), x_width);
-		y_arrow = arrow(p, center, vec2f(y_tip.x, y_tip.y), y_width);
-		z_arrow = arrow(p, center, vec2f(z_tip.x, z_tip.y), z_width);
+	when tool > 1.5 {
+		true => {
+			x_arrow = scale_handle(p, center, vec2f(x_tip.x, x_tip.y), x_width);
+			y_arrow = scale_handle(p, center, vec2f(y_tip.x, y_tip.y), y_width);
+			z_arrow = scale_handle(p, center, vec2f(z_tip.x, z_tip.y), z_width);
+		}
+		false => {
+			x_arrow = arrow(p, center, vec2f(x_tip.x, x_tip.y), x_width);
+			y_arrow = arrow(p, center, vec2f(y_tip.x, y_tip.y), y_width);
+			z_arrow = arrow(p, center, vec2f(z_tip.x, z_tip.y), z_width);
+		}
 	}
 	let x_plane: f32 = plane(p, center, y_axis, z_axis, quadrant.y, quadrant.z);
 	let y_plane: f32 = plane(p, center, x_axis, z_axis, quadrant.x, quadrant.z);
@@ -326,11 +347,11 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, gizmo: Gizmo) -> vec4
 		let part: f32 = f32(axis) + 3.0;
 		let d: f32 = x_plane;
 		let visibility: f32 = planes.x;
-		if (axis == 2) { d = y_plane; visibility = planes.y; }
-		if (axis == 3) { d = z_plane; visibility = planes.z; }
+		when axis == 2 { true => { d = y_plane; visibility = planes.y; } false => {} }
+		when axis == 3 { true => { d = z_plane; visibility = planes.z; } false => {} }
 		let presence: f32 = visibility * part_presence(part, hovered, active);
 		let fill: f32 = 0.18;
-		if (abs(part - hovered) < 0.5 || abs(part - active) < 0.5) { fill = 0.35; }
+		when abs(part - hovered) < 0.5 || abs(part - active) < 0.5 { true => { fill = 0.35; } false => {} }
 		let tint: vec3f = part_color(part, f32(axis), hovered, active);
 		color = over(color, tint, coverage(d) * fill * presence);
 		color = over(color, tint, coverage(abs(d) - PLANE_STROKE_HALF_WIDTH) * 0.9 * presence);
@@ -339,8 +360,8 @@ pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, gizmo: Gizmo) -> vec4
 		let part: f32 = f32(axis);
 		let d: f32 = x_arrow;
 		let visibility: f32 = x_tip.z;
-		if (axis == 2) { d = y_arrow; visibility = y_tip.z; }
-		if (axis == 3) { d = z_arrow; visibility = z_tip.z; }
+		when axis == 2 { true => { d = y_arrow; visibility = y_tip.z; } false => {} }
+		when axis == 3 { true => { d = z_arrow; visibility = z_tip.z; } false => {} }
 		let presence: f32 = visibility * part_presence(part, hovered, active);
 		color = over(color, part_color(part, part, hovered, active), coverage(d) * presence);
 	}

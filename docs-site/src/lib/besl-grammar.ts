@@ -53,7 +53,7 @@ export const beslGrammar: LanguageRegistration = {
 		},
 		keywords: {
 			patterns: [
-				{ name: 'keyword.control.besl', match: '\\b(if|else|for|return|break|continue|discard)\\b' },
+				{ name: 'keyword.control.besl', match: '\b(when|for|return|break|continue)\b' },
 				{ name: 'storage.type.besl', match: '\\b(let|fn|struct|const|descriptor|push_constant|workgroup|macro)\\b' },
 			],
 		},
@@ -85,7 +85,7 @@ export const beslGrammar: LanguageRegistration = {
 		},
 		operators: {
 			patterns: [
-				{ name: 'keyword.operator.arrow.besl', match: '->' },
+				{ name: 'keyword.operator.arrow.besl', match: '->|=>' },
 				{ name: 'keyword.operator.besl', match: '<<|>>|==|!=|<=|>=|&&|\\|\\||[-+*/%&|^!<>=]' },
 			],
 		},

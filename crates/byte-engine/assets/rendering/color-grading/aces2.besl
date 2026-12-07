@@ -21,8 +21,11 @@ ACES2_LAST_ENTRY: const u32 = 361;
 aces2_compress: fn(value: f32) -> f32 {
 	let f: f32 = pow(abs(value), 0.42);
 	let compressed: f32 = f / (ACES2_CAM_NL_OFFSET + f);
-	if (value < 0.0) {
-		return 0.0 - compressed;
+	when value < 0.0 {
+		true => {
+			return 0.0 - compressed;
+		}
+		false => {}
 	}
 	return compressed;
 }
@@ -31,8 +34,11 @@ aces2_compress: fn(value: f32) -> f32 {
 aces2_decompress: fn(value: f32) -> f32 {
 	let limited: f32 = min(abs(value), 0.99);
 	let decompressed: f32 = pow(ACES2_CAM_NL_OFFSET * limited / (1.0 - limited), 1.0 / 0.42);
-	if (value < 0.0) {
-		return 0.0 - decompressed;
+	when value < 0.0 {
+		true => {
+			return 0.0 - decompressed;
+		}
+		false => {}
 	}
 	return decompressed;
 }
@@ -69,8 +75,11 @@ aces2_chroma_compress_norm: fn(a: f32, b: f32) -> f32 {
 
 // Remaps `x` below `limit` through a toe whose size and shape `k1_in` and `k2_in` set; values above stay.
 aces2_toe: fn(x: f32, limit: f32, k1_in: f32, k2_in: f32) -> f32 {
-	if (x > limit) {
-		return x;
+	when x > limit {
+		true => {
+			return x;
+		}
+		false => {}
 	}
 	let k2: f32 = max(k2_in, 0.001);
 	let k1: f32 = sqrt(k1_in * k1_in + k2 * k2);
@@ -83,8 +92,11 @@ aces2_toe: fn(x: f32, limit: f32, k1_in: f32, k2_in: f32) -> f32 {
 // Scales the colorfulness `m` of a color of lightness `j` to the tone-mapped lightness `tonemapped_j`, then expands
 // muted colors in the shadows and mid-tones and rolls off colorfulness in the highlights.
 aces2_chroma_compress: fn(j: f32, m: f32, cos_h: f32, sin_h: f32, reach_m: f32, tonemapped_j: f32) -> f32 {
-	if (m == 0.0) {
-		return m;
+	when m == 0.0 {
+		true => {
+			return m;
+		}
+		false => {}
 	}
 	let nj: f32 = tonemapped_j / ACES2_LIMIT_J_MAX;
 	let snj: f32 = max(0.0, 1.0 - nj);
@@ -101,10 +113,13 @@ aces2_chroma_compress: fn(j: f32, m: f32, cos_h: f32, sin_h: f32, reach_m: f32, 
 aces2_solve_j_intersect: fn(j: f32, m: f32, focus_j: f32, slope_gain: f32) -> f32 {
 	let m_scaled: f32 = m / slope_gain;
 	let a: f32 = m_scaled / focus_j;
-	if (j < focus_j) {
-		let b: f32 = 1.0 - m_scaled;
-		let c: f32 = 0.0 - j;
-		return -2.0 * c / (b + sqrt(b * b - 4.0 * a * c));
+	when j < focus_j {
+		true => {
+			let b: f32 = 1.0 - m_scaled;
+			let c: f32 = 0.0 - j;
+			return -2.0 * c / (b + sqrt(b * b - 4.0 * a * c));
+		}
+		false => {}
 	}
 	let b: f32 = 0.0 - (1.0 + m_scaled + ACES2_LIMIT_J_MAX * a);
 	let c: f32 = ACES2_LIMIT_J_MAX * m_scaled + j;
@@ -114,8 +129,11 @@ aces2_solve_j_intersect: fn(j: f32, m: f32, focus_j: f32, slope_gain: f32) -> f3
 // The slope, in lightness per colorfulness, of the compression line through `intersect_j`.
 aces2_compression_slope: fn(intersect_j: f32, focus_j: f32, slope_gain: f32) -> f32 {
 	let direction: f32 = intersect_j;
-	if (intersect_j >= focus_j) {
-		direction = ACES2_LIMIT_J_MAX - intersect_j;
+	when intersect_j >= focus_j {
+		true => {
+			direction = ACES2_LIMIT_J_MAX - intersect_j;
+		}
+		false => {}
 	}
 	return direction * (intersect_j - focus_j) / (focus_j * slope_gain);
 }
@@ -145,10 +163,13 @@ aces2_gamut_boundary_m: fn(cusp: vec2f, gamma_top_inv: f32, j_source: f32, slope
 // How steeply the compression lines converge on the focus; lines near peak lightness steepen so they stay inside.
 aces2_focus_gain: fn(j: f32, analytical_threshold: f32) -> f32 {
 	let gain: f32 = ACES2_LIMIT_J_MAX * ACES2_FOCUS_DIST;
-	if (j > analytical_threshold) {
-		let ratio: f32 = (ACES2_LIMIT_J_MAX - analytical_threshold) / max(0.0001, ACES2_LIMIT_J_MAX - j);
-		let adjustment: f32 = log2(ratio) * ACES2_LOG10_OF_2;
-		gain = gain * (adjustment * adjustment + 1.0);
+	when j > analytical_threshold {
+		true => {
+			let ratio: f32 = (ACES2_LIMIT_J_MAX - analytical_threshold) / max(0.0001, ACES2_LIMIT_J_MAX - j);
+			let adjustment: f32 = log2(ratio) * ACES2_LOG10_OF_2;
+			gain = gain * (adjustment * adjustment + 1.0);
+		}
+		false => {}
 	}
 	return gain;
 }
@@ -157,8 +178,11 @@ aces2_focus_gain: fn(j: f32, analytical_threshold: f32) -> f32 {
 aces2_remap_m: fn(m: f32, gamut_boundary_m: f32, reach_boundary_m: f32) -> f32 {
 	let proportion: f32 = max(gamut_boundary_m / reach_boundary_m, ACES2_COMPRESSION_THRESHOLD);
 	let threshold: f32 = proportion * gamut_boundary_m;
-	if (m <= threshold || proportion >= 1.0) {
-		return m;
+	when m <= threshold || proportion >= 1.0 {
+		true => {
+			return m;
+		}
+		false => {}
 	}
 	let gamut_offset: f32 = gamut_boundary_m - threshold;
 	let reach_offset: f32 = reach_boundary_m - threshold;
@@ -173,9 +197,12 @@ aces2_cusp_entry: fn(h: f32) -> u32 {
 	let entry: u32 = start + ACES2_CUSP_WINDOW_SIZE - 1;
 	for (let offset: u32 = 0; offset < ACES2_CUSP_WINDOW_SIZE; offset = offset + 1) {
 		let candidate: u32 = min(start + offset, ACES2_LAST_ENTRY);
-		if (ACES2_HUES[candidate] >= h) {
-			entry = candidate;
-			break;
+		when ACES2_HUES[candidate] >= h {
+			true => {
+				entry = candidate;
+				break;
+			}
+			false => {}
 		}
 	}
 	return clamp(entry, ACES2_FIRST_ENTRY, ACES2_LAST_ENTRY);
@@ -188,13 +215,19 @@ aces2_gamma_entry: fn(h: f32) -> u32 {
 	let low: u32 = max(ACES2_FIRST_ENTRY, i + ACES2_HUE_SEARCH_LOWER);
 	let high: u32 = min(ACES2_LAST_ENTRY, i + ACES2_HUE_SEARCH_UPPER);
 	for (let step: u32 = 0; step < ACES2_HUE_SEARCH_STEPS; step = step + 1) {
-		if (low + 1 >= high) {
-			break;
+		when low + 1 >= high {
+			true => {
+				break;
+			}
+			false => {}
 		}
-		if (h > ACES2_HUES[min(i, ACES2_LAST_ENTRY)]) {
-			low = i;
-		} else {
-			high = i;
+		when h > ACES2_HUES[min(i, ACES2_LAST_ENTRY)] {
+			true => {
+				low = i;
+			}
+			false => {
+				high = i;
+			}
 		}
 		i = (low + high) / 2;
 	}
@@ -206,11 +239,17 @@ aces2_gamut_compress: fn(jmh: vec3f, reach_m: f32) -> vec2f {
 	let j: f32 = jmh.x;
 	let m: f32 = jmh.y;
 	let h: f32 = jmh.z;
-	if (j <= 0.0) {
-		return vec2f(0.0, 0.0);
+	when j <= 0.0 {
+		true => {
+			return vec2f(0.0, 0.0);
+		}
+		false => {}
 	}
-	if (m <= 0.0 || j > ACES2_LIMIT_J_MAX) {
-		return vec2f(j, 0.0);
+	when m <= 0.0 || j > ACES2_LIMIT_J_MAX {
+		true => {
+			return vec2f(j, 0.0);
+		}
+		false => {}
 	}
 
 	let cusp_entry: u32 = aces2_cusp_entry(h);
@@ -235,8 +274,11 @@ aces2_gamut_compress: fn(jmh: vec3f, reach_m: f32) -> vec2f {
 	let j_cusp: f32 = aces2_solve_j_intersect(cusp.x, cusp.y, focus_j, gain);
 
 	let boundary_m: f32 = aces2_gamut_boundary_m(cusp, gamma_top_inv, j_source, slope, j_cusp);
-	if (boundary_m <= 0.0) {
-		return vec2f(j, 0.0);
+	when boundary_m <= 0.0 {
+		true => {
+			return vec2f(j, 0.0);
+		}
+		false => {}
 	}
 	let reach_boundary_m: f32 = aces2_line_and_boundary_m(
 		j_source,
@@ -255,8 +297,11 @@ aces2_output_transform: fn(acescg: vec3f) -> vec3f {
 	let clamped: vec3f = clamp(acescg, splat3(0.0), splat3(ACES2_FORWARD_LIMIT));
 	let cone: vec3f = aces2_acescg_to_cam16(clamped);
 	let aab: vec3f = aces2_input_cone_to_aab(vec3f(aces2_compress(cone.x), aces2_compress(cone.y), aces2_compress(cone.z)));
-	if (aab.x <= 0.0) {
-		return splat3(0.0);
+	when aab.x <= 0.0 {
+		true => {
+			return splat3(0.0);
+		}
+		false => {}
 	}
 
 	// Lightness, colorfulness, and hue in the CAM.
@@ -266,15 +311,21 @@ aces2_output_transform: fn(acescg: vec3f) -> vec3f {
 	let sin_h: f32 = 0.0;
 	let h: f32 = 0.0;
 	let reach_m: f32 = 0.0;
-	if (m > 0.0) {
-		let inv_m: f32 = 1.0 / m;
-		cos_h = aab.y * inv_m;
-		sin_h = aab.z * inv_m;
-		h = atan2(aab.z, aab.y) * ACES2_DEGREES_PER_RADIAN;
-		if (h < 0.0) {
-			h = h + 360.0;
+	when m > 0.0 {
+		true => {
+			let inv_m: f32 = 1.0 / m;
+			cos_h = aab.y * inv_m;
+			sin_h = aab.z * inv_m;
+			h = atan2(aab.z, aab.y) * ACES2_DEGREES_PER_RADIAN;
+			when h < 0.0 {
+				true => {
+					h = h + 360.0;
+				}
+				false => {}
+			}
+			reach_m = aces2_reach_m(h);
 		}
-		reach_m = aces2_reach_m(h);
+		false => {}
 	}
 
 	// The tone scale maps the color's luminance, and its lightness follows. `aab.x` is already `(j / 100)^(1 / cz)`.

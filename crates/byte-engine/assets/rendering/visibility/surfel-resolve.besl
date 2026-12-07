@@ -86,9 +86,12 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 	let extent: vec2u = image_size(surfel_resolve.normal_output);
 	let local: vec2u = vec2u(lane % SURFEL_RESOLVE_WORKGROUP_WIDTH, lane / SURFEL_RESOLVE_WORKGROUP_WIDTH);
 	let workgroup_origin: vec2u = pixel - local;
-	if (lane == 0) {
-		atomic_store(spawn_vote, NO_SURFEL);
-		atomic_store(despawn_vote, 0);
+	when lane == 0 {
+		true => {
+			atomic_store(spawn_vote, NO_SURFEL);
+			atomic_store(despawn_vote, 0);
+		}
+		false => {}
 	}
 	// Every invocation helps load the tile, including those past the image edge, before any of them returns.
 	for (
@@ -113,14 +116,17 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 	let view_normal: vec3f = vec3f(0.0, 0.0, 0.0);
 	let center_position: vec3f = vec3f(0.0, 0.0, 0.0);
 	let world_position: vec3f = vec3f(0.0, 0.0, 0.0);
-	if (center_z != 0.0) {
-		center_position = view_position(screen_trace, pixel_f, center_z);
-		view_normal = tangent_normal(
-			tile_axis_tangent(screen_trace, center_index, 1, pixel_f, vec2f(1.0, 0.0), center_position),
-			tile_axis_tangent(screen_trace, center_index, SURFEL_RESOLVE_TILE_WIDTH, pixel_f, vec2f(0.0, 1.0), center_position),
-			center_position
-		);
-		world_position = to_world(surfel_resolve, center_position, 1.0);
+	when center_z != 0.0 {
+		true => {
+			center_position = view_position(screen_trace, pixel_f, center_z);
+			view_normal = tangent_normal(
+				tile_axis_tangent(screen_trace, center_index, 1, pixel_f, vec2f(1.0, 0.0), center_position),
+				tile_axis_tangent(screen_trace, center_index, SURFEL_RESOLVE_TILE_WIDTH, pixel_f, vec2f(0.0, 1.0), center_position),
+				center_position
+			);
+			world_position = to_world(surfel_resolve, center_position, 1.0);
+		}
+		false => {}
 	}
 	let surface: bool = in_image && dot(view_normal, view_normal) != 0.0;
 	let normal: vec3f = to_world(surfel_resolve, view_normal, 0.0);
@@ -128,8 +134,11 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 	// The history comes first, so a subgroup whose pixels all hold enough of it can skip the gather on its tile's off
 	// frames.
 	let reprojected: SurfelHistory = SurfelHistory(vec4f(0.0, 0.0, 0.0, 0.0), 0.0, 0.0);
-	if (surface) {
-		reprojected = surfel_temporal_reproject(surfel_resolve, surfel_temporal, center_position, view_normal);
+	when surface {
+		true => {
+			reprojected = surfel_temporal_reproject(surfel_resolve, surfel_temporal, center_position, view_normal);
+		}
+		false => {}
 	}
 	let tile_turn: u32 = workgroup_origin.x / SURFEL_RESOLVE_WORKGROUP_WIDTH + workgroup_origin.y / SURFEL_RESOLVE_WORKGROUP_WIDTH
 		+ surfel_gi_set.surfel_parameters.frame_index;
@@ -156,191 +165,271 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, surfel_gi_set: SurfelGi,
 	let parent: u32 = NO_SURFEL;
 	let parent_weight: f32 = 0.0;
 	let cell_count: u32 = 0;
-	if (surface && gathers) {
-		let cell: u32 = surfel_cell_of(surfel_gi_set, world_position);
-		let start: u32 = surfel_gi_set.surfel_scan[cell];
-		cell_count = surfel_gi_set.surfel_scan[cell + 1] - start;
-		let end: u32 = start + min(cell_count, SURFEL_LOOKUP_LIMIT);
-		// The GPU waits for a thread's reads at every branch, so the loop reads one surfel ahead: each iteration issues
-		// the next surfel's record and clearance, and the index of the one after, before it tests the current one. The
-		// last entry is read again past the end, which keeps every read inside the cell's list.
-		let last_entry: u32 = max(end, start + 1) - 1;
-		// Entries carry SURFEL_ENTRY_OWN_CELL above the slot, which says whether the surfel's center lies in this cell.
-		let next_entry: u32 = NO_SURFEL;
-		let following_entry: u32 = NO_SURFEL;
-		let next_record: SurfelRecord = SurfelRecord(vec3f(0.0, 0.0, 0.0), 0.0, 0, 0.0, vec4f16(0.0, 0.0, 0.0, 0.0));
-		let next_clearance: f32 = 0.0;
-		if (end > start) {
-			next_entry = surfel_gi_set.surfel_cell_entries[start];
-			following_entry = surfel_gi_set.surfel_cell_entries[min(start + 1, last_entry)];
-			let first: u32 = next_entry & SURFEL_SLOT_MASK;
-			next_record = surfel_gi_set.surfel_records[first];
-			next_clearance = surfel_gi_set.surfel_clearances[first];
-		}
-		for (let entry: u32 = start; entry < end; entry = entry + 1) {
-			let surfel: u32 = next_entry & SURFEL_SLOT_MASK;
-			let own_cell: bool = (next_entry & SURFEL_ENTRY_OWN_CELL) != 0;
-			let record: SurfelRecord = next_record;
-			let clearance: f32 = next_clearance;
-			next_entry = following_entry;
-			let next_surfel: u32 = next_entry & SURFEL_SLOT_MASK;
-			next_record = surfel_gi_set.surfel_records[next_surfel];
-			next_clearance = surfel_gi_set.surfel_clearances[next_surfel];
-			following_entry = surfel_gi_set.surfel_cell_entries[min(entry + 2, last_entry)];
-			// A cell lists surfels that reach any of its points, and most of them reach only part of it. The squished
-			// distance is never shorter than the straight one, so a surfel this far away weighs nothing here.
-			let surfel_offset: vec3f = world_position - record.position;
-			let reach: f32 = record.radius * SURFEL_LOOKUP_SCALE;
-			if (dot(surfel_offset, surfel_offset) >= reach * reach) {
-				continue;
+	when surface && gathers {
+		true => {
+			let cell: u32 = surfel_cell_of(surfel_gi_set, world_position);
+			let start: u32 = surfel_gi_set.surfel_scan[cell];
+			cell_count = surfel_gi_set.surfel_scan[cell + 1] - start;
+			let end: u32 = start + min(cell_count, SURFEL_LOOKUP_LIMIT);
+			// The GPU waits for a thread's reads at every branch, so the loop reads one surfel ahead: each iteration issues
+			// the next surfel's record and clearance, and the index of the one after, before it tests the current one. The
+			// last entry is read again past the end, which keeps every read inside the cell's list.
+			let last_entry: u32 = max(end, start + 1) - 1;
+			// Entries carry SURFEL_ENTRY_OWN_CELL above the slot, which says whether the surfel's center lies in this cell.
+			let next_entry: u32 = NO_SURFEL;
+			let following_entry: u32 = NO_SURFEL;
+			let next_record: SurfelRecord = SurfelRecord(vec3f(0.0, 0.0, 0.0), 0.0, 0, 0.0, vec4f16(0.0, 0.0, 0.0, 0.0));
+			let next_clearance: f32 = 0.0;
+			when end > start {
+				true => {
+					next_entry = surfel_gi_set.surfel_cell_entries[start];
+					following_entry = surfel_gi_set.surfel_cell_entries[min(start + 1, last_entry)];
+					let first: u32 = next_entry & SURFEL_SLOT_MASK;
+					next_record = surfel_gi_set.surfel_records[first];
+					next_clearance = surfel_gi_set.surfel_clearances[first];
+				}
+				false => {}
 			}
-			let surfel_normal: vec3f = decode_surfel_normal(record.normal);
-			let facing: f32 = dot(surfel_normal, normal);
-			if (facing <= 0.0) {
-				continue;
+			for (let entry: u32 = start; entry < end; entry = entry + 1) {
+				let surfel: u32 = next_entry & SURFEL_SLOT_MASK;
+				let own_cell: bool = (next_entry & SURFEL_ENTRY_OWN_CELL) != 0;
+				let record: SurfelRecord = next_record;
+				let clearance: f32 = next_clearance;
+				next_entry = following_entry;
+				let next_surfel: u32 = next_entry & SURFEL_SLOT_MASK;
+				next_record = surfel_gi_set.surfel_records[next_surfel];
+				next_clearance = surfel_gi_set.surfel_clearances[next_surfel];
+				following_entry = surfel_gi_set.surfel_cell_entries[min(entry + 2, last_entry)];
+				// A cell lists surfels that reach any of its points, and most of them reach only part of it. The squished
+				// distance is never shorter than the straight one, so a surfel this far away weighs nothing here.
+				let surfel_offset: vec3f = world_position - record.position;
+				let reach: f32 = record.radius * SURFEL_LOOKUP_SCALE;
+				when dot(surfel_offset, surfel_offset) >= reach * reach {
+					true => {
+						continue;
+					}
+					false => {}
+				}
+				let surfel_normal: vec3f = decode_surfel_normal(record.normal);
+				let facing: f32 = dot(surfel_normal, normal);
+				when facing <= 0.0 {
+					true => {
+						continue;
+					}
+					false => {}
+				}
+				let distance: f32 = surfel_distance(surfel_offset, surfel_normal);
+				when distance >= reach {
+					true => {
+						continue;
+					}
+					false => {}
+				}
+				let weight: f32 = (1.0 - smoothstep(0.0, reach, distance)) * facing;
+				coverage = coverage + weight;
+				scoring_coverage = scoring_coverage + (1.0 - smoothstep(0.0, record.radius, distance)) * facing;
+				when weight > largest {
+					true => {
+						second = largest;
+						largest = weight;
+						heaviest = surfel;
+					}
+					false => when weight > second {
+						true => {
+							second = weight;
+						}
+						false => {}
+					}
+				}
+				let visibility: f32 = surfel_occlusion(surfel_gi_set, surfel, record, surfel_normal, world_position, clearance);
+				let visible: f32 = weight * visibility;
+				let trusted: f32 = visible * record.weight;
+				light = light + vec4f(record.irradiance) * trusted;
+				trusted_weight = trusted_weight + trusted;
+				visible_weight = visible_weight + visible;
+				hidden_trusted = hidden_trusted + (weight - visible) * record.weight;
+				hidden_weight = hidden_weight + weight - visible;
+				when trusted > best_light_weight {
+					true => {
+						best_light_weight = trusted;
+						best_surfel = surfel;
+					}
+					false => {}
+				}
+				// A pixel keeps the surfels of its own cell alive while the cell is not crowded; the entry's flag says which
+				// they are, without a read of the surfel's state. Votes only grow during the resolve, so a pixel that finds
+				// the vote already cast skips the read-modify-write, which every pixel of the tile would otherwise queue on
+				// the same surfel.
+				when cell_count <= SURFEL_CROWDED_CELL
+					&& facing > SURFEL_KEEP_ALIVE_FACING
+					&& own_cell
+					&& atomic_load(surfel_gi_set.surfel_states[surfel].touched) < 5 {
+					true => {
+						atomic_max(surfel_gi_set.surfel_states[surfel].touched, 5);
+					}
+					false => {}
+				}
+				when weight > parent_weight && facing > SURFEL_PARENT_FACING && record.weight >= 1.0 {
+					true => {
+						parent = surfel;
+						parent_weight = weight;
+					}
+					false => {}
+				}
 			}
-			let distance: f32 = surfel_distance(surfel_offset, surfel_normal);
-			if (distance >= reach) {
-				continue;
+			// The surfel that dominates a pixel earns importance, and any surfel that contributes stays alive. The higher of
+			// the two votes is the one that counts, and, as above, a vote already cast as high is skipped.
+			when best_surfel != NO_SURFEL {
+				true => {
+					let dominance: f32 = best_light_weight / (trusted_weight + 0.00001);
+					let vote: u32 = 0;
+					when dominance > 0.5 {
+						true => {
+							vote = u32(50.0 + 50.0 * dominance);
+						}
+						false => when best_light_weight > 0.05 {
+							true => {
+								vote = 2;
+							}
+							false => {}
+						}
+					}
+					when vote != 0 && atomic_load(surfel_gi_set.surfel_states[best_surfel].touched) < vote {
+						true => {
+							atomic_max(surfel_gi_set.surfel_states[best_surfel].touched, vote);
+						}
+						false => {}
+					}
+				}
+				false => {}
 			}
-			let weight: f32 = (1.0 - smoothstep(0.0, reach, distance)) * facing;
-			coverage = coverage + weight;
-			scoring_coverage = scoring_coverage + (1.0 - smoothstep(0.0, record.radius, distance)) * facing;
-			if (weight > largest) {
-				second = largest;
-				largest = weight;
-				heaviest = surfel;
-			} else if (weight > second) {
-				second = weight;
-			}
-			let visibility: f32 = surfel_occlusion(surfel_gi_set, surfel, record, surfel_normal, world_position, clearance);
-			let visible: f32 = weight * visibility;
-			let trusted: f32 = visible * record.weight;
-			light = light + vec4f(record.irradiance) * trusted;
-			trusted_weight = trusted_weight + trusted;
-			visible_weight = visible_weight + visible;
-			hidden_trusted = hidden_trusted + (weight - visible) * record.weight;
-			hidden_weight = hidden_weight + weight - visible;
-			if (trusted > best_light_weight) {
-				best_light_weight = trusted;
-				best_surfel = surfel;
-			}
-			// A pixel keeps the surfels of its own cell alive while the cell is not crowded; the entry's flag says which
-			// they are, without a read of the surfel's state. Votes only grow during the resolve, so a pixel that finds
-			// the vote already cast skips the read-modify-write, which every pixel of the tile would otherwise queue on
-			// the same surfel.
-			if (
-				cell_count <= SURFEL_CROWDED_CELL
-				&& facing > SURFEL_KEEP_ALIVE_FACING
-				&& own_cell
-				&& atomic_load(surfel_gi_set.surfel_states[surfel].touched) < 5
-			) {
-				atomic_max(surfel_gi_set.surfel_states[surfel].touched, 5);
-			}
-			if (weight > parent_weight && facing > SURFEL_PARENT_FACING && record.weight >= 1.0) {
-				parent = surfel;
-				parent_weight = weight;
-			}
-		}
-		// The surfel that dominates a pixel earns importance, and any surfel that contributes stays alive. The higher of
-		// the two votes is the one that counts, and, as above, a vote already cast as high is skipped.
-		if (best_surfel != NO_SURFEL) {
-			let dominance: f32 = best_light_weight / (trusted_weight + 0.00001);
-			let vote: u32 = 0;
-			if (dominance > 0.5) {
-				vote = u32(50.0 + 50.0 * dominance);
-			} else if (best_light_weight > 0.05) {
-				vote = 2;
-			}
-			if (vote != 0 && atomic_load(surfel_gi_set.surfel_states[best_surfel].touched) < vote) {
-				atomic_max(surfel_gi_set.surfel_states[best_surfel].touched, vote);
-			}
-		}
 
-		// A sparsely covered pixel may ask for a surfel, more likely the farther it lies, and SURFEL_RESOLVE_INTERVAL
-		// times as likely as it would every frame, since its tile asks only in the frames it gathers.
-		let random: f32 = sample_unit(
-			sample_hash_combine(sample_hash_combine(pixel.x, sample_hash(pixel.y)), surfel_gi_set.surfel_parameters.frame_index)
-		);
-		if (
-			second < SURFEL_SPAWN_SECOND_WEIGHT
-			&& scoring_coverage < SURFEL_SPAWN_COVERAGE
-			&& cell_count < SURFEL_CROWDED_CELL
-			&& random < surfel_resolve.surfel_resolve_parameters.spawn_probability * f32(SURFEL_RESOLVE_INTERVAL) * center_z
-		) {
-			atomic_min(spawn_vote, (u32(min(coverage, 15.99) * 4194304.0) << 6) | lane);
+			// A sparsely covered pixel may ask for a surfel, more likely the farther it lies, and SURFEL_RESOLVE_INTERVAL
+			// times as likely as it would every frame, since its tile asks only in the frames it gathers.
+			let random: f32 = sample_unit(
+				sample_hash_combine(sample_hash_combine(pixel.x, sample_hash(pixel.y)), surfel_gi_set.surfel_parameters.frame_index)
+			);
+			when second < SURFEL_SPAWN_SECOND_WEIGHT
+				&& scoring_coverage < SURFEL_SPAWN_COVERAGE
+				&& cell_count < SURFEL_CROWDED_CELL
+				&& random < surfel_resolve.surfel_resolve_parameters.spawn_probability * f32(SURFEL_RESOLVE_INTERVAL) * center_z {
+				true => {
+					atomic_min(spawn_vote, (u32(min(coverage, 15.99) * 4194304.0) << 6) | lane);
+				}
+				false => {}
+			}
+			// A crowded pixel may kill its heaviest surfel. Filling cells lower the bar.
+			let fullness: f32 = smoothstep(f32(SURFEL_CROWDED_CELL) * 0.75, f32(SURFEL_CROWDED_CELL), f32(cell_count));
+			when scoring_coverage > mix(3.5, 3.0, fullness) && second > mix(0.9, 0.8, fullness) {
+				true => {
+					atomic_max(despawn_vote, (u32(min(scoring_coverage, 63.99) * 1048576.0) << 6) | lane);
+				}
+				false => {}
+			}
 		}
-		// A crowded pixel may kill its heaviest surfel. Filling cells lower the bar.
-		let fullness: f32 = smoothstep(f32(SURFEL_CROWDED_CELL) * 0.75, f32(SURFEL_CROWDED_CELL), f32(cell_count));
-		if (scoring_coverage > mix(3.5, 3.0, fullness) && second > mix(0.9, 0.8, fullness)) {
-			atomic_max(despawn_vote, (u32(min(scoring_coverage, 63.99) * 1048576.0) << 6) | lane);
-		}
+		false => {}
 	}
 
-	if (in_image) {
-		// The estimate is normalized over the trusted surfels, and the confidence is their share of the coverage, or of
-		// a full coverage of one where the surfels cover less. A pixel no surfel covers yet has neither, and the
-		// reconstruction passes give it what its history or its neighbors know.
-		let estimate: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-		let confidence: f32 = 0.0;
-		if (trusted_weight > 0.00001) {
-			estimate = light * (1.0 / trusted_weight);
-			confidence = trusted_weight / max(visible_weight, 1.0);
-		} else if (hidden_trusted > 0.00001) {
-			// Every surfel that would light the pixel lies behind something, so none of their light, sky included,
-			// reaches it.
-			estimate = vec4f(0.0, 0.0, 0.0, 1.0);
-			confidence = hidden_trusted / max(hidden_weight, 1.0);
-		}
-		if (center_z == 0.0) {
-			write(surfel_temporal.surfel_history_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-			write(surfel_temporal.surfel_weights_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		} else {
-			surfel_temporal_blend(surfel_temporal, pixel, reprojected, estimate, confidence);
-		}
-		write(surfel_resolve.normal_output, pixel, encode_stored_normal(view_normal));
-		// The coverage view writes the slot after the surfels view's when both are shown.
-		let coverage_slot: u32 = surfel_resolve.surfel_resolve_parameters.debug_view_first_slot;
-		if (surfel_resolve.surfel_resolve_parameters.debug_view_surfels) {
-			coverage_slot = coverage_slot + 1;
-		}
-		if (surfel_resolve.surfel_resolve_parameters.debug_view_surfels) {
-			let color: vec3f = vec3f(0.0, 0.0, 0.0);
-			if (heaviest != NO_SURFEL) {
-				color = surfel_color(heaviest) * (0.25 + 0.75 * largest);
+	when in_image {
+		true => {
+			// The estimate is normalized over the trusted surfels, and the confidence is their share of the coverage, or of
+			// a full coverage of one where the surfels cover less. A pixel no surfel covers yet has neither, and the
+			// reconstruction passes give it what its history or its neighbors know.
+			let estimate: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			let confidence: f32 = 0.0;
+			when trusted_weight > 0.00001 {
+				true => {
+					estimate = light * (1.0 / trusted_weight);
+					confidence = trusted_weight / max(visible_weight, 1.0);
+				}
+				false => when hidden_trusted > 0.00001 {
+					true => {
+						// Every surfel that would light the pixel lies behind something, so none of their light, sky included,
+						// reaches it.
+						estimate = vec4f(0.0, 0.0, 0.0, 1.0);
+						confidence = hidden_trusted / max(hidden_weight, 1.0);
+					}
+					false => {}
+				}
 			}
-			write_debug_view(
-				surfel_resolve,
-				surfel_resolve.surfel_resolve_parameters.debug_view_first_slot,
-				pixel,
-				vec4f(color.x, color.y, color.z, 1.0)
-			);
+			when center_z == 0.0 {
+				true => {
+					write(surfel_temporal.surfel_history_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					write(surfel_temporal.surfel_weights_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+				}
+				false => {
+					surfel_temporal_blend(surfel_temporal, pixel, reprojected, estimate, confidence);
+				}
+			}
+			write(surfel_resolve.normal_output, pixel, encode_stored_normal(view_normal));
+			// The coverage view writes the slot after the surfels view's when both are shown.
+			let coverage_slot: u32 = surfel_resolve.surfel_resolve_parameters.debug_view_first_slot;
+			when surfel_resolve.surfel_resolve_parameters.debug_view_surfels {
+				true => {
+					coverage_slot = coverage_slot + 1;
+				}
+				false => {}
+			}
+			when surfel_resolve.surfel_resolve_parameters.debug_view_surfels {
+				true => {
+					let color: vec3f = vec3f(0.0, 0.0, 0.0);
+					when heaviest != NO_SURFEL {
+						true => {
+							color = surfel_color(heaviest) * (0.25 + 0.75 * largest);
+						}
+						false => {}
+					}
+					write_debug_view(
+						surfel_resolve,
+						surfel_resolve.surfel_resolve_parameters.debug_view_first_slot,
+						pixel,
+						vec4f(color.x, color.y, color.z, 1.0)
+					);
+				}
+				false => {}
+			}
+			when surfel_resolve.surfel_resolve_parameters.debug_view_surfel_coverage {
+				true => {
+					// Green up to full coverage, then red as more surfels overlap, and blue for the confidence.
+					write_debug_view(
+						surfel_resolve,
+						coverage_slot,
+						pixel,
+						vec4f(clamp((coverage - 1.0) / 3.0, 0.0, 1.0), clamp(coverage, 0.0, 1.0), confidence, 1.0)
+					);
+				}
+				false => {}
+			}
 		}
-		if (surfel_resolve.surfel_resolve_parameters.debug_view_surfel_coverage) {
-			// Green up to full coverage, then red as more surfels overlap, and blue for the confidence.
-			write_debug_view(
-				surfel_resolve,
-				coverage_slot,
-				pixel,
-				vec4f(clamp((coverage - 1.0) / 3.0, 0.0, 1.0), clamp(coverage, 0.0, 1.0), confidence, 1.0)
-			);
-		}
+		false => {}
 	}
 	workgroup_barrier();
 
 	let tile: u32 = (workgroup_origin.y / SURFEL_RESOLVE_WORKGROUP_WIDTH) * surfel_resolve.surfel_resolve_parameters.spawn_tiles_per_row
 		+ workgroup_origin.x / SURFEL_RESOLVE_WORKGROUP_WIDTH;
 	// A sink with more tiles than its request buffer holds asks for surfels only in the tiles that fit.
-	if (tile < surfel_resolve.surfel_resolve_parameters.spawn_tile_count) {
-		let spawn: u32 = atomic_load(spawn_vote);
-		if (spawn != NO_SURFEL && (spawn & 63) == lane) {
-			surfel_resolve.surfel_spawns[tile] = SurfelSpawn(world_position, encode_surfel_normal(normal), parent, 1);
-		} else if (spawn == NO_SURFEL && lane == 0) {
-			surfel_resolve.surfel_spawns[tile].requested = 0;
+	when tile < surfel_resolve.surfel_resolve_parameters.spawn_tile_count {
+		true => {
+			let spawn: u32 = atomic_load(spawn_vote);
+			when spawn != NO_SURFEL && (spawn & 63) == lane {
+				true => {
+					surfel_resolve.surfel_spawns[tile] = SurfelSpawn(world_position, encode_surfel_normal(normal), parent, 1);
+				}
+				false => when spawn == NO_SURFEL && lane == 0 {
+					true => {
+						surfel_resolve.surfel_spawns[tile].requested = 0;
+					}
+					false => {}
+				}
+			}
 		}
+		false => {}
 	}
 	let despawn: u32 = atomic_load(despawn_vote);
-	if (despawn != 0 && (despawn & 63) == lane) {
-		atomic_max(surfel_gi_set.surfel_states[heaviest].touched, SURFEL_KILL);
+	when despawn != 0 && (despawn & 63) == lane {
+		true => {
+			atomic_max(surfel_gi_set.surfel_states[heaviest].touched, SURFEL_KILL);
+		}
+		false => {}
 	}
 }

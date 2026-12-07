@@ -160,10 +160,10 @@ mod tests {
 				main: fn (input: StageInput) -> void {
 					let item: u32 = input.thread_id.x;
 					let flag: bool = bodies[item].bits > 3;
-					bodies[item].bits = ~bodies[item].bits ^ (if (flag) { 1 } else { 2 });
+					bodies[item].bits = ~bodies[item].bits ^ (when flag { true => { 1 } false => { 2 } });
 					bodies[item].velocity = - -bodies[item].velocity - -bodies[item].velocity;
-					bodies[item].weight = if (!flag) { bodies[item].weight } else { 1.0 };
-					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (if (flag) { bodies[item].color } else { bodies[item].color });
+					bodies[item].weight = when !flag { true => { bodies[item].weight } false => { 1.0 } };
+					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (when flag { true => { bodies[item].color } false => { bodies[item].color } });
 				}
 				"#,
 				&[
@@ -203,8 +203,8 @@ mod tests {
 				counter: workgroup<atomicu32>;
 				main: fn () -> void {
 					let n: u32 = 0;
-					if (n == 1) { n = 2; } else if (atomic_load(counter) == 0) { n = 3; }
-					if (thread_idx() == 0 && atomic_add(counter, 1) == 0) { n = 4; }
+					when n == 1 { true => { n = 2; } false => when atomic_load(counter) == 0 { true => { n = 3; } false => {} } }
+					when thread_idx() == 0 && atomic_add(counter, 1) == 0 { true => { n = 4; } false => {} }
 					for (atomic_store(counter, 0); atomic_load(counter) < 4; atomic_store(counter, n)) { n = n + 1; }
 				}
 				"#,
@@ -319,7 +319,7 @@ mod tests {
 				&[],
 			),
 			(
-				// `scale` ran before the `match`, so it is captured before the switch that sets the match's value.
+				// `scale` ran before the `when`, so it is captured before the switch that sets the `when`'s value.
 				"branch-values",
 				BRANCH_VALUES,
 				&[
@@ -333,7 +333,7 @@ mod tests {
 				"match",
 				MATCH_IN_LOOP,
 				&[
-					"{bool besl_match_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{besl_match_break_0=true;break;break;}default:{break;}}if(besl_match_break_0){break;}}",
+					"{bool besl_when_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{besl_when_break_0=true;break;break;}default:{break;}}if(besl_when_break_0){break;}}",
 					"switch(uint(small)){case 65535u:{n=2;break;}default:{n=3;break;}}",
 				],
 				&[],
@@ -676,8 +676,11 @@ mod tests {
 				let one: f16 = f16(1.0);
 				let fused: f16 = fma(one, one, one);
 				let fused_vector: vec3f16 = fma(vec3f16(one, one, one), vec3f16(one, one, one), vec3f16(one, one, one));
-				if (is_nan(zero / zero) || is_infinite(one / zero) || is_finite(fused) || is_normal(fused_vector.x)) {
-					atomic_store(unsigned_value, u32(narrowed));
+				when is_nan(zero / zero) || is_infinite(one / zero) || is_finite(fused) || is_normal(fused_vector.x) {
+					true => {
+						atomic_store(unsigned_value, u32(narrowed));
+					}
+					false => {}
 				}
 			}
 		"#;
@@ -907,6 +910,20 @@ mod tests {
 		compile_dxil(&shader, "render-target-array-index", ShaderTypes::Vertex);
 	}
 
+	/// Verifies a bail-out lowers to `discard` and the function's ordinary exit, since DXIL's discard demotes the
+	/// invocation instead of ending it: `main` and `void` helpers return, and a value helper returns `(T)0`.
+	#[test]
+	fn bail_out_lowers_to_discard_and_return() {
+		let shader = lower_fixture(super::super::BAIL_OUT_FRAGMENT, &ShaderGenerationSettings::fragment());
+
+		assert_string_contains!(shader, "discard; return;");
+		assert_string_contains!(shader, "discard; return (float)0;");
+		assert_string_contains!(shader, "discard; return (Shade)0;");
+		assert_string_does_not_contain!(shader, "?");
+
+		compile_dxil(&shader, "bail-out", ShaderTypes::Fragment);
+	}
+
 	/// Verifies the fragment primitive index lowers to `SV_PrimitiveID` after the varyings, so the varyings keep the
 	/// registers the vertex shader wrote them to.
 	#[test]
@@ -980,11 +997,17 @@ mod tests {
 				let joints: vec4u16 = vec4u16(0, 1, 2, 3);
 				let joint_component: u16 = joints.x;
 				let indexed_joint: u16 = joints[1];
-				if (component > indexed_component) {
-					return;
+				when component > indexed_component {
+					true => {
+						return;
+					}
+					false => {}
 				}
-				if (joint_component > indexed_joint) {
-					return;
+				when joint_component > indexed_joint {
+					true => {
+						return;
+					}
+					false => {}
 				}
 			}
 			"#,
@@ -1159,17 +1182,26 @@ mod tests {
 
 			main: fn () -> void {
 				let lane: u32 = thread_idx();
-				if (lane == 0) {
-					atomic_store(visible_count, 0);
+				when lane == 0 {
+					true => {
+						atomic_store(visible_count, 0);
+					}
+					false => {}
 				}
 				workgroup_barrier();
-				if (thread_position() < 32) {
-					let payload_index: u32 = atomic_add(visible_count, 1);
-					meshlet_indices[payload_index] = thread_position();
+				when thread_position() < 32 {
+					true => {
+						let payload_index: u32 = atomic_add(visible_count, 1);
+						meshlet_indices[payload_index] = thread_position();
+					}
+					false => {}
 				}
 				workgroup_barrier();
-				if (lane == 0) {
-					set_task_mesh_output_count(atomic_load(visible_count));
+				when lane == 0 {
+					true => {
+						set_task_mesh_output_count(atomic_load(visible_count));
+					}
+					false => {}
 				}
 			}
 			"#,
@@ -1202,16 +1234,25 @@ mod tests {
 
 			main: fn () -> void {
 				let lane: u32 = thread_idx();
-				if (thread_position() >= 64) {
-					if (lane == 0) {
-						set_task_mesh_output_count(0);
+				when thread_position() >= 64 {
+					true => {
+						when lane == 0 {
+							true => {
+								set_task_mesh_output_count(0);
+							}
+							false => {}
+						}
+						return;
 					}
-					return;
+					false => {}
 				}
-				if (lane == 0) {
-					atomic_store(visible_count, 1);
-					meshlet_indices[0] = lane;
-					set_task_mesh_output_count(atomic_load(visible_count));
+				when lane == 0 {
+					true => {
+						atomic_store(visible_count, 1);
+						meshlet_indices[0] = lane;
+						set_task_mesh_output_count(atomic_load(visible_count));
+					}
+					false => {}
 				}
 			}
 			"#,
@@ -1262,14 +1303,20 @@ mod tests {
 				let lane: u32 = thread_idx();
 				let meshlet_index: u32 = meshlet_indices[threadgroup_position()];
 				set_mesh_output_counts(3, 1);
-				if (lane < 3) {
-					set_mesh_vertex_position(lane, vec4f(f32(lane), 0.0, 0.0, 1.0));
+				when lane < 3 {
+					true => {
+						set_mesh_vertex_position(lane, vec4f(f32(lane), 0.0, 0.0, 1.0));
+					}
+					false => {}
 				}
-				if (lane < 1) {
-					set_mesh_triangle(0, vec3u(0, 1, 2));
-					set_mesh_primitive_render_target_array_index(0, 2);
-					out_instance_index[0] = meshlet_index;
-					out_primitive_index[0] = meshlet_index;
+				when lane < 1 {
+					true => {
+						set_mesh_triangle(0, vec3u(0, 1, 2));
+						set_mesh_primitive_render_target_array_index(0, 2);
+						out_instance_index[0] = meshlet_index;
+						out_primitive_index[0] = meshlet_index;
+					}
+					false => {}
 				}
 			}
 			"#,
@@ -1791,8 +1838,11 @@ mod tests {
 				let hit: Hit = intersect(scene.scene, 1, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0);
 				let rebuilt: Hit = Hit(hit.record, hit.distance, 0, 0, 0, vec2f(0.0, 0.0), origin, vec3f(0.0, 0.0, 1.0));
 				let surface: SurfaceHit = SurfaceHit(vec3f(rebuilt.barycentrics.x, 0.0, 0.0), rebuilt.distance);
-				if (trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0)) {
-					surface.distance = 0.0;
+				when trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0) {
+					true => {
+						surface.distance = 0.0;
+					}
+					false => {}
 				}
 				scene.surfaces[input.thread_id.x] = surface;
 			}

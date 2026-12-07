@@ -1,9 +1,9 @@
-//! Lowers `if` and `match` values into nodes that every consumer of the linked tree already handles.
+//! Lowers `when` values into nodes that every consumer of the linked tree already handles.
 //!
-//! An `if` whose branches are plain values becomes an [`Expressions::Ternary`], which the VM short-circuits and every
-//! backend writes as `?:`. Any other `if` value, and every `match` value, is hoisted: a temporary, and an ordinary
-//! `if` or `match` statement that sets it, run before the statement that uses the value, which becomes a read of the
-//! temporary. Platform compilers keep such a temporary in a register, so it costs the same as hand-written branches.
+//! A `when` on a `bool` whose arms are plain values becomes an [`Expressions::Ternary`], which the VM short-circuits
+//! and every backend writes as `?:`. Any other `when` value is hoisted: a temporary, and an ordinary branch statement
+//! that sets it, run before the statement that uses the value, which becomes a read of the temporary. Platform
+//! compilers keep such a temporary in a register, so it costs the same as hand-written branches.
 //!
 //! Hoisting keeps evaluation left to right. Operands that ran before a hoisted value are captured into temporaries
 //! first, so its statements can't change what they read, and statements hoisted from the right side of `&&` or `||`
@@ -11,14 +11,14 @@
 
 use super::*;
 
-const YIELDING_DOCS_PATH: &str = "reference/besl/language#use-if-and-match-as-values";
+const YIELDING_DOCS_PATH: &str = "reference/besl/language#use-when-as-a-value";
 
-/// The `BranchBlock` struct holds one lexed branch of an `if` or `match` value, so the lowering can choose between a
-/// `?:` and hoisted statements once every branch is known.
+/// The `BranchBlock` struct holds one lexed arm of a `when` value, so the lowering can choose between a `?:` and
+/// hoisted statements once every arm is known.
 struct BranchBlock {
 	/// Statements that run before the value, including those the value hoisted.
 	statements: Vec<NodeId>,
-	/// The value the branch yields, or `None` when it always leaves with `return`, `break`, `continue`, or `discard`.
+	/// The value the branch yields, or `None` when it always leaves with `return`, `return ()`, `break`, or `continue`.
 	value: Option<NodeId>,
 }
 
@@ -42,6 +42,15 @@ impl Lexer<'_, '_> {
 		self.hoisted.as_ref().map_or(0, Vec::len)
 	}
 
+	/// Returns the return type of the function being lexed when it was declared `-> T | ()`, so it can bail out, and
+	/// `None` when it can't.
+	pub(super) fn enclosing_bailing_return_type(&self) -> Option<NodeId> {
+		self.scopes.iter().rev().find_map(|scope| match self.program[scope].node() {
+			Nodes::Function { return_type, bails, .. } => Some(bails.then_some(*return_type)),
+			_ => None,
+		})?
+	}
+
 	/// Returns the return type of the function being lexed, which a `return` value takes.
 	pub(super) fn enclosing_return_type(&self) -> Option<NodeId> {
 		self.scopes.iter().rev().find_map(|scope| match self.program[scope].node() {
@@ -51,10 +60,10 @@ impl Lexer<'_, '_> {
 	}
 
 	/// Lexes `value` where the statement already knows its type, `expected`, such as the right side of a typed `let`,
-	/// so an `if` or `match` value takes that type instead of guessing one from literals.
+	/// so a `when` value takes that type instead of guessing one from literals.
 	pub(super) fn lex_value(&mut self, value: &parser::Node, expected: Option<NodeId>) -> Result<NodeId, LexError> {
 		match &value.node {
-			parser::Nodes::Conditional { .. } | parser::Nodes::Match { .. } => {
+			parser::Nodes::When { .. } => {
 				self.lex_branch_value(value, expected.as_ref(), false)
 			}
 			// The group keeps its node, so backends still parenthesize the value.
@@ -68,87 +77,62 @@ impl Lexer<'_, '_> {
 		}
 	}
 
-	/// Lowers an `if` or `match` used as a value. A plain-value `if` becomes a [`Expressions::Ternary`]; anything else
-	/// is hoisted in front of the statement, and the value becomes a read of its temporary. `needs_local` forces the
-	/// temporary, for an accessor base, which must have a declared type.
+	/// Lowers a `when` used as a value. A `when` on a `bool` whose arms are plain values becomes an
+	/// [`Expressions::Ternary`]; anything else is hoisted in front of the statement, and the value becomes a read of its
+	/// temporary. `needs_local` forces the temporary, for an accessor base, which must have a declared type.
 	pub(super) fn lex_branch_value(
 		&mut self,
 		branch: &parser::Node,
 		expected: Option<&NodeId>,
 		needs_local: bool,
 	) -> Result<NodeId, LexError> {
-		match &branch.node {
-			parser::Nodes::Conditional {
-				condition,
-				statements,
-				else_branch,
-			} => self.lex_if_value(condition, statements, else_branch.as_ref(), expected, needs_local),
-			parser::Nodes::Match { scrutinee, arms } => self.lex_match_value(scrutinee, arms, expected),
-			_ => unreachable!("Only `if` and `match` nodes are lowered as branch values"),
-		}
-	}
-
-	fn lex_if_value(
-		&mut self,
-		condition: &parser::Node,
-		statements: &[parser::Node],
-		else_branch: Option<&parser::ElseBranch>,
-		expected: Option<&NodeId>,
-		needs_local: bool,
-	) -> Result<NodeId, LexError> {
-		let condition = self.lex(condition)?;
-		let then = self.lex_branch_block(statements, expected)?;
-		let otherwise = match else_branch {
-			Some(parser::ElseBranch::Block(statements)) => self.lex_branch_block(statements, expected)?,
-			// An `else if` is an `else` block whose value is the next `if`, so its condition runs only when this one fails.
-			Some(parser::ElseBranch::If(link)) => self.lex_branch_block(std::slice::from_ref(link), expected)?,
-			None => {
-				return Err(LexError::invalid(format!(
-					"An `if` used as a value needs an `else` branch. The most likely cause is a missing `else`, which would leave the value undefined when the condition is false. See {docs}.",
-					docs = crate::online_docs_url(YIELDING_DOCS_PATH)
-				)));
-			}
+		let parser::Nodes::When { scrutinee, arms } = &branch.node else {
+			unreachable!("Only `when` nodes are lowered as branch values");
 		};
-
-		if !needs_local && let (Some(if_true), Some(if_false)) = (then.plain_value(), otherwise.plain_value()) {
-			return Ok(self.program.add(Node::expression(Expressions::Ternary {
-				condition,
-				if_true,
-				if_false,
-			})));
-		}
-
-		let temporary = self.temporary(value_type(self.program, [&then, &otherwise], expected)?);
-		let then = then.assign_into(self.program, &temporary);
-		let otherwise = otherwise.assign_into(self.program, &temporary);
-		let statement = self
-			.program
-			.add(Node::conditional(condition, then, Some(ElseBranch::Block(otherwise))));
-		self.hoist(temporary, statement)
-	}
-
-	/// Lowers a `match` value to a hoisted `match` statement, which backends write as a `switch`, like the statement
-	/// form.
-	fn lex_match_value(
-		&mut self,
-		scrutinee: &parser::Node,
-		arms: &[parser::MatchArm],
-		expected: Option<&NodeId>,
-	) -> Result<NodeId, LexError> {
-		let (scrutinee, r#type, domain, arms) = self.lex_match_parts(scrutinee, arms, |lexer, statements| {
+		let (scrutinee, r#type, domain, arms) = self.lex_when_parts(scrutinee, arms, |lexer, statements| {
 			lexer.lex_branch_block(statements, expected)
 		})?;
-		let temporary = self.temporary(value_type(self.program, arms.iter().map(|(_, block)| block), expected)?);
+		let (arms, default) = when::normalize_arms(domain, arms)?;
+
+		// A `bool` picks one of two arms, which a `?:` or an `if`/`else` writes more directly than a `switch`.
+		let (arms, default) = match when::bool_branches(domain, arms, default) {
+			Ok((then, otherwise)) => {
+				if !needs_local && let (Some(if_true), Some(if_false)) = (then.plain_value(), otherwise.plain_value()) {
+					return Ok(self.program.add(Node::expression(Expressions::Ternary {
+						condition: scrutinee,
+						if_true,
+						if_false,
+					})));
+				}
+
+				let temporary = self.temporary(value_type(self.program, [&then, &otherwise], expected)?);
+				let then = then.assign_into(self.program, &temporary);
+				let otherwise = otherwise.assign_into(self.program, &temporary);
+				let statement = self
+					.program
+					.add(Node::conditional(scrutinee, then, Some(ElseBranch::Block(otherwise))));
+				return self.hoist(temporary, statement);
+			}
+			Err(integer) => integer,
+		};
+
+		let temporary = self.temporary(value_type(
+			self.program,
+			arms.iter().map(|(_, block)| block).chain([&default]),
+			expected,
+		)?);
 		let arms = arms
 			.into_iter()
 			.map(|(values, block)| (values, block.assign_into(self.program, &temporary)))
 			.collect();
-		let (arms, default) = matching::normalize_arms(domain, arms)?;
-		let statement = self.program.add(Node::r#match(scrutinee, r#type, arms, default));
+		let default = default.assign_into(self.program, &temporary);
+		let statement = self
+			.program
+			.add(Node::when(scrutinee, r#type, when::when_arms(arms), default));
 		self.hoist(temporary, statement)
 	}
 
-	/// Lexes one branch of an `if` or `match` value. Its locals stay private to it, as in [`Lexer::lex_block`].
+	/// Lexes one arm of a `when` value. Its locals stay private to it, as in [`Lexer::lex_block`].
 	fn lex_branch_block(&mut self, items: &[parser::Node], expected: Option<&NodeId>) -> Result<BranchBlock, LexError> {
 		let Some((last, leading)) = items.split_last() else {
 			return Err(no_value_error());
@@ -188,7 +172,7 @@ impl Lexer<'_, '_> {
 		let enclosing = self.hoisted.replace(Vec::new());
 		let value = match &last.node {
 			parser::Nodes::Expression(parser::Expressions::Yield { value }) => self.lex_value(value, expected.cloned()),
-			parser::Nodes::Conditional { .. } | parser::Nodes::Match { .. } => self.lex_branch_value(last, expected, false),
+			parser::Nodes::When { .. } => self.lex_branch_value(last, expected, false),
 			_ => Err(no_value_error()),
 		};
 		let hoisted = std::mem::replace(&mut self.hoisted, enclosing).unwrap_or_default();
@@ -236,7 +220,7 @@ impl Lexer<'_, '_> {
 		let read = read(self.program, &temporary);
 		let hoisted = self.hoisted.as_mut().ok_or_else(|| {
 			LexError::invalid(format!(
-				"This `if` or `match` value has to run statements before its statement, which isn't possible here. The most likely cause is a `match`, or a branch with statements, in a `for` loop's condition or update, or in a `const`; compute the value with a `let` first, at the start of the loop body for a loop. See {docs}.", docs = crate::online_docs_url(YIELDING_DOCS_PATH)))
+				"This `when` value has to run statements before its statement, which isn't possible here. The most likely cause is a `when` on an integer, or an arm with statements, in a `for` loop's condition or update, or in a `const`; compute the value with a `let` first, at the start of the loop body for a loop. See {docs}.", docs = crate::online_docs_url(YIELDING_DOCS_PATH)))
 		})?;
 		hoisted.extend([temporary, statement]);
 		Ok(read)
@@ -251,7 +235,7 @@ impl Lexer<'_, '_> {
 
 		let r#type = infer_expression_type(self.program, &operand).ok_or_else(|| {
 			LexError::invalid(format!(
-				"Can't keep the value of an operand that runs before an `if` or `match` value with statements. The most likely cause is an operand without a known type; assign it to a typed `let` before this statement. See {docs}.", docs = crate::online_docs_url(YIELDING_DOCS_PATH)))
+				"Can't keep the value of an operand that runs before a `when` value with statements. The most likely cause is an operand without a known type; assign it to a typed `let` before this statement. See {docs}.", docs = crate::online_docs_url(YIELDING_DOCS_PATH)))
 		})?;
 		let temporary = self.temporary(r#type);
 		let read = read(self.program, &temporary);
@@ -308,7 +292,7 @@ impl Lexer<'_, '_> {
 		parameters: &[parser::Node],
 	) -> Result<Vec<NodeId>, LexError> {
 		let atomic = matches!(name, parser::TypeName::Named(name) if atomic_access_requirement(name).is_some());
-		// An `if` or `match` argument takes its parameter's type, as a plain `if` does when backends type its literals.
+		// A `when` argument takes its parameter's type, as a `?:` does when backends type its literals.
 		let expected = if parameters.iter().any(|parameter| branch_operand(parameter).is_some()) {
 			self.call_parameter_types(name, parameters.len())
 		} else {
@@ -396,8 +380,8 @@ impl Lexer<'_, '_> {
 	}
 }
 
-/// Reports whether every path through `node`, the last item of a branch, leaves with `return`, `break`, `continue`, or
-/// `discard`, directly or through an `if` or `match` whose branches all do. Such a branch needs no value, as in Rust.
+/// Reports whether every path through `node`, the last item of a branch, leaves with `return`, `return ()`, `break`, or
+/// `continue`, directly or through a `when` whose arms all do. Such a branch needs no value, as in Rust.
 fn always_exits(node: &parser::Node) -> bool {
 	let block_exits = |statements: &[parser::Node]| statements.last().is_some_and(always_exits);
 	match &node.node {
@@ -405,28 +389,17 @@ fn always_exits(node: &parser::Node) -> bool {
 			parser::Expressions::Return { .. }
 			| parser::Expressions::Break
 			| parser::Expressions::Continue
-			| parser::Expressions::Discard,
+			| parser::Expressions::Bail,
 		) => true,
-		parser::Nodes::Conditional {
-			statements,
-			else_branch: Some(else_branch),
-			..
-		} => {
-			block_exits(statements)
-				&& match else_branch {
-					parser::ElseBranch::Block(statements) => block_exits(statements),
-					parser::ElseBranch::If(link) => always_exits(link),
-				}
-		}
-		parser::Nodes::Match { arms, .. } => arms.iter().all(|arm| block_exits(&arm.statements)),
+		parser::Nodes::When { arms, .. } => arms.iter().all(|arm| block_exits(&arm.statements)),
 		_ => false,
 	}
 }
 
-/// Returns the `if` or `match` that `node` is, looking through parentheses.
+/// Returns the `when` that `node` is, looking through parentheses.
 pub(super) fn branch_operand<'n, 'a>(node: &'n parser::Node<'a>) -> Option<&'n parser::Node<'a>> {
 	match &node.node {
-		parser::Nodes::Conditional { .. } | parser::Nodes::Match { .. } => Some(node),
+		parser::Nodes::When { .. } => Some(node),
 		parser::Nodes::Expression(parser::Expressions::Expression(elements)) if elements.len() == 1 => {
 			branch_operand(&elements[0])
 		}
@@ -434,10 +407,10 @@ pub(super) fn branch_operand<'n, 'a>(node: &'n parser::Node<'a>) -> Option<&'n p
 	}
 }
 
-/// Returns the error for a branch of an `if` or `match` value that doesn't end in a value.
+/// Returns the error for an arm of a `when` value that doesn't end in a value.
 fn no_value_error() -> LexError {
 	LexError::invalid(format!(
-		"A branch of an `if` or `match` value has no value. The most likely cause is a `;` after the branch's last expression; remove it, or end the branch with `return`, `break`, `continue`, or `discard`. See {docs}.",
+		"An arm of a `when` value has no value. The most likely cause is a `;` after the arm's last expression; remove it, or end the arm with `return`, `return ()`, `break`, or `continue`. See {docs}.",
 		docs = crate::online_docs_url(YIELDING_DOCS_PATH)
 	))
 }
@@ -452,7 +425,7 @@ fn value_type<'b>(
 	let values: Vec<&NodeId> = blocks.into_iter().filter_map(|block| block.value.as_ref()).collect();
 	if values.is_empty() {
 		return Err(LexError::invalid(format!(
-			"This `if` or `match` value never produces a value. The most likely cause is that every branch ends with `return`, `break`, `continue`, or `discard`; write it as a statement instead. See {docs}.",
+			"This `when` value never produces a value. The most likely cause is that every arm ends with `return`, `return ()`, `break`, or `continue`; write it as a statement instead. See {docs}.",
 			docs = crate::online_docs_url(YIELDING_DOCS_PATH)
 		)));
 	}
@@ -467,7 +440,7 @@ fn value_type<'b>(
 		.find_map(|value| infer_expression_type(program, value))
 		.ok_or_else(|| {
 			LexError::invalid(format!(
-				"Can't tell the type of this `if` or `match` value. The most likely cause is branches whose values have no known type; assign it to a typed `let` first. See {docs}.", docs = crate::online_docs_url(YIELDING_DOCS_PATH)))
+				"Can't tell the type of this `when` value. The most likely cause is arms whose values have no known type; assign it to a typed `let` first. See {docs}.", docs = crate::online_docs_url(YIELDING_DOCS_PATH)))
 		})
 }
 

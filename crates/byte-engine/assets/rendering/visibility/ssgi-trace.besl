@@ -70,11 +70,17 @@ hilbert_square: fn (value: f32) -> vec2f {
 	for (let scale: u32 = 1; scale < 32; scale = scale * 2) {
 		let rx: u32 = (index / 2) % 2;
 		let ry: u32 = (index % 2 + rx) % 2;
-		if (ry == 0) {
-			if (rx == 1) {
-				coordinate = vec2u(scale - 1, scale - 1) - coordinate;
+		when ry == 0 {
+			true => {
+				when rx == 1 {
+					true => {
+						coordinate = vec2u(scale - 1, scale - 1) - coordinate;
+					}
+					false => {}
+				}
+				coordinate = vec2u(coordinate.y, coordinate.x);
 			}
-			coordinate = vec2u(coordinate.y, coordinate.x);
+			false => {}
 		}
 		coordinate = coordinate + vec2u(scale * rx, scale * ry);
 		index = index / 4;
@@ -87,8 +93,11 @@ hilbert_square: fn (value: f32) -> vec2f {
 // silhouette, the step between the middle texels is several times larger than the steps on either side.
 // Background never counts as connected.
 depths_are_continuous: fn (z0: f32, z1: f32, z2: f32, z3: f32) -> bool {
-	if (z0 == 0.0 || z1 == 0.0 || z2 == 0.0 || z3 == 0.0) {
-		return false;
+	when z0 == 0.0 || z1 == 0.0 || z2 == 0.0 || z3 == 0.0 {
+		true => {
+			return false;
+		}
+		false => {}
 	}
 	let before: f32 = abs(1.0 / z1 - 1.0 / z0);
 	let middle: f32 = abs(1.0 / z2 - 1.0 / z1);
@@ -126,9 +135,12 @@ hit_surface: fn (screen_trace: ScreenTrace, hit_pixel: vec2f, hit_ray_z: f32, ex
 		z01,
 		fetch(screen_trace.depth_pyramid, clamped_texel(base_x, base_y + 2.0, extent)).x
 	);
-	if (continuous_x && continuous_y) {
-		let hit_texel: vec2u = clamped_texel(round(hit_pixel.x), round(hit_pixel.y), extent);
-		return vec3f(f32(hit_texel.x), f32(hit_texel.y), fetch(screen_trace.depth_pyramid, hit_texel).x);
+	when continuous_x && continuous_y {
+		true => {
+			let hit_texel: vec2u = clamped_texel(round(hit_pixel.x), round(hit_pixel.y), extent);
+			return vec3f(f32(hit_texel.x), f32(hit_texel.y), fetch(screen_trace.depth_pyramid, hit_texel).x);
+		}
+		false => {}
 	}
 
 	// At a silhouette, the object in front is the nearest nonzero texel of the footprint.
@@ -137,14 +149,20 @@ hit_surface: fn (screen_trace: ScreenTrace, hit_pixel: vec2f, hit_ray_z: f32, ex
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let texel: vec2u = clamped_texel(base_x + f32(tap % 2), base_y + f32(tap / 2), extent);
 		let z: f32 = fetch(screen_trace.depth_pyramid, texel).x;
-		if (z != 0.0 && (nearest_z == 0.0 || z < nearest_z)) {
-			nearest_z = z;
-			nearest_texel = texel;
+		when z != 0.0 && (nearest_z == 0.0 || z < nearest_z) {
+			true => {
+				nearest_z = z;
+				nearest_texel = texel;
+			}
+			false => {}
 		}
 	}
 	let behind_nearest: f32 = hit_ray_z - nearest_z;
-	if (nearest_z == 0.0 || behind_nearest < 0.0 || behind_nearest >= SSGI_THICKNESS_BASE + SSGI_THICKNESS_SCALE * nearest_z) {
-		return vec3f(0.0, 0.0, 0.0);
+	when nearest_z == 0.0 || behind_nearest < 0.0 || behind_nearest >= SSGI_THICKNESS_BASE + SSGI_THICKNESS_SCALE * nearest_z {
+		true => {
+			return vec3f(0.0, 0.0, 0.0);
+		}
+		false => {}
 	}
 	return vec3f(f32(nearest_texel.x), f32(nearest_texel.y), nearest_z);
 }
@@ -159,8 +177,11 @@ ray_depth: fn (ray: SsgiRay, fraction: f32) -> f32 {
 ray_penetration: fn (screen_trace: ScreenTrace, ray: SsgiRay, fraction: f32, extent: vec2u) -> f32 {
 	let sample_pixel: vec2f = mix(ray.start_pixel, ray.end_pixel, fraction);
 	let scene_z: f32 = fetch(screen_trace.depth_pyramid, clamped_texel(round(sample_pixel.x), round(sample_pixel.y), extent)).x;
-	if (scene_z == 0.0) {
-		return 0.0 - 1.0;
+	when scene_z == 0.0 {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
 	}
 	return ray_depth(ray, fraction) - scene_z;
 }
@@ -173,13 +194,14 @@ hit_axis_tangent: fn (screen_trace: ScreenTrace, pixel: vec2u, axis: vec2f, cent
 	let negative_z: f32 = neighbor_depth(screen_trace, pixel, 0.0 - axis.x, 0.0 - axis.y, extent);
 	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
 	let inverse_center_z: f32 = 1.0 / center_position.z;
-	if (
-		positive_z != 0.0
+	when positive_z != 0.0
 		&& negative_z != 0.0
 		&& abs(1.0 / positive_z + 1.0 / negative_z - 2.0 * inverse_center_z)
-			<= SSGI_HIT_PLANE_TOLERANCE * inverse_center_z
-	) {
-		return view_position(screen_trace, pixel_f + axis, positive_z) - center_position;
+			<= SSGI_HIT_PLANE_TOLERANCE * inverse_center_z {
+		true => {
+			return view_position(screen_trace, pixel_f + axis, positive_z) - center_position;
+		}
+		false => {}
 	}
 	return axis_tangent(
 		screen_trace,
@@ -239,12 +261,18 @@ cosine_hemisphere_direction: fn (normal: vec3f, u1: f32, u2: f32) -> vec3f {
 // So the four pixels around the hit are read, and only the one whose stored depth matches the hit supplies light.
 previous_radiance: fn (ssgi_trace: SsgiTrace, ssgi_set: Ssgi, position: vec3f) -> vec4f {
 	let clip: vec4f = ssgi_set.ssgi_parameters.current_view_to_previous_clip * vec4f(position.x, position.y, position.z, 1.0);
-	if (clip.w <= 0.0) {
-		return vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
+	when clip.w <= 0.0 {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
+		}
+		false => {}
 	}
 	let uv: vec2f = vec2f(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
-	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-		return vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
+	when uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
+		}
+		false => {}
 	}
 	let radiance_extent: vec2u = texture_size(ssgi_trace.previous_radiance_map);
 	let texel_position: vec2f = vec2f(uv.x * f32(radiance_extent.x) - 0.5, uv.y * f32(radiance_extent.y) - 0.5);
@@ -256,22 +284,34 @@ previous_radiance: fn (ssgi_trace: SsgiTrace, ssgi_set: Ssgi, position: vec3f) -
 		let tap_color: vec4f = fetch(ssgi_trace.previous_radiance_map, clamped_texel(tap_x, tap_y, radiance_extent));
 		// The previous camera's clip w is its view depth, the same quantity each pixel stored in alpha.
 		let error: f32 = abs(tap_color.w - clip.w) / clip.w;
-		if (error < best_error) {
-			best_error = error;
-			color = tap_color;
+		when error < best_error {
+			true => {
+				best_error = error;
+				color = tap_color;
+			}
+			false => {}
 		}
 	}
-	if (color.w == 0.0) {
-		return vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
+	when color.w == 0.0 {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, 0.0 - 1.0);
+		}
+		false => {}
 	}
 	let radiance: vec3f = vec3f(color.x, color.y, color.z) * ssgi_set.ssgi_parameters.history_exposure_ratio;
 	// One non-finite texel would otherwise spread through every later frame's history.
-	if (is_finite(radiance.x + radiance.y + radiance.z) == false) {
-		return vec4f(0.0, 0.0, 0.0, 1.0);
+	when is_finite(radiance.x + radiance.y + radiance.z) == false {
+		true => {
+			return vec4f(0.0, 0.0, 0.0, 1.0);
+		}
+		false => {}
 	}
 	let brightest: f32 = max(max(radiance.x, radiance.y), radiance.z);
-	if (brightest > SSGI_MAX_RADIANCE) {
-		radiance = radiance * (SSGI_MAX_RADIANCE / brightest);
+	when brightest > SSGI_MAX_RADIANCE {
+		true => {
+			radiance = radiance * (SSGI_MAX_RADIANCE / brightest);
+		}
+		false => {}
 	}
 	radiance = max(radiance, vec3f(0.0, 0.0, 0.0));
 	return vec4f(radiance.x, radiance.y, radiance.z, 1.0);
@@ -301,10 +341,13 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 	guard_image_bounds(ssgi_trace.raw_output, pixel);
 	let center_index: u32 = (local.y + SSGI_TRACE_TILE_RADIUS) * SSGI_TRACE_TILE_WIDTH + local.x + SSGI_TRACE_TILE_RADIUS;
 	let center_z: f32 = tile_depth[center_index];
-	if (center_z == 0.0) {
-		write(ssgi_trace.raw_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		write(ssgi_trace.normal_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
+	when center_z == 0.0 {
+		true => {
+			write(ssgi_trace.raw_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(ssgi_trace.normal_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 
 	let pixel_f: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
@@ -318,9 +361,12 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 	);
 	write(ssgi_trace.normal_output, pixel, encode_stored_normal(normal));
 	// Without history there is no light to gather, so every ray reports a miss and the environment lights the pixel.
-	if (ssgi_set.ssgi_parameters.history_valid == 0 || dot(normal, normal) == 0.0) {
-		write(ssgi_trace.raw_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-		return;
+	when ssgi_set.ssgi_parameters.history_valid == 0 || dot(normal, normal) == 0.0 {
+		true => {
+			write(ssgi_trace.raw_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		false => {}
 	}
 
 	// Spatiotemporal blue noise gives neighboring rays far-apart directions and march offsets, which the 5x5 filter
@@ -337,8 +383,11 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 	let ray_length: f32 = SSGI_MAX_DISTANCE;
 	// Stop rays in front of the camera plane so every step keeps a positive depth.
 	let minimum_z: f32 = center_z * 0.05;
-	if (origin.z + direction.z * ray_length < minimum_z) {
-		ray_length = (minimum_z - origin.z) / direction.z;
+	when origin.z + direction.z * ray_length < minimum_z {
+		true => {
+			ray_length = (minimum_z - origin.z) / direction.z;
+		}
+		false => {}
 	}
 	let end: vec3f = origin + direction * ray_length;
 	let start_pixel: vec2f = project_to_pixel(screen_trace, origin);
@@ -349,10 +398,13 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 	// ray, so cutting both at the same fraction keeps the ray on its line. Scaling the world-space length instead
 	// would cut a ray that heads toward the camera, whose projection grows without bound near the camera plane,
 	// down to a few centimeters.
-	if (screen_length > SSGI_MAX_SCREEN_DISTANCE) {
-		let kept_fraction: f32 = SSGI_MAX_SCREEN_DISTANCE / screen_length;
-		end_pixel = mix(start_pixel, end_pixel, kept_fraction);
-		inverse_end_z = mix(1.0 / origin.z, inverse_end_z, kept_fraction);
+	when screen_length > SSGI_MAX_SCREEN_DISTANCE {
+		true => {
+			let kept_fraction: f32 = SSGI_MAX_SCREEN_DISTANCE / screen_length;
+			end_pixel = mix(start_pixel, end_pixel, kept_fraction);
+			inverse_end_z = mix(1.0 / origin.z, inverse_end_z, kept_fraction);
+		}
+		false => {}
 	}
 	let ray: SsgiRay = SsgiRay(start_pixel, end_pixel, 1.0 / origin.z, inverse_end_z);
 	// The ray starts on the front side of its own surface.
@@ -362,17 +414,26 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 	for (let step: u32 = 0; step < SSGI_STEP_COUNT; step = step + 1) {
 		let fraction: f32 = (f32(step) + jitter) / f32(SSGI_STEP_COUNT);
 		let sample_pixel: vec2f = mix(ray.start_pixel, ray.end_pixel, fraction);
-		if (sample_pixel.x < 0.0 - 0.5 || sample_pixel.y < 0.0 - 0.5 || sample_pixel.x >= f32(extent.x) - 0.5 || sample_pixel.y >= f32(extent.y) - 0.5) {
-			break;
+		when sample_pixel.x < 0.0 - 0.5 || sample_pixel.y < 0.0 - 0.5 || sample_pixel.x >= f32(extent.x) - 0.5 || sample_pixel.y >= f32(extent.y) - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
 		}
-		if (ray_penetration(screen_trace, ray, fraction, extent) <= 0.0) {
-			previous_fraction = fraction;
-			previous_in_front = true;
-			continue;
+		when ray_penetration(screen_trace, ray, fraction, extent) <= 0.0 {
+			true => {
+				previous_fraction = fraction;
+				previous_in_front = true;
+				continue;
+			}
+			false => {}
 		}
 		// A ray that is still behind the same surface it went behind at an earlier step crosses nothing new.
-		if (previous_in_front == false) {
-			continue;
+		when previous_in_front == false {
+			true => {
+				continue;
+			}
+			false => {}
 		}
 		previous_in_front = false;
 
@@ -382,10 +443,13 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 		let behind: f32 = fraction;
 		for (let refinement: u32 = 0; refinement < SSGI_REFINEMENT_STEPS; refinement = refinement + 1) {
 			let middle: f32 = 0.5 * (front + behind);
-			if (ray_penetration(screen_trace, ray, middle, extent) > 0.0) {
-				behind = middle;
-			} else {
-				front = middle;
+			when ray_penetration(screen_trace, ray, middle, extent) > 0.0 {
+				true => {
+					behind = middle;
+				}
+				false => {
+					front = middle;
+				}
 			}
 		}
 		let surface: vec3f = hit_surface(screen_trace, mix(ray.start_pixel, ray.end_pixel, behind), ray_depth(ray, behind), extent);
@@ -395,13 +459,19 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, ssgi_set: Ssgi, ssgi_tra
 		let faces_ray: bool = surface.z != 0.0
 			&& dot(hit_normal(screen_trace, vec2u(u32(surface.x), u32(surface.y)), extent, surface_position), direction)
 				<= 0.0 - SSGI_MINIMUM_HIT_FACING;
-		if (faces_ray) {
-			let radiance: vec4f = previous_radiance(ssgi_trace, ssgi_set, surface_position);
-			if (radiance.w < 0.0) {
-				break;
+		when faces_ray {
+			true => {
+				let radiance: vec4f = previous_radiance(ssgi_trace, ssgi_set, surface_position);
+				when radiance.w < 0.0 {
+					true => {
+						break;
+					}
+					false => {}
+				}
+				write(ssgi_trace.raw_output, pixel, radiance);
+				return;
 			}
-			write(ssgi_trace.raw_output, pixel, radiance);
-			return;
+			false => {}
 		}
 	}
 

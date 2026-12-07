@@ -177,17 +177,26 @@ fn task_stage_intrinsics_capture_payload_and_mesh_output_count() {
 		visible_count: workgroup<atomicu32>;
 
 		main: fn () -> void {
-			if (thread_idx() == 0) {
-				atomic_store(visible_count, 0);
+			when thread_idx() == 0 {
+				true => {
+					atomic_store(visible_count, 0);
+				}
+				false => {}
 			}
 			workgroup_barrier();
-			if (thread_position() < 10) {
-				let payload_index: u32 = atomic_add(visible_count, 1);
-				visible_meshlets[payload_index] = thread_position();
+			when thread_position() < 10 {
+				true => {
+					let payload_index: u32 = atomic_add(visible_count, 1);
+					visible_meshlets[payload_index] = thread_position();
+				}
+				false => {}
 			}
 			workgroup_barrier();
-			if (thread_idx() == 0) {
-				set_task_mesh_output_count(atomic_load(visible_count));
+			when thread_idx() == 0 {
+				true => {
+					set_task_mesh_output_count(atomic_load(visible_count));
+				}
+				false => {}
 			}
 		}
 		"#,
@@ -266,12 +275,12 @@ fn task_workgroup_rejects_barrier_divergence() {
 	];
 	for (script, expected_lane, expect_some) in [
 		(
-			"main: fn () -> void { if (thread_idx() == 1) { workgroup_barrier(); } }",
+			"main: fn () -> void { when thread_idx() == 1 { true => { workgroup_barrier(); } false => {} } }",
 			0,
 			false,
 		),
 		(
-			"main: fn () -> void { if (thread_idx() == 0) { workgroup_barrier(); } if (thread_idx() == 1) { workgroup_barrier(); } }",
+			"main: fn () -> void { when thread_idx() == 0 { true => { workgroup_barrier(); } false => {} } when thread_idx() == 1 { true => { workgroup_barrier(); } false => {} } }",
 			1,
 			true,
 		),
@@ -300,8 +309,11 @@ fn task_workgroup_reuse_clears_shared_storage() {
 		shared_count: workgroup<atomicu32>;
 
 		main: fn () -> void {
-			if (thread_position() == 0) {
-				atomic_store(shared_count, 1);
+			when thread_position() == 0 {
+				true => {
+					atomic_store(shared_count, 1);
+				}
+				false => {}
 			}
 			set_task_mesh_output_count(atomic_load(shared_count));
 		}
@@ -575,8 +587,11 @@ fn divergent_screen_derivative_fails_in_workgroup() {
 	let script = r#"
 	out_values: descriptor<{ type: f32[], binding: 0, access: read_write }>;
 	main: fn (input: StageInput) -> void {
-		if (input.thread_idx == 0) {
-			return;
+		when input.thread_idx == 0 {
+			true => {
+				return;
+			}
+			false => {}
 		}
 		out_values[input.thread_idx] = dfdx(f32(input.thread_id.x));
 	}

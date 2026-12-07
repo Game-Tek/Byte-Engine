@@ -6,8 +6,11 @@ result: output<vec4f, 0>;
 main: fn(input: StageInput) -> void {
 	let coord: vec2u = input.thread_id;
 	let extent: vec2u = input.extent;
-	if (coord.x >= extent.x || coord.y >= extent.y) {
-		return;
+	when coord.x >= extent.x || coord.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	write(result, coord, image_load(source, coord));
 }

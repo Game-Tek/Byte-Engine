@@ -63,12 +63,15 @@ bilinear_shadow: fn (stored: vec4f, uv: vec2f, extent: vec2u, receiver_depth: f3
 // map in shadow-map layer `layer`, cascade `cascade` of its light, or a negative value when the cascade doesn't hold
 // the point.
 cascade_shadow: fn (fog_light: FogLight, clip: vec4f, layer: u32, cascade: u32) -> f32 {
-	if (abs(clip.x) < 1.0 && abs(clip.y) < 1.0 && clip.z >= 0.0 && clip.z <= 1.0) {
-		let uv: vec2f = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-		// The same margin as surfaces receive, which absorbs the 16-bit rounding of stored depth.
-		let receiver_depth: f32 = clip.z + 1.5 / 65535.0 * f32(cascade + 1);
-		let stored: vec4f = gather(fog_light.directional_shadow_map, uv, layer);
-		return bilinear_shadow(stored, uv, texture_size(fog_light.directional_shadow_map), receiver_depth);
+	when abs(clip.x) < 1.0 && abs(clip.y) < 1.0 && clip.z >= 0.0 && clip.z <= 1.0 {
+		true => {
+			let uv: vec2f = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+			// The same margin as surfaces receive, which absorbs the 16-bit rounding of stored depth.
+			let receiver_depth: f32 = clip.z + 1.5 / 65535.0 * f32(cascade + 1);
+			let stored: vec4f = gather(fog_light.directional_shadow_map, uv, layer);
+			return bilinear_shadow(stored, uv, texture_size(fog_light.directional_shadow_map), receiver_depth);
+		}
+		false => {}
 	}
 	return 0.0 - 1.0;
 }
@@ -81,8 +84,11 @@ coarser_cascade_shadow: fn (scene: Scene, fog_light: FogLight, first_view: u32, 
 		let view: u32 = first_view + cascade;
 		let clip: vec4f = scene.views.views[view].view_projection * vec4f(position.x, position.y, position.z, 1.0);
 		let lit: f32 = cascade_shadow(fog_light, clip, view - 1, cascade);
-		if (lit >= 0.0) {
-			return lit;
+		when lit >= 0.0 {
+			true => {
+				return lit;
+			}
+			false => {}
 		}
 	}
 	return 1.0;
@@ -92,13 +98,19 @@ coarser_cascade_shadow: fn (scene: Scene, fog_light: FogLight, first_view: u32, 
 // of the image of size class `size_class`. Fog outside the map's depth range is lit.
 cone_shadow: fn (scene: Scene, fog_light: FogLight, view: u32, size_class: u32, layer: u32, position: vec3f) -> f32 {
 	let clip: vec4f = scene.views.views[view].view_projection * vec4f(position.x, position.y, position.z, 1.0);
-	if (clip.w <= 0.0) {
-		return 1.0;
+	when clip.w <= 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let ndc: vec3f = vec3f(clip.x, clip.y, clip.z) / clip.w;
 	let receiver_depth: f32 = ndc.z + 2.0 / 65535.0;
-	if (receiver_depth < 0.0 || receiver_depth > 1.0 || abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0) {
-		return 1.0;
+	when receiver_depth < 0.0 || receiver_depth > 1.0 || abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let uv: vec2f = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 	let stored: vec4f = gather(fog_light.cone_shadow_maps[size_class], uv, layer);
@@ -111,13 +123,19 @@ point_shadow: fn (scene: Scene, fog_light: FogLight, view: u32, size_class: u32,
 	let near: f32 = scene.views.views[view].near;
 	let far: f32 = scene.views.views[view].far;
 	let face_distance: f32 = max(max(abs(light_to_fog.x), abs(light_to_fog.y)), abs(light_to_fog.z));
-	if (face_distance <= near || face_distance >= far) {
-		return 1.0;
+	when face_distance <= near || face_distance >= far {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	let receiver_depth: f32 = (near * far / face_distance - near) / (far - near);
 	let closest: f32 = texture_cube_array_lod(fog_light.point_shadow_maps[size_class], light_to_fog, cube, 0.0).x;
-	if (closest <= 0.0) {
-		return 1.0;
+	when closest <= 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
 	}
 	return step(closest, receiver_depth + 2.0 / 65535.0);
 }
@@ -134,33 +152,51 @@ clip_to_cone: fn (range: vec2f, direction: vec3f, apex: vec3f, axis: vec3f, cosi
 	let b: f32 = direction_axis * offset_axis - squared_cosine * dot(direction, offset);
 	let c: f32 = offset_axis * offset_axis - squared_cosine * dot(offset, offset);
 	// Along a ray parallel to the cone's surface the quadratic degenerates; the reach's sphere alone bounds it.
-	if (abs(a) < 0.000001) {
-		return range;
+	when abs(a) < 0.000001 {
+		true => {
+			return range;
+		}
+		false => {}
 	}
 	let discriminant: f32 = b * b - a * c;
-	if (discriminant < 0.0) {
-		// A ray that never crosses the surface lies outside the double cone, or inside one nappe for its whole length.
-		if (a < 0.0) {
-			return vec2f(0.0, 0.0);
+	when discriminant < 0.0 {
+		true => {
+			// A ray that never crosses the surface lies outside the double cone, or inside one nappe for its whole length.
+			when a < 0.0 {
+				true => {
+					return vec2f(0.0, 0.0);
+				}
+				false => {}
+			}
+			return range;
 		}
-		return range;
+		false => {}
 	}
 	let root: f32 = sqrt(discriminant);
 	let first: f32 = (0.0 - b - root) / a;
 	let second: f32 = (0.0 - b + root) / a;
 	let near_root: f32 = min(first, second);
 	let far_root: f32 = max(first, second);
-	if (a < 0.0) {
-		// Between the roots the ray lies in one nappe, which must be the cone's own, ahead of its apex.
-		let middle: f32 = (near_root + far_root) * 0.5;
-		if (offset_axis + middle * direction_axis < 0.0) {
-			return vec2f(0.0, 0.0);
+	when a < 0.0 {
+		true => {
+			// Between the roots the ray lies in one nappe, which must be the cone's own, ahead of its apex.
+			let middle: f32 = (near_root + far_root) * 0.5;
+			when offset_axis + middle * direction_axis < 0.0 {
+				true => {
+					return vec2f(0.0, 0.0);
+				}
+				false => {}
+			}
+			return vec2f(max(range.x, near_root), min(range.y, far_root));
 		}
-		return vec2f(max(range.x, near_root), min(range.y, far_root));
+		false => {}
 	}
 	// Past both roots, each end of the ray lies in one nappe: the cone's own one is where the ray heads along its axis.
-	if (direction_axis > 0.0) {
-		return vec2f(max(range.x, far_root), range.y);
+	when direction_axis > 0.0 {
+		true => {
+			return vec2f(max(range.x, far_root), range.y);
+		}
+		false => {}
 	}
 	return vec2f(range.x, min(range.y, near_root));
 }
@@ -185,20 +221,29 @@ directional_light: fn (
 	let blinds: u32 = u32(fog_light.lighting_data.lights[light_index].blinds);
 	let scattering: f32 = phase(fog_light, facing) * blinds_weight(blinds, facing);
 	let first_view: u32 = fog_light.lighting_data.lights[light_index].shadow_view_0;
-	if (first_view == 0) {
-		return scattering * (1.0 - full_transmittance);
+	when first_view == 0 {
+		true => {
+			return scattering * (1.0 - full_transmittance);
+		}
+		false => {}
 	}
 	// A sun under virtual shadow maps has no cascades, and lights its fog unshadowed for now.
 	// The bake strips this check when virtual shadow maps are disabled.
-	if (fog_light.lighting_data.lights[light_index].virtual_shadow != 0) {
-		return scattering * (1.0 - full_transmittance);
+	when fog_light.lighting_data.lights[light_index].virtual_shadow != 0 {
+		true => {
+			return scattering * (1.0 - full_transmittance);
+		}
+		false => {}
 	}
 	// The shadow reaches the far end of the last cascade along the camera's view axis.
 	let forward: f32 = dot(direction, vec3f(fog_light.parameters.camera_forward.x, fog_light.parameters.camera_forward.y, fog_light.parameters.camera_forward.z));
 	let shadow_depth: f32 = scene.views.views[first_view + 3].far;
 	let shadowed: f32 = distance;
-	if (forward * distance > shadow_depth) {
-		shadowed = shadow_depth / forward;
+	when forward * distance > shadow_depth {
+		true => {
+			shadowed = shadow_depth / forward;
+		}
+		false => {}
 	}
 	let camera: vec3f = vec3f(fog_light.parameters.camera_position.x, fog_light.parameters.camera_position.y, fog_light.parameters.camera_position.z);
 	// The samples move away from the camera, so they step through the cascades in order. Cascades are orthographic, so
@@ -225,8 +270,11 @@ directional_light: fn (
 		}
 		let visibility: f32 = cascade_shadow(fog_light, clip_origin + clip_step * t, first_view - 1 + cascade, cascade);
 		// A cascade fitted to the surfaces of its slice may not hold the fog in front of them; a coarser one may.
-		if (visibility < 0.0) {
-			visibility = coarser_cascade_shadow(scene, fog_light, first_view, cascade + 1, camera + direction * t);
+		when visibility < 0.0 {
+			true => {
+				visibility = coarser_cascade_shadow(scene, fog_light, first_view, cascade + 1, camera + direction * t);
+			}
+			false => {}
 		}
 		lit = lit + (segment_start - segment_end) * visibility;
 		segment_start = segment_end;
@@ -257,18 +305,27 @@ local_light: fn (
 	let along: f32 = dot(center, direction);
 	let squared_offset: f32 = max(dot(center, center) - along * along, 0.0);
 	let squared_half_chord: f32 = reach * reach - squared_offset;
-	if (squared_half_chord <= 0.0) {
-		return 0.0;
+	when squared_half_chord <= 0.0 {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 	let half_chord: f32 = sqrt(squared_half_chord);
 	let range: vec2f = vec2f(max(along - half_chord, 0.0), min(along + half_chord, distance));
 	let axis: vec3f = fog_light.lighting_data.lights[light_index].direction;
 	let cone_cosines: vec2f = fog_light.lighting_data.lights[light_index].cone_cosines;
-	if (light_type == CONE_LIGHT && cone_cosines.y > CONE_CLIP_COSINE) {
-		range = clip_to_cone(range, direction, center, axis, cone_cosines.y);
+	when light_type == CONE_LIGHT && cone_cosines.y > CONE_CLIP_COSINE {
+		true => {
+			range = clip_to_cone(range, direction, center, axis, cone_cosines.y);
+		}
+		false => {}
 	}
-	if (range.y <= range.x) {
-		return 0.0;
+	when range.y <= range.x {
+		true => {
+			return 0.0;
+		}
+		false => {}
 	}
 
 	// Equal steps of the angle the ray subtends at the light. A sample at angle θ lies at along + h · tan θ, where h is
@@ -290,16 +347,25 @@ local_light: fn (
 		let fog: vec2f = fog_at(first, second, t);
 		let facing: f32 = dot(direction, to_light);
 		let light: f32 = fog.x * fog.y * phase(fog_light, facing) * blinds_weight(blinds, facing);
-		if (light_type == CONE_LIGHT) {
-			let cone_cosine: f32 = dot(axis, vec3f(0.0, 0.0, 0.0) - to_light);
-			light = light * clamp((cone_cosine - cone_cosines.y) / (cone_cosines.x - cone_cosines.y), 0.0, 1.0);
-		}
-		if (light > 0.0 && shadow_view != 0) {
-			if (light_type == POINT_LIGHT) {
-				light = light * point_shadow(scene, fog_light, shadow_view, size_class, shadow_layer, position - center);
-			} else {
-				light = light * cone_shadow(scene, fog_light, shadow_view, size_class, shadow_layer, camera + position);
+		when light_type == CONE_LIGHT {
+			true => {
+				let cone_cosine: f32 = dot(axis, vec3f(0.0, 0.0, 0.0) - to_light);
+				light = light * clamp((cone_cosine - cone_cosines.y) / (cone_cosines.x - cone_cosines.y), 0.0, 1.0);
 			}
+			false => {}
+		}
+		when light > 0.0 && shadow_view != 0 {
+			true => {
+				when light_type == POINT_LIGHT {
+					true => {
+						light = light * point_shadow(scene, fog_light, shadow_view, size_class, shadow_layer, position - center);
+					}
+					false => {
+						light = light * cone_shadow(scene, fog_light, shadow_view, size_class, shadow_layer, camera + position);
+					}
+				}
+			}
+			false => {}
 		}
 		gathered = gathered + light;
 	}
@@ -310,8 +376,11 @@ local_light: fn (
 main: fn (input: StageInput, scene: Scene, fog_light: FogLight) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(fog_light.scattered_light);
-	if (pixel.x >= extent.x || pixel.y >= extent.y) {
-		return;
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	// The sink pixels this one covers, clamped to the sink's last row and column.
 	let sink_extent: vec2u = texture_size(fog_light.depth);
@@ -326,31 +395,49 @@ main: fn (input: StageInput, scene: Scene, fog_light: FogLight) -> void {
 	);
 	// Reverse Z grows toward the camera, so the nearest pixel holds the largest depth.
 	let depth: f32 = min(min(corners.x, corners.y), min(corners.z, corners.w));
-	if ((pixel.x + pixel.y) % 2 == 0) {
-		depth = max(max(corners.x, corners.y), max(corners.z, corners.w));
+	when (pixel.x + pixel.y) % 2 == 0 {
+		true => {
+			depth = max(max(corners.x, corners.y), max(corners.z, corners.w));
+		}
+		false => {}
 	}
 	let sink_pixel: vec2u = next_pixel;
-	if (corners.x == depth) {
-		sink_pixel = first_pixel;
-	} else if (corners.y == depth) {
-		sink_pixel = vec2u(next_pixel.x, first_pixel.y);
-	} else if (corners.z == depth) {
-		sink_pixel = vec2u(first_pixel.x, next_pixel.y);
+	when corners.x == depth {
+		true => {
+			sink_pixel = first_pixel;
+		}
+		false => when corners.y == depth {
+			true => {
+				sink_pixel = vec2u(next_pixel.x, first_pixel.y);
+			}
+			false => when corners.z == depth {
+				true => {
+					sink_pixel = vec2u(first_pixel.x, next_pixel.y);
+				}
+				false => {}
+			}
+		}
 	}
 
 	// Background pixels hold no surface. Reverse Z puts the near plane at depth 1, which still gives their direction.
 	let is_surface: bool = depth > 0.000001;
 	let ray_depth: f32 = 1.0;
-	if (is_surface) {
-		ray_depth = depth;
+	when is_surface {
+		true => {
+			ray_depth = depth;
+		}
+		false => {}
 	}
 	let offset: vec4f = fog_light.parameters.pixel_to_camera_offset * vec4f(f32(sink_pixel.x), f32(sink_pixel.y), ray_depth, 1.0);
 	let ray: vec3f = vec3f(offset.x, offset.y, offset.z) * (1.0 / offset.w);
 	let ray_length: f32 = length(ray);
 	let direction: vec3f = ray * (1.0 / ray_length);
 	let distance: f32 = BACKGROUND_DISTANCE;
-	if (is_surface) {
-		distance = ray_length;
+	when is_surface {
+		true => {
+			distance = ray_length;
+		}
+		false => {}
 	}
 	let first: vec4f = layer_segment(fog_light.parameters.layers[0], direction, distance);
 	let second: vec4f = layer_segment(fog_light.parameters.layers[1], direction, distance);
@@ -374,10 +461,13 @@ main: fn (input: StageInput, scene: Scene, fog_light: FogLight) -> void {
 			let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
 			let light_type: u32 = fog_light.lighting_data.lights[light_index].type;
 			let scattered: f32 = 0.0;
-			if (light_type == DIRECTIONAL_LIGHT) {
-				scattered = directional_light(scene, fog_light, light_index, direction, distance, first, second, full_transmittance, noise);
-			} else {
-				scattered = local_light(scene, fog_light, light_index, light_type, direction, distance, first, second, noise);
+			when light_type == DIRECTIONAL_LIGHT {
+				true => {
+					scattered = directional_light(scene, fog_light, light_index, direction, distance, first, second, full_transmittance, noise);
+				}
+				false => {
+					scattered = local_light(scene, fog_light, light_index, light_type, direction, distance, first, second, noise);
+				}
 			}
 			light = light + fog_light.lighting_data.lights[light_index].color * scattered;
 		}

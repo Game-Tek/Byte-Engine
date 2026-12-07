@@ -17,26 +17,35 @@ use ::byte_engine::rendering::visibility::layouts::ray_hits::*;
 main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, probe_volume: ProbeVolume, probe_gi_set: ProbeGi, ray_hits: RayHits) -> void {
 	let ray: u32 = input.thread_id.x;
 	let rays: u32 = probe_listed_count(probe_gi_set) * PROBE_RAYS;
-	if (ray == 0) {
-		ray_hits.ray_hit_sort.rays = rays;
+	when ray == 0 {
+		true => {
+			ray_hits.ray_hit_sort.rays = rays;
+		}
+		false => {}
 	}
-	if (ray >= rays) {
-		return;
+	when ray >= rays {
+		true => {
+			return;
+		}
+		false => {}
 	}
 	let slot: u32 = probe_gi_set.probe_list[ray / PROBE_RAYS];
 	let origin: vec3f = probe_world_position(probe_volume, probe_volume.probe_records[slot], probe_slot_cascade(slot));
 	let direction: vec3f = probe_ray_direction(probe_gi_set, ray % PROBE_RAYS);
 	let hit: Hit = intersect(ray_traced_scene.scene_structure, 255, origin, direction, 0.0, PROBE_RAY_LENGTH);
-	if (hit.distance < 0.0) {
-		let sky: vec4f = texture_lod(probe_volume.probe_environment_specular, direction, PROBE_SKY_LEVEL);
-		let radiance: vec3f = clamp(
-			vec3f(sky.x, sky.y, sky.z) * probe_volume.probe_volume_parameters.environment_intensity,
-			vec3f(0.0, 0.0, 0.0),
-			vec3f(PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE)
-		);
-		probe_gi_set.probe_ray_results[ray] = ProbeRayResult(radiance, PROBE_MISS_DISTANCE);
-		ray_hits.ray_hit_keys[ray] = NO_HIT;
-		return;
+	when hit.distance < 0.0 {
+		true => {
+			let sky: vec4f = texture_lod(probe_volume.probe_environment_specular, direction, PROBE_SKY_LEVEL);
+			let radiance: vec3f = clamp(
+				vec3f(sky.x, sky.y, sky.z) * probe_volume.probe_volume_parameters.environment_intensity,
+				vec3f(0.0, 0.0, 0.0),
+				vec3f(PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE)
+			);
+			probe_gi_set.probe_ray_results[ray] = ProbeRayResult(radiance, PROBE_MISS_DISTANCE);
+			ray_hits.ray_hit_keys[ray] = NO_HIT;
+			return;
+		}
+		false => {}
 	}
 	// The geometry table leads the hit to the frame's record of the primitive it hit, which names its material.
 	let geometry: vec2u = ray_traced_scene.ray_tracing_geometries[hit.custom_index + hit.geometry_index];

@@ -594,7 +594,7 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 			besl::Expressions::Literal { .. }
 			| besl::Expressions::Continue
 			| besl::Expressions::Break
-			| besl::Expressions::Discard => {}
+			| besl::Expressions::Bail { .. } => {}
 		},
 		besl::Nodes::Binding { slot, layout, .. } => {
 			let duplicate = state.nodes.iter().any(|collected| {

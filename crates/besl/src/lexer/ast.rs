@@ -963,6 +963,7 @@ impl Node {
 				params,
 				return_type,
 				statements,
+				bails: false,
 			},
 		}
 	}
@@ -1415,8 +1416,12 @@ pub enum Nodes {
 	Function {
 		name: Name,
 		params: Vec<NodeId>,
+		/// The type the function returns, without the `| ()` of a bailing function.
 		return_type: NodeId,
 		statements: Vec<NodeId>,
+		/// Whether the function was declared `-> T | ()`, so it can bail out of the fragment with `return ();` and its
+		/// calls are written with `?`.
+		bails: bool,
 	},
 	/// An `if` statement, with an optional `else` or `else if` branch.
 	Conditional {
@@ -1546,7 +1551,7 @@ impl Nodes {
 				Expressions::Macro { body, .. } => ([Some(body), None, None], &[], &[]),
 				Expressions::Continue
 				| Expressions::Break
-				| Expressions::Discard
+				| Expressions::Bail { .. }
 				| Expressions::Member { .. }
 				| Expressions::Literal { .. }
 				| Expressions::VariableDeclaration { .. } => ([None; 3], &[], &[]),
@@ -1668,7 +1673,12 @@ pub enum Expressions {
 	Continue,
 	/// Leaves the innermost enclosing loop.
 	Break,
-	Discard,
+	/// `return ();`: ends the fragment without its outputs, from any function it calls. Only a function whose `bails`
+	/// is set contains it. Backends emit the platform's discard, then the function's ordinary exit, which returns a
+	/// zero value of `return_type`, the enclosing function's return type, unless it is `void`.
+	Bail {
+		return_type: NodeId,
+	},
 	Member {
 		name: Name,
 		source: NodeId,

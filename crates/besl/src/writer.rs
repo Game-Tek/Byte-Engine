@@ -538,7 +538,11 @@ impl Writer {
 			}
 			Expressions::Continue => self.out.push_str("continue"),
 			Expressions::Break => self.out.push_str("break"),
-			Expressions::Discard => self.out.push_str("discard"),
+			Expressions::Bail => self.out.push_str("return ()"),
+			Expressions::Propagate { call } => {
+				self.expression(call, OPERAND);
+				self.out.push('?');
+			}
 		}
 	}
 
@@ -647,12 +651,20 @@ mod tests {
 	fn raster_entry_points_and_records_round_trip() {
 		assert_round_trips(
 			r#"
-			main: fn (pipeline_input: interface { uv: vec2f, id: primitive<u32> }) -> output { color: vec4f, depth: f32 } {
+			coverage: fn (opacity: f32) -> f32 | () {
+				if (opacity < 0.5) {
+					return ();
+				}
+				return opacity;
+			}
+
+			main: fn (pipeline_input: interface { uv: vec2f, id: primitive<u32> }) -> output { color: vec4f, depth: f32 } | () {
 				let color: vec4f = vec4f(pipeline_input.uv.x, pipeline_input.uv.y, 0.0, 1.0);
 				if (color.x < 0.0) {
-					discard;
+					return ();
 				}
-				return { color, depth: 1.0 };
+				let opacity: f32 = coverage(color.w)?;
+				return { color, depth: opacity };
 			}
 			"#,
 		);

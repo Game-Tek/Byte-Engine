@@ -820,6 +820,49 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 	fn minified(&self) -> bool {
 		self.minified
 	}
+	/// GLSL has no zero initializer for structs, so a struct the shader declares is built from its members' zero
+	/// values. Scalars, vectors, and matrices convert `0`.
+	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId) {
+		let program = self.program;
+		let name = program.name(*r#type).unwrap_or("void");
+		// Built-in vectors are structs of their components too, but they translate to a GLSL name and convert `0`.
+		let fields = match program[r#type].node() {
+			besl::Nodes::Struct { fields, .. } if !fields.is_empty() && Self::type_from_besl(name) == name => fields,
+			_ => {
+				Self::emit_type_name(string, name);
+				string.push_str("(0)");
+				return;
+			}
+		};
+		Self::emit_type_name(string, name);
+		string.push('(');
+		let members = fields.iter().filter_map(|field| match program[field].node() {
+			besl::Nodes::Member { r#type, count, .. } => Some((r#type, count)),
+			_ => None,
+		});
+		for (index, (r#type, count)) in members.enumerate() {
+			if index > 0 {
+				string.push(',');
+			}
+			match count {
+				// An array member takes an array constructor of zero elements.
+				Some(count) => {
+					let element = program.name(*r#type).unwrap_or("void");
+					Self::emit_type_name(string, element);
+					let _ = write!(string, "[{count}](");
+					for element_index in 0..count.get() {
+						if element_index > 0 {
+							string.push(',');
+						}
+						self.emit_zero_value(string, r#type);
+					}
+					string.push(')');
+				}
+				None => self.emit_zero_value(string, r#type),
+			}
+		}
+		string.push(')');
+	}
 	fn match_break_depth(&mut self) -> &mut Option<usize> {
 		&mut self.match_break_depth
 	}

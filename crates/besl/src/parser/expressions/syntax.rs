@@ -33,6 +33,12 @@ pub(crate) fn parse_keywords<'i, 'a: 'i>(
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("return")?;
 
+	// `return ()` bails out of the fragment. `return (value)` is a grouped value, so only the empty pair is a bail-out.
+	if next_unit(&mut iterator) {
+		expressions.push(Atoms::Bail);
+		return Ok(iterator);
+	}
+
 	expressions.push(Atoms::Keyword);
 
 	if *iterator
@@ -62,15 +68,6 @@ pub(crate) fn parse_break<'i, 'a: 'i>(
 ) -> ExpressionParserResult<'i, 'a> {
 	iterator.next_str("break")?;
 	expressions.push(Atoms::Break);
-	Ok(iterator)
-}
-
-pub(crate) fn parse_discard<'i, 'a: 'i>(
-	mut iterator: Tokens<'i, 'a>,
-	expressions: &mut Vec<Atoms<'a>>,
-) -> ExpressionParserResult<'i, 'a> {
-	iterator.next_str("discard")?;
-	expressions.push(Atoms::Discard);
 	Ok(iterator)
 }
 
@@ -310,8 +307,8 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 		Atoms::Break => Node {
 			node: Nodes::Expression(Expressions::Break),
 		},
-		Atoms::Discard => Node {
-			node: Nodes::Expression(Expressions::Discard),
+		Atoms::Bail => Node {
+			node: Nodes::Expression(Expressions::Bail),
 		},
 		Atoms::Operator { operator } => Node {
 			node: Nodes::Expression(Expressions::Operator {
@@ -336,12 +333,25 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 			expression_atoms_to_node(&atoms[i + 1..]),
 		),
 		Atoms::GroupedExpression(inner) => Node::sentence(vec![expression_atoms_to_node(inner)]),
-		Atoms::FunctionCall { name, parameters } => Node {
-			node: Nodes::Expression(Expressions::Call {
-				name: name.clone(),
-				parameters: parameters.iter().map(|v| expression_atoms_to_node(v)).collect(),
-			}),
-		},
+		Atoms::FunctionCall {
+			name,
+			parameters,
+			propagates,
+		} => {
+			let call = Node {
+				node: Nodes::Expression(Expressions::Call {
+					name: name.clone(),
+					parameters: parameters.iter().map(|v| expression_atoms_to_node(v)).collect(),
+				}),
+			};
+			if *propagates {
+				Node {
+					node: Nodes::Expression(Expressions::Propagate { call: Box::new(call) }),
+				}
+			} else {
+				call
+			}
+		}
 		Atoms::Literal { value } => Node::literal_expression(*value),
 		Atoms::RecordLiteral { fields } => Node::record_literal(
 			fields
@@ -484,21 +494,27 @@ pub(crate) fn parse_function_call<'i, 'a: 'i>(
 		}
 	}
 
+	// A `?` right after the call passes a bail-out of the called function on to the caller.
+	let propagates = iterator.as_slice().first() == Some(&"?");
+	if propagates {
+		iterator.next();
+	}
+
 	expressions.push(Atoms::FunctionCall {
 		name: function_name,
 		parameters,
+		propagates,
 	});
 
 	parse_followers(iterator, expressions)
 }
 
 /// Lists the parsers for expressions that can stand alone as a statement, such as assignments and calls.
-fn statement_expression_parsers<'i, 'a: 'i>() -> [ExpressionParser<'i, 'a>; 7] {
+fn statement_expression_parsers<'i, 'a: 'i>() -> [ExpressionParser<'i, 'a>; 6] {
 	[
 		parse_keywords,
 		parse_continue,
 		parse_break,
-		parse_discard,
 		parse_var_decl,
 		parse_function_call,
 		parse_variable,
@@ -511,7 +527,7 @@ pub(crate) fn parse_statement<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeaturePa
 }
 
 /// Parses one statement of a block or function body. Before the closing `}`, a statement may leave out its `;`:
-/// `return`, `break`, `continue`, and `discard` still end the block, and any other expression becomes the value the
+/// `return`, `return ()`, `break`, and `continue` still end the block, and any other expression becomes the value the
 /// block yields, as an [`Expressions::Yield`]. The `}` is left for the caller.
 fn parse_statement_nested<'i, 'a: 'i>(iterator: Tokens<'i, 'a>) -> FeatureParserResult<'i, 'a> {
 	// `match`, `if`, and `for` are keywords, so syntax errors inside them are reported instead of retried as an expression.
@@ -558,12 +574,12 @@ fn starts_value_only(iterator: &Tokens<'_, '_>) -> bool {
 	})
 }
 
-/// Reports whether `node` is `return`, `break`, `continue`, or `discard`, which end a block themselves instead of
+/// Reports whether `node` is `return`, `return ()`, `break`, or `continue`, which end a block themselves instead of
 /// yielding a value.
 fn is_control_flow(node: &Node<'_>) -> bool {
 	matches!(
 		node.node(),
-		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Discard)
+		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Bail)
 	)
 }
 
@@ -658,7 +674,7 @@ fn parse_match_patterns<'i, 'a: 'i>(
 
 /// Parses the body of one match arm and the comma after it. A block, `if`, or `match` body doesn't need a comma, and
 /// neither does the last arm, as in Rust. An unbraced expression body is the arm's [`Expressions::Yield`], so
-/// `0 => x,` means `0 => { x }`; `return`, `break`, `continue`, `discard`, and `let` stay statements.
+/// `0 => x,` means `0 => { x }`; `return`, `return ()`, `break`, `continue`, and `let` stay statements.
 fn parse_match_arm_body<'i, 'a: 'i>(
 	iterator: Tokens<'i, 'a>,
 ) -> Result<(Vec<Node<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
@@ -722,7 +738,8 @@ pub(crate) fn parse_function<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Featur
 	let return_type = iterator
 		.next_path()
 		.map_err(|error| error.claimed(|| format!("Expected a return type for function {name} declaration.")))?;
-	let (return_type, mut iterator) = parse_type_name(iterator, return_type)?;
+	let (return_type, iterator) = parse_type_name(iterator, return_type)?;
+	let (return_type, mut iterator) = parse_bailing_suffix(iterator, return_type)?;
 
 	iterator
 		.next_str("{")
@@ -845,6 +862,7 @@ pub(crate) fn parse_signature<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Featu
 				iterator.next();
 				let return_type = iterator.next_path()?;
 				let (return_type, next) = parse_type_name(iterator, return_type)?;
+				let (return_type, next) = parse_bailing_suffix(next, return_type)?;
 				iterator = next;
 				return_type
 			} else {

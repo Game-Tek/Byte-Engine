@@ -91,7 +91,7 @@ fn cull_unreachable_statements_in_block(
 fn is_block_terminator(program: &Program, statement: &NodeId) -> bool {
 	matches!(
 		program[statement].node(),
-		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Discard)
+		Nodes::Expression(Expressions::Return { .. } | Expressions::Continue | Expressions::Break | Expressions::Bail { .. })
 	)
 }
 
@@ -326,7 +326,7 @@ impl<'p> EffectAnalysis<'p> {
 			// change which statements run.
 			Nodes::ForLoop { .. }
 			| Nodes::Intrinsic { .. }
-			| Nodes::Expression(Expressions::Continue | Expressions::Break | Expressions::Discard) => false,
+			| Nodes::Expression(Expressions::Continue | Expressions::Break | Expressions::Bail { .. }) => false,
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
 				parameters.iter().all(|parameter| self.is_pure(parameter)) && self.callable_is_pure(function)
 			}

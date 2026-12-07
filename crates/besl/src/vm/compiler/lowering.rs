@@ -17,6 +17,7 @@ mod statements;
 pub(crate) fn compile(program: &Program, specializations: &SpecializationValues) -> Result<ExecutableProgram, VmError> {
 	let main = program.get_main().ok_or(VmError::MissingMainFunction)?;
 	let closest_hit_payload = closest_hit_payload(&extract_function_signature(program, &main)?)?;
+	let main_bails = matches!(program[main].node(), crate::Nodes::Function { bails: true, .. });
 
 	let function_nodes = program.reachable_functions(main);
 	let mut function_ids = NodeMap::default();
@@ -55,6 +56,7 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 		main_function: function_ids[&main],
 		closest_hit_payload,
 		invoke_payload,
+		main_bails,
 	})
 }
 

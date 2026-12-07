@@ -288,7 +288,8 @@ pub(super) enum ColdInstruction {
 		cases: Box<[(u32, usize)]>,
 		default: usize,
 	},
-	Discard,
+	/// `return ();`: ends the invocation without its outputs, unwinding every caller.
+	Bail,
 	RayTracing(RayTracingInstruction),
 	/// Builds a ballot mask from every subgroup lane's `predicate`. Under workgroup scheduling it suspends the lane
 	/// until the whole subgroup arrives.

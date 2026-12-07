@@ -197,6 +197,39 @@ const LAYERED_VERTEX: &str = r#"
 	}
 "#;
 
+/// Bails out of the fragment directly from `main`, from a `void` helper, and from helpers that return a scalar and a
+/// struct, so every backend's exit after the platform discard is exercised.
+#[cfg(test)]
+const BAIL_OUT_FRAGMENT: &str = r#"
+	Shade: struct { color: vec3f, alpha: f32 }
+	shade_or_bail: fn (uv: vec2f) -> Shade | () {
+		if (uv.y > 1.0) {
+			return ();
+		}
+		return Shade(vec3f(uv.x, uv.y, 0.0), 1.0);
+	}
+	coverage: fn (opacity: f32) -> f32 | () {
+		if (opacity < 0.5) {
+			return ();
+		}
+		return opacity;
+	}
+	cutoff: fn (opacity: f32) -> void | () {
+		if (opacity < 0.25) {
+			return ();
+		}
+	}
+	main: fn (pipeline_input: interface { uv: vec2f }) -> output { color: vec4f } | () {
+		if (pipeline_input.uv.x < 0.0) {
+			return ();
+		}
+		cutoff(pipeline_input.uv.y)?;
+		let opacity: f32 = coverage(pipeline_input.uv.x)?;
+		let shade: Shade = shade_or_bail(pipeline_input.uv)?;
+		return { color: vec4f(shade.color.x, shade.color.y, shade.color.z, opacity * shade.alpha) };
+	}
+"#;
+
 /// Reads the index of the primitive it shades next to a varying.
 #[cfg(test)]
 const PRIMITIVE_INDEX_FRAGMENT: &str = r#"

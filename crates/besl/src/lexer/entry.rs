@@ -45,6 +45,11 @@ pub(super) fn normalize_entry<'a>(
 	if *name != "main" {
 		return Ok(Vec::new());
 	}
+	// A bailing `main`, `-> T | ()`, normalizes `T` and stays bailing: `return ();` needs no output declaration.
+	let return_type = match return_type {
+		parser::TypeName::Bailing(value) => value.as_mut(),
+		return_type => return_type,
+	};
 	// A `main` that implements another module's signature names that module's types.
 	let types = match types {
 		Some(path) => super::resolution::module_chain(program, std::slice::from_ref(root), path)
@@ -486,7 +491,8 @@ fn rewrite_expression<'a>(expression: &mut parser::Expressions<'a>, context: &En
 		| parser::Expressions::Return { value: None }
 		| parser::Expressions::Continue
 		| parser::Expressions::Break
-		| parser::Expressions::Discard => Ok(()),
+		| parser::Expressions::Bail => Ok(()),
+		parser::Expressions::Propagate { call } => rewrite_node(call, context),
 	}
 }
 

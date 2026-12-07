@@ -861,7 +861,8 @@ fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Express
 				| Expressions::VariableDeclaration { .. }
 				| Expressions::Continue
 				| Expressions::Break
-				| Expressions::Discard => {}
+				| Expressions::Bail => {}
+				Expressions::Propagate { call } => walk_expressions(call, visit),
 			}
 		}
 		_ => {}

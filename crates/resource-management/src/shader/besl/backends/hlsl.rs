@@ -907,6 +907,20 @@ mod tests {
 		compile_dxil(&shader, "render-target-array-index", ShaderTypes::Vertex);
 	}
 
+	/// Verifies a bail-out lowers to `discard` and the function's ordinary exit, since DXIL's discard demotes the
+	/// invocation instead of ending it: `main` and `void` helpers return, and a value helper returns `(T)0`.
+	#[test]
+	fn bail_out_lowers_to_discard_and_return() {
+		let shader = lower_fixture(super::super::BAIL_OUT_FRAGMENT, &ShaderGenerationSettings::fragment());
+
+		assert_string_contains!(shader, "discard; return;");
+		assert_string_contains!(shader, "discard; return (float)0;");
+		assert_string_contains!(shader, "discard; return (Shade)0;");
+		assert_string_does_not_contain!(shader, "?");
+
+		compile_dxil(&shader, "bail-out", ShaderTypes::Fragment);
+	}
+
 	/// Verifies the fragment primitive index lowers to `SV_PrimitiveID` after the varyings, so the varyings keep the
 	/// registers the vertex shader wrote them to.
 	#[test]

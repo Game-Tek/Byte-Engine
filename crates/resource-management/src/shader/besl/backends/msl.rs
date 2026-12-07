@@ -738,6 +738,20 @@ mod tests {
 				],
 			),
 			(
+				// A bail-out discards, then leaves: `main` returns its output struct, a `void` helper returns, and a value
+				// helper returns a zero value. `?` is the bare call.
+				"bail-out",
+				false,
+				BAIL_OUT_FRAGMENT,
+				&[
+					"discard_fragment(); return out;",
+					"discard_fragment(); return;",
+					"discard_fragment(); return float{};",
+					"discard_fragment(); return Shade{};",
+				],
+				&["?"],
+			),
+			(
 				// An input attachment keeps a placeholder entry in its set, so later IDs don't move, and the fragment
 				// reads it through a `[[color(n)]]` parameter, which helpers that read it receive too. `input.pixel`
 				// reads the one `[[position]]` parameter.

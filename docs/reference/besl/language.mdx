@@ -515,8 +515,8 @@ instead of widening to `f32`.
 ## Control flow
 
 Use `if`/`else`, `match`, C-style `for`, `return`, `continue`, and `break` to control program
-flow. Use `discard` to stop a fragment invocation without producing its normal
-outputs.
+flow. A fragment shader that produces no outputs for a pixel bails out with
+`return ();`; see [Bail out of a fragment](#bail-out-of-a-fragment).
 
 ```rust
 main: fn () -> void {
@@ -561,6 +561,62 @@ BESL doesn't have `while`.
 
 `if`, `else`, `match`, and `for` are keywords, so they can't name a declaration,
 a parameter, or a variable.
+
+### Bail out of a fragment
+
+A fragment shader can end without producing its outputs, so the pixel keeps
+what its attachments held. Write `| ()` after `main`'s return type and bail out
+with `return ();`:
+
+```rust
+main: fn (input: StageInput, subsurface: Subsurface) -> output { lit_output: vec4f } | () {
+	let depth: f32 = fetch(subsurface.depth, input.pixel).x;
+	if (depth == 0.0) {
+		return ();
+	}
+	return { lit_output: shade(subsurface, input.pixel) };
+}
+```
+
+A helper that decides to bail out says so in its return type too, and the
+function that calls it passes the bail-out on with `?` after the call:
+
+```rust
+opacity_or_bail: fn (opacity: f32, cutoff: f32) -> f32 | () {
+	if (opacity < cutoff) {
+		return ();
+	}
+	return opacity;
+}
+
+cutoff_test: fn (opacity: f32, cutoff: f32) -> void | () {
+	if (opacity < cutoff) {
+		return ();
+	}
+}
+
+main: fn (input: StageInput, material: Material) -> output { color: vec4f } | () {
+	cutoff_test(material.opacity, material.cutoff)?;
+	let opacity: f32 = opacity_or_bail(material.opacity, material.cutoff)?;
+	return { color: vec4f(material.color, opacity) };
+}
+```
+
+These rules apply:
+
+- `| ()` follows a function's return type and nothing else. Any return type
+  can take it, including `void` and an `output` record. `()` is the only type
+  that can follow `|`.
+- `return ();` is valid at any depth of a function whose return type ends in
+  `| ()`, and nowhere else. In a `void | ()` function, `return;` returns
+  normally.
+- `call()?` is valid only inside a function whose return type ends in `| ()`,
+  and only on a call to such a function. Its value has the callee's return
+  type without `| ()`, so `opacity_or_bail(...)?` is an `f32`. A call to a
+  function that can bail out needs `?`, so a bail-out is never ignored.
+- Only a fragment shader's `main` returns `| ()`. Any other stage's `main`
+  that does is an error, so no other stage can reach a bail-out.
+- Writes a fragment made to buffers or images before it bailed out are kept.
 
 ### Match
 
@@ -618,7 +674,7 @@ literal branches such as `1` also work for a `u8`. These rules apply:
 
 - An `if` value needs an `else` branch.
 - Every branch ends in a value of the same type, or leaves with `return`,
-  `break`, `continue`, or `discard`, directly or through an `if` or `match`
+  `return ();`, `break`, or `continue`, directly or through an `if` or `match`
   whose branches all leave:
 
   ```rust

@@ -811,9 +811,38 @@ pub(crate) trait NodeEmitter<'p> {
 		ShaderFormatting::new(self.minified()).push_statement_end(string);
 	}
 
+	/// Writes the platform statement that discards the fragment, without its `;`.
 	fn emit_discard(&mut self, string: &mut String) {
 		string.push_str("discard");
 	}
+
+	/// Writes `return ();`, without the final `;`: the platform discard, then the ordinary exit of a function that
+	/// returns `return_type`. The exit is needed because a discard can demote the invocation to a helper lane that keeps
+	/// running instead of ending it. See [`Self::emit_bail_exit`].
+	fn emit_bail(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		self.emit_discard(string);
+		string.push_str("; ");
+		self.emit_bail_exit(string, return_type);
+	}
+
+	/// Writes the `return` that follows the discard of a bail-out: a bare `return` from a `void` function, otherwise
+	/// the return of a zero value of `return_type`, which the caller computes with but whose effects never land.
+	fn emit_bail_exit(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		self.emit_zero_return(string, return_type);
+	}
+
+	/// Writes `return` from a function that returns `return_type`, with a zero value unless it is `void`.
+	fn emit_zero_return(&mut self, string: &mut String, return_type: &besl::NodeId) {
+		string.push_str("return");
+		if self.program().name(*return_type) != Some("void") {
+			string.push(' ');
+			self.emit_zero_value(string, return_type);
+		}
+	}
+
+	/// Writes a zero value of the type `type`, for the return of a helper that bailed out. Every member, component,
+	/// and element is zero.
+	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId);
 
 	fn emit_function_extra_parameters(
 		&mut self,
@@ -1142,7 +1171,7 @@ pub(crate) trait NodeEmitter<'p> {
 			}
 			besl::Expressions::Continue => string.push_str("continue"),
 			besl::Expressions::Break => self.emit_break(string),
-			besl::Expressions::Discard => self.emit_discard(string),
+			besl::Expressions::Bail { return_type } => self.emit_bail(string, return_type),
 			besl::Expressions::Accessor { left, right } => self.emit_accessor_expression(string, left, right),
 		}
 	}

@@ -43,6 +43,12 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		Generator::translate_type(source)
 	}
 	const SPECIALIZATION_QUALIFIER: &'static str = "static const";
+	/// HLSL casts `0` to any type, structs and arrays included, which zeroes every member.
+	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId) {
+		string.push('(');
+		Self::emit_type_name(string, self.program.name(*r#type).unwrap_or("void"));
+		string.push_str(")0");
+	}
 	fn emit_specialization_constant(
 		&self,
 		string: &mut String,

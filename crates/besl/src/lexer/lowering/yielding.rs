@@ -18,7 +18,7 @@ const YIELDING_DOCS_PATH: &str = "reference/besl/language#use-if-and-match-as-va
 struct BranchBlock {
 	/// Statements that run before the value, including those the value hoisted.
 	statements: Vec<NodeId>,
-	/// The value the branch yields, or `None` when it always leaves with `return`, `break`, `continue`, or `discard`.
+	/// The value the branch yields, or `None` when it always leaves with `return`, `return ()`, `break`, or `continue`.
 	value: Option<NodeId>,
 }
 
@@ -40,6 +40,15 @@ impl Lexer<'_, '_> {
 	/// Returns how many statements the statement being lexed has hoisted so far.
 	pub(super) fn hoisted_len(&self) -> usize {
 		self.hoisted.as_ref().map_or(0, Vec::len)
+	}
+
+	/// Returns the return type of the function being lexed when it was declared `-> T | ()`, so it can bail out, and
+	/// `None` when it can't.
+	pub(super) fn enclosing_bailing_return_type(&self) -> Option<NodeId> {
+		self.scopes.iter().rev().find_map(|scope| match self.program[scope].node() {
+			Nodes::Function { return_type, bails, .. } => Some(bails.then_some(*return_type)),
+			_ => None,
+		})?
 	}
 
 	/// Returns the return type of the function being lexed, which a `return` value takes.
@@ -396,8 +405,8 @@ impl Lexer<'_, '_> {
 	}
 }
 
-/// Reports whether every path through `node`, the last item of a branch, leaves with `return`, `break`, `continue`, or
-/// `discard`, directly or through an `if` or `match` whose branches all do. Such a branch needs no value, as in Rust.
+/// Reports whether every path through `node`, the last item of a branch, leaves with `return`, `return ()`, `break`, or
+/// `continue`, directly or through an `if` or `match` whose branches all do. Such a branch needs no value, as in Rust.
 fn always_exits(node: &parser::Node) -> bool {
 	let block_exits = |statements: &[parser::Node]| statements.last().is_some_and(always_exits);
 	match &node.node {
@@ -405,7 +414,7 @@ fn always_exits(node: &parser::Node) -> bool {
 			parser::Expressions::Return { .. }
 			| parser::Expressions::Break
 			| parser::Expressions::Continue
-			| parser::Expressions::Discard,
+			| parser::Expressions::Bail,
 		) => true,
 		parser::Nodes::Conditional {
 			statements,
@@ -437,7 +446,7 @@ pub(super) fn branch_operand<'n, 'a>(node: &'n parser::Node<'a>) -> Option<&'n p
 /// Returns the error for a branch of an `if` or `match` value that doesn't end in a value.
 fn no_value_error() -> LexError {
 	LexError::invalid(format!(
-		"A branch of an `if` or `match` value has no value. The most likely cause is a `;` after the branch's last expression; remove it, or end the branch with `return`, `break`, `continue`, or `discard`. See {docs}.",
+		"A branch of an `if` or `match` value has no value. The most likely cause is a `;` after the branch's last expression; remove it, or end the branch with `return`, `return ()`, `break`, or `continue`. See {docs}.",
 		docs = crate::online_docs_url(YIELDING_DOCS_PATH)
 	))
 }
@@ -452,7 +461,7 @@ fn value_type<'b>(
 	let values: Vec<&NodeId> = blocks.into_iter().filter_map(|block| block.value.as_ref()).collect();
 	if values.is_empty() {
 		return Err(LexError::invalid(format!(
-			"This `if` or `match` value never produces a value. The most likely cause is that every branch ends with `return`, `break`, `continue`, or `discard`; write it as a statement instead. See {docs}.",
+			"This `if` or `match` value never produces a value. The most likely cause is that every branch ends with `return`, `return ()`, `break`, or `continue`; write it as a statement instead. See {docs}.",
 			docs = crate::online_docs_url(YIELDING_DOCS_PATH)
 		)));
 	}

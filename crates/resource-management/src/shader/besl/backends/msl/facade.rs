@@ -37,6 +37,9 @@ pub struct Generator<'p> {
 	/// Set while emitting a struct that a raster entry point returns. Metal rejects packed vectors in stage
 	/// interfaces, so its members keep native vector types.
 	pub(crate) in_stage_interface_struct: bool,
+	/// Set while emitting the body of a fragment entry point that returns `FragmentOutput out`, so a bail-out returns
+	/// `out` instead of nothing.
+	pub(crate) in_fragment_output_body: bool,
 	pub(crate) packed_mat4x3_members: Vec<besl::NodeId>,
 	pub(crate) match_break_depth: Option<usize>,
 	/// The hidden kernel values each emitted function needs, analyzed once per shader before emission.
@@ -231,6 +234,7 @@ impl<'p> Generator<'p> {
 			tile_stage_context: None,
 			tile_threadgroup_memory: Vec::new(),
 			in_stage_interface_struct: false,
+			in_fragment_output_body: false,
 			packed_mat4x3_members: Vec::new(),
 			match_break_depth: None,
 			hidden_contexts: HashMap::default(),
@@ -356,7 +360,7 @@ fn analyze_hidden_context(
 				besl::Expressions::Literal { .. }
 				| besl::Expressions::Continue
 				| besl::Expressions::Break
-				| besl::Expressions::Discard => false,
+				| besl::Expressions::Bail { .. } => false,
 			},
 			_ => false,
 		}

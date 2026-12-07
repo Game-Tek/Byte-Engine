@@ -495,8 +495,8 @@ impl<'a> Compiler<'a> {
 			Nodes::Expression(Expressions::Break) => Err(VmError::UnsupportedExpression {
 				message: "`break` is only valid as a statement".to_string(),
 			}),
-			Nodes::Expression(Expressions::Discard) => Err(VmError::UnsupportedExpression {
-				message: "`discard` is only valid as a statement".to_string(),
+			Nodes::Expression(Expressions::Bail { .. }) => Err(VmError::UnsupportedExpression {
+				message: "`return ()` is only valid as a statement".to_string(),
 			}),
 			Nodes::Expression(other) => Err(VmError::UnsupportedExpression {
 				message: format!("Unsupported value expression: {:?}", other),

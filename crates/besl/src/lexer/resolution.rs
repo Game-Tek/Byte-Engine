@@ -356,6 +356,10 @@ pub(super) fn append_type_name(name: &mut String, type_name: &parser::TypeName) 
 		parser::TypeName::Record { role, .. } => {
 			let _ = write!(name, "{role}");
 		}
+		parser::TypeName::Bailing(value) => {
+			append_type_name(name, value);
+			name.push_str(" | ()");
+		}
 	}
 }
 
@@ -373,6 +377,9 @@ pub(super) fn resolve_type_name(
 		}
 		parser::TypeName::Record { role, .. } => Err(LexError::invalid(format!(
 			"Anonymous {role} types are valid only on main. The most likely cause is that a structural stage type was used as an ordinary value type."
+		))),
+		parser::TypeName::Bailing(value) => Err(LexError::invalid(format!(
+			"`{value} | ()` isn't a value type. The most likely cause is a bailing type outside a function's return type, the only place `| ()` is valid."
 		))),
 	}
 }
@@ -1421,7 +1428,9 @@ fn instantiate_intrinsic_expression(
 		},
 		Expressions::Continue => Expressions::Continue,
 		Expressions::Break => Expressions::Break,
-		Expressions::Discard => Expressions::Discard,
+		Expressions::Bail { return_type } => Expressions::Bail {
+			return_type: *return_type,
+		},
 		Expressions::Accessor { left, right } => Expressions::Accessor {
 			left: instantiate_intrinsic_node(program, left, instantiation),
 			right: instantiate_intrinsic_node(program, right, instantiation),

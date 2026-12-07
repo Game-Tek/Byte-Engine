@@ -557,6 +557,19 @@ mod tests {
 				&["out float _besl_output_depth"],
 			),
 			(
+				// glslang demotes the invocation at `discard`, so a bail-out returns after it: a zero value from a value
+				// helper, built member by member for a struct.
+				"bail-out",
+				false,
+				BAIL_OUT_FRAGMENT,
+				vec![
+					"if(_besl_interface_uv.x<0.0){discard; return;}".into(),
+					"discard; return float(0);".into(),
+					"discard; return Shade(vec3(0),float(0));".into(),
+				],
+				&["?"],
+			),
+			(
 				"primitive-index",
 				false,
 				PRIMITIVE_INDEX_FRAGMENT,

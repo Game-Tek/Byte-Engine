@@ -101,7 +101,6 @@ pub(in super::super) struct ExecutionState<'a> {
 	pub(in super::super) lane: Lane,
 	pub(in super::super) remaining_instructions: usize,
 	pub(in super::super) call_depth: usize,
-	pub(in super::super) discarded: bool,
 	/// The trace that a ray generation invocation belongs to. The closest hits it invokes share it.
 	pub(in super::super) trace: Option<TraceContext<'a>>,
 	/// The hit that the running closest hit shades, while an `invoke` call runs one.
@@ -115,7 +114,6 @@ impl<'a> ExecutionState<'a> {
 			lane,
 			remaining_instructions: config.instruction_limit,
 			call_depth: 0,
-			discarded: false,
 			trace: None,
 			hit: None,
 		}
@@ -147,6 +145,8 @@ pub struct ExecutableProgram {
 	pub(in super::super) closest_hit_payload: Option<ValueType>,
 	/// The payload that the program's `invoke` calls pass, if it calls `invoke`.
 	pub(in super::super) invoke_payload: Option<ValueType>,
+	/// Whether `main` returns `| ()`, which only a fragment shader may, so a ray tracing pipeline rejects it.
+	pub(in super::super) main_bails: bool,
 }
 
 impl std::fmt::Debug for ExecutableProgram {
@@ -325,6 +325,9 @@ impl ExecutableProgram {
 		if self.closest_hit_payload.is_some() {
 			return Err(VmError::NotARayGenerationShader);
 		}
+		if self.main_bails {
+			return Err(VmError::BailingRayTracingMain { hit_group: None });
+		}
 		Ok(())
 	}
 
@@ -334,6 +337,11 @@ impl ExecutableProgram {
 		let Some(payload) = &self.closest_hit_payload else {
 			return Err(VmError::NotAClosestHitShader { hit_group });
 		};
+		if self.main_bails {
+			return Err(VmError::BailingRayTracingMain {
+				hit_group: Some(hit_group),
+			});
+		}
 		let traces_rays = self
 			.functions
 			.iter()

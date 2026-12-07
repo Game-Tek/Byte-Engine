@@ -67,6 +67,9 @@ pub enum TypeName<'a> {
 	Named(&'a str),
 	Array { element: Box<TypeName<'a>>, count: u32 },
 	Record { role: RecordRole, fields: Vec<TypeField<'a>> },
+	/// A function return type written `T | ()`: the function returns a `T`, or bails out of the fragment with
+	/// `return ();`. Only function and signature return types take it.
+	Bailing(Box<TypeName<'a>>),
 }
 
 /// The `RecordRole` enum preserves how an anonymous record participates in a shader stage.
@@ -128,6 +131,7 @@ impl std::fmt::Display for TypeName<'_> {
 				}
 				f.write_str(if fields.is_empty() { "}" } else { " }" })
 			}
+			Self::Bailing(value) => write!(f, "{value} | ()"),
 		}
 	}
 }
@@ -851,7 +855,14 @@ pub enum Expressions<'a> {
 	},
 	Continue,
 	Break,
-	Discard,
+	/// `return ();`, which ends the fragment without its outputs. Only a function whose return type is
+	/// [`TypeName::Bailing`] contains it.
+	Bail,
+	/// A call followed by `?`, such as `cutoff(opacity)?`, which bails out of the calling function when the called one
+	/// bails out. `call` is always an [`Expressions::Call`].
+	Propagate {
+		call: Box<Node<'a>>,
+	},
 }
 
 #[derive(Clone, Debug)]
@@ -859,7 +870,8 @@ pub(super) enum Atoms<'a> {
 	Keyword,
 	Continue,
 	Break,
-	Discard,
+	/// `return ()`.
+	Bail,
 	Accessor,
 	GroupedExpression(Vec<Atoms<'a>>),
 	Member {
@@ -874,6 +886,8 @@ pub(super) enum Atoms<'a> {
 	FunctionCall {
 		name: TypeName<'a>,
 		parameters: Vec<Vec<Atoms<'a>>>,
+		/// Whether `?` follows the call.
+		propagates: bool,
 	},
 	Operator {
 		operator: crate::Operators,

@@ -84,3 +84,34 @@ pub(crate) fn parse_type_name<'i, 'a: 'i>(
 
 	Ok((type_name, iterator))
 }
+
+/// Parses the `| ()` that can follow a function or signature return type, and wraps `return_type` in
+/// [`TypeName::Bailing`] when it is there. Without it, it returns `return_type` and `iterator` unchanged.
+pub(crate) fn parse_bailing_suffix<'i, 'a: 'i>(
+	mut iterator: Tokens<'i, 'a>,
+	return_type: TypeName<'a>,
+) -> Result<(TypeName<'a>, Tokens<'i, 'a>), ParsingFailReasons> {
+	// `|` can't follow a return type otherwise, so after it only `()` is valid.
+	if iterator.as_slice().first() != Some(&"|") {
+		return Ok((return_type, iterator));
+	}
+	iterator.next();
+	if next_unit(&mut iterator) {
+		return Ok((TypeName::Bailing(Box::new(return_type)), iterator));
+	}
+	Err(ParsingFailReasons::BadSyntax {
+		message: format!(
+			"Expected `()` after `{return_type} |`. The most likely cause is a union with another type: only `()`, which bails out of the fragment, can follow `|` in a return type."
+		),
+	})
+}
+
+/// Consumes `()` when it comes next, as in `return ()` or `-> T | ()`, and reports whether it did.
+pub(crate) fn next_unit(iterator: &mut Tokens<'_, '_>) -> bool {
+	let unit = matches!(iterator.as_slice(), ["(", ")", ..]);
+	if unit {
+		iterator.next();
+		iterator.next();
+	}
+	unit
+}

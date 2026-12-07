@@ -12,7 +12,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-use besl::parser::{MatchArm, MatchPattern, Node};
+use besl::parser::{MatchArm, MatchPattern, Node, TypeName};
 use resource_management::formats::bemx;
 use resource_management::parameters::Parameters;
 use resource_management::resource::storage_backend::Query;
@@ -368,7 +368,7 @@ impl VisibilityShaderGenerator {
 			}
 			membership.push(MatchArm {
 				patterns: vec![MatchPattern::Wildcard],
-				statements: parse_besl_statements(DISCARD_SOURCE),
+				statements: parse_besl_statements(BAIL_SOURCE),
 			});
 			statements.push(Node::r#match(Node::member_expression("material_arm"), membership));
 		}
@@ -392,11 +392,11 @@ impl VisibilityShaderGenerator {
 			});
 		}
 		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
-		// Deferred opaque surface shaders omit `discard` so hardware Early-Z stays active without helper-lane kill.
+		// Deferred opaque surface shaders never bail out, so hardware Early-Z stays active without helper-lane kill.
 		material_arms.push(MatchArm {
 			patterns: vec![MatchPattern::Wildcard],
 			statements: if transparent {
-				parse_besl_statements(DISCARD_SOURCE)
+				parse_besl_statements(BAIL_SOURCE)
 			} else if surface_shader {
 				Vec::new()
 			} else {
@@ -424,7 +424,13 @@ impl VisibilityShaderGenerator {
 		};
 		visibility_features.remove_left_out_code(&mut statements);
 
-		let main = Node::function("main", params, "void", statements);
+		// Only the transparent shaders bail out, of the fragments whose arm the other one holds.
+		let return_type = if transparent {
+			TypeName::Bailing(Box::new(TypeName::Named("void")))
+		} else {
+			TypeName::Named("void")
+		};
+		let main = Node::function("main", params, return_type, statements);
 		let (layers, module_paths, scope): (&[(&str, &str)], &[&str], _) = if transparent {
 			(&FORWARD_LAYERS, &FORWARD_MODULES, &self.forward_scope)
 		} else {

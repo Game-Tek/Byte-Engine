@@ -74,8 +74,8 @@ impl<'a> Compiler<'a> {
 				self.emit(Instruction::Jump { target: u32::MAX });
 				Ok(())
 			}
-			Nodes::Expression(Expressions::Discard) => {
-				self.emit_cold(ColdInstruction::Discard);
+			Nodes::Expression(Expressions::Bail { .. }) => {
+				self.emit_cold(ColdInstruction::Bail);
 				Ok(())
 			}
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {

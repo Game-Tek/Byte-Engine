@@ -176,6 +176,8 @@ pub(super) struct Lexer<'p, 'b> {
 	/// The samplers declared so far, in source order, which later texture descriptors can name. See
 	/// [`Lexer::declare_sampler`].
 	samplers: Vec<(String, crate::SamplerState)>,
+	/// Whether the call being lexed is under `?`. The call clears it before lexing its arguments.
+	propagating: bool,
 }
 
 impl<'p, 'b> Lexer<'p, 'b> {
@@ -195,6 +197,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 			next_generated_id: 0,
 			invoke: None,
 			samplers: Vec::new(),
+			propagating: false,
 		}
 	}
 
@@ -519,6 +522,11 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				params,
 				types,
 			} => {
+				// `T | ()` returns a `T`. The `| ()` only lets the function bail out, which `bails` records.
+				let (return_type, bails) = match return_type {
+					parser::TypeName::Bailing(value) => (value.as_ref(), true),
+					return_type => (return_type, false),
+				};
 				validate_return_type(name, return_type)?;
 				// A function that implements another module's signature names that module's types.
 				let types = match types {
@@ -533,7 +541,13 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				let t = resolve_type_name(self.program, &types, return_type)?;
 
 				let interned = self.program.intern(name);
-				let this: NodeId = self.program.add(Node::function(interned, Vec::new(), t, Vec::new()));
+				let this: NodeId = self.program.add(Node::new(Nodes::Function {
+					name: interned,
+					params: Vec::new(),
+					return_type: t,
+					statements: Vec::new(),
+					bails,
+				}));
 
 				self.in_scope(&this, |lexer| {
 					for param in params {
@@ -714,7 +728,27 @@ impl<'p, 'b> Lexer<'p, 'b> {
 					}
 					parser::Expressions::Continue => Node::expression(Expressions::Continue),
 					parser::Expressions::Break => Node::expression(Expressions::Break),
-					parser::Expressions::Discard => Node::expression(Expressions::Discard),
+					parser::Expressions::Bail => {
+						let Some(return_type) = self.enclosing_bailing_return_type() else {
+							return Err(LexError::invalid(
+								"`return ();` in a function that can't bail out. The most likely cause is a return type without `| ()`; write `-> T | ()` to let the function bail out of the fragment.",
+							));
+						};
+						Node::expression(Expressions::Bail { return_type })
+					}
+					parser::Expressions::Propagate { call } => {
+						if self.enclosing_bailing_return_type().is_none() {
+							return Err(LexError::invalid(
+								"`?` in a function that can't bail out. The most likely cause is a caller whose return type lacks `| ()`; write `-> T | ()` so the caller can pass the bail-out on.",
+							));
+						}
+						// The call itself checks that its function bails, and it is the value: the bail-out leaves through
+						// the platform's discard, so `?` adds no node.
+						self.propagating = true;
+						let call = self.lex(call);
+						self.propagating = false;
+						return call;
+					}
 					parser::Expressions::Accessor { left, right } => {
 						// Backends tell indexing from member access by the base's declared type, which a `?:` doesn't
 						// have, so an `if` or `match` base becomes a local.
@@ -800,13 +834,18 @@ impl<'p, 'b> Lexer<'p, 'b> {
 							.collect::<Result<Vec<NodeId>, LexError>>()?,
 					}),
 					parser::Expressions::Call { name, parameters } => {
+						// Only this call is under the `?`, not the calls in its arguments.
+						let propagates = std::mem::take(&mut self.propagating);
 						let parameters = self.lex_arguments(name, parameters)?;
 						// `invoke` takes and returns the program's payload type, so it has no registered signature.
 						if matches!(name, parser::TypeName::Named(name) if *name == ray_tracing::INVOKE_INTRINSIC) {
+							validate_propagation(&ray_tracing::INVOKE_INTRINSIC, false, propagates)?;
 							let invoke = self.lex_invoke(parameters)?;
 							return Ok(self.program.add(invoke));
 						}
 						let function = resolve_call_target(self.program, &self.scopes, name, &parameters)?;
+						let bails = matches!(self.program[function].node(), Nodes::Function { bails: true, .. });
+						validate_propagation(name, bails, propagates)?;
 						match self.program[function].node() {
 							Nodes::Function { params, .. } | Nodes::Struct { fields: params, .. } => {
 								if params.len() != parameters.len() {
@@ -928,6 +967,20 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		};
 
 		Ok(node)
+	}
+}
+
+/// Checks that a call to the function `name` is written with `?` exactly when the function can bail out, so a
+/// bail-out is never ignored and `?` never follows a call that can't bail out.
+fn validate_propagation(name: &dyn std::fmt::Display, bails: bool, propagates: bool) -> Result<(), LexError> {
+	match (bails, propagates) {
+		(true, false) => Err(LexError::invalid(format!(
+			"Call to `{name}` ignores its bail-out. The most likely cause is a missing `?` after a call to a function that returns `| ()`; write `{name}(...)?` to pass the bail-out on."
+		))),
+		(false, true) => Err(LexError::invalid(format!(
+			"`?` after a call to `{name}`, which can't bail out. The most likely cause is a `?` left after the function's return type lost its `| ()`; remove the `?`."
+		))),
+		_ => Ok(()),
 	}
 }
 

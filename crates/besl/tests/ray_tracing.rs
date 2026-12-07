@@ -391,29 +391,24 @@ fn closest_hits_that_trace_rays_are_rejected() {
 }
 
 #[test]
-fn discard_is_an_error_in_ray_tracing_shaders() {
-	let ray_generation = compile(RAY_GENERATION);
-	let mut surfaces = ray_generation.array_buffer(RESULTS, 1);
-	let discarding = compile(
+fn a_bailing_main_is_an_error_in_ray_tracing_pipelines() {
+	let bailing = compile(
 		r#"
 		SurfaceHit: struct {
 			albedo: vec3f,
 			distance: f32,
 		}
 
-		main: fn (payload: SurfaceHit) -> SurfaceHit {
-			discard;
-			return payload;
+		main: fn (payload: SurfaceHit) -> SurfaceHit | () {
+			return ();
 		}
 		"#,
 	);
-	let pipeline = RayTracingPipeline::new(ray_generation, vec![discarding]).expect("Expected a valid pipeline");
-	let scene = single(vec![vec![triangle_ahead_of(0.0, 5.0)]]);
 
-	assert_eq!(
-		trace(&pipeline, &scene, &[0], 1, &mut surfaces),
-		Err(VmError::DiscardInRayTracing)
-	);
+	assert!(matches!(
+		RayTracingPipeline::new(compile(RAY_GENERATION), vec![bailing]),
+		Err(VmError::BailingRayTracingMain { hit_group: Some(0) })
+	));
 }
 
 #[test]

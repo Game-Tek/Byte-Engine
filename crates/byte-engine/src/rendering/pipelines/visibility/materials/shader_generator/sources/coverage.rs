@@ -2,7 +2,7 @@
 //!
 //! Each reads the instance's material word, which the mesh stage passes, its table index, and the vertex UV under the names
 //! `CoverageStage` lowers `opacity` against, starts `opacity` at 1, runs the arm of the material's `coverage_arm`, and
-//! leaves out the fragment where `opacity` falls below the material's cutoff. The generator inserts the arms' `match`
+//! bails out of the fragment where `opacity` falls below the material's cutoff. The generator inserts the arms' `match`
 //! right before the cutoff test. The visibility pass dithers the cutoff in a jittered frame, as the masked cutoff in the
 //! rendering reference specifies; the shadow passes keep it fixed.
 
@@ -32,7 +32,7 @@ coverage_visibility: fn (
 	},
 ) -> output {
 	visibility: u32,
-} {
+} | () {
 	let material_word: u32 = pipeline_input.material_word;
 	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
@@ -48,7 +48,7 @@ coverage_visibility: fn (
 		threshold = fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
 	}
 	if (!masked_coverage(opacity, scene.materials.materials[material_index].alpha_cutoff, fwidth(opacity), threshold)) {
-		discard;
+		return ();
 	}
 	return {
 		visibility: pipeline_input.visibility,
@@ -65,14 +65,14 @@ coverage_depth: fn (
 		material_word: u32,
 		uv: vec2f16,
 	},
-) -> void {
+) -> void | () {
 	let material_word: u32 = pipeline_input.material_word;
 	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
 	let vertex_uv: vec2f = vec2f(pipeline_input.uv);
 	let opacity: f32 = 1.0;
 	if (opacity < scene.materials.materials[material_index].alpha_cutoff) {
-		discard;
+		return ();
 	}
 }
 "#;

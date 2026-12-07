@@ -111,7 +111,7 @@ gbuffer_position_derivative: fn (
 /// Starts a deferred surface shader: its pixel and the arm key of the material covering it.
 ///
 /// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) already rejects all sky pixels before the fragment
-/// runs, so no `discard` is emitted.
+/// runs, so it never bails out.
 pub(crate) const MATERIAL_EVALUATION_FRAGMENT_SOURCE: &str = r#"
 material_evaluation_fragment: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
@@ -126,10 +126,10 @@ material_evaluation_fragment: fn (input: StageInput) -> void {
 "#;
 
 /// Ends a pixel the runtime gave no arm of the surface shader. No pixel reaches it, see the uber coverage rule, but a
-/// fragment that returned would write undefined attachments, so it discards.
-pub(crate) const DISCARD_SOURCE: &str = r#"
-discard_fragment: fn () -> void {
-	discard;
+/// fragment that returned would write undefined attachments, so it bails out. Only a `main` built bailing holds it.
+pub(crate) const BAIL_SOURCE: &str = r#"
+bail_fragment: fn () -> void | () {
+	return ();
 }
 "#;
 
@@ -287,8 +287,8 @@ material_evaluation_gbuffer: fn () -> void {
 /// Starts the primary deferred lighting shader's fragment: reads the G-buffer at its pixel into the values the
 /// lighting suffix reads, under the names a monolithic shader gives them.
 ///
-/// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) rejects all sky pixels before the fragment runs, so no
-/// `discard` is emitted. Local lights and their shadow derivatives live in [`MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE`].
+/// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) rejects all sky pixels before the fragment runs, so it
+/// never bails out. Local lights and their shadow derivatives live in [`MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE`].
 pub(crate) const MATERIAL_LIGHTING_PREFIX_SOURCE: &str = r#"
 material_lighting_prefix: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;

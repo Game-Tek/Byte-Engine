@@ -456,6 +456,35 @@ inlines. Scalar narrowing doesn't crash, so `f16(...)` stays a constructor.
 Linux and fails if the SPIR-V holds the instruction. Remove the helpers once
 every supported NVIDIA driver compiles the reduced repro.
 
+## Lower fragment bail-outs
+
+A [bail-out](/docs/reference/besl/language#bail-out-of-a-fragment) is a
+`return ();` in a function whose return type ends in `| ()`. The parser keeps
+the return type as `TypeName::Bailing`, `return ();` as `Expressions::Bail`,
+and a call followed by `?` as `Expressions::Propagate`. The lexer turns the
+return type into the function's `bails` flag and checks the rules when it
+resolves calls: `return ();` and `?` only in a bailing function, `?` only on a
+call to one, and every call to one under `?`. Its `Expressions::Bail` carries
+the enclosing function's return type, and `?` leaves no node behind.
+
+Each backend lowers a bail-out to the platform's discard followed by the
+function's ordinary exit:
+
+| Backend | `return ();` |
+| --- | --- |
+| GLSL | `discard;` then `return;`, or `return T(0)` in a helper that returns a value, with a struct built from its members' zeros |
+| HLSL | `discard;` then `return;`, or `return (T)0` |
+| MSL | `discard_fragment();` then `return;`, or `return T{}`; a fragment `main` with outputs returns `out` |
+
+The return after the discard is needed because a discard can demote the
+invocation to a helper lane instead of ending it: the lane keeps running, but
+none of its writes land. For the same reason `?` lowers to the bare call. A
+helper that bailed out returns a zero value its caller computes with, and
+nothing the caller writes afterwards lands.
+
+The VM unwinds the whole call stack at a bail-out, as if `main` had returned.
+That's what passing it up through each `?` does, without a check per call.
+
 ## Generate ray tracing shaders
 
 The MSL, GLSL, and HLSL generators lower ray tracing. Each follows the contract
@@ -474,8 +503,8 @@ Before any generator runs, `platform::Generator::lower` checks the program with
 checks the `main` signature of ray tracing stages, that a closest hit declares
 no descriptors of its own, which stages call `intersect`, `trace_occlusion`,
 `invoke`, and the launch and hit values, and that ray tracing stages use no
-workgroup storage, barriers, subgroup intrinsics, compute invocation values, or
-`discard`. The rules are the same for every output language. Each error names
+workgroup storage, barriers, subgroup intrinsics, or compute invocation values,
+and that only a fragment `main` returns `| ()`. The rules are the same for every output language. Each error names
 the stage, the shader, and the rule, and links the reference section that
 states the rule.
 
@@ -725,8 +754,9 @@ which `crates/besl/tests/ray_tracing.rs` guards:
   type differs from the one the ray generation program passes.
 - Launch values exist only in a ray generation invocation, and hit values only in
   the closest hit it invokes. Ray tracing invocations have no peers, so
-  workgroup barriers and subgroup collectives are errors in them, and so is
-  `discard`, which only fragment shaders run.
+  workgroup barriers and subgroup collectives are errors in them.
+  `RayTracingPipeline::new` rejects a `main` that returns `| ()`, which only
+  fragment shaders do.
 - Every program of a pipeline reads the pipeline's one set of bindings. The VM
   doesn't model descriptor sets, so it doesn't check that a closest hit's sets
   are the first sets of the ray generation shader. `RayTracingPipeline::new`

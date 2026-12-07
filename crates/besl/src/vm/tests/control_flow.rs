@@ -3,18 +3,18 @@
 use super::*;
 
 #[test]
-fn discard_terminates_the_current_invocation_across_function_calls() {
+fn bail_out_ends_the_invocation_across_function_calls() {
 	let builtins = crate::Builtins::new();
 	let script = r#"
-	discard_after_write: fn () -> void {
+	bail_after_write: fn () -> void | () {
 		buff.value = 1.0;
-		discard;
+		return ();
 		buff.value = 2.0;
 	}
 
-	main: fn () -> void {
+	main: fn () -> void | () {
 		buff.value = 3.0;
-		discard_after_write();
+		bail_after_write()?;
 		buff.value = 4.0;
 	}
 	"#;
@@ -24,7 +24,77 @@ fn discard_terminates_the_current_invocation_across_function_calls() {
 	let executable = compile_test_program(script, program);
 	let buffer = run_slot(&executable, 0);
 
+	// The write before the bail-out lands, and nothing after it runs, in the helper or in `main`.
 	assert_eq!(buffer.read_as::<f32>("value").expect("Expected f32 member"), 1.0);
+}
+
+#[test]
+fn a_value_helper_that_does_not_bail_returns_its_value_through_question_mark() {
+	let builtins = crate::Builtins::new();
+	let script = r#"
+	opacity_or_bail: fn (opacity: f32) -> f32 | () {
+		if (opacity < 0.5) {
+			return ();
+		}
+		return opacity * 2.0;
+	}
+
+	main: fn () -> void | () {
+		buff.value = opacity_or_bail(0.75)?;
+		buff.value = buff.value + opacity_or_bail(0.25)?;
+	}
+	"#;
+
+	let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
+
+	let executable = compile_test_program(script, program);
+	let buffer = run_slot(&executable, 0);
+
+	// The first call returns 1.5. The second bails out before the addition is stored.
+	assert_eq!(buffer.read_as::<f32>("value").expect("Expected f32 member"), 1.5);
+}
+
+#[test]
+fn bail_out_rules_are_checked_when_linking() {
+	let builtins = crate::Builtins::new();
+	let cases = [
+		(
+			"main: fn () -> void { return (); }",
+			"`return ();` in a function that can't bail out",
+		),
+		(
+			"helper: fn () -> void | () { return (); } main: fn () -> void { helper()?; }",
+			"`?` in a function that can't bail out",
+		),
+		(
+			"helper: fn () -> void | () { return (); } main: fn () -> void | () { helper(); }",
+			"ignores its bail-out",
+		),
+		(
+			"helper: fn () -> f32 { return 1.0; } main: fn () -> void | () { buff.value = helper()?; }",
+			"which can't bail out",
+		),
+		("main: fn () -> void | () { buff.value = f32(1)?; }", "which can't bail out"),
+		("main: fn () -> void | f32 { return; }", "Expected `()` after `void |`"),
+		// Only return types take `| ()`, so a variable written with it doesn't parse, whatever the parser reports.
+		(
+			"helper: fn () -> f32 | () { let x: f32 | () = 1.0; return x; } main: fn () -> void {}",
+			"",
+		),
+	];
+
+	for (script, expected) in cases {
+		let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
+		let error = crate::compile_to_besl(script, program).expect_err(script);
+		assert!(format!("{error:?}").contains(expected), "{script}: {error:?}");
+	}
+}
+
+#[test]
+fn discard_is_no_longer_a_keyword() {
+	let builtins = crate::Builtins::new();
+	let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
+	assert!(crate::compile_to_besl("main: fn () -> void { discard; }", program).is_err());
 }
 
 #[test]

@@ -63,7 +63,7 @@ impl From<GpuWorkerError> for GPUIBLBakeError {
 
 /// The `GPUIBLProcessor` struct provides thread-confined environment-map generation with CPU-compatible output.
 ///
-/// It serves the worker one bake at a time: [`GpuProcessor::submit`] runs the whole bake and completes inline.
+/// It serves the worker one bake at a time: [`GpuProcessor::process`] runs the whole bake and completes inline.
 /// Environment maps are rare next to material textures, so they don't pipeline yet.
 ///
 /// Create and use this processor on one thread. To use it from an asset handler, construct it inside the factory passed to
@@ -318,14 +318,8 @@ impl GpuProcessor for GPUIBLProcessor {
 	type Request = Extent;
 	type Result = Result<BakedImageIBL, GPUIBLBakeError>;
 
-	/// One bake already fills the GPU, and each holds a large source atlas.
-	const MAX_BATCH: usize = 1;
-
-	fn process(&mut self, batch: &[(Extent, Vec<u8>)]) -> BatchResults<Self::Result> {
-		batch
-			.iter()
-			.map(|(source_extent, source_rgba16f)| self.bake_image_ibl(*source_extent, source_rgba16f))
-			.collect()
+	fn process(&mut self, source_extent: Extent, source_rgba16f: Vec<u8>) -> Self::Result {
+		self.bake_image_ibl(source_extent, &source_rgba16f)
 	}
 }
 
@@ -760,7 +754,7 @@ use super::cpu::{
 };
 use crate::{
 	processing::gpu_worker::{
-		BatchResults, ComputeKernel, GpuProcessor, GpuWorkerError, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT,
+		ComputeKernel, GpuProcessor, GpuWorkerError, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT,
 		create_besl_compute_kernel, create_compute_context,
 	},
 	resources::{image::IBL_PREFILTERED_SPECULAR_MIP_COUNT, image::mips::mip_extents},

@@ -3,9 +3,12 @@ use std::{
 	error::Error,
 	fmt,
 	ptr::NonNull,
-	sync::mpsc::{self, Receiver, Sender, TryRecvError},
+	sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
 	thread::JoinHandle,
+	time::Duration,
 };
+
+use smallvec::SmallVec;
 
 use ghi::{
 	context::{Context as _, ContextCreate as _},
@@ -451,6 +454,10 @@ fn spawn_worker() -> Result<ActiveWorker, GPUMipError> {
 	}
 }
 
+/// How long the GPU thread waits for another request to arrive before draining partially-filled in-flight slots,
+/// avoiding premature synchronous stalls when CPU JPEG decoders finish slightly staggered.
+const RING_COALESCE_TIMEOUT: Duration = Duration::from_millis(2);
+
 /// Serves upload allocations and mip/compression requests on the GPU thread, keeping up to [`GPU_SLOTS`] submissions
 /// in flight simultaneously.
 fn serve_mips(mut processor: GPUMipProcessor, receiver: Receiver<Command>) {
@@ -461,13 +468,13 @@ fn serve_mips(mut processor: GPUMipProcessor, receiver: Receiver<Command>) {
 				Err(_) => break,
 			}
 		} else {
-			match receiver.try_recv() {
+			match receiver.recv_timeout(RING_COALESCE_TIMEOUT) {
 				Ok(command) => command,
-				Err(TryRecvError::Empty) => {
+				Err(RecvTimeoutError::Timeout) => {
 					processor.drain_in_flight();
 					continue;
 				}
-				Err(TryRecvError::Disconnected) => {
+				Err(RecvTimeoutError::Disconnected) => {
 					processor.drain_in_flight();
 					break;
 				}
@@ -996,76 +1003,77 @@ fn record_mip_pipeline(
 	recording.copy_buffer_to_images(&[copy]);
 
 	let srgb = u32::from(gamma == Gamma::SRGB);
-	let extents: Vec<(u32, u32)> = mip_extents(width, height).collect();
-	for (level_index, (&(source_width, source_height), &(dest_width, dest_height))) in
-		extents.iter().zip(extents.iter().skip(1)).enumerate()
-	{
-		let level = &pyramid.levels[level_index];
+	let extents: SmallVec<[(u32, u32); 16]> = mip_extents(width, height).collect();
+	if extents.len() > 1 {
 		let command = recording.bind_compute_pipeline(mip_kernel.pipeline);
-		command.bind_descriptor_sets(&[level.descriptor_set]);
-		command.write_push_constant(
-			0,
-			PushConstants {
-				source_width,
-				source_height,
-				destination_width: dest_width,
-				destination_height: dest_height,
-				srgb,
-			},
-		);
-		command.dispatch(ghi::DispatchExtent::new(
-			Extent::rectangle(dest_width, dest_height),
-			Extent::rectangle(8, 8),
-		));
+		for (level_index, (&(source_width, source_height), &(dest_width, dest_height))) in
+			extents.iter().zip(extents.iter().skip(1)).enumerate()
+		{
+			let level = &pyramid.levels[level_index];
+			command.bind_descriptor_sets(&[level.descriptor_set]);
+			command.write_push_constant(
+				0,
+				PushConstants {
+					source_width,
+					source_height,
+					destination_width: dest_width,
+					destination_height: dest_height,
+					srgb,
+				},
+			);
+			command.dispatch(ghi::DispatchExtent::new(
+				Extent::rectangle(dest_width, dest_height),
+				Extent::rectangle(8, 8),
+			));
+		}
 	}
 
 	if let (Some((channel, cutoff)), Some((histogram_kernel, scale_kernel)), Some(cov_scratch)) =
 		(coverage, coverage_kernels, pyramid.coverage.as_ref())
 	{
-		let level_count = extents.len();
-		let clear_count = (level_count as u32) * HISTOGRAM_BINS;
-		// Clear all active level histograms in one dispatch.
-		let command = recording.bind_compute_pipeline(histogram_kernel.pipeline);
-		command.bind_descriptor_sets(&[cov_scratch.histogram_sets[0]]);
-		command.write_push_constant(
-			0,
-			CoverageHistogramPushConstants {
-				width: 0,
-				height: 0,
-				channel,
-				level_offset: 0,
-				clear_count,
-			},
-		);
-		command.dispatch(ghi::DispatchExtent::new(
-			Extent::line(clear_count),
-			Extent::square(COVERAGE_WORKGROUP_SIZE),
-		));
-
-		// Build histograms for base level (0) and every lower mip level.
-		for (level_index, &(lw, lh)) in extents.iter().enumerate() {
+		let clear_count = (extents.len() as u32) * HISTOGRAM_BINS;
+		{
+			// Clear all active level histograms and populate each level's histogram under one pipeline bind.
 			let command = recording.bind_compute_pipeline(histogram_kernel.pipeline);
-			command.bind_descriptor_sets(&[cov_scratch.histogram_sets[level_index]]);
+			command.bind_descriptor_sets(&[cov_scratch.histogram_sets[0]]);
 			command.write_push_constant(
 				0,
 				CoverageHistogramPushConstants {
-					width: lw,
-					height: lh,
+					width: 0,
+					height: 0,
 					channel,
-					level_offset: level_index as u32 * HISTOGRAM_BINS,
-					clear_count: 0,
+					level_offset: 0,
+					clear_count,
 				},
 			);
 			command.dispatch(ghi::DispatchExtent::new(
-				Extent::rectangle(lw, lh),
+				Extent::line(clear_count),
 				Extent::square(COVERAGE_WORKGROUP_SIZE),
 			));
+
+			for (level_index, &(lw, lh)) in extents.iter().enumerate() {
+				command.bind_descriptor_sets(&[cov_scratch.histogram_sets[level_index]]);
+				command.write_push_constant(
+					0,
+					CoverageHistogramPushConstants {
+						width: lw,
+						height: lh,
+						channel,
+						level_offset: level_index as u32 * HISTOGRAM_BINS,
+						clear_count: 0,
+					},
+				);
+				command.dispatch(ghi::DispatchExtent::new(
+					Extent::rectangle(lw, lh),
+					Extent::square(COVERAGE_WORKGROUP_SIZE),
+				));
+			}
 		}
 
 		// Scale each lower mip level in place to match base level coverage.
 		let base_texels = width * height;
+		let command = recording.bind_compute_pipeline(scale_kernel.pipeline);
 		for (level_index, &(lw, lh)) in extents.iter().enumerate().skip(1) {
-			let command = recording.bind_compute_pipeline(scale_kernel.pipeline);
 			command.bind_descriptor_sets(&[cov_scratch.scale_sets[level_index - 1]]);
 			command.write_push_constant(
 				0,
@@ -1089,10 +1097,10 @@ fn record_mip_pipeline(
 		let sets = blocks.levels[*encoding as usize].as_deref().expect(
 			"A GPU pyramid's levels are unbound for the request's block encoding. The most likely cause is a request recorded without being prepared.",
 		);
+		let command = recording.bind_compute_pipeline(kernel.pipeline);
 		let mut first_block = 0;
 		for (level_index, &(lw, lh)) in extents.iter().enumerate() {
 			let (blocks_x, blocks_y) = (lw.div_ceil(4), lh.div_ceil(4));
-			let command = recording.bind_compute_pipeline(kernel.pipeline);
 			command.bind_descriptor_sets(&[sets[level_index]]);
 			command.write_push_constant(
 				0,

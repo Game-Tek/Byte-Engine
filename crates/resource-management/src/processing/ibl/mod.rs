@@ -21,11 +21,7 @@ enum IBLWorkerState {
 	#[default]
 	CpuOnly,
 	LazyDefaultGpu,
-	#[expect(
-		clippy::disallowed_types,
-		reason = "Lazily initialized GPU IBL worker shared across concurrent environment-map bakes without holding the init mutex across awaits"
-	)]
-	Ready(std::sync::Arc<GpuWorker<gpu::GPUIBLProcessor>>),
+	Ready(GpuWorker<gpu::GPUIBLProcessor>),
 }
 
 impl IBLGenerator {
@@ -43,10 +39,10 @@ impl IBLGenerator {
 		initialize: impl FnOnce() -> Result<gpu::GPUIBLProcessor, gpu::GPUIBLBakeError> + Send + 'static,
 	) -> Result<Self, gpu::GPUIBLBakeError> {
 		Ok(Self {
-			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(std::sync::Arc::new(GpuWorker::spawn(
+			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(GpuWorker::spawn(
 				"GPU Environment Map Worker",
 				initialize,
-			)?))),
+			)?)),
 		})
 	}
 
@@ -95,11 +91,11 @@ impl IBLGenerator {
 	) -> Result<(), LoadErrors> {
 		#[cfg(feature = "gpu-ibl")]
 		{
-			let worker = {
+			let sender = {
 				let mut state = self.gpu_worker.lock();
 				if matches!(*state, IBLWorkerState::LazyDefaultGpu) {
 					match GpuWorker::spawn("GPU Environment Map Worker", gpu::GPUIBLProcessor::try_new) {
-						Ok(worker) => *state = IBLWorkerState::Ready(std::sync::Arc::new(worker)),
+						Ok(worker) => *state = IBLWorkerState::Ready(worker),
 						Err(error) => {
 							log::warn!(
 								"GPU environment-map setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
@@ -109,15 +105,15 @@ impl IBLGenerator {
 					}
 				}
 				match &*state {
-					IBLWorkerState::Ready(worker) => Some(std::sync::Arc::clone(worker)),
+					IBLWorkerState::Ready(worker) => Some(worker.sender()),
 					IBLWorkerState::CpuOnly | IBLWorkerState::LazyDefaultGpu => None,
 				}
 			};
-			if let Some(worker) = worker {
-				let claim = worker.claim().await;
-				let baked = (worker.submit(&claim, extent, rgba16f.to_vec()).await)
+			if let Some(sender) = sender {
+				let baked = sender
+					.submit(extent, rgba16f.to_vec())
+					.await
 					.unwrap_or_else(|_| Err(crate::GpuWorkerError::Unavailable.into()));
-				drop(claim);
 				match baked {
 					Ok(baked) => {
 						context.debug("Generated environment maps on the GPU.");
@@ -143,7 +139,7 @@ impl IBLGenerator {
 	#[cfg(all(test, feature = "gpu-ibl"))]
 	pub(crate) fn unavailable_for_test() -> Self {
 		Self {
-			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(std::sync::Arc::new(GpuWorker::unavailable()))),
+			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(GpuWorker::unavailable())),
 		}
 	}
 }

@@ -126,35 +126,42 @@ pub(super) fn level_distance(positions: &[[f32; 3]], full: &[u32], level: &[u32]
 		};
 	}
 	let one_way = |from: &[u32], to: &[u32]| {
-		let grid = TriangleGrid::new(positions, to);
 		let mut visited = vec![false; positions.len()];
-		let mut farthest = 0.0f32;
+		// Any vertex referenced by a triangle in `to` lies at distance 0 from `to` and cannot increase `farthest_sq`.
+		for &vertex in &to[..to.len() - to.len() % 3] {
+			visited[vertex as usize] = true;
+		}
+		if from.iter().all(|&vertex| visited[vertex as usize]) {
+			return 0.0;
+		}
+		let grid = TriangleGrid::new(positions, to);
+		let mut farthest_sq = 0.0f32;
 		for &vertex in from {
 			if !std::mem::replace(&mut visited[vertex as usize], true) {
-				farthest = farthest.max(grid.distance(positions[vertex as usize]));
+				farthest_sq = farthest_sq.max(grid.distance_sq_above(positions[vertex as usize], farthest_sq));
 			}
 		}
-		farthest
+		farthest_sq.sqrt()
 	};
 	one_way(level, full).max(one_way(full, level))
 }
 
 /// The `TriangleGrid` struct buckets a triangle list into a uniform grid so [`level_distance`] can find the triangles
 /// near a point without testing them all.
-struct TriangleGrid<'a> {
-	positions: &'a [[f32; 3]],
-	indices: &'a [u32],
+struct TriangleGrid {
 	origin: [f32; 3],
 	cell: f32,
+	inv_cell: f32,
 	dimensions: [usize; 3],
 	/// Where each cell's triangles start in `triangles`, with one extra entry at the end.
 	starts: Vec<u32>,
-	triangles: Vec<u32>,
+	/// Pre-fetched triangle corner positions per cell for sequential cache-friendly distance tests.
+	triangles: Vec<[[f32; 3]; 3]>,
 }
 
-impl<'a> TriangleGrid<'a> {
+impl TriangleGrid {
 	/// Buckets every triangle of `indices` into each cell its bounding box overlaps.
-	fn new(positions: &'a [[f32; 3]], indices: &'a [u32]) -> Self {
+	fn new(positions: &[[f32; 3]], indices: &[u32]) -> Self {
 		let triangle_count = indices.len() / 3;
 		let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
 		for &vertex in indices {
@@ -166,29 +173,33 @@ impl<'a> TriangleGrid<'a> {
 		let extent = (0..3).map(|axis| max[axis] - min[axis]).fold(0.0f32, f32::max);
 		// About one cell per triangle along the cube root of the count, so a cell holds a few triangles.
 		let cell = (extent / (triangle_count as f32).cbrt().max(1.0)).max(f32::MIN_POSITIVE);
-		let dimensions = std::array::from_fn(|axis| (((max[axis] - min[axis]) / cell) as usize + 1).min(256));
+		let inv_cell = 1.0 / cell;
+		let dimensions = std::array::from_fn(|axis| (((max[axis] - min[axis]) * inv_cell) as usize + 1).min(256));
 		let mut grid = Self {
-			positions,
-			indices,
 			origin: min,
 			cell,
+			inv_cell,
 			dimensions,
 			starts: Vec::new(),
 			triangles: Vec::new(),
 		};
+		let corners_of = |triangle: usize| -> [[f32; 3]; 3] {
+			std::array::from_fn(|corner| positions[indices[triangle * 3 + corner] as usize])
+		};
 		// Counts each cell's triangles, turns the counts into starts, then fills the cells.
 		let mut starts = vec![0u32; dimensions.iter().product::<usize>() + 1];
 		for triangle in 0..triangle_count {
-			grid.for_each_cell_of(triangle, |cell| starts[cell + 1] += 1);
+			grid.for_each_cell_of(corners_of(triangle), |cell| starts[cell + 1] += 1);
 		}
 		for cell in 1..starts.len() {
 			starts[cell] += starts[cell - 1];
 		}
 		let mut cursor = starts.clone();
-		let mut triangles = vec![0u32; *starts.last().unwrap_or(&0) as usize];
+		let mut triangles = vec![[[0.0f32; 3]; 3]; *starts.last().unwrap_or(&0) as usize];
 		for triangle in 0..triangle_count {
-			grid.for_each_cell_of(triangle, |cell| {
-				triangles[cursor[cell] as usize] = triangle as u32;
+			let corners = corners_of(triangle);
+			grid.for_each_cell_of(corners, |cell| {
+				triangles[cursor[cell] as usize] = corners;
 				cursor[cell] += 1;
 			});
 		}
@@ -199,7 +210,7 @@ impl<'a> TriangleGrid<'a> {
 
 	fn cell_of(&self, point: [f32; 3]) -> [usize; 3] {
 		std::array::from_fn(|axis| {
-			(((point[axis] - self.origin[axis]) / self.cell).max(0.0) as usize).min(self.dimensions[axis] - 1)
+			(((point[axis] - self.origin[axis]) * self.inv_cell).max(0.0) as usize).min(self.dimensions[axis] - 1)
 		})
 	}
 
@@ -207,13 +218,8 @@ impl<'a> TriangleGrid<'a> {
 		(z * self.dimensions[1] + y) * self.dimensions[0] + x
 	}
 
-	fn corners(&self, triangle: usize) -> [[f32; 3]; 3] {
-		std::array::from_fn(|corner| self.positions[self.indices[triangle * 3 + corner] as usize])
-	}
-
 	/// Calls `visit` with every cell the triangle's bounding box overlaps.
-	fn for_each_cell_of(&self, triangle: usize, mut visit: impl FnMut(usize)) {
-		let corners = self.corners(triangle);
+	fn for_each_cell_of(&self, corners: [[f32; 3]; 3], mut visit: impl FnMut(usize)) {
 		let bound = |pick: fn(f32, f32) -> f32, start: f32| {
 			std::array::from_fn(|axis| corners.iter().map(|corner| corner[axis]).fold(start, pick))
 		};
@@ -230,57 +236,83 @@ impl<'a> TriangleGrid<'a> {
 		}
 	}
 
-	/// Returns the distance from `point` to the nearest triangle, searching shells of cells outward from the point's
-	/// cell until no farther shell can hold a nearer triangle.
-	fn distance(&self, point: [f32; 3]) -> f32 {
+	/// Returns the squared distance from `point` to the nearest triangle, or a value `<= cutoff_sq` as soon as a
+	/// triangle within `cutoff_sq` is found, searching shells of cells outward from the point's cell.
+	fn distance_sq_above(&self, point: [f32; 3], cutoff_sq: f32) -> f32 {
 		let center = self.cell_of(point);
 		let max_radius = self.dimensions.iter().copied().max().unwrap_or(1);
 		let mut nearest_sq = f32::INFINITY;
-		for radius in 0..=max_radius {
-			let low: [usize; 3] = std::array::from_fn(|axis| center[axis].saturating_sub(radius));
-			let high: [usize; 3] = std::array::from_fn(|axis| (center[axis] + radius).min(self.dimensions[axis] - 1));
-			self.visit_shell(low, high, point, &mut nearest_sq);
-			// Every cell of the next shell lies at least `radius` cells from the point.
-			let shell_bound = radius as f32 * self.cell;
+		if self.visit_cell(center, point, cutoff_sq, &mut nearest_sq) {
+			return nearest_sq;
+		}
+		for radius in 1..=max_radius {
+			// Every cell of this shell lies at least `radius - 1` cells from the point.
+			let shell_bound = (radius - 1) as f32 * self.cell;
 			if nearest_sq <= shell_bound * shell_bound {
 				break;
 			}
+			let low: [usize; 3] = std::array::from_fn(|axis| center[axis].saturating_sub(radius));
+			let high: [usize; 3] = std::array::from_fn(|axis| (center[axis] + radius).min(self.dimensions[axis] - 1));
+			if self.visit_shell(low, high, point, cutoff_sq, &mut nearest_sq) {
+				return nearest_sq;
+			}
 		}
-		nearest_sq.sqrt()
+		nearest_sq
 	}
 
-	/// Visits the cells on the surface of the box `low..=high`, skipping its interior.
-	///
-	/// A shell has `O(r²)` cells, so walking its six faces keeps the search at `O(r²)` per radius instead of testing
-	/// the `O(r³)` cells of the whole box.
-	fn visit_shell(&self, low: [usize; 3], high: [usize; 3], point: [f32; 3], nearest_sq: &mut f32) {
+	/// Visits the cells on the surface of the box `low..=high`, skipping its interior and avoiding duplicate face
+	/// visits when a clamped dimension collapses `low[axis] == high[axis]`. Returns `true` if `nearest_sq <= cutoff_sq`.
+	fn visit_shell(
+		&self,
+		low: [usize; 3],
+		high: [usize; 3],
+		point: [f32; 3],
+		cutoff_sq: f32,
+		nearest_sq: &mut f32,
+	) -> bool {
 		let (x0, x1) = (low[0], high[0]);
 		let (y0, y1) = (low[1], high[1]);
 		let (z0, z1) = (low[2], high[2]);
-		// The two z faces.
-		for z in [z0, z1] {
+		// The z faces (one pass when z0 == z1).
+		for z in z0..=z1 {
+			if z != z0 && z != z1 {
+				continue;
+			}
 			for y in y0..=y1 {
 				for x in x0..=x1 {
-					self.visit_cell([x, y, z], point, nearest_sq);
+					if self.visit_cell([x, y, z], point, cutoff_sq, nearest_sq) {
+						return true;
+					}
 				}
 			}
 		}
-		// The two y faces, between the z faces.
+		// The y faces, between the z faces.
 		for z in (z0 + 1)..z1 {
-			for y in [y0, y1] {
+			for y in y0..=y1 {
+				if y != y0 && y != y1 {
+					continue;
+				}
 				for x in x0..=x1 {
-					self.visit_cell([x, y, z], point, nearest_sq);
+					if self.visit_cell([x, y, z], point, cutoff_sq, nearest_sq) {
+						return true;
+					}
 				}
 			}
 		}
-		// The two x faces, between the z and y faces.
+		// The x faces, between the z and y faces.
 		for z in (z0 + 1)..z1 {
 			for y in (y0 + 1)..y1 {
-				for x in [x0, x1] {
-					self.visit_cell([x, y, z], point, nearest_sq);
+				for x in x0..=x1 {
+					if x != x0 && x != x1 {
+						continue;
+					}
+					if self.visit_cell([x, y, z], point, cutoff_sq, nearest_sq) {
+						return true;
+					}
 				}
 			}
 		}
+		false
 	}
 
 	/// Returns the squared minimum distance from `point` to the axis-aligned box of `cell`.
@@ -302,16 +334,20 @@ impl<'a> TriangleGrid<'a> {
 		dist_sq
 	}
 
-	/// Lowers `nearest_sq` to the closest triangle in `cell`.
-	fn visit_cell(&self, cell: [usize; 3], point: [f32; 3], nearest_sq: &mut f32) {
+	/// Lowers `nearest_sq` to the closest triangle in `cell`. Returns `true` if `nearest_sq <= cutoff_sq`.
+	fn visit_cell(&self, cell: [usize; 3], point: [f32; 3], cutoff_sq: f32, nearest_sq: &mut f32) -> bool {
 		let index = self.cell_index(cell);
 		let range = self.starts[index] as usize..self.starts[index + 1] as usize;
 		if range.is_empty() || self.cell_distance_sq(cell, point) >= *nearest_sq {
-			return;
+			return false;
 		}
-		for &triangle in &self.triangles[range] {
-			*nearest_sq = (*nearest_sq).min(point_triangle_distance_sq(point, self.corners(triangle as usize)));
+		for &corners in &self.triangles[range] {
+			*nearest_sq = (*nearest_sq).min(point_triangle_distance_sq(point, corners));
+			if *nearest_sq <= cutoff_sq {
+				return true;
+			}
 		}
+		false
 	}
 }
 

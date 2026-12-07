@@ -121,7 +121,9 @@ baked again.
 
 A bake that fails or is interrupted leaves its ID stale, whatever it stored
 before it stopped. When a bake finishes, each resource its previous bake stored
-and it didn't store again is removed, unless another bake stores it too.
+and it didn't store again is removed, unless another bake stores it too or its
+ID was baked by request. A bake that stores the resource while it's being
+removed keeps it: the resource is either removed whole or kept whole.
 
 ### Inputs
 

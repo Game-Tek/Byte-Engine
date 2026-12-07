@@ -75,7 +75,17 @@ pub trait WriteStorageBackend: Sync + Send {
 	/// Call [`ReadStorageBackend::list`] next to verify that the store is empty.
 	fn clear(&self) -> impl Future<Output = Result<(), String>>;
 
-	fn delete<'a>(&'a self, id: ResourceId<'a>) -> impl Future<Output = Result<(), String>> + 'a;
+	/// Deletes the resource `id`, its payload, and its records when `decide` returns `true` for its provenance record,
+	/// and returns whether it deleted. The decision and the delete are one write, so a resource stored under `id`
+	/// between them can't be lost. `decide` may change the record, and a record it keeps is written back. Pass
+	/// `&mut |_| true` to delete whatever the record holds.
+	///
+	/// Call [`ReadStorageBackend::read`] next to confirm the resource is gone.
+	fn delete<'a>(
+		&'a self,
+		id: ResourceId<'a>,
+		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
+	) -> impl Future<Output = Result<bool, String>> + 'a;
 
 	/// Reserves exact payload storage before a processor starts writing.
 	///
@@ -147,7 +157,8 @@ pub trait WriteStorageBackend: Sync + Send {
 	/// remembers nothing. No other change to the record lands between reading it and writing it back. `update` returns
 	/// whether it changed the record, and an unchanged record isn't written. A record it leaves empty is removed.
 	///
-	/// The record needs no resource with that ID. [`Self::delete`] removes it with the resource.
+	/// The record needs no resource with that ID. [`Self::delete`] removes it with the resource; decide there whether
+	/// a resource still has a reason to be stored, never here before a separate delete.
 	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String>;
 
 	/// Replaces development-time bake messages without creating a resource entry.
@@ -169,7 +180,11 @@ pub trait WriteStorageBackend: Sync + Send {
 /// The `DynWriteStorageBackend` trait provides object-safe resource authoring for runtime-selected storage.
 pub trait DynWriteStorageBackend: Send + Sync {
 	fn clear(&self) -> BoxedFuture<'_, Result<(), String>>;
-	fn delete<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<(), String>>;
+	fn delete<'a>(
+		&'a self,
+		id: ResourceId<'a>,
+		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
+	) -> BoxedFuture<'a, Result<bool, String>>;
 	fn begin_resource<'a>(&'a self, id: ResourceId<'_>, size: usize) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>>;
 	fn cpu_compression_policy(&self, resource: &ProcessedAsset) -> crate::resource::ResourceCompressionPolicy;
 	fn store<'a>(&'a self, resource: ProcessedAsset, data: &'a [u8]) -> BoxedFuture<'a, Result<SerializableResource, ()>>;
@@ -337,8 +352,12 @@ impl<T: WriteStorageBackend> DynWriteStorageBackend for T {
 		Box::pin(self.clear())
 	}
 
-	fn delete<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<(), String>> {
-		Box::pin(WriteStorageBackend::delete(self, id))
+	fn delete<'a>(
+		&'a self,
+		id: ResourceId<'a>,
+		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
+	) -> BoxedFuture<'a, Result<bool, String>> {
+		Box::pin(WriteStorageBackend::delete(self, id, decide))
 	}
 
 	fn begin_resource<'a>(&'a self, id: ResourceId<'_>, size: usize) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>> {

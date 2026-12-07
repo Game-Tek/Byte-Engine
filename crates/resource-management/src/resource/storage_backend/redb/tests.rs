@@ -185,6 +185,43 @@ async fn clear_removes_all_resources_and_keeps_each_storage_mode_reusable() {
 }
 
 #[crate::r#async::test]
+async fn a_delete_decides_on_the_record_as_the_last_store_left_it() {
+	// The decision a finished bake makes for a resource it no longer stores.
+	fn release(producer: &str) -> impl FnMut(&mut crate::asset::Provenance) -> bool + '_ {
+		move |record| {
+			record.producers.retain(|id| id != producer);
+			record.producers.is_empty()
+		}
+	}
+
+	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
+		let backend = backend_with_mode(storage_mode);
+		let id = crate::ResourceId::new("model.fbx#materials/0.variant");
+		// Two bakes store the resource, as when `other.fbx` stores it after `model.fbx` decided it no longer does.
+		for producer in ["model.fbx", "other.fbx"] {
+			let mut resource = ProcessedAsset::new(
+				id,
+				MockMaterialModel {
+					group: "opaque".into(),
+					tag: "variant".into(),
+				},
+			);
+			resource.set_producer(producer);
+			backend.store(resource, b"variant").await.unwrap();
+		}
+		assert!(!backend.delete(id, &mut release("model.fbx")).await.unwrap());
+		assert!(backend.read(id).await.is_some(), "a resource another bake stored stays");
+		assert_eq!(backend.read_provenance(id).unwrap().unwrap().producers(), ["other.fbx"]);
+
+		assert!(backend.delete(id, &mut release("other.fbx")).await.unwrap());
+		assert!(backend.read(id).await.is_none());
+		assert!(backend.read_provenance(id).unwrap().is_none());
+
+		std::fs::remove_dir_all(&backend.base_path).unwrap();
+	}
+}
+
+#[crate::r#async::test]
 async fn a_resource_stored_with_a_producer_is_tied_to_it_in_both_records() {
 	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
 		let backend = backend_with_mode(storage_mode);
@@ -526,7 +563,7 @@ async fn packed_replacements_reuse_copy_on_write_slots() {
 	assert_eq!(backing.as_slice(), b"last");
 	drop(backing);
 
-	backend.delete(id).await.unwrap();
+	backend.delete(id, &mut |_| true).await.unwrap();
 	backend
 		.store(
 			ProcessedAsset::new(
@@ -746,7 +783,7 @@ async fn queries_match_whole_values_of_the_latest_stored_properties() {
 	store_mock(&backend, "materials/c", material("opaque", "prop")).await;
 	store_mock(&backend, "materials/c", material("opaque", "hero")).await;
 	store_mock(&backend, "materials/d", material("opaque", "hero")).await;
-	backend.delete(crate::ResourceId::new("materials/d")).await.unwrap();
+	backend.delete(crate::ResourceId::new("materials/d"), &mut |_| true).await.unwrap();
 
 	let ids = async |query: Query| {
 		let mut ids = query_ids(&backend, query).await.0;
@@ -915,7 +952,7 @@ async fn references_are_stored_with_the_resource_and_removed_with_it() {
 	);
 
 	backend
-		.delete(crate::ResourceId::new("pipelines/replaced.pipeline"))
+		.delete(crate::ResourceId::new("pipelines/replaced.pipeline"), &mut |_| true)
 		.await
 		.unwrap();
 	assert_eq!(backend.references().unwrap().len(), 2);
@@ -956,7 +993,7 @@ async fn trace_round_trips_without_creating_a_resource_and_delete_clears_it() {
 	assert!(backend.read(id).await.is_none());
 	assert!(backend.list().await.unwrap().is_empty());
 
-	backend.delete(id).await.unwrap();
+	backend.delete(id, &mut |_| true).await.unwrap();
 
 	assert!(backend.read_trace(id).await.unwrap().is_empty());
 	assert!(backend.traces().unwrap().is_empty());

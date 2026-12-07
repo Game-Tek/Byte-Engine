@@ -250,14 +250,15 @@ main: fn(scene: Scene) -> void {
 
 	workgroup_barrier();
 	let surviving_count: u32 = atomic_load(surviving_triangles);
+	// Declare mesh output counts once for the group, including when every triangle was culled.
+	let output_vertices: u32 = when surviving_count == 0 { true => { 0 } false => { vertex_count } };
+	set_mesh_output_counts(output_vertices, surviving_count);
 	when surviving_count == 0 {
 		true => {
-			set_mesh_output_counts(0, 0);
 			return;
 		}
 		false => {}
 	}
-	set_mesh_output_counts(vertex_count, surviving_count);
 
 	when thread < vertex_count {
 		true => {

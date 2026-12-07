@@ -506,10 +506,13 @@ impl BEMAAssetHandler {
 			let Some((program, settings)) = program else {
 				return Ok(None);
 			};
-			let (shader, bytes) = context
-				.compile_shader(program, settings.name(shader_id.clone()))
-				.await
-				.map_err(compile_error)?;
+			let mut prepared = context.prepare_shader(program, &settings.name(shader_id.clone())).map_err(compile_error)?;
+			if let Some(producer) = generator.raster_producer() {
+				let producer = context.bake_dependency::<Shader>(producer).await?;
+				let producer = context.solve(producer).await.map_err(|error| compile_error(format!("{error:?}")))?;
+				prepared.link_fragment(producer.resource()).map_err(compile_error)?;
+			}
+			let (shader, bytes) = context.compile_prepared(&shader_id, prepared).await.map_err(compile_error)?;
 			store_model_owned(context, &shader_id, shader, bytes).await.map(Some)
 		};
 		let hit_shader = async {

@@ -58,8 +58,15 @@ impl<'p> Generator<'p> {
 		Some((binding.name, name, binding.write, binding.wrapped_element))
 	}
 
-	/// Reports whether an accessor selects one element from a declared buffer-member array.
-	pub(crate) fn hlsl_buffer_member_is_array(&self, member: &besl::NodeId) -> bool {
+	/// Distinguishes indexing an array of matrices from selecting a column of one matrix.
+	pub(crate) fn hlsl_member_is_array(&self, member: &besl::NodeId) -> bool {
+		let declaration = match self.program[member].node() {
+			besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => source,
+			_ => member,
+		};
+		if matches!(self.program[declaration].node(), besl::Nodes::Workgroup { count: Some(_), .. }) {
+			return true;
+		}
 		let Some((name, source)) = self.hlsl_buffer_member_reference(member) else {
 			return false;
 		};

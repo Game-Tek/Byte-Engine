@@ -27,6 +27,35 @@ pub(crate) use node_emitter::specialization_defines;
 
 pub(crate) use crate::shader::besl::evaluation::hlsl_narrow_element;
 
+/// Replaces fragment varying parameters with the producer's complete signature in register packing order.
+pub(crate) fn link_fragment_inputs(
+	source: &mut String,
+	inputs: &[crate::resources::shading::material::RasterVarying],
+	outputs: &[crate::resources::shading::material::RasterVarying],
+) {
+	const BEGIN: &str = "/*_besl_varying_begin*/";
+	const END: &str = "/*_besl_varying_end*/";
+	let Some(first) = source.find(BEGIN) else { return };
+	while let Some(start) = source.find(BEGIN) {
+		let end = start + source[start..].find(END).expect("Generated varying has an end marker.") + END.len();
+		source.replace_range(start..end, "");
+	}
+	let mut outputs: Vec<_> = outputs.iter().collect();
+	outputs.sort_by_key(|output| (output.per_primitive, output.location));
+	let mut parameters = String::new();
+	for output in outputs {
+		parameters.push_str(", ");
+		if output.per_primitive || is_integer_besl_type(&output.format) {
+			parameters.push_str("nointerpolation ");
+		}
+		let _ = write!(parameters, "{} ", Generator::translate_type(&output.format));
+		let input = inputs.iter().find(|input| input.link_name() == output.link_name());
+		Generator::identifier(input.map_or(output.name.as_str(), |input| input.name.as_str())).push_to(&mut parameters);
+		let _ = write!(parameters, " : TEXCOORD{}", output.location);
+	}
+	source.insert_str(first, &parameters);
+}
+
 /// Returns the array element DX12 can't store as a native structured-buffer element: a narrow element, which
 /// [`hlsl_narrow_element`] packs into words, or a `mat4x3f`, which needs row-major packing that a `StructuredBuffer`
 /// template argument doesn't carry, so it is wrapped in a struct with one `row_major` member named `value`.
@@ -249,6 +278,21 @@ mod tests {
 					"uint32_t previous=_besl_atomic_0(group_thread_index,4294967295,7);",
 					"_besl_atomic_1(group_thread_index,7,9);",
 				],
+				&[],
+			),
+			(
+				"workgroup-matrix-array",
+				r#"
+				cache: workgroup<mat4f, 8>;
+				matrices: descriptor<{ type: mat4f[], binding: 0, access: read }>;
+				results: descriptor<{ type: vec4f[], binding: 1, access: write }>;
+				main: fn () -> void {
+					let slot: u32 = thread_idx() % 8;
+					cache[slot] = matrices[slot];
+					results[slot] = cache[slot][2];
+				}
+				"#,
+				&["cache[slot]=besl_binding_matrices[slot];", "transpose(cache[slot])[2]"],
 				&[],
 			),
 			(

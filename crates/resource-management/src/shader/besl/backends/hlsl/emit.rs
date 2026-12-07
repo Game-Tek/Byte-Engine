@@ -88,6 +88,11 @@ impl<'p> Generator<'p> {
 			if program.text(*name) == besl::PIXEL_BUILTIN {
 				continue;
 			}
+			// A paired fragment bake replaces these complete parameter spans with the producer's layout.
+			let linkable = matches!(self.stage, Stages::Fragment) && program.text(*name) != besl::PRIMITIVE_INDEX_BUILTIN;
+			if linkable {
+				string.push_str("/*_besl_varying_begin*/");
+			}
 			if has_previous_parameter {
 				self.emit_separator(string);
 			}
@@ -123,6 +128,9 @@ impl<'p> Generator<'p> {
 				type_name,
 				Self::identifier(program.text(*name))
 			);
+			if linkable {
+				string.push_str("/*_besl_varying_end*/");
+			}
 			has_previous_parameter = true;
 		}
 

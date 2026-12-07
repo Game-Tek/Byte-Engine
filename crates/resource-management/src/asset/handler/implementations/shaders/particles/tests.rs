@@ -87,6 +87,7 @@ impl ShaderCompiler for LinkingCompiler {
 					id: id.to_string(),
 					stage: shader.stage(),
 					interface: ShaderInterface {
+						varyings: Vec::new(),
 						workgroup_size: None,
 						sets: Vec::new(),
 						ray_payload: None,

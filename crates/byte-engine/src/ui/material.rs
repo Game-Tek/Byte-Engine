@@ -90,6 +90,10 @@ impl UiShaderGenerator {
 }
 
 impl ProgramGenerator for UiShaderGenerator {
+	fn raster_producer(&self) -> Option<&str> {
+		Some("byte_engine/rendering/ui/ui-vertex.besl")
+	}
+
 	fn identity(&self) -> u64 {
 		use std::hash::{Hash as _, Hasher as _};
 

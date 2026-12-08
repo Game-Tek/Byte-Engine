@@ -245,6 +245,67 @@ impl CreateMessage<Transform> {
 	}
 }
 
+/// The `ParentedTransformationUpdate` struct places an entity relative to another one, so frames show it following
+/// its parent without the publisher knowing where the parent is shown.
+///
+/// [Anchors](crate::gameplay::Anchor) send it for you; send it yourself on the scope's
+/// `channel::<ParentedTransformationUpdate>()` only for attachments no anchor covers. Frames show the entity at its
+/// parent's shown transform composed with [`Self::local`], until an [`UnparentTransformation`] or a plain
+/// [`TransformationUpdate`] for it. Systems other than rendering, such as physics, don't follow parenting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParentedTransformationUpdate {
+	handle: Handle,
+	parent: Handle,
+	local: Transform,
+}
+
+impl ParentedTransformationUpdate {
+	/// Places `handle` at `local` in the space of `parent`.
+	pub const fn new(handle: Handle, parent: Handle, local: Transform) -> Self {
+		Self { handle, parent, local }
+	}
+
+	/// Returns the entity that follows its parent.
+	pub const fn handle(&self) -> Handle {
+		self.handle
+	}
+
+	/// Returns the entity followed.
+	pub const fn parent(&self) -> Handle {
+		self.parent
+	}
+
+	/// Returns the entity's transform in its parent's space.
+	pub const fn local(&self) -> &Transform {
+		&self.local
+	}
+}
+
+impl Message for ParentedTransformationUpdate {}
+
+/// The `UnparentTransformation` struct ends a [`ParentedTransformationUpdate`], so a detached entity stays where it
+/// was last shown instead of jumping to a stale world transform.
+///
+/// Anchors send it when they're deleted. Send it on the scope's `channel::<UnparentTransformation>()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnparentTransformation {
+	handle: Handle,
+}
+
+impl UnparentTransformation {
+	/// Ends the parenting of `handle`.
+	pub const fn new(handle: Handle) -> Self {
+		Self { handle }
+	}
+
+	/// Returns the entity that stops following its parent.
+	pub const fn handle(&self) -> Handle {
+		self.handle
+	}
+}
+
+impl Message for UnparentTransformation {}
+
 #[cfg(test)]
 mod tests {
 	use math::{Orientation, Point, Scale, UnitVector, WorldSpace};
@@ -309,6 +370,6 @@ use math::{Matrix, Orientation, Point, Scale};
 use maths_rs::mat::{MatScale as _, MatTranslate as _};
 
 use crate::{
-	core::factory::CreateMessage,
+	core::{factory::CreateMessage, handle::Handle, messaging::message::Message},
 	simulation::space::{Orientable, Positionable},
 };

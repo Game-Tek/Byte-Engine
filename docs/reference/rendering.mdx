@@ -164,6 +164,11 @@ animation steps once per frame.
 | Segment | Starts at the sample's stamp less one step, from the transform shown at that time, and reaches the sample one span later. Between the two, position and scale move linearly and orientation turns along the shorter arc. |
 | Same step | A later sample in the same step replaces the earlier one's target and keeps its segment. |
 | At rest | Past the end of its segment, a handle stays at its latest sample until its next update. |
+| Parented | A handle whose latest update is a parented transformation update is shown at its parent's shown transform composed with its local transform, in the same frame as its parent. A parent with no transform yet counts as the identity. |
+| Parented local | A parented handle's local transform isn't blended between samples, like poses: each frame shows the latest one read, so a target anchored to a bone matches the skinned mesh drawn under the same parent. |
+| Parent chains | A parent that is itself parented is resolved first, so a chain of parents moves together in the same frame. |
+| Unparenting | An unparent update, or a transformation update for the handle, ends its parenting. An unparent update leaves it at rest where it was last shown. |
+| Parent deleted | A handle whose parent is deleted stays at rest where it was last shown. |
 
 | Source | Result |
 | --- | --- |

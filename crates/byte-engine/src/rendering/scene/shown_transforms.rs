@@ -11,7 +11,7 @@ use crate::core::messaging::listener::{DefaultListener, Listener as _};
 use crate::core::messaging::message::DeleteMessage;
 use crate::core::messaging::message_bus::MessageScope;
 use crate::simulation::space::Transform;
-use crate::simulation::space::transform::TransformationUpdate;
+use crate::simulation::space::transform::{ParentedTransformationUpdate, TransformationUpdate, UnparentTransformation};
 use crate::simulation::time::MediaTime;
 use crate::simulation::time::Time;
 
@@ -26,14 +26,46 @@ const SPAN_LIMIT: MediaTime = MediaTime::from_ticks(MediaTime::TICKS_PER_SECOND 
 /// `crate::rendering::PipelineManager::prepare`. Read [`Self::changed`] in `prepare` to move what a manager
 /// already draws, and [`Self::get`] to place what it starts drawing.
 pub struct ShownTransforms {
-	/// The transform and deletion routes of every scene's scope. Handles are unique across scopes, so one timeline
-	/// per handle serves every scene.
-	listeners: smallvec::SmallVec<[(DefaultListener<TransformationUpdate>, DefaultListener<DeleteMessage>); 2]>,
+	/// The routes of every scene's scope. Handles are unique across scopes, so one timeline per handle serves every
+	/// scene.
+	routes: smallvec::SmallVec<[Routes; 2]>,
 	timelines: HashMap<Handle, Timeline>,
+	/// The handles shown relative to a parent. They're kept apart from `timelines` because their local transform
+	/// isn't blended: it follows the latest update, like the poses it usually comes from.
+	parented: HashMap<Handle, Parented>,
 	/// The handles whose shown transform may still change, so frames skip entities at rest.
 	moving: Vec<Handle>,
 	/// The transforms the last resolved frame changed, in no particular order.
 	changed: Vec<(Handle, Transform)>,
+	/// Counts resolved frames, so a parented handle can tell whether its parent moved in the frame being resolved.
+	frame: u64,
+	/// The handles deleted in this tick, kept so one pass releases the children of every deleted parent.
+	deleted: Vec<Handle>,
+	/// Scratch for the parented handles a frame resolves, kept to avoid allocating every frame.
+	keys: Vec<Handle>,
+}
+
+/// The `Routes` struct holds the listeners one scene's scope feeds shown transforms through.
+struct Routes {
+	transforms: DefaultListener<TransformationUpdate>,
+	parented: DefaultListener<ParentedTransformationUpdate>,
+	unparented: DefaultListener<UnparentTransformation>,
+	deletions: DefaultListener<DeleteMessage>,
+}
+
+/// The `Parented` struct keeps what a handle shown relative to a parent needs to follow it each frame.
+struct Parented {
+	parent: Handle,
+	local: Transform,
+	/// The transform the handle was last shown at, kept to place it at rest when its parenting ends.
+	shown: Transform,
+	/// Whether `local` or `parent` changed since the last resolved frame, so the frame shows it even if the parent
+	/// rests.
+	dirty: bool,
+	/// The resolved frame that last visited the handle, so a parent shared by many children resolves once.
+	visited_at: u64,
+	/// The resolved frame that last moved the handle, so its own parented children know to follow.
+	changed_at: u64,
 }
 
 impl ShownTransforms {
@@ -41,10 +73,14 @@ impl ShownTransforms {
 	/// [`Self::adopt`] once per tick.
 	pub(crate) fn new(world: &MessageScope) -> Self {
 		let mut transforms = Self {
-			listeners: smallvec::SmallVec::new(),
+			routes: smallvec::SmallVec::new(),
 			timelines: HashMap::default(),
+			parented: HashMap::default(),
 			moving: Vec::new(),
 			changed: Vec::new(),
+			frame: 0,
+			deleted: Vec::new(),
+			keys: Vec::new(),
 		};
 		transforms.follow(world);
 		transforms
@@ -52,10 +88,12 @@ impl ShownTransforms {
 
 	/// Subscribes to the transforms and deletions of `scene`, another scene's scope, too.
 	pub(crate) fn follow(&mut self, scene: &MessageScope) {
-		self.listeners.push((
-			scene.channel::<TransformationUpdate>().listener(),
-			scene.channel::<DeleteMessage>().listener(),
-		));
+		self.routes.push(Routes {
+			transforms: scene.channel::<TransformationUpdate>().listener(),
+			parented: scene.channel::<ParentedTransformationUpdate>().listener(),
+			unparented: scene.channel::<UnparentTransformation>().listener(),
+			deletions: scene.channel::<DeleteMessage>().listener(),
+		});
 	}
 
 	/// Keeps the transforms published by the step that ended at `time.elapsed()` and lasted `time.delta()` as that
@@ -70,21 +108,55 @@ impl ShownTransforms {
 	/// routes never hold back their publishers.
 	pub(crate) fn adopt(&mut self) {
 		self.read_transforms(None);
-		for (_, deletions) in &mut self.listeners {
-			while let Some(message) = deletions.read() {
-				self.timelines.remove(&message.into_handle());
+		let Self {
+			routes,
+			timelines,
+			parented,
+			deleted,
+			..
+		} = self;
+		for routes in routes.iter_mut() {
+			while let Some(message) = routes.deletions.read() {
+				let handle = message.into_handle();
+				timelines.remove(&handle);
+				if parented.is_empty() {
+					continue;
+				}
+				parented.remove(&handle);
+				deleted.push(handle);
 			}
+		}
+		// The children of a deleted parent rest where they were last shown.
+		if !deleted.is_empty() {
+			parented.retain(|handle, entry| {
+				if !deleted.contains(&entry.parent) {
+					return true;
+				}
+				rest(timelines, *handle, entry);
+				false
+			});
+			deleted.clear();
 		}
 	}
 
-	/// Drains the transform route as samples of the step `step` names, or as placements without one, and queues
-	/// every handle it touched for the next resolved frame.
+	/// Drains the transform routes: world transforms as samples of the step `step` names, or as placements without
+	/// one, then parented and unparent updates. Queues every handle it touched for the next resolved frame.
 	fn read_transforms(&mut self, step: Option<Time>) {
-		for (transforms, _) in &mut self.listeners {
-			while let Some(message) = transforms.read() {
+		let Self {
+			routes,
+			timelines,
+			parented,
+			moving,
+			..
+		} = self;
+		for routes in routes.iter_mut() {
+			while let Some(message) = routes.transforms.read() {
 				let handle = message.handle();
-				let timeline = self
-					.timelines
+				// A world transform ends the handle's parenting.
+				if !parented.is_empty() {
+					parented.remove(&handle);
+				}
+				let timeline = timelines
 					.entry(handle)
 					.and_modify(|timeline| match step {
 						Some(time) => timeline.sample(message.transform(), time.elapsed(), time.delta()),
@@ -92,7 +164,40 @@ impl ShownTransforms {
 					})
 					.or_insert_with(|| Timeline::new(message.transform(), step.map(|time| time.elapsed())));
 				if timeline.wake() {
-					self.moving.push(handle);
+					moving.push(handle);
+				}
+			}
+			while let Some(message) = routes.parented.read() {
+				let handle = message.handle();
+				// A handle already parented keeps its shown transform until the next frame resolves it.
+				if let Some(entry) = parented.get_mut(&handle) {
+					entry.parent = message.parent();
+					entry.local = message.local().clone();
+					entry.dirty = true;
+					continue;
+				}
+				// A new one is shown right away, so `get` places it before the next frame resolves.
+				let shown = match shown_of(timelines, parented, message.parent()) {
+					Some(parent) => parent.compose(message.local()),
+					None => message.local().clone(),
+				};
+				// A timeline left from before would show a world transform beside the parented one.
+				timelines.remove(&handle);
+				parented.insert(
+					handle,
+					Parented {
+						parent: message.parent(),
+						local: message.local().clone(),
+						shown,
+						dirty: true,
+						visited_at: 0,
+						changed_at: 0,
+					},
+				);
+			}
+			while let Some(message) = routes.unparented.read() {
+				if let Some(entry) = parented.remove(&message.handle()) {
+					rest(timelines, message.handle(), &entry);
 				}
 			}
 		}
@@ -101,17 +206,33 @@ impl ShownTransforms {
 	/// Moves every handle that isn't at rest to where it stands at `display_time`, and lists the new transforms in
 	/// [`Self::changed`].
 	pub(crate) fn resolve(&mut self, display_time: MediaTime) {
+		self.frame += 1;
+		let frame = self.frame;
 		self.changed.clear();
-		let (timelines, changed) = (&mut self.timelines, &mut self.changed);
+		let Self {
+			timelines,
+			parented,
+			moving,
+			changed,
+			keys,
+			..
+		} = self;
 		// A handle leaves the list once its latest sample is shown, or when it was deleted.
-		self.moving.retain(|handle| {
+		moving.retain(|handle| {
 			let Some(timeline) = timelines.get_mut(handle) else {
 				return false;
 			};
-			let (shown, moving) = timeline.show_at(display_time);
+			let (shown, moving) = timeline.show_at(display_time, frame);
 			changed.push((*handle, shown.clone()));
 			moving
 		});
+		// Parented handles follow the transforms their parents were shown at above, so the two never drift a frame
+		// apart.
+		keys.clear();
+		keys.extend(parented.keys().copied());
+		for handle in keys.iter() {
+			resolve_parented(*handle, frame, timelines, parented, changed);
+		}
 	}
 
 	/// Returns the transforms the frame being prepared changed: one entry per handle that moved, was placed, or
@@ -124,8 +245,69 @@ impl ShownTransforms {
 	///
 	/// A handle whose first transform arrived this tick is already shown at it.
 	pub fn get(&self, handle: Handle) -> Option<&Transform> {
-		self.timelines.get(&handle).map(Timeline::shown)
+		shown_of(&self.timelines, &self.parented, handle)
 	}
+}
+
+/// Returns the transform `handle` is shown at, whether it moves on its own or follows a parent.
+fn shown_of<'a>(
+	timelines: &'a HashMap<Handle, Timeline>,
+	parented: &'a HashMap<Handle, Parented>,
+	handle: Handle,
+) -> Option<&'a Transform> {
+	timelines
+		.get(&handle)
+		.map(Timeline::shown)
+		.or_else(|| parented.get(&handle).map(|entry| &entry.shown))
+}
+
+/// Ends the parenting of `handle`, resting it where it was last shown.
+fn rest(timelines: &mut HashMap<Handle, Timeline>, handle: Handle, entry: &Parented) {
+	timelines.insert(handle, Timeline::new(&entry.shown, None));
+}
+
+/// Shows the parented `handle` at its parent's transform of frame `frame` composed with its local transform, after
+/// resolving a parent that is parented too, so a chain moves together. Lists the handle in `changed` when it moved,
+/// and returns whether it did.
+///
+/// A parent with no transform yet counts as the identity. A cycle of parents ends where it closes, at the transform
+/// that handle was last shown at.
+fn resolve_parented(
+	handle: Handle,
+	frame: u64,
+	timelines: &HashMap<Handle, Timeline>,
+	parented: &mut HashMap<Handle, Parented>,
+	changed: &mut Vec<(Handle, Transform)>,
+) -> bool {
+	let Some(entry) = parented.get_mut(&handle) else {
+		return false;
+	};
+	if entry.visited_at == frame {
+		return entry.changed_at == frame;
+	}
+	// Marked before the parent resolves, so a cycle stops here.
+	entry.visited_at = frame;
+	let parent = entry.parent;
+	let parent_moved = match timelines.get(&parent) {
+		Some(timeline) => timeline.changed_at == frame,
+		None => resolve_parented(parent, frame, timelines, parented, changed),
+	};
+	let Some(entry) = parented.get(&handle) else {
+		return false;
+	};
+	if !entry.dirty && !parent_moved {
+		return false;
+	}
+	let shown = match shown_of(timelines, parented, parent) {
+		Some(parent) => parent.compose(&entry.local),
+		None => entry.local.clone(),
+	};
+	let entry = parented.get_mut(&handle).expect("the entry was read above");
+	entry.dirty = false;
+	entry.changed_at = frame;
+	entry.shown = shown;
+	changed.push((handle, entry.shown.clone()));
+	true
 }
 
 /// The `Timeline` struct keeps what one handle shows: the segment toward its latest sample and that sample's stamp.
@@ -137,6 +319,8 @@ struct Timeline {
 	shown: Transform,
 	/// Whether the handle is queued for the next resolved frame.
 	moving: bool,
+	/// The resolved frame that last showed the handle, so its parented children know when to follow.
+	changed_at: u64,
 }
 
 impl Timeline {
@@ -148,8 +332,9 @@ impl Timeline {
 
 	/// Shows the handle where it stands at `display_time`. Returns that transform and whether it still moves after
 	/// this frame, which it stops doing once its latest sample is shown.
-	fn show_at(&mut self, display_time: MediaTime) -> (&Transform, bool) {
+	fn show_at(&mut self, display_time: MediaTime, frame: u64) -> (&Transform, bool) {
 		self.shown = self.segment.at(display_time);
+		self.changed_at = frame;
 		self.moving = display_time < self.segment.end();
 		(&self.shown, self.moving)
 	}
@@ -166,6 +351,7 @@ impl Timeline {
 			stamp,
 			shown: transform.clone(),
 			moving: false,
+			changed_at: 0,
 		}
 	}
 
@@ -420,5 +606,141 @@ mod tests {
 		rig.world.channel::<DeleteMessage>().send(DeleteMessage::new(rig.handle));
 		assert_eq!(rig.frame(display(1, MediaTime::ZERO)), None);
 		assert!(rig.shown.get(rig.handle).is_none());
+	}
+
+	/// A parent the rig moves and a child anchored to it.
+	struct Family {
+		rig: Rig,
+		child: Handle,
+	}
+
+	impl Family {
+		fn new() -> Self {
+			Self {
+				rig: Rig::new(),
+				child: Handle::new(),
+			}
+		}
+
+		/// Places the child `x` along the parent's x axis.
+		fn parent(&self, x: f32) {
+			self.rig
+				.world
+				.channel::<ParentedTransformationUpdate>()
+				.send(ParentedTransformationUpdate::new(self.child, self.rig.handle, at(x)));
+		}
+
+		/// The child's x the frame at `display_time` shows, or `None` when the frame didn't change it.
+		fn frame(&mut self, display_time: MediaTime) -> Option<f32> {
+			self.rig.frame(display_time);
+			self.rig
+				.shown
+				.changed()
+				.iter()
+				.find(|(handle, _)| *handle == self.child)
+				.map(|(_, transform)| transform.get_position().x())
+		}
+
+		fn shown(&self) -> Option<f32> {
+			self.rig.shown.get(self.child).map(|transform| transform.get_position().x())
+		}
+	}
+
+	#[test]
+	fn a_parented_handle_follows_its_parents_shown_transform_in_the_same_frame() {
+		let mut family = Family::new();
+		family.rig.sample(1, 0.0);
+		family.parent(1.0);
+		family.rig.sample(2, 2.0);
+		assert_eq!(family.shown(), Some(1.0));
+
+		assert!(close(family.frame(display(2, MediaTime::ZERO)), 1.0));
+		assert!(close(family.frame(display(2, STEP / 2)), 2.0));
+		assert!(close(family.frame(display(2, STEP)), 3.0));
+		// Both rest: neither changes.
+		assert_eq!(family.frame(display(2, STEP * 2)), None);
+	}
+
+	#[test]
+	fn a_parented_local_is_shown_at_once_without_blending() {
+		let mut family = Family::new();
+		family.rig.place(10.0);
+		family.parent(1.0);
+		assert!(close(family.frame(display(1, MediaTime::ZERO)), 11.0));
+
+		// A new local in a step shows whole in the next frame, though the parent rests.
+		family.parent(5.0);
+		family.rig.shown.step(Time::new(steps(2), STEP));
+		assert!(close(family.frame(display(2, MediaTime::ZERO)), 15.0));
+		assert_eq!(family.frame(display(2, STEP / 2)), None);
+	}
+
+	#[test]
+	fn unparenting_rests_where_last_shown_and_a_world_transform_detaches_too() {
+		let mut family = Family::new();
+		family.rig.place(10.0);
+		family.parent(1.0);
+		family.frame(display(1, MediaTime::ZERO));
+		family
+			.rig
+			.world
+			.channel::<UnparentTransformation>()
+			.send(UnparentTransformation::new(family.child));
+		family.rig.place(20.0);
+		assert_eq!(family.frame(display(1, STEP)), None);
+		assert_eq!(family.shown(), Some(11.0));
+
+		family.parent(1.0);
+		family.frame(display(1, STEP));
+		family
+			.rig
+			.world
+			.channel::<TransformationUpdate>()
+			.send(TransformationUpdate::new(family.child, at(-3.0)));
+		family.rig.place(30.0);
+		assert!(close(family.frame(display(1, STEP * 2)), -3.0));
+	}
+
+	#[test]
+	fn a_deleted_parent_leaves_its_child_at_rest_where_last_shown() {
+		let mut family = Family::new();
+		family.rig.place(10.0);
+		family.parent(1.0);
+		family.frame(display(1, MediaTime::ZERO));
+
+		family
+			.rig
+			.world
+			.channel::<DeleteMessage>()
+			.send(DeleteMessage::new(family.rig.handle));
+		assert_eq!(family.frame(display(1, STEP)), None);
+		assert_eq!(family.shown(), Some(11.0));
+	}
+
+	#[test]
+	fn a_chain_of_parents_moves_together_in_the_same_frame() {
+		let mut family = Family::new();
+		let grandchild = Handle::new();
+		family.rig.place(10.0);
+		family.parent(1.0);
+		family
+			.rig
+			.world
+			.channel::<ParentedTransformationUpdate>()
+			.send(ParentedTransformationUpdate::new(grandchild, family.child, at(1.0)));
+		family.frame(display(1, MediaTime::ZERO));
+		let grandchild_x = |family: &Family| family.rig.shown.get(grandchild).map(|transform| transform.get_position().x());
+		assert_eq!(grandchild_x(&family), Some(12.0));
+
+		// A new local moves the child as it's read, so its own child follows in the same frame.
+		family.parent(4.0);
+		family.frame(display(1, STEP));
+		assert_eq!(family.shown(), Some(14.0));
+		assert_eq!(grandchild_x(&family), Some(15.0));
+		// A moving grandparent moves the whole chain in the same frame.
+		family.rig.place(20.0);
+		family.frame(display(1, STEP * 2));
+		assert_eq!(family.shown(), Some(24.0));
+		assert_eq!(grandchild_x(&family), Some(25.0));
 	}
 }

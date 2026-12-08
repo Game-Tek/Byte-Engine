@@ -99,8 +99,29 @@ A transform is a world location, scale, and orientation.
 | Interpolation | Position and scale interpolate linearly, orientation along the shorter arc. |
 | Update | A transformation update is a creation message carrying a transform under the entity's handle, on the world's transform route. Creation and replacement travel on that one route. |
 | Shown | Frames show an update read during a simulation step as a sample and any other update as a placement; see [shown transforms](/docs/reference/rendering#shown-transforms). |
-| Hierarchy | None. A transform is always a world transform. |
+| Hierarchy | A transformation update is always a world transform. A parented transformation update carries a parent handle and a transform local to the parent instead; an unparent update ends it. See [anchors](#anchors) for the usual way to send them. |
 | Poses | A pose update carries an entity's global affine transforms, one per skeleton node, on the world's pose route, in headed builds only. |
+
+## Anchors
+
+An anchor attaches one thing, its target, to another, its source, so the target
+follows the source wherever it moves. It's an entity of its own, created on the
+world scope with a source, a target, and an offset.
+
+| Field | Value |
+| --- | --- |
+| Source | What the target follows: an entity's handle, or a [bone](/docs/reference/animation#bone-anchors) of an animated entity. |
+| Target | The handle of the entity that follows. |
+| Offset | The target's transform relative to the source. The identity by default. |
+
+| Rule | Behavior |
+| --- | --- |
+| Systems | The system that understands an anchor's source kind adopts it: the anchor system adopts entity sources, the [animation system](/docs/reference/animation#bone-anchors) bone sources. An anchor no running system understands does nothing. |
+| Entity source | The anchor system posts one parented transformation update when it adopts the anchor, with the source as the parent and the offset as the local transform, and again when the anchor is created again under its handle. |
+| Removal | Deleting the anchor posts an unparent update for its target, which then stays where it was last shown until its next transformation update. |
+| Source or target deleted | The anchor stops posting. A target whose source was deleted stays where it was last shown. Neither deletion deletes the anchor's other side. |
+| Several anchors | A target follows the parented transformation update read last. Delete an anchor before anchoring its target elsewhere. |
+| Shown | Frames show a parented target at its parent's shown transform composed with its local transform; see [shown transforms](/docs/reference/rendering#shown-transforms). Other systems, such as physics, don't follow parenting. |
 
 ## Names
 

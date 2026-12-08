@@ -582,6 +582,7 @@ whose initial clip is resident, and an event update for each event it
 | Pose update | The world's pose route, in headed builds only. | The global transform of every canonical skeleton node, in node order, after the look chain: an affine matrix of three rows and four columns, scale applied first, then rotation, then translation. |
 | Root motion update | The world's root motion route. | The step's root motion delta, in the entity's object space, and the state playing after the step. An animator without root motion settings carries the identity delta. |
 | Event update | The world's animation event route. | The event's name identifier, the state whose clip fired it, and its [weight](#events). An animator's event updates follow its root motion update, in the order it fired them. |
+| Parented transformation update | The world's parented transform route. | One per [bone anchor](#bone-anchors), after every animator's updates. |
 
 The system never moves an entity: applying root motion to a transform is up to
 the code that owns the entity.
@@ -774,6 +775,22 @@ released.
 | Release | The chain stops turning at once. The next target starts the easing over. |
 | Root motion | The look chain never changes the root motion delta. |
 
+### Bone anchors
+
+A bone anchor is an [anchor](/docs/reference/world#anchors) whose source is a
+node of an animator's canonical skeleton: the animator's entity and a node
+name. Its target follows that node as the animator poses it, like a weapon held
+in a hand.
+
+| Rule | Behavior |
+| --- | --- |
+| Adoption | The animation system adopts bone anchors created on its world scope at the start of its next step, like animators. Creating one again under its handle replaces it. |
+| Node | The name resolves against the canonical skeleton of the animator on the source entity once that skeleton is resident, and again when a replaced animator plays another graph. It must name exactly one node. |
+| Posting | Every step posts a parented transformation update for each bone anchor whose animator posted a pose, after every animator's updates. The parent is the animator's entity, and the local transform is the node's global transform, decomposed into position, scale, and orientation, composed with the anchor's offset. Updates are posted in headless builds too. |
+| Shear | A node's global transform that shears, from non-uniform scale under rotation, loses its shear in the decomposition. |
+| No animator | An anchor whose source entity has no animator, or one that posted no pose yet, posts nothing. |
+| Removal | Deleting the anchor posts an unparent update for its target. Deleting the source or target entity stops the anchor without one. |
+
 ### Errors
 
 | Error | Cause | Result |
@@ -783,6 +800,7 @@ released.
 | `LookChainOutOfOrder` | A look chain node doesn't descend from the node before it. | The animator is rejected. |
 | `InvalidLookChain` | The chain is empty, or a share, limit, or response is out of range. | The animator is rejected. |
 | `MatchNodeNotFound`, `DuplicateMatchNodeName` | A motion database's root or feature node name is absent from or ambiguous in the canonical skeleton. | The animator is rejected when it first enters the matched state. |
+| `BoneAnchorNodeNotFound`, `DuplicateBoneAnchorNodeName` | A bone anchor's node name is absent from or ambiguous in the canonical skeleton. | The anchor is rejected, reported once, and posts nothing until it's created again or its animator plays another graph. |
 | `StateFromDifferentGraph` | A request names a state of another graph. | The request is discarded. |
 
 ## Clip pool

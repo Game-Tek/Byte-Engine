@@ -21,9 +21,11 @@
 //! ## One-way conversions
 //!
 //! The crate does not decompose a [`Matrix`] into an [`Orientation`], [`UnitVector`], or axis and
-//! angle. A matrix can also contain translation, scale, shear, or projection state, so those
-//! conversions need validation and choices that the current API does not make. Retain the source
-//! [`Orientation`], [`UnitVector`], or axis and angle if you will need it after building a matrix.
+//! angle. A matrix can also contain projection state, so those conversions need validation and
+//! choices that the current API does not make. Retain the source [`Orientation`], [`UnitVector`], or
+//! axis and angle if you will need it after building a matrix. An [`AffineMatrix`] built from a
+//! scale, rotation, and translation splits back into them with
+//! [`AffineMatrix::to_scale_rotation_translation`], which drops any shear.
 //! The crate also does not extract an axis and angle from an [`Orientation`].
 
 mod affine;

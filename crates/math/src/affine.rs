@@ -1,6 +1,6 @@
 use std::ops::Mul;
 
-use maths_rs::Mat34f;
+use maths_rs::{Mat3f, Mat34f, Quatf};
 
 use crate::serialization::serialize_as_array;
 use crate::{Matrix, Orientation, Scale, UnitVector, Vector};
@@ -45,6 +45,33 @@ impl AffineMatrix {
 			scaled(z, scale.z()),
 			translation.to_array(),
 		])
+	}
+
+	/// Splits the transform back into the scale, rotation, and translation
+	/// [`Self::from_scale_rotation_translation`] builds it from, for code that needs a skeleton node's pose as a
+	/// scene transform, like attaching an entity to a bone.
+	///
+	/// A mirroring basis puts the mirror on the x scale. A basis that shears, which composing non-uniform scales with
+	/// rotations makes, loses its shear: the rotation is the one nearest the normalized basis. Returns `None` when a
+	/// basis column has zero or non-finite length.
+	pub fn to_scale_rotation_translation<Space>(self) -> Option<(Scale, Orientation, Vector<Space>)> {
+		let [x, y, z, translation] = self.columns.map(Vector::<Space>::from_array);
+		let (mut sx, sy, sz) = (x.length(), y.length(), z.length());
+		if !(sx.is_normal() && sy.is_normal() && sz.is_normal()) {
+			return None;
+		}
+		// A negative determinant means the basis mirrors; flipping x leaves a proper rotation.
+		if x.dot(y.cross(z)) < 0.0 {
+			sx = -sx;
+		}
+		let basis = Self::from_columns([
+			(x * sx.recip()).to_array(),
+			(y * sy.recip()).to_array(),
+			(z * sz.recip()).to_array(),
+			[0.0; 3],
+		]);
+		let rotation = Orientation::try_from_maths(Quatf::from_matrix(Mat3f::from(basis.into_matrix()))).ok()?;
+		Some((Scale::new(sx, sy, sz), rotation, translation))
 	}
 
 	/// Returns whether every component is finite.
@@ -157,6 +184,39 @@ mod tests {
 				"component {index}: {affine} != {expected}"
 			);
 		}
+	}
+
+	#[test]
+	fn decomposition_recovers_the_scale_rotation_and_translation_it_was_built_from() {
+		use crate::{Orientation, Scale, Vector, WorldSpace};
+
+		// Rotations near a half turn about each axis exercise every branch of the conversion.
+		for rotation_vector in [
+			[0.3, -1.1, 0.7],
+			[3.1, 0.0, 0.1],
+			[0.0, 3.1, 0.1],
+			[0.1, 0.0, 3.1],
+			[0.0, 0.0, 0.0],
+		] {
+			let [a, b, c] = rotation_vector;
+			let rotation = Orientation::try_from_rotation_vector(Vector::<WorldSpace>::new(a, b, c)).unwrap();
+			for scale in [Scale::new(2.0, 0.5, 1.5), Scale::new(-1.0, 1.0, 1.0)] {
+				let translation = Vector::<WorldSpace>::new(1.0, -2.0, 3.0);
+				let matrix = AffineMatrix::from_scale_rotation_translation(scale, rotation, translation);
+
+				let (s, r, t) = matrix.to_scale_rotation_translation::<WorldSpace>().unwrap();
+				let rebuilt = AffineMatrix::from_scale_rotation_translation(s, r, t);
+				for (rebuilt, original) in rebuilt.columns().iter().flatten().zip(matrix.columns().iter().flatten()) {
+					assert!((rebuilt - original).abs() < 1.0e-5, "{rotation_vector:?} {scale:?}");
+				}
+				assert!((r.dot(rotation).abs() - 1.0).abs() < 1.0e-5 || scale.x() < 0.0);
+			}
+		}
+		assert!(
+			AffineMatrix::from_columns([[0.0; 3]; 4])
+				.to_scale_rotation_translation::<WorldSpace>()
+				.is_none()
+		);
 	}
 
 	#[test]

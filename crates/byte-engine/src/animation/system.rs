@@ -30,7 +30,11 @@ use crate::{
 		messaging::publisher::Publisher,
 		messaging::targeted_message::TargetedMessagePublisher,
 	},
-	simulation::time::Time,
+	gameplay::Anchor,
+	simulation::{
+		space::{ParentedTransformationUpdate, Transform, UnparentTransformation},
+		time::Time,
+	},
 };
 
 /// The `Animator` struct is the request to play one graph on one entity, created through the world under the handle
@@ -78,6 +82,78 @@ impl Animator {
 pub struct AnimationGraphId(std::num::NonZeroU64);
 
 const _: () = assert!(size_of::<Option<AnimationGraphId>>() == size_of::<u64>());
+
+/// The `Bone` struct is the source side of an [`Anchor`] that follows a node of an animated entity's skeleton, like a
+/// weapon held in a hand.
+///
+/// Create the anchor on the world scope with `world.create(Anchor::new(Bone::new(character, "RightHand"), weapon))`.
+/// The [`AnimationSystem`] adopts it and keeps the weapon on the node as the character's animator poses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bone {
+	owner: Handle,
+	name: &'static str,
+}
+
+impl Bone {
+	/// Names the node `name` of the skeleton the animator on `owner` poses.
+	pub const fn new(owner: Handle, name: &'static str) -> Self {
+		Self { owner, name }
+	}
+
+	/// Returns the animated entity.
+	pub const fn owner(&self) -> Handle {
+		self.owner
+	}
+
+	/// Returns the node's name.
+	pub const fn name(&self) -> &'static str {
+		self.name
+	}
+}
+
+/// The `BoneAnchorError` enum says why a bone anchor was rejected, so the report names the anchor's node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoneAnchorError {
+	/// No node of the canonical skeleton has the name.
+	BoneAnchorNodeNotFound { name: &'static str },
+	/// Several nodes of the canonical skeleton have the name.
+	DuplicateBoneAnchorNodeName { name: &'static str },
+}
+
+impl std::fmt::Display for BoneAnchorError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::BoneAnchorNodeNotFound { name } => write!(
+				formatter,
+				"Bone anchor node `{name}` was not found. The most likely cause is a node name that differs from the one in the animator's canonical skeleton, the skeleton of its graph's initial clip."
+			),
+			Self::DuplicateBoneAnchorNodeName { name } => write!(
+				formatter,
+				"Bone anchor node `{name}` is ambiguous. The most likely cause is a canonical skeleton with several nodes of that name, which the source file should rename."
+			),
+		}
+	}
+}
+
+impl std::error::Error for BoneAnchorError {}
+
+impl BoneAnchorError {
+	/// Names why `name` found no single node.
+	fn from_lookup(lookup: crate::animation::math::NodeLookup, name: &'static str) -> Self {
+		match lookup {
+			crate::animation::math::NodeLookup::Missing => Self::BoneAnchorNodeNotFound { name },
+			crate::animation::math::NodeLookup::Duplicate => Self::DuplicateBoneAnchorNodeName { name },
+		}
+	}
+}
+
+/// The `BoneAnchorSlot` struct keeps one adopted bone anchor and the node its name resolved to.
+struct BoneAnchorSlot {
+	anchor: Anchor<Bone, Handle>,
+	/// The node the name resolved to in the canonical skeleton of the graph it names, or `None` when the name was
+	/// rejected there. A different graph, after the owner's animator is replaced, resolves it again.
+	node: Option<(std::num::NonZeroU64, Option<u32>)>,
+}
 
 /// The `RootMotionUpdate` struct carries the root motion a step extracted for one animator, for the code that owns
 /// the entity to move it by. The system never moves an entity itself.
@@ -189,7 +265,8 @@ impl TargetedMessagePublisher<Option<LookTarget>> for MessageScope {
 /// Create it with [`Self::new`] before the animators it must play and [register](Self::register) their graphs, then
 /// call [`Self::step`] once per frame after your requests for that frame and before the systems that read
 /// transforms, such as [`Physics::step`](crate::simulation::physics::Physics::step). Read what each animator plays, and the root
-/// motion to move it by, from the [`RootMotionUpdate`] each step posts.
+/// motion to move it by, from the [`RootMotionUpdate`] each step posts. Attach entities to an animator's nodes with an
+/// [`Anchor`] whose source is a [`Bone`]; the system keeps them on the node as it poses it.
 pub struct AnimationSystem {
 	pool: AnimationPool,
 	/// The graphs the system plays, which it lends its players every step.
@@ -212,6 +289,11 @@ pub struct AnimationSystem {
 	player_indices: std::collections::HashMap<Handle, usize>,
 	/// Each DDS writer's owner to its index in `streams`.
 	stream_indices: std::collections::HashMap<Handle, usize>,
+	bone_anchor_creations: DefaultListener<CreateMessage<Anchor<Bone, Handle>>>,
+	parented: DefaultChannel<ParentedTransformationUpdate>,
+	unparented: DefaultChannel<UnparentTransformation>,
+	/// Each bone anchor, by its handle.
+	bone_anchors: utils::hash::HashMap<Handle, BoneAnchorSlot>,
 }
 
 impl AnimationSystem {
@@ -253,6 +335,10 @@ impl AnimationSystem {
 			players: Vec::new(),
 			player_indices: std::collections::HashMap::new(),
 			stream_indices: std::collections::HashMap::new(),
+			bone_anchor_creations: scope.factory().listener(),
+			parented: scope.channel::<ParentedTransformationUpdate>(),
+			unparented: scope.channel::<UnparentTransformation>(),
+			bone_anchors: utils::hash::HashMap::default(),
 		}
 	}
 
@@ -276,6 +362,7 @@ impl AnimationSystem {
 		self.adopt_streams();
 		self.retire_deleted();
 		self.adopt_created();
+		self.adopt_bone_anchors();
 		self.apply_requests();
 		// Submit queued clip loads and admit completed animations once for this step.
 		self.pool.update();
@@ -307,6 +394,69 @@ impl AnimationSystem {
 				});
 			}
 		}
+		self.post_bone_anchors();
+	}
+
+	/// Posts where each bone anchor's target sits relative to its owner, from the pose the owner's animator posted
+	/// this step. Anchors resolve their node the first time their owner's canonical skeleton is resident.
+	fn post_bone_anchors(&mut self) {
+		for slot in self.bone_anchors.values_mut() {
+			let bone = *slot.anchor.source();
+			let Some(&index) = self.player_indices.get(&bone.owner) else {
+				continue;
+			};
+			let player = &self.players[index];
+			let Some(pose) = player.pose() else {
+				continue;
+			};
+			let graph = player.graph_id();
+			let node = match slot.node {
+				Some((resolved, node)) if resolved == graph => node,
+				_ => {
+					let skeleton = self
+						.graphs
+						.iter()
+						.find(|known| known.id() == graph)
+						.expect("a posing player's graph is registered")
+						.canonical_skeleton();
+					let node = crate::animation::math::unique_node(skeleton, bone.name)
+						.map(|node| node as u32)
+						.map_err(|lookup| BoneAnchorError::from_lookup(lookup, bone.name))
+						.inspect_err(|error| log::error!("A bone anchor was rejected and posts nothing: {error}"))
+						.ok();
+					slot.node = Some((graph, node));
+					node
+				}
+			};
+			let Some(node) = node else {
+				continue;
+			};
+			let Some((scale, rotation, translation)) =
+				pose.global_pose[node as usize].to_scale_rotation_translation::<math::WorldSpace>()
+			else {
+				// A node scaled to nothing has no orientation to follow; the target keeps its last placement.
+				continue;
+			};
+			let bone_transform = Transform::new(math::Point::origin() + translation, scale, rotation);
+			self.parented.send(ParentedTransformationUpdate::new(
+				*slot.anchor.target(),
+				bone.owner,
+				bone_transform.compose(slot.anchor.offset()),
+			));
+		}
+	}
+
+	/// Adopts the bone anchors created since the last step; one created again under its handle replaces the
+	/// previous one.
+	fn adopt_bone_anchors(&mut self) {
+		while let Some(created) = self.bone_anchor_creations.read() {
+			let handle = created.handle();
+			let slot = BoneAnchorSlot {
+				anchor: created.into_data(),
+				node: None,
+			};
+			self.bone_anchors.insert(handle, slot);
+		}
 	}
 
 	fn index_of(&self, handle: Handle) -> Option<usize> {
@@ -325,6 +475,10 @@ impl AnimationSystem {
 	fn retire_deleted(&mut self) {
 		while let Some(deletion) = self.deletions.read() {
 			let deleted = *deletion.handle();
+			let sides = |slot: &BoneAnchorSlot| (slot.anchor.source().owner, *slot.anchor.target());
+			if let Some(target) = crate::gameplay::anchor::retire_anchors(&mut self.bone_anchors, deleted, sides) {
+				self.unparented.send(UnparentTransformation::new(target));
+			}
 			if let Some(index) = self.index_of(deleted) {
 				self.handles.swap_remove(index);
 				self.players.swap_remove(index);
@@ -807,5 +961,125 @@ mod tests {
 		scope.channel::<DeleteMessage>().send(DeleteMessage::new(entity));
 		system.step(frame(7), &mut alley);
 		assert!(root_motion.to_vec().iter().all(|update| update.handle() != entity));
+	}
+
+	/// Packs a clip over a skeleton of a moving root, a `hand` one unit above it, and two nodes named `twin`.
+	fn armed_clip() -> PackedAnimationData {
+		let hand = LocalTransform {
+			translation: math::Vector::new(0.0, 1.0, 0.0),
+			..LocalTransform::identity()
+		};
+		PackedAnimationData::from_resource(Animation {
+			name: Some("armed".into()),
+			skeleton: Reference::in_memory(
+				"armed.skeleton",
+				Skeleton {
+					nodes: vec![
+						test_node(Some("root"), None, LocalTransform::identity()),
+						test_node(Some("hand"), Some(0), hand),
+						test_node(Some("twin"), Some(0), LocalTransform::identity()),
+						test_node(Some("twin"), Some(0), LocalTransform::identity()),
+					],
+					root_bone: None,
+				},
+			),
+			duration: 1.0,
+			frame_rate: Some(10.0),
+			tracks: vec![NodeTrack {
+				node: 0,
+				translation: Some(TranslationCurve::Linear {
+					times: vec![0.0, 1.0],
+					values: vec![math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(1.0, 0.0, 0.0)],
+				}),
+				rotation: None,
+				scale: None,
+			}],
+			root_displacement: None,
+			events: Vec::new(),
+		})
+	}
+
+	/// A system playing [`armed_clip`] on one animator, and the routes bone anchors post on.
+	struct AnchorRig {
+		scope: MessageScope,
+		system: AnimationSystem,
+		owner: Handle,
+		parented: DefaultListener<ParentedTransformationUpdate>,
+		unparented: DefaultListener<UnparentTransformation>,
+		alley: Alley,
+		tick: u32,
+	}
+
+	impl AnchorRig {
+		fn new() -> Self {
+			let scope = MessageScope::standalone("bone anchors");
+			let clip = armed_clip();
+			let mut pool = AnimationPool::detached(clip.resident_bytes());
+			pool.admit("armed.animation".into(), clip);
+			let builder = AnimationGraph::builder();
+			let armed = builder.state("armed").with(AnimationClip::looping("armed.animation"));
+			let mut system = AnimationSystem::with_pool(&scope, pool);
+			let graph = system.register(builder.build(armed).expect("graph builds"));
+			let owner = scope.create(Animator::new(graph)).handle();
+			Self {
+				parented: scope.channel::<ParentedTransformationUpdate>().listener(),
+				unparented: scope.channel::<UnparentTransformation>().listener(),
+				scope,
+				system,
+				owner,
+				alley: Alley::new(),
+				tick: 0,
+			}
+		}
+
+		fn step(&mut self) -> Vec<ParentedTransformationUpdate> {
+			self.tick += 1;
+			self.system.step(frame(self.tick), &mut self.alley);
+			self.parented.to_vec()
+		}
+	}
+
+	#[test]
+	fn a_bone_anchor_posts_its_node_composed_with_its_offset_relative_to_the_owner() {
+		let mut rig = AnchorRig::new();
+		let weapon = Handle::new();
+		let offset = Transform::from_position(math::Point::new(0.0, 0.0, 2.0));
+		let anchor = rig
+			.scope
+			.create(Anchor::new(Bone::new(rig.owner, "hand"), weapon).with_offset(offset))
+			.handle();
+		// An entity anchor is the anchor system's, not the animation system's.
+		rig.scope.create(Anchor::new(rig.owner, Handle::new()));
+		rig.step();
+		let posted = rig.step();
+		let [update] = posted.as_slice() else {
+			panic!("one update per bone anchor: {posted:?}");
+		};
+		assert_eq!((update.handle(), update.parent()), (weapon, rig.owner));
+		let position = update.local().get_position();
+		// The root moves one unit per second along x, and two steps of a tenth have played.
+		math::assert_float_eq!(position.x(), 0.2);
+		math::assert_float_eq!(position.y(), 1.0);
+		math::assert_float_eq!(position.z(), 2.0);
+
+		// Deleting the anchor unparents its target; deleting the owner of another one stops it quietly.
+		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(anchor));
+		assert!(rig.step().is_empty());
+		assert_eq!(rig.unparented.to_vec(), [UnparentTransformation::new(weapon)]);
+		rig.scope.create(Anchor::new(Bone::new(rig.owner, "root"), weapon));
+		assert_eq!(rig.step().len(), 1);
+		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(rig.owner));
+		assert!(rig.step().is_empty());
+		assert!(rig.unparented.to_vec().is_empty());
+	}
+
+	#[test]
+	fn a_bone_anchor_naming_a_missing_or_ambiguous_node_posts_nothing() {
+		let mut rig = AnchorRig::new();
+		rig.scope.create(Anchor::new(Bone::new(rig.owner, "tail"), Handle::new()));
+		rig.scope.create(Anchor::new(Bone::new(rig.owner, "twin"), Handle::new()));
+		rig.step();
+		assert!(rig.step().is_empty());
+		assert!(rig.step().is_empty());
 	}
 }

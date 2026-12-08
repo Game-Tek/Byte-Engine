@@ -121,6 +121,12 @@ impl AnimationGraph {
 		}
 	}
 
+	/// Returns the canonical skeleton every clip of the graph maps onto, for settings outside the graph that name its
+	/// nodes, like bone anchors. Call it only once a player of the graph posed, since the graph binds before.
+	pub(crate) fn canonical_skeleton(&self) -> &Skeleton {
+		&self.bound().skeleton
+	}
+
 	/// Returns the graph's binding, which [`Self::bind`] made before any player could start.
 	pub(super) fn bound(&self) -> &GraphBinding {
 		self.binding

@@ -14,5 +14,5 @@ pub mod transformable;
 pub use orientable::Orientable;
 pub use positionable::Positionable;
 pub use scalable::Scalable;
-pub use transform::{Transform, TransformationUpdate};
+pub use transform::{ParentedTransformationUpdate, Transform, TransformationUpdate, UnparentTransformation};
 pub use transformable::Transformable;

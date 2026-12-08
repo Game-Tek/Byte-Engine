@@ -982,6 +982,11 @@ impl AnimationGraphPlayer {
 		self.ready().map_or(&[], |ready| ready.pose.events())
 	}
 
+	/// Returns the ID of the graph the player plays, so its owner can find the graph to lend it.
+	pub(crate) const fn graph_id(&self) -> std::num::NonZeroU64 {
+		self.graph
+	}
+
 	/// Returns the latest advance's pose, or [`None`] while the initial clip loads asynchronously.
 	///
 	/// Keep the renderable's existing pose until a pose arrives.

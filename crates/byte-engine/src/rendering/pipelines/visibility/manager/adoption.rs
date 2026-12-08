@@ -117,8 +117,7 @@ impl VisibilityPipelineManager {
 					);
 				}
 				VisibilityLoaderEvent::MaterialUnavailable { index } => {
-					self.availability.set_key_available(&Availability::Material(index), false);
-					materials_changed = true;
+					materials_changed |= self.readiness.set_material_drawable(index, false);
 				}
 				VisibilityLoaderEvent::TextureReady(texture) => materials_changed |= self.adopt_texture(frame, texture),
 				VisibilityLoaderEvent::LightmapReady(lightmap) => {
@@ -255,16 +254,9 @@ impl VisibilityPipelineManager {
 		}
 		// Decals name their images by ID, and a material may have loaded one before any decal asked for it.
 		self.resident_textures.insert(id, index);
-		let texture = self.availability.get_or_insert(Availability::Texture(index), false);
-		// A finer image replacing a coarse one changes no material's readiness, so the material lists stay.
-		if self.availability.is_ready(texture) {
-			return false;
-		}
-		self.availability.set_available(texture, true);
-		self.loaded_materials
-			.iter()
-			.flatten()
-			.any(|material| material.texture_indices.contains(&index))
+		// A finer image replacing a coarse one, or a texture whose materials still wait on other resources, changes no
+		// material's readiness, so the material lists stay.
+		self.readiness.set_texture_ready(index, true)
 	}
 
 	/// Records IES profile `id`, resident in `ies_profiles` slot `index`, for the lights that name it, or reports a
@@ -333,21 +325,7 @@ impl VisibilityPipelineManager {
 
 		let name: Arc<str> = id.into();
 		let covered = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);
-		let texture_indices = textures.into_iter().flatten().collect::<Vec<_>>();
-		let material = self.availability.get_or_insert(Availability::Material(index), false);
-		// Keep the material unavailable while replacing its dependency set so renderables cannot observe a
-		// transiently complete branch.
-		self.availability.set_available(material, false);
-		self.availability.clear_dependencies(material).expect(
-			"Visibility material dependencies could not be replaced. The most likely cause is a stale material availability handle.",
-		);
-		for texture_index in &texture_indices {
-			let texture = self.availability.get_or_insert(Availability::Texture(*texture_index), false);
-			self.availability.add_dependency(material, texture).expect(
-				"Visibility material dependency could not be registered. The most likely cause is a cyclic or stale resource relationship.",
-			);
-		}
-		self.availability.set_available(material, covered);
+		self.readiness.set_material(index, textures.into_iter().flatten(), covered);
 		let slot = index as usize;
 		if slot >= self.loaded_materials.len() {
 			self.loaded_materials.resize_with(slot + 1, || None);
@@ -361,7 +339,6 @@ impl VisibilityPipelineManager {
 			double_sided,
 			coverage_arm,
 			displacement,
-			texture_indices,
 			reads_backdrop,
 			scatters,
 		});
@@ -422,7 +399,7 @@ impl VisibilityPipelineManager {
 			let (evaluation, alpha_mode) = (material.evaluation, material.alpha_mode);
 			let (coverage_arm, displacement) = (material.coverage_arm, material.displacement);
 			let drawable = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);
-			self.availability.set_key_available(&Availability::Material(index), drawable);
+			self.readiness.set_material_drawable(index, drawable);
 		}
 	}
 
@@ -531,7 +508,7 @@ impl VisibilityPipelineManager {
 		let mut scatters = false;
 		for material in self.loaded_materials.iter().flatten() {
 			if let MaterialEvaluator::Arm(key) = material.evaluation
-				&& self.availability.is_key_ready(&Availability::Material(material.index))
+				&& self.readiness.is_material_ready(material.index)
 			{
 				self.material_evaluations[material.index as usize] = key;
 				reads_backdrop |= material.reads_backdrop;
@@ -574,7 +551,7 @@ impl VisibilityPipelineManager {
 			.loaded_materials
 			.iter()
 			.flatten()
-			.filter(|material| self.availability.is_key_ready(&Availability::Material(material.index)))
+			.filter(|material| self.readiness.is_material_ready(material.index))
 			.filter_map(|material| match material.evaluation {
 				MaterialEvaluator::Pipeline(pipeline) => Some((pipeline, material)),
 				MaterialEvaluator::Arm(_) => None,

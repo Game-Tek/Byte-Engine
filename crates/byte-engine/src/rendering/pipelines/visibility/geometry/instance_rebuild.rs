@@ -525,6 +525,7 @@ mod tests {
 	use crate::core::handle::Handle;
 	use crate::rendering::pipelines::visibility::geometry::lod::{MeshLod, MeshLods};
 	use crate::rendering::pipelines::visibility::layout::shader_data::InstanceLightmap;
+	use crate::rendering::pipelines::visibility::manager::readiness::RenderableMaterials;
 	use crate::rendering::pipelines::visibility::scene::OwnVertices;
 	use crate::rendering::scene::renderable::mesh::MeshKey;
 
@@ -533,7 +534,6 @@ mod tests {
 
 	/// A scene of `count` entities whose material slot cycles through [`MATERIALS`], with every seventh slot removed.
 	fn scene(count: u32) -> StableVec<RenderEntity> {
-		let mut graph = utils::AvailabilityGraph::<u32>::new();
 		let mut entities = StableVec::new();
 		let mut removed = Vec::new();
 		for index in 0..count {
@@ -541,7 +541,7 @@ mod tests {
 				handle: Handle::from_id(index + 1),
 				mesh: MeshKey::Generated(u64::from(index % 3)),
 				primitive: 0,
-				availability: graph.get_or_insert(index, true),
+				materials: RenderableMaterials::Single(index % MATERIALS),
 				shader_mesh: ShaderMesh::new(bytemuck::Zeroable::zeroed(), index % MATERIALS),
 				bounding_sphere: [0.0; 4],
 				lods: MeshLods::new(&[MeshLod {
@@ -747,7 +747,6 @@ mod tests {
 	/// A row of plants along +Z, each a plant primitive with three levels that a billboard primitive replaces, all
 	/// instances of one mesh whose finer levels load as they are wanted.
 	fn plants(count: u32, residencies: &MeshResidencies) -> StableVec<RenderEntity> {
-		let mut graph = utils::AvailabilityGraph::<u32>::new();
 		let mut entities = StableVec::new();
 		let level = |level: u32, meshlet_count: u32, error: f32| MeshLod {
 			level,
@@ -770,7 +769,7 @@ mod tests {
 					handle: Handle::from_id(index + 1),
 					mesh: MeshKey::Generated(1),
 					primitive: primitive as u32,
-					availability: graph.get_or_insert(index, true),
+					materials: RenderableMaterials::Single(1),
 					// Material one is masked, as plants are.
 					shader_mesh: ShaderMesh::new(model.into(), 1),
 					bounding_sphere: [0.0, 0.0, 0.0, 0.5],

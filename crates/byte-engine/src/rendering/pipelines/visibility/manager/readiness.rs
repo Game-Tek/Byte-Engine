@@ -1,0 +1,257 @@
+//! Layered resource readiness for the visibility pipeline: textures, materials, and per-instance material sets.
+//!
+//! Each level's capacity is set once at startup rather than hardcoded. Texture and material readiness live in dense
+//! bitsets, and each renderable owns a compact [`RenderableMaterials`] token so per-instance material sets are checked
+//! without a general dependency graph, cycle detection, or per-instance edge lists.
+
+use smallvec::SmallVec;
+
+/// The `BitSet` struct tracks boolean readiness for dense indices `0..capacity`, sized once at startup.
+struct BitSet {
+	words: Box<[u64]>,
+	capacity: u32,
+}
+
+impl BitSet {
+	fn new(capacity: usize) -> Self {
+		let words = capacity.div_ceil(u64::BITS as usize);
+		Self {
+			words: vec![0; words].into_boxed_slice(),
+			capacity: u32::try_from(capacity)
+				.expect("Readiness bitset capacity exceeds u32::MAX. Use a smaller startup capacity."),
+		}
+	}
+
+	#[inline]
+	fn contains(&self, index: u32) -> bool {
+		if index >= self.capacity {
+			return false;
+		}
+		let word = index as usize / u64::BITS as usize;
+		let bit = 1u64 << (index % u64::BITS);
+		self.words[word] & bit != 0
+	}
+
+	/// Sets `index` to `value` and returns whether the bit changed.
+	#[inline]
+	fn set(&mut self, index: u32, value: bool) -> bool {
+		debug_assert!(
+			index < self.capacity,
+			"Readiness index {index} exceeds startup capacity {}. Raise the corresponding capacity at startup.",
+			self.capacity
+		);
+		if index >= self.capacity {
+			return false;
+		}
+		let word = &mut self.words[index as usize / u64::BITS as usize];
+		let bit = 1u64 << (index % u64::BITS);
+		let was_set = *word & bit != 0;
+		if was_set == value {
+			return false;
+		}
+		if value {
+			*word |= bit;
+		} else {
+			*word &= !bit;
+		}
+		true
+	}
+}
+
+/// The `RenderableMaterials` enum is a compact per-instance token naming every distinct material a renderable needs.
+///
+/// Single-material renderables store their material index inline with zero side storage; multi-material renderables
+/// reference a slot in [`ResourceReadiness`]. Retain this token on each [`super::super::scene::RenderEntity`] and pass
+/// it to [`ResourceReadiness::is_renderable_ready`] during admission and [`ResourceReadiness::remove_renderable`] once
+/// when the renderable is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderableMaterials {
+	Single(u32),
+	Multi(u32),
+}
+
+/// The `ResourceReadiness` struct tracks whether textures, materials, and per-instance material sets are ready to draw.
+///
+/// A material is ready when it is drawable (its shaders are published and it did not fail to load) and every texture
+/// it samples is ready. A renderable is ready when every material in its [`RenderableMaterials`] set is ready.
+pub struct ResourceReadiness {
+	ready_textures: BitSet,
+	material_drawable: BitSet,
+	ready_materials: BitSet,
+	material_textures: Box<[SmallVec<[u32; 4]>]>,
+	multi_materials: Vec<SmallVec<[u32; 4]>>,
+	free_multi_slots: Vec<u32>,
+}
+
+impl ResourceReadiness {
+	/// Creates a readiness tracker sized at startup for `texture_capacity` textures and `material_capacity` materials.
+	pub fn new(texture_capacity: usize, material_capacity: usize) -> Self {
+		Self {
+			ready_textures: BitSet::new(texture_capacity),
+			material_drawable: BitSet::new(material_capacity),
+			ready_materials: BitSet::new(material_capacity),
+			material_textures: vec![SmallVec::new(); material_capacity].into_boxed_slice(),
+			multi_materials: Vec::new(),
+			free_multi_slots: Vec::new(),
+		}
+	}
+
+	/// Marks `texture` ready or not ready and returns whether any material's readiness changed.
+	pub fn set_texture_ready(&mut self, texture: u32, ready: bool) -> bool {
+		if !self.ready_textures.set(texture, ready) {
+			return false;
+		}
+		let mut materials_changed = false;
+		for material in 0..self.material_textures.len() as u32 {
+			if self.material_drawable.contains(material) {
+				materials_changed |= self.recompute_material(material);
+			}
+		}
+		materials_changed
+	}
+
+	/// Replaces `material`'s texture dependencies and drawable state, returning whether its readiness changed.
+	pub fn set_material(
+		&mut self,
+		material: u32,
+		textures: impl IntoIterator<Item = u32>,
+		drawable: bool,
+	) -> bool {
+		let Some(slot) = self.material_textures.get_mut(material as usize) else {
+			debug_assert!(
+				(material as usize) < self.material_textures.len(),
+				"Material index {material} exceeds startup capacity {}.",
+				self.material_textures.len()
+			);
+			return false;
+		};
+		slot.clear();
+		slot.extend(textures);
+		self.material_drawable.set(material, drawable);
+		self.recompute_material(material)
+	}
+
+	/// Updates whether `material`'s shaders are published and available, returning whether its readiness changed.
+	pub fn set_material_drawable(&mut self, material: u32, drawable: bool) -> bool {
+		if (material as usize) >= self.material_textures.len() {
+			return false;
+		}
+		self.material_drawable.set(material, drawable);
+		self.recompute_material(material)
+	}
+
+	fn recompute_material(&mut self, material: u32) -> bool {
+		let ready = self.material_drawable.contains(material)
+			&& self.material_textures[material as usize]
+				.iter()
+				.all(|&texture| self.ready_textures.contains(texture));
+		self.ready_materials.set(material, ready)
+	}
+
+	/// Returns whether `material` is drawable and every texture it samples is ready.
+	#[inline]
+	pub fn is_material_ready(&self, material: u32) -> bool {
+		self.ready_materials.contains(material)
+	}
+
+	/// Registers one renderable's distinct materials and returns its compact readiness token, or `None` when empty.
+	pub fn add_renderable(
+		&mut self,
+		materials: impl IntoIterator<Item = u32>,
+	) -> Option<RenderableMaterials> {
+		let mut unique = SmallVec::<[u32; 4]>::new();
+		for material in materials {
+			if !unique.contains(&material) {
+				unique.push(material);
+			}
+		}
+		match unique.len() {
+			0 => None,
+			1 => Some(RenderableMaterials::Single(unique[0])),
+			_ => {
+				let slot = if let Some(slot) = self.free_multi_slots.pop() {
+					self.multi_materials[slot as usize] = unique;
+					slot
+				} else {
+					let slot = u32::try_from(self.multi_materials.len())
+						.expect("Multi-material renderable count exceeds u32::MAX.");
+					self.multi_materials.push(unique);
+					slot
+				};
+				Some(RenderableMaterials::Multi(slot))
+			}
+		}
+	}
+
+	/// Releases any per-instance slot owned by `materials` in O(1) time.
+	pub fn remove_renderable(&mut self, materials: RenderableMaterials) {
+		if let RenderableMaterials::Multi(slot) = materials {
+			self.multi_materials[slot as usize].clear();
+			self.free_multi_slots.push(slot);
+		}
+	}
+
+	/// Returns whether every material in `materials` is ready.
+	#[inline]
+	pub fn is_renderable_ready(&self, materials: RenderableMaterials) -> bool {
+		match materials {
+			RenderableMaterials::Single(material) => self.ready_materials.contains(material),
+			RenderableMaterials::Multi(slot) => self.multi_materials[slot as usize]
+				.iter()
+				.all(|&material| self.ready_materials.contains(material)),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn texture_and_shader_readiness_gate_materials_and_multi_material_renderables() {
+		let mut readiness = ResourceReadiness::new(128, 128);
+		let single = readiness.add_renderable([2]).unwrap();
+		let multi = readiness.add_renderable([2, 7, 2]).unwrap();
+		assert_eq!(single, RenderableMaterials::Single(2));
+		assert!(matches!(multi, RenderableMaterials::Multi(_)));
+
+		// Material 2 needs textures 1 and 65 (across word boundary); material 7 needs no textures.
+		assert!(!readiness.set_material(2, [1, 65], true));
+		assert!(readiness.set_material(7, [], true));
+		assert!(!readiness.is_material_ready(2));
+		assert!(readiness.is_material_ready(7));
+		assert!(!readiness.is_renderable_ready(single));
+		assert!(!readiness.is_renderable_ready(multi));
+
+		// First texture alone does not make material 2 ready, so set_texture_ready reports no material change.
+		assert!(!readiness.set_texture_ready(1, true));
+		assert!(!readiness.is_renderable_ready(single));
+		// Second texture completes material 2 and both renderables become ready.
+		assert!(readiness.set_texture_ready(65, true));
+		// Duplicate texture completion (e.g. mip refinement) reports no change.
+		assert!(!readiness.set_texture_ready(65, true));
+		assert!(readiness.is_renderable_ready(single));
+		assert!(readiness.is_renderable_ready(multi));
+
+		// Dropping shader drawability hides the material and every renderable that uses it.
+		assert!(readiness.set_material_drawable(7, false));
+		assert!(readiness.is_renderable_ready(single));
+		assert!(!readiness.is_renderable_ready(multi));
+	}
+
+	#[test]
+	fn multi_material_slots_recycle_on_removal() {
+		let mut readiness = ResourceReadiness::new(16, 16);
+		let first = readiness.add_renderable([0, 1]).unwrap();
+		let second = readiness.add_renderable([2, 3]).unwrap();
+		readiness.remove_renderable(first);
+		let reused = readiness.add_renderable([4, 5]).unwrap();
+		assert_eq!(reused, first);
+		assert_ne!(reused, second);
+
+		readiness.set_material(4, [], true);
+		readiness.set_material(5, [], true);
+		assert!(readiness.is_renderable_ready(reused));
+		assert!(!readiness.is_renderable_ready(second));
+	}
+}

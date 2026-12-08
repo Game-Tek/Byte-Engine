@@ -49,5 +49,7 @@ pub use manager::{
 	VIRTUAL_SHADOW_POOL_PAGES_PARAMETER, VisibilityPipelineManager, VisibilityPipelineSettings,
 };
 pub use scene::InstanceCapacity;
+#[doc(hidden)]
+pub use manager::readiness::{RenderableMaterials, ResourceReadiness};
 pub use materials::shader_generator::VisibilityShaderGenerator;
 pub use shadows::virtual_shadows::{DirectionalShadowTechnique, VirtualShadowSettings};

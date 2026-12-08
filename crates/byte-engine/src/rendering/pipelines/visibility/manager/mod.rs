@@ -2,7 +2,7 @@
 //!
 //! Loading completion is not the same as scene readiness: a renderable enters a frame only when its mesh, every
 //! material, and every texture those materials sample are resident. [`VisibilityPipelineManager`] tracks that
-//! closure in an availability graph and rebuilds the frame's instance lists from it.
+//! closure in [`readiness::ResourceReadiness`] and rebuilds the frame's instance lists from it.
 //! It requests resources through the visibility loader façade and consumes only ready or unavailable domain
 //! events; worker protocol and compilation state do not cross into this renderer-owned scene layer.
 
@@ -22,7 +22,7 @@ use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use tracing::debug_span;
 use utils::hash::{HashMap, HashSet};
-use utils::{AvailabilityGraph, Extent, StableVec};
+use utils::{Extent, StableVec};
 
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
 use super::geometry::displacement::{DisplacementDispatch, DisplacementFrame, DisplacementPass, DisplacementPrevious};
@@ -39,7 +39,7 @@ use super::geometry::instance_rebuild::{
 };
 use super::layout::{
 	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
-	MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, NO_DECAL_TEXTURE, MAX_SINK_CAMERAS, SHADOW_VIEW_COUNT, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_TEXTURES, MAX_MATERIALS,
+	MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, NO_DECAL_TEXTURE, MAX_SINK_CAMERAS, SHADOW_VIEW_COUNT, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIALS,
 	NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
@@ -432,13 +432,7 @@ impl<S: Copy> Configured<S> {
 	}
 }
 
-/// Keys of the readiness graph: a renderable is ready when its materials are, a material when its textures are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Availability {
-	Renderable(Handle),
-	Material(u32),
-	Texture(u32),
-}
+use self::readiness::ResourceReadiness;
 
 /// The `PublishedArms` struct tracks an assembled shader that every evaluation mode shares, the coverage shaders or the
 /// displacement shader, so the manager draws a material only once that shader holds the material's arm.
@@ -496,7 +490,6 @@ struct LoadedMaterial {
 	coverage_arm: Option<u32>,
 	/// How the material moves its instances' vertices, when its graph displaces them.
 	displacement: Option<MaterialDisplacement>,
-	texture_indices: Vec<u32>,
 	/// Whether the material's graph reads the opaque scene behind its surface.
 	reads_backdrop: bool,
 	/// Whether the material's graph sets `subsurface_radius`.
@@ -855,7 +848,7 @@ pub struct VisibilityPipelineManager {
 	/// The `textures` slot of every material texture that completed its GPU upload, keyed by resource ID, which decals
 	/// name their images by.
 	resident_textures: HashMap<String, u32>,
-	availability: AvailabilityGraph<Availability>,
+	readiness: ResourceReadiness,
 	environment: EnvironmentState,
 	/// The startup limits and shadow coverage.
 	settings: VisibilityPipelineSettings,
@@ -1185,10 +1178,7 @@ impl VisibilityPipelineManager {
 			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),
 			resident_textures: HashMap::default(),
-			availability: AvailabilityGraph::with_capacity(
-				instances + MAX_MATERIALS + MAX_BINDLESS_TEXTURES,
-				instances + MAX_MATERIALS * MAX_MATERIAL_TEXTURES,
-			),
+			readiness: ResourceReadiness::new(MAX_BINDLESS_TEXTURES, MAX_MATERIALS),
 			environment: EnvironmentState {
 				requested: None,
 				bound: environment,
@@ -1398,19 +1388,19 @@ impl VisibilityPipelineManager {
 		let ranges = &self.geometry.ranges;
 		// Nothing reads a range after its instance leaves the frame, except frames still in flight, and the backends
 		// order the next owner's writes after those reads.
-		if !self.scene.remove_renderable(handle, |range| {
+		let Some(materials) = self.scene.remove_renderable(handle, |range| {
 			ranges
 				.lock()
 				.unwrap_or_else(|error| error.into_inner())
 				.give_back_vertices(range);
-		}) {
+		}) else {
 			return;
-		}
+		};
 		self.instances_changed();
 		self.material_parameters.release_entity(handle);
-		self.availability.remove(&Availability::Renderable(handle)).expect(
-			"Visibility renderable availability could not be removed. The most likely cause is that another graph node depends on a renderable.",
-		);
+		if let Some(materials) = materials {
+			self.readiness.remove_renderable(materials);
+		}
 	}
 
 	/// Gives the render entities of every primitive in `refreshed_lods` the detail levels they hold now, after finer
@@ -1447,21 +1437,20 @@ impl VisibilityPipelineManager {
 		if let Some(structures) = &mut self.acceleration_structures {
 			structures.register_mesh(key, mesh);
 		}
-		let availability = self.availability.get_or_insert(Availability::Renderable(handle), true);
+		let Some(materials) = self
+			.readiness
+			.add_renderable(mesh.primitives.iter().map(|primitive| primitive.material_index))
+		else {
+			return;
+		};
 		for (index, primitive) in mesh.primitives.iter().enumerate() {
-			let material = self
-				.availability
-				.get_or_insert(Availability::Material(primitive.material_index), false);
-			self.availability
-				.add_dependency(availability, material)
-				.expect("Visibility renderable dependency could not be registered. The most likely cause is a cyclic or stale resource relationship.");
 			// The mesh may already hold finer levels another renderable asked for.
 			let lods: MeshLods = self.loader.primitive_lods(key, index).unwrap_or(primitive.lods);
 			self.scene.add_render_entity(RenderEntity {
 				handle,
 				mesh: key,
 				primitive: index as u32,
-				availability,
+				materials,
 				// Each frame names the level and the parameter block the instance reads.
 				shader_mesh: ShaderMesh::new(model, primitive.material_index),
 				bounding_sphere: primitive.bounding_sphere,
@@ -1651,14 +1640,14 @@ impl VisibilityPipelineManager {
 		.entered();
 		let capacity = self.instance_records.len();
 
-		let availability = &self.availability;
+		let readiness = &self.readiness;
 		let loaded_materials = &self.loaded_materials;
 		let material_evaluations = &self.material_evaluations;
 		let sources = InstanceSources {
 			entities: &self.scene.render_entities,
 			// A renderable enters a frame as one object; never expose the subset whose materials loaded first.
 			admit: |entity: &RenderEntity| {
-				if !availability.is_ready(entity.availability) {
+				if !readiness.is_renderable_ready(entity.materials) {
 					return None;
 				}
 				let material = loaded_materials
@@ -2084,3 +2073,4 @@ fn model_of(handle: Handle, transforms: &ShownTransforms) -> ghi::pod::Mat4x3f {
 mod tests;
 mod pipeline_manager;
 mod adoption;
+pub(super) mod readiness;

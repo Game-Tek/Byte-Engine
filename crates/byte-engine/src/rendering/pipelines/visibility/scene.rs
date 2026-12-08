@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ghi::submission::frame::Frame as _;
 use smallvec::SmallVec;
 use utils::hash::HashMap;
-use utils::{AvailabilityHandle, StableVec, StableVecHandle};
+use utils::{StableVec, StableVecHandle};
 
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
@@ -25,6 +25,7 @@ use super::layout::shader_data::{
 	DecalData, DecalTable, IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE,
 	ShaderFrame, ShaderMesh, ShaderViewData,
 };
+use super::manager::readiness::RenderableMaterials;
 use super::shadows::shadow_selection::{LightShadow, sun_cascade_view};
 use super::geometry::skinning::SkinningDispatch;
 use crate::core::handle::Handle;
@@ -49,8 +50,8 @@ pub struct RenderEntity {
 	pub(crate) mesh: MeshKey,
 	/// The primitive's index in its mesh.
 	pub(crate) primitive: u32,
-	/// Dependency-closure handle checked during frame-local admission.
-	pub(crate) availability: AvailabilityHandle,
+	/// Per-instance material readiness token checked during frame-local admission.
+	pub(crate) materials: RenderableMaterials,
 	/// The instance's record with its model and material. Each frame copies it and names the level picked for that
 	/// frame.
 	pub(crate) shader_mesh: ShaderMesh,
@@ -346,28 +347,31 @@ impl VisibilityScene {
 
 	/// Removes all scene state owned by the renderable identified by `handle`, handing each deformed instance's vertex
 	/// range to `release`. A UV copy into the range that no frame recorded yet is dropped, so it can't overwrite the
-	/// range's next owner.
-	pub(crate) fn remove_renderable(&mut self, handle: Handle, mut release: impl FnMut(std::ops::Range<u32>)) -> bool {
-		let Some(primitives) = self.renderables.remove(handle) else {
-			return false;
-		};
+	/// range's next owner. Returns `None` when `handle` is unknown, or `Some(materials)` with the renderable's
+	/// material readiness token if it had resident primitives.
+	pub(crate) fn remove_renderable(
+		&mut self,
+		handle: Handle,
+		mut release: impl FnMut(std::ops::Range<u32>),
+	) -> Option<Option<RenderableMaterials>> {
+		let primitives = self.renderables.remove(handle)?;
 		self.skinning_poses.remove(&handle);
+		let mut materials = None;
 		for render_entity_handle in primitives {
-			if let Some(RenderEntity {
-				own_vertices: OwnVertices::Allocated { range, .. },
-				..
-			}) = self.render_entities.remove(render_entity_handle)
-			{
-				// A finer level's UVs land past the range's start, so every copy into the range is dropped.
-				let stride = super::layout::VERTEX_UV_BUFFER_STRIDE as usize;
-				let uvs = range.start as usize * stride..range.end as usize * stride;
-				self.render_info
-					.posed_uv_copies
-					.retain(|copy| !uvs.contains(&copy.destination_offset));
-				release(range);
+			if let Some(entity) = self.render_entities.remove(render_entity_handle) {
+				materials.get_or_insert(entity.materials);
+				if let OwnVertices::Allocated { range, .. } = entity.own_vertices {
+					// A finer level's UVs land past the range's start, so every copy into the range is dropped.
+					let stride = super::layout::VERTEX_UV_BUFFER_STRIDE as usize;
+					let uvs = range.start as usize * stride..range.end as usize * stride;
+					self.render_info
+						.posed_uv_copies
+						.retain(|copy| !uvs.contains(&copy.destination_offset));
+					release(range);
+				}
 			}
 		}
-		true
+		Some(materials)
 	}
 
 	/// Removes every light registered for `handle`.

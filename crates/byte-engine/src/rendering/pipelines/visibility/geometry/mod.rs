@@ -12,6 +12,7 @@
 )]
 
 mod prepare;
+pub(super) mod frustum;
 pub(super) mod lod;
 pub(super) mod mesh_dispatch;
 pub(super) mod instance_rebuild;

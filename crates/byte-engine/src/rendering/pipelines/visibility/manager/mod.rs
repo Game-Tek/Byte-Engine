@@ -32,6 +32,7 @@ use super::materials::features::{
 	UberVariant, VisibilityFeatures,
 };
 use super::geometry::{GeometryCapacity, GeometryHandles, allocate_vertices};
+use super::geometry::frustum::{ViewFrustum, any_view_sees};
 use super::geometry::instance_rebuild::{
 	Admission, Deferred, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances,
 	instance_phase, rebuild_instances, rebuild_lanes,
@@ -46,7 +47,7 @@ use super::loader::{
 	MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
 	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
-use super::geometry::lod::{LodSettings, LodView, MeshLods};
+use super::geometry::lod::{LodSettings, LodView, MeshLods, WorldSphere};
 use super::materials::material_parameters::MaterialParameters;
 use super::geometry::mesh_dispatch::MeshWork;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
@@ -76,7 +77,8 @@ use super::shadows::shadow_updates::{
 	DEFAULT_SHADOW_UPDATE_TEXELS, ShadowMapStates, ShadowViews, drawn_cascade_view, undrawn_cascade_view,
 };
 use super::geometry::skinning::{
-	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass, append_dual_quaternion_palette,
+	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass,
+	append_dual_quaternion_palette, skinned_object_sphere,
 };
 use super::geometry::terrain::{TerrainChange, TerrainStreams};
 use super::shadows::virtual_shadows::{
@@ -1775,14 +1777,16 @@ impl VisibilityPipelineManager {
 	}
 
 	/// Finishes the instances in [`Self::deformed`], in slot order: gives each its parameter block, and records the
-	/// skinning and displacement dispatches that move the vertices of the posed and displaced ones, which change every
-	/// frame. Instances that only waited for their parameter block leave the list.
+	/// skinning and displacement dispatches that move the vertices of the posed and displaced ones visible in at least
+	/// one of `active_views`. Instances outside every view skip vertex deformation until they re-enter a view. Instances
+	/// that only waited for their parameter block leave the list.
 	///
 	/// Returns the slots whose records changed, which every frame sequence's copy of the instance table takes, and the
 	/// slots of the instances whose vertices moved, from the first to one past the last.
 	fn deform_instances(
 		&mut self,
 		frame: &mut ghi::implementation::Frame,
+		active_views: &[ViewFrustum],
 	) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
 		let render_info = &mut self.scene.render_info;
 		// The last recorded frame copied the new ranges' UVs.
@@ -1812,18 +1816,58 @@ impl VisibilityPipelineManager {
 			// Every way out of this block leaves the record finished; the comparison after it says whether it changed.
 			'finish: {
 				shader_mesh.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh.material_index()));
+				// An instance hidden by detail level selection draws in no view.
+				if self.instance_kept[slot].is_hidden() {
+					entity.displaced = false;
+					break 'finish;
+				}
 				let pose = entity
 					.skinning
 					.as_ref()
 					.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
 				if pose.is_none() && deferred.displacement.is_none() {
+					shader_mesh.set_hidden(false);
+					entity.displaced = false;
 					break 'finish;
 				}
+				let skin_binding = match (&entity.skinning, pose) {
+					(Some(skin), Some(pose)) => {
+						assert_eq!(
+							pose.len(),
+							skin.skeleton_node_count as usize,
+							"Visibility skin pose has the wrong matrix count. The most likely cause is that the pose was written for a different skeleton."
+						);
+						// The entity's mesh stays resident while the entity is in the scene, so its binding is there.
+						let binding = self
+							.loader
+							.mesh(entity.mesh)
+							.and_then(|mesh| mesh.skins.get(skin.skin as usize))
+							.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
+						Some((skin, pose, binding))
+					}
+					_ => None,
+				};
+				// A skin whose pose cannot be bounded safely stays visible so it is never dropped.
+				let visible = !active_views.is_empty()
+					&& match skin_binding {
+						Some((_, pose, binding)) => skinned_object_sphere(binding, pose, entity.bounding_sphere),
+						None => Some(entity.bounding_sphere),
+					}
+					.is_none_or(|sphere| {
+						let bound = deferred.displacement.map_or(0.0, |displacement| displacement.bound);
+						any_view_sees(active_views, WorldSphere::new(&shader_mesh.model(), sphere).grown(bound))
+					});
+				if !visible {
+					shader_mesh.set_hidden(true);
+					entity.displaced = false;
+					break 'finish;
+				}
+				shader_mesh.set_hidden(false);
 				// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
 				// holds the most.
-				let vertex_count = match (&entity.skinning, pose) {
-					(Some(skin), Some(_)) => skin.vertex_count,
-					_ => entity.lods.levels()[0].vertex_count,
+				let vertex_count = match skin_binding {
+					Some((skin, _, _)) => skin.vertex_count,
+					None => entity.lods.levels()[0].vertex_count,
 				};
 				// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
 				// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
@@ -1849,32 +1893,20 @@ impl VisibilityPipelineManager {
 					*uvs = drawn;
 				}
 				let mut posed = false;
-				if let (Some(skin), Some(pose)) = (&entity.skinning, pose) {
-					assert_eq!(
-						pose.len(),
-						skin.skeleton_node_count as usize,
-						"Visibility skin pose has the wrong matrix count. The most likely cause is that the pose was written for a different skeleton."
-					);
-					// The entity's mesh stays resident while the entity is in the scene, so its binding is there.
-					let binding = self
-						.loader
-						.mesh(entity.mesh)
-						.and_then(|mesh| mesh.skins.get(skin.skin as usize))
-						.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
-					if let Some((palette_base, kind)) =
+				if let Some((skin, pose, binding)) = skin_binding
+					&& let Some((palette_base, kind)) =
 						self.skinning_frame
 							.palette(entity.handle, (entity.mesh, skin.skin), binding, pose)
-					{
-						self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
-							source_vertex_base: skin.source_vertex_offset,
-							destination_vertex_base: range.start,
-							palette_base,
-							palette_count: binding.entries.len() as u32,
-							vertex_count: skin.vertex_count,
-							palette_kind: kind as u32,
-						});
-						posed = true;
-					}
+				{
+					self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
+						source_vertex_base: skin.source_vertex_offset,
+						destination_vertex_base: range.start,
+						palette_base,
+						palette_count: binding.entries.len() as u32,
+						vertex_count: skin.vertex_count,
+						palette_kind: kind as u32,
+					});
+					posed = true;
 				}
 				// Displacement moves what skinning posed in place, or else the drawn level's rest vertices into the range.
 				// An instance the displacement pass has no room for keeps its rest shape; the frame logged why.

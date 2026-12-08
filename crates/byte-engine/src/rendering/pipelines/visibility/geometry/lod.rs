@@ -549,6 +549,25 @@ impl WorldSphere {
 			scale,
 		}
 	}
+
+	/// Returns the sphere's world-space center.
+	pub(crate) fn center(&self) -> [f32; 3] {
+		[self.center.x, self.center.y, self.center.z]
+	}
+
+	/// Returns the sphere's world-space radius.
+	pub(crate) fn radius(&self) -> f32 {
+		self.radius
+	}
+
+	/// Returns this sphere with its world-space radius grown by `bound` meters, matching `grown_sphere` in
+	/// `scene_records.besl`.
+	pub(crate) fn grown(self, bound: f32) -> Self {
+		Self {
+			radius: self.radius + bound,
+			..self
+		}
+	}
 }
 
 /// The `LodSpace` struct is a [`LodView`] carried into one model's space, for selection that measures many boxes of

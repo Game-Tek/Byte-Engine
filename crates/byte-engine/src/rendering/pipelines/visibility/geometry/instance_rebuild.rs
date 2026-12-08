@@ -130,6 +130,11 @@ impl Kept {
 			self.held = Held::never(self.held.wanted);
 		}
 	}
+
+	/// Returns whether detail level selection hid this slot's instance (e.g. replaced by another primitive).
+	pub(in super::super) fn is_hidden(&self) -> bool {
+		self.held.wanted.is_none()
+	}
 }
 
 /// The `LaneScratch` struct is what one lane lists while it rebuilds, kept across frames so they reuse its room.

@@ -28,7 +28,10 @@ draws through the same range and flag; see
 The flag also matters to culling, because posed meshlets can leave their
 bind-pose bounds. A posed instance's `surface.y` holds
 `UNBOUNDED_DEFORMATION`, so task shaders keep every meshlet of it instead of
-culling it by bounds or occlusion.
+culling it by bounds or occlusion. On the CPU, `deform_instances` bounds each
+posed instance by transforming its bind-pose sphere through its skin palette
+(`skinned_object_sphere`) and skips skinning, palette upload, and vertex-range
+allocation while the instance lies outside every active camera and shadow view.
 
 ## Vertex ranges come from one allocator
 

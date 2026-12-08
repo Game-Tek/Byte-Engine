@@ -100,6 +100,13 @@ shadow views draw that level too. Virtual shadow pages under a deformed
 instance are emptied in every frame that lists it, since its vertices can move
 without its record changing.
 
+Before recording skinning or displacement dispatches, `deform_instances` tests
+each deformed instance's grown world-space sphere against every active view of
+the frame: sink cameras, shadow maps drawn this frame, and the virtual shadow
+caster region. An instance outside every active view skips vertex deformation,
+marks its record hidden until it re-enters a view, and resets its previous
+displacement state so re-entry produces no stale velocity spike.
+
 ## Rules a change must keep
 
 - Keep the vertex stage's inputs in `DisplacementStage`. Never branch on the

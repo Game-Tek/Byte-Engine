@@ -122,25 +122,6 @@ impl PipelineManager for VisibilityPipelineManager {
 			self.mesh_residencies
 				.repeat_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
 		}
-		// Skinned and displaced instances move their vertices every frame, without a rebuild. Their bounds change with
-		// them, so the virtual shadow map's pages over them are drawn again.
-		let (rewritten, moved) = self.deform_instances(frame);
-		self.virtual_shadow_changes = range_union(
-			self.virtual_shadow_changes.clone(),
-			range_union(rewritten.clone(), moved),
-		);
-		for stale in &mut self.stale_records {
-			*stale = range_union(stale.clone(), rewritten.clone());
-		}
-		// Every frame sequence has its own copy of the instance table, so each takes what changed since its last frame.
-		let stale = std::mem::replace(&mut self.stale_records[sequence], 0..0);
-		if !stale.is_empty() {
-			frame.map(self.scene.meshes_buffer)[stale.clone()].copy_from_slice(&self.instance_records[stale]);
-		}
-		// Instances write their own parameter blocks as the frame names them, so the changes are copied after.
-		if let Some((first, changes)) = self.material_parameters.take_changes(sequence) {
-			frame.map(self.material_parameters_buffer)[first..first + changes.len()].copy_from_slice(changes);
-		}
 		// The GPU builds the work from the instances each phase lists, so only a new list is written.
 		if std::mem::take(&mut self.stale_work[sequence]) {
 			self.mesh_work.write_lists(frame, &self.scene.render_info);
@@ -211,7 +192,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		self.write_views(frame, sinks, &shadow_views, &shadow_states);
 		// Under virtual shadow maps the first sun's levels take the directional views, level `l` view `1 + l`, placed
 		// around the first sink's camera.
-		let virtual_shadows = match (sinks.first(), shadows.suns.first()) {
+		let virtual_shadow_placement = match (sinks.first(), shadows.suns.first()) {
 			(Some(sink), Some(sun)) if self.virtual_shadow_maps.enabled() => {
 				let eye = sink.view().eye();
 				let camera = math::Point::new(eye.x, eye.y, eye.z);
@@ -225,25 +206,36 @@ impl PipelineManager for VisibilityPipelineManager {
 				for (level, view) in levels.views.iter().enumerate() {
 					views[DIRECTIONAL_SHADOW_VIEW_OFFSET + level] = ShaderViewData::from(*view);
 				}
-				// The rewritten records, and the ones that appeared or left since the map last recorded.
-				let records = self.instance_kept.len();
-				let previous = self.virtual_shadow_records;
-				let changed = range_union(
-					self.virtual_shadow_changes.clone(),
-					previous.min(records)..previous.max(records),
-				);
-				let data = ShaderVirtualShadowFrame::new(
-					&levels,
-					self.settings.virtual_shadows(),
-					camera,
-					self.settings.cascade_splits().distance(),
-					changed.start as u32..changed.end as u32,
-					records as u32,
-				);
-				Some((levels, data))
+				Some((sink.view(), camera, levels))
 			}
 			_ => None,
 		};
+		// Every view that draws geometry this frame: sink cameras, drawn shadow maps, and the virtual shadow caster region.
+		let mut active_views = Vec::with_capacity_in(
+			sinks.len().min(MAX_SINK_CAMERAS) + shadow_draws.len() + usize::from(virtual_shadow_placement.is_some()),
+			frame_allocator,
+		);
+		if !sinks.is_empty() {
+			let views = frame.map(self.scene.views_buffer);
+			for sink_index in 0..sinks.len().min(MAX_SINK_CAMERAS) {
+				active_views.push(ViewFrustum::from_view_projection(
+					&views[CAMERA_VIEW_OFFSET + sink_index].view_projection,
+				));
+			}
+			for draw in &shadow_draws {
+				active_views.push(ViewFrustum::from_view_projection(
+					&views[draw.view as usize].view_projection,
+				));
+			}
+		}
+		if let Some((camera_view, _, levels)) = &virtual_shadow_placement
+			&& let Some(caster_view) = levels.caster_view(
+				*camera_view,
+				self.settings.virtual_shadows(),
+				self.settings.cascade_splits().distance(),
+			) {
+			active_views.push(ViewFrustum::from_view(caster_view));
+		}
 		// A local light casts shadows only once its map holds a drawn one.
 		let shadow_for = |index| shadow_states.shadow_for(&shadows, index);
 		// Like the views above, exposure comes from the first sink; every sink shares one lighting upload.
@@ -252,7 +244,6 @@ impl PipelineManager for VisibilityPipelineManager {
 			self.scene
 				.write_lighting(frame, shadow_for, exposure, self.environment.intensity(), &ies_scales)
 		});
-		self.scene.render_info.has_local_lights = self.scene.has_local_lights();
 		let shadow_work = ShadowWork {
 			suns: shadows.suns.clone(),
 			cascade_resolution: self.settings.directional_shadow_map_resolution,
@@ -263,6 +254,45 @@ impl PipelineManager for VisibilityPipelineManager {
 			layout: self.shadow_layout,
 			draws: shadow_draws,
 		};
+		drop(shadows);
+		self.scene.render_info.has_local_lights = self.scene.has_local_lights();
+		// Skinned and displaced instances move their vertices only when visible in at least one active view. Their
+		// bounds change with them, so the virtual shadow map's pages over them are drawn again.
+		let (rewritten, moved) = self.deform_instances(frame, &active_views);
+		self.virtual_shadow_changes = range_union(
+			self.virtual_shadow_changes.clone(),
+			range_union(rewritten.clone(), moved),
+		);
+		for stale in &mut self.stale_records {
+			*stale = range_union(stale.clone(), rewritten.clone());
+		}
+		// Every frame sequence has its own copy of the instance table, so each takes what changed since its last frame.
+		let stale = std::mem::replace(&mut self.stale_records[sequence], 0..0);
+		if !stale.is_empty() {
+			frame.map(self.scene.meshes_buffer)[stale.clone()].copy_from_slice(&self.instance_records[stale]);
+		}
+		// Instances write their own parameter blocks as the frame names them, so the changes are copied after.
+		if let Some((first, changes)) = self.material_parameters.take_changes(sequence) {
+			frame.map(self.material_parameters_buffer)[first..first + changes.len()].copy_from_slice(changes);
+		}
+		let virtual_shadows = virtual_shadow_placement.map(|(_, camera, levels)| {
+			// The rewritten records, and the ones that appeared or left since the map last recorded.
+			let records = self.instance_kept.len();
+			let previous = self.virtual_shadow_records;
+			let changed = range_union(
+				self.virtual_shadow_changes.clone(),
+				previous.min(records)..previous.max(records),
+			);
+			let data = ShaderVirtualShadowFrame::new(
+				&levels,
+				self.settings.virtual_shadows(),
+				camera,
+				self.settings.cascade_splits().distance(),
+				changed.start as u32..changed.end as u32,
+				records as u32,
+			);
+			(levels, data)
+		});
 
 		let indirect_diffuse = indirect_diffuse_source(self.gi.settings(), self.settings.features(), self.ray_tracing);
 		let loaded_materials = &self.loaded_materials;

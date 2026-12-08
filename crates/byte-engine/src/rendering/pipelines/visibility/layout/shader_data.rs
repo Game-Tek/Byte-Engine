@@ -93,6 +93,15 @@ impl ShaderMesh {
 		self.surface = lightmap.rectangle;
 	}
 
+	/// Marks or clears [`MESH_FLAG_HIDDEN`] on the instance record.
+	pub(crate) fn set_hidden(&mut self, hidden: bool) {
+		if hidden {
+			self.level |= MESH_FLAG_HIDDEN;
+		} else {
+			self.level &= !MESH_FLAG_HIDDEN;
+		}
+	}
+
 	/// Draws the instance from its own deformed vertices, which start at `first_vertex`, instead of its level's. A
 	/// deformed instance moved away from what a lightmap holds, so it loses its lightmap.
 	///

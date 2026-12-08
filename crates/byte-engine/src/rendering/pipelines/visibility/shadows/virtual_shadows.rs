@@ -154,6 +154,64 @@ pub(crate) struct VirtualShadowLevels {
 	pub(crate) light_direction: UnitVector,
 }
 
+impl VirtualShadowLevels {
+	/// Returns a conservative orthographic view covering every shadow caster that can land on a page marked by
+	/// `camera_view` within `shadow_distance` meters.
+	pub(crate) fn caster_view(
+		&self,
+		camera_view: View,
+		settings: VirtualShadowSettings,
+		shadow_distance: f32,
+	) -> Option<View> {
+		let receiver_view = if camera_view.y_fov() > math::Degrees::new(0.0) {
+			let far = camera_view.far().min(shadow_distance);
+			if !(far > camera_view.near()) {
+				return None;
+			}
+			camera_view.from_from_z_planes(camera_view.near(), far)
+		} else {
+			camera_view
+		};
+		// Every level shares the light's orientation and near-plane depth; level 0's view space has z in 0..depth.
+		let light_view = self.views[0].view();
+		let mut min_x = f32::INFINITY;
+		let mut max_x = f32::NEG_INFINITY;
+		let mut min_y = f32::INFINITY;
+		let mut max_y = f32::NEG_INFINITY;
+		for corner in receiver_view.get_frustum_corners() {
+			let point = light_view * Vec4f::from((corner.into_maths(), 1.0));
+			min_x = min_x.min(point.x);
+			max_x = max_x.max(point.x);
+			min_y = min_y.min(point.y);
+			max_y = max_y.max(point.y);
+		}
+		if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
+			return None;
+		}
+		// Matches `virtual_shadow_receiver_level` and `last_level` in `virtual-shadow-mark.besl`.
+		let first_level = (shadow_distance * settings.level_bias() / (0.4375 * settings.first_level_size()))
+			.max(1e-6)
+			.log2()
+			.ceil()
+			.clamp(0.0, (VIRTUAL_SHADOW_LEVELS - 1) as f32) as usize;
+		let max_level = (first_level + 2).min(VIRTUAL_SHADOW_LEVELS - 1);
+		let max_size = virtual_shadow_level_size(settings.first_level_size(), max_level);
+		// One marked page spans `max_size / VIRTUAL_SHADOW_PAGES`, and marking reaches 16 texels around each receiver.
+		let margin = max_size / VIRTUAL_SHADOW_PAGES as f32 + max_size * (16.0 / VIRTUAL_SHADOW_RESOLUTION as f32);
+		let origin = Point::from_maths(self.views[0].eye());
+		Some(View::new_orthographic(
+			min_x - margin,
+			max_x + margin,
+			min_y - margin,
+			max_y + margin,
+			0.0,
+			2.0 * VIRTUAL_SHADOW_DEPTH_REACH,
+			origin,
+			self.light_direction,
+		))
+	}
+}
+
 /// Returns the side, in meters, of level `level` of a clipmap whose finest level spans `first_level_size`.
 pub(crate) fn virtual_shadow_level_size(first_level_size: f32, level: usize) -> f32 {
 	first_level_size * (1u32 << level) as f32
@@ -398,5 +456,41 @@ mod tests {
 				.pool_pages_per_row(),
 			65
 		);
+	}
+
+	#[test]
+	fn caster_view_covers_shadowed_receivers_and_excludes_distant_offscreen_points() {
+		let light = sun();
+		let settings = VirtualShadowSettings::default();
+		let camera_view = View::new_perspective(
+			math::Degrees::new(90.0),
+			1.0,
+			0.1,
+			500.0,
+			Point::origin(),
+			UnitVector::z_axis(),
+		);
+		let levels = place_virtual_shadow_levels(light, Point::origin(), settings.first_level_size(), None);
+		let caster_view = levels
+			.caster_view(camera_view, settings, 100.0)
+			.expect("valid virtual shadow caster view");
+
+		// A receiver inside the camera frustum within 100 m and a caster 50 m upstream toward the sun both lie inside.
+		let receiver = [0.0, 0.0, 40.0];
+		let upstream = [
+			receiver[0] - light.x() * 50.0,
+			receiver[1] - light.y() * 50.0,
+			receiver[2] - light.z() * 50.0,
+		];
+		for point in [receiver, upstream] {
+			let [x, y, z] = ndc(&caster_view, point);
+			assert!(
+				(-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&y) && (0.0..=1.0).contains(&z),
+				"{point:?} landed outside caster view: [{x}, {y}, {z}]"
+			);
+		}
+		// A point 500 m behind the camera is well outside the shadow caster region.
+		let [x, y, _] = ndc(&caster_view, [0.0, 0.0, -500.0]);
+		assert!(!((-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&y)));
 	}
 }

@@ -196,9 +196,9 @@ struct AtmosphereTables {
 	counters: [ghi::CounterHandle; 3],
 	/// The haze the transmittance and multiple-scattering tables were built for, or `None` before their first build.
 	tables_haze: Option<f32>,
-	/// The camera height, as bits, and the direction toward the sun that the sky-view table was built for, or `None`
-	/// before its first build.
-	sky_view_key: Option<(u32, [f32; 3])>,
+	/// The camera height and the direction toward the sun that the sky-view table was built for, or `None` before its
+	/// first build.
+	sky_view_key: Option<(f32, [f32; 3])>,
 }
 
 /// The `ReadyTables` struct is one frame's recording state for [`AtmosphereTables`]: the compiled passes and which
@@ -303,7 +303,7 @@ impl AtmosphereTables {
 		let multiple_scattering_pass = self.multiple_scattering_pass.ready(frame)?;
 		let sky_view_pass = self.sky_view_pass.ready(frame)?;
 		let sky_view_key = (
-			data.camera_position[1].to_bits(),
+			data.camera_position[1],
 			[data.sun_direction[0], data.sun_direction[1], data.sun_direction[2]],
 		);
 		let rebuild_transmittance = self.tables_haze != Some(haze);
@@ -553,9 +553,9 @@ pub struct AtmosphereSkyEnvironment {
 	diffuse: simple_compute::Pass,
 	/// The GPU counters of the capture, with its downsampling, and of the prefilter.
 	counters: [ghi::CounterHandle; 2],
-	/// The camera height, the sun's direction and illuminance, and the haze, as bits, that the maps hold, or `None`
-	/// before their first build.
-	key: Option<(u32, [u32; 3], [u32; 3], u32)>,
+	/// The camera height, the sun's direction and illuminance, and the haze that the maps hold, or `None` before their
+	/// first build.
+	key: Option<(f32, [f32; 3], [f32; 3], f32)>,
 }
 
 impl Entity for AtmosphereSkyEnvironment {}
@@ -667,10 +667,10 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyEnvironment {
 		// that bobs doesn't regenerate the environment every frame.
 		data.camera_position[1] = data.camera_position[1].round();
 		let key = (
-			data.camera_position[1].to_bits(),
-			[data.sun_direction[0], data.sun_direction[1], data.sun_direction[2]].map(f32::to_bits),
-			[data.sun_illuminance[0], data.sun_illuminance[1], data.sun_illuminance[2]].map(f32::to_bits),
-			settings.haze.to_bits(),
+			data.camera_position[1],
+			[data.sun_direction[0], data.sun_direction[1], data.sun_direction[2]],
+			[data.sun_illuminance[0], data.sun_illuminance[1], data.sun_illuminance[2]],
+			settings.haze,
 		);
 		if self.key == Some(key) {
 			return None;

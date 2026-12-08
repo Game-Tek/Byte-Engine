@@ -96,6 +96,24 @@ main: fn (input: StageInput, source: DepthSource) -> output { depth: f32 } {
 
 In VM tests, a run that returns it reports the value as the fragment's depth.
 
+### Early fragment tests
+
+A fragment stage with early fragment tests runs the depth and stencil tests
+before the shader runs, and runs the shader only for fragments that pass.
+Without them, a fragment shader that writes a storage image or buffer runs for
+every rasterized fragment, and its writes land even where the depth test then
+rejects the fragment.
+
+A fragment that passes the early tests also writes its depth before the shader
+runs, so a fragment that then bails out still writes depth. A stage with early
+fragment tests can't return a `depth` output field; that's an error.
+
+| Stage setting | Vulkan GLSL | HLSL | MSL |
+| --- | --- | --- | --- |
+| Early fragment tests | `layout(early_fragment_tests) in;` | `[earlydepthstencil]` | `[[early_fragment_tests]]` |
+
+VM tests run no depth test, so the setting doesn't change a VM run.
+
 Keep explicit top-level `input<TYPE, LOCATION>` declarations for vertex-buffer
 attributes. Task payloads and mutable mesh output arrays also keep their
 dedicated declarations:
@@ -788,8 +806,16 @@ block of pixels. Omitting `workgroup` uses one invocation for each pixel,
 { "stage": "Tile", "tile": 32, "workgroup": [16, 16, 1] }
 ```
 
+Fragment stages can set `early_fragment_tests` to `true` to run
+[early fragment tests](#early-fragment-tests). Omitting it uses `false`:
+
+```json
+{ "stage": "Fragment", "early_fragment_tests": true }
+```
+
 `Vertex`, `Fragment`, `RayGeneration`, and `ClosestHit` stages don't accept
-`workgroup`, `tile`, or mesh limits.
+`workgroup`, `tile`, or mesh limits. Only `Fragment` stages accept
+`early_fragment_tests`.
 
 ## Layers and signatures
 

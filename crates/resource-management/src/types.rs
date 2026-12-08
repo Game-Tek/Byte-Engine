@@ -70,7 +70,7 @@ impl From<crate::shader::generator::Stages> for ShaderTypes {
 
 		match stage {
 			Stages::Vertex => Self::Vertex,
-			Stages::Fragment => Self::Fragment,
+			Stages::Fragment { .. } => Self::Fragment,
 			Stages::Compute { .. } => Self::Compute,
 			Stages::Tile { .. } => Self::Tile,
 			Stages::Task { .. } => Self::Task,

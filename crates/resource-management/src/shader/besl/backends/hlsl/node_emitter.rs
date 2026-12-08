@@ -83,6 +83,14 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		if matches!(self.stage, Stages::Mesh { .. }) {
 			let _ = write!(string, "[outputtopology(\"triangle\")]{break_char}");
 		}
+		if matches!(
+			self.stage,
+			Stages::Fragment {
+				early_fragment_tests: true
+			}
+		) {
+			let _ = write!(string, "[earlydepthstencil]{break_char}");
+		}
 
 		let Some(local_size) = self.stage.local_size() else {
 			return;
@@ -106,7 +114,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		if name != "main" {
 			return;
 		}
-		if matches!(self.stage, Stages::Vertex | Stages::Fragment) {
+		if matches!(self.stage, Stages::Vertex | Stages::Fragment { .. }) {
 			self.emit_raster_entry_parameters(string, has_previous_parameter);
 			return;
 		}
@@ -144,7 +152,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 	// A pixel shader's helpers read the window position, which only the entry point receives, from a static the entry
 	// point fills first. See `FRAGMENT_POSITION`.
 	fn emit_function_prologue(&mut self, string: &mut String, _node: &besl::NodeId, name: &str) {
-		if name != "main" || !matches!(self.stage, Stages::Fragment) {
+		if name != "main" || !matches!(self.stage, Stages::Fragment { .. }) {
 			return;
 		}
 		let formatting = ShaderFormatting::new(self.minified);
@@ -613,7 +621,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				return self.emit_hlsl_atomic_helper_call(string, name, arguments, return_type);
 			}
 			// A fragment's invocation coordinate is the pixel it covers.
-			"thread_id" if matches!(self.stage, Stages::Fragment) => "uint2(_besl_fragment_position.xy)",
+			"thread_id" if matches!(self.stage, Stages::Fragment { .. }) => "uint2(_besl_fragment_position.xy)",
 			"thread_id" => "dispatch_thread_id.xy",
 			"thread_layer" => "dispatch_thread_id.z",
 			"thread_position" => "dispatch_thread_id.x",

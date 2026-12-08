@@ -265,7 +265,12 @@ impl<'p> Generator<'p> {
 
 		match compilation_settings.stage {
 			Stages::Vertex => glsl_block.push_str("#pragma shader_stage(vertex)\n"),
-			Stages::Fragment => glsl_block.push_str("#pragma shader_stage(fragment)\n"),
+			Stages::Fragment { early_fragment_tests } => {
+				glsl_block.push_str("#pragma shader_stage(fragment)\n");
+				if early_fragment_tests {
+					glsl_block.push_str("layout(early_fragment_tests) in;\n");
+				}
+			}
 			Stages::Compute { .. } => glsl_block.push_str("#pragma shader_stage(compute)\n"),
 			Stages::Tile { .. } => {
 				unreachable!(
@@ -966,7 +971,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"atomic_load" if program.name(*r#return) == Some("i32") => "atomicAdd($0$,0)",
 			"atomic_load" => "atomicAdd($0$,0u)",
 			// A fragment's invocation coordinate is the pixel it covers.
-			"thread_id" if matches!(self.stage, Stages::Fragment) => "uvec2(gl_FragCoord.xy)",
+			"thread_id" if matches!(self.stage, Stages::Fragment { .. }) => "uvec2(gl_FragCoord.xy)",
 			"thread_id" => "uvec2(gl_GlobalInvocationID.xy)",
 			"thread_layer" => "uint(gl_GlobalInvocationID.z)",
 			"thread_position" => "uint(gl_GlobalInvocationID.x)",
@@ -1156,7 +1161,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				name: output_name,
 				count: None,
 				..
-			} if matches!(self.stage, Stages::Fragment) && name == *output_name && besl::is_fragment_depth_output(program.text(name)) => {
+			} if matches!(self.stage, Stages::Fragment { .. }) && name == *output_name && besl::is_fragment_depth_output(program.text(name)) => {
 				string.push_str("gl_FragDepth");
 			}
 			// Every task payload array is a member of the one payload variable.
@@ -1281,7 +1286,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				{
 					return;
 				}
-				if count.is_none() && matches!(self.stage, Stages::Fragment) && besl::is_fragment_depth_output(program.text(*name)) {
+				if count.is_none() && matches!(self.stage, Stages::Fragment { .. }) && besl::is_fragment_depth_output(program.text(*name)) {
 					return;
 				}
 				let format = &program[format];

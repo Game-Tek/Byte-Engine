@@ -41,8 +41,9 @@ impl<'p> Generator<'p> {
 		string: &mut String,
 		order: &[besl::NodeId],
 		main_function_node: &besl::NodeId,
-		vertex: bool,
+		stage: Stages,
 	) {
+		let vertex = matches!(stage, Stages::Vertex);
 		let program = self.program;
 		let nodes = self.classify_nodes(order);
 		if let Some(push_constant) = nodes.push_constant {
@@ -80,6 +81,12 @@ impl<'p> Generator<'p> {
 			has_vertex_index: has_input(besl::VERTEX_INDEX_BUILTIN),
 			has_instance_index: has_input(besl::INSTANCE_INDEX_BUILTIN),
 			fragment: !vertex,
+			early_fragment_tests: matches!(
+				stage,
+				Stages::Fragment {
+					early_fragment_tests: true
+				}
+			),
 		};
 		let previous_raster_stage_context = self.raster_stage_context.replace(context);
 
@@ -448,6 +455,9 @@ impl<'p> Generator<'p> {
 		let returns_explicit_output = return_type_name != "void";
 		let has_outputs = !outputs.is_empty();
 
+		if context.early_fragment_tests {
+			string.push_str("[[early_fragment_tests]] ");
+		}
 		string.push_str("fragment ");
 		if returns_explicit_output {
 			Self::emit_type_name(string, &return_type_name);

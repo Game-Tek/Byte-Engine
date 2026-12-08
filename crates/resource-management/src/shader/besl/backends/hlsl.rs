@@ -2082,6 +2082,14 @@ mod tests {
 		assert_string_does_not_contain!(shader, "fract(");
 		assert_string_does_not_contain!(shader, "RWStructuredBuffer<Item> besl_binding_item_data");
 	}
+
+	#[test]
+	fn early_fragment_tests_mark_only_the_fragments_that_ask_for_them() {
+		let early = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment_with_early_tests());
+		assert!(early.contains("[earlydepthstencil]"), "Expected HLSL with early fragment tests to contain '[earlydepthstencil]'. HLSL: '{early}'");
+		let late = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment());
+		assert!(!late.contains("[earlydepthstencil]"), "Expected HLSL without early fragment tests not to contain '[earlydepthstencil]'. HLSL: '{late}'");
+	}
 }
 
 pub use Generator as HLSLTranspiler;

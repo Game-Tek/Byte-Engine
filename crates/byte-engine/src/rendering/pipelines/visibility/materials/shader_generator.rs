@@ -931,8 +931,11 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					if variant.translucent { "_translucent" } else { "" }
 				);
 				// The transparent phase draws its shaders forward, and a deferred bake draws its opaque surface shaders,
-				// as fragments.
-				let settings = if variant.transparent || self.features.material_evaluation == MaterialEvaluationMode::Deferred {
+				// as fragments. A forward shader writes its reactive value and reflection inputs to storage images, so it
+				// runs early fragment tests: otherwise those writes also land where the opaque scene hides the surface.
+				let settings = if variant.transparent {
+					ShaderGenerationSettings::fragment_with_early_tests()
+				} else if self.features.material_evaluation == MaterialEvaluationMode::Deferred {
 					ShaderGenerationSettings::fragment()
 				} else {
 					ShaderGenerationSettings::compute(UBER_WORKGROUP)

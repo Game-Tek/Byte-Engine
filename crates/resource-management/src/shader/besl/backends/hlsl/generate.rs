@@ -445,7 +445,7 @@ impl<'p> Generator<'p> {
 			besl::Nodes::Input {
 				name, location, format, ..
 			} => {
-				if matches!(self.stage, Stages::Vertex | Stages::Fragment) {
+				if matches!(self.stage, Stages::Vertex | Stages::Fragment { .. }) {
 					return;
 				}
 				let format = &program[format];
@@ -471,7 +471,7 @@ impl<'p> Generator<'p> {
 				count,
 				..
 			} => {
-				if count.is_some() || matches!(self.stage, Stages::Vertex | Stages::Fragment) {
+				if count.is_some() || matches!(self.stage, Stages::Vertex | Stages::Fragment { .. }) {
 					return;
 				}
 				let format = &program[format];
@@ -706,7 +706,7 @@ impl<'p> Generator<'p> {
 		// Shader type as comment (user preference: Option B), followed by the stage's feature requirements.
 		let (stage, requirement) = match compilation_settings.stage {
 			Stages::Vertex => ("vertex", ""),
-			Stages::Fragment => ("fragment", ""),
+			Stages::Fragment { .. } => ("fragment", ""),
 			Stages::Compute { .. } => (
 				"compute",
 				"// Requires: Wave intrinsics (WaveGetLaneCount, WaveGetLaneIndex, etc.)\n",
@@ -732,7 +732,7 @@ impl<'p> Generator<'p> {
 		hlsl_block.push_str("#pragma pack_matrix(column_major)\nstatic const float PI = 3.14159265359;");
 		// A pixel shader's position is an entry-point parameter, which helpers can't see, so the entry point copies it
 		// into this static, which `main` and every helper read. See `Generator::emit_function_prologue`.
-		if matches!(compilation_settings.stage, Stages::Fragment) {
+		if matches!(compilation_settings.stage, Stages::Fragment { .. }) {
 			let _ = write!(hlsl_block, "\nstatic float4 {FRAGMENT_POSITION};");
 		}
 

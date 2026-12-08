@@ -358,7 +358,7 @@ fn prepare_shader_with_options<'b>(
 	let stage = PlatformShaderLanguage::current_platform().lower_stage(stage, name, &mut program)?;
 
 	// Reflect the declarations that reach the entry point, using the same dependency walk as the backends.
-	let raster_main = matches!(stage, Stages::Vertex | Stages::Mesh { .. } | Stages::Fragment)
+	let raster_main = matches!(stage, Stages::Vertex | Stages::Mesh { .. } | Stages::Fragment { .. })
 		.then(|| program.get_main().unwrap());
 	let varyings = raster_main
 		.into_iter()
@@ -367,7 +367,7 @@ fn prepare_shader_with_options<'b>(
 			let (name, format, location, per_primitive) = match (stage, program[&node].node()) {
 				(Stages::Vertex | Stages::Mesh { .. }, besl::Nodes::Output { name, format, location, per_vertex, .. }) =>
 					(*name, *format, *location, matches!(stage, Stages::Mesh { .. }) && !*per_vertex),
-				(Stages::Fragment, besl::Nodes::Input { name, format, location, per_primitive }) =>
+				(Stages::Fragment { .. }, besl::Nodes::Input { name, format, location, per_primitive }) =>
 					(*name, *format, *location, *per_primitive),
 				_ => return None,
 			};

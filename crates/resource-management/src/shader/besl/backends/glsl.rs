@@ -1096,4 +1096,12 @@ mod tests {
 
 		compile(&shader, "besl-fetch");
 	}
+
+	#[test]
+	fn early_fragment_tests_mark_only_the_fragments_that_ask_for_them() {
+		let early = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment_with_early_tests());
+		assert!(early.contains("layout(early_fragment_tests) in;"), "Expected GLSL with early fragment tests to contain 'layout(early_fragment_tests) in;'. GLSL: '{early}'");
+		let late = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment());
+		assert!(!late.contains("layout(early_fragment_tests) in;"), "Expected GLSL without early fragment tests not to contain 'layout(early_fragment_tests) in;'. GLSL: '{late}'");
+	}
 }

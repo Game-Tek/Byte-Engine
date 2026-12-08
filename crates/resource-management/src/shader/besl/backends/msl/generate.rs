@@ -221,10 +221,10 @@ impl<'p> Generator<'p> {
 
 		match shader_compilation_settings.stage {
 			Stages::Vertex if self.has_raster_interface(order) => {
-				self.generate_raster_shader(&mut string, order, main_function_node, true)
+				self.generate_raster_shader(&mut string, order, main_function_node, shader_compilation_settings.stage)
 			}
-			Stages::Fragment if self.has_raster_interface(order) || self.has_non_void_return(main_function_node) => {
-				self.generate_raster_shader(&mut string, order, main_function_node, false)
+			Stages::Fragment { .. } if self.has_raster_interface(order) || self.has_non_void_return(main_function_node) => {
+				self.generate_raster_shader(&mut string, order, main_function_node, shader_compilation_settings.stage)
 			}
 			Stages::Compute { .. } => self.generate_compute_shader(
 				&mut string,

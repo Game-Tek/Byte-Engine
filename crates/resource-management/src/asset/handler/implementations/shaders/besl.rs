@@ -212,8 +212,22 @@ pub(crate) fn parse_shader_settings(spec: Option<&BEADType>) -> Result<ShaderGen
 			.map_or(Ok(WorkgroupSize::DEFAULT.into()), parse_workgroup_size)
 	};
 
+	// Only fragment stages run early fragment tests, which default to off.
+	let early_fragment_tests = match spec.get("early_fragment_tests") {
+		None => false,
+		Some(value) if stage == "Fragment" => value.as_bool().ok_or_else(|| {
+			"Invalid early fragment tests setting. The most likely cause is that `early_fragment_tests` is not `true` or `false`. Set it to `true` or `false`.".to_string()
+		})?,
+		Some(_) => {
+			return Err(format!(
+				"`early_fragment_tests` is set on a `{stage}` shader. The most likely cause is the setting copied from a fragment shader's `.besl.bead` file. Remove `early_fragment_tests`, which only `Fragment` shaders accept."
+			));
+		}
+	};
+
 	Ok(match stage {
 		"Vertex" => ShaderGenerationSettings::vertex(),
+		"Fragment" if early_fragment_tests => ShaderGenerationSettings::fragment_with_early_tests(),
 		"Fragment" => ShaderGenerationSettings::fragment(),
 		"RayGeneration" => ShaderGenerationSettings::ray_generation(),
 		"ClosestHit" => ShaderGenerationSettings::closest_hit(),
@@ -875,6 +889,25 @@ mod tests {
 	}
 
 	#[test]
+	fn shader_settings_turn_on_early_fragment_tests_only_for_fragments() {
+		let stage = |bead: &str| parse_shader_settings(Some(&crate::asset::parse_json(bead).unwrap())).map(|settings| settings.stage);
+		assert!(matches!(
+			stage(r#"{ "stage": "Fragment", "early_fragment_tests": true }"#),
+			Ok(Stages::Fragment {
+				early_fragment_tests: true
+			})
+		));
+		assert!(matches!(
+			stage(r#"{ "stage": "Fragment" }"#),
+			Ok(Stages::Fragment {
+				early_fragment_tests: false
+			})
+		));
+		assert!(stage(r#"{ "stage": "Fragment", "early_fragment_tests": "yes" }"#).is_err());
+		assert!(stage(r#"{ "stage": "Compute", "early_fragment_tests": true }"#).is_err());
+	}
+
+	#[test]
 	fn workgroup_dimensions_accept_positional_and_named_omissions_and_reject_invalid_shapes() {
 		for (workgroup, expected) in [
 			("[]", (1, 1, 1)),
@@ -956,7 +989,7 @@ mod tests {
 			}
 		"#;
 
-		let (_, interface, _) = prepare_shader(&builtins, besl::parse(source).unwrap(), "reflection.besl", Stages::Fragment)
+		let (_, interface, _) = prepare_shader(&builtins, besl::parse(source).unwrap(), "reflection.besl", Stages::Fragment { early_fragment_tests: false })
 			.expect(
 				"Failed to prepare standalone descriptor reflection. The most likely cause is invalid descriptor fixture syntax.",
 			);
@@ -1046,7 +1079,7 @@ mod tests {
 			&builtins,
 			besl::parse(source).unwrap(),
 			"passes/resolve.besl",
-			Stages::Fragment,
+			Stages::Fragment { early_fragment_tests: false },
 		)
 		.expect("Failed to prepare layered descriptor reflection. The most likely cause is invalid layer fixture syntax.");
 
@@ -1077,7 +1110,7 @@ mod tests {
 			let source = format!(
 				"Scene: layer {{ views: descriptor<{{ type: f32[], binding: 0, access: read }}>; {members} }}\nmain: fn (scene: Scene) -> void {{ {body} }}"
 			);
-			let (_, interface, _) = prepare_shader(&builtins, besl::parse(&source).unwrap(), "shader.besl", Stages::Fragment)
+			let (_, interface, _) = prepare_shader(&builtins, besl::parse(&source).unwrap(), "shader.besl", Stages::Fragment { early_fragment_tests: false })
 				.expect("Expected the shader to link");
 			interface.sets[0].identity()
 		};

@@ -12,6 +12,7 @@ const RAY_GENERATION_DOCS_PATH: &str = "reference/besl/intrinsics#ray-generation
 const CLOSEST_HIT_DOCS_PATH: &str = "reference/besl/intrinsics#closest-hit-stage";
 const INPUT_ATTACHMENTS_DOCS_PATH: &str = "reference/besl/interface#input-attachments";
 const BAIL_OUT_DOCS_PATH: &str = "reference/besl/language#bail-out-of-a-fragment";
+const EARLY_FRAGMENT_TESTS_DOCS_PATH: &str = "reference/besl/interface#early-fragment-tests";
 
 /// The calls that read compute invocation values, which ray tracing stages don't have.
 const COMPUTE_INVOCATION_INTRINSICS: [&str; 5] = [
@@ -38,7 +39,11 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 		validate_closest_hit_descriptors(name, program)?;
 	}
 	match stage {
-		Stages::Fragment => {}
+		Stages::Fragment { early_fragment_tests } => {
+			if early_fragment_tests {
+				validate_early_fragment_tests(name, program, &main)?;
+			}
+		}
 		Stages::Tile { tile, local_size } => validate_tile_input_attachments(tile, local_size, name, program)?,
 		_ => validate_no_input_attachments(stage, name, program)?,
 	}
@@ -55,7 +60,7 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 /// Rejects a `main` declared `-> T | ()` outside a fragment stage. The lexer lets only bailing functions bail out and
 /// call bailing functions, so with a non-bailing `main` no bail-out can run in another stage.
 fn validate_bail_out(program: &besl::Program, stage: Stages, name: &str, main: &besl::NodeId) -> Result<(), String> {
-	if matches!(stage, Stages::Fragment) || !matches!(program[main].node(), besl::Nodes::Function { bails: true, .. }) {
+	if matches!(stage, Stages::Fragment { .. }) || !matches!(program[main].node(), besl::Nodes::Function { bails: true, .. }) {
 		return Ok(());
 	}
 	Err(format!(
@@ -143,6 +148,21 @@ fn validate_no_input_attachments(stage: Stages, name: &str, program: &besl::Prog
 		"{stage} shader `{name}` declares input attachment `{attachment}`. The most likely cause is a layer with an input attachment taken by a shader that doesn't shade a pixel, or a `.besl.bead` file with the wrong `stage`. Read the attachment only in a `Fragment` or `Tile` shader: move `{attachment}` to a layer only fragment or tile shaders take, or set `stage` to `Fragment` or `Tile`. See {}.",
 		crate::online_docs_url(INPUT_ATTACHMENTS_DOCS_PATH),
 		stage = stage_name(stage),
+	))
+}
+
+/// Rejects a `depth` output from a fragment stage with early fragment tests: the tests run on the rasterized depth
+/// before the shader could replace it.
+fn validate_early_fragment_tests(name: &str, program: &besl::Program, main: &besl::NodeId) -> Result<(), String> {
+	let writes_depth = crate::shader::generator::ordered_shader_nodes(program, main, "BESL")
+		.iter()
+		.any(|node| matches!(program[node].node(), besl::Nodes::Output { name, .. } if besl::is_fragment_depth_output(program.text(*name))));
+	if !writes_depth {
+		return Ok(());
+	}
+	Err(format!(
+		"Fragment shader `{name}` returns a `depth` output but runs early fragment tests. The most likely cause is early fragment tests turned on for a shader that replaces its fragments' depth, which the tests compare before the shader runs. Remove the `depth` field from the output record, or turn early fragment tests off for this shader. See {}.",
+		crate::online_docs_url(EARLY_FRAGMENT_TESTS_DOCS_PATH),
 	))
 }
 
@@ -327,7 +347,7 @@ fn call_violation(stage: Stages, name: &str, call: &str) -> Option<String> {
 fn stage_name(stage: Stages) -> &'static str {
 	match stage {
 		Stages::Vertex => "Vertex",
-		Stages::Fragment => "Fragment",
+		Stages::Fragment { .. } => "Fragment",
 		Stages::Compute { .. } => "Compute",
 		Stages::Tile { .. } => "Tile",
 		Stages::Task { .. } => "Task",
@@ -340,6 +360,7 @@ fn stage_name(stage: Stages) -> &'static str {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use super::super::{FRAGMENT_DEPTH_OUTPUT_FRAGMENT, FRAGMENT_PIXEL_FRAGMENT};
 
 	/// The declarations every fixture reads: the payload closest hits take and return, and the layer of the scene ray
 	/// queries test, which every fixture's `main` takes as `world`.
@@ -417,7 +438,7 @@ mod tests {
 	fn shaders_that_break_their_stage_rules_are_rejected() {
 		let cases = [
 			(
-				Stages::Fragment,
+				Stages::Fragment { early_fragment_tests: false },
 				"main: fn () -> void { let hit: Hit = intersect(world.scene, 255, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), 0.0, 1.0); }",
 				"calls `intersect`",
 			),
@@ -523,7 +544,7 @@ mod tests {
 			"declares input attachment `albedo`",
 		);
 		validate(
-			Stages::Fragment,
+			Stages::Fragment { early_fragment_tests: false },
 			&format!("{ATTACHMENT} main: fn () -> output {{ color: vec4f }} {{ return {{ color: load(albedo) }}; }}"),
 		)
 		.expect("Expected a fragment shader to read its input attachment");
@@ -657,7 +678,7 @@ mod tests {
 			"calls `dfdy`",
 		);
 		validate(
-			Stages::Fragment,
+			Stages::Fragment { early_fragment_tests: false },
 			r#"
 			in_pos: input<vec3f, 0>;
 			main: fn () -> output { color: vec4f } {
@@ -667,5 +688,21 @@ mod tests {
 			"#,
 		)
 		.expect("Expected a fragment shader to call dfdx and dfdy");
+	}
+
+	#[test]
+	fn early_fragment_tests_reject_a_depth_output() {
+		let early = Stages::Fragment {
+			early_fragment_tests: true,
+		};
+		assert_rejected(early, FRAGMENT_DEPTH_OUTPUT_FRAGMENT, "early fragment tests");
+		validate(
+			Stages::Fragment {
+				early_fragment_tests: false,
+			},
+			FRAGMENT_DEPTH_OUTPUT_FRAGMENT,
+		)
+		.expect("Expected a fragment without early fragment tests to return its depth");
+		validate(early, FRAGMENT_PIXEL_FRAGMENT).expect("Expected a fragment with early fragment tests and no depth output");
 	}
 }

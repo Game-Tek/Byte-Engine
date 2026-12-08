@@ -25,7 +25,11 @@ pub enum Stages {
 		maximum_primitives: u32,
 		local_size: Extent,
 	},
-	Fragment,
+	Fragment {
+		/// Whether the depth and stencil tests run before the shader, so it runs, and its storage writes land, only
+		/// for fragments that pass them. A stage with them can't write a `depth` output.
+		early_fragment_tests: bool,
+	},
 	/// A compute-like stage for screen passes whose results are color attachments. It runs once per `tile` x `tile`
 	/// pixel tile of its outputs, with `local_size` threads per tile. Metal runs it as a tile function inside a render
 	/// pass, so its outputs never need shader-write usage; other platforms run it as a compute shader.
@@ -48,7 +52,7 @@ impl Stages {
 			| Stages::Task { local_size, .. }
 			| Stages::Mesh { local_size, .. }
 			| Stages::Tile { local_size, .. } => Some(local_size),
-			Stages::Vertex | Stages::Fragment | Stages::RayGeneration | Stages::ClosestHit => None,
+			Stages::Vertex | Stages::Fragment { .. } | Stages::RayGeneration | Stages::ClosestHit => None,
 		}
 	}
 
@@ -61,7 +65,7 @@ impl Stages {
 	///
 	/// Only fragment inputs and raster-producing outputs participate in interpolation.
 	pub(crate) fn interpolates_inputs(self) -> bool {
-		matches!(self, Stages::Fragment)
+		matches!(self, Stages::Fragment { .. })
 	}
 
 	/// Reports whether the stage writes interpolated outputs, so backends mark integer outputs as flat.
@@ -281,7 +285,7 @@ pub(crate) fn validate_raster_builtins(program: &besl::Program, stage: &Stages, 
 		let (in_stage, format, expected) = match node.node() {
 			besl::Nodes::Input { name, format, .. } if is_vertex_builtin_input(program.text(*name)) => (vertex, format, "u32"),
 			besl::Nodes::Input { name, format, .. } if is_fragment_builtin_input(program.text(*name)) => (
-				matches!(stage, Stages::Fragment),
+				matches!(stage, Stages::Fragment { .. }),
 				format,
 				if program.text(*name) == besl::PIXEL_BUILTIN { "vec2u" } else { "u32" },
 			),
@@ -289,7 +293,7 @@ pub(crate) fn validate_raster_builtins(program: &besl::Program, stage: &Stages, 
 				(vertex, format, "u32")
 			}
 			besl::Nodes::Output { name, format, .. } if besl::is_fragment_depth_output(program.text(*name)) => {
-				(matches!(stage, Stages::Fragment), format, "f32")
+				(matches!(stage, Stages::Fragment { .. }), format, "f32")
 			}
 			_ => continue,
 		};
@@ -518,7 +522,18 @@ impl Settings {
 	}
 
 	pub fn fragment() -> Settings {
-		Self::from_stage(Stages::Fragment)
+		Self::from_stage(Stages::Fragment {
+			early_fragment_tests: false,
+		})
+	}
+
+	/// Returns the settings of a fragment shader that runs only for fragments that pass the depth and stencil tests,
+	/// so its storage writes land only at visible fragments. Use it for a pass that writes per-pixel data beside
+	/// its color, such as the transparent phase's forward draws.
+	pub fn fragment_with_early_tests() -> Settings {
+		Self::from_stage(Stages::Fragment {
+			early_fragment_tests: true,
+		})
 	}
 
 	pub fn vertex() -> Settings {
@@ -1507,7 +1522,7 @@ pub mod tests {
 			)
 			.is_ok()
 		);
-		assert!(super::validate_workgroup_storage_stage(&program, &super::Stages::Fragment, &order).is_err());
+		assert!(super::validate_workgroup_storage_stage(&program, &super::Stages::Fragment { early_fragment_tests: false }, &order).is_err());
 	}
 
 	pub fn bindings<'b>(builtins: &'b besl::Builtins) -> besl::Program<'b> {

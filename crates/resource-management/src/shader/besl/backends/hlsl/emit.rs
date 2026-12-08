@@ -69,7 +69,7 @@ impl<'p> Generator<'p> {
 		let program = self.program;
 		// The vertex or mesh shader writes the position first, so a pixel shader declares it first too, read or not, and
 		// every varying after it lines up with the register the previous stage wrote it to.
-		if matches!(self.stage, Stages::Fragment) {
+		if matches!(self.stage, Stages::Fragment { .. }) {
 			if has_previous_parameter {
 				self.emit_separator(string);
 			}
@@ -89,7 +89,7 @@ impl<'p> Generator<'p> {
 				continue;
 			}
 			// A paired fragment bake replaces these complete parameter spans with the producer's layout.
-			let linkable = matches!(self.stage, Stages::Fragment) && program.text(*name) != besl::PRIMITIVE_INDEX_BUILTIN;
+			let linkable = matches!(self.stage, Stages::Fragment { .. }) && program.text(*name) != besl::PRIMITIVE_INDEX_BUILTIN;
 			if linkable {
 				string.push_str("/*_besl_varying_begin*/");
 			}
@@ -109,7 +109,7 @@ impl<'p> Generator<'p> {
 				has_previous_parameter = true;
 				continue;
 			}
-			if matches!(self.stage, Stages::Fragment) && program.text(*name) == besl::PRIMITIVE_INDEX_BUILTIN {
+			if matches!(self.stage, Stages::Fragment { .. }) && program.text(*name) == besl::PRIMITIVE_INDEX_BUILTIN {
 				let _ = write!(
 					string,
 					"{} {} : SV_PrimitiveID",
@@ -169,10 +169,10 @@ impl<'p> Generator<'p> {
 				string.push_str(" : SV_Position");
 			} else if layer {
 				string.push_str(" : SV_RenderTargetArrayIndex");
-			} else if matches!(self.stage, Stages::Fragment) && besl::is_fragment_depth_output(program.text(*name)) {
+			} else if matches!(self.stage, Stages::Fragment { .. }) && besl::is_fragment_depth_output(program.text(*name)) {
 				string.push_str(" : SV_Depth");
 			} else {
-				let semantic = if matches!(self.stage, Stages::Fragment) {
+				let semantic = if matches!(self.stage, Stages::Fragment { .. }) {
 					"SV_Target"
 				} else {
 					"TEXCOORD"

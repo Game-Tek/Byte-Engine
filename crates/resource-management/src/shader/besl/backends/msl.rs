@@ -2018,4 +2018,12 @@ mod tests {
 
 		compile_natively(&shader, "besl-explicit-fragment-output").await;
 	}
+
+	#[test]
+	fn early_fragment_tests_mark_only_the_fragments_that_ask_for_them() {
+		let early = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment_with_early_tests());
+		assert!(early.contains("[[early_fragment_tests]] fragment "), "Expected MSL with early fragment tests to contain '[[early_fragment_tests]] fragment '. MSL: '{early}'");
+		let late = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment());
+		assert!(!late.contains("[[early_fragment_tests]] fragment "), "Expected MSL without early fragment tests not to contain '[[early_fragment_tests]] fragment '. MSL: '{late}'");
+	}
 }

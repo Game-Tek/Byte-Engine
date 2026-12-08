@@ -197,6 +197,8 @@ pub(crate) struct RasterStageContext {
 	pub(crate) has_instance_index: bool,
 	/// Whether the stage is a fragment, whose entry point takes its window position as `_besl_fragment_position`.
 	pub(crate) fragment: bool,
+	/// Whether the fragment entry point runs only for fragments that pass the depth and stencil tests.
+	pub(crate) early_fragment_tests: bool,
 }
 
 #[derive(Default)]

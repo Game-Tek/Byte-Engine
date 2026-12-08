@@ -299,6 +299,24 @@ pub(super) fn resolve_value_type(program: &Program, node: &NodeId) -> Result<Val
 	})
 }
 
+/// Returns the array aggregate of `count` packed `element`s, named and laid out the way the lexer resolves `T[N]`.
+fn array_value_type(element: &ValueType, count: usize) -> ValueType {
+	let fields = (0..count)
+		.map(|index| BufferMemberLayout {
+			name: format!("value_{index}"),
+			offset: index * element.size(),
+			value_type: element.clone(),
+			count: 1,
+		})
+		.collect();
+	ValueType::Struct {
+		name: format!("{}[{count}]", element.name()),
+		fields,
+		size: element.size() * count,
+		alignment: element.alignment(),
+	}
+}
+
 pub(super) fn is_resource_type(value_type: &ValueType) -> bool {
 	matches!(
 		value_type,
@@ -378,13 +396,7 @@ pub(super) fn compile_member_layouts(
 		match member.node() {
 			Nodes::Member { name, r#type, count } => {
 				let name = program.text(*name);
-				// Aggregate `Value` instances do not represent nested arrays, so only outer buffer layouts may retain counts.
-				if count.is_some() && !allow_array_members {
-					return Err(VmError::UnsupportedBufferLayout {
-						message: format!("Struct field `{}` cannot be an array", name),
-					});
-				}
-				let value_type = resolve_value_type(program, r#type)?;
+				let mut value_type = resolve_value_type(program, r#type)?;
 				if is_resource_type(&value_type) {
 					return Err(VmError::UnsupportedBufferLayout {
 						message: format!("Buffer member `{}` cannot contain resource handles", name),
@@ -397,9 +409,16 @@ pub(super) fn compile_member_layouts(
 						),
 					});
 				}
+				let mut count = count.map(std::num::NonZeroUsize::get).unwrap_or(1);
+				// A struct value holds one `Value` per field, so a counted field of a nested struct becomes one array
+				// value, the same `value_0`..`value_N` aggregate a `T[N]` type resolves to. Outer buffer layouts keep the
+				// count, so buffer access indexes the elements in place.
+				if count > 1 && !allow_array_members {
+					value_type = array_value_type(&value_type, count);
+					count = 1;
+				}
 				offset = offset.next_multiple_of(value_type.alignment());
 				alignment = alignment.max(value_type.alignment());
-				let count = count.map(std::num::NonZeroUsize::get).unwrap_or(1);
 				let member_size = value_type
 					.size()
 					.checked_mul(count)
@@ -641,27 +660,10 @@ pub(super) fn array_element_type(value_type: &ValueType) -> Result<(ValueType, u
 	if let (Some(width), Some(scalar)) = (vector_width(value_type), vector_scalar_type(value_type)) {
 		return Ok((scalar, width));
 	}
-	let ValueType::Struct { fields, .. } = value_type else {
-		return Err(VmError::UnsupportedExpression {
-			message: format!("`{}` cannot be indexed as an aggregate value", value_type.name()),
-		});
-	};
-	let first = fields.first().ok_or_else(|| VmError::UnsupportedExpression {
-		message: "Cannot index an empty aggregate value".to_string(),
+	let elements = value_type.array_elements().ok_or_else(|| VmError::UnsupportedExpression {
+		message: format!("`{}` cannot be indexed as an array value", value_type.name()),
 	})?;
-	if fields.iter().enumerate().any(|(index, field)| {
-		field
-			.name()
-			.strip_prefix("value_")
-			.and_then(|suffix| suffix.parse::<usize>().ok())
-			!= Some(index)
-			|| field.value_type() != first.value_type()
-	}) {
-		return Err(VmError::UnsupportedExpression {
-			message: format!("`{}` is a struct, not an indexable array value", value_type.name()),
-		});
-	}
-	Ok((first.value_type().clone(), fields.len()))
+	Ok((elements[0].value_type().clone(), elements.len()))
 }
 
 pub(super) fn aggregate_member_layout(value_type: &ValueType, member_name: &str) -> Result<(usize, ValueType, usize), VmError> {

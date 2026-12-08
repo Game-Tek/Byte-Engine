@@ -156,6 +156,23 @@ impl ValueType {
 			.map(|(_, value_type)| value_type.clone())
 	}
 
+	/// Returns the elements of an array value, the `value_0`..`value_N` struct a `T[N]` type resolves to, or `None` for
+	/// any other type.
+	pub(in super::super) fn array_elements(&self) -> Option<&[BufferMemberLayout]> {
+		let ValueType::Struct { fields, .. } = self else {
+			return None;
+		};
+		let first = fields.first()?;
+		fields
+			.iter()
+			.enumerate()
+			.all(|(position, field)| {
+				field.name().strip_prefix("value_").and_then(|suffix| suffix.parse::<usize>().ok()) == Some(position)
+					&& field.value_type() == first.value_type()
+			})
+			.then_some(fields.as_slice())
+	}
+
 	pub(in super::super) fn field(&self, name: &str) -> Option<&BufferMemberLayout> {
 		match self {
 			ValueType::Struct { fields, .. } => fields.iter().find(|field| field.name() == name),

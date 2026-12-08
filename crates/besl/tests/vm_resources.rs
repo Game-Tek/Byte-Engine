@@ -469,6 +469,47 @@ fn texture_access_rejects_stale_cross_format_views() {
 }
 
 #[test]
+fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
+	let builtins = besl::Builtins::new();
+	let program = compile_to_besl(
+		r#"
+		Item: struct { scale: f32, values: u32[3], }
+		Items: struct { item: Item, }
+		items: descriptor<{ type: Items, binding: 0, access: read }>;
+		results: descriptor<{ type: u32[], binding: 1, access: write }>;
+		main: fn () -> void {
+			let i: u32 = 2;
+			results[0] = items.item.values[i];
+			let item: Item = items.item;
+			results[1] = item.values[1];
+		}
+		"#,
+		besl::Program::new(&builtins),
+	)
+	.expect("Expected a struct with an array field to link");
+	let executable = ExecutableProgram::compile(&program).expect("Expected a struct with an array field to compile");
+	let mut items = executable.buffer(ResourceSlot::new(0));
+	for (index, value) in [5u32, 7, 9].into_iter().enumerate() {
+		items
+			.write(Place::from("item").member("values").at(index), Value::U32(value))
+			.expect("Expected an array field element write");
+	}
+	let mut results = executable.array_buffer(ResourceSlot::new(1), 2);
+
+	let mut descriptors = executable.bindings();
+	descriptors.bind_buffer(ResourceSlot::new(0), &mut items);
+	descriptors.bind_buffer(ResourceSlot::new(1), &mut results);
+	executable.run_main(&mut descriptors).expect("Expected array field reads to execute");
+
+	assert_eq!(results.read(0), Ok(Value::U32(9)));
+	assert_eq!(results.read(1), Ok(Value::U32(7)));
+	assert_eq!(
+		items.read(Place::from("item").member("values").at(3)),
+		Err(VmError::BufferArrayIndexOutOfBounds { index: 3, count: 3 })
+	);
+}
+
+#[test]
 fn buffer_layout_rejects_unsupported_member_shapes() {
 	let builtins = besl::Builtins::new();
 	let add_result = |program: &mut Program| {
@@ -486,23 +527,6 @@ fn buffer_layout_rejects_unsupported_member_shapes() {
 			true,
 		));
 	};
-
-	// Nested array inside a struct member.
-	let mut nested = Program::new(&builtins);
-	let u32_type = nested.get_child(nested.root(), "u32").unwrap();
-	let values_name = nested.intern("values");
-	let values = nested.add(Node::array(values_name, u32_type, 2));
-	let item_struct = nested.intern("Item");
-	let item_type = nested.add_to_root(Node::r#struct(item_struct, vec![values]));
-	let item_name = nested.intern("item");
-	let item = nested.add(Node::member(item_name, item_type));
-	let items_name = nested.intern("items");
-	nested.add_to_root(Node::binding(items_name, BindingTypes::Buffer { members: vec![item] }, 0, true, false));
-	add_result(&mut nested);
-	assert!(matches!(
-		compile_program("main: fn () -> void { result.value = items.item.values[0]; }", nested),
-		Err(VmError::UnsupportedBufferLayout { .. })
-	));
 
 	// Overflowing array element count.
 	let mut overflow = Program::new(&builtins);

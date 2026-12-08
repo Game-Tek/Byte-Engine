@@ -187,17 +187,26 @@ impl Buffer {
 			}
 		};
 
-		// The fields of nested structs. A struct field is never an array, so only member steps remain.
+		// The fields of nested structs. An array field of a nested struct is an array value whose fields are its
+		// elements, `value_0` first, so an element step selects one of those fields.
 		for step in steps {
-			let Step::Member(name) = step else {
-				return Err(invalid(format!(
-					"A `{}` has no elements to index. Index only array members and array buffers",
-					value_type.name()
-				)));
+			let field = match step {
+				Step::Member(name) => value_type.field(name).ok_or_else(|| VmError::UnknownBufferMember {
+					member: format!("{}.{name}", value_type.name()),
+				})?,
+				Step::Element(index) => {
+					let elements = value_type.array_elements().ok_or_else(|| {
+						invalid(format!(
+							"A `{}` has no elements to index. Index only array members, array fields, and array buffers",
+							value_type.name()
+						))
+					})?;
+					elements.get(index).ok_or(VmError::BufferArrayIndexOutOfBounds {
+						index,
+						count: elements.len(),
+					})?
+				}
 			};
-			let field = value_type.field(name).ok_or_else(|| VmError::UnknownBufferMember {
-				member: format!("{}.{name}", value_type.name()),
-			})?;
 			offset += field.offset();
 			value_type = field.value_type();
 		}

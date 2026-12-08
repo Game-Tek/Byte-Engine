@@ -391,6 +391,14 @@ fn resolve_buffer_access(
 						message: "Buffer access cannot use more than one dynamic index".to_string(),
 					});
 				}
+				// An array-valued struct field indexes its elements in place.
+				if current_count == 1
+					&& let Some(elements) = resolved.value_type.array_elements()
+				{
+					current_count = elements.len();
+					resolved.value_type = elements[0].value_type().clone();
+					current_stride = resolved.value_type.size();
+				}
 				resolved.stride = current_stride;
 				resolved.count = Some(current_count);
 				resolved.index_expression = Some(*index_expression);

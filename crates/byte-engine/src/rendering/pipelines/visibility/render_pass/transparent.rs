@@ -1,5 +1,5 @@
 //! The transparent phase: the blended surfaces, drawn forward over the opaque scene in one render pass, then their
-//! screen-space reflections, traced at half resolution and added to `Lit`.
+//! screen-space reflections, traced at half resolution, blended with the previous frame's, and added to `Lit`.
 //!
 //! The render pass keeps one blended layer, the nearest surface at each pixel, and shades each of its pixels once. It
 //! copies the opaque `Depth` into a transient depth, draws every blended meshlet into it depth-first with the
@@ -49,8 +49,11 @@ pub(crate) struct TransparentReflectionTargets {
 	specular: ghi::BaseImageHandle,
 	/// The blended surface's reverse-Z depth at each block's first pixel, or zero where no blended surface covers it.
 	depth: ghi::BaseImageHandle,
-	/// The traced light the composite adds to `Lit`.
+	/// The traced light and each ray's hit distance, which the temporal pass blends into `history`.
 	output: ghi::BaseImageHandle,
+	/// The traced light blended with the previous frame's, which the composite adds to `Lit` and the next frame's
+	/// temporal pass reads.
+	history: ghi::ImageHandle,
 }
 
 /// Creates one sink's half-resolution transparent reflection images. Next, give them to [`TransparentPass::new`] in the
@@ -65,10 +68,15 @@ pub(crate) fn create_transparent_reflection_targets(
 	};
 	let ray = half("Transparent Reflection Ray", ghi::Formats::RGBA16F, ghi::Uses::Storage);
 	let specular = half("Transparent Reflection Specular", ghi::Formats::RGBA16F, ghi::Uses::Storage);
-	let output = half("Transparent Reflection Output", ghi::Formats::RGBA16F, ghi::Uses::Storage | ghi::Uses::Image);
+	let output = half("Transparent Reflection Output", ghi::Formats::RGBA16F, ghi::Uses::Storage);
 	// Cleared to zero before each draw, so the trace and the composite skip the blocks no blended surface covers.
 	let depth = half("Transparent Reflection Depth", ghi::Formats::R32F, ghi::Uses::Storage);
-	TransparentReflectionTargets { ray, specular, depth, output }
+	let history = render_pass_builder.create_history_target(
+		ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage | ghi::Uses::Image)
+			.name("Transparent Reflection History"),
+		2,
+	);
+	TransparentReflectionTargets { ray, specular, depth, output, history }
 }
 
 /// The `TransparentPass` struct holds what one sink's transparent phase draws with: its render pass's targets, the
@@ -84,16 +92,16 @@ pub(super) struct TransparentPass {
 	/// evaluation, and the sun's cascades.
 	descriptor_sets: [ghi::DescriptorSetHandle; 4],
 	reflections_descriptor_set: ghi::DescriptorSetHandle,
-	/// The depth copy, the depth prepass, the reflection trace, and the reflection composite.
-	pipelines: Pipelines<4>,
-	/// Time the render pass, the reflection trace, and the composite.
-	counters: [ghi::CounterHandle; 3],
+	/// The depth copy, the depth prepass, the reflection trace, its temporal blend, and the reflection composite.
+	pipelines: Pipelines<5>,
+	/// Time the render pass, the reflection trace, its temporal blend, and the composite.
+	counters: [ghi::CounterHandle; 4],
 }
 
 /// The `TransparentDraw` struct holds what [`TransparentPass::prepare`] resolved for one frame's recording.
 pub(super) struct TransparentDraw<'a> {
 	pass: &'a TransparentPass,
-	pipelines: [ghi::PipelineHandle; 4],
+	pipelines: [ghi::PipelineHandle; 5],
 	/// The pipeline of each transparent uber shader the frame's instances use.
 	shaders: smallvec::SmallVec<[ghi::PipelineHandle; 2]>,
 	push_constant: MaterialEvaluationPushConstant,
@@ -107,13 +115,13 @@ pub(super) struct TransparentDraw<'a> {
 impl TransparentPass {
 	/// Binds the sink's `targets` and its stages' `descriptor_sets` (the scene, occlusion culling, material evaluation,
 	/// and directional shadow sets), and requests the pipelines. `counters` time the render pass, the reflection trace,
-	/// and the composite.
+	/// its temporal blend, and the composite.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		targets: TransparentTargets,
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
-		counters: [ghi::CounterHandle; 3],
+		counters: [ghi::CounterHandle; 4],
 	) -> Self {
 		let depth_copy_descriptor_set = set_layouts::create_set(context, set_layouts::DEPTH_COPY, "Depth Copy Descriptor Set", |set| {
 			[set.texture("source_depth", targets.depth)]
@@ -128,9 +136,13 @@ impl TransparentPass {
 					set.image("reflection_ray", reflections.ray),
 					set.image("reflection_specular", reflections.specular),
 					set.image("reflection_output", reflections.output),
-					set.texture("reflection_output_sampled", reflections.output),
 					set.image("reflection_depth", reflections.depth),
 					set.texture("opaque_depth", targets.depth),
+					set.image("reflection_history", reflections.history),
+					set.texture("reflection_history_sampled", reflections.history),
+					// The previous frame's copy holds nothing usable after a resize or on the sink's first frame; the
+					// temporal pass reads it only while the reflection parameters mark history valid.
+					set.texture_with_frame("previous_reflection_history", reflections.history, -1),
 				]
 			},
 		);
@@ -142,7 +154,13 @@ impl TransparentPass {
 			reflections_descriptor_set,
 			pipelines: Pipelines::request(
 				pipeline_manager,
-				["depth-copy", "transparent-prepass", "transparent-ssr-trace", "transparent-ssr-composite"],
+				[
+					"depth-copy",
+					"transparent-prepass",
+					"transparent-ssr-trace",
+					"transparent-ssr-temporal",
+					"transparent-ssr-composite",
+				],
 			),
 			counters,
 		}
@@ -177,7 +195,7 @@ impl TransparentPass {
 }
 
 impl TransparentDraw<'_> {
-	/// Records the transparent render pass, then the reflection trace and composite.
+	/// Records the transparent render pass, then the reflection trace, its temporal blend, and the composite.
 	pub(super) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
 		use ghi::submission::command_buffer::{
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
@@ -186,8 +204,8 @@ impl TransparentDraw<'_> {
 
 		let pass = self.pass;
 		let targets = pass.targets;
-		let [depth_copy, prepass, trace, composite] = self.pipelines;
-		let [draw_counter, trace_counter, composite_counter] = pass.counters;
+		let [depth_copy, prepass, trace, temporal, composite] = self.pipelines;
+		let [draw_counter, trace_counter, temporal_counter, composite_counter] = pass.counters;
 		let [scene, occlusion, evaluation, shadows] = pass.descriptor_sets;
 		let lit = ghi::AttachmentInformation::new(targets.lit, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
 			.format(crate::rendering::SCENE_COLOR_FORMAT);
@@ -247,6 +265,14 @@ impl TransparentDraw<'_> {
 		c.counter(trace_counter, |c| {
 			c.start_region(|label| label.write_str("Transparent SSR Trace"));
 			let bound = c.bind_compute_pipeline(trace);
+			bound.bind_descriptor_sets(&[scene, evaluation, pass.reflections_descriptor_set]);
+			bound.write_push_constant(0, self.camera_view as u32);
+			bound.dispatch(ghi::DispatchExtent::new(self.extent.scaled_down(2), Extent::square(8)));
+			c.end_region();
+		});
+		c.counter(temporal_counter, |c| {
+			c.start_region(|label| label.write_str("Transparent SSR Temporal"));
+			let bound = c.bind_compute_pipeline(temporal);
 			bound.bind_descriptor_sets(&[scene, evaluation, pass.reflections_descriptor_set]);
 			bound.write_push_constant(0, self.camera_view as u32);
 			bound.dispatch(ghi::DispatchExtent::new(self.extent.scaled_down(2), Extent::square(8)));

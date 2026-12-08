@@ -1,0 +1,1 @@
+{"name":"Transparent SSR Temporal","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/transparent-ssr-temporal.besl","push_constants":[{"offset":0,"size":4}]}}

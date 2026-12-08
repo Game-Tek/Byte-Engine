@@ -1,7 +1,8 @@
 // Traces half-resolution screen-space reflections for the blended surfaces the transparent phase drew, blending with the
-// prefiltered environment specular cubemap and writing pre-exposed reflected radiance to
-// `transparent_reflections.reflection_output`. A block whose first pixel no blended surface covers keeps the depth of
-// zero the render pass cleared it to, and traces nothing.
+// prefiltered environment specular cubemap and writing pre-exposed reflected radiance and the ray's hit distance to
+// `transparent_reflections.reflection_output`, which `transparent-ssr-temporal.besl` blends with the previous frame's. A
+// block whose first pixel no blended surface covers keeps the depth of zero the render pass cleared it to, and traces
+// nothing.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
@@ -10,6 +11,13 @@ use ::byte_engine::rendering::visibility::layouts::transparent_reflections::*;
 
 push_constant: push_constant {
 	camera_view: u32,
+}
+
+// What one reflection ray found: the hit's radiance in xyz and its weight in w, zero where it missed, and how far the
+// ray traveled to it, which the temporal pass reprojects the reflection by.
+TracedReflection: struct {
+	light: vec4f,
+	distance: f32,
 }
 
 reflection_cell_exit: fn (cell: vec2f, cell_size: f32, boundary: vec2f, exit_offset: vec2f, inverse_delta: vec2f) -> f32 {
@@ -143,8 +151,8 @@ trace_screen_space_reflection: fn (
 	view_depth: f32,
 	roughness: f32,
 	view_projection: mat4f
-) -> vec4f {
-	let miss: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+) -> TracedReflection {
+	let miss: TracedReflection = TracedReflection(vec4f(0.0, 0.0, 0.0, 0.0), 0.0);
 	when material_evaluation.reflection_parameters.history_valid == 0 {
 		true => {
 			return miss;
@@ -339,7 +347,10 @@ trace_screen_space_reflection: fn (
 	let outside_distance: f32 = max(max(max(-hit_uv.x, hit_uv.x - 1.0), max(-hit_uv.y, hit_uv.y - 1.0)), 0.0);
 	let mirror_fade: f32 = clamp((mirror_reach - outside_distance) / (0.5 * mirror_reach), 0.0, 1.0);
 	let distance_fade: f32 = clamp((max_distance - hit_distance) / (0.25 * max_distance), 0.0, 1.0);
-	return vec4f(radiance.x, radiance.y, radiance.z, facing_fade * mirror_fade * distance_fade);
+	return TracedReflection(
+		vec4f(radiance.x, radiance.y, radiance.z, facing_fade * mirror_fade * distance_fade),
+		hit_distance
+	);
 }
 
 horizon_occlusion: fn (reflection: vec3f, geometric_normal: vec3f) -> f32 {
@@ -387,10 +398,10 @@ main: fn (
 	let perspective_w: f32 = 1.0 / homogeneous_position.w;
 
 	let max_reflection_roughness: f32 = material_evaluation.reflection_parameters.max_roughness;
-	let screen_space_reflection: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let traced: TracedReflection = TracedReflection(vec4f(0.0, 0.0, 0.0, 0.0), 0.0);
 	when roughness < max_reflection_roughness && dot(reflection_direction, geometric_normal) > 0.0 {
 		true => {
-			screen_space_reflection = trace_screen_space_reflection(
+			traced = trace_screen_space_reflection(
 				material_evaluation,
 				world_position,
 				geometric_normal,
@@ -402,7 +413,7 @@ main: fn (
 		}
 		false => {}
 	}
-	let reflection_weight: f32 = screen_space_reflection.w * clamp((max_reflection_roughness - roughness) * 5.0, 0.0, 1.0);
+	let reflection_weight: f32 = traced.light.w * clamp((max_reflection_roughness - roughness) * 5.0, 0.0, 1.0);
 	let environment_specular: vec3f = vec3f(0.0, 0.0, 0.0);
 	when reflection_weight < 1.0 {
 		true => {
@@ -415,7 +426,15 @@ main: fn (
 		false => {}
 	}
 	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
-		+ vec3f(screen_space_reflection.x, screen_space_reflection.y, screen_space_reflection.z) * reflection_weight;
+		+ vec3f(traced.light.x, traced.light.y, traced.light.z) * reflection_weight;
 	let reflected: vec3f = specular_weight * specular_radiance;
-	write(transparent_reflections.reflection_output, half_pixel, vec4f(reflected.x, reflected.y, reflected.z, 1.0));
+	// A reflection of the environment alone has no hit to follow, which the temporal pass reads as a negative distance.
+	let distance: f32 = -1.0;
+	when reflection_weight > 0.0 {
+		true => {
+			distance = traced.distance;
+		}
+		false => {}
+	}
+	write(transparent_reflections.reflection_output, half_pixel, vec4f(reflected.x, reflected.y, reflected.z, distance));
 }

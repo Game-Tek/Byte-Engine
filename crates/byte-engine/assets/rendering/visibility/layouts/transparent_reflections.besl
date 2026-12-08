@@ -1,7 +1,8 @@
 // The descriptor set of the half-resolution transparent reflections: the transparent shaders export each 2x2 block's
 // reflection ray, geometric normal, specular weight, roughness, and depth; `transparent-ssr-trace.besl` traces
-// screen-space reflections at half resolution into `reflection_output`; and `transparent-ssr-composite.besl`
-// additively upsamples `reflection_output_sampled` onto `Lit`.
+// screen-space reflections at half resolution into `reflection_output`; `transparent-ssr-temporal.besl` blends that
+// with the previous frame's `reflection_history`; and `transparent-ssr-composite.besl` additively upsamples the blend
+// onto `Lit`.
 // `rendering/pipelines/visibility/render_pass/transparent.rs` creates it and binds its resources by these names.
 
 transparent_reflection_linear: sampler<{ filter: linear, mip_filter: nearest, address: clamp }>;
@@ -12,14 +13,20 @@ TransparentReflections: layer {
 	reflection_ray: descriptor<{ type: StorageImage<rgba16f>, binding: 0, access: read_write }>;
 	// Half-resolution pre-exposed specular weight (`specular_weight * source_alpha * exposure`) in rgb and roughness in w.
 	reflection_specular: descriptor<{ type: StorageImage<rgba16f>, binding: 1, access: read_write }>;
-	// Half-resolution traced specular radiance in rgb and 1.0 valid mask in w (0.0 on empty pixels).
-	reflection_output: descriptor<{ type: StorageImage<rgba16f>, binding: 2, access: write }>;
-	// Sampled view of `reflection_output` for bilinear upsampling in the composite pass.
-	reflection_output_sampled: descriptor<{ type: Texture2D, binding: 3, access: read, sampler: transparent_reflection_linear }>;
+	// Half-resolution traced specular radiance in rgb, and in w the distance the reflection ray traveled to its hit, or
+	// -1 where the block reflects the environment alone.
+	reflection_output: descriptor<{ type: StorageImage<rgba16f>, binding: 2, access: read_write }>;
 	// Half-resolution reverse-Z depth of the blended surface at each block's first pixel, which the trace rebuilds the
 	// surface's position from, or zero where no blended surface covers that pixel: the transparent phase clears it
 	// before it draws. `Depth` holds the opaque layer behind it, so it can't serve.
-	reflection_depth: descriptor<{ type: StorageImage<r32f>, binding: 4, access: read_write }>;
+	reflection_depth: descriptor<{ type: StorageImage<r32f>, binding: 3, access: read_write }>;
 	// `Depth`, the opaque layer's reversed depth, which the composite keeps reflections behind.
-	opaque_depth: descriptor<{ type: Texture2D, binding: 5, access: read, sampler: transparent_reflection_texel }>;
+	opaque_depth: descriptor<{ type: Texture2D, binding: 4, access: read, sampler: transparent_reflection_texel }>;
+	// Half-resolution blend of the traced light with the previous frame's in rgb, and in w one where a block was traced
+	// and zero elsewhere, so bilinear reads renormalize over traced blocks.
+	reflection_history: descriptor<{ type: StorageImage<rgba16f>, binding: 5, access: write }>;
+	// This frame's `reflection_history`, for the composite's bilinear upsampling.
+	reflection_history_sampled: descriptor<{ type: Texture2D, binding: 6, access: read, sampler: transparent_reflection_linear }>;
+	// The previous frame's `reflection_history`, which the temporal pass reprojects.
+	previous_reflection_history: descriptor<{ type: Texture2D, binding: 7, access: read, sampler: transparent_reflection_linear }>;
 }

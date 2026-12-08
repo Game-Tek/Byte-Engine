@@ -405,6 +405,8 @@ stage_counters! {
 	transparent_draw: "transparent-draw",
 	/// The blended surfaces' half-resolution screen-space reflection trace.
 	transparent_ssr_trace: "transparent-ssr-trace",
+	/// The blend of the blended surfaces' reflections with the previous frame's.
+	transparent_ssr_temporal: "transparent-ssr-temporal",
 	/// The blended surfaces' additive reflection upsample onto `Lit`.
 	transparent_ssr_composite: "transparent-ssr-composite",
 }
@@ -898,6 +900,7 @@ impl VisibilityRenderPass {
 				[
 					stage_counters.transparent_draw,
 					stage_counters.transparent_ssr_trace,
+					stage_counters.transparent_ssr_temporal,
 					stage_counters.transparent_ssr_composite,
 				],
 			),

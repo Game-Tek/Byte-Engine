@@ -114,10 +114,25 @@ pixels, in every mode:
    images.
 2. `transparent-ssr-trace.besl` traces a block only where its depth isn't
    zero. The render pass clears the depth image each frame first, so a block
-   no blended surface covers costs one read.
-3. `transparent-ssr-composite.besl` adds the traced light at every pixel of a
-   traced block where `Depth` isn't nearer than the block's blended surface,
-   reading the result bilinearly between blocks.
+   no blended surface covers costs one read. Next to the light it writes the
+   hit distance, or a negative distance where the block shows the environment.
+3. `transparent-ssr-temporal.besl` blends each traced block with the
+   reflection history, as the
+   [history rule](/docs/reference/rendering#transparent-phase) specifies. It
+   reprojects the reflected point, not the surface: the point the hit
+   distance reaches along the camera ray, or the camera ray's direction for
+   the environment. It clips the previous light to the mean and deviation of
+   the 3 × 3 traced blocks around it and keeps 0.9 of it, as the temporal
+   pass of screen-space indirect light does.
+4. `transparent-ssr-composite.besl` adds the filtered light at every pixel of
+   a traced block where `Depth` isn't nearer than the block's blended surface,
+   reading the history bilinearly between blocks.
+
+Each frame traces from a different jittered pixel, so the light a block finds
+changes from frame to frame. Temporal antialiasing can't steady it: the
+reflection is added to blended pixels, which the resolve treats as reactive
+and clamps to their neighborhood. The history pass averages it before the
+composite instead.
 
 ## The backdrop
 
@@ -174,8 +189,12 @@ runs the addition: the generator removes the statements that read it otherwise.
 - **Keep the backdrop to blended materials.** The bake rejects any other
   material that reads `scenecolor` or `sceneposition`, because nothing has
   copied the scene when the opaque phase shades.
-- **Clear the reflection depth every frame.** The trace and the composite
-  skip a block by its zero depth.
+- **Clear the reflection depth every frame.** The trace, the history pass,
+  and the composite skip a block by its zero depth.
+- **Mark traced blocks in the history.** The history pass writes 1 in the
+  fourth channel of a traced block and 0 elsewhere. The composite divides by
+  that weight to read only traced blocks, and the next frame rejects history
+  where it's zero.
 - **Share one Fresnel term.** Weight `transmission` by the reflectance that
   weights reflected light, so a change to the BRDF changes both.
 
@@ -191,10 +210,16 @@ runs the addition: the generator removes the statements that read it otherwise.
 - The backend tests check that every backend marks raster positions
   invariant.
 - The visibility tests check that the forward mesh stage, the reflection
-  trace and composite, the depth copy, and the backdrop copy lower to the
+  trace, history, and composite, the depth copy, and the backdrop copy lower to the
   platform shader language; that the depth copy returns the depth under each
   pixel as the fragment's depth; and that the backdrop holds the mean of each
   2 × 2 block of `Lit`.
+- The transparent reflection tests check, in the BESL VM, that the history
+  pass steadies a block whose traced light flickers, that it reprojects the
+  surface point, the reflected point, and the environment by their own
+  motion, and that it keeps only the current light where the history is
+  missing, off screen, or untraced. They also check that it converts the
+  previous light to the current exposure.
 - The BEMX lowering tests check, in the BESL VM, that the backdrop nodes read
   what the stage hands them, at their default and computed screen positions.
 - The material handler tests check that an opaque material, and a variant that

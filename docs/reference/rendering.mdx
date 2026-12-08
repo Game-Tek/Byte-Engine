@@ -1049,8 +1049,22 @@ top-left pixel, and only where the layer covers that pixel:
 | --- | --- |
 | Ray | The mirror ray, roughness, and specular weight of the block's top-left pixel, from the blended surface there. |
 | Trace | The [screen-space reflection](#reflections) rules, at half resolution. |
-| Result | The traced light, read bilinearly between blocks, is added to `Lit` at each pixel of a traced block where the opaque depth isn't nearer than the block's blended surface. |
 | Environment | Where the trace finds nothing, the prefiltered environment, by the same weights as an opaque pixel. |
+| History | Each traced block blends this frame's light with the light it showed in the previous frame, by the rules below, and the blend is the block's light. |
+| Result | The blended light, read bilinearly between traced blocks, is added to `Lit` at each pixel of a traced block where the opaque depth isn't nearer than the block's blended surface. |
+
+The history follows the reflected image rather than the surface, since a
+mirror shows what it reflects at a fixed point behind it:
+
+| History rule | Value |
+| --- | --- |
+| Virtual point | The point the block's reflection appears at: along the camera's ray through the block's blended surface, past that surface by the distance the reflection ray traveled to its hit. A block whose reflection found no hit shows the environment, which lies infinitely far along that camera ray. |
+| Previous position | Where the previous frame's view showed the virtual point. |
+| Previous light | The previous frame's blended light at the previous position, read bilinearly over the traced blocks there and converted to this frame's exposure. |
+| Neighborhood | The mean μ and standard deviation σ of each channel of this frame's traced light over the 3 × 3 blocks around the block, counting the traced ones. |
+| Clipped previous light | The previous light moved along the line toward μ until each channel lies within μ − σ to μ + σ. Light already inside is unchanged. |
+| Blend | 0.9 times the clipped previous light plus 0.1 times this frame's light. |
+| No history | The blend is this frame's light alone where the previous frame has no data for the sink, as for an opaque pixel's [reflection](#reflections), where the previous position lies outside the screen, or where no traced block of the previous frame lies under it. |
 
 ### Translucent materials
 

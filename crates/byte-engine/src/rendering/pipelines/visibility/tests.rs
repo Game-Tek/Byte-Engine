@@ -266,6 +266,7 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		// The transparent phase's forward mesh stage, which feeds the transparent uber shaders.
 		("forward_mesh", asset_source!("forward-mesh.besl"), mesh()),
 		("transparent_ssr_trace", asset_source!("transparent-ssr-trace.besl"), tile()),
+		("transparent_ssr_temporal", asset_source!("transparent-ssr-temporal.besl"), tile()),
 		(
 			"transparent_ssr_composite",
 			asset_source!("transparent-ssr-composite.besl"),
@@ -586,6 +587,7 @@ mod ssgi;
 mod subsurface;
 mod sun_shadows;
 mod task_culling;
+mod transparent_reflections;
 
 pub(super) use ambient_occlusion::*;
 use fog_light::*;

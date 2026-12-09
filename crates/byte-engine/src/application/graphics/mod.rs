@@ -195,8 +195,6 @@ pub struct GraphicsApplication {
 	/// world comes first: entities are created on its scope, and systems that follow them, such as physics, are
 	/// created on it by the application code that steps them.
 	scenes: Vec<SceneRoutes>,
-	/// The transforms every frame shows, sampled after each simulation step and resolved before each frame.
-	shown_transforms: ShownTransforms,
 
 	/// Every window and gamepad event ends up here before the world's actions pull it.
 	input: input::InputCollector,
@@ -289,7 +287,6 @@ struct Services {
 	actions: input::InputSink,
 	/// The world's scene routes.
 	world: SceneRoutes,
-	shown_transforms: ShownTransforms,
 	inspector: EntityHandle<DefaultInspector>,
 	http_inspector: HttpInspectorServer,
 	/// The console's thread, when the terminal console started; it joins the application's workers.
@@ -341,7 +338,6 @@ impl GraphicsApplication {
 		let debug_view_configuration = configuration.register(DEBUG_VIEW_CONFIGURATION);
 		let debug_views = Arc::new(rendering::DebugViewCatalog::default());
 		let renderer_debug_views = Arc::clone(&debug_views);
-		let transforms = world_messages.channel::<TransformationUpdate>();
 		// The store and the CPU services open on threads of their own while graphics creation stays on the caller.
 		let (resource_storage, services, (graphics_device, mut renderer, pipeline_compilation_servers)) =
 			std::thread::scope(|scope| {
@@ -360,9 +356,7 @@ impl GraphicsApplication {
 					let actions = input::InputSink::new(input.add_sink(), action_events.clone())
 						.with_declarations(world_messages.factory::<Action>().listener());
 					let world = SceneRoutes::new(world_messages.clone());
-					let shown_transforms = ShownTransforms::new(&world_messages);
 
-					// Register reflected posts after the shown transforms' future-only listener exists.
 					let mut inspector = DefaultInspector::new(
 						application_events.clone(),
 						configuration.clone(),
@@ -370,7 +364,6 @@ impl GraphicsApplication {
 						Arc::clone(&metrics),
 					);
 					inspector.set_debug_views(Arc::clone(&debug_views));
-					inspector.register_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, transforms.clone());
 					// The renderer replaces a camera or a light created again under its handle, so an update is a
 					// creation.
 					let scope = &world_messages;
@@ -384,9 +377,6 @@ impl GraphicsApplication {
 						DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
 						scope.channel::<rendering::DirectionalLightUpdate>(),
 					);
-					for message_type in [DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE] {
-						inspector.register_message(message_type, scope.channel::<DeleteMessage>());
-					}
 					inspector.register_actions(action_events);
 					let inspector = EntityHandle::from(inspector);
 					let screenshot_broker = inspector.screenshot_broker();
@@ -417,7 +407,6 @@ impl GraphicsApplication {
 						input,
 						actions,
 						world,
-						shown_transforms,
 						inspector,
 						http_inspector,
 						console,
@@ -442,6 +431,7 @@ impl GraphicsApplication {
 				);
 				let (renderer, servers) = rendering::renderer::Renderer::new(
 					&graphics_device,
+					&world_messages,
 					render_parameters,
 					render_pass_configuration,
 					debug_view_configuration,
@@ -463,6 +453,16 @@ impl GraphicsApplication {
 		let resource_manager = EntityHandle::from(ResourceManager::new(resource_storage));
 
 		let refreshes = renderer.set_resource_manager(&resource_manager);
+		// Register reflected posts after the renderer's shown-transforms listeners exist.
+		services.inspector.register_message(
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+			world_messages.channel::<TransformationUpdate>(),
+		);
+		for message_type in [DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE] {
+			services
+				.inspector
+				.register_message(message_type, world_messages.channel::<DeleteMessage>());
+		}
 		// The inspector lists stored resources, and it was created before the store finished opening.
 		services.inspector.set_resource_manager(resource_manager.clone());
 		// Every server compiles from the first request on, so no setup function has to start them.
@@ -586,7 +586,6 @@ impl GraphicsApplication {
 			audio_router: None,
 
 			scenes: vec![services.world],
-			shown_transforms: services.shown_transforms,
 
 			input: services.input,
 			actions: services.actions,
@@ -653,7 +652,7 @@ impl GraphicsApplication {
 	/// Returns how far the frame about to be drawn lies between the two most recent simulation steps, from 0 to 1.
 	///
 	/// Renderers show an entity that publishes every step blended by this amount; see
-	/// [`ShownTransforms`]. Frame code that places anything over the scene, such
+	/// [`crate::rendering::ShownTransforms`]. Frame code that places anything over the scene, such
 	/// as UI that follows such an entity, blends the same way to keep pace with what they draw.
 	pub fn simulation_alpha(&self) -> f32 {
 		self.simulation_alpha
@@ -1047,12 +1046,11 @@ impl GraphicsApplication {
 			.iter()
 			.flat_map(|request| request.captures.iter().map(|selection| (selection.sink, &selection.capture)))
 			.collect::<Vec<_>>();
-		self.shown_transforms.resolve(self.display_time);
 		let alley = self.alley.as_mut().expect(
 			"Alley is not available to render. The most likely cause is that a frame rendered from a lane of a run_lanes execution, which holds the lanes.",
 		);
 		let (frame, results) = self.renderer.prepare(
-			&self.shown_transforms,
+			self.display_time,
 			&self.application.frame_allocator,
 			alley,
 			&captures,
@@ -1109,7 +1107,7 @@ impl GraphicsApplication {
 			let time = Time::new(self.simulation_elapsed, step);
 			simulate(self, time);
 			// The step's state is complete once the callback has stepped its systems.
-			self.shown_transforms.step(time);
+			self.renderer.step(time);
 		}
 		// Frames show the world one step behind, moving from the previous step's state to the latest one's as
 		// the pending time fills the step.
@@ -1129,7 +1127,7 @@ impl GraphicsApplication {
 		self.tick_internal(|application, time| {
 			let result = debug_span!("GraphicsApplication::user_tick").in_scope(|| f(application, time));
 			// The step's state is complete once the callback has stepped its systems.
-			application.shown_transforms.step(time);
+			application.renderer.step(time);
 			application.simulation_alpha = 1.0;
 			application.display_time = time.elapsed();
 			result
@@ -1272,8 +1270,7 @@ impl GraphicsApplication {
 
 		// Transforms the frame code wrote are placements; adopting them every tick keeps the route from holding
 		// back its publishers while nothing renders.
-		self.shown_transforms.adopt();
-		self.renderer.update(&self.shown_transforms);
+		self.renderer.update();
 		self.prepare_renderer_state();
 		let screenshot_requests = self.screenshot_broker.drain();
 		// Ask the renderer even when rendering anyway so passes adopt this tick's inputs before deciding next tick.
@@ -1284,7 +1281,7 @@ impl GraphicsApplication {
 		// After the tick's transforms are adopted and the frame placed them, so new playbacks see their transforms
 		// and positioned ones are heard where they're shown.
 		if let Some(router) = &mut self.audio_router {
-			router.step(&self.shown_transforms);
+			router.step(self.renderer.shown_transforms());
 		}
 		// Rendering may acquire more than the tick's start did, such as a hidden window a screenshot captures.
 		let presented = frame.is_some_and(|frame| self.renderer.frame_acquired(frame));
@@ -1487,13 +1484,12 @@ impl GraphicsApplication {
 	/// [scenes](/docs/reference/rendering#scenes).
 	pub fn create_scene(&mut self, name: &str) -> SceneId {
 		let scope = self.application.message_bus().new_scope(name);
-		let id = self.renderer.create_scene();
+		let id = self.renderer.create_scene(&scope);
 		assert_eq!(
 			id.index(),
 			self.scenes.len(),
 			"The renderer and the application number scenes alike."
 		);
-		self.shown_transforms.follow(&scope);
 		if let Some(router) = &mut self.audio_router {
 			router.follow(&scope);
 		}
@@ -2006,7 +2002,6 @@ use crate::{
 	},
 	core::metrics::TickClock,
 	rendering::{
-		ShownTransforms,
 		pipelines::{
 			simple::SimplePipelineManager,
 			visibility::{RENDER_PARAMETERS, VisibilityPipelineManager, VisibilityPipelineSettings},

@@ -22,7 +22,7 @@ const SPAN_LIMIT: MediaTime = MediaTime::from_ticks(MediaTime::TICKS_PER_SECOND 
 /// the samples its source published, so what one pipeline draws lines up with what the cameras and other pipelines
 /// show.
 ///
-/// The application keeps it and lends it to `crate::rendering::PipelineManager::update` and
+/// The renderer keeps it and lends it to `crate::rendering::PipelineManager::update` and
 /// `crate::rendering::PipelineManager::prepare`. Read [`Self::changed`] in `prepare` to move what a manager
 /// already draws, and [`Self::get`] to place what it starts drawing.
 pub struct ShownTransforms {

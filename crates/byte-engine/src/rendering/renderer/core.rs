@@ -421,6 +421,8 @@ pub struct Renderer {
 	cameras: SmallVec<[(Handle, Camera); 16]>,
 	/// The sun and fog of every scene, by [`SceneId`]; the world's comes first.
 	scenes: SmallVec<[SceneLighting; 4]>,
+	/// The transforms every frame shows, sampled after each simulation step and resolved before each frame.
+	shown_transforms: ShownTransforms,
 
 	render_targets: RenderTargets,
 	resource_updates: Option<resource_management::resource::ResourceUpdateListener>,
@@ -576,6 +578,7 @@ impl Renderer {
 	/// Next, add a scene pipeline with [`Self::add_pipeline_manager`].
 	pub fn new(
 		device: &crate::rendering::GraphicsDevice,
+		world: &MessageScope,
 		parameters: impl Parameters + Copy,
 		render_pass_configuration: ConfigurationPort,
 		debug_view_configuration: ConfigurationPort,
@@ -647,6 +650,7 @@ impl Renderer {
 			sink_cameras: SmallVec::with_capacity(16),
 			cameras: SmallVec::with_capacity(16),
 			scenes: smallvec::smallvec![SceneLighting::default()],
+			shown_transforms: ShownTransforms::new(world),
 
 			render_targets: RenderTargets::new(),
 			resource_updates: None,
@@ -794,7 +798,8 @@ impl Renderer {
 	///
 	/// Next, install its scene pipelines with [`Self::add_pipeline_manager`] and show it with
 	/// [`Self::create_render_image`].
-	pub fn create_scene(&mut self) -> SceneId {
+	pub fn create_scene(&mut self, scope: &MessageScope) -> SceneId {
+		self.shown_transforms.follow(scope);
 		self.scenes.push(SceneLighting::default());
 		SceneId::new(self.scenes.len() - 1)
 	}
@@ -905,10 +910,22 @@ impl Renderer {
 		needs_frame
 	}
 
-	/// Starts scene resource requests before window setup or frame preparation borrows the context.
-	pub(crate) fn update(&mut self, transforms: &ShownTransforms) {
+	/// Samples the transforms published by the simulation step that ended at `time.elapsed()` and lasted `time.delta()`.
+	pub(crate) fn step(&mut self, time: crate::simulation::time::Time) {
+		self.shown_transforms.step(time);
+	}
+
+	/// Returns the shown transforms resolved for the latest frame, or adopted for the current tick.
+	pub(crate) fn shown_transforms(&self) -> &ShownTransforms {
+		&self.shown_transforms
+	}
+
+	/// Adopts transforms published outside a step and starts scene resource requests before window setup or frame
+	/// preparation borrows the context.
+	pub(crate) fn update(&mut self) {
+		self.shown_transforms.adopt();
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
-			pipeline_manager.update(transforms);
+			pipeline_manager.update(&self.shown_transforms);
 		}
 	}
 
@@ -945,7 +962,7 @@ impl Renderer {
 	#[allow(clippy::excessive_nesting, clippy::too_many_lines)]
 	pub(crate) fn prepare(
 		&'_ mut self,
-		transforms: &ShownTransforms,
+		display_time: crate::simulation::time::MediaTime,
 		frame_allocator: &bumpalo::Bump,
 		alley: &mut crate::core::execution::alley::Alley,
 		screenshot_requests: &[(usize, &ScreenshotCapture)],
@@ -958,6 +975,8 @@ impl Renderer {
 			sinks = self.sinks.len()
 		)
 		.entered();
+
+		self.shown_transforms.resolve(display_time);
 
 		let Some(_) = self.sinks.iter().flatten().next() else {
 			log::debug!("No window or render image is open. Skipping rendering!");
@@ -1020,6 +1039,7 @@ impl Renderer {
 			.collect::<Vec<_>>();
 		let scene_counters = &self.scene_counters;
 		let frame_counter = self.frame_counter;
+		let transforms = &self.shown_transforms;
 		let mut completed_frame = None;
 
 		{
@@ -1971,7 +1991,7 @@ use crate::rendering::{
 };
 use crate::{
 	configuration::ConfigurationPort,
-	core::{EntityHandle, handle::Handle},
+	core::{EntityHandle, handle::Handle, messaging::message_bus::MessageScope},
 	core::metrics::{MetricId, MetricKind, Metrics},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, PipelineManagerServer, RenderImage, SceneId, ShownTransforms, Sink,

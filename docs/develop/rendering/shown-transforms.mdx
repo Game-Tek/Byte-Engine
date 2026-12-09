@@ -14,11 +14,10 @@ rendering reference, and the display time under
 ## One timeline for the whole frame
 
 `ShownTransforms` is the only display-side reader of the world's transform
-route. The application owns it and lends it to the renderer, which places the
-cameras with it and hands it to every pipeline manager in `update` and
-`prepare`. A manager moves what it draws from `changed` and places what it
-starts drawing with `get`; it keeps no transform listener and no transform map
-of its own.
+route. The renderer owns it, places the cameras with it, and hands it to every
+pipeline manager in `update` and `prepare`. A manager moves what it draws from
+`changed` and places what it starts drawing with `get`; it keeps no transform
+listener and no transform map of its own.
 
 Before this, every consumer mirrored the route: the visibility pipeline blended
 two samples per renderable, the isometric sample app copied that scheme, and

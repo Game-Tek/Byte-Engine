@@ -117,28 +117,28 @@ pub(super) fn assert_triangle_mesh_program(
 	local_vertices: bool,
 ) -> [[f32; 4]; 3] {
 	let mut views = program.buffer(VIEWS);
-	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
+	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
 	let mirrored = super::super::layout::shader_data::model_mirrored_flag(ghi::pod::Mat4x3f::new(
 		ghi::pod::Vec3f::new(model[0], model[1], model[2]),
 		ghi::pod::Vec3f::new(model[3], model[4], model[5]),
 		ghi::pod::Vec3f::new(model[6], model[7], model[8]),
 		ghi::pod::Vec3f::new(model[9], model[10], model[11]),
 	));
-	write_fixture_mesh(&mut meshes, mirrored, [0; 2]);
-	meshes
+	write_fixture_mesh_instance(&mut mesh_instances, mirrored, [0; 2]);
+	mesh_instances
 		.write(Place::from(FIXTURE_INSTANCE_INDEX).member("model"), Value::Mat4x3F(model))
 		.expect("fixture mesh model");
-	meshes
+	mesh_instances
 		.write(
 			Place::from(FIXTURE_INSTANCE_INDEX).member("material"),
 			Value::U32(FIXTURE_MATERIAL_WORD),
 		)
 		.expect("fixture mesh material");
-	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
+	let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
 	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names, and the payload
 	// names its record. The levels before it name the same meshlet over vertices that aren't the triangle's, within a
 	// sphere without extent, so a stage that drew the instance's own level would miss the triangle.
-	let drawn_level = ShaderMeshLevel {
+	let drawn_level = ShaderPrimitiveLod {
 		bounding_sphere: [0.0, 0.0, 0.0, 2.0],
 		first_meshlet: FIXTURE_MESHLET_INDEX as u32,
 		meshlet_count: 1,
@@ -150,7 +150,7 @@ pub(super) fn assert_triangle_mesh_program(
 		let level = if step == view.level_steps {
 			drawn_level
 		} else {
-			ShaderMeshLevel {
+			ShaderPrimitiveLod {
 				bounding_sphere: [0.0; 4],
 				vertex_base: base_vertex + 3,
 				coarser: coarser_level_record(step as usize) as u32,
@@ -161,7 +161,7 @@ pub(super) fn assert_triangle_mesh_program(
 			0 => FIXTURE_LEVEL_INDEX,
 			step => coarser_level_record(step as usize - 1),
 		};
-		write_level(&mut mesh_levels, record, level);
+		write_level(&mut primitive_lods, record, level);
 	}
 	// The finer levels' vertices follow the triangle's and stay at the origin.
 	let vertex_count = base_vertex as usize + 6;
@@ -187,7 +187,7 @@ pub(super) fn assert_triangle_mesh_program(
 	// The zero encoding decodes to a normal along +z, which no model of the fixtures turns away from the camera.
 	let mut vertex_normals = attributes.has_normals().then(|| program.array_buffer(VERTEX_NORMALS, vertex_count));
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 3);
-	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, 3);
+	let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, 3);
 	for index in 0..3 {
 		if let Some(vertex_uvs) = &mut vertex_uvs {
 			vertex_uvs
@@ -195,7 +195,7 @@ pub(super) fn assert_triangle_mesh_program(
 				.expect("mesh UV");
 		}
 		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
-		primitive_indices
+		meshlet_triangles
 			.write(index, Value::U8(index as u8))
 			.expect("triangle index");
 	}
@@ -241,8 +241,8 @@ pub(super) fn assert_triangle_mesh_program(
 	let mut descriptors = program.bindings();
 	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 	descriptors.bind_buffer(VIEWS, &mut views);
-	descriptors.bind_buffer(MESH_DATA, &mut meshes);
-	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
+	descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
 	descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
 	if let Some(meshlet_vertices) = &mut meshlet_vertices {
 		descriptors.bind_buffer(MESHLET_VERTICES, meshlet_vertices);
@@ -254,7 +254,7 @@ pub(super) fn assert_triangle_mesh_program(
 		descriptors.bind_buffer(VERTEX_NORMALS, vertex_normals);
 	}
 	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
-	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
+	descriptors.bind_buffer(MESHLET_TRIANGLES, &mut meshlet_triangles);
 	descriptors.bind_buffer(MESHLETS, &mut meshlets);
 	descriptors.bind_push_constant(&mut push_constant);
 	descriptors.bind_mesh_outputs(&mut mesh_outputs);
@@ -435,14 +435,14 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 	views
 		.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
 		.expect("mesh view");
-	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-	write_fixture_mesh(&mut meshes, 0, [0; 2]);
-	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
-	write_fixture_level(&mut mesh_levels, [0.0, 0.0, 0.0, 2.0], 2, 0);
+	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
+	write_fixture_mesh_instance(&mut mesh_instances, 0, [0; 2]);
+	let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
+	write_fixture_level(&mut primitive_lods, [0.0, 0.0, 0.0, 2.0], 2, 0);
 	let mut positions = program.array_buffer(VERTEX_POSITIONS, 6);
 	let mut vertex_uvs = program.array_buffer(VERTEX_UVS, 6);
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 6);
-	let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, total * 3);
+	let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, total * 3);
 	for (index, [x, y]) in GROUP_CORNERS.into_iter().cycle().take(6).enumerate() {
 		positions
 			.write(index, Value::Vec3F([x + 0.25 * (index / 3) as f32, y, 0.5]))
@@ -453,7 +453,7 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 	}
 	for index in 0..total * 3 {
-		primitive_indices
+		meshlet_triangles
 			.write(index, Value::U8((index % 3) as u8))
 			.expect("triangle index");
 	}
@@ -491,12 +491,12 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 	let mut descriptors = program.bindings();
 	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 	descriptors.bind_buffer(VIEWS, &mut views);
-	descriptors.bind_buffer(MESH_DATA, &mut meshes);
-	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
+	descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
 	descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
 	descriptors.bind_buffer(VERTEX_UVS, &mut vertex_uvs);
 	descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
-	descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
+	descriptors.bind_buffer(MESHLET_TRIANGLES, &mut meshlet_triangles);
 	descriptors.bind_buffer(MESHLETS, &mut meshlets);
 	descriptors.bind_push_constant(&mut push_constant);
 	descriptors.bind_mesh_outputs(&mut mesh_outputs);
@@ -583,22 +583,22 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 		views
 			.write(Place::from(0).member("view_projection"), Value::Mat4F(view_projection))
 			.expect("mesh view");
-		let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-		write_fixture_mesh(&mut meshes, flags, [0; 2]);
-		let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
-		write_fixture_level(&mut mesh_levels, [0.0, 0.0, 0.0, 10.0], 1, 0);
+		let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
+		write_fixture_mesh_instance(&mut mesh_instances, flags, [0; 2]);
+		let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
+		write_fixture_level(&mut primitive_lods, [0.0, 0.0, 0.0, 10.0], 1, 0);
 		let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
 		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
 		for (index, position) in vertices.iter().enumerate() {
 			positions.write(index, Value::Vec3F(*position)).expect("vertex position");
 			vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 		}
-		let mut primitive_indices = program.array_buffer(PRIMITIVE_INDICES, triangles.len() * 3);
+		let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, triangles.len() * 3);
 		for (tri_index, tri) in triangles.iter().enumerate() {
 			for (corner, &vertex) in tri.iter().enumerate() {
-				primitive_indices
+				meshlet_triangles
 					.write(tri_index * 3 + corner, Value::U8(vertex))
-					.expect("primitive index");
+					.expect("meshlet triangle");
 			}
 		}
 		let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 1);
@@ -637,11 +637,11 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 		let mut descriptors = program.bindings();
 		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
 		descriptors.bind_buffer(VIEWS, &mut views);
-		descriptors.bind_buffer(MESH_DATA, &mut meshes);
-		descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+		descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
+		descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
 		descriptors.bind_buffer(VERTEX_POSITIONS, &mut positions);
 		descriptors.bind_buffer(VERTEX_INDICES, &mut vertex_indices);
-		descriptors.bind_buffer(PRIMITIVE_INDICES, &mut primitive_indices);
+		descriptors.bind_buffer(MESHLET_TRIANGLES, &mut meshlet_triangles);
 		descriptors.bind_buffer(MESHLETS, &mut meshlets);
 		descriptors.bind_push_constant(&mut push_constant);
 		descriptors.bind_mesh_outputs(&mut mesh_outputs);
@@ -709,7 +709,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 	);
 
 	// Double-sided: also keeps tri 1 (back-facing), still culls tri 2 (frustum), tri 3 (zero-area), tri 4 (subpixel).
-	let (out_ds, prims_ds) = run(&vertices, &triangles, MESH_FLAG_DOUBLE_SIDED, IDENTITY_MATRIX, [100.0, 100.0]);
+	let (out_ds, prims_ds) = run(&vertices, &triangles, MESH_INSTANCE_FLAG_DOUBLE_SIDED, IDENTITY_MATRIX, [100.0, 100.0]);
 	assert_eq!(out_ds.primitive_count(), 3);
 	assert_eq!(
 		prims_ds,
@@ -836,7 +836,7 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 	let id: u32 = decode.inputs.ids[index];
 	let item: u32 = visible_work_item(scene, id);
 	let instance: u32 = work_item_instance(item);
-	let level: MeshLevel = scene.mesh_levels[scene.meshes[instance].level & MESH_LEVEL_MASK];
+	let level: PrimitiveLod = scene.primitive_lods[scene.mesh_instances[instance].level & MESH_INSTANCE_LEVEL_MASK];
 	decode.results.values[index * 3] = instance;
 	decode.results.values[index * 3 + 1] = level.first_meshlet + visible_meshlet(id, item);
 	decode.results.values[index * 3 + 2] = visibility_triangle(id);
@@ -852,8 +852,8 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 		(largest_key, false, 31, 123, largest_key, (2, 127), (0, 0), 127 * 32 + 31),
 	];
 	let mut work = program.array_buffer(MESH_DISPATCH_WORK, WORK_HEADER + largest_key as usize + 1);
-	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
+	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
+	let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
 	let mut inputs = program.buffer("inputs");
 	for (index, (key, shared, lane, triangle, item, (instance, chunk), (level, first_meshlet), _)) in
 		cases.into_iter().enumerate()
@@ -863,13 +863,13 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 			Value::U32(MeshDispatchWorkItem::new(instance, chunk).packed),
 		)
 		.expect("VM work item");
-		meshes
+		mesh_instances
 			.write(
 				Place::from(instance as usize).member("level"),
-				Value::U32(level | MESH_FLAG_DOUBLE_SIDED),
+				Value::U32(level | MESH_INSTANCE_FLAG_DOUBLE_SIDED),
 			)
 			.expect("VM mesh level");
-		mesh_levels
+		primitive_lods
 			.write(Place::from(level as usize).member("first_meshlet"), Value::U32(first_meshlet))
 			.expect("VM level first meshlet");
 		inputs
@@ -879,8 +879,8 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 	let mut results = program.buffer("results");
 	let mut descriptors = program.bindings();
 	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut work);
-	descriptors.bind_buffer(MESH_DATA, &mut meshes);
-	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
+	descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
 	descriptors.bind_buffer("inputs", &mut inputs);
 	descriptors.bind_buffer("results", &mut results);
 	let lanes: Vec<Lane> = (0..cases.len() as u32)

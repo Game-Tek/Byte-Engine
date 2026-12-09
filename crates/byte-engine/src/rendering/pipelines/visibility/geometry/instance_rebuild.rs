@@ -1,6 +1,6 @@
-//! Turns the scene's render entities into the frame's instance records on several alley lanes.
+//! Turns the scene's scene mesh instances into the frame's instance records on several alley lanes.
 //!
-//! An instance's index is its entity's slot in [`super::super::scene::VisibilityScene::render_entities`], so every lane
+//! An instance's index is its entity's slot in [`super::super::scene::VisibilityScene::scene_mesh_instances`], so every lane
 //! writes the records of its own range of slots, in one pass, without knowing what the other lanes admit. Slots of
 //! entities the frame doesn't draw keep stale records that no work item names. Each lane lists its instances per
 //! raster phase in slot order, and the lists join in lane order, so the output is the same for every lane count. Work
@@ -25,8 +25,8 @@ use super::super::loader::MaterialDisplacement;
 use super::lod::{Held, LodView, WorldSphere};
 use super::super::materials::material_parameters::MaterialParameters;
 use super::residency::{MeshResidencies, ResidencySlot};
-use super::super::scene::{Instance, RenderEntity};
-use super::super::layout::shader_data::{MESH_FLAG_DOUBLE_SIDED, MESH_FLAG_HIDDEN, ShaderMesh};
+use super::super::scene::{DrawnMeshInstance, SceneMeshInstance};
+use super::super::layout::shader_data::{MESH_INSTANCE_FLAG_DOUBLE_SIDED, MESH_INSTANCE_FLAG_HIDDEN, ShaderMeshInstance};
 use crate::core::execution::alley::Alley;
 
 /// The raster phases instances are listed by: opaque, masked, double-sided, double-sided masked, and transparent.
@@ -34,7 +34,7 @@ pub(in super::super) const PHASES: usize = 5;
 /// The phase of blended instances, whose evaluation slots go to the transparent mask.
 pub(in super::super) const TRANSPARENT_PHASE: usize = 4;
 
-/// The render entities one lane takes.
+/// The scene mesh instances one lane takes.
 ///
 /// On an Apple M4 one lane rebuilds about 25 instances a microsecond and a dispatch costs about a microsecond, so a
 /// lane pays for itself well below this; the margin keeps lanes off small scenes, where the caller is already fast.
@@ -62,7 +62,7 @@ pub(in super::super) fn rays_hit_phase(phase: usize) -> bool {
 	matches!(phase, 0 | 2)
 }
 
-/// Returns how many lanes rebuild `entities` render entities, at most `max_lanes`.
+/// Returns how many lanes rebuild `entities` scene mesh instances, at most `max_lanes`.
 pub(in super::super) fn rebuild_lanes(entities: usize, max_lanes: usize) -> usize {
 	(entities / ENTITIES_PER_LANE).clamp(1, max_lanes.max(1))
 }
@@ -82,7 +82,7 @@ pub(in super::super) struct Admission {
 /// `admit` decides whether an entity enters the frame and how, so this module doesn't see the manager's material
 /// tables. Build one per frame and hand it to [`rebuild_instances`].
 pub(in super::super) struct InstanceSources<'a, A> {
-	pub(in super::super) entities: &'a StableVec<RenderEntity>,
+	pub(in super::super) entities: &'a StableVec<SceneMeshInstance>,
 	pub(in super::super) admit: A,
 	pub(in super::super) lod_view: Option<LodView>,
 	pub(in super::super) residencies: &'a MeshResidencies,
@@ -140,7 +140,7 @@ impl Kept {
 /// The `LaneScratch` struct is what one lane lists while it rebuilds, kept across frames so they reuse its room.
 #[derive(Default)]
 pub(in super::super) struct LaneScratch {
-	phases: [Vec<Instance>; PHASES],
+	phases: [Vec<DrawnMeshInstance>; PHASES],
 	traced: Vec<TracedPrimitive>,
 	/// The instances whose deformation or parameter block the caller finishes, in slot order. A rebuild lists every one
 	/// of its slots; following lists only the ones it picked again.
@@ -159,12 +159,12 @@ pub(in super::super) struct LaneScratch {
 /// masks gain the evaluation slots of the admitted instances. `lanes` keeps one scratch per lane across frames, and
 /// `kept` what a later frame follows the camera with.
 pub(in super::super) struct InstanceOutputs<'a> {
-	pub(in super::super) meshes: &'a mut [ShaderMesh],
+	pub(in super::super) mesh_instances: &'a mut [ShaderMeshInstance],
 	/// Filled only when the sources trace rays.
 	pub(in super::super) traced: &'a mut Vec<TracedPrimitive>,
 	/// The opaque, masked, double-sided, double-sided masked, and transparent instance lists. Each holds every
 	/// admitted instance of its phase, in slot order, with no meshlets for one that isn't drawn from here.
-	pub(in super::super) phases: [&'a mut Vec<Instance>; PHASES],
+	pub(in super::super) phases: [&'a mut Vec<DrawnMeshInstance>; PHASES],
 	/// The opaque-pass and transparent evaluation masks.
 	pub(in super::super) masks: [&'a mut ActiveEvaluationMask; 2],
 	pub(in super::super) lanes: &'a mut Vec<LaneScratch>,
@@ -174,7 +174,7 @@ pub(in super::super) struct InstanceOutputs<'a> {
 /// The `Share` struct is one lane's part of a rebuild: a range of slots and the outputs they fill.
 struct Share<'a> {
 	slots: Range<usize>,
-	meshes: &'a mut [ShaderMesh],
+	mesh_instances: &'a mut [ShaderMeshInstance],
 	kept: &'a mut [Kept],
 	scratch: &'a mut LaneScratch,
 }
@@ -183,20 +183,20 @@ struct Share<'a> {
 fn shares<'a>(
 	slots: usize,
 	lanes: usize,
-	meshes: &'a mut [ShaderMesh],
+	mesh_instances: &'a mut [ShaderMeshInstance],
 	kept: &'a mut [Kept],
 	scratches: &'a mut [LaneScratch],
 ) -> SmallVec<[Share<'a>; 16]> {
-	let (mut meshes, mut kept) = (&mut meshes[..slots], &mut kept[..slots]);
+	let (mut mesh_instances, mut kept) = (&mut mesh_instances[..slots], &mut kept[..slots]);
 	let mut shares = SmallVec::new();
 	for (lane, scratch) in scratches.iter_mut().enumerate() {
 		let range = slots * lane / lanes..slots * (lane + 1) / lanes;
-		let (share_meshes, share_kept);
-		(share_meshes, meshes) = std::mem::take(&mut meshes).split_at_mut(range.len());
+		let (share_instances, share_kept);
+		(share_instances, mesh_instances) = std::mem::take(&mut mesh_instances).split_at_mut(range.len());
 		(share_kept, kept) = std::mem::take(&mut kept).split_at_mut(range.len());
 		shares.push(Share {
 			slots: range,
-			meshes: share_meshes,
+			mesh_instances: share_instances,
 			kept: share_kept,
 			scratch,
 		});
@@ -217,22 +217,22 @@ pub(in super::super) fn rebuild_instances<A>(
 	outputs: InstanceOutputs<'_>,
 ) -> usize
 where
-	A: Fn(&RenderEntity) -> Option<Admission> + Sync,
+	A: Fn(&SceneMeshInstance) -> Option<Admission> + Sync,
 {
 	let InstanceOutputs {
-		meshes,
+		mesh_instances,
 		traced,
 		phases,
 		masks,
 		lanes: scratches,
 		kept,
 	} = outputs;
-	let slots = sources.entities.slots_len().min(meshes.len());
+	let slots = sources.entities.slots_len().min(mesh_instances.len());
 	scratches.resize_with(lanes, LaneScratch::default);
 	kept.clear();
 	kept.resize(slots, Kept::ABSENT);
 
-	let mut shares = shares(slots, lanes, meshes, kept, scratches);
+	let mut shares = shares(slots, lanes, mesh_instances, kept, scratches);
 	alley.for_each_mut(&mut shares, lanes, |_, shares| {
 		for share in shares {
 			write_instances(share, sources);
@@ -294,17 +294,17 @@ pub(in super::super) fn follow_instances<A>(
 	outputs: InstanceOutputs<'_>,
 ) -> Followed
 where
-	A: Fn(&RenderEntity) -> Option<Admission> + Sync,
+	A: Fn(&SceneMeshInstance) -> Option<Admission> + Sync,
 {
 	let InstanceOutputs {
-		meshes,
+		mesh_instances,
 		traced,
 		lanes: scratches,
 		kept,
 		..
 	} = outputs;
 	scratches.resize_with(lanes, LaneScratch::default);
-	let mut shares = shares(kept.len(), lanes, meshes, kept, scratches);
+	let mut shares = shares(kept.len(), lanes, mesh_instances, kept, scratches);
 	alley.for_each_mut(&mut shares, lanes, |_, shares| {
 		for share in shares {
 			follow_share(share, sources);
@@ -335,7 +335,7 @@ where
 /// Follows the camera for the slots of `share`: records every held pick's want, and picks the expired ones again.
 fn follow_share<A>(share: &mut Share<'_>, sources: &InstanceSources<'_, A>)
 where
-	A: Fn(&RenderEntity) -> Option<Admission>,
+	A: Fn(&SceneMeshInstance) -> Option<Admission>,
 {
 	let view = sources
 		.lod_view
@@ -367,8 +367,8 @@ where
 		let picked = pick(entity, admission, slot, sources);
 		// The caller finishes the instance again from its new pick: the record below no longer holds its own vertices.
 		scratch.deferred.extend(picked.deferred);
-		if bytemuck::bytes_of(&share.meshes[offset]) != bytemuck::bytes_of(&picked.record) {
-			if picked.traced && share.meshes[offset].model != picked.record.model {
+		if bytemuck::bytes_of(&share.mesh_instances[offset]) != bytemuck::bytes_of(&picked.record) {
+			if picked.traced && share.mesh_instances[offset].model != picked.record.model {
 				scratch.traced.push(TracedPrimitive {
 					renderable: entity.handle,
 					mesh: entity.mesh,
@@ -377,7 +377,7 @@ where
 					model: picked.record.model,
 				});
 			}
-			share.meshes[offset] = picked.record;
+			share.mesh_instances[offset] = picked.record;
 			scratch.rewritten = if scratch.rewritten.is_empty() {
 				slot..slot + 1
 			} else {
@@ -391,7 +391,7 @@ where
 /// The `Picked` struct is one admitted entity's instance for the current view.
 struct Picked {
 	/// The instance's record, or `None` for an entity that is neither drawn nor hit by rays from here.
-	record: ShaderMesh,
+	record: ShaderMeshInstance,
 	/// The meshlets the instance draws: none when it isn't drawn.
 	meshlets: u32,
 	held: Held,
@@ -403,20 +403,20 @@ struct Picked {
 
 /// Picks the detail level `entity` draws from the sources' view, records the level it wants with the residencies, and
 /// returns its instance. `slot` is the entity's slot and `admission` what the frame admits it with.
-fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &InstanceSources<'_, A>) -> Picked {
+fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, sources: &InstanceSources<'_, A>) -> Picked {
 	assert!(
 		(admission.evaluation as usize) < MAX_MATERIALS,
 		"Visibility evaluation slot is out of range. The most likely cause is that an active primitive's material is not in any material evaluation list."
 	);
 
-	let mut shader_mesh = entity.shader_mesh;
-	let block = sources.parameters.current_block(entity.handle, shader_mesh.material_index());
-	shader_mesh.set_parameter_block(block.unwrap_or(0));
+	let mut shader_mesh_instance = entity.shader_mesh_instance;
+	let block = sources.parameters.current_block(entity.handle, shader_mesh_instance.material_index());
+	shader_mesh_instance.set_parameter_block(block.unwrap_or(0));
 	// A primitive that takes over from others of its mesh, such as a billboard, shows only past their range.
 	let takes_over = entity.lods.takes_over();
 	let held = match &sources.lod_view {
 		Some(view) => {
-			let sphere = WorldSphere::new(&shader_mesh.model(), entity.bounding_sphere);
+			let sphere = WorldSphere::new(&shader_mesh_instance.model(), entity.bounding_sphere);
 			let held = view.held(&entity.lods, sphere);
 			if let (Some(wanted), Some(slot)) = (held.wanted, entity.residency) {
 				sources.residencies.want(slot, wanted as u8);
@@ -439,9 +439,9 @@ fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &I
 		.flatten();
 	let Some(lod) = lod else {
 		// The instance stays listed, so its record says that it draws nothing.
-		shader_mesh.set_level(0, MESH_FLAG_HIDDEN);
+		shader_mesh_instance.set_level(0, MESH_INSTANCE_FLAG_HIDDEN);
 		return Picked {
-			record: shader_mesh,
+			record: shader_mesh_instance,
 			meshlets: 0,
 			held,
 			deferred: None,
@@ -449,14 +449,14 @@ fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &I
 		};
 	};
 	// Sidedness comes from the currently loaded material, so a reloaded material takes effect next frame.
-	let sides = if admission.double_sided { MESH_FLAG_DOUBLE_SIDED } else { 0 };
+	let sides = if admission.double_sided { MESH_INSTANCE_FLAG_DOUBLE_SIDED } else { 0 };
 	// The GPU counts the meshlets of every listed instance's level, so one that only rays hit is marked hidden.
-	let hidden = if wanted.is_some() { 0 } else { MESH_FLAG_HIDDEN };
-	shader_mesh.set_level(lod.level, sides | hidden);
+	let hidden = if wanted.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
+	shader_mesh_instance.set_level(lod.level, sides | hidden);
 	// A deformed instance gives this up when the caller finishes it.
-	shader_mesh.set_lightmap(entity.lightmap);
+	shader_mesh_instance.set_lightmap(entity.lightmap);
 	Picked {
-		record: shader_mesh,
+		record: shader_mesh_instance,
 		meshlets: if wanted.is_some() { lod.meshlet_count } else { 0 },
 		held,
 		deferred: (entity.skinning.is_some() || admission.displacement.is_some() || block.is_none()).then_some(Deferred {
@@ -474,7 +474,7 @@ fn pick<A>(entity: &RenderEntity, admission: Admission, slot: usize, sources: &I
 /// Each instance draws the detail level the sources' view picks for it, and its wanted level goes to the residencies.
 fn write_instances<A>(share: &mut Share<'_>, sources: &InstanceSources<'_, A>)
 where
-	A: Fn(&RenderEntity) -> Option<Admission>,
+	A: Fn(&SceneMeshInstance) -> Option<Admission>,
 {
 	let scratch = &mut *share.scratch;
 	for list in &mut scratch.phases {
@@ -492,7 +492,7 @@ where
 			continue;
 		};
 		let picked = pick(entity, admission, slot, sources);
-		share.meshes[offset] = picked.record;
+		share.mesh_instances[offset] = picked.record;
 		if picked.traced {
 			scratch.traced.push(TracedPrimitive {
 				renderable: entity.handle,
@@ -505,8 +505,8 @@ where
 		scratch.deferred.extend(picked.deferred);
 		// An instance that isn't drawn from here keeps its place in the list, so following the camera only changes
 		// records. Its material's evaluation stays active, and finds no pixels.
-		scratch.phases[admission.phase].push(Instance {
-			shader_mesh_index: slot as u32,
+		scratch.phases[admission.phase].push(DrawnMeshInstance {
+			mesh_instance_index: slot as u32,
 			meshlet_count: picked.meshlets,
 		});
 		let mask = &mut scratch.masks[usize::from(admission.phase == TRANSPARENT_PHASE)];
@@ -523,7 +523,7 @@ where
 mod tests {
 	use super::*;
 	use crate::core::handle::Handle;
-	use crate::rendering::pipelines::visibility::geometry::lod::{MeshLod, MeshLods};
+	use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
 	use crate::rendering::pipelines::visibility::layout::shader_data::InstanceLightmap;
 	use crate::rendering::pipelines::visibility::manager::readiness::RenderableMaterials;
 	use crate::rendering::pipelines::visibility::scene::OwnVertices;
@@ -533,22 +533,22 @@ mod tests {
 	const MATERIALS: u32 = PHASES as u32 + 1;
 
 	/// A scene of `count` entities whose material slot cycles through [`MATERIALS`], with every seventh slot removed.
-	fn scene(count: u32) -> StableVec<RenderEntity> {
+	fn scene(count: u32) -> StableVec<SceneMeshInstance> {
 		let mut entities = StableVec::new();
 		let mut removed = Vec::new();
 		for index in 0..count {
-			let handle = entities.push(RenderEntity {
+			let handle = entities.push(SceneMeshInstance {
 				handle: Handle::from_id(index + 1),
 				mesh: MeshKey::Generated(u64::from(index % 3)),
 				primitive: 0,
 				materials: RenderableMaterials::Single(index % MATERIALS),
-				shader_mesh: ShaderMesh::new(bytemuck::Zeroable::zeroed(), index % MATERIALS),
+				shader_mesh_instance: ShaderMeshInstance::new(bytemuck::Zeroable::zeroed(), index % MATERIALS),
 				bounding_sphere: [0.0; 4],
-				lods: MeshLods::new(&[MeshLod {
+				lods: ResidentLods::new(&[ResidentLod {
 					level: index,
 					meshlet_count: 1 + index % 40,
 					resident: true,
-					..MeshLod::default()
+					..ResidentLod::default()
 				}]),
 				residency: None,
 				skinning: None,
@@ -567,8 +567,8 @@ mod tests {
 	}
 
 	/// Admits an entity unless its material is the last slot; the slot picks the phase and the evaluation.
-	fn admit(entity: &RenderEntity) -> Option<Admission> {
-		let material = entity.shader_mesh.material_index();
+	fn admit(entity: &SceneMeshInstance) -> Option<Admission> {
+		let material = entity.shader_mesh_instance.material_index();
 		(material < PHASES as u32).then_some(Admission {
 			phase: material as usize,
 			evaluation: material * 3,
@@ -593,9 +593,9 @@ mod tests {
 		alley: Alley,
 		lanes: usize,
 		residencies: MeshResidencies,
-		meshes: Vec<ShaderMesh>,
+		mesh_instances: Vec<ShaderMeshInstance>,
 		traced: Vec<TracedPrimitive>,
-		phases: [Vec<Instance>; PHASES],
+		phases: [Vec<DrawnMeshInstance>; PHASES],
 		masks: [ActiveEvaluationMask; 2],
 		scratches: Vec<LaneScratch>,
 		kept: Vec<Kept>,
@@ -608,7 +608,7 @@ mod tests {
 				alley: Alley::with_parallelism(lanes),
 				lanes,
 				residencies,
-				meshes: vec![bytemuck::Zeroable::zeroed(); capacity],
+				mesh_instances: vec![bytemuck::Zeroable::zeroed(); capacity],
 				traced: Vec::new(),
 				phases: Default::default(),
 				masks: [EMPTY_MASK; 2],
@@ -620,7 +620,7 @@ mod tests {
 
 		/// Rebuilds the instances of `entities` for `view`, or follows the camera to it with `follow`, and returns
 		/// what following changed.
-		fn update(&mut self, entities: &StableVec<RenderEntity>, view: Option<LodView>, follow: bool) -> Followed {
+		fn update(&mut self, entities: &StableVec<SceneMeshInstance>, view: Option<LodView>, follow: bool) -> Followed {
 			let parameters = MaterialParameters::new();
 			let sources = InstanceSources {
 				entities,
@@ -633,7 +633,7 @@ mod tests {
 			let [opaque, masked, double_sided, double_sided_masked, transparent] = &mut self.phases;
 			let [opaque_mask, transparent_mask] = &mut self.masks;
 			let outputs = InstanceOutputs {
-				meshes: &mut self.meshes,
+				mesh_instances: &mut self.mesh_instances,
 				traced: &mut self.traced,
 				phases: [opaque, masked, double_sided, double_sided_masked, transparent],
 				masks: [opaque_mask, transparent_mask],
@@ -654,9 +654,9 @@ mod tests {
 				phases: self.phases.clone().map(|list| {
 					list.into_iter()
 						.map(|instance| {
-							let mesh: &ShaderMesh = &self.meshes[instance.shader_mesh_index as usize];
+							let mesh: &ShaderMeshInstance = &self.mesh_instances[instance.mesh_instance_index as usize];
 							let record = [mesh.material_index(), mesh.level(), mesh.flags()];
-							(instance.shader_mesh_index, record, mesh.model)
+							(instance.mesh_instance_index, record, mesh.model)
 						})
 						.collect()
 				}),
@@ -688,7 +688,7 @@ mod tests {
 	}
 
 	/// Rebuilds `entities` on `lanes` lanes into an instance table of `capacity` records.
-	fn rebuild(entities: &StableVec<RenderEntity>, lanes: usize, capacity: usize) -> Rebuilt {
+	fn rebuild(entities: &StableVec<SceneMeshInstance>, lanes: usize, capacity: usize) -> Rebuilt {
 		let mut rig = Rig::new(lanes, capacity, MeshResidencies::default());
 		rig.update(entities, None, false);
 		rig.rebuilt()
@@ -696,7 +696,7 @@ mod tests {
 
 	/// The specification: an entity in a slot below the capacity that the frame admits is the instance of that index,
 	/// and each phase lists its instances in slot order.
-	fn expected(entities: &StableVec<RenderEntity>, capacity: usize) -> Rebuilt {
+	fn expected(entities: &StableVec<SceneMeshInstance>, capacity: usize) -> Rebuilt {
 		let mut rebuilt = Rebuilt {
 			phases: Default::default(),
 			masks: [EMPTY_MASK; 2],
@@ -711,20 +711,20 @@ mod tests {
 				rebuilt.left_out += 1;
 				continue;
 			}
-			let flags = if admission.double_sided { MESH_FLAG_DOUBLE_SIDED } else { 0 };
+			let flags = if admission.double_sided { MESH_INSTANCE_FLAG_DOUBLE_SIDED } else { 0 };
 			let Some(lod) = entity.lods.drawn(0) else {
 				continue;
 			};
 			rebuilt.phases[admission.phase].push((
 				slot as u32,
-				[entity.shader_mesh.material_index(), lod.level, flags],
-				entity.shader_mesh.model,
+				[entity.shader_mesh_instance.material_index(), lod.level, flags],
+				entity.shader_mesh_instance.model,
 			));
 			let mask = &mut rebuilt.masks[usize::from(admission.phase == TRANSPARENT_PHASE)];
 			mask[admission.evaluation as usize / 64] |= 1 << (admission.evaluation % 64);
 			// Rays hit the opaque phases only: solid and double-sided.
 			if admission.phase == 0 || admission.phase == 2 {
-				rebuilt.traced.push((slot as u32, entity.shader_mesh.model));
+				rebuilt.traced.push((slot as u32, entity.shader_mesh_instance.model));
 			}
 		}
 		rebuilt
@@ -746,17 +746,17 @@ mod tests {
 
 	/// A row of plants along +Z, each a plant primitive with three levels that a billboard primitive replaces, all
 	/// instances of one mesh whose finer levels load as they are wanted.
-	fn plants(count: u32, residencies: &MeshResidencies) -> StableVec<RenderEntity> {
+	fn plants(count: u32, residencies: &MeshResidencies) -> StableVec<SceneMeshInstance> {
 		let mut entities = StableVec::new();
-		let level = |level: u32, meshlet_count: u32, error: f32| MeshLod {
+		let level = |level: u32, meshlet_count: u32, error: f32| ResidentLod {
 			level,
 			meshlet_count,
 			error,
 			resident: true,
-			..MeshLod::default()
+			..ResidentLod::default()
 		};
-		let plant = MeshLods::new(&[level(0, 18, 0.0), level(1, 9, 0.02), level(2, 6, 0.05)]).replaced_at(Some(0.2));
-		let billboard = MeshLods::new(&[level(3, 1, 0.2)]);
+		let plant = ResidentLods::new(&[level(0, 18, 0.0), level(1, 9, 0.02), level(2, 6, 0.05)]).replaced_at(Some(0.2));
+		let billboard = ResidentLods::new(&[level(3, 1, 0.2)]);
 		for index in 0..count {
 			let model = [
 				[1.0, 0.0, 0.0],
@@ -765,13 +765,13 @@ mod tests {
 				[0.0, 0.0, 3.0 + index as f32 * 0.5],
 			];
 			for (primitive, lods) in [plant, billboard].into_iter().enumerate() {
-				entities.push(RenderEntity {
+				entities.push(SceneMeshInstance {
 					handle: Handle::from_id(index + 1),
 					mesh: MeshKey::Generated(1),
 					primitive: primitive as u32,
 					materials: RenderableMaterials::Single(1),
 					// Material one is masked, as plants are.
-					shader_mesh: ShaderMesh::new(model.into(), 1),
+					shader_mesh_instance: ShaderMeshInstance::new(model.into(), 1),
 					bounding_sphere: [0.0, 0.0, 0.0, 0.5],
 					lods,
 					residency: residencies.slot(MeshKey::Generated(1), primitive as u32),
@@ -833,7 +833,7 @@ mod tests {
 		let mut entities = plants(60, &residencies());
 		// Opaque plants, which rays hit.
 		for (_, entity) in entities.indexed_iter_mut() {
-			entity.shader_mesh = ShaderMesh::new(entity.shader_mesh.model, 0);
+			entity.shader_mesh_instance = ShaderMeshInstance::new(entity.shader_mesh_instance.model, 0);
 		}
 		let view = LodView::for_test(0.01);
 
@@ -850,7 +850,7 @@ mod tests {
 			];
 			let mut moved = Vec::new();
 			for (slot, entity) in entities.indexed_iter_mut().take(2) {
-				entity.shader_mesh.model = far.into();
+				entity.shader_mesh_instance.model = far.into();
 				moved.push(slot);
 			}
 			for &slot in &moved {

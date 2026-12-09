@@ -85,9 +85,9 @@ super::super::impl_resource_model!(Primitive, Primitive, "Primitive");
 /// Every stream belongs to one detail level, and each level's streams list the primitives in order. The index streams
 /// use these meanings:
 ///
-/// - `Vertices` entries index the primitive's vertices.
-/// - `Meshlets` entries index their meshlet's entries in the `Vertices` stream.
-/// - `Triangles`, stored at level 0 only, index the primitive's vertices.
+/// - `VertexIndices` entries index the primitive's vertices.
+/// - `MeshletTriangles` entries index their meshlet's entries in the `VertexIndices` stream.
+/// - `FlatTriangles`, stored at level 0 only, index the primitive's vertices.
 ///
 /// Material variants stay unsolved: request each one by its ID when it is needed, which lets renderers load and
 /// deduplicate materials on their own schedule instead of once per primitive.

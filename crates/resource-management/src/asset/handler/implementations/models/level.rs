@@ -21,7 +21,7 @@ use super::super::{
 use crate::{
 	Link, Model as _, ProcessedAsset,
 	processing::processors::mesh::{
-		BakedPrimitive, MeshProcessorSession, Placement, RepeatedPrimitive, cluster_placements, copies_that_fit,
+		BakedPrimitive, MeshProcessorSession, Placement, ClusterPrimitive, cluster_placements, copies_that_fit,
 	},
 	resource::reader::read_target::ReadTargetsMut,
 	resources::{
@@ -204,7 +204,7 @@ async fn bake_cluster(
 	let mut session = MeshProcessorSession::new(layout.to_vec(), None, Vec::new(), settings);
 	for primitive in primitives {
 		session
-			.push_primitive(&RepeatedPrimitive::new(primitive, placements))
+			.push_primitive(&ClusterPrimitive::new(primitive, placements))
 			.map_err(|error| format!("The most likely cause is geometry the mesh processor rejects: {error:?}."))?;
 	}
 	const UNSTORED: &str = "The most likely cause is that the resource store can't be written.";

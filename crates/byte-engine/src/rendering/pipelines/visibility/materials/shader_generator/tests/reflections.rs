@@ -864,8 +864,8 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		.unwrap();
 
 	// Twice the size, placed at x = 10, so the rest vertex is at 12, 4, 0 in the world.
-	let mut meshes = executable.array_buffer("meshes", 1);
-	meshes
+	let mut mesh_instances = executable.array_buffer("mesh_instances", 1);
+	mesh_instances
 		.write(
 			Place::from(0).member("model"),
 			Value::Mat4x3F([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 10.0, 0.0, 0.0]),
@@ -873,7 +873,7 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		.unwrap();
 	// Material 0, whose dynamic parameters start at entry 3: the gust, then the lift.
 	let block = 3u32;
-	meshes
+	mesh_instances
 		.write(Place::from(0).member("material"), Value::U32(block << 16))
 		.unwrap();
 	let mut parameters = executable.array_buffer("material_parameters", 8);
@@ -926,7 +926,7 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		descriptors.bind_buffer("vertex_normals", normals);
 		descriptors.bind_buffer("previous_vertex_deltas", previous);
 		descriptors.bind_buffer("vertex_uvs", &mut uvs);
-		descriptors.bind_buffer("meshes", &mut meshes);
+		descriptors.bind_buffer("mesh_instances", &mut mesh_instances);
 		descriptors.bind_buffer("material_parameters", &mut parameters);
 		descriptors.bind_buffer("frame", &mut frame);
 		descriptors.bind_buffer("displacement_dispatches", dispatches);

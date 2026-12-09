@@ -60,7 +60,7 @@ level and each view's culling.
 5. A mesh shader draws one group with 128 threads. Each thread walks the
    group's entries to find the one that holds its vertex and the ones that
    hold its two triangles, the triangle of its index and the one 128 after
-   it. One thread for each entry loads the entry's `Mesh`, `MeshLevel`, and
+   it. One thread for each entry loads the entry's `Mesh`, `PrimitiveLod`, and
    `Meshlet` from the indices the payload holds, all three at once. Reading
    them through the work items again cost four reads that each waited on the
    one before, and a shadow view's level steps added one more for each step,
@@ -129,7 +129,7 @@ own construction:
   asks for a load, and the camera's work items always cover the view's
   meshlets, because a coarser level has no more of them. A lane past the end
   of the view's level reads no meshlet.
-- **Linked records.** Each `ShaderMeshLevel` holds its level's `error` and
+- **Linked records.** Each `ShaderPrimitiveLod` holds its level's `error` and
   `coarser`, the record of the next coarser level or `NO_COARSER_LEVEL`. The
   task shader starts at the record the instance names and follows links while
   the next level's error, times the model's largest axis scale, stays within
@@ -245,7 +245,7 @@ indexed vertices for a meshlet without the mark and for a posed instance.
   nothing.
 - **A listed instance always has a record.** The count pass reads the record
   of every instance a phase lists, so an instance that draws nothing from
-  where the camera is keeps its place and carries `MESH_FLAG_HIDDEN`.
+  where the camera is keeps its place and carries `MESH_INSTANCE_FLAG_HIDDEN`.
 - **Every phase starts on a group of 32 entries.** The count and scatter
   passes take 32 entries of the instance list to a workgroup, and the ranges
   pass sums whole groups for each phase.

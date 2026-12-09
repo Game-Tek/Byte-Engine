@@ -58,12 +58,12 @@ named here is under `crates/resource-management/src`.
    the longest axis of their positions until a half fits. It knows nothing
    about meshes, so any crate can cluster placements with it, the runtime
    included.
-4. `RepeatedPrimitive`, in `processors/mesh/repeat.rs`, is a
+4. `ClusterPrimitive`, in `processors/mesh/repeat.rs`, is a
    `MeshPrimitiveSource` over one primitive's full-detail geometry and a
    cluster's placements: it yields every attribute once per placement,
    transformed, and swaps two corners of each triangle of a mirrored copy.
    The level bake reads the merged mesh's full-detail streams, pushes one
-   `RepeatedPrimitive` per primitive into a `MeshProcessorSession` with the
+   `ClusterPrimitive` per primitive into a `MeshProcessorSession` with the
    merged mesh's settings, and stores the result under `#cluster/N`.
 5. `cluster_entities`, in `level.rs`, replaces each group's entities with one
    entity for each cluster, whose `mesh` names the cluster mesh.

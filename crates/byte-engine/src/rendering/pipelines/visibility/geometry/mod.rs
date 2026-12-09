@@ -39,10 +39,10 @@ pub(crate) use self::prepare::{
 };
 use super::layout::{
 	MAX_ADDRESSABLE_LEVELS, MAX_INSTANCE_MESHLETS, NO_COARSER_LEVEL, RuntimeVertexLightmapUv,
-	RuntimeVertexNormal, RuntimeVertexUv, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex,
+	RuntimeVertexNormal, RuntimeVertexUv, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex,
 	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE,
 };
-use lod::MeshLods;
+use lod::ResidentLods;
 use crate::rendering::resources::loading::{BufferRegion, Loader};
 
 /// Byte strides of the compact bind-pose streams consumed by GPU skinning.
@@ -134,8 +134,8 @@ impl GeometryCapacity {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GeometryCounts {
 	pub(crate) vertices: u32,
-	pub(crate) primitive_indices: u32,
-	pub(crate) triangles: u32,
+	pub(crate) vertex_indices: u32,
+	pub(crate) meshlet_triangles: u32,
 	pub(crate) meshlets: u32,
 	pub(crate) levels: u32,
 	pub(crate) skinning_vertices: u32,
@@ -151,8 +151,8 @@ pub(crate) struct GeometryCounts {
 pub(crate) struct MeshRanges {
 	pub(crate) vertices: Range<u32>,
 	/// Meshlet-local vertex indices.
-	pub(crate) primitive_indices: Range<u32>,
-	pub(crate) triangles: Range<u32>,
+	pub(crate) vertex_indices: Range<u32>,
+	pub(crate) meshlet_triangles: Range<u32>,
 	pub(crate) meshlets: Range<u32>,
 	/// Detail level records.
 	pub(crate) levels: Range<u32>,
@@ -172,8 +172,8 @@ pub(crate) struct GeometryRanges {
 	deformed_vertex_capacity: u32,
 	deformed_vertices: RangeAllocator,
 	vertices: RangeAllocator,
-	primitive_indices: RangeAllocator,
-	triangles: RangeAllocator,
+	vertex_indices: RangeAllocator,
+	meshlet_triangles: RangeAllocator,
 	meshlets: RangeAllocator,
 	levels: RangeAllocator,
 	skinning_vertices: RangeAllocator,
@@ -196,8 +196,8 @@ impl GeometryRanges {
 			deformed_vertex_capacity: capacity.deformed_vertices,
 			deformed_vertices: stream(capacity.deformed_vertices),
 			vertices: stream(capacity.vertices),
-			primitive_indices: stream(capacity.vertex_indices),
-			triangles: stream(capacity.triangles),
+			vertex_indices: stream(capacity.vertex_indices),
+			meshlet_triangles: stream(capacity.triangles),
 			meshlets: stream(capacity.meshlets),
 			levels: stream(capacity.levels),
 			skinning_vertices: stream(capacity.skinning_vertices),
@@ -214,8 +214,8 @@ impl GeometryRanges {
 	pub(crate) fn take(&mut self, counts: &GeometryCounts) -> Result<MeshRanges, &'static str> {
 		let streams = [
 			(&self.vertices, counts.vertices, "vertex"),
-			(&self.primitive_indices, counts.primitive_indices, "vertex index"),
-			(&self.triangles, counts.triangles, "triangle"),
+			(&self.vertex_indices, counts.vertex_indices, "vertex index"),
+			(&self.meshlet_triangles, counts.meshlet_triangles, "triangle"),
 			(&self.meshlets, counts.meshlets, "meshlet"),
 			(&self.levels, counts.levels, "level"),
 			(&self.skinning_vertices, counts.skinning_vertices, "skinning vertex"),
@@ -243,8 +243,8 @@ impl GeometryRanges {
 		};
 		Ok(MeshRanges {
 			vertices,
-			primitive_indices: take(&mut self.primitive_indices, counts.primitive_indices),
-			triangles: take(&mut self.triangles, counts.triangles),
+			vertex_indices: take(&mut self.vertex_indices, counts.vertex_indices),
+			meshlet_triangles: take(&mut self.meshlet_triangles, counts.meshlet_triangles),
 			meshlets: take(&mut self.meshlets, counts.meshlets),
 			levels: take(&mut self.levels, counts.levels),
 			skinning_vertices: take(&mut self.skinning_vertices, counts.skinning_vertices),
@@ -261,8 +261,8 @@ impl GeometryRanges {
 			let base = self.deformed_vertex_capacity;
 			give_back(&mut self.vertices, ranges.vertices.start - base..ranges.vertices.end - base);
 		}
-		give_back(&mut self.primitive_indices, ranges.primitive_indices);
-		give_back(&mut self.triangles, ranges.triangles);
+		give_back(&mut self.vertex_indices, ranges.vertex_indices);
+		give_back(&mut self.meshlet_triangles, ranges.meshlet_triangles);
 		give_back(&mut self.meshlets, ranges.meshlets);
 		give_back(&mut self.levels, ranges.levels);
 		give_back(&mut self.skinning_vertices, ranges.skinning_vertices);
@@ -333,7 +333,7 @@ impl RetiredRanges {
 /// The `MeshData` struct locates one resident mesh in the visibility geometry buffers.
 #[derive(Debug, Clone)]
 pub(crate) struct MeshData {
-	pub(crate) primitives: Vec<MeshPrimitive>,
+	pub(crate) primitives: Vec<ResidentPrimitive>,
 	/// Number of global pose matrices expected from a renderable using this mesh.
 	pub(crate) skeleton_node_count: u32,
 	/// The skin bindings the mesh's primitives name by index. Instances read them through the resident mesh, so the
@@ -352,35 +352,35 @@ pub(crate) struct MeshData {
 pub(crate) struct PrimitiveBlock {
 	pub(crate) ranges: MeshRanges,
 	/// The primitive's level table, with the levels this block holds resident and naming buffer elements.
-	pub(crate) lods: MeshLods,
+	pub(crate) lods: ResidentLods,
 }
 
-/// The `PrimitiveLevels` struct names one primitive's part in a load of finer detail levels and carries back where
+/// The `LodLoad` struct names one primitive's part in a load of finer detail levels and carries back where
 /// they landed.
 ///
 /// [`residency::MeshResidencies::end_frame`] lists them, [`GeometryBuffers::append_primitives`] fills in each
 /// [`Self::block`], and the same list returns to the residencies with the load's outcome, so a load allocates no list
 /// of its own.
 #[derive(Debug, Clone)]
-pub(crate) struct PrimitiveLevels {
+pub(crate) struct LodLoad {
 	/// The primitive's index in its mesh.
 	pub(crate) primitive: u32,
 	/// The finest level to load. The load holds the primitive's levels from it down to, but not including, its coarsest.
 	pub(crate) finest: u8,
-	/// The [`ShaderMeshLevel`] record of the primitive's coarsest level, in its mesh's base block, which the coarsest
+	/// The [`ShaderPrimitiveLod`] record of the primitive's coarsest level, in its mesh's base block, which the coarsest
 	/// loaded level links to. [`super::loader::VisibilityLoaderClient::request_mesh_levels`] fills it in.
 	pub(crate) coarsest: u32,
 	/// Where the levels landed: `None` until the load places them, and after it when the geometry buffers had no room.
 	pub(crate) block: Option<PrimitiveBlock>,
 }
 
-/// The `MeshPrimitive` struct locates one primitive's geometry, material slot, and optional skin inside its mesh.
+/// The `ResidentPrimitive` struct locates one primitive's geometry, material slot, and optional skin inside its mesh.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MeshPrimitive {
+pub(crate) struct ResidentPrimitive {
 	pub(crate) material_index: u32,
 	/// The primitive's detail levels. The levels this mesh holds are resident; once the mesh is placed they name
 	/// buffer elements.
-	pub(crate) lods: MeshLods,
+	pub(crate) lods: ResidentLods,
 	/// Object-space sphere around full detail, as xyz center and w radius. Detail level selection measures the
 	/// instance's distance with it.
 	pub(crate) bounding_sphere: [f32; 4],
@@ -423,10 +423,10 @@ pub(crate) struct GeometryHandles {
 	/// never written, when [`GeometryCapacity::meshlet_vertices`] is off.
 	pub(crate) meshlet_vertices: ghi::BufferHandle<[ShaderMeshletVertex]>,
 	/// Triangles as indices into `vertex_indices`.
-	pub(crate) primitive_indices: ghi::BufferHandle<[[u8; 3]]>,
+	pub(crate) meshlet_triangles: ghi::BufferHandle<[[u8; 3]]>,
 	pub(crate) meshlets: ghi::BufferHandle<[ShaderMeshletData]>,
 	/// One record per resident detail level, which instances name.
-	pub(crate) mesh_levels: ghi::BufferHandle<[ShaderMeshLevel]>,
+	pub(crate) primitive_lods: ghi::BufferHandle<[ShaderPrimitiveLod]>,
 	/// Each primitive's full-detail triangles as three indices relative to its first vertex, the form acceleration
 	/// structures and hit shaders read. Present only when the pipeline traces rays.
 	pub(crate) flat_triangle_indices: Option<ghi::BufferHandle<[[u16; 3]]>>,
@@ -502,9 +502,9 @@ impl GeometryHandles {
 				storage,
 				if meshlet_vertices { vertex_indices } else { 1 },
 			)),
-			primitive_indices: context.build_buffer(build("Visibility Primitive Indices Buffer", indices, triangles)),
+			meshlet_triangles: context.build_buffer(build("Visibility Meshlet Triangles Buffer", indices, triangles)),
 			meshlets: context.build_buffer(build("Visibility Meshlets Data", storage, meshlets)),
-			mesh_levels: context.build_buffer(build("Visibility Mesh Levels", storage, levels)),
+			primitive_lods: context.build_buffer(build("Visibility Mesh Levels", storage, levels)),
 			flat_triangle_indices: ray_tracing
 				.then(|| context.build_buffer(build("Visibility Flat Triangle Indices", indices, triangles))),
 			skinning_rest_positions: context.build_buffer(build("Visibility Skinning Rest Positions", storage, skinning)),
@@ -536,9 +536,9 @@ impl GeometryBuffers {
 				vertex_lightmap_uvs: import(render, loader, handles.vertex_lightmap_uvs),
 				vertex_indices: import(render, loader, handles.vertex_indices),
 				meshlet_vertices: import(render, loader, handles.meshlet_vertices),
-				primitive_indices: import(render, loader, handles.primitive_indices),
+				meshlet_triangles: import(render, loader, handles.meshlet_triangles),
 				meshlets: import(render, loader, handles.meshlets),
-				mesh_levels: import(render, loader, handles.mesh_levels),
+				primitive_lods: import(render, loader, handles.primitive_lods),
 				flat_triangle_indices: handles.flat_triangle_indices.map(|buffer| import(render, loader, buffer)),
 				skinning_rest_positions: import(render, loader, handles.skinning_rest_positions),
 				skinning_rest_normals: import(render, loader, handles.skinning_rest_normals),
@@ -586,8 +586,8 @@ impl GeometryBuffers {
 		let counts = &prepared.counts;
 		let elements = MeshRanges {
 			vertices: 0..counts.vertices,
-			primitive_indices: 0..counts.primitive_indices,
-			triangles: 0..counts.triangles,
+			vertex_indices: 0..counts.vertex_indices,
+			meshlet_triangles: 0..counts.meshlet_triangles,
 			meshlets: 0..counts.meshlets,
 			levels: 0..counts.levels,
 			..MeshRanges::default()
@@ -627,17 +627,17 @@ impl GeometryBuffers {
 			copy(
 				&streams.vertex_indices,
 				self.handles.vertex_indices.into(),
-				ranges.primitive_indices.start as usize * 2,
+				ranges.vertex_indices.start as usize * 2,
 			),
 			copy(
 				&streams.meshlet_vertices,
 				self.handles.meshlet_vertices.into(),
-				ranges.primitive_indices.start as usize * std::mem::size_of::<ShaderMeshletVertex>(),
+				ranges.vertex_indices.start as usize * std::mem::size_of::<ShaderMeshletVertex>(),
 			),
 			copy(
-				&streams.primitive_indices,
-				self.handles.primitive_indices.into(),
-				ranges.triangles.start as usize * 3,
+				&streams.meshlet_triangles,
+				self.handles.meshlet_triangles.into(),
+				ranges.meshlet_triangles.start as usize * 3,
 			),
 			copy(
 				&streams.meshlets,
@@ -646,8 +646,8 @@ impl GeometryBuffers {
 			),
 			copy(
 				&streams.levels,
-				self.handles.mesh_levels.into(),
-				ranges.levels.start as usize * std::mem::size_of::<ShaderMeshLevel>(),
+				self.handles.primitive_lods.into(),
+				ranges.levels.start as usize * std::mem::size_of::<ShaderPrimitiveLod>(),
 			),
 		]);
 		if let (Some(source), Some(destination)) = (&streams.flat_triangles, self.handles.flat_triangle_indices) {
@@ -720,7 +720,7 @@ impl GeometryBuffers {
 	pub(crate) fn append_primitives(
 		&mut self,
 		prepared: &mut PreparedMesh,
-		primitives: &mut [PrimitiveLevels],
+		primitives: &mut [LodLoad],
 	) -> Result<SmallVec<[BufferRegion; 16]>, u32> {
 		let unaddressable = prepared
 			.primitives
@@ -742,8 +742,8 @@ impl GeometryBuffers {
 			let length = |range: &Range<u32>| range.end - range.start;
 			let counts = GeometryCounts {
 				vertices: length(&elements.vertices),
-				primitive_indices: length(&elements.primitive_indices),
-				triangles: length(&elements.triangles),
+				vertex_indices: length(&elements.vertex_indices),
+				meshlet_triangles: length(&elements.meshlet_triangles),
 				meshlets: length(&elements.meshlets),
 				levels: length(&elements.levels),
 				..GeometryCounts::default()
@@ -799,14 +799,14 @@ impl GeometryBuffers {
 				),
 				copy(
 					&streams.vertex_indices,
-					&elements.primitive_indices,
+					&elements.vertex_indices,
 					2,
 					handles.vertex_indices.into(),
-					block.primitive_indices.start,
+					block.vertex_indices.start,
 				),
 				copy(
 					&streams.meshlet_vertices,
-					&elements.primitive_indices,
+					&elements.vertex_indices,
 					// An empty stream copies nothing, whatever the primitive's elements.
 					if streams.meshlet_vertices.is_empty() {
 						0
@@ -814,14 +814,14 @@ impl GeometryBuffers {
 						std::mem::size_of::<ShaderMeshletVertex>()
 					},
 					handles.meshlet_vertices.into(),
-					block.primitive_indices.start,
+					block.vertex_indices.start,
 				),
 				copy(
-					&streams.primitive_indices,
-					&elements.triangles,
+					&streams.meshlet_triangles,
+					&elements.meshlet_triangles,
 					3,
-					handles.primitive_indices.into(),
-					block.triangles.start,
+					handles.meshlet_triangles.into(),
+					block.meshlet_triangles.start,
 				),
 				copy(
 					&streams.meshlets,
@@ -833,8 +833,8 @@ impl GeometryBuffers {
 				copy(
 					&streams.levels,
 					&elements.levels,
-					std::mem::size_of::<ShaderMeshLevel>(),
-					handles.mesh_levels.into(),
+					std::mem::size_of::<ShaderPrimitiveLod>(),
+					handles.primitive_lods.into(),
 					block.levels.start,
 				),
 			]);

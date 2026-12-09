@@ -196,7 +196,7 @@ mod tests {
 		assert_eq!(processed.mesh.primitives[0].vertex_count, 3);
 		assert_eq!(
 			processed.mesh.primitives[0]
-				.stream(Streams::Indices(IndexStreamTypes::Triangles), 0)
+				.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
 				.expect("triangle stream should exist")
 				.size,
 			6
@@ -1314,7 +1314,7 @@ mod tests {
 
 	/// Decodes one primitive's optimized u16 triangle stream from the processed aggregate buffer.
 	fn primitive_triangle_indices(processed: &ProcessedMesh, primitive_index: usize) -> Vec<u16> {
-		primitive_stream(processed, primitive_index, Streams::Indices(IndexStreamTypes::Triangles))
+		primitive_stream(processed, primitive_index, Streams::Indices(IndexStreamTypes::FlatTriangles))
 			.as_chunks::<2>()
 			.0
 			.iter()

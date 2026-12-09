@@ -1,13 +1,13 @@
 //! Detail level selection: which of a primitive's baked levels each instance wants this frame, and which resident one
 //! it draws.
 //!
-//! A mesh keeps only some of its levels resident. [`MeshLods`] carries where each resident level lives from the loaded
-//! mesh to each render entity, and [`LodView`] picks the level each instance wants from the main camera. An instance
+//! A mesh keeps only some of its levels resident. [`ResidentLods`] carries where each resident level lives from the loaded
+//! mesh to each scene mesh instance, and [`LodView`] picks the level each instance wants from the main camera. An instance
 //! draws that level when it is resident, or the finest resident level coarser than it otherwise.
 //!
 //! That level is the camera's. A shadow view draws the same instance at the coarsest resident level whose error its
 //! own texels hide, never a finer one: the task shader walks there from the camera's level through the links of the
-//! levels' [`super::super::layout::ShaderMeshLevel`] records, with the allowance [`LodSettings::shadow_level_error`] gives
+//! levels' [`super::super::layout::ShaderPrimitiveLod`] records, with the allowance [`LodSettings::shadow_level_error`] gives
 //! the frame. Coarser levels are always resident, so a shadow view never waits for a load.
 
 /// Fraction of the viewport's shorter side a level's error may span at the default bias before a finer one is drawn.
@@ -16,14 +16,14 @@ const LOD_SCREEN_ERROR: f32 = 1e-3;
 /// Error, in texels of a shadow view, a level may show at the default bias before a finer one is drawn.
 const LOD_SHADOW_TEXEL_ERROR: f32 = 1.0;
 
-/// The `MeshLod` struct names the record an instance reads one detail level of its primitive from.
+/// The `ResidentLod` struct names the record an instance reads one detail level of its primitive from.
 ///
 /// A prepared mesh counts [`Self::level`] from the start of its own level records;
 /// [`super::super::geometry::GeometryBuffers::append_mesh`] turns it into a buffer element once it places the mesh. Levels that
 /// are not resident keep only their meshlet count and error.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct MeshLod {
-	/// The level's [`super::super::layout::ShaderMeshLevel`] record, which names its meshlets and vertices.
+pub(crate) struct ResidentLod {
+	/// The level's [`super::super::layout::ShaderPrimitiveLod`] record, which names its meshlets and vertices.
 	pub(crate) level: u32,
 	pub(crate) meshlet_count: u32,
 	/// The level's first vertex, which a newly deformed instance copies its rest UVs from.
@@ -36,9 +36,9 @@ pub(crate) struct MeshLod {
 	pub(crate) resident: bool,
 }
 
-/// The `MeshLods` struct keeps a primitive's detail levels, finest first, in storage the frame loop can copy freely.
+/// The `ResidentLods` struct keeps a primitive's detail levels, finest first, in storage the frame loop can copy freely.
 ///
-/// A fixed table avoids a heap allocation per render entity. Build one with [`Self::new`] for a baked primitive or
+/// A fixed table avoids a heap allocation per scene mesh instance. Build one with [`Self::new`] for a baked primitive or
 /// [`Self::single`] for geometry without coarser levels, then let [`LodView::select`] choose from it.
 ///
 /// A primitive isn't always drawn. One that other primitives of its mesh replace past an error, set with
@@ -46,39 +46,39 @@ pub(crate) struct MeshLod {
 /// billboard, [takes over](Self::takes_over) from others and is hidden until that error is allowed. The two errors are
 /// equal, so exactly one side shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct MeshLods {
-	levels: [MeshLod; MAX_PRIMITIVE_LODS],
+pub(crate) struct ResidentLods {
+	levels: [ResidentLod; MAX_PRIMITIVE_LODS],
 	count: u8,
 	/// The error from which other primitives of the mesh take this one's place, or infinity when none does.
 	replaced_at: f32,
 }
 
-impl Default for MeshLods {
+impl Default for ResidentLods {
 	fn default() -> Self {
 		Self::single(0, 0)
 	}
 }
 
-impl MeshLods {
+impl ResidentLods {
 	/// Returns the table of a primitive that only has full detail, of `meshlet_count` meshlets and `vertex_count`
 	/// vertices.
 	pub(crate) fn single(meshlet_count: u32, vertex_count: u32) -> Self {
-		Self::new(&[MeshLod {
+		Self::new(&[ResidentLod {
 			meshlet_count,
 			vertex_count,
 			resident: true,
-			..MeshLod::default()
+			..ResidentLod::default()
 		}])
 	}
 
 	/// Collects a primitive's levels, finest first. Each level names its own record, so levels need not follow one
 	/// another.
-	pub(crate) fn new(lods: &[MeshLod]) -> Self {
+	pub(crate) fn new(lods: &[ResidentLod]) -> Self {
 		assert!(
 			(1..=MAX_PRIMITIVE_LODS).contains(&lods.len()),
 			"Mesh primitive has an unsupported number of detail levels. The most likely cause is a mesh resource that was not validated when it was solved."
 		);
-		let mut levels = [MeshLod::default(); MAX_PRIMITIVE_LODS];
+		let mut levels = [ResidentLod::default(); MAX_PRIMITIVE_LODS];
 		levels[..lods.len()].copy_from_slice(lods);
 		Self {
 			levels,
@@ -100,11 +100,11 @@ impl MeshLods {
 		self.levels[0].error > 0.0
 	}
 
-	pub(crate) fn levels(&self) -> &[MeshLod] {
+	pub(crate) fn levels(&self) -> &[ResidentLod] {
 		&self.levels[..self.count as usize]
 	}
 
-	pub(crate) fn levels_mut(&mut self) -> &mut [MeshLod] {
+	pub(crate) fn levels_mut(&mut self) -> &mut [ResidentLod] {
 		&mut self.levels[..self.count as usize]
 	}
 
@@ -113,7 +113,7 @@ impl MeshLods {
 	///
 	/// A resource mesh always holds its coarsest levels, so its instances always draw. `None` only for a table that
 	/// holds no resident level.
-	pub(crate) fn drawn(&self, wanted: usize) -> Option<MeshLod> {
+	pub(crate) fn drawn(&self, wanted: usize) -> Option<ResidentLod> {
 		let levels = self.levels();
 		let wanted = wanted.min(levels.len() - 1);
 		levels[wanted..]
@@ -124,7 +124,7 @@ impl MeshLods {
 	}
 
 	/// Overlays every resident level of `other`, a block holding other levels of the same primitive, onto this table.
-	pub(crate) fn overlay(&mut self, other: &MeshLods) {
+	pub(crate) fn overlay(&mut self, other: &ResidentLods) {
 		for (level, other) in self.levels_mut().iter_mut().zip(other.levels()) {
 			if other.resident {
 				*level = *other;
@@ -364,9 +364,9 @@ impl LodView {
 	}
 
 	/// Returns the level an instance wants, given its bounding `sphere` in the world, or `None` when the instance isn't drawn from here: other primitives of its mesh have
-	/// replaced it, or it hasn't taken over from them yet. Pass the level to [`MeshLods::drawn`] for the level the
+	/// replaced it, or it hasn't taken over from them yet. Pass the level to [`ResidentLods::drawn`] for the level the
 	/// instance can draw now.
-	pub(crate) fn select(&self, lods: &MeshLods, sphere: WorldSphere) -> Option<usize> {
+	pub(crate) fn select(&self, lods: &ResidentLods, sphere: WorldSphere) -> Option<usize> {
 		match self.force {
 			Some(level) => (!lods.takes_over()).then_some((level as usize).min(lods.levels().len() - 1)),
 			None => lods.select(self.allowed_error(sphere)),
@@ -409,7 +409,7 @@ impl LodView {
 	///
 	/// The allowed error grows with the distance from the camera to the instance's bounding sphere, so each pick holds
 	/// between two distances. A forced level and an orthographic view pick the same level from anywhere.
-	pub(crate) fn held(&self, lods: &MeshLods, sphere: WorldSphere) -> Held {
+	pub(crate) fn held(&self, lods: &ResidentLods, sphere: WorldSphere) -> Held {
 		let wanted = self.select(lods, sphere);
 		let WorldSphere {
 			center,
@@ -611,21 +611,21 @@ mod tests {
 	use maths_rs::Vec3f;
 	use utils::Extent;
 
-	use super::{Held, LodSettings, LodView, MeshLod, MeshLods, WorldSphere};
+	use super::{Held, LodSettings, LodView, ResidentLod, ResidentLods, WorldSphere};
 	use crate::configuration::{ConfigurationValue, apply_setting};
 	use crate::rendering::{Sink, targets::view::View};
 
 	const SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 	/// Three levels of 8, 4 and 2 meshlets in records 0, 1 and 2, with errors 0, 0.1 and 1.
-	fn three_levels() -> MeshLods {
-		MeshLods::new(
-			&[(0, 8, 0.0), (1, 4, 0.1), (2, 2, 1.0)].map(|(level, meshlet_count, error)| MeshLod {
+	fn three_levels() -> ResidentLods {
+		ResidentLods::new(
+			&[(0, 8, 0.0), (1, 4, 0.1), (2, 2, 1.0)].map(|(level, meshlet_count, error)| ResidentLod {
 				level,
 				meshlet_count,
 				error,
 				resident: true,
-				..MeshLod::default()
+				..ResidentLod::default()
 			}),
 		)
 	}
@@ -703,11 +703,11 @@ mod tests {
 		let view = perspective(NO_SMALL_INSTANCES);
 		// A plant that a billboard replaces once an error of half a unit is allowed.
 		let plant = three_levels().replaced_at(Some(0.5));
-		let billboard = MeshLods::new(&[MeshLod {
+		let billboard = ResidentLods::new(&[ResidentLod {
 			error: 0.5,
 			meshlet_count: 1,
 			resident: true,
-			..MeshLod::default()
+			..ResidentLod::default()
 		}]);
 		let shown = |z| {
 			let model = instance(0.0, z, 1.0);
@@ -813,11 +813,11 @@ mod tests {
 	fn a_held_pick_stands_exactly_while_it_holds() {
 		let view = perspective(LodSettings::default());
 		let plant = three_levels().replaced_at(Some(0.5));
-		let billboard = MeshLods::new(&[MeshLod {
+		let billboard = ResidentLods::new(&[ResidentLod {
 			error: 0.5,
 			meshlet_count: 1,
 			resident: true,
-			..MeshLod::default()
+			..ResidentLod::default()
 		}]);
 		// Distances on both sides of every switch: the plant's levels at errors 0.1 and 1, and the takeover at 0.5.
 		let distances = (1..400).map(|step| step as f32 * 1.5);

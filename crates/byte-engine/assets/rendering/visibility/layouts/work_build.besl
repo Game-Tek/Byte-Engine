@@ -13,8 +13,8 @@ use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 WORK_GROUP_ENTRIES: const u32 = 32;
 
 WorkBuild: layer {
-	meshes: descriptor<{ type: Mesh[], binding: 0, access: read, memory: device }>;
-	mesh_levels: descriptor<{ type: MeshLevel[], binding: 1, access: read, memory: device }>;
+	mesh_instances: descriptor<{ type: MeshInstance[], binding: 0, access: read, memory: device }>;
+	primitive_lods: descriptor<{ type: PrimitiveLod[], binding: 1, access: read, memory: device }>;
 	// The instance of each listed entry, phase by phase, or `EMPTY_WORK_ITEM` for the entries that pad a phase.
 	instance_list: descriptor<{ type: u32[], binding: 2, access: read, memory: device }>;
 	// Each entry's work items: its chunk items in bits 0-15, or the items it shares workgroups with in bits 16-31.

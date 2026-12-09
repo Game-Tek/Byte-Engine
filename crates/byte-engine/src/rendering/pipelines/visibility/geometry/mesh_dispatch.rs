@@ -17,9 +17,9 @@
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 
-use super::super::layout::{MAX_ADDRESSABLE_INSTANCES, MAX_INSTANCE_MESHLETS, MESHLET_CULLING_TASK_GROUP_SIZE, ShaderMeshLevel};
-use super::super::scene::{Instance, RenderInfo};
-use super::super::layout::shader_data::ShaderMesh;
+use super::super::layout::{MAX_ADDRESSABLE_INSTANCES, MAX_INSTANCE_MESHLETS, MESHLET_CULLING_TASK_GROUP_SIZE, ShaderPrimitiveLod};
+use super::super::scene::{DrawnMeshInstance, RenderInfo};
+use super::super::layout::shader_data::ShaderMeshInstance;
 use crate::rendering::{PipelineManagerClient, PipelineRef};
 
 const MAX_WORK_ITEMS_PER_INSTANCE: usize = MAX_INSTANCE_MESHLETS.div_ceil(MESHLET_CULLING_TASK_GROUP_SIZE as usize);
@@ -134,13 +134,13 @@ pub(crate) struct MeshWork {
 impl MeshWork {
 	/// Creates the work buffers for `instances` listed instances and `meshlet_groups` work items, binds the work items
 	/// and ranges in `scene`, the binder of the pipeline's scene descriptor set, for the meshlet passes to read, and requests the
-	/// build pipelines. `meshes` and `mesh_levels` are the instance and detail level records the build reads.
+	/// build pipelines. `meshes` and `primitive_lods` are the instance and detail level records the build reads.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		scene: crate::rendering::SetBinder<'_>,
-		meshes: ghi::BufferHandle<[ShaderMesh]>,
-		mesh_levels: ghi::BufferHandle<[ShaderMeshLevel]>,
+		mesh_instances: ghi::BufferHandle<[ShaderMeshInstance]>,
+		primitive_lods: ghi::BufferHandle<[ShaderPrimitiveLod]>,
 		instances: u32,
 		meshlet_groups: u32,
 	) -> Self {
@@ -169,8 +169,8 @@ impl MeshWork {
 		let descriptor_set =
 			super::super::layout::set_layouts::create_set(context, super::super::layout::set_layouts::WORK_BUILD, "Visibility Mesh Work Set", |set| {
 				[
-					set.buffer("meshes", meshes),
-					set.buffer("mesh_levels", mesh_levels),
+					set.buffer("mesh_instances", mesh_instances),
+					set.buffer("primitive_lods", primitive_lods),
 					set.buffer("instance_list", instance_list),
 					set.buffer("entry_items", entry_items),
 					set.buffer("group_items", group_items),
@@ -212,7 +212,7 @@ impl MeshWork {
 		for (phase, list) in lists.into_iter().enumerate() {
 			let end = (written + list.len()).next_multiple_of(GROUP_ENTRIES);
 			for (entry, instance) in entries[written..written + list.len()].iter_mut().zip(list) {
-				*entry = instance.shader_mesh_index;
+				*entry = instance.mesh_instance_index;
 			}
 			entries[written + list.len()..end].fill(MeshDispatchWorkItem::EMPTY.packed);
 			items += work_items(list);
@@ -285,7 +285,7 @@ impl MeshWork {
 
 /// Returns how many work items `instances` take: one for every 32 meshlets of each large instance, and the small
 /// ones' meshlets rounded up to whole workgroups.
-fn work_items(instances: &[Instance]) -> usize {
+fn work_items(instances: &[DrawnMeshInstance]) -> usize {
 	let lanes = MESHLET_CULLING_TASK_GROUP_SIZE as usize;
 	let (mut chunks, mut shared) = (0, 0);
 	for instance in instances {
@@ -302,9 +302,9 @@ fn work_items(instances: &[Instance]) -> usize {
 mod tests {
 	use super::*;
 
-	fn instance(shader_mesh_index: u32, meshlet_count: u32) -> Instance {
-		Instance {
-			shader_mesh_index,
+	fn instance(mesh_instance_index: u32, meshlet_count: u32) -> DrawnMeshInstance {
+		DrawnMeshInstance {
+			mesh_instance_index,
 			meshlet_count,
 		}
 	}

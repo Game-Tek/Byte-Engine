@@ -200,7 +200,7 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 			self.parameters,
 			name,
 			r#type,
-			Node::accessor(Node::member_expression("mesh"), Node::member_expression("material")),
+			Node::accessor(Node::member_expression("mesh_instance"), Node::member_expression("material")),
 		)
 	}
 }

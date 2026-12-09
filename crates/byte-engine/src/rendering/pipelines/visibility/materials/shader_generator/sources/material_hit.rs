@@ -9,16 +9,16 @@ material_hit_prefix: fn (input: StageInput) -> void {
 	// The geometry table leads a hit to the frame's record of the primitive it hit and to the primitive's first
 	// triangle in the flat triangle lists.
 	let geometry: vec2u = ray_traced_scene.ray_tracing_geometries[input.hit_custom_index + input.hit_geometry_index];
-	let mesh: Mesh = scene.meshes[geometry.x];
-	let material: Material = scene.materials.materials[mesh.material & MESH_MATERIAL_MASK];
-	let vertex_base: u32 = instance_vertex_base(mesh.level, mesh.surface.x, scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].vertex_base);
+	let mesh_instance: MeshInstance = scene.mesh_instances[geometry.x];
+	let material: Material = scene.materials.materials[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
+	let vertex_base: u32 = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK].vertex_base);
 	let first_index: u32 = (geometry.y + input.hit_primitive_index) * 3;
 	let triangle_vertex_indices: u32[3] = u32[3](
 		vertex_base + u16_to_u32(ray_traced_scene.flat_triangle_indices[first_index]),
 		vertex_base + u16_to_u32(ray_traced_scene.flat_triangle_indices[first_index + 1]),
 		vertex_base + u16_to_u32(ray_traced_scene.flat_triangle_indices[first_index + 2])
 	);
-	let model: mat4x3f = mesh.model;
+	let model: mat4x3f = mesh_instance.model;
 	let position0: vec3f = scene.vertex_positions[triangle_vertex_indices[0]];
 	let position1: vec3f = scene.vertex_positions[triangle_vertex_indices[1]];
 	let position2: vec3f = scene.vertex_positions[triangle_vertex_indices[2]];
@@ -49,7 +49,7 @@ material_hit_prefix: fn (input: StageInput) -> void {
 	N = N * (front_face * 2.0 - 1.0);
 	// One where the surface reflects and emits light toward the ray: its front, or either side of a double-sided
 	// surface.
-	let facing: f32 = max(front_face, f32((mesh.level >> 24) & 1));
+	let facing: f32 = max(front_face, f32((mesh_instance.level >> 24) & 1));
 }
 "#;
 

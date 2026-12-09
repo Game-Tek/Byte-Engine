@@ -390,7 +390,7 @@ fn mesh_stream_layout(mesh: &MeshModel, description: &StreamDescription) -> Opti
 				element,
 			})
 		}
-		Streams::Indices(IndexStreamTypes::Vertices | IndexStreamTypes::Triangles | IndexStreamTypes::Meshlets) => {
+		Streams::Indices(IndexStreamTypes::VertexIndices | IndexStreamTypes::FlatTriangles | IndexStreamTypes::MeshletTriangles) => {
 			let (name, scalar) = match stream.stride {
 				1 => ("u8", Scalar::U8),
 				2 => ("u16", Scalar::U16),

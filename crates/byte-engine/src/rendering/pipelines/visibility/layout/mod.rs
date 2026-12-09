@@ -168,14 +168,14 @@ pub(crate) const VERTEX_LIGHTMAP_UV_BUFFER_STRIDE: u32 = std::mem::size_of::<Run
 /// bounds task shaders cull it with.
 ///
 /// Build one with [`Self::new`]. Its bounding sphere is stored relative to its level's sphere, so the level's
-/// [`ShaderMeshLevel`] record must be at hand to decode it, as [`Self::sphere`] does.
+/// [`ShaderPrimitiveLod`] record must be at hand to decode it, as [`Self::sphere`] does.
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct ShaderMeshletData {
 	/// First entry in the vertex-index buffer. Prepared meshes count it from the start of their own stream until
 	/// [`super::geometry::GeometryBuffers`] places them.
-	pub(crate) primitive_offset: u32,
-	/// First triangle in the primitive-index buffer, counted like `primitive_offset`. Multiply by three for the raw
+	pub(crate) vertex_index_offset: u32,
+	/// First triangle in the meshlet triangle buffer, counted like `vertex_index_offset`. Multiply by three for the raw
 	/// index.
 	pub(crate) triangle_offset: u32,
 	/// The vertex count in bits 0-7 and the triangle count in bits 8-15.
@@ -233,7 +233,7 @@ impl ShaderMeshletData {
 	/// Returns the meshlet moved to where its mesh was placed: `vertex_indices` and `triangles` are the first entries of
 	/// the mesh's ranges in the shared buffers, which the meshlet's offsets count from until then.
 	pub(crate) fn placed(mut self, vertex_indices: u32, triangles: u32) -> Self {
-		self.primitive_offset = self.primitive_offset.wrapping_add(vertex_indices);
+		self.vertex_index_offset = self.vertex_index_offset.wrapping_add(vertex_indices);
 		self.triangle_offset = self.triangle_offset.wrapping_add(triangles);
 		self
 	}
@@ -244,14 +244,14 @@ impl ShaderMeshletData {
 		self
 	}
 
-	/// Packs a meshlet whose indices start at `primitive_offset` and `triangle_offset`.
+	/// Packs a meshlet whose indices start at `vertex_index_offset` and `triangle_offset`.
 	///
 	/// `sphere` is the meshlet's object-space bounding sphere, and `level_sphere` the sphere of its level, which must
 	/// contain it with the margin [`level_sphere`] leaves. The stored sphere contains `sphere` after rounding. A normal
 	/// cone with a `cone_cutoff` of one or more never culls; the stored cutoff widens the cone by the axis's rounding,
 	/// so culling stays conservative.
 	pub(crate) fn new(
-		primitive_offset: u32,
+		vertex_index_offset: u32,
 		triangle_offset: u32,
 		[vertex_count, triangle_count]: [u8; 2],
 		sphere: [f32; 4],
@@ -282,7 +282,7 @@ impl ShaderMeshletData {
 			0
 		};
 		Self {
-			primitive_offset,
+			vertex_index_offset,
 			triangle_offset,
 			counts: u32::from(vertex_count) | u32::from(triangle_count) << 8,
 			cone: encode_cone(cone_axis, cone_cutoff),
@@ -343,15 +343,15 @@ pub(crate) fn level_sphere(enclosing: [f32; 4]) -> [f32; 4] {
 	[x, y, z, radius * (1.0 + 4.0 / 65535.0)]
 }
 
-/// The `ShaderMeshLevel` struct is one resident detail level of a primitive, which every instance that draws it names.
+/// The `ShaderPrimitiveLod` struct is one resident detail level of a primitive, which every instance that draws it names.
 ///
-/// [`super::geometry::GeometryBuffers`] writes one for each level it places, and [`super::geometry::lod::MeshLod::level`] names
-/// it, so switching an instance's level rewrites one index of its [`shader_data::ShaderMesh`]. The records of
+/// [`super::geometry::GeometryBuffers`] writes one for each level it places, and [`super::geometry::lod::ResidentLod::level`] names
+/// it, so switching an instance's level rewrites one index of its [`shader_data::ShaderMeshInstance`]. The records of
 /// one primitive's resident levels form a chain from fine to coarse through [`Self::coarser`], which the task shader
 /// follows to draw a shadow view at a coarser level than the camera's.
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-pub(crate) struct ShaderMeshLevel {
+pub(crate) struct ShaderPrimitiveLod {
 	/// Object-space sphere around the level's meshlets, as xyz center and w radius, made with [`level_sphere`]. Task
 	/// shaders cull whole instances with it and decode the level's meshlet spheres within it.
 	pub(crate) bounding_sphere: [f32; 4],
@@ -365,7 +365,7 @@ pub(crate) struct ShaderMeshLevel {
 	/// shadows the copies alone would skip.
 	pub(crate) caster_radius: f32,
 	/// Estimated largest distance, in model-space units, between this level's surface and full detail, as
-	/// [`super::geometry::lod::MeshLod::error`] holds it.
+	/// [`super::geometry::lod::ResidentLod::error`] holds it.
 	pub(crate) error: f32,
 	/// The record of the primitive's next coarser level, or [`NO_COARSER_LEVEL`] for its coarsest level, a cluster
 	/// mesh, and geometry with one level. Every level coarser than a resident one is resident, so the record it names
@@ -375,14 +375,14 @@ pub(crate) struct ShaderMeshLevel {
 	pub(crate) padding: [u32; 2],
 }
 
-/// The [`ShaderMeshLevel::coarser`] of a level without a coarser one. `scene_records.besl` spells it too.
+/// The [`ShaderPrimitiveLod::coarser`] of a level without a coarser one. `scene_records.besl` spells it too.
 pub(crate) const NO_COARSER_LEVEL: u32 = u32::MAX;
 const _: () = assert!(
 	resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS == 8,
 	"Update `MAX_LEVEL_STEPS` and the three bits each view's level steps take in the task stage's packed word, in `scene_records.besl`, when the levels a primitive can hold change."
 );
 
-impl Default for ShaderMeshLevel {
+impl Default for ShaderPrimitiveLod {
 	/// A level without geometry or error, and without a coarser level: a zeroed link would name record zero.
 	fn default() -> Self {
 		Self {
@@ -396,7 +396,7 @@ impl Default for ShaderMeshLevel {
 /// material prepasses skip its pixels; the shaders spell it as `4294967295`, which fails their `< 1024` slot tests.
 pub(crate) const NO_EVALUATION: u32 = u32::MAX;
 
-/// `ShaderMeshletData` and `ShaderMeshLevel` must keep the packed layouts their buffers are read with.
+/// `ShaderMeshletData` and `ShaderPrimitiveLod` must keep the packed layouts their buffers are read with.
 ///
 /// The culling shaders index these buffers by stride and read each field at a fixed offset.
 ///
@@ -407,11 +407,11 @@ const _: () = assert!(std::mem::size_of::<ShaderMeshletData>() == 24);
 const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, counts) == 8);
 const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, cone) == 12);
 const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, bounds) == 16);
-const _: () = assert!(std::mem::size_of::<ShaderMeshLevel>() == 48);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshLevel, first_meshlet) == 16);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshLevel, vertex_base) == 24);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshLevel, error) == 32);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshLevel, coarser) == 36);
+const _: () = assert!(std::mem::size_of::<ShaderPrimitiveLod>() == 48);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, first_meshlet) == 16);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, vertex_base) == 24);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, error) == 32);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, coarser) == 36);
 
 #[cfg(test)]
 mod tests {

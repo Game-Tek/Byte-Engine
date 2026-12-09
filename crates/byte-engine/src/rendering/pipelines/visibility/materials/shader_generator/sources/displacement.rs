@@ -32,18 +32,18 @@ displacement_main: fn (input: StageInput) -> void {
 		}
 		false => {}
 	}
-	let mesh: Mesh = scene.meshes[dispatch.instance_index];
-	let material_word: u32 = mesh.material;
-	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
+	let mesh_instance: MeshInstance = scene.mesh_instances[dispatch.instance_index];
+	let material_word: u32 = mesh_instance.material;
+	let material_index: u32 = material_word & MESH_INSTANCE_MATERIAL_MASK;
 	let source_vertex_index: u32 = dispatch.source_vertex_base + local_vertex_index;
 	let destination_vertex_index: u32 = dispatch.destination_vertex_base + local_vertex_index;
 	let object_position: vec3f = vertices.vertex_positions[source_vertex_index];
 	let encoded_normal: vec2u16 = vertices.vertex_normals[source_vertex_index];
-	let rest_position: vec3f = mesh.model * vec4f(object_position.x, object_position.y, object_position.z, 1.0);
-	let rest_normal: vec3f = normalize(transform_normal(mesh.model[0], mesh.model[1], mesh.model[2], decode_octahedral_normal(encoded_normal)));
+	let rest_position: vec3f = mesh_instance.model * vec4f(object_position.x, object_position.y, object_position.z, 1.0);
+	let rest_normal: vec3f = normalize(transform_normal(mesh_instance.model[0], mesh_instance.model[1], mesh_instance.model[2], decode_octahedral_normal(encoded_normal)));
 	let vertex_uv: vec2f = vec2f(scene.vertex_uvs[source_vertex_index]);
 	let displacement: vec3f = vec3f(0.0, 0.0, 0.0);
-	let offset: vec3f = object_offset(mesh.model, displacement);
+	let offset: vec3f = object_offset(mesh_instance.model, displacement);
 	let moved_position: vec3f = object_position + offset;
 	// `DisplacementPrevious::FromSkinning` (0) updates the delta skinning wrote (`P_prev - S_curr`) by subtracting
 	// `offset` so it equals `P_prev - P_curr`. `FromRange` (1) diffs against the last frame's moved position in the

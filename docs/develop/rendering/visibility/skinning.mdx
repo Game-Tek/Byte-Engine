@@ -18,7 +18,7 @@ the resident `vertex_positions`, `vertex_normals`, and `vertex_uvs` streams,
 as long as its primitive. The skinning compute pass writes the instance's
 posed positions and normals into that range every frame, with normals in the
 same octahedral UNORM16 encoding the loader writes. The instance's mesh record
-sets its `MESH_FLAG_DEFORMED` bit and holds the range's first vertex in
+sets its `MESH_INSTANCE_FLAG_DEFORMED` bit and holds the range's first vertex in
 `surface.x`, which `instance_vertex_base` in `scene_records.besl` reads in place
 of the level's `vertex_base`. Every stage finds an instance's vertices through
 that one function, so none branches on skinning on its own. Displacement
@@ -70,7 +70,7 @@ reason: its first writes are ordered after every earlier read.
 - Draw skinned instances only through their own range. Never write posed
   vertices over a mesh's bind pose, which other instances of the mesh read.
 - Copy UVs into a range once, before the first skinning write the range gets.
-- Keep `MESH_FLAG_DEFORMED` set, with `UNBOUNDED_DEFORMATION` in `surface.y`,
+- Keep `MESH_INSTANCE_FLAG_DEFORMED` set, with `UNBOUNDED_DEFORMATION` in `surface.y`,
   on every posed instance, so culling doesn't use bind-pose bounds.
 - Keep allocator bookkeeping separate from buffer writes, and test it as its
   own unit.

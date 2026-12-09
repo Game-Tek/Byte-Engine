@@ -268,9 +268,9 @@ of these names:
 | `Vertex.Tangent`, `Vertex.Color`, `Vertex.Weights` | Four floats | Same. |
 | `Vertex.Joints` | Four 16-bit integers | Same. |
 | `VertexIndices` | 16-bit integer | Level N's meshlet vertices, as indexes into the primitive's vertices. |
-| `MeshletIndices` | 8-bit integer | Level N's triangle corners, as indexes into their meshlet's vertices. |
+| `MeshletTriangles` | 8-bit integer | Level N's triangle corners, as indexes into their meshlet's vertices. |
 | `Meshlets` | Meshlet record | Level N's meshlets. |
-| `TriangleIndices` | 16-bit integer | Level 0 only: full detail as a plain triangle list, three indexes into the primitive's vertices per triangle. |
+| `FlatTriangles` | 16-bit integer | Level 0 only: full detail as a plain triangle list, three indexes into the primitive's vertices per triangle. |
 | `LevelPositions` | Three floats | Generated levels of primitives that [preserve area](/docs/reference/assets#preserved-area): the positions of the level's first V vertices, which the level draws in place of their `Vertex.Position`. |
 
 Each stream lists its primitives in order, and a primitive with nothing at a

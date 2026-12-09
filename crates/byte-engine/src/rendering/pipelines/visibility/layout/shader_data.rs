@@ -8,17 +8,17 @@ use ghi::pod::{Mat4f, Mat4x3f, Vec3f};
 use super::super::layout::{LIGHT_CLUSTER_SLICES, MAX_DECALS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES, RuntimeUnitVector};
 use crate::rendering::View;
 
-/// The `ShaderMesh` struct is one entry of the per-frame instance table read by culling, rasterization, and material
+/// The `ShaderMeshInstance` struct is one entry of the per-frame instance table read by culling, rasterization, and material
 /// evaluation.
 ///
-/// Its geometry lives in the [`ShaderMeshLevel`](super::super::layout::ShaderMeshLevel) record it names, which every instance drawing that level shares, so
+/// Its geometry lives in the [`ShaderPrimitiveLod`](super::super::layout::ShaderPrimitiveLod) record it names, which every instance drawing that level shares, so
 /// the record holds only what differs between instances. Build one with [`Self::new`]; the frame's rebuild names the
 /// level and the rest each frame.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct ShaderMesh {
+pub struct ShaderMeshInstance {
 	pub(crate) model: Mat4x3f,
-	/// The [`ShaderMeshLevel`](super::super::layout::ShaderMeshLevel) the instance draws in bits 0-22, and flags such as [`MESH_FLAG_MIRRORED`] and [`MESH_FLAG_DOUBLE_SIDED`] above it.
+	/// The [`ShaderPrimitiveLod`](super::super::layout::ShaderPrimitiveLod) the instance draws in bits 0-22, and flags such as [`MESH_INSTANCE_FLAG_MIRRORED`] and [`MESH_INSTANCE_FLAG_DOUBLE_SIDED`] above it.
 	level: u32,
 	/// The material table index in bits 0-15, and in bits 16-31 the first entry of the instance's dynamic material
 	/// parameters in the material parameter buffer: its own block when the application set a parameter on it, else its
@@ -29,11 +29,11 @@ pub struct ShaderMesh {
 	surface: [u32; 2],
 }
 
-impl ShaderMesh {
+impl ShaderMeshInstance {
 	/// Returns the record of an instance of the material table entry `material_index` placed by `model`.
 	pub(crate) fn new(model: Mat4x3f, material_index: u32) -> Self {
 		debug_assert!(
-			material_index <= MESH_MATERIAL_MASK,
+			material_index <= MESH_INSTANCE_MATERIAL_MASK,
 			"Material index {material_index} does not fit an instance record."
 		);
 		Self {
@@ -53,27 +53,27 @@ impl ShaderMesh {
 	pub(crate) fn place(&mut self, model: Mat4x3f) -> bool {
 		let moved = self.model != model;
 		self.model = model;
-		self.level = (self.level & !MESH_FLAG_MIRRORED) | model_mirrored_flag(model);
+		self.level = (self.level & !MESH_INSTANCE_FLAG_MIRRORED) | model_mirrored_flag(model);
 		moved
 	}
 
 	pub(crate) fn material_index(&self) -> u32 {
-		self.material & MESH_MATERIAL_MASK
+		self.material & MESH_INSTANCE_MATERIAL_MASK
 	}
 
 	#[cfg(test)]
 	pub(crate) fn level(&self) -> u32 {
-		self.level & MESH_LEVEL_MASK
+		self.level & MESH_INSTANCE_LEVEL_MASK
 	}
 
 	#[cfg(test)]
 	pub(crate) fn flags(&self) -> u32 {
-		self.level & !MESH_LEVEL_MASK
+		self.level & !MESH_INSTANCE_LEVEL_MASK
 	}
 
 	/// Names the level record the instance draws and its flags, and forgets its lightmap and posed vertices.
 	pub(crate) fn set_level(&mut self, level: u32, flags: u32) {
-		debug_assert!(level <= MESH_LEVEL_MASK && flags & MESH_LEVEL_MASK == 0);
+		debug_assert!(level <= MESH_INSTANCE_LEVEL_MASK && flags & MESH_INSTANCE_LEVEL_MASK == 0);
 		self.level = level | flags | model_mirrored_flag(self.model);
 		self.surface = [0; 2];
 	}
@@ -93,12 +93,12 @@ impl ShaderMesh {
 		self.surface = lightmap.rectangle;
 	}
 
-	/// Marks or clears [`MESH_FLAG_HIDDEN`] on the instance record.
+	/// Marks or clears [`MESH_INSTANCE_FLAG_HIDDEN`] on the instance record.
 	pub(crate) fn set_hidden(&mut self, hidden: bool) {
 		if hidden {
-			self.level |= MESH_FLAG_HIDDEN;
+			self.level |= MESH_INSTANCE_FLAG_HIDDEN;
 		} else {
-			self.level &= !MESH_FLAG_HIDDEN;
+			self.level &= !MESH_INSTANCE_FLAG_HIDDEN;
 		}
 	}
 
@@ -110,44 +110,44 @@ impl ShaderMesh {
 	/// move them anywhere, so no view culls it.
 	pub(crate) fn set_own_vertices(&mut self, first_vertex: u32, bound: Option<f32>) {
 		self.set_lightmap(InstanceLightmap::NONE);
-		self.level |= MESH_FLAG_DEFORMED;
+		self.level |= MESH_INSTANCE_FLAG_DEFORMED;
 		self.surface = [first_vertex, bound.map_or(UNBOUNDED_DEFORMATION, deformation_millimeters)];
 	}
 }
 
-/// Masks the level index out of [`ShaderMesh::level`]; the shaders spell it `MESH_LEVEL_MASK`.
-const MESH_LEVEL_MASK: u32 = (1 << 23) - 1;
-/// Masks the material table index out of [`ShaderMesh::material`]; the shaders spell it `MESH_MATERIAL_MASK`.
-const MESH_MATERIAL_MASK: u32 = u16::MAX as u32;
-/// Where [`ShaderMesh::level`] holds one plus the instance's lightmap slot, or zero when no lightmap lights it.
+/// Masks the level index out of [`ShaderMeshInstance::level`]; the shaders spell it `MESH_INSTANCE_LEVEL_MASK`.
+const MESH_INSTANCE_LEVEL_MASK: u32 = (1 << 23) - 1;
+/// Masks the material table index out of [`ShaderMeshInstance::material`]; the shaders spell it `MESH_INSTANCE_MATERIAL_MASK`.
+const MESH_INSTANCE_MATERIAL_MASK: u32 = u16::MAX as u32;
+/// Where [`ShaderMeshInstance::level`] holds one plus the instance's lightmap slot, or zero when no lightmap lights it.
 const MESH_LIGHTMAP_SHIFT: u32 = 26;
 const MESH_LIGHTMAP_MASK: u32 = 0b1_1111;
 const _: () = assert!(
 	super::super::layout::MAX_LIGHTMAPS <= MESH_LIGHTMAP_MASK as usize
-		&& super::super::layout::MAX_ADDRESSABLE_LEVELS == MESH_LEVEL_MASK as usize + 1,
+		&& super::super::layout::MAX_ADDRESSABLE_LEVELS == MESH_INSTANCE_LEVEL_MASK as usize + 1,
 	"Update the instance record's bit layout, and the shaders' `scene_records` layer, when the lightmap or level limits change."
 );
 
-/// [`ShaderMesh`] flag for a mirroring model matrix (negative 3x3 determinant), whose triangles swap winding in mesh
+/// [`ShaderMeshInstance`] flag for a mirroring model matrix (negative 3x3 determinant), whose triangles swap winding in mesh
 /// shaders without recomputing `dot(cross(model[0], model[1]), model[2])` per triangle.
-pub(crate) const MESH_FLAG_MIRRORED: u32 = 1 << 23;
+pub(crate) const MESH_INSTANCE_FLAG_MIRRORED: u32 = 1 << 23;
 
-/// Returns [`MESH_FLAG_MIRRORED`] when `model`'s 3x3 linear determinant is negative, else `0`.
+/// Returns [`MESH_INSTANCE_FLAG_MIRRORED`] when `model`'s 3x3 linear determinant is negative, else `0`.
 pub(crate) fn model_mirrored_flag(model: Mat4x3f) -> u32 {
 	let cross_x = model.x.y * model.y.z - model.x.z * model.y.y;
 	let cross_y = model.x.z * model.y.x - model.x.x * model.y.z;
 	let cross_z = model.x.x * model.y.y - model.x.y * model.y.x;
 	let determinant = cross_x * model.z.x + cross_y * model.z.y + cross_z * model.z.z;
-	if determinant < 0.0 { MESH_FLAG_MIRRORED } else { 0 }
+	if determinant < 0.0 { MESH_INSTANCE_FLAG_MIRRORED } else { 0 }
 }
 
-/// [`ShaderMesh`] flag for a material with both faces visible. Task shaders keep its back-facing meshlets and material
+/// [`ShaderMeshInstance`] flag for a material with both faces visible. Task shaders keep its back-facing meshlets and material
 /// evaluation reverses the normal of its back-facing pixels.
-pub(crate) const MESH_FLAG_DOUBLE_SIDED: u32 = 1 << 24;
-/// [`ShaderMesh`] flag for an instance that draws its own vertices, which skinning posed or displacement moved this
+pub(crate) const MESH_INSTANCE_FLAG_DOUBLE_SIDED: u32 = 1 << 24;
+/// [`ShaderMeshInstance`] flag for an instance that draws its own vertices, which skinning posed or displacement moved this
 /// frame. Its `surface` holds its first vertex and how far its vertices may leave the level's bounds; see
-/// [`ShaderMesh::set_own_vertices`].
-pub(crate) const MESH_FLAG_DEFORMED: u32 = 1 << 25;
+/// [`ShaderMeshInstance::set_own_vertices`].
+pub(crate) const MESH_INSTANCE_FLAG_DEFORMED: u32 = 1 << 25;
 /// The bound of a deformed instance whose vertices may go anywhere, such as a posed skinned one: task shaders keep all
 /// of its meshlets in every view. The shaders spell it `UNBOUNDED_DEFORMATION`.
 pub(crate) const UNBOUNDED_DEFORMATION: u32 = u32::MAX;
@@ -158,15 +158,15 @@ fn deformation_millimeters(bound: f32) -> u32 {
 	// A bound past what the record holds can't be told from no bound, which culls nothing either.
 	(bound * 1000.0).ceil().clamp(0.0, (UNBOUNDED_DEFORMATION - 1) as f32) as u32
 }
-/// [`ShaderMesh`] flag for a listed instance that draws nothing from where the camera is, such as one out of its
+/// [`ShaderMeshInstance`] flag for a listed instance that draws nothing from where the camera is, such as one out of its
 /// primitive's range or one only rays hit. The passes that build the frame's mesh work give it no work items.
-pub(crate) const MESH_FLAG_HIDDEN: u32 = 1 << 31;
+pub(crate) const MESH_INSTANCE_FLAG_HIDDEN: u32 = 1 << 31;
 
 /// The `InstanceLightmap` struct says where an instance's light lies in the resident lightmaps, so material evaluation
 /// can read it.
 ///
 /// [`super::super::lightmaps::Lightmaps::instance`] makes one per primitive of a lit renderable, and the frame's rebuild hands
-/// it to [`ShaderMesh::set_lightmap`].
+/// it to [`ShaderMeshInstance::set_lightmap`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct InstanceLightmap {
 	/// One plus the lightmap's slot in the scene set's `lightmaps`, or zero for an instance no lightmap lights.
@@ -535,10 +535,10 @@ pub(crate) struct ReflectionShaderParameters {
 ///
 /// These are compile-time checks so a layout change fails the build at the definition rather than later
 /// in a shader that silently reads the wrong bytes.
-const _: () = assert!(std::mem::size_of::<ShaderMesh>() == 64);
-const _: () = assert!(std::mem::offset_of!(ShaderMesh, level) == 48);
-const _: () = assert!(std::mem::offset_of!(ShaderMesh, material) == 52);
-const _: () = assert!(std::mem::offset_of!(ShaderMesh, surface) == 56);
+const _: () = assert!(std::mem::size_of::<ShaderMeshInstance>() == 64);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshInstance, level) == 48);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshInstance, material) == 52);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshInstance, surface) == 56);
 
 const _: () = assert!(std::mem::size_of::<ShaderViewData>() == 240);
 const _: () = assert!(std::mem::offset_of!(ShaderViewData, view) == 0);
@@ -695,20 +695,20 @@ mod tests {
 			Vec3f::new(0.0, 0.0, 0.0),
 		);
 
-		let mut mesh = ShaderMesh::new(identity, 5);
-		assert_eq!(mesh.flags() & MESH_FLAG_MIRRORED, 0);
+		let mut mesh = ShaderMeshInstance::new(identity, 5);
+		assert_eq!(mesh.flags() & MESH_INSTANCE_FLAG_MIRRORED, 0);
 
 		mesh.place(mirrored);
-		assert_eq!(mesh.flags() & MESH_FLAG_MIRRORED, MESH_FLAG_MIRRORED);
+		assert_eq!(mesh.flags() & MESH_INSTANCE_FLAG_MIRRORED, MESH_INSTANCE_FLAG_MIRRORED);
 
-		// set_level must preserve MESH_FLAG_MIRRORED derived from the current model.
-		mesh.set_level(42, MESH_FLAG_DOUBLE_SIDED);
+		// set_level must preserve MESH_INSTANCE_FLAG_MIRRORED derived from the current model.
+		mesh.set_level(42, MESH_INSTANCE_FLAG_DOUBLE_SIDED);
 		assert_eq!(mesh.level(), 42);
-		assert_eq!(mesh.flags(), MESH_FLAG_DOUBLE_SIDED | MESH_FLAG_MIRRORED);
+		assert_eq!(mesh.flags(), MESH_INSTANCE_FLAG_DOUBLE_SIDED | MESH_INSTANCE_FLAG_MIRRORED);
 
-		// Un-mirroring clears MESH_FLAG_MIRRORED while keeping other flags and the level index.
+		// Un-mirroring clears MESH_INSTANCE_FLAG_MIRRORED while keeping other flags and the level index.
 		mesh.place(identity);
 		assert_eq!(mesh.level(), 42);
-		assert_eq!(mesh.flags(), MESH_FLAG_DOUBLE_SIDED);
+		assert_eq!(mesh.flags(), MESH_INSTANCE_FLAG_DOUBLE_SIDED);
 	}
 }

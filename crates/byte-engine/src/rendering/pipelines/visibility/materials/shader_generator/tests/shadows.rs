@@ -496,16 +496,16 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	);
 	let names = [
 		"views",
-		"meshes",
+		"mesh_instances",
 		"vertex_positions",
 		"vertex_normals",
 		"vertex_indices",
-		"primitive_indices",
+		"meshlet_triangles",
 		"meshlets",
 		"material_count",
 		"material_offset",
 		"pixel_mapping",
-		"mesh_levels",
+		"primitive_lods",
 		// Every material of the fixture is in slot 0, the slot the dispatch shades.
 		"material_evaluations",
 	];
@@ -542,7 +542,7 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	// Zeroed parameters leave `writes_motion` at 0: the frame writes no motion, so the prefix's motion block skips.
 	let mut motion_parameters = executable.buffer("motion_parameters");
 	// Reversing the winding must not move the ray origin into a visible double-sided surface.
-	let double_sided = super::super::super::super::layout::shader_data::MESH_FLAG_DOUBLE_SIDED;
+	let double_sided = super::super::super::super::layout::shader_data::MESH_INSTANCE_FLAG_DOUBLE_SIDED;
 	for (flags, indices) in [(0, [0, 1, 2]), (double_sided, [0, 1, 2]), (double_sided, [0, 2, 1])] {
 		inputs[1].write(Place::from(0).member("level"), Value::U32(flags)).unwrap();
 		for (index, vertex) in indices.into_iter().enumerate() {

@@ -173,10 +173,10 @@ layouts! {
 mod tests {
 	use std::mem::size_of;
 
-	use super::super::super::layout::{ShaderMeshLevel, ShaderMeshletData};
+	use super::super::super::layout::{ShaderPrimitiveLod, ShaderMeshletData};
 	use super::super::super::render_pass::{CortaoShaderParameters, FogLightShaderParameters, ScreenViewData};
 	use super::super::shader_data::{
-		DecalTable, LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame, ShaderMesh, ShaderViewData,
+		DecalTable, LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame, ShaderMeshInstance, ShaderViewData,
 	};
 	use super::*;
 
@@ -186,10 +186,10 @@ mod tests {
 		assert_strides(&[
 			(SCENE, "views", size_of::<ShaderViewData>()),
 			(SCENE, "frame", size_of::<ShaderFrame>()),
-			(SCENE, "meshes", size_of::<ShaderMesh>()),
+			(SCENE, "mesh_instances", size_of::<ShaderMeshInstance>()),
 			(SCENE, "meshlets", size_of::<ShaderMeshletData>()),
 			(SCENE, "materials", size_of::<MaterialData>()),
-			(SCENE, "mesh_levels", size_of::<ShaderMeshLevel>()),
+			(SCENE, "primitive_lods", size_of::<ShaderPrimitiveLod>()),
 			(MATERIAL_EVALUATION, "lighting_data", size_of::<LightingData>()),
 			(LIGHT_CLUSTERS, "lighting_data", size_of::<LightingData>()),
 			(DECAL_CLUSTERS, "decal_table", size_of::<DecalTable>()),

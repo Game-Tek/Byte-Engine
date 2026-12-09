@@ -74,7 +74,7 @@ material_dispatch_evaluation: fn (scene: Scene, material_dispatch: MaterialDispa
 		false => {}
 	}
 	let pixel_instance_index: u32 = work_item_instance(visible_work_item(scene, visibility_id));
-	return scene.material_evaluations.evaluation_indices[scene.meshes[pixel_instance_index].material & MESH_MATERIAL_MASK];
+	return scene.material_evaluations.evaluation_indices[scene.mesh_instances[pixel_instance_index].material & MESH_INSTANCE_MATERIAL_MASK];
 }
 
 // Empties the histogram, one entry a thread; wait at a workgroup barrier before adding to it.

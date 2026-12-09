@@ -1,12 +1,12 @@
-//! Executes the checked-in visibility BESL assets in the BESL VM against small fixtures, and places meshes in the
+//! Executes the checked-in visibility BESL assets in the BESL VM against small fixtures, and places mesh_instances in the
 //! geometry streams.
 
 use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs, Place, TaskOutputs, Texture, Value};
 
 use super::geometry::mesh_dispatch::MeshDispatchWorkItem;
 use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
-use super::layout::shader_data::{MESH_FLAG_DEFORMED, MESH_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
-use super::layout::{MESHLET_LOCAL_VERTICES, VISIBILITY_KEY_SHIFT, NO_COARSER_LEVEL, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex};
+use super::layout::shader_data::{MESH_INSTANCE_FLAG_DEFORMED, MESH_INSTANCE_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
+use super::layout::{MESHLET_LOCAL_VERTICES, VISIBILITY_KEY_SHIFT, NO_COARSER_LEVEL, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex};
 use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
@@ -19,7 +19,7 @@ const VIEWS: &str = "views";
 const HALF_RESOLUTION_VIEW: &str = "half_resolution_view";
 const SCREEN_VIEW: &str = "screen_view";
 const GTAO_PARAMETERS: &str = "gtao_parameters";
-const MESH_DATA: &str = "meshes";
+const MESH_INSTANCES: &str = "mesh_instances";
 const MATERIAL_EVALUATIONS: &str = "material_evaluations";
 const MATERIAL_COUNT: &str = "material_count_buffer";
 const MATERIAL_OFFSET: &str = "material_offset_buffer";
@@ -42,10 +42,10 @@ const VERTEX_POSITIONS: &str = "vertex_positions";
 const VERTEX_UVS: &str = "vertex_uvs";
 const VERTEX_NORMALS: &str = "vertex_normals";
 const VERTEX_INDICES: &str = "vertex_indices";
-const PRIMITIVE_INDICES: &str = "primitive_indices";
+const MESHLET_TRIANGLES: &str = "meshlet_triangles";
 const MESHLETS: &str = "meshlets";
 const MESHLET_VERTICES: &str = "meshlet_vertices";
-const MESH_LEVELS: &str = "mesh_levels";
+const PRIMITIVE_LODS: &str = "primitive_lods";
 const FRAME: &str = "frame";
 const KEPT_MESHLETS: &str = "kept_meshlets";
 const FIXTURE_INSTANCE_INDEX: usize = 3;
@@ -499,7 +499,7 @@ mod surfel_gi;
 mod velocity;
 mod virtual_shadows;
 
-/// A capacity with room for exactly two [`geometry_fixture_mesh`] meshes in every stream.
+/// A capacity with room for exactly two [`geometry_fixture_mesh`] mesh_instances in every stream.
 fn two_mesh_geometry_capacity() -> GeometryCapacity {
 	GeometryCapacity {
 		vertices: 200,
@@ -517,8 +517,8 @@ fn two_mesh_geometry_capacity() -> GeometryCapacity {
 fn geometry_fixture_mesh() -> GeometryCounts {
 	GeometryCounts {
 		vertices: 100,
-		primitive_indices: 200,
-		triangles: 300,
+		vertex_indices: 200,
+		meshlet_triangles: 300,
 		meshlets: 4,
 		levels: 2,
 		skinning_vertices: 50,
@@ -557,7 +557,7 @@ fn a_mesh_one_stream_cannot_hold_takes_nothing_from_the_others() {
 	};
 	assert!(take(too_many_meshlets).is_err());
 
-	// Two meshes still fill every stream, so the rejected mesh left no range behind.
+	// Two mesh_instances still fill every stream, so the rejected mesh left no range behind.
 	assert!(take(geometry_fixture_mesh()).is_ok());
 	assert!(take(geometry_fixture_mesh()).is_ok());
 }

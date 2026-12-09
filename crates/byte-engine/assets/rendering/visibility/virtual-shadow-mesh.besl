@@ -17,7 +17,7 @@ out_level: vertex_output<u32, 0, 128>;
 out_texel: vertex_output<vec3f, 1, 128>;
 
 // Per-entry metadata loaded once by threads 0..entry_count so the vertex and two triangle passes read from TGSM
-// instead of re-reading Mesh, MeshLevel, and Meshlet from device memory three times per thread.
+// instead of re-reading MeshInstance, PrimitiveLod, and Meshlet from device memory three times per thread.
 cached_entry: workgroup<u32, 8>;
 cached_mesh_level: workgroup<u32, 8>;
 cached_vertex_base: workgroup<u32, 8>;
@@ -63,7 +63,7 @@ main: fn(scene: Scene) -> void {
 		}
 	}
 
-	// Load each entry's Mesh, MeshLevel, and Meshlet metadata once into TGSM.
+	// Load each entry's MeshInstance, PrimitiveLod, and Meshlet metadata once into TGSM.
 	when thread == 0 {
 		true => {
 			atomic_store(surviving_triangles, 0);
@@ -78,17 +78,17 @@ main: fn(scene: Scene) -> void {
 			// The task stage resolved the lane's instance, the level the entry's view draws, and the entry's meshlet, so the
 			// three records load at once.
 			let instance_index: u32 = meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane];
-			let mesh: Mesh = scene.meshes[instance_index];
-			let level: MeshLevel = scene.mesh_levels[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
+			let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
+			let level: PrimitiveLod = scene.primitive_lods[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
 			let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
 			cached_entry[thread] = entry;
-			cached_mesh_level[thread] = mesh.level;
-			cached_vertex_base[thread] = instance_vertex_base(mesh.level, mesh.surface.x, level.vertex_base);
-			cached_primitive_offset[thread] = meshlet.primitive_offset;
+			cached_mesh_level[thread] = mesh_instance.level;
+			cached_vertex_base[thread] = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, level.vertex_base);
+			cached_primitive_offset[thread] = meshlet.vertex_index_offset;
 			cached_triangle_offset[thread] = meshlet.triangle_offset;
 			cached_meshlet_counts[thread] = meshlet.counts;
 			cached_sphere[thread] = level.bounding_sphere;
-			cached_model[thread] = mesh.model;
+			cached_model[thread] = mesh_instance.model;
 		}
 		false => {}
 	}
@@ -180,9 +180,9 @@ main: fn(scene: Scene) -> void {
 		true => {
 			let first_index: u32 = (cached_triangle_offset[first_slot] + thread - first_start) * 3;
 			let raw0: vec3u = vec3u(
-				u32(scene.primitive_indices[first_index]),
-				u32(scene.primitive_indices[first_index + 1]),
-				u32(scene.primitive_indices[first_index + 2])
+				u32(scene.meshlet_triangles[first_index]),
+				u32(scene.meshlet_triangles[first_index + 1]),
+				u32(scene.meshlet_triangles[first_index + 2])
 			) + vec3u(first_vertex_start, first_vertex_start, first_vertex_start);
 			let mesh_level0: u32 = cached_mesh_level[first_slot];
 			tri0 = instance_triangle(mesh_level0, raw0);
@@ -214,9 +214,9 @@ main: fn(scene: Scene) -> void {
 		true => {
 			let first_index: u32 = (cached_triangle_offset[second_slot] + second - second_start) * 3;
 			let raw1: vec3u = vec3u(
-				u32(scene.primitive_indices[first_index]),
-				u32(scene.primitive_indices[first_index + 1]),
-				u32(scene.primitive_indices[first_index + 2])
+				u32(scene.meshlet_triangles[first_index]),
+				u32(scene.meshlet_triangles[first_index + 1]),
+				u32(scene.meshlet_triangles[first_index + 2])
 			) + vec3u(second_vertex_start, second_vertex_start, second_vertex_start);
 			let mesh_level1: u32 = cached_mesh_level[second_slot];
 			tri1 = instance_triangle(mesh_level1, raw1);

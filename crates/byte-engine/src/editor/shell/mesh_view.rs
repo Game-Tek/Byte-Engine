@@ -60,7 +60,7 @@ pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
 /// How many indices `primitive` draws its triangles with at full detail, three a triangle.
 fn index_count(primitive: &Primitive) -> usize {
 	primitive
-		.stream(Streams::Indices(IndexStreamTypes::Triangles), 0)
+		.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
 		.map_or(0, Stream::count)
 }
 

@@ -20,8 +20,8 @@ material_forward_fragment: fn (
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(material_evaluation.reactive_map);
 	let instance_index: u32 = pipeline_input.instance;
-	let mesh: Mesh = scene.meshes[instance_index];
-	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
+	let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
+	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
 }
 "#;
 
@@ -34,7 +34,7 @@ pub(crate) const MATERIAL_FORWARD_PREFIX_SOURCE: &str = r#"
 material_forward_prefix: fn () -> void {
 	// Materials of one slot run the same program and differ only in the textures they bind, so the texture slots come
 	// from the pixel's own material.
-	let material: Material = scene.materials.materials[mesh.material & MESH_MATERIAL_MASK];
+	let material: Material = scene.materials.materials[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
 	let world_space_vertex_position: vec3f = pipeline_input.world_position;
 	let position_derivative_x: vec3f = dfdx(world_space_vertex_position);
 	let position_derivative_y: vec3f = vec3f(0.0, 0.0, 0.0) - dfdy(world_space_vertex_position);
@@ -57,7 +57,7 @@ material_forward_prefix: fn () -> void {
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	// Only double-sided materials rasterize back faces, so only they need the check. The derivatives lie in the
 	// triangle's plane, which is all `facing_normal` needs of its two vectors.
-	when (mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+	when (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
 		true => {
 			N = facing_normal(N, V, position_derivative_x, position_derivative_y);
 		}

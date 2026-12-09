@@ -34,7 +34,7 @@ coverage_visibility: fn (
 	visibility: u32,
 } | () {
 	let material_word: u32 = pipeline_input.material_word;
-	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
+	let material_index: u32 = material_word & MESH_INSTANCE_MATERIAL_MASK;
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
 	let vertex_uv: vec2f = vec2f(pipeline_input.uv);
 	let opacity: f32 = 1.0;
@@ -73,7 +73,7 @@ coverage_depth: fn (
 	},
 ) -> void | () {
 	let material_word: u32 = pipeline_input.material_word;
-	let material_index: u32 = material_word & MESH_MATERIAL_MASK;
+	let material_index: u32 = material_word & MESH_INSTANCE_MATERIAL_MASK;
 	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
 	let vertex_uv: vec2f = vec2f(pipeline_input.uv);
 	let opacity: f32 = 1.0;

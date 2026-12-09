@@ -61,7 +61,7 @@ impl BitSet {
 /// The `RenderableMaterials` enum is a compact per-instance token naming every distinct material a renderable needs.
 ///
 /// Single-material renderables store their material index inline with zero side storage; multi-material renderables
-/// reference a slot in [`ResourceReadiness`]. Retain this token on each [`super::super::scene::RenderEntity`] and pass
+/// reference a slot in [`ResourceReadiness`]. Retain this token on each [`super::super::scene::SceneMeshInstance`] and pass
 /// it to [`ResourceReadiness::is_renderable_ready`] during admission and [`ResourceReadiness::remove_renderable`] once
 /// when the renderable is removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

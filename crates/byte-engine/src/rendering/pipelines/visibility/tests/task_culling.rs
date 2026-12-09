@@ -15,10 +15,10 @@ pub(super) const fn horizontally_translated_matrix(translation: f32) -> [f32; 16
 /// The `TaskMeshFixture` struct selects the instance and normal-cone inputs a task-culling test exercises.
 #[derive(Clone, Copy)]
 pub(super) struct TaskMeshFixture {
-	/// The instance's `ShaderMesh` flags, such as [`MESH_FLAG_DEFORMED`].
+	/// The instance's `ShaderMeshInstance` flags, such as [`MESH_INSTANCE_FLAG_DEFORMED`].
 	pub(super) flags: u32,
 	/// How far a deformed instance's vertices may leave the level's bounds, in millimeters, or
-	/// [`UNBOUNDED_DEFORMATION`] for a posed skinned instance, as `ShaderMesh::set_own_vertices` stores it.
+	/// [`UNBOUNDED_DEFORMATION`] for a posed skinned instance, as `ShaderMeshInstance::set_own_vertices` stores it.
 	pub(super) deformation_bound: u32,
 	/// Gives every meshlet a narrow normal cone facing straight away from the camera at the origin. Otherwise the
 	/// cone test is disabled, so the fixture isolates frustum and skinning behavior.
@@ -138,9 +138,9 @@ pub(super) fn run_meshlet_task_workgroup(
 				.expect("task occlusion camera");
 		}
 	}
-	let mut meshes = program.array_buffer(MESH_DATA, FIXTURE_TABLE_LENGTH);
-	write_fixture_mesh(&mut meshes, mesh.flags, [0, mesh.deformation_bound]);
-	let mut mesh_levels = program.array_buffer(MESH_LEVELS, FIXTURE_TABLE_LENGTH);
+	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
+	write_fixture_mesh_instance(&mut mesh_instances, mesh.flags, [0, mesh.deformation_bound]);
+	let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
 	let caster_radius = mesh.caster_radius.unwrap_or(mesh.bounding_sphere[3]);
 	// The instance's own level, then each coarser one, linked from fine to coarse.
 	let record = |level: usize| match level {
@@ -161,9 +161,9 @@ pub(super) fn run_meshlet_task_workgroup(
 			NO_COARSER_LEVEL
 		};
 		write_level(
-			&mut mesh_levels,
+			&mut primitive_lods,
 			record(level),
-			ShaderMeshLevel {
+			ShaderPrimitiveLod {
 				bounding_sphere: mesh.bounding_sphere,
 				first_meshlet: first_meshlet as u32,
 				meshlet_count,
@@ -282,8 +282,8 @@ pub(super) fn run_meshlet_task_workgroup(
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(FRAME, &mut frame);
 	descriptors.bind_buffer(KEPT_MESHLETS, &mut kept_meshlets);
-	descriptors.bind_buffer(MESH_DATA, &mut meshes);
-	descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+	descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
+	descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
 	descriptors.bind_buffer(MESHLETS, &mut meshlets);
 	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut mesh_dispatch_work);
 	let record = occlusion.map(|occlusion| {
@@ -308,14 +308,14 @@ pub(super) fn run_meshlet_task_workgroup(
 
 /// Writes the fixture instance's record: the identity model, drawing the fixture level with `flags`, material zero, and
 /// the `surface` words.
-pub(super) fn write_fixture_mesh(meshes: &mut Buffer, flags: u32, surface: [u32; 2]) {
+pub(super) fn write_fixture_mesh_instance(mesh_instances: &mut Buffer, flags: u32, surface: [u32; 2]) {
 	for (member, value) in [
 		("model", Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)),
 		("level", Value::U32(FIXTURE_LEVEL_INDEX as u32 | flags)),
 		("material", Value::U32(0)),
 		("surface", Value::Vec2U(surface)),
 	] {
-		meshes
+		mesh_instances
 			.write(Place::from(FIXTURE_INSTANCE_INDEX).member(member), value)
 			.expect("fixture mesh field");
 	}
@@ -323,23 +323,23 @@ pub(super) fn write_fixture_mesh(meshes: &mut Buffer, flags: u32, surface: [u32;
 
 /// Writes the fixture level's record: `meshlet_count` meshlets from the fixture meshlet, inside `bounding_sphere`, over
 /// vertices from `vertex_base`.
-pub(super) fn write_fixture_level(mesh_levels: &mut Buffer, bounding_sphere: [f32; 4], meshlet_count: u32, vertex_base: u32) {
-	write_fixture_level_caster(mesh_levels, bounding_sphere, bounding_sphere[3], meshlet_count, vertex_base);
+pub(super) fn write_fixture_level(primitive_lods: &mut Buffer, bounding_sphere: [f32; 4], meshlet_count: u32, vertex_base: u32) {
+	write_fixture_level_caster(primitive_lods, bounding_sphere, bounding_sphere[3], meshlet_count, vertex_base);
 }
 
 /// Writes the fixture level's record as [`write_fixture_level`] does, casting shadows with `caster_radius` where one
 /// object casts with its whole sphere.
 pub(super) fn write_fixture_level_caster(
-	mesh_levels: &mut Buffer,
+	primitive_lods: &mut Buffer,
 	bounding_sphere: [f32; 4],
 	caster_radius: f32,
 	meshlet_count: u32,
 	vertex_base: u32,
 ) {
 	write_level(
-		mesh_levels,
+		primitive_lods,
 		FIXTURE_LEVEL_INDEX,
-		ShaderMeshLevel {
+		ShaderPrimitiveLod {
 			bounding_sphere,
 			first_meshlet: FIXTURE_MESHLET_INDEX as u32,
 			meshlet_count,
@@ -351,7 +351,7 @@ pub(super) fn write_fixture_level_caster(
 }
 
 /// Writes `level` at `index` of a level record buffer.
-pub(super) fn write_level(mesh_levels: &mut Buffer, index: usize, level: ShaderMeshLevel) {
+pub(super) fn write_level(primitive_lods: &mut Buffer, index: usize, level: ShaderPrimitiveLod) {
 	for (member, value) in [
 		("bounding_sphere", Value::Vec4F(level.bounding_sphere)),
 		("first_meshlet", Value::U32(level.first_meshlet)),
@@ -361,7 +361,7 @@ pub(super) fn write_level(mesh_levels: &mut Buffer, index: usize, level: ShaderM
 		("error", Value::F32(level.error)),
 		("coarser", Value::U32(level.coarser)),
 	] {
-		mesh_levels
+		primitive_lods
 			.write(Place::from(index).member(member), value)
 			.expect("fixture level field");
 	}
@@ -370,7 +370,7 @@ pub(super) fn write_level(mesh_levels: &mut Buffer, index: usize, level: ShaderM
 /// Writes `meshlet` at `index` of a meshlet buffer.
 pub(super) fn write_meshlet(meshlets: &mut Buffer, index: usize, meshlet: ShaderMeshletData) {
 	for (member, value) in [
-		("primitive_offset", Value::U32(meshlet.primitive_offset)),
+		("vertex_index_offset", Value::U32(meshlet.vertex_index_offset)),
 		("triangle_offset", Value::U32(meshlet.triangle_offset)),
 		("counts", Value::U32(meshlet.counts)),
 		("cone", Value::U32(meshlet.cone)),
@@ -592,7 +592,7 @@ pub(super) fn task_main_compacts_the_in_frustum_meshlets_in_lane_order() {
 fn task_main_culls_displaced_instances_by_bounds_grown_by_their_displacement_bound() {
 	let payload = |deformation_bound| {
 		let mesh = TaskMeshFixture {
-			flags: MESH_FLAG_DEFORMED,
+			flags: MESH_INSTANCE_FLAG_DEFORMED,
 			deformation_bound,
 			bounding_sphere: [4.0, 0.0, 0.5, 0.1],
 			..Default::default()
@@ -637,7 +637,7 @@ pub(super) fn task_main_culls_instances_outside_every_view_unless_skinned() {
 
 	assert_eq!(payload(0), []);
 	assert_eq!(
-		payload(MESH_FLAG_DEFORMED),
+		payload(MESH_INSTANCE_FLAG_DEFORMED),
 		[batched_meshlet_instance(0, 0), batched_meshlet_instance(0, 1)]
 	);
 }
@@ -670,7 +670,7 @@ pub(super) fn task_main_skips_casters_narrower_than_the_minimum_extent() {
 
 	assert_eq!(payload(0.2, 0, None), []);
 	assert_eq!(payload(0.25, 0, None), [batched_meshlet_instance(0, 0)]);
-	assert_eq!(payload(0.2, MESH_FLAG_DEFORMED, None), [batched_meshlet_instance(0, 0)]);
+	assert_eq!(payload(0.2, MESH_INSTANCE_FLAG_DEFORMED, None), [batched_meshlet_instance(0, 0)]);
 	// Two units across, well past the half unit the view asks for.
 	assert_eq!(payload(1.0, 0, Some(0.2)), []);
 	assert_eq!(payload(1.0, 0, Some(0.25)), [batched_meshlet_instance(0, 0)]);
@@ -689,7 +689,7 @@ pub(super) fn task_main_keeps_back_facing_meshlets_only_for_double_sided_meshes(
 	};
 
 	assert_eq!(visible_meshlets(0), 0);
-	assert_eq!(visible_meshlets(MESH_FLAG_DOUBLE_SIDED), 1);
+	assert_eq!(visible_meshlets(MESH_INSTANCE_FLAG_DOUBLE_SIDED), 1);
 }
 
 /// Verifies a task culls each meshlet against every view of its batch and tags each emitted copy with the view that
@@ -799,7 +799,7 @@ pub(super) fn shadow_views_draw_the_coarsest_level_their_texels_hide() {
 		),
 		(
 			TaskMeshFixture {
-				flags: MESH_FLAG_DEFORMED,
+				flags: MESH_INSTANCE_FLAG_DEFORMED,
 				..coarse
 			},
 			[5, 0],

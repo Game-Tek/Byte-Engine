@@ -150,7 +150,7 @@ fn dry_run_prints_every_baked_resource_with_typed_streams_and_writes_no_store() 
 	assert_eq!(vertices.len() * 12, positions["size"].as_u64().unwrap() as usize);
 	assert!(vertices.iter().all(|vertex| vertex.as_array().unwrap().len() == 3));
 
-	let triangles = stream(mesh, "level[0].TriangleIndices");
+	let triangles = stream(mesh, "level[0].FlatTriangles");
 	assert_eq!(triangles["element"], "u16");
 	assert!(triangles["data"].as_array().unwrap().iter().all(Value::is_u64));
 	let meshlets = stream(mesh, "level[0].Meshlets");

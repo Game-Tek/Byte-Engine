@@ -26,6 +26,23 @@ contract of the visibility pipeline. The design notes behind it are under
 | Fog, lights, particle emitters | Specified with their own pages: [Light a scene](/docs/use/lighting), [lighting](/docs/reference/lighting), [particles](/docs/reference/particles). The newest fog wins. |
 | Debug mesh | A retained wireframe sphere, box, capsule, segment, or circle with a color, tested against scene depth or drawn over it. |
 
+### Mesh geometry
+
+Every layer of the engine, from the baked resource to the shaders, uses these
+terms for mesh geometry.
+
+| Term | Definition |
+| --- | --- |
+| Mesh | A baked `Mesh` resource: one or more primitives, the material variants they draw with, and an optional skeleton. |
+| Primitive | One part of a mesh drawn with one material: its vertices and 1 to 8 detail levels. The [resource store reference](/docs/reference/resource-store#resource-classes) defines its streams. |
+| Detail level | One level of detail of a primitive, numbered from 0 for full detail. Each holds its meshlets and an error. Code abbreviates it as LOD. |
+| Meshlet | A group of at most 64 vertices and 124 triangles of one detail level, culled and drawn as a unit. |
+| Vertex indices | A meshlet's vertices, as indices into its primitive's vertices. |
+| Meshlet triangles | A meshlet's triangles, as three indices per triangle into the meshlet's vertex indices. |
+| Flat triangles | A primitive's full detail as a plain triangle list, three indices into the primitive's vertices per triangle. |
+| Mesh instance | One primitive of a renderable mesh placed in a scene, with its transform, material, and the detail level it draws. |
+| Cluster mesh | A mesh a level bake makes from many placements of one mesh; see [merged placements](/docs/reference/levels#merged-placements). |
+
 Scene color is linear HDR in the packed `RGBu11u11u10` format. Tone-mapping
 passes write 16-bit float display color. A sink's final target, the window's
 swapchain or the render image, is `BGRAu8` and stores display-encoded color as

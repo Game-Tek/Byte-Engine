@@ -150,9 +150,13 @@ impl VertexComponent {
 	Clone, Copy, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, PartialEq, Eq,
 )]
 pub enum IndexStreamTypes {
-	Vertices,
-	Meshlets,
-	Triangles,
+	/// Each meshlet's vertices, as 16-bit indices into its primitive's vertices.
+	VertexIndices,
+	/// Each meshlet's triangles, as three 8-bit indices per triangle into the meshlet's entries in
+	/// [`Self::VertexIndices`].
+	MeshletTriangles,
+	/// Full detail as a plain triangle list, three 16-bit indices into the primitive's vertices per triangle.
+	FlatTriangles,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

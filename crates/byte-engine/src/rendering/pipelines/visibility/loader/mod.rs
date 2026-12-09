@@ -40,10 +40,10 @@ use super::materials::features::{
 };
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, MeshData, PreparedLevels, PreparedMesh,
-	PrimitiveBlock, PrimitiveLevels, RetiredRanges,
+	PrimitiveBlock, LodLoad, RetiredRanges,
 };
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
-use super::geometry::lod::MeshLods;
+use super::geometry::lod::ResidentLods;
 use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
 use super::materials::shader_generator::{
 	coverage_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, uber_arm_key,
@@ -134,7 +134,7 @@ pub(crate) enum VisibilityLoadRequest {
 	/// levels replace the ones its block held, from its finest listed one down to its coarsest.
 	MeshLevels {
 		source: MeshSource,
-		primitives: Vec<PrimitiveLevels>,
+		primitives: Vec<LodLoad>,
 	},
 	Material(String),
 	/// A texture, which loads only its coarse mips first when it has larger ones; see [`coarse_first_level`].
@@ -326,7 +326,7 @@ pub(crate) enum VisibilityResident {
 	/// geometry buffers had room for it.
 	MeshLevels {
 		key: MeshKey,
-		primitives: Vec<PrimitiveLevels>,
+		primitives: Vec<LodLoad>,
 	},
 	Material(ResidentMaterial),
 	/// An upload-complete texture whose image the render thread still interns.
@@ -393,7 +393,7 @@ pub(crate) enum VisibilityLoaderEvent {
 	/// it.
 	MeshLevelsLoaded {
 		key: MeshKey,
-		primitives: Vec<PrimitiveLevels>,
+		primitives: Vec<LodLoad>,
 	},
 	/// A mesh's finer levels failed to load for a reason more room won't fix.
 	MeshLevelsUnavailable {
@@ -651,7 +651,7 @@ impl VisibilityLoaderClient {
 	///
 	/// The result arrives as [`VisibilityLoaderEvent::MeshLevelsLoaded`]. Returns `false`, and loads nothing, for a mesh
 	/// that isn't a resident resource mesh.
-	pub(crate) fn request_mesh_levels(&mut self, key: MeshKey, mut primitives: Vec<PrimitiveLevels>) -> bool {
+	pub(crate) fn request_mesh_levels(&mut self, key: MeshKey, mut primitives: Vec<LodLoad>) -> bool {
 		let (Some(source), Some(mesh)) = (self.mesh_sources.get(&key), self.meshes.get(&key)) else {
 			return false;
 		};
@@ -674,7 +674,7 @@ impl VisibilityLoaderClient {
 	}
 
 	/// Releases the finer detail levels of one primitive of `key`, which frees their ranges once no frame in flight
-	/// reads them. The primitive keeps its coarsest level. Update the primitive's render entities from
+	/// reads them. The primitive keeps its coarsest level. Update the primitive's scene mesh instances from
 	/// [`Self::primitive_lods`] before the next frame draws.
 	pub(crate) fn release_mesh_levels(&mut self, key: MeshKey, primitive: u32) {
 		if let Some(block) = self.refined.remove(&(key, primitive)) {
@@ -683,7 +683,7 @@ impl VisibilityLoaderClient {
 	}
 
 	/// Returns the detail level table of one primitive of a resident mesh, with every level it holds marked resident.
-	pub(crate) fn primitive_lods(&self, key: MeshKey, primitive: usize) -> Option<MeshLods> {
+	pub(crate) fn primitive_lods(&self, key: MeshKey, primitive: usize) -> Option<ResidentLods> {
 		let mut lods = self.meshes.get(&key)?.primitives.get(primitive)?.lods;
 		if let Some(block) = self.refined.get(&(key, primitive as u32)) {
 			lods.overlay(&block.lods);
@@ -1248,7 +1248,7 @@ impl VisibilityLoader {
 	async fn load_mesh_levels(
 		&self,
 		source: MeshSource,
-		primitives: Vec<PrimitiveLevels>,
+		primitives: Vec<LodLoad>,
 		lane: &LoaderLane<Self>,
 	) -> Result<VisibilityResident, LoadError> {
 		let key = source.key();
@@ -1300,7 +1300,7 @@ impl VisibilityLoader {
 		key: MeshKey,
 		id: &str,
 		mut prepared: PreparedMesh,
-		mut primitives: Vec<PrimitiveLevels>,
+		mut primitives: Vec<LodLoad>,
 		lane: &LoaderLane<Self>,
 	) -> Result<VisibilityResident, LoadError> {
 		let copies = self

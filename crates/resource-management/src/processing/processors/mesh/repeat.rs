@@ -1,7 +1,7 @@
 //! Repeating one baked primitive at many placements, as the source of one primitive that holds every copy.
 //!
 //! A level bake stores each cluster of placements as a mesh of its own: it reads the placed mesh's full detail back
-//! with [`BakedPrimitive::read`], and pushes a [`RepeatedPrimitive`] for each primitive into a
+//! with [`BakedPrimitive::read`], and pushes a [`ClusterPrimitive`] for each primitive into a
 //! [`MeshProcessorSession`](super::MeshProcessorSession), which bakes the copies as one primitive with detail levels
 //! simplified across the whole cluster.
 
@@ -61,7 +61,7 @@ impl Placement {
 /// The `BakedPrimitive` struct holds the full detail of one primitive of a baked mesh, read back so it can be baked
 /// again, such as repeated at a cluster's placements.
 ///
-/// Read it with [`Self::read`], then repeat it with [`RepeatedPrimitive`].
+/// Read it with [`Self::read`], then repeat it with [`ClusterPrimitive`].
 pub struct BakedPrimitive {
 	/// Index of the primitive's material in [`Mesh::materials`].
 	material: u32,
@@ -123,7 +123,7 @@ impl BakedPrimitive {
 				.transpose()
 		}
 		let positions = group::<3>(vertices(VertexSemantics::Position)?, count)?.ok_or(UNREADABLE)?;
-		let triangles = bytes(Streams::Indices(IndexStreamTypes::Triangles), 0).ok_or(UNREADABLE)?;
+		let triangles = bytes(Streams::Indices(IndexStreamTypes::FlatTriangles), 0).ok_or(UNREADABLE)?;
 		let triangles: Vec<[u16; 3]> = triangles
 			.as_chunks::<6>()
 			.0
@@ -152,19 +152,19 @@ impl BakedPrimitive {
 	}
 }
 
-/// The `RepeatedPrimitive` struct is a [`MeshPrimitiveSource`] that holds one [`BakedPrimitive`] once at each of a
+/// The `ClusterPrimitive` struct is a [`MeshPrimitiveSource`] that holds one [`BakedPrimitive`] once at each of a
 /// cluster's placements.
 ///
 /// Push it into a [`MeshProcessorSession`](super::MeshProcessorSession) with the materials of the mesh the baked
 /// primitive came from. The copies follow one another in the order of the placements, each with every attribute of
 /// the baked primitive placed: positions moved, normals, tangents, and bitangents turned, and the rest copied. Its
 /// iterators compute each value as they go, so repeating a primitive allocates nothing.
-pub struct RepeatedPrimitive<'a> {
+pub struct ClusterPrimitive<'a> {
 	source: &'a BakedPrimitive,
 	placements: &'a [Placement],
 }
 
-impl<'a> RepeatedPrimitive<'a> {
+impl<'a> ClusterPrimitive<'a> {
 	/// Repeats `source` once at each of `placements`.
 	pub fn new(source: &'a BakedPrimitive, placements: &'a [Placement]) -> Self {
 		Self { source, placements }
@@ -182,7 +182,7 @@ impl<'a> RepeatedPrimitive<'a> {
 	}
 }
 
-impl MeshPrimitiveSource for RepeatedPrimitive<'_> {
+impl MeshPrimitiveSource for ClusterPrimitive<'_> {
 	type Error = Infallible;
 
 	fn material_slot(&self) -> usize {
@@ -275,7 +275,7 @@ mod tests {
 
 	use math::{Orientation, Point, Vector};
 
-	use super::{BakedPrimitive, Placement, RepeatedPrimitive};
+	use super::{BakedPrimitive, Placement, ClusterPrimitive};
 	use crate::{
 		ReferenceModel,
 		processing::processors::mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings},
@@ -389,7 +389,7 @@ mod tests {
 				scale: [-1.0, 2.0, 1.0],
 			},
 		];
-		let repeated = RepeatedPrimitive::new(&source, &placements);
+		let repeated = ClusterPrimitive::new(&source, &placements);
 		assert_eq!(repeated.caster_radius(), Some(2.0 * source.radius));
 		let (cluster, payload) = bake(|session| session.push_primitive(&repeated).unwrap());
 		let cluster = BakedPrimitive::read(&cluster, &cluster.primitives[0], &payload).unwrap();

@@ -30,10 +30,10 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 			let instance: u32 = work_build.instance_list[entry];
 			when instance != EMPTY_WORK_ITEM {
 				true => {
-					let mesh: Mesh = work_build.meshes[instance];
-					when (mesh.level & MESH_FLAG_HIDDEN) == 0 {
+					let mesh_instance: MeshInstance = work_build.mesh_instances[instance];
+					when (mesh_instance.level & MESH_INSTANCE_FLAG_HIDDEN) == 0 {
 						true => {
-							let meshlets: u32 = work_build.mesh_levels[mesh.level & MESH_LEVEL_MASK].meshlet_count;
+							let meshlets: u32 = work_build.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK].meshlet_count;
 							when meshlets > SHARED_INSTANCE_MESHLETS {
 								true => {
 									// A large instance takes a workgroup for every 32 of its meshlets.

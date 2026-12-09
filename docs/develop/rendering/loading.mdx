@@ -235,7 +235,7 @@ the behavior; this section explains how it's built.
   larger than the new one, but it never moves geometry another frame still
   reads.
 - `PreparedLevels` names which levels of each primitive a preparation holds.
-  Each held level gets a `ShaderMeshLevel` record, in a geometry stream of its
+  Each held level gets a `ShaderPrimitiveLod` record, in a geometry stream of its
   own, that names its meshlets, its first vertex, and the sphere its meshlets'
   bounds are stored within. It also holds the level's error and the record of
   the primitive's next coarser level, which shadow views follow to
@@ -244,17 +244,17 @@ the behavior; this section explains how it's built.
   record after it. The coarsest level of a finer block links across blocks, to
   the primitive's coarsest level in the base block:
   `VisibilityLoaderClient::request_mesh_levels` names that record in each
-  `PrimitiveLevels`. A primitive's coarsest level links to nothing. Meshlet and level records count from the start of
+  `LodLoad`. A primitive's coarsest level links to nothing. Meshlet and level records count from the start of
   the prepared streams, and each prepared primitive records its own elements of
   every stream, so `GeometryBuffers::append_primitives` places each primitive in
   ranges of its own. `PreparedMesh::place_records` then rewrites the records in
   the staging lease for where they landed, once per placement, before the copy.
-  Each primitive's `MeshLods` marks the levels it can draw and names their
-  records. `MeshLods::drawn` picks the finest resident level that isn't finer
+  Each primitive's `ResidentLods` marks the levels it can draw and names their
+  records. `ResidentLods::drawn` picks the finest resident level that isn't finer
   than the one an instance wants, so switching an instance's level rewrites one
   index in its instance record.
 - `MeshResidencies` decides what loads and what goes. Each followed primitive
-  has a slot, which its render entities keep, so recording the level an
+  has a slot, which its scene mesh instances keep, so recording the level an
   instance wants is an array write. Once a frame, each mesh without a load in
   flight asks for the next finer level of every primitive that wants more, in
   one load. A level stream holds every primitive of its mesh, so one load reads
@@ -307,7 +307,7 @@ section explains how it's built.
   renderable mesh. A node mesh idle for 120 frames is released through
   `VisibilityLoaderClient::release_mesh`, which retires its base and finer
   blocks, and `MeshResidencies::release`, which resets its primitives' slots in
-  place, so render entities and other meshes keep their slots. A released mesh
+  place, so scene mesh instances and other meshes keep their slots. A released mesh
   stays requested in the loader's client, so the loader sends its next request
   as a reload.
 
@@ -316,7 +316,7 @@ A change here must keep these true:
 - A terrain never shows a hole while nodes load: a node draws until children
   that replace it are resident, and finer nodes draw until a coarser node that
   replaces them is resident.
-- A node mesh is released only when no render entity draws it and no load of
+- A node mesh is released only when no scene mesh instance draws it and no load of
   its finer levels is in flight, and the root's mesh is never released.
 - No node mesh is released while the pipeline traces rays, because
   acceleration structures can't release a mesh's bottom-level structure yet.

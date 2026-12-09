@@ -52,9 +52,9 @@ clamped_texel: sampler<{ address: clamp }>;
 Scene: layer {
 	views: descriptor<{ type: Views, binding: 0, access: read, memory: constant }>;
 	// One record per instance the frame draws, as many as the pipeline's instance capacity.
-	meshes: descriptor<{ type: Mesh[], binding: 1, access: read, memory: device }>;
-	// The resident detail levels, which instances name in `Mesh::level`.
-	mesh_levels: descriptor<{ type: MeshLevel[], binding: 14, access: read, memory: device }>;
+	mesh_instances: descriptor<{ type: MeshInstance[], binding: 1, access: read, memory: device }>;
+	// The resident detail levels, which instances name in `MeshInstance::level`.
+	primitive_lods: descriptor<{ type: PrimitiveLod[], binding: 14, access: read, memory: device }>;
 	vertex_positions: descriptor<{ type: vec3f[], binding: 2, access: read, memory: device }>;
 	// Octahedrally encoded unit normals.
 	vertex_normals: descriptor<{ type: vec2u16[], binding: 3, access: read, memory: device }>;
@@ -64,7 +64,7 @@ Scene: layer {
 	// `MESHLET_LOCAL_VERTICES` have theirs here.
 	meshlet_vertices: descriptor<{ type: MeshletVertex[], binding: 18, access: read, memory: device }>;
 	// Three meshlet-local vertex indices per triangle.
-	primitive_indices: descriptor<{ type: u8[], binding: 6, access: read, memory: device }>;
+	meshlet_triangles: descriptor<{ type: u8[], binding: 6, access: read, memory: device }>;
 	meshlets: descriptor<{ type: Meshlet[], binding: 7, access: read, memory: device }>;
 	// The bindless texture pool that material table entries index.
 	textures: descriptor<{ type: Texture2D, binding: 8, access: read, count: 1024, sampler: material_texel }>;
@@ -77,7 +77,7 @@ Scene: layer {
 	// The evaluation slot of every material table entry, which the material prepasses bucket pixels by.
 	material_evaluations: descriptor<{ type: MaterialEvaluations, binding: 11, access: read, memory: device }>;
 	// The values of dynamic material parameters, one entry per parameter. An instance's parameter block, in the high
-	// half of `Mesh::material`, names where its material's parameters start, in the order the material declares them.
+	// half of `MeshInstance::material`, names where its material's parameters start, in the order the material declares them.
 	material_parameters: descriptor<{ type: vec4f[], binding: 12, access: read, memory: device }>;
 	// Lightmap UVs as UNORM16 pairs, zero for vertices of primitives without them.
 	vertex_lightmap_uvs: descriptor<{ type: vec2u16[], binding: 13, access: read, memory: device }>;

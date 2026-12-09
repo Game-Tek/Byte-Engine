@@ -15,6 +15,6 @@ main: fn (input: StageInput, scene: Scene, velocity: Velocity) -> void {
 	}
 	velocity.previous_clip_transforms[instance] = clip_from_model(
 		velocity.motion_parameters.current_view_projection,
-		scene.meshes[instance].model
+		scene.mesh_instances[instance].model
 	);
 }

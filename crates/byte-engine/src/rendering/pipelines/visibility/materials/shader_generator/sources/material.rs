@@ -92,7 +92,7 @@ material_evaluation_list: fn (input: StageInput) -> void {
 									when tile_id != VISIBILITY_EMPTY {
 										true => {
 											let tile_item: u32 = visible_work_item(scene, tile_id);
-											when scene.material_evaluations.evaluation_indices[scene.meshes[work_item_instance(tile_item)].material & MESH_MATERIAL_MASK] == evaluation_index {
+											when scene.material_evaluations.evaluation_indices[scene.mesh_instances[work_item_instance(tile_item)].material & MESH_INSTANCE_MATERIAL_MASK] == evaluation_index {
 												true => {
 													pixel_coordinates = slot_pixel;
 													tile_pixel = true;
@@ -179,7 +179,7 @@ material_evaluation_list: fn (input: StageInput) -> void {
 		false => {}
 	}
 	let instance_index: u32 = work_item_instance(work_item);
-	let mesh: Mesh = scene.meshes[instance_index];
+	let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
 }
 "#;
 
@@ -265,9 +265,9 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
 	let work_item: u32 = visible_work_item(scene, visibility_id);
 	let instance_index: u32 = work_item_instance(work_item);
-	let mesh: Mesh = scene.meshes[instance_index];
+	let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
 	// The arm key of the pixel's material, which selects its surface code below.
-	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
+	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
 }
 "#;
 
@@ -290,16 +290,16 @@ material_evaluation_tile_kind: fn () -> void {
 pub(crate) const MATERIAL_EVALUATION_PREFIX_SOURCE: &str = r#"
 material_evaluation_prefix: fn (input: StageInput) -> void {
 	// The camera draws the level the instance record names, so the work item and the lane give the meshlet in it.
-	let level: MeshLevel = scene.mesh_levels[mesh.level & MESH_LEVEL_MASK];
+	let level: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
 	let meshlet_triangle_index: u32 = visibility_triangle(visibility_id);
 	let meshlet_index: u32 = level.first_meshlet + visible_meshlet(visibility_id, work_item);
 	let meshlet: Meshlet = scene.meshlets[meshlet_index];
 	// Materials of one slot run the same program and differ only in the textures they bind, so the texture slots come
 	// from the pixel's own material. Pixel mapping groups pixels by tile, so neighboring lanes usually share it.
-	let material: Material = scene.materials.materials[mesh.material & MESH_MATERIAL_MASK];
+	let material: Material = scene.materials.materials[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
 
-	let primitive_index_base: u32 = (meshlet.triangle_offset + meshlet_triangle_index) * 3;
-	let use_local_vertices: bool = draws_local_vertices(mesh.level, meshlet.counts);
+	let triangle_corner_base: u32 = (meshlet.triangle_offset + meshlet_triangle_index) * 3;
+	let use_local_vertices: bool = draws_local_vertices(mesh_instance.level, meshlet.counts);
 	let triangle_vertex_indices: u32[3] = u32[3](0, 0, 0);
 	let position0: vec3f = vec3f(0.0, 0.0, 0.0);
 	let position1: vec3f = vec3f(0.0, 0.0, 0.0);
@@ -315,10 +315,10 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	// buffers (positions, normals, UVs). Deformed instances fall back to the indexed vertex streams.
 	when use_local_vertices {
 		true => {
-			let local_base: u32 = meshlet.primitive_offset;
-			let p0: u32 = u32(scene.primitive_indices[primitive_index_base]);
-			let p1: u32 = u32(scene.primitive_indices[primitive_index_base + 1]);
-			let p2: u32 = u32(scene.primitive_indices[primitive_index_base + 2]);
+			let local_base: u32 = meshlet.vertex_index_offset;
+			let p0: u32 = u32(scene.meshlet_triangles[triangle_corner_base]);
+			let p1: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 1]);
+			let p2: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 2]);
 			let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
 			let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
 			let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
@@ -334,7 +334,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 			encoded_uv2 = local2.uv;
 		}
 		false => {
-			triangle_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+			triangle_vertex_indices = compute_vertex_indices(scene, mesh_instance, meshlet, triangle_corner_base);
 			position0 = scene.vertex_positions[triangle_vertex_indices[0]];
 			position1 = scene.vertex_positions[triangle_vertex_indices[1]];
 			position2 = scene.vertex_positions[triangle_vertex_indices[2]];
@@ -356,7 +356,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 		normalize(decode_octahedral_normal(encoded_normal2))
 	);
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
-	let model: mat4x3f = mesh.model;
+	let model: mat4x3f = mesh_instance.model;
 	let view_projection: mat4f = scene.views.views[push_constant.camera_view].view_projection;
 	let world_vertex_position0: vec3f = model * model_space_vertex_positions[0];
 	let world_vertex_position1: vec3f = model * model_space_vertex_positions[1];
@@ -413,7 +413,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	// Only double-sided materials rasterize back faces, so only they need the check.
-	when (mesh.level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+	when (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
 		true => {
 			N = facing_normal(N, V, world_edge1, world_edge2);
 		}
@@ -450,7 +450,7 @@ material_evaluation_motion: fn () -> void {
 			let previous_model_point: vec3f = model_point;
 			// Skinning and displacement keep each deformed vertex's object-space delta (`previous - current`) in
 			// `previous_vertex_deltas`; deformed instances read the indexed streams, so the triangle's vertex indices are set.
-			when (mesh.level & MESH_FLAG_DEFORMED) != 0 {
+			when (mesh_instance.level & MESH_INSTANCE_FLAG_DEFORMED) != 0 {
 				true => {
 					let delta0: vec3f = vec3f(material_evaluation.previous_vertex_deltas[triangle_vertex_indices[0]]);
 					let delta1: vec3f = vec3f(material_evaluation.previous_vertex_deltas[triangle_vertex_indices[1]]);
@@ -864,13 +864,13 @@ material_evaluation_surface_resolve: fn () -> void {
 				true => {
 					// Lightmaps light the instances they give a rectangle; the rest take the environment's light alone. The
 					// branch samples `lightmaps`, so a project without lightmaps drops it.
-					let lightmap_slot: u32 = (mesh.level >> 26) & 31;
+					let lightmap_slot: u32 = (mesh_instance.level >> 26) & 31;
 					when lightmap_slot != 0 {
 						true => {
 							let lightmap_vertex_indices: u32[3] = triangle_vertex_indices;
 							when use_local_vertices {
 								true => {
-									lightmap_vertex_indices = compute_vertex_indices(scene, mesh, meshlet, primitive_index_base);
+									lightmap_vertex_indices = compute_vertex_indices(scene, mesh_instance, meshlet, triangle_corner_base);
 								}
 								false => {}
 							}
@@ -887,8 +887,8 @@ material_evaluation_surface_resolve: fn () -> void {
 							// The instance's rectangle, as 0.16 fixed-point scale and offset fractions of the lightmap.
 							let rectangle_scale: f32 = 1.0 / 65536.0;
 							let lightmap_texel_uv: vec2f = vec2f(
-								lightmap_uv.x * f32(mesh.surface.x & 65535) + f32(mesh.surface.y & 65535),
-								lightmap_uv.y * f32(mesh.surface.x >> 16) + f32(mesh.surface.y >> 16)
+								lightmap_uv.x * f32(mesh_instance.surface.x & 65535) + f32(mesh_instance.surface.y & 65535),
+								lightmap_uv.y * f32(mesh_instance.surface.x >> 16) + f32(mesh_instance.surface.y >> 16)
 							) * rectangle_scale;
 							// The lightmap has one level, so zero derivatives read it.
 							let lightmap_texel: vec4f = sample_texture_2d_array_grad(
@@ -1726,16 +1726,16 @@ pub(crate) const CONE_ATTENUATION_SOURCE: &str = "cone_attenuation: fn (cosine: 
 
 // Resolve all three triangle vertices together so the instance's vertex base is read once.
 pub(crate) const COMPUTE_VERTEX_INDICES_SOURCE: &str = r#"
-compute_vertex_indices: fn (scene: Scene, mesh: Mesh, meshlet: Meshlet, primitive_index_base: u32) -> u32[3] {
-	let vertex_index_base: u32 = instance_vertex_base(mesh.level, mesh.surface.x, scene.mesh_levels[mesh.level & MESH_LEVEL_MASK].vertex_base);
-	let relative_index_base: u32 = meshlet.primitive_offset;
-	let primitive_index0: u32 = u32(scene.primitive_indices[primitive_index_base]);
-	let primitive_index1: u32 = u32(scene.primitive_indices[primitive_index_base + 1]);
-	let primitive_index2: u32 = u32(scene.primitive_indices[primitive_index_base + 2]);
+compute_vertex_indices: fn (scene: Scene, mesh_instance: MeshInstance, meshlet: Meshlet, triangle_corner_base: u32) -> u32[3] {
+	let vertex_index_base: u32 = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK].vertex_base);
+	let relative_index_base: u32 = meshlet.vertex_index_offset;
+	let corner0: u32 = u32(scene.meshlet_triangles[triangle_corner_base]);
+	let corner1: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 1]);
+	let corner2: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 2]);
 	return u32[3](
-		vertex_index_base + u16_to_u32(scene.vertex_indices[relative_index_base + primitive_index0]),
-		vertex_index_base + u16_to_u32(scene.vertex_indices[relative_index_base + primitive_index1]),
-		vertex_index_base + u16_to_u32(scene.vertex_indices[relative_index_base + primitive_index2])
+		vertex_index_base + u16_to_u32(scene.vertex_indices[relative_index_base + corner0]),
+		vertex_index_base + u16_to_u32(scene.vertex_indices[relative_index_base + corner1]),
+		vertex_index_base + u16_to_u32(scene.vertex_indices[relative_index_base + corner2])
 	);
 }
 "#;

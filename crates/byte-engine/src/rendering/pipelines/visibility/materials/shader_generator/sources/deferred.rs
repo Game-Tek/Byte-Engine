@@ -129,8 +129,8 @@ material_evaluation_fragment: fn (input: StageInput) -> void {
 	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
 	let work_item: u32 = visible_work_item(scene, visibility_id);
 	let instance_index: u32 = work_item_instance(work_item);
-	let mesh: Mesh = scene.meshes[instance_index];
-	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh.material & MESH_MATERIAL_MASK];
+	let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
+	let material_arm: u32 = scene.material_evaluations.evaluation_indices[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
 }
 "#;
 

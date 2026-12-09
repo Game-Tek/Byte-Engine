@@ -73,9 +73,9 @@ impl MeshProcessorSession {
 		let mut semantics = vertex_layout.iter().map(|component| component.semantic).collect::<Vec<_>>();
 		semantics.sort_by_key(|semantic| *semantic as usize);
 		let stream_order = semantics.into_iter().map(Streams::Vertices).chain([
-			Streams::Indices(IndexStreamTypes::Vertices),
-			Streams::Indices(IndexStreamTypes::Triangles),
-			Streams::Indices(IndexStreamTypes::Meshlets),
+			Streams::Indices(IndexStreamTypes::VertexIndices),
+			Streams::Indices(IndexStreamTypes::FlatTriangles),
+			Streams::Indices(IndexStreamTypes::MeshletTriangles),
 			Streams::Meshlets,
 			Streams::LevelPositions,
 		]);
@@ -241,14 +241,14 @@ impl MeshProcessorSession {
 			let max_levels = (max_levels as usize).clamp(1, MAX_PRIMITIVE_LODS);
 			// Authored levels keep their places, each measured against full detail since it carries no error of its
 			// own. A level number past the limit is left out.
-			let authored: Vec<(usize, LodLevel)> = level_ranges(authored_levels, index_count)
+			let authored: Vec<(usize, SimplifiedLod)> = level_ranges(authored_levels, index_count)
 				.skip(1)
 				.zip(authored_levels)
 				.take_while(|(_, authored)| (authored.level as usize) < max_levels)
 				.map(|(range, authored)| {
 					let indices = self.scratch.indices[range].to_vec();
 					let error = level_distance(&self.scratch.positions, full, &indices);
-					let level = LodLevel {
+					let level = SimplifiedLod {
 						indices,
 						error,
 						generated: false,
@@ -259,7 +259,7 @@ impl MeshProcessorSession {
 			// The numbers no authored level takes before an authored one are its gap, filled with levels simplified
 			// from the level before it. Each is kept only while its error stays below the authored level's and the
 			// authored level still removes its share of its triangles, so a gap can end up shorter than its numbers.
-			let mut levels: Vec<LodLevel> = Vec::with_capacity(max_levels - 1);
+			let mut levels: Vec<SimplifiedLod> = Vec::with_capacity(max_levels - 1);
 			for (number, level) in authored {
 				let room = (number - 1).saturating_sub(levels.len());
 				if room > 0 {
@@ -283,7 +283,7 @@ impl MeshProcessorSession {
 				}
 				// Selection assumes error never falls as levels get coarser.
 				let error = level.error.max(levels.last().map_or(0.0, |level| level.error));
-				levels.push(LodLevel { error, ..level });
+				levels.push(SimplifiedLod { error, ..level });
 			}
 			// The levels the authored ones leave room for simplify the coarsest of them.
 			let (coarsest, base_error) = levels.last().map_or((full, 0.0), |level| (&level.indices[..], level.error));
@@ -396,7 +396,7 @@ impl MeshProcessorSession {
 			let level = level as u8;
 			let vertex_count = vertex_counts[level as usize] as usize;
 			primitive_streams.push(append_generated_stream(
-				level_block(&mut self.blocks, &self.source_blocks, Streams::Indices(IndexStreamTypes::Vertices), level),
+				level_block(&mut self.blocks, &self.source_blocks, Streams::Indices(IndexStreamTypes::VertexIndices), level),
 				|bytes| {
 					for &index in meshlets.iter().flat_map(|meshlet| meshlet.vertices) {
 						let index = remap[index as usize] as usize;
@@ -412,7 +412,7 @@ impl MeshProcessorSession {
 				level_block(
 					&mut self.blocks,
 					&self.source_blocks,
-					Streams::Indices(IndexStreamTypes::Meshlets),
+					Streams::Indices(IndexStreamTypes::MeshletTriangles),
 					level,
 				),
 				|bytes| {
@@ -437,7 +437,7 @@ impl MeshProcessorSession {
 			level_block(
 				&mut self.blocks,
 				&self.source_blocks,
-				Streams::Indices(IndexStreamTypes::Triangles),
+				Streams::Indices(IndexStreamTypes::FlatTriangles),
 				0,
 			),
 			|bytes| {
@@ -544,7 +544,7 @@ impl MeshProcessorSession {
 				}));
 			}
 		}
-		if let Some(triangles) = bytes(Streams::Indices(IndexStreamTypes::Triangles), 0) {
+		if let Some(triangles) = bytes(Streams::Indices(IndexStreamTypes::FlatTriangles), 0) {
 			indices.extend(
 				triangles
 					.as_chunks::<2>()
@@ -1196,8 +1196,8 @@ fn stream_stride(vertex_layout: &[VertexComponent], stream_type: Streams) -> usi
 			.find(|component| component.semantic == semantic)
 			.and_then(VertexComponent::size)
 			.expect("validated vertex layouts declare a sized format for every stream"),
-		Streams::Indices(IndexStreamTypes::Vertices | IndexStreamTypes::Triangles) => size_of::<u16>(),
-		Streams::Indices(IndexStreamTypes::Meshlets) => size_of::<u8>(),
+		Streams::Indices(IndexStreamTypes::VertexIndices | IndexStreamTypes::FlatTriangles) => size_of::<u16>(),
+		Streams::Indices(IndexStreamTypes::MeshletTriangles) => size_of::<u8>(),
 		Streams::Meshlets => MESHLET_STREAM_STRIDE,
 		Streams::LevelPositions => size_of::<[f32; 3]>(),
 	}
@@ -1219,9 +1219,9 @@ fn stream_name(stream_type: Streams) -> &'static str {
 		Streams::Vertices(VertexSemantics::Joints) => "Vertex.Joints",
 		Streams::Vertices(VertexSemantics::Weights) => "Vertex.Weights",
 		Streams::Vertices(VertexSemantics::LightmapUV) => "Vertex.LightmapUV",
-		Streams::Indices(IndexStreamTypes::Vertices) => "VertexIndices",
-		Streams::Indices(IndexStreamTypes::Triangles) => "TriangleIndices",
-		Streams::Indices(IndexStreamTypes::Meshlets) => "MeshletIndices",
+		Streams::Indices(IndexStreamTypes::VertexIndices) => "VertexIndices",
+		Streams::Indices(IndexStreamTypes::FlatTriangles) => "FlatTriangles",
+		Streams::Indices(IndexStreamTypes::MeshletTriangles) => "MeshletTriangles",
 		Streams::Meshlets => "Meshlets",
 		Streams::LevelPositions => "LevelPositions",
 	}
@@ -1240,7 +1240,7 @@ use super::{
 	MeshSettings,
 	coverage::{PieceScratch, pieces, preserve_area},
 	lightmap_uvs::{LightmapUvSource, LightmapUvs, generate_lightmap_uvs},
-	lod::{LOD_MIN_REDUCTION, LodLevel, MeshLodSettings, level_distance, simplify_levels},
+	lod::{LOD_MIN_REDUCTION, SimplifiedLod, MeshLodSettings, level_distance, simplify_levels},
 	source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin},
 	validation::{MeshProcessingError, is_canonical_layout, is_normalized_vertex_skin},
 };

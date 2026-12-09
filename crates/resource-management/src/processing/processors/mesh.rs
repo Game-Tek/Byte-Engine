@@ -12,7 +12,7 @@ pub use lightmap_uvs::{LightmapUvSettings, LightmapUvSource, inset_lightmap_uv, 
 pub use lod::MeshLodSettings;
 pub(crate) use packing::MESHLET_STREAM_STRIDE;
 pub use packing::{MeshPrimitiveProcessingError, MeshProcessorSession, ProcessedMesh};
-pub use repeat::{BakedPrimitive, Placement, RepeatedPrimitive};
+pub use repeat::{BakedPrimitive, Placement, ClusterPrimitive};
 pub use source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin};
 pub use validation::MeshProcessingError;
 
@@ -152,7 +152,7 @@ mod tests {
 			assert!(lods.last().unwrap().vertex_count < lods[0].vertex_count);
 			for (level, lod) in lods.iter().enumerate() {
 				let level = level as u8;
-				let vertex_indices = stream_bytes(&processed, Streams::Indices(IndexStreamTypes::Vertices), level);
+				let vertex_indices = stream_bytes(&processed, Streams::Indices(IndexStreamTypes::VertexIndices), level);
 				assert!(
 					vertex_indices
 						.as_chunks::<2>()
@@ -161,7 +161,7 @@ mod tests {
 						.all(|index| u32::from(u16::from_le_bytes(*index)) < lod.vertex_count)
 				);
 				assert_eq!(
-					stream_bytes(&processed, Streams::Indices(IndexStreamTypes::Meshlets), level).len(),
+					stream_bytes(&processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), level).len(),
 					triangles[level as usize] * 3
 				);
 				let added = lod.vertex_count - lods.get(level as usize + 1).map_or(0, |coarser| coarser.vertex_count);
@@ -172,7 +172,7 @@ mod tests {
 			}
 			// The plain triangle list holds full detail, at level 0, for renderers that draw without meshlets.
 			assert_eq!(
-				stream_bytes(&processed, Streams::Indices(IndexStreamTypes::Triangles), 0).len(),
+				stream_bytes(&processed, Streams::Indices(IndexStreamTypes::FlatTriangles), 0).len(),
 				index_count * size_of::<u16>()
 			);
 		}
@@ -373,8 +373,8 @@ mod tests {
 	/// Returns the triangles of one level of a mesh processed from a single primitive, as indices of its vertices.
 	fn level_triangles(processed: &ProcessedMesh, level: u8) -> Vec<[u32; 3]> {
 		let records = stream_bytes(processed, Streams::Meshlets, level);
-		let vertex_indices = stream_bytes(processed, Streams::Indices(IndexStreamTypes::Vertices), level);
-		let corners = stream_bytes(processed, Streams::Indices(IndexStreamTypes::Meshlets), level);
+		let vertex_indices = stream_bytes(processed, Streams::Indices(IndexStreamTypes::VertexIndices), level);
+		let corners = stream_bytes(processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), level);
 		let (mut vertex, mut corner, mut triangles) = (0, 0, Vec::new());
 		// Each meshlet record starts with its vertex count and its triangle count.
 		for record in records.as_chunks::<MESHLET_STREAM_STRIDE>().0 {
@@ -542,7 +542,7 @@ mod tests {
 			.position(|lod| lod.vertex_count == 25)
 			.expect("the authored level should bake");
 		assert_eq!(
-			stream_bytes(&processed, Streams::Indices(IndexStreamTypes::Meshlets), authored_level as u8).len(),
+			stream_bytes(&processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), authored_level as u8).len(),
 			32 * 3
 		);
 		let authored_error = lods[authored_level].error;
@@ -552,7 +552,7 @@ mod tests {
 		assert_eq!(authored_level, 3, "levels simplified from full detail should fill the gap");
 		for level in 1..authored_level as u8 {
 			assert!(lods[level as usize].error < authored_error);
-			assert!(stream_bytes(&processed, Streams::Indices(IndexStreamTypes::Meshlets), level).len() * 3 >= 32 * 3 * 4);
+			assert!(stream_bytes(&processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), level).len() * 3 >= 32 * 3 * 4);
 		}
 		assert!(lods.windows(2).all(|pair| pair[0].error <= pair[1].error));
 		assert_eq!(lods[0].vertex_count as usize, 33 * 33 + 25);
@@ -605,7 +605,7 @@ mod tests {
 
 		assert!(primitive.lods.len() > 1, "lightmap UVs keep coarser levels");
 		assert_eq!(
-			stream_bytes(&processed, Streams::Indices(IndexStreamTypes::Triangles), 0).len(),
+			stream_bytes(&processed, Streams::Indices(IndexStreamTypes::FlatTriangles), 0).len(),
 			triangles * 3 * size_of::<u16>()
 		);
 		let floats = |bytes: &[u8]| {

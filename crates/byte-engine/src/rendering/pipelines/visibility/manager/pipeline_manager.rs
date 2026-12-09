@@ -269,7 +269,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		// Every frame sequence has its own copy of the instance table, so each takes what changed since its last frame.
 		let stale = std::mem::replace(&mut self.stale_records[sequence], 0..0);
 		if !stale.is_empty() {
-			frame.map(self.scene.meshes_buffer)[stale.clone()].copy_from_slice(&self.instance_records[stale]);
+			frame.map(self.scene.mesh_instances_buffer)[stale.clone()].copy_from_slice(&self.instance_records[stale]);
 		}
 		// Instances write their own parameter blocks as the frame names them, so the changes are copied after.
 		if let Some((first, changes)) = self.material_parameters.take_changes(sequence) {
@@ -503,7 +503,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			.collect();
 		// The reads name instance slots, which the answers turn into the entities the slots held in this frame.
 		if self.screen_queries.has_recorded(sequence) {
-			let entities = &self.scene.render_entities;
+			let entities = &self.scene.scene_mesh_instances;
 			self.screen_queries.remember_slots(
 				sequence,
 				(0..entities.slots_len()).map(|slot| entities.get_slot(slot).map(|entity| entity.handle)),

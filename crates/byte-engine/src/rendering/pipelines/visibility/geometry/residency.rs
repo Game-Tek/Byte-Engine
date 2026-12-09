@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use utils::hash::HashMap;
 
-use super::super::geometry::PrimitiveLevels;
+use super::super::geometry::LodLoad;
 use super::super::layout::NO_COARSER_LEVEL;
 use crate::rendering::scene::renderable::mesh::MeshKey;
 
@@ -21,7 +21,7 @@ const RETRY_WITHOUT_ROOM_FRAMES: u64 = 60;
 
 /// The `ResidencySlot` struct names one followed primitive, so the frame loop records wants without hashing.
 ///
-/// Get one from [`MeshResidencies::slot`] and keep it with the primitive's render entities.
+/// Get one from [`MeshResidencies::slot`] and keep it with the primitive's scene mesh instances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResidencySlot(u32);
 
@@ -68,7 +68,7 @@ pub(crate) struct MeshResidencies {
 	mesh_indices: HashMap<MeshKey, u32>,
 	primitives: Vec<PrimitiveResidency>,
 	/// Primitive lists of finished loads, which the next loads reuse instead of allocating their own.
-	spare_lists: Vec<Vec<PrimitiveLevels>>,
+	spare_lists: Vec<Vec<LodLoad>>,
 	/// The frame the wants being reported belong to.
 	frame: u64,
 }
@@ -124,19 +124,19 @@ impl MeshResidencies {
 	///
 	/// A primitive asks for one level at a time, which keeps each load small and makes detail arrive coarse to fine.
 	/// A mesh's primitives load together, so each of its level streams is read once per load.
-	pub(crate) fn end_frame(&mut self, request: impl FnMut(MeshKey, Vec<PrimitiveLevels>) -> bool) {
+	pub(crate) fn end_frame(&mut self, request: impl FnMut(MeshKey, Vec<LodLoad>) -> bool) {
 		self.close_frame(false, request);
 	}
 
 	/// Closes a frame that rebuilt no instance, because none changed: every primitive wants what it wanted when the
 	/// last rebuilt frame closed. Otherwise as [`Self::end_frame`], so loads keep arriving and unwanted levels keep
 	/// aging while the scene stands still.
-	pub(crate) fn repeat_frame(&mut self, request: impl FnMut(MeshKey, Vec<PrimitiveLevels>) -> bool) {
+	pub(crate) fn repeat_frame(&mut self, request: impl FnMut(MeshKey, Vec<LodLoad>) -> bool) {
 		self.close_frame(true, request);
 	}
 
 	/// Closes a frame with the wants recorded during it, or with the last closed frame's when `repeat` is set.
-	fn close_frame(&mut self, repeat: bool, mut request: impl FnMut(MeshKey, Vec<PrimitiveLevels>) -> bool) {
+	fn close_frame(&mut self, repeat: bool, mut request: impl FnMut(MeshKey, Vec<LodLoad>) -> bool) {
 		let frame = self.frame;
 		self.frame += 1;
 		for mesh in &mut self.meshes {
@@ -159,7 +159,7 @@ impl MeshResidencies {
 				if loads.capacity() == 0 {
 					loads = self.spare_lists.pop().unwrap_or_default();
 				}
-				loads.push(PrimitiveLevels {
+				loads.push(LodLoad {
 					primitive: primitive as u32,
 					finest: level,
 					coarsest: NO_COARSER_LEVEL,
@@ -218,7 +218,7 @@ impl MeshResidencies {
 
 	/// Closes `key`'s load once every primitive's outcome was reported, so the mesh can load again, and keeps the
 	/// load's primitive list for a later load to reuse.
-	pub(crate) fn load_finished(&mut self, key: MeshKey, mut primitives: Vec<PrimitiveLevels>) {
+	pub(crate) fn load_finished(&mut self, key: MeshKey, mut primitives: Vec<LodLoad>) {
 		if let Some(&mesh) = self.mesh_indices.get(&key) {
 			self.meshes[mesh as usize].loading = false;
 		}
@@ -232,7 +232,7 @@ impl MeshResidencies {
 	/// primitives go back to their base levels, as a mesh that loads again starts. False when a load is in flight, so
 	/// the caller tries again on a later frame.
 	///
-	/// The mesh's slots stay valid for render entities added after it loads again.
+	/// The mesh's slots stay valid for scene mesh instances added after it loads again.
 	pub(crate) fn release(&mut self, key: MeshKey) -> bool {
 		let Some(&mesh) = self.mesh_indices.get(&key) else {
 			return true;

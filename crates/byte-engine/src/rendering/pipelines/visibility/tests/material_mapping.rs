@@ -78,7 +78,7 @@ pub(super) fn run_material_count(
 	group: u32,
 ) {
 	let mut descriptors = program.bindings();
-	descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
+	descriptors.bind_buffer(MESH_INSTANCES, &mut tables.mesh_instances);
 	descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
 	descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut tables.work);
 	descriptors.bind_buffer(MATERIAL_COUNT, material_counts);
@@ -137,7 +137,7 @@ impl MappingRun {
 	) {
 		let [lit, diffuse_radiance, subsurface_albedo, velocity, reactive] = &mut self.images;
 		let mut descriptors = program.bindings();
-		descriptors.bind_buffer(MESH_DATA, &mut tables.meshes);
+		descriptors.bind_buffer(MESH_INSTANCES, &mut tables.mesh_instances);
 		descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
 		descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut tables.work);
 		descriptors.bind_buffer(MATERIAL_OFFSET_SCRATCH, material_offset_scratch);
@@ -180,7 +180,7 @@ pub(super) fn run_pixel_mapping(
 
 /// The `PrepassTables` struct holds the mesh table and the material evaluation slots that a material prepass test binds.
 pub(super) struct PrepassTables {
-	meshes: besl::vm::Buffer,
+	mesh_instances: besl::vm::Buffer,
 	evaluations: besl::vm::Buffer,
 	/// Work items whose item `n` names instance `n`, which the prepasses decode visibility IDs through.
 	work: besl::vm::Buffer,
@@ -202,10 +202,10 @@ pub(super) fn mesh_materials_in_evaluations(
 	let materials = materials.into_iter().collect::<Vec<_>>();
 	// A quad of 256 distinct materials needs a mesh for each.
 	let mesh_count = materials.len().max(FIXTURE_TABLE_LENGTH);
-	let mut meshes = program.array_buffer(MESH_DATA, mesh_count);
+	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, mesh_count);
 	let mut evaluations = program.buffer(MATERIAL_EVALUATIONS);
 	for (mesh_index, material_index) in materials.into_iter().enumerate() {
-		meshes
+		mesh_instances
 			.write(Place::from(mesh_index).member("material"), Value::U32(material_index))
 			.expect("VM mesh");
 		evaluations
@@ -213,7 +213,7 @@ pub(super) fn mesh_materials_in_evaluations(
 			.expect("VM material evaluation");
 	}
 	PrepassTables {
-		meshes,
+		mesh_instances,
 		evaluations,
 		work: identity_work(program, mesh_count),
 	}

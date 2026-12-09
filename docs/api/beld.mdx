@@ -359,8 +359,8 @@ the decoded payload, never the stored compressed form. A payload stored with
 | Class | Stream | `element` | Each element in `data` |
 | --- | --- | --- | --- |
 | Mesh | `level[N].Vertex.Position`, `level[N].Vertex.Normal`, `level[N].Vertex.Tangent`, `level[N].Vertex.BiTangent`, `level[N].Vertex.UV`, `level[N].Vertex.Color`, `level[N].Vertex.Joints`, `level[N].Vertex.Weights` | The vertex component format, such as `vec3f` | An array of the format's component count. |
-| Mesh | `level[N].VertexIndices`, `level[0].TriangleIndices` | `u16` | An integer. |
-| Mesh | `level[N].MeshletIndices` | `u8` | An integer. |
+| Mesh | `level[N].VertexIndices`, `level[0].FlatTriangles` | `u16` | An integer. |
+| Mesh | `level[N].MeshletTriangles` | `u8` | An integer. |
 | Mesh | `level[N].Meshlets` | `meshlet` | An object with `vertex_count`, `triangle_count`, `center`, `radius`, `cone_apex`, `cone_cutoff`, and `cone_axis`. |
 | Image | Every stream | The stream's texel format, such as `RGBA8` | An array of channel values. |
 | Audio | `payload` | `frame` | An array with one sample per channel. |

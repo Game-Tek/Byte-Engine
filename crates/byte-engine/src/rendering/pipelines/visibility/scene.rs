@@ -1,4 +1,4 @@
-//! Scene-visible visibility state: resident render entities, lights, poses, and the per-frame buffers they feed.
+//! Scene-visible visibility state: resident scene mesh instances, lights, poses, and the per-frame buffers they feed.
 
 #![expect(
 	clippy::disallowed_types,
@@ -18,12 +18,12 @@ use super::layout::{
 	VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
-use super::geometry::lod::MeshLods;
+use super::geometry::lod::ResidentLods;
 use super::geometry::renderables::Renderables;
 use super::geometry::residency::ResidencySlot;
 use super::layout::shader_data::{
 	DecalData, DecalTable, IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE,
-	ShaderFrame, ShaderMesh, ShaderViewData,
+	ShaderFrame, ShaderMeshInstance, ShaderViewData,
 };
 use super::manager::readiness::RenderableMaterials;
 use super::shadows::shadow_selection::{LightShadow, sun_cascade_view};
@@ -35,16 +35,16 @@ use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::simulation::space::transform::Transform;
 use crate::simulation::space::{Orientable as _, Positionable as _};
 
-/// The `Instance` struct identifies one dense shader mesh a raster phase lists.
+/// The `DrawnMeshInstance` struct identifies one mesh instance record a raster phase lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Instance {
-	pub shader_mesh_index: u32,
+pub struct DrawnMeshInstance {
+	pub mesh_instance_index: u32,
 	/// The meshlets it drew when the instances were last rebuilt. The GPU counts what it draws each frame.
 	pub meshlet_count: u32,
 }
 
-/// The `RenderEntity` struct is one resident primitive of a renderable, ready to become a frame instance.
-pub struct RenderEntity {
+/// The `SceneMeshInstance` struct is one resident primitive of a renderable, ready to become a frame instance.
+pub struct SceneMeshInstance {
 	pub(crate) handle: Handle,
 	/// The mesh the primitive belongs to, whose bottom-level acceleration structure rays hit it through.
 	pub(crate) mesh: MeshKey,
@@ -54,12 +54,12 @@ pub struct RenderEntity {
 	pub(crate) materials: RenderableMaterials,
 	/// The instance's record with its model and material. Each frame copies it and names the level picked for that
 	/// frame.
-	pub(crate) shader_mesh: ShaderMesh,
+	pub(crate) shader_mesh_instance: ShaderMeshInstance,
 	/// Object-space sphere around the primitive at full detail, as xyz center and w radius, which detail level
 	/// selection measures the instance's distance with.
 	pub(crate) bounding_sphere: [f32; 4],
 	/// The primitive's detail levels, with the ones it holds now marked resident.
-	pub(crate) lods: MeshLods,
+	pub(crate) lods: ResidentLods,
 	/// Where the primitive's wanted level is recorded each frame, when it has finer levels to load.
 	pub(crate) residency: Option<ResidencySlot>,
 	pub(crate) skinning: Option<RenderSkin>,
@@ -122,14 +122,14 @@ pub(crate) struct MaterialEvaluation {
 /// The `RenderInfo` struct groups frame-local visibility work by the phase that consumes it.
 #[derive(Default)]
 pub struct RenderInfo {
-	pub(crate) opaque_instances: Vec<Instance>,
-	pub(crate) masked_instances: Vec<Instance>,
+	pub(crate) opaque_instances: Vec<DrawnMeshInstance>,
+	pub(crate) masked_instances: Vec<DrawnMeshInstance>,
 	/// Opaque instances whose material shows both faces, drawn without back-face culling.
-	pub(crate) double_sided_instances: Vec<Instance>,
+	pub(crate) double_sided_instances: Vec<DrawnMeshInstance>,
 	/// Masked instances whose material shows both faces. They are kept apart from the opaque ones so only they pay for
 	/// the alpha test, which also stops the GPU from discarding hidden surfaces early.
-	pub(crate) double_sided_masked_instances: Vec<Instance>,
-	pub(crate) transparent_instances: Vec<Instance>,
+	pub(crate) double_sided_masked_instances: Vec<DrawnMeshInstance>,
+	pub(crate) transparent_instances: Vec<DrawnMeshInstance>,
 	/// How many slots of the instance table hold records: the scene's entity slots, up to the table's capacity.
 	pub(crate) instance_slots: u32,
 	pub(crate) skinning_dispatches: Vec<SkinningDispatch>,
@@ -225,7 +225,7 @@ impl InstanceCapacity {
 
 /// The `VisibilityScene` struct owns everything the renderer retains between frames for one visibility world.
 pub struct VisibilityScene {
-	pub(crate) render_entities: StableVec<RenderEntity>,
+	pub(crate) scene_mesh_instances: StableVec<SceneMeshInstance>,
 	/// Retained global poses keyed by renderable handle.
 	pub(crate) skinning_poses: HashMap<Handle, Vec<math::AffineMatrix>>,
 	/// Each instance's lifecycle, owning its mesh wait or its resident primitive slots.
@@ -246,7 +246,7 @@ pub struct VisibilityScene {
 	/// The frame record every pass shares, such as the time materials read.
 	pub(crate) frame_buffer: ghi::BufferHandle<ShaderFrame>,
 	/// One record per instance the frame draws, [`InstanceCapacity::instances`] long.
-	pub(crate) meshes_buffer: ghi::BufferHandle<[ShaderMesh]>,
+	pub(crate) mesh_instances_buffer: ghi::BufferHandle<[ShaderMeshInstance]>,
 	pub(crate) lighting_data: ghi::BufferHandle<LightingData>,
 	pub(crate) render_info: RenderInfo,
 }
@@ -258,9 +258,9 @@ impl VisibilityScene {
 	}
 
 	/// Registers a renderable primitive and records its scene-instance slot.
-	pub(crate) fn add_render_entity(&mut self, render_entity: RenderEntity) {
-		let renderable_handle = render_entity.handle;
-		let scene_handle = self.render_entities.push(render_entity);
+	pub(crate) fn add_render_entity(&mut self, scene_mesh_instance: SceneMeshInstance) {
+		let renderable_handle = scene_mesh_instance.handle;
+		let scene_handle = self.scene_mesh_instances.push(scene_mesh_instance);
 		self.renderables.add_primitive(renderable_handle, scene_handle);
 	}
 
@@ -271,8 +271,8 @@ impl VisibilityScene {
 	pub(crate) fn update_transform(&mut self, handle: Handle, transform: &Transform, mut moved: impl FnMut(usize)) {
 		let model: ghi::pod::Mat4x3f = transform.get_matrix().into();
 		for &slot in self.renderables.primitives(handle) {
-			if let Some(entity) = self.render_entities.get_mut(slot)
-				&& entity.shader_mesh.place(model)
+			if let Some(entity) = self.scene_mesh_instances.get_mut(slot)
+				&& entity.shader_mesh_instance.place(model)
 			{
 				moved(slot.index());
 			}
@@ -358,7 +358,7 @@ impl VisibilityScene {
 		self.skinning_poses.remove(&handle);
 		let mut materials = None;
 		for render_entity_handle in primitives {
-			if let Some(entity) = self.render_entities.remove(render_entity_handle) {
+			if let Some(entity) = self.scene_mesh_instances.remove(render_entity_handle) {
 				materials.get_or_insert(entity.materials);
 				if let OwnVertices::Allocated { range, .. } = entity.own_vertices {
 					// A finer level's UVs land past the range's start, so every copy into the range is dropped.

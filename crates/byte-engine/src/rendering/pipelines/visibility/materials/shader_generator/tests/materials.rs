@@ -1021,7 +1021,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		let mut offsets = executable.buffer("material_offset");
 		let mut mapping = executable.buffer("pixel_mapping");
 		let mut claims = executable.buffer("material_claims");
-		let mut meshes = executable.array_buffer("meshes", 2);
+		let mut mesh_instances = executable.array_buffer("mesh_instances", 2);
 		let mut work = identity_work(executable, 2);
 		let mut evaluations = executable.buffer("material_evaluations");
 		for (member, value) in [
@@ -1041,7 +1041,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			mapping.write(3 + tiles as usize + entry, Value::Vec2U16(*pixel)).unwrap();
 		}
 		for mesh in [0, 1] {
-			meshes
+			mesh_instances
 				.write(Place::from(mesh).member("material"), Value::U32(mesh as u32))
 				.unwrap();
 			evaluations.write(mesh, Value::U32(mesh as u32)).unwrap();
@@ -1060,7 +1060,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			descriptors.bind_buffer("material_offset", &mut offsets);
 			descriptors.bind_buffer("pixel_mapping", &mut mapping);
 			descriptors.bind_buffer("material_claims", &mut claims);
-			descriptors.bind_buffer("meshes", &mut meshes);
+			descriptors.bind_buffer("mesh_instances", &mut mesh_instances);
 			descriptors.bind_buffer("material_evaluations", &mut evaluations);
 			descriptors.bind_buffer("mesh_dispatch_work", &mut work);
 			descriptors.bind_image("visibility", &mut visibility);

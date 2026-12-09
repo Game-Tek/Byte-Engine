@@ -324,7 +324,7 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 		return Err(SimpleMeshError::MissingPositionStream);
 	}
 	let indices = mesh
-		.stream(Streams::Indices(IndexStreamTypes::Triangles), 0)
+		.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
 		.ok_or(SimpleMeshError::MissingIndexStream)?;
 	if level_positions
 		.iter()
@@ -349,8 +349,8 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 	let mut expected_index_offset = 0usize;
 	let mut primitives = Vec::with_capacity(mesh.primitives.len());
 	for primitive in &mesh.primitives {
-		let primitive_indices = primitive
-			.stream(Streams::Indices(IndexStreamTypes::Triangles), 0)
+		let flat_triangles = primitive
+			.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
 			.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
 		let mut position_slices = Vec::with_capacity(primitive.lods.len());
 		let mut primitive_vertex_size = 0usize;
@@ -369,20 +369,20 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 			position_slices.push((level, slice.offset..slice.offset + slice.size));
 		}
 		if primitive_vertex_size != primitive.vertex_count as usize * POSITION_STRIDE
-			|| primitive_indices.offset != expected_index_offset
-			|| primitive_indices.stride != BAKED_INDEX_STRIDE
-			|| primitive_indices.size % (BAKED_INDEX_STRIDE * 3) != 0
+			|| flat_triangles.offset != expected_index_offset
+			|| flat_triangles.stride != BAKED_INDEX_STRIDE
+			|| flat_triangles.size % (BAKED_INDEX_STRIDE * 3) != 0
 		{
 			return Err(SimpleMeshError::InvalidPrimitiveLayout);
 		}
-		let index_end = primitive_indices
+		let index_end = flat_triangles
 			.offset
-			.checked_add(primitive_indices.size)
+			.checked_add(flat_triangles.size)
 			.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
 		primitives.push(ResourcePrimitiveLayout {
 			vertex_offset: expected_vertex_offset / POSITION_STRIDE,
 			vertex_count: primitive.vertex_count as usize,
-			index_range: primitive_indices.offset..index_end,
+			index_range: flat_triangles.offset..index_end,
 			position_slices,
 		});
 		expected_vertex_offset += primitive_vertex_size;
@@ -503,7 +503,7 @@ async fn prepare_resource_mesh(
 			}
 		}
 		targets.push(resource_management::resource::stream::StreamMut::new(
-			"level[0].TriangleIndices",
+			"level[0].FlatTriangles",
 			indices,
 		));
 		resource

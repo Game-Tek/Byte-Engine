@@ -47,7 +47,7 @@ use super::loader::{
 	MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
 	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
-use super::geometry::lod::{LodSettings, LodView, MeshLods, WorldSphere};
+use super::geometry::lod::{LodSettings, LodView, ResidentLods, WorldSphere};
 use super::materials::material_parameters::MaterialParameters;
 use super::geometry::mesh_dispatch::MeshWork;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
@@ -64,11 +64,11 @@ use super::render_pass::{
 };
 use super::geometry::residency::MeshResidencies;
 use super::scene::{
-	InstanceCapacity, MaterialEvaluation, OwnVertices, RenderEntity, RenderInfo, RenderSkin, VisibilityScene,
+	InstanceCapacity, MaterialEvaluation, OwnVertices, SceneMeshInstance, RenderInfo, RenderSkin, VisibilityScene,
 };
 use super::screen_queries::ScreenQueries;
 use super::layout::set_layouts;
-use super::layout::shader_data::{FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMesh, ShaderViewData};
+use super::layout::shader_data::{FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMeshInstance, ShaderViewData};
 use super::shadows::shadow_selection::{
 	SHADOW_DEFAULT_EXPOSURE_SCALE, ShadowBudget, ShadowLayout, ShadowLightSelection, ShadowSlots, make_cone_shadow_view,
 	make_point_shadow_view, retain_layout, sun_cascade_view,
@@ -137,7 +137,7 @@ pub const MESHLET_VERTICES_PARAMETER: &str = "geometry.meshlet-vertices";
 /// of the frame, so size them for the most instances shown at once. See [`InstanceCapacity`].
 pub const INSTANCE_CAPACITY_PARAMETER_PREFIX: &str = "instances.";
 /// The startup parameter, inside the `render` subtree, that caps how many lanes rebuild the frame's instances. One
-/// keeps the rebuild on the render thread. By default the rebuild takes a lane for every 8,192 render entities, up to
+/// keeps the rebuild on the render thread. By default the rebuild takes a lane for every 8,192 scene mesh instances, up to
 /// the machine's performance cores.
 pub const INSTANCE_REBUILD_LANES_PARAMETER: &str = "instances.rebuild-lanes";
 /// The startup parameters, inside the `render` subtree, that set how far directional shadows reach, in meters, and
@@ -813,7 +813,7 @@ pub struct VisibilityPipelineManager {
 	materials_copies_current: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
 	/// The instance table, which every frame sequence's copy is brought up to date from. Keeping it lets a frame patch
 	/// the instances that changed instead of writing them all.
-	instance_records: Vec<ShaderMesh>,
+	instance_records: Vec<ShaderMeshInstance>,
 	/// What the instances were rebuilt with, which following the camera reads; see [`super::geometry::instance_rebuild`].
 	instance_kept: Vec<Kept>,
 	/// Whether something the instances are rebuilt from changed, other than where the camera is: the scene, the
@@ -1047,7 +1047,7 @@ impl VisibilityPipelineManager {
 		let views_buffer = context.build_buffer(host_buffer("Visibility Views Data", ghi::Uses::empty()));
 		let frame_buffer = context.build_buffer(host_buffer("Visibility Frame Data", ghi::Uses::empty()));
 		let instances = settings.instance_capacity.instances as usize;
-		let meshes_buffer = context.build_buffer(host_buffer("Visibility Meshes Data", ghi::Uses::empty()).length(instances));
+		let mesh_instances_buffer = context.build_buffer(host_buffer("Visibility Mesh Instances", ghi::Uses::empty()).length(instances));
 		let lighting_data = context.build_buffer(host_buffer("Lighting Data", copied));
 		let decal_table = context.build_buffer(host_buffer("Decal Table", ghi::Uses::empty()));
 		let scene_layout = set_layouts::layout(set_layouts::SCENE);
@@ -1056,8 +1056,8 @@ impl VisibilityPipelineManager {
 			context,
 			&pipeline_manager,
 			scene_layout.binder(descriptor_set),
-			meshes_buffer,
-			geometry.mesh_levels,
+			mesh_instances_buffer,
+			geometry.primitive_lods,
 			settings.instance_capacity.instances,
 			settings.instance_capacity.meshlet_groups,
 		);
@@ -1116,15 +1116,15 @@ impl VisibilityPipelineManager {
 			scene.buffer("views", views_buffer),
 			scene.buffer("frame", frame_buffer),
 			scene.texture("blue_noise", blue_noise),
-			scene.buffer("meshes", meshes_buffer),
+			scene.buffer("mesh_instances", mesh_instances_buffer),
 			scene.buffer("vertex_positions", geometry.vertex_positions),
 			scene.buffer("vertex_normals", geometry.vertex_normals),
 			scene.buffer("vertex_uvs", geometry.vertex_uvs),
 			scene.buffer("vertex_indices", geometry.vertex_indices),
 			scene.buffer("meshlet_vertices", geometry.meshlet_vertices),
-			scene.buffer("primitive_indices", geometry.primitive_indices),
+			scene.buffer("meshlet_triangles", geometry.meshlet_triangles),
 			scene.buffer("meshlets", geometry.meshlets),
-			scene.buffer("mesh_levels", geometry.mesh_levels),
+			scene.buffer("primitive_lods", geometry.primitive_lods),
 			scene.buffer("materials", materials_buffer),
 			scene.buffer("material_evaluations", material_evaluations_buffer),
 			scene.buffer("material_parameters", material_parameters_buffer),
@@ -1234,7 +1234,7 @@ impl VisibilityPipelineManager {
 			reported_decal_overflow: false,
 			reported_decal_mode: false,
 			scene: VisibilityScene {
-				render_entities: StableVec::new(),
+				scene_mesh_instances: StableVec::new(),
 				skinning_poses: HashMap::default(),
 				renderables: Default::default(),
 				lights: StableVec::new(),
@@ -1245,7 +1245,7 @@ impl VisibilityPipelineManager {
 				descriptor_set,
 				views_buffer,
 				frame_buffer,
-				meshes_buffer,
+				mesh_instances_buffer,
 				lighting_data,
 				render_info: Default::default(),
 			},
@@ -1413,7 +1413,7 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Gives the render entities of every primitive in `refreshed_lods` the detail levels they hold now, after finer
+	/// Gives the scene mesh instances of every primitive in `refreshed_lods` the detail levels they hold now, after finer
 	/// levels arrived or left, and has the next frame pick those entities again.
 	fn refresh_entity_lods(&mut self) {
 		if self.refreshed_lods.is_empty() {
@@ -1422,7 +1422,7 @@ impl VisibilityPipelineManager {
 		// One pass over the entities serves every primitive refreshed this frame. Each refreshed entity gives up its
 		// pick, so the next frame follows it like a moved one and rewrites only its record.
 		let (refreshed, loader, kept) = (&self.refreshed_lods, &self.loader, &mut self.instance_kept);
-		for (slot, entity) in self.scene.render_entities.indexed_iter_mut() {
+		for (slot, entity) in self.scene.scene_mesh_instances.indexed_iter_mut() {
 			if !refreshed.contains(&(entity.mesh, entity.primitive)) {
 				continue;
 			}
@@ -1455,14 +1455,14 @@ impl VisibilityPipelineManager {
 		};
 		for (index, primitive) in mesh.primitives.iter().enumerate() {
 			// The mesh may already hold finer levels another renderable asked for.
-			let lods: MeshLods = self.loader.primitive_lods(key, index).unwrap_or(primitive.lods);
-			self.scene.add_render_entity(RenderEntity {
+			let lods: ResidentLods = self.loader.primitive_lods(key, index).unwrap_or(primitive.lods);
+			self.scene.add_render_entity(SceneMeshInstance {
 				handle,
 				mesh: key,
 				primitive: index as u32,
 				materials,
 				// Each frame names the level and the parameter block the instance reads.
-				shader_mesh: ShaderMesh::new(model, primitive.material_index),
+				shader_mesh_instance: ShaderMeshInstance::new(model, primitive.material_index),
 				bounding_sphere: primitive.bounding_sphere,
 				lods,
 				residency: self.mesh_residencies.slot(key, index as u32),
@@ -1529,7 +1529,7 @@ impl VisibilityPipelineManager {
 			// A mesh that isn't resident yet, that a renderable still draws, or whose finer levels are loading, stays
 			// until a later frame.
 			if self.loader.mesh(key).is_none()
-				|| self.scene.render_entities.iter().any(|entity| entity.mesh == key)
+				|| self.scene.scene_mesh_instances.iter().any(|entity| entity.mesh == key)
 				|| !self.mesh_residencies.release(key)
 			{
 				continue;
@@ -1645,7 +1645,7 @@ impl VisibilityPipelineManager {
 	) -> Followed {
 		let _span = debug_span!(
 			"Visibility::rebuild_active_instances",
-			entities = self.scene.render_entities.len()
+			entities = self.scene.scene_mesh_instances.len()
 		)
 		.entered();
 		let capacity = self.instance_records.len();
@@ -1654,19 +1654,19 @@ impl VisibilityPipelineManager {
 		let loaded_materials = &self.loaded_materials;
 		let material_evaluations = &self.material_evaluations;
 		let sources = InstanceSources {
-			entities: &self.scene.render_entities,
+			entities: &self.scene.scene_mesh_instances,
 			// A renderable enters a frame as one object; never expose the subset whose materials loaded first.
-			admit: |entity: &RenderEntity| {
+			admit: |entity: &SceneMeshInstance| {
 				if !readiness.is_renderable_ready(entity.materials) {
 					return None;
 				}
 				let material = loaded_materials
-					.get(entity.shader_mesh.material_index() as usize)
+					.get(entity.shader_mesh_instance.material_index() as usize)
 					.and_then(Option::as_ref)?;
 				Some(Admission {
 					phase: instance_phase(&material.alpha_mode, material.double_sided),
 					evaluation: match material.evaluation {
-						MaterialEvaluator::Pipeline(_) => material_evaluations[entity.shader_mesh.material_index() as usize],
+						MaterialEvaluator::Pipeline(_) => material_evaluations[entity.shader_mesh_instance.material_index() as usize],
 						// The phase has one uber shader for its translucent materials and one for the others.
 						MaterialEvaluator::Arm(key) => {
 							UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend)).evaluation_index()
@@ -1688,7 +1688,7 @@ impl VisibilityPipelineManager {
 		fn outputs(
 			render_info: &mut RenderInfo,
 		) -> (
-			[&mut Vec<super::scene::Instance>; super::geometry::instance_rebuild::PHASES],
+			[&mut Vec<super::scene::DrawnMeshInstance>; super::geometry::instance_rebuild::PHASES],
 			[&mut super::layout::ActiveEvaluationMask; 2],
 		) {
 			let RenderInfo {
@@ -1720,7 +1720,7 @@ impl VisibilityPipelineManager {
 				&sources,
 				lanes,
 				InstanceOutputs {
-					meshes: &mut self.instance_records,
+					mesh_instances: &mut self.instance_records,
 					traced: &mut self.traced_primitives,
 					phases,
 					masks,
@@ -1749,7 +1749,7 @@ impl VisibilityPipelineManager {
 			&sources,
 			lanes,
 			InstanceOutputs {
-				meshes: &mut self.instance_records,
+				mesh_instances: &mut self.instance_records,
 				traced: &mut self.traced_primitives,
 				phases,
 				masks,
@@ -1807,14 +1807,14 @@ impl VisibilityPipelineManager {
 			let slot = deferred.slot as usize;
 			let entity = self
 				.scene
-				.render_entities
+				.scene_mesh_instances
 				.get_slot_mut(slot)
 				.expect("a deferred instance's entity is in the scene");
-			let shader_mesh = &mut mesh_data[slot];
-			let before = *shader_mesh;
+			let shader_mesh_instance = &mut mesh_data[slot];
+			let before = *shader_mesh_instance;
 			// Every way out of this block leaves the record finished; the comparison after it says whether it changed.
 			'finish: {
-				shader_mesh.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh.material_index()));
+				shader_mesh_instance.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh_instance.material_index()));
 				// An instance hidden by detail level selection draws in no view.
 				if self.instance_kept[slot].is_hidden() {
 					entity.deformed_last_frame = false;
@@ -1825,7 +1825,7 @@ impl VisibilityPipelineManager {
 					.as_ref()
 					.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
 				if pose.is_none() && deferred.displacement.is_none() {
-					shader_mesh.set_hidden(false);
+					shader_mesh_instance.set_hidden(false);
 					entity.deformed_last_frame = false;
 					break 'finish;
 				}
@@ -1854,14 +1854,14 @@ impl VisibilityPipelineManager {
 					}
 					.is_none_or(|sphere| {
 						let bound = deferred.displacement.map_or(0.0, |displacement| displacement.bound);
-						any_view_sees(active_views, WorldSphere::new(&shader_mesh.model(), sphere).grown(bound))
+						any_view_sees(active_views, WorldSphere::new(&shader_mesh_instance.model(), sphere).grown(bound))
 					});
 				if !visible {
-					shader_mesh.set_hidden(true);
+					shader_mesh_instance.set_hidden(true);
 					entity.deformed_last_frame = false;
 					break 'finish;
 				}
-				shader_mesh.set_hidden(false);
+				shader_mesh_instance.set_hidden(false);
 				// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
 				// holds the most.
 				let vertex_count = match skin_binding {
@@ -1941,20 +1941,20 @@ impl VisibilityPipelineManager {
 				entity.deformed_last_frame = posed || displaced.is_some();
 				// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
 				match (posed, displaced) {
-					(true, _) => shader_mesh.set_own_vertices(range.start, None),
-					(false, Some(displacement)) => shader_mesh.set_own_vertices(range.start, Some(displacement.bound)),
+					(true, _) => shader_mesh_instance.set_own_vertices(range.start, None),
+					(false, Some(displacement)) => shader_mesh_instance.set_own_vertices(range.start, Some(displacement.bound)),
 					(false, None) => {}
 				}
 				if posed || displaced.is_some() {
 					moved = range_union(moved, slot..slot + 1);
 				}
 			}
-			if bytemuck::bytes_of(&*shader_mesh) != bytemuck::bytes_of(&before) {
+			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(&before) {
 				rewritten = range_union(rewritten, slot..slot + 1);
 			}
 		}
 		// Only skinned and displaced instances deform again; the rest have their parameter block now.
-		let entities = &self.scene.render_entities;
+		let entities = &self.scene.scene_mesh_instances;
 		self.deformed.retain(|deferred| {
 			deferred.displacement.is_some()
 				|| entities

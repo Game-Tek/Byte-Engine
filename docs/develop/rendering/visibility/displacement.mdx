@@ -34,7 +34,7 @@ mesh work build. It writes each displaced instance's moved positions, the rest
 normals, and the previous frame's positions into the instance's own range of
 the resident vertex streams, the range a skinned instance poses into; see
 [Skinning](/docs/develop/rendering/visibility/skinning). The instance record
-sets `MESH_FLAG_DEFORMED`, so every stage, the mesh shaders, material
+sets `MESH_INSTANCE_FLAG_DEFORMED`, so every stage, the mesh shaders, material
 evaluation, velocity, and shadows, reads the moved vertices through
 `instance_vertex_base` without code of its own.
 

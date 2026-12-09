@@ -28,8 +28,8 @@ impl Default for MeshLodSettings {
 	}
 }
 
-/// The `LodLevel` struct carries one simplified triangle list from simplification to meshlet building.
-pub(super) struct LodLevel {
+/// The `SimplifiedLod` struct carries one simplified triangle list from simplification to meshlet building.
+pub(super) struct SimplifiedLod {
 	/// Triangle list that indexes the primitive's own vertices, ordered for the vertex cache like full detail.
 	pub(super) indices: Vec<u32>,
 	/// Estimated largest distance, in model-space units, between this level's surface and full detail.
@@ -53,7 +53,7 @@ pub(super) fn simplify_levels(
 	normals: &[f32],
 	vertex_locks: &mut Vec<bool>,
 	settings: MeshLodSettings,
-) -> Vec<LodLevel> {
+) -> Vec<SimplifiedLod> {
 	let max_levels = (settings.max_levels as usize).clamp(1, MAX_PRIMITIVE_LODS);
 	let mut options = meshopt::SimplifyOptions::Prune;
 	if settings.lock_borders {
@@ -66,7 +66,7 @@ pub(super) fn simplify_levels(
 	vertex_locks.resize(positions.vertex_count, false);
 	let normal_weights: &[f32] = if normals.is_empty() { &[] } else { &[LOD_NORMAL_WEIGHT; 3] };
 
-	let mut levels: Vec<LodLevel> = Vec::new();
+	let mut levels: Vec<SimplifiedLod> = Vec::new();
 	while levels.len() + 1 < max_levels {
 		let (triangles, error) = levels.last().map_or((indices.len() / 3, base_error), |level| {
 			(level.indices.len() / 3, level.error)
@@ -96,7 +96,7 @@ pub(super) fn simplify_levels(
 		simplified.shrink_to_fit();
 		meshopt::optimize_vertex_cache_in_place(&mut simplified, positions.vertex_count);
 		// Selection assumes error never falls as levels get coarser.
-		let level = LodLevel {
+		let level = SimplifiedLod {
 			indices: simplified,
 			error: (relative_error * scale + base_error).max(error),
 			generated: true,

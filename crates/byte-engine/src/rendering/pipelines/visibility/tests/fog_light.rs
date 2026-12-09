@@ -460,7 +460,7 @@ pub(super) fn fog_light_of_a_cone_light_stays_inside_its_cone() {
 /// work buffer with room for `capacity` items after its ranges.
 pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 	use super::super::geometry::mesh_dispatch::RANGE_LANES;
-	use super::super::layout::shader_data::MESH_FLAG_HIDDEN;
+	use super::super::layout::shader_data::MESH_INSTANCE_FLAG_HIDDEN;
 
 	const GROUP: usize = 32;
 	let count = asset!("work-count.besl");
@@ -468,8 +468,8 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 	let scatter = asset!("work-scatter.besl");
 
 	let instances = phases.iter().map(|phase| phase.len()).sum::<usize>();
-	let mut meshes = count.array_buffer(MESH_DATA, instances.max(1));
-	let mut mesh_levels = count.array_buffer(MESH_LEVELS, instances.max(1));
+	let mut mesh_instances = count.array_buffer(MESH_INSTANCES, instances.max(1));
+	let mut primitive_lods = count.array_buffer(PRIMITIVE_LODS, instances.max(1));
 	// Each phase's entries, padded to whole groups with empty ones.
 	let mut list = Vec::new();
 	let mut phase_ends = [0; 5];
@@ -477,11 +477,11 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 		for &meshlets in listed {
 			let instance = list.iter().filter(|&&entry| entry != u32::MAX).count();
 			// Every instance draws a level of its own, which holds its meshlets.
-			let flags = if meshlets.is_some() { 0 } else { MESH_FLAG_HIDDEN };
-			meshes
+			let flags = if meshlets.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
+			mesh_instances
 				.write(Place::from(instance).member("level"), Value::U32(instance as u32 | flags))
 				.expect("listed mesh level");
-			mesh_levels
+			primitive_lods
 				.write(
 					Place::from(instance).member("meshlet_count"),
 					Value::U32(meshlets.unwrap_or(77)),
@@ -516,8 +516,8 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 		.expect("count entries");
 	for group in 0..groups {
 		let mut descriptors = count.bindings();
-		descriptors.bind_buffer(MESH_DATA, &mut meshes);
-		descriptors.bind_buffer(MESH_LEVELS, &mut mesh_levels);
+		descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
+		descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
 		descriptors.bind_buffer("instance_list", &mut instance_list);
 		descriptors.bind_buffer("entry_items", &mut entry_items);
 		descriptors.bind_buffer("group_items", &mut group_items);

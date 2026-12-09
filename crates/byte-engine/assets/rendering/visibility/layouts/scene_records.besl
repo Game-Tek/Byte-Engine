@@ -13,7 +13,7 @@ View: struct {
 	far: f32,
 }
 
-// One instance the frame draws. `level` holds the index of the instance's `MeshLevel` in bits 0-23 and flags in bits
+// One instance the frame draws. `level` holds the index of the instance's `PrimitiveLod` in bits 0-23 and flags in bits
 // 24-31: bit 24 marks a double-sided material, bit 25 a deformed instance, which skinning posed or displacement moved
 // this frame, and bits 26-30 hold one plus the instance's lightmap slot, or zero when no lightmap lights it. `material`
 // holds the material table index in bits 0-15 and the first entry of the instance's dynamic material parameters in
@@ -22,7 +22,7 @@ View: struct {
 // `UNBOUNDED_DEFORMATION`. For a lightmapped instance it is the rectangle its lightmap UVs map into, as 0.16
 // fixed-point fractions of the lightmap: scale U and V in the low and high halves of `x`, offset U and V in the low
 // and high halves of `y`.
-Mesh: struct {
+MeshInstance: struct {
 	model: mat4x3f,
 	level: u32,
 	material: u32,
@@ -31,7 +31,7 @@ Mesh: struct {
 
 // One resident detail level of a primitive, which every instance that draws it shares. The records of a primitive's
 // resident levels form a chain from fine to coarse through `coarser`.
-MeshLevel: struct {
+PrimitiveLod: struct {
 	// Object-space sphere around the level's meshlets, as xyz center and w radius.
 	bounding_sphere: vec4f,
 	first_meshlet: u32,
@@ -48,42 +48,42 @@ MeshLevel: struct {
 	padding: vec2u,
 }
 
-// `MeshLevel::coarser` of a primitive's coarsest level, of a merged mesh, and of geometry with one level.
+// `PrimitiveLod::coarser` of a primitive's coarsest level, of a merged mesh, and of geometry with one level.
 NO_COARSER_LEVEL: const u32 = 4294967295;
 
-// One meshlet of a detail level. The offsets are absolute positions in the vertex-index and primitive-index buffers.
+// One meshlet of a detail level. The offsets are absolute positions in the vertex-index and meshlet triangle buffers.
 // `counts` holds the vertex count in bits 0-7 and the triangle count in bits 8-15. `cone` holds the normal cone's
 // object-space axis as three SNORM8 components in bits 0-23 and its cutoff as SNORM8 in bits 24-31; a cutoff of 127
 // never culls. `bounds` holds the bounding sphere as UNORM16 values relative to its level's sphere: center x and y in
 // `bounds.x`, center z and radius in `bounds.y`, each low half first. A center component `c` decodes to
 // `level_center + (c / 65535 * 2 - 1) * level_radius` and the radius `r` to `r / 65535 * level_radius`.
 Meshlet: struct {
-	primitive_offset: u32,
+	vertex_index_offset: u32,
 	triangle_offset: u32,
 	counts: u32,
 	cone: u32,
 	bounds: vec2u,
 }
 
-// Masks the `MeshLevel` index out of `Mesh::level`.
-MESH_LEVEL_MASK: const u32 = 8388607;
-// Masks the material table index out of `Mesh::material`.
-MESH_MATERIAL_MASK: const u32 = 65535;
-// `Mesh::level` flag of a mirroring model matrix (negative 3x3 determinant): mesh shaders swap each triangle's
+// Masks the `PrimitiveLod` index out of `MeshInstance::level`.
+MESH_INSTANCE_LEVEL_MASK: const u32 = 8388607;
+// Masks the material table index out of `MeshInstance::material`.
+MESH_INSTANCE_MATERIAL_MASK: const u32 = 65535;
+// `MeshInstance::level` flag of a mirroring model matrix (negative 3x3 determinant): mesh shaders swap each triangle's
 // winding without recomputing `dot(cross(model[0], model[1]), model[2])` per triangle.
-MESH_FLAG_MIRRORED: const u32 = 8388608;
-// `Mesh::level` flag of a double-sided material: task shaders keep its back-facing meshlets and material evaluation
+MESH_INSTANCE_FLAG_MIRRORED: const u32 = 8388608;
+// `MeshInstance::level` flag of a double-sided material: task shaders keep its back-facing meshlets and material evaluation
 // reverses the normal of its back-facing pixels.
-MESH_FLAG_DOUBLE_SIDED: const u32 = 16777216;
-// `Mesh::level` flag of a deformed instance, which skinning posed or displacement moved this frame: its vertices start
-// at `Mesh::surface.x`, and `Mesh::surface.y` bounds how far they left its level's bounds.
-MESH_FLAG_DEFORMED: const u32 = 33554432;
-// `Mesh::surface.y` of a deformed instance whose vertices may go anywhere, such as a posed skinned one, so every view
+MESH_INSTANCE_FLAG_DOUBLE_SIDED: const u32 = 16777216;
+// `MeshInstance::level` flag of a deformed instance, which skinning posed or displacement moved this frame: its vertices start
+// at `MeshInstance::surface.x`, and `MeshInstance::surface.y` bounds how far they left its level's bounds.
+MESH_INSTANCE_FLAG_DEFORMED: const u32 = 33554432;
+// `MeshInstance::surface.y` of a deformed instance whose vertices may go anywhere, such as a posed skinned one, so every view
 // keeps it and all its meshlets.
 UNBOUNDED_DEFORMATION: const u32 = 4294967295;
-// `Mesh::level` flag of an instance that isn't drawn from where the camera is: another primitive of its mesh has
+// `MeshInstance::level` flag of an instance that isn't drawn from where the camera is: another primitive of its mesh has
 // taken its place, or it hasn't taken over yet. It gets no work items. Rays still read its record.
-MESH_FLAG_HIDDEN: const u32 = 2147483648;
+MESH_INSTANCE_FLAG_HIDDEN: const u32 = 2147483648;
 // The most meshlets an instance draws for them to share task workgroups with other instances' meshlets, one work
 // item each. A larger instance takes an item for every 32 of its meshlets.
 SHARED_INSTANCE_MESHLETS: const u32 = 8;
@@ -120,7 +120,7 @@ meshlet_vertex_position_in_sphere: fn (vertex: MeshletVertex, sphere: vec4f) -> 
 }
 
 // Returns the object-space position a meshlet vertex stores within its level's sphere.
-meshlet_vertex_position: fn (vertex: MeshletVertex, level: MeshLevel) -> vec3f {
+meshlet_vertex_position: fn (vertex: MeshletVertex, level: PrimitiveLod) -> vec3f {
 	return meshlet_vertex_position_in_sphere(vertex, level.bounding_sphere);
 }
 
@@ -158,17 +158,17 @@ entry_mvp: fn (view_projection: mat4f, model: mat4x3f, sphere: vec4f, local_vert
 	return mat4f(c0, c1, c2, c3);
 }
 
-// Returns whether an instance whose `Mesh::level` word is `mesh_level` draws a meshlet whose `Meshlet::counts` word is
+// Returns whether an instance whose `MeshInstance::level` word is `instance_level` draws a meshlet whose `Meshlet::counts` word is
 // `meshlet_counts` from the meshlet vertex buffer. A deformed instance never does: its vertices are its own, which
 // skinning or displacement wrote this frame.
-draws_local_vertices: fn (mesh_level: u32, meshlet_counts: u32) -> bool {
-	return (meshlet_counts & MESHLET_LOCAL_VERTICES) != 0 && (mesh_level & MESH_FLAG_DEFORMED) == 0;
+draws_local_vertices: fn (instance_level: u32, meshlet_counts: u32) -> bool {
+	return (meshlet_counts & MESHLET_LOCAL_VERTICES) != 0 && (instance_level & MESH_INSTANCE_FLAG_DEFORMED) == 0;
 }
 
-// Returns the first vertex of an instance whose `Mesh::level` word is `mesh_level`: its own deformed range,
+// Returns the first vertex of an instance whose `MeshInstance::level` word is `instance_level`: its own deformed range,
 // `posed_vertex_base`, when it is deformed, else its level's `level_vertex_base`.
-instance_vertex_base: fn (mesh_level: u32, posed_vertex_base: u32, level_vertex_base: u32) -> u32 {
-	when (mesh_level & MESH_FLAG_DEFORMED) != 0 {
+instance_vertex_base: fn (instance_level: u32, posed_vertex_base: u32, level_vertex_base: u32) -> u32 {
+	when (instance_level & MESH_INSTANCE_FLAG_DEFORMED) != 0 {
 		true => {
 			return posed_vertex_base;
 		}
@@ -177,11 +177,11 @@ instance_vertex_base: fn (mesh_level: u32, posed_vertex_base: u32, level_vertex_
 	return level_vertex_base;
 }
 
-// Returns a triangle's meshlet vertices in the order an instance with `mesh_level` draws them. A mirroring model sets
-// `MESH_FLAG_MIRRORED` on CPU, so swapping two vertices keeps the mesh's outside facing front without computing a 3x3
+// Returns a triangle's meshlet vertices in the order an instance with `instance_level` draws them. A mirroring model sets
+// `MESH_INSTANCE_FLAG_MIRRORED` on CPU, so swapping two vertices keeps the mesh's outside facing front without computing a 3x3
 // determinant per triangle.
-instance_triangle: fn (mesh_level: u32, triangle: vec3u) -> vec3u {
-	when (mesh_level & MESH_FLAG_MIRRORED) != 0 {
+instance_triangle: fn (instance_level: u32, triangle: vec3u) -> vec3u {
+	when (instance_level & MESH_INSTANCE_FLAG_MIRRORED) != 0 {
 		true => {
 			return vec3u(triangle.x, triangle.z, triangle.y);
 		}
@@ -195,17 +195,17 @@ model_scale: fn(model: mat4x3f) -> f32 {
 	return sqrt(max(dot(model[0], model[0]), max(dot(model[1], model[1]), dot(model[2], model[2]))));
 }
 
-// Returns whether an instance whose record has `mesh_level` and `surface` is deformed without bound, as a posed skinned
+// Returns whether an instance whose record has `instance_level` and `surface` is deformed without bound, as a posed skinned
 // one is, so no view can cull it by its level's bounds.
-deformation_is_unbounded: fn (mesh_level: u32, surface: vec2u) -> bool {
-	return (mesh_level & MESH_FLAG_DEFORMED) != 0 && surface.y == UNBOUNDED_DEFORMATION;
+deformation_is_unbounded: fn (instance_level: u32, surface: vec2u) -> bool {
+	return (instance_level & MESH_INSTANCE_FLAG_DEFORMED) != 0 && surface.y == UNBOUNDED_DEFORMATION;
 }
 
-// Returns how far, in meters, the vertices of an instance whose record has `mesh_level` and `surface` may leave its
+// Returns how far, in meters, the vertices of an instance whose record has `instance_level` and `surface` may leave its
 // level's bounds: its displacement bound when displacement moved it, and zero otherwise. Test
 // `deformation_is_unbounded` first; an unbounded instance has no such distance.
-deformation_bound: fn (mesh_level: u32, surface: vec2u) -> f32 {
-	when (mesh_level & MESH_FLAG_DEFORMED) == 0 || surface.y == UNBOUNDED_DEFORMATION {
+deformation_bound: fn (instance_level: u32, surface: vec2u) -> f32 {
+	when (instance_level & MESH_INSTANCE_FLAG_DEFORMED) == 0 || surface.y == UNBOUNDED_DEFORMATION {
 		true => {
 			return 0.0;
 		}
@@ -267,7 +267,7 @@ transform_normal: fn (column0: vec3f, column1: vec3f, column2: vec3f, normal: ve
 // ID carries the work word and the lane, so readers of the ID find the meshlet through the work items.
 //
 // The task stage already read the records the work items lead to, so it hands their indices on, and a mesh stage loads
-// an entry's `Mesh`, `MeshLevel`, and `Meshlet` at once instead of following the chain from the work item again:
+// an entry's `MeshInstance`, `PrimitiveLod`, and `Meshlet` at once instead of following the chain from the work item again:
 // - words 97 to 128: each lane's instance, by lane
 // - words 129 to 320: each entry's meshlet, an index into the scene's meshlets, by entry
 // - words 321 to 512: each entry's level record, the level its view draws, by entry
@@ -491,7 +491,7 @@ vertex_clip_outcode: fn (c: vec4f) -> u8 {
 
 // Per-triangle visibility test using precomputed vertex NDC coordinates and 7-bit outcodes (computed once per vertex
 // in TGSM instead of 6x per shared vertex).
-triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, m2: u32, mesh_level: u32, viewport: vec2f) -> bool {
+triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, m2: u32, instance_level: u32, viewport: vec2f) -> bool {
 	when (m0 & m1 & m2 & 63) != 0 {
 		true => {
 			return false;
@@ -506,7 +506,7 @@ triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, 
 	}
 	// Front-facing triangles wind clockwise in Y-up NDC (`FaceWinding::Clockwise`), so their signed area `det` is negative.
 	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
-	when (mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+	when (instance_level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
 		true => {
 			when det == 0.0 {
 				true => {
@@ -546,7 +546,7 @@ triangle_ndc_is_visible: fn (p0: vec2f, p1: vec2f, p2: vec2f, m0: u32, m1: u32, 
 	return true;
 }
 
-triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewport: vec2f) -> bool {
+triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, instance_level: u32, viewport: vec2f) -> bool {
 	let m0: u32 = triangle_clip_outcode(c0);
 	let m1: u32 = triangle_clip_outcode(c1);
 	let m2: u32 = triangle_clip_outcode(c2);
@@ -567,7 +567,7 @@ triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewp
 	let p2: vec2f = vec2f(c2.x, c2.y) / c2.w;
 	// Front-facing triangles wind clockwise in Y-up NDC (`FaceWinding::Clockwise`), so their signed area `det` is negative.
 	let det: f32 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
-	when (mesh_level & MESH_FLAG_DOUBLE_SIDED) != 0 {
+	when (instance_level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
 		true => {
 			when det == 0.0 {
 				true => {

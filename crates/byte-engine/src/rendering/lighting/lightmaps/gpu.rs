@@ -51,7 +51,7 @@ use crate::rendering::pipelines::visibility::{
 	materials::material_parameters::MaterialParameters,
 	ray_tracing::HitShading,
 	layout::set_layouts,
-	layout::shader_data::{LightingData, MESH_FLAG_DOUBLE_SIDED, MaterialData, ShaderMesh},
+	layout::shader_data::{LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance},
 };
 use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
 use crate::rendering::resources::resource_loading::load_texture;
@@ -245,8 +245,8 @@ async fn scene_capacity(resources: &ResourceManager, scene: &LevelScene) -> Resu
 				let triangles = (generator.indices().len() / 3) as u32;
 				GeometryCounts {
 					vertices: generator.positions().len() as u32,
-					primitive_indices: triangles * 3,
-					triangles,
+					vertex_indices: triangles * 3,
+					meshlet_triangles: triangles,
 					meshlets: triangles,
 					levels: 1,
 					..GeometryCounts::default()
@@ -254,8 +254,8 @@ async fn scene_capacity(resources: &ResourceManager, scene: &LevelScene) -> Resu
 			}
 		};
 		total.vertices += counts.vertices;
-		total.primitive_indices += counts.primitive_indices;
-		total.triangles += counts.triangles;
+		total.vertex_indices += counts.vertex_indices;
+		total.meshlet_triangles += counts.meshlet_triangles;
 		total.meshlets += counts.meshlets;
 		total.levels += counts.levels;
 		total.skinning_vertices += counts.skinning_vertices;
@@ -264,8 +264,8 @@ async fn scene_capacity(resources: &ResourceManager, scene: &LevelScene) -> Resu
 	let capacity = GeometryCapacity {
 		vertices: total.vertices.max(1),
 		deformed_vertices: 0,
-		vertex_indices: total.primitive_indices.max(1),
-		triangles: total.triangles.max(1),
+		vertex_indices: total.vertex_indices.max(1),
+		triangles: total.meshlet_triangles.max(1),
 		meshlets: total.meshlets.max(1),
 		levels: total.levels.max(1),
 		skinning_vertices: total.skinning_vertices.max(1),
@@ -916,7 +916,7 @@ impl Bake {
 		}
 
 		// Instances: one record per primitive of every mesh entity, which hits read by their record.
-		let mut meshes = Vec::with_capacity(primitives);
+		let mut mesh_instances = Vec::with_capacity(primitives);
 		let mut traced = Vec::new();
 		for mesh in &scene.meshes {
 			let key = mesh.source.key();
@@ -930,9 +930,9 @@ impl Bake {
 			let handle = Handle::from_id(mesh.entity + 1);
 			for (primitive_index, primitive) in data.primitives.iter().enumerate() {
 				let traced_record = traced.len() as u32;
-				let mut record = ShaderMesh::new(model, primitive.material_index);
+				let mut record = ShaderMeshInstance::new(model, primitive.material_index);
 				let flags = if double_sided[primitive.material_index as usize] {
-					MESH_FLAG_DOUBLE_SIDED
+					MESH_INSTANCE_FLAG_DOUBLE_SIDED
 				} else {
 					0
 				};
@@ -941,7 +941,7 @@ impl Bake {
 				);
 				record.set_level(level.level, flags);
 				record.set_parameter_block(parameters.block(handle, primitive.material_index));
-				meshes.push(record);
+				mesh_instances.push(record);
 				traced.push(TracedPrimitive {
 					renderable: handle,
 					mesh: key,
@@ -952,8 +952,8 @@ impl Bake {
 			}
 		}
 		// A scene without primitives still binds a one-record table.
-		if meshes.is_empty() {
-			meshes.push(bytemuck::Zeroable::zeroed());
+		if mesh_instances.is_empty() {
+			mesh_instances.push(bytemuck::Zeroable::zeroed());
 		}
 
 		// Lights, as the renderer uploads them.
@@ -972,7 +972,7 @@ impl Bake {
 		}
 		lighting.write(1.0, environment_intensity, || scene.lights.iter().copied());
 
-		let meshes_buffer = upload(render, "Lightmap Bake Meshes", &meshes);
+		let mesh_instances_buffer = upload(render, "Lightmap Bake Mesh Instances", &mesh_instances);
 		let materials_buffer = upload(render, "Lightmap Bake Materials", &materials);
 		let (first, values) = parameters.take_changes(0).unwrap_or((0, &[]));
 		let mut parameter_values = vec![[0.0f32; 4]; (first + values.len()).max(1)];
@@ -992,15 +992,15 @@ impl Bake {
 		let binder = scene_layout.binder(scene_set);
 		render.write(&[
 			binder.buffer("views", unused),
-			binder.buffer("meshes", meshes_buffer),
+			binder.buffer("mesh_instances", mesh_instances_buffer),
 			binder.buffer("vertex_positions", handles.vertex_positions),
 			binder.buffer("vertex_normals", handles.vertex_normals),
 			binder.buffer("vertex_uvs", handles.vertex_uvs),
 			binder.buffer("vertex_indices", handles.vertex_indices),
 			binder.buffer("meshlet_vertices", handles.meshlet_vertices),
-			binder.buffer("primitive_indices", handles.primitive_indices),
+			binder.buffer("meshlet_triangles", handles.meshlet_triangles),
 			binder.buffer("meshlets", handles.meshlets),
-			binder.buffer("mesh_levels", handles.mesh_levels),
+			binder.buffer("primitive_lods", handles.primitive_lods),
 			binder.buffer("materials", materials_buffer),
 			binder.buffer("mesh_dispatch_work", unused),
 			binder.buffer("material_evaluations", unused),

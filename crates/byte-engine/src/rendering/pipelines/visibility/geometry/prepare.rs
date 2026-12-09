@@ -1,7 +1,7 @@
 //! Worker-side conversion of mesh sources into the exact bytes the visibility geometry buffers store.
 //!
 //! Preparation loads or generates a mesh into one leased region of the upload arena and converts attributes into
-//! the runtime formats (octahedral normals, half-float UVs, [`ShaderMeshletData`] and [`ShaderMeshLevel`] records). It
+//! the runtime formats (octahedral normals, half-float UVs, [`ShaderMeshletData`] and [`ShaderPrimitiveLod`] records). It
 //! never assigns renderer slots or buffer offsets; that happens in [`GeometryBuffers::append_mesh`], which moves the
 //! records to their place with [`PreparedMesh::place_records`].
 
@@ -21,16 +21,16 @@ use resource_management::resource::stream::StreamMut;
 use resource_management::types::{IndexStreamTypes, Stream, Streams, VertexSemantics};
 
 use super::{
-	GeometryCounts, MeshPrimitive, MeshRanges, PrimitiveLevels, SKINNING_JOINTS_STRIDE, SKINNING_NORMAL_STRIDE,
+	GeometryCounts, ResidentPrimitive, MeshRanges, LodLoad, SKINNING_JOINTS_STRIDE, SKINNING_NORMAL_STRIDE,
 	SKINNING_POSITION_STRIDE, SKINNING_WEIGHTS_STRIDE,
 };
 use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
 use crate::rendering::pipelines::visibility::layout::{
-	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshLevel, ShaderMeshletData, ShaderMeshletVertex, TRIANGLE_COUNT, VERTEX_COUNT,
+	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex, TRIANGLE_COUNT, VERTEX_COUNT,
 	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere,
 };
-use crate::rendering::pipelines::visibility::geometry::lod::{MeshLod, MeshLods};
+use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
 
 /// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
 const RESOURCE_MESHLET_STRIDE: usize = 52;
@@ -49,7 +49,7 @@ pub(crate) struct PreparedMesh {
 	pub(crate) primitives: Vec<PreparedPrimitive>,
 	pub(crate) counts: GeometryCounts,
 	pub(crate) skeleton_node_count: u32,
-	/// The mesh's skin bindings, which [`MeshPrimitive::skin`] indexes. Empty unless a held primitive is skinned.
+	/// The mesh's skin bindings, which [`ResidentPrimitive::skin`] indexes. Empty unless a held primitive is skinned.
 	pub(crate) skins: Box<[SkinBinding]>,
 }
 
@@ -63,9 +63,9 @@ pub(super) struct PreparedStreams {
 	pub(super) vertex_indices: Range<usize>,
 	/// One [`ShaderMeshletVertex`] for each vertex index, or empty when the pipeline keeps no meshlet vertices.
 	pub(super) meshlet_vertices: Range<usize>,
-	pub(super) primitive_indices: Range<usize>,
+	pub(super) meshlet_triangles: Range<usize>,
 	pub(super) meshlets: Range<usize>,
-	/// One [`ShaderMeshLevel`] per held level of every primitive.
+	/// One [`ShaderPrimitiveLod`] per held level of every primitive.
 	pub(super) levels: Range<usize>,
 	/// Present when the pipeline keeps flat triangle lists for ray tracing.
 	pub(super) flat_triangles: Option<Range<usize>>,
@@ -74,7 +74,7 @@ pub(super) struct PreparedStreams {
 /// The `PreparedPrimitive` struct is one primitive's record and where its elements lie in the prepared streams.
 pub(crate) struct PreparedPrimitive {
 	/// `material_index` and `skinning_source_vertex_offset` are finalized by [`GeometryBuffers::append_mesh`].
-	pub(crate) primitive: MeshPrimitive,
+	pub(crate) primitive: ResidentPrimitive,
 	/// The primitive's elements of each prepared stream, so it can be placed apart from the rest of the mesh. Its
 	/// level bases count from the start of the prepared streams, like these ranges.
 	pub(crate) elements: MeshRanges,
@@ -120,7 +120,7 @@ impl PreparedMesh {
 		}
 		// Validation proved every index fits in 16 bits.
 		let indices = indices.iter().map(|&index| index as u16).collect::<Vec<_>>();
-		let (vertex_indices, primitive_indices, meshlets, level) = build_generated_meshlets(&indices, &positions);
+		let (vertex_indices, meshlet_triangles, meshlets, level) = build_generated_meshlets(&indices, &positions);
 
 		let mut cursor = 0;
 		let streams = PreparedStreams {
@@ -130,9 +130,9 @@ impl PreparedMesh {
 			lightmap_uvs: take_range(&mut cursor, uvs.len() * VERTEX_LIGHTMAP_UV_BUFFER_STRIDE as usize),
 			vertex_indices: take_range(&mut cursor, vertex_indices.len() * VERTEX_INDEX_STRIDE),
 			meshlet_vertices: take_meshlet_vertices(&mut cursor, vertex_indices.len(), meshlet_vertices),
-			primitive_indices: take_range(&mut cursor, primitive_indices.len() * 3),
+			meshlet_triangles: take_range(&mut cursor, meshlet_triangles.len() * 3),
 			meshlets: take_range(&mut cursor, meshlets.len() * std::mem::size_of::<ShaderMeshletData>()),
-			levels: take_range(&mut cursor, std::mem::size_of::<ShaderMeshLevel>()),
+			levels: take_range(&mut cursor, std::mem::size_of::<ShaderPrimitiveLod>()),
 			// A generated mesh is one primitive whose triangle list is already flat.
 			flat_triangles: flat_triangles.then(|| take_range(&mut cursor, indices.len() * VERTEX_INDEX_STRIDE)),
 		};
@@ -170,7 +170,7 @@ impl PreparedMesh {
 			None => lightmap_destination.as_flattened_mut().fill(0),
 		}
 		backing[streams.vertex_indices.clone()].copy_from_slice(bytemuck::cast_slice(&vertex_indices));
-		backing[streams.primitive_indices.clone()].copy_from_slice(bytemuck::cast_slice(&primitive_indices));
+		backing[streams.meshlet_triangles.clone()].copy_from_slice(bytemuck::cast_slice(&meshlet_triangles));
 		backing[streams.meshlets.clone()].copy_from_slice(bytemuck::cast_slice(&meshlets));
 		backing[streams.levels.clone()].copy_from_slice(bytemuck::bytes_of(&level));
 		if let Some(range) = &streams.flat_triangles {
@@ -183,17 +183,17 @@ impl PreparedMesh {
 			staging,
 			streams,
 			primitives: vec![PreparedPrimitive {
-				primitive: MeshPrimitive {
-					lods: MeshLods::single(meshlets.len() as u32, positions.len() as u32),
+				primitive: ResidentPrimitive {
+					lods: ResidentLods::single(meshlets.len() as u32, positions.len() as u32),
 					bounding_sphere: level.bounding_sphere,
 					vertex_count: positions.len() as u32,
 					flat_triangle_count,
-					..MeshPrimitive::default()
+					..ResidentPrimitive::default()
 				},
 				elements: MeshRanges {
 					vertices: 0..positions.len() as u32,
-					primitive_indices: 0..vertex_indices.len() as u32,
-					triangles: 0..primitive_indices.len() as u32,
+					vertex_indices: 0..vertex_indices.len() as u32,
+					meshlet_triangles: 0..meshlet_triangles.len() as u32,
 					meshlets: 0..meshlets.len() as u32,
 					levels: 0..1,
 					..MeshRanges::default()
@@ -202,8 +202,8 @@ impl PreparedMesh {
 			}],
 			counts: GeometryCounts {
 				vertices: positions.len() as u32,
-				primitive_indices: vertex_indices.len() as u32,
-				triangles: primitive_indices.len() as u32,
+				vertex_indices: vertex_indices.len() as u32,
+				meshlet_triangles: meshlet_triangles.len() as u32,
 				meshlets: meshlets.len() as u32,
 				levels: 1,
 				skinning_vertices: 0,
@@ -351,8 +351,8 @@ impl PreparedMesh {
 	pub(crate) fn place_records(&mut self, elements: &MeshRanges, placed: &MeshRanges, coarsest: u32) {
 		let shift = |from: &Range<u32>, to: &Range<u32>| to.start.wrapping_sub(from.start);
 		let (vertex_indices, triangles) = (
-			shift(&elements.primitive_indices, &placed.primitive_indices),
-			shift(&elements.triangles, &placed.triangles),
+			shift(&elements.vertex_indices, &placed.vertex_indices),
+			shift(&elements.meshlet_triangles, &placed.meshlet_triangles),
 		);
 		let (meshlets, vertices, levels) = (
 			shift(&elements.meshlets, &placed.meshlets),
@@ -371,11 +371,11 @@ impl PreparedMesh {
 			record.copy_from_slice(bytemuck::bytes_of(&meshlet));
 		}
 
-		const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderMeshLevel>();
+		const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
 		let records = &mut bytes[self.streams.levels.clone()][elements.levels.start as usize * LEVEL_STRIDE..]
 			[..elements.levels.len() * LEVEL_STRIDE];
 		for record in records.as_chunks_mut::<LEVEL_STRIDE>().0 {
-			let mut level: ShaderMeshLevel = bytemuck::pod_read_unaligned(record);
+			let mut level: ShaderPrimitiveLod = bytemuck::pod_read_unaligned(record);
 			level.first_meshlet = level.first_meshlet.wrapping_add(meshlets);
 			level.vertex_base = level.vertex_base.wrapping_add(vertices);
 			// A link inside the elements moves with them, and the one that leaves them names `coarsest`.
@@ -409,9 +409,9 @@ pub(crate) enum PreparedLevels<'a> {
 	Coarsest,
 	/// Each primitive's full-detail level, with every vertex. The lightmap bake traces and rasterizes it.
 	Finest,
-	/// For each listed primitive, in ascending primitive order, its levels from [`PrimitiveLevels::finest`] down to,
+	/// For each listed primitive, in ascending primitive order, its levels from [`LodLoad::finest`] down to,
 	/// but not including, its coarsest. Nothing of an unlisted primitive.
-	Finer(&'a [PrimitiveLevels]),
+	Finer(&'a [LodLoad]),
 }
 
 impl PreparedLevels<'_> {
@@ -451,8 +451,8 @@ const VERTEX_SEMANTICS: [VertexSemantics; 4] = [
 ];
 /// Meshlet streams the visibility format reads, in the order each level loads them.
 const MESHLET_STREAMS: [Streams; 3] = [
-	Streams::Indices(IndexStreamTypes::Vertices),
-	Streams::Indices(IndexStreamTypes::Meshlets),
+	Streams::Indices(IndexStreamTypes::VertexIndices),
+	Streams::Indices(IndexStreamTypes::MeshletTriangles),
 	Streams::Meshlets,
 ];
 
@@ -465,7 +465,7 @@ macro_rules! level_stream_names {
 			concat!("level[", $level, "].Vertex.UV"),
 			concat!("level[", $level, "].Vertex.LightmapUV"),
 			concat!("level[", $level, "].VertexIndices"),
-			concat!("level[", $level, "].MeshletIndices"),
+			concat!("level[", $level, "].MeshletTriangles"),
 			concat!("level[", $level, "].Meshlets"),
 			concat!("level[", $level, "].LevelPositions"),
 		]),*]
@@ -548,7 +548,7 @@ impl ResourcePlan {
 						.stream(stream_type, level as u8)
 						.map_or(Some(0), |stream| stream_count(stream, name, stride))
 				};
-				counts.primitive_indices += count(MESHLET_STREAMS[0], "meshlet vertex-index", VERTEX_INDEX_STRIDE)? as u32;
+				counts.vertex_indices += count(MESHLET_STREAMS[0], "meshlet vertex-index", VERTEX_INDEX_STRIDE)? as u32;
 				let triangle_indices = count(MESHLET_STREAMS[1], "meshlet triangle-index", 1)?;
 				if !triangle_indices.is_multiple_of(3) {
 					log::error!(
@@ -556,7 +556,7 @@ impl ResourcePlan {
 					);
 					return None;
 				}
-				counts.triangles += (triangle_indices / 3) as u32;
+				counts.meshlet_triangles += (triangle_indices / 3) as u32;
 				counts.meshlets += count(MESHLET_STREAMS[2], "meshlet", RESOURCE_MESHLET_STRIDE)? as u32;
 				if levels.traced(level, primitive.lods.len()) && primitive.skin.is_none() {
 					flat_triangle_bound += triangle_indices / 3;
@@ -638,14 +638,14 @@ impl ResourcePlan {
 			normals: take_range(&mut cursor, vertices * VERTEX_NORMAL_BUFFER_STRIDE as usize),
 			uvs: take_range(&mut cursor, vertices * VERTEX_UV_BUFFER_STRIDE as usize),
 			lightmap_uvs: take_range(&mut cursor, vertices * VERTEX_LIGHTMAP_UV_BUFFER_STRIDE as usize),
-			vertex_indices: take_range(&mut cursor, counts.primitive_indices as usize * VERTEX_INDEX_STRIDE),
-			meshlet_vertices: take_meshlet_vertices(&mut cursor, counts.primitive_indices as usize, meshlet_vertices),
-			primitive_indices: take_range(&mut cursor, counts.triangles as usize * 3),
+			vertex_indices: take_range(&mut cursor, counts.vertex_indices as usize * VERTEX_INDEX_STRIDE),
+			meshlet_vertices: take_meshlet_vertices(&mut cursor, counts.vertex_indices as usize, meshlet_vertices),
+			meshlet_triangles: take_range(&mut cursor, counts.meshlet_triangles as usize * 3),
 			meshlets: take_range(
 				&mut cursor,
 				counts.meshlets as usize * std::mem::size_of::<ShaderMeshletData>(),
 			),
-			levels: take_range(&mut cursor, counts.levels as usize * std::mem::size_of::<ShaderMeshLevel>()),
+			levels: take_range(&mut cursor, counts.levels as usize * std::mem::size_of::<ShaderPrimitiveLod>()),
 			flat_triangles: (flat_triangles && !matches!(levels, PreparedLevels::Finer(_)))
 				.then(|| take_range(&mut cursor, flat_triangle_bound * 6)),
 		};
@@ -724,13 +724,13 @@ impl ResourcePlan {
 			let flat_start = flat as u32;
 			let (primitive_vertex_index, primitive_triangle, primitive_meshlet, primitive_level) =
 				(vertex_index, triangle, meshlet, level_record);
-			let mut lods = [MeshLod::default(); MAX_PRIMITIVE_LODS];
+			let mut lods = [ResidentLod::default(); MAX_PRIMITIVE_LODS];
 			for (level, lod) in primitive.lods.iter().enumerate() {
-				lods[level] = MeshLod {
+				lods[level] = ResidentLod {
 					meshlet_count: lod.meshlet_count,
 					vertex_count: lod.vertex_count,
 					error: lod.error,
-					..MeshLod::default()
+					..ResidentLod::default()
 				};
 			}
 			let slice = |stream_type, level: usize, base: &Range<usize>| -> Option<Range<usize>> {
@@ -842,7 +842,7 @@ impl ResourcePlan {
 				let vertex_index_start = vertex_index;
 				let triangle_start = triangle;
 				const RUNTIME_MESHLET_STRIDE: usize = std::mem::size_of::<ShaderMeshletData>();
-				const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderMeshLevel>();
+				const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
 				let resource_records = source[records.clone()].as_chunks::<RESOURCE_MESHLET_STRIDE>().0;
 				// The level's sphere comes first, since each meshlet stores its sphere within it.
 				let bounding_sphere = level_sphere(sphere_around(
@@ -867,10 +867,10 @@ impl ResourcePlan {
 				}
 				output[rebase(&streams.vertex_indices)][vertex_index_start * VERTEX_INDEX_STRIDE..][..vertex_indices.len()]
 					.copy_from_slice(&source[vertex_indices.clone()]);
-				output[rebase(&streams.primitive_indices)][triangle_start * 3..][..triangles.len()]
+				output[rebase(&streams.meshlet_triangles)][triangle_start * 3..][..triangles.len()]
 					.copy_from_slice(&source[triangles.clone()]);
 				let vertex_base = level_bases[level];
-				let record = ShaderMeshLevel {
+				let record = ShaderPrimitiveLod {
 					bounding_sphere,
 					first_meshlet: first_meshlet as u32,
 					meshlet_count: (meshlet - first_meshlet) as u32,
@@ -889,7 +889,7 @@ impl ResourcePlan {
 				};
 				output[rebase(&streams.levels)][level_record * LEVEL_STRIDE..][..LEVEL_STRIDE]
 					.copy_from_slice(bytemuck::bytes_of(&record));
-				lods[level] = MeshLod {
+				lods[level] = ResidentLod {
 					level: level_record as u32,
 					vertex_base,
 					resident: true,
@@ -925,9 +925,9 @@ impl ResourcePlan {
 			};
 			let skinned = skinning.is_some();
 			primitives.push(PreparedPrimitive {
-				primitive: MeshPrimitive {
+				primitive: ResidentPrimitive {
 					material_index: 0,
-					lods: MeshLods::new(&lods[..primitive.lods.len()]).replaced_at(primitive.replaced_at),
+					lods: ResidentLods::new(&lods[..primitive.lods.len()]).replaced_at(primitive.replaced_at),
 					bounding_sphere: primitive.bounding_sphere,
 					vertex_offset: vertex_base,
 					vertex_count: vertex as u32 - vertex_base,
@@ -939,8 +939,8 @@ impl ResourcePlan {
 				},
 				elements: MeshRanges {
 					vertices: vertex_base..vertex as u32,
-					primitive_indices: primitive_vertex_index as u32..vertex_index as u32,
-					triangles: primitive_triangle as u32..triangle as u32,
+					vertex_indices: primitive_vertex_index as u32..vertex_index as u32,
+					meshlet_triangles: primitive_triangle as u32..triangle as u32,
 					meshlets: primitive_meshlet as u32..meshlet as u32,
 					levels: primitive_level as u32..level_record as u32,
 					..MeshRanges::default()
@@ -993,19 +993,19 @@ fn take_meshlet_vertices(cursor: &mut usize, vertex_indices: usize, kept: bool) 
 /// Each meshlet vertex takes the position and UV of the vertex its index names, with the position stored within its
 /// level's sphere. The records count from the start of the prepared streams, as they do until the mesh is placed.
 fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
-	const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderMeshLevel>();
+	const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
 	const MESHLET_STRIDE: usize = std::mem::size_of::<ShaderMeshletData>();
 	const VERTEX_STRIDE: usize = std::mem::size_of::<ShaderMeshletVertex>();
 	if streams.meshlet_vertices.is_empty() {
 		return;
 	}
 	for level in 0..streams.levels.len() / LEVEL_STRIDE {
-		let level: ShaderMeshLevel =
+		let level: ShaderPrimitiveLod =
 			bytemuck::pod_read_unaligned(&backing[streams.levels.start + level * LEVEL_STRIDE..][..LEVEL_STRIDE]);
 		for meshlet in level.first_meshlet..level.first_meshlet + level.meshlet_count {
 			let record = streams.meshlets.start + meshlet as usize * MESHLET_STRIDE;
 			let meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(&backing[record..][..MESHLET_STRIDE]);
-			for entry in meshlet.primitive_offset..meshlet.primitive_offset + meshlet.vertex_count() {
+			for entry in meshlet.vertex_index_offset..meshlet.vertex_index_offset + meshlet.vertex_count() {
 				let entry = entry as usize;
 				let index: [u8; VERTEX_INDEX_STRIDE] = bytemuck::pod_read_unaligned(
 					&backing[streams.vertex_indices.start + entry * VERTEX_INDEX_STRIDE..][..VERTEX_INDEX_STRIDE],
@@ -1073,18 +1073,18 @@ const RESOURCE_SPHERE_OFFSET: usize = 4;
 const RESOURCE_CONE_CUTOFF_OFFSET: usize = 20;
 const RESOURCE_CONE_AXIS_OFFSET: usize = 36;
 
-/// Decodes one baked meshlet record into the runtime record whose indices start at `primitive_offset` and
+/// Decodes one baked meshlet record into the runtime record whose indices start at `vertex_index_offset` and
 /// `triangle_offset`, with its sphere stored within `level_sphere`, without assuming the resource stream is aligned.
 fn read_resource_meshlet(
 	bytes: &[u8],
-	primitive_offset: u32,
+	vertex_index_offset: u32,
 	triangle_offset: u32,
 	level_sphere: [f32; 4],
 ) -> ShaderMeshletData {
 	let [axis_x, axis_y, axis_z, _] = read_vec4(bytes, RESOURCE_CONE_AXIS_OFFSET);
 	let [.., cutoff] = read_vec4(bytes, RESOURCE_CONE_CUTOFF_OFFSET);
 	ShaderMeshletData::new(
-		primitive_offset,
+		vertex_index_offset,
 		triangle_offset,
 		[bytes[0], bytes[1]],
 		read_vec4(bytes, RESOURCE_SPHERE_OFFSET),
@@ -1109,13 +1109,13 @@ fn read_f32(bytes: &[u8], offset: usize) -> f32 {
 fn build_generated_meshlets(
 	indices: &[u16],
 	positions: &[(f32, f32, f32)],
-) -> (Vec<u16>, Vec<[u8; 3]>, Vec<ShaderMeshletData>, ShaderMeshLevel) {
+) -> (Vec<u16>, Vec<[u8; 3]>, Vec<ShaderMeshletData>, ShaderPrimitiveLod) {
 	debug_assert!(
 		indices.len().is_multiple_of(3),
 		"Generated mesh indices are not a triangle list. The most likely cause is that validate_triangle_indices was skipped."
 	);
 	let mut vertex_indices = Vec::new();
-	let mut primitive_indices = Vec::new();
+	let mut triangles = Vec::new();
 	// Each meshlet's offsets, counts, and object-space sphere, encoded once the level's sphere is known.
 	let mut meshlets = Vec::<([u32; 2], [u8; 2], [f32; 4])>::new();
 	let mut meshlet_vertices = Vec::<u16>::new();
@@ -1125,7 +1125,7 @@ fn build_generated_meshlets(
 			return;
 		}
 		meshlets.push((
-			[vertex_indices.len() as u32, primitive_indices.len() as u32],
+			[vertex_indices.len() as u32, triangles.len() as u32],
 			[meshlet_vertices.len() as u8, meshlet_triangles.len() as u8],
 			// A conservative object-space bounding sphere around the meshlet's vertices.
 			sphere_around(meshlet_vertices.iter().map(|&index| {
@@ -1134,7 +1134,7 @@ fn build_generated_meshlets(
 			})),
 		));
 		vertex_indices.append(meshlet_vertices);
-		primitive_indices.append(meshlet_triangles);
+		triangles.append(meshlet_triangles);
 	};
 
 	for triangle in indices.as_chunks::<3>().0 {
@@ -1155,18 +1155,18 @@ fn build_generated_meshlets(
 	flush(&mut meshlet_vertices, &mut meshlet_triangles);
 
 	let bounding_sphere = level_sphere(sphere_around(meshlets.iter().map(|(_, _, sphere)| *sphere)));
-	let level = ShaderMeshLevel {
+	let level = ShaderPrimitiveLod {
 		bounding_sphere,
 		meshlet_count: meshlets.len() as u32,
 		caster_radius: bounding_sphere[3],
-		..ShaderMeshLevel::default()
+		..ShaderPrimitiveLod::default()
 	};
 	// Generated meshes compute no normal cones, so a cutoff past one keeps every meshlet.
 	let meshlets = meshlets
 		.into_iter()
-		.map(|([primitive_offset, triangle_offset], counts, sphere)| {
+		.map(|([vertex_index_offset, triangle_offset], counts, sphere)| {
 			ShaderMeshletData::new(
-				primitive_offset,
+				vertex_index_offset,
 				triangle_offset,
 				counts,
 				sphere,
@@ -1176,7 +1176,7 @@ fn build_generated_meshlets(
 			)
 		})
 		.collect();
-	(vertex_indices, primitive_indices, meshlets, level)
+	(vertex_indices, triangles, meshlets, level)
 }
 
 /// Returns a sphere, as xyz center and w radius, that contains every sphere in `spheres`. Points are spheres of radius
@@ -1438,7 +1438,7 @@ mod tests {
 	}
 
 	/// Every level of the square's only primitive but its coarsest.
-	const FINER: [PrimitiveLevels; 1] = [PrimitiveLevels {
+	const FINER: [LodLoad; 1] = [LodLoad {
 		primitive: 0,
 		finest: 0,
 		coarsest: NO_COARSER_LEVEL,
@@ -1446,7 +1446,7 @@ mod tests {
 	}];
 
 	/// Reads the level records of `prepared` as they are in its staging lease.
-	fn level_records(prepared: &PreparedMesh) -> Vec<ShaderMeshLevel> {
+	fn level_records(prepared: &PreparedMesh) -> Vec<ShaderPrimitiveLod> {
 		bytemuck::pod_collect_to_vec(&prepared.staging.bytes()[prepared.streams.levels.clone()])
 	}
 
@@ -1487,7 +1487,7 @@ mod tests {
 			let positions: Vec<[f32; 3]> = bytemuck::pod_collect_to_vec(&bytes[streams.positions.clone()]);
 			let normals: Vec<[u16; 2]> = bytemuck::pod_collect_to_vec(&bytes[streams.normals.clone()]);
 			let uvs: Vec<[u8; 4]> = bytemuck::pod_collect_to_vec(&bytes[streams.uvs.clone()]);
-			let records: Vec<ShaderMeshLevel> = bytemuck::pod_collect_to_vec(&bytes[streams.levels.clone()]);
+			let records: Vec<ShaderPrimitiveLod> = bytemuck::pod_collect_to_vec(&bytes[streams.levels.clone()]);
 			// Finer holds every level but the coarsest, finest first.
 			assert_eq!(records.len(), lods.len() - 1);
 
@@ -1565,7 +1565,7 @@ mod tests {
 	fn meshlet_vertices_repeat_each_meshlets_vertices_in_its_own_order() {
 		prepared_sphere(true, |prepared| {
 			let (bytes, streams) = (prepared.staging.bytes(), &prepared.streams);
-			let level: ShaderMeshLevel = bytemuck::pod_read_unaligned(&bytes[streams.levels.clone()]);
+			let level: ShaderPrimitiveLod = bytemuck::pod_read_unaligned(&bytes[streams.levels.clone()]);
 			let [cx, cy, cz, radius] = level.bounding_sphere;
 			let meshlets: Vec<ShaderMeshletData> = bytemuck::pod_collect_to_vec(&bytes[streams.meshlets.clone()]);
 			let indices: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes[streams.vertex_indices.clone()]);
@@ -1580,7 +1580,7 @@ mod tests {
 			let tolerance = radius / 65535.0 * 1.01;
 			for meshlet in &meshlets {
 				assert_ne!(meshlet.counts & MESHLET_LOCAL_VERTICES, 0);
-				for entry in meshlet.primitive_offset..meshlet.primitive_offset + meshlet.vertex_count() {
+				for entry in meshlet.vertex_index_offset..meshlet.vertex_index_offset + meshlet.vertex_count() {
 					let (vertex, source) = (local[entry as usize], indices[entry as usize] as usize);
 					let [x, y, z] = [
 						vertex.position[0] & 0xFFFF,

@@ -231,7 +231,7 @@ impl VisibilityPipelineManager {
 
 	/// Gives every resident instance the rectangle the resident lightmap holds for it, after the lightmap changed.
 	pub(super) fn refresh_instance_lightmaps(&mut self) {
-		for entity in self.scene.render_entities.iter_mut() {
+		for entity in self.scene.scene_mesh_instances.iter_mut() {
 			entity.lightmap = self.lightmaps.instance(entity.handle, entity.primitive);
 		}
 		self.instances_changed();

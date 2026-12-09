@@ -1,0 +1,64 @@
+// The fragment stage of emissive systems with a flipbook. The flipbook frame is premultiplied, so its color times the
+// particle's light adds to the scene, and its alpha times the opacity hides what is behind the particle. It tests the
+// scene's depth without writing it.
+//
+// The `.particles` bake reads this file and fills in the hooks below with the system's flipbook and softness.
+
+use ::byte_engine::rendering::particles::layouts::*;
+
+// A stage numbers its bindings from 0, so the fragment declares the draw's shared bindings before its own.
+frame: descriptor<{ type: ParticleFrame, binding: 0, access: read }>;
+particles: descriptor<{ type: Particle[], binding: 1, access: read }>;
+views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
+// The sink's scene depth. Only soft systems reach it.
+depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+flipbook: descriptor<{ type: Texture2DArray, binding: 4, access: read }>;
+
+push_constant: push_constant {
+	view: u32,
+}
+
+// Soft particles (Lorach, "Soft Particles", NVIDIA 2007): returns how much of a particle at `view_depth` shows at
+// `pixel`, which falls to 0 as the scene surface behind the pixel comes within `1 / inverse_softness` of it, instead
+// of the depth test cutting the particle along a line.
+soft_fade: fn (pixel: vec2u, view_depth: f32, inverse_softness: f32) -> f32 {
+	let view: ParticleView = views[push_constant.view];
+	let scene_depth: f32 = view.depth_unprojection.x / (fetch(depth, pixel).x + view.depth_unprojection.y);
+	return clamp((scene_depth - view_depth) * inverse_softness, 0.0, 1.0);
+}
+
+// Returns flipbook layer `layer` at `uv`.
+one_frame: fn (uv: vec2f, layer: u32) -> vec4f {
+	return sample(flipbook[layer], uv);
+}
+
+// Returns the mix of flipbook layers `first` and `second` at `uv`, `blend` of the way to the second.
+blended_frames: fn (uv: vec2f, first: u32, second: u32, blend: f32) -> vec4f {
+	return mix(sample(flipbook[first], uv), sample(flipbook[second], uv), blend);
+}
+
+// Hooks. Each body is one `return`, which the bake replaces with the system's flipbook and softness.
+
+// The premultiplied color the flipbook shows at `uv`, between layers `first` and `second`.
+frame_color: fn (uv: vec2f, first: u32, second: u32, blend: f32) -> vec4f {
+	return one_frame(uv, first);
+}
+
+// How much of what is behind the particle the frame's alpha hides.
+opacity: fn () -> f32 {
+	return 1.0;
+}
+
+// How much of a particle at `view_depth` shows in front of the scene at `pixel`.
+fade: fn (pixel: vec2u, view_depth: f32) -> f32 {
+	return 1.0;
+}
+
+main: fn (input: StageInput, pipeline_input: interface { radiance: vec3f, uv: vec2f, view_depth: f32, first_layer: u32, second_layer: u32, frame_blend: f32 }) -> output { color_attachment: vec4f } {
+	// The quad's corners run from -1 to 1 with y up; the frame's rows run down.
+	let uv: vec2f = vec2f(pipeline_input.uv.x * 0.5 + 0.5, 0.5 - pipeline_input.uv.y * 0.5);
+	let shown: vec4f = frame_color(uv, pipeline_input.first_layer, pipeline_input.second_layer, pipeline_input.frame_blend);
+	let radiance: vec3f = pipeline_input.radiance * vec3f(shown.x, shown.y, shown.z);
+	let color: vec4f = vec4f(radiance.x, radiance.y, radiance.z, shown.w * opacity());
+	return { color_attachment: color * fade(input.pixel, pipeline_input.view_depth) };
+}

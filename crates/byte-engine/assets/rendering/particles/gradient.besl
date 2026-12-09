@@ -1,0 +1,10 @@
+// Emissive `color` gradients. A gradient is its first stop's color plus one segment per pair of stops. Stop ages
+// increase, so before a segment starts it adds nothing and after it ends it adds its whole change: the sum is the
+// linear interpolation between the two stops `age` falls between, the first color before the first stop, and the last
+// color after the last.
+
+// Returns the part of `change`, the color from one stop to the next, that `age` has reached. The segment starts at
+// `start` and spans `1 / inverse_span`.
+gradient_segment: fn (age: f32, start: f32, inverse_span: f32, change: vec3f) -> vec3f {
+	return change * clamp((age - start) * inverse_span, 0.0, 1.0);
+}

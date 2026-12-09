@@ -1,0 +1,8 @@
+// The fragment stage of lit systems in sinks that write motion. Lit particles are opaque, and the vertex stage already
+// lit the whole flat quad and placed it a frame earlier, so the fragment only writes that light and that motion. It
+// has no hooks.
+
+main: fn (pipeline_input: interface { radiance: vec3f, uv: vec2f, motion: vec2f }) -> output { color_attachment: vec4f, motion: vec2f } {
+	let radiance: vec3f = pipeline_input.radiance;
+	return { color_attachment: vec4f(radiance.x, radiance.y, radiance.z, 1.0), motion: pipeline_input.motion };
+}

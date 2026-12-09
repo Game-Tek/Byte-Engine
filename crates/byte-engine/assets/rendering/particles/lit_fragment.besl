@@ -1,0 +1,7 @@
+// The fragment stage of lit systems. Lit particles are opaque, and the vertex stage already lit the whole flat quad,
+// so the fragment only writes that light. It has no hooks.
+
+main: fn (pipeline_input: interface { radiance: vec3f, uv: vec2f }) -> output { color_attachment: vec4f } {
+	let radiance: vec3f = pipeline_input.radiance;
+	return { color_attachment: vec4f(radiance.x, radiance.y, radiance.z, 1.0) };
+}

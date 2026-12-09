@@ -1,0 +1,72 @@
+// The `chip` shape: a flat square that tumbles about a random axis and is lit as one surface.
+
+use ::byte_engine::rendering::particles::layouts::*;
+use ::byte_engine::rendering::particles::random::*;
+
+// What a chip keeps for its whole life, drawn from its particle's random byte however the simulation repacks it.
+Chip: struct {
+	axis: vec3f,
+	start_angle: f32,
+	rate: f32,
+	edge: f32,
+}
+
+// Where a chip's corner is, and the chip's edge directions there.
+ChipPose: struct {
+	right: vec3f,
+	up: vec3f,
+	world_position: vec3f,
+}
+
+// Returns the chip of the particle whose random byte is `random`, with an edge between `size.x` and `size.y` and a
+// tumble between `spin.x` and `spin.y` radians per second.
+chip: fn (random: u32, size: vec2f, spin: vec2f) -> Chip {
+	let key: u32 = hash(random);
+	let axis_z: f32 = 1.0 - 2.0 * unit(hash(key + 2));
+	let axis_around: vec2f = sincos(6.2831853 * unit(hash(key + 3)));
+	let axis_ring: f32 = sqrt(max(1.0 - axis_z * axis_z, 0.0));
+	let axis: vec3f = vec3f(axis_ring * axis_around.y, axis_ring * axis_around.x, axis_z);
+	return Chip(axis, 6.2831853 * unit(hash(key + 4)), mix(spin.x, spin.y, unit(hash(key + 1))), mix(size.x, size.y, unit(key)));
+}
+
+// Turns `value` about the unit `axis` by the angle whose sine and cosine `turn` holds, by Rodrigues' formula.
+rotate: fn (value: vec3f, axis: vec3f, turn: vec2f) -> vec3f {
+	return value * turn.y + cross(axis, value) * turn.x + axis * (dot(axis, value) * (1.0 - turn.y));
+}
+
+// Returns the pose of `corner` of `chip` centered at `center`, after `seconds` of tumble, scaled by `scale`.
+chip_pose: fn (chip: Chip, corner: vec2f, center: vec3f, seconds: f32, scale: f32) -> ChipPose {
+	let edge: f32 = chip.edge * scale;
+	let turn: vec2f = sincos(chip.start_angle + chip.rate * seconds);
+	let right: vec3f = rotate(vec3f(1.0, 0.0, 0.0), chip.axis, turn);
+	let up: vec3f = rotate(vec3f(0.0, 1.0, 0.0), chip.axis, turn);
+	return ChipPose(right, up, center + right * (edge * (corner.x - 0.5)) + up * (edge * (corner.y - 0.5)));
+}
+
+// The `shrink` value: a chip keeps its size until its last `1 / inverse_time` seconds of life, then shrinks to nothing.
+// `life` is the particle's life left, from 1 to 0.
+shrink_by: fn (life: f32, inverse_time: f32) -> f32 {
+	return clamp(life * inverse_time, 0.0, 1.0);
+}
+
+// Returns the normal of `pose` that faces the camera. A chip is flat, so one normal lights all of it, and both faces
+// are lit as the face the camera sees.
+chip_normal: fn (pose: ChipPose, to_camera: vec3f) -> vec3f {
+	let normal: vec3f = normalize(cross(pose.right, pose.up));
+	when dot(normal, to_camera) < 0.0 {
+		true => {
+			return vec3f(0.0, 0.0, 0.0) - normal;
+		}
+		false => {}
+	}
+	return normal;
+}
+
+// Returns the light a chip of `albedo` facing `normal` reflects: Lambertian reflection of the view's sun, unshadowed,
+// and of `environment`, the environment's irradiance over pi toward `normal`.
+chip_light: fn (normal: vec3f, view: ParticleView, environment: vec4f, albedo: vec3f) -> vec3f {
+	let sun_direction: vec3f = vec3f(view.sun_direction.x, view.sun_direction.y, view.sun_direction.z);
+	let sun: vec3f = vec3f(view.sun_illuminance.x, view.sun_illuminance.y, view.sun_illuminance.z)
+		* (max(dot(normal, sun_direction), 0.0) * 0.3183099);
+	return albedo * (sun + vec3f(environment.x, environment.y, environment.z));
+}

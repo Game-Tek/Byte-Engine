@@ -1,0 +1,66 @@
+// The vertex stage of lit systems in sinks that write motion. It draws and lights each chip as `lit_vertex.besl`
+// does, and also places it again where it was a frame earlier, for the corner's motion in render pixels.
+//
+// The `.particles` bake reads this file and fills in the hooks below with the system's chip and albedo.
+
+use ::byte_engine::rendering::particles::layouts::*;
+use ::byte_engine::rendering::particles::draw::*;
+use ::byte_engine::rendering::particles::chips::*;
+
+frame: descriptor<{ type: ParticleFrame, binding: 0, access: read }>;
+particles: descriptor<{ type: Particle[], binding: 1, access: read }>;
+views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
+// The environment's irradiance over pi, which the scene background generates.
+irradiance: descriptor<{ type: TextureCube, binding: 3, access: read }>;
+
+push_constant: push_constant {
+	view: u32,
+}
+
+// Hooks. Each body is one `return`, which the bake replaces with the system's chip and albedo.
+
+// The smallest and largest chip edge.
+chip_size: fn () -> vec2f {
+	return vec2f(0.0, 0.0);
+}
+
+// The slowest and fastest tumble, in radians per second.
+chip_spin: fn () -> vec2f {
+	return vec2f(0.0, 0.0);
+}
+
+// How much of its size a chip with `life` left keeps.
+shrink: fn (life: f32) -> f32 {
+	return 1.0;
+}
+
+// The fraction of light a chip reflects.
+albedo: fn () -> vec3f {
+	return vec3f(0.0, 0.0, 0.0);
+}
+
+main: fn (input: StageInput) -> interface { position: vec4f, radiance: vec3f, uv: vec2f, motion: vec2f } {
+	let view: ParticleView = views[push_constant.view];
+	let particle: Particle = particles[frame.side * frame.capacity + input.vertex_index / 6];
+	let corner: vec2f = quad_corner(input.vertex_index);
+	let to_camera: vec3f = view.camera_position - particle.position;
+	let tumble: Chip = chip((particle.packed >> 8) & 255, chip_size(), chip_spin());
+	// Seconds lived are the life lost so far over the life lost per second.
+	let decay: f32 = aging_rate(particle.packed);
+	let seconds: f32 = (1.0 - particle.life) / decay;
+	let pose: ChipPose = chip_pose(tumble, corner, particle.position, seconds, shrink(particle.life));
+	let position: vec4f = view.view_projection * vec4f(pose.world_position.x, pose.world_position.y, pose.world_position.z, 1.0);
+	let normal: vec3f = chip_normal(pose, to_camera);
+	let color: vec3f = chip_light(normal, view, texture_lod(irradiance, normal, 0.0), albedo());
+
+	// A frame earlier the particle stood one simulated step back along its velocity and was that much younger.
+	let previous_center: vec3f = particle.position - particle.velocity * frame.delta_time;
+	let previous_life: f32 = min(particle.life + decay * frame.delta_time, 1.0);
+	let previous_seconds: f32 = max(seconds - frame.delta_time, 0.0);
+	let previous: ChipPose = chip_pose(tumble, corner, previous_center, previous_seconds, shrink(previous_life));
+	let previous_clip: vec4f = view.previous_view_projection * vec4f(previous.world_position.x, previous.world_position.y, previous.world_position.z, 1.0);
+	// The motion is the corner's place this frame, less the jitter, less its place a frame earlier, as the visibility
+	// pipeline's `Velocity` writers compute it.
+	let motion: vec2f = clip_to_pixel(position, view.extent) - view.jitter - clip_to_pixel(previous_clip, view.extent);
+	return { position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0), motion };
+}

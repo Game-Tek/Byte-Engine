@@ -46,3 +46,20 @@ Particle: struct {
 ParticleDraws: struct {
 	values: atomicu32[8],
 }
+
+// One drawing sink's view, which `ParticleViewData` in `rendering/particles/shader_data.rs` matches byte for byte.
+// `view_projection` is the sink's jittered world-to-clip transform and `previous_view_projection` the previous frame's
+// without jitter. `jitter` and `extent`, in render pixels, turn the two into motion the way the visibility pipeline's
+// `Velocity` writers do. `depth_unprojection` turns the sink's reversed depth `d` into positive view depth as
+// `x / (d + y)`. Emissive systems ignore the sun.
+ParticleView: struct {
+	view_projection: mat4f,
+	previous_view_projection: mat4f,
+	camera_position: vec3f,
+	exposure: f32,
+	sun_direction: vec4f,
+	sun_illuminance: vec4f,
+	jitter: vec2f,
+	extent: vec2f,
+	depth_unprojection: vec2f,
+}

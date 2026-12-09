@@ -11,7 +11,7 @@ the [.particles reference](/docs/reference/particles).
 
 ## How a system runs
 
-Baking turns one `.particles` file into three generated shaders and two pipelines, plus a motion draw for lit
+Baking turns one `.particles` file into three shaders and two pipelines, plus a motion draw for lit
 systems:
 
 - a simulation kernel, which spawns new particles, applies the update modules, moves every particle, and packs the
@@ -24,34 +24,61 @@ systems:
 Modules only fill in steps of one fixed kernel shape, with their values baked in as constants, so a system runs no
 code for modules it doesn't list.
 
-## How the simulation is generated
+## How the stages are generated
 
-The simulation kernel is BESL source in the engine's assets, not text the bake writes:
+Every stage is BESL source in the engine's assets, not text the bake writes. Modules hold the functions stages share:
 
-| File | Holds |
+| Module | Holds |
 | --- | --- |
-| `assets/rendering/particles/layouts.besl` | The data the renderer writes and the kernels read: `ParticleFrame`, `Particle`, `ParticleDraws`, and the packed aging rate's `DECAY_STEPS`. `prepare.besl` uses it too. |
-| `assets/rendering/particles/random.besl` | The PCG hash and the unit-interval mapping every random draw goes through. |
-| `assets/rendering/particles/initialize.besl` | One function per `initialize` module. |
-| `assets/rendering/particles/update.besl` | One function per `update` force module. |
-| `assets/rendering/particles/simulate.besl` | The kernel: spawning, moving, compaction, and the `collide` module, which reads the kernel's own `frame` and `depth`. |
+| `layouts.besl` | The data the renderer writes and the kernels read: `ParticleFrame`, `Particle`, `ParticleDraws`, `ParticleView`, and the packed aging rate's `DECAY_STEPS`. `prepare.besl` uses it too. |
+| `random.besl` | The PCG hash and the unit-interval mapping every random draw goes through. |
+| `initialize.besl` | One function per `initialize` module. |
+| `update.besl` | One function per `update` force module. |
+| `draw.besl` | The quad corner of a vertex, a particle's aging rate, and the clip-to-pixel mapping motion uses. |
+| `shapes.besl` | The `streak` and `billboard` corners and coverage, and the depth offset. |
+| `gradient.besl` | One segment of an emissive `color` gradient. |
+| `flipbook.besl` | The frame a `life` or `rate` flipbook shows. |
+| `chips.besl` | A chip's tumble, pose, normal, and light. |
 
-`simulate.besl` declares hooks: functions whose whole body is one `return`, with a default that adds nothing. The bake
-reads the file through the bake context, so editing any of these files rebakes every particle system, and replaces
-each hook's returned expression with calls to the module functions the system lists, its values written as literals:
+Each stage the bake compiles is one file:
 
-| Hook | Returns | Built from |
+| Stage file | Compiled as | Used by |
 | --- | --- | --- |
-| `lifetime_range` | The shortest and longest life. | `lifetime` |
-| `birth_offset` | Where a new particle starts, in its emitter's space. | `sphere` and `box` |
-| `birth_launch` | A new particle's velocity, in its emitter's space. | `cone` |
-| `forces` | The velocity after this step's forces. | `acceleration` and `drag`, nested in list order |
-| `collisions` | The position and velocity after this step's collisions. | `collide`, nested in list order |
+| `simulate.besl` | `#shaders/simulate` | Every system. It also holds the `collide` module, which reads the kernel's own `frame` and `depth`. |
+| `emissive_vertex.besl`, `emissive_fragment.besl` | `#shaders/vertex`, `#shaders/fragment` | Emissive systems without a flipbook. |
+| `flipbook_vertex.besl`, `flipbook_fragment.besl` | `#shaders/vertex`, `#shaders/fragment` | Emissive systems with a flipbook. |
+| `lit_vertex.besl`, `lit_fragment.besl` | `#shaders/vertex`, `#shaders/fragment` | Lit systems. |
+| `lit_motion_vertex.besl`, `lit_motion_fragment.besl` | `#shaders/vertex-motion`, `#shaders/fragment-motion` | Lit systems. |
 
-Module functions live in modules from the asset root, which link before the kernel's own declarations, so they can't
-read the kernel's descriptors. Code that reads them, such as `collide`, stays in `simulate.besl`. Every system's
-simulation declares `depth`, but only one with a `collide` module reaches it, and a binding a pipeline doesn't reach
-may be left without a resource, so the renderer binds the collision depth only when `ParticleSystem::collides` is set.
+A stage declares hooks: functions whose whole body is one `return`. The bake reads each stage file and its modules
+through the bake context, so editing any of them rebakes every particle system, and replaces each hook's returned
+expression with calls to the module functions the system lists, its values written as literals:
+
+| Stage | Hook | Returns | Built from |
+| --- | --- | --- | --- |
+| simulate | `lifetime_range` | The shortest and longest life. | `lifetime` |
+| simulate | `birth_offset` | Where a new particle starts, in its emitter's space. | `sphere` and `box` |
+| simulate | `birth_launch` | A new particle's velocity, in its emitter's space. | `cone` |
+| simulate | `forces` | The velocity after this step's forces. | `acceleration` and `drag`, nested in list order |
+| simulate | `collisions` | The position and velocity after this step's collisions. | `collide`, nested in list order |
+| emissive and flipbook vertex | `place` | A quad corner's world position. | `shape` |
+| emissive and flipbook vertex | `radiance` | The light at an age. | `color` |
+| emissive and flipbook vertex | `depth_position` | Where the corner's depth is measured. | `depth_offset` |
+| flipbook vertex | `flipbook_frame` | The two layers and the blend fraction. | `flipbook` and the baked flipbook's frames |
+| emissive fragment | `coverage` | How much of the quad a fragment covers. | `shape` |
+| flipbook fragment | `frame_color` | The premultiplied color of the frame. | `flipbook.blend` |
+| flipbook fragment | `opacity` | How much the frame's alpha hides. | `flipbook.opacity` |
+| emissive and flipbook fragment | `fade` | The soft fade at a pixel. | `softness` |
+| lit and lit motion vertex | `chip_size`, `chip_spin`, `shrink`, `albedo` | The chip's values. | `shape` and `shading` |
+
+The lit fragment stages have no hooks.
+
+Module functions live in modules from the asset root, which link before the stage's own declarations, so they can't
+read the stage's descriptors. Code that reads them, such as `collide` and the soft fade, stays in the stage file. A
+stage reflects every binding it declares, but a hook that doesn't call such code leaves its binding unreached, and a
+binding a pipeline doesn't reach may be left without a resource. So every system's simulation declares `depth`, but
+only one with a `collide` module reaches it, and the renderer binds the collision depth only when
+`ParticleSystem::collides` is set.
 
 Random draws are keyed from the particle's seed: key 0 picks the lifetime, key 1 the birth moment within the frame,
 and key 2 the particle's random byte. Initialize module `i` draws from its own block of 16 keys starting at
@@ -166,11 +193,10 @@ that frame.
 ## Rules a change must keep
 
 - `ParticleFrame` in `layouts.besl` and `ParticleFrameData` in `rendering/particles/shader_data.rs` describe the same
-  bytes. The size assertions in `shader_data.rs` guard the Rust side. The draw stages still declare their own copy of
-  the particle record, which must match `layouts.besl`.
-- A hook's body is one `return`. The bake replaces that expression and nothing else in `simulate.besl`.
+  bytes. The size assertions in `shader_data.rs` guard the Rust side.
+- A hook's body is one `return`. The bake replaces that expression and nothing else in a stage file.
 - Every draw pipeline declares the same `views` buffer and the same push constant, the index of the sink's view in
-  that buffer. `ParticleView` in the generator and `ParticleViewData` in `shader_data.rs` describe the same bytes.
+  that buffer. `ParticleView` in `layouts.besl` and `ParticleViewData` in `shader_data.rs` describe the same bytes.
 - A lit system's draw and motion pipelines produce the same color and depth, so a sink with `Velocity` and one
   without show the same particles.
 - Emissive draws never write depth. Their pass attaches it read-only, and GHI rejects a depth-writing pipeline there.
@@ -193,6 +219,8 @@ The tests in the asset handler's `particles/tests.rs` bake systems and run their
 - `systems_that_cannot_run_are_rejected` guards validation, including the shape and shading pairs.
 - `a_flipbook_system_bakes_its_flipbook_and_draw_stages_that_link` bakes each playback mode and checks that the
   generated stages lex and link.
+- `draw_stages_compile_for_the_platform` compiles every draw stage file, filled in for each shape, shading, and
+  flipbook playback, with this platform's toolchain.
 
 The video readers' tests in `processing/processors/video` write their clips at test time: PNG tracks on every
 platform, and ProRes 4444 and H.264 through AVAssetWriter on macOS. Media Foundation has no test that runs on

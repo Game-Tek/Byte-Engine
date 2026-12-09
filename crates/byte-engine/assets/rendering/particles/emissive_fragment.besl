@@ -1,0 +1,45 @@
+// The fragment stage of emissive systems without a flipbook. It writes premultiplied color with zero alpha: the
+// particle adds its light without hiding what is behind it, so particles need no sorting. It tests the scene's depth
+// without writing it.
+//
+// The `.particles` bake reads this file and fills in the hooks below with the system's shape and softness.
+
+use ::byte_engine::rendering::particles::layouts::*;
+use ::byte_engine::rendering::particles::shapes::*;
+
+// A stage numbers its bindings from 0, so the fragment declares the draw's shared bindings before its own.
+frame: descriptor<{ type: ParticleFrame, binding: 0, access: read }>;
+particles: descriptor<{ type: Particle[], binding: 1, access: read }>;
+views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
+// The sink's scene depth. Only soft systems reach it.
+depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+
+push_constant: push_constant {
+	view: u32,
+}
+
+// Soft particles (Lorach, "Soft Particles", NVIDIA 2007): returns how much of a particle at `view_depth` shows at
+// `pixel`, which falls to 0 as the scene surface behind the pixel comes within `1 / inverse_softness` of it, instead
+// of the depth test cutting the particle along a line.
+soft_fade: fn (pixel: vec2u, view_depth: f32, inverse_softness: f32) -> f32 {
+	let view: ParticleView = views[push_constant.view];
+	let scene_depth: f32 = view.depth_unprojection.x / (fetch(depth, pixel).x + view.depth_unprojection.y);
+	return clamp((scene_depth - view_depth) * inverse_softness, 0.0, 1.0);
+}
+
+// Hooks. Each body is one `return`, which the bake replaces with the system's shape and softness.
+
+// How much of the quad shows at `uv`, which runs from -1 to 1 over it.
+coverage: fn (uv: vec2f) -> f32 {
+	return 1.0;
+}
+
+// How much of a particle at `view_depth` shows in front of the scene at `pixel`.
+fade: fn (pixel: vec2u, view_depth: f32) -> f32 {
+	return 1.0;
+}
+
+main: fn (input: StageInput, pipeline_input: interface { radiance: vec3f, uv: vec2f, view_depth: f32 }) -> output { color_attachment: vec4f } {
+	let radiance: vec3f = pipeline_input.radiance * (coverage(pipeline_input.uv) * fade(input.pixel, pipeline_input.view_depth));
+	return { color_attachment: vec4f(radiance.x, radiance.y, radiance.z, 0.0) };
+}

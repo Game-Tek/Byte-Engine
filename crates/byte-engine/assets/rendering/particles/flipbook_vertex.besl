@@ -1,0 +1,64 @@
+// The vertex stage of emissive systems with a flipbook. It draws each live particle as a quad, as
+// `emissive_vertex.besl` does, and also picks the two flipbook layers the fragment mixes. Every vertex of a quad
+// computes the same layers.
+//
+// The `.particles` bake reads this file and fills in the hooks below with the system's shape, shading, and flipbook.
+
+use ::byte_engine::rendering::particles::layouts::*;
+use ::byte_engine::rendering::particles::draw::*;
+use ::byte_engine::rendering::particles::shapes::*;
+use ::byte_engine::rendering::particles::gradient::*;
+use ::byte_engine::rendering::particles::flipbook::*;
+
+frame: descriptor<{ type: ParticleFrame, binding: 0, access: read }>;
+particles: descriptor<{ type: Particle[], binding: 1, access: read }>;
+views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
+// A pipeline merges its stages' descriptor sets only when they declare the same bindings, so the vertex stage declares
+// the scene depth and flipbook the fragment samples, though it never reads them.
+depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+flipbook: descriptor<{ type: Texture2DArray, binding: 4, access: read }>;
+
+push_constant: push_constant {
+	view: u32,
+}
+
+// Hooks. Each body is one `return`, which the bake replaces with the system's shape, shading, and flipbook.
+
+// The world position of `corner` of a particle at `center`.
+place: fn (corner: vec2f, center: vec3f, velocity: vec3f, to_camera: vec3f) -> vec3f {
+	return center;
+}
+
+// The light a particle emits at `age`, from 0 at birth to 1 at death.
+radiance: fn (age: f32) -> vec3f {
+	return vec3f(0.0, 0.0, 0.0);
+}
+
+// Where the depth test measures `world_position` from, moved by the system's `depth_offset`.
+depth_position: fn (world_position: vec3f, to_camera: vec3f) -> vec3f {
+	return world_position;
+}
+
+// The frame a particle shows at `age`, after `seconds` alive, with the random byte `random`.
+flipbook_frame: fn (age: f32, seconds: f32, random: u32) -> FlipbookFrame {
+	return FlipbookFrame(0, 0, 0.0);
+}
+
+main: fn (input: StageInput) -> interface { position: vec4f, radiance: vec3f, uv: vec2f, view_depth: f32, first_layer: u32, second_layer: u32, frame_blend: f32 } {
+	let view: ParticleView = views[push_constant.view];
+	let particle: Particle = particles[frame.side * frame.capacity + input.vertex_index / 6];
+	let corner: vec2f = quad_corner(input.vertex_index);
+	let to_camera: vec3f = view.camera_position - particle.position;
+	let world_position: vec3f = place(corner, particle.position, particle.velocity, to_camera);
+	let position: vec4f = view.view_projection * vec4f(world_position.x, world_position.y, world_position.z, 1.0);
+	// The depth offset keeps the corner where it is on screen and only moves its depth. A perspective clip position's w
+	// is its view depth, which the fragment fades against.
+	let depth_world: vec3f = depth_position(world_position, to_camera);
+	let depth_clip: vec4f = view.view_projection * vec4f(depth_world.x, depth_world.y, depth_world.z, 1.0);
+	position = vec4f(position.x, position.y, depth_clip.z / depth_clip.w * position.w, position.w);
+	let age: f32 = 1.0 - clamp(particle.life, 0.0, 1.0);
+	// Seconds lived are the life lost so far over the life lost per second.
+	let seconds: f32 = (1.0 - particle.life) / aging_rate(particle.packed);
+	let shown: FlipbookFrame = flipbook_frame(age, seconds, (particle.packed >> 8) & 255);
+	return { position, radiance: radiance(age) * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0), view_depth: depth_clip.w, first_layer: shown.first, second_layer: shown.second, frame_blend: shown.blend };
+}

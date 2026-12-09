@@ -1,0 +1,56 @@
+// The vertex stage of lit systems. It draws each live particle as a tumbling chip and lights it here: a chip is flat,
+// so one normal lights all of it. No vertex buffer is bound: six vertices pull one particle from the half of the
+// particle buffer the simulation just filled.
+//
+// The `.particles` bake reads this file and fills in the hooks below with the system's chip and albedo.
+
+use ::byte_engine::rendering::particles::layouts::*;
+use ::byte_engine::rendering::particles::draw::*;
+use ::byte_engine::rendering::particles::chips::*;
+
+frame: descriptor<{ type: ParticleFrame, binding: 0, access: read }>;
+particles: descriptor<{ type: Particle[], binding: 1, access: read }>;
+views: descriptor<{ type: ParticleView[], binding: 2, access: read }>;
+// The environment's irradiance over pi, which the scene background generates.
+irradiance: descriptor<{ type: TextureCube, binding: 3, access: read }>;
+
+push_constant: push_constant {
+	view: u32,
+}
+
+// Hooks. Each body is one `return`, which the bake replaces with the system's chip and albedo.
+
+// The smallest and largest chip edge.
+chip_size: fn () -> vec2f {
+	return vec2f(0.0, 0.0);
+}
+
+// The slowest and fastest tumble, in radians per second.
+chip_spin: fn () -> vec2f {
+	return vec2f(0.0, 0.0);
+}
+
+// How much of its size a chip with `life` left keeps.
+shrink: fn (life: f32) -> f32 {
+	return 1.0;
+}
+
+// The fraction of light a chip reflects.
+albedo: fn () -> vec3f {
+	return vec3f(0.0, 0.0, 0.0);
+}
+
+main: fn (input: StageInput) -> interface { position: vec4f, radiance: vec3f, uv: vec2f } {
+	let view: ParticleView = views[push_constant.view];
+	let particle: Particle = particles[frame.side * frame.capacity + input.vertex_index / 6];
+	let corner: vec2f = quad_corner(input.vertex_index);
+	let to_camera: vec3f = view.camera_position - particle.position;
+	let tumble: Chip = chip((particle.packed >> 8) & 255, chip_size(), chip_spin());
+	// Seconds lived are the life lost so far over the life lost per second.
+	let seconds: f32 = (1.0 - particle.life) / aging_rate(particle.packed);
+	let pose: ChipPose = chip_pose(tumble, corner, particle.position, seconds, shrink(particle.life));
+	let position: vec4f = view.view_projection * vec4f(pose.world_position.x, pose.world_position.y, pose.world_position.z, 1.0);
+	let normal: vec3f = chip_normal(pose, to_camera);
+	let color: vec3f = chip_light(normal, view, texture_lod(irradiance, normal, 0.0), albedo());
+	return { position, radiance: color * view.exposure, uv: vec2f(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0) };
+}

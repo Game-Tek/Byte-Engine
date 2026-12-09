@@ -3,27 +3,22 @@
 mod generator;
 mod schema;
 
-use utils::Extent;
-
 use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
-	shaders::besl::{parse_besl_source, parse_standalone_program, read_module_files},
+	shaders::besl::{parse_standalone_program, read_module_files},
 };
-use crate::{
-	resources::{
-		image::{Image, flipbook::FlipbookModel},
-		shading::particle_system::ParticleSystem,
-		shading::pipeline::{
-			Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange,
-		},
+use crate::resources::{
+	image::{Image, flipbook::FlipbookModel},
+	shading::particle_system::ParticleSystem,
+	shading::pipeline::{
+		Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange,
 	},
-	shader::ShaderGenerationSettings,
 };
 
 /// The `ParticleSystemAssetHandler` struct exists to bake `.particles` module lists into a runnable GPU particle system.
 ///
-/// Baking `effects/sparks.particles` stores the [`ParticleSystem`] under that ID, its generated shaders under
+/// Baking `effects/sparks.particles` stores the [`ParticleSystem`] under that ID, its shaders under
 /// `effects/sparks.particles#shaders/simulate`, `#shaders/vertex`, and `#shaders/fragment`, and the pipelines named by
 /// [`ParticleSystem::simulate_pipeline`] and [`ParticleSystem::draw_pipeline`]. A lit system also stores
 /// `#shaders/vertex-motion`, `#shaders/fragment-motion`, and [`ParticleSystem::motion_draw_pipeline`]. Requesting any
@@ -35,7 +30,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 		r#type == "particles"
 	}
 
-	/// Generates and compiles the system's kernels, then stores them, its pipelines, and the system itself.
+	/// Fills in and compiles the system's stages, then stores them, its pipelines, and the system itself.
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let container = id.get_base();
 		let container = container.as_ref();
@@ -76,89 +71,44 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			None => None,
 		};
 
-		// The simulation is the engine's `simulate.besl` with the system's modules in its hooks. Reading it and its modules
-		// through the bake context makes each of them a dependency, so editing any of them rebakes every system.
-		let kernel_error = |error: String| {
-			context.error(format_args!(
-				"Particle simulation kernel '{}' for '{container}' could not be loaded: {error} The most likely cause is a missing or edited engine asset in `byte_engine/rendering/particles`.",
-				generator::SIMULATE_SHADER
-			));
-			LoadErrors::FailedToProcess
-		};
-		let kernel_id = ResourceId::new(generator::SIMULATE_SHADER);
-		let kernel_source = context
-			.resolve(kernel_id)
-			.await
-			.map_err(|_| kernel_error("The file could not be read.".to_string()))?;
-		let kernel_source =
-			String::from_utf8(kernel_source.to_vec()).map_err(|_| kernel_error("The file is not UTF-8 text.".to_string()))?;
-		let kernel_modules = read_module_files(&context, kernel_id, &kernel_source)
-			.await
-			.map_err(kernel_error)?;
-		let simulate = parse_standalone_program(&kernel_source, &kernel_modules, None)
-			.and_then(|kernel| generator::simulate_program(kernel, &system));
+		// Every stage is an engine file with the system's modules in its hooks. Reading the files and their modules
+		// through the bake context makes each of them a dependency, so editing any of them rebakes every system. The
+		// parsed trees borrow the text, so every file is read before any of them parses.
+		let stages = generator::stages(&system, flipbook);
+		let files = utils::r#async::join_all(stages.iter().map(|stage| read_stage_file(&context, &stage.file))).await;
 
 		let shader = |stage: &str| format!("{container}#shaders/{stage}");
-		let mut stages = vec![
-			(
-				"vertex",
-				generator::vertex_program(&system, flipbook, false),
-				ShaderGenerationSettings::vertex(),
-			),
-			(
-				"fragment",
-				generator::fragment_program(&system.render, false),
-				ShaderGenerationSettings::fragment(),
-			),
-		];
-		if lit {
-			stages.push((
-				"vertex-motion",
-				generator::vertex_program(&system, flipbook, true),
-				ShaderGenerationSettings::vertex(),
-			));
-			stages.push((
-				"fragment-motion",
-				generator::fragment_program(&system.render, true),
-				ShaderGenerationSettings::fragment(),
-			));
-		}
-
-		// The draw stages are still generated as text, which parses here so every stage compiles from a tree. The trees
-		// borrow the text, so the text stays in `sources` while the settings move into the compiles.
-		let (sources, settings): (Vec<_>, Vec<_>) = stages
-			.into_iter()
-			.map(|(stage, source, settings)| ((stage, source), settings))
-			.unzip();
-		let programs = std::iter::once((
-			"simulate",
-			simulate,
-			ShaderGenerationSettings::compute(Extent::line(generator::SIMULATION_WORKGROUP_SIZE)),
-		))
-		.chain(
-			sources
-				.iter()
-				.zip(settings)
-				.map(|((stage, source), settings)| (*stage, parse_besl_source(source), settings)),
-		);
-
 		// The stages are independent, so their platform compiles overlap. Storing them in stage order keeps the stored
 		// resources and the reported error the same as compiling one stage at a time.
-		let compiled = utils::r#async::join_all(programs.map(|(stage, program, settings)| async move {
-			let id = shader(stage);
+		let compiled = utils::r#async::join_all(stages.into_iter().zip(&files).map(|(stage, file)| async move {
+			let id = shader(stage.name);
+			let program = file
+				.as_ref()
+				.map_err(Clone::clone)
+				.and_then(|(source, modules)| parse_standalone_program(source, modules, None))
+				.and_then(|program| generator::fill_hooks(program, &stage.file, stage.hooks))
+				.map_err(|error| {
+					format!(
+						"Particle {} stage '{}' for '{container}' could not be loaded: {error} The most likely cause is a missing or edited engine asset in `byte_engine/rendering/particles`.",
+						stage.name, stage.file
+					)
+				});
 			let result = match program {
-				Ok(program) => context.compile_shader(program, settings.name(id.clone())).await,
+				Ok(program) => context.compile_shader(program, stage.settings.name(id.clone())).await.map_err(|error| {
+					format!(
+						"Particle {} shader for '{container}' failed to compile: {error} The most likely cause is a defect in the engine's '{}' or in the particle hooks the bake fills in.",
+						stage.name, stage.file
+					)
+				}),
 				Err(error) => Err(error),
 			};
-			(stage, id, result)
+			(id, result)
 		}))
 		.await;
 
-		for (stage, id, result) in compiled {
+		for (id, result) in compiled {
 			let (compiled, bytes) = result.map_err(|error| {
-				context.error(format_args!(
-					"Generated particle {stage} shader for '{container}' failed to compile: {error} The most likely cause is a defect in the particle shader generator."
-				));
+				context.error(format_args!("{error}"));
 				LoadErrors::FailedToProcess
 			})?;
 			context
@@ -254,6 +204,18 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			.await
 			.map(drop)
 	}
+}
+
+/// Reads the engine stage `file` and the module files it uses, as text.
+async fn read_stage_file(context: &BakeContext<'_>, file: &str) -> Result<(String, Vec<besl::LoadedModule>), String> {
+	let id = ResourceId::new(file);
+	let source = context
+		.resolve(id)
+		.await
+		.map_err(|_| "The file could not be read.".to_string())?;
+	let source = String::from_utf8(source.to_vec()).map_err(|_| "The file is not UTF-8 text.".to_string())?;
+	let modules = read_module_files(context, id, &source).await?;
+	Ok((source, modules))
 }
 
 #[cfg(test)]

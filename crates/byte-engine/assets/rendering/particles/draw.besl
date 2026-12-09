@@ -1,0 +1,21 @@
+// What every particle draw stage computes the same way.
+
+use ::byte_engine::rendering::particles::layouts::*;
+
+// Returns the corner of a particle's quad that vertex `vertex_index` draws. Six vertices make two triangles: x runs
+// from 0 at the tail to 1 at the head, and y from 0 to 1 across.
+quad_corner: fn (vertex_index: u32) -> vec2f {
+	let corner_index: u32 = vertex_index % 6;
+	return vec2f(f32((14 >> corner_index) & 1), f32((28 >> corner_index) & 1));
+}
+
+// Returns the life a particle of `packed` loses per second.
+aging_rate: fn (packed: u32) -> f32 {
+	return f32(packed >> 16) / DECAY_STEPS;
+}
+
+// Returns where clip position `clip` lands on an image of `extent` pixels, x right and y down.
+clip_to_pixel: fn (clip: vec4f, extent: vec2f) -> vec2f {
+	let ndc: vec2f = vec2f(clip.x, clip.y) / clip.w;
+	return vec2f((ndc.x * 0.5 + 0.5) * extent.x, (0.5 - ndc.y * 0.5) * extent.y);
+}

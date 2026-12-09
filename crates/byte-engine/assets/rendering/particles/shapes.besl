@@ -1,0 +1,59 @@
+// The emissive shapes: where a quad corner sits and how much of the quad a fragment covers. `to_camera` runs from the
+// particle's center to the camera, and `corner` comes from `quad_corner`.
+
+// The `streak` shape. It covers the distance the particle travels in `stretch` seconds, so faster particles draw
+// longer, and half a `width` of cap on each end keeps slow particles round instead of collapsing to a line.
+streak_corner: fn (corner: vec2f, center: vec3f, velocity: vec3f, to_camera: vec3f, stretch: f32, width: f32) -> vec3f {
+	let trail: vec3f = velocity * stretch;
+	let trail_length: f32 = length(trail);
+	let axis: vec3f = vec3f(0.0, 1.0, 0.0);
+	when trail_length > 0.00001 {
+		true => {
+			axis = trail / trail_length;
+		}
+		false => {}
+	}
+	// A particle moving straight at the camera has no screen-space direction, so any perpendicular will do.
+	let across: vec3f = cross(axis, to_camera);
+	when dot(across, across) < 0.00000001 {
+		true => {
+			across = cross(axis, vec3f(1.0, 0.0, 0.0));
+		}
+		false => {}
+	}
+	across = normalize(across);
+	let head: vec3f = center + axis * (width * 0.5);
+	let tail: vec3f = center - trail - axis * (width * 0.5);
+	return tail + (head - tail) * corner.x + across * (width * (corner.y - 0.5));
+}
+
+// The `billboard` shape: a camera-facing quad `size.x` wide and `size.y` tall.
+billboard_corner: fn (corner: vec2f, center: vec3f, to_camera: vec3f, size: vec2f) -> vec3f {
+	// Any up direction works for a round sprite; fall back when looking straight along the first choice.
+	let right: vec3f = cross(to_camera, vec3f(0.0, 1.0, 0.0));
+	when dot(right, right) < 0.00000001 {
+		true => {
+			right = cross(to_camera, vec3f(1.0, 0.0, 0.0));
+		}
+		false => {}
+	}
+	right = normalize(right);
+	let up: vec3f = normalize(cross(right, to_camera));
+	return center + right * (size.x * (corner.x - 0.5)) + up * (size.y * (corner.y - 0.5));
+}
+
+// A streak is soft across and solid along. `uv` runs from -1 to 1 over the quad.
+streak_coverage: fn (uv: vec2f) -> f32 {
+	return 1.0 - uv.y * uv.y;
+}
+
+// A billboard is a round sprite that fades to its edge. `uv` runs from -1 to 1 over the quad.
+billboard_coverage: fn (uv: vec2f) -> f32 {
+	return max(1.0 - dot(uv, uv), 0.0);
+}
+
+// The `depth_offset` value: `world_position` moved `offset` toward the camera, which stops at nine tenths of the way, so
+// a particle right in front of the camera keeps a positive depth.
+toward_camera: fn (world_position: vec3f, to_camera: vec3f, offset: f32) -> vec3f {
+	return world_position + normalize(to_camera) * min(offset, length(to_camera) * 0.9);
+}

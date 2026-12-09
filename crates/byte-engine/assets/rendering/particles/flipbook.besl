@@ -1,0 +1,28 @@
+// The frame a flipbook particle shows. A frame position runs from 0 to the frame count; the vertex stage passes the
+// layers on each side of it and how far it is from the first to the second.
+
+FlipbookFrame: struct {
+	first: u32,
+	second: u32,
+	blend: f32,
+}
+
+// `life` playback: the whole flipbook of `frames` frames spans the particle's life, and the last frame holds once it is
+// reached.
+life_frame: fn (age: f32, frames: u32) -> FlipbookFrame {
+	let last: u32 = frames - 1;
+	let position: f32 = min(age * f32(frames), f32(last));
+	let first: f32 = floor(position);
+	let first_layer: u32 = u32(first);
+	return FlipbookFrame(first_layer, min(first_layer + 1, last), position - first);
+}
+
+// `rate` playback: the flipbook loops at `frames_per_second` from the particle's birth, `start` frames in.
+rate_frame: fn (seconds: f32, start: f32, frames: u32, frames_per_second: f32) -> FlipbookFrame {
+	let count: f32 = f32(frames);
+	let looped: f32 = seconds * frames_per_second + start;
+	let position: f32 = looped - floor(looped / count) * count;
+	let first: f32 = floor(position);
+	let first_layer: u32 = min(u32(first), frames - 1);
+	return FlipbookFrame(first_layer, (first_layer + 1) % frames, position - first);
+}

@@ -103,30 +103,38 @@ impl ShaderCompiler for LinkingCompiler {
 	}
 }
 
-/// The engine's particle kernel files at the asset-root paths bakes read them from. The tests use the real files, since
-/// what they check is how the kernel behaves.
-const ENGINE_PARTICLE_FILES: [(&str, &str); 5] = [
-	(
-		generator::SIMULATE_SHADER,
-		include_str!("../../../../../../../byte-engine/assets/rendering/particles/simulate.besl"),
-	),
-	(
-		"byte_engine/rendering/particles/layouts.besl",
-		include_str!("../../../../../../../byte-engine/assets/rendering/particles/layouts.besl"),
-	),
-	(
-		"byte_engine/rendering/particles/random.besl",
-		include_str!("../../../../../../../byte-engine/assets/rendering/particles/random.besl"),
-	),
-	(
-		"byte_engine/rendering/particles/initialize.besl",
-		include_str!("../../../../../../../byte-engine/assets/rendering/particles/initialize.besl"),
-	),
-	(
-		"byte_engine/rendering/particles/update.besl",
-		include_str!("../../../../../../../byte-engine/assets/rendering/particles/update.besl"),
-	),
-];
+/// Pairs each named engine particle file with its asset-root path, which bakes read it from.
+macro_rules! engine_particle_files {
+	($($file:literal),* $(,)?) => {
+		[$((
+			concat!("byte_engine/rendering/particles/", $file, ".besl"),
+			include_str!(concat!("../../../../../../../byte-engine/assets/rendering/particles/", $file, ".besl")),
+		)),*]
+	};
+}
+
+/// The engine's particle stage and module files. The tests use the real files, since what they check is how the stages
+/// behave.
+const ENGINE_PARTICLE_FILES: [(&str, &str); 18] = engine_particle_files!(
+	"simulate",
+	"emissive_vertex",
+	"emissive_fragment",
+	"flipbook_vertex",
+	"flipbook_fragment",
+	"lit_vertex",
+	"lit_fragment",
+	"lit_motion_vertex",
+	"lit_motion_fragment",
+	"layouts",
+	"random",
+	"initialize",
+	"update",
+	"draw",
+	"shapes",
+	"gradient",
+	"flipbook",
+	"chips",
+);
 
 fn asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBackend) -> AssetManager {
 	for (path, source) in ENGINE_PARTICLE_FILES {
@@ -487,30 +495,41 @@ impl FrameBuffers {
 
 fn simulation(source: &str) -> ExecutableProgram {
 	let builtins = besl::Builtins::new();
-	with_simulation_tree(source, |tree| {
+	with_stage_tree(source, None, "simulate", |tree, _| {
 		let program = besl::lex(&builtins, tree).expect("the generated simulation should link");
 		ExecutableProgram::compile(&program).expect("the generated simulation should run in the VM")
 	})
 }
 
-/// Calls `use_tree` with the simulation kernel of the system `source`, its modules attached and its hooks filled in,
-/// as the bake builds it before compiling.
-fn with_simulation_tree<R>(source: &str, use_tree: impl FnOnce(besl::parser::Node<'_>) -> R) -> R {
+/// Calls `use_tree` with the stage `name` of the system `source`, whose flipbook is `flipbook`, with its modules
+/// attached and its hooks filled in, as the bake builds it before compiling. It also passes the stage's settings.
+fn with_stage_tree<R>(
+	source: &str,
+	flipbook: Option<generator::FlipbookFrames>,
+	name: &str,
+	use_tree: impl FnOnce(besl::parser::Node<'_>, crate::shader::ShaderGenerationSettings) -> R,
+) -> R {
 	let system: ParticleSystemSource = serde_json::from_str(source).expect("the test system should parse");
 	system.validate().expect("the test system should be valid");
+	let stage = generator::stages(&system, flipbook)
+		.into_iter()
+		.find(|stage| stage.name == name)
+		.unwrap_or_else(|| panic!("the system should have a {name} stage"));
 
-	// Answer the kernel's module queries from the engine files, as the bake does through its context.
-	let kernel = ENGINE_PARTICLE_FILES[0].1;
-	let modules = besl::ModuleLoader::load(kernel, |file: &str| {
+	// Answer the stage's module queries from the engine files, as the bake does through its context.
+	let file = |path: &str| {
 		ENGINE_PARTICLE_FILES
 			.iter()
-			.find(|(path, _)| *path == file)
-			.map(|(_, source)| source.to_string())
-	})
-	.expect("the kernel's modules should load");
-	let kernel = super::super::besl::parse_standalone_program(kernel, &modules, None)
-		.expect("the simulation kernel should attach its modules");
-	use_tree(generator::simulate_program(kernel, &system).expect("the simulation hooks should fill in"))
+			.find(|(file, _)| *file == path)
+			.map(|(_, source)| *source)
+	};
+	let source = file(&stage.file).unwrap_or_else(|| panic!("'{}' should be an engine file", stage.file));
+	let modules =
+		besl::ModuleLoader::load(source, |path: &str| file(path).map(str::to_string)).expect("the stage's modules should load");
+	let tree =
+		super::super::besl::parse_standalone_program(source, &modules, None).expect("the stage should attach its modules");
+	let tree = generator::fill_hooks(tree, &stage.file, stage.hooks).expect("the stage's hooks should fill in");
+	use_tree(tree, stage.settings)
 }
 
 /// Verifies every test system's simulation compiles with this platform's shader toolchain, and that only a system with
@@ -521,12 +540,11 @@ async fn simulations_compile_for_the_platform_and_reach_depth_only_to_collide() 
 	let builtins = besl::Builtins::new();
 	let toolchain = crate::shader::besl::backends::platform::PlatformToolchain::new();
 	for (name, source, collides) in [("sparks", SPARKS, false), ("smoke", SMOKE, false), ("debris", DEBRIS, true)] {
-		let settings =
-			crate::shader::ShaderGenerationSettings::compute(utils::Extent::line(generator::SIMULATION_WORKGROUP_SIZE))
-				.name(format!("{name}.particles#shaders/simulate"));
-		let prepared = with_simulation_tree(source, |tree| {
-			crate::shader::program::prepare_besl_shader(&builtins, tree, &settings)
-				.unwrap_or_else(|error| panic!("the {name} simulation should link: {error}"))
+		let (prepared, settings) = with_stage_tree(source, None, "simulate", |tree, settings| {
+			let settings = settings.name(format!("{name}.particles#shaders/simulate"));
+			let prepared = crate::shader::program::prepare_besl_shader(&builtins, tree, &settings)
+				.unwrap_or_else(|error| panic!("the {name} simulation should link: {error}"));
+			(prepared, settings)
 		});
 		let (shader, _) = prepared
 			.compile(&toolchain, &settings.name)
@@ -540,6 +558,49 @@ async fn simulations_compile_for_the_platform_and_reach_depth_only_to_collide() 
 				.is_some_and(|index| set.used & (1 << index) != 0)
 		});
 		assert_eq!(reaches_depth, collides, "whether the {name} simulation reaches depth");
+	}
+}
+
+/// Verifies every draw stage file compiles with this platform's shader toolchain once the bake fills it in, for each
+/// shape, shading, depth offset, softness, and flipbook playback the test systems use.
+#[r#async::test]
+async fn draw_stages_compile_for_the_platform() {
+	let builtins = besl::Builtins::new();
+	let toolchain = crate::shader::besl::backends::platform::PlatformToolchain::new();
+	let frames = generator::FlipbookFrames {
+		frames: 3,
+		frames_per_second: 24,
+		aspect: 1.5,
+	};
+	let fire = |playback: &str| FIRE.replace("PLAYBACK", playback);
+	let systems = [
+		("sparks", SPARKS.to_string(), None),
+		("smoke", SMOKE.to_string(), None),
+		("debris", DEBRIS.to_string(), None),
+		("fire by life", fire(r#""playback": "life""#), Some(frames)),
+		(
+			"fire by rate",
+			fire(r#""playback": "rate", "random_start": true, "blend": false"#),
+			Some(frames),
+		),
+	];
+	for (name, source, flipbook) in &systems {
+		let system: ParticleSystemSource = serde_json::from_str(source).expect("the test system should parse");
+		for stage in generator::stages(&system, *flipbook)
+			.iter()
+			.filter(|stage| stage.name != "simulate")
+		{
+			let (prepared, settings) = with_stage_tree(source, *flipbook, stage.name, |tree, settings| {
+				let settings = settings.name(format!("{name}.particles#shaders/{}", stage.name));
+				let prepared = crate::shader::program::prepare_besl_shader(&builtins, tree, &settings)
+					.unwrap_or_else(|error| panic!("the {name} {} stage should link: {error}", stage.name));
+				(prepared, settings)
+			});
+			prepared
+				.compile(&toolchain, &settings.name)
+				.await
+				.unwrap_or_else(|error| panic!("the {name} {} stage should compile for the platform: {error}", stage.name));
+		}
 	}
 }
 

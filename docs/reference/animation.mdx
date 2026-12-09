@@ -482,7 +482,7 @@ the entity it poses, usually a skinned renderable.
 | --- | --- |
 | Graph | The graph to play. Any number of animators can play one graph. |
 | Root motion | Optional. The settings in [Root motion](#root-motion). |
-| Look chain | Optional. The settings in [Look chain](#look-chain). |
+| Pose layers | Optional. Authored on the graph; see [Pose layers](#pose-layers). |
 
 | Rule | Behavior |
 | --- | --- |
@@ -741,39 +741,30 @@ and `clips`, the transition's `from` state and `route`, and the pending route's
 position, velocity, and facing, a blend's `elapsed`, the wait's `point` and
 `starts_in`, the match, root motion, and the look aren't part of it.
 
-### Look chain
+### Pose layers
 
-A look chain turns a chain of nodes toward a direction on top of the graph's
-pose, before the global pose is built.
+A pose layer applies a masked additive or override transform on top of the
+graph's evaluated local pose, in authored order, before the global pose is
+built.
 
 | Setting | Value |
 | --- | --- |
-| Nodes | One or more node names with a share each, from the chain's base to its end. Each name must exist exactly once in the canonical skeleton, and each node must descend from the node before it. |
-| Shares | Finite and positive. They normalize by their sum. |
-| Body node | A node name that must exist exactly once. Its animated yaw centers the yaw limit. |
-| Yaw limit | Radians, from 0 to π. |
-| Up and down limits | Radians, from 0 to π/2 each. |
-| Response | Per second, finite and positive, or none for no easing. |
+| Name | Non-empty and unique within the graph. |
+| Mask | `BoneMask::all()`, explicit `(node, weight)` pairs, or subtrees. Each weight must be finite and in `0.0..=1.0`; later entries override earlier ones for the same node. Each named node must exist exactly once in the canonical skeleton. |
+| Blend | `LayerBlend::Additive` (default) composes a delta transform scaled by effective weight; `LayerBlend::Override` blends toward the target transform by effective weight. |
+| Space | `PoseSpace::Local` (default) interprets the transform in each node's parent-bone space; `PoseSpace::Object` interprets it in the skeleton's object (model) space. |
 
-A look target is a targeted message on an animator's handle with a yaw and a
-pitch in the entity's object space, or none to release the chain. The latest
-target holds until another replaces it; before the first one, the chain is
-released.
+A layer update (`AnimationLayerRequest`) is a targeted message on an animator's
+handle built from an `AnimationLayerId` (`rotation`, `translation`, `scale`,
+`transform`, or `clear`). The latest update for each layer holds until another
+replaces it; before the first update, a layer is inactive.
 
 | Rule | Behavior |
 | --- | --- |
-| Angles | Yaw turns about +Y and pitch about +X, by the right-hand rule, in object space. The object faces -Z, so a positive pitch looks up. A turn pitches first, then yaws. |
-| Animated yaw | For a node, the angle about +Y from -Z to -Z turned by the node's object-space rotation times the inverse of its rest object-space rotation, projected onto the XZ plane. |
-| Clamping | The target yaw clamps to within the yaw limit of the body node's animated yaw, and the target pitch to the up and down limits. |
-| Unreachable yaw | A target yaw beyond the limit clamps toward the side the eased yaw already lies on when that side is more than half the limit from the body node's yaw, and toward the target's own side otherwise, so a target passing behind the body doesn't swing the chain across. |
-| Easing | The eased yaw and pitch start at the clamped target. Each step, they move the fraction 1 − e^(−response × delta) of the way to it, yaw along the shorter way around. Without a response, they equal the clamped target. |
-| Turn | The chain turns by the eased yaw minus the end node's animated yaw, and by the eased pitch. |
-| Distribution | The turn is one rotation, the pitch then the yaw. Each node, from base to end, turns by its share of that rotation's angle about its axis, in object space after its animated object-space rotation, so the shares compose to the whole turn at the end node. Its descendants turn with it. |
-| Entity turn | A target may say how far the application turned the entity about +Y since the last step. The eased yaw turns the other way by that much before it eases, so the chain holds its direction in the world. The turn applies to one step. Turns the step's root motion carries aren't part of it. |
-| Hand-over turn | A step whose one-shot hands over with a [hand-over turn](#routes) turns the eased yaw and the target's yaw the other way by the turn, before the chain eases, so the chain holds its direction in the world once the entity applies the step's root motion. The target stays turned until another replaces it. |
-| Steps | The chain turns once a step, on the step's last pose, after any hand-over within it. |
-| Release | The chain stops turning at once. The next target starts the easing over. |
-| Root motion | The look chain never changes the root motion delta. |
+| Channels | Only channels present on the request are touched; a rotation-only `Override` layer leaves node translations and scales intact. |
+| Effective weight | For each masked node, `clamp(layer_weight * mask_weight, 0.0, 1.0)`. A layer with weight `0.0` (or cleared) is skipped. |
+| Order | Layers evaluate in the order authored on the graph. Within each layer, nodes evaluate in ascending skeleton index (parent-before-child) order so object-space rotations compose through descendants. |
+| Isolation | Layers write into a separate visual pose buffer; the graph's local pose, inertialization, motion matching, and root motion are never modified. |
 
 ### Bone anchors
 
@@ -796,9 +787,8 @@ in a hand.
 | Error | Cause | Result |
 | --- | --- | --- |
 | `RootMotionNodeNotFound`, `DuplicateRootMotionNodeName` | The root motion node name is absent or ambiguous. | The animator is rejected. |
-| `LookNodeNotFound`, `DuplicateLookNodeName` | A look chain or body node name is absent or ambiguous. | The animator is rejected. |
-| `LookChainOutOfOrder` | A look chain node doesn't descend from the node before it. | The animator is rejected. |
-| `InvalidLookChain` | The chain is empty, or a share, limit, or response is out of range. | The animator is rejected. |
+| `LayerNodeNotFound`, `DuplicateLayerNodeName` | A pose layer mask node name is absent or ambiguous in the canonical skeleton. | The animator is rejected. |
+| `LayerFromDifferentGraph`, `InvalidLayerWeight` | A layer request names another graph's layer or a weight outside `0.0..=1.0`. | The request is discarded. |
 | `MatchNodeNotFound`, `DuplicateMatchNodeName` | A motion database's root or feature node name is absent from or ambiguous in the canonical skeleton. | The animator is rejected when it first enters the matched state. |
 | `BoneAnchorNodeNotFound`, `DuplicateBoneAnchorNodeName` | A bone anchor's node name is absent from or ambiguous in the canonical skeleton. | The anchor is rejected, reported once, and posts nothing until it's created again or its animator plays another graph. |
 | `StateFromDifferentGraph` | A request names a state of another graph. | The request is discarded. |

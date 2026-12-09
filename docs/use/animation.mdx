@@ -97,7 +97,7 @@ while app.tick_with(|app, time| {
 	//    frame is fine, and a position moves the walk around its ring.
 	let state = playback.and_then(|update| update.state());
 	world.set(select_state(&controls, state)).on(character);
-	world.set(Some(LookTarget::new(view_yaw, view_pitch))).on(character);
+	world.set(aim_layer.rotation(aim_orientation)).on(character);
 
 	// 2. Advance every animator. Poses reach the renderer here.
 	animation.step(time, app.alley_mut());
@@ -244,28 +244,28 @@ a run doesn't step twice. `weight()` says how much that clip plays, which can
 scale an effect. The full rules are in the
 [animation reference](/docs/reference/animation#events).
 
-## Turn the head
+## Layer procedural motion
 
-Give the animator a look chain and send it a target in the entity's object
-space each frame. The system clamps the yaw around the hips, eases it, and
-turns the chain on top of the pose:
+Define a masked additive or override pose layer on the graph and send per-entity
+updates with `world.set(...).on(handle)`. For example, an additive object-space
+layer distributes a procedural head/spine rotation across bones on top of any
+playing animation:
 
 ```rust
-Animator::new(graph).with_look_chain(LookChainSettings {
-	nodes: &[("Spine2", 0.2), ("Neck", 0.3), ("Head", 0.5)],
-	body_node: "Hips",
-	yaw_limit: 70f32.to_radians(),
-	up_limit: 30f32.to_radians(),
-	down_limit: 40f32.to_radians(),
-	response: Some(8.0),
-})
+let aim = builder
+	.layer("aim")
+	.mask(BoneMask::weighted([("Spine2", 0.2), ("Neck", 0.3), ("Head", 0.5)]))
+	.additive()
+	.in_object_space()
+	.id();
+
+// Each tick, send a rotation (optionally scaled by weight) or clear the layer:
+world.set(aim.rotation(orientation).weight(1.0)).on(handle);
+world.set(aim.clear()).on(handle);
 ```
 
-The target is in the entity's object space, so when your code turns the
-entity, say by how much with `turned_by`, and the chain holds its direction in
-the world. Turns that arrive as root motion, like a turn in place, need no
-`turned_by`: the chain already holds its direction across them. Send `None` to
-let the chain follow the animation again.
+See the [animation reference](/docs/reference/animation#pose-layers) for
+override layers, subtree masks, and local-space layers.
 
 ## Rust API
 

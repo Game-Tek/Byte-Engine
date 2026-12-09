@@ -1375,19 +1375,33 @@ fn must_complete_one_shots_hold_other_requests_until_they_end() {
 	assert_eq!(player.state(), Some(dead.id()), "an any-state route cuts the one-shot short");
 }
 
-/// Builds a player on an idle clip over a Hips, Spine, Head chain, with the look chain `settings`.
-fn look_player(graph: &AnimationGraph, settings: LookChainSettings<'static>) -> (AnimationGraphPlayer, AnimationPool) {
+/// Builds a player on an idle clip over a Hips -> Spine -> Head hierarchy (with non-zero bone translations).
+fn layered_player(graph: &AnimationGraph) -> (AnimationGraphPlayer, AnimationPool) {
 	let skeleton = Skeleton {
 		nodes: vec![
 			test_node(Some("Hips"), None, LocalTransform::identity()),
-			test_node(Some("Spine"), Some(0), LocalTransform::identity()),
-			test_node(Some("Head"), Some(1), LocalTransform::identity()),
+			test_node(
+				Some("Spine"),
+				Some(0),
+				LocalTransform {
+					translation: math::Vector::new(0.0, 1.0, 0.0),
+					..LocalTransform::identity()
+				},
+			),
+			test_node(
+				Some("Head"),
+				Some(1),
+				LocalTransform {
+					translation: math::Vector::new(0.0, 0.5, 0.0),
+					..LocalTransform::identity()
+				},
+			),
 		],
 		root_bone: None,
 	};
 	let idle = Animation {
 		name: Some("idle".into()),
-		skeleton: Reference::in_memory("look.skeleton", skeleton),
+		skeleton: Reference::in_memory("layered.skeleton", skeleton),
 		duration: 1.0,
 		frame_rate: None,
 		tracks: Vec::new(),
@@ -1396,90 +1410,115 @@ fn look_player(graph: &AnimationGraph, settings: LookChainSettings<'static>) -> 
 	};
 	let mut pool = AnimationPool::detached(idle.estimated_resident_bytes());
 	pool.admit("idle.animation".into(), PackedAnimationData::from_resource(idle));
-	let player = pool.create_player(graph, None).with_look_chain(settings);
+	let player = pool.create_player(graph, None);
 	(player, pool)
 }
 
-/// Returns the yaw about +Y and the pitch the node's global transform looks along, as the look chain defines them.
-fn look_angles(pose: &AnimationGraphPose, node: usize) -> (f32, f32) {
+/// Returns the yaw about +Y and the pitch the node's global transform looks along.
+fn node_angles(pose: &AnimationGraphPose, node: usize) -> (f32, f32) {
 	let forward = pose.global_pose[node].columns()[2];
 	(forward[0].atan2(forward[2]), -forward[1])
 }
 
-const LOOK_SETTINGS: LookChainSettings<'static> = LookChainSettings {
-	nodes: &[("Spine", 0.5), ("Head", 0.5)],
-	body_node: "Hips",
-	yaw_limit: 1.2,
-	up_limit: 0.5,
-	down_limit: 0.5,
-	response: None,
-};
-
 #[test]
-fn look_chain_turns_toward_the_target_within_its_limits() {
+fn additive_object_space_layer_distributes_rotation_by_mask_weights() {
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+	let aim = builder
+		.layer("aim")
+		.mask(BoneMask::weighted([("Spine", 0.4), ("Head", 0.6)]))
+		.additive()
+		.in_object_space()
+		.id();
 	let mut graph = builder.build(idle).expect("graph should build");
-	let (mut player, mut pool) = look_player(&graph, LOOK_SETTINGS);
+	let (mut player, mut pool) = layered_player(&graph);
 	let frame = MediaTime::from_millis(100);
 
-	// Without a target the chain follows the clip.
+	// Without a layer update, the pose follows the clip.
 	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	math::assert_float_eq!(look_angles(&pose, 2).0, 0.0);
+	math::assert_float_eq!(node_angles(&pose, 2).0, 0.0);
 
-	// Each node turns by its share, so the head reaches the target and the spine half of it.
-	player.set_look(Some(LookTarget::new(0.4, 0.0)));
+	// Spine takes 40% and Head takes 60% of the object-space yaw, composing to the full turn at Head.
+	player.set_layer(aim.rotation(yaw(0.5))).expect("layer update should succeed");
 	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	math::assert_float_eq!(look_angles(&pose, 2).0, 0.4);
-	math::assert_float_eq!(look_angles(&pose, 1).0, 0.2);
+	math::assert_float_eq!(node_angles(&pose, 0).0, 0.0);
+	math::assert_float_eq!(node_angles(&pose, 1).0, 0.2);
+	math::assert_float_eq!(node_angles(&pose, 2).0, 0.5);
 
-	// Yaw clamps to the limit around the hips, pitch to the up limit.
-	player.set_look(Some(LookTarget::new(2.0, 1.0)));
+	// Layer weight scales the contribution uniformly.
+	player
+		.set_layer(aim.rotation(yaw(0.5)).weight(0.5))
+		.expect("weighted layer update should succeed");
 	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	let (yaw, pitch) = look_angles(&pose, 2);
-	math::assert_float_eq!(yaw, 1.2);
-	math::assert_float_eq!(pitch, 0.5f32.sin());
+	math::assert_float_eq!(node_angles(&pose, 1).0, 0.1);
+	math::assert_float_eq!(node_angles(&pose, 2).0, 0.25);
 
-	// A released chain stops turning at once.
-	player.set_look(None);
+	// Clearing the layer restores the underlying pose at once.
+	player.set_layer(aim.clear()).expect("clear should succeed");
 	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	math::assert_float_eq!(look_angles(&pose, 2).0, 0.0);
+	math::assert_float_eq!(node_angles(&pose, 1).0, 0.0);
+	math::assert_float_eq!(node_angles(&pose, 2).0, 0.0);
 }
 
 #[test]
-fn look_chain_eases_and_holds_its_direction_when_the_entity_turns() {
+fn override_layer_preserves_untouched_channels_and_supports_subtree_masks() {
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+	let upper = builder
+		.layer("upper")
+		.mask(BoneMask::subtree("Spine", 1.0).with_node("Head", 0.5))
+		.overriding()
+		.in_object_space()
+		.id();
 	let mut graph = builder.build(idle).expect("graph should build");
-	let settings = LookChainSettings {
-		response: Some(1.0),
-		..LOOK_SETTINGS
-	};
-	let (mut player, mut pool) = look_player(&graph, settings);
-	let second = MediaTime::from_seconds(1);
-	let follow = 1.0 - (-1.0f32).exp();
+	let (mut player, mut pool) = layered_player(&graph);
+	let frame = MediaTime::from_millis(100);
 
-	// The first target is taken at once; the next eases toward over the step.
-	player.set_look(Some(LookTarget::new(0.0, 0.0)));
-	ready(player.advance(&mut graph, second, idle.id(), &mut pool));
-	player.set_look(Some(LookTarget::new(1.0, 0.0)));
-	let pose = ready(player.advance(&mut graph, second, idle.id(), &mut pool));
-	let eased = follow;
-	math::assert_float_eq!(look_angles(&pose, 2).0, eased);
+	// Rotation-only override must not clobber Spine's or Head's rest translations.
+	player
+		.set_layer(upper.rotation(yaw(0.8)))
+		.expect("layer update should succeed");
+	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	math::assert_float_eq!(node_angles(&pose, 0).0, 0.0);
+	math::assert_float_eq!(node_angles(&pose, 1).0, 0.8);
+	// Head already inherited Spine's 0.8 yaw in object space, so blending 0.5 toward 0.8 stays at 0.8.
+	math::assert_float_eq!(node_angles(&pose, 2).0, 0.8);
+	// Rest translation of Spine (0, 1, 0) + Head (0, 0.5, 0) remains intact.
+	math::assert_float_eq!(pose.global_pose[1].columns()[3][1], 1.0);
+	math::assert_float_eq!(pose.global_pose[2].columns()[3][1], 1.5);
+}
 
-	// The entity turned 0.5 under the chain, so the eased yaw turns back by 0.5 before it eases on, and the turn
-	// applies once: a second step with the held target eases from where it got to.
-	player.set_look(Some(LookTarget::new(1.0, 0.0).turned_by(0.5)));
-	let pose = ready(player.advance(&mut graph, second, idle.id(), &mut pool));
-	let turned = eased - 0.5;
-	let eased = turned + (1.0 - turned) * follow;
-	math::assert_float_eq!(look_angles(&pose, 2).0, eased);
-	let pose = ready(player.advance(&mut graph, second, idle.id(), &mut pool));
-	math::assert_float_eq!(look_angles(&pose, 2).0, eased + (1.0 - eased) * follow);
+#[test]
+fn additive_local_layer_stacks_in_authored_order() {
+	let builder = AnimationGraph::builder();
+	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+	let first = builder
+		.layer("first")
+		.mask(BoneMask::weighted([("Head", 1.0)]))
+		.additive()
+		.in_local_space()
+		.id();
+	let second = builder
+		.layer("second")
+		.mask(BoneMask::weighted([("Head", 1.0)]))
+		.additive()
+		.in_local_space()
+		.id();
+	let mut graph = builder.build(idle).expect("graph should build");
+	let (mut player, mut pool) = layered_player(&graph);
+	let frame = MediaTime::from_millis(100);
+
+	player.set_layer(first.rotation(yaw(0.3))).unwrap();
+	player
+		.set_layer(second.rotation(yaw(0.2)).with_translation(math::Vector::new(0.0, 0.25, 0.0)))
+		.unwrap();
+	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	math::assert_float_eq!(node_angles(&pose, 2).0, 0.5);
+	math::assert_float_eq!(pose.global_pose[2].columns()[3][1], 1.75);
 }
 
 /// Builds a graph whose idle turns in place by `TURN` into a twin idle, through a one-shot whose hips turn by as
-/// much, and a player with a look chain over it. `interruptible` picks how the one-shot route is added.
+/// much. `interruptible` picks how the one-shot route is added.
 fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3], AnimationGraphPlayer, AnimationPool) {
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
@@ -1492,11 +1531,7 @@ fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3]
 		route.when(MediaTime::ZERO)
 	};
 	let graph = builder.build(idle).expect("graph should build");
-	let settings = LookChainSettings {
-		response: Some(1.0),
-		..LOOK_SETTINGS
-	};
-	let (player, mut pool) = look_player(&graph, settings);
+	let (player, mut pool) = layered_player(&graph);
 	let skeleton = Skeleton {
 		nodes: vec![
 			test_node(Some("Hips"), None, LocalTransform::identity()),
@@ -1507,7 +1542,7 @@ fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3]
 	};
 	let turn_clip = Animation {
 		name: Some("turn".into()),
-		skeleton: Reference::in_memory("look.skeleton", skeleton),
+		skeleton: Reference::in_memory("layered.skeleton", skeleton),
 		duration: 1.0,
 		frame_rate: None,
 		tracks: vec![NodeTrack {
@@ -1543,11 +1578,9 @@ fn yaw_of(rotation: math::Orientation) -> f32 {
 }
 
 #[test]
-fn completed_turns_hand_their_turn_to_root_motion_and_the_look_holds_in_the_world() {
+fn completed_turns_hand_their_turn_to_root_motion() {
 	let (mut graph, [_, turned, turn], mut player, mut pool) = turning_player(false);
 	let frame = MediaTime::from_millis(100);
-	// The target is set once, in the entity's frame before it turns, and held.
-	player.set_look(Some(LookTarget::new(0.9, 0.0)));
 	let mut entity = 0.0;
 	let mut hips = 0.0;
 	let mut handed_over = false;
@@ -1562,10 +1595,8 @@ fn completed_turns_hand_their_turn_to_root_motion_and_the_look_holds_in_the_worl
 			math::assert_float_eq!(rotation, 0.0);
 		}
 		entity += rotation;
-		// The look holds its direction in the world in every step, the hand-over included.
-		math::assert_float_eq!(entity + look_angles(&pose, 2).0, 0.9);
 		// The body turns with the one-shot, then the entity takes over without a jump.
-		let world_hips = entity + look_angles(&pose, 0).0;
+		let world_hips = entity + node_angles(&pose, 0).0;
 		assert!(
 			(world_hips - hips).abs() <= TURN * 0.12,
 			"step {step}: hips jumped from {hips} to {world_hips}"
@@ -1592,68 +1623,47 @@ fn one_shots_cut_short_hand_over_no_turn() {
 }
 
 #[test]
-fn look_chain_keeps_its_side_when_the_target_passes_behind() {
+fn pose_layer_validation_and_resolution_errors() {
+	// Invalid mask weight at build time.
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
-	let mut graph = builder.build(idle).expect("graph should build");
-	let (mut player, mut pool) = look_player(&graph, LOOK_SETTINGS);
-	let frame = MediaTime::from_millis(100);
+	builder.layer("bad").mask(BoneMask::weighted([("Head", 1.5)]));
+	assert!(matches!(
+		builder.build(idle),
+		Err(AnimationGraphBuildError::InvalidLayerMask { layer: 0 })
+	));
 
-	// A chain near the middle takes the target's side.
-	player.set_look(Some(LookTarget::new(-3.0, 0.0)));
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	math::assert_float_eq!(look_angles(&pose, 2).0, -1.2);
-
-	// A chain already well to the right keeps the right as the target passes behind to the left.
-	player.set_look(Some(LookTarget::new(1.0, 0.0)));
-	ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	player.set_look(Some(LookTarget::new(-3.0, 0.0)));
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
-	math::assert_float_eq!(look_angles(&pose, 2).0, 1.2);
-}
-
-#[test]
-fn look_chain_settings_must_resolve_against_the_canonical_skeleton() {
+	// Missing node at canonical skeleton resolution time.
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+	builder.layer("missing").mask(BoneMask::weighted([("Pelvis", 1.0)]));
 	let mut graph = builder.build(idle).expect("graph should build");
-	let frame = MediaTime::from_millis(100);
-
-	let (mut player, mut pool) = look_player(
-		&graph,
-		LookChainSettings {
-			body_node: "Pelvis",
-			..LOOK_SETTINGS
-		},
-	);
+	let (mut player, mut pool) = layered_player(&graph);
 	assert!(matches!(
-		player.advance(&mut graph, frame, idle.id(), &mut pool),
-		Err(AnimationGraphPlayerError::LookChainNodeNotFound { name }) if name == "Pelvis"
+		player.advance(&mut graph, MediaTime::from_millis(100), idle.id(), &mut pool),
+		Err(AnimationGraphPlayerError::LayerNodeNotFound { name }) if name == "Pelvis"
 	));
 
-	let (mut player, mut pool) = look_player(
-		&graph,
-		LookChainSettings {
-			nodes: &[("Head", 0.5), ("Spine", 0.5)],
-			..LOOK_SETTINGS
-		},
-	);
-	assert!(matches!(
-		player.advance(&mut graph, frame, idle.id(), &mut pool),
-		Err(AnimationGraphPlayerError::LookChainNodeNotDescendant { name }) if name == "Spine"
-	));
+	// Layer from another graph and invalid weight at set_layer time.
+	let builder_a = AnimationGraph::builder();
+	let idle_a = builder_a.state("idle").with(AnimationClip::looping("idle.animation"));
+	let layer_a = builder_a.layer("a").id();
+	let graph_a = builder_a.build(idle_a).expect("graph should build");
 
-	let (mut player, mut pool) = look_player(
-		&graph,
-		LookChainSettings {
-			yaw_limit: 4.0,
-			..LOOK_SETTINGS
-		},
+	let builder_b = AnimationGraph::builder();
+	let idle_b = builder_b.state("idle").with(AnimationClip::looping("idle.animation"));
+	let layer_b = builder_b.layer("b").id();
+	let _graph_b = builder_b.build(idle_b).expect("graph should build");
+
+	let (mut player, _pool) = layered_player(&graph_a);
+	assert_eq!(
+		player.set_layer(layer_b.rotation(yaw(0.2))),
+		Err(AnimationGraphPlayerError::LayerFromDifferentGraph)
 	);
-	assert!(matches!(
-		player.advance(&mut graph, frame, idle.id(), &mut pool),
-		Err(AnimationGraphPlayerError::LookChainSettingOutOfRange { setting: "yaw_limit" })
-	));
+	assert_eq!(
+		player.set_layer(layer_a.rotation(yaw(0.2)).weight(1.5)),
+		Err(AnimationGraphPlayerError::InvalidLayerWeight)
+	);
 }
 
 #[test]

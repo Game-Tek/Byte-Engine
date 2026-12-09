@@ -276,6 +276,7 @@ pub struct AnimationGraph {
 	id: std::num::NonZeroU64,
 	states: Vec<AnimationGraphStateData>,
 	spaces: Box<[AnimationSpaceData]>,
+	layers: Box<[AnimationLayerData]>,
 	/// Targets every state can route to after its own routes, with how long each blends in.
 	any_state_routes: Box<[(AnimationStateId, MediaTime)]>,
 	initial: AnimationStateId,
@@ -311,6 +312,7 @@ impl AnimationGraph {
 			data: RefCell::new(Some(AnimationGraphBuilderData {
 				states: Vec::new(),
 				spaces: Vec::new(),
+				layers: Vec::new(),
 				transitions: Vec::new(),
 				any_state_routes: Vec::new(),
 				round_robins: 0,
@@ -328,6 +330,11 @@ impl AnimationGraph {
 	/// Returns the number of authored states.
 	pub fn state_count(&self) -> usize {
 		self.states.len()
+	}
+
+	/// Returns the number of authored pose layers.
+	pub fn layer_count(&self) -> usize {
+		self.layers.len()
 	}
 
 	fn state(&self, id: AnimationStateId) -> &AnimationGraphStateData {
@@ -469,6 +476,7 @@ pub struct AnimationGraphBuilder {
 struct AnimationGraphBuilderData {
 	states: Vec<AnimationGraphStateData>,
 	spaces: Vec<AnimationSpaceData>,
+	layers: Vec<AnimationLayerData>,
 	/// Routes beside their source state, which [`AnimationGraphBuilder::build`] validates before attaching them.
 	transitions: Vec<(AnimationStateId, StateTransition)>,
 	/// Targets every state can route to, added with [`AnimationGraphBuilder::any_state_to`].
@@ -609,6 +617,72 @@ pub struct AnimationGraphSpace<'builder> {
 	graph: std::num::NonZeroU64,
 	data: &'builder RefCell<Option<AnimationGraphBuilderData>>,
 	index: usize,
+}
+
+/// The `AnimationLayerBuilder` struct configures one pose layer on an [`AnimationGraphBuilder`].
+///
+/// Start one with [`AnimationGraphBuilder::layer`], optionally set its mask, blend mode, and coordinate space, then
+/// call [`Self::id`] to keep its [`AnimationLayerId`].
+pub struct AnimationLayerBuilder<'builder> {
+	data: &'builder RefCell<Option<AnimationGraphBuilderData>>,
+	id: AnimationLayerId,
+}
+
+impl AnimationLayerBuilder<'_> {
+	/// Restricts the layer to the nodes and per-node weights in `mask`. Defaults to [`BoneMask::all`].
+	pub fn mask(self, mask: BoneMask) -> Self {
+		let mut data = self.data.borrow_mut();
+		let data = data.as_mut().expect("the animation graph has already been built");
+		data.layers[self.id.index].mask = mask;
+		self
+	}
+
+	/// Sets how the layer combines with the pose beneath it. Defaults to [`LayerBlend::Additive`].
+	pub fn blend(self, blend: LayerBlend) -> Self {
+		let mut data = self.data.borrow_mut();
+		let data = data.as_mut().expect("the animation graph has already been built");
+		data.layers[self.id.index].blend = blend;
+		self
+	}
+
+	/// Composes this layer additively on top of the pose beneath it.
+	pub fn additive(self) -> Self {
+		self.blend(LayerBlend::Additive)
+	}
+
+	/// Blends the pose beneath it toward this layer's transforms.
+	pub fn overriding(self) -> Self {
+		self.blend(LayerBlend::Override)
+	}
+
+	/// Sets the coordinate space in which this layer's transforms are interpreted. Defaults to [`PoseSpace::Local`].
+	pub fn space(self, space: PoseSpace) -> Self {
+		let mut data = self.data.borrow_mut();
+		let data = data.as_mut().expect("the animation graph has already been built");
+		data.layers[self.id.index].space = space;
+		self
+	}
+
+	/// Interprets this layer's transforms in each node's parent-bone space.
+	pub fn in_local_space(self) -> Self {
+		self.space(PoseSpace::Local)
+	}
+
+	/// Interprets this layer's transforms in the skeleton's object (model) space.
+	pub fn in_object_space(self) -> Self {
+		self.space(PoseSpace::Object)
+	}
+
+	/// Returns the durable [`AnimationLayerId`] for sending updates to this layer.
+	pub const fn id(&self) -> AnimationLayerId {
+		self.id
+	}
+}
+
+impl From<AnimationLayerBuilder<'_>> for AnimationLayerId {
+	fn from(builder: AnimationLayerBuilder<'_>) -> Self {
+		builder.id
+	}
 }
 
 /// The `AnimationGraphState` struct connects a state to other states during graph authoring.
@@ -975,8 +1049,8 @@ impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
 
 	/// Hands `yaw`, in radians about +Y, to the entity through root motion when the one-shot completes. Use it for a
 	/// turn in place: pass the angle the clip turns the body in its pose, and make the target a state whose pose
-	/// faces where the clip started, so the entity takes over the turn in the frame the pose gives it up. The look
-	/// chain holds its direction across it on its own. A one-shot cut short hands over no turn.
+	/// faces where the clip started, so the entity takes over the turn in the frame the pose gives it up. A one-shot
+	/// cut short hands over no turn.
 	pub fn turning(mut self, yaw: f32) -> Self {
 		self.turn = yaw;
 		self
@@ -1099,6 +1173,29 @@ impl AnimationGraphBuilder {
 		}
 	}
 
+	/// Adds a named pose layer applied after graph evaluation in the order layers are created.
+	///
+	/// Configure its mask, blend mode, and coordinate space on the returned [`AnimationLayerBuilder`], then keep its
+	/// [`AnimationLayerId`] to send per-entity [`AnimationLayerRequest`] updates.
+	pub fn layer(&self, name: impl Into<String>) -> AnimationLayerBuilder<'_> {
+		let mut data = self.data.borrow_mut();
+		let data = data.as_mut().expect("the animation graph has already been built");
+		let index = data.layers.len();
+		data.layers.push(AnimationLayerData {
+			name: name.into(),
+			mask: BoneMask::all(),
+			blend: LayerBlend::Additive,
+			space: PoseSpace::Local,
+		});
+		AnimationLayerBuilder {
+			data: &self.data,
+			id: AnimationLayerId {
+				graph: self.graph,
+				index,
+			},
+		}
+	}
+
 	/// Adds a route from every state to `target`, taken when the playing state has no route of its own to it. Use it for
 	/// a state any moment can lead to, like a death, instead of a route from each state.
 	///
@@ -1186,6 +1283,20 @@ impl AnimationGraphBuilder {
 			}
 		}
 
+		for (layer_index, layer) in data.layers.iter().enumerate() {
+			if layer.name.trim().is_empty() {
+				return Err(AnimationGraphBuildError::EmptyLayerName { layer: layer_index });
+			}
+			if data.layers[..layer_index].iter().any(|other| other.name == layer.name) {
+				return Err(AnimationGraphBuildError::DuplicateLayerName {
+					name: layer.name.clone(),
+				});
+			}
+			if !layer.mask.is_valid() {
+				return Err(AnimationGraphBuildError::InvalidLayerMask { layer: layer_index });
+			}
+		}
+
 		for (source, transition) in data.transitions {
 			if transition.duration < MediaTime::ZERO {
 				return Err(AnimationGraphBuildError::NegativeTransitionDuration);
@@ -1204,6 +1315,7 @@ impl AnimationGraphBuilder {
 			bound_at: 0,
 			states: data.states,
 			spaces: data.spaces.into(),
+			layers: data.layers.into(),
 			any_state_routes: data.any_state_routes.into(),
 			initial,
 		})
@@ -1295,6 +1407,21 @@ pub enum AnimationGraphBuildError {
 		/// The index of the matched state the point was looked up in.
 		state: usize,
 	},
+	/// A pose layer cannot be identified because its name is empty.
+	EmptyLayerName {
+		/// The index of the unnamed layer.
+		layer: usize,
+	},
+	/// A pose layer name cannot identify one layer because another layer uses it.
+	DuplicateLayerName {
+		/// The name shared by multiple layers.
+		name: String,
+	},
+	/// A pose layer's bone mask is empty or has a weight outside `0.0..=1.0`.
+	InvalidLayerMask {
+		/// The index of the layer with the invalid mask.
+		layer: usize,
+	},
 }
 
 impl fmt::Display for AnimationGraphBuildError {
@@ -1364,12 +1491,25 @@ impl fmt::Display for AnimationGraphBuildError {
 				formatter,
 				"Animation round-robin state has no clips. The most likely cause is state {state} being built with `round_robin` from an empty list."
 			),
+			Self::EmptyLayerName { layer } => write!(
+				formatter,
+				"Animation graph pose layer has no name. The most likely cause is layer {layer} being created with an empty label."
+			),
+			Self::DuplicateLayerName { name } => write!(
+				formatter,
+				"Animation graph pose layer name is duplicated. The most likely cause is multiple layers named '{name}'."
+			),
+			Self::InvalidLayerMask { layer } => write!(
+				formatter,
+				"Animation graph pose layer {layer} has an invalid bone mask. The most likely cause is an empty mask, an empty node name, or a node weight that is non-finite or outside `0.0..=1.0`."
+			),
 		}
 	}
 }
 
 impl std::error::Error for AnimationGraphBuildError {}
 
+mod layer;
 mod motion;
 mod runtime;
 
@@ -1384,6 +1524,8 @@ use std::{
 	},
 };
 
+pub use layer::{AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace};
+use layer::{AnimationLayerData, LayerPose, ResolvedPoseLayer, apply_pose_layer, resolve_pose_layer};
 use math::{AffineMatrix, Vector};
 pub use motion::{
 	AnimationBlend, AnimationMotion, AnimationRequest, LinearGraphState, LinearStateId, MatchedGraphState, MatchedStateId,
@@ -1402,8 +1544,7 @@ use resource_management::{
 pub use runtime::benchmarks;
 pub use runtime::{
 	AnimationGraphPlayer, AnimationGraphPlayerError, AnimationGraphPose, AnimationLoadWorker, AnimationPool,
-	AnimationPoolEvent, AnimationPoolRequest, LookChainSettings, LookTarget, RootMotionRotation, RootMotionSettings,
-	RootMotionTranslation,
+	AnimationPoolEvent, AnimationPoolRequest, RootMotionRotation, RootMotionSettings, RootMotionTranslation,
 };
 
 use super::{
@@ -1411,7 +1552,7 @@ use super::{
 	blend::{BlendSpaceError, BlendWeights, blend_local_poses},
 	inertialization::PoseInertializer,
 	matching::search::{Found, PackedDatabase, Playing, search},
-	math::{NodeLookup, unique_node, wrap_angle, yaw_rotation},
+	math::{NodeLookup, unique_node, yaw_rotation},
 	packed::{PackedAnimation, PackedAnimationData, PackedContents, TrackTargets},
 	skeletal::write_global_pose,
 };

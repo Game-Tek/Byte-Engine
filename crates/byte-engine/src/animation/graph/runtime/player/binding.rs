@@ -66,15 +66,28 @@ pub(in super::super::super) struct GraphBinding {
 	pub(super) skeleton: Skeleton,
 	/// One slot per graph state, filled once the state's clips are resident.
 	states: Box<[Option<StateBinding>]>,
+	/// Resolved pose layers, or the first error if a layer's mask failed to resolve against the canonical skeleton.
+	layers: Result<Box<[ResolvedPoseLayer]>, AnimationGraphPlayerError>,
 }
 
 impl GraphBinding {
-	/// Creates a binding onto `skeleton` with none of its `state_count` states bound.
-	fn new(skeleton: Skeleton, state_count: usize) -> Self {
+	/// Creates a binding onto `skeleton` with none of its `state_count` states bound, and resolves `layers` against it.
+	fn new(skeleton: Skeleton, state_count: usize, layers: &[AnimationLayerData]) -> Self {
+		let layers = layers
+			.iter()
+			.map(|layer| resolve_pose_layer(&skeleton, layer))
+			.collect::<Result<Vec<_>, _>>()
+			.map(Vec::into_boxed_slice);
 		Self {
 			skeleton,
 			states: (0..state_count).map(|_| None).collect(),
+			layers,
 		}
+	}
+
+	/// Returns the resolved pose layers, or the error from resolving them against the canonical skeleton.
+	pub(super) fn layers(&self) -> Result<&[ResolvedPoseLayer], AnimationGraphPlayerError> {
+		self.layers.as_deref().map_err(Clone::clone)
 	}
 
 	/// Returns a state's binding, which [`AnimationGraph::bind`] made before any player could start the state.
@@ -111,7 +124,7 @@ impl AnimationGraph {
 				nodes: resident.nodes.clone(),
 				root_bone: resident.root_bone,
 			};
-			self.binding = Some(GraphBinding::new(skeleton, self.states.len()));
+			self.binding = Some(GraphBinding::new(skeleton, self.states.len(), &self.layers));
 		}
 		let binding = self.binding.as_mut().expect("the graph was bound above");
 		for (slot, state) in binding.states.iter_mut().zip(&self.states) {

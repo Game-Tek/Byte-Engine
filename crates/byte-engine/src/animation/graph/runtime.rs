@@ -478,8 +478,8 @@ use crate::core::execution::alley::LaneOwned;
 pub mod benchmarks;
 
 pub use player::{
-	AnimationGraphPlayer, AnimationGraphPlayerError, AnimationGraphPose, LookChainSettings, LookTarget, RootMotionRotation,
-	RootMotionSettings, RootMotionTranslation,
+	AnimationGraphPlayer, AnimationGraphPlayerError, AnimationGraphPose, RootMotionRotation, RootMotionSettings,
+	RootMotionTranslation,
 };
 
 #[cfg(test)]

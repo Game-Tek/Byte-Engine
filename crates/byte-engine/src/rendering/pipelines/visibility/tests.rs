@@ -503,6 +503,7 @@ mod virtual_shadows;
 fn two_mesh_geometry_capacity() -> GeometryCapacity {
 	GeometryCapacity {
 		vertices: 200,
+		deformed_vertices: 50,
 		vertex_indices: 400,
 		triangles: 600,
 		meshlets: 8,
@@ -559,6 +560,47 @@ fn a_mesh_one_stream_cannot_hold_takes_nothing_from_the_others() {
 	// Two meshes still fill every stream, so the rejected mesh left no range behind.
 	assert!(take(geometry_fixture_mesh()).is_ok());
 	assert!(take(geometry_fixture_mesh()).is_ok());
+}
+
+#[test]
+fn deformed_and_static_vertices_occupy_disjoint_partitions() {
+	let capacity = two_mesh_geometry_capacity();
+	let mut ranges = GeometryRanges::new(capacity);
+
+	let deformed_a = ranges.take_deformed_vertices(30).expect("first deformed range fits");
+	let deformed_b = ranges.take_deformed_vertices(20).expect("second deformed range fits");
+	assert_eq!(deformed_a, 0..30);
+	assert_eq!(deformed_b, 30..50);
+	assert!(ranges.take_deformed_vertices(1).is_none());
+
+	let mesh = ranges.take(&geometry_fixture_mesh()).expect("static mesh fits after deformed prefix");
+	assert_eq!(mesh.vertices, 50..150);
+
+	ranges.give_back_deformed_vertices(deformed_a);
+	assert_eq!(ranges.take_deformed_vertices(30), Some(0..30));
+	ranges.give_back(mesh);
+	let reused = ranges.take(&geometry_fixture_mesh()).expect("freed static mesh range is reused");
+	assert_eq!(reused.vertices, 50..150);
+}
+
+#[test]
+fn zero_deformed_capacity_is_valid_and_overflow_is_rejected() {
+	let zero_deformed = GeometryCapacity {
+		deformed_vertices: 0,
+		..two_mesh_geometry_capacity()
+	};
+	assert!(zero_deformed.validate().is_ok());
+	let mut ranges = GeometryRanges::new(zero_deformed);
+	assert!(ranges.take_deformed_vertices(1).is_none());
+	let mesh = ranges.take(&geometry_fixture_mesh()).expect("static mesh starts at zero");
+	assert_eq!(mesh.vertices, 0..100);
+
+	let overflow = GeometryCapacity {
+		vertices: u32::MAX,
+		deformed_vertices: 1,
+		..two_mesh_geometry_capacity()
+	};
+	assert!(overflow.validate().is_err());
 }
 
 /* Fog light */

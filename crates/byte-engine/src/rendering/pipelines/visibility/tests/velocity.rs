@@ -263,3 +263,82 @@ fn a_turning_camera_moves_the_background() {
 	assert_motion(background, [center[0] - shown_before[0], center[1] - shown_before[1]]);
 	assert!(background[0].abs() > 0.1, "{background:?}");
 }
+
+/// Deformed vertex `vec3f16` deltas (`previous - current`) reconstruct the previous model point and match exact
+/// projected motion, while zero deltas produce zero motion.
+#[test]
+fn deformed_vertex_deltas_reconstruct_surface_motion() {
+	let source = r#"
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::velocity::*;
+
+DeltaFixture: struct {
+	view_projection: mat4f,
+	position0: vec3f,
+	position1: vec3f,
+	position2: vec3f,
+	barycentric: vec2f,
+	delta0: vec3f16,
+	delta1: vec3f16,
+	delta2: vec3f16,
+}
+
+DeltaTest: layer {
+	fixture: descriptor<{ type: DeltaFixture, binding: 0, access: read }>;
+	motion_output: descriptor<{ type: StorageImage, binding: 1, access: write }>;
+}
+
+main: fn (input: StageInput, test: DeltaTest) -> void {
+	let extent: vec2f = vec2f(8.0, 8.0);
+	let b: vec2f = test.fixture.barycentric;
+	let model_point: vec3f = test.fixture.position0
+		+ b.x * (test.fixture.position1 - test.fixture.position0)
+		+ b.y * (test.fixture.position2 - test.fixture.position0);
+	let d0: vec3f = vec3f(test.fixture.delta0);
+	let d1: vec3f = vec3f(test.fixture.delta1);
+	let d2: vec3f = vec3f(test.fixture.delta2);
+	let previous_model_point: vec3f = model_point + d0 + b.x * (d1 - d0) + b.y * (d2 - d0);
+	let motion: vec2f = surface_motion(
+		test.fixture.view_projection * vec4f(model_point.x, model_point.y, model_point.z, 1.0),
+		vec2f(0.0, 0.0),
+		test.fixture.view_projection * vec4f(previous_model_point.x, previous_model_point.y, previous_model_point.z, 1.0),
+		extent
+	);
+	write(test.motion_output, input.thread_id, vec4f(motion.x, motion.y, 0.0, 0.0));
+}
+"#;
+	let builtins = besl::Builtins::new();
+	let program = compile(&link_program(&builtins, source, "deformed delta motion test"));
+	let run = |deltas: [[f32; 3]; 3]| {
+		let mut fixture = program.buffer("fixture");
+		fixture
+			.write("view_projection", matrix(camera().view_projection().into()))
+			.unwrap();
+		fixture.write("position0", Value::Vec3F([0.0, 0.0, WALL_Z])).unwrap();
+		fixture.write("position1", Value::Vec3F([0.4, 0.0, WALL_Z])).unwrap();
+		fixture.write("position2", Value::Vec3F([0.0, 0.4, WALL_Z])).unwrap();
+		fixture.write("barycentric", Value::Vec2F([0.25, 0.5])).unwrap();
+		for (name, delta) in [("delta0", deltas[0]), ("delta1", deltas[1]), ("delta2", deltas[2])] {
+			fixture
+				.write(name, Value::Vec3F16(delta.map(half::f16::from_f32)))
+				.unwrap();
+		}
+		let mut output = empty_image(EXTENT, EXTENT);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer("fixture", &mut fixture);
+		descriptors.bind_image("motion_output", &mut output);
+		run_at(&program, &mut descriptors, [0, 0]);
+		let [mx, my, _, _] = rgba(&output, [0, 0]);
+		[mx, my]
+	};
+
+	assert_motion(run([[0.0; 3]; 3]), [0.0, 0.0]);
+
+	// Current interpolated point is (0.1, 0.2, WALL_Z); previous vertices were shifted by (-0.05, +0.02, 0).
+	let current = [0.1_f32, 0.2, WALL_Z];
+	let delta = [-0.05_f32, 0.02, 0.0];
+	let previous = [current[0] + delta[0], current[1] + delta[1], current[2] + delta[2]];
+	let p_curr = pixel_of(camera(), current);
+	let p_prev = pixel_of(camera(), previous);
+	assert_motion(run([delta; 3]), [p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]]);
+}

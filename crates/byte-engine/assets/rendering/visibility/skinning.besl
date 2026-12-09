@@ -8,6 +8,7 @@ push_constant: push_constant {
 	palette_count: u32,
 	vertex_count: u32,
 	palette_kind: u32,
+	previous_valid: u32,
 }
 
 safe_normalize: fn(value: vec3f, fallback: vec3f) -> vec3f {
@@ -84,10 +85,17 @@ encode_octahedral_normal: fn(normal: vec3f) -> vec2u16 {
 	);
 }
 
-// Writes one posed vertex into the instance's range of the resident streams, keeping the position it replaces as the
-// previous frame's.
+// Writes one posed vertex into the instance's range of the resident streams, recording its object-space delta
+// (`previous - current`) when the range held last frame's positions, or zero on its first deformed frame.
 write_vertex: fn(skinning: Skinning, index: u32, position: vec3f, normal: vec3f) -> void {
-	skinning.previous_vertex_positions[index] = skinning.vertex_positions[index];
+	let delta: vec3f16 = vec3f16(0.0, 0.0, 0.0);
+	when push_constant.previous_valid != 0 {
+		true => {
+			delta = encode_vertex_delta(skinning.vertex_positions[index] - position);
+		}
+		false => {}
+	}
+	skinning.previous_vertex_deltas[index] = delta;
 	skinning.vertex_positions[index] = position;
 	skinning.vertex_normals[index] = encode_octahedral_normal(normal);
 }

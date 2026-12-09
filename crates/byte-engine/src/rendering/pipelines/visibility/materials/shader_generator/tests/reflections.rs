@@ -858,7 +858,7 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	positions.write(destination as usize, Value::Vec3F([7.0, 8.0, 9.0])).unwrap();
 	let mut normals = executable.array_buffer("vertex_normals", VERTICES);
 	normals.write(source as usize, Value::Vec2U16(normal)).unwrap();
-	let mut previous = executable.array_buffer("previous_vertex_positions", VERTICES);
+	let mut previous = executable.array_buffer("previous_vertex_deltas", VERTICES);
 	let mut uvs = executable.array_buffer("vertex_uvs", VERTICES);
 	uvs.write(source as usize, Value::Vec2F16([half::f16::from_f32(0.5); 2]))
 		.unwrap();
@@ -911,26 +911,32 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	let mut push_constant = executable.push_constant_buffer();
 	push_constant.write("chunk_count", Value::U32(chunk_count)).unwrap();
 
-	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer("vertex_positions", &mut positions);
-	descriptors.bind_buffer("vertex_normals", &mut normals);
-	descriptors.bind_buffer("previous_vertex_positions", &mut previous);
-	descriptors.bind_buffer("vertex_uvs", &mut uvs);
-	descriptors.bind_buffer("meshes", &mut meshes);
-	descriptors.bind_buffer("material_parameters", &mut parameters);
-	descriptors.bind_buffer("frame", &mut frame);
-	descriptors.bind_buffer("displacement_dispatches", &mut dispatches);
-	descriptors.bind_buffer("displacement_chunks", &mut chunks);
-	descriptors.bind_push_constant(&mut push_constant);
 	// The fourth thread of the second row's second workgroup of 64.
 	let lane = besl::vm::Lane {
 		thread_id: [64 + 3, 1],
 		thread_idx: 3,
 		..besl::vm::Lane::default()
 	};
-	executable
-		.run_lane(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), lane)
-		.expect("the displacement shader should run in the VM");
+	let mut run = |positions: &mut besl::vm::Buffer,
+	           normals: &mut besl::vm::Buffer,
+	           previous: &mut besl::vm::Buffer,
+	           dispatches: &mut besl::vm::Buffer| {
+		let mut descriptors = executable.bindings();
+		descriptors.bind_buffer("vertex_positions", positions);
+		descriptors.bind_buffer("vertex_normals", normals);
+		descriptors.bind_buffer("previous_vertex_deltas", previous);
+		descriptors.bind_buffer("vertex_uvs", &mut uvs);
+		descriptors.bind_buffer("meshes", &mut meshes);
+		descriptors.bind_buffer("material_parameters", &mut parameters);
+		descriptors.bind_buffer("frame", &mut frame);
+		descriptors.bind_buffer("displacement_dispatches", dispatches);
+		descriptors.bind_buffer("displacement_chunks", &mut chunks);
+		descriptors.bind_push_constant(&mut push_constant);
+		executable
+			.run_lane(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), lane)
+			.expect("the displacement shader should run in the VM");
+	};
+	run(&mut positions, &mut normals, &mut previous, &mut dispatches);
 
 	let world = [12.0f32, 4.0, 0.0];
 	// The height is the rest vertex's object-space y, not its world-space one.
@@ -948,7 +954,56 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 			"Axis {axis} of the moved vertex is {actual}, expected {expected}. The most likely cause is a world offset turned into object space with the wrong matrix."
 		);
 	}
-	assert_eq!(read(&previous, destination), [7.0, 8.0, 9.0]);
+	let read_delta = |buffer: &besl::vm::Buffer, index: u32| match buffer.read(index as usize).unwrap() {
+		Value::Vec3F16(value) => value.map(half::f16::to_f32),
+		other => panic!("Expected a vec3f16 delta, found {other:?}."),
+	};
+	// `FromRange` writes `previous_position - moved_position` as `vec3f16`.
+	let expected_delta = [7.0 - moved[0], 8.0 - moved[1], 9.0 - moved[2]];
+	for (axis, (actual, expected)) in read_delta(&previous, destination).into_iter().zip(expected_delta).enumerate() {
+		assert!(
+			(actual - expected).abs() < 0.01,
+			"Axis {axis} of the FromRange delta is {actual}, expected {expected}."
+		);
+	}
 	assert_eq!(normals.read(destination as usize).unwrap(), Value::Vec2U16(normal));
 	assert_eq!(read(&positions, source), rest, "the rest vertex stays put");
+
+	// `IsCurrent` writes an exact zero delta so a first deformed frame shows no motion.
+	dispatches
+		.write(
+			Place::from(record as usize).member("previous"),
+			Value::U32(super::super::super::super::geometry::displacement::DisplacementPrevious::IsCurrent as u32),
+		)
+		.unwrap();
+	run(&mut positions, &mut normals, &mut previous, &mut dispatches);
+	assert_eq!(read_delta(&previous, destination), [0.0, 0.0, 0.0]);
+
+	// `FromSkinning` composes `(P_prev - S_curr) - offset == P_prev - P_curr`.
+	let skinned_delta = [0.5_f32, -0.25, 1.0];
+	previous
+		.write(destination as usize, Value::Vec3F16(skinned_delta.map(half::f16::from_f32)))
+		.unwrap();
+	dispatches
+		.write(
+			Place::from(record as usize).member("previous"),
+			Value::U32(super::super::super::super::geometry::displacement::DisplacementPrevious::FromSkinning as u32),
+		)
+		.unwrap();
+	run(&mut positions, &mut normals, &mut previous, &mut dispatches);
+	let offset = [moved[0] - rest[0], moved[1] - rest[1], moved[2] - rest[2]];
+	for (axis, (actual, expected)) in read_delta(&previous, destination)
+		.into_iter()
+		.zip([
+			skinned_delta[0] - offset[0],
+			skinned_delta[1] - offset[1],
+			skinned_delta[2] - offset[2],
+		])
+		.enumerate()
+	{
+		assert!(
+			(actual - expected).abs() < 0.01,
+			"Axis {axis} of the FromSkinning delta is {actual}, expected {expected}."
+		);
+	}
 }

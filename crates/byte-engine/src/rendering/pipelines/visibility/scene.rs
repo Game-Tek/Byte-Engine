@@ -65,9 +65,9 @@ pub struct RenderEntity {
 	pub(crate) skinning: Option<RenderSkin>,
 	/// The instance's own vertices, which skinning poses and displacement moves, once it's first drawn deformed.
 	pub(crate) own_vertices: OwnVertices,
-	/// Whether displacement moved the instance's own vertices in the last frame that drew it, so they hold its previous
-	/// positions.
-	pub(crate) displaced: bool,
+	/// Whether skinning or displacement wrote the instance's own vertices in the last frame that drew it, so they hold
+	/// its previous positions.
+	pub(crate) deformed_last_frame: bool,
 	/// Where the primitive's light lies in the resident lightmap, or [`InstanceLightmap::NONE`].
 	pub(crate) lightmap: InstanceLightmap,
 }

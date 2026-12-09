@@ -702,7 +702,7 @@ impl VisibilityRenderPass {
 	/// has a [`ProbeVolume`] that probe GI can light this sink from. `blue_noise` is the texture the screen-space
 	/// passes draw their per-pixel random numbers from, and `cortao_tables` the lookup tables CORTAO reads, present
 	/// when the project built CORTAO in. Material evaluation reads deformed vertices'
-	/// `previous_vertex_positions` for motion, and keeps `instance_capacity` previous model-to-clip transforms.
+	/// `previous_vertex_deltas` for motion, and keeps `instance_capacity` previous model-to-clip transforms.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: PipelineManagerClient,
@@ -720,7 +720,7 @@ impl VisibilityRenderPass {
 		debug_views: crate::rendering::DebugViews,
 		blue_noise: ghi::ImageHandle,
 		cortao_tables: Option<CortaoTables>,
-		previous_vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
+		previous_vertex_deltas: ghi::BufferHandle<[ghi::pod::Vec3f16]>,
 		instance_capacity: u32,
 	) -> Self {
 		// Material evaluation binds the motion state's buffers, so it exists before the evaluation set is written.
@@ -833,7 +833,7 @@ impl VisibilityRenderPass {
 			evaluation.image("velocity_map", targets.velocity.velocity),
 			evaluation.buffer("motion_parameters", velocity.parameters()),
 			evaluation.buffer("previous_clip_transforms", velocity.previous_clip_transforms()),
-			evaluation.buffer("previous_vertex_positions", previous_vertex_positions),
+			evaluation.buffer("previous_vertex_deltas", previous_vertex_deltas),
 			// Blended materials read the opaque depth behind them in place; the layer fixes its point sampler.
 			evaluation.texture("backdrop_depth", depth),
 		]);

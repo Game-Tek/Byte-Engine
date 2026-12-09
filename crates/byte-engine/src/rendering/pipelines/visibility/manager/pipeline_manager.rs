@@ -640,7 +640,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			debug_views,
 			self.blue_noise,
 			self.cortao_tables,
-			self.geometry.previous_vertex_positions,
+			self.geometry.previous_vertex_deltas,
 			self.settings.instance_capacity.instances,
 		);
 		context.write(&self.environment.bound.descriptor_writes(render_pass.material_evaluation()));

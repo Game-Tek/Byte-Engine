@@ -27,6 +27,6 @@ Skinning: layer {
 	// Octahedrally encoded unit normals, as the loader writes them.
 	vertex_normals: descriptor<{ type: vec2u16[], binding: 7, access: write, memory: device }>;
 	dual_quaternion_palette: descriptor<{ type: DualQuaternionPalette, binding: 6, access: read, memory: device }>;
-	// Each posed vertex's position before this frame's skinning replaced it, which the velocity stage reads.
-	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 8, access: write, memory: device }>;
+	// Each posed vertex's object-space delta (`previous - current`) as `vec3f16`, which the velocity stage reads.
+	previous_vertex_deltas: descriptor<{ type: vec3f16[], binding: 8, access: write, memory: device }>;
 }

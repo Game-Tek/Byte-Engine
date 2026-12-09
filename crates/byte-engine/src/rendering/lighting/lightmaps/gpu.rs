@@ -263,6 +263,7 @@ async fn scene_capacity(resources: &ResourceManager, scene: &LevelScene) -> Resu
 	// Every buffer holds at least one element, even for a level without meshes.
 	let capacity = GeometryCapacity {
 		vertices: total.vertices.max(1),
+		deformed_vertices: 0,
 		vertex_indices: total.primitive_indices.max(1),
 		triangles: total.triangles.max(1),
 		meshlets: total.meshlets.max(1),

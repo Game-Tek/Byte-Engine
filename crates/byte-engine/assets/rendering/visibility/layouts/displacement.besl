@@ -41,8 +41,9 @@ DisplacementVertices: layer {
 	// Octahedrally encoded unit normals, as the loader writes them. The pass copies a rest normal into the instance's
 	// range when skinning didn't write one there.
 	vertex_normals: descriptor<{ type: vec2u16[], binding: 1, access: read_write, memory: device }>;
-	// Each moved vertex's position in the previous frame, which the velocity stage reads.
-	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 2, access: write, memory: device }>;
+	// Each moved vertex's object-space delta (`previous - current`) as `vec3f16`, which the velocity stage reads.
+	// Read-write because a skinned+displaced vertex updates the delta skinning wrote this frame.
+	previous_vertex_deltas: descriptor<{ type: vec3f16[], binding: 2, access: read_write, memory: device }>;
 	// This frame's displaced instances, which the CPU writes.
 	displacement_dispatches: descriptor<{ type: DisplacementDispatches, binding: 3, access: read, memory: device }>;
 	// This frame's chunk table, which the CPU writes.

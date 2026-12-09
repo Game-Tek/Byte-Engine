@@ -132,12 +132,13 @@ Every value here is validated, and a bad one stops startup.
 | --- | --- | --- | --- |
 | `render.shadow-maps.budget-mb` | Positive MiB | 128 | Shadow-map memory shared by every shadow-casting light. |
 | `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](/docs/reference/rendering#shadow-map-updates). |
-| `render.geometry.vertex-capacity` | Positive count | 262,144 | Scene-wide vertices: every resident mesh's, plus each posed skinned instance's own. |
+| `render.geometry.vertex-capacity` | Positive count | 262,144 | Scene-wide resident mesh vertices. |
 | `render.geometry.vertex-index-capacity` | Positive count | 524,288 | Meshlet-local vertex indices. With `render.geometry.meshlet-vertices` on, each also takes a 16-byte meshlet vertex. |
 | `render.geometry.meshlet-vertices` | `true` or `false` | `true` | Keeps every meshlet's vertex positions, UVs, and normals in the meshlet's own order, which the visibility pipeline [draws from](/docs/reference/rendering#the-visibility-pipeline). `false` saves that memory and draws from the indexed vertices. |
 | `render.geometry.triangle-capacity` | Positive count | 524,288 | Triangles. |
 | `render.geometry.meshlet-capacity` | Positive count | 8,192 | Meshlets. |
 | `render.geometry.level-capacity` | 1 through 16,777,216 | 4,096 | Resident detail levels: one per level of a primitive whose geometry is loaded. |
+| `render.geometry.deformed-vertex-capacity` | Non-negative count | 262,144 (or `vertex-capacity / 4`) | Posed and displaced instance vertices, paired with `previous_vertex_deltas`. |
 | `render.geometry.skinning-vertex-capacity` | Positive count | 262,144 | Bind-pose vertices for GPU skinning. |
 | `render.instances.capacity` | 1 through 33,554,432 | 1,024 | Instances one frame draws, one per primitive of a renderable mesh. A primitive past it isn't drawn, with one warning. |
 | `render.instances.meshlet-group-capacity` | 1 through 524,288 | 131,072 | Groups of meshlets that one frame culls. An instance takes one per 32 meshlets of the level it draws, or one per meshlet when the level has 8 meshlets or fewer. An instance past it isn't drawn, with one warning. |

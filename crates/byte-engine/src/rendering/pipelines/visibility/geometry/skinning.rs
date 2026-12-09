@@ -44,6 +44,8 @@ pub(crate) struct SkinningDispatch {
 	pub(crate) palette_count: u32,
 	pub(crate) vertex_count: u32,
 	pub(crate) palette_kind: u32,
+	/// `1` when the destination range holds last frame's deformed positions; `0` writes zero delta.
+	pub(crate) previous_valid: u32,
 }
 
 /// The `SkinningPass` struct owns the frame-local palettes that pose every animated instance's vertices.
@@ -75,7 +77,7 @@ impl SkinningPass {
 					set.buffer("matrix_palette", matrix_palette_buffer),
 					set.buffer("dual_quaternion_palette", dual_quaternion_palette_buffer),
 					set.buffer("vertex_positions", geometry.vertex_positions),
-					set.buffer("previous_vertex_positions", geometry.previous_vertex_positions),
+					set.buffer("previous_vertex_deltas", geometry.previous_vertex_deltas),
 					set.buffer("vertex_normals", geometry.vertex_normals),
 				]
 			});
@@ -246,7 +248,7 @@ mod tests {
 		"vertex_positions",
 		"dual_quaternion_palette",
 		"vertex_normals",
-		"previous_vertex_positions",
+		"previous_vertex_deltas",
 	];
 
 	/// Binds every skinning descriptor and runs one lane at the origin.
@@ -267,6 +269,7 @@ mod tests {
 			("palette_count", dispatch.palette_count),
 			("vertex_count", dispatch.vertex_count),
 			("palette_kind", dispatch.palette_kind),
+			("previous_valid", dispatch.previous_valid),
 		] {
 			push_constant
 				.write(field, Value::U32(value))
@@ -277,7 +280,14 @@ mod tests {
 	/// Positions in [`DESCRIPTORS`] of the resident streams skinning writes.
 	const POSITIONS: usize = 5;
 	const NORMALS: usize = 7;
-	const PREVIOUS_POSITIONS: usize = 8;
+	const PREVIOUS_DELTAS: usize = 8;
+
+	fn read_delta(buffers: &[Buffer; 9], index: usize) -> [f32; 3] {
+		match buffers[PREVIOUS_DELTAS].read(index).expect("Missing previous vertex delta.") {
+			Value::Vec3F16(value) => value.map(half::f16::to_f32),
+			other => panic!("Skinning wrote a non-vec3f16 delta: {other:?}"),
+		}
+	}
 
 	fn read_position(buffers: &[Buffer; 9], index: usize) -> [f32; 3] {
 		match buffers[POSITIONS].read(index).expect("Missing skinned position.") {
@@ -314,8 +324,18 @@ mod tests {
 			),
 			(set_layouts::SKINNING, "vertex_positions", std::mem::size_of::<[f32; 3]>()),
 			(set_layouts::SKINNING, "vertex_normals", std::mem::size_of::<[u16; 2]>()),
+			(
+				set_layouts::SKINNING,
+				"previous_vertex_deltas",
+				std::mem::size_of::<ghi::pod::Vec3f16>(),
+			),
 		]);
-		assert_eq!(std::mem::size_of::<SkinningDispatch>(), 24);
+		assert_eq!(std::mem::size_of::<SkinningDispatch>(), 28);
+		let pipeline = include_str!("../../../../../assets/rendering/visibility/skinning.pipeline");
+		assert!(
+			pipeline.contains(&format!("\"size\":{}", std::mem::size_of::<SkinningDispatch>())),
+			"skinning.pipeline push constant size must match SkinningDispatch"
+		);
 	}
 
 	#[test]
@@ -367,7 +387,7 @@ mod tests {
 	fn skinning_buffers(program: &besl::vm::ExecutableProgram) -> [Buffer; 9] {
 		const VERTEX_COUNT: usize = 4;
 		std::array::from_fn(|index| {
-			if index < 4 || index == POSITIONS || index == NORMALS || index == PREVIOUS_POSITIONS {
+			if index < 4 || index == POSITIONS || index == NORMALS || index == PREVIOUS_DELTAS {
 				program.array_buffer(DESCRIPTORS[index], VERTEX_COUNT)
 			} else {
 				program.buffer(DESCRIPTORS[index])
@@ -389,6 +409,10 @@ mod tests {
 		weights.write(1, Value::Vec4F([0.5, 0.5, 0.0, 0.0])).expect("source weights");
 		write_translation_matrix(palette, 1, [2.0, 0.0, 0.0]);
 		write_translation_matrix(palette, 2, [0.0, 4.0, 0.0]);
+		// Pre-fill the destination slot with stale data; first frame (`previous_valid = 0`) must still write zero delta.
+		buffers[POSITIONS]
+			.write(2, Value::Vec3F([99.0, -42.0, 17.0]))
+			.expect("stale destination position");
 		write_dispatch(
 			&mut push_constant,
 			SkinningDispatch {
@@ -398,6 +422,7 @@ mod tests {
 				palette_count: 2,
 				vertex_count: 1,
 				palette_kind: SkinningPaletteKind::Matrix as u32,
+				previous_valid: 0,
 			},
 		);
 
@@ -405,15 +430,30 @@ mod tests {
 
 		assert_eq!(read_position(&buffers, 2), [2.0, 3.0, 1.0]);
 		assert_eq!(read_normal(&buffers, 2), encoded([0.0, 0.0, 1.0]));
+		assert_eq!(read_delta(&buffers, 2), [0.0, 0.0, 0.0]);
 
-		// The next pose keeps the position it replaces as the previous frame's, which the velocity stage reads.
+		// The next pose writes `previous - current` as a `vec3f16` delta, which the velocity stage adds back.
 		write_translation_matrix(&mut buffers[4], 2, [0.0, 6.0, 0.0]);
+		push_constant
+			.write("previous_valid", Value::U32(1))
+			.expect("skinning previous_valid");
 		run_skinning(&program, &mut buffers, &mut push_constant);
 		assert_eq!(read_position(&buffers, 2), [2.0, 4.0, 1.0]);
-		match buffers[PREVIOUS_POSITIONS].read(2).expect("Missing previous position.") {
-			Value::Vec3F(previous) => assert_eq!(previous, [2.0, 3.0, 1.0]),
-			_ => panic!("Skinning kept a non-vector previous position."),
-		}
+		assert_eq!(read_delta(&buffers, 2), [0.0, -1.0, 0.0]);
+
+		// A still pose on the following frame writes an exact zero delta.
+		run_skinning(&program, &mut buffers, &mut push_constant);
+		assert_eq!(read_delta(&buffers, 2), [0.0, 0.0, 0.0]);
+
+		// An extreme jump beyond f16 range clamps to finite ±65504 instead of writing infinities.
+		buffers[POSITIONS]
+			.write(2, Value::Vec3F([1.0e6, -1.0e6, 0.0]))
+			.expect("extreme previous position");
+		run_skinning(&program, &mut buffers, &mut push_constant);
+		let clamped = read_delta(&buffers, 2);
+		assert!(clamped.into_iter().all(f32::is_finite), "delta overflowed: {clamped:?}");
+		assert_eq!(clamped[0], 65504.0);
+		assert_eq!(clamped[1], -65504.0);
 
 		// A malformed legacy joint must produce legal bind-pose output without indexing beyond the palette.
 		buffers[2]
@@ -474,6 +514,7 @@ mod tests {
 				palette_count: 2,
 				vertex_count: 1,
 				palette_kind: SkinningPaletteKind::DualQuaternion as u32,
+				previous_valid: 0,
 			},
 		);
 

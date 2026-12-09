@@ -448,14 +448,14 @@ material_evaluation_motion: fn () -> void {
 		true => {
 			let model_point: vec3f = position0 + barycentric.x * (position1 - position0) + barycentric.y * (position2 - position0);
 			let previous_model_point: vec3f = model_point;
-			// Skinning and displacement keep each deformed vertex's previous position; deformed instances read the indexed
-			// streams, so the triangle's vertex indices are set.
+			// Skinning and displacement keep each deformed vertex's object-space delta (`previous - current`) in
+			// `previous_vertex_deltas`; deformed instances read the indexed streams, so the triangle's vertex indices are set.
 			when (mesh.level & MESH_FLAG_DEFORMED) != 0 {
 				true => {
-					let previous0: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[0]];
-					let previous1: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[1]];
-					let previous2: vec3f = material_evaluation.previous_vertex_positions[triangle_vertex_indices[2]];
-					previous_model_point = previous0 + barycentric.x * (previous1 - previous0) + barycentric.y * (previous2 - previous0);
+					let delta0: vec3f = vec3f(material_evaluation.previous_vertex_deltas[triangle_vertex_indices[0]]);
+					let delta1: vec3f = vec3f(material_evaluation.previous_vertex_deltas[triangle_vertex_indices[1]]);
+					let delta2: vec3f = vec3f(material_evaluation.previous_vertex_deltas[triangle_vertex_indices[2]]);
+					previous_model_point = model_point + delta0 + barycentric.x * (delta1 - delta0) + barycentric.y * (delta2 - delta0);
 				}
 				false => {}
 			}

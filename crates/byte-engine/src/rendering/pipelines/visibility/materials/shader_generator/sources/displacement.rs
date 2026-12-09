@@ -43,18 +43,28 @@ displacement_main: fn (input: StageInput) -> void {
 	let rest_normal: vec3f = normalize(transform_normal(mesh.model[0], mesh.model[1], mesh.model[2], decode_octahedral_normal(encoded_normal)));
 	let vertex_uv: vec2f = vec2f(scene.vertex_uvs[source_vertex_index]);
 	let displacement: vec3f = vec3f(0.0, 0.0, 0.0);
-	let moved_position: vec3f = object_position + object_offset(mesh.model, displacement);
-	// `DisplacementPrevious::FromRange` keeps the position the last frame moved the vertex to, and `IsCurrent` the
-	// moved one, so a first frame shows no motion. `FromSkinning` leaves what skinning kept.
+	let offset: vec3f = object_offset(mesh.model, displacement);
+	let moved_position: vec3f = object_position + offset;
+	// `DisplacementPrevious::FromSkinning` (0) updates the delta skinning wrote (`P_prev - S_curr`) by subtracting
+	// `offset` so it equals `P_prev - P_curr`. `FromRange` (1) diffs against the last frame's moved position in the
+	// range, and `IsCurrent` (2) writes zero delta so a first frame shows no motion.
+	when dispatch.previous == 0 {
+		true => {
+			let skinned_delta: vec3f = vec3f(vertices.previous_vertex_deltas[destination_vertex_index]);
+			vertices.previous_vertex_deltas[destination_vertex_index] = encode_vertex_delta(skinned_delta - offset);
+		}
+		false => {}
+	}
 	when dispatch.previous == 1 {
 		true => {
-			vertices.previous_vertex_positions[destination_vertex_index] = vertices.vertex_positions[destination_vertex_index];
+			vertices.previous_vertex_deltas[destination_vertex_index] =
+				encode_vertex_delta(vertices.vertex_positions[destination_vertex_index] - moved_position);
 		}
 		false => {}
 	}
 	when dispatch.previous == 2 {
 		true => {
-			vertices.previous_vertex_positions[destination_vertex_index] = moved_position;
+			vertices.previous_vertex_deltas[destination_vertex_index] = vec3f16(0.0, 0.0, 0.0);
 		}
 		false => {}
 	}

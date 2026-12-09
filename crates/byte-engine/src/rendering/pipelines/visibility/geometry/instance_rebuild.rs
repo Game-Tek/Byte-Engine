@@ -553,7 +553,7 @@ mod tests {
 				residency: None,
 				skinning: None,
 				own_vertices: OwnVertices::Unallocated,
-				displaced: false,
+				deformed_last_frame: false,
 				lightmap: InstanceLightmap::NONE,
 			});
 			if index % 7 == 3 {
@@ -777,7 +777,7 @@ mod tests {
 					residency: residencies.slot(MeshKey::Generated(1), primitive as u32),
 					skinning: None,
 					own_vertices: OwnVertices::Unallocated,
-					displaced: false,
+					deformed_last_frame: false,
 					lightmap: InstanceLightmap::NONE,
 				});
 			}

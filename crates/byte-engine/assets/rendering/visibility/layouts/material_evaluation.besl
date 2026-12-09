@@ -137,8 +137,8 @@ MaterialEvaluation: layer {
 	motion_parameters: descriptor<{ type: MotionParameters, binding: 26, access: read, memory: constant }>;
 	// Each instance's model-to-clip transform as the previous frame drew it, which the transform store keeps.
 	previous_clip_transforms: descriptor<{ type: mat4f[], binding: 27, access: read, memory: device }>;
-	// Each deformed vertex's position before this frame's skinning or displacement replaced it.
-	previous_vertex_positions: descriptor<{ type: vec3f[], binding: 28, access: read, memory: device }>;
+	// Each deformed vertex's object-space delta (`previous - current`) as `vec3f16`, written by skinning or displacement.
+	previous_vertex_deltas: descriptor<{ type: vec3f16[], binding: 28, access: read, memory: device }>;
 	// Each pixel's position less the position its surface point had in the previous frame, in pixels, while an enabled
 	// pass reads it. Opaque evaluation writes surface pixels; each mode's background writer the rest.
 	velocity_map: descriptor<{ type: StorageImage<rg16f>, binding: 29, access: write }>;

@@ -60,9 +60,12 @@ pub(crate) const SKINNING_WEIGHTS_STRIDE: usize = std::mem::size_of::<[f32; 4]>(
 /// [`super::GEOMETRY_CAPACITY_PARAMETER_PREFIX`], such as `render.geometry.triangle-capacity`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeometryCapacity {
-	/// Vertices across every mesh, plus each posed skinned instance's own copy of its primitive's vertices. Each vertex
-	/// stores a position, a normal, and a UV.
+	/// Vertices across every resident mesh. Each vertex stores a position, a normal, and a UV.
 	pub vertices: u32,
+	/// Posed and displaced vertices owned by active deformed instances, placed in `[0..deformed_vertices)` of the
+	/// resident vertex streams and paired one-to-one with `previous_vertex_deltas`. May be zero when the scene has no
+	/// skinned or displaced instances.
+	pub deformed_vertices: u32,
 	/// Meshlet-local vertex indices across every mesh. Each meshlet stores one per vertex it references.
 	pub vertex_indices: u32,
 	pub triangles: u32,
@@ -81,6 +84,7 @@ impl Default for GeometryCapacity {
 	fn default() -> Self {
 		Self {
 			vertices: 65536 * 4,
+			deformed_vertices: 65536 * 4,
 			// Twice the vertices, so a scene's detail levels fit beside the full detail that fills the vertex budget.
 			vertex_indices: 65536 * 8,
 			triangles: 65536 * 8,
@@ -107,6 +111,12 @@ impl GeometryCapacity {
 		if let Some((stream, _)) = streams.iter().find(|(_, capacity)| *capacity == 0) {
 			return Err(format!(
 				"Geometry capacity was not set. The most likely cause is that the {stream} capacity is zero; every geometry buffer needs at least one element."
+			));
+		}
+		if self.vertices.checked_add(self.deformed_vertices).is_none() {
+			return Err(format!(
+				"Geometry capacity was not set. The most likely cause is that {} vertices plus {} deformed vertices exceed u32::MAX.",
+				self.vertices, self.deformed_vertices
 			));
 		}
 		if self.levels as usize > MAX_ADDRESSABLE_LEVELS {
@@ -155,9 +165,12 @@ pub(crate) struct MeshRanges {
 /// The `GeometryRanges` struct tracks the free elements of every geometry stream, so meshes and posed skinned instances
 /// can be placed in the space released ones leave.
 ///
-/// The loader takes whole meshes with [`Self::take`]; the render thread takes posed skinned instances' vertices with
-/// [`allocate_vertices`]. Both share one value through [`GeometryHandles::ranges`].
+/// The loader takes whole meshes with [`Self::take`]; the render thread takes deformed instances' vertices with
+/// [`allocate_deformed_vertices`]. Both share one value through [`GeometryHandles::ranges`].
 pub(crate) struct GeometryRanges {
+	/// Offset where static mesh vertices begin, right after the deformed vertex prefix `[0..deformed_vertex_capacity)`.
+	deformed_vertex_capacity: u32,
+	deformed_vertices: RangeAllocator,
 	vertices: RangeAllocator,
 	primitive_indices: RangeAllocator,
 	triangles: RangeAllocator,
@@ -168,9 +181,10 @@ pub(crate) struct GeometryRanges {
 }
 
 impl GeometryRanges {
-	/// Takes `length` contiguous vertices, or returns `None` when the vertex capacity can't hold them.
-	pub(crate) fn take_vertices(&mut self, length: u32) -> Option<Range<u32>> {
-		self.vertices
+	/// Takes `length` contiguous deformed vertices from `[0..deformed_vertex_capacity)`, or returns `None` when the
+	/// deformed vertex capacity can't hold them.
+	pub(crate) fn take_deformed_vertices(&mut self, length: u32) -> Option<Range<u32>> {
+		self.deformed_vertices
 			.take(length as usize, 1)
 			.map(|range| range.start as u32..range.end as u32)
 	}
@@ -179,6 +193,8 @@ impl GeometryRanges {
 	pub(crate) fn new(capacity: GeometryCapacity) -> Self {
 		let stream = |length: u32| RangeAllocator::new(length as usize, 1);
 		Self {
+			deformed_vertex_capacity: capacity.deformed_vertices,
+			deformed_vertices: stream(capacity.deformed_vertices),
 			vertices: stream(capacity.vertices),
 			primitive_indices: stream(capacity.vertex_indices),
 			triangles: stream(capacity.triangles),
@@ -218,8 +234,15 @@ impl GeometryRanges {
 				.expect("A checked geometry range could not be taken. The most likely cause is a bug in RangeAllocator::fits; make it agree with RangeAllocator::take.");
 			range.start as u32..range.end as u32
 		};
+		let base = self.deformed_vertex_capacity;
+		let static_vertices = take(&mut self.vertices, counts.vertices);
+		let vertices = if static_vertices.is_empty() {
+			0..0
+		} else {
+			static_vertices.start + base..static_vertices.end + base
+		};
 		Ok(MeshRanges {
-			vertices: take(&mut self.vertices, counts.vertices),
+			vertices,
 			primitive_indices: take(&mut self.primitive_indices, counts.primitive_indices),
 			triangles: take(&mut self.triangles, counts.triangles),
 			meshlets: take(&mut self.meshlets, counts.meshlets),
@@ -234,7 +257,10 @@ impl GeometryRanges {
 		let give_back = |allocator: &mut RangeAllocator, range: Range<u32>| {
 			allocator.give_back(range.start as usize..range.end as usize);
 		};
-		give_back(&mut self.vertices, ranges.vertices);
+		if !ranges.vertices.is_empty() {
+			let base = self.deformed_vertex_capacity;
+			give_back(&mut self.vertices, ranges.vertices.start - base..ranges.vertices.end - base);
+		}
 		give_back(&mut self.primitive_indices, ranges.primitive_indices);
 		give_back(&mut self.triangles, ranges.triangles);
 		give_back(&mut self.meshlets, ranges.meshlets);
@@ -243,18 +269,26 @@ impl GeometryRanges {
 		give_back(&mut self.flat_triangles, ranges.flat_triangles);
 	}
 
-	/// Frees the vertex range of a posed skinned instance that left the scene.
-	pub(crate) fn give_back_vertices(&mut self, range: Range<u32>) {
-		self.vertices.give_back(range.start as usize..range.end as usize);
+	/// Frees the deformed vertex range of an instance that left the scene.
+	pub(crate) fn give_back_deformed_vertices(&mut self, range: Range<u32>) {
+		self.deformed_vertices.give_back(range.start as usize..range.end as usize);
 	}
 }
 
-/// Takes `length` vertices from `ranges`, logging the error for `element` when the vertex capacity can't hold them.
-pub(crate) fn allocate_vertices(ranges: &Mutex<GeometryRanges>, length: u32, element: &str) -> Option<Range<u32>> {
-	let range = ranges.lock().unwrap_or_else(|error| error.into_inner()).take_vertices(length);
+/// Takes `length` deformed vertices from `ranges`, logging the error for `element` when the deformed vertex capacity
+/// can't hold them.
+pub(crate) fn allocate_deformed_vertices(
+	ranges: &Mutex<GeometryRanges>,
+	length: u32,
+	element: &str,
+) -> Option<Range<u32>> {
+	let range = ranges
+		.lock()
+		.unwrap_or_else(|error| error.into_inner())
+		.take_deformed_vertices(length);
 	if range.is_none() {
 		log::error!(
-			"Visibility vertex buffer capacity exceeded. The most likely cause is that the resident meshes and posed skinned instances need more vertices than the geometry capacity holds, with {length} more for {element}; raise it with render.geometry.vertex-capacity."
+			"Visibility deformed vertex buffer capacity exceeded. The most likely cause is that the active skinned and displaced instances need more vertices than the deformed vertex capacity holds, with {length} more for {element}; raise it with render.geometry.deformed-vertex-capacity."
 		);
 	}
 	range
@@ -374,10 +408,10 @@ pub(crate) struct GeometryHandles {
 	/// The element count of every stream below.
 	pub(crate) capacity: GeometryCapacity,
 	pub(crate) vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
-	/// Each posed skinned vertex's position as the previous frame's skinning left it, at the vertex's own element.
-	/// Skinning moves the old position here before it writes the new one, and the velocity stage reads it to find where
-	/// a deforming surface was. Only the GPU writes it.
-	pub(crate) previous_vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
+	/// Each deformed vertex's object-space delta (`previous - current`) as a `vec3f16`, at the vertex's own element in
+	/// `[0..capacity.deformed_vertices)`. Skinning and displacement write it before/while replacing `vertex_positions`,
+	/// and material evaluation adds it back to find where a deforming surface was. Only the GPU writes it.
+	pub(crate) previous_vertex_deltas: ghi::BufferHandle<[ghi::pod::Vec3f16]>,
 	/// Octahedrally encoded normals, two UNORM16 components each.
 	pub(crate) vertex_normals: ghi::BufferHandle<[RuntimeVertexNormal]>,
 	pub(crate) vertex_uvs: ghi::BufferHandle<[RuntimeVertexUv]>,
@@ -433,6 +467,7 @@ impl GeometryHandles {
 		};
 		let GeometryCapacity {
 			vertices,
+			deformed_vertices,
 			vertex_indices,
 			triangles,
 			meshlets,
@@ -440,22 +475,27 @@ impl GeometryHandles {
 			skinning_vertices: skinning,
 			meshlet_vertices,
 		} = capacity;
+		let total_vertices = vertices + deformed_vertices;
 		Self {
 			capacity,
-			vertex_positions: context.build_buffer(build("Visibility Vertex Positions Buffer", geometry, vertices)),
-			previous_vertex_positions: context.build_buffer(
+			vertex_positions: context.build_buffer(build("Visibility Vertex Positions Buffer", geometry, total_vertices)),
+			previous_vertex_deltas: context.build_buffer(
 				ghi::resources::buffer::Builder::new(storage)
-					.name("Visibility Previous Vertex Positions Buffer")
-					.length(vertices as usize),
+					.name("Visibility Previous Vertex Deltas Buffer")
+					.length(deformed_vertices.max(1) as usize),
 			),
-			vertex_normals: context.build_buffer(build("Visibility Vertex Normals Buffer", geometry, vertices)),
-			// Skinned meshes copy their rest UVs to their posed ranges within this buffer.
+			vertex_normals: context.build_buffer(build("Visibility Vertex Normals Buffer", geometry, total_vertices)),
+			// Skinned and displaced meshes copy their rest UVs to their deformed ranges within this buffer.
 			vertex_uvs: context.build_buffer(build(
 				"Visibility Vertex UV Buffer",
 				geometry | ghi::Uses::TransferSource,
-				vertices,
+				total_vertices,
 			)),
-			vertex_lightmap_uvs: context.build_buffer(build("Visibility Vertex Lightmap UV Buffer", geometry, vertices)),
+			vertex_lightmap_uvs: context.build_buffer(build(
+				"Visibility Vertex Lightmap UV Buffer",
+				geometry,
+				total_vertices,
+			)),
 			vertex_indices: context.build_buffer(build("Visibility Index Buffer", indices, vertex_indices)),
 			meshlet_vertices: context.build_buffer(build(
 				"Visibility Meshlet Vertices Buffer",
@@ -490,7 +530,7 @@ impl GeometryBuffers {
 			handles: GeometryHandles {
 				capacity: handles.capacity,
 				vertex_positions: import(render, loader, handles.vertex_positions),
-				previous_vertex_positions: import(render, loader, handles.previous_vertex_positions),
+				previous_vertex_deltas: import(render, loader, handles.previous_vertex_deltas),
 				vertex_normals: import(render, loader, handles.vertex_normals),
 				vertex_uvs: import(render, loader, handles.vertex_uvs),
 				vertex_lightmap_uvs: import(render, loader, handles.vertex_lightmap_uvs),

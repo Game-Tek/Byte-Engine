@@ -31,7 +31,7 @@ use super::materials::features::{
 	RENDER_PARAMETERS,
 	UberVariant, VisibilityFeatures,
 };
-use super::geometry::{GeometryCapacity, GeometryHandles, allocate_vertices};
+use super::geometry::{GeometryCapacity, GeometryHandles, allocate_deformed_vertices};
 use super::geometry::frustum::{ViewFrustum, any_view_sees};
 use super::geometry::instance_rebuild::{
 	Admission, Deferred, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances,
@@ -258,6 +258,16 @@ impl VisibilityPipelineSettings {
 			if let Some(value) = parse(&parameters, &format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}{stream}-capacity")) {
 				*capacity = value;
 			}
+		}
+		if let Some(value) = parse(&parameters, &format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}deformed-vertex-capacity")) {
+			geometry_capacity.deformed_vertices = value;
+		} else {
+			// When a scene raises `vertex-capacity` without setting `deformed-vertex-capacity`, scale the deformed
+			// prefix to a quarter of `vertices` (at least the default) so existing configs with displaced foliage or
+			// many skinned characters keep working out of the box.
+			geometry_capacity.deformed_vertices = geometry_capacity
+				.deformed_vertices
+				.max(geometry_capacity.vertices / 4);
 		}
 		if let Some(kept) = parse(&parameters, MESHLET_VERTICES_PARAMETER) {
 			geometry_capacity.meshlet_vertices = kept;
@@ -1392,7 +1402,7 @@ impl VisibilityPipelineManager {
 			ranges
 				.lock()
 				.unwrap_or_else(|error| error.into_inner())
-				.give_back_vertices(range);
+				.give_back_deformed_vertices(range);
 		}) else {
 			return;
 		};
@@ -1466,7 +1476,7 @@ impl VisibilityPipelineManager {
 					skeleton_node_count: mesh.skeleton_node_count,
 				}),
 				own_vertices: OwnVertices::Unallocated,
-				displaced: false,
+				deformed_last_frame: false,
 			});
 		}
 		// A renderable of a mesh that is already resident arrives with no loader event.
@@ -1807,7 +1817,7 @@ impl VisibilityPipelineManager {
 				shader_mesh.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh.material_index()));
 				// An instance hidden by detail level selection draws in no view.
 				if self.instance_kept[slot].is_hidden() {
-					entity.displaced = false;
+					entity.deformed_last_frame = false;
 					break 'finish;
 				}
 				let pose = entity
@@ -1816,7 +1826,7 @@ impl VisibilityPipelineManager {
 					.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
 				if pose.is_none() && deferred.displacement.is_none() {
 					shader_mesh.set_hidden(false);
-					entity.displaced = false;
+					entity.deformed_last_frame = false;
 					break 'finish;
 				}
 				let skin_binding = match (&entity.skinning, pose) {
@@ -1848,7 +1858,7 @@ impl VisibilityPipelineManager {
 					});
 				if !visible {
 					shader_mesh.set_hidden(true);
-					entity.displaced = false;
+					entity.deformed_last_frame = false;
 					break 'finish;
 				}
 				shader_mesh.set_hidden(false);
@@ -1861,10 +1871,12 @@ impl VisibilityPipelineManager {
 				// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
 				// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
 				if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
-					entity.own_vertices = allocate_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
-						.map_or(OwnVertices::Unavailable, |range| OwnVertices::Allocated { range, uvs: 0 });
+					entity.own_vertices =
+						allocate_deformed_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
+							.map_or(OwnVertices::Unavailable, |range| OwnVertices::Allocated { range, uvs: 0 });
 				}
 				let OwnVertices::Allocated { range, uvs } = &mut entity.own_vertices else {
+					entity.deformed_last_frame = false;
 					break 'finish;
 				};
 				// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them. A
@@ -1881,6 +1893,7 @@ impl VisibilityPipelineManager {
 					));
 					*uvs = drawn;
 				}
+				let previous_valid = entity.deformed_last_frame;
 				let mut posed = false;
 				if let Some((skin, pose, binding)) = skin_binding
 					&& let Some((palette_base, kind)) =
@@ -1894,6 +1907,7 @@ impl VisibilityPipelineManager {
 						palette_count: binding.entries.len() as u32,
 						vertex_count: skin.vertex_count,
 						palette_kind: kind as u32,
+						previous_valid: u32::from(previous_valid),
 					});
 					posed = true;
 				}
@@ -1903,12 +1917,12 @@ impl VisibilityPipelineManager {
 					.displacement
 					.filter(|_| self.scene.render_info.displacement_pipeline.is_some())
 					.filter(|displacement| {
-						let previous = if posed {
-							DisplacementPrevious::FromSkinning
-						} else if entity.displaced {
-							DisplacementPrevious::FromRange
-						} else {
+						let previous = if !previous_valid {
 							DisplacementPrevious::IsCurrent
+						} else if posed {
+							DisplacementPrevious::FromSkinning
+						} else {
+							DisplacementPrevious::FromRange
 						};
 						self.displacement_frame.push(DisplacementDispatch {
 							source_vertex_base: if posed { range.start } else { deferred.vertex_base },
@@ -1924,7 +1938,7 @@ impl VisibilityPipelineManager {
 							first_chunk: 0,
 						})
 					});
-				entity.displaced = displaced.is_some();
+				entity.deformed_last_frame = posed || displaced.is_some();
 				// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
 				match (posed, displaced) {
 					(true, _) => shader_mesh.set_own_vertices(range.start, None),

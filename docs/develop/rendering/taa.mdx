@@ -101,8 +101,7 @@ The previous frame's state stays on the GPU:
   `previous_transforms_valid` is 0 and every instance counts as still for one frame. `SinkHistory::read_targets` tells
   whether the previous frame read `Velocity`. The instance table's previous-frame copy can't serve instead: the CPU
   writes it for the next frame while the GPU may still read it.
-- **Skinned positions.** Skinning copies each posed vertex's old position to `previous_vertex_positions` before writing
-  the new one.
+- **Deformed vertex deltas.** Active skinned and displaced instances allocate their own vertices in the `[0..deformed_vertices)` prefix of the resident vertex streams, paired one-to-one with `previous_vertex_deltas` (`vec3f16`, 6 bytes per deformed vertex). Skinning and displacement write each vertex's clamped object-space delta (`previous − current`), or zero on its first deformed frame, and material evaluation interpolates the triangle's deltas and adds them to the current model-space point. Static meshes allocate after the prefix and consume no delta storage.
 
 `Velocity` holds motion alone, in two 16-bit channels. The depths the resolve compares come from `Depth`, which holds
 the opaque layer all frame because the transparent phase never writes it; see

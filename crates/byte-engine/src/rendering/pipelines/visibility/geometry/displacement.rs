@@ -151,7 +151,7 @@ impl DisplacementPass {
 				[
 					set.buffer("vertex_positions", geometry.vertex_positions),
 					set.buffer("vertex_normals", geometry.vertex_normals),
-					set.buffer("previous_vertex_positions", geometry.previous_vertex_positions),
+					set.buffer("previous_vertex_deltas", geometry.previous_vertex_deltas),
 					set.buffer("displacement_dispatches", dispatch_buffer),
 					set.buffer("displacement_chunks", chunk_buffer),
 				]
@@ -214,8 +214,8 @@ mod tests {
 			(set_layouts::DISPLACEMENT, "vertex_normals", std::mem::size_of::<[u16; 2]>()),
 			(
 				set_layouts::DISPLACEMENT,
-				"previous_vertex_positions",
-				std::mem::size_of::<[f32; 3]>(),
+				"previous_vertex_deltas",
+				std::mem::size_of::<ghi::pod::Vec3f16>(),
 			),
 			(
 				set_layouts::DISPLACEMENT,

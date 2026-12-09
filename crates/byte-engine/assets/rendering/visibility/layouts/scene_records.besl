@@ -606,3 +606,10 @@ triangle_is_visible: fn (c0: vec4f, c1: vec4f, c2: vec4f, mesh_level: u32, viewp
 	}
 	return true;
 }
+
+// Encodes an object-space vertex motion delta (`previous - current`) as `vec3f16`, clamping to the largest finite
+// half-precision value so extreme jumps never poison `Velocity` with infinities.
+encode_vertex_delta: fn (delta: vec3f) -> vec3f16 {
+	let limit: vec3f = vec3f(65504.0, 65504.0, 65504.0);
+	return vec3f16(clamp(delta, vec3f(0.0, 0.0, 0.0) - limit, limit));
+}

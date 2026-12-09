@@ -1,5 +1,5 @@
-//! A player's pose: sampling the playing motion and transition, blending them, and applying root motion and look
-//! chains.
+//! A player's pose: sampling the playing motion and transition, blending them, and applying root motion and pose
+//! layers.
 
 use super::*;
 
@@ -8,10 +8,8 @@ impl PlayerPose {
 	pub(super) fn new(
 		target: &Skeleton,
 		root_motion: Option<RootMotionSettings<'_>>,
-		look_chain: Option<LookChainSettings<'_>>,
 	) -> Result<Self, AnimationGraphPlayerError> {
 		let root_motion = resolve_root_motion_target(target, root_motion)?;
-		let look = look_chain.map(|settings| LookChain::resolve(target, settings)).transpose()?;
 		let root_chain = RootChain::new(target, root_motion);
 		let node_count = target.nodes.len();
 		let rest_pose: Vec<_> = target.nodes.iter().map(|node| node.rest_local).collect();
@@ -26,13 +24,10 @@ impl PlayerPose {
 			destination_current: rest_pose.clone(),
 			root_chain,
 			local_previous: rest_pose.clone(),
-			looked_pose: rest_pose.clone(),
+			layered_pose: rest_pose.clone(),
 			local_pose: rest_pose,
 			global_pose,
 			inertializer: PoseInertializer::new(node_count),
-			look,
-			look_target: None,
-			frame_delta: MediaTime::ZERO,
 			settling: false,
 			events: StepEvents::default(),
 		})
@@ -455,29 +450,24 @@ impl PlayerPose {
 		self.write_global_pose(skeleton);
 	}
 
-	/// Tells the look chain the entity turned by `turn` about +Y at a hand-over within this frame: the target, set in
-	/// the entity's frame before the turn, and the eased yaw turn back by as much, so the look holds in the world.
-	pub(super) fn turn_entity(&mut self, turn: f32) {
-		if let Some(target) = &mut self.look_target {
-			target.yaw = wrap_angle(target.yaw - turn);
-			target.turned += turn;
+	/// Applies active pose layers on the frame's visual pose and builds the global pose over the canonical `skeleton`.
+	pub(super) fn write_visual_pose(
+		&mut self,
+		skeleton: &Skeleton,
+		layers: &[ResolvedPoseLayer],
+		inputs: &[Option<LayerPose>],
+	) {
+		if !inputs.iter().any(|input| input.is_some_and(LayerPose::is_active)) {
+			self.write_global_pose(skeleton);
+			return;
 		}
-	}
-
-	/// Turns the look chain on the frame's visual pose and builds the global pose over the canonical `skeleton`.
-	pub(super) fn write_visual_pose(&mut self, skeleton: &Skeleton) {
-		match (&mut self.look, self.look_target) {
-			(Some(chain), Some(target)) => {
-				self.looked_pose.copy_from_slice(&self.local_pose);
-				chain.apply(skeleton, &mut self.looked_pose, target, self.frame_delta);
-				write_global_pose(skeleton, &self.looked_pose, &mut self.global_pose);
+		self.layered_pose.copy_from_slice(&self.local_pose);
+		for (layer, input) in layers.iter().zip(inputs) {
+			if let Some(input) = *input {
+				apply_pose_layer(skeleton, layer, input, &mut self.layered_pose);
 			}
-			(Some(chain), None) => {
-				chain.release();
-				self.write_global_pose(skeleton);
-			}
-			(None, _) => self.write_global_pose(skeleton),
 		}
+		write_global_pose(skeleton, &self.layered_pose, &mut self.global_pose);
 	}
 
 	/// Updates the borrowed global pose over the canonical `skeleton` after local sampling.

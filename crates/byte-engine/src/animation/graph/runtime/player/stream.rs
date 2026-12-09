@@ -31,7 +31,38 @@ struct Record<'a> {
 	#[serde(rename = "match")]
 	matched: Option<Match<'a>>,
 	root_motion: RootMotion,
-	look: Option<super::look::LookReport>,
+	layers: ActiveLayers<'a>,
+}
+
+/// Active pose layers on a player, serialized without allocating.
+struct ActiveLayers<'a> {
+	layers: &'a [AnimationLayerData],
+	inputs: &'a [Option<LayerPose>],
+}
+
+#[derive(Serialize)]
+struct LayerReport<'a> {
+	name: &'a str,
+	weight: f32,
+}
+
+impl Serialize for ActiveLayers<'_> {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		use serde::ser::SerializeSeq as _;
+
+		let mut sequence = serializer.serialize_seq(None)?;
+		for (layer, input) in self.layers.iter().zip(self.inputs) {
+			if let Some(input) = input
+				&& input.is_active()
+			{
+				sequence.serialize_element(&LayerReport {
+					name: &layer.name,
+					weight: input.weight,
+				})?;
+			}
+		}
+		sequence.end()
+	}
 }
 
 /// The part of a [`Record`] whose change warrants a record in a changes-only stream.
@@ -399,9 +430,9 @@ impl AnimationGraphPlayer {
 				translation: root_motion.translation.to_array(),
 				rotation: root_motion.rotation.to_array(),
 			},
-			look: match &self.runtime {
-				PlayerRuntime::Ready(ready) => ready.pose.look.as_ref().and_then(|chain| chain.report),
-				_ => None,
+			layers: ActiveLayers {
+				layers: &graph.layers,
+				inputs: &self.layer_inputs,
 			},
 		}
 	}

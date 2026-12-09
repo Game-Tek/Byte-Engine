@@ -15,8 +15,8 @@ use crate::{
 	animation::{
 		AnimationEventId, RootMotionDelta,
 		graph::{
-			AnimationGraph, AnimationGraphPlayer, AnimationPool, AnimationRequest, AnimationStateId, LookChainSettings,
-			LookTarget, RootMotionSettings,
+			AnimationGraph, AnimationGraphPlayer, AnimationLayerRequest, AnimationPool, AnimationRequest,
+			AnimationStateId, RootMotionSettings,
 		},
 	},
 	core::{
@@ -47,7 +47,6 @@ use crate::{
 pub struct Animator {
 	graph: std::num::NonZeroU64,
 	root_motion: Option<RootMotionSettings<'static>>,
-	look_chain: Option<LookChainSettings<'static>>,
 }
 
 impl Animator {
@@ -56,19 +55,12 @@ impl Animator {
 		Self {
 			graph: graph.0,
 			root_motion: None,
-			look_chain: None,
 		}
 	}
 
 	/// Extracts root motion from the pose as `settings` say; see [`RootMotionSettings`].
 	pub const fn with_root_motion(mut self, settings: RootMotionSettings<'static>) -> Self {
 		self.root_motion = Some(settings);
-		self
-	}
-
-	/// Turns a chain of nodes toward the look targets sent to the entity; see [`LookChainSettings`].
-	pub const fn with_look_chain(mut self, settings: LookChainSettings<'static>) -> Self {
-		self.look_chain = Some(settings);
 		self
 	}
 }
@@ -248,19 +240,19 @@ impl TargetedMessagePublisher<AnimationRequest> for MessageScope {
 	type Message = CreateMessage<AnimationRequest>;
 }
 
-impl Publisher<CreateMessage<Option<LookTarget>>> for MessageScope {
-	fn publish(&self, message: CreateMessage<Option<LookTarget>>) {
+impl Publisher<CreateMessage<AnimationLayerRequest>> for MessageScope {
+	fn publish(&self, message: CreateMessage<AnimationLayerRequest>) {
 		self.channel().send(message);
 	}
 }
 
-impl TargetedMessagePublisher<Option<LookTarget>> for MessageScope {
-	type Message = CreateMessage<Option<LookTarget>>;
+impl TargetedMessagePublisher<AnimationLayerRequest> for MessageScope {
+	type Message = CreateMessage<AnimationLayerRequest>;
 }
 
 /// The `AnimationSystem` struct plays the animators of a world scope: each step it adopts new ones, applies the
-/// latest request and look target sent to each, advances them together, and posts every pose, root motion, and clip
-/// event.
+/// latest request and pose-layer updates sent to each, advances them together, and posts every pose, root motion, and
+/// clip event.
 ///
 /// Create it with [`Self::new`] before the animators it must play and [register](Self::register) their graphs, then
 /// call [`Self::step`] once per frame after your requests for that frame and before the systems that read
@@ -276,7 +268,7 @@ pub struct AnimationSystem {
 	/// DDS subscriptions outlive animator replacement and can arrive before an animator.
 	streams: Vec<(Handle, crate::inspector::DebugDataStreamWriter)>,
 	requests: DefaultListener<CreateMessage<AnimationRequest>>,
-	looks: DefaultListener<CreateMessage<Option<LookTarget>>>,
+	layers: DefaultListener<CreateMessage<AnimationLayerRequest>>,
 	deletions: DefaultListener<DeleteMessage>,
 	#[cfg(feature = "headed")]
 	poses: DefaultChannel<crate::rendering::UpdatePose>,
@@ -325,7 +317,7 @@ impl AnimationSystem {
 			stream_creations: scope.factory().listener(),
 			streams: Vec::new(),
 			requests: scope.factory().listener(),
-			looks: scope.factory().listener(),
+			layers: scope.factory().listener(),
 			deletions: scope.channel::<DeleteMessage>().listener(),
 			#[cfg(feature = "headed")]
 			poses: scope.channel::<UpdatePose>(),
@@ -356,7 +348,7 @@ impl AnimationSystem {
 
 	/// Advances every animator by the frame and posts its pose and root motion before returning.
 	///
-	/// Deleted animators leave and created ones join first; then the latest request and look target sent to each
+	/// Deleted animators leave and created ones join first; then the latest request and layer updates sent to each
 	/// apply; then the players advance together on `alley`'s lanes. No other dispatch of `alley` may be running.
 	pub fn step(&mut self, time: Time, alley: &mut Alley) {
 		self.adopt_streams();
@@ -548,9 +540,6 @@ impl AnimationSystem {
 				continue;
 			};
 			let mut player = self.pool.create_player(graph, animator.root_motion);
-			if let Some(look_chain) = animator.look_chain {
-				player = player.with_look_chain(look_chain);
-			}
 			if let Some((_, stream)) = self
 				.streams
 				.iter()
@@ -570,7 +559,7 @@ impl AnimationSystem {
 		}
 	}
 
-	/// Applies the requests and look targets sent since the last step; the last of each per animator wins.
+	/// Applies the state and pose-layer requests sent since the last step; the last per animator (and per layer) wins.
 	fn apply_requests(&mut self) {
 		while let Some(request) = self.requests.read() {
 			if let Some(index) = self.index_of(request.handle())
@@ -579,9 +568,11 @@ impl AnimationSystem {
 				log::warn!("An animation request was discarded: {error}");
 			}
 		}
-		while let Some(look) = self.looks.read() {
-			if let Some(index) = self.index_of(look.handle()) {
-				self.players[index].set_look(*look.data());
+		while let Some(layer) = self.layers.read() {
+			if let Some(index) = self.index_of(layer.handle())
+				&& let Err(error) = self.players[index].set_layer(*layer.data())
+			{
+				log::warn!("An animation pose layer request was discarded: {error}");
 			}
 		}
 	}

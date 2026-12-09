@@ -10,12 +10,9 @@ use super::*;
 mod binding;
 pub(in super::super) use binding::GraphBinding;
 use binding::{ClipBinding, GroundBinding, GroundPlacement, StateBinding, initial_clip};
-mod look;
 mod matched;
 mod stream;
 
-use look::LookChain;
-pub use look::{LookChainSettings, LookTarget};
 use matched::{HeldMotion, MatchedPlay, Prediction, QueryPoses};
 
 use crate::animation::event::{FiredEvent, StepEvents, crossed_marks};
@@ -760,10 +757,8 @@ pub struct AnimationGraphPlayer {
 	graph: std::num::NonZeroU64,
 	/// Retained until the initial clip supplies the canonical skeleton that resolves the node name.
 	root_motion: Option<RootMotionSettings<'static>>,
-	/// Retained like `root_motion`, until the canonical skeleton resolves the chain's nodes.
-	look_chain: Option<LookChainSettings<'static>>,
-	/// Where the look chain turns toward; see [`Self::set_look`].
-	look_target: Option<LookTarget>,
+	/// Per-layer procedural inputs set via [`Self::set_layer`], indexed by the graph's authored layer order.
+	layer_inputs: Box<[Option<LayerPose>]>,
 	runtime: PlayerRuntime,
 	/// The latest request, which holds until another replaces it.
 	requested: AnimationRequest,
@@ -814,8 +809,7 @@ impl AnimationPool {
 		AnimationGraphPlayer {
 			graph: graph.id(),
 			root_motion,
-			look_chain: None,
-			look_target: None,
+			layer_inputs: vec![None; graph.layer_count()].into_boxed_slice(),
 			runtime: PlayerRuntime::Loading,
 			requested: graph.initial_state().into(),
 			held: HeldMotion::default(),
@@ -917,21 +911,19 @@ impl AnimationPool {
 }
 
 impl AnimationGraphPlayer {
-	/// Gives the player a look chain, which turns toward the target [`Self::set_look`] sets on top of the graph's pose.
+	/// Updates one pose layer on this player.
 	///
-	/// Call it right after [`AnimationPool::create_player`]; the chain resolves against the canonical skeleton once
-	/// the initial clip is resident, and a chain that does not resolve rejects the player.
-	pub fn with_look_chain(mut self, settings: LookChainSettings<'static>) -> Self {
-		self.look_chain = Some(settings);
-		self
-	}
-
-	/// Points the look chain at `target`, in the entity's object space, or releases it with `None`.
-	///
-	/// The target holds until another replaces it, so set it when the view changes or every frame. A target's
-	/// [`turned`](LookTarget::turned) applies to the next advance only.
-	pub fn set_look(&mut self, target: Option<LookTarget>) {
-		self.look_target = target;
+	/// The update holds until another replaces it for the same layer, or [`AnimationLayerId::clear`] disables it.
+	/// Returns an error if the layer belongs to another graph or its weight is non-finite or outside `0.0..=1.0`.
+	pub fn set_layer(&mut self, request: AnimationLayerRequest) -> Result<(), AnimationGraphPlayerError> {
+		if request.layer.graph != self.graph {
+			return Err(AnimationGraphPlayerError::LayerFromDifferentGraph);
+		}
+		if !(request.pose.weight.is_finite() && (0.0..=1.0).contains(&request.pose.weight)) {
+			return Err(AnimationGraphPlayerError::InvalidLayerWeight);
+		}
+		self.layer_inputs[request.layer.index] = request.pose.is_active().then_some(request.pose);
+		Ok(())
 	}
 
 	/// Returns the currently playing destination state after the initial clip has loaded.
@@ -1083,10 +1075,7 @@ impl AnimationGraphPlayer {
 					missing: &mut self.missing,
 					scratch,
 				};
-				runtime.advance(graph, delta, self.requested, self.held, self.look_target, &mut evaluation);
-				// A hand-over turned the held target with the entity, and it stays turned. The application's turn is applied
-				// once; a held target does not keep turning the chain back.
-				self.look_target = runtime.pose.look_target.map(|target| LookTarget { turned: 0.0, ..target });
+				runtime.advance(graph, delta, self.requested, self.held, &self.layer_inputs, &mut evaluation);
 				// The step turned the held motion with the entity's root motion.
 				self.held = runtime.held;
 				if let Some(error) = runtime.rejection.take() {
@@ -1109,8 +1098,13 @@ impl AnimationGraphPlayer {
 			self.missing.push(missing);
 			return;
 		}
-		let skeleton = &graph.bound().skeleton;
-		self.runtime = match PlayerPose::new(skeleton, self.root_motion, self.look_chain) {
+		let bound = graph.bound();
+		if let Err(error) = bound.layers() {
+			self.runtime = PlayerRuntime::Rejected { error, reported: false };
+			return;
+		}
+		let skeleton = &bound.skeleton;
+		self.runtime = match PlayerPose::new(skeleton, self.root_motion) {
 			// The canonical skeleton sizes every retained evaluation buffer, and the player starts in the initial state.
 			Ok(pose) => PlayerRuntime::Ready(ReadyAnimationGraphPlayer {
 				playback: Playback::AwaitingInitial,
@@ -1184,13 +1178,9 @@ struct PlayerPose {
 	local_previous: Vec<LocalTransform>,
 	global_pose: Vec<AffineMatrix>,
 	inertializer: PoseInertializer,
-	/// The look chain, where it turns toward this frame, and the frame's duration it eases over.
-	look: Option<LookChain>,
-	look_target: Option<LookTarget>,
-	frame_delta: MediaTime,
-	/// The local pose with the look chain turned, which the global pose is built from; `local_pose` stays the
+	/// The local pose with active pose layers applied, which the global pose is built from; `local_pose` stays the
 	/// graph's own pose, which later blends measure from.
-	looked_pose: Vec<LocalTransform>,
+	layered_pose: Vec<LocalTransform>,
 	/// Whether the inertializer carries a matched state's switch to a found frame, which the playing motion settles
 	/// into while it plays on its own.
 	settling: bool,
@@ -1242,11 +1232,9 @@ impl ReadyAnimationGraphPlayer {
 		delta: MediaTime,
 		requested: AnimationRequest,
 		held: HeldMotion,
-		look: Option<LookTarget>,
+		layer_inputs: &[Option<LayerPose>],
 		evaluation: &mut Evaluation<'_, '_>,
 	) {
-		self.pose.look_target = look;
-		self.pose.frame_delta = delta;
 		self.held = held;
 		if let Some(matched) = &mut self.matched {
 			matched.search.searched = false;
@@ -1328,9 +1316,11 @@ impl ReadyAnimationGraphPlayer {
 			Some(leftover) => root_motion.then(self.hand_over(graph, delta, leftover, root_motion, requested, evaluation)),
 			None => root_motion,
 		};
-		// The look chain turns once, on the frame's last pose, after any hand-over turned the entity under it.
+		// Pose layers apply once, on the frame's last pose, before the global pose is built.
 		if !matches!(self.playback, Playback::AwaitingInitial) {
-			self.pose.write_visual_pose(&graph.bound().skeleton);
+			let bound = graph.bound();
+			let layers = bound.layers().expect("rejected players never advance");
+			self.pose.write_visual_pose(&bound.skeleton, layers, layer_inputs);
 			self.posed = (self.posed + 1).min(2);
 		}
 
@@ -1804,7 +1794,6 @@ impl ReadyAnimationGraphPlayer {
 		let root_motion = match origin {
 			RouteOrigin::Completion(state) if graph.states[state].completion_turn != 0.0 => {
 				let turn = graph.states[state].completion_turn;
-				self.pose.turn_entity(turn);
 				let rotation = yaw_rotation(turn);
 				RootMotionDelta {
 					translation: rotation.rotate_vector(root_motion.translation),
@@ -2014,26 +2003,20 @@ pub enum AnimationGraphPlayerError {
 	StateFromDifferentGraph,
 	/// Pass a nonnegative frame duration to [`AnimationGraphPlayer::advance`].
 	NegativeDelta,
-	/// Name look chain and body nodes that exist in the canonical skeleton.
-	LookChainNodeNotFound {
+	/// Name pose layer mask nodes that exist in the canonical skeleton.
+	LayerNodeNotFound {
 		/// The requested node name.
 		name: String,
 	},
-	/// Name look chain and body nodes that are unique in the canonical skeleton.
-	DuplicateLookChainNodeName {
+	/// Name pose layer mask nodes that are unique in the canonical skeleton.
+	DuplicateLayerNodeName {
 		/// The ambiguous node name.
 		name: String,
 	},
-	/// List the look chain's nodes from its base to its end, each a descendant of the one before.
-	LookChainNodeNotDescendant {
-		/// The node that does not descend from the one listed before it.
-		name: String,
-	},
-	/// Give the look chain positive shares, limits within their range, and a positive response.
-	LookChainSettingOutOfRange {
-		/// The setting that is out of range.
-		setting: &'static str,
-	},
+	/// Update a pose layer created by the same graph as this player.
+	LayerFromDifferentGraph,
+	/// Pass a finite pose layer weight in `0.0..=1.0`.
+	InvalidLayerWeight,
 	/// Name motion database root and feature nodes that exist in the canonical skeleton.
 	MatchNodeNotFound {
 		/// The node name the database uses.
@@ -2065,21 +2048,21 @@ impl fmt::Display for AnimationGraphPlayerError {
 				formatter,
 				"Animation graph advance delta is negative. The most likely cause is passing a timeline offset instead of a frame duration."
 			),
-			Self::LookChainNodeNotFound { name } => write!(
+			Self::LayerNodeNotFound { name } => write!(
 				formatter,
-				"Look chain node was not found. The most likely cause is that the canonical skeleton has no node named '{name}'."
+				"Pose layer mask node was not found. The most likely cause is that the canonical skeleton has no node named '{name}'."
 			),
-			Self::DuplicateLookChainNodeName { name } => write!(
+			Self::DuplicateLayerNodeName { name } => write!(
 				formatter,
-				"Look chain node name is ambiguous. The most likely cause is that the canonical skeleton has more than one node named '{name}'."
+				"Pose layer mask node name is ambiguous. The most likely cause is that the canonical skeleton has more than one node named '{name}'."
 			),
-			Self::LookChainNodeNotDescendant { name } => write!(
+			Self::LayerFromDifferentGraph => write!(
 				formatter,
-				"Look chain node '{name}' does not descend from the node before it. The most likely cause is listing the chain out of order; list it from its base to its end."
+				"Animation pose layer belongs to another graph. The most likely cause is passing a layer ID from a different graph definition."
 			),
-			Self::LookChainSettingOutOfRange { setting } => write!(
+			Self::InvalidLayerWeight => write!(
 				formatter,
-				"Look chain setting '{setting}' is out of range. The most likely cause is a share or response that is not positive, a yaw limit above π, or a pitch limit above π/2."
+				"Animation pose layer weight is out of range. The most likely cause is passing a weight that is non-finite or outside `0.0..=1.0`."
 			),
 			Self::MatchNodeNotFound { name } => write!(
 				formatter,

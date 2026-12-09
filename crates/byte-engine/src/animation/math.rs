@@ -1,5 +1,5 @@
-//! Curve sampling shared by resource and packed animation clips, and the transform and yaw measures that the look
-//! chain, root motion, and motion matching share.
+//! Curve sampling shared by resource and packed animation clips, and the transform and yaw measures that pose
+//! layers, root motion, and motion matching share.
 
 use std::f32::consts::PI;
 

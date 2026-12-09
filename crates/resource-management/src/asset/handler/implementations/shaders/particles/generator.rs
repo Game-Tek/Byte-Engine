@@ -5,15 +5,23 @@
 //! particle into a quad. Modules only fill in the spawn, update, shape, and color steps, with their values baked in
 //! as constants, so a system runs no code for modules it does not list.
 //!
+//! The simulation is the engine's `simulate.besl`, whose hooks [`simulate_program`] fills in as parser nodes. The draw
+//! stages are still written as text here.
+//!
 //! The data the renderer writes is a contract: `ParticleFrame`, the bindings, and the push constant here must match
-//! `rendering/particles/shader_data.rs` in the engine and its `prepare.besl`.
+//! `rendering/particles/shader_data.rs` in the engine and its `layouts.besl`.
 
 use std::fmt::Write as _;
+
+use besl::parser::{Node, Nodes};
 
 use super::schema::{
 	ColorStop, FlipbookPlayback, InitializeModule, ParticleSystemSource, Playback, RenderSource, Shading, Shape, UpdateModule,
 };
+use crate::formats::bemx::besl::literal as literal_node;
 
+/// The engine's simulation kernel, which [`simulate_program`] fills in for each system.
+pub(crate) const SIMULATE_SHADER: &str = "byte_engine/rendering/particles/simulate.besl";
 /// Threads per simulation workgroup.
 pub(crate) const SIMULATION_WORKGROUP_SIZE: u32 = 64;
 /// The bytes of the draw pipelines' push constant: the index of the drawing sink's `ParticleView` in the `views` buffer.
@@ -21,16 +29,8 @@ pub(crate) const DRAW_PUSH_CONSTANT_SIZE: u32 = 4;
 /// The steps per second a particle's aging rate is stored in, 16 bits of `packed`.
 const DECAY_STEPS: f32 = 1024.0;
 
-/// Declarations the simulation and vertex stages share with the renderer.
-///
-/// A particle takes 32 bytes on every backend. `packed` holds the emitter slot in its low 8 bits, a random byte that
-/// stays with the particle in the next 8, and the life lost per second, in [`DECAY_STEPS`] steps, in its high 16 bits.
-///
-/// The frame ends with what collision needs from the first view: `world_to_pixel` takes a world position to that
-/// view's pixel coordinate and reverse-Z depth before the division by w, `pixel_to_world` undoes it, and
-/// `camera_position` is the view's eye.
-/// PCG hashing shared by the simulation, which draws new particles' random values, and the chip vertex stage, which
-/// expands a particle's random byte into its size and tumble.
+/// PCG hashing the chip vertex stage uses to expand a particle's random byte into its size and tumble. It matches the
+/// engine's `random.besl`, which the simulation drew the byte with.
 const HASH_FUNCTIONS: &str = "// Melissa O'Neill's PCG RXS-M-XS variant, used as a hash by Mark Jarzynski and Marc Olano:
 // https://jcgt.org/published/0009/03/02/
 // https://www.pcg-random.org/paper.html
@@ -46,77 +46,8 @@ unit: fn (value: u32) -> f32 {
 }
 ";
 
-/// Declarations and functions a `collide` module adds to the simulation: the first view's depth and the surface it
-/// shows around a texel.
-///
-/// The surface's normal comes from the neighbor on each axis whose surface lies closest, so a particle at the edge of
-/// an object takes the object's normal instead of a slope across the gap behind it. This is the screen-space particle
-/// collision of Chris Tchou, \"Halo Reach Effects Tech\", GDC 2011.
-const COLLISION_DECLARATIONS: &str = "depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
-
-// Returns the world position the first view shows at `texel`, whose reverse-Z depth is `surface_depth`.
-collision_point: fn (texel: vec2u, surface_depth: f32) -> vec3f {
-	let world: vec4f = frame.pixel_to_world * vec4f(f32(texel.x), f32(texel.y), surface_depth, 1.0);
-	return vec3f(world.x, world.y, world.z) * (1.0 / world.w);
-}
-
-// Returns the surface step from `surface` across one texel, toward whichever of the neighbors `before` and `after`
-// lies closer. A neighbor that shows the sky, or that is the texel itself at the image's edge, is never chosen over a
-// surface.
-collision_edge: fn (surface: vec3f, before: vec2u, after: vec2u) -> vec3f {
-	let before_depth: f32 = fetch(depth, before).x;
-	let after_depth: f32 = fetch(depth, after).x;
-	let from_before: vec3f = surface - collision_point(before, max(before_depth, 0.000001));
-	let toward_after: vec3f = collision_point(after, max(after_depth, 0.000001)) - surface;
-	let before_length: f32 = dot(from_before, from_before);
-	let after_length: f32 = dot(toward_after, toward_after);
-	when before_depth <= 0.0 || before_length < 0.0000000001 {
-		true => {
-			before_length = 1000000000000000000000000.0;
-		}
-		false => {}
-	}
-	when after_depth <= 0.0 || after_length < 0.0000000001 {
-		true => {
-			after_length = 1000000000000000000000000.0;
-		}
-		false => {}
-	}
-	when after_length < before_length {
-		true => {
-			return toward_after;
-		}
-		false => {}
-	}
-	return from_before;
-}
-
-// Returns the unit normal, facing `camera`, of the surface the first view shows at `texel` of an image of `extent`,
-// where it shows the point `surface`. A texel with no usable neighbor faces the camera.
-collision_normal: fn (texel: vec2u, extent: vec2u, surface: vec3f, camera: vec3f) -> vec3f {
-	let last: vec2u = extent - vec2u(1, 1);
-	let left: vec2u = vec2u(max(texel.x, 1) - 1, texel.y);
-	let right: vec2u = vec2u(min(texel.x + 1, last.x), texel.y);
-	let up: vec2u = vec2u(texel.x, max(texel.y, 1) - 1);
-	let down: vec2u = vec2u(texel.x, min(texel.y + 1, last.y));
-	let normal: vec3f = cross(collision_edge(surface, left, right), collision_edge(surface, up, down));
-	when dot(normal, normal) < 0.000000000001 {
-		true => {
-			normal = camera - surface;
-		}
-		false => {}
-	}
-	normal = normalize(normal);
-	when dot(normal, camera - surface) < 0.0 {
-		true => {
-			normal = vec3f(0.0, 0.0, 0.0) - normal;
-		}
-		false => {}
-	}
-	return normal;
-}
-";
-
+/// Declarations the draw stages share with the renderer. They copy the engine's `layouts.besl` until the draw stages
+/// are built from engine files too.
 const SHARED_DECLARATIONS: &str = "Spawn: struct {
 	first: u32,
 	emitter: u32,
@@ -155,281 +86,115 @@ pub(crate) fn longest_life(system: &ParticleSystemSource) -> f32 {
 	DECAY_STEPS / (DECAY_STEPS / system.lifetime[1]).floor()
 }
 
-/// Generates the simulation kernel of a validated system, which spawns, moves, and packs its particles.
-pub(crate) fn simulate_program(system: &ParticleSystemSource) -> String {
-	// Random draws 0 and 1 belong to the lifetime and the birth moment; modules take theirs after them.
-	let mut next_random = 2u32;
-	let mut initialize = String::new();
+/// Returns the simulation kernel of a validated system: `kernel`, the parsed [`SIMULATE_SHADER`] with its modules
+/// attached, with each hook returning what the system's modules make of it.
+pub(crate) fn simulate_program<'a>(mut kernel: Node<'a>, system: &ParticleSystemSource) -> Result<Node<'a>, String> {
+	for (hook, value) in simulate_hooks(system) {
+		// A hook's whole body is one `return`, so its returned expression is all the bake replaces.
+		match kernel.get_mut(hook).map(Node::node_mut) {
+			Some(Nodes::Function { statements, .. }) => *statements = vec![Node::return_value(value)],
+			_ => {
+				return Err(format!(
+					"Missing particle hook `{hook}` in '{SIMULATE_SHADER}'. The most likely cause is a hook renamed or removed in the engine's `simulate.besl`."
+				));
+			}
+		}
+	}
+	Ok(kernel)
+}
+
+/// Returns each `simulate.besl` hook with the expression it returns for `system`: calls to the module functions of
+/// `initialize.besl`, `update.besl`, and `simulate.besl`, with the module's values as literals.
+fn simulate_hooks(system: &ParticleSystemSource) -> [(&'static str, Node<'static>); 5] {
+	let seed = |module: usize| {
+		// Initialize module `module` draws from its own block of 16 keys, after the kernel's keys 0 to 2.
+		Node::operator(
+			"+",
+			Node::member_expression("seed"),
+			Node::literal_expression((16 * (module + 1)).to_string()),
+		)
+	};
+
+	// Offsets and launches add up, so each list starts from no offset and no speed.
+	let mut offset = vector_node([0.0; 3]);
+	let mut launch = vector_node([0.0; 3]);
 	for (index, module) in system.initialize.iter().enumerate() {
-		let mut random = || {
-			let key = next_random;
-			next_random += 1;
-			format!("unit(hash(seed + {key}))")
-		};
-		let _ = match module {
-			InitializeModule::Sphere { radius } => write!(
-				initialize,
-				"		let m{index}_z: f32 = 1.0 - 2.0 * {};
-		let m{index}_around: vec2f = sincos(6.2831853 * {});
-		let m{index}_ring: f32 = sqrt(max(1.0 - m{index}_z * m{index}_z, 0.0));
-		let m{index}_distance: f32 = {} * pow({}, 0.3333333);
-		offset = offset + vec3f(m{index}_ring * m{index}_around.y, m{index}_ring * m{index}_around.x, m{index}_z) * m{index}_distance;
-",
-				random(),
-				random(),
-				literal(*radius),
-				random(),
-			),
-			InitializeModule::Box {
-				size: [width, height, depth],
-			} => writeln!(
-				initialize,
-				"		offset = offset + vec3f(({} - 0.5) * {}, ({} - 0.5) * {}, ({} - 0.5) * {});",
-				random(),
-				literal(*width),
-				random(),
-				literal(*height),
-				random(),
-				literal(*depth),
-			),
-			InitializeModule::Cone { angle, speed } => write!(
-				initialize,
-				"		let m{index}_cos: f32 = mix(1.0, {}, {});
-		let m{index}_sin: f32 = sqrt(max(1.0 - m{index}_cos * m{index}_cos, 0.0));
-		let m{index}_around: vec2f = sincos(6.2831853 * {});
-		let m{index}_speed: f32 = mix({}, {}, {});
-		launch = launch + vec3f(m{index}_sin * m{index}_around.y, m{index}_sin * m{index}_around.x, m{index}_cos) * m{index}_speed;
-",
-				literal(angle.cos()),
-				random(),
-				random(),
-				literal(speed[0]),
-				literal(speed[1]),
-				random(),
-			),
-		};
+		match module {
+			InitializeModule::Sphere { radius } => {
+				let sphere = Node::call("sphere_offset", vec![seed(index), literal_node(*radius)]);
+				offset = Node::operator("+", offset, sphere);
+			}
+			InitializeModule::Box { size } => {
+				let r#box = Node::call("box_offset", vec![seed(index), vector_node(*size)]);
+				offset = Node::operator("+", offset, r#box);
+			}
+			InitializeModule::Cone { angle, speed } => {
+				let cone = Node::call(
+					"cone_launch",
+					vec![
+						seed(index),
+						literal_node(angle.cos()),
+						Node::call("vec2f", vec![literal_node(speed[0]), literal_node(speed[1])]),
+					],
+				);
+				launch = Node::operator("+", launch, cone);
+			}
+		}
 	}
 
-	// The particle's own random byte, which the chip shape expands into its size and tumble.
-	let random_byte = next_random;
-
-	// Forces change the velocity before the particle moves; collisions fix up where the move took it.
-	let mut update = String::new();
-	let mut collide = String::new();
-	for (index, module) in system.update.iter().enumerate() {
-		let _ = match module {
-			UpdateModule::Acceleration { value } => writeln!(update, "		velocity = velocity + {} * step;", vector(*value)),
+	// Forces and collisions each take what the module before them left, so list order is nesting order.
+	let mut forces = Node::member_expression("velocity");
+	let mut collisions = Node::member_expression("motion");
+	for module in &system.update {
+		match module {
+			UpdateModule::Acceleration { value } => {
+				forces = Node::call(
+					"accelerate",
+					vec![forces, vector_node(*value), Node::member_expression("step")],
+				);
+			}
 			UpdateModule::Drag { coefficient } => {
-				writeln!(update, "		velocity = velocity / (1.0 + {} * step);", literal(*coefficient))
+				forces = Node::call(
+					"drag",
+					vec![forces, literal_node(*coefficient), Node::member_expression("step")],
+				);
 			}
 			UpdateModule::Collide {
 				restitution,
 				friction,
 				thickness,
-			} => write!(
-				collide,
-				"		// A particle just behind the surface the first view shows at its pixel touches that surface.
-		let c{index}_pixel: vec4f = frame.world_to_pixel * vec4f(position.x, position.y, position.z, 1.0);
-		let c{index}_extent: vec2u = texture_size(depth);
-		// The renderer clears the camera's w on frames whose depth belongs to another view.
-		when c{index}_pixel.w > 0.0 && frame.camera_position.w > 0.0 {{
-			true => {{
-				// Pixel centers sit on whole coordinates, so rounding picks the texel the particle covers.
-				let c{index}_x: f32 = c{index}_pixel.x / c{index}_pixel.w + 0.5;
-				let c{index}_y: f32 = c{index}_pixel.y / c{index}_pixel.w + 0.5;
-				when c{index}_x >= 0.0 && c{index}_y >= 0.0 && c{index}_x < f32(c{index}_extent.x) && c{index}_y < f32(c{index}_extent.y) {{
-					true => {{
-						let c{index}_texel: vec2u = vec2u(u32(c{index}_x), u32(c{index}_y));
-						let c{index}_depth: f32 = fetch(depth, c{index}_texel).x;
-						// Reverse Z leaves the sky at depth 0: there is nothing to hit.
-						when c{index}_depth > 0.0 {{
-							true => {{
-								let c{index}_surface: vec3f = collision_point(c{index}_texel, c{index}_depth);
-								let c{index}_camera: vec3f = vec3f(frame.camera_position.x, frame.camera_position.y, frame.camera_position.z);
-								let c{index}_distance: f32 = length(position - c{index}_camera);
-								let c{index}_surface_distance: f32 = length(c{index}_surface - c{index}_camera);
-								let c{index}_behind: f32 = c{index}_distance - c{index}_surface_distance;
-								when c{index}_behind > 0.0 && c{index}_behind < {thickness} {{
-									true => {{
-										let c{index}_normal: vec3f = collision_normal(c{index}_texel, c{index}_extent, c{index}_surface, c{index}_camera);
-										// Back onto the surface along the view ray, then out of it.
-										position = c{index}_camera + (position - c{index}_camera) * (c{index}_surface_distance / c{index}_distance);
-										let c{index}_into: f32 = dot(velocity, c{index}_normal);
-										when c{index}_into < 0.0 {{
-											true => {{
-												let c{index}_normal_velocity: vec3f = c{index}_normal * c{index}_into;
-												velocity = (velocity - c{index}_normal_velocity) * {keep_along} - c{index}_normal_velocity * {restitution};
-											}}
-											false => {{}}
-										}}
-									}}
-									false => {{}}
-								}}
-							}}
-							false => {{}}
-						}}
-					}}
-					false => {{}}
-				}}
-			}}
-			false => {{}}
-		}}
-",
-				thickness = literal(*thickness),
-				keep_along = literal(1.0 - friction),
-				restitution = literal(*restitution),
-			),
-		};
+			} => {
+				collisions = Node::call(
+					"collide",
+					vec![
+						collisions,
+						literal_node(*restitution),
+						literal_node(1.0 - friction),
+						literal_node(*thickness),
+					],
+				);
+			}
+		}
 	}
-	let collision_declarations = if system.collides() { COLLISION_DECLARATIONS } else { "" };
 
-	format!(
-		"// Generated from a `.particles` asset. Spawns this frame's new particles, advances every live particle, and
-// packs the survivors into the other half of the particle buffer. Each workgroup reserves its survivors' slots with
-// one atomic on the draw record, so the draw's vertex count is also the next frame's live count.
+	[
+		(
+			"lifetime_range",
+			Node::call(
+				"vec2f",
+				vec![literal_node(system.lifetime[0]), literal_node(system.lifetime[1])],
+			),
+		),
+		("birth_offset", offset),
+		("birth_launch", launch),
+		("forces", forces),
+		("collisions", collisions),
+	]
+}
 
-{SHARED_DECLARATIONS}
-ParticleDraws: struct {{
-	values: atomicu32[8],
-}}
-
-frame: descriptor<{{ type: ParticleFrame, binding: 0, access: read }}>;
-particles: descriptor<{{ type: Particle[], binding: 1, access: read_write }}>;
-draws: descriptor<{{ type: ParticleDraws, binding: 2, access: read_write }}>;
-{collision_declarations}
-group_count: workgroup<atomicu32>;
-group_base: workgroup<atomicu32>;
-
-DECAY_STEPS: const f32 = {decay_steps};
-
-{HASH_FUNCTIONS}
-main: fn (input: StageInput) -> void {{
-	let index: u32 = input.thread_id.x;
-	let previous: u32 = (frame.side + 1) % 2;
-	let alive: u32 = 0;
-	when frame.reset == 0 {{
-		true => {{
-			alive = atomic_load(draws.values[previous * 4]) / 6;
-		}}
-		false => {{}}
-	}}
-	// The same clamp as the prepare pass, so both agree on how many particles this dispatch covers.
-	let emitted: u32 = min(frame.spawn_total, frame.capacity - alive);
-
-	when input.thread_idx == 0 {{
-		true => {{
-			atomic_store(group_count, 0);
-		}}
-		false => {{}}
-	}}
-	workgroup_barrier();
-
-	let position: vec3f = vec3f(0.0, 0.0, 0.0);
-	let velocity: vec3f = vec3f(0.0, 0.0, 0.0);
-	let life: f32 = 0.0;
-	let packed: u32 = 0;
-	let step: f32 = frame.delta_time;
-
-	when index < alive {{
-		true => {{
-			let particle: Particle = particles[previous * frame.capacity + index];
-			position = particle.position;
-			velocity = particle.velocity;
-			life = particle.life;
-			packed = particle.packed;
-		}}
-		false => when index < alive + emitted {{
-			true => {{
-				let spawn_index: u32 = index - alive;
-
-				// The last spawn run that starts at or before this particle owns it. 256 runs need at most 8 halvings.
-				let low: u32 = 0;
-				let high: u32 = frame.spawn_count;
-				for (let halving: u32 = 0; halving < 8; halving = halving + 1) {{
-					when high - low > 1 {{
-						true => {{
-							let middle: u32 = (low + high) / 2;
-							when frame.spawns[middle].first <= spawn_index {{
-								true => {{
-									low = middle;
-								}}
-								false => {{
-									high = middle;
-								}}
-							}}
-						}}
-						false => {{}}
-					}}
-				}}
-				let slot: u32 = frame.spawns[low].emitter;
-				let seed: u32 = hash(spawn_index ^ hash(frame.seed));
-
-				// Modules work in the emitter's space; its transform moves, turns, and scales the result.
-				let offset: vec3f = vec3f(0.0, 0.0, 0.0);
-				let launch: vec3f = vec3f(0.0, 0.0, 0.0);
-		{initialize}
-				let lifetime: f32 = mix({lifetime_min}, {lifetime_max}, unit(hash(seed)));
-				// Validated lifetimes keep this between 1 and what 16 bits hold, so no particle lives forever.
-				let decay_steps: u32 = u32(DECAY_STEPS / lifetime);
-
-				position = frame.emitters[slot].model * vec4f(offset.x, offset.y, offset.z, 1.0);
-				velocity = frame.emitters[slot].model * vec4f(launch.x, launch.y, launch.z, 0.0);
-				life = 1.0;
-				packed = slot | ((hash(seed + {random_byte}) & 255) << 8) | (decay_steps << 16);
-				// Each particle was born at a random moment of the frame, so a steady stream does not leave in clumps.
-				step = frame.delta_time * unit(hash(seed + 1));
-			}}
-			false => {{}}
-		}}
-	}}
-
-	let keep: bool = false;
-	when life > 0.0 {{
-		true => {{
-	{update}		position = position + velocity * step;
-	{collide}		life = life - f32(packed >> 16) / DECAY_STEPS * step;
-			keep = life > 0.0;
-		}}
-		false => {{}}
-	}}
-
-	let local_index: u32 = 0;
-	when keep {{
-		true => {{
-			local_index = atomic_add(group_count, 1);
-		}}
-		false => {{}}
-	}}
-	workgroup_barrier();
-
-	// One global atomic per workgroup reserves the group's survivors and grows the draw at the same time.
-	when input.thread_idx == 0 {{
-		true => {{
-			let count: u32 = atomic_load(group_count);
-			when count > 0 {{
-				true => {{
-					atomic_store(group_base, atomic_add(draws.values[frame.side * 4], count * 6) / 6);
-				}}
-				false => {{}}
-			}}
-		}}
-		false => {{}}
-	}}
-	workgroup_barrier();
-
-	when keep {{
-		true => {{
-			let destination: u32 = frame.side * frame.capacity + atomic_load(group_base) + local_index;
-			particles[destination] = Particle(position, life, velocity, packed);
-		}}
-		false => {{}}
-	}}
-}}
-",
-		lifetime_min = literal(system.lifetime[0]),
-		lifetime_max = literal(system.lifetime[1]),
-		decay_steps = literal(DECAY_STEPS),
-	)
+/// Writes a vector as a BESL `vec3f` constructor of literals.
+fn vector_node([x, y, z]: [f32; 3]) -> Node<'static> {
+	Node::call("vec3f", vec![literal_node(x), literal_node(y), literal_node(z)])
 }
 
 /// The draw binding of the drawing sink's scene depth, which emissive systems test their softness against. Lit

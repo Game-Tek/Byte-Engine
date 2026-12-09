@@ -1,0 +1,15 @@
+// The random numbers particle kernels draw: a hash of a particle's seed plus a key, mapped to [0, 1).
+
+// Melissa O'Neill's PCG RXS-M-XS variant, used as a hash by Mark Jarzynski and Marc Olano:
+// https://jcgt.org/published/0009/03/02/
+// https://www.pcg-random.org/paper.html
+hash: fn (value: u32) -> u32 {
+	let state: u32 = value * 747796405 + 2891336453;
+	let word: u32 = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
+	return (word >> 22) ^ word;
+}
+
+// Maps a hash to [0, 1) using its 24 high bits, which a float holds exactly.
+unit: fn (value: u32) -> f32 {
+	return f32(value >> 8) / 16777216.0;
+}

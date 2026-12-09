@@ -1,0 +1,48 @@
+// The data the renderer writes for a particle system and the particle kernels read. `ParticleFrame` matches
+// `ParticleFrameData` in `rendering/particles/shader_data.rs`, byte for byte.
+
+// The steps per second a particle's aging rate is stored in, the 16 high bits of `Particle.packed`.
+DECAY_STEPS: const f32 = 1024.0;
+
+// A run of this frame's new particles that one emitter owns, starting at new particle `first`.
+Spawn: struct {
+	first: u32,
+	emitter: u32,
+}
+
+Emitter: struct {
+	model: mat4x3f,
+}
+
+// One frame of one system. It ends with what collision needs from the collision view: `world_to_pixel` takes a world
+// position to that view's pixel coordinate and reverse-Z depth before the division by w, `pixel_to_world` undoes it,
+// and `camera_position` is the view's eye, with a w of 0 on frames that must not collide.
+ParticleFrame: struct {
+	delta_time: f32,
+	seed: u32,
+	spawn_total: u32,
+	spawn_count: u32,
+	side: u32,
+	reset: u32,
+	capacity: u32,
+	padding: u32,
+	spawns: Spawn[256],
+	emitters: Emitter[256],
+	world_to_pixel: mat4f,
+	pixel_to_world: mat4f,
+	camera_position: vec4f,
+}
+
+// A particle takes 32 bytes on every backend. `packed` holds the emitter slot in its low 8 bits, a random byte that
+// stays with the particle in the next 8, and the life lost per second, in `DECAY_STEPS` steps, in its high 16 bits.
+Particle: struct {
+	position: vec3f,
+	life: f32,
+	velocity: vec3f,
+	packed: u32,
+}
+
+// Two draw records of [vertex_count, instance_count, first_vertex, first_instance], one per buffer half.
+ParticleDraws: struct {
+	values: atomicu32[8],
+}

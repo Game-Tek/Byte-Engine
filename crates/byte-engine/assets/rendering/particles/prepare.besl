@@ -2,23 +2,7 @@
 // clamps the requested spawns to the free capacity, writes the simulation's indirect dispatch, and resets the draw
 // record the simulation fills.
 
-// Only the header of the frame data; the spawn runs and emitter table that follow it are not read here. Generated
-// particle kernels declare the same header.
-ParticleFrame: struct {
-	delta_time: f32,
-	seed: u32,
-	spawn_total: u32,
-	spawn_count: u32,
-	side: u32,
-	reset: u32,
-	capacity: u32,
-	padding: u32,
-}
-
-// Two draw records of [vertex_count, instance_count, first_vertex, first_instance], one per buffer half.
-ParticleDraws: struct {
-	values: atomicu32[8],
-}
+use ::byte_engine::rendering::particles::layouts::*;
 
 ParticleDispatch: struct {
 	group_count: vec3u,

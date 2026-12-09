@@ -515,7 +515,8 @@ impl PipelineManager for ParticleManager {
 				Resource::buffer("dispatch", pool.dispatch),
 			);
 			let lit = pool.system.lit;
-			// Shaders declare only what they read: the depth when the system collides, the environment when it is lit.
+			// Pipelines reach only what they read: the depth when the system collides, the environment when it is lit. A
+			// binding a pipeline doesn't reach may stay unbound.
 			let simulate_resources = [frame_data, particles, draws, collision_depth];
 			let simulate_resources = &simulate_resources[..3 + usize::from(pool.system.collides)];
 			// Lit systems read the environment. Emissive systems read the drawing sink's depth, then their flipbook's

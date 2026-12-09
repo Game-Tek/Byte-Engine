@@ -6,7 +6,7 @@ icon: Sparkles
 
 Read this page before you change the `.particles` asset handler in
 `crates/resource-management/src/asset/handler/implementations/shaders/particles`, the renderer's
-`rendering/particles` module, or `assets/rendering/particles/prepare.besl`. The `.particles` format is specified in
+`rendering/particles` module, or the BESL in `assets/rendering/particles`. The `.particles` format is specified in
 the [.particles reference](/docs/reference/particles).
 
 ## How a system runs
@@ -23,6 +23,39 @@ systems:
 
 Modules only fill in steps of one fixed kernel shape, with their values baked in as constants, so a system runs no
 code for modules it doesn't list.
+
+## How the simulation is generated
+
+The simulation kernel is BESL source in the engine's assets, not text the bake writes:
+
+| File | Holds |
+| --- | --- |
+| `assets/rendering/particles/layouts.besl` | The data the renderer writes and the kernels read: `ParticleFrame`, `Particle`, `ParticleDraws`, and the packed aging rate's `DECAY_STEPS`. `prepare.besl` uses it too. |
+| `assets/rendering/particles/random.besl` | The PCG hash and the unit-interval mapping every random draw goes through. |
+| `assets/rendering/particles/initialize.besl` | One function per `initialize` module. |
+| `assets/rendering/particles/update.besl` | One function per `update` force module. |
+| `assets/rendering/particles/simulate.besl` | The kernel: spawning, moving, compaction, and the `collide` module, which reads the kernel's own `frame` and `depth`. |
+
+`simulate.besl` declares hooks: functions whose whole body is one `return`, with a default that adds nothing. The bake
+reads the file through the bake context, so editing any of these files rebakes every particle system, and replaces
+each hook's returned expression with calls to the module functions the system lists, its values written as literals:
+
+| Hook | Returns | Built from |
+| --- | --- | --- |
+| `lifetime_range` | The shortest and longest life. | `lifetime` |
+| `birth_offset` | Where a new particle starts, in its emitter's space. | `sphere` and `box` |
+| `birth_launch` | A new particle's velocity, in its emitter's space. | `cone` |
+| `forces` | The velocity after this step's forces. | `acceleration` and `drag`, nested in list order |
+| `collisions` | The position and velocity after this step's collisions. | `collide`, nested in list order |
+
+Module functions live in modules from the asset root, which link before the kernel's own declarations, so they can't
+read the kernel's descriptors. Code that reads them, such as `collide`, stays in `simulate.besl`. Every system's
+simulation declares `depth`, but only one with a `collide` module reaches it, and a binding a pipeline doesn't reach
+may be left without a resource, so the renderer binds the collision depth only when `ParticleSystem::collides` is set.
+
+Random draws are keyed from the particle's seed: key 0 picks the lifetime, key 1 the birth moment within the frame,
+and key 2 the particle's random byte. Initialize module `i` draws from its own block of 16 keys starting at
+`16 * (i + 1)`, so adding a module never changes the draws of the others.
 
 Each frame, the renderer's `ParticleManager`:
 
@@ -132,9 +165,10 @@ that frame.
 
 ## Rules a change must keep
 
-- `ParticleFrame` in the generator's shared declarations, the header in `prepare.besl`, and `ParticleFrameData` in
-  `rendering/particles/shader_data.rs` describe the same bytes. The size assertions in `shader_data.rs` guard the Rust
-  side.
+- `ParticleFrame` in `layouts.besl` and `ParticleFrameData` in `rendering/particles/shader_data.rs` describe the same
+  bytes. The size assertions in `shader_data.rs` guard the Rust side. The draw stages still declare their own copy of
+  the particle record, which must match `layouts.besl`.
+- A hook's body is one `return`. The bake replaces that expression and nothing else in `simulate.besl`.
 - Every draw pipeline declares the same `views` buffer and the same push constant, the index of the sink's view in
   that buffer. `ParticleView` in the generator and `ParticleViewData` in `shader_data.rs` describe the same bytes.
 - A lit system's draw and motion pipelines produce the same color and depth, so a sink with `Velocity` and one
@@ -154,6 +188,8 @@ The tests in the asset handler's `particles/tests.rs` bake systems and run their
 
 - `new_particles_pack_their_slot_and_a_random_byte` guards the packed layout.
 - `colliding_particles_bounce_off_the_depth_surface` guards the collision response against a flat depth image.
+- `simulations_compile_for_the_platform_and_reach_depth_only_to_collide` compiles `simulate.besl` with this platform's
+  toolchain and checks that only colliding systems reach `depth`.
 - `systems_that_cannot_run_are_rejected` guards validation, including the shape and shading pairs.
 - `a_flipbook_system_bakes_its_flipbook_and_draw_stages_that_link` bakes each playback mode and checks that the
   generated stages lex and link.

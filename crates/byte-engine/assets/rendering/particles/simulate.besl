@@ -1,0 +1,306 @@
+// The simulation kernel every `.particles` system runs. It spawns this frame's new particles, advances every live
+// particle, and packs the survivors into the other half of the particle buffer. Each workgroup reserves its survivors'
+// slots with one atomic on the draw record, so the draw's vertex count is also the next frame's live count.
+//
+// The `.particles` bake reads this file and fills in the hooks below with the modules a system lists. It runs as a
+// compute shader of 64 threads, which `SIMULATION_WORKGROUP_SIZE` in the bake states.
+
+use ::byte_engine::rendering::particles::layouts::*;
+use ::byte_engine::rendering::particles::random::*;
+use ::byte_engine::rendering::particles::initialize::*;
+use ::byte_engine::rendering::particles::update::*;
+
+frame: descriptor<{ type: ParticleFrame, binding: 0, access: read }>;
+particles: descriptor<{ type: Particle[], binding: 1, access: read_write }>;
+draws: descriptor<{ type: ParticleDraws, binding: 2, access: read_write }>;
+// The collision view's depth. Only systems with a `collide` module reach it, so the renderer binds it only for those.
+depth: descriptor<{ type: Texture2D, binding: 3, access: read }>;
+
+group_count: workgroup<atomicu32>;
+group_base: workgroup<atomicu32>;
+
+// Where a particle is and how fast it goes, which collisions move together.
+Motion: struct {
+	position: vec3f,
+	velocity: vec3f,
+}
+
+// Returns the world position the collision view shows at `texel`, whose reverse-Z depth is `surface_depth`.
+collision_point: fn (texel: vec2u, surface_depth: f32) -> vec3f {
+	let world: vec4f = frame.pixel_to_world * vec4f(f32(texel.x), f32(texel.y), surface_depth, 1.0);
+	return vec3f(world.x, world.y, world.z) * (1.0 / world.w);
+}
+
+// Returns the surface step from `surface` across one texel, toward whichever of the neighbors `before` and `after`
+// lies closer. A neighbor that shows the sky, or that is the texel itself at the image's edge, is never chosen over a
+// surface.
+collision_edge: fn (surface: vec3f, before: vec2u, after: vec2u) -> vec3f {
+	let before_depth: f32 = fetch(depth, before).x;
+	let after_depth: f32 = fetch(depth, after).x;
+	let from_before: vec3f = surface - collision_point(before, max(before_depth, 0.000001));
+	let toward_after: vec3f = collision_point(after, max(after_depth, 0.000001)) - surface;
+	let before_length: f32 = dot(from_before, from_before);
+	let after_length: f32 = dot(toward_after, toward_after);
+	when before_depth <= 0.0 || before_length < 0.0000000001 {
+		true => {
+			before_length = 1000000000000000000000000.0;
+		}
+		false => {}
+	}
+	when after_depth <= 0.0 || after_length < 0.0000000001 {
+		true => {
+			after_length = 1000000000000000000000000.0;
+		}
+		false => {}
+	}
+	when after_length < before_length {
+		true => {
+			return toward_after;
+		}
+		false => {}
+	}
+	return from_before;
+}
+
+// Returns the unit normal, facing `camera`, of the surface the collision view shows at `texel` of an image of
+// `extent`, where it shows the point `surface`. A texel with no usable neighbor faces the camera.
+//
+// The normal comes from the neighbor on each axis whose surface lies closest, so a particle at the edge of an object
+// takes the object's normal instead of a slope across the gap behind it.
+collision_normal: fn (texel: vec2u, extent: vec2u, surface: vec3f, camera: vec3f) -> vec3f {
+	let last: vec2u = extent - vec2u(1, 1);
+	let left: vec2u = vec2u(max(texel.x, 1) - 1, texel.y);
+	let right: vec2u = vec2u(min(texel.x + 1, last.x), texel.y);
+	let up: vec2u = vec2u(texel.x, max(texel.y, 1) - 1);
+	let down: vec2u = vec2u(texel.x, min(texel.y + 1, last.y));
+	let normal: vec3f = cross(collision_edge(surface, left, right), collision_edge(surface, up, down));
+	when dot(normal, normal) < 0.000000000001 {
+		true => {
+			normal = camera - surface;
+		}
+		false => {}
+	}
+	normal = normalize(normal);
+	when dot(normal, camera - surface) < 0.0 {
+		true => {
+			normal = vec3f(0.0, 0.0, 0.0) - normal;
+		}
+		false => {}
+	}
+	return normal;
+}
+
+// The `collide` module: the screen-space particle collision of Chris Tchou, "Halo Reach Effects Tech", GDC 2011. A
+// particle just behind the surface the collision view shows at its pixel, by less than `thickness`, moves back onto
+// the surface along the view ray, keeps `keep_along` of its speed along the surface, and leaves it with `restitution`
+// of its speed into it.
+collide: fn (motion: Motion, restitution: f32, keep_along: f32, thickness: f32) -> Motion {
+	let position: vec3f = motion.position;
+	let velocity: vec3f = motion.velocity;
+	let pixel: vec4f = frame.world_to_pixel * vec4f(position.x, position.y, position.z, 1.0);
+	// The renderer clears the camera's w on frames whose depth belongs to another view.
+	when pixel.w <= 0.0 || frame.camera_position.w <= 0.0 {
+		true => {
+			return motion;
+		}
+		false => {}
+	}
+	// Pixel centers sit on whole coordinates, so rounding picks the texel the particle covers.
+	let extent: vec2u = texture_size(depth);
+	let x: f32 = pixel.x / pixel.w + 0.5;
+	let y: f32 = pixel.y / pixel.w + 0.5;
+	when x < 0.0 || y < 0.0 || x >= f32(extent.x) || y >= f32(extent.y) {
+		true => {
+			return motion;
+		}
+		false => {}
+	}
+	let texel: vec2u = vec2u(u32(x), u32(y));
+	let surface_depth: f32 = fetch(depth, texel).x;
+	// Reverse Z leaves the sky at depth 0: there is nothing to hit.
+	when surface_depth <= 0.0 {
+		true => {
+			return motion;
+		}
+		false => {}
+	}
+	let surface: vec3f = collision_point(texel, surface_depth);
+	let camera: vec3f = vec3f(frame.camera_position.x, frame.camera_position.y, frame.camera_position.z);
+	let distance: f32 = length(position - camera);
+	let surface_distance: f32 = length(surface - camera);
+	let behind: f32 = distance - surface_distance;
+	when behind <= 0.0 || behind >= thickness {
+		true => {
+			return motion;
+		}
+		false => {}
+	}
+	let normal: vec3f = collision_normal(texel, extent, surface, camera);
+	// Back onto the surface along the view ray, then out of it.
+	position = camera + (position - camera) * (surface_distance / distance);
+	let into: f32 = dot(velocity, normal);
+	when into < 0.0 {
+		true => {
+			let normal_velocity: vec3f = normal * into;
+			velocity = (velocity - normal_velocity) * keep_along - normal_velocity * restitution;
+		}
+		false => {}
+	}
+	return Motion(position, velocity);
+}
+
+// Hooks. Each body is one `return`, which the bake replaces with the system's modules. The defaults add nothing.
+
+// The shortest and longest life of a new particle, in seconds.
+lifetime_range: fn () -> vec2f {
+	return vec2f(1.0, 1.0);
+}
+
+// Where a new particle starts, in its emitter's space, summed over the system's `sphere` and `box` modules.
+birth_offset: fn (seed: u32) -> vec3f {
+	return vec3f(0.0, 0.0, 0.0);
+}
+
+// A new particle's velocity, in its emitter's space, summed over the system's `cone` modules.
+birth_launch: fn (seed: u32) -> vec3f {
+	return vec3f(0.0, 0.0, 0.0);
+}
+
+// The velocity after this step's `acceleration` and `drag` modules, applied in list order.
+forces: fn (velocity: vec3f, step: f32) -> vec3f {
+	return velocity;
+}
+
+// The position and velocity after this step's `collide` modules, applied in list order.
+collisions: fn (motion: Motion) -> Motion {
+	return motion;
+}
+
+main: fn (input: StageInput) -> void {
+	let index: u32 = input.thread_id.x;
+	let previous: u32 = (frame.side + 1) % 2;
+	let alive: u32 = 0;
+	when frame.reset == 0 {
+		true => {
+			alive = atomic_load(draws.values[previous * 4]) / 6;
+		}
+		false => {}
+	}
+	// The same clamp as the prepare pass, so both agree on how many particles this dispatch covers.
+	let emitted: u32 = min(frame.spawn_total, frame.capacity - alive);
+
+	when input.thread_idx == 0 {
+		true => {
+			atomic_store(group_count, 0);
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	let position: vec3f = vec3f(0.0, 0.0, 0.0);
+	let velocity: vec3f = vec3f(0.0, 0.0, 0.0);
+	let life: f32 = 0.0;
+	let packed: u32 = 0;
+	let step: f32 = frame.delta_time;
+
+	when index < alive {
+		true => {
+			let particle: Particle = particles[previous * frame.capacity + index];
+			position = particle.position;
+			velocity = particle.velocity;
+			life = particle.life;
+			packed = particle.packed;
+		}
+		false => when index < alive + emitted {
+			true => {
+				let spawn_index: u32 = index - alive;
+
+				// The last spawn run that starts at or before this particle owns it. 256 runs need at most 8 halvings.
+				let low: u32 = 0;
+				let high: u32 = frame.spawn_count;
+				for (let halving: u32 = 0; halving < 8; halving = halving + 1) {
+					when high - low > 1 {
+						true => {
+							let middle: u32 = (low + high) / 2;
+							when frame.spawns[middle].first <= spawn_index {
+								true => {
+									low = middle;
+								}
+								false => {
+									high = middle;
+								}
+							}
+						}
+						false => {}
+					}
+				}
+				let slot: u32 = frame.spawns[low].emitter;
+				// Key 0 picks the lifetime, 1 the birth moment, and 2 the random byte. Modules draw from 16 onward.
+				let seed: u32 = hash(spawn_index ^ hash(frame.seed));
+
+				// Modules work in the emitter's space; its transform moves, turns, and scales the result.
+				let offset: vec3f = birth_offset(seed);
+				let launch: vec3f = birth_launch(seed);
+				let range: vec2f = lifetime_range();
+				let lifetime: f32 = mix(range.x, range.y, unit(hash(seed)));
+				// Validated lifetimes keep this between 1 and what 16 bits hold, so no particle lives forever.
+				let decay_steps: u32 = u32(DECAY_STEPS / lifetime);
+
+				position = frame.emitters[slot].model * vec4f(offset.x, offset.y, offset.z, 1.0);
+				velocity = frame.emitters[slot].model * vec4f(launch.x, launch.y, launch.z, 0.0);
+				life = 1.0;
+				packed = slot | ((hash(seed + 2) & 255) << 8) | (decay_steps << 16);
+				// Each particle was born at a random moment of the frame, so a steady stream does not leave in clumps.
+				step = frame.delta_time * unit(hash(seed + 1));
+			}
+			false => {}
+		}
+	}
+
+	let keep: bool = false;
+	when life > 0.0 {
+		true => {
+			// Forces change the velocity before the particle moves; collisions fix up where the move took it.
+			velocity = forces(velocity, step);
+			position = position + velocity * step;
+			let moved: Motion = collisions(Motion(position, velocity));
+			position = moved.position;
+			velocity = moved.velocity;
+			life = life - f32(packed >> 16) / DECAY_STEPS * step;
+			keep = life > 0.0;
+		}
+		false => {}
+	}
+
+	let local_index: u32 = 0;
+	when keep {
+		true => {
+			local_index = atomic_add(group_count, 1);
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	// One global atomic per workgroup reserves the group's survivors and grows the draw at the same time.
+	when input.thread_idx == 0 {
+		true => {
+			let count: u32 = atomic_load(group_count);
+			when count > 0 {
+				true => {
+					atomic_store(group_base, atomic_add(draws.values[frame.side * 4], count * 6) / 6);
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	when keep {
+		true => {
+			let destination: u32 = frame.side * frame.capacity + atomic_load(group_base) + local_index;
+			particles[destination] = Particle(position, life, velocity, packed);
+		}
+		false => {}
+	}
+}

@@ -103,7 +103,35 @@ impl ShaderCompiler for LinkingCompiler {
 	}
 }
 
+/// The engine's particle kernel files at the asset-root paths bakes read them from. The tests use the real files, since
+/// what they check is how the kernel behaves.
+const ENGINE_PARTICLE_FILES: [(&str, &str); 5] = [
+	(
+		generator::SIMULATE_SHADER,
+		include_str!("../../../../../../../byte-engine/assets/rendering/particles/simulate.besl"),
+	),
+	(
+		"byte_engine/rendering/particles/layouts.besl",
+		include_str!("../../../../../../../byte-engine/assets/rendering/particles/layouts.besl"),
+	),
+	(
+		"byte_engine/rendering/particles/random.besl",
+		include_str!("../../../../../../../byte-engine/assets/rendering/particles/random.besl"),
+	),
+	(
+		"byte_engine/rendering/particles/initialize.besl",
+		include_str!("../../../../../../../byte-engine/assets/rendering/particles/initialize.besl"),
+	),
+	(
+		"byte_engine/rendering/particles/update.besl",
+		include_str!("../../../../../../../byte-engine/assets/rendering/particles/update.besl"),
+	),
+];
+
 fn asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBackend) -> AssetManager {
+	for (path, source) in ENGINE_PARTICLE_FILES {
+		assets.add_file(path, source.as_bytes());
+	}
 	let mut asset_manager = AssetManager::new(assets, resources);
 	asset_manager.set_shader_compiler(LinkingCompiler);
 	asset_manager.add_asset_handler(ParticleSystemAssetHandler);
@@ -459,14 +487,60 @@ impl FrameBuffers {
 
 fn simulation(source: &str) -> ExecutableProgram {
 	let builtins = besl::Builtins::new();
+	with_simulation_tree(source, |tree| {
+		let program = besl::lex(&builtins, tree).expect("the generated simulation should link");
+		ExecutableProgram::compile(&program).expect("the generated simulation should run in the VM")
+	})
+}
+
+/// Calls `use_tree` with the simulation kernel of the system `source`, its modules attached and its hooks filled in,
+/// as the bake builds it before compiling.
+fn with_simulation_tree<R>(source: &str, use_tree: impl FnOnce(besl::parser::Node<'_>) -> R) -> R {
 	let system: ParticleSystemSource = serde_json::from_str(source).expect("the test system should parse");
 	system.validate().expect("the test system should be valid");
-	let program = besl::lex(
-		&builtins,
-		besl::parse(&generator::simulate_program(&system)).expect("the generated simulation should parse"),
-	)
-	.expect("the generated simulation should link");
-	ExecutableProgram::compile(&program).expect("the generated simulation should run in the VM")
+
+	// Answer the kernel's module queries from the engine files, as the bake does through its context.
+	let kernel = ENGINE_PARTICLE_FILES[0].1;
+	let modules = besl::ModuleLoader::load(kernel, |file: &str| {
+		ENGINE_PARTICLE_FILES
+			.iter()
+			.find(|(path, _)| *path == file)
+			.map(|(_, source)| source.to_string())
+	})
+	.expect("the kernel's modules should load");
+	let kernel = super::super::besl::parse_standalone_program(kernel, &modules, None)
+		.expect("the simulation kernel should attach its modules");
+	use_tree(generator::simulate_program(kernel, &system).expect("the simulation hooks should fill in"))
+}
+
+/// Verifies every test system's simulation compiles with this platform's shader toolchain, and that only a system with
+/// a `collide` module reaches the collision view's depth. Every system declares it, and the renderer leaves it unbound
+/// where it isn't reached.
+#[r#async::test]
+async fn simulations_compile_for_the_platform_and_reach_depth_only_to_collide() {
+	let builtins = besl::Builtins::new();
+	let toolchain = crate::shader::besl::backends::platform::PlatformToolchain::new();
+	for (name, source, collides) in [("sparks", SPARKS, false), ("smoke", SMOKE, false), ("debris", DEBRIS, true)] {
+		let settings =
+			crate::shader::ShaderGenerationSettings::compute(utils::Extent::line(generator::SIMULATION_WORKGROUP_SIZE))
+				.name(format!("{name}.particles#shaders/simulate"));
+		let prepared = with_simulation_tree(source, |tree| {
+			crate::shader::program::prepare_besl_shader(&builtins, tree, &settings)
+				.unwrap_or_else(|error| panic!("the {name} simulation should link: {error}"))
+		});
+		let (shader, _) = prepared
+			.compile(&toolchain, &settings.name)
+			.await
+			.unwrap_or_else(|error| panic!("the {name} simulation should compile for the platform: {error}"));
+		// Bit `i` of a set's `used` marks whether the shader reaches `bindings[i]`.
+		let reaches_depth = shader.interface.sets.iter().any(|set| {
+			set.bindings
+				.iter()
+				.position(|binding| binding.name == "depth")
+				.is_some_and(|index| set.used & (1 << index) != 0)
+		});
+		assert_eq!(reaches_depth, collides, "whether the {name} simulation reaches depth");
+	}
 }
 
 /// Verifies new particles start at the emitter inside its launch cone and speed range, and that the draw covers them.

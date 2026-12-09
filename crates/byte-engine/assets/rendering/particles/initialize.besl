@@ -1,0 +1,35 @@
+// The `initialize` modules of `.particles` systems, one function each. The simulation's `birth_offset` and
+// `birth_launch` hooks call the ones a system lists, in emitter space.
+//
+// Each function draws its random values from `seed` and the keys right after it. The bake gives every module its own
+// block of keys, so the modules of one system never share a draw.
+
+use ::byte_engine::rendering::particles::random::*;
+
+// A point uniformly inside a sphere of `radius`: a uniform direction, and a distance whose cube is uniform.
+sphere_offset: fn (seed: u32, radius: f32) -> vec3f {
+	let z: f32 = 1.0 - 2.0 * unit(hash(seed));
+	let around: vec2f = sincos(6.2831853 * unit(hash(seed + 1)));
+	let ring: f32 = sqrt(max(1.0 - z * z, 0.0));
+	let distance: f32 = radius * pow(unit(hash(seed + 2)), 0.3333333);
+	return vec3f(ring * around.y, ring * around.x, z) * distance;
+}
+
+// A point uniformly inside a box of `size`, centered on the emitter.
+box_offset: fn (seed: u32, size: vec3f) -> vec3f {
+	return vec3f(
+		(unit(hash(seed)) - 0.5) * size.x,
+		(unit(hash(seed + 1)) - 0.5) * size.y,
+		(unit(hash(seed + 2)) - 0.5) * size.z
+	);
+}
+
+// A velocity along +Z within the cone whose half angle has the cosine `cos_angle`, uniform over the cone's cap, with a
+// speed uniform between `speed.x` and `speed.y`.
+cone_launch: fn (seed: u32, cos_angle: f32, speed: vec2f) -> vec3f {
+	let cosine: f32 = mix(1.0, cos_angle, unit(hash(seed)));
+	let sine: f32 = sqrt(max(1.0 - cosine * cosine, 0.0));
+	let around: vec2f = sincos(6.2831853 * unit(hash(seed + 1)));
+	let magnitude: f32 = mix(speed.x, speed.y, unit(hash(seed + 2)));
+	return vec3f(sine * around.y, sine * around.x, cosine) * magnitude;
+}

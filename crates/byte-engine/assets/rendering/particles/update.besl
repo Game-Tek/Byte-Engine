@@ -1,0 +1,13 @@
+// The force `update` modules of `.particles` systems, one function each. The simulation's `forces` hook nests the
+// ones a system lists, in list order, before the particle moves. `collide` lives in `simulate.besl`, because it reads
+// the simulation's frame and depth.
+
+// A constant acceleration, such as gravity, in world space.
+accelerate: fn (velocity: vec3f, acceleration: vec3f, step: f32) -> vec3f {
+	return velocity + acceleration * step;
+}
+
+// Slows the particle in proportion to its speed. Dividing, rather than subtracting, never reverses it on a long step.
+drag: fn (velocity: vec3f, coefficient: f32, step: f32) -> vec3f {
+	return velocity / (1.0 + coefficient * step);
+}

@@ -8,7 +8,7 @@ use utils::Extent;
 use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
-	shaders::besl::parse_besl_source,
+	shaders::besl::{parse_besl_source, parse_standalone_program, read_module_files},
 };
 use crate::{
 	resources::{
@@ -76,13 +76,30 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			None => None,
 		};
 
+		// The simulation is the engine's `simulate.besl` with the system's modules in its hooks. Reading it and its modules
+		// through the bake context makes each of them a dependency, so editing any of them rebakes every system.
+		let kernel_error = |error: String| {
+			context.error(format_args!(
+				"Particle simulation kernel '{}' for '{container}' could not be loaded: {error} The most likely cause is a missing or edited engine asset in `byte_engine/rendering/particles`.",
+				generator::SIMULATE_SHADER
+			));
+			LoadErrors::FailedToProcess
+		};
+		let kernel_id = ResourceId::new(generator::SIMULATE_SHADER);
+		let kernel_source = context
+			.resolve(kernel_id)
+			.await
+			.map_err(|_| kernel_error("The file could not be read.".to_string()))?;
+		let kernel_source =
+			String::from_utf8(kernel_source.to_vec()).map_err(|_| kernel_error("The file is not UTF-8 text.".to_string()))?;
+		let kernel_modules = read_module_files(&context, kernel_id, &kernel_source)
+			.await
+			.map_err(kernel_error)?;
+		let simulate = parse_standalone_program(&kernel_source, &kernel_modules, None)
+			.and_then(|kernel| generator::simulate_program(kernel, &system));
+
 		let shader = |stage: &str| format!("{container}#shaders/{stage}");
 		let mut stages = vec![
-			(
-				"simulate",
-				generator::simulate_program(&system),
-				ShaderGenerationSettings::compute(Extent::line(generator::SIMULATION_WORKGROUP_SIZE)),
-			),
 			(
 				"vertex",
 				generator::vertex_program(&system, flipbook, false),
@@ -107,11 +124,29 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			));
 		}
 
+		// The draw stages are still generated as text, which parses here so every stage compiles from a tree. The trees
+		// borrow the text, so the text stays in `sources` while the settings move into the compiles.
+		let (sources, settings): (Vec<_>, Vec<_>) = stages
+			.into_iter()
+			.map(|(stage, source, settings)| ((stage, source), settings))
+			.unzip();
+		let programs = std::iter::once((
+			"simulate",
+			simulate,
+			ShaderGenerationSettings::compute(Extent::line(generator::SIMULATION_WORKGROUP_SIZE)),
+		))
+		.chain(
+			sources
+				.iter()
+				.zip(settings)
+				.map(|((stage, source), settings)| (*stage, parse_besl_source(source), settings)),
+		);
+
 		// The stages are independent, so their platform compiles overlap. Storing them in stage order keeps the stored
 		// resources and the reported error the same as compiling one stage at a time.
-		let compiled = utils::r#async::join_all(stages.into_iter().map(|(stage, source, settings)| async move {
+		let compiled = utils::r#async::join_all(programs.map(|(stage, program, settings)| async move {
 			let id = shader(stage);
-			let result = match parse_besl_source(&source) {
+			let result = match program {
 				Ok(program) => context.compile_shader(program, settings.name(id.clone())).await,
 				Err(error) => Err(error),
 			};

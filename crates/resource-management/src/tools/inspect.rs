@@ -125,6 +125,7 @@ fn inspect_resource_section(resource: &SerializableResource) -> Result<(Value, b
 		"Shader" => deserialize_resource::<Shader>(resource)?,
 		"Skeleton" => deserialize_resource::<SkeletonModel>(resource)?,
 		"Variant" => deserialize_resource::<VariantModel>(resource)?,
+		"Thumbnail" => deserialize_resource::<crate::resources::thumbnail::Thumbnail>(resource)?,
 		class => {
 			return Ok((
 				json!({
@@ -354,6 +355,14 @@ fn attach_layouts(
 				stream.layout = Some(StreamLayout {
 					name: "frame".to_string(),
 					element: Element::Vector(scalar, usize::from(audio.channel_count.max(1))),
+				});
+			}
+		}
+		"Thumbnail" => {
+			for stream in streams.iter_mut() {
+				stream.layout = Some(StreamLayout {
+					name: "rgba8".to_string(),
+					element: Element::Vector(Scalar::U8, 4),
 				});
 			}
 		}

@@ -86,7 +86,7 @@ impl GPUIBLProcessor {
 	/// Call this constructor inside [`crate::processing::ibl::IBLGenerator::with_gpu_processor_factory`] when an asset handler owns the
 	/// generation path.
 	pub fn try_new() -> Result<Self, GPUIBLBakeError> {
-		let (OwnedContext { context, owner }, queue) = create_compute_context()?;
+		let (OwnedContext { context, owner }, queue) = create_context(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER)?;
 		Self::from_context(context, queue, owner)
 	}
 
@@ -755,7 +755,7 @@ use super::cpu::{
 use crate::{
 	processing::gpu_worker::{
 		ComputeKernel, GpuProcessor, GpuWorkerError, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT,
-		create_besl_compute_kernel, create_compute_context,
+		create_besl_compute_kernel, create_context,
 	},
 	resources::{image::IBL_PREFILTERED_SPECULAR_MIP_COUNT, image::mips::mip_extents},
 };

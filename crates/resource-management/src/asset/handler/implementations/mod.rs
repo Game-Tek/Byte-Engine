@@ -14,6 +14,8 @@ pub mod font;
 pub mod images;
 pub mod models;
 pub mod shaders;
+#[cfg(all(debug_assertions, feature = "gpu-thumbnails"))]
+pub mod thumbnail;
 
 pub use audio::audio_graph::*;
 pub use shaders::bema::*;
@@ -34,5 +36,7 @@ pub use shaders::pipeline::*;
 pub use models::prefab::*;
 pub use models::terrain::*;
 pub use audio::wav::*;
+#[cfg(all(debug_assertions, feature = "gpu-thumbnails"))]
+pub use thumbnail::*;
 
 pub use images::image::*;

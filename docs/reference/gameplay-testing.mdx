@@ -1,0 +1,83 @@
+---
+title: Gameplay tests
+description: Look up what a gameplay test publishes, how it pumps the simulation, what it can observe, and the rules that make a run repeat.
+icon: PackageCheck
+---
+
+A gameplay test recreates a simulation condition by publishing messages, then
+pumps the simulation and asserts on what the game's behaviors published. It
+builds no game systems: the rules under test are
+[attached tasks](/docs/reference/tasks#attached-tasks) and other tasks that
+react to messages on the world. This page specifies the world a test runs in,
+the condition, the pump, what a test observes, invariant watchers, and the
+rules that make a run repeat. To write one, see
+[Test a behavior](/docs/use/gameplay-tasks#test-a-behavior).
+
+## World
+
+| Rule | Behavior |
+| --- | --- |
+| Scope | A standalone world scope that the test owns. Nothing else publishes into it. |
+| Listeners | A listener reads only the messages sent after it was made. |
+| Runtime | One task runtime made on the world, owning the context the behaviors reach, such as pathfinding and the round. |
+| Systems | Only the systems the behaviors under test drive. A system a test leaves out publishes nothing. |
+
+## Condition
+
+The condition is everything the test publishes before or between pumps.
+
+| Item | Rule |
+| --- | --- |
+| Behaviors | Attached first. An entity that got its component before its kind was attached starts nothing. |
+| Entities | Published as components, such as a transform, a navigation agent, and the game's own component. The component of an attached kind is published last, so its behavior starts with the rest present. |
+| Events and orders | Sent on their channels, such as a strike or a player's order, the same as the application, network, or user interface sends them. |
+| Listeners a behavior needs | Opened when the behavior is attached, so a message sent before the behavior's first poll still reaches it. |
+| Order | Messages sent between two pumps are read in the order they were sent, in the next pump. |
+
+## Pump
+
+A pump is one simulation step: the same step function the application and the
+server call, so the schedule under test is the one that ships.
+
+| Rule | Behavior |
+| --- | --- |
+| Step | Advances the runtime by one fixed delta, polls it, steps the systems the behaviors drive, then polls again. |
+| Delta | The game's fixed simulation step. Simulation time starts at zero and is the sum of the deltas. |
+| Clock | A pump never reads the wall clock, so two pumps of the same condition do the same work. |
+| Count | A test pumps a fixed number of steps, or until a condition holds within a budget of steps. A budget that runs out fails the test. |
+| Latency | A message sent in a step reaches a task that already ran in that step one step later. |
+
+## Observation
+
+| Source | Rule |
+| --- | --- |
+| Published messages | Read through listeners made before the pump. A listener holds every message sent since it was made, in send order. |
+| Context state | Read between pumps through the runtime's context, such as the roster of living entities. |
+| Comparison | By content, such as a component's owner and kind. Handles are compared only to other handles of the same run. |
+
+## Invariants
+
+An invariant is a rule that holds after every step. A watcher is a task that
+checks the invariants of a game.
+
+| Rule | Behavior |
+| --- | --- |
+| Start | Spawned before the game's behaviors, so it wakes first in every step. |
+| Input | The messages the previous step published, read through listeners made when the watcher was spawned. |
+| Orders | An order sent between two steps is carried out in the next step, so the watcher checks the order's effect in the step after that. |
+| Violation | The watcher panics with the step number, what broke, and the most likely cause. The panic fails the test. |
+| Applications | The application and the server spawn the same watcher in debug builds. |
+
+## Repeated runs
+
+| Rule | Behavior |
+| --- | --- |
+| Task order | The same condition and the same pumps run the tasks in the same order. See [Order](/docs/reference/tasks#order). |
+| Random conditions | Drawn from a seeded generator. A failure reports the seed and the messages the test sent, which recreate the failure. |
+| Parallelism | Systems that split work across threads run with one thread, so their results don't depend on scheduling. |
+| Handles | Numbered across the process, so two runs in one process give the same entities different handles. |
+
+## Rust API
+
+- [`gameplay::Runtime`](/docs/api/latest/byte_engine/gameplay/tasks/Runtime)
+- [`gameplay::Tasks`](/docs/api/latest/byte_engine/gameplay/tasks/Tasks)

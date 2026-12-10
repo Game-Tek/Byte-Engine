@@ -109,6 +109,7 @@ pub async fn bake(
 	let failures = asset_manager.with_workers(async |workers| {
 		let mut failures = bake_ids(workers, ids, force, status).await;
 		failures.extend(bake_assembled(workers).await);
+		bake_thumbnails(workers).await;
 		failures
 	});
 
@@ -515,6 +516,51 @@ async fn bake_assembled(workers: &AssetWorkers<'_>) -> Vec<(String, LoadMessages
 		.collect()
 		.await
 }
+
+/// The classes whose resources get a debug thumbnail.
+const THUMBNAIL_CLASSES: [&str; 4] = ["Image", "Material", "Variant", "Mesh"];
+
+/// Bakes the [thumbnail](/docs/reference/assets#thumbnails) of every stored image, material, variant, and mesh that is
+/// stale, after every other bake, so tools can show them.
+///
+/// Only bakes whose `configure` registers a thumbnail handler, which debug builds do, run it. A thumbnail that fails,
+/// such as on a machine without a GPU, is a warning the handler logs: it never fails the bake.
+async fn bake_thumbnails(workers: &AssetWorkers<'_>) {
+	let manager = workers.manager();
+	if !manager.supports(&crate::resources::thumbnail::thumbnail_id("probe")) {
+		return;
+	}
+	let resources = match manager.resource_storage().list().await {
+		Ok(resources) => resources,
+		Err(error) => {
+			log::warn!(
+				"Thumbnails were skipped. The resource store couldn't be listed: {error}. Run the bake again to retry them."
+			);
+			return;
+		}
+	};
+	let ids = resources
+		.iter()
+		.filter(|resource| THUMBNAIL_CLASSES.contains(&resource.class()))
+		.map(|resource| crate::resources::thumbnail::thumbnail_id(resource.id()))
+		.collect::<Vec<_>>();
+	log::info!("Baking {} of stale resources", plural(ids.len(), "thumbnail"));
+	let failed = utils::r#async::stream::iter(&ids)
+		.map(|id| async move { workers.bake_if_stale(id).await.is_err() })
+		.buffer_unordered(THUMBNAIL_CONCURRENCY)
+		.filter(|failed| std::future::ready(*failed))
+		.count()
+		.await;
+	if failed > 0 {
+		log::warn!(
+			"{} couldn't be drawn. The most likely cause is a machine without a usable GPU; the warnings above name each one. Bake on a machine with a GPU to get them.",
+			plural(failed, "thumbnail")
+		);
+	}
+}
+
+/// The most thumbnails that bake at once; they share one GPU worker, so more only queue their inputs in memory.
+const THUMBNAIL_CONCURRENCY: usize = 8;
 
 /// Logs the soft memory budget concurrent bakes share.
 fn log_memory_budget(memory_budget: NonZeroUsize) {

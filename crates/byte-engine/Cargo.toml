@@ -20,7 +20,7 @@ rustdoc-args = ["-C", "target-feature=+aes,+sse2"]
 
 [features]
 default = ["headed", "network"]
-headed = ["dep:ratatui", "dep:neo_frizbee", "dep:ahi", "dep:ghi", "dep:besl", "dep:base64", "dep:exr", "dep:flate2", "dep:png", "resource-management/gpu-ibl", "resource-management/gpu-mips"]
+headed = ["dep:ratatui", "dep:neo_frizbee", "dep:ahi", "dep:ghi", "dep:besl", "dep:base64", "dep:exr", "dep:flate2", "dep:png", "resource-management/gpu-ibl", "resource-management/gpu-mips", "resource-management/gpu-thumbnails"]
 network = ["client"]
 client = ["dep:betp"]
 dmx = ["dep:artnet_protocol"]

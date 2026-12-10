@@ -522,6 +522,51 @@ one.
 | Back faces | A texel where more than a tenth of its directions, estimated as for the stored alpha, first hit a back face holds no light. |
 | Dilation | Eight passes in turn give each texel that holds no light the mean of the texels around it that do, among its 8 neighbors, alpha included. A texel still without light after them is black, with alpha zero. |
 
+## Thumbnails
+
+Debug builds can bake a small picture of any baked image, material, material
+variant, or mesh, so tools can show what a resource looks like without running
+the renderer. Release builds don't bake thumbnails, and a request for one finds
+no handler.
+
+A thumbnail's ID is its source's ID with `.thumbnail` added to the end of the
+file part, before any [fragment](#container-fragments):
+`textures/wood.png.thumbnail` for `textures/wood.png`, and
+`models/crate.gltf.thumbnail#Crate` for `models/crate.gltf#Crate`. Requesting
+the ID bakes the source and everything its picture reads first, so a change to
+any of them bakes the thumbnail again. In debug builds, BELD's full bake bakes
+the thumbnail of every stored image, material, variant, and mesh last, after the
+assembled shaders. Lazy runtime bakes never bake thumbnails on their own.
+
+Each one is a `Thumbnail` resource with these fields, and its pixels in one
+`pixels` stream:
+
+| Field | Value |
+| --- | --- |
+| `source` | The ID of the resource it shows. Queries find a thumbnail by it: `Thumbnail` where `source` is the resource's ID. |
+| `extent` | `[128, 128]`. |
+
+The pixels are one BC7 level, sRGB encoded: 32 by 32 blocks of 16 bytes, in
+rows of blocks from the top, 16,384 bytes in all. The pictures are opaque, but
+BC7 may decode a texel's alpha slightly below 255. The stream is stored as it
+is, with no further compression.
+
+Thumbnails render on the GPU. A bake without a GPU that can create the device
+fails the thumbnail with a warning, and never fails the source's bake; there is
+no CPU fallback.
+
+| Rule | Value |
+| --- | --- |
+| Background | A checkerboard of 16-pixel squares, its top-left square sRGB gray `0.3` and the others alternating with `0.2`. Whatever isn't opaque lets it through. |
+| Image level | The smallest stored mip level whose longer side is at least 128 pixels, or the base level when none is. Layer 0 only, which is the +X face of a cubemap. |
+| Image placement | Scaled to fit 128 pixels on its longer side, keeping its aspect ratio, centered, and sampled bilinearly. |
+| Image color | An image with sRGB gamma shows as stored. A linear one-, three-, or four-channel image of integer texels shows its values as they are, a one-channel image in gray. A two-channel image shows as a tangent-space normal map: its channels are x and y from −1 to 1, z is `sqrt(max(0, 1 − x² − y²))`, and the pixel shows `n × 0.5 + 0.5`. A floating-point image shows each channel `c` as `c / (1 + c)`, then sRGB encoded, a one-channel image in gray. Alpha mixes over the background, for images with four channels. |
+| Material sphere | A sphere of radius 1 seen orthographically along −Z, with +Y up, 120 pixels across and centered. Material variants show with their variables' values and materials with their parameters' own. A pixel's position and geometric normal are the sphere's at the point, its view direction is +Z, its texture coordinates are `u = atan2(n.x, n.z) / 2π + 0.5` and `v = acos(n.y) / π`, its tangent points along increasing `u`, its bitangent is `n × tangent`, its time is zero, and its screen position is its pixel center over 128. Images sample the level an image's own thumbnail shows. A graph that reads the scene behind the surface can't be shown, and fails the thumbnail. |
+| Material light | One directional light toward `normalize(−1, 1, 1)` delivering an irradiance of π, and an ambient light of `0.15 × occlusion × base color × (1 − metalness)`. The surface reflects it with a Lambertian diffuse lobe of `base color × (1 − metalness) / π` and a specular microfacet lobe with `α = roughness²`: the GGX normal distribution (Walter et al. 2007), the height-correlated Smith visibility term (Heitz 2014), and Schlick's Fresnel approximation (Schlick 1994) with `F0 = mix(0.04, base color, metalness)`. Emission adds on top. Transmission, translucency, subsurface, and displacement don't show. Each channel `c` of the result shows as `c / (1 + c)`, sRGB encoded, mixed over the background by the surface's opacity. |
+| Mesh view | Orthographic, looking along `(cos p · sin y, sin p, cos p · cos y)` with `y = π + 0.6` and `p = −0.35`, the editor preview's view, with +Y up. The sphere around the mesh's [bounding box](/docs/api/latest/resource_management/resources/geometry/mesh/struct.Mesh.html#method.bounding_box) spans 120 pixels, centered. Node transforms and skins aren't applied. |
+| Mesh drawing | Every primitive's full-detail triangles, from its `FlatTriangles` stream, nearest surface in front, both faces. A primitive without a `Vertex.Normal` stream fails the thumbnail. |
+| Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
+
 ## Motion databases
 
 A standalone `.motion.bead` file builds a

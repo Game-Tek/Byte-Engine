@@ -86,8 +86,8 @@ async fn dispatch(
 			let roots = globs(parameters.scope("resources"), "roots");
 			crate::tools::beld::query(sources, destination, roots, terms, group, sort, reverse, limit, format).await
 		}
-		Commands::Inspect { id, format, payload } => {
-			crate::tools::beld::inspect(destination, id, format, payload, &mut std::io::stdout().lock()).await
+		Commands::Inspect { id, format, payload, png } => {
+			crate::tools::beld::inspect(destination, id, format, payload, png, &mut std::io::stdout().lock()).await
 		}
 		Commands::Browse {} => {
 			let roots = globs(parameters.scope("resources"), "roots");
@@ -322,6 +322,10 @@ enum Commands {
 		/// Example: `beld inspect mesh.gltf --format json --payload typed`
 		#[arg(long, value_enum, default_value_t = Payload::None)]
 		payload: Payload,
+		/// Also writes a thumbnail's pixels to this PNG file. Only thumbnails, which debug builds bake, have pixels.
+		/// Example: `beld inspect textures/wood.png.thumbnail --png wood.png`
+		#[arg(long)]
+		png: Option<std::path::PathBuf>,
 	},
 	/// Bake source assets into resources.
 	Bake {

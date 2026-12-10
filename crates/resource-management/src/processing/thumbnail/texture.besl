@@ -1,0 +1,77 @@
+// Draws one level of an image into a thumbnail, one pixel per invocation: scaled to fit, centered, and shown in the
+// way the image's kind calls for. `common.besl` comes before this source.
+
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+output: descriptor<{ type: StorageImage<rgba8>, binding: 1, access: write }>;
+
+// Mirrors `TexturePushConstants` in `gpu.rs`.
+push_constant: push_constant {
+	// The size of the sampled level in texels.
+	width: u32,
+	height: u32,
+	// How the texels show: 0 as stored, 1 decoded color to encode again, 2 a two-channel normal map, and 3
+	// floating-point light to compress with Reinhard's operator.
+	mode: u32,
+	// Bit 0: the normal map's channels are already signed. Bit 1: the image has one channel, which shows as gray.
+	flags: u32,
+}
+
+main: fn (input: StageInput) -> void {
+	let pixel: vec2u = input.thread_id;
+	when pixel.x >= THUMBNAIL_EXTENT || pixel.y >= THUMBNAIL_EXTENT {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let background: vec3f = checker(pixel.x, pixel.y);
+
+	// The longer side spans the thumbnail and the shorter one keeps the aspect ratio, centered.
+	let longest: f32 = f32(max(push_constant.width, push_constant.height));
+	let drawn: vec2f = vec2f(f32(push_constant.width), f32(push_constant.height)) * (f32(THUMBNAIL_EXTENT) / longest);
+	let margin: vec2f = (vec2f(f32(THUMBNAIL_EXTENT), f32(THUMBNAIL_EXTENT)) - drawn) * 0.5;
+	let uv: vec2f = (vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5) - margin) / drawn;
+	when uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0 {
+		true => {
+			write(output, pixel, opaque(srgb_encode(background)));
+			return;
+		}
+		false => {}
+	}
+
+	let texel: vec4f = texture_lod(source, uv, 0.0);
+	when (push_constant.flags & 2) != 0 {
+		true => {
+			texel = vec4f(texel.x, texel.x, texel.x, 1.0);
+		}
+		false => {}
+	}
+
+	// Every mode leaves the color encoded, then mixes it over the encoded background by the texel's alpha.
+	let color: vec3f = vec3f(texel.x, texel.y, texel.z);
+	let alpha: f32 = clamp(texel.w, 0.0, 1.0);
+	when push_constant.mode == 1 {
+		true => {
+			color = srgb_encode(color);
+		}
+		false => when push_constant.mode == 2 {
+			true => {
+				let xy: vec2f = when (push_constant.flags & 1) != 0 {
+					true => { vec2f(texel.x, texel.y) }
+					false => { vec2f(texel.x, texel.y) * 2.0 - vec2f(1.0, 1.0) }
+				};
+				let z: f32 = sqrt(max(0.0, 1.0 - dot(xy, xy)));
+				color = vec3f(xy.x, xy.y, z) * 0.5 + vec3f(0.5, 0.5, 0.5);
+				alpha = 1.0;
+			}
+			false => when push_constant.mode == 3 {
+				true => {
+					color = srgb_encode(reinhard(color));
+				}
+				false => {}
+			}
+		}
+	}
+	let shown: vec3f = mix(srgb_encode(background), clamp(color, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0)), alpha);
+	write(output, pixel, opaque(shown));
+}

@@ -10,7 +10,6 @@ use crate::types::{Formats, Gamma};
 
 #[cfg(any(test, feature = "gpu-mips"))]
 pub(crate) mod bc5;
-#[cfg(any(test, feature = "gpu-mips"))]
 pub(crate) mod bc7;
 #[cfg(feature = "gpu-mips")]
 pub(crate) mod coverage;

@@ -95,6 +95,7 @@ fn inspect(root: &Path, id: &str, format: OutputFormat, payload: Payload) -> (Re
 		id.to_string(),
 		format,
 		payload,
+		None,
 		&mut output,
 	));
 	(result, serde_json::from_slice(&output).ok())

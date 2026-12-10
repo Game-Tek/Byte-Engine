@@ -1,0 +1,48 @@
+// What every thumbnail kernel shares: the pixel grid, the checkerboard behind what isn't opaque, and the sRGB encoding
+// of the pixels they write. See the thumbnails section of the assets reference.
+
+PI: const f32 = 3.14159265358979323846;
+// The side of a thumbnail in pixels; mirrors `THUMBNAIL_EXTENT` in `resources/thumbnail.rs`.
+THUMBNAIL_EXTENT: const u32 = 128;
+// The side of one checkerboard square in pixels.
+CHECKER_SIZE: const u32 = 16;
+
+// The sRGB transfer function from linear light to an encoded value, for one channel in [0, 1].
+srgb_encode_channel: fn (value: f32) -> f32 {
+	let clamped: f32 = clamp(value, 0.0, 1.0);
+	return when clamped <= 0.0031308 {
+		true => { clamped * 12.92 }
+		false => { 1.055 * pow(clamped, 1.0 / 2.4) - 0.055 }
+	};
+}
+
+// The sRGB transfer function from an encoded value to linear light, for one channel in [0, 1].
+srgb_decode_channel: fn (value: f32) -> f32 {
+	return when value <= 0.04045 {
+		true => { value / 12.92 }
+		false => { pow((value + 0.055) / 1.055, 2.4) }
+	};
+}
+
+srgb_encode: fn (color: vec3f) -> vec3f {
+	return vec3f(srgb_encode_channel(color.x), srgb_encode_channel(color.y), srgb_encode_channel(color.z));
+}
+
+// An opaque pixel of `color`.
+opaque: fn (color: vec3f) -> vec4f {
+	return vec4f(color.x, color.y, color.z, 1.0);
+}
+
+// The checkerboard behind a thumbnail at pixel (x, y), in linear light: the top-left square is sRGB gray 0.3 and the
+// others alternate with 0.2.
+checker: fn (x: u32, y: u32) -> vec3f {
+	let encoded: f32 = when (((x / CHECKER_SIZE) + (y / CHECKER_SIZE)) & 1) == 0 { true => { 0.3 } false => { 0.2 } };
+	let linear: f32 = srgb_decode_channel(encoded);
+	return vec3f(linear, linear, linear);
+}
+
+// Maps each linear channel `c` to `c / (1 + c)`, Reinhard's operator, so unbounded light fits the pixel's range.
+reinhard: fn (color: vec3f) -> vec3f {
+	let positive: vec3f = max(color, vec3f(0.0, 0.0, 0.0));
+	return positive / (positive + vec3f(1.0, 1.0, 1.0));
+}

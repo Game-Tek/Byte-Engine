@@ -100,3 +100,4 @@ pub mod font;
 pub mod geometry;
 pub mod image;
 pub mod shading;
+pub mod thumbnail;

@@ -53,6 +53,8 @@ impl Editor {
 				.collect(),
 			_ => palette_entries(app, &scope, self.engine.ctx().layers.graph().map(|graph| graph.id.as_str())),
 		};
+		// A thumbnail read before may be stale, since its source can change while the editor runs.
+		self.thumbnails.refresh();
 		self.engine
 			.ctx_mut()
 			.layers

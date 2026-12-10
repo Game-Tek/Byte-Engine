@@ -135,6 +135,11 @@ pub struct Shell {
 	pub(crate) drawer_gone: bool,
 	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
+	/// The thumbnails of the resources the open palette's rows show, by ID, which the editor hands over as they're
+	/// read; emptied when the palette closes.
+	pub(crate) thumbnails: std::collections::HashMap<String, crate::ui::ImageSource>,
+	/// Advanced whenever `thumbnails` gains one, so the palette draws its rows again.
+	pub(crate) thumbnail_revision: u64,
 }
 
 impl Shell {
@@ -176,6 +181,8 @@ impl Shell {
 			finished: false,
 			palette_height: 0.0,
 			drawer_gone: true,
+			thumbnails: std::collections::HashMap::new(),
+			thumbnail_revision: 0,
 		}
 	}
 
@@ -627,7 +634,9 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let mut state = ctx.proactive(|shell: &Shell| {
 		let layers = &shell.layers;
 		let setting = layers.setting().map(|setting| setting.revision);
-		layers.palette().map(|palette| (palette.revision, layers.revision, setting))
+		layers
+			.palette()
+			.map(|palette| (palette.revision, layers.revision, setting, shell.thumbnail_revision))
 	});
 	state.next().await;
 	loop {
@@ -638,8 +647,17 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			shown = Some(revision);
 			// A shortcut can switch the open palette to another scope, which says what it finds, and a setting opened
 			// over it shows its own row and value.
-			let Some((results, highlight, search, prompt)) = ctx.with(|shell: &mut Shell| palette_shown(&shell.layers)).await
-			else {
+			// Each row's thumbnail is read with the rows, so the rows and their pictures come from one revision.
+			let shown_now = ctx
+				.with(|shell: &mut Shell| {
+					let shown = palette_shown(&shell.layers)?;
+					let thumbnails: Vec<_> = (shown.0.iter())
+						.map(|entry| shell.thumbnails.get(&entry.label).filter(|_| entry.kind.has_thumbnail()).cloned())
+						.collect();
+					Some((shown, thumbnails))
+				})
+				.await;
+			let Some(((results, highlight, search, prompt), thumbnails)) = shown_now else {
 				break;
 			};
 			input.update_text(|t| t.content(&search)).await;
@@ -654,8 +672,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 					.element("rows")
 					.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column))
 					.await;
-				for (index, entry) in results.iter().enumerate() {
-					palette_row(&mut list, index, entry, width).await;
+				for (index, (entry, thumbnail)) in results.iter().zip(thumbnails).enumerate() {
+					palette_row(&mut list, index, entry, thumbnail, width).await;
 				}
 				rows = Some(list);
 			}
@@ -772,9 +790,18 @@ fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
 	}
 }
 
-/// One palette entry: an icon tinted by what it is, its name, and its full ID when the name shortens it. The panel's
-/// highlight lights it from behind.
-async fn palette_row(parent: &mut EvaluationContext<Shell>, index: usize, entry: &palette::Entry, width: f32) {
+/// The side of the square a palette row shows its thumbnail or icon in, in pixels.
+const ROW_PICTURE: f32 = 24.0;
+
+/// One palette entry: its resource's thumbnail, or an icon tinted by what it is until one arrives, its name, and its
+/// full ID when the name shortens it. The panel's highlight lights it from behind.
+async fn palette_row(
+	parent: &mut EvaluationContext<Shell>,
+	index: usize,
+	entry: &palette::Entry,
+	thumbnail: Option<crate::ui::ImageSource>,
+	width: f32,
+) {
 	let mut row = parent
 		.element(format_args!("{index}"))
 		.container(|c| {
@@ -787,25 +814,26 @@ async fn palette_row(parent: &mut EvaluationContext<Shell>, index: usize, entry:
 				.flow(flow::centered_row_with_gap(10))
 		})
 		.await;
-	let [top, bottom] = kind_tint(entry.kind);
-	if icon_view(
-		&mut row,
-		entry.kind.icon(),
-		12.0,
-		[ConcreteLayer::default().color(vertical(top, bottom))],
-	)
-	.await
-	.is_none()
-	{
-		row.element("icon")
-			.container(|c| {
-				c.width(12.into())
-					.height(12.into())
-					.corner_radius(3.0)
-					.corner_exponent(SQUIRCLE)
-					.style(tinted_icon(top, bottom))
-			})
+	// Every row keeps the same square, so names line up whether a row shows a picture or an icon.
+	let mut picture = row
+		.element("picture")
+		.container(|c| {
+			c.width(ROW_PICTURE.into())
+				.height(ROW_PICTURE.into())
+				.corner_radius(4.0)
+				.corner_exponent(SQUIRCLE)
+				.clip(true)
+				.flow(flow::center)
+		})
+		.await;
+	if let Some(thumbnail) = thumbnail {
+		let side = resource_management::resources::thumbnail::THUMBNAIL_EXTENT;
+		picture
+			.element("thumbnail")
+			.image(side, side, thumbnail, |i| i.width(ROW_PICTURE.into()).height(ROW_PICTURE.into()))
 			.await;
+	} else {
+		row_icon(&mut picture, entry.kind).await;
 	}
 	row.element("name")
 		.text(entry.name(), |t| t.font_size(13.0).style([solid(TEXT)]))
@@ -819,6 +847,26 @@ async fn palette_row(parent: &mut EvaluationContext<Shell>, index: usize, entry:
 	if entry.name() != detail {
 		row.element("id")
 			.text(detail, |t| t.font_size(11.5).font(VALUE_FONT).style([solid(MUTED)]))
+			.await;
+	}
+}
+
+/// Draws the icon of what choosing an entry of `kind` does, or a tinted square when the editor has no icon for it.
+async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
+	let [top, bottom] = kind_tint(kind);
+	if icon_view(parent, kind.icon(), 12.0, [ConcreteLayer::default().color(vertical(top, bottom))])
+		.await
+		.is_none()
+	{
+		parent
+			.element("icon")
+			.container(|c| {
+				c.width(12.into())
+					.height(12.into())
+					.corner_radius(3.0)
+					.corner_exponent(SQUIRCLE)
+					.style(tinted_icon(top, bottom))
+			})
 			.await;
 	}
 }
@@ -1853,6 +1901,38 @@ mod tests {
 		engine.ctx_mut().layers.pop();
 		assert!(settle(&mut engine) > 1, "The drawer didn't move out over several frames.");
 		assert!(engine.ctx().drawer_gone, "The drawer isn't gone once it left.");
+	}
+
+	#[test]
+	fn a_palette_row_draws_its_resources_thumbnail_once_the_shell_has_it() {
+		use crate::editor::views::layers::Layer;
+		use crate::editor::views::palette::{Entry, Kind, Scope, State};
+		use crate::simulation::time::MediaTime;
+		use crate::ui::{Engine, ImageSource, Size};
+		use resource_management::resources::thumbnail::{THUMBNAIL_EXTENT, THUMBNAIL_RGBA_BYTES};
+
+		let size = Size::new(800, 600);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::merged(&[])));
+		engine.mount(async |ctx| super::shell(ctx).await);
+		let entries = vec![Entry::new("textures/brick.png", Kind::Texture), Entry::new("Multiply", Kind::Node)];
+		engine.ctx_mut().layers.push(Layer::Scene);
+		engine.ctx_mut().layers.push(Layer::Palette(State::new(Scope::Explore, entries, &[])));
+		// Lays the editor out until it stops moving, and returns the sizes of the images it draws.
+		let images = |engine: &mut Engine<super::Shell>| {
+			for _ in 0..20 {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.1));
+				engine.evaluate(size, &allocator);
+			}
+			let render = engine.render();
+			render.images().map(|image| (image.source_width, image.source_height)).collect::<Vec<_>>()
+		};
+		assert!(images(&mut engine).is_empty(), "Without a thumbnail, the row shows its icon.");
+
+		let shell = engine.ctx_mut();
+		shell.thumbnails.insert("textures/brick.png".to_owned(), ImageSource::from(vec![200; THUMBNAIL_RGBA_BYTES]));
+		shell.thumbnail_revision += 1;
+		assert_eq!(images(&mut engine), [(THUMBNAIL_EXTENT, THUMBNAIL_EXTENT)], "Only the texture's row shows a picture.");
 	}
 
 	#[test]

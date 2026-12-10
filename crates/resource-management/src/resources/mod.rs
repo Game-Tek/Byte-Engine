@@ -100,5 +100,4 @@ pub mod font;
 pub mod geometry;
 pub mod image;
 pub mod shading;
-#[cfg(debug_assertions)]
 pub mod thumbnail;

@@ -15,7 +15,7 @@ use crate::{
 	resources::{
 		geometry::mesh::Mesh,
 		image::Image,
-		thumbnail::{THUMBNAIL_BYTES, THUMBNAIL_EXTENT},
+		thumbnail::{THUMBNAIL_EXTENT, THUMBNAIL_RGBA_BYTES},
 	},
 	types::{Formats, Gamma, IndexStreamTypes, Streams, VertexSemantics},
 };
@@ -119,7 +119,7 @@ enum WorkerState {
 }
 
 impl ThumbnailRenderer {
-	/// Draws `request` from the bytes of `input` and returns the thumbnail's pixels: [`THUMBNAIL_BYTES`] of sRGB RGBA8.
+	/// Draws `request` from the bytes of `input` and returns the thumbnail's pixels: [`THUMBNAIL_RGBA_BYTES`] of sRGB RGBA8.
 	pub(crate) async fn render(&self, request: ThumbnailRequest, input: Vec<u8>) -> Result<Vec<u8>, ThumbnailError> {
 		let sender = {
 			let mut state = self.worker.lock();
@@ -139,7 +139,7 @@ impl ThumbnailRenderer {
 			.submit(request, input)
 			.await
 			.map_err(|_| ThumbnailError::from(GpuWorkerError::Unavailable))??;
-		debug_assert_eq!(pixels.len(), THUMBNAIL_BYTES);
+		debug_assert_eq!(pixels.len(), THUMBNAIL_RGBA_BYTES);
 		Ok(pixels)
 	}
 }
@@ -422,7 +422,7 @@ mod tests {
 
 	#[test]
 	fn uncovered_pixels_take_the_checkerboard() {
-		let mut pixels = vec![0; THUMBNAIL_BYTES];
+		let mut pixels = vec![0; THUMBNAIL_RGBA_BYTES];
 		// A covered pixel keeps its color.
 		pixels[4..8].copy_from_slice(&[200, 100, 50, 255]);
 		fill_background(&mut pixels);

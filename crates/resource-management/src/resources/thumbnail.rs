@@ -5,11 +5,14 @@
 /// The side, in pixels, of every thumbnail.
 pub const THUMBNAIL_EXTENT: u32 = 128;
 
-/// The stream that holds a thumbnail's pixels: 8-bit RGBA, sRGB encoded, rows from the top.
+/// The stream that holds a thumbnail's pixels: one BC7 level, sRGB encoded, in rows of 4x4 blocks from the top.
 pub const THUMBNAIL_PIXELS_STREAM: &str = "pixels";
 
-/// The bytes of a thumbnail's pixels.
-pub const THUMBNAIL_BYTES: usize = (THUMBNAIL_EXTENT * THUMBNAIL_EXTENT * 4) as usize;
+/// The bytes a thumbnail's pixels take as stored: 16 bytes for each 4x4 block.
+pub const THUMBNAIL_BYTES: usize = (THUMBNAIL_EXTENT * THUMBNAIL_EXTENT) as usize;
+
+/// The bytes of a thumbnail's pixels decoded by [`decode_thumbnail`]: 8-bit RGBA, sRGB encoded, rows from the top.
+pub const THUMBNAIL_RGBA_BYTES: usize = THUMBNAIL_BYTES * 4;
 
 /// The suffix a thumbnail's ID adds to its source's file part.
 const THUMBNAIL_SUFFIX: &str = ".thumbnail";
@@ -48,6 +51,37 @@ fn thumbnail_properties(thumbnail: &Thumbnail, id: &str) -> Vec<crate::Queryable
 		value: crate::QueryableValue::String(value.to_string()),
 	};
 	vec![property("name", id), property("source", &thumbnail.source)]
+}
+
+/// Encodes a picture of [`THUMBNAIL_RGBA_BYTES`] of 8-bit sRGB RGBA, rows from the top, into the BC7 pixels a
+/// thumbnail stores.
+#[cfg(any(test, all(debug_assertions, feature = "gpu-thumbnails")))]
+pub(crate) fn encode_thumbnail(rgba: &[u8]) -> Vec<u8> {
+	let mut blocks = vec![0; THUMBNAIL_BYTES];
+	crate::resources::image::mips::encode_level_in(
+		crate::types::Formats::BC7SRGB,
+		utils::Extent::square(THUMBNAIL_EXTENT),
+		rgba,
+		&mut blocks,
+		std::alloc::Global,
+	);
+	blocks
+}
+
+/// Decodes a thumbnail's stored pixels into [`THUMBNAIL_RGBA_BYTES`] of 8-bit sRGB RGBA, rows from the top, for a tool
+/// that shows them, such as the editor's palette or BELD's PNG export.
+pub fn decode_thumbnail(pixels: &[u8]) -> Result<Vec<u8>, String> {
+	if pixels.len() != THUMBNAIL_BYTES {
+		return Err(format!(
+			"Thumbnail pixels are {} bytes instead of {THUMBNAIL_BYTES}. The most likely cause is a thumbnail baked by an older build. Bake the thumbnail again.",
+			pixels.len()
+		));
+	}
+	// The length is a whole number of 16-byte blocks, so nothing is left over.
+	let (blocks, _) = pixels.as_chunks::<16>();
+	crate::resources::image::mips::bc7::decode_image(THUMBNAIL_EXTENT, THUMBNAIL_EXTENT, blocks).ok_or_else(|| {
+		"Thumbnail pixels hold a BC7 block mode the engine doesn't write. The most likely cause is a thumbnail baked by an older build or a damaged store. Bake the thumbnail again.".to_string()
+	})
 }
 
 /// Returns the ID of the thumbnail of the resource `source`: `.thumbnail` added to the end of its file part, before any
@@ -133,5 +167,25 @@ mod tests {
 			.expect("The memory store should answer queries.");
 		let found: Vec<&str> = found.items.iter().map(|(resource, _)| resource.id()).collect();
 		assert_eq!(found, [id.as_str()]);
+	}
+
+	#[test]
+	fn thumbnail_pixels_round_trip_through_bc7() {
+		// Two flat halves, which BC7 keeps within a step of their color.
+		let rgba: Vec<u8> = (0..THUMBNAIL_RGBA_BYTES / 4)
+			.flat_map(|texel| if texel % (THUMBNAIL_EXTENT as usize) < 64 { [200, 120, 40, 255] } else { [30, 60, 90, 255] })
+			.collect();
+		let stored = encode_thumbnail(&rgba);
+		assert_eq!(stored.len(), THUMBNAIL_BYTES);
+		let decoded = decode_thumbnail(&stored).expect("The engine's own BC7 blocks should decode.");
+		assert_eq!(decoded.len(), THUMBNAIL_RGBA_BYTES);
+		for (decoded, source) in decoded.iter().zip(&rgba) {
+			assert!(decoded.abs_diff(*source) <= 2, "A flat color should decode within a step: {decoded} vs {source}.");
+		}
+	}
+
+	#[test]
+	fn pixels_of_the_wrong_size_are_refused() {
+		assert!(decode_thumbnail(&[0; THUMBNAIL_RGBA_BYTES]).is_err());
 	}
 }

@@ -109,7 +109,6 @@ pub async fn bake(
 	let failures = asset_manager.with_workers(async |workers| {
 		let mut failures = bake_ids(workers, ids, force, status).await;
 		failures.extend(bake_assembled(workers).await);
-		#[cfg(debug_assertions)]
 		bake_thumbnails(workers).await;
 		failures
 	});
@@ -519,15 +518,13 @@ async fn bake_assembled(workers: &AssetWorkers<'_>) -> Vec<(String, LoadMessages
 }
 
 /// The classes whose resources get a debug thumbnail.
-#[cfg(debug_assertions)]
 const THUMBNAIL_CLASSES: [&str; 4] = ["Image", "Material", "Variant", "Mesh"];
 
 /// Bakes the [thumbnail](/docs/reference/assets#thumbnails) of every stored image, material, variant, and mesh that is
 /// stale, after every other bake, so tools can show them.
 ///
-/// Only debug builds whose `configure` registers a thumbnail handler run it. A thumbnail that fails, such as on a
-/// machine without a GPU, is a warning the handler logs: it never fails the bake.
-#[cfg(debug_assertions)]
+/// Only bakes whose `configure` registers a thumbnail handler, which debug builds do, run it. A thumbnail that fails,
+/// such as on a machine without a GPU, is a warning the handler logs: it never fails the bake.
 async fn bake_thumbnails(workers: &AssetWorkers<'_>) {
 	let manager = workers.manager();
 	if !manager.supports(&crate::resources::thumbnail::thumbnail_id("probe")) {
@@ -563,7 +560,6 @@ async fn bake_thumbnails(workers: &AssetWorkers<'_>) {
 }
 
 /// The most thumbnails that bake at once; they share one GPU worker, so more only queue their inputs in memory.
-#[cfg(debug_assertions)]
 const THUMBNAIL_CONCURRENCY: usize = 8;
 
 /// Logs the soft memory budget concurrent bakes share.

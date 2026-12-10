@@ -546,7 +546,11 @@ Each one is a `Thumbnail` resource with these fields, and its pixels in one
 | `source` | The ID of the resource it shows. Queries find a thumbnail by it: `Thumbnail` where `source` is the resource's ID. |
 | `extent` | `[128, 128]`. |
 
-The pixels are 8-bit RGBA, sRGB encoded, opaque, in rows from the top.
+The pixels are one BC7 level, sRGB encoded: 32 by 32 blocks of 16 bytes, in
+rows of blocks from the top, 16,384 bytes in all. The pictures are opaque, but
+BC7 may decode a texel's alpha slightly below 255. The stream is stored as it
+is, with no further compression.
+
 Thumbnails render on the GPU. A bake without a GPU that can create the device
 fails the thumbnail with a warning, and never fails the source's bake; there is
 no CPU fallback.

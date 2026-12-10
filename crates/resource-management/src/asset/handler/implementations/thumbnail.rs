@@ -8,12 +8,12 @@ use crate::{
 		material::{ParameterValue, material_program},
 		mesh_camera,
 	},
-	resource::{ReadTargets, ReadTargetsMut},
+	resource::{ReadTargets, ReadTargetsMut, ResourceCompressionPolicy},
 	resources::{
 		geometry::mesh::{Mesh, MeshModel},
 		image::Image,
 		shading::material::{Material, MaterialModel, ValueModel, Variant, VariantModel},
-		thumbnail::{THUMBNAIL_BYTES, THUMBNAIL_EXTENT, THUMBNAIL_PIXELS_STREAM, Thumbnail, thumbnail_source},
+		thumbnail::{THUMBNAIL_BYTES, THUMBNAIL_EXTENT, THUMBNAIL_PIXELS_STREAM, Thumbnail, encode_thumbnail, thumbnail_source},
 	},
 };
 
@@ -112,7 +112,8 @@ impl AssetHandler for ThumbnailAssetHandler {
 			}
 		};
 
-		let pixels = self.renderer.render(request, input).await.map_err(|cause| fail(&cause))?;
+		let picture = self.renderer.render(request, input).await.map_err(|cause| fail(&cause))?;
+		let pixels = encode_thumbnail(&picture);
 		let thumbnail = Thumbnail {
 			source,
 			extent: [THUMBNAIL_EXTENT, THUMBNAIL_EXTENT],
@@ -121,7 +122,9 @@ impl AssetHandler for ThumbnailAssetHandler {
 			THUMBNAIL_PIXELS_STREAM,
 			THUMBNAIL_BYTES,
 			0,
-		)]);
+		)])
+		// BC7 is already a quarter of the RGBA size, and LZ4 saves little on it, so the pixels are stored as they are.
+		.with_compression(ResourceCompressionPolicy::Disabled);
 		context.store(asset, &pixels).await.map(drop)
 	}
 }
@@ -208,7 +211,7 @@ mod tests {
 		},
 		r#async,
 		resource::MemoryStorageBackend,
-		resources::thumbnail::thumbnail_id,
+		resources::thumbnail::{decode_thumbnail, thumbnail_id},
 	};
 
 	/// Encodes a 4x4 RGBA8 PNG of one color.
@@ -283,21 +286,30 @@ mod tests {
 		)
 	}
 
-	/// Returns the RGBA bytes of pixel (x, y) of a stored thumbnail.
+	/// Returns the RGBA bytes of pixel (x, y) of a stored thumbnail, decoded from its BC7 blocks.
 	fn pixel(storage: &MemoryStorageBackend, id: &str, x: u32, y: u32) -> [u8; 4] {
-		let pixels = storage
+		let stored = storage
 			.get_resource_data_by_name(ResourceId::new(id))
 			.unwrap_or_else(|| panic!("Thumbnail '{id}' should be stored."));
-		assert_eq!(pixels.len(), THUMBNAIL_BYTES);
+		assert_eq!(stored.len(), THUMBNAIL_BYTES);
+		let pixels = decode_thumbnail(&stored).expect("A baked thumbnail should decode.");
 		if let Ok(directory) = std::env::var("THUMBNAIL_TEST_PNG_DIR") {
 			let name = id.replace(['/', '#'], "_");
-			image::RgbaImage::from_raw(THUMBNAIL_EXTENT, THUMBNAIL_EXTENT, pixels.to_vec())
+			image::RgbaImage::from_raw(THUMBNAIL_EXTENT, THUMBNAIL_EXTENT, pixels.clone())
 				.unwrap()
 				.save(std::path::Path::new(&directory).join(format!("{name}.png")))
 				.unwrap();
 		}
 		let start = ((y * THUMBNAIL_EXTENT + x) * 4) as usize;
 		pixels[start..start + 4].try_into().unwrap()
+	}
+
+	/// Asserts that `actual` is within two steps of `expected` in every channel, the error BC7 leaves on a flat area.
+	fn assert_near(actual: [u8; 4], expected: [u8; 4]) {
+		assert!(
+			actual.iter().zip(expected).all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+			"The pixel should be {expected:?}, not {actual:?}."
+		);
 	}
 
 	#[r#async::test]
@@ -336,11 +348,12 @@ mod tests {
 		let storage = manager.memory_storage();
 
 		// The image fills the square thumbnail.
-		assert_eq!(pixel(storage, &thumbnail_id("texture.png"), 64, 64), [0, 200, 0, 255]);
+		assert_near(pixel(storage, &thumbnail_id("texture.png"), 64, 64), [0, 200, 0, 255]);
 		// The cube covers the center in gray and leaves the corner to the checkerboard.
 		let [r, g, b, _] = pixel(storage, &thumbnail_id(&mesh), 64, 64);
-		assert!(r == g && g == b && r > 40, "The cube should be gray, not {:?}.", [r, g, b]);
-		assert_eq!(pixel(storage, &thumbnail_id(&mesh), 1, 1), [77, 77, 77, 255]);
+		let (low, high) = ([r, g, b].into_iter().min().unwrap(), [r, g, b].into_iter().max().unwrap());
+		assert!(high - low <= 2 && low > 40, "The cube should be a light gray, not {:?}.", [r, g, b]);
+		assert_near(pixel(storage, &thumbnail_id(&mesh), 1, 1), [77, 77, 77, 255]);
 		// The variant's sphere shows the green texture.
 		let [r, g, b, _] = pixel(storage, &thumbnail_id(&variant), 64, 64);
 		assert!(

@@ -129,6 +129,32 @@ impl DefaultInspector {
 		})
 	}
 
+	/// Returns the pixels of the [thumbnail](/docs/reference/assets#thumbnails) of the stored image, material, variant,
+	/// or mesh `id`, decoded from the BC7 it's stored in: 128 by 128 RGBA8, sRGB encoded, rows from the top. A
+	/// development build bakes the thumbnail first when it's missing or stale; a release build bakes none, so it finds
+	/// only what a debug bake stored.
+	///
+	/// It reads the store on a thread of its own and waits for it, like [`Self::resources`], and drawing a thumbnail
+	/// can take as long as baking its source, so call it off the frame, such as from an editor's loader thread.
+	pub fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
+		use resource_management::resources::thumbnail::{Thumbnail, decode_thumbnail, thumbnail_id};
+		let failure = format!("The thumbnail of '{id}' could not be read.");
+		self.on_store(&failure, |store| async {
+			let mut thumbnail = store
+				.request::<Thumbnail>(&thumbnail_id(id))
+				.await
+				.map_err(|error| format!("{failure} {error:?}"))?;
+			let payload = thumbnail
+				.load(resource_management::resource::ReadTargetsMut::backing_storage())
+				.await
+				.map_err(|_| format!("{failure} The most likely cause is an unreadable resource store. Check the resources directory."))?;
+			let stored = payload.buffer().ok_or_else(|| {
+				format!("{failure} The most likely cause is a store that doesn't keep payloads in memory. Bake it again.")
+			})?;
+			decode_thumbnail(stored).map_err(|cause| format!("{failure} {cause}"))
+		})
+	}
+
 	/// Returns the ID of every source asset whose name ends in `.{extension}`, such as `bemx`, in ID order, in a
 	/// development build.
 	///

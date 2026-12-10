@@ -168,6 +168,13 @@ A mesh's bounds are the smallest axis-aligned box that holds the bounding boxes
 of all its primitives, in the coordinates the mesh was authored in. Node
 transforms aren't applied. A mesh with no primitives has no bounds.
 
+The thumbnail query answers, in a development build, the pixels of the
+[thumbnail](/docs/reference/assets#thumbnails) of one stored image, material,
+variant, or mesh, decoded from BC7 into 128 rows of 8-bit sRGB RGBA from the
+top, baking it first when it's missing or stale. A source that has
+no thumbnail, or a machine without a GPU to draw one, fails with the cause.
+Only in-process tools ask it.
+
 ## Source assets
 
 In a development build, the inspector reaches the application's source

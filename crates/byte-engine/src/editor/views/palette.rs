@@ -176,6 +176,12 @@ impl Kind {
 		}
 	}
 
+	/// Whether the entry names a stored image, material variant, root material, or mesh, whose row shows its
+	/// [thumbnail](/docs/reference/assets#thumbnails) once one is read.
+	pub(crate) fn has_thumbnail(self) -> bool {
+		matches!(self, Self::Mesh | Self::MeshPreview | Self::Texture | Self::Variant | Self::Material)
+	}
+
 	/// Whether choosing the entry places something in the scene, so it can be dragged out of the palette.
 	pub(crate) fn places(self) -> bool {
 		matches!(self, Self::Mesh | Self::Prefab | Self::Light(_))

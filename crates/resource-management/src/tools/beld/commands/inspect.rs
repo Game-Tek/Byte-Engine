@@ -95,18 +95,7 @@ pub async fn inspect(
 	Ok(())
 }
 
-/// Fails `--png` in release builds, which bake no thumbnails.
-#[cfg(not(debug_assertions))]
-fn write_thumbnail_png(resource: &crate::SerializableResource, _: &[u8], _: &std::path::Path) -> Result<(), i32> {
-	log::error!(
-		"Resource '{}' has no pixels to write as a PNG. The most likely cause is a release build of BELD, which bakes and reads no thumbnails. Use a debug build.",
-		resource.id()
-	);
-	Err(1)
-}
-
-/// Writes the pixels of a thumbnail resource to a PNG file at `path`.
-#[cfg(debug_assertions)]
+/// Writes the pixels of a thumbnail resource, decoded from BC7, to a PNG file at `path`.
 fn write_thumbnail_png(resource: &crate::SerializableResource, pixels: &[u8], path: &std::path::Path) -> Result<(), i32> {
 	let fail = |message: String| {
 		log::error!("{message}");
@@ -120,14 +109,9 @@ fn write_thumbnail_png(resource: &crate::SerializableResource, pixels: &[u8], pa
 		)));
 	}
 	let extent = crate::resources::thumbnail::THUMBNAIL_EXTENT;
-	let image = image::RgbaImage::from_raw(extent, extent, pixels.to_vec()).ok_or_else(|| {
-		fail(format!(
-			"Thumbnail '{}' holds {} bytes, not the {} of its pixels. The most likely cause is a store written by another engine version. Bake it again.",
-			resource.id(),
-			pixels.len(),
-			crate::resources::thumbnail::THUMBNAIL_BYTES
-		))
-	})?;
+	let rgba = crate::resources::thumbnail::decode_thumbnail(pixels)
+		.map_err(|cause| fail(format!("Thumbnail '{}' couldn't be decoded. {cause}", resource.id())))?;
+	let image = image::RgbaImage::from_raw(extent, extent, rgba).expect("A decoded thumbnail should fill its extent");
 	image.save_with_format(path, image::ImageFormat::Png).map_err(|error| {
 		fail(format!(
 			"Thumbnail '{}' couldn't be written to '{}': {error}. The most likely cause is a folder that doesn't exist or isn't writable. Pass a path in a writable folder.",

@@ -42,6 +42,7 @@ mod scene;
 mod shell;
 pub mod views;
 mod choosing;
+mod thumbnails;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -159,6 +160,8 @@ pub struct Editor {
 	palette_press: Option<usize>,
 	/// What the palette was last used for, newest first, by label and kind, which it lists first when it opens.
 	recent: Vec<(String, views::palette::Kind)>,
+	/// Reads the thumbnails the palette shows beside its resources, off the frame.
+	thumbnails: thumbnails::ThumbnailLoader,
 	/// The settings the palette asked the game to change, by event, until their systems answer.
 	settings: Vec<(ConfigurationEventId, String)>,
 	/// The physics world's answers to the carried mesh's ray queries.
@@ -264,6 +267,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 		history: interaction::history::History::default(),
 		palette_press: None,
 		recent: Vec::new(),
+		thumbnails: thumbnails::ThumbnailLoader::default(),
 		settings: Vec::new(),
 		rays: app.world().factory::<RayQueryResponse>().listener(),
 		// What was logged before the editor existed isn't news.
@@ -431,6 +435,44 @@ impl Editor {
 			app.frame_allocator(),
 		);
 		self.step_resources(app);
+		self.show_thumbnails(app);
+	}
+
+	/// Gives every open palette, in the editor's window and in resource windows, the thumbnails of the resources its
+	/// rows show: asks the loader for those it lacks and hands each shell those that arrived. A shell without a
+	/// palette lets its thumbnails go.
+	fn show_thumbnails(&mut self, app: &GraphicsApplication) {
+		let mut arrived = Vec::new();
+		self.thumbnails.receive(|id| arrived.push(id.to_owned()));
+		let loader = &mut self.thumbnails;
+		let engines = std::iter::once(&mut self.engine).chain(self.resources.iter_mut().map(|resource| &mut resource.engine));
+		for engine in engines {
+			let Some(palette) = engine.ctx().layers.palette() else {
+				if !engine.ctx().thumbnails.is_empty() {
+					engine.ctx_mut().thumbnails.clear();
+				}
+				continue;
+			};
+			// The IDs are copied out, since handing a shell its thumbnails needs it mutably.
+			let ids: Vec<String> = (palette.results.iter())
+				.filter(|entry| entry.kind.has_thumbnail())
+				.map(|entry| entry.label.clone())
+				.collect();
+			let mut changed = false;
+			for id in ids {
+				loader.want(app.inspector(), &id);
+				let missing = !engine.ctx().thumbnails.contains_key(&id);
+				if (missing || arrived.contains(&id))
+					&& let Some(pixels) = loader.pixels(&id)
+				{
+					engine.ctx_mut().thumbnails.insert(id, pixels.clone());
+					changed = true;
+				}
+			}
+			if changed {
+				engine.ctx_mut().thumbnail_revision += 1;
+			}
+		}
 	}
 
 	/// Writes what each resource window changed, lays it out, and sends its render when it changed. Closes a window

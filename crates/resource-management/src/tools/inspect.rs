@@ -125,7 +125,6 @@ fn inspect_resource_section(resource: &SerializableResource) -> Result<(Value, b
 		"Shader" => deserialize_resource::<Shader>(resource)?,
 		"Skeleton" => deserialize_resource::<SkeletonModel>(resource)?,
 		"Variant" => deserialize_resource::<VariantModel>(resource)?,
-		#[cfg(debug_assertions)]
 		"Thumbnail" => deserialize_resource::<crate::resources::thumbnail::Thumbnail>(resource)?,
 		class => {
 			return Ok((

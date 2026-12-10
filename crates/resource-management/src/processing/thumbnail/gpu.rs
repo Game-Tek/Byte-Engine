@@ -25,7 +25,7 @@ use crate::{
 	processing::gpu_worker::{
 		ComputeKernel, GpuProcessor, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT, create_besl_compute_kernel, create_context,
 	},
-	resources::thumbnail::{THUMBNAIL_BYTES, THUMBNAIL_EXTENT},
+	resources::thumbnail::{THUMBNAIL_EXTENT, THUMBNAIL_RGBA_BYTES},
 };
 
 /// The image thumbnail kernel, after [`COMMON_SOURCE`].
@@ -396,7 +396,7 @@ impl GPUThumbnailProcessor {
 			return Err(failed());
 		}
 		let readback = self.gpu.context.get_image_data(copy).map_err(|_| failed())?;
-		let pixels = readback.bytes.get(..THUMBNAIL_BYTES).ok_or_else(failed)?;
+		let pixels = readback.bytes.get(..THUMBNAIL_RGBA_BYTES).ok_or_else(failed)?;
 		Ok(pixels.to_vec())
 	}
 }

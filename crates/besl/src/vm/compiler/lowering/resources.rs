@@ -113,38 +113,6 @@ impl<'a> Compiler<'a> {
 		Ok(slot)
 	}
 
-	/// Resolves `array_texture[layer]` without treating the layer as a descriptor-array index.
-	pub(super) fn resolve_array_texture_layer_access(
-		&mut self,
-		expression: &NodeId,
-		access: RequiredAccess,
-	) -> Result<Option<(ResourceSlot, NodeId)>, VmError> {
-		let (texture, layer) = {
-			let borrowed = &self.program[expression];
-			let Nodes::Expression(Expressions::Accessor { left, right }) = borrowed.node() else {
-				return Ok(None);
-			};
-			(*left, *right)
-		};
-		let Ok(binding) = extract_binding_reference(self.program, &texture) else {
-			return Ok(None);
-		};
-		let is_layered_texture = matches!(
-			self.program[binding].node(),
-			Nodes::Binding {
-				r#type: BindingTypes::CombinedImageSampler { format, .. },
-				count: None,
-				..
-			} if format == "ArrayTexture2D"
-		);
-		if !is_layered_texture {
-			return Ok(None);
-		}
-
-		let slot = self.resolve_texture_slot(&texture, access)?;
-		Ok(Some((slot, layer)))
-	}
-
 	pub(super) fn resolve_image_slot(&mut self, expression: &NodeId, access: RequiredAccess) -> Result<ResourceSlot, VmError> {
 		// `images[index]` selects one element of a storage-image array at execution, like a sampled-texture array.
 		if let Some((binding, slot, count, index)) = resolve_image_array_access(self.program, expression)? {

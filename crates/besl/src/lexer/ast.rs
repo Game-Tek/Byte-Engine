@@ -780,8 +780,6 @@ impl BuiltinTypes {
 /// The built-in intrinsics with one signature each, in overload order, as [`BuiltinTypes::intrinsic`] reads them.
 const INTRINSICS: [&str; 56] = [
 	"sample(texture_sampler: Texture2D, uv: vec2f) -> vec4f",
-	// Names the layer as an argument, so it reaches a layer of one element of a `Texture2DArray` descriptor array, which
-	// `textures[index][layer]` can't: the first index selects the element.
 	"sample(texture_sampler: ArrayTexture2D, uv: vec2f, layer: u32) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f, lod: f32) -> vec4f",
@@ -1639,14 +1637,7 @@ impl Nodes {
 			| Nodes::Specialization { r#type, .. }
 			| Nodes::Const { r#type, .. }
 			| Nodes::Expression(Expressions::VariableDeclaration { r#type, .. }) => type_is_indexable(r#type),
-			Nodes::Expression(Expressions::Member { source, .. }) => match program[source].node() {
-				Nodes::Binding {
-					r#type: BindingTypes::CombinedImageSampler { format, .. },
-					count: None,
-					..
-				} => format == "ArrayTexture2D",
-				source => source.is_indexable(program),
-			},
+			Nodes::Expression(Expressions::Member { source, .. }) => program[source].node().is_indexable(program),
 			Nodes::Expression(Expressions::Accessor { right, .. }) => program[right].node().is_indexable(program),
 			// A parenthesized value indexes like the value inside it, as in `(values)[i]`.
 			Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {

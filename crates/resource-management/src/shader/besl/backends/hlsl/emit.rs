@@ -204,10 +204,10 @@ impl<'p> Generator<'p> {
 
 	pub(crate) fn emit_sampler(&mut self, string: &mut String, texture: &besl::NodeId) {
 		let program = self.program;
-		let accessor = resource_accessor(program, texture);
-		self.emit_node_string(string, accessor.as_ref().map_or(texture, |(_, resource, _)| resource));
+		let element = descriptor_array_element(program, texture);
+		self.emit_node_string(string, element.as_ref().map_or(texture, |(resource, _)| resource));
 		string.push_str("_sampler");
-		if let Some((ResourceAccessorKind::DescriptorArray, _, index)) = &accessor {
+		if let Some((_, index)) = &element {
 			self.emit_descriptor_array_index(string, index);
 		}
 	}

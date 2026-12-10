@@ -68,22 +68,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		let template = match name {
 			// Texture lowerings bypass intrinsic bodies.
 			// The accessor's resource and index come first, then the call's own arguments.
-			// The three-argument overload names the layer as its last argument, after the element an accessor selects.
-			"sample" => match (resource_accessor(program, &arguments[0]), arguments.get(2)) {
-				(Some((ResourceAccessorKind::DescriptorArray, resource, index)), Some(layer)) => {
-					let template = "$r0[$1].sample($s2, $3, $4)";
-					return self.emit_template(string, template, &[resource, index, arguments[0], arguments[1], *layer]);
-				}
-				(Some((kind, resource, index)), None) => {
-					let template = match kind {
-						ResourceAccessorKind::DescriptorArray => "$r0[$1].sample($s2, $3)",
-						ResourceAccessorKind::Texture2DArrayLayer => "$r0.sample($s2, $3, $1)",
-					};
-					return self.emit_template(string, template, &[resource, index, arguments[0], arguments[1]]);
-				}
-				(_, Some(_)) => "$0.sample($s0, $1, $2)",
-				(None, None) => "$0.sample($s0, $1)",
-			},
+			"sample" if arguments.len() == 3 => "$0.sample($s0, $1, $2)",
+			"sample" => "$0.sample($s0, $1)",
 			"sample_texture_2d_array_grad" => {
 				self.emit_template(string, "$r0[$1].sample(", arguments);
 				if !Generator::emit_fixed_sampler_name(program, string, &arguments[0]) {

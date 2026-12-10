@@ -44,17 +44,8 @@ impl<'a> Compiler<'a> {
 		match name {
 			"sample" => {
 				let uv = self.compile_value_expression(&arguments[1], &ValueType::Vec2F)?;
-				// The layer comes from the third argument, or from `array_texture[layer]` on a single layered binding. The
-				// argument form also reaches an element of a descriptor array, which `resolve_texture_slot` selects.
-				let (slot, layer) = if let Some(layer) = arguments.get(2) {
-					let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
-					(slot, Some(self.compile_value_expression(layer, &ValueType::U32)?))
-				} else {
-					match self.resolve_array_texture_layer_access(&arguments[0], RequiredAccess::Read)? {
-						Some((slot, layer)) => (slot, Some(self.compile_value_expression(&layer, &ValueType::U32)?)),
-						None => (self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?, None),
-					}
-				};
+				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
+				let layer = self.compile_index(arguments.get(2))?;
 				let sampler = fixed_sampler(self.program, &arguments[0], name);
 				Ok(self.emit_cold_to(|register| TextureInstruction::SampleTexture {
 					register,

@@ -267,7 +267,7 @@ mod tests {
 
 				main: fn (input: StageInput, pipeline_input: interface { instance_index: u32, uv: vec2f }) -> output { color: vec4f } {
 					let instance: Instance = instances[pipeline_input.instance_index];
-					let color: vec4f = sample(sprites[instance.sprite_id], pipeline_input.uv);
+					let color: vec4f = sample(sprites, pipeline_input.uv, instance.sprite_id);
 
 					return { color };
 				}
@@ -1072,18 +1072,15 @@ mod tests {
 				"faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { let layer: i32 = 1; write(faces[layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }".into(),
 				vec!["layer index must be u32"],
 			),
+			// A sampled texture takes its layer as an intrinsic argument, so neither a texture nor a descriptor array
+			// element takes an index.
 			(
-				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>; main: fn () -> void { let color: vec4f = sample(sprites[1.0], vec2f(0.0, 0.0)); color; }".into(),
-				vec!["layer index must be u32"],
+				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>; main: fn () -> void { let layer: u32 = 1; let color: vec4f = sample(sprites[layer], vec2f(0.0, 0.0)); color; }".into(),
+				vec!["Sampled texture can't be indexed", "sample(texture, uv, layer)"],
 			),
-			// A descriptor array element takes its layer as the `sample` argument, not as a second index.
 			(
 				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 4 }>; main: fn () -> void { let index: u32 = 1; let layer: u32 = 2; let color: vec4f = sample(sprites[index][layer], vec2f(0.0, 0.0)); color; }".into(),
-				vec!["can't be indexed again", "sample(textures[index], uv, layer)"],
-			),
-			(
-				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>; main: fn () -> void { let layer: u32 = 2; let color: vec4f = sample(sprites[layer], vec2f(0.0, 0.0), layer); color; }".into(),
-				vec!["selects a layer twice"],
+				vec!["Sampled texture can't be indexed", "sample(texture, uv, layer)"],
 			),
 			// Buffers.
 			(

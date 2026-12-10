@@ -783,10 +783,9 @@ pub fn infer_expression_type(program: &Program, expression: &NodeId) -> Option<N
 		Nodes::Expression(Expressions::Accessor { left, right }) => {
 			if let Some(element) = runtime_buffer_array_element(program, left) {
 				Some(element)
-			} else if is_array_texture_reference(program, left) {
-				// The binding stores its native texture shape rather than a linked `Texture2D`
-				// handle. Leaving this contextual layer view unknown keeps overload matching
-				// permissive without allocating a second built-in registry.
+			} else if is_layered_image_reference(program, left) {
+				// The binding stores its native image shape rather than a linked handle type. Leaving this layer view
+				// unknown keeps overload matching permissive without allocating a second built-in registry.
 				None
 			} else if matches!(program[left].node(), Nodes::Workgroup { .. } | Nodes::TaskPayload { .. }) {
 				infer_member_type(program, left)
@@ -837,48 +836,39 @@ fn runtime_buffer_array_element(program: &Program, expression: &NodeId) -> Optio
 	}
 }
 
-/// Reports whether indexing this expression selects one layer of a layered 2D texture.
-pub(super) fn is_array_texture_reference(program: &Program, expression: &NodeId) -> bool {
-	let Some(source) = expression_source(program, expression) else {
-		return false;
-	};
-	let borrowed = &program[source];
-	match borrowed.node() {
-		Nodes::Binding {
-			r#type: BindingTypes::CombinedImageSampler { format, .. },
-			count: None,
-			..
-		} => format == "ArrayTexture2D",
-		Nodes::Binding {
-			r#type: BindingTypes::Image { layered, .. },
-			..
-		} => *layered,
-		_ => false,
-	}
+/// Reports whether indexing this expression selects one layer of a `StorageImageArray`.
+pub(super) fn is_layered_image_reference(program: &Program, expression: &NodeId) -> bool {
+	expression_source(program, expression).is_some_and(|source| {
+		matches!(
+			program[source].node(),
+			Nodes::Binding {
+				r#type: BindingTypes::Image { layered: true, .. },
+				..
+			}
+		)
+	})
 }
 
-/// Reports whether `expression` selects one element of a texture descriptor array, as `textures[index]` does.
+/// Reports whether `expression` names one sampled texture: a texture binding, or one element of a texture descriptor
+/// array, as `textures[index]` selects.
 ///
-/// The lexer rejects a second index on such an element, because the first index already spent the brackets on the
-/// element: a layer goes to an intrinsic's `layer` argument instead.
-pub(super) fn is_texture_descriptor_array_element(program: &Program, expression: &NodeId) -> bool {
+/// The lexer rejects an index on such a texture. A sampled texture reads a layer through an intrinsic's `layer`
+/// argument, so a descriptor array spends its brackets on the element alone.
+pub(super) fn is_sampled_texture(program: &Program, expression: &NodeId) -> bool {
+	let is_texture_binding = |expression: &NodeId, array: bool| {
+		expression_source(program, expression).is_some_and(|source| {
+			matches!(
+				program[source].node(),
+				Nodes::Binding { r#type: BindingTypes::CombinedImageSampler { .. }, count, .. } if count.is_some() == array
+			)
+		})
+	};
 	match program[expression].node() {
-		Nodes::Expression(Expressions::Accessor { left, right }) if is_index(program, right) => {
-			expression_source(program, left).is_some_and(|source| {
-				matches!(
-					program[source].node(),
-					Nodes::Binding {
-						r#type: BindingTypes::CombinedImageSampler { .. },
-						count: Some(_),
-						..
-					}
-				)
-			})
-		}
+		Nodes::Expression(Expressions::Accessor { left, right }) if is_index(program, right) => is_texture_binding(left, true),
 		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
-			is_texture_descriptor_array_element(program, &elements[0])
+			is_sampled_texture(program, &elements[0])
 		}
-		_ => false,
+		_ => is_texture_binding(expression, false),
 	}
 }
 

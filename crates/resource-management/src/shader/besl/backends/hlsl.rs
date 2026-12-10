@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use super::{
-	IntrinsicRequirements, ResourceAccessorKind, any_code_node, intrinsic_requirements, resource_accessor,
-	resource_reference_kind, runtime_buffer_element,
+	IntrinsicRequirements, any_code_node, descriptor_array_element, intrinsic_requirements, is_descriptor_array,
+	runtime_buffer_element,
 };
 use crate::shader::generator::{
 	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_integer_besl_type,

@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 pub use Generator as MSLTranspiler;
 
 use super::{
-	IntrinsicRequirements, RAY_TRACING_STAGE_INTRINSICS, ResourceAccessorKind, any_code_node, intrinsic_requirements,
-	invoke_payload, resource_accessor, runtime_buffer_element,
+	IntrinsicRequirements, RAY_TRACING_STAGE_INTRINSICS, any_code_node, descriptor_array_element, intrinsic_requirements,
+	invoke_payload, runtime_buffer_element,
 };
 
 /// Names the generated BESL Metal entry point persisted with compiled shader artifacts.

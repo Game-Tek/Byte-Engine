@@ -75,18 +75,15 @@ impl<'p> Generator<'p> {
 		if Self::emit_fixed_sampler_name(program, string, texture) {
 			return;
 		}
-		let Some((kind, resource, index)) = resource_accessor(program, texture) else {
+		let Some((resource, index)) = descriptor_array_element(program, texture) else {
 			self.emit_node_string(string, texture);
 			string.push_str("_sampler");
 			return;
 		};
 		self.emit_intrinsic_resource_reference(string, &resource);
-		string.push_str("_sampler");
-		if kind == ResourceAccessorKind::DescriptorArray {
-			string.push('[');
-			self.emit_node_string(string, &index);
-			string.push(']');
-		}
+		string.push_str("_sampler[");
+		self.emit_node_string(string, &index);
+		string.push(']');
 	}
 
 	/// Writes the program-scope name of the `constexpr sampler` the shader fixes for a texture argument, through the index

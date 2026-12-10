@@ -29,12 +29,12 @@ soft_fade: fn (pixel: vec2u, view_depth: f32, inverse_softness: f32) -> f32 {
 
 // Returns flipbook layer `layer` at `uv`.
 one_frame: fn (uv: vec2f, layer: u32) -> vec4f {
-	return sample(flipbook[layer], uv);
+	return sample(flipbook, uv, layer);
 }
 
 // Returns the mix of flipbook layers `first` and `second` at `uv`, `blend` of the way to the second.
 blended_frames: fn (uv: vec2f, first: u32, second: u32, blend: f32) -> vec4f {
-	return mix(sample(flipbook[first], uv), sample(flipbook[second], uv), blend);
+	return mix(sample(flipbook, uv, first), sample(flipbook, uv, second), blend);
 }
 
 // Hooks. Each body is one `return`, which the bake replaces with the system's flipbook and softness.

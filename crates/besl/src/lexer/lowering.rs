@@ -754,7 +754,6 @@ impl<'p, 'b> Lexer<'p, 'b> {
 						// A name after `.` lives in the member namespace of the left side's type, so a local,
 						// binding, or field with the same name elsewhere in scope never shadows it.
 						// An index after `[` is an ordinary expression in the enclosing scope.
-						let right_is_member = matches!(&right.node, parser::Nodes::Expression(parser::Expressions::Member { .. }));
 						let right = match &right.node {
 							parser::Nodes::Expression(parser::Expressions::Member { name }) => {
 								let source = resolve_accessed_member(self.program, &left, name)?;
@@ -770,21 +769,18 @@ impl<'p, 'b> Lexer<'p, 'b> {
 								right
 							}
 						};
-						if super::resolution::is_array_texture_reference(self.program, &left)
+						if super::resolution::is_layered_image_reference(self.program, &left)
 							&& !super::resolution::infer_expression_type(self.program, &right)
 								.is_some_and(|r#type| self.program.name(r#type) == Some("u32"))
 						{
 							return Err(LexError::invalid(
-								"Texture2DArray or StorageImageArray layer index must be u32. The most likely cause is that the indexed expression has another numeric type.",
+								"StorageImageArray layer index must be u32. The most likely cause is that the indexed expression has another numeric type.",
 							));
 						}
-						// The first index of a texture descriptor array selects an element, so a second one has no texture
-						// dimension left to select. Backends would read it as a member of the element.
-						if !right_is_member
-							&& super::resolution::is_texture_descriptor_array_element(self.program, &left)
-						{
+						// A sampled texture takes its layer as an intrinsic argument, so it has no dimension to index.
+						if super::resolution::is_index(self.program, &right) && super::resolution::is_sampled_texture(self.program, &left) {
 							return Err(LexError::invalid(
-								"Texture descriptor array element can't be indexed again. The most likely cause is a layer selected as `textures[index][layer]`; write `sample(textures[index], uv, layer)` instead.",
+								"Sampled texture can't be indexed. The most likely cause is a layer selected as `texture[layer]`; pass the layer to the intrinsic instead, as in `sample(texture, uv, layer)`.",
 							));
 						}
 
@@ -864,17 +860,6 @@ impl<'p, 'b> Lexer<'p, 'b> {
 									super::samplers::validate_sampled_read(self.program, name, texture)?;
 									super::samplers::validate_integer_read(self.program, name, elements, texture)?;
 									super::attachments::validate_load(self.program, name, texture)?;
-									// The layer argument form takes a whole layered texture, so a texture already indexed by
-									// layer would select a layer twice.
-									if name == "sample"
-										&& parameters.len() == 3
-										&& let Nodes::Expression(Expressions::Accessor { left, .. }) = self.program[texture].node()
-										&& super::resolution::is_array_texture_reference(self.program, left)
-									{
-										return Err(LexError::invalid(
-											"`sample` selects a layer twice. The most likely cause is a layer index on the texture as well as a layer argument; write `sample(texture, uv, layer)`.",
-										));
-									}
 								}
 								// Copy the declaration's elements, so the expansion can add nodes to the program while it
 								// reads them.

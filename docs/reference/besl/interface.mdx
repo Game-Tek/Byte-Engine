@@ -577,24 +577,22 @@ array of descriptors. Reflection reports one storage-buffer binding and the
 element stride.
 
 `Texture2DArray` also describes one resource: a layered two-dimensional
-texture. Indexing it selects a layer from that resource before sampling:
+texture. The [texture intrinsics](/docs/reference/besl/intrinsics#texture-operations)
+take the layer they read as an argument:
 
 ```rust
 sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
 
 main: fn (pipeline_input: interface { sprite_id: u32, uv: vec2f }) -> output { color: vec4f } {
-	let color: vec4f = sample(sprites[pipeline_input.sprite_id], pipeline_input.uv);
+	let color: vec4f = sample(sprites, pipeline_input.uv, pipeline_input.sprite_id);
 	return { color };
 }
 ```
 
 Use `descriptor<{ type: Texture2D, binding: BINDING, access: read, count: COUNT }>` when you need `COUNT`
-independent 2D texture descriptors instead.
-
-A `Texture2DArray` descriptor array holds `COUNT` layered textures. Indexing it
-selects an element, not a layer, so pass the layer to the three-argument
-[`sample`](/docs/reference/besl/intrinsics#texture-operations) instead of
-indexing the element again. `textures[index][layer]` is an error:
+independent 2D texture descriptors instead. Indexing a descriptor array selects
+an element, which takes its layer the same way. A sampled texture takes no
+index of its own, so `sprites[layer]` and `textures[index][layer]` are errors:
 
 ```rust
 sprite_textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 1024 }>;

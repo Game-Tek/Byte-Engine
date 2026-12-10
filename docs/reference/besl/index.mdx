@@ -37,7 +37,7 @@ main: fn (
 	pipeline_input: interface { instance_index: u32, uv: vec2f },
 ) -> output { color: vec4f } {
 	let instance: Instance = instances[pipeline_input.instance_index];
-	let color: vec4f = sample(sprites[instance.sprite_id], pipeline_input.uv);
+	let color: vec4f = sample(sprites, pipeline_input.uv, instance.sprite_id);
 
 	return { color };
 }

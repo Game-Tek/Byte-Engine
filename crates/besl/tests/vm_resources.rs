@@ -192,7 +192,7 @@ fn runtime_buffer_index_selects_an_array_texture_layer_with_the_bound_sampler() 
 		sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
 		instances: descriptor<{ type: Instance[], binding: 1, access: read }>;
 		main: fn () -> output { color: vec4f } {
-			let color: vec4f = sample(sprites[instances[1].sprite_id], vec2f(0.5, 0.5));
+			let color: vec4f = sample(sprites, vec2f(0.5, 0.5), instances[1].sprite_id);
 			return { color };
 		}
 		"#,

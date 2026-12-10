@@ -175,7 +175,7 @@ const RUNTIME_ARRAY_FRAGMENT: &str = r#"
 	instances: descriptor<{ type: Instance[], binding: 1, access: read }>;
 	main: fn (input: StageInput, pipeline_input: interface { instance_index: u32, uv: vec2f }) -> output { color: vec4f } {
 		let instance: Instance = instances[pipeline_input.instance_index];
-		let color: vec4f = sample(sprites[instance.sprite_id], pipeline_input.uv);
+		let color: vec4f = sample(sprites, pipeline_input.uv, instance.sprite_id);
 		return { color };
 	}
 "#;
@@ -585,44 +585,26 @@ const MATCH_IN_LOOP: &str = r#"
 	}
 "#;
 
-/// Identifies the two resource operations that use BESL accessor syntax.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResourceAccessorKind {
-	DescriptorArray,
-	Texture2DArrayLayer,
-}
-
-/// Classifies one resource accessor without relying on its surface syntax alone.
-fn resource_accessor(
-	program: &besl::Program,
-	node: &besl::NodeId,
-) -> Option<(ResourceAccessorKind, besl::NodeId, besl::NodeId)> {
-	let node = &program[node];
-	let besl::Nodes::Expression(besl::Expressions::Accessor { left, right }) = node.node() else {
+/// Returns the descriptor array and the element index that `node` selects, as `textures[index]` does, so a backend
+/// can index the element's texture and its sampler alike.
+fn descriptor_array_element(program: &besl::Program, node: &besl::NodeId) -> Option<(besl::NodeId, besl::NodeId)> {
+	let besl::Nodes::Expression(besl::Expressions::Accessor { left, right }) = program[node].node() else {
 		return None;
 	};
-	let kind = resource_reference_kind(program, left)?;
-	Some((kind, *left, *right))
+	is_descriptor_array(program, left).then_some((*left, *right))
 }
 
-/// Recovers resource metadata through the linked member expression used for an identifier.
-fn resource_reference_kind(program: &besl::Program, node: &besl::NodeId) -> Option<ResourceAccessorKind> {
+/// Reports whether `node` names a texture descriptor array, through the linked member expression used for an
+/// identifier.
+fn is_descriptor_array(program: &besl::Program, node: &besl::NodeId) -> bool {
 	match program[node].node() {
 		besl::Nodes::Binding {
-			r#type: besl::BindingTypes::CombinedImageSampler { format, .. },
+			r#type: besl::BindingTypes::CombinedImageSampler { .. },
 			count,
 			..
-		} => {
-			if count.is_some() {
-				Some(ResourceAccessorKind::DescriptorArray)
-			} else if format == "ArrayTexture2D" {
-				Some(ResourceAccessorKind::Texture2DArrayLayer)
-			} else {
-				None
-			}
-		}
-		besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => resource_reference_kind(program, source),
-		_ => None,
+		} => count.is_some(),
+		besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => is_descriptor_array(program, source),
+		_ => false,
 	}
 }
 

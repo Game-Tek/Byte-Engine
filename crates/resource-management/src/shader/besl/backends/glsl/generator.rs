@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::super::{ResourceAccessorKind, intrinsic_requirements, is_two, resource_accessor, resource_reference_kind};
+use super::super::{intrinsic_requirements, is_two};
 use crate::shader::generator::{
 	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_integer_besl_type,
 	is_texture_besl_type, ordered_shader_nodes,
@@ -588,20 +588,6 @@ impl<'p> Generator<'p> {
 		self.emit_node(string, argument);
 	}
 
-	// Emits ordinary 2D samples, descriptor-array samples, and one selected 2D-array layer, which the three-argument
-	// overload names as its last argument.
-	fn emit_sample(&mut self, string: &mut String, arguments: &[besl::NodeId]) {
-		if arguments.len() == 3 {
-			return self.emit_template(string, "texture($0$,vec3($1$,float($2)))", arguments);
-		}
-		match resource_accessor(self.program, &arguments[0]) {
-			Some((ResourceAccessorKind::Texture2DArrayLayer, resource, layer)) => {
-				self.emit_template(string, "texture($0$,vec3($1$,float($2)))", &[resource, arguments[1], layer])
-			}
-			_ => self.emit_template(string, "texture($0$,$1)", arguments),
-		}
-	}
-
 	/// Writes the extent of `image` as an `ivec2`: `textureSize` for a `sampled` texture and `imageSize` for a storage
 	/// image.
 	fn emit_image_size(&mut self, string: &mut String, image: &besl::NodeId, sampled: bool) {
@@ -915,7 +901,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"trace_occlusion" => "_besl_trace_occlusion($a0$,$1$,$2$,$3$,$4$,$5)",
 			"invoke" => "_besl_invoke($*)",
 			// Texture lowerings bypass intrinsic bodies.
-			"sample" => return self.emit_sample(string, arguments),
+			"sample" if arguments.len() == 3 => "texture($0$,vec3($1$,float($2)))",
+			"sample" => "texture($0$,$1)",
 			"sample_texture_2d_array_grad" => "textureGrad($g0$,$2$,$3$,$4)",
 			"gather" if arguments.len() == 3 => "textureGather($0$,vec3($1$,float($2)))",
 			"gather" => "textureGather($0$,$1)",

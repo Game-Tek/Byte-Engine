@@ -298,8 +298,8 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	// from the pixel's own material. Pixel mapping groups pixels by tile, so neighboring lanes usually share it.
 	let material: Material = scene.materials.materials[mesh_instance.material & MESH_INSTANCE_MATERIAL_MASK];
 
-	let triangle_corner_base: u32 = (meshlet.triangle_offset + meshlet_triangle_index) * 3;
-	let use_local_vertices: bool = draws_local_vertices(mesh_instance.level, meshlet.counts);
+	let triangle_corner_base: u32 = (meshlet_triangle_offset(level, meshlet) + meshlet_triangle_index) * 3;
+	let use_local_vertices: bool = draws_local_vertices(mesh_instance.level, meshlet.vertex_info);
 	let triangle_vertex_indices: u32[3] = u32[3](0, 0, 0);
 	let position0: vec3f = vec3f(0.0, 0.0, 0.0);
 	let position1: vec3f = vec3f(0.0, 0.0, 0.0);
@@ -310,25 +310,26 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let encoded_uv0: vec2f16 = vec2f16(0.0, 0.0);
 	let encoded_uv1: vec2f16 = vec2f16(0.0, 0.0);
 	let encoded_uv2: vec2f16 = vec2f16(0.0, 0.0);
-	// Non-deformed meshlets pack quantized position, UV, and octahedral normal into 16-byte `meshlet_vertices`
-	// records in meshlet-local order: 3 coalesced 128-bit loads replace `vertex_indices` + 3 scattered attribute
-	// buffers (positions, normals, UVs). Deformed instances fall back to the indexed vertex streams.
+	// Non-deformed meshlets pack quantized position, UV, and octahedral normal into `meshlet_vertices`
+	// records in meshlet-local order, replacing `vertex_indices` + 3 scattered attribute buffers. Deformed instances
+	// fall back to the indexed vertex streams.
 	when use_local_vertices {
 		true => {
-			let local_base: u32 = meshlet.vertex_index_offset;
+			let local_base: u32 = meshlet_vertex_index_offset(level, meshlet);
 			let p0: u32 = u32(scene.meshlet_triangles[triangle_corner_base]);
 			let p1: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 1]);
 			let p2: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 2]);
 			let local0: MeshletVertex = scene.meshlet_vertices[local_base + p0];
 			let local1: MeshletVertex = scene.meshlet_vertices[local_base + p1];
 			let local2: MeshletVertex = scene.meshlet_vertices[local_base + p2];
-			let level_sphere: vec4f = level.bounding_sphere;
-			position0 = meshlet_vertex_position_in_sphere(local0, level_sphere);
-			position1 = meshlet_vertex_position_in_sphere(local1, level_sphere);
-			position2 = meshlet_vertex_position_in_sphere(local2, level_sphere);
-			encoded_normal0 = local0.normal;
-			encoded_normal1 = local1.normal;
-			encoded_normal2 = local2.normal;
+			let aabb_min: vec3f = lod_aabb_min(level);
+			let aabb_extent: vec3f = lod_aabb_extent(level);
+			position0 = meshlet_vertex_position_in_aabb(local0, aabb_min, aabb_extent);
+			position1 = meshlet_vertex_position_in_aabb(local1, aabb_min, aabb_extent);
+			position2 = meshlet_vertex_position_in_aabb(local2, aabb_min, aabb_extent);
+			encoded_normal0 = meshlet_vertex_normal(local0);
+			encoded_normal1 = meshlet_vertex_normal(local1);
+			encoded_normal2 = meshlet_vertex_normal(local2);
 			encoded_uv0 = local0.uv;
 			encoded_uv1 = local1.uv;
 			encoded_uv2 = local2.uv;
@@ -1727,8 +1728,9 @@ pub(crate) const CONE_ATTENUATION_SOURCE: &str = "cone_attenuation: fn (cosine: 
 // Resolve all three triangle vertices together so the instance's vertex base is read once.
 pub(crate) const COMPUTE_VERTEX_INDICES_SOURCE: &str = r#"
 compute_vertex_indices: fn (scene: Scene, mesh_instance: MeshInstance, meshlet: Meshlet, triangle_corner_base: u32) -> u32[3] {
-	let vertex_index_base: u32 = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK].vertex_base);
-	let relative_index_base: u32 = meshlet.vertex_index_offset;
+	let lod: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
+	let vertex_index_base: u32 = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, lod.vertex_base);
+	let relative_index_base: u32 = meshlet_vertex_index_offset(lod, meshlet);
 	let corner0: u32 = u32(scene.meshlet_triangles[triangle_corner_base]);
 	let corner1: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 1]);
 	let corner2: u32 = u32(scene.meshlet_triangles[triangle_corner_base + 2]);

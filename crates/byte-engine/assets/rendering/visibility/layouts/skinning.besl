@@ -16,10 +16,13 @@ DualQuaternionPalette: struct {
 
 Skinning: layer {
 	// Bind-pose sources are sized by the geometry capacity at runtime.
-	source_positions: descriptor<{ type: vec3f[], binding: 0, access: read, memory: device }>;
-	source_normals: descriptor<{ type: vec3f[], binding: 1, access: read, memory: device }>;
+	// Quantized 21/21/22-bit positions within the primitive's bind-pose AABB (8 bytes/vertex).
+	source_positions: descriptor<{ type: vec2u[], binding: 0, access: read, memory: device }>;
+	// Octahedrally encoded unit normals, two UNORM16 components each (4 bytes/vertex).
+	source_normals: descriptor<{ type: vec2u16[], binding: 1, access: read, memory: device }>;
 	source_joints: descriptor<{ type: vec4u16[], binding: 2, access: read, memory: device }>;
-	source_weights: descriptor<{ type: vec4f[], binding: 3, access: read, memory: device }>;
+	// Four normalized UNORM8 joint weights packed into one u32 (4 bytes/vertex).
+	source_weights: descriptor<{ type: u32[], binding: 3, access: read, memory: device }>;
 	matrix_palette: descriptor<{ type: MatrixPalette, binding: 4, access: read, memory: device }>;
 	// The resident streams, sized by the geometry capacity, which every stage reads posed instances from. Skinning
 	// reads each posed position before replacing it, to keep it as the previous frame's.

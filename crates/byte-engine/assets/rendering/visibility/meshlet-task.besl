@@ -70,17 +70,14 @@ decode_snorm8: fn(word: u32, shift: u32) -> f32 {
 	return (byte - step(128.0, byte) * 256.0) / 127.0;
 }
 
-// Returns a meshlet's object-space bounding sphere from its record's `bounds`, which store it relative to its level's
-// `level_sphere`.
-meshlet_sphere: fn(bounds: vec2u, level_sphere: vec4f) -> vec4f {
-	let level_center: vec3f = vec3f(level_sphere.x, level_sphere.y, level_sphere.z);
-	let quantized: vec3f = vec3f(
-		f32(bounds.x & 65535),
-		f32(bounds.x >> 16),
-		f32(bounds.y & 65535)
-	) / 65535.0;
-	let center: vec3f = level_center + (quantized * 2.0 - vec3f(1.0, 1.0, 1.0)) * level_sphere.w;
-	return vec4f(center.x, center.y, center.z, f32(bounds.y >> 16) / 65535.0 * level_sphere.w);
+// Returns a meshlet's object-space bounding sphere from its record's packed bounds relative to its level's AABB and
+// enclosing sphere radius.
+meshlet_sphere: fn(meshlet: Meshlet, lod: PrimitiveLod) -> vec4f {
+	let cx: f32 = lod.bounds_min_radius.x + (f32(meshlet.bounds & 2047) / 2047.0) * lod.bounds_extent_caster.x;
+	let cy: f32 = lod.bounds_min_radius.y + (f32((meshlet.bounds >> 11) & 2047) / 2047.0) * lod.bounds_extent_caster.y;
+	let cz: f32 = lod.bounds_min_radius.z + (f32(meshlet.bounds >> 22) / 1023.0) * lod.bounds_extent_caster.z;
+	let r_bits: u32 = (meshlet.vertex_info >> 26) | ((meshlet.triangle_info >> 26) << 6);
+	return vec4f(cx, cy, cz, (f32(r_bits) / 4095.0) * lod.bounds_min_radius.w);
 }
 
 // Normalizes a frustum plane equation `dot(n, p) + d >= 0` so `length(n) == 1`.
@@ -411,7 +408,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	// inverse once and broadcasts the results via TGSM instead of repeating them across all 32 lanes.
 	when (shared == false && lane == 0) || (shared && has_item && draws) {
 		true => {
-			let instance_sphere: vec4f = grown_sphere(world_sphere(mesh_instance.model, level.bounding_sphere), bound);
+			let instance_sphere: vec4f = grown_sphere(world_sphere(mesh_instance.model, lod_bounding_sphere(level)), bound);
 			// The error, in normalized device units, that the level a view draws may show: `shadow_level_error` texels of the
 			// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
 			// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
@@ -465,7 +462,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 						}
 						when stepped {
 							true => {
-								view_sphere = grown_sphere(world_sphere(mesh_instance.model, view_level.bounding_sphere), bound);
+								view_sphere = grown_sphere(world_sphere(mesh_instance.model, lod_bounding_sphere(view_level)), bound);
 							}
 							false => {}
 						}
@@ -477,7 +474,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 					true => {
 						let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
 						// A merged mesh's sphere spans many copies, each a caster of its own, so the small-caster test measures one copy.
-						let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.caster_radius * scale);
+						let caster_sphere: vec4f = vec4f(view_sphere.x, view_sphere.y, view_sphere.z, view_level.bounds_extent_caster.w * scale);
 						shows = sphere_is_wide_enough(view_projection, caster_sphere, push_constant.minimum_caster_extent);
 					}
 					false => {}
@@ -599,7 +596,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	// A lane past the end of a view's level has no meshlet there: a coarser level has fewer.
 	let loaded_steps: u32 = MAX_LEVEL_STEPS + 1;
 	let has_meshlet: bool = false;
-	let meshlet: Meshlet = Meshlet(0, 0, 0, 0, vec2u(0, 0));
+	let meshlet: Meshlet = Meshlet(0, 0, 0, 0);
 	// The loaded meshlet's index into the scene's meshlets and its level's record, which each kept entry hands on.
 	let meshlet_index: u32 = 0;
 	let level_index: u32 = 0;
@@ -628,9 +625,9 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 							true => {
 								meshlet_index = view_level.first_meshlet + relative_meshlet_index;
 								meshlet = scene.meshlets[meshlet_index];
-								vertex_count = meshlet.counts & 255;
-								triangle_count = (meshlet.counts >> 8) & 255;
-								object_sphere = meshlet_sphere(meshlet.bounds, view_level.bounding_sphere);
+								vertex_count = meshlet_vertex_count(meshlet);
+								triangle_count = meshlet_triangle_count(meshlet);
+								object_sphere = meshlet_sphere(meshlet, view_level);
 								world_meshlet_sphere = grown_sphere(world_sphere(mesh_instance.model, object_sphere), bound);
 							}
 							false => {}

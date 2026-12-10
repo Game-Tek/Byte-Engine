@@ -32,37 +32,83 @@ MeshInstance: struct {
 // One resident detail level of a primitive, which every instance that draws it shares. The records of a primitive's
 // resident levels form a chain from fine to coarse through `coarser`.
 PrimitiveLod: struct {
-	// Object-space sphere around the level's meshlets, as xyz center and w radius.
-	bounding_sphere: vec4f,
+	// Object-space AABB minimum (xyz) and enclosing sphere radius (w). The sphere center is `aabb_min + aabb_extent * 0.5`.
+	bounds_min_radius: vec4f,
+	// Object-space AABB extent (xyz) and caster radius (w).
+	bounds_extent_caster: vec4f,
 	first_meshlet: u32,
 	meshlet_count: u32,
+	// First entry of this level's meshlets in `vertex_indices` and `meshlet_vertices`.
+	first_vertex_index: u32,
+	// First triangle of this level's meshlets in `meshlet_triangles`.
+	first_triangle: u32,
 	// The level's first vertex in the vertex attribute buffers.
 	vertex_base: u32,
-	// Object-space radius of the largest part of the level that casts a shadow as one object: the sphere's own, or one
-	// copy's for a merged mesh, whose sphere spans many copies. Cascades that skip small casters measure it.
-	caster_radius: f32,
 	// Estimated largest distance, in object-space units, between the level's surface and full detail.
 	error: f32,
 	// The record of the primitive's next coarser level, which is always resident, or `NO_COARSER_LEVEL`.
 	coarser: u32,
-	padding: vec2u,
+	padding: u32,
+}
+
+// Returns the object-space bounding sphere (`xyz` center, `w` radius) of `lod`.
+lod_bounding_sphere: fn (lod: PrimitiveLod) -> vec4f {
+	return vec4f(
+		lod.bounds_min_radius.x + lod.bounds_extent_caster.x * 0.5,
+		lod.bounds_min_radius.y + lod.bounds_extent_caster.y * 0.5,
+		lod.bounds_min_radius.z + lod.bounds_extent_caster.z * 0.5,
+		lod.bounds_min_radius.w
+	);
+}
+
+// Returns the object-space AABB minimum of `lod`.
+lod_aabb_min: fn (lod: PrimitiveLod) -> vec3f {
+	return vec3f(lod.bounds_min_radius.x, lod.bounds_min_radius.y, lod.bounds_min_radius.z);
+}
+
+// Returns the object-space AABB extent of `lod`.
+lod_aabb_extent: fn (lod: PrimitiveLod) -> vec3f {
+	return vec3f(lod.bounds_extent_caster.x, lod.bounds_extent_caster.y, lod.bounds_extent_caster.z);
 }
 
 // `PrimitiveLod::coarser` of a primitive's coarsest level, of a merged mesh, and of geometry with one level.
 NO_COARSER_LEVEL: const u32 = 4294967295;
 
-// One meshlet of a detail level. The offsets are absolute positions in the vertex-index and meshlet triangle buffers.
-// `counts` holds the vertex count in bits 0-7 and the triangle count in bits 8-15. `cone` holds the normal cone's
-// object-space axis as three SNORM8 components in bits 0-23 and its cutoff as SNORM8 in bits 24-31; a cutoff of 127
-// never culls. `bounds` holds the bounding sphere as UNORM16 values relative to its level's sphere: center x and y in
-// `bounds.x`, center z and radius in `bounds.y`, each low half first. A center component `c` decodes to
-// `level_center + (c / 65535 * 2 - 1) * level_radius` and the radius `r` to `r / 65535 * level_radius`.
+// One meshlet of a detail level (16 bytes, one 128-bit load).
+// `vertex_info`: relative vertex-index offset (bits 0-17), vertex count (bits 18-24), `MESHLET_LOCAL_VERTICES` (bit 25),
+// and low 6 bits of the 12-bit quantized bounding-sphere radius (bits 26-31).
+// `triangle_info`: relative triangle offset (bits 0-18), triangle count (bits 19-25), and high 6 bits of the 12-bit
+// quantized bounding-sphere radius (bits 26-31).
+// `cone`: normal cone object-space axis as three SNORM8 components in bits 0-23 and cutoff as SNORM8 in bits 24-31;
+// a cutoff of 127 never culls.
+// `bounds`: bounding sphere center within the level's AABB as 11/11/10-bit UNORM: x (bits 0-10), y (bits 11-21), z (bits 22-31).
 Meshlet: struct {
-	vertex_index_offset: u32,
-	triangle_offset: u32,
-	counts: u32,
+	vertex_info: u32,
+	triangle_info: u32,
 	cone: u32,
-	bounds: vec2u,
+	bounds: u32,
+}
+
+meshlet_vertex_index_offset: fn (lod: PrimitiveLod, meshlet: Meshlet) -> u32 {
+	return lod.first_vertex_index + (meshlet.vertex_info & 262143);
+}
+
+meshlet_triangle_offset: fn (lod: PrimitiveLod, meshlet: Meshlet) -> u32 {
+	return lod.first_triangle + (meshlet.triangle_info & 524287);
+}
+
+meshlet_vertex_count: fn (meshlet: Meshlet) -> u32 {
+	return (meshlet.vertex_info >> 18) & 127;
+}
+
+meshlet_triangle_count: fn (meshlet: Meshlet) -> u32 {
+	return (meshlet.triangle_info >> 19) & 127;
+}
+
+// Packs vertex count (bits 0-7), triangle count (bits 8-15), and `MESHLET_LOCAL_VERTICES` (bit 16) for workgroup cache.
+meshlet_packed_counts: fn (meshlet: Meshlet) -> u32 {
+	let local_flag: u32 = ((meshlet.vertex_info >> 25) & 1) << 16;
+	return meshlet_vertex_count(meshlet) | (meshlet_triangle_count(meshlet) << 8) | local_flag;
 }
 
 // Masks the `PrimitiveLod` index out of `MeshInstance::level`.
@@ -94,75 +140,74 @@ WORK_RANGES: const u32 = 10;
 // The words that hold the ranges at the start of the work buffer, before the first work item.
 WORK_HEADER: const u32 = 20;
 
-// One vertex of a meshlet, stored in the meshlet's own order (16 bytes, 128-bit aligned) so mesh stages and material
-// evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or separate attribute streams.
-// `position` holds the object-space position as UNORM16 components within the level's sphere: x and y in
-// `position.x`, low half first, and z in the low half of `position.y`. `uv` is the vertex's UV, and `normal` is its
-// octahedrally encoded unit normal.
+// One vertex of a meshlet, stored in the meshlet's own order (12 bytes, 4-byte aligned, zero wasted bits) so mesh
+// stages and material evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or separate
+// attribute streams.
+// `packed_lo`: 14-bit `pos_x` (0-13), 14-bit `pos_y` (14-27), low 4 bits of 14-bit `pos_z` (28-31).
+// `packed_hi`: high 10 bits of `pos_z` (0-9), 11-bit octahedral `normal.x` (10-20), 11-bit octahedral `normal.y` (21-31).
+// `uv`: half-float texture coordinates.
 MeshletVertex: struct {
-	position: vec2u,
+	packed_lo: u32,
+	packed_hi: u32,
 	uv: vec2f16,
-	normal: vec2u16,
 }
 
-// `Meshlet::counts` flag of a meshlet whose vertices are in the meshlet vertex buffer.
-MESHLET_LOCAL_VERTICES: const u32 = 65536;
+// `Meshlet::vertex_info` flag of a meshlet whose vertices are in the meshlet vertex buffer (bit 25).
+MESHLET_LOCAL_VERTICES: const u32 = 33554432;
+// Bit 16 of `meshlet_packed_counts` cached in mesh-stage TGSM.
+CACHED_LOCAL_VERTICES: const u32 = 65536;
 
-// Returns the object-space position a meshlet vertex stores within `sphere` (`xyz` center, `w` radius).
-meshlet_vertex_position_in_sphere: fn (vertex: MeshletVertex, sphere: vec4f) -> vec3f {
-	let quantized: vec3f = vec3f(
-		f32(vertex.position.x & 65535),
-		f32(vertex.position.x >> 16),
-		f32(vertex.position.y & 65535)
-	) / 65535.0;
-	let center: vec3f = vec3f(sphere.x, sphere.y, sphere.z);
-	return center + (quantized * 2.0 - vec3f(1.0, 1.0, 1.0)) * sphere.w;
-}
-
-// Returns the object-space position a meshlet vertex stores within its level's sphere.
-meshlet_vertex_position: fn (vertex: MeshletVertex, level: PrimitiveLod) -> vec3f {
-	return meshlet_vertex_position_in_sphere(vertex, level.bounding_sphere);
-}
-
-// Returns the raw UNORM16 coordinates [0..65535] stored by a quantized meshlet vertex for multiplication by an
-// `entry_mvp(..., local_vertices = true)` matrix that already folds the bounding-sphere scale and offset.
+// Returns the raw 14-bit coordinates [0..16383] stored by a quantized meshlet vertex for multiplication by an
+// `entry_mvp(..., local_vertices = true)` matrix that already folds the AABB scale and offset.
 meshlet_vertex_raw_position: fn (vertex: MeshletVertex) -> vec3f {
 	return vec3f(
-		f32(vertex.position.x & 65535),
-		f32(vertex.position.x >> 16),
-		f32(vertex.position.y & 65535)
+		f32(vertex.packed_lo & 16383),
+		f32((vertex.packed_lo >> 14) & 16383),
+		f32((vertex.packed_lo >> 28) | ((vertex.packed_hi & 1023) << 4))
 	);
+}
+
+// Returns the object-space position a meshlet vertex stores within `[aabb_min, aabb_min + aabb_extent]`.
+meshlet_vertex_position_in_aabb: fn (vertex: MeshletVertex, aabb_min: vec3f, aabb_extent: vec3f) -> vec3f {
+	return aabb_min + (meshlet_vertex_raw_position(vertex) / 16383.0) * aabb_extent;
+}
+
+// Expands the 11-bit octahedral normal packed in `vertex` to the UNORM16 pair `decode_octahedral_normal` expects.
+meshlet_vertex_normal: fn (vertex: MeshletVertex) -> vec2u16 {
+	let nx: u32 = (vertex.packed_hi >> 10) & 2047;
+	let ny: u32 = vertex.packed_hi >> 21;
+	return vec2u16((nx << 5) | (nx >> 6), (ny << 5) | (ny >> 6));
 }
 
 // Composes `view_projection * model` once per meshlet entry so vertex threads run a single `mat4f * vec4f` instead of
 // loading `View` and multiplying two matrices per vertex. When `local_vertices` is true, also folds the quantized
-// UNORM16 -> bounding-sphere transform `(sphere.xyz - sphere.w) + raw * (2 * sphere.w / 65535)` into the matrix.
-entry_mvp: fn (view_projection: mat4f, model: mat4x3f, sphere: vec4f, local_vertices: bool) -> mat4f {
+// 14-bit UNORM -> AABB transform `aabb_min + raw * (aabb_extent / 16383)` into the matrix.
+entry_mvp: fn (view_projection: mat4f, model: mat4x3f, aabb_min: vec3f, aabb_extent: vec3f, local_vertices: bool) -> mat4f {
 	let c0: vec4f = view_projection * vec4f(model[0].x, model[0].y, model[0].z, 0.0);
 	let c1: vec4f = view_projection * vec4f(model[1].x, model[1].y, model[1].z, 0.0);
 	let c2: vec4f = view_projection * vec4f(model[2].x, model[2].y, model[2].z, 0.0);
 	let c3: vec4f = view_projection * vec4f(model[3].x, model[3].y, model[3].z, 1.0);
 	when local_vertices {
 		true => {
-			let step: f32 = (2.0 * sphere.w) / 65535.0;
-			let ox: f32 = sphere.x - sphere.w;
-			let oy: f32 = sphere.y - sphere.w;
-			let oz: f32 = sphere.z - sphere.w;
-			c3 = c3 + c0 * ox + c1 * oy + c2 * oz;
-			c0 = c0 * step;
-			c1 = c1 * step;
-			c2 = c2 * step;
+			c3 = c3 + c0 * aabb_min.x + c1 * aabb_min.y + c2 * aabb_min.z;
+			c0 = c0 * (aabb_extent.x / 16383.0);
+			c1 = c1 * (aabb_extent.y / 16383.0);
+			c2 = c2 * (aabb_extent.z / 16383.0);
 		}
 		false => {}
 	}
 	return mat4f(c0, c1, c2, c3);
 }
 
-// Returns whether an instance whose `MeshInstance::level` word is `instance_level` draws a meshlet whose `Meshlet::counts` word is
-// `meshlet_counts` from the meshlet vertex buffer. A deformed instance never does: its vertices are its own, which
-// skinning or displacement wrote this frame.
-draws_local_vertices: fn (instance_level: u32, meshlet_counts: u32) -> bool {
-	return (meshlet_counts & MESHLET_LOCAL_VERTICES) != 0 && (instance_level & MESH_INSTANCE_FLAG_DEFORMED) == 0;
+// Returns whether an instance whose `MeshInstance::level` word is `instance_level` draws a meshlet whose
+// `Meshlet::vertex_info` word is `meshlet_vertex_info` from the meshlet vertex buffer.
+draws_local_vertices: fn (instance_level: u32, meshlet_vertex_info: u32) -> bool {
+	return (meshlet_vertex_info & MESHLET_LOCAL_VERTICES) != 0 && (instance_level & MESH_INSTANCE_FLAG_DEFORMED) == 0;
+}
+
+// Same as `draws_local_vertices` but reading the packed workgroup cache word from `meshlet_packed_counts`.
+draws_cached_local_vertices: fn (instance_level: u32, packed_counts: u32) -> bool {
+	return (packed_counts & CACHED_LOCAL_VERTICES) != 0 && (instance_level & MESH_INSTANCE_FLAG_DEFORMED) == 0;
 }
 
 // Returns the first vertex of an instance whose `MeshInstance::level` word is `instance_level`: its own deformed range,

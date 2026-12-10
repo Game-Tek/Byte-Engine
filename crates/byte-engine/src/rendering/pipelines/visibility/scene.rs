@@ -80,6 +80,8 @@ pub(crate) struct RenderSkin {
 	pub(crate) source_vertex_offset: u32,
 	pub(crate) vertex_count: u32,
 	pub(crate) skeleton_node_count: u32,
+	pub(crate) bounds_min: [f32; 3],
+	pub(crate) bounds_extent: [f32; 3],
 }
 
 /// The `OwnVertices` enum follows a deformed instance's own range of the resident vertex streams: a skinned instance

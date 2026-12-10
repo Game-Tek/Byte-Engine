@@ -187,10 +187,11 @@ guards both.
 A mesh thread used to reach its vertex in two steps: the meshlet's vertex
 index, then the position that index names. With
 `GeometryCapacity::meshlet_vertices` on, which is the default, the loader also
-writes each meshlet's vertices in the meshlet's own order, as one
-`ShaderMeshletVertex` for each vertex index: the position, rounded to 16 bits
-within the level's sphere, the UV, and the octahedral normal. A mesh thread
-then reads its vertex directly, and a meshlet's vertices lie in a row.
+writes each meshlet's vertices in the meshlet's own order, as one 12-byte
+`ShaderMeshletVertex` for each vertex index: the position (14 bits per axis
+within the level's AABB), the octahedral normal (11 bits per axis), and the
+half-float UV. A mesh thread then reads its vertex directly, and a meshlet's
+vertices lie in a row.
 
 `write_meshlet_vertices`, in `geometry/prepare.rs`, fills the stream from the
 prepared mesh's other streams, so resource and generated meshes both

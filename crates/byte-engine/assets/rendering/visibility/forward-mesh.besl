@@ -32,7 +32,8 @@ cached_mvp: workgroup<mat4f, 8>;
 // read them from TGSM.
 cached_instance: workgroup<u32, 8>;
 cached_model: workgroup<mat4x3f, 8>;
-cached_sphere: workgroup<vec4f, 8>;
+cached_aabb_min: workgroup<vec3f, 8>;
+cached_aabb_extent: workgroup<vec3f, 8>;
 // Precomputed vertex NDC coordinates and 7-bit clip outcodes (1,152 B vs 2,048 B for vec4f clip) so triangle threads
 // cull without repeating 1/w divisions or frustum plane compares per triangle.
 cached_ndc: workgroup<vec2f, 128>;
@@ -104,16 +105,17 @@ main: fn(scene: Scene) -> void {
 			let level: PrimitiveLod = scene.primitive_lods[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
 			let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
 			let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
-			let is_local: bool = draws_local_vertices(mesh_instance.level, meshlet.counts);
+			let is_local: bool = draws_local_vertices(mesh_instance.level, meshlet.vertex_info);
 			cached_mesh_level[thread] = mesh_instance.level;
 			cached_vertex_base[thread] = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, level.vertex_base);
-			cached_primitive_offset[thread] = meshlet.vertex_index_offset;
-			cached_triangle_offset[thread] = meshlet.triangle_offset;
-			cached_meshlet_counts[thread] = meshlet.counts;
-			cached_mvp[thread] = entry_mvp(view_projection, mesh_instance.model, level.bounding_sphere, is_local);
+			cached_primitive_offset[thread] = meshlet_vertex_index_offset(level, meshlet);
+			cached_triangle_offset[thread] = meshlet_triangle_offset(level, meshlet);
+			cached_meshlet_counts[thread] = meshlet_packed_counts(meshlet);
+			cached_mvp[thread] = entry_mvp(view_projection, mesh_instance.model, lod_aabb_min(level), lod_aabb_extent(level), is_local);
 			cached_instance[thread] = instance_index;
 			cached_model[thread] = mesh_instance.model;
-			cached_sphere[thread] = level.bounding_sphere;
+			cached_aabb_min[thread] = lod_aabb_min(level);
+			cached_aabb_extent[thread] = lod_aabb_extent(level);
 		}
 		false => {}
 	}
@@ -178,12 +180,12 @@ main: fn(scene: Scene) -> void {
 			// The model-space position, normal, and UV the varyings carry.
 			let model_position: vec3f = vec3f(0.0, 0.0, 0.0);
 			let encoded_normal: vec2u16 = vec2u16(0, 0);
-			when draws_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot]) {
+			when draws_cached_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot]) {
 				true => {
 					let local: MeshletVertex = scene.meshlet_vertices[meshlet_vertex];
 					vertex_position = meshlet_vertex_raw_position(local);
-					model_position = meshlet_vertex_position_in_sphere(local, cached_sphere[vertex_slot]);
-					encoded_normal = local.normal;
+					model_position = meshlet_vertex_position_in_aabb(local, cached_aabb_min[vertex_slot], cached_aabb_extent[vertex_slot]);
+					encoded_normal = meshlet_vertex_normal(local);
 					vertex_uv = local.uv;
 				}
 				false => {

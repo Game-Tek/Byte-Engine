@@ -46,10 +46,10 @@ use lod::ResidentLods;
 use crate::rendering::resources::loading::{BufferRegion, Loader};
 
 /// Byte strides of the compact bind-pose streams consumed by GPU skinning.
-pub(crate) const SKINNING_POSITION_STRIDE: usize = std::mem::size_of::<[f32; 3]>();
-pub(crate) const SKINNING_NORMAL_STRIDE: usize = std::mem::size_of::<[f32; 3]>();
+pub(crate) const SKINNING_POSITION_STRIDE: usize = std::mem::size_of::<[u32; 2]>();
+pub(crate) const SKINNING_NORMAL_STRIDE: usize = std::mem::size_of::<RuntimeVertexNormal>();
 pub(crate) const SKINNING_JOINTS_STRIDE: usize = std::mem::size_of::<[u16; 4]>();
-pub(crate) const SKINNING_WEIGHTS_STRIDE: usize = std::mem::size_of::<[f32; 4]>();
+pub(crate) const SKINNING_WEIGHTS_STRIDE: usize = std::mem::size_of::<u32>();
 
 /// The `GeometryCapacity` struct sizes the scene-wide geometry buffers that every resident mesh is appended to.
 ///
@@ -74,9 +74,9 @@ pub struct GeometryCapacity {
 	pub levels: u32,
 	/// Bind-pose vertices of meshes that use GPU skinning.
 	pub skinning_vertices: u32,
-	/// Whether every meshlet also stores its vertices' positions and UVs in its own order, 12 bytes for each vertex
-	/// index, so drawing a meshlet reads them in a row. It trades that memory for draw time. Positions there are
-	/// rounded to 16 bits within their detail level's bounds; shading and rays keep the exact vertices.
+	/// Whether every meshlet also stores its vertices in its own order, 12 bytes per vertex index (14-bit AABB
+	/// position, 11-bit octahedral normal, and half-float UV), so mesh stages and material evaluation read them
+	/// contiguously. Deformed instances and rays keep reading the indexed vertices.
 	pub meshlet_vertices: bool,
 }
 
@@ -395,6 +395,9 @@ pub(crate) struct ResidentPrimitive {
 	/// First vertex in the compact bind-pose skinning buffers, once resident.
 	pub(crate) skinning_source_vertex_offset: Option<u32>,
 	pub(crate) skinning_vertex_count: u32,
+	/// Bind-pose object-space AABB minimum and extent for decoding quantized skinning rest positions.
+	pub(crate) skinning_bounds_min: [f32; 3],
+	pub(crate) skinning_bounds_extent: [f32; 3],
 	/// The primitive's skin binding, as an index into its mesh's [`MeshData::skins`].
 	pub(crate) skin: Option<u32>,
 }
@@ -431,10 +434,10 @@ pub(crate) struct GeometryHandles {
 	/// structures and hit shaders read. Present only when the pipeline traces rays.
 	pub(crate) flat_triangle_indices: Option<ghi::BufferHandle<[[u16; 3]]>>,
 	/// Bind-pose attributes packed only for primitives that participate in GPU skinning.
-	pub(crate) skinning_rest_positions: ghi::BufferHandle<[[f32; 3]]>,
-	pub(crate) skinning_rest_normals: ghi::BufferHandle<[[f32; 3]]>,
+	pub(crate) skinning_rest_positions: ghi::BufferHandle<[[u32; 2]]>,
+	pub(crate) skinning_rest_normals: ghi::BufferHandle<[RuntimeVertexNormal]>,
 	pub(crate) skinning_joints: ghi::BufferHandle<[[u16; 4]]>,
-	pub(crate) skinning_weights: ghi::BufferHandle<[[f32; 4]]>,
+	pub(crate) skinning_weights: ghi::BufferHandle<[u32]>,
 	/// The free elements of every stream, which the loader takes mesh ranges from and the render thread takes posed
 	/// skinned instance vertices from.
 	pub(crate) ranges: Arc<Mutex<GeometryRanges>>,

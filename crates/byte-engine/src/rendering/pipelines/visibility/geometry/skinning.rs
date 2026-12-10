@@ -36,7 +36,7 @@ pub(crate) enum SkinningPaletteKind {
 
 /// The `SkinningDispatch` struct identifies one active primitive instance and its palette range; it is also the push constant.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct SkinningDispatch {
 	pub(crate) source_vertex_base: u32,
 	pub(crate) destination_vertex_base: u32,
@@ -46,6 +46,12 @@ pub(crate) struct SkinningDispatch {
 	pub(crate) palette_kind: u32,
 	/// `1` when the destination range holds last frame's deformed positions; `0` writes zero delta.
 	pub(crate) previous_valid: u32,
+	pub(crate) bounds_min_x: f32,
+	pub(crate) bounds_min_y: f32,
+	pub(crate) bounds_min_z: f32,
+	pub(crate) bounds_extent_x: f32,
+	pub(crate) bounds_extent_y: f32,
+	pub(crate) bounds_extent_z: f32,
 }
 
 /// The `SkinningPass` struct owns the frame-local palettes that pose every animated instance's vertices.
@@ -263,16 +269,22 @@ mod tests {
 
 	fn write_dispatch(push_constant: &mut Buffer, dispatch: SkinningDispatch) {
 		for (field, value) in [
-			("source_vertex_base", dispatch.source_vertex_base),
-			("destination_vertex_base", dispatch.destination_vertex_base),
-			("palette_base", dispatch.palette_base),
-			("palette_count", dispatch.palette_count),
-			("vertex_count", dispatch.vertex_count),
-			("palette_kind", dispatch.palette_kind),
-			("previous_valid", dispatch.previous_valid),
+			("source_vertex_base", Value::U32(dispatch.source_vertex_base)),
+			("destination_vertex_base", Value::U32(dispatch.destination_vertex_base)),
+			("palette_base", Value::U32(dispatch.palette_base)),
+			("palette_count", Value::U32(dispatch.palette_count)),
+			("vertex_count", Value::U32(dispatch.vertex_count)),
+			("palette_kind", Value::U32(dispatch.palette_kind)),
+			("previous_valid", Value::U32(dispatch.previous_valid)),
+			("bounds_min_x", Value::F32(dispatch.bounds_min_x)),
+			("bounds_min_y", Value::F32(dispatch.bounds_min_y)),
+			("bounds_min_z", Value::F32(dispatch.bounds_min_z)),
+			("bounds_extent_x", Value::F32(dispatch.bounds_extent_x)),
+			("bounds_extent_y", Value::F32(dispatch.bounds_extent_y)),
+			("bounds_extent_z", Value::F32(dispatch.bounds_extent_z)),
 		] {
 			push_constant
-				.write(field, Value::U32(value))
+				.write(field, value)
 				.expect("Failed to write skinning push constant.");
 		}
 	}
@@ -311,7 +323,10 @@ mod tests {
 	#[test]
 	fn skinning_host_types_match_besl_buffer_layouts() {
 		set_layouts::assert_strides(&[
+			(set_layouts::SKINNING, "source_positions", std::mem::size_of::<[u32; 2]>()),
+			(set_layouts::SKINNING, "source_normals", std::mem::size_of::<[u16; 2]>()),
 			(set_layouts::SKINNING, "source_joints", std::mem::size_of::<[u16; 4]>()),
+			(set_layouts::SKINNING, "source_weights", std::mem::size_of::<u32>()),
 			(
 				set_layouts::SKINNING,
 				"matrix_palette",
@@ -330,7 +345,7 @@ mod tests {
 				std::mem::size_of::<ghi::pod::Vec3f16>(),
 			),
 		]);
-		assert_eq!(std::mem::size_of::<SkinningDispatch>(), 28);
+		assert_eq!(std::mem::size_of::<SkinningDispatch>(), 52);
 		let pipeline = include_str!("../../../../../assets/rendering/visibility/skinning.pipeline");
 		assert!(
 			pipeline.contains(&format!("\"size\":{}", std::mem::size_of::<SkinningDispatch>())),
@@ -403,10 +418,23 @@ mod tests {
 		let mut buffers = skinning_buffers(&program);
 		let mut push_constant = program.push_constant_buffer();
 		let [positions, normals, joints, weights, palette, ..] = &mut buffers;
-		positions.write(1, Value::Vec3F([1.0, 1.0, 1.0])).expect("source position");
-		normals.write(1, Value::Vec3F([0.0, 0.0, 1.0])).expect("source normal");
+		let bounds_min = [0.0, 0.0, 0.0];
+		let bounds_extent = [2.0, 2.0, 2.0];
+		positions
+			.write(
+				1,
+				Value::Vec2U(super::super::prepare::encode_position_21_21_22(
+					[1.0, 1.0, 1.0],
+					bounds_min,
+					bounds_extent,
+				)),
+			)
+			.expect("source position");
+		normals.write(1, Value::Vec2U16(encoded([0.0, 0.0, 1.0]))).expect("source normal");
 		joints.write(1, Value::Vec4U16([0, 1, 0, 0])).expect("source joints");
-		weights.write(1, Value::Vec4F([0.5, 0.5, 0.0, 0.0])).expect("source weights");
+		weights
+			.write(1, Value::U32(super::super::prepare::encode_skinning_weights([0.5, 0.5, 0.0, 0.0])))
+			.expect("source weights");
 		write_translation_matrix(palette, 1, [2.0, 0.0, 0.0]);
 		write_translation_matrix(palette, 2, [0.0, 4.0, 0.0]);
 		// Pre-fill the destination slot with stale data; first frame (`previous_valid = 0`) must still write zero delta.
@@ -423,12 +451,20 @@ mod tests {
 				vertex_count: 1,
 				palette_kind: SkinningPaletteKind::Matrix as u32,
 				previous_valid: 0,
+				bounds_min_x: bounds_min[0],
+				bounds_min_y: bounds_min[1],
+				bounds_min_z: bounds_min[2],
+				bounds_extent_x: bounds_extent[0],
+				bounds_extent_y: bounds_extent[1],
+				bounds_extent_z: bounds_extent[2],
 			},
 		);
 
 		run_skinning(&program, &mut buffers, &mut push_constant);
 
-		assert_eq!(read_position(&buffers, 2), [2.0, 3.0, 1.0]);
+		for (actual, expected) in read_position(&buffers, 2).into_iter().zip([2.0, 3.0, 1.0]) {
+			assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+		}
 		assert_eq!(read_normal(&buffers, 2), encoded([0.0, 0.0, 1.0]));
 		assert_eq!(read_delta(&buffers, 2), [0.0, 0.0, 0.0]);
 
@@ -438,7 +474,9 @@ mod tests {
 			.write("previous_valid", Value::U32(1))
 			.expect("skinning previous_valid");
 		run_skinning(&program, &mut buffers, &mut push_constant);
-		assert_eq!(read_position(&buffers, 2), [2.0, 4.0, 1.0]);
+		for (actual, expected) in read_position(&buffers, 2).into_iter().zip([2.0, 4.0, 1.0]) {
+			assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+		}
 		assert_eq!(read_delta(&buffers, 2), [0.0, -1.0, 0.0]);
 
 		// A still pose on the following frame writes an exact zero delta.
@@ -464,7 +502,9 @@ mod tests {
 			.expect("skinning destination");
 		run_skinning(&program, &mut buffers, &mut push_constant);
 
-		assert_eq!(read_position(&buffers, 3), [1.0, 1.0, 1.0]);
+		for (actual, expected) in read_position(&buffers, 3).into_iter().zip([1.0, 1.0, 1.0]) {
+			assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+		}
 	}
 
 	/// Demonstrates that rigid dual-quaternion blending preserves radius across an opposing joint twist.
@@ -475,14 +515,27 @@ mod tests {
 		let mut buffers = skinning_buffers(&program);
 		let mut push_constant = program.push_constant_buffer();
 		let [positions, normals, joints, weights, _, _, dual_quaternion_palette, _, _] = &mut buffers;
+		let bounds_min = [-1.0, 0.0, -1.0];
+		let bounds_extent = [2.0, 2.0, 2.0];
 		positions
-			.write(0, Value::Vec3F([0.0, 1.0, 0.0]))
+			.write(
+				0,
+				Value::Vec2U(super::super::prepare::encode_position_21_21_22(
+					[0.0, 1.0, 0.0],
+					bounds_min,
+					bounds_extent,
+				)),
+			)
 			.expect("twist source position");
-		normals.write(0, Value::Vec3F([0.0, 1.0, 0.0])).expect("twist source normal");
+		normals
+			.write(0, Value::Vec2U16(encoded([0.0, 1.0, 0.0])))
+			.expect("twist source normal");
 		joints
 			.write(0, Value::Vec4U16([0, 1, u16::MAX, u16::MAX]))
 			.expect("twist joints");
-		weights.write(0, Value::Vec4F([2.0, 2.0, 0.0, 0.0])).expect("twist weights");
+		weights
+			.write(0, Value::U32(super::super::prepare::encode_skinning_weights([2.0, 2.0, 0.0, 0.0])))
+			.expect("twist weights");
 		let sine = 3.0_f32.sqrt() * 0.5;
 		let cosine = 0.5;
 		let positive = dual_quaternion_from_rigid_transform(&AffineMatrix::from_columns([
@@ -515,13 +568,19 @@ mod tests {
 				vertex_count: 1,
 				palette_kind: SkinningPaletteKind::DualQuaternion as u32,
 				previous_valid: 0,
+				bounds_min_x: bounds_min[0],
+				bounds_min_y: bounds_min[1],
+				bounds_min_z: bounds_min[2],
+				bounds_extent_x: bounds_extent[0],
+				bounds_extent_y: bounds_extent[1],
+				bounds_extent_z: bounds_extent[2],
 			},
 		);
 
 		run_skinning(&program, &mut buffers, &mut push_constant);
 
 		for (actual, expected) in read_position(&buffers, 0).into_iter().zip([2.0, 1.0, 0.0]) {
-			math::assert_float_eq!(actual, expected);
+			assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
 		}
 		assert_eq!(read_normal(&buffers, 0), encoded([0.0, 1.0, 0.0]));
 	}

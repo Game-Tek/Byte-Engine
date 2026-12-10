@@ -147,6 +147,9 @@ pub(super) fn run_meshlet_task_workgroup(
 		0 => FIXTURE_LEVEL_INDEX,
 		level => coarser_level_record(level - 1),
 	};
+	let [lx, ly, lz, lr] = mesh.bounding_sphere;
+	let aabb_min = [lx - lr, ly - lr, lz - lr];
+	let aabb_extent = [lr * 2.0; 3];
 	for level in 0..=mesh.coarser_levels.len() {
 		let (error, meshlet_count, first_meshlet) = match level {
 			0 => (0.0, meshlet_count, FIXTURE_MESHLET_INDEX),
@@ -164,10 +167,10 @@ pub(super) fn run_meshlet_task_workgroup(
 			&mut primitive_lods,
 			record(level),
 			ShaderPrimitiveLod {
-				bounding_sphere: mesh.bounding_sphere,
+				bounds_min_radius: [aabb_min[0], aabb_min[1], aabb_min[2], lr],
+				bounds_extent_caster: [aabb_extent[0], aabb_extent[1], aabb_extent[2], caster_radius],
 				first_meshlet: first_meshlet as u32,
 				meshlet_count,
-				caster_radius,
 				error,
 				coarser,
 				..Default::default()
@@ -197,7 +200,9 @@ pub(super) fn run_meshlet_task_workgroup(
 			0,
 			mesh.counts,
 			center_radius,
-			mesh.bounding_sphere,
+			aabb_min,
+			aabb_extent,
+			lr,
 			[0.0, 0.0, 1.0],
 			cone_cutoff,
 		);
@@ -336,15 +341,16 @@ pub(super) fn write_fixture_level_caster(
 	meshlet_count: u32,
 	vertex_base: u32,
 ) {
+	let [cx, cy, cz, r] = bounding_sphere;
 	write_level(
 		primitive_lods,
 		FIXTURE_LEVEL_INDEX,
 		ShaderPrimitiveLod {
-			bounding_sphere,
+			bounds_min_radius: [cx - r, cy - r, cz - r, r],
+			bounds_extent_caster: [r * 2.0, r * 2.0, r * 2.0, caster_radius],
 			first_meshlet: FIXTURE_MESHLET_INDEX as u32,
 			meshlet_count,
 			vertex_base,
-			caster_radius,
 			..Default::default()
 		},
 	);
@@ -353,11 +359,13 @@ pub(super) fn write_fixture_level_caster(
 /// Writes `level` at `index` of a level record buffer.
 pub(super) fn write_level(primitive_lods: &mut Buffer, index: usize, level: ShaderPrimitiveLod) {
 	for (member, value) in [
-		("bounding_sphere", Value::Vec4F(level.bounding_sphere)),
+		("bounds_min_radius", Value::Vec4F(level.bounds_min_radius)),
+		("bounds_extent_caster", Value::Vec4F(level.bounds_extent_caster)),
 		("first_meshlet", Value::U32(level.first_meshlet)),
 		("meshlet_count", Value::U32(level.meshlet_count)),
+		("first_vertex_index", Value::U32(level.first_vertex_index)),
+		("first_triangle", Value::U32(level.first_triangle)),
 		("vertex_base", Value::U32(level.vertex_base)),
-		("caster_radius", Value::F32(level.caster_radius)),
 		("error", Value::F32(level.error)),
 		("coarser", Value::U32(level.coarser)),
 	] {
@@ -370,11 +378,10 @@ pub(super) fn write_level(primitive_lods: &mut Buffer, index: usize, level: Shad
 /// Writes `meshlet` at `index` of a meshlet buffer.
 pub(super) fn write_meshlet(meshlets: &mut Buffer, index: usize, meshlet: ShaderMeshletData) {
 	for (member, value) in [
-		("vertex_index_offset", Value::U32(meshlet.vertex_index_offset)),
-		("triangle_offset", Value::U32(meshlet.triangle_offset)),
-		("counts", Value::U32(meshlet.counts)),
+		("vertex_info", Value::U32(meshlet.vertex_info)),
+		("triangle_info", Value::U32(meshlet.triangle_info)),
 		("cone", Value::U32(meshlet.cone)),
-		("bounds", Value::Vec2U(meshlet.bounds)),
+		("bounds", Value::U32(meshlet.bounds)),
 	] {
 		meshlets
 			.write(Place::from(index).member(member), value)

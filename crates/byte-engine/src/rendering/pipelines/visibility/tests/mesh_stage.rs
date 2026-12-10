@@ -138,12 +138,14 @@ pub(super) fn assert_triangle_mesh_program(
 	// The level that holds the fixture's geometry is `level_steps` links from the one the instance names, and the payload
 	// names its record. The levels before it name the same meshlet over vertices that aren't the triangle's, within a
 	// sphere without extent, so a stage that drew the instance's own level would miss the triangle.
+	const LEVEL_MIN: [f32; 3] = [-2.0, -2.0, -2.0];
+	const LEVEL_EXTENT: [f32; 3] = [4.0, 4.0, 4.0];
 	let drawn_level = ShaderPrimitiveLod {
-		bounding_sphere: [0.0, 0.0, 0.0, 2.0],
+		bounds_min_radius: [LEVEL_MIN[0], LEVEL_MIN[1], LEVEL_MIN[2], 2.0],
+		bounds_extent_caster: [LEVEL_EXTENT[0], LEVEL_EXTENT[1], LEVEL_EXTENT[2], 2.0],
 		first_meshlet: FIXTURE_MESHLET_INDEX as u32,
 		meshlet_count: 1,
 		vertex_base: base_vertex,
-		caster_radius: 2.0,
 		..Default::default()
 	};
 	for step in 0..=view.level_steps {
@@ -151,7 +153,8 @@ pub(super) fn assert_triangle_mesh_program(
 			drawn_level
 		} else {
 			ShaderPrimitiveLod {
-				bounding_sphere: [0.0; 4],
+				bounds_min_radius: [0.0; 4],
+				bounds_extent_caster: [0.0; 4],
 				vertex_base: base_vertex + 3,
 				coarser: coarser_level_record(step as usize) as u32,
 				..drawn_level
@@ -166,7 +169,6 @@ pub(super) fn assert_triangle_mesh_program(
 	// The finer levels' vertices follow the triangle's and stay at the origin.
 	let vertex_count = base_vertex as usize + 6;
 	let mut positions = program.array_buffer(VERTEX_POSITIONS, vertex_count);
-	const LEVEL_SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 2.0];
 	let corners = [[-1.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, -1.0, 0.0]];
 	let mut meshlet_vertices = local_vertices.then(|| program.array_buffer(MESHLET_VERTICES, FIXTURE_TABLE_LENGTH));
 	for (index, position) in corners.into_iter().enumerate() {
@@ -176,10 +178,13 @@ pub(super) fn assert_triangle_mesh_program(
 			.write(base_vertex as usize + index, Value::Vec3F(indexed))
 			.expect("mesh vertex");
 		if let Some(meshlet_vertices) = &mut meshlet_vertices {
-			let vertex = ShaderMeshletVertex::new(position, LEVEL_SPHERE, [0; 4], [0; 2]);
+			let vertex = ShaderMeshletVertex::new(position, LEVEL_MIN, LEVEL_EXTENT, [0; 4], [0; 2]);
 			meshlet_vertices
-				.write(Place::from(index).member("position"), Value::Vec2U(vertex.position))
-				.expect("meshlet vertex");
+				.write(Place::from(index).member("packed_lo"), Value::U32(vertex.packed[0]))
+				.expect("meshlet vertex lo");
+			meshlet_vertices
+				.write(Place::from(index).member("packed_hi"), Value::U32(vertex.packed[1]))
+				.expect("meshlet vertex hi");
 		}
 	}
 	// A stage that passes no attributes reads no UVs, so its program keeps no UV binding.
@@ -200,9 +205,9 @@ pub(super) fn assert_triangle_mesh_program(
 			.expect("triangle index");
 	}
 	let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 1);
-	let mut meshlet = ShaderMeshletData::new(0, 0, [3, 1], [0.0; 4], LEVEL_SPHERE, [0.0, 0.0, 1.0], 2.0);
+	let mut meshlet = ShaderMeshletData::new(0, 0, [3, 1], [0.0; 4], LEVEL_MIN, LEVEL_EXTENT, 2.0, [0.0, 0.0, 1.0], 2.0);
 	if local_vertices {
-		meshlet.counts |= MESHLET_LOCAL_VERTICES;
+		meshlet = meshlet.with_local_vertices();
 	}
 	write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, meshlet);
 	let mut push_constant = program.push_constant_buffer();
@@ -283,8 +288,8 @@ pub(super) fn assert_triangle_mesh_program(
 		assert_rgba_close(
 			mesh_outputs.vertex_position(index).expect("mesh vertex output"),
 			expected,
-			// A meshlet vertex stores its position to 16 bits of its level's sphere.
-			if local_vertices { 0.0001 } else { 0.00001 },
+			// A meshlet vertex stores its position to 14 bits of its level's AABB.
+			if local_vertices { 0.0002 } else { 0.00001 },
 		);
 	}
 	// The fixture triangle winds clockwise in Y-up NDC (`FaceWinding::Clockwise`) as an identity model shows it.
@@ -329,7 +334,11 @@ pub(super) fn assert_triangle_mesh_program(
 			let Some(Value::Vec3F(written)) = written else {
 				panic!("The forward mesh stage wrote no world position for vertex {index}.");
 			};
-			assert_rgba_close([written[0], written[1], written[2], 1.0], [world[0], world[1], world[2], 1.0], 0.0001);
+			assert_rgba_close(
+				[written[0], written[1], written[2], 1.0],
+				[world[0], world[1], world[2], 1.0],
+				if local_vertices { 0.0002 } else { 0.00001 },
+			);
 		}
 	}
 	std::array::from_fn(|index| mesh_outputs.vertex_position(index).expect("mesh vertex output"))
@@ -464,7 +473,9 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 			first_triangle as u32,
 			[3, count as u8],
 			[0.0; 4],
-			[0.0, 0.0, 0.0, 2.0],
+			[-2.0, -2.0, -2.0],
+			[4.0, 4.0, 4.0],
+			2.0,
 			[0.0, 0.0, 1.0],
 			2.0,
 		);
@@ -607,7 +618,9 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			0,
 			[vertices.len() as u8, triangles.len() as u8],
 			[0.0; 4],
-			[0.0, 0.0, 0.0, 10.0],
+			[-10.0, -10.0, -10.0],
+			[20.0, 20.0, 20.0],
+			10.0,
 			[0.0, 0.0, 1.0],
 			2.0,
 		);

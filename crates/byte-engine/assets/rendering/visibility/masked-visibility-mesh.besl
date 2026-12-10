@@ -86,16 +86,16 @@ main: fn(scene: Scene) -> void {
 			let level: PrimitiveLod = scene.primitive_lods[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
 			let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
 			let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
-			let is_local: bool = draws_local_vertices(mesh_instance.level, meshlet.counts);
+			let is_local: bool = draws_local_vertices(mesh_instance.level, meshlet.vertex_info);
 			cached_mesh_level[thread] = mesh_instance.level;
 			cached_material[thread] = mesh_instance.material;
 			cached_vertex_base[thread] = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, level.vertex_base);
 			// The ID names the lane, so readers find the meshlet through the lane's work item.
 			cached_draw_key[thread] = visibility_draw_key(work, lane);
-			cached_primitive_offset[thread] = meshlet.vertex_index_offset;
-			cached_triangle_offset[thread] = meshlet.triangle_offset;
-			cached_meshlet_counts[thread] = meshlet.counts;
-			cached_mvp[thread] = entry_mvp(view_projection, mesh_instance.model, level.bounding_sphere, is_local);
+			cached_primitive_offset[thread] = meshlet_vertex_index_offset(level, meshlet);
+			cached_triangle_offset[thread] = meshlet_triangle_offset(level, meshlet);
+			cached_meshlet_counts[thread] = meshlet_packed_counts(meshlet);
+			cached_mvp[thread] = entry_mvp(view_projection, mesh_instance.model, lod_aabb_min(level), lod_aabb_extent(level), is_local);
 		}
 		false => {}
 	}
@@ -155,7 +155,7 @@ main: fn(scene: Scene) -> void {
 			// posed instance, each is looked up through its index.
 			let meshlet_vertex: u32 = cached_primitive_offset[vertex_slot] + thread - vertex_start;
 			let vertex_position: vec3f = vec3f(0.0, 0.0, 0.0);
-			when draws_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot]) {
+			when draws_cached_local_vertices(cached_mesh_level[vertex_slot], cached_meshlet_counts[vertex_slot]) {
 				true => {
 					let local: MeshletVertex = scene.meshlet_vertices[meshlet_vertex];
 					vertex_position = meshlet_vertex_raw_position(local);

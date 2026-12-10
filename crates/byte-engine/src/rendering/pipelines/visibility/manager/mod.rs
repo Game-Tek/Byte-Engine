@@ -1474,6 +1474,8 @@ impl VisibilityPipelineManager {
 						.expect("Skinned primitive has no GPU source range. The most likely cause is that skin streams were not uploaded with the mesh resource."),
 					vertex_count: primitive.skinning_vertex_count,
 					skeleton_node_count: mesh.skeleton_node_count,
+					bounds_min: primitive.skinning_bounds_min,
+					bounds_extent: primitive.skinning_bounds_extent,
 				}),
 				own_vertices: OwnVertices::Unallocated,
 				deformed_last_frame: false,
@@ -1908,6 +1910,12 @@ impl VisibilityPipelineManager {
 						vertex_count: skin.vertex_count,
 						palette_kind: kind as u32,
 						previous_valid: u32::from(previous_valid),
+						bounds_min_x: skin.bounds_min[0],
+						bounds_min_y: skin.bounds_min[1],
+						bounds_min_z: skin.bounds_min[2],
+						bounds_extent_x: skin.bounds_extent[0],
+						bounds_extent_y: skin.bounds_extent[1],
+						bounds_extent_z: skin.bounds_extent[2],
 					});
 					posed = true;
 				}

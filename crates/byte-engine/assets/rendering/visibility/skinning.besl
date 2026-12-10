@@ -9,6 +9,43 @@ push_constant: push_constant {
 	vertex_count: u32,
 	palette_kind: u32,
 	previous_valid: u32,
+	bounds_min_x: f32,
+	bounds_min_y: f32,
+	bounds_min_z: f32,
+	bounds_extent_x: f32,
+	bounds_extent_y: f32,
+	bounds_extent_z: f32,
+}
+
+// Decodes a 21/21/22-bit quantized position within the primitive's bind-pose AABB.
+decode_rest_position: fn(packed: vec2u, bounds_min: vec3f, bounds_extent: vec3f) -> vec3f {
+	let qx: f32 = f32(packed.x & 2097151) / 2097151.0;
+	let qy: f32 = f32((packed.x >> 21) | ((packed.y & 1023) << 11)) / 2097151.0;
+	let qz: f32 = f32(packed.y >> 10) / 4194303.0;
+	return bounds_min + vec3f(qx, qy, qz) * bounds_extent;
+}
+
+// Decodes an octahedral UNORM16 unit normal.
+decode_octahedral_normal: fn(encoded: vec2u16) -> vec3f {
+	let octahedral: vec2f = vec2f(f32(u32(encoded.x)), f32(u32(encoded.y))) * 0.00003051804379339284
+		- vec2f(1.0, 1.0);
+	let normal_z: f32 = 1.0 - abs(octahedral.x) - abs(octahedral.y);
+	let fold: f32 = max(0.0 - normal_z, 0.0);
+	return vec3f(
+		octahedral.x - (step(0.0, octahedral.x) * 2.0 - 1.0) * fold,
+		octahedral.y - (step(0.0, octahedral.y) * 2.0 - 1.0) * fold,
+		normal_z
+	);
+}
+
+// Decodes four UNORM8 joint weights packed into one u32.
+decode_weights: fn(packed: u32) -> vec4f {
+	return vec4f(
+		f32(packed & 255),
+		f32((packed >> 8) & 255),
+		f32((packed >> 16) & 255),
+		f32(packed >> 24)
+	) / 255.0;
 }
 
 safe_normalize: fn(value: vec3f, fallback: vec3f) -> vec3f {
@@ -110,10 +147,12 @@ main: fn (input: StageInput, skinning: Skinning) -> void {
 	}
 
 	let source_vertex_index: u32 = push_constant.source_vertex_base + local_vertex_index;
-	let source_position: vec3f = skinning.source_positions[source_vertex_index];
-	let source_normal: vec3f = skinning.source_normals[source_vertex_index];
+	let bounds_min: vec3f = vec3f(push_constant.bounds_min_x, push_constant.bounds_min_y, push_constant.bounds_min_z);
+	let bounds_extent: vec3f = vec3f(push_constant.bounds_extent_x, push_constant.bounds_extent_y, push_constant.bounds_extent_z);
+	let source_position: vec3f = decode_rest_position(skinning.source_positions[source_vertex_index], bounds_min, bounds_extent);
+	let source_normal: vec3f = decode_octahedral_normal(skinning.source_normals[source_vertex_index]);
 	let joints: vec4u16 = skinning.source_joints[source_vertex_index];
-	let weights: vec4f = skinning.source_weights[source_vertex_index];
+	let weights: vec4f = decode_weights(skinning.source_weights[source_vertex_index]);
 	let destination_vertex_index: u32 = push_constant.destination_vertex_base + local_vertex_index;
 	when push_constant.palette_count == 0
 		|| (weights.x > 0.0 && u32(joints.x) >= push_constant.palette_count)

@@ -21,20 +21,22 @@ use resource_management::resource::stream::StreamMut;
 use resource_management::types::{IndexStreamTypes, Stream, Streams, VertexSemantics};
 
 use super::{
-	GeometryCounts, ResidentPrimitive, MeshRanges, LodLoad, SKINNING_JOINTS_STRIDE, SKINNING_NORMAL_STRIDE,
-	SKINNING_POSITION_STRIDE, SKINNING_WEIGHTS_STRIDE,
+	GeometryCounts, ResidentPrimitive, MeshRanges, LodLoad, SKINNING_JOINTS_STRIDE, SKINNING_POSITION_STRIDE,
+	SKINNING_WEIGHTS_STRIDE,
 };
 use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
 use crate::rendering::pipelines::visibility::layout::{
 	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex, TRIANGLE_COUNT, VERTEX_COUNT,
-	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere,
+	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere_radius,
 };
 use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
 
 /// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
 const RESOURCE_MESHLET_STRIDE: usize = 52;
 const VERTEX_INDEX_STRIDE: usize = 2;
+const F32_VEC3_STRIDE: usize = 12;
+const F32_VEC4_STRIDE: usize = 16;
 const F32_UV_STRIDE: usize = 8;
 const F16_UV_STRIDE: usize = 4;
 /// Upload arena alignment that satisfies every backend's buffer-copy requirement.
@@ -69,6 +71,9 @@ pub(super) struct PreparedStreams {
 	pub(super) levels: Range<usize>,
 	/// Present when the pipeline keeps flat triangle lists for ray tracing.
 	pub(super) flat_triangles: Option<Range<usize>>,
+	/// Packed bind-pose skinning positions (21/21/22-bit) and UNORM8x4 weights for skinned primitives.
+	pub(super) skinning_positions: Range<usize>,
+	pub(super) skinning_weights: Range<usize>,
 }
 
 /// The `PreparedPrimitive` struct is one primitive's record and where its elements lie in the prepared streams.
@@ -135,6 +140,8 @@ impl PreparedMesh {
 			levels: take_range(&mut cursor, std::mem::size_of::<ShaderPrimitiveLod>()),
 			// A generated mesh is one primitive whose triangle list is already flat.
 			flat_triangles: flat_triangles.then(|| take_range(&mut cursor, indices.len() * VERTEX_INDEX_STRIDE)),
+			skinning_positions: cursor..cursor,
+			skinning_weights: cursor..cursor,
 		};
 		let mut staging = allocate_staging(&upload_staging, cursor).await?;
 		let backing = staging.bytes_mut();
@@ -185,7 +192,7 @@ impl PreparedMesh {
 			primitives: vec![PreparedPrimitive {
 				primitive: ResidentPrimitive {
 					lods: ResidentLods::single(meshlets.len() as u32, positions.len() as u32),
-					bounding_sphere: level.bounding_sphere,
+					bounding_sphere: level.bounding_sphere(),
 					vertex_count: positions.len() as u32,
 					flat_triangle_count,
 					..ResidentPrimitive::default()
@@ -361,22 +368,14 @@ impl PreparedMesh {
 		);
 		let bytes = self.staging.bytes_mut();
 
-		const MESHLET_STRIDE: usize = std::mem::size_of::<ShaderMeshletData>();
-		let records = &mut bytes[self.streams.meshlets.clone()][elements.meshlets.start as usize * MESHLET_STRIDE..]
-			[..elements.meshlets.len() * MESHLET_STRIDE];
-		for record in records.as_chunks_mut::<MESHLET_STRIDE>().0 {
-			// The lease keeps no alignment for the records, so each one is read and written as bytes.
-			let meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(record);
-			let meshlet = meshlet.placed(vertex_indices, triangles);
-			record.copy_from_slice(bytemuck::bytes_of(&meshlet));
-		}
-
 		const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
 		let records = &mut bytes[self.streams.levels.clone()][elements.levels.start as usize * LEVEL_STRIDE..]
 			[..elements.levels.len() * LEVEL_STRIDE];
 		for record in records.as_chunks_mut::<LEVEL_STRIDE>().0 {
 			let mut level: ShaderPrimitiveLod = bytemuck::pod_read_unaligned(record);
 			level.first_meshlet = level.first_meshlet.wrapping_add(meshlets);
+			level.first_vertex_index = level.first_vertex_index.wrapping_add(vertex_indices);
+			level.first_triangle = level.first_triangle.wrapping_add(triangles);
 			level.vertex_base = level.vertex_base.wrapping_add(vertices);
 			// A link inside the elements moves with them, and the one that leaves them names `coarsest`.
 			level.coarser = match level.coarser {
@@ -589,8 +588,8 @@ impl ResourcePlan {
 					.flatten()
 			};
 			vertex_sources[level] = [
-				source(vertex_stream(0), "position", SKINNING_POSITION_STRIDE)?,
-				source(vertex_stream(1), "normal", SKINNING_NORMAL_STRIDE)?,
+				source(vertex_stream(0), "position", F32_VEC3_STRIDE)?,
+				source(vertex_stream(1), "normal", F32_VEC3_STRIDE)?,
 				source(vertex_stream(2), "UV", uv_stride)?,
 				source(vertex_stream(3), "lightmap UV", F32_UV_STRIDE)?,
 			];
@@ -609,7 +608,7 @@ impl ResourcePlan {
 					.then(|| mesh.stream(Streams::LevelPositions, level as u8))
 					.flatten(),
 				"level position",
-				SKINNING_POSITION_STRIDE,
+				F32_VEC3_STRIDE,
 			)?;
 		}
 		let skinning = if skinned {
@@ -625,7 +624,7 @@ impl ResourcePlan {
 			let weights = require(VertexSemantics::Weights, "vertex-weight")?;
 			Some((
 				source(Some(joints), "joint-index", SKINNING_JOINTS_STRIDE)?,
-				source(Some(weights), "vertex-weight", SKINNING_WEIGHTS_STRIDE)?,
+				source(Some(weights), "vertex-weight", F32_VEC4_STRIDE)?,
 			))
 		} else {
 			None
@@ -634,7 +633,7 @@ impl ResourcePlan {
 
 		let vertices = counts.vertices as usize;
 		let streams = PreparedStreams {
-			positions: take_range(&mut cursor, vertices * SKINNING_POSITION_STRIDE),
+			positions: take_range(&mut cursor, vertices * F32_VEC3_STRIDE),
 			normals: take_range(&mut cursor, vertices * VERTEX_NORMAL_BUFFER_STRIDE as usize),
 			uvs: take_range(&mut cursor, vertices * VERTEX_UV_BUFFER_STRIDE as usize),
 			lightmap_uvs: take_range(&mut cursor, vertices * VERTEX_LIGHTMAP_UV_BUFFER_STRIDE as usize),
@@ -648,6 +647,8 @@ impl ResourcePlan {
 			levels: take_range(&mut cursor, counts.levels as usize * std::mem::size_of::<ShaderPrimitiveLod>()),
 			flat_triangles: (flat_triangles && !matches!(levels, PreparedLevels::Finer(_)))
 				.then(|| take_range(&mut cursor, flat_triangle_bound * 6)),
+			skinning_positions: take_range(&mut cursor, counts.skinning_vertices as usize * SKINNING_POSITION_STRIDE),
+			skinning_weights: take_range(&mut cursor, counts.skinning_vertices as usize * SKINNING_WEIGHTS_STRIDE),
 		};
 		Some(Self {
 			vertex_sources,
@@ -757,8 +758,8 @@ impl ResourcePlan {
 						// A level that adds no vertices has no slices.
 						continue;
 					};
-					let count = positions.len() / SKINNING_POSITION_STRIDE;
-					output[rebase(&streams.positions)][vertex * SKINNING_POSITION_STRIDE..][..positions.len()]
+					let count = positions.len() / F32_VEC3_STRIDE;
+					output[rebase(&streams.positions)][vertex * F32_VEC3_STRIDE..][..positions.len()]
 						.copy_from_slice(&source[positions]);
 					for (destination, normal) in output[rebase(&streams.normals)].as_chunks_mut::<4>().0[vertex..][..count]
 						.iter_mut()
@@ -810,10 +811,10 @@ impl ResourcePlan {
 					continue;
 				};
 				let count = primitive.lods[level].vertex_count as usize;
-				if level_positions.len() != count * SKINNING_POSITION_STRIDE {
+				if level_positions.len() != count * F32_VEC3_STRIDE {
 					log::error!(
 						"Mesh primitive {index} holds {} level positions for detail level {level}, not the {count} its metadata names. The most likely cause is inconsistent baked level position streams.",
-						level_positions.len() / SKINNING_POSITION_STRIDE
+						level_positions.len() / F32_VEC3_STRIDE
 					);
 					return None;
 				}
@@ -826,7 +827,7 @@ impl ResourcePlan {
 					vertex += count;
 					run
 				};
-				output[rebase(&streams.positions)][run * SKINNING_POSITION_STRIDE..][..level_positions.len()]
+				output[rebase(&streams.positions)][run * F32_VEC3_STRIDE..][..level_positions.len()]
 					.copy_from_slice(&source[level_positions]);
 				level_bases[level] = run as u32;
 			}
@@ -844,12 +845,25 @@ impl ResourcePlan {
 				const RUNTIME_MESHLET_STRIDE: usize = std::mem::size_of::<ShaderMeshletData>();
 				const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
 				let resource_records = source[records.clone()].as_chunks::<RESOURCE_MESHLET_STRIDE>().0;
-				// The level's sphere comes first, since each meshlet stores its sphere within it.
-				let bounding_sphere = level_sphere(sphere_around(
+				let vertex_base = level_bases[level];
+				let level_vertex_count = primitive.lods[level].vertex_count as usize;
+				let level_pos_chunks = &output[rebase(&streams.positions)].as_chunks::<F32_VEC3_STRIDE>().0
+					[vertex_base as usize..][..level_vertex_count];
+				let (aabb_min, aabb_extent, radius) = level_bounds(
+					level_pos_chunks
+						.iter()
+						.map(|bytes| [read_f32(bytes, 0), read_f32(bytes, 4), read_f32(bytes, 8)]),
 					resource_records.iter().map(|bytes| read_vec4(bytes, RESOURCE_SPHERE_OFFSET)),
-				));
+				);
 				for bytes in resource_records {
-					let record = read_resource_meshlet(bytes, vertex_index as u32, triangle as u32, bounding_sphere);
+					let record = read_resource_meshlet(
+						bytes,
+						(vertex_index - vertex_index_start) as u32,
+						(triangle - triangle_start) as u32,
+						aabb_min,
+						aabb_extent,
+						radius,
+					);
 					vertex_index += record.vertex_count() as usize;
 					triangle += record.triangle_count() as usize;
 					output[rebase(&streams.meshlets)][meshlet * RUNTIME_MESHLET_STRIDE..][..RUNTIME_MESHLET_STRIDE]
@@ -869,14 +883,20 @@ impl ResourcePlan {
 					.copy_from_slice(&source[vertex_indices.clone()]);
 				output[rebase(&streams.meshlet_triangles)][triangle_start * 3..][..triangles.len()]
 					.copy_from_slice(&source[triangles.clone()]);
-				let vertex_base = level_bases[level];
 				let record = ShaderPrimitiveLod {
-					bounding_sphere,
+					bounds_min_radius: [aabb_min[0], aabb_min[1], aabb_min[2], radius],
+					// A cluster mesh's sphere spans its copies, so cascades measure it by its largest copy instead.
+					bounds_extent_caster: [
+						aabb_extent[0],
+						aabb_extent[1],
+						aabb_extent[2],
+						primitive.caster_radius.unwrap_or(radius),
+					],
 					first_meshlet: first_meshlet as u32,
 					meshlet_count: (meshlet - first_meshlet) as u32,
+					first_vertex_index: vertex_index_start as u32,
+					first_triangle: triangle_start as u32,
 					vertex_base,
-					// A cluster mesh's sphere spans its copies, so cascades measure it by its largest copy instead.
-					caster_radius: primitive.caster_radius.unwrap_or(bounding_sphere[3]),
 					error: primitive.lods[level].error,
 					// Held levels follow one another from fine to coarse, so the next record is the next coarser
 					// level. The coarsest held one gets its link when the records are placed.
@@ -885,7 +905,7 @@ impl ResourcePlan {
 					} else {
 						NO_COARSER_LEVEL
 					},
-					padding: [0; 2],
+					padding: 0,
 				};
 				output[rebase(&streams.levels)][level_record * LEVEL_STRIDE..][..LEVEL_STRIDE]
 					.copy_from_slice(bytemuck::bytes_of(&record));
@@ -911,14 +931,47 @@ impl ResourcePlan {
 				}
 			}
 
+			let mut skinning_bounds_min = [0.0f32; 3];
+			let mut skinning_bounds_extent = [0.0f32; 3];
 			let skinning = match (primitive.skin, &self.skinning) {
 				(Some(_), Some((joints, weights))) if !held.is_empty() => {
 					let sources = &self.vertex_sources[0];
+					let raw_positions = slice(Streams::Vertices(VertexSemantics::Position), 0, &sources[0])?;
+					let raw_joints = slice(Streams::Vertices(VertexSemantics::Joints), 0, joints)?;
+					let raw_weights = slice(Streams::Vertices(VertexSemantics::Weights), 0, weights)?;
+					let count = primitive.vertex_count as usize;
+					let position_chunks = source[raw_positions].as_chunks::<F32_VEC3_STRIDE>().0;
+					let (min, extent) = aabb_from_points(
+						position_chunks
+							.iter()
+							.map(|bytes| [read_f32(bytes, 0), read_f32(bytes, 4), read_f32(bytes, 8)]),
+					);
+					skinning_bounds_min = min;
+					skinning_bounds_extent = extent;
+					let skin_offset = skinning_vertex as usize;
+					let pos_dst = &mut output[rebase(&streams.skinning_positions)]
+						.as_chunks_mut::<SKINNING_POSITION_STRIDE>()
+						.0[skin_offset..][..count];
+					for (dst, src) in pos_dst.iter_mut().zip(position_chunks) {
+						let position = [read_f32(src, 0), read_f32(src, 4), read_f32(src, 8)];
+						*dst = bytemuck::cast(encode_position_21_21_22(position, min, extent));
+					}
+					let weight_dst = &mut output[rebase(&streams.skinning_weights)]
+						.as_chunks_mut::<SKINNING_WEIGHTS_STRIDE>()
+						.0[skin_offset..][..count];
+					for (dst, src) in weight_dst.iter_mut().zip(source[raw_weights].as_chunks::<F32_VEC4_STRIDE>().0) {
+						let w = [read_f32(src, 0), read_f32(src, 4), read_f32(src, 8), read_f32(src, 12)];
+						*dst = encode_skinning_weights(w).to_le_bytes();
+					}
+					let pos_start = streams.skinning_positions.start + skin_offset * SKINNING_POSITION_STRIDE;
+					let weight_start = streams.skinning_weights.start + skin_offset * SKINNING_WEIGHTS_STRIDE;
+					let normal_stride = VERTEX_NORMAL_BUFFER_STRIDE as usize;
+					let normal_start = streams.normals.start + vertex_base as usize * normal_stride;
 					Some(SkinningCopy {
-						positions: slice(Streams::Vertices(VertexSemantics::Position), 0, &sources[0])?,
-						normals: slice(Streams::Vertices(VertexSemantics::Normal), 0, &sources[1])?,
-						joints: slice(Streams::Vertices(VertexSemantics::Joints), 0, joints)?,
-						weights: slice(Streams::Vertices(VertexSemantics::Weights), 0, weights)?,
+						positions: pos_start..pos_start + count * SKINNING_POSITION_STRIDE,
+						normals: normal_start..normal_start + count * normal_stride,
+						joints: raw_joints,
+						weights: weight_start..weight_start + count * SKINNING_WEIGHTS_STRIDE,
 					})
 				}
 				_ => None,
@@ -935,6 +988,8 @@ impl ResourcePlan {
 					flat_triangle_count: flat as u32 - flat_start,
 					skinning_source_vertex_offset: skinning.as_ref().map(|_| skinning_vertex),
 					skinning_vertex_count: skinning.as_ref().map_or(0, |_| primitive.vertex_count),
+					skinning_bounds_min,
+					skinning_bounds_extent,
 					skin: primitive.skin,
 				},
 				elements: MeshRanges {
@@ -1002,10 +1057,13 @@ fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
 	for level in 0..streams.levels.len() / LEVEL_STRIDE {
 		let level: ShaderPrimitiveLod =
 			bytemuck::pod_read_unaligned(&backing[streams.levels.start + level * LEVEL_STRIDE..][..LEVEL_STRIDE]);
+		let aabb_min = level.aabb_min();
+		let aabb_extent = level.aabb_extent();
 		for meshlet in level.first_meshlet..level.first_meshlet + level.meshlet_count {
 			let record = streams.meshlets.start + meshlet as usize * MESHLET_STRIDE;
 			let meshlet: ShaderMeshletData = bytemuck::pod_read_unaligned(&backing[record..][..MESHLET_STRIDE]);
-			for entry in meshlet.vertex_index_offset..meshlet.vertex_index_offset + meshlet.vertex_count() {
+			let first = level.first_vertex_index + meshlet.vertex_index_offset();
+			for entry in first..first + meshlet.vertex_count() {
 				let entry = entry as usize;
 				let index: [u8; VERTEX_INDEX_STRIDE] = bytemuck::pod_read_unaligned(
 					&backing[streams.vertex_indices.start + entry * VERTEX_INDEX_STRIDE..][..VERTEX_INDEX_STRIDE],
@@ -1018,7 +1076,7 @@ fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
 				let normal: [u16; 2] = bytemuck::pod_read_unaligned(
 					&backing[streams.normals.start + vertex * VERTEX_NORMAL_BUFFER_STRIDE as usize..][..4],
 				);
-				let local = ShaderMeshletVertex::new(position, level.bounding_sphere, uv, normal);
+				let local = ShaderMeshletVertex::new(position, aabb_min, aabb_extent, uv, normal);
 				backing[streams.meshlet_vertices.start + entry * VERTEX_STRIDE..][..VERTEX_STRIDE]
 					.copy_from_slice(bytemuck::bytes_of(&local));
 			}
@@ -1073,13 +1131,16 @@ const RESOURCE_SPHERE_OFFSET: usize = 4;
 const RESOURCE_CONE_CUTOFF_OFFSET: usize = 20;
 const RESOURCE_CONE_AXIS_OFFSET: usize = 36;
 
-/// Decodes one baked meshlet record into the runtime record whose indices start at `vertex_index_offset` and
-/// `triangle_offset`, with its sphere stored within `level_sphere`, without assuming the resource stream is aligned.
+/// Decodes one baked meshlet record into the runtime record whose relative indices start at `vertex_index_offset` and
+/// `triangle_offset`, with its sphere stored within the level's AABB and `level_radius`, without assuming the resource
+/// stream is aligned.
 fn read_resource_meshlet(
 	bytes: &[u8],
 	vertex_index_offset: u32,
 	triangle_offset: u32,
-	level_sphere: [f32; 4],
+	aabb_min: [f32; 3],
+	aabb_extent: [f32; 3],
+	level_radius: f32,
 ) -> ShaderMeshletData {
 	let [axis_x, axis_y, axis_z, _] = read_vec4(bytes, RESOURCE_CONE_AXIS_OFFSET);
 	let [.., cutoff] = read_vec4(bytes, RESOURCE_CONE_CUTOFF_OFFSET);
@@ -1088,7 +1149,9 @@ fn read_resource_meshlet(
 		triangle_offset,
 		[bytes[0], bytes[1]],
 		read_vec4(bytes, RESOURCE_SPHERE_OFFSET),
-		level_sphere,
+		aabb_min,
+		aabb_extent,
+		level_radius,
 		[axis_x, axis_y, axis_z],
 		cutoff,
 	)
@@ -1154,11 +1217,14 @@ fn build_generated_meshlets(
 	}
 	flush(&mut meshlet_vertices, &mut meshlet_triangles);
 
-	let bounding_sphere = level_sphere(sphere_around(meshlets.iter().map(|(_, _, sphere)| *sphere)));
+	let (aabb_min, aabb_extent, radius) = level_bounds(
+		positions.iter().map(|&(x, y, z)| [x, y, z]),
+		meshlets.iter().map(|(_, _, sphere)| *sphere),
+	);
 	let level = ShaderPrimitiveLod {
-		bounding_sphere,
+		bounds_min_radius: [aabb_min[0], aabb_min[1], aabb_min[2], radius],
+		bounds_extent_caster: [aabb_extent[0], aabb_extent[1], aabb_extent[2], radius],
 		meshlet_count: meshlets.len() as u32,
-		caster_radius: bounding_sphere[3],
 		..ShaderPrimitiveLod::default()
 	};
 	// Generated meshes compute no normal cones, so a cutoff past one keeps every meshlet.
@@ -1170,13 +1236,53 @@ fn build_generated_meshlets(
 				triangle_offset,
 				counts,
 				sphere,
-				bounding_sphere,
+				aabb_min,
+				aabb_extent,
+				radius,
 				[0.0, 0.0, 1.0],
 				2.0,
 			)
 		})
 		.collect();
 	(vertex_indices, triangles, meshlets, level)
+}
+
+/// Computes `(aabb_min, aabb_extent)` enclosing every point in `points`, or zeros when empty.
+fn aabb_from_points(points: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
+	let mut min = [f32::INFINITY; 3];
+	let mut max = [f32::NEG_INFINITY; 3];
+	for p in points {
+		for axis in 0..3 {
+			min[axis] = min[axis].min(p[axis]);
+			max[axis] = max[axis].max(p[axis]);
+		}
+	}
+	if min[0] > max[0] {
+		return ([0.0; 3], [0.0; 3]);
+	}
+	(min, [max[0] - min[0], max[1] - min[1], max[2] - min[2]])
+}
+
+/// Computes `(aabb_min, aabb_extent, sphere_radius)` enclosing every vertex in `positions` and every meshlet sphere in
+/// `spheres`. The sphere is centered at `aabb_min + aabb_extent * 0.5` and its radius is grown with
+/// [`level_sphere_radius`] so quantized meshlet spheres round conservatively within it.
+fn level_bounds(
+	positions: impl Iterator<Item = [f32; 3]>,
+	spheres: impl Iterator<Item = [f32; 4]> + Clone,
+) -> ([f32; 3], [f32; 3], f32) {
+	let (min, extent) = aabb_from_points(positions.chain(spheres.clone().map(|[cx, cy, cz, _]| [cx, cy, cz])));
+	let center = [
+		min[0] + extent[0] * 0.5,
+		min[1] + extent[1] * 0.5,
+		min[2] + extent[2] * 0.5,
+	];
+	let radius = spheres
+		.map(|[cx, cy, cz, r]| {
+			let d = ((cx - center[0]).powi(2) + (cy - center[1]).powi(2) + (cz - center[2]).powi(2)).sqrt();
+			d + r
+		})
+		.fold(0.0f32, f32::max);
+	(min, extent, level_sphere_radius(radius))
 }
 
 /// Returns a sphere, as xyz center and w radius, that contains every sphere in `spheres`. Points are spheres of radius
@@ -1247,6 +1353,31 @@ fn write_f16_pair(destination: &mut [u8; 4], u: f32, v: f32) {
 fn write_unorm16_pair(destination: &mut [u8; 4], u: f32, v: f32) {
 	let unorm16 = |value: f32| (value.clamp(0.0, 1.0) * u16::MAX as f32).round() as u16;
 	*destination = bytemuck::cast([unorm16(u), unorm16(v)]);
+}
+
+/// Packs an object-space position within `[bounds_min, bounds_min + bounds_extent]` into 21/21/22-bit UNORM.
+pub(crate) fn encode_position_21_21_22(position: [f32; 3], bounds_min: [f32; 3], bounds_extent: [f32; 3]) -> [u32; 2] {
+	let quantize = |value: f32, min: f32, extent: f32, max_code: f64| -> u32 {
+		if extent > 0.0 {
+			let unit = ((value as f64 - min as f64) / extent as f64).clamp(0.0, 1.0);
+			(unit * max_code).round() as u32
+		} else {
+			0
+		}
+	};
+	let qx = quantize(position[0], bounds_min[0], bounds_extent[0], 2_097_151.0);
+	let qy = quantize(position[1], bounds_min[1], bounds_extent[1], 2_097_151.0);
+	let qz = quantize(position[2], bounds_min[2], bounds_extent[2], 4_194_303.0);
+	[qx | (qy << 21), (qy >> 11) | (qz << 10)]
+}
+
+/// Packs four non-negative joint weights into four normalized UNORM8 lanes in one `u32`.
+pub(crate) fn encode_skinning_weights(weights: [f32; 4]) -> u32 {
+	let clamped = weights.map(|w| if w.is_finite() && w > 0.0 { w } else { 0.0 });
+	let sum: f32 = clamped.iter().sum();
+	let scale = if sum > 0.0 { 255.0 / sum } else { 0.0 };
+	let bytes = clamped.map(|w| (w * scale).round().clamp(0.0, 255.0) as u8);
+	u32::from_le_bytes(bytes)
 }
 
 #[cfg(test)]
@@ -1566,7 +1697,8 @@ mod tests {
 		prepared_sphere(true, |prepared| {
 			let (bytes, streams) = (prepared.staging.bytes(), &prepared.streams);
 			let level: ShaderPrimitiveLod = bytemuck::pod_read_unaligned(&bytes[streams.levels.clone()]);
-			let [cx, cy, cz, radius] = level.bounding_sphere;
+			let aabb_min = level.aabb_min();
+			let aabb_extent = level.aabb_extent();
 			let meshlets: Vec<ShaderMeshletData> = bytemuck::pod_collect_to_vec(&bytes[streams.meshlets.clone()]);
 			let indices: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes[streams.vertex_indices.clone()]);
 			let positions: Vec<[f32; 3]> = bytemuck::pod_collect_to_vec(&bytes[streams.positions.clone()]);
@@ -1576,23 +1708,37 @@ mod tests {
 
 			assert_eq!(local.len(), indices.len());
 			assert!(meshlets.len() > 1, "the sphere should need several meshlets");
-			// A stored component is at most half a 16-bit step of the sphere's diameter from its vertex's.
-			let tolerance = radius / 65535.0 * 1.01;
 			for meshlet in &meshlets {
-				assert_ne!(meshlet.counts & MESHLET_LOCAL_VERTICES, 0);
-				for entry in meshlet.vertex_index_offset..meshlet.vertex_index_offset + meshlet.vertex_count() {
+				assert_ne!(meshlet.vertex_info & MESHLET_LOCAL_VERTICES, 0);
+				let first = level.first_vertex_index + meshlet.vertex_index_offset();
+				for entry in first..first + meshlet.vertex_count() {
 					let (vertex, source) = (local[entry as usize], indices[entry as usize] as usize);
-					let [x, y, z] = [
-						vertex.position[0] & 0xFFFF,
-						vertex.position[0] >> 16,
-						vertex.position[1] & 0xFFFF,
-					]
-					.map(|component| (component as f32 / 65535.0 * 2.0 - 1.0) * radius);
-					for (decoded, exact) in [x + cx, y + cy, z + cz].into_iter().zip(positions[source]) {
-						assert!((decoded - exact).abs() <= tolerance, "{decoded} is not {exact}");
+					let raw = [
+						vertex.packed[0] & 0x3FFF,
+						(vertex.packed[0] >> 14) & 0x3FFF,
+						(vertex.packed[0] >> 28) | ((vertex.packed[1] & 0x3FF) << 4),
+					];
+					for axis in 0..3 {
+						let decoded = aabb_min[axis] + (raw[axis] as f32 / 16383.0) * aabb_extent[axis];
+						let tolerance = aabb_extent[axis] / 16383.0 * 0.51;
+						assert!(
+							(decoded - positions[source][axis]).abs() <= tolerance,
+							"{decoded} is not {}",
+							positions[source][axis]
+						);
 					}
 					assert_eq!(vertex.uv, uvs[source]);
-					assert_eq!(vertex.normal, normals[source]);
+					let nx = (vertex.packed[1] >> 10) & 2047;
+					let ny = vertex.packed[1] >> 21;
+					let decoded_normal = [((nx << 5) | (nx >> 6)) as u16, ((ny << 5) | (ny >> 6)) as u16];
+					for axis in 0..2 {
+						assert!(
+							decoded_normal[axis].abs_diff(normals[source][axis]) <= 32,
+							"{:?} vs {:?}",
+							decoded_normal,
+							normals[source]
+						);
+					}
 				}
 			}
 		});
@@ -1605,7 +1751,7 @@ mod tests {
 			let meshlets: Vec<ShaderMeshletData> = bytemuck::pod_collect_to_vec(&bytes[streams.meshlets.clone()]);
 
 			assert!(streams.meshlet_vertices.is_empty());
-			assert!(meshlets.iter().all(|meshlet| meshlet.counts & MESHLET_LOCAL_VERTICES == 0));
+			assert!(meshlets.iter().all(|meshlet| meshlet.vertex_info & MESHLET_LOCAL_VERTICES == 0));
 		});
 	}
 }

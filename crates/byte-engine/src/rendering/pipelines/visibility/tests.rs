@@ -6,7 +6,7 @@ use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs,
 use super::geometry::mesh_dispatch::MeshDispatchWorkItem;
 use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
 use super::layout::shader_data::{MESH_INSTANCE_FLAG_DEFORMED, MESH_INSTANCE_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
-use super::layout::{MESHLET_LOCAL_VERTICES, VISIBILITY_KEY_SHIFT, NO_COARSER_LEVEL, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex};
+use super::layout::{VISIBILITY_KEY_SHIFT, NO_COARSER_LEVEL, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex};
 use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,

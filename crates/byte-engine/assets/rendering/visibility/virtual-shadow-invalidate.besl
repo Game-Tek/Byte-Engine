@@ -61,7 +61,7 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 		true => {
 			let mesh_instance: MeshInstance = scene.mesh_instances[record];
 			let level: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
-			new_bounds = grown_sphere(world_sphere(mesh_instance.model, level.bounding_sphere), deformation_bound(mesh_instance.level, mesh_instance.surface));
+			new_bounds = grown_sphere(world_sphere(mesh_instance.model, lod_bounding_sphere(level)), deformation_bound(mesh_instance.level, mesh_instance.surface));
 			new_level = mesh_instance.level;
 			deformed = (mesh_instance.level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
 		}

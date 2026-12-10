@@ -164,152 +164,163 @@ pub(crate) const VERTEX_UV_BUFFER_STRIDE: u32 = std::mem::size_of::<RuntimeVerte
 pub(crate) type RuntimeVertexLightmapUv = [u16; 2];
 pub(crate) const VERTEX_LIGHTMAP_UV_BUFFER_STRIDE: u32 = std::mem::size_of::<RuntimeVertexLightmapUv>() as u32;
 
-/// The `ShaderMeshletData` struct is one meshlet as the visibility shaders read it: where its indices lie, and the
-/// bounds task shaders cull it with.
+/// The `ShaderMeshletData` struct is one meshlet as the visibility shaders read it: where its indices lie relative to
+/// its [`ShaderPrimitiveLod`], and the bounds task shaders cull it with.
 ///
-/// Build one with [`Self::new`]. Its bounding sphere is stored relative to its level's sphere, so the level's
-/// [`ShaderPrimitiveLod`] record must be at hand to decode it, as [`Self::sphere`] does.
+/// Packed into 16 bytes (one 128-bit load). Build one with [`Self::new`]. Its offsets are relative to its level's
+/// `first_vertex_index` and `first_triangle`, and its bounding sphere is stored relative to its level's AABB and
+/// sphere radius, so the level's [`ShaderPrimitiveLod`] record must be at hand to decode it, as [`Self::sphere`] does.
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct ShaderMeshletData {
-	/// First entry in the vertex-index buffer. Prepared meshes count it from the start of their own stream until
-	/// [`super::geometry::GeometryBuffers`] places them.
-	pub(crate) vertex_index_offset: u32,
-	/// First triangle in the meshlet triangle buffer, counted like `vertex_index_offset`. Multiply by three for the raw
-	/// index.
-	pub(crate) triangle_offset: u32,
-	/// The vertex count in bits 0-7 and the triangle count in bits 8-15.
-	pub(crate) counts: u32,
+	/// Relative vertex-index offset (bits 0-17), vertex count (bits 18-24), [`MESHLET_LOCAL_VERTICES`] (bit 25),
+	/// and low 6 bits of the 12-bit quantized bounding-sphere radius (bits 26-31).
+	pub(crate) vertex_info: u32,
+	/// Relative triangle offset (bits 0-18), triangle count (bits 19-25), and high 6 bits of the 12-bit quantized
+	/// bounding-sphere radius (bits 26-31).
+	pub(crate) triangle_info: u32,
 	/// The object-space normal cone: the axis as three SNORM8 components in bits 0-23 and the cutoff as SNORM8 in bits
 	/// 24-31. A cutoff of 127 never culls.
 	pub(crate) cone: u32,
-	/// The bounding sphere as UNORM16 values within the level's sphere: center x and y in the first word, center z and
-	/// radius in the second, each low half first.
-	pub(crate) bounds: [u32; 2],
+	/// The bounding sphere center within the level's AABB: x (11 bits, 0-10), y (11 bits, 11-21), z (10 bits, 22-31).
+	pub(crate) bounds: u32,
 }
 
-/// The flag of [`ShaderMeshletData::counts`] of a meshlet whose vertices are also stored in the meshlet vertex
+/// The flag of [`ShaderMeshletData::vertex_info`] of a meshlet whose vertices are also stored in the meshlet vertex
 /// stream, which the mesh stages then read in place of the indexed vertices. `scene_records.besl` spells it too.
-pub(crate) const MESHLET_LOCAL_VERTICES: u32 = 1 << 16;
+pub(crate) const MESHLET_LOCAL_VERTICES: u32 = 1 << 25;
 
-/// The `ShaderMeshletVertex` struct is one vertex of a meshlet stored in the meshlet's own order: its quantized
-/// position, UV, and octahedral normal packed into 16 bytes (one 128-bit load) so both mesh stages and material
-/// evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or separate attribute streams.
+/// The `ShaderMeshletVertex` struct is one vertex of a meshlet stored in the meshlet's own order: its 14-bit AABB
+/// quantized position, 11-bit octahedral normal, and half-float UV packed into 12 bytes (zero wasted bits) so both
+/// mesh stages and material evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or
+/// separate attribute streams.
 ///
 /// It lies at the same element of its stream as the vertex's index does in the vertex-index stream. Deformed
 /// instances, rays, and skinning keep reading the indexed vertices.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ShaderMeshletVertex {
-	/// The position as UNORM16 components within the level's sphere: x and y in the first word, low half first, and z
-	/// in the low half of the second. A component `c` decodes to `center + (c / 65535 * 2 - 1) * radius`.
-	pub(crate) position: [u32; 2],
+	/// Packed 14/14/14-bit position within the level's AABB and 11/11-bit octahedral normal:
+	/// - `packed[0]`: `pos_x` (bits 0-13), `pos_y` (bits 14-27), `pos_z` low 4 bits (bits 28-31)
+	/// - `packed[1]`: `pos_z` high 10 bits (bits 0-9), `oct_nx` (bits 10-20), `oct_ny` (bits 21-31)
+	pub(crate) packed: [u32; 2],
 	/// The UV as the half-float pair the vertex UV stream stores.
 	pub(crate) uv: [u8; 4],
-	/// The octahedrally encoded unit normal as the UNORM16 pair the vertex normal stream stores.
-	pub(crate) normal: [u16; 2],
 }
 
 impl ShaderMeshletVertex {
-	/// Packs `position`, which lies within `level_sphere`, `uv`, and octahedral `normal`. The stored position is at
-	/// most half a step, the sphere's radius over 65,535, from `position` on each axis.
-	pub(crate) fn new(position: [f32; 3], [cx, cy, cz, radius]: [f32; 4], uv: [u8; 4], normal: [u16; 2]) -> Self {
-		let [x, y, z] = [(position[0], cx), (position[1], cy), (position[2], cz)].map(|(component, center)| {
-			if radius > 0.0 {
-				(((component - center) / radius * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u32
+	/// Packs `position`, which lies within `[aabb_min, aabb_min + aabb_extent]`, `uv`, and UNORM16 octahedral `normal`.
+	pub(crate) fn new(position: [f32; 3], aabb_min: [f32; 3], aabb_extent: [f32; 3], uv: [u8; 4], normal: [u16; 2]) -> Self {
+		let [x, y, z] = [0, 1, 2].map(|axis| {
+			if aabb_extent[axis] > 0.0 {
+				(((position[axis] - aabb_min[axis]) / aabb_extent[axis]).clamp(0.0, 1.0) * 16383.0).round() as u32
 			} else {
-				32768
+				0
 			}
 		});
+		let nx = (u32::from(normal[0]) * 2047 + 32767) / 65535;
+		let ny = (u32::from(normal[1]) * 2047 + 32767) / 65535;
 		Self {
-			position: [x | y << 16, z],
+			packed: [x | (y << 14) | ((z & 0xF) << 28), (z >> 4) | (nx << 10) | (ny << 21)],
 			uv,
-			normal,
 		}
 	}
 }
 
 impl ShaderMeshletData {
-	/// Returns the meshlet moved to where its mesh was placed: `vertex_indices` and `triangles` are the first entries of
-	/// the mesh's ranges in the shared buffers, which the meshlet's offsets count from until then.
-	pub(crate) fn placed(mut self, vertex_indices: u32, triangles: u32) -> Self {
-		self.vertex_index_offset = self.vertex_index_offset.wrapping_add(vertex_indices);
-		self.triangle_offset = self.triangle_offset.wrapping_add(triangles);
-		self
-	}
-
 	/// Returns the meshlet marked as reading its own local vertex records instead of the mesh's shared vertices.
 	pub(crate) fn with_local_vertices(mut self) -> Self {
-		self.counts |= MESHLET_LOCAL_VERTICES;
+		self.vertex_info |= MESHLET_LOCAL_VERTICES;
 		self
 	}
 
-	/// Packs a meshlet whose indices start at `vertex_index_offset` and `triangle_offset`.
+	/// Packs a meshlet whose indices start at `vertex_index_offset` and `triangle_offset` relative to its level.
 	///
-	/// `sphere` is the meshlet's object-space bounding sphere, and `level_sphere` the sphere of its level, which must
-	/// contain it with the margin [`level_sphere`] leaves. The stored sphere contains `sphere` after rounding. A normal
-	/// cone with a `cone_cutoff` of one or more never culls; the stored cutoff widens the cone by the axis's rounding,
-	/// so culling stays conservative.
+	/// `sphere` is the meshlet's object-space bounding sphere, and `aabb_min`, `aabb_extent`, `level_radius` are its
+	/// level's AABB and enclosing sphere radius (grown with [`level_sphere_radius`]). The stored sphere contains
+	/// `sphere` after rounding. A normal cone with a `cone_cutoff` of one or more never culls; the stored cutoff widens
+	/// the cone by the axis's rounding, so culling stays conservative.
 	pub(crate) fn new(
 		vertex_index_offset: u32,
 		triangle_offset: u32,
 		[vertex_count, triangle_count]: [u8; 2],
 		sphere: [f32; 4],
-		level_sphere: [f32; 4],
+		aabb_min: [f32; 3],
+		aabb_extent: [f32; 3],
+		level_radius: f32,
 		cone_axis: [f32; 3],
 		cone_cutoff: f32,
 	) -> Self {
+		debug_assert!(vertex_index_offset < (1 << 18), "relative vertex_index_offset {vertex_index_offset} exceeds 18 bits");
+		debug_assert!(triangle_offset < (1 << 19), "relative triangle_offset {triangle_offset} exceeds 19 bits");
+		debug_assert!(vertex_count <= 64 && triangle_count <= 126);
 		let [cx, cy, cz, radius] = sphere;
-		let [lx, ly, lz, level_radius] = level_sphere;
 		let center = [cx, cy, cz].map(|component| component as f64);
-		let quantized = [(cx, lx), (cy, ly), (cz, lz)].map(|(component, level_center)| {
-			if level_radius > 0.0 {
-				let unit = ((component - level_center) as f64 / level_radius as f64 * 0.5 + 0.5).clamp(0.0, 1.0);
-				(unit * 65535.0).round() as u32
+		let quantize = |component: f32, min: f32, extent: f32, max_code: f64| -> u32 {
+			if extent > 0.0 {
+				let unit = ((component as f64 - min as f64) / extent as f64).clamp(0.0, 1.0);
+				(unit * max_code).round() as u32
 			} else {
-				// Every center of a level without extent is the level's center, which the midpoint decodes to.
-				32768
+				0
 			}
-		});
-		let decoded = Self::decode_center(quantized, level_sphere).map(|component| component as f64);
+		};
+		let qx = quantize(cx, aabb_min[0], aabb_extent[0], 2047.0);
+		let qy = quantize(cy, aabb_min[1], aabb_extent[1], 2047.0);
+		let qz = quantize(cz, aabb_min[2], aabb_extent[2], 1023.0);
+		let decoded = Self::decode_center([qx, qy, qz], aabb_min, aabb_extent).map(|component| component as f64);
 		// The radius grows by how far rounding moved the center, plus a margin for the shader's float arithmetic.
 		let moved = (0..3).map(|axis| (decoded[axis] - center[axis]).powi(2)).sum::<f64>().sqrt();
-		let margin = 1e-6 * (lx.abs().max(ly.abs()).max(lz.abs()) + level_radius) as f64;
+		let max_coord = aabb_min[0].abs().max(aabb_min[1].abs()).max(aabb_min[2].abs());
+		let margin = 1e-6 * (max_coord + level_radius) as f64;
 		let needed = radius as f64 + moved + margin;
 		let quantized_radius = if level_radius > 0.0 {
-			(needed / level_radius as f64 * 65535.0).ceil().clamp(0.0, 65535.0) as u32
+			(needed / level_radius as f64 * 4095.0).ceil().clamp(0.0, 4095.0) as u32
 		} else {
 			0
 		};
 		Self {
-			vertex_index_offset,
-			triangle_offset,
-			counts: u32::from(vertex_count) | u32::from(triangle_count) << 8,
+			vertex_info: (vertex_index_offset & 0x3_FFFF)
+				| (u32::from(vertex_count) << 18)
+				| ((quantized_radius & 0x3F) << 26),
+			triangle_info: (triangle_offset & 0x7_FFFF)
+				| (u32::from(triangle_count) << 19)
+				| ((quantized_radius >> 6) << 26),
 			cone: encode_cone(cone_axis, cone_cutoff),
-			bounds: [quantized[0] | quantized[1] << 16, quantized[2] | quantized_radius << 16],
+			bounds: qx | (qy << 11) | (qz << 22),
 		}
 	}
 
+	pub(crate) fn vertex_index_offset(&self) -> u32 {
+		self.vertex_info & 0x3_FFFF
+	}
+
 	pub(crate) fn vertex_count(&self) -> u32 {
-		self.counts & 0xFF
+		(self.vertex_info >> 18) & 0x7F
 	}
 
 	pub(crate) fn triangle_count(&self) -> u32 {
-		(self.counts >> 8) & 0xFF
+		(self.triangle_info >> 19) & 0x7F
 	}
 
-	/// Returns the object-space bounding sphere the record stores within `level_sphere`, decoded as task shaders
-	/// decode it.
+	/// Returns the object-space bounding sphere the record stores within the level's AABB and `level_radius`, decoded
+	/// as task shaders decode it.
 	#[cfg(test)]
-	pub(crate) fn sphere(&self, level_sphere: [f32; 4]) -> [f32; 4] {
-		let [first, second] = self.bounds;
-		let [x, y, z] = Self::decode_center([first & 0xFFFF, first >> 16, second & 0xFFFF], level_sphere);
-		[x, y, z, (second >> 16) as f32 / 65535.0 * level_sphere[3]]
+	pub(crate) fn sphere(&self, aabb_min: [f32; 3], aabb_extent: [f32; 3], level_radius: f32) -> [f32; 4] {
+		let [x, y, z] = Self::decode_center(
+			[self.bounds & 2047, (self.bounds >> 11) & 2047, self.bounds >> 22],
+			aabb_min,
+			aabb_extent,
+		);
+		let r_bits = (self.vertex_info >> 26) | ((self.triangle_info >> 26) << 6);
+		[x, y, z, r_bits as f32 / 4095.0 * level_radius]
 	}
 
-	fn decode_center(quantized: [u32; 3], [lx, ly, lz, level_radius]: [f32; 4]) -> [f32; 3] {
-		let decode = |value: u32, center: f32| center + ((value as f32 / 65535.0) * 2.0 - 1.0) * level_radius;
-		[decode(quantized[0], lx), decode(quantized[1], ly), decode(quantized[2], lz)]
+	fn decode_center(quantized: [u32; 3], aabb_min: [f32; 3], aabb_extent: [f32; 3]) -> [f32; 3] {
+		[
+			aabb_min[0] + (quantized[0] as f32 / 2047.0) * aabb_extent[0],
+			aabb_min[1] + (quantized[1] as f32 / 2047.0) * aabb_extent[1],
+			aabb_min[2] + (quantized[2] as f32 / 1023.0) * aabb_extent[2],
+		]
 	}
 }
 
@@ -334,13 +345,10 @@ fn encode_cone(axis: [f32; 3], cutoff: f32) -> u32 {
 	])
 }
 
-/// Returns `enclosing`, a sphere around every meshlet sphere of a level, grown by the margin [`ShaderMeshletData::new`]
-/// needs to round them conservatively within it.
-///
-/// The margin covers the distance rounding can move a center, at most √3 / 65,535 of the radius.
-pub(crate) fn level_sphere(enclosing: [f32; 4]) -> [f32; 4] {
-	let [x, y, z, radius] = enclosing;
-	[x, y, z, radius * (1.0 + 4.0 / 65535.0)]
+/// Grows an enclosing sphere radius by the margin [`ShaderMeshletData::new`] needs to round 11/11/10-bit centers
+/// conservatively within it.
+pub(crate) fn level_sphere_radius(radius: f32) -> f32 {
+	radius * (1.0 + 4.0 / 1023.0)
 }
 
 /// The `ShaderPrimitiveLod` struct is one resident detail level of a primitive, which every instance that draws it names.
@@ -352,18 +360,20 @@ pub(crate) fn level_sphere(enclosing: [f32; 4]) -> [f32; 4] {
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct ShaderPrimitiveLod {
-	/// Object-space sphere around the level's meshlets, as xyz center and w radius, made with [`level_sphere`]. Task
-	/// shaders cull whole instances with it and decode the level's meshlet spheres within it.
-	pub(crate) bounding_sphere: [f32; 4],
+	/// Object-space AABB minimum (xyz) and enclosing sphere radius (w), grown with [`level_sphere_radius`].
+	/// The bounding sphere center is `aabb_min + aabb_extent * 0.5`.
+	pub(crate) bounds_min_radius: [f32; 4],
+	/// Object-space AABB extent (xyz) and caster radius (w). For a level cluster mesh whose sphere spans many copies,
+	/// `w` is the largest copy's radius; otherwise it equals `bounds_min_radius[3]`.
+	pub(crate) bounds_extent_caster: [f32; 4],
 	pub(crate) first_meshlet: u32,
 	pub(crate) meshlet_count: u32,
+	/// First entry of this level's meshlets in `vertex_indices` and `meshlet_vertices`.
+	pub(crate) first_vertex_index: u32,
+	/// First triangle of this level's meshlets in `meshlet_triangles`.
+	pub(crate) first_triangle: u32,
 	/// The level's first vertex in the vertex attribute buffers.
 	pub(crate) vertex_base: u32,
-	/// Object-space radius of the largest part of the level that casts a shadow as one object. It is the sphere's
-	/// own radius, except for a level cluster mesh, whose sphere spans many copies: there it is the largest copy's, as
-	/// its baked primitive records. Cascades that skip small casters measure it, so clustering copies doesn't draw
-	/// shadows the copies alone would skip.
-	pub(crate) caster_radius: f32,
 	/// Estimated largest distance, in model-space units, between this level's surface and full detail, as
 	/// [`super::geometry::lod::ResidentLod::error`] holds it.
 	pub(crate) error: f32,
@@ -371,8 +381,38 @@ pub(crate) struct ShaderPrimitiveLod {
 	/// mesh, and geometry with one level. Every level coarser than a resident one is resident, so the record it names
 	/// always names resident geometry.
 	pub(crate) coarser: u32,
-	/// Rounds the record up to the 16-byte alignment its sphere gives it in the shaders' buffer layout.
-	pub(crate) padding: [u32; 2],
+	/// Rounds the record up to one 64-byte cache line.
+	pub(crate) padding: u32,
+}
+
+impl ShaderPrimitiveLod {
+	/// Returns the level's AABB minimum.
+	pub(crate) fn aabb_min(&self) -> [f32; 3] {
+		[
+			self.bounds_min_radius[0],
+			self.bounds_min_radius[1],
+			self.bounds_min_radius[2],
+		]
+	}
+
+	/// Returns the level's AABB extent.
+	pub(crate) fn aabb_extent(&self) -> [f32; 3] {
+		[
+			self.bounds_extent_caster[0],
+			self.bounds_extent_caster[1],
+			self.bounds_extent_caster[2],
+		]
+	}
+
+	/// Returns the level's enclosing bounding sphere as `[cx, cy, cz, radius]`.
+	pub(crate) fn bounding_sphere(&self) -> [f32; 4] {
+		[
+			self.bounds_min_radius[0] + self.bounds_extent_caster[0] * 0.5,
+			self.bounds_min_radius[1] + self.bounds_extent_caster[1] * 0.5,
+			self.bounds_min_radius[2] + self.bounds_extent_caster[2] * 0.5,
+			self.bounds_min_radius[3],
+		]
+	}
 }
 
 /// The [`ShaderPrimitiveLod::coarser`] of a level without a coarser one. `scene_records.besl` spells it too.
@@ -403,15 +443,20 @@ pub(crate) const NO_EVALUATION: u32 = u32::MAX;
 /// These are compile-time checks so a layout change fails the build at the definition rather than
 /// later in a shader that silently reads the wrong bytes.
 const _: () = assert!(std::mem::align_of::<ShaderMeshletData>() == 4);
-const _: () = assert!(std::mem::size_of::<ShaderMeshletData>() == 24);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, counts) == 8);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, cone) == 12);
-const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, bounds) == 16);
-const _: () = assert!(std::mem::size_of::<ShaderPrimitiveLod>() == 48);
-const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, first_meshlet) == 16);
-const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, vertex_base) == 24);
-const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, error) == 32);
-const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, coarser) == 36);
+const _: () = assert!(std::mem::size_of::<ShaderMeshletData>() == 16);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, triangle_info) == 4);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, cone) == 8);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, bounds) == 12);
+const _: () = assert!(std::mem::size_of::<ShaderMeshletVertex>() == 12);
+const _: () = assert!(std::mem::offset_of!(ShaderMeshletVertex, uv) == 8);
+const _: () = assert!(std::mem::size_of::<ShaderPrimitiveLod>() == 64);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, bounds_extent_caster) == 16);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, first_meshlet) == 32);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, first_vertex_index) == 40);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, first_triangle) == 44);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, vertex_base) == 48);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, error) == 52);
+const _: () = assert!(std::mem::offset_of!(ShaderPrimitiveLod, coarser) == 56);
 
 #[cfg(test)]
 mod tests {
@@ -433,12 +478,17 @@ mod tests {
 			[0.0; 4],
 		];
 		for level in [[0.0, 0.0, 0.0, 10.0], [1000.0, -1000.0, 40.0, 500.0]] {
-			let level = level_sphere(level);
-			for sphere in spheres.into_iter().filter(|&sphere| contains(level, sphere)) {
-				let stored = ShaderMeshletData::new(0, 0, [0; 2], sphere, level, [0.0, 0.0, 1.0], 2.0).sphere(level);
-				assert!(contains(stored, sphere), "{stored:?} leaves out {sphere:?} in {level:?}");
+			let radius = level_sphere_radius(level[3]);
+			let aabb_min = [level[0] - level[3], level[1] - level[3], level[2] - level[3]];
+			let aabb_extent = [level[3] * 2.0; 3];
+			let level_sphere = [level[0], level[1], level[2], radius];
+			for sphere in spheres.into_iter().filter(|&sphere| contains(level_sphere, sphere)) {
+				let stored =
+					ShaderMeshletData::new(0, 0, [0; 2], sphere, aabb_min, aabb_extent, radius, [0.0, 0.0, 1.0], 2.0)
+						.sphere(aabb_min, aabb_extent, radius);
+				assert!(contains(stored, sphere), "{stored:?} leaves out {sphere:?} in {level_sphere:?}");
 				assert!(
-					stored[3] <= sphere[3] + level[3] / 1000.0,
+					stored[3] <= sphere[3] + radius / 500.0,
 					"{stored:?} grew too much for {sphere:?}"
 				);
 			}
@@ -446,7 +496,8 @@ mod tests {
 		// A level without extent holds only meshlets at its center, which decode exactly.
 		let point = [2.0, 3.0, 4.0, 0.0];
 		assert_eq!(
-			ShaderMeshletData::new(0, 0, [0; 2], point, point, [0.0, 0.0, 1.0], 2.0).sphere(point),
+			ShaderMeshletData::new(0, 0, [0; 2], point, [2.0, 3.0, 4.0], [0.0; 3], 0.0, [0.0, 0.0, 1.0], 2.0)
+				.sphere([2.0, 3.0, 4.0], [0.0; 3], 0.0),
 			point
 		);
 	}

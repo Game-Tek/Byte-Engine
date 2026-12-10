@@ -291,3 +291,129 @@ pub(super) fn render_orders_elements_by_resolved_depth() {
 		["high", "low", "tie"]
 	);
 }
+
+/// Mounts a focusable container named `name` at `[x, y, width, height]` under `parent`, which appends its name to the
+/// context each time it gains focus.
+async fn focusable_tile(
+	parent: &mut EvaluationContext<Vec<&'static str>>,
+	name: &'static str,
+	[x, y, width, height]: [u32; 4],
+) {
+	parent
+		.element(name)
+		.component(async move |ctx| {
+			let tile = ctx
+				.element("tile")
+				.container(|c| {
+					c.absolute_position(x, y)
+						.width(Sizing::pixels(width))
+						.height(Sizing::pixels(height))
+						.focusable(true)
+				})
+				.await;
+			loop {
+				tile.focus_change(false).await;
+				ctx.with(move |log: &mut Vec<&'static str>| log.push(name)).await;
+				tile.focus_change(true).await;
+			}
+		})
+		.await;
+}
+
+/// Queues `direction` and evaluates, then returns the element that last gained focus.
+fn moved(
+	engine: &mut Engine<Vec<&'static str>>,
+	direction: Direction,
+	frame_allocator: &bumpalo::Bump,
+) -> Option<&'static str> {
+	engine.move_focus(direction);
+	let _ = engine.evaluate(Size::new(1000, 400), frame_allocator);
+	engine.ctx().last().copied()
+}
+
+/// With nothing focused a move focuses the first focusable container; after that each move goes to the nearest
+/// focusable container in line with the focused one, skips containers that aren't focusable, and stays put when
+/// nothing lies that way.
+#[test]
+pub(super) fn directional_moves_go_to_the_nearest_focusable_container_in_line() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		focusable_tile(&mut frame, "feature", [0, 0, 400, 200]).await;
+		focusable_tile(&mut frame, "news", [420, 0, 400, 200]).await;
+		// Straight below the feature's middle, nearer than any tile, but not focusable.
+		let _label = frame
+			.element("label")
+			.container(|c| {
+				c.absolute_position(140, 205)
+					.width(Sizing::pixels(120))
+					.height(Sizing::pixels(10))
+			})
+			.await;
+		focusable_tile(&mut frame, "mail", [0, 220, 120, 80]).await;
+		focusable_tile(&mut frame, "calendar", [140, 220, 120, 80]).await;
+		focusable_tile(&mut frame, "options", [280, 220, 120, 80]).await;
+		focusable_tile(&mut frame, "leagues", [420, 220, 120, 80]).await;
+		std::future::pending::<()>().await;
+	});
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+
+	assert_eq!(
+		moved(&mut engine, Direction::Down, &frame_allocator),
+		Some("feature"),
+		"nothing focused: the first"
+	);
+	assert_eq!(
+		moved(&mut engine, Direction::Down, &frame_allocator),
+		Some("calendar"),
+		"the tile under the middle"
+	);
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("options"));
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("leagues"));
+	assert_eq!(
+		moved(&mut engine, Direction::Up, &frame_allocator),
+		Some("news"),
+		"the card in the tile's beam"
+	);
+	assert_eq!(moved(&mut engine, Direction::Left, &frame_allocator), Some("feature"));
+	let before = engine.ctx().len();
+	moved(&mut engine, Direction::Up, &frame_allocator);
+	assert_eq!(engine.ctx().len(), before, "nothing above: focus stays");
+}
+
+/// Moves stay inside the focused element's layer, and with nothing focused they start in the frontmost layer.
+#[test]
+pub(super) fn directional_moves_stay_in_the_focused_layer() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		focusable_tile(&mut frame, "play", [0, 0, 100, 100]).await;
+		focusable_tile(&mut frame, "quit", [300, 0, 100, 100]).await;
+		let mut modal = frame
+			.element("modal")
+			.container(|c| {
+				c.absolute_position(0, 0)
+					.width(Sizing::pixels(1000))
+					.height(Sizing::pixels(400))
+					.depth(Depth::absolute(1))
+			})
+			.await;
+		focusable_tile(&mut modal, "confirm", [120, 200, 100, 50]).await;
+		focusable_tile(&mut modal, "cancel", [250, 200, 100, 50]).await;
+		std::future::pending::<()>().await;
+	});
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+
+	assert_eq!(
+		moved(&mut engine, Direction::Right, &frame_allocator),
+		Some("confirm"),
+		"the frontmost layer's first"
+	);
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("cancel"));
+	let before = engine.ctx().len();
+	moved(&mut engine, Direction::Up, &frame_allocator);
+	assert_eq!(engine.ctx().len(), before, "the base layer's tiles above are out of reach");
+	assert_eq!(moved(&mut engine, Direction::Left, &frame_allocator), Some("confirm"));
+}

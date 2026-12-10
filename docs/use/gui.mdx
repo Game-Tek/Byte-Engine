@@ -373,6 +373,47 @@ loop {
 }
 ```
 
+## Move focus with a gamepad or the arrow keys
+
+To let players move between buttons or tiles with a D-pad, a stick, or the arrow
+keys, mark each container they can reach as focusable, and send the engine a
+direction for each press. The engine picks the nearest focusable container that
+way in the focused element's layer, so a modal keeps the moves inside it.
+
+1. Turn on `focusable(true)` for each button or tile, and request focus for the
+   one the screen starts on.
+2. Draw the focused state from `focus_change`, and act on a press with
+   `on_key(Key::Enter)` beside `Events::Actuated`, so the Accept button and a
+   click take one path:
+
+   ```rust
+   let mut tile = ctx
+   	.element("tile")
+   	.container(|c| c.size(Sizing::pixels(200)).hit_testable(true).focusable(true))
+   	.await;
+   let mut focused = false;
+   loop {
+   	tile.update_container(|c| c.style(tile_style(focused))).await;
+   	select! {
+   		now = tile.focus_change(focused) => focused = now,
+   		_ = tile.on(Events::Actuated) => { /* open it */ },
+   		_ = tile.on_key(Key::Enter) => { /* open it */ },
+   	}
+   }
+   ```
+
+3. In your application's tick, before `evaluate`, call `move_focus` for each
+   direction pressed, and pass the Accept button as `Key::Enter`:
+
+   ```rust
+   engine.move_focus(Direction::Down);
+   engine.update_key_state(Key::Enter, accept_pressed);
+   ```
+
+With nothing focused, the first move focuses the first focusable container. See
+[Directional moves](/docs/reference/gui#directional-moves) for how the engine
+picks the next container.
+
 ## Read and change engine state
 
 A component never holds the engine. Every change it makes is a future: declaring

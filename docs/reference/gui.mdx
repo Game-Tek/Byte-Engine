@@ -76,6 +76,7 @@ already exists keeps its properties until an edit changes them.
 | Position | Flow, or an absolute anchor per axis | Flow | An absolute position places the container against its parent's box and doesn't advance the flow cursor. See [Absolute positions](#absolute-positions). |
 | Clip | Boolean | True | |
 | Hit testable | Boolean | False | Turn it on for a container that takes pointer input, such as a button, a drag source, or a drop target. Pointer input passes through a container that's off to whatever is under it. Children keep their own policy. |
+| Focusable | Boolean | False | Turn it on for a container a directional move can focus, such as a menu tile or a button. It doesn't affect requests, presses, or hits. Children keep their own policy. See [Directional moves](#directional-moves). |
 | Padding | Layout units across and down | 0 and 0 | Room inside the edges before the flow children: the first number on the left and right, the second on the top and bottom. Negative counts as 0. See [Padding](#padding). |
 | Flow | A flow function | Grid | See [Flows](#flows). |
 | Visual center | Optional fractions of the width and height | None, the middle | The point centering flows line up. See [Visual center](#visual-center). |
@@ -505,6 +506,49 @@ be it.
 | Press | Lands in the layer of the frontmost hit-testable element under the pointer, or in the base layer when it hits nothing. It releases that layer's focused element unless it hits the focused element, an element inside it, or the nearest hit-testable element that contains it. It never gives an element focus, and it leaves other layers' focus alone. |
 | Keys and text edits | Go to the focused element of the highest-painting layer that has one, among the elements the last layout placed. They're dropped when no layer has a focused element. |
 | Focus change | Resolves once whether an element is its layer's focused element differs from what the component last knew, checked on every poll and after every focus change. |
+| Directional move | Moves focus up, down, left, or right to a focusable container, as a request does. See [Directional moves](#directional-moves). |
+
+### Directional moves
+
+A host queues a directional move with a direction: up, down, left, or right.
+Moves apply in the evaluation after they're queued, in queue order, after
+layout and before keys and text edits route. Each move reads the boxes the last
+layout placed, and sees the focus the moves before it left.
+
+| Rule | Value |
+| --- | --- |
+| Source | The element keys reach: the focused element of the highest-painting layer that has one, among the elements the last layout placed. Any element kind can be the source. |
+| Candidates | The focusable containers the last layout placed in the source's layer, other than the source. Opacity, clipping, and hit testing don't remove a candidate. |
+| Boxes | The logical box from the last evaluated frame, with visual transforms, as a geometry read reports it. Down is the direction of growing y; right is the direction of growing x. |
+| No source | The move focuses the first focusable container in layout order in the frontmost layer that has one, whatever the direction. The frontmost layer is that of the focusable container with the highest depth rank, then the later layout index. |
+| No candidate | Focus stays where it is. Moves don't wrap around. |
+| Result | The chosen container becomes its layer's focused element, as a request makes it, and focus change waits resolve. |
+
+The chosen container is the best candidate in the direction of the move. The
+rules below name, for each direction, the source's leading edge (the top edge
+for up, the bottom edge for down, the left edge for left, the right edge for
+right) and a candidate's facing edge, the opposite one. The major axis is the
+move's axis and the minor axis the other one.
+
+| Term | Definition |
+| --- | --- |
+| In direction | For up: the candidate's top edge is above the source's top edge, and the candidate's bottom edge is above the source's bottom edge or at or above the source's top edge. The other directions mirror this rule. A candidate not in direction is never chosen. |
+| In beam | The candidate's extent on the minor axis overlaps the source's, edges included. |
+| Beyond | The candidate's facing edge is at or past the source's leading edge in the direction of the move. |
+| Major distance | The distance from the source's leading edge to the candidate's facing edge along the major axis, at least 0. |
+| Far major distance | The distance from the source's leading edge to the candidate's far edge along the major axis, at least 1. |
+| Minor distance | The distance between the source's and the candidate's centers along the minor axis. |
+| Weighted distance | 13 times the square of the major distance, plus the square of the minor distance. |
+
+Of two candidates in direction, A beats B when one of these holds, checked in
+order:
+
+1. A is in beam and B isn't, and B isn't beyond, or the move is left or right,
+   or A's major distance is less than B's far major distance.
+2. Neither the first rule nor its mirror, with A and B swapped, decides, and
+   A's weighted distance is less than B's.
+
+Of candidates neither beats, the first in layout order wins.
 
 ## Hit testing
 

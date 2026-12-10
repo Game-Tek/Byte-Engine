@@ -492,17 +492,30 @@ element lost focus through `FocusChangeFuture`, which registers
 `UiTask::focus_wait`; every focus change wakes all such tasks, since focus
 changes are rare and the woken future checks its own element.
 
+A directional move comes from the host through `Engine::move_focus`, which
+queues it; `Engine::route_focus_moves` applies the queue after layout and before
+`route_focused_input`, so a key sent with a move reaches the element the move
+focused. It reads the tree's current `focusable` flag, not the one in the
+layout, since that flag changes neither layout nor drawing and stays out of
+`ContainerProperties`. `ui/layout/navigation.rs` compares boxes only: it
+implements Android's `FocusFinder` rules with their constants (13 for the
+weighted major axis), so leave the engine to choose the source, the candidates,
+and the layer.
+
 ### Rules a change must keep
 
 - Each layer keeps its own focused element, and a press or request in one layer
   never changes another's.
 - A press on nothing counts as a press on the base layer.
 - A focus wait never asks for a tick by itself.
+- A directional move never leaves the source's layer, and with nothing focused
+  it starts in the frontmost layer that has a focusable container.
 
 The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 `a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
 and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
-these rules.
+these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
+and `directional_moves_stay_in_the_focused_layer` guard the moves.
 
 ## Drawing
 

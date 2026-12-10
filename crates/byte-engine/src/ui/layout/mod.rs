@@ -5,6 +5,7 @@
 pub mod engine;
 pub mod intersection;
 mod key;
+pub(crate) mod navigation;
 mod retained_tree;
 pub mod snapshot;
 mod visual_transform;

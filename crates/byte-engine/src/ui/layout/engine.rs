@@ -33,6 +33,8 @@ pub struct Engine<C = ()> {
 	key_states: HashMap<Key, bool>,
 	key_presses: VecDeque<Key>,
 	text_edits: VecDeque<TextEdit>,
+	/// Directional focus moves queued since the last evaluation, applied in order; see [`Self::move_focus`].
+	focus_moves: VecDeque<Direction>,
 	/// Whether input arrived since the last evaluation, which the next one delivers; see [`Self::next_tick`].
 	input: bool,
 	text_system: TextSystem,
@@ -235,6 +237,7 @@ impl<C: 'static> Engine<C> {
 			key_states: HashMap::new(),
 			key_presses: VecDeque::new(),
 			text_edits: VecDeque::new(),
+			focus_moves: VecDeque::new(),
 			input: false,
 			text_system: TextSystem::new(),
 			text_scale: 1.0,
@@ -391,6 +394,8 @@ impl<C: 'static> Engine<C> {
 
 		self.build_layout(size, frame_allocator);
 		self.route_input_events();
+		// Moves run before keys route, so a key pressed with a move reaches the element the move focused.
+		self.route_focus_moves();
 		self.route_focused_input();
 
 		poll_ready_tasks(&mut self.core);
@@ -805,6 +810,66 @@ impl<C: 'static> Engine<C> {
 				delta,
 				source,
 			});
+		}
+	}
+
+	/// Applies the directional focus moves queued since the last evaluation, each from the focus the one before left,
+	/// against the boxes the last layout placed.
+	fn route_focus_moves(&mut self) {
+		if self.focus_moves.is_empty() {
+			return;
+		}
+		let Some(layout) = self.retained_layout.as_ref() else {
+			self.focus_moves.clear();
+			return;
+		};
+		let tree = &self.core.tree;
+		let runtime = &mut self.core.runtime;
+		// Read from the tree as it is now: the flag changes neither layout nor drawing, so editing it re-lays nothing.
+		let focusable = |element: &&LayoutElement| {
+			tree.index_of(element).is_some_and(
+				|index| matches!(&tree.elements[index].primitive, Primitives::Container(container) if container.focusable),
+			)
+		};
+		while let Some(direction) = self.focus_moves.pop_front() {
+			let source = runtime
+				.focused()
+				.and_then(|id| Some((id, runtime.geometry.get(&id)?.geometry.logical)));
+			// A move stays in the source's layer. With no source, the frontmost focusable container names the layer:
+			// the highest depth rank, then the later layout index, which `max_by_key` keeps on ties.
+			let layer = match source {
+				Some((id, _)) => tree.layer_of(id),
+				None => {
+					let front = layout
+						.elements
+						.iter()
+						.filter(focusable)
+						.max_by_key(|element| element.position.z());
+					let Some(front) = front else {
+						continue;
+					};
+					tree.layer_of(front.id)
+				}
+			};
+			let mut in_layer = layout
+				.elements
+				.iter()
+				.filter(focusable)
+				.filter(|element| tree.layer_of(element.id) == layer);
+			let chosen = match source {
+				Some((id, from)) => navigation::nearest(
+					direction,
+					from,
+					in_layer
+						.filter(|element| element.id != id)
+						.map(|element| (element.id, element.geometry().logical)),
+				),
+				// With no source, the move focuses the layer's first focusable container, whatever its direction.
+				None => in_layer.next().map(|element| element.id),
+			};
+			if let Some(chosen) = chosen {
+				runtime.request_focus(chosen, layer);
+			}
 		}
 	}
 
@@ -1287,6 +1352,17 @@ impl<C: 'static> Engine<C> {
 		);
 		self.input = true;
 		self.key_presses.push_back(key);
+	}
+
+	/// Moves focus to the nearest focusable container in `direction`, such as for a D-pad press or an arrow key.
+	///
+	/// The move applies in the next [`Self::evaluate`], against the boxes its layout places, and leaves focus where
+	/// it is when nothing lies that way. With nothing focused, it focuses the first focusable container instead.
+	/// Mark the containers it can reach with [`Properties::focusable`](crate::ui::Properties::focusable). See
+	/// [Directional moves](/docs/reference/gui#directional-moves).
+	pub fn move_focus(&mut self, direction: Direction) {
+		self.input = true;
+		self.focus_moves.push_back(direction);
 	}
 
 	pub fn input_character(&mut self, character: char) {
@@ -1808,6 +1884,7 @@ use super::{
 	element::Id,
 	flow::{Location, Location3, Size},
 	layout_elements,
+	navigation::{self, Direction},
 	retained_tree::{ROOT_PATH, RetainedTree, TreeRevisions},
 	slot_path,
 	snapshot::Snapshot,

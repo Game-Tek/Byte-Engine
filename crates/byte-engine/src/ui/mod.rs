@@ -47,6 +47,7 @@ pub use font::{Fonts, load_font};
 pub use geometry::{Anchor, Depth, Geometry, Position, Sizing};
 pub use layout::{
 	ElementGeometry, ElementKey, LayoutExtent,
+	navigation::Direction,
 	engine::{
 		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
 		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, Properties, Render,

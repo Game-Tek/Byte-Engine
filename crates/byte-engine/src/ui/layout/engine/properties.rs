@@ -244,6 +244,16 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Selects whether a directional focus move can focus this container, such as a menu tile a gamepad's D-pad moves
+	/// between. Containers start with it off. Children keep their own policy. Next, have the host call
+	/// [`crate::ui::Engine::move_focus`] for each direction pressed, and await
+	/// [`crate::ui::Context::focus_change`] to draw the focused state. See
+	/// [Directional moves](/docs/reference/gui#directional-moves).
+	pub fn focusable(self, enabled: bool) -> Self {
+		self.target.focusable = enabled;
+		self
+	}
+
 	/// Shows `pointer` while the pointer is over this container or a descendant that sets none, or while the container
 	/// is held, such as a two-headed arrow over a splitter that stays while it is dragged. `None` takes the parent's
 	/// shape again. The host sends the shape to the window; see [`crate::ui::Engine::take_pointer_change`].

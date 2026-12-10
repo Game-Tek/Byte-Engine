@@ -268,6 +268,62 @@ it in the simulation callback and leave it unchanged in the frame callback.
 Every task of a runtime names the runtime's state type in its `Tasks`, since
 `with` finds the state by its type.
 
+## Test a behavior
+
+Test a behavior by publishing the messages that make up the situation you want,
+then stepping the simulation and checking what the behavior published. You don't
+build your game's systems or reach into their state: the behavior reacts to the
+messages, as it does in the game.
+
+Put your step in a function that both your tick and your tests call, so a test
+runs the schedule that ships:
+
+```rust
+pub fn step(rules: &mut Runtime<Field>, delta: MediaTime) {
+	let now = rules.now() + delta;
+	rules.advance(Time::new(now, delta));
+	rules.poll();
+	rules.context_mut().paths.update(delta);
+	rules.poll();
+}
+```
+
+In the test, make a world, attach the behavior under test, and publish the
+situation. Make the listeners you assert on before you step:
+
+```rust
+#[test]
+fn a_lethal_strike_deletes_its_target() {
+	let world = MessageScope::standalone("test");
+	let mut rules = Runtime::new(&world, Field::new(&world));
+	rules.attach(minions::behave);
+
+	let target = minions::publish(&world, Minion::new(Player::Guest(1), ARCHER), cell(0, 0));
+	let mut deletions = world.channel::<DeleteMessage>().listener();
+	world.channel::<Strike>().send(Strike { target, damage: ARCHER.health });
+
+	for _ in 0..2 {
+		step(&mut rules, STEP);
+	}
+	assert!(deletions.to_vec().iter().any(|deletion| deletion.handle() == target));
+}
+```
+
+Attach before you publish: an entity that got its component before the attach
+starts no behavior. A message you send between steps reaches the behaviors in
+the next step, and their answer can take one more step, so step until the
+result you expect or for a fixed budget.
+
+To check rules that must hold in every situation, write a watcher task that
+reads what each step published and panics when a rule breaks. Spawn it before
+the behaviors, so it wakes first and sees the whole previous step. Spawn the
+same watcher in your application's debug builds, then drive a test with orders
+drawn from a seeded generator, and print the seed and the orders when it fails,
+so you can recreate the failure.
+
+For the rules a test runs under, see
+[Gameplay tests](/docs/reference/gameplay-testing).
+
 ## Rust API
 
 - [`gameplay::tasks`](/docs/api/latest/byte_engine/gameplay/tasks)

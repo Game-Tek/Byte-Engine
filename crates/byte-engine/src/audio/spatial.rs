@@ -9,6 +9,8 @@ use std::f32::consts::FRAC_PI_4;
 use ahi::audio_hardware_interface::ChannelLayout;
 use math::Vector;
 
+pub(crate) use super::microphone::Front;
+
 /// OpenAL 1.1's default reference distance, in meters: closer sources play at full gain.
 const REFERENCE_DISTANCE: f32 = 1.0;
 /// OpenAL 1.1's default rolloff factor.
@@ -70,33 +72,6 @@ impl Placement {
 	/// Returns whether the playback follows its transform, so its placement can move while it plays.
 	pub(crate) const fn is_positioned(self) -> bool {
 		!matches!(self, Self::NonDiegetic)
-	}
-}
-
-/// The `Front` struct is the horizontal angle a microphone hears as ahead, so a front that covers the view keeps
-/// what's on screen centered and pans what's off screen to the sides.
-///
-/// Set it through [`Microphone::with_front`](super::Microphone::with_front); [`Placement::at`] applies it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Front {
-	/// How far the front reaches to each side per meter ahead: the tangent of half its angle.
-	slope: f32,
-}
-
-impl Front {
-	/// A front of no angle, which pans every source by its own direction.
-	pub(crate) const POINT: Self = Self { slope: 0.0 };
-
-	/// Creates a front `angle` radians wide, centered ahead, like a view. Angles below 0 and from π on are clamped.
-	pub(crate) fn new(angle: f32) -> Self {
-		Self {
-			slope: (angle.clamp(0.0, std::f32::consts::PI - 1e-3) / 2.0).tan(),
-		}
-	}
-
-	/// Returns how far the front reaches to each side at depth `z`; behind the microphone it reaches nowhere.
-	fn half_width(self, z: f32) -> f32 {
-		z.max(0.0) * self.slope
 	}
 }
 

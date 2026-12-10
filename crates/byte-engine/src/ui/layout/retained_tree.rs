@@ -164,7 +164,7 @@ fn text_measurement_inputs(primitive: &Primitives) -> Option<(&str, f32, Option<
 }
 
 // Clip inheritance depends on these container properties, independently of paint color.
-/// The inputs whose change rebuilds clipping and hit geometry. A sector belongs here: it reshapes what the
+/// The inputs whose change rebuilds clipping and hit geometry. Shapes belong here: they reshape what the
 /// pointer can hit without moving the element.
 fn clip_inputs(
 	element: &IdedElement,
@@ -173,7 +173,7 @@ fn clip_inputs(
 	bool,
 	[f32; 4],
 	f32,
-	Option<crate::ui::components::container::Sector>,
+	Option<crate::ui::components::container::ContainerShape>,
 	Option<EdgeFeather>,
 )> {
 	let Primitives::Container(container) = &element.primitive else {
@@ -184,7 +184,7 @@ fn clip_inputs(
 		matches!(container.depth, super::Depth::Absolute(_)),
 		container.corner_radii,
 		container.corner_exponent,
-		container.sector,
+		container.shape(),
 		crate::ui::style::first_layer_feather(element.style.layers()),
 	))
 }

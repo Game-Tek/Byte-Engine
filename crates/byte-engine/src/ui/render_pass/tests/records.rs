@@ -336,6 +336,53 @@ pub(super) fn draw_list_sends_sector_shadows_through_the_blur_list() {
 	assert_eq!(draw_list.blurs[0].radius, 0.0);
 }
 
+/// A trapezoid's outer shadow becomes an offscreen blur under the trapezoid, and its inset shadow is not drawn.
+#[test]
+pub(super) fn draw_list_sends_trapezoid_shadows_through_the_blur_list() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::new();
+
+	engine.mount(async move |ctx| {
+		let _ = ctx
+			.element("tab")
+			.container(|c| {
+				c.trapezoid(Trapezoid::new().left(12.0).right(12.0)).style(
+					ConcreteStyle::new()
+						.layer(
+							ConcreteLayer::default()
+								.color(RGBA::new(0.0, 0.0, 0.0, 0.5).into())
+								.drop_shadow([1.0, 2.0], 3.0),
+						)
+						.layer(ConcreteLayer::default().color(RGBA::white().into()))
+						.layer(
+							ConcreteLayer::default()
+								.color(RGBA::new(0.0, 0.0, 0.0, 0.5).into())
+								.inset_shadow([0.0, 1.0], 1.0),
+						),
+				)
+			})
+			.await;
+	});
+
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+	let render = engine.render();
+	let mut draw_list = UiDrawList::default();
+	update_from_render(render, &mut draw_list);
+
+	assert_eq!(draw_list.elements.len(), 1);
+	assert_eq!(draw_list.blurs.len(), 1);
+	let shadow = draw_list.blurs[0]
+		.shadow
+		.expect("The trapezoid's drop shadow should be a shadow blur");
+	assert_eq!((shadow.offset, shadow.sigma), ([1.0, 2.0], 3.0));
+	assert_eq!(
+		draw_list.blurs[0].trapezoid,
+		Some(Trapezoid::new().left(12.0).right(12.0))
+	);
+	assert_eq!(draw_list.blurs[0].color, [0.0, 0.0, 0.0, 0.5]);
+	assert_eq!(draw_list.blurs[0].radius, 0.0);
+}
+
 #[test]
 pub(super) fn image_trims_its_texture_rectangle_to_the_clip() {
 	let frame_allocator = bumpalo::Bump::new();

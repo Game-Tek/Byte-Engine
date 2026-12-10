@@ -1,6 +1,6 @@
 use super::LayoutElement;
 use crate::ui::{
-	components::container::Sector,
+	components::container::ContainerShape,
 	flow::{Location, Location3, Size},
 };
 
@@ -11,8 +11,8 @@ struct QueryElement {
 	size: Size,
 	/// Index of the polyline a curve is hit along, within its bounds.
 	curve: Option<u32>,
-	/// The sector a container is shaped as, hit within its bounds.
-	sector: Option<Sector>,
+	/// The non-rectangular shape a container takes, hit within its bounds.
+	shape: Option<ContainerShape>,
 }
 
 /// The `HitCurve` struct describes a hit-testable curve as a polyline in layout units.
@@ -46,20 +46,20 @@ pub(crate) struct MouseClickAcceleration {
 impl MouseClickAcceleration {
 	/// Reuses the pointer index while clipped hit geometry stays unchanged.
 	///
-	/// `sectors` holds the sector each element of `layout` is shaped as, by position, one entry per element.
+	/// `shapes` holds the non-rectangular shape each element of `layout` takes, by position, one entry per element.
 	/// `curves` follow the order of the curve entries in `layout`; each names the
 	/// polyline, in `points`, that its element is hit along within its bounds.
 	pub(crate) fn update(
 		&mut self,
 		layout: &[LayoutElement],
-		sectors: &[Option<Sector>],
+		shapes: &[Option<ContainerShape>],
 		curves: &[HitCurve],
 		points: &[Location],
 	) {
 		let mut next_curve = 0u32;
 		let mut elements = std::mem::take(&mut self.scratch);
 		elements.clear();
-		debug_assert_eq!(sectors.len(), layout.len(), "Every layout element needs a sector entry.");
+		debug_assert_eq!(shapes.len(), layout.len(), "Every layout element needs a shape entry.");
 		elements.extend(
 			layout
 				.iter()
@@ -78,7 +78,7 @@ impl MouseClickAcceleration {
 						position: element.position,
 						size: element.size,
 						curve,
-						sector: sectors[index],
+						shape: shapes[index],
 					}
 				}),
 		);
@@ -281,11 +281,19 @@ fn hits(element: &QueryElement, curves: &[HitCurve], points: &[Location], point:
 	if !point_in_layout_element(element, point) {
 		return false;
 	}
-	if let Some(sector) = element.sector {
+	if let Some(shape) = element.shape {
 		let (x, y) = point.into();
 		let (left, top) = Into::<Location>::into(element.position).into();
-		let half = (element.size.x() * 0.5, element.size.y() * 0.5);
-		if !sector.contains(x - left - half.0, y - top - half.1, half.0.min(half.1)) {
+		let inside = match shape {
+			ContainerShape::Sector(sector) => {
+				let half = (element.size.x() * 0.5, element.size.y() * 0.5);
+				sector.contains(x - left - half.0, y - top - half.1, half.0.min(half.1))
+			}
+			ContainerShape::Trapezoid(trapezoid) => {
+				trapezoid.contains(x - left, y - top, element.size.x(), element.size.y())
+			}
+		};
+		if !inside {
 			return false;
 		}
 	}
@@ -465,6 +473,40 @@ mod tests {
 		assert!(at(50.0 + 40.0, 50.0 + 8.0).is_some());
 	}
 
+	#[test]
+	fn trapezoid_containers_are_hit_inside_their_slanted_edges_only() {
+		let mut allocator = bumpalo::Bump::new();
+		let mut engine = Engine::new();
+		engine.mount(async move |ctx| {
+			let mut root = ctx.element("root").container(|c| c).await;
+			// A 100 by 50 trapezoid at the origin whose top edge is inset by 25 on both sides.
+			let _tab = root
+				.element("tab")
+				.container(|c| {
+					c.absolute_position(0, 0)
+						.width(100.into())
+						.height(50.into())
+						.hit_testable(true)
+						.trapezoid(crate::ui::Trapezoid::new().left(25.0).right(25.0))
+				})
+				.await;
+			loop {
+				ctx.render().await;
+			}
+		});
+		let _ = engine.evaluate(Size::new(200, 200), &allocator);
+		allocator.reset();
+
+		let at = |x: f32, y: f32| engine.hit(UiPoint::new(x / 100.0 - 1.0, 1.0 - y / 100.0));
+		// Center and bottom corners are inside the trapezoid.
+		assert!(at(50.0, 25.0).is_some());
+		assert!(at(5.0, 45.0).is_some());
+		assert!(at(95.0, 45.0).is_some());
+		// Top corners are inside the 100x50 box but cut off by the slanted edges.
+		assert!(at(5.0, 5.0).is_none());
+		assert!(at(95.0, 5.0).is_none());
+	}
+
 	/// The topmost element under a point wins: the deepest first, then the one laid out last, and every element's
 	/// bounds keep their fractions.
 	#[test]
@@ -478,7 +520,7 @@ mod tests {
 						position,
 						size,
 						curve: None,
-						sector: None,
+						shape: None,
 					})
 					.collect(),
 				..Default::default()

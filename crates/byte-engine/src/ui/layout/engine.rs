@@ -589,7 +589,7 @@ impl<C: 'static> Engine<C> {
 				if let Some(hit) = hit {
 					retained
 						.acceleration
-						.update(&hit.elements, &hit.sectors, &hit.curves, &hit.points);
+						.update(&hit.elements, &hit.shapes, &hit.curves, &hit.points);
 					self.hit_offsets.clear();
 					self.hit_offsets.resize(tree.elements.len(), u32::MAX);
 					for (offset, element) in hit.elements.iter().enumerate() {
@@ -1146,6 +1146,7 @@ impl<C: 'static> Engine<C> {
 						corner_radii: container.corner_radii,
 						corner_exponent: container.corner_exponent,
 						sector: container.sector,
+						trapezoid: container.trapezoid,
 					}
 				}),
 				Primitives::Curve(curve) => write_entry(curve_elements, count, local_unchanged, placement, |previous| {

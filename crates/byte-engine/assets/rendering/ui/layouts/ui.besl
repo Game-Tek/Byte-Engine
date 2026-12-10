@@ -97,7 +97,7 @@ primitive_paint: fn (header: u32) -> u32 {
 	return header >> 16;
 }
 
-// A rectangle's, its blur's, a sector's, or a sector blur's own edge fade: an index into `masks`, zero for none.
+// A rectangle's, sector's, or trapezoid's (or their blurs') own edge fade: an index into `masks`, zero for none.
 fade_mask: fn (data0: u32) -> u32 {
 	return data0 & 4095;
 }
@@ -132,5 +132,10 @@ curve_caps: fn (data0: u32) -> u32 {
 
 // Whether a sector or a sector blur sweeps a full turn, so no wedge cuts it.
 full_turn: fn (data0: u32) -> bool {
+	return ((data0 >> 12) & 1) != 0;
+}
+
+// Whether a trapezoid or a trapezoid blur keeps its left and right edges vertical instead of its top and bottom horizontal.
+trapezoid_vertical: fn (data0: u32) -> bool {
 	return ((data0 >> 12) & 1) != 0;
 }

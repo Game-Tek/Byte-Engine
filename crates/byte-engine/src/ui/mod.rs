@@ -34,7 +34,7 @@ pub use animation::{
 	ease_in_out, ease_out, ease_out_cubic, ease_out_quart, emphasized_out,
 };
 pub use components::{
-	container::{Container, Sector},
+	container::{Container, Sector, Slant, Trapezoid},
 	curve::{Curve, CurvePath, CurvePoint, CurveSegment},
 	image::{Image, ImageSource},
 	path::{FillRule, Path},

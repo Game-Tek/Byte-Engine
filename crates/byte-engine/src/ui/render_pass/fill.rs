@@ -273,6 +273,7 @@ mod tests {
 				corner_radii: [0.0; 4],
 				corner_exponent: 2.0,
 				sector: None,
+				trapezoid: None,
 				fade: EdgeFeather::none(),
 				radius: 0.0,
 				path: Some(shape(2, square(0.0, 0.0, 10.0))),

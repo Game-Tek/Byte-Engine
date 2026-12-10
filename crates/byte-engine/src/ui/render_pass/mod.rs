@@ -28,7 +28,7 @@ use crate::{
 	},
 	ui::{
 		components::{
-			container::Sector,
+			container::{Sector, Trapezoid},
 			curve::{CurvePoint, CurveSegment},
 		},
 		font::TextSystem,

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::ui::components::container::{Sector, fitted_radii};
+use crate::ui::components::container::{Sector, Trapezoid, fitted_radii};
 use crate::ui::components::image::ImageSource;
 
 /// The UI layer keeps premultiplied coverage in alpha for compositing over the scene.
@@ -127,6 +127,7 @@ pub(super) struct UiDrawElement {
 	pub(super) corner_radii: [f32; 4],
 	pub(super) corner_exponent: f32,
 	pub(super) sector: Option<Sector>,
+	pub(super) trapezoid: Option<Trapezoid>,
 	pub(super) layer_kind: LayerKind,
 	/// A stroke's widths in layout units, top, right, bottom, left; all 0 for a fill or a shadow.
 	pub(super) stroke_widths: [f32; 4],
@@ -142,6 +143,7 @@ pub(super) struct UiBlurDrawElement {
 	pub(super) corner_radii: [f32; 4],
 	pub(super) corner_exponent: f32,
 	pub(super) sector: Option<Sector>,
+	pub(super) trapezoid: Option<Trapezoid>,
 	/// The backdrop layer's own feather, which fades the blur inward from the element's edges. Paths and shadows have none.
 	pub(super) fade: EdgeFeather,
 	pub(super) radius: f32,
@@ -609,6 +611,10 @@ pub(super) const UI_KIND_SHADOW: u32 = 10;
 pub(super) const UI_KIND_INSET_SHADOW: u32 = 11;
 /// A shadow read back from a blurred caster. `radii.x` holds the resolution mix.
 pub(super) const UI_KIND_SAMPLED_SHADOW: u32 = 12;
+/// A trapezoid layer. `a` is the box, `radii` the four fitted corner insets, and `sides` the stroke widths.
+pub(super) const UI_KIND_TRAPEZOID: u32 = 13;
+/// A backdrop blur shaped by a trapezoid. Its resolution mix rides in `color.w`, like every backdrop blur.
+pub(super) const UI_KIND_TRAPEZOID_BLUR: u32 = 14;
 /// The widest shadow sigma, in pixels, that the backdrop blur's filter can reach.
 pub(super) const UI_MAX_SAMPLED_SHADOW_SIGMA: f32 = UI_BLUR_SIGMA_SCALE * 8.0;
 /// Curve piece flags: the piece's segment rounds off its start or its end.
@@ -628,14 +634,16 @@ const _: () = assert!(MAX_UI_PAINTS <= 1 << (32 - HEADER_PAINT_SHIFT));
 const SHAPE_FADE_BITS: u32 = (1 << 12) - 1;
 /// A sector's or sector blur's `data0` flag for a sweep of a full turn, which no wedge cuts.
 pub(super) const SECTOR_FULL_TURN: u32 = 1 << 12;
+/// A trapezoid's or trapezoid blur's `data0` flag for vertical parallel edges instead of horizontal ones.
+pub(super) const TRAPEZOID_VERTICAL: u32 = 1 << 12;
 /// Where a rectangle's, its blur's, or a shadow's corner exponent starts in `data0`, its fixed point steps per unit
 /// above 1, and its width in bits. 18 bits reach past the exponent's limit of 8 and hold every integer exactly.
 const SHAPE_EXPONENT_SHIFT: u32 = 12;
 const SHAPE_EXPONENT_SCALE: f32 = 32_768.0;
 const SHAPE_EXPONENT_BITS: u32 = (1 << 18) - 1;
-/// `data0` flags of a rectangle, its blur, and a shadow: a corner is rounded, and the rectangle is stroked.
+/// `data0` flags of a rectangle, its blur, a trapezoid, and a shadow: a corner is rounded, and the shape is stroked.
 const SHAPE_ROUNDED: u32 = 1 << 30;
-const SHAPE_STROKED: u32 = 1 << 31;
+pub(super) const SHAPE_STROKED: u32 = 1 << 31;
 const _: () = assert!(MAX_UI_MASKS - 1 <= SHAPE_FADE_BITS as usize);
 
 /// Packs the `data0` of a rectangle, its blur, or a shadow with no edge fade: the corner exponent and whether any
@@ -724,11 +732,16 @@ impl UiPrimitive {
 		self.header = (self.header & (HEADER_KIND_BITS | HEADER_MASK_BITS)) | paint << HEADER_PAINT_SHIFT;
 	}
 
-	/// Names the mask entry of a rectangle's, its blur's, a sector's, or a sector blur's own edge fade in `data0`.
+	/// Names the mask entry of a rectangle's, sector's, or trapezoid's (or their blurs') own edge fade in `data0`.
 	pub(super) fn set_fade(&mut self, fade: u32) {
 		debug_assert!(matches!(
 			self.kind(),
-			UI_KIND_RECT | UI_KIND_BLUR | UI_KIND_SECTOR | UI_KIND_SECTOR_BLUR
+			UI_KIND_RECT
+				| UI_KIND_BLUR
+				| UI_KIND_SECTOR
+				| UI_KIND_SECTOR_BLUR
+				| UI_KIND_TRAPEZOID
+				| UI_KIND_TRAPEZOID_BLUR
 		));
 		debug_assert!(fade <= SHAPE_FADE_BITS);
 		self.data0 = (self.data0 & !SHAPE_FADE_BITS) | fade;

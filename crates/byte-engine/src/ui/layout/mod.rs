@@ -19,7 +19,7 @@ use super::{
 };
 use crate::ui::{
 	components::{
-		container::{Container, Sector},
+		container::{Container, Sector, Trapezoid},
 		curve::CurveSegment,
 	},
 	font::TextSystem,
@@ -142,7 +142,7 @@ pub(crate) struct RenderMotion {
 	pub(crate) mask: Option<Geometry>,
 }
 
-/// The `RenderElement` struct stores a rectangle or sector prepared for rendering.
+/// The `RenderElement` struct stores a rectangle, sector, or trapezoid prepared for rendering.
 #[derive(Clone)]
 pub(crate) struct RenderElement {
 	pub(crate) placement: RenderPlacement,
@@ -152,6 +152,7 @@ pub(crate) struct RenderElement {
 	pub(crate) corner_radii: [f32; 4],
 	pub(crate) corner_exponent: f32,
 	pub(crate) sector: Option<Sector>,
+	pub(crate) trapezoid: Option<Trapezoid>,
 }
 
 #[derive(Clone)]

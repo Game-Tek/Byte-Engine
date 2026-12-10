@@ -530,7 +530,7 @@ cost on both sides. It takes 64 bytes, one cache line.
 - `header` packs the kind, the index into the mask table, and the index into
   the paint table. `data0` packs what a kind needs in integers: a rectangle's
   corner exponent, its rounded and stroked flags, and its edge fade's mask
-  index; a sector's full turn flag; a curve piece's slice and caps. The helpers
+  index; a sector's full turn flag; a trapezoid's vertical and stroke flags; a curve piece's slice and caps. The helpers
   in `data.rs` (`shape_bits`, `curve_bits`, and the `UiPrimitive` accessors)
   pack them, and the decoders at the end of `layouts/ui.besl` read them.
 - A gradient's axis and end color, and a material fill's placement, live in the
@@ -620,7 +620,7 @@ one draw per run of its records.
   only changes the color. The vertex stage is the ubershader's, through
   `ui-material.pipeline`, which lists no fragment stage. The render pass requests
   each material's shader into it with `request_pipeline_with_fragment`.
-- **Record.** A material fill is a normal rectangle or sector record. Its paint
+- **Record.** A material fill is a normal rectangle, sector, or trapezoid record. Its paint
   table entry's axis, which a material doesn't use as a gradient, holds the
   pixels per element unit along x and y and where the element's entries start in
   `material_parameters`. The color's alpha holds the element's opacity.
@@ -646,8 +646,8 @@ Rules a change must keep:
 
 - Don't add per-material code to `shading.besl` or the ubershader's fragment
   stages.
-- Keep `material_coverage` the same shape math as the ubershader's rectangle and
-  sector arms, so a material fill and a plain fill of one element cover the same
+- Keep `material_coverage` the same shape math as the ubershader's rectangle,
+  sector, and trapezoid arms, so a material fill and a plain fill of one element cover the same
   pixels.
 - Keep the material ranges disjoint from the moving ones.
 - Read the paint axis of a material record only as the material layout

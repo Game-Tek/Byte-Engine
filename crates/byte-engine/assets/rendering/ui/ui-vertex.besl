@@ -87,7 +87,7 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 	let header: u32 = ui.primitives[primitive].header;
 	let turn: vec4f = ui.masks[primitive_mask(header)].rotation;
 	let kind: u32 = primitive_kind(header);
-	when abs(turn.y) > 0.00001 && (kind == 0 || kind == 1 || kind == 3) {
+	when abs(turn.y) > 0.00001 && (kind == 0 || kind == 1 || kind == 3 || kind == 13 || kind == 14) {
 		true => {
 			along_range = vec2f(along_range.x - 1.0, along_range.y + 1.0);
 			across_range = vec2f(across_range.x - 1.0, across_range.y + 1.0);

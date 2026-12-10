@@ -545,6 +545,28 @@ pub(super) fn run_ui_rect_fragment_vm(values: UiRectFragment) -> [f32; 4] {
 		.at(0, values.pixel_position)
 }
 
+/// Executes the production UI fragment shader for one fragment of a trapezoid layer.
+pub(super) fn run_ui_trapezoid_fragment_vm(
+	rect: [f32; 4],
+	trapezoid: Trapezoid,
+	stroke_widths: [f32; 4],
+	pixel_position: [f32; 2],
+) -> f32 {
+	let insets = trapezoid.fitted(rect[2], rect[3]);
+	let stroked = stroke_widths.iter().any(|&w| w > 0.0);
+	let primitive = UiPrimitive {
+		bounds: [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
+		color: [1.0, 1.0, 1.0, 1.0],
+		a: rect,
+		radii: half(insets),
+		sides: half(stroke_widths),
+		header: UI_KIND_TRAPEZOID,
+		data0: if trapezoid.vertical { TRAPEZOID_VERTICAL } else { 0 }
+			| if stroked { SHAPE_STROKED } else { 0 },
+	};
+	UiFragmentVm::new(&[primitive], &[UiClipMaskEntry::NONE], None).at(0, pixel_position)[3]
+}
+
 /// Executes the production UI fragment shader for one fragment of a sector layer.
 pub(super) fn run_ui_sector_fragment_vm(rect: [f32; 4], sector: Sector, stroke_width: f32, pixel_position: [f32; 2]) -> f32 {
 	let primitive = UiPrimitive {
@@ -605,6 +627,49 @@ pub(super) fn layer_feather_fades_its_own_fill_from_the_edges() {
 	// Edges without a width stay whole.
 	assert!((alpha(UI_KIND_RECT, [89.5, 50.0]) - 1.0).abs() < 0.001);
 	assert!((alpha(UI_KIND_SHADOW, [8.0, 50.0]) - 1.0).abs() < 0.05);
+}
+
+/// Verifies the trapezoid field covers only the slanted quad and strokes each side by its own width.
+#[test]
+pub(super) fn ui_fragment_besl_vm_covers_only_the_trapezoid() {
+	let rect = [0.0, 0.0, 100.0, 50.0];
+	// Horizontal trapezoid: top spans [20, 80], bottom spans [0, 100].
+	let tab = Trapezoid::new().left(20.0).right(20.0);
+	let coverage = |x: f32, y: f32| run_ui_trapezoid_fragment_vm(rect, tab, [0.0; 4], [x, y]);
+	assert!(coverage(50.0, 25.0) > 0.99);
+	assert!(coverage(5.0, 45.0) > 0.99);
+	assert!(coverage(95.0, 45.0) > 0.99);
+	assert!(coverage(5.0, 5.0) < 0.01);
+	assert!(coverage(95.0, 5.0) < 0.01);
+	// On the left slanted edge from (20, 0) to (0, 50), midpoint (10, 25) sits at half coverage.
+	assert!((coverage(10.0, 25.0) - 0.5).abs() < 0.05);
+
+	// Vertical trapezoid: left stays [0, 100], right narrows to [20, 80] in a 50x100 box.
+	let vertical_rect = [0.0, 0.0, 50.0, 100.0];
+	let side = Trapezoid::new().top(-20.0).bottom(-20.0);
+	assert!(run_ui_trapezoid_fragment_vm(vertical_rect, side, [0.0; 4], [25.0, 50.0]) > 0.99);
+	assert!(run_ui_trapezoid_fragment_vm(vertical_rect, side, [0.0; 4], [5.0, 5.0]) > 0.99);
+	assert!(run_ui_trapezoid_fragment_vm(vertical_rect, side, [0.0; 4], [45.0, 5.0]) < 0.01);
+	assert!(run_ui_trapezoid_fragment_vm(vertical_rect, side, [0.0; 4], [45.0, 95.0]) < 0.01);
+
+	// Degenerate top edge forms a 45° triangle with apex at (50, 0).
+	let triangle = Trapezoid::new().left_degrees(45.0).right_degrees(45.0);
+	assert!(run_ui_trapezoid_fragment_vm(rect, triangle, [0.0; 4], [50.0, 25.0]) > 0.99);
+	assert!(run_ui_trapezoid_fragment_vm(rect, triangle, [0.0; 4], [15.0, 10.0]) < 0.01);
+	assert!(run_ui_trapezoid_fragment_vm(rect, triangle, [0.0; 4], [85.0, 10.0]) < 0.01);
+
+	// Uniform stroke covers the slanted edges and drops the interior.
+	let stroked = |x: f32, y: f32| run_ui_trapezoid_fragment_vm(rect, tab, [4.0; 4], [x, y]);
+	assert!(stroked(50.0, 25.0) < 0.01);
+	assert!(stroked(50.0, 2.0) > 0.99);
+	assert!(stroked(12.0, 25.0) > 0.99);
+
+	// Per-side stroke: only the right slanted edge is stroked; top, bottom, and left stay clear.
+	let right_only = |x: f32, y: f32| run_ui_trapezoid_fragment_vm(rect, tab, [0.0, 4.0, 0.0, 0.0], [x, y]);
+	assert!(right_only(88.0, 25.0) > 0.99);
+	assert!(right_only(12.0, 25.0) < 0.01);
+	assert!(right_only(50.0, 2.0) < 0.01);
+	assert!(right_only(50.0, 48.0) < 0.01);
 }
 
 /// Verifies the sector field covers the ring inside its sweep and nothing else.

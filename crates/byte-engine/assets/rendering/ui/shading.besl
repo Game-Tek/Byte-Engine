@@ -246,6 +246,84 @@ sector_record_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	);
 }
 
+// Accumulates one clockwise edge (a -> b) of a trapezoid into (d_sq, max_plane, max_inner).
+// Degenerate zero-length edges (such as a triangle formed when two insets meet) are skipped.
+trapezoid_edge: fn (p: vec2f, a: vec2f, b: vec2f, stroke: f32, state: vec3f) -> vec3f {
+	let edge: vec2f = b - a;
+	let len_sq: f32 = dot(edge, edge);
+	when len_sq <= 0.000001 {
+		true => {
+			return state;
+		}
+		false => {}
+	}
+	let offset: vec2f = p - a;
+	let plane: f32 = (offset.x * edge.y - offset.y * edge.x) * inversesqrt(len_sq);
+	let t: f32 = clamp(dot(offset, edge) / len_sq, 0.0, 1.0);
+	let delta: vec2f = offset - edge * t;
+	return vec3f(
+		min(state.x, dot(delta, delta)),
+		max(state.y, plane),
+		max(state.z, plane + stroke)
+	);
+}
+
+// Coverage of a trapezoid layer. `rect` is (x, y, width, height) in pixels, `insets` are the four fitted corner
+// insets (top left, top right, bottom right, bottom left) in pixels, `sides` are the per-side stroke widths
+// (top, right, bottom, left) in pixels, and `shape` holds the vertical and stroke flags in `data0`.
+trapezoid_coverage: fn (rect: vec4f, shape: u32, insets: vec4f, sides: vec4f, pixel: vec2f) -> f32 {
+	when rect.z <= 0.0 || rect.w <= 0.0 {
+		true => {
+			return 0.0;
+		}
+		false => {}
+	}
+	let p: vec2f = pixel - vec2f(rect.x, rect.y);
+	let v0: vec2f = vec2f(insets.x, 0.0);
+	let v1: vec2f = vec2f(rect.z - insets.y, 0.0);
+	let v2: vec2f = vec2f(rect.z - insets.z, rect.w);
+	let v3: vec2f = vec2f(insets.w, rect.w);
+	when trapezoid_vertical(shape) {
+		true => {
+			v0 = vec2f(0.0, insets.x);
+			v1 = vec2f(rect.z, insets.y);
+			v2 = vec2f(rect.z, rect.w - insets.z);
+			v3 = vec2f(0.0, rect.w - insets.w);
+		}
+		false => {}
+	}
+	let state: vec3f = vec3f(1000000000000.0, 0.0 - 1000000.0, 0.0 - 1000000.0);
+	state = trapezoid_edge(p, v0, v1, sides.x, state);
+	state = trapezoid_edge(p, v1, v2, sides.y, state);
+	state = trapezoid_edge(p, v2, v3, sides.z, state);
+	state = trapezoid_edge(p, v3, v0, sides.w, state);
+	let outer: f32 = when state.y > 0.0 {
+		true => { sqrt(state.x) }
+		false => { state.y }
+	};
+	let fill_coverage: f32 = clamp(0.5 - outer, 0.0, 1.0);
+	when !has_stroke(shape) {
+		true => {
+			return fill_coverage;
+		}
+		false => {}
+	}
+	let hole_coverage: f32 = clamp(0.5 - state.z, 0.0, 1.0);
+	return max(fill_coverage - hole_coverage, 0.0);
+}
+
+// Coverage of a trapezoid record: `radii` holds its fitted corner insets, `sides` its stroke widths,
+// and `data0` its vertical and stroke flags. A trapezoid blur's stroke widths are zero.
+trapezoid_record_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
+	return trapezoid_coverage(
+		ui.primitives[index].a,
+		ui.primitives[index].data0,
+		vec4f(ui.primitives[index].radii),
+		vec4f(ui.primitives[index].sides),
+		pixel
+	);
+}
+
 // Coverage of a turned primitive's quad, whose edges the rasterizer cannot resolve. The vertex
 // stage grew the quad by a pixel so each edge fades across the pixels it crosses. A rounded
 // rectangle's field already fades its own edges, so only square shapes and images need this.
@@ -359,11 +437,11 @@ mask_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	return moved_mask_coverage(ui, index, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
 }
 
-// Coverage left by a layer's own edge fade. Rectangle and sector layers and their backdrop blurs keep the fade's
-// index into `masks` in the low bits of `data0`; zero is no fade. Every other kind uses `data0` for something else.
+// Coverage left by a layer's own edge fade. Rectangle, sector, and trapezoid layers and their backdrop blurs keep the
+// fade's index into `masks` in the low bits of `data0`; zero is no fade. Every other kind uses `data0` for something else.
 fade_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
-	when kind == 0 || kind == 1 || kind == 6 || kind == 7 {
+	when kind == 0 || kind == 1 || kind == 6 || kind == 7 || kind == 13 || kind == 14 {
 		true => {
 			return mask_coverage(ui, fade_mask(ui.primitives[index].data0), pixel);
 		}
@@ -932,7 +1010,7 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 	}
 
 	// Backdrop blur. The shape's coverage is the source alpha.
-	when kind == 1 || kind == 7 || kind == 9 {
+	when kind == 1 || kind == 7 || kind == 9 || kind == 14 {
 		true => {
 			// A backdrop blur paints no color of its own, so its resolution mix rides in the color's alpha.
 			let resolution_mix: f32 = f32(ui.primitives[index].color.w);
@@ -940,6 +1018,7 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 			let shape: f32 = when kind {
 				9 => path_coverage(ui, index, pixel),
 				7 => sector_record_coverage(ui, index, pixel),
+				14 => trapezoid_record_coverage(ui, index, pixel),
 				_ => rect_coverage(
 					ui.primitives[index].a,
 					ui.primitives[index].data0,
@@ -968,6 +1047,8 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 		),
 		// Sector layer.
 		6 => sector_record_coverage(ui, index, pixel),
+		// Trapezoid layer.
+		13 => trapezoid_record_coverage(ui, index, pixel),
 		// Curve piece.
 		2 => curve_coverage(
 			ui,

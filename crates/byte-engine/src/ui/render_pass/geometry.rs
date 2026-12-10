@@ -95,7 +95,7 @@ pub(super) fn build_ui_primitives<'a>(
 				if let Some(shadow) = blur.shadow {
 					let caster = match &blur.path {
 						Some(_) => paths.and_then(|paths| paths.blurs.get(blurs - 1).copied().flatten()),
-						None => sector_caster(blur, shadow, sx, sy),
+						None => shape_caster(blur, shadow, sx, sy),
 					};
 					let Some(mut caster) = caster else {
 						continue;
@@ -424,12 +424,16 @@ fn rectangle_primitive(element: &UiDrawElement, sx: f32, sy: f32) -> Option<UiPr
 	let [top, right, bottom, left] = element.stroke_widths;
 	let sides = [top * sy, right * sx, bottom * sy, left * sx];
 	let radii = pixel_radii(element.corner_radii, radius_scale, rect_width, rect_height);
-	let (header, data0, radii, sides) = match element.sector {
-		Some(sector) => {
+	let (header, data0, radii, sides) = match (element.sector, element.trapezoid) {
+		(Some(sector), _) => {
 			let (data0, radii, sides) = sector_shape(sector, largest(sides), radius_scale);
 			(UI_KIND_SECTOR, data0, radii, sides)
 		}
-		None => (
+		(None, Some(trapezoid)) => {
+			let (data0, radii, sides) = trapezoid_shape(trapezoid, rect_width, rect_height, sides, sx, sy);
+			(UI_KIND_TRAPEZOID, data0, radii, sides)
+		}
+		(None, None) => (
 			UI_KIND_RECT,
 			rounded_shape(radii, element.corner_exponent, largest(sides) > 0.0),
 			half(radii),
@@ -517,9 +521,8 @@ fn blur_step(
 	}));
 }
 
-/// Resolves a sector shadow's caster: the filled sector in white, moved by the offset and unclipped.
-fn sector_caster(blur: &UiBlurDrawElement, shadow: UiShapeShadow, sx: f32, sy: f32) -> Option<UiPrimitive> {
-	let sector = blur.sector?;
+/// Resolves a sector or trapezoid shadow's caster: the filled shape in white, moved by the offset and unclipped.
+fn shape_caster(blur: &UiBlurDrawElement, shadow: UiShapeShadow, sx: f32, sy: f32) -> Option<UiPrimitive> {
 	let rect = snapped_rect(blur.place.position, blur.place.size, sx, sy);
 	let offset = [shadow.offset[0] * sx, shadow.offset[1] * sy];
 	let rect = [
@@ -528,15 +531,26 @@ fn sector_caster(blur: &UiBlurDrawElement, shadow: UiShapeShadow, sx: f32, sy: f
 		rect[2] + offset[0],
 		rect[3] + offset[1],
 	];
-	if rect[2] <= rect[0] || rect[3] <= rect[1] {
+	let (width, height) = (rect[2] - rect[0], rect[3] - rect[1]);
+	if width <= 0.0 || height <= 0.0 {
 		return None;
 	}
-	let (data0, radii, sides) = sector_shape(sector, 0.0, sx.min(sy));
+	let (header, data0, radii, sides) = match (blur.sector, blur.trapezoid) {
+		(Some(sector), _) => {
+			let (data0, radii, sides) = sector_shape(sector, 0.0, sx.min(sy));
+			(UI_KIND_SECTOR, data0, radii, sides)
+		}
+		(None, Some(trapezoid)) => {
+			let (data0, radii, sides) = trapezoid_shape(trapezoid, width, height, [0.0; 4], sx, sy);
+			(UI_KIND_TRAPEZOID, data0, radii, sides)
+		}
+		(None, None) => return None,
+	};
 	Some(UiPrimitive {
 		bounds: rect,
 		color: [1.0; 4],
-		a: [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]],
-		header: UI_KIND_SECTOR,
+		a: [rect[0], rect[1], width, height],
+		header,
 		data0,
 		radii,
 		sides,
@@ -630,12 +644,16 @@ fn blur_primitive(blur: &UiBlurDrawElement, viewport: Extent, sx: f32, sy: f32, 
 	}
 	let (rect_width, rect_height) = (original[2] - original[0], original[3] - original[1]);
 	let radii = pixel_radii(blur.corner_radii, sx.min(sy), rect_width, rect_height);
-	let (header, data0, radii, sides) = match blur.sector {
-		Some(sector) => {
+	let (header, data0, radii, sides) = match (blur.sector, blur.trapezoid) {
+		(Some(sector), _) => {
 			let (data0, radii, sides) = sector_shape(sector, 0.0, sx.min(sy));
 			(UI_KIND_SECTOR_BLUR, data0, radii, sides)
 		}
-		None => (
+		(None, Some(trapezoid)) => {
+			let (data0, radii, sides) = trapezoid_shape(trapezoid, rect_width, rect_height, [0.0; 4], sx, sy);
+			(UI_KIND_TRAPEZOID_BLUR, data0, radii, sides)
+		}
+		(None, None) => (
 			UI_KIND_BLUR,
 			rounded_shape(radii, blur.corner_exponent, false),
 			half(radii),
@@ -670,6 +688,22 @@ fn sector_shape(sector: Sector, stroke_width: f32, scale: f32) -> (u32, [f16; 4]
 		half([inset, 0.0, 0.0, 0.0]),
 		half([finite(sector.inner, 0.0).clamp(0.0, 1.0), start, sweep, stroke_width]),
 	)
+}
+
+/// Packs a trapezoid's shape for the shader as its `data0`, `radii`, and `sides`: the orientation and
+/// stroke flags, the four corner insets fitted to the pixel box, and the per-side stroke widths in pixels.
+fn trapezoid_shape(
+	trapezoid: Trapezoid,
+	width: f32,
+	height: f32,
+	sides: [f32; 4],
+	sx: f32,
+	sy: f32,
+) -> (u32, [f16; 4], [f16; 4]) {
+	let insets = trapezoid.scaled([sx, sy]).fitted(width, height);
+	let data0 = if trapezoid.vertical { TRAPEZOID_VERTICAL } else { 0 }
+		| if largest(sides) > 0.0 { SHAPE_STROKED } else { 0 };
+	(data0, half(insets), half(sides))
 }
 
 /// Resolves one image's clipped quad and the part of the texture it shows. The pass fills in the texture slot.

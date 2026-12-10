@@ -1,7 +1,7 @@
 //! Clipping, clip-mask, and visual-transform preparation.
 
 use super::*;
-use crate::ui::components::container::{Sector, fitted_radii, inner_corners};
+use crate::ui::components::container::{ContainerShape, fitted_radii, inner_corners};
 
 #[derive(Clone, Copy)]
 pub(super) enum EffectiveClip {
@@ -183,8 +183,8 @@ fn inset(geometry: Geometry, widths: [f32; 4]) -> Geometry {
 /// Hit geometry for one frame: clipped bounds, plus the polylines curves are hit along.
 pub(super) struct HitGeometry<'a> {
 	pub(super) elements: Vec<LayoutElement, &'a bumpalo::Bump>,
-	/// The sector each entry of `elements` is shaped as.
-	pub(super) sectors: Vec<Option<Sector>, &'a bumpalo::Bump>,
+	/// The non-rectangular shape each entry of `elements` takes, if any.
+	pub(super) shapes: Vec<Option<ContainerShape>, &'a bumpalo::Bump>,
 	pub(super) curves: Vec<HitCurve, &'a bumpalo::Bump>,
 	pub(super) points: Vec<Location, &'a bumpalo::Bump>,
 }
@@ -203,7 +203,7 @@ pub(super) fn clipped_hit_elements<'a>(
 ) -> HitGeometry<'a> {
 	let mut hit = HitGeometry {
 		elements: Vec::new_in(frame_allocator),
-		sectors: Vec::new_in(frame_allocator),
+		shapes: Vec::new_in(frame_allocator),
 		curves: Vec::new_in(frame_allocator),
 		points: Vec::new_in(frame_allocator),
 	};
@@ -224,10 +224,13 @@ pub(super) fn clipped_hit_elements<'a>(
 			});
 			hit.points.extend_from_slice(&flattened);
 		}
-		// Placement is reused across sector edits, so the shape is read from the tree as it is now.
-		hit.sectors
+		// Placement is reused across shape edits, so the shape is read from the tree as it is now.
+		hit.shapes
 			.push(index.and_then(|index| match &tree.elements[index].primitive {
-				Primitives::Container(container) => container.sector,
+				Primitives::Container(container) => container.shape().map(|shape| match shape {
+					ContainerShape::Sector(sector) => ContainerShape::Sector(sector),
+					ContainerShape::Trapezoid(trapezoid) => ContainerShape::Trapezoid(trapezoid.scaled(states[index].scale)),
+				}),
 				_ => None,
 			}));
 		hit.elements.push(LayoutElement {

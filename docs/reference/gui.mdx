@@ -71,6 +71,7 @@ already exists keeps its properties until an edit changes them.
 | Corner radii | Layout units per corner: top left, top right, bottom right, bottom left | 0 for each | One radius sets all four. Negative or non-finite counts as 0. Where two radii on one side add up to more than that side's length, all four scale down by the same factor until they fit, as CSS does. |
 | Corner exponent | Number | 2 | Superellipse exponent, clamped to `[1, 8]`; non-finite or below 1 counts as 2. |
 | Sector | Optional sector | None | Described after this table. |
+| Trapezoid | Optional trapezoid | None | Described after this table. |
 | Depth | Relative or absolute integer | Relative 1 | |
 | Position | Flow, or an absolute anchor per axis | Flow | An absolute position places the container against its parent's box and doesn't advance the flow cursor. See [Absolute positions](#absolute-positions). |
 | Clip | Boolean | True | |
@@ -91,6 +92,17 @@ outer radius at half the shorter side:
 
 Painting and hits follow the sector. A clipping sector still masks descendants
 to its rectangle and corner radii.
+
+A trapezoid slants two opposing edges inward while keeping the other two
+parallel:
+
+| Field | Value |
+| --- | --- |
+| First, second | Per-side `Slant` in layout units or degrees: left and right when horizontal, or top and bottom when vertical. Positive pulls the top corner inward (horizontal) or left corner inward (vertical); negative pulls the opposite corner inward. Angular slants resolve against the box's perpendicular dimension (`height * tan(deg)` or `width * tan(deg)`). Where two insets on one parallel edge add up to more than that edge's length, all four scale down by the same factor until they fit. |
+| Vertical | Boolean. When false, the top and bottom edges stay horizontal and the left and right edges slant; when true, the left and right edges stay vertical and the top and bottom edges slant. |
+
+Painting and hits follow the trapezoid. A clipping trapezoid still masks
+descendants to its rectangle and corner radii.
 
 ### Text and text field
 
@@ -442,7 +454,7 @@ too, so a zoomed subtree looks the same at any scale:
 | Length | Follows |
 | --- | --- |
 | Curve points, unboxed paths | Each axis's scale |
-| Stroke widths, shadow offsets, feathers | Each axis's scale: top and bottom the vertical one, left and right the horizontal one |
+| Stroke widths, shadow offsets, feathers, trapezoid insets | Each axis's scale: top and bottom the vertical one, left and right the horizontal one (trapezoid insets follow their parallel axis) |
 | Corner radii, shadow sigmas and spreads, backdrop blur radii, sector insets, curve stroke widths, glyph sizes | The smaller of the two scales |
 
 Clips inset by the scaled stroke widths, and masks round by the scaled corner
@@ -502,6 +514,7 @@ be it.
 | Opacity | Doesn't affect hits, even at 0. |
 | Bounds | Half-open: the left and top edges hit, the right and bottom don't. |
 | Sector | The point must also fall inside the sector, shaped against the logical rectangle. |
+| Trapezoid | The point must also fall inside the trapezoid, shaped against the logical rectangle. |
 | Curve | The point must be within half the scaled hit width of the flattened curve, which can reach beyond the declared size. |
 | Frontmost | The highest depth rank, then the later layout index. A held drag source can be excluded. |
 | Outside the indexed area | No hit. |

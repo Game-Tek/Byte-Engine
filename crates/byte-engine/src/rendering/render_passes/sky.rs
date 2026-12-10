@@ -162,6 +162,10 @@ impl SceneBackground for AtmosphereSky {
 	fn create_environment(&mut self, builder: &mut RenderPassBuilder) -> Option<(AtmosphereSkyEnvironment, EnvironmentMaps)> {
 		Some(AtmosphereSkyEnvironment::new(builder))
 	}
+
+	fn environment_intensity(&self, environment: &AtmosphereSkyEnvironment) -> f32 {
+		environment.intensity
+	}
 }
 
 #[repr(C)]
@@ -553,8 +557,10 @@ pub struct AtmosphereSkyEnvironment {
 	diffuse: simple_compute::Pass,
 	/// The GPU counters of the capture, with its downsampling, and of the prefilter.
 	counters: [ghi::CounterHandle; 2],
-	/// The camera height, the sun's direction and illuminance, and the haze that the maps hold, or `None` before their
-	/// first build.
+	/// The peak sun illuminance (in lux) factored out of the captured cubemaps so `RGBA16F` storage stays in range.
+	intensity: f32,
+	/// The camera height, the sun's direction and normalized illuminance, and the haze that the maps hold, or `None`
+	/// before their first build.
 	key: Option<(f32, [f32; 3], [f32; 3], f32)>,
 }
 
@@ -640,11 +646,13 @@ impl AtmosphereSkyEnvironment {
 			specular: specular_passes,
 			diffuse,
 			counters,
+			intensity: 1.0,
 			key: None,
 		};
 		let maps = EnvironmentMaps {
 			irradiance: irradiance.into(),
 			specular: specular.into(),
+			intensity: 1.0,
 		};
 		(environment, maps)
 	}
@@ -661,8 +669,12 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyEnvironment {
 	) -> Option<RenderPassReturn<'a>> {
 		let settings = feature.settings();
 		let sun = sink_sun(sink);
-		// The environment holds physical light, as a baked one does: its readers apply the exposure.
-		let mut data = sky_shader_data(&settings, &sun, &sink.with_exposure_scale(1.0));
+		// Factor the sun's peak illuminance out into `self.intensity` so the `RGBA16F` cubemaps stay well inside
+		// half-float range even for bright daylight suns, and readers restore physical radiance via
+		// `environment_intensity`.
+		let peak = sun.illuminance.x.max(sun.illuminance.y).max(sun.illuminance.z);
+		self.intensity = if peak > 0.0 { peak } else { 1.0 };
+		let mut data = sky_shader_data(&settings, &sun, &sink.with_exposure_scale(1.0 / self.intensity));
 		// The sky barely changes over a meter of height, so the capture follows the camera in whole meters and a camera
 		// that bobs doesn't regenerate the environment every frame.
 		data.camera_position[1] = data.camera_position[1].round();

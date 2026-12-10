@@ -197,6 +197,7 @@ impl VisibilityPipelineManager {
 			&& let Some(crate::rendering::EnvironmentMaps {
 				irradiance: irradiance_image,
 				specular: specular_image,
+				intensity,
 			}) = generated_environment
 		{
 			if self.environment.bound.specular_image != specular_image {
@@ -204,9 +205,12 @@ impl VisibilityPipelineManager {
 					irradiance_image,
 					specular_image,
 					sampler: self.loader.environment_sampler,
-					// Generated light is physical already, so no requested lux rescales it.
+					// Generated light carries its own physical scale in `intensity`, so no requested lux rescales it.
 					upward_illuminance: 0.0,
+					intensity,
 				});
+			} else {
+				self.environment.bound.intensity = intensity;
 			}
 		}
 		if self.environment.descriptors_dirty {

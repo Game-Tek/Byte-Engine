@@ -473,7 +473,7 @@ main: fn (input: StageInput, scene: Scene, fog_light: FogLight) -> void {
 		}
 	}
 	let albedo: vec3f = vec3f(fog_light.parameters.albedo.x, fog_light.parameters.albedo.y, fog_light.parameters.albedo.z);
-	let exposed: vec3f = light * albedo;
+	let exposed: vec3f = light * albedo * fog_light.lighting_data.exposure;
 	// Held to the half-float range so a bright glow around a light never overflows to infinity on store.
 	write(fog_light.scattered_light, pixel, vec4f(
 		min(exposed.x, HALF_FLOAT_MAX),

@@ -449,11 +449,15 @@ pub(super) fn material_body<'a>(
 		("metalness", "f16", surface.metalness, bemx::Surface::DEFAULT_METALNESS),
 		("roughness", "f16", surface.roughness, bemx::Surface::DEFAULT_ROUGHNESS),
 		("occlusion", "f16", surface.occlusion, bemx::Surface::DEFAULT_OCCLUSION),
-		("emission", "vec3f16", surface.emission, bemx::Surface::DEFAULT_EMISSION),
 	] {
 		let value = value_or_default(&mut lowering, input, default)?;
 		assign(&mut statements, &mut lowering, name, narrow, value.syntax);
 	}
+
+	// Emitted light can exceed half-float range before exposure scales it, so it stays in full precision.
+	let emission = value_or_default(&mut lowering, surface.emission, bemx::Surface::DEFAULT_EMISSION)?;
+	lowering.drain_statements_into(&mut statements);
+	statements.push(Node::member_assignment("emission", emission.syntax));
 
 	// Transmitted light can exceed half-float range before exposure scales it, so it stays in full precision, and only a
 	// material that writes it makes the suffix add it.
@@ -546,13 +550,12 @@ pub(super) fn material_hit_body<'a>(
 	let base_color = lowering.addressable(base_color);
 	let color = Node::call("vec3f", (0..3).map(|index| base_color.component(index)).collect());
 	assign(&mut statements, &mut lowering, "albedo", "vec3f16", color);
-	for (name, narrow, input, default) in [
-		("metalness", "f16", surface.metalness, bemx::Surface::DEFAULT_METALNESS),
-		("emission", "vec3f16", surface.emission, bemx::Surface::DEFAULT_EMISSION),
-	] {
-		let value = value_or_default(&mut lowering, input, default)?;
-		assign(&mut statements, &mut lowering, name, narrow, value.syntax);
-	}
+	let metalness = value_or_default(&mut lowering, surface.metalness, bemx::Surface::DEFAULT_METALNESS)?;
+	assign(&mut statements, &mut lowering, "metalness", "f16", metalness.syntax);
+	// Emitted light can exceed half-float range before exposure scales it, so it stays in full precision.
+	let emission = value_or_default(&mut lowering, surface.emission, bemx::Surface::DEFAULT_EMISSION)?;
+	lowering.drain_statements_into(&mut statements);
+	statements.push(Node::member_assignment("emission", emission.syntax));
 
 	let (remaining, stage) = lowering.finish();
 	statements.extend(remaining);

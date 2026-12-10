@@ -11,7 +11,7 @@ transparent_reflection_texel: sampler<{ filter: nearest, mip_filter: nearest, ad
 TransparentReflections: layer {
 	// Half-resolution packed octahedral reflection direction in xy and octahedral geometric normal in zw.
 	reflection_ray: descriptor<{ type: StorageImage<rgba16f>, binding: 0, access: read_write }>;
-	// Half-resolution pre-exposed specular weight (`specular_weight * source_alpha * exposure`) in rgb and roughness in w.
+	// Half-resolution alpha-weighted specular weight (`specular_weight * source_alpha`) in rgb and roughness in w.
 	reflection_specular: descriptor<{ type: StorageImage<rgba16f>, binding: 1, access: read_write }>;
 	// Half-resolution traced specular radiance in rgb, and in w the distance the reflection ray traveled to its hit, or
 	// -1 where the block reflects the environment alone.

@@ -135,11 +135,12 @@ pub(super) struct FogLightShadows {
 }
 
 /// Marches the single pixel of [`fog_light_sink`]'s half-resolution image through `fog` toward a surface at reverse-Z
-/// `depth`, lit by `lights`, every one of which the pixel's tile holds. Returns the scattered light and the distance
-/// channel.
-pub(super) fn run_fog_light(
+/// `depth`, lit by `lights` at `exposure`, every one of which the pixel's tile holds. Returns the scattered light and
+/// the distance channel.
+pub(super) fn run_fog_light_at_exposure(
 	fog: &crate::rendering::ExponentialHeightFog,
 	lights: &[super::super::layout::shader_data::LightData],
+	exposure: f32,
 	depth: f32,
 	shadows: Option<FogLightShadows>,
 ) -> [f32; 4] {
@@ -149,7 +150,7 @@ pub(super) fn run_fog_light(
 		&program,
 		&super::super::render_pass::fog_light_shader_parameters(fog, &sink, 0),
 	);
-	let mut lighting = light_table(&program, lights, 1.0);
+	let mut lighting = light_table(&program, lights, exposure);
 	// The sink's one march pixel lies in the first tile, which holds every light. The tile pass's own tests cover which
 	// lights a tile holds.
 	let mut masks = program.buffer(FOG_LIGHT_TILE_MASKS);
@@ -191,6 +192,16 @@ pub(super) fn run_fog_light(
 	descriptors.bind_image(FOG_LIGHT_OUTPUT, &mut output);
 	run_at(&program, &mut descriptors, [0, 0]);
 	rgba(&output, [0, 0])
+}
+
+/// Marches the single pixel of [`fog_light_sink`]'s half-resolution image at neutral exposure.
+pub(super) fn run_fog_light(
+	fog: &crate::rendering::ExponentialHeightFog,
+	lights: &[super::super::layout::shader_data::LightData],
+	depth: f32,
+	shadows: Option<FogLightShadows>,
+) -> [f32; 4] {
+	run_fog_light_at_exposure(fog, lights, 1.0, depth, shadows)
 }
 
 /// Returns a sun of `lux` lux whose light travels along `travel`, shadowed from view 1 when `shadowed`.
@@ -320,6 +331,21 @@ pub(super) fn fog_light_of_an_unshadowed_sun_is_the_closed_form() {
 	let light = run_fog_light(&uniform_fog(density, 0.5, 1), &[sun], fog_light_depth(5.0), None);
 
 	let expected = lux * henyey_greenstein(0.5, 1.0) * (1.0 - (-density * 5.0f32).exp());
+	assert_rgba_close(light, [expected, expected, expected, (1.0f32 + 5.0).log2()], expected * 1e-3);
+}
+
+/// Verifies the fog march multiplies in the light table's exposure so physical daylight stays well below the half-float
+/// ceiling instead of saturating.
+#[test]
+pub(super) fn fog_light_pre_exposes_high_illuminance() {
+	let density = 0.1;
+	let lux = 100_000.0;
+	let exposure = 1.0 / (1.2 * 32_768.0);
+	let sun = fog_light_sun(lux, -math::UnitVector::z_axis(), false);
+
+	let light = run_fog_light_at_exposure(&uniform_fog(density, 0.5, 1), &[sun], exposure, fog_light_depth(5.0), None);
+
+	let expected = lux * exposure * henyey_greenstein(0.5, 1.0) * (1.0 - (-density * 5.0f32).exp());
 	assert_rgba_close(light, [expected, expected, expected, (1.0f32 + 5.0).log2()], expected * 1e-3);
 }
 

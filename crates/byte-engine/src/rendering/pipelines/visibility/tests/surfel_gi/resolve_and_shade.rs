@@ -230,7 +230,8 @@ impl WhiteShade {
 		.expect("the white hit should take the material hit layers");
 		let white_hit = compile(&besl::lex(&builtins, white_hit).expect("the white hit should link"));
 		let hits = shade.array_buffer("ray_hits", RAY_BUDGET as usize);
-		let lights = shade.buffer("surfel_lighting_data");
+		let mut lights = shade.buffer("surfel_lighting_data");
+		lights.write("exposure", Value::F32(1.0)).expect("lighting exposure");
 		let pipeline = RayTracingPipeline::new(pass, vec![white_hit]).expect("the white hit should run in the shade pass");
 		Self {
 			pipeline,

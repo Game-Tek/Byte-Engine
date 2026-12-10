@@ -427,7 +427,7 @@ main: fn (
 	}
 	let specular_radiance: vec3f = environment_specular * (1.0 - reflection_weight)
 		+ vec3f(traced.light.x, traced.light.y, traced.light.z) * reflection_weight;
-	let reflected: vec3f = specular_weight * specular_radiance;
+	let reflected: vec3f = specular_weight * specular_radiance * material_evaluation.lighting_data.exposure;
 	// A reflection of the environment alone has no hit to follow, which the temporal pass reads as a negative distance.
 	let distance: f32 = -1.0;
 	when reflection_weight > 0.0 {

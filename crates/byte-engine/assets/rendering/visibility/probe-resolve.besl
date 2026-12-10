@@ -98,7 +98,8 @@ probe_debug_color: fn (probe_resolve: ProbeResolve, probe_volume: ProbeVolume, s
 		probe_atlas_uv(slot, normal, PROBE_IRRADIANCE_SIDE, PROBE_IRRADIANCE_TILE, texture_size(probe_volume.probe_irradiance)),
 		0.0
 	);
-	let color: vec4f = view_light(vec3f(irradiance.x, irradiance.y, irradiance.z) * probe_resolve.probe_resolve_parameters.exposure);
+	let scale: f32 = probe_exposure_scale(record.exposure, probe_resolve.probe_resolve_parameters.exposure);
+	let color: vec4f = view_light(vec3f(irradiance.x * scale, irradiance.y * scale, irradiance.z * scale));
 	when record.state == PROBE_STATE_IDLE {
 		true => {
 			return vec4f(color.x * 0.25, color.y * 0.25, color.z * 0.25 + 0.3, 1.0);
@@ -221,10 +222,10 @@ main: fn (input: StageInput, screen_trace: ScreenTrace, probe_volume: ProbeVolum
 	let history: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	when surface {
 		true => {
-			let light: vec4f = probe_volume_lookup(probe_volume, world_position, normal, normalize(camera - world_position), true);
+			let light: vec4f = probe_volume_lookup(probe_volume, world_position, normal, normalize(camera - world_position), true, exposure);
 			when light.w >= 0.0 {
 				true => {
-					history = vec4f(light.x * exposure, light.y * exposure, light.z * exposure, light.w);
+					history = vec4f(light.x, light.y, light.z, light.w);
 				}
 				false => {
 					// No cascade reaches the pixel. It takes the environment's light as if nothing hid the sky, as material

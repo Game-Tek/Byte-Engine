@@ -285,7 +285,7 @@ material_evaluation_gbuffer: fn () -> void {
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
 	surface_albedo = vec4f(f32(albedo.x), f32(albedo.y), f32(albedo.z), f32(metalness));
 	surface_normal = gbuffer_pack_normal(vec3f(normal), f32(roughness));
-	surface_emission = vec4f(f32(emission.x) * exposure, f32(emission.y) * exposure, f32(emission.z) * exposure, 0.0);
+	surface_emission = vec4f(emission.x * exposure, emission.y * exposure, emission.z * exposure, 0.0);
 	surface_geometry = gbuffer_pack_normal(geometric_normal, f32(occlusion));
 	// A frame lit by lightmaps keeps the lightmap light the surface resolve read, pre-exposed like the emission; one lit
 	// by SSGI keeps the interpolated vertex normal its history texels are weighed with. Surfel and probe GI weigh theirs
@@ -342,7 +342,7 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let normal: vec3f16 = vec3f16(gbuffer_unpack_normal(packed_normal));
 	let roughness: f16 = f16(gbuffer_unpack_share(packed_normal));
 	let surface_emission: vec4f = load(gbuffer.surface_emission);
-	let emission: vec3f16 = vec3f16(vec3f(surface_emission.x, surface_emission.y, surface_emission.z) / exposure);
+	let emission: vec3f = vec3f(surface_emission.x, surface_emission.y, surface_emission.z) / exposure;
 	let packed_geometry: u32 = load(gbuffer.surface_geometry).x;
 	let geometric_normal: vec3f = gbuffer_unpack_normal(packed_geometry);
 	let occlusion: f16 = f16(gbuffer_unpack_share(packed_geometry));

@@ -345,6 +345,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				frame,
 				&self.pipeline_manager,
 				sink,
+				exposure,
 				self.environment.intensity(),
 				tracing,
 				hits,

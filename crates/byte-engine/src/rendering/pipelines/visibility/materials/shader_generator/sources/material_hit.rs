@@ -125,7 +125,7 @@ pub(crate) const MATERIAL_HIT_DEFAULTS_SOURCE: &str = r#"
 material_hit_defaults: fn () -> void {
 	let albedo: vec3f16 = vec3f16(1.0, 0.0, 0.0);
 	let metalness: f16 = 0.0;
-	let emission: vec3f16 = vec3f16(0.0, 0.0, 0.0);
+	let emission: vec3f = vec3f(0.0, 0.0, 0.0);
 }
 "#;
 
@@ -137,7 +137,7 @@ material_hit_suffix: fn (payload: HitSurface) -> HitSurface {
 	let hit_surface: HitSurface = payload;
 	hit_surface.albedo = vec3f16(vec3f(albedo) * ((1.0 - f32(metalness)) * facing));
 	hit_surface.front_face = u32(facing);
-	hit_surface.emission = vec3f(emission) * facing;
+	hit_surface.emission = emission * facing;
 	hit_surface.normal = vec3f16(N);
 	return hit_surface;
 }

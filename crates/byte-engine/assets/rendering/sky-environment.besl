@@ -1,5 +1,6 @@
 // Fills the six faces of the sky environment's radiance cube, a face per `thread_layer`, from the sky-view LUT: the sky's radiance in the texel's
-// direction, per lux of sunlight, times the sun's unexposed illuminance. Below the horizon it holds what the sky shows
+// direction, per lux of sunlight, times the sun's normalized illuminance (the peak illuminance is factored out into
+// `environment_intensity` so `rgba16f` storage stays within range). Below the horizon it holds what the sky shows
 // there: the horizon's sky for a full sky, so lighting comes from all around, or black when the sky skips below the
 // horizon. It holds no sun disk, since the directional light already carries the sun.
 use ::byte_engine::rendering::layouts::sky_parameters::*;

@@ -36,10 +36,9 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, pro
 	when hit.distance < 0.0 {
 		true => {
 			let sky: vec4f = texture_lod(probe_volume.probe_environment_specular, direction, PROBE_SKY_LEVEL);
-			let radiance: vec3f = clamp(
+			let radiance: vec3f = max(
 				vec3f(sky.x, sky.y, sky.z) * probe_volume.probe_volume_parameters.environment_intensity,
-				vec3f(0.0, 0.0, 0.0),
-				vec3f(PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE)
+				vec3f(0.0, 0.0, 0.0)
 			);
 			probe_gi_set.probe_ray_results[ray] = ProbeRayResult(radiance, PROBE_MISS_DISTANCE);
 			ray_hits.ray_hit_keys[ray] = NO_HIT;

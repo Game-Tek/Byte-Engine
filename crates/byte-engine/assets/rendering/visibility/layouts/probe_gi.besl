@@ -17,9 +17,9 @@ PROBE_MISS_DISTANCE: const f32 = 1000000.0;
 PROBE_SKY_LEVEL: const f32 = 2.0;
 // How far along its normal a shadow ray leaves a hit, in meters.
 PROBE_HIT_OFFSET: const f32 = 0.002;
-// The most radiance one ray brings back in a channel, in nits, which keeps the half-float atlas finite and a lone
-// bright hit from flashing a probe.
-PROBE_MAX_RADIANCE: const f32 = 30000.0;
+// The most pre-exposed radiance one ray brings back in a channel, which keeps the half-float atlas finite and a lone
+// bright hit from flashing a probe without clipping physical daylight.
+PROBE_MAX_RADIANCE: const f32 = 1024.0;
 // The share of the light reaching a hit that the volume's own bounce adds there: a little under one, so light
 // bouncing between probes settles instead of growing.
 PROBE_BOUNCE_ENERGY: const f32 = 0.95;
@@ -27,8 +27,8 @@ PROBE_BOUNCE_ENERGY: const f32 = 0.95;
 PROBE_HYSTERESIS: const f32 = 0.97;
 // A probe whose rays bring back PROBE_RESTART_RATIO times more or less light, on average, than its irradiance map holds
 // saw its surroundings change: a light went out or came on, a wall appeared, or the level loaded around it. Its average
-// starts over. Noise moves single texels that far, but seldom the mean of every ray. Mean radiances under
-// PROBE_RESTART_FLOOR nits count as that many, so probes in the dark don't restart on noise.
+// starts over. Noise moves single texels that far, but seldom the mean of every ray. Pre-exposed mean radiances under
+// PROBE_RESTART_FLOOR count as that much, so probes in the dark don't restart on noise.
 PROBE_RESTART_RATIO: const f32 = 10.0;
 PROBE_RESTART_FLOOR: const f32 = 0.01;
 // How sharply a distance texel weighs the rays near its direction: the cosine to this power.

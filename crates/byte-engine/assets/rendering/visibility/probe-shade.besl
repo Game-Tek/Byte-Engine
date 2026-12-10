@@ -20,6 +20,7 @@ use ::byte_engine::rendering::visibility::layouts::ray_hits::*;
 // here.
 probe_direct_light: fn (probe_gi_set: ProbeGi, ray_traced_scene: RayTracedScene, position: vec3f, normal: vec3f) -> vec3f {
 	let shadow_origin: vec3f = position + normal * PROBE_HIT_OFFSET;
+	let reach_scale: f32 = sqrt(max(probe_gi_set.probe_lighting_data.exposure, 0.0));
 	let light: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let index: u32 = 0; index < probe_gi_set.probe_lighting_data.light_count; index = index + 1) {
 		when probe_gi_set.probe_lighting_data.lights[index].type == DIRECTIONAL_LIGHT {
@@ -44,7 +45,7 @@ probe_direct_light: fn (probe_gi_set: ProbeGi, ray_traced_scene: RayTracedScene,
 		}
 		let to_light: vec3f = probe_gi_set.probe_lighting_data.lights[index].position - position;
 		let distance_squared: f32 = dot(to_light, to_light);
-		let reach: f32 = probe_gi_set.probe_lighting_data.lights[index].reach;
+		let reach: f32 = probe_gi_set.probe_lighting_data.lights[index].reach * reach_scale;
 		when distance_squared <= 0.0 || distance_squared >= reach * reach {
 			true => {
 				continue;
@@ -110,7 +111,7 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, pro
 			let light: vec3f = probe_direct_light(probe_gi_set, ray_traced_scene, position, normal);
 			// The volume as the last update left it. Where no cascade reaches, or the finest that does has no light around
 			// the hit yet, the hit gets the direct light alone, rather than sky that walls may hide.
-			let bounce: vec4f = probe_volume_lookup(probe_volume, position, normal, -hit.direction, false);
+			let bounce: vec4f = probe_volume_lookup(probe_volume, position, normal, -hit.direction, false, 1.0);
 			when bounce.w >= 0.0 {
 				true => {
 					light = light + vec3f(bounce.x, bounce.y, bounce.z) * PROBE_BOUNCE_ENERGY;
@@ -122,7 +123,7 @@ main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, pro
 		false => {}
 	}
 	probe_gi_set.probe_ray_results[ray] = ProbeRayResult(
-		clamp(radiance, vec3f(0.0, 0.0, 0.0), vec3f(PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE)),
+		max(radiance, vec3f(0.0, 0.0, 0.0)),
 		hit.distance
 	);
 }

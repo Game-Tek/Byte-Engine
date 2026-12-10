@@ -314,6 +314,8 @@ pub(crate) struct ResidentEnvironment {
 	/// The illuminance, in the map's own units, that the environment delivers to an upward-facing surface. It's what
 	/// [`crate::rendering::Environment::with_illuminance`] scales to the requested lux.
 	pub(crate) upward_illuminance: f32,
+	/// The physical scale factor applied to samples when no requested illuminance overrides it.
+	pub(crate) intensity: f32,
 }
 
 /// The `VisibilityResident` enum keeps generic loader results private to the loader boundary.
@@ -920,6 +922,7 @@ impl VisibilityLoaderClient {
 							specular_image: frame.intern_image(specular_image).into(),
 							sampler: self.environment_sampler,
 							upward_illuminance,
+							intensity: 1.0,
 						};
 						self.environments.insert(id.clone(), resident);
 						VisibilityLoaderEvent::EnvironmentReady {

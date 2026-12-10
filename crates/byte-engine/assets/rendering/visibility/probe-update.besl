@@ -164,7 +164,16 @@ probe_updated_record: fn (probe_volume: ProbeVolume, slot: u32, record: ProbeRec
 			false => {}
 		}
 	}
-	return ProbeRecord(offset, state, record.coordinate, updates, probe_volume.probe_volume_parameters.frame_index, 0, 0, 0);
+	return ProbeRecord(
+		offset,
+		state,
+		record.coordinate,
+		updates,
+		probe_volume.probe_volume_parameters.frame_index,
+		probe_volume.probe_volume_parameters.exposure,
+		0,
+		0
+	);
 }
 
 // Returns, for border texel `border` of a map of `side` × `side` texels inside a one texel border, the border texel's
@@ -235,10 +244,17 @@ main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -
 	let cascade: u32 = probe_slot_cascade(slot);
 	let spacing: f32 = probe_volume.probe_volume_parameters.cascades[cascade].spacing;
 	let record: ProbeRecord = probe_volume.probe_records[slot];
+	let exposure: f32 = probe_volume.probe_volume_parameters.exposure;
 	when lane < PROBE_RAYS {
 		true => {
 			let result: ProbeRayResult = probe_gi_set.probe_ray_results[listed * PROBE_RAYS + lane];
-			rays_light[lane] = vec4f(result.radiance.x, result.radiance.y, result.radiance.z, result.distance);
+			// Pre-expose and clamp in exposed units so daylight stays in half-float range without clipping physical light.
+			let exposed: vec3f = clamp(
+				result.radiance * exposure,
+				vec3f(0.0, 0.0, 0.0),
+				vec3f(PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE, PROBE_MAX_RADIANCE)
+			);
+			rays_light[lane] = vec4f(exposed.x, exposed.y, exposed.z, result.distance);
 			rays_direction[lane] = probe_ray_direction(probe_gi_set, lane);
 		}
 		false => {}
@@ -248,7 +264,9 @@ main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -
 			let held: vec2u = probe_tile_origin(slot, PROBE_IRRADIANCE_TILE)
 				+ vec2u(lane % PROBE_IRRADIANCE_SIDE, lane / PROBE_IRRADIANCE_SIDE)
 				+ vec2u(1, 1);
-			irradiance_texels[lane] = image_load(probe_gi_set.probe_irradiance_atlas, held);
+			let previous: vec4f = image_load(probe_gi_set.probe_irradiance_atlas, held);
+			let rescale: f32 = probe_exposure_scale(record.exposure, exposure);
+			irradiance_texels[lane] = vec4f(previous.x * rescale, previous.y * rescale, previous.z * rescale, previous.w);
 		}
 		false => {}
 	}

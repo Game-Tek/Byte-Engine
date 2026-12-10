@@ -58,8 +58,9 @@ ProbeVolumeParameters: struct {
 	frame_index: u32,
 	// Scales the environment's light, as it does for material evaluation.
 	environment_intensity: f32,
+	// Probes store pre-exposed irradiance at the exposure of their last update, so daylight fits half-float storage.
+	exposure: f32,
 	_padding0: u32,
-	_padding1: u32,
 }
 
 // One probe slot. The schedule and update passes write it; the trace pass and lookups read where the probe sits and
@@ -76,9 +77,10 @@ ProbeRecord: struct {
 	updates: u32,
 	// The frame of the probe's last update.
 	updated_frame: u32,
+	// The linear camera exposure at which this probe's irradiance atlas texels were stored.
+	exposure: f32,
 	_padding0: u32,
 	_padding1: u32,
-	_padding2: u32,
 }
 
 probe_atlas_filter: sampler<{ filter: linear, mip_filter: nearest, address: clamp }>;
@@ -89,8 +91,8 @@ ProbeVolume: layer {
 	// One plus the frame each probe was last read by a pixel, or zero for a probe no pixel ever read. Each sink's resolve
 	// marks the probes it reads, and the schedule and update passes read the marks.
 	probe_seen: descriptor<{ type: u32[], binding: 6, access: read_write }>;
-	// Each probe's irradiance over π in RGB, in nits and not pre-exposed, and the cosine-weighted fraction of its rays that
-	// hit geometry in alpha, as octahedral maps in their tiles.
+	// Each probe's pre-exposed irradiance over π in RGB (stored at `record.exposure`), and the cosine-weighted fraction
+	// of its rays that hit geometry in alpha, as octahedral maps in their tiles.
 	probe_irradiance: descriptor<{ type: Texture2D, binding: 2, access: read, sampler: probe_atlas_filter }>;
 	// Each probe's mean distance to what its rays hit around each direction, and the mean squared distance.
 	probe_distance: descriptor<{ type: Texture2D, binding: 3, access: read, sampler: probe_atlas_filter }>;
@@ -248,13 +250,24 @@ ProbeLookup: struct {
 	coverage: f32,
 }
 
+// Converts a probe's stored pre-exposed irradiance from `stored_exposure` to `target_exposure`, or zero if unset.
+probe_exposure_scale: fn (stored_exposure: f32, target_exposure: f32) -> f32 {
+	when stored_exposure > 0.0 {
+		true => {
+			return target_exposure / stored_exposure;
+		}
+		false => {}
+	}
+	return 0.0;
+}
+
 // Gathers the light of the eight probes of `cascade` around `position`, a surface point with the unit `normal`, seen
 // from the unit direction `view` (from the point toward the viewer, or back along the ray that hit it).
 //
 // Each probe weighs its trilinear share, how much it lies in front of the surface, and how visible the point is from
 // it, by Chebyshev's inequality on the distances its rays found around the direction toward the point. The point moves
 // off the surface first, toward the viewer and along the normal, so a surface doesn't shadow itself.
-probe_cascade_lookup: fn (probe_volume: ProbeVolume, cascade: u32, position: vec3f, normal: vec3f, view: vec3f) -> ProbeLookup {
+probe_cascade_lookup: fn (probe_volume: ProbeVolume, cascade: u32, position: vec3f, normal: vec3f, view: vec3f, target_exposure: f32) -> ProbeLookup {
 	let window: ProbeCascade = probe_volume.probe_volume_parameters.cascades[cascade];
 	let bias: vec3f = (normal * 0.2 + view * 0.8) * (0.75 * window.spacing * PROBE_SURFACE_BIAS);
 	let biased: vec3f = position + bias;
@@ -324,7 +337,13 @@ probe_cascade_lookup: fn (probe_volume: ProbeVolume, cascade: u32, position: vec
 					probe_atlas_uv(slot, normal, PROBE_IRRADIANCE_SIDE, PROBE_IRRADIANCE_TILE, irradiance_extent),
 					0.0
 				);
-				light = light + irradiance * weight;
+				let exposure_scale: f32 = probe_exposure_scale(record.exposure, target_exposure);
+				light = light + vec4f(
+					irradiance.x * exposure_scale,
+					irradiance.y * exposure_scale,
+					irradiance.z * exposure_scale,
+					irradiance.w
+				) * weight;
 				total = total + weight;
 			}
 			false => {}
@@ -340,8 +359,8 @@ probe_cascade_lookup: fn (probe_volume: ProbeVolume, cascade: u32, position: vec
 }
 
 // Gathers the probes' light at `position`, a surface point with the unit `normal` seen from the unit direction `view`:
-// irradiance over π in RGB, in nits, and the hit fraction in alpha. Alpha is negative when no cascade covers the point
-// with a probe that lights, so the caller picks a fallback.
+// irradiance over π in RGB, scaled to `target_exposure` (pass 1.0 for unexposed nits), and the hit fraction in alpha.
+// Alpha is negative when no cascade covers the point with a probe that lights, so the caller picks a fallback.
 //
 // The finest cascade whose window holds the point lights it. Within PROBE_CASCADE_BLEND probes of that window's edge,
 // the next cascade blends in, so the light changes smoothly where one cascade hands the point to the next. With
@@ -349,7 +368,7 @@ probe_cascade_lookup: fn (probe_volume: ProbeVolume, cascade: u32, position: vec
 // over, and the whole point when none of them lights. Without it, the lookup stops at the first cascade that holds the
 // point but has no light there: a coarser cascade sees through walls the finer one resolves, so the light it would
 // bounce back into the volume would linger long after the finer probes settle.
-probe_volume_lookup: fn (probe_volume: ProbeVolume, position: vec3f, normal: vec3f, view: vec3f, hand_off: bool) -> vec4f {
+probe_volume_lookup: fn (probe_volume: ProbeVolume, position: vec3f, normal: vec3f, view: vec3f, hand_off: bool, target_exposure: f32) -> vec4f {
 	let light: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let remaining: f32 = 1.0;
 	for (let cascade: u32 = 0; cascade < PROBE_CASCADES; cascade = cascade + 1) {
@@ -362,7 +381,7 @@ probe_volume_lookup: fn (probe_volume: ProbeVolume, position: vec3f, normal: vec
 		let share: f32 = probe_cascade_share(probe_volume, cascade, position);
 		when share > 0.0 {
 			true => {
-				let lookup: ProbeLookup = probe_cascade_lookup(probe_volume, cascade, position, normal, view);
+				let lookup: ProbeLookup = probe_cascade_lookup(probe_volume, cascade, position, normal, view, target_exposure);
 				when lookup.weight > 0.0 {
 					true => {
 						let taken: f32 = share;

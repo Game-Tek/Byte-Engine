@@ -79,7 +79,8 @@ struct ProbeVolumeParameters {
 	cascades: [ProbeCascade; PROBE_CASCADES],
 	frame_index: u32,
 	environment_intensity: f32,
-	_padding: [u32; 2],
+	exposure: f32,
+	_padding: u32,
 }
 
 /// The `ProbeRecord` struct is one probe slot. It matches `ProbeRecord` in `layouts/probe_volume.besl`; only the GPU
@@ -92,7 +93,8 @@ struct ProbeRecord {
 	coordinate: ghi::pod::Vec3f,
 	updates: u32,
 	updated_frame: u32,
-	_padding: [u32; 3],
+	exposure: f32,
+	_padding: [u32; 2],
 }
 
 /// The `ProbeGiParameters` struct carries one frame's settings of the update stages. It matches the struct of the same
@@ -344,15 +346,16 @@ impl ProbeVolume {
 	/// Uploads this frame's probe settings and returns the frame's probe work, or `None` while a probe GI pipeline is
 	/// still compiling, in which case probe GI can't light the frame.
 	///
-	/// `sink` is the first sink, whose camera the cascades follow. `environment_intensity` scales the environment's
-	/// light, as it does for material evaluation; probe light is stored in nits, not pre-exposed, so it needs no
-	/// exposure. `tracing` names the sets and the pipeline the rays trace and shade with, and `hits` where the trace
-	/// keeps their hits.
+	/// `sink` is the first sink, whose camera the cascades follow. `exposure` is the frame's shared linear exposure,
+	/// which probes store their irradiance at so daylight fits half-float storage; `environment_intensity` scales the
+	/// environment's light, as it does for material evaluation. `tracing` names the sets and the pipeline the rays trace
+	/// and shade with, and `hits` where the trace keeps their hits.
 	pub(crate) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		pipeline_manager: &PipelineManagerClient,
 		sink: &Sink,
+		exposure: f32,
 		environment_intensity: f32,
 		tracing: RayTracing,
 		hits: &RayHits,
@@ -367,7 +370,8 @@ impl ProbeVolume {
 			// Only differences between frame indices matter, so wrapping is harmless.
 			frame_index: frame_index as u32,
 			environment_intensity,
-			_padding: [0; 2],
+			exposure,
+			_padding: 0,
 		};
 		let [rotation_x, rotation_y, rotation_z] = random_rotation(frame_index);
 		let probe_budget = self.ray_budget / PROBE_RAYS;

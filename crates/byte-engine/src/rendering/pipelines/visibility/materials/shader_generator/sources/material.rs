@@ -786,7 +786,7 @@ material_evaluation_defaults: fn () -> void {
 	let metalness: f16 = 0.0;
 	let roughness: f16 = 0.5;
 	let occlusion: f16 = 1.0;
-	let emission: vec3f16 = vec3f16(0.0, 0.0, 0.0);
+	let emission: vec3f = vec3f(0.0, 0.0, 0.0);
 	let transmission: vec3f = vec3f(0.0, 0.0, 0.0);
 	let translucency: vec3f16 = vec3f16(0.0, 0.0, 0.0);
 	// Below zero, the material sets no `subsurface_radius` or `thickness`: it doesn't scatter, or passes no light
@@ -1109,7 +1109,7 @@ material_evaluation_suffix_direct: fn () -> void {
 	// Indirect diffuse light and emission seed the diffuse sum, so neither they nor the material terms that weight them
 	// stay live through the loop. Material occlusion, like baked AO, applies to indirect light only. Direct light has
 	// its own shadows.
-	let diffuse: vec3f = vec3f(indirect_diffuse_albedo) * indirect_diffuse_radiance * f32(occlusion) + vec3f(emission);
+	let diffuse: vec3f = vec3f(indirect_diffuse_albedo) * indirect_diffuse_radiance * f32(occlusion) + emission;
 	// A translucent surface is a thin sheet: `translucency` is the share of the light entering one face that leaves
 	// the other, as the albedo is the share that leaves the face it entered. Light on the far side of the surface
 	// therefore takes the diffuse weights with that share in place of the albedo. See the lighting design note.
@@ -1490,14 +1490,14 @@ material_evaluation_suffix_final: fn () -> void {
 	// leave unscattered: the other square root of the albedo, applied in place.
 	when subsurface_scatters {
 		true => {
-			let subsurface_light: vec3f = diffuse - vec3f(emission);
+			let subsurface_light: vec3f = diffuse - emission;
 			let subsurface_exposed: vec3f = subsurface_light * material_evaluation.lighting_data.exposure;
 			write(
 				material_evaluation.subsurface_diffuse,
 				pixel_coordinates,
 				vec4f(subsurface_exposed.x, subsurface_exposed.y, subsurface_exposed.z, 1.0)
 			);
-			diffuse = vec3f(emission) + subsurface_light * vec3f(diffuse_albedo_rgb);
+			diffuse = emission + subsurface_light * vec3f(diffuse_albedo_rgb);
 		}
 		false => {}
 	}
@@ -1569,7 +1569,7 @@ material_evaluation_suffix_final: fn () -> void {
 	// the light that doesn't scatter.
 	when subsurface_scatters {
 		true => {
-			diffuse = vec3f(emission);
+			diffuse = emission;
 		}
 		false => {}
 	}
@@ -1631,9 +1631,9 @@ material_reflection_inline: fn () -> void {
 }
 "#;
 
-/// Exports each 2x2 block's reflection ray, geometric normal, pre-exposed specular weight, roughness, and the blended
-/// surface's reverse-Z depth for the transparent phase's half-resolution reflection trace, leaving specular reflection
-/// out of `lit` so the composite adds it afterward.
+/// Exports each 2x2 block's reflection ray, geometric normal, alpha-weighted specular weight, roughness, and the
+/// blended surface's reverse-Z depth for the transparent phase's half-resolution reflection trace, leaving specular
+/// reflection out of `lit` so the composite adds it afterward.
 pub(crate) const MATERIAL_REFLECTION_TRANSPARENT_SOURCE: &str = r#"
 material_reflection_transparent: fn () -> void {
 	when ((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0 {
@@ -1646,15 +1646,16 @@ material_reflection_transparent: fn () -> void {
 				half_pixel,
 				vec4f(oct_reflection.x, oct_reflection.y, oct_normal.x, oct_normal.y)
 			);
+			// Keep the weight unexposed in [0, 1] so low daylight exposures don't underflow half-float storage; the
+			// trace applies exposure after multiplying by the reflected radiance.
 			let reflection_alpha: f32 = f32(clamp(albedo.w, f16(0.0), f16(1.0)));
-			let specular_scale: f32 = reflection_alpha * material_evaluation.lighting_data.exposure;
 			write(
 				transparent_reflections.reflection_specular,
 				half_pixel,
 				vec4f(
-					specular_weight.x * specular_scale,
-					specular_weight.y * specular_scale,
-					specular_weight.z * specular_scale,
+					specular_weight.x * reflection_alpha,
+					specular_weight.y * reflection_alpha,
+					specular_weight.z * reflection_alpha,
 					f32(roughness)
 				)
 			);

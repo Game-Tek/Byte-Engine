@@ -410,10 +410,17 @@ pub trait SceneBackground: RenderFeature<Pass: RenderPass<Self>> {
 	/// Builds one scene's generated environment and the maps it fills, or `None` when the background lights nothing.
 	///
 	/// The renderer prepares it once per frame with the scene's first sink, and hands its maps to the scene pipelines
-	/// once a frame has filled them. The maps hold unexposed radiance in the baked maps' layout: a cube of irradiance
-	/// over π, and a cube of radiance prefiltered for roughness `level / 7` over eight levels.
+	/// once a frame has filled them. The maps hold radiance in the baked maps' layout: a cube of irradiance over π, and
+	/// a cube of radiance prefiltered for roughness `level / 7` over eight levels, scaled on read by
+	/// [`Self::environment_intensity`].
 	fn create_environment(&mut self, _builder: &mut RenderPassBuilder) -> Option<(Self::Environment, EnvironmentMaps)> {
 		None
+	}
+
+	/// Returns the factor scene pipelines multiply into the maps [`Self::create_environment`] returned, so high
+	/// physical radiances (such as a daylight sky) stay within half-float range in the cubemaps.
+	fn environment_intensity(&self, _environment: &Self::Environment) -> f32 {
+		1.0
 	}
 }
 
@@ -447,12 +454,14 @@ pub struct SceneBackgroundTargets {
 
 /// The `EnvironmentMaps` struct names the cubes a generated environment fills, which scene pipelines bind as they bind
 /// a baked environment's while the scene selects no [`crate::rendering::Environment`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EnvironmentMaps {
 	/// The cube of irradiance over π.
 	pub irradiance: ghi::BaseImageHandle,
 	/// The cube of radiance prefiltered for roughness `level / 7` over eight levels.
 	pub specular: ghi::BaseImageHandle,
+	/// The physical scale factor readers multiply into samples from both cubes.
+	pub intensity: f32,
 }
 
 /// The `SceneBackgroundFrame` struct lends one scene pipeline the scene background for one frame, so the pipeline
@@ -664,7 +673,10 @@ impl<B: SceneBackground> InstalledBackground for InstalledSceneBackground<B> {
 		self.environments
 			.iter()
 			.find(|environment| environment.scene == scene && environment.filled)
-			.map(|environment| environment.maps)
+			.map(|environment| EnvironmentMaps {
+				intensity: self.feature.environment_intensity(&environment.pass),
+				..environment.maps
+			})
 	}
 }
 

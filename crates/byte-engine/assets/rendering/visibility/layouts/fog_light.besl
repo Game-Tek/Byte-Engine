@@ -36,7 +36,7 @@ FogLightParameters: struct {
 	camera_forward: vec4f,
 	// x: 1 + g² and y: 2g for the fog's anisotropy g, z: (1 − g²) / 4π, the phase function's constant factor.
 	phase: vec4f,
-	// rgb: the fog's albedo times the light table's exposure.
+	// rgb: the fog's albedo.
 	albedo: vec4f,
 	// The view-space X/Z and Y/Z slopes at the right and top edges of the image.
 	edge_slopes: vec2f,

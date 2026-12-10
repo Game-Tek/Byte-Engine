@@ -550,6 +550,7 @@ pub(crate) fn create_fallback_environment(
 		specular_image: image.into(),
 		sampler,
 		upward_illuminance: 0.0,
+		intensity: 1.0,
 	}
 }
 
@@ -586,7 +587,7 @@ impl EnvironmentState {
 	fn intensity(&self) -> f32 {
 		match self.illuminance {
 			Some(lux) if self.bound.upward_illuminance > 0.0 => lux / self.bound.upward_illuminance,
-			_ => 1.0,
+			_ => self.bound.intensity,
 		}
 	}
 }

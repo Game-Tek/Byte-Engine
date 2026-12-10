@@ -23,7 +23,7 @@ main: fn (input: StageInput, probe_volume: ProbeVolume, probe_gi_set: ProbeGi) -
 	let record: ProbeRecord = probe_volume.probe_records[slot];
 	when record.coordinate.x != coordinate.x || record.coordinate.y != coordinate.y || record.coordinate.z != coordinate.z {
 		true => {
-			record = ProbeRecord(vec3f(0.0, 0.0, 0.0), PROBE_STATE_UNSET, coordinate, 0, frame, 0, 0, 0);
+			record = ProbeRecord(vec3f(0.0, 0.0, 0.0), PROBE_STATE_UNSET, coordinate, 0, frame, 0.0, 0, 0);
 			probe_volume.probe_records[slot] = record;
 		}
 		false => {}

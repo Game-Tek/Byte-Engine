@@ -532,6 +532,18 @@ mod tests {
 				&[],
 			),
 			(
+				// The layer argument becomes the third coordinate of the element's `sampler2DArray`.
+				"texture-array-layer",
+				false,
+				TEXTURE_ARRAY_LAYER_FRAGMENT,
+				vec![
+					"uniform texture2DArray besl_binding_sprite_textures[];".into(),
+					"texture(sampler2DArray(besl_binding_sprite_textures[nonuniformEXT(".into(),
+					",vec3(_besl_interface_uv,float(_besl_interface_layer)))".into(),
+				],
+				&[],
+			),
+			(
 				// Each input attachment is a subpass input of its color attachment, which helpers read directly.
 				"input-attachments",
 				false,

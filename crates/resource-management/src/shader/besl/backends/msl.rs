@@ -732,6 +732,17 @@ mod tests {
 				&[],
 			),
 			(
+				// The layer argument is the array index of the element's `texture2d_array` sample.
+				"texture-array-layer",
+				false,
+				TEXTURE_ARRAY_LAYER_FRAGMENT,
+				&[
+					"texture2d_array<float> sprite_textures [[id(0)]][8];",
+					"set0.sprite_textures[_besl_interface_texture_index].sample(set0.sprite_textures_sampler[_besl_interface_texture_index], _besl_interface_uv, _besl_interface_layer)",
+				],
+				&[],
+			),
+			(
 				// The primitive index arrives as a `[[primitive_id]]` entry-point parameter that code reads by its
 				// stage-input symbol, instead of a `FragmentInput` attribute.
 				"primitive-index",

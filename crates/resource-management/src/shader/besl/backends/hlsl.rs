@@ -614,6 +614,17 @@ mod tests {
 				&[],
 			),
 			(
+				// The layer argument becomes the third coordinate of the element's `Texture2DArray`.
+				"texture-array-layer",
+				ShaderTypes::Fragment,
+				TEXTURE_ARRAY_LAYER_FRAGMENT,
+				&[
+					"Texture2DArray<float4> operator[](uint i)",
+					"besl_binding_sprite_textures[NonUniformResourceIndex(_besl_interface_texture_index)].Sample(besl_binding_sprite_textures_sampler[NonUniformResourceIndex(_besl_interface_texture_index)], float3(_besl_interface_uv, float(_besl_interface_layer)))",
+				],
+				&[],
+			),
+			(
 				// Input attachments are images read at the pixel, which helpers take from the static copy of the
 				// position the entry point fills. `input.pixel` reads the same position.
 				"input-attachments",

@@ -353,6 +353,19 @@ const DESCRIPTOR_ARRAY_FRAGMENT: &str = r#"
 	}
 "#;
 
+/// A sprite-style fragment that samples one layer of one element of a `Texture2DArray` descriptor array, through a
+/// layer declaration and through a helper, with the layer argument form of `sample`.
+#[cfg(test)]
+const TEXTURE_ARRAY_LAYER_FRAGMENT: &str = r#"
+	SpriteTextures: layer {
+		sprite_textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 8 }>;
+	}
+	main: fn (input: StageInput, sprite_textures: SpriteTextures, pipeline_input: interface { texture_index: u32, layer: u32, uv: vec2f }) -> output { color: vec4f } {
+		let color: vec4f = sample(sprite_textures.sprite_textures[pipeline_input.texture_index], pipeline_input.uv, pipeline_input.layer);
+		return { color };
+	}
+"#;
+
 /// Links `source` with the `sample_texture_2d_array_grad` intrinsic the visibility pipeline declares, which samples
 /// one element of a texture array with explicit derivatives. The linked program's `main` is the fixture's entry point.
 #[cfg(test)]

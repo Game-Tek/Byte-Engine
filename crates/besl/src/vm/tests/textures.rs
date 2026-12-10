@@ -395,3 +395,44 @@ fn parsed_texture_descriptor_arrays_select_runtime_resources() {
 		})
 	);
 }
+
+/// Verifies the layer argument form of `sample` reads the chosen layer of the chosen element of a `Texture2DArray`
+/// descriptor array, as the sprite renderer reads a flipbook frame.
+#[test]
+fn sample_reads_a_layer_of_a_texture_array_descriptor_element() {
+	let builtins = crate::Builtins::new();
+	let script = r#"
+	textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 2 }>;
+
+	main: fn (pipeline_input: interface { index: u32, layer: u32, uv: vec2f }) -> output { color: vec4f } {
+		return { color: sample(textures[pipeline_input.index], pipeline_input.uv, pipeline_input.layer) };
+	}
+	"#;
+	let executable = compile_test_program(script, crate::Program::new(&builtins));
+	// Each element holds two 1x1 layers, with a distinct color per element and layer.
+	let colors = [
+		[[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+		[[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.5]],
+	];
+	let mut textures = colors.map(|layers| {
+		let mut texture = Texture::new_3d(1, 1, 2).expect("Expected array texture allocation");
+		for (layer, color) in layers.into_iter().enumerate() {
+			texture.write_3d([0, 0, layer as u32], color).expect("Expected array texel write");
+		}
+		texture
+	});
+	for (index, layer) in [(1, 1), (0, 1), (1, 0), (0, 0)] {
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture(ResourceSlot::new(index), &mut textures[index as usize]);
+		descriptors.set_input(0, Value::U32(index));
+		descriptors.set_input(1, Value::U32(layer));
+		descriptors.set_input(2, Value::Vec2F([0.5, 0.5]));
+		executable
+			.run_main(&mut descriptors)
+			.expect("Expected layered descriptor array sampling");
+		assert_eq!(
+			descriptors.output(0),
+			Some(Value::Vec4F(colors[index as usize][layer as usize]))
+		);
+	}
+}

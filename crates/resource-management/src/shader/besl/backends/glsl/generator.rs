@@ -588,8 +588,12 @@ impl<'p> Generator<'p> {
 		self.emit_node(string, argument);
 	}
 
-	// Emits ordinary 2D samples, descriptor-array samples, and one selected 2D-array layer.
+	// Emits ordinary 2D samples, descriptor-array samples, and one selected 2D-array layer, which the three-argument
+	// overload names as its last argument.
 	fn emit_sample(&mut self, string: &mut String, arguments: &[besl::NodeId]) {
+		if arguments.len() == 3 {
+			return self.emit_template(string, "texture($0$,vec3($1$,float($2)))", arguments);
+		}
 		match resource_accessor(self.program, &arguments[0]) {
 			Some((ResourceAccessorKind::Texture2DArrayLayer, resource, layer)) => {
 				self.emit_template(string, "texture($0$,vec3($1$,float($2)))", &[resource, arguments[1], layer])

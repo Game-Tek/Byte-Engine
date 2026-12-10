@@ -494,15 +494,21 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		let template = match name {
 			// Texture samples bypass intrinsic bodies.
 			// The accessor's resource and index come first, then the call's own arguments.
-			"sample" => match resource_accessor(program, &arguments[0]) {
-				Some((kind, resource, index)) => {
+			// The three-argument overload names the layer as its last argument, after the element an accessor selects.
+			"sample" => match (resource_accessor(program, &arguments[0]), arguments.get(2)) {
+				(Some((ResourceAccessorKind::DescriptorArray, resource, index)), Some(layer)) => {
+					let template = "$0$d1.Sample($s2, float3($3, float($4)))";
+					return self.emit_template(string, template, &[resource, index, arguments[0], arguments[1], *layer]);
+				}
+				(Some((kind, resource, index)), None) => {
 					let template = match kind {
 						ResourceAccessorKind::DescriptorArray => "$0$d1.Sample($s2, $3)",
 						ResourceAccessorKind::Texture2DArrayLayer => "$0.Sample($s2, float3($3, float($1)))",
 					};
 					return self.emit_template(string, template, &[resource, index, arguments[0], arguments[1]]);
 				}
-				None => "$0.Sample($s0, $1)",
+				(_, Some(_)) => "$0.Sample($s0, float3($1, float($2)))",
+				(None, None) => "$0.Sample($s0, $1)",
 			},
 			"sample_texture_2d_array_grad" => "$0$d1.SampleGrad($0_sampler$d1$,$2$,$3$,$4)",
 			// Ray tracing stage values are system values, or members of the hit a closest hit shades. See

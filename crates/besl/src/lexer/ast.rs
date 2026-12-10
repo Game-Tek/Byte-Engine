@@ -778,8 +778,11 @@ impl BuiltinTypes {
 }
 
 /// The built-in intrinsics with one signature each, in overload order, as [`BuiltinTypes::intrinsic`] reads them.
-const INTRINSICS: [&str; 55] = [
+const INTRINSICS: [&str; 56] = [
 	"sample(texture_sampler: Texture2D, uv: vec2f) -> vec4f",
+	// Names the layer as an argument, so it reaches a layer of one element of a `Texture2DArray` descriptor array, which
+	// `textures[index][layer]` can't: the first index selects the element.
+	"sample(texture_sampler: ArrayTexture2D, uv: vec2f, layer: u32) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f, lod: f32) -> vec4f",
 	"texture_lod(texture: Texture3D, uv: vec3f) -> vec4f",

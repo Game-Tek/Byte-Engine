@@ -591,6 +591,20 @@ main: fn (pipeline_input: interface { sprite_id: u32, uv: vec2f }) -> output { c
 Use `descriptor<{ type: Texture2D, binding: BINDING, access: read, count: COUNT }>` when you need `COUNT`
 independent 2D texture descriptors instead.
 
+A `Texture2DArray` descriptor array holds `COUNT` layered textures. Indexing it
+selects an element, not a layer, so pass the layer to the three-argument
+[`sample`](/docs/reference/besl/intrinsics#texture-operations) instead of
+indexing the element again. `textures[index][layer]` is an error:
+
+```rust
+sprite_textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 1024 }>;
+
+main: fn (pipeline_input: interface { texture_index: u32, layer: u32, uv: vec2f }) -> output { color: vec4f } {
+	let color: vec4f = sample(sprite_textures[pipeline_input.texture_index], pipeline_input.uv, pipeline_input.layer);
+	return { color };
+}
+```
+
 `StorageImageArray` is the storage counterpart: one layered two-dimensional
 image, bound at one mip. Indexing it with a `u32` selects a layer, and the
 [storage image intrinsics](/docs/reference/besl/intrinsics#storage-image-operations)

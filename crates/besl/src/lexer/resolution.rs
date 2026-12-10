@@ -857,6 +857,31 @@ pub(super) fn is_array_texture_reference(program: &Program, expression: &NodeId)
 	}
 }
 
+/// Reports whether `expression` selects one element of a texture descriptor array, as `textures[index]` does.
+///
+/// The lexer rejects a second index on such an element, because the first index already spent the brackets on the
+/// element: a layer goes to an intrinsic's `layer` argument instead.
+pub(super) fn is_texture_descriptor_array_element(program: &Program, expression: &NodeId) -> bool {
+	match program[expression].node() {
+		Nodes::Expression(Expressions::Accessor { left, right }) if is_index(program, right) => {
+			expression_source(program, left).is_some_and(|source| {
+				matches!(
+					program[source].node(),
+					Nodes::Binding {
+						r#type: BindingTypes::CombinedImageSampler { .. },
+						count: Some(_),
+						..
+					}
+				)
+			})
+		}
+		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
+			is_texture_descriptor_array_element(program, &elements[0])
+		}
+		_ => false,
+	}
+}
+
 /// Peels member wrappers and named accesses to the declaration that supplies their value.
 fn expression_source(program: &Program, expression: &NodeId) -> Option<NodeId> {
 	let borrowed = &program[expression];

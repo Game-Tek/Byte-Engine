@@ -97,6 +97,42 @@ mod tests {
 		);
 	}
 
+	/// Verifies the layer argument form of `sample` links on an element of a `Texture2DArray` descriptor array, through a
+	/// layer member as the sprite renderer declares it, and selects the overload that takes a layer.
+	#[test]
+	fn sample_takes_a_layer_of_a_texture_array_descriptor_element() {
+		let builtins = crate::Builtins::new();
+		let source = r#"
+			SpriteTextures: layer {
+				sprite_textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 1024 }>;
+			}
+			main: fn (pipeline_input: interface { texture_index: u32, layer: u32, uv: vec2f }, sprite_textures: SpriteTextures) -> void {
+				let color: vec4f = sample(sprite_textures.sprite_textures[pipeline_input.texture_index], pipeline_input.uv, pipeline_input.layer);
+				color;
+			}
+		"#;
+
+		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("layered sample should lex");
+		let main = program.get_main().expect("Expected main");
+		let Nodes::Function { statements, .. } = program[main].node() else {
+			panic!("Expected function");
+		};
+		let Nodes::Expression(Expressions::Operator { right, .. }) = program[statements[0]].node() else {
+			panic!("Expected the color assignment");
+		};
+		let Nodes::Expression(Expressions::IntrinsicCall { intrinsic, arguments, .. }) = program[right].node() else {
+			panic!("Expected a sample call");
+		};
+		let Nodes::Intrinsic { name, elements, .. } = program[intrinsic].node() else {
+			panic!("Expected intrinsic");
+		};
+		let parameters = elements
+			.iter()
+			.filter(|element| matches!(program[*element].node(), Nodes::Parameter { .. }))
+			.count();
+		assert_eq!((program.text(*name), parameters, arguments.len()), ("sample", 3, 3));
+	}
+
 	#[test]
 	fn source_descriptors_lower_to_existing_flat_binding_types() {
 		let builtins = crate::Builtins::new();
@@ -1039,6 +1075,15 @@ mod tests {
 			(
 				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>; main: fn () -> void { let color: vec4f = sample(sprites[1.0], vec2f(0.0, 0.0)); color; }".into(),
 				vec!["layer index must be u32"],
+			),
+			// A descriptor array element takes its layer as the `sample` argument, not as a second index.
+			(
+				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 4 }>; main: fn () -> void { let index: u32 = 1; let layer: u32 = 2; let color: vec4f = sample(sprites[index][layer], vec2f(0.0, 0.0)); color; }".into(),
+				vec!["can't be indexed again", "sample(textures[index], uv, layer)"],
+			),
+			(
+				"sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>; main: fn () -> void { let layer: u32 = 2; let color: vec4f = sample(sprites[layer], vec2f(0.0, 0.0), layer); color; }".into(),
+				vec!["selects a layer twice"],
 			),
 			// Buffers.
 			(

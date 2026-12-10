@@ -220,24 +220,20 @@ pub(crate) struct OwnedContext {
 	pub(crate) owner: Box<dyn Any>,
 }
 
-/// Creates a self-contained compute and transfer device and context for offline asset processing.
+/// Creates a self-contained device and context for offline asset processing, whose one queue runs `workloads`.
 ///
-/// Returns the context, with the device and instance that keep it alive, and its queue.
-pub(crate) fn create_compute_context() -> Result<(OwnedContext, ghi::QueueHandle), GpuWorkerError> {
+/// Compute processors, such as the mip and environment-map generators, ask for compute and transfer work. A processor
+/// that also draws, such as the thumbnail renderer, adds raster work. Returns the context, with the device and
+/// instance that keep it alive, and its queue.
+pub(crate) fn create_context(workloads: ghi::WorkloadTypes) -> Result<(OwnedContext, ghi::QueueHandle), GpuWorkerError> {
 	let features = ghi::device::Features::new().mesh_shading(false);
 	let mut instance = ghi::implementation::Instance::new(features).map_err(GpuWorkerError::Instance)?;
 	let mut queue = None;
 	let device = instance
-		.create_device(
-			features,
-			&mut [(
-				ghi::QueueSelection::new(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER),
-				&mut queue,
-			)],
-		)
+		.create_device(features, &mut [(ghi::QueueSelection::new(workloads), &mut queue)])
 		.map_err(GpuWorkerError::Device)?;
 	let context = device.create_context().map_err(GpuWorkerError::Context)?;
-	let queue = queue.expect("GHI device creation must populate the requested compute queue handle.");
+	let queue = queue.expect("GHI device creation must populate the requested queue handle.");
 
 	let owner = Box::new((device, instance));
 	Ok((OwnedContext { context, owner }, queue))

@@ -495,6 +495,15 @@ impl<'a> BakeContext<'a> {
 			.map_err(|_| LoadErrors::FailedToProcess)
 	}
 
+	/// Returns the class of the stored resource `id`, such as `Image` or `Mesh`, for a handler that reads resources of
+	/// any class, like the thumbnail handler. `None` when nothing is stored under `id`.
+	///
+	/// Bake `id` with [`Self::bake_dependency`] first, which records it as an input: this only reads what is stored.
+	pub async fn stored_class(&self, id: &str) -> Option<String> {
+		let (resource, _) = self.asset_manager.resource_storage_backend.read(ResourceId::new(id)).await?;
+		Some(resource.class().to_string())
+	}
+
 	/// Reads the stored resource `id` as the runtime would, for a handler that reads what an earlier bake stored, like a
 	/// level's lightmap reading the level's meshes.
 	///

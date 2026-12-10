@@ -341,6 +341,9 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	asset_manager.add_asset_handler(OGGAssetHandler);
 	asset_manager.add_asset_handler(BESLShaderAssetHandler);
 	asset_manager.add_asset_handler(crate::animation::matching::MotionDatabaseAssetHandler);
+	// Debug builds draw thumbnails of images, materials, and meshes for tools; release bakes never store them.
+	#[cfg(debug_assertions)]
+	asset_manager.add_asset_handler(resource_management::asset::handler::implementations::thumbnail::ThumbnailAssetHandler::default());
 	// Only a project that builds baked GI in traces lightmaps, which needs a GPU that traces rays.
 	if features.baked_gi {
 		asset_manager.add_asset_handler(crate::gameplay::level::lightmap::LightmapAssetHandler);

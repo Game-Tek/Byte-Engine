@@ -260,6 +260,10 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 - Bring third_person under message-driven gameplay tests, as isometric is (`docs/reference/gameplay-testing.mdx`). Split its tick into one step function that both the tick and tests call, and give its gameplay state headless constructors, so a test makes a world, attaches the NPC and player behaviors, publishes the situation, and pumps without a window.
 - Turn buggy's controls into messages, so a test drives the vehicle by sending them instead of through an input device, then test its handling under the gameplay test rules.
 
+- Show debug thumbnails in the editor's Cmd+E explorer. Debug bakes store a `Thumbnail` per image, material, variant, and mesh (`crates/resource-management/src/resources/thumbnail.rs`); query it by `source` and draw its `pixels` stream next to each row.
+- Color mesh thumbnails by material. `ThumbnailRequest::Mesh` draws every primitive in one gray (`crates/resource-management/src/processing/thumbnail/gpu.rs`); use each primitive's material base color, then update the Mesh shading row of the Thumbnails section in `docs/reference/assets.mdx`.
+- Run the GPU thumbnail tests on Vulkan and DX12. The mesh thumbnail's GLSL and HLSL shaders in `crates/resource-management/src/processing/thumbnail/gpu.rs` were only compiled and run through Metal.
+
 # P3 - Conditional optimizations
 
 - Avoid formatted shader-stage strings while hashing shader descriptors if shader-cache profiling identifies meaningful churn.

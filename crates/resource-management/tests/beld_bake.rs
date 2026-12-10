@@ -360,6 +360,7 @@ fn failed_and_successful_resource_traces_are_inspectable_and_queryable() {
 			"broken.png".to_string(),
 			beld::OutputFormat::JSON,
 			beld::Payload::None,
+			None,
 			&mut std::io::sink(),
 		)),
 		Ok(())
@@ -370,6 +371,7 @@ fn failed_and_successful_resource_traces_are_inspectable_and_queryable() {
 			"successful.audio".to_string(),
 			beld::OutputFormat::JSON,
 			beld::Payload::None,
+			None,
 			&mut std::io::sink(),
 		)),
 		Ok(())

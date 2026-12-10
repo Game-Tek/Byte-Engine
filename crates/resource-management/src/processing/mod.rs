@@ -4,3 +4,5 @@ pub mod processors;
 pub mod ibl;
 #[cfg(feature = "gpu-processing")]
 pub(super) mod gpu_worker;
+#[cfg(all(debug_assertions, feature = "gpu-thumbnails"))]
+pub(crate) mod thumbnail;

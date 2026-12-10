@@ -1,0 +1,107 @@
+// Draws a material on a sphere into a thumbnail, one pixel per invocation. `common.besl` comes before this source.
+//
+// `material_program` in `material.rs` writes the material's textures in place of the `textures` marker and the
+// statements that compute its surface in place of the `surface` marker. Those statements read the `thumbnail_*` locals
+// and end by declaring `base_color`, `opacity`, `metalness`, `roughness`, `shading_normal`, `emission`, and
+// `occlusion`.
+
+output: descriptor<{ type: StorageImage<rgba8>, binding: 0, access: write }>;
+//{textures}
+
+// Mirrors `MaterialPushConstants` in `gpu.rs`.
+push_constant: push_constant {
+	// The time the graph's `time` node reads, in seconds.
+	time: f32,
+}
+
+// The radius of the drawn sphere in pixels: 120 pixels across, centered.
+SPHERE_RADIUS_PIXELS: const f32 = 60.0;
+
+// The GGX normal distribution of Walter et al., "Microfacet Models for Refraction through Rough Surfaces" (2007).
+ggx_distribution: fn (n_dot_h: f32, alpha: f32) -> f32 {
+	let alpha_squared: f32 = alpha * alpha;
+	let denominator: f32 = n_dot_h * n_dot_h * (alpha_squared - 1.0) + 1.0;
+	return alpha_squared / (PI * denominator * denominator);
+}
+
+// The height-correlated Smith visibility term of Heitz, "Understanding the Masking-Shadowing Function in
+// Microfacet-Based BRDFs" (2014), folded with the BRDF's 1 / (4 n·l n·v).
+smith_visibility: fn (n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+	let alpha_squared: f32 = alpha * alpha;
+	let view: f32 = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - alpha_squared) + alpha_squared);
+	let light: f32 = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - alpha_squared) + alpha_squared);
+	return 0.5 / max(view + light, 0.000001);
+}
+
+// Schlick's Fresnel approximation, "An Inexpensive BRDF Model for Physically-based Rendering" (1994).
+schlick_fresnel: fn (f0: vec3f, v_dot_h: f32) -> vec3f {
+	let weight: f32 = pow(1.0 - v_dot_h, 5.0);
+	return f0 + (vec3f(1.0, 1.0, 1.0) - f0) * weight;
+}
+
+// The light a metallic-roughness surface reflects toward `view` from the thumbnail's one directional light, which
+// delivers an irradiance of π toward `normalize(-1, 1, 1)`.
+direct_light: fn (base_color: vec3f, metalness: f32, roughness: f32, normal: vec3f, view: vec3f) -> vec3f {
+	let light: vec3f = normalize(vec3f(-1.0, 1.0, 1.0));
+	let half_vector: vec3f = normalize(light + view);
+	let n_dot_l: f32 = max(dot(normal, light), 0.0);
+	let n_dot_v: f32 = max(dot(normal, view), 0.0001);
+	let n_dot_h: f32 = max(dot(normal, half_vector), 0.0);
+	let v_dot_h: f32 = max(dot(view, half_vector), 0.0);
+	let alpha: f32 = roughness * roughness;
+
+	let f0: vec3f = mix(vec3f(0.04, 0.04, 0.04), base_color, metalness);
+	let specular: vec3f = schlick_fresnel(f0, v_dot_h) * (ggx_distribution(n_dot_h, alpha) * smith_visibility(n_dot_v, n_dot_l, alpha));
+	let diffuse: vec3f = base_color * ((1.0 - metalness) / PI);
+	return (diffuse + specular) * (PI * n_dot_l);
+}
+
+main: fn (input: StageInput) -> void {
+	let pixel: vec2u = input.thread_id;
+	when pixel.x >= THUMBNAIL_EXTENT || pixel.y >= THUMBNAIL_EXTENT {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let background: vec3f = checker(pixel.x, pixel.y);
+
+	// The pixel's center on the sphere's silhouette, in sphere radii, with +x right and +y up.
+	let center: f32 = f32(THUMBNAIL_EXTENT) * 0.5;
+	let px: f32 = (f32(pixel.x) + 0.5 - center) / SPHERE_RADIUS_PIXELS;
+	let py: f32 = (center - f32(pixel.y) - 0.5) / SPHERE_RADIUS_PIXELS;
+	let radius_squared: f32 = px * px + py * py;
+	when radius_squared > 1.0 {
+		true => {
+			write(output, pixel, opaque(srgb_encode(background)));
+			return;
+		}
+		false => {}
+	}
+
+	// The orthographic ray along -Z hits the unit sphere at its front, where the position is the normal.
+	let thumbnail_normal: vec3f = vec3f(px, py, sqrt(max(0.0, 1.0 - radius_squared)));
+	let thumbnail_position: vec3f = thumbnail_normal;
+	let thumbnail_view: vec3f = vec3f(0.0, 0.0, 1.0);
+	// Equirectangular coordinates: u turns about +Y from +Z toward +X, and v runs from the north pole down.
+	let thumbnail_uv: vec2f = vec2f(
+		atan2(thumbnail_normal.x, thumbnail_normal.z) / (2.0 * PI) + 0.5,
+		0.5 - asin(clamp(thumbnail_normal.y, -1.0, 1.0)) / PI
+	);
+	// Along increasing u. At the poles, where longitude turns in place, any horizontal direction serves.
+	let around: vec3f = vec3f(thumbnail_normal.z, 0.0, -thumbnail_normal.x);
+	let thumbnail_tangent: vec3f = when dot(around, around) > 0.000001 {
+		true => { normalize(around) }
+		false => { vec3f(1.0, 0.0, 0.0) }
+	};
+	let thumbnail_bitangent: vec3f = cross(thumbnail_normal, thumbnail_tangent);
+	let thumbnail_screen: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5) / f32(THUMBNAIL_EXTENT);
+
+	//{surface}
+
+	let normal: vec3f = normalize(shading_normal);
+	let ambient: vec3f = base_color * (0.15 * occlusion * (1.0 - metalness));
+	let light: vec3f = direct_light(base_color, metalness, clamp(roughness, 0.0, 1.0), normal, thumbnail_view) + ambient + emission;
+	let shown: vec3f = mix(background, reinhard(light), clamp(opacity, 0.0, 1.0));
+	write(output, pixel, opaque(srgb_encode(shown)));
+}

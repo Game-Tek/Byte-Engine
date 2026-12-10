@@ -19,7 +19,8 @@ use crate::{
 
 /// Inspects one resource by ID or UID and writes it in the selected format, the JSON format to `output`.
 ///
-/// Pass `payload` to add the decoded stream bytes, which needs [`OutputFormat::JSON`]. Call [`crate::tools::beld::query`] when you
+/// Pass `payload` to add the decoded stream bytes, which needs [`OutputFormat::JSON`]. Pass `png` to also write a
+/// [thumbnail](/docs/reference/assets#thumbnails)'s pixels to that PNG file. Call [`crate::tools::beld::query`] when you
 /// need to find resources by class or indexed properties first, or [`crate::tools::beld::bake_dry_run`] to see what a bake would
 /// produce without a store.
 pub async fn inspect(
@@ -27,6 +28,7 @@ pub async fn inspect(
 	id: String,
 	format: OutputFormat,
 	payload: Payload,
+	png: Option<std::path::PathBuf>,
 	output: &mut impl std::io::Write,
 ) -> Result<(), i32> {
 	let payload = payload_format(payload, format)?;
@@ -64,10 +66,13 @@ pub async fn inspect(
 	attach_provenance(&mut document, &storage_backend, resource.id())?;
 	attach_trace(&mut document, &storage_backend, resource.id()).await?;
 
-	let payload_bytes = match payload {
-		Some(_) => Some(read_payload(&resource, reader).await?),
-		None => None,
+	let payload_bytes = match payload.is_some() || png.is_some() {
+		true => Some(read_payload(&resource, reader).await?),
+		false => None,
 	};
+	if let (Some(path), Some(bytes)) = (&png, &payload_bytes) {
+		write_thumbnail_png(&resource, bytes, path)?;
+	}
 	let payload = match (payload, &payload_bytes) {
 		(Some(payload), Some(bytes)) => Some(inspect_payload(&resource, bytes, payload).map_err(|error| {
 			log::error!("{}", error);
@@ -88,6 +93,48 @@ pub async fn inspect(
 	}
 
 	Ok(())
+}
+
+/// Fails `--png` in release builds, which bake no thumbnails.
+#[cfg(not(debug_assertions))]
+fn write_thumbnail_png(resource: &crate::SerializableResource, _: &[u8], _: &std::path::Path) -> Result<(), i32> {
+	log::error!(
+		"Resource '{}' has no pixels to write as a PNG. The most likely cause is a release build of BELD, which bakes and reads no thumbnails. Use a debug build.",
+		resource.id()
+	);
+	Err(1)
+}
+
+/// Writes the pixels of a thumbnail resource to a PNG file at `path`.
+#[cfg(debug_assertions)]
+fn write_thumbnail_png(resource: &crate::SerializableResource, pixels: &[u8], path: &std::path::Path) -> Result<(), i32> {
+	let fail = |message: String| {
+		log::error!("{message}");
+		1
+	};
+	if resource.class() != "Thumbnail" {
+		return Err(fail(format!(
+			"Resource '{}' has no pixels to write as a PNG. The most likely cause is a `{}` ID where a thumbnail's was meant. Pass the ID with `.thumbnail` after the source's name, such as `textures/wood.png.thumbnail`.",
+			resource.id(),
+			resource.class()
+		)));
+	}
+	let extent = crate::resources::thumbnail::THUMBNAIL_EXTENT;
+	let image = image::RgbaImage::from_raw(extent, extent, pixels.to_vec()).ok_or_else(|| {
+		fail(format!(
+			"Thumbnail '{}' holds {} bytes, not the {} of its pixels. The most likely cause is a store written by another engine version. Bake it again.",
+			resource.id(),
+			pixels.len(),
+			crate::resources::thumbnail::THUMBNAIL_BYTES
+		))
+	})?;
+	image.save_with_format(path, image::ImageFormat::Png).map_err(|error| {
+		fail(format!(
+			"Thumbnail '{}' couldn't be written to '{}': {error}. The most likely cause is a folder that doesn't exist or isn't writable. Pass a path in a writable folder.",
+			resource.id(),
+			path.display()
+		))
+	})
 }
 
 /// Adds what the store remembers about how `id` came to be stored, so a reader can see what its bake observed and

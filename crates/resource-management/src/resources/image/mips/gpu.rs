@@ -34,7 +34,7 @@ use super::{
 use crate::{
 	processing::gpu_worker::{
 		ComputeKernel, GpuWorkerError, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT, create_besl_compute_kernel,
-		create_compute_context, create_compute_kernel,
+		create_context, create_compute_kernel,
 	},
 	types::{Formats, Gamma},
 };
@@ -565,7 +565,7 @@ struct GPUMipProcessor {
 
 impl GPUMipProcessor {
 	fn try_new(upload_slots: usize) -> Result<Self, GPUMipError> {
-		let (mut gpu, queue) = create_compute_context()?;
+		let (mut gpu, queue) = create_context(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER)?;
 		gpu.context.set_frames_in_flight(GPU_SLOTS as u8);
 		let mip_kernel = create_compute_kernel(
 			&mut gpu.context,

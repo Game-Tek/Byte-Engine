@@ -22,6 +22,8 @@ default = []
 gpu-processing = ["dep:ghi"]
 gpu-ibl = ["gpu-processing"]
 gpu-mips = ["gpu-processing"]
+# Debug thumbnails of images, materials, and meshes, drawn on the GPU; only debug builds bake them.
+gpu-thumbnails = ["gpu-processing"]
 # The BELD command line each application's own BELD binary runs.
 beld = ["dep:anstream", "dep:clap", "dep:ratatui", "dep:simple_logger", "dep:sysinfo", "serde/derive"]
 

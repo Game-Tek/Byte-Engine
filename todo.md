@@ -257,6 +257,8 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 - Test that glTF and FBX URI resolution stays inside the asset root, including absolute paths and `..` segments.
 - Extend BETP and raw-datagram fuzzing past canonical packets. The current targets do not cover the UDP adapters, a lost challenge response, or two clients on one socket.
 - Add UI tests for sampled colors, remaining layout behavior, primitive styles, and non-box bounds.
+- Bring third_person under message-driven gameplay tests, as isometric is (`docs/reference/gameplay-testing.mdx`). Split its tick into one step function that both the tick and tests call, and give its gameplay state headless constructors, so a test makes a world, attaches the NPC and player behaviors, publishes the situation, and pumps without a window.
+- Turn buggy's controls into messages, so a test drives the vehicle by sending them instead of through an input device, then test its handling under the gameplay test rules.
 
 # P3 - Conditional optimizations
 
@@ -266,7 +268,7 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 # P2 - Architecture and module cohesion
 
 - Give the remaining shared state one owner. Clippy bans `Arc`, `Rc`, `Cell`, `RefCell`, `OnceCell`, `OnceLock`, `LazyLock`, `LazyCell` and `UnsafeCell` (`clippy.toml`), and every module that used them when the ban started carries `#![expect(clippy::disallowed_types, reason = "Not given one owner yet; ...")]`; `rg 'Not given one owner yet'` lists them. The largest are the message bus and its listeners and channels, the inspector, pipeline compilation, the loading lanes and upload staging, the GPU worker, the UI layout runtime and fonts, the editor's `Rc` callbacks, and the benches' `LazyLock` fixtures. Move each module's state into its owner, lend borrows or handles, and delete the module's `expect`.
-- Move the entity handle counter into its owner. `COUNTER` in `crates/byte-engine/src/core/factory.rs` is a process-wide static that `Handle::new` and `Handle::run` take identities from, because no single owner creates every factory and message-backed component. Give the world, or whatever creates them, the counter and hand identities out through `&mut`.
+- Move the entity handle counter into its owner. `COUNTER` in `crates/byte-engine/src/core/factory.rs` is a process-wide static that `Handle::new` and `Handle::run` take identities from, because no single owner creates every factory and message-backed component. Give the world, or whatever creates them, the counter and hand identities out through `&mut`. Gameplay tests need this to compare two runs in one process by handle: today they compare by content (`docs/reference/gameplay-testing.mdx#repeated-runs`), and an exact replay of a recorded session needs the same handles too.
 
 ## Visibility rendering
 

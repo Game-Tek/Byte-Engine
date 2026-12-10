@@ -2,7 +2,6 @@
 
 use math::Degrees;
 
-use super::spatial::Front;
 use crate::core::Entity;
 
 /// The `Microphone` struct is where a scene's positioned playbacks are heard from, usually the camera, so sounds pan
@@ -37,3 +36,30 @@ impl Microphone {
 }
 
 impl Entity for Microphone {}
+
+/// The `Front` struct is the horizontal angle a microphone hears as ahead, so a front that covers the view keeps
+/// what's on screen centered and pans what's off screen to the sides.
+///
+/// Set it through [`Microphone::with_front`]; the mixer applies it as it places each playback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Front {
+	/// How far the front reaches to each side per meter ahead: the tangent of half its angle.
+	slope: f32,
+}
+
+impl Front {
+	/// A front of no angle, which pans every source by its own direction.
+	pub(crate) const POINT: Self = Self { slope: 0.0 };
+
+	/// Creates a front `angle` radians wide, centered ahead, like a view. Angles below 0 and from π on are clamped.
+	pub(crate) fn new(angle: f32) -> Self {
+		Self {
+			slope: (angle.clamp(0.0, std::f32::consts::PI - 1e-3) / 2.0).tan(),
+		}
+	}
+
+	/// Returns how far the front reaches to each side at depth `z`; behind the microphone it reaches nowhere.
+	pub(crate) fn half_width(self, z: f32) -> f32 {
+		z.max(0.0) * self.slope
+	}
+}

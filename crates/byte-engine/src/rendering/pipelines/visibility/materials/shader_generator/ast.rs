@@ -53,12 +53,12 @@ pub(super) struct MaterialReconstructionFeatures {
 
 impl MaterialReconstructionFeatures {
 	/// Reports whether the prefix rebuilds the tangent frame.
-	fn needs_tangent_frame(self) -> bool {
+	pub(super) fn needs_tangent_frame(self) -> bool {
 		self.reads_tangent_frame || self.writes_normal
 	}
 
 	/// Reports whether the prefix interpolates the texture coordinates, which the tangent frame is built from too.
-	fn needs_uv(self) -> bool {
+	pub(super) fn needs_uv(self) -> bool {
 		self.reads_uv || self.needs_tangent_frame()
 	}
 }

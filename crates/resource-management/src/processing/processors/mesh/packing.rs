@@ -43,6 +43,25 @@ pub struct MeshProcessorSession {
 	scratch: MeshProcessingScratch,
 }
 
+impl Clone for MeshProcessorSession {
+	/// Copies what the session has processed, so it can finish twice: once as it is and once with more primitives, as
+	/// a mesh with an impostor is stored before its impostor bakes and again after. The scratch isn't copied.
+	fn clone(&self) -> Self {
+		Self {
+			vertex_layout: self.vertex_layout.clone(),
+			skeleton: self.skeleton.clone(),
+			skins: self.skins.clone(),
+			source_blocks: self.source_blocks.clone(),
+			blocks: self.blocks.clone(),
+			primitives: self.primitives.clone(),
+			area_levels: self.area_levels.clone(),
+			area_positions: self.area_positions.clone(),
+			settings: self.settings,
+			scratch: MeshProcessingScratch::default(),
+		}
+	}
+}
+
 impl MeshProcessorSession {
 	/// Starts a short-lived processing session that borrows one source primitive at a time.
 	///
@@ -462,6 +481,16 @@ impl MeshProcessorSession {
 		Ok(())
 	}
 
+	/// Returns whether any primitive is skinned.
+	pub fn is_skinned(&self) -> bool {
+		!self.skins.is_empty()
+	}
+
+	/// Returns whether other primitives take over from any primitive, as [`Self::replace_primitives`] makes them.
+	pub fn has_takeovers(&self) -> bool {
+		self.primitives.iter().any(|primitive| primitive.replaced_at.is_some())
+	}
+
 	/// Returns how many primitives the session holds, which is the index the next pushed primitive gets.
 	pub fn primitive_count(&self) -> usize {
 		self.primitives.len()
@@ -493,27 +522,10 @@ impl MeshProcessorSession {
 			.fold(level_distance(&positions, &replaced_indices, &by_indices), f32::max)
 			.max(f32::MIN_POSITIVE);
 
-		// A sphere around every primitive's sphere, centered on the box around their boxes.
 		let involved = || replaced.clone().chain(by.clone());
-		let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-		for primitive in involved().map(|index| &self.primitives[index]) {
-			let [x, y, z, radius] = primitive.bounding_sphere;
-			for (axis, center) in [x, y, z].into_iter().enumerate() {
-				min[axis] = min[axis].min(center - radius);
-				max[axis] = max[axis].max(center + radius);
-			}
-		}
-		let center: [f32; 3] = std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5);
-		let radius = involved()
-			.map(|index| {
-				let [x, y, z, radius] = self.primitives[index].bounding_sphere;
-				let offset = [x - center[0], y - center[1], z - center[2]];
-				offset.iter().map(|component| component * component).sum::<f32>().sqrt() + radius
-			})
-			.fold(0.0, f32::max);
-
+		let sphere = enclosing_sphere(involved().map(|index| &self.primitives[index]));
 		for index in involved() {
-			self.primitives[index].bounding_sphere = [center[0], center[1], center[2], radius];
+			self.primitives[index].bounding_sphere = sphere;
 		}
 		for primitive in &mut self.primitives[replaced] {
 			primitive.replaced_at = Some(error);
@@ -521,6 +533,41 @@ impl MeshProcessorSession {
 		for lod in self.primitives[by].iter_mut().flat_map(|primitive| &mut primitive.lods) {
 			lod.error += error;
 		}
+	}
+
+	/// Pushes the proxy box of an impostor drawn with material slot `material_slot`, and makes it take over from every
+	/// primitive pushed before it once the mesh's projected diameter falls below `switch_size` of the view's shorter
+	/// side, as the [impostors reference](/docs/reference/impostors#detail-level) specifies.
+	///
+	/// Every primitive gets the bake sphere, which bounds them all at full detail, and the method returns it. Call it
+	/// once every other primitive is pushed, on a mesh without skins and without primitives that already take over
+	/// from others.
+	pub fn push_impostor(&mut self, material_slot: usize, switch_size: f32) -> [f32; 4] {
+		debug_assert!(self.skins.is_empty(), "skinned meshes have no impostor");
+		debug_assert!(
+			self.primitives.iter().all(|primitive| primitive.replaced_at.is_none()),
+			"an impostor takes over from primitives no other primitive takes over from"
+		);
+		let sphere = enclosing_sphere(self.primitives.iter());
+		let error = super::super::impostor::takeover_error(sphere[3], switch_size);
+		let has = |semantic| self.vertex_layout.iter().any(|component| component.semantic == semantic);
+		let streams = super::super::impostor::ProxyStreams {
+			normals: has(VertexSemantics::Normal),
+			tangents: has(VertexSemantics::Tangent),
+			uvs: has(VertexSemantics::UV),
+		};
+		let proxy = super::super::impostor::ProxyBox::new(sphere, material_slot, streams);
+		let replaced = self.primitives.len();
+		self.push_primitive(&proxy)
+			.unwrap_or_else(|error| panic!("The proxy box is valid geometry, so packing it can't fail: {error:?}"));
+		for primitive in &mut self.primitives[..replaced] {
+			primitive.replaced_at = Some(error);
+			primitive.bounding_sphere = sphere;
+		}
+		let impostor = &mut self.primitives[replaced];
+		impostor.bounding_sphere = sphere;
+		impostor.lods[0].error = error;
+		sphere
 	}
 
 	/// Appends the full-detail surface of a processed `primitive`, read back from the payload blocks: its vertices to
@@ -851,6 +898,7 @@ struct MeshProcessingScratch {
 
 /// The `AreaLevel` struct holds one coarser level's preserved-area positions until the mesh finishes and its
 /// primitive's material decides whether they are stored.
+#[derive(Clone)]
 struct AreaLevel {
 	primitive: usize,
 	level: u8,
@@ -860,6 +908,7 @@ struct AreaLevel {
 	displacement: f32,
 }
 
+#[derive(Clone)]
 struct PackedStreamBlock {
 	stream_type: Streams,
 	level: u8,
@@ -1283,4 +1332,25 @@ fn texture_lightmap_uvs<P: MeshPrimitiveSource>(
 		uvs,
 		cramped: false,
 	}))
+}
+
+/// Returns a sphere around the spheres of `primitives`, centered on the box around them, as xyz center and w radius.
+fn enclosing_sphere<'a>(primitives: impl Iterator<Item = &'a Primitive> + Clone) -> [f32; 4] {
+	let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+	for primitive in primitives.clone() {
+		let [x, y, z, radius] = primitive.bounding_sphere;
+		for (axis, center) in [x, y, z].into_iter().enumerate() {
+			min[axis] = min[axis].min(center - radius);
+			max[axis] = max[axis].max(center + radius);
+		}
+	}
+	let center: [f32; 3] = std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5);
+	let radius = primitives
+		.map(|primitive| {
+			let [x, y, z, radius] = primitive.bounding_sphere;
+			let offset = [x - center[0], y - center[1], z - center[2]];
+			offset.iter().map(|component| component * component).sum::<f32>().sqrt() + radius
+		})
+		.fold(0.0, f32::max);
+	[center[0], center[1], center[2], radius]
 }

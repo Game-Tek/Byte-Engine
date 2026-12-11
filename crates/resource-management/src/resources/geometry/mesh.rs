@@ -10,7 +10,7 @@ use crate::{
 ///
 /// The same type is stored and loaded: a primitive names its material by index into [`Mesh::materials`], so
 /// primitives that share a material share one reference and nothing is solved per primitive.
-#[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Primitive {
 	/// Index of this primitive's material variant in [`Mesh::materials`].
 	pub material: u32,

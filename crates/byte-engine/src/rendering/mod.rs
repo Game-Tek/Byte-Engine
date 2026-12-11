@@ -22,6 +22,7 @@ pub mod lighting;
 pub mod debug;
 pub mod decal;
 pub mod device;
+pub(crate) mod impostors;
 
 pub mod particles;
 pub mod resources;

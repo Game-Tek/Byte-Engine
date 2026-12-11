@@ -19,7 +19,7 @@ ignores any other, such as a material-level `type`:
 
 | Field | Value |
 | --- | --- |
-| `domain` | Required. The renderer that draws the material: `World` for the scene, or `UI` for a user interface fill. The domain selects how the graph becomes a shader; see [Domains](/docs/reference/bemx#domains). A domain with no installed generator fails the bake. |
+| `domain` | Required. The renderer that draws the material: `World` for the scene, `UI` for a user interface fill, or `Impostor` for an [impostor](/docs/reference/impostors#impostor-domain). The domain selects how the graph becomes a shader; see [Domains](/docs/reference/bemx#domains). A domain with no installed generator fails the bake. |
 | `graph` | Required. The asset ID of the `.bemx` file that describes the material's surface. |
 | `variables` | Required. The material's parameters, in order. Each is an object with `name`, `data_type`, `value`, and optionally `type`. The graph's `parameter` and `image` nodes read them by name. |
 | `alpha_mode` | How the graph's `opacity` covers the surface: `"Opaque"`, `"Mask"`, or `"Blend"`. Default `"Opaque"`. See [Alpha modes](#alpha-modes). |

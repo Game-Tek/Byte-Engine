@@ -6,6 +6,7 @@ pub mod audio;
 pub mod flipbook;
 pub mod video;
 pub mod image;
+pub mod impostor;
 pub mod lut;
 pub mod mesh;
 pub mod terrain;

@@ -377,6 +377,8 @@ impl ShadowMaps {
 			self.local_pipelines.resolve(pipeline_manager)?,
 			coverage.map(|coverage| coverage.local),
 		);
+		// Impostors cast the shadow of their blended silhouette, which the impostor depth shader cuts and writes.
+		let [directional_impostor, local_impostor] = [1, 2].map(|pass| coverage.map(|coverage| coverage.impostor[pass]));
 		let [depth_pyramid_pipeline] = self.depth_pyramid_pipeline.resolve(pipeline_manager)?;
 		// The layout counts only the suns that draw cascades, none under virtual shadow maps.
 		let cascade_count = SHADOW_CASCADE_COUNT * work.suns.len().min(work.layout.suns);
@@ -444,12 +446,13 @@ impl ShadowMaps {
 			// of once per view. Only the run's layers are cleared, so every other map keeps what it holds.
 			let record_run = |c: &mut ghi::implementation::CommandBufferRecording, run: &ShadowRun| {
 				// Only orthographic cascades skip small casters; a perspective map's widths change with distance.
-				let (name, target, extent, pipelines, minimum_caster_extent) = match run.image {
+				let (name, target, extent, pipelines, impostor_pipeline, minimum_caster_extent) = match run.image {
 					ShadowImage::Directional => (
 						"Directional Shadow Map",
 						directional,
 						directional_extent,
 						directional_pipelines,
+						directional_impostor,
 						minimum_cascade_caster_extent,
 					),
 					ShadowImage::Cone(size_class) => (
@@ -457,6 +460,7 @@ impl ShadowMaps {
 						cone[size_class],
 						class_extent(size_class),
 						local_pipelines,
+						local_impostor,
 						0.0,
 					),
 					ShadowImage::Point(size_class) => (
@@ -464,6 +468,7 @@ impl ShadowMaps {
 						point[size_class],
 						class_extent(size_class),
 						local_pipelines,
+						local_impostor,
 						0.0,
 					),
 				};
@@ -476,7 +481,11 @@ impl ShadowMaps {
 				)
 				.layers(run.first_layer, run.count)];
 				let c = c.start_render_pass(extent, &attachments);
-				let ranges = dispatches.opaque_layer.into_iter().zip(pipelines);
+				let ranges = dispatches
+					.opaque_layer
+					.into_iter()
+					.zip(pipelines)
+					.chain([(dispatches.impostor, impostor_pipeline)]);
 				let (first_view, count) = (run.first_view as usize, run.count as usize);
 				record_meshlet_dispatches(
 					c,

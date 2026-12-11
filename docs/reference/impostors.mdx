@@ -1,0 +1,267 @@
+---
+title: Impostors
+description: Octahedral impostors, the far level of detail for meshes such as trees, bushes and rocks.
+icon: Trees
+---
+
+# Impostors
+
+An impostor replaces a mesh, once it's small on screen, with views of that mesh baked ahead of time.
+Byte Engine implements **octahedral impostors**. The views are taken from directions laid out on an octahedron-mapped grid, and the three views closest to the camera direction are blended at runtime. Each view stores surface data rather than final color, so impostors are lit, shadowed and fogged like the mesh they replace.
+
+Impostors exist for foliage first. A forest is tens of thousands of trees, and most of them cover a few pixels.
+
+This page is the specification. Where the engine follows a published method it uses that method's formulas and constants. Points that are Byte Engine's own design are marked **Engine design**.
+
+## Lifecycle
+
+1. A glTF, GLB or FBX model opts in with an `impostor` block in its [sidecar](/docs/reference/assets#sidecars).
+2. Baking the model's mesh bakes its impostor too, on the GPU, with the engine's own visibility pipeline and the materials the mesh draws with.
+3. The impostor becomes one more primitive of the mesh. It [takes over](/docs/reference/assets#authored-detail-levels) from the mesh's other primitives once the mesh is small on screen.
+4. The renderer draws that primitive in its own layer, with an [Impostor domain](#impostor-domain) material that blends the baked views.
+
+**Engine design.** Impostors bake with the asset, like [lightmaps](/docs/reference/assets#lightmaps), so nothing bakes while an application runs.
+
+## Asset description
+
+```json
+{
+	"impostor": {
+		"projection": "hemi_octahedral",
+		"frames": 16,
+		"resolution": 2048,
+		"alpha_cutoff": 0.5,
+		"switch_size": 0.1
+	}
+}
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `projection` | `"hemi_octahedral"` \| `"octahedral"` | `"hemi_octahedral"` | Hemi-octahedral covers only the upper hemisphere. Use it for objects that stand on the ground; it spends every frame on views the camera can reach. Octahedral covers the whole sphere; use it for objects seen from below. |
+| `frames` | power of two, 2 to 64 | `16` | Frames per atlas axis. The atlas holds `frames × frames` views. |
+| `resolution` | power of two | `2048` | Atlas side in texels. Each frame is `resolution / frames` texels wide, and at least 16. |
+| `alpha_cutoff` | `0..1` | `0.5` | Blended coverage below this is left out, as a `Mask` material's [cutoff](/docs/reference/bema#alpha-modes). |
+| `switch_size` | `(0, 1]` | `0.1` | Projected diameter, as a fraction of the view's shorter side, below which the impostor takes over from the mesh. |
+| `material` | asset ID | `byte_engine/rendering/impostor.bema` | The [Impostor domain](#impostor-domain) material the impostor's variant specializes. |
+
+`frames` and `resolution` come from the defaults of Unreal's Impostor Baker, as starting points to tune per asset.
+Every key is optional. Unknown keys, or values outside these ranges, fail the bake.
+A model without an `impostor` block has no impostor.
+
+The block can't be used with:
+
+- [authored detail levels](/docs/reference/assets#authored-detail-levels) whose primitives take over from others;
+- skinned models.
+
+Either combination fails the bake.
+
+## Resources
+
+Baking the mesh writes the impostor into the mesh's own resources:
+
+| Resource | ID | Contents |
+|---|---|---|
+| Primitive | One more primitive of the `Mesh` | The [proxy box](#proxy-box), one detail level, and the takeover error from [Detail level](#detail-level). Its material is the variant below. |
+| `Variant` | `<mesh>#impostor` | A variant of the `material` setting's material. It binds the three layers and the static values `frames` and `projection`, with `alpha_mode` `Mask` and the `alpha_cutoff` setting. |
+| `Image` | `<mesh>#impostor/albedo`, `#impostor/normal_depth`, `#impostor/surface` | The atlas layers below. |
+
+These are [container fragments](/docs/reference/assets#container-fragments) of the model. Requesting any of them bakes the mesh.
+
+### Bake sphere
+
+Every frame is an orthographic view of one sphere in mesh space: the bounding sphere the takeover rule shares between the mesh's primitives and the impostor, around all of them at full detail.
+`C` is its center and `R` its radius.
+
+### Atlas layers
+
+| Layer | Channels | Color space |
+|---|---|---|
+| `albedo` | RGB albedo, A coverage | sRGB |
+| `normal_depth` | RGB mesh-space normal (`n * 0.5 + 0.5`), A depth | linear |
+| `surface` | R roughness, G metalness, B occlusion, A unused | linear |
+
+- **Depth** is the signed distance from the frame plane along the frame's view direction, divided by `R` and remapped from `-1..1` to `0..1`. The frame plane passes through `C`, facing the frame's direction.
+- **Coverage** is 1 where the frame's view hits the mesh and 0 elsewhere.
+- **Emission** isn't baked. A mesh's emission is lost at impostor distance.
+
+Each layer is encoded as BC7 with a full mip chain; the albedo's levels keep the coverage of `alpha_cutoff`. The frame tiles are power-of-two squares aligned to their own size, so each mip level down to one texel per frame holds whole frames. The [frame blend](#frame-blend) never samples a level past that one, so no sample mixes two frames.
+
+## Octahedral mapping
+
+Directions are in mesh space with **+Y up**.
+`L1(d) = |d.x| + |d.y| + |d.z|`.
+
+**Octahedral** (Cigolle et al. 2014):
+
+```text
+encode(d):
+	p = d.xz / L1(d)
+	if d.y < 0: p = (1 - |p.yx|) * sign(p)
+	return p * 0.5 + 0.5
+```
+
+**Hemi-octahedral** (Brucks 2018). It's defined for `d.y ≥ 0`, so directions below the horizon are clamped to `d.y = 0` first:
+
+```text
+encode(d):
+	p = d.xz / L1(d)
+	return vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5
+```
+
+`decode` is the exact inverse of each. `sign(0)` is 1.
+
+**Frame directions.** Frame `(i, j)` is baked from direction `decode(vec2(i, j) / (frames - 1))`, the direction from `C` toward its camera.
+Frame centers sit on grid vertices, so the grid edges map exactly to the pole and the horizon.
+
+**Frame basis.** A frame looks along `f = -direction`. Its image plane's axes are:
+
+- `right = normalize(cross(a, f))`, where `a` is +Z when `|f.y| > 0.99` and +Y otherwise;
+- `up = cross(f, right)`.
+
+A point `p` relative to `C` lies at tile coordinates `u = dot(p, right) / R * 0.5 + 0.5` and `v = 0.5 - dot(p, up) / R * 0.5`. Frame `(i, j)` occupies the atlas tile in column `i` and row `j`.
+
+## Bake
+
+The impostor bakes on the GPU, after the mesh, its materials and their images, on a thread of its own with a headless device, as the lightmap bake does.
+A change to any of those inputs bakes it again. A machine without a GPU that supports mesh shading fails the bake.
+
+The bake draws with shaders built from the mesh's own materials only. Materials of other assets are no input of it, so changing them never bakes the impostor again.
+
+1. **Scene.** The mesh is the only instance, with an identity transform, drawn at full detail (level 0). There is no light, environment or post-processing.
+2. **Frames.** Each frame gets one orthographic view:
+	- it looks along the frame's `f` toward `C`, with the frame basis above;
+	- it spans `2R` on each side;
+	- its near and far planes lie at `R` in front of and behind `C`.
+
+	It renders a square of `resolution / frames` texels.
+3. **Visibility.** The visibility pass draws the mesh with every material's own coverage, so masked leaves are cut as at runtime.
+4. **Surface capture.** Each texel the visibility pass covers takes the surface of the triangle it shows: base color, shading normal, roughness, metalness and occlusion, as the material's own generated code computes them for the renderer. Normals are in world space, which is mesh space under the identity transform.
+5. **Depth and coverage.** Each covered texel's depth is its surface's position through the frame's view. A texel the visibility pass leaves empty, the background, has coverage 0.
+6. **Dilation.** Passes in turn give each texel without coverage the mean of its 8 neighbors within the same tile that hold a value, until every texel of the tile holds one. Coverage stays 0 in those texels. This stops mips and filtering from bleeding background into silhouettes (Brucks 2018).
+7. **Store.** The layers are encoded through the image processor and stored with the variant and the mesh.
+
+## Impostor domain
+
+**Engine design.** A material's [domain](/docs/reference/bemx#domains) names the renderer that draws it. The `Impostor` domain draws impostor primitives. Its generator makes two programs from the graph:
+
+- a raster fragment program for the [impostor layer](#raster-passes);
+- a material evaluation program.
+
+Both begin with the [frame blend](#frame-blend). The graph then turns the blended values into a surface.
+
+An Impostor material declares these variables. Each impostor's variant binds them, and a material without them fails the bake.
+
+| Variable | `data_type` | `type` | Value |
+|---|---|---|---|
+| `albedo`, `normal_depth`, `surface` | `Texture2D` | | The atlas layers |
+| `frames` | `float` | `Static` | The `frames` setting |
+| `projection` | `float` | `Static` | 0 for hemi-octahedral, 1 for octahedral |
+
+The domain lists these geometric properties, read with `geompropvalue`:
+
+| Property | Type | Value |
+|---|---|---|
+| `impostor_base_color` | `vector3` | Blended albedo |
+| `impostor_normal` | `vector3` | Blended normal, in world space |
+| `impostor_roughness` | `float` | Blended roughness |
+| `impostor_metalness` | `float` | Blended metalness |
+| `impostor_occlusion` | `float` | Blended occlusion |
+| `impostor_coverage` | `float` | Blended coverage |
+
+- An Impostor graph can also read `constant`, `parameter`, `time` and the math, channel, color and condition nodes.
+- A graph that reads `position`, `normal`, `tangent`, `bitangent`, `texcoord`, `viewdirection`, `screenposition`, `scenecolor`, `sceneposition` or `image` fails to bake.
+- So does a graph that connects `displacement`, `transmission`, `translucency`, `subsurface_radius` or `thickness`.
+- `opacity` is compared with the cutoff in the impostor layer's fragment program, so it may read the impostor properties. This is the one view-dependent opacity the engine allows. That program blends only albedo and depth, so there `opacity` may read only `impostor_base_color` and `impostor_coverage`; a graph whose `opacity` reads another impostor property fails to bake.
+
+`byte_engine/rendering/impostor.bema` connects each property to the surface input of the same name, and `impostor_coverage` to `opacity`.
+A project can tint or age its impostors with its own Impostor material, named in the `material` setting.
+
+## Detail level
+
+**Engine design.** An impostor is a [takeover primitive](/docs/reference/rendering#the-visibility-pipeline). It follows every rule that a primitive taking over from others follows:
+
+- it's drawn only where its error is within the allowed error, and the mesh's primitives only where it isn't;
+- it uses the shared bounding sphere;
+- shadow views and the forced level treat it as they treat any takeover;
+- rays never hit it, and hit the mesh's primitives instead.
+
+Its one detail level has a constant error, in mesh units, of:
+
+```text
+E = 0.002 * R / switch_size
+```
+
+At `render.lod.bias` 1 and without the small-instance allowance, the allowed error at distance `d` is `0.001 * 2 * d * tan(fov / 2)` along the view's shorter side. So the impostor takes over where `R / (d * tan(fov / 2)) = switch_size`: where the sphere's projected diameter is `switch_size` of that side.
+`d` is measured to the sphere's nearest point, as for every level. The bias and the small-instance allowance move the switch as they move every other level.
+
+**Transition.** The switch is hard, as for every takeover. A dithered cross-fade (Brucks 2018) is planned for all takeovers.
+
+## Runtime rendering
+
+### Proxy box
+
+**Engine design.** The impostor primitive's geometry is the cube that circumscribes the bake sphere:
+
+- 24 vertices, four per face, at `C ± R` on each axis, with outward face normals and zero UVs;
+- 12 triangles, wound to face outward;
+- one meshlet.
+
+Every view ray that hits the sphere crosses a front face of the cube, which is all the frame blend needs from the geometry. So the proxy needs no camera-facing quad and draws through the ordinary meshlet path. It's never double-sided.
+
+### Frame blend
+
+All of this is evaluated per pixel from the instance, the view and the pixel's point on the proxy. It's the same in the raster and evaluation programs.
+
+1. **Ray.** The ray runs from the camera through the proxy point, or along the view's forward axis in an orthographic view. It's transformed into mesh space relative to `C`, with the inverse of the instance's model matrix.
+2. **Frame selection vector.** `v` is the direction from the camera to `C` in a perspective view, or the ray's direction in an orthographic one.
+3. **Grid cell.** `g = encode(-v) * (frames - 1)`, `cell = clamp(floor(g), 0, frames - 2)`, `t = g - cell`.
+4. **Weights.** The three frames are the corners of the cell's triangle that contains `t`, weighted by barycentrics (Brucks 2018):
+	- If `t.x + t.y < 1`, frames `cell + (0,0)`, `cell + (1,0)` and `cell + (0,1)`, with weights `(1 - t.x - t.y, t.x, t.y)`.
+	- Otherwise frames `cell + (1,1)`, `cell + (1,0)` and `cell + (0,1)`, with weights `(t.x + t.y - 1, 1 - t.y, 1 - t.x)`.
+5. **Per frame:**
+	- intersect the ray with the frame plane, which gives tile coordinates;
+	- sample depth there;
+	- move along the ray to that depth behind the plane: one parallax step;
+	- sample all three layers at the new tile coordinates.
+
+	Coordinates outside the tile count as coverage 0.
+6. **Blend.** Coverage is the weighted sum of the frames' coverage. Albedo, normal, surface values and the surface point are averaged with weights times coverage.
+
+Both programs pick the mip whose frame texel, `2R / (resolution / frames)` in world units, matches the pixel's footprint at the proxy point. The raster program measures the footprint with the screen derivatives of the proxy point. The evaluation program has no screen derivatives, so it uses the analytic derivatives of the proxy point that material evaluation computes for every triangle. Both clamp the mip level to at most `log2(resolution / frames)`, the level with one texel per frame.
+
+### Raster passes
+
+**Engine design.** Impostor-domain materials draw in a layer of their own in the visibility pass, after the masked layers. They use their own pipelines in the directional, cone and point shadow passes. Each pipeline's fragment stage:
+
+- runs the frame blend and the graph's `opacity`;
+- leaves pixels out by the [masked cutoff](/docs/reference/rendering#materials) rule;
+- writes the depth of the blended surface point.
+
+Impostors therefore cast shadows with their silhouette, never with the proxy box. Writing depth turns off early depth testing for this layer only.
+
+### Material evaluation
+
+The evaluation program's prologue replaces the triangle prologue:
+
+- it finds the proxy point from the pixel's triangle;
+- it runs the frame blend;
+- it sets the surface position to the blended surface point, and the geometric and shading normals to the blended normal in world space.
+
+The graph's surface then goes through the standard lighting. In `uber` and `deferred` modes, an Impostor material's arm runs the same prologue at its start.
+
+## Limits
+
+- **Instance count.** Every impostor instance is a mesh instance and takes a meshlet group like any small instance.
+- **Motion vectors** follow the proxy box. A rotating impostor can smear slightly under temporal antialiasing.
+- **Emission and transmission** aren't baked. The `surface` layer keeps a channel free for leaf transmission, which the bake doesn't capture yet.
+- **Wind.** An impostor moves only with its instance's transform. Per-leaf motion is lost at impostor distance by design.
+- **Virtual shadow maps** draw no impostor. Their page draw has no alpha test, so a drawn impostor would cast its proxy box. Impostors cast shadows only in the directional, cone and point shadow maps.
+
+## References
+
+- Ryan Brucks, "Octahedral Impostors," shaderbits.com, 2018. The frame layout, three-frame blend, depth parallax step, dilation and dithered transition.
+- Epic Games, Impostor Baker plugin for Unreal Engine 4. The reference implementation and default constants.
+- Amplify Creations, Amplify Impostors manual. Production notes on the same technique.
+- Zina H. Cigolle et al., "A Survey of Efficient Representations for Independent Unit Vectors," *Journal of Computer Graphics Techniques* 3(2), 2014. The octahedral mapping.
+- Chris Wyman and Morgan McGuire, "Hashed Alpha Testing," I3D 2017. Stable alpha testing for foliage at distance.

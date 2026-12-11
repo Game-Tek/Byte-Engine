@@ -14,6 +14,7 @@ push_constant: push_constant {
 	double_sided_end: u32,
 	double_sided_masked_end: u32,
 	transparent_end: u32,
+	impostor_end: u32,
 	// The words the work buffer holds, its ranges included.
 	capacity: u32,
 }
@@ -23,12 +24,13 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 	let first_group: u32 = 0;
 	// The ranges take the first words of the work buffer.
 	let first_item: u32 = WORK_HEADER;
-	for (let phase: u32 = 0; phase < 5; phase = phase + 1) {
+	for (let phase: u32 = 0; phase < 6; phase = phase + 1) {
 		let end_group: u32 = push_constant.opaque_end;
 		when phase == 1 { true => { end_group = push_constant.masked_end; } false => {} }
 		when phase == 2 { true => { end_group = push_constant.double_sided_end; } false => {} }
 		when phase == 3 { true => { end_group = push_constant.double_sided_masked_end; } false => {} }
 		when phase == 4 { true => { end_group = push_constant.transparent_end; } false => {} }
+		when phase == 5 { true => { end_group = push_constant.impostor_end; } false => {} }
 
 		// Sum a contiguous run per lane. Empty runs contribute zero, including in an empty phase.
 		let run: u32 = (end_group - first_group + RANGE_LANES - 1) / RANGE_LANES;

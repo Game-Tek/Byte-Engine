@@ -262,77 +262,28 @@ impl BEMAAssetHandler {
 			context.error(shader_compilation_error_message(url.as_ref(), &error));
 			LoadErrors::FailedToProcess
 		};
-		let (domain, generator) = context.assembling_generator(url.as_ref())?;
-		// Only the materials of the generator's own domain can be arms of its shader, and the generator narrows them
-		// further, so a variant the shader can't evaluate is not an input of its bake.
-		let query = generator
-			.assembled_query(url.as_ref(), Query::new("Variant").eq("domain", domain))
-			.map_err(fail)?;
-		let mut ids = context.query_resources(query).await?;
+		let generators = context.assembling_generators(url.as_ref())?;
+		// Only the materials of a claiming generator's own domain can be arms of the shader, and each generator narrows
+		// its domain's further, so a variant the shader can't evaluate is not an input of its bake.
+		let mut ids = Vec::new();
+		for (domain, generator) in &generators {
+			let query = generator
+				.assembled_query(url.as_ref(), Query::new("Variant").eq("domain", *domain))
+				.map_err(fail)?;
+			ids.extend(context.query_resources(query).await?);
+		}
 		ids.sort_unstable();
 		let variants = context.bake_dependencies::<VariantModel>(&ids, 8).await?;
 
-		// Each variant's program, parameters, and static values, owned here so the materials below can borrow them.
-		let mut programs = Vec::with_capacity(variants.len());
-		for (id, variant) in ids.iter().zip(&variants) {
-			let read_error = |error: crate::ResourceArchiveError| {
-				fail(format!(
-					"Failed to read variant '{id}': {error}. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
-				))
-			};
-			let variant: VariantModel = crate::from_slice(&variant.resource).map_err(read_error)?;
-			let material: MaterialModel = crate::from_slice(&variant.material.resource).map_err(read_error)?;
-			let program = material.program;
-			let static_values = variant.static_values().map(<[f32]>::to_vec).collect::<Vec<_>>();
-			programs.push((
-				program.graph().map_err(fail)?,
-				program.parameters(),
-				program.identity,
-				static_values,
-				variant.alpha_mode,
-			));
-		}
-		let materials = programs
-			.iter()
-			.map(|(graph, parameters, identity, static_values, alpha_mode)| AssembledMaterial {
-				graph,
-				parameters,
-				identity: *identity,
-				static_values,
-				alpha_mode: *alpha_mode,
-			})
-			.collect::<Vec<_>>();
-
-		// One arm per key, in key order, so the same materials always assemble the same program. Two materials share a
-		// key when they share a program and static values; any other pair that does is a hash collision.
-		let mut by_key = std::collections::BTreeMap::<u32, &AssembledMaterial>::new();
-		for material in &materials {
-			let Some(key) = generator.assembled_key(url.as_ref(), material).map_err(fail)? else {
-				continue;
-			};
-			let arm = by_key.entry(key).or_insert(material);
-			if arm.identity != material.identity || arm.static_values != material.static_values {
-				return Err(fail(format!(
-					"Two different materials hash to arm key {key}. The most likely cause is a rare collision of the 32-bit key. Change one of the two materials' static values or graphs slightly, then bake again."
-				)));
-			}
-		}
-		let keys = by_key.keys().copied().collect::<Vec<_>>();
-		let key_literals = keys.iter().map(u32::to_string).collect::<Vec<_>>();
-		let arms = key_literals
-			.iter()
-			.zip(by_key.values())
-			.map(|(key, material)| AssembledArm { key, material })
-			.collect::<Vec<_>>();
-
-		let modules = load_program_modules(&context, generator).await.map_err(fail)?;
-		let (program, settings) = generator.generate_assembled(url.as_ref(), &arms, &modules).map_err(fail)?;
-		let prepared = context.prepare_shader(program, &settings).map_err(fail)?;
-		let compiler_identity = context.shader_compiler_identity().await.map_err(fail)?;
-		let shader_id = format!("{}#shaders/{:016x}", url.as_ref(), prepared.cache_key(&compiler_identity));
-		store_generated_shader(context, &shader_id, prepared).await?;
-
-		let resource = AssembledShader { shader: shader_id, keys };
+		let resource = assemble_shader(
+			context,
+			url.as_ref(),
+			&generators,
+			&ids,
+			&variants,
+			&format!("{}#shaders/", url.as_ref()),
+		)
+		.await?;
 		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
 
@@ -1041,6 +992,101 @@ async fn store_generated_shaders(
 		.into_iter()
 		.map(|index| unique_shaders[index].clone())
 		.collect())
+}
+
+/// Assembles the shader `assembled`, a `.uber` resource ID a renderer names, from the material variants `variants`,
+/// whose IDs are `ids`, and stores its compiled code under `shader_prefix` followed by the code's cache key.
+///
+/// `generators` are the ones [`BakeContext::assembling_generators`] returns for `assembled`. They decide which
+/// variants become arms; a variant of a domain none of them draws is left out. The store-wide bake of a `.uber` resource passes every variant the store holds, and an impostor bake only
+/// its model's, so the impostor never depends on shaders assembled from the model's own outputs.
+pub(crate) async fn assemble_shader(
+	context: BakeContext<'_>,
+	assembled: &str,
+	generators: &[(&str, &dyn ProgramGenerator)],
+	ids: &[String],
+	variants: &[ReferenceModel<VariantModel>],
+	shader_prefix: &str,
+) -> Result<AssembledShader, LoadErrors> {
+	let fail = |error: String| {
+		context.error(shader_compilation_error_message(assembled, &error));
+		LoadErrors::FailedToProcess
+	};
+	// Each variant's program, parameters, and static values, owned here so the materials below can borrow them.
+	let mut programs = Vec::with_capacity(variants.len());
+	for (id, variant) in ids.iter().zip(variants) {
+		let read_error = |error: crate::ResourceArchiveError| {
+			fail(format!(
+				"Failed to read variant '{id}': {error}. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
+			))
+		};
+		let variant: VariantModel = crate::from_slice(&variant.resource).map_err(read_error)?;
+		let material: MaterialModel = crate::from_slice(&variant.material.resource).map_err(read_error)?;
+		// A variant of a domain no claiming generator draws is no arm of the shader.
+		let Some(generator) = generators.iter().position(|(domain, _)| *domain == material.domain) else {
+			continue;
+		};
+		let program = material.program;
+		let static_values = variant.static_values().map(<[f32]>::to_vec).collect::<Vec<_>>();
+		programs.push((
+			program.graph().map_err(fail)?,
+			program.parameters(),
+			program.identity,
+			static_values,
+			variant.alpha_mode,
+			generator,
+		));
+	}
+	let materials = programs
+		.iter()
+		.map(|(graph, parameters, identity, static_values, alpha_mode, generator)| {
+			(
+				AssembledMaterial {
+					graph,
+					parameters,
+					identity: *identity,
+					static_values,
+					alpha_mode: *alpha_mode,
+					domain: generators[*generator].0,
+				},
+				generators[*generator].1,
+			)
+		})
+		.collect::<Vec<_>>();
+
+	// One arm per key, in key order, so the same materials always assemble the same program. Two materials share a
+	// key when they share a program and static values; any other pair that does is a hash collision. Each material
+	// is keyed by the generator of its own domain.
+	let mut by_key = std::collections::BTreeMap::<u32, &AssembledMaterial>::new();
+	for (material, generator) in &materials {
+		let Some(key) = generator.assembled_key(assembled, material).map_err(fail)? else {
+			continue;
+		};
+		let arm = by_key.entry(key).or_insert(material);
+		if arm.identity != material.identity || arm.static_values != material.static_values {
+			return Err(fail(format!(
+				"Two different materials hash to arm key {key}. The most likely cause is a rare collision of the 32-bit key. Change one of the two materials' static values or graphs slightly, then bake again."
+			)));
+		}
+	}
+	// The generator of the first domain builds the shader from every domain's arms.
+	let generator = generators[0].1;
+	let keys = by_key.keys().copied().collect::<Vec<_>>();
+	let key_literals = keys.iter().map(u32::to_string).collect::<Vec<_>>();
+	let arms = key_literals
+		.iter()
+		.zip(by_key.values())
+		.map(|(key, material)| AssembledArm { key, material })
+		.collect::<Vec<_>>();
+
+	let modules = load_program_modules(&context, generator).await.map_err(fail)?;
+	let (program, settings) = generator.generate_assembled(assembled, &arms, &modules).map_err(fail)?;
+	let prepared = context.prepare_shader(program, &settings).map_err(fail)?;
+	let compiler_identity = context.shader_compiler_identity().await.map_err(fail)?;
+	let shader_id = format!("{shader_prefix}{:016x}", prepared.cache_key(&compiler_identity));
+	store_generated_shader(context, &shader_id, prepared).await?;
+
+	Ok(AssembledShader { shader: shader_id, keys })
 }
 
 /// Compiles and stores one generated shader under `shader_id`, unless a stored one can be reused.

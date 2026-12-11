@@ -353,6 +353,7 @@ pub(super) fn with_assembled_programs(features: VisibilityFeatures, check: impl 
 		identity: 0,
 		static_values,
 		alpha_mode: resource_management::types::AlphaMode::Opaque,
+		domain: "World",
 	};
 	let materials = [
 		material(&textured, &textured_parameters, &tints[0]),
@@ -483,6 +484,7 @@ pub(super) fn coverage_shaders_produce_valid_besl() {
 		identity: 0,
 		static_values,
 		alpha_mode: resource_management::types::AlphaMode::Mask(0.5),
+		domain: "World",
 	};
 	let materials = [
 		material(&masked, &masked_parameters, &static_values[0]),
@@ -593,6 +595,7 @@ pub(super) fn coverage_shaders_reject_opacity_that_reads_unavailable_values() {
 			identity: 0,
 			static_values: &[],
 			alpha_mode: resource_management::types::AlphaMode::Mask(0.5),
+			domain: "World",
 		};
 		let arms = [AssembledArm {
 			key: "1",
@@ -685,6 +688,7 @@ pub(super) fn coverage_shaders_keep_only_masked_materials() {
 		identity: 3,
 		static_values: &static_values,
 		alpha_mode,
+		domain: "World",
 	};
 	let key = |id, alpha_mode| {
 		generator
@@ -1090,5 +1094,48 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 				);
 			}
 		}
+	}
+}
+
+/// Verifies the impostor bake shader links with opaque and masked arms, and without any.
+#[test]
+pub(super) fn the_impostor_bake_program_links() {
+	let builtins = besl::Builtins::new();
+	let modules = embedded_modules();
+	let generator = material_generator();
+	let (masked, plain) = (graph(MASKED_GRAPH), graph(DYNAMIC_GRAPH));
+	let (masked_parameters, plain_parameters) = (masked_parameters(), dynamic_parameters());
+	let static_values = [vec![vec![0.5]], vec![vec![0.75]]];
+	let keys = [
+		super::super::impostor_bake_arm_key(1, static_values[0].concat()).to_string(),
+		super::super::impostor_bake_arm_key(2, static_values[1].concat()).to_string(),
+	];
+	let material = |graph, parameters, static_values, alpha_mode| AssembledMaterial {
+		graph,
+		parameters,
+		identity: 0,
+		static_values,
+		alpha_mode,
+		domain: "World",
+	};
+	let materials = [
+		material(&masked, &masked_parameters, &static_values[0], resource_management::types::AlphaMode::Mask(0.5)),
+		material(&plain, &plain_parameters, &static_values[1], resource_management::types::AlphaMode::Opaque),
+	];
+	let arms = [
+		AssembledArm {
+			key: &keys[0],
+			material: &materials[0],
+		},
+		AssembledArm {
+			key: &keys[1],
+			material: &materials[1],
+		},
+	];
+	for arms in [&arms[..], &[]] {
+		let program = generator
+			.impostor_bake_program(arms, &modules)
+			.expect("the test arms should generate an impostor bake program");
+		besl::lex(&builtins, program).unwrap_or_else(|error| panic!("the impostor bake program should link: {error:?}"));
 	}
 }

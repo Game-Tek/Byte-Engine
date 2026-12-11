@@ -256,7 +256,8 @@ impl VirtualShadowMaps {
 		let pool_pages = self.pool_pages;
 		let extent = sink.extent();
 		let [scene, occlusion] = meshlet_sets;
-		// Masked casters draw solid: the page draw has no alpha test yet.
+		// Masked casters draw solid: the page draw has no alpha test yet. Impostors cast no page shadow, since drawn solid
+		// they would cast their proxy box's.
 		let draw_pipelines = opaque_layer_pipelines([solid, double_sided], Some([solid, double_sided]));
 		let minimum_caster_extent = 2.0 * MIN_CASTER_TEXELS / VIRTUAL_SHADOW_RESOLUTION as f32;
 

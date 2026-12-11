@@ -29,10 +29,13 @@ use super::super::scene::{DrawnMeshInstance, SceneMeshInstance};
 use super::super::layout::shader_data::{MESH_INSTANCE_FLAG_DOUBLE_SIDED, MESH_INSTANCE_FLAG_HIDDEN, ShaderMeshInstance};
 use crate::core::execution::alley::Alley;
 
-/// The raster phases instances are listed by: opaque, masked, double-sided, double-sided masked, and transparent.
-pub(in super::super) const PHASES: usize = 5;
+/// The raster phases instances are listed by: opaque, masked, double-sided, double-sided masked, transparent, and
+/// impostor.
+pub(in super::super) const PHASES: usize = 6;
 /// The phase of blended instances, whose evaluation slots go to the transparent mask.
 pub(in super::super) const TRANSPARENT_PHASE: usize = 4;
+/// The phase of impostor instances, the impostor layer, which draws with the impostor raster shaders.
+pub(in super::super) const IMPOSTOR_PHASE: usize = 5;
 
 /// The scene mesh instances one lane takes.
 ///
@@ -43,10 +46,14 @@ const ENTITIES_PER_LANE: usize = 8192;
 
 const EMPTY_MASK: ActiveEvaluationMask = [0; MAX_MATERIALS / u64::BITS as usize];
 
-/// Returns the raster phase of an instance drawn with `alpha_mode`, showing both faces when `double_sided`.
+/// Returns the raster phase of an instance drawn with `alpha_mode`, showing both faces when `double_sided`, or the
+/// impostor layer for an `impostor` material's.
 ///
 /// Double-sided blend instances stay in the transparent phase, which still culls back faces.
-pub(in super::super) fn instance_phase(alpha_mode: &AlphaMode, double_sided: bool) -> usize {
+pub(in super::super) fn instance_phase(alpha_mode: &AlphaMode, double_sided: bool, impostor: bool) -> usize {
+	if impostor {
+		return IMPOSTOR_PHASE;
+	}
 	match alpha_mode {
 		AlphaMode::Opaque if double_sided => 2,
 		AlphaMode::Opaque => 0,
@@ -630,12 +637,12 @@ mod tests {
 				parameters: &parameters,
 				traces_rays: true,
 			};
-			let [opaque, masked, double_sided, double_sided_masked, transparent] = &mut self.phases;
+			let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = &mut self.phases;
 			let [opaque_mask, transparent_mask] = &mut self.masks;
 			let outputs = InstanceOutputs {
 				mesh_instances: &mut self.mesh_instances,
 				traced: &mut self.traced,
-				phases: [opaque, masked, double_sided, double_sided_masked, transparent],
+				phases: [opaque, masked, double_sided, double_sided_masked, transparent, impostor],
 				masks: [opaque_mask, transparent_mask],
 				lanes: &mut self.scratches,
 				kept: &mut self.kept,

@@ -339,13 +339,17 @@ impl AssetHandler for FBXAssetHandler {
 
 		// Geometry doesn't depend on material contents, so it is processed while the material textures and shaders
 		// bake on the worker pool, and the resolved materials are attached when the mesh is committed.
-		let settings = mesh_settings(spec.as_ref(), self.lightmap_uvs).map_err(|error| {
-			context.error(format_args!(
-				"Failed to read FBX mesh settings '{}': {error}. The most likely cause is a mistyped `lods` or `lightmap_uvs` object in the asset's BEAD file.",
-				url.as_ref()
-			));
-			LoadErrors::FailedToProcess
-		})?;
+		let (settings, impostor) = mesh_settings(spec.as_ref(), self.lightmap_uvs)
+			.and_then(|settings| Ok((settings, impostor_settings(spec.as_ref())?)))
+			.map_err(|error| {
+				context.error(format_args!(
+					"Failed to read FBX mesh settings '{}': {error}. The most likely cause is a mistyped `lods`, `lightmap_uvs`, or `impostor` object in the asset's BEAD file.",
+					url.as_ref()
+				));
+				LoadErrors::FailedToProcess
+			})?;
+		// An impostor bakes with its mesh, which is stored under the model's own ID.
+		let url = if request == ContainerRequest::Impostor { source_id } else { url };
 		let level_scenes = load_authored_levels(context, spec.as_ref(), base.as_ref(), settings, skeleton.is_some()).await?;
 		let levels: Vec<FbxLevelScene> = level_scenes
 			.iter()
@@ -415,6 +419,6 @@ impl AssetHandler for FBXAssetHandler {
 		})?;
 		let materials = materials?;
 
-		commit_mesh(context, url, mesh, &materials).await
+		commit_model_mesh(context, url, impostor, mesh, &materials).await
 	}
 }

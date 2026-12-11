@@ -1075,10 +1075,18 @@ impl VisibilityRenderPass {
 			),
 			None => (None, None, None, None),
 		};
-		let visibility_pipelines = opaque_layer_pipelines(
+		let [solid, double_sided, masked, double_sided_masked] = opaque_layer_pipelines(
 			self.visibility.pipelines(pipeline_manager)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
+		// The impostor layer draws last, with the impostor raster shader as its fragment.
+		let visibility_pipelines = [
+			solid,
+			double_sided,
+			masked,
+			double_sided_masked,
+			render_info.coverage_pipelines.map(|coverage| coverage.impostor[0]),
+		];
 		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipelines, nor write the
 		// background's motion without its pipeline in a frame that reads it.
 		let lighting_pipeline = match &self.material_evaluation.deferred {

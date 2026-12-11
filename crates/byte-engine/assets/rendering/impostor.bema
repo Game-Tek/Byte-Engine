@@ -1,0 +1,15 @@
+{
+	"$schema": "../schemas/bema.schema.json",
+	"domain": "Impostor",
+	"type": "Surface",
+	"graph": "byte_engine/rendering/impostor.bemx",
+	"alpha_mode": "Mask",
+	"alpha_cutoff": 0.5,
+	"variables": [
+		{ "name": "albedo", "data_type": "Texture2D", "value": "byte_engine/rendering/impostor-empty.png" },
+		{ "name": "normal_depth", "data_type": "Texture2D", "value": "byte_engine/rendering/impostor-empty.png" },
+		{ "name": "surface", "data_type": "Texture2D", "value": "byte_engine/rendering/impostor-empty.png" },
+		{ "name": "frames", "data_type": "float", "value": 16 },
+		{ "name": "projection", "data_type": "float", "value": 0 }
+	]
+}

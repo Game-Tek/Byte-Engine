@@ -33,9 +33,10 @@ use self::ast::*;
 use self::sources::*;
 use super::super::VisibilityFeatures;
 use super::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode,
-	UBER_MATERIAL_SHADERS, UberVariant,
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_BAKE_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER,
+	MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant,
 };
+use resource_management::asset::impostor::IMPOSTOR_DOMAIN;
 use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
 	LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES,
@@ -92,6 +93,10 @@ const MATERIAL_EVALUATION_MODULES: [&str; 7] = [
 	"::byte_engine::rendering::visibility::layouts::decals",
 	"::byte_engine::rendering::visibility::layouts::velocity",
 ];
+
+/// The layers the impostor bake shader's `main` takes: the scene and the visibility buffer it reads its surfaces from.
+/// It lights nothing, so it takes none of material evaluation's other sets.
+const IMPOSTOR_BAKE_LAYERS: [(&str, &str); 2] = [MATERIAL_EVALUATION_LAYERS[0], MATERIAL_EVALUATION_LAYERS[1]];
 
 /// The layers every material closest-hit shader's `main` takes: the scene and ray-traced scene sets, which the surfel
 /// shade pass takes first so its hit shaders' sets are a prefix of its own.
@@ -182,7 +187,7 @@ const FORWARD_MODULES: [&str; 8] = [
 /// The members the meshlet task and mesh stages read from the push constant, in order, which a transparent shader's
 /// push constant starts with because a raster pipeline's stages share one; see `forward-mesh.besl`. Material
 /// evaluation's members follow, at [`MESHLET_DRAW_PUSH_CONSTANT_SIZE`].
-const MESHLET_DRAW_PUSH_CONSTANT_MEMBERS: [(&str, &str); 10] = [
+pub(crate) const MESHLET_DRAW_PUSH_CONSTANT_MEMBERS: [(&str, &str); 10] = [
 	("work_range", "u32"),
 	("view_base", "u32"),
 	("layer_base", "u32"),
@@ -252,8 +257,14 @@ pub struct VisibilityShaderGenerator {
 	scope: [Node<'static>; 2],
 	/// The scope of the transparent shaders, whose push constant starts with the meshlet draw's members.
 	forward_scope: [Node<'static>; 2],
+	/// The scope of fragment programs that read the visibility buffer without a tile window, in every mode: the impostor
+	/// bake shader's.
+	surface_scope: [Node<'static>; 2],
 	hit_scope: [Node<'static>; 2],
 	features: VisibilityFeatures,
+	/// Whether the generator bakes `Impostor` domain materials rather than `World` ones. Both draw in the visibility
+	/// renderer; see [`Self::impostors`].
+	impostors: bool,
 }
 
 impl VisibilityShaderGenerator {
@@ -272,8 +283,20 @@ impl VisibilityShaderGenerator {
 			common: common_shader_module(),
 			scope: visibility_shader_module(features.material_evaluation == MaterialEvaluationMode::Uber, false),
 			forward_scope: visibility_shader_module(false, true),
+			surface_scope: visibility_shader_module(false, false),
 			hit_scope: material_hit_module(),
 			features,
+			impostors: false,
+		}
+	}
+
+	/// Returns the generator of the same project's `Impostor` domain materials, which the impostors reference
+	/// specifies. Install it beside this one, as `crate::application::graphics::configure_default_baking` does, so
+	/// impostor materials bake and join the assembled shaders that hold them.
+	pub fn impostors(&self) -> Self {
+		Self {
+			impostors: true,
+			..self.clone()
 		}
 	}
 
@@ -309,8 +332,7 @@ impl VisibilityShaderGenerator {
 		let bodies = arms
 			.iter()
 			.map(|arm| {
-				let (body, features) =
-					material::material_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?;
+				let (body, features) = evaluation_arm_body(arm.material)?;
 				Ok((arm, body, features))
 			})
 			.collect::<Result<Vec<_>, String>>()?;
@@ -447,6 +469,91 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
+	/// Builds the impostor bake shader: one fragment program that writes, at every pixel of an impostor frame's
+	/// visibility buffer, the surface its material's arm computes, unlit, as the impostors reference's bake specifies.
+	///
+	/// It reconstructs the pixel's surface as material evaluation does, runs the arm of the material's
+	/// [`impostor_bake_arm_key`], and writes base color, the shading normal, and roughness, metalness, and occlusion to
+	/// its three color attachments. Compile it as a fragment shader; the bake does so through
+	/// [`ProgramGenerator::generate_assembled`].
+	pub(crate) fn impostor_bake_program<'a>(
+		&self,
+		arms: &'a [AssembledArm<'a>],
+		modules: &'a ProgramModules,
+	) -> Result<Node<'a>, String> {
+		let bodies = arms
+			.iter()
+			.map(|arm| {
+				let (body, features) =
+					material::material_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?;
+				Ok((arm, body, features))
+			})
+			.collect::<Result<Vec<_>, String>>()?;
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
+
+		let mut statements = vec![Node::let_assignment(
+			"transparent",
+			"bool",
+			Node::literal_expression("false"),
+		)];
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
+		// The surface as material evaluation rebuilds it, without the motion it writes to the frame's velocity.
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_PREFIX_SOURCE));
+		if features.needs_uv() {
+			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_UV_SOURCE));
+		}
+		if features.needs_tangent_frame() {
+			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TANGENT_SOURCE));
+		}
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DEFAULTS_SOURCE));
+
+		let mut material_arms = Vec::with_capacity(bodies.len() + 1);
+		for (arm, body, features) in bodies {
+			let mut arm_statements = static_value_declarations(arm)?;
+			arm_statements.extend(body);
+			arm_statements.extend(material_normal_statements(features));
+			material_arms.push(WhenArm {
+				patterns: vec![WhenPattern::Literal {
+					value: arm.key,
+					negative: false,
+				}],
+				statements: arm_statements,
+			});
+		}
+		// The bake checks that the shader holds every material it draws, so no pixel reaches this arm.
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Wildcard],
+			statements: parse_besl_statements(BAIL_SOURCE),
+		});
+		statements.push(Node::when(Node::member_expression("material_arm"), material_arms));
+		statements.extend(parse_besl_statements(IMPOSTOR_BAKE_OUTPUT_SOURCE));
+		self.features.remove_left_out_code(&mut statements);
+
+		let main = Node::function(
+			"main",
+			vec![Node::parameter("input", "StageInput")],
+			TypeName::Bailing(Box::new(TypeName::Named("void"))),
+			statements,
+		);
+		// Material evaluation's modules, since the shared helpers name their types, though the shader binds only its two
+		// layers.
+		let mut root = layered_program(
+			main,
+			&IMPOSTOR_BAKE_LAYERS,
+			&MATERIAL_EVALUATION_MODULES,
+			modules.get(&MATERIAL_EVALUATION_MODULES),
+		)?;
+		root.add(self.common.iter().chain(&self.surface_scope).cloned().collect());
+		root.add(
+			["impostor_albedo", "impostor_normal", "impostor_surface"]
+				.into_iter()
+				.zip(0u8..)
+				.map(|(name, location)| Node::output(name, "vec4f", location))
+				.collect(),
+		);
+		Ok(root)
+	}
+
 	/// Builds the deferred lighting shader: one fragment program that lights every pixel of the sink from the G-buffer
 	/// the opaque phase's surface shaders wrote earlier in its render pass, see [`MaterialEvaluationMode::Deferred`].
 	///
@@ -548,6 +655,62 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
+	/// Builds the impostor raster shader of `pass`: one fragment program of the impostor layer that blends each
+	/// `Impostor` material's frames, leaves out the fragments whose `opacity` falls below the material's cutoff, and
+	/// writes the depth of the blended surface, with one arm per material of `arms`.
+	///
+	/// Each arm runs the raster frame blend prologue, then computes `opacity` from what it blended, the material's
+	/// values, and the time. Compile it as a fragment shader; the bake does so through
+	/// [`ProgramGenerator::generate_assembled`].
+	pub(crate) fn impostor_raster_program<'a>(
+		&self,
+		pass: CoveragePass,
+		arms: &'a [AssembledArm<'a>],
+		modules: &'a ProgramModules,
+	) -> Result<Node<'a>, String> {
+		let mut main = match pass {
+			CoveragePass::Visibility => parse_besl_function(IMPOSTOR_VISIBILITY_SOURCE),
+			CoveragePass::Depth => parse_besl_function(IMPOSTOR_DEPTH_SOURCE),
+		};
+
+		let mut material_arms = Vec::with_capacity(arms.len() + 1);
+		for arm in arms {
+			let mut statements = static_value_declarations(arm)?;
+			statements.extend(material::impostor_prologue(arm.material.parameters, true)?);
+			statements.extend(
+				material::impostor_coverage_body(arm.material.graph, arm.material.parameters)
+					.map_err(|error| error.to_string())?,
+			);
+			material_arms.push(WhenArm {
+				patterns: vec![WhenPattern::Literal {
+					value: arm.key,
+					negative: false,
+				}],
+				statements,
+			});
+		}
+		// The runtime draws an impostor only once both impostor raster shaders hold its material's arm, so no fragment
+		// reaches this one.
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Wildcard],
+			statements: Vec::new(),
+		});
+
+		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
+			unreachable!("The impostor raster sources define functions.");
+		};
+		*name = "main";
+		statements.insert(
+			IMPOSTOR_ARMS_POSITION,
+			Node::when(Node::member_expression("impostor_arm"), material_arms),
+		);
+
+		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
+		root.add(self.common.to_vec());
+		root.add(impostor_helpers());
+		Ok(root)
+	}
+
 	/// Builds the displacement shader: one compute program that moves each vertex of a displaced instance by its
 	/// material's `displacement`, with one arm per material of `arms`.
 	///
@@ -641,6 +804,10 @@ enum AssembledShader {
 	Coverage(CoveragePass),
 	/// The displacement shader; see [`DISPLACEMENT_SHADER`].
 	Displacement,
+	/// The impostor raster shader of a pass of the impostor layer; see [`IMPOSTOR_SHADERS`].
+	Impostor(CoveragePass),
+	/// The surface shader of impostor bakes; see [`IMPOSTOR_BAKE_SHADER`].
+	ImpostorBake,
 }
 
 impl AssembledShader {
@@ -652,17 +819,25 @@ impl AssembledShader {
 		if id == DISPLACEMENT_SHADER {
 			return Ok(Self::Displacement);
 		}
+		if id == IMPOSTOR_BAKE_SHADER {
+			return Ok(Self::ImpostorBake);
+		}
 		if id == LIGHTING_SHADER {
 			return Ok(Self::Lighting);
 		}
 		if id == LIGHTING_LOCAL_SHADER {
 			return Ok(Self::LightingLocal);
 		}
+		match IMPOSTOR_SHADERS.iter().position(|shader| *shader == id) {
+			Some(0) => return Ok(Self::Impostor(CoveragePass::Visibility)),
+			Some(_) => return Ok(Self::Impostor(CoveragePass::Depth)),
+			None => {}
+		}
 		match COVERAGE_SHADERS.iter().position(|shader| *shader == id) {
 			Some(0) => Ok(Self::Coverage(CoveragePass::Visibility)),
 			Some(_) => Ok(Self::Coverage(CoveragePass::Depth)),
 			None => Err(format!(
-				"'{id}' names no assembled shader of the visibility renderer. The most likely cause is a bake request for a `.uber` resource the visibility renderer does not use. Bake {UBER_MATERIAL_SHADERS:?}, {COVERAGE_SHADERS:?}, or {DISPLACEMENT_SHADER} instead."
+				"'{id}' names no assembled shader of the visibility renderer. The most likely cause is a bake request for a `.uber` resource the visibility renderer does not use. Bake {UBER_MATERIAL_SHADERS:?}, {COVERAGE_SHADERS:?}, {IMPOSTOR_SHADERS:?}, or {DISPLACEMENT_SHADER} instead."
 			)),
 		}
 	}
@@ -741,6 +916,28 @@ pub fn displacement_arm_key(identity: u64, static_values: impl IntoIterator<Item
 	arm_key(identity, static_values, 3)
 }
 
+/// Returns the impostor bake shader arm key of an opaque or masked material: the hash of its program's `identity` and
+/// the components of its static values.
+///
+/// The bake writes the key into [`IMPOSTOR_BAKE_SHADER`], and the impostor bake into the material's entry of its
+/// evaluation table, so both must call this function. The key is never `u32::MAX`.
+pub(crate) fn impostor_bake_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
+	// The salt keeps these keys apart from the evaluation keys, 0 and 1, the coverage keys, 2, and the displacement
+	// keys, 3.
+	arm_key(identity, static_values, 4)
+}
+
+/// Returns the impostor raster shader arm key of an `Impostor` domain material: the hash of its program's `identity`
+/// and the components of its static values. Both impostor raster shaders key a material alike.
+///
+/// The bake writes the key into the [`IMPOSTOR_SHADERS`], and the runtime into the material's table entry, in the
+/// field masked materials keep their coverage key in, so both must call this function. The key is never `u32::MAX`.
+pub fn impostor_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
+	// The salt keeps these keys apart from the evaluation keys, 0 and 1, the coverage keys, 2, the displacement keys,
+	// 3, and the impostor bake keys, 4.
+	arm_key(identity, static_values, 5)
+}
+
 /// Hashes a program's `identity`, its static values, and `salt`, which tells the assembled shaders apart, into an arm
 /// key below `u32::MAX`.
 fn arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>, salt: u8) -> u32 {
@@ -795,9 +992,33 @@ fn static_value_declarations<'a>(arm: &AssembledArm<'a>) -> Result<Vec<Node<'a>>
 	Ok(declarations)
 }
 
+/// Returns the statements of `material`'s arm in an evaluation shader, after its static values, and what they read:
+/// the material's body, which an `Impostor` material's frame blend prologue starts.
+fn evaluation_arm_body<'a>(
+	material: &AssembledMaterial<'a>,
+) -> Result<(Vec<Node<'a>>, MaterialReconstructionFeatures), String> {
+	if material.domain == IMPOSTOR_DOMAIN {
+		impostor_evaluation_body(material.graph, material.parameters)
+	} else {
+		material::material_body(material.graph, material.parameters).map_err(|error| error.to_string())
+	}
+}
+
+/// Returns an `Impostor` material's evaluation statements: the frame blend prologue, then the body that turns the
+/// blended values into the surface. It reads none of the attributes the prefix can reconstruct for a mesh.
+fn impostor_evaluation_body<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+) -> Result<(Vec<Node<'a>>, MaterialReconstructionFeatures), String> {
+	let mut statements = material::impostor_prologue(parameters, false)?;
+	statements.extend(material::impostor_material_body(graph, parameters)?);
+	Ok((statements, MaterialReconstructionFeatures::default()))
+}
+
 impl ProgramGenerator for VisibilityShaderGenerator {
 	fn identity(&self) -> u64 {
-		self.features.generator_identity()
+		// The domain decides what `generate` writes, so the two generators of one project differ.
+		self.features.generator_identity() ^ u64::from(self.impostors)
 	}
 
 	fn module_sets(&self) -> &[&[&str]] {
@@ -814,7 +1035,11 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		if self.features.material_evaluation.assembles_materials() {
 			return Ok(None);
 		}
-		let (body, features) = material::material_body(graph, parameters).map_err(|error| error.to_string())?;
+		let (body, features) = if self.impostors {
+			impostor_evaluation_body(graph, parameters)?
+		} else {
+			material::material_body(graph, parameters).map_err(|error| error.to_string())?
+		};
 
 		// A material's own pipeline shades the opaque phase only; the transparent phase draws its uber shaders forward.
 		// The literal phase compiles the blended paths of the shared sources away.
@@ -856,9 +1081,18 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		Ok(Some((root, ShaderGenerationSettings::compute(utils::Extent::line(128)))))
 	}
 
-	/// Claims the coverage and uber evaluation shaders [`VisibilityFeatures::assembled_resources`] names.
+	/// Claims the assembled shaders [`VisibilityFeatures::assembled_resources`] names that hold materials of the
+	/// generator's domain: for `World`, all but the [`IMPOSTOR_SHADERS`], and the impostor bake shader; for `Impostor`,
+	/// the opaque uber evaluation shaders and the [`IMPOSTOR_SHADERS`].
 	fn assembles(&self, id: &str) -> bool {
-		self.features.assembled_resources().contains(&id)
+		let named = self.features.assembled_resources().contains(&id);
+		if self.impostors {
+			let opaque_evaluation = UberVariant::ALL.into_iter().any(|variant| !variant.transparent && variant.shader() == id);
+			named && (opaque_evaluation || IMPOSTOR_SHADERS.contains(&id))
+		} else {
+			// Only impostor bakes ask for the impostor bake shader, so no bake assembles it unasked.
+			(named && !IMPOSTOR_SHADERS.contains(&id)) || id == IMPOSTOR_BAKE_SHADER
+		}
 	}
 
 	/// Returns the [`evaluation_specializations`] for material evaluation, and the [`hit_specializations`] for the
@@ -881,10 +1115,12 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Evaluation(_) => return Ok(query),
 			// The lighting shader holds no arm, so any query serves; it keys no material.
 			AssembledShader::Lighting | AssembledShader::LightingLocal => return Ok(query),
-			// The query value leaves out the cutoff, so any cutoff names every masked variant.
-			AssembledShader::Coverage(_) => AlphaMode::Mask(0.0),
+			// The query value leaves out the cutoff, so any cutoff names every masked variant. Every impostor is masked.
+			AssembledShader::Coverage(_) | AssembledShader::Impostor(_) => AlphaMode::Mask(0.0),
 			// A material of any alpha mode can displace; the key leaves out the ones that don't.
 			AssembledShader::Displacement => return Ok(query),
+			// Opaque and masked materials alike; the key leaves out blended ones.
+			AssembledShader::ImpostorBake => return Ok(query),
 		};
 		Ok(query.eq("alpha_mode", alpha_mode.query_value()))
 	}
@@ -904,13 +1140,19 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 				);
 				(variant == target).then(|| uber_arm_key(material.identity, static_values, variant))
 			}
-			AssembledShader::Coverage(_) => {
-				matches!(material.alpha_mode, AlphaMode::Mask(_)).then(|| coverage_arm_key(material.identity, static_values))
-			}
+			// An impostor's coverage comes from its frames, which only the impostor raster shaders blend.
+			AssembledShader::Coverage(_) => (matches!(material.alpha_mode, AlphaMode::Mask(_))
+				&& material.domain != IMPOSTOR_DOMAIN)
+				.then(|| coverage_arm_key(material.identity, static_values)),
+			AssembledShader::Impostor(_) => (material.domain == IMPOSTOR_DOMAIN)
+				.then(|| impostor_arm_key(material.identity, static_values)),
 			AssembledShader::Displacement => material
 				.graph
 				.displaces()
 				.then(|| displacement_arm_key(material.identity, static_values)),
+			AssembledShader::ImpostorBake => (!matches!(material.alpha_mode, AlphaMode::Blend)
+				&& material.domain != IMPOSTOR_DOMAIN)
+				.then(|| impostor_bake_arm_key(material.identity, static_values)),
 			AssembledShader::Lighting | AssembledShader::LightingLocal => None,
 		})
 	}
@@ -960,6 +1202,20 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					ShaderGenerationSettings::fragment().name(name.to_string()),
 				)
 			}
+			AssembledShader::Impostor(pass) => {
+				let name = match pass {
+					CoveragePass::Visibility => "impostor_visibility",
+					CoveragePass::Depth => "impostor_depth",
+				};
+				(
+					self.impostor_raster_program(pass, arms, modules)?,
+					ShaderGenerationSettings::fragment().name(name.to_string()),
+				)
+			}
+			AssembledShader::ImpostorBake => (
+				self.impostor_bake_program(arms, modules)?,
+				ShaderGenerationSettings::fragment().name("impostor_bake".to_string()),
+			),
 			AssembledShader::Displacement => (
 				self.displacement_program(arms, modules)?,
 				ShaderGenerationSettings::compute(utils::Extent::line(DISPLACEMENT_WORKGROUP)).name("displacement".to_string()),
@@ -1040,6 +1296,18 @@ fn sample_texture_intrinsic<'a>() -> Node<'a> {
 		Node::sentence(vec![Node::member_expression("texture_array")]),
 		"vec4f",
 	)
+}
+
+/// Returns the `ImpostorSurface` struct and the frame blend's helpers, in dependency order, which both the impostor
+/// raster shaders and material evaluation declare.
+fn impostor_helpers<'a>() -> Vec<Node<'a>> {
+	let surface = Node::r#struct(
+		"ImpostorSurface",
+		IMPOSTOR_SURFACE_MEMBERS.iter().map(|&(name, r#type)| Node::member(name, r#type)).collect(),
+	);
+	std::iter::once(surface)
+		.chain(IMPOSTOR_HELPER_SOURCES.into_iter().map(parse_besl_function))
+		.collect()
 }
 
 /// Builds the `VisibilityHit` module of the helpers a material's closest-hit shader calls, which read only the scene
@@ -1155,6 +1423,7 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) 
 	];
 
 	let mut children = structs;
+	children.extend(impostor_helpers());
 	children.extend(screen_space_reflection_scope());
 	children.extend(screen_space_indirect_diffuse_scope(tile));
 	children.push(sample_texture);

@@ -685,6 +685,7 @@ fn with_displacement_program<R>(source: &str, key: &str, amplitude: f32, check: 
 		identity: 0,
 		static_values: &static_values,
 		alpha_mode: resource_management::types::AlphaMode::Opaque,
+		domain: "World",
 	};
 	let arms = [AssembledArm {
 		key,
@@ -754,6 +755,7 @@ fn displacement_shader_rejects_inputs_a_vertex_lacks() {
 			identity: 0,
 			static_values: &[],
 			alpha_mode: resource_management::types::AlphaMode::Opaque,
+			domain: "World",
 		};
 		let arms = [AssembledArm {
 			key: "1",
@@ -804,6 +806,7 @@ fn displacement_shader_keeps_only_displacing_materials() {
 						identity: 4,
 						static_values: &static_values,
 						alpha_mode,
+						domain: "World",
 					},
 				)
 				.expect("the displacement shader ID")

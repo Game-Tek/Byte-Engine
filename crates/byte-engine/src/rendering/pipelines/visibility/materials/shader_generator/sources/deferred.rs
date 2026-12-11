@@ -488,3 +488,15 @@ material_lighting_local_output: fn () -> void {
 	lit_output = vec4f(lit.x, lit.y, lit.z, 0.0);
 }
 "#;
+
+/// Ends the impostor bake shader: writes the pixel's unlit surface to the bake's three color attachments, as the
+/// impostors reference's atlas layers hold them before encoding. The normal's alpha holds the surface's depth in the
+/// frame's reverse-Z view, which is never zero on a drawn surface, so the bake reads zero as background.
+pub(crate) const IMPOSTOR_BAKE_OUTPUT_SOURCE: &str = r#"
+impostor_bake_output: fn () -> void {
+	let bake_clip: vec4f = view_projection * vec4f(world_space_vertex_position.x, world_space_vertex_position.y, world_space_vertex_position.z, 1.0);
+	impostor_albedo = vec4f(f32(albedo.x), f32(albedo.y), f32(albedo.z), 1.0);
+	impostor_normal = vec4f(f32(normal.x), f32(normal.y), f32(normal.z), max(bake_clip.z / bake_clip.w, 0.000001));
+	impostor_surface = vec4f(f32(roughness), f32(metalness), f32(occlusion), 0.0);
+}
+"#;

@@ -22,8 +22,8 @@ use super::super::scene::{DrawnMeshInstance, RenderInfo};
 use super::super::layout::shader_data::ShaderMeshInstance;
 use crate::rendering::{PipelineManagerClient, PipelineRef};
 
-const MAX_WORK_ITEMS_PER_INSTANCE: usize = MAX_INSTANCE_MESHLETS.div_ceil(MESHLET_CULLING_TASK_GROUP_SIZE as usize);
-const CHUNK_BITS: u32 = MAX_WORK_ITEMS_PER_INSTANCE.ilog2();
+pub(crate) const MAX_WORK_ITEMS_PER_INSTANCE: usize = MAX_INSTANCE_MESHLETS.div_ceil(MESHLET_CULLING_TASK_GROUP_SIZE as usize);
+pub(crate) const CHUNK_BITS: u32 = MAX_WORK_ITEMS_PER_INSTANCE.ilog2();
 const CHUNK_MASK: u32 = (1 << CHUNK_BITS) - 1;
 const _: () = assert!(
 	CHUNK_BITS == 7 && MAX_ADDRESSABLE_INSTANCES.ilog2() + CHUNK_BITS == u32::BITS,
@@ -66,9 +66,9 @@ impl MeshDispatchWorkItem {
 	}
 }
 
-/// The work ranges a frame has: for each of the five raster phases, the items of its large instances, then the items
+/// The work ranges a frame has: for each of the six raster phases, the items of its large instances, then the items
 /// its small instances share. `scene_records.besl` spells it `WORK_RANGES`.
-pub(crate) const WORK_RANGES: usize = 10;
+pub(crate) const WORK_RANGES: usize = 12;
 
 /// The `MeshDispatch` struct identifies the work of one raster phase: the instances one pipeline draws.
 ///
@@ -97,6 +97,8 @@ pub(crate) struct PhaseDispatches {
 	/// solid, masked, double-sided, and double-sided masked.
 	pub(crate) opaque_layer: [MeshDispatch; 4],
 	pub(crate) transparent: MeshDispatch,
+	/// The impostor layer's work, which the visibility and shadow passes draw with the impostor raster shaders.
+	pub(crate) impostor: MeshDispatch,
 }
 
 /// The words at the start of the work buffer that hold each range's first item and workgroup count, which the task
@@ -106,7 +108,7 @@ const WORK_HEADER: usize = WORK_RANGES * 2;
 /// at a multiple of it. `work_build.besl` spells it `WORK_GROUP_ENTRIES`.
 const GROUP_ENTRIES: usize = 32;
 
-/// One workgroup scans all five phases. Matches the workgroup in `work-ranges.besl.bead`.
+/// One workgroup scans all six phases. Matches the workgroup in `work-ranges.besl.bead`.
 pub(in super::super) const RANGE_LANES: u32 = 64;
 /// The raster phases, each a run of the instance list.
 const PHASES: usize = WORK_RANGES / 2;
@@ -192,8 +194,8 @@ impl MeshWork {
 		}
 	}
 
-	/// Writes the frame's copy of the instance list from the opaque, masked, both double-sided, and transparent
-	/// instance lists, each phase padded to whole groups.
+	/// Writes the frame's copy of the instance list from the opaque, masked, both double-sided, transparent, and
+	/// impostor instance lists, each phase padded to whole groups.
 	///
 	/// Call it on the first frame of each frame sequence after the lists changed. A list whose work doesn't fit the
 	/// work buffer, at the detail its instances draw when it's written, logs one warning. The GPU draws the
@@ -206,6 +208,7 @@ impl MeshWork {
 			&render_info.double_sided_instances,
 			&render_info.double_sided_masked_instances,
 			&render_info.transparent_instances,
+			&render_info.impostor_instances,
 		];
 		let mut written = 0;
 		let mut items = 0;
@@ -238,6 +241,7 @@ impl MeshWork {
 		PhaseDispatches {
 			opaque_layer: [dispatch(0), dispatch(1), dispatch(2), dispatch(3)],
 			transparent: dispatch(4),
+			impostor: dispatch(5),
 		}
 	}
 
@@ -268,10 +272,10 @@ impl MeshWork {
 		bound.dispatch(groups());
 		let bound = c.bind_compute_pipeline(ranges);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
-		let [opaque, masked, double_sided, double_sided_masked, transparent] = self.phase_ends;
+		let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = self.phase_ends;
 		bound.write_push_constant(
 			0,
-			[opaque, masked, double_sided, double_sided_masked, transparent, self.capacity],
+			[opaque, masked, double_sided, double_sided_masked, transparent, impostor, self.capacity],
 		);
 		let range_workgroup = utils::Extent::line(RANGE_LANES);
 		bound.dispatch(ghi::DispatchExtent::new(range_workgroup, range_workgroup));

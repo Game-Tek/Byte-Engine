@@ -1423,6 +1423,7 @@ use super::super::{
 	mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
 	store_model,
 };
+use super::super::{commit_model_mesh, impostor_settings};
 use crate::asset::handler::implementations::shaders::bema::{
 	GeneratedMaterial, MaterialBinding, MaterialSource, TemplateScope, material_binding, resolve_container_materials,
 };

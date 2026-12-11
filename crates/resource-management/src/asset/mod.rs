@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use crate::{
 	processing::processors::{
 		image::{ImageProcessorSettings, ImageSource, Semantic, gamma_from_semantic},
+		impostor::{IMPOSTOR_FRAGMENT, ImpostorLayer, ImpostorProjection, ImpostorSettings},
 		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshSettings},
 	},
 	resources::geometry::mesh::MAX_PRIMITIVE_LODS,
@@ -16,6 +17,7 @@ mod authored_levels;
 mod bake_memory;
 pub mod bake_state;
 pub mod handler;
+pub mod impostor;
 pub mod intercept;
 pub mod manager;
 pub mod post_process;
@@ -153,6 +155,64 @@ pub(crate) fn mesh_settings(spec: Option<&BEADType>, lightmap_uvs: bool) -> Resu
 			resolution: manifest.resolution,
 		}),
 	})
+}
+
+/// The `ImpostorManifest` struct is the `impostor` object of a model's BEAD manifest, before it is checked.
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ImpostorManifest {
+	projection: ImpostorProjectionManifest,
+	frames: u32,
+	resolution: u32,
+	alpha_cutoff: f32,
+	switch_size: f32,
+	material: String,
+}
+
+impl Default for ImpostorManifest {
+	fn default() -> Self {
+		let defaults = ImpostorSettings::default();
+		Self {
+			projection: ImpostorProjectionManifest::HemiOctahedral,
+			frames: defaults.frames,
+			resolution: defaults.resolution,
+			alpha_cutoff: defaults.alpha_cutoff,
+			switch_size: defaults.switch_size,
+			material: defaults.material,
+		}
+	}
+}
+
+/// The `ImpostorProjectionManifest` enum is the `impostor.projection` value of a BEAD manifest.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ImpostorProjectionManifest {
+	HemiOctahedral,
+	Octahedral,
+}
+
+/// Reads the impostor an FBX or glTF BEAD manifest asks for, or `None` when it has no `impostor` object.
+pub(crate) fn impostor_settings(spec: Option<&BEADType>) -> Result<Option<ImpostorSettings>, String> {
+	let Some(value) = spec.and_then(|spec| spec.get("impostor")) else {
+		return Ok(None);
+	};
+	let manifest = <ImpostorManifest as serde::Deserialize>::deserialize(value)
+		.map_err(|error| format!("`impostor` is invalid: {error}"))?;
+	let settings = ImpostorSettings {
+		projection: match manifest.projection {
+			ImpostorProjectionManifest::HemiOctahedral => ImpostorProjection::HemiOctahedral,
+			ImpostorProjectionManifest::Octahedral => ImpostorProjection::Octahedral,
+		},
+		frames: manifest.frames,
+		resolution: manifest.resolution,
+		alpha_cutoff: manifest.alpha_cutoff,
+		switch_size: manifest.switch_size,
+		material: manifest.material,
+	};
+	match settings.invalid_reason() {
+		Some(reason) => Err(reason.to_string()),
+		None => Ok(Some(settings)),
+	}
 }
 
 /// Reads the detail level settings an FBX or glTF BEAD manifest gives its meshes, or the defaults when it gives none.
@@ -513,6 +573,8 @@ pub(crate) enum ContainerRequest<'f> {
 	Image(&'f str),
 	/// The container's mesh.
 	Mesh,
+	/// The impostor's variant, `#impostor`, or one of its atlas layers, `#impostor/<layer>`, which bake with the mesh.
+	Impostor,
 }
 
 impl<'f> ContainerRequest<'f> {
@@ -522,6 +584,15 @@ impl<'f> ContainerRequest<'f> {
 		Some(match fragment? {
 			SKELETON_FRAGMENT => Self::Skeleton,
 			fragment if fragment.starts_with(MATERIAL_FRAGMENT_PREFIX) => Self::Material,
+			fragment
+				if fragment == IMPOSTOR_FRAGMENT
+					|| fragment
+						.strip_prefix(IMPOSTOR_FRAGMENT)
+						.and_then(|rest| rest.strip_prefix('/'))
+						.is_some_and(|layer| ImpostorLayer::from_name(layer).is_some()) =>
+			{
+				Self::Impostor
+			}
 			fragment if fragment == DEFAULT_ANIMATION_FRAGMENT || fragment.starts_with(ANIMATION_FRAGMENT_PREFIX) => {
 				Self::Animation(fragment)
 			}

@@ -1,0 +1,14 @@
+// The default impostor surface: each blended atlas value becomes the surface input of the same name, and the blended
+// coverage is the opacity the impostor layer tests against the cutoff. Every impostor variant binds the atlas layers,
+// so the parent's empty image only stands in for them.
+{
+	nodes: [
+		{ name: "base_color", node: "geompropvalue", geomprop: "impostor_base_color", type: "vector3" },
+		{ name: "normal", node: "geompropvalue", geomprop: "impostor_normal", type: "vector3" },
+		{ name: "roughness", node: "geompropvalue", geomprop: "impostor_roughness", type: "float" },
+		{ name: "metalness", node: "geompropvalue", geomprop: "impostor_metalness", type: "float" },
+		{ name: "occlusion", node: "geompropvalue", geomprop: "impostor_occlusion", type: "float" },
+		{ name: "coverage", node: "geompropvalue", geomprop: "impostor_coverage", type: "float" },
+		{ name: "surface", node: "surface", base_color: "base_color", normal: "normal", roughness: "roughness", metalness: "metalness", occlusion: "occlusion", opacity: "coverage" },
+	],
+}

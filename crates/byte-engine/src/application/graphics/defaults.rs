@@ -295,7 +295,8 @@ pub(crate) type DeferredTask = Box<dyn FnOnce(&compio::runtime::Runtime) + Send>
 ///
 /// The services are [`default_image_processor`], one [`VisibilityShaderGenerator`] that `.bema` `World` materials and
 /// glTF and FBX materials all target, one [`UiShaderGenerator`] that `.bema` `UI` materials target, and the [`CommonShaderGenerator`] transform, which leaves out of standalone shaders the
-/// features the parameters leave out.
+/// features the parameters leave out. Impostors bake with the engine's impostor baker, which draws their atlases with the
+/// visibility renderer's shaders.
 pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[Parameter]) {
 	let features = VisibilityFeatures::from_parameters(parameters.scope(RENDER_PARAMETERS));
 
@@ -311,7 +312,12 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 			.collect(),
 	);
 	asset_manager.set_image_processor(default_image_processor());
-	asset_manager.set_program_generator(WORLD_DOMAIN, VisibilityShaderGenerator::with_features(features));
+	// Impostors draw their atlases with the visibility renderer's own shaders.
+	asset_manager.set_impostor_baker(crate::rendering::impostors::bake::VisibilityBaker);
+	let visibility = VisibilityShaderGenerator::with_features(features);
+	// Impostor materials share the visibility renderer's shaders, with the frame blend in front of their graphs.
+	asset_manager.set_program_generator(resource_management::asset::impostor::IMPOSTOR_DOMAIN, visibility.impostors());
+	asset_manager.set_program_generator(WORLD_DOMAIN, visibility);
 	asset_manager.set_program_generator(UI_DOMAIN, UiShaderGenerator::new());
 	asset_manager.set_program_transform(CommonShaderGenerator::with_features(features));
 

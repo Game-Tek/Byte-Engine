@@ -76,8 +76,11 @@ pub trait ProgramGenerator: Send + Sync {
 
 	/// Returns whether this generator builds the assembled shader `id`, a `.uber` resource ID its renderer names.
 	///
-	/// The bake asks every installed generator and assembles the shader with the one that claims it, from the
-	/// materials of that generator's domain. A generator that assembles no shaders keeps the default.
+	/// The bake asks every installed generator. Every generator that claims the shader adds the materials of its own
+	/// domain, keyed by its [`Self::assembled_key`], and the claiming generator of the first domain in name order
+	/// builds the shader from all of them. So a renderer that draws several domains, such as `World` and `Impostor`,
+	/// installs one generator per domain that claims the same shaders. A generator that assembles no shaders keeps the
+	/// default.
 	fn assembles(&self, id: &str) -> bool {
 		let _ = id;
 		false
@@ -186,6 +189,8 @@ pub struct AssembledMaterial<'a> {
 	/// The components of every static value parameter of [`Self::parameters`], in their order.
 	pub static_values: &'a [Vec<f32>],
 	pub alpha_mode: AlphaMode,
+	/// The domain of the material, such as `World`, which says what the material's arm reconstructs before its graph.
+	pub domain: &'a str,
 }
 
 /// The `AssembledArm` struct is one arm of an assembled evaluation shader: the code that evaluates the materials

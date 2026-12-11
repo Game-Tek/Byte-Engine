@@ -676,6 +676,7 @@ Only these handlers read sidecars:
 | --- | --- | --- |
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
+| glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/impostors#asset-description) settings. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
 | `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
 | PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
@@ -883,6 +884,8 @@ in a resource ID names which one. The same fragments work in debug baking and in
 | `images/<texture id>` | No | Yes | The texture with that ID. |
 | `materials/<material>.variant` | Yes | Yes | One generated material's variant, its material, its shaders, and the images it samples, without the mesh. |
 | `materials/<material>.material` | Yes | Yes | The same bake, requested by its material. |
+| `impostor` | Yes | Yes | The mesh's [impostor](/docs/reference/impostors#resources) variant, baked with the mesh. |
+| `impostor/<layer>` | Yes | Yes | One impostor atlas layer: `albedo`, `normal_depth`, or `surface`, baked with the mesh. |
 
 `<material>` is the name the container's mesh gives its generated material:
 

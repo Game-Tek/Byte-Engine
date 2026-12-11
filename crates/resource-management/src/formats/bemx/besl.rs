@@ -1162,6 +1162,9 @@ pub enum LowerError {
 	UnavailableBackdrop { node: NodeId },
 	/// A `geompropvalue` node names a property the stage's domain doesn't carry.
 	UnavailableProperty { node: NodeId, name: String },
+	/// An image node samples a texture in a stage whose domain samples no material images, such as an impostor's,
+	/// whose surface comes from its baked views.
+	UnavailableImage { name: String },
 }
 
 impl Display for LowerError {
@@ -1190,7 +1193,7 @@ impl Display for LowerError {
 			),
 			LowerError::UnavailableInput { node, input } => write!(
 				f,
-				"BEMX node #{} reads the {input:?} input, which this shader stage doesn't carry. The most likely cause is a masked material whose `opacity` reads geometry other than texture coordinates; the masked passes carry only those and the time. Compute `opacity` from constants, parameters, images, texture coordinates, and time. See {docs}.",
+				"BEMX node #{} reads the {input:?} input, which this shader stage doesn't carry. The most likely cause is a masked material whose `opacity` reads geometry other than texture coordinates, which the masked passes don't carry, or an `Impostor` material that reads the mesh's geometry, which it replaces. Compute the value from what the stage's domain lists. See {docs}.",
 				node.index()
 			),
 			LowerError::UnavailableBackdrop { node } => write!(
@@ -1202,6 +1205,10 @@ impl Display for LowerError {
 				f,
 				"BEMX node #{} reads the geometric property '{name}', which this material's domain doesn't carry. The most likely cause is a misspelt property or a graph written for another domain. Use a property the domain lists. See {docs}.",
 				node.index()
+			),
+			LowerError::UnavailableImage { name } => write!(
+				f,
+				"A BEMX image node samples '{name}', but this material's domain samples no images. The most likely cause is an `Impostor` material whose graph reads an image; its surface comes from the impostor's baked views. Read the domain's geometric properties instead. See {docs}."
 			),
 		}
 	}

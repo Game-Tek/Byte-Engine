@@ -393,14 +393,46 @@ pub(super) fn coverage_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
 ) -> Result<Vec<Node<'a>>, LowerError> {
-	let mut lowering = Lowering::new(graph, CoverageStage { parameters });
-	let opacity = match graph.surface().opacity {
-		Some(opacity) => lowering.value(opacity)?.syntax,
-		None => bemx::besl::constant(&bemx::Surface::DEFAULT_OPACITY),
-	};
+	opacity_body(graph, CoverageStage { parameters })
+}
+
+/// Lowers `graph`'s `opacity`, or the default opacity, into the `f32` local `opacity` under `stage`, for the raster
+/// passes that test coverage.
+fn opacity_body<'a, S: Stage<'a>>(graph: &'a bemx::Graph, stage: S) -> Result<Vec<Node<'a>>, LowerError> {
+	let mut lowering = Lowering::new(graph, stage);
+	let opacity = value_or_default(&mut lowering, graph.surface().opacity, bemx::Surface::DEFAULT_OPACITY)?;
 	let (mut statements, _) = lowering.finish();
-	statements.push(Node::member_assignment("opacity", opacity));
+	statements.push(Node::member_assignment("opacity", opacity.syntax));
 	Ok(statements)
+}
+
+/// Assigns `albedo`, from `base_color` and the graph's opacity, then `metalness`, `roughness`, `occlusion`, and
+/// `emission`: the surface outputs every evaluation stage writes, in the precision the lighting suffix reads them.
+fn assign_surface_channels<'a, S: Stage<'a>>(
+	statements: &mut Vec<Node<'a>>,
+	lowering: &mut Lowering<'a, S>,
+	surface: &bemx::Surface,
+	base_color: Expression<'a>,
+) -> Result<(), LowerError> {
+	let opacity = value_or_default(lowering, surface.opacity, bemx::Surface::DEFAULT_OPACITY)?;
+	let albedo = Node::call(
+		"vec4f",
+		vec![base_color.component(0), base_color.component(1), base_color.component(2), opacity.syntax],
+	);
+	assign(statements, lowering, "albedo", "vec4f16", albedo);
+	for (name, input, default) in [
+		("metalness", surface.metalness, bemx::Surface::DEFAULT_METALNESS),
+		("roughness", surface.roughness, bemx::Surface::DEFAULT_ROUGHNESS),
+		("occlusion", surface.occlusion, bemx::Surface::DEFAULT_OCCLUSION),
+	] {
+		let value = value_or_default(lowering, input, default)?;
+		assign(statements, lowering, name, "f16", value.syntax);
+	}
+	// Emitted light can exceed half-float range before exposure scales it, so it stays in full precision.
+	let emission = value_or_default(lowering, surface.emission, bemx::Surface::DEFAULT_EMISSION)?;
+	lowering.drain_statements_into(statements);
+	statements.push(Node::member_assignment("emission", emission.syntax));
+	Ok(())
 }
 
 /// Returns the statements that compute `graph`'s surface and assign it to the material outputs the lighting suffix
@@ -433,31 +465,7 @@ pub(super) fn material_body<'a>(
 	// Auxiliary channels (opacity, metalness, roughness, occlusion, emission, transmission, translucency, subsurface)
 	// sample isotropically via explicit mip LOD to avoid anisotropic filtering overhead on scalar/auxiliary maps.
 	lowering.stage().anisotropic = false;
-	let opacity = value_or_default(&mut lowering, surface.opacity, bemx::Surface::DEFAULT_OPACITY)?;
-	let albedo = Node::call(
-		"vec4f",
-		vec![
-			base_color.component(0),
-			base_color.component(1),
-			base_color.component(2),
-			opacity.syntax,
-		],
-	);
-	assign(&mut statements, &mut lowering, "albedo", "vec4f16", albedo);
-
-	for (name, narrow, input, default) in [
-		("metalness", "f16", surface.metalness, bemx::Surface::DEFAULT_METALNESS),
-		("roughness", "f16", surface.roughness, bemx::Surface::DEFAULT_ROUGHNESS),
-		("occlusion", "f16", surface.occlusion, bemx::Surface::DEFAULT_OCCLUSION),
-	] {
-		let value = value_or_default(&mut lowering, input, default)?;
-		assign(&mut statements, &mut lowering, name, narrow, value.syntax);
-	}
-
-	// Emitted light can exceed half-float range before exposure scales it, so it stays in full precision.
-	let emission = value_or_default(&mut lowering, surface.emission, bemx::Surface::DEFAULT_EMISSION)?;
-	lowering.drain_statements_into(&mut statements);
-	statements.push(Node::member_assignment("emission", emission.syntax));
+	assign_surface_channels(&mut statements, &mut lowering, &surface, base_color)?;
 
 	// Transmitted light can exceed half-float range before exposure scales it, so it stays in full precision, and only a
 	// material that writes it makes the suffix add it.
@@ -564,8 +572,8 @@ pub(super) fn material_hit_body<'a>(
 }
 
 /// Returns the value of a surface input, or the constant `default` when the graph leaves it out.
-fn value_or_default<'a>(
-	lowering: &mut Lowering<'a, MaterialStage<'a>>,
+fn value_or_default<'a, S: Stage<'a>>(
+	lowering: &mut Lowering<'a, S>,
 	input: Option<bemx::NodeId>,
 	default: bemx::Value,
 ) -> Result<Expression<'a>, LowerError> {
@@ -577,9 +585,9 @@ fn value_or_default<'a>(
 
 /// Appends the statements written so far, then assigns `value`, narrowed to the compact evaluation type `narrow`, to
 /// the output `name`.
-fn assign<'a>(
+fn assign<'a, S: Stage<'a>>(
 	statements: &mut Vec<Node<'a>>,
-	lowering: &mut Lowering<'a, MaterialStage<'a>>,
+	lowering: &mut Lowering<'a, S>,
 	name: &'static str,
 	narrow: &'static str,
 	value: Node<'a>,
@@ -596,4 +604,157 @@ fn scene_member<'a>(name: &'a str) -> Node<'a> {
 /// Returns a read of the frame's time from the scene layer's frame record.
 fn frame_time<'a>() -> Node<'a> {
 	Node::accessor(scene_member("frame"), Node::member_expression("time"))
+}
+
+/// The geometric properties of the `Impostor` domain, as the impostors reference lists them, with their types. The
+/// prologues of [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`] declare each under its own name.
+const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [
+	("impostor_base_color", bemx::Type::Vector3),
+	("impostor_normal", bemx::Type::Vector3),
+	("impostor_roughness", bemx::Type::Float),
+	("impostor_metalness", bemx::Type::Float),
+	("impostor_occlusion", bemx::Type::Float),
+	("impostor_coverage", bemx::Type::Float),
+];
+
+/// The properties the impostor raster shaders blend, which an Impostor material's `opacity` can read there. The raster
+/// prologue, [`super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE`], reads no normal or surface layer.
+const IMPOSTOR_RASTER_PROPERTIES: [&str; 2] = ["impostor_base_color", "impostor_coverage"];
+
+/// The `ImpostorStage` struct supplies what an `Impostor` domain graph reads: the blended values of the impostor's
+/// frames, as geometric properties, its parameters, and the time.
+///
+/// An impostor replaces a mesh's geometry, so the stage carries none of it, and its surface comes from its baked
+/// views, so it samples no image. In the raster shaders it carries only [`IMPOSTOR_RASTER_PROPERTIES`].
+struct ImpostorStage<'a> {
+	parameters: &'a [MaterialParameter],
+	/// Whether the stage is an impostor raster shader's, whose fragments carry the instance's material word, rather
+	/// than material evaluation's.
+	raster: bool,
+}
+
+impl<'a> Stage<'a> for ImpostorStage<'a> {
+	fn input(&mut self, input: Input) -> Option<Node<'a>> {
+		matches!(input, Input::Time).then(frame_time)
+	}
+
+	fn property(&mut self, name: &'a str, r#type: bemx::Type) -> Option<Node<'a>> {
+		let carried = IMPOSTOR_PROPERTIES.contains(&(name, r#type)) && (!self.raster || IMPOSTOR_RASTER_PROPERTIES.contains(&name));
+		carried.then(|| Node::member_expression(name))
+	}
+
+	fn sample(&mut self, texture: &'a str, _: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
+		Err(LowerError::UnavailableImage { name: texture.to_string() })
+	}
+
+	fn parameter(&mut self, name: &'a str, r#type: bemx::Type) -> Result<Node<'a>, LowerError> {
+		let material_word = if self.raster {
+			Node::member_expression("material_word")
+		} else {
+			Node::accessor(Node::member_expression("mesh_instance"), Node::member_expression("material"))
+		};
+		parameter_read(self.parameters, name, r#type, material_word)
+	}
+}
+
+/// The texture variables an Impostor material binds its atlas layers to, in the order the frame blend reads them.
+const IMPOSTOR_TEXTURES: [&str; 3] = ["albedo", "normal_depth", "surface"];
+
+/// The static `float` variables an Impostor material holds its bake's settings in.
+const IMPOSTOR_STATIC_VALUES: [&str; 2] = ["frames", "projection"];
+
+/// Returns the statements that start an Impostor material's arm: the bindless indices of its atlas layers, in
+/// `impostor_textures`, then the frame blend prologue of material evaluation, or of the raster shaders for `raster`.
+///
+/// Fails when the material doesn't declare the variables the impostors reference requires of the domain.
+pub(super) fn impostor_prologue<'a>(parameters: &[MaterialParameter], raster: bool) -> Result<Vec<Node<'a>>, String> {
+	let missing = |name: &str, kind: &str| {
+		format!(
+			"An `Impostor` material declares no {kind} variable `{name}`. The most likely cause is an Impostor material written without the variables its impostor binds. Declare `albedo`, `normal_depth`, and `surface` as `Texture2D`, and `frames` and `projection` as static `float`. See {}.",
+			crate::online_docs_url("reference/impostors#impostor-domain")
+		)
+	};
+	for name in IMPOSTOR_STATIC_VALUES {
+		let declared = parameters
+			.iter()
+			.any(|parameter| parameter.name == name && parameter.kind == ParameterKind::Value(bemx::Type::Float));
+		if !declared {
+			return Err(missing(name, "static `float`"));
+		}
+	}
+	let material = || {
+		if raster {
+			Node::accessor(
+				Node::accessor(scene_member("materials"), Node::member_expression("materials")),
+				Node::sentence(vec![Node::member_expression("material_index")]),
+			)
+		} else {
+			Node::member_expression("material")
+		}
+	};
+	let textures = IMPOSTOR_TEXTURES
+		.into_iter()
+		.map(|name| {
+			let slot = texture_slot(parameters, name).map_err(|_| missing(name, "`Texture2D`"))?;
+			Ok(material_texture(material(), slot))
+		})
+		.collect::<Result<Vec<_>, String>>()?;
+	let mut statements = vec![Node::let_assignment("impostor_textures", "vec3u", Node::call("vec3u", textures))];
+	statements.extend(super::ast::parse_besl_statements(if raster {
+		super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE
+	} else {
+		super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE
+	}));
+	Ok(statements)
+}
+
+/// Returns the statements that compute an `Impostor` domain graph's surface into material evaluation's outputs, after
+/// [`impostor_prologue`] declared the blended values.
+///
+/// The outputs are those [`material_body`] writes, but the graph's `normal` is in world space and replaces the
+/// surface's own, `base_normal`, so the suffix uses it unrotated. A graph that connects an output the domain leaves
+/// out, or that reads what the domain doesn't carry, fails.
+pub(super) fn impostor_material_body<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+) -> Result<Vec<Node<'a>>, String> {
+	let surface = *graph.surface();
+	let left_out = [
+		("displacement", surface.displacement.is_some()),
+		("transmission", surface.transmission.is_some()),
+		("translucency", surface.translucency.is_some()),
+		("subsurface_radius", surface.subsurface_radius.is_some()),
+		("thickness", surface.thickness.is_some()),
+	];
+	if let Some((name, _)) = left_out.into_iter().find(|(_, connected)| *connected) {
+		return Err(format!(
+			"An `Impostor` material's graph connects `{name}`, which the Impostor domain leaves out. The most likely cause is a graph written for the World domain; an impostor bakes no {name}. Disconnect `{name}`. See {}.",
+			crate::online_docs_url("reference/impostors#impostor-domain")
+		));
+	}
+	let mut lowering = Lowering::new(graph, ImpostorStage { parameters, raster: false });
+	let mut statements = Vec::with_capacity(graph.nodes().len() + 6);
+	let lowered = |error: LowerError| error.to_string();
+
+	let base_color =
+		value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR).map_err(lowered)?;
+	let base_color = lowering.addressable(base_color);
+	assign_surface_channels(&mut statements, &mut lowering, &surface, base_color).map_err(lowered)?;
+	if let Some(normal) = surface.normal {
+		let value = lowering.value(normal).map_err(lowered)?;
+		let normalized = Node::call("normalize", vec![value.syntax]);
+		assign(&mut statements, &mut lowering, "base_normal", "vec3f16", normalized);
+	}
+	let (remaining, _) = lowering.finish();
+	statements.extend(remaining);
+	Ok(statements)
+}
+
+/// Returns the statements that compute an `Impostor` domain graph's `opacity` into the `f32` local `opacity` the
+/// impostor raster sources declare, after the raster [`impostor_prologue`].
+pub(super) fn impostor_coverage_body<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+) -> Result<Vec<Node<'a>>, LowerError> {
+	opacity_body(graph, ImpostorStage { parameters, raster: true })
 }

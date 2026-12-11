@@ -761,7 +761,7 @@ pub(super) fn mesh_work_lists_each_phases_chunks_then_its_shared_meshlets() {
 	let opaque = [Some(33), None, Some(2), Some(1)];
 	let masked = [Some(40), Some(8)];
 
-	let (items, ranges, dispatches) = build_mesh_work([&opaque, &masked, &[], &[], &[]], 80);
+	let (items, ranges, dispatches) = build_mesh_work([&opaque, &masked, &[], &[], &[], &[]], 80);
 
 	let mut expected = vec![item(0, 0), item(0, 1), item(2, 0), item(2, 1), item(3, 0)];
 	expected.resize(34, empty);
@@ -785,7 +785,7 @@ pub(super) fn mesh_work_keeps_instance_order_across_a_long_phase() {
 		1 => Some(3),
 		_ => None,
 	});
-	let (items, ranges, dispatches) = build_mesh_work([&[], &masked, &[], &[], &[Some(1)]], 130 + 192 + 32);
+	let (items, ranges, dispatches) = build_mesh_work([&[], &masked, &[], &[], &[Some(1)], &[]], 130 + 192 + 32);
 	let (chunks, rest) = items.split_at(130);
 	let (shared, transparent) = rest.split_at(192);
 	let item = |instance, index| MeshDispatchWorkItem::new(instance, index).packed;
@@ -809,7 +809,7 @@ pub(super) fn mesh_work_keeps_instance_order_across_a_long_phase() {
 pub(super) fn mesh_work_draws_what_fits_the_work_buffer() {
 	let item = |instance: u32, index: u32| MeshDispatchWorkItem::new(instance, index).packed;
 	// The masked phase's 60 chunks start after the opaque phase's two, and 38 of them fit.
-	let (items, ranges, dispatches) = build_mesh_work([&[Some(33)], &[Some(60 * 32)], &[], &[], &[Some(1)]], 40);
+	let (items, ranges, dispatches) = build_mesh_work([&[Some(33)], &[Some(60 * 32)], &[], &[], &[Some(1)], &[]], 40);
 
 	assert_eq!(items[..2], [item(0, 0), item(0, 1)]);
 	assert!(items[2..].iter().copied().eq((0..38).map(|chunk| item(1, chunk))));

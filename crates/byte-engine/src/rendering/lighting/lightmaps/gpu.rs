@@ -76,12 +76,12 @@ const GUIDE_CELLS: usize = 64;
 const GUIDE_STRIDE: usize = 72;
 /// The most ray segments one trace dispatch casts, so a dispatch ends well within the GPU's watchdog.
 const SEGMENTS_PER_BATCH: u64 = 1 << 24;
-const LANE_COUNT: usize = 4;
+pub(crate) const LANE_COUNT: usize = 4;
 /// The bake needs everything it loads before it traces, so it ranks every request needed and every lane takes them.
-const BACKGROUND_LANE_COUNT: usize = 1;
-const RESULT_CAPACITY: usize = 64;
+pub(crate) const BACKGROUND_LANE_COUNT: usize = 1;
+pub(crate) const RESULT_CAPACITY: usize = 64;
 /// How long the bake yields to the loading tasks while it waits for them.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// The `TraceSettings` struct is how the bake traces a lightmap, from its `.lightmap.bead` file.
 #[derive(Clone, Debug)]
@@ -150,19 +150,14 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 		compio::runtime::Runtime::new().map_err(|error| format!("that the bake's task runtime couldn't start: {error}"))?;
 	// The geometry buffers hold every mesh's full detail at once, so they're sized to the level's meshes.
 	let resources = EntityHandle::from(resources);
-	let capacity = runtime.block_on(scene_capacity(&resources, &scene))?;
+	let capacity = runtime.block_on(mesh_capacity(&resources, scene.meshes.iter().map(|mesh| &mesh.source)))?;
 	let handles = GeometryHandles::new(&mut render, capacity, true);
 	let mut loader = Loader::new(&device, [].as_slice());
 	let geometry = GeometryBuffers::import(&handles, &mut render, &mut loader);
 	// The loading lanes and the pipeline servers read through the same manager.
 	let shader_resources = resources.clone();
 	let (mut client, lanes) = loader.spawn(
-		BakeLoad {
-			resources,
-			geometry: Mutex::new(geometry),
-			material_slots: Mutex::default(),
-			texture_slots: Mutex::default(),
-		},
+		BakeLoad::new(resources, geometry),
 		LANE_COUNT,
 		BACKGROUND_LANE_COUNT,
 		RESULT_CAPACITY,
@@ -179,7 +174,7 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 	}
 
 	runtime.block_on(async move {
-		let mut loaded = load_scene(&mut client, &scene, &settings).await?;
+		let mut loaded = load_scene(&mut client, scene.meshes.iter().map(|mesh| &mesh.source), settings.environment.as_deref()).await?;
 		let layout = lay_out(&scene, &loaded, &settings)?;
 		let mut bake = Bake::new(
 			&mut render,
@@ -220,17 +215,23 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 
 /* Loading */
 
-/// Returns the geometry capacity that holds the full detail of every distinct mesh `scene` places, measured from the
-/// meshes' metadata before any of them loads. The bake traces rays and draws no meshlets, so it keeps no meshlet
-/// vertices.
-async fn scene_capacity(resources: &ResourceManager, scene: &LevelScene) -> Result<GeometryCapacity, String> {
+/// Returns the geometry capacity that holds the full detail of every distinct mesh of `sources`, measured from the
+/// meshes' metadata before any of them loads. Bakes keep no meshlet vertices: the mesh stage and material evaluation
+/// read vertices through their indices instead.
+///
+/// The lightmap and impostor bakes both size their [`GeometryHandles`] with it. Next, load the meshes with
+/// [`BakeLoad`] and [`load_scene`].
+pub(crate) async fn mesh_capacity<'a>(
+	resources: &ResourceManager,
+	sources: impl IntoIterator<Item = &'a MeshSource>,
+) -> Result<GeometryCapacity, String> {
 	let mut total = GeometryCounts::default();
 	let mut seen = HashSet::default();
-	for mesh in &scene.meshes {
-		if !seen.insert(mesh.source.key()) {
+	for source in sources {
+		if !seen.insert(source.key()) {
 			continue;
 		}
-		let counts = match &mesh.source {
+		let counts = match source {
 			MeshSource::Resource(id) => {
 				let reference: Reference<ResourceMesh> = resources
 					.request(id)
@@ -272,36 +273,50 @@ async fn scene_capacity(resources: &ResourceManager, scene: &LevelScene) -> Resu
 		meshlet_vertices: false,
 	};
 	log::info!(
-		"Lightmap bake holds {} vertices, {} triangles, and {} meshlets of {} distinct meshes.",
+		"Bake holds {} vertices, {} triangles, and {} meshlets of {} distinct meshes.",
 		capacity.vertices,
 		capacity.triangles,
 		capacity.meshlets,
 		seen.len()
 	);
 	capacity.validate().map_err(|error| {
-		format!("that the level's meshes need more geometry than the visibility pipeline addresses: {error}")
+		format!("that the meshes need more geometry than the visibility pipeline addresses: {error}")
 	})?;
 	Ok(capacity)
 }
 
-/// The `BakeLoad` struct loads what the bake traces on the engine's loading timeline, as the visibility loader loads
-/// it for an application.
-struct BakeLoad {
+/// The `BakeLoad` struct loads what a bake draws or traces on the engine's loading timeline, as the visibility loader
+/// loads it for an application: meshes at full detail, their materials, and the materials' textures.
+///
+/// The lightmap and impostor bakes spawn it on a [`Loader`]. Next, call [`load_scene`] with the loader's client.
+pub(crate) struct BakeLoad {
 	resources: EntityHandle<ResourceManager>,
 	geometry: Mutex<GeometryBuffers>,
 	material_slots: Mutex<HashMap<String, u32>>,
 	texture_slots: Mutex<HashMap<String, u32>>,
 }
 
+impl BakeLoad {
+	/// Creates the loading pipeline that places meshes in `geometry` and reads through `resources`.
+	pub(crate) fn new(resources: EntityHandle<ResourceManager>, geometry: GeometryBuffers) -> Self {
+		Self {
+			resources,
+			geometry: Mutex::new(geometry),
+			material_slots: Mutex::default(),
+			texture_slots: Mutex::default(),
+		}
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum BakeKey {
+pub(crate) enum BakeKey {
 	Mesh(MeshKey),
 	Material(String),
 	Texture(String),
 	Environment(String),
 }
 
-enum BakeRequest {
+pub(crate) enum BakeRequest {
 	Mesh(MeshSource),
 	Material(String),
 	Texture(String),
@@ -309,7 +324,7 @@ enum BakeRequest {
 }
 
 /// The `BakeResident` enum is one loaded part of the scene, uploaded and ready to bind.
-enum BakeResident {
+pub(crate) enum BakeResident {
 	Mesh {
 		key: MeshKey,
 		mesh: MeshData,
@@ -439,13 +454,13 @@ fn slot(table: &Mutex<HashMap<String, u32>>, id: &str, limit: usize, kind: &str)
 	let mut table = table.lock().unwrap_or_else(|error| error.into_inner());
 	assign_slot(&mut table, id, limit, kind).ok_or_else(|| {
 		LoadError(format!(
-			"that the level uses more than {limit} {kind}s, which a lightmap bake holds"
+			"that the scene uses more than {limit} {kind}s, which a bake holds"
 		))
 	})
 }
 
 /// The `ObjectSurface` struct is one primitive's full-detail triangles in object space, decoded for the texel raster.
-struct ObjectSurface {
+pub(crate) struct ObjectSurface {
 	positions: Vec<[f32; 3]>,
 	normals: Vec<[f32; 3]>,
 	lightmap_uvs: Vec<[f32; 2]>,
@@ -471,29 +486,31 @@ impl ObjectSurface {
 	}
 }
 
-/// The `LoadedScene` struct is everything the loading timeline uploaded for the bake.
-struct LoadedScene {
-	meshes: HashMap<MeshKey, (MeshData, Vec<Option<ObjectSurface>>)>,
-	materials: Vec<(String, u32, MaterialData, MaterialDescription)>,
-	textures: Vec<(u32, ghi::implementation::DetachedImage)>,
+/// The `LoadedScene` struct is everything the loading timeline uploaded for a bake.
+pub(crate) struct LoadedScene {
+	pub(crate) meshes: HashMap<MeshKey, (MeshData, Vec<Option<ObjectSurface>>)>,
+	/// Each material's ID, table slot, record, and description.
+	pub(crate) materials: Vec<(String, u32, MaterialData, MaterialDescription)>,
+	/// Each texture's slot and image, which a bake interns and binds in its first frame.
+	pub(crate) textures: Vec<(u32, ghi::implementation::DetachedImage)>,
 	environment: Option<EnvironmentMaps>,
 }
 
-/// Requests every mesh of `scene` and the environment, and waits until they, their materials, and the materials'
-/// textures are uploaded.
-async fn load_scene(
+/// Requests every mesh of `meshes` and the `environment`, if any, and waits until they, their materials, and the
+/// materials' textures are uploaded.
+pub(crate) async fn load_scene<'a>(
 	client: &mut crate::rendering::resources::loading::LoaderClient<BakeLoad>,
-	scene: &LevelScene,
-	settings: &TraceSettings,
+	meshes: impl IntoIterator<Item = &'a MeshSource>,
+	environment: Option<&str>,
 ) -> Result<LoadedScene, String> {
 	let mut meshes_wanted = HashSet::default();
-	for mesh in &scene.meshes {
-		if meshes_wanted.insert(mesh.source.key()) {
-			client.request(BakeRequest::Mesh(mesh.source.clone()));
+	for source in meshes {
+		if meshes_wanted.insert(source.key()) {
+			client.request(BakeRequest::Mesh(source.clone()));
 		}
 	}
-	if let Some(environment) = &settings.environment {
-		client.request(BakeRequest::Environment(environment.clone()));
+	if let Some(environment) = environment {
+		client.request(BakeRequest::Environment(environment.to_string()));
 	}
 	let mut loaded = LoadedScene {
 		meshes: HashMap::default(),
@@ -540,7 +557,7 @@ async fn load_scene(
 		let done = loaded.meshes.len() == meshes_wanted.len()
 			&& materials_wanted.iter().all(|id| materials_loaded.contains(id))
 			&& textures_loaded == textures_wanted.len()
-			&& (settings.environment.is_none() || loaded.environment.is_some());
+			&& (environment.is_none() || loaded.environment.is_some());
 		if done {
 			return Ok(loaded);
 		}
@@ -1340,7 +1357,7 @@ impl BatchSplit {
 }
 
 /// Builds a host-written storage buffer named `name` that holds `values`.
-fn upload<T: bytemuck::Pod>(render: &mut ghi::implementation::Context, name: &str, values: &[T]) -> ghi::BufferHandle<[T]> {
+pub(crate) fn upload<T: bytemuck::Pod>(render: &mut ghi::implementation::Context, name: &str, values: &[T]) -> ghi::BufferHandle<[T]> {
 	let builder = ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 		.name(name)
 		.length(values.len())

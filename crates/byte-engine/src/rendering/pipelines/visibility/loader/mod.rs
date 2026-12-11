@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use ghi::submission::frame::Frame as _;
 use resource_management::Reference;
 use resource_management::asset::handler::implementations::shaders::bema::WORLD_DOMAIN;
+use resource_management::asset::impostor::IMPOSTOR_DOMAIN;
 use resource_management::formats::bemx;
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
@@ -36,7 +37,7 @@ use utils::Extent;
 use utils::hash::{HashMap, HashSet};
 
 use super::materials::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UberVariant,
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UberVariant,
 };
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, MeshData, PreparedLevels, PreparedMesh,
@@ -46,7 +47,7 @@ use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLE
 use super::geometry::lod::ResidentLods;
 use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
 use super::materials::shader_generator::{
-	coverage_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, uber_arm_key,
+	coverage_arm_key, displacement_arm_key, impostor_arm_key, evaluation_specializations, hit_specializations, uber_arm_key,
 };
 use crate::core::EntityHandle;
 use crate::rendering::resources::loading::UploadStagingArena;
@@ -175,6 +176,9 @@ pub(crate) struct CoveragePipelines<P> {
 	pub(crate) directional: [P; 2],
 	/// The local shadow pass's masked pipelines, one-sided then double-sided.
 	pub(crate) local: [P; 2],
+	/// The impostor layer's pipelines, with an impostor raster shader as their fragment: the visibility pass's, the
+	/// directional shadow pass's, and the local shadow pass's. Impostors are never double-sided.
+	pub(crate) impostor: [P; 3],
 }
 
 impl<P: Copy> CoveragePipelines<P> {
@@ -185,6 +189,7 @@ impl<P: Copy> CoveragePipelines<P> {
 			visibility: pair(self.visibility)?,
 			directional: pair(self.directional)?,
 			local: pair(self.local)?,
+			impostor: [f(self.impostor[0])?, f(self.impostor[1])?, f(self.impostor[2])?],
 		})
 	}
 }
@@ -224,8 +229,11 @@ pub(crate) struct ResidentMaterial {
 	pub(crate) evaluation: MaterialEvaluator<PipelineRef>,
 	pub(crate) alpha_mode: AlphaMode,
 	pub(crate) double_sided: bool,
-	/// The material's key in the coverage shaders, when it is masked; see [`coverage_arm_key`].
+	/// The material's key in the coverage shaders, when it is masked, or in the impostor raster shaders, for an
+	/// impostor; see [`MaterialDescription::coverage_arm`].
 	pub(crate) coverage_arm: Option<u32>,
+	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
+	pub(crate) impostor: bool,
 	/// How the material moves its vertices, when its graph displaces them.
 	pub(crate) displacement: Option<MaterialDisplacement>,
 	pub(crate) texture_slots: Vec<Option<u32>>,
@@ -1363,6 +1371,7 @@ impl VisibilityLoader {
 			parameters,
 			double_sided,
 			coverage_arm,
+			impostor,
 			displacement,
 		} = describe_material(&id, variant)?;
 		let material = variant.material.resource();
@@ -1436,6 +1445,7 @@ impl VisibilityLoader {
 			alpha_mode,
 			double_sided,
 			coverage_arm,
+			impostor,
 			displacement,
 			texture_slots,
 			parameters,
@@ -1546,14 +1556,14 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads both coverage shaders and requests every masked raster pipeline: each pass's solid pipelines with a
-	/// coverage shader as their fragment.
+	/// Loads both coverage shaders and both impostor raster shaders, and requests every masked raster pipeline, each
+	/// pass's solid pipelines with a coverage shader as their fragment, and every impostor pipeline.
 	///
 	/// As with [`Self::load_uber_shader`], a development build's requests bake the shaders again when a material was
 	/// baked after them.
 	async fn load_coverage_shaders(&self) -> Result<VisibilityResident, LoadError> {
-		let mut shaders = Vec::with_capacity(COVERAGE_SHADERS.len());
-		for id in COVERAGE_SHADERS {
+		let mut shaders = Vec::with_capacity(COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len());
+		for id in COVERAGE_SHADERS.into_iter().chain(IMPOSTOR_SHADERS) {
 			let reference: Reference<AssembledShader> = self.resource_manager.request(id).await.map_err(|error| {
 				LoadError(format!(
 					"Visibility could not load {id}. The most likely cause is resources baked before masked materials were tested in coverage shaders. Bake them again with `beld bake`. Request error: {error}"
@@ -1561,14 +1571,15 @@ impl VisibilityLoader {
 			})?;
 			shaders.push(reference.resource().clone());
 		}
-		let [visibility, depth] = <[AssembledShader; 2]>::try_from(shaders).expect("Two coverage shaders were loaded.");
-		// Both shaders are baked from the same materials; a material is tested only where both hold its arm.
-		let keys = visibility
-			.keys
-			.iter()
-			.copied()
-			.filter(|key| depth.keys.binary_search(key).is_ok())
+		let [visibility, depth, impostor_visibility, impostor_depth] =
+			<[AssembledShader; 4]>::try_from(shaders).expect("Two coverage and two impostor shaders were loaded.");
+		// Each pair is baked from the same materials; a material is tested only where both of its pair hold its arm.
+		// Coverage and impostor keys are salted apart, so one list holds both.
+		let mut keys = [(&visibility, &depth), (&impostor_visibility, &impostor_depth)]
+			.into_iter()
+			.flat_map(|(raster, shadow)| raster.keys.iter().copied().filter(|key| shadow.keys.binary_search(key).is_ok()))
 			.collect::<Box<[u32]>>();
+		keys.sort_unstable();
 		let request = |pipelines: [&str; 2], fragment: &str| {
 			pipelines.map(|pipeline| {
 				self.pipeline_manager
@@ -1585,6 +1596,16 @@ impl VisibilityLoader {
 					&depth.shader,
 				),
 				local: request(["masked-cone-shadow", "double-sided-masked-cone-shadow"], &depth.shader),
+				// Impostors draw with mesh stages that pass the frame blend its instance, view, and proxy point.
+				impostor: [
+					("impostor-visibility", &impostor_visibility.shader),
+					("impostor-directional-shadow", &impostor_depth.shader),
+					("impostor-cone-shadow", &impostor_depth.shader),
+				]
+				.map(|(pipeline, fragment)| {
+					self.pipeline_manager
+						.request_pipeline_with_fragment(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"), fragment)
+				}),
 			},
 		})
 	}
@@ -1804,8 +1825,11 @@ pub(crate) struct MaterialDescription {
 	pub(crate) hit_group: Option<HitGroupShader>,
 	pub(crate) parameters: Box<[DynamicParameter]>,
 	pub(crate) double_sided: bool,
-	/// The material's key in the coverage shaders, when it is masked; see [`coverage_arm_key`].
+	/// The material's key in the coverage shaders, when it is masked, see [`coverage_arm_key`], or in the impostor
+	/// raster shaders, for an impostor, see [`impostor_arm_key`].
 	pub(crate) coverage_arm: Option<u32>,
+	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
+	pub(crate) impostor: bool,
 	/// How the material moves its vertices, when its graph displaces them.
 	pub(crate) displacement: Option<MaterialDisplacement>,
 }
@@ -1813,12 +1837,14 @@ pub(crate) struct MaterialDescription {
 /// Reads what a material variant tells the passes that shade it, or why the visibility pipeline can't draw it.
 pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<MaterialDescription, LoadError> {
 	let material = variant.material.resource();
-	if material.domain != WORLD_DOMAIN {
+	let impostor = material.domain == IMPOSTOR_DOMAIN;
+	if material.domain != WORLD_DOMAIN && !impostor {
 		return Err(LoadError(format!(
 			"Material {id} belongs to the '{}' domain, which the scene renderer doesn't draw. The most likely cause is a material written for another renderer, such as a `UI` material placed on a mesh. Use a material whose `domain` is `World`.",
 			material.domain
 		)));
 	}
+	let static_values = || variant.static_values().flatten().copied();
 	let texture_ids = variant
 		.variables
 		.iter()
@@ -1844,9 +1870,14 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 		hit_group,
 		parameters: dynamic_parameters(&variant.variables),
 		double_sided: variant.double_sided,
-		// The bake keys a masked material by the stored variant's static values, which solving keeps.
-		coverage_arm: matches!(variant.alpha_mode, AlphaMode::Mask(_))
-			.then(|| coverage_arm_key(material.program.identity, variant.static_values().flatten().copied())),
+		// The bake keys a masked material by the stored variant's static values, which solving keeps. An impostor, which
+		// is always masked, is keyed in the impostor raster shaders instead.
+		coverage_arm: match variant.alpha_mode {
+			AlphaMode::Mask(_) if impostor => Some(impostor_arm_key(material.program.identity, static_values())),
+			AlphaMode::Mask(_) => Some(coverage_arm_key(material.program.identity, static_values())),
+			_ => None,
+		},
+		impostor,
 		// The bake keys a displacing material as it keys a masked one.
 		displacement: material.program.displaces.then(|| MaterialDisplacement {
 			arm: displacement_arm_key(material.program.identity, variant.static_values().flatten().copied()),

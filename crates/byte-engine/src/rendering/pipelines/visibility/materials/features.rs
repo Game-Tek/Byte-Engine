@@ -227,10 +227,10 @@ impl std::str::FromStr for MaterialEvaluationMode {
 /// opaque ones, which in the latter are the surface shaders that write the G-buffer. They are resources with no asset
 /// behind them: the bake assembles each from every material variant of its kind the store holds.
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
-	ASSEMBLED_SHADERS[3],
-	ASSEMBLED_SHADERS[4],
 	ASSEMBLED_SHADERS[5],
 	ASSEMBLED_SHADERS[6],
+	ASSEMBLED_SHADERS[7],
+	ASSEMBLED_SHADERS[8],
 ];
 
 /// The `UberVariant` struct names one uber material evaluation shader: the phase it shades, and whether it holds the
@@ -313,32 +313,44 @@ impl UberVariant {
 /// `opacity` program.
 pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_SHADERS[1]];
 
+/// The IDs of the impostor raster shaders, the impostor layer's visibility fragment then its shadow passes', which
+/// every mode uses. The bake assembles each from every `Impostor` domain material variant the store holds, with one arm
+/// per distinct program and set of static values; see the impostors reference.
+pub(crate) const IMPOSTOR_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[2], ASSEMBLED_SHADERS[3]];
+
+/// The ID of the impostor bake shader, which only impostor bakes ask for. A model's bake assembles it from the model's
+/// own opaque and masked material variants, with one arm per distinct program and set of static values; no bake
+/// assembles it from the whole store.
+pub(crate) const IMPOSTOR_BAKE_SHADER: &str = "byte_engine/rendering/visibility/impostor-bake.uber";
+
 /// The ID of the displacement shader, which every mode uses. The bake assembles it from every material variant the store
 /// holds whose graph displaces, with one arm per distinct `displacement` program.
-pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[2];
+pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[4];
 
 /// The ID of the deferred lighting shader, which only [`MaterialEvaluationMode::Deferred`] uses. The bake assembles it
 /// with the uber shaders, though it holds no material's arm.
-pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[7];
+pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[9];
 
 /// The ID of the deferred local-lights shader, drawn additively after [`LIGHTING_SHADER`] only when a frame has local
 /// lights, keeping the local-light shadow filters out of the primary lighting shader's register footprint.
-pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[8];
+pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[10];
 
-/// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`], the [`DISPLACEMENT_SHADER`], and the
-/// transparent [`UBER_MATERIAL_SHADERS`].
-const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 3;
+/// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`], the [`IMPOSTOR_SHADERS`], the
+/// [`DISPLACEMENT_SHADER`], and the transparent [`UBER_MATERIAL_SHADERS`].
+const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 3;
 
 /// How many assembled shaders [`MaterialEvaluationMode::Uber`] bakes: those of every mode, then the opaque
 /// [`UBER_MATERIAL_SHADERS`].
-const UBER_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len();
+const UBER_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len();
 
-/// Every assembled shader: the [`COVERAGE_SHADERS`], the [`DISPLACEMENT_SHADER`], and the transparent
+/// Every assembled shader: the [`COVERAGE_SHADERS`], the [`IMPOSTOR_SHADERS`], the [`DISPLACEMENT_SHADER`], and the transparent
 /// [`UBER_MATERIAL_SHADERS`], which every mode bakes, then the opaque ones, then [`LIGHTING_SHADER`] and
 /// [`LIGHTING_LOCAL_SHADER`].
-const ASSEMBLED_SHADERS: [&str; 9] = [
+const ASSEMBLED_SHADERS: [&str; 11] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
+	"byte_engine/rendering/visibility/impostor-visibility.uber",
+	"byte_engine/rendering/visibility/impostor-depth.uber",
 	"byte_engine/rendering/visibility/displacement.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
@@ -1077,7 +1089,7 @@ mod tests {
 				.collect()
 		};
 		let (transparent, opaque) = (shaders(true), shaders(false));
-		let every_mode = [&COVERAGE_SHADERS[..], &[DISPLACEMENT_SHADER], &transparent[..]].concat();
+		let every_mode = [&COVERAGE_SHADERS[..], &IMPOSTOR_SHADERS[..], &[DISPLACEMENT_SHADER], &transparent[..]].concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);
 		assert_eq!(pipeline_tiles.assembled_resources(), every_mode);
 		assert_eq!(uber.assembled_resources(), [&every_mode[..], &opaque[..]].concat());

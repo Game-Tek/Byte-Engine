@@ -16,6 +16,7 @@ pub struct AssetManager {
 	pub(in crate::asset) program_generators: HashMap<String, Box<dyn ProgramGenerator>>,
 	/// The renderer's adaptation every standalone BESL program goes through before it links.
 	pub(in crate::asset) program_transform: Option<Box<dyn ProgramTransform>>,
+	pub(in crate::asset) impostor_baker: Option<Box<dyn crate::asset::impostor::ImpostorBaker>>,
 	/// The compiler every handler that bakes shaders compiles them with.
 	pub(in crate::asset) shader_compiler: Box<dyn ShaderCompiler>,
 	/// The BESL built-ins every shader a handler bakes links against, built once for the manager.
@@ -203,6 +204,7 @@ impl AssetManager {
 			image_processor: ImageProcessor::default(),
 			program_generators: HashMap::default(),
 			program_transform: None,
+			impostor_baker: None,
 			shader_compiler: Box::new(PlatformShaderCompilerAdapter::new()),
 			besl_builtins: besl::Builtins::new(),
 			interceptor: None,
@@ -421,6 +423,13 @@ impl AssetManager {
 	pub fn set_program_transform<T: ProgramTransform + 'static>(&mut self, transform: T) {
 		self.declare_setting(PROGRAM_TRANSFORM_SETTING, transform.identity());
 		self.program_transform = Some(Box::new(transform));
+	}
+
+	/// Installs the baker that draws the [impostor](/docs/reference/impostors) of every model whose BEAD file asks for
+	/// one. Without one, such a model fails to bake.
+	pub fn set_impostor_baker<B: crate::asset::impostor::ImpostorBaker + 'static>(&mut self, baker: B) {
+		self.declare_setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING, baker.identity());
+		self.impostor_baker = Some(Box::new(baker));
 	}
 
 	/// Replaces the platform compiler every shader bakes with, so tests can bake shaders without a platform toolchain.

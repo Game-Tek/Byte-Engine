@@ -56,7 +56,7 @@ impl VisibilityPass {
 		extent: Extent,
 		occlusion: OcclusionPhase,
 		dispatches: PhaseDispatches,
-		pipelines: [Option<ghi::PipelineHandle>; 4],
+		pipelines: [Option<ghi::PipelineHandle>; 5],
 	) {
 		use ghi::submission::command_buffer::{
 			CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
@@ -82,12 +82,14 @@ impl VisibilityPass {
 		});
 		let c = c.start_render_pass(extent, &attachments);
 		// Draw all solid geometry (one-sided then double-sided) before masked geometry so hardware Early-Z rejects
-		// alpha-tested fragments hidden behind double-sided solid occluders.
+		// alpha-tested fragments hidden behind double-sided solid occluders. Impostors write their fragments' depth,
+		// which turns early tests off, so they draw last, behind everything that keeps them.
 		let ranges = [
 			(dispatches.opaque_layer[0], pipelines[0]),
 			(dispatches.opaque_layer[2], pipelines[2]),
 			(dispatches.opaque_layer[1], pipelines[1]),
 			(dispatches.opaque_layer[3], pipelines[3]),
+			(dispatches.impostor, pipelines[4]),
 		];
 		// The sink's camera is the one view this pass culls against and draws.
 		record_meshlet_dispatches(c, &self.descriptor_sets, occlusion, ranges, camera_view, 1, 0.0, 0.0, extent, None);

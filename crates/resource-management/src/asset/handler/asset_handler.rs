@@ -797,24 +797,30 @@ impl<'a> BakeContext<'a> {
 		})
 	}
 
-	/// Returns the domain and the program generator that assemble the shader `id`, a `.uber` resource ID, the one whose
-	/// [`ProgramGenerator::assembles`] claims it.
+	/// Returns the domain and the program generator of every domain that assembles the shader `id`, a `.uber` resource
+	/// ID, the ones whose [`ProgramGenerator::assembles`] claims it, in domain name order.
 	///
 	/// Reports the error and fails when no generator does.
-	pub fn assembling_generator(&self, id: &str) -> Result<(&'a str, &'a dyn ProgramGenerator), LoadErrors> {
-		let found = self
+	pub fn assembling_generators(&self, id: &str) -> Result<Vec<(&'a str, &'a dyn ProgramGenerator)>, LoadErrors> {
+		let mut found = self
 			.asset_manager
 			.program_generators
 			.iter()
-			.find(|(_, generator)| generator.assembles(id));
-		let Some((domain, generator)) = found else {
+			.filter(|(_, generator)| generator.assembles(id))
+			.map(|(domain, generator)| (domain.as_str(), generator.as_ref()))
+			.collect::<Vec<_>>();
+		if found.is_empty() {
 			self.error(format_args!(
 				"No program generator assembles '{id}'. The most likely cause is a `.uber` resource named by a renderer whose generator isn't installed. Install that renderer's generator with `AssetManager::set_program_generator`, as `configure_default_baking` does."
 			));
 			return Err(LoadErrors::FailedToProcess);
-		};
-		self.setting(&program_generator_setting(domain));
-		Ok((domain.as_str(), generator.as_ref()))
+		}
+		// The order picks the generator that builds the shader, so it must not follow the map's.
+		found.sort_unstable_by_key(|(domain, _)| *domain);
+		for (domain, _) in &found {
+			self.setting(&program_generator_setting(domain));
+		}
+		Ok(found)
 	}
 
 	/// Returns the renderer's transform for standalone BESL programs, or `None` when the manager has none.
@@ -822,6 +828,13 @@ impl<'a> BakeContext<'a> {
 		// Recorded even without a transform, so installing one later makes the shader stale.
 		self.setting(PROGRAM_TRANSFORM_SETTING);
 		self.asset_manager.program_transform.as_deref()
+	}
+
+	/// Returns the baker that draws impostors, or `None` when the manager has none.
+	pub fn impostor_baker(&self) -> Option<&'a dyn crate::asset::impostor::ImpostorBaker> {
+		// Recorded even without a baker, so installing one later makes models with impostors stale.
+		self.setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING);
+		self.asset_manager.impostor_baker.as_deref()
 	}
 
 	/// Emits an intermediate product of this bake to the manager's

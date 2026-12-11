@@ -89,13 +89,15 @@ impl GLTFAssetHandler {
 		gltf: &'a gltf::Gltf,
 		buffers: &[Cow<'_, [u8]>],
 	) -> Result<(), LoadErrors> {
-		let settings = mesh_settings(spec, self.lightmap_uvs).map_err(|error| {
-			log::error!(
-				"Failed to read glTF mesh settings '{}': {error}. The most likely cause is a mistyped `lods` or `lightmap_uvs` object in the asset's BEAD file.",
-				url.as_ref()
-			);
-			LoadErrors::FailedToProcess
-		})?;
+		let (settings, impostor) = mesh_settings(spec, self.lightmap_uvs)
+			.and_then(|settings| Ok((settings, impostor_settings(spec)?)))
+			.map_err(|error| {
+				log::error!(
+					"Failed to read glTF mesh settings '{}': {error}. The most likely cause is a mistyped `lods`, `lightmap_uvs`, or `impostor` object in the asset's BEAD file.",
+					url.as_ref()
+				);
+				LoadErrors::FailedToProcess
+			})?;
 		if matches!(crate::asset::authored_level_pattern(spec), Ok(Some(_))) {
 			log::error!(
 				"glTF asset '{}' sets `lods.authored`, but only FBX models read authored detail levels. The most likely cause is a directory `.bead` meant for FBX models that also applies to this one. Move the setting to a directory or sidecar that only FBX models read.",
@@ -191,7 +193,7 @@ impl GLTFAssetHandler {
 		.await;
 
 		let (materials, mesh) = (materials?, mesh?);
-		commit_mesh(context, url, mesh, &materials).await
+		commit_model_mesh(context, url, impostor, mesh, &materials).await
 	}
 }
 
@@ -277,7 +279,7 @@ impl AssetHandler for GLTFAssetHandler {
 				return store_imported_image(context, url, semantic, spec.as_ref(), source).await;
 			}
 			ContainerRequest::Animation(fragment) => Some(fragment),
-			ContainerRequest::Mesh => None,
+			ContainerRequest::Mesh | ContainerRequest::Impostor => None,
 		};
 
 		let required_buffers = animation_fragment
@@ -300,8 +302,10 @@ impl AssetHandler for GLTFAssetHandler {
 		.await?;
 
 		let Some(fragment) = animation_fragment else {
+			// An impostor bakes with its mesh, which is stored under the model's own ID.
+			let mesh_url = if request == ContainerRequest::Impostor { source_id } else { url };
 			return self
-				.store_selected_mesh(context, url, source_id, spec.as_ref(), &gltf, &buffers)
+				.store_selected_mesh(context, mesh_url, source_id, spec.as_ref(), &gltf, &buffers)
 				.await;
 		};
 

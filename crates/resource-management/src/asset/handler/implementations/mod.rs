@@ -7,6 +7,7 @@ pub(crate) use crate::asset::{
 	mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
 	store_model, store_model_owned,
 };
+pub(crate) use crate::asset::{impostor::commit_model_mesh, impostor_settings};
 
 pub mod audio;
 pub mod environment;

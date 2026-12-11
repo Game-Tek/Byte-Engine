@@ -496,8 +496,10 @@ struct LoadedMaterial {
 	name: Arc<str>,
 	alpha_mode: AlphaMode,
 	double_sided: bool,
-	/// The material's key in the coverage shaders, when it is masked.
+	/// The material's key in the coverage shaders, when it is masked, or in the impostor raster shaders, for an impostor.
 	coverage_arm: Option<u32>,
+	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
+	impostor: bool,
 	/// How the material moves its instances' vertices, when its graph displaces them.
 	displacement: Option<MaterialDisplacement>,
 	/// Whether the material's graph reads the opaque scene behind its surface.
@@ -1667,7 +1669,7 @@ impl VisibilityPipelineManager {
 					.get(entity.shader_mesh_instance.material_index() as usize)
 					.and_then(Option::as_ref)?;
 				Some(Admission {
-					phase: instance_phase(&material.alpha_mode, material.double_sided),
+					phase: instance_phase(&material.alpha_mode, material.double_sided, material.impostor),
 					evaluation: match material.evaluation {
 						MaterialEvaluator::Pipeline(_) => material_evaluations[entity.shader_mesh_instance.material_index() as usize],
 						// The phase has one uber shader for its translucent materials and one for the others.
@@ -1700,6 +1702,7 @@ impl VisibilityPipelineManager {
 				double_sided_instances,
 				double_sided_masked_instances,
 				transparent_instances,
+				impostor_instances,
 				opaque_evaluation_mask,
 				transparent_evaluation_mask,
 				..
@@ -1711,6 +1714,7 @@ impl VisibilityPipelineManager {
 					double_sided_instances,
 					double_sided_masked_instances,
 					transparent_instances,
+					impostor_instances,
 				],
 				[opaque_evaluation_mask, transparent_evaluation_mask],
 			)

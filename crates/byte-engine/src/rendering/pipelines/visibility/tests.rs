@@ -35,7 +35,7 @@ const DIFFUSE_RADIANCE_HISTORY: &str = "diffuse_radiance_map";
 const SUBSURFACE_ALBEDO: &str = "subsurface_albedo";
 const MESH_DISPATCH_WORK: &str = "mesh_dispatch_work";
 /// The words of ranges at the start of the work buffer, which `scene_records.besl` spells `WORK_HEADER`.
-const WORK_HEADER: usize = 20;
+const WORK_HEADER: usize = 24;
 const OCCLUSION_PYRAMID: &str = "occlusion_pyramid";
 const OCCLUSION_VISIBILITY: &str = "occlusion_visibility";
 const VERTEX_POSITIONS: &str = "vertex_positions";
@@ -247,6 +247,8 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		("masked_visibility_mesh", asset_source!("masked-visibility-mesh.besl"), mesh()),
 		("shadow_mesh", asset_source!("shadow-mesh.besl"), mesh()),
 		("masked_shadow_mesh", asset_source!("masked-shadow-mesh.besl"), mesh()),
+		("impostor_visibility_mesh", asset_source!("impostor-visibility-mesh.besl"), mesh()),
+		("impostor_shadow_mesh", asset_source!("impostor-shadow-mesh.besl"), mesh()),
 		("virtual_shadow_mesh", asset_source!("virtual-shadow-mesh.besl"), mesh()),
 		(
 			"virtual_shadow_fragment",

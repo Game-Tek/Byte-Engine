@@ -484,11 +484,13 @@ pub(super) fn fog_light_of_a_cone_light_stays_inside_its_cone() {
 ///
 /// Returns the work buffer's items, its ranges' first items and workgroup counts, and the dispatch records, of a
 /// work buffer with room for `capacity` items after its ranges.
-pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 	use super::super::geometry::mesh_dispatch::RANGE_LANES;
 	use super::super::layout::shader_data::MESH_INSTANCE_FLAG_HIDDEN;
 
 	const GROUP: usize = 32;
+	// Three words of indirect dispatch for each work range, two header words of which each range takes.
+	const DISPATCH_WORDS: usize = WORK_HEADER / 2 * 3;
 	let count = asset!("work-count.besl");
 	let ranges = asset!("work-ranges.besl");
 	let scatter = asset!("work-scatter.besl");
@@ -498,7 +500,7 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 	let mut primitive_lods = count.array_buffer(PRIMITIVE_LODS, instances.max(1));
 	// Each phase's entries, padded to whole groups with empty ones.
 	let mut list = Vec::new();
-	let mut phase_ends = [0; 5];
+	let mut phase_ends = [0; 6];
 	for (phase, listed) in phases.into_iter().enumerate() {
 		for &meshlets in listed {
 			let instance = list.iter().filter(|&&entry| entry != u32::MAX).count();
@@ -527,7 +529,7 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 	let mut group_items = count.array_buffer("group_items", groups.max(1));
 	let capacity = capacity + WORK_HEADER as u32;
 	let mut work_items = ranges.array_buffer("work_items", capacity as usize);
-	let mut work_dispatches = ranges.array_buffer("work_dispatches", 30);
+	let mut work_dispatches = ranges.array_buffer("work_dispatches", DISPATCH_WORDS);
 	let group_lanes = |group: usize| -> [Lane; GROUP] {
 		std::array::from_fn(|lane| Lane {
 			thread_idx: lane as u32,
@@ -558,6 +560,7 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 		"double_sided_end",
 		"double_sided_masked_end",
 		"transparent_end",
+		"impostor_end",
 	];
 	for (member, end) in ends.into_iter().zip(phase_ends) {
 		push_constant.write(member, Value::U32(end)).expect("phase end");
@@ -600,7 +603,7 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 5], capacity: u32) -> (Ve
 		.chunks(2)
 		.flat_map(|range| [range[0] - WORK_HEADER as u32, range[1]])
 		.collect();
-	(work[WORK_HEADER..].to_vec(), ranges, read(&work_dispatches, 30))
+	(work[WORK_HEADER..].to_vec(), ranges, read(&work_dispatches, DISPATCH_WORDS))
 }
 
 /// Returns a white local light of 100 cd, which reaches 10 m at an exposure of 1/1024.

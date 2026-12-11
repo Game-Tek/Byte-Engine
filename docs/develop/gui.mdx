@@ -502,6 +502,12 @@ implements Android's `FocusFinder` rules with their constants (13 for the
 weighted major axis), so leave the engine to choose the source, the candidates,
 and the layer.
 
+`Engine::update_accept_state` queues accept edges, and `Engine::route_accepts`
+replays them after the moves and before keys: a press marks the focused
+element, and the release pushes `Events::Actuated` to it only if it's still
+focused. Accept reuses the click's event rather than a key, so components wait
+on one event for both, and Enter keeps reaching key waits on its own.
+
 ### Rules a change must keep
 
 - Each layer keeps its own focused element, and a press or request in one layer
@@ -510,12 +516,15 @@ and the layer.
 - A focus wait never asks for a tick by itself.
 - A directional move never leaves the source's layer, and with nothing focused
   it starts in the frontmost layer that has a focusable container.
+- An accept actuates only the element focused from its press to its release,
+  and moves queued with it apply first.
 
 The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 `a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
 and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
 these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
-and `directional_moves_stay_in_the_focused_layer` guard the moves.
+and `directional_moves_stay_in_the_focused_layer` guard the moves, and
+`accept_actuates_the_element_focused_from_press_to_release` guards accepts.
 
 ## Drawing
 

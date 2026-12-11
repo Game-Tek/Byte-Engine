@@ -43,6 +43,7 @@ whose only member is `source` with that string.
 | `actuation` | Array of 2 numbers, `[press, release]`, with 0 ≤ release < press ≤ 1 | None, so the device class actuation applies | Where an analog trigger presses and releases a Boolean action; see [Actuation](/docs/reference/input#actuation). |
 | `curve` | Number above 0 | None, so the device class exponent applies | The binding's [response curve](/docs/reference/input#response-curves) exponent. `1` turns it off for this binding. |
 | `invert` | Array of `"x"`, `"y"`, or both | `[]` | The axes the binding [inverts](/docs/reference/input#axis-inversion). |
+| `field` | Array of 2 or 3 numbers, `[center, half_width]` or `[center, half_width, margin]`, in degrees, with 0 < half_width ≤ 180 and margin ≥ 0 | None | The [angular field](/docs/reference/input#angular-fields) where a Vector2 or Circle source presses a Boolean action. |
 
 Any other member is an error.
 

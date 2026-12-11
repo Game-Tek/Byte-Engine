@@ -57,6 +57,31 @@ One keyboard and two gamepads are three devices, even though the gamepads share 
 The default graphics setup creates one pointer, one mouse, one keyboard, and one gamepad device after registering the standard classes.
 Custom integrations can register their own classes and create devices directly through `InputCollector`.
 
+### Device connections
+
+The application publishes a message when a device connects and when it
+disconnects, so an application can tell which hardware a player uses, such as
+to show the matching button glyphs.
+
+| Rule | Value |
+| --- | --- |
+| Connected | Published once per device: for the standard devices when the default setup creates them, and for each controller when it's detected. It carries the device, its class, and its properties. |
+| Disconnected | Published once when a detected controller goes away. It carries the device. The standard devices never disconnect. |
+
+A device's properties are name and value pairs. Names are open, so a new kind
+of device adds properties without changing the message. A device reports only
+the properties it knows.
+
+| Property | Value | Devices |
+| --- | --- | --- |
+| `family` | `Xbox`, `DualShock 4`, `DualSense`, or `Joystick` | Detected controllers |
+| `name` | The product name the hardware reports | Detected controllers that report one |
+| `vendor` | The USB vendor ID, as four lowercase hexadecimal digits, such as `045e` | Detected controllers |
+| `product` | The USB product ID, as four lowercase hexadecimal digits | Detected controllers |
+
+The default setup's own gamepad device has no properties: it stands for every
+controller before one connects.
+
 ## Seats
 
 A seat identifies the player or user context associated with input.
@@ -149,6 +174,27 @@ For lookaround, mouse movement turns the view by how far the mouse moved, and a 
 Actions are created on the application's world. A `Name` attached in the same
 creation chain lets inspection tools find the action by name.
 
+An action event reports the action, its value, its phase, its seat, and its
+device:
+
+| Device rule | Value |
+| --- | --- |
+| Changed value | The device whose trigger record changed the action's value. For an action bound to several devices, that's the device used last. |
+| Repeat | The device whose held value repeats. |
+| Cancel | The device whose held value the cancel ended. |
+| Published directly | None, such as for an event the inspector publishes. |
+
+### Binding queries
+
+A sink reports each action's current bindings, so an application can show the
+control a player presses, such as the glyph for `Gamepad.A`.
+
+| Rule | Value |
+| --- | --- |
+| Reports | Each binding's source trigger name, the source's device class, and its `triggered_by` button, if any, in the order the action declares them. |
+| Bindings documents | After a [bindings document](/docs/reference/input-bindings) replaces an action's bindings, the sink reports the replacements. |
+| Application sink | The application reports the bindings of the actions its own sink holds, which are the world's actions. |
+
 ## Value mapping
 
 Bindings can map a trigger value into the action's output type.
@@ -162,7 +208,7 @@ following table lists the conversions that action bindings support:
 | Unicode | Unicode | The character passes through unchanged. |
 | Float | Boolean, Float | A Boolean action presses and releases at the binding's [actuation](#actuation) points. A Float value passes through unchanged. |
 | Integer | None | Action bindings don't convert integer trigger values. |
-| Vector2 or Circle | Vector2, Circle, Vector3, Sphere | The components pass through unchanged. A Vector3 or Sphere action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
+| Vector2 or Circle | Boolean, Vector2, Circle, Vector3, Sphere | A Boolean action presses and releases inside the binding's [angular field](#angular-fields); without a field, the binding doesn't convert. The components pass through unchanged otherwise. A Vector3 or Sphere action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
 | Vector3 or Sphere | Vector2, Circle, Vector3, Sphere | Converting to Vector2 or Circle keeps `x` and `y` and drops `z`. The components pass through unchanged otherwise. |
 | Quaternion | Quaternion | A Quaternion value passes through unchanged. Dead zones, response curves, and inversion don't apply to it. |
 | RGBA | None | Action bindings don't convert color trigger values. |
@@ -256,6 +302,30 @@ Float's magnitude after the [dead zone](#dead-zones) and the
 | Edges only | A Boolean action publishes a value only when it changes for that seat and device. Holding a trigger, or moving it while held, publishes nothing more; the action presses again only after it releases. Each record of a [transient](#triggers) trigger still publishes, since every one is a press of its own. Toggles switch on every press. |
 | Other values | Boolean sources keep their value. Actuation doesn't apply to Float actions. |
 
+## Angular fields
+
+An angular field turns a stick, or any Vector2 or Circle source, into a
+Boolean action that holds while the stick points one way, such as up in a
+menu. Bind four fields to four actions to make a stick a D-pad, or eight for
+eight ways. Fields belong to bindings, so they can overlap or leave gaps.
+
+| Term | Definition |
+| --- | --- |
+| Angle | The direction of the value after the [dead zone](#dead-zones), the [response curve](#response-curves), and [inversion](#axis-inversion), in degrees counter-clockwise from the positive `x` axis, with `y` growing upward: 0 is right, 90 up, 180 left, and 270 down. |
+| Center | The angle the field points at. Any number of degrees; it wraps to one turn. |
+| Half-width | How far the field reaches on either side of its center. Above 0, up to 180. 45 makes four fields that tile the circle. |
+| Margin | How far past its half-width a pressed field keeps holding. From 0, inclusive. Default 0. |
+| Angular distance | The smaller of the two angles between the value's angle and the center, from 0 to 180. |
+| Magnitude | The value's length after the dead zone, the response curve, and inversion. |
+
+| Rule | Value |
+| --- | --- |
+| Press | A released action becomes `true` when the magnitude is at or above the binding's [actuation](#actuation) press point and the angular distance is less than the half-width, or the half-width is 180. A value exactly on the border between two fields of half-width 45 presses neither. |
+| Release | A pressed action becomes `false` when the magnitude is at or below the actuation release point, or the angular distance is greater than the half-width plus the margin. |
+| Otherwise | The action keeps its value, as between the actuation points. |
+| Edges only | As with [actuation](#actuation), the action publishes a value only when it changes for that seat and device. |
+| Default margin | 0, so four fields of half-width 45 pick the stick's dominant axis, as Unity's UI input module turns a move vector into one direction. Give a margin to keep a stick held near a border from switching fields. |
+
 ## Toggles
 
 A toggle binding turns an action on with one press and off with the next, for
@@ -286,7 +356,7 @@ resolve, such as a tool drawn over the game that keeps the clicks it handles.
 Actions can emit with different policies:
 
 - `OnChange`: emit when input changes
-- `OnChangeAndRepeat`: emit when input changes, and again on each key repeat while the key is held
+- `OnChangeAndRepeat`: emit when input changes, and again at the [repeat](#repeat) delay and interval while the value is held
 - `WhileActive`: emit every frame while the resolved value is non-default
 - `Always`: emit every frame after the action has a known value
 
@@ -297,18 +367,70 @@ Discrete actions such as fire, view toggle, or exit usually use the default chan
 Actions that step through something while a key is held, such as deleting text
 or moving through a list, use `OnChangeAndRepeat`.
 
-## Key repeat
+## Repeat
+
+A repeat publishes a held action again, such as a D-pad held in a menu or an
+arrow key held in a list. The sink times repeats itself, the same way for
+every device.
+
+| Rule | Value |
+| --- | --- |
+| Actions | Actions with the `OnChangeAndRepeat` policy. Every other policy doesn't repeat. |
+| Held | An action repeats while it holds a value other than its default for a seat and device. A [transient](#triggers) trigger's value is never held. |
+| Delay | The first repeat comes the repeat delay after the value last changed. A change, such as a stick moving from one [angular field](#angular-fields) to another, restarts the delay and the mode's intervals. |
+| Interval | Each later repeat comes one interval after the one before, as the action's [repeat mode](#repeat-modes) sets it. |
+| Per tick | At most one repeat per tick for each device. Intervals that pass within one tick don't add up. |
+| Event | The held value, with the phase `Repeated`. |
+| Owner | A repeat belongs to the sink that captured the press, and is hidden from every other sink. It never starts a new interaction or captures a control. |
+| Cancel | A cancelled action stops repeating. |
+
+### Repeat modes
+
+An action repeats in one of two modes. Constant repeats at one steady
+interval, for stepping through a short list. Exponential starts at the same
+pace and speeds up the longer the value is held, for crossing a long list or
+changing a number quickly. Each value of a mode is optional: an action that
+names only its mode takes that mode's defaults, and one that names nothing
+repeats constant at the defaults.
+
+| Mode | Value | Meaning | Default |
+| --- | --- | --- | --- |
+| Constant | Delay | The time from the change to the first repeat. Above 0. | The device class's delay |
+| Constant | Interval | The time between later repeats. Above 0. | The device class's interval |
+| Exponential | Delay | As for constant. | The device class's delay |
+| Exponential | First interval | The time from the first repeat to the second. Above 0. | The device class's interval |
+| Exponential | Factor | What each interval is multiplied by to give the next. Above 0, up to 1; 1 repeats at a constant pace. | 0.9 |
+| Exponential | Shortest interval | The interval the repeats stop speeding up at. Above 0, up to the first interval. | 0.03 seconds |
+
+With an exponential mode, the interval after repeat n, counting the first
+repeat as 0, is the larger of the shortest interval and the first interval
+times the factor to the power n. At the defaults, repeats start at 10 per second
+and reach about 33 per second at the twelfth repeat, about 1.2 seconds after
+the change, so the first steps stay easy to follow.
+
+| Device class | Delay | Interval |
+| --- | --- | --- |
+| `Keyboard` | The operating system's keyboard repeat delay | The operating system's keyboard repeat interval |
+| Every other class | 0.5 seconds | 0.1 seconds |
+
+The 0.5 and 0.1 second defaults are those of Unity's UI input module. The
+exponential factor and shortest interval aren't from a published source: they
+reach the fastest pace a player can still follow in a list, about two frames
+apart at 60 frames per second, within a short hold.
+
+### Key repeat
 
 A key repeat is another press of a key that's still held, at the delay and rate
-the operating system's keyboard settings set.
+the operating system's keyboard settings set. Key repeats type text; they don't
+time action repeats.
 
 | Rule | Value |
 | --- | --- |
 | Source | macOS and Windows send the repeats. On Wayland, the application makes them from the delay and rate the compositor sends, and a rate of 0 turns them off. |
 | Keys | Every key the platform repeats. Modifier keys don't repeat. On Wayland, only the most recently pressed key repeats, and it stops when that key is released, another key is pressed, or the window loses the keyboard. |
 | Typed text | Each repeat of a key that types a character also records that character again. |
-| Owner | A repeat belongs to the sink that captured the press, and is hidden from every other sink. It never starts a new interaction or captures a control. |
-| Actions | An `OnChangeAndRepeat` action emits one event per repeat, with its held value and the phase `Repeated`. Actions with any other policy don't emit for repeats. |
+| Actions | Key repeats don't publish actions. An `OnChangeAndRepeat` action bound to a key repeats at the [repeat](#repeat) timing, which for the `Keyboard` class follows the same operating system settings. |
+| Wayland timing | The `Keyboard` class's repeat timing is the delay and rate the compositor sends. A rate of 0 turns off action repeats for keys too. |
 
 ## Device outputs
 

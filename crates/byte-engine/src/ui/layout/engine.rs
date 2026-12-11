@@ -35,6 +35,13 @@ pub struct Engine<C = ()> {
 	text_edits: VecDeque<TextEdit>,
 	/// Directional focus moves queued since the last evaluation, applied in order; see [`Self::move_focus`].
 	focus_moves: VecDeque<Direction>,
+	/// Accept presses (`true`) and releases (`false`) queued since the last evaluation; see
+	/// [`Self::update_accept_state`].
+	accepts: VecDeque<bool>,
+	/// Whether the host holds accept, which keeps a repeated press from queuing again.
+	accept_held: bool,
+	/// The element the routed accept press marked, which its release actuates while it keeps focus.
+	accept_target: Option<Id>,
 	/// Whether input arrived since the last evaluation, which the next one delivers; see [`Self::next_tick`].
 	input: bool,
 	text_system: TextSystem,
@@ -238,6 +245,9 @@ impl<C: 'static> Engine<C> {
 			key_presses: VecDeque::new(),
 			text_edits: VecDeque::new(),
 			focus_moves: VecDeque::new(),
+			accepts: VecDeque::new(),
+			accept_held: false,
+			accept_target: None,
 			input: false,
 			text_system: TextSystem::new(),
 			text_scale: 1.0,
@@ -396,6 +406,7 @@ impl<C: 'static> Engine<C> {
 		self.route_input_events();
 		// Moves run before keys route, so a key pressed with a move reaches the element the move focused.
 		self.route_focus_moves();
+		self.route_accepts();
 		self.route_focused_input();
 
 		poll_ready_tasks(&mut self.core);
@@ -874,6 +885,21 @@ impl<C: 'static> Engine<C> {
 	}
 
 	/// Delivers the key presses and text edits queued since the last evaluation to the focused element.
+	/// Actuates the element each accept press marked when its release finds it still focused, as a click actuates
+	/// the surface it presses.
+	fn route_accepts(&mut self) {
+		let runtime = &mut self.core.runtime;
+		while let Some(pressed) = self.accepts.pop_front() {
+			if pressed {
+				self.accept_target = runtime.focused();
+			} else if let Some(target) = self.accept_target.take()
+				&& runtime.focused() == Some(target)
+			{
+				runtime.push_event(bare_event(target, Events::Actuated));
+			}
+		}
+	}
+
 	fn route_focused_input(&mut self) {
 		// Most evaluations have no typed input, so skip resolving focus for them.
 		if self.key_presses.is_empty() && self.text_edits.is_empty() {
@@ -1354,6 +1380,21 @@ impl<C: 'static> Engine<C> {
 		self.key_presses.push_back(key);
 	}
 
+	/// Reports the accept control, such as a gamepad's A button or the Enter key, held or let go.
+	///
+	/// A press marks the focused element; the release gives it [`Events::Actuated`], as a click does, when it's still
+	/// focused, so one Actuated wait answers both the pointer and a gamepad. A press while accept is held changes
+	/// nothing. Accept isn't a key: Enter still reaches [`update_key_state`](Self::update_key_state) on its own. Move
+	/// focus with [`Self::move_focus`]. See [Accept](/docs/reference/gui#accept).
+	pub fn update_accept_state(&mut self, pressed: bool) {
+		if pressed == self.accept_held {
+			return;
+		}
+		self.accept_held = pressed;
+		self.input = true;
+		self.accepts.push_back(pressed);
+	}
+
 	/// Moves focus to the nearest focusable container in `direction`, such as for a D-pad press or an arrow key.
 	///
 	/// The move applies in the next [`Self::evaluate`], against the boxes its layout places, and leaves focus where
@@ -1500,8 +1541,8 @@ impl<C: 'static> Engine<C> {
 
 	/// Ends the interaction in progress and returns the source of a cancelled drag.
 	///
-	/// Queued clicks, scrolls, key presses, and text edits are discarded,
-	/// held keys and the pointer are released, and a held source is restored
+	/// Queued clicks, scrolls, key presses, accepts, and text edits are discarded,
+	/// held keys, accept, and the pointer are released, and a held source is restored
 	/// without a drop. The source gets [`Events::DragEnded`]. Call this when the
 	/// window loses focus or the user cancels; a changed viewport size calls it
 	/// from [`Self::evaluate`].
@@ -1512,6 +1553,9 @@ impl<C: 'static> Engine<C> {
 		self.key_states.clear();
 		self.key_presses.clear();
 		self.text_edits.clear();
+		self.accepts.clear();
+		self.accept_held = false;
+		self.accept_target = None;
 		let runtime = &mut self.core.runtime;
 		let source = runtime.drag.cancel()?;
 		runtime.push_event(bare_event(source, Events::DragEnded));

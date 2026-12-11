@@ -417,3 +417,75 @@ pub(super) fn directional_moves_stay_in_the_focused_layer() {
 	assert_eq!(engine.ctx().len(), before, "the base layer's tiles above are out of reach");
 	assert_eq!(moved(&mut engine, Direction::Left, &frame_allocator), Some("confirm"));
 }
+
+/// Mounts a focusable tile that logs its name each time it's actuated.
+async fn actuated_tile(parent: &mut EvaluationContext<Vec<&'static str>>, name: &'static str, x: u32) {
+	parent
+		.element(name)
+		.component(async move |ctx| {
+			let mut tile = ctx
+				.element("tile")
+				.container(|c| {
+					c.absolute_position(x, 0)
+						.width(Sizing::pixels(100))
+						.height(Sizing::pixels(100))
+						.focusable(true)
+				})
+				.await;
+			loop {
+				tile.on(Events::Actuated).await;
+				ctx.with(move |log: &mut Vec<&'static str>| log.push(name)).await;
+			}
+		})
+		.await;
+}
+
+/// An accept release actuates the element its press found focused, whether both arrive in one evaluation or the
+/// press is held across several; it actuates nothing when focus moved while held, without a press, or after a cancel.
+#[test]
+pub(super) fn accept_actuates_the_element_focused_from_press_to_release() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		actuated_tile(&mut frame, "left", 0).await;
+		actuated_tile(&mut frame, "right", 200).await;
+	});
+	let size = Size::new(400, 100);
+	let evaluate = |engine: &mut Engine<Vec<&'static str>>| {
+		let _ = engine.evaluate(size, &frame_allocator);
+		engine.ctx().clone()
+	};
+	evaluate(&mut engine);
+	engine.move_focus(Direction::Right);
+	evaluate(&mut engine);
+
+	// A press and its release in one evaluation actuate the focused tile once.
+	engine.update_accept_state(true);
+	engine.update_accept_state(false);
+	assert_eq!(evaluate(&mut engine), ["left"]);
+
+	// Focus moving while accept is held cancels the actuation. Moves route before accepts in one evaluation, so the
+	// press routes first.
+	engine.update_accept_state(true);
+	evaluate(&mut engine);
+	engine.move_focus(Direction::Right);
+	evaluate(&mut engine);
+	engine.update_accept_state(false);
+	assert_eq!(evaluate(&mut engine), ["left"]);
+
+	// A release without a press does nothing; a press held across evaluations actuates on its release.
+	engine.update_accept_state(false);
+	evaluate(&mut engine);
+	engine.update_accept_state(true);
+	evaluate(&mut engine);
+	engine.update_accept_state(false);
+	assert_eq!(evaluate(&mut engine), ["left", "right"]);
+
+	// A cancel drops a held accept.
+	engine.update_accept_state(true);
+	evaluate(&mut engine);
+	engine.cancel();
+	engine.update_accept_state(false);
+	assert_eq!(evaluate(&mut engine), ["left", "right"]);
+}

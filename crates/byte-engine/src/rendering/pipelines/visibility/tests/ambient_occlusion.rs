@@ -445,37 +445,6 @@ pub(super) fn directional_shadow_depth_pyramid_combines_each_cells_four_blocks_i
 	}
 }
 
-/// Verifies a level of the directional shadow depth pyramids keeps the nearest and farthest depth of the 2x2 cells under
-/// each of its cells, and that threads past the level's edge write nothing.
-#[test]
-pub(super) fn directional_shadow_depth_pyramid_level_reduces_each_2x2_block_of_both_pyramids() {
-	let program = asset!("directional-shadow-depth-pyramid-level.besl");
-	// Six by four source cells, so the 8x8 workgroup reaches past the 3x2 level on both axes.
-	let (width, height) = (6u32, 4u32);
-	let depth = |x: u32, y: u32| 0.05 + (y * width + x) as f32 * 0.03;
-	let cells = (0..width * height)
-		.map(|index| [depth(index % width, index / width), 0.0, 0.0, 1.0])
-		.collect::<Vec<_>>();
-	let mut source_max_depth = Texture::from_texels(width, height, &cells);
-	let mut source_min_depth = Texture::from_texels(width, height, &cells);
-	let mut reduced_max_depth = empty_image(width / 2, height / 2);
-	let mut reduced_min_depth = empty_image(width / 2, height / 2);
-	let mut descriptors = program.bindings();
-	descriptors.bind_image("source_max_depth", &mut source_max_depth);
-	descriptors.bind_image("source_min_depth", &mut source_min_depth);
-	descriptors.bind_image("level_max_depth", &mut reduced_max_depth);
-	descriptors.bind_image("level_min_depth", &mut reduced_min_depth);
-	run_workgroup_containing::<64>(&program, descriptors, 8, [0, 0]);
-	for y in 0..height / 2 {
-		for x in 0..width / 2 {
-			// Depth grows right and down, so a block's farthest cell is its top left and its nearest its bottom right.
-			let (nearest, farthest) = (depth(x * 2 + 1, y * 2 + 1), depth(x * 2, y * 2));
-			assert_rgba_close(rgba(&reduced_max_depth, [x, y]), [nearest, 0.0, 0.0, 1.0], 0.00001);
-			assert_rgba_close(rgba(&reduced_min_depth, [x, y]), [farthest, 0.0, 0.0, 1.0], 0.00001);
-		}
-	}
-}
-
 /// Verifies distant GTAO steps consume conservative hierarchy levels instead of always fetching full-resolution depth.
 #[test]
 pub(super) fn gtao_uses_depth_pyramid_for_distant_samples() {

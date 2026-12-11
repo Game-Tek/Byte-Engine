@@ -303,11 +303,11 @@ Both pyramids keep mips past their 8-texel first level, down to 32 × 32-texel
 cells by default. `DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL` and
 `DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL`, the log2 of each level's cell side,
 set them; they live in `render_pass/shadows.rs` and
-`layouts/shadow_depth_pyramid.besl`, which must match. The first-level pass
-writes mip 0, and `directional-shadow-depth-pyramid-level` halves each later
-mip from the one before it, one dispatch per level. The cascade resolution
-must be a multiple of the last level's cell side, so cascades stay packed one
-below the other at every level.
+`layouts/shadow_depth_pyramid.besl`, which must match. One dispatch of
+`directional-shadow-depth-pyramid` writes every level: each 8 × 8 workgroup
+reduces a 32 × 32-texel tile into its first-level cells and the coarser cells
+above them. The cascade resolution must be a multiple of the last level's cell
+side, so cascades stay packed one below the other at every level.
 
 Ahead of the search, one maximum-reduction sample of the last level reads the
 2 × 2 coarse cells that hold the search's 4 × 4 first-level cells. When even

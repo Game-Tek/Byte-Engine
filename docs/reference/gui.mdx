@@ -76,7 +76,8 @@ already exists keeps its properties until an edit changes them.
 | Position | Flow, or an absolute anchor per axis | Flow | An absolute position places the container against its parent's box and doesn't advance the flow cursor. See [Absolute positions](#absolute-positions). |
 | Clip | Boolean | True | |
 | Hit testable | Boolean | False | Turn it on for a container that takes pointer input, such as a button, a drag source, or a drop target. Pointer input passes through a container that's off to whatever is under it. Children keep their own policy. |
-| Focusable | Boolean | False | Turn it on for a container a directional move can focus, such as a menu tile or a button. It doesn't affect requests, presses, or hits. Children keep their own policy. See [Directional moves](#directional-moves). |
+| Focusable | Boolean | False | Turn it on for a container a directional move can focus, such as a menu tile or a button. A layer with a placed focusable container keeps a focused element; see [Kept focus](#kept-focus). It doesn't affect requests or hits. Children keep their own policy. See [Directional moves](#directional-moves). |
+| Focus on hover | Boolean | False | Turn it on for a container that takes focus when the pointer moves over it, such as a menu tile that a mouse and a gamepad both drive. See [Focus on hover](#focus-on-hover). Children keep their own policy. |
 | Padding | Layout units across and down | 0 and 0 | Room inside the edges before the flow children: the first number on the left and right, the second on the top and bottom. Negative counts as 0. See [Padding](#padding). |
 | Flow | A flow function | Grid | See [Flows](#flows). |
 | Visual center | Optional fractions of the width and height | None, the middle | The point centering flows line up. See [Visual center](#visual-center). |
@@ -465,7 +466,7 @@ radii. A transform edit moves the subtree in place without replaying layout.
 
 | Event | Fires | Delivered to | Carries |
 | --- | --- | --- | --- |
-| Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface | The pressed surface, no bubbling | |
+| Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface; and once per [accept](#accept) release that ends an accept press on the same element | The pressed surface, or the accepted element, no bubbling | |
 | Scrolled | Once per scroll recorded since the last evaluation | The surface under the cursor, then each ancestor | The scroll delta |
 | Grabbed | When a press finds a surface and no source is held | The pressed surface, at once | |
 | Dragged | At the start of an evaluation, when the capture is active and the pointer moved | The held source | The offset from the press point |
@@ -474,7 +475,7 @@ radii. A transform edit moves the subtree in place without replaying layout.
 | Pointer entered | When the surface under the pointer changes, skipping a held source | The new surface, then each ancestor that didn't already contain the pointer | |
 | Pointer exited | Before the entries of the same evaluation | The previous surface, then each ancestor that no longer contains the pointer | |
 
-Key events carry a key, either escape or backspace, and fire only on a press.
+Key events carry a key, either escape, backspace, or enter, and fire only on a press.
 Text edit events carry one inserted or one deleted character; a deletion is
 queued only when the focused element is a text field with content.
 
@@ -487,8 +488,9 @@ Within one evaluation: a changed size cancels any drag; the pointer syncs;
 drag and drop events route; the frame counter advances and due timers and
 frame waits wake; ready tasks run; if the application context was written,
 polled values are read again and the tasks whose value changed run; layout
-runs; hover, click, and scroll events route; the
-focused element's keys and text edits route; ready tasks run again.
+runs; hover, click, and scroll events route; hover focus applies;
+directional moves apply; accepts route; the focused element's keys and text
+edits route; kept focus applies; ready tasks run again.
 
 ## Focus
 
@@ -503,10 +505,13 @@ be it.
 | Request | Makes the element its layer's focused element, replacing the one before. |
 | Release | Leaves the element's layer without a focused element, if the element was it. |
 | Removal | A removed element stops being its layer's focused element. |
-| Press | Lands in the layer of the frontmost hit-testable element under the pointer, or in the base layer when it hits nothing. It releases that layer's focused element unless it hits the focused element, an element inside it, or the nearest hit-testable element that contains it. It never gives an element focus, and it leaves other layers' focus alone. |
+| Press | Lands in the layer of the frontmost hit-testable element under the pointer, or in the base layer when it hits nothing. It releases that layer's focused element unless it hits the focused element, an element inside it, or the nearest hit-testable element that contains it, or the focused element is a focusable container. It never gives an element focus, and it leaves other layers' focus alone. |
 | Keys and text edits | Go to the focused element of the highest-painting layer that has one, among the elements the last layout placed. They're dropped when no layer has a focused element. |
 | Focus change | Resolves once whether an element is its layer's focused element differs from what the component last knew, checked on every poll and after every focus change. |
 | Directional move | Moves focus up, down, left, or right to a focusable container, as a request does. See [Directional moves](#directional-moves). |
+| Kept focus | A layer with a placed focusable container doesn't stay without a focused element. See [Kept focus](#kept-focus). |
+| Hover | A pointer move over a container with focus on hover requests focus for it. See [Focus on hover](#focus-on-hover). |
+| Accept | Actuates the focused element, as a click actuates the surface it presses. See [Accept](#accept). |
 
 ### Directional moves
 
@@ -550,6 +555,49 @@ order:
 
 Of candidates neither beats, the first in layout order wins.
 
+### Kept focus
+
+A layer that has a focusable container keeps a focused element, so a gamepad
+player always has something to move from and accept.
+
+| Rule | Value |
+| --- | --- |
+| When | Once per evaluation, after keys and text edits route. |
+| Applies to | Each layer that has at least one focusable container the last layout placed, and no focused element the last layout placed. A focused element the last layout didn't place, such as one inside a branch that stopped rendering, counts as none. |
+| Not placed | An element the last layout didn't place loses focus here, as a release would. Opacity, clipping, and hit testing don't count: a focused container at opacity 0 keeps focus. Stop placing content that should give up focus. |
+| Not focusable | When a focused container's focusable flag turns off and its layer has another placed focusable container, focus moves to the receiver, as for an element that's not placed. A focused element that was never a focusable container, such as a text field, keeps focus. |
+| Receiver | The layer's placed focusable container whose box center is nearest the box center the previous focused element had in the last frame that placed it. With no such box, such as at the first evaluation, the first placed focusable container in layout order. Ties go to the earlier in layout order. |
+| Result | The receiver becomes its layer's focused element, as a request makes it, and focus change waits resolve. |
+| Other layers | A layer without a placed focusable container can stay without a focused element. |
+
+### Focus on hover
+
+A container with focus on hover takes focus when the pointer moves over it,
+so the mouse and a gamepad share one focused element.
+
+| Rule | Value |
+| --- | --- |
+| Trigger | A pointer move since the last evaluation. Content that moves under a still pointer, such as a scroll or a layout change, doesn't trigger it. |
+| Target | After hover routes: the hovered surface, if it has focus on hover; otherwise its nearest ancestor that has it. None when neither has it, or when nothing is hovered. |
+| Result | The target becomes its layer's focused element, as a request makes it. A target that's already focused stays focused, and focus change waits don't resolve. |
+| Leaving | Moving the pointer off a target, onto empty space, or onto an element without focus on hover changes no focus. |
+| Held source | While a source is held, hover focus doesn't apply. |
+
+### Accept
+
+The host reports an accept press and an accept release, such as from a
+gamepad's A button or the Enter key. An accept actuates the element keys
+reach, as a click actuates the surface it presses, so one Actuated wait answers
+both.
+
+| Rule | Value |
+| --- | --- |
+| Press | Marks the element keys reach as the accept target: the focused element of the highest-painting layer that has one, among the elements the last layout placed. With no such element, the press has no target. A press while an accept is already held changes nothing. |
+| Release | Actuates the accept target when it's still the element keys reach. A release after the focus moved, or without a press, actuates nothing. |
+| Order | Accepts route after directional moves and before keys and text edits, in the order they were reported. Each press and release pair actuates once, however many arrive between two evaluations. |
+| Cancel | Clears a held accept without actuating, as a pointer cancel does. A changed evaluation size cancels first. |
+| Keys | An accept isn't a key: it doesn't reach key waits, and Enter key events still route to the focused element on their own. A host that reports Enter both ways delivers both. |
+
 ## Hit testing
 
 | Rule | Value |
@@ -587,7 +635,7 @@ the gesture was a click or a drag, as a DOM `click` follows `pointerdown` and
 | Input | Result |
 | --- | --- |
 | Move | Moves the pointer, which hover follows from the next evaluation. While a source is held, it also moves the capture. Reports whether a source is held. |
-| Press | Moves the pointer to the press position and marks it pressed. Hit-tests the last evaluated frame: the frontmost hit-testable surface becomes the held source and gets Grabbed. Reports whether the UI took the press: a press that hits nothing, comes before the first evaluation, or comes while a source is held takes nothing, and the host can give it to what's behind the UI. Either way, the press releases focus at once; see [Focus](#focus). |
+| Press | Moves the pointer to the press position and marks it pressed. Hit-tests the last evaluated frame: the frontmost hit-testable surface becomes the held source and gets Grabbed. Reports whether the UI took the press: a press that hits nothing, comes before the first evaluation, or comes while a source is held takes nothing, and the host can give it to what's behind the UI. Either way, the press applies the focus press rule at once; see [Focus](#focus). |
 | Release | Moves the capture to the release position first, so a release alone can activate a drag, and clears the pressed mark. Before activation, a release whose position hits the held source in the last evaluated frame actuates it; one that lands elsewhere does nothing. After activation, it yields a drop. The source then hears that the drag ended. |
 | Cancel | Clears the pressed mark, the held source without a drop, queued clicks and scrolls, key states, key presses, and text edits, and tells a held source the drag ended. A changed evaluation size cancels first. |
 

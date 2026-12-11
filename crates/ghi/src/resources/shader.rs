@@ -532,7 +532,7 @@ mod tests {
 			layout.identity(),
 			DescriptorSetLayout::new("first", resources(AccessPolicies::WRITE)).identity()
 		);
-		assert_ne!(layout.identity(), layout.clone().with_signature(7).identity());
+		assert_ne!(layout.identity(), layout.with_signature(7).identity());
 	}
 
 	#[test]

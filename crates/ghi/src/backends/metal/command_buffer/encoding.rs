@@ -40,6 +40,10 @@ impl CommandBufferRecording<'_> {
 	///
 	/// The set keeps the resources it names alive and resident itself, see [`DescriptorSet`], so the command retains
 	/// none of them. Samplers live as long as the context.
+	#[expect(
+		clippy::arc_with_non_send_sync,
+		reason = "the context that owns the snapshot moves between threads under `unsafe impl Send`, so its count stays atomic"
+	)]
 	fn descriptor_set_argument_buffer(&mut self, set_handle: DescriptorSetHandle) -> mtl::MTLGPUAddress {
 		let Self {
 			device,

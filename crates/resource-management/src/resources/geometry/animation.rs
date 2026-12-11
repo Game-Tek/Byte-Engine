@@ -350,7 +350,7 @@ pub struct AnimationModel {
 	pub frame_rate: Option<f32>,
 	pub tracks: Vec<NodeTrack>,
 	/// The root bone's travel over the clip, as [`Animation::root_displacement`]. Importers fill it with
-	/// [`Self::measure_root_displacement`].
+	/// `Self::measure_root_displacement`.
 	pub root_displacement: Option<RootMotionDelta>,
 	/// The clip's named moments, as [`Animation::events`]. Importers fill it from the sidecar's `events` setting.
 	pub events: Vec<ClipEvent>,

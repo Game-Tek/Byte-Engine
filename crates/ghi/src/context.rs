@@ -672,9 +672,9 @@ pub trait ContextCreate {
 
 	/// Creates a zero-initialized buffer from a builder.
 	///
-	/// `T` is one [`Pod`] value, or a slice `[E]` of [`Pod`] elements whose count comes from
-	/// [`buffer::Builder::length`]. [`Pod`] keeps zero initialization and later GPU-written bytes valid. The builder's
-	/// [`crate::HostAccess`] and [`crate::Copies`] decide how the CPU reaches it. Resize array buffers with
+	/// `T` is one [`bytemuck::Pod`] value, or a slice `[E]` of [`bytemuck::Pod`] elements whose count comes from
+	/// [`buffer::Builder::length`]. [`bytemuck::Pod`] keeps zero initialization and later GPU-written bytes valid. The
+	/// builder's [`crate::HostAccess`] and [`crate::Copies`] decide how the CPU reaches it. Resize array buffers with
 	/// [`Context::resize_buffer`].
 	///
 	/// # Panics
@@ -698,7 +698,7 @@ pub trait ContextCreate {
 	/// Creates an image from a builder.
 	///
 	/// The image starts without valid contents. Fill it with a copy from a buffer, through
-	/// [`crate::submission::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`], or render to it before reading it.
+	/// [`crate::submission::command_buffer::CommandBufferRecording::copy_buffer_to_images`], or render to it before reading it.
 	///
 	/// When the builder names a group with [`image::Builder::group`], the image joins that group and has no usable
 	/// memory until [`crate::submission::frame::Frame::place_image_group`] places it.

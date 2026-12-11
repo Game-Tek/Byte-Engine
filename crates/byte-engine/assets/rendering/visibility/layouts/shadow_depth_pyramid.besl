@@ -1,5 +1,5 @@
-// The descriptor sets of the directional shadow depth pyramid passes: the cascades they read and the conservative
-// nearest and farthest cells they write, from the first level down to the last.
+// The descriptor set of the directional shadow depth pyramid pass: the cascades it reads and the conservative nearest
+// and farthest cells it writes, from the first level down to the last.
 
 // The pyramid's first and last levels, as the log2 of their cells' side in shadow-map texels: 3 is 8x8-texel cells, 5
 // is 32x32. Tune them here and in `render_pass/shadows.rs`, which must match. The first level is 3 or 4: the blocker
@@ -24,14 +24,4 @@ ShadowDepthPyramid: layer {
 	reduced_min_depth_1: descriptor<{ type: StorageImage<r16>, binding: 4, access: write }>;
 	reduced_max_depth_2: descriptor<{ type: StorageImage<r16>, binding: 5, access: write }>;
 	reduced_min_depth_2: descriptor<{ type: StorageImage<r16>, binding: 6, access: write }>;
-}
-
-ShadowDepthPyramidLevel: layer {
-	// Build one level past the first from the level before it, both pyramids at once: each thread reduces one 2x2 block
-	// of cells. Cascades stay packed one below the other at every level, since the cascade resolution is a multiple of
-	// the last level's cell side.
-	source_max_depth: descriptor<{ type: StorageImage<r16>, binding: 0, access: read }>;
-	source_min_depth: descriptor<{ type: StorageImage<r16>, binding: 1, access: read }>;
-	level_max_depth: descriptor<{ type: StorageImage<r16>, binding: 2, access: write }>;
-	level_min_depth: descriptor<{ type: StorageImage<r16>, binding: 3, access: write }>;
 }

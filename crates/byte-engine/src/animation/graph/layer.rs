@@ -10,7 +10,7 @@ use resource_management::resources::{
 use super::AnimationGraphPlayerError;
 use crate::animation::math::{NodeLookup, model_rotation, unique_node};
 
-/// The `AnimationLayerId` struct identifies one pose layer authored on its originating [`AnimationGraph`].
+/// The `AnimationLayerId` struct identifies one pose layer authored on its originating [`super::AnimationGraph`].
 ///
 /// Use [`Self::rotation`], [`Self::translation`], [`Self::scale`], [`Self::transform`], or [`Self::clear`] to build an
 /// [`AnimationLayerRequest`] for an animator.
@@ -167,10 +167,10 @@ impl BoneMask {
 	}
 }
 
-/// The `AnimationLayerRequest` struct is a per-entity update for one pose layer on an [`AnimationGraph`].
+/// The `AnimationLayerRequest` struct is a per-entity update for one pose layer on an [`super::AnimationGraph`].
 ///
 /// Build one from an [`AnimationLayerId`], optionally adjust its weight or channels, and send it to an animator with
-/// `world.set(request).on(handle)` or [`AnimationGraphPlayer::set_layer`].
+/// `world.set(request).on(handle)` or [`super::AnimationGraphPlayer::set_layer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnimationLayerRequest {
 	pub(super) layer: AnimationLayerId,

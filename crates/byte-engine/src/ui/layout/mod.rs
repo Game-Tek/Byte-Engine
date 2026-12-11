@@ -67,7 +67,7 @@ impl LayoutElement {
 /// The `ElementGeometry` struct reports where an element was laid out in the last evaluated frame, as two boxes that
 /// share a top-left corner.
 ///
-/// Read it with [`crate::ui::EvaluationContext::geometry`]. Use [`Self::logical`] for interaction, such as turning a
+/// Read it with [`crate::ui::Context::geometry`]. Use [`Self::logical`] for interaction, such as turning a
 /// pointer position into a local one or anchoring a popover, since hits test against it and it never animates while
 /// a container's display size does. Use [`Self::display`] to follow what is seen. Both include visual transforms.
 #[derive(Debug, Clone, Copy, PartialEq)]

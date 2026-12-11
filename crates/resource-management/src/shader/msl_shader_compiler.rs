@@ -455,8 +455,8 @@ impl MetalCompiler {
 	/// two compiles of one source produce equivalent libraries. Materials of different containers often lower to the same
 	/// shader, such as the hit shaders of two FBX files that share a character.
 	///
-	/// The compile reuses the precompiled [`PRELUDE_HEADER`] when the toolchain accepts it, and in release builds the
-	/// precompiled declarations other shaders share; see [`Self::declarations_header`]. Headers only save compiler work, so the
+	/// The compile reuses the precompiled `PRELUDE_HEADER` when the toolchain accepts it, and in release builds the
+	/// precompiled declarations other shaders share; see `Self::declarations_header`. Headers only save compiler work, so the
 	/// library is the same with or without them.
 	pub async fn compile(&self, msl_source: &str, name: &str) -> Result<Box<[u8]>, String> {
 		if !cfg!(target_os = "macos") {

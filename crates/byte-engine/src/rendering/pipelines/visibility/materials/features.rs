@@ -160,19 +160,19 @@ pub enum MaterialEvaluationMode {
 	/// The shaders and prepasses of [`Self::Pipelines`], but each pipeline's list holds the 8 x 8 tiles where the
 	/// pipeline covers at least `threshold` of the 64 pixels, and its pixels of the other tiles one by one. Each
 	/// pipeline shades its pixels of its tiles, and the threads of a tile with no pixel of the pipeline shade its other
-	/// pixels instead of returning. The bake compiles the prepasses for this mode with [`TILE_THRESHOLD_CONSTANT`], and
-	/// the loader specializes the evaluation pipelines with it; see [`VisibilityFeatures::tile_threshold`].
+	/// pixels instead of returning. The bake compiles the prepasses for this mode with `TILE_THRESHOLD_CONSTANT`, and
+	/// the loader specializes the evaluation pipelines with it; see `VisibilityFeatures::tile_threshold`.
 	PipelineTiles {
 		/// How many of a tile's pixels the pipeline must cover for its list to hold the tile, from 1 through 64. At 1
 		/// every tile that holds a pixel of the pipeline is listed, and no pixel is listed on its own.
 		threshold: u8,
 	},
 	/// The bake joins every material variant into one shader per phase, which one pass of screen tiles runs without
-	/// prepasses. See [`super::super::VisibilityShaderGenerator::uber_program`].
+	/// prepasses. See `VisibilityShaderGenerator::uber_program`.
 	Uber,
 	/// Like [`Self::Uber`], but the opaque phase's two shaders write a G-buffer in one render pass, and a lighting shader
 	/// lights every pixel from it in the same pass, so neither shader holds the other's code. See
-	/// [`super::super::VisibilityShaderGenerator::lighting_program`].
+	/// `VisibilityShaderGenerator::lighting_program`.
 	Deferred,
 }
 

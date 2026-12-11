@@ -1450,7 +1450,8 @@ mod tests {
 			let second = shader.find(": TEXCOORD1").expect("Expected each stage to declare location 1");
 			assert!(position < first && first < second, "{shader}");
 		}
-		assert_string_contains!(pixel, "(float4 _besl_fragment_position_input : SV_Position,");
+		// The position is the first parameter; linking markers may follow it before the next one.
+		assert_string_contains!(pixel, "(float4 _besl_fragment_position_input : SV_Position");
 
 		compile_dxil(&vertex, "linked-vertex", ShaderTypes::Vertex);
 		compile_dxil(&pixel, "linked-pixel", ShaderTypes::Fragment);

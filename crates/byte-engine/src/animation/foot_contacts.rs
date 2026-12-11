@@ -327,12 +327,12 @@ mod tests {
 		let position = |frame: usize| if frame == 15 { [0.0, 0.06, 0.0] } else { airborne(frame) };
 
 		assert_eq!(
-			collect_releasing(&position, 30, 1, 1.0),
+			collect_releasing(position, 30, 1, 1.0),
 			[11, 17],
 			"a strict release lands again after the lift"
 		);
 		assert_eq!(
-			collect_releasing(&position, 30, 1, 2.0),
+			collect_releasing(position, 30, 1, 2.0),
 			[11],
 			"a loose release keeps the foot planted"
 		);

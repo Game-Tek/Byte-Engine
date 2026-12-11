@@ -7,6 +7,7 @@ use crate::{Stream, resource::reader::ResourceReaderBacking, resource::stream::S
 /// The `ReadTargets` enum provides read-only access to resource data after a read completes.
 ///
 /// CPU readers return decoded bytes in every buffer and backing variant.
+#[expect(clippy::large_enum_variant, reason = "a target lives per resource read; boxing the backing would allocate on every read")]
 pub enum ReadTargets<'a> {
 	Box(Box<[u8]>),
 	Buffer(&'a [u8]),

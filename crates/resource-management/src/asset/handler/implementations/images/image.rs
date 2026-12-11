@@ -103,6 +103,7 @@ struct SourceHeader {
 }
 
 /// The `SourceDecoder` enum holds a decoder that has read an image's header and is ready to write its pixels.
+#[expect(clippy::large_enum_variant, reason = "one decoder lives per image decode; boxing a variant would allocate on every decode")]
 enum SourceDecoder<'d> {
 	Png(png::Reader<Cursor<&'d [u8]>>),
 	Jpeg(image::codecs::jpeg::JpegDecoder<Cursor<&'d [u8]>>),

@@ -1952,7 +1952,7 @@ impl LoadPipeline for VisibilityLoader {
 			VisibilityLoadRequest::Lightmap(id) => VisibilityLoadKey::Lightmap(id.clone()),
 			VisibilityLoadRequest::Terrain(id) => VisibilityLoadKey::Terrain(id.clone()),
 			VisibilityLoadRequest::UberShader { variant, .. } => VisibilityLoadKey::UberShader(*variant),
-			VisibilityLoadRequest::CoverageShaders { .. } => VisibilityLoadKey::CoverageShaders,
+			VisibilityLoadRequest::CoverageShaders => VisibilityLoadKey::CoverageShaders,
 			VisibilityLoadRequest::DisplacementShader => VisibilityLoadKey::DisplacementShader,
 			VisibilityLoadRequest::LightingShader => VisibilityLoadKey::LightingShader,
 		}
@@ -1977,7 +1977,7 @@ impl LoadPipeline for VisibilityLoader {
 			| VisibilityLoadRequest::Environment(_)
 			| VisibilityLoadRequest::Terrain(_)
 			| VisibilityLoadRequest::UberShader { .. }
-			| VisibilityLoadRequest::CoverageShaders { .. }
+			| VisibilityLoadRequest::CoverageShaders
 			| VisibilityLoadRequest::DisplacementShader
 			| VisibilityLoadRequest::LightingShader => Priority::Needed,
 		}

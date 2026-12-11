@@ -78,6 +78,10 @@ impl<S: Source<C>, C: 'static> Reactive<S, C> {
 	}
 
 	/// Resolves at once the first time, then each time the value changed, and lends the newest value.
+	#[expect(
+		clippy::should_implement_trait,
+		reason = "returns a future to await, like an async stream's `next`; an `Iterator` can't wait"
+	)]
 	pub fn next(&mut self) -> Next<'_, S, C> {
 		Next { reactive: Some(self) }
 	}

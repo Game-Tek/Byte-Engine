@@ -57,10 +57,10 @@ impl Frames {
 }
 
 /// Returns a one-copy buffer's contents, for tests that write inputs before submitting and read results after waiting.
-pub(super) fn buffer_contents<'a, T: ?Sized + ghi::resources::buffer::BufferContents>(
-	context: &'a mut impl ghi::context::Context,
+pub(super) fn buffer_contents<T: ?Sized + ghi::resources::buffer::BufferContents>(
+	context: &mut impl ghi::context::Context,
 	buffer: ghi::BufferHandle<T>,
-) -> &'a mut T {
+) -> &mut T {
 	// SAFETY: Tests call this only while no submitted command uses the buffer, and drop the view before mapping again.
 	let (address, byte_count) = unsafe { context.map_unsynchronized(buffer) }.into_raw_parts();
 	// SAFETY: The mapping covers the buffer's whole typed allocation.

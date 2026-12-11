@@ -22,7 +22,7 @@ enum Workload {
 
 /// Updates and renders a tiled scene, then verifies every object's latest color.
 // Keep the complete GPU workflow together, matching the rendering tests.
-#[allow(clippy::excessive_nesting)]
+#[allow(clippy::excessive_nesting, clippy::too_many_lines)]
 fn render(bencher: Bencher, objects: usize, workload: Workload) {
 	let (_instance, _device, mut context, queue) = setup();
 	let vertex = shader(
@@ -134,9 +134,9 @@ fn render(bencher: Bencher, objects: usize, workload: Workload) {
 						)];
 						let pass = recording.start_render_pass(extent, &attachments);
 						let bound = pass.bind_raster_pipeline(pipeline).bind_descriptor_sets(&[set]);
-						for object in part * objects / recordings..(part + 1) * objects / recordings {
+						let range = part * objects / recordings..(part + 1) * objects / recordings;
+						for (object, mut transform) in range.clone().zip(transforms[range].iter().copied()) {
 							// Object transforms change every frame, including in the mixed-motion case.
-							let mut transform = transforms[object];
 							let scale = 0.75 + 0.025 * (index % 8) as f32;
 							transform[0] *= scale;
 							transform[1] *= scale;

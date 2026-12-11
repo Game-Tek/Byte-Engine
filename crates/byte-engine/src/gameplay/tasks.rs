@@ -732,6 +732,10 @@ impl<C: 'static> Interval<C> {
 	///
 	/// A fire passes every deadline simulation time reached, so a task that waited on something else for several
 	/// periods fires once, with all the time that passed.
+	#[expect(
+		clippy::should_implement_trait,
+		reason = "returns a future to await, like an async stream's `next`; an `Iterator` can't wait"
+	)]
 	pub fn next(&mut self) -> IntervalTick<'_, C> {
 		IntervalTick {
 			interval: self,

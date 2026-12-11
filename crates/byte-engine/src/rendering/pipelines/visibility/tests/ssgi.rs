@@ -41,7 +41,9 @@ pub(super) fn blue_noise_texture() -> Texture {
 	use crate::rendering::shaders::lookup_textures::{BLUE_NOISE, BLUE_NOISE_SIDE, BLUE_NOISE_SLICES};
 
 	let texels: Vec<[f32; 4]> = BLUE_NOISE
-		.chunks_exact(2)
+		.as_chunks::<2>()
+		.0
+		.iter()
 		.map(|texel| [texel[0] as f32 / 255.0, texel[1] as f32 / 255.0, 0.0, 1.0])
 		.collect();
 	Texture::from_texels(BLUE_NOISE_SIDE, BLUE_NOISE_SIDE * BLUE_NOISE_SLICES, &texels)

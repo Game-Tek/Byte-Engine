@@ -205,7 +205,7 @@ pub fn layered_image_access(program: &Program, expression: &NodeId) -> Option<(N
 					..
 				}
 			);
-			layered.then(|| (*left, *right))
+			layered.then_some((*left, *right))
 		}
 		_ => None,
 	}

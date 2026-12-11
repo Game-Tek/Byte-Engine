@@ -15,7 +15,7 @@
 //! `material_texture_n`, where `n` is the image's position in [`Conversion::textures`].
 //!
 //! ```
-//! use resource_management::{bemx, materialx};
+//! use resource_management::formats::{bemx, materialx};
 //!
 //! let source = r#"
 //!     <?xml version="1.0"?>

@@ -136,7 +136,7 @@ impl std::ops::Neg for Slant {
 /// the left and right edges; when `vertical` is `true`, the left and right edges stay vertical and
 /// `first`/`second` slant the top and bottom edges instead.
 ///
-/// Insets that overlap on a parallel edge scale down together, as [`fitted_radii`] does, so
+/// Insets that overlap on a parallel edge scale down together, as `fitted_radii` does, so
 /// opposing edges never cross. Painting and pointer hits follow the trapezoid; a clipping trapezoid
 /// still masks its descendants to its rectangle and corner radius.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -324,7 +324,7 @@ pub struct Container {
 	pub display_width: Sizing,
 	/// The display height; see [`Self::display_width`].
 	pub display_height: Sizing,
-	/// The corner radii, top left, top right, bottom right, then bottom left, in layout units; see [`fitted_radii`].
+	/// The corner radii, top left, top right, bottom right, then bottom left, in layout units; see `fitted_radii`.
 	pub corner_radii: [f32; 4],
 	pub corner_exponent: f32,
 	pub sector: Option<Sector>,
@@ -346,7 +346,7 @@ pub struct Container {
 	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui#visual-center).
 	pub visual_center: Option<[f32; 2]>,
 	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
-	/// It changes neither layout nor drawing, so it stays out of [`ContainerProperties`].
+	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.
 	pub pointer: Option<crate::rendering::Pointer>,
 }
 

@@ -4,7 +4,7 @@
 
 use std::{
 	io::{IsTerminal, Write as _},
-	sync::{Arc, Mutex, PoisonError},
+	sync::{Mutex, PoisonError},
 };
 
 use anstream::{AutoStream, ColorChoice, stream::RawStream};
@@ -22,7 +22,8 @@ pub struct StatusLine {
 	///
 	/// The logger shares it to redraw the line below each message, and `log::set_boxed_logger` requires a `'static`
 	/// logger, so neither the command nor the logger can own the line alone.
-	line: Arc<Mutex<String>>,
+	#[expect(clippy::disallowed_types, reason = "`log::set_boxed_logger` takes a `'static` logger that shares this line")]
+	line: std::sync::Arc<Mutex<String>>,
 }
 
 impl StatusLine {
@@ -60,7 +61,7 @@ pub fn init_logging() -> StatusLine {
 	let status = StatusLine::new();
 	let _ = log::set_boxed_logger(Box::new(StatusLogger {
 		logger,
-		status: Arc::clone(&status.line),
+		status: status.line.clone(),
 	}));
 	status
 }
@@ -91,7 +92,8 @@ pub(crate) fn width(stream: &impl IsTerminal) -> Option<usize> {
 struct StatusLogger {
 	logger: simple_logger::SimpleLogger,
 	/// The line of the [`StatusLine`] [`init_logging`] returned.
-	status: Arc<Mutex<String>>,
+	#[expect(clippy::disallowed_types, reason = "`log::set_boxed_logger` takes a `'static` logger that shares this line")]
+	status: std::sync::Arc<Mutex<String>>,
 }
 
 impl Log for StatusLogger {

@@ -18,7 +18,7 @@
 //! graphs, material variants, whose parameters it changes, meshes, and textures, decoded from their source images. Each
 //! opens in a window of its own, with its own layers and UI engine, which takes the input of that window; there, any of
 //! the shortcuts finds a node kind to add to the graph. A variant's window shows it on a sphere, and a mesh's window
-//! shows the mesh, both drawn on the editor's preview stage, a scene of its own; see [`preview`].
+//! shows the mesh, both drawn on the editor's preview stage, a scene of its own; see `preview`.
 //! A prefab spawns where it's placed, with its parameters' defaults, through the spawner the game gave the inspector,
 //! so it knows the game's own kinds. Cmd+. opens it on the game's runtime settings, which Cmd+K finds too: Enter on one
 //! shows its value in the search field, and Enter again sets it to what the field says, as the console's `set` does.
@@ -362,13 +362,10 @@ impl Editor {
 				continue;
 			};
 			let resource = self.resources.iter().position(|resource| resource.id == Some(id));
-			match (event, resource) {
-				// The application closed the window already; the editor lets go of what drew in it.
-				(Events::Close, Some(index)) => {
-					let resource = self.resources.remove(index);
-					self.release(&resource);
-				}
-				_ => {}
+			// The application closed the window already; the editor lets go of what drew in it.
+			if let (Events::Close, Some(index)) = (event, resource) {
+				let resource = self.resources.remove(index);
+				self.release(&resource);
 			}
 		}
 

@@ -318,7 +318,7 @@ where
 			}
 		}
 		loop {
-			let render = this.render.get_or_insert_with(|| RenderFuture {
+			let render = this.render.get_or_insert(RenderFuture {
 				wait: None,
 				complete: false,
 				ctx: PhantomData,

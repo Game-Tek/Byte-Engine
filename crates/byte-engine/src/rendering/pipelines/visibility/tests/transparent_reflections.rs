@@ -132,7 +132,7 @@ fn checkerboard([x, y]: [u32; 2]) -> f32 {
 /// does, settles: after a few frames each frame's blend moves by a tenth of the flip at most.
 #[test]
 pub(super) fn transparent_reflection_history_settles_a_flickering_block() {
-	let flicker = |frame: u32| move |[x, y]: [u32; 2]| if (x + y + frame) % 2 == 0 { 0.0 } else { 1.0 };
+	let flicker = |frame: u32| move |[x, y]: [u32; 2]| if (x + y + frame).is_multiple_of(2) { 0.0 } else { 1.0 };
 	let mut previous = TemporalFixture::new(flicker(0), |_| 0.0).run();
 	let mut last_center = previous[(CENTER[1] * HALF_SIDE + CENTER[0]) as usize][0];
 	for frame in 1..30 {
@@ -191,9 +191,7 @@ pub(super) fn transparent_reflection_history_uses_only_usable_history() {
 	let mut off_screen = TemporalFixture::new(checkerboard, |_| 3.0);
 	off_screen.camera_shift = 5.0;
 	let mut untraced = unusable();
-	for texel in &mut untraced.previous {
-		*texel = [0.0; 4];
-	}
+	untraced.previous.fill([0.0; 4]);
 	for fixture in [no_history, off_screen, untraced] {
 		assert_rgba_close(fixture.run_center(), [center_light, center_light, center_light, 1.0], 1e-4);
 	}

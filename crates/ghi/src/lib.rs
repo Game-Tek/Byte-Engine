@@ -109,30 +109,6 @@ pub(crate) fn clamp_scissor(origin: [u32; 2], extent: utils::Extent, render_area
 	([x, y], utils::Extent::rectangle(width, height))
 }
 
-#[cfg(test)]
-mod scissor_tests {
-	use utils::Extent;
-
-	use super::clamp_scissor;
-
-	#[test]
-	fn scissors_are_clamped_to_the_render_area() {
-		let area = Extent::rectangle(100, 50);
-		assert_eq!(
-			clamp_scissor([10, 5], Extent::rectangle(20, 10), area),
-			([10, 5], Extent::rectangle(20, 10))
-		);
-		assert_eq!(
-			clamp_scissor([90, 45], Extent::rectangle(20, 10), area),
-			([90, 45], Extent::rectangle(10, 5))
-		);
-		assert_eq!(
-			clamp_scissor([200, 0], Extent::rectangle(20, 10), area),
-			([100, 0], Extent::rectangle(0, 10))
-		);
-	}
-}
-
 // Metal chains these through `ResourceCollection`; the other backends link them with `Next`.
 #[cfg(not(target_os = "macos"))]
 pub(crate) use implementation::{DescriptorSet, Synchronizer};
@@ -164,4 +140,28 @@ pub(crate) trait Next: Sized {
 	type Handle: HandleLike<Item = Self>;
 
 	fn next(&self) -> Option<Self::Handle>;
+}
+
+#[cfg(test)]
+mod scissor_tests {
+	use utils::Extent;
+
+	use super::clamp_scissor;
+
+	#[test]
+	fn scissors_are_clamped_to_the_render_area() {
+		let area = Extent::rectangle(100, 50);
+		assert_eq!(
+			clamp_scissor([10, 5], Extent::rectangle(20, 10), area),
+			([10, 5], Extent::rectangle(20, 10))
+		);
+		assert_eq!(
+			clamp_scissor([90, 45], Extent::rectangle(20, 10), area),
+			([90, 45], Extent::rectangle(10, 5))
+		);
+		assert_eq!(
+			clamp_scissor([200, 0], Extent::rectangle(20, 10), area),
+			([100, 0], Extent::rectangle(0, 10))
+		);
+	}
 }

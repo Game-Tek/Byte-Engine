@@ -23,7 +23,7 @@ pub struct BindingUsage {
 /// A layout holds every binding its layer declares, whether or not this program reads it, because the
 /// native set must look the same to every program. `used` records which of them this program can reach, and only
 /// those count as the program's resource accesses. Get the sets of a program from
-/// [`ProgramEvaluation::sets`].
+/// [`ProgramEvaluation::into_sets`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetUsage {
 	/// The path of the layer that declares the set, or `None` for the program's own layout.

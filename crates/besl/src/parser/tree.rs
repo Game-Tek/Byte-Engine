@@ -162,7 +162,7 @@ impl<'a> Node<'a> {
 		}
 	}
 
-	/// Builds a `name: mod;` declaration whose file [`crate::attach_module`] attaches later.
+	/// Builds a `name: mod;` declaration whose file [`crate::attach_modules`] attaches later.
 	pub fn file_module(name: &'a str) -> Node<'a> {
 		Node {
 			node: Nodes::FileModule { name },
@@ -619,7 +619,7 @@ pub enum Nodes<'a> {
 		name: &'a str,
 		children: Vec<Node<'a>>,
 	},
-	/// A `name: mod;` declaration whose file is not attached yet. [`crate::attach_module`] replaces it with a
+	/// A `name: mod;` declaration whose file is not attached yet. [`crate::attach_modules`] replaces it with a
 	/// [`Nodes::Scope`] that holds the file's declarations.
 	FileModule {
 		name: &'a str,

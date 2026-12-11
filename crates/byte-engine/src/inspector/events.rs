@@ -58,7 +58,8 @@ impl EventSignal {
 		}
 	}
 
-	/// Wakes every waiting request so it reads what changed.
+	/// Wakes every waiting request so it reads what changed. Only the headed runtime serves waiting requests.
+	#[cfg(feature = "headed")]
 	pub(crate) fn notify(&self) {
 		// Sequentially consistent with the waiter's increment and load in `wait`: either the waiter sees the new
 		// generation, or this load sees the waiter and notifies after it released the lock into the condvar.
@@ -70,6 +71,7 @@ impl EventSignal {
 	}
 
 	/// Marks the application as closing and wakes every waiting request; every later request reports it.
+	#[cfg(feature = "headed")]
 	pub(crate) fn close(&self) {
 		self.closed.store(true, Ordering::SeqCst);
 		self.notify();

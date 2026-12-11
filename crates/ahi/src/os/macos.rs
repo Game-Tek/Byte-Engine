@@ -1408,6 +1408,14 @@ mod tests {
 		});
 	}
 
+	/// Fills `chunk` with the byte count continuing from `first`, wrapping at 256, and returns how many it wrote.
+	fn write_counting(chunk: &mut [u8], first: usize) -> usize {
+		for (offset, byte) in chunk.iter_mut().enumerate() {
+			*byte = (first + offset) as u8;
+		}
+		chunk.len()
+	}
+
 	#[test]
 	fn producer_never_misses_a_wakeup_under_contention() {
 		const TOTAL: usize = 200_000;
@@ -1432,12 +1440,7 @@ mod tests {
 				let mut written = 0usize;
 				while written < TOTAL {
 					ring.wait_for_available_write(1, &interrupt);
-					written += ring.with_write_chunk(TOTAL - written, |chunk| {
-						for (offset, byte) in chunk.iter_mut().enumerate() {
-							*byte = (written + offset) as u8;
-						}
-						chunk.len()
-					});
+					written += ring.with_write_chunk(TOTAL - written, |chunk| write_counting(chunk, written));
 				}
 				sender.send(()).unwrap();
 			});

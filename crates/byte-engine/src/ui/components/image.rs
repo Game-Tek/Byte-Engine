@@ -113,7 +113,7 @@ impl Image {
 	}
 
 	/// Returns where the texels come from. Clone shared RGBA pixels to retain this version across
-	/// [`crate::ui::Properties::pixels`] edits.
+	/// [`crate::ui::Properties::source`] edits.
 	pub fn source(&self) -> &ImageSource {
 		&self.source
 	}

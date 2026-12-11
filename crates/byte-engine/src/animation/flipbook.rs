@@ -13,7 +13,7 @@ use crate::simulation::time::MediaTime;
 /// to choose the image to draw. Sampling loops and does not load resources.
 ///
 /// ```
-/// use byte_engine::{animation::flipbook::Flipbook, time::MediaTime};
+/// use byte_engine::{MediaTime, animation::flipbook::Flipbook};
 ///
 /// let run = Flipbook::new(12, &["run0.png", "run1.png", "run2.png"]);
 /// assert_eq!(*run.frame(MediaTime::from_frames(1, 12).unwrap()), "run1.png");

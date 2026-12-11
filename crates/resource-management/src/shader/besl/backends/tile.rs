@@ -3,7 +3,7 @@
 //!
 //! A tile shader declares its results as `output<vec4f, LOCATION>` and writes them with `write(output, pixel, value)`
 //! inside the tile its invocation runs in. On Metal those outputs become color attachments of the render pass that
-//! dispatches the tile function. GLSL and HLSL have no tile functions, so [`lower_as_compute`] rewrites the shader into a
+//! dispatches the tile function. GLSL and HLSL have no tile functions, so `lower_as_compute` rewrites the shader into a
 //! compute shader whose outputs are write-only storage images in the [`TILE_OUTPUTS_LAYOUT`] set, before reflection,
 //! and the ordinary compute lowering does the rest.
 

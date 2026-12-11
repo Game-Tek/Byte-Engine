@@ -133,7 +133,7 @@ impl From<String> for ConfigurationValue {
 /// The `Accepts` enum describes the values one runtime setting takes, so its owning system reads them the same way
 /// every setting does and adapters such as the console can complete and describe them.
 ///
-/// Systems name it in a [`Setting`] table or pass it to [`ConfigurationPort::declare`]; adapters read it back from
+/// Systems name it in a `Setting` table or pass it to [`ConfigurationPort::declare`]; adapters read it back from
 /// [`Parameter::accepts`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Accepts {
@@ -166,7 +166,7 @@ pub enum Accepts {
 	},
 }
 
-/// The `Read` enum is a value its [`Accepts`] took, typed, for a [`Setting::apply`] to store.
+/// The `Read` enum is a value its [`Accepts`] took, typed, for a `Setting::apply` to store.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Read {
 	/// What [`Accepts::Bool`] read.
@@ -666,7 +666,7 @@ impl ConfigurationPort {
 	/// Declares the parameters this port's system takes, by their names inside the prefix, with the values each
 	/// accepts and holds now, replacing those declared before.
 	///
-	/// A system with a [`Setting`] table declares it once, as
+	/// A system with a `Setting` table declares it once, as
 	/// `port.declare(SETTINGS.iter().map(|setting| setting.parameter(settings)))`; a system whose names change while it
 	/// runs, such as the installed render passes, declares them again on each change. Next, [`Configuration::parameters`]
 	/// lists them, and each [`Self::set`] keeps its value current.

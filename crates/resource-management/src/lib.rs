@@ -221,6 +221,10 @@ impl ProcessedAsset {
 	}
 
 	/// Returns the named decoded ranges that native GPU encoders lay out independently.
+	#[cfg_attr(
+		not(all(target_os = "windows", feature = "gpu-processing")),
+		allow(dead_code, reason = "Only Windows bakes DirectStorage payloads.")
+	)]
 	pub(crate) fn streams(&self) -> Option<&[StreamDescription]> {
 		self.streams.as_deref()
 	}

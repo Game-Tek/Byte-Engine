@@ -154,7 +154,8 @@ fn surface_texel(surface: &TexelSurface<'_>, candidate: &Candidate, scale: f32) 
 	let [p0, p1, p2] = vertices.map(|vertex| surface.positions[vertex]);
 	let face = cross(sub(p1, p0), sub(p2, p0));
 	let world_area = length(face);
-	if !(world_area > 0.0) {
+	// A NaN area is no area either.
+	if world_area.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
 		return None;
 	}
 	let weighted = |values: [[f32; 3]; 3]| {

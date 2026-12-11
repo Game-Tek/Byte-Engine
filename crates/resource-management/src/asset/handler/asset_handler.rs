@@ -956,33 +956,27 @@ impl resource::ReadStorageBackend for RecordingStorage<'_> {
 		self.inner.list()
 	}
 
-	fn read<'a>(
+	async fn read<'a>(
 		&'a self,
 		id: ResourceId<'a>,
-	) -> impl Future<Output = Option<(SerializableResource, resource::resource_handler::MultiResourceReader)>> + 'a {
-		async move {
-			let read = self.inner.read(id).await?;
-			self.record(&read.0);
-			Some(read)
-		}
+	) -> Option<(SerializableResource, resource::resource_handler::MultiResourceReader)> {
+		let read = self.inner.read(id).await?;
+		self.record(&read.0);
+		Some(read)
 	}
 
-	fn query(
+	async fn query(
 		&self,
 		query: resource::storage_backend::Query,
-	) -> impl Future<
-		Output = Result<
-			resource::storage_backend::QueryPage<(SerializableResource, resource::resource_handler::MultiResourceReader)>,
-			resource::storage_backend::QueryError,
-		>,
+	) -> Result<
+		resource::storage_backend::QueryPage<(SerializableResource, resource::resource_handler::MultiResourceReader)>,
+		resource::storage_backend::QueryError,
 	> {
-		async move {
-			let page = self.inner.query(query).await?;
-			for (stored, _) in &page.items {
-				self.record(stored);
-			}
-			Ok(page)
+		let page = self.inner.query(query).await?;
+		for (stored, _) in &page.items {
+			self.record(stored);
 		}
+		Ok(page)
 	}
 
 	fn read_provenance(&self, id: ResourceId<'_>) -> Result<Option<crate::asset::Provenance>, String> {
@@ -1003,6 +997,10 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 		Err(READ_ONLY_DURING_BAKE.to_string())
 	}
 
+	#[expect(
+		clippy::manual_async_fn,
+		reason = "an `async fn` would capture the id's lifetime, which the trait's future must not outlive"
+	)]
 	fn begin_resource<'a>(
 		&'a self,
 		_: ResourceId<'_>,

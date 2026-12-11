@@ -14,6 +14,7 @@ use crate::{StreamDescription, r#async::BoxedFuture, resource::stream::StreamMut
 
 #[derive(Debug)]
 /// The `ResourceReaderBacking` enum provides reusable, reader-owned storage for resource bytes.
+#[expect(clippy::large_enum_variant, reason = "a backing lives per resource read; boxing a variant would allocate on every read")]
 pub enum ResourceReaderBacking {
 	Buffer(Box<[u8]>),
 	MappedFile(MappedFileBacking),

@@ -276,7 +276,7 @@ pub(crate) fn aligned_copy_pitches(bytes_per_row: usize, row_count: usize) -> Op
 ///
 /// Size a staging buffer with [`Self::padded_size`], fill it with [`Self::write_rows`], or expand rows already read
 /// into it with [`Self::pack_rows`]. Next, record [`Self::copy`] with
-/// [`crate::submission::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`].
+/// [`crate::submission::command_buffer::CommandBufferRecording::copy_buffer_to_images`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageCopyLayout {
 	/// The bytes of one row without padding.
@@ -363,7 +363,7 @@ impl ImageCopyLayout {
 /// The `BufferImageCopyDescriptor` struct configures one copy from a buffer into a mip of an image, or into a region
 /// of its base level.
 ///
-/// Pass it to [`crate::submission::command_buffer::CommonCommandBufferMode::copy_buffer_to_images`]. Build a whole-mip copy with
+/// Pass it to [`crate::submission::command_buffer::CommandBufferRecording::copy_buffer_to_images`]. Build a whole-mip copy with
 /// [`ImageCopyLayout::copy`], which also pads each source row to [`TEXTURE_COPY_PITCH_ALIGNMENT`].
 #[derive(Clone, Copy, Debug)]
 pub struct BufferImageCopyDescriptor {

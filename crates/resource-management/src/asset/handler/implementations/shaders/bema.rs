@@ -181,9 +181,10 @@ impl BEMAAssetHandler {
 			.iter()
 			.map(|&(data_type, value)| async move { resolve_value(context, data_type, value, invalid).await });
 
-		// The shader and the parameter values do not depend on each other, so they bake together.
+		// The shader and the parameter values do not depend on each other, so they bake together. The shader compile
+		// is boxed: its future holds tens of kilobytes, which would otherwise sit on the stack of every material bake.
 		let (program, values) = std::future::join!(
-			self.compile_graph(context, url, generator, ResourceId::new(graph), &parameters),
+			Box::pin(self.compile_graph(context, url, generator, ResourceId::new(graph), &parameters)),
 			buffered_in_order(value_requests, 8),
 		)
 		.await;

@@ -128,7 +128,7 @@ const LUT_SETTINGS_KEY: &str = "lut";
 const LATTICE_SHADER: &str = "byte_engine/rendering/color-grading/lattice.besl";
 
 /// The ACEScct curve at 0 and at 65,504, the largest half float: the ends of a baked table's lattice on every axis.
-const LATTICE_MIN: f32 = 0.072_905_534;
+const LATTICE_MIN: f32 = 0.072_905_53;
 const LATTICE_MAX: f32 = 1.467_996_3;
 
 /// The tile the bake runs the chain on. The VM only checks that a pixel writes inside its own tile.
@@ -568,7 +568,9 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, lut: Lut) -> vec4f {
 			.get_resource_data_by_name(id)
 			.expect("the baked table should have entries");
 		let entries = data
-			.chunks_exact(12)
+			.as_chunks::<12>()
+			.0
+			.iter()
 			.map(|entry| [0, 4, 8].map(|at| f32::from_le_bytes(entry[at..at + 4].try_into().unwrap())))
 			.collect::<Vec<_>>();
 		assert_eq!(entries.len(), 27);

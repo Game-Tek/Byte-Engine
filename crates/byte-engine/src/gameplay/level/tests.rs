@@ -448,7 +448,7 @@ fn a_prefab_spawns_at_its_placement_with_the_parameters_code_sets() {
 	let quarter_turn =
 		Orientation::try_from_array([0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2]).unwrap();
 	let placement = Transform::new(Point::new(10.0, 0.0, 0.0), Scale::new(2.0, 2.0, 2.0), quarter_turn);
-	let first = spawner.spawn(&world, &loaded, Placement::at(placement.clone())).unwrap();
+	let first = spawner.spawn(&world, &loaded, Placement::at(placement)).unwrap();
 	let second = spawner
 		.spawn(
 			&world,

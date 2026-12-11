@@ -25,7 +25,7 @@ pub(super) fn dropping_an_event_wait_discards_events_until_the_next_wait() {
 		if unexpected {
 			ctx.with(|log| log.push("unexpected")).await;
 		}
-		drop(abandoned);
+		// Nothing polls the second wait again, so it's abandoned here.
 		for _ in 0..3 {
 			ctx.render().await;
 		}

@@ -1,6 +1,6 @@
 //! Bindings resolved to dense control indices, with the button each one waits on decided up front.
 //!
-//! The registry resolves an action's bindings into [`TriggerMapping`]s once; the gesture rules and value resolution
+//! The registry resolves an action's bindings into `TriggerMapping`s once; the gesture rules and value resolution
 //! then read them for every record.
 
 pub mod action;

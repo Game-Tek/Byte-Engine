@@ -328,7 +328,7 @@ fn set(values: &mut Values, name: &Cow<'static, str>, value: bemx::Value) -> boo
 fn write(
 	entries: &mut Entries,
 	parameters: &[DynamicParameter],
-	range: Range<u32>,
+	mut range: Range<u32>,
 	name: &str,
 	value: bemx::Value,
 ) -> Result<(), WriteError> {
@@ -341,7 +341,7 @@ fn write(
 		return Err(WriteError::Mismatch(parameter.default.r#type()));
 	}
 	// A block without room is empty; its allocation already warned.
-	if let Some(entry) = range.clone().nth(index) {
+	if let Some(entry) = range.nth(index) {
 		entries.write(entry, value);
 	}
 	Ok(())

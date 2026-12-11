@@ -82,7 +82,7 @@ impl Entity for LutPass {}
 /// The `LutGrading` struct registers one LUT workflow with the prepared LUT every sink's [`LutPass`] uploads its own copy
 /// of.
 ///
-/// Register it with `crate::rendering::Renderer::add_pixel_step` and [`LutWorkflow::pipeline_id`], or with
+/// Register it with `crate::rendering::Renderer::add_pixel_step` and `LutWorkflow::pipeline_id`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_lut_render_pass` or a color-grading setup function.
 pub struct LutGrading {
 	pub workflow: LutWorkflow,
@@ -392,7 +392,7 @@ mod tests {
 	fn the_baked_pass_reads_the_entry_its_lattice_position_was_baked_for() {
 		// A table over the lattice of a baked table whose corners hold their own positions.
 		let lut = Lut {
-			domain_min: [0.072_905_534; 3],
+			domain_min: [0.072_905_53; 3],
 			domain_max: [1.467_996_3; 3],
 			..UNIT
 		};

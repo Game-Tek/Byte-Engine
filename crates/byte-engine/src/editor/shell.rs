@@ -639,10 +639,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			.map(|palette| (palette.revision, layers.revision, setting, shell.thumbnail_revision))
 	});
 	state.next().await;
-	loop {
-		let Some(Some(revision)) = state.latest().copied() else {
-			break;
-		};
+	while let Some(Some(revision)) = state.latest().copied() {
 		if shown != Some(revision) {
 			shown = Some(revision);
 			// A shortcut can switch the open palette to another scope, which says what it finds, and a setting opened
@@ -677,7 +674,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				}
 				rows = Some(list);
 			}
-			let offset = (!results.is_empty()).then(|| highlight as f32 * palette::ROW_HEIGHT);
+			let offset = (!results.is_empty()).then_some(highlight as f32 * palette::ROW_HEIGHT);
 			follow(&mut highlight_frame, &slide, &mut highlight_shown, offset).await;
 		}
 		select! {
@@ -689,10 +686,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 						if let Some(setting) = shell.layers.setting_mut() {
 							setting.type_edit(edit.edit);
 							Some(setting.value.clone())
-						} else if let Some(palette) = shell.layers.palette_mut() {
-							Some(palette.edit_search(edit.edit))
 						} else {
-							None
+							shell.layers.palette_mut().map(|palette| palette.edit_search(edit.edit))
 						}
 					})
 					.await;
@@ -1080,10 +1075,10 @@ impl Fields {
 		for mut block in self.panels.1.drain(..) {
 			block.remove().await;
 		}
-		if part_changed || transform_changed {
-			if let Some((_, mut block)) = self.part.take() {
-				block.remove().await;
-			}
+		if (part_changed || transform_changed)
+			&& let Some((_, mut block)) = self.part.take()
+		{
+			block.remove().await;
 		}
 		if transform_changed {
 			match self.transform.take() {

@@ -150,7 +150,7 @@ impl HttpInspectorServer {
 			// Waiting for events only reads; waking the loop for it would make every tick end a wait and start the
 			// next tick, so an idle application would never idle.
 			let reads_events = request.method() == Method::GET && request.uri().path() == "/events";
-			let response = handle_request(&*inspector, &waker, request);
+			let response = handle_request(&inspector, &waker, request);
 			// A request is input to the application, like a window event, so an idle loop runs after it.
 			if !reads_events {
 				waker.wake();
@@ -1547,12 +1547,9 @@ mod tests {
 		let server = TestServer::new(inspector.clone());
 		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
 
-		let ticker = std::thread::spawn({
-			let inspector = inspector.clone();
-			move || {
-				std::thread::sleep(Duration::from_millis(100));
-				end_test_tick(&inspector, 0);
-			}
+		let ticker = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(100));
+			end_test_tick(&inspector, 0);
 		});
 		let started = std::time::Instant::now();
 		let batch = server.get_json(&format!("/events?after={cursor}&wait=900"));
@@ -1591,7 +1588,7 @@ mod tests {
 	#[test]
 	fn events_refuse_waiters_beyond_the_limit() {
 		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let server = Arc::new(TestServer::new(inspector.clone()));
+		let server = Arc::new(TestServer::new(inspector));
 		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
 
 		let waiters = (0..crate::inspector::events::MAX_EVENT_WAITERS)

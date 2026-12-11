@@ -416,7 +416,7 @@ fn path_blur_from_a_real_tree_merges_under_its_fill_and_before_later_siblings() 
 	engine.evaluate(Size::new(100, 100), &frame_allocator);
 	let render = engine.render();
 	let mut data = UiDrawList::default();
-	update_from_render(&render, &mut data);
+	update_from_render(render, &mut data);
 
 	assert_eq!(data.blurs.len(), 2, "the glass blur layer and the pill's blur");
 	assert!(

@@ -244,10 +244,9 @@ pub(crate) use self::indirect::surfel_gi::{
 };
 #[cfg(test)]
 pub(crate) use self::lighting::fog_light::{FogLightShaderParameters, fog_light_shader_parameters};
-pub(crate) use self::lighting::shadows::{
-	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE,
-	ShadowMaps, ShadowWork, SunCascades,
-};
+#[cfg(test)]
+pub(crate) use self::lighting::shadows::{DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL};
+pub(crate) use self::lighting::shadows::{DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, ShadowMaps, ShadowWork, SunCascades};
 pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
 pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};

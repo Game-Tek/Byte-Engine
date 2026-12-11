@@ -1513,6 +1513,8 @@ async fn a_bake_that_stores_no_resource_under_the_requested_id_fails() {
 			error: LoadErrors::RequestedNotStored,
 		})
 	);
+	// Only development builds keep a resource trace.
+	#[cfg(debug_assertions)]
 	assert!(asset_manager.resource_trace().has_error(ResourceId::new("mismatched.test")));
 }
 

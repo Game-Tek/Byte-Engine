@@ -210,7 +210,7 @@ pub(crate) const BLOOM_PYRAMID_TARGET: &str = "Bloom Pyramid";
 /// radius per channel, rides the same pyramid as per-channel level weights, so it costs no extra pass. The pass
 /// prefilters the HDR `main` target into a half-resolution pyramid with Jimenez's 13-tap filter, using a
 /// brightness-weighted average on the first level so single bright texels do not flicker, then climbs back up with a
-/// tent blur per level into [`BLOOM_PYRAMID_TARGET`]. Install it with
+/// tent blur per level into `BLOOM_PYRAMID_TARGET`. Install it with
 /// `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass`, which pairs it with
 /// [`BloomComposite`]. Toggle the pyramid with `render.pass.bloom` and choose the prefilter with
 /// `render.bloom.pixel-weights`.
@@ -231,7 +231,7 @@ impl Entity for BloomPass {}
 
 impl BloomPass {
 	/// Creates a bloom pyramid pass whose levels `settings` size, writing the finished half-resolution glow to
-	/// [`BLOOM_PYRAMID_TARGET`] without replacing `main`.
+	/// `BLOOM_PYRAMID_TARGET` without replacing `main`.
 	// Keep the paired downsample and upsample resource graph together so level indices remain symmetric.
 	#[allow(clippy::too_many_lines)]
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: BloomPassSettings) -> Self {
@@ -436,7 +436,7 @@ impl RenderPass<Bloom> for BloomPass {
 	}
 }
 
-/// The `BloomComposite` struct registers the fusible pixel step that blends [`BLOOM_PYRAMID_TARGET`] onto `main`.
+/// The `BloomComposite` struct registers the fusible pixel step that blends `BLOOM_PYRAMID_TARGET` onto `main`.
 ///
 /// Installed automatically right after [`Bloom`] by `GraphicsApplication::setup_bloom_render_pass`, so bloom
 /// compositing fuses into the same full-resolution tile pass as color correction, color grading, and film grain.
@@ -457,7 +457,7 @@ impl RenderFeature for BloomComposite {
 }
 
 /// The `BloomCompositePass` struct is the [`crate::rendering::render_pass::pixel_steps::PixelStep`] that blends
-/// [`BLOOM_PYRAMID_TARGET`] onto `main`.
+/// `BLOOM_PYRAMID_TARGET` onto `main`.
 pub struct BloomCompositePass {
 	settings: BloomPassSettings,
 	level_count: usize,
@@ -471,7 +471,7 @@ impl BloomCompositePass {
 	/// The step's own pipeline, which fusions name it by.
 	pub const PIPELINE: &'static str = "byte_engine/rendering/bloom/blend.pipeline";
 
-	/// Creates the bloom composite step reading [`BLOOM_PYRAMID_TARGET`].
+	/// Creates the bloom composite step reading `BLOOM_PYRAMID_TARGET`.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: BloomPassSettings) -> Self {
 		let pyramid = render_pass_builder.read_from(BLOOM_PYRAMID_TARGET);
 		let parameters = render_pass_builder.create_parameters("Bloom Composite Parameters");

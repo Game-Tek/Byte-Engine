@@ -2,8 +2,8 @@ use super::PhotometricError;
 
 /// The `IesProfile` struct identifies a baked IES intensity map used by a local light.
 ///
-/// Use it through [`super::ConeLight::new_ies`] or [`super::PointLight::new_ies`]. The visibility
-/// pipeline loads the named image asynchronously and applies its dimmed calibrated luminous-intensity
+/// Use it through [`super::ConeLight::new`] or [`super::PointLight::new`] with [`super::PhotometricIntensity::Ies`].
+/// The visibility pipeline loads the named image asynchronously and applies its dimmed calibrated luminous-intensity
 /// map after the upload completes. The light entity's associated [`crate::simulation::space::Transform`] controls
 /// the profile orientation: local `+X` defines the C0 tangent, local `+Y` defines C90, and local `+Z`
 /// defines the emission axis.

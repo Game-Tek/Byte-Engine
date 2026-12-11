@@ -1,4 +1,5 @@
-//! Flipbook asset baking: `.flipbook` image lists and video files both become a [`Flipbook`] with one layered image.
+//! Flipbook asset baking: `.flipbook` image lists and video files both become a
+//! [`crate::resources::image::flipbook::Flipbook`] with one layered image.
 
 /// The `FlipbookAssetHandler` struct exists to bake `.flipbook` image lists into a flipbook's frame image.
 pub struct FlipbookAssetHandler;

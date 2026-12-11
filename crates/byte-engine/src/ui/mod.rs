@@ -7,7 +7,7 @@
 //! [`layout::engine::Render`] with [`render_pass::AdoptedRender`] and give it to
 //! [`render_pass::UiRenderPass`] when integrating UI into a graphics application.
 //! For pointer gestures, capture a hit-tested source with
-//! [`layout::engine::Engine::press`] and validate the released [`DragDrop`]
+//! [`layout::engine::Engine::pointer_pressed`] and validate the released [`DragDrop`]
 //! against an application-owned drop target.
 //!
 //! See [Build a user interface](/docs/use/gui)

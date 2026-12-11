@@ -40,6 +40,7 @@ harness = false
 [[bench]]
 name = "availability_graph"
 harness = false
+required-features = ["headed"]
 
 [[bench]]
 name = "channel"
@@ -48,6 +49,7 @@ harness = false
 [[bench]]
 name = "level"
 harness = false
+required-features = ["headed"]
 
 [[bench]]
 name = "input"

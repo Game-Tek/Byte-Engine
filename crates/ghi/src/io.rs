@@ -85,7 +85,7 @@ impl ResourceIoCompression {
 ///
 /// Offline resource tools use this function to create Metal I/O containers accepted by
 /// [`ResourceIoQueue::open_file`], which address the decoded bytes by offset. DirectStorage reads independent blocks
-/// instead, so Windows tools encode each block with [`GDeflateEncoder`] and record its stored range.
+/// instead, so Windows tools encode each block with `GDeflateEncoder` and record its stored range.
 pub fn write_compressed_file(path: &Path, compression: ResourceIoCompression, decoded: &[u8]) -> Result<(), ResourceIoError> {
 	#[cfg(target_os = "macos")]
 	{

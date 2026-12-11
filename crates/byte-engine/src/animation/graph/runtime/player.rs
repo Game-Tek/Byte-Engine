@@ -2105,4 +2105,4 @@ mod tests;
 mod sampling;
 mod pose;
 
-pub(super) use sampling::*;
+use sampling::*;

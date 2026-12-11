@@ -472,7 +472,9 @@ impl PublishedArms {
 		self.loading
 	}
 
-	/// Marks the shader as baking again, until [`Self::publish`] or [`Self::abandon`].
+	/// Marks the shader as baking again, until [`Self::publish`] or [`Self::abandon`]. Only development builds bake
+	/// shaders again.
+	#[cfg(debug_assertions)]
 	fn start_loading(&mut self) {
 		self.loading = true;
 	}

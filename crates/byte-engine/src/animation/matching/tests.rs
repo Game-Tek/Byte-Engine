@@ -419,13 +419,14 @@ fn reference_cost(database: &MotionDatabase, query: &Query, frame: usize) -> f32
 		.sum::<f32>()
 }
 
-/// The least-cost candidate frame and its cost, found by comparing every candidate as the reference specifies.
+/// The least-cost candidate frame and its cost, found by comparing every candidate as the reference specifies, and
+/// the cost of the playing frame a candidate must beat, if any.
 fn every_candidate(
 	database: &MotionDatabase,
 	query: &Query,
 	playing: Option<Playing>,
 	resident: &[bool],
-) -> Option<(usize, f32)> {
+) -> (Option<(usize, f32)>, Option<f32>) {
 	let cost = |frame: usize| reference_cost(database, query, frame);
 	let mut first = 0;
 	let mut placed = Vec::new();
@@ -454,7 +455,7 @@ fn every_candidate(
 			}
 		}
 	}
-	best
+	(best, bar)
 }
 
 #[test]
@@ -479,8 +480,15 @@ fn the_search_finds_what_comparing_every_candidate_finds() {
 		});
 		let resident = [true, case % 5 != 0];
 		let found = search(packed, &query, playing, |clip| resident[clip]).found;
-		let expected = every_candidate(&reference, &query, playing, &resident);
-		assert_eq!(found.is_some(), expected.is_some(), "case {case}");
+		let (expected, bar) = every_candidate(&reference, &query, playing, &resident);
+		// A frame that ties the playing frame's cost to within rounding may land on either side of the bar, depending
+		// on the order each side sums in, so only then may one side find it and the other not.
+		let ties_the_bar = |cost: f32| bar.is_some_and(|bar| (bar - cost).abs() <= cost * 1.0e-5);
+		match (found, expected) {
+			(None, Some((_, cost))) => assert!(ties_the_bar(cost), "case {case}: missed a frame of cost {cost}"),
+			(Some(found), None) => assert!(ties_the_bar(found.cost), "case {case}: found a frame of cost {}", found.cost),
+			_ => {}
+		}
 		// The search sums in an unspecified order, so it matches the left-to-right sum only to within rounding, and of
 		// two frames that tie to within rounding it may find either.
 		if let (Some(found), Some((_, cost))) = (found, expected) {

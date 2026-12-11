@@ -19,24 +19,24 @@ fn connected_pair(now: Instant) -> (ClientDatagramPipeline, ServerDatagramPipeli
 	let mut client_output = Vec::new();
 	let mut server_output = Vec::new();
 
-	assert_eq!(client.advance(now, &mut client_output), Ok(DatagramOutcome::Handled));
+	assert_eq!(client.advance(now, &mut client_output), DatagramOutcome::Handled);
 	assert_eq!(
 		server.process_datagram(client_output[0].as_bytes(), now, &mut server_output),
-		Ok(DatagramOutcome::Handled)
+		DatagramOutcome::Handled
 	);
 	assert_eq!(
 		client.process_datagram(server_output[0].as_bytes(), now, &mut client_output),
-		Ok(DatagramOutcome::Handled)
+		DatagramOutcome::Handled
 	);
 	assert_eq!(
 		server.process_datagram(client_output[0].as_bytes(), now, &mut server_output),
-		Ok(DatagramOutcome::Connected { id: CONNECTION_ID })
+		DatagramOutcome::Connected { id: CONNECTION_ID }
 	);
 	// The server's first keepalive confirms the connection to the client.
-	server.advance(now, &mut server_output).unwrap();
+	server.advance(now, &mut server_output);
 	assert_eq!(
 		client.process_datagram(server_output[0].as_bytes(), now, &mut client_output),
-		Ok(DatagramOutcome::Handled)
+		DatagramOutcome::Handled
 	);
 	assert!(client.is_connected());
 
@@ -63,10 +63,9 @@ fn candidate_datagram(data: &[u8]) -> Option<EncodedDatagram> {
 	// The rest of the input becomes the payload, so its length varies like real traffic.
 	let payload = Payload::new(&body[..body.len().min(MAX_PAYLOAD_SIZE)]).ok()?;
 
-	EncodedDatagram::encode(
+	Some(EncodedDatagram::encode(
 		MessagePacket::new(connection_id, sequence, Acknowledgement::new(sequence, u32::MAX), payload).into(),
-	)
-	.ok()
+	))
 }
 
 /// Confirms every emitted packet uses its exact canonical wire representation.
@@ -137,15 +136,11 @@ fuzz_target!(|data: &[u8]| {
 	client.send(false, Payload::new(&[0xC1]).unwrap());
 	server.send(false, Payload::new(&[0x5E]).unwrap());
 
-	client
-		.process_datagram(candidate, now, &mut outbound)
-		.expect("typed client output must always encode");
+	client.process_datagram(candidate, now, &mut outbound);
 	assert_canonical(&outbound);
 	assert_delivery_is_authenticated(candidate, &client.drain_received().collect::<Vec<_>>());
 
-	server
-		.process_datagram(candidate, now, &mut outbound)
-		.expect("typed server output must always encode");
+	server.process_datagram(candidate, now, &mut outbound);
 	assert_canonical(&outbound);
 	assert_delivery_is_authenticated(candidate, &server.drain_received().collect::<Vec<_>>());
 
@@ -153,16 +148,15 @@ fuzz_target!(|data: &[u8]| {
 
 	// Any still-connected endpoint must deliver later valid traffic after arbitrary peer input.
 	let recovery_payload = Payload::new(&[0xA5; 16]).unwrap();
-	let recovery = EncodedDatagram::encode(DataPacket::new(CONNECTION_ID, Acknowledgement::default(), recovery_payload).into())
-		.expect("typed recovery data must encode");
+	let recovery = EncodedDatagram::encode(DataPacket::new(CONNECTION_ID, Acknowledgement::default(), recovery_payload).into());
 
 	if client.is_connected() {
-		client.process_datagram(recovery.as_bytes(), now, &mut outbound).unwrap();
+		client.process_datagram(recovery.as_bytes(), now, &mut outbound);
 		assert_canonical(&outbound);
 		assert_eq!(client.drain_received().collect::<Vec<_>>(), [recovery_payload]);
 	}
 	if server.is_connected() {
-		server.process_datagram(recovery.as_bytes(), now, &mut outbound).unwrap();
+		server.process_datagram(recovery.as_bytes(), now, &mut outbound);
 		assert_canonical(&outbound);
 		assert_eq!(server.drain_received().collect::<Vec<_>>(), [recovery_payload]);
 	}

@@ -65,13 +65,6 @@ pub fn fuzzy_find(candidates: &[&str], search: &str) -> Vec<usize> {
 		.collect()
 }
 
-impl InspectedEntity {
-	/// Returns the entity's name, the `name` property, or an empty string when it has none.
-	pub fn name(&self) -> &str {
-		self.property("name").and_then(|name| name.as_str()).unwrap_or_default()
-	}
-}
-
 /// Returns whether `text` contains `part`, comparing ASCII letters in any case.
 fn contains_ignore_case(text: &str, part: &str) -> bool {
 	part.is_empty()

@@ -299,10 +299,10 @@ fn parse_value(value: &Json) -> Result<Value, String> {
 	Ok(match value {
 		Json::Bool(value) => Value::Bool(*value),
 		Json::Number(number) => Value::Float(number.as_f64().unwrap_or_default() as f32),
-		Json::Array(elements) => match numbers(elements)?.as_slice() {
-			&[x, y] => Value::Vector2(Axis2::new(x, y)),
-			&[x, y, z] => Value::Vector3(Axis3::new(x, y, z)),
-			&[x, y, z, w] => Value::Quaternion(Quaternion::new(x, y, z, w)),
+		Json::Array(elements) => match *numbers(elements)?.as_slice() {
+			[x, y] => Value::Vector2(Axis2::new(x, y)),
+			[x, y, z] => Value::Vector3(Axis3::new(x, y, z)),
+			[x, y, z, w] => Value::Quaternion(Quaternion::new(x, y, z, w)),
 			_ => return Err(invalid("`value`", expected)),
 		},
 		_ => return Err(invalid("`value`", expected)),

@@ -258,7 +258,8 @@ impl TextSystem {
 		0
 	}
 
-	/// Returns whether a font is available for text measurement and drawing.
+	/// Returns whether a font is available for text measurement and drawing, so tests skip on machines without one.
+	#[cfg(test)]
 	pub fn has_font(&mut self) -> bool {
 		self.font(0).is_some()
 	}

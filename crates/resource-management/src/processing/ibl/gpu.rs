@@ -63,7 +63,7 @@ impl From<GpuWorkerError> for GPUIBLBakeError {
 
 /// The `GPUIBLProcessor` struct provides thread-confined environment-map generation with CPU-compatible output.
 ///
-/// It serves the worker one bake at a time: [`GpuProcessor::process`] runs the whole bake and completes inline.
+/// It serves the worker one bake at a time: `GpuProcessor::process` runs the whole bake and completes inline.
 /// Environment maps are rare next to material textures, so they don't pipeline yet.
 ///
 /// Create and use this processor on one thread. To use it from an asset handler, construct it inside the factory passed to

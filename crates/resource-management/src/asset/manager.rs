@@ -285,8 +285,9 @@ impl AssetManager {
 		self.with_workers(async |workers| workers.bake_if_not_exists(id).await)
 	}
 
-	/// Returns the stored `id` record after baking it when stale, in a worker scope of its own.
-	#[cfg(test)]
+	/// Returns the stored `id` record after baking it when stale, in a worker scope of its own. Only the watcher tests,
+	/// which need development builds, read it.
+	#[cfg(all(test, debug_assertions))]
 	pub(crate) async fn bake_if_not_exists_serialized(&self, id: &str) -> Result<crate::SerializableResource, LoadMessages> {
 		self.with_workers(async |workers| workers.bake_if_not_exists_serialized(id).await)
 	}
@@ -356,7 +357,7 @@ impl AssetManager {
 
 	/// Sets the resources assembled from what the store holds, such as shaders gathered from every baked material.
 	///
-	/// A tool that bakes a whole project, such as BELD, bakes them with [`Self::bake_if_stale`] after every other bake,
+	/// A tool that bakes a whole project, such as BELD, bakes them with [`AssetWorkers::bake_if_stale`] after every other bake,
 	/// so what they gather is stored. Each one's handler must record the set it gathers as an input, so a resource whose
 	/// set didn't change stays current. Configure them before calling [`Self::with_workers`].
 	pub fn set_assembled_resources(&mut self, ids: Vec<String>) {
@@ -380,7 +381,7 @@ impl AssetManager {
 	/// Registers a handler for one family of source assets.
 	///
 	/// After all handlers are registered, install this manager on a
-	/// [`crate::ResourceManager`] in a debug build or call [`Self::bake`].
+	/// [`crate::ResourceManager`] in a debug build or call [`AssetWorkers::bake`].
 	pub fn add_asset_handler<T: AssetHandler + Send + Sync + 'static>(&mut self, asset_handler: T) {
 		let asset_handler: Box<dyn DynAssetHandler> = Box::new(asset_handler);
 		// The handler's options are an input of every bake it runs.

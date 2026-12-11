@@ -6,8 +6,8 @@
 //!
 //! A handler made with [`LevelAssetHandler::merging`] also reads one kind pair, `mesh` with `transform`: the
 //! entities that place one mesh more often than its threshold become a few entities, each drawing a cluster mesh that
-//! holds a cluster of neighboring placements. [`repeated_placements`] finds those entities, [`merge_group`] clusters
-//! them and stores each cluster as a mesh of its own, and [`cluster_entities`] rewrites them to draw the cluster
+//! holds a cluster of neighboring placements. `repeated_placements` finds those entities, `merge_group` clusters
+//! them and stores each cluster as a mesh of its own, and `cluster_entities` rewrites them to draw the cluster
 //! meshes. The default handler merges nothing: a cluster is one mesh with one detail level, which shows as popping.
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},

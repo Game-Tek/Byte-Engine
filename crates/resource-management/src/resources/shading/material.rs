@@ -65,7 +65,7 @@ pub struct MaterialProgram {
 	/// Whether the graph sets the surface's translucency, see [`crate::formats::bemx::Graph::is_translucent`]. A renderer
 	/// evaluates such a material with code that lights its far side, apart from the materials that carry none.
 	pub translucent: bool,
-	/// Whether the graph sets the surface's displacement, see [`crate::bemx::Graph::displaces`]. A renderer moves the
+	/// Whether the graph sets the surface's displacement, see [`crate::formats::bemx::Graph::displaces`]. A renderer moves the
 	/// vertices of such a material before it draws them.
 	pub displaces: bool,
 }

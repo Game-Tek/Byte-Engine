@@ -51,7 +51,7 @@ impl<'a> ResidentClip<'a> {
 /// A motion's weighted clips, at most a blend's. The length is a literal because the compiler panics evaluating a
 /// constant expression under the clips' lifetime; the assertion keeps it equal to [`BlendWeights::MAX`].
 pub(super) type WeightedClips<'a> = smallvec::SmallVec<[(ResidentClip<'a>, f32); 3]>;
-pub(super) const _: () = assert!(BlendWeights::MAX == 3);
+const _: () = assert!(BlendWeights::MAX == 3);
 
 /// Finds each clip `motion` weighs in `pool`, with its weight, as `graph`'s binding resolved them. Pass the result to
 /// [`sample_motion`].

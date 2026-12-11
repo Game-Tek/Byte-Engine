@@ -28,7 +28,7 @@ struct FogShaderData {
 ///
 /// Under the visibility pipeline, the scene's lights and their shadows reach the fog through the half-resolution
 /// light the pipeline marches into its `Fog Light` target, which this pass upsamples. Without that target, the newest
-/// [`DirectionalLight`] lights the fog unshadowed.
+/// [`crate::rendering::DirectionalLight`] lights the fog unshadowed.
 ///
 /// It is a pixel step: install it with `crate::application::graphics::GraphicsApplication::setup_exponential_height_fog_render_pass`
 /// after the scene pipeline and particles, and before lens flare, bloom, and tone mapping, so light glows through the

@@ -771,7 +771,7 @@ impl<'a> RenderPassBuilder<'a> {
 	/// them from `0`, and returns the pool they write into.
 	///
 	/// Each view is selectable as `render.debug.view.<pass name>.<view name>`, where the pass name is
-	/// [`RenderPass::name`] or the scene pipeline manager's name. The renderer records this pass as a writer of every
+	/// [`RenderFeature::name`] or the scene pipeline manager's name. The renderer records this pass as a writer of every
 	/// pool slot. When the project leaves debug views out, the result reports no view shown and holds no targets.
 	/// Call it once per pass.
 	///
@@ -995,7 +995,8 @@ impl<'a> RenderPassBuilder<'a> {
 	/// The renderer sizes it to the sink extent divided by `resolution_divisor`. Later passes use it like a target from
 	/// [`Self::create_render_target`], and the renderer clears this frame's copy when its first pass records nothing.
 	/// Unlike such a target, it never shares memory with other targets. Read the previous frame's copy by binding the
-	/// returned handle with [`ghi::DescriptorWrite::combined_image_sampler_with_frame`] and an offset of `-1`.
+	/// returned handle with [`ghi::DescriptorWrite::combined_image_sampler`] and a
+	/// [`ghi::DescriptorWrite::with_frame_offset`] of `-1`.
 	///
 	/// The previous copy holds no usable data on a sink's first frame or right after a resize, so the reading pass must
 	/// track whether it recorded the sink at the same extent in the previous frame.

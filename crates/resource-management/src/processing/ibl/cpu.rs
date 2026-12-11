@@ -392,7 +392,9 @@ fn decode_finite_half(bytes: &[u8]) -> f32 {
 	if value.is_finite() { value } else { 0.0 }
 }
 
-/// Writes `source` radiance as RGBA16F pixels, zeroing non-finite channels and setting alpha to one.
+/// Writes `source` radiance as RGBA16F pixels, zeroing non-finite channels and setting alpha to one. The GPU path
+/// uploads its source atlas with it.
+#[cfg(feature = "gpu-ibl")]
 pub(super) fn write_sanitized_source(source: &[Radiance], destination: &mut [u8]) {
 	for (radiance, pixel) in source
 		.iter()

@@ -49,7 +49,7 @@ pub struct DragCapture {
 
 /// The `DragDrop` struct supports applying a released source to a drop target.
 ///
-/// Receive it from [`super::Engine::release`], validate `position` against the
+/// Receive it from [`super::Engine::pointer_released`], validate `position` against the
 /// target, and apply the source's meaning only when accepted. Keep or restore the
 /// source when the target rejects it.
 #[derive(Debug, Clone, Copy, PartialEq)]

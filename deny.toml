@@ -4,6 +4,7 @@ ignore = [
 	{ id = "RUSTSEC-2026-0192", reason = "ttf-parser is an unmaintained transitive dependency of fontdue; replacing the font stack is separate migration work." },
 	{ id = "RUSTSEC-2026-0194", reason = "Affected quick-xml releases are build dependencies of xcb and wayland-scanner and do not parse runtime input." },
 	{ id = "RUSTSEC-2026-0195", reason = "Affected quick-xml releases are build dependencies of xcb and wayland-scanner and do not parse runtime input." },
+	{ id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained and reaches the tree only through loom, which compio-executor depends on under cfg(loom) alone, so it is never built." },
 ]
 
 [licenses]

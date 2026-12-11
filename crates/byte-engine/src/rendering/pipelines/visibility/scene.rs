@@ -14,7 +14,7 @@ use utils::{StableVec, StableVecHandle};
 
 use super::geometry::encode_octahedral_unit_vector;
 use super::layout::{
-	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_LIGHTS, MAX_MESHLET_GROUPS, SHADOW_CASCADE_COUNT,
+	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_MESHLET_GROUPS, SHADOW_CASCADE_COUNT,
 	VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
@@ -190,7 +190,7 @@ pub struct InstanceCapacity {
 	pub instances: u32,
 	/// Work items for the task workgroups that cull meshlets, 32 to a workgroup. An instance takes one item per 32
 	/// meshlets of the detail level it draws, or one per meshlet when the level has 8 or fewer, so a scene of small
-	/// meshes needs up to 8 for each instance. At most [`MAX_MESHLET_GROUPS`], which the visibility IDs can address.
+	/// meshes needs up to 8 for each instance. At most `MAX_MESHLET_GROUPS`, which the visibility IDs can address.
 	pub meshlet_groups: u32,
 }
 

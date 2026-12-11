@@ -118,6 +118,11 @@ impl InspectedEntity {
 		self.entity.handle()
 	}
 
+	/// Returns the entity's name, the `name` property, or an empty string when it has none.
+	pub fn name(&self) -> &str {
+		self.property("name").and_then(|name| name.as_str()).unwrap_or_default()
+	}
+
 	/// Returns the Rust type names in their first-published order.
 	pub fn types(&self) -> &[&'static str] {
 		self.entity.types()
@@ -292,7 +297,7 @@ impl DefaultInspector {
 	/// Queues `value` for the system that owns `parameter` and returns the event that reports whether it was set.
 	///
 	/// The owning system applies it on a later tick. Follow the event's state through
-	/// [`Self::configuration_events`] or the `configuration` events of [`Self::wait_for_events`].
+	/// [`Self::configuration_events`] or the `configuration` events of `Self::wait_for_events`.
 	pub fn update_configuration(&self, parameter: &str, value: ConfigurationValue) -> ConfigurationEvent {
 		let id = self.configuration.update(parameter, value);
 		self.configuration.event(id).expect(

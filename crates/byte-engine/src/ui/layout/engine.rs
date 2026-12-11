@@ -212,7 +212,7 @@ impl<C: 'static> Engine<C> {
 	/// Measures text with `fonts` instead of a system font: the first is the default, and text picks another by name
 	/// with [`Properties::font`](crate::ui::Properties::font).
 	///
-	/// Give the UI render pass the same list, so layout and drawing agree on glyph sizes. See [`Fonts`].
+	/// Give the UI render pass the same list, so layout and drawing agree on glyph sizes. See [`crate::ui::Fonts`].
 	pub fn with_fonts(mut self, fonts: crate::ui::Fonts<'_>) -> Self {
 		self.text_system = TextSystem::with_fonts(fonts);
 		self

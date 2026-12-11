@@ -138,6 +138,7 @@ impl Generator {
 	///
 	/// GPU bake kernels use it on Metal and DX12, where they describe their bindings to GHI themselves. Shaders that
 	/// need their bindings use [`Self::lower`].
+	#[cfg(feature = "gpu-processing")]
 	pub(crate) fn lower_source(
 		&mut self,
 		shader_generation_settings: &ShaderGenerationSettings,

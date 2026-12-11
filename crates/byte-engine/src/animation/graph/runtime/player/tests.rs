@@ -88,7 +88,7 @@ fn player_returns_root_motion_and_removes_it_from_the_visual_pose() {
 	let switched = ready(player.advance(&mut graph, MediaTime::ZERO, run.id(), &mut pool));
 
 	assert_eq!(switched.root_motion.translation, math::Vector::zero());
-	assert_eq!(player.state(), Some(run.id().into()));
+	assert_eq!(player.state(), Some(run.id()));
 	assert_eq!(
 		ready(player.advance(&mut graph, MediaTime::from_millis(500), run.id(), &mut pool))
 			.root_motion
@@ -1145,7 +1145,7 @@ fn anytime_routes_redirect_a_blend_in_progress_from_the_pose_on_screen_and_root_
 				.x();
 			if frame_index == 10 {
 				if interruptible {
-					assert_eq!(player.state(), Some(run.id().into()));
+					assert_eq!(player.state(), Some(run.id()));
 					// The pose keeps moving from where it was shown, at most a few frames' travel of the fastest
 					// clip.
 					assert!(

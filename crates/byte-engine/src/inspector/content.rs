@@ -363,6 +363,8 @@ mod tests {
 		assert!(inspector.entities(None, None).is_empty());
 	}
 
+	// Installing an asset manager over a store is a development-build feature.
+	#[cfg(debug_assertions)]
 	#[test]
 	fn source_assets_are_listed_by_extension_read_as_bytes_and_written() {
 		let (inspector, _world) = inspector();

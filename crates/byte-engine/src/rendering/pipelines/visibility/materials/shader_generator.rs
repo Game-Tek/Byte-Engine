@@ -1082,8 +1082,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 	}
 
 	/// Claims the assembled shaders [`VisibilityFeatures::assembled_resources`] names that hold materials of the
-	/// generator's domain: for `World`, all but the [`IMPOSTOR_SHADERS`], and the impostor bake shader; for `Impostor`,
-	/// the opaque uber evaluation shaders and the [`IMPOSTOR_SHADERS`].
+	/// generator's domain: for `World`, all but the `IMPOSTOR_SHADERS`, and the impostor bake shader; for `Impostor`,
+	/// the opaque uber evaluation shaders and the `IMPOSTOR_SHADERS`.
 	fn assembles(&self, id: &str) -> bool {
 		let named = self.features.assembled_resources().contains(&id);
 		if self.impostors {
@@ -1095,7 +1095,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		}
 	}
 
-	/// Returns the [`evaluation_specializations`] for material evaluation, and the [`hit_specializations`] for the
+	/// Returns the `evaluation_specializations` for material evaluation, and the `hit_specializations` for the
 	/// closest-hit shader.
 	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
 		vec![
@@ -1125,8 +1125,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		Ok(query.eq("alpha_mode", alpha_mode.query_value()))
 	}
 
-	/// Keeps a material in the uber shader of its phase and kind, under the key [`uber_arm_key`] gives it, and a masked material in
-	/// both coverage shaders, under the key [`coverage_arm_key`] gives it.
+	/// Keeps a material in the uber shader of its phase and kind, under the key `uber_arm_key` gives it, and a masked material in
+	/// both coverage shaders, under the key `coverage_arm_key` gives it.
 	fn assembled_key(&self, id: &str, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
 		let shader = AssembledShader::of(id)?;
 		let static_values = material.static_values.iter().flatten().copied();
@@ -1157,8 +1157,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		})
 	}
 
-	/// Builds the uber material evaluation shader of the asset's phase, see [`VisibilityShaderGenerator::uber_program`],
-	/// or the coverage shader of the asset's pass, see [`VisibilityShaderGenerator::coverage_program`].
+	/// Builds the uber material evaluation shader of the asset's phase, see `VisibilityShaderGenerator::uber_program`,
+	/// or the coverage shader of the asset's pass, see `VisibilityShaderGenerator::coverage_program`.
 	fn generate_assembled<'a>(
 		&self,
 		id: &str,

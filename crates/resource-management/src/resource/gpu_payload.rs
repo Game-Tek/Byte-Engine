@@ -63,6 +63,10 @@ impl GpuPayloadBlock {
 	}
 
 	/// Encodes this block as one little-endian table entry.
+	#[cfg_attr(
+		not(all(target_os = "windows", feature = "gpu-processing")),
+		allow(dead_code, reason = "Only Windows bakes DirectStorage payloads.")
+	)]
 	fn to_bytes(self) -> [u8; BLOCK_ENTRY_SIZE] {
 		let mut bytes = [0; BLOCK_ENTRY_SIZE];
 		bytes[0..4].copy_from_slice(&self.mip_level.to_le_bytes());
@@ -92,6 +96,10 @@ impl GpuPayloadBlock {
 pub type GpuPayloadBlocks = SmallVec<[GpuPayloadBlock; 16]>;
 
 /// Encodes the payload header for `block_count` blocks.
+#[cfg_attr(
+	not(all(target_os = "windows", feature = "gpu-processing")),
+	allow(dead_code, reason = "Only Windows bakes DirectStorage payloads.")
+)]
 fn header_bytes(block_count: u32) -> [u8; HEADER_SIZE] {
 	let mut bytes = [0; HEADER_SIZE];
 	bytes[0..4].copy_from_slice(&MAGIC);
@@ -162,6 +170,7 @@ pub(crate) fn supports_format(format: crate::types::Formats) -> bool {
 
 /// Returns the texel rows one copy row spans: a 4x4 block row for a block-compressed format, one row otherwise.
 #[cfg(feature = "gpu-processing")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "Only Windows bakes DirectStorage payloads."))]
 fn texel_rows_per_copy_row(format: ghi::Formats) -> u32 {
 	if format.bc_bytes_per_block().is_some() { 4 } else { 1 }
 }
@@ -172,6 +181,7 @@ fn texel_rows_per_copy_row(format: ghi::Formats) -> u32 {
 /// Bands of a block-compressed format span whole 4x4 block rows, which D3D12 requires of a copy region that does not
 /// end at the image edge. A mip whose single row already exceeds the limit gets one row per band.
 #[cfg(feature = "gpu-processing")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "Only Windows bakes DirectStorage payloads."))]
 pub(crate) fn band_height(format: ghi::Formats, extent: utils::Extent, maximum_block_size: usize) -> Option<u32> {
 	let (bytes_per_row, ..) = format.copy_layout(extent)?;
 	let row_pitch = bytes_per_row.checked_next_multiple_of(ghi::TEXTURE_COPY_PITCH_ALIGNMENT)?;

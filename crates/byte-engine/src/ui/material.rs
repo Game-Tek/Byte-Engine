@@ -77,7 +77,7 @@ const UI_SURFACE_INPUTS: [&str; 2] = ["base_color", "opacity"];
 /// The `UiShaderGenerator` struct turns the BEMX graphs of [`UI_DOMAIN`] materials into UI material fragment shaders.
 ///
 /// Install it for the `UI` domain with
-/// [`AssetManager::set_program_generator`](resource_management::asset::AssetManager::set_program_generator), as
+/// [`AssetManager::set_program_generator`](resource_management::asset::manager::AssetManager::set_program_generator), as
 /// `configure_default_baking` does. The UI render
 /// pass then requests each material's shader as the fragment stage of the UI material pipeline.
 #[derive(Clone, Copy, Debug, Default)]

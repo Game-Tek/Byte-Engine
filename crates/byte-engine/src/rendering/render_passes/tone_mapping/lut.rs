@@ -82,7 +82,7 @@ impl Entity for LutPass {}
 /// The `LutGrading` struct registers one LUT workflow with the prepared LUT every sink's [`LutPass`] uploads its own copy
 /// of.
 ///
-/// Register it with `crate::rendering::Renderer::add_pixel_step` and [`LutWorkflow::pipeline_id`], or with
+/// Register it with `crate::rendering::Renderer::add_pixel_step` and `LutWorkflow::pipeline_id`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_lut_render_pass` or a color-grading setup function.
 pub struct LutGrading {
 	pub workflow: LutWorkflow,

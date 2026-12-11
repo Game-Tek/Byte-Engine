@@ -91,7 +91,7 @@ impl From<GpuWorkerError> for GPUMipError {
 /// onto an asynchronous ring-buffered GPU worker.
 ///
 /// Install it on the image processor as [`crate::resources::image::mips::MipGenerator::Gpu`]. Callers acquire an
-/// [`UploadLease`] via [`Self::acquire_upload`] to decode or write RGBA8 base-level pixels directly into mapped GPU
+/// `UploadLease` via `Self::acquire_upload` to decode or write RGBA8 base-level pixels directly into mapped GPU
 /// upload memory, then submit the lease without extra copies. GPU slots are released as soon as readback completes,
 /// never held across disk I/O or LZ4 compression.
 pub struct MaterialMipGenerator {

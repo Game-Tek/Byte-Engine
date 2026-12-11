@@ -166,7 +166,7 @@ pub struct Button {
 
 impl Button {
 	/// Waits for the next click, lighting the button while the pointer is over it. It can wait in a `select!` beside
-	/// [`Panel::render`].
+	/// [`crate::ui::Context::render`].
 	pub fn clicked(&mut self) -> impl FusedFuture<Output = ()> + '_ {
 		async move {
 			loop {

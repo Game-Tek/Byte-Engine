@@ -17,8 +17,8 @@ use crate::{SerializableResource, resource::storage_backend::Query};
 pub enum BakeInput {
 	/// A source file, a sidecar, or a directory default, read or only checked for existence.
 	Source { id: String, version: AssetVersion },
-	/// A stored resource of another bake. The fingerprint is [`resource_fingerprint`] of what the bake read, or
-	/// [`MISSING_RESOURCE`] when the dependency was absent or failed to bake.
+	/// A stored resource of another bake. The fingerprint is `resource_fingerprint` of what the bake read, or
+	/// `MISSING_RESOURCE` when the dependency was absent or failed to bake.
 	Resource { id: String, fingerprint: u64 },
 	/// The stored resources a query matched: its class and its property-equals-value predicates.
 	Query {

@@ -1,6 +1,6 @@
 //! Decodes video files into frames, for baking flipbooks.
 //!
-//! A track whose frames are whole PNG images decodes on every platform: [`quicktime`] locates each frame in the file
+//! A track whose frames are whole PNG images decodes on every platform: `quicktime` locates each frame in the file
 //! and the `image` crate decodes it. Every other codec decodes with the platform's own media framework. macOS decodes
 //! through AVFoundation, which uses VideoToolbox and the media engine where the codec allows. Windows decodes through
 //! Media Foundation with hardware transforms enabled. Other platforms decode only PNG tracks. The supported codecs are

@@ -143,6 +143,7 @@ impl Counters {
 	}
 
 	/// Returns what `counter` measures.
+	#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "Only the DX12 backend uses it."))]
 	pub(crate) fn kind(&self, counter: CounterHandle) -> CounterKind {
 		self.validate(counter);
 		self.kinds[counter.index() as usize]
@@ -232,6 +233,7 @@ impl Counters {
 	///
 	/// `read` returns what a slot holds, or `None` when the GPU never resolved it. Every statistics counter the frame
 	/// didn't end reads `None` afterwards.
+	#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "Only the DX12 backend uses it."))]
 	pub(crate) fn resolve_statistics(&mut self, sequence_index: u8, read: impl Fn(u32) -> Option<PipelineStatistics>) {
 		self.statistics.fill(None);
 		let sequence = &mut self.sequences[sequence_index as usize];

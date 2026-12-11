@@ -315,6 +315,9 @@ impl SceneAccelerationStructures {
 		primitives: &[TracedPrimitive],
 		alpha_mode: impl Fn(u32) -> &'m AlphaMode,
 	) -> &[u32] {
+		if self.geometries.is_empty() {
+			return &self.record_materials;
+		}
 		for primitive in primitives {
 			if let Some(geometries) = self.geometries.remove(&primitive.mesh) {
 				self.create_bottom_level(frame, primitive.mesh, &geometries, &alpha_mode);
@@ -350,7 +353,10 @@ impl SceneAccelerationStructures {
 			builds.push(bottom_level.structure);
 		}
 
-		let mut placed = bumpalo::collections::Vec::with_capacity_in(self.instances as usize, frame_allocator);
+		let mut placed = bumpalo::collections::Vec::with_capacity_in(
+			primitives.len().min(self.instances as usize),
+			frame_allocator,
+		);
 		let records = frame.map(self.geometry_records);
 		place_instances(primitives, &self.bottom_levels, &mut placed, records);
 		let instances = bumpalo::collections::Vec::from_iter_in(

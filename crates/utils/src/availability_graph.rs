@@ -243,11 +243,14 @@ impl<K: Eq + Hash> AvailabilityGraph<K> {
 			.live_node_index(dependency)
 			.ok_or(AvailabilityGraphError::UnknownDependency)? as u32;
 
-		if dependent_index == dependency_index || self.has_path(dependent_index, dependency_index) {
+		if dependent_index == dependency_index {
 			return Err(AvailabilityGraphError::Cycle);
 		}
 		if self.relationship_exists(dependent_index, dependency_index) {
 			return Ok(false);
+		}
+		if self.nodes[dependent_index as usize].first_dependent != NONE && self.has_path(dependent_index, dependency_index) {
+			return Err(AvailabilityGraphError::Cycle);
 		}
 
 		self.insert_edge(dependency_index, dependent_index);

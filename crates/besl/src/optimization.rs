@@ -29,12 +29,13 @@ pub fn optimize(program: &mut Program, main_function_node: &NodeId) -> Optimizat
 	let functions = program.reachable_functions(*main_function_node);
 	let mut report = OptimizationReport::default();
 
-	loop {
-		let mut changed = false;
-		for function in &functions {
-			changed |= cull_unreachable_statements(program, function, &mut report);
-		}
+	// Deleting unused local declarations cannot introduce new block terminators, so unreachable statements only need
+	// to be culled once before the fixed-point dead-local loop.
+	for function in &functions {
+		cull_unreachable_statements(program, function, &mut report);
+	}
 
+	loop {
 		let mut effects = EffectAnalysis::new(program);
 		let mut removals = NodeSet::for_program(program);
 		for function in &functions {
@@ -42,10 +43,7 @@ pub fn optimize(program: &mut Program, main_function_node: &NodeId) -> Optimizat
 		}
 
 		if removals.is_empty() {
-			if !changed {
-				break;
-			}
-			continue;
+			break;
 		}
 
 		for function in &functions {

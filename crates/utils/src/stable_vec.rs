@@ -164,7 +164,8 @@ impl<T, A: Allocator> StableVec<T, A> {
 
 	/// Collects an iterator into a new `StableVec` backed by `allocator`.
 	pub fn from_iter_in<I: IntoIterator<Item = T>>(iter: I, allocator: A) -> Self {
-		let mut values = Self::new_in(allocator);
+		let iter = iter.into_iter();
+		let mut values = Self::with_capacity_in(iter.size_hint().0, allocator);
 
 		for value in iter {
 			values.push(value);

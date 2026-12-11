@@ -1263,9 +1263,10 @@ impl VisibilityPipelineManager {
 	fn adopt_scene_updates(&mut self, transforms: &ShownTransforms) {
 		// Whether anything the instances are rebuilt from changed.
 		let mut changed = false;
+		// Skinned instances stay in `self.deformed` and read their poses every frame in `deform_instances`, so a pose
+		// update does not require rebuilding the scene's instance list.
 		while let Some(message) = self.pose_listener.read() {
 			self.scene.write_skinned_pose(message.handle(), message.global_matrices());
-			changed = true;
 		}
 		while let Some(message) = self.material_parameter_listener.read() {
 			self.material_parameters.receive(message);

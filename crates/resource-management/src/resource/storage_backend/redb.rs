@@ -866,11 +866,16 @@ impl ReDBStorageBackend {
 		let mut last_key = None;
 		let mut has_more = false;
 
-		for entry in index_table.iter().map_err(|_| QueryError::StorageFailure)? {
+		let start_key = match cursor {
+			Some(cursor) if cursor > prefix => cursor,
+			_ => prefix,
+		};
+
+		for entry in index_table.range(start_key..).map_err(|_| QueryError::StorageFailure)? {
 			let entry = entry.map_err(|_| QueryError::StorageFailure)?;
 			let key = entry.0.value();
 			if !key.starts_with(prefix) {
-				continue;
+				break;
 			}
 
 			if let Some(cursor) = cursor

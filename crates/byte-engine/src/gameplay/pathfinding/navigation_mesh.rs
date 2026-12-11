@@ -353,8 +353,14 @@ impl<Space> NavigationMesh<Space> {
 		// fallback for a point the mesh does not cover.
 		self.boundary
 			.iter()
-			.map(|&(from, to)| closest_point_on_segment_xz(point, self.vertices[from as usize], self.vertices[to as usize]))
-			.min_by(|first, second| distance_xz(*first, point).total_cmp(&distance_xz(*second, point)))
+			.map(|&(from, to)| {
+				let closest = closest_point_on_segment_xz(point, self.vertices[from as usize], self.vertices[to as usize]);
+				let dx = closest.x() - point.x();
+				let dz = closest.z() - point.z();
+				(closest, dx * dx + dz * dz)
+			})
+			.min_by(|first, second| first.1.total_cmp(&second.1))
+			.map(|(closest, _)| closest)
 	}
 
 	/// Finds and string-pulls a path between two points projected onto the mesh.

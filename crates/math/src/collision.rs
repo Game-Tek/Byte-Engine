@@ -170,8 +170,9 @@ pub fn ray_aabb_intersection<Space>(ray: &Ray<Space>, aabb: &AABB<Space>) -> Opt
 			continue;
 		}
 
-		let first = (min - origin) / direction;
-		let second = (max - origin) / direction;
+		let inv_direction = direction.recip();
+		let first = (min - origin) * inv_direction;
+		let second = (max - origin) * inv_direction;
 		entry = entry.max(first.min(second));
 		exit = exit.min(first.max(second));
 	}
@@ -199,8 +200,9 @@ pub fn sphere_vs_sphere<Space>(sphere_a: &Sphere<Space>, sphere_b: &Sphere<Space
 	}
 
 	// Coincident centers have no geometric normal, so use a stable axis instead of producing NaNs.
-	let normal = offset.normalized().unwrap_or_else(|_| UnitVector::x_axis());
-	let distance = distance_squared.sqrt();
+	let (normal, distance) = offset
+		.normalize_with_length()
+		.unwrap_or_else(|_| (UnitVector::x_axis(), distance_squared.sqrt()));
 	Some(Intersection {
 		normal,
 		depth: (radius_sum - distance).max(0.0),
@@ -271,8 +273,7 @@ pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Opti
 		return None;
 	}
 
-	if let Ok(normal) = toward_box.normalized() {
-		let distance = distance_squared.sqrt();
+	if let Ok((normal, distance)) = toward_box.normalize_with_length() {
 		return Some(Intersection {
 			normal,
 			depth: sphere.radius() - distance,

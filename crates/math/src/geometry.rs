@@ -316,10 +316,21 @@ pub fn split_convex_polygon_xz<Space>(
 	let mut reaches_left = false;
 	let mut reaches_right = false;
 
+	let Some(&first) = polygon.first() else {
+		return;
+	};
+	let inv_length = 1.0 / distance_xz(start, end);
+	let first_distance = signed_area_xz(start, end, first) * inv_length;
+	let mut current_distance = first_distance;
+
 	for (index, &current) in polygon.iter().enumerate() {
-		let next = polygon[(index + 1) % polygon.len()];
-		let current_distance = signed_distance_to_line_xz(current, start, end);
-		let next_distance = signed_distance_to_line_xz(next, start, end);
+		let next_index = index + 1;
+		let (next, next_distance) = if next_index < polygon.len() {
+			let next = polygon[next_index];
+			(next, signed_area_xz(start, end, next) * inv_length)
+		} else {
+			(first, first_distance)
+		};
 
 		if current_distance >= -tolerance {
 			left.push(current);
@@ -340,6 +351,7 @@ pub fn split_convex_polygon_xz<Space>(
 			left.push(crossing);
 			right.push(crossing);
 		}
+		current_distance = next_distance;
 	}
 
 	if !reaches_left {
@@ -406,6 +418,13 @@ impl<Space> Vector<Space> {
 	/// measuring the vector again and remains accurate for finite vectors that would overflow or
 	/// underflow during an unscaled length calculation.
 	pub fn normalize_with_length(self) -> Result<(UnitVector<Space>, f32), NormalizationError> {
+		// Mirror `orientation::normalize`: a squared length well inside the `f32` range avoids overflow/underflow and
+		// takes one square root + reciprocal instead of `scaled_normalize`'s six divisions.
+		let length_squared = self.length_squared();
+		if (1.0e-20..=1.0e20).contains(&length_squared) {
+			let length = length_squared.sqrt();
+			return Ok((UnitVector::unchecked(self.value * length.recip()), length));
+		}
 		let components = self.to_array();
 		if !components.iter().all(|component| component.is_finite()) {
 			return Err(NormalizationError::NonFinite);

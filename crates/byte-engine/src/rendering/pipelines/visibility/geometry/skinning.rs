@@ -120,24 +120,31 @@ impl SkinningPass {
 		dispatches: &[SkinningDispatch],
 		pipeline: ghi::PipelineHandle,
 	) {
-		use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+		use ghi::submission::command_buffer::{
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
+			CommonCommandBufferMode as _,
+		};
 
 		if dispatches.is_empty() {
 			return;
 		}
-		let c = c.bind_compute_pipeline(pipeline);
-		c.bind_descriptor_sets(&[self.descriptor_set]);
-		for dispatch in dispatches.iter().filter(|dispatch| dispatch.vertex_count != 0) {
-			debug_assert!(
-				(dispatch.palette_base + dispatch.palette_count) as usize <= MAX_SKINNING_MATRICES,
-				"Skinning dispatch range exceeds its buffer. The most likely cause is corrupted primitive or skin metadata."
-			);
-			c.write_push_constant(0, *dispatch);
-			c.dispatch(ghi::DispatchExtent::new(
-				Extent::line(dispatch.vertex_count),
-				Extent::line(WORKGROUP_SIZE),
-			));
-		}
+		// Each skinned primitive writes a disjoint range of the deformed vertex buffers, so dispatches can overlap
+		// instead of serializing behind per-primitive compute barriers.
+		c.unordered(|c| {
+			let c = c.bind_compute_pipeline(pipeline);
+			c.bind_descriptor_sets(&[self.descriptor_set]);
+			for dispatch in dispatches.iter().filter(|dispatch| dispatch.vertex_count != 0) {
+				debug_assert!(
+					(dispatch.palette_base + dispatch.palette_count) as usize <= MAX_SKINNING_MATRICES,
+					"Skinning dispatch range exceeds its buffer. The most likely cause is corrupted primitive or skin metadata."
+				);
+				c.write_push_constant(0, *dispatch);
+				c.dispatch(ghi::DispatchExtent::new(
+					Extent::line(dispatch.vertex_count),
+					Extent::line(WORKGROUP_SIZE),
+				));
+			}
+		});
 	}
 }
 

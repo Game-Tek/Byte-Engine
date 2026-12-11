@@ -462,7 +462,7 @@ pub(super) fn tile_indirect_diffuse_reads_what_the_images_hold() {
 					nodes.push(Node::push_constant(vec![Node::member("indirect_diffuse", "u32")]));
 					nodes.extend(screen_space_indirect_diffuse_scope(uber));
 					nodes.push(results_binding(
-						vec![Node::member("indirect", &format!("vec4f[{}]", full * full))],
+						vec![Node::member("indirect", format!("vec4f[{}]", full * full))],
 						0,
 					));
 					nodes

@@ -144,7 +144,7 @@ impl Gym {
 	/// entity of the gym, or places no mesh or prefab.
 	pub(crate) fn pick(&self, entity: Handle) -> Option<Pick> {
 		let offset = entity.id().checked_sub(self.spawned.root.id() + 1)?;
-		let spawn = self.spawned.loaded.placer(u32::try_from(offset).ok()?)?;
+		let spawn = self.spawned.loaded.placer(offset)?;
 		let source = self.entities.get(*self.spawned.order.get(spawn as usize)?)?;
 		asset(source)
 	}

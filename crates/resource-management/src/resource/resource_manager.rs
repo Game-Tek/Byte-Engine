@@ -595,18 +595,13 @@ impl super::ReadStorageBackend for RemoteReads {
 			.unwrap_or_else(|| Err(SERVER_GONE.to_string()))
 	}
 
-	fn read<'a>(
-		&'a self,
-		id: ResourceId<'a>,
-	) -> impl std::future::Future<Output = Option<(SerializableResource, MultiResourceReader)>> + 'a {
-		async move {
-			self.ask(|reply| StoreRequest::Read {
-				id: id.as_ref().to_owned(),
-				reply,
-			})
-			.await
-			.flatten()
-		}
+	async fn read<'a>(&'a self, id: ResourceId<'a>) -> Option<(SerializableResource, MultiResourceReader)> {
+		self.ask(|reply| StoreRequest::Read {
+			id: id.as_ref().to_owned(),
+			reply,
+		})
+		.await
+		.flatten()
 	}
 
 	async fn query(&self, query: Query) -> Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError> {

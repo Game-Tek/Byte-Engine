@@ -362,13 +362,10 @@ impl Editor {
 				continue;
 			};
 			let resource = self.resources.iter().position(|resource| resource.id == Some(id));
-			match (event, resource) {
-				// The application closed the window already; the editor lets go of what drew in it.
-				(Events::Close, Some(index)) => {
-					let resource = self.resources.remove(index);
-					self.release(&resource);
-				}
-				_ => {}
+			// The application closed the window already; the editor lets go of what drew in it.
+			if let (Events::Close, Some(index)) = (event, resource) {
+				let resource = self.resources.remove(index);
+				self.release(&resource);
 			}
 		}
 

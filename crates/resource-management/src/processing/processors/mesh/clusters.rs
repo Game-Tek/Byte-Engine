@@ -35,6 +35,7 @@ pub fn cluster_placements(positions: &[[f32; 3]], capacity: usize) -> (Vec<u32>,
 	let mut order: Vec<u32> = (0..positions.len() as u32).collect();
 	let mut clusters = Vec::with_capacity(positions.len().div_ceil(capacity));
 	// Ranges still to split, which stands in for recursion.
+	#[expect(clippy::single_range_in_vec_init, reason = "a stack of ranges that starts with the whole order")]
 	let mut pending = vec![0..order.len()];
 	while let Some(range) = pending.pop() {
 		if range.is_empty() {
@@ -124,6 +125,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(clippy::single_range_in_vec_init, reason = "one cluster that spans every placement")]
 	fn placements_that_fit_one_group_stay_together() {
 		let positions = [[0.0; 3], [5.0, 0.0, 0.0], [9.0, 0.0, 0.0]];
 
@@ -134,6 +136,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(clippy::single_range_in_vec_init, reason = "one cluster that spans every placement")]
 	fn a_group_lists_its_placements_with_neighbors_next_to_each_other() {
 		// Two tight pairs far apart, given interleaved.
 		let positions = [[0.0; 3], [100.0, 0.0, 100.0], [1.0, 0.0, 0.0], [101.0, 0.0, 100.0]];

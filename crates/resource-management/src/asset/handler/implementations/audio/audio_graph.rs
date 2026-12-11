@@ -247,7 +247,7 @@ impl Baker<'_> {
 			Function::Graph(resource_id) => AudioGraphNode::Graph {
 				resource_id: resource_id.to_string(),
 			},
-			Function::Select(_, entries) if entries.is_empty() => {
+			Function::Select(_, []) => {
 				return Err(format!(
 					"The most likely cause is that {location} selects from an empty array. List at least one node."
 				));

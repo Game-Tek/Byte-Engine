@@ -546,7 +546,7 @@ fn downsample_rgba8_srgb(source_width: u32, source_height: u32, source: &[u8], d
 
 	for (y, destination_row) in destination.chunks_exact_mut(destination_width * 4).enumerate() {
 		let (row0, row1) = footprint_rows(source, source_width * 4, source_height, y);
-		for (x, texel) in destination_row.chunks_exact_mut(4).enumerate() {
+		for (x, texel) in destination_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
 			let at = x * 8;
 			let (a, b) = (&row0[at..at + 4], &row0[at + next_column..at + next_column + 4]);
 			let (c, d) = (&row1[at..at + 4], &row1[at + next_column..at + next_column + 4]);

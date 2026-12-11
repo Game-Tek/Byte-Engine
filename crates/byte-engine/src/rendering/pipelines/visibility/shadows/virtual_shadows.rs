@@ -165,7 +165,8 @@ impl VirtualShadowLevels {
 	) -> Option<View> {
 		let receiver_view = if camera_view.y_fov() > math::Degrees::new(0.0) {
 			let far = camera_view.far().min(shadow_distance);
-			if !(far > camera_view.near()) {
+			// A NaN range leaves nothing to shadow either.
+			if far.partial_cmp(&camera_view.near()) != Some(std::cmp::Ordering::Greater) {
 				return None;
 			}
 			camera_view.from_from_z_planes(camera_view.near(), far)

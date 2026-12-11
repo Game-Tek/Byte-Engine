@@ -79,7 +79,7 @@ impl GpuPayloadBlock {
 	}
 
 	/// Decodes one little-endian table entry.
-	fn from_bytes(bytes: &[u8]) -> Self {
+	fn from_bytes(bytes: &[u8; BLOCK_ENTRY_SIZE]) -> Self {
 		let u32_at = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
 		Self {
 			mip_level: u32_at(0),
@@ -146,7 +146,9 @@ pub(crate) fn parse_blocks(table: &[u8], block_count: usize, file_size: u64) -> 
 		return Err(INVALID_BLOCK);
 	}
 	table
-		.chunks_exact(BLOCK_ENTRY_SIZE)
+		.as_chunks::<BLOCK_ENTRY_SIZE>()
+		.0
+		.iter()
 		.map(GpuPayloadBlock::from_bytes)
 		.map(|block| {
 			let stored_end = block.stored_offset.checked_add(u64::from(block.stored_size));

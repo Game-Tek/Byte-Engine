@@ -87,6 +87,7 @@ impl Surface {
 }
 
 /// The `ActiveEncoder` enum holds the one native encoder a recording writes into at a time.
+#[expect(clippy::large_enum_variant, reason = "one encoder lives per recording; boxing the render pass would allocate on every pass")]
 enum ActiveEncoder {
 	/// Records dispatches and copies until another kind of command needs another encoder.
 	Compute(Retained<ProtocolObject<dyn mtl::MTL4ComputeCommandEncoder>>),

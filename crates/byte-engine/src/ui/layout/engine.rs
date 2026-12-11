@@ -448,7 +448,7 @@ impl<C: 'static> Engine<C> {
 					if !covered {
 						update_visual_subtree(
 							index,
-							&tree,
+							tree,
 							&self.placement,
 							&self.placement_indices,
 							&mut self.transforms,
@@ -466,7 +466,7 @@ impl<C: 'static> Engine<C> {
 				// A replayed layout draws still, so boxes visual edits recorded before it start no motion.
 				self.moved_generation += 1;
 				placed = layout_elements(
-					&tree,
+					tree,
 					size,
 					&mut self.text_system,
 					self.text_scale,
@@ -486,7 +486,7 @@ impl<C: 'static> Engine<C> {
 					if tree.parent(index).is_none() {
 						update_visual_subtree(
 							index,
-							&tree,
+							tree,
 							&self.placement,
 							&self.placement_indices,
 							&mut self.transforms,
@@ -536,7 +536,7 @@ impl<C: 'static> Engine<C> {
 							&& refresh_hit_entries(
 								&self.dirty,
 								elements,
-								&tree,
+								tree,
 								&self.visual_state,
 								&self.placement_indices,
 								&self.hit_offsets,
@@ -546,7 +546,7 @@ impl<C: 'static> Engine<C> {
 							)
 					});
 				let hit = (!refreshed)
-					.then(|| clipped_hit_elements(elements, &tree, &self.visual_state, &mut self.hit_curves, frame_allocator));
+					.then(|| clipped_hit_elements(elements, tree, &self.visual_state, &mut self.hit_curves, frame_allocator));
 				// A stable topology keeps IDs and layout order, so update only changed bounds.
 				// Structural edits also advance the clip revision (`TreeRevisions::clip`), including removal and remount of the same ID.
 				if let Some(previous) = self
@@ -1109,7 +1109,7 @@ impl<C: 'static> Engine<C> {
 				.get(index)
 				.map(|transform| transform.rotation)
 				.filter(|rotation| !rotation.is_identity());
-			let opacity = effective_opacity(index, &tree, &mut self.visual_state);
+			let opacity = effective_opacity(index, tree, &mut self.visual_state);
 			let style = &retained_element.style;
 			// Curves stroke outward from their path; rectangles stroke inward.
 			let outset = match &retained_element.primitive {

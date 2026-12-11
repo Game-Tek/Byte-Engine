@@ -773,7 +773,7 @@ mod hud {
 	}
 
 	// Keep the HUD as one component, as games write it: build every widget, then present game state each frame.
-	#[allow(clippy::too_many_lines)]
+	#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 	async fn hud(ctx: &mut EvaluationContext<Model>) {
 		let mut root = ctx.element("root").container(|c| c).await;
 
@@ -1101,6 +1101,8 @@ mod leaderboard {
 		}
 	}
 
+	// Keep the board as one component, as games write it: build the table, then present each frame's rows.
+	#[allow(clippy::cognitive_complexity)]
 	async fn board(ctx: &mut EvaluationContext<Model>) {
 		let rows = ctx.with(|c| c.rows).await;
 		let mut table = ctx
@@ -1315,13 +1317,15 @@ mod board {
 	}
 
 	/// Cards are flow children of their column; a grabbed card is lifted to the root and follows the pointer.
+	// Keep the board as one component, as games write it: build the columns, then follow the dragged card.
+	#[allow(clippy::cognitive_complexity)]
 	async fn board(ctx: &mut EvaluationContext<Model>) {
 		let mut root = ctx.element("root").container(|c| c.style(fill(0.05, 0.06, 0.08, 1.0))).await;
 		let root_id = root.id();
 		let mut columns = Vec::with_capacity(COLUMNS.len());
-		for index in 0..COLUMNS.len() {
+		for (index, name) in COLUMNS.into_iter().enumerate() {
 			let mut column = root
-				.element(COLUMNS[index])
+				.element(name)
 				.container(|c| {
 					c.absolute_position(160.0 + index as f32 * (COLUMN_WIDTH + COLUMN_GAP), BOARD_TOP)
 						.width(COLUMN_WIDTH.into())
@@ -1332,7 +1336,7 @@ mod board {
 						.style(panel(0.08, 0.09, 0.1))
 				})
 				.await;
-			cell(&mut column, ("cell", 13usize), COLUMN_WIDTH, 44.0, COLUMNS[index], |t| {
+			cell(&mut column, ("cell", 13usize), COLUMN_WIDTH, 44.0, name, |t| {
 				t.font_size(16.0).style(text_color())
 			})
 			.await;

@@ -90,7 +90,8 @@ pub fn optical_shift<'a>(layers: impl IntoIterator<Item = (&'a [VectorSegment], 
 		];
 	}
 	let span = (extent[2] - extent[0]).max(extent[3] - extent[1]);
-	if !(span > 0.0) {
+	// A NaN span has no extent either.
+	if span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
 		return None;
 	}
 	let tolerance = span * FLATTENING_TOLERANCE;
@@ -166,7 +167,8 @@ fn shift_of(ink: &Ink) -> Option<[f32; 2]> {
 	}
 	// An area this small against the bounds is rounding, such as a contour traced forward and back.
 	let extent = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
-	if !(area.abs() > extent * 1e-6) {
+	// A NaN area or extent counts as rounding too.
+	if area.abs().partial_cmp(&(extent * 1e-6)) != Some(std::cmp::Ordering::Greater) {
 		return None;
 	}
 	let centroid = [moment_x / area, moment_y / area];

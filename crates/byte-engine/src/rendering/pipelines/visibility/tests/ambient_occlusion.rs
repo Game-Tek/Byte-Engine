@@ -777,7 +777,9 @@ impl CortaoFixture {
 		}
 		// The bent normal table holds signed normalized bytes, which a read returns as -1 through 1.
 		let bent_normals: Vec<[f32; 4]> = bent_normal_lookup_table()
-			.chunks_exact(2)
+			.as_chunks::<2>()
+			.0
+			.iter()
 			.map(|texel| [f32::from(texel[0] as i8) / 127.0, f32::from(texel[1] as i8) / 127.0, 0.0, 1.0])
 			.collect();
 		Self {

@@ -789,13 +789,13 @@ pub(super) fn mesh_work_keeps_instance_order_across_a_long_phase() {
 	let (chunks, rest) = items.split_at(130);
 	let (shared, transparent) = rest.split_at(192);
 	let item = |instance, index| MeshDispatchWorkItem::new(instance, index).packed;
-	for (group, chunks) in chunks.chunks_exact(2).enumerate() {
+	for (group, chunks) in chunks.as_chunks::<2>().0.iter().enumerate() {
 		let instance = (group * 32) as u32;
-		assert_eq!(chunks, [item(instance, 0), item(instance, 1)]);
+		assert_eq!(*chunks, [item(instance, 0), item(instance, 1)]);
 	}
-	for (group, shared) in shared.chunks_exact(3).enumerate() {
+	for (group, shared) in shared.as_chunks::<3>().0.iter().enumerate() {
 		let instance = (group * 32 + 1) as u32;
-		assert_eq!(shared, [item(instance, 0), item(instance, 1), item(instance, 2)]);
+		assert_eq!(*shared, [item(instance, 0), item(instance, 1), item(instance, 2)]);
 	}
 	assert_eq!(transparent[0], item(masked.len() as u32, 0));
 	assert_eq!(transparent[1..], [MeshDispatchWorkItem::EMPTY.packed; 31]);

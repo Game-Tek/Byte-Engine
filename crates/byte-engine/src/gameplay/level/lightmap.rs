@@ -356,7 +356,7 @@ mod tests {
 		let (level, payload, _) = bake_level(LEVEL.as_bytes()).expect("the test level should bake");
 
 		let scene =
-			collect_level("arena.lightmap.bead", level.clone(), payload.clone()).expect("the level should be collected");
+			collect_level("arena.lightmap.bead", level, payload).expect("the level should be collected");
 
 		assert_eq!(scene.holder, 3);
 		assert_eq!(scene.lights.len(), 1);

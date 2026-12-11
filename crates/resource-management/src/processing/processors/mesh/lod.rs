@@ -435,7 +435,7 @@ mod tests {
 			}
 		}
 		// A coarser level drops every other quad, so the two lists differ.
-		let level = full.chunks_exact(6).step_by(2).flatten().copied().collect::<Vec<_>>();
+		let level = full.as_chunks::<6>().0.iter().step_by(2).flatten().copied().collect::<Vec<_>>();
 		let brute_one_way = |from: &[u32], to: &[u32]| {
 			let mut seen = vec![false; positions.len()];
 			let mut farthest = 0.0f32;
@@ -443,7 +443,9 @@ mod tests {
 				if !std::mem::replace(&mut seen[vertex as usize], true) {
 					let point = positions[vertex as usize];
 					let nearest = to
-						.chunks_exact(3)
+						.as_chunks::<3>()
+						.0
+						.iter()
 						.map(|triangle| {
 							let corners = [triangle[0] as usize, triangle[1] as usize, triangle[2] as usize]
 								.map(|vertex| positions[vertex]);

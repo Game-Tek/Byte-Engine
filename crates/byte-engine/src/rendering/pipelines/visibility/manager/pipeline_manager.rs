@@ -247,9 +247,11 @@ impl PipelineManager for VisibilityPipelineManager {
 		let shadow_work = ShadowWork {
 			suns: shadows.suns.clone(),
 			cascade_resolution: self.settings.directional_shadow_map_resolution,
-			receiver_fit: (self.settings.cascade_fitting == CascadeFitting::Receivers)
-				.then_some(cascades)
-				.unwrap_or_default(),
+			receiver_fit: if self.settings.cascade_fitting == CascadeFitting::Receivers {
+				cascades
+			} else {
+				Default::default()
+			},
 			drawn_cascades: shadow_states.drawn_cascades(shadows.layout().suns),
 			layout: self.shadow_layout,
 			draws: shadow_draws,

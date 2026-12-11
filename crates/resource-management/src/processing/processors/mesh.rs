@@ -712,7 +712,7 @@ mod tests {
 				.any(|stream| stream.stream_type == Streams::Vertices(VertexSemantics::LightmapUV))
 		};
 		let layout = vec![VertexComponent::canonical(VertexSemantics::Position)];
-		let without = process(layout.clone(), &[TestPrimitive::wavy_grid(4)], None, Vec::new()).unwrap();
+		let without = process(layout, &[TestPrimitive::wavy_grid(4)], None, Vec::new()).unwrap();
 		assert!(!has_lightmap_uvs(&without));
 
 		let grid = TestPrimitive::wavy_grid(4);

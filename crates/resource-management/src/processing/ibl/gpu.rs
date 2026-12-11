@@ -648,7 +648,7 @@ mod tests {
 		let link = || besl::compile_to_besl(ENVIRONMENT_KERNEL, besl::Program::new(&builtins)).unwrap();
 		let settings = crate::shader::ShaderGenerationSettings::compute(Extent::line(super::KERNEL_WORKGROUP_SIZE));
 		let mut program = link();
-		crate::shader::besl::backends::validate_stage(settings.stage, "environment", &mut program).unwrap();
+		crate::shader::besl::backends::validate_stage(settings.stage, "environment", &program).unwrap();
 		let main = program.get_main().unwrap();
 		glsl::Generator::new(&mut program).generate(&settings, &main).unwrap();
 		let mut program = link();

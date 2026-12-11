@@ -65,7 +65,7 @@ impl ChannelPacking {
 	/// them.
 	fn pack_in_place<const SAMPLE: usize>(self, data: &mut [u8]) {
 		let [first, second] = self.source_channels;
-		for texel in data.as_chunks_mut::<SAMPLE>().0.chunks_exact_mut(4) {
+		for texel in data.as_chunks_mut::<SAMPLE>().0.as_chunks_mut::<4>().0 {
 			// Both samples are read before either is written, so any channel pair moves correctly.
 			[texel[0], texel[1]] = [texel[first], texel[second]];
 		}
@@ -963,7 +963,7 @@ mod tests {
 
 	/// Returns the share of an RGBA8 level's texels whose first channel reaches a cutoff of 0.5.
 	fn coverage(level: &[u8]) -> f64 {
-		let passing = level.chunks_exact(4).filter(|texel| texel[0] >= 128).count();
+		let passing = level.as_chunks::<4>().0.iter().filter(|texel| texel[0] >= 128).count();
 		passing as f64 / (level.len() / 4) as f64
 	}
 
@@ -1020,7 +1020,9 @@ mod tests {
 		assert_eq!(kept[..pixels.len()], pixels[..]);
 		let other_channels = |chain: &[u8]| {
 			chain
-				.chunks_exact(4)
+				.as_chunks::<4>()
+				.0
+				.iter()
 				.map(|texel| [texel[1], texel[2], texel[3]])
 				.collect::<Vec<_>>()
 		};

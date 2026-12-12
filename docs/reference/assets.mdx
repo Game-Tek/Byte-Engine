@@ -98,6 +98,7 @@ The standard graphics setup bakes these formats:
 - `.pipeline` GPU pipeline descriptions
 - `.fusion` lists of pixel step pipelines that bake into one fused pipeline
 - `.flipbook` image sequences with a playback rate
+- PNG and JPEG [spritesheets](#spritesheets), which bake into flipbooks
 - `.mov` and `.mp4` videos, which bake into [flipbooks](#video-files)
 - `.particles` [GPU particle systems](/docs/reference/particles), which bake into generated shaders and pipelines
 - `.terrain.bead` [terrains](/docs/reference/terrain), which bake a height map into a tree of node meshes
@@ -122,7 +123,7 @@ trailing commas so later edits produce smaller diffs. Read the
 ## Flipbooks
 
 A flipbook is a sequence of frames played at a fixed rate. It bakes from a
-`.flipbook` image list or from a video file. Either source produces a
+`.flipbook` image list, a spritesheet image, or a video file. Every source produces a
 `Flipbook` resource that holds the frame rate, the frame count, and one layered
 image, `<ID>#frames`, with one layer per frame in playback order.
 
@@ -139,6 +140,33 @@ Every listed image must be a PNG or JPEG file with the same width and height,
 or the flipbook fails to bake. The frames keep their size and are stored like
 [video frames](#video-files): premultiplied, in `BC7SRGB`, with a full mip chain.
 The images' own sidecars don't apply.
+
+### Spritesheets
+
+A spritesheet is one PNG or JPEG image that holds every frame as a cell of a
+grid. An image whose [sidecar](#sidecars) has a `spritesheet` key bakes as a
+flipbook instead of an image, so its bare ID names the `Flipbook` and its
+frames are `<ID>#frames`. The key holds these settings:
+
+| Setting | Value | Default |
+| --- | --- | --- |
+| `columns` | The number of cells across the image, at least 1. | Required |
+| `rows` | The number of cells down the image, at least 1. | Required |
+| `frames_per_second` | The playback rate, above 0. | Required |
+| `count` | The number of frames to keep, from 1 to `columns × rows`, for a sheet whose last row isn't full. | `columns × rows` |
+
+Unknown keys fail the bake. The image's width must divide evenly by `columns`
+and its height by `rows`, or the bake fails; each cell is one frame of that
+size. Frames are read left to right, then top to bottom, so frame `i` is the
+cell in column `i mod columns` of row `i / columns`, counted from the top-left
+cell. The frames keep their size and are stored like [video
+frames](#video-files): premultiplied, in `BC7SRGB`, with a full mip chain. The
+sidecar's `image` key doesn't apply.
+
+```json5
+// fx/smoke.png.bead: an 8 × 8 sheet whose last row holds 4 frames.
+{ spritesheet: { columns: 8, rows: 8, count: 60, frames_per_second: 30 } }
+```
 
 ### Video files
 
@@ -331,8 +359,8 @@ A model's BEAD file tunes the stream with a `lightmap_uvs` object:
 
 ## Standalone images
 
-A standalone image file bakes into one image resource. The file's extension
-selects its decoder:
+A standalone image file bakes into one image resource, unless its sidecar makes
+it a [spritesheet](#spritesheets). The file's extension selects its decoder:
 
 | Extension | Accepted samples | Gamma |
 | --- | --- | --- |
@@ -680,6 +708,7 @@ Only these handlers read sidecars:
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
 | `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
 | PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
+| PNG, JPEG | `spritesheet` | The grid that makes the image a [spritesheet](#spritesheets), which bakes as a flipbook. Unknown keys fail the bake. |
 | `.lut`, `.cube` | `lut` | The request to bake the table through a pixel shader, as listed under [Color lookup tables](#color-lookup-tables). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `asset.<material name>` | The variant to use for that material: an authored `.bema` variant or one written in the sidecar, as listed under [Material bindings](#material-bindings). |
 | FBX | `skeleton` | The ID of the skeleton to bake against, instead of the file's own. |

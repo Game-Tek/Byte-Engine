@@ -1,7 +1,8 @@
 /// The `ImageAssetHandler` struct lets an asset manager bake standalone PNG and JPEG files into image resources.
 ///
 /// The file's type selects the decoder. PNG palette and low-bit-depth images are expanded to whole channels while
-/// decoding. The shared [`ImageProcessor`] does the rest, the same way for every format.
+/// decoding. The shared [`ImageProcessor`] does the rest, the same way for every format. An image whose sidecar has a
+/// `spritesheet` key bakes as a flipbook of its grid cells instead.
 #[derive(Default)]
 pub struct ImageAssetHandler;
 
@@ -18,6 +19,10 @@ impl AssetHandler for ImageAssetHandler {
 		let semantic = guess_semantic_from_name(url.get_base());
 
 		let spec = context.load_sidecar(url).await?;
+		// A sidecar that lays the image out as a grid of frames makes it a flipbook instead of an image.
+		if let Some(spritesheet) = spec.as_ref().and_then(|spec| spec.get(SPRITESHEET_KEY)) {
+			return bake_spritesheet(&context, url, &data, spritesheet).await;
+		}
 		let settings = image_settings(&context, url, spec.as_ref(), IMAGE_SETTINGS_KEY, semantic)?;
 
 		// Fast path: decode JPEGs directly as RGBA8 into a mapped GPU upload staging buffer, avoiding intermediate
@@ -433,9 +438,12 @@ use std::io::Cursor;
 use image::ImageDecoder as _;
 use utils::Extent;
 
-use super::super::{
-	ResourceId,
-	handler::{AssetHandler, BakeContext, LoadErrors},
+use super::{
+	super::{
+		ResourceId,
+		handler::{AssetHandler, BakeContext, LoadErrors},
+	},
+	flipbook::{SPRITESHEET_KEY, bake_spritesheet},
 };
 use crate::{
 	asset::{IMAGE_SETTINGS_KEY, image_settings},

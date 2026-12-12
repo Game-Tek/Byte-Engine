@@ -1,6 +1,7 @@
 //! Persisted frame sequences played at a fixed frame rate.
 //!
-//! Author a `.flipbook` file that declares the rate and the ordered images, or bake a `.mov` or `.mp4` video:
+//! Author a `.flipbook` file that declares the rate and the ordered images, give a PNG or JPEG atlas a `spritesheet`
+//! key in its BEAD file, or bake a `.mov` or `.mp4` video:
 //!
 //! ```json
 //! { "frames_per_second": 12, "images": ["char/run0.png", "char/run1.png"] }

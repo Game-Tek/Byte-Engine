@@ -1,4 +1,4 @@
-//! Flipbook asset baking: `.flipbook` image lists and video files both become a
+//! Flipbook asset baking: `.flipbook` image lists, spritesheet images, and video files all become a
 //! [`crate::resources::image::flipbook::Flipbook`] with one layered image.
 
 /// The `FlipbookAssetHandler` struct exists to bake `.flipbook` image lists into a flipbook's frame image.
@@ -34,7 +34,31 @@ fn default_max_extent() -> u32 {
 	512
 }
 
+/// The `SpritesheetSettings` struct holds the `spritesheet` key of an image's sidecar: the grid of cells an atlas image
+/// lays its frames out in, so one authored image bakes as a flipbook.
+#[derive(serde::Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SpritesheetSettings {
+	columns: u32,
+	rows: u32,
+	frames_per_second: u32,
+	/// The frames kept, for a sheet whose last row isn't full. `None` keeps every cell.
+	#[serde(default)]
+	count: Option<u32>,
+}
+
+impl SpritesheetSettings {
+	/// Returns the number of frames to keep. Settings from [`spritesheet_settings`] keep it within the grid.
+	fn frames(&self) -> u32 {
+		self.count.unwrap_or(self.columns * self.rows)
+	}
+}
+
+/// The sidecar key that makes a PNG or JPEG image a spritesheet.
+pub(super) const SPRITESHEET_KEY: &str = "spritesheet";
+
 const FLIPBOOKS_DOCS_PATH: &str = "reference/assets#flipbooks";
+const SPRITESHEETS_DOCS_PATH: &str = "reference/assets#spritesheets";
 const VIDEO_FILES_DOCS_PATH: &str = "reference/assets#video-files";
 
 impl AssetHandler for FlipbookAssetHandler {
@@ -185,6 +209,87 @@ fn video_settings(spec: Option<&BEADType>) -> Result<VideoSettings, String> {
 	Ok(settings)
 }
 
+/// Reads the `spritesheet` key of an image's sidecar, rejecting grids and frame counts that can't bake.
+fn spritesheet_settings(value: &BEADType) -> Result<SpritesheetSettings, String> {
+	let settings = SpritesheetSettings::deserialize(value).map_err(|error| error.to_string())?;
+	if settings.columns == 0 || settings.rows == 0 {
+		return Err("`columns` and `rows` must be at least 1".into());
+	}
+	if settings.frames_per_second == 0 {
+		return Err("`frames_per_second` must be above 0".into());
+	}
+	let cells = settings
+		.columns
+		.checked_mul(settings.rows)
+		.ok_or("`columns × rows` must fit in 32 bits")?;
+	if !(1..=cells).contains(&settings.frames()) {
+		return Err(format!("`count` must be from 1 to {cells}, the number of cells"));
+	}
+	Ok(settings)
+}
+
+/// Bakes the PNG or JPEG `source` as a flipbook whose frames are the cells of the grid that `value`, the `spritesheet`
+/// key of its sidecar, declares.
+///
+/// The image handler calls this in place of its own bake, so the image's ID names the flipbook.
+pub(super) async fn bake_spritesheet<'a>(
+	context: &BakeContext<'a>,
+	id: ResourceId<'_>,
+	source: &[u8],
+	value: &BEADType,
+) -> Result<(), LoadErrors> {
+	let settings = spritesheet_settings(value).map_err(|error| {
+		context.error(format_args!(
+			"Spritesheet '{}' has invalid settings: {error}. The most likely cause is a mistyped key or value in the `spritesheet` object of its BEAD file. See {}.",
+			id.as_ref(),
+			utils::online_docs_url(SPRITESHEETS_DOCS_PATH)
+		));
+		LoadErrors::FailedToProcess
+	})?;
+
+	let atlas = image::load_from_memory(source)
+		.map_err(|error| {
+			context.error(format_args!(
+				"Spritesheet '{}' could not be decoded: {error}. The most likely cause is malformed data or a file extension that doesn't match its contents. Re-export the sheet as PNG.",
+				id.as_ref()
+			));
+			LoadErrors::FailedToProcess
+		})?
+		.to_rgba8();
+
+	let (width, height) = atlas.dimensions();
+	if width % settings.columns != 0 || height % settings.rows != 0 {
+		context.error(format_args!(
+			"Spritesheet '{}' is {width}×{height} pixels, which {} columns and {} rows don't divide evenly. The most likely cause is a `columns` or `rows` that doesn't match the sheet's layout. Set them to the number of cells across and down. See {}.",
+			id.as_ref(),
+			settings.columns,
+			settings.rows,
+			utils::online_docs_url(SPRITESHEETS_DOCS_PATH)
+		));
+		return Err(LoadErrors::FailedToProcess);
+	}
+	let cell_extent = Extent::rectangle(width / settings.columns, height / settings.rows);
+
+	// One cell buffer is reused for every frame; `prepare_frame` copies it into the frame's own storage.
+	let allocator = context.allocator();
+	let mut cell = Vec::with_capacity(cell_extent.width() as usize * cell_extent.height() as usize * 4);
+	let layers = (0..settings.frames()).map(|frame| {
+		copy_cell(atlas.as_raw(), width, cell_extent, frame % settings.columns, frame / settings.columns, &mut cell);
+		Ok(prepare_frame(&cell, cell_extent, cell_extent, allocator))
+	});
+	store_flipbook(context, id, settings.frames_per_second, layers).await
+}
+
+/// Copies the RGBA8 cell at `column` and `row` of a grid of `cell_extent` cells from `atlas`, which is `atlas_width`
+/// texels wide, into `cell`, replacing what it held.
+fn copy_cell(atlas: &[u8], atlas_width: u32, cell_extent: Extent, column: u32, row: u32, cell: &mut Vec<u8>) {
+	let (width, height) = (cell_extent.width() as usize * 4, cell_extent.height() as usize);
+	cell.clear();
+	for line in atlas.chunks_exact(atlas_width as usize * 4).skip(row as usize * height).take(height) {
+		cell.extend_from_slice(&line[column as usize * width..][..width]);
+	}
+}
+
 /// Stores the prepared `layers` as the flipbook's frame image `<id>#frames`, then the flipbook `id` that plays it.
 async fn store_flipbook<'a>(
 	context: &BakeContext<'a>,
@@ -237,9 +342,12 @@ use crate::{
 
 #[cfg(test)]
 mod tests {
-	use super::{FlipbookAssetHandler, VideoFlipbookAssetHandler, VideoSettings, video_settings};
+	use super::{
+		Extent, FlipbookAssetHandler, SpritesheetSettings, VideoFlipbookAssetHandler, VideoSettings, copy_cell,
+		spritesheet_settings, video_settings,
+	};
 	use crate::{
-		asset::{self, manager::AssetManager},
+		asset::{self, handler::implementations::images::image::ImageAssetHandler, manager::AssetManager},
 		r#async, resource,
 		resource::resource_manager::ResourceManager,
 		resources::image::flipbook::Flipbook,
@@ -262,6 +370,7 @@ mod tests {
 		let mut asset_manager = AssetManager::new(assets, resources);
 		asset_manager.add_asset_handler(FlipbookAssetHandler);
 		asset_manager.add_asset_handler(VideoFlipbookAssetHandler);
+		asset_manager.add_asset_handler(ImageAssetHandler);
 		asset_manager
 	}
 
@@ -310,6 +419,66 @@ mod tests {
 			assets.add_file("char/run.flipbook", source);
 			assert!(bake_flipbook(assets, "char/run.flipbook").await.is_none());
 		}
+	}
+
+	#[r#async::test]
+	async fn a_spritesheet_bakes_one_layer_per_kept_cell() {
+		let assets = asset::storage_backend::tests::TestStorageBackend::new();
+		// A 4 × 2 grid of 8 × 8 cells, of which the last row keeps 3.
+		assets.add_file("fx/smoke.png", &generated_png(32, 16));
+		assets.add_file("fx/smoke.png.bead", br#"{ spritesheet: { columns: 4, rows: 2, count: 7, frames_per_second: 24 } }"#);
+
+		let flipbook = bake_flipbook(assets, "fx/smoke.png").await.expect("spritesheet should bake");
+		assert_eq!(flipbook.frames_per_second, 24);
+		assert_eq!(flipbook.image.id(), "fx/smoke.png#frames");
+		let image = flipbook.image.resource();
+		assert_eq!(image.array_layers, 7);
+		assert_eq!(image.extent, [8, 8, 0]);
+		assert_eq!(image.format, Formats::BC7SRGB);
+	}
+
+	#[r#async::test]
+	async fn a_spritesheet_whose_grid_does_not_divide_the_image_is_rejected() {
+		let assets = asset::storage_backend::tests::TestStorageBackend::new();
+		assets.add_file("fx/smoke.png", &generated_png(30, 16));
+		assets.add_file("fx/smoke.png.bead", br#"{ spritesheet: { columns: 4, rows: 2, frames_per_second: 24 } }"#);
+		assert!(bake_flipbook(assets, "fx/smoke.png").await.is_none());
+	}
+
+	#[test]
+	fn spritesheet_settings_default_and_reject_what_cannot_bake() {
+		let parse = |source: &str| spritesheet_settings(&asset::parse_json(source).unwrap());
+		let every_cell = SpritesheetSettings {
+			columns: 8,
+			rows: 4,
+			frames_per_second: 12,
+			count: None,
+		};
+		assert_eq!(every_cell.frames(), 32);
+		assert_eq!(parse("{ columns: 8, rows: 4, frames_per_second: 12 }"), Ok(every_cell));
+		assert_eq!(parse("{ columns: 8, rows: 4, frames_per_second: 12, count: 30 }").map(|settings| settings.frames()), Ok(30));
+		for source in [
+			"{ columns: 0, rows: 4, frames_per_second: 12 }",
+			"{ columns: 8, rows: 4, frames_per_second: 0 }",
+			"{ columns: 8, rows: 4, frames_per_second: 12, count: 0 }",
+			"{ columns: 8, rows: 4, frames_per_second: 12, count: 33 }",
+			"{ columns: 8, frames_per_second: 12 }",
+			"{ columns: 8, rows: 4, frames_per_second: 12, stride: 2 }",
+		] {
+			assert!(parse(source).is_err(), "{source}");
+		}
+	}
+
+	#[test]
+	fn cells_are_copied_row_by_row_from_their_grid_position() {
+		// A 4 × 2 atlas of 2 × 1 cells whose texels hold their own index in red.
+		let atlas: Vec<u8> = (0..8u8).flat_map(|texel| [texel, 0, 0, 255]).collect();
+		let mut cell = Vec::new();
+		copy_cell(&atlas, 4, Extent::rectangle(2, 1), 1, 1, &mut cell);
+		assert_eq!(cell, [6, 0, 0, 255, 7, 0, 0, 255]);
+		// A cell two rows tall takes the same columns from each row.
+		copy_cell(&atlas, 4, Extent::rectangle(2, 2), 1, 0, &mut cell);
+		assert_eq!(cell, [2, 0, 0, 255, 3, 0, 0, 255, 6, 0, 0, 255, 7, 0, 0, 255]);
 	}
 
 	#[test]

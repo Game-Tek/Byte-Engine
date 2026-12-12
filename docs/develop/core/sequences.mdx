@@ -49,6 +49,10 @@ refers to its sequence by `SequenceId`. The spawner is lent to `step`, since the
 application owns it beside its levels. Keep it that way: no state in a track or
 player is shared with another owner.
 
+A player is a scene: the system publishes `Scene` on it when it adopts it, and
+spawns its cameras and setups as its members, so an application's `SceneGraph`
+deletes them with it. Spawn nothing under a player any other way.
+
 Tracks leave their player while they evaluate, so a track can read the player
 and the system beside it. Put them back before the next evaluation.
 
@@ -80,6 +84,8 @@ animator follows the animation track's sequenced pose over its graph.
 - Send nothing on behalf of a player that stopped, except what its deletion
   ends: setups' spawns and sequence cameras.
 - Keep the format's own kind, `setup`, out of the registry.
+- Switch cameras only through `SetWindowCamera`. The renderer restarts a sink's
+  temporal history when its camera changes, which is what keeps a cut sharp.
 - Change the reference first, then the schema in
   `crates/byte-engine/assets/schemas`, then the bake checks and the system.
 

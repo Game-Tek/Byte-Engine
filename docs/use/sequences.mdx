@@ -30,11 +30,11 @@ shots, and its tracks:
 	},
 	cameras: {
 		wide: { fov: 50, transform: { position: [0, 2, 8] } },
-		close: { fov: 30, f_number: 1.8 },
+		closeup: { fov: 30, f_number: 1.8 },
 	},
 	shots: [
 		{ name: "establish", start: 0, camera: "wide", setups: ["night"] },
-		{ name: "bow", start: 4, camera: "close", setups: ["night", "close"] },
+		{ name: "bow", start: 4, camera: "closeup", setups: ["night", "close"] },
 	],
 	markers: [{ name: "door.open", time: 4.5, required: true }],
 	holds: [{ name: "await.player", time: 7 }],
@@ -43,7 +43,7 @@ shots, and its tracks:
 			{ clip: { "$resource": "hero.glb#animations/Bow" }, start: 4, blend_in: 0.3, blend_out: 0.4 },
 		] },
 		{ kind: "transform", slot: "wide", position: { linear: [[0, [0, 2, 8]], [4, [0, 2, 5]]] } },
-		{ kind: "camera", slot: "close", focus_distance: { linear: [[4, 3], [6, 1.5]] } },
+		{ kind: "camera", slot: "closeup", focus_distance: { linear: [[4, 3], [6, 1.5]] } },
 		{ kind: "point_light", slot: "close/key", intensity: { linear: [[4, 0], [5, 800]] } },
 	],
 }
@@ -65,6 +65,10 @@ let mut sequences = app.setup_sequence_system(TrackKinds::with_engine_kinds());
 sequences.set_window(window);
 ```
 
+Setups' entities belong to a scene node that the player deletes when the setup
+ends, so create a `SceneGraph` before you play sequences and call its `cascade`
+each step, as for [levels](/docs/use/levels#unload-a-level).
+
 Step it in your simulation callback after your gameplay tasks poll, so a task
 that starts a cutscene starts it in that step, and before animation and physics,
 so they see what it drove. Pass the spawner you spawn levels with, which spawns
@@ -76,6 +80,7 @@ fn tick(&mut self, app: &mut GraphicsApplication, time: Time) {
 	self.tasks.poll();
 
 	self.sequences.step(time, &self.spawner);
+	self.scene_graph.cascade();
 	self.animation.step(time, app.alley_mut());
 	self.tasks.poll();
 }
@@ -119,24 +124,29 @@ follow it. Gameplay can tell by reading the hero's `Driven` component.
 ## React to markers and holds
 
 Listen for markers to run gameplay at a named moment, such as opening a door.
-Compare markers by a constant identifier instead of by name:
+`sequence::play` returns only once the player stops, so wait for the marker in a
+task of its own, and create its listener before the player starts. Compare
+markers by a constant identifier instead of by name:
 
 ```rust
 const DOOR_OPEN: SequenceMarkerId = SequenceMarkerId::named("door.open");
 
 let mut markers = world.channel::<SequenceMarker>().listener();
-markers.recv_where(|marker| marker.player == player && marker.marker() == DOOR_OPEN).await;
-world.set(DoorRequest::Open).on(door);
+runtime.spawn(|_| async move {
+	markers.recv_where(|marker| marker.marker() == DOOR_OPEN).await;
+	world.set(DoorRequest::Open).on(door);
+});
 ```
 
 A hold stops the cutscene's clock until gameplay releases it, such as to wait
-for the player's choice. Wait for the held update, then release the hold:
+for the player's choice. Wait for the held update, then release the hold on the
+player it names:
 
 ```rust
 let mut held = world.channel::<SequenceHeld>().listener();
-held.recv_where(|held| held.player == player && held.hold == "await.player").await;
+let held = held.recv_where(|held| held.hold == "await.player").await;
 // Wait for the choice here.
-world.set(SequenceControl::Release("await.player".into())).on(player);
+world.set(SequenceControl::Release("await.player".into())).on(held.player);
 ```
 
 Send `SequenceControl::Skip` to skip a cutscene: the player fires the required

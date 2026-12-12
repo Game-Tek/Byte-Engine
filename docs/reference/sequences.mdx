@@ -161,6 +161,7 @@ deleting it stops it.
 | End | A player whose time reaches the duration evaluates the duration, then stops with the reason `finished`. |
 | Stop | A player that stops releases possession and stops advancing. It holds its sequence cameras, its active setups, and every value its tracks and overrides drove until the world deletes it. |
 | Delete | Deleting a player stops it if it plays, deactivates every active setup, and deletes its sequence cameras. Every value its tracks and overrides drove keeps its last value. |
+| Scene | A player is a [scene](/docs/reference/world#scenes): its sequence cameras and the entities its setups spawn are its members, so a scene graph deletes them with it. |
 | Window | The window keeps showing the camera of the last cut. Set the window's camera before deleting a player whose camera the window shows. |
 | Several | Players are independent. When two drive the same property of the same entity in one step, the one created later wins. |
 

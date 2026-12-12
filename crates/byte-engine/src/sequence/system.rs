@@ -23,7 +23,7 @@ use crate::{
 		},
 	},
 	gameplay::{
-		SceneNode, Spawner,
+		Scene, SceneNode, Spawner,
 		level::{Placement, level_entity_handle_from_root},
 	},
 	simulation::{
@@ -312,6 +312,8 @@ impl SequenceSystem {
 		while let Some(created) = self.created.read() {
 			let handle = created.handle();
 			let request = created.into_data();
+			// The player is the scene its cameras and setups spawn under, so a scene graph deletes them with it.
+			self.world.factory::<Scene>().derive(handle, Scene);
 			// One created again on a handle replaces the previous one.
 			self.players.retain(|known| known.handle != handle);
 			self.waiting.retain(|known| known.handle != handle);

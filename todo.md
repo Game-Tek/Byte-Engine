@@ -138,6 +138,7 @@
 ## Engine systems
 
 - Start sequence audio sections on the audio clock. The `audio` track spawns a section's graph in the simulation step that crosses its start (`crates/byte-engine/src/sequence/tracks.rs`), so a sound can start up to a step late. Schedule the start sample from the section's time instead.
+- Spawn a shot's setups ahead of its cut. A setup activates on the step its shot starts, and what it spawns renders a frame or two later, so the first frames of a shot miss its props (frames 138 and 140 of `third_person`'s intro). Specify a preroll in `docs/reference/sequences.mdx` (for example, activate the setups of the next shot a fixed time before its start, hidden until the cut), then implement it in `crates/byte-engine/src/sequence/system.rs`.
 - Add a mesh visibility component and a sequence track that drives it, so a shot can hide a prop without deleting it.
 - Add blended shot transitions to sequences. Shots only cut (`update_shot` in `crates/byte-engine/src/sequence/system.rs`); a transition would blend two cameras' transforms and lenses over a duration, specified in `docs/reference/sequences.mdx` first.
 - Keep sequence players in sync between host and guests: replicate the `SequencePlayer` creation and send a corrective `SequenceControl::Seek` when a guest's time drifts from the host's.

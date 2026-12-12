@@ -21,7 +21,7 @@ use crate::{
 			targeted_message::{MessageTargeter as _, TargetedMessagePublisher as _},
 		},
 	},
-	gameplay::{Loaded, Name, Spawner},
+	gameplay::{Loaded, Name, SceneGraph, Spawner},
 	simulation::{
 		space::{Driven, PlaceTransformation, Transform},
 		time::Time,
@@ -34,6 +34,8 @@ struct Rig {
 	app: MessageScope,
 	system: SequenceSystem,
 	spawner: Spawner,
+	/// Deletes what a deleted scene held, as an application's graph does.
+	graph: SceneGraph,
 }
 
 impl Rig {
@@ -41,11 +43,13 @@ impl Rig {
 		let world = MessageScope::standalone("world");
 		let app = MessageScope::standalone("app");
 		let system = SequenceSystem::detached(&world, &app, TrackKinds::with_engine_kinds());
+		let graph = SceneGraph::new(&world);
 		Self {
 			world,
 			app,
 			system,
 			spawner: Spawner::with_engine_kinds(),
+			graph,
 		}
 	}
 
@@ -54,10 +58,11 @@ impl Rig {
 		self.system.register(sequence)
 	}
 
-	/// Steps the system by `seconds`.
+	/// Steps the system by `seconds`, then cascades the deletions it sent.
 	fn step(&mut self, seconds: f64) {
 		let delta = MediaTime::from_seconds_f64(seconds);
 		self.system.step(Time::new(delta, delta), &self.spawner);
+		self.graph.cascade();
 	}
 
 	/// Creates an entity to bind.
@@ -392,9 +397,19 @@ fn shot_sequence() -> LoadedSequence {
 	.with_prefab("props/lamp.prefab", Loaded::prefab("props/lamp.prefab", prefab, payload))
 }
 
-/// How many lamps were spawned since the last read.
-fn lamps(names: &mut DefaultListener<CreateMessage<Name>>) -> usize {
-	names.to_vec().iter().filter(|name| name.data().as_str() == "lamp").count()
+/// The lamps spawned since the last read.
+fn lamps(names: &mut DefaultListener<CreateMessage<Name>>) -> Vec<Handle> {
+	names
+		.to_vec()
+		.iter()
+		.filter(|name| name.data().as_str() == "lamp")
+		.map(|name| name.handle())
+		.collect()
+}
+
+/// Whether `entity` was deleted since the last read.
+fn deleted(deletions: &mut DefaultListener<DeleteMessage>, entity: Handle) -> bool {
+	deletions.to_vec().iter().any(|deletion| *deletion.handle() == entity)
 }
 
 #[cfg(feature = "headed")]
@@ -454,20 +469,19 @@ fn a_setup_shared_by_consecutive_shots_stays_and_leaves_when_no_shot_uses_it() {
 	names.to_vec();
 
 	rig.step(0.0);
-	assert_eq!(lamps(&mut names), 1, "the first shot activates the setup");
+	let lamp = lamps(&mut names);
+	assert_eq!(lamp.len(), 1, "the first shot activates the setup");
 
 	rig.step(3.0);
-	assert_eq!(
-		lamps(&mut names),
-		0,
+	assert!(
+		lamps(&mut names).is_empty(),
 		"the next shot shares the setup, so it isn't spawned again"
 	);
 	assert!(deletions.to_vec().is_empty());
 
 	rig.step(2.0);
-	assert_eq!(
-		deletions.to_vec().len(),
-		1,
+	assert!(
+		deleted(&mut deletions, lamp[0]),
 		"the setup's spawn is deleted once no shot uses it"
 	);
 }
@@ -481,15 +495,18 @@ fn seeking_into_a_shot_activates_exactly_its_setups() {
 	let window = rig.entity("window");
 	let player = rig.play(SequencePlayer::new(id).bind("window", window));
 	rig.step(0.0);
-	names.to_vec();
+	let lamp = lamps(&mut names);
 
 	rig.control(player, SequenceControl::Seek(MediaTime::from_seconds_f64(5.0)));
 	rig.step(0.0);
-	assert_eq!(deletions.to_vec().len(), 1, "seeking past the setup's shots deactivates it");
+	assert!(
+		deleted(&mut deletions, lamp[0]),
+		"seeking past the setup's shots deactivates it"
+	);
 
 	rig.control(player, SequenceControl::Seek(MediaTime::from_seconds_f64(3.0)));
 	rig.step(0.0);
-	assert_eq!(lamps(&mut names), 1, "seeking back into a shot activates its setup");
+	assert_eq!(lamps(&mut names).len(), 1, "seeking back into a shot activates its setup");
 }
 
 #[test]

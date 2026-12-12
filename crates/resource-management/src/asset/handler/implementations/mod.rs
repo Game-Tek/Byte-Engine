@@ -14,6 +14,7 @@ pub mod environment;
 pub mod font;
 pub mod images;
 pub mod models;
+pub mod sequence;
 pub mod shaders;
 #[cfg(all(debug_assertions, feature = "gpu-thumbnails"))]
 pub mod thumbnail;

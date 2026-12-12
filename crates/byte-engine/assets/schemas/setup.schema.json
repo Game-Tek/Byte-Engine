@@ -1,0 +1,422 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://byte-engine.dev/schemas/setup.schema.json",
+  "title": "Byte Engine setup",
+  "description": "World state a sequence's shots and tracks bring in while they use it: a prefab to spawn and constant overrides, consumed by the .setup asset handler.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "prefab": {
+      "description": "The prefab the setup spawns.",
+      "$ref": "#/$defs/resource_reference"
+    },
+    "transform": {
+      "$ref": "#/$defs/transform"
+    },
+    "parameters": {
+      "description": "The prefab's parameter values, by name.",
+      "type": "object"
+    },
+    "overrides": {
+      "description": "Constant values applied when the setup activates.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/override"
+      }
+    },
+    "slots": {
+      "description": "The slots the overrides target. The sequence must declare each.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    }
+  },
+  "$defs": {
+    "curve": {
+      "description": "A value over time: one field naming the interpolation, holding keys in ascending time order.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "description": "Holds each key's value until the next key.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "description": "Seconds.",
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "description": "A number, or an array of numbers of the same length in every key.",
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 1
+                  }
+                ]
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 1
+        },
+        "linear": {
+          "description": "Interpolates linearly; orientations take the shortest spherical path.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "description": "Seconds.",
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "description": "A number, or an array of numbers of the same length in every key.",
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 1
+                  }
+                ]
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 1
+        },
+        "cubic": {
+          "description": "Cubic Hermite spline through the keys, with tangents.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "description": "Seconds.",
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "description": "A number, or an array of numbers of the same length in every key.",
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 1
+                  }
+                ]
+              },
+              {
+                "description": "In tangent, units per second."
+              },
+              {
+                "description": "Out tangent, units per second."
+              }
+            ],
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "resource_reference": {
+      "description": "A resource, by ID. Baking starts the resource's bake.",
+      "type": "object",
+      "required": [
+        "$resource"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "$resource": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "transform": {
+      "description": "A transform, as a level's transform payload. A missing field takes the identity's value.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "position": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "scale": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "orientation": {
+          "description": "A quaternion in x, y, z, w order.",
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        }
+      }
+    },
+    "override": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slot"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "transform"
+            },
+            "slot": {
+              "description": "The target: a slot, a sequence camera, or setup/id.",
+              "type": "string",
+              "minLength": 1
+            },
+            "position": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "scale": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "orientation": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 4,
+              "maxItems": 4
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slot"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "camera"
+            },
+            "slot": {
+              "description": "The target: a slot, a sequence camera, or setup/id.",
+              "type": "string",
+              "minLength": 1
+            },
+            "fov": {
+              "type": "number"
+            },
+            "focus_distance": {
+              "type": "number"
+            },
+            "f_number": {
+              "type": "number"
+            },
+            "exposure": {
+              "type": "number"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slot"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "point_light"
+            },
+            "slot": {
+              "description": "The target: a slot, a sequence camera, or setup/id.",
+              "type": "string",
+              "minLength": 1
+            },
+            "intensity": {
+              "type": "number"
+            },
+            "color": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slot"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "cone_light"
+            },
+            "slot": {
+              "description": "The target: a slot, a sequence camera, or setup/id.",
+              "type": "string",
+              "minLength": 1
+            },
+            "intensity": {
+              "type": "number"
+            },
+            "color": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slot"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "directional_light"
+            },
+            "slot": {
+              "description": "The target: a slot, a sequence camera, or setup/id.",
+              "type": "string",
+              "minLength": 1
+            },
+            "intensity": {
+              "type": "number"
+            },
+            "color": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slot",
+            "name",
+            "value"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "material_parameter"
+            },
+            "slot": {
+              "description": "The target: a slot, a sequence camera, or setup/id.",
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "description": "A number, or an array of numbers of the same length in every key.",
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 1
+                }
+              ]
+            }
+          }
+        },
+        {
+          "description": "An application's track kind, as a constant.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "not": {
+                "enum": [
+                  "transform",
+                  "camera",
+                  "point_light",
+                  "cone_light",
+                  "directional_light",
+                  "material_parameter"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

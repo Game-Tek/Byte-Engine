@@ -1,0 +1,307 @@
+---
+title: Sequences
+description: Look up the fields of .sequence and .setup files, how a sequence player binds, advances, cuts, activates setups, fires markers and holds, and what each track kind publishes.
+icon: Clapperboard
+---
+
+A sequence is an authored, linear arrangement of shots, setups, and tracks on
+one clock. A sequence player plays a sequence against entities of the world:
+it binds each of the sequence's slots to an entity, advances its own time,
+cuts the window between the shots' cameras, brings setups into the world while
+they're in use, drives properties of the bound entities, and tells gameplay
+when it starts, passes a marker, reaches a hold, and stops. This page
+specifies the two files, the player, and the engine's track kinds. To play a
+cutscene, see [Play a cutscene with a sequence](/docs/use/sequences). Handles,
+messages, and deletion are in [World and messages](/docs/reference/world), the
+time unit in [Time and ticks](/docs/reference/time), and the entity format a
+setup spawns in [Prefabs](/docs/reference/prefabs).
+
+## Files
+
+A `.sequence` file holds one sequence and a `.setup` file one setup. Both are
+JSON5. For editor completion, point `"$schema"` at the engine's
+`schemas/sequence.schema.json` or `schemas/setup.schema.json`, relative to your
+file. Every time is in seconds from the sequence's start.
+
+### Sequences
+
+| Field | Meaning |
+| --- | --- |
+| `$schema` | Optional. Ignored by baking. |
+| `duration` | Seconds, above zero. The sequence ends when its time reaches it. |
+| `slots` | Optional. The names of the entities the player binds, each non-empty and unique. A name can't hold `/`. |
+| `setups` | Optional. An object from setup name to a [setup](#setups): a [resource reference](/docs/reference/levels#resource-references) to a `.setup` file, or a setup object written in place. |
+| `cameras` | Optional. An object from camera name to a [sequence camera](#sequence-cameras). |
+| `shots` | Optional. The [shots](#shots), in time order. |
+| `markers` | Optional. The [markers](#markers). |
+| `holds` | Optional. The [holds](#holds). |
+| `tracks` | Optional. The [tracks](#tracks), in any order. |
+
+Baking rejects any other field, and a name that two of `slots`, `setups`, and
+`cameras` share.
+
+### Setups
+
+A setup is world state that shots and tracks bring in while they use it: the
+lights of a shot, the props on a table, a dimmer sun.
+
+| Field | Meaning |
+| --- | --- |
+| `$schema` | Optional, in a `.setup` file only. Ignored by baking. |
+| `prefab` | Optional. A [resource reference](/docs/reference/levels#resource-references) to the prefab the setup spawns. |
+| `transform` | Optional. Where the prefab spawns, as a level's `transform` payload. The identity by default. |
+| `parameters` | Optional. An object from the prefab's parameter names to their values. |
+| `overrides` | Optional. The [overrides](#overrides) the setup applies. |
+| `slots` | Optional. The slot names the overrides target. The sequence must declare each. |
+
+Baking rejects any other field.
+
+### Sequence cameras
+
+A sequence camera is a camera the sequence owns. It exists while the sequence
+plays.
+
+| Field | Default | Unit |
+| --- | --- | --- |
+| `transform` | The identity | A level's `transform` payload. |
+| `fov` | 45 | Degrees, vertical. |
+| `near`, `far` | 0.1, 100 | Meters. |
+| `f_number` | A pinhole | Above zero. |
+| `focus_distance` | 10 | Meters. |
+| `sensor_height` | 0.024 | Meters. |
+| `exposure` | 0 | Stops. |
+
+### Shots
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Non-empty, unique among the shots. |
+| `start` | Seconds. The first shot starts at 0, and each later one after the one before it. |
+| `camera` | The camera the window shows: a sequence camera's name, a slot's name, or `setup/id`, an entity of a setup the shot activates. |
+| `setups` | Optional. The names of the setups active during the shot. |
+
+A shot lasts until the next shot's start, and the last until the sequence's
+duration. Without shots, the player never changes what the window shows.
+
+### Markers
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Non-empty. Names may repeat. |
+| `time` | Seconds, from 0 through the duration. |
+| `required` | Optional, `false` by default. A required marker also fires when the player is [skipped](#controls) past it. |
+
+### Holds
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Non-empty, unique among the holds. |
+| `time` | Seconds, from 0 to below the duration. |
+
+### Tracks
+
+A track drives one kind of property of one target over time.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | The track's kind: one of the [engine's](#track-kinds), or one the application registers. |
+| `slot` | The target: a slot's name, a sequence camera's name, or `setup/id`. Kinds that target nothing take no `slot`. |
+| Others | The kind's payload. |
+
+### Overrides
+
+An override sets one kind of property of one target to a constant when its
+setup activates. It's written as a track, with the same `kind` and `slot`, and
+takes the kind's [constant payload](#track-kinds).
+
+### References
+
+| Reference | Resolves to |
+| --- | --- |
+| A slot's name | The entity the player bound to it. |
+| A sequence camera's name | The camera the player spawned for it. |
+| `setup/id` | The entity whose `id` is `id` among the setup prefab's own entities, while the setup is active. |
+
+Baking rejects a reference to a name the sequence doesn't define, and a shot's
+camera of the form `setup/id` whose setup the shot doesn't activate. A
+`setup/id` whose setup has no prefab, or whose prefab doesn't define `id`,
+fails the player when it starts.
+
+## Curves
+
+A curve gives a value at every time. It's an object with one field that names
+its interpolation and holds its keys in ascending time order. Each key is an
+array that starts with the time in seconds.
+
+| Interpolation | Key | Between two keys |
+| --- | --- | --- |
+| `step` | `[time, value]` | The earlier key's value. |
+| `linear` | `[time, value]` | Linear in each component; orientations take the shortest spherical path. |
+| `cubic` | `[time, value, in_tangent, out_tangent]` | A cubic Hermite spline with the tangents in units per second. |
+
+Before its first key a curve holds the first key's value, and after its last
+key the last key's value. A value is a number or an array of numbers, every key
+of a curve has the same length of value, and orientations are `[x, y, z, w]`
+and normalized after interpolation. A curve with no keys, keys out of order,
+two keys at the same time, or values of different lengths doesn't fit its
+kind.
+
+## Players
+
+A player is an entity that plays one sequence. Creating it binds the slots;
+deleting it stops it.
+
+| Rule | Behavior |
+| --- | --- |
+| Binding | Every slot of the sequence and of its setups must be bound, each to an entity. A player with an unbound slot plays nothing and posts a stop with the reason `failed`. |
+| Kinds | Every track and override must name a registered kind, and its payload must fit that kind. A player with one that doesn't plays nothing and posts a stop with the reason `failed`. |
+| Loading | A player starts once its sequence, the clips of its animation tracks, and its setups' prefabs are loaded. It doesn't advance before. |
+| Start | At its start, the player spawns its sequence cameras, possesses its bound entities, and evaluates time 0. |
+| Possession | Each entity bound to a slot holds a sequenced component while the player plays. See [possession](#possession). |
+| End | A player whose time reaches the duration evaluates the duration, then stops with the reason `finished`. |
+| Stop | A stopping player deactivates every active setup, deletes its sequence cameras, and releases possession. Every value its tracks and overrides drove keeps its last value. |
+| Window | When the camera the window shows is one the stop deletes, the window goes back to the camera it showed before the player started. |
+| Several | Players are independent. When two drive the same property of the same entity in one step, the one created later wins. |
+
+### Clock
+
+| Rule | Behavior |
+| --- | --- |
+| Time | A player's time starts at 0 and only its own advances and controls move it. |
+| Advance | Each simulation step advances every playing player by the step's delta times its rate. |
+| Rate | 1 by default. A rate of 0 pauses; a negative rate plays backward, down to 0. |
+| Range | Time stays from 0 through the duration. |
+| Evaluation | Tracks, the current shot, and the active setups depend only on the time, never on how the player got there. |
+
+### Holds
+
+| Rule | Behavior |
+| --- | --- |
+| Reaching | An advance that would cross a hold stops at the hold's time and posts a held update. Playing backward crosses no holds. |
+| Waiting | A held player keeps its time at the hold until gameplay releases that hold. Releasing another hold changes nothing. |
+| Release | A released hold no longer stops the player for the rest of its life. Releasing a hold ahead of time releases it in advance. |
+| Seek and skip | A seek or skip passes holds without stopping. |
+
+### Markers
+
+| Rule | Behavior |
+| --- | --- |
+| Crossing | An advance from time `a` to time `b` fires the markers after `a` and at or before `b`, in time order. Playing backward, it fires those at or after `b` and before `a`, in reverse time order. |
+| Start | The start fires the markers at time 0. |
+| Seek | A seek fires nothing. |
+| Skip | A skip fires the required markers after the player's time, in time order, then nothing else. |
+| Identifier | A marker update carries the 64-bit FNV-1a hash of the marker's name's UTF-8 bytes, so code that hashes the same name gets the same identifier. |
+
+### Controls
+
+Gameplay sends controls to a player as targeted messages.
+
+| Control | Effect |
+| --- | --- |
+| Pause | Sets the rate to 0 and remembers the rate it had. |
+| Resume | Sets the rate back to the one remembered by the last pause. |
+| Rate | Sets the rate. |
+| Seek | Sets the time, clamped to the range, and evaluates it. |
+| Release | Releases the named hold. |
+| Skip | Fires the required markers ahead, evaluates the duration, and stops with the reason `skipped`. |
+
+Controls apply at the player's next step, in the order they were sent, before
+it advances.
+
+### Updates
+
+| Update | Posted | Carries |
+| --- | --- | --- |
+| Started | When the player starts. | The player and its sequence. |
+| Shot | When the current shot changes, including at the start. | The player and the shot's index and name. |
+| Marker | For each marker fired. | The player and the marker's identifier. |
+| Held | When the player reaches a hold. | The player and the hold's name. |
+| Stopped | When the player stops, or when the world deletes it. | The player and the reason: `finished`, `skipped`, `stopped` (deleted), or `failed`. |
+
+Every update of a step is posted before the step returns, in this order:
+started, shot, markers, held, stopped.
+
+## Shots and cuts
+
+| Rule | Behavior |
+| --- | --- |
+| Window | The player cuts the window bound to the slot named `window`. A sequence with shots must declare it. |
+| Cut | When the current shot changes, the window shows the new shot's camera from the same frame on. |
+| No blend | A cut and the camera's transform at the cut aren't interpolated: the frame after a cut shows the new camera where it stands. |
+
+## Setup activation
+
+| Rule | Behavior |
+| --- | --- |
+| Active | A setup is active while the current shot names it or a `setup` track section covers the time. |
+| Activate | Spawns the setup's prefab under the player at its transform with its parameters, then applies its overrides in file order. |
+| Deactivate | Deletes everything the setup spawned. Values its overrides set keep their last value. |
+| Continuity | A setup active before and after a step stays as it is: a cut between two shots that name it spawns nothing. |
+| Seek | A seek deactivates the setups no longer active, then activates the ones newly active. |
+| Order | In one step, deactivations come before activations, then overrides, then tracks, so a track drives over an override in the same step. |
+
+## Possession
+
+A possessed entity is one a player drives. While it's possessed:
+
+| System | Behavior |
+| --- | --- |
+| Physics | Its body moves as a kinematic body, to the transform the player publishes. |
+| Navigation | Its steering holds still. |
+| Animation | Its animator plays the player's animation sections over its graph; see [sequenced poses](/docs/reference/animation#sequenced-poses). |
+
+Gameplay can read possession like any other component. An entity possessed by
+several players stays possessed until the last one stops.
+
+## Track kinds
+
+Applications register their own kinds next to the engine's. A kind marked
+*track only* can't be an override.
+
+| Kind | Target | Payload | Constant payload | Publishes |
+| --- | --- | --- | --- | --- |
+| `transform` | An entity | `position`, `orientation`, and `scale`, each an optional [curve](#curves); or `clip`, a resource reference to an animation, and `node`, the name of one of its skeleton's nodes, optionally with `offset`, seconds into the clip at the sequence's time 0. | `position`, `orientation`, and `scale`, each optional. | A transform. A missing field keeps the entity's. A clip node publishes the node's transform relative to the skeleton's root. |
+| `camera` | A camera | `fov`, `focus_distance`, `f_number`, and `exposure`, each an optional curve. | The same fields as constants. | The camera, with the fields given replaced. |
+| `point_light`, `cone_light`, `directional_light` | A light of that kind | `intensity`, a curve of the light's intensity in its own unit, and `color`, a curve of `[r, g, b]` linear sRGB. | `intensity` and `color` as constants. | The light, with the fields given replaced. |
+| `material_parameter` | An entity | `name`, the parameter, and `value`, a curve. | `name` and `value`. | The parameter's value on the materials the entity renders with. |
+| `animation` | An animated entity | `sections`; see [animation sections](#animation-sections). Track only. | None. | Sequenced poses for the entity's animator. |
+| `setup` | None | `sections`, each with `setup`, a setup's name, `start`, and `end`. Track only. | None. | Activates the setup over the section, as in [setup activation](#setup-activation). |
+| `audio` | None, or an entity | `sections`, each with `graph`, a resource reference to an audio graph, `start`, and optionally `end` and `channel`. Track only. | None. | Spawns the graph at the section's start, at the target's transform when there's one, and deletes it at `end`. |
+
+| Rule | Behavior |
+| --- | --- |
+| Partial | A track publishes only the fields it gives; the target's other fields keep the values the world last published for it. |
+| Last value | Every track publishes at each step its target's value changes, and once at the player's start. |
+| Sections | Sections of one track can't overlap. Outside its sections a track publishes nothing. |
+| Audio seek | Seeking or playing backward into an audio section starts nothing; only an advance across a section's start spawns its graph. |
+
+### Animation sections
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `clip` | Required | A resource reference to an animation of the target's skeleton. |
+| `start` | Required | Seconds, when the section starts. |
+| `end` | The clip's end | Seconds, when the section ends. Past the clip's end, the clip holds its last pose, or loops when `loop` is `true`. |
+| `offset` | 0 | Seconds into the clip at the section's start. |
+| `speed` | 1 | Clip seconds per sequence second. |
+| `blend_in`, `blend_out` | 0 | Seconds over which the section's weight rises from 0 to 1 after its start and falls back to 0 before its end. |
+| `loop` | `false` | Whether the clip loops. |
+| `root_motion` | `false` | Whether the clip's root displacement since the section's start moves the target, from where it stood at the start. |
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Duration | Up to one day. |
+| Slots, setups, cameras, shots, holds | 256 each. |
+| Markers | 4,096. |
+| Tracks | 1,024. |
+| Keys per curve | 65,536. |
+| Markers fired by one player in one step | All the markers crossed. |
+
+## Rust API
+
+- [`sequence`](/docs/api/latest/byte_engine/sequence)
+- [`sequence::SequenceSystem`](/docs/api/latest/byte_engine/sequence/SequenceSystem)
+- [`sequence::SequencePlayer`](/docs/api/latest/byte_engine/sequence/SequencePlayer)
+- [`sequence::SequenceControl`](/docs/api/latest/byte_engine/sequence/SequenceControl)

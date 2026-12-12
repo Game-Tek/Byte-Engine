@@ -99,5 +99,6 @@ pub mod audio;
 pub mod font;
 pub mod geometry;
 pub mod image;
+pub mod sequence;
 pub mod shading;
 pub mod thumbnail;

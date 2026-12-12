@@ -336,6 +336,8 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	asset_manager.add_asset_handler(LevelAssetHandler::default());
 	asset_manager.add_asset_handler(PrefabAssetHandler);
 	asset_manager.add_asset_handler(AudioGraphAssetHandler);
+	asset_manager.add_asset_handler(SequenceAssetHandler);
+	asset_manager.add_asset_handler(SetupAssetHandler);
 	asset_manager.add_asset_handler(ParticleSystemAssetHandler);
 	asset_manager.add_asset_handler(EXRAssetHandler);
 	asset_manager.add_asset_handler(EnvironmentMapAssetHandler);
@@ -396,6 +398,7 @@ use resource_management::{
 			models::prefab::PrefabAssetHandler,
 			images::svg::SvgAssetHandler,
 			models::terrain::TerrainAssetHandler,
+			sequence::{SequenceAssetHandler, SetupAssetHandler},
 			audio::wav::WAVAssetHandler,
 		},
 		manager::AssetManager,

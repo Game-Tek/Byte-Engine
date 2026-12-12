@@ -1,4 +1,4 @@
-use std::{ops::Range, time::Instant};
+use std::{cmp::Ordering, ops::Range, time::Instant};
 
 use math::{AABB, Scale, Vector, collision::ray_aabb_intersection};
 use utils::{StableVec, StableVecHandle, hash::HashMap};
@@ -6,18 +6,18 @@ use utils::{StableVec, StableVecHandle, hash::HashMap};
 use crate::{
 	core::{
 		execution::alley::{Alley, ConcreteLane, Lane as _, LaneOwned, LaneRanges, Stage},
-		messaging::channel::Channel,
+		messaging::channel::{Channel, DefaultChannel},
 		factory::{CreateMessage, Factory},
 		handle::Handle,
 		messaging::listener::{DefaultListener, Listener},
 		messaging::message::DeleteMessage,
 	},
 	simulation::physics::{
-		RayHit, RayQuery, RayQueryResponse,
+		OverlapEvent, RayHit, RayQuery, RayQueryResponse,
 		body::{Body, BodyTypes},
 		constraint::Constraint,
 		dynabit::{
-			body::{PhysicsBody, Rest, intersect, takes_search},
+			body::{PhysicsBody, Rest, bodies_overlap, intersect, takes_search},
 			constraint::Constraints,
 			contact::{Contact, ContactPart, Contacts, Mobility},
 			kinematic::Mover,
@@ -61,6 +61,14 @@ pub struct World {
 	ray_queries: DefaultListener<CreateMessage<RayQuery>>,
 	/// Where the answers to ray queries are created.
 	ray_responses: Factory<RayQueryResponse>,
+	/// Where sensor overlap enter/exit events are published.
+	overlaps: DefaultChannel<OverlapEvent>,
+	/// The handles of all active [`BodyTypes::Sensor`] bodies.
+	sensors: Vec<Handle>,
+	/// Sensor/body pairs overlapping at the end of the previous step, sorted by `(sensor.id(), other.id())`.
+	active_overlaps: Vec<(Handle, Handle)>,
+	/// Working storage for the current step's overlapping pairs, swapped into `active_overlaps` so detection does not allocate.
+	current_overlaps: Vec<(Handle, Handle)>,
 	handles_to_bodies: HashMap<Handle, StableVecHandle>,
 	/// What pairs of bodies are held to, such as a distance between them.
 	constraints: Constraints,
@@ -118,6 +126,7 @@ impl World {
 		delete_listener: DefaultListener<DeleteMessage>,
 		ray_queries: DefaultListener<CreateMessage<RayQuery>>,
 		ray_responses: Factory<RayQueryResponse>,
+		overlaps: DefaultChannel<OverlapEvent>,
 	) -> Self {
 		Self {
 			bodies: LaneRanges::new(StableVec::new()),
@@ -127,6 +136,10 @@ impl World {
 			delete_listener,
 			ray_queries,
 			ray_responses,
+			overlaps,
+			sensors: Vec::new(),
+			active_overlaps: Vec::new(),
+			current_overlaps: Vec::new(),
 			handles_to_bodies: HashMap::with_capacity_and_hasher(1024, Default::default()),
 			constraints: Constraints::default(),
 			bounds: SweepBounds::default(),
@@ -296,6 +309,7 @@ impl World {
 		self.wake_disturbed();
 		self.step(time, transforms_tx, alley);
 		self.answer_ray_queries();
+		self.detect_overlaps();
 	}
 
 	/// Runs the step that [`Self::update`] describes, once the world has adopted what was created and moved.
@@ -403,6 +417,62 @@ impl World {
 		}
 	}
 
+	/// Tests every [`BodyTypes::Sensor`] against non-sensor bodies at their current transforms and publishes
+	/// [`OverlapEvent`] transitions since the previous step.
+	fn detect_overlaps(&mut self) {
+		if self.sensors.is_empty() && self.active_overlaps.is_empty() {
+			return;
+		}
+		self.current_overlaps.clear();
+		let bodies = self.bodies.get_mut();
+		for &sensor_handle in &self.sensors {
+			let Some(&sensor_index) = self.handles_to_bodies.get(&sensor_handle) else {
+				continue;
+			};
+			let Some(sensor) = bodies.get(sensor_index) else {
+				continue;
+			};
+			let sensor_bounds = sensor.bounds();
+			for other in bodies.iter() {
+				if other.handle == sensor_handle {
+					continue;
+				}
+				if aabb_overlap(&sensor_bounds, &other.bounds()) && bodies_overlap(sensor, other) {
+					self.current_overlaps.push((sensor_handle, other.handle));
+				}
+			}
+		}
+		self.current_overlaps
+			.sort_unstable_by_key(|&(sensor, other)| (sensor.id(), other.id()));
+
+		// Merge-diff previous and current sorted pair lists in one pass to emit Entered/Exited transitions.
+		let (mut prev, mut curr) = (0, 0);
+		while prev < self.active_overlaps.len() && curr < self.current_overlaps.len() {
+			let (a, b) = (self.active_overlaps[prev], self.current_overlaps[curr]);
+			match (a.0.id(), a.1.id()).cmp(&(b.0.id(), b.1.id())) {
+				Ordering::Less => {
+					self.overlaps.send(OverlapEvent::Exited { sensor: a.0, other: a.1 });
+					prev += 1;
+				}
+				Ordering::Greater => {
+					self.overlaps.send(OverlapEvent::Entered { sensor: b.0, other: b.1 });
+					curr += 1;
+				}
+				Ordering::Equal => {
+					prev += 1;
+					curr += 1;
+				}
+			}
+		}
+		for &(sensor, other) in &self.active_overlaps[prev..] {
+			self.overlaps.send(OverlapEvent::Exited { sensor, other });
+		}
+		for &(sensor, other) in &self.current_overlaps[curr..] {
+			self.overlaps.send(OverlapEvent::Entered { sensor, other });
+		}
+		std::mem::swap(&mut self.active_overlaps, &mut self.current_overlaps);
+	}
+
 	/// Ends a watch for bodies at rest: puts the bodies to sleep that stayed where they were through it, with the
 	/// islands they make, and begins the next watch.
 	fn settle(&mut self) {
@@ -483,6 +553,11 @@ impl World {
 			}
 			// A transform that says where the body already is moves nothing, so it wakes nothing.
 			if placed == (body.position, body.orientation, body.scale) {
+				continue;
+			}
+			// Sensors do not disturb sleeping bodies when moved.
+			if body.body_type == BodyTypes::Sensor {
+				(body.position, body.orientation, body.scale) = placed;
 				continue;
 			}
 			// Only a body that sleeps cares where others are moved.
@@ -772,6 +847,8 @@ impl World {
 		});
 		if body_type == BodyTypes::Kinematic {
 			self.movers.push(Mover::new(handle));
+		} else if body_type == BodyTypes::Sensor {
+			self.sensors.push(handle);
 		}
 		// The slot may have held another body, whose contacts the solver still remembers.
 		self.solver.forget(index.index());
@@ -801,12 +878,16 @@ impl World {
 	/// The bodies that slept with it wake, and so do those that sleep near it, which may lie on it.
 	pub fn remove_body(&mut self, handle: Handle) -> Option<PhysicsBody> {
 		let index = *self.handles_to_bodies.get(&handle)?;
-		if let Some(bounds) = self.bodies.get_mut().get(index).map(PhysicsBody::bounds) {
+		if let Some(body) = self.bodies.get_mut().get(index)
+			&& body.body_type != BodyTypes::Sensor
+		{
+			let bounds = body.bounds();
 			self.disturb(handle, [bounds]);
 			self.wake(index.index());
 		}
 		self.handles_to_bodies.remove(&handle);
 		self.movers.retain(|mover| mover.handle != handle);
+		self.sensors.retain(|&sensor| sensor != handle);
 		self.bodies.get_mut().remove(index)
 	}
 }
@@ -846,6 +927,9 @@ fn detect_contacts(
 		let (Some(a), Some(b)) = (bodies.get_slot(first), bodies.get_slot(second)) else {
 			return;
 		};
+		if a.body_type == BodyTypes::Sensor || b.body_type == BodyTypes::Sensor {
+			return;
+		}
 		if a.active_since().min(b.active_since()) != round {
 			return;
 		}
@@ -883,6 +967,9 @@ fn first_hit(bodies: &StableVec<PhysicsBody>, query: &RayQuery) -> Option<RayHit
 	let mut nearest = None;
 	let mut reach = query.max_distance();
 	for body in bodies.iter() {
+		if body.body_type == BodyTypes::Sensor {
+			continue;
+		}
 		if !ray_aabb_intersection(&ray, &body.bounds()).is_some_and(|entry| entry <= reach) {
 			continue;
 		}
@@ -892,6 +979,13 @@ fn first_hit(bodies: &StableVec<PhysicsBody>, query: &RayQuery) -> Option<RayHit
 		}
 	}
 	nearest
+}
+
+/// Returns whether two axis-aligned boxes overlap or touch on all three axes.
+fn aabb_overlap(a: &AABB, b: &AABB) -> bool {
+	let (a_min, a_max) = (a.min().to_array(), a.max().to_array());
+	let (b_min, b_max) = (b.min().to_array(), b.max().to_array());
+	(0..3).all(|axis| a_min[axis] <= b_max[axis] && b_min[axis] <= a_max[axis])
 }
 
 /// The `Recycled` struct gives a search for contacts the manifolds of the last step that it may recycle.

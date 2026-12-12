@@ -52,6 +52,7 @@ impl Physics {
 			scope.channel::<DeleteMessage>().listener(),
 			scope.factory().listener(),
 			scope.factory(),
+			scope.channel(),
 		);
 		// A typo in a setting meant for this machine stops startup instead of silently leaving the defaults in place.
 		if let Some(step_lanes) = parameters.get_parameter("step-lanes") {
@@ -110,7 +111,7 @@ mod tests {
 			handle::Handle,
 			messaging::message_bus::{MessageBus, MessageBusConfig},
 		},
-		simulation::physics::{Body, BodyTypes, RayQuery, RayQueryResponse, Shapes},
+		simulation::physics::{Body, BodyTypes, OverlapEvent, RayQuery, RayQueryResponse, Shapes},
 		simulation::space::Transform,
 		simulation::time::MediaTime,
 	};
@@ -145,5 +146,149 @@ mod tests {
 		assert_eq!(response.data().query(), query);
 		assert_eq!(response.data().hit().map(|hit| hit.body()), Some(ground));
 		assert!(responses.read().is_none());
+	}
+
+	#[test]
+	fn a_cone_sensor_posts_enter_and_exit_events_without_blocking_rays_or_kinematic_motion() {
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let mut physics = Physics::new(&world, &[][..] as &[resource_management::parameters::Parameter]);
+		let mut overlaps = world.channel::<OverlapEvent>().listener();
+		let mut responses = world.factory::<RayQueryResponse>().listener();
+		let transforms = world.channel::<TransformationUpdate>();
+		let mut alley = Alley::with_parallelism(1);
+		let step = MediaTime::from_seconds_f32(1.0 / 60.0);
+
+		// World with zero Dynamic bodies (only Sensor + Kinematic + Static, matching third_person).
+		bus.begin_tick();
+		let sensor = world
+			.create(Body::new(
+				BodyTypes::Sensor,
+				Shapes::cone(4.0, 8.0, Point::new(0.0, 1.0, 0.0)),
+			))
+			.handle();
+		transforms.send(TransformationUpdate::new(sensor, Transform::identity()));
+
+		let target = world
+			.create(
+				Body::new(
+					BodyTypes::Kinematic,
+					Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0)),
+				)
+				.with_rotation(false)
+				.with_gravity(false),
+			)
+			.handle();
+		// Place target behind the cone (outside).
+		transforms.send(TransformationUpdate::new(
+			target,
+			Transform::from_position(Point::new(0.0, 0.0, -3.0)),
+		));
+		physics.step(Time::new(step, step), &mut alley);
+		physics.flush_deletions();
+
+		// Tick 2: no overlap yet; move target into the cone and cast a ray through the cone toward the target.
+		bus.begin_tick();
+		assert!(overlaps.read().is_none());
+		transforms.send(TransformationUpdate::new(
+			target,
+			Transform::from_position(Point::new(0.0, 0.0, 4.0)),
+		));
+		let ray = world
+			.create(RayQuery::segment(Point::new(0.0, 1.0, 0.5), Point::new(0.0, 1.0, 10.0)).expect("a segment"))
+			.handle();
+		physics.step(Time::new(step, step), &mut alley);
+		physics.flush_deletions();
+
+		// Tick 3: target entered the cone (not blocked by sensor), ray passed through sensor and hit target.
+		bus.begin_tick();
+		assert_eq!(overlaps.read(), Some(OverlapEvent::Entered { sensor, other: target }));
+		assert!(overlaps.read().is_none());
+		let response = responses.read().expect("ray query answered");
+		assert_eq!(response.data().query(), ray);
+		assert_eq!(response.data().hit().map(|hit| hit.body()), Some(target));
+
+		// Stay inside the cone: no duplicate Entered event.
+		physics.step(Time::new(step, step), &mut alley);
+		physics.flush_deletions();
+
+		bus.begin_tick();
+		assert!(overlaps.read().is_none());
+
+		// Move target out of the cone: Exited fires once.
+		transforms.send(TransformationUpdate::new(
+			target,
+			Transform::from_position(Point::new(0.0, 0.0, 12.0)),
+		));
+		physics.step(Time::new(step, step), &mut alley);
+		physics.flush_deletions();
+
+		bus.begin_tick();
+		assert_eq!(overlaps.read(), Some(OverlapEvent::Exited { sensor, other: target }));
+		assert!(overlaps.read().is_none());
+
+		// Re-enter and then delete the sensor: Exited fires on deletion.
+		transforms.send(TransformationUpdate::new(
+			target,
+			Transform::from_position(Point::new(0.0, 0.0, 4.0)),
+		));
+		physics.step(Time::new(step, step), &mut alley);
+		physics.flush_deletions();
+
+		bus.begin_tick();
+		assert_eq!(overlaps.read(), Some(OverlapEvent::Entered { sensor, other: target }));
+		world.channel::<DeleteMessage>().send(DeleteMessage::new(sensor));
+		physics.flush_deletions();
+		physics.step(Time::new(step, step), &mut alley);
+
+		bus.begin_tick();
+		assert_eq!(overlaps.read(), Some(OverlapEvent::Exited { sensor, other: target }));
+		assert!(overlaps.read().is_none());
+	}
+
+	#[test]
+	fn two_sphere_sensors_emit_enter_and_exit_events_for_a_one_frame_pulse() {
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let mut physics = Physics::new(&world, &[][..] as &[resource_management::parameters::Parameter]);
+		let mut overlaps = world.channel::<OverlapEvent>().listener();
+		let transforms = world.channel::<TransformationUpdate>();
+		let mut alley = Alley::with_parallelism(1);
+		let step = MediaTime::from_seconds_f32(1.0 / 60.0);
+
+		bus.begin_tick();
+		let hearing = world.create(Body::new(BodyTypes::Sensor, Shapes::sphere(5.0))).handle();
+		transforms.send(TransformationUpdate::new(hearing, Transform::from_position(Point::origin())));
+		let pulse = world.create(Body::new(BodyTypes::Sensor, Shapes::sphere(5.0))).handle();
+		transforms.send(TransformationUpdate::new(
+			pulse,
+			Transform::from_position(Point::new(8.0, 0.0, 0.0)),
+		));
+		physics.flush_deletions();
+		physics.step(Time::new(step, step), &mut alley);
+
+		bus.begin_tick();
+		let mut entered = Vec::new();
+		while let Some(event) = overlaps.read() {
+			entered.push(event);
+		}
+		assert!(entered.contains(&OverlapEvent::Entered {
+			sensor: hearing,
+			other: pulse,
+		}));
+		// Delete pulse on the next tick before physics steps (1-frame lifetime).
+		world.channel::<DeleteMessage>().send(DeleteMessage::new(pulse));
+		physics.flush_deletions();
+		physics.step(Time::new(step, step), &mut alley);
+
+		bus.begin_tick();
+		let mut exited = Vec::new();
+		while let Some(event) = overlaps.read() {
+			exited.push(event);
+		}
+		assert!(exited.contains(&OverlapEvent::Exited {
+			sensor: hearing,
+			other: pulse,
+		}));
 	}
 }

@@ -16,7 +16,7 @@ use crate::{
 		contact_patch::{FEATURE_SLACK, Feature, PatchCorner, box_side_patch, patch_corners},
 		dynabit::contact::Contact,
 		epa::ContactScratch,
-		gjk::{rounded_shape_ray_cast, rounded_shapes_contact},
+		gjk::{rounded_shape_ray_cast, rounded_shapes_contact, rounded_shapes_overlap},
 	},
 	simulation::time::MediaTime,
 };
@@ -242,6 +242,11 @@ impl PhysicsBody {
 				(*center, Vector::new(0.0, capsule_reach(*radius, *height), 0.0), *radius)
 			}
 			Shapes::ConvexHull(hull) => (hull.bounds().center(), hull.bounds().half_extents(), 0.0),
+			Shapes::Cone { radius, height, apex } => (
+				*apex + Vector::new(0.0, 0.0, height * 0.5),
+				Vector::new(*radius, *radius, height * 0.5),
+				0.0,
+			),
 		};
 
 		// A turned box reaches along each world axis as far as its three half sizes do together, each along its own
@@ -551,8 +556,20 @@ pub(crate) fn half_turn_squared(from: Orientation, to: Orientation) -> f32 {
 /// as it does for a pair with a hull or with a shape that is turned the way its body is. The shapes of any other
 /// pair have a test of their own for each other, which costs less.
 pub(crate) fn takes_search(a: &PhysicsBody, b: &PhysicsBody) -> bool {
-	let hull = |body: &PhysicsBody| matches!(body.collision_shape, Shapes::ConvexHull(_));
-	hull(a) || hull(b) || a.turns_shape() || b.turns_shape()
+	let search_shape = |body: &PhysicsBody| matches!(body.collision_shape, Shapes::ConvexHull(_) | Shapes::Cone { .. });
+	search_shape(a) || search_shape(b) || a.turns_shape() || b.turns_shape()
+}
+
+/// Returns whether the shapes of two bodies overlap at their current transforms.
+pub(crate) fn bodies_overlap(a: &PhysicsBody, b: &PhysicsBody) -> bool {
+	let (pa, pb) = (Placement::of(a), Placement::of(b));
+	rounded_shapes_overlap(
+		|direction| pa.core_support(direction),
+		core_radius(pa.shape),
+		|direction| pb.core_support(direction),
+		core_radius(pb.shape),
+		Some(pb.position - pa.position),
+	)
 }
 
 /// Returns the contact between two bodies whose shapes have a test of their own for each other, which may find
@@ -565,7 +582,10 @@ fn own_contact((a, i): (&PhysicsBody, usize), (b, j): (&PhysicsBody, usize)) -> 
 		(Shapes::Sphere { radius: a_radius }, Shapes::Sphere { radius: b_radius }) => {
 			sphere_vs_sphere(&Sphere::new(a.position, *a_radius), &Sphere::new(b.position, *b_radius))
 		}
-		(Shapes::ConvexHull(_), _) | (_, Shapes::ConvexHull(_)) => return None,
+		(Shapes::ConvexHull(_), _)
+		| (_, Shapes::ConvexHull(_))
+		| (Shapes::Cone { .. }, _)
+		| (_, Shapes::Cone { .. }) => return None,
 		_ if a.turns_shape() || b.turns_shape() => return None,
 		(Shapes::Cube { size: a_size }, Shapes::Cube { size: b_size }) => {
 			aabb_vs_aabb(&upright_box(a.position, *a_size), &upright_box(b.position, *b_size))
@@ -595,8 +615,8 @@ fn capsule_contact(capsule: &Capsule, other: &PhysicsBody) -> Option<Intersectio
 		Shapes::Capsule { radius, height, center } => {
 			capsule_vs_capsule(capsule, &world_capsule(other.position, *radius, *height, *center))
 		}
-		Shapes::ConvexHull(_) => unreachable!(
-			"A capsule was tested against a hull directly. The most likely cause is a change to `intersect` that no longer sends every pair with a hull through GJK first."
+		Shapes::ConvexHull(_) | Shapes::Cone { .. } => unreachable!(
+			"A capsule was tested against a hull or cone directly. The most likely cause is a change to `intersect` that no longer sends every pair with a hull or cone through GJK first."
 		),
 	}
 }
@@ -813,6 +833,18 @@ impl<'a> Placement<'a> {
 				*center + Vector::new(0.0, capsule_reach(*radius, *height).copysign(direction.y()), 0.0)
 			}
 			Shapes::ConvexHull(hull) => hull.core_support(direction),
+			Shapes::Cone { radius, height, apex } => {
+				let radial = direction.x().hypot(direction.y());
+				if direction.z() * height + radius * radial > 0.0 {
+					if radial > f32::EPSILON {
+						*apex + Vector::new(radius * direction.x() / radial, radius * direction.y() / radial, *height)
+					} else {
+						*apex + Vector::new(0.0, 0.0, *height)
+					}
+				} else {
+					*apex
+				}
+			}
 		})
 	}
 
@@ -862,6 +894,26 @@ impl<'a> Placement<'a> {
 						.map(|&corner| self.to_world(corner)),
 				);
 			}
+			Shapes::Cone { radius, height, apex } => {
+				let radial = direction.x().hypot(direction.y());
+				let base_dot = direction.z() * height + radius * radial;
+				let furthest = base_dot.max(0.0);
+				if 0.0 >= furthest - reach {
+					feature.push(self.to_world(*apex));
+				}
+				if base_dot >= furthest - reach {
+					if radial > f32::EPSILON {
+						feature.push(self.to_world(
+							*apex + Vector::new(radius * direction.x() / radial, radius * direction.y() / radial, *height),
+						));
+					} else {
+						// Direction points straight along the cone axis toward the base: emit 4 rim points for a flat patch.
+						for (x, y) in [(*radius, 0.0), (-*radius, 0.0), (0.0, *radius), (0.0, -*radius)] {
+							feature.push(self.to_world(*apex + Vector::new(x, y, *height)));
+						}
+					}
+				}
+			}
 		}
 		feature
 	}
@@ -873,7 +925,7 @@ fn core_radius(shape: &Shapes) -> f32 {
 	match shape {
 		Shapes::Sphere { radius } | Shapes::Capsule { radius, .. } => *radius,
 		Shapes::ConvexHull(hull) => hull.margin(),
-		Shapes::Cube { .. } => 0.0,
+		Shapes::Cube { .. } | Shapes::Cone { .. } => 0.0,
 	}
 }
 
@@ -1572,5 +1624,50 @@ mod tests {
 			9.0 + diamond_tip_rounding(),
 			[0.0, 1.0, 0.0],
 		);
+	}
+
+	#[test]
+	fn a_cone_overlaps_shapes_within_its_angle_and_range_and_rotates_with_its_body() {
+		let mut cone = body();
+		cone.body_type = BodyTypes::Sensor;
+		cone.rotates = true;
+		// 45-degree half-angle cone extending 10 m along +Z from y = 1.6.
+		cone.collision_shape = Shapes::cone(10.0, 10.0, Point::new(0.0, 1.6, 0.0));
+
+		let mut target = body();
+		target.body_type = BodyTypes::Kinematic;
+		target.rotates = false;
+		target.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
+
+		// Directly ahead within range.
+		target.position = Point::new(0.0, 0.0, 5.0);
+		assert!(bodies_overlap(&cone, &target));
+
+		// Inside 45-degree cone near the edge (at z = 6, radius is 6).
+		target.position = Point::new(5.5, 0.0, 6.0);
+		assert!(bodies_overlap(&cone, &target));
+
+		// Outside 45-degree angle (at z = 3, radius is 3; capsule radius is 0.3).
+		target.position = Point::new(4.0, 0.0, 3.0);
+		assert!(!bodies_overlap(&cone, &target));
+
+		// Past the cone's base (height = 10, capsule radius = 0.3).
+		target.position = Point::new(0.0, 0.0, 11.0);
+		assert!(!bodies_overlap(&cone, &target));
+
+		// Behind the apex.
+		target.position = Point::new(0.0, 0.0, -2.0);
+		assert!(!bodies_overlap(&cone, &target));
+
+		// Rotate cone +90 degrees around Y so +Z points along +X.
+		cone.orientation = Orientation::try_from_axis_angle(
+			UnitVector::<math::WorldSpace>::y_axis(),
+			math::Radians::new(std::f32::consts::FRAC_PI_2),
+		)
+		.expect("valid axis-angle");
+		target.position = Point::new(5.0, 0.0, 0.0);
+		assert!(bodies_overlap(&cone, &target));
+		target.position = Point::new(0.0, 0.0, 5.0);
+		assert!(!bodies_overlap(&cone, &target));
 	}
 }

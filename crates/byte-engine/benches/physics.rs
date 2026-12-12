@@ -118,6 +118,7 @@ impl Scene {
 				deletes.listener(),
 				authoring.factory::<RayQuery>().listener(),
 				authoring.factory(),
+				authoring.channel(),
 			),
 			authored: authored.listener(),
 			published_reader: published.listener(),

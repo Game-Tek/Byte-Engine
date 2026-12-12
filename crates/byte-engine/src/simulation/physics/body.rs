@@ -32,6 +32,7 @@ impl Body {
 			mass: 1.0,
 			center_of_mass: match &shape {
 				Shapes::ConvexHull(hull) => hull.center_of_mass(),
+				Shapes::Cone { height, apex, .. } => *apex + Vector::new(0.0, 0.0, height * 0.75),
 				_ => shape.bounds().center(),
 			},
 			shape,
@@ -108,4 +109,9 @@ pub enum BodyTypes {
 	Kinematic,
 	/// Responds to forces and collision resolution.
 	Dynamic,
+	/// Detects overlaps with non-sensor bodies without blocking movement, ray queries, or collision resolution.
+	///
+	/// Place and move it with [`crate::simulation::space::transform::TransformationUpdate`], and listen for
+	/// [`crate::simulation::physics::OverlapEvent`] on the world scope to react when bodies enter or leave it.
+	Sensor,
 }

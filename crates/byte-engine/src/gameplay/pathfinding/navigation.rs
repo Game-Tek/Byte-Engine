@@ -98,16 +98,19 @@ impl NavigationAgent {
 /// Use [`Self::velocity`] for the desired motion. A clip-driven controller can use [`Self::following_speed`] to
 /// require enough headway for a complete start and stop before it resumes following a leader.
 ///
-/// Choose the gait from the distance to the route's endpoint, and lower it only by [`Self::following_speed`], or to
-/// standing when the velocity is zero. Don't choose it from the velocity's length: path corners lie on the mesh
-/// boundary, and the boundary constraint shortens the velocity near every corner however far the endpoint is.
+/// Choose the gait from the distance to the route's endpoint, and lower it only by [`Self::following_speed`] or
+/// [`Self::queued`]. Don't choose it or infer queueing from [`Self::velocity`]'s length: path corners lie on the mesh
+/// boundary, and the boundary constraint can shorten the velocity to near zero near a corner however far the endpoint
+/// is and even with no other agents around.
 pub struct NavigationSteering {
-	/// The desired velocity after passing, following, and boundary constraints. Zero means the way forward is closed
-	/// by other agents. Its length drops near the mesh boundary, so take the direction from it, not the gait.
+	/// The desired velocity after passing, following, and boundary constraints. Its length drops near the mesh
+	/// boundary, so take the direction from it, not the gait or queued state.
 	pub velocity: Vector,
 	/// The leader's forward speed plus available contact clearance over two seconds, or infinity without a leader.
 	/// This ceiling is independent of the requested speed, so a standing follower can check room before setting off.
 	pub following_speed: f32,
+	/// Whether other agents closed the forward passing range, requiring the agent to yield and wait.
+	pub queued: bool,
 }
 
 /// The `PlacedAgent` struct joins an agent with where its transforms put it and how fast that moved it.
@@ -378,11 +381,12 @@ impl Navigation {
 			return NavigationSteering {
 				velocity,
 				following_speed: f32::INFINITY,
+				queued: false,
 			};
 		};
 		let NavigationAgent { radius, precedence } = placed.agent;
 		let mut passing = placed.passing;
-		let (velocity, following_speed) = steering::steer(
+		let (velocity, following_speed, queued) = steering::steer(
 			&self.mesh,
 			(position, placed.velocity, radius, precedence),
 			velocity,
@@ -396,6 +400,7 @@ impl Navigation {
 		NavigationSteering {
 			velocity,
 			following_speed,
+			queued,
 		}
 	}
 
@@ -811,13 +816,28 @@ mod tests {
 		let left = agent(&world, 0.3, 0.2);
 		let right = agent(&world, 0.3, -0.2);
 		navigation.update(tick()).unwrap();
-		assert_eq!(navigation.steer(walker, east() * WALK).velocity, Vector::new(0.0, 0.0, 0.0));
+		let blocked = navigation.steer(walker, east() * WALK);
+		assert!(blocked.queued);
+		assert_eq!(blocked.velocity, Vector::new(0.0, 0.0, 0.0));
 		bus.begin_tick();
 		moved(&world, left, 2.0, 0.2);
 		moved(&world, right, 2.0, -0.2);
 		navigation.update(tick()).unwrap();
-		let passing = navigation.steer(walker, east() * WALK).velocity;
-		assert!(passing.x() > 0.0, "the walker resumes forward progress");
+		let passing = navigation.steer(walker, east() * WALK);
+		assert!(!passing.queued);
+		assert!(passing.velocity.x() > 0.0, "the walker resumes forward progress");
+	}
+
+	#[test]
+	fn a_trailing_neighbor_within_contact_distance_does_not_queue_the_leader() {
+		let (bus, world, mut navigation) = floor();
+		bus.begin_tick();
+		let leader = agent(&world, 0.0, 0.0);
+		let _trailer = agent(&world, -0.3, 0.15);
+		navigation.update(tick()).unwrap();
+		let steered = navigation.steer(leader, east() * WALK);
+		assert!(!steered.queued, "a neighbor behind the leader must not queue it");
+		assert_eq!(steered.velocity, east() * WALK);
 	}
 
 	#[test]

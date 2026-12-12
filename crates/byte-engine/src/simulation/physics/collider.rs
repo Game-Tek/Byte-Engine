@@ -33,6 +33,16 @@ pub enum Shapes {
 	/// A convex solid around the points of a mesh, for a body that should collide as its mesh does without the
 	/// mesh's detail. Its corners and edges are rounded by the hull's [`ConvexHull::margin`].
 	ConvexHull(Arc<ConvexHull>),
+	/// A right circular cone with its apex at `apex`, extending along the local +z-axis to a circular base of
+	/// `radius` at `height` away.
+	Cone {
+		/// The radius of the circular base.
+		radius: f32,
+		/// The distance from the apex to the center of the base along the local +z-axis.
+		height: f32,
+		/// The tip of the cone, relative to the collider origin.
+		apex: Point<LocalSpace>,
+	},
 }
 
 impl Shapes {
@@ -66,6 +76,12 @@ impl Shapes {
 		Self::ConvexHull(hull.into())
 	}
 
+	/// Creates a right circular cone collider with its tip at `apex`, extending `height` along the local +z-axis to a
+	/// circular base of `radius`.
+	pub fn cone(radius: f32, height: f32, apex: Point<LocalSpace>) -> Self {
+		Self::Cone { radius, height, apex }
+	}
+
 	/// Returns the unit-mass moments of inertia about the collider's local axes.
 	///
 	/// A sphere, a box, and a capsule are symmetric about the local axes through their middle, so these moments are
@@ -87,6 +103,11 @@ impl Shapes {
 				let tensor = hull.inertia_tensor();
 				return Vec3f::new(tensor[0][0], tensor[1][1], tensor[2][2]);
 			}
+			Self::Cone { radius, height, .. } => {
+				let around = 0.3 * radius * radius;
+				let across = 0.15 * radius * radius + 0.0375 * height * height;
+				return Vec3f::new(across, across, around);
+			}
 		};
 		let x = 2.0 * half_extents.x().abs();
 		let y = 2.0 * half_extents.y().abs();
@@ -103,6 +124,10 @@ impl Shapes {
 			Self::Cube { size } => (Point::origin(), *size),
 			Self::Capsule { radius, height, center } => (*center, Vector::new(*radius, (height * 0.5).max(*radius), *radius)),
 			Self::ConvexHull(hull) => (hull.bounds().center(), hull.bounds().half_extents()),
+			Self::Cone { radius, height, apex } => (
+				*apex + Vector::new(0.0, 0.0, height * 0.5),
+				Vector::new(*radius, *radius, height * 0.5),
+			),
 		};
 		AABB::from_center_and_half_extents(center, half_extents)
 	}
@@ -117,6 +142,7 @@ impl Shapes {
 			Self::Sphere { radius } | Self::Capsule { radius, .. } => return *radius,
 			Self::Cube { size } => *size,
 			Self::ConvexHull(hull) => hull.bounds().half_extents(),
+			Self::Cone { radius, height, .. } => return radius.min(height * 0.5),
 		};
 		half_sizes.to_array().into_iter().map(f32::abs).fold(f32::INFINITY, f32::min)
 	}
@@ -186,5 +212,22 @@ mod tests {
 		// middle is a twelfth of its length squared.
 		assert!(moments.x < 0.4 * 0.9 * 0.9);
 		assert!(moments.x > 1.8 * 1.8 / 12.0 * 0.5);
+	}
+
+	#[test]
+	fn a_cone_reaches_its_radius_and_height_from_its_apex_along_positive_z() {
+		let apex = Point::new(0.0, 1.6, 0.0);
+		let cone = Shapes::cone(4.0, 10.0, apex);
+		let bounds = cone.bounds();
+		assert!((bounds.min() - Point::new(-4.0, -2.4, 0.0)).length() <= 1e-5);
+		assert!((bounds.max() - Point::new(4.0, 5.6, 10.0)).length() <= 1e-5);
+
+		let body = Body::new(BodyTypes::Dynamic, cone.clone());
+		assert!((body.center_of_mass() - Point::new(0.0, 1.6, 7.5)).length() <= 1e-5);
+
+		let moments = cone.principal_inertia();
+		assert!((moments.z - 0.3 * 16.0).abs() <= 1e-5);
+		assert_eq!(moments.x, moments.y);
+		assert!((moments.x - (0.15 * 16.0 + 0.0375 * 100.0)).abs() <= 1e-5);
 	}
 }

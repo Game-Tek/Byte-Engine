@@ -36,6 +36,23 @@ pub fn shapes_overlap<Space>(
 	.holds_origin
 }
 
+/// Returns whether two rounded convex shapes overlap, where each shape is every point within its radius of a core
+/// shape.
+///
+/// Uses only GJK without EPA, so it never allocates and works for any combination of core shapes and radii.
+pub fn rounded_shapes_overlap<Space>(
+	support_a: impl Fn(Vector<Space>) -> Point<Space>,
+	radius_a: f32,
+	support_b: impl Fn(Vector<Space>) -> Point<Space>,
+	radius_b: f32,
+	toward_b: Option<Vector<Space>>,
+) -> bool {
+	let support = |direction| minkowski_support(&support_a, &support_b, direction);
+	let reach = radius_a + radius_b;
+	let search = close_in(support, reach, toward_b.unwrap_or_else(any_direction));
+	search.holds_origin || search.nearest.distance_squared <= reach * reach
+}
+
 /// Returns the contact between shape A and shape B when they overlap, for any two convex shapes.
 ///
 /// The contact's normal is the direction in which shape B has the shortest way out of shape A, its depth is how far

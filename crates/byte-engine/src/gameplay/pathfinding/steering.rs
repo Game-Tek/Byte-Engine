@@ -13,8 +13,9 @@ pub(super) fn steer(
 	velocity: Vector,
 	passing: &mut Option<(u32, bool)>,
 	others: impl Iterator<Item = (u32, Point, Vector, f32, f32)>,
-) -> (Vector, f32) {
+) -> (Vector, f32, bool) {
 	let mut following_speed = f32::INFINITY;
+	let mut queued = false;
 	let others = others.filter(|other| other.4 >= precedence);
 	let stepped = if let Some(direction) = flat_unit(velocity) {
 		let requested_speed = velocity.length();
@@ -35,6 +36,11 @@ pub(super) fn steer(
 				}
 				let time = (distance_xz(position, center) / requested_speed).min(HORIZON_SECONDS);
 				let offset = center + motion * time - position;
+				// A neighbor behind or beside us cannot block forward travel; ignoring them prevents a trailing
+				// neighbor within `contact` distance from casting a 180° cone that falsely queues the leader.
+				if offset.dot(direction) <= 0.0 {
+					return None;
+				}
 				let distance = offset.length();
 				if distance > requested_speed * HORIZON_SECONDS + contact {
 					return None;
@@ -77,6 +83,7 @@ pub(super) fn steer(
 			// A closed forward range is a queue, not a request to turn back into the following characters. Yield
 			// until a forward pass opens; clip-driven callers can begin their stop instead of reversing the line.
 			if angle.abs() >= std::f32::consts::FRAC_PI_2 {
+				queued = true;
 				Vector::new(0.0, 0.0, 0.0)
 			} else {
 				toward(angle) * speed
@@ -111,7 +118,7 @@ pub(super) fn steer(
 	let constrained = match mesh.closest_boundary_point(position) {
 		Some(boundary) => {
 			let Some(toward) = flat_unit(boundary - position) else {
-				return (stepped, following_speed);
+				return (stepped, following_speed, queued);
 			};
 			let approach = stepped.dot(toward);
 			if mesh.locate_polygon(position).is_some() {
@@ -122,7 +129,7 @@ pub(super) fn steer(
 		}
 		None => stepped,
 	};
-	(constrained, following_speed)
+	(constrained, following_speed, queued)
 }
 
 /// Returns the connected range blocking the desired heading, retaining each endpoint's agent as it expands.

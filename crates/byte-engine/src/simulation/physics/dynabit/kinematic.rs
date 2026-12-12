@@ -103,7 +103,9 @@ impl Mover {
 		obstacles.extend(
 			bodies
 				.indexed_iter()
-				.filter(|&(other, body)| other != slot && body.body_type != BodyTypes::Dynamic && near(body))
+				.filter(|&(other, body)| {
+					other != slot && matches!(body.body_type, BodyTypes::Static | BodyTypes::Kinematic) && near(body)
+				})
 				.map(|(other, _)| other as u32),
 		);
 		let found = obstacles.iter().filter_map(|&other| bodies.get_slot(other as usize));

@@ -22,6 +22,7 @@ fn make_world() -> World {
 		delete_channel.listener(),
 		crate::core::standalone::factory::<RayQuery>().listener(),
 		crate::core::standalone::factory(),
+		crate::core::standalone::channel(),
 	)
 }
 
@@ -114,6 +115,7 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 		crate::core::standalone::channel().listener(),
 		queries.listener(),
 		responses,
+		crate::core::standalone::channel(),
 	);
 	// The ground's top is at height one. A static one-meter box hovers over it with its top at 3.5.
 	let ground = make_ground_body();
@@ -1474,6 +1476,7 @@ impl Scene {
 			deletes.listener(),
 			crate::core::standalone::factory::<RayQuery>().listener(),
 			crate::core::standalone::factory(),
+			crate::core::standalone::channel(),
 		);
 		world.set_step_lanes(StepLanes::new([(0, lanes)]));
 		Self {

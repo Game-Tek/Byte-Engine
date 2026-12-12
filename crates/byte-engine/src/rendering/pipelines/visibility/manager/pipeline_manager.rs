@@ -446,10 +446,14 @@ impl PipelineManager for VisibilityPipelineManager {
 				// Frame-wide work runs once per frame, with the first sink, whose camera the views were made for. Later sinks
 				// record after it in the same command buffer, so they sample the maps it rendered.
 				let frame_work = (command_index == 0).then_some(frame_work);
-				// A sink that did not record last frame, or was resized since, has no usable history.
+				// A sink that did not record last frame, was resized since, or cut to another camera has no usable history.
 				let history = previously_recorded_sinks
 					.iter()
-					.find(|previous| previous.index() == sink.index() && previous.extent() == sink.extent())
+					.find(|previous| {
+						previous.index() == sink.index()
+							&& previous.extent() == sink.extent()
+							&& previous.camera() == sink.camera()
+					})
 					.map(|previous| SinkHistory {
 						view: previous.view(),
 						exposure: recorded_exposure,

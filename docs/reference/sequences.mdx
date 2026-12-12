@@ -153,14 +153,15 @@ deleting it stops it.
 
 | Rule | Behavior |
 | --- | --- |
-| Binding | Every slot of the sequence and of its setups must be bound, each to an entity. A player with an unbound slot plays nothing and posts a stop with the reason `failed`. |
+| Binding | Every slot of the sequence and of its setups must be bound, each to an entity, except `window`: an unbound `window` slot binds the window the sequence system was given, when it was given one. A player with an unbound slot plays nothing and posts a stop with the reason `failed`. |
 | Kinds | Every track and override must name a registered kind, and its payload must fit that kind. A player with one that doesn't plays nothing and posts a stop with the reason `failed`. |
-| Loading | A player starts once its sequence, the clips of its animation tracks, and its setups' prefabs are loaded. It doesn't advance before. |
+| Loading | A player that names its sequence by resource ID starts once the sequence, its setups, their prefabs, and the clips of its `transform` tracks are loaded, and doesn't advance before. Controls sent while it waits apply when it starts. A sequence that can't load fails its players. |
 | Start | At its start, the player spawns its sequence cameras, possesses its bound entities, and evaluates time 0. |
-| Possession | Each entity bound to a slot holds a sequenced component while the player plays. See [possession](#possession). |
+| Possession | Each entity bound to a slot is driven by the player while it plays. See [possession](#possession). |
 | End | A player whose time reaches the duration evaluates the duration, then stops with the reason `finished`. |
-| Stop | A stopping player deactivates every active setup, deletes its sequence cameras, and releases possession. Every value its tracks and overrides drove keeps its last value. |
-| Window | When the camera the window shows is one the stop deletes, the window goes back to the camera it showed before the player started. |
+| Stop | A player that stops releases possession and stops advancing. It holds its sequence cameras, its active setups, and every value its tracks and overrides drove until the world deletes it. |
+| Delete | Deleting a player stops it if it plays, deactivates every active setup, and deletes its sequence cameras. Every value its tracks and overrides drove keeps its last value. |
+| Window | The window keeps showing the camera of the last cut. Set the window's camera before deleting a player whose camera the window shows. |
 | Several | Players are independent. When two drive the same property of the same entity in one step, the one created later wins. |
 
 ### Clock
@@ -216,7 +217,7 @@ it advances.
 | Shot | When the current shot changes, including at the start. | The player and the shot's index and name. |
 | Marker | For each marker fired. | The player and the marker's identifier. |
 | Held | When the player reaches a hold. | The player and the hold's name. |
-| Stopped | When the player stops, or when the world deletes it. | The player and the reason: `finished`, `skipped`, `stopped` (deleted), or `failed`. |
+| Stopped | When the player stops, or when the world deletes it before it stopped. | The player and the reason: `finished`, `skipped`, `stopped` (deleted), or `failed`. |
 
 Every update of a step is posted before the step returns, in this order:
 started, shot, markers, held, stopped.
@@ -242,16 +243,16 @@ started, shot, markers, held, stopped.
 
 ## Possession
 
-A possessed entity is one a player drives. While it's possessed:
+A possessed entity is one a player drives. At its start, a player publishes a
+[driven component](/docs/reference/world#driven-entities) naming itself on every
+entity bound to a slot other than `window`.
 
-| System | Behavior |
+| Rule | Behavior |
 | --- | --- |
-| Physics | Its body moves as a kinematic body, to the transform the player publishes. |
-| Navigation | Its steering holds still. |
+| Physics | The entity's body follows the transforms the player publishes; see [driven bodies](/docs/reference/physics#driven-bodies). |
+| Navigation | The entity's steering is zero. |
 | Animation | Its animator plays the player's animation sections over its graph; see [sequenced poses](/docs/reference/animation#sequenced-poses). |
-
-Gameplay can read possession like any other component. An entity possessed by
-several players stays possessed until the last one stops.
+| Release | A player that stops publishes the component with no driver on each entity it possessed, or naming another playing player that also binds the entity. |
 
 ## Track kinds
 
@@ -286,7 +287,8 @@ Applications register their own kinds next to the engine's. A kind marked
 | `speed` | 1 | Clip seconds per sequence second. |
 | `blend_in`, `blend_out` | 0 | Seconds over which the section's weight rises from 0 to 1 after its start and falls back to 0 before its end. |
 | `loop` | `false` | Whether the clip loops. |
-| `root_motion` | `false` | Whether the clip's root displacement since the section's start moves the target, from where it stood at the start. |
+
+A section's root displacement doesn't move the target: place the target with a `transform` track.
 
 ## Limits
 

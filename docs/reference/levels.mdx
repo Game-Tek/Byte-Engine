@@ -81,6 +81,7 @@ these:
 | `navigation_area` | `walkable` or `obstacle`, holding `half_extents` as `[x, z]` in meters. | A [navigation area](/docs/reference/navigation). |
 | `waypoint` | An empty object, `{}`. | A [waypoint](#waypoints). |
 | `hinge` | `first` and `second` as entity references, `axis` as `[x, y, z]` in the first body's space, and optionally `limit` as `[start, end]` in radians. | A hinge constraint between two bodies. |
+| `sequence` | `sequence`, a [resource reference](#resource-references) to a [sequence](/docs/reference/sequences), and optionally `bindings`, an object that maps each slot to an entity reference, and `autoplay`, `true` by default. | A [sequence player](/docs/reference/sequences#players) on the entity, which starts paused when `autoplay` is `false`. |
 
 A `transform` field that's missing takes the identity's value.
 

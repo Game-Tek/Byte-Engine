@@ -112,6 +112,17 @@ pub struct World {
 	obstacles: Vec<u32>,
 	/// Working storage for the sweeps of kinematic bodies.
 	scratch: ContactScratch,
+	/// The entities an outside driver places, whether or not their body exists yet. See [`Self::set_driven`].
+	driven: Vec<DrivenBody>,
+}
+
+/// The `DrivenBody` struct is one driven entity and what its body had before the driver took it, to give back on
+/// release.
+#[derive(Debug, Clone, Copy)]
+struct DrivenBody {
+	handle: Handle,
+	/// The body's reciprocal mass and gravity before it was driven, or `None` while the entity has no body.
+	kept: Option<(f32, bool)>,
 }
 
 impl World {
@@ -158,6 +169,51 @@ impl World {
 			movers: Vec::new(),
 			obstacles: Vec::new(),
 			scratch: ContactScratch::default(),
+			driven: Vec::new(),
+		}
+	}
+
+	/// Makes the body created with `handle` follow its transformation updates exactly while `driven`, as a
+	/// [driven body](/docs/reference/physics#driven-bodies): no velocity, no gravity, and no mass for contacts to
+	/// move. Releasing it gives its mass and gravity back, at rest. A handle without a body yet is driven from its
+	/// body's creation.
+	pub fn set_driven(&mut self, handle: Handle, driven: bool) {
+		let known = self.driven.iter().position(|body| body.handle == handle);
+		match (driven, known) {
+			(true, None) => {
+				self.driven.push(DrivenBody { handle, kept: None });
+				self.hold_driven(self.driven.len() - 1);
+			}
+			(false, Some(index)) => {
+				let released = self.driven.swap_remove(index);
+				let (Some((inv_mass, gravity)), Some(&slot)) = (released.kept, self.handles_to_bodies.get(&handle)) else {
+					return;
+				};
+				let body = &mut self.bodies.get_mut()[slot];
+				(body.inv_mass, body.gravity) = (inv_mass, gravity);
+				(body.linear_velocity, body.angular_velocity) = (Vector::zero(), Vector::zero());
+				self.wake(slot.index());
+			}
+			_ => {}
+		}
+	}
+
+	/// Takes the body of the driven entity at `index` of [`Self::driven`] from the simulation, once it exists, keeping
+	/// what release gives back.
+	fn hold_driven(&mut self, index: usize) {
+		let driven = &mut self.driven[index];
+		let Some(&slot) = self.handles_to_bodies.get(&driven.handle) else {
+			return;
+		};
+		let body = &mut self.bodies.get_mut()[slot];
+		if driven.kept.is_none() {
+			driven.kept = Some((body.inv_mass, body.gravity));
+		}
+		(body.inv_mass, body.gravity) = (0.0, false);
+		(body.linear_velocity, body.angular_velocity) = (Vector::zero(), Vector::zero());
+		// A kinematic body forgets where it was going and how fast it fell; its driver places it from now on.
+		if let Some(mover) = self.movers.iter_mut().find(|mover| mover.handle == driven.handle) {
+			(mover.placed, mover.target, mover.fall) = (true, None, Vector::zero());
 		}
 	}
 
@@ -490,6 +546,10 @@ impl World {
 	fn move_kinematic(&mut self, seconds: f32, transforms_tx: &impl Channel<TransformationUpdate>) {
 		for mover in 0..self.movers.len() {
 			let mover = &mut self.movers[mover];
+			// A driven body neither falls nor sweeps; its driver places it.
+			if self.driven.iter().any(|body| body.handle == mover.handle) {
+				continue;
+			}
 			let Some(&index) = self.handles_to_bodies.get(&mover.handle) else {
 				continue;
 			};
@@ -537,11 +597,14 @@ impl World {
 			let Some(index) = self.handles_to_bodies.get(&handle).copied() else {
 				continue;
 			};
+			// A driven body is placed where it is told, whatever its type.
+			let driven = self.driven.iter().any(|body| body.handle == handle);
 			let body = &mut self.bodies.get_mut()[index];
 			let transform = message.transform();
 			let placed = (transform.get_position(), transform.get_orientation(), transform.scale());
 			// A kinematic body that has been placed turns as it is told, and moves toward the position in the next step.
 			if body.body_type == BodyTypes::Kinematic
+				&& !driven
 				&& let Some(mover) = self.movers.iter_mut().find(|mover| mover.handle == handle)
 			{
 				if mover.placed {
@@ -858,6 +921,11 @@ impl World {
 		// sleeps where it is.
 		if self.sleep.asleep() != 0 {
 			self.wake_held_to(handle);
+		}
+		// A body created for a driven entity is driven from the start, keeping what it was created with.
+		if let Some(driven) = self.driven.iter().position(|driven| driven.handle == handle) {
+			self.driven[driven].kept = None;
+			self.hold_driven(driven);
 		}
 	}
 

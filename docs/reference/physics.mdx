@@ -91,6 +91,18 @@ A kinematic body doesn't step up onto ledges or refuse steep slopes. A slope
 lets it slide up as far as the target leads. Only gravity moves a body without
 a target.
 
+## Driven bodies
+
+A body whose entity is [driven](/docs/reference/world#driven-entities) moves
+only where its driver places it.
+
+| Rule | Behavior |
+| --- | --- |
+| Place | Every transformation update re-places the body, including a kinematic body's: it doesn't sweep toward it as a target. |
+| Motion | The body has no velocity, and neither gravity nor contacts move it. Contacts still push dynamic bodies out of it, as from a body without mass. |
+| Release | Releasing the body gives it back its mass and gravity, at rest where it was last placed. A kinematic body's next update is a target again. |
+| Order | A body created after its entity was driven is driven from its creation. |
+
 ## Constraints
 
 A constraint joins two bodies. Its anchors default to both origins, and angles

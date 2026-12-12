@@ -5,12 +5,14 @@
 //! system needs to consume or replace the complete transform. These traits are
 //! used by physics bodies, cameras, lights, and renderable meshes.
 
+pub mod driven;
 pub mod orientable;
 pub mod positionable;
 pub mod scalable;
 pub mod transform;
 pub mod transformable;
 
+pub use driven::Driven;
 pub use orientable::Orientable;
 pub use positionable::Positionable;
 pub use scalable::Scalable;

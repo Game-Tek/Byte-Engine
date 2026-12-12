@@ -601,3 +601,38 @@ fn placer_names_the_instance_that_spawned_a_prefab_entity() {
 	let placers = (0..6).map(|entity| loaded.placer(entity)).collect::<Vec<_>>();
 	assert_eq!(placers, [Some(0), Some(1), Some(2), Some(1), Some(1), None]);
 }
+
+#[test]
+fn a_sequence_entity_publishes_a_player_of_the_named_sequence_bound_to_level_entities() {
+	let world = MessageScope::standalone("world");
+	let mut names = world.factory::<Name>().listener();
+	let mut players = world.factory::<crate::sequence::SequencePlayer>().listener();
+
+	spawn(
+		&spawner(),
+		&world,
+		r#"{ entities: [
+			{ id: "hero", components: { name: "hero" } },
+			{ id: "door", components: { name: "door" } },
+			{ components: { sequence: {
+				sequence: { "$resource": "intro.sequence" },
+				bindings: { hero: { "$entity": "hero" }, door: { "$entity": "door" } },
+				autoplay: false,
+			} } },
+		] }"#,
+	)
+	.unwrap();
+
+	let named: Vec<_> = drain(&mut names);
+	let hero = named.iter().find(|(_, name)| name.as_str() == "hero").unwrap().0;
+	let door = named.iter().find(|(_, name)| name.as_str() == "door").unwrap().0;
+	let players = drain(&mut players);
+	assert_eq!(players.len(), 1);
+	assert_eq!(
+		players[0].1,
+		crate::sequence::SequencePlayer::named("intro.sequence")
+			.bind("door", door)
+			.bind("hero", hero)
+			.paused()
+	);
+}

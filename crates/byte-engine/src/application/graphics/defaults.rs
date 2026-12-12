@@ -236,6 +236,25 @@ impl GraphicsApplication {
 		system
 	}
 
+	/// Creates the world's sequence system with the track kinds `kinds` and queues its load worker on the loading
+	/// thread.
+	///
+	/// Pass [`TrackKinds::with_engine_kinds`](crate::sequence::TrackKinds::with_engine_kinds) plus your application's
+	/// kinds. Once the window that cutscenes cut is open, pass its handle to
+	/// [`SequenceSystem::set_window`](crate::sequence::SequenceSystem::set_window). Next, step the system each simulation step with
+	/// [`SequenceSystem::step`](crate::sequence::SequenceSystem::step), after gameplay tasks and before animation and
+	/// physics.
+	pub fn setup_sequence_system(&mut self, kinds: crate::sequence::TrackKinds) -> crate::sequence::SequenceSystem {
+		let (system, worker) =
+			crate::sequence::SequenceSystem::new(self.world(), self.messages(), kinds, self.resource_manager_handle());
+
+		self.add_deferred_task(move |runtime| {
+			runtime.spawn(worker.run()).detach();
+		});
+
+		system
+	}
+
 	/// Creates an [`AnimationPool`] with the given decoded-clip byte budget and
 	/// queues its load worker on the application's loading thread.
 	///

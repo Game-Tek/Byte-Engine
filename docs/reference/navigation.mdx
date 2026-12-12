@@ -86,6 +86,8 @@ other agents. Their length excludes local passes around other agents.
 | Agent | The agent that steers. Its radius sizes contacts with other agents. An agent without a transform gets its input velocity unchanged. |
 | Velocity | The desired velocity on XZ at the agent's gait speed. Zero means standing still. |
 
+A [driven](/docs/reference/world#driven-entities) agent's steering is zero, with no leader and no queue, whatever its input. Other agents still steer around it.
+
 | Rule | Result |
 | --- | --- |
 | Precedence | An agent yields only to others of equal or greater precedence. |

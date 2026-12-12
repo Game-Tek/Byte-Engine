@@ -28,9 +28,12 @@ use resource_management::{
 		sequence::{Sequence, Setup, SetupSource},
 	},
 };
-pub use system::SequenceSystem;
+pub use system::{SequenceLoadWorker, SequenceSystem};
 
-use crate::{core::handle::Handle, core::messaging::message::Message, gameplay::Loaded};
+use crate::{
+	core::{handle::Handle, messaging::message::Message, messaging::message_bus::MessageScope},
+	gameplay::Loaded,
+};
 
 /// The clips a sequence's `transform` and `animation` tracks name, by resource ID.
 pub type Animations = HashMap<String, Animation>;
@@ -334,6 +337,21 @@ impl SequencePlayer {
 	}
 }
 
+/// Creates `player` on `world` and resolves once it stops, with the player's handle and why it stopped, so a gameplay
+/// task can play a cutscene and then carry on.
+///
+/// A finished or skipped player still shows its last shot: set the window's camera, then delete the handle. To react
+/// to markers or holds while it plays, read [`SequenceMarker`] and [`SequenceHeld`] from listeners of your own.
+pub async fn play(world: &MessageScope, player: SequencePlayer) -> (Handle, StopReason) {
+	use crate::core::factory::Creator as _;
+
+	// Listen before creating, so a player that fails at its first step is still heard.
+	let mut stopped = world.channel::<SequenceStopped>().listener();
+	let handle = world.create(player).handle();
+	let stop = stopped.recv_where(|stop| stop.player == handle).await;
+	(handle, stop.reason)
+}
+
 /// The `SequenceControl` enum is what gameplay tells a playing [`SequencePlayer`], such as releasing a hold once the
 /// player made a choice.
 ///
@@ -434,29 +452,3 @@ impl Message for SequenceShot {}
 impl Message for SequenceMarker {}
 impl Message for SequenceHeld {}
 impl Message for SequenceStopped {}
-
-/// The `Sequenced` struct marks an entity a sequence player drives, so the systems that would move it hold back.
-///
-/// The sequence system publishes it on every entity a player binds when the player starts, and publishes it released
-/// when the player stops. Read it like any component to keep gameplay from fighting a cutscene.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sequenced {
-	player: Option<Handle>,
-}
-
-impl Sequenced {
-	/// Marks an entity driven by `player`.
-	pub(crate) fn by(player: Handle) -> Self {
-		Self { player: Some(player) }
-	}
-
-	/// Marks an entity no player drives anymore.
-	pub(crate) fn released() -> Self {
-		Self { player: None }
-	}
-
-	/// The player driving the entity, or `None` when it's released.
-	pub fn player(&self) -> Option<Handle> {
-		self.player
-	}
-}

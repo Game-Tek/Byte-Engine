@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{
 	LoadedSequence, SequenceBuilder, SequenceControl, SequenceHeld, SequenceId, SequenceMarker, SequenceMarkerId,
-	SequencePlayer, SequenceShot, SequenceStopped, SequenceSystem, Sequenced, StopReason, TrackKinds,
+	SequencePlayer, SequenceShot, SequenceStopped, SequenceSystem, StopReason, TrackKinds,
 };
 use crate::{
 	MediaTime,
@@ -23,7 +23,7 @@ use crate::{
 	},
 	gameplay::{Loaded, Name, Spawner},
 	simulation::{
-		space::{PlaceTransformation, Transform},
+		space::{Driven, PlaceTransformation, Transform},
 		time::Time,
 	},
 };
@@ -40,7 +40,7 @@ impl Rig {
 	fn new() -> Self {
 		let world = MessageScope::standalone("world");
 		let app = MessageScope::standalone("app");
-		let system = SequenceSystem::new(&world, &app, TrackKinds::with_engine_kinds());
+		let system = SequenceSystem::detached(&world, &app, TrackKinds::with_engine_kinds());
 		Self {
 			world,
 			app,
@@ -289,7 +289,7 @@ fn skip_fires_only_the_required_markers_ahead_and_stops_as_skipped_at_the_end() 
 #[test]
 fn a_player_possesses_its_bound_entities_until_it_finishes() {
 	let mut rig = Rig::new();
-	let mut sequenced = rig.world.factory::<Sequenced>().listener();
+	let mut sequenced = rig.world.factory::<Driven>().listener();
 	let mut stopped = rig.world.channel::<SequenceStopped>().listener();
 	let id = rig.register(held(clock_sequence()));
 	let hero = rig.entity("hero");
@@ -298,7 +298,7 @@ fn a_player_possesses_its_bound_entities_until_it_finishes() {
 	rig.step(1.0);
 	let marks = sequenced.to_vec();
 	assert_eq!(marks.len(), 1);
-	assert_eq!((marks[0].handle(), marks[0].data().player()), (hero, Some(player)));
+	assert_eq!((marks[0].handle(), marks[0].data().driver()), (hero, Some(player)));
 
 	rig.step(3.0);
 	assert_eq!(
@@ -310,7 +310,7 @@ fn a_player_possesses_its_bound_entities_until_it_finishes() {
 	);
 	let marks = sequenced.to_vec();
 	assert_eq!(
-		(marks[0].handle(), marks[0].data().player()),
+		(marks[0].handle(), marks[0].data().driver()),
 		(hero, None),
 		"possession is released at the end"
 	);
@@ -320,7 +320,7 @@ fn a_player_possesses_its_bound_entities_until_it_finishes() {
 fn a_player_with_an_unbound_slot_fails_without_driving_anything() {
 	let mut rig = Rig::new();
 	let mut stopped = rig.world.channel::<SequenceStopped>().listener();
-	let mut sequenced = rig.world.factory::<Sequenced>().listener();
+	let mut sequenced = rig.world.factory::<Driven>().listener();
 	let id = rig.register(held(clock_sequence().slot("door")));
 	let hero = rig.entity("hero");
 	let player = rig.play(SequencePlayer::new(id).bind("hero", hero));
@@ -608,4 +608,96 @@ fn a_setup_override_applies_once_when_the_setup_activates() {
 		.map(CreateMessage::into_data)
 		.collect();
 	assert_eq!(lenses, [Camera::new().with_exposure(-2.0)], "an override publishes once");
+}
+
+#[test]
+fn a_player_naming_a_registered_resource_plays_it_and_one_naming_nothing_loadable_fails() {
+	let mut rig = Rig::new();
+	let mut transforms = rig.world.factory::<Transform>().listener();
+	let mut stopped = rig.world.channel::<SequenceStopped>().listener();
+	let mut loaded = held(clock_sequence());
+	loaded.id = Some("intro.sequence".into());
+	rig.register(loaded);
+	let hero = rig.entity("hero");
+	rig.play(SequencePlayer::named("intro.sequence").bind("hero", hero));
+	// A detached system has no load worker, so a sequence it doesn't hold can't load.
+	let lost = rig.play(SequencePlayer::named("missing.sequence").bind("hero", hero));
+
+	rig.step(1.0);
+	assert!(close(*xs(&mut transforms, hero).last().unwrap(), 1.0));
+	assert_eq!(
+		stopped.to_vec(),
+		[SequenceStopped {
+			player: lost,
+			reason: StopReason::Failed
+		}]
+	);
+}
+
+#[test]
+fn an_entity_two_players_possess_stays_possessed_until_both_stop() {
+	let mut rig = Rig::new();
+	let mut sequenced = rig.world.factory::<Driven>().listener();
+	let short = rig.register(held(SequenceBuilder::new(1.0).slot("hero")));
+	let long = rig.register(held(SequenceBuilder::new(3.0).slot("hero")));
+	let hero = rig.entity("hero");
+	rig.play(SequencePlayer::new(short).bind("hero", hero));
+	let second = rig.play(SequencePlayer::new(long).bind("hero", hero));
+	rig.step(0.5);
+	sequenced.to_vec();
+
+	rig.step(1.0);
+	let marks = sequenced.to_vec();
+	assert_eq!(
+		marks.last().map(|mark| mark.data().driver()),
+		Some(Some(second)),
+		"the longer player still drives it"
+	);
+
+	rig.step(2.0);
+	assert_eq!(sequenced.to_vec().last().map(|mark| mark.data().driver()), Some(None));
+}
+
+#[cfg(feature = "headed")]
+#[test]
+fn a_player_that_leaves_the_window_unbound_cuts_the_systems_window() {
+	use crate::rendering::SetWindowCamera;
+
+	let mut rig = Rig::new();
+	let mut cuts = rig.app.channel::<SetWindowCamera>().listener();
+	let window = rig.entity("window");
+	rig.system.set_window(window);
+	let id = rig.register(shot_sequence());
+	rig.play(SequencePlayer::new(id));
+
+	rig.step(0.0);
+	assert_eq!(
+		cuts.to_vec().iter().map(SetWindowCamera::window).collect::<Vec<_>>(),
+		[window]
+	);
+}
+
+#[test]
+fn a_task_awaits_a_played_sequence_until_it_stops() {
+	use crate::gameplay::tasks::Runtime;
+
+	let mut rig = Rig::new();
+	let id = rig.register(held(clock_sequence()));
+	let hero = rig.entity("hero");
+	let mut runtime = Runtime::new(&rig.world, None::<StopReason>);
+	let world = rig.world.clone();
+	runtime.spawn(|tasks| async move {
+		let (_, reason) = super::play(&world, SequencePlayer::new(id).bind("hero", hero)).await;
+		tasks.with(|done| *done = Some(reason)).await;
+	});
+
+	runtime.poll();
+	for _ in 0..3 {
+		rig.step(1.0);
+		runtime.poll();
+		assert_eq!(*runtime.context(), None, "the task waits while the sequence plays");
+	}
+	rig.step(1.0);
+	runtime.poll();
+	assert_eq!(*runtime.context(), Some(StopReason::Finished));
 }

@@ -102,6 +102,23 @@ A transform is a world location, scale, and orientation.
 | Hierarchy | A transformation update is always a world transform. A parented transformation update carries a parent handle and a transform local to the parent instead; an unparent update ends it. See [anchors](#anchors) for the usual way to send them. |
 | Poses | A pose update carries an entity's global affine transforms, one per skeleton node, on the world's pose route, in headed builds only. |
 
+## Driven entities
+
+A driven component marks an entity whose transform an outside driver, such as a
+[sequence player](/docs/reference/sequences#possession), publishes. Systems that
+would move the entity hold back while it's driven.
+
+| Field | Value |
+| --- | --- |
+| Driver | The handle of the entity that drives it, or none once released. |
+
+| Rule | Behavior |
+| --- | --- |
+| Driven | An entity whose latest driven component names a driver is driven. |
+| Released | Publishing the component with no driver releases the entity. Deleting the driver doesn't release it. |
+| Physics | A driven body follows its transformation updates exactly; see [driven bodies](/docs/reference/physics#driven-bodies). |
+| Navigation | A driven agent's steering is zero; see [steering](/docs/reference/navigation#steering). |
+
 ## Anchors
 
 An anchor attaches one thing, its target, to another, its source, so the target

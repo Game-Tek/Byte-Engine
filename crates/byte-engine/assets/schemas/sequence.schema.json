@@ -644,11 +644,6 @@
         "loop": {
           "type": "boolean",
           "default": false
-        },
-        "root_motion": {
-          "description": "Whether the clip's root displacement moves the target.",
-          "type": "boolean",
-          "default": false
         }
       }
     },

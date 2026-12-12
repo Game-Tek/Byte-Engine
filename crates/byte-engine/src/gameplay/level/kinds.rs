@@ -16,7 +16,8 @@ use crate::{
 
 impl Spawner {
 	/// Creates a spawner that knows the engine's kinds: `name`, `mesh`, `directional_light`,
-	/// `point_light`, `cone_light`, `lightmap`, `terrain`, `body`, `navigation_area`, `hinge`, and `waypoint`.
+	/// `point_light`, `cone_light`, `lightmap`, `terrain`, `body`, `navigation_area`, `hinge`, `waypoint`, and
+	/// `sequence`.
 	///
 	/// A build without rendering ignores `mesh`, the lights, `lightmap`, and `terrain`, so a server spawns the same levels as its
 	/// clients.
@@ -28,6 +29,7 @@ impl Spawner {
 		spawner.register_with("navigation_area", navigation_area).expect(DISTINCT);
 		spawner.register_with("hinge", hinge).expect(DISTINCT);
 		spawner.register::<Waypoint>("waypoint").expect(DISTINCT);
+		spawner.register_with("sequence", sequence).expect(DISTINCT);
 		#[cfg(feature = "headed")]
 		{
 			spawner.register_with("mesh", rendering::mesh).expect(DISTINCT);
@@ -58,6 +60,26 @@ impl Spawner {
 }
 
 const DISTINCT: &str = "The engine's level kinds have distinct names.";
+
+/// The `SequencePayload` struct is the authored form of a sequence player, binding slots to entities of the level.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SequencePayload {
+	sequence: super::ResourceRef,
+	#[serde(default)]
+	bindings: std::collections::BTreeMap<String, EntityRef>,
+	#[serde(default = "yes")]
+	autoplay: bool,
+}
+
+/// Turns a `sequence` payload into a player of the sequence it names, which the sequence system loads.
+fn sequence(payload: SequencePayload) -> Result<crate::sequence::SequencePlayer, String> {
+	let mut player = crate::sequence::SequencePlayer::named(payload.sequence.into_id());
+	for (slot, entity) in payload.bindings {
+		player = player.bind(slot, entity.handle());
+	}
+	Ok(if payload.autoplay { player } else { player.paused() })
+}
 
 fn name(name: String) -> Result<Name, String> {
 	if name.is_empty() {

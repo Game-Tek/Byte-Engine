@@ -146,6 +146,9 @@ pub struct Navigation {
 	/// created, so keying by them iterates in creation order, which decides who keeps overlaps.
 	areas_by_id: BTreeMap<u32, (NavigationArea, Option<Transform>)>,
 	agents_by_id: BTreeMap<u32, PlacedAgent>,
+	driven: DefaultListener<CreateMessage<crate::simulation::space::Driven>>,
+	/// The handle ids of the entities an outside driver places, whose steering holds still.
+	driven_ids: Vec<u32>,
 	mesh: NavigationMesh,
 	#[cfg(feature = "headed")]
 	drawing: Option<Drawing>,
@@ -226,6 +229,8 @@ impl Navigation {
 			deletions: world.channel::<DeleteMessage>().listener(),
 			areas_by_id: BTreeMap::new(),
 			agents_by_id: BTreeMap::new(),
+			driven: world.factory().listener(),
+			driven_ids: Vec::new(),
 			mesh: NavigationMesh::new(Vec::new(), Vec::new()).expect("an empty mesh is valid"),
 			#[cfg(feature = "headed")]
 			drawing: debug.then(|| Drawing {
@@ -264,6 +269,13 @@ impl Navigation {
 					passing: None,
 				})
 				.agent = agent;
+		}
+		while let Some(message) = self.driven.read() {
+			let id = message.handle().id();
+			self.driven_ids.retain(|&driven| driven != id);
+			if message.data().driver().is_some() {
+				self.driven_ids.push(id);
+			}
 		}
 		// The route carries every entity's transforms, so only the areas' own count as changes.
 		while let Some(message) = self.transforms.read() {
@@ -308,6 +320,7 @@ impl Navigation {
 		}
 		while let Some(message) = self.deletions.read() {
 			let id = message.handle().id();
+			self.driven_ids.retain(|&driven| driven != id);
 			changed |= self.areas_by_id.remove(&id).is_some();
 			let agent_removed = self.agents_by_id.remove(&id).is_some();
 			#[cfg(feature = "headed")]
@@ -377,6 +390,14 @@ impl Navigation {
 	/// the boundary lowers it below a walk.
 	pub fn steer(&mut self, agent: Handle, velocity: Vector) -> NavigationSteering {
 		let id = agent.id();
+		// A driven agent's driver moves it, so its steering holds still.
+		if self.driven_ids.contains(&id) {
+			return NavigationSteering {
+				velocity: Vector::new(0.0, 0.0, 0.0),
+				following_speed: f32::INFINITY,
+				queued: false,
+			};
+		}
 		let Some((placed, position)) = self.agents_by_id.get(&id).and_then(|placed| Some((placed, placed.position?))) else {
 			return NavigationSteering {
 				velocity,
@@ -513,6 +534,31 @@ mod tests {
 	const WALK: f32 = 1.4;
 	fn east() -> Vector {
 		Vector::new(1.0, 0.0, 0.0)
+	}
+
+	#[test]
+	fn a_driven_agent_holds_still_until_released_and_others_still_steer_around_it() {
+		let (bus, world, mut navigation) = floor();
+		let driven = agent(&world, 0.0, 0.0);
+		let walker = agent(&world, -1.0, 0.0);
+		bus.begin_tick();
+		world
+			.factory::<crate::simulation::space::Driven>()
+			.derive(driven, crate::simulation::space::Driven::by(walker));
+		navigation.update(tick()).expect("the agents stand");
+
+		let held = navigation.steer(driven, east() * WALK);
+		assert_eq!(held.velocity, Vector::new(0.0, 0.0, 0.0));
+		assert!(!held.queued);
+		let around = navigation.steer(walker, east() * WALK);
+		assert!(around.velocity.z().abs() > 0.0, "the walker passes the driven agent: {:?}", around.velocity);
+
+		bus.begin_tick();
+		world
+			.factory::<crate::simulation::space::Driven>()
+			.derive(driven, crate::simulation::space::Driven::released());
+		navigation.update(tick()).expect("the agents stand");
+		assert_eq!(navigation.steer(driven, east() * WALK).velocity, east() * WALK);
 	}
 
 	#[test]

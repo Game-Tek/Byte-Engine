@@ -38,6 +38,8 @@ pub struct Physics {
 	/// Reads the transforms authored for a step, and afterwards the ones the step published, so the step's
 	/// own results never come back as authored transforms.
 	authored: DefaultListener<TransformationUpdate>,
+	/// Reads which entities an outside driver places, for [`dynabit::World::set_driven`].
+	driven: DefaultListener<crate::core::factory::CreateMessage<crate::simulation::space::Driven>>,
 }
 
 impl Physics {
@@ -62,6 +64,7 @@ impl Physics {
 			world,
 			transforms,
 			authored,
+			driven: scope.factory().listener(),
 		}
 	}
 
@@ -71,6 +74,9 @@ impl Physics {
 	/// dispatch of `alley` may be running, so call it outside lane executions such as
 	/// `GraphicsApplication::run_lanes`.
 	pub fn step(&mut self, time: Time, alley: &mut Alley) {
+		while let Some(driven) = self.driven.read() {
+			self.world.set_driven(driven.handle(), driven.data().driver().is_some());
+		}
 		self.world.update(time, &mut self.authored, &self.transforms, alley);
 		// Physics results return on the shared transform route; drop them so the next step collects only
 		// authored transforms.
@@ -290,5 +296,61 @@ mod tests {
 			sensor: hearing,
 			other: pulse,
 		}));
+	}
+
+	#[test]
+	fn a_driven_body_stays_where_it_is_placed_and_falls_again_once_released() {
+		use crate::simulation::space::Driven;
+
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let mut physics = Physics::new(&world, &[][..] as &[resource_management::parameters::Parameter]);
+		let transforms = world.channel::<TransformationUpdate>();
+		let mut responses = world.factory::<RayQueryResponse>().listener();
+		let mut alley = Alley::with_parallelism(1);
+		let step = MediaTime::from_seconds_f32(1.0 / 60.0);
+		let mut tick = |physics: &mut Physics| {
+			physics.step(Time::new(step, step), &mut alley);
+			physics.flush_deletions();
+			bus.begin_tick();
+		};
+		// The height of the top of whatever lies under `x`, read with a ray query answered in the next tick.
+		let mut top = |physics: &mut Physics, tick: &mut dyn FnMut(&mut Physics), x: f32| {
+			world
+				.create(RayQuery::segment(Point::new(x, 20.0, 0.0), Point::new(x, -20.0, 0.0)).expect("a segment"))
+				.handle();
+			tick(physics);
+			tick(physics);
+			responses.to_vec().last().and_then(|response| response.data().hit()).map(|hit| hit.point().y())
+		};
+
+		bus.begin_tick();
+		let falling = world.create(Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5))).handle();
+		let walking = world
+			.create(Body::new(BodyTypes::Kinematic, Shapes::sphere(0.5)).with_gravity(true))
+			.handle();
+		for (body, x) in [(falling, 0.0), (walking, 3.0)] {
+			world.factory::<Driven>().derive(body, Driven::by(body));
+			transforms.send(TransformationUpdate::new(body, Transform::from_position(Point::new(x, 5.0, 0.0))));
+		}
+		for _ in 0..30 {
+			tick(&mut physics);
+		}
+		assert_eq!(top(&mut physics, &mut tick, 0.0), Some(5.5), "gravity doesn't pull a driven dynamic body");
+		assert_eq!(top(&mut physics, &mut tick, 3.0), Some(5.5), "gravity doesn't pull a driven kinematic body");
+
+		// A later update places the kinematic body at once instead of becoming a target it sweeps toward.
+		transforms.send(TransformationUpdate::new(walking, Transform::from_position(Point::new(3.0, 9.0, 0.0))));
+		tick(&mut physics);
+		assert_eq!(top(&mut physics, &mut tick, 3.0), Some(9.5));
+
+		world.factory::<Driven>().derive(falling, Driven::released());
+		for _ in 0..30 {
+			tick(&mut physics);
+		}
+		assert!(
+			top(&mut physics, &mut tick, 0.0).is_some_and(|y| y < 5.0),
+			"the released body falls"
+		);
 	}
 }

@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 
 use super::{
 	LoadedSequence, SequenceControl, SequenceHeld, SequenceId, SequenceMarker, SequenceMarkerId, SequencePlayer, SequenceRef,
-	SequenceShot, SequenceStarted, SequenceStopped, Sequenced, StopReason, clock,
+	SequenceShot, SequenceStarted, SequenceStopped, StopReason, clock,
 	kinds::{Decoding, Evaluation, Form, Latest, Motion, Track, TrackKinds},
 };
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
 		level::{Placement, level_entity_handle_from_root},
 	},
 	simulation::{
-		space::{PlaceTransformation, Transform, TransformationUpdate},
+		space::{Driven, PlaceTransformation, Transform, TransformationUpdate},
 		time::Time,
 	},
 };
@@ -38,9 +38,11 @@ const WINDOW: &str = "window";
 /// The `SequenceSystem` struct plays the sequence players of a world scope, so cutscenes drive the world's entities
 /// on the simulation's clock.
 ///
-/// Create it with [`Self::new`] before the players and the entities they bind, [register](Self::register) the
-/// sequences to play, then call [`Self::step`] once per simulation step: after gameplay tasks poll, so a task that
-/// creates a player starts it that step, and before animation and physics step, so they read what it published.
+/// Create it with [`Self::new`] before the players and the entities they bind, and spawn its
+/// [`SequenceLoadWorker`] on the loading thread. [Register](Self::register) sequences built or loaded in code; a player
+/// that names a sequence by resource ID, such as a level's `sequence` kind, loads it through the worker. Then call
+/// [`Self::step`] once per simulation step: after gameplay tasks poll, so a task that creates a player starts it that
+/// step, and before animation and physics step, so they read what it published.
 pub struct SequenceSystem {
 	world: MessageScope,
 	/// The application's scope, which carries window camera changes.
@@ -59,8 +61,52 @@ pub struct SequenceSystem {
 	held: DefaultChannel<SequenceHeld>,
 	stopped: DefaultChannel<SequenceStopped>,
 	players: Vec<Player>,
+	/// Players whose sequence is loading, in creation order.
+	waiting: Vec<Waiting>,
+	/// The resource IDs of the sequences loading, and whether each request reached the worker.
+	loads: Vec<(String, bool)>,
+	commands: kanal::Sender<String>,
+	completions: kanal::Receiver<LoadCompletion>,
+	/// The window an unbound `window` slot binds.
+	window: Option<Handle>,
 	/// Scratch for the setups a time needs active, kept so steps allocate nothing.
 	wanted: Vec<bool>,
+}
+
+/// A loaded sequence, or why it couldn't load, by the resource ID it was requested by.
+type LoadCompletion = (String, Result<LoadedSequence, String>);
+
+/// How many sequence loads can wait for the worker at once; more wait in the system until there's room.
+const LOAD_QUEUE_CAPACITY: usize = 16;
+
+/// The `Waiting` struct is a player created before the sequence it names was loaded.
+struct Waiting {
+	handle: Handle,
+	request: SequencePlayer,
+	/// Controls sent while it waited, applied once it plays.
+	pending: SmallVec<[SequenceControl; 2]>,
+}
+
+/// The `SequenceLoadWorker` struct loads the sequences players name by resource ID, away from the simulation thread.
+///
+/// [`SequenceSystem::new`] returns it; spawn [`Self::run`] on the async runtime that serves resource requests, as
+/// `GraphicsApplication::setup_sequence_system` does.
+pub struct SequenceLoadWorker {
+	resources: crate::core::EntityHandle<resource_management::ResourceManager>,
+	commands: kanal::AsyncReceiver<String>,
+	completions: kanal::AsyncSender<LoadCompletion>,
+}
+
+impl SequenceLoadWorker {
+	/// Loads requested sequences, with their setups, prefabs, and clips, until the system is dropped.
+	pub async fn run(self) {
+		while let Ok(id) = self.commands.recv().await {
+			let loaded = LoadedSequence::load(&self.resources, &id).await;
+			if self.completions.send((id, loaded)).await.is_err() {
+				break;
+			}
+		}
+	}
 }
 
 /// The `Player` struct is one adopted [`SequencePlayer`] and everything it decoded and spawned.
@@ -122,12 +168,45 @@ struct SetupState {
 }
 
 impl SequenceSystem {
-	/// Creates the system for the players created on `world` from now on.
+	/// Creates the system for the players created on `world` from now on, and the worker that loads the sequences they
+	/// name by resource ID from `resources`.
 	///
 	/// `app` is the application's message scope, which carries window camera changes; `kinds` decodes tracks, usually
-	/// [`TrackKinds::with_engine_kinds`] plus the application's.
-	pub fn new(world: &MessageScope, app: &MessageScope, kinds: TrackKinds) -> Self {
-		Self {
+	/// [`TrackKinds::with_engine_kinds`] plus the application's. Next, spawn [`SequenceLoadWorker::run`] on the loading
+	/// thread.
+	pub fn new(
+		world: &MessageScope,
+		app: &MessageScope,
+		kinds: TrackKinds,
+		resources: crate::core::EntityHandle<resource_management::ResourceManager>,
+	) -> (Self, SequenceLoadWorker) {
+		let (system, commands, completions) = Self::with_load_queues(world, app, kinds);
+		(
+			system,
+			SequenceLoadWorker {
+				resources,
+				commands,
+				completions,
+			},
+		)
+	}
+
+	/// Creates a system with no load worker, for tests that register every sequence they play. A player naming an
+	/// unregistered sequence fails.
+	#[cfg(test)]
+	pub(crate) fn detached(world: &MessageScope, app: &MessageScope, kinds: TrackKinds) -> Self {
+		Self::with_load_queues(world, app, kinds).0
+	}
+
+	/// Creates the system with the worker ends of its load queues.
+	fn with_load_queues(
+		world: &MessageScope,
+		app: &MessageScope,
+		kinds: TrackKinds,
+	) -> (Self, kanal::AsyncReceiver<String>, kanal::AsyncSender<LoadCompletion>) {
+		let (commands, command_receiver) = kanal::bounded_async(LOAD_QUEUE_CAPACITY);
+		let (completion_sender, completions) = kanal::bounded_async(LOAD_QUEUE_CAPACITY);
+		let system = Self {
 			world: world.clone(),
 			app: app.clone(),
 			kinds,
@@ -144,8 +223,20 @@ impl SequenceSystem {
 			held: world.channel(),
 			stopped: world.channel(),
 			players: Vec::new(),
+			waiting: Vec::new(),
+			loads: Vec::new(),
+			commands: commands.to_sync(),
+			completions: completions.to_sync(),
+			window: None,
 			wanted: Vec::new(),
-		}
+		};
+		(system, command_receiver, completion_sender)
+	}
+
+	/// Makes players that leave the `window` slot unbound cut `window`, the handle a window was created with, such as
+	/// the application's main window for cutscenes a level plays.
+	pub fn set_window(&mut self, window: Handle) {
+		self.window = Some(window);
 	}
 
 	/// Takes `sequence` for the players that name it and returns its ID for [`SequencePlayer::new`]. A sequence loaded
@@ -166,7 +257,9 @@ impl SequenceSystem {
 	pub fn step(&mut self, time: Time, spawner: &Spawner) {
 		self.latest.update();
 		self.retire_deleted();
+		self.receive_loads();
 		self.adopt_created();
+		self.request_loads();
 		self.queue_controls();
 		for index in 0..self.players.len() {
 			self.step_player(index, time.delta(), spawner);
@@ -177,6 +270,14 @@ impl SequenceSystem {
 	fn retire_deleted(&mut self) {
 		while let Some(deletion) = self.deletions.read() {
 			let deleted = *deletion.handle();
+			if let Some(waiting) = self.waiting.iter().position(|waiting| waiting.handle == deleted) {
+				self.waiting.remove(waiting);
+				self.stopped.send(SequenceStopped {
+					player: deleted,
+					reason: StopReason::Stopped,
+				});
+				continue;
+			}
 			let Some(index) = self.players.iter().position(|player| player.handle == deleted) else {
 				continue;
 			};
@@ -211,19 +312,94 @@ impl SequenceSystem {
 		while let Some(created) = self.created.read() {
 			let handle = created.handle();
 			let request = created.into_data();
-			match self.adopt(handle, &request) {
-				Ok(player) => {
-					// One created again on a handle replaces the previous one.
-					self.players.retain(|known| known.handle != handle);
-					self.players.push(player);
+			// One created again on a handle replaces the previous one.
+			self.players.retain(|known| known.handle != handle);
+			self.waiting.retain(|known| known.handle != handle);
+			// A sequence named by resource ID and not registered yet loads first.
+			if let SequenceRef::Resource(id) = &request.sequence
+				&& self.resolve_sequence(&request.sequence).is_none()
+			{
+				if !self.loads.iter().any(|(loading, _)| loading == id) {
+					self.loads.push((id.to_string(), false));
 				}
-				Err(cause) => {
-					log::error!("Sequence player could not start. {cause}");
-					self.stopped.send(SequenceStopped {
-						player: handle,
-						reason: StopReason::Failed,
-					});
+				self.waiting.push(Waiting {
+					handle,
+					request,
+					pending: SmallVec::new(),
+				});
+				continue;
+			}
+			self.join(handle, &request, SmallVec::new());
+		}
+	}
+
+	/// Adopts a player whose sequence is registered, or stops it as failed with the cause logged.
+	fn join(&mut self, handle: Handle, request: &SequencePlayer, pending: SmallVec<[SequenceControl; 2]>) {
+		match self.adopt(handle, request) {
+			Ok(mut player) => {
+				player.pending = pending;
+				self.players.push(player);
+			}
+			Err(cause) => self.fail(handle, &cause),
+		}
+	}
+
+	/// Stops a player that couldn't start, logging why.
+	fn fail(&self, handle: Handle, cause: &str) {
+		log::error!("Sequence player could not start. {cause}");
+		self.stopped.send(SequenceStopped {
+			player: handle,
+			reason: StopReason::Failed,
+		});
+	}
+
+	/// Hands the worker the loads it hasn't received; one that finds the queue full waits for the next step.
+	fn request_loads(&mut self) {
+		let mut index = 0;
+		while index < self.loads.len() {
+			if self.loads[index].1 {
+				index += 1;
+				continue;
+			}
+			match self.commands.try_send(self.loads[index].0.clone()) {
+				Ok(true) => {
+					self.loads[index].1 = true;
+					index += 1;
 				}
+				Ok(false) => break,
+				// The worker is gone, so the players waiting for this sequence can't start; finishing removes the load.
+				Err(_) => {
+					let id = self.loads[index].0.clone();
+					self.finish_load(
+						&id,
+						Err("The most likely cause is that the sequence load worker isn't running. Spawn `SequenceLoadWorker::run`, or register the sequence with `SequenceSystem::register` before creating players of it.".to_string()),
+					);
+				}
+			}
+		}
+	}
+
+	/// Registers the sequences the worker loaded and starts the players waiting for them.
+	fn receive_loads(&mut self) {
+		while let Ok(Some((id, loaded))) = self.completions.try_recv() {
+			self.finish_load(&id, loaded);
+		}
+	}
+
+	/// Ends the load of `id`: registers the sequence and adopts its waiting players, or fails them.
+	fn finish_load(&mut self, id: &str, loaded: Result<LoadedSequence, String>) {
+		self.loads.retain(|(loading, _)| loading != id);
+		let loaded = loaded.map(|loaded| self.register(loaded));
+		let mut index = 0;
+		while index < self.waiting.len() {
+			if !matches!(&self.waiting[index].request.sequence, SequenceRef::Resource(named) if named == id) {
+				index += 1;
+				continue;
+			}
+			let waiting = self.waiting.remove(index);
+			match &loaded {
+				Ok(_) => self.join(waiting.handle, &waiting.request, waiting.pending),
+				Err(cause) => self.fail(waiting.handle, cause),
 			}
 		}
 	}
@@ -249,7 +425,8 @@ impl SequenceSystem {
 				.iter()
 				.rev()
 				.find(|(name, _)| name == slot)
-				.map(|(_, entity)| *entity);
+				.map(|(_, entity)| *entity)
+				.or(self.window.filter(|_| slot == WINDOW));
 			bindings.push(bound.ok_or_else(|| {
 				format!("The most likely cause is that slot '{slot}' isn't bound. Bind it with `SequencePlayer::bind`.")
 			})?);
@@ -367,8 +544,12 @@ impl SequenceSystem {
 	fn queue_controls(&mut self) {
 		while let Some(message) = self.controls.read() {
 			let target = message.handle();
-			match self.players.iter_mut().find(|player| player.handle == target) {
-				Some(player) => player.pending.push(message.into_data()),
+			if let Some(player) = self.players.iter_mut().find(|player| player.handle == target) {
+				player.pending.push(message.into_data());
+				continue;
+			}
+			match self.waiting.iter_mut().find(|waiting| waiting.handle == target) {
+				Some(waiting) => waiting.pending.push(message.into_data()),
 				None => log::warn!(
 					"A sequence control was ignored. The most likely cause is that it was sent to an entity that isn't a playing sequence player."
 				),
@@ -503,9 +684,9 @@ impl SequenceSystem {
 		}
 		self.players[index].cameras = cameras;
 
-		let possessed = self.possessed(index);
+		let possessed = self.possessed_by(&self.players[index]);
 		for entity in possessed {
-			self.world.factory::<Sequenced>().derive(entity, Sequenced::by(player));
+			self.world.factory::<Driven>().derive(entity, Driven::by(player));
 		}
 		self.players[index].state = State::Playing;
 		self.started.send(SequenceStarted {
@@ -516,9 +697,8 @@ impl SequenceSystem {
 		self.fire_markers(index, MediaTime::from_ticks(-1), MediaTime::ZERO);
 	}
 
-	/// The entities a player possesses: every bound slot but the window, which isn't an entity of the world.
-	fn possessed(&self, index: usize) -> SmallVec<[Handle; 8]> {
-		let player = &self.players[index];
+	/// The entities `player` possesses: every bound slot but the window, which isn't an entity of the world.
+	fn possessed_by(&self, player: &Player) -> SmallVec<[Handle; 8]> {
 		let slots = &self.sequences[player.sequence.0 as usize].sequence.slots;
 		slots
 			.iter()
@@ -528,13 +708,15 @@ impl SequenceSystem {
 			.collect()
 	}
 
-	/// Publishes the released mark on every entity a player possessed.
+	/// Publishes the released mark on every entity a player possessed that no other playing player possesses; one
+	/// another player still drives is marked as that player's.
 	fn release_possession(&self, player: &Player) {
-		let slots = &self.sequences[player.sequence.0 as usize].sequence.slots;
-		for (slot, entity) in slots.iter().zip(&player.bindings) {
-			if slot != WINDOW {
-				self.world.factory::<Sequenced>().derive(*entity, Sequenced::released());
-			}
+		for entity in self.possessed_by(player) {
+			let still = self.players.iter().find(|other| {
+				other.handle != player.handle && other.state == State::Playing && self.possessed_by(other).contains(&entity)
+			});
+			let mark = still.map_or_else(Driven::released, |other| Driven::by(other.handle));
+			self.world.factory::<Driven>().derive(entity, mark);
 		}
 	}
 

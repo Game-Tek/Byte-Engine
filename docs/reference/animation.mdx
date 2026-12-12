@@ -782,6 +782,29 @@ in a hand.
 | No animator | An anchor whose source entity has no animator, or one that posted no pose yet, posts nothing. |
 | Removal | Deleting the anchor posts an unparent update for its target. Deleting the source or target entity stops the anchor without one. |
 
+### Sequenced poses
+
+A sequenced pose plays one clip over an animator's graph at a time that the
+sender owns, such as a [sequence's](/docs/reference/sequences#animation-sections)
+animation track. It's a targeted message on the animator's handle.
+
+| Message | Effect |
+| --- | --- |
+| Play | Names a clip of the animator's skeleton by resource ID, a time in seconds, and a weight from 0 to 1. The animator poses with that clip from now on. |
+| At | Moves the clip the last play named to a time and a weight. An animator that no clip poses ignores it. |
+| Release | Hands the animator back to its graph. |
+
+| Rule | Behavior |
+| --- | --- |
+| Graph | The graph keeps playing underneath, with its requests, events, and root motion state, so releasing the animator resumes it where the graph is. |
+| Pose | The posted pose blends the graph's local pose with the clip's, sampled at the time clamped to the clip's length, by the weight, and builds the global pose from the blend. A weight of 1 posts the clip's pose alone; 0 posts the graph's. |
+| Mapping | The clip's tracks map to the canonical skeleton by node name. |
+| Loading | Until the clip is resident in the [clip pool](#clip-pool), the animator posts its graph's pose, and the pool loads the clip. |
+| Root motion | While a clip with a weight above 0 poses the animator, its root motion update is the identity. |
+| Events | A sequenced clip fires no events. |
+| Layers | [Pose layers](#pose-layers) don't apply to a sequenced pose. |
+| Deletion | Deleting the animator's entity ends its sequenced pose. |
+
 ### Errors
 
 | Error | Cause | Result |

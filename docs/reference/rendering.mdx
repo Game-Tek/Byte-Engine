@@ -175,7 +175,8 @@ animation steps once per frame.
 | Term | Rule |
 | --- | --- |
 | Sample | A transformation update read during a simulation step. Its stamp is the end time of that step. |
-| Placement | A transformation update read outside a simulation step. It's shown at once and ends any motion in progress. |
+| Placement | A transformation update read outside a simulation step, or one that a place message names in the same step. It's shown at once and ends any motion in progress. |
+| Place message | Names a handle whose transformation update read in the same step is a placement, whichever of the two is read first. |
 | First update | A handle's first update is shown at once, sample or placement. |
 | Span | The time from the handle's previous stamp to the sample's stamp, at most 250 ms. A sample after a placement spans one step. |
 | Segment | Starts at the sample's stamp less one step, from the transform shown at that time, and reaches the sample one span later. Between the two, position and scale move linearly and orientation turns along the shorter arc. |

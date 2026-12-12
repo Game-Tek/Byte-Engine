@@ -595,6 +595,17 @@ no CPU fallback.
 | Mesh drawing | Every primitive's full-detail triangles, from its `FlatTriangles` stream, nearest surface in front, both faces. A primitive without a `Vertex.Normal` stream fails the thumbnail. |
 | Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
 
+## Sequences and setups
+
+A `.sequence` file bakes into a sequence and a `.setup` file into a setup.
+Both are JSON5; the [sequences reference](/docs/reference/sequences#files)
+specifies their fields.
+
+| Rule | Behavior |
+| --- | --- |
+| References | Every `$resource` a sequence or setup holds, at any depth, such as a clip, a prefab, a setup, or an audio graph, bakes with it. |
+| Checks | Baking rejects a file whose names, shots, markers, holds, or track targets break the [sequence rules](/docs/reference/sequences#files). Track payloads are checked by their kinds when a player starts. |
+
 ## Motion databases
 
 A standalone `.motion.bead` file builds a

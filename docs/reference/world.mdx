@@ -98,7 +98,7 @@ A transform is a world location, scale, and orientation.
 | Mirroring | A scale with one or three negative components mirrors the entity. A mirrored mesh shows its outside, as the unmirrored mesh does. |
 | Interpolation | Position and scale interpolate linearly, orientation along the shorter arc. |
 | Update | A transformation update is a creation message carrying a transform under the entity's handle, on the world's transform route. Creation and replacement travel on that one route. |
-| Shown | Frames show an update read during a simulation step as a sample and any other update as a placement; see [shown transforms](/docs/reference/rendering#shown-transforms). |
+| Shown | Frames show an update read during a simulation step as a sample and any other update as a placement. A place message makes a step's update a placement too, for a jump such as a camera cut. See [shown transforms](/docs/reference/rendering#shown-transforms). |
 | Hierarchy | A transformation update is always a world transform. A parented transformation update carries a parent handle and a transform local to the parent instead; an unparent update ends it. See [anchors](#anchors) for the usual way to send them. |
 | Poses | A pose update carries an entity's global affine transforms, one per skeleton node, on the world's pose route, in headed builds only. |
 

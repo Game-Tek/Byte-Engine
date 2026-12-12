@@ -1,0 +1,97 @@
+---
+title: Sequences
+description: Learn how a sequence bakes, how the sequence system plays it against the world's entities, and what a change to the format, the system, or a track kind must keep true.
+icon: Clapperboard
+---
+
+A sequence drives entities of the world together on one clock: shots cut the
+window's camera, setups bring props and lights in while shots use them, and
+tracks drive transforms, lenses, lights, materials, clips, and sounds. The
+format and behavior are specified in the
+[sequences reference](/docs/reference/sequences), and the steps an application
+takes are in [Play a cutscene with a sequence](/docs/use/sequences). This note
+explains how the pieces are built, why, and the rules a change must keep.
+
+## Pieces
+
+| Piece | Lives in | Does |
+| --- | --- | --- |
+| Baking | `asset/handler/implementations/sequence.rs` in resource-management | Parses `.sequence` and `.setup` JSON5, checks names, shots, markers, holds, and track targets, keeps each track's payload as JSON, and links every `$resource` |
+| Loading | `sequence/mod.rs`, `LoadedSequence` | Holds a sequence with its setups, their prefabs, and the clips its `transform` tracks sample, so a player starts without loading anything |
+| Track kinds | `sequence/kinds.rs`, `sequence/tracks.rs`, `sequence/animation.rs` | Decode a payload once per player into a `Track`, which publishes its target's value at a time |
+| Clock | `sequence/clock.rs` | Pure functions: advance a time through holds, and list the markers a move crosses |
+| System | `sequence/system.rs`, `SequenceSystem` | Adopts players, loads named sequences on a worker, applies controls, cuts shots, activates setups, evaluates tracks, and posts updates |
+
+Baking knows the format but not the application's kinds, so it checks only what
+the format defines and leaves payloads as data. A kind's payload is checked when
+a player decodes it, which fails that player with the kind's own message.
+
+## Evaluation is a function of time
+
+A player's shot, its active setups, and every track's value depend only on its
+time, never on how it got there. `evaluate` brings the shot and setups in line
+with the time, then evaluates every track at it. Seeking, skipping, and playing
+backward need no special paths: they move the time and evaluate. Only markers
+and the audio track look at where the time came from, through `Motion` and the
+previous time.
+
+Precompute what steps read. `Timing` holds the sequence's times in ticks and its
+`setup` sections resolved when the sequence is registered, and tracks decode
+their curves once, so a step parses nothing and allocates nothing once warm. The
+animation track sends a clip's ID only when a section starts; later steps send
+the time and weight alone.
+
+## Ownership
+
+`SequenceSystem` owns the registered sequences and every player. A track reads
+the clips its sequence loaded through `Evaluation`, by resource ID, and a player
+refers to its sequence by `SequenceId`. The spawner is lent to `step`, since the
+application owns it beside its levels. Keep it that way: no state in a track or
+player is shared with another owner.
+
+Tracks leave their player while they evaluate, so a track can read the player
+and the system beside it. Put them back before the next evaluation.
+
+## Placement
+
+A cut and a jump must show at once, not blend across frames. Tracks publish
+through `Evaluation::publish_transform`, which also sends a `PlaceTransformation`
+when the evaluation places: at a player's start, at a seek or skip, and for the
+camera a shot cuts to. Shown transforms turn that step's sample into a
+placement.
+
+## Possession
+
+A player publishes the general `Driven` component on the entities it binds,
+instead of a sequence-specific one, so physics and navigation honor any outside
+driver without depending on sequences. Physics zeroes a driven body's mass and
+gravity and places it at each update; navigation returns zero steering. The
+animator follows the animation track's sequenced pose over its graph.
+
+## Rules a change must keep
+
+- Keep evaluation a function of time. A track that needs history, such as the
+  audio track, reads `Motion` and the previous time and does nothing on a jump.
+- Publish only the fields a track or override gives. Read the rest from
+  `Latest`, which mirrors what the world last published.
+- Keep decoding the only place a track parses or allocates.
+- Deactivate setups before activating them, and apply overrides before tracks
+  in a step, as the reference's setup activation order says.
+- Send nothing on behalf of a player that stopped, except what its deletion
+  ends: setups' spawns and sequence cameras.
+- Keep the format's own kind, `setup`, out of the registry.
+- Change the reference first, then the schema in
+  `crates/byte-engine/assets/schemas`, then the bake checks and the system.
+
+## Tests
+
+- `sequence/tests.rs` plays sequences on a world scope and checks what players
+  publish: the clock, holds, markers, seek and skip, stop reasons, bindings,
+  shots and placements, setup activation, partial overrides, named sequences,
+  and the task helper.
+- `sequence/curve.rs` and `sequence/clock.rs` test curves and the clock alone.
+- `asset/handler/implementations/sequence/tests.rs` in resource-management
+  bakes generated files and checks each rejection.
+- `animation/system.rs` checks sequenced poses; `rendering/scene/shown_transforms.rs`
+  checks placements; `simulation/physics/system.rs` and
+  `gameplay/pathfinding/navigation.rs` check driven bodies and agents.

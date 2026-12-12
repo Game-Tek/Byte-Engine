@@ -1,0 +1,167 @@
+---
+title: Play a cutscene with a sequence
+description: Author a cutscene's shots, lighting setups, camera moves, and character clips in a .sequence file, then play it from a level or a gameplay task and react to its markers.
+icon: Clapperboard
+---
+
+Use a sequence to drive several things of your world together on one clock: cut
+between cameras, light each shot, move a camera along a path, play a bespoke clip
+on a character that already exists, and tell gameplay when a door should open.
+A sequence plays against entities you bind to its slots, so the same cutscene
+works on whichever hero is in the level.
+
+## Write a sequence
+
+Create a `.sequence` file next to your other assets. Declare the slots you bind
+when it plays, the setups shots bring into the world, the cameras it owns, its
+shots, and its tracks:
+
+```json5
+{
+	"$schema": "../schemas/sequence.schema.json",
+	duration: 8,
+	slots: ["hero", "door", "window"],
+	setups: {
+		night: { "$resource": "setups/night.setup" },
+		close: {
+			prefab: { "$resource": "props/lamp.prefab" },
+			transform: { position: [1, 0, 2] },
+		},
+	},
+	cameras: {
+		wide: { fov: 50, transform: { position: [0, 2, 8] } },
+		close: { fov: 30, f_number: 1.8 },
+	},
+	shots: [
+		{ name: "establish", start: 0, camera: "wide", setups: ["night"] },
+		{ name: "bow", start: 4, camera: "close", setups: ["night", "close"] },
+	],
+	markers: [{ name: "door.open", time: 4.5, required: true }],
+	holds: [{ name: "await.player", time: 7 }],
+	tracks: [
+		{ kind: "animation", slot: "hero", sections: [
+			{ clip: { "$resource": "hero.glb#animations/Bow" }, start: 4, blend_in: 0.3, blend_out: 0.4 },
+		] },
+		{ kind: "transform", slot: "wide", position: { linear: [[0, [0, 2, 8]], [4, [0, 2, 5]]] } },
+		{ kind: "camera", slot: "close", focus_distance: { linear: [[4, 3], [6, 1.5]] } },
+		{ kind: "point_light", slot: "close/key", intensity: { linear: [[4, 0], [5, 800]] } },
+	],
+}
+```
+
+A setup can live in its own `.setup` file so several sequences share it, such as
+a night lighting rig. Name an entity a setup's prefab spawns as `setup/id`, such
+as `close/key`, to animate it while the setup is active. The
+[sequences reference](/docs/reference/sequences) lists every field and track
+kind.
+
+## Step the sequence system
+
+Create the sequence system at startup with the engine's track kinds, and give it
+the window that cutscenes cut:
+
+```rust
+let mut sequences = app.setup_sequence_system(TrackKinds::with_engine_kinds());
+sequences.set_window(window);
+```
+
+Step it in your simulation callback after your gameplay tasks poll, so a task
+that starts a cutscene starts it in that step, and before animation and physics,
+so they see what it drove. Pass the spawner you spawn levels with, which spawns
+setups' prefabs:
+
+```rust
+fn tick(&mut self, app: &mut GraphicsApplication, time: Time) {
+	self.tasks.advance(time);
+	self.tasks.poll();
+
+	self.sequences.step(time, &self.spawner);
+	self.animation.step(time, app.alley_mut());
+	self.tasks.poll();
+}
+```
+
+## Play it from a level
+
+Add an entity with a `sequence` component to a level to play a cutscene when the
+level spawns. Bind each slot to an entity of the level; an unbound `window` slot
+cuts the window you gave the system:
+
+```json5
+{ components: { sequence: {
+	sequence: { "$resource": "cutscenes/intro.sequence" },
+	bindings: { hero: { "$entity": "hero" }, door: { "$entity": "door" } },
+} } },
+```
+
+The sequence system loads the sequence and starts it as soon as it's ready. Set
+`autoplay` to `false` to create it paused, then resume it from code.
+
+## Play it from a task
+
+Call `sequence::play` from a gameplay task to play a cutscene and continue when
+it stops. A finished cutscene still shows its last shot, so set the window's
+camera back before you delete the player:
+
+```rust
+let player = SequencePlayer::named("cutscenes/intro.sequence")
+	.bind("hero", hero)
+	.bind("door", door);
+let (player, reason) = sequence::play(&world, player).await;
+
+app_messages.channel::<SetWindowCamera>().send(SetWindowCamera::new(window, gameplay_camera));
+world.channel::<DeleteMessage>().send(DeleteMessage::new(player));
+```
+
+While a sequence drives the hero, physics, navigation, and the hero's animator
+follow it. Gameplay can tell by reading the hero's `Driven` component.
+
+## React to markers and holds
+
+Listen for markers to run gameplay at a named moment, such as opening a door.
+Compare markers by a constant identifier instead of by name:
+
+```rust
+const DOOR_OPEN: SequenceMarkerId = SequenceMarkerId::named("door.open");
+
+let mut markers = world.channel::<SequenceMarker>().listener();
+markers.recv_where(|marker| marker.player == player && marker.marker() == DOOR_OPEN).await;
+world.set(DoorRequest::Open).on(door);
+```
+
+A hold stops the cutscene's clock until gameplay releases it, such as to wait
+for the player's choice. Wait for the held update, then release the hold:
+
+```rust
+let mut held = world.channel::<SequenceHeld>().listener();
+held.recv_where(|held| held.player == player && held.hold == "await.player").await;
+// Wait for the choice here.
+world.set(SequenceControl::Release("await.player".into())).on(player);
+```
+
+Send `SequenceControl::Skip` to skip a cutscene: the player fires the required
+markers it didn't reach, so the door still opens, and stops.
+
+## Add your own track kinds
+
+Register a kind next to the engine's to drive a property of your own component.
+The decoder runs once per player and returns a `Track` that publishes the value
+at each time:
+
+```rust
+let mut kinds = TrackKinds::with_engine_kinds();
+kinds.register("fog", |payload, decoding| {
+	let density = Curve::from_value(&payload["density"])?;
+	Ok(Box::new(FogTrack { density }) as Box<dyn Track>)
+})?;
+```
+
+## Rust API
+
+- [`sequence` module](/docs/api/latest/byte_engine/sequence)
+- [`SequenceSystem`](/docs/api/latest/byte_engine/sequence/SequenceSystem)
+- [`SequencePlayer`](/docs/api/latest/byte_engine/sequence/SequencePlayer)
+- [`SequenceControl`](/docs/api/latest/byte_engine/sequence/SequenceControl)
+- [`SequenceMarkerId`](/docs/api/latest/byte_engine/sequence/SequenceMarkerId)
+- [`TrackKinds`](/docs/api/latest/byte_engine/sequence/TrackKinds)
+- [`play`](/docs/api/latest/byte_engine/sequence/play)

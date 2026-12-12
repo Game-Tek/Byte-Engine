@@ -137,6 +137,15 @@
 
 ## Engine systems
 
+- Start sequence audio sections on the audio clock. The `audio` track spawns a section's graph in the simulation step that crosses its start (`crates/byte-engine/src/sequence/tracks.rs`), so a sound can start up to a step late. Schedule the start sample from the section's time instead.
+- Add a mesh visibility component and a sequence track that drives it, so a shot can hide a prop without deleting it.
+- Add blended shot transitions to sequences. Shots only cut (`update_shot` in `crates/byte-engine/src/sequence/system.rs`); a transition would blend two cameras' transforms and lenses over a duration, specified in `docs/reference/sequences.mdx` first.
+- Keep sequence players in sync between host and guests: replicate the `SequencePlayer` creation and send a corrective `SequenceControl::Seek` when a guest's time drifts from the host's.
+- Show sequence players in the inspector with a scrub control that sends `SequenceControl::Seek`, `Pause`, and `Resume`.
+- Let an `animation` section of a sequence apply its clip's root displacement (`root_motion`), from where the target stood at the section's start. Sequenced poses post the identity root motion (`crates/byte-engine/src/animation/system.rs`), so a transform track places the target today.
+- Inertialize a sequenced pose back into the graph when an `animation` section ends, instead of the weight blend `blend_out` gives (`crates/byte-engine/src/animation/sequenced.rs`), using `PoseInertializer`.
+- Keep the order of setups and cameras that `SequenceBuilder` adds. It builds a `serde_json::Map`, which sorts names without the `preserve_order` feature, so code-built sequences index setups and cameras alphabetically while files keep their order.
+
 - Store resources that a game bakes at runtime, in release builds too. Add a writable per-user resource store layered over the shipped read-only one, with `ResourceManager` reading the writable layer first, so requests never need to know which store answered. Keep it under the application's `cache.path` or a sibling data directory. Deferred at the user's request when asset mounts were added.
 - Move the DX12 shader caches (`shader-dxil-cache/` and `shader-pdbs/`) from beside the executable into `cache.path`, which may be read-only in an installed build. `Device::hlsl_dxil_cache_path` and `Device::shader_debug_hlsl_path` in `crates/ghi/src/backends/dx12/context/initialization.rs` use `current_exe`. Passing the directory through `ghi::device::Features` makes it lose `Copy`, which every backend relies on, so give GHI another way to take it, and compile the Vulkan and DX12 backends after the change.
 - Skip the render targets of visibility features a project leaves out. With `VisibilityFeatures` turning off SSGI or contact shadows, `create_ssgi_targets` (`crates/byte-engine/src/rendering/pipelines/visibility/render_pass/indirect/ssgi.rs`) and the contact trace target in `create_sun_visibility_targets` are still allocated per sink.

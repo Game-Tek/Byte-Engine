@@ -22,17 +22,23 @@ pub struct AnimationEventId(u64);
 impl AnimationEventId {
 	/// Returns the identifier of the event called `name`.
 	pub const fn named(name: &str) -> Self {
-		const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-		const PRIME: u64 = 0x0000_0100_0000_01b3;
-		let bytes = name.as_bytes();
-		let mut hash = OFFSET;
-		let mut index = 0;
-		while index < bytes.len() {
-			hash = (hash ^ bytes[index] as u64).wrapping_mul(PRIME);
-			index += 1;
-		}
-		Self(hash)
+		Self(fnv1a(name))
 	}
+}
+
+/// Returns the 64-bit FNV-1a hash of `name`'s UTF-8 bytes, the identifier every named moment uses: clip events and
+/// sequence markers alike.
+pub(crate) const fn fnv1a(name: &str) -> u64 {
+	const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+	const PRIME: u64 = 0x0000_0100_0000_01b3;
+	let bytes = name.as_bytes();
+	let mut hash = OFFSET;
+	let mut index = 0;
+	while index < bytes.len() {
+		hash = (hash ^ bytes[index] as u64).wrapping_mul(PRIME);
+		index += 1;
+	}
+	hash
 }
 
 /// The `ClipMark` struct places one event on a clip for playback to find: where it sits, as a phase of the clip.

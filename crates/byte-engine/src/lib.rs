@@ -108,6 +108,7 @@ pub mod inspector;
 pub mod ui;
 
 pub mod gameplay;
+pub mod sequence;
 #[cfg(feature = "network")]
 pub mod network;
 #[cfg(feature = "headed")]

@@ -145,6 +145,22 @@ impl PhotometricIntensity {
 			reference_distance_m: 1.0,
 		}
 	}
+
+	/// Returns this intensity with its quantity set to `magnitude` in its own unit: lux, candela, lumens, or nits, or
+	/// the dimmer of an IES profile. Its distances and areas stay.
+	///
+	/// Use it to fade a light without changing how it was authored, as sequence light tracks do.
+	pub fn with_magnitude(&self, magnitude: f32) -> Self {
+		let mut intensity = self.clone();
+		match &mut intensity {
+			Self::Illuminance { lux: value, .. }
+			| Self::LuminousIntensity { candela: value, .. }
+			| Self::LuminousFlux { lumens: value, .. }
+			| Self::Luminance { nits: value, .. }
+			| Self::Ies { dimmer: value, .. } => *value = magnitude,
+		}
+		intensity
+	}
 }
 
 /// The `PhotometricError` struct explains why a physical light description cannot be resolved.

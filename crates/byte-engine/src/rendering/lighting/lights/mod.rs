@@ -107,6 +107,14 @@ impl LocalEmission {
 		}
 	}
 
+	/// Takes the shadow range and blinds of `previous`, the emission this one replaces, since neither depends on the
+	/// color or intensity.
+	fn keep_overrides(&mut self, previous: &Self) {
+		self.shadow_near_override = previous.shadow_near_override;
+		self.shadow_far_override = previous.shadow_far_override;
+		self.blinds = previous.blinds;
+	}
+
 	/// Returns the optional IES profile that supplies this emitter's intensity distribution.
 	pub fn ies_profile(&self) -> Option<&IesProfile> {
 		self.ies_profile.as_ref()

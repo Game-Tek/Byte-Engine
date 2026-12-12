@@ -18,6 +18,7 @@ pub mod matching;
 pub(crate) mod math;
 /// Packed animation storage and allocation-free pose sampling.
 pub mod packed;
+pub mod sequenced;
 /// Local-pose sampling and global-pose construction.
 pub mod skeletal;
 pub mod system;
@@ -26,6 +27,7 @@ pub use event::AnimationEventId;
 pub use foot_contacts::{Foot, FootContacts};
 /// The root bone's travel, which the graph player reports each frame and clips store over their whole length.
 pub use resource_management::resources::geometry::animation::RootMotionDelta;
+pub use sequenced::AnimationSequence;
 pub use skeletal::{sample_local_pose, write_global_pose};
 
 /// Builds a skeleton node for tests that author small hierarchies.

@@ -11,7 +11,9 @@ use crate::core::messaging::listener::{DefaultListener, Listener as _};
 use crate::core::messaging::message::DeleteMessage;
 use crate::core::messaging::message_bus::MessageScope;
 use crate::simulation::space::Transform;
-use crate::simulation::space::transform::{ParentedTransformationUpdate, TransformationUpdate, UnparentTransformation};
+use crate::simulation::space::transform::{
+	ParentedTransformationUpdate, PlaceTransformation, TransformationUpdate, UnparentTransformation,
+};
 use crate::simulation::time::MediaTime;
 use crate::simulation::time::Time;
 
@@ -43,11 +45,14 @@ pub struct ShownTransforms {
 	deleted: Vec<Handle>,
 	/// Scratch for the parented handles a frame resolves, kept to avoid allocating every frame.
 	keys: Vec<Handle>,
+	/// The handles whose next world transform shows at once, from [`PlaceTransformation`]s not yet matched.
+	placing: Vec<Handle>,
 }
 
 /// The `Routes` struct holds the listeners one scene's scope feeds shown transforms through.
 struct Routes {
 	transforms: DefaultListener<TransformationUpdate>,
+	placements: DefaultListener<PlaceTransformation>,
 	parented: DefaultListener<ParentedTransformationUpdate>,
 	unparented: DefaultListener<UnparentTransformation>,
 	deletions: DefaultListener<DeleteMessage>,
@@ -81,6 +86,7 @@ impl ShownTransforms {
 			frame: 0,
 			deleted: Vec::new(),
 			keys: Vec::new(),
+			placing: Vec::new(),
 		};
 		transforms.follow(world);
 		transforms
@@ -90,6 +96,7 @@ impl ShownTransforms {
 	pub(crate) fn follow(&mut self, scene: &MessageScope) {
 		self.routes.push(Routes {
 			transforms: scene.channel::<TransformationUpdate>().listener(),
+			placements: scene.channel::<PlaceTransformation>().listener(),
 			parented: scene.channel::<ParentedTransformationUpdate>().listener(),
 			unparented: scene.channel::<UnparentTransformation>().listener(),
 			deletions: scene.channel::<DeleteMessage>().listener(),
@@ -147,11 +154,23 @@ impl ShownTransforms {
 			timelines,
 			parented,
 			moving,
+			placing,
 			..
 		} = self;
 		for routes in routes.iter_mut() {
+			// Placements are read first, so one sent after its transform in the same step still places it.
+			while let Some(message) = routes.placements.read() {
+				placing.push(message.handle());
+			}
 			while let Some(message) = routes.transforms.read() {
 				let handle = message.handle();
+				let placed = match placing.iter().position(|placed| *placed == handle) {
+					Some(index) => {
+						placing.swap_remove(index);
+						true
+					}
+					None => false,
+				};
 				// A world transform ends the handle's parenting.
 				if !parented.is_empty() {
 					parented.remove(&handle);
@@ -159,8 +178,8 @@ impl ShownTransforms {
 				let timeline = timelines
 					.entry(handle)
 					.and_modify(|timeline| match step {
-						Some(time) => timeline.sample(message.transform(), time.elapsed(), time.delta()),
-						None => timeline.place(message.transform()),
+						Some(time) if !placed => timeline.sample(message.transform(), time.elapsed(), time.delta()),
+						_ => timeline.place(message.transform()),
 					})
 					.or_insert_with(|| Timeline::new(message.transform(), step.map(|time| time.elapsed())));
 				if timeline.wake() {
@@ -563,6 +582,29 @@ mod tests {
 		// The sample after a placement spans one step.
 		rig.sample(3, 12.0);
 		assert!(close(rig.frame(display(3, STEP / 2)), 11.0));
+	}
+
+	#[test]
+	fn a_placed_sample_of_a_step_shows_at_once_whichever_message_comes_first() {
+		let mut rig = Rig::new();
+		rig.sample(1, 0.0);
+		rig.sample(2, 2.0);
+		// A cut inside a step: the placement after its transform.
+		rig.publish(10.0);
+		rig.world
+			.channel::<PlaceTransformation>()
+			.send(PlaceTransformation::new(rig.handle));
+		rig.shown.step(Time::new(steps(3), STEP));
+		assert!(close(rig.frame(display(3, STEP / 4)), 10.0), "a placed sample doesn't blend");
+
+		// The placement before its transform places it too, and only that one.
+		rig.world
+			.channel::<PlaceTransformation>()
+			.send(PlaceTransformation::new(rig.handle));
+		rig.sample(4, 20.0);
+		assert!(close(rig.frame(display(4, STEP / 4)), 20.0));
+		rig.sample(5, 22.0);
+		assert!(close(rig.frame(display(5, STEP / 2)), 21.0), "the next sample blends again");
 	}
 
 	#[test]

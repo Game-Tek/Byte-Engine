@@ -77,6 +77,18 @@ impl ConeLight {
 		Ok(())
 	}
 
+	/// Returns this light emitting `color` at `intensity`, with its angles, shadow range, and blinds kept, for code
+	/// that animates a light it already published. Publish the result under the light's handle.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhotometricError`] as [`Self::new`] does.
+	pub fn with_emission(&self, color: LightColor, intensity: PhotometricIntensity) -> Result<Self, PhotometricError> {
+		let mut light = Self::new(color, intensity, self.inner_angle, self.outer_angle)?;
+		light.emission.keep_overrides(&self.emission);
+		Ok(light)
+	}
+
 	/// What the light emits, which shadow ranges and the light record resolve from.
 	pub(crate) fn emission(&self) -> &LocalEmission {
 		&self.emission

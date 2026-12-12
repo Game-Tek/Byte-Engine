@@ -306,6 +306,31 @@ impl UnparentTransformation {
 
 impl Message for UnparentTransformation {}
 
+/// The `PlaceTransformation` struct makes the next [`TransformationUpdate`] of one entity show at once, instead of
+/// blending from where frames last showed it, for a jump that must not smear across frames, such as a camera cut.
+///
+/// Send it on the scope's `channel::<PlaceTransformation>()` in the same step as the transform it places, before or
+/// after it. Frames show the placed transform from the next frame on; see
+/// [shown transforms](/docs/reference/rendering#shown-transforms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceTransformation {
+	handle: Handle,
+}
+
+impl PlaceTransformation {
+	/// Places the next transform of `handle`.
+	pub const fn new(handle: Handle) -> Self {
+		Self { handle }
+	}
+
+	/// Returns the entity whose next transform shows at once.
+	pub const fn handle(&self) -> Handle {
+		self.handle
+	}
+}
+
+impl Message for PlaceTransformation {}
+
 #[cfg(test)]
 mod tests {
 	use math::{Orientation, Point, Scale, UnitVector, WorldSpace};

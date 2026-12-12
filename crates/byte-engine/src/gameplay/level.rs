@@ -199,6 +199,16 @@ impl Loaded {
 		None
 	}
 
+	/// The spawn index of the loaded level's or prefab's own entity whose `id` is `id`, or `None` when none has it.
+	///
+	/// Turn it into the spawned entity's handle with [`level_entity_handle_from_root`]. It scans the ids, so look an
+	/// entity up once, as a sequence does for the `setup/id` references it resolves, not on every step.
+	pub fn entity_index(&self, id: &str) -> Option<u32> {
+		let root = self.templates.first()?;
+		let payload = root.payload.bytes()?;
+		(0..root.level.entities).find(|&entity| root.level.id(payload, entity) == Some(id))
+	}
+
 	/// How many entities a spawn of the held prefab `id` adds, its nested prefabs' included, or `None` when a prefab
 	/// it reaches isn't held or the nesting passes [`MAX_NESTING`].
 	fn spawned(&self, id: &str, depth: u32) -> Option<u32> {

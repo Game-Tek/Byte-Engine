@@ -269,6 +269,9 @@ pub struct AnimationSystem {
 	streams: Vec<(Handle, crate::inspector::DebugDataStreamWriter)>,
 	requests: DefaultListener<CreateMessage<AnimationRequest>>,
 	layers: DefaultListener<CreateMessage<AnimationLayerRequest>>,
+	sequence_requests: DefaultListener<CreateMessage<crate::animation::AnimationSequence>>,
+	/// The animators a sequence poses, by entity.
+	sequenced: utils::hash::HashMap<Handle, crate::animation::sequenced::SequencedPose>,
 	deletions: DefaultListener<DeleteMessage>,
 	#[cfg(feature = "headed")]
 	poses: DefaultChannel<crate::rendering::UpdatePose>,
@@ -318,6 +321,8 @@ impl AnimationSystem {
 			streams: Vec::new(),
 			requests: scope.factory().listener(),
 			layers: scope.factory().listener(),
+			sequence_requests: scope.factory().listener(),
+			sequenced: utils::hash::HashMap::default(),
 			deletions: scope.channel::<DeleteMessage>().listener(),
 			#[cfg(feature = "headed")]
 			poses: scope.channel::<UpdatePose>(),
@@ -356,6 +361,7 @@ impl AnimationSystem {
 		self.adopt_created();
 		self.adopt_bone_anchors();
 		self.apply_requests();
+		self.apply_sequences();
 		// Submit queued clip loads and admit completed animations once for this step.
 		self.pool.update();
 		if let Err(error) = self
@@ -368,12 +374,29 @@ impl AnimationSystem {
 			let Some(pose) = player.pose() else {
 				continue;
 			};
+			// A sequenced animator posts the clip blended over its graph, and no root motion: the sequence places it.
+			let sequenced = self.sequenced.get_mut(handle).is_some_and(|sequenced| {
+				let graph = player.graph_id();
+				let skeleton = self
+					.graphs
+					.iter()
+					.find(|known| known.id() == graph)
+					.expect("a posing player's graph is registered")
+					.canonical_skeleton();
+				sequenced.weight > 0.0 && sequenced.pose(&mut self.pool, graph, skeleton, pose.local_pose)
+			});
 			#[cfg(feature = "headed")]
-			self.poses
-				.send(crate::rendering::UpdatePose::new(*handle, pose.global_pose.to_vec()));
+			{
+				let global_pose = match sequenced {
+					true => &self.sequenced[handle].global,
+					false => pose.global_pose,
+				};
+				self.poses
+					.send(crate::rendering::UpdatePose::new(*handle, global_pose.to_vec()));
+			}
 			self.root_motion.send(RootMotionUpdate {
 				handle: *handle,
-				delta: pose.root_motion,
+				delta: if sequenced { RootMotionDelta::IDENTITY } else { pose.root_motion },
 				state: pose.state,
 				waiting_for: player.waiting_for(),
 			});
@@ -463,10 +486,31 @@ impl AnimationSystem {
 		}
 	}
 
+	/// Takes the latest sequenced clip sent to each animator; a release hands it back to its graph.
+	fn apply_sequences(&mut self) {
+		while let Some(message) = self.sequence_requests.read() {
+			let handle = message.handle();
+			let request = message.into_data();
+			if request.is_release() {
+				self.sequenced.remove(&handle);
+				continue;
+			}
+			match self.sequenced.get_mut(&handle) {
+				Some(sequenced) => sequenced.update(&request),
+				None => {
+					if let Some(sequenced) = crate::animation::sequenced::SequencedPose::new(&request) {
+						self.sequenced.insert(handle, sequenced);
+					}
+				}
+			}
+		}
+	}
+
 	/// Removes the animators of deleted entities.
 	fn retire_deleted(&mut self) {
 		while let Some(deletion) = self.deletions.read() {
 			let deleted = *deletion.handle();
+			self.sequenced.remove(&deleted);
 			let sides = |slot: &BoneAnchorSlot| (slot.anchor.source().owner, *slot.anchor.target());
 			if let Some(target) = crate::gameplay::anchor::retire_anchors(&mut self.bone_anchors, deleted, sides) {
 				self.unparented.send(UnparentTransformation::new(target));
@@ -1072,5 +1116,37 @@ mod tests {
 		rig.step();
 		assert!(rig.step().is_empty());
 		assert!(rig.step().is_empty());
+	}
+
+	#[test]
+	fn a_sequenced_clip_poses_the_animator_at_the_senders_time_over_its_graph_until_released() {
+		// The graph stands still; the sequenced clip moves the root two units along x per second.
+		let clips = vec![
+			("idle.animation", moving_clip("idle", 0.0)),
+			("bow.animation", moving_clip("bow", 2.0)),
+		];
+		let builder = AnimationGraph::builder();
+		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+		let mut rig = EventRig::new(pool_of(clips), builder.build(idle).unwrap());
+		let mut poses = rig.scope.channel::<UpdatePose>().listener();
+		// The root's x in the last pose posted.
+		let mut root_x = |rig: &mut EventRig, seconds: f32| {
+			rig.step(seconds);
+			let pose = poses.to_vec().pop().expect("the animator posts a pose");
+			let (_, _, translation) = pose.global_matrices()[0]
+				.to_scale_rotation_translation::<math::WorldSpace>()
+				.expect("a pose of rigid transforms");
+			translation.x()
+		};
+
+		rig.scope.set(crate::animation::AnimationSequence::play("bow.animation", 0.5, 1.0)).on(rig.entity);
+		math::assert_float_eq!(root_x(&mut rig, 0.1), 1.0);
+
+		// The sender owns the time, so it can go backward, and the weight blends over the graph.
+		rig.scope.set(crate::animation::AnimationSequence::at(0.25, 0.5)).on(rig.entity);
+		math::assert_float_eq!(root_x(&mut rig, 0.1), 0.25);
+
+		rig.scope.set(crate::animation::AnimationSequence::release()).on(rig.entity);
+		math::assert_float_eq!(root_x(&mut rig, 0.1), 0.0);
 	}
 }

@@ -49,6 +49,20 @@ impl DirectionalLight {
 		})
 	}
 
+	/// Returns this light emitting `color` at `intensity`, with its angular radius and blinds kept, for code that
+	/// animates a light it already published. Publish the result under the light's handle.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhotometricError`] as [`Self::new`] does.
+	pub fn with_emission(&self, color: LightColor, intensity: PhotometricIntensity) -> Result<Self, PhotometricError> {
+		Ok(Self {
+			angular_radius: self.angular_radius,
+			blinds: self.blinds,
+			..Self::new(color, intensity)?
+		})
+	}
+
 	/// Returns the color the light was authored with.
 	pub fn color(&self) -> LightColor {
 		self.color

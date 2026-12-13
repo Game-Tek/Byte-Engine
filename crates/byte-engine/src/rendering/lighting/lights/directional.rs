@@ -19,6 +19,25 @@ pub struct DirectionalLight {
 	pub(crate) blinds: u8,
 }
 
+impl Emissive for DirectionalLight {
+	fn color(&self) -> LightColor {
+		self.color
+	}
+
+	fn intensity(&self) -> &PhotometricIntensity {
+		&self.intensity
+	}
+
+	/// Keeps the light's angular radius and blinds, which don't depend on the color or intensity.
+	fn with_emission(&self, color: LightColor, intensity: PhotometricIntensity) -> Result<Self, PhotometricError> {
+		Ok(Self {
+			angular_radius: self.angular_radius,
+			blinds: self.blinds,
+			..Self::new(color, intensity)?
+		})
+	}
+}
+
 impl DirectionalLight {
 	/// The tangent of the angular radius of the light's disk, which shadow softening and the light record use.
 	pub(crate) fn angular_radius_tangent(&self) -> f32 {
@@ -47,30 +66,6 @@ impl DirectionalLight {
 			angular_radius: Self::SUN_ANGULAR_RADIUS,
 			blinds: 0,
 		})
-	}
-
-	/// Returns this light emitting `color` at `intensity`, with its angular radius and blinds kept, for code that
-	/// animates a light it already published. Publish the result under the light's handle.
-	///
-	/// # Errors
-	///
-	/// Returns [`PhotometricError`] as [`Self::new`] does.
-	pub fn with_emission(&self, color: LightColor, intensity: PhotometricIntensity) -> Result<Self, PhotometricError> {
-		Ok(Self {
-			angular_radius: self.angular_radius,
-			blinds: self.blinds,
-			..Self::new(color, intensity)?
-		})
-	}
-
-	/// Returns the color the light was authored with.
-	pub fn color(&self) -> LightColor {
-		self.color
-	}
-
-	/// Returns the intensity the light was authored with.
-	pub fn intensity(&self) -> &PhotometricIntensity {
-		&self.intensity
 	}
 
 	/// Returns the angular radius of the light's disk, in radians.
@@ -176,5 +171,5 @@ impl Light for DirectionalLight {
 use math::Radians;
 use maths_rs::Vec3f;
 
-use super::{LightColor, PhotometricError, PhotometricIntensity};
+use super::{Emissive, LightColor, PhotometricError, PhotometricIntensity};
 use crate::rendering::lighting::lights::{Light, LightClasses};

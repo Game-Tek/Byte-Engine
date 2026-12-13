@@ -161,6 +161,19 @@ impl Orientation {
 		Self::try_from_maths(left + (right - left) * factor).unwrap_or(self)
 	}
 
+	/// Moves `factor` of the way to `other` along the shorter arc at a constant angular rate.
+	///
+	/// Use it where the rate of turn matters, such as a keyed quarter turn or a layer blend; [`Self::nlerp`] is
+	/// cheaper where it doesn't. A non-finite `factor` returns this orientation unchanged.
+	pub fn slerp(self, other: Self, factor: f32) -> Self {
+		// The difference rotation, scaled as a rotation vector, turns at a constant rate along its own shorter arc.
+		let difference = self.inverse().compose(other).to_rotation_vector::<crate::WorldSpace>();
+		match Self::try_from_rotation_vector(difference * factor) {
+			Ok(step) => self.compose(step),
+			Err(_) => self,
+		}
+	}
+
 	/// Returns this rotation as the shortest rotation vector: its axis scaled by its angle in radians.
 	///
 	/// Use [`Self::try_from_rotation_vector`] for the reverse conversion. Rotation vectors add and scale linearly, which
@@ -282,6 +295,26 @@ mod tests {
 		assert!((composed.x() - sequential.x()).abs() < 0.0001);
 		assert!((composed.y() - sequential.y()).abs() < 0.0001);
 		assert!((composed.z() - sequential.z()).abs() < 0.0001);
+	}
+
+	#[test]
+	fn slerp_turns_at_a_constant_rate_along_the_shorter_arc() {
+		let quarter_turn =
+			Orientation::try_from_axis_angle(UnitVector::<WorldSpace>::y_axis(), Radians::new(std::f32::consts::FRAC_PI_2))
+				.unwrap();
+		let eighth_turn =
+			Orientation::try_from_axis_angle(UnitVector::<WorldSpace>::y_axis(), Radians::new(std::f32::consts::FRAC_PI_4))
+				.unwrap();
+
+		let halfway = Orientation::identity().slerp(quarter_turn, 0.5);
+		assert!(
+			halfway.dot(eighth_turn).abs() > 1.0 - 1.0e-6,
+			"halfway along a quarter turn is an eighth turn"
+		);
+		// The antipodal quaternion is the same rotation, so slerping toward it must take the same shorter path.
+		let antipodal = Orientation::try_from_array(quarter_turn.to_array().map(|component| -component)).unwrap();
+		assert!(Orientation::identity().slerp(antipodal, 0.5).dot(eighth_turn).abs() > 1.0 - 1.0e-6);
+		assert_eq!(quarter_turn.slerp(eighth_turn, f32::NAN), quarter_turn);
 	}
 
 	#[test]

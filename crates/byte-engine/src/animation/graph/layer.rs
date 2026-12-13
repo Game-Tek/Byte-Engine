@@ -349,9 +349,9 @@ pub(super) fn apply_pose_layer(
 					);
 					parent.inverse().compose(delta.compose(parent.compose(local.rotation)))
 				}
-				(LayerBlend::Override, None) => slerp_orientation(local.rotation, rotation, weight),
+				(LayerBlend::Override, None) => local.rotation.slerp(rotation, weight),
 				(LayerBlend::Override, Some(parent)) => {
-					parent.inverse().compose(slerp_orientation(parent.compose(local.rotation), rotation, weight))
+					parent.inverse().compose(parent.compose(local.rotation).slerp(rotation, weight))
 				}
 			};
 		}
@@ -369,11 +369,6 @@ pub(super) fn apply_pose_layer(
 fn scaled_rotation(vector: Vector<ParentSpace>, weight: f32) -> Orientation {
 	Orientation::try_from_rotation_vector(vector * weight)
 		.expect("a scaled finite rotation vector is a valid orientation")
-}
-
-/// Geodesic slerp from `from` to `to` by `weight` along the shortest path.
-fn slerp_orientation(from: Orientation, to: Orientation, weight: f32) -> Orientation {
-	from.compose(scaled_rotation(from.inverse().compose(to).to_rotation_vector(), weight))
 }
 
 /// Composes an additive scale `delta` onto `base` by `weight`, where identity scale `(1, 1, 1)` is a no-op.

@@ -5,6 +5,7 @@
 
 use math::{Orientation, Point, Scale};
 use resource_management::resources::geometry::skeleton::LocalTransform;
+use serde::Deserialize as _;
 use serde_json::Value;
 
 use super::{
@@ -12,11 +13,16 @@ use super::{
 	kinds::{Decoding, Evaluation, Form, Motion, Track, TrackKinds},
 };
 use crate::{
+	animation::math::{NodeLookup, unique_node},
 	core::{
 		factory::Creator as _,
 		handle::Handle,
-		messaging::{channel::Channel as _, message::DeleteMessage},
+		messaging::{
+			channel::{Channel as _, DefaultChannel},
+			message::DeleteMessage,
+		},
 	},
+	gameplay::level::ResourceRef,
 	simulation::space::Transform,
 };
 
@@ -34,9 +40,17 @@ pub(super) fn register_engine_kinds(kinds: &mut TrackKinds) {
 	#[cfg(feature = "headed")]
 	{
 		register(kinds, "camera", headed::CameraTrack::decode);
-		register(kinds, "point_light", headed::LightTrack::decode_point);
-		register(kinds, "cone_light", headed::LightTrack::decode_cone);
-		register(kinds, "directional_light", headed::LightTrack::decode_directional);
+		register(
+			kinds,
+			"point_light",
+			headed::LightTrack::<crate::rendering::PointLight>::decode,
+		);
+		register(kinds, "cone_light", headed::LightTrack::<crate::rendering::ConeLight>::decode);
+		register(
+			kinds,
+			"directional_light",
+			headed::LightTrack::<crate::rendering::DirectionalLight>::decode,
+		);
 		register(kinds, "material_parameter", headed::MaterialParameterTrack::decode);
 	}
 }
@@ -68,16 +82,22 @@ impl<const N: usize> Property<N> {
 		Ok(Some(property))
 	}
 
-	/// The value at `seconds`.
+	/// The value at `seconds`, with curves interpolated component by component.
 	pub(super) fn at(&self, seconds: f64) -> [f32; N] {
 		match self {
-			Self::Curve(curve) if N == 4 => {
-				// Four components are only ever orientations among the engine's kinds, which take the spherical path.
-				let orientation = curve.sample_orientation(seconds);
-				std::array::from_fn(|index| orientation[index])
-			}
 			Self::Curve(curve) => curve.sample_array(seconds),
 			Self::Constant(value) => *value,
+		}
+	}
+}
+
+impl Property<4> {
+	/// The orientation at `seconds`, with linear curves on the spherical path; one that doesn't normalize is the
+	/// identity.
+	fn orientation_at(&self, seconds: f64) -> Orientation {
+		match self {
+			Self::Curve(curve) => curve.sample_orientation(seconds),
+			Self::Constant(value) => Orientation::try_from_array(*value).unwrap_or_default(),
 		}
 	}
 }
@@ -122,11 +142,6 @@ pub(super) fn track_only(decoding: &Decoding<'_>, kind: &str) -> Result<(), Stri
 	}
 }
 
-/// Turns an orientation's components into an orientation, the identity for one that doesn't normalize.
-fn orientation([x, y, z, w]: [f32; 4]) -> Orientation {
-	Orientation::try_from_maths(math::Quaternion::new(x, y, z, w)).unwrap_or_else(|_| Transform::identity().get_orientation())
-}
-
 /// The `TransformTrack` struct moves an entity along inline curves or along one node of a clip, such as a camera's
 /// dolly authored in a DCC tool.
 struct TransformTrack {
@@ -140,11 +155,68 @@ struct TransformTrack {
 struct ClipNode {
 	/// The clip's resource ID, which [`Evaluation::animation`] finds it by.
 	clip: String,
-	node: usize,
+	/// The followed node and its ancestors, root first, which are all a step composes.
+	chain: Vec<usize>,
 	offset: f64,
 	/// Scratch the pose samples into, kept so evaluation allocates nothing.
 	local: Vec<LocalTransform>,
-	global: Vec<math::AffineMatrix>,
+}
+
+impl ClipNode {
+	/// Resolves `node` of the clip `clip` names, with every fact a step needs that the clip alone sets.
+	fn decode(clip: &Value, node: &str, offset: Option<&Value>, decoding: &Decoding<'_>) -> Result<Self, String> {
+		let clip = ResourceRef::deserialize(clip).map_err(|_| {
+			"The most likely cause is that `clip` isn't a resource reference. Write it as { \"$resource\": \"<clip ID>\" }."
+				.to_string()
+		})?;
+		let id = clip.id();
+		let animation = decoding.animation(id).ok_or_else(|| {
+			format!("The most likely cause is that clip '{id}' isn't loaded. Load the sequence with `LoadedSequence::load`, which loads the clips its transform tracks name.")
+		})?;
+		let skeleton = animation.skeleton.resource();
+		let followed = unique_node(skeleton, node).map_err(|lookup| match lookup {
+			NodeLookup::Missing => format!(
+				"The most likely cause is that clip '{id}''s skeleton has no node named '{node}'. Use the node's name in the source file."
+			),
+			NodeLookup::Duplicate => format!(
+				"The most likely cause is that clip '{id}''s skeleton has more than one node named '{node}'. Rename the nodes in the source file so the followed one is unique."
+			),
+		})?;
+		let offset = offset
+			.map_or(Some(0.0), Value::as_f64)
+			.ok_or_else(|| "The most likely cause is that `offset` isn't a number of seconds.".to_string())?;
+		let mut chain = vec![followed];
+		while let Some(parent) = skeleton.nodes[*chain.last().expect("the chain starts with the node")].parent {
+			chain.push(parent as usize);
+		}
+		chain.reverse();
+		Ok(Self {
+			clip: clip.into_id(),
+			chain,
+			offset,
+			local: Vec::with_capacity(skeleton.nodes.len()),
+		})
+	}
+
+	/// Returns the followed node's transform at `seconds`, or `None` when the clip is gone or the node's transform has
+	/// no scale, rotation, and translation.
+	fn at(&mut self, seconds: f64, evaluation: &Evaluation<'_>) -> Option<Transform> {
+		let animation = evaluation.animation(&self.clip)?;
+		let time = (seconds + self.offset) as f32;
+		crate::animation::skeletal::sample_local_pose(animation, time, &mut self.local);
+		// Composes the chain root first, as the global pose does, so the node's transform matches it.
+		let global = self
+			.chain
+			.iter()
+			.map(|&node| {
+				let local = self.local[node];
+				math::AffineMatrix::from_scale_rotation_translation(local.scale, local.rotation, local.translation)
+			})
+			.reduce(|parent, local| parent * local)
+			.expect("the chain holds the node");
+		let (scale, rotation, translation) = global.to_scale_rotation_translation::<math::WorldSpace>()?;
+		Some(Transform::new(Point::origin() + translation, scale, rotation))
+	}
 }
 
 impl TransformTrack {
@@ -153,28 +225,8 @@ impl TransformTrack {
 		let form = decoding.form();
 		let node = match (payload.get("clip"), payload.get("node")) {
 			(None, None) => None,
-			(Some(clip), Some(Value::String(name))) if form == Form::Track => {
-				let id = clip.get("$resource").and_then(Value::as_str).ok_or_else(|| {
-					"The most likely cause is that `clip` isn't a resource reference. Write it as { \"$resource\": \"<clip ID>\" }.".to_string()
-				})?;
-				let animation = decoding.animation(id).ok_or_else(|| {
-					format!("The most likely cause is that clip '{id}' isn't loaded. Load the sequence with `LoadedSequence::load`, which loads the clips its transform tracks name.")
-				})?;
-				let nodes = &animation.skeleton.resource().nodes;
-				let node = nodes.iter().position(|node| node.name.as_deref() == Some(name.as_str())).ok_or_else(|| {
-					format!("The most likely cause is that clip '{id}''s skeleton has no node named '{name}'. Use the node's name in the source file.")
-				})?;
-				let offset = payload
-					.get("offset")
-					.map_or(Some(0.0), Value::as_f64)
-					.ok_or_else(|| "The most likely cause is that `offset` isn't a number of seconds.".to_string())?;
-				Some(ClipNode {
-					clip: id.to_string(),
-					node,
-					offset,
-					local: Vec::with_capacity(nodes.len()),
-					global: Vec::with_capacity(nodes.len()),
-				})
+			(Some(clip), Some(Value::String(node))) if form == Form::Track => {
+				Some(ClipNode::decode(clip, node, payload.get("offset"), decoding)?)
 			}
 			_ => {
 				return Err("The most likely cause is that `clip` and `node` aren't given together, or are given in an override. Name both on a track.".to_string());
@@ -196,24 +248,15 @@ impl Track for TransformTrack {
 		};
 		let seconds = evaluation.seconds();
 		let mut transform = evaluation.latest::<Transform>(target).cloned().unwrap_or_default();
-		if let Some(clip) = &mut self.node
-			&& let Some(animation) = evaluation.animation(&clip.clip)
-		{
-			let time = (seconds + clip.offset) as f32;
-			crate::animation::skeletal::sample_local_pose(animation, time, &mut clip.local);
-			crate::animation::skeletal::write_global_pose(animation.skeleton.resource(), &clip.local, &mut clip.global);
-			if let Some((scale, rotation, translation)) =
-				clip.global[clip.node].to_scale_rotation_translation::<math::WorldSpace>()
-			{
-				transform = Transform::new(Point::origin() + translation, scale, rotation);
-			}
+		if let Some(node) = self.node.as_mut().and_then(|node| node.at(seconds, evaluation)) {
+			transform = node;
 		}
 		if let Some(position) = &self.position {
 			let [x, y, z] = position.at(seconds);
 			transform.set_position(Point::new(x, y, z));
 		}
-		if let Some(value) = &self.orientation {
-			transform.set_orientation(orientation(value.at(seconds)));
+		if let Some(orientation) = &self.orientation {
+			transform.set_orientation(orientation.orientation_at(seconds));
 		}
 		if let Some(scale) = &self.scale {
 			let [x, y, z] = scale.at(seconds);
@@ -238,6 +281,8 @@ struct AudioTrack {
 	sections: Vec<AudioSection>,
 	/// The section playing and the spawn playing it.
 	playing: Option<(usize, Handle)>,
+	/// Where stopping a section deletes its spawn.
+	deletions: DefaultChannel<DeleteMessage>,
 }
 
 impl AudioTrack {
@@ -252,17 +297,19 @@ impl AudioTrack {
 			.map_err(|error| format!("The most likely cause is a field that doesn't fit: {error}. Fix the reported field."))?;
 		sections.sort_by(|a, b| a.start.total_cmp(&b.start));
 		check_sections(sections.iter().map(|section| (section.start, section.end)))?;
-		Ok(Box::new(Self { sections, playing: None }))
+		Ok(Box::new(Self {
+			sections,
+			playing: None,
+			deletions: decoding.world().channel(),
+		}))
 	}
 
-	fn stop(&mut self, evaluation: &Evaluation<'_>) {
+	fn stop(&mut self) {
 		if let Some((_, spawn)) = self.playing.take() {
-			evaluation.world().channel::<DeleteMessage>().send(DeleteMessage::new(spawn));
+			self.deletions.send(DeleteMessage::new(spawn));
 		}
 	}
 }
-
-use serde::Deserialize as _;
 
 impl Track for AudioTrack {
 	fn evaluate(&mut self, evaluation: &Evaluation<'_>) {
@@ -273,7 +320,7 @@ impl Track for AudioTrack {
 			section.end.is_some_and(|end| now >= end) || now < section.start || evaluation.motion() == Motion::Jump
 		});
 		if ended {
-			self.stop(evaluation);
+			self.stop();
 		}
 		let previous = evaluation.previous().as_seconds_f64();
 		let starts: fn(f64, f64, f64) -> bool = match evaluation.motion() {
@@ -285,7 +332,7 @@ impl Track for AudioTrack {
 		let Some(index) = self.sections.iter().rposition(|section| starts(section.start, previous, now)) else {
 			return;
 		};
-		self.stop(evaluation);
+		self.stop();
 		let section = &self.sections[index];
 		let mut asset = crate::audio::graph::AudioGraphAsset::new(section.graph.id().to_string());
 		if let Some(channel) = &section.channel {
@@ -299,8 +346,8 @@ impl Track for AudioTrack {
 		self.playing = Some((index, spawn));
 	}
 
-	fn release(&mut self, evaluation: &Evaluation<'_>) {
-		self.stop(evaluation);
+	fn release(&mut self, _evaluation: &Evaluation<'_>) {
+		self.stop();
 	}
 }
 
@@ -330,9 +377,12 @@ mod headed {
 
 	use super::{Property, only_fields};
 	use crate::{
-		core::messaging::channel::Channel as _,
-		rendering::{Camera, ConeLight, DirectionalLight, LightColor, PointLight, SetMaterialParameter},
-		sequence::kinds::{Decoding, Evaluation, Track},
+		core::{
+			factory::Factory,
+			messaging::channel::{Channel as _, DefaultChannel},
+		},
+		rendering::{Camera, LightColor, SetMaterialParameter, lighting::lights::Emissive},
+		sequence::kinds::{Decoding, Evaluation, Mirrored, Track},
 	};
 
 	/// The `CameraTrack` struct animates a camera's lens and exposure, such as a focus pull.
@@ -341,6 +391,7 @@ mod headed {
 		focus_distance: Option<Property<1>>,
 		f_number: Option<Property<1>>,
 		exposure: Option<Property<1>>,
+		cameras: Factory<Camera>,
 	}
 
 	impl CameraTrack {
@@ -352,6 +403,7 @@ mod headed {
 				focus_distance: Property::field(payload, "focus_distance", form)?,
 				f_number: Property::field(payload, "f_number", form)?,
 				exposure: Property::field(payload, "exposure", form)?,
+				cameras: decoding.world().factory(),
 			}))
 		}
 	}
@@ -377,81 +429,50 @@ mod headed {
 			if let Some(exposure) = &self.exposure {
 				camera.set_exposure(exposure.at(seconds)[0]);
 			}
-			evaluation.world().factory::<Camera>().derive(target, camera);
+			self.cameras.derive(target, camera);
 		}
 	}
 
-	/// The `LightTrack` struct fades and tints a light of one kind, keeping how its intensity was authored.
-	pub(super) struct LightTrack {
-		shape: Shape,
+	/// The `LightTrack` struct fades and tints a light of kind `L`, keeping how its intensity was authored.
+	pub(super) struct LightTrack<L: Emissive> {
 		intensity: Option<Property<1>>,
 		color: Option<Property<3>>,
+		lights: Factory<L>,
 	}
 
-	/// The `Shape` enum names which light component a [`LightTrack`] republishes.
-	#[derive(Clone, Copy)]
-	enum Shape {
-		Point,
-		Cone,
-		Directional,
-	}
-
-	impl LightTrack {
-		fn decode(payload: &Value, decoding: &Decoding<'_>, shape: Shape) -> Result<Box<dyn Track>, String> {
+	impl<L: Emissive + Mirrored> LightTrack<L> {
+		pub(super) fn decode(payload: &Value, decoding: &Decoding<'_>) -> Result<Box<dyn Track>, String> {
 			only_fields(payload, &["intensity", "color"])?;
 			let form = decoding.form();
 			Ok(Box::new(Self {
-				shape,
 				intensity: Property::field(payload, "intensity", form)?,
 				color: Property::field(payload, "color", form)?,
+				lights: decoding.world().factory(),
 			}))
 		}
-
-		pub(super) fn decode_point(payload: &Value, decoding: &Decoding<'_>) -> Result<Box<dyn Track>, String> {
-			Self::decode(payload, decoding, Shape::Point)
-		}
-
-		pub(super) fn decode_cone(payload: &Value, decoding: &Decoding<'_>) -> Result<Box<dyn Track>, String> {
-			Self::decode(payload, decoding, Shape::Cone)
-		}
-
-		pub(super) fn decode_directional(payload: &Value, decoding: &Decoding<'_>) -> Result<Box<dyn Track>, String> {
-			Self::decode(payload, decoding, Shape::Directional)
-		}
 	}
 
-	/// Publishes `light` with its color and intensity replaced as the track says, or reports why it can't.
-	macro_rules! republish {
-		($evaluation:expr, $target:expr, $light:ty, $seconds:expr, $track:expr) => {{
-			let Some(light) = $evaluation.latest::<$light>($target) else {
-				// A light that was never published has no authored intensity to keep; there's nothing to animate.
-				return;
-			};
-			let color = $track.color.as_ref().map_or(light.color(), |color| {
-				let [r, g, b] = color.at($seconds);
-				LightColor::linear_srgb(r, g, b)
-			});
-			let intensity = $track.intensity.as_ref().map_or_else(
-				|| light.intensity().clone(),
-				|value| light.intensity().with_magnitude(value.at($seconds)[0]),
-			);
-			match light.with_emission(color, intensity) {
-				Ok(light) => $evaluation.world().factory::<$light>().derive($target, light),
-				Err(error) => log::warn!("A light track skipped a value the light can't take: {error}"),
-			}
-		}};
-	}
-
-	impl Track for LightTrack {
+	impl<L: Emissive + Mirrored> Track for LightTrack<L> {
 		fn evaluate(&mut self, evaluation: &Evaluation<'_>) {
 			let Some(target) = evaluation.target() else {
 				return;
 			};
+			let Some(light) = evaluation.latest::<L>(target) else {
+				// A light that was never published has no authored intensity to keep; there's nothing to animate.
+				return;
+			};
 			let seconds = evaluation.seconds();
-			match self.shape {
-				Shape::Point => republish!(evaluation, target, PointLight, seconds, self),
-				Shape::Cone => republish!(evaluation, target, ConeLight, seconds, self),
-				Shape::Directional => republish!(evaluation, target, DirectionalLight, seconds, self),
+			let color = self.color.as_ref().map_or(light.color(), |color| {
+				let [r, g, b] = color.at(seconds);
+				LightColor::linear_srgb(r, g, b)
+			});
+			let intensity = self.intensity.as_ref().map_or_else(
+				|| light.intensity().clone(),
+				|value| light.intensity().with_magnitude(value.at(seconds)[0]),
+			);
+			match light.with_emission(color, intensity) {
+				Ok(light) => self.lights.derive(target, light),
+				Err(error) => log::warn!("A light track skipped a value the light can't take: {error}"),
 			}
 		}
 	}
@@ -461,8 +482,8 @@ mod headed {
 	pub(super) struct MaterialParameterTrack {
 		name: std::borrow::Cow<'static, str>,
 		value: Value4,
+		parameters: DefaultChannel<SetMaterialParameter>,
 	}
-
 	/// The `Value4` enum holds a parameter's property at the width its values have.
 	enum Value4 {
 		Float(Property<1>),
@@ -505,6 +526,7 @@ mod headed {
 			Ok(Box::new(Self {
 				name: name.to_string().into(),
 				value: field(payload)?,
+				parameters: decoding.world().channel(),
 			}))
 		}
 	}
@@ -515,19 +537,14 @@ mod headed {
 				return;
 			};
 			let seconds = evaluation.seconds();
-			// The four-component case reads its curve linearly: parameters aren't orientations.
 			let value: resource_management::formats::bemx::Value = match &self.value {
 				Value4::Float(property) => property.at(seconds)[0].into(),
 				Value4::Vector2(property) => resource_management::formats::bemx::Value::Vector2(property.at(seconds)),
 				Value4::Vector3(property) => resource_management::formats::bemx::Value::Vector3(property.at(seconds)),
-				Value4::Vector4(property) => resource_management::formats::bemx::Value::Vector4(match property {
-					Property::Curve(curve) => curve.sample_array(seconds),
-					Property::Constant(value) => *value,
-				}),
+				Value4::Vector4(property) => resource_management::formats::bemx::Value::Vector4(property.at(seconds)),
 			};
-			evaluation
-				.world()
-				.channel::<SetMaterialParameter>()
+			// The message owns its name, so each step clones the parameter's name into it.
+			self.parameters
 				.send(SetMaterialParameter::new(target, self.name.clone(), value));
 		}
 	}

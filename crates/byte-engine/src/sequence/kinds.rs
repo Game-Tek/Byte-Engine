@@ -134,65 +134,62 @@ pub trait Mirrored: Sized {
 	fn latest(latest: &Latest, handle: Handle) -> Option<&Self>;
 }
 
-/// The `Latest` struct mirrors the last published value of each [`Mirrored`] component, from listeners the sequence
-/// system creates with it.
-pub struct Latest {
-	pub(crate) transforms: Mirror<Transform>,
-	#[cfg(feature = "headed")]
-	pub(crate) cameras: Mirror<crate::rendering::Camera>,
-	#[cfg(feature = "headed")]
-	pub(crate) point_lights: Mirror<crate::rendering::PointLight>,
-	#[cfg(feature = "headed")]
-	pub(crate) cone_lights: Mirror<crate::rendering::ConeLight>,
-	#[cfg(feature = "headed")]
-	pub(crate) directional_lights: Mirror<crate::rendering::DirectionalLight>,
-	deletions: DefaultListener<DeleteMessage>,
-}
-
-impl Latest {
-	pub(crate) fn new(world: &MessageScope) -> Self {
-		Self {
-			transforms: Mirror::new(world),
-			#[cfg(feature = "headed")]
-			cameras: Mirror::new(world),
-			#[cfg(feature = "headed")]
-			point_lights: Mirror::new(world),
-			#[cfg(feature = "headed")]
-			cone_lights: Mirror::new(world),
-			#[cfg(feature = "headed")]
-			directional_lights: Mirror::new(world),
-			deletions: world.channel::<DeleteMessage>().listener(),
+/// Declares [`Latest`] with one [`Mirror`] per listed component, and the [`Mirrored`] implementation that reads it,
+/// so a mirrored component is one line here.
+macro_rules! latest {
+	($($(#[$cfg:meta])? $field:ident: $type:ty),* $(,)?) => {
+		/// The `Latest` struct mirrors the last published value of each [`Mirrored`] component, from listeners the
+		/// sequence system creates with it.
+		pub struct Latest {
+			$($(#[$cfg])? $field: Mirror<$type>,)*
+			deletions: DefaultListener<DeleteMessage>,
 		}
-	}
 
-	/// Reads every value published since the last update and forgets deleted entities.
-	pub(crate) fn update(&mut self) {
-		self.transforms.update();
-		#[cfg(feature = "headed")]
-		{
-			self.cameras.update();
-			self.point_lights.update();
-			self.cone_lights.update();
-			self.directional_lights.update();
-		}
-		while let Some(deletion) = self.deletions.read() {
-			let handle = *deletion.handle();
-			self.transforms.values.remove(&handle);
-			#[cfg(feature = "headed")]
-			{
-				self.cameras.values.remove(&handle);
-				self.point_lights.values.remove(&handle);
-				self.cone_lights.values.remove(&handle);
-				self.directional_lights.values.remove(&handle);
+		impl Latest {
+			pub(crate) fn new(world: &MessageScope) -> Self {
+				Self {
+					$($(#[$cfg])? $field: Mirror::new(world),)*
+					deletions: world.channel::<DeleteMessage>().listener(),
+				}
+			}
+
+			/// Reads every value published since the last update and forgets deleted entities.
+			pub(crate) fn update(&mut self) {
+				$($(#[$cfg])? self.$field.update();)*
+				while let Some(deletion) = self.deletions.read() {
+					let handle = *deletion.handle();
+					$($(#[$cfg])? self.$field.forget(handle);)*
+				}
 			}
 		}
-	}
+
+		$(
+			$(#[$cfg])?
+			impl Mirrored for $type {
+				fn latest(latest: &Latest, handle: Handle) -> Option<&Self> {
+					latest.$field.values.get(&handle)
+				}
+			}
+		)*
+	};
+}
+
+latest! {
+	transforms: Transform,
+	#[cfg(feature = "headed")]
+	cameras: crate::rendering::Camera,
+	#[cfg(feature = "headed")]
+	point_lights: crate::rendering::PointLight,
+	#[cfg(feature = "headed")]
+	cone_lights: crate::rendering::ConeLight,
+	#[cfg(feature = "headed")]
+	directional_lights: crate::rendering::DirectionalLight,
 }
 
 /// The `Mirror` struct keeps the last value of one component type for every entity that has one.
-pub(crate) struct Mirror<T: Clone + Send + Sync + 'static> {
+struct Mirror<T: Clone + Send + Sync + 'static> {
 	listener: DefaultListener<CreateMessage<T>>,
-	pub(crate) values: utils::hash::HashMap<Handle, T>,
+	values: utils::hash::HashMap<Handle, T>,
 }
 
 impl<T: Clone + Send + Sync + 'static> Mirror<T> {
@@ -209,44 +206,35 @@ impl<T: Clone + Send + Sync + 'static> Mirror<T> {
 			self.values.insert(handle, message.into_data());
 		}
 	}
-}
 
-macro_rules! mirrored {
-	($type:ty, $field:ident $(, $cfg:meta)?) => {
-		$(#[$cfg])?
-		impl Mirrored for $type {
-			fn latest(latest: &Latest, handle: Handle) -> Option<&Self> {
-				latest.$field.values.get(&handle)
-			}
-		}
-	};
+	/// Drops the value of `handle`, an entity the world deleted.
+	fn forget(&mut self, handle: Handle) {
+		self.values.remove(&handle);
+	}
 }
-
-mirrored!(Transform, transforms);
-mirrored!(crate::rendering::Camera, cameras, cfg(feature = "headed"));
-mirrored!(crate::rendering::PointLight, point_lights, cfg(feature = "headed"));
-mirrored!(crate::rendering::ConeLight, cone_lights, cfg(feature = "headed"));
-mirrored!(
-	crate::rendering::DirectionalLight,
-	directional_lights,
-	cfg(feature = "headed")
-);
 
 /// A kind's decoder: turns one payload, without its `kind` and `slot`, into a track. Return the cause and fix as a
 /// sentence that completes "the track doesn't fit its kind:".
 pub type Decode = dyn Fn(&serde_json::Value, &Decoding<'_>) -> Result<Box<dyn Track>, String> + Send + Sync;
 
-/// The `Decoding` struct is what a [`Decode`] reads besides the payload: the form it's written in and the clips the
-/// sequence loaded.
+/// The `Decoding` struct is what a [`Decode`] reads besides the payload: the form it's written in, the clips the
+/// sequence loaded, and the world the player plays on.
 pub struct Decoding<'a> {
 	pub(crate) form: Form,
 	pub(crate) animations: &'a super::Animations,
+	pub(crate) world: &'a MessageScope,
 }
 
 impl Decoding<'_> {
 	/// Whether the payload is a track over time or a setup's constant override.
 	pub fn form(&self) -> Form {
 		self.form
+	}
+
+	/// The world scope the player plays on. Acquire the channels and factories a track publishes to here, once, and
+	/// keep them in the track, so [`Track::evaluate`] doesn't look them up every step.
+	pub fn world(&self) -> &MessageScope {
+		self.world
 	}
 
 	/// The clip `id`, when a `transform` track of the sequence names it; loading the sequence loaded it.

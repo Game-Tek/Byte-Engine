@@ -21,18 +21,36 @@ fn hermite<const N: usize>(
 	factor: f32,
 	span: f32,
 ) -> [f32; N] {
+	let mut out = [0.0; N];
+	hermite_into(&start, &start_tangent, &end, &end_tangent, factor, span, &mut out);
+	out
+}
+
+/// Evaluates one cubic Hermite span component by component into `out`, scaling the tangents by the span duration.
+///
+/// It serves values whose width is only known at run time, like a sequence curve's; [`hermite`] wraps it for
+/// fixed-width values. Every slice holds as many components as `out`.
+pub(crate) fn hermite_into(
+	start: &[f32],
+	start_tangent: &[f32],
+	end: &[f32],
+	end_tangent: &[f32],
+	factor: f32,
+	span: f32,
+	out: &mut [f32],
+) {
 	let factor_squared = factor * factor;
 	let factor_cubed = factor_squared * factor;
 	let start_value_weight = 2.0 * factor_cubed - 3.0 * factor_squared + 1.0;
 	let start_tangent_weight = factor_cubed - 2.0 * factor_squared + factor;
 	let end_value_weight = -2.0 * factor_cubed + 3.0 * factor_squared;
 	let end_tangent_weight = factor_cubed - factor_squared;
-	std::array::from_fn(|component| {
-		start[component] * start_value_weight
+	for (component, out) in out.iter_mut().enumerate() {
+		*out = start[component] * start_value_weight
 			+ start_tangent[component] * span * start_tangent_weight
 			+ end[component] * end_value_weight
-			+ end_tangent[component] * span * end_tangent_weight
-	})
+			+ end_tangent[component] * span * end_tangent_weight;
+	}
 }
 
 /// The `CurveInterpolation` enum names how a curve moves between keys, for both resource and packed curves.
@@ -111,18 +129,40 @@ pub(crate) struct KeySpan {
 	pub(crate) span: f32,
 }
 
+/// The `KeyTime` trait lets [`KeySpan::find`] place times of the width each curve keeps: seconds as `f32` for clips,
+/// and as `f64` for sequence curves, which can run for hours.
+pub(crate) trait KeyTime: Copy + PartialOrd {
+	/// Returns how far `time` lies from `lower` toward `upper`, in `[0, 1]`, and the seconds between them.
+	fn factor_and_span(time: Self, lower: Self, upper: Self) -> (f32, f32);
+}
+
+impl KeyTime for f32 {
+	fn factor_and_span(time: Self, lower: Self, upper: Self) -> (f32, f32) {
+		let span = upper - lower;
+		let factor = if span > 0.0 { (time - lower) / span } else { 0.0 }.clamp(0.0, 1.0);
+		(factor, span)
+	}
+}
+
+impl KeyTime for f64 {
+	fn factor_and_span(time: Self, lower: Self, upper: Self) -> (f32, f32) {
+		// The difference is taken at full width, so a late key's factor keeps its precision.
+		let span = upper - lower;
+		let factor = if span > 0.0 { (time - lower) / span } else { 0.0 }.clamp(0.0, 1.0);
+		(factor as f32, span as f32)
+	}
+}
+
 impl KeySpan {
 	/// Finds where `time` lies among `keys`, whose times `seconds` reads. Keys must ascend, and a curve has at least
 	/// one.
 	///
 	/// Times before the first key or after the last one hold that key.
-	pub(crate) fn find<K>(keys: &[K], time: f32, seconds: impl Fn(&K) -> f32) -> Self {
+	pub(crate) fn find<K, T: KeyTime>(keys: &[K], time: T, seconds: impl Fn(&K) -> T) -> Self {
 		let first_after = keys.partition_point(|key| seconds(key) <= time);
 		let upper = first_after.min(keys.len().saturating_sub(1));
 		let lower = upper.saturating_sub(1);
-		let (lower_time, upper_time) = (seconds(&keys[lower]), seconds(&keys[upper]));
-		let span = upper_time - lower_time;
-		let factor = if span > 0.0 { (time - lower_time) / span } else { 0.0 }.clamp(0.0, 1.0);
+		let (factor, span) = T::factor_and_span(time, seconds(&keys[lower]), seconds(&keys[upper]));
 		Self {
 			step: first_after.saturating_sub(1),
 			lower,

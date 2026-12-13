@@ -525,6 +525,7 @@ impl SequenceSystem {
 		let decoding = |form| Decoding {
 			form,
 			animations: &loaded.animations,
+			world: &self.world,
 		};
 		let decode = |track: &resource_management::resources::sequence::Track,
 		              payload: &Result<serde_json::Value, String>,

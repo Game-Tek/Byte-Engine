@@ -43,6 +43,27 @@ pub trait Light {
 	fn class(&self) -> LightClasses;
 }
 
+/// The `Emissive` trait lets code that animates a light it already published, such as a sequence's light tracks, read
+/// and replace what the light emits without knowing its shape.
+///
+/// Read the authored [`Self::color`] and [`Self::intensity`], then publish [`Self::with_emission`] under the light's
+/// handle.
+pub trait Emissive: Clone + Send + Sync + 'static {
+	/// Returns the color the light was authored with.
+	fn color(&self) -> LightColor;
+
+	/// Returns the intensity the light was authored with.
+	fn intensity(&self) -> &PhotometricIntensity;
+
+	/// Returns this light emitting `color` at `intensity`, with its shape, shadow range, and blinds kept.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhotometricError`] when the color or intensity contains an invalid physical value, as the light's
+	/// constructor does.
+	fn with_emission(&self, color: LightColor, intensity: PhotometricIntensity) -> Result<Self, PhotometricError>;
+}
+
 /// The [`LightClasses`] enum identifies the shader and storage layout required by
 /// a light.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,14 +126,6 @@ impl LocalEmission {
 			shadow_far_override: None,
 			blinds: 0,
 		}
-	}
-
-	/// Takes the shadow range and blinds of `previous`, the emission this one replaces, since neither depends on the
-	/// color or intensity.
-	fn keep_overrides(&mut self, previous: &Self) {
-		self.shadow_near_override = previous.shadow_near_override;
-		self.shadow_far_override = previous.shadow_far_override;
-		self.blinds = previous.blinds;
 	}
 
 	/// Returns the optional IES profile that supplies this emitter's intensity distribution.
@@ -204,23 +217,42 @@ macro_rules! serde_through_proxy {
 }
 pub(crate) use serde_through_proxy;
 
-/// Implements the accessors, shadow-range builders, and light class of a light that keeps its authored `color` and
-/// `intensity` and embeds a [`LocalEmission`] in `emission`.
+/// Implements the accessors, emission and shadow-range builders, and light class of a light that keeps its authored
+/// `color` and `intensity` and embeds a [`LocalEmission`] in `emission`.
 ///
-/// Both local lights expose the same surface, so it is written once here.
+/// Both local lights expose the same surface, so it is written once here. `$candela` resolves an intensity to the
+/// candela of the light's shape, and `$shape` lists the light's other fields, which a new emission keeps.
 macro_rules! local_emission_builders {
-	($light:ty, $view:literal, $class:expr) => {
-		impl $light {
-			/// Returns the color the light was authored with.
-			pub fn color(&self) -> LightColor {
+	($light:ty, $view:literal, $class:expr, $candela:expr, [$($shape:ident),*]) => {
+		impl Emissive for $light {
+			fn color(&self) -> LightColor {
 				self.color
 			}
 
-			/// Returns the intensity the light was authored with.
-			pub fn intensity(&self) -> &PhotometricIntensity {
+			fn intensity(&self) -> &PhotometricIntensity {
 				&self.intensity
 			}
 
+			fn with_emission(&self, color: LightColor, intensity: PhotometricIntensity) -> Result<Self, PhotometricError> {
+				let candela: fn(&Self, &PhotometricIntensity) -> Result<f32, PhotometricError> = $candela;
+				// Only the emission resolves again: the shape was checked when the light was made, and the shadow
+				// range and blinds don't depend on the color or intensity.
+				let resolved = LocalEmission::new(color, &intensity, |intensity| candela(self, intensity))?;
+				Ok(Self {
+					color,
+					intensity,
+					emission: LocalEmission {
+						shadow_near_override: self.emission.shadow_near_override,
+						shadow_far_override: self.emission.shadow_far_override,
+						blinds: self.emission.blinds,
+						..resolved
+					},
+					$($shape: self.$shape,)*
+				})
+			}
+		}
+
+		impl $light {
 			/// Returns the optional IES profile that supplies this light's intensity distribution.
 			pub fn ies_profile(&self) -> Option<&IesProfile> {
 				self.emission.ies_profile()
@@ -284,8 +316,20 @@ macro_rules! local_emission_builders {
 	};
 }
 
-local_emission_builders!(ConeLight, "shadow view", LightClasses::Cone);
-local_emission_builders!(PointLight, "cube shadow map", LightClasses::Point);
+local_emission_builders!(
+	ConeLight,
+	"shadow view",
+	LightClasses::Cone,
+	|light, intensity| intensity.cone_candela(light.inner_angle, light.outer_angle),
+	[inner_angle, outer_angle]
+);
+local_emission_builders!(
+	PointLight,
+	"cube shadow map",
+	LightClasses::Point,
+	|_, intensity| intensity.point_candela(),
+	[]
+);
 
 impl From<ConeLight> for Lights {
 	fn from(val: ConeLight) -> Self {

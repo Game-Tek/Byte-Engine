@@ -28,11 +28,12 @@ use resource_management::{
 		sequence::{Sequence, Setup, SetupSource},
 	},
 };
+use serde::Deserialize as _;
 pub use system::{SequenceLoadWorker, SequenceSystem};
 
 use crate::{
 	core::{handle::Handle, messaging::message::Message, messaging::message_bus::MessageScope},
-	gameplay::Loaded,
+	gameplay::{Loaded, level::ResourceRef},
 };
 
 /// The clips a sequence's `transform` and `animation` tracks name, by resource ID.
@@ -157,10 +158,11 @@ impl LoadedSequence {
 				continue;
 			};
 			let mut push = |clip: Option<&serde_json::Value>| {
-				if let Some(id) = clip.and_then(|clip| clip.get("$resource")).and_then(|id| id.as_str())
-					&& !clips.iter().any(|known| known == id)
+				// A clip that isn't a resource reference fails its track's decode, which reports it.
+				if let Some(clip) = clip.and_then(|clip| ResourceRef::deserialize(clip).ok())
+					&& !clips.iter().any(|known| known == clip.id())
 				{
-					clips.push(id.to_string());
+					clips.push(clip.into_id());
 				}
 			};
 			match track.kind.as_str() {

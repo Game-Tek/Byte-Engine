@@ -13,11 +13,12 @@
 use crate::rendering::UpdatePose;
 use crate::{
 	animation::{
-		AnimationEventId, RootMotionDelta,
+		AnimationEventId, AnimationSequence, RootMotionDelta,
 		graph::{
 			AnimationGraph, AnimationGraphPlayer, AnimationLayerRequest, AnimationPool, AnimationRequest,
 			AnimationStateId, RootMotionSettings,
 		},
+		sequenced::SequencedPose,
 	},
 	core::{
 		execution::alley::Alley,
@@ -272,15 +273,19 @@ pub struct AnimationSystem {
 	sequence_requests: DefaultListener<CreateMessage<crate::animation::AnimationSequence>>,
 	/// The animators a sequence poses, by entity.
 	sequenced: utils::hash::HashMap<Handle, crate::animation::sequenced::SequencedPose>,
+	drivers: DefaultListener<CreateMessage<crate::simulation::space::Driven>>,
+	/// The entities an outside driver places, whose animators post no root motion. Kept apart from the players because
+	/// driving can start before an entity's animator exists and outlives its replacement.
+	driven: utils::hash::HashSet<Handle>,
 	deletions: DefaultListener<DeleteMessage>,
 	#[cfg(feature = "headed")]
 	poses: DefaultChannel<crate::rendering::UpdatePose>,
 	root_motion: DefaultChannel<RootMotionUpdate>,
 	events: DefaultChannel<AnimationEvent>,
-	/// The playing animators' entities, in the order of `players`.
-	handles: Vec<Handle>,
+	/// The playing animators' entities and the index of their graph in `graphs`, in the order of `players`.
+	animated: Vec<(Handle, usize)>,
 	players: Vec<AnimationGraphPlayer>,
-	/// Each animator's entity to its index in `handles` and `players`.
+	/// Each animator's entity to its index in `animated` and `players`.
 	player_indices: std::collections::HashMap<Handle, usize>,
 	/// Each DDS writer's owner to its index in `streams`.
 	stream_indices: std::collections::HashMap<Handle, usize>,
@@ -323,12 +328,14 @@ impl AnimationSystem {
 			layers: scope.factory().listener(),
 			sequence_requests: scope.factory().listener(),
 			sequenced: utils::hash::HashMap::default(),
+			drivers: scope.factory().listener(),
+			driven: utils::hash::HashSet::default(),
 			deletions: scope.channel::<DeleteMessage>().listener(),
 			#[cfg(feature = "headed")]
 			poses: scope.channel::<UpdatePose>(),
 			root_motion: scope.channel::<RootMotionUpdate>(),
 			events: scope.channel::<AnimationEvent>(),
-			handles: Vec::new(),
+			animated: Vec::new(),
 			players: Vec::new(),
 			player_indices: std::collections::HashMap::new(),
 			stream_indices: std::collections::HashMap::new(),
@@ -342,7 +349,8 @@ impl AnimationSystem {
 	/// Takes `graph` for the animators that name it, and returns its ID for [`Animator::new`]. Register a graph
 	/// before creating its animators; an animator whose graph is unknown is reported and never plays.
 	///
-	/// The system keeps the graph for as long as it lives, and its players share it, so nothing outside needs to.
+	/// The system keeps the graph for as long as it lives, and its players share it, so nothing outside needs to. Graphs
+	/// are never removed, so an animator keeps its graph's index in `graphs`.
 	pub fn register(&mut self, graph: AnimationGraph) -> AnimationGraphId {
 		let id = AnimationGraphId(graph.id());
 		if !self.graphs.iter().any(|known| known.id() == id.0) {
@@ -362,6 +370,7 @@ impl AnimationSystem {
 		self.adopt_bone_anchors();
 		self.apply_requests();
 		self.apply_sequences();
+		self.apply_drivers();
 		// Submit queued clip loads and admit completed animations once for this step.
 		self.pool.update();
 		if let Err(error) = self
@@ -370,20 +379,15 @@ impl AnimationSystem {
 		{
 			log::error!("An animator was rejected and posts nothing: {error}");
 		}
-		for (handle, player) in self.handles.iter().zip(&self.players) {
+		for ((handle, graph), player) in self.animated.iter().zip(&self.players) {
 			let Some(pose) = player.pose() else {
 				continue;
 			};
-			// A sequenced animator posts the clip blended over its graph, and no root motion: the sequence places it.
+			// A sequenced animator posts the clip blended over its graph's pose; its root motion stays the graph's.
 			let sequenced = self.sequenced.get_mut(handle).is_some_and(|sequenced| {
-				let graph = player.graph_id();
-				let skeleton = self
-					.graphs
-					.iter()
-					.find(|known| known.id() == graph)
-					.expect("a posing player's graph is registered")
-					.canonical_skeleton();
-				sequenced.weight > 0.0 && sequenced.pose(&mut self.pool, graph, skeleton, pose.local_pose)
+				let graph = &self.graphs[*graph];
+				sequenced.weight > 0.0
+					&& sequenced.pose(&mut self.pool, graph.id(), graph.canonical_skeleton(), pose.local_pose)
 			});
 			#[cfg(feature = "headed")]
 			{
@@ -396,7 +400,12 @@ impl AnimationSystem {
 			}
 			self.root_motion.send(RootMotionUpdate {
 				handle: *handle,
-				delta: if sequenced { RootMotionDelta::IDENTITY } else { pose.root_motion },
+				// The driver places a driven entity, so its animator's root motion would move it twice.
+				delta: if self.driven.contains(handle) {
+					RootMotionDelta::IDENTITY
+				} else {
+					pose.root_motion
+				},
 				state: pose.state,
 				waiting_for: player.waiting_for(),
 			});
@@ -420,26 +429,20 @@ impl AnimationSystem {
 			let Some(&index) = self.player_indices.get(&bone.owner) else {
 				continue;
 			};
-			let player = &self.players[index];
-			let Some(pose) = player.pose() else {
+			let Some(pose) = self.players[index].pose() else {
 				continue;
 			};
-			let graph = player.graph_id();
+			let graph = &self.graphs[self.animated[index].1];
 			let node = match slot.node {
-				Some((resolved, node)) if resolved == graph => node,
+				Some((resolved, node)) if resolved == graph.id() => node,
 				_ => {
-					let skeleton = self
-						.graphs
-						.iter()
-						.find(|known| known.id() == graph)
-						.expect("a posing player's graph is registered")
-						.canonical_skeleton();
+					let skeleton = graph.canonical_skeleton();
 					let node = crate::animation::math::unique_node(skeleton, bone.name)
 						.map(|node| node as u32)
 						.map_err(|lookup| BoneAnchorError::from_lookup(lookup, bone.name))
 						.inspect_err(|error| log::error!("A bone anchor was rejected and posts nothing: {error}"))
 						.ok();
-					slot.node = Some((graph, node));
+					slot.node = Some((graph.id(), node));
 					node
 				}
 			};
@@ -490,18 +493,30 @@ impl AnimationSystem {
 	fn apply_sequences(&mut self) {
 		while let Some(message) = self.sequence_requests.read() {
 			let handle = message.handle();
-			let request = message.into_data();
-			if request.is_release() {
-				self.sequenced.remove(&handle);
-				continue;
-			}
-			match self.sequenced.get_mut(&handle) {
-				Some(sequenced) => sequenced.update(&request),
-				None => {
-					if let Some(sequenced) = crate::animation::sequenced::SequencedPose::new(&request) {
-						self.sequenced.insert(handle, sequenced);
-					}
+			match (message.data(), self.sequenced.get_mut(&handle)) {
+				(AnimationSequence::Play { clip, time, weight }, Some(sequenced)) => {
+					sequenced.play(clip);
+					sequenced.at(*time, *weight);
 				}
+				(AnimationSequence::Play { clip, time, weight }, None) => {
+					self.sequenced.insert(handle, SequencedPose::new(clip, *time, *weight));
+				}
+				(AnimationSequence::At { time, weight }, Some(sequenced)) => sequenced.at(*time, *weight),
+				(AnimationSequence::At { .. }, None) => {}
+				(AnimationSequence::Release, _) => {
+					self.sequenced.remove(&handle);
+				}
+			}
+		}
+	}
+
+	/// Takes the latest driven component of each entity; one naming a driver suppresses its animator's root motion.
+	fn apply_drivers(&mut self) {
+		while let Some(message) = self.drivers.read() {
+			if message.data().driver().is_some() {
+				self.driven.insert(message.handle());
+			} else {
+				self.driven.remove(&message.handle());
 			}
 		}
 	}
@@ -511,16 +526,17 @@ impl AnimationSystem {
 		while let Some(deletion) = self.deletions.read() {
 			let deleted = *deletion.handle();
 			self.sequenced.remove(&deleted);
+			self.driven.remove(&deleted);
 			let sides = |slot: &BoneAnchorSlot| (slot.anchor.source().owner, *slot.anchor.target());
 			if let Some(target) = crate::gameplay::anchor::retire_anchors(&mut self.bone_anchors, deleted, sides) {
 				self.unparented.send(UnparentTransformation::new(target));
 			}
 			if let Some(index) = self.index_of(deleted) {
-				self.handles.swap_remove(index);
+				self.animated.swap_remove(index);
 				self.players.swap_remove(index);
 				self.player_indices.remove(&deleted);
-				if index < self.handles.len() {
-					self.player_indices.insert(self.handles[index], index);
+				if let Some(&(moved, _)) = self.animated.get(index) {
+					self.player_indices.insert(moved, index);
 				}
 			}
 			// A DDS has its own entity lifetime; deleting it detaches its writer even when its target remains alive.
@@ -577,13 +593,13 @@ impl AnimationSystem {
 	fn adopt_created(&mut self) {
 		while let Some(created) = self.animators.read() {
 			let animator = *created.data();
-			let Some(graph) = self.graphs.iter().find(|graph| graph.id() == animator.graph) else {
+			let Some(graph_index) = self.graphs.iter().position(|graph| graph.id() == animator.graph) else {
 				log::error!(
 					"An animator names a graph the animation system does not know. The most likely cause is creating the animator before registering its graph with AnimationSystem::register."
 				);
 				continue;
 			};
-			let mut player = self.pool.create_player(graph, animator.root_motion);
+			let mut player = self.pool.create_player(&self.graphs[graph_index], animator.root_motion);
 			if let Some((_, stream)) = self
 				.streams
 				.iter()
@@ -592,11 +608,15 @@ impl AnimationSystem {
 			{
 				player.set_stream(Some(stream.clone()));
 			}
+			let animated = (created.handle(), graph_index);
 			match self.index_of(created.handle()) {
-				Some(index) => self.players[index] = player,
+				Some(index) => {
+					self.animated[index] = animated;
+					self.players[index] = player;
+				}
 				None => {
-					self.player_indices.insert(created.handle(), self.handles.len());
-					self.handles.push(created.handle());
+					self.player_indices.insert(created.handle(), self.animated.len());
+					self.animated.push(animated);
 					self.players.push(player);
 				}
 			}
@@ -1139,14 +1159,68 @@ mod tests {
 			translation.x()
 		};
 
-		rig.scope.set(crate::animation::AnimationSequence::play("bow.animation", 0.5, 1.0)).on(rig.entity);
+		let bow = AnimationSequence::Play {
+			clip: "bow.animation".into(),
+			time: 0.5,
+			weight: 1.0,
+		};
+		rig.scope.set(bow).on(rig.entity);
 		math::assert_float_eq!(root_x(&mut rig, 0.1), 1.0);
 
 		// The sender owns the time, so it can go backward, and the weight blends over the graph.
-		rig.scope.set(crate::animation::AnimationSequence::at(0.25, 0.5)).on(rig.entity);
+		rig.scope.set(AnimationSequence::At { time: 0.25, weight: 0.5 }).on(rig.entity);
 		math::assert_float_eq!(root_x(&mut rig, 0.1), 0.25);
 
-		rig.scope.set(crate::animation::AnimationSequence::release()).on(rig.entity);
+		rig.scope.set(AnimationSequence::Release).on(rig.entity);
 		math::assert_float_eq!(root_x(&mut rig, 0.1), 0.0);
+	}
+
+	#[test]
+	fn a_driven_animator_posts_no_root_motion_until_released_and_a_sequenced_pose_keeps_the_graphs() {
+		use crate::simulation::space::Driven;
+
+		// The graph walks the root one unit along x per second; the sequenced clip would move it two.
+		let clips = vec![
+			("walk.animation", moving_clip("walk", 1.0)),
+			("bow.animation", moving_clip("bow", 2.0)),
+		];
+		let builder = AnimationGraph::builder();
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		let scope = MessageScope::standalone("driven animator");
+		let mut system = AnimationSystem::with_pool(&scope, pool_of(clips));
+		let graph = system.register(builder.build(walk).unwrap());
+		let mut root_motion = scope.channel::<RootMotionUpdate>().listener();
+		let entity = scope
+			.create(Animator::new(graph).with_root_motion(RootMotionSettings::full("root")))
+			.handle();
+		let mut alley = Alley::new();
+		let mut tick = 0;
+		// The root motion along x of the last update the next step posts.
+		let mut step = |system: &mut AnimationSystem| {
+			tick += 1;
+			system.step(frame(tick), &mut alley);
+			let update = root_motion.to_vec().pop().expect("the animator posts root motion");
+			assert_eq!(update.handle(), entity);
+			update.delta().translation.x()
+		};
+		step(&mut system);
+		math::assert_float_eq!(step(&mut system), 0.1);
+
+		// A sequenced pose on an undriven animator only blends the pose: the graph's root motion still moves it.
+		let bow = AnimationSequence::Play {
+			clip: "bow.animation".into(),
+			time: 0.5,
+			weight: 1.0,
+		};
+		scope.set(bow).on(entity);
+		math::assert_float_eq!(step(&mut system), 0.1);
+
+		// The driver places a driven entity, so its animator posts no root motion until it's released.
+		scope.factory::<Driven>().derive(entity, Driven::by(Handle::new()));
+		math::assert_float_eq!(step(&mut system), 0.0);
+		scope.set(AnimationSequence::Release).on(entity);
+		math::assert_float_eq!(step(&mut system), 0.0);
+		scope.factory::<Driven>().derive(entity, Driven::released());
+		math::assert_float_eq!(step(&mut system), 0.1);
 	}
 }

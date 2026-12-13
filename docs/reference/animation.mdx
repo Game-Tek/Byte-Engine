@@ -580,7 +580,7 @@ whose initial clip is resident, and an event update for each event it
 | Update | Route | Carries |
 | --- | --- | --- |
 | Pose update | The world's pose route, in headed builds only. | The global transform of every canonical skeleton node, in node order, after the look chain: an affine matrix of three rows and four columns, scale applied first, then rotation, then translation. |
-| Root motion update | The world's root motion route. | The step's root motion delta, in the entity's object space, and the state playing after the step. An animator without root motion settings carries the identity delta. |
+| Root motion update | The world's root motion route. | The step's root motion delta, in the entity's object space, and the state playing after the step. An animator without root motion settings, or on a [driven](/docs/reference/world#driven-entities) entity, carries the identity delta. |
 | Event update | The world's animation event route. | The event's name identifier, the state whose clip fired it, and its [weight](#events). An animator's event updates follow its root motion update, in the order it fired them. |
 | Parented transformation update | The world's parented transform route. | One per [bone anchor](#bone-anchors), after every animator's updates. |
 
@@ -790,8 +790,8 @@ animation track. It's a targeted message on the animator's handle.
 
 | Message | Effect |
 | --- | --- |
-| Play | Names a clip of the animator's skeleton by resource ID, a time in seconds, and a weight from 0 to 1. The animator poses with that clip from now on. |
-| At | Moves the clip the last play named to a time and a weight. An animator that no clip poses ignores it. |
+| Play | Names a clip of the animator's skeleton by resource ID, a time in seconds, and a weight, clamped to 0 through 1. The animator poses with that clip from now on. |
+| At | Moves the clip the last play named to a time and a weight, clamped to 0 through 1. An animator that no clip poses ignores it. |
 | Release | Hands the animator back to its graph. |
 
 | Rule | Behavior |
@@ -800,7 +800,7 @@ animation track. It's a targeted message on the animator's handle.
 | Pose | The posted pose blends the graph's local pose with the clip's, sampled at the time clamped to the clip's length, by the weight, and builds the global pose from the blend. A weight of 1 posts the clip's pose alone; 0 posts the graph's. |
 | Mapping | The clip's tracks map to the canonical skeleton by node name. |
 | Loading | Until the clip is resident in the [clip pool](#clip-pool), the animator posts its graph's pose, and the pool loads the clip. |
-| Root motion | While a clip with a weight above 0 poses the animator, its root motion update is the identity. |
+| Root motion | A sequenced pose changes only the posted pose: the root motion update stays the graph's. While the animator's entity is [driven](/docs/reference/world#driven-entities), its root motion update is the identity, with or without a sequenced pose. |
 | Events | A sequenced clip fires no events. |
 | Layers | [Pose layers](#pose-layers) don't apply to a sequenced pose. |
 | Deletion | Deleting the animator's entity ends its sequenced pose. |

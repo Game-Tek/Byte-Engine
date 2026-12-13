@@ -14,92 +14,28 @@ use crate::{
 	core::messaging::{message_bus::MessageScope, publisher::Publisher, targeted_message::TargetedMessagePublisher},
 };
 
-/// The `AnimationSequence` struct plays one clip at a time the sender owns over an animator's graph, so a sequence
-/// can pose a character without a graph state for every cutscene clip.
+/// The `AnimationSequence` enum plays one clip at a time the sender owns over an animator's graph, so a sequence can
+/// pose a character without a graph state for every cutscene clip.
 ///
-/// Send it to the animator's entity with `world.set(message).on(handle)`: [`AnimationSequence::play`] when a clip
-/// starts posing the animator, [`AnimationSequence::at`] at every later change of time or weight, and
-/// [`AnimationSequence::release`] to hand the pose back. Only `play` carries the clip's ID, so a sequence posing every
-/// step allocates nothing. Sequence players send it for their `animation` tracks.
+/// Send it to the animator's entity with `world.set(message).on(handle)`: [`Self::Play`] when a clip starts posing the
+/// animator, [`Self::At`] at every later change of time or weight, and [`Self::Release`] to hand the pose back. Only
+/// `Play` carries the clip's ID, so a sequence posing every step allocates nothing. Sequence players send it for their
+/// `animation` tracks.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AnimationSequence {
-	request: Request,
-}
-
-/// The `Request` enum is what an [`AnimationSequence`] asks of the animator.
-#[derive(Clone, Debug, PartialEq)]
-enum Request {
+pub enum AnimationSequence {
+	/// Poses the animator with `clip`, a clip of its skeleton by resource ID, sampled at `time` seconds and weighing
+	/// `weight`, from 0 for the graph's pose alone through 1 for the clip's alone. The animator clamps the weight to
+	/// that range.
 	Play {
 		clip: Cow<'static, str>,
 		time: f32,
 		weight: f32,
 	},
-	At {
-		time: f32,
-		weight: f32,
-	},
-	Release,
-}
-
-impl AnimationSequence {
-	/// Poses the animator with `clip`, a clip of its skeleton by resource ID, sampled at `time` seconds and weighing
-	/// `weight`, from 0 for the graph's pose alone through 1 for the clip's alone.
-	pub fn play(clip: impl Into<Cow<'static, str>>, time: f32, weight: f32) -> Self {
-		Self {
-			request: Request::Play {
-				clip: clip.into(),
-				time,
-				weight: weight.clamp(0.0, 1.0),
-			},
-		}
-	}
-
-	/// Moves the clip the last [`Self::play`] sent to `time` seconds and `weight`. An animator no clip poses ignores
+	/// Moves the clip the last [`Self::Play`] sent to `time` seconds and `weight`. An animator no clip poses ignores
 	/// it.
-	pub fn at(time: f32, weight: f32) -> Self {
-		Self {
-			request: Request::At {
-				time,
-				weight: weight.clamp(0.0, 1.0),
-			},
-		}
-	}
-
+	At { time: f32, weight: f32 },
 	/// Hands the animator back to its graph.
-	pub fn release() -> Self {
-		Self {
-			request: Request::Release,
-		}
-	}
-
-	/// Returns the clip's resource ID when the message starts a clip.
-	pub fn clip(&self) -> Option<&str> {
-		match &self.request {
-			Request::Play { clip, .. } => Some(clip),
-			_ => None,
-		}
-	}
-
-	/// Returns the seconds into the clip, or `None` for a release.
-	pub fn time(&self) -> Option<f32> {
-		match self.request {
-			Request::Play { time, .. } | Request::At { time, .. } => Some(time),
-			Request::Release => None,
-		}
-	}
-
-	/// Returns the clip's weight over the graph's pose, or `None` for a release.
-	pub fn weight(&self) -> Option<f32> {
-		match self.request {
-			Request::Play { weight, .. } | Request::At { weight, .. } => Some(weight),
-			Request::Release => None,
-		}
-	}
-
-	/// Whether the message hands the animator back to its graph.
-	pub fn is_release(&self) -> bool {
-		self.request == Request::Release
-	}
+	Release,
 }
 
 impl Publisher<CreateMessage<AnimationSequence>> for MessageScope {
@@ -128,36 +64,31 @@ pub(crate) struct SequencedPose {
 }
 
 impl SequencedPose {
-	/// Starts posing with the clip of a [`AnimationSequence::play`]; `None` for any other message.
-	pub(crate) fn new(request: &AnimationSequence) -> Option<Self> {
-		let Request::Play { clip, time, weight } = &request.request else {
-			return None;
-		};
-		Some(Self {
+	/// Starts posing with the clip of an [`AnimationSequence::Play`] at `time` and `weight`.
+	pub(crate) fn new(clip: &str, time: f32, weight: f32) -> Self {
+		Self {
 			clip: clip.to_string(),
-			time: *time,
-			weight: *weight,
+			time,
+			weight: weight.clamp(0.0, 1.0),
 			targets: None,
 			clip_pose: Vec::new(),
 			blended: Vec::new(),
 			global: Vec::new(),
-		})
+		}
 	}
 
-	/// Takes a later message's clip, time, and weight.
-	pub(crate) fn update(&mut self, request: &AnimationSequence) {
-		match &request.request {
-			Request::Play { clip, time, weight } => {
-				if self.clip != **clip {
-					self.clip.clear();
-					self.clip.push_str(clip);
-					self.targets = None;
-				}
-				(self.time, self.weight) = (*time, *weight);
-			}
-			Request::At { time, weight } => (self.time, self.weight) = (*time, *weight),
-			Request::Release => {}
+	/// Takes a later [`AnimationSequence::Play`]'s clip; another clip maps its tracks again when it first samples.
+	pub(crate) fn play(&mut self, clip: &str) {
+		if self.clip != clip {
+			self.clip.clear();
+			self.clip.push_str(clip);
+			self.targets = None;
 		}
+	}
+
+	/// Moves the clip to `time` seconds and `weight`, clamped to 0 through 1.
+	pub(crate) fn at(&mut self, time: f32, weight: f32) {
+		(self.time, self.weight) = (time, weight.clamp(0.0, 1.0));
 	}
 
 	/// Blends the sequenced clip over `graph_pose`, the graph's local pose for `skeleton`, into [`Self::global`].
@@ -171,11 +102,10 @@ impl SequencedPose {
 		skeleton: &Skeleton,
 		graph_pose: &[LocalTransform],
 	) -> bool {
-		if !pool.is_resident(&self.clip) {
+		let Some(resident) = pool.resident(&self.clip) else {
 			pool.request(&self.clip);
 			return false;
-		}
-		let resident = pool.resident(&self.clip).expect("the clip is resident");
+		};
 		// The mapping depends on the clip and the graph's skeleton; another clip clears it, another graph maps again.
 		if self.targets.as_ref().is_none_or(|(mapped_graph, _)| *mapped_graph != graph) {
 			self.targets = Some((graph, TrackTargets::by_name(resident.packed, resident.skeleton, skeleton)));

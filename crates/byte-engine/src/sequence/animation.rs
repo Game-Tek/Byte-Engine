@@ -140,15 +140,19 @@ impl Track for AnimationTrack {
 				let (time, weight) = section.at(seconds);
 				// Only a section's first evaluation names its clip; the rest move it, so posing allocates once.
 				let message = if self.posing == Some(index) {
-					AnimationSequence::at(time, weight)
+					AnimationSequence::At { time, weight }
 				} else {
-					AnimationSequence::play(section.clip.clone(), time, weight)
+					AnimationSequence::Play {
+						clip: section.clip.clone().into(),
+						time,
+						weight,
+					}
 				};
 				world.set(message).on(target);
 				self.posing = Some(index);
 			}
 			None if self.posing.is_some() => {
-				world.set(AnimationSequence::release()).on(target);
+				world.set(AnimationSequence::Release).on(target);
 				self.posing = None;
 			}
 			None => {}
@@ -159,7 +163,7 @@ impl Track for AnimationTrack {
 		if self.posing.is_some()
 			&& let Some(target) = evaluation.target()
 		{
-			evaluation.world().set(AnimationSequence::release()).on(target);
+			evaluation.world().set(AnimationSequence::Release).on(target);
 			self.posing = None;
 		}
 	}

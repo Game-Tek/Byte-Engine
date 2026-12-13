@@ -233,6 +233,7 @@ mod tests {
 			gravity: true,
 			handle: crate::core::standalone::factory::<()>().create(()),
 			rest: Default::default(),
+			driven: None,
 		}
 	}
 

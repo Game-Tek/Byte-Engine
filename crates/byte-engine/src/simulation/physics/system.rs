@@ -353,4 +353,60 @@ mod tests {
 			"the released body falls"
 		);
 	}
+
+	#[test]
+	fn a_body_created_for_an_already_driven_entity_is_held_from_its_creation_and_after_it_is_replaced() {
+		use crate::simulation::space::Driven;
+
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let mut physics = Physics::new(&world, &[][..] as &[resource_management::parameters::Parameter]);
+		let transforms = world.channel::<TransformationUpdate>();
+		let mut responses = world.factory::<RayQueryResponse>().listener();
+		let mut alley = Alley::with_parallelism(1);
+		let step = MediaTime::from_seconds_f32(1.0 / 60.0);
+		let mut tick = |physics: &mut Physics| {
+			physics.step(Time::new(step, step), &mut alley);
+			physics.flush_deletions();
+			bus.begin_tick();
+		};
+		// The height of the top of whatever lies under the origin, read with a ray query answered in the next tick.
+		let mut top = |physics: &mut Physics, tick: &mut dyn FnMut(&mut Physics)| {
+			world
+				.create(RayQuery::segment(Point::new(0.0, 20.0, 0.0), Point::new(0.0, -20.0, 0.0)).expect("a segment"))
+				.handle();
+			tick(physics);
+			tick(physics);
+			responses.to_vec().last().and_then(|response| response.data().hit()).map(|hit| hit.point().y())
+		};
+
+		// The entity is driven for a few steps before it has a body.
+		bus.begin_tick();
+		let entity = world.create(Driven::released()).handle();
+		world.factory::<Driven>().derive(entity, Driven::by(entity));
+		for _ in 0..3 {
+			tick(&mut physics);
+		}
+		let sphere = || Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5));
+		world.factory::<Body>().derive(entity, sphere());
+		transforms.send(TransformationUpdate::new(entity, Transform::from_position(Point::new(0.0, 5.0, 0.0))));
+		for _ in 0..30 {
+			tick(&mut physics);
+		}
+		assert_eq!(top(&mut physics, &mut tick), Some(5.5), "gravity doesn't pull a body created driven");
+
+		// A body that replaces the driven one is held too.
+		world.factory::<Body>().derive(entity, sphere());
+		transforms.send(TransformationUpdate::new(entity, Transform::from_position(Point::new(0.0, 5.0, 0.0))));
+		for _ in 0..30 {
+			tick(&mut physics);
+		}
+		assert_eq!(top(&mut physics, &mut tick), Some(5.5), "gravity doesn't pull a replacing body");
+
+		world.factory::<Driven>().derive(entity, Driven::released());
+		for _ in 0..30 {
+			tick(&mut physics);
+		}
+		assert!(top(&mut physics, &mut tick).is_some_and(|y| y < 5.0), "the released body falls");
+	}
 }

@@ -44,6 +44,9 @@ pub struct PhysicsBody {
 	pub(crate) handle: Handle,
 	/// Whether the world simulates the body or lets it sleep.
 	pub(crate) rest: Rest,
+	/// The reciprocal mass and gravity the body had before an outside driver took it, to give back on release, or
+	/// `None` while the body isn't driven. See [`crate::simulation::physics::dynabit::World::set_driven`].
+	pub(crate) driven: Option<(f32, bool)>,
 }
 
 /// The `Rest` enum tells whether a physics world simulates a body or lets it sleep, so that a step costs nothing
@@ -985,6 +988,7 @@ mod tests {
 			gravity: true,
 			handle: crate::core::standalone::factory::<()>().create(()),
 			rest: Rest::default(),
+			driven: None,
 		}
 	}
 

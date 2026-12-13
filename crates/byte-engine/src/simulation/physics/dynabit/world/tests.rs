@@ -45,6 +45,7 @@ fn make_ground_body() -> PhysicsBody {
 		gravity: true,
 		handle: test_handle(),
 		rest: Rest::default(),
+		driven: None,
 	}
 }
 
@@ -65,6 +66,7 @@ fn make_dynamic_sphere_body(position: math::Point, linear_velocity: Vector, radi
 		gravity: true,
 		handle: test_handle(),
 		rest: Rest::default(),
+		driven: None,
 	}
 }
 

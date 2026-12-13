@@ -123,6 +123,8 @@ struct PlacedAgent {
 	displacement: Vector,
 	/// The endpoint agent and clockwise side of the current pass, retained while that agent is ahead.
 	passing: Option<(u32, bool)>,
+	/// Whether an outside driver places the agent, so its steering holds still.
+	driven: bool,
 }
 
 /// The `Navigation` struct keeps the navigation mesh of a world's areas for the path searches that run on it, and
@@ -147,8 +149,9 @@ pub struct Navigation {
 	areas_by_id: BTreeMap<u32, (NavigationArea, Option<Transform>)>,
 	agents_by_id: BTreeMap<u32, PlacedAgent>,
 	driven: DefaultListener<CreateMessage<crate::simulation::space::Driven>>,
-	/// The handle ids of the entities an outside driver places, whose steering holds still.
-	driven_ids: Vec<u32>,
+	/// The handle ids of the entities an outside driver places that aren't agents yet. An agent keeps whether it is
+	/// driven itself, in [`PlacedAgent::driven`].
+	driven_without_agent: Vec<u32>,
 	mesh: NavigationMesh,
 	#[cfg(feature = "headed")]
 	drawing: Option<Drawing>,
@@ -230,7 +233,7 @@ impl Navigation {
 			areas_by_id: BTreeMap::new(),
 			agents_by_id: BTreeMap::new(),
 			driven: world.factory().listener(),
-			driven_ids: Vec::new(),
+			driven_without_agent: Vec::new(),
 			mesh: NavigationMesh::new(Vec::new(), Vec::new()).expect("an empty mesh is valid"),
 			#[cfg(feature = "headed")]
 			drawing: debug.then(|| Drawing {
@@ -259,22 +262,40 @@ impl Navigation {
 		}
 		while let Some(message) = self.agents.read() {
 			let agent = *message.data();
+			let id = message.handle().id();
+			let driven_without_agent = &mut self.driven_without_agent;
 			self.agents_by_id
-				.entry(message.handle().id())
-				.or_insert(PlacedAgent {
-					agent,
-					position: None,
-					velocity: Vector::new(0.0, 0.0, 0.0),
-					displacement: Vector::new(0.0, 0.0, 0.0),
-					passing: None,
+				.entry(id)
+				.or_insert_with(|| {
+					// An entity that was driven before it became an agent is driven from the start.
+					let pending = driven_without_agent.iter().position(|&pending| pending == id);
+					let driven = pending.map(|pending| driven_without_agent.swap_remove(pending)).is_some();
+					PlacedAgent {
+						agent,
+						position: None,
+						velocity: Vector::new(0.0, 0.0, 0.0),
+						displacement: Vector::new(0.0, 0.0, 0.0),
+						passing: None,
+						driven,
+					}
 				})
 				.agent = agent;
 		}
 		while let Some(message) = self.driven.read() {
 			let id = message.handle().id();
-			self.driven_ids.retain(|&driven| driven != id);
-			if message.data().driver().is_some() {
-				self.driven_ids.push(id);
+			let driven = message.data().driver().is_some();
+			if let Some(agent) = self.agents_by_id.get_mut(&id) {
+				agent.driven = driven;
+				continue;
+			}
+			// Without an agent, only remember whether to hold the agent once it is created.
+			let pending = self.driven_without_agent.iter().position(|&pending| pending == id);
+			match (driven, pending) {
+				(true, None) => self.driven_without_agent.push(id),
+				(false, Some(pending)) => {
+					self.driven_without_agent.swap_remove(pending);
+				}
+				_ => {}
 			}
 		}
 		// The route carries every entity's transforms, so only the areas' own count as changes.
@@ -320,7 +341,7 @@ impl Navigation {
 		}
 		while let Some(message) = self.deletions.read() {
 			let id = message.handle().id();
-			self.driven_ids.retain(|&driven| driven != id);
+			self.driven_without_agent.retain(|&driven| driven != id);
 			changed |= self.areas_by_id.remove(&id).is_some();
 			let agent_removed = self.agents_by_id.remove(&id).is_some();
 			#[cfg(feature = "headed")]
@@ -391,7 +412,11 @@ impl Navigation {
 	pub fn steer(&mut self, agent: Handle, velocity: Vector) -> NavigationSteering {
 		let id = agent.id();
 		// A driven agent's driver moves it, so its steering holds still.
-		if self.driven_ids.contains(&id) {
+		let driven = match self.agents_by_id.get(&id) {
+			Some(placed) => placed.driven,
+			None => self.driven_without_agent.contains(&id),
+		};
+		if driven {
 			return NavigationSteering {
 				velocity: Vector::new(0.0, 0.0, 0.0),
 				following_speed: f32::INFINITY,

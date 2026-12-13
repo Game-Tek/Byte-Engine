@@ -155,8 +155,11 @@ impl ShownTransforms {
 			parented,
 			moving,
 			placing,
+			frame,
 			..
 		} = self;
+		// What this reads shows from the next resolved frame on.
+		let next_frame = *frame + 1;
 		for routes in routes.iter_mut() {
 			// Placements are read first, so one sent after its transform in the same step still places it.
 			while let Some(message) = routes.placements.read() {
@@ -179,7 +182,7 @@ impl ShownTransforms {
 					.entry(handle)
 					.and_modify(|timeline| match step {
 						Some(time) if !placed => timeline.sample(message.transform(), time.elapsed(), time.delta()),
-						_ => timeline.place(message.transform()),
+						_ => timeline.place(message.transform(), next_frame),
 					})
 					.or_insert_with(|| Timeline::new(message.transform(), step.map(|time| time.elapsed())));
 				if timeline.wake() {
@@ -258,6 +261,18 @@ impl ShownTransforms {
 	/// appeared since the last frame.
 	pub fn changed(&self) -> &[(Handle, Transform)] {
 		&self.changed
+	}
+
+	/// Returns whether the frame being prepared shows `handle` at a transform placed since the last frame, by a
+	/// [`PlaceTransformation`] or a transform published outside a step, rather than moved toward it. The renderer reads
+	/// it to tell a camera that jumped, such as one a sequence seek moved, from one that moved.
+	pub fn placed(&self, handle: Handle) -> bool {
+		// Resolved frames count from one, so a handle never placed, at zero, never matches.
+		self.frame != 0
+			&& self
+				.timelines
+				.get(&handle)
+				.is_some_and(|timeline| timeline.placed_at == self.frame)
 	}
 
 	/// Returns the transform `handle` is shown at, or `None` when nothing published one.
@@ -340,6 +355,9 @@ struct Timeline {
 	moving: bool,
 	/// The resolved frame that last showed the handle, so its parented children know when to follow.
 	changed_at: u64,
+	/// The resolved frame that first shows the latest placement, or `0` when the handle was never placed; see
+	/// [`ShownTransforms::placed`].
+	placed_at: u64,
 }
 
 impl Timeline {
@@ -371,6 +389,7 @@ impl Timeline {
 			shown: transform.clone(),
 			moving: false,
 			changed_at: 0,
+			placed_at: 0,
 		}
 	}
 
@@ -380,10 +399,12 @@ impl Timeline {
 		self.stamp = Some(stamp);
 	}
 
-	/// Shows `transform` at once and forgets the stamp, so the next sample spans one step.
-	fn place(&mut self, transform: &Transform) {
+	/// Shows `transform` at once from the resolved frame `frame` on and forgets the stamp, so the next sample spans one
+	/// step.
+	fn place(&mut self, transform: &Transform, frame: u64) {
 		self.segment = Segment::at_rest(transform);
 		self.stamp = None;
+		self.placed_at = frame;
 	}
 }
 
@@ -575,13 +596,18 @@ mod tests {
 		let mut rig = Rig::new();
 		rig.sample(1, 0.0);
 		rig.sample(2, 2.0);
+		assert!(close(rig.frame(display(2, MediaTime::ZERO)), 0.0));
+		assert!(!rig.shown.placed(rig.handle), "a sample moves the handle");
 		rig.place(10.0);
 
 		assert!(close(rig.frame(display(2, STEP / 2)), 10.0));
+		assert!(rig.shown.placed(rig.handle), "the frame that shows a placement reports it");
 		assert_eq!(rig.frame(display(2, STEP)), None);
+		assert!(!rig.shown.placed(rig.handle), "only the first frame after it does");
 		// The sample after a placement spans one step.
 		rig.sample(3, 12.0);
 		assert!(close(rig.frame(display(3, STEP / 2)), 11.0));
+		assert!(!rig.shown.placed(rig.handle));
 	}
 
 	#[test]

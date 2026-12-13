@@ -149,8 +149,8 @@ struct SinkTargets {
 	depth: ghi::BaseImageHandle,
 	/// The sink's `Velocity` and its identity, which [`Sink::reads`] answers for, when the scene pipeline made one.
 	velocity: Option<(TargetId, ghi::AttachmentInformation)>,
-	/// The camera and view the sink drew particles with in its last frame, which lit particles' motion starts from.
-	previous_view: Option<(Option<crate::core::handle::Handle>, View)>,
+	/// The view the sink drew particles with in its last frame, which lit particles' motion starts from.
+	previous_view: Option<View>,
 }
 
 /// The `SharedResources` struct holds what systems read whichever sink draws them.
@@ -641,13 +641,12 @@ impl PipelineManager for ParticleManager {
 				.velocity
 				.filter(|(id, _)| sink.reads(*id))
 				.map(|(_, velocity)| velocity);
-			// The first frame a sink draws, and the first after a cut to another camera, has no previous view, so its
-			// camera stands still.
+			// The first frame a sink draws, and the first after a cut, has no previous view, so its camera stands still.
 			let previous_view = targets
 				.previous_view
-				.filter(|(camera, _)| *camera == sink.camera())
-				.map_or(sink.view(), |(_, view)| view);
-			targets.previous_view = Some((sink.camera(), sink.view()));
+				.filter(|_| sink.history_continues())
+				.unwrap_or(sink.view());
+			targets.previous_view = Some(sink.view());
 
 			let camera = sink.view().eye();
 			let (sun_direction, sun_illuminance) = sink.sun().map_or(

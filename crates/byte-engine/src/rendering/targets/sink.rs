@@ -45,6 +45,8 @@ pub struct Sink {
 	fog: Option<ExponentialHeightFog>,
 	/// The camera the sink shows; see [`Self::with_camera`].
 	camera: Option<Handle>,
+	/// Whether the frame continues the sink's previous one; see [`Self::with_history`].
+	history_continues: bool,
 	/// The scene the sink shows; see [`Self::with_scene`].
 	scene: SceneId,
 	/// The detail level the camera draws meshes at; see [`Self::with_detail_level`].
@@ -76,6 +78,7 @@ impl Sink {
 			sun: None,
 			fog: None,
 			camera: None,
+			history_continues: true,
 			scene: SceneId::WORLD,
 			detail_level: None,
 			read_targets: TargetSet::default(),
@@ -330,6 +333,21 @@ impl Sink {
 	/// Returns the camera the sink shows, or `None` for a sink built without one, such as one made for a test.
 	pub fn camera(&self) -> Option<Handle> {
 		self.camera
+	}
+
+	/// Sets whether the frame continues the sink's previous frame. The renderer sets it to `false` on a
+	/// [cut](/docs/reference/rendering#windows): the first frame that shows another camera than the previous one, or
+	/// the same camera placed that frame. A sink shows a continuing frame unless this says otherwise.
+	pub fn with_history(mut self, continues: bool) -> Self {
+		self.history_continues = continues;
+		self
+	}
+
+	/// Returns whether the frame continues the sink's previous frame; see [`Self::with_history`]. Passes that keep
+	/// temporal history, such as temporal antialiasing, reuse it only while this holds, besides their own checks of
+	/// technique and extent.
+	pub fn history_continues(&self) -> bool {
+		self.history_continues
 	}
 
 	/// Sets the scene the sink shows, so passes that draw one scene's objects, such as the world's debug meshes, leave

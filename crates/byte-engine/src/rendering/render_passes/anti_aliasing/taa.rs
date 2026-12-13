@@ -271,8 +271,6 @@ struct PreviousFrame {
 	technique: TemporalTechnique,
 	/// The view without jitter, which the history's depth reprojects through.
 	view: View,
-	/// The camera the frame showed. History from another camera holds other pixels, so a cut to a new camera resets it.
-	camera: Option<crate::core::handle::Handle>,
 }
 
 /// The `UpscalerImages` struct holds what a vendor upscaler needs from the sink's targets, read once when the pass is
@@ -465,13 +463,21 @@ fn technique_render_scale(technique: TemporalTechnique, requested: f32, upscaler
 	requested.clamp(min, max)
 }
 
-/// Builds a vendor upscaler's inputs for `sink` from `images`, resetting its history when `previous` didn't run it at
-/// the same extents or showed another camera. Also returns the exposure scale the history is relative to from this frame on.
+/// Returns `previous` when `technique` can carry its history into `sink`'s frame: the sink's
+/// [history continues](Sink::history_continues), and `previous` ran the same technique at the same extents.
+fn continued_history(previous: Option<PreviousFrame>, sink: &Sink, technique: TemporalTechnique) -> Option<PreviousFrame> {
+	previous.filter(|previous| {
+		sink.history_continues()
+			&& (previous.technique, previous.render_extent, previous.output_extent)
+				== (technique, sink.render_extent(), sink.output_extent())
+	})
+}
+
+/// Builds a vendor upscaler's inputs for `sink` from `images`, resetting its history unless it
+/// [continues](continued_history) from `previous`. Also returns the exposure scale the history is relative to from this
+/// frame on.
 fn upscaler_inputs(images: UpscalerImages, sink: &Sink, previous: Option<PreviousFrame>) -> (ghi::upscaler::Inputs, f32) {
-	let history = previous.filter(|previous| {
-		(previous.render_extent, previous.output_extent, previous.technique, previous.camera)
-			== (sink.render_extent(), sink.output_extent(), TemporalTechnique::MetalFx, sink.camera())
-	});
+	let history = continued_history(previous, sink, TemporalTechnique::MetalFx);
 	// MetalFX divides the color by the pre-exposure and keeps its history in half floats. The full camera exposure
 	// of a sunlit scene is about 2⁻¹⁵, which would push the color past their range, so the pre-exposure is relative to
 	// the frame the history started on: near 1, and still rescaling the history when the exposure changes.
@@ -511,7 +517,6 @@ impl RenderPass<Taa> for TaaPass {
 			history_exposure: sink.exposure_scale(),
 			technique,
 			view: sink.view(),
-			camera: sink.camera(),
 		};
 		let command = match (technique, self.upscaler_images) {
 			(TemporalTechnique::MetalFx, Some(images)) => {
@@ -527,12 +532,8 @@ impl RenderPass<Taa> for TaaPass {
 			}
 			_ => {
 				let command = self.resolve_pass.prepare(frame, sink, frame_allocator)?;
-				// The engine's history is usable only after a frame the engine itself resolved from the same extents and
-				// camera.
-				let history = previous.filter(|previous| {
-					(previous.technique, previous.render_extent, previous.output_extent, previous.camera)
-						== (TemporalTechnique::Engine, sink.render_extent(), sink.output_extent(), sink.camera())
-				});
+				// The engine's history is usable only after a frame the engine itself resolved.
+				let history = continued_history(previous, sink, TemporalTechnique::Engine);
 				*frame.map(self.parameters) = taa_shader_data(
 					&settings,
 					sink,
@@ -736,7 +737,6 @@ mod tests {
 				history_exposure: 1.0,
 				technique: TemporalTechnique::Engine,
 				view: previous_view,
-				camera: None,
 			});
 			let data = taa_shader_data(&TaaPassSettings::default(), &sink, history, ShownDebugViews::default());
 			// Reversed device depth of linear depth `z` under a view's depth unprojection.
@@ -999,7 +999,8 @@ mod tests {
 	}
 
 	/// MetalFX gets motion pointing back to the previous frame, the jitter as the sink holds it, the exposure relative to the frame
-	/// its history started on, and a reset whenever the frame before it didn't run MetalFX at the same extents.
+	/// its history started on, and a reset whenever the frame before it didn't run MetalFX at the same extents or the sink
+	/// cut.
 	#[test]
 	fn upscaler_inputs_follow_the_metalfx_conventions() {
 		let image = crate::rendering::renderer::tests::image_handle;
@@ -1026,7 +1027,6 @@ mod tests {
 			history_exposure: 0.5,
 			technique,
 			view: View::identity(),
-			camera: None,
 		};
 
 		let (inputs, history_exposure) = upscaler_inputs(
@@ -1061,11 +1061,15 @@ mod tests {
 			.0
 			.reset
 		);
-		// A cut to another camera resets the history it would otherwise reproject.
-		let cut = PreviousFrame {
-			camera: Some(crate::core::handle::Handle::new()),
-			..ran(TemporalTechnique::MetalFx, Extent::rectangle(960, 540))
-		};
-		assert!(upscaler_inputs(images, &sink, Some(cut)).0.reset);
+		// A cut resets the history it would otherwise reproject.
+		assert!(
+			upscaler_inputs(
+				images,
+				&sink.with_history(false),
+				Some(ran(TemporalTechnique::MetalFx, Extent::rectangle(960, 540)))
+			)
+			.0
+			.reset
+		);
 	}
 }

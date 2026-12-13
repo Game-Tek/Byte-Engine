@@ -120,14 +120,14 @@ impl Renderer {
 	pub fn set_window_camera(&mut self, handle: Handle, camera: Handle) {
 		let shown = self
 			.sink_of(handle)
-			.and_then(|sink_id| self.sink_cameras.iter_mut().find(|(sink, _)| *sink == sink_id));
-		let Some((_, shown)) = shown else {
+			.and_then(|sink_id| self.sink_cameras.iter_mut().find(|shown| shown.sink == sink_id));
+		let Some(shown) = shown else {
 			log::warn!(
 				"The window's camera was not changed. The most likely cause is a handle that names no open window, or a window created without a camera. Attach a camera to the window before creating it, and send the change after the tick that created it."
 			);
 			return;
 		};
-		*shown = camera;
+		shown.camera = camera;
 		self.redraw_requested = true;
 	}
 

@@ -241,7 +241,7 @@ impl Renderer {
 	pub(super) fn unbuilt_window_graph(&self) -> Option<SinkId> {
 		self.open_windows().find_map(|(sink_id, _, handle)| {
 			let unbuilt = !self.window_graphs.contains(&sink_id)
-				&& !self.sink_cameras.iter().any(|(camera_sink, _)| *camera_sink == sink_id)
+				&& !self.sink_cameras.iter().any(|shown| shown.sink == sink_id)
 				&& self
 					.registrations
 					.iter()

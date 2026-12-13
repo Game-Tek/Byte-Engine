@@ -147,6 +147,16 @@ type SinkId = usize;
 type PassNodeId = usize;
 type PipelineManagerId = usize;
 
+/// The `SinkCamera` struct keeps the camera a scene sink shows, and the camera its last frame showed, which tells the
+/// renderer whether the sink's next frame continues its temporal history.
+struct SinkCamera {
+	sink: SinkId,
+	/// The camera the sink's next frame shows; a `SetWindowCamera` message changes it.
+	camera: Handle,
+	/// The camera the sink's last frame showed, or `None` when the sink skipped its last frame or hasn't shown one.
+	last_shown: Option<Handle>,
+}
+
 /// How one sink takes part in the frame being prepared.
 #[derive(Clone, Copy)]
 enum SinkFrame {
@@ -415,8 +425,8 @@ pub struct Renderer {
 	motion: crate::accessibility::MotionPreference,
 	/// The swapchain image count requested for every window; `None` keeps the backend default.
 	swapchain_images: Option<u8>,
-	/// Sink indices and their camera handles.
-	sink_cameras: SmallVec<[(SinkId, Handle); 16]>,
+	/// The camera every scene sink shows.
+	sink_cameras: SmallVec<[SinkCamera; 16]>,
 	/// Cameras and their stable handles. Each one is placed at its handle's shown transform.
 	cameras: SmallVec<[(Handle, Camera); 16]>,
 	/// The sun and fog of every scene, by [`SceneId`]; the world's comes first.
@@ -784,7 +794,7 @@ impl Renderer {
 		let sinks: SmallVec<[SinkId; 16]> = self
 			.sink_cameras
 			.iter()
-			.map(|(sink_id, _)| *sink_id)
+			.map(|shown| shown.sink)
 			.filter(|sink_id| !self.pending_sink_initializations.contains(sink_id) && scene_of(&self.sinks, *sink_id) == scene)
 			.collect();
 		for sink_id in sinks {
@@ -1069,7 +1079,17 @@ impl Renderer {
 
 				{
 					let _span = debug_span!("Renderer::build_sinks", cameras = self.cameras.len()).entered();
-					for (sink_id, camera_handle) in self.sink_cameras.iter() {
+					for SinkCamera {
+						sink: sink_id,
+						camera: camera_handle,
+						last_shown,
+					} in self.sink_cameras.iter_mut()
+					{
+						// A frame continues the sink's history only after a frame of the same camera, and only while that
+						// camera moved rather than jumped: a placement, such as a sequence seek's, is a cut too.
+						let history_continues = *last_shown == Some(*camera_handle) && !transforms.placed(*camera_handle);
+						// A sink that skips this frame has no history to continue in its next one.
+						*last_shown = None;
 						let (pose, extent) = match swapchains[*sink_id] {
 							SinkFrame::Acquired(_, extent, _, pose) => (pose, extent),
 							SinkFrame::Image(extent, _) => (None, extent),
@@ -1078,6 +1098,7 @@ impl Renderer {
 						let Some((_, camera)) = self.cameras.iter().find(|(handle, _)| handle == camera_handle) else {
 							continue;
 						};
+						*last_shown = Some(*camera_handle);
 
 						let shown = |handle: Handle| transforms.get(handle).cloned().unwrap_or_default();
 						// An XR view renders from the pose its image was acquired for, with the camera as the tracking space.
@@ -1089,6 +1110,7 @@ impl Renderer {
 						let lighting = &self.scenes[scene.index()];
 						let sink = Sink::new(view, extent, *sink_id)
 							.with_camera(*camera_handle)
+							.with_history(history_continues)
 							.with_scene(scene)
 							.with_exposure_scale(camera.exposure_scale())
 							.with_detail_level(camera.detail_level())
@@ -1509,7 +1531,7 @@ impl Renderer {
 		if let Some(sink_frame) = self.acquisitions.1.get_mut(sink_id) {
 			*sink_frame = SinkFrame::Removed;
 		}
-		self.sink_cameras.retain(|(sink, _)| *sink != sink_id);
+		self.sink_cameras.retain(|shown| shown.sink != sink_id);
 		self.window_graphs.retain(|sink| *sink != sink_id);
 		self.pending_sink_initializations.retain(|sink| *sink != sink_id);
 		// Every feature drops what it built for the sink, and the window's own registrations reach nothing now.
@@ -1754,9 +1776,9 @@ impl Renderer {
 			);
 			return;
 		}
-		for (sink, shown) in &mut self.sink_cameras {
-			if views.contains(sink) {
-				*shown = camera;
+		for shown in &mut self.sink_cameras {
+			if views.contains(&shown.sink) {
+				shown.camera = camera;
 			}
 		}
 		self.redraw_requested = true;
@@ -1791,7 +1813,11 @@ impl Renderer {
 		self.redraw_requested = true;
 		// The first sink closes the render graph, so the fusions its steps group with can be read.
 		self.start_fusion_catalog();
-		self.sink_cameras.push((sink_id, camera));
+		self.sink_cameras.push(SinkCamera {
+			sink: sink_id,
+			camera,
+			last_shown: None,
+		});
 		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !self.fusions_planned() {
 			// The native window and swapchain can be presented before scene pipelines are created; this keeps
 			// first-paint latency independent of shader and PSO warmup.

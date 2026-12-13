@@ -59,8 +59,6 @@ pub struct LoadedSequence {
 	/// The prefabs the setups spawn, by resource ID.
 	pub(crate) prefabs: HashMap<String, Loaded>,
 	pub(crate) animations: Animations,
-	/// The sequence's times in ticks, computed when it's registered.
-	pub(crate) timing: system::Timing,
 }
 
 impl LoadedSequence {
@@ -86,7 +84,6 @@ impl LoadedSequence {
 			setups,
 			prefabs: HashMap::new(),
 			animations: HashMap::new(),
-			timing: Default::default(),
 		})
 	}
 
@@ -122,7 +119,6 @@ impl LoadedSequence {
 			setups: Vec::with_capacity(sequence.setups.len()),
 			prefabs: HashMap::new(),
 			animations: HashMap::new(),
-			timing: Default::default(),
 			sequence,
 		};
 		for named in &loaded.sequence.setups {
@@ -408,13 +404,6 @@ pub struct SequenceShot {
 pub struct SequenceMarker {
 	pub player: Handle,
 	pub marker: SequenceMarkerId,
-}
-
-impl SequenceMarker {
-	/// The marker that fired.
-	pub fn marker(&self) -> SequenceMarkerId {
-		self.marker
-	}
 }
 
 /// The `SequenceHeld` struct tells gameplay a player reached a hold and waits for [`SequenceControl::Release`].

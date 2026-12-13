@@ -52,16 +52,17 @@ pub(crate) fn advance(
 /// Returns the indices of the markers a move from `from` to `to` crosses, in the order they fire.
 ///
 /// Forward, the markers after `from` and at or before `to`, in time order; backward, those at or after `to` and
-/// before `from`, in reverse time order. `markers` are the markers' times in ascending order.
-pub(crate) fn crossed(markers: &[MediaTime], from: MediaTime, to: MediaTime) -> CrossedMarkers {
+/// before `from`, in reverse time order. `markers` are the markers' times in ascending order, each beside whatever
+/// identifies it.
+pub(crate) fn crossed<T>(markers: &[(MediaTime, T)], from: MediaTime, to: MediaTime) -> CrossedMarkers {
 	if to >= from {
 		CrossedMarkers {
-			range: markers.partition_point(|marker| *marker <= from)..markers.partition_point(|marker| *marker <= to),
+			range: markers.partition_point(|(marker, _)| *marker <= from)..markers.partition_point(|(marker, _)| *marker <= to),
 			reverse: false,
 		}
 	} else {
 		CrossedMarkers {
-			range: markers.partition_point(|marker| *marker < to)..markers.partition_point(|marker| *marker < from),
+			range: markers.partition_point(|(marker, _)| *marker < to)..markers.partition_point(|(marker, _)| *marker < from),
 			reverse: true,
 		}
 	}
@@ -137,7 +138,7 @@ mod tests {
 
 	#[test]
 	fn crossing_is_half_open_and_reverses_backward() {
-		let markers = [s(1), s(2), s(2), s(3)];
+		let markers = [(s(1), ()), (s(2), ()), (s(2), ()), (s(3), ())];
 		assert_eq!(crossed(&markers, s(1), s(2)).collect::<Vec<_>>(), [1, 2]);
 		assert_eq!(crossed(&markers, s(0), s(1)).collect::<Vec<_>>(), [0]);
 		assert_eq!(crossed(&markers, s(2), s(2)).count(), 0, "standing still crosses nothing");

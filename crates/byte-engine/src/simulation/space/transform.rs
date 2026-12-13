@@ -23,13 +23,13 @@ pub struct Transform {
 pub(crate) struct SerializableTransform {
 	#[facet(default = [0.0f32; 3])]
 	#[serde(default)]
-	position: [f32; 3],
+	pub(crate) position: [f32; 3],
 	#[facet(default = [1.0f32; 3])]
 	#[serde(default = "identity_scale")]
-	scale: [f32; 3],
+	pub(crate) scale: [f32; 3],
 	#[facet(default = [0.0f32, 0.0, 0.0, 1.0])]
 	#[serde(default = "identity_orientation")]
-	orientation: [f32; 4],
+	pub(crate) orientation: [f32; 4],
 }
 
 fn identity_scale() -> [f32; 3] {

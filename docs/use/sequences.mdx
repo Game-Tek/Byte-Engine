@@ -133,7 +133,7 @@ const DOOR_OPEN: SequenceMarkerId = SequenceMarkerId::named("door.open");
 
 let mut markers = world.channel::<SequenceMarker>().listener();
 runtime.spawn(|_| async move {
-	markers.recv_where(|marker| marker.marker() == DOOR_OPEN).await;
+	markers.recv_where(|marker| marker.marker == DOOR_OPEN).await;
 	world.set(DoorRequest::Open).on(door);
 });
 ```

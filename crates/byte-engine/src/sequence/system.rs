@@ -27,7 +27,7 @@ use crate::{
 		level::{Placement, level_entity_handle_from_root},
 	},
 	simulation::{
-		space::{Driven, PlaceTransformation, Transform, TransformationUpdate},
+		space::{Driven, PlaceTransformation, Transform, TransformationUpdate, transform::SerializableTransform},
 		time::Time,
 	},
 };
@@ -48,7 +48,7 @@ pub struct SequenceSystem {
 	/// The application's scope, which carries window camera changes.
 	app: MessageScope,
 	kinds: TrackKinds,
-	sequences: Vec<LoadedSequence>,
+	sequences: Vec<Registered>,
 	created: DefaultListener<CreateMessage<SequencePlayer>>,
 	controls: DefaultListener<CreateMessage<SequenceControl>>,
 	deletions: DefaultListener<DeleteMessage>,
@@ -60,9 +60,10 @@ pub struct SequenceSystem {
 	markers: DefaultChannel<SequenceMarker>,
 	held: DefaultChannel<SequenceHeld>,
 	stopped: DefaultChannel<SequenceStopped>,
-	players: Vec<Player>,
-	/// Players whose sequence is loading, in creation order.
-	waiting: Vec<Waiting>,
+	/// Carries the deletions of what players spawned.
+	deletes: DefaultChannel<DeleteMessage>,
+	/// Every player, loading or adopted.
+	players: Vec<Entry>,
 	/// The resource IDs of the sequences loading, and whether each request reached the worker.
 	loads: Vec<(String, bool)>,
 	commands: kanal::Sender<String>,
@@ -79,12 +80,50 @@ type LoadCompletion = (String, Result<LoadedSequence, String>);
 /// How many sequence loads can wait for the worker at once; more wait in the system until there's room.
 const LOAD_QUEUE_CAPACITY: usize = 16;
 
-/// The `Waiting` struct is a player created before the sequence it names was loaded.
-struct Waiting {
-	handle: Handle,
-	request: SequencePlayer,
-	/// Controls sent while it waited, applied once it plays.
-	pending: SmallVec<[SequenceControl; 2]>,
+/// The `Registered` struct is a registered sequence beside what the system derives from it once, so steps and
+/// adoptions read it without parsing.
+struct Registered {
+	loaded: LoadedSequence,
+	timing: Timing,
+	/// The payload of each track players decode, in track order, or why it doesn't parse.
+	payloads: Vec<Result<serde_json::Value, String>>,
+	/// Each setup's override payloads, in the setup's override order.
+	overrides: Vec<Vec<Result<serde_json::Value, String>>>,
+	/// Each setup's prefab parameter values; an empty object for values that don't parse.
+	parameters: Vec<serde_json::Value>,
+	/// Each shot's camera, or `None` when its reference names nothing.
+	shot_cameras: Vec<Option<Target>>,
+	/// The index of the `window` slot, when the sequence has one.
+	window: Option<usize>,
+}
+
+/// The `Entry` enum is one sequence player the system knows of, so every lookup by handle searches one list.
+enum Entry {
+	/// Created before the sequence it names was loaded.
+	Loading {
+		handle: Handle,
+		request: SequencePlayer,
+		/// Controls sent while it waits, applied once it plays.
+		pending: SmallVec<[SequenceControl; 2]>,
+	},
+	Adopted(Player),
+}
+
+impl Entry {
+	fn handle(&self) -> Handle {
+		match self {
+			Entry::Loading { handle, .. } => *handle,
+			Entry::Adopted(player) => player.handle,
+		}
+	}
+
+	/// The controls the player received before its next step.
+	fn pending(&mut self) -> &mut SmallVec<[SequenceControl; 2]> {
+		match self {
+			Entry::Loading { pending, .. } => pending,
+			Entry::Adopted(player) => &mut player.pending,
+		}
+	}
 }
 
 /// The `SequenceLoadWorker` struct loads the sequences players name by resource ID, away from the simulation thread.
@@ -222,8 +261,8 @@ impl SequenceSystem {
 			markers: world.channel(),
 			held: world.channel(),
 			stopped: world.channel(),
+			deletes: world.channel(),
 			players: Vec::new(),
-			waiting: Vec::new(),
 			loads: Vec::new(),
 			commands: commands.to_sync(),
 			completions: completions.to_sync(),
@@ -242,10 +281,37 @@ impl SequenceSystem {
 	/// Takes `sequence` for the players that name it and returns its ID for [`SequencePlayer::new`]. A sequence loaded
 	/// by resource ID is also found by [`SequencePlayer::named`]; registering that ID again replaces it for new
 	/// players.
-	pub fn register(&mut self, mut sequence: LoadedSequence) -> SequenceId {
-		sequence.timing = Timing::of(&sequence.sequence);
+	pub fn register(&mut self, sequence: LoadedSequence) -> SequenceId {
+		let parse = |payload: &str| {
+			serde_json::from_str(payload)
+				.map_err(|error| format!("The most likely cause is a corrupt bake ({error}). Bake the sequence again."))
+		};
+		let source = &sequence.sequence;
+		let registered = Registered {
+			timing: Timing::of(source),
+			// Only the tracks players decode; `setup` tracks are the system's own.
+			payloads: source
+				.tracks
+				.iter()
+				.filter(|track| track.kind != "setup")
+				.map(|track| parse(&track.payload))
+				.collect(),
+			overrides: sequence
+				.setups
+				.iter()
+				.map(|setup| setup.overrides.iter().map(|track| parse(&track.payload)).collect())
+				.collect(),
+			parameters: sequence
+				.setups
+				.iter()
+				.map(|setup| serde_json::from_str(&setup.parameters).unwrap_or(serde_json::Value::Object(Default::default())))
+				.collect(),
+			shot_cameras: source.shots.iter().map(|shot| target(&sequence, &shot.camera).ok()).collect(),
+			window: source.slots.iter().position(|slot| slot == WINDOW),
+			loaded: sequence,
+		};
 		let id = SequenceId(self.sequences.len() as u32);
-		self.sequences.push(sequence);
+		self.sequences.push(registered);
 		id
 	}
 
@@ -262,40 +328,63 @@ impl SequenceSystem {
 		self.request_loads();
 		self.queue_controls();
 		for index in 0..self.players.len() {
-			self.step_player(index, time.delta(), spawner);
+			if matches!(self.players[index], Entry::Adopted(_)) {
+				self.step_player(index, time.delta(), spawner);
+			}
 		}
+	}
+
+	/// The adopted player at `index`; only adopted players step.
+	fn player(&self, index: usize) -> &Player {
+		match &self.players[index] {
+			Entry::Adopted(player) => player,
+			Entry::Loading { .. } => unreachable!("only adopted players step"),
+		}
+	}
+
+	/// The adopted player at `index`, to change; only adopted players step.
+	fn player_mut(&mut self, index: usize) -> &mut Player {
+		match &mut self.players[index] {
+			Entry::Adopted(player) => player,
+			Entry::Loading { .. } => unreachable!("only adopted players step"),
+		}
+	}
+
+	/// The registered sequence `player` plays.
+	fn registered(&self, player: &Player) -> &Registered {
+		&self.sequences[player.sequence.0 as usize]
 	}
 
 	/// Stops the players of deleted entities: their tracks release, and what they spawned is deleted.
 	fn retire_deleted(&mut self) {
 		while let Some(deletion) = self.deletions.read() {
 			let deleted = *deletion.handle();
-			if let Some(waiting) = self.waiting.iter().position(|waiting| waiting.handle == deleted) {
-				self.waiting.remove(waiting);
-				self.stopped.send(SequenceStopped {
-					player: deleted,
-					reason: StopReason::Stopped,
-				});
-				continue;
-			}
-			let Some(index) = self.players.iter().position(|player| player.handle == deleted) else {
+			let Some(index) = self.players.iter().position(|entry| entry.handle() == deleted) else {
 				continue;
 			};
-			let mut player = self.players.swap_remove(index);
-			let deletes = self.world.channel::<DeleteMessage>();
+			let mut player = match self.players.swap_remove(index) {
+				Entry::Adopted(player) => player,
+				Entry::Loading { .. } => {
+					self.stopped.send(SequenceStopped {
+						player: deleted,
+						reason: StopReason::Stopped,
+					});
+					continue;
+				}
+			};
 			{
-				let evaluation = self.evaluation(&player, Target::None, Motion::Jump, false);
+				let evaluation = self.evaluation(&player, None, Motion::Jump, false);
 				for bound in player.tracks.iter_mut() {
 					bound.track.release(&evaluation);
 				}
 			}
 			for setup in &mut player.setups {
 				if let Some(root) = setup.root.take() {
-					deletes.send(DeleteMessage::new(root));
+					self.deletes.send(DeleteMessage::new(root));
 				}
 			}
 			for camera in player.cameras.drain(..) {
-				deletes.send(DeleteMessage::new(camera));
+				self.deletes.send(DeleteMessage::new(camera));
 			}
 			if player.state != State::Stopped {
 				self.release_possession(&player);
@@ -315,8 +404,7 @@ impl SequenceSystem {
 			// The player is the scene its cameras and setups spawn under, so a scene graph deletes them with it.
 			self.world.factory::<Scene>().derive(handle, Scene);
 			// One created again on a handle replaces the previous one.
-			self.players.retain(|known| known.handle != handle);
-			self.waiting.retain(|known| known.handle != handle);
+			self.players.retain(|known| known.handle() != handle);
 			// A sequence named by resource ID and not registered yet loads first.
 			if let SequenceRef::Resource(id) = &request.sequence
 				&& self.resolve_sequence(&request.sequence).is_none()
@@ -324,25 +412,17 @@ impl SequenceSystem {
 				if !self.loads.iter().any(|(loading, _)| loading == id) {
 					self.loads.push((id.to_string(), false));
 				}
-				self.waiting.push(Waiting {
+				self.players.push(Entry::Loading {
 					handle,
 					request,
 					pending: SmallVec::new(),
 				});
 				continue;
 			}
-			self.join(handle, &request, SmallVec::new());
-		}
-	}
-
-	/// Adopts a player whose sequence is registered, or stops it as failed with the cause logged.
-	fn join(&mut self, handle: Handle, request: &SequencePlayer, pending: SmallVec<[SequenceControl; 2]>) {
-		match self.adopt(handle, request) {
-			Ok(mut player) => {
-				player.pending = pending;
-				self.players.push(player);
+			match self.adopt(handle, &request) {
+				Ok(player) => self.players.push(Entry::Adopted(player)),
+				Err(cause) => self.fail(handle, &cause),
 			}
-			Err(cause) => self.fail(handle, &cause),
 		}
 	}
 
@@ -388,36 +468,46 @@ impl SequenceSystem {
 		}
 	}
 
-	/// Ends the load of `id`: registers the sequence and adopts its waiting players, or fails them.
+	/// Ends the load of `id`: registers the sequence and adopts its loading players in place, or fails them.
 	fn finish_load(&mut self, id: &str, loaded: Result<LoadedSequence, String>) {
 		self.loads.retain(|(loading, _)| loading != id);
 		let loaded = loaded.map(|loaded| self.register(loaded));
 		let mut index = 0;
-		while index < self.waiting.len() {
-			if !matches!(&self.waiting[index].request.sequence, SequenceRef::Resource(named) if named == id) {
+		while index < self.players.len() {
+			let Entry::Loading { handle, request, .. } = &self.players[index] else {
+				index += 1;
+				continue;
+			};
+			if !matches!(&request.sequence, SequenceRef::Resource(named) if named == id) {
 				index += 1;
 				continue;
 			}
-			let waiting = self.waiting.remove(index);
-			match &loaded {
-				Ok(_) => self.join(waiting.handle, &waiting.request, waiting.pending),
-				Err(cause) => self.fail(waiting.handle, cause),
+			let handle = *handle;
+			let adopted = match &loaded {
+				Ok(_) => self.adopt(handle, request),
+				Err(cause) => Err(cause.clone()),
+			};
+			match adopted {
+				Ok(mut player) => {
+					player.pending = std::mem::take(self.players[index].pending());
+					self.players[index] = Entry::Adopted(player);
+					index += 1;
+				}
+				Err(cause) => {
+					self.players.remove(index);
+					self.fail(handle, &cause);
+				}
 			}
 		}
 	}
 
 	/// Resolves a player's sequence, bindings, and track targets, and decodes its tracks and overrides.
 	fn adopt(&self, handle: Handle, request: &SequencePlayer) -> Result<Player, String> {
-		let sequence = match &request.sequence {
-			SequenceRef::Id(id) => (id.0 as usize) < self.sequences.len(),
-			SequenceRef::Resource(_) => true,
-		}
-		.then(|| self.resolve_sequence(&request.sequence))
-		.flatten()
-		.ok_or_else(|| {
+		let sequence = self.resolve_sequence(&request.sequence).ok_or_else(|| {
 			"The most likely cause is that its sequence isn't registered. Load the sequence and register it with `SequenceSystem::register` before creating players of it.".to_string()
 		})?;
-		let loaded = &self.sequences[sequence.0 as usize];
+		let registered = &self.sequences[sequence.0 as usize];
+		let loaded = &registered.loaded;
 		let source = &loaded.sequence;
 
 		let mut bindings = Vec::with_capacity(source.slots.len());
@@ -438,16 +528,18 @@ impl SequenceSystem {
 			form,
 			animations: &loaded.animations,
 		};
-		let decode = |track: &resource_management::resources::sequence::Track, form| -> Result<Bound, String> {
-			let payload: serde_json::Value = serde_json::from_str(&track.payload)
-				.map_err(|error| format!("The most likely cause is a corrupt bake ({error}). Bake the sequence again."))?;
+		let decode = |track: &resource_management::resources::sequence::Track,
+		              payload: &Result<serde_json::Value, String>,
+		              form|
+		 -> Result<Bound, String> {
+			let payload = payload.as_ref().map_err(Clone::clone)?;
 			let target = match &track.slot {
-				Some(reference) => self.target(loaded, reference)?,
+				Some(reference) => target(loaded, reference)?,
 				None => Target::None,
 			};
 			let track = self
 				.kinds
-				.decode(&track.kind, &payload, &decoding(form))
+				.decode(&track.kind, payload, &decoding(form))
 				.map_err(|cause| format!("A `{}` track doesn't fit its kind. {cause}", track.kind))?;
 			Ok(Bound { track, target })
 		};
@@ -457,17 +549,20 @@ impl SequenceSystem {
 			.tracks
 			.iter()
 			.filter(|track| track.kind != "setup")
-			.map(|track| decode(track, Form::Track))
+			.zip(&registered.payloads)
+			.map(|(track, payload)| decode(track, payload, Form::Track))
 			.collect::<Result<Vec<_>, _>>()?;
 		let setups = loaded
 			.setups
 			.iter()
-			.map(|setup| {
+			.zip(&registered.overrides)
+			.map(|(setup, payloads)| {
 				Ok(SetupState {
 					overrides: setup
 						.overrides
 						.iter()
-						.map(|track| decode(track, Form::Override))
+						.zip(payloads)
+						.map(|(track, payload)| decode(track, payload, Form::Override))
 						.collect::<Result<_, String>>()?,
 					root: None,
 				})
@@ -492,66 +587,25 @@ impl SequenceSystem {
 		})
 	}
 
-	/// Returns the registered sequence `reference` names; a resource ID names the latest registered under it.
+	/// Returns the registered sequence `reference` names, or `None` for an unregistered one; a resource ID names the
+	/// latest registered under it.
 	fn resolve_sequence(&self, reference: &SequenceRef) -> Option<SequenceId> {
 		match reference {
-			SequenceRef::Id(id) => Some(*id),
+			SequenceRef::Id(id) => ((id.0 as usize) < self.sequences.len()).then_some(*id),
 			SequenceRef::Resource(id) => self
 				.sequences
 				.iter()
-				.rposition(|loaded| loaded.id.as_deref() == Some(id))
+				.rposition(|registered| registered.loaded.id.as_deref() == Some(id))
 				.map(|index| SequenceId(index as u32)),
 		}
-	}
-
-	/// Resolves a track's `slot` reference: a slot, a sequence camera, or `setup/id`.
-	fn target(&self, loaded: &LoadedSequence, reference: &str) -> Result<Target, String> {
-		let source = &loaded.sequence;
-		if let Some((setup, id)) = reference.split_once('/') {
-			let index = source
-				.setups
-				.iter()
-				.position(|named| named.name == setup)
-				.ok_or_else(|| format!("The most likely cause is that '{reference}' names no setup. Fix the reference."))?;
-			let prefab = loaded.setups[index]
-				.prefab
-				.as_ref()
-				.and_then(|prefab| loaded.prefabs.get(prefab))
-				.ok_or_else(|| {
-					format!(
-						"The most likely cause is that setup '{setup}' spawns no prefab, so '{reference}' names nothing. Give the setup a prefab."
-					)
-				})?;
-			let entity = prefab.entity_index(id).ok_or_else(|| {
-				format!(
-					"The most likely cause is that setup '{setup}''s prefab has no entity with the id '{id}'. Fix the reference or the prefab."
-				)
-			})?;
-			return Ok(Target::SetupEntity(index, entity));
-		}
-		if let Some(slot) = source.slots.iter().position(|slot| slot == reference) {
-			return Ok(Target::Slot(slot));
-		}
-		source
-			.cameras
-			.iter()
-			.position(|camera| camera.name == reference)
-			.map(Target::Camera)
-			.ok_or_else(|| {
-				format!("The most likely cause is that '{reference}' names no slot, camera, or setup. Fix the reference.")
-			})
 	}
 
 	/// Hands every control sent since the last step to its player.
 	fn queue_controls(&mut self) {
 		while let Some(message) = self.controls.read() {
 			let target = message.handle();
-			if let Some(player) = self.players.iter_mut().find(|player| player.handle == target) {
-				player.pending.push(message.into_data());
-				continue;
-			}
-			match self.waiting.iter_mut().find(|waiting| waiting.handle == target) {
-				Some(waiting) => waiting.pending.push(message.into_data()),
+			match self.players.iter_mut().find(|entry| entry.handle() == target) {
+				Some(entry) => entry.pending().push(message.into_data()),
 				None => log::warn!(
 					"A sequence control was ignored. The most likely cause is that it was sent to an entity that isn't a playing sequence player."
 				),
@@ -561,18 +615,24 @@ impl SequenceSystem {
 
 	/// Starts or advances one player, applying its controls first.
 	fn step_player(&mut self, index: usize, delta: MediaTime, spawner: &Spawner) {
-		if self.players[index].state == State::Ready {
+		if self.player(index).state == State::Ready {
 			self.start(index, spawner);
 		}
-		if self.players[index].state != State::Playing {
-			self.players[index].pending.clear();
+		if self.player(index).state != State::Playing {
+			self.player_mut(index).pending.clear();
 			return;
 		}
 
 		let mut moved = None;
-		let pending = std::mem::take(&mut self.players[index].pending);
+		let pending = std::mem::take(&mut self.player_mut(index).pending);
 		for control in pending {
-			let player = &mut self.players[index];
+			let duration = self.timing(index).duration;
+			// The holds borrow `sequences` and the player `players`, so a control reads both while it changes the player.
+			let holds = &self.sequences[self.player(index).sequence.0 as usize].loaded.sequence.holds;
+			let player = match &mut self.players[index] {
+				Entry::Adopted(player) => player,
+				Entry::Loading { .. } => unreachable!("only adopted players step"),
+			};
 			match control {
 				SequenceControl::Pause => {
 					if player.rate != 0.0 {
@@ -586,26 +646,21 @@ impl SequenceSystem {
 					log::warn!("A sequence rate was ignored. The most likely cause is a NaN or infinite rate.")
 				}
 				SequenceControl::Seek(time) => {
-					let duration = self.duration(index);
-					let player = &mut self.players[index];
 					moved = Some((player.time, Motion::Jump));
 					player.time = time.clamp(MediaTime::ZERO, duration);
 					player.waiting = None;
 				}
-				SequenceControl::Release(name) => {
-					let holds = &self.sequences[player.sequence.0 as usize].sequence.holds;
-					match holds.iter().position(|hold| hold.name == name) {
-						Some(hold) => {
-							player.released[hold] = true;
-							if player.waiting == Some(hold) {
-								player.waiting = None;
-							}
+				SequenceControl::Release(name) => match holds.iter().position(|hold| hold.name == name) {
+					Some(hold) => {
+						player.released[hold] = true;
+						if player.waiting == Some(hold) {
+							player.waiting = None;
 						}
-						None => log::warn!(
-							"Hold '{name}' could not be released. The most likely cause is that the sequence has no hold of that name."
-						),
 					}
-				}
+					None => log::warn!(
+						"Hold '{name}' could not be released. The most likely cause is that the sequence has no hold of that name."
+					),
+				},
 				SequenceControl::Skip => {
 					self.skip(index, spawner);
 					return;
@@ -617,26 +672,25 @@ impl SequenceSystem {
 		if let Some((from, motion)) = moved {
 			self.evaluate(index, from, motion, spawner);
 		}
-		let player = &self.players[index];
+		let player = self.player(index);
 		let timing = self.timing(index);
 		let duration = timing.duration;
 		let delta = clock::scaled(delta, player.rate);
 		let advanced = clock::advance(player.time, delta, duration, &timing.holds, &player.released);
 		let from = player.time;
-		self.players[index].time = advanced.time;
+		self.player_mut(index).time = advanced.time;
 		if advanced.time != from {
 			self.evaluate(index, from, Motion::Advance, spawner);
 			self.fire_markers(index, from, advanced.time);
 		}
 		if let Some(hold) = advanced.held
-			&& self.players[index].waiting != Some(hold)
+			&& self.player(index).waiting != Some(hold)
 		{
-			self.players[index].waiting = Some(hold);
-			let name = self.sequences[self.players[index].sequence.0 as usize].sequence.holds[hold]
-				.name
-				.as_str();
+			self.player_mut(index).waiting = Some(hold);
+			let player = self.player(index);
+			let name = self.registered(player).loaded.sequence.holds[hold].name.as_str();
 			self.held.send(SequenceHeld {
-				player: self.players[index].handle,
+				player: player.handle,
 				hold: name.into(),
 			});
 		}
@@ -647,18 +701,13 @@ impl SequenceSystem {
 
 	/// The times of a player's sequence, in ticks.
 	fn timing(&self, index: usize) -> &Timing {
-		&self.sequences[self.players[index].sequence.0 as usize].timing
-	}
-
-	/// The sequence's duration in ticks.
-	fn duration(&self, index: usize) -> MediaTime {
-		self.timing(index).duration
+		&self.registered(self.player(index)).timing
 	}
 
 	/// Spawns a player's cameras, possesses its bound entities, and evaluates time 0.
 	fn start(&mut self, index: usize, spawner: &Spawner) {
-		let sequence = &self.sequences[self.players[index].sequence.0 as usize].sequence;
-		let player = self.players[index].handle;
+		let sequence = &self.registered(self.player(index)).loaded.sequence;
+		let player = self.player(index).handle;
 		let mut cameras = Vec::with_capacity(sequence.cameras.len());
 		for camera in &sequence.cameras {
 			let transform = transform_of(&camera.transform);
@@ -684,16 +733,16 @@ impl SequenceSystem {
 			let handle = self.world.create(transform).with(SceneNode::under(player)).handle();
 			cameras.push(handle);
 		}
-		self.players[index].cameras = cameras;
+		self.player_mut(index).cameras = cameras;
 
-		let possessed = self.possessed_by(&self.players[index]);
+		let possessed = self.possessed_by(self.player(index));
 		for entity in possessed {
 			self.world.factory::<Driven>().derive(entity, Driven::by(player));
 		}
-		self.players[index].state = State::Playing;
+		self.player_mut(index).state = State::Playing;
 		self.started.send(SequenceStarted {
 			player,
-			sequence: self.players[index].sequence,
+			sequence: self.player(index).sequence,
 		});
 		self.evaluate(index, MediaTime::ZERO, Motion::Start, spawner);
 		self.fire_markers(index, MediaTime::from_ticks(-1), MediaTime::ZERO);
@@ -701,11 +750,12 @@ impl SequenceSystem {
 
 	/// The entities `player` possesses: every bound slot but the window, which isn't an entity of the world.
 	fn possessed_by(&self, player: &Player) -> SmallVec<[Handle; 8]> {
-		let slots = &self.sequences[player.sequence.0 as usize].sequence.slots;
-		slots
+		let window = self.registered(player).window;
+		player
+			.bindings
 			.iter()
-			.zip(&player.bindings)
-			.filter(|(slot, _)| *slot != WINDOW)
+			.enumerate()
+			.filter(|(slot, _)| Some(*slot) != window)
 			.map(|(_, entity)| *entity)
 			.collect()
 	}
@@ -714,8 +764,15 @@ impl SequenceSystem {
 	/// another player still drives is marked as that player's.
 	fn release_possession(&self, player: &Player) {
 		for entity in self.possessed_by(player) {
-			let still = self.players.iter().find(|other| {
-				other.handle != player.handle && other.state == State::Playing && self.possessed_by(other).contains(&entity)
+			let still = self.players.iter().find_map(|other| match other {
+				Entry::Adopted(other)
+					if other.handle != player.handle
+						&& other.state == State::Playing
+						&& self.possessed_by(other).contains(&entity) =>
+				{
+					Some(other)
+				}
+				_ => None,
 			});
 			let mark = still.map_or_else(Driven::released, |other| Driven::by(other.handle));
 			self.world.factory::<Driven>().derive(entity, mark);
@@ -724,145 +781,152 @@ impl SequenceSystem {
 
 	/// Fires the required markers ahead, evaluates the duration, and stops as skipped.
 	fn skip(&mut self, index: usize, spawner: &Spawner) {
-		let duration = self.duration(index);
-		let from = self.players[index].time;
-		let player = self.players[index].handle;
-		let loaded = &self.sequences[self.players[index].sequence.0 as usize];
-		for (marker, (time, id)) in loaded.sequence.markers.iter().zip(&loaded.timing.markers) {
+		let player = self.player(index);
+		let from = player.time;
+		let registered = self.registered(player);
+		for (marker, (time, id)) in registered.loaded.sequence.markers.iter().zip(&registered.timing.markers) {
 			if marker.required && *time > from {
-				self.markers.send(SequenceMarker { player, marker: *id });
+				self.markers.send(SequenceMarker {
+					player: player.handle,
+					marker: *id,
+				});
 			}
 		}
-		self.players[index].time = duration;
+		self.player_mut(index).time = self.timing(index).duration;
 		self.evaluate(index, from, Motion::Jump, spawner);
 		self.stop(index, StopReason::Skipped);
 	}
 
 	/// Stops a player, releasing what it possessed; it keeps what it spawned until the world deletes it.
 	fn stop(&mut self, index: usize, reason: StopReason) {
-		self.players[index].state = State::Stopped;
-		self.release_possession(&self.players[index]);
+		self.player_mut(index).state = State::Stopped;
+		self.release_possession(self.player(index));
 		self.stopped.send(SequenceStopped {
-			player: self.players[index].handle,
+			player: self.player(index).handle,
 			reason,
 		});
 	}
 
 	/// Fires the markers a move from `from` to `to` crosses.
 	fn fire_markers(&self, index: usize, from: MediaTime, to: MediaTime) {
-		let player = &self.players[index];
-		let timing = self.timing(index);
-		for marker in clock::crossed(&timing.marker_times, from, to) {
+		let player = self.player(index).handle;
+		let markers = &self.timing(index).markers;
+		for marker in clock::crossed(markers, from, to) {
 			self.markers.send(SequenceMarker {
-				player: player.handle,
-				marker: timing.markers[marker].1,
+				player,
+				marker: markers[marker].1,
 			});
 		}
 	}
 
-	/// Brings a player's shot and setups in line with its time, then evaluates every track.
+	/// Brings a player's shot and setups in line with its time, cuts the window when the shot changed, then evaluates
+	/// every track.
 	fn evaluate(&mut self, index: usize, previous: MediaTime, motion: Motion, spawner: &Spawner) {
-		let cut = self.update_shot(index, spawner);
+		let cut = self.update_shot(index);
+		// The shot's setups activate before the cut, so a camera that is a setup's entity exists.
 		self.update_setups(index, spawner);
+		let shot_camera = cut.and_then(|camera| self.cut(index, camera));
 
 		// The tracks leave the player while they evaluate, so they can read it and the system beside them.
-		let mut tracks = std::mem::take(&mut self.players[index].tracks);
-		let player = &self.players[index];
-		let shot_camera = cut.and_then(|camera| self.resolve(player, camera));
+		let mut tracks = std::mem::take(&mut self.player_mut(index).tracks);
+		let player = self.player(index);
 		for bound in tracks.iter_mut() {
 			let target = self.resolve(player, bound.target);
 			// A jump shows everything where it lands, and a cut the camera it cuts to.
 			let place = motion != Motion::Advance || (target.is_some() && target == shot_camera);
-			let mut evaluation = self.evaluation(player, bound.target, motion, place);
+			let mut evaluation = self.evaluation(player, target, motion, place);
 			evaluation.previous = previous;
 			bound.track.evaluate(&evaluation);
 		}
-		self.players[index].tracks = tracks;
+		self.player_mut(index).tracks = tracks;
 	}
 
-	/// Cuts to the shot at the player's time when it changed, and returns the target of the camera it cut to.
-	fn update_shot(&mut self, index: usize, spawner: &Spawner) -> Option<Target> {
-		let player = &self.players[index];
-		let loaded = &self.sequences[player.sequence.0 as usize];
-		let shots = &loaded.sequence.shots;
+	/// Picks the shot at the player's time, and returns the target of its camera when the shot changed.
+	fn update_shot(&mut self, index: usize) -> Option<Target> {
+		let player = self.player(index);
+		let registered = self.registered(player);
 		let seconds = player.time.as_seconds_f64();
-		let current = shots.iter().rposition(|shot| shot.start <= seconds);
+		let current = registered
+			.loaded
+			.sequence
+			.shots
+			.iter()
+			.rposition(|shot| shot.start <= seconds);
 		if current == player.shot {
 			return None;
 		}
-		let shot = &shots[current?];
-		let camera = self.target(loaded, &shot.camera).ok()?;
-		let window = loaded
-			.sequence
-			.slots
-			.iter()
-			.position(|slot| slot == WINDOW)
-			.map(|slot| player.bindings[slot]);
-		let shot_message = SequenceShot {
-			player: player.handle,
-			index: current? as u32,
-			name: shot.name.as_str().into(),
-		};
-		self.players[index].shot = current;
-		// The shot's setups activate before the cut, so a camera that is a setup's entity exists.
-		self.update_setups(index, spawner);
-		let camera_handle = self.resolve(&self.players[index], camera);
+		let camera = registered.shot_cameras[current?]?;
+		self.player_mut(index).shot = current;
+		Some(camera)
+	}
+
+	/// Points the player's window at the camera of the shot it cut to and posts the cut; returns that camera.
+	fn cut(&self, index: usize, camera: Target) -> Option<Handle> {
+		let player = self.player(index);
+		let registered = self.registered(player);
+		let shot = player.shot?;
+		let window = registered.window.map(|slot| player.bindings[slot]);
+		let camera = self.resolve(player, camera);
 		#[cfg(feature = "headed")]
-		if let (Some(window), Some(camera)) = (window, camera_handle) {
+		if let (Some(window), Some(camera)) = (window, camera) {
 			self.app
 				.channel::<crate::rendering::SetWindowCamera>()
 				.send(crate::rendering::SetWindowCamera::new(window, camera));
 		}
 		#[cfg(not(feature = "headed"))]
-		let _ = (window, camera_handle, &self.app);
-		self.shots.send(shot_message);
-		Some(camera)
+		let _ = (window, &self.app);
+		self.shots.send(SequenceShot {
+			player: player.handle,
+			index: shot as u32,
+			name: registered.loaded.sequence.shots[shot].name.as_str().into(),
+		});
+		camera
 	}
 
 	/// Activates the setups a player's time needs and deactivates the rest, deactivations first.
 	fn update_setups(&mut self, index: usize, spawner: &Spawner) {
-		let player = &self.players[index];
-		let loaded = &self.sequences[player.sequence.0 as usize];
+		// The scratch leaves the system while it's filled, so it can be written beside the player it reads.
+		let mut wanted = std::mem::take(&mut self.wanted);
+		let player = self.player(index);
+		let registered = self.registered(player);
 		let seconds = player.time.as_seconds_f64();
-		self.wanted.clear();
-		self.wanted.resize(loaded.setups.len(), false);
+		wanted.clear();
+		wanted.resize(registered.loaded.setups.len(), false);
 		if let Some(shot) = player.shot {
-			for setup in &loaded.sequence.shots[shot].setups {
-				self.wanted[*setup as usize] = true;
+			for setup in &registered.loaded.sequence.shots[shot].setups {
+				wanted[*setup as usize] = true;
 			}
 		}
-		for (setup, start, end) in &loaded.timing.setup_sections {
+		for (setup, start, end) in &registered.timing.setup_sections {
 			if seconds >= *start && seconds < *end {
-				self.wanted[*setup] = true;
+				wanted[*setup] = true;
 			}
 		}
 
-		let deletes = self.world.channel::<DeleteMessage>();
-		for (setup, wanted) in self.wanted.iter().enumerate() {
-			let state = &mut self.players[index].setups[setup];
-			if !wanted && let Some(root) = state.root.take() {
-				deletes.send(DeleteMessage::new(root));
+		for (setup, wanted) in wanted.iter().enumerate() {
+			if !wanted && let Some(root) = self.player_mut(index).setups[setup].root.take() {
+				self.deletes.send(DeleteMessage::new(root));
 			}
 		}
-		for setup in 0..self.wanted.len() {
-			if self.wanted[setup] && self.players[index].setups[setup].root.is_none() {
+		for (setup, wanted) in wanted.iter().enumerate() {
+			if *wanted && self.player(index).setups[setup].root.is_none() {
 				self.activate(index, setup, spawner);
 			}
 		}
+		self.wanted = wanted;
 	}
 
 	/// Spawns a setup's prefab under its player and applies its overrides.
 	fn activate(&mut self, index: usize, setup: usize, spawner: &Spawner) {
-		let player = self.players[index].handle;
-		let loaded = &self.sequences[self.players[index].sequence.0 as usize];
+		let player = self.player(index).handle;
+		let registered = self.registered(self.player(index));
+		let loaded = &registered.loaded;
 		let source = &loaded.setups[setup];
 		let root = match source.prefab.as_ref().and_then(|prefab| loaded.prefabs.get(prefab)) {
 			Some(prefab) => {
-				let parameters: serde_json::Value =
-					serde_json::from_str(&source.parameters).unwrap_or(serde_json::Value::Object(Default::default()));
 				let placement = Placement::at(transform_of(&source.transform))
 					.under(player)
-					.with_parameters(&parameters)
+					.with_parameters(&registered.parameters[setup])
 					.and_then(|placement| spawner.spawn(&self.world, prefab, placement));
 				match placement {
 					Ok(root) => root,
@@ -875,14 +939,15 @@ impl SequenceSystem {
 			}
 			None => self.world.create(SceneNode::under(player)).handle(),
 		};
-		self.players[index].setups[setup].root = Some(root);
+		self.player_mut(index).setups[setup].root = Some(root);
 
-		let mut overrides = std::mem::take(&mut self.players[index].setups[setup].overrides);
+		let mut overrides = std::mem::take(&mut self.player_mut(index).setups[setup].overrides);
+		let player = self.player(index);
 		for bound in overrides.iter_mut() {
-			let evaluation = self.evaluation(&self.players[index], bound.target, Motion::Start, false);
+			let evaluation = self.evaluation(player, self.resolve(player, bound.target), Motion::Start, false);
 			bound.track.evaluate(&evaluation);
 		}
-		self.players[index].setups[setup].overrides = overrides;
+		self.player_mut(index).setups[setup].overrides = overrides;
 	}
 
 	/// Returns the entity `target` names for `player` now, or `None` for an inactive setup's entity or no target.
@@ -899,17 +964,17 @@ impl SequenceSystem {
 		}
 	}
 
-	/// Builds what a track reads to evaluate at `player`'s time.
-	fn evaluation<'a>(&'a self, player: &Player, target: Target, motion: Motion, place: bool) -> Evaluation<'a> {
+	/// Builds what a track reads to evaluate at `player`'s time, on the `target` entity it resolved.
+	fn evaluation<'a>(&'a self, player: &Player, target: Option<Handle>, motion: Motion, place: bool) -> Evaluation<'a> {
 		Evaluation {
 			time: player.time,
 			previous: player.time,
 			motion,
-			target: self.resolve(player, target),
+			target,
 			player: player.handle,
 			place,
 			world: &self.world,
-			animations: &self.sequences[player.sequence.0 as usize].animations,
+			animations: &self.registered(player).loaded.animations,
 			latest: &self.latest,
 			transforms: &self.transforms,
 			placements: &self.placements,
@@ -917,15 +982,51 @@ impl SequenceSystem {
 	}
 }
 
+/// Resolves a track's `slot` reference in `loaded`: a slot, a sequence camera, or `setup/id`.
+fn target(loaded: &LoadedSequence, reference: &str) -> Result<Target, String> {
+	let source = &loaded.sequence;
+	if let Some((setup, id)) = reference.split_once('/') {
+		let index = source
+			.setups
+			.iter()
+			.position(|named| named.name == setup)
+			.ok_or_else(|| format!("The most likely cause is that '{reference}' names no setup. Fix the reference."))?;
+		let prefab = loaded.setups[index]
+			.prefab
+			.as_ref()
+			.and_then(|prefab| loaded.prefabs.get(prefab))
+			.ok_or_else(|| {
+				format!(
+					"The most likely cause is that setup '{setup}' spawns no prefab, so '{reference}' names nothing. Give the setup a prefab."
+				)
+			})?;
+		let entity = prefab.entity_index(id).ok_or_else(|| {
+			format!(
+				"The most likely cause is that setup '{setup}''s prefab has no entity with the id '{id}'. Fix the reference or the prefab."
+			)
+		})?;
+		return Ok(Target::SetupEntity(index, entity));
+	}
+	if let Some(slot) = source.slots.iter().position(|slot| slot == reference) {
+		return Ok(Target::Slot(slot));
+	}
+	source
+		.cameras
+		.iter()
+		.position(|camera| camera.name == reference)
+		.map(Target::Camera)
+		.ok_or_else(|| {
+			format!("The most likely cause is that '{reference}' names no slot, camera, or setup. Fix the reference.")
+		})
+}
+
 /// The `Timing` struct holds a registered sequence's times in ticks and its setup sections resolved, computed once
 /// so steps read them without parsing or allocating.
-#[derive(Default)]
-pub(crate) struct Timing {
+struct Timing {
 	duration: MediaTime,
 	/// Hold times, ascending.
 	holds: Vec<MediaTime>,
 	/// Marker times, ascending, beside the markers' identifiers.
-	marker_times: Vec<MediaTime>,
 	markers: Vec<(MediaTime, SequenceMarkerId)>,
 	/// Each `setup` track section as the setup's index, its start, and its end, in seconds.
 	setup_sections: Vec<(usize, f64, f64)>,
@@ -972,21 +1073,21 @@ impl Timing {
 				.iter()
 				.map(|hold| MediaTime::from_seconds_f64(hold.time))
 				.collect(),
-			marker_times: markers.iter().map(|(time, _)| *time).collect(),
 			markers,
 			setup_sections,
 		}
 	}
 }
 
-/// Turns a baked transform into the engine's, the identity for one that doesn't fit.
+/// Turns a baked transform into the engine's through the checks a level's transform passes, the identity for one
+/// that doesn't fit.
 fn transform_of(source: &resource_management::resources::sequence::SequenceTransform) -> Transform {
-	let [x, y, z] = source.position;
-	let [sx, sy, sz] = source.scale;
-	let [qx, qy, qz, qw] = source.orientation;
-	let orientation = math::Orientation::try_from_maths(math::Quaternion::new(qx, qy, qz, qw))
-		.unwrap_or_else(|_| Transform::identity().get_orientation());
-	Transform::new(math::Point::new(x, y, z), math::Scale::new(sx, sy, sz), orientation)
+	Transform::try_from(SerializableTransform {
+		position: source.position,
+		scale: source.scale,
+		orientation: source.orientation,
+	})
+	.unwrap_or_else(|_| Transform::identity())
 }
 
 // Controls travel as targeted messages on the scope, so `world.set(control).on(player)` addresses a player.

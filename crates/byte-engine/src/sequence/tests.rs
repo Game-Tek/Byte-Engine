@@ -205,7 +205,7 @@ fn markers_fire_once_when_crossed_and_not_when_a_seek_jumps_over_them() {
 	rig.step(0.25);
 	let fired = markers.to_vec();
 	assert_eq!(fired.len(), 1, "a marker on a step's end fires in that step");
-	assert_eq!(fired[0].marker(), SequenceMarkerId::named("a"));
+	assert_eq!(fired[0].marker, SequenceMarkerId::named("a"));
 	rig.step(0.25);
 	assert!(markers.to_vec().is_empty(), "a marker fires once");
 
@@ -217,7 +217,7 @@ fn markers_fire_once_when_crossed_and_not_when_a_seek_jumps_over_them() {
 	rig.step(1.0);
 	let fired = markers.to_vec();
 	assert_eq!(
-		fired.iter().map(|marker| marker.marker()).collect::<Vec<_>>(),
+		fired.iter().map(|marker| marker.marker).collect::<Vec<_>>(),
 		[SequenceMarkerId::named("b")],
 		"playing backward crosses markers too"
 	);
@@ -271,7 +271,7 @@ fn skip_fires_only_the_required_markers_ahead_and_stops_as_skipped_at_the_end() 
 	rig.control(player, SequenceControl::Skip);
 	rig.step(1.0);
 	assert_eq!(
-		markers.to_vec().iter().map(|marker| marker.marker()).collect::<Vec<_>>(),
+		markers.to_vec().iter().map(|marker| marker.marker).collect::<Vec<_>>(),
 		[SequenceMarkerId::named("door.open")],
 		"skipping fires the required markers ahead, past holds"
 	);

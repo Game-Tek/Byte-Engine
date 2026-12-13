@@ -127,6 +127,12 @@ camera of the form `setup/id` whose setup the shot doesn't activate. A
 `setup/id` whose setup has no prefab, or whose prefab doesn't define `id`,
 fails the player when it starts.
 
+Every [resource reference](/docs/reference/levels#resource-references) a
+sequence or setup holds, at any depth, is a
+[link](/docs/reference/resource-management#links), so baking the file starts
+the bakes of the resources it names. Baking rejects a malformed resource
+reference as a level's bake does.
+
 ## Curves
 
 A curve gives a value at every time. It's an object with one field that names

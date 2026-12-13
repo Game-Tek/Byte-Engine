@@ -743,7 +743,7 @@ fn write_value<'v>(
 			writer.write(Token::SequenceEnd);
 		}
 		Value::Object(Object(fields)) => {
-			if let Some(id) = reference(fields, ENTITY_REFERENCE, "entity", "an entity's id")? {
+			if let Some(id) = reference(pairs(fields), Value::as_str, ENTITY_REFERENCE, "entity", "an entity's id")? {
 				let entity = references
 					.entity
 					.ok_or_else(|| "holds an entity reference where none can stand. Write the value itself.".to_string())?;
@@ -755,7 +755,13 @@ fn write_value<'v>(
 				writer.write(Token::Entity(index));
 				return Ok(());
 			}
-			if let Some(name) = reference(fields, PARAMETER_REFERENCE, "parameter", "a parameter's name")? {
+			if let Some(name) = reference(
+				pairs(fields),
+				Value::as_str,
+				PARAMETER_REFERENCE,
+				"parameter",
+				"a parameter's name",
+			)? {
 				let parameters = references.parameters.ok_or_else(|| {
 					format!(
 						"refers to parameter '{name}' where no parameter can stand. Only a prefab's components and instances refer to parameters; write the value itself."
@@ -769,12 +775,7 @@ fn write_value<'v>(
 				writer.write(Token::Parameter(*index));
 				return Ok(());
 			}
-			if let Some(id) = reference(fields, RESOURCE_REFERENCE, "resource", "a resource's ID")? {
-				if id.is_empty() {
-					return Err(format!(
-						"holds a resource reference with an empty ID. Set `{RESOURCE_REFERENCE}` to the ID of the resource it names."
-					));
-				}
+			if let Some(id) = resource_reference(pairs(fields), Value::as_str)? {
 				resources.insert(id);
 				writer.write(Token::Resource(id));
 				return Ok(());
@@ -790,18 +791,54 @@ fn write_value<'v>(
 	Ok(())
 }
 
+/// Returns the ID an object's `$resource` field names, or `None` for an object without the field.
+///
+/// `fields` are the object's fields and `as_str` reads a value as a string, so files parsed into other value types,
+/// such as sequences, report references the way levels do. The error completes a sentence about the object: a
+/// malformed reference, or one with an empty ID.
+pub(in super::super) fn resource_reference<'v, V: 'v>(
+	fields: impl IntoIterator<Item = (&'v String, &'v V)>,
+	as_str: impl Fn(&'v V) -> Option<&'v str>,
+) -> Result<Option<&'v str>, String> {
+	let id = reference(fields, as_str, RESOURCE_REFERENCE, "resource", "a resource's ID")?;
+	if id == Some("") {
+		return Err(format!(
+			"holds a resource reference with an empty ID. Set `{RESOURCE_REFERENCE}` to the ID of the resource it names."
+		));
+	}
+	Ok(id)
+}
+
 /// Returns the string an object holding the field `marker` refers to, or `None` for an object without it. An object
 /// with the field and anything else, or with a field that isn't a string, is a malformed `noun` reference.
-fn reference<'v>(fields: &'v [(String, Value)], marker: &str, noun: &str, target: &str) -> Result<Option<&'v str>, String> {
-	if !fields.iter().any(|(key, _)| key == marker) {
-		return Ok(None);
+fn reference<'v, V: 'v>(
+	fields: impl IntoIterator<Item = (&'v String, &'v V)>,
+	as_str: impl Fn(&'v V) -> Option<&'v str>,
+	marker: &str,
+	noun: &str,
+	target: &str,
+) -> Result<Option<&'v str>, String> {
+	// One pass counts the fields and finds the marker, so an object that isn't a reference costs a scan.
+	let mut count = 0;
+	let mut value = None;
+	for (key, field) in fields {
+		count += 1;
+		if key == marker {
+			value = Some(as_str(field));
+		}
 	}
-	let [(_, Value::String(value))] = fields else {
-		return Err(format!(
+	match (value, count) {
+		(None, _) => Ok(None),
+		(Some(Some(value)), 1) => Ok(Some(value)),
+		_ => Err(format!(
 			"holds a malformed {noun} reference. Write it as an object with only `{marker}`, set to {target}."
-		));
-	};
-	Ok(Some(value))
+		)),
+	}
+}
+
+/// Lends an authored object's fields as key and value pairs, the form [`reference`] reads.
+fn pairs(fields: &[(String, Value)]) -> impl Iterator<Item = (&String, &Value)> {
+	fields.iter().map(|(key, value)| (key, value))
 }
 
 /// Appends `value` to `writer` as tokens, where no entity or parameter can be referred to.
@@ -883,6 +920,16 @@ pub(in super::super) enum Value {
 	String(String),
 	Sequence(Vec<Value>),
 	Object(Object),
+}
+
+impl Value {
+	/// Returns the string the value holds, or `None` for any other value.
+	fn as_str(&self) -> Option<&str> {
+		match self {
+			Value::String(value) => Some(value),
+			_ => None,
+		}
+	}
 }
 
 impl TryFrom<serde_json::Value> for Value {

@@ -9,6 +9,10 @@
 
 use crate::Link;
 
+/// The track kind the sequence format defines itself: baking turns its tracks into [`Sequence::setup_sections`], so no
+/// application kind may take its name.
+pub const SETUP_KIND: &str = "setup";
+
 /// The `Sequence` struct lets the engine's sequence system play an authored cutscene without parsing text.
 ///
 /// Request it by the `.sequence` file's ID and register it with the sequence system, or build one in code with
@@ -20,7 +24,7 @@ pub struct Sequence {
 	pub duration: f64,
 	/// The names of the entities a player binds.
 	pub slots: Vec<String>,
-	/// The setups shots and `setup` tracks activate, by name.
+	/// The setups shots and setup sections activate, by name.
 	pub setups: Vec<NamedSetup>,
 	/// The cameras the sequence owns while it plays.
 	pub cameras: Vec<SequenceCamera>,
@@ -30,7 +34,9 @@ pub struct Sequence {
 	pub markers: Vec<Marker>,
 	/// Points where playback waits for gameplay, in time order.
 	pub holds: Vec<Hold>,
-	/// The tracks, in file order.
+	/// The ranges the file's `setup` tracks activate setups over, in file order.
+	pub setup_sections: Vec<SetupSection>,
+	/// The tracks other than `setup` tracks, in file order.
 	pub tracks: Vec<Track>,
 	/// Every distinct resource the sequence and its in-place setups reference, so baking the sequence starts their bakes.
 	pub resources: Vec<Link>,
@@ -144,18 +150,39 @@ pub struct Shot {
 	pub setups: Vec<u32>,
 }
 
+/// The `SetupSection` struct is one section of a `setup` track: a range of the sequence a setup is active over,
+/// whichever shot plays.
+#[derive(
+	Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct SetupSection {
+	/// An index into [`Sequence::setups`].
+	pub setup: u32,
+	/// Seconds.
+	pub start: f64,
+	/// Seconds, after `start`.
+	pub end: f64,
+}
+
 /// The `Marker` struct names a moment of a sequence gameplay reacts to, such as a door opening.
+///
+/// Baking reads it as the file writes it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Marker {
 	pub name: String,
 	/// Seconds.
 	pub time: f64,
 	/// Whether skipping past it still fires it.
+	#[serde(default)]
 	pub required: bool,
 }
 
 /// The `Hold` struct names a point where playback waits until gameplay releases it, such as for a player's input.
+///
+/// Baking reads it as the file writes it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hold {
 	pub name: String,
 	/// Seconds.

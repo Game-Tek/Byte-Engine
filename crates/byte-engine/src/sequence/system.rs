@@ -289,11 +289,9 @@ impl SequenceSystem {
 		let source = &sequence.sequence;
 		let registered = Registered {
 			timing: Timing::of(source),
-			// Only the tracks players decode; `setup` tracks are the system's own.
 			payloads: source
 				.tracks
 				.iter()
-				.filter(|track| track.kind != "setup")
 				.map(|track| parse(&track.payload))
 				.collect(),
 			overrides: sequence
@@ -544,11 +542,9 @@ impl SequenceSystem {
 			Ok(Bound { track, target })
 		};
 
-		// The `setup` kind is the format's own: the system activates setups itself.
 		let tracks = source
 			.tracks
 			.iter()
-			.filter(|track| track.kind != "setup")
 			.zip(&registered.payloads)
 			.map(|(track, payload)| decode(track, payload, Form::Track))
 			.collect::<Result<Vec<_>, _>>()?;
@@ -1034,16 +1030,6 @@ struct Timing {
 
 impl Timing {
 	fn of(sequence: &resource_management::resources::sequence::Sequence) -> Self {
-		#[derive(serde::Deserialize)]
-		struct Sections {
-			sections: Vec<Section>,
-		}
-		#[derive(serde::Deserialize)]
-		struct Section {
-			setup: String,
-			start: f64,
-			end: f64,
-		}
 		let markers: Vec<_> = sequence
 			.markers
 			.iter()
@@ -1054,17 +1040,10 @@ impl Timing {
 				)
 			})
 			.collect();
-		// Baking checked every section, so one that doesn't read is from a sequence built some other way; skip it.
 		let setup_sections = sequence
-			.tracks
+			.setup_sections
 			.iter()
-			.filter(|track| track.kind == "setup")
-			.filter_map(|track| serde_json::from_str::<Sections>(&track.payload).ok())
-			.flat_map(|sections| sections.sections)
-			.filter_map(|section| {
-				let index = sequence.setups.iter().position(|named| named.name == section.setup)?;
-				Some((index, section.start, section.end))
-			})
+			.map(|section| (section.setup as usize, section.start, section.end))
 			.collect();
 		Self {
 			duration: MediaTime::from_seconds_f64(sequence.duration),

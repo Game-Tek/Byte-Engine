@@ -255,9 +255,6 @@ impl Decoding<'_> {
 	}
 }
 
-/// The kinds the sequence format itself defines, which the system plays and no decoder may take.
-const BUILT_IN: [&str; 1] = ["setup"];
-
 /// The `TrackKinds` struct is the registry of everything a sequence's tracks and setups' overrides can drive.
 ///
 /// Build it once at startup: start from [`Self::with_engine_kinds`], add your application's kinds with
@@ -290,7 +287,8 @@ impl TrackKinds {
 		decode: impl Fn(&serde_json::Value, &Decoding<'_>) -> Result<Box<dyn Track>, String> + Send + Sync + 'static,
 	) -> Result<(), String> {
 		let kind = kind.into();
-		if kind.is_empty() || BUILT_IN.contains(&kind.as_ref()) {
+		// The format's own `setup` kind bakes into setup sections, so a decoder of that name would never run.
+		if kind.is_empty() || kind == resource_management::resources::sequence::SETUP_KIND {
 			return Err(format!(
 				"Track kind '{kind}' could not be registered. The most likely cause is that its name is empty or one the sequence format defines itself. Pick another name."
 			));

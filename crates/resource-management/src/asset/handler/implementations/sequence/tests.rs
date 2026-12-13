@@ -1,5 +1,5 @@
 use super::{bake_sequence, bake_setup};
-use crate::resources::sequence::SetupSource;
+use crate::resources::sequence::{SetupSection, SetupSource};
 
 fn bake(source: &str) -> Result<crate::resources::sequence::Sequence, String> {
 	bake_sequence(source.as_bytes())
@@ -77,7 +77,17 @@ fn a_full_sequence_bakes_with_its_names_resolved_and_its_resources_linked() {
 	assert_eq!(camera.slot.as_deref(), Some("tight"));
 	let payload: serde_json::Value = serde_json::from_str(&camera.payload).unwrap();
 	assert_eq!(payload, serde_json::json!({ "fov": { "linear": [[0, 30], [4, 20]] } }));
+	assert_eq!(sequence.tracks[3].kind, "audio", "`setup` tracks leave the tracks");
 	assert_eq!(sequence.tracks[3].slot, None);
+	assert_eq!(
+		sequence.setup_sections,
+		[SetupSection {
+			setup: 1,
+			start: 9.0,
+			end: 12.0
+		}],
+		"`setup` track sections name setups by index"
+	);
 
 	assert_eq!(
 		sequence.resources.iter().map(|link| link.id().as_str()).collect::<Vec<_>>(),
@@ -176,7 +186,20 @@ fn a_setup_file_bakes_with_its_prefab_and_parameters() {
 }
 
 #[test]
-fn a_setup_rejects_track_only_kinds() {
-	let error = bake_setup(br#"{ overrides: [{ kind: "audio", sections: [] }] }"#).expect_err("audio isn't an override");
-	assert!(error.contains("`audio`"), "{error}");
+fn a_setup_rejects_setup_overrides() {
+	let error = bake_setup(br#"{ overrides: [{ kind: "setup", sections: [] }] }"#).expect_err("setup isn't an override");
+	assert!(error.contains("`setup`"), "{error}");
+}
+
+#[test]
+fn malformed_resource_references_are_rejected() {
+	let error = broken(r#"{ "$resource": "sfx/bell.audiograph" }"#, r#"{ "$resource": 0 }"#);
+	assert!(error.contains("malformed resource reference"), "{error}");
+	let error = broken(
+		r#"{ "$resource": "hero.glb#animations/Bow" }"#,
+		r#"{ "$resource": "hero.glb#animations/Bow", loop: true }"#,
+	);
+	assert!(error.contains("malformed resource reference"), "{error}");
+	let error = broken(r#"{ "$resource": "setups/night.setup" }"#, r#"{ "$resource": "" }"#);
+	assert!(error.contains("empty ID"), "{error}");
 }

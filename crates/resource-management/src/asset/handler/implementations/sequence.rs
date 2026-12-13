@@ -2,21 +2,26 @@
 //!
 //! Baking parses a `.sequence` or `.setup` file's JSON5, checks every rule one file can break (names, references,
 //! time order, limits), and stores the result with each track's payload kept as JSON text for the kind the
-//! application registers. Every `$resource` the file names, at any depth, becomes a link, so baking the sequence
-//! starts the bakes of its clips, prefabs, setups, and audio graphs. See [sequences](/docs/reference/sequences).
+//! application registers. `setup` tracks are the format's own kind, so they bake into typed [`SetupSection`]s. Every
+//! `$resource` the file names, at any depth, becomes a link, so baking the sequence starts the bakes of its clips,
+//! prefabs, setups, and audio graphs. See [sequences](/docs/reference/sequences).
 
 use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
-use super::super::{
-	ResourceId,
-	handler::{AssetHandler, BakeContext, LoadErrors},
+use super::{
+	super::{
+		ResourceId,
+		handler::{AssetHandler, BakeContext, LoadErrors},
+	},
+	models::level::{parse, resource_reference as level_resource_reference},
 };
 use crate::{
-	Link, ProcessedAsset,
+	Link, Model, ProcessedAsset,
 	resources::sequence::{
-		Hold, Marker, NamedSetup, Sequence, SequenceCamera, SequenceTransform, Setup, SetupSource, Shot, Track,
+		Hold, Marker, NamedSetup, SETUP_KIND, Sequence, SequenceCamera, SequenceTransform, Setup, SetupSection, SetupSource,
+		Shot, Track,
 	},
 };
 
@@ -28,12 +33,6 @@ pub const MAX_NAMED: usize = 256;
 pub const MAX_MARKERS: usize = 4096;
 /// The most tracks one sequence declares.
 pub const MAX_TRACKS: usize = 1024;
-
-/// The track kinds that only make sense over time, so a setup can't apply them as overrides.
-const TRACK_ONLY_KINDS: [&str; 3] = ["animation", "setup", "audio"];
-
-/// The field that turns an object into a resource reference.
-const RESOURCE_REFERENCE: &str = "$resource";
 
 /// The `SequenceAssetHandler` struct exists to bake `.sequence` files into sequences a player plays without parsing
 /// text.
@@ -48,15 +47,7 @@ impl AssetHandler for SequenceAssetHandler {
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		let source = context.resolve(id).await?;
-		let sequence = bake_sequence(&source).map_err(|cause| {
-			log::error!("Sequence '{}' could not be baked. {cause}", id.as_ref());
-			LoadErrors::FailedToProcess
-		})?;
-		for link in &sequence.resources {
-			context.link(link.id().as_ref());
-		}
-		context.store(ProcessedAsset::new(id, sequence), &[]).await.map(drop)
+		bake_linked(context, id, "Sequence", bake_sequence, |sequence| &sequence.resources).await
 	}
 }
 
@@ -66,23 +57,35 @@ impl AssetHandler for SetupAssetHandler {
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		let source = context.resolve(id).await?;
-		let setup = bake_setup(&source).map_err(|cause| {
-			log::error!("Setup '{}' could not be baked. {cause}", id.as_ref());
-			LoadErrors::FailedToProcess
-		})?;
-		for link in &setup.resources {
-			context.link(link.id().as_ref());
-		}
-		context.store(ProcessedAsset::new(id, setup), &[]).await.map(drop)
+		bake_linked(context, id, "Setup", bake_setup, |setup| &setup.resources).await
 	}
+}
+
+/// Bakes the source `id` names with `bake`, links every resource `links` lists so their bakes start, and stores the
+/// result. A source that doesn't bake is logged as a `what` that could not be baked, with the cause `bake` gives.
+async fn bake_linked<T: Model>(
+	context: BakeContext<'_>,
+	id: ResourceId<'_>,
+	what: &str,
+	bake: fn(&[u8]) -> Result<T, String>,
+	links: fn(&T) -> &[Link],
+) -> Result<(), LoadErrors> {
+	let source = context.resolve(id).await?;
+	let baked = bake(&source).map_err(|cause| {
+		log::error!("{what} '{}' could not be baked. {cause}", id.as_ref());
+		LoadErrors::FailedToProcess
+	})?;
+	for link in links(&baked) {
+		context.link(link.id().as_ref());
+	}
+	context.store(ProcessedAsset::new(id, baked), &[]).await.map(drop)
 }
 
 /// Parses a `.sequence` source, checks it, and lays it out as a baked [`Sequence`].
 ///
 /// Returns the cause and fix of the first problem found, ready to follow a statement of what failed.
 pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
-	let source: SequenceSource = parse(source, "a sequence")?;
+	let source: SequenceSource = parse(source)?;
 	let mut resources = Resources::default();
 
 	if !(source.duration.is_finite() && source.duration > 0.0 && source.duration <= MAX_DURATION) {
@@ -106,7 +109,8 @@ pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
 	let mut setups = Vec::with_capacity(setup_values.len());
 	for (name, value) in setup_values {
 		declare(&mut names, &name, "setup")?;
-		let source = if let Some(id) = resource_reference(&value) {
+		let reference = resource_reference(&value).map_err(|cause| format!("Setup '{name}' doesn't fit. {cause}"))?;
+		let source = if let Some(id) = reference {
 			resources.add(id);
 			SetupSource::Resource(id.to_string())
 		} else {
@@ -226,7 +230,30 @@ pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
 	let track_values = source.tracks.unwrap_or_default();
 	limit("tracks", track_values.len(), MAX_TRACKS)?;
 	let mut tracks = Vec::with_capacity(track_values.len());
+	let mut setup_sections = Vec::new();
 	for (index, value) in track_values.into_iter().enumerate() {
+		if value.get("kind").and_then(Value::as_str) == Some(SETUP_KIND) {
+			let track: SetupTrackSource = serde_json::from_value(value).map_err(|error| {
+				format!(
+					"Track {index} doesn't fit. The most likely cause is that a field doesn't fit a `setup` track: {error}. Fix the reported field."
+				)
+			})?;
+			for section in track.sections {
+				let setup = setup_index(&section.setup).filter(|_| section.start >= 0.0 && section.end > section.start);
+				let Some(setup) = setup else {
+					return Err(format!(
+						"The most likely cause is that a section of setup track {index} names undefined setup '{}' or ends at or before it starts. Fix the section.",
+						section.setup
+					));
+				};
+				setup_sections.push(SetupSection {
+					setup: setup as u32,
+					start: section.start,
+					end: section.end,
+				});
+			}
+			continue;
+		}
 		let track = track_from(value, &mut resources).map_err(|cause| format!("Track {index} doesn't fit. {cause}"))?;
 		if let Some(slot) = &track.slot
 			&& !resolves(slot, None)
@@ -234,9 +261,6 @@ pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
 			return Err(format!(
 				"The most likely cause is that track {index} targets '{slot}', which names no slot, sequence camera, or setup. Fix its `slot`."
 			));
-		}
-		if track.kind == "setup" {
-			check_setup_sections(&track, index, |name| setup_index(name).is_some())?;
 		}
 		tracks.push(track);
 	}
@@ -247,21 +271,9 @@ pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
 		setups,
 		cameras,
 		shots,
-		markers: markers
-			.into_iter()
-			.map(|marker| Marker {
-				name: marker.name,
-				time: marker.time,
-				required: marker.required,
-			})
-			.collect(),
-		holds: holds
-			.into_iter()
-			.map(|hold| Hold {
-				name: hold.name,
-				time: hold.time,
-			})
-			.collect(),
+		markers,
+		holds,
+		setup_sections,
 		tracks,
 		resources: resources.into_links(),
 	})
@@ -271,7 +283,7 @@ pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
 ///
 /// Returns the cause and fix of the first problem found, ready to follow a statement of what failed.
 pub fn bake_setup(source: &[u8]) -> Result<Setup, String> {
-	let mut value: Value = parse(source, "a setup")?;
+	let mut value: Value = parse(source)?;
 	if let Some(object) = value.as_object_mut() {
 		object.remove("$schema");
 	}
@@ -284,14 +296,12 @@ fn setup_from(value: Value) -> Result<Setup, String> {
 		format!("The most likely cause is that a field doesn't fit a setup: {error}. Fix the reported field.")
 	})?;
 	let mut resources = Resources::default();
-	let prefab = source
-		.prefab
-		.map(|value| {
-			resource_reference(&value).map(str::to_string).ok_or_else(|| {
-				"The most likely cause is that `prefab` isn't a resource reference. Write it as { \"$resource\": \"<prefab ID>\" }.".to_string()
-			})
-		})
-		.transpose()?;
+	let prefab = match &source.prefab {
+		None => None,
+		Some(value) => Some(resource_reference(value)?.map(str::to_string).ok_or_else(|| {
+			"The most likely cause is that `prefab` isn't a resource reference. Write it as { \"$resource\": \"<prefab ID>\" }.".to_string()
+		})?),
+	};
 	if let Some(prefab) = &prefab {
 		resources.add(prefab);
 	}
@@ -306,15 +316,15 @@ fn setup_from(value: Value) -> Result<Setup, String> {
 	if !parameters.is_object() {
 		return Err("The most likely cause is that `parameters` isn't an object. Write it as { name: value }.".to_string());
 	}
-	collect_resources(&parameters, &mut resources);
+	collect_resources(&parameters, &mut resources)?;
 
 	let mut overrides = Vec::new();
 	for (index, value) in source.overrides.unwrap_or_default().into_iter().enumerate() {
 		let track = track_from(value, &mut resources).map_err(|cause| format!("Override {index} doesn't fit. {cause}"))?;
-		if TRACK_ONLY_KINDS.contains(&track.kind.as_str()) {
+		// The engine's kinds reject their own track-only forms when they decode; `setup` has no decoder.
+		if track.kind == SETUP_KIND {
 			return Err(format!(
-				"The most likely cause is that override {index} is a `{}` track, which only plays over time. Move it to the sequence's `tracks`.",
-				track.kind
+				"The most likely cause is that override {index} is a `{SETUP_KIND}` track, which only plays over time. Move it to the sequence's `tracks`."
 			));
 		}
 		match &track.slot {
@@ -360,48 +370,11 @@ fn track_from(value: Value, resources: &mut Resources) -> Result<Track, String> 
 		}
 	};
 	let payload = Value::Object(fields);
-	collect_resources(&payload, resources);
+	collect_resources(&payload, resources)?;
 	Ok(Track {
 		kind,
 		slot,
 		payload: payload.to_string(),
-	})
-}
-
-/// Checks that every section of a `setup` track names a defined setup and has a range inside the sequence.
-fn check_setup_sections(track: &Track, index: usize, defined: impl Fn(&str) -> bool) -> Result<(), String> {
-	#[derive(serde::Deserialize)]
-	#[serde(deny_unknown_fields)]
-	struct Sections {
-		sections: Vec<Section>,
-	}
-	#[derive(serde::Deserialize)]
-	#[serde(deny_unknown_fields)]
-	struct Section {
-		setup: String,
-		start: f64,
-		end: f64,
-	}
-	let sections: Sections = serde_json::from_str(&track.payload).map_err(|error| {
-		format!("The most likely cause is that setup track {index} doesn't fit its kind: {error}. Fix the reported field.")
-	})?;
-	for section in sections.sections {
-		if !defined(&section.setup) || !(section.start >= 0.0 && section.end > section.start) {
-			return Err(format!(
-				"The most likely cause is that a section of setup track {index} names undefined setup '{}' or ends at or before it starts. Fix the section.",
-				section.setup
-			));
-		}
-	}
-	Ok(())
-}
-
-/// Parses `source` as JSON5 into `T`, describing it as `what` in the error.
-fn parse<T: serde::de::DeserializeOwned>(source: &[u8], what: &str) -> Result<T, String> {
-	let text = std::str::from_utf8(source)
-		.map_err(|_| "The most likely cause is that the file isn't UTF-8 text. Save it as UTF-8.".to_string())?;
-	json5::from_str(text).map_err(|error| {
-		format!("The most likely cause is that the file doesn't hold {what}: {error}. Fix the reported field.")
 	})
 }
 
@@ -430,28 +403,35 @@ fn limit(what: &str, count: usize, max: usize) -> Result<(), String> {
 	Ok(())
 }
 
-/// Returns the ID of `value` when it's a resource reference.
-fn resource_reference(value: &Value) -> Option<&str> {
-	let object = value.as_object()?;
-	if object.len() != 1 {
-		return None;
-	}
-	object.get(RESOURCE_REFERENCE)?.as_str().filter(|id| !id.is_empty())
+/// Returns the ID of `value` when it's a resource reference, checked by the rule levels follow.
+///
+/// Returns the cause and fix when `value` is a malformed reference, such as one with another field.
+fn resource_reference(value: &Value) -> Result<Option<&str>, String> {
+	let Value::Object(fields) = value else {
+		return Ok(None);
+	};
+	level_resource_reference(fields, Value::as_str).map_err(|cause| format!("The most likely cause is that a value {cause}"))
 }
 
-/// Adds every resource reference inside `value`, at any depth, to `resources`.
-fn collect_resources(value: &Value, resources: &mut Resources) {
+/// Adds every resource reference inside `value`, at any depth, to `resources`, and rejects a malformed one.
+fn collect_resources(value: &Value, resources: &mut Resources) -> Result<(), String> {
 	match value {
-		Value::Object(object) => {
-			if let Some(id) = resource_reference(value) {
-				resources.add(id);
-			} else {
-				object.values().for_each(|value| collect_resources(value, resources));
+		Value::Object(object) => match resource_reference(value)? {
+			Some(id) => resources.add(id),
+			None => {
+				for value in object.values() {
+					collect_resources(value, resources)?;
+				}
+			}
+		},
+		Value::Array(values) => {
+			for value in values {
+				collect_resources(value, resources)?;
 			}
 		}
-		Value::Array(values) => values.iter().for_each(|value| collect_resources(value, resources)),
 		_ => {}
 	}
+	Ok(())
 }
 
 /// The `Resources` struct gathers the distinct resource IDs a file references, for its links.
@@ -485,8 +465,8 @@ struct SequenceSource {
 	setups: Option<Entries<Value>>,
 	cameras: Option<Entries<CameraSource>>,
 	shots: Option<Vec<ShotSource>>,
-	markers: Option<Vec<MarkerSource>>,
-	holds: Option<Vec<HoldSource>>,
+	markers: Option<Vec<Marker>>,
+	holds: Option<Vec<Hold>>,
 	tracks: Option<Vec<Value>>,
 }
 
@@ -558,20 +538,22 @@ struct ShotSource {
 	setups: Option<Vec<String>>,
 }
 
+/// The `SetupTrackSource` struct is a `setup` track as written: the format's own kind, which takes no `slot`.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MarkerSource {
-	name: String,
-	time: f64,
-	#[serde(default)]
-	required: bool,
+struct SetupTrackSource {
+	#[expect(dead_code, reason = "Read before parsing, to pick this form.")]
+	kind: String,
+	sections: Vec<SetupSectionSource>,
 }
 
+/// The `SetupSectionSource` struct is one section of a `setup` track as written, naming its setup.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HoldSource {
-	name: String,
-	time: f64,
+struct SetupSectionSource {
+	setup: String,
+	start: f64,
+	end: f64,
 }
 
 /// The `Entries` struct reads a JSON object's fields in file order, so names keep the order an author wrote them in.

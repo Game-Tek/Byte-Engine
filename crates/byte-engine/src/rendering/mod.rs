@@ -54,7 +54,7 @@ pub use lighting::environment::Environment;
 pub use lighting::fog::{ExponentialHeightFog, FogLayer};
 pub use lighting::lightmap::Lightmap;
 pub use lighting::lights::{
-	ConeLight, ConeLightUpdate, DirectionalLight, DirectionalLightUpdate, IesProfile, Light, LightClasses, LightColor,
+	ConeLight, ConeLightUpdate, DirectionalLight, DirectionalLightUpdate, Emissive, IesProfile, Light, LightClasses, LightColor,
 	LocalEmission, PhotometricError, PhotometricIntensity, PointLight, PointLightUpdate,
 };
 pub(crate) use shaders::material_parameter::MaterialParameterTarget;

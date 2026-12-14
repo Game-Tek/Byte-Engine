@@ -1,32 +1,43 @@
 ---
 title: Gameplay tasks
-description: Look up the clock gameplay tasks read, what each wait resolves at and with, how intervals schedule their fires, and the order woken tasks run in.
+description: Look up the loops gameplay tasks wait on, what each wait resolves at and with, how intervals schedule their fires, and the order woken tasks run in.
 icon: Workflow
 ---
 
 A gameplay task is async gameplay logic that a task runtime polls from the
 application's tick. A task runs until it waits, and a wait wakes it again. This
-page specifies the clock tasks read, the waits, and the order tasks run in. To
+page specifies the loops tasks wait on, the waits, and the order tasks run in. To
 write tasks, see [Script gameplay with tasks](/docs/use/gameplay-tasks). The
 time unit and the simulation loops are in [Time and ticks](/docs/reference/time), and how a test
 pumps tasks is in [Gameplay tests](/docs/reference/gameplay-testing).
 
-## Clock
+## Loops
+
+A loop is a clock that tasks wait on. Tasks don't belong to a loop: a task is
+handed the loops it uses, and each tick, sleep, interval, or time read names one.
+Only the active loop moves, so making another loop active suspends every task
+that waits on the one it replaced, such as the game's behavior while a cutscene
+plays on its own loop.
 
 | Rule | Behavior |
 | --- | --- |
-| Simulation time | The sum of every delta the runtime advanced by. It starts at zero. |
-| Advance | The application's simulation callback advances the runtime once per simulation step, by the step's delta, before it polls. |
-| Reading | Every task reads the same simulation time between two advances. Inside a task, reading it is a wait that resolves at once. |
-| Pause | An advance by a zero delta counts as a tick but doesn't move simulation time. |
+| Game loop | Every runtime starts with one loop, the game loop, which is active. |
+| More loops | The application adds loops to the runtime. Each starts at zero simulation time, inactive. |
+| Simulation time | Each loop's own sum of every delta it advanced by. |
+| Advance | The application's simulation callback advances the runtime once per simulation step, by the step's delta, before it polls. An advance moves only the active loop: it adds the delta to that loop's time and wakes only the waits on that loop. |
+| Inactive loop | Its time stands still. Its waits don't resolve and keep what they have left: a sleep the same time left, a tick and an interval the time they had counted. The time a loop spent inactive never counts toward a wait. |
+| Activation | A task makes a loop active, and the switch reports the loop that was active before. The newly active loop moves from the next advance on. Activating the active loop changes nothing. |
+| Reading | Every task reads the same time of a loop between two of its advances. Inside a task, reading it is a wait that resolves at once. |
+| Pause | An advance by a zero delta counts as a tick of the active loop but doesn't move its time. |
+| Other waits | Message, state, and spawn waits belong to no loop: they resolve whichever loop is active. A task that must stop with a loop waits on that loop before it acts. |
 
 ## Waits
 
 | Wait | Resolves | Value |
 | --- | --- | --- |
-| Tick | At the first advance after the wait began. | The simulation time since the wait began. |
-| Sleep | Once simulation time reaches the wait's start plus its duration. A duration of zero or less resolves at once. | None. |
-| Interval | At the interval's next deadline. See [Intervals](#intervals). | The simulation time since the interval's previous fire. |
+| Tick | At the first advance of its loop after the wait began. | Its loop's simulation time since the wait began. |
+| Sleep | Once its loop's simulation time reaches the wait's start plus its duration. A duration of zero or less resolves at once. | None. |
+| Interval | At the interval's next deadline on its loop. See [Intervals](#intervals). | Its loop's simulation time since the interval's previous fire. |
 | Message | When the listener's channel has a message the listener hasn't read. | The message. |
 | State | At once. | What the read returns from the context the runtime owns. |
 | Spawn | At once. | None. The spawned task starts as in [Order](#order). |
@@ -41,8 +52,9 @@ pumps tasks is in [Gameplay tests](/docs/reference/gameplay-testing).
 
 ## Intervals
 
-An interval fires a task at a fixed rate of simulation time. Its waits resolve
-at its deadlines, one wait for each fire.
+An interval fires a task at a fixed rate of one loop's simulation time. Its
+waits resolve at its deadlines, one wait for each fire. Every time in this
+section is its loop's.
 
 | Property | Default | Unit | Notes |
 | --- | --- | --- | --- |
@@ -65,7 +77,7 @@ at its deadlines, one wait for each fire.
 | Rule | Behavior |
 | --- | --- |
 | Poll order | Woken tasks run one at a time, in the order they woke. |
-| Advance | An advance wakes the tasks waiting for a tick first, then the tasks whose sleeps and intervals fell due, by deadline. Equal deadlines wake in the order their waits began. |
+| Advance | An advance wakes the tasks waiting for a tick of the active loop first, then the tasks whose sleeps and intervals on it fell due, by deadline. Equal deadlines wake in the order their waits began. |
 | Spawn | A spawned task runs in the same poll as the task that spawned it, after the tasks already woken. |
 | Repeat | The same sequence of advances, messages, and spawns runs the tasks in the same order. |
 
@@ -85,4 +97,5 @@ entity that gets a component of that kind, owned by that entity.
 ## Rust API
 
 - [`gameplay::tasks`](/docs/api/latest/byte_engine/gameplay/tasks)
+- [`gameplay::Loop`](/docs/api/latest/byte_engine/gameplay/tasks/Loop)
 - [`gameplay::Interval`](/docs/api/latest/byte_engine/gameplay/tasks/Interval)

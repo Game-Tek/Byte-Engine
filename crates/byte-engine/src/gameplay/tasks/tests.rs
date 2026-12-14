@@ -29,9 +29,10 @@ fn advance(runtime: &mut Runtime<Log>, millis: i64) {
 #[test]
 fn tasks_share_time_and_borrow_the_owned_context() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	for _ in 0..2 {
 		runtime.spawn(|tasks| async move {
-			let delta = tasks.tick().await;
+			let delta = game.tick().await;
 			tasks.with(|log| log.0.push(delta.as_seconds_f64().to_string())).await;
 		});
 	}
@@ -40,7 +41,7 @@ fn tasks_share_time_and_borrow_the_owned_context() {
 	runtime.poll();
 	runtime.poll();
 	assert_eq!(runtime.context().0, ["0.02", "0.02"]);
-	assert_eq!(runtime.now(), MediaTime::from_millis(20));
+	assert_eq!(runtime.now(game), MediaTime::from_millis(20));
 }
 
 fn note(tasks: &Tasks<Log>, line: String) -> impl Future<Output = ()> {
@@ -50,12 +51,13 @@ fn note(tasks: &Tasks<Log>, line: String) -> impl Future<Output = ()> {
 #[test]
 fn and_finishes_each_activity_before_the_next_borrows_shared_state() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		let mut order = Vec::new();
 		crate::gameplay::tasks::and! {
 			async {
 				note(&tasks, "waiting".into()).await;
-				tasks.tick().await;
+				game.tick().await;
 				order.push("walk");
 			};
 			async { order.push("follow"); };
@@ -75,11 +77,12 @@ fn and_finishes_each_activity_before_the_next_borrows_shared_state() {
 #[test]
 fn and_checks_events_without_stalling_or_repeating_a_consumed_event() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let events = crate::core::standalone::channel::<()>();
 	let mut shooting = events.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		for _ in 0..3 {
-			tasks.tick().await;
+			game.tick().await;
 			crate::and! {
 				note(&tasks, "follow".into());
 				when shooting.recv() => { note(&tasks, "shoot".into()); }
@@ -105,13 +108,14 @@ fn and_checks_events_without_stalling_or_repeating_a_consumed_event() {
 #[test]
 fn and_guards_keep_task_context_and_await_selected_activities_in_order() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		let mut order = Vec::new();
 		crate::and! {
 			when tasks.with(|log| log.0.push("guard".into())) => {
 				async {
 					order.push("shoot");
-					tasks.tick().await;
+					game.tick().await;
 				};
 				async { order.push("shot finished"); };
 			}
@@ -129,6 +133,7 @@ fn and_guards_keep_task_context_and_await_selected_activities_in_order() {
 #[test]
 fn always_runs_initially_and_between_branches_with_the_same_mutable_state() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		let mut value = 0;
 		crate::perform! {
@@ -141,7 +146,7 @@ fn always_runs_initially_and_between_branches_with_the_same_mutable_state() {
 			always {
 				value += 1;
 				note(&tasks, format!("always {value}")).await;
-				tasks.tick().await;
+				game.tick().await;
 			}
 		}
 		note(&tasks, "finished".into()).await;
@@ -162,6 +167,7 @@ fn always_runs_initially_and_between_branches_with_the_same_mutable_state() {
 #[test]
 fn always_runs_after_a_suspended_branch_finishes_and_preserves_raw_select_syntax() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		let mut finished = false;
 		crate::perform! {
@@ -169,7 +175,7 @@ fn always_runs_after_a_suspended_branch_finishes_and_preserves_raw_select_syntax
 			_ = std::future::ready(()).fuse() => {
 				if finished { break; }
 				note(&tasks, "waiting".into()).await;
-				tasks.tick().await;
+				game.tick().await;
 				finished = true;
 				note(&tasks, "branch finished".into()).await;
 			}
@@ -186,12 +192,13 @@ fn always_runs_after_a_suspended_branch_finishes_and_preserves_raw_select_syntax
 #[test]
 fn perform_handles_repeated_updates_and_prioritizes_the_first_ready_wait() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let stop = crate::core::standalone::channel::<()>();
 	let mut stopped = stop.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		crate::gameplay::tasks::perform! {
 			when stopped.recv() => { break; }
-			each delta = tasks.tick() => {
+			each delta = game.tick() => {
 				assert_eq!(delta, MediaTime::from_millis(10));
 				note(&tasks, "tick".into()).await;
 			}
@@ -228,6 +235,7 @@ fn perform_checks_ready_events_in_written_order() {
 #[test]
 fn perform_finishes_selected_actions_before_handling_another_event() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let stop = crate::core::standalone::channel::<()>();
 	let mut stopped = stop.listener();
 	let dropped = Arc::new(AtomicBool::new(false));
@@ -238,7 +246,7 @@ fn perform_finishes_selected_actions_before_handling_another_event() {
 			each _ = std::future::ready(()) => {
 				let _guard = Guard(Arc::clone(&observed));
 				note(&tasks, "started".into()).await;
-				tasks.sleep(MediaTime::from_millis(100)).await;
+				game.sleep(MediaTime::from_millis(100)).await;
 				note(&tasks, "finished".into()).await;
 			}
 		}
@@ -258,6 +266,7 @@ fn perform_finishes_selected_actions_before_handling_another_event() {
 #[test]
 fn a_nested_performance_replaces_outer_updates_until_it_ends() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let events = crate::core::standalone::channel::<()>();
 	let mut changed = events.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
@@ -266,13 +275,13 @@ fn a_nested_performance_replaces_outer_updates_until_it_ends() {
 				note(&tasks, "paused".into()).await;
 				crate::gameplay::tasks::perform! {
 					when changed.recv() => { break; }
-					each _ = tasks.tick() => {
+					each _ = game.tick() => {
 						note(&tasks, "inner".into()).await;
 					}
 				}
 				note(&tasks, "resumed".into()).await;
 			}
-			each _ = tasks.tick() => {
+			each _ = game.tick() => {
 				note(&tasks, "outer".into()).await;
 			}
 		}
@@ -294,9 +303,10 @@ fn a_nested_performance_replaces_outer_updates_until_it_ends() {
 #[test]
 fn tick_resolves_with_the_time_since_the_wait_began() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
 		loop {
-			let delta = tasks.tick().await;
+			let delta = game.tick().await;
 			note(&tasks, format!("{}", delta.as_seconds_f64() * 1000.0)).await;
 		}
 	});
@@ -335,15 +345,16 @@ fn perform_repeats_in_branch_order_and_returns_a_break_value() {
 #[test]
 fn a_tick_wait_dropped_mid_poll_hands_its_ticks_to_the_next_one() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let switch = crate::core::standalone::channel::<()>();
 	let mut switched = switch.listener();
 	runtime.spawn(|tasks| async move {
 		// The first loop's tick wait is dropped when the message wins; the second loop's resolves in the same poll.
 		select_biased! {
 			_ = switched.recv() => {}
-			_ = async { loop { tasks.tick().await; } }.fuse() => {}
+			_ = async { loop { game.tick().await; } }.fuse() => {}
 		}
-		let delta = tasks.tick().await;
+		let delta = game.tick().await;
 		note(&tasks, format!("switched after {}", delta.as_seconds_f64() * 1000.0)).await;
 	});
 
@@ -358,13 +369,14 @@ fn a_tick_wait_dropped_mid_poll_hands_its_ticks_to_the_next_one() {
 #[test]
 fn a_task_selecting_over_messages_and_ticks_counts_every_tick() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let channel = crate::core::standalone::channel::<u32>();
 	let mut messages = channel.listener();
 	runtime.spawn(|tasks| async move {
 		loop {
 			select_biased! {
 				message = messages.recv() => note(&tasks, format!("message {message}")).await,
-				delta = tasks.tick() => note(&tasks, format!("tick {}", delta.as_seconds_f64() * 1000.0)).await,
+				delta = game.tick() => note(&tasks, format!("tick {}", delta.as_seconds_f64() * 1000.0)).await,
 			}
 		}
 	});
@@ -380,9 +392,10 @@ fn a_task_selecting_over_messages_and_ticks_counts_every_tick() {
 #[test]
 fn sleep_waits_for_simulation_time() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(|tasks| async move {
-		tasks.sleep(MediaTime::from_millis(25)).await;
-		note(&tasks, format!("woke at {}", tasks.now().await.as_seconds_f64() * 1000.0)).await;
+		game.sleep(MediaTime::from_millis(25)).await;
+		note(&tasks, format!("woke at {}", game.now().await.as_seconds_f64() * 1000.0)).await;
 	});
 
 	runtime.poll();
@@ -487,6 +500,7 @@ impl Drop for Guard {
 #[test]
 fn deleting_an_entity_ends_the_tasks_spawned_on_it() {
 	let (world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let owner = Handle::new();
 	let dropped = Arc::new(AtomicBool::new(false));
 
@@ -494,7 +508,7 @@ fn deleting_an_entity_ends_the_tasks_spawned_on_it() {
 	runtime.spawn_on(owner, |tasks: Tasks<Log>| async move {
 		let _guard = guard;
 		loop {
-			tasks.tick().await;
+			game.tick().await;
 			note(&tasks, "tick".into()).await;
 		}
 	});
@@ -526,11 +540,12 @@ fn tasks_spawned_by_a_task_run_in_the_same_poll() {
 #[test]
 fn dropping_the_runtime_drops_tasks_it_never_polled() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let dropped = Arc::new(AtomicBool::new(false));
 	let guard = Guard(Arc::clone(&dropped));
-	runtime.spawn(|tasks| async move {
+	runtime.spawn(|_tasks| async move {
 		let _guard = guard;
-		tasks.tick().await;
+		game.tick().await;
 	});
 
 	drop(runtime);
@@ -555,14 +570,15 @@ fn run(runtime: &mut Runtime<Log>, steps: &[i64]) {
 /// advances by each of `steps` milliseconds; after each fire the period changes to `new_period` when one is given.
 fn fires(period: i64, phase: i64, new_period: Option<i64>, steps: &[i64]) -> Vec<String> {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	runtime.spawn(move |tasks: Tasks<Log>| async move {
-		let mut interval = tasks
+		let mut interval = game
 			.every(MediaTime::from_millis(period))
 			.await
 			.phase(MediaTime::from_millis(phase));
 		loop {
 			let since = interval.next().await;
-			note(&tasks, format!("{}+{}", millis(tasks.now().await), millis(since))).await;
+			note(&tasks, format!("{}+{}", millis(game.now().await), millis(since))).await;
 			if let Some(new_period) = new_period {
 				interval.set_period(MediaTime::from_millis(new_period));
 			}
@@ -601,14 +617,15 @@ fn an_interval_fires_once_per_advance_that_passes_a_deadline() {
 #[test]
 fn an_interval_wait_that_loses_a_select_keeps_its_deadline() {
 	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	let messages = crate::core::standalone::channel::<()>();
 	let mut received = messages.listener();
 	runtime.spawn(|tasks: Tasks<Log>| async move {
-		let mut interval = tasks.every(MediaTime::from_millis(100)).await;
+		let mut interval = game.every(MediaTime::from_millis(100)).await;
 		crate::gameplay::tasks::perform! {
 			when received.recv() => {}
 			each since = interval.next() => {
-				note(&tasks, format!("{}+{}", millis(tasks.now().await), millis(since))).await;
+				note(&tasks, format!("{}+{}", millis(game.now().await), millis(since))).await;
 			}
 		}
 	});
@@ -629,8 +646,9 @@ fn an_interval_wait_that_loses_a_select_keeps_its_deadline() {
 #[should_panic(expected = "interval period")]
 fn an_interval_period_must_be_greater_than_zero() {
 	let (_world, mut runtime) = runtime();
-	runtime.spawn(|tasks| async move {
-		tasks.every(MediaTime::ZERO).await;
+	let game = runtime.game_loop();
+	runtime.spawn(|_tasks| async move {
+		game.every(MediaTime::ZERO).await;
 	});
 	runtime.poll();
 }
@@ -644,12 +662,13 @@ fn an_attached_task_starts_for_each_entity_that_gets_its_kind_and_ends_with_it()
 	use crate::core::factory::Creator as _;
 
 	let (world, mut runtime) = runtime();
+	let game = runtime.game_loop();
 	// An entity created before `attach` starts no task.
 	world.create(Patrol("early"));
-	runtime.attach(|tasks: Tasks<Log>, _, patrol: Patrol| async move {
+	runtime.attach(move |tasks: Tasks<Log>, _, patrol: Patrol| async move {
 		loop {
 			note(&tasks, patrol.0.to_string()).await;
-			tasks.tick().await;
+			game.tick().await;
 		}
 	});
 	let guard = world.create(Patrol("guard")).handle();
@@ -662,4 +681,84 @@ fn an_attached_task_starts_for_each_entity_that_gets_its_kind_and_ends_with_it()
 	runtime.poll();
 
 	assert_eq!(runtime.context().0, ["guard"], "the task ends when its entity is deleted");
+}
+
+/// Starts a task that makes `next` the active loop and notes the loop it replaced.
+fn activate(runtime: &mut Runtime<Log>, next: Loop<Log>) {
+	runtime.spawn(move |tasks| async move {
+		let previous = tasks.activate(next).await;
+		note(&tasks, format!("replaced {previous:?}")).await;
+	});
+	runtime.poll();
+}
+
+#[test]
+fn only_the_active_loop_moves_and_its_waits_alone_resolve() {
+	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
+	let cinematic = runtime.add_loop();
+	runtime.spawn(move |tasks| async move {
+		let delta = game.tick().await;
+		note(&tasks, format!("game {}", millis(delta))).await;
+	});
+	runtime.spawn(move |tasks| async move {
+		let delta = cinematic.tick().await;
+		note(&tasks, format!("cinematic {}", millis(delta))).await;
+	});
+	runtime.poll();
+
+	activate(&mut runtime, cinematic);
+	advance(&mut runtime, 10);
+	runtime.poll();
+	assert_eq!(runtime.context().0, ["replaced Loop(0)", "cinematic 10"]);
+	assert_eq!(runtime.now(game), MediaTime::ZERO);
+	assert_eq!(runtime.now(cinematic), MediaTime::from_millis(10));
+}
+
+#[test]
+fn a_wait_on_an_inactive_loop_keeps_what_it_counted() {
+	let (_world, mut runtime) = runtime();
+	let game = runtime.game_loop();
+	let cinematic = runtime.add_loop();
+	runtime.spawn(move |tasks| async move {
+		game.sleep(MediaTime::from_millis(30)).await;
+		note(&tasks, format!("slept until {}", millis(game.now().await))).await;
+		let delta = game.tick().await;
+		note(&tasks, format!("tick {}", millis(delta))).await;
+	});
+	runtime.poll();
+	advance(&mut runtime, 20);
+	runtime.poll();
+
+	// 500 ms on the cutscene's loop count toward neither the sleep nor the tick.
+	activate(&mut runtime, cinematic);
+	for _ in 0..50 {
+		advance(&mut runtime, 10);
+		runtime.poll();
+	}
+	activate(&mut runtime, game);
+	advance(&mut runtime, 10);
+	runtime.poll();
+	advance(&mut runtime, 10);
+	runtime.poll();
+	assert_eq!(
+		runtime.context().0,
+		["replaced Loop(0)", "replaced Loop(1)", "slept until 30", "tick 10"]
+	);
+}
+
+#[test]
+fn messages_wake_tasks_whichever_loop_is_active() {
+	let (world, mut runtime) = runtime();
+	let cinematic = runtime.add_loop();
+	let mut doors = world.channel::<DeleteMessage>().listener();
+	runtime.spawn(move |tasks| async move {
+		doors.recv().await;
+		note(&tasks, "door".into()).await;
+	});
+	runtime.poll();
+	activate(&mut runtime, cinematic);
+	world.channel::<DeleteMessage>().send(DeleteMessage::new(Handle::new()));
+	runtime.poll();
+	assert_eq!(runtime.context().0, ["replaced Loop(0)", "door"]);
 }

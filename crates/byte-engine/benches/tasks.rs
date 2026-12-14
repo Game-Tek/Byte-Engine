@@ -34,10 +34,11 @@ fn tick_waits(bencher: Bencher) {
 	let world = MessageScope::standalone("tasks");
 	// The runtime owns the total, which every task adds its delta to.
 	let mut runtime = Runtime::new(&world, MediaTime::ZERO);
+	let game = runtime.game_loop();
 	for _ in 0..TASK_COUNT {
-		runtime.spawn(|tasks| async move {
+		runtime.spawn(move |tasks| async move {
 			loop {
-				let delta = tasks.tick().await;
+				let delta = game.tick().await;
 				tasks.with(|total| *total += delta).await;
 			}
 		});

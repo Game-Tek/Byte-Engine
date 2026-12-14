@@ -1,6 +1,6 @@
 ---
 title: Script gameplay with tasks
-description: Write a character's or a round's behavior as async tasks that your tick polls, so it waits for ticks, timers, and messages instead of keeping a state machine.
+description: Write a character's or a round's behavior as async tasks that your tick polls, so it waits for ticks, timers, and messages instead of keeping a state machine, and suspend the game while a cutscene plays.
 icon: Workflow
 ---
 
@@ -45,9 +45,15 @@ children through. The token holds nothing, so copy it into helpers and child
 tasks freely:
 
 ```rust
-self.tasks.spawn_on(character, |tasks| player(tasks, character));
-self.tasks.spawn(|tasks| gun(tasks, camera));
+let game = self.tasks.game_loop();
+self.tasks.spawn_on(character, move |tasks| player(tasks, game, character));
+self.tasks.spawn(move |tasks| gun(tasks, game, camera));
 ```
+
+Tasks wait on time through a loop. Every runtime starts with the game loop,
+which `game_loop` returns. Pass it into the tasks that make up your game, the
+same way you pass the token. To run something while the game stands still,
+see [Suspend the game during a cutscene](#suspend-the-game-during-a-cutscene).
 
 A task can spawn more tasks, such as one per shot it fires, with
 `tasks.spawn(shot).await`. They run in the same poll.
@@ -66,10 +72,11 @@ struct Patrol {
 }
 
 spawner.register::<Patrol>("patrol")?;
-self.tasks.attach(|tasks: Tasks<Scene>, guard: Handle, patrol: Patrol| async move {
+let game = self.tasks.game_loop();
+self.tasks.attach(move |tasks: Tasks<Scene>, guard: Handle, patrol: Patrol| async move {
 	loop {
-		walk(tasks, guard, patrol.speed).await;
-		tasks.sleep(MediaTime::from_seconds(2)).await;
+		walk(tasks, game, guard, patrol.speed).await;
+		game.sleep(MediaTime::from_seconds(2)).await;
 	}
 });
 ```
@@ -94,8 +101,9 @@ fn tick(&mut self, app: &mut GraphicsApplication, time: Time) {
 }
 ```
 
-Advance exactly once per simulation step. Tasks that wait for a tick or a
-sleep never wake while nothing advances the runtime.
+Advance exactly once per simulation step. An advance moves the active loop
+only, so tasks that wait for a tick or a sleep on another loop, or on any loop
+while nothing advances the runtime, don't wake.
 
 ## Wait for time and channel messages
 
@@ -104,9 +112,9 @@ channel and await `recv`, or `recv_where` to skip the messages that aren't for
 this task:
 
 ```rust
-async fn walk(tasks: Tasks<Scene>, body: &mut Character, root_motion: &mut DefaultListener<RootMotionUpdate>) -> Infallible {
+async fn walk(tasks: Tasks<Scene>, game: Loop<Scene>, body: &mut Character, root_motion: &mut DefaultListener<RootMotionUpdate>) -> Infallible {
 	loop {
-		let delta = tasks.tick().await;
+		let delta = game.tick().await;
 		let requested = tasks.with(|scene| body.select_state(&scene.controls, delta)).await;
 		tasks.with(|scene| scene.world.set(requested).on(body.handle)).await;
 		let motion = root_motion.recv_where(|update| update.handle() == body.handle).await;
@@ -120,21 +128,22 @@ Create the listener when the task starts, before its first await, as in
 message sent on its channel from then on until the task reads it, including the
 ones sent while the task waited for something else.
 
-- `tick` resolves at the next tick with the game time since the wait began, so
-  a task that waited a few ticks for something else moves by all of them.
-- `sleep` resolves once that much game time has passed. Pausing with a zero
-  delta holds every sleep.
-- `every` makes an interval whose `next` resolves at a fixed rate of game
+- `tick` resolves at the loop's next tick with its time since the wait began,
+  so a task that waited a few ticks for something else moves by all of them.
+- `sleep` resolves once that much of the loop's time has passed. Pausing with a
+  zero delta holds every sleep.
+- `every` makes an interval whose `next` resolves at a fixed rate of the loop's
   time. See [Run work at a fixed rate](#run-work-at-a-fixed-rate).
 - `recv` resolves with the listener's next message. Every message on the
   channel wakes every task that awaits it, so give many tasks their own
   channels rather than one they all filter.
 - `with` reaches the state the runtime owns. Keep the borrow inside the
   closure.
-- `now` resolves at once with the game time, which every task reads the same
+- `now` resolves at once with the loop's time, which every task reads the same
   during a tick.
 
-Read time only through the runtime. Each task that read the system clock would
+`tick`, `sleep`, `every`, and `now` belong to the loop; `recv` and `with` work
+whichever loop is active. Read time only through a loop. Each task that read the system clock would
 see a different time, and pausing or slowing the game wouldn't reach it.
 
 ## Run work at a fixed rate
@@ -144,7 +153,7 @@ on an interval. Make the interval before the task's loop, and await its `next`
 in the loop or as an `each` wait:
 
 ```rust
-let mut think = tasks.every(MediaTime::from_millis(100)).await.phase(offset);
+let mut think = game.every(MediaTime::from_millis(100)).await.phase(offset);
 
 perform! {
 	when shot(&mut answers) => {
@@ -211,7 +220,7 @@ perform! {
 		}
 	}
 
-	each delta = player.tasks.tick() => {
+	each delta = player.game.tick() => {
 		player.delta_seconds = delta.as_seconds_f32();
 		if player.alive {
 			player.walk().await;
@@ -268,6 +277,36 @@ it in the simulation callback and leave it unchanged in the frame callback.
 Every task of a runtime names the runtime's state type in its `Tasks`, since
 `with` finds the state by its type.
 
+## Suspend the game during a cutscene
+
+Make a loop of its own for work that runs while the game stands still, such as
+a cutscene, and activate it while that work runs. Only the active loop moves,
+so every task that waits on the game loop stops where it is: characters stop
+reading their controls, the camera stops following, and NPCs stop deciding.
+Tasks that wait on the cutscene's loop keep ticking:
+
+```rust
+let cinematic = self.tasks.add_loop();
+self.tasks.spawn(move |tasks| async move {
+	let game = tasks.activate(cinematic).await;
+	play_cutscene(tasks, cinematic).await;
+	tasks.activate(game).await;
+});
+```
+
+`play_cutscene` is your own; have its timed waits use `cinematic`. A task
+belongs to no loop, so the task that activates the cutscene's loop keeps
+running. Only its waits on a loop name one.
+
+When the game loop is active again, each of its waits keeps what it had:
+a sleep has the same time left, and the next tick reports one step's time
+rather than the length of the cutscene.
+
+Messages still reach a stopped task: they wait in its listeners until it runs
+again. Have a task that must not act on what happened during the cutscene,
+such as firing on a press made while it played, wait on its loop before it
+acts, or read the latest state instead of every press.
+
 ## Test a behavior
 
 Test a behavior by publishing the messages that make up the situation you want,
@@ -280,7 +319,7 @@ runs the schedule that ships:
 
 ```rust
 pub fn step(rules: &mut Runtime<Field>, delta: MediaTime) {
-	let now = rules.now() + delta;
+	let now = rules.now(rules.game_loop()) + delta;
 	rules.advance(Time::new(now, delta));
 	rules.poll();
 	rules.context_mut().paths.update(delta);
@@ -329,4 +368,5 @@ For the rules a test runs under, see
 - [`gameplay::tasks`](/docs/api/latest/byte_engine/gameplay/tasks)
 - [`gameplay::Runtime`](/docs/api/latest/byte_engine/gameplay/tasks/Runtime)
 - [`gameplay::Tasks`](/docs/api/latest/byte_engine/gameplay/tasks/Tasks)
+- [`gameplay::Loop`](/docs/api/latest/byte_engine/gameplay/tasks/Loop)
 - [`gameplay::Interval`](/docs/api/latest/byte_engine/gameplay/tasks/Interval)

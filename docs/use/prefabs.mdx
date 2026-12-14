@@ -57,10 +57,11 @@ struct Patrol {
 
 let mut spawner = Spawner::with_engine_kinds();
 spawner.register::<Patrol>("patrol")?;
-tasks.attach(|tasks: Tasks<Game>, unit: Handle, patrol: Patrol| async move {
+let game = tasks.game_loop();
+tasks.attach(move |tasks: Tasks<Game>, unit: Handle, patrol: Patrol| async move {
 	loop {
-		walk_route(tasks, unit, patrol.speed).await;
-		tasks.sleep(MediaTime::from_seconds(1)).await;
+		walk_route(tasks, game, unit, patrol.speed).await;
+		game.sleep(MediaTime::from_seconds(1)).await;
 	}
 });
 ```

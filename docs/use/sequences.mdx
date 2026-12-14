@@ -105,18 +105,29 @@ The sequence system loads the sequence and starts it as soon as it's ready. Set
 ## Play it from a task
 
 Call `sequence::play` from a gameplay task to play a cutscene and continue when
-it stops. A finished cutscene still shows its last shot, so set the window's
-camera back before you delete the player:
+it stops. To stop the game's own behavior while it plays, such as the hero
+reading its controls, activate a loop of the cutscene's own first, and the game
+loop again after. A finished cutscene still shows its last shot, so set the
+window's camera back before you delete the player:
 
 ```rust
-let player = SequencePlayer::named("cutscenes/intro.sequence")
-	.bind("hero", hero)
-	.bind("door", door);
-let (player, reason) = sequence::play(&world, player).await;
+let cinematic = runtime.add_loop();
+runtime.spawn(move |tasks| async move {
+	let game = tasks.activate(cinematic).await;
+	let player = SequencePlayer::named("cutscenes/intro.sequence")
+		.bind("hero", hero)
+		.bind("door", door);
+	let (player, reason) = sequence::play(&world, player).await;
 
-app_messages.channel::<SetWindowCamera>().send(SetWindowCamera::new(window, gameplay_camera));
-world.channel::<DeleteMessage>().send(DeleteMessage::new(player));
+	app_messages.channel::<SetWindowCamera>().send(SetWindowCamera::new(window, gameplay_camera));
+	world.channel::<DeleteMessage>().send(DeleteMessage::new(player));
+	tasks.activate(game).await;
+});
 ```
+
+Switching loops is up to you: a sequence plays the same on either one. For how
+loops suspend tasks, see
+[Suspend the game during a cutscene](/docs/use/gameplay-tasks#suspend-the-game-during-a-cutscene).
 
 While a sequence drives the hero, physics, navigation, and the hero's animator
 follow it. Gameplay can tell by reading the hero's `Driven` component.

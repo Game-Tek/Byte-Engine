@@ -20,5 +20,5 @@ pub use anchor::{Anchor, AnchorSystem};
 pub use level::{EntityRef, Level, Loaded, Placement, Prefab, ResourceRef, Spawner};
 pub use name::Name;
 pub use scene::{Scene, SceneGraph, SceneNode};
-pub use tasks::{Interval, Runtime, Tasks};
+pub use tasks::{Interval, Loop, Runtime, Tasks};
 pub use waypoint::Waypoint;

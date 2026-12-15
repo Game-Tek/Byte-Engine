@@ -163,12 +163,19 @@ the bodies where that step left them, sleeping bodies included. The answer is
 a response naming the query and the first hit, if any, with the body, the
 distance, the world-space point, and the outward normal.
 
+A query can carry a radius, which sweeps a ball of that radius along the ray
+instead of a point, for things that need room along a line, such as a camera
+held back from walls. It can also name one body to ignore, such as the body of
+the character that asks; the answer is then the first other body met.
+
 | Rule | Value |
 | --- | --- |
 | Start inside a body | Hits at distance 0 with the normal pointing back along the ray. |
-| Shape | Cast against the shape as contacts place it, after a bounds prefilter. |
+| Radius | Default 0, a point. With a radius, the distance is how far the ball's center travels before the ball touches a body, the point is that center, and the normal is the body's outward normal at the touch. A ball that starts overlapping a body hits it at distance 0. |
+| Ignored body | Passed over as if absent. Sensors are always passed over. |
+| Shape | Cast against the shape as contacts place it, grown by the radius, after a bounds prefilter grown the same. |
 | Precision | The distance can fall short by about 0.0001. |
-| Other queries | There is no shape cast, overlap, or sweep query. Kinematic bodies sweep only within the step. |
+| Other queries | A ball is the only shape a query sweeps; there is no overlap query. Kinematic bodies sweep only within the step. |
 
 ## Stepping
 

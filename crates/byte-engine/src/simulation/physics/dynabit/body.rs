@@ -318,13 +318,15 @@ impl PhysicsBody {
 	/// [`math::collision::ray_aabb_intersection`] tells, with this. The shape is placed and turned as contacts place
 	/// it, so a ray meets a capsule of a body that does not rotate upright, and a hull with its rounded corners.
 	///
+	/// The shape is grown by `radius`, which makes the cast a sweep of a ball of that radius; zero casts a point.
+	///
 	/// A ray that starts inside the shape or on its surface meets it at a distance of zero. See
 	/// [`crate::simulation::physics::rounded_shape_ray_cast`] for the other cases.
-	pub fn ray_cast(&self, ray: &Ray, max_distance: f32) -> Option<(f32, UnitVector)> {
+	pub fn ray_cast(&self, ray: &Ray, max_distance: f32, radius: f32) -> Option<(f32, UnitVector)> {
 		let placed = Placement::of(self);
 		rounded_shape_ray_cast(
 			|direction| placed.core_support(direction),
-			core_radius(&self.collision_shape),
+			core_radius(&self.collision_shape) + radius,
 			ray,
 			max_distance,
 		)
@@ -1605,10 +1607,10 @@ mod tests {
 		cube.orientation = about_z(std::f32::consts::FRAC_PI_4);
 		cube.rotates = true;
 		let side = 2.0 + std::f32::consts::SQRT_2 - 0.3;
-		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY), 10.0 - side, [1.0, 1.0, 0.0]);
+		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0), 10.0 - side, [1.0, 1.0, 0.0]);
 		// A body that does not rotate keeps its cube along the axes.
 		cube.rotates = false;
-		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY), 7.0, [0.0, 1.0, 0.0]);
+		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0), 7.0, [0.0, 1.0, 0.0]);
 
 		// A character's capsule stands on its feet whatever the orientation of its body.
 		let mut character = body();
@@ -1616,15 +1618,15 @@ mod tests {
 		character.position = Point::new(0.0, 1.0, 0.0);
 		character.orientation = about_z(std::f32::consts::FRAC_PI_2);
 		let from_the_side = Ray::new(Point::new(5.0, 2.0, 0.0), -UnitVector::x_axis());
-		assert_hit(character.ray_cast(&from_the_side, f32::INFINITY), 4.7, [1.0, 0.0, 0.0]);
-		assert_hit(character.ray_cast(&down(0.0, 0.0), f32::INFINITY), 7.2, [0.0, 1.0, 0.0]);
+		assert_hit(character.ray_cast(&from_the_side, f32::INFINITY, 0.0), 4.7, [1.0, 0.0, 0.0]);
+		assert_hit(character.ray_cast(&down(0.0, 0.0), f32::INFINITY, 0.0), 7.2, [0.0, 1.0, 0.0]);
 
 		// A hull's flat sides are where the hull's are, and its tips are rounded short of its corners.
 		let mut hull = body();
 		hull.collision_shape = diamond();
-		assert_hit(hull.ray_cast(&down(0.2, 0.2), f32::INFINITY), 9.4, [1.0, 1.0, 1.0]);
+		assert_hit(hull.ray_cast(&down(0.2, 0.2), f32::INFINITY, 0.0), 9.4, [1.0, 1.0, 1.0]);
 		assert_hit(
-			hull.ray_cast(&down(0.0, 0.0), f32::INFINITY),
+			hull.ray_cast(&down(0.0, 0.0), f32::INFINITY, 0.0),
 			9.0 + diamond_tip_rounding(),
 			[0.0, 1.0, 0.0],
 		);

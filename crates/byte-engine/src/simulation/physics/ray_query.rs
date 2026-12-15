@@ -9,17 +9,45 @@ use crate::core::handle::Handle;
 /// returns. The physics world answers every
 /// query once, after its next step, by creating a [`RayQueryResponse`] that carries the query's handle. Read the
 /// responses from a listener of the world's factory for `RayQueryResponse`, created before the query.
+///
+/// Give it a radius with [`Self::with_radius`] to sweep a ball along the ray, for things that need room along the
+/// line, such as a camera held back from walls, and name the asker's own body with [`Self::ignoring`] so it doesn't
+/// meet itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayQuery {
 	ray: Ray,
 	max_distance: f32,
+	/// The radius of the ball swept along the ray; zero sweeps a point.
+	radius: f32,
+	/// The body the query passes over as if it weren't there.
+	ignored: Option<Handle>,
 }
 
 impl RayQuery {
 	/// Creates a query for the first body that `ray` meets within `max_distance` of its origin. Pass infinity for a
 	/// ray without an end.
 	pub fn new(ray: Ray, max_distance: f32) -> Self {
-		Self { ray, max_distance }
+		Self {
+			ray,
+			max_distance,
+			radius: 0.0,
+			ignored: None,
+		}
+	}
+
+	/// Returns the query sweeping a ball of `radius` along the ray instead of a point. Its hit distance is then how
+	/// far the ball's center travels before the ball touches a body.
+	pub fn with_radius(self, radius: f32) -> Self {
+		Self { radius, ..self }
+	}
+
+	/// Returns the query passing over `body`, such as the body of the character that asks, so the answer is the first
+	/// other body met.
+	pub fn ignoring(self, body: Handle) -> Self {
+		Self {
+			ignored: Some(body),
+			..self
+		}
 	}
 
 	/// Creates a query for the first body that the segment from `start` to `end` meets, counted from `start`.
@@ -39,6 +67,16 @@ impl RayQuery {
 	/// Returns how far along the ray the query looks.
 	pub fn max_distance(&self) -> f32 {
 		self.max_distance
+	}
+
+	/// Returns the radius of the ball swept along the ray; zero for a point.
+	pub fn radius(&self) -> f32 {
+		self.radius
+	}
+
+	/// Returns the body the query passes over, if any.
+	pub fn ignored(&self) -> Option<Handle> {
+		self.ignored
 	}
 }
 
@@ -104,7 +142,8 @@ impl RayHit {
 		self.distance
 	}
 
-	/// Returns where the ray meets the body, in world space.
+	/// Returns where the ray meets the body, in world space. For a query with a radius, it is where the swept ball's
+	/// center is when the ball touches the body.
 	pub fn point(&self) -> Point {
 		self.point
 	}

@@ -155,6 +155,53 @@ mod tests {
 	}
 
 	#[test]
+	fn a_query_with_a_radius_sweeps_a_ball_and_passes_over_the_body_it_ignores() {
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let mut physics = Physics::new(&world, &[][..] as &[resource_management::parameters::Parameter]);
+		let mut responses = world.factory::<RayQueryResponse>().listener();
+		let mut alley = Alley::with_parallelism(1);
+		let step = MediaTime::from_seconds_f32(1.0 / 60.0);
+
+		bus.begin_tick();
+		// A wall whose near face is at x = 4, spanning y and z from -1 to 1, and a character's ball in front of it.
+		let wall: Handle = world
+			.create(Body::new(BodyTypes::Static, Shapes::cube(Vector::new(1.0, 1.0, 1.0))))
+			.handle();
+		let character: Handle = world.create(Body::new(BodyTypes::Static, Shapes::sphere(0.3))).handle();
+		let transforms = world.channel::<TransformationUpdate>();
+		transforms.send(TransformationUpdate::new(wall, Transform::from_position(Point::new(5.0, 0.0, 0.0))));
+		transforms.send(TransformationUpdate::new(character, Transform::identity()));
+		let along = |y: f32| RayQuery::segment(Point::new(1.0, y, 0.0), Point::new(10.0, y, 0.0)).expect("a segment");
+		// A ball stops its radius short of the wall's face.
+		let ball = world.create(along(0.0).with_radius(0.25)).handle();
+		// A ball passing just above the wall's top edge still grazes it, where a point would pass.
+		let graze = world.create(along(1.2).with_radius(0.25)).handle();
+		let point = world.create(along(1.2)).handle();
+		// A query from inside the character meets it, unless it ignores it.
+		let from_inside = RayQuery::segment(Point::new(0.0, 0.0, 0.0), Point::new(10.0, 0.0, 0.0)).expect("a segment");
+		let met = world.create(from_inside).handle();
+		let ignored = world.create(from_inside.ignoring(character)).handle();
+		physics.step(Time::new(step, step), &mut alley);
+		physics.flush_deletions();
+
+		bus.begin_tick();
+		let mut answers = std::collections::HashMap::new();
+		while let Some(response) = responses.read() {
+			answers.insert(response.data().query(), response.data().hit());
+		}
+		let ball = answers[&ball].expect("the ball meets the wall");
+		assert_eq!(ball.body(), wall);
+		// The ball's center travels from x = 1 to x = 4 - 0.25.
+		assert!((ball.distance() - 2.75).abs() < 1e-3, "distance {}", ball.distance());
+		assert_eq!(answers[&graze].map(|hit| hit.body()), Some(wall));
+		assert_eq!(answers[&point], None);
+		let met = answers[&met].expect("the query meets the character it starts in");
+		assert_eq!((met.body(), met.distance()), (character, 0.0));
+		assert_eq!(answers[&ignored].map(|hit| hit.body()), Some(wall));
+	}
+
+	#[test]
 	fn a_cone_sensor_posts_enter_and_exit_events_without_blocking_rays_or_kinematic_motion() {
 		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
 		let world = bus.new_scope("world");

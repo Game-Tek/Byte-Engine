@@ -1024,22 +1024,28 @@ fn detect_contacts(
 	});
 }
 
-/// Returns where the ray of `query` first meets one of `bodies` within its length, sleeping ones included.
+/// Returns where the ray of `query` first meets one of `bodies` within its length, sleeping ones included, skipping
+/// sensors and the body the query ignores.
 ///
 /// Every body is tested in turn. Each hit shortens how far the ray reaches, so the bodies whose bounds it no longer
-/// reaches are passed over without casting against their shapes.
+/// reaches are passed over without casting against their shapes. A query with a radius sweeps a ball, which meets a
+/// body where a point meets the body grown by that radius, so both the bounds and the shape grow by it.
 fn first_hit(bodies: &StableVec<PhysicsBody>, query: &RayQuery) -> Option<RayHit> {
 	let ray = query.ray();
+	let radius = query.radius();
+	let grow = Vector::new(radius, radius, radius);
 	let mut nearest = None;
 	let mut reach = query.max_distance();
 	for body in bodies.iter() {
-		if body.body_type == BodyTypes::Sensor {
+		if body.body_type == BodyTypes::Sensor || query.ignored() == Some(body.handle) {
 			continue;
 		}
-		if !ray_aabb_intersection(&ray, &body.bounds()).is_some_and(|entry| entry <= reach) {
+		let bounds = body.bounds();
+		let bounds = AABB::new(bounds.min() - grow, bounds.max() + grow);
+		if !ray_aabb_intersection(&ray, &bounds).is_some_and(|entry| entry <= reach) {
 			continue;
 		}
-		if let Some((distance, normal)) = body.ray_cast(&ray, reach) {
+		if let Some((distance, normal)) = body.ray_cast(&ray, reach, radius) {
 			reach = distance;
 			nearest = Some(RayHit::new(body.handle, &ray, distance, normal));
 		}

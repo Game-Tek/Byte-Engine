@@ -18,6 +18,7 @@ use std::{
 use utils::r#async::FusedFuture;
 
 use super::UiPoll;
+use crate::core::execution::tasks::lent_state;
 
 /// The `Source` trait lets a UI component wait for a value that changes outside it.
 ///
@@ -46,7 +47,7 @@ impl<C: 'static, T: PartialEq + 'static, F: FnMut(&C) -> T> Source<C> for Polled
 	type Value = T;
 
 	fn poll_update(&mut self, latest: &mut Option<T>, cx: &mut Context<'_>) -> Poll<()> {
-		let value = (self.0)(UiPoll::<C>::from_context(cx).read_context());
+		let value = (self.0)(lent_state::<UiPoll<C>>(cx).read_context());
 		if latest.as_ref() == Some(&value) {
 			return Poll::Pending;
 		}

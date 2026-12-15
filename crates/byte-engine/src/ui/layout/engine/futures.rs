@@ -3,6 +3,7 @@
 use std::sync::mpsc::Sender;
 
 use super::*;
+use crate::core::execution::tasks::lent_state;
 use crate::ui::animation::{Animatable, Animation, Ending, Motion, Values};
 
 /// The `Read` struct reads one value from the engine's runtime while its task is polled.
@@ -21,7 +22,7 @@ impl<C: 'static, T> Future for Read<C, T> {
 	type Output = T;
 
 	fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-		Poll::Ready((self.read)(&UiPoll::<C>::from_context(cx).runtime, self.target))
+		Poll::Ready((self.read)(&lent_state::<UiPoll<C>>(cx).runtime, self.target))
 	}
 }
 
@@ -42,7 +43,7 @@ impl<C: 'static, F: FnOnce(&mut C) -> T, T> Future for With<C, F> {
 		let read = self.read.take().expect(
 			"A UI context read was polled after it completed. The most likely cause is polling a finished future again.",
 		);
-		let poll = UiPoll::<C>::from_context(cx);
+		let poll = lent_state::<UiPoll<C>>(cx);
 		// The closure may change the context, so polled values read it again.
 		poll.written = true;
 		Poll::Ready(read(&mut poll.ctx))
@@ -71,7 +72,7 @@ impl<C: 'static> Future for RenderFuture<C> {
 		if self.complete {
 			return Poll::Pending;
 		}
-		let access = UiPoll::<C>::from_context(cx);
+		let access = lent_state::<UiPoll<C>>(cx);
 		let (task, poll) = access.current();
 		let runtime = &mut access.runtime;
 		let (token, seen) = *self.wait.get_or_insert_with(|| runtime.start_frame_wait(task, poll));
@@ -308,7 +309,7 @@ where
 		}
 		if !this.started {
 			this.started = true;
-			let poll = UiPoll::<C>::from_context(cx);
+			let poll = lent_state::<UiPoll<C>>(cx);
 			// The end of a run interrupted earlier lands before this run's start.
 			poll.apply_commands();
 			this.end.arm(&poll.sender);
@@ -327,7 +328,7 @@ where
 				return Poll::Pending;
 			};
 			this.render = None;
-			let poll = UiPoll::<C>::from_context(cx);
+			let poll = lent_state::<UiPoll<C>>(cx);
 			poll.apply_commands();
 			advance(this.animation, frame_time, poll.runtime.motion);
 			if this.write(poll) {
@@ -431,7 +432,7 @@ where
 		if self.complete {
 			return Poll::Pending;
 		}
-		let access = UiPoll::<C>::from_context(cx);
+		let access = lent_state::<UiPoll<C>>(cx);
 		let (task, poll) = access.current();
 		if let Some(current) = Follows::<T>::current(&access.runtime, self.target)
 			&& current != self.known
@@ -501,7 +502,7 @@ where
 		if self.complete {
 			return Poll::Pending;
 		}
-		let access = UiPoll::<C>::from_context(cx);
+		let access = lent_state::<UiPoll<C>>(cx);
 		let (task, poll) = access.current();
 		if let Some(input) = access.runtime.take_event::<E>(task, self.target, self.filter) {
 			self.complete = true;

@@ -3,6 +3,7 @@
 use std::{marker::PhantomData, sync::mpsc::Sender};
 
 use super::*;
+use crate::core::execution::tasks::lent_state;
 use crate::ui::animation::{Animatable, Animation, Motion, Values};
 
 /// The `AnimationHandle` struct is an animation the engine moves on every frame until it settles, for a component to
@@ -107,7 +108,7 @@ impl<C: 'static, V: Animatable + 'static, M: Motion + 'static> Future for Animat
 		if self.complete {
 			return Poll::Pending;
 		}
-		let poll = UiPoll::<C>::from_context(cx);
+		let poll = lent_state::<UiPoll<C>>(cx);
 		let (task, _) = poll.current();
 		let (slot, ticks, waiting) = poll.runtime.animation_slot::<V, M>(self.id);
 		let done = match &mut self.moved {

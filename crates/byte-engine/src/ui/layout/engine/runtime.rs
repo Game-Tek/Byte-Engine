@@ -1,37 +1,25 @@
 //! Task scheduling, event delivery, focus, and retained runtime state.
 
-#![expect(
-	clippy::disallowed_types,
-	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
-)]
-
-use std::{
-	any::Any,
-	sync::atomic::{AtomicBool, Ordering},
-	time::Instant,
-};
+use std::{any::Any, time::Instant};
 
 use smallvec::SmallVec;
 
 use super::*;
+pub(super) use crate::core::execution::tasks::TaskId;
 use crate::{
 	accessibility::MotionPreference,
+	core::execution::tasks::{BoxedTask, Scheduler},
 	ui::animation::{Animatable, Animation, Motion, Values},
 };
 
-pub(super) type BoxedUiFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
-
-/// The `UiTask` struct keeps one spawned component alive until its future completes or its owning scope is removed.
+/// The `UiTask` struct is what the runtime keeps for one spawned component beside its future in the [`Scheduler`]:
+/// the scope that ends it and the waits its futures registered.
 ///
-/// The task also owns the waits its futures registered. A wait stays registered only while the task keeps polling
-/// the future that made it: after each poll, [`Runtime::poll_ready_tasks`] drops the waits that poll did not
-/// register again. See [`UiPoll`] for how a wait future reaches its task.
+/// A wait stays registered only while the task keeps polling the future that made it: after each poll,
+/// [`poll_ready_tasks`] drops the waits that poll did not register again. See [`UiPoll`] for how a wait future
+/// reaches its task.
 #[derive(Default)]
-pub(super) struct UiTask {
-	/// Empty while the task is being polled.
-	pub(super) future: Option<BoxedUiFuture>,
-	/// Reused across polls; its queued flag coalesces concurrent wake requests.
-	pub(super) waker: Option<Arc<TaskWaker>>,
+pub(crate) struct UiTask {
 	pub(super) owner: ScopeId,
 	/// The path the task was declared at, so removing an element it was declared under ends it.
 	pub(super) path: u64,
@@ -51,9 +39,8 @@ pub(super) struct UiTask {
 }
 
 impl UiTask {
-	/// Empties an ended task's storage, keeping its capacity and waker for the next spawned task.
+	/// Empties an ended task's storage, keeping its capacity for the next spawned task.
 	fn clear(&mut self) {
-		self.future = None;
 		self.events.clear();
 		self.keys.clear();
 		self.text_edits.clear();
@@ -62,13 +49,6 @@ impl UiTask {
 		self.extent_waits.clear();
 		self.read_wait = None;
 		self.focus_wait = None;
-	}
-
-	/// Wakes the task so the next [`Runtime::poll_ready_tasks`] polls it.
-	pub(super) fn wake(&self) {
-		if let Some(waker) = &self.waker {
-			Wake::wake_by_ref(waker);
-		}
 	}
 
 	/// Drops every wait the poll numbered `poll` did not register again.
@@ -263,9 +243,6 @@ pub(super) struct FrameWait {
 	pub(super) polled: u64,
 }
 
-/// Task slots are reused, so a handle from a removed task finds nothing instead of its successor.
-pub(super) type TaskId = StableVecHandle;
-
 /// The `ScopeId` struct identifies one mounted scope so the tasks spawned inside it end with it.
 ///
 /// Scope paths can repeat between live mounts, so ownership uses this identity instead,
@@ -292,16 +269,12 @@ pub(super) fn sanitize_opacity(opacity: f32) -> f32 {
 }
 
 pub struct Runtime {
-	pub(super) tasks: StableVec<UiTask>,
-	/// Ended tasks whose storage and waker the next spawned tasks reuse, so a screen that opens again allocates none.
-	spare_tasks: Vec<UiTask>,
+	/// The mounted components' tasks, which reuse an ended task's storage and waker, so a screen that opens again
+	/// allocates none.
+	pub(super) tasks: Scheduler<UiTask>,
 	/// Reused by [`Self::end_tasks`] to collect the tasks it ends.
 	ending: Vec<TaskId>,
 	next_scope: std::num::NonZeroU64,
-	/// Shared with every [`TaskWaker`] so a wake from any thread schedules its task.
-	pub(super) wakes: Arc<WakeQueue>,
-	/// Numbers task polls so a wait can tell whether the current poll registered it.
-	polls: u64,
 	/// Hands every [`RenderFuture`] a distinct [`FrameWait::token`].
 	next_frame_token: u64,
 	/// Each layer's focused element, at most one per layer; see [`Focus`].
@@ -392,101 +365,7 @@ impl Published {
 	}
 }
 
-/// The `WakeQueue` struct lets task wakers schedule polls without reaching into the runtime.
-///
-/// [`Wake`] requires an [`Arc`], so the runtime and its [`TaskWaker`]s share this queue.
-pub(super) struct WakeQueue {
-	pub(super) ready: Mutex<VecDeque<TaskId>>,
-	/// Runs the tick that polls woken tasks; see [`super::Engine::set_waker`].
-	pub(super) host: Mutex<Option<Waker>>,
-}
-
-/// The `TaskWaker` struct keeps a live task scheduled at most once between polls.
-pub(super) struct TaskWaker {
-	pub(super) task: TaskId,
-	pub(super) queued: AtomicBool,
-	queue: Arc<WakeQueue>,
-}
-
-impl Wake for TaskWaker {
-	fn wake(self: Arc<Self>) {
-		self.wake_by_ref();
-	}
-
-	fn wake_by_ref(self: &Arc<Self>) {
-		if !self.queued.swap(true, Ordering::AcqRel) {
-			self.queue.ready.lock().push_back(self.task);
-			// A wake from another thread must reach the host so the task is polled in its next tick.
-			if let Some(host) = self.queue.host.lock().as_ref() {
-				host.wake_by_ref();
-			}
-		}
-	}
-}
-
-/// The `ReadyTask` struct is one woken task taken out of its runtime while it is polled, so the poll can lend the
-/// whole engine state to its future.
-pub(super) struct ReadyTask {
-	pub(super) id: TaskId,
-	/// The number of this poll, which the waits the poll registers carry.
-	pub(super) poll: u64,
-	pub(super) future: BoxedUiFuture,
-	pub(super) waker: Waker,
-}
-
 impl Runtime {
-	/// Takes the next woken task out for its poll, skipping wakes left by tasks that ended, or returns `None` once
-	/// no task is waiting. Next, poll its future and hand it back with [`Self::end_poll`].
-	pub(super) fn take_ready(&mut self) -> Option<ReadyTask> {
-		loop {
-			let id = self.wakes.ready.lock().pop_front()?;
-			self.polls += 1;
-			// Generational handles reject wakes left by removed tasks.
-			let Some(task) = self.tasks.get_mut(id) else { continue };
-			let Some(future) = task.future.take() else { continue };
-			let waker = task
-				.waker
-				.as_ref()
-				.expect("A running UI task has no waker. The task was not started by its runtime.");
-			// Acquire preceding wakes, then clear before polling so a new wake schedules another poll.
-			waker.queued.swap(false, Ordering::AcqRel);
-			return Some(ReadyTask {
-				id,
-				poll: self.polls,
-				future,
-				waker: Waker::from(Arc::clone(waker)),
-			});
-		}
-	}
-
-	/// Hands a polled task back: it ends when its future completed, and otherwise keeps its future and only the
-	/// waits this poll registered, which cancels the waits of futures it dropped or stopped polling.
-	pub(super) fn end_poll(&mut self, id: TaskId, poll: u64, future: BoxedUiFuture, result: Poll<()>) {
-		match result {
-			Poll::Ready(()) => {
-				drop(future);
-				self.recycle(id);
-			}
-			Poll::Pending => {
-				if let Some(task) = self.tasks.get_mut(id) {
-					task.keep_waits_from(poll);
-					task.future = Some(future);
-				}
-			}
-		}
-	}
-
-	/// Ends every task and forgets their wakes, as the engine does when it is dropped.
-	pub(super) fn end_all_tasks(&mut self) {
-		self.wakes.ready.lock().clear();
-		drop(std::mem::take(&mut self.tasks));
-	}
-
-	/// Sets the waker that runs the host's tick, which a wake from another thread reaches.
-	pub(super) fn set_host_waker(&self, waker: Waker) {
-		*self.wakes.host.lock() = Some(waker);
-	}
-
 	/// Adds an animation for the engine to tick and returns its id.
 	pub(super) fn add_animation(&mut self, animated: Animated) -> AnimationId {
 		self.animations.push(animated)
@@ -509,9 +388,7 @@ impl Runtime {
 			animated.ticks += 1;
 			for task in animated.waiting.drain(..) {
 				// A task that ended since it waited is gone; generational handles find nothing.
-				if let Some(task) = self.tasks.get(task) {
-					task.wake();
-				}
+				self.tasks.wake(task);
 			}
 		}
 	}
@@ -520,15 +397,9 @@ impl Runtime {
 		// Most screens start a handful of components together. Reserve their scheduler storage once.
 		const TASK_CAPACITY: usize = 16;
 		Self {
-			tasks: StableVec::with_capacity(TASK_CAPACITY),
-			spare_tasks: Vec::new(),
+			tasks: Scheduler::with_capacity(TASK_CAPACITY),
 			ending: Vec::new(),
 			next_scope: ScopeId::ROOT.0,
-			wakes: Arc::new(WakeQueue {
-				ready: Mutex::new(VecDeque::with_capacity(TASK_CAPACITY)),
-				host: Mutex::new(None),
-			}),
-			polls: 0,
 			next_frame_token: 0,
 			focus: Vec::new(),
 			geometry: utils::hash::HashMap::default(),
@@ -544,14 +415,14 @@ impl Runtime {
 
 	/// Reports whether a component waits for the next frame or to be polled, or an animation moves.
 	pub(super) fn needs_tick(&self) -> bool {
-		self.tasks.iter().any(|task| !task.frame_waits.is_empty()) || !self.wakes.ready.lock().is_empty() || self.animating()
+		self.tasks.iter().any(|(_, task)| !task.frame_waits.is_empty()) || self.tasks.has_ready() || self.animating()
 	}
 
 	/// Returns the earliest deadline a pending UI timer waits for.
 	pub(super) fn next_deadline(&self) -> Option<Instant> {
 		self.tasks
 			.iter()
-			.flat_map(|task| task.timer_waits.iter().map(|wait| wait.key))
+			.flat_map(|(_, task)| task.timer_waits.iter().map(|wait| wait.key))
 			.min()
 	}
 
@@ -565,38 +436,18 @@ impl Runtime {
 	}
 
 	/// Starts a task owned by `owner` and declared at `path`, and schedules its first poll.
-	///
-	/// The task reuses the storage of an ended one when there is one, and its waker too when nothing else holds it.
-	pub(super) fn spawn(&mut self, owner: ScopeId, path: u64, future: BoxedUiFuture) {
-		let mut task = self.spare_tasks.pop().unwrap_or_default();
-		task.future = Some(future);
-		task.owner = owner;
-		task.path = path;
-		let id = self.tasks.push(task);
-		let task = self.tasks.get_mut(id).expect("A UI task was removed while it was spawned.");
-		// The waker names its task, so it is set once the task has a slot. A waker something else still holds could
-		// wake the new task for the old one, so only a uniquely held one is renamed.
-		match task.waker.as_mut().and_then(Arc::get_mut) {
-			Some(waker) => {
-				waker.task = id;
-				*waker.queued.get_mut() = false;
-			}
-			None => {
-				task.waker = Some(Arc::new(TaskWaker {
-					task: id,
-					queue: Arc::clone(&self.wakes),
-					queued: AtomicBool::new(false),
-				}))
-			}
-		}
-		task.wake();
+	pub(super) fn spawn(&mut self, owner: ScopeId, path: u64, future: BoxedTask) {
+		self.tasks.spawn(future, |task| {
+			task.owner = owner;
+			task.path = path;
+		});
 	}
 
-	/// Removes a task that ended and keeps its storage for the next spawned task.
-	fn recycle(&mut self, id: TaskId) {
-		if let Some(mut task) = self.tasks.remove(id) {
+	/// Ends a task, dropping its future, and keeps its storage for the next spawned task.
+	pub(super) fn recycle(&mut self, id: TaskId) {
+		if let Some(mut task) = self.tasks.end(id) {
 			task.clear();
-			self.spare_tasks.push(task);
+			self.tasks.recycle(task);
 		}
 	}
 
@@ -606,7 +457,7 @@ impl Runtime {
 	/// [`UiPoll::apply_commands`].
 	pub(super) fn end_tasks(&mut self, select: impl Fn(&UiTask) -> bool) {
 		let mut ending = std::mem::take(&mut self.ending);
-		ending.extend(self.tasks.handled_iter().filter(|(_, task)| select(task)).map(|(id, _)| id));
+		ending.extend(self.tasks.iter().filter(|(_, task)| select(task)).map(|(id, _)| id));
 		for id in ending.drain(..) {
 			self.recycle(id);
 		}
@@ -618,21 +469,16 @@ impl Runtime {
 		self.frame += 1;
 		self.frame_time = self.clock.tick();
 		self.wake_due_timers(Instant::now());
-
-		for task in self.tasks.iter().filter(|task| !task.frame_waits.is_empty()) {
-			task.wake();
-		}
+		self.tasks.wake_each(|task| !task.frame_waits.is_empty());
 	}
 
 	/// Wakes every task with a UI timer that is due at `now`.
 	pub(super) fn wake_due_timers(&mut self, now: Instant) {
-		for task in self.tasks.iter_mut() {
+		self.tasks.wake_each(|task| {
 			let waiting = task.timer_waits.len();
 			task.timer_waits.retain(|wait| wait.key > now);
-			if task.timer_waits.len() != waiting {
-				task.wake();
-			}
-		}
+			task.timer_waits.len() != waiting
+		});
 	}
 
 	/// Starts a frame wait for a [`RenderFuture`] polled for the first time and returns its token and frame.
@@ -703,14 +549,12 @@ impl Runtime {
 
 	/// Reports whether any task waits on a polled value.
 	pub(super) fn has_readers(&self) -> bool {
-		self.tasks.iter().any(|task| task.read_wait.is_some())
+		self.tasks.iter().any(|(_, task)| task.read_wait.is_some())
 	}
 
 	/// Wakes every task that waits on a polled value, so its next poll reads the value again.
-	pub(super) fn wake_readers(&self) {
-		for task in self.tasks.iter().filter(|task| task.read_wait.is_some()) {
-			task.wake();
-		}
+	pub(super) fn wake_readers(&mut self) {
+		self.tasks.wake_each(|task| task.read_wait.is_some());
 	}
 
 	/// Registers the current poll of `task` as waiting for the extent of `target` to differ from `known`.
@@ -724,16 +568,14 @@ impl Runtime {
 	///
 	/// Call it after publishing geometry. The woken wait resolves when its task is polled later in the same
 	/// evaluation, so a component sees the new extent before the next layout.
-	pub(super) fn wake_extent_changes(&self) {
+	pub(super) fn wake_extent_changes(&mut self) {
 		let geometry = &self.geometry;
-		for task in self.tasks.iter().filter(|task| {
+		self.tasks.wake_each(|task| {
 			task.extent_waits.iter().any(|wait| {
 				let (target, known) = wait.key;
 				geometry.get(&target).is_some_and(|published| published.extent != known)
 			})
-		}) {
-			task.wake();
-		}
+		});
 	}
 
 	/// Delivers an input to every task that waits for it.
@@ -745,11 +587,7 @@ impl Runtime {
 	where
 		UiTask: Routes<E>,
 	{
-		for task in self.tasks.iter_mut() {
-			if Routes::<E>::channel(task).deliver(&input) {
-				task.wake();
-			}
-		}
+		self.tasks.wake_each(|task| Routes::<E>::channel(task).deliver(&input));
 	}
 
 	/// Takes the oldest input `task` received for `target` that `filter` selects.
@@ -817,10 +655,8 @@ impl Runtime {
 
 	/// Wakes every task that waits on an element's focus, so its next poll checks it again. Focus changes are rare, so
 	/// waking every waiter is cheaper than tracking which element each one waits on.
-	fn wake_focus_waits(&self) {
-		for task in self.tasks.iter().filter(|task| task.focus_wait.is_some()) {
-			task.wake();
-		}
+	fn wake_focus_waits(&mut self) {
+		self.tasks.wake_each(|task| task.focus_wait.is_some());
 	}
 
 	/// Replaces the published geometry with `elements`, the transformed layout; see [`Published::of`].
@@ -850,7 +686,7 @@ impl Runtime {
 			self.geometry.remove(id);
 		}
 
-		for task in self.tasks.iter_mut() {
+		for task in self.tasks.waits_mut() {
 			task.events.remove_targets(targets);
 			task.keys.remove_targets(targets);
 			task.text_edits.remove_targets(targets);

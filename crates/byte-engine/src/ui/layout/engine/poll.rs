@@ -2,31 +2,27 @@
 
 use std::{
 	sync::mpsc::{Receiver, Sender},
-	task::ContextBuilder,
 	time::Instant,
 };
 
 use super::*;
+use crate::core::execution::tasks::{self as scheduler, Lends, Scheduler, lent};
 
 /// Returns a future that runs `write` on its first poll with the engine state lent to the polling task.
 ///
 /// Declarations, edits, and structural changes are these futures, so they write straight into [`UiPoll::tree`] and
 /// [`UiPoll::runtime`]. The removals of mounts dropped earlier in the poll land first, as they happened first.
 pub(super) fn direct<C: 'static, T>(write: impl FnOnce(&mut UiPoll<C>) -> T) -> impl Future<Output = T> {
-	let mut write = Some(write);
-	std::future::poll_fn(move |cx| {
-		let write = write
-			.take()
-			.expect("A UI write was polled after it completed. The most likely cause is polling a finished future again.");
-		let poll = UiPoll::<C>::from_context(cx);
+	lent(move |poll: &mut UiPoll<C>| {
 		poll.apply_commands();
-		Poll::Ready(write(poll))
+		write(poll)
 	})
 }
 
 /// The `UiPoll` struct is the engine state a UI future reaches while its task is polled.
 ///
-/// The [`Engine`] owns it as a plain field and lends it by `&mut` to every task poll through [`TaskContext::ext`],
+/// The [`Engine`] owns it as a plain field and lends it by `&mut` to every task poll through
+/// [`std::task::Context::ext`],
 /// so no future or context keeps a handle to the engine. Wait futures such as [`RenderFuture`] and [`EventFuture`]
 /// hold only identifiers and register through it; reads such as [`Read`] and [`With`] complete from it on their first
 /// poll. Element declarations, edits, and structural changes write through it into [`Self::tree`] and
@@ -42,8 +38,6 @@ pub(crate) struct UiPoll<C> {
 	pub(super) runtime: Runtime,
 	/// The application context components read through [`Context::with`].
 	pub(super) ctx: C,
-	/// The task being polled and the number of its poll; see [`Registration::polled`]. `None` between polls.
-	pub(super) current: Option<(TaskId, u64)>,
 	/// The live elements, which declarations and edits write into while their task is polled.
 	pub(super) tree: RetainedTree,
 	/// Receives the removals that dropped mounts send; see [`MountedComponentFuture`].
@@ -54,14 +48,15 @@ pub(crate) struct UiPoll<C> {
 	pub(super) written: bool,
 }
 
-impl<C: 'static> UiPoll<C> {
-	/// Returns the poll state the engine lent to `cx`.
-	pub(crate) fn from_context<'a>(cx: &'a mut TaskContext<'_>) -> &'a mut Self {
-		cx.ext().downcast_mut::<Self>().expect(
-			"A UI future was polled outside a UI engine. The most likely cause is polling a UI future from another executor instead of awaiting it inside a mounted component.",
-		)
-	}
+impl<C: 'static> Lends for UiPoll<C> {
+	type Waits = UiTask;
 
+	fn scheduler(&mut self) -> &mut Scheduler<UiTask> {
+		&mut self.runtime.tasks
+	}
+}
+
+impl<C: 'static> UiPoll<C> {
 	/// Applies the removals dropped mounts sent so far, including the ones that applying them sends, so a direct
 	/// write lands after the changes that happened before it.
 	pub(super) fn apply_commands(&mut self) {
@@ -78,11 +73,9 @@ impl<C: 'static> UiPoll<C> {
 		self.apply_commands();
 	}
 
-	/// Returns the task being polled and the number of its poll.
+	/// Returns the task being polled and the number of its poll; see [`Registration::polled`].
 	pub(super) fn current(&self) -> (TaskId, u64) {
-		self.current.expect(
-			"A UI future was polled between task polls. The most likely cause is polling it outside its engine's task loop.",
-		)
+		self.runtime.tasks.current()
 	}
 
 	/// Registers a UI timer that wakes this task at `deadline`.
@@ -102,26 +95,21 @@ impl<C: 'static> UiPoll<C> {
 
 /// Polls every woken task, applying the removals of mounts each poll dropped before polling the next one.
 ///
-/// Each poll lends `core` to the task's futures through [`TaskContext::ext`], so their writes land during the poll;
-/// see [`UiPoll`]. After the poll, the task keeps only the waits that poll registered, which cancels the waits of
+/// Each poll lends `core` to the task's futures through [`std::task::Context::ext`], so their writes land during the
+/// poll; see [`UiPoll`]. After the poll, the task keeps only the waits that poll registered, which cancels the waits of
 /// futures it dropped or stopped polling.
 pub(super) fn poll_ready_tasks<C: 'static>(core: &mut UiPoll<C>) {
-	while let Some(ReadyTask {
-		id,
-		poll,
-		mut future,
-		waker,
-	}) = core.runtime.take_ready()
-	{
-		core.current = Some((id, poll));
-		let result = {
-			let mut cx = ContextBuilder::from_waker(&waker).ext(&mut *core).build();
-			future.as_mut().poll(&mut cx)
-		};
-		core.current = None;
-		core.runtime.end_poll(id, poll, future, result);
+	scheduler::poll_ready(core, |core, id, poll, result| {
+		match result {
+			Poll::Ready(()) => core.runtime.recycle(id),
+			Poll::Pending => {
+				if let Some(task) = core.runtime.tasks.get_mut(id) {
+					task.keep_waits_from(poll);
+				}
+			}
+		}
 		core.apply_commands();
-	}
+	});
 }
 
 /// The most rounds of polled reads one evaluation runs. Each round can change what the next one reads, so a cycle

@@ -27,17 +27,32 @@ the runtime through the poll context, so `spawn`, `spawn_on`, `now`, and
 
 ## How a poll runs
 
-The runtime keeps the futures of live tasks in a vector indexed by task slot.
-Everything the futures reach lives in one owned `TaskPoll<C>`: the clock, each
-task's waits, the ready queue, and the application's context. Each task poll
-lends `&mut TaskPoll<C>` through `ContextBuilder::ext`, and wait futures,
-`with`, and `spawn` downcast it. The lent value has to own what it holds,
-since `ext` lends a `'static` value, so a struct of borrows can't be lent.
+The runtime polls through the task scheduler in
+`crates/byte-engine/src/core/execution/tasks.rs`, which the UI engine's
+runtime shares. The scheduler owns each live task's future, its waker, and
+the number of its latest poll, plus the ready queue. Each runtime stores its
+own per-task waits in the scheduler's slots and keeps its clock and ownership
+rule outside it. Here, the per-task value is `TaskState`: the task's owner
+entity and its tick and sleep waits.
 
-`poll` pops the ready queue until it's empty. Each poll of a task gets a new
-number, which the task records as its latest poll. A task that finishes is
-removed and its future drops. A future's destructor can't reach the runtime,
-since nothing it holds points there, so drop order needs no care.
+Everything the futures reach lives in one owned `TaskPoll<C>`: the scheduler,
+the loops, and the application's context. Each task poll lends
+`&mut TaskPoll<C>` through `ContextBuilder::ext`, and wait futures, `with`,
+and `spawn` downcast it with `lent_state`. The lent value has to own what it
+holds, since `ext` lends a `'static` value, so a struct of borrows can't be
+lent. The scheduler takes a task's future out of its slot for the poll and
+puts it back afterward, so the poll can lend the slot's owner.
+
+`poll` calls the scheduler's `poll_ready`, which pops the ready queue until
+it's empty. Each poll of a task gets a new number, which the task records as
+its latest poll. After each poll, the runtime sweeps the waits of a pending
+task and ends a finished one, which drops its future. A future's destructor
+can't reach the runtime, since nothing it holds points there, so drop order
+needs no care.
+
+A change to the scheduler changes both runtimes. Keep it free of anything one
+runtime alone needs, such as a clock or a kind of wait, and run the UI tests
+with the gameplay tests.
 
 ## How waits register and cancel
 
@@ -81,10 +96,13 @@ comparisons per poll.
   A fire moves the schedule past every deadline it reached, so missed deadlines
   never fire in a burst.
 
-The runtime's tick and sleep waits wake tasks directly, without a `Waker`. Each
-task also has one for channel listeners and other futures. Its wakes go through
-a locked queue that `poll` drains, so they can come from any thread, such as
-alley lanes that send during a system's step.
+The runtime's tick and sleep waits wake tasks directly through the
+scheduler, without a `Waker`. Each task also has one for channel listeners and
+other futures. Its wakes go through a locked queue that the scheduler drains
+before each poll, so they can come from any thread, such as alley lanes that
+send during a system's step. A wake through the `Waker` also wakes the host's
+waker when the runtime set one, which the UI engine does so that a wake from
+another thread runs its next tick.
 
 ## How the macros expand
 

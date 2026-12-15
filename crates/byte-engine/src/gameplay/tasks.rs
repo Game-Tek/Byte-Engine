@@ -43,27 +43,23 @@
 //!
 //! Next, spawn the first entity behaviors with [`Runtime::spawn_on`].
 
-#![expect(
-	clippy::disallowed_types,
-	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
-)]
-
 use std::{
 	cmp::{Ordering, Reverse},
-	collections::{BinaryHeap, VecDeque},
+	collections::BinaryHeap,
 	future::Future,
 	marker::PhantomData,
 	pin::Pin,
-	sync::Arc,
-	task::{ContextBuilder, Poll, Wake, Waker},
+	task::Poll,
 };
 
 use smallvec::SmallVec;
-use utils::{StableVec, StableVecHandle, r#async::FusedFuture, hash::HashMap, sync::Mutex};
+pub use utils::r#async::select_biased;
+use utils::{r#async::FusedFuture, hash::HashMap};
 
 use crate::{
 	MediaTime,
 	core::{
+		execution::tasks::{self as scheduler, BoxedTask, Lends, Scheduler, TaskId, lent, lent_state},
 		factory::CreateMessage,
 		handle::Handle,
 		messaging::listener::{DefaultListener, Listener as _},
@@ -72,11 +68,6 @@ use crate::{
 	},
 	simulation::time::Time,
 };
-
-type BoxedTask = Pin<Box<dyn Future<Output = ()> + 'static>>;
-
-pub use utils::r#async::select_biased;
-
 pub use crate::{and, perform};
 
 /// Awaits related activities in written order, discarding their results.
@@ -175,9 +166,6 @@ macro_rules! perform {
 	};
 }
 
-/// Task slots are reused, so a wake or a wait left by an ended task finds nothing instead of its successor.
-type TaskId = StableVecHandle;
-
 /// The `Runtime` struct keeps gameplay tasks and the context they reach alive between simulation steps.
 ///
 /// The application owns one beside its other state, built on the world scope with [`Self::new`] and the context its
@@ -186,17 +174,8 @@ type TaskId = StableVecHandle;
 /// in the context through [`Self::context_mut`] between polls. Tasks run on the thread that polls, one at a time, in
 /// the order they were woken, so the same inputs replay the same way.
 pub struct Runtime<C> {
-	/// The futures of the live tasks, by slot index. They live outside [`Self::lent`] because a task's future is
-	/// polled while the rest is lent to it.
-	running: Vec<Option<Running>>,
-	/// What every task poll reaches through its context: the runtime's state and the application's context.
+	/// What every task poll reaches through its context: the tasks, their waits, and the application's context.
 	lent: TaskPoll<C>,
-	/// Receives the wakes of foreign futures, which may come from any thread.
-	remote: Arc<RemoteWakes>,
-	/// Reused to drain [`Self::remote`] without allocating.
-	woken: Vec<TaskId>,
-	/// Swapped with [`State::spawned`] so spawned futures are adopted without allocating.
-	adopting: Vec<(TaskId, BoxedTask)>,
 	deletions: DefaultListener<DeleteMessage>,
 	/// The scope whose factories [`Self::attach`] listens on.
 	world: MessageScope,
@@ -213,12 +192,11 @@ struct TaskPoll<C> {
 	context: C,
 }
 
-impl<C: 'static> TaskPoll<C> {
-	/// Returns the state the runtime lent to `cx`.
-	fn from_context<'a>(cx: &'a mut std::task::Context<'_>) -> &'a mut Self {
-		cx.ext().downcast_mut::<Self>().expect(
-			"A gameplay task future was polled outside its runtime. The most likely cause is awaiting it on another executor, or with a `Tasks` of another context type, instead of inside a task its runtime polls.",
-		)
+impl<C: 'static> Lends for TaskPoll<C> {
+	type Waits = TaskState;
+
+	fn scheduler(&mut self) -> &mut Scheduler<TaskState> {
+		&mut self.state.tasks
 	}
 }
 
@@ -263,26 +241,16 @@ where
 	}
 }
 
-/// The `Running` struct keeps one live task's future beside the waker its polls hand out.
-struct Running {
-	future: BoxedTask,
-	waker: Waker,
-}
-
 impl<C: 'static> Runtime<C> {
 	/// Creates a runtime that owns `context`, whose tasks end with the entities of `world` they were spawned on.
 	///
 	/// Next, spawn tasks through [`Self::spawn`].
 	pub fn new(world: &MessageScope, context: C) -> Self {
 		Self {
-			running: Vec::new(),
 			lent: TaskPoll {
 				state: State::new(),
 				context,
 			},
-			remote: Arc::new(RemoteWakes::default()),
-			woken: Vec::new(),
-			adopting: Vec::new(),
 			deletions: world.channel::<DeleteMessage>().listener(),
 			world: world.clone(),
 			attached: Vec::new(),
@@ -376,11 +344,7 @@ impl<C: 'static> Runtime<C> {
 
 		// Only the active loop moves; the waits on every other loop keep what they had counted.
 		let State {
-			loops,
-			active,
-			tasks,
-			ready,
-			..
+			loops, active, tasks, ..
 		} = &mut self.lent.state;
 		let active = *active;
 		let on = &mut loops[active];
@@ -389,14 +353,12 @@ impl<C: 'static> Runtime<C> {
 
 		let mut ticking = std::mem::take(&mut on.ticking);
 		for id in ticking.drain(..) {
-			let Some(task) = tasks.get_mut(id) else { continue };
-			task.listed.retain(|listed| *listed != active);
-			// Only the latest poll's waits count; the rest belong to futures the task dropped or stopped polling.
-			let poll = task.poll;
-			task.ticks.retain(|wait| wait.poll == poll);
-			if task.ticks.iter().any(|wait| wait.on == active) {
-				wake(ready, task, id);
-			}
+			tasks.wake_if(id, |task, poll| {
+				task.listed.retain(|listed| *listed != active);
+				// Only the latest poll's waits count; the rest belong to futures the task dropped or stopped polling.
+				task.ticks.retain(|wait| wait.poll == poll);
+				task.ticks.iter().any(|wait| wait.on == active)
+			});
 		}
 		on.ticking = ticking;
 
@@ -405,18 +367,18 @@ impl<C: 'static> Runtime<C> {
 			&& deadline.at <= elapsed
 		{
 			let Reverse(deadline) = on.deadlines.pop().expect("the deadline was just peeked");
-			let Some(task) = tasks.get_mut(deadline.task) else {
-				continue;
-			};
-			let Some(index) = task.sleeps.iter().position(|wait| wait.token == deadline.token) else {
-				continue;
-			};
-			if task.sleeps[index].poll == task.poll {
-				wake(ready, task, deadline.task);
-			} else {
-				task.sleeps.swap_remove(index);
-				on.sleeping -= 1;
-			}
+			let sleeping = &mut on.sleeping;
+			tasks.wake_if(deadline.task, |task, poll| {
+				let Some(index) = task.sleeps.iter().position(|wait| wait.token == deadline.token) else {
+					return false;
+				};
+				let counts = task.sleeps[index].poll == poll;
+				if !counts {
+					task.sleeps.swap_remove(index);
+					*sleeping -= 1;
+				}
+				counts
+			});
 		}
 	}
 
@@ -426,64 +388,11 @@ impl<C: 'static> Runtime<C> {
 	/// step whose root motion a character awaits.
 	pub fn poll(&mut self) {
 		self.start_attached();
-		loop {
-			self.adopt();
-
-			let state = &mut self.lent.state;
-			let Some(id) = state.ready.pop_front() else { break };
-			// Generational handles reject wakes left by ended tasks.
-			let Some(task) = state.tasks.get_mut(id) else { continue };
-			task.queued = false;
-			state.polls += 1;
-			task.poll = state.polls;
-			state.current = Some(id);
-
-			let running = self.running[id.index()]
-				.as_mut()
-				.expect("a live task's future was adopted before its first poll");
-			let result = {
-				let mut poll_context = ContextBuilder::from_waker(&running.waker).ext(&mut self.lent).build();
-				running.future.as_mut().poll(&mut poll_context)
-			};
-
-			let state = &mut self.lent.state;
-			state.current = None;
-			if result.is_ready() {
-				state.end(id);
-				self.running[id.index()] = None;
-			} else {
-				// Wait futures can't reach the runtime as they drop, so every poll sweeps the waits it left behind.
-				state.sweep(id);
-			}
-		}
-	}
-
-	/// Moves the tasks spawned since the last poll into [`Self::running`] and queues the wakes foreign futures sent.
-	fn adopt(&mut self) {
-		let state = &mut self.lent.state;
-		std::mem::swap(&mut self.adopting, &mut state.spawned);
-		for (id, future) in self.adopting.drain(..) {
-			// A task can end before its first poll when the world deletes its owner, and its future drops here.
-			if !state.tasks.contains_handle(id) {
-				continue;
-			}
-			if self.running.len() <= id.index() {
-				self.running.resize_with(id.index() + 1, || None);
-			}
-			let waker = Waker::from(Arc::new(TaskWaker {
-				task: id,
-				remote: Arc::clone(&self.remote),
-			}));
-			self.running[id.index()] = Some(Running { future, waker });
-		}
-
-		// `wake` skips tasks already queued, so repeated foreign wakes poll a task once.
-		std::mem::swap(&mut self.woken, &mut *self.remote.ready.lock());
-		for id in self.woken.drain(..) {
-			if let Some(task) = state.tasks.get_mut(id) {
-				wake(&mut state.ready, task, id);
-			}
-		}
+		scheduler::poll_ready(&mut self.lent, |lent, id, poll, result| match result {
+			Poll::Ready(()) => lent.state.end(id),
+			// Wait futures can't reach the runtime as they drop, so every poll sweeps the waits it left behind.
+			Poll::Pending => lent.state.sweep(id, poll),
+		});
 	}
 
 	/// Ends the tasks spawned on entities the world deleted.
@@ -496,9 +405,6 @@ impl<C: 'static> Runtime<C> {
 			let state = &mut self.lent.state;
 			for id in state.owned.remove(&handle).unwrap_or_default() {
 				state.end(id);
-				if let Some(slot) = self.running.get_mut(id.index()) {
-					*slot = None;
-				}
 			}
 		}
 	}
@@ -557,17 +463,6 @@ impl<C: 'static> Tasks<C> {
 	pub fn with<R>(self, read: impl FnOnce(&mut C) -> R) -> impl Future<Output = R> {
 		lent(move |lent: &mut TaskPoll<C>| read(&mut lent.context))
 	}
-}
-
-/// Returns a future that resolves on its first poll with `reach` applied to what the runtime lends the poll.
-fn lent<C: 'static, R>(reach: impl FnOnce(&mut TaskPoll<C>) -> R) -> impl Future<Output = R> {
-	let mut reach = Some(reach);
-	std::future::poll_fn(move |poll_context| {
-		let reach = reach.take().expect(
-			"A gameplay task read was polled after it completed. The most likely cause is polling a finished future again.",
-		);
-		Poll::Ready(reach(TaskPoll::<C>::from_context(poll_context)))
-	})
 }
 
 /// The index of the loop every runtime starts with; see [`Runtime::game_loop`].
@@ -688,11 +583,10 @@ impl<C: 'static> Future for Tick<C> {
 			return Poll::Pending;
 		}
 		let on = this.on;
-		let state = &mut TaskPoll::<C>::from_context(cx).state;
-		let id = state.current();
+		let state = &mut lent_state::<TaskPoll<C>>(cx).state;
+		let (id, poll) = state.tasks.current();
 		let clock = state.loops[on].clock;
 		let task = state.tasks.get_mut(id).expect("the polled task is live");
-		let poll = task.poll;
 
 		let (token, since, since_elapsed) = match this.wait {
 			Some(wait) => wait,
@@ -769,7 +663,7 @@ impl<C: 'static> Future for Sleep<C> {
 			return Poll::Pending;
 		}
 		let duration = this.duration;
-		let state = &mut TaskPoll::<C>::from_context(cx).state;
+		let state = &mut lent_state::<TaskPoll<C>>(cx).state;
 		let polled = poll_deadline(state, this.on, &mut this.wait, |elapsed| elapsed + duration);
 		this.done = polled.is_ready();
 		polled.map(|_| ())
@@ -869,7 +763,7 @@ impl<C: 'static> Future for IntervalTick<'_, C> {
 		// A period shortened right after a fire can put the next deadline at or before that fire. Waiting until time
 		// moves past the fire keeps the interval to one fire per advance.
 		let deadline = (interval.anchor + interval.period).max(interval.last + MediaTime::from_ticks(1));
-		let state = &mut TaskPoll::<C>::from_context(cx).state;
+		let state = &mut lent_state::<TaskPoll<C>>(cx).state;
 		let Poll::Ready(now) = poll_deadline(state, interval.on, &mut this.wait, |_| deadline) else {
 			return Poll::Pending;
 		};
@@ -908,10 +802,9 @@ fn poll_deadline(
 	wait: &mut Option<(u64, MediaTime)>,
 	due: impl FnOnce(MediaTime) -> MediaTime,
 ) -> Poll<MediaTime> {
-	let id = state.current();
+	let (id, poll) = state.tasks.current();
 	let elapsed = state.loops[on].clock.elapsed;
 	let task = state.tasks.get_mut(id).expect("the polled task is live");
-	let poll = task.poll;
 	let (token, deadline) = match *wait {
 		Some(wait) => wait,
 		None => {
@@ -946,8 +839,7 @@ fn poll_deadline(
 	Poll::Pending
 }
 
-/// The `State` struct is the part of the runtime its tasks' futures reach: the loops, the tasks' waits, and the queue
-/// of woken tasks.
+/// The `State` struct is the part of the runtime its tasks' futures reach: the loops and the tasks with their waits.
 ///
 /// The runtime owns it and lends it to each task poll inside [`TaskPoll`], so a task can spawn and wait from anywhere
 /// in its code.
@@ -956,18 +848,11 @@ struct State {
 	loops: SmallVec<[LoopState; 2]>,
 	/// The index of the loop [`Runtime::advance`] moves.
 	active: usize,
-	tasks: StableVec<TaskState>,
-	ready: VecDeque<TaskId>,
-	/// The task being polled. `None` between polls.
-	current: Option<TaskId>,
-	/// Numbers task polls so a wait can tell whether the latest poll of its task registered it.
-	polls: u64,
+	tasks: Scheduler<TaskState>,
 	/// Hands every tick and sleep wait a distinct token.
 	tokens: u64,
 	/// The tasks each entity owns; see [`Tasks::spawn_on`].
 	owned: HashMap<Handle, SmallVec<[TaskId; 2]>>,
-	/// Spawned tasks whose futures the runtime has not taken yet.
-	spawned: Vec<(TaskId, BoxedTask)>,
 }
 
 /// The `LoopState` struct keeps one [`Loop`]'s clock and the waits on it, so an inactive loop's waits keep what they
@@ -990,32 +875,22 @@ impl State {
 		Self {
 			loops,
 			active: GAME_LOOP,
-			tasks: StableVec::default(),
-			ready: VecDeque::new(),
-			current: None,
-			polls: 0,
+			tasks: Scheduler::default(),
 			tokens: 0,
 			owned: HashMap::default(),
-			spawned: Vec::new(),
 		}
 	}
 
 	fn spawn(&mut self, owner: Option<Handle>, future: BoxedTask) {
-		let id = self.tasks.push(TaskState {
-			owner,
-			queued: true,
-			..TaskState::default()
-		});
+		let id = self.tasks.spawn(future, |task| task.owner = owner);
 		if let Some(owner) = owner {
 			self.owned.entry(owner).or_default().push(id);
 		}
-		self.ready.push_back(id);
-		self.spawned.push((id, future));
 	}
 
-	/// Forgets an ended task and removes its waits.
+	/// Ends a task, dropping its future, and removes its waits.
 	fn end(&mut self, id: TaskId) {
-		let Some(task) = self.tasks.remove(id) else { return };
+		let Some(task) = self.tasks.end(id) else { return };
 		for wait in &task.sleeps {
 			self.loops[wait.on].sleeping -= 1;
 		}
@@ -1032,14 +907,13 @@ impl State {
 		}
 	}
 
-	/// Removes the waits that the latest poll of a pending task did not register again, since they belong to futures it
-	/// dropped or stopped polling.
+	/// Removes the waits that poll `poll`, the latest of pending task `id`, did not register again, since they belong
+	/// to futures the task dropped or stopped polling.
 	///
 	/// The runtime calls it after every pending poll. A tick wait it removes has done its job: a tick first polled in
 	/// the same poll already took its time over.
-	fn sweep(&mut self, id: TaskId) {
+	fn sweep(&mut self, id: TaskId, poll: u64) {
 		let Some(task) = self.tasks.get_mut(id) else { return };
-		let poll = task.poll;
 		task.ticks.retain(|wait| wait.poll == poll);
 		let loops = &mut self.loops;
 		let mut swept = false;
@@ -1072,34 +946,17 @@ impl State {
 				.is_some_and(|task| task.sleeps.iter().any(|wait| wait.token == deadline.token))
 		});
 	}
-
-	/// Returns the task being polled.
-	fn current(&self) -> TaskId {
-		self.current.expect(
-			"A gameplay task wait was polled outside a task poll. The most likely cause is awaiting it on another executor instead of inside a task its runtime polls.",
-		)
-	}
 }
 
+/// The `TaskState` struct is what the runtime keeps per task beside its future: its owner and the waits its polls
+/// registered.
 #[derive(Default)]
 struct TaskState {
-	/// The number of the task's latest poll; see [`State::polls`].
-	poll: u64,
-	/// Whether the task is in [`State::ready`].
-	queued: bool,
 	/// The loops whose [`LoopState::ticking`] lists the task.
 	listed: SmallVec<[usize; 1]>,
 	owner: Option<Handle>,
 	ticks: SmallVec<[TickWait; 1]>,
 	sleeps: SmallVec<[SleepWait; 1]>,
-}
-
-/// Queues `task` for the next poll unless it already is.
-fn wake(ready: &mut VecDeque<TaskId>, task: &mut TaskState, id: TaskId) {
-	if !task.queued {
-		task.queued = true;
-		ready.push_back(id);
-	}
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1151,30 +1008,6 @@ impl PartialOrd for Deadline {
 impl Ord for Deadline {
 	fn cmp(&self, other: &Self) -> Ordering {
 		(self.at, self.token).cmp(&(other.at, other.token))
-	}
-}
-
-/// The `RemoteWakes` struct collects wakes of foreign futures, such as channels, which may arrive from any thread.
-#[derive(Default)]
-struct RemoteWakes {
-	ready: Mutex<Vec<TaskId>>,
-}
-
-/// The `TaskWaker` struct is the [`Waker`] a task's polls hand out, so futures such as channels can wake the task.
-///
-/// The runtime's own waits wake tasks directly; this only carries the wakes of futures that use the waker.
-struct TaskWaker {
-	task: TaskId,
-	remote: Arc<RemoteWakes>,
-}
-
-impl Wake for TaskWaker {
-	fn wake(self: Arc<Self>) {
-		self.wake_by_ref();
-	}
-
-	fn wake_by_ref(self: &Arc<Self>) {
-		self.remote.ready.lock().push(self.task);
 	}
 }
 

@@ -21,6 +21,12 @@ When you add a UI feature, follow the existing route:
 
 That path keeps UI code testable and avoids coupling application widgets directly to renderer resource ownership.
 
+Mounted components run as tasks on the task scheduler that gameplay tasks
+also use. The UI runtime keeps its own waits, such as input channels, frame
+waits, and extent waits, in the scheduler's per-task slots, and polls in the
+phases of `Engine::evaluate`. How the scheduler polls, numbers polls, and
+takes wakes from other threads is in [Gameplay tasks](/docs/develop/core/tasks#how-a-poll-runs).
+
 ## Retention and invalidation
 
 Unchanged UI must cost nothing beyond the draw calls themselves, so every stage

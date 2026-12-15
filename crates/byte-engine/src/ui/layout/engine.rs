@@ -152,7 +152,7 @@ const DRAG_THRESHOLD: f32 = 6.0;
 impl<C> Drop for Engine<C> {
 	fn drop(&mut self) {
 		// Tasks go first: their mounted scopes send cleanup to a channel nobody drains anymore.
-		self.core.runtime.end_all_tasks();
+		self.core.runtime.tasks.clear();
 	}
 }
 
@@ -254,7 +254,6 @@ impl<C: 'static> Engine<C> {
 			core: UiPoll {
 				runtime: Runtime::new(),
 				ctx,
-				current: None,
 				tree: RetainedTree::new(),
 				commands,
 				sender,
@@ -291,7 +290,7 @@ impl<C: 'static> Engine<C> {
 	/// A component woken from another thread, such as by a worker that finished loading, wakes this waker so the
 	/// host runs the tick that polls it. Pass `GraphicsApplication::waker` converted into a [`Waker`].
 	pub fn set_waker(&mut self, waker: Waker) {
-		self.core.runtime.set_host_waker(waker);
+		self.core.runtime.tasks.set_host_waker(waker);
 	}
 
 	/// Returns when this engine next needs an evaluation, or `None` when it only reacts to events.
@@ -1915,12 +1914,11 @@ use std::{
 	future::Future,
 	marker::PhantomData,
 	pin::Pin,
-	sync::Arc,
-	task::{Context as TaskContext, Poll, Wake, Waker},
+	task::{Context as TaskContext, Poll, Waker},
 };
 
 use smallvec::SmallVec;
-use utils::{RGBA, StableVec, StableVecHandle, r#async::FusedFuture, sync::Mutex};
+use utils::{RGBA, StableVec, StableVecHandle, r#async::FusedFuture};
 
 use super::{
 	ClipMask, ElementGeometry, ElementKey, Geometry, IdedElement, LayoutElement, LayoutExtent, RenderCurveElement,

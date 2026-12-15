@@ -9,6 +9,7 @@ use std::{
 use utils::r#async::FusedFuture;
 
 use super::UiPoll;
+use crate::core::execution::tasks::lent_state;
 
 /// The `WaitFuture` struct lets a mounted UI component pause until a deadline.
 ///
@@ -47,7 +48,7 @@ impl<C: 'static> Future for WaitFuture<C> {
 			return Poll::Ready(());
 		}
 
-		UiPoll::<C>::from_context(cx).wait_until(self.deadline);
+		lent_state::<UiPoll<C>>(cx).wait_until(self.deadline);
 		Poll::Pending
 	}
 }

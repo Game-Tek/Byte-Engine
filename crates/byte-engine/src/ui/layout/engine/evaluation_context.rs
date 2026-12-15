@@ -8,6 +8,7 @@ use super::{
 	timer::WaitFuture,
 	*,
 };
+use crate::core::execution::tasks::lent_state;
 use crate::ui::{
 	animation::{Animatable, Animation, Motion, Values},
 	components::{image::ImageSource, path::Path},
@@ -778,7 +779,7 @@ where
 			return Poll::Pending;
 		}
 
-		self.start(UiPoll::from_context(cx));
+		self.start(lent_state(cx));
 
 		let Some(future) = self.future.as_mut() else {
 			return Poll::Pending;
@@ -790,7 +791,7 @@ where
 				self.future = None;
 				if let Some((owner, _)) = self.scope.take() {
 					let path = self.path;
-					UiPoll::<C>::from_context(cx).apply(UiCommand::Remove {
+					lent_state::<UiPoll<C>>(cx).apply(UiCommand::Remove {
 						path,
 						owner: Some(owner),
 					});

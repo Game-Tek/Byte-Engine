@@ -354,10 +354,21 @@ impl<C: 'static> Runtime<C> {
 		let mut ticking = std::mem::take(&mut on.ticking);
 		for id in ticking.drain(..) {
 			tasks.wake_if(id, |task, poll| {
-				task.listed.retain(|listed| *listed != active);
-				// Only the latest poll's waits count; the rest belong to futures the task dropped or stopped polling.
-				task.ticks.retain(|wait| wait.poll == poll);
-				task.ticks.iter().any(|wait| wait.on == active)
+				task.unmark_listed(active);
+				// Common case: one live tick wait registered in the latest poll.
+				if task.ticks.len() == 1 {
+					let wait = &task.ticks[0];
+					if wait.poll == poll {
+						wait.on == active
+					} else {
+						task.ticks.clear();
+						false
+					}
+				} else {
+					// Only the latest poll's waits count; the rest belong to futures the task dropped or stopped polling.
+					task.ticks.retain(|wait| wait.poll == poll);
+					task.ticks.iter().any(|wait| wait.on == active)
+				}
 			});
 		}
 		on.ticking = ticking;
@@ -387,12 +398,19 @@ impl<C: 'static> Runtime<C> {
 	/// Call it after [`Self::advance`] and again after each stage whose messages tasks wait for, such as an animation
 	/// step whose root motion a character awaits.
 	pub fn poll(&mut self) {
-		self.start_attached();
-		scheduler::poll_ready(&mut self.lent, |lent, id, poll, result| match result {
-			Poll::Ready(()) => lent.state.end(id),
-			// Wait futures can't reach the runtime as they drop, so every poll sweeps the waits it left behind.
-			Poll::Pending => lent.state.sweep(id, poll),
-		});
+		if !self.attached.is_empty() {
+			self.start_attached();
+		}
+		scheduler::poll_ready(
+			&mut self.lent,
+			// Sweep stale tick waits directly on the restored slot; only fall through to `settle` when stale sleeps
+			// need loop-level `sleeping` updates and deadline compaction.
+			|task, poll| task.sweep_ticks_and_check_sleeps(poll),
+			|lent, id, poll, result| match result {
+				Poll::Ready(()) => lent.state.end(id),
+				Poll::Pending => lent.state.sweep_sleeps(id, poll),
+			},
+		);
 	}
 
 	/// Ends the tasks spawned on entities the world deleted.
@@ -586,50 +604,101 @@ impl<C: 'static> Future for Tick<C> {
 		let state = &mut lent_state::<TaskPoll<C>>(cx).state;
 		let (id, poll) = state.tasks.current();
 		let clock = state.loops[on].clock;
-		let task = state.tasks.get_mut(id).expect("the polled task is live");
 
-		let (token, since, since_elapsed) = match this.wait {
-			Some(wait) => wait,
-			None => {
-				state.tokens += 1;
-				// Take over the tick wait on the same loop of a future this task dropped in this poll, so its ticks still
-				// count.
-				let replaced = task
-					.ticks
-					.iter()
-					.enumerate()
-					.filter(|(_, wait)| wait.poll != poll && wait.on == on)
-					.min_by_key(|(_, wait)| wait.since)
-					.map(|(index, _)| index);
-				let (since, since_elapsed) = match replaced {
-					Some(index) => {
-						let wait = task.ticks.swap_remove(index);
-						(wait.since, wait.since_elapsed)
-					}
-					None => (clock.tick, clock.elapsed),
-				};
-				(state.tokens, since, since_elapsed)
+		// Fast path: an existing tick wait that has already been reached resolves without touching `StableVec`.
+		// Recording its `(poll, token)` lets the next `Tick` in this poll overwrite it in place without taking over
+		// its `since`, while `sweep_ticks_and_check_sleeps` drops it if no new `Tick` is polled.
+		if let Some((token, since, since_elapsed)) = this.wait
+			&& clock.tick > since
+		{
+			if state.resolved_tick_poll != poll {
+				state.resolved_tick_poll = poll;
+				state.resolved_tick_token = token;
+			} else {
+				let task = state.tasks.get_mut(id).expect("the polled task is live");
+				task.ticks.retain(|wait| wait.token != token);
 			}
-		};
-
-		if clock.tick > since {
-			task.ticks.retain(|wait| wait.token != token);
 			this.done = true;
 			return Poll::Ready(clock.elapsed - since_elapsed);
 		}
 
-		match task.ticks.iter_mut().find(|wait| wait.token == token) {
-			Some(wait) => wait.poll = poll,
-			None => task.ticks.push(TickWait {
+		let task = state.tasks.get_mut(id).expect("the polled task is live");
+		let resolved_token = (state.resolved_tick_poll == poll).then_some(state.resolved_tick_token);
+
+		// Common steady-state case: a fresh `Tick` polled right after the previous `Tick` resolved in the same poll.
+		if this.wait.is_none() && task.ticks.len() == 1 && resolved_token == Some(task.ticks[0].token) {
+			state.tokens += 1;
+			let token = state.tokens;
+			let wait = &mut task.ticks[0];
+			wait.on = on;
+			wait.token = token;
+			wait.since = clock.tick;
+			wait.since_elapsed = clock.elapsed;
+			wait.poll = poll;
+			if task.mark_listed(on) {
+				state.loops[on].ticking.push(id);
+			}
+			this.wait = Some((token, clock.tick, clock.elapsed));
+			return Poll::Pending;
+		}
+
+		let (is_fresh, token, since, since_elapsed) = match this.wait {
+			Some((token, since, since_elapsed)) => (false, token, since, since_elapsed),
+			None => {
+				state.tokens += 1;
+				// Take over the tick wait on the same loop of a future this task dropped in this poll, so its ticks still
+				// count. Ignore a wait that resolved earlier in this poll.
+				let (since, since_elapsed) = if task.ticks.is_empty() {
+					(clock.tick, clock.elapsed)
+				} else {
+					let replaced = task
+						.ticks
+						.iter()
+						.enumerate()
+						.filter(|(_, wait)| wait.poll != poll && wait.on == on && Some(wait.token) != resolved_token)
+						.min_by_key(|(_, wait)| wait.since)
+						.map(|(index, _)| index);
+					match replaced {
+						Some(index) => {
+							let wait = task.ticks.swap_remove(index);
+							(wait.since, wait.since_elapsed)
+						}
+						None => (clock.tick, clock.elapsed),
+					}
+				};
+				(true, state.tokens, since, since_elapsed)
+			}
+		};
+
+		if clock.tick > since {
+			if !is_fresh {
+				if task.ticks.len() == 1 && task.ticks[0].token == token {
+					task.ticks.clear();
+				} else {
+					task.ticks.retain(|wait| wait.token != token);
+				}
+			}
+			this.done = true;
+			return Poll::Ready(clock.elapsed - since_elapsed);
+		}
+
+		let already_registered = !is_fresh
+			&& if let Some(wait) = task.ticks.iter_mut().find(|wait| wait.token == token) {
+				wait.poll = poll;
+				true
+			} else {
+				false
+			};
+		if !already_registered {
+			task.ticks.push(TickWait {
 				on,
 				token,
 				since,
 				since_elapsed,
 				poll,
-			}),
+			});
 		}
-		if !task.listed.contains(&on) {
-			task.listed.push(on);
+		if task.mark_listed(on) {
 			state.loops[on].ticking.push(id);
 		}
 		this.wait = Some((token, since, since_elapsed));
@@ -805,35 +874,39 @@ fn poll_deadline(
 	let (id, poll) = state.tasks.current();
 	let elapsed = state.loops[on].clock.elapsed;
 	let task = state.tasks.get_mut(id).expect("the polled task is live");
-	let (token, deadline) = match *wait {
-		Some(wait) => wait,
+	let (is_fresh, token, deadline) = match *wait {
+		Some((token, deadline)) => (false, token, deadline),
 		None => {
 			state.tokens += 1;
-			(state.tokens, due(elapsed))
+			(true, state.tokens, due(elapsed))
 		}
 	};
 
 	if elapsed >= deadline {
-		if let Some(index) = task.sleeps.iter().position(|wait| wait.token == token) {
+		if !is_fresh && let Some(index) = task.sleeps.iter().position(|wait| wait.token == token) {
 			task.sleeps.swap_remove(index);
 			state.loops[on].sleeping -= 1;
 		}
 		return Poll::Ready(elapsed);
 	}
 
-	match task.sleeps.iter_mut().find(|wait| wait.token == token) {
-		Some(wait) => wait.poll = poll,
+	let already_registered = !is_fresh
+		&& if let Some(wait) = task.sleeps.iter_mut().find(|wait| wait.token == token) {
+			wait.poll = poll;
+			true
+		} else {
+			false
+		};
+	if !already_registered {
 		// A first poll, or a wait its task stopped polling for a while, which a sweep removed with its deadline.
-		None => {
-			task.sleeps.push(SleepWait { on, token, poll });
-			let on = &mut state.loops[on];
-			on.sleeping += 1;
-			on.deadlines.push(Reverse(Deadline {
-				at: deadline,
-				token,
-				task: id,
-			}));
-		}
+		task.sleeps.push(SleepWait { on, token, poll });
+		let on = &mut state.loops[on];
+		on.sleeping += 1;
+		on.deadlines.push(Reverse(Deadline {
+			at: deadline,
+			token,
+			task: id,
+		}));
 	}
 	*wait = Some((token, deadline));
 	Poll::Pending
@@ -851,6 +924,11 @@ struct State {
 	tasks: Scheduler<TaskState>,
 	/// Hands every tick and sleep wait a distinct token.
 	tokens: u64,
+	/// The poll number and token of a [`Tick`] wait that resolved in the current poll without being eagerly removed
+	/// from `TaskState::ticks`, so the next `Tick` in the same poll can overwrite it in place without taking over its
+	/// `since`.
+	resolved_tick_poll: u64,
+	resolved_tick_token: u64,
 	/// The tasks each entity owns; see [`Tasks::spawn_on`].
 	owned: HashMap<Handle, SmallVec<[TaskId; 2]>>,
 }
@@ -877,6 +955,8 @@ impl State {
 			active: GAME_LOOP,
 			tasks: Scheduler::default(),
 			tokens: 0,
+			resolved_tick_poll: 0,
+			resolved_tick_token: 0,
 			owned: HashMap::default(),
 		}
 	}
@@ -890,14 +970,17 @@ impl State {
 
 	/// Ends a task, dropping its future, and removes its waits.
 	fn end(&mut self, id: TaskId) {
-		let Some(task) = self.tasks.end(id) else { return };
-		for wait in &task.sleeps {
+		let Some(mut task) = self.tasks.end(id) else { return };
+		let had_sleeps = !task.sleeps.is_empty();
+		for wait in task.sleeps.drain(..) {
 			self.loops[wait.on].sleeping -= 1;
 		}
-		for on in 0..self.loops.len() {
-			self.compact_deadlines(on);
+		if had_sleeps {
+			for on in 0..self.loops.len() {
+				self.compact_deadlines(on);
+			}
 		}
-		if let Some(owner) = task.owner
+		if let Some(owner) = task.owner.take()
 			&& let Some(owned) = self.owned.get_mut(&owner)
 		{
 			owned.retain(|owned| *owned != id);
@@ -905,16 +988,14 @@ impl State {
 				self.owned.remove(&owner);
 			}
 		}
+		task.clear_listed();
+		task.ticks.clear();
+		self.tasks.recycle(task);
 	}
 
-	/// Removes the waits that poll `poll`, the latest of pending task `id`, did not register again, since they belong
-	/// to futures the task dropped or stopped polling.
-	///
-	/// The runtime calls it after every pending poll. A tick wait it removes has done its job: a tick first polled in
-	/// the same poll already took its time over.
-	fn sweep(&mut self, id: TaskId, poll: u64) {
+	/// Removes the stale sleep waits that poll `poll` did not register again and compacts affected deadline heaps.
+	fn sweep_sleeps(&mut self, id: TaskId, poll: u64) {
 		let Some(task) = self.tasks.get_mut(id) else { return };
-		task.ticks.retain(|wait| wait.poll == poll);
 		let loops = &mut self.loops;
 		let mut swept = false;
 		task.sleeps.retain(|wait| {
@@ -952,11 +1033,76 @@ impl State {
 /// registered.
 #[derive(Default)]
 struct TaskState {
-	/// The loops whose [`LoopState::ticking`] lists the task.
-	listed: SmallVec<[usize; 1]>,
+	/// Bitmask of loop indices (`< 64`) whose [`LoopState::ticking`] lists this task.
+	listed_mask: u64,
+	/// Overflow list for loop indices `>= 64` (never allocated in typical runtimes).
+	#[expect(
+		clippy::box_collection,
+		reason = "keeps TaskState 8 bytes instead of 24 bytes for the <64-loop common case"
+	)]
+	listed_extra: Option<Box<Vec<usize>>>,
 	owner: Option<Handle>,
 	ticks: SmallVec<[TickWait; 1]>,
 	sleeps: SmallVec<[SleepWait; 1]>,
+}
+
+impl TaskState {
+	/// Marks loop `on` as listing this task; returns `true` if it was not already marked.
+	#[inline]
+	fn mark_listed(&mut self, on: usize) -> bool {
+		if on < 64 {
+			let bit = 1u64 << on;
+			if (self.listed_mask & bit) != 0 {
+				return false;
+			}
+			self.listed_mask |= bit;
+			return true;
+		}
+		let extra = self.listed_extra.get_or_insert_with(|| Box::new(Vec::new()));
+		if extra.contains(&on) {
+			return false;
+		}
+		extra.push(on);
+		true
+	}
+
+	/// Clears the listed mark for loop `on`.
+	#[inline]
+	fn unmark_listed(&mut self, on: usize) {
+		if on < 64 {
+			self.listed_mask &= !(1u64 << on);
+		} else if let Some(extra) = &mut self.listed_extra {
+			extra.retain(|listed| *listed != on);
+		}
+	}
+
+	/// Clears all listed marks when recycling a task.
+	#[inline]
+	fn clear_listed(&mut self) {
+		self.listed_mask = 0;
+		if let Some(extra) = &mut self.listed_extra {
+			extra.clear();
+		}
+	}
+
+	/// Drops stale tick waits from earlier polls and reports whether any sleep wait is stale and needs loop cleanup.
+	#[inline]
+	fn sweep_ticks_and_check_sleeps(&mut self, poll: u64) -> bool {
+		if self.ticks.len() == 1 {
+			if self.ticks[0].poll != poll {
+				self.ticks.clear();
+			}
+		} else if !self.ticks.is_empty() {
+			self.ticks.retain(|wait| wait.poll == poll);
+		}
+		if self.sleeps.is_empty() {
+			false
+		} else if self.sleeps.len() == 1 {
+			self.sleeps[0].poll != poll
+		} else {
+			self.sleeps.iter().any(|wait| wait.poll != poll)
+		}
+	}
 }
 
 #[derive(Clone, Copy, Default)]

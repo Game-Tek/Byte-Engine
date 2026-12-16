@@ -1287,17 +1287,24 @@ where
 	#[cold]
 	#[inline(never)]
 	fn wake_waiters(&self) {
-		let wakers = {
+		let mut wakers = {
 			let mut waiters = self.waiters.lock();
 			self.waiting.store(false, Ordering::Relaxed);
 			self.wakes.fetch_add(1, Ordering::Release);
 			// The wake count changed, so every slot index handed out so far is spent.
 			waiters.free.clear();
-			std::mem::take(&mut waiters.slots)
+			let mut taken = std::mem::take(&mut waiters.spare);
+			std::mem::swap(&mut waiters.slots, &mut taken);
+			taken
 		};
 		// Woken outside the lock, since a waker may run code that reaches this route again.
-		for waker in wakers.into_iter().flatten() {
+		for waker in wakers.drain(..).flatten() {
 			waker.wake();
+		}
+		// Return the cleared buffer so the next broadcast reuses its capacity without reallocating.
+		let mut waiters = self.waiters.lock();
+		if wakers.capacity() > waiters.spare.capacity() {
+			waiters.spare = wakers;
 		}
 	}
 
@@ -1317,9 +1324,16 @@ where
 		let mut waiters = self.waiters.lock();
 		// A wake that ran since the load above took the earlier waiters, so register under the count it left.
 		let current = self.wakes.load(Ordering::Relaxed);
-		if let Some(known) = registered.as_mut().filter(|known| known.wakes == current) {
-			waiters.slots[known.slot as usize] = Some(waker.clone());
-			known.waker.clone_from(waker);
+		if let Some(known) = registered.as_mut() {
+			if known.wakes == current {
+				waiters.slots[known.slot as usize] = Some(waker.clone());
+			} else {
+				known.slot = waiters.insert(waker.clone());
+				known.wakes = current;
+			}
+			if !known.waker.will_wake(waker) {
+				known.waker.clone_from(waker);
+			}
 		} else {
 			let slot = waiters.insert(waker.clone());
 			*registered = Some(Registration {
@@ -1328,11 +1342,17 @@ where
 				waker: waker.clone(),
 			});
 		}
-		self.waiting.store(true, Ordering::SeqCst);
+		let was_waiting = self.waiting.load(Ordering::Relaxed);
+		if !was_waiting {
+			self.waiting.store(true, Ordering::SeqCst);
+		}
 		drop(waiters);
-		// Pairs with the stamp and flag in `publish`: either that send sees the flag, or the caller's next read sees
-		// its message.
-		fence(Ordering::SeqCst);
+		if !was_waiting {
+			// Pairs with the stamp and flag in `publish`: either that send sees the flag, or the caller's next read
+			// sees its message. When `was_waiting` was already true under `waiters`, the earlier store and unlock
+			// already establish that ordering before our lock acquisition.
+			fence(Ordering::SeqCst);
+		}
 	}
 
 	/// Withdraws `registered`, so a listener that stops waiting leaves no waker behind for the next send to wake.
@@ -1688,6 +1708,8 @@ struct Waiters {
 	/// One slot per registration since the last wake. A withdrawn registration leaves `None` until a later one
 	/// reuses it, so the slots never outnumber the listeners that waited at once.
 	slots: Vec<Option<Waker>>,
+	/// Reused across wakes so `slots` keeps its allocated capacity across broadcasts.
+	spare: Vec<Option<Waker>>,
 	/// The withdrawn slots, reused before the slots grow.
 	free: Vec<u32>,
 }

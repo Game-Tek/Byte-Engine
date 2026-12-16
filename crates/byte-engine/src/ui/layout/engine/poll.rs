@@ -99,17 +99,19 @@ impl<C: 'static> UiPoll<C> {
 /// poll; see [`UiPoll`]. After the poll, the task keeps only the waits that poll registered, which cancels the waits of
 /// futures it dropped or stopped polling.
 pub(super) fn poll_ready_tasks<C: 'static>(core: &mut UiPoll<C>) {
-	scheduler::poll_ready(core, |core, id, poll, result| {
-		match result {
-			Poll::Ready(()) => core.runtime.recycle(id),
-			Poll::Pending => {
-				if let Some(task) = core.runtime.tasks.get_mut(id) {
-					task.keep_waits_from(poll);
-				}
+	scheduler::poll_ready(
+		core,
+		|task, poll| {
+			task.keep_waits_from(poll);
+			true
+		},
+		|core, id, _poll, result| {
+			if result.is_ready() {
+				core.runtime.recycle(id);
 			}
-		}
-		core.apply_commands();
-	});
+			core.apply_commands();
+		},
+	);
 }
 
 /// The most rounds of polled reads one evaluation runs. Each round can change what the next one reads, so a cycle

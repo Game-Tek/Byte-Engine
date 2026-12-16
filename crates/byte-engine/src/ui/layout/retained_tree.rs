@@ -497,8 +497,6 @@ impl RetainedTree {
 			.map(|index| self.elements[index].id)
 	}
 
-	/// Returns the nearest hit-testable visual ancestor of `id`, such as the well around a text field: the surface a
-	/// press on the element's surroundings lands on, which keeps the element's focus.
 	/// Reports whether `id` is a container a directional move or kept focus can give focus to now. The flag changes
 	/// neither layout nor drawing, so it's read from the tree rather than the last layout.
 	pub(super) fn is_focusable(&self, id: Id) -> bool {
@@ -507,6 +505,8 @@ impl RetainedTree {
 		)
 	}
 
+	/// Returns the nearest hit-testable visual ancestor of `id`, such as the well around a text field: the surface a
+	/// press on the element's surroundings lands on, which keeps the element's focus.
 	pub(super) fn holder_of(&self, id: Id) -> Option<Id> {
 		let parent = self.parent(*self.element_indices.get(&id)?)?;
 		self.lineage(parent)

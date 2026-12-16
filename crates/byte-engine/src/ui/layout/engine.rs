@@ -896,16 +896,10 @@ impl<C: 'static> Engine<C> {
 		};
 		let tree = &self.core.tree;
 		let runtime = &mut self.core.runtime;
-		// An element the last layout didn't place loses focus, as a release would. Focus is rarely held, so the
-		// list stays a few entries long.
-		while let Some(unplaced) = runtime
-			.focus
-			.iter()
-			.find(|focus| !runtime.geometry.contains_key(&focus.element))
-			.map(|focus| focus.element)
-		{
-			runtime.release_focus(unplaced);
-		}
+		runtime.release_unplaced();
+		// A removed layer's memory has nothing left to hand focus to.
+		self.focus_memory
+			.retain(|memory| memory.layer.is_none_or(|layer| tree.element_indices.contains_key(&layer)));
 		let focusable = |element: &&LayoutElement| tree.is_focusable(element.id);
 		// Each layer with a placed focusable container, once. A UI has a few layers, so a scan finds repeats.
 		let layers = &mut self.focus_layers;

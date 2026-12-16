@@ -614,6 +614,16 @@ impl Runtime {
 		}
 	}
 
+	/// Takes focus from every element the last layout didn't place, as a release would.
+	pub(super) fn release_unplaced(&mut self) {
+		let before = self.focus.len();
+		let geometry = &self.geometry;
+		self.focus.retain(|focus| geometry.contains_key(&focus.element));
+		if self.focus.len() != before {
+			self.wake_focus_waits();
+		}
+	}
+
 	/// Returns the focused element of `layer`, if it has one.
 	pub(super) fn focused_in(&self, layer: Option<Id>) -> Option<Id> {
 		self.focus

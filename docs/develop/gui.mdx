@@ -508,6 +508,17 @@ implements Android's `FocusFinder` rules with their constants (13 for the
 weighted major axis), so leave the engine to choose the source, the candidates,
 and the layer.
 
+`Engine::keep_focus` runs last, after keys route, so input queued this
+evaluation still reaches the element it was meant for. It releases focused
+elements the layout didn't place, then gives each layer that has a placed
+focusable container and no kept focused element the container
+`navigation::closest` picks: the one nearest the center the focused element had.
+`Engine::focus_memory` keeps that center, and whether the element was a
+focusable container, from the last evaluation that placed it, since a removed
+element no longer has a box to measure. A press never releases a focusable
+container's focus, so a click on empty space doesn't leave a gamepad with
+nothing to move from.
+
 `Engine::update_key_state` also queues the Enter key's edges as accepts, and
 `Engine::route_accepts` replays them after the moves and before keys: a press
 marks the focused element, and the release pushes `Events::Actuated` to it only
@@ -524,6 +535,9 @@ engine's input surface to keys, the pointer, and moves.
 - A focus wait never asks for a tick by itself.
 - A directional move never leaves the source's layer, and with nothing focused
   it starts in the frontmost layer that has a focusable container.
+- A layer with a placed focusable container ends every evaluation with a placed
+  focused element. A focused element that was never a focusable container,
+  such as a text field, keeps its focus.
 - An Enter accept actuates only the element focused from its press to its
   release, once per press however often the key repeats, and moves queued with
   it apply first.
@@ -534,6 +548,8 @@ and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
 these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
 and `directional_moves_stay_in_the_focused_layer` guard the moves, and
 `enter_actuates_the_element_focused_from_press_to_release` guards accepts.
+`kept_focus_hands_focus_to_the_nearest_focusable_container` and
+`a_press_keeps_a_focusable_containers_focus` guard kept focus.
 
 ## Drawing
 

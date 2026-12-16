@@ -331,9 +331,8 @@ fn moved(
 	engine.ctx().last().copied()
 }
 
-/// With nothing focused a move focuses the first focusable container; after that each move goes to the nearest
-/// focusable container in line with the focused one, skips containers that aren't focusable, and stays put when
-/// nothing lies that way.
+/// Kept focus starts on the first focusable container; each move goes to the nearest focusable container in line
+/// with the focused one, skips containers that aren't focusable, and stays put when nothing lies that way.
 #[test]
 pub(super) fn directional_moves_go_to_the_nearest_focusable_container_in_line() {
 	let frame_allocator = bumpalo::Bump::new();
@@ -359,11 +358,7 @@ pub(super) fn directional_moves_go_to_the_nearest_focusable_container_in_line() 
 	});
 	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
 
-	assert_eq!(
-		moved(&mut engine, Direction::Down, &frame_allocator),
-		Some("feature"),
-		"nothing focused: the first"
-	);
+	assert_eq!(engine.ctx().last().copied(), Some("feature"), "kept focus: the first");
 	assert_eq!(
 		moved(&mut engine, Direction::Down, &frame_allocator),
 		Some("calendar"),
@@ -382,7 +377,7 @@ pub(super) fn directional_moves_go_to_the_nearest_focusable_container_in_line() 
 	assert_eq!(engine.ctx().len(), before, "nothing above: focus stays");
 }
 
-/// Moves stay inside the focused element's layer, and with nothing focused they start in the frontmost layer.
+/// Moves stay inside the focused element's layer, which keys reach: the frontmost one with a focused element.
 #[test]
 pub(super) fn directional_moves_stay_in_the_focused_layer() {
 	let frame_allocator = bumpalo::Bump::new();
@@ -406,11 +401,7 @@ pub(super) fn directional_moves_stay_in_the_focused_layer() {
 	});
 	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
 
-	assert_eq!(
-		moved(&mut engine, Direction::Right, &frame_allocator),
-		Some("confirm"),
-		"the frontmost layer's first"
-	);
+	assert_eq!(engine.ctx().as_slice(), ["play", "confirm"], "kept focus: each layer's first");
 	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("cancel"));
 	let before = engine.ctx().len();
 	moved(&mut engine, Direction::Up, &frame_allocator);
@@ -457,8 +448,7 @@ pub(super) fn enter_actuates_the_element_focused_from_press_to_release() {
 		let _ = engine.evaluate(size, &frame_allocator);
 		engine.ctx().clone()
 	};
-	evaluate(&mut engine);
-	engine.move_focus(Direction::Right);
+	// Kept focus starts on the left tile.
 	evaluate(&mut engine);
 
 	// A press, a repeat, and the release in one evaluation actuate the focused tile once.
@@ -490,4 +480,120 @@ pub(super) fn enter_actuates_the_element_focused_from_press_to_release() {
 	engine.cancel();
 	engine.update_key_state(Key::Enter, false);
 	assert_eq!(evaluate(&mut engine), ["left", "right"]);
+}
+
+/// What a [`keyed_tile`] does when it hears Escape, which reaches it only while it's focused.
+#[derive(Clone, Copy)]
+enum OnEscape {
+	/// Removes the tile.
+	Remove,
+	/// Turns its focusable flag off.
+	Unfocusable,
+}
+
+/// Mounts a focusable container named `name` at `[x, y, width, height]` under `parent`, which appends its name to the
+/// context each time it gains focus, and does `on_escape` once when it hears Escape.
+async fn keyed_tile(
+	parent: &mut EvaluationContext<Vec<&'static str>>,
+	name: &'static str,
+	[x, y, width, height]: [u32; 4],
+	on_escape: OnEscape,
+) {
+	parent
+		.element(name)
+		.component(async move |ctx| {
+			let mut tile = ctx
+				.element("tile")
+				.container(|c| {
+					c.absolute_position(x, y)
+						.width(Sizing::pixels(width))
+						.height(Sizing::pixels(height))
+						.focusable(true)
+						.hit_testable(true)
+				})
+				.await;
+			let mut focused = false;
+			loop {
+				utils::r#async::select! {
+					now = tile.focus_change(focused) => {
+						focused = now;
+						if now {
+							ctx.with(move |log: &mut Vec<&'static str>| log.push(name)).await;
+						}
+					},
+					_ = tile.on_key(Key::Escape) => match on_escape {
+						OnEscape::Remove => {
+							tile.remove().await;
+							std::future::pending::<()>().await;
+						}
+						OnEscape::Unfocusable => tile.update_container(|c| c.focusable(false)).await,
+					},
+				}
+			}
+		})
+		.await;
+}
+
+/// Presses and releases Escape, then evaluates twice, so the tile that heard it acts and the engine answers it.
+fn escape(engine: &mut Engine<Vec<&'static str>>, frame_allocator: &bumpalo::Bump) {
+	engine.update_key_state(Key::Escape, true);
+	engine.update_key_state(Key::Escape, false);
+	let _ = engine.evaluate(Size::new(1000, 400), frame_allocator);
+	let _ = engine.evaluate(Size::new(1000, 400), frame_allocator);
+}
+
+/// A layer with focusable containers starts on the first, and a focused container that's removed or stops being
+/// focusable hands focus to the focusable container nearest where it was.
+#[test]
+pub(super) fn kept_focus_hands_focus_to_the_nearest_focusable_container() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		keyed_tile(&mut frame, "first", [0, 0, 100, 100], OnEscape::Remove).await;
+		keyed_tile(&mut frame, "second", [400, 0, 100, 100], OnEscape::Unfocusable).await;
+		keyed_tile(&mut frame, "third", [560, 0, 100, 100], OnEscape::Remove).await;
+		std::future::pending::<()>().await;
+	});
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+	assert_eq!(*engine.ctx(), ["first"], "the first in layout order");
+
+	engine.move_focus(Direction::Right);
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+	assert_eq!(engine.ctx().last().copied(), Some("second"));
+
+	// The second stops being focusable; the third is nearer to it than the first.
+	escape(&mut engine, &frame_allocator);
+	assert_eq!(engine.ctx().last().copied(), Some("third"));
+
+	// The third is removed, and the first is the only focusable container left.
+	escape(&mut engine, &frame_allocator);
+	assert_eq!(engine.ctx().last().copied(), Some("first"));
+}
+
+/// A press on empty space or another surface keeps a focusable container's focus, so a gamepad still has something to
+/// move from after a click.
+#[test]
+pub(super) fn a_press_keeps_a_focusable_containers_focus() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		focusable_tile(&mut frame, "tile", [0, 0, 100, 100]).await;
+		let _other = frame
+			.element("other")
+			.container(|c| c.absolute_position(300, 0).size(Sizing::pixels(100)).hit_testable(true))
+			.await;
+		std::future::pending::<()>().await;
+	});
+	let size = Size::new(1000, 400);
+	let _ = engine.evaluate(size, &frame_allocator);
+	for (x, y) in [(350.0, 50.0), (700.0, 300.0)] {
+		let point = UiPoint::new(x / 500.0 - 1.0, 1.0 - y / 200.0);
+		engine.pointer_pressed(point);
+		engine.pointer_released(point);
+		let _ = engine.evaluate(size, &frame_allocator);
+		let _ = engine.evaluate(size, &frame_allocator);
+	}
+	assert_eq!(*engine.ctx(), ["tile"], "focus never left, so it was never gained again");
 }

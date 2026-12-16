@@ -380,8 +380,9 @@ keys, mark each container they can reach as focusable, and send the engine a
 direction for each press. The engine picks the nearest focusable container that
 way in the focused element's layer, so a modal keeps the moves inside it.
 
-1. Turn on `focusable(true)` for each button or tile, and request focus for the
-   one the screen starts on.
+1. Turn on `focusable(true)` for each button or tile. The engine focuses the
+   first one in layout order, so request focus only for a screen that starts
+   somewhere else.
 2. Draw the focused state from `focus_change`, and act on `Events::Actuated`,
    which a click and the Enter key both raise:
 
@@ -412,7 +413,10 @@ way in the focused element's layer, so a modal keeps the moves inside it.
    The release actuates the element that was focused at the press, if it's
    still focused, as a click actuates what it presses.
 
-With nothing focused, the first move focuses the first focusable container. See
+A layer with focusable containers always keeps one focused: a click elsewhere
+doesn't take its focus, and when the focused tile is removed or stops being
+focusable, such as when a tab switch hides it, the nearest tile takes over.
+See [Kept focus](/docs/reference/gui#kept-focus) for which tile takes over,
 [Directional moves](/docs/reference/gui#directional-moves) for how the engine
 picks the next container, and [Accept](/docs/reference/gui#accept) for when
 Enter actuates.

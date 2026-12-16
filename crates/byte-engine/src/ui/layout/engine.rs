@@ -35,6 +35,11 @@ pub struct Engine<C = ()> {
 	text_edits: VecDeque<TextEdit>,
 	/// Directional focus moves queued since the last evaluation, applied in order; see [`Self::move_focus`].
 	focus_moves: VecDeque<Direction>,
+	/// Each layer's last placed focused element, its box center, and whether it was a focusable container, which
+	/// kept focus hands over from; see [Kept focus](/docs/reference/gui#kept-focus).
+	focus_memory: Vec<FocusMemory>,
+	/// Reused by kept focus to list the layers that have a placed focusable container.
+	focus_layers: Vec<Option<Id>>,
 	/// Enter presses (`true`) and releases (`false`) queued since the last evaluation, which accept the focused
 	/// element; see [Accept](/docs/reference/gui#accept).
 	accepts: VecDeque<bool>,
@@ -246,6 +251,8 @@ impl<C: 'static> Engine<C> {
 			key_presses: VecDeque::new(),
 			text_edits: VecDeque::new(),
 			focus_moves: VecDeque::new(),
+			focus_memory: Vec::new(),
+			focus_layers: Vec::new(),
 			accepts: VecDeque::new(),
 			accept_target: None,
 			input: false,
@@ -407,6 +414,7 @@ impl<C: 'static> Engine<C> {
 		self.route_focus_moves();
 		self.route_accepts();
 		self.route_focused_input();
+		self.keep_focus();
 
 		poll_ready_tasks(&mut self.core);
 		let retained = self
@@ -702,15 +710,17 @@ impl<C: 'static> Engine<C> {
 
 	/// Takes focus from the layer a press landed in, `target`'s or the base layer's when it hit nothing, unless it
 	/// landed on or inside the focused element, such as a button in a focused modal, or on the nearest hit-testable
-	/// element holding it, such as a text field's well.
+	/// element holding it, such as a text field's well, or the focused element is a focusable container, which a
+	/// gamepad needs to move from.
 	fn release_pressed_focus(&mut self, target: Option<Id>) {
 		let tree = &self.core.tree;
 		let runtime = &mut self.core.runtime;
 		let layer = target.and_then(|target| tree.layer_of(target));
 		let kept = |focused: Id| {
-			target.is_some_and(|target| {
-				Some(target) == tree.holder_of(focused) || tree.ancestors(target).any(|ancestor| ancestor == focused)
-			})
+			tree.is_focusable(focused)
+				|| target.is_some_and(|target| {
+					Some(target) == tree.holder_of(focused) || tree.ancestors(target).any(|ancestor| ancestor == focused)
+				})
 		};
 		if let Some(focused) = runtime.focused_in(layer)
 			&& !kept(focused)
@@ -835,12 +845,7 @@ impl<C: 'static> Engine<C> {
 		};
 		let tree = &self.core.tree;
 		let runtime = &mut self.core.runtime;
-		// Read from the tree as it is now: the flag changes neither layout nor drawing, so editing it re-lays nothing.
-		let focusable = |element: &&LayoutElement| {
-			tree.index_of(element).is_some_and(
-				|index| matches!(&tree.elements[index].primitive, Primitives::Container(container) if container.focusable),
-			)
-		};
+		let focusable = |element: &&LayoutElement| tree.is_focusable(element.id);
 		while let Some(direction) = self.focus_moves.pop_front() {
 			let source = runtime
 				.focused()
@@ -879,6 +884,76 @@ impl<C: 'static> Engine<C> {
 			};
 			if let Some(chosen) = chosen {
 				runtime.request_focus(chosen, layer);
+			}
+		}
+	}
+
+	/// Keeps a focused element in every layer that has a placed focusable container, and takes focus from elements
+	/// the last layout didn't place. See [Kept focus](/docs/reference/gui#kept-focus).
+	fn keep_focus(&mut self) {
+		let Some(layout) = self.retained_layout.as_ref() else {
+			return;
+		};
+		let tree = &self.core.tree;
+		let runtime = &mut self.core.runtime;
+		// An element the last layout didn't place loses focus, as a release would. Focus is rarely held, so the
+		// list stays a few entries long.
+		while let Some(unplaced) = runtime
+			.focus
+			.iter()
+			.find(|focus| !runtime.geometry.contains_key(&focus.element))
+			.map(|focus| focus.element)
+		{
+			runtime.release_focus(unplaced);
+		}
+		let focusable = |element: &&LayoutElement| tree.is_focusable(element.id);
+		// Each layer with a placed focusable container, once. A UI has a few layers, so a scan finds repeats.
+		let layers = &mut self.focus_layers;
+		layers.clear();
+		for element in layout.elements.iter().filter(focusable) {
+			let layer = tree.layer_of(element.id);
+			if !layers.contains(&layer) {
+				layers.push(layer);
+			}
+		}
+		for &layer in layers.iter() {
+			let memory = self.focus_memory.iter().find(|memory| memory.layer == layer);
+			let current = runtime.focused_in(layer);
+			// A focused container whose focusable flag turned off gives focus up; anything else focused keeps it.
+			let keeps = current.is_some_and(|id| {
+				tree.is_focusable(id) || !memory.is_some_and(|memory| memory.element == id && memory.focusable)
+			});
+			if keeps {
+				continue;
+			}
+			let from = current
+				.and_then(|id| runtime.geometry.get(&id))
+				.map(|published| navigation::center(published.geometry.logical))
+				.or(memory.map(|memory| memory.center));
+			let in_layer = layout
+				.elements
+				.iter()
+				.filter(focusable)
+				.filter(|element| tree.layer_of(element.id) == layer)
+				.map(|element| (element.id, element.geometry().logical));
+			if let Some(receiver) = navigation::closest(from, in_layer) {
+				runtime.request_focus(receiver, layer);
+			}
+		}
+		// Remember where each placed focused element is now, for the evaluation that hands focus over from it.
+		for focus in &runtime.focus {
+			let Some(published) = runtime.geometry.get(&focus.element) else {
+				continue;
+			};
+			let remembered = FocusMemory {
+				layer: focus.layer,
+				element: focus.element,
+				center: navigation::center(published.geometry.logical),
+				focusable: tree.is_focusable(focus.element),
+			};
+			match self.focus_memory.iter_mut().find(|memory| memory.layer == focus.layer) {
+				Some(memory) => *memory = remembered,
+				None => self.focus_memory.push(remembered),
 			}
 		}
 	}
@@ -1639,6 +1714,17 @@ fn write_entry<T: Placed>(
 		Some(previous) => *previous = entry,
 		None => list.push(entry),
 	}
+}
+
+/// The `FocusMemory` struct is what kept focus remembers of a layer's last placed focused element, so it can hand focus
+/// to the focusable container nearest where that element was.
+struct FocusMemory {
+	layer: Option<Id>,
+	element: Id,
+	/// The element's box center in the last evaluation that placed it.
+	center: (f32, f32),
+	/// Whether the element was a focusable container then.
+	focusable: bool,
 }
 
 /// Drains `queue` into inputs `make` addresses to `target`, the focused element; without one they are dropped.

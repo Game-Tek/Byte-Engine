@@ -41,6 +41,32 @@ pub(crate) fn nearest<T>(
 	best.map(|(candidate, _)| candidate)
 }
 
+/// Returns the candidate whose box center is nearest `from`, the center of the box focus is leaving, or the first
+/// candidate when there's no such box. See [Kept focus](/docs/reference/gui#kept-focus).
+///
+/// Candidates come in layout order, each with its box; of two that tie, the earlier wins.
+pub(crate) fn closest<T>(from: Option<(f32, f32)>, candidates: impl IntoIterator<Item = (T, Geometry)>) -> Option<T> {
+	let mut candidates = candidates.into_iter();
+	let Some(from) = from else {
+		return candidates.next().map(|(candidate, _)| candidate);
+	};
+	let mut best: Option<(T, f32)> = None;
+	for (candidate, geometry) in candidates {
+		let (x, y) = center(geometry);
+		let distance = (x - from.0).powi(2) + (y - from.1).powi(2);
+		// Only a strictly nearer candidate replaces the best so far, so ties keep layout order.
+		if best.as_ref().is_none_or(|(_, best)| distance < *best) {
+			best = Some((candidate, distance));
+		}
+	}
+	best.map(|(candidate, _)| candidate)
+}
+
+/// Returns the center of `geometry`'s box.
+pub(crate) fn center(geometry: Geometry) -> (f32, f32) {
+	(geometry.x() + geometry.width() * 0.5, geometry.y() + geometry.height() * 0.5)
+}
+
 /// The `Bounds` struct is a box by its edges, turned so the move points toward growing y, so each rule is written
 /// once, for down.
 #[derive(Clone, Copy)]

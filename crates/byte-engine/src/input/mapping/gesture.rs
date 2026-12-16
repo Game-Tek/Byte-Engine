@@ -10,8 +10,8 @@ use std::alloc::Allocator;
 
 use super::super::mapping::{Gate, TriggerMapping};
 use super::super::queue::Record;
-use super::resolve::resolve_value;
 use super::super::{ActionPhase, AnalogDefaults, TickPolicy, Types, Value};
+use super::resolve::resolve_value;
 
 /// The `Mode` enum keeps only the policy or interaction state an action's bindings require.
 pub(in super::super) enum Mode<A: Allocator> {
@@ -130,8 +130,16 @@ fn resolve_drag<'records, A: Allocator>(
 			_ => continue,
 		};
 		// A drag follows its own state, so it hands over its last value as the one before this record.
-		let value = resolve_value(kind, mappings, mapping, record, analog, existing.map(|(_, drag)| drag.value), read)
-			.or_else(|| existing.filter(|_| active).map(|(_, drag)| drag.value));
+		let value = resolve_value(
+			kind,
+			mappings,
+			mapping,
+			record,
+			analog,
+			existing.map(|(_, drag)| drag.value),
+			read,
+		)
+		.or_else(|| existing.filter(|_| active).map(|(_, drag)| drag.value));
 		let Some(value) = value else {
 			continue;
 		};

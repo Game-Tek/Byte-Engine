@@ -61,21 +61,20 @@ mod registry;
 
 pub mod utils;
 
+pub use devices::collector::{InputCollector, SourceEvent};
+pub use devices::device::{DeviceHandle, OutputTarget, SetDeviceOutput};
+pub use devices::seat::SeatHandle;
+pub use devices::sink::{Capture, InputSink, ResolvedAction};
 pub use mapping::action::Action;
 pub use mapping::action::ActionBindingDescription;
 pub use mapping::action::ActionHandle;
 pub use mapping::action::TriggerMode;
 pub use mapping::axis::{Axis2, Axis3, Circle, Sphere};
 pub use mapping::bindings::{Binding, Bindings};
-pub use devices::collector::{InputCollector, SourceEvent};
-pub use devices::device::{DeviceHandle, OutputTarget, SetDeviceOutput};
+use mapping::trigger::InputValue;
+pub use mapping::trigger::{TriggerHandle, TriggerReference};
 use math::Quaternion;
 pub use queue::SinkHandle;
-pub use devices::seat::SeatHandle;
-pub use devices::sink::{Capture, InputSink, ResolvedAction};
-pub use mapping::trigger::{TriggerHandle, TriggerReference};
-
-use mapping::trigger::InputValue;
 
 /// The [`Types`] enum identifies the value representation accepted by input
 /// triggers and actions.

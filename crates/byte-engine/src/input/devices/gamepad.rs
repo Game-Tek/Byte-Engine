@@ -1271,7 +1271,10 @@ mod tests {
 		assert_eq!(state.right_stick, Axis2::new(1.0, -1.0));
 		assert_eq!(state.left_trigger, 0.0);
 		assert_eq!(state.right_trigger, 1.0);
-		assert_eq!(state.buttons, BUTTON_DPAD_RIGHT | BUTTON_A | BUTTON_SELECT | BUTTON_RIGHT_STICK);
+		assert_eq!(
+			state.buttons,
+			BUTTON_DPAD_RIGHT | BUTTON_A | BUTTON_SELECT | BUTTON_RIGHT_STICK
+		);
 
 		// A centered pad at rest presses nothing: no trigger, no hat, sticks near zero.
 		let mut rest = [0u8; 17];

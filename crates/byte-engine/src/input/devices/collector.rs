@@ -9,13 +9,15 @@ use std::alloc::{Allocator, Global};
 
 use log::warn;
 
-use super::device::DeviceClassHandle;
 use super::super::mapping::TriggerMapping;
+use super::super::mapping::trigger::{TriggerDescription, TriggerReference};
 use super::super::queue::Queue;
 use super::super::queue::SinkHandle;
 use super::super::registry::Registry;
-use super::super::mapping::trigger::{TriggerDescription, TriggerReference};
-use super::super::{ActionBindingDescription, Actuation, AnalogDefaults, DeadZone, DeviceHandle, InputValue, SeatHandle, TriggerHandle, Value};
+use super::super::{
+	ActionBindingDescription, Actuation, AnalogDefaults, DeadZone, DeviceHandle, InputValue, SeatHandle, TriggerHandle, Value,
+};
+use super::device::DeviceClassHandle;
 
 /// The `SourceEvent` struct provides a serializable control sample for remote input replay.
 ///

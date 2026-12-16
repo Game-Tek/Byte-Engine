@@ -15,9 +15,9 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
-		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture, Circle,
-		DeadZone, DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, Sphere, TickPolicy,
-		TriggerMode, TriggerReference, Types, Value, ValueMapping,
+		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture,
+		Circle, DeadZone, DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, Sphere,
+		TickPolicy, TriggerMode, TriggerReference, Types, Value, ValueMapping,
 		devices::device::DeviceClassHandle,
 		mapping::trigger::TriggerDescription,
 		utils::{register_gamepad_device_class, register_keyboard_device_class, register_pointer_device_class},
@@ -1416,12 +1416,22 @@ fn a_toggle_without_a_button_needs_a_boolean_source() {
 }
 
 /// Records each Float of `pulls` on `trigger` of `device`, one pull each, and returns every value the sink published.
-fn trigger_sweep(fixture: &mut Fixture, sink: &mut Sink, device: DeviceHandle, trigger: &'static str, pulls: &[f32]) -> Vec<Value> {
+fn trigger_sweep(
+	fixture: &mut Fixture,
+	sink: &mut Sink,
+	device: DeviceHandle,
+	trigger: &'static str,
+	pulls: &[f32],
+) -> Vec<Value> {
 	let mut published = Vec::new();
 	for &pull in pulls {
-		fixture
-			.collector
-			.record(SeatHandle::stub(), device, TriggerReference::Name(trigger), Value::Float(pull), None);
+		fixture.collector.record(
+			SeatHandle::stub(),
+			device,
+			TriggerReference::Name(trigger),
+			Value::Float(pull),
+			None,
+		);
 		published.extend(values(fixture, sink));
 	}
 	published
@@ -1440,10 +1450,25 @@ fn an_analog_trigger_presses_once_per_pull_and_rearms_below_the_release_point() 
 	));
 
 	// Noise below the press point never presses.
-	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.05, 0.3, 0.5, 0.2]).is_empty());
+	assert!(
+		trigger_sweep(
+			&mut fixture,
+			&mut sink,
+			gamepad,
+			"Gamepad.RightTrigger",
+			&[0.05, 0.3, 0.5, 0.2]
+		)
+		.is_empty()
+	);
 	// One pull presses once, however the trigger moves while held; dropping to 0.5 stays between the points.
 	assert_eq!(
-		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.6, 0.9, 0.5, 0.7]),
+		trigger_sweep(
+			&mut fixture,
+			&mut sink,
+			gamepad,
+			"Gamepad.RightTrigger",
+			&[0.6, 0.9, 0.5, 0.7]
+		),
 		[Value::Bool(true)]
 	);
 	// Releasing past 0.45 re-arms it, so the next pull presses again.
@@ -1473,7 +1498,9 @@ fn a_bindings_actuation_wins_over_its_device_classs_which_wins_over_the_default(
 
 	// The default presses the right trigger at 0.55 only.
 	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]).is_empty());
-	fixture.collector.set_actuation(gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
+	fixture
+		.collector
+		.set_actuation(gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
 	assert_eq!(
 		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]),
 		[Value::Bool(true)],
@@ -1489,7 +1516,14 @@ fn a_bindings_actuation_wins_over_its_device_classs_which_wins_over_the_default(
 #[test]
 fn an_actuation_needs_a_release_point_below_a_press_point_within_zero_to_one() {
 	assert_eq!(Actuation::new(0.55, 0.45).map(Actuation::bounds), Ok((0.55, 0.45)));
-	for (press, release) in [(0.5, 0.5), (0.4, 0.6), (1.2, 0.5), (0.5, -0.1), (f32::NAN, 0.2), (0.6, f32::NAN)] {
+	for (press, release) in [
+		(0.5, 0.5),
+		(0.4, 0.6),
+		(1.2, 0.5),
+		(0.5, -0.1),
+		(f32::NAN, 0.2),
+		(0.6, f32::NAN),
+	] {
 		assert!(Actuation::new(press, release).is_err(), "{press}, {release}");
 	}
 }
@@ -1732,7 +1766,13 @@ fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
 		[Value::Float(0.1)]
 	);
 	assert_eq!(
-		gamepad(&mut fixture, &mut sink, device, "Gamepad.LeftStick", Circle::new(0.03, -0.02).into()),
+		gamepad(
+			&mut fixture,
+			&mut sink,
+			device,
+			"Gamepad.LeftStick",
+			Circle::new(0.03, -0.02).into()
+		),
 		[Axis2::zero().into()]
 	);
 

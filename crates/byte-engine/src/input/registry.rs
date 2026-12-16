@@ -8,8 +8,8 @@
 use std::alloc::Allocator;
 
 use super::devices::device::{Device, DeviceClass, DeviceClassHandle};
-use super::mapping::{Gate, TriggerMapping};
 use super::mapping::trigger::{Trigger, TriggerDescription, TriggerReference};
+use super::mapping::{Gate, TriggerMapping};
 use super::{ActionBindingDescription, DeviceHandle, InputValue, TriggerHandle, TriggerMode, Types, Value};
 
 /// The `Registry` struct keeps the declared input layout separate from the values it produces.

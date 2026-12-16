@@ -18,7 +18,8 @@ use resource_management::parameters::Parameters;
 use serde_json::{Map, Value as Json};
 
 use super::super::{
-	ActionBindingDescription, Actuation, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode, Value, ValueMapping,
+	ActionBindingDescription, Actuation, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode, Value,
+	ValueMapping,
 };
 use crate::configuration::resolve_application_path;
 

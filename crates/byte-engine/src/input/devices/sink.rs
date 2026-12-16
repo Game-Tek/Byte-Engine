@@ -12,8 +12,8 @@ use std::borrow::Cow;
 
 use log::warn;
 
-use super::super::mapping::gesture::{self, Mode};
 use super::super::mapping::TriggerMapping;
+use super::super::mapping::gesture::{self, Mode};
 use super::super::{
 	Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Binding, Bindings, DeviceHandle, SeatHandle,
 	TickPolicy, Types, Value,
@@ -385,15 +385,9 @@ impl<A: Allocator + Clone> InputSink<A> {
 					.iter()
 					.find(|held| held.seat == record.seat && held.device == record.device)
 					.map(|held| held.value);
-				let Some(mut resolution) = gesture::resolve::<DRAGS, A>(
-					action.r#type,
-					&action.mappings,
-					&mut action.mode,
-					record,
-					analog,
-					was,
-					read,
-				) else {
+				let Some(mut resolution) =
+					gesture::resolve::<DRAGS, A>(action.r#type, &action.mappings, &mut action.mode, record, analog, was, read)
+				else {
 					continue;
 				};
 				// A Boolean action publishes only its edges, so an analog trigger moving while held, or settling
@@ -650,7 +644,11 @@ impl<A: Allocator> SinkAction<A> {
 		if let Mode::Drag(drags) = &mut self.mode {
 			for (seat, value) in gesture::cancel_drags(drags, &interrupted) {
 				if let Some(handle) = self.handle {
-					channel.send(ActionEvent::cancelled(SeatHandle(super::super::HANDLE_TAG | seat), handle, value));
+					channel.send(ActionEvent::cancelled(
+						SeatHandle(super::super::HANDLE_TAG | seat),
+						handle,
+						value,
+					));
 				}
 			}
 		}

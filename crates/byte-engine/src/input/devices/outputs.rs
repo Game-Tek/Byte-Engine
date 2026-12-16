@@ -94,7 +94,10 @@ impl DeviceOutputs {
 
 	/// Returns when the next running pulse ends, for the application to wake then.
 	pub(crate) fn next_deadline(&self) -> Option<Instant> {
-		self.entries.iter().filter_map(|entry| entry.pulse.map(|(_, ends_at)| ends_at)).min()
+		self.entries
+			.iter()
+			.filter_map(|entry| entry.pulse.map(|(_, ends_at)| ends_at))
+			.min()
 	}
 
 	/// Drops the outputs of every device `keep` rejects, such as a controller that disconnected, so a pulse that ends

@@ -2,10 +2,10 @@
 
 pub mod device;
 // Gamepads are read through the window system, which only headed builds have.
+pub(super) mod collector;
 #[cfg(feature = "headed")]
 pub(crate) mod gamepad;
 pub(super) mod seat;
-pub(super) mod collector;
 pub(super) mod sink;
 // Only the headed application sends outputs to devices.
 #[cfg(feature = "headed")]

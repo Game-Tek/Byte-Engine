@@ -388,6 +388,13 @@ impl Device {
 			!is_3d || (!format.is_depth() && !uses.intersects(Uses::RenderTarget | Uses::DepthStencil)),
 			"Invalid DX12 3D attachment image. The most likely cause is that the current attachment path requires a 2D render-target or depth-stencil view."
 		);
+		// D3D12 reads rate images only as 2D R8_UINT textures that are neither render targets nor depth targets.
+		assert!(
+			!uses.contains(Uses::ShadingRate)
+				|| (format == Formats::U8
+					&& !is_3d && !uses.intersects(Uses::RenderTarget | Uses::DepthStencil | Uses::Transient)),
+			"Invalid DX12 shading-rate image. The most likely cause is a shading-rate image that isn't a 2D U8 image, or that is also a render target, depth target, or transient image. Create it as a 2D U8 image with Uses::ShadingRate and, to write it, Uses::Storage. See https://microsoft.github.io/DirectX-Specs/d3d/VariableRateShading.html."
+		);
 		let exact = |dxgi_format: Option<DXGI_FORMAT>, view: &str| {
 			dxgi_format.unwrap_or_else(|| {
 				panic!(

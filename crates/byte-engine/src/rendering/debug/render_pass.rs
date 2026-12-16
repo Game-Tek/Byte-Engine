@@ -136,7 +136,7 @@ impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
 		let output_copy = self.output_copy.prepare(frame, sink, frame_allocator)?;
 		let extent = sink.extent();
 		let attachments = [
-			ghi::AttachmentInformation::new(
+			ghi::AttachmentInformation::color(
 				self.working_color,
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Load,
@@ -144,7 +144,7 @@ impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
 			),
 			// Load scene depth for testing but never store it: depth-aware debug
 			// geometry reads the scene pipeline's `depth` image without modifying it.
-			ghi::AttachmentInformation::new(
+			ghi::AttachmentInformation::depth(
 				self.depth,
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Load,

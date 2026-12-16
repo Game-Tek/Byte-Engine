@@ -44,6 +44,10 @@ impl crate::context::Context for Context {
 		self.device.ray_tracing.is_some()
 	}
 
+	fn shading_rate_support(&self) -> Option<crate::ShadingRateSupport> {
+		self.device.shading_rate
+	}
+
 	fn swapchain_format(&self) -> crate::Formats {
 		crate::backends::vulkan::swapchain::SWAPCHAIN_FORMAT
 	}

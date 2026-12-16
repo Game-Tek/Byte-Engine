@@ -211,7 +211,7 @@ impl<'a> CommandBufferRecording<'a> {
 		self.active_extent = Some(extent);
 
 		self.device
-			.bind_render_targets_native(self.command_buffer, attachments, sequence_index);
+			.bind_render_targets_native(self.command_buffer, extent, attachments, sequence_index);
 		self.device.set_render_area_native(self.command_buffer, extent);
 
 		self

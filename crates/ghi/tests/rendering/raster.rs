@@ -27,7 +27,7 @@ pub(super) fn storage_swapchain_keeps_raster_writes(device: &mut impl ghi::conte
 	let mut copy = None;
 	device.queue(queue).execute(Some(frame), &[], frames.synchronizer, |execution| {
 		execution.record_with_present_keys(frames.commands, &keys, |recording| {
-			let attachment = AttachmentInformation::new(
+			let attachment = AttachmentInformation::color(
 				swapchain,
 				Layouts::RenderTarget,
 				LoadOp::Clear(clear_color(color)),
@@ -90,7 +90,7 @@ pub(super) fn render_triangle(device: &mut impl ghi::context::Context, queue_han
 	let texture_copy_handle = device.record(queue_handle, None, |recording| match geometry {
 		Geometry::Mesh(triangle) => draw(recording, render_target, extent, pipeline, &triangle, None),
 		Geometry::Indirect(vertex_buffer, indirect_buffer) => {
-			let attachments = [AttachmentInformation::new(
+			let attachments = [AttachmentInformation::color(
 				render_target,
 				Layouts::RenderTarget,
 				ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
@@ -159,13 +159,13 @@ pub(super) fn render_without_depth_writes(device: &mut impl ghi::context::Contex
 	);
 	let copy_handle = device.record(queue_handle, None, |recording| {
 		let attachments = [
-			AttachmentInformation::new(
+			AttachmentInformation::color(
 				render_target,
 				Layouts::RenderTarget,
 				ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
 				ghi::StoreOp::Store,
 			),
-			AttachmentInformation::new(
+			AttachmentInformation::depth(
 				depth_target,
 				Layouts::RenderTarget,
 				ghi::LoadOp::Clear(ClearValue::Depth(0.0)),
@@ -487,9 +487,9 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 	]);
 
 	let copy_handle = device.record(queue_handle, None, |recording| {
-		let discard = |image| AttachmentInformation::new(image, Layouts::RenderTarget, ghi::LoadOp::Discard, ghi::StoreOp::Discard);
+		let discard = |image| AttachmentInformation::color(image, Layouts::RenderTarget, ghi::LoadOp::Discard, ghi::StoreOp::Discard);
 		let attachments = [
-			AttachmentInformation::new(
+			AttachmentInformation::color(
 				result,
 				Layouts::RenderTarget,
 				ghi::LoadOp::Clear(ClearValue::Color(RGBA::new(1.0, 0.0, 0.0, 1.0))),

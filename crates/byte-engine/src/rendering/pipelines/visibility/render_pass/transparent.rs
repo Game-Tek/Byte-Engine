@@ -207,7 +207,7 @@ impl TransparentDraw<'_> {
 		let [depth_copy, prepass, trace, temporal, composite] = self.pipelines;
 		let [draw_counter, trace_counter, temporal_counter, composite_counter] = pass.counters;
 		let [scene, occlusion, evaluation, shadows] = pass.descriptor_sets;
-		let lit = ghi::AttachmentInformation::new(targets.lit, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
+		let lit = ghi::AttachmentInformation::color(targets.lit, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
 			.format(crate::rendering::SCENE_COLOR_FORMAT);
 
 		c.counter(draw_counter, |c| {
@@ -221,10 +221,10 @@ impl TransparentDraw<'_> {
 			};
 			// The color attachments are the IDs, then `Lit` at `TRANSPARENT_LIT_ATTACHMENT`.
 			let attachments = [
-				ghi::AttachmentInformation::new(visibility, ghi::Layouts::RenderTarget, VISIBILITY_CLEAR, store),
+				ghi::AttachmentInformation::color(visibility, ghi::Layouts::RenderTarget, VISIBILITY_CLEAR, store),
 				lit,
 				// The depth copy writes every pixel, so nothing needs loading or clearing first.
-				ghi::AttachmentInformation::new(
+				ghi::AttachmentInformation::depth(
 					targets.depth_copy,
 					ghi::Layouts::RenderTarget,
 					ghi::LoadOp::Discard,

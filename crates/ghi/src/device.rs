@@ -61,7 +61,7 @@ where
 /// The `Features` struct selects optional GPU features during device creation.
 ///
 /// Validation, API tracing, ray tracing, sparse resources, geometry shaders, GPU timing
-/// counters, and the application-owned pipeline cache are disabled by default. Mesh shading is
+/// counters, variable rate shading, and the application-owned pipeline cache are disabled by default. Mesh shading is
 /// enabled by default. When `gpu` is `None`, the backend selects an appropriate GPU.
 #[derive(Debug, Clone, Copy)]
 pub struct Features {
@@ -77,6 +77,8 @@ pub struct Features {
 	pub(crate) sparse: bool,
 	pub(crate) geometry_shader: bool,
 	pub(crate) mesh_shading: bool,
+	/// Whether render passes may take a shading-rate attachment; see [`Self::variable_rate_shading`].
+	pub(crate) variable_rate_shading: bool,
 	pub(crate) pipeline_cache: bool,
 	/// Whether Vulkan projects when the display shows each frame; see [`Self::display_link`].
 	pub(crate) display_link: bool,
@@ -104,6 +106,7 @@ impl Features {
 			sparse: false,
 			geometry_shader: false,
 			mesh_shading: true,
+			variable_rate_shading: false,
 			pipeline_cache: false,
 			display_link: false,
 			xr: false,
@@ -172,6 +175,17 @@ impl Features {
 
 	pub fn mesh_shading(mut self, mesh_shading: bool) -> Self {
 		self.mesh_shading = mesh_shading;
+		self
+	}
+
+	/// Lets render passes shade tiles of pixels at coarser rates read from a shading-rate attachment. Off by default.
+	///
+	/// It is optional: a GPU without it still creates the device, whose contexts then report no support. Check
+	/// [`crate::context::Context::shading_rate_support`] before attaching a rate image with
+	/// [`crate::AttachmentInformation::shading_rate`], and shade at full rate when it is `None`. See
+	/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+	pub fn variable_rate_shading(mut self, variable_rate_shading: bool) -> Self {
+		self.variable_rate_shading = variable_rate_shading;
 		self
 	}
 

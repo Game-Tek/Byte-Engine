@@ -66,17 +66,19 @@ impl RenderPass {
 		// Reverse-Z depth clears to the far plane at 0, matching the target's optimized clear value.
 		let [main, depth] = targets;
 		let attachments = [
-			(main, ghi::ClearValue::Color(RGBA::black())),
-			(depth, ghi::ClearValue::Depth(0.0)),
-		]
-		.map(|(target, clear)| {
-			ghi::AttachmentInformation::new(
-				target,
+			ghi::AttachmentInformation::color(
+				main,
 				ghi::Layouts::RenderTarget,
-				ghi::LoadOp::Clear(clear),
+				ghi::LoadOp::Clear(ghi::ClearValue::Color(RGBA::black())),
 				ghi::StoreOp::Store,
-			)
-		});
+			),
+			ghi::AttachmentInformation::depth(
+				depth,
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),
+				ghi::StoreOp::Store,
+			),
+		];
 
 		Self {
 			index,

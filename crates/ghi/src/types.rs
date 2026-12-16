@@ -82,6 +82,11 @@ bitflags::bitflags! {
 		/// with [`Self::RenderTarget`], and with [`Self::InputAttachment`] when a draw reads it. Attach it with a clear
 		/// or discard load and a discard store; it has one copy and no contents outside the pass.
 		const Transient = 1 << 17;
+		/// A `U8` image a render pass reads as its shading-rate attachment, one texel per tile of pixels, which sets
+		/// how coarsely each tile shades. GPU commands write it first, usually through [`Self::Storage`]. Check
+		/// [`crate::context::Context::shading_rate_support`] first, and attach it with
+		/// [`crate::AttachmentInformation::shading_rate`].
+		const ShadingRate = 1 << 18;
 		/// Resource will be used as a depth stencil.
 		const DepthStencil = 1 << 7;
 		/// Resource will be used as a transfer source.
@@ -251,7 +256,7 @@ pub enum Formats {
 impl Formats {
 	/// Every format, for backends that prepare per-format state when a device is created, such as the DX12 format
 	/// support table. Add a new variant here too.
-	pub const ALL: [Self; 46] = [
+	pub const ALL: [Self; 48] = [
 		Self::R8F,
 		Self::R8UNORM,
 		Self::R8SNORM,
@@ -294,6 +299,8 @@ impl Formats {
 		Self::Depth16,
 		Self::Depth32,
 		Self::U32,
+		Self::U16,
+		Self::U8,
 		Self::BC5,
 		Self::BC5SNORM,
 		Self::BC7,

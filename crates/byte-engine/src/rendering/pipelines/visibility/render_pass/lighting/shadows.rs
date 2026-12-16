@@ -473,7 +473,7 @@ impl ShadowMaps {
 					),
 				};
 				c.start_region(|label| label.write_str(name));
-				let attachments = [ghi::AttachmentInformation::new(
+				let attachments = [ghi::AttachmentInformation::depth(
 					target,
 					ghi::Layouts::RenderTarget,
 					ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),

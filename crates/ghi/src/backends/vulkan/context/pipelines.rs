@@ -304,6 +304,21 @@ pub(crate) fn build_raster_pipeline(
 		.rasterization_samples(vk::SampleCountFlags::TYPE_1)
 		.min_sample_shading(1.0);
 
+	// On a device whose passes take a shading-rate attachment, every raster pipeline may draw in one: it keeps its own
+	// 1 × 1 rate against the per-primitive rate, which draws never set, and the attachment's rate replaces the result.
+	// A pass without an attachment reads 1 × 1 from it, so the same pipeline shades at full rate there.
+	let mut shading_rate_state = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+		.fragment_size(vk::Extent2D { width: 1, height: 1 })
+		.combiner_ops([
+			vk::FragmentShadingRateCombinerOpKHR::KEEP,
+			vk::FragmentShadingRateCombinerOpKHR::REPLACE,
+		]);
+	let shading_rate_flags = if factory.shading_rate.is_some() {
+		vk::PipelineCreateFlags2::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_KHR
+	} else {
+		vk::PipelineCreateFlags2::empty()
+	};
+
 	// The render pass and layout stay null because of VK_KHR_dynamic_rendering and descriptor heaps.
 	let mut pipeline_create_info = vk::GraphicsPipelineCreateInfo::default()
 		.vertex_input_state(&vertex_input_state)
@@ -317,13 +332,16 @@ pub(crate) fn build_raster_pipeline(
 	if depth_attachment.is_some() {
 		pipeline_create_info = pipeline_create_info.depth_stencil_state(&depth_stencil_state);
 	}
+	if factory.shading_rate.is_some() {
+		pipeline_create_info = pipeline_create_info.push(&mut shading_rate_state);
+	}
 
 	let pipeline = with_shader_stages(shaders, builder.shaders, &layout, |stages, identified_stages| {
 		let compiled = stages.map(|stages| pipeline_create_info.stages(stages));
 		let identified = identified_stages.map(|stages| pipeline_create_info.stages(stages));
 		create_pipeline(
 			factory.pipeline_binaries.as_deref(),
-			vk::PipelineCreateFlags2::empty(),
+			shading_rate_flags,
 			compiled.as_ref(),
 			identified.as_ref(),
 			|create_info| {

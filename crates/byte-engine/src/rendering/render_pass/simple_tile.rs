@@ -225,7 +225,7 @@ impl ReadyPass {
 					.iter()
 					.flatten()
 					.map(|target| {
-						ghi::AttachmentInformation::new(
+						ghi::AttachmentInformation::color(
 							*target,
 							ghi::Layouts::RenderTarget,
 							ghi::LoadOp::Discard,

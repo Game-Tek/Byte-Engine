@@ -121,6 +121,44 @@ the pass.
 | Writes after the read | A draw after the read doesn't write the named attachments: every pipeline drawn after it marks them unwritten. |
 | Reads in a pass | Any number. A later read can name attachments an earlier read named. |
 
+### Attachment roles
+
+Every attachment of a render pass declares its role when it is created, and
+the backends bind it by that role, never by its format.
+
+| Role | Definition |
+| --- | --- |
+| Color | A render target the pass's draws write, in the order pipelines list their color attachments. Its format isn't a depth format. |
+| Depth | The pass's depth attachment, at most one. Its format is a depth format. The only role that can be read-only. |
+| Shading rate | The pass's [shading-rate attachment](#shading-rate-attachments), at most one. Draws read it and never write it; it has no load or store operation, takes no clear, and no pipeline lists it. |
+
+### Shading-rate attachments
+
+A shading-rate attachment lets a render pass shade some of its pixels at a
+coarser rate: one fragment shader invocation covers a block of 1 × 2 to 4 × 4
+pixels, and its result is written to every covered pixel that passes its
+tests. The rates come from an image with one texel per square tile of pixels,
+which GPU commands write before the pass, such as a compute pass that measures
+where the image holds detail.
+
+| Rule | Definition |
+| --- | --- |
+| Support | A context reports its shading-rate support: the tile size and the coarsest rate the device shades at, or none. It reports none unless the device was created with the variable rate shading feature and its GPU reads rates from an image. Only a context that reports support takes a pass with a shading-rate attachment. |
+| Image | A 2D `U8` image with the shading-rate use, one layer, and one mip. Shaders may also write it as a storage image, but never while a pass reads it as its shading-rate attachment. It has at least ⌈pass width ÷ tile⌉ × ⌈pass height ÷ tile⌉ texels; texel (*x*, *y*) holds the rate of the pixels from (*x* · tile, *y* · tile) up to, but not including, ((*x* + 1) · tile, (*y* + 1) · tile). |
+| Tile | Square, in pixels: 8 when the device takes it, otherwise 16. Every pass of the context uses the reported size. |
+| Rate encoding | A *w* × *h* pixel block is log2 *w* in bits 2 and 3 and log2 *h* in bits 0 and 1, for *w* and *h* of 1, 2, or 4: `0x0` 1 × 1, `0x1` 1 × 2, `0x4` 2 × 1, `0x5` 2 × 2, `0x6` 2 × 4, `0x9` 4 × 2, and `0xA` 4 × 4. |
+| Rates the device lacks | A rate the device doesn't support shades at a supported rate that is no wider and no taller. The coarsest rate the context reports is the largest it supports. |
+| `skip` | `0xFF`, which marks a tile that needs no shading, such as one under opaque UI. A pass that reads it shades the tile at the coarsest rate: a shading-rate attachment lowers how often fragments shade but never removes them. Leaving the tile's pixels out is the renderer's own work, such as a depth or stencil test. |
+| Combination | The attachment's rate replaces the pipeline's rate, which is 1 × 1; draws don't set rates of their own. A pass without a shading-rate attachment shades every pixel at 1 × 1. |
+| Layers | A pass with a shading-rate attachment isn't [layered](#objects): its attachments select one layer each. |
+| Ordering | The pass reads the attachment after every earlier command of its context that writes the image, like any other read. |
+
+| Backend | Shading-rate attachment |
+| --- | --- |
+| Vulkan | `VK_KHR_fragment_shading_rate` with pipeline and attachment rates, and a texel size the device takes. Every raster pipeline of such a device can draw in a pass with an attachment, and combines the pipeline's rate, kept, with the attachment's rate, replacing it. `skip` decodes as 8 × 8, which shades at the coarsest rate as a rate the device lacks. |
+| Direct3D 12 | Variable rate shading tier 2, with the device's tile size of 8 or 16. The pass sets the image as its screen-space rate image, in the shading-rate-source layout, with the per-primitive combiner passing the base rate through and the image combiner overriding it, and unsets it when the pass ends. Direct3D 12 defines no rate outside its seven, so `skip` isn't defined there: a pass on Direct3D 12 reads only images that hold the seven rates. |
+| Metal | Not supported; contexts report no support. Metal's rasterization rate maps are built on the CPU from one rate per row and one per column, can't change once built, and make a pass rasterize into a smaller physical space that every later read of its attachments must map back to screen space. A rate image GPU commands write can't drive one without reading it back. Raster passes on Metal shade at 1 × 1, and compute passes take the coarser rates in their own shaders. |
+
 ### Ordering
 
 | Rule | Definition |
@@ -157,7 +195,8 @@ with counters off; the Vulkan path hasn't.
 | Enumeration | Values |
 | --- | --- |
 | Layouts | Undefined, render target, transfer, present, read, general, indirect |
-| Uses | Vertex, index, uniform, storage, indirect, image, render target, depth stencil, transfer source, transfer destination, acceleration structure build, clear, input attachment, atomic, transient. Atomic, with storage, lets shaders update a `U32` image with image atomics. Transient makes a [transient image](#transient-images). |
+| Uses | Vertex, index, uniform, storage, indirect, image, render target, depth stencil, transfer source, transfer destination, acceleration structure build, clear, input attachment, atomic, transient, shading rate. Atomic, with storage, lets shaders update a `U32` image with image atomics. Transient makes a [transient image](#transient-images). Shading rate lets a `U8` image be a [shading-rate attachment](#shading-rate-attachments). |
+| Attachment roles | Color, depth, shading rate. See [Attachment roles](#attachment-roles). |
 | Host access | None, write, read |
 | Copies | One, per frame |
 | Data types | Float through float4, u8, u16, u32, int through int4, uint through uint4 |
@@ -170,7 +209,7 @@ with counters off; the Vulkan path hasn't.
 Formats cover one to four channels at 8, 16, and 32 bits in float, unsigned
 normalized, signed normalized, and sRGB encodings, plus the packed
 `RGBu11u10`, the swapchain's `BGRAu8` and `BGRAsRGB`, `Depth16`, `Depth32`,
-`U32`, and the block-compressed `BC5`, `BC5SNORM`, `BC7`, and `BC7SRGB`.
+the unsigned integers `U8`, `U16`, and `U32`, and the block-compressed `BC5`, `BC5SNORM`, `BC7`, and `BC7SRGB`.
 Metal maps three-channel formats to their four-channel equivalents and some
 8-bit and 32-bit formats to the nearest native format. Texture copies align
 rows to 256 bytes.
@@ -362,6 +401,7 @@ is absent from it.
 | Tile functions | Always available | Not supported; contexts report no support | Not supported; contexts report no support |
 | [Attachment reads](#attachment-reads) | Programmable blending, ordered for each pixel; the read records nothing | Dynamic rendering local read: the attachments stay in the local-read layout for the pass, and the read is a by-region barrier | The read ends the attachments' render-target binding and binds them as shader resources for the rest of the pass |
 | Mesh shading | Always available | Requires the mesh shader extension | Guaranteed by the feature level |
+| [Variable rate shading](#shading-rate-attachments) | Not supported; contexts report no support | Supported when the GPU has `VK_KHR_fragment_shading_rate` with pipeline and attachment rates, and an attachment texel size from 8 to 16 | Supported when the GPU has variable rate shading tier 2 |
 | Pipeline cache | Not used | Pipeline binaries, unless the driver prefers its own cache | Not used |
 | Specialization constants | Function constants, applied when a pipeline is created | Specialization constants, applied when a pipeline is created | Not supported; a DXIL shader carries a precompiled variant for each specialization map. See [Specialization](#specialization). |
 | Counters | One timestamp counter heap per frame sequence | One timestamp query pool | One timestamp query heap and readback buffer, created by the first counter write |
@@ -455,6 +495,9 @@ The sets' own samplers come after index 47.
 | Instance custom index, hit group offset, and hit record | Below 2^24 |
 | Instance mask | 8 bits |
 | Instances per top-level structure | The count given at creation |
+| Shading-rate tile | 8 or 16 pixels square, as the context reports |
+| Coarsest shading rate | 4 × 4; 2 × 2 on Direct3D 12 devices without the additional shading rates |
+| Shading-rate attachments per render pass | 1 |
 
 ## Errors
 
@@ -466,4 +509,5 @@ The sets' own samplers come after index 47.
 | Texture transfer | Unsupported source, format, subresource, layout, or handle; a missing transfer-source use; an allocation or mapping failure. |
 | Resource I/O | An empty batch; unsupported compression; an invalid path, handle, range, state, or layout; queue creation, file open, or execution failure; cancellation. |
 | Ray tracing | A structure created without ray tracing support; a bottom-level structure without geometry, or a top-level structure for zero instances; geometry whose buffers lack the acceleration structure build use, whose ranges pass a buffer's end, or whose offsets, stride, or index format break the triangle geometry rules; a destroyed handle; a second bottom-level build of a structure, unless the recording that held the first was dropped before it executed; a top-level build outside a frame, with more instances than the structure holds, or with an instance whose bottom-level structure has no recorded build; on Vulkan, a second build of one top-level copy in a frame, or a trace that launches more invocations than the device allows; a custom index or hit group offset of 2^24 or more; a ray tracing pipeline without a ray generation shader or a hit group, with a shader of another stage, or with a closest-hit shader that declares a set the ray generation shader doesn't declare at the same position; a shader binding table write that names a hit group the pipeline doesn't have; a trace with a table that was never written, or that was written for another pipeline than the one bound. |
+| Render passes | An attachment whose role doesn't match its format; a read-only attachment that isn't the depth attachment; more than one depth or shading-rate attachment; a shading-rate attachment on a context that reports no shading-rate support, in a layered pass, or whose image lacks the shading-rate use, isn't `U8`, or covers fewer tiles than the pass. |
 | Dialogs | The dialog kind isn't supported on this platform; a color dialog is already open where only one may be; the operating system refused to show the dialog. |

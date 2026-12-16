@@ -136,7 +136,7 @@ impl DeferredHandles {
 			RasterizationRenderPassMode as _,
 		};
 
-		let mut attachments = [ghi::AttachmentInformation::new(
+		let mut attachments = [ghi::AttachmentInformation::depth(
 			self.depth,
 			ghi::Layouts::RenderTarget,
 			ghi::LoadOp::Load,
@@ -145,7 +145,7 @@ impl DeferredHandles {
 		.format(ghi::Formats::Depth32)
 		.read_only(); GBUFFER_ATTACHMENTS + 2];
 		for index in 0..GBUFFER_ATTACHMENTS {
-			attachments[index] = ghi::AttachmentInformation::new(
+			attachments[index] = ghi::AttachmentInformation::color(
 				self.gbuffer[index],
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Discard,
@@ -153,7 +153,7 @@ impl DeferredHandles {
 			)
 			.format(GBUFFER[index].2);
 		}
-		attachments[GBUFFER_ATTACHMENTS] = ghi::AttachmentInformation::new(
+		attachments[GBUFFER_ATTACHMENTS] = ghi::AttachmentInformation::color(
 			self.lit,
 			ghi::Layouts::RenderTarget,
 			ghi::LoadOp::Clear(ghi::ClearValue::Color(utils::RGBA::black())),

@@ -213,7 +213,7 @@ pub(super) fn draw(
 	mesh: &MeshHandle,
 	model_matrix: Option<[f32; 16]>,
 ) -> ghi::TextureCopyHandle {
-	let attachments = [AttachmentInformation::new(
+	let attachments = [AttachmentInformation::color(
 		target,
 		Layouts::RenderTarget,
 		ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),

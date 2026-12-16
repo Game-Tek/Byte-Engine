@@ -361,6 +361,17 @@ pub trait Context: ContextCreate {
 		false
 	}
 
+	/// Returns how this context's render passes read a shading-rate attachment, or `None` when they take none.
+	///
+	/// It is `Some` when the device was created with [`crate::device::Features::variable_rate_shading`] and its GPU
+	/// reads shading rates from an image; Metal always reports `None`. Check it before you attach a rate image with
+	/// [`crate::AttachmentInformation::shading_rate`], write the image with one texel per
+	/// [`crate::ShadingRateSupport::tile_size`] tile, and shade at full rate when it is `None`. See
+	/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+	fn shading_rate_support(&self) -> Option<crate::ShadingRateSupport> {
+		None
+	}
+
 	/// Returns whether [`crate::submission::frame::Frame::place_image_group`] takes a member that is another member's image; see
 	/// [`crate::ImageGroupMember::alias_of`].
 	///

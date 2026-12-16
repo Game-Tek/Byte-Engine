@@ -122,7 +122,7 @@ fn render(bencher: Bencher, objects: usize, workload: Workload) {
 				let recordings = if matches!(workload, Workload::FourRecordings) { 4 } else { 1 };
 				for (part, &command) in commands[..recordings].iter().enumerate() {
 					execution.record(command, |recording| {
-						let attachments = [AttachmentInformation::new(
+						let attachments = [AttachmentInformation::color(
 							target,
 							Layouts::RenderTarget,
 							if part == 0 {

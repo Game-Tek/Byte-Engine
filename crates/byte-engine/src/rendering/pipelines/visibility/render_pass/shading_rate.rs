@@ -23,17 +23,49 @@ pub(crate) const SHADING_RATE_TARGET: &str = "Shading Rate";
 /// `layouts/shading_rate.besl` declares the same.
 const TILE: u32 = 8;
 
-/// Creates the sink's rate image, one 32-bit texel per whole tile of the render extent. Next, give it to
-/// [`ShadingRatePass::new`] and bind it to the evaluation sets that read it.
-pub(crate) fn create_shading_rate_target(
+/// The name of the target raster passes read as their shading-rate attachment, one texel per device tile.
+pub(crate) const HARDWARE_SHADING_RATE_TARGET: &str = "Hardware Shading Rate";
+
+/// The `ShadingRateTargets` struct holds a sink's rate images: the tile rates compute evaluation reads, and the
+/// device's rate image for raster passes when the device shades from one.
+///
+/// Create it with [`create_shading_rate_targets`], give it to [`ShadingRatePass::new`], bind `rates` to the evaluation
+/// sets that read it, and attach `hardware` to the raster passes that shade coarsely.
+#[derive(Clone, Copy)]
+pub(crate) struct ShadingRateTargets {
+	pub(crate) rates: ghi::BaseImageHandle,
+	pub(crate) hardware: Option<HardwareRates>,
+}
+
+/// The `HardwareRates` struct pairs the device's rate image with the support that sizes and encodes it.
+#[derive(Clone, Copy)]
+pub(crate) struct HardwareRates {
+	pub(crate) image: ghi::BaseImageHandle,
+	pub(crate) support: ghi::ShadingRateSupport,
+}
+
+/// Creates the sink's rate images: one 32-bit texel per whole tile of the render extent, and, when the device reports
+/// shading-rate support, one attachment texel per device tile, partial tiles included.
+pub(crate) fn create_shading_rate_targets(
 	render_pass_builder: &mut crate::rendering::render_pass::RenderPassBuilder<'_>,
-) -> ghi::BaseImageHandle {
-	render_pass_builder
+) -> ShadingRateTargets {
+	let rates = render_pass_builder
 		.create_scaled_render_target(
 			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::Storage | ghi::Uses::Image).name(SHADING_RATE_TARGET),
 			TILE,
 		)
-		.into()
+		.into();
+	let hardware = render_pass_builder.context().shading_rate_support().map(|support| HardwareRates {
+		image: render_pass_builder
+			.create_tiled_render_target(
+				ghi::resources::image::Builder::new(ghi::Formats::U8, ghi::Uses::Storage | ghi::Uses::ShadingRate)
+					.name(HARDWARE_SHADING_RATE_TARGET),
+				support.tile_size,
+			)
+			.into(),
+		support,
+	});
+	ShadingRateTargets { rates, hardware }
 }
 
 /// The `ShadingRateSettings` struct holds the runtime controls of variable rate shading, which the visibility
@@ -111,6 +143,10 @@ pub(crate) struct ShadingRateParameters {
 	copies_motion: u32,
 	opaque_count: u32,
 	blurred_count: u32,
+	hardware_tile: u32,
+	hardware_coarsest: u32,
+	/// Rounds the scalars up to the 16 bytes the arrays align to.
+	_padding: [u32; 2],
 	/// The tiles overlays paint over and the tiles they blur; see [`coverage_tiles`].
 	opaque_tiles: [[u32; 4]; MAX_COVERAGE_REGIONS],
 	blurred_tiles: [[u32; 4]; MAX_COVERAGE_REGIONS],
@@ -158,7 +194,8 @@ pub(super) struct FilledImages {
 }
 
 /// The `ShadingRatePass` struct runs one sink's variable rate shading around material evaluation: the stage that
-/// picks each tile's rate before it, and the fill that completes the skipped pixels after it.
+/// picks each tile's rate before it, and the fill that completes the skipped pixels after it. When the device shades
+/// raster passes from a rate image, the rate stage also writes that image.
 ///
 /// Create it with the sink's targets, call [`Self::prepare`] each frame, and record [`ShadingRateStages::rate`] after
 /// the visibility buffer is complete and before the material prepasses, and [`ShadingRateStages::fill`] after opaque
@@ -173,27 +210,33 @@ pub(super) struct ShadingRatePass {
 	velocity: TargetId,
 	/// Whether material evaluation skips pixels, so the fill runs. `deferred` shades every pixel.
 	fills: bool,
-	pipelines: Pipelines<2>,
+	/// The rate set, then the set of the device's rate image, and the image's size and encoding, when the device
+	/// shades from one.
+	hardware: Option<([ghi::DescriptorSetHandle; 2], ghi::ShadingRateSupport)>,
+	pipelines: Pipelines<3>,
 }
 
 /// The `ShadingRateStages` struct holds one frame's two variable rate shading stages, recorded at either side of
 /// material evaluation.
 pub(super) struct ShadingRateStages {
 	pub(super) rate: ComputeStage<2>,
+	/// The conversion of the tile rates to the device's rate image, recorded right after `rate`; `None` when the
+	/// device shades from none.
+	pub(super) hardware: Option<ComputeStage<2>>,
 	/// `None` under `deferred`, which shades every pixel.
 	pub(super) fill: Option<ComputeStage<2>>,
 }
 
 impl ShadingRatePass {
 	/// Creates the stages' sets: the rate set reads `visibility`, `depth`, the previous frame's `lit` and `depth`, and
-	/// `previous_clip_transforms` from the transform store, and writes `rates`; the fill set copies within `filled`.
+	/// `previous_clip_transforms` from the transform store, and writes `targets`; the fill set copies within `filled`.
 	/// With `fills` false, as under `deferred` material evaluation, whose `Lit` takes no storage writes, the fill set
 	/// stays empty and no fill runs.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		scene_descriptor_set: ghi::DescriptorSetHandle,
-		rates: ghi::BaseImageHandle,
+		targets: ShadingRateTargets,
 		visibility: ghi::BaseImageHandle,
 		depth: ghi::ImageHandle,
 		previous_clip_transforms: ghi::BufferHandle<[ghi::pod::Mat4f]>,
@@ -205,7 +248,7 @@ impl ShadingRatePass {
 		let rate_set = set_layouts::create_set(context, set_layouts::SHADING_RATE, "Shading Rate Descriptor Set", |set| {
 			[
 				set.buffer("shading_rate_parameters", parameters),
-				set.image("rates", rates),
+				set.image("rates", targets.rates),
 				set.image("visibility", visibility),
 				set.texture("depth", depth),
 				set.texture_with_frame("previous_lit", filled.lit, -1),
@@ -234,12 +277,22 @@ impl ShadingRatePass {
 				]);
 			}
 		}
+		let hardware = targets.hardware.map(|hardware| {
+			let set = set_layouts::create_set(
+				context,
+				set_layouts::SHADING_RATE_HARDWARE,
+				"Hardware Shading Rate Descriptor Set",
+				|set| [set.image("hardware_rates", hardware.image)],
+			);
+			([rate_set, set], hardware.support)
+		});
 		Self {
 			rate_sets: [scene_descriptor_set, rate_set],
 			fill_sets: [rate_set, fill_set],
 			parameters,
 			velocity,
 			fills,
+			hardware,
 			pipelines: Pipelines::request(pipeline_manager, SHADING_RATE_PIPELINES),
 		}
 	}
@@ -259,10 +312,17 @@ impl ShadingRatePass {
 		exposure: f32,
 		settings: ShadingRateSettings,
 	) -> Option<ShadingRateStages> {
-		let [rate, fill] = self.pipelines.resolve(pipeline_manager)?;
+		let [rate, fill, hardware] = self.pipelines.resolve(pipeline_manager)?;
 		let frame_index = frame.key().frame_index() as u32;
-		*frame.map(self.parameters) =
-			shading_rate_parameters(sink, history, exposure, settings, frame_index, sink.reads(self.velocity));
+		*frame.map(self.parameters) = shading_rate_parameters(
+			sink,
+			history,
+			exposure,
+			settings,
+			frame_index,
+			sink.reads(self.velocity),
+			self.hardware.map(|(_, support)| support),
+		);
 		let extent = sink.render_extent();
 		Some(ShadingRateStages {
 			// One workgroup per tile, partial edge tiles included.
@@ -273,6 +333,17 @@ impl ShadingRatePass {
 				extent,
 				workgroup: Extent::new(TILE, TILE, 1),
 			},
+			// One thread per device tile, partial tiles included.
+			hardware: self.hardware.map(|(descriptor_sets, support)| ComputeStage {
+				label: "Hardware Shading Rate",
+				pipeline: hardware,
+				descriptor_sets,
+				extent: Extent::rectangle(
+					extent.width().div_ceil(support.tile_size),
+					extent.height().div_ceil(support.tile_size),
+				),
+				workgroup: Extent::new(TILE, TILE, 1),
+			}),
 			fill: self.fills.then_some(ComputeStage {
 				label: "Shading Rate Fill",
 				pipeline: fill,
@@ -285,7 +356,8 @@ impl ShadingRatePass {
 }
 
 /// Builds the rate and fill stages' constants for `sink` in frame `frame_index`. `copies_motion` says whether an
-/// enabled pass reads `Velocity` this frame.
+/// enabled pass reads `Velocity` this frame, and `hardware` how the device's rate image is sized and encoded, when
+/// there's one.
 fn shading_rate_parameters(
 	sink: &Sink,
 	history: Option<SinkHistory>,
@@ -293,6 +365,7 @@ fn shading_rate_parameters(
 	settings: ShadingRateSettings,
 	frame_index: u32,
 	copies_motion: bool,
+	hardware: Option<ghi::ShadingRateSupport>,
 ) -> ShadingRateParameters {
 	let previous = history.map_or(sink.view(), |history| history.view);
 	let (numerator, denominator_offset) = previous.depth_unprojection();
@@ -323,6 +396,9 @@ fn shading_rate_parameters(
 		copies_motion: copies_motion as u32,
 		opaque_count,
 		blurred_count,
+		hardware_tile: hardware.map_or(TILE, |support| support.tile_size),
+		hardware_coarsest: hardware.map_or(0, |support| u32::from(support.coarsest_rate)),
+		_padding: [0; 2],
 		opaque_tiles,
 		blurred_tiles,
 	}

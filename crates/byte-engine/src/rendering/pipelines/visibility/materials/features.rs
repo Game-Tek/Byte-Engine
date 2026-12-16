@@ -63,8 +63,8 @@ pub(crate) const RAY_HIT_PIPELINES: [&str; 2] = ["ray-hit-sort-scan", "ray-hit-s
 /// The trace and temporal pipelines, named as `Pipelines::request` takes them.
 pub(crate) const SSGI_PIPELINES: [&str; 2] = ["ssgi-trace", "ssgi-temporal"];
 
-/// The rate and fill pipelines of variable rate shading, named as `Pipelines::request` takes them.
-pub(crate) const SHADING_RATE_PIPELINES: [&str; 2] = ["shading-rate", "shading-rate-fill"];
+/// The rate, fill, and hardware rate pipelines of variable rate shading, named as `Pipelines::request` takes them.
+pub(crate) const SHADING_RATE_PIPELINES: [&str; 3] = ["shading-rate", "shading-rate-fill", "shading-rate-hardware"];
 
 /// The spreading pipeline, named as `Pipelines::request` takes it.
 pub(crate) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];

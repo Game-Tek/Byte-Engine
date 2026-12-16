@@ -24,7 +24,7 @@ use crate::rendering::{
 	Sink,
 	debug::debug_views::{DebugViewSettings, DebugViews, MAX_VIEWS_PER_PASS},
 	render_pass::bypass::ImageBypassPass,
-	targets::render_targets::{Placement, RenderTargets},
+	targets::render_targets::{Placement, RenderTargets, TargetScale},
 };
 
 pub trait RenderPassFunction = Fn(&mut ghi::implementation::CommandBufferRecording);
@@ -954,7 +954,20 @@ impl<'a> RenderPassBuilder<'a> {
 			.additional_uses(ghi::Uses::Clear | ghi::Uses::TransferSource);
 		let (name, format, uses) = target_identity(&builder);
 		let image = self.context.build_image(builder);
-		self.register_render_target(name, format, uses, image.into(), resolution_divisor, Placement::Member)
+		self.register_render_target(name, format, uses, image.into(), TargetScale::divided(resolution_divisor), Placement::Member)
+	}
+
+	/// Creates a transferable render-target image with one texel per `tile` × `tile` pixels of the sink, a partial
+	/// tile at the right or bottom edge included, such as a hardware shading-rate image. Otherwise it is like
+	/// [`Self::create_scaled_render_target`].
+	pub fn create_tiled_render_target(&mut self, builder: ghi::resources::image::Builder<'a>, tile: u32) -> RenderToResult {
+		let group = self.images.group(self.sink_id, self.context);
+		let builder = builder
+			.group(group)
+			.additional_uses(ghi::Uses::Clear | ghi::Uses::TransferSource);
+		let (name, format, uses) = target_identity(&builder);
+		let image = self.context.build_image(builder);
+		self.register_render_target(name, format, uses, image.into(), TargetScale::tiles(tile), Placement::Member)
 	}
 
 	/// Creates a full-resolution render target whose contents stay valid across frames.
@@ -965,7 +978,7 @@ impl<'a> RenderPassBuilder<'a> {
 		let builder = builder.additional_uses(ghi::Uses::TransferSource);
 		let (name, format, uses) = target_identity(&builder);
 		let image = self.context.build_image(builder);
-		self.register_render_target(name, format, uses, image.into(), 1, Placement::Persistent)
+		self.register_render_target(name, format, uses, image.into(), TargetScale::FULL, Placement::Persistent)
 	}
 
 	/// Creates a full-resolution render target that holds values only inside one render pass, such as a G-buffer that
@@ -980,7 +993,7 @@ impl<'a> RenderPassBuilder<'a> {
 		let image = self.context.build_image(builder);
 		// The renderer neither places nor initializes a persistent target, which is what an image without contents
 		// outside its pass needs.
-		self.register_render_target(name, format, uses, image.into(), 1, Placement::Persistent)
+		self.register_render_target(name, format, uses, image.into(), TargetScale::FULL, Placement::Persistent)
 	}
 
 	/// Registers `image` as a render target named `name` that this pass writes.
@@ -990,7 +1003,7 @@ impl<'a> RenderPassBuilder<'a> {
 		format: ghi::Formats,
 		uses: ghi::Uses,
 		image: ghi::BaseImageHandle,
-		resolution_divisor: u32,
+		scale: TargetScale,
 		placement: Placement,
 	) -> RenderToResult {
 		let image_index = self.images.insert(
@@ -999,7 +1012,7 @@ impl<'a> RenderPassBuilder<'a> {
 			image,
 			format,
 			uses,
-			resolution_divisor,
+			scale,
 			placement,
 		);
 		self.accesses.push((image_index, ghi::AccessPolicies::WRITE));
@@ -1029,7 +1042,7 @@ impl<'a> RenderPassBuilder<'a> {
 			format,
 			uses,
 			image.into(),
-			resolution_divisor,
+			TargetScale::divided(resolution_divisor),
 			Placement::PerFrame(image),
 		);
 		image

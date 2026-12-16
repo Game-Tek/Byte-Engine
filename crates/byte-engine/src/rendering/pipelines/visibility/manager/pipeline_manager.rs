@@ -601,7 +601,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			.settings
 			.features()
 			.shading_rate
-			.then(|| create_shading_rate_target(render_pass_builder));
+			.then(|| create_shading_rate_targets(render_pass_builder));
 		let gbuffer = (self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred)
 			.then(|| super::super::render_pass::create_gbuffer_targets(render_pass_builder));
 		let stage_counters = super::super::render_pass::StageCounters::new(render_pass_builder);

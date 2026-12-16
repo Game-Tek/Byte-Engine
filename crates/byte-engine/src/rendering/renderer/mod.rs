@@ -102,7 +102,7 @@ pub(crate) mod tests {
 			first_image,
 			ghi::Formats::RGBA16UNORM,
 			ghi::Uses::empty(),
-			1,
+			crate::rendering::targets::render_targets::TargetScale::FULL,
 			Placement::Persistent,
 		);
 		rt.insert(
@@ -111,7 +111,7 @@ pub(crate) mod tests {
 			second_image,
 			ghi::Formats::RGBA16UNORM,
 			ghi::Uses::empty(),
-			1,
+			crate::rendering::targets::render_targets::TargetScale::FULL,
 			Placement::Persistent,
 		);
 		rt.insert(
@@ -120,7 +120,7 @@ pub(crate) mod tests {
 			other_sink_image,
 			ghi::Formats::Depth32,
 			ghi::Uses::empty(),
-			1,
+			crate::rendering::targets::render_targets::TargetScale::FULL,
 			Placement::Persistent,
 		);
 		rt.alias(0, "first", "main");

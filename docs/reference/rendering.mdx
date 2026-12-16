@@ -1065,6 +1065,19 @@ and takes rate 1 on both axes.
 transform every frame, as the `velocity` stage does while a pass reads
 `Velocity`.
 
+When the device reports [shading-rate
+support](/docs/reference/ghi#shading-rate-attachments) for tile T, the
+`shading-rate` stage also writes `Hardware Shading Rate`, an image in the form
+a [shading-rate attachment](/docs/reference/ghi#shading-rate-attachments)
+takes. No raster draw reads it: every raster draw shades at 1 × 1, including
+`deferred` evaluation and the transparent phase.
+
+| Hardware rate | Value |
+| --- | --- |
+| Image | One `U8` texel per T × T pixels of the render extent, ⌈width ÷ T⌉ × ⌈height ÷ T⌉ texels, counted from the top-left corner. |
+| Rate | Per axis, the finest rate among the rate texels of the tiles the device tile overlaps, and no coarser than the device's coarsest rate. A covered tile counts as the device's coarsest rate, and a pixel in no tile counts as 1. A 4 × 1 or 1 × 4 block then takes 2 × 1 or 1 × 2, since the attachment holds neither. |
+| Encoding | As the attachment takes it: log₂ of the horizontal rate in bits 2–3 and log₂ of the vertical rate in bits 0–1. |
+
 ### Decals
 
 A decal is a box that changes the surface of every opaque pixel inside it before
@@ -1477,6 +1490,7 @@ its cost alone: it can include time other dispatches ran alongside it.
 | `Velocity` | Full size, two 16-bit float channels, written only in a frame where an enabled pass of the sink reads it. Red and green: the pixel's position less the position the same surface point had in the previous frame, in pixels, with x growing right and y growing down, both under the views without [jitter](#jitter). Each mesh moves by its previous and current shown transforms, and each deformed mesh by its vertices in the previous frame and this one; a mesh's first frame uses its current transform and vertices for both, and in the first frame after one that didn't write `Velocity`, every mesh uses its current transform for both. Where depth is 0, the direction's motion under the previous and current camera orientation. The surface is the opaque one: the transparent phase leaves `Velocity` as it was. [Lit particles](/docs/reference/particles#shading) are opaque and write their own motion: each corner of a particle's quad moves from where the particle's previous position and tumble put it, its position less its velocity times the frame's simulated step, and the motion between corners is interpolated. |
 | `Reactive` | Full size, 8-bit, written in the frames that write `Velocity`. How little a temporal pass trusts its history at each pixel, from 0 to 1: 0 where only opaque surfaces show, otherwise min(α, 0.9) for the coverage α of the nearest blended surface drawn there. |
 | `Shading Rate` | One 32-bit unsigned texel per whole 8 × 8 tile of the render extent, only when `render.shading-rate.enabled` is `true`: the tile's [shading rate](#variable-rate-shading), written by `shading-rate` and valid only within its frame. |
+| `Hardware Shading Rate` | One 8-bit texel per device tile of the render extent, only when `render.shading-rate.enabled` is `true` and the device reports shading-rate support: the [hardware rate](#variable-rate-shading), written by `shading-rate` and valid only within its frame. |
 | `Backdrop Color` | The opaque scene's light as it stood before the transparent phase, which `scenecolor` reads bilinearly, at half size: each texel holds the mean of the 2 × 2 `Lit` pixels it covers. `sceneposition` reads `Depth`, which the transparent phase leaves as it was. |
 | `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It holds the opaque layer, except in a frame that takes [screen scene queries](#screen-scene-queries): there the transparent phase replaces it with the blended layer's IDs, and `0xFFFFFFFF` where the layer covers nothing. It is valid only within the frame that drew it. |
 | `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and, with [contact shadows](#contact-shadows), the shadow-map visibility the contact-shadow trace multiplies its rays into, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |

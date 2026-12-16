@@ -114,6 +114,43 @@ pub enum Placement {
 	PerFrame(ghi::ImageHandle),
 }
 
+/// The `TargetScale` struct says how a render target's size follows its sink's extent, so the image keeps its
+/// relation to the sink through every resize.
+///
+/// Pass it to [`RenderTargets::insert`]; render passes pick one through
+/// [`crate::rendering::render_pass::RenderPassBuilder::create_scaled_render_target`] or
+/// [`crate::rendering::render_pass::RenderPassBuilder::create_tiled_render_target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetScale {
+	divisor: u32,
+	/// Whether a partial block of `divisor` pixels at the right or bottom edge takes a texel of its own.
+	rounds_up: bool,
+}
+
+impl TargetScale {
+	/// The sink's own extent.
+	pub const FULL: Self = Self::divided(1);
+
+	/// The sink's extent divided by `divisor`, rounded down and at least one: `2` gives half resolution.
+	pub const fn divided(divisor: u32) -> Self {
+		Self { divisor, rounds_up: false }
+	}
+
+	/// One texel per `tile` × `tile` pixels of the sink, a partial tile at the right or bottom edge included.
+	pub const fn tiles(tile: u32) -> Self {
+		Self { divisor: tile, rounds_up: true }
+	}
+
+	/// Returns the image extent for a sink at `extent`.
+	fn of(self, extent: Extent) -> Extent {
+		if self.rounds_up {
+			Extent::rectangle(extent.width().div_ceil(self.divisor).max(1), extent.height().div_ceil(self.divisor).max(1))
+		} else {
+			extent.scaled_down(self.divisor)
+		}
+	}
+}
+
 /// The `Target` struct describes one render-target image a sink's graph created.
 struct Target {
 	image: ghi::BaseImageHandle,
@@ -127,8 +164,8 @@ struct Target {
 	/// see [`RenderTargets::stand_in`].
 	stand_in: Option<(usize, RenderNode)>,
 	sink: usize,
-	/// Divides the sink extent to size the image. One means full sink resolution.
-	resolution_divisor: u32,
+	/// How the image's size follows the sink's extent.
+	scale: TargetScale,
 	/// Whether the image follows the sink's output extent instead of its render extent: it was created by the
 	/// upscaling pass or a pass after it; see [`RenderTargets::begin_output`].
 	at_output: bool,
@@ -213,7 +250,7 @@ impl RenderTargets {
 
 	/// Inserts a render-target image for a sink and returns its storage index.
 	///
-	/// The renderer sizes the image to the sink extent divided by `resolution_divisor`, rounded down and at least one.
+	/// The renderer sizes the image to the sink extent by `scale`.
 	/// A [`Placement::Member`] image was built into the sink's image group, so the renderer places it with the group
 	/// instead of resizing it alone.
 	pub fn insert(
@@ -223,11 +260,11 @@ impl RenderTargets {
 		image: ghi::BaseImageHandle,
 		format: ghi::Formats,
 		uses: ghi::Uses,
-		resolution_divisor: u32,
+		scale: TargetScale,
 		placement: Placement,
 	) -> usize {
 		assert!(
-			resolution_divisor > 0,
+			scale.divisor > 0,
 			"Render target '{name}' has a zero resolution divisor. The most likely cause is a divisor computed from an empty value."
 		);
 		if self.get_image_index(&name, sink_id).is_some() {
@@ -251,7 +288,7 @@ impl RenderTargets {
 			forwards: None,
 			stand_in: None,
 			sink: sink_id,
-			resolution_divisor,
+			scale,
 			at_output,
 			placement,
 			debug_slot: None,
@@ -303,7 +340,7 @@ impl RenderTargets {
 		from.sink == to.sink
 			&& from.format == to.format
 			&& from.at_output == to.at_output
-			&& from.resolution_divisor == to.resolution_divisor
+			&& from.scale == to.scale
 			&& from.uses.contains(to.uses)
 			&& from.placement == Placement::Member
 			&& to.placement == Placement::Member
@@ -357,7 +394,7 @@ impl RenderTargets {
 					image,
 					crate::rendering::SCENE_COLOR_FORMAT,
 					uses,
-					1,
+					TargetScale::FULL,
 					Placement::Persistent,
 				);
 				// The tiling pass presents the slots over the sink's final output, so they follow the output extent even
@@ -566,7 +603,7 @@ impl Target {
 	/// Returns the extent the image needs this frame: the extent its node renders at, divided by its divisor.
 	fn extent(&self, extents: SinkExtents) -> Extent {
 		let sink_extent = if self.at_output { extents.output } else { extents.render };
-		sink_extent.scaled_down(self.resolution_divisor)
+		self.scale.of(sink_extent)
 	}
 }
 
@@ -596,20 +633,19 @@ fn clear_value(format: ghi::Formats) -> ghi::ClearValue {
 mod tests {
 	use utils::Extent;
 
-	use super::{Placement, RenderNode, RenderTargets, SinkExtents};
+	use super::{Placement, RenderNode, RenderTargets, SinkExtents, TargetScale};
 	use crate::rendering::renderer::tests::image_handle;
 
-	/// Inserts a target of sink 0 named `name` with `image`, `format`, and `uses`, at full resolution unless
-	/// `divisor` says otherwise.
+	/// Inserts a target of sink 0 named `name` with `image`, `format`, and `uses`, sized by `scale`.
 	fn insert(
 		targets: &mut RenderTargets,
 		name: &str,
 		image: ghi::BaseImageHandle,
 		(format, uses): (ghi::Formats, ghi::Uses),
-		divisor: u32,
+		scale: TargetScale,
 		placement: Placement,
 	) -> usize {
-		targets.insert(name.into(), 0, image, format, uses, divisor, placement)
+		targets.insert(name.into(), 0, image, format, uses, scale, placement)
 	}
 
 	/// A shared-memory target built for `uses`.
@@ -624,7 +660,7 @@ mod tests {
 		targets.groups.push((0, ghi::debug::Device::new().create_image_group(None)));
 		let images = [1, 2, 3].map(image_handle);
 		let [a, b, c] = [("a", images[0]), ("b", images[1]), ("c", images[2])]
-			.map(|(name, image)| insert(&mut targets, name, image, member(ghi::Uses::empty()), 1, Placement::Member));
+			.map(|(name, image)| insert(&mut targets, name, image, member(ghi::Uses::empty()), TargetScale::FULL, Placement::Member));
 		targets.record_node(0, RenderNode::Pass(1), [b, c]);
 		targets.record_node(0, RenderNode::Scene(0), [a]);
 		targets.record_node(0, RenderNode::Pass(0), [a, b]);
@@ -682,7 +718,7 @@ mod tests {
 		]
 		.map(|(name, uses)| {
 			let image = images[targets.targets.len()];
-			insert(&mut targets, name, image, member(uses), 1, Placement::Member)
+			insert(&mut targets, name, image, member(uses), TargetScale::FULL, Placement::Member)
 		});
 		targets.record_node(0, RenderNode::Scene(0), [a]);
 		targets.record_node(0, RenderNode::Pass(0), [a, b, wide]);
@@ -747,17 +783,17 @@ mod tests {
 
 		let mut targets = RenderTargets::new();
 		let scene = (ghi::Formats::RGBu11u11u10, ghi::Uses::Image);
-		let scene = insert(&mut targets, "scene", image_handle(1), scene, 1, Placement::Member);
+		let scene = insert(&mut targets, "scene", image_handle(1), scene, TargetScale::FULL, Placement::Member);
 		let encoded = insert(
 			&mut targets,
 			"encoded",
 			image_handle(2),
 			member(ghi::Uses::Image),
-			1,
+			TargetScale::FULL,
 			Placement::Member,
 		);
 		let storage = (ghi::Formats::RGBu11u11u10, ghi::Uses::Image | ghi::Uses::Storage);
-		let storage = insert(&mut targets, "storage", image_handle(3), storage, 1, Placement::Member);
+		let storage = insert(&mut targets, "storage", image_handle(3), storage, TargetScale::FULL, Placement::Member);
 		assert!(!targets.forward_main(encoded, scene, RenderNode::Pass(0)));
 		// The scene's image lacks a use the replacement's readers and writers need.
 		assert!(!targets.forward_main(storage, scene, RenderNode::Pass(0)));
@@ -774,7 +810,7 @@ mod tests {
 			"persistent",
 			persistent,
 			member(ghi::Uses::empty()),
-			2,
+			TargetScale::divided(2),
 			Placement::Persistent,
 		);
 		let extent = Extent::rectangle(8, 4);
@@ -807,7 +843,7 @@ mod tests {
 			"History",
 			history.into(),
 			member(ghi::Uses::empty()),
-			2,
+			TargetScale::divided(2),
 			Placement::PerFrame(history),
 		);
 
@@ -856,7 +892,7 @@ mod tests {
 			"scene",
 			scene,
 			member(ghi::Uses::empty()),
-			1,
+			TargetScale::FULL,
 			Placement::Persistent,
 		);
 		targets.begin_output(0);
@@ -865,7 +901,7 @@ mod tests {
 			"upscaled",
 			upscaled,
 			member(ghi::Uses::empty()),
-			2,
+			TargetScale::divided(2),
 			Placement::Persistent,
 		);
 		let extents = SinkExtents {

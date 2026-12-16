@@ -17,10 +17,10 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
-		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture,
-		Circle, ConstantRepeat, DeadZone, DeviceHandle, ExponentialRepeat, Function, InputCollector, InputSink, Invert, Repeat,
-		RepeatTiming, ResolvedAction, SeatHandle, Sphere, TickPolicy, TriggerMode, TriggerReference, Types, Value,
-		ValueMapping,
+		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, AngularField, Axis2, Axis3,
+		Bindings, Capture, Circle, ConstantRepeat, DeadZone, DeviceHandle, ExponentialRepeat, Function, InputCollector,
+		InputSink, Invert, Repeat, RepeatTiming, ResolvedAction, SeatHandle, Sphere, TickPolicy, TriggerMode, TriggerReference,
+		Types, Value, ValueMapping,
 		devices::device::DeviceClassHandle,
 		mapping::trigger::TriggerDescription,
 		utils::{register_gamepad_device_class, register_keyboard_device_class, register_pointer_device_class},
@@ -1393,7 +1393,8 @@ fn saved_bindings_read_back_as_the_same_document() {
 			"Move": ["Keyboard.Down", { "source": "Keyboard.W", "value": [0, 0, 1] }],
 			"Select": [{ "source": "Pointer.Position", "triggered_by": "Pointer.LeftButton", "on": "drag" }],
 			"Crouch": [{ "source": "Keyboard.Space", "on": "toggle" }],
-			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "actuation": [0.75, 0.25], "curve": 2.0, "invert": ["y"] }]
+			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "actuation": [0.75, 0.25], "curve": 2.0, "invert": ["y"] }],
+			"Jump": [{ "source": "Pointer.Position", "field": [90.0, 45.0] }, { "source": "Pointer.Position", "field": [270.0, 22.5, 10.0] }]
 		} }"#,
 	)
 	.unwrap();
@@ -1441,6 +1442,14 @@ fn bindings_documents_reject_unknown_members() {
 		(
 			r#"{ "actions": { "Move": [{ "source": "Gamepad.LeftStick", "invert": ["z"] }] } }"#,
 			"`invert`",
+		),
+		(
+			r#"{ "actions": { "Up": [{ "source": "Gamepad.LeftStick", "field": [90, 0] }] } }"#,
+			"`field`",
+		),
+		(
+			r#"{ "actions": { "Up": [{ "source": "Gamepad.LeftStick", "field": [90, 45, 45] }] } }"#,
+			"`field`",
 		),
 	] {
 		let error = Bindings::from_json(source).unwrap_err();
@@ -1902,4 +1911,120 @@ fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
 		gamepad(&mut fixture, &mut sink, device, "Gamepad.RightTrigger", Value::Float(0.15)),
 		[Value::Float(0.0)]
 	);
+}
+
+/// Creates four Boolean actions, each pressed by the left stick pointing into one 45 degree field with `margin`, in the
+/// order right, up, left, down.
+fn stick_directions(sink: &mut Sink, margin: f32) -> [Handle; 4] {
+	[0.0, 90.0, 180.0, 270.0].map(|center| {
+		let field = AngularField::new(center, 45.0).unwrap().margin(margin).unwrap();
+		sink.actions.create(Action::new(
+			"Direction",
+			&[ActionBindingDescription::new("Gamepad.LeftStick").mapped(ValueMapping::from(false).field(field))],
+			Types::Boolean,
+		))
+	})
+}
+
+/// Records the left stick at (`x`, `y`) and returns which of `directions` changed, and to what.
+fn point(
+	fixture: &mut Fixture,
+	sink: &mut Sink,
+	device: DeviceHandle,
+	directions: [Handle; 4],
+	x: f32,
+	y: f32,
+) -> Vec<(usize, bool)> {
+	fixture.collector.record(
+		SeatHandle::stub(),
+		device,
+		TriggerReference::Name("Gamepad.LeftStick"),
+		Circle::new(x, y).into(),
+		None,
+	);
+	fixture
+		.pull(sink, pass)
+		.into_iter()
+		.map(|action| {
+			let index = directions.iter().position(|handle| action.handle == Some(*handle)).unwrap();
+			(index, action.value == Value::Bool(true))
+		})
+		.collect()
+}
+
+#[test]
+fn four_angular_fields_turn_a_stick_into_four_directions() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let device = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	let directions = stick_directions(&mut sink, 0.0);
+	let (right, up, left, down) = (0, 1, 2, 3);
+
+	assert!(
+		point(&mut fixture, &mut sink, device, directions, 0.0, 0.5).is_empty(),
+		"short of the press point"
+	);
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.1, 0.9), [(up, true)]);
+	assert!(
+		point(&mut fixture, &mut sink, device, directions, 0.0, 1.0).is_empty(),
+		"a held field publishes only edges"
+	);
+	// Crossing into another field releases one and presses the other; the dominant axis decides.
+	assert_eq!(
+		point(&mut fixture, &mut sink, device, directions, -0.9, 0.3),
+		[(up, false), (left, true)]
+	);
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.0, 0.0), [(left, false)]);
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.2, -0.8), [(down, true)]);
+	assert_eq!(
+		point(&mut fixture, &mut sink, device, directions, 0.4, 0.0),
+		[(down, false)],
+		"below the release point"
+	);
+	// A value exactly on the border between two fields presses neither.
+	assert!(point(&mut fixture, &mut sink, device, directions, 0.7, 0.7).is_empty());
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.9, 0.0), [(right, true)]);
+}
+
+#[test]
+fn an_angular_margin_keeps_a_stick_on_a_border_from_switching_fields_back_and_forth() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let device = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	let directions = stick_directions(&mut sink, 10.0);
+	let (right, up) = (0, 1);
+	let at = |degrees: f32| (degrees.to_radians().cos(), degrees.to_radians().sin());
+
+	let mut turn = |degrees: f32| {
+		let (x, y) = at(degrees);
+		point(&mut fixture, &mut sink, device, directions, x, y)
+	};
+
+	// A released field presses only 10 degrees inside its 45 degree half-width.
+	assert!(turn(50.0).is_empty(), "40 degrees from up's center");
+	assert_eq!(turn(56.0), [(up, true)]);
+	// A pressed field holds to its border, then the stick crosses into right's margin, which presses neither.
+	assert!(turn(46.0).is_empty());
+	assert_eq!(turn(40.0), [(up, false)]);
+	assert!(turn(46.0).is_empty(), "wobbling back over the border doesn't press up again");
+	assert_eq!(turn(33.0), [(right, true)]);
+}
+
+#[test]
+fn an_angular_field_needs_a_half_width_up_to_180_and_a_margin_of_zero_or_more() {
+	assert_eq!(
+		AngularField::new(-90.0, 45.0).map(AngularField::bounds),
+		Ok((270.0, 45.0, 0.0))
+	);
+	assert!(AngularField::new(0.0, 180.0).is_ok());
+	for (center, half_width) in [(0.0, 0.0), (0.0, 181.0), (f32::NAN, 45.0), (0.0, f32::NAN)] {
+		assert!(AngularField::new(center, half_width).is_err(), "{center}, {half_width}");
+	}
+	let field = AngularField::new(0.0, 45.0).unwrap();
+	assert!(field.margin(44.0).is_ok());
+	for margin in [-1.0, 45.0, f32::NAN] {
+		assert!(field.margin(margin).is_err(), "{margin}");
+	}
 }

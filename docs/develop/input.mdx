@@ -83,6 +83,12 @@ An analog trigger on a Boolean action follows the
   release points. It stays a pure function: the sink passes in the action's
   previous value for the record's seat and device, since the gap between the
   points needs it.
+- `AngularField::pressed`, in `input/mod.rs`, does the same for a stick bound
+  to a Boolean action: a pure function of the value, the actuation points, and
+  the previous value. Each field decides alone, so fields of different actions
+  never share state; the margin narrows where a field presses rather than
+  widening where it holds, so fields that tile the circle never press two at
+  once.
 - `input/devices/sink.rs` drops a Boolean value that equals the held one,
   before storing, publishing, or offering it, so each pull reaches
   applications as one press and one release.

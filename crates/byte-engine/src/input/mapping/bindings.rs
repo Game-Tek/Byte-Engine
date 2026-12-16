@@ -18,7 +18,8 @@ use resource_management::parameters::Parameters;
 use serde_json::{Map, Value as Json};
 
 use super::super::{
-	ActionBindingDescription, Actuation, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode, Value, ValueMapping,
+	ActionBindingDescription, Actuation, AngularField, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode,
+	Value, ValueMapping,
 };
 use crate::configuration::resolve_application_path;
 
@@ -252,6 +253,24 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 			.ok_or_else(|| invalid("`actuation`", expected))?;
 		parsed.mapping = parsed.mapping.actuation(actuation);
 	}
+	if let Some(field) = object.get("field") {
+		let expected = "an array of 2 or 3 numbers, `[center, half_width]` or `[center, half_width, margin]`, in degrees, with 0 < half_width ≤ 180 and 0 ≤ margin < half_width";
+		let numbers = field.as_array().map(|numbers| {
+			numbers
+				.iter()
+				.map(|number| number.as_f64().map(|number| number as f32))
+				.collect::<Option<Vec<_>>>()
+		});
+		let field = match numbers.flatten().as_deref() {
+			Some(&[center, half_width]) => AngularField::new(center, half_width).ok(),
+			Some(&[center, half_width, margin]) => AngularField::new(center, half_width)
+				.and_then(|field| field.margin(margin))
+				.ok(),
+			_ => None,
+		}
+		.ok_or_else(|| invalid("`field`", expected))?;
+		parsed.mapping = parsed.mapping.field(field);
+	}
 	if let Some(curve) = object.get("curve") {
 		let exponent = curve
 			.as_f64()
@@ -275,12 +294,12 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 	if let Some(key) = object.keys().find(|key| {
 		!matches!(
 			key.as_str(),
-			"source" | "triggered_by" | "on" | "function" | "value" | "dead_zone" | "actuation" | "curve" | "invert"
+			"source" | "triggered_by" | "on" | "function" | "value" | "dead_zone" | "actuation" | "field" | "curve" | "invert"
 		)
 	}) {
 		return Err(invalid(
 			&format!("Member '{key}'"),
-			"absent; a binding only has `source`, `triggered_by`, `on`, `function`, `value`, `dead_zone`, `actuation`, `curve`, and `invert`",
+			"absent; a binding only has `source`, `triggered_by`, `on`, `function`, `value`, `dead_zone`, `actuation`, `field`, `curve`, and `invert`",
 		));
 	}
 	Ok(parsed)
@@ -339,6 +358,14 @@ fn write_binding(binding: &Binding) -> Json {
 	if let Some(actuation) = binding.mapping.actuation {
 		let (press, release) = actuation.bounds();
 		object.insert("actuation".into(), Json::Array(vec![press.into(), release.into()]));
+	}
+	if let Some(field) = binding.mapping.field {
+		let (center, half_width, margin) = field.bounds();
+		let mut numbers = vec![center.into(), half_width.into()];
+		if margin != 0.0 {
+			numbers.push(margin.into());
+		}
+		object.insert("field".into(), Json::Array(numbers));
 	}
 	if let Some(exponent) = binding.mapping.curve {
 		object.insert("curve".into(), exponent.into());

@@ -1124,6 +1124,7 @@ impl Renderer {
 							.with_history(history_continues)
 							.with_scene(scene)
 							.with_exposure_scale(camera.exposure_scale())
+							.with_auto_exposure(camera.auto_exposure())
 							.with_detail_level(camera.detail_level())
 							.with_lens(camera.f_number(), camera.focus_distance(), camera.sensor_height())
 							.with_frame_interval(frame_interval)
@@ -1143,6 +1144,9 @@ impl Renderer {
 						let mut read_targets = crate::rendering::TargetSet::default();
 						// The scene renders at the scale the enabled upscaling pass asks for; any other pass asks for 1.
 						let mut render_scale = 1.0f32;
+						// A pass that meters the scene replaces the exposure of a camera that adapts; the last one in
+						// graph order wins.
+						let mut metered_exposure: Option<f32> = None;
 						for node in self.pass_nodes.iter().filter(|node| node.sink == *sink_id) {
 							let hints = node.hints(registrations);
 							samples_lens |= hints.samples_lens;
@@ -1164,11 +1168,18 @@ impl Renderer {
 							}
 							coverage.extend(&hints.coverage);
 							render_scale = render_scale.min(hints.render_scale);
+							metered_exposure = hints.metered_exposure.or(metered_exposure);
 							if node.state(registrations) == RenderPassState::Enabled {
 								read_targets = read_targets.union(node.reads);
 							}
 						}
+						// A camera that keeps its own exposure ignores a meter's last reading, so turning adaptation off
+						// takes effect in the same frame.
+						let exposure_scale = metered_exposure
+							.filter(|_| camera.auto_exposure().is_some())
+							.unwrap_or(camera.exposure_scale());
 						let sink = sink
+							.with_exposure_scale(exposure_scale)
 							.with_read_targets(read_targets)
 							.with_lens_blur(lens_blur)
 							.with_motion_blur(motion_blur)

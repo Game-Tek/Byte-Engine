@@ -132,6 +132,8 @@ pub struct Sink {
 	/// [`Self::at_output`].
 	at_output: bool,
 	exposure_scale: f32,
+	/// How the sink's camera adapts its exposure, or `None` while it keeps its own.
+	auto_exposure: Option<crate::rendering::AutoExposure>,
 	/// The lens's f-number, focus distance in meters, and sensor height in meters; see [`Self::with_lens`].
 	lens: [f32; 3],
 	frame_interval: MediaTime,
@@ -177,6 +179,7 @@ impl Sink {
 			output_extent: extent,
 			at_output: false,
 			exposure_scale: 1.0,
+			auto_exposure: None,
 			lens: [f32::INFINITY, 10.0, 0.024],
 			frame_interval: MediaTime::ZERO,
 			motion: crate::accessibility::MotionPreference::Full,
@@ -363,6 +366,12 @@ impl Sink {
 		self.camera_view
 	}
 
+	/// Sets how the sink's camera adapts its exposure, as returned by [`crate::rendering::Camera::auto_exposure`].
+	pub fn with_auto_exposure(mut self, auto_exposure: Option<crate::rendering::AutoExposure>) -> Self {
+		self.auto_exposure = auto_exposure;
+		self
+	}
+
 	/// Sets the camera exposure as a linear factor, as returned by [`crate::rendering::Camera::exposure_scale`].
 	pub fn with_exposure_scale(mut self, exposure_scale: f32) -> Self {
 		self.exposure_scale = exposure_scale;
@@ -473,6 +482,12 @@ impl Sink {
 	/// [`Self::with_detail_level`].
 	pub fn detail_level(&self) -> Option<u32> {
 		self.detail_level
+	}
+
+	/// Returns how the sink's camera adapts its exposure, or `None` while it keeps its own. A pass that meters the
+	/// scene, as auto exposure does, meters only sinks that return one.
+	pub fn auto_exposure(&self) -> Option<crate::rendering::AutoExposure> {
+		self.auto_exposure
 	}
 
 	/// Returns the camera exposure as a linear factor. Passes that write scene light multiply it in, so later passes

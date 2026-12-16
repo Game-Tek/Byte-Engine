@@ -60,7 +60,7 @@ the last pass wrote it, without encoding it again.
 | Render graph | A window with a camera records the passes registered for all sinks and those registered for windows, in the order they were registered, over its scene. A window without one records only the passes registered for it, in the order they were registered, over black; with none registered, it presents nothing. A window's passes must be registered before the frame after the window is created, and registering one later stops the application. |
 | Closing | The main window is the first one opened. Closing it, with its close button or a `CloseWindow` message naming it, quits the application. Closing any other window closes it alone: the renderer waits for the frames in flight, destroys its swapchain, and stops rendering it, and the other windows keep rendering. A `CloseWindow` message applies before the next frame; one naming no open window does nothing. |
 | Camera changes | A `SetWindowCamera` message on the application's message scope, naming the handle the window was created with and a camera, makes the window show that camera from the next frame on. It applies only to a window created with a camera; a message naming any other window, or no open window, is logged and left out. A camera that doesn't exist yet leaves the window without a scene until it does. |
-| Cuts | A cut is a sink's frame that shows another camera than its previous frame did, or the same camera at a [placement](#shown-transforms) that frame first shows. A cut starts every temporal history afresh: motion vectors, temporal antialiasing, upscaling, SSGI, and particle motion take the camera as still, as on a sink's first frame. A frame after one the sink skipped is a cut too. |
+| Cuts | A cut is a sink's frame that shows another camera than its previous frame did, or the same camera at a [placement](#shown-transforms) that frame first shows. A cut starts every temporal history afresh: motion vectors, temporal antialiasing, upscaling, SSGI, and particle motion take the camera as still, as on a sink's first frame, and auto exposure snaps to its target. A frame after one the sink skipped is a cut too. |
 | Feature changes | A `SetWindowFeatures` message on the application's message scope, naming the handle the window was created with, applies before the next frame. Only cursor capture changes on an open window; a change to another feature is logged and left out, and so is a message naming no open window. |
 | Pointer changes | A `SetWindowPointer` message on the application's message scope, naming the handle the window was created with and a [pointer shape](#pointer-shapes), applies before the next frame. A message naming no open window is logged and left out. |
 
@@ -90,7 +90,8 @@ image whatever the shape.
 | Field | Default | Rule |
 | --- | --- | --- |
 | Field of view | 45° | Vertical, in degrees, above 0 and below 180. |
-| Exposure | 0 stops | The exposure scale is 2 to the power of the stops, within ±64. |
+| Exposure | 0 stops | The exposure scale is 2 to the power of the stops, within ±64. While [auto exposure](#auto-exposure) meters a sink, the meter sets that sink's exposure scale instead. |
+| Auto exposure | None | None, or the [auto exposure settings](#auto-exposure) the camera adapts its exposure with. |
 | Near and far planes | 0.1 and 100 | In meters along the view direction, the near plane above 0 and below the far plane, the far plane finite. |
 | Projection | Perspective | Sinks always use a perspective view. The aspect ratio comes from the sink's extent. |
 | F-number | ∞ | Above 0. ∞ is a pinhole, which keeps every depth in focus. |
@@ -258,6 +259,7 @@ animation steps once per frame.
 | Depth-of-field reference | `depth-of-field-reference` | `Depth of Field Reference`, and its mean as `Depth of Field Reference Red`, `Green`, and `Blue` | In place of depth of field. Its setup function installs it bypassed. |
 | Depth of field | `depth-of-field` | `Depth of Field`, and the unfiltered blur as `Depth of Field Gathered` | After scene light and fog, before motion blur, lens flare, bloom, and tone mapping. |
 | Motion blur | `motion-blur` | `Motion Blur` | After scene light and fog, before lens flare, bloom, and tone mapping. Reads `Velocity`. Needs the visibility pipeline. See [Motion blur](#motion-blur). |
+| Auto exposure | `auto-exposure` | Nothing; `main` passes through unchanged | After everything that writes scene light, before color correction and tone mapping. See [Auto exposure](#auto-exposure). |
 | Lens flare | `lens-flare` | `Lens Flare Output` | Before bloom and tone mapping. |
 | Bloom | `bloom` | `Bloom Output` | After everything that writes scene light, before tone mapping. |
 | Antialiasing | `smaa` | `SMAA Output`, `SMAA Edges` | After the `main` to filter, before sharp overlays. Reads `depth` when the sink has one; see [SMAA](#smaa). |
@@ -279,6 +281,7 @@ a `stage.<name>` metric for each stage they record in a frame:
 | Atmosphere sky | `sky-transmittance` and `sky-multiple-scattering` in frames that rebuild the atmosphere, `sky-view` in frames that rebuild the view, and `sky-composite` |
 | Sky environment | In frames that regenerate it: `sky-environment-transmittance` and `sky-environment-multiple-scattering` when the atmosphere changed, `sky-environment-view`, `sky-environment-capture`, and `sky-environment-prefilter` |
 | Depth of field | `depth-of-field-prepare`, `depth-of-field-gather`, `depth-of-field-filter` |
+| Auto exposure | `auto-exposure-histogram`, `auto-exposure-adapt` |
 | Lens flare | `lens-flare-extract`, `lens-flare-downsample`, `lens-flare-features`, `lens-flare-composite` |
 | Bloom | `bloom-extract`, `bloom-downsample` and `bloom-upsample` when the levels need them, `bloom-composite` |
 | Antialiasing | `smaa-edges`, `smaa-resolve` |
@@ -443,6 +446,39 @@ distance in pixels from p to a tap s, and z for the linear view depth in
 The pass offers three debug views: `velocity`, v divided by R in red and
 green, mapped from −1 to 1 onto 0 to 1; `blur-length`, \|v\| divided by R in
 every channel; and `neighbor-max`, N mapped as `velocity` maps v.
+
+### Auto exposure
+
+Auto exposure meters the scene light of each sink whose camera has auto
+exposure settings, on the GPU, and moves the sink's exposure toward the light
+it sees, the way an eye adapts. A camera without them keeps its own exposure. Its terms follow the
+histogram eye adaptation of Unreal Engine and the exposure of Lagarde and de
+Rousiers, *Moving Frostbite to Physically Based Rendering* (2014).
+
+| Setting | Default | Rule |
+| --- | --- | --- |
+| Minimum and maximum EV100 | −10 and 20 | The darkest and brightest target. The minimum is at or below the maximum. |
+| Histogram range | EV100 −10 to 20 | The minimum is below the maximum. |
+| Low and high percentile | 10 % and 90 % | Within 0 to 100, the low below the high. |
+| Speed up and speed down | 3 and 1 per second | 0 or more. |
+| Compensation | 0 stops | Any finite number. |
+
+| Term | Definition |
+| --- | --- |
+| Sample | Every second pixel of `main` on each axis, from the top-left pixel. |
+| Luminance `L` | 0.2126 R + 0.7152 G + 0.0722 B of the sample, divided by the exposure scale the frame wrote scene light with, in cd/m². |
+| EV100 | log<sub>2</sub>(L × 100 / 12.5). |
+| Histogram | 64 bins of equal width in EV100 from the histogram minimum to the histogram maximum. A sample below the range counts in the first bin, and one at or above it in the last bin. A bin's EV100 is the EV100 at its center. |
+| Target | The mean EV100 of the samples between the low and the high percentile of the histogram, each bin weighted by how many of its samples lie between them, held to the minimum and maximum EV100. A frame with no samples keeps the previous adapted EV100 as its target. |
+| Adapted EV100 `e` | On a sink's first frame and on every [cut](#windows), the target. On every later frame, e + (target − e) × (1 − exp(−Δt × speed)), where Δt is the sink's frame interval in seconds, and speed is the speed up when the target is above e and the speed down otherwise. |
+| Exposure scale | 2<sup>compensation</sup> / (1.2 × 2<sup>e</sup>), the scale a camera at EV100 e has, as under [Camera](#camera). |
+
+| Rule | Value |
+| --- | --- |
+| Metered sinks | The pass meters a sink only in frames whose camera has auto exposure settings, with that camera's settings. A frame without them, or a bypassed pass, ends the sink's metering; the next frame it meters starts afresh, as on a sink's first frame. |
+| Sink exposure | While the pass meters a sink, its exposure scale is the last exposure scale of the sink's meter that a completed frame reported, usually 2 or 3 frames old. Before the first report, and in every frame the pass doesn't meter the sink, it's the camera's. |
+| Frame-wide work | Exposure still follows each scene's [first sink](#pipelines-and-passes). Every sink meters its own `main`. |
+| `main` | Unchanged. |
 
 ### Color correction
 

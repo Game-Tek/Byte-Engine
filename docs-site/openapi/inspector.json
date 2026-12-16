@@ -1756,6 +1756,74 @@
 						"default": 0,
 						"description": "Exposure in stops."
 					},
+					"auto_exposure": {
+						"type": ["object", "null"],
+						"additionalProperties": false,
+						"default": null,
+						"description": "How the camera adapts its exposure to the light it sees, or null to keep `exposure`. A missing field takes its default.",
+						"properties": {
+								"min_ev100": {
+									"type": "number",
+									"format": "float",
+									"default": -10,
+									"description": "Darkest scene, in EV100, the camera adapts to. At or below `max_ev100`."
+								},
+								"max_ev100": {
+									"type": "number",
+									"format": "float",
+									"default": 20,
+									"description": "Brightest scene, in EV100, the camera adapts to."
+								},
+								"histogram_min_ev100": {
+									"type": "number",
+									"format": "float",
+									"default": -10,
+									"description": "EV100 at the lower edge of the meter's histogram. Below `histogram_max_ev100`."
+								},
+								"histogram_max_ev100": {
+									"type": "number",
+									"format": "float",
+									"default": 20,
+									"description": "EV100 at the upper edge of the meter's histogram."
+								},
+								"low_percent": {
+									"type": "number",
+									"format": "float",
+									"minimum": 0,
+									"maximum": 100,
+									"default": 10,
+									"description": "Percentage of the darkest samples the meter leaves out. Below `high_percent`."
+								},
+								"high_percent": {
+									"type": "number",
+									"format": "float",
+									"minimum": 0,
+									"maximum": 100,
+									"default": 90,
+									"description": "Percentage, from the darkest, at which the meter stops counting samples."
+								},
+								"speed_up": {
+									"type": "number",
+									"format": "float",
+									"minimum": 0,
+									"default": 3,
+									"description": "How fast, per second, the exposure follows a brighter scene."
+								},
+								"speed_down": {
+									"type": "number",
+									"format": "float",
+									"minimum": 0,
+									"default": 1,
+									"description": "How fast, per second, the exposure follows a darker scene."
+								},
+								"compensation": {
+									"type": "number",
+									"format": "float",
+									"default": 0,
+									"description": "Stops added to the metered exposure."
+								}
+						}
+					},
 					"detail_level": {
 						"type": ["integer", "null"],
 						"format": "uint32",

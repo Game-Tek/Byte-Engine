@@ -320,6 +320,23 @@ impl GraphicsApplication {
 			.add_pixel_step(BloomCompositePass::PIPELINE, BloomComposite { settings });
 	}
 
+	/// Installs the auto exposure meter for every current and future render sink.
+	///
+	/// The meter adapts the exposure of every camera that asks for it with [`rendering::Camera::with_auto_exposure`]:
+	/// it measures the scene light the camera's sinks show on the GPU and moves their exposure toward it over time,
+	/// the way an eye adapts. Every other camera keeps its own exposure. Call it after the passes that write scene
+	/// light, such as the visibility pipeline, the atmosphere sky, and
+	/// [`GraphicsApplication::setup_exponential_height_fog_render_pass`], and before
+	/// [`GraphicsApplication::setup_color_correction_render_pass`] and tone mapping. It leaves `main` unchanged. Use
+	/// `render.pass.auto-exposure` to enable or bypass it at runtime; while bypassed, every camera keeps its own
+	/// exposure.
+	pub fn setup_auto_exposure_render_pass(&mut self) {
+		self.renderer.add_render_pass(
+			rendering::render_passes::camera_effects::auto_exposure::AutoExposureMeter,
+			rendering::SinkScope::All,
+		);
+	}
+
 	/// Installs depth of field for every current and future render sink.
 	///
 	/// The pass blurs `main` by each sink's camera lens, set with [`rendering::Camera::set_f_number`] and

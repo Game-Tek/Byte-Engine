@@ -45,7 +45,7 @@ pub mod targets;
 
 
 
-pub use targets::camera::{Camera, CameraUpdate};
+pub use targets::camera::{AutoExposure, Camera, CameraUpdate};
 pub use decal::Decal;
 pub use debug::{DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape};
 pub use debug::debug_views::{DebugViewCatalog, DebugViews, ShownDebugViews};

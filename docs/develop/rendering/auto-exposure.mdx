@@ -1,0 +1,68 @@
+---
+title: Auto exposure
+description: Learn how the auto exposure pass meters scene light on the GPU and feeds the exposure back to the CPU, and what a change to it must keep true.
+icon: Sun
+---
+
+Read this page before you change the `auto-exposure` pass, its shaders, or how a sink gets its exposure scale. What
+the pass computes is specified under [Auto exposure](/docs/reference/rendering#auto-exposure) in the rendering
+reference.
+
+## Why the exposure comes back through the CPU
+
+The renderer applies exposure as scene light is written: material evaluation, the sky, fog, and particles multiply
+it in, so `main` holds light that fits half-precision floats. About 25 places read that exposure as a CPU number,
+through `Sink::exposure_scale`. Among them are the history ratios of temporal antialiasing, SSGI, surfel GI, and
+reflections, MetalFX's pre-exposure, which Metal takes as a CPU value, and the shadow range of local lights, which
+the CPU picks.
+
+Moving all of them onto a GPU buffer would rewrite every one, and MetalFX and the shadow range would still need a
+readback. Instead, the GPU does all of the metering and adaptation, keeps the adapted state in its own buffer, and
+copies that state to a per-frame readback buffer. Once a frame completes, `AutoExposurePass::prepare` reads it and
+returns it from `hints` as `PassHints::metered_exposure`. The renderer reads hints before scene pipelines prepare and
+sets the exposure on the sink, so every reader sees one value per frame. `PassHints::metered_exposure` is open to any
+pass that meters the scene; the last enabled one in graph order wins.
+
+The value arrives 2 or 3 frames after the GPU computed it. Adaptation takes seconds, so the delay doesn't show.
+
+## Each camera opts in
+
+The settings belong to the camera, `Camera::auto_exposure`, and reach the pass through
+`Sink::auto_exposure`. One registered pass serves every sink. It meters a sink only while the sink's camera has
+settings; in a frame without them it records nothing and ends its run, so the next metered frame starts afresh. The
+renderer applies `PassHints::metered_exposure` only to a camera with settings. Hints are read before the pass
+prepares, so without that check, a camera that stopped adapting, or a window switched to a camera that never
+adapted, would show one frame at the old metered exposure.
+
+## Rules a change must keep
+
+- **No feedback loop.** The histogram shader divides each sample by the exposure scale that frame wrote scene light
+  with, `inverse_exposure`. The meter therefore measures scene luminance, whatever exposure the CPU applied, and the
+  delay can't make the exposure oscillate. Keep the parameters' exposure equal to `Sink::exposure_scale` of the frame
+  being metered.
+- **State stays on the GPU.** The adapt shader reads the previous adapted EV100 from its own state buffer, never from
+  the CPU. The CPU only reads the result.
+- **Stale readbacks are ignored.** A readback copy keeps what it last received, so a copy from before a run ended could
+  come back when metering starts again. Every run has a generation number,
+  which the adapt shader writes into the state, and the CPU takes a readback only from the current generation.
+- **Cuts snap.** On a sink's first frame, after a bypass or a frame whose camera didn't adapt, and on a cut, the
+  `reset` parameter makes the adapted EV100 equal the target.
+- **CPU-side constants.** Everything that's the same for every sample or bin is computed in
+  `auto_exposure_shader_data`: the bin mapping, the per-frame rates `1 − exp(−Δt × speed)`, and the compensation.
+
+## Known limits
+
+- **Half-float clipping after a jump.** For the few frames before a new exposure arrives, a scene that became more
+  than about 10 stops brighter can clip at 65,504 in `main`. The meter then reads those samples too dark, but each
+  frame still moves the exposure toward bright, so it converges a few frames later.
+- **Each sink meters alone.** Frame-wide work, including the lighting upload, follows each scene's first sink. In XR
+  both eyes meter their own image, so their exposure can differ slightly while lighting follows the first eye.
+- **No metering mask.** Every sample weighs the same. A center-weighted mask would be a new setting and a weight in
+  the histogram shader.
+
+## Tests
+
+The tests in `auto_exposure.rs` run the production shaders through the BESL VM. They check that a uniform scene
+meters as its own luminance at any exposure, that a small bright light inside the high percentile doesn't move the
+target, that one frame's step follows the speed for its direction, that targets stay inside the EV100 limits, and
+that adapting clears the histogram.

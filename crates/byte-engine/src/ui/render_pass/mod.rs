@@ -55,6 +55,7 @@ use cache::*;
 use blur::*;
 use damage::*;
 use data::*;
+pub(crate) use data::UiPixelRegion;
 use snapshot::update_from_render;
 use fill::*;
 use geometry::*;
@@ -287,6 +288,10 @@ pub struct AdoptedRender {
 	damage_rects: Vec<Geometry>,
 	/// The layout-unit rectangle that holds everything the adopted render paints; see [`engine::Render::painted`].
 	painted: Option<Geometry>,
+	/// What the adopted render covers of the scene under it, in layout units; see [`engine::Render::opaque`] and
+	/// [`engine::Render::blurred`].
+	opaque: engine::CoverageRects,
+	blurred: engine::CoverageRects,
 }
 
 impl Clone for AdoptedRender {
@@ -299,6 +304,8 @@ impl Clone for AdoptedRender {
 			damage_base: self.damage_base,
 			damage_rects: self.damage_rects.clone(),
 			painted: self.painted,
+			opaque: self.opaque.clone(),
+			blurred: self.blurred.clone(),
 		}
 	}
 	/// Reuses every list and entry buffer, so a sink taking a same-shaped render allocates nothing.
@@ -310,6 +317,8 @@ impl Clone for AdoptedRender {
 		self.damage_base = source.damage_base;
 		self.damage_rects.clone_from(&source.damage_rects);
 		self.painted = source.painted;
+		self.opaque.clone_from(&source.opaque);
+		self.blurred.clone_from(&source.blurred);
 	}
 }
 
@@ -328,6 +337,10 @@ impl AdoptedRender {
 		update_from_render(render, &mut self.data);
 		self.revision = Some(render.revision());
 		self.painted = render.painted();
+		self.opaque.clear();
+		self.opaque.extend_from_slice(render.opaque());
+		self.blurred.clear();
+		self.blurred.extend_from_slice(render.blurred());
 		self.damage_rects.clear();
 		self.damage_base = render.damage().map(|(base, rects)| {
 			self.damage_rects.extend_from_slice(rects);
@@ -339,6 +352,32 @@ impl AdoptedRender {
 	/// Returns the revision of the adopted render, or `None` before the first one.
 	pub fn revision(&self) -> Option<engine::RenderRevision> {
 		self.revision
+	}
+
+	/// Returns the pixels of an `extent`-sized target that the adopted UI paints fully opaque, so a scene drawn under
+	/// it can skip shading them.
+	///
+	/// The target is any image the UI is scaled onto as it is drawn, such as a sink's scene at its render extent.
+	/// Rectangles round inward to whole pixels, so every pixel returned is fully covered; see
+	/// [Render output](/docs/reference/gui#render-output).
+	#[cfg_attr(not(test), expect(dead_code, reason = "The scene's shading-rate target reads it, which lands separately."))]
+	pub(crate) fn opaque_pixels(&self, extent: Extent) -> impl Iterator<Item = UiPixelRegion> + '_ {
+		let [sx, sy] = pixel_scale(extent, self.data.layout_size);
+		self.opaque
+			.iter()
+			.filter_map(move |rect| UiPixelRegion::inside_bounds(scaled_bounds(*rect, sx, sy), extent))
+	}
+
+	/// Returns the pixels of an `extent`-sized target where the scene under the adopted UI only shows through a
+	/// backdrop blur, so it can be shaded coarsely there.
+	///
+	/// Rectangles round outward to whole pixels; see [`Self::opaque_pixels`] for the target.
+	#[cfg_attr(not(test), expect(dead_code, reason = "The scene's shading-rate target reads it, which lands separately."))]
+	pub(crate) fn blurred_pixels(&self, extent: Extent) -> impl Iterator<Item = UiPixelRegion> + '_ {
+		let [sx, sy] = pixel_scale(extent, self.data.layout_size);
+		self.blurred
+			.iter()
+			.filter_map(move |rect| UiPixelRegion::from_bounds(scaled_bounds(*rect, sx, sy), 0.0, extent))
 	}
 }
 
@@ -866,8 +905,7 @@ impl UiRenderPass {
 	fn painted_region(&self, extent: Extent) -> Option<UiPixelRegion> {
 		let rect = self.adopted.painted?;
 		let [sx, sy] = pixel_scale(extent, self.adopted.data.layout_size);
-		let bounds = [rect.x() * sx, rect.y() * sy, rect.right() * sx, rect.bottom() * sy];
-		UiPixelRegion::from_bounds(bounds, UI_DAMAGE_MARGIN_PIXELS, extent)
+		UiPixelRegion::from_bounds(scaled_bounds(rect, sx, sy), UI_DAMAGE_MARGIN_PIXELS, extent)
 	}
 
 	/// Computes this frame's pixel damage: engine damage when the layer holds its base revision, else everything.

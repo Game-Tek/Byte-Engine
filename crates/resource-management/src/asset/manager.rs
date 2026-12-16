@@ -1527,6 +1527,54 @@ impl AssetManager {
 		self.settings.get(name).copied().unwrap_or(0)
 	}
 
+	/// Returns whether the stored `id` was baked under the settings this manager runs with, so a request that doesn't
+	/// wait for bakes may answer with it.
+	///
+	/// A refreshing request calls it before it answers with a stored record. Settings describe how the running
+	/// application is configured, such as the render features a shader is adapted to, so a record baked under other
+	/// values may not work with the code that requests it, even for the moment its fresh bake takes. The walk follows
+	/// the resources the record was baked from and the producers that store it, because a pipeline doesn't read the
+	/// transform its shaders went through. It reads records only and never bakes. The shader toolchain is left out:
+	/// what an older toolchain compiled still fits the application.
+	#[cfg(debug_assertions)]
+	pub(crate) fn baked_under_current_settings(&self, id: &str) -> bool {
+		let mut pending = vec![id.to_owned()];
+		// Resources several records were baked from, such as a shared shader module, are walked once.
+		let mut visited = std::collections::HashSet::new();
+
+		while let Some(id) = pending.pop() {
+			if visited.contains(&id) {
+				continue;
+			}
+			let provenance = self.read_provenance(&id);
+			visited.insert(id);
+			// A resource without a record is answered as stored; its bake records what it reads.
+			let Some(provenance) = provenance else {
+				continue;
+			};
+
+			match provenance.inputs {
+				Some(inputs) => {
+					for input in inputs {
+						match input {
+							BakeInput::Setting { name, fingerprint } => {
+								if name != SHADER_COMPILER_SETTING && self.setting(&name) != fingerprint {
+									return false;
+								}
+							}
+							BakeInput::Resource { id, .. } => pending.push(id),
+							BakeInput::Source { .. } | BakeInput::Query { .. } | BakeInput::Listing { .. } => {}
+						}
+					}
+				}
+				// A resource only its producers store was baked under their settings.
+				None => pending.extend(provenance.producers),
+			}
+		}
+
+		true
+	}
+
 	/// Returns the fingerprint of the toolchain shaders compile with, or `0` when it can't be identified.
 	///
 	/// It isn't declared like other settings because identifying the toolchain may run it, which a bake that compiles

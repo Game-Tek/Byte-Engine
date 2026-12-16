@@ -90,6 +90,9 @@ while let Some(update) = updates.read() {
 ```
 
 A resource the store doesn't hold yet still waits for its first bake, and so does a stored copy that no longer matches the resource's type.
+A stored copy baked under a [setting](/docs/reference/resource-management#settings) whose value has changed since also waits for its bake, whether its own bake read the setting or a bake of a resource it was baked from did.
+A setting describes how the running application is configured, such as the render features a shader is adapted to, so a copy baked for another configuration may not work with the code that requests it.
+A changed shader toolchain doesn't make a request wait: what it compiles still fits the application.
 If a fresh bake fails, the system keeps the stored copy and the bake trace records the error.
 
 Pass the proof only to a system that requests again everything the listener names.

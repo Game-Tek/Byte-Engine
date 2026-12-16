@@ -173,6 +173,7 @@ debug build resets the store, and a release build refuses to open it.
 | A forced resource | It bakes, and so does every resource its bake uses, each once for the run, whatever their provenance says. The resources it links bake only when they're stale. No other resource bakes. |
 | A resource of an [excluded](/docs/reference/assets#excluded-assets) asset | The request fails. A query doesn't match the resource. |
 | A resource that a running bake already stored, before that bake ends | The request waits for that bake to end, then is answered as for any resource that bake stores. It doesn't bake the resource by its own ID. A query can match such a resource while the bake that stores it still runs. |
+| A refreshing request, which a debug system that [keeps running while assets bake](/docs/use/resources/debug-loading#keep-running-while-assets-bake) makes, for a stored resource | It's answered with the stored resource at once, and the resource is made current in the background. A stored resource that a bake read a setting for, directly or through a resource it was baked from, waits to be made current instead when that setting's value changed since, except for `shader-compiler`. |
 
 ## Development and release
 

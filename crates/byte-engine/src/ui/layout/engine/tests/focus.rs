@@ -440,10 +440,11 @@ async fn actuated_tile(parent: &mut EvaluationContext<Vec<&'static str>>, name: 
 		.await;
 }
 
-/// An accept release actuates the element its press found focused, whether both arrive in one evaluation or the
-/// press is held across several; it actuates nothing when focus moved while held, without a press, or after a cancel.
+/// An Enter release actuates the element its press found focused, once however often the key repeats, whether both
+/// arrive in one evaluation or the press is held across several; it actuates nothing when focus moved while held,
+/// without a press, or after a cancel.
 #[test]
-pub(super) fn accept_actuates_the_element_focused_from_press_to_release() {
+pub(super) fn enter_actuates_the_element_focused_from_press_to_release() {
 	let frame_allocator = bumpalo::Bump::new();
 	let mut engine = Engine::with_context(Vec::<&'static str>::new());
 	engine.mount(async move |ctx| {
@@ -460,32 +461,33 @@ pub(super) fn accept_actuates_the_element_focused_from_press_to_release() {
 	engine.move_focus(Direction::Right);
 	evaluate(&mut engine);
 
-	// A press and its release in one evaluation actuate the focused tile once.
-	engine.update_accept_state(true);
-	engine.update_accept_state(false);
+	// A press, a repeat, and the release in one evaluation actuate the focused tile once.
+	engine.update_key_state(Key::Enter, true);
+	engine.repeat_key(Key::Enter);
+	engine.update_key_state(Key::Enter, false);
 	assert_eq!(evaluate(&mut engine), ["left"]);
 
-	// Focus moving while accept is held cancels the actuation. Moves route before accepts in one evaluation, so the
+	// Focus moving while Enter is held cancels the actuation. Moves route before accepts in one evaluation, so the
 	// press routes first.
-	engine.update_accept_state(true);
+	engine.update_key_state(Key::Enter, true);
 	evaluate(&mut engine);
 	engine.move_focus(Direction::Right);
 	evaluate(&mut engine);
-	engine.update_accept_state(false);
+	engine.update_key_state(Key::Enter, false);
 	assert_eq!(evaluate(&mut engine), ["left"]);
 
 	// A release without a press does nothing; a press held across evaluations actuates on its release.
-	engine.update_accept_state(false);
+	engine.update_key_state(Key::Enter, false);
 	evaluate(&mut engine);
-	engine.update_accept_state(true);
+	engine.update_key_state(Key::Enter, true);
 	evaluate(&mut engine);
-	engine.update_accept_state(false);
+	engine.update_key_state(Key::Enter, false);
 	assert_eq!(evaluate(&mut engine), ["left", "right"]);
 
-	// A cancel drops a held accept.
-	engine.update_accept_state(true);
+	// A cancel drops a held Enter.
+	engine.update_key_state(Key::Enter, true);
 	evaluate(&mut engine);
 	engine.cancel();
-	engine.update_accept_state(false);
+	engine.update_key_state(Key::Enter, false);
 	assert_eq!(evaluate(&mut engine), ["left", "right"]);
 }

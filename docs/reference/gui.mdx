@@ -466,7 +466,7 @@ radii. A transform edit moves the subtree in place without replaying layout.
 
 | Event | Fires | Delivered to | Carries |
 | --- | --- | --- | --- |
-| Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface; and once per [accept](#accept) release that ends an accept press on the same element | The pressed surface, or the accepted element, no bubbling | |
+| Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface; and once per Enter release that ends an Enter press on the same focused element; see [Accept](#accept) | The pressed surface, or the accepted element, no bubbling | |
 | Scrolled | Once per scroll recorded since the last evaluation | The surface under the cursor, then each ancestor | The scroll delta |
 | Grabbed | When a press finds a surface and no source is held | The pressed surface, at once | |
 | Dragged | At the start of an evaluation, when the capture is active and the pointer moved | The held source | The offset from the press point |
@@ -489,7 +489,7 @@ drag and drop events route; the frame counter advances and due timers and
 frame waits wake; ready tasks run; if the application context was written,
 polled values are read again and the tasks whose value changed run; layout
 runs; hover, click, and scroll events route; hover focus applies;
-directional moves apply; accepts route; the focused element's keys and text
+directional moves apply; Enter accepts route; the focused element's keys and text
 edits route; kept focus applies; ready tasks run again.
 
 ## Focus
@@ -511,7 +511,7 @@ be it.
 | Directional move | Moves focus up, down, left, or right to a focusable container, as a request does. See [Directional moves](#directional-moves). |
 | Kept focus | A layer with a placed focusable container doesn't stay without a focused element. See [Kept focus](#kept-focus). |
 | Hover | A pointer move over a container with focus on hover requests focus for it. See [Focus on hover](#focus-on-hover). |
-| Accept | Actuates the focused element, as a click actuates the surface it presses. See [Accept](#accept). |
+| Accept | An Enter press and release actuates the focused element, as a click actuates the surface it presses. See [Accept](#accept). |
 
 ### Directional moves
 
@@ -585,18 +585,18 @@ so the mouse and a gamepad share one focused element.
 
 ### Accept
 
-The host reports an accept press and an accept release, such as from a
-gamepad's A button or the Enter key. An accept actuates the element keys
-reach, as a click actuates the surface it presses, so one Actuated wait answers
-both.
+The Enter key is the accept key. A host reports it like any other key, and maps
+other accept controls, such as a gamepad's A button, to it. An Enter press and
+release actuates the element keys reach, as a click actuates the surface it
+presses, so one Actuated wait answers both.
 
 | Rule | Value |
 | --- | --- |
-| Press | Marks the element keys reach as the accept target: the focused element of the highest-painting layer that has one, among the elements the last layout placed. With no such element, the press has no target. A press while an accept is already held changes nothing. |
+| Press | Marks the element keys reach as the accept target: the focused element of the highest-painting layer that has one, among the elements the last layout placed. With no such element, the press has no target. A press while Enter is already held changes nothing, and a key repeat doesn't mark again. |
 | Release | Actuates the accept target when it's still the element keys reach. A release after the focus moved, or without a press, actuates nothing. |
 | Order | Accepts route after directional moves and before keys and text edits, in the order they were reported. Each press and release pair actuates once, however many arrive between two evaluations. |
-| Cancel | Clears a held accept without actuating, as a pointer cancel does. A changed evaluation size cancels first. |
-| Keys | An accept isn't a key: it doesn't reach key waits, and Enter key events still route to the focused element on their own. A host that reports Enter both ways delivers both. |
+| Cancel | Clears a held Enter without actuating, as a pointer cancel does. A changed evaluation size cancels first. |
+| Keys | The Enter press also reaches the focused element's key waits, as every key press does. |
 
 ## Hit testing
 

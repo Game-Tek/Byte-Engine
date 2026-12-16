@@ -82,9 +82,9 @@ const MATERIAL_EVALUATION_LAYERS: [(&str, &str); 4] = [
 ];
 
 /// The modules a material-evaluation shader brings in: the scene records, the decal records the deferred surface
-/// shaders read, the motion functions every writer of `Velocity` shares, and the modules that declare
-/// [`MATERIAL_EVALUATION_LAYERS`].
-const MATERIAL_EVALUATION_MODULES: [&str; 7] = [
+/// shaders read, the motion functions every writer of `Velocity` shares, the anchor rule of variable rate shading,
+/// and the modules that declare [`MATERIAL_EVALUATION_LAYERS`].
+const MATERIAL_EVALUATION_MODULES: [&str; 8] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
 	"::byte_engine::rendering::visibility::layouts::visibility_buffer",
@@ -92,6 +92,7 @@ const MATERIAL_EVALUATION_MODULES: [&str; 7] = [
 	"::byte_engine::rendering::visibility::layouts::directional_shadows",
 	"::byte_engine::rendering::visibility::layouts::decals",
 	"::byte_engine::rendering::visibility::layouts::velocity",
+	"::byte_engine::rendering::visibility::layouts::shading_rate",
 ];
 
 /// The layers the impostor bake shader's `main` takes: the scene and the visibility buffer it reads its surfaces from.

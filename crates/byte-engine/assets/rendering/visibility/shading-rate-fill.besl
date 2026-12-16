@@ -1,0 +1,57 @@
+// Gives every pixel material evaluation skipped under variable rate shading what its block's anchor was shaded with:
+// its light, and the other images the opaque phase writes at a shaded pixel. A pixel takes its anchor's results only
+// where both show one triangle, the rule material evaluation skipped it by. See the rendering reference's variable rate
+// shading section.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+use ::byte_engine::rendering::visibility::layouts::shading_rate::*;
+
+main: fn (input: StageInput, shading_rate: ShadingRate, fill: ShadingRateFill) -> void {
+	let pixel: vec2u = input.thread_id;
+	let extent: vec2u = image_size(shading_rate.visibility);
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let visibility_id: u32 = image_load_u32(shading_rate.visibility, pixel);
+	when visibility_id == VISIBILITY_EMPTY {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let tile: vec2u = vec2u(pixel.x / SHADING_RATE_TILE, pixel.y / SHADING_RATE_TILE);
+	let tiles: vec2u = image_size(shading_rate.rates);
+	// A partial tile at the right or bottom edge has no texel and shades at full rate.
+	when tile.x >= tiles.x || tile.y >= tiles.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let texel: u32 = image_load_u32(shading_rate.rates, tile);
+	let anchor: vec2u = shading_rate_anchor(texel, pixel, extent);
+	// A pixel that is its own anchor, or shows another triangle than its anchor, was shaded.
+	when (anchor.x == pixel.x && anchor.y == pixel.y) || image_load_u32(shading_rate.visibility, anchor) != visibility_id {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	// Anchors are never written here, so every read sees what material evaluation wrote.
+	write(fill.lit_map, pixel, image_load(fill.lit_map, anchor));
+	write(fill.diffuse_radiance_map, pixel, image_load(fill.diffuse_radiance_map, anchor));
+	write(fill.subsurface_diffuse, pixel, image_load(fill.subsurface_diffuse, anchor));
+	write(fill.subsurface_shape, pixel, image_load(fill.subsurface_shape, anchor));
+	write(fill.subsurface_albedo, pixel, image_load(fill.subsurface_albedo, anchor));
+	when shading_rate.shading_rate_parameters.copies_motion != 0 {
+		true => {
+			write(fill.velocity_map, pixel, image_load(fill.velocity_map, anchor));
+			write(fill.reactive_map, pixel, image_load(fill.reactive_map, anchor));
+		}
+		false => {}
+	}
+}

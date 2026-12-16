@@ -11,6 +11,29 @@ use crate::{
 /// focal length, where the circle of confusion grows without bound.
 const MIN_FOCUS_BEYOND_FOCAL_LENGTH: f32 = 0.001;
 
+/// The `MotionBlurReach` struct describes how far a pass smears a sink's picture along motion, so variable rate
+/// shading can shade coarser where the smear hides detail.
+///
+/// A pass that blurs by motion returns it from [`crate::rendering::render_pass::PassHints::motion_blur`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionBlurReach {
+	/// How long the shutter stays open each frame.
+	pub shutter: MediaTime,
+	/// The longest blur, in output pixels from a pixel to either end of its blur.
+	pub max_radius: f32,
+}
+
+/// Returns the fraction of the motion since the previous frame a shutter open for `shutter` covers, from `0` for a
+/// closed shutter or an unknown frame interval to `1` for a shutter open the whole frame or longer.
+pub(crate) fn shutter_fraction(shutter: MediaTime, frame_interval: MediaTime) -> f32 {
+	let interval = frame_interval.as_seconds_f32();
+	if interval > 0.0 {
+		(shutter.as_seconds_f32() / interval).clamp(0.0, 1.0)
+	} else {
+		0.0
+	}
+}
+
 /// The `Sink` struct provides a per-frame render destination for a resolved camera view.
 ///
 /// It keeps the view transform, renderable extent, camera exposure and lens, frame interval, and renderer sink index
@@ -53,6 +76,10 @@ pub struct Sink {
 	detail_level: Option<u32>,
 	/// The targets the sink's enabled passes read this frame; see [`Self::with_read_targets`].
 	read_targets: TargetSet,
+	/// The blur diameter bounds of the enabled pass that blurs by the lens; see [`Self::with_lens_blur`].
+	lens_blur: Option<[f32; 2]>,
+	/// The shutter and reach of the enabled pass that blurs by motion; see [`Self::with_motion_blur`].
+	motion_blur: Option<MotionBlurReach>,
 	index: usize,
 }
 
@@ -82,6 +109,8 @@ impl Sink {
 			scene: SceneId::WORLD,
 			detail_level: None,
 			read_targets: TargetSet::default(),
+			lens_blur: None,
+			motion_blur: None,
 			index,
 		}
 	}
@@ -143,6 +172,63 @@ impl Sink {
 	pub fn with_read_targets(mut self, targets: TargetSet) -> Self {
 		self.read_targets = targets;
 		self
+	}
+
+	/// Sets the smallest and largest blur diameters, in output pixels, of the enabled pass that blurs the sink by its
+	/// lens, such as depth of field, or `None` when no pass does. The renderer sets it from [`PassHints::lens_blur`] before
+	/// scene pipelines record, so variable rate shading can coarsen what that pass will blur.
+	///
+	/// [`PassHints::lens_blur`]: crate::rendering::render_pass::PassHints::lens_blur
+	pub fn with_lens_blur(mut self, bounds: Option<[f32; 2]>) -> Self {
+		self.lens_blur = bounds;
+		self
+	}
+
+	/// Returns the blur diameter bounds set with [`Self::with_lens_blur`].
+	pub fn lens_blur(&self) -> Option<[f32; 2]> {
+		self.lens_blur
+	}
+
+	/// Sets the shutter and reach of the enabled pass that blurs the sink by motion, such as motion blur, or `None` when
+	/// no pass does. The renderer sets it from [`PassHints::motion_blur`] before scene pipelines record, so variable rate
+	/// shading can coarsen what that pass will smear.
+	///
+	/// [`PassHints::motion_blur`]: crate::rendering::render_pass::PassHints::motion_blur
+	pub fn with_motion_blur(mut self, reach: Option<MotionBlurReach>) -> Self {
+		self.motion_blur = reach;
+		self
+	}
+
+	/// Returns the shutter fraction and the maximum blur radius, in output pixels, of the pass set with
+	/// [`Self::with_motion_blur`], or `None` when no pass blurs by motion this frame: none is enabled, the shutter covers
+	/// none of the frame, or the player prefers reduced motion, which closes every shutter.
+	pub(crate) fn motion_blur(&self) -> Option<[f32; 2]> {
+		let reach = self.motion_blur?;
+		let fraction = match self.motion {
+			crate::accessibility::MotionPreference::Full => shutter_fraction(reach.shutter, self.frame_interval),
+			crate::accessibility::MotionPreference::Reduced => 0.0,
+		};
+		(fraction > 0.0).then_some([fraction, reach.max_radius])
+	}
+
+	/// Returns the sink's circle of confusion, in pixels of [`Self::extent`], as an affine function of reverse-Z depth
+	/// `d`: the value at `d = 0` and its change per unit of `d`.
+	///
+	/// A thin lens with focal length `F`, aperture `A`, and focus distance `S` spreads a point at depth `z` over a disc of
+	/// diameter `A · F / (S − F) · (1 − S / z)` on the sensor. Reverse-Z depth is `d = α + β / z`, so `1 / z` and with it
+	/// the circle of confusion are affine in `d`. The focal length follows from the sensor height and the vertical field
+	/// of view, and the sensor-to-pixel scale from the sink's height.
+	pub(crate) fn circle_of_confusion(&self) -> [f32; 2] {
+		let [focal_length, aperture, focus_distance] = self.thin_lens();
+		let [_, _, sensor_height] = self.lens;
+		// The circle of confusion of a point at infinity, in pixels; a pinhole's infinite f-number makes it 0.
+		let at_infinity = aperture * focal_length / (focus_distance - focal_length) * self.extent().height() as f32 / sensor_height;
+		let view = self.view;
+		let (near, far) = (view.near(), view.far());
+		[
+			at_infinity * (1.0 - focus_distance / far),
+			-at_infinity * focus_distance * (far - near) / (near * far),
+		]
 	}
 
 	/// Returns whether an enabled pass of the sink reads `target` this frame; see [`Self::with_read_targets`]. Scene

@@ -106,6 +106,10 @@ layouts! {
 	/// The per-sink set of the velocity stage, which writes each pixel's motion since the previous frame.
 	VELOCITY, "layouts::velocity::Velocity";
 	BACKDROP, "layouts::backdrop::Backdrop";
+	/// The per-sink set variable rate shading's rate and fill stages read the visibility buffer and write the rates through.
+	SHADING_RATE, "layouts::shading_rate::ShadingRate";
+	/// The per-sink set of the images the shading rate fill copies from each block's anchor.
+	SHADING_RATE_FILL, "layouts::shading_rate::ShadingRateFill";
 	/// The per-sink set the screen scene query reads find the instance under each queried pixel through.
 	SCREEN_QUERY, "layouts::screen_query::ScreenQuery";
 	HIZ_BASE, "layouts::hiz_base::HizBase";

@@ -15,7 +15,8 @@ use crate::{
 	rendering::{
 		DebugViews, ShownDebugViews, Sink,
 		debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
-		render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_compute, simple_tile},
+		render_pass::{PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_compute, simple_tile},
+		targets::sink::{MotionBlurReach, shutter_fraction},
 	},
 	simulation::time::MediaTime,
 };
@@ -283,6 +284,19 @@ impl MotionBlurPass {
 }
 
 impl RenderPass<MotionBlur> for MotionBlurPass {
+	/// Tells the sink how far this pass smears motion, so variable rate shading can coarsen what it blurs. The sink
+	/// closes the shutter under reduced motion, as [`MotionBlur::settings`] does.
+	fn hints(&self, feature: &MotionBlur) -> PassHints {
+		let settings = feature.settings(MotionPreference::Full);
+		PassHints {
+			motion_blur: Some(MotionBlurReach {
+				shutter: settings.shutter,
+				max_radius: settings.max_blur_radius.clamp(0.0, TILE_WIDTH as f32),
+			}),
+			..PassHints::default()
+		}
+	}
+
 	fn prepare<'a>(
 		&mut self,
 		feature: &mut MotionBlur,
@@ -348,16 +362,6 @@ impl RenderPass<MotionBlur> for MotionBlurPass {
 	}
 }
 
-/// Returns the fraction of the motion since the previous frame a shutter open for `shutter` covers, from `0` for a
-/// closed shutter or an unknown frame interval to `1` for a shutter open the whole frame or longer.
-fn shutter_fraction(shutter: MediaTime, frame_interval: MediaTime) -> f32 {
-	let interval = frame_interval.as_seconds_f32();
-	if interval > 0.0 {
-		(shutter.as_seconds_f32() / interval).clamp(0.0, 1.0)
-	} else {
-		0.0
-	}
-}
 
 /// Builds one sink's blur constants for a frame whose shutter covers `fraction` of the motion over `tiles` tiles of the
 /// output extent, whose `Velocity` and `Depth` have the render extent, and whose view unprojects depth through

@@ -1,0 +1,1 @@
+{"name":"Shading Rate Fill","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/shading-rate-fill.besl"}}

@@ -126,6 +126,7 @@ impl GraphicsApplication {
 			probe_gi_configuration,
 			contact_shadow_configuration,
 			reflection_configuration,
+			shading_rate_configuration,
 			lod_configuration,
 		] = [
 			"render.ambient-occlusion.",
@@ -136,6 +137,7 @@ impl GraphicsApplication {
 			"render.probe-gi.",
 			"render.contact-shadows.",
 			"render.reflections.",
+			"render.shading-rate.",
 			"render.lod.",
 		]
 		.map(|prefix| self.configure(prefix));
@@ -180,6 +182,7 @@ impl GraphicsApplication {
 			probe_gi_configuration,
 			contact_shadow_configuration,
 			reflection_configuration,
+			shading_rate_configuration,
 			lod_configuration,
 			visibility_pipeline_settings,
 		);

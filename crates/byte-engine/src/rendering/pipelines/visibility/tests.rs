@@ -275,6 +275,8 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			Settings::fragment(),
 		),
 		("backdrop", asset_source!("backdrop.besl"), tile()),
+		("shading_rate", asset_source!("shading-rate.besl"), tile()),
+		("shading_rate_fill", asset_source!("shading-rate-fill.besl"), tile()),
 		(
 			"material_offset",
 			asset_source!("material-offset.besl"),
@@ -627,6 +629,7 @@ mod mesh_stage;
 mod occlusion;
 mod reflection_light_pyramid;
 mod screen_queries;
+mod shading_rate;
 mod ssgi;
 mod subsurface;
 mod sun_shadows;

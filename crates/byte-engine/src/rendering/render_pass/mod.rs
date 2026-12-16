@@ -164,6 +164,16 @@ pub struct PassHints {
 	/// The frame this pass just prepared writes its replacement for `main` through the image
 	/// [`RenderPassBuilder::create_main_stand_in`] returned, so the passes after it read what it wrote there.
 	pub writes_main_stand_in: bool,
+	/// The smallest and largest blur diameters, in output pixels, of a blur by the sink's lens this pass applies, such
+	/// as depth of field's; see [`Sink::with_lens_blur`].
+	///
+	/// Variable rate shading shades less where the pass will blur, so a pass may set it only when it blurs every pixel
+	/// by at least the diameter the [lens](/docs/reference/rendering#depth-of-field) gives it within these bounds.
+	pub lens_blur: Option<[f32; 2]>,
+	/// How far the pass smears the sink along motion, as motion blur's; see [`Sink::with_motion_blur`].
+	///
+	/// [`Sink::with_motion_blur`]: crate::rendering::Sink::with_motion_blur
+	pub motion_blur: Option<crate::rendering::targets::sink::MotionBlurReach>,
 }
 
 impl Default for PassHints {
@@ -173,6 +183,8 @@ impl Default for PassHints {
 			jitters_view: false,
 			render_scale: 1.0,
 			writes_main_stand_in: false,
+			lens_blur: None,
+			motion_blur: None,
 		}
 	}
 }

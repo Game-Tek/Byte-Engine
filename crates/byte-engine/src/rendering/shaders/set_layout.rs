@@ -88,6 +88,7 @@ pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
 	"visibility/layouts/screen_query.besl",
 	"visibility/layouts/screen_trace.besl",
 	"visibility/layouts/screen_view.besl",
+	"visibility/layouts/shading_rate.besl",
 	"visibility/layouts/shadow_depth_pyramid.besl",
 	"visibility/layouts/skinning.besl",
 	"visibility/layouts/subsurface.besl",

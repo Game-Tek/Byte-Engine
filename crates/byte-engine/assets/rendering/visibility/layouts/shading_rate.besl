@@ -1,0 +1,103 @@
+// Variable rate shading: the rate image one texel per 8x8 tile holds, the rule every reader of it shares to find the
+// pixel a block's shading comes from, and the descriptor sets of the stage that writes the rate and the stage that
+// fills the pixels material evaluation skipped. `render_pass/shading_rate.rs` creates the sets and binds their
+// resources by these names; the rendering reference's variable rate shading section specifies every value.
+
+use ::byte_engine::rendering::visibility::layouts::velocity::*;
+
+// The width and height of the pixels one rate texel covers.
+SHADING_RATE_TILE: const u32 = 8;
+// The texel of a tile the sink shows nothing of, which no evaluation shades. No source writes it yet.
+SHADING_RATE_COVERED: const u32 = 255;
+
+// Packed by `ShadingRateParameters` in `render_pass/shading_rate.rs`.
+ShadingRateParameters: struct {
+	// Turns a pixel's (ndc x, ndc y, reversed depth, 1) under this frame's jittered view into world space.
+	world_from_clip: mat4f,
+	// The previous frame's world-to-clip transform without jitter, for instances the transform store holds no frame of.
+	previous_view_projection: mat4f,
+	// The jitter this frame rasterized through, in pixels, x right and y down.
+	jitter: vec2f,
+	// The previous frame's reversed depth to linear depth, as x / (d + y).
+	previous_depth_unproject: vec2f,
+	// The circle of confusion in render pixels, as x + y d for reversed depth d.
+	circle_of_confusion: vec2f,
+	// The smallest and largest blur diameters, in render pixels, of the pass that blurs by the lens.
+	lens_blur_bounds: vec2f,
+	// The shutter fraction of the pass that blurs by motion, 0 while none does, and its longest blur, end to end, in
+	// render pixels.
+	motion_blur: vec2f,
+	// Yang et al.'s sensitivity t and environment luminance l.
+	sensitivity: f32,
+	environment_luminance: f32,
+	// This frame's exposure scale over the previous frame's, which brings the previous light to this frame's.
+	exposure_ratio: f32,
+	// 1 when the previous frame's light and depth hold this sink at this extent.
+	history_valid: u32,
+	// 1 when the transform store holds the previous frame's transforms.
+	previous_transforms_valid: u32,
+	// 1 while an enabled pass blurs by the lens.
+	lens_blur: u32,
+	// The renderer's frame count, which rotates each block's anchor.
+	frame: u32,
+	// 1 while an enabled pass reads `Velocity`, so the fill copies motion too.
+	copies_motion: u32,
+	// Rounds the record up to the 16 bytes its matrices align to.
+	_padding: vec2u,
+}
+
+// Returns the pixel whose shading `coord` takes under its tile's rate `texel`: the anchor of its block, as the
+// reference's shading rules define it, or `coord` itself when the pixel shades on its own. Pixels of a tile at rate 1,
+// of a covered tile, and of a block whose anchor lies outside the `extent` shade on their own.
+//
+// A caller compares the anchor's visibility ID with the pixel's: the pixel takes the anchor's shading only where both
+// show one triangle, as hardware variable rate shading shades one sample per coarse pixel and primitive.
+shading_rate_anchor: fn (texel: u32, coord: vec2u, extent: vec2u) -> vec2u {
+	when texel == SHADING_RATE_COVERED {
+		true => {
+			return coord;
+		}
+		false => {}
+	}
+	let rate_x: u32 = 1 << (texel & 3);
+	let rate_y: u32 = 1 << ((texel >> 2) & 3);
+	// The rate stage keeps the anchor's place in the block below each rate, so no reader needs the frame count.
+	let anchor: vec2u = vec2u(
+		coord.x - coord.x % rate_x + ((texel >> 4) & 3) % rate_x,
+		coord.y - coord.y % rate_y + ((texel >> 6) & 3) % rate_y
+	);
+	when anchor.x >= extent.x || anchor.y >= extent.y {
+		true => {
+			return coord;
+		}
+		false => {}
+	}
+	return anchor;
+}
+
+// The stage reads depth and the previous frame's light texel by texel, so their sampler never filters.
+shading_rate_texel: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }>;
+
+ShadingRate: layer {
+	shading_rate_parameters: descriptor<{ type: ShadingRateParameters, binding: 0, access: read, memory: constant }>;
+	// The tile rates the rate stage writes and the fill reads.
+	rates: descriptor<{ type: StorageImage<r32ui>, binding: 1, access: read_write }>;
+	visibility: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: read }>;
+	depth: descriptor<{ type: Texture2D, binding: 3, access: read, sampler: shading_rate_texel }>;
+	previous_lit: descriptor<{ type: Texture2D, binding: 4, access: read, sampler: shading_rate_texel }>;
+	previous_depth: descriptor<{ type: Texture2D, binding: 5, access: read, sampler: shading_rate_texel }>;
+	// Each instance's model-to-clip transform as the previous frame drew it, which the transform store keeps.
+	previous_clip_transforms: descriptor<{ type: mat4f[], binding: 6, access: read, memory: device }>;
+}
+
+// The images the opaque phase writes at each shaded pixel, which the fill copies from a block's anchor to its other
+// pixels. A project without SSGI or subsurface scattering leaves its images out.
+ShadingRateFill: layer {
+	lit_map: descriptor<{ type: StorageImage<r11f_g11f_b10f>, binding: 0, access: read_write }>;
+	velocity_map: descriptor<{ type: StorageImage<rg16f>, binding: 1, access: read_write }>;
+	reactive_map: descriptor<{ type: StorageImage<r8>, binding: 2, access: read_write }>;
+	diffuse_radiance_map: descriptor<{ type: StorageImage<rgba16f>, binding: 3, access: read_write }>;
+	subsurface_diffuse: descriptor<{ type: StorageImage<rgba16f>, binding: 4, access: read_write }>;
+	subsurface_shape: descriptor<{ type: StorageImage<rgba16f>, binding: 5, access: read_write }>;
+	subsurface_albedo: descriptor<{ type: StorageImage<rgba8>, binding: 6, access: read_write }>;
+}

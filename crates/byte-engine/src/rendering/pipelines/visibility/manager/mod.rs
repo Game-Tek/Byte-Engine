@@ -55,12 +55,12 @@ use super::render_pass::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
 	DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, FrameWork, GiSettings, GtaoSettings, IndirectDiffuseSource, MAX_SURFEL_RAY_BUDGET,
-	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing, ReflectionSettings,
+	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing, ReflectionSettings, ShadingRateSettings,
 	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
 	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
 	create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
 	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_transparent_reflection_targets,
-	create_velocity_targets,
+	create_shading_rate_target, create_velocity_targets,
 };
 use super::geometry::residency::MeshResidencies;
 use super::scene::{
@@ -924,6 +924,7 @@ pub struct VisibilityPipelineManager {
 	reported_surfel_gi_fallback: bool,
 	contact_shadow: Configured<ContactShadowSettings>,
 	reflections: Configured<ReflectionSettings>,
+	shading_rate: Configured<ShadingRateSettings>,
 	lod: Configured<LodSettings>,
 	/// Decides which meshes load finer detail levels and whose finer levels to release for room.
 	mesh_residencies: MeshResidencies,
@@ -974,6 +975,7 @@ impl VisibilityPipelineManager {
 		probe_gi_configuration: ConfigurationPort,
 		contact_shadow_configuration: ConfigurationPort,
 		reflection_configuration: ConfigurationPort,
+		shading_rate_configuration: ConfigurationPort,
 		lod_configuration: ConfigurationPort,
 		settings: VisibilityPipelineSettings,
 	) -> Self {
@@ -1020,6 +1022,11 @@ impl VisibilityPipelineManager {
 			reflection_configuration,
 			ReflectionSettings::SETTINGS,
 			ReflectionSettings::default(),
+		);
+		let shading_rate = Configured::new(
+			shading_rate_configuration,
+			ShadingRateSettings::SETTINGS,
+			ShadingRateSettings::default(),
 		);
 		let lod = Configured::new(lod_configuration, LodSettings::SETTINGS, LodSettings::default());
 		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
@@ -1228,6 +1235,7 @@ impl VisibilityPipelineManager {
 			reported_surfel_gi_fallback: false,
 			contact_shadow,
 			reflections,
+			shading_rate,
 			lod,
 			mesh_residencies: MeshResidencies::default(),
 			recorded_sinks: SmallVec::new(),
@@ -1610,6 +1618,7 @@ impl VisibilityPipelineManager {
 		self.surfel_gi.drain();
 		self.probe_gi.drain();
 		self.reflections.drain();
+		self.shading_rate.drain();
 		let features = self.settings.features();
 		// A feature left out of the shaders stays off, whatever the runtime asks for.
 		self.contact_shadow.drain_constrained(|mut settings| {

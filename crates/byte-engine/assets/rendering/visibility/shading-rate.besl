@@ -1,0 +1,277 @@
+// Picks each 8x8 tile's shading rate, one workgroup a tile and one thread a pixel, after Yang et al., "Visually
+// Lossless Content and Motion Adaptive Shading in Games" (2019), with its constants. Each thread reprojects its pixel
+// into the previous frame's light, and the first thread of the tile estimates how much error half-rate and
+// quarter-rate shading would add along each axis, scales it down by how much motion and the lens's blur hide, and
+// keeps the coarsest rate whose error stays below the just-noticeable difference. See the rendering reference's
+// variable rate shading section.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+use ::byte_engine::rendering::visibility::layouts::velocity::*;
+use ::byte_engine::rendering::visibility::layouts::shading_rate::*;
+use ::byte_engine::rendering::depth_of_field::layouts::parameters::*;
+
+// The share of a surface's previous depth that the farthest previous depth around it must reach, as the TAA resolve's
+// disocclusion test takes it.
+DISOCCLUSION_DEPTH_SHARE: const f32 = 0.99;
+// The width of the box with the variance of a disc's blur along one axis, for a disc one pixel wide: √(12 / 16). The
+// engine's own construction; Yang et al. derive their factors for a box.
+LENS_BOX_WIDTH: const f32 = 0.8660254;
+
+// Each pixel's reprojected luma, or a negative value where no surface shows.
+tile_luma: workgroup<f32, 64>;
+// Each surface pixel's absolute motion along x and y, in render pixels, raised to its lens blur width.
+tile_speed: workgroup<vec2f, 64>;
+// Each row's sums of surface pixels, luma, and squared horizontal and vertical differences, and its least speeds.
+row_sums: workgroup<vec4f, 8>;
+row_least_speed: workgroup<vec2f, 8>;
+// Whether any surface pixel of the tile was disoccluded.
+tile_disoccluded: workgroup<atomicu32, 1>;
+
+// Returns how far a model-space point `world` of an instance with `model` lies along each of the model's axes: the
+// inverse of the affine transform, from the cofactors of its 3x3 part.
+model_from_world: fn (model: mat4x3f, world: vec3f) -> vec3f {
+	let a: vec3f = model[0];
+	let b: vec3f = model[1];
+	let c: vec3f = model[2];
+	let offset: vec3f = world - model[3];
+	let bc: vec3f = cross(b, c);
+	let inverse_determinant: f32 = 1.0 / dot(a, bc);
+	return vec3f(dot(bc, offset), dot(cross(c, a), offset), dot(cross(a, b), offset)) * inverse_determinant;
+}
+
+// Returns the log2 of the rate along one axis whose half-rate error is `error` under `speed` pixels a frame of blur,
+// against the just-noticeable difference `threshold`: Yang et al.'s Eq. 20 to 22.
+axis_rate: fn (error: f32, speed: f32, threshold: f32) -> u32 {
+	let half_factor: f32 = pow(1.0 / (1.0 + pow(1.05 * speed, 3.10)), 0.35);
+	let quarter_factor: f32 = 2.13 * pow(1.0 / (1.0 + pow(0.55 * speed, 2.41)), 0.49);
+	when half_factor * error >= threshold {
+		true => {
+			return 0;
+		}
+		false => {}
+	}
+	when quarter_factor * error < threshold {
+		true => {
+			return 2;
+		}
+		false => {}
+	}
+	return 1;
+}
+
+main: fn (input: StageInput, scene: Scene, shading_rate: ShadingRate) -> void {
+	let pixel: vec2u = input.thread_id;
+	let lane: u32 = input.thread_idx;
+	let extent: vec2u = image_size(shading_rate.visibility);
+	let size: vec2f = vec2f(f32(extent.x), f32(extent.y));
+	when lane == 0 {
+		true => {
+			atomic_store(tile_disoccluded[0], 0);
+		}
+		false => {}
+	}
+	tile_luma[lane] = 0.0 - 1.0;
+	tile_speed[lane] = vec2f(0.0, 0.0);
+	workgroup_barrier();
+
+	let visibility_id: u32 = VISIBILITY_EMPTY;
+	when pixel.x < extent.x && pixel.y < extent.y {
+		true => {
+			visibility_id = image_load_u32(shading_rate.visibility, pixel);
+		}
+		false => {}
+	}
+	// Only surface pixels count; without history every tile shades at full rate, so they need no reprojection.
+	when visibility_id != VISIBILITY_EMPTY && shading_rate.shading_rate_parameters.history_valid != 0 {
+		true => {
+			let depth: f32 = fetch(shading_rate.depth, pixel).x;
+			let center: vec2f = vec2f(f32(pixel.x) + 0.5, f32(pixel.y) + 0.5);
+			let ndc: vec2f = vec2f(center.x / size.x * 2.0 - 1.0, 1.0 - center.y / size.y * 2.0);
+			let world_clip: vec4f = shading_rate.shading_rate_parameters.world_from_clip * vec4f(ndc.x, ndc.y, depth, 1.0);
+			let world: vec3f = vec3f(world_clip.x, world_clip.y, world_clip.z) / world_clip.w;
+			// The instance's motion moves the point, as material evaluation moves it for `Velocity`; a deformed mesh moves
+			// by its instance's transform alone.
+			let instance_index: u32 = work_item_instance(visible_work_item(scene, visibility_id));
+			let model: mat4x3f = scene.mesh_instances[instance_index].model;
+			let model_point: vec3f = model_from_world(model, world);
+			let clip_before: mat4f = previous_clip_from_model(
+				shading_rate.shading_rate_parameters.previous_transforms_valid,
+				shading_rate.previous_clip_transforms[instance_index],
+				shading_rate.shading_rate_parameters.previous_view_projection,
+				model
+			);
+			let previous_clip: vec4f = clip_before * vec4f(model_point.x, model_point.y, model_point.z, 1.0);
+			// Where the previous frame showed the point, and its motion as `surface_motion` gives it: this frame's position
+			// without jitter, less the previous one.
+			let previous_position: vec2f = clip_to_pixel(previous_clip, size);
+			let motion: vec2f = center - shading_rate.shading_rate_parameters.jitter - previous_position;
+
+			// Motion hides detail only where a pass smears it: the shutter's share of the motion, no longer than the pass's
+			// longest blur. A surface the eye follows on a still frame stays sharp.
+			let speed: vec2f = vec2f(0.0, 0.0);
+			let shutter: f32 = shading_rate.shading_rate_parameters.motion_blur.x;
+			when shutter > 0.0 {
+				true => {
+					let smear: vec2f = motion * shutter;
+					let smear_length: f32 = length(smear);
+					let longest: f32 = shading_rate.shading_rate_parameters.motion_blur.y;
+					when smear_length > longest {
+						true => {
+							smear = smear * (longest / smear_length);
+						}
+						false => {}
+					}
+					speed = vec2f(abs(smear.x), abs(smear.y));
+				}
+				false => {}
+			}
+			when shading_rate.shading_rate_parameters.lens_blur != 0 {
+				true => {
+					let lens_width: f32 = LENS_BOX_WIDTH * abs(blur_diameter(
+						shading_rate.shading_rate_parameters.circle_of_confusion.x + shading_rate.shading_rate_parameters.circle_of_confusion.y * depth,
+						shading_rate.shading_rate_parameters.lens_blur_bounds
+					));
+					speed = vec2f(max(speed.x, lens_width), max(speed.y, lens_width));
+				}
+				false => {}
+			}
+			tile_speed[lane] = speed;
+
+			let off_screen: bool = previous_position.x < 0.0 || previous_position.y < 0.0
+				|| previous_position.x >= size.x || previous_position.y >= size.y || previous_clip.w <= 0.0;
+			when off_screen {
+				true => {
+					atomic_store(tile_disoccluded[0], 1);
+				}
+				false => {
+					// The farthest of the 4 previous depth texels around the previous position, the smallest reversed depth, as
+					// the TAA resolve's disocclusion test reads them.
+					let corner: vec2f = floor(previous_position - vec2f(0.5, 0.5));
+					let low: vec2u = vec2u(u32(max(corner.x, 0.0)), u32(max(corner.y, 0.0)));
+					let high: vec2u = vec2u(min(low.x + 1, extent.x - 1), min(low.y + 1, extent.y - 1));
+					let farthest: f32 = min(
+						min(fetch(shading_rate.previous_depth, low).x, fetch(shading_rate.previous_depth, vec2u(high.x, low.y)).x),
+						min(fetch(shading_rate.previous_depth, vec2u(low.x, high.y)).x, fetch(shading_rate.previous_depth, high).x)
+					);
+					let unproject: vec2f = shading_rate.shading_rate_parameters.previous_depth_unproject;
+					// `x / (farthest + y) < share * w`, multiplied through by the positive `farthest + y`.
+					when unproject.x < DISOCCLUSION_DEPTH_SHARE * previous_clip.w * (farthest + unproject.y) {
+						true => {
+							atomic_store(tile_disoccluded[0], 1);
+						}
+						false => {
+							let previous_pixel: vec2u = vec2u(u32(previous_position.x), u32(previous_position.y));
+							let light: vec4f = fetch(shading_rate.previous_lit, previous_pixel) * shading_rate.shading_rate_parameters.exposure_ratio;
+							tile_luma[lane] = 0.299 * light.x + 0.587 * light.y + 0.114 * light.z;
+						}
+					}
+				}
+			}
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	// Each thread takes Yang et al.'s Eq. 2 differencing filter [-0.5, 0.5] toward its right and lower neighbors, when
+	// both pixels show a surface, and the tile sums them with the lumas and the least speeds: lane shuffles reduce each
+	// row of 8 lanes, which every subgroup holds whole, and the first thread adds the 8 rows.
+	let index: u32 = lane;
+	let luma: f32 = tile_luma[index];
+	let surface: bool = luma >= 0.0;
+	// Count, luma, and the squared horizontal and vertical differences of this pixel.
+	let sums: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let least: vec2f = vec2f(1000000.0, 1000000.0);
+	when surface {
+		true => {
+			sums = vec4f(1.0, luma, 0.0, 0.0);
+			least = tile_speed[index];
+			when index % 8 != 7 && tile_luma[index + 1] >= 0.0 {
+				true => {
+					let difference: f32 = (tile_luma[index + 1] - luma) * 0.5;
+					sums.z = difference * difference;
+				}
+				false => {}
+			}
+			when index < 56 && tile_luma[index + 8] >= 0.0 {
+				true => {
+					let difference: f32 = (tile_luma[index + 8] - luma) * 0.5;
+					sums.w = difference * difference;
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	for (let offset: u32 = 1; offset < 8; offset = offset * 2) {
+		sums = sums + vec4f(
+			subgroup_shuffle_xor_f32(sums.x, offset),
+			subgroup_shuffle_xor_f32(sums.y, offset),
+			subgroup_shuffle_xor_f32(sums.z, offset),
+			subgroup_shuffle_xor_f32(sums.w, offset)
+		);
+		least = vec2f(
+			min(least.x, subgroup_shuffle_xor_f32(least.x, offset)),
+			min(least.y, subgroup_shuffle_xor_f32(least.y, offset))
+		);
+	}
+	when index % 8 == 0 {
+		true => {
+			row_sums[index / 8] = sums;
+			row_least_speed[index / 8] = least;
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	// The first thread estimates the tile's errors and writes its rate.
+	when lane == 0 {
+		true => {
+			let tile_sums: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			let least_speed: vec2f = vec2f(1000000.0, 1000000.0);
+			for (let row: u32 = 0; row < 8; row = row + 1) {
+				tile_sums = tile_sums + row_sums[row];
+				least_speed = vec2f(min(least_speed.x, row_least_speed[row].x), min(least_speed.y, row_least_speed[row].y));
+			}
+			let surface_pixels: f32 = tile_sums.x;
+			let luma_sum: f32 = tile_sums.y;
+			let horizontal_sum: f32 = tile_sums.z;
+			let vertical_sum: f32 = tile_sums.w;
+			let texel: u32 = 0;
+			when surface_pixels > 0.0 && atomic_load(tile_disoccluded[0]) == 0 && shading_rate.shading_rate_parameters.history_valid != 0 {
+				true => {
+					let count: f32 = surface_pixels;
+					// Yang et al.'s Eq. 15: the just-noticeable difference grows with the tile's background luma.
+					let threshold: f32 = shading_rate.shading_rate_parameters.sensitivity * (luma_sum / count + shading_rate.shading_rate_parameters.environment_luminance);
+					let rate_x: u32 = axis_rate(sqrt(horizontal_sum / count), least_speed.x, threshold);
+					let rate_y: u32 = axis_rate(sqrt(vertical_sum / count), least_speed.y, threshold);
+					// The paper doesn't shade at quarter rate on both axes at once.
+					when rate_x == 2 && rate_y == 2 {
+						true => {
+							rate_y = 1;
+						}
+						false => {}
+					}
+					// The anchor's place in its block turns with the frame, so every pixel of a block takes a turn.
+					let block_x: u32 = 1 << rate_x;
+					let block_y: u32 = 1 << rate_y;
+					let anchor_x: u32 = shading_rate.shading_rate_parameters.frame % block_x;
+					let anchor_y: u32 = (shading_rate.shading_rate_parameters.frame / block_x) % block_y;
+					texel = rate_x | (rate_y << 2) | (anchor_x << 4) | (anchor_y << 6);
+				}
+				false => {}
+			}
+			// The rate image rounds its size down, so a partial tile at the right or bottom edge has no texel and shades at
+			// full rate.
+			let tile: vec2u = vec2u(pixel.x / SHADING_RATE_TILE, pixel.y / SHADING_RATE_TILE);
+			let tiles: vec2u = image_size(shading_rate.rates);
+			when tile.x < tiles.x && tile.y < tiles.y {
+				true => {
+					write_u32(shading_rate.rates, tile, texel);
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+}

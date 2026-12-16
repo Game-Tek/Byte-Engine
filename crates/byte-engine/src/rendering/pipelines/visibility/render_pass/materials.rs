@@ -78,7 +78,9 @@ impl MaterialPrepasses {
 	/// Creates the buffers the prepasses write and material evaluation reads, binds them in the sink's visibility buffer
 	/// set, and requests the prepass pipelines.
 	///
-	/// `visibility_ids` is the sink's visibility ID target, which the prepasses find the pixels' materials through. Next, call
+	/// `visibility_ids` is the sink's visibility ID target, which the prepasses find the pixels' materials through, and
+	/// `shading_rate` the tile rates that leave pixels out of the lists, present when the project builds variable rate
+	/// shading in. Next, call
 	/// [`Self::record`] each frame, and pass [`Self::evaluation_dispatches`] to [`MaterialEvaluationPass::prepare`].
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
@@ -87,6 +89,7 @@ impl MaterialPrepasses {
 		visibility: SetBinder<'_>,
 		material_evaluation_descriptor_set: ghi::DescriptorSetHandle,
 		visibility_ids: ghi::BaseImageHandle,
+		shading_rate: Option<ghi::BaseImageHandle>,
 	) -> Self {
 		use ghi::context::{Context as _, ContextCreate as _};
 
@@ -111,6 +114,7 @@ impl MaterialPrepasses {
 			set_layouts::MATERIAL_DISPATCH,
 			"Material Dispatch Descriptor Set",
 			|set| {
+				// Without variable rate shading the prepasses leave out the rate test, so nothing is bound there.
 				[
 					set.buffer("material_count_buffer", material_count),
 					set.buffer("material_offset_buffer", material_offset),
@@ -119,6 +123,9 @@ impl MaterialPrepasses {
 					set.buffer("pixel_mapping_buffer", pixel_mapping),
 					set.image("visibility", visibility_ids),
 				]
+				.into_iter()
+				.chain(shading_rate.map(|rates| set.image("shading_rate", rates)))
+				.collect::<Vec<_>>()
 			},
 		);
 		context.write(&[

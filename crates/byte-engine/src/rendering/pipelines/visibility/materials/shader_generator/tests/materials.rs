@@ -207,6 +207,7 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 		contact_shadows: true,
 		virtual_shadows: true,
 		subsurface: true,
+		shading_rate: true,
 		shadowed_suns: 4,
 		debug_views: true,
 		material_evaluation: Default::default(),
@@ -904,7 +905,9 @@ pub(super) fn compile_at_tile_threshold(program: &besl::Program, threshold: u32)
 /// Verifies the list source of a tile list shades each pixel of its slot exactly once, and no pixel of another slot, in
 /// whichever order the workgroups run. At the default threshold a pixel comes through its tile or through the claim of
 /// an idle thread: one another slot's pixel left idle, one past the last tile, or one of a workgroup after the tiles. At
-/// 64, every pixel of a listed tile is the slot's, and the threads after the tiles' take the pixels in order.
+/// 64, every pixel of a listed tile is the slot's, and the threads after the tiles' take the pixels in order. Under
+/// variable rate shading, a pixel whose block's anchor shows its triangle is filled instead, so it is shaded zero times
+/// and its thread in a listed tile stays idle, as the prepasses count it.
 #[test]
 pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_vm() {
 	// A 24 x 16 image of six tiles, three across. Mesh 0 is in slot 0, the slot the dispatch shades, and mesh 1 in slot 1.
@@ -982,15 +985,49 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			_ => None,
 		}
 	};
-	let cases: [(usize, Vec<[u32; 2]>, Box<dyn Fn(u32, u32) -> Option<u32>>, u32, bool); 6] = [
-		(0, vec![[0, 0]], Box::new(partial(31)), 2, false),
-		(0, vec![[0, 0]], Box::new(partial(31)), 2, true),
-		(0, vec![[0, 0]], Box::new(partial(3)), 1, false),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), 3, false),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), 3, true),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(10)), 2, false),
+	// Variable rate shading: slot 0 covers tile (0, 0) whole, which shades at rate 2 x 1 and so keeps 32 shaded pixels,
+	// enough to list it with 32 idle threads. Tile (1, 0) shades at 2 x 2, so of slot 0's first three pixels there the
+	// middle one is filled from its anchor; slot 1 covers the rest of that tile.
+	let coarse = move |x: u32, y: u32| match (x / 8, y / 8) {
+		(0, 0) => Some(0),
+		_ if first(x, y, 3) => Some(0),
+		(1, 0) => Some(1),
+		_ => None,
+	};
+	// The rate texel of each tile: log2 of the rates in bits 0-3 and the anchor at the block's corner.
+	let coarse_rates = |tile_x: u32, tile_y: u32| match (tile_x, tile_y) {
+		(0, 0) => 1,
+		(1, 0) => 5,
+		_ => 0,
+	};
+	let full_rate = |_: u32, _: u32| 0;
+	type SlotOf = Box<dyn Fn(u32, u32) -> Option<u32>>;
+	type RateOf = Box<dyn Fn(u32, u32) -> u32>;
+	let cases: [(usize, Vec<[u32; 2]>, SlotOf, RateOf, u32, bool); 8] = [
+		(0, vec![[0, 0]], Box::new(partial(31)), Box::new(full_rate), 2, false),
+		(0, vec![[0, 0]], Box::new(partial(31)), Box::new(full_rate), 2, true),
+		(0, vec![[0, 0]], Box::new(partial(3)), Box::new(full_rate), 1, false),
+		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), Box::new(full_rate), 3, false),
+		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), Box::new(full_rate), 3, true),
+		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(10)), Box::new(full_rate), 2, false),
+		(0, vec![[0, 0]], Box::new(coarse), Box::new(coarse_rates), 1, false),
+		(0, vec![[0, 0]], Box::new(coarse), Box::new(coarse_rates), 1, true),
 	];
-	for (threshold_index, listed_tiles, slot_of, groups, reversed) in cases {
+	for (threshold_index, listed_tiles, slot_of, rate_of, groups, reversed) in cases {
+		// Whether a pixel takes its block's anchor's shading: the anchor rule of the rendering reference, applied to the
+		// fixture's slots, which each draw one triangle.
+		let filled = |x: u32, y: u32| {
+			let texel = rate_of(x / 8, y / 8);
+			let (rate_x, rate_y) = (1 << (texel & 3), 1 << ((texel >> 2) & 3));
+			let anchor = [x - x % rate_x + ((texel >> 4) & 3) % rate_x, y - y % rate_y + ((texel >> 6) & 3) % rate_y];
+			anchor != [x, y] && anchor[0] < WIDTH && anchor[1] < HEIGHT && slot_of(anchor[0], anchor[1]) == slot_of(x, y)
+		};
+		let mut rates = Texture::new(WIDTH / 8, HEIGHT / 8).unwrap();
+		for tile_y in 0..HEIGHT / 8 {
+			for tile_x in 0..WIDTH / 8 {
+				rates.write_u32([tile_x, tile_y], rate_of(tile_x, tile_y)).unwrap();
+			}
+		}
 		let executable = &executables[threshold_index];
 		let mut visibility = Texture::new(WIDTH, HEIGHT).unwrap();
 		let mut listed_pixels = Vec::new();
@@ -1003,8 +1040,8 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 					.write_u32([x, y], instance_visibility(slot.unwrap_or(u32::MAX)))
 					.unwrap();
 				if listed_tiles.contains(&[x / 8, y / 8]) {
-					idle_threads += u32::from(slot != Some(0));
-				} else if slot == Some(0) {
+					idle_threads += u32::from(slot != Some(0) || filled(x, y));
+				} else if slot == Some(0) && !filled(x, y) {
 					listed_pixels.push([x as u16 + 1, y as u16 + 1]);
 				}
 			}
@@ -1068,6 +1105,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			descriptors.bind_buffer("material_evaluations", &mut evaluations);
 			descriptors.bind_buffer("mesh_dispatch_work", &mut work);
 			descriptors.bind_image("visibility", &mut visibility);
+			descriptors.bind_image("shading_rate", &mut rates);
 			descriptors.bind_push_constant(&mut push_constant);
 			descriptors.bind_buffer("results", &mut results);
 			let lanes: [besl::vm::Lane; 128] = std::array::from_fn(|lane| besl::vm::Lane {
@@ -1087,7 +1125,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 				let shaded = results
 					.read_as::<u32>(Place::from("shaded").at((y * WIDTH + x) as usize))
 					.unwrap();
-				let expected = u32::from(slot_of(x, y) == Some(0));
+				let expected = u32::from(slot_of(x, y) == Some(0) && !filled(x, y));
 				assert_eq!(
 					shaded, expected,
 					"Pixel ({x}, {y}) was shaded {shaded} times ({tiles} tiles, {pixels} pixels, reversed {reversed}). The most likely cause is a claim past the slot's pixels, or a dispatch with fewer idle threads than pixels."

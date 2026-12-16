@@ -7,6 +7,7 @@ use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::material_dispatch::*;
 use ::byte_engine::rendering::visibility::layouts::pixel_materials::*;
+use ::byte_engine::rendering::visibility::layouts::shading_rate::*;
 
 // Adds what `slot` takes of one quad, its `tile_pixels` as `tile_histogram_tile_pixels` counts them, to the slot's
 // counts at tile `threshold`: one atomic for each sum that isn't zero, so a quad of one slot adds once.
@@ -37,6 +38,23 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch) 
 	let tile: vec2u = material_dispatch_tile(input.thread_id, child);
 	let coord: vec2u = material_dispatch_pixel(tile, input.thread_idx);
 	let evaluation_index: u32 = material_dispatch_evaluation(scene, material_dispatch, coord);
+	// Under variable rate shading, a pixel whose block's anchor shows its triangle takes the anchor's shading from the
+	// fill, so no list holds it. A partial tile at the edge has no rate texel and shades every pixel.
+	let rate_tiles: vec2u = image_size(material_dispatch.shading_rate);
+	when evaluation_index != NO_EVALUATION && coord.x / SHADING_RATE_TILE < rate_tiles.x && coord.y / SHADING_RATE_TILE < rate_tiles.y {
+		true => {
+			let rate_texel: u32 = image_load_u32(material_dispatch.shading_rate, vec2u(coord.x / SHADING_RATE_TILE, coord.y / SHADING_RATE_TILE));
+			let rate_anchor: vec2u = shading_rate_anchor(rate_texel, coord, image_size(material_dispatch.visibility));
+			when (rate_anchor.x != coord.x || rate_anchor.y != coord.y)
+				&& image_load_u32(material_dispatch.visibility, rate_anchor) == image_load_u32(material_dispatch.visibility, coord) {
+				true => {
+					evaluation_index = NO_EVALUATION;
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
 
 	tile_histogram_clear(input.thread_idx);
 	workgroup_barrier();

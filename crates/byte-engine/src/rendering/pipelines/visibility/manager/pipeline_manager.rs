@@ -488,6 +488,7 @@ impl PipelineManager for VisibilityPipelineManager {
 					ambient_occlusion,
 					self.contact_shadow.settings(),
 					self.reflections.settings(),
+					self.shading_rate.settings(),
 					self.fog.as_ref(),
 					&mut *background,
 					query_stages,
@@ -594,6 +595,11 @@ impl PipelineManager for VisibilityPipelineManager {
 			.subsurface
 			.then(|| create_subsurface_targets(render_pass_builder));
 		let velocity = create_velocity_targets(render_pass_builder);
+		let shading_rate = self
+			.settings
+			.features()
+			.shading_rate
+			.then(|| create_shading_rate_target(render_pass_builder));
 		let gbuffer = (self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred)
 			.then(|| super::super::render_pass::create_gbuffer_targets(render_pass_builder));
 		let stage_counters = super::super::render_pass::StageCounters::new(render_pass_builder);
@@ -635,6 +641,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				subsurface,
 				velocity,
 				gbuffer,
+				shading_rate,
 			},
 			&self.shadow_maps,
 			&self.virtual_shadow_maps,

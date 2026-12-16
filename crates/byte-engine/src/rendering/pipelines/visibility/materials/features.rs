@@ -63,6 +63,9 @@ pub(crate) const RAY_HIT_PIPELINES: [&str; 2] = ["ray-hit-sort-scan", "ray-hit-s
 /// The trace and temporal pipelines, named as `Pipelines::request` takes them.
 pub(crate) const SSGI_PIPELINES: [&str; 2] = ["ssgi-trace", "ssgi-temporal"];
 
+/// The rate and fill pipelines of variable rate shading, named as `Pipelines::request` takes them.
+pub(crate) const SHADING_RATE_PIPELINES: [&str; 2] = ["shading-rate", "shading-rate-fill"];
+
 /// The spreading pipeline, named as `Pipelines::request` takes it.
 pub(crate) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];
 
@@ -130,6 +133,9 @@ pub const CONTACT_SHADOWS_ENABLED_PARAMETER: &str = "contact-shadows.enabled";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that builds subsurface scattering into the project: the
 /// diffuse split in material evaluation, its targets, and the pass that spreads the light.
 pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
+/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds variable rate shading into the project: the rate
+/// and fill pipelines, and the rate test in the material prepasses and evaluation shaders.
+pub const SHADING_RATE_ENABLED_PARAMETER: &str = "shading-rate.enabled";
 /// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many directional lights cast shadows, from 1
 /// through 4. Above 1, the project builds the code for the suns after the first into the sun visibility shaders.
 pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
@@ -395,6 +401,10 @@ pub struct VisibilityFeatures {
 	/// Whether subsurface materials spread their diffuse light beneath their surface, through material evaluation's
 	/// subsurface outputs and the subsurface pass after it.
 	pub subsurface: bool,
+	/// Whether the opaque phase shades coarse blocks of pixels once where the difference wouldn't show, through the rate
+	/// image the shading rate stage writes and the fill stage that copies each block's shaded pixel; see the variable
+	/// rate shading reference.
+	pub shading_rate: bool,
 	/// How many directional lights cast shadows, from 1 through 4. With one, the sun visibility resolve and the
 	/// contact-shadow trace hold no code for the suns after the first, which keeps the first sun's inputs out of
 	/// registers once its own resolve is done with them. Shadow selection gives no more suns a shadow map.
@@ -439,6 +449,8 @@ impl Default for VisibilityFeatures {
 			virtual_shadows: false,
 			// Its targets and pass cost every frame, so only projects that draw skin or wax build it in.
 			subsurface: false,
+			// The rate stage and the fill cost every frame, so projects opt in once they measure a gain.
+			shading_rate: false,
 			// Most scenes have one sun, and code for more costs every pixel of the sun visibility resolve.
 			shadowed_suns: 1,
 			debug_views: cfg!(debug_assertions),
@@ -485,6 +497,7 @@ impl VisibilityFeatures {
 						== super::super::DirectionalShadowTechnique::Virtual
 				}),
 			subsurface: built_in(SUBSURFACE_ENABLED_PARAMETER, defaults.subsurface),
+			shading_rate: built_in(SHADING_RATE_ENABLED_PARAMETER, defaults.shading_rate),
 			shadowed_suns: parameters
 				.get_parameter(DIRECTIONAL_LIGHTS_MAX_PARAMETER)
 				.map_or(defaults.shadowed_suns, |parameter| {
@@ -543,7 +556,7 @@ impl VisibilityFeatures {
 	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
 	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
 	/// its own.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 22] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 23] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
@@ -599,6 +612,9 @@ impl VisibilityFeatures {
 			("OCCLUSION_PAGES", "visibility/", &[], self.virtual_shadows),
 			// Material evaluation's subsurface outputs and images all start with this prefix.
 			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
+			// The prepasses and evaluation shaders read the rate image through this member, and only its passes use the
+			// pipelines.
+			("shading_rate", "visibility/", &SHADING_RATE_PIPELINES, self.shading_rate),
 			// The sun visibility resolve and the contact-shadow trace resolve the suns after the first in blocks that read
 			// this member.
 			("later_suns", "visibility/", &[], self.shadowed_suns > 1),
@@ -1032,6 +1048,7 @@ mod tests {
 			contact_shadows: false,
 			virtual_shadows: false,
 			subsurface: false,
+			shading_rate: false,
 			shadowed_suns: 1,
 			debug_views: false,
 			material_evaluation: MaterialEvaluationMode::Pipelines,

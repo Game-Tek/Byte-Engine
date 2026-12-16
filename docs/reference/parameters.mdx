@@ -123,6 +123,7 @@ four names, and `render.lights.directional.max` and
 | `render.subsurface.enabled` | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](/docs/reference/rendering#subsurface-scattering). |
 | `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
 | `render.material-tiles.threshold` | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
+| `render.shading-rate.enabled` | `false` | [Variable rate shading](/docs/reference/rendering#variable-rate-shading) of the opaque phase: the rate and fill pipelines, the rate test in the material prepasses and evaluation shaders, and the transform store every frame. |
 
 ## Visibility pipeline
 
@@ -193,6 +194,8 @@ first scene to apply it or turn it down.
 | `render.contact-shadows.distance` | Finite number, zero or more | 0.1 | The reach of each contact-shadow ray in world units. |
 | `render.reflections.max-roughness` | 0 through 1 | 0.5 | The roughness from which a surface reflects only the environment; screen-space [reflections](/docs/reference/rendering#reflections) fade out over the 0.2 of roughness below it. Higher traces more pixels and costs more. |
 | `render.reflections.max-steps` | 1 through 64 | 32 | The most depth reads a [screen-space reflection](/docs/reference/rendering#reflections) ray takes. A ray that needs more finds nothing and keeps the environment. More finds long, grazing reflections and costs more on glossy surfaces. |
+| `render.shading-rate.sensitivity` | Finite number, zero or more | 0.05 | The sensitivity t of [variable rate shading](/docs/reference/rendering#variable-rate-shading): how much error, relative to a tile's luma, a coarser rate may add. 0 shades every pixel. Ignored without `render.shading-rate.enabled`. |
+| `render.shading-rate.environment-luminance` | Finite number, zero or more | 0.05 | The environment luminance l of variable rate shading, which raises the threshold in dark tiles. |
 | `render.lod.bias` | Finite number, zero or more | 1 | Scales the on-screen error allowed when selecting a detail level. |
 | `render.lod.small-radius` | Finite fraction of the viewport's shorter side, zero or more | 0.015 | The viewport-relative radius at which an instance's allowed error doubles under the smooth `1 + small-radius / screen-radius` weighting. Zero disables small-instance scaling. |
 | `render.lod.force` | A level number, or `off` | `off` | Draws one detail level for every mesh. |

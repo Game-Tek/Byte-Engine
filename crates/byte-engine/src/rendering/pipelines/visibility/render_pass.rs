@@ -15,6 +15,7 @@ mod materials;
 mod min_depth_pyramid;
 mod occlusion;
 mod screen_query;
+mod shading_rate;
 mod transparent;
 mod velocity;
 mod visibility;
@@ -257,6 +258,8 @@ pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
 use self::screen_query::ScreenQueryPass;
+use self::shading_rate::{FilledImages, ShadingRatePass};
+pub(crate) use self::shading_rate::{ShadingRateSettings, create_shading_rate_target};
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
 use self::velocity::MotionState;
 #[cfg(test)]
@@ -345,6 +348,8 @@ stage_counters! {
 	/// The farthest-depth pyramid that occlusion culling tests meshlets against.
 	max_depth_pyramid: "max-depth-pyramid",
 	visibility_late: "visibility-late",
+	/// The tile rates of variable rate shading, under `render.shading-rate.enabled`.
+	shading_rate: "shading-rate",
 	/// The opaque layer's material count, offset, and pixel mapping.
 	material_prepasses: "material-prepasses",
 	cascade_fit: "cascade-fit",
@@ -391,6 +396,8 @@ stage_counters! {
 	fog_light: "fog-light",
 	/// Opaque material evaluation.
 	material_evaluation: "material-evaluation",
+	/// The copy of each coarse block's shading to the pixels material evaluation skipped.
+	shading_rate_fill: "shading-rate-fill",
 	/// The spread of subsurface pixels' diffuse light.
 	subsurface: "subsurface",
 	/// Each pixel's motion since the previous frame, and the store of the model-to-clip transforms it moved from.
@@ -451,6 +458,8 @@ pub(crate) struct SinkTargets {
 	pub(crate) velocity: VelocityTargets,
 	/// The transient G-buffer the opaque phase's deferred render pass draws into, present in a deferred bake.
 	pub(crate) gbuffer: Option<[ghi::BaseImageHandle; deferred::GBUFFER_ATTACHMENTS]>,
+	/// The tile rates of variable rate shading, present when the project builds it in.
+	pub(crate) shading_rate: Option<ghi::BaseImageHandle>,
 }
 
 /// The `IndirectDiffuseSource` enum names the pass that lights a frame's indirect diffuse light, so the frame runs only
@@ -677,6 +686,8 @@ pub(crate) struct VisibilityRenderPass {
 	/// Absent when the project left subsurface scattering out of its shaders.
 	subsurface: Option<SubsurfacePass>,
 	velocity: MotionState,
+	/// Present when the project builds variable rate shading in.
+	shading_rate: Option<ShadingRatePass>,
 	reflections: ScreenSpaceReflections,
 	backdrop: BackdropPass,
 	/// Reads the visibility buffer at the pixels of the sink's screen scene queries.
@@ -729,6 +740,7 @@ impl VisibilityRenderPass {
 			base_descriptor_set,
 			targets.velocity.id,
 			instance_capacity,
+			features.shading_rate,
 		);
 		let visibility_buffer_layout = set_layouts::layout(set_layouts::VISIBILITY_BUFFER);
 		let visibility_buffer_descriptor_set = visibility_buffer_layout.create_set(context, "Visibility Buffer Descriptor Set");
@@ -745,6 +757,7 @@ impl VisibilityRenderPass {
 				visibility,
 				material_evaluation_descriptor_set,
 				targets.visibility,
+				targets.shading_rate,
 			)
 		});
 		let linear_sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
@@ -805,6 +818,27 @@ impl VisibilityRenderPass {
 			targets.backdrop,
 		);
 		let screen_query = ScreenQueryPass::new(context, &pipeline_manager, base_descriptor_set, targets.visibility);
+		let shading_rate = targets.shading_rate.map(|rates| {
+			ShadingRatePass::new(
+				context,
+				&pipeline_manager,
+				base_descriptor_set,
+				rates,
+				targets.visibility,
+				targets.depth,
+				velocity.previous_clip_transforms(),
+				FilledImages {
+					lit: targets.lit,
+					velocity: targets.velocity.velocity,
+					reactive: targets.velocity.reactive,
+					diffuse_radiance: targets.diffuse_radiance,
+					subsurface: targets.subsurface,
+				},
+				targets.velocity.id,
+				// `deferred` shades every pixel, and its `Lit` takes no storage writes.
+				targets.gbuffer.is_none(),
+			)
+		});
 		// The debug target pool, which the shown views write; see `MATERIAL_DEBUG_VIEWS`.
 		let mut writes = evaluation
 			.image_elements(
@@ -842,6 +876,8 @@ impl VisibilityRenderPass {
 		if targets.gbuffer.is_none() {
 			writes.push(evaluation.image("lit_map", targets.lit));
 		}
+		// Without variable rate shading the shaders leave out the rate test, so nothing is bound there.
+		writes.extend(targets.shading_rate.map(|rates| visibility.image("shading_rate", rates)));
 		// Without SSGI the shaders leave out `diffuse_radiance_map`, so nothing is bound there.
 		writes.extend(
 			targets
@@ -944,6 +980,7 @@ impl VisibilityRenderPass {
 				.subsurface
 				.map(|subsurface| SubsurfacePass::new(context, &pipeline_manager, depth, targets.lit, subsurface, blue_noise)),
 			velocity,
+			shading_rate,
 			reflections,
 			backdrop,
 			screen_query,
@@ -1018,6 +1055,7 @@ impl VisibilityRenderPass {
 		ambient_occlusion: Option<AmbientOcclusion>,
 		contact_shadow_settings: ContactShadowSettings,
 		reflection_settings: ReflectionSettings,
+		shading_rate_settings: ShadingRateSettings,
 		fog: Option<&crate::rendering::ExponentialHeightFog>,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		screen_queries: Option<ScreenQueryStages>,
@@ -1138,9 +1176,10 @@ impl VisibilityRenderPass {
 		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(pipeline_manager, ambient_occlusion)?;
 		let subsurface_pipelines =
 			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
-		// Motion is written only while an enabled pass reads it, so only then does the transform store hold the frame back.
+		// The transform store runs while an enabled pass reads motion, or every frame under variable rate shading, and only
+		// then holds the frame back.
 		let velocity_pipelines =
-			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.is_read(sink)), |velocity| {
+			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.stores(sink)), |velocity| {
 				velocity.pipelines(pipeline_manager)
 			})?;
 		let lit_by_ssgi = indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace);
@@ -1180,6 +1219,11 @@ impl VisibilityRenderPass {
 		let velocity = self
 			.velocity
 			.prepare(frame, sink, history, render_info.instance_slots, velocity_pipelines);
+		// Every frame of a project with variable rate shading rates its tiles, so its pipelines hold the frame back.
+		let shading_rate = match &self.shading_rate {
+			Some(pass) => Some(pass.prepare(frame, pipeline_manager, sink, history, exposure, shading_rate_settings)?),
+			None => None,
+		};
 		// SSGI history exists only if SSGI also lit last frame: another source leaves no diffuse radiance for its rays.
 		let ssgi_history = history.filter(|history| history.indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace));
 		let ssgi = ssgi
@@ -1394,6 +1438,10 @@ impl VisibilityRenderPass {
 			c.counter(counters.visibility_early, |c| draw(c, OcclusionPhase::Early));
 			c.counter(counters.max_depth_pyramid, &max_depth_pyramid);
 			c.counter(counters.visibility_late, |c| draw(c, OcclusionPhase::Late));
+			// The rates read the complete visibility buffer, and the prepasses and evaluation read the rates.
+			if let Some(stages) = &shading_rate {
+				c.counter(counters.shading_rate, |c| record_compute_stages(c, None, &[stages.rate]));
+			}
 			// The transparent phase writes the blended layer's identifiers in frames with queries, so the queries read
 			// the opaque layer's now.
 			if let Some(queries) = &screen_queries {
@@ -1487,6 +1535,11 @@ impl VisibilityRenderPass {
 				c.counter(counters.fog_light, |c| record_compute_stages(c, None, stages));
 			}
 			c.counter(counters.material_evaluation, &opaque_materials);
+			// The skipped pixels take their anchors' results before anything reads them: subsurface spreading, the
+			// backdrop copy, and the transparent phase.
+			if let Some(fill) = shading_rate.as_ref().and_then(|stages| stages.fill.as_ref()) {
+				c.counter(counters.shading_rate_fill, |c| record_compute_stages(c, None, std::slice::from_ref(fill)));
+			}
 			// Opaque evaluation read the previous frame's transforms for this frame's motion, so the store replaces them now.
 			if let Some(stage) = &velocity {
 				c.counter(counters.velocity, |c| record_compute_stages(c, None, std::slice::from_ref(stage)));

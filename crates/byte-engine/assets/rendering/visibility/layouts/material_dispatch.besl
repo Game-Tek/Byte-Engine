@@ -40,4 +40,7 @@ MaterialDispatch: layer {
 	pixel_mapping_buffer: descriptor<{ type: PixelMapping, binding: 4, access: write, memory: device }>;
 	// The visibility ID of the triangle under each pixel, which `scene.besl`'s `visible_work_item` decodes.
 	visibility: descriptor<{ type: StorageImage<r32ui>, binding: 5, access: read }>;
+	// The tile rates of variable rate shading, which `layouts/shading_rate.besl` defines. Only a project that builds it
+	// in binds it.
+	shading_rate: descriptor<{ type: StorageImage<r32ui>, binding: 6, access: read }>;
 }

@@ -887,3 +887,38 @@ pub(super) const GTAO_FAR: f32 = 100.0;
 /// surface `z` units in front of the camera.
 pub(in super::super) const GTAO_DEPTH_NUMERATOR: f32 = GTAO_NEAR * GTAO_FAR / (GTAO_FAR - GTAO_NEAR);
 pub(in super::super) const GTAO_DEPTH_OFFSET: f32 = GTAO_NEAR / (GTAO_FAR - GTAO_NEAR);
+
+/// Verifies the material count, under variable rate shading at 2 x 2 in every tile of a quad, counts only the pixels
+/// material evaluation shades: each block's anchor, and every pixel whose anchor shows another triangle.
+#[test]
+pub(super) fn material_count_leaves_out_pixels_their_anchor_shades() {
+	let program = super::sun_shadows::baked_asset(
+		&crate::rendering::shaders::shader_vm_test::asset_source("visibility/material-count.besl"),
+		super::super::VisibilityFeatures {
+			material_evaluation: super::super::MaterialEvaluationMode::Pipelines,
+			shading_rate: true,
+			..Default::default()
+		},
+	);
+	let mut rates = Texture::new(2, 2).expect("rate fixture");
+	for tile in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+		rates.write_u32(tile, 1 | (1 << 2)).expect("rate texel");
+	}
+	// One triangle over the quad shades one pixel in four. With a triangle per column, every pixel of an odd column
+	// shades, since its anchor lies in the even column of the other triangle, and the even columns shade their anchors.
+	for (instances, shaded) in [(vec![0], 64), (vec![0, 0], 128 + 64)] {
+		let columns = instances.len();
+		let mut tables = mesh_materials(&program, instances);
+		let mut visibility_ids = visibility_texture(QUAD_WIDTH, |lane| (lane % QUAD_WIDTH as usize % columns) as u32);
+		let mut material_counts = program.buffer(MATERIAL_COUNT);
+		let mut descriptors = program.bindings();
+		descriptors.bind_buffer(MESH_INSTANCES, &mut tables.mesh_instances);
+		descriptors.bind_buffer(MATERIAL_EVALUATIONS, &mut tables.evaluations);
+		descriptors.bind_buffer(MESH_DISPATCH_WORK, &mut tables.work);
+		descriptors.bind_buffer(MATERIAL_COUNT, &mut material_counts);
+		descriptors.bind_image(VISIBILITY, &mut visibility_ids);
+		descriptors.bind_image("shading_rate", &mut rates);
+		run_workgroup_containing::<QUAD_SIZE>(&program, descriptors, QUAD_WIDTH, [0, 0]);
+		assert_eq!(read_slot(&material_counts, PIXELS, 0), shaded, "with {columns} triangles across");
+	}
+}

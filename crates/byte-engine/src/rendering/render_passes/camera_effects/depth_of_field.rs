@@ -41,7 +41,7 @@ const LEVEL_COUNT: usize = 3;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DepthOfFieldShaderData {
 	/// The circle of confusion at reverse-Z depth 0 and its change per unit of depth, in pixels; see
-	/// [`circle_of_confusion`].
+	/// [`Sink::circle_of_confusion`].
 	circle_of_confusion: [f32; 2],
 	/// The smallest and largest blur diameters, in pixels; see [`blur_limits`].
 	blur_limits: [f32; 2],
@@ -238,7 +238,7 @@ impl RenderPass<DepthOfField> for DepthOfFieldPass {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
-		let circle_of_confusion = circle_of_confusion(sink);
+		let circle_of_confusion = sink.circle_of_confusion();
 		let shown: ShownDebugViews = self.debug_views.shown(sink, 0..DEPTH_OF_FIELD_DEBUG_VIEWS.len());
 		let extent = sink.extent();
 		let tiles_per_row = extent.width().div_ceil(TILE_WIDTH);
@@ -287,6 +287,14 @@ impl RenderPass<DepthOfField> for DepthOfFieldPass {
 			},
 		))
 	}
+
+	/// Tells the sink this pass blurs by the lens within its bounds, so variable rate shading can coarsen what it blurs.
+	fn hints(&self, _feature: &DepthOfField) -> PassHints {
+		PassHints {
+			lens_blur: Some(self.blur_limits),
+			..PassHints::default()
+		}
+	}
 }
 
 /// Returns the smallest and largest blur diameters `settings` ask for, in pixels: the largest held to 1 to 64 pixels,
@@ -301,26 +309,6 @@ fn blur_limits(settings: DepthOfFieldPassSettings) -> [f32; 2] {
 		.filter(|smallest| !smallest.is_nan())
 		.map_or(0.0, |smallest| smallest.clamp(0.0, largest));
 	[smallest, largest]
-}
-
-/// Returns the sink's circle of confusion, in pixels, as an affine function of reverse-Z depth `d`: the value at
-/// `d = 0` and its change per unit of `d`.
-///
-/// A thin lens with focal length `F`, aperture `A`, and focus distance `S` spreads a point at depth `z` over a disc of
-/// diameter `A · F / (S − F) · (1 − S / z)` on the sensor. Reverse-Z depth is `d = α + β / z`, so `1 / z` and with it
-/// the circle of confusion are affine in `d`. The focal length follows from the sensor height and the vertical field
-/// of view, and the sensor-to-pixel scale from the sink's height.
-fn circle_of_confusion(sink: &Sink) -> [f32; 2] {
-	let [focal_length, aperture, focus_distance] = sink.thin_lens();
-	let [_, _, sensor_height] = sink.lens();
-	// The circle of confusion of a point at infinity, in pixels; a pinhole's infinite f-number makes it 0.
-	let at_infinity = aperture * focal_length / (focus_distance - focal_length) * sink.extent().height() as f32 / sensor_height;
-	let view = sink.view();
-	let (near, far) = (view.near(), view.far());
-	[
-		at_infinity * (1.0 - focus_distance / far),
-		-at_infinity * focus_distance * (far - near) / (near * far),
-	]
 }
 
 /// The `DepthOfFieldReferenceShaderData` struct mirrors the `DepthOfFieldReferenceParameters` layout of
@@ -492,7 +480,7 @@ mod tests {
 	/// The circle of confusion the pass computes for a point `z` meters in front of `sink`'s camera.
 	fn pass_circle_of_confusion(sink: &Sink, z: f32) -> f32 {
 		let clip = sink.view().projection() * Vec4f::new(0.0, 0.0, z, 1.0);
-		let [bias, scale] = circle_of_confusion(sink);
+		let [bias, scale] = sink.circle_of_confusion();
 		bias + scale * clip.z / clip.w
 	}
 
@@ -515,11 +503,11 @@ mod tests {
 			);
 		}
 
-		assert_eq!(circle_of_confusion(&sink(f32::INFINITY, 2.0)), [0.0, 0.0]);
+		assert_eq!(sink(f32::INFINITY, 2.0).circle_of_confusion(), [0.0, 0.0]);
 
 		// The 50 mm lens focuses no nearer than 51 mm, so a point there is in focus and the blur stays finite.
 		let near = sink(1.8, 0.01);
-		let [bias, scale] = circle_of_confusion(&near);
+		let [bias, scale] = near.circle_of_confusion();
 		assert!(bias.is_finite() && scale.is_finite());
 		assert!(pass_circle_of_confusion(&near, 0.051).abs() < 1e-2);
 	}

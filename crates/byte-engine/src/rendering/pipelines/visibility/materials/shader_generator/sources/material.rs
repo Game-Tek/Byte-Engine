@@ -92,7 +92,23 @@ material_evaluation_list: fn (input: StageInput) -> void {
 									when tile_id != VISIBILITY_EMPTY {
 										true => {
 											let tile_item: u32 = visible_work_item(scene, tile_id);
-											when scene.material_evaluations.evaluation_indices[scene.mesh_instances[work_item_instance(tile_item)].material & MESH_INSTANCE_MATERIAL_MASK] == evaluation_index {
+											// A pixel that takes its block's anchor's shading under variable rate shading is none of
+											// the tile's, as the prepasses counted it, so its thread stays idle.
+											let rate_filled: bool = false;
+											let rate_tiles: vec2u = image_size(visibility_buffer.shading_rate);
+											when slot_pixel.x / SHADING_RATE_TILE < rate_tiles.x && slot_pixel.y / SHADING_RATE_TILE < rate_tiles.y {
+												true => {
+													let rate_anchor: vec2u = shading_rate_anchor(
+														image_load_u32(visibility_buffer.shading_rate, vec2u(slot_pixel.x / SHADING_RATE_TILE, slot_pixel.y / SHADING_RATE_TILE)),
+														slot_pixel,
+														image_extent
+													);
+													rate_filled = (rate_anchor.x != slot_pixel.x || rate_anchor.y != slot_pixel.y)
+														&& image_load_u32(visibility_buffer.visibility, rate_anchor) == tile_id;
+												}
+												false => {}
+											}
+											when !rate_filled && scene.material_evaluations.evaluation_indices[scene.mesh_instances[work_item_instance(tile_item)].material & MESH_INSTANCE_MATERIAL_MASK] == evaluation_index {
 												true => {
 													pixel_coordinates = slot_pixel;
 													tile_pixel = true;
@@ -259,6 +275,26 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 				false => {}
 			}
 			return;
+		}
+		false => {}
+	}
+	// Under variable rate shading, a pixel whose block's anchor shows its triangle takes the anchor's shading from the
+	// fill. A partial tile at the edge has no rate texel and shades every pixel.
+	let rate_tiles: vec2u = image_size(visibility_buffer.shading_rate);
+	when pixel_coordinates.x / SHADING_RATE_TILE < rate_tiles.x && pixel_coordinates.y / SHADING_RATE_TILE < rate_tiles.y {
+		true => {
+			let rate_anchor: vec2u = shading_rate_anchor(
+				image_load_u32(visibility_buffer.shading_rate, vec2u(pixel_coordinates.x / SHADING_RATE_TILE, pixel_coordinates.y / SHADING_RATE_TILE)),
+				pixel_coordinates,
+				image_extent
+			);
+			when (rate_anchor.x != pixel_coordinates.x || rate_anchor.y != pixel_coordinates.y)
+				&& image_load_u32(visibility_buffer.visibility, rate_anchor) == visibility_id {
+				true => {
+					return;
+				}
+				false => {}
+			}
 		}
 		false => {}
 	}

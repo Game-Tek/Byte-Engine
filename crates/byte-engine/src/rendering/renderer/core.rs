@@ -1124,11 +1124,22 @@ impl Renderer {
 						let hints = sink_nodes.clone().map(|node| node.hints(registrations));
 						let samples_lens = hints.clone().any(|hints| hints.samples_lens);
 						let jitters_view = hints.clone().any(|hints| hints.jitters_view);
+						// The narrowest bounds of every pass that blurs by the lens, so shading never coarsens past any of them.
+						let lens_blur = hints.clone().filter_map(|hints| hints.lens_blur).reduce(|[low, high], [other_low, other_high]| {
+							[low.min(other_low), high.min(other_high)]
+						});
+						// The weakest smear of every pass that blurs by motion, for the same reason.
+						let motion_blur = hints.clone().filter_map(|hints| hints.motion_blur).reduce(|reach, other| {
+							crate::rendering::targets::sink::MotionBlurReach {
+								shutter: reach.shutter.min(other.shutter),
+								max_radius: reach.max_radius.min(other.max_radius),
+							}
+						});
 						// Scene pipelines write only the targets an enabled pass reads.
 						let read_targets = sink_nodes
 							.filter(|node| node.state(registrations) == RenderPassState::Enabled)
 							.fold(crate::rendering::TargetSet::default(), |targets, node| targets.union(node.reads));
-						let sink = sink.with_read_targets(read_targets);
+						let sink = sink.with_read_targets(read_targets).with_lens_blur(lens_blur).with_motion_blur(motion_blur);
 						// The scene renders at the scale the enabled upscaling pass asks for; any other pass asks for 1.
 						let render_scale = hints.map(|hints| hints.render_scale).fold(1.0f32, f32::min);
 						let sink = sink.with_render_scale(render_scale);

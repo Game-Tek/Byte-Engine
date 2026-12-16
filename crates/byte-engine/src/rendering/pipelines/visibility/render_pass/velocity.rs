@@ -87,6 +87,9 @@ pub(super) struct MotionState {
 	previous_clip_transforms: ghi::BufferHandle<[ghi::pod::Mat4f]>,
 	/// The velocity target's identity, which the sink reports readers of.
 	target: TargetId,
+	/// Whether the transform store runs every frame, as variable rate shading needs for its motion, instead of only
+	/// while a pass reads `Velocity`.
+	stores_every_frame: bool,
 	pipelines: Pipelines<1>,
 }
 
@@ -100,13 +103,15 @@ impl MotionState {
 	}
 
 	/// Creates the parameters and the previous model-to-clip transforms, which `instance_capacity` sizes, and the set the
-	/// transform store reads and writes them through, after `scene_descriptor_set`.
+	/// transform store reads and writes them through, after `scene_descriptor_set`. With `stores_every_frame`, the store
+	/// keeps the transforms in every frame, for readers of motion other than `Velocity`'s writers.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
 		scene_descriptor_set: ghi::DescriptorSetHandle,
 		target: TargetId,
 		instance_capacity: u32,
+		stores_every_frame: bool,
 	) -> Self {
 		let parameters = context.build_buffer(super::frame_buffer("Motion Parameters"));
 		// Only the GPU writes the previous transforms, so one copy serves every frame: each frame's evaluation reads what
@@ -127,6 +132,7 @@ impl MotionState {
 			parameters,
 			previous_clip_transforms,
 			target,
+			stores_every_frame,
 			pipelines: Pipelines::request(pipeline_manager, MOTION_PIPELINES),
 		}
 	}
@@ -146,8 +152,14 @@ impl MotionState {
 		sink.reads(self.target)
 	}
 
-	/// Uploads this frame's camera constants and returns the transform store, `transforms`, which is `None` while no
-	/// enabled pass reads the velocity, which the constants tell the writers too. `history` holds the previous frame's view, or is `None` when
+	/// Reports whether the transform store runs this frame: while an enabled pass reads the velocity, or every frame
+	/// when the store was created to.
+	pub(super) fn stores(&self, sink: &Sink) -> bool {
+		self.stores_every_frame || self.is_read(sink)
+	}
+
+	/// Uploads this frame's camera constants and returns the transform store, `transforms`, which is `None` while it
+	/// doesn't [store](Self::stores). The constants tell the writers whether an enabled pass reads the velocity. `history` holds the previous frame's view, or is `None` when
 	/// there's none, which gives the camera no motion. The transform store keeps the transforms of the first
 	/// `instance_slots` records. When the previous frame wrote no motion, its store kept an older frame's, so every
 	/// instance counts as still.
@@ -160,9 +172,10 @@ impl MotionState {
 		transforms: Option<[ghi::PipelineHandle; 1]>,
 	) -> Option<ComputeStage<2>> {
 		let previous = history.map_or(sink.view(), |history| history.view);
-		let previous_transforms_valid = history.is_some_and(|history| history.read_targets.contains(self.target));
+		let previous_transforms_valid =
+			history.is_some_and(|history| self.stores_every_frame || history.read_targets.contains(self.target));
 		*frame.map(self.parameters) =
-			motion_parameters(sink, previous, instance_slots, previous_transforms_valid, transforms.is_some());
+			motion_parameters(sink, previous, instance_slots, previous_transforms_valid, self.is_read(sink));
 		let [transforms] = transforms?;
 		Some(ComputeStage {
 			label: "Velocity Transforms",

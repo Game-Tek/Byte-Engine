@@ -1,0 +1,1 @@
+{"name":"Shading Rate","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/shading-rate.besl"}}

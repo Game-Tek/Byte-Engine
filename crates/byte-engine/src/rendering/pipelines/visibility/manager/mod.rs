@@ -60,7 +60,7 @@ use super::render_pass::{
 	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
 	create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
 	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_transparent_reflection_targets,
-	create_shading_rate_target, create_velocity_targets,
+	create_shading_rate_targets, create_velocity_targets,
 };
 use super::geometry::residency::MeshResidencies;
 use super::scene::{

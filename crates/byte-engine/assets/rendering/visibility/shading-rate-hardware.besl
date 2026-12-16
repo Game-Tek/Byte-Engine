@@ -1,0 +1,69 @@
+// Turns the tile rates into the rate image a raster pass reads as its shading-rate attachment, one thread a device
+// tile. A device tile takes, per axis, the finest rate of the rate tiles it overlaps, so the attachment never shades a
+// pixel coarser than the rate stage picked. See the hardware rate rules in the rendering reference's variable rate
+// shading section.
+
+use ::byte_engine::rendering::visibility::layouts::shading_rate::*;
+
+main: fn (input: StageInput, shading_rate: ShadingRate, hardware: ShadingRateHardware) -> void {
+	let texel: vec2u = input.thread_id;
+	let texels: vec2u = image_size(hardware.hardware_rates);
+	when texel.x >= texels.x || texel.y >= texels.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let extent: vec2u = image_size(shading_rate.visibility);
+	let tiles: vec2u = image_size(shading_rate.rates);
+	let coarsest: u32 = shading_rate.shading_rate_parameters.hardware_coarsest;
+	// Log2 of the block's width and height, which start at the device's coarsest and only grow finer.
+	let rate_x: u32 = (coarsest >> 2) & 3;
+	let rate_y: u32 = coarsest & 3;
+	// A device tile of 8 pixels holds one rate tile, and one of 16 holds 2 × 2. The span is read in each loop header,
+	// so a bake without variable rate shading leaves the loops out whole.
+	for (let row: u32 = 0; row < shading_rate.shading_rate_parameters.hardware_tile / SHADING_RATE_TILE; row = row + 1) {
+		for (let column: u32 = 0; column < shading_rate.shading_rate_parameters.hardware_tile / SHADING_RATE_TILE; column = column + 1) {
+			let span: u32 = shading_rate.shading_rate_parameters.hardware_tile / SHADING_RATE_TILE;
+			let tile: vec2u = vec2u(texel.x * span + column, texel.y * span + row);
+			// Only tiles that hold pixels of the render count.
+			when tile.x * SHADING_RATE_TILE < extent.x && tile.y * SHADING_RATE_TILE < extent.y {
+				true => {
+					when tile.x < tiles.x && tile.y < tiles.y {
+						true => {
+							let rate: u32 = image_load_u32(shading_rate.rates, tile);
+							// A covered tile needs no shading, so it counts as the coarsest rate and lowers nothing.
+							when rate != SHADING_RATE_COVERED {
+								true => {
+									rate_x = min(rate_x, rate & 3);
+									rate_y = min(rate_y, (rate >> 2) & 3);
+								}
+								false => {}
+							}
+						}
+						false => {
+							// A partial tile at the right or bottom edge has no texel and shades at full rate.
+							rate_x = 0;
+							rate_y = 0;
+						}
+					}
+				}
+				false => {}
+			}
+		}
+	}
+	// The attachment holds no 4 × 1 or 1 × 4 block, so the wide axis takes 2.
+	when rate_x == 2 && rate_y == 0 {
+		true => {
+			rate_x = 1;
+		}
+		false => {}
+	}
+	when rate_y == 2 && rate_x == 0 {
+		true => {
+			rate_y = 1;
+		}
+		false => {}
+	}
+	write_u32(hardware.hardware_rates, texel, (rate_x << 2) | rate_y);
+}

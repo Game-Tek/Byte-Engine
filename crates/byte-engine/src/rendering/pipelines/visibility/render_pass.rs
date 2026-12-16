@@ -259,7 +259,7 @@ use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
 use self::screen_query::ScreenQueryPass;
 use self::shading_rate::{FilledImages, ShadingRatePass};
-pub(crate) use self::shading_rate::{ShadingRateSettings, create_shading_rate_target};
+pub(crate) use self::shading_rate::{ShadingRateSettings, ShadingRateTargets, create_shading_rate_targets};
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
 use self::velocity::MotionState;
 #[cfg(test)]
@@ -458,8 +458,8 @@ pub(crate) struct SinkTargets {
 	pub(crate) velocity: VelocityTargets,
 	/// The transient G-buffer the opaque phase's deferred render pass draws into, present in a deferred bake.
 	pub(crate) gbuffer: Option<[ghi::BaseImageHandle; deferred::GBUFFER_ATTACHMENTS]>,
-	/// The tile rates of variable rate shading, present when the project builds it in.
-	pub(crate) shading_rate: Option<ghi::BaseImageHandle>,
+	/// The rate images of variable rate shading, present when the project builds it in.
+	pub(crate) shading_rate: Option<ShadingRateTargets>,
 }
 
 /// The `IndirectDiffuseSource` enum names the pass that lights a frame's indirect diffuse light, so the frame runs only
@@ -757,7 +757,7 @@ impl VisibilityRenderPass {
 				visibility,
 				material_evaluation_descriptor_set,
 				targets.visibility,
-				targets.shading_rate,
+				targets.shading_rate.map(|rates| rates.rates),
 			)
 		});
 		let linear_sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
@@ -877,7 +877,7 @@ impl VisibilityRenderPass {
 			writes.push(evaluation.image("lit_map", targets.lit));
 		}
 		// Without variable rate shading the shaders leave out the rate test, so nothing is bound there.
-		writes.extend(targets.shading_rate.map(|rates| visibility.image("shading_rate", rates)));
+		writes.extend(targets.shading_rate.map(|rates| visibility.image("shading_rate", rates.rates)));
 		// Without SSGI the shaders leave out `diffuse_radiance_map`, so nothing is bound there.
 		writes.extend(
 			targets
@@ -1440,7 +1440,11 @@ impl VisibilityRenderPass {
 			c.counter(counters.visibility_late, |c| draw(c, OcclusionPhase::Late));
 			// The rates read the complete visibility buffer, and the prepasses and evaluation read the rates.
 			if let Some(stages) = &shading_rate {
-				c.counter(counters.shading_rate, |c| record_compute_stages(c, None, &[stages.rate]));
+				c.counter(counters.shading_rate, |c| {
+					record_compute_stages(c, None, &[stages.rate]);
+					// The device's rate image follows the tile rates it's built from.
+					record_compute_stages(c, None, stages.hardware.as_slice());
+				});
 			}
 			// The transparent phase writes the blended layer's identifiers in frames with queries, so the queries read
 			// the opaque layer's now.

@@ -77,14 +77,14 @@ main: fn (input: StageInput, scene: Scene, material_dispatch: MaterialDispatch, 
 	// Whether a surface covers the pixel, which decides the background writes below whether or not a list holds it.
 	let shows_surface: bool = evaluation_index != NO_EVALUATION;
 	// Under variable rate shading, a pixel whose block's anchor shows its triangle takes the anchor's shading from the
-	// fill, so no list holds it. A partial tile at the edge has no rate texel and shades every pixel.
+	// fill, and a pixel an overlay paints over takes none, so no list holds either. A partial tile at the edge has no rate texel and shades every pixel.
 	let rate_tiles: vec2u = image_size(material_dispatch.shading_rate);
 	when evaluation_index != NO_EVALUATION && coord.x / SHADING_RATE_TILE < rate_tiles.x && coord.y / SHADING_RATE_TILE < rate_tiles.y {
 		true => {
 			let rate_texel: u32 = image_load_u32(material_dispatch.shading_rate, vec2u(coord.x / SHADING_RATE_TILE, coord.y / SHADING_RATE_TILE));
 			let rate_anchor: vec2u = shading_rate_anchor(rate_texel, coord, image_size(material_dispatch.visibility));
-			when (rate_anchor.x != coord.x || rate_anchor.y != coord.y)
-				&& image_load_u32(material_dispatch.visibility, rate_anchor) == image_load_u32(material_dispatch.visibility, coord) {
+			when rate_texel == SHADING_RATE_COVERED || ((rate_anchor.x != coord.x || rate_anchor.y != coord.y)
+				&& image_load_u32(material_dispatch.visibility, rate_anchor) == image_load_u32(material_dispatch.visibility, coord)) {
 				true => {
 					evaluation_index = NO_EVALUATION;
 				}

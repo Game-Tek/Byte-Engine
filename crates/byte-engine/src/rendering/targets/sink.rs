@@ -23,6 +23,61 @@ pub struct MotionBlurReach {
 	pub max_radius: f32,
 }
 
+/// The most opaque and the most blurred rectangles a [`ScreenCoverage`] holds.
+pub const MAX_COVERAGE_REGIONS: usize = 8;
+
+/// The `ScreenCoverage` struct describes what overlays drawn over a sink's scene hide of it, so variable rate shading
+/// can skip the scene where an overlay paints it over and shade it coarsely where one blurs it.
+///
+/// An overlay pass, such as the UI, returns it from [`crate::rendering::render_pass::PassHints::coverage`]. Each
+/// rectangle is `[x0, y0, x1, y1]` in fractions of the frame, from 0 at the top-left corner to 1 at the bottom-right,
+/// so it holds at every extent the frame is drawn at.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScreenCoverage {
+	opaque: [[f32; 4]; MAX_COVERAGE_REGIONS],
+	opaque_count: usize,
+	blurred: [[f32; 4]; MAX_COVERAGE_REGIONS],
+	blurred_count: usize,
+}
+
+impl ScreenCoverage {
+	/// Adds a rectangle the overlay paints fully opaque. Past [`MAX_COVERAGE_REGIONS`] it is dropped, which only shades
+	/// more of the scene.
+	pub fn with_opaque(mut self, bounds: [f32; 4]) -> Self {
+		if self.opaque_count < MAX_COVERAGE_REGIONS {
+			self.opaque[self.opaque_count] = bounds;
+			self.opaque_count += 1;
+		}
+		self
+	}
+
+	/// Adds a rectangle where the overlay shows the scene only through a backdrop blur. Past [`MAX_COVERAGE_REGIONS`]
+	/// it is dropped, which only shades more of the scene finely.
+	pub fn with_blurred(mut self, bounds: [f32; 4]) -> Self {
+		if self.blurred_count < MAX_COVERAGE_REGIONS {
+			self.blurred[self.blurred_count] = bounds;
+			self.blurred_count += 1;
+		}
+		self
+	}
+
+	/// Returns the rectangles the overlays paint fully opaque.
+	pub fn opaque(&self) -> &[[f32; 4]] {
+		&self.opaque[..self.opaque_count]
+	}
+
+	/// Returns the rectangles where the overlays show the scene only through a backdrop blur.
+	pub fn blurred(&self) -> &[[f32; 4]] {
+		&self.blurred[..self.blurred_count]
+	}
+
+	/// Returns this coverage with `other`'s rectangles after its own, as many as fit.
+	pub fn union(self, other: Self) -> Self {
+		let with_opaque = other.opaque().iter().fold(self, |coverage, bounds| coverage.with_opaque(*bounds));
+		other.blurred().iter().fold(with_opaque, |coverage, bounds| coverage.with_blurred(*bounds))
+	}
+}
+
 /// Returns the fraction of the motion since the previous frame a shutter open for `shutter` covers, from `0` for a
 /// closed shutter or an unknown frame interval to `1` for a shutter open the whole frame or longer.
 pub(crate) fn shutter_fraction(shutter: MediaTime, frame_interval: MediaTime) -> f32 {
@@ -80,6 +135,8 @@ pub struct Sink {
 	lens_blur: Option<[f32; 2]>,
 	/// The shutter and reach of the enabled pass that blurs by motion; see [`Self::with_motion_blur`].
 	motion_blur: Option<MotionBlurReach>,
+	/// What the overlays over the sink's scene hide of it; see [`Self::with_coverage`].
+	coverage: ScreenCoverage,
 	index: usize,
 }
 
@@ -111,6 +168,7 @@ impl Sink {
 			read_targets: TargetSet::default(),
 			lens_blur: None,
 			motion_blur: None,
+			coverage: ScreenCoverage::default(),
 			index,
 		}
 	}
@@ -197,6 +255,21 @@ impl Sink {
 	pub fn with_motion_blur(mut self, reach: Option<MotionBlurReach>) -> Self {
 		self.motion_blur = reach;
 		self
+	}
+
+	/// Sets what the enabled passes drawn over the sink's scene hide of it. The renderer sets it from
+	/// [`PassHints::coverage`] before scene pipelines record, so variable rate shading can skip or coarsen the scene
+	/// there.
+	///
+	/// [`PassHints::coverage`]: crate::rendering::render_pass::PassHints::coverage
+	pub fn with_coverage(mut self, coverage: ScreenCoverage) -> Self {
+		self.coverage = coverage;
+		self
+	}
+
+	/// Returns the coverage set with [`Self::with_coverage`].
+	pub fn coverage(&self) -> &ScreenCoverage {
+		&self.coverage
 	}
 
 	/// Returns the shutter fraction and the maximum blur radius, in output pixels, of the pass set with

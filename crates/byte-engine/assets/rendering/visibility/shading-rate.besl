@@ -1,9 +1,10 @@
 // Picks each 8x8 tile's shading rate, one workgroup a tile and one thread a pixel, after Yang et al., "Visually
-// Lossless Content and Motion Adaptive Shading in Games" (2019), with its constants. Each thread reprojects its pixel
+// Lossless Content and Motion Adaptive Shading in Games" (2019), with its constants but a lower default sensitivity. Each thread reprojects its pixel
 // into the previous frame's light, and the first thread of the tile estimates how much error half-rate and
 // quarter-rate shading would add along each axis, scales it down by how much motion and the lens's blur hide, and
 // keeps the coarsest rate whose error stays below the just-noticeable difference. See the rendering reference's
-// variable rate shading section.
+// variable rate shading section. Overlay coverage then decides a tile's rate whatever its content: a tile an overlay
+// paints over takes the covered texel, and one an overlay blurs takes the coarsest rate.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
@@ -65,6 +66,25 @@ main: fn (input: StageInput, scene: Scene, shading_rate: ShadingRate) -> void {
 	let lane: u32 = input.thread_idx;
 	let extent: vec2u = image_size(shading_rate.visibility);
 	let size: vec2f = vec2f(f32(extent.x), f32(extent.y));
+	let tile: vec2u = vec2u(pixel.x / SHADING_RATE_TILE, pixel.y / SHADING_RATE_TILE);
+	let tiles: vec2u = image_size(shading_rate.rates);
+	// A tile an overlay paints over needs no estimate. Every thread of the workgroup shares the tile, so all of them
+	// leave together, before any barrier.
+	for (let index: u32 = 0; index < shading_rate.shading_rate_parameters.opaque_count; index = index + 1) {
+		let covered: vec4u = shading_rate.shading_rate_parameters.opaque_tiles[index];
+		when tile.x >= covered.x && tile.y >= covered.y && tile.x < covered.z && tile.y < covered.w {
+			true => {
+				when lane == 0 && tile.x < tiles.x && tile.y < tiles.y {
+					true => {
+						write_u32(shading_rate.rates, tile, SHADING_RATE_COVERED);
+					}
+					false => {}
+				}
+				return;
+			}
+			false => {}
+		}
+	}
 	when lane == 0 {
 		true => {
 			atomic_store(tile_disoccluded[0], 0);
@@ -261,10 +281,20 @@ main: fn (input: StageInput, scene: Scene, shading_rate: ShadingRate) -> void {
 				}
 				false => {}
 			}
+			// A tile an overlay shows only through a blur takes quarter rate across and half rate down, the coarsest the
+			// paper shades at, with its anchor turning as above.
+			for (let index: u32 = 0; index < shading_rate.shading_rate_parameters.blurred_count; index = index + 1) {
+				let blurred: vec4u = shading_rate.shading_rate_parameters.blurred_tiles[index];
+				when tile.x >= blurred.x && tile.y >= blurred.y && tile.x < blurred.z && tile.y < blurred.w {
+					true => {
+						let frame: u32 = shading_rate.shading_rate_parameters.frame;
+						texel = 2 | (1 << 2) | ((frame % 4) << 4) | (((frame / 4) % 2) << 6);
+					}
+					false => {}
+				}
+			}
 			// The rate image rounds its size down, so a partial tile at the right or bottom edge has no texel and shades at
 			// full rate.
-			let tile: vec2u = vec2u(pixel.x / SHADING_RATE_TILE, pixel.y / SHADING_RATE_TILE);
-			let tiles: vec2u = image_size(shading_rate.rates);
 			when tile.x < tiles.x && tile.y < tiles.y {
 				true => {
 					write_u32(shading_rate.rates, tile, texel);

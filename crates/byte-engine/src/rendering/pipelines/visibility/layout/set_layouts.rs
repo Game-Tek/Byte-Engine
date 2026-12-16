@@ -110,6 +110,8 @@ layouts! {
 	SHADING_RATE, "layouts::shading_rate::ShadingRate";
 	/// The per-sink set of the images the shading rate fill copies from each block's anchor.
 	SHADING_RATE_FILL, "layouts::shading_rate::ShadingRateFill";
+	/// The per-sink set the hardware rate stage writes the device's rate image through.
+	SHADING_RATE_HARDWARE, "layouts::shading_rate::ShadingRateHardware";
 	/// The per-sink set the screen scene query reads find the instance under each queried pixel through.
 	SCREEN_QUERY, "layouts::screen_query::ScreenQuery";
 	HIZ_BASE, "layouts::hiz_base::HizBase";

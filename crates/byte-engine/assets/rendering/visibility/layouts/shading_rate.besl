@@ -7,8 +7,10 @@ use ::byte_engine::rendering::visibility::layouts::velocity::*;
 
 // The width and height of the pixels one rate texel covers.
 SHADING_RATE_TILE: const u32 = 8;
-// The texel of a tile the sink shows nothing of, which no evaluation shades. No source writes it yet.
+// The texel of a tile an overlay paints over, which no evaluation shades.
 SHADING_RATE_COVERED: const u32 = 255;
+// The most rectangles of each kind of overlay coverage the stage takes.
+SHADING_RATE_COVERAGE_RECTS: const u32 = 8;
 
 // Packed by `ShadingRateParameters` in `render_pass/shading_rate.rs`.
 ShadingRateParameters: struct {
@@ -42,8 +44,19 @@ ShadingRateParameters: struct {
 	frame: u32,
 	// 1 while an enabled pass reads `Velocity`, so the fill copies motion too.
 	copies_motion: u32,
-	// Rounds the record up to the 16 bytes its matrices align to.
+	// How many of `opaque_tiles` and `blurred_tiles` hold rectangles.
+	opaque_count: u32,
+	blurred_count: u32,
+	// The side of the device's shading-rate tile in pixels, and its coarsest rate in the attachment's encoding, for
+	// the stage that writes the hardware rate image.
+	hardware_tile: u32,
+	hardware_coarsest: u32,
+	// Rounds the scalars up to the 16 bytes the arrays below align to.
 	_padding: vec2u,
+	// The tiles overlays paint over and the tiles they show only through a blur, as first and past-the-last tile
+	// columns and rows: (x0, y0, x1, y1).
+	opaque_tiles: vec4u[8],
+	blurred_tiles: vec4u[8],
 }
 
 // Returns the pixel whose shading `coord` takes under its tile's rate `texel`: the anchor of its block, as the
@@ -88,6 +101,12 @@ ShadingRate: layer {
 	previous_depth: descriptor<{ type: Texture2D, binding: 5, access: read, sampler: shading_rate_texel }>;
 	// Each instance's model-to-clip transform as the previous frame drew it, which the transform store keeps.
 	previous_clip_transforms: descriptor<{ type: mat4f[], binding: 6, access: read, memory: device }>;
+}
+
+// The rate image a raster pass reads as its shading-rate attachment, one texel per device tile, in the attachment's
+// encoding: log2 of the block's width in bits 2 and 3 and of its height in bits 0 and 1.
+ShadingRateHardware: layer {
+	hardware_rates: descriptor<{ type: StorageImage<r8ui>, binding: 0, access: write }>;
 }
 
 // The images the opaque phase writes at each shaded pixel, which the fill copies from a block's anchor to its other

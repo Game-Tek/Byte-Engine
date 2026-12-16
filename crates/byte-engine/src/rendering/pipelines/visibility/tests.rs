@@ -277,6 +277,7 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		("backdrop", asset_source!("backdrop.besl"), tile()),
 		("shading_rate", asset_source!("shading-rate.besl"), tile()),
 		("shading_rate_fill", asset_source!("shading-rate-fill.besl"), tile()),
+		("shading_rate_hardware", asset_source!("shading-rate-hardware.besl"), tile()),
 		(
 			"material_offset",
 			asset_source!("material-offset.besl"),

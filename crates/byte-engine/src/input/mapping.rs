@@ -6,9 +6,10 @@
 pub mod action;
 pub(super) mod axis;
 pub(super) mod bindings;
-pub mod trigger;
 pub(super) mod gesture;
+pub mod repeat;
 pub(super) mod resolve;
+pub mod trigger;
 use super::ValueMapping;
 
 /// The `TriggerMapping` struct preserves a binding resolved to dense control indices, with its gate decided up front.

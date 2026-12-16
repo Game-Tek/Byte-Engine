@@ -61,21 +61,21 @@ mod registry;
 
 pub mod utils;
 
+pub use devices::collector::{InputCollector, SourceEvent};
+pub use devices::device::{DeviceHandle, OutputTarget, SetDeviceOutput};
+pub use devices::seat::SeatHandle;
+pub use devices::sink::{Capture, InputSink, ResolvedAction};
 pub use mapping::action::Action;
 pub use mapping::action::ActionBindingDescription;
 pub use mapping::action::ActionHandle;
 pub use mapping::action::TriggerMode;
 pub use mapping::axis::{Axis2, Axis3, Circle, Sphere};
 pub use mapping::bindings::{Binding, Bindings};
-pub use devices::collector::{InputCollector, SourceEvent};
-pub use devices::device::{DeviceHandle, OutputTarget, SetDeviceOutput};
+pub use mapping::repeat::{ConstantRepeat, ExponentialRepeat, Repeat, RepeatTiming};
+use mapping::trigger::InputValue;
+pub use mapping::trigger::{TriggerHandle, TriggerReference};
 use math::Quaternion;
 pub use queue::SinkHandle;
-pub use devices::seat::SeatHandle;
-pub use devices::sink::{Capture, InputSink, ResolvedAction};
-pub use mapping::trigger::{TriggerHandle, TriggerReference};
-
-use mapping::trigger::InputValue;
 
 /// The [`Types`] enum identifies the value representation accepted by input
 /// triggers and actions.
@@ -341,15 +341,16 @@ pub enum Function {
 ///
 /// Applications use this policy to choose event-driven or poll-driven handling
 /// for each action.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
 pub enum TickPolicy {
 	/// Emits events only when a trigger value changes. This is the default.
 	#[default]
 	OnChange,
-	/// Emits events when a trigger value changes, and again on each platform key repeat while the key is held, with
-	/// the phase [`ActionPhase::Repeated`]. Use it for actions that step through something while a key is held, such
-	/// as deleting text or moving through a list. See [Key repeat](/docs/reference/input#key-repeat).
-	OnChangeAndRepeat,
+	/// Emits events when a trigger value changes, and again while the value is held, paced by the [`Repeat`] mode,
+	/// with the phase [`ActionPhase::Repeated`]. Use it for actions that step through something while a control is
+	/// held, such as deleting text or moving through a list; `OnChangeAndRepeat(Repeat::default())` suits most. See
+	/// [Repeat](/docs/reference/input#repeat).
+	OnChangeAndRepeat(Repeat),
 	/// Emits events every frame while the action's resolved value is non-default
 	/// (e.g. while a key is held, while a stick is displaced from center).
 	WhileActive,
@@ -467,19 +468,21 @@ pub struct Invert {
 	pub y: bool,
 }
 
-/// The `AnalogDefaults` struct holds what a device class's Float, Vector2, and Circle triggers take where a binding
-/// sets none of its own, such as a gamepad's dead zone and curve from the player's settings.
+/// The `ClassDefaults` struct holds what a device class's triggers take where a binding or an action sets none of its
+/// own, such as a gamepad's dead zone and curve from the player's settings, or the keyboard's repeat timing.
 ///
-/// Set them with [`InputCollector::set_float_dead_zone`], [`InputCollector::set_vector_dead_zone`], and
-/// [`InputCollector::set_response_curve`].
+/// Set them with [`InputCollector::set_float_dead_zone`], [`InputCollector::set_vector_dead_zone`],
+/// [`InputCollector::set_response_curve`], [`InputCollector::set_actuation`], and [`InputCollector::set_repeat`].
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(crate) struct AnalogDefaults {
+pub(crate) struct ClassDefaults {
 	/// The dead zone of Float values, such as triggers.
 	pub(crate) float_dead_zone: Option<DeadZone>,
 	/// The dead zone of Vector2 and Circle values, such as sticks.
 	pub(crate) vector_dead_zone: Option<DeadZone>,
 	pub(crate) curve: Option<f32>,
 	pub(crate) actuation: Option<Actuation>,
+	/// The timing held actions repeat at, where their [`Repeat`] mode sets none.
+	pub(crate) repeat: Option<RepeatTiming>,
 }
 
 /// The `DeadZone` struct keeps a resting stick or trigger from moving anything, and lets a worn one still reach its
@@ -695,7 +698,7 @@ pub enum ActionPhase {
 	Ended,
 	/// An interaction is interrupted and must not be committed.
 	Cancelled,
-	/// A held key repeated; the value is the one it holds. Only [`TickPolicy::OnChangeAndRepeat`] actions emit it.
+	/// A held value repeated; the value is the one it holds. Only [`TickPolicy::OnChangeAndRepeat`] actions emit it.
 	Repeated,
 }
 

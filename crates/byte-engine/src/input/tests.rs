@@ -5,6 +5,8 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+use std::time::Duration;
+
 use math::Quaternion;
 use utils::RGBA;
 
@@ -15,9 +17,10 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
-		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture, Circle,
-		DeadZone, DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, Sphere, TickPolicy,
-		TriggerMode, TriggerReference, Types, Value, ValueMapping,
+		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture,
+		Circle, ConstantRepeat, DeadZone, DeviceHandle, ExponentialRepeat, Function, InputCollector, InputSink, Invert, Repeat,
+		RepeatTiming, ResolvedAction, SeatHandle, Sphere, TickPolicy, TriggerMode, TriggerReference, Types, Value,
+		ValueMapping,
 		devices::device::DeviceClassHandle,
 		mapping::trigger::TriggerDescription,
 		utils::{register_gamepad_device_class, register_keyboard_device_class, register_pointer_device_class},
@@ -77,10 +80,9 @@ impl Fixture {
 			.record(SeatHandle::stub(), device, TriggerReference::Name(name), value.into(), None);
 	}
 
-	/// Records a platform key repeat of a keyboard key.
-	fn repeat(&mut self, name: &'static str) {
-		self.collector
-			.record_repeat(SeatHandle::stub(), self.keyboard, TriggerReference::Name(name), None);
+	/// Sets the time of the next pulls, in milliseconds since the start.
+	fn at(&mut self, milliseconds: u64) {
+		self.collector.set_time(Duration::from_millis(milliseconds));
 	}
 
 	fn value(&self, name: &'static str) -> Value {
@@ -481,54 +483,170 @@ fn a_repeated_down_record_does_not_start_a_second_interaction() {
 	assert!(fixture.pull(&mut game, pass).is_empty());
 }
 
+/// Returns the actions in `resolved` that repeated.
+fn repeats(resolved: &[ResolvedAction]) -> Vec<&ResolvedAction> {
+	resolved
+		.iter()
+		.filter(|action| action.phase == ActionPhase::Repeated)
+		.collect()
+}
+
 #[test]
-fn a_key_repeat_reaches_only_the_actions_that_ask_for_repeats() {
+fn a_held_value_repeats_after_the_delay_at_the_interval_only_for_actions_that_ask() {
 	let mut fixture = Fixture::new();
 	let mut game = fixture.sink();
 	let once = game.button("Keyboard.Down", TickPolicy::OnChange);
-	let stepping = game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat);
+	let stepping = game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat(Repeat::default()));
 
-	// A repeat of a key that isn't down, such as of a press the seat lost when it was reset, starts nothing.
-	fixture.repeat("Keyboard.Down");
-	assert!(fixture.pull(&mut game, pass).is_empty());
-	assert_eq!(fixture.value("Keyboard.Down"), Value::Bool(false));
-
+	fixture.at(0);
 	fixture.record("Keyboard.Down", true);
 	assert_eq!(fixture.pull(&mut game, pass).len(), 2, "the press reaches both");
 	game.published();
 
-	fixture.repeat("Keyboard.Down");
-	fixture.repeat("Keyboard.Down");
-	let repeats = fixture.pull(&mut game, pass);
-	assert_eq!(repeats.len(), 2, "one emission per repeat: {repeats:?}");
-	assert!(repeats.iter().all(|repeat| repeat.handle == Some(stepping)
-		&& repeat.phase == ActionPhase::Repeated
-		&& repeat.value == Value::Bool(true)));
-	let published = game.published();
-	assert_eq!(published.len(), 2);
-	assert!(published.iter().all(|event| event.phase() == ActionPhase::Repeated));
+	// Without timing of its own, the keyboard class repeats after 0.5 seconds, then every 0.1 seconds.
+	fixture.at(499);
+	assert!(fixture.pull(&mut game, pass).is_empty());
+	fixture.at(500);
+	let first = fixture.pull(&mut game, pass);
+	assert_eq!(first.len(), 1);
+	assert!(
+		first[0].handle == Some(stepping) && first[0].phase == ActionPhase::Repeated && first[0].value == Value::Bool(true)
+	);
+	assert!(game.published().iter().all(|event| event.phase() == ActionPhase::Repeated));
+	fixture.at(599);
+	assert!(fixture.pull(&mut game, pass).is_empty());
+	fixture.at(600);
+	assert_eq!(repeats(&fixture.pull(&mut game, pass)).len(), 1);
+
+	// A late tick repeats once, and the next interval counts from it.
+	fixture.at(1000);
+	assert_eq!(
+		repeats(&fixture.pull(&mut game, pass)).len(),
+		1,
+		"intervals that pass between ticks don't add up"
+	);
+	fixture.at(1099);
+	assert!(fixture.pull(&mut game, pass).is_empty());
+
+	// A platform key repeat is a down on a down control: it changes nothing and doesn't restart the timing.
+	fixture.record("Keyboard.Down", true);
+	fixture.at(1100);
+	assert_eq!(repeats(&fixture.pull(&mut game, pass)).len(), 1);
 
 	fixture.record("Keyboard.Down", false);
 	let released = fixture.pull(&mut game, pass);
 	assert_eq!(released.len(), 2, "the release reaches both");
 	assert!(released.iter().any(|action| action.handle == Some(once)));
+	fixture.at(5000);
+	assert!(fixture.pull(&mut game, pass).is_empty(), "a released value doesn't repeat");
 }
 
 #[test]
-fn a_key_repeat_stays_with_the_sink_that_captured_the_press() {
+fn an_exponential_repeat_speeds_up_to_its_shortest_interval() {
+	let mut fixture = Fixture::new();
+	let mut game = fixture.sink();
+	game.button(
+		"Keyboard.Down",
+		TickPolicy::OnChangeAndRepeat(Repeat::Exponential(ExponentialRepeat {
+			delay: Some(Duration::from_millis(200)),
+			first_interval: Some(Duration::from_millis(100)),
+			factor: Some(0.5),
+			shortest_interval: Some(Duration::from_millis(20)),
+		})),
+	);
+	fixture.at(0);
+	fixture.record("Keyboard.Down", true);
+	fixture.pull(&mut game, pass);
+
+	// Ticks every millisecond find each repeat at the delay, then at 100, 50, 25, and the shortest 20 ms apart.
+	let mut times = Vec::new();
+	for now in 1..=450 {
+		fixture.at(now);
+		if !repeats(&fixture.pull(&mut game, pass)).is_empty() {
+			times.push(now);
+		}
+	}
+	assert_eq!(times, [200, 300, 350, 375, 395, 415, 435]);
+}
+
+#[test]
+fn a_device_class_sets_the_timing_an_action_leaves_unset() {
+	let mut fixture = Fixture::new();
+	let mut game = fixture.sink();
+	game.button(
+		"Keyboard.Down",
+		TickPolicy::OnChangeAndRepeat(Repeat::Constant(ConstantRepeat {
+			delay: None,
+			interval: Some(Duration::from_millis(40)),
+		})),
+	);
+	fixture.collector.set_repeat(
+		fixture.keyboard_class,
+		Some(RepeatTiming {
+			delay: Duration::from_millis(250),
+			interval: Duration::from_millis(1000),
+		}),
+	);
+	fixture.at(0);
+	fixture.record("Keyboard.Down", true);
+	fixture.pull(&mut game, pass);
+
+	let mut times = Vec::new();
+	for now in 1..=340 {
+		fixture.at(now);
+		if !repeats(&fixture.pull(&mut game, pass)).is_empty() {
+			times.push(now);
+		}
+	}
+	assert_eq!(times, [250, 290, 330], "the class's delay, then the action's own interval");
+}
+
+#[test]
+fn a_change_of_value_restarts_the_repeat_delay() {
+	let mut fixture = Fixture::new();
+	let mut game = fixture.sink();
+	game.actions.create(
+		Action::new("Action", &[ActionBindingDescription::new("Pointer.Position")], Types::Vector2)
+			.tick_policy(TickPolicy::OnChangeAndRepeat(Repeat::default())),
+	);
+	fixture.at(0);
+	fixture.record("Pointer.Position", Axis2::new(1.0, 0.0));
+	fixture.pull(&mut game, pass);
+	fixture.at(400);
+	fixture.record("Pointer.Position", Axis2::new(0.0, 1.0));
+	fixture.pull(&mut game, pass);
+	fixture.at(500);
+	assert!(
+		repeats(&fixture.pull(&mut game, pass)).is_empty(),
+		"the change at 400 ms restarted the delay"
+	);
+	fixture.at(900);
+	assert_eq!(
+		repeats(&fixture.pull(&mut game, pass))[0].value,
+		Value::Vector2(Axis2::new(0.0, 1.0))
+	);
+}
+
+#[test]
+fn a_repeat_stays_with_the_sink_that_captured_the_press_and_stops_on_cancel() {
 	let mut fixture = Fixture::new();
 	let mut ui = fixture.sink();
 	let mut game = fixture.sink();
-	let list = ui.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat);
-	game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat);
+	let list = ui.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat(Repeat::default()));
+	game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat(Repeat::default()));
 
+	fixture.at(0);
 	fixture.record("Keyboard.Down", true);
 	fixture.pull(&mut ui, handles(list));
 	fixture.pull(&mut game, pass);
 
-	fixture.repeat("Keyboard.Down");
-	assert_eq!(fixture.pull(&mut ui, handles(list)).len(), 1);
+	fixture.at(500);
+	assert_eq!(fixture.pull(&mut ui, pass).len(), 1);
 	assert!(fixture.pull(&mut game, pass).is_empty(), "the press's sink keeps its repeats");
+
+	ui.sink.cancel_seat(SeatHandle::stub());
+	fixture.at(1000);
+	assert!(fixture.pull(&mut ui, pass).is_empty(), "a cancelled action stops repeating");
 }
 
 #[test]
@@ -1416,12 +1534,22 @@ fn a_toggle_without_a_button_needs_a_boolean_source() {
 }
 
 /// Records each Float of `pulls` on `trigger` of `device`, one pull each, and returns every value the sink published.
-fn trigger_sweep(fixture: &mut Fixture, sink: &mut Sink, device: DeviceHandle, trigger: &'static str, pulls: &[f32]) -> Vec<Value> {
+fn trigger_sweep(
+	fixture: &mut Fixture,
+	sink: &mut Sink,
+	device: DeviceHandle,
+	trigger: &'static str,
+	pulls: &[f32],
+) -> Vec<Value> {
 	let mut published = Vec::new();
 	for &pull in pulls {
-		fixture
-			.collector
-			.record(SeatHandle::stub(), device, TriggerReference::Name(trigger), Value::Float(pull), None);
+		fixture.collector.record(
+			SeatHandle::stub(),
+			device,
+			TriggerReference::Name(trigger),
+			Value::Float(pull),
+			None,
+		);
 		published.extend(values(fixture, sink));
 	}
 	published
@@ -1440,10 +1568,25 @@ fn an_analog_trigger_presses_once_per_pull_and_rearms_below_the_release_point() 
 	));
 
 	// Noise below the press point never presses.
-	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.05, 0.3, 0.5, 0.2]).is_empty());
+	assert!(
+		trigger_sweep(
+			&mut fixture,
+			&mut sink,
+			gamepad,
+			"Gamepad.RightTrigger",
+			&[0.05, 0.3, 0.5, 0.2]
+		)
+		.is_empty()
+	);
 	// One pull presses once, however the trigger moves while held; dropping to 0.5 stays between the points.
 	assert_eq!(
-		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.6, 0.9, 0.5, 0.7]),
+		trigger_sweep(
+			&mut fixture,
+			&mut sink,
+			gamepad,
+			"Gamepad.RightTrigger",
+			&[0.6, 0.9, 0.5, 0.7]
+		),
 		[Value::Bool(true)]
 	);
 	// Releasing past 0.45 re-arms it, so the next pull presses again.
@@ -1473,7 +1616,9 @@ fn a_bindings_actuation_wins_over_its_device_classs_which_wins_over_the_default(
 
 	// The default presses the right trigger at 0.55 only.
 	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]).is_empty());
-	fixture.collector.set_actuation(gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
+	fixture
+		.collector
+		.set_actuation(gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
 	assert_eq!(
 		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]),
 		[Value::Bool(true)],
@@ -1489,7 +1634,14 @@ fn a_bindings_actuation_wins_over_its_device_classs_which_wins_over_the_default(
 #[test]
 fn an_actuation_needs_a_release_point_below_a_press_point_within_zero_to_one() {
 	assert_eq!(Actuation::new(0.55, 0.45).map(Actuation::bounds), Ok((0.55, 0.45)));
-	for (press, release) in [(0.5, 0.5), (0.4, 0.6), (1.2, 0.5), (0.5, -0.1), (f32::NAN, 0.2), (0.6, f32::NAN)] {
+	for (press, release) in [
+		(0.5, 0.5),
+		(0.4, 0.6),
+		(1.2, 0.5),
+		(0.5, -0.1),
+		(f32::NAN, 0.2),
+		(0.6, f32::NAN),
+	] {
 		assert!(Actuation::new(press, release).is_err(), "{press}, {release}");
 	}
 }
@@ -1732,7 +1884,13 @@ fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
 		[Value::Float(0.1)]
 	);
 	assert_eq!(
-		gamepad(&mut fixture, &mut sink, device, "Gamepad.LeftStick", Circle::new(0.03, -0.02).into()),
+		gamepad(
+			&mut fixture,
+			&mut sink,
+			device,
+			"Gamepad.LeftStick",
+			Circle::new(0.03, -0.02).into()
+		),
 		[Axis2::zero().into()]
 	);
 

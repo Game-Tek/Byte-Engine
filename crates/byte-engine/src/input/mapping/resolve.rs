@@ -7,7 +7,7 @@ use std::f32::consts::PI;
 
 use super::super::mapping::TriggerMapping;
 use super::super::queue::Record;
-use super::super::{Actuation, AnalogDefaults, Axis2, Axis3, Circle, DeadZone, Function, Invert, Types, Value};
+use super::super::{Actuation, ClassDefaults, Axis2, Axis3, Circle, DeadZone, Function, Invert, Types, Value};
 
 /// Resolves one action value from the record driving `mapping` and the visible control state.
 ///
@@ -18,7 +18,7 @@ pub(in super::super) fn resolve_value<'records>(
 	mappings: &[TriggerMapping],
 	mapping: &TriggerMapping,
 	record: &Record,
-	analog: &[AnalogDefaults],
+	analog: &[ClassDefaults],
 	was: Option<Value>,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Value> {

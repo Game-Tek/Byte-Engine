@@ -9,14 +9,15 @@
 
 use std::alloc::{Allocator, Global};
 use std::borrow::Cow;
+use std::time::Duration;
 
 use log::warn;
 
-use super::super::mapping::gesture::{self, Mode};
 use super::super::mapping::TriggerMapping;
+use super::super::mapping::gesture::{self, Mode};
 use super::super::{
-	Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Binding, Bindings, DeviceHandle, SeatHandle,
-	TickPolicy, Types, Value,
+	Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Binding, Bindings, ClassDefaults, DeviceHandle,
+	SeatHandle, TickPolicy, Types, Value,
 };
 use super::super::{devices::collector::InputCollector, queue::SinkHandle};
 use crate::core::messaging::channel::{Channel as _, DefaultChannel};
@@ -352,7 +353,8 @@ impl<A: Allocator + Clone> InputSink<A> {
 		} else {
 			self.pull_records::<false, E>(collector, &mut decide);
 		}
-		self.repeat(&mut decide);
+		let (classes, now) = collector.class_defaults_and_time();
+		self.repeat(classes, now, &mut decide);
 	}
 
 	/// Offers every pending record to every action, capturing the records the consumer takes.
@@ -363,15 +365,12 @@ impl<A: Allocator + Clone> InputSink<A> {
 	) {
 		let sink = self.handle;
 		let tick = self.tick;
+		let now = collector.class_defaults_and_time().1;
 		let (queue, analog) = collector.queue_and_analog();
 		for index in queue.unseen(sink)..queue.len() {
 			let Some(record) = queue.pending(sink, index) else {
 				continue;
 			};
-			if record.repeated {
-				self.offer_repeat(record, decide);
-				continue;
-			}
 			let mut captured = false;
 			let first = self.interest.partition_point(|(trigger, _)| *trigger < record.trigger);
 			for &(_, id) in self.interest[first..]
@@ -385,15 +384,9 @@ impl<A: Allocator + Clone> InputSink<A> {
 					.iter()
 					.find(|held| held.seat == record.seat && held.device == record.device)
 					.map(|held| held.value);
-				let Some(mut resolution) = gesture::resolve::<DRAGS, A>(
-					action.r#type,
-					&action.mappings,
-					&mut action.mode,
-					record,
-					analog,
-					was,
-					read,
-				) else {
+				let Some(mut resolution) =
+					gesture::resolve::<DRAGS, A>(action.r#type, &action.mappings, &mut action.mode, record, analog, was, read)
+				else {
 					continue;
 				};
 				// A Boolean action publishes only its edges, so an analog trigger moving while held, or settling
@@ -411,7 +404,15 @@ impl<A: Allocator + Clone> InputSink<A> {
 					resolution.value = action.toggle(record.seat, record.device, resolution.value);
 				}
 				let holds = matches!(action.mode, Mode::Direct(_)) && !record.transient;
-				action.store(record.seat, record.device, resolution.value, holds, tick);
+				action.store(
+					record.seat,
+					record.device,
+					resolution.value,
+					holds,
+					tick,
+					resolution.class,
+					now,
+				);
 				action.publish(&self.channel, record.seat, resolution.value, resolution.phase);
 				let taken = decide(&ResolvedAction {
 					action: ActionHandle(super::super::HANDLE_TAG | id),
@@ -433,40 +434,6 @@ impl<A: Allocator + Clone> InputSink<A> {
 			}
 		}
 		queue.advance(sink);
-	}
-
-	/// Offers a key repeat to the actions that ask for repeats, as the value they hold with the phase
-	/// [`ActionPhase::Repeated`].
-	///
-	/// A repeat changes no value and captures nothing: the press it repeats already chose its sink.
-	// Kept out of line, so the record loop stays as small for the common records that aren't repeats.
-	#[inline(never)]
-	fn offer_repeat(&self, record: &super::super::queue::Record, decide: &mut impl FnMut(&ResolvedAction) -> Capture) {
-		let first = self.interest.partition_point(|(trigger, _)| *trigger < record.trigger);
-		for &(_, id) in self.interest[first..]
-			.iter()
-			.take_while(|(trigger, _)| *trigger == record.trigger)
-		{
-			let action = &self.actions[id as usize];
-			if !matches!(action.mode, Mode::Direct(TickPolicy::OnChangeAndRepeat)) {
-				continue;
-			}
-			let Some(held) = action
-				.values
-				.iter()
-				.find(|held| held.seat == record.seat && held.device == record.device && held.holding)
-			else {
-				continue;
-			};
-			action.publish(&self.channel, record.seat, held.value, ActionPhase::Repeated);
-			decide(&ResolvedAction {
-				action: ActionHandle(super::super::HANDLE_TAG | id),
-				handle: action.handle,
-				value: held.value,
-				phase: ActionPhase::Repeated,
-				window: record.window,
-			});
-		}
 	}
 
 	/// Captures every record this sink can still see, matched or not.
@@ -506,29 +473,65 @@ impl<A: Allocator + Clone> InputSink<A> {
 	}
 
 	/// Repeats held values the tick policy asks for, once per tick, when no record drove them.
-	fn repeat(&mut self, decide: &mut impl FnMut(&ResolvedAction) -> Capture) {
-		for (id, action) in self.actions.iter().enumerate() {
+	///
+	/// `WhileActive` and `Always` actions repeat every tick. `OnChangeAndRepeat` actions repeat when their mode's
+	/// delay or interval has passed at `now`, with the phase [`ActionPhase::Repeated`]; see
+	/// [Repeat](/docs/reference/input#repeat). A repeat has no record, so it captures nothing.
+	fn repeat(&mut self, classes: &[ClassDefaults], now: Duration, decide: &mut impl FnMut(&ResolvedAction) -> Capture) {
+		for (id, action) in self.actions.iter_mut().enumerate() {
 			let Mode::Direct(policy) = action.mode else {
 				continue;
 			};
-			if matches!(policy, TickPolicy::OnChange | TickPolicy::OnChangeAndRepeat) {
-				continue;
-			}
-			for held in action.values.iter().filter(|held| held.repeats(policy, self.tick)) {
-				// Repetition has no new record to capture.
-				decide(&ResolvedAction {
-					action: ActionHandle(super::super::HANDLE_TAG | id as u32),
-					handle: action.handle,
-					value: held.value,
-					phase: ActionPhase::Updated,
-					window: None,
-				});
-				if let Some(handle) = action.handle {
-					self.channel.send(ActionEvent::new(
-						SeatHandle(super::super::HANDLE_TAG | held.seat),
-						handle,
-						held.value,
-					));
+			let action_handle = ActionHandle(super::super::HANDLE_TAG | id as u32);
+			match policy {
+				TickPolicy::OnChange => {}
+				TickPolicy::OnChangeAndRepeat(repeat) => {
+					for held in &mut action.values {
+						if !held.holding || held.tick == self.tick || held.value.is_default() {
+							continue;
+						}
+						let timing = classes
+							.get(held.class as usize)
+							.and_then(|class| class.repeat)
+							.unwrap_or_default();
+						let due = match held.repeats.checked_sub(1) {
+							None => held.changed_at + repeat.delay(timing),
+							Some(last) => held.repeated_at + repeat.interval(timing, last),
+						};
+						if now < due {
+							continue;
+						}
+						// Time between ticks doesn't add repeats up: the next interval counts from this tick.
+						held.repeats = held.repeats.saturating_add(1);
+						held.repeated_at = now;
+						publish(&self.channel, action.handle, held.seat, held.value, ActionPhase::Repeated);
+						decide(&ResolvedAction {
+							action: action_handle,
+							handle: action.handle,
+							value: held.value,
+							phase: ActionPhase::Repeated,
+							window: None,
+						});
+					}
+				}
+				TickPolicy::WhileActive | TickPolicy::Always => {
+					for held in action.values.iter().filter(|held| held.repeats(policy, self.tick)) {
+						// Repetition has no new record to capture.
+						decide(&ResolvedAction {
+							action: action_handle,
+							handle: action.handle,
+							value: held.value,
+							phase: ActionPhase::Updated,
+							window: None,
+						});
+						if let Some(handle) = action.handle {
+							self.channel.send(ActionEvent::new(
+								SeatHandle(super::super::HANDLE_TAG | held.seat),
+								handle,
+								held.value,
+							));
+						}
+					}
 				}
 			}
 		}
@@ -593,6 +596,14 @@ struct Held {
 	holding: bool,
 	/// The pull that last stored the value, so the same pull does not repeat it.
 	tick: u32,
+	/// The device class of the binding that set the value, whose repeat timing it repeats at.
+	class: u32,
+	/// When the value last changed, which the first repeat is timed from.
+	changed_at: Duration,
+	/// When the value last repeated, which each later repeat is timed from.
+	repeated_at: Duration,
+	/// How many times the value repeated since it last changed.
+	repeats: u32,
 }
 
 impl Held {
@@ -603,7 +614,6 @@ impl Held {
 }
 
 impl<A: Allocator> SinkAction<A> {
-	/// Stores a device's value beside its action.
 	/// The value a toggle press gives the action for `seat` and `device`: `pressed` while it holds its default value,
 	/// and its default value otherwise.
 	fn toggle(&self, seat: u32, device: u32, pressed: Value) -> Value {
@@ -616,11 +626,18 @@ impl<A: Allocator> SinkAction<A> {
 		if held == neutral { pressed } else { neutral }
 	}
 
-	fn store(&mut self, seat: u32, device: u32, value: Value, holds: bool, tick: u32) {
+	/// Stores a device's value beside its action. A changed value restarts its repeat timing at `now`.
+	#[allow(clippy::too_many_arguments)]
+	fn store(&mut self, seat: u32, device: u32, value: Value, holds: bool, tick: u32, class: u32, now: Duration) {
 		if let Some(held) = self.values.iter_mut().find(|held| held.seat == seat && held.device == device) {
+			if held.value != value {
+				held.changed_at = now;
+				held.repeats = 0;
+			}
 			held.value = value;
 			held.holding |= holds;
 			held.tick = tick;
+			held.class = class;
 		} else {
 			self.values.push(Held {
 				seat,
@@ -628,21 +645,17 @@ impl<A: Allocator> SinkAction<A> {
 				value,
 				holding: holds,
 				tick,
+				class,
+				changed_at: now,
+				repeated_at: now,
+				repeats: 0,
 			});
 		}
 	}
 
 	/// Publishes a declared action's value through the sink's channel.
 	fn publish(&self, channel: &DefaultChannel<ActionEvent>, seat: u32, value: Value, phase: ActionPhase) {
-		if let Some(handle) = self.handle {
-			log::debug!(target: "byte_engine::input::actions", "Publishing input action: handle={handle:?}, seat={seat:?}, value={value:?}, phase={phase:?}");
-			channel.send(ActionEvent::with_phase(
-				SeatHandle(super::super::HANDLE_TAG | seat),
-				handle,
-				value,
-				phase,
-			));
-		}
+		publish(channel, self.handle, seat, value, phase);
 	}
 
 	/// Neutralizes matching values and reports interrupted holds once.
@@ -650,7 +663,11 @@ impl<A: Allocator> SinkAction<A> {
 		if let Mode::Drag(drags) = &mut self.mode {
 			for (seat, value) in gesture::cancel_drags(drags, &interrupted) {
 				if let Some(handle) = self.handle {
-					channel.send(ActionEvent::cancelled(SeatHandle(super::super::HANDLE_TAG | seat), handle, value));
+					channel.send(ActionEvent::cancelled(
+						SeatHandle(super::super::HANDLE_TAG | seat),
+						handle,
+						value,
+					));
 				}
 			}
 		}
@@ -668,5 +685,18 @@ impl<A: Allocator> SinkAction<A> {
 				));
 			}
 		}
+	}
+}
+
+/// Publishes a value of the declared action `handle`, if it has one, through a sink's channel.
+fn publish(channel: &DefaultChannel<ActionEvent>, handle: Option<Handle>, seat: u32, value: Value, phase: ActionPhase) {
+	if let Some(handle) = handle {
+		log::debug!(target: "byte_engine::input::actions", "Publishing input action: handle={handle:?}, seat={seat:?}, value={value:?}, phase={phase:?}");
+		channel.send(ActionEvent::with_phase(
+			SeatHandle(super::super::HANDLE_TAG | seat),
+			handle,
+			value,
+			phase,
+		));
 	}
 }

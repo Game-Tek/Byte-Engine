@@ -224,7 +224,7 @@ Capturing a press claims its control until it's released, so a drag keeps
 working when the pointer leaves the surface that started it, and the release
 reaches the sink that owns the drag. A control another sink captured contributes
 nothing to this sink's actions, so its held keys can't join your movement
-vector. Repeated down records from platform key repeat are still one hold.
+vector. A platform key repeat changes nothing, so a held key stays one hold.
 
 Mark custom impulse controls with `TriggerDescription::transient()`. Standard
 mouse movement, scroll, and keyboard character controls already use this flag.
@@ -421,6 +421,44 @@ To change every gamepad trigger at once, such as from a settings screen, set
 `input.gamepad.actuation.press` and `input.gamepad.actuation.release`. The
 points and defaults are in [Actuation](/docs/reference/input#actuation).
 
+## Repeat an action while a control is held
+
+Give an action the `OnChangeAndRepeat` tick policy to publish it again while
+the player holds its control, such as a D-pad held in a menu or Backspace held
+in a text field. Each repeat has the phase `ActionPhase::Repeated` and carries
+the held value.
+
+```rust
+let down = Action::new(
+	"Menu Down",
+	&[
+		ActionBindingDescription::new("Gamepad.DPadDown"),
+		ActionBindingDescription::new("Keyboard.Down"),
+	],
+	Types::Boolean,
+)
+.tick_policy(TickPolicy::OnChangeAndRepeat(Repeat::default()));
+```
+
+`Repeat::default()` waits half a second, then repeats ten times a second. Keys
+follow the delay and rate of the player's keyboard settings instead. To move
+through a long list faster the longer the player holds, repeat exponentially:
+
+```rust
+.tick_policy(TickPolicy::OnChangeAndRepeat(Repeat::Exponential(
+	ExponentialRepeat::default(),
+)))
+```
+
+Set any value of `ConstantRepeat` or `ExponentialRepeat` to change one part of
+the timing and keep the defaults for the rest. To change the timing of every
+action on one kind of device, call `InputCollector::set_repeat` with the device
+class.
+
+If you drive your own collector, call `InputCollector::set_time` once per tick
+before your sinks pull. `GraphicsApplication` does it for you. The modes and
+their defaults are in [Repeat](/docs/reference/input#repeat).
+
 ## Practical guidance
 
 Name actions after intent, not hardware.
@@ -449,6 +487,9 @@ Input is hot-path code, so prefer compact values and local state over allocating
 - [`ActionEvent`](/docs/api/latest/byte_engine/input/ActionEvent)
 - [`Bindings`](/docs/api/latest/byte_engine/input/Bindings)
 - [`Actuation`](/docs/api/latest/byte_engine/input/Actuation)
+- [`Repeat`](/docs/api/latest/byte_engine/input/Repeat)
+- [`ExponentialRepeat`](/docs/api/latest/byte_engine/input/ExponentialRepeat)
+- [`InputCollector::set_repeat`](/docs/api/latest/byte_engine/input/InputCollector#method.set_repeat)
 - [`ValueMapping::actuation`](/docs/api/latest/byte_engine/input/ValueMapping#method.actuation)
 - [`SetDeviceOutput`](/docs/api/latest/byte_engine/input/SetDeviceOutput)
 - [`OutputTarget`](/docs/api/latest/byte_engine/input/OutputTarget)

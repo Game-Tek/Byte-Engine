@@ -1258,6 +1258,8 @@ impl GraphicsApplication {
 		// Layers pull first, so the world's sink only resolves the input they passed. It pulls last and captures
 		// nothing.
 		debug_span!("GraphicsApplication::update_input").in_scope(|| {
+			// Held actions repeat against the frame's time, the same for every sink.
+			self.input.set_time(time.elapsed().to_std());
 			for layer in &mut self.input_layers {
 				layer(&mut self.input);
 			}

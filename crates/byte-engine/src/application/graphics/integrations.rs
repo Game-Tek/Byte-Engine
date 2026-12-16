@@ -21,8 +21,8 @@ use utils::RGBA;
 use super::GraphicsApplication;
 #[cfg(feature = "dmx")]
 use crate::core::{
-	messaging::listener::{DefaultListener, Listener as _},
 	execution::thread::{Events, Thread},
+	messaging::listener::{DefaultListener, Listener as _},
 };
 use crate::input;
 
@@ -219,10 +219,10 @@ pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 ) -> bool {
 	let seat = input::SeatHandle::stub();
 	if let Some((device, trigger, value)) = translate(collector, event) {
-		let trigger = input::TriggerReference::Name(trigger);
-		match event {
-			ghi::platform::window::Events::Key { repeat: true, .. } => collector.record_repeat(seat, device, trigger, window),
-			_ => collector.record(seat, device, trigger, value, window),
+		// A platform key repeat changes no control: sinks time held actions' repeats themselves, and the typed text a
+		// repeat adds arrives as a character event of its own.
+		if !matches!(event, ghi::platform::window::Events::Key { repeat: true, .. }) {
+			collector.record(seat, device, input::TriggerReference::Name(trigger), value, window);
 		}
 		return false;
 	}

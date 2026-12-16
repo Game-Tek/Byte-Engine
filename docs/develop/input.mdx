@@ -87,12 +87,37 @@ An analog trigger on a Boolean action follows the
   before storing, publishing, or offering it, so each pull reaches
   applications as one press and one release.
 
+## Repeats
+
+`input/devices/sink.rs` times the [repeats](/docs/reference/input#repeat) of
+held `OnChangeAndRepeat` actions itself, against the tick time
+`InputCollector::set_time` sets. Each held value remembers when it last changed,
+when it last repeated, how many times it repeated, and the device class of the
+binding that set it. A pull repeats each held value once at most, when the
+delay or the next interval has passed. The next interval counts from the tick
+that repeated, so a slow frame never fires a burst of repeats.
+`input/mapping/repeat.rs` holds the pure timing: the delay and each interval
+for a mode, falling back to the device class's timing.
+
+Platform key repeats don't reach actions. The queue drops a down record for a
+control that's already down, which is what a platform repeat is, and
+`process_default_window_input` doesn't record marked repeats at all, so a
+repeat that arrives after a seat reset can't start a new press. The typed text
+a repeat adds still arrives as its own character record.
+
 ## Rules a change must keep
 
 - Keep the edge rule to Boolean actions in direct mode. Toggle presses and
   transient records always publish, since each one is an event of its own.
 - Read actuation after the dead zone and response curve, so a player's dead
   zone also moves where a trigger presses.
+- Time repeats only in the sink, from the tick time. A device's own repeat
+  signal never publishes an action, so every device repeats the same way.
+- Restart the repeat timing only when the held value changes. The tests in
+  `input/tests.rs`, such as
+  `a_held_value_repeats_after_the_delay_at_the_interval_only_for_actions_that_ask`
+  and `an_exponential_repeat_speeds_up_to_its_shortest_interval`, guard the
+  timing.
 
 - Enable only the outputs the application set. Sony reports carry a flag for
   each group of outputs; a report that enables the light without a set color

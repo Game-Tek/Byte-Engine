@@ -10,8 +10,8 @@ use std::alloc::Allocator;
 
 use super::super::mapping::{Gate, TriggerMapping};
 use super::super::queue::Record;
+use super::super::{ActionPhase, ClassDefaults, TickPolicy, Types, Value};
 use super::resolve::resolve_value;
-use super::super::{ActionPhase, AnalogDefaults, TickPolicy, Types, Value};
 
 /// The `Mode` enum keeps only the policy or interaction state an action's bindings require.
 pub(in super::super) enum Mode<A: Allocator> {
@@ -42,6 +42,8 @@ pub(in super::super) struct Resolution {
 	pub(in super::super) drag: Option<u32>,
 	/// A toggle press: the sink switches the action between `value` and its default value.
 	pub(in super::super) toggle: bool,
+	/// The device class of the binding's source, whose repeat timing a held value repeats at.
+	pub(in super::super) class: u32,
 }
 
 /// Chooses the mode an action's resolved bindings need.
@@ -70,7 +72,7 @@ pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 	mappings: &[TriggerMapping],
 	mode: &mut Mode<A>,
 	record: &Record,
-	analog: &[AnalogDefaults],
+	analog: &[ClassDefaults],
 	was: Option<Value>,
 	read: impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Resolution> {
@@ -92,6 +94,7 @@ pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 		phase: ActionPhase::Updated,
 		drag: None,
 		toggle: matches!(mapping.gate, Gate::Toggle(_)),
+		class: mapping.class,
 	})
 }
 
@@ -103,7 +106,7 @@ fn resolve_drag<'records, A: Allocator>(
 	mappings: &[TriggerMapping],
 	drags: &mut Vec<DragState, A>,
 	record: &Record,
-	analog: &[AnalogDefaults],
+	analog: &[ClassDefaults],
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Resolution> {
 	for (binding, mapping, button) in mappings
@@ -130,8 +133,16 @@ fn resolve_drag<'records, A: Allocator>(
 			_ => continue,
 		};
 		// A drag follows its own state, so it hands over its last value as the one before this record.
-		let value = resolve_value(kind, mappings, mapping, record, analog, existing.map(|(_, drag)| drag.value), read)
-			.or_else(|| existing.filter(|_| active).map(|(_, drag)| drag.value));
+		let value = resolve_value(
+			kind,
+			mappings,
+			mapping,
+			record,
+			analog,
+			existing.map(|(_, drag)| drag.value),
+			read,
+		)
+		.or_else(|| existing.filter(|_| active).map(|(_, drag)| drag.value));
 		let Some(value) = value else {
 			continue;
 		};
@@ -158,6 +169,7 @@ fn resolve_drag<'records, A: Allocator>(
 			phase,
 			drag: Some(slot as u32),
 			toggle: false,
+			class: mapping.class,
 		});
 	}
 	None

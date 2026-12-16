@@ -5,7 +5,7 @@
 //! dense table with one cell per seat, device, and trigger, so reading a
 //! control is an index computation rather than a hash. The queue applies the
 //! capture rules on its own: a captured press stays with its sink through
-//! platform key repeats and the release, impulses never claim anything, and a
+//! the release, impulses never claim anything, and a
 //! record captured by one sink is invisible to every other sink.
 //! [`InputCollector`](super::InputCollector) validates values before pushing
 //! them here, and [`InputSink`](super::InputSink) reads through
@@ -52,9 +52,6 @@ pub(super) struct Record {
 	pub(super) sequence: u64,
 	/// An impulse: the record is a one-time sample, not the state of a held control.
 	pub(super) transient: bool,
-	/// A platform key repeat of a held press. It cannot start a second interaction, regardless of later capture; sinks
-	/// offer it only to actions that ask for repeats.
-	pub(super) repeated: bool,
 	owner: Option<SinkHandle>,
 }
 
@@ -67,7 +64,6 @@ impl Record {
 		window: None,
 		sequence: 0,
 		transient: false,
-		repeated: false,
 		owner: None,
 	};
 
@@ -146,10 +142,8 @@ impl<A: Allocator + Clone> Queue<A> {
 
 	/// Appends a record, inheriting the sink that captured the press it continues.
 	///
-	/// `repeat` marks a platform key repeat. A down on a control that is already down is a repeat too, whether or not
-	/// the platform marked it, and a marked repeat of a control that isn't down is dropped: its press went to a seat
-	/// that was reset since, so it must not start a new one.
-	#[allow(clippy::too_many_arguments)]
+	/// A down on a control that's already down, such as a platform key repeat, changes nothing and is dropped: sinks
+	/// time the repeats of held actions themselves.
 	pub(super) fn push(
 		&mut self,
 		seat: SeatHandle,
@@ -158,7 +152,6 @@ impl<A: Allocator + Clone> Queue<A> {
 		value: Value,
 		window: Option<Handle>,
 		transient: bool,
-		repeat: bool,
 	) {
 		// Decode opaque identities once; queued records and gesture rules use dense indices.
 		let (seat, device) = (seat.index(), device.index());
@@ -170,21 +163,21 @@ impl<A: Allocator + Clone> Queue<A> {
 			self.rebuild(seat + 1, self.devices, self.triggers);
 		}
 		let source = (seat, device, trigger);
-		// A release and platform repeats belong to the sink that took the press,
+		// A release belongs to the sink that took the press,
 		// even when they arrive on a later tick. Impulses and analog values never claim.
 		let previous = if transient || !matches!(value, Value::Bool(_)) {
 			None
 		} else {
 			self.record_at(self.records.len(), &source)
 		};
-		// A previous down sample supplies both the owner and repeat classification; inspect it only once.
-		let (repeated, owner) = match previous {
-			Some(previous) if matches!(previous.value, Value::Bool(true)) => (
-				matches!(value, Value::Bool(true)),
-				previous.owner.filter(|_| !previous.transient),
-			),
-			_ if repeat => return,
-			_ => (false, None),
+		let owner = match previous {
+			Some(previous) if matches!(previous.value, Value::Bool(true)) => {
+				if matches!(value, Value::Bool(true)) && !previous.transient {
+					return;
+				}
+				previous.owner.filter(|_| !previous.transient)
+			}
+			_ => None,
 		};
 		self.sequence += 1;
 		self.records.push(Record {
@@ -195,7 +188,6 @@ impl<A: Allocator + Clone> Queue<A> {
 			window,
 			sequence: self.sequence,
 			transient,
-			repeated,
 			owner,
 		});
 	}
@@ -234,8 +226,7 @@ impl<A: Allocator + Clone> Queue<A> {
 
 	/// Borrows the record at `index` when `sink` may act on it.
 	///
-	/// A record captured by another sink is hidden. A key repeat follows the same rule, so it reaches the sink that
-	/// captured its press, or every sink while nobody did; see [`Record::repeated`].
+	/// A record captured by another sink is hidden.
 	pub(super) fn pending(&self, sink: SinkHandle, index: usize) -> Option<&Record> {
 		let record = &self.records[index];
 		if record.owner.is_some_and(|owner| owner != sink) {

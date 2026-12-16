@@ -76,6 +76,15 @@ impl RepeatTiming {
 	};
 }
 
+impl RepeatTiming {
+	/// The timing of a device class whose held actions don't repeat unless their [`Repeat`] mode sets its own times,
+	/// such as a keyboard whose repeating the user turned off.
+	pub const OFF: Self = Self {
+		delay: Duration::MAX,
+		interval: Duration::MAX,
+	};
+}
+
 impl Default for RepeatTiming {
 	fn default() -> Self {
 		Self::DEFAULT

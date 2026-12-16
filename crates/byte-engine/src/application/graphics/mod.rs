@@ -204,6 +204,8 @@ pub struct GraphicsApplication {
 	/// The held values and running pulses of every device output, which end pulses on time for the gamepad and XR layers.
 	output_state: input::devices::outputs::DeviceOutputs,
 	gamepad_device_class_handle: Option<input::devices::device::DeviceClassHandle>,
+	/// The keyboard's class, whose repeat timing follows the operating system's keyboard settings.
+	keyboard_device_class_handle: Option<input::devices::device::DeviceClassHandle>,
 	/// The `input.gamepad.` dead zone and response curve, which every gamepad binding without its own takes, and the
 	/// route that changes them.
 	gamepad_analog: (GamepadAnalog, crate::configuration::ConfigurationPort),
@@ -592,6 +594,7 @@ impl GraphicsApplication {
 			gamepad_system: input::devices::gamepad::GamepadSystem::new(),
 			output_state: input::devices::outputs::DeviceOutputs::default(),
 			gamepad_device_class_handle: None,
+			keyboard_device_class_handle: None,
 			gamepad_analog: (GamepadAnalog::DEFAULT, gamepad_analog),
 			resource_manager,
 			renderer,
@@ -790,6 +793,9 @@ impl GraphicsApplication {
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Dialog { .. }) => {}
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Preferences(preferences)) => {
 					self.system_preferences = *preferences;
+					if let Some(keyboard) = self.keyboard_device_class_handle {
+						self.input.set_repeat(keyboard, keyboard_repeat(preferences));
+					}
 				}
 				&ghi::platform::window::Event::Window { window: id, event } => {
 					let window = self.renderer.window_handle(id);
@@ -2042,3 +2048,16 @@ mod integrations;
 pub use defaults::{configure_default_baking, default_image_processor};
 pub use integrations::process_default_window_input;
 pub use integrations::{process_default_xr_input, register_xr_input};
+
+/// The repeat timing of keyboard actions: the operating system's keyboard settings, or none when it reports none.
+/// See [Repeat modes](/docs/reference/input#repeat-modes).
+fn keyboard_repeat(preferences: &ghi::platform::window::Preferences) -> Option<input::RepeatTiming> {
+	let repeat = preferences.key_repeat?;
+	Some(match repeat.interval {
+		Some(interval) => input::RepeatTiming {
+			delay: repeat.delay,
+			interval,
+		},
+		None => input::RepeatTiming::OFF,
+	})
+}

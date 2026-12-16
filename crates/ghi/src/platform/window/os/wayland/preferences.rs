@@ -13,7 +13,7 @@ use dbus::{
 	message::MatchRule,
 };
 
-use crate::platform::window::{AppEvents, Event, Preferences};
+use crate::platform::window::Preferences;
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -53,7 +53,7 @@ impl PreferenceWatch {
 
 	/// Reads every message the bus delivered, without waiting, and returns a new report when the portal signalled
 	/// a change.
-	pub(super) fn drain(&self) -> Option<Event> {
+	pub(super) fn drain(&self) -> Option<Preferences> {
 		let mut changed = false;
 		// A broken connection only stops the reports; there is no caller to tell.
 		while let Ok(Some(message)) = self.connection.channel().blocking_pop_message(Duration::ZERO) {
@@ -63,13 +63,13 @@ impl PreferenceWatch {
 	}
 
 	/// The preferences as the desktop's settings stand now.
-	pub(super) fn report(&self) -> Event {
+	pub(super) fn report(&self) -> Preferences {
 		let proxy = self.connection.with_proxy(PORTAL, PORTAL_PATH, READ_TIMEOUT);
 		let settings: HashMap<String, PropMap> = proxy
 			.method_call(SETTINGS, "ReadAll", (vec![APPEARANCE, GNOME_INTERFACE, GNOME_A11Y],))
 			.map(|(settings,)| settings)
 			.unwrap_or_default();
-		Event::App(AppEvents::Preferences(preferences(&settings)))
+		preferences(&settings)
 	}
 }
 
@@ -84,5 +84,7 @@ fn preferences(settings: &HashMap<String, PropMap>) -> Preferences {
 		text_scale: get(GNOME_INTERFACE, "text-scaling-factor")
 			.and_then(|value| value.0.as_f64())
 			.map(|factor| factor as f32),
+		// The compositor, not the portal, sends the keyboard's repeat settings.
+		key_repeat: None,
 	}
 }

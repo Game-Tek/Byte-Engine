@@ -90,6 +90,7 @@ impl App {
 				key_repeat: KeyRepeat::OFF,
 				held_key: None,
 				compositor_repeats: false,
+				preferences: crate::platform::window::Preferences::default(),
 				events: VecDeque::with_capacity(64),
 			},
 			id_name: id_name.to_owned(),
@@ -102,11 +103,12 @@ impl App {
 			libdecor: LibdecorState::Unloaded,
 		};
 		// The first poll reports the preferences as they stand at launch, all unknown without the portal.
-		let first = app.preferences.as_ref().map_or(
-			Event::App(AppEvents::Preferences(crate::platform::window::Preferences::default())),
-			preferences::PreferenceWatch::report,
-		);
-		app.data.events.push_back(first);
+		let first = app
+			.preferences
+			.as_ref()
+			.map(preferences::PreferenceWatch::report)
+			.unwrap_or_default();
+		app.data.report_preferences(first);
 
 		// Receive seat and output state before the first window picks its scale.
 		app.event_queue
@@ -422,7 +424,7 @@ impl App {
 	/// Moves a new preferences report into the event queue when the settings portal signalled a change.
 	fn drain_preferences(&mut self) {
 		if let Some(report) = self.preferences.as_ref().and_then(preferences::PreferenceWatch::drain) {
-			self.data.events.push_back(report);
+			self.data.report_preferences(report);
 		}
 	}
 
@@ -559,6 +561,15 @@ impl AppData {
 
 	pub(super) fn push(&mut self, window: WindowId, event: Events) {
 		self.events.push_back(Event::Window { window, event });
+	}
+
+	/// Reports the portal's preferences, keeping the key repeat the compositor sent.
+	pub(super) fn report_preferences(&mut self, portal: crate::platform::window::Preferences) {
+		self.preferences = crate::platform::window::Preferences {
+			key_repeat: self.preferences.key_repeat,
+			..portal
+		};
+		self.events.push_back(Event::App(AppEvents::Preferences(self.preferences)));
 	}
 
 	/// Recomputes a window's refresh interval from the outputs it is on and reports a change.

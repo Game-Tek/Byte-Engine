@@ -6,11 +6,11 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+use objc2_app_kit::{NSEvent, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSOperationQueue};
 
 use super::{State, post_wake_event};
-use crate::platform::window::{AppEvents, Event, Preferences};
+use crate::platform::window::{AppEvents, Event, KeyboardRepeat, Preferences};
 
 /// The `PreferenceWatch` struct keeps the app told about the accessibility display settings for as long as it lives:
 /// it reports them once when created, and again each time they change.
@@ -58,5 +58,17 @@ fn report() -> Event {
 		reduce_motion: Some(workspace.accessibilityDisplayShouldReduceMotion()),
 		increase_contrast: Some(workspace.accessibilityDisplayShouldIncreaseContrast()),
 		text_scale: None,
+		key_repeat: key_repeat(),
 	}))
+}
+
+/// The Keyboard settings' "Delay until repeat" and "Key repeat rate", or `None` when AppKit can't read the delay.
+/// Their changes reach the app with the next report.
+fn key_repeat() -> Option<KeyboardRepeat> {
+	// A setting AppKit can't read comes back as no time, which a repeat schedule can't use.
+	let seconds = |value: f64| (value.is_finite() && value > 0.0).then(|| std::time::Duration::from_secs_f64(value));
+	Some(KeyboardRepeat {
+		delay: seconds(NSEvent::keyRepeatDelay())?,
+		interval: seconds(NSEvent::keyRepeatInterval()),
+	})
 }

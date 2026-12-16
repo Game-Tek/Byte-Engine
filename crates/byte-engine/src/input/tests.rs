@@ -599,6 +599,15 @@ fn a_device_class_sets_the_timing_an_action_leaves_unset() {
 		}
 	}
 	assert_eq!(times, [250, 290, 330], "the class's delay, then the action's own interval");
+
+	// A class whose repeating is off repeats only what the action times itself.
+	fixture.collector.set_repeat(fixture.keyboard_class, Some(RepeatTiming::OFF));
+	fixture.record("Keyboard.Down", false);
+	fixture.pull(&mut game, pass);
+	fixture.record("Keyboard.Down", true);
+	fixture.pull(&mut game, pass);
+	fixture.at(100_000);
+	assert!(fixture.pull(&mut game, pass).is_empty(), "the class's delay never passes");
 }
 
 #[test]

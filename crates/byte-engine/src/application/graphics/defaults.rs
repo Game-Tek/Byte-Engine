@@ -121,6 +121,9 @@ impl GraphicsApplication {
 		let keyboard = register_keyboard_device_class(input);
 		let gamepad = register_gamepad_device_class(input);
 		self.gamepad_device_class_handle = Some(gamepad);
+		self.keyboard_device_class_handle = Some(keyboard);
+		// The first preferences report may come before input is set up, so the keyboard takes it here too.
+		input.set_repeat(keyboard, super::keyboard_repeat(&self.system_preferences));
 		input.create_device(&pointer);
 		input.create_device(&mouse);
 		input.create_device(&keyboard);

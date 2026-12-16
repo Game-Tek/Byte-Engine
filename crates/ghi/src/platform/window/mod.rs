@@ -75,6 +75,20 @@ pub struct Preferences {
 	pub increase_contrast: Option<bool>,
 	/// How many times larger than the platform's default size the user wants text, such as 1.5.
 	pub text_scale: Option<f32>,
+	/// How the user asked held keys to repeat.
+	pub key_repeat: Option<KeyboardRepeat>,
+}
+
+/// The `KeyboardRepeat` struct carries the delay and interval the user set for held keys to repeat at, so an
+/// application can step through lists at the pace the rest of the desktop uses.
+///
+/// Read it from [`Preferences::key_repeat`]. See [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardRepeat {
+	/// How long a key is held before it first repeats.
+	pub delay: std::time::Duration,
+	/// The time between later repeats, or `None` when the user turned repeating off.
+	pub interval: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -370,6 +370,7 @@ is absent from it.
 | Reduce motion | Whether the user asked for less movement on screen. |
 | Increase contrast | Whether the user asked for stronger contrast. |
 | Text scale | How many times larger than the platform's default size the user wants text, such as 1.5. |
+| Key repeat | How long a key is held before it first repeats, and the time between later repeats, or that the user turned repeating off. |
 
 | Rule | Value |
 | --- | --- |
@@ -381,7 +382,8 @@ is absent from it.
 | Reduce motion | The Reduce motion display setting | Animations in Windows turned off | The settings portal's `reduced-motion` appearance key; without it, GNOME's animations turned off |
 | Increase contrast | The Increase contrast display setting | High contrast turned on | The settings portal's `contrast` appearance key; without it, GNOME's high contrast |
 | Text scale | Not reported | The Text size setting, from 100 to 225 percent | GNOME's text scaling factor |
-| Changes reported | When the display settings change | When any window receives a settings change | When the settings portal signals a change. Without the portal, the first report is empty and none follow. |
+| Key repeat | The Keyboard settings' delay until repeat and key repeat rate | The keyboard's repeat delay, from 250 milliseconds to 1 second, and repeat rate, from about 2.5 to 30 repeats per second, with the steps between taken as even | The delay and rate the compositor sends; a rate of 0 is repeating turned off. Reported from the compositor's first keyboard settings, without the portal too |
+| Changes reported | When the display settings change; a key repeat change shows in the next report | When any window receives a settings change | When the settings portal signals a change, or the compositor sends new keyboard repeat settings. Without the portal, the first report is empty, and only keyboard repeat changes follow. |
 
 ## Backends
 

@@ -495,8 +495,9 @@ impl<A: Allocator + Clone> InputSink<A> {
 							.and_then(|class| class.repeat)
 							.unwrap_or_default();
 						let due = match held.repeats.checked_sub(1) {
-							None => held.changed_at + repeat.delay(timing),
-							Some(last) => held.repeated_at + repeat.interval(timing, last),
+							// A class that doesn't repeat times its repeats at the end of time.
+							None => held.changed_at.saturating_add(repeat.delay(timing)),
+							Some(last) => held.repeated_at.saturating_add(repeat.interval(timing, last)),
 						};
 						if now < due {
 							continue;
